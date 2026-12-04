@@ -19,6 +19,34 @@ class LinkedBlockingDequeTestOnJDK21 {
     assertTrue(q.isEmpty())
   }
 
+  @Test def addAndOfferThroughFullReversedView(): Unit = {
+    val q: BlockingDeque[AnyRef] = new LinkedBlockingDeque[AnyRef](2)
+    val resident = new Object()
+    val added = new Object()
+    val rejected = new Object()
+    q.addLast(resident)
+
+    val reversed = q.reversed()
+    assertTrue(reversed.add(added))
+    assertSame(added, q.getFirst())
+    assertSame(resident, q.getLast())
+
+    assertFalse(reversed.offer(rejected))
+    assertThrows(
+      classOf[IllegalStateException],
+      () => reversed.addLast(rejected)
+    )
+    assertThrows(
+      classOf[IllegalStateException],
+      () => {
+        val _ = reversed.add(rejected)
+      }
+    )
+    assertEquals(2, q.size())
+    assertSame(added, q.getFirst())
+    assertSame(resident, q.getLast())
+  }
+
   @Test def occurrenceRemovalThroughReversedView(): Unit = {
     val q: BlockingDeque[Integer] = new LinkedBlockingDeque[Integer]()
     for (n <- Seq(1, 2, 1, 3, 1)) q.add(Integer.valueOf(n))
