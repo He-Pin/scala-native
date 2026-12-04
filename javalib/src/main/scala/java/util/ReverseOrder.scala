@@ -1,6 +1,6 @@
 package java.util
 
-import java.util.function.UnaryOperator
+import java.util.function.{Consumer, UnaryOperator}
 import java.{lang => jl, util => ju}
 
 // ReverseOrderDequeView ------------------------------------------------
@@ -95,6 +95,57 @@ private[util] class ReverseOrderDequeView[E](forward: Deque[E])
     with ReverseOrderDequeViewTrait[E] {
 
   val underlying = forward
+
+  override def spliterator(): Spliterator[E] =
+    new Spliterator[E] {
+      private lazy val cursor = ReverseOrderDequeView.this.iterator()
+      private var hasPending = false
+      private var pending: E = null.asInstanceOf[E]
+
+      override def characteristics(): Int = Spliterator.ORDERED
+
+      // Bind the cursor, but do not claim an exact size for the live view.
+      override def estimateSize(): Long =
+        if (hasPending || cursor.hasNext()) Long.MaxValue else 0L
+
+      override def tryAdvance(action: Consumer[_ >: E]): Boolean = {
+        Objects.requireNonNull(action)
+        if (hasPending) {
+          val element = pending
+          pending = null.asInstanceOf[E]
+          hasPending = false
+          action.accept(element)
+          true
+        } else if (cursor.hasNext()) {
+          action.accept(cursor.next())
+          true
+        } else false
+      }
+
+      override def trySplit(): Spliterator[E] = {
+        if (!hasPending) {
+          if (!cursor.hasNext()) return null
+          pending = cursor.next()
+          hasPending = true
+        }
+
+        var hasSuccessor = cursor.hasNext()
+        if (!hasSuccessor) return null
+
+        // Always keep one element in this spliterator, so the split is a
+        // strict prefix. A refused split leaves the pending item untouched.
+        val prefix = new Array[Object](64)
+        var size = 0
+        while (hasSuccessor) {
+          val successor = cursor.next()
+          prefix(size) = pending.asInstanceOf[Object]
+          pending = successor
+          size += 1
+          hasSuccessor = size < prefix.length && cursor.hasNext()
+        }
+        Spliterators.spliterator[E](prefix, 0, size, Spliterator.ORDERED)
+      }
+    }
 
   override def reversed(): Deque[E] =
     underlying
