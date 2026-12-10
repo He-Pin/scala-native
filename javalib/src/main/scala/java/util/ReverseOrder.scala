@@ -9,8 +9,10 @@ private[util] trait ReverseOrderDequeViewTrait[E] extends Deque[E] {
 
   val underlying: Deque[E]
 
-  override def add(e: E): Boolean =
-    underlying.offerFirst(e)
+  override def add(e: E): Boolean = {
+    underlying.addFirst(e)
+    true
+  }
 
   override def addFirst(e: E): Unit =
     underlying.addLast(e)
