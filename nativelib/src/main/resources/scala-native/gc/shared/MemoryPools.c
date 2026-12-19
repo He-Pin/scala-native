@@ -1,5 +1,6 @@
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
-    defined(SCALANATIVE_GC_BOEHM) || defined(SCALANATIVE_GC_NONE)
+    defined(SCALANATIVE_GC_JADE) || defined(SCALANATIVE_GC_BOEHM) ||           \
+    defined(SCALANATIVE_GC_NONE)
 
 #include "shared/MemoryPools.h"
 #include "shared/ScalaNativeGC.h"

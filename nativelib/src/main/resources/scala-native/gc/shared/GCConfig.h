@@ -32,7 +32,8 @@
     "SCALANATIVE_GC_CONFIG_LOG_LEVEL is not defined, the garbage collector has to be compiled by the Scala Native build tools which define its settings"
 #endif
 
-#if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX)
+#if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
+    defined(SCALANATIVE_GC_JADE)
 #if !defined(SCALANATIVE_GC_CONFIG_TIME_RATIO) ||                              \
     !defined(SCALANATIVE_GC_CONFIG_MAX_FREE_RATIO) ||                          \
     !defined(SCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS) ||                         \
@@ -43,7 +44,7 @@
 #endif
 #endif
 
-#if defined(SCALANATIVE_GC_COMMIX)
+#if defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_JADE)
 #if !defined(SCALANATIVE_GC_CONFIG_FREE_RATIO)
 #error                                                                         \
     "SCALANATIVE_GC_CONFIG_FREE_RATIO has to be defined by the Scala Native build tools"

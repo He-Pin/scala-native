@@ -37,7 +37,8 @@ void scalanative_GC_collect();
 typedef void (*WeakReferencesCollectedCallback)();
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback);
-#if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX)
+#if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
+    defined(SCALANATIVE_GC_JADE)
 // `count` pointers at `slots`, outside the heap: the collector does not keep
 // their objects alive and sets a slot to NULL once its object is collected.
 // Returns false when out of memory.

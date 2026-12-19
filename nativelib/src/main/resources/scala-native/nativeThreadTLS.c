@@ -45,6 +45,12 @@ void scalanative_setCurrentLockStack(void *lockStack) {
     currentLockStack = lockStack;
 }
 
+__attribute__((noinline)) void scalanative_tls_gc_slots(void **outSlots[3]) {
+    outSlots[0] = (void **)&currentThread;
+    outSlots[1] = (void **)&currentNativeThread;
+    outSlots[2] = (void **)&currentLockStack;
+}
+
 JavaThread scalanative_currentThread() { return currentThread; }
 
 uint64_t scalanative_currentOSThreadId(void) {

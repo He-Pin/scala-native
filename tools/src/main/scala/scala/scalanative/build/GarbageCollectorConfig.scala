@@ -612,7 +612,7 @@ object GarbageCollectorConfig {
         )
       } else None
 
-    private val tracing = Set[GC](GC.immix, GC.commix)
+    private val tracing = Set[GC](GC.immix, GC.commix, GC.jade)
 
     /* MIN_HEAP_SIZE of gc/immix_commix/Constants.h, these collectors refuse to
      * start with a smaller limit.
@@ -679,7 +679,7 @@ object GarbageCollectorConfig {
       name = "threads",
       envVar = Some("GC_NPROCS"),
       define = Some("THREADS"),
-      supportedBy = Set(GC.commix),
+      supportedBy = Set(GC.commix, GC.jade),
       default = None,
       legacyDefine = Some("GC_NPROCS"),
       get = _.threads,
@@ -707,7 +707,7 @@ object GarbageCollectorConfig {
       name = "freeRatio",
       envVar = Some("GC_FREE_RATIO"),
       define = Some("FREE_RATIO"),
-      supportedBy = Set(GC.commix),
+      supportedBy = Set(GC.commix, GC.jade),
       default = Some(0.5),
       get = _.freeRatio,
       set = (c, v) => edit(c)(_.copy(freeRatio = v)),

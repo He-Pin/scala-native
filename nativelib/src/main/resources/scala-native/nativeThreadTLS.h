@@ -57,6 +57,10 @@ uint64_t scalanative_currentOSThreadId(void);
 NativeThread scalanative_currentNativeThread();
 void *scalanative_currentLockStack();
 void scalanative_setCurrentLockStack(void *lockStack);
+/* Writes the addresses of this thread's managed TLS slots (currentThread,
+ * currentNativeThread, currentLockStack) so a collector can scan them at
+ * safepoints without permanently pinning virtual threads. */
+void scalanative_tls_gc_slots(void **outSlots[3]);
 ThreadInfo *scalanative_currentThreadInfo();
 void scalanative_setupCurrentThreadInfo(void *stackBottom, int32_t stackSize,
                                         bool isMainThread);

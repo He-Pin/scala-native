@@ -1,5 +1,6 @@
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
-    defined(SCALANATIVE_GC_NONE) || defined(SCALANATIVE_GC_EXPERIMENTAL)
+    defined(SCALANATIVE_GC_JADE) || defined(SCALANATIVE_GC_NONE) ||            \
+    defined(SCALANATIVE_GC_EXPERIMENTAL)
 
 #if defined(__APPLE__)
 
