@@ -12,6 +12,7 @@ uint8_t *scalanative_GC_jade_cset_table = NULL;
 uint8_t *scalanative_GC_jade_card_table = NULL;
 size_t scalanative_GC_jade_region_shift = 0;
 uint8_t scalanative_GC_jade_marking_active = 0;
+uint8_t scalanative_GC_jade_weak_proc_flags = 0;
 
 void JadeBarrier_Init(JadeHeap *heap) {
     scalanative_GC_jade_heap_base = heap->heapBase;
@@ -22,6 +23,9 @@ void JadeBarrier_Init(JadeHeap *heap) {
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 0,
         memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+        JADE_WEAK_PROC_NONE, memory_order_release);
 }
 
 void JadeBarrier_FlushMutatorSatb(JadeHeap *heap, MutatorThread *mutator) {
@@ -75,11 +79,27 @@ scalanative_GC_jade_load_barrier(void *ref, void *slot) {
 
     Object *result = (Object *)ref;
     if (cset != JADE_CSET_NONE) {
-        MutatorThread *self = currentMutatorThread;
-        JadeAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
-        JadeAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-        result = JadeCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
-                                              oldPlab);
+        if (cset == JADE_CSET_YOUNG &&
+            UNLIKELY(
+                (atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+                     memory_order_acquire) &
+                 JADE_WEAK_PROC_YOUNG) != 0)) {
+            // Young evacuation already completed; resolve any installed
+            // forwarding pointer without initiating new evacuations during
+            // concurrent Young weak processing.
+            size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)ref);
+            if ((((uintptr_t)ref & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
+                JadeBitmap_Test(&heap->allocBitmap, granule)) {
+                result = JadeObject_ResolveForwarded((Object *)ref);
+            }
+        } else {
+            MutatorThread *self = currentMutatorThread;
+            JadeAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
+            JadeAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
+            result = JadeCollector_EvacuateObject(heap, (Object *)ref,
+                                                  youngPlab, oldPlab);
+        }
     } else {
         // Double-check header in case evacuation just finished concurrently.
         size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)ref);
@@ -148,8 +168,12 @@ NOINLINE void scalanative_GC_jade_card_fast(void *slot) {
     uintptr_t off = (uintptr_t)slot - scalanative_GC_jade_heap_base;
     if (LIKELY(off < scalanative_GC_jade_heap_size)) {
         size_t cardIdx = off >> JADE_CARD_SHIFT;
-        if (scalanative_GC_jade_card_table[cardIdx] == 0) {
-            scalanative_GC_jade_card_table[cardIdx] = 1;
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_jade_card_table[cardIdx],
+                memory_order_relaxed) == 0) {
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_jade_card_table[cardIdx], 1,
+                memory_order_release);
         }
     }
 }
@@ -163,6 +187,162 @@ NOINLINE void scalanative_GC_jade_satb_keep_alive(void *ref) {
             memory_order_acquire) != 0) {
         JadeBarrier_EnqueueSatbRef(heap, ref);
     }
+}
+
+// =============================================================================
+// Concurrent WeakReference Barriers (Paper Section 4.4)
+// Prevents resurrection of unmarked/unforwarded dying referents while Young or
+// Old weak reference queues are being drained concurrently outside STW.
+// =============================================================================
+NOINLINE void *scalanative_GC_jade_weak_ref_get(void *referentSlot) {
+    if (referentSlot == NULL)
+        return NULL;
+    JadeHeap *heap = &jadeHeap;
+    _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)referentSlot;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    if (val == 0 || !JadeHeap_ContainsAddr(heap, val)) {
+        return (void *)val;
+    }
+
+    uint8_t wflags = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+        memory_order_acquire);
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+
+    if (UNLIKELY((wflags & JADE_WEAK_PROC_YOUNG) != 0)) {
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                 memory_order_acquire) == JADE_CSET_YOUNG) {
+            uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
+            if (JadeObject_IsForwardedWord(h)) {
+                Object *fwd = JadeObject_ForwardedAddr(h);
+                uintptr_t expected = val;
+                if (atomic_compare_exchange_strong_explicit(
+                        slot, &expected, (uintptr_t)fwd, memory_order_release,
+                        memory_order_relaxed)) {
+                    JadeBarrier_MarkCardsRange(heap, (uintptr_t)referentSlot,
+                                               sizeof(uintptr_t));
+                }
+                val = (uintptr_t)fwd;
+                if (!JadeHeap_ContainsAddr(heap, val))
+                    return (void *)val;
+                rIdx = JadeHeap_RegionIndex(heap, val);
+            } else if (!JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                // Dying Young referent: clear atomically and refuse
+                // resurrection.
+                uintptr_t expected = val;
+                if (atomic_compare_exchange_strong_explicit(
+                        slot, &expected, 0, memory_order_release,
+                        memory_order_relaxed)) {
+                    atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                          memory_order_release);
+                }
+                return NULL;
+            }
+        }
+    }
+
+    if (UNLIKELY((wflags & JADE_WEAK_PROC_OLD) != 0)) {
+        Object *resolved = JadeObject_ResolveForwarded((Object *)val);
+        if (!JadeCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
+            // Dying Old referent: clear atomically and refuse resurrection.
+            uintptr_t expected = val;
+            if (atomic_compare_exchange_strong_explicit(slot, &expected, 0,
+                                                        memory_order_release,
+                                                        memory_order_relaxed)) {
+                atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                      memory_order_release);
+            }
+            return NULL;
+        }
+        if (resolved != (Object *)val) {
+            uintptr_t expected = val;
+            atomic_compare_exchange_strong_explicit(
+                slot, &expected, (uintptr_t)resolved, memory_order_release,
+                memory_order_relaxed);
+            val = (uintptr_t)resolved;
+            if (!JadeHeap_ContainsAddr(heap, val))
+                return (void *)val;
+            rIdx = JadeHeap_RegionIndex(heap, val);
+        }
+    }
+
+    if (UNLIKELY(
+            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                 memory_order_acquire) != JADE_CSET_NONE)) {
+        void *resolved = scalanative_GC_jade_load_barrier((void *)val, slot);
+        val = (uintptr_t)resolved;
+    }
+
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+                     memory_order_acquire) != 0) &&
+        val != 0) {
+        JadeBarrier_EnqueueSatbRef(heap, (void *)val);
+    }
+    return (void *)val;
+}
+
+NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
+                                                     void *expectedObj) {
+    if (referentSlot == NULL)
+        return expectedObj == NULL;
+    JadeHeap *heap = &jadeHeap;
+    _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)referentSlot;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    if (val == 0)
+        return expectedObj == NULL;
+    if (!JadeHeap_ContainsAddr(heap, val))
+        return (void *)val == expectedObj;
+
+    uint8_t wflags = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+        memory_order_acquire);
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+
+    if (UNLIKELY((wflags & JADE_WEAK_PROC_YOUNG) != 0)) {
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                 memory_order_acquire) == JADE_CSET_YOUNG) {
+            uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
+            if (JadeObject_IsForwardedWord(h)) {
+                val = (uintptr_t)JadeObject_ForwardedAddr(h);
+                if (!JadeHeap_ContainsAddr(heap, val))
+                    return (void *)val == expectedObj;
+                rIdx = JadeHeap_RegionIndex(heap, val);
+            } else if (!JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                uintptr_t expected = val;
+                if (atomic_compare_exchange_strong_explicit(
+                        slot, &expected, 0, memory_order_release,
+                        memory_order_relaxed)) {
+                    atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                          memory_order_release);
+                }
+                return expectedObj == NULL;
+            }
+        }
+    }
+
+    if (UNLIKELY((wflags & JADE_WEAK_PROC_OLD) != 0)) {
+        Object *resolved = JadeObject_ResolveForwarded((Object *)val);
+        if (!JadeCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
+            uintptr_t expected = val;
+            if (atomic_compare_exchange_strong_explicit(slot, &expected, 0,
+                                                        memory_order_release,
+                                                        memory_order_relaxed)) {
+                atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                      memory_order_release);
+            }
+            return expectedObj == NULL;
+        }
+        val = (uintptr_t)resolved;
+    }
+
+    // Resolve any forwarding pointer WITHOUT evacuating or keeping referent
+    // strongly alive (JDK 16+ Reference.refersTo semantics).
+    Object *cur = JadeObject_ResolveForwarded((Object *)val);
+    Object *exp = expectedObj != NULL && JadeHeap_ContainsPtr(heap, expectedObj)
+                      ? JadeObject_ResolveForwarded((Object *)expectedObj)
+                      : (Object *)expectedObj;
+    return cur == exp;
 }
 
 // =============================================================================

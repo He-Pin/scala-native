@@ -44,6 +44,11 @@ void JadeCollector_ExecuteWorkerTask(JadeHeap *heap, int workerId,
 // Decide whether Young GC or Old GC should be triggered after allocation.
 void JadeCollector_CheckTriggers(JadeHeap *heap);
 
+// Check whether `obj` survived the most recent Old marking pass (allocate-black
+// [tams, top) or marked in liveBitmap). Used by both concurrent weak processing
+// workers and scalanative_GC_jade_weak_ref_get / refers_to barriers.
+bool JadeCollector_IsObjectLiveAfterOldMark(JadeHeap *heap, Object *obj);
+
 // Invoke any pending weak-reference callback strictly on an initialized
 // managed mutator thread (never on an internal C GC thread).
 NOINLINE void JadeCollector_InvokePendingWeakRefCallback(JadeHeap *heap,

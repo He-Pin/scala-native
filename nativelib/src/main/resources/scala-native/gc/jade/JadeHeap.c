@@ -505,15 +505,24 @@ static int maxUsefulThreadsForTask(JadeHeap *heap, JadeWorkerTask task,
     case JADE_TASK_OLD_UPDATE_REFS:
         return workUnits > 0 ? (int)((workUnits + 63U) / 64U) : 1;
     case JADE_TASK_YOUNG_EVAC:
-        if (workUnits == 0U && heap->youngWorkQueue.chunkCount == 0U)
+        if (workUnits == 0U &&
+            JadeWorkQueue_ChunkCount(&heap->youngWorkQueue) == 0U)
             return 1;
         return JADE_MAX_GC_THREADS;
     case JADE_TASK_OLD_MARK:
     case JADE_TASK_FULL_MARK:
-        if (heap->oldMarkQueue.chunkCount == 0U &&
-            heap->satbQueue.chunkCount == 0U)
+        if (JadeWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
+            JadeWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
             return 1;
         return JADE_MAX_GC_THREADS;
+    case JADE_TASK_YOUNG_WEAK_PROC: {
+        size_t chunks = JadeWorkQueue_ChunkCount(&heap->youngWeakRefQueue);
+        return chunks > 1U ? (int)chunks : 1;
+    }
+    case JADE_TASK_OLD_WEAK_PROC: {
+        size_t chunks = JadeWorkQueue_ChunkCount(&heap->oldWeakRefQueue);
+        return chunks > 1U ? (int)chunks : 1;
+    }
     default:
         return JADE_MAX_GC_THREADS;
     }
@@ -588,6 +597,18 @@ void JadeHeap_RunYoungEvacTask(JadeHeap *heap, uint32_t snapshotCards) {
         // Old GC Phase 1/3 currently holds the background worker pool; run
         // Young evacuation directly on the calling thread without blocking.
         JadeCollector_ExecuteWorkerTask(heap, 0, JADE_TASK_YOUNG_EVAC);
+    }
+}
+
+void JadeHeap_RunYoungWeakProcTask(JadeHeap *heap) {
+    if (mutex_tryLock(&heap->taskDispatchLock)) {
+        dispatchTaskLocked(heap, JADE_TASK_YOUNG_WEAK_PROC, 1, false);
+        mutex_unlock(&heap->taskDispatchLock);
+    } else {
+        // Old GC Phase 3 currently holds the background worker pool; drain
+        // Young weak references directly on the calling thread without
+        // blocking.
+        JadeCollector_ExecuteWorkerTask(heap, 0, JADE_TASK_YOUNG_WEAK_PROC);
     }
 }
 

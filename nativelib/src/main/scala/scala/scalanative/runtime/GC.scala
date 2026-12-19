@@ -262,6 +262,16 @@ object GC {
   @name("scalanative_GC_jade_satb_keep_alive")
   private[runtime] def satbKeepAlive(ref: RawPtr): Unit = extern
 
+  /** Concurrent WeakReference barriers under Jade GC (Paper Section 4.4). */
+  @extern object Jade {
+    @name("scalanative_GC_jade_weak_ref_get")
+    private[runtime] def weakRefGet(field: RawPtr): RawPtr = extern
+
+    @name("scalanative_GC_jade_weak_ref_refers_to")
+    private[runtime] def weakRefRefersTo(field: RawPtr, obj: Object): Boolean =
+      extern
+  }
+
   /** Weak and phantom referents under Boehm, see java.lang.ref.Reference */
   @extern object Boehm {
     @name("scalanative_GC_weak_ref_init")

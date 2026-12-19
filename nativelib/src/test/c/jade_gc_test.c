@@ -1943,6 +1943,339 @@ static void test_intragroup_pinned_old_region_updates_peer_refs(void) {
            srcRegion, dstRegion);
 }
 
+// =============================================================================
+// Test 17: Jade V2 Concurrent WeakReference Processing & Resurrection
+// Prevention
+// =============================================================================
+#define CONC_YOUNG_WEAK_COUNT 8000
+#define CONC_OLD_WEAK_COUNT 12000
+
+typedef struct WeakStressShared {
+    _Atomic(uintptr_t) weakArrRoot;
+    _Atomic(uintptr_t) strongArrRoot;
+    uint32_t count;
+    uint8_t targetFlag;
+    atomic_bool stop;
+    atomic_uint_fast64_t weakProcFlagHits;
+    atomic_uint_fast64_t dyingChecked;
+    atomic_uint_fast64_t liveChecked;
+    atomic_uint_fast64_t resurrections;
+} WeakStressShared;
+
+static WeakStressShared weakStressShared;
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static void *weakStressMutatorReader(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    while (
+        !atomic_load_explicit(&weakStressShared.stop, memory_order_acquire)) {
+        scalanative_GC_yield();
+        ArrayHeader *wArr =
+            (ArrayHeader *)jadeLoadRef(&weakStressShared.weakArrRoot);
+        if (wArr == NULL)
+            continue;
+        _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wArr + 1);
+        uint32_t n = weakStressShared.count;
+        uint8_t flags = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+            memory_order_acquire);
+        bool inTargetWeakProc = (flags & weakStressShared.targetFlag) != 0;
+        if (inTargetWeakProc) {
+            atomic_fetch_add_explicit(&weakStressShared.weakProcFlagHits, 1,
+                                      memory_order_relaxed);
+        }
+
+        uint32_t start = (uint32_t)tid;
+        for (uint32_t i = start; i < n; i += 2U) {
+            if ((i & 63U) == 0U) {
+                scalanative_GC_yield();
+                wArr =
+                    (ArrayHeader *)jadeLoadRef(&weakStressShared.weakArrRoot);
+                if (wArr == NULL)
+                    break;
+                wSlots = (_Atomic(uintptr_t) *)(wArr + 1);
+            }
+            TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&wSlots[i]);
+            if (wr == NULL)
+                continue;
+            void *refSlot = (void *)JadeObject_ReferentSlot((Object *)wr);
+            uint8_t curFlags = atomic_load_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+                memory_order_acquire);
+            bool inTargetNow = (curFlags & weakStressShared.targetFlag) != 0;
+            if ((i & 3U) == 1U) {
+                // Dying subset D1: ONLY probe during active weak processing
+                // window so no pre-Finish-Young get() could keep referent
+                // alive. Must ALWAYS observe NULL (zero resurrections!).
+                if (inTargetNow) {
+                    void *got = scalanative_GC_jade_weak_ref_get(refSlot);
+                    atomic_fetch_add_explicit(&weakStressShared.dyingChecked, 1,
+                                              memory_order_relaxed);
+                    if (got != NULL) {
+                        atomic_fetch_add_explicit(
+                            &weakStressShared.resurrections, 1,
+                            memory_order_relaxed);
+                    }
+                    assert(
+                        scalanative_GC_jade_weak_ref_refers_to(refSlot, NULL));
+                }
+            } else if ((i & 1U) == 0U) {
+                if ((i & 7U) == 2U && inTargetNow) {
+                    // Concurrent mutator clear() during concurrent weak proc:
+                    // worker CAS must never overwrite this NULL back to fwd!
+                    atomic_store_explicit((_Atomic(uintptr_t) *)refSlot, 0,
+                                          memory_order_release);
+                } else if ((i & 7U) != 2U) {
+                    TestNode *live =
+                        (TestNode *)scalanative_GC_jade_weak_ref_get(refSlot);
+                    if (live != NULL) {
+                        verifyNode(live, 1700000ULL + (uint64_t)i);
+                        assert(scalanative_GC_jade_weak_ref_refers_to(refSlot,
+                                                                      live));
+                        atomic_fetch_add_explicit(&weakStressShared.liveChecked,
+                                                  1, memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    }
+    return NULL;
+}
+#endif
+
+static NOINLINE void setupConcurrentWeakBatch(_Atomic(uintptr_t) *weakArrRoot,
+                                              _Atomic(uintptr_t) *strongArrRoot,
+                                              uint32_t count,
+                                              bool retainOddInitially) {
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    ArrayHeader *wArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)count, sizeof(uintptr_t));
+    ArrayHeader *sArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)count, sizeof(uintptr_t));
+    jadeStoreRef(weakArrRoot, wArr);
+    jadeStoreRef(strongArrRoot, sArr);
+
+    // Allocate WeakRefs and live (even) targets first, then retire TLAB so
+    // dying (odd) targets live in completely separate unpinned Young regions
+    // (concurrent reader threads inspecting live targets will never
+    // conservatively cycle-pin a dying target's Young region).
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    for (uint32_t i = 0; i < count; i += 2U) {
+        TestNode *target = allocNode(1700000ULL + (uint64_t)i);
+        TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+            weakRefRtti, sizeof(TestWeakRef));
+        jadeStoreRef((_Atomic(uintptr_t) *)&wr->referent, target);
+
+        ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+        _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
+        jadeStoreRef(&wSlots[i], wr);
+
+        ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+        _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
+        jadeStoreRef(&sSlots[i], target);
+    }
+    for (uint32_t i = 1; i < count; i += 2U) {
+        TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+            weakRefRtti, sizeof(TestWeakRef));
+        ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+        _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
+        jadeStoreRef(&wSlots[i], wr);
+    }
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    for (uint32_t i = 1; i < count; i += 2U) {
+        TestNode *target = allocNode(1700000ULL + (uint64_t)i);
+        ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+        _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
+        TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&wSlots[i]);
+        jadeStoreRef((_Atomic(uintptr_t) *)&wr->referent, target);
+        if (retainOddInitially) {
+            ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+            _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
+            jadeStoreRef(&sSlots[i], target);
+        }
+    }
+}
+
+static NOINLINE void dropOddStrongRefs(_Atomic(uintptr_t) *strongArrRoot,
+                                       uint32_t count) {
+    ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+    _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
+    for (uint32_t i = 1; i < count; i += 2U) {
+        jadeStoreRef(&sSlots[i], NULL);
+    }
+}
+
+static NOINLINE void
+verifyConcurrentWeakBatch(_Atomic(uintptr_t) *weakArrRoot,
+                          _Atomic(uintptr_t) *strongArrRoot, uint32_t count,
+                          bool checkMutatorClears, uint32_t *outLiveVerified,
+                          uint32_t *outDyingCleared) {
+    ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+    ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+    _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
+    _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
+
+    uint32_t liveOk = 0;
+    uint32_t dyingCleared = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&wSlots[i]);
+        assert(wr != NULL);
+        void *refSlot = (void *)JadeObject_ReferentSlot((Object *)wr);
+        if ((i & 1U) == 1U) {
+            assert(scalanative_GC_jade_weak_ref_refers_to(refSlot, NULL));
+            assert(scalanative_GC_jade_weak_ref_get(refSlot) == NULL);
+            dyingCleared++;
+        } else if (checkMutatorClears && (i & 7U) == 2U) {
+            // Either cleared by mutator or untouched (if flag wasn't caught on
+            // this index): if non-null, must match strongArr[i] cleanly.
+            TestNode *got =
+                (TestNode *)scalanative_GC_jade_weak_ref_get(refSlot);
+            TestNode *expected = (TestNode *)jadeLoadRef(&sSlots[i]);
+            verifyNode(expected, 1700000ULL + (uint64_t)i);
+            assert(got == NULL || got == expected);
+            liveOk++;
+        } else {
+            TestNode *got =
+                (TestNode *)scalanative_GC_jade_weak_ref_get(refSlot);
+            TestNode *expected = (TestNode *)jadeLoadRef(&sSlots[i]);
+            assert(got != NULL);
+            assert(expected != NULL);
+            assert(got == expected);
+            verifyNode(got, 1700000ULL + (uint64_t)i);
+            assert(scalanative_GC_jade_weak_ref_refers_to(refSlot, expected));
+            liveOk++;
+        }
+    }
+    *outLiveVerified = liveOk;
+    *outDyingCleared = dyingCleared;
+}
+
+static void test_concurrent_weak_reference_processing(void) {
+    printf("[Test 17] Jade V2 Concurrent WeakReference Processing "
+           "(Young=%u, Old=%u)...\n",
+           CONC_YOUNG_WEAK_COUNT, CONC_OLD_WEAK_COUNT);
+    memset(&weakStressShared, 0, sizeof(weakStressShared));
+    scalanative_GC_add_roots(&weakStressShared.weakArrRoot,
+                             &weakStressShared.weakArrRoot + 1);
+    scalanative_GC_add_roots(&weakStressShared.strongArrRoot,
+                             &weakStressShared.strongArrRoot + 1);
+
+    // -------------------------------------------------------------------------
+    // Part A: Concurrent Young WeakReference Processing
+    // -------------------------------------------------------------------------
+    weakStressShared.count = CONC_YOUNG_WEAK_COUNT;
+    weakStressShared.targetFlag = JADE_WEAK_PROC_YOUNG;
+    atomic_store(&weakStressShared.stop, false);
+    setupConcurrentWeakBatch(&weakStressShared.weakArrRoot,
+                             &weakStressShared.strongArrRoot,
+                             CONC_YOUNG_WEAK_COUNT, false);
+    scrubStackFrame();
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    pthread_t yReaders[2];
+    for (int t = 0; t < 2; t++) {
+        int rc = scalanative_GC_pthread_create(
+            &yReaders[t], NULL, weakStressMutatorReader, (void *)(intptr_t)t);
+        assert(rc == 0);
+    }
+#endif
+
+    JadeCollector_CollectYoung(&jadeHeap, true);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&weakStressShared.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (int t = 0; t < 2; t++) {
+        pthread_join(yReaders[t], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    assert(atomic_load(&weakStressShared.resurrections) == 0);
+#endif
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+               memory_order_acquire) == JADE_WEAK_PROC_NONE);
+
+    uint32_t yLive = 0, yDead = 0;
+    verifyConcurrentWeakBatch(&weakStressShared.weakArrRoot,
+                              &weakStressShared.strongArrRoot,
+                              CONC_YOUNG_WEAK_COUNT, true, &yLive, &yDead);
+    assert(yLive == CONC_YOUNG_WEAK_COUNT / 2);
+    assert(yDead == CONC_YOUNG_WEAK_COUNT / 2);
+
+    // Drop Part A arrays and clean up before Part B.
+    atomic_store(&weakStressShared.weakArrRoot, 0);
+    atomic_store(&weakStressShared.strongArrRoot, 0);
+    scrubStackFrame();
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+
+    // -------------------------------------------------------------------------
+    // Part B: Concurrent Old WeakReference Processing + Phase 4 CRDT Updating
+    // -------------------------------------------------------------------------
+    weakStressShared.count = CONC_OLD_WEAK_COUNT;
+    weakStressShared.targetFlag = JADE_WEAK_PROC_OLD;
+    atomic_store(&weakStressShared.stop, false);
+    atomic_store(&weakStressShared.resurrections, 0);
+
+    // Allocate all 12,000 WeakRefs + referents, promote them into Old while
+    // strongly retained, then drop the odd half right before CollectOld!
+    setupConcurrentWeakBatch(&weakStressShared.weakArrRoot,
+                             &weakStressShared.strongArrRoot,
+                             CONC_OLD_WEAK_COUNT, true);
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    dropOddStrongRefs(&weakStressShared.strongArrRoot, CONC_OLD_WEAK_COUNT);
+    scrubStackFrame();
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    pthread_t oReaders[2];
+    for (int t = 0; t < 2; t++) {
+        int rc = scalanative_GC_pthread_create(
+            &oReaders[t], NULL, weakStressMutatorReader, (void *)(intptr_t)t);
+        assert(rc == 0);
+    }
+#endif
+
+    JadeCollector_CollectOld(&jadeHeap, true);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&weakStressShared.stop, true, memory_order_release);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (int t = 0; t < 2; t++) {
+        pthread_join(oReaders[t], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    assert(atomic_load(&weakStressShared.resurrections) == 0);
+#endif
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+               memory_order_acquire) == JADE_WEAK_PROC_NONE);
+
+    // Overwrite freed Old regions to expose any dangling WeakRef referent!
+    dirtyAndDiscardLifecycles();
+
+    uint32_t oLive = 0, oDead = 0;
+    verifyConcurrentWeakBatch(&weakStressShared.weakArrRoot,
+                              &weakStressShared.strongArrRoot,
+                              CONC_OLD_WEAK_COUNT, true, &oLive, &oDead);
+    assert(oLive == CONC_OLD_WEAK_COUNT / 2);
+    assert(oDead == CONC_OLD_WEAK_COUNT / 2);
+
+    atomic_store(&weakStressShared.weakArrRoot, 0);
+    atomic_store(&weakStressShared.strongArrRoot, 0);
+    scalanative_GC_remove_roots(&weakStressShared.weakArrRoot,
+                                &weakStressShared.weakArrRoot + 1);
+    scalanative_GC_remove_roots(&weakStressShared.strongArrRoot,
+                                &weakStressShared.strongArrRoot + 1);
+    scrubStackFrame();
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    printf("  PASS (Young=%u/%u live/cleared, Old=%u/%u live/cleared, "
+           "0 resurrections, flagHits=%llu, dyingChecked=%llu)\n",
+           yLive, yDead, oLive, oDead,
+           (unsigned long long)atomic_load(&weakStressShared.weakProcFlagHits),
+           (unsigned long long)atomic_load(&weakStressShared.dyingChecked));
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -1983,6 +2316,7 @@ int main(void) {
     test_pr5792_alignment_workstack_and_recoverable_oom();
     test_lazy_slice_zeroing_and_pinned_young_tenuring();
     test_intragroup_pinned_old_region_updates_peer_refs();
+    test_concurrent_weak_reference_processing();
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

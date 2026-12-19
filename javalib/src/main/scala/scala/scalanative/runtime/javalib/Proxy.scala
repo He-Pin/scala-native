@@ -37,6 +37,10 @@ object Proxy {
     GC.WeakSlots.unregister(slots)
   def GC_pin(obj: RawPtr): Unit = GC.pin(obj)
   def GC_satbKeepAlive(ref: RawPtr): Unit = GC.satbKeepAlive(ref)
+  def GC_Jade_weakRefGet(field: RawPtr): AnyRef =
+    Intrinsics.castRawPtrToObject(GC.Jade.weakRefGet(field))
+  def GC_Jade_weakRefRefersTo(field: RawPtr, obj: AnyRef): Boolean =
+    GC.Jade.weakRefRefersTo(field, obj)
 
   def stringListSection(): RawPtr = StaticRoots.stringListSection()
 

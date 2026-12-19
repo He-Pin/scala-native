@@ -1,9 +1,7 @@
 package java.lang.ref
 
 import scala.scalanative.meta.LinktimeInfo
-import scala.scalanative.runtime.Intrinsics.{
-  castObjectToRawPtr, classFieldRawPtr
-}
+import scala.scalanative.runtime.Intrinsics.classFieldRawPtr
 import scala.scalanative.runtime.javalib.Proxy
 
 /* The referent must stay the first field: the GC finds it right after the
@@ -52,23 +50,20 @@ abstract class Reference[T] private[ref] (
    *  this reference unless the program cleared or enqueued it.
    */
   private[ref] def handleCleared(): Boolean =
-    referent == null && {
+    refersTo(null.asInstanceOf[T]) && {
       if (!inactive) enqueueCleared()
       true
     }
 
-  def get(): T = {
-    val r = referent
+  def get(): T =
     if (LinktimeInfo.gc.isJade) {
-      if (r != null) {
-        Proxy.GC_satbKeepAlive(castObjectToRawPtr(r.asInstanceOf[AnyRef]))
-      }
-    }
-    r
-  }
+      Proxy.GC_Jade_weakRefGet(referentField).asInstanceOf[T]
+    } else referent
 
   final def refersTo(obj: T): Boolean =
-    referent.asInstanceOf[AnyRef] eq obj.asInstanceOf[AnyRef]
+    if (LinktimeInfo.gc.isJade) {
+      Proxy.GC_Jade_weakRefRefersTo(referentField, obj.asInstanceOf[AnyRef])
+    } else referent.asInstanceOf[AnyRef] eq obj.asInstanceOf[AnyRef]
 
   def clear(): Unit = clearReferent()
 

@@ -1,6 +1,7 @@
 #ifndef JADE_WORK_QUEUE_H
 #define JADE_WORK_QUEUE_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -24,7 +25,7 @@ typedef struct JadeWorkQueue {
     mutex_t lock;
     JadeWorkChunk *head;
     JadeWorkChunk *freeList;
-    size_t chunkCount;
+    atomic_size_t chunkCount;
     size_t freeChunkCount;
 } JadeWorkQueue;
 
@@ -32,7 +33,7 @@ static inline void JadeWorkQueue_Init(JadeWorkQueue *q) {
     mutex_init(&q->lock);
     q->head = NULL;
     q->freeList = NULL;
-    q->chunkCount = 0;
+    atomic_init(&q->chunkCount, 0);
     q->freeChunkCount = 0;
 }
 
@@ -81,7 +82,7 @@ static inline void JadeWorkQueue_PushChunk(JadeWorkQueue *q,
     mutex_lock(&q->lock);
     chunk->next = q->head;
     q->head = chunk;
-    q->chunkCount++;
+    atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
     mutex_unlock(&q->lock);
 }
 
@@ -91,7 +92,7 @@ static inline JadeWorkChunk *JadeWorkQueue_PopChunk(JadeWorkQueue *q) {
     if (chunk != NULL) {
         q->head = chunk->next;
         chunk->next = NULL;
-        q->chunkCount--;
+        atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
     }
     mutex_unlock(&q->lock);
     return chunk;
@@ -119,6 +120,10 @@ static inline bool JadeWorkQueue_IsEmpty(JadeWorkQueue *q) {
     bool empty = (q->head == NULL);
     mutex_unlock(&q->lock);
     return empty;
+}
+
+static inline size_t JadeWorkQueue_ChunkCount(const JadeWorkQueue *q) {
+    return atomic_load_explicit(&q->chunkCount, memory_order_acquire);
 }
 
 static inline void JadeWorkQueue_Clear(JadeWorkQueue *q) {

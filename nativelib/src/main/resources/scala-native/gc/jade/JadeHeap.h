@@ -52,8 +52,18 @@ typedef enum JadeWorkerTask {
     JADE_TASK_OLD_BUILD_RSET = 3,
     JADE_TASK_OLD_EVAC_GROUP = 4,
     JADE_TASK_OLD_UPDATE_REFS = 5,
-    JADE_TASK_FULL_MARK = 6
+    JADE_TASK_FULL_MARK = 6,
+    JADE_TASK_YOUNG_WEAK_PROC = 7,
+    JADE_TASK_OLD_WEAK_PROC = 8
 } JadeWorkerTask;
+
+// Concurrent WeakReference processing bitmask flags (Paper Section 4.4).
+// 2-bit independent flags ensure Young and Old weak processing never clobber
+// each other and allow scalanative_GC_jade_weak_ref_get / refers_to to prevent
+// resurrection of unmarked/unforwarded dying referents outside STW.
+#define JADE_WEAK_PROC_NONE ((uint8_t)0)
+#define JADE_WEAK_PROC_YOUNG ((uint8_t)1)
+#define JADE_WEAK_PROC_OLD ((uint8_t)2)
 
 // Per-region young evacuation state flag in cset_table:
 // 0 = not in CSet
@@ -254,6 +264,7 @@ extern uint8_t *scalanative_GC_jade_cset_table;
 extern uint8_t *scalanative_GC_jade_card_table;
 extern size_t scalanative_GC_jade_region_shift;
 extern uint8_t scalanative_GC_jade_marking_active;
+extern uint8_t scalanative_GC_jade_weak_proc_flags;
 
 // Inline address helpers.
 static inline bool JadeHeap_ContainsAddr(const JadeHeap *heap, uintptr_t addr) {
@@ -342,6 +353,7 @@ void JadeHeap_AccountRegionStateChange(JadeHeap *heap, JadeRegionState oldState,
 void JadeHeap_DecayFreeRegions(JadeHeap *heap);
 void JadeHeap_NotifyGcProgress(JadeHeap *heap);
 void JadeHeap_RunYoungEvacTask(JadeHeap *heap, uint32_t snapshotCards);
+void JadeHeap_RunYoungWeakProcTask(JadeHeap *heap);
 
 // Object allocation APIs.
 void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti, size_t alignedSize);

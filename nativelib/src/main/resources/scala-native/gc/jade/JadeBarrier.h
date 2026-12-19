@@ -34,6 +34,9 @@ scalanative_GC_jade_satb_barrier(void *slot);
 NOINLINE void scalanative_GC_jade_satb_fast(void *slot);
 NOINLINE void scalanative_GC_jade_card_fast(void *slot);
 NOINLINE void scalanative_GC_jade_satb_keep_alive(void *ref);
+NOINLINE void *scalanative_GC_jade_weak_ref_get(void *referentSlot);
+NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
+                                                     void *expected);
 JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj);
 NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
                                                  size_t count);
@@ -59,11 +62,14 @@ static inline void JadeBarrier_MarkCardsRange(JadeHeap *heap, uintptr_t addr,
     bool oldActive =
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     for (size_t c = startCard; c <= endCard; c++) {
-        if (heap->cardTable[c] == 0) {
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->cardTable[c],
+                                 memory_order_relaxed) == 0) {
             atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c], 1,
                                   memory_order_release);
         }
-        if (oldActive && heap->oldDeltaCards[c] == 0) {
+        if (oldActive &&
+            atomic_load_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                 memory_order_relaxed) == 0) {
             atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
                                   1, memory_order_release);
         }
