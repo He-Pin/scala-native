@@ -12,6 +12,7 @@ uint8_t *scalanative_GC_jade_cset_table = NULL;
 uint8_t *scalanative_GC_jade_card_table = NULL;
 size_t scalanative_GC_jade_region_shift = 0;
 uint8_t scalanative_GC_jade_marking_active = 0;
+uint8_t scalanative_GC_jade_evac_active = 0;
 uint8_t scalanative_GC_jade_weak_proc_flags = 0;
 
 void JadeBarrier_Init(JadeHeap *heap) {
@@ -23,6 +24,8 @@ void JadeBarrier_Init(JadeHeap *heap) {
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 0,
         memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          0, memory_order_release);
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
         JADE_WEAK_PROC_NONE, memory_order_release);
@@ -122,11 +125,15 @@ scalanative_GC_jade_load_barrier(void *ref, void *slot) {
 }
 
 NOINLINE void *scalanative_GC_jade_load_barrier_fast(void *ref, void *slot) {
-    uintptr_t off = (uintptr_t)ref - scalanative_GC_jade_heap_base;
-    if (UNLIKELY(off < scalanative_GC_jade_heap_size)) {
-        size_t rIdx = off >> scalanative_GC_jade_region_shift;
-        if (UNLIKELY(scalanative_GC_jade_cset_table[rIdx] != 0)) {
-            return scalanative_GC_jade_load_barrier(ref, slot);
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                     memory_order_relaxed) != 0)) {
+        uintptr_t off = (uintptr_t)ref - scalanative_GC_jade_heap_base;
+        if (UNLIKELY(off < scalanative_GC_jade_heap_size)) {
+            size_t rIdx = off >> scalanative_GC_jade_region_shift;
+            if (UNLIKELY(scalanative_GC_jade_cset_table[rIdx] != 0)) {
+                return scalanative_GC_jade_load_barrier(ref, slot);
+            }
         }
     }
     return ref;
@@ -395,18 +402,32 @@ NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
     if (count == 0 || dst == src)
         return;
     JadeHeap *heap = &jadeHeap;
-    _Atomic(uintptr_t) *dstSlots = (_Atomic(uintptr_t) *)dst;
-    _Atomic(uintptr_t) *srcSlots = (_Atomic(uintptr_t) *)src;
+    bool evacActive = atomic_load_explicit(
+                          (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          memory_order_acquire) != 0;
     bool marking = atomic_load_explicit(
                        (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
                        memory_order_acquire) != 0;
+
+    // Fast path: when neither evacuation nor SATB marking is active, no
+    // safepoint can occur inside this C helper, so use bulk SIMD memmove +
+    // card range marking instead of per-element barrier calls.
+    if (LIKELY(!evacActive && !marking)) {
+        memmove(dst, src, count * sizeof(uintptr_t));
+        JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst,
+                                   count * sizeof(uintptr_t));
+        return;
+    }
+
+    _Atomic(uintptr_t) *dstSlots = (_Atomic(uintptr_t) *)dst;
+    _Atomic(uintptr_t) *srcSlots = (_Atomic(uintptr_t) *)src;
 
     // Handle overlapping ranges identically to memmove.
     if ((uintptr_t)dst < (uintptr_t)src) {
         for (size_t i = 0; i < count; i++) {
             void *val = (void *)atomic_load_explicit(&srcSlots[i],
                                                      memory_order_relaxed);
-            if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+            if (evacActive && val != NULL && JadeHeap_ContainsPtr(heap, val)) {
                 val =
                     scalanative_GC_jade_load_barrier(val, (void *)&srcSlots[i]);
             }
@@ -421,7 +442,7 @@ NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
             size_t idx = i - 1;
             void *val = (void *)atomic_load_explicit(&srcSlots[idx],
                                                      memory_order_relaxed);
-            if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+            if (evacActive && val != NULL && JadeHeap_ContainsPtr(heap, val)) {
                 val = scalanative_GC_jade_load_barrier(val,
                                                        (void *)&srcSlots[idx]);
             }
@@ -442,6 +463,15 @@ NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
     JadeHeap *heap = &jadeHeap;
     if (dst == NULL || !JadeHeap_ContainsPtr(heap, dst))
         return;
+
+    // Fast path: when no evacuation CSet is active, the raw memcpy cannot have
+    // copied any From-Space pointers; only dirty the destination cards.
+    if (LIKELY(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                   memory_order_acquire) == 0)) {
+        JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
+        return;
+    }
 
     Object *obj = (Object *)dst;
     Rtti *rtti = JadeObject_SafeRtti(obj);
@@ -537,7 +567,10 @@ NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,
         // Check if CAS failed only because `*atm` held a stale From-Space ref
         // whose To-Space copy equals `origExpected`.
         void *witness = (void *)(uintptr_t)curExpected;
-        if (witness != NULL && JadeHeap_ContainsPtr(heap, witness)) {
+        if (UNLIKELY(atomic_load_explicit(
+                         (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                         memory_order_acquire) != 0) &&
+            witness != NULL && JadeHeap_ContainsPtr(heap, witness)) {
             uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)witness);
             if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                      memory_order_acquire) != JADE_CSET_NONE) {

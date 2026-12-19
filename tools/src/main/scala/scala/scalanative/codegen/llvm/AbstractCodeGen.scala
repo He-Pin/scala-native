@@ -91,6 +91,8 @@ private[codegen] abstract class AbstractCodeGen(
 
   // By local id
   private val copies = mutable.LongMap.empty[nir.Val]
+  private val jadeFlagLoadIds = new ir.LongIntMap(32)
+  private val jadeUnlikelyCondIds = new ir.LongIntMap(32)
   private var cleanupPads = CleanupLandingPads.empty
   private val deps = mutable.Set.empty[nir.Global.Member]
   deps.sizeHint(1024)
@@ -476,6 +478,7 @@ private[codegen] abstract class AbstractCodeGen(
   // The metadata of loads of references: `!{}`, and `!{i64 <size>}` by size
   private var nonNullNode = ir.MetadataRef.None
   private var invariantLoadNode = ir.MetadataRef.None
+  private var unlikelyBranchWeightsNode = ir.MetadataRef.None
   private val dereferenceableNodes = new ir.LongIntMap()
 
   private def loadedReferenceNodes(refty: nir.Type.RefKind): Unit = {
@@ -1040,7 +1043,29 @@ private[codegen] abstract class AbstractCodeGen(
         val it = insts.iterator
         while (it.hasNext) it.next() match {
           case nir.Inst.Let(n, nir.Op.Copy(v), _) => copies(n.id) = v
-          case _                                  => ()
+          case nir.Inst.Let(
+                n,
+                nir.Op.Load(nir.Type.Byte, nir.Val.Global(g, _), _),
+                _
+              )
+              if platform.useJadeGCBarriers &&
+                (g == Lower.GCJadeEvacActiveName ||
+                g == Lower.GCJadeMarkingActiveName) =>
+            jadeFlagLoadIds(n.id) = 1
+          case nir.Inst.Let(
+                n,
+                nir.Op.Comp(
+                  nir.Comp.Ine,
+                  nir.Type.Byte,
+                  nir.Val.Local(src, _),
+                  nir.Val.Byte(0)
+                ),
+                _
+              )
+              if platform.useJadeGCBarriers &&
+                jadeFlagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
+            jadeUnlikelyCondIds(n.id) = 1
+          case _ => ()
         }
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
@@ -1069,6 +1094,8 @@ private[codegen] abstract class AbstractCodeGen(
         defnScopes = null
         this.debugInfo = DebugInfo.empty
         copies.clear()
+        jadeFlagLoadIds.clear()
+        jadeUnlikelyCondIds.clear()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -1316,6 +1343,27 @@ private[codegen] abstract class AbstractCodeGen(
 
     case nir.Inst.If(cond, thenp, elsep) =>
       functionBuilder.condBr(value(cond), target(thenp), target(elsep))
+      cond match {
+        case nir.Val.Local(id, _)
+            if platform.useJadeGCBarriers &&
+              jadeUnlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
+          if (unlikelyBranchWeightsNode.isNone) {
+            unlikelyBranchWeightsNode = moduleBuilder.metadata.tuple(
+              moduleBuilder.metadata.str("branch_weights"),
+              moduleBuilder.metadata.value(
+                ir.Value.const(constants.int(types.i32, 1L))
+              ),
+              moduleBuilder.metadata.value(
+                ir.Value.const(constants.int(types.i32, 2000L))
+              )
+            )
+          }
+          functionBuilder.attach(
+            ir.MetadataKind.Prof,
+            unlikelyBranchWeightsNode
+          )
+        case _ => ()
+      }
       genDbgLine(inst.pos, currentScopeId)
 
     case nir.Inst.Switch(scrut, default, cases) =>
@@ -1486,7 +1534,18 @@ private[codegen] abstract class AbstractCodeGen(
       constants.inlineAsm(
         gcPollType,
         "ldr x16, [$0]",
-        "r,~{x16}",
+        if (platform.useJadeGCBarriers) "r,~{x16},~{memory}" else "r,~{x16}",
+        sideEffect = true
+      )
+    )
+  private lazy val gcCompilerFenceType =
+    types.function(types.void, ir.TypeIds.empty, varargs = false)
+  private lazy val gcCompilerFenceAsm: ir.Value =
+    ir.Value.const(
+      constants.inlineAsm(
+        gcCompilerFenceType,
+        "",
+        "~{memory}",
         sideEffect = true
       )
     )
@@ -1582,13 +1641,21 @@ private[codegen] abstract class AbstractCodeGen(
             gcPollAsm,
             ir.Values(ir.Value.local(gcYieldTrap))
           )
-        else
+        else {
           functionBuilder.load(
             types.ptr,
             ir.Value.local(gcYieldTrap),
             freshLocal(types.ptr),
             volatile = true
           )
+          if (platform.useJadeGCBarriers) {
+            functionBuilder.call(
+              gcCompilerFenceType,
+              gcCompilerFenceAsm,
+              ir.Values.empty
+            )
+          }
+        }
 
       case nir.Val.Global(pointee: nir.Global.Member, _)
           if lookup(pointee) == ty =>

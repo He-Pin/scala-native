@@ -264,6 +264,7 @@ extern uint8_t *scalanative_GC_jade_cset_table;
 extern uint8_t *scalanative_GC_jade_card_table;
 extern size_t scalanative_GC_jade_region_shift;
 extern uint8_t scalanative_GC_jade_marking_active;
+extern uint8_t scalanative_GC_jade_evac_active;
 extern uint8_t scalanative_GC_jade_weak_proc_flags;
 
 // Inline address helpers.

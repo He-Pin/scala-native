@@ -628,6 +628,8 @@ static void test_barriers_cas_and_arraycopy(void) {
 
     // Put orig's region in Young CSet to simulate concurrent evacuation window.
     jadeHeap.csetTable[origRegion] = JADE_CSET_YOUNG;
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          1, memory_order_release);
 
     // 1. LVB self-healing on a heap slot
     ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
@@ -668,9 +670,23 @@ static void test_barriers_cas_and_arraycopy(void) {
     assert((TestNode *)atomic_load(&hSlots[3]) == desired);
     assert((TestNode *)atomic_load(&hSlots[4]) == moved);
 
-    // Clean up manual CSet test state.
+    // Clean up manual CSet test state & test evac_active==0 fast paths.
     jadeHeap.csetTable[origRegion] = JADE_CSET_NONE;
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          0, memory_order_release);
     JadeWorkQueue_Clear(&jadeHeap.youngWorkQueue);
+
+    // 4. evac_active==0 fast paths (memmove arraycopy_refs & O(1)
+    // clone_barrier)
+    assert(scalanative_GC_jade_load_barrier_fast(moved, (void *)&hSlots[2]) ==
+           moved);
+    scalanative_GC_jade_arraycopy_refs((void *)&hSlots[4], (void *)&hSlots[2],
+                                       3);
+    assert((TestNode *)atomic_load(&hSlots[4]) == moved);
+    assert((TestNode *)atomic_load(&hSlots[5]) == desired);
+    assert((TestNode *)atomic_load(&hSlots[6]) == moved);
+    scalanative_GC_jade_clone_barrier((void *)holder, (void *)holder,
+                                      sizeof(ArrayHeader) + 8 * sizeof(void *));
     printf("  PASS\n");
 }
 

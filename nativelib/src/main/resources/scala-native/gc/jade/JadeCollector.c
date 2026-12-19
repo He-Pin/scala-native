@@ -1333,6 +1333,8 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
         }
     }
 
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          1, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
     JadeSynchronizer_Release(callerIsMutator);
 
@@ -1406,6 +1408,8 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
             }
         }
     }
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          0, memory_order_release);
 
     // Update historical promotion rate for Algorithm 2 (Paper Section 4.2).
     uint64_t nowNs = Time_current_nanos();
@@ -2249,6 +2253,11 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
 
             atomic_store_explicit(&heap->currentOldGroup, (int)g,
                                   memory_order_release);
+            if (armedInGroup > 0) {
+                atomic_store_explicit(
+                    (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active, 1,
+                    memory_order_release);
+            }
             atomic_thread_fence(memory_order_seq_cst);
             JadeSynchronizer_Release(callerIsMutator);
 
@@ -2334,6 +2343,9 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
             for (uint32_t i = 0; i < committedFinish; i++) {
                 JadeRegion_SetCyclePinned(&heap->regions[i], false);
             }
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active, 0,
+                memory_order_release);
             atomic_store_explicit(&heap->currentOldGroup, -1,
                                   memory_order_release);
             JadeHeap_RefillEmergencyReserve(heap);
@@ -2443,6 +2455,8 @@ static bool collectFullSTWLocked(JadeHeap *heap, bool callerIsMutator,
         JadeRegion_SetCyclePinned(r, false);
         heap->csetTable[i] = JADE_CSET_NONE;
     }
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                          0, memory_order_release);
 
     // Parallel full mark using all available CPU cores (Chasing thread count).
     // Do NOT pre-scan specialObjects before marking: JADE_TASK_FULL_MARK runs

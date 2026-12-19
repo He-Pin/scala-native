@@ -1028,18 +1028,24 @@ private[scalanative] object Lower {
         return (if (resultTy == nir.Type.Ptr) fastPtr
                 else conv(nir.Conv.Bitcast, resultTy, fastPtr, unwind))
       }
+      val evac = load(nir.Type.Byte, GCJadeEvacActive, unwind)
+      val isEvac = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+
+      val checkInHeapL = fresh()
+      val checkCSetL = fresh()
+      val slowL = fresh()
+      val doneL = fresh()
+      val merged = nir.Val.Local(fresh(), resultTy)
+
+      branch(isEvac, nir.Next(checkInHeapL), nir.Next.Label(doneL, Seq(loadedVal)))
+
+      label(checkInHeapL)
       val sizeTy = nir.Type.Size
       val addrInt = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
       val heapBase = load(sizeTy, GCJadeHeapBase, unwind)
       val heapSize = load(sizeTy, GCJadeHeapSize, unwind)
       val offset = bin(nir.Bin.Isub, sizeTy, addrInt, heapBase, unwind)
       val inHeap = comp(nir.Comp.Ult, sizeTy, offset, heapSize, unwind)
-
-      val checkCSetL = fresh()
-      val slowL = fresh()
-      val doneL = fresh()
-      val merged = nir.Val.Local(fresh(), resultTy)
-
       branch(inHeap, nir.Next(checkCSetL), nir.Next.Label(doneL, Seq(loadedVal)))
 
       label(checkCSetL)
@@ -3060,6 +3066,8 @@ private[scalanative] object Lower {
   val GCJadeRegionShift = nir.Val.Global(GCJadeRegionShiftName, nir.Type.Ptr)
   val GCJadeMarkingActiveName = Extern("scalanative_GC_jade_marking_active")
   val GCJadeMarkingActive = nir.Val.Global(GCJadeMarkingActiveName, nir.Type.Ptr)
+  val GCJadeEvacActiveName = Extern("scalanative_GC_jade_evac_active")
+  val GCJadeEvacActive = nir.Val.Global(GCJadeEvacActiveName, nir.Type.Ptr)
 
   val GCJadeLoadBarrierName = Extern("scalanative_GC_jade_load_barrier")
   val GCJadeLoadBarrierSig =
@@ -3166,6 +3174,7 @@ private[scalanative] object Lower {
     buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeCardTableName, nir.Type.Ptr, nir.Val.Null)
     buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeRegionShiftName, nir.Type.Size, nir.Val.Size(0))
     buf += nir.Defn.Var(nir.Attrs.None.withIsExtern(true), GCJadeMarkingActiveName, nir.Type.Byte, nir.Val.Byte(0))
+    buf += nir.Defn.Var(nir.Attrs.None.withIsExtern(true), GCJadeEvacActiveName, nir.Type.Byte, nir.Val.Byte(0))
     def noInlineExternDecl(
         name: nir.Global.Member,
         signature: nir.Type.Function

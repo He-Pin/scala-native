@@ -552,6 +552,21 @@ class LoweringTest extends CodeGenSpec {
         case _                  => false
       }
 
+    def hasJadeGlobalLoad(defns: Seq[nir.Defn], sym: String): Boolean =
+      defns.exists {
+        case d: nir.Defn.Define =>
+          d.insts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Load(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                  _
+                ) =>
+              n.sig.unmangled == nir.Sig.Extern(sym)
+            case _ => false
+          }
+        case _ => false
+      }
+
     lowered(
       entry = "Main",
       sources = sources,
@@ -560,6 +575,10 @@ class LoweringTest extends CodeGenSpec {
         .withOptimize(true)
         .withSemanticsConfig(_.withStrictExternCallSemantics(true))
     ) { defns =>
+      assertTrue(
+        "Jade GC must gate LVB on scalanative_GC_jade_evac_active fast path",
+        hasJadeGlobalLoad(defns, "scalanative_GC_jade_evac_active")
+      )
       assertTrue(
         "Jade GC must emit LVB slow-path call",
         hasJadeCall(defns, "scalanative_GC_jade_load_barrier")
@@ -601,6 +620,10 @@ class LoweringTest extends CodeGenSpec {
       sources = sources,
       setupConfig = _.withGC(build.GC.immix).withMultithreading(true)
     ) { defns =>
+      assertFalse(
+        "Immix GC must not emit Jade evac_active gate",
+        hasJadeGlobalLoad(defns, "scalanative_GC_jade_evac_active")
+      )
       assertFalse(
         "Immix GC must not emit Jade LVB",
         hasJadeCall(defns, "scalanative_GC_jade_load_barrier")
