@@ -75,6 +75,7 @@ class LinktimeConditionsSpec extends OptimizerSpec {
       s"$linktimeInfo.gc.isBoehm",
       s"$linktimeInfo.gc.isImmix",
       s"$linktimeInfo.gc.isCommix",
+      s"$linktimeInfo.gc.isJade",
       s"$linktimeInfo.gc.isNone",
       s"$linktimeInfo.contendedPaddingWidth"
     )

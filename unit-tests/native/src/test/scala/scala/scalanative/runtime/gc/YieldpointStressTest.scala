@@ -25,7 +25,7 @@ class YieldpointStressTest {
     AssumesHelper.assumeMultithreadingIsEnabled()
     assumeTrue(
       "requires Immix or Commix",
-      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix
+      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isJade
     )
   }
 

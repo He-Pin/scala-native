@@ -46,7 +46,7 @@ class GarbageCollectorConfigTest {
     )
   }
 
-  private val allGCs = Seq(GC.immix, GC.commix, GC.boehm, GC.none)
+  private val allGCs = Seq(GC.immix, GC.commix, GC.jade, GC.boehm, GC.none)
 
   // MemorySize
 
@@ -124,6 +124,10 @@ class GarbageCollectorConfigTest {
     assertEquals(
       defines(GC.immix) + "SCALANATIVE_GC_CONFIG_FREE_RATIO=0.5",
       defines(GC.commix)
+    )
+    assertEquals(
+      defines(GC.commix),
+      defines(GC.jade)
     )
     assertEquals(
       Set(

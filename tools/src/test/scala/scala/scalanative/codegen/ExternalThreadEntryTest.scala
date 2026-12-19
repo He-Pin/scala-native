@@ -156,7 +156,7 @@ class ExternalThreadEntryTest extends CodeGenSpec {
   }
 
   @Test def libraryBootstrapDoesNotPollAfterReleasingManagedState(): Unit =
-    for (gc <- Seq(build.GC.immix, build.GC.commix)) {
+    for (gc <- Seq(build.GC.immix, build.GC.commix, build.GC.jade)) {
       lowered(
         "Main",
         sources,

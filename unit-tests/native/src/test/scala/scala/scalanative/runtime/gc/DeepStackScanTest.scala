@@ -19,7 +19,7 @@ class DeepStackScanTest {
     AssumesHelper.assumeMultithreadingIsEnabled()
     assumeTrue(
       "requires Immix or Commix",
-      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix
+      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isJade
     )
     assumeTrue("weak references", LinktimeInfo.isWeakReferenceSupported)
     assumeTrue("Linux", LinktimeInfo.isLinux && !LinktimeInfo.isAndroid)

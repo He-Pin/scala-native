@@ -386,7 +386,7 @@ class LoweringTest extends CodeGenSpec {
 
   // Issue #122
   @Test def safepointPollDoesNotBreakTailCalls(): Unit =
-    for (gc <- Seq(build.GC.immix, build.GC.commix))
+    for (gc <- Seq(build.GC.immix, build.GC.commix, build.GC.jade))
       lowered(
         entry = "Main",
         sources = Map(
@@ -512,5 +512,103 @@ class LoweringTest extends CodeGenSpec {
           )
         }
       } finally Files.deleteIfExists(output)
+  }
+
+  @Test def jadeGCEmitsLoadAndWriteBarriersOnlyForJade(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|final class Box(var value: AnyRef)
+           |object Main {
+           |  @noinline def allocFresh(v: AnyRef): Box = new Box(v)
+           |  @noinline def copyRefs(src: Array[AnyRef], dst: Array[AnyRef]): Unit =
+           |    System.arraycopy(src, 0, dst, 0, src.length)
+           |  @noinline def swap(b: Box, next: AnyRef): AnyRef = {
+           |    val prev = b.value
+           |    b.value = next
+           |    prev
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val b = allocFresh("a")
+           |    val a1 = Array[AnyRef](b)
+           |    val a2 = new Array[AnyRef](1)
+           |    copyRefs(a1, a2)
+           |    println(swap(b, "b"))
+           |  }
+           |}""".stripMargin
+    )
+    def hasJadeCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+    def hasJadeCall(defns: Seq[nir.Defn], sym: String): Boolean =
+      defns.exists {
+        case d: nir.Defn.Define => hasJadeCallIn(d.insts, sym)
+        case _                  => false
+      }
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.jade)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withSemanticsConfig(_.withStrictExternCallSemantics(true))
+    ) { defns =>
+      assertTrue(
+        "Jade GC must emit LVB slow-path call",
+        hasJadeCall(defns, "scalanative_GC_jade_load_barrier")
+      )
+      assertTrue(
+        "Jade GC must emit SATB pre-write barrier slow-path call",
+        hasJadeCall(defns, "scalanative_GC_jade_satb_barrier")
+      )
+      val allocFreshInsts = mainMethod(
+        defns,
+        "allocFresh",
+        Seq(nir.Rt.Object, nir.Type.Ref(nir.Global.Top("Box")))
+      )
+      assertFalse(
+        "Jade GC must elide write barrier on freshly allocated young Classalloc",
+        hasJadeCallIn(allocFreshInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      // Under strictExternCallSemantics (PR #5540), scalanative_GC_jade_*
+      // helpers must NOT switch the mutator to Unmanaged mid-arraycopy.
+      val arrayCopyDefns = defns.collect {
+        case d: nir.Defn.Define
+            if hasJadeCallIn(d.insts, "scalanative_GC_jade_arraycopy_refs") =>
+          d
+      }
+      assertTrue(
+        "Expected scalanative_GC_jade_arraycopy_refs call in lowered program",
+        arrayCopyDefns.nonEmpty
+      )
+      arrayCopyDefns.foreach { d =>
+        assertFalse(
+          s"${d.name.show} must not switch mutator state around Jade arraycopy_refs",
+          hasJadeCallIn(d.insts, "scalanative_GC_set_mutator_thread_state")
+        )
+      }
+    }
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.immix).withMultithreading(true)
+    ) { defns =>
+      assertFalse(
+        "Immix GC must not emit Jade LVB",
+        hasJadeCall(defns, "scalanative_GC_jade_load_barrier")
+      )
+      assertFalse(
+        "Immix GC must not emit Jade SATB barrier",
+        hasJadeCall(defns, "scalanative_GC_jade_satb_barrier")
+      )
+    }
   }
 }
