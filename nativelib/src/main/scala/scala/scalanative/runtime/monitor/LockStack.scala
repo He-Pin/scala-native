@@ -164,9 +164,15 @@ private[runtime] object LockStack {
   /** Enough for the nesting of most programs, see `LockStack.grow`. */
   @alwaysinline def InitialCapacity = 8
 
-  /** The identity hash code of an object, the key of its monitor. */
+  /** The identity hash code of an object, the key of its monitor. Pins `obj`
+   *  for moving GCs (Jade, Sticky Immix) when a lock inflates so its
+   *  MonitorTable key remains invariant; uncontended lightweight locks never
+   *  reach here and keep their objects freely movable.
+   */
   @alwaysinline def hashOf(obj: Object): Int = {
-    val address = castRawPtrToLong(castObjectToRawPtr(obj))
+    val ptr = castObjectToRawPtr(obj)
+    GC.pin(ptr)
+    val address = castRawPtrToLong(ptr)
     (address ^ (address >>> 32)).toInt
   }
 

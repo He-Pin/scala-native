@@ -32,6 +32,7 @@ import scalanative.unsigned._
 import scalanative.annotation.alwaysinline
 import scala.scalanative.memory.SafeZone
 import scala.scalanative.runtime.Intrinsics._
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 
 sealed abstract class Array[T]
@@ -112,8 +113,17 @@ object Array {
     } else {
       val fromPtr = from.atRawUnsafe(fromPos)
       val toPtr   = to.atRawUnsafe(toPos)
-      val size    = to.stride * len
-      ffi.memmove(toPtr, fromPtr, castIntToRawSizeUnsigned(size))
+      if (LinktimeInfo.gc.isJade) {
+        if (to.isInstanceOf[ObjectArray]) {
+          GC.arraycopyRefs(toPtr, fromPtr, castIntToRawSizeUnsigned(len))
+        } else {
+          val size = to.stride * len
+          ffi.memmove(toPtr, fromPtr, castIntToRawSizeUnsigned(size)): Unit
+        }
+      } else {
+        val size    = to.stride * len
+        ffi.memmove(toPtr, fromPtr, castIntToRawSizeUnsigned(size)): Unit
+      }
     }
   }
 
@@ -761,11 +771,19 @@ final class ObjectArray private () extends Array[Object] {
     val arrcls  = classOf[ObjectArray]
     val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(castRawSizeToInt(Intrinsics.sizeOf[RawPtr])))
     val src     = castObjectToRawPtr(this)
-    ffi.memcpy(
-      elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
-      elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-      castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
-    )
+    if (LinktimeInfo.gc.isJade) {
+      GC.arraycopyRefs(
+        elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
+        elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+        castIntToRawSizeUnsigned(length)
+      )
+    } else {
+      ffi.memcpy(
+        elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
+        elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
+        castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
+      ): Unit
+    }
     val array = castRawPtrToObject(arr).asInstanceOf[ObjectArray]
     array
   }
@@ -801,8 +819,12 @@ object ObjectArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      val size = castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
-      ffi.memcpy(dst, src, size): Unit
+      if (LinktimeInfo.gc.isJade) {
+        GC.arraycopyRefs(dst, src, castIntToRawSizeUnsigned(length))
+      } else {
+        val size = castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
+        ffi.memcpy(dst, src, size): Unit
+      }
     }
     arr
   }

@@ -1,5 +1,6 @@
 package scala.scalanative.runtime
 
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 import scala.scalanative.runtime.Intrinsics._
 import scala.scalanative.runtime._
@@ -11,7 +12,9 @@ private[runtime] class _Object {
     this eq that
 
   @inline def __hashCode(): scala.Int = {
-    val addr = castRawPtrToLong(castObjectToRawPtr(this))
+    val ptr = castObjectToRawPtr(this)
+    GC.pin(ptr)
+    val addr = castRawPtrToLong(ptr)
     addr.toInt ^ (addr >> 32).toInt
   }
 
@@ -55,6 +58,9 @@ private[runtime] class _Object {
       if (isMultithreadingEnabled) {
         // Reset object monitor
         storeInt(elemRawPtr(clone, MemoryLayout.Object.LockWordOffset), 0)
+      }
+      if (LinktimeInfo.gc.isJade) {
+        GC.cloneBarrier(clone, src, Intrinsics.castIntToRawSizeUnsigned(size))
       }
       castRawPtrToObject(clone).asInstanceOf[_Object]
     case _ =>

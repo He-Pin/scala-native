@@ -153,6 +153,8 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
       if (buf.length == 0) {
         stream.nextIn = Inflater.empty.at(off)
       } else {
+        scala.scalanative.runtime.GC
+          .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(buf))
         stream.nextIn = buf.at(off)
       }
       stream.availableIn = nbytes.toUInt
@@ -210,6 +212,8 @@ class Inflater(noHeader: Boolean) extends AutoCloseable {
 private object Inflater {
   // Used when we try to read to a zero-sized array.
   val empty = new Array[Byte](1)
+  scala.scalanative.runtime.GC
+    .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(empty))
 
   def createStream(noHeader: Boolean): zlib#z_streamp = {
     val stream = stdlib

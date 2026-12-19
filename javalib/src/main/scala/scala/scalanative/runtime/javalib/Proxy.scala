@@ -35,6 +35,8 @@ object Proxy {
     GC.WeakSlots.register(slots, count)
   def GC_WeakSlots_unregister(slots: RawPtr): Unit =
     GC.WeakSlots.unregister(slots)
+  def GC_pin(obj: RawPtr): Unit = GC.pin(obj)
+  def GC_satbKeepAlive(ref: RawPtr): Unit = GC.satbKeepAlive(ref)
 
   def stringListSection(): RawPtr = StaticRoots.stringListSection()
 

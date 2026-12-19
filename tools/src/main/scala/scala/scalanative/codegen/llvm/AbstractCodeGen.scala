@@ -298,7 +298,13 @@ private[codegen] abstract class AbstractCodeGen(
         case v: ir.Global.Variable =>
           moduleBuilder.variable(v.name, v.valueType, v.isConstant, v.attrs)
         case f: ir.Global.Function =>
-          moduleBuilder.function(f.name, f.valueType, f.attributeList, f.attrs)
+          moduleBuilder.function(
+            f.name,
+            f.valueType,
+            f.attributeList,
+            f.attrs,
+            f.callingConv
+          )
         case _ => unreachable
       }
   }
@@ -343,6 +349,33 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
+  // Slow-path Jade barrier C entrypoints keep caller-saved registers intact
+  // (`preserve_mostcc`) and are marked `cold` so inlined fast paths do not
+  // spill registers across barrier checks (inspired by PR #5292).
+  // Must match `JADE_BARRIER_SLOW_PATH` in `gc/jade/JadeBarrier.h`.
+  private lazy val barrierPreservesMost: Boolean =
+    !targetsWindows &&
+      (meta.buildConfig.targetsAarch64 || meta.buildConfig.targetsX86_64)
+
+  private def isJadeColdSlowPathSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_jade_load_barrier" ||
+      mn == "scalanative_GC_jade_satb_barrier" ||
+      mn == "scalanative_GC_jade_pin"
+
+  private def callingConvForSymbol(mn: String): ir.CallingConv =
+    if (barrierPreservesMost && isJadeColdSlowPathSymbol(mn))
+      ir.CallingConv.PreserveMost
+    else ir.CallingConv.C
+
+  private def isJadeInvariantGlobal(g: nir.Global): Boolean =
+    platform.useJadeGCBarriers && (
+      g == Lower.GCJadeHeapBaseName ||
+      g == Lower.GCJadeHeapSizeName ||
+      g == Lower.GCJadeCSetTableName ||
+      g == Lower.GCJadeCardTableName ||
+      g == Lower.GCJadeRegionShiftName
+    )
+
   private def functionDeclaration(
       mn: String,
       attrs: nir.Attrs,
@@ -351,8 +384,8 @@ private[codegen] abstract class AbstractCodeGen(
     ir.Global.Function(
       mn,
       functionType(sig),
-      ir.CallingConv.C,
-      functionAttrs(attrs, sig.ret, isDecl = true),
+      callingConvForSymbol(mn),
+      functionAttrs(mn, attrs, sig.ret, isDecl = true),
       ir.Value.None,
       ir.MetadataRef.None,
       ir.GlobalAttrs.default,
@@ -360,12 +393,16 @@ private[codegen] abstract class AbstractCodeGen(
     )
 
   private def functionAttrs(
+      mn: String,
       attrs: nir.Attrs,
       retty: nir.Type,
       isDecl: Boolean
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
+    if (isDecl && isJadeColdSlowPathSymbol(mn)) {
+      add(ir.AttributeKind.Cold)
+    }
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
@@ -438,6 +475,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   // The metadata of loads of references: `!{}`, and `!{i64 <size>}` by size
   private var nonNullNode = ir.MetadataRef.None
+  private var invariantLoadNode = ir.MetadataRef.None
   private val dereferenceableNodes = new ir.LongIntMap()
 
   private def loadedReferenceNodes(refty: nir.Type.RefKind): Unit = {
@@ -970,8 +1008,8 @@ private[codegen] abstract class AbstractCodeGen(
       ir.Global.Function(
         mn,
         functionType(sig),
-        ir.CallingConv.C,
-        functionAttrs(attrs, retty, isDecl),
+        callingConvForSymbol(mn),
+        functionAttrs(mn, attrs, retty, isDecl),
         // Only with landing pads, or the unwinder calls it in every frame
         defn match {
           case defn: nir.Defn.Define if defn.hasUnwind => os.personality
@@ -1385,9 +1423,21 @@ private[codegen] abstract class AbstractCodeGen(
           align = align,
           ordering = atomicOrdering
         )
-        if (!isAtomic) ty match {
-          case refty: nir.Type.RefKind => loadedReferenceNodes(refty)
-          case _                       => ()
+        if (!isAtomic) {
+          ty match {
+            case refty: nir.Type.RefKind => loadedReferenceNodes(refty)
+            case _                       => ()
+          }
+          ptr match {
+            case nir.Val.Global(g, _) if isJadeInvariantGlobal(g) =>
+              if (invariantLoadNode.isNone)
+                invariantLoadNode = moduleBuilder.metadata.inlineTuple()
+              functionBuilder.attach(
+                ir.MetadataKind.InvariantLoad,
+                invariantLoadNode
+              )
+            case _ => ()
+          }
         }
         genDbgLine(inst.pos, inst.scopeId)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
@@ -1456,6 +1506,11 @@ private[codegen] abstract class AbstractCodeGen(
     def genDbgPosition() = dbgLocation(srcPos, scopeId)
 
     val nir.Op.Call(ty, pointee, args) = call
+    val callConv = pointee match {
+      case nir.Val.Global(m: nir.Global.Member, _) =>
+        callingConvForSymbol(mangled(m))
+      case _ => ir.CallingConv.C
+    }
 
     def genCallTo(callee: ir.Value): Unit = {
       val nir.Type.Function(argtys, retty) = ty
@@ -1489,7 +1544,8 @@ private[codegen] abstract class AbstractCodeGen(
             callee,
             new ir.Values(values),
             result(),
-            attrs
+            attrs,
+            callingConv = callConv
           )
           genDbgPosition()
         case _ =>
@@ -1502,7 +1558,8 @@ private[codegen] abstract class AbstractCodeGen(
             normal,
             target(unwind),
             result(),
-            attrs
+            attrs,
+            callingConv = callConv
           )
           genDbgPosition()
           functionBuilder.startBlock(normal)

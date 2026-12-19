@@ -231,6 +231,37 @@ object GC {
   @name("scalanative_reachability_fence")
   private[scalanative] def reachabilityFence(obj: AnyRef): Unit = extern
 
+  /** Pins an object at its current address for moving collectors (e.g. Jade).
+   *  Code generation drops calls to this function for non-moving collectors.
+   */
+  @noinline
+  @name("scalanative_GC_pin")
+  def pin(obj: RawPtr): Unit = extern
+
+  /** Jade GC barrier-aware reference array copy (supports overlapping ranges).
+   */
+  @noinline
+  @name("scalanative_GC_jade_arraycopy_refs")
+  private[runtime] def arraycopyRefs(
+      dst: RawPtr,
+      src: RawPtr,
+      count: RawSize
+  ): Unit = extern
+
+  /** Jade GC post-clone barrier for shallow object copies. */
+  @noinline
+  @name("scalanative_GC_jade_clone_barrier")
+  private[runtime] def cloneBarrier(
+      dst: RawPtr,
+      src: RawPtr,
+      size: RawSize
+  ): Unit = extern
+
+  /** Jade GC SATB keep-alive barrier for WeakReference/SoftReference.get(). */
+  @noinline
+  @name("scalanative_GC_jade_satb_keep_alive")
+  private[runtime] def satbKeepAlive(ref: RawPtr): Unit = extern
+
   /** Weak and phantom referents under Boehm, see java.lang.ref.Reference */
   @extern object Boehm {
     @name("scalanative_GC_weak_ref_init")

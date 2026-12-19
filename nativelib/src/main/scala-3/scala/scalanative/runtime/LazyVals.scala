@@ -27,6 +27,7 @@ private object LazyVals {
 
   private def getMonitor(bitMap: RawPtr, fieldId: Int = 0) = {
     import LazyValsState._
+    GC.pin(bitMap)
     var id = (castRawPtrToInt(bitMap) + fieldId) % base
     if (id < 0) id += base
     monitors(id)

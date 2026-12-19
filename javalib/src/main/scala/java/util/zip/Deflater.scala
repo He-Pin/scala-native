@@ -169,6 +169,8 @@ class Deflater(private var compressLevel: Int, noHeader: Boolean)
       if (buf.length == 0) {
         stream.nextIn = Deflater.empty.at(off)
       } else {
+        scala.scalanative.runtime.GC
+          .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(buf))
         stream.nextIn = buf.at(off)
       }
       stream.availableIn = nbytes.toUInt
@@ -222,6 +224,8 @@ object Deflater {
   final val SYNC_FLUSH: Int = zlib.Z_SYNC_FLUSH
 
   private final val empty: Array[Byte] = new Array[Byte](1)
+  scala.scalanative.runtime.GC
+    .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(empty))
 
   private final val STUB_INPUT_BUFFER: Array[Byte] = new Array[Byte](0)
 

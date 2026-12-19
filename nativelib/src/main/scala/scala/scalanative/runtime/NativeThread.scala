@@ -116,7 +116,7 @@ trait NativeThread {
     state = previous
 
   if (isMainThread) {
-    TLS.assignCurrentThread(thread, this)
+    NativeThread.assignCurrentThread(thread, this)
     osThreadId = TLS.currentOSThreadId()
     state = State.Running
     bindGCThreadHandle()
@@ -265,9 +265,20 @@ object NativeThread {
 
   @alwaysinline def currentThread: Thread = TLS.currentThread
   @alwaysinline def setCurrentThread(thread: Thread): Unit = {
-    TLS.assignCurrentThread(thread, currentNativeThread)
+    assignCurrentThread(thread, currentNativeThread)
   }
   @alwaysinline def currentNativeThread: NativeThread = TLS.currentNativeThread
+
+  /** C thread locals (currentThread, currentNativeThread, currentLockStack) are
+   *  scanned directly by Jade GC at safepoints via scalanative_tls_gc_slots so
+   *  short-lived virtual threads are never permanently pinned.
+   */
+  private[runtime] def assignCurrentThread(
+      thread: Thread,
+      nativeThread: NativeThread
+  ): Unit = {
+    TLS.assignCurrentThread(thread, nativeThread)
+  }
 
   /** True inside a Scala callback entered from native code; a VT must not
    *  unmount there.
@@ -278,7 +289,7 @@ object NativeThread {
   // Adoption is called only after the C attachment layer has admitted the
   // current OS thread. It creates no OS worker and installs no stack guards.
   def bindExternalThread(nativeThread: NativeThread): Unit = {
-    TLS.assignCurrentThread(nativeThread.thread, nativeThread)
+    assignCurrentThread(nativeThread.thread, nativeThread)
     nativeThread.osThreadId = TLS.currentOSThreadId()
     nativeThread.state = State.Running
     nativeThread.bindGCThreadHandle()
@@ -293,10 +304,10 @@ object NativeThread {
    *  before [[bindExternalThread]].
    */
   def bindProvisionalExternalThread(thread: Thread): Unit =
-    TLS.assignCurrentThread(thread, null)
+    assignCurrentThread(thread, null)
 
   def clearProvisionalExternalThread(): Unit =
-    TLS.assignCurrentThread(null, null)
+    assignCurrentThread(null, null)
 
   @nowarn("msg=Catching Throwable")
   def releaseExternalThread(nativeThread: NativeThread): Int =
@@ -319,7 +330,10 @@ object NativeThread {
     getMonitor(obj.asInstanceOf[_Object]).isLockedBy(currentThread)
   } else false
 
-  def threadRoutineArgs(thread: NativeThread): ThreadRoutineArg = thread
+  def threadRoutineArgs(thread: NativeThread): ThreadRoutineArg = {
+    GC.pin(Intrinsics.castObjectToRawPtr(thread))
+    thread
+  }
 
   object Registry {
     // Replace with ConcurrentHashMap when thread-safe
@@ -374,7 +388,7 @@ object NativeThread {
   private[runtime] def threadEntryPoint(nativeThread: NativeThread): RawPtr = {
     import nativeThread.thread
     val stackBottom = Intrinsics.stackalloc[Int]()
-    TLS.assignCurrentThread(thread, nativeThread)
+    assignCurrentThread(thread, nativeThread)
     nativeThread.osThreadId = TLS.currentOSThreadId()
     TLS.setupCurrentThreadInfo(
       stackBottom = stackBottom,
