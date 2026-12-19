@@ -29,6 +29,11 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator);
 bool JadeCollector_CollectFullSTW(JadeHeap *heap, bool callerIsMutator,
                                   bool clearSoftRefs);
 
+// Deduplicated OOM fallback Full STW GC: skips redundant back-to-back STW Full
+// GCs when a sibling stalled mutator already ran one and freed regions.
+bool JadeCollector_CollectFullSTWOnOOM(JadeHeap *heap,
+                                       uint64_t expectedFullGcCount);
+
 // Unified collection entry point (e.g. System.gc() or allocation pressure).
 void JadeCollector_CollectExplicit(JadeHeap *heap);
 

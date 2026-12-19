@@ -44,10 +44,11 @@ typedef struct JadeRegion {
     _Atomic(uint32_t) permanentPinCount;
     _Atomic(uint8_t) cyclePinned;
 
-    // Generational age (for young survivor regions) and group assignment (-1 or
-    // 0..15).
-    uint8_t age;
+    // Generational age (for young survivor regions), group assignment (-1 or
+    // 0..15), and idle Old-GC survival counter for physical page decay.
+    _Atomic(uint8_t) age;
     _Atomic(int8_t) groupId;
+    uint8_t idleCycles;
 
     // Number of regions spanned (1 for normal regions, >= 1 for humongous
     // start).
@@ -55,7 +56,16 @@ typedef struct JadeRegion {
 
     // Intrusive free-list next index (UINT32_MAX = none).
     uint32_t nextFree;
+
+    // High-water mark of potentially dirty bytes [base, dirtyLimit) from prior
+    // lifecycles. Bytes in [dirtyLimit, end) are guaranteed OS-zeroed; mutator
+    // TLAB/humongous allocations lazily zero [cur, min(end, dirtyLimit))
+    // outside STW so Finish-Young / Finish-Group pauses never memset pages.
+    _Atomic(uintptr_t) dirtyLimit;
 } JadeRegion;
+
+_Static_assert(sizeof(JadeRegion) == 64,
+               "JadeRegion descriptor must fit in a single 64-byte cache line");
 
 static inline bool JadeRegion_IsPinned(const JadeRegion *r) {
     return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >

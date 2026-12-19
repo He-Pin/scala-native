@@ -468,8 +468,8 @@ static void test_young_gc_and_pinning(void) {
 // Reclamation
 // =============================================================================
 static NOINLINE void scrubStackFrame(void) {
-    volatile uintptr_t zeroes[64];
-    for (int i = 0; i < 64; i++)
+    volatile uintptr_t zeroes[256];
+    for (int i = 0; i < 256; i++)
         zeroes[i] = 0;
     (void)zeroes;
 }
@@ -1709,6 +1709,240 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
            JADE_CACHE_LINE_SIZE, (int)popped, N_ITEMS);
 }
 
+// =============================================================================
+// Test 15: Out-of-STW Lazy Slice Zeroing (dirtyLimit), Physical Decay &
+//          In-Place Tenuring of Pinned Young Regions
+// =============================================================================
+static NOINLINE void dirtyAndDiscardLifecycles(void) {
+    // Lifecycle 1: dirty 120KB across TLAB slices with 0xCD pattern.
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int i = 0; i < 15; i++) {
+        ArrayHeader *arr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 8000, 1);
+        uint8_t *bytes = (uint8_t *)(arr + 1);
+        for (int b = 0; b < 8000; b++) {
+            assert(bytes[b] == 0);
+            bytes[b] = 0xCD;
+        }
+    }
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+
+    // Lifecycle 2: dirty only 24KB in recycled region, then collect so
+    // monotonic dirtyLimit must still preserve the 120KB dirty high-water mark!
+    for (int i = 0; i < 3; i++) {
+        ArrayHeader *arr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 8000, 1);
+        uint8_t *bytes = (uint8_t *)(arr + 1);
+        for (int b = 0; b < 8000; b++) {
+            assert(bytes[b] == 0);
+            bytes[b] = 0xAB;
+        }
+    }
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+
+    // Exercise background physical page decay across 3 cycles.
+    JadeHeap_DecayFreeRegions(&jadeHeap);
+    JadeHeap_DecayFreeRegions(&jadeHeap);
+    JadeHeap_DecayFreeRegions(&jadeHeap);
+
+    // Lifecycle 3: allocate 160KB of fresh ByteArrays + Humongous ByteArray
+    // and assert 100% zeroed memory everywhere.
+    for (int i = 0; i < 20; i++) {
+        ArrayHeader *arr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 8000, 1);
+        uint8_t *bytes = (uint8_t *)(arr + 1);
+        for (int b = 0; b < 8000; b++) {
+            assert(bytes[b] == 0);
+            bytes[b] = 0x5A;
+        }
+    }
+    ArrayHeader *hum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 300000, 1);
+    uint8_t *hbytes = (uint8_t *)(hum + 1);
+    for (int b = 0; b < 300000; b++) {
+        assert(hbytes[b] == 0);
+        hbytes[b] = 0x77;
+    }
+}
+
+static NOINLINE uint32_t setupPinnedYoungWithChild(_Atomic(uintptr_t) *rootSlot,
+                                                   uintptr_t *outChildOrigXor) {
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *pinnedParent = allocNode(151501ULL);
+    scalanative_GC_jade_pin(pinnedParent);
+    uint32_t parentRegion =
+        JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)pinnedParent);
+    assert(atomic_load(&jadeHeap.regions[parentRegion].state) ==
+           JADE_REGION_YOUNG);
+    assert(atomic_load(&jadeHeap.regions[parentRegion].permanentPinCount) == 1);
+
+    // Put child in a separate unpinned Young region so Young GC evacuates
+    // child while tenuring pinnedParent's region in-place to JADE_REGION_OLD.
+    // Mask child's raw address on the caller's stack so conservative stack
+    // scanning does not cycle-pin childRegion.
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *child = allocNode(151502ULL);
+    uint32_t childRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)child);
+    assert(childRegion != parentRegion);
+    *outChildOrigXor = (uintptr_t)child ^ 0x5A5A5A5A5A5A5A5AULL;
+
+    jadeStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, child);
+    jadeStoreRef(rootSlot, pinnedParent);
+    return parentRegion;
+}
+
+static NOINLINE void verifyPinnedTenuredAndChild(_Atomic(uintptr_t) *rootSlot,
+                                                 uint32_t parentRegion,
+                                                 uintptr_t childOrigXor) {
+    assert(atomic_load(&jadeHeap.regions[parentRegion].state) ==
+           JADE_REGION_OLD);
+    TestNode *parentAfter = (TestNode *)jadeLoadRef(rootSlot);
+    verifyNode(parentAfter, 151501ULL);
+    TestNode *childAfter =
+        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parentAfter->next);
+    verifyNode(childAfter, 151502ULL);
+    assert((uintptr_t)childAfter != (childOrigXor ^ 0x5A5A5A5A5A5A5A5AULL));
+}
+
+static void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
+    printf("[Test 15] Lazy Slice Zeroing (dirtyLimit), Physical Decay & "
+           "In-Place Pinned Young Tenuring...\n");
+    dirtyAndDiscardLifecycles();
+    scrubStackFrame();
+    JadeCollector_CollectOld(&jadeHeap, true);
+
+    static _Atomic(uintptr_t) pinnedRoot = 0;
+    scalanative_GC_add_roots(&pinnedRoot, &pinnedRoot + 1);
+    uintptr_t childOrigXor = 0;
+    uint32_t parentRegion =
+        setupPinnedYoungWithChild(&pinnedRoot, &childOrigXor);
+    scrubStackFrame();
+
+    JadeCollector_CollectYoung(&jadeHeap, true);
+
+    // Pinned Young region must promote in-place to JADE_REGION_OLD so it never
+    // causes csetCount=0 Young GC thrashing, while its unpinned Young child was
+    // evacuated and updated via parallel card scanning.
+    verifyPinnedTenuredAndChild(&pinnedRoot, parentRegion, childOrigXor);
+
+    // Drop pinnedRoot -> Old GC must clear permanentPinCount and reclaim it.
+    atomic_store(&pinnedRoot, 0);
+    scalanative_GC_remove_roots(&pinnedRoot, &pinnedRoot + 1);
+    scrubStackFrame();
+    JadeCollector_CollectOld(&jadeHeap, true);
+    assert(atomic_load(&jadeHeap.regions[parentRegion].permanentPinCount) == 0);
+
+    printf(
+        "  PASS (multi-lifecycle zeroing + decay + in-place pinned Young->Old "
+        "tenuring verified)\n");
+}
+
+// =============================================================================
+// Test 16: Intra-Group Cycle-Pinned Old Region Peer Reference Updating
+// =============================================================================
+// Reproduces the exact Phase 3/4 edge case where R_src and R_dst are placed in
+// the SAME Old Group g during Phase 2, then R_src is skipped out of CSET_OLD
+// at Init-Group-g due to conservative root pinning while R_dst is evacuated
+// and reclaimed. groupRSets[g] MUST include intra-group cross-region cards so
+// Phase 4.3 updates R_src -> R_dst pointers before R_dst is freed.
+static NOINLINE void captureOldPairRegions(_Atomic(uintptr_t) *rootSlot,
+                                           uint32_t *outSrcRegion,
+                                           uint32_t *outDstRegion,
+                                           uintptr_t *outChildOrigXor) {
+    TestNode *p = (TestNode *)jadeLoadRef(rootSlot);
+    verifyNode(p, 161601ULL);
+    TestNode *c = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&p->next);
+    verifyNode(c, 161602ULL);
+    *outSrcRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)p);
+    *outDstRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)c);
+    *outChildOrigXor = (uintptr_t)c ^ 0xA5A5A5A5A5A5A5A5ULL;
+    // Clear parent's card so Phase 4.3 relies strictly on CRDT -> groupRSets[g]
+    // (NOT oldDeltaCards) to discover parent -> child.
+    size_t pCard = JadeHeap_CardIndex(&jadeHeap, (uintptr_t)p);
+    jadeHeap.cardTable[pCard] = 0;
+}
+
+static NOINLINE void verifyIntraGroupUpdated(_Atomic(uintptr_t) *rootSlot,
+                                             uint32_t srcRegion,
+                                             uint32_t dstRegion,
+                                             uintptr_t childOrigXor) {
+    TestNode *p = (TestNode *)jadeLoadRef(rootSlot);
+    verifyNode(p, 161601ULL);
+    assert(JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)p) == srcRegion);
+    TestNode *c = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&p->next);
+    verifyNode(c, 161602ULL);
+    uintptr_t origChild = childOrigXor ^ 0xA5A5A5A5A5A5A5A5ULL;
+    assert((uintptr_t)c != origChild);
+    assert(JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)c) != dstRegion);
+    assert(atomic_load(&jadeHeap.regions[dstRegion].state) != JADE_REGION_OLD);
+}
+
+static NOINLINE void allocAndAttachChild(_Atomic(uintptr_t) *rootSlot) {
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *pCur = (TestNode *)jadeLoadRef(rootSlot);
+    TestNode *c0 = allocNode(161602ULL);
+    jadeStoreRef((_Atomic(uintptr_t) *)&pCur->next, c0);
+}
+
+static void test_intragroup_pinned_old_region_updates_peer_refs(void) {
+    printf("[Test 16] Intra-Group Pinned Old Region Peer Reference "
+           "Updating...\n");
+    static _Atomic(uintptr_t) intraGroupRoot = 0;
+    scalanative_GC_add_roots(&intraGroupRoot, &intraGroupRoot + 1);
+
+    // Promote parent and child into two distinct unpinned Old regions.
+    {
+        JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        TestNode *p0 = allocNode(161601ULL);
+        jadeStoreRef(&intraGroupRoot, p0);
+    }
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    // p0 is cycle-pinned during Young GCs by intraGroupRoot, so in-place
+    // tenuring promotes p0's region to OLD after JADE_PROMOTION_AGE cycles.
+    // Now allocate child in a fresh Young region (in a NOINLINE frame so child
+    // is never left on our stack), store into parent, and promote child into a
+    // SECOND distinct Old region via 2 Young GCs.
+    allocAndAttachChild(&intraGroupRoot);
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+
+    uint32_t srcRegion = 0, dstRegion = 0;
+    uintptr_t childOrigXor = 0;
+    captureOldPairRegions(&intraGroupRoot, &srcRegion, &dstRegion,
+                          &childOrigXor);
+    assert(atomic_load(&jadeHeap.regions[srcRegion].state) == JADE_REGION_OLD);
+    assert(atomic_load(&jadeHeap.regions[dstRegion].state) == JADE_REGION_OLD);
+    assert(srcRegion != dstRegion);
+    assert(atomic_load(&jadeHeap.regions[srcRegion].permanentPinCount) == 0);
+    assert(atomic_load(&jadeHeap.regions[dstRegion].permanentPinCount) == 0);
+    scrubStackFrame();
+
+    // CollectOld places both low-occupancy unpinned Old regions into Group 0.
+    // Init-Group-0 cycle-pins srcRegion (via intraGroupRoot) while arming
+    // dstRegion in CSET_OLD. Phase 4.3 must update parent->next to dstRegion's
+    // To-Space copy via groupRSets[0] before Finish-Group-0 reclaims dstRegion.
+    JadeCollector_CollectOld(&jadeHeap, true);
+
+    // Overwrite freed regions with fresh allocations to catch any dangling ref.
+    dirtyAndDiscardLifecycles();
+    verifyIntraGroupUpdated(&intraGroupRoot, srcRegion, dstRegion,
+                            childOrigXor);
+
+    atomic_store(&intraGroupRoot, 0);
+    scalanative_GC_remove_roots(&intraGroupRoot, &intraGroupRoot + 1);
+    scrubStackFrame();
+    JadeCollector_CollectOld(&jadeHeap, true);
+    printf("  PASS (intra-group pinned R%u -> evacuated R%u reference updated "
+           "cleanly)\n",
+           srcRegion, dstRegion);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -1747,6 +1981,8 @@ int main(void) {
     printf("[Test 13] Lock-Free Admit skipped (MT disabled)\n");
 #endif
     test_pr5792_alignment_workstack_and_recoverable_oom();
+    test_lazy_slice_zeroing_and_pinned_young_tenuring();
+    test_intragroup_pinned_old_region_updates_peer_refs();
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

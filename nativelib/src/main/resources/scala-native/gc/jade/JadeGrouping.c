@@ -127,9 +127,14 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
         }
         size_t liveBytes =
             atomic_load_explicit(&r->liveBytes, memory_order_acquire);
-        // Regions with 0 live bytes are reclaimed immediately right after final
-        // mark without evacuation, so only regions with liveBytes > 0 need
-        // copying.
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
+        if (top > tams) {
+            liveBytes += (size_t)(top - tams);
+        }
+        // Regions with 0 live bytes (and top == tams) are reclaimed immediately
+        // right after final mark without evacuation, so only regions with
+        // liveBytes > 0 need copying.
         if (liveBytes == 0) {
             continue;
         }
@@ -161,6 +166,8 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
     // Lines 10-37: Partition tracked regions into collection groups.
     uint32_t cursor = 0;
     uint32_t groupSize = 0;
+    int64_t simulatedFreeBytes = (int64_t)estimatedFreeBytes;
+    bool needHandOverHandScale = false;
 
     while (cursor < trackedCount && plan->groupCount < maxGroups) {
         JadeGroup *group = &plan->groups[plan->groupCount];
@@ -183,6 +190,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
                         atomic_store_explicit(&input->regions[entry.id].groupId,
                                               0, memory_order_release);
                         cursor++;
+                        remainingFree = 0;
                     }
                     break;
                 }
@@ -196,9 +204,13 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
             if (groupSize == 0) {
                 break;
             }
-        } else {
-            // Lines 25-31: Constructing subsequent groups with fixed
-            // group_size.
+            needHandOverHandScale =
+                ((uint64_t)groupSize * (uint64_t)maxGroups < trackedCount);
+            simulatedFreeBytes =
+                remainingFree + (int64_t)group->count * (int64_t)regionSize;
+        } else if (!needHandOverHandScale) {
+            // Lines 25-31: Fixed group_size covers all tracked regions within
+            // maxGroups.
             while (group->count < groupSize && cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor++];
                 JadeGroup_Add(group, entry.id, entry.liveBytes);
@@ -206,6 +218,33 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
                                       (int8_t)plan->groupCount,
                                       memory_order_release);
             }
+        } else {
+            // Hand-over-hand expansion when initial free regions were tight:
+            // each finished group replenishes simulatedFreeBytes so subsequent
+            // groups scale up and compact all fragmented regions in 1 cycle.
+            uint32_t groupsLeft = maxGroups - plan->groupCount;
+            uint32_t remRegions = trackedCount - cursor;
+            uint32_t targetCount = (remRegions + groupsLeft - 1U) / groupsLeft;
+            if (targetCount < groupSize)
+                targetCount = groupSize;
+            int64_t remainingFree = simulatedFreeBytes;
+            while (group->count < targetCount && cursor < trackedCount) {
+                TrackedRegionEntry entry = tracked[cursor];
+                if (group->count > 0 &&
+                    remainingFree < (int64_t)entry.liveBytes) {
+                    break;
+                }
+                remainingFree -= (int64_t)entry.liveBytes;
+                if (remainingFree < 0)
+                    remainingFree = 0;
+                JadeGroup_Add(group, entry.id, entry.liveBytes);
+                atomic_store_explicit(&input->regions[entry.id].groupId,
+                                      (int8_t)plan->groupCount,
+                                      memory_order_release);
+                cursor++;
+            }
+            simulatedFreeBytes =
+                remainingFree + (int64_t)group->count * (int64_t)regionSize;
         }
 
         if (group->count > 0) {

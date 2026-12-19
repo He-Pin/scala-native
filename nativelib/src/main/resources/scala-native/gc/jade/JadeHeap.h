@@ -170,9 +170,10 @@ typedef struct JadeHeap {
     // -------------------------------------------------------------------------
     _Alignas(JADE_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
     atomic_uint_fast64_t youngEvacCopiedBytes;
-    double promotionRateBytesPerSec;
-    double estimatedOldGcTimeSec;
+    atomic_uint_fast64_t promotionRateBps;
+    atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;
+    atomic_uint_fast32_t oldTriggerMinRegions;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.
@@ -208,9 +209,12 @@ typedef struct JadeHeap {
     thread_t workerThreads[JADE_MAX_GC_THREADS];
 
     // Cache-line isolated parallel work cursor (contended across active
-    // workers).
+    // workers), plus dedicated Young card-scan cursor so Young GC can co-run
+    // even when Old GC holds taskDispatchLock during Phases 1-3.
     _Alignas(JADE_CACHE_LINE_SIZE) atomic_uint_fast32_t taskCursor;
     uint32_t taskLimit;
+    _Alignas(JADE_CACHE_LINE_SIZE) atomic_uint_fast32_t youngCardCursor;
+    uint32_t youngCardLimit;
 
     // -------------------------------------------------------------------------
     // Lazy background coordinator thread for asynchronous concurrent GC cycles
@@ -293,6 +297,21 @@ static inline uint32_t JadeHeap_CommittedRegions(const JadeHeap *heap) {
     return atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
 }
 
+// Dynamic evacuation reserve: 6.25% of committed regions (minimum 2 regions)
+// when committed heap cannot grow further, or minimum 2 regions while heap
+// still has growth headroom, ensuring concurrent Young / Old Group evacuation
+// always has To-Space headroom before mutators stall.
+static inline uint32_t JadeHeap_MinFreeReserveRegions(const JadeHeap *heap) {
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    if (committed < heap->maxRegions) {
+        return JADE_MIN_FREE_RESERVE_REGIONS;
+    }
+    uint32_t scaled = committed >> 4; // 6.25%
+    return scaled > JADE_MIN_FREE_RESERVE_REGIONS
+               ? scaled
+               : JADE_MIN_FREE_RESERVE_REGIONS;
+}
+
 static inline size_t JadeHeap_CommittedCards(const JadeHeap *heap) {
     return ((size_t)JadeHeap_CommittedRegions(heap))
            << (heap->regionShift - JADE_CARD_SHIFT);
@@ -318,6 +337,11 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span);
 void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId);
 void JadeHeap_FreeHumongous(JadeHeap *heap, uint32_t startRegionId);
 bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions);
+void JadeHeap_AccountRegionStateChange(JadeHeap *heap, JadeRegionState oldState,
+                                       JadeRegionState newState);
+void JadeHeap_DecayFreeRegions(JadeHeap *heap);
+void JadeHeap_NotifyGcProgress(JadeHeap *heap);
+void JadeHeap_RunYoungEvacTask(JadeHeap *heap, uint32_t snapshotCards);
 
 // Object allocation APIs.
 void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti, size_t alignedSize);

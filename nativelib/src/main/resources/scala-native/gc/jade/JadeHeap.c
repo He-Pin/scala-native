@@ -400,13 +400,20 @@ static ThreadRoutineReturnType WINAPI jadeBackgroundCoordinator(void *rawArg) {
         }
         if (doOld) {
             JadeCollector_CollectOld(heap, false);
+            JadeHeap_DecayFreeRegions(heap);
         }
 
+        JadeHeap_NotifyGcProgress(heap);
+    }
+    return (ThreadRoutineReturnType)0;
+}
+
+void JadeHeap_NotifyGcProgress(JadeHeap *heap) {
+    if (heap->bgThreadStarted) {
         pthread_mutex_lock(&heap->bgLock);
         pthread_cond_broadcast(&heap->bgDoneCond);
         pthread_mutex_unlock(&heap->bgLock);
     }
-    return (ThreadRoutineReturnType)0;
 }
 
 bool JadeHeap_EnsureBgCoordinator(JadeHeap *heap) {
@@ -512,12 +519,8 @@ static int maxUsefulThreadsForTask(JadeHeap *heap, JadeWorkerTask task,
     }
 }
 
-void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
-                              uint32_t workUnits, bool useChasingThreads) {
-    mutex_lock(&heap->taskDispatchLock);
-    atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
-    heap->taskLimit = workUnits;
-
+static void dispatchTaskLocked(JadeHeap *heap, JadeWorkerTask task,
+                               uint32_t workUnits, bool useChasingThreads) {
     ensureThreadCountsResolved(heap);
     int desired =
         (useChasingThreads ||
@@ -530,7 +533,6 @@ void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
 
     if (desired <= 1) {
         JadeCollector_ExecuteWorkerTask(heap, 0, task);
-        mutex_unlock(&heap->taskDispatchLock);
         return;
     }
 
@@ -543,7 +545,6 @@ void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
 
     if (bgWorkers <= 0) {
         JadeCollector_ExecuteWorkerTask(heap, 0, task);
-        mutex_unlock(&heap->taskDispatchLock);
         return;
     }
 
@@ -566,7 +567,28 @@ void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
     heap->activeTask = JADE_TASK_NONE;
     heap->targetWorkersForTask = 0;
     pthread_mutex_unlock(&heap->workerLock);
+}
+
+void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
+                              uint32_t workUnits, bool useChasingThreads) {
+    mutex_lock(&heap->taskDispatchLock);
+    atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
+    heap->taskLimit = workUnits;
+    dispatchTaskLocked(heap, task, workUnits, useChasingThreads);
     mutex_unlock(&heap->taskDispatchLock);
+}
+
+void JadeHeap_RunYoungEvacTask(JadeHeap *heap, uint32_t snapshotCards) {
+    heap->youngCardLimit = snapshotCards;
+    atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
+    if (mutex_tryLock(&heap->taskDispatchLock)) {
+        dispatchTaskLocked(heap, JADE_TASK_YOUNG_EVAC, snapshotCards, false);
+        mutex_unlock(&heap->taskDispatchLock);
+    } else {
+        // Old GC Phase 1/3 currently holds the background worker pool; run
+        // Young evacuation directly on the calling thread without blocking.
+        JadeCollector_ExecuteWorkerTask(heap, 0, JADE_TASK_YOUNG_EVAC);
+    }
 }
 
 // =============================================================================
@@ -593,10 +615,12 @@ static void initRegionDescriptor(JadeHeap *heap, uint32_t i) {
     atomic_init(&r->liveBytes, 0);
     atomic_init(&r->permanentPinCount, 0);
     atomic_init(&r->cyclePinned, 0);
-    r->age = 0;
+    atomic_init(&r->age, 0);
     atomic_init(&r->groupId, -1);
+    r->idleCycles = 0;
     r->humongousSpan = 1;
     r->nextFree = UINT32_MAX;
+    atomic_init(&r->dirtyLimit, base);
 }
 
 void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
@@ -764,9 +788,10 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     JadeWorkQueue_Init(&heap->oldWeakRefQueue);
     JadeGroupPlan_Init(&heap->groupPlan);
 
-    heap->promotionRateBytesPerSec = 0.0;
-    heap->estimatedOldGcTimeSec = 0.05;
+    atomic_init(&heap->promotionRateBps, 0);
+    atomic_init(&heap->estimatedOldGcNs, 50000000ULL); // 50ms initial estimate
     heap->lastYoungGcTimeNs = Time_current_nanos();
+    atomic_init(&heap->oldTriggerMinRegions, 0);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
     JadeHeap_RefillEmergencyReserve(heap);
@@ -788,6 +813,8 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
     atomic_init(&heap->taskCursor, 0);
+    atomic_init(&heap->youngCardCursor, 0);
+    heap->youngCardLimit = 0;
 
     heap->bgThreadStarted = false;
     atomic_init(&heap->bgShutdown, false);
@@ -930,8 +957,16 @@ bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions) {
     return true;
 }
 
-static void accountRegionStateChange(JadeHeap *heap, JadeRegionState oldState,
-                                     JadeRegionState newState) {
+static inline void zeroClaimedRange(uintptr_t start, uintptr_t end,
+                                    uintptr_t dirtyLimit) {
+    if (start < dirtyLimit) {
+        uintptr_t zeroEnd = end < dirtyLimit ? end : dirtyLimit;
+        memset((void *)start, 0, (size_t)(zeroEnd - start));
+    }
+}
+
+void JadeHeap_AccountRegionStateChange(JadeHeap *heap, JadeRegionState oldState,
+                                       JadeRegionState newState) {
     if (oldState == JADE_REGION_YOUNG || oldState == JADE_REGION_YOUNG_SURVIVOR)
         atomic_fetch_sub_explicit(&heap->youngRegionCount, 1,
                                   memory_order_relaxed);
@@ -955,12 +990,93 @@ static void accountRegionStateChange(JadeHeap *heap, JadeRegionState oldState,
                                   memory_order_relaxed);
 }
 
+void JadeHeap_DecayFreeRegions(JadeHeap *heap) {
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+    uint32_t warmFloor = committed / 3U;
+    if (warmFloor < minKeep)
+        warmFloor = minKeep;
+
+    uint32_t batch[16];
+    uint32_t batchCount = 0;
+
+    mutex_lock(&heap->regionLock);
+    uint32_t avail =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t *link = &heap->freeListHead;
+    while (*link != UINT32_MAX) {
+        uint32_t id = *link;
+        JadeRegion *r = &heap->regions[id];
+        if (r->idleCycles < 255U)
+            r->idleCycles++;
+        uintptr_t base =
+            JadeRegion_Base(heap->heapBase, heap->regionShift, r->id);
+        uintptr_t dirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        if (batchCount < 16U && avail - batchCount > warmFloor &&
+            r->idleCycles >= 2U && dirty > base) {
+            *link = r->nextFree;
+            r->nextFree = UINT32_MAX;
+            batch[batchCount++] = id;
+        } else {
+            link = &r->nextFree;
+        }
+    }
+    if (batchCount > 0U) {
+        atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
+                                  memory_order_relaxed);
+    }
+    mutex_unlock(&heap->regionLock);
+
+    if (batchCount == 0U)
+        return;
+
+    for (uint32_t i = 0; i < batchCount; i++) {
+        uint32_t id = batch[i];
+        JadeRegion *r = &heap->regions[id];
+        uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, id);
+        uintptr_t dirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        if (dirty > base) {
+            size_t len = (size_t)(dirty - base);
+#if defined(__linux__)
+            if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
+                atomic_store_explicit(&r->dirtyLimit, base,
+                                      memory_order_relaxed);
+            }
+#elif defined(__APPLE__)
+            (void)madvise((void *)base, len, MADV_FREE);
+#elif defined(_WIN32)
+            (void)VirtualAlloc((void *)base, len, MEM_RESET, PAGE_READWRITE);
+#endif
+        }
+        r->idleCycles = 0;
+    }
+
+    // Re-attach cooled regions at the tail of the free list so LIFO allocations
+    // prefer hot physical regions first.
+    mutex_lock(&heap->regionLock);
+    uint32_t *tail = &heap->freeListHead;
+    while (*tail != UINT32_MAX) {
+        tail = &heap->regions[*tail].nextFree;
+    }
+    for (uint32_t i = 0; i < batchCount; i++) {
+        uint32_t id = batch[i];
+        heap->regions[id].nextFree = UINT32_MAX;
+        *tail = id;
+        tail = &heap->regions[id].nextFree;
+    }
+    atomic_fetch_add_explicit(&heap->freeRegionCount, batchCount,
+                              memory_order_release);
+    mutex_unlock(&heap->regionLock);
+}
+
 JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
                                  uint8_t age, bool allowReserve) {
     mutex_lock(&heap->regionLock);
     uint32_t freeCount =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    uint32_t minFree = allowReserve ? 0U : JADE_MIN_FREE_RESERVE_REGIONS;
+    uint32_t minFree = allowReserve ? 0U : JadeHeap_MinFreeReserveRegions(heap);
     if (freeCount <= minFree || heap->freeListHead == UINT32_MAX) {
         mutex_unlock(&heap->regionLock);
         // Attempt heap growth before giving up.
@@ -994,11 +1110,12 @@ JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
-    r->age = age;
+    atomic_store_explicit(&r->age, age, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->idleCycles = 0;
     r->humongousSpan = 1;
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
-    accountRegionStateChange(heap, JADE_REGION_FREE, newState);
+    JadeHeap_AccountRegionStateChange(heap, JADE_REGION_FREE, newState);
 
     mutex_unlock(&heap->regionLock);
     return r;
@@ -1061,16 +1178,29 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
                                               memory_order_relaxed);
                         atomic_store_explicit(&r->cyclePinned, 0,
                                               memory_order_relaxed);
-                        r->age = 0;
+                        atomic_store_explicit(&r->age, 0, memory_order_relaxed);
                         atomic_store_explicit(&r->groupId, -1,
                                               memory_order_relaxed);
+                        r->idleCycles = 0;
                         r->humongousSpan = (k == 0) ? span : 0;
                         atomic_store_explicit(&r->state, (int)st,
                                               memory_order_release);
-                        accountRegionStateChange(heap, JADE_REGION_FREE, st);
+                        JadeHeap_AccountRegionStateChange(heap,
+                                                          JADE_REGION_FREE, st);
                     }
                     JadeRegion *head = &heap->regions[runStart];
                     mutex_unlock(&heap->regionLock);
+                    // Zero any recycled dirty prefixes outside STW and outside
+                    // regionLock.
+                    for (uint32_t k = 0; k < span; k++) {
+                        JadeRegion *rk = &heap->regions[runStart + k];
+                        uintptr_t baseK = JadeRegion_Base(
+                            heap->heapBase, heap->regionShift, rk->id);
+                        uintptr_t dirtyK = atomic_load_explicit(
+                            &rk->dirtyLimit, memory_order_relaxed);
+                        zeroClaimedRange(baseK, baseK + heap->regionSize,
+                                         dirtyK);
+                    }
                     return head;
                 }
             } else {
@@ -1117,28 +1247,32 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
                           JADE_CSET_NONE, memory_order_release);
 
-    // Zero region backing memory so fresh allocations see clean zeroed fields.
-    // On POSIX, madvise(MADV_DONTNEED) returns physical pages on Linux (and
-    // hints macOS), while explicit memset guarantees zeroed memory everywhere.
-#if defined(__linux__)
-    madvise((void *)base, heap->regionSize, MADV_DONTNEED);
-#else
-    memset((void *)base, 0, heap->regionSize);
-#endif
-
+    // Record dirty high-water mark without synchronous page zeroing inside STW;
+    // mutator TLAB/humongous allocations lazily zero claimed slices outside
+    // STW.
     mutex_lock(&heap->regionLock);
     JadeRegionState prevState =
         (JadeRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    uintptr_t prevTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uintptr_t regEnd = base + heap->regionSize;
+    if (prevTop > regEnd)
+        prevTop = regEnd;
+    uintptr_t prevDirty =
+        atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+    if (prevTop > prevDirty) {
+        atomic_store_explicit(&r->dirtyLimit, prevTop, memory_order_relaxed);
+    }
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_relaxed);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
-    r->age = 0;
+    atomic_store_explicit(&r->age, 0, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->idleCycles = 0;
     r->humongousSpan = 1;
     atomic_store_explicit(&r->state, JADE_REGION_FREE, memory_order_release);
-    accountRegionStateChange(heap, prevState, JADE_REGION_FREE);
+    JadeHeap_AccountRegionStateChange(heap, prevState, JADE_REGION_FREE);
     r->nextFree = heap->freeListHead;
     heap->freeListHead = regionId;
     atomic_fetch_add_explicit(&heap->freeRegionCount, 1, memory_order_release);
@@ -1158,7 +1292,8 @@ void JadeHeap_FreeHumongous(JadeHeap *heap, uint32_t startRegionId) {
 // Fast TLAB / Copy PLAB Allocation & Rollback
 // =============================================================================
 static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
-                                   JadeRegion *r, size_t chunkSize) {
+                                   JadeRegion *r, size_t chunkSize,
+                                   bool zeroSlice) {
     uintptr_t end = JadeRegion_End(heap->heapBase, heap->regionShift, r->id);
     uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
     for (;;) {
@@ -1169,6 +1304,11 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
         if (atomic_compare_exchange_weak_explicit(&r->top, &cur, cur + take,
                                                   memory_order_acq_rel,
                                                   memory_order_relaxed)) {
+            if (zeroSlice) {
+                uintptr_t dirty =
+                    atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+                zeroClaimedRange(cur, cur + take, dirty);
+            }
             buf->cursor = cur;
             buf->limit = cur + take;
             buf->regionId = r->id;
@@ -1180,7 +1320,8 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
 static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                                         JadeRegionState targetState,
                                         uint8_t targetAge, size_t alignedSize,
-                                        size_t refillSize, bool allowReserve) {
+                                        size_t refillSize, bool allowReserve,
+                                        bool zeroMemory) {
     if (buf != NULL && buf->cursor + alignedSize <= buf->limit) {
         uintptr_t ptr = buf->cursor;
         buf->cursor += alignedSize;
@@ -1199,7 +1340,7 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
     }
 
     if (buf != NULL) {
-        if (refillBufferFromRegion(heap, buf, r, want)) {
+        if (refillBufferFromRegion(heap, buf, r, want, zeroMemory)) {
             uintptr_t ptr = buf->cursor;
             buf->cursor += alignedSize;
             return (void *)ptr;
@@ -1209,6 +1350,11 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
             JadeRegion_Base(heap->heapBase, heap->regionShift, r->id);
         atomic_store_explicit(&r->top, base + alignedSize,
                               memory_order_release);
+        if (zeroMemory) {
+            uintptr_t dirty =
+                atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+            zeroClaimedRange(base, base + alignedSize, dirty);
+        }
         return (void *)base;
     }
     return NULL;
@@ -1223,7 +1369,8 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
         JadeRegion *curR = &heap->regions[plab->regionId];
         if (atomic_load_explicit(&curR->state, memory_order_acquire) !=
                 (int)targetState ||
-            curR->age != targetAge ||
+            atomic_load_explicit(&curR->age, memory_order_relaxed) !=
+                targetAge ||
             atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[plab->regionId],
                 memory_order_acquire) != JADE_CSET_NONE) {
@@ -1237,7 +1384,8 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
         } else if (refillBufferFromRegion(heap, plab, curR,
                                           alignedSize > JADE_PLAB_SIZE
                                               ? alignedSize
-                                              : JADE_PLAB_SIZE)) {
+                                              : JADE_PLAB_SIZE,
+                                          false)) {
             if (plab->cursor + alignedSize <= plab->limit) {
                 uintptr_t ptr = plab->cursor;
                 plab->cursor += alignedSize;
@@ -1247,8 +1395,8 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
     }
 
     return allocFromBufferOrNewRegion(heap, plab, targetState, targetAge,
-                                      alignedSize, JADE_PLAB_SIZE,
-                                      allowReserve);
+                                      alignedSize, JADE_PLAB_SIZE, allowReserve,
+                                      false);
 }
 
 void JadeHeap_UndoCopy(JadeHeap *heap, JadeAllocBuffer *plab, void *copy,
@@ -1256,7 +1404,6 @@ void JadeHeap_UndoCopy(JadeHeap *heap, JadeAllocBuffer *plab, void *copy,
     (void)heap;
     if (copy == NULL)
         return;
-    memset(copy, 0, alignedSize);
     if (plab != NULL && plab->cursor == (uintptr_t)copy + alignedSize) {
         plab->cursor = (uintptr_t)copy;
     }
@@ -1289,50 +1436,107 @@ static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,
     }
 }
 
-static void handleAllocationStall(JadeHeap *heap) {
-    // Paper Section 4.3: Mutator stall triggers Chasing Mode to burst GC
-    // workers across all CPU cores.
-    atomic_fetch_add_explicit(&heap->stalledMutators, 1, memory_order_acq_rel);
-    JadeHeap_EnterChasingMode(heap);
+static inline bool hasFreeRegionsForMutator(JadeHeap *heap,
+                                            uint32_t minRegionsNeeded) {
+    uint32_t freeR =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t reserve = JadeHeap_MinFreeReserveRegions(heap);
+    if (minRegionsNeeded <= 1U) {
+        return freeR > reserve;
+    }
+    return freeR >= minRegionsNeeded;
+}
 
-    if (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
-        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
-        // Let background concurrent GC finish with full CPU core burst.
-        if (heap->bgThreadStarted) {
-            MutatorThread *self = currentMutatorThread;
-            if (self != NULL) {
-                JadeMutatorThread_SwitchState(self,
-                                              GC_MutatorThreadState_Unmanaged);
-            }
-            pthread_mutex_lock(&heap->bgLock);
+static void waitBgProgressSlice(JadeHeap *heap, long waitNs) {
+    if (heap->bgThreadStarted) {
+        MutatorThread *self = currentMutatorThread;
+        if (self != NULL) {
+            JadeMutatorThread_SwitchState(self,
+                                          GC_MutatorThreadState_Unmanaged);
+        }
+        pthread_mutex_lock(&heap->bgLock);
+        if (!hasFreeRegionsForMutator(heap, 1U) &&
+            (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+             atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += 5000000L; // 5ms bounded wait
+            ts.tv_nsec += waitNs;
             if (ts.tv_nsec >= 1000000000L) {
                 ts.tv_sec += 1;
                 ts.tv_nsec -= 1000000000L;
             }
             pthread_cond_timedwait(&heap->bgDoneCond, &heap->bgLock, &ts);
-            pthread_mutex_unlock(&heap->bgLock);
-            if (self != NULL) {
-                JadeMutatorThread_Admit(self);
-            }
-        } else {
-            thread_yield();
+        }
+        pthread_mutex_unlock(&heap->bgLock);
+        if (self != NULL) {
+            JadeMutatorThread_Admit(self);
         }
     } else {
-        // No concurrent cycle running -> run synchronous Young GC first, then
-        // Old GC or Fallback STW Full GC if still out of free regions.
-        JadeCollector_CollectYoung(heap, true);
-        if (atomic_load_explicit(&heap->freeRegionCount,
-                                 memory_order_acquire) <=
-            JADE_MIN_FREE_RESERVE_REGIONS) {
-            JadeCollector_CollectOld(heap, true);
+        if (currentMutatorThread != NULL) {
+            scalanative_GC_yield();
         }
-        if (atomic_load_explicit(&heap->freeRegionCount,
-                                 memory_order_acquire) <=
-            JADE_MIN_FREE_RESERVE_REGIONS) {
-            JadeCollector_CollectFullSTW(heap, true, true);
+        thread_yield();
+    }
+}
+
+static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
+    // Paper Section 4.3: Mutator stall triggers Chasing Mode to burst GC
+    // workers across all CPU cores while running concurrent Young/Old cycles
+    // before ever resorting to Fallback STW Full GC.
+    atomic_fetch_add_explicit(&heap->stalledMutators, 1, memory_order_acq_rel);
+    JadeHeap_EnterChasingMode(heap);
+
+    bool triedFreshOldThisStall = false;
+    for (int step = 0;
+         step < 96 && !hasFreeRegionsForMutator(heap, minRegionsNeeded);
+         step++) {
+        bool yActive =
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
+        bool oActive =
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+
+        if (yActive) {
+            waitBgProgressSlice(heap, 2000000L); // 2ms bounded slice
+            continue;
+        }
+
+        if (oActive) {
+            // If Old GC is in Phase 2/3 or between Phase 4 groups (marking
+            // complete and no active Old Group CSet) and Young regions exist,
+            // co-run concurrent Young GC immediately to free Young regions.
+            if (!atomic_load_explicit(&heap->oldGroupEvacActive,
+                                      memory_order_acquire) &&
+                !atomic_load_explicit(&heap->oldMarkingActive,
+                                      memory_order_acquire) &&
+                atomic_load_explicit(&heap->youngRegionCount,
+                                     memory_order_acquire) > 0U) {
+                if (JadeCollector_CollectYoung(heap, true) &&
+                    hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
+                    break;
+                }
+            }
+            waitBgProgressSlice(heap, 2000000L);
+            continue;
+        }
+
+        // Neither Young nor Old GC is currently active: run concurrent Young
+        // GC first, then a fresh concurrent Old GC covering newly promoted
+        // objects.
+        if (atomic_load_explicit(&heap->youngRegionCount,
+                                 memory_order_acquire) > 0U) {
+            JadeCollector_CollectYoung(heap, true);
+            if (hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
+                break;
+            }
+        }
+        if (!triedFreshOldThisStall) {
+            triedFreshOldThisStall = true;
+            JadeCollector_CollectOld(heap, true);
+            if (hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
+                break;
+            }
+        } else {
+            break;
         }
     }
 
@@ -1385,11 +1589,14 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
-    r->age = 0;
+    atomic_store_explicit(&r->age, 0, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->idleCycles = 0;
     r->humongousSpan = 1;
     atomic_store_explicit(&r->state, JADE_REGION_YOUNG, memory_order_release);
     atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
+    zeroClaimedRange(
+        base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed));
 
     self->tlab.cursor = base;
     self->tlab.limit = end;
@@ -1427,17 +1634,24 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
             JadeHeap_ThrowOutOfMemory(heap);
         }
         JadeCollector_CheckTriggers(heap);
-        for (int attempt = 0; attempt < 5; attempt++) {
+        for (int attempt = 0; attempt < 4; attempt++) {
             JadeRegion *head = JadeHeap_AllocHumongousRegions(heap, span);
             if (head != NULL) {
                 return (void *)JadeRegion_Base(heap->heapBase,
                                                heap->regionShift, head->id);
             }
-            if (attempt < 3) {
-                handleAllocationStall(heap);
+            if (attempt < 2) {
+                handleAllocationStall(heap, span);
             } else {
-                JadeCollector_CollectFullSTW(heap, true, true);
+                uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
+                                                         memory_order_acquire);
+                JadeCollector_CollectFullSTWOnOOM(heap, seenFull);
             }
+        }
+        JadeRegion *lastTry = JadeHeap_AllocHumongousRegions(heap, span);
+        if (lastTry != NULL) {
+            return (void *)JadeRegion_Base(heap->heapBase, heap->regionShift,
+                                           lastTry->id);
         }
         JadeHeap_ThrowOutOfMemory(heap);
     }
@@ -1460,47 +1674,60 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
         tlab->regionId = UINT32_MAX;
     }
 
-    JadeCollector_CheckTriggers(heap);
-
     size_t refillSize =
         alignedSize > JADE_TLAB_MAX_REFILL ? alignedSize : JADE_TLAB_MAX_REFILL;
     if (refillSize > heap->regionSize)
         refillSize = heap->regionSize;
 
-    for (int attempt = 0; attempt < 6; attempt++) {
-        if (tlab != NULL && tlab->regionId != UINT32_MAX) {
-            JadeRegion *r = &heap->regions[tlab->regionId];
-            if (atomic_load_explicit(&r->state, memory_order_acquire) ==
-                    JADE_REGION_YOUNG &&
-                atomic_load_explicit(
-                    (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
-                    memory_order_acquire) == JADE_CSET_NONE &&
-                refillBufferFromRegion(heap, tlab, r, refillSize)) {
-                if (tlab->cursor + alignedSize <= tlab->limit) {
-                    uintptr_t ptr = tlab->cursor;
-                    tlab->cursor += alignedSize;
-                    return (void *)ptr;
-                }
+    // Refill another TLAB slice from the mutator's current active Young region
+    // BEFORE checking region-level GC triggers so synchronous Young GC does not
+    // prematurely retire a mostly-empty 1MB Young region after its first 64KB
+    // slice.
+    if (tlab != NULL && tlab->regionId != UINT32_MAX) {
+        JadeRegion *r = &heap->regions[tlab->regionId];
+        if (atomic_load_explicit(&r->state, memory_order_acquire) ==
+                JADE_REGION_YOUNG &&
+            atomic_load_explicit(
+                (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
+                memory_order_acquire) == JADE_CSET_NONE &&
+            refillBufferFromRegion(heap, tlab, r, refillSize, true)) {
+            if (tlab->cursor + alignedSize <= tlab->limit) {
+                uintptr_t ptr = tlab->cursor;
+                tlab->cursor += alignedSize;
+                return (void *)ptr;
             }
-            tlab->cursor = 0;
-            tlab->limit = 0;
-            tlab->regionId = UINT32_MAX;
         }
+        tlab->cursor = 0;
+        tlab->limit = 0;
+        tlab->regionId = UINT32_MAX;
+    }
 
+    JadeCollector_CheckTriggers(heap);
+
+    for (int attempt = 0; attempt < 4; attempt++) {
         // Keep allowReserve=false for mutator TLABs so
         // JADE_MIN_FREE_RESERVE_REGIONS remain available for
         // evacuation/compaction when the heap fills up.
-        void *mem = allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
-                                               alignedSize, refillSize, false);
+        void *mem =
+            allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
+                                       alignedSize, refillSize, false, true);
         if (mem != NULL) {
             return mem;
         }
 
-        if (attempt < 4) {
-            handleAllocationStall(heap);
+        if (attempt < 2) {
+            handleAllocationStall(heap, 1U);
         } else {
-            JadeCollector_CollectFullSTW(heap, true, true);
+            uint64_t seenFull =
+                atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+            JadeCollector_CollectFullSTWOnOOM(heap, seenFull);
         }
+    }
+
+    void *finalMem = allocFromBufferOrNewRegion(
+        heap, tlab, JADE_REGION_YOUNG, 0, alignedSize, refillSize, false, true);
+    if (finalMem != NULL) {
+        return finalMem;
     }
 
     JadeHeap_ThrowOutOfMemory(heap);

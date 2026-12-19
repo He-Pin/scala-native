@@ -106,10 +106,10 @@ bool JadeMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info);
 void JadeMutatorThread_SuspendContext(MutatorThread *self);
 #endif
 void JadeMutatorThread_Delete(MutatorThread *self);
-void JadeMutatorThread_SwitchState(MutatorThread *self,
-                                   GC_MutatorThreadState newState);
+NOINLINE void JadeMutatorThread_SwitchState(MutatorThread *self,
+                                            GC_MutatorThreadState newState);
 NOINLINE MutatorThread *JadeMutatorThread_Current(void);
-void JadeMutatorThread_EnterUnmanaged(MutatorThread *self);
+NOINLINE void JadeMutatorThread_EnterUnmanaged(MutatorThread *self);
 void JadeMutatorThread_ReturnToHost(MutatorThread *self);
 void JadeMutatorThread_SetThreadInfo(MutatorThread *self, ThreadInfo *info);
 

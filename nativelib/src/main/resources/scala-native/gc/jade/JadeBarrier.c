@@ -180,8 +180,10 @@ JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
         return;
     }
     uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)target);
-    if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                             memory_order_acquire) != JADE_CSET_NONE) {
+    bool wasInCSet =
+        atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                             memory_order_acquire) != JADE_CSET_NONE;
+    if (wasInCSet) {
         // Object's region is currently being evacuated; pin cannot safely keep
         // a CSet address if already copied, so follow forwarding first.
         target = JadeObject_ResolveForwarded(target);
@@ -190,6 +192,18 @@ JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
     size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)target);
     if (JadeBitmap_SetAtomic(&heap->pinBitmap, granule)) {
         JadeRegion_AddPermanentPin(&heap->regions[rIdx]);
+    }
+    // Re-check forwarding in case a GC worker copied `target` after we checked
+    // `ResolveForwarded` and before `pinBitmap` became visible.
+    if (wasInCSet) {
+        Object *fwd = JadeObject_ResolveForwarded(target);
+        if (fwd != target && JadeHeap_ContainsPtr(heap, fwd)) {
+            uint32_t fwdIdx = JadeHeap_RegionIndex(heap, (uintptr_t)fwd);
+            size_t fwdGranule = JadeHeap_GranuleIndex(heap, (uintptr_t)fwd);
+            if (JadeBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
+                JadeRegion_AddPermanentPin(&heap->regions[fwdIdx]);
+            }
+        }
     }
 }
 

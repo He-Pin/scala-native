@@ -319,16 +319,25 @@ void JadeMutatorThread_Delete(MutatorThread *self) {
     JadeMutatorThread_Dispose(self);
 }
 
-void JadeMutatorThread_SwitchState(MutatorThread *self,
-                                   GC_MutatorThreadState newState) {
+// Must stay NOINLINE so LTO never hoists `&sp` above caller register spill
+// slots in inlined allocation / safepoint frames (matches
+// MutatorThread_approximateStackTop in immix_commix/MutatorThread.c).
+NOINLINE static intptr_t jadeApproximateStackTop(void) {
+    volatile word_t sp = 0;
+    sp = (word_t)&sp;
+    assert(((intptr_t)sp & JADE_MUTATOR_ADMITTING_TAG) == 0);
+    return (intptr_t)sp;
+}
+
+NOINLINE void JadeMutatorThread_SwitchState(MutatorThread *self,
+                                            GC_MutatorThreadState newState) {
     if (self == NULL)
         return;
     if (newState == GC_MutatorThreadState_Unmanaged) {
-        volatile word_t stackTop = 0;
-        assert(((intptr_t)&stackTop & JADE_MUTATOR_ADMITTING_TAG) == 0);
+        SpillCalleeSavedRegisters();
         RegistersCapture(self->registersBuffer);
-        atomic_store_explicit(&self->stackTop, (intptr_t)&stackTop,
-                              memory_order_release);
+        intptr_t top = jadeApproximateStackTop();
+        atomic_store_explicit(&self->stackTop, top, memory_order_release);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                               memory_order_release);
     } else {
@@ -342,13 +351,11 @@ NOINLINE MutatorThread *JadeMutatorThread_Current(void) {
     return currentMutatorThread;
 }
 
-void JadeMutatorThread_EnterUnmanaged(MutatorThread *self) {
+NOINLINE void JadeMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
-    volatile word_t stackTop = 0;
-    assert(((intptr_t)&stackTop & JADE_MUTATOR_ADMITTING_TAG) == 0);
-    atomic_store_explicit(&self->stackTop, (intptr_t)&stackTop,
-                          memory_order_release);
+    intptr_t top = jadeApproximateStackTop();
+    atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
 }
