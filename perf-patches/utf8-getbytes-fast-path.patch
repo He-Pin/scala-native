@@ -1,0 +1,261 @@
+diff --git a/javalib/src/main/scala/niocharset/UTF_8.scala b/javalib/src/main/scala/niocharset/UTF_8.scala
+--- a/javalib/src/main/scala/niocharset/UTF_8.scala
++++ b/javalib/src/main/scala/niocharset/UTF_8.scala
+@@ -24,6 +24,93 @@
+ 
+   def newDecoder(): CharsetDecoder = new Decoder
+   def newEncoder(): CharsetEncoder = new Encoder
++
++  private[niocharset] def encodeToBytes(
++      value: Array[Char],
++      offset: Int,
++      count: Int
++  ): Array[Byte] = {
++    if (count == 0) {
++      return new Array[Byte](0)
++    }
++
++    val end = offset + count
++    // Pass 1: compute exact UTF-8 byte length and track pure ASCII.
++    var byteLen = 0
++    var isAscii = true
++    var i = offset
++    while (i < end) {
++      val c = value(i)
++      if (c < 0x80) {
++        byteLen += 1
++        i += 1
++      } else {
++        isAscii = false
++        if (c < 0x800) {
++          byteLen += 2
++          i += 1
++        } else if (!isSurrogate(c)) {
++          byteLen += 3
++          i += 1
++        } else if (isHighSurrogate(c) && i + 1 < end &&
++            isLowSurrogate(value(i + 1))) {
++          byteLen += 4
++          i += 2
++        } else {
++          // Lone high/low surrogate -> default replacement '?' (1 byte)
++          byteLen += 1
++          i += 1
++        }
++      }
++    }
++
++    val out = new Array[Byte](byteLen)
++    if (isAscii) {
++      var k = 0
++      while (k < count) {
++        out(k) = value(offset + k).toByte
++        k += 1
++      }
++      return out
++    }
++
++    // Pass 2: encode directly into the exact-sized destination array.
++    var pos = 0
++    i = offset
++    while (i < end) {
++      val c = value(i)
++      if (c < 0x80) {
++        out(pos) = c.toByte
++        pos += 1
++        i += 1
++      } else if (c < 0x800) {
++        out(pos) = ((c >> 6) | 0xc0).toByte
++        out(pos + 1) = ((c & 0x3f) | 0x80).toByte
++        pos += 2
++        i += 1
++      } else if (!isSurrogate(c)) {
++        out(pos) = ((c >> 12) | 0xe0).toByte
++        out(pos + 1) = (((c >> 6) & 0x3f) | 0x80).toByte
++        out(pos + 2) = ((c & 0x3f) | 0x80).toByte
++        pos += 3
++        i += 1
++      } else if (isHighSurrogate(c) && i + 1 < end &&
++          isLowSurrogate(value(i + 1))) {
++        val cp = toCodePoint(c, value(i + 1))
++        out(pos) = ((cp >> 18) | 0xf0).toByte
++        out(pos + 1) = (((cp >> 12) & 0x3f) | 0x80).toByte
++        out(pos + 2) = (((cp >> 6) & 0x3f) | 0x80).toByte
++        out(pos + 3) = ((cp & 0x3f) | 0x80).toByte
++        pos += 4
++        i += 2
++      } else {
++        out(pos) = '?'.toByte
++        pos += 1
++        i += 1
++      }
++    }
++    out
++  }
+ 
+   private class Decoder extends CharsetDecoder(UTF_8, 1.0f, 1.0f) {
+     @inline private def decodeAscii(
+diff --git a/javalib/src/main/scala/niocharset/StandardCharsets.scala b/javalib/src/main/scala/niocharset/StandardCharsets.scala
+--- a/javalib/src/main/scala/niocharset/StandardCharsets.scala
++++ b/javalib/src/main/scala/niocharset/StandardCharsets.scala
+@@ -25,6 +25,13 @@
+   /** UTF-8. */
+   def UTF_8: Charset = niocharset.UTF_8
+ 
++  def encodeUTF8(
++      value: Array[Char],
++      offset: Int,
++      count: Int
++  ): Array[Byte] =
++    niocharset.UTF_8.encodeToBytes(value, offset, count)
++
+   /** UTF-16 Big Endian without BOM. */
+   def UTF_16BE: Charset = niocharset.UTF_16BE
+ 
+diff --git a/javalib/src/main/scala/java/lang/String.scala b/javalib/src/main/scala/java/lang/String.scala
+--- a/javalib/src/main/scala/java/lang/String.scala
++++ b/javalib/src/main/scala/java/lang/String.scala
+@@ -466,6 +466,9 @@
+   }
+ 
+   def getBytes(encoding: Charset): Array[scala.Byte] = {
++    if (encoding eq StandardCharsets.UTF_8) {
++      return niocharset.StandardCharsets.encodeUTF8(value, offset, count)
++    }
+     val buffer =
+       encoding.encode(CharBuffer.wrap(value, offset, count).asReadOnlyBuffer())
+     val bytes = new Array[scala.Byte](buffer.limit())
+diff --git a/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringTest.scala b/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringTest.scala
+--- a/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringTest.scala
++++ b/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringTest.scala
+@@ -522,6 +522,130 @@
+ 
+     testEncoding(StandardCharsets.UTF_8, expectedInts)
+     testEncoding("UTF-8", expectedInts)
++  }
++
++  @Test def getBytesUTF8EdgeCases(): Unit = {
++    val cases = Seq(
++      "" -> Array.emptyByteArray,
++      "Hello, Scala Native!\u0000\u007f" ->
++        Array[Byte](
++          'H', 'e', 'l', 'l', 'o', ',', ' ', 'S', 'c', 'a', 'l', 'a', ' ', 'N',
++          'a', 't', 'i', 'v', 'e', '!', 0x00, 0x7f
++        ),
++      // 2-byte BMP: U+0080, U+00E9 (é), U+03C0 (π), U+07FF
++      "\u0080\u00e9\u03c0\u07ff" ->
++        Array[Byte](
++          0xc2.toByte,
++          0x80.toByte,
++          0xc3.toByte,
++          0xa9.toByte,
++          0xcf.toByte,
++          0x80.toByte,
++          0xdf.toByte,
++          0xbf.toByte
++        ),
++      // 3-byte BMP: U+0800, 你 (U+4F60), 好 (U+597D), U+D7FF, U+E000, U+FFFF
++      "\u0800你好\ud7ff\ue000\uffff" ->
++        Array[Byte](
++          0xe0.toByte,
++          0xa0.toByte,
++          0x80.toByte,
++          0xe4.toByte,
++          0xbd.toByte,
++          0xa0.toByte,
++          0xe5.toByte,
++          0xa5.toByte,
++          0xbd.toByte,
++          0xed.toByte,
++          0x9f.toByte,
++          0xbf.toByte,
++          0xee.toByte,
++          0x80.toByte,
++          0x80.toByte,
++          0xef.toByte,
++          0xbf.toByte,
++          0xbf.toByte
++        ),
++      // 4-byte valid surrogate pairs: 🙂 (U+1F642), U+10000, U+10FFFF
++      "\ud83d\ude42\ud800\udc00\udbff\udfff" ->
++        Array[Byte](
++          0xf0.toByte,
++          0x9f.toByte,
++          0x99.toByte,
++          0x82.toByte,
++          0xf0.toByte,
++          0x90.toByte,
++          0x80.toByte,
++          0x80.toByte,
++          0xf4.toByte,
++          0x8f.toByte,
++          0xbf.toByte,
++          0xbf.toByte
++        ),
++      // Lone high/low surrogates -> default replacement '?' (0x3f)
++      "\ud83d" -> Array[Byte]('?'),
++      "\udfff" -> Array[Byte]('?'),
++      "\ud83dabc" -> Array[Byte]('?', 'a', 'b', 'c'),
++      "a\ud83db" -> Array[Byte]('a', '?', 'b'),
++      "abc\ud83d" -> Array[Byte]('a', 'b', 'c', '?'),
++      "\ude42abc" -> Array[Byte]('?', 'a', 'b', 'c'),
++      "a\ude42b" -> Array[Byte]('a', '?', 'b'),
++      "abc\ude42" -> Array[Byte]('a', 'b', 'c', '?'),
++      // Reversed and consecutive malformed surrogate combinations
++      "\ude42\ud83d" -> Array[Byte]('?', '?'),
++      "\ud83d\ud83d\ude42" ->
++        Array[Byte]('?', 0xf0.toByte, 0x9f.toByte, 0x99.toByte, 0x82.toByte),
++      "\ud83d\ude42\ude42" ->
++        Array[Byte](0xf0.toByte, 0x9f.toByte, 0x99.toByte, 0x82.toByte, '?')
++    )
++
++    cases.foreach { case (input, expected) =>
++      assertArrayEquals(expected, input.getBytes(StandardCharsets.UTF_8))
++    }
++
++    // Non-zero offset slices, including splitting a surrogate pair
++    val padded = "XX\ud83d\ude42你好\u03c0YY"
++    assertArrayEquals(
++      Array[Byte](
++        0xf0.toByte,
++        0x9f.toByte,
++        0x99.toByte,
++        0x82.toByte,
++        0xe4.toByte,
++        0xbd.toByte,
++        0xa0.toByte,
++        0xe5.toByte,
++        0xa5.toByte,
++        0xbd.toByte,
++        0xcf.toByte,
++        0x80.toByte
++      ),
++      padded.substring(2, padded.length - 2).getBytes(StandardCharsets.UTF_8)
++    )
++    assertArrayEquals(
++      Array[Byte]('?'),
++      padded.substring(2, 3).getBytes(StandardCharsets.UTF_8)
++    )
++
++    // Mixed long string
++    val unit = "sjsonnet-\u03c0-你好-\ud83d\ude42-"
++    val unitBytes = unit.getBytes(StandardCharsets.UTF_8)
++    val repeats = 256
++    val longStr = unit * repeats
++    val longBytes = longStr.getBytes(StandardCharsets.UTF_8)
++    assertEquals(unitBytes.length * repeats, longBytes.length)
++    var r = 0
++    while (r < repeats) {
++      assertArrayEquals(
++        unitBytes,
++        java.util.Arrays.copyOfRange(
++          longBytes,
++          r * unitBytes.length,
++          (r + 1) * unitBytes.length
++        )
++      )
++      r += 1
++    }
+   }
+ 
+   @Test def getBytesUTF16(): Unit = {
