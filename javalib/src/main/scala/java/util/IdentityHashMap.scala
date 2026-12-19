@@ -457,6 +457,15 @@ class IdentityHashMap[K, V] private (
       removeWhere(iterator(), c, wanted = false)
 
     override def clear(): Unit = self.clear()
+
+    override def hashCode(): Int = {
+      var result = 0
+      val iter = iterator()
+      while (iter.hasNext()) {
+        result += System.identityHashCode(iter.next())
+      }
+      result
+    }
   }
 
   private final class EntrySet extends AbstractSet[Map.Entry[K, V]] {
@@ -595,7 +604,7 @@ object IdentityHashMap {
     else if (expectedMaxSize <= 2 * MINIMUM_CAPACITY / 3) MINIMUM_CAPACITY
     else {
       val minCap = expectedMaxSize + (expectedMaxSize << 1)
-      Integer.highestOneBit(minCap - 1) << 1
+      Integer.highestOneBit(minCap)
     }
   }
 
