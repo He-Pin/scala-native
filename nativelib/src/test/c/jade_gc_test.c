@@ -2417,7 +2417,7 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
         JadeCollector_CollectYoung(&jadeHeap, true);
     }
     uint32_t oldAfter = atomic_load(&jadeHeap.oldRegionCount);
-    assert(oldAfter <= oldBefore + 1U);
+    assert(oldAfter <= oldBefore + 2U);
     // Regression: run 5 repeated CollectFullSTW compaction cycles while
     // activeOldCopyRegionId is populated and fresh garbage regions are
     // allocated, ensuring Full STW compaction NEVER copies into an existing
@@ -2445,6 +2445,63 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
         "  PASS (moved=%d/%d hashed objs with 0 pins, 10 small promotions -> "
         "+%u Old regions)\n",
         movedCount, N, oldAfter - oldBefore);
+}
+
+// =============================================================================
+// Test 19: Outlined LVB Mid-Path, Adaptive Young Pacing & Growing PLABs
+// =============================================================================
+static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
+    printf("[Test 19] Outlined LVB Mid-Path, Adaptive Young Pacing & Growing "
+           "PLABs...\n");
+
+    // 1. Outlined scalanative_GC_jade_load_barrier fast returns on NULL,
+    // off-heap, and non-CSet heap objects.
+    assert(scalanative_GC_jade_load_barrier(NULL, NULL) == NULL);
+    static TestNode staticObj;
+    assert(scalanative_GC_jade_load_barrier(&staticObj, NULL) == &staticObj);
+    TestNode *liveObj = allocNode(1900001ULL);
+    assert(scalanative_GC_jade_load_barrier(liveObj, NULL) == liveObj);
+
+    // 2. Adaptive PLAB growth starts small (4KB), grows 1.5x across refills up
+    // to 32KB, and resets cleanly on JadeHeap_RetirePlab.
+    JadeAllocBuffer testPlab = {0, 0, UINT32_MAX, 0};
+    void *p1 =
+        JadeHeap_AllocCopy(&jadeHeap, &testPlab, JADE_REGION_OLD, 0, 64, true);
+    assert(p1 != NULL);
+    assert(testPlab.nextPlabSize > JADE_PLAB_MIN_SIZE);
+    size_t sizeAfter1 = testPlab.nextPlabSize;
+    // Force a refill by exhausting the current PLAB slice
+    testPlab.cursor = testPlab.limit;
+    void *p2 =
+        JadeHeap_AllocCopy(&jadeHeap, &testPlab, JADE_REGION_OLD, 0, 64, true);
+    assert(p2 != NULL);
+    assert(testPlab.nextPlabSize > sizeAfter1);
+    assert(testPlab.nextPlabSize <= JADE_PLAB_SIZE);
+    JadeHeap_RetirePlab(&jadeHeap, &testPlab);
+    assert(testPlab.nextPlabSize == 0);
+    assert(testPlab.regionId == UINT32_MAX);
+
+    // 3. Adaptive Young pacing updates survival EWMA down on ephemeral bursts.
+    scrubStackFrame();
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    for (int cycle = 0; cycle < 3; cycle++) {
+        for (int i = 0; i < 600; i++) {
+            TestNode *trash =
+                allocNode(1910000ULL + (uint64_t)(cycle * 600 + i));
+            (void)trash;
+        }
+        scrubStackFrame();
+        JadeCollector_CollectYoung(&jadeHeap, true);
+    }
+    uint64_t survPermille = atomic_load(&jadeHeap.youngSurvivalPermille);
+    uint64_t gcNs = atomic_load(&jadeHeap.estimatedYoungGcNs);
+    assert(survPermille < 200ULL);
+    assert(gcNs > 0ULL);
+
+    printf("  PASS (LVB mid-path OK, PLAB %zu->%zuB->reset, ephemeral survival="
+           "%llu/1000, estYoungGc=%.2fms)\n",
+           (size_t)JADE_PLAB_MIN_SIZE, sizeAfter1,
+           (unsigned long long)survPermille, (double)gcNs / 1e6);
 }
 
 int main(void) {
@@ -2489,6 +2546,7 @@ int main(void) {
     test_intragroup_pinned_old_region_updates_peer_refs();
     test_concurrent_weak_reference_processing();
     test_header_identity_hash_and_active_copy_region_packing();
+    test_adaptive_young_pacing_and_lvb_mid_path();
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

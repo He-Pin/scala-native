@@ -702,6 +702,8 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                                            JADE_DEFAULT_OLD_TRIGGER_RATIO);
     heap->youngTriggerRatio = parseDoubleEnv("GC_JADE_YOUNG_TRIGGER_RATIO",
                                              JADE_DEFAULT_YOUNG_TRIGGER_RATIO);
+    heap->youngTriggerExplicit =
+        (getenv("GC_JADE_YOUNG_TRIGGER_RATIO") != NULL);
     heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_JADE_MAX_GROUPS",
                                                           JADE_MAX_GROUPS);
     if (heap->maxGroups == 0 || heap->maxGroups > JADE_MAX_GROUPS) {
@@ -815,6 +817,13 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->estimatedOldGcNs, 50000000ULL); // 50ms initial estimate
     heap->lastYoungGcTimeNs = Time_current_nanos();
     atomic_init(&heap->oldTriggerMinRegions, 0);
+    atomic_init(&heap->youngAllocatedRegions, 0);
+    heap->lastYoungAllocatedRegions = 0;
+    atomic_init(&heap->youngSurvivalPermille, 800ULL);
+    atomic_init(&heap->youngSurvivalPeakPermille, 800ULL);
+    atomic_init(&heap->youngAllocRateBps, 0ULL);
+    atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
+    atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
     JadeHeap_RefillEmergencyReserve(heap);
@@ -1139,6 +1148,10 @@ JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
     r->humongousSpan = 1;
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
     JadeHeap_AccountRegionStateChange(heap, JADE_REGION_FREE, newState);
+    if (newState == JADE_REGION_YOUNG) {
+        atomic_fetch_add_explicit(&heap->youngAllocatedRegions, 1,
+                                  memory_order_relaxed);
+    }
 
     mutex_unlock(&heap->regionLock);
     return r;
@@ -1399,9 +1412,33 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
     return NULL;
 }
 
+static inline size_t jadePlabTargetSize(const JadeAllocBuffer *plab,
+                                        size_t alignedSize) {
+    size_t target = JADE_PLAB_MIN_SIZE;
+    if (plab != NULL && plab->nextPlabSize >= JADE_PLAB_MIN_SIZE) {
+        target = plab->nextPlabSize;
+    }
+    return alignedSize > target ? alignedSize : target;
+}
+
+static inline void jadePlabAdvanceSize(JadeAllocBuffer *plab,
+                                       size_t currentTarget) {
+    if (plab == NULL)
+        return;
+    size_t base =
+        currentTarget < JADE_PLAB_MIN_SIZE ? JADE_PLAB_MIN_SIZE : currentTarget;
+    size_t next =
+        Jade_AlignUp(base + (base >> 1), JADE_ALLOC_BITMAP_WORD_BYTES);
+    if (next > JADE_PLAB_SIZE) {
+        next = JADE_PLAB_SIZE;
+    }
+    plab->nextPlabSize = next;
+}
+
 void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                          JadeRegionState targetState, uint8_t targetAge,
                          size_t alignedSize, bool allowReserve) {
+    size_t plabTarget = jadePlabTargetSize(plab, alignedSize);
     if (plab != NULL && plab->regionId != UINT32_MAX) {
         // Verify PLAB still belongs to a compatible non-CSet region of
         // targetState & age.
@@ -1416,15 +1453,15 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
             plab->cursor = 0;
             plab->limit = 0;
             plab->regionId = UINT32_MAX;
+            plab->nextPlabSize = 0;
+            plabTarget = jadePlabTargetSize(plab, alignedSize);
         } else if (plab->cursor + alignedSize <= plab->limit) {
             uintptr_t ptr = plab->cursor;
             plab->cursor += alignedSize;
             return (void *)ptr;
-        } else if (refillBufferFromRegion(heap, plab, curR,
-                                          alignedSize > JADE_PLAB_SIZE
-                                              ? alignedSize
-                                              : JADE_PLAB_SIZE,
+        } else if (refillBufferFromRegion(heap, plab, curR, plabTarget,
                                           false)) {
+            jadePlabAdvanceSize(plab, plabTarget);
             if (plab->cursor + alignedSize <= plab->limit) {
                 uintptr_t ptr = plab->cursor;
                 plab->cursor += alignedSize;
@@ -1433,7 +1470,7 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
         }
     }
 
-    size_t want = alignedSize > JADE_PLAB_SIZE ? alignedSize : JADE_PLAB_SIZE;
+    size_t want = plabTarget;
     // Reuse shared active Old / age-1 Survivor To-Space region before
     // allocating a brand-new region so small promotions pack densely across
     // GC cycles and parallel workers.
@@ -1461,6 +1498,7 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                     (_Atomic(uint8_t) *)&heap->csetTable[activeId],
                     memory_order_acquire) == JADE_CSET_NONE &&
                 refillBufferFromRegion(heap, plab, ar, want, false)) {
+                jadePlabAdvanceSize(plab, want);
                 if (plab->cursor + alignedSize <= plab->limit) {
                     uintptr_t ptr = plab->cursor;
                     plab->cursor += alignedSize;
@@ -1470,11 +1508,15 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
         }
     }
 
-    void *res = allocFromBufferOrNewRegion(heap, plab, targetState, targetAge,
-                                           alignedSize, JADE_PLAB_SIZE,
-                                           allowReserve, false);
-    if (res != NULL && activeSlot != NULL && plab->regionId != UINT32_MAX) {
-        atomic_store_explicit(activeSlot, plab->regionId, memory_order_release);
+    void *res =
+        allocFromBufferOrNewRegion(heap, plab, targetState, targetAge,
+                                   alignedSize, want, allowReserve, false);
+    if (res != NULL && plab != NULL) {
+        jadePlabAdvanceSize(plab, want);
+        if (activeSlot != NULL && plab->regionId != UINT32_MAX) {
+            atomic_store_explicit(activeSlot, plab->regionId,
+                                  memory_order_release);
+        }
     }
     return res;
 }
@@ -1511,6 +1553,7 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab) {
     plab->cursor = 0;
     plab->limit = 0;
     plab->regionId = UINT32_MAX;
+    plab->nextPlabSize = 0;
 }
 
 static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,

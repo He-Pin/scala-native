@@ -520,6 +520,12 @@ class LoweringTest extends CodeGenSpec {
         """|final class Box(var value: AnyRef)
            |object Main {
            |  @noinline def allocFresh(v: AnyRef): Box = new Box(v)
+           |  @noinline def allocFreshArray(v: AnyRef): Array[AnyRef] = {
+           |    val a = new Array[AnyRef](2)
+           |    a(0) = v
+           |    a(1) = v
+           |    a
+           |  }
            |  @noinline def copyRefs(src: Array[AnyRef], dst: Array[AnyRef]): Unit =
            |    System.arraycopy(src, 0, dst, 0, src.length)
            |  @noinline def swap(b: Box, next: AnyRef): AnyRef = {
@@ -529,8 +535,8 @@ class LoweringTest extends CodeGenSpec {
            |  }
            |  def main(args: Array[String]): Unit = {
            |    val b = allocFresh("a")
-           |    val a1 = Array[AnyRef](b)
-           |    val a2 = new Array[AnyRef](1)
+           |    val a1 = allocFreshArray(b)
+           |    val a2 = new Array[AnyRef](2)
            |    copyRefs(a1, a2)
            |    println(swap(b, "b"))
            |  }
@@ -595,6 +601,15 @@ class LoweringTest extends CodeGenSpec {
       assertFalse(
         "Jade GC must elide write barrier on freshly allocated young Classalloc",
         hasJadeCallIn(allocFreshInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      val allocFreshArrInsts = mainMethod(
+        defns,
+        "allocFreshArray",
+        Seq(nir.Rt.Object, nir.Type.Array(nir.Rt.Object))
+      )
+      assertFalse(
+        "Jade GC must elide write barrier on freshly allocated small Arrayalloc",
+        hasJadeCallIn(allocFreshArrInsts, "scalanative_GC_jade_satb_barrier")
       )
       // Under strictExternCallSemantics (PR #5540), scalanative_GC_jade_*
       // helpers must NOT switch the mutator to Unmanaged mid-arraycopy.

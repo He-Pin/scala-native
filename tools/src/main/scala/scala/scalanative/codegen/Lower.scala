@@ -959,13 +959,19 @@ private[scalanative] object Lower {
       )
     }
 
-    /** Tracks small heap objects allocated by `Classalloc` until the next operation that could allocate, call, or reach a safepoint.
+    /** Tracks small heap objects allocated by `Classalloc` / small constant-length `Arrayalloc` until the next operation that could allocate, call, or reach a
+     *  safepoint.
      */
     private def trackJadeFreshYoungObjects(n: nir.Local, op: nir.Op): Unit =
       op match {
         case nir.Op.Classalloc(ClassRef(cls), None) =>
           jadeFreshYoungObjects.clear()
           if (meta.layout(cls).size <= 16384) {
+            jadeFreshYoungObjects += n
+          }
+        case nir.Op.Arrayalloc(_, nir.Val.Int(len), None) =>
+          jadeFreshYoungObjects.clear()
+          if (len >= 0 && len <= 1024) {
             jadeFreshYoungObjects += n
           }
         case nir.Op.Copy(nir.Val.Local(id, _)) if jadeFreshYoungObjects.contains(id) =>
@@ -2518,9 +2524,18 @@ private[scalanative] object Lower {
       genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
       genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
 
+      val elideWriteBarrier = arr match {
+        case nir.Val.Local(id, _) => jadeFreshYoungObjects.contains(id)
+        case _                    => false
+      }
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
-      genStoreOp(buf, n, nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)))
+      genStoreOp(
+        buf,
+        n,
+        nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)),
+        elideJadeWriteBarrier = elideWriteBarrier
+      )
     }
 
     def genArraylengthOp(

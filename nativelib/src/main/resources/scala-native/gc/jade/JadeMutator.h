@@ -25,7 +25,8 @@
 typedef struct JadeAllocBuffer {
     uintptr_t cursor;
     uintptr_t limit;
-    uint32_t regionId; // UINT32_MAX when none
+    uint32_t regionId;   // UINT32_MAX when none
+    size_t nextPlabSize; // adaptive PLAB chunk size (0 => JADE_PLAB_MIN_SIZE)
 } JadeAllocBuffer;
 
 // Thread-local SATB pre-write buffer flushed into global Old mark queue.

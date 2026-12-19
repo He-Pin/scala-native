@@ -67,49 +67,31 @@ static inline void JadeBarrier_EnqueueSatbRef(JadeHeap *heap, void *ref) {
 }
 
 // =============================================================================
-// Loaded Value Barrier (LVB) slow path
+// Loaded Value Barrier (LVB) middle-path stub & evacuation slow path
 // =============================================================================
-JADE_BARRIER_SLOW_PATH NOINLINE void *
-scalanative_GC_jade_load_barrier(void *ref, void *slot) {
+static JADE_BARRIER_SLOW_PATH NOINLINE void *
+jadeLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
     JadeHeap *heap = &jadeHeap;
-    if (ref == NULL || !JadeHeap_ContainsPtr(heap, ref)) {
-        return ref;
-    }
-
-    uint32_t regionIdx = JadeHeap_RegionIndex(heap, (uintptr_t)ref);
-    uint8_t cset = atomic_load_explicit(
-        (_Atomic(uint8_t) *)&heap->csetTable[regionIdx], memory_order_acquire);
-
     Object *result = (Object *)ref;
-    if (cset != JADE_CSET_NONE) {
-        if (cset == JADE_CSET_YOUNG &&
-            UNLIKELY(
-                (atomic_load_explicit(
-                     (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
-                     memory_order_acquire) &
-                 JADE_WEAK_PROC_YOUNG) != 0)) {
-            // Young evacuation already completed; resolve any installed
-            // forwarding pointer without initiating new evacuations during
-            // concurrent Young weak processing.
-            size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)ref);
-            if ((((uintptr_t)ref & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
-                JadeBitmap_Test(&heap->allocBitmap, granule)) {
-                result = JadeObject_ResolveForwarded((Object *)ref);
-            }
-        } else {
-            MutatorThread *self = currentMutatorThread;
-            JadeAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
-            JadeAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-            result = JadeCollector_EvacuateObject(heap, (Object *)ref,
-                                                  youngPlab, oldPlab);
-        }
-    } else {
-        // Double-check header in case evacuation just finished concurrently.
+    if (cset == JADE_CSET_YOUNG &&
+        UNLIKELY((atomic_load_explicit(
+                      (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+                      memory_order_acquire) &
+                  JADE_WEAK_PROC_YOUNG) != 0)) {
+        // Young evacuation already completed; resolve any installed
+        // forwarding pointer without initiating new evacuations during
+        // concurrent Young weak processing.
         size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)ref);
         if ((((uintptr_t)ref & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
             JadeBitmap_Test(&heap->allocBitmap, granule)) {
             result = JadeObject_ResolveForwarded((Object *)ref);
         }
+    } else {
+        MutatorThread *self = currentMutatorThread;
+        JadeAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
+        JadeAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
+        result = JadeCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
+                                              oldPlab);
     }
 
     // Self-heal heap slot if it still points to the stale From-Space address.
@@ -122,6 +104,22 @@ scalanative_GC_jade_load_barrier(void *ref, void *slot) {
     }
 
     return (void *)result;
+}
+
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+scalanative_GC_jade_load_barrier(void *ref, void *slot) {
+    uintptr_t off = (uintptr_t)ref - scalanative_GC_jade_heap_base;
+    if (LIKELY(off >= scalanative_GC_jade_heap_size)) {
+        return ref;
+    }
+    size_t regionIdx = off >> scalanative_GC_jade_region_shift;
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_cset_table[regionIdx],
+        memory_order_acquire);
+    if (LIKELY(cset == JADE_CSET_NONE)) {
+        return ref;
+    }
+    return jadeLoadBarrierEvacSlow(ref, slot, cset);
 }
 
 NOINLINE void *scalanative_GC_jade_load_barrier_fast(void *ref, void *slot) {

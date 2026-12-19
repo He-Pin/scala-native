@@ -115,6 +115,7 @@
 // Thread-local allocation buffers and SATB buffers.
 #define JADE_TLAB_MIN_REFILL ((size_t)16 * 1024)
 #define JADE_TLAB_MAX_REFILL ((size_t)64 * 1024)
+#define JADE_PLAB_MIN_SIZE ((size_t)4 * 1024)
 #define JADE_PLAB_SIZE ((size_t)32 * 1024)
 #define JADE_SATB_BUFFER_CAPACITY 256
 

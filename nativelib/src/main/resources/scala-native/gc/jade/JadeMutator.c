@@ -112,12 +112,15 @@ void JadeMutatorThread_RetireBuffers(MutatorThread *thread) {
     thread->tlab.cursor = 0;
     thread->tlab.limit = 0;
     thread->tlab.regionId = UINT32_MAX;
+    thread->tlab.nextPlabSize = 0;
     thread->youngCopyPlab.cursor = 0;
     thread->youngCopyPlab.limit = 0;
     thread->youngCopyPlab.regionId = UINT32_MAX;
+    thread->youngCopyPlab.nextPlabSize = 0;
     thread->oldCopyPlab.cursor = 0;
     thread->oldCopyPlab.limit = 0;
     thread->oldCopyPlab.regionId = UINT32_MAX;
+    thread->oldCopyPlab.nextPlabSize = 0;
 }
 
 static void JadeMutatorThread_AddToList(MutatorThread *self) {

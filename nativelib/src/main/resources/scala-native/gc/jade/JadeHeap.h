@@ -112,6 +112,7 @@ typedef struct JadeHeap {
     double youngRatio;
     double oldTriggerRatio;
     double youngTriggerRatio;
+    bool youngTriggerExplicit;
     uint32_t maxGroups;
 
     // Lazily mapped GC-only auxiliary tables (deferred out of
@@ -188,6 +189,16 @@ typedef struct JadeHeap {
     atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;
     atomic_uint_fast32_t oldTriggerMinRegions;
+    // Adaptive Young GC pacing statistics (atomic, lock-free reads from
+    // CheckTriggers): survival EWMA/peak in permille (0..1000), allocation
+    // velocity (bytes/sec), and recent Young GC cycle duration (ns).
+    atomic_uint_fast64_t youngAllocatedRegions;
+    uint64_t lastYoungAllocatedRegions;
+    atomic_uint_fast64_t youngSurvivalPermille;
+    atomic_uint_fast64_t youngSurvivalPeakPermille;
+    atomic_uint_fast64_t youngAllocRateBps;
+    atomic_uint_fast64_t estimatedYoungGcNs;
+    atomic_uint_fast64_t maxRecentYoungGcNs;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.

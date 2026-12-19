@@ -16,10 +16,10 @@
 
 // Per-worker thread-local PLABs for GC worker evacuation.
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, JadeAllocBuffer, workerYoungPlab,
-                       {0, 0, UINT32_MAX});
+                       {0, 0, UINT32_MAX, 0});
 #define workerYoungPlab SN_THREAD_LOCAL(workerYoungPlab)
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, JadeAllocBuffer, workerOldPlab,
-                       {0, 0, UINT32_MAX});
+                       {0, 0, UINT32_MAX, 0});
 #define workerOldPlab SN_THREAD_LOCAL(workerOldPlab)
 
 static void resetWorkerPlabs(JadeHeap *heap) {
@@ -1255,14 +1255,31 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     uint32_t freeNow =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    // Bound Young CSet size when free To-Space regions are tight so every
-    // armed CSet region evacuates completely instead of hitting copyMem==NULL
-    // and emergency-pinning candidate regions with 0 net reclamation.
+    // Bound Young CSet size against total remaining To-Space headroom
+    // (currently free regions + remaining growable regions up to maxRegions)
+    // so every armed CSet region evacuates cleanly instead of hitting
+    // copyMem==NULL and emergency-pinning candidate regions.
     uint32_t maxYoungCSet = UINT32_MAX;
-    if (committed >= heap->maxRegions) {
-        maxYoungCSet = freeNow <= 8U ? (freeNow * 2U) : (freeNow * 3U);
-        if (maxYoungCSet < 2U)
-            maxYoungCSet = 2U;
+    uint32_t growableR =
+        heap->maxRegions > committed ? (heap->maxRegions - committed) : 0U;
+    uint32_t totalFreeHeadroom = freeNow + growableR;
+    if (totalFreeHeadroom < committed) {
+        double ewmaSurv =
+            (double)atomic_load_explicit(&heap->youngSurvivalPermille,
+                                         memory_order_relaxed) /
+            1000.0;
+        double estSurv = ewmaSurv * 1.25;
+        if (estSurv < 0.25)
+            estSurv = 0.25;
+        if (estSurv > 1.0)
+            estSurv = 1.0;
+        uint32_t reserveR = JadeHeap_MinFreeReserveRegions(heap);
+        uint32_t toSpaceBudget = totalFreeHeadroom > reserveR
+                                     ? (totalFreeHeadroom - reserveR)
+                                     : (totalFreeHeadroom > 1U ? 1U : 0U);
+        maxYoungCSet = (uint32_t)((double)toSpaceBudget / estSurv);
+        if (maxYoungCSet < 4U)
+            maxYoungCSet = 4U;
     }
     uint32_t csetCount = 0;
     for (uint32_t i = 0; i < committed; i++) {
@@ -1433,21 +1450,90 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
     atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
                           0, memory_order_release);
 
-    // Update historical promotion rate for Algorithm 2 (Paper Section 4.2).
+    // Update historical promotion rate (Algorithm 2) and adaptive Young GC
+    // pacing metrics (survival ratio, allocation velocity, cycle duration).
     uint64_t nowNs = Time_current_nanos();
     double elapsedSec = (double)(nowNs - heap->lastYoungGcTimeNs) / 1e9;
     heap->lastYoungGcTimeNs = nowNs;
+    uint64_t prevYoungCount =
+        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+    uint64_t copiedBytes =
+        atomic_load_explicit(&heap->youngEvacCopiedBytes, memory_order_relaxed);
+    uint64_t promotedBytes =
+        atomic_load_explicit(&heap->youngPromotedBytes, memory_order_relaxed);
     if (elapsedSec > 1e-6) {
-        double instRate = (double)atomic_load_explicit(
-                              &heap->youngPromotedBytes, memory_order_relaxed) /
-                          elapsedSec;
+        double instPromo = (double)promotedBytes / elapsedSec;
         double prevRate = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                        memory_order_relaxed);
-        double blended = prevRate * 0.7 + instRate * 0.3;
+        double blended = prevYoungCount == 0
+                             ? instPromo
+                             : (prevRate * 0.7 + instPromo * 0.3);
         atomic_store_explicit(&heap->promotionRateBps,
                               blended > 0.0 ? (uint64_t)blended : 0ULL,
                               memory_order_relaxed);
+
+        uint64_t curAllocR = atomic_load_explicit(&heap->youngAllocatedRegions,
+                                                  memory_order_relaxed);
+        uint64_t deltaR = curAllocR >= heap->lastYoungAllocatedRegions
+                              ? (curAllocR - heap->lastYoungAllocatedRegions)
+                              : 0ULL;
+        heap->lastYoungAllocatedRegions = curAllocR;
+        if (deltaR > 0ULL) {
+            double instAllocBps =
+                (double)deltaR * (double)heap->regionSize / elapsedSec;
+            double prevAllocBps = (double)atomic_load_explicit(
+                &heap->youngAllocRateBps, memory_order_relaxed);
+            double blendedAlloc =
+                prevYoungCount == 0 ? instAllocBps
+                                    : (prevAllocBps * 0.6 + instAllocBps * 0.4);
+            atomic_store_explicit(&heap->youngAllocRateBps,
+                                  blendedAlloc > 0.0 ? (uint64_t)blendedAlloc
+                                                     : 0ULL,
+                                  memory_order_relaxed);
+        }
     }
+    if (csetCount > 0U) {
+        double csetBytes = (double)csetCount * (double)heap->regionSize;
+        double instSurv = (double)copiedBytes / csetBytes;
+        if (instSurv > 1.0)
+            instSurv = 1.0;
+        uint64_t instPermille = (uint64_t)(instSurv * 1000.0 + 0.5);
+        if (instPermille > 1000ULL)
+            instPermille = 1000ULL;
+        uint64_t prevEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                 memory_order_relaxed);
+        uint64_t prevPeak = atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed);
+        uint64_t nextEwma = prevYoungCount == 0
+                                ? instPermille
+                                : ((prevEwma + instPermille) / 2ULL);
+        uint64_t decayedPeak = (prevPeak * 85ULL) / 100ULL;
+        uint64_t nextPeak =
+            prevYoungCount == 0
+                ? instPermille
+                : (instPermille > decayedPeak ? instPermille : decayedPeak);
+        atomic_store_explicit(&heap->youngSurvivalPermille, nextEwma,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->youngSurvivalPeakPermille, nextPeak,
+                              memory_order_relaxed);
+    }
+    uint64_t cycleNs =
+        nowNs > cycleStartNs ? (nowNs - cycleStartNs) : 100000ULL;
+    uint64_t prevGcNs =
+        atomic_load_explicit(&heap->estimatedYoungGcNs, memory_order_relaxed);
+    uint64_t prevMaxGcNs =
+        atomic_load_explicit(&heap->maxRecentYoungGcNs, memory_order_relaxed);
+    uint64_t nextGcNs = prevYoungCount == 0
+                            ? cycleNs
+                            : ((prevGcNs * 6ULL + cycleNs * 4ULL) / 10ULL);
+    uint64_t decayedMaxNs = (prevMaxGcNs * 85ULL) / 100ULL;
+    uint64_t nextMaxNs =
+        prevYoungCount == 0 ? cycleNs
+                            : (cycleNs > decayedMaxNs ? cycleNs : decayedMaxNs);
+    atomic_store_explicit(&heap->estimatedYoungGcNs, nextGcNs,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->maxRecentYoungGcNs, nextMaxNs,
+                          memory_order_relaxed);
 
     atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
     JadeHeap_RefillEmergencyReserve(heap);
@@ -1987,14 +2073,97 @@ static void updateOldTriggerAfterMajorGC(JadeHeap *heap) {
                           memory_order_release);
 }
 
+static bool shouldTriggerYoungGC(const JadeHeap *heap, uint32_t committed,
+                                 uint32_t youngR, uint32_t freeR) {
+    if (committed == 0U || youngR == 0U)
+        return false;
+    if (heap->youngTriggerExplicit) {
+        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
+    }
+    // Before GC #1 (no survival history yet), trigger at the baseline ratio so
+    // survival is measured early without over-growing a small initial heap.
+    uint64_t yCount =
+        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+    if (yCount == 0ULL) {
+        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
+    }
+    if (youngR < 4U)
+        return false;
+    uint32_t reserveR = JadeHeap_MinFreeReserveRegions(heap);
+    if (freeR <= reserveR + 2U)
+        return true;
+
+    double ewmaSurv = (double)atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                   memory_order_relaxed) /
+                      1000.0;
+    double peakSurv =
+        (double)atomic_load_explicit(&heap->youngSurvivalPeakPermille,
+                                     memory_order_relaxed) /
+        1000.0;
+    double rawSurv = ewmaSurv > peakSurv ? ewmaSurv : peakSurv;
+    // High-survival workloads (>= 35%): keep the baseline ~25% nursery so
+    // survivors stay cache-resident and promotions remain smooth without
+    // unnecessary heap growth.
+    if (rawSurv >= 0.35) {
+        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
+    }
+
+    // Low-survival workloads (< 35%): expand the nursery up to the
+    // headroom-bounded capacity so ephemeral allocation bursts skip redundant
+    // Young GC cycles while still keeping enough To-Space + allocation cushion.
+    uint32_t availR = youngR + freeR;
+    uint32_t minYoungR = availR / 4U;
+    if (minYoungR < 4U)
+        minYoungR = 4U;
+    if (youngR < minYoungR)
+        return false;
+
+    double regSize = (double)heap->regionSize;
+    double youngBytes = (double)youngR * regSize;
+    double availBytes = (double)availR * regSize;
+    double usableFreeBytes =
+        freeR > reserveR ? (double)(freeR - reserveR) * regSize : 0.0;
+
+    double estSurv = rawSurv * 2.5;
+    if (estSurv < 0.05)
+        estSurv = 0.05;
+    if (estSurv > 1.0)
+        estSurv = 1.0;
+
+    double estToSpace = youngBytes * estSurv;
+    if (estToSpace < regSize)
+        estToSpace = regSize;
+
+    uint64_t estGcNs =
+        atomic_load_explicit(&heap->estimatedYoungGcNs, memory_order_relaxed);
+    uint64_t maxGcNs =
+        atomic_load_explicit(&heap->maxRecentYoungGcNs, memory_order_relaxed);
+    if (maxGcNs > estGcNs)
+        estGcNs = maxGcNs;
+    double allocBps = (double)atomic_load_explicit(&heap->youngAllocRateBps,
+                                                   memory_order_relaxed);
+    double estMutatorAlloc = allocBps * ((double)estGcNs / 1e9) * 1.5;
+    if (estMutatorAlloc > availBytes * 0.50)
+        estMutatorAlloc = availBytes * 0.50;
+
+    double minHeadroom = availBytes * 0.12;
+    if (minHeadroom < 2.0 * regSize)
+        minHeadroom = 2.0 * regSize;
+    double neededHeadroom =
+        estMutatorAlloc > minHeadroom ? estMutatorAlloc : minHeadroom;
+
+    return (estToSpace + neededHeadroom) >= usableFreeBytes;
+}
+
 static void servicePendingYoungDuringOld(JadeHeap *heap, bool callerIsMutator) {
     bool requested = atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                               memory_order_acq_rel);
     uint32_t committed = JadeHeap_CommittedRegions(heap);
     uint32_t youngR =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-    if (requested || (committed > 0U && ((double)youngR / (double)committed) >=
-                                            heap->youngTriggerRatio)) {
+    uint32_t freeR =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    if (requested || shouldTriggerYoungGC(heap, committed, youngR, freeR)) {
         JadeCollector_CollectYoung(heap, callerIsMutator);
     }
 }
@@ -2228,6 +2397,7 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
                 t->oldCopyPlab.cursor = 0;
                 t->oldCopyPlab.limit = 0;
                 t->oldCopyPlab.regionId = UINT32_MAX;
+                t->oldCopyPlab.nextPlabSize = 0;
             }
             for (uint32_t i = 0; i < group->count; i++) {
                 JadeRegion_SetCyclePinned(&heap->regions[group->regionIds[i]],
@@ -2543,7 +2713,7 @@ static bool collectFullSTWLocked(JadeHeap *heap, bool callerIsMutator,
                           memory_order_release);
     atomic_store_explicit(&heap->activeSurvivorCopyRegionId, UINT32_MAX,
                           memory_order_release);
-    JadeAllocBuffer compactPlab = {0, 0, UINT32_MAX};
+    JadeAllocBuffer compactPlab = {0, 0, UINT32_MAX, 0};
     uint32_t compacted = 0;
     for (uint32_t i = 0; i < committed; i++) {
         JadeRegion *r = &heap->regions[i];
@@ -2753,8 +2923,9 @@ void JadeCollector_CheckTriggers(JadeHeap *heap) {
     }
 #endif
 
-    bool needYoung =
-        ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
+    uint32_t freeR =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    bool needYoung = shouldTriggerYoungGC(heap, committed, youngR, freeR);
     uint32_t baseDyn = computeBaseOldTriggerRegions(heap, committed);
     uint32_t oldMinR =
         atomic_load_explicit(&heap->oldTriggerMinRegions, memory_order_acquire);
