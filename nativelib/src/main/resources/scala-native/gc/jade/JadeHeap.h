@@ -147,6 +147,10 @@ typedef struct JadeHeap {
     atomic_uint_fast32_t humongousRegionCount;
     atomic_uint_fast32_t emergencyRegionId;
     atomic_bool emergencyClaimed;
+    // Shared active To-Space copy regions reused across GC cycles & workers so
+    // small promotions pack densely instead of wasting a 1MB region per cycle.
+    atomic_uint_fast32_t activeOldCopyRegionId;
+    atomic_uint_fast32_t activeSurvivorCopyRegionId;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -366,6 +370,7 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                          size_t alignedSize, bool allowReserve);
 void JadeHeap_UndoCopy(JadeHeap *heap, JadeAllocBuffer *plab, void *copy,
                        size_t alignedSize);
+void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab);
 
 // Exact object lookup via allocBitmap (supports interior pointers).
 Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr);

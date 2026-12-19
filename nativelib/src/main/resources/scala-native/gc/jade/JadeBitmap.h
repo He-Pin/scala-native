@@ -65,6 +65,19 @@ static inline bool JadeBitmap_SetAtomic(JadeBitmap *bm, size_t bit) {
     return (prev & mask) == 0;
 }
 
+// Fast lock-free publish for thread-exclusive 512B-aligned TLAB slices:
+// each 64-bit bitmap word covers 512B (64 x 8B granules), so no two mutators
+// share a word. A release store orders header/body initialization before the
+// object becomes visible in allocBitmap without an atomic RMW or dmb fence.
+static inline void JadeBitmap_SetExclusiveRelease(JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63U);
+    uint64_t cur =
+        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
+    atomic_store_explicit(&bm->words[wordIdx], cur | mask,
+                          memory_order_release);
+}
+
 static inline void JadeBitmap_SetNonAtomic(JadeBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63);

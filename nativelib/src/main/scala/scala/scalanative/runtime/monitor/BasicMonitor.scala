@@ -2,6 +2,7 @@ package scala.scalanative.runtime
 package monitor
 
 import scala.scalanative.annotation.{alwaysinline, nospecialize}
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics._
 import scala.scalanative.runtime.ffi.stdatomic._
 import scala.scalanative.runtime.ffi.stdatomic.memory_order._
@@ -123,13 +124,54 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     loadInt(lockWordRef) & StateMask
 
   @alwaysinline private def storeState(state: Int): Unit =
-    atomic_store_int(lockWordRef, state, memory_order_release)
+    if (!LinktimeInfo.gc.isJade) {
+      atomic_store_int(lockWordRef, state, memory_order_release)
+    } else {
+      // Preserve 29-bit Jade identity hash in bits 3..31 while updating
+      // lock state bits 0..2 atomically.
+      var cur = loadInt(lockWordRef)
+      val expectedPtr = stackalloc[Int]()
+      var done = false
+      while (!done) {
+        val next = (cur & ~StateMask) | state
+        storeInt(expectedPtr, cur)
+        if (atomic_compare_exchange_int(lockWordRef, expectedPtr, next))
+          done = true
+        else
+          cur = loadInt(expectedPtr)
+      }
+    }
 
-  @alwaysinline private def casState(expected: Int, state: Int): Boolean = {
-    val expectedPtr = stackalloc[Int]()
-    storeInt(expectedPtr, expected)
-    atomic_compare_exchange_int(lockWordRef, expectedPtr, state)
-  }
+  @alwaysinline private def casState(expected: Int, state: Int): Boolean =
+    if (!LinktimeInfo.gc.isJade) {
+      val expectedPtr = stackalloc[Int]()
+      storeInt(expectedPtr, expected)
+      atomic_compare_exchange_int(lockWordRef, expectedPtr, state)
+    } else {
+      val expectedPtr = stackalloc[Int]()
+      var cur = loadInt(lockWordRef)
+      var done = false
+      var succeeded = false
+      while (!done) {
+        if ((cur & StateMask) != expected) {
+          done = true
+        } else {
+          val hashBits = cur & ~StateMask
+          storeInt(expectedPtr, cur)
+          if (atomic_compare_exchange_int(
+                lockWordRef,
+                expectedPtr,
+                hashBits | state
+              )) {
+            succeeded = true
+            done = true
+          } else {
+            cur = loadInt(expectedPtr)
+          }
+        }
+      }
+      succeeded
+    }
 
   @nospecialize @noinline private def enterSlowPath(
       obj: Object,

@@ -70,6 +70,10 @@ private[runtime] object MemoryLayout {
   object Object {
     @alwaysinline def RttiOffset = 0
     @alwaysinline def LockWordOffset = HeaderLockWordOffset
+    @alwaysinline def HasIdentityHashWord =
+      isCompactObjectHeadersEnabled || isMultithreadingEnabled
+    @alwaysinline def IdentityHashWordOffset =
+      if (isCompactObjectHeadersEnabled) 0 else PtrSize
     @alwaysinline def FieldsOffset = HeaderSize
   }
 

@@ -5,6 +5,7 @@ package javalib
 import scala.concurrent.duration.FiniteDuration
 
 import scala.scalanative.annotation.alwaysinline
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics
 
 object Proxy {
@@ -41,6 +42,23 @@ object Proxy {
     Intrinsics.castRawPtrToObject(GC.Jade.weakRefGet(field))
   def GC_Jade_weakRefRefersTo(field: RawPtr, obj: AnyRef): Boolean =
     GC.Jade.weakRefRefersTo(field, obj)
+  @alwaysinline def GC_Jade_identityHashCode(obj: AnyRef): Int =
+    if (obj == null) 0
+    else if (LinktimeInfo.isCompactObjectHeadersEnabled ||
+        LinktimeInfo.isMultithreadingEnabled) {
+      val ptr = Intrinsics.castObjectToRawPtr(obj)
+      val lw = Intrinsics.loadInt(
+        Intrinsics.elemRawPtr(
+          ptr,
+          Intrinsics.castIntToRawSize(
+            MemoryLayout.Object.IdentityHashWordOffset
+          )
+        )
+      )
+      val h = lw >>> 3
+      if (h != 0 && (lw & 0x3) != 0x3) h
+      else GC.Jade.identityHashCode(ptr)
+    } else GC.Jade.identityHashCode(Intrinsics.castObjectToRawPtr(obj))
 
   def stringListSection(): RawPtr = StaticRoots.stringListSection()
 

@@ -8,6 +8,7 @@ import java.{util => ju}
 import scala.scalanative.ffi.time
 import scala.scalanative.javalib.io.Terminal
 import scala.scalanative.libc.string
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.meta.LinktimeInfo.isWindows
 import scala.scalanative.posix.pwdOps._
 import scala.scalanative.posix.{pwd, unistd}
@@ -39,11 +40,14 @@ object System {
   def exit(status: Int): Unit =
     Runtime.getRuntime().exit(status)
 
-  def identityHashCode(x: Object): scala.Int = {
-    val ptr = Intrinsics.castObjectToRawPtr(x)
-    scala.scalanative.runtime.GC.pin(ptr)
-    java.lang.Long.hashCode(Intrinsics.castRawPtrToLong(ptr))
-  }
+  def identityHashCode(x: Object): scala.Int =
+    if (LinktimeInfo.gc.isJade) {
+      Proxy.GC_Jade_identityHashCode(x)
+    } else {
+      val ptr = Intrinsics.castObjectToRawPtr(x)
+      scala.scalanative.runtime.GC.pin(ptr)
+      java.lang.Long.hashCode(Intrinsics.castRawPtrToLong(ptr))
+    }
 
   def lineSeparator(): String = {
     if (isWindows) "\r\n"

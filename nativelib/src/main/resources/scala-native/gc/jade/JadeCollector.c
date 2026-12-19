@@ -22,13 +22,9 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, JadeAllocBuffer, workerOldPlab,
                        {0, 0, UINT32_MAX});
 #define workerOldPlab SN_THREAD_LOCAL(workerOldPlab)
 
-static void resetWorkerPlabs(void) {
-    workerYoungPlab.cursor = 0;
-    workerYoungPlab.limit = 0;
-    workerYoungPlab.regionId = UINT32_MAX;
-    workerOldPlab.cursor = 0;
-    workerOldPlab.limit = 0;
-    workerOldPlab.regionId = UINT32_MAX;
+static void resetWorkerPlabs(JadeHeap *heap) {
+    JadeHeap_RetirePlab(heap, &workerYoungPlab);
+    JadeHeap_RetirePlab(heap, &workerOldPlab);
 }
 
 static bool shouldDeferReferenceKind(JadeHeap *heap, int32_t refKind) {
@@ -168,7 +164,30 @@ static Object *evacuateObjectImpl(JadeHeap *heap, Object *obj,
     // observes the forwarding pointer in obj->header.
     atomic_thread_fence(memory_order_release);
 
-    if (JadeObject_TryInstallForwarding(obj, &origHeader, copy)) {
+    bool installed = false;
+    for (;;) {
+        if (JadeObject_TryInstallForwarding(obj, &origHeader, copy)) {
+            installed = true;
+            break;
+        }
+        if (JadeObject_IsForwardedWord(origHeader)) {
+            break;
+        }
+        // A mutator concurrently installed an identity hash or updated
+        // lockWord in bits 0..31 without forwarding `obj`; mirror the updated
+        // header into `copy` and retry forwarding installation.
+        JadeObject_StoreHeaderRelaxed(copy, origHeader);
+        atomic_thread_fence(memory_order_release);
+    }
+
+    if (installed) {
+#ifdef USES_SEPARATE_LOCKWORD
+        uint32_t latestLw = Object_LockWord(obj);
+        if (UNLIKELY(latestLw != 0U)) {
+            __atomic_store_n(&copy->header.lockWord, latestLw,
+                             __ATOMIC_RELEASE);
+        }
+#endif
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = JadeHeap_GranuleIndex(heap, (uintptr_t)copy);
         JadeBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
@@ -1042,7 +1061,7 @@ static void youngVisitSlot(JadeHeap *heap, _Atomic(uintptr_t) *slot,
 }
 
 static void workerYoungEvac(JadeHeap *heap) {
-    resetWorkerPlabs();
+    resetWorkerPlabs(heap);
     bool oldMarking =
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);
 
@@ -1138,7 +1157,7 @@ static void workerYoungEvac(JadeHeap *heap) {
         atomic_fetch_add_explicit(&heap->youngPromotedBytes,
                                   stats.promotedBytes, memory_order_relaxed);
     }
-    resetWorkerPlabs();
+    resetWorkerPlabs(heap);
 }
 
 bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
@@ -1199,8 +1218,11 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
     MemoryPools_beforeCollection();
 
     // Retire mutator TLABs so new allocations go to fresh non-CSet Young
-    // regions.
+    // regions, and clear stale shared Survivor To-Space region before CSet
+    // selection.
     JadeMutatorThreads_ForEach(t) { JadeMutatorThread_RetireBuffers(t); }
+    atomic_store_explicit(&heap->activeSurvivorCopyRegionId, UINT32_MAX,
+                          memory_order_release);
 
     // Clear cycle pins on Young regions.
     uint32_t committed = JadeHeap_CommittedRegions(heap);
@@ -1714,7 +1736,7 @@ static void workerOldBuildRSet(JadeHeap *heap) {
 
 // Phase 4a: Evacuate live objects in the current Old Group `g`.
 static void workerOldEvacGroup(JadeHeap *heap) {
-    resetWorkerPlabs();
+    resetWorkerPlabs(heap);
     int gIdx =
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
     if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
@@ -1756,7 +1778,7 @@ static void workerOldEvacGroup(JadeHeap *heap) {
             gCur = found + 1;
         }
     }
-    resetWorkerPlabs();
+    resetWorkerPlabs(heap);
 }
 
 // Phase 4b: Update references pointing into current Old Group `g`.
@@ -1783,7 +1805,7 @@ static void updateOldGroupSlotVisitor(JadeHeap *heap, _Atomic(uintptr_t) *slot,
 }
 
 static void workerOldUpdateRefs(JadeHeap *heap) {
-    resetWorkerPlabs();
+    resetWorkerPlabs(heap);
     int gIdx =
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
     if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
@@ -1828,13 +1850,13 @@ static void workerOldUpdateRefs(JadeHeap *heap) {
                 if (rsetWord == 0ULL) {
                     // Check 8-card words in oldDeltaCards directly.
                     for (uint32_t sub = 0; sub < 64U; sub += 8U) {
-                        uint64_t dw;
-                        memcpy(&dw, &heap->oldDeltaCards[c + sub],
-                               sizeof(uint64_t));
+                        uint64_t dw = atomic_load_explicit(
+                            (_Atomic(uint64_t) *)&heap->oldDeltaCards[c + sub],
+                            memory_order_acquire);
                         if (dw == 0ULL)
                             continue;
                         for (uint32_t k = 0; k < 8U; k++) {
-                            if (heap->oldDeltaCards[c + sub + k] != 0) {
+                            if (((dw >> (k * 8U)) & 0xFFULL) != 0ULL) {
                                 scanCardPreciseSlots(
                                     heap, c + sub + k, true,
                                     JADE_VISIT_ALL_REFS_FOR_UPDATE,
@@ -1861,7 +1883,7 @@ static void workerOldUpdateRefs(JadeHeap *heap) {
             c++;
         }
     }
-    resetWorkerPlabs();
+    resetWorkerPlabs(heap);
 }
 
 static void updateAllDirtyCardsForOldGroupSTW(JadeHeap *heap) {
@@ -2006,8 +2028,12 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
     MemoryPools_beforeCollection();
 
     // Retire mutator TLABs before snapshotting TAMS so every post-Init-Mark
-    // allocation lands at addr >= TAMS (allocate-black invariant).
+    // allocation lands at addr >= TAMS (allocate-black invariant), and clear
+    // shared Old To-Space so post-TAMS promotions do not dirty pre-TAMS sparse
+    // Old candidates.
     JadeMutatorThreads_ForEach(t) { JadeMutatorThread_RetireBuffers(t); }
+    atomic_store_explicit(&heap->activeOldCopyRegionId, UINT32_MAX,
+                          memory_order_release);
 
     uint32_t committed = JadeHeap_CommittedRegions(heap);
     size_t committedCards = JadeHeap_CommittedCards(heap);
@@ -2138,6 +2164,10 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
     // =========================================================================
     // Phase 2: Simulation-based Hand-over-Hand Grouping (Algorithm 1 & 2)
     // =========================================================================
+    // Clear shared Old copy region before assigning groupIds so co-running
+    // Young promotions never reuse a region entering a collection group.
+    atomic_store_explicit(&heap->activeOldCopyRegionId, UINT32_MAX,
+                          memory_order_release);
     committed = JadeHeap_CommittedRegions(heap);
     double curPromoBps = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                       memory_order_relaxed);
@@ -2506,6 +2536,13 @@ static bool collectFullSTWLocked(JadeHeap *heap, bool callerIsMutator,
     }
 
     // Compact remaining sparse unpinned regions if free regions exist.
+    // Clear shared To-Space copy regions FIRST so compactPlab never copies
+    // into an existing sparse Old region (with liveBytes > 0) that a later
+    // iteration of this loop would mark CSet and free!
+    atomic_store_explicit(&heap->activeOldCopyRegionId, UINT32_MAX,
+                          memory_order_release);
+    atomic_store_explicit(&heap->activeSurvivorCopyRegionId, UINT32_MAX,
+                          memory_order_release);
     JadeAllocBuffer compactPlab = {0, 0, UINT32_MAX};
     uint32_t compacted = 0;
     for (uint32_t i = 0; i < committed; i++) {
@@ -2537,6 +2574,7 @@ static bool collectFullSTWLocked(JadeHeap *heap, bool callerIsMutator,
             gCur = found + 1;
         }
     }
+    JadeHeap_RetirePlab(heap, &compactPlab);
 
     // Fix all precise references in every surviving region and weak slots.
     uint32_t committedPostCompact = JadeHeap_CommittedRegions(heap);

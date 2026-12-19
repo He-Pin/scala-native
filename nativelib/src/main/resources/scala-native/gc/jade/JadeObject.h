@@ -99,8 +99,8 @@ static inline Object *JadeObject_ResolveForwarded(Object *obj) {
 }
 
 // Debug check under -DGC_ASSERTIONS (PR #5707): verify that the lock words of
-// a non-forwarded object and its class RTTI hold only 3-bit lock state
-// (LOCK_WORD_STATE_MASK == 0x7), across both 8B compact and 16B headers.
+// a non-forwarded object and its class RTTI hold valid 3-bit lock states
+// (bits 3..31 may hold a 29-bit Jade identity hash code).
 static inline void JadeObject_AssertLockWords(const Object *obj,
                                               uintptr_t headerWord) {
 #if defined(USES_LOCKWORD) && defined(GC_ASSERTIONS)
@@ -111,10 +111,16 @@ static inline void JadeObject_AssertLockWords(const Object *obj,
 #endif
     const Rtti *rtti = JadeObject_RttiFromHeader(headerWord);
     uint32_t classLock = Object_LockWord((const Object *)rtti);
-    if (((objectLock | classLock) & ~LOCK_WORD_STATE_MASK) != 0) {
+    uint32_t oLow = objectLock & LOCK_WORD_STATE_MASK;
+    uint32_t cLow = classLock & LOCK_WORD_STATE_MASK;
+    bool badObj =
+        (oLow & 0x3U) == 0x3U || ((oLow & 0x4U) != 0U && (oLow & 0x3U) != 0x1U);
+    bool badCls =
+        (cLow & 0x3U) == 0x3U || ((cLow & 0x4U) != 0U && (cLow & 0x3U) != 0x1U);
+    if (badObj || badCls) {
         fprintf(stderr,
                 "Fatal error: lock word of object %p or of its class holds "
-                "more than lock state: 0x%08x, 0x%08x\n",
+                "invalid lock state: 0x%08x, 0x%08x\n",
                 (void *)obj, objectLock, classLock);
         abort();
     }

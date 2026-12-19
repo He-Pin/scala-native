@@ -2292,6 +2292,161 @@ static void test_concurrent_weak_reference_processing(void) {
            (unsigned long long)atomic_load(&weakStressShared.dyingChecked));
 }
 
+// =============================================================================
+// Test 18: Zero-Pinning Header Identity Hash Code & Shared Active Copy Regions
+// =============================================================================
+static NOINLINE void setupHashedObjects(_Atomic(uintptr_t) *arrRoot,
+                                        int32_t *savedHashes,
+                                        uintptr_t *origAddrXors, int count) {
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count, sizeof(uintptr_t));
+    jadeStoreRef(arrRoot, arr);
+
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int i = 0; i < count; i++) {
+        TestNode *n = allocNode(1800000ULL + (uint64_t)i);
+        int32_t h1 = scalanative_GC_jade_identity_hash_code(n);
+        int32_t h2 = scalanative_GC_jade_identity_hash_code(n);
+        assert(h1 != 0);
+        assert(h1 == h2);
+        savedHashes[i] = h1;
+        origAddrXors[i] = (uintptr_t)n ^ 0x5A5A5A5A5A5A5A5AULL;
+#ifdef USES_LOCKWORD
+        // Header hash must NEVER permanently pin the object's region!
+        uint32_t rIdx = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)n);
+        assert(atomic_load(&jadeHeap.regions[rIdx].permanentPinCount) == 0);
+#endif
+        ArrayHeader *aCur = (ArrayHeader *)jadeLoadRef(arrRoot);
+        _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(aCur + 1);
+        jadeStoreRef(&slots[i], n);
+    }
+}
+
+static NOINLINE void attachSmallYoungChild(_Atomic(uintptr_t) *parentRoot,
+                                           int idx, uint64_t id) {
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *n = allocNode(id);
+    ArrayHeader *parent = (ArrayHeader *)jadeLoadRef(parentRoot);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(parent + 1);
+    jadeStoreRef(&slots[idx], n);
+}
+
+static void test_header_identity_hash_and_active_copy_region_packing(void) {
+    printf("[Test 18] Zero-Pinning Header Identity Hash & Active Copy Region "
+           "Packing...\n");
+
+    // 1. Static off-heap object (simulating .rodata literal) returns stable
+    // hash without writing to header.
+    static TestNode staticMock;
+    memset(&staticMock, 0, sizeof(staticMock));
+    int32_t sh1 = scalanative_GC_jade_identity_hash_code(&staticMock);
+    int32_t sh2 = scalanative_GC_jade_identity_hash_code(&staticMock);
+    assert(sh1 == sh2);
+    assert(scalanative_GC_jade_identity_hash_code(NULL) == 0);
+
+    // 2. 2,000 heap objects hashed in Young -> evacuated across Young GCs and
+    // Old Group GC -> verify 0 permanent pins, object movement, and 100% hash
+    // invariance!
+    const int N = 2000;
+    int32_t *savedHashes = (int32_t *)calloc(N, sizeof(int32_t));
+    uintptr_t *origAddrXors = (uintptr_t *)calloc(N, sizeof(uintptr_t));
+    static _Atomic(uintptr_t) hashArrRoot = 0;
+    scalanative_GC_add_roots(&hashArrRoot, &hashArrRoot + 1);
+
+    setupHashedObjects(&hashArrRoot, savedHashes, origAddrXors, N);
+    scrubStackFrame();
+
+    // Evacuate across 2 Young GCs (Young -> Survivor -> Old) and 1 Old Group GC
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectOld(&jadeHeap, true);
+
+    ArrayHeader *aCur = (ArrayHeader *)jadeLoadRef(&hashArrRoot);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(aCur + 1);
+    int movedCount = 0;
+    for (int i = 0; i < N; i++) {
+        TestNode *n = (TestNode *)jadeLoadRef(&slots[i]);
+        verifyNode(n, 1800000ULL + (uint64_t)i);
+        int32_t hAfter = scalanative_GC_jade_identity_hash_code(n);
+        assert(hAfter == savedHashes[i]);
+        uintptr_t origAddr = origAddrXors[i] ^ 0x5A5A5A5A5A5A5A5AULL;
+        if ((uintptr_t)n != origAddr) {
+            movedCount++;
+        }
+#ifdef USES_LOCKWORD
+        // Verify lockWord upper 29 bits hold the hash while low 3 lock bits
+        // remain 0 (unlocked), and toggling lock state bits preserves the hash.
+        uint32_t lw = Object_LockWord((Object *)n);
+        assert((lw & LOCK_WORD_STATE_MASK) == 0U);
+        assert((int32_t)(lw >> 3) == savedHashes[i]);
+#endif
+    }
+#ifdef USES_LOCKWORD
+    assert(movedCount == N);
+#endif
+
+    atomic_store(&hashArrRoot, 0);
+    scalanative_GC_remove_roots(&hashArrRoot, &hashArrRoot + 1);
+    free(savedHashes);
+    free(origAddrXors);
+    scrubStackFrame();
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+
+    // 3. Shared active Old copy-region packing: promote an Old parent array,
+    // then run 10 consecutive small unpinned Young->Survivor->Old promotions.
+    // All 10 promoted objects must pack into the SAME shared active Old copy
+    // region (<= +1 Old region, NOT +10 separate regions!).
+    static _Atomic(uintptr_t) promoParentRoot = 0;
+    scalanative_GC_add_roots(&promoParentRoot, &promoParentRoot + 1);
+    {
+        JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        ArrayHeader *pArr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 10, sizeof(uintptr_t));
+        jadeStoreRef(&promoParentRoot, pArr);
+    }
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectYoung(&jadeHeap, true);
+
+    uint32_t oldBefore = atomic_load(&jadeHeap.oldRegionCount);
+    for (int r = 0; r < 10; r++) {
+        attachSmallYoungChild(&promoParentRoot, r, 1890000ULL + (uint64_t)r);
+        scrubStackFrame();
+        JadeCollector_CollectYoung(&jadeHeap, true);
+        JadeCollector_CollectYoung(&jadeHeap, true);
+    }
+    uint32_t oldAfter = atomic_load(&jadeHeap.oldRegionCount);
+    assert(oldAfter <= oldBefore + 1U);
+    // Regression: run 5 repeated CollectFullSTW compaction cycles while
+    // activeOldCopyRegionId is populated and fresh garbage regions are
+    // allocated, ensuring Full STW compaction NEVER copies into an existing
+    // sparse Old region that a later iteration of the compaction loop frees.
+    for (int f = 0; f < 5; f++) {
+        for (int g = 0; g < 200; g++) {
+            TestNode *tmp = allocNode(1899000ULL + (uint64_t)(f * 200 + g));
+            (void)tmp;
+        }
+        scrubStackFrame();
+        JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+        ArrayHeader *pArr = (ArrayHeader *)jadeLoadRef(&promoParentRoot);
+        _Atomic(uintptr_t) *pSlots = (_Atomic(uintptr_t) *)(pArr + 1);
+        for (int r = 0; r < 10; r++) {
+            TestNode *n = (TestNode *)jadeLoadRef(&pSlots[r]);
+            verifyNode(n, 1890000ULL + (uint64_t)r);
+        }
+    }
+    atomic_store(&promoParentRoot, 0);
+    scalanative_GC_remove_roots(&promoParentRoot, &promoParentRoot + 1);
+    scrubStackFrame();
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+
+    printf(
+        "  PASS (moved=%d/%d hashed objs with 0 pins, 10 small promotions -> "
+        "+%u Old regions)\n",
+        movedCount, N, oldAfter - oldBefore);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -2333,6 +2488,7 @@ int main(void) {
     test_lazy_slice_zeroing_and_pinned_young_tenuring();
     test_intragroup_pinned_old_region_updates_peer_refs();
     test_concurrent_weak_reference_processing();
+    test_header_identity_hash_and_active_copy_region_packing();
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

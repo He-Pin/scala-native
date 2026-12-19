@@ -37,6 +37,7 @@ NOINLINE void scalanative_GC_jade_satb_keep_alive(void *ref);
 NOINLINE void *scalanative_GC_jade_weak_ref_get(void *referentSlot);
 NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
                                                      void *expected);
+NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj);
 JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj);
 NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
                                                  size_t count);

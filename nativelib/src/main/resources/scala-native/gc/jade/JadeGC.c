@@ -4,6 +4,7 @@
 #include "JadeCollector.h"
 #include "JadeHeap.h"
 #include "JadeMutator.h"
+#include "JadeObject.h"
 #include "JadeSynchronizer.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
@@ -52,26 +53,87 @@ NOINLINE void scalanative_GC_init(void) {
     // GC threads in atexit from a Managed thread would deadlock safepoints.
 }
 
-GC_ALLOC_INLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
+#ifdef SN_THREAD_LOCALS_OUT_OF_LINE
+#define JADE_ALLOC_MAYBE_NOINLINE NOINLINE
+#else
+#define JADE_ALLOC_MAYBE_NOINLINE
+#endif
+
+static NOINLINE void jadePublishSpecialSlow(Object *obj, Rtti *info) {
+    if (JadeObject_IsIntrinsicPinned(info)) {
+        uint32_t rIdx = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)obj);
+        if (JadeBitmap_SetAtomic(
+                &jadeHeap.pinBitmap,
+                JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)obj))) {
+            JadeRegion_AddPermanentPin(&jadeHeap.regions[rIdx]);
+        }
+    }
+    JadeHeap_RegisterSpecialObject(&jadeHeap, obj);
+}
+
+static INLINE void jadeFastPublish(MutatorThread *self, Object *obj, Rtti *info,
+                                   size_t alignedSize) {
+    Object_SetRtti(obj, info);
+    JadeBitmap_SetExclusiveRelease(
+        &jadeHeap.allocBitmap,
+        JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)obj));
+#if GC_METRICS_ENABLED
+    uint64_t prev =
+        atomic_load_explicit(&self->allocatedBytes, memory_order_relaxed);
+    atomic_store_explicit(&self->allocatedBytes, prev + alignedSize,
+                          memory_order_relaxed);
+#else
+    (void)self;
+    (void)alignedSize;
+#endif
+    if (UNLIKELY(JadeObject_IsSpecialTracked(info))) {
+        jadePublishSpecialSlow(obj, info);
+    }
+}
+
+GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
     size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
+    MutatorThread *self = currentMutatorThread;
+    if (LIKELY(self != NULL)) {
+        uintptr_t cur = self->tlab.cursor;
+        uintptr_t limit = self->tlab.limit;
+        if (LIKELY(cur < limit && size <= limit - cur)) {
+            self->tlab.cursor = cur + size;
+            Object *obj = (Object *)cur;
+            jadeFastPublish(self, obj, info, size);
+            return (void *)obj;
+        }
+    }
+    return JadeHeap_AllocSmall(&jadeHeap, info, size);
+}
+
+JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
+    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
+    MutatorThread *self = currentMutatorThread;
+    if (LIKELY(self != NULL)) {
+        uintptr_t cur = self->tlab.cursor;
+        uintptr_t limit = self->tlab.limit;
+        if (LIKELY(cur < limit && size <= limit - cur)) {
+            self->tlab.cursor = cur + size;
+            Object *obj = (Object *)cur;
+            jadeFastPublish(self, obj, info, size);
+            return (void *)obj;
+        }
+    }
     if (size > jadeHeap.regionSize / 2) {
         return JadeHeap_AllocLarge(&jadeHeap, info, size);
     }
     return JadeHeap_AllocSmall(&jadeHeap, info, size);
 }
 
-GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
-    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
-    return JadeHeap_AllocSmall(&jadeHeap, info, size);
-}
-
-GC_ALLOC_INLINE void *scalanative_GC_alloc_large(Rtti *info, size_t size) {
+JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
+                                                           size_t size) {
     size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
     return JadeHeap_AllocLarge(&jadeHeap, info, size);
 }
 
-GC_ALLOC_INLINE void *scalanative_GC_alloc_array(Rtti *info, size_t length,
-                                                 size_t stride) {
+JADE_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)info->size, &size) ||
@@ -80,6 +142,19 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_array(Rtti *info, size_t length,
         JadeHeap_ThrowOutOfMemory(&jadeHeap);
     }
     size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
+    MutatorThread *self = currentMutatorThread;
+    if (LIKELY(self != NULL)) {
+        uintptr_t cur = self->tlab.cursor;
+        uintptr_t limit = self->tlab.limit;
+        if (LIKELY(cur < limit && size <= limit - cur)) {
+            self->tlab.cursor = cur + size;
+            ArrayHeader *arr = (ArrayHeader *)cur;
+            arr->length = (int32_t)length;
+            arr->stride = (int32_t)stride;
+            jadeFastPublish(self, (Object *)arr, info, size);
+            return (void *)arr;
+        }
+    }
     return JadeHeap_AllocArray(&jadeHeap, info, length, stride, size);
 }
 

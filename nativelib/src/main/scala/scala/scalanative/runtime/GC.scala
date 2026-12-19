@@ -270,6 +270,9 @@ object GC {
     @name("scalanative_GC_jade_weak_ref_refers_to")
     private[runtime] def weakRefRefersTo(field: RawPtr, obj: Object): Boolean =
       extern
+
+    @name("scalanative_GC_jade_identity_hash_code")
+    private[runtime] def identityHashCode(obj: RawPtr): CInt = extern
   }
 
   /** Weak and phantom referents under Boehm, see java.lang.ref.Reference */

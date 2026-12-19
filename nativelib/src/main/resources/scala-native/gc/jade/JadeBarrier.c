@@ -353,6 +353,93 @@ NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
 }
 
 // =============================================================================
+// Zero-Pinning Header Identity Hash Code (stored in lockWord bits 3..31)
+// =============================================================================
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint32_t, jadeHashRngState, 0);
+#define jadeHashRngState SN_THREAD_LOCAL(jadeHashRngState)
+
+NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
+    if (obj == NULL)
+        return 0;
+    JadeHeap *heap = &jadeHeap;
+    if (!JadeHeap_ContainsPtr(heap, obj)) {
+        // Static / off-heap object (e.g., .rodata String literal): never moves
+        // and may reside in read-only memory, so compute address hash directly.
+        uintptr_t a = (uintptr_t)obj;
+        return (int32_t)(a ^ (a >> 32));
+    }
+
+    // If object resides in an active evacuation CSet, evacuate/resolve to
+    // To-Space first so the identity hash installs on the canonical live copy.
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                     memory_order_acquire) != 0)) {
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
+        if (UNLIKELY(
+                atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                     memory_order_acquire) != JADE_CSET_NONE)) {
+            obj = scalanative_GC_jade_load_barrier(obj, NULL);
+        }
+    }
+
+#ifdef USES_LOCKWORD
+    Object *o = (Object *)obj;
+    _Atomic(uint32_t) *lwSlot = (_Atomic(uint32_t) *)&o->header.lockWord;
+    uint32_t lw = atomic_load_explicit(lwSlot, memory_order_acquire);
+    if ((lw & 0x3U) != 0x3U) {
+        uint32_t existing = lw >> 3;
+        if (existing != 0U) {
+            return (int32_t)existing;
+        }
+    }
+
+    // Fast Marsaglia xorshift32 per-thread PRNG producing a 29-bit non-zero
+    // identity hash without pinning the object or its region.
+    uint32_t x = jadeHashRngState;
+    if (UNLIKELY(x == 0U)) {
+        uintptr_t seed = (uintptr_t)obj ^ (uintptr_t)&x;
+        x = (uint32_t)(seed ^ (seed >> 32)) | 1U;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    jadeHashRngState = x;
+    uint32_t h = x & 0x1FFFFFFFU;
+    if (UNLIKELY(h == 0U))
+        h = 1U;
+
+    for (;;) {
+        uintptr_t hdr = JadeObject_LoadHeaderAcquire(o);
+        if (UNLIKELY(JadeObject_IsForwardedWord(hdr))) {
+            o = JadeObject_ResolveForwarded(o);
+            lwSlot = (_Atomic(uint32_t) *)&o->header.lockWord;
+            continue;
+        }
+        lw = atomic_load_explicit(lwSlot, memory_order_acquire);
+        if (UNLIKELY((lw & 0x3U) == 0x3U)) {
+            o = JadeObject_ResolveForwarded(o);
+            lwSlot = (_Atomic(uint32_t) *)&o->header.lockWord;
+            continue;
+        }
+        uint32_t existing = lw >> 3;
+        if (existing != 0U) {
+            return (int32_t)existing;
+        }
+        uint32_t desired = (lw & LOCK_WORD_STATE_MASK) | (h << 3);
+        if (atomic_compare_exchange_weak_explicit(lwSlot, &lw, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return (int32_t)h;
+        }
+    }
+#else
+    scalanative_GC_jade_pin(obj);
+    uintptr_t a = (uintptr_t)obj;
+    return (int32_t)(a ^ (a >> 32));
+#endif
+}
+
+// =============================================================================
 // Object & Region Pinning (for identityHashCode, Array.at, Monitor, FFI, etc.)
 // =============================================================================
 JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
