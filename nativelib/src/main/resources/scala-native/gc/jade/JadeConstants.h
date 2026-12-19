@@ -1,0 +1,125 @@
+#ifndef JADE_CONSTANTS_H
+#define JADE_CONSTANTS_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "shared/GCTypes.h"
+#include "shared/ThreadUtil.h"
+
+// Forward-compatible shim for PR #5799 (`threadLocals.h` / `GC_ALLOC_INLINE`):
+// Under LTO + multithreading + continuations (#5149), thread-locals must be
+// read via `noinline` accessors and GC allocation entry points must not inline
+// TLS addresses into suspending Scala frames. Once PR #5799 merges, `GCTypes.h`
+// provides these macros directly and this `#ifndef` block becomes a no-op.
+#if !defined(SN_THREAD_LOCALS_OUT_OF_LINE) &&                                  \
+    defined(SCALANATIVE_LTO_ENABLED) &&                                        \
+    defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
+    (defined(__SCALANATIVE_DELIMCC_ONESHOT) ||                                 \
+     defined(__SCALANATIVE_DELIMCC_MULTISHOT))
+#define SN_THREAD_LOCALS_OUT_OF_LINE
+#endif
+
+#ifndef SN_THREAD_LOCAL_DEFINE
+#ifdef SN_THREAD_LOCALS_OUT_OF_LINE
+#define SN_THREAD_LOCAL_DECLARE(type, name)                                    \
+    extern SN_ThreadLocal type name##_storage;                                 \
+    type *name##_threadLocal(void)
+#define SN_THREAD_LOCAL_DEFINE(threadLocal, linkage, type, name, ...)          \
+    linkage threadLocal type name##_storage = __VA_ARGS__;                     \
+    linkage __attribute__((noinline)) type *name##_threadLocal(void) {         \
+        type *volatile address = &name##_storage;                              \
+        return address;                                                        \
+    }
+#define SN_THREAD_LOCAL(name) (*name##_threadLocal())
+#else
+#define SN_THREAD_LOCAL_DECLARE(type, name)                                    \
+    extern SN_ThreadLocal type name##_storage
+#define SN_THREAD_LOCAL_DEFINE(threadLocal, linkage, type, name, ...)          \
+    linkage threadLocal type name##_storage = __VA_ARGS__
+#define SN_THREAD_LOCAL(name) name##_storage
+#endif
+#define SN_THREAD_LOCAL_DIRECT(name) name##_storage
+#endif // !SN_THREAD_LOCAL_DEFINE
+
+#ifndef GC_ALLOC_INLINE
+#ifdef SN_THREAD_LOCALS_OUT_OF_LINE
+#define GC_ALLOC_INLINE NOINLINE
+#else
+#define GC_ALLOC_INLINE INLINE
+#endif
+#endif // !GC_ALLOC_INLINE
+
+// Object alignment (must be >= 8 so forwarding tag 0x3 never collides).
+#define JADE_ALLOC_ALIGNMENT ((size_t)8)
+#define JADE_ALLOC_ALIGNMENT_SHIFT 3
+#define JADE_ALLOC_ALIGNMENT_MASK (~(JADE_ALLOC_ALIGNMENT - 1))
+
+// Forwarding tag placed in the low 2 bits of the first word of an object
+// header. In Scala Native:
+// - Compact header lockWord uses tags 00 (unlocked), 01 (lightweight), 10
+// (inflated).
+// - Non-compact header stores an 8-byte aligned Rtti* (low 3 bits = 000).
+// Tag 11 (0x3) is unused in every header mode and 8-byte aligned copies have
+// low 3 bits = 0.
+#define JADE_FORWARDING_TAG ((uintptr_t)0x3ULL)
+#define JADE_FORWARDING_MASK (~((uintptr_t)0x3ULL))
+
+// Card granularity: 512 bytes (Paper Section 3.3 & 4.1).
+#define JADE_CARD_SHIFT 9
+#define JADE_CARD_SIZE ((size_t)1 << JADE_CARD_SHIFT)
+
+// Live/Alloc bitmap granularity: 1 bit per 8 bytes = 1.56% of heap (Paper
+// Section 3.1).
+#define JADE_BITMAP_GRANULARITY_SHIFT 3
+#define JADE_BITMAP_GRANULARITY ((size_t)1 << JADE_BITMAP_GRANULARITY_SHIFT)
+
+// Group-wise reclamation parameters (Paper Section 3.2 & 3.3).
+#define JADE_MAX_GROUPS 16
+#define JADE_DEFAULT_LIVE_THRESHOLD 0.85
+#define JADE_DEFAULT_YOUNG_RATIO 0.85
+#define JADE_DEFAULT_OLD_TRIGGER_RATIO 0.65
+#define JADE_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
+
+// CRDT encoding: 4 bytes per 512B card = 0.78% of heap (Paper Section 3.3).
+// Each uint32_t holds up to two 16-bit target region IDs.
+// 0xFFFF = empty slot, 0xFFFFFFFF = overflow (-1, card must be rescanned).
+#define JADE_CRDT_EMPTY_ID ((uint16_t)0xFFFFU)
+#define JADE_CRDT_EMPTY_ENTRY ((uint32_t)0xFFFFFFFFU - 1U)
+// Actually encode empty entry as (0xFFFF << 16 | 0xFFFF) = 0xFFFFFFFF? No!
+// Keep 0x00000000 as empty (zero-initialized mmap!) by storing (regionId + 1)
+// in each 16-bit lane, and 0xFFFFFFFF (-1) as overflow!
+// Max regions supported by 16-bit lane: 65534 (0 = empty, 1..65534 =
+// regionId+1, 0xFFFF = overflow).
+#define JADE_CRDT_LANE_EMPTY ((uint16_t)0x0000U)
+#define JADE_CRDT_OVERFLOW ((uint32_t)0xFFFFFFFFU)
+#define JADE_CRDT_MAX_REGIONS 65534U
+
+// Region sizing: adaptive default based on max heap size, overridable via
+// GC_JADE_REGION_SIZE. 256 KB minimum region size keeps metadata small and
+// allows fine grouping on small heaps.
+#define JADE_MIN_REGION_SHIFT 18 // 256 KB
+#define JADE_MAX_REGION_SHIFT 24 // 16 MB
+#define JADE_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
+#define JADE_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
+
+// Thread-local allocation buffers and SATB buffers.
+#define JADE_TLAB_MIN_REFILL ((size_t)16 * 1024)
+#define JADE_TLAB_MAX_REFILL ((size_t)64 * 1024)
+#define JADE_PLAB_SIZE ((size_t)32 * 1024)
+#define JADE_SATB_BUFFER_CAPACITY 256
+
+// Generational promotion policy: objects surviving this many young cycles
+// promote to old.
+#define JADE_PROMOTION_AGE 2
+
+// Maximum GC workers (including chasing mode burst workers).
+#define JADE_MAX_GC_THREADS 64
+
+// Minimum free regions kept reserved for emergency copying/promotion.
+#define JADE_MIN_FREE_RESERVE_REGIONS 2
+
+static inline size_t Jade_AlignUp(size_t value, size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+#endif // JADE_CONSTANTS_H

@@ -1,0 +1,125 @@
+#ifndef JADE_MUTATOR_H
+#define JADE_MUTATOR_H
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "shared/ScalaNativeGC.h"
+#include "shared/GCTypes.h"
+#include "shared/ThreadUtil.h"
+#include "immix_commix/RegistersCapture.h"
+#include "nativeThreadTLS.h"
+#include "JadeConstants.h"
+#include "JadeRegion.h"
+
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(_WIN32)
+#define JADE_WAKEUP_CONDVAR
+#endif
+
+// Thread-local bump allocator buffer (used for both Young TLAB and Copy PLAB).
+typedef struct JadeAllocBuffer {
+    uintptr_t cursor;
+    uintptr_t limit;
+    uint32_t regionId; // UINT32_MAX when none
+} JadeAllocBuffer;
+
+// Thread-local SATB pre-write buffer flushed into global Old mark queue.
+typedef struct JadeSatbBuffer {
+    void *items[JADE_SATB_BUFFER_CAPACITY];
+    size_t count;
+} JadeSatbBuffer;
+
+typedef struct JadeMutatorThread {
+    _Atomic(GC_MutatorThreadState) state;
+    atomic_intptr_t stackTop;
+    atomic_bool isWaiting;
+    atomic_bool inHost;
+    RegistersBuffer registersBuffer;
+    word_t **stackBottom;
+
+    // Young generation TLAB for fast mutator allocation.
+    JadeAllocBuffer tlab;
+    // Copy PLABs for mutator LVB slow-path evacuation (young survivor & old
+    // copy).
+    JadeAllocBuffer youngCopyPlab;
+    JadeAllocBuffer oldCopyPlab;
+
+    // Thread-local SATB buffer for concurrent old marking.
+    JadeSatbBuffer satb;
+
+    // Per-thread allocated bytes metric (relaxed monotonic counter).
+    atomic_uint_least64_t allocatedBytes;
+
+#ifdef _WIN32
+    HANDLE threadHandle;
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    HANDLE wakeupEvent;
+#endif
+#else
+    thread_t thread;
+#ifdef __linux__
+    pid_t kernelThreadId;
+#endif
+#ifdef JADE_WAKEUP_CONDVAR
+    pthread_mutex_t wakeupLock;
+    pthread_cond_t wakeupCond;
+    bool wakeupPending;
+    bool wakeupInitialized;
+#endif
+#endif
+    ThreadInfo *threadInfo;
+    // Addresses of this OS thread's managed TLS slots (currentThread,
+    // currentNativeThread, currentLockStack) for virtual-thread-safe scanning.
+    void **tlsSlots[3];
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    uintptr_t safepointResumePc;
+#endif
+    struct JadeMutatorThread *next;
+} JadeMutatorThread;
+
+// Alias expected by shared/SafepointPollTrampoline.c
+typedef JadeMutatorThread MutatorThread;
+
+SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
+#define currentMutatorThread SN_THREAD_LOCAL(currentMutatorThread)
+extern MutatorThread *jadeMutatorThreads;
+extern atomic_uint_least64_t jadeExitedAllocatedBytes;
+
+void JadeMutatorThreads_Init(void);
+void JadeMutator_MarkInternalGCThread(void);
+void JadeMutatorThreads_LockRead(void);
+void JadeMutatorThreads_UnlockRead(void);
+void JadeMutatorThreads_LockWrite(void);
+void JadeMutatorThreads_UnlockWrite(void);
+void JadeMutatorThreads_AfterForkChild(void);
+
+bool JadeMutatorThread_Init(word_t **stackBottom);
+NOINLINE bool JadeMutatorThread_Register(word_t **stackBottom);
+void JadeMutatorThread_Admit(MutatorThread *self);
+#ifndef SCALANATIVE_MULTITHREADING_ENABLED
+bool JadeMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info);
+void JadeMutatorThread_SuspendContext(MutatorThread *self);
+#endif
+void JadeMutatorThread_Delete(MutatorThread *self);
+void JadeMutatorThread_SwitchState(MutatorThread *self,
+                                   GC_MutatorThreadState newState);
+NOINLINE MutatorThread *JadeMutatorThread_Current(void);
+void JadeMutatorThread_EnterUnmanaged(MutatorThread *self);
+void JadeMutatorThread_ReturnToHost(MutatorThread *self);
+void JadeMutatorThread_SetThreadInfo(MutatorThread *self, ThreadInfo *info);
+
+word_t **JadeMutatorThread_GetStackTop(MutatorThread *thread,
+                                       bool allowEstimated);
+bool JadeMutatorThread_IsAtSafepoint(MutatorThread *thread);
+bool JadeMutatorThread_HasTerminated(MutatorThread *thread);
+bool JadeMutatorThread_IsAlive(MutatorThread *thread);
+void JadeMutatorThread_Reap(MutatorThread *thread);
+void JadeMutatorThread_RetireBuffers(MutatorThread *thread);
+uint64_t JadeMutatorThreads_TotalAllocatedBytes(void);
+
+#define JadeMutatorThreads_ForEach(node)                                       \
+    for (MutatorThread *node = jadeMutatorThreads; node != NULL;               \
+         node = node->next)
+
+#endif // JADE_MUTATOR_H

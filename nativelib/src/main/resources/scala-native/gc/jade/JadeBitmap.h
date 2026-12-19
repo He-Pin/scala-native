@@ -1,0 +1,170 @@
+#ifndef JADE_BITMAP_H
+#define JADE_BITMAP_H
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include "JadeConstants.h"
+
+// Lock-free atomic 64-bit word bitmap supporting:
+// - 1 bit per 8-byte granule (live_bitmap, alloc_bitmap, pin_bitmap)
+// - 1 bit per 512-byte card (group_rset bitmaps)
+typedef struct JadeBitmap {
+    _Atomic(uint64_t) *words;
+    size_t wordCount;
+    size_t bitCount;
+} JadeBitmap;
+
+static inline size_t JadeBitmap_RequiredBytes(size_t bitCount) {
+    size_t words = (bitCount + 63) / 64;
+    return words * sizeof(uint64_t);
+}
+
+static inline void JadeBitmap_Init(JadeBitmap *bm, void *memory,
+                                   size_t bitCount) {
+    bm->words = (_Atomic(uint64_t) *)memory;
+    bm->bitCount = bitCount;
+    bm->wordCount = (bitCount + 63) / 64;
+}
+
+static inline void JadeBitmap_ClearAll(JadeBitmap *bm) {
+    if (bm->words != NULL && bm->wordCount > 0) {
+        memset((void *)bm->words, 0, bm->wordCount * sizeof(uint64_t));
+    }
+}
+
+// Clear an aligned range of bits [startBit, endBit). Both must be multiples
+// of 64.
+static inline void JadeBitmap_ClearAlignedRange(JadeBitmap *bm, size_t startBit,
+                                                size_t endBit) {
+    size_t startWord = startBit >> 6;
+    size_t endWord = endBit >> 6;
+    if (endWord > bm->wordCount) {
+        endWord = bm->wordCount;
+    }
+    if (startWord < endWord) {
+        memset((void *)(bm->words + startWord), 0,
+               (endWord - startWord) * sizeof(uint64_t));
+    }
+}
+
+// Atomically set bit; returns true if this thread flipped 0 -> 1.
+static inline bool JadeBitmap_SetAtomic(JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63);
+    // Fast pre-check avoids write cache-line bouncing on already-marked bits.
+    uint64_t cur =
+        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
+    if ((cur & mask) != 0) {
+        return false;
+    }
+    uint64_t prev = atomic_fetch_or_explicit(&bm->words[wordIdx], mask,
+                                             memory_order_acq_rel);
+    return (prev & mask) == 0;
+}
+
+static inline void JadeBitmap_SetNonAtomic(JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63);
+    uint64_t cur =
+        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
+    atomic_store_explicit(&bm->words[wordIdx], cur | mask,
+                          memory_order_relaxed);
+}
+
+static inline void JadeBitmap_ClearBitAtomic(JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = ~(1ULL << (bit & 63));
+    atomic_fetch_and_explicit(&bm->words[wordIdx], mask, memory_order_release);
+}
+
+static inline bool JadeBitmap_Test(const JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63);
+    return (atomic_load_explicit(&bm->words[wordIdx], memory_order_acquire) &
+            mask) != 0;
+}
+
+static inline bool JadeBitmap_TestRelaxed(const JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63);
+    return (atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed) &
+            mask) != 0;
+}
+
+// Find the highest set bit <= startBit within [minBit, startBit].
+// Returns true and writes *outBit if found; false otherwise.
+static inline bool JadeBitmap_FindPrevSet(const JadeBitmap *bm, size_t minBit,
+                                          size_t startBit, size_t *outBit) {
+    if (startBit >= bm->bitCount) {
+        if (bm->bitCount == 0)
+            return false;
+        startBit = bm->bitCount - 1;
+    }
+    if (startBit < minBit) {
+        return false;
+    }
+
+    size_t minWord = minBit >> 6;
+    size_t wordIdx = startBit >> 6;
+    unsigned bitInWord = (unsigned)(startBit & 63);
+    uint64_t mask =
+        (bitInWord == 63) ? ~0ULL : ((1ULL << (bitInWord + 1)) - 1ULL);
+
+    while (true) {
+        uint64_t w =
+            atomic_load_explicit(&bm->words[wordIdx], memory_order_acquire) &
+            mask;
+        if (wordIdx == minWord && (minBit & 63) != 0) {
+            w &= (~0ULL << (minBit & 63));
+        }
+        if (w != 0) {
+            unsigned highest = 63U - (unsigned)__builtin_clzll(w);
+            *outBit = (wordIdx << 6) + highest;
+            return true;
+        }
+        if (wordIdx == minWord) {
+            return false;
+        }
+        wordIdx--;
+        mask = ~0ULL;
+    }
+}
+
+// Find the lowest set bit >= startBit within [startBit, endBit).
+// Returns true and writes *outBit if found; false otherwise.
+static inline bool JadeBitmap_FindNextSet(const JadeBitmap *bm, size_t startBit,
+                                          size_t endBit, size_t *outBit) {
+    if (endBit > bm->bitCount) {
+        endBit = bm->bitCount;
+    }
+    if (startBit >= endBit) {
+        return false;
+    }
+
+    size_t wordIdx = startBit >> 6;
+    size_t lastWord = (endBit - 1) >> 6;
+    unsigned startInWord = (unsigned)(startBit & 63);
+    uint64_t mask = ~0ULL << startInWord;
+
+    while (wordIdx <= lastWord) {
+        uint64_t w =
+            atomic_load_explicit(&bm->words[wordIdx], memory_order_acquire) &
+            mask;
+        if (wordIdx == lastWord && (endBit & 63) != 0) {
+            w &= ((1ULL << (endBit & 63)) - 1ULL);
+        }
+        if (w != 0) {
+            unsigned lowest = (unsigned)__builtin_ctzll(w);
+            *outBit = (wordIdx << 6) + lowest;
+            return true;
+        }
+        wordIdx++;
+        mask = ~0ULL;
+    }
+    return false;
+}
+
+#endif // JADE_BITMAP_H

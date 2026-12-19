@@ -1,0 +1,367 @@
+#if defined(SCALANATIVE_GC_JADE)
+
+#include "JadeBarrier.h"
+#include "JadeCollector.h"
+#include "JadeObject.h"
+#include <string.h>
+
+// Exported barrier globals read by LLVM-generated fast paths.
+uintptr_t scalanative_GC_jade_heap_base = 0;
+size_t scalanative_GC_jade_heap_size = 0;
+uint8_t *scalanative_GC_jade_cset_table = NULL;
+uint8_t *scalanative_GC_jade_card_table = NULL;
+size_t scalanative_GC_jade_region_shift = 0;
+uint8_t scalanative_GC_jade_marking_active = 0;
+
+void JadeBarrier_Init(JadeHeap *heap) {
+    scalanative_GC_jade_heap_base = heap->heapBase;
+    scalanative_GC_jade_heap_size = heap->heapMaxBytes;
+    scalanative_GC_jade_cset_table = heap->csetTable;
+    scalanative_GC_jade_card_table = heap->cardTable;
+    scalanative_GC_jade_region_shift = (size_t)heap->regionShift;
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 0,
+        memory_order_release);
+}
+
+void JadeBarrier_FlushMutatorSatb(JadeHeap *heap, MutatorThread *mutator) {
+    if (mutator == NULL || mutator->satb.count == 0)
+        return;
+    JadeWorkQueue_PushItems(&heap->satbQueue, mutator->satb.items,
+                            mutator->satb.count);
+    mutator->satb.count = 0;
+}
+
+void JadeBarrier_FlushAllMutatorSatb(JadeHeap *heap) {
+    JadeMutatorThreads_ForEach(thread) {
+        JadeBarrier_FlushMutatorSatb(heap, thread);
+    }
+}
+
+static inline void JadeBarrier_EnqueueSatbRef(JadeHeap *heap, void *ref) {
+    if (ref == NULL || !JadeHeap_ContainsPtr(heap, ref))
+        return;
+    // If the reference points to a forwarded object, record its target.
+    uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)ref);
+    if (JadeObject_IsForwardedWord(h)) {
+        ref = (void *)JadeObject_ForwardedAddr(h);
+        if (!JadeHeap_ContainsPtr(heap, ref))
+            return;
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL) {
+        self->satb.items[self->satb.count++] = ref;
+        if (self->satb.count >= JADE_SATB_BUFFER_CAPACITY) {
+            JadeBarrier_FlushMutatorSatb(heap, self);
+        }
+    } else {
+        JadeWorkQueue_PushItems(&heap->satbQueue, &ref, 1);
+    }
+}
+
+// =============================================================================
+// Loaded Value Barrier (LVB) slow path
+// =============================================================================
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+scalanative_GC_jade_load_barrier(void *ref, void *slot) {
+    JadeHeap *heap = &jadeHeap;
+    if (ref == NULL || !JadeHeap_ContainsPtr(heap, ref)) {
+        return ref;
+    }
+
+    uint32_t regionIdx = JadeHeap_RegionIndex(heap, (uintptr_t)ref);
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[regionIdx], memory_order_acquire);
+
+    Object *result = (Object *)ref;
+    if (cset != JADE_CSET_NONE) {
+        MutatorThread *self = currentMutatorThread;
+        JadeAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
+        JadeAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
+        result = JadeCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
+                                              oldPlab);
+    } else {
+        // Double-check header in case evacuation just finished concurrently.
+        size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)ref);
+        if ((((uintptr_t)ref & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
+            JadeBitmap_Test(&heap->allocBitmap, granule)) {
+            result = JadeObject_ResolveForwarded((Object *)ref);
+        }
+    }
+
+    // Self-heal heap slot if it still points to the stale From-Space address.
+    if (result != (Object *)ref && slot != NULL &&
+        JadeHeap_ContainsPtr(heap, slot)) {
+        uintptr_t expected = (uintptr_t)ref;
+        atomic_compare_exchange_strong_explicit(
+            (_Atomic(uintptr_t) *)slot, &expected, (uintptr_t)result,
+            memory_order_release, memory_order_relaxed);
+    }
+
+    return (void *)result;
+}
+
+NOINLINE void *scalanative_GC_jade_load_barrier_fast(void *ref, void *slot) {
+    uintptr_t off = (uintptr_t)ref - scalanative_GC_jade_heap_base;
+    if (UNLIKELY(off < scalanative_GC_jade_heap_size)) {
+        size_t rIdx = off >> scalanative_GC_jade_region_shift;
+        if (UNLIKELY(scalanative_GC_jade_cset_table[rIdx] != 0)) {
+            return scalanative_GC_jade_load_barrier(ref, slot);
+        }
+    }
+    return ref;
+}
+
+// =============================================================================
+// SATB Pre-Write Barrier & WeakReference.get() Keep-Alive
+// =============================================================================
+JADE_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_jade_satb_barrier(void *slot) {
+    JadeHeap *heap = &jadeHeap;
+    if (slot == NULL)
+        return;
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            memory_order_acquire) == 0) {
+        return;
+    }
+    void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
+                                                memory_order_relaxed);
+    if (oldVal != NULL && JadeHeap_ContainsPtr(heap, oldVal)) {
+        size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)oldVal);
+        if ((((uintptr_t)oldVal & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
+            JadeBitmap_Test(&heap->allocBitmap, granule)) {
+            JadeBarrier_EnqueueSatbRef(heap, oldVal);
+        }
+    }
+}
+
+NOINLINE void scalanative_GC_jade_satb_fast(void *slot) {
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+                     memory_order_relaxed) != 0)) {
+        scalanative_GC_jade_satb_barrier(slot);
+    }
+}
+
+NOINLINE void scalanative_GC_jade_card_fast(void *slot) {
+    uintptr_t off = (uintptr_t)slot - scalanative_GC_jade_heap_base;
+    if (LIKELY(off < scalanative_GC_jade_heap_size)) {
+        size_t cardIdx = off >> JADE_CARD_SHIFT;
+        if (scalanative_GC_jade_card_table[cardIdx] == 0) {
+            scalanative_GC_jade_card_table[cardIdx] = 1;
+        }
+    }
+}
+
+NOINLINE void scalanative_GC_jade_satb_keep_alive(void *ref) {
+    JadeHeap *heap = &jadeHeap;
+    if (ref == NULL)
+        return;
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            memory_order_acquire) != 0) {
+        JadeBarrier_EnqueueSatbRef(heap, ref);
+    }
+}
+
+// =============================================================================
+// Object & Region Pinning (for identityHashCode, Array.at, Monitor, FFI, etc.)
+// =============================================================================
+JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
+    JadeHeap *heap = &jadeHeap;
+    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj)) {
+        return;
+    }
+    // Resolve if already forwarded (defensive: callers normally hold To-Space
+    // ref).
+    Object *target = JadeHeap_FindObjectContaining(heap, (uintptr_t)obj);
+    if (target == NULL) {
+        return;
+    }
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)target);
+    if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                             memory_order_acquire) != JADE_CSET_NONE) {
+        // Object's region is currently being evacuated; pin cannot safely keep
+        // a CSet address if already copied, so follow forwarding first.
+        target = JadeObject_ResolveForwarded(target);
+        rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)target);
+    }
+    size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)target);
+    if (JadeBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+        JadeRegion_AddPermanentPin(&heap->regions[rIdx]);
+    }
+}
+
+// =============================================================================
+// Barrier-aware Reference Array Copy & Object Clone
+// =============================================================================
+NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
+                                                 size_t count) {
+    if (count == 0 || dst == src)
+        return;
+    JadeHeap *heap = &jadeHeap;
+    _Atomic(uintptr_t) *dstSlots = (_Atomic(uintptr_t) *)dst;
+    _Atomic(uintptr_t) *srcSlots = (_Atomic(uintptr_t) *)src;
+    bool marking = atomic_load_explicit(
+                       (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+                       memory_order_acquire) != 0;
+
+    // Handle overlapping ranges identically to memmove.
+    if ((uintptr_t)dst < (uintptr_t)src) {
+        for (size_t i = 0; i < count; i++) {
+            void *val = (void *)atomic_load_explicit(&srcSlots[i],
+                                                     memory_order_relaxed);
+            if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+                val =
+                    scalanative_GC_jade_load_barrier(val, (void *)&srcSlots[i]);
+            }
+            if (marking) {
+                scalanative_GC_jade_satb_barrier((void *)&dstSlots[i]);
+            }
+            atomic_store_explicit(&dstSlots[i], (uintptr_t)val,
+                                  memory_order_relaxed);
+        }
+    } else {
+        for (size_t i = count; i > 0; i--) {
+            size_t idx = i - 1;
+            void *val = (void *)atomic_load_explicit(&srcSlots[idx],
+                                                     memory_order_relaxed);
+            if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+                val = scalanative_GC_jade_load_barrier(val,
+                                                       (void *)&srcSlots[idx]);
+            }
+            if (marking) {
+                scalanative_GC_jade_satb_barrier((void *)&dstSlots[idx]);
+            }
+            atomic_store_explicit(&dstSlots[idx], (uintptr_t)val,
+                                  memory_order_relaxed);
+        }
+    }
+
+    JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, count * sizeof(uintptr_t));
+}
+
+NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
+                                                size_t size) {
+    (void)src;
+    JadeHeap *heap = &jadeHeap;
+    if (dst == NULL || !JadeHeap_ContainsPtr(heap, dst))
+        return;
+
+    Object *obj = (Object *)dst;
+    Rtti *rtti = JadeObject_SafeRtti(obj);
+
+    // Fix any stale CSet references that were copied by raw memcpy into dst.
+    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+        if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
+            ArrayHeader *ah = (ArrayHeader *)obj;
+            _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(ah + 1);
+            for (int32_t i = 0; i < ah->length; i++) {
+                void *val = (void *)atomic_load_explicit(&elems[i],
+                                                         memory_order_relaxed);
+                if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+                    void *resolved = scalanative_GC_jade_load_barrier(
+                        val, (void *)&elems[i]);
+                    if (resolved != val) {
+                        atomic_store_explicit(&elems[i], (uintptr_t)resolved,
+                                              memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    } else {
+        int32_t *offsets = rtti->refFieldOffsets;
+        for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
+            _Atomic(uintptr_t) *field =
+                (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]);
+            void *val =
+                (void *)atomic_load_explicit(field, memory_order_relaxed);
+            if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+                void *resolved =
+                    scalanative_GC_jade_load_barrier(val, (void *)field);
+                if (resolved != val) {
+                    atomic_store_explicit(field, (uintptr_t)resolved,
+                                          memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
+}
+
+// =============================================================================
+// Atomic CAS Wrapper (prevents spurious CAS failures against stale CSet refs)
+// =============================================================================
+static memory_order decodeMemoryOrder(int order) {
+    if (order < 0)
+        return memory_order_seq_cst;
+    return (memory_order)order;
+}
+
+static memory_order sanitizeFailOrder(memory_order order) {
+    if (order == memory_order_release)
+        return memory_order_relaxed;
+    if (order == memory_order_acq_rel)
+        return memory_order_acquire;
+    return order;
+}
+
+NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,
+                                                    intptr_t *expectedPtr,
+                                                    intptr_t desired,
+                                                    int succOrder,
+                                                    int failOrder, bool weak) {
+    JadeHeap *heap = &jadeHeap;
+    _Atomic(intptr_t) *atm = (_Atomic(intptr_t) *)slot;
+    memory_order onSucc = decodeMemoryOrder(succOrder);
+    memory_order onFail = sanitizeFailOrder(decodeMemoryOrder(failOrder));
+
+    // SATB pre-write: preserve whatever was previously stored in slot.
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            memory_order_acquire) != 0) {
+        scalanative_GC_jade_satb_barrier(slot);
+    }
+
+    intptr_t origExpected = *expectedPtr;
+    for (;;) {
+        intptr_t curExpected = origExpected;
+        bool ok = weak ? atomic_compare_exchange_weak_explicit(
+                             atm, &curExpected, desired, onSucc, onFail)
+                       : atomic_compare_exchange_strong_explicit(
+                             atm, &curExpected, desired, onSucc, onFail);
+        if (ok) {
+            if (desired != 0) {
+                JadeBarrier_MarkCardsRange(heap, (uintptr_t)slot,
+                                           sizeof(intptr_t));
+            }
+            return true;
+        }
+
+        // Check if CAS failed only because `*atm` held a stale From-Space ref
+        // whose To-Space copy equals `origExpected`.
+        void *witness = (void *)(uintptr_t)curExpected;
+        if (witness != NULL && JadeHeap_ContainsPtr(heap, witness)) {
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)witness);
+            if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                     memory_order_acquire) != JADE_CSET_NONE) {
+                void *resolved =
+                    scalanative_GC_jade_load_barrier(witness, slot);
+                if ((intptr_t)(uintptr_t)resolved == origExpected) {
+                    // Self-heal succeeded or resolved to origExpected: retry
+                    // CAS!
+                    continue;
+                }
+                *expectedPtr = (intptr_t)(uintptr_t)resolved;
+                return false;
+            }
+        }
+
+        *expectedPtr = curExpected;
+        return false;
+    }
+}
+
+#endif // SCALANATIVE_GC_JADE

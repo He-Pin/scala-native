@@ -1,0 +1,217 @@
+#if defined(SCALANATIVE_GC_JADE)
+
+#include "JadeGrouping.h"
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct TrackedRegionEntry {
+    uint32_t id;
+    size_t liveBytes;
+} TrackedRegionEntry;
+
+static int compareTrackedRegionByLiveBytes(const void *a, const void *b) {
+    const TrackedRegionEntry *ra = (const TrackedRegionEntry *)a;
+    const TrackedRegionEntry *rb = (const TrackedRegionEntry *)b;
+    if (ra->liveBytes < rb->liveBytes)
+        return -1;
+    if (ra->liveBytes > rb->liveBytes)
+        return 1;
+    if (ra->id < rb->id)
+        return -1;
+    if (ra->id > rb->id)
+        return 1;
+    return 0;
+}
+
+void JadeGroupPlan_Init(JadeGroupPlan *plan) {
+    memset(plan, 0, sizeof(JadeGroupPlan));
+}
+
+void JadeGroupPlan_Reset(JadeGroupPlan *plan) {
+    for (uint32_t i = 0; i < JADE_MAX_GROUPS; i++) {
+        plan->groups[i].count = 0;
+        plan->groups[i].totalLiveBytes = 0;
+    }
+    plan->groupCount = 0;
+    plan->totalSelectedRegions = 0;
+    plan->estimatedFreeBytes = 0;
+}
+
+void JadeGroupPlan_Destroy(JadeGroupPlan *plan) {
+    for (uint32_t i = 0; i < JADE_MAX_GROUPS; i++) {
+        free(plan->groups[i].regionIds);
+        plan->groups[i].regionIds = NULL;
+        plan->groups[i].capacity = 0;
+        plan->groups[i].count = 0;
+        plan->groups[i].totalLiveBytes = 0;
+    }
+    plan->groupCount = 0;
+    plan->totalSelectedRegions = 0;
+}
+
+static void JadeGroup_Add(JadeGroup *group, uint32_t regionId,
+                          size_t liveBytes) {
+    if (group->count == group->capacity) {
+        uint32_t newCap = group->capacity == 0 ? 16U : group->capacity * 2U;
+        uint32_t *buf =
+            (uint32_t *)realloc(group->regionIds, newCap * sizeof(uint32_t));
+        if (buf == NULL) {
+            abort();
+        }
+        group->regionIds = buf;
+        group->capacity = newCap;
+    }
+    group->regionIds[group->count++] = regionId;
+    group->totalLiveBytes += liveBytes;
+}
+
+// Paper Section 4.2, Algorithm 2: Estimating free space size for collection.
+size_t JadeGrouping_EstimateFreeSpace(const JadeGroupingInput *input) {
+    double freeSpace =
+        (double)input->freeRegionCount * (double)input->regionSize;
+    double promoBytes =
+        input->promotionRateBytesPerSec * input->estimatedGcTimeSec;
+    if (promoBytes > 0.0) {
+        freeSpace -= promoBytes;
+    }
+    if (freeSpace <= 0.0) {
+        // Reserve at least one region's worth when free regions exist so
+        // hand-over-hand evacuation can still make forward progress.
+        return input->freeRegionCount > 0 ? input->regionSize : 0;
+    }
+    double youngRatio = input->youngRatio;
+    if (youngRatio < 0.0)
+        youngRatio = 0.0;
+    if (youngRatio > 0.99)
+        youngRatio = 0.99;
+    double freeBytes = freeSpace * (1.0 - youngRatio);
+    if (freeBytes < (double)input->regionSize && input->freeRegionCount > 0) {
+        // Ensure at least one region can be evacuated when we have free space.
+        freeBytes = (double)input->regionSize;
+    }
+    return (size_t)freeBytes;
+}
+
+// Paper Section 3.2, Algorithm 1: Constructing collection groups.
+void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
+                                  JadeGroupPlan *plan) {
+    JadeGroupPlan_Reset(plan);
+
+    uint32_t regionCount = input->regionCount;
+    size_t regionSize = input->regionSize;
+    double threshold = input->liveThreshold;
+    uint32_t maxGroups = input->maxGroups;
+    if (maxGroups == 0 || maxGroups > JADE_MAX_GROUPS) {
+        maxGroups = JADE_MAX_GROUPS;
+    }
+
+    TrackedRegionEntry *tracked =
+        (TrackedRegionEntry *)malloc(regionCount * sizeof(TrackedRegionEntry));
+    if (tracked == NULL) {
+        abort();
+    }
+    uint32_t trackedCount = 0;
+
+    // Lines 1-6: Collect eligible old regions whose live ratio < threshold and
+    // that are not pinned.
+    for (uint32_t i = 0; i < regionCount; i++) {
+        JadeRegion *r = &input->regions[i];
+        r->groupId = -1;
+        if (atomic_load_explicit(&r->state, memory_order_acquire) !=
+            JADE_REGION_OLD) {
+            continue;
+        }
+        if (JadeRegion_IsPinned(r)) {
+            continue;
+        }
+        size_t liveBytes =
+            atomic_load_explicit(&r->liveBytes, memory_order_acquire);
+        // Regions with 0 live bytes are reclaimed immediately right after final
+        // mark without evacuation, so only regions with liveBytes > 0 need
+        // copying.
+        if (liveBytes == 0) {
+            continue;
+        }
+        double liveRatio = (double)liveBytes / (double)regionSize;
+        if (liveRatio < threshold) {
+            tracked[trackedCount].id = r->id;
+            tracked[trackedCount].liveBytes = liveBytes;
+            trackedCount++;
+        }
+    }
+
+    if (trackedCount == 0) {
+        free(tracked);
+        return;
+    }
+
+    // Line 8: Sort tracked list ascending by live bytes.
+    qsort(tracked, trackedCount, sizeof(TrackedRegionEntry),
+          compareTrackedRegionByLiveBytes);
+
+    // Line 9: Estimate free bytes available for the first group's evacuation.
+    size_t estimatedFreeBytes = JadeGrouping_EstimateFreeSpace(input);
+    plan->estimatedFreeBytes = estimatedFreeBytes;
+    if (estimatedFreeBytes == 0) {
+        free(tracked);
+        return;
+    }
+
+    // Lines 10-37: Partition tracked regions into collection groups.
+    uint32_t cursor = 0;
+    uint32_t groupSize = 0;
+
+    while (cursor < trackedCount && plan->groupCount < maxGroups) {
+        JadeGroup *group = &plan->groups[plan->groupCount];
+        group->count = 0;
+        group->totalLiveBytes = 0;
+
+        if (plan->groupCount == 0) {
+            // Lines 13-23: Constructing the first group.
+            int64_t remainingFree = (int64_t)estimatedFreeBytes;
+            while (cursor < trackedCount) {
+                TrackedRegionEntry entry = tracked[cursor];
+                int64_t nextFree = remainingFree - (int64_t)entry.liveBytes;
+                if (nextFree < 0) {
+                    // If even the lightest region exceeds remainingFree and
+                    // group is still empty, include it if it fits in a single
+                    // free region so we still reclaim garbage.
+                    if (group->count == 0 && entry.liveBytes <= regionSize &&
+                        input->freeRegionCount > 0) {
+                        JadeGroup_Add(group, entry.id, entry.liveBytes);
+                        input->regions[entry.id].groupId = 0;
+                        cursor++;
+                    }
+                    break;
+                }
+                remainingFree = nextFree;
+                JadeGroup_Add(group, entry.id, entry.liveBytes);
+                input->regions[entry.id].groupId = 0;
+                cursor++;
+            }
+            groupSize = group->count;
+            if (groupSize == 0) {
+                break;
+            }
+        } else {
+            // Lines 25-31: Constructing subsequent groups with fixed
+            // group_size.
+            while (group->count < groupSize && cursor < trackedCount) {
+                TrackedRegionEntry entry = tracked[cursor++];
+                JadeGroup_Add(group, entry.id, entry.liveBytes);
+                input->regions[entry.id].groupId = (int8_t)plan->groupCount;
+            }
+        }
+
+        if (group->count > 0) {
+            plan->totalSelectedRegions += group->count;
+            plan->groupCount++;
+        } else {
+            break;
+        }
+    }
+
+    free(tracked);
+}
+
+#endif // SCALANATIVE_GC_JADE

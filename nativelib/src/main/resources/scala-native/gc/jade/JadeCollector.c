@@ -1,0 +1,2042 @@
+#if defined(SCALANATIVE_GC_JADE)
+
+#include "JadeCollector.h"
+#include "JadeBarrier.h"
+#include "JadeObject.h"
+#include "JadeRoots.h"
+#include "JadeSynchronizer.h"
+#include "shared/GCHooks.h"
+#include "shared/Log.h"
+#include "shared/MemoryPools.h"
+#include "shared/Time.h"
+#include "shared/jmx.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Per-worker thread-local PLABs for GC worker evacuation.
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, JadeAllocBuffer, workerYoungPlab,
+                       {0, 0, UINT32_MAX});
+#define workerYoungPlab SN_THREAD_LOCAL(workerYoungPlab)
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, JadeAllocBuffer, workerOldPlab,
+                       {0, 0, UINT32_MAX});
+#define workerOldPlab SN_THREAD_LOCAL(workerOldPlab)
+
+static void resetWorkerPlabs(void) {
+    workerYoungPlab.cursor = 0;
+    workerYoungPlab.limit = 0;
+    workerYoungPlab.regionId = UINT32_MAX;
+    workerOldPlab.cursor = 0;
+    workerOldPlab.limit = 0;
+    workerOldPlab.regionId = UINT32_MAX;
+}
+
+static bool shouldDeferReferenceKind(JadeHeap *heap, int32_t refKind) {
+    if (refKind == 0)
+        return false;
+    if (refKind == RTTI_REFERENCE_KIND_SOFT) {
+        return atomic_load_explicit(&heap->clearSoftReferences,
+                                    memory_order_acquire);
+    }
+    return true; // Weak or Phantom
+}
+
+// =============================================================================
+// Core Concurrent Object Evacuation (used by LVB slow path & GC workers)
+// =============================================================================
+Object *JadeCollector_EvacuateObject(JadeHeap *heap, Object *obj,
+                                     JadeAllocBuffer *youngPlab,
+                                     JadeAllocBuffer *oldPlab) {
+    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+        return obj;
+
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (JADE_ALLOC_ALIGNMENT - 1)) != 0)
+        return obj;
+
+    uint32_t srcRegionId = JadeHeap_RegionIndex(heap, addr);
+    uint8_t csetTag =
+        atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[srcRegionId],
+                             memory_order_acquire);
+
+    uintptr_t origHeader = JadeObject_LoadHeaderAcquire(obj);
+    if (JadeObject_IsForwardedWord(origHeader)) {
+        return JadeObject_ForwardedAddr(origHeader);
+    }
+
+    if (csetTag == JADE_CSET_NONE) {
+        return obj;
+    }
+
+    size_t srcGranule = JadeHeap_GranuleIndex(heap, addr);
+    if (!JadeBitmap_Test(&heap->allocBitmap, srcGranule)) {
+        return obj;
+    }
+    JadeObject_AssertLockWords(obj, origHeader);
+    if (JadeBitmap_Test(&heap->pinBitmap, srcGranule)) {
+        return obj;
+    }
+
+    Rtti *rtti = JadeObject_RttiFromHeader(origHeader);
+    if (UNLIKELY(JadeObject_IsIntrinsicPinned(rtti))) {
+        return obj;
+    }
+
+    size_t size = JadeObject_SizeFromHeader(obj, origHeader);
+    JadeRegion *srcRegion = &heap->regions[srcRegionId];
+
+    JadeRegionState targetState;
+    uint8_t targetAge = 0;
+    JadeAllocBuffer *chosenPlab = NULL;
+
+    if (csetTag == JADE_CSET_YOUNG) {
+        uint8_t nextAge = (uint8_t)(srcRegion->age + 1U);
+        if (nextAge >= JADE_PROMOTION_AGE) {
+            targetState = JADE_REGION_OLD;
+            chosenPlab = oldPlab;
+        } else {
+            targetState = JADE_REGION_YOUNG_SURVIVOR;
+            targetAge = nextAge;
+            chosenPlab = youngPlab;
+        }
+    } else {
+        targetState = JADE_REGION_OLD;
+        chosenPlab = oldPlab;
+    }
+
+    void *copyMem = JadeHeap_AllocCopy(heap, chosenPlab, targetState, targetAge,
+                                       size, true);
+    if (copyMem == NULL && targetState == JADE_REGION_YOUNG_SURVIVOR) {
+        // Fallback: promote directly to Old if survivor allocation failed.
+        targetState = JADE_REGION_OLD;
+        targetAge = 0;
+        chosenPlab = oldPlab;
+        copyMem =
+            JadeHeap_AllocCopy(heap, chosenPlab, targetState, 0, size, true);
+    }
+
+    if (copyMem == NULL) {
+        // Extreme memory exhaustion during evacuation: pin source region in
+        // place so it will not be freed at the end of this cycle (zero data
+        // loss).
+        JadeRegion_SetCyclePinned(srcRegion, true);
+        return obj;
+    }
+
+    Object *copy = (Object *)copyMem;
+    JadeObject_StoreHeaderRelaxed(copy, origHeader);
+    if (size > sizeof(uintptr_t)) {
+        memcpy((uint8_t *)copy + sizeof(uintptr_t),
+               (const uint8_t *)obj + sizeof(uintptr_t),
+               size - sizeof(uintptr_t));
+    }
+    // Release fence ensures the full copied body is visible before any thread
+    // observes the forwarding pointer in obj->header.
+    atomic_thread_fence(memory_order_release);
+
+    if (JadeObject_TryInstallForwarding(obj, &origHeader, copy)) {
+        // Won the evacuation race: publish copy in allocBitmap.
+        size_t copyGranule = JadeHeap_GranuleIndex(heap, (uintptr_t)copy);
+        JadeBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
+
+        if (csetTag == JADE_CSET_YOUNG) {
+            atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes, size,
+                                      memory_order_relaxed);
+            if (targetState == JADE_REGION_OLD) {
+                atomic_fetch_add_explicit(&heap->youngPromotedBytes, size,
+                                          memory_order_relaxed);
+                // Old object may still reference Young objects: dirty its
+                // cards.
+                JadeBarrier_MarkCardsRange(heap, (uintptr_t)copy, size);
+                // Co-running: notify concurrent Old marking about promoted
+                // object.
+                if (atomic_load_explicit(&heap->oldMarkingActive,
+                                         memory_order_acquire)) {
+                    void *item = (void *)copy;
+                    JadeWorkQueue_PushItems(&heap->oldMarkQueue, &item, 1);
+                }
+            }
+            // Enqueue for single-phase young traversal & child reference
+            // update.
+            void *item = (void *)copy;
+            JadeWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
+            if (UNLIKELY(
+                    shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti)))) {
+                JadeWorkQueue_PushItems(&heap->youngWeakRefQueue, &item, 1);
+            }
+        } else {
+            // Old group evacuation: dirty cards so any intra-group or young
+            // references inside `copy` are updated during the ref-update phase.
+            JadeBarrier_MarkCardsRange(heap, (uintptr_t)copy, size);
+        }
+        return copy;
+    } else {
+        // Lost race to another GC or mutator thread: roll back PLAB cleanly.
+        JadeHeap_UndoCopy(heap, chosenPlab, copyMem, size);
+        return JadeObject_ForwardedAddr(origHeader);
+    }
+}
+
+// =============================================================================
+// Precise Field Iteration Helpers (for whole object or 512B card slice)
+// =============================================================================
+typedef void (*JadeSlotVisitor)(JadeHeap *heap, _Atomic(uintptr_t) *slot,
+                                Object *owner, void *ctx);
+
+typedef enum JadeSlotVisitMode {
+    JADE_VISIT_STRONG = 0,
+    JADE_VISIT_YOUNG_CARD = 1,
+    JADE_VISIT_ALL_REFS_FOR_UPDATE = 2
+} JadeSlotVisitMode;
+
+static void visitObjectPreciseSlotsRange(JadeHeap *heap, Object *obj,
+                                         uintptr_t rangeStart,
+                                         uintptr_t rangeEnd,
+                                         bool includeSoftReferent,
+                                         JadeSlotVisitMode mode,
+                                         JadeSlotVisitor visitor, void *ctx) {
+    uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+    if (JadeObject_IsForwardedWord(h))
+        return;
+    Rtti *rtti = JadeObject_RttiFromHeader(h);
+
+    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+        if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
+            ArrayHeader *ah = (ArrayHeader *)obj;
+            uintptr_t elemsStart = (uintptr_t)(ah + 1);
+            uintptr_t elemsEnd =
+                elemsStart + (size_t)ah->length * sizeof(uintptr_t);
+            uintptr_t lo = elemsStart > rangeStart ? elemsStart : rangeStart;
+            uintptr_t hi = elemsEnd < rangeEnd ? elemsEnd : rangeEnd;
+            if (lo < hi) {
+                size_t firstIdx = (lo - elemsStart) / sizeof(uintptr_t);
+                size_t lastIdx = (hi - elemsStart + sizeof(uintptr_t) - 1) /
+                                 sizeof(uintptr_t);
+                if (lastIdx > (size_t)ah->length)
+                    lastIdx = (size_t)ah->length;
+                _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)elemsStart;
+                for (size_t i = firstIdx; i < lastIdx; i++) {
+                    visitor(heap, &elems[i], obj, ctx);
+                }
+            }
+        }
+        return;
+    }
+
+    int32_t *offsets = rtti->refFieldOffsets;
+    for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
+        uintptr_t slotAddr = (uintptr_t)obj + (size_t)offsets[i];
+        if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
+            visitor(heap, (_Atomic(uintptr_t) *)slotAddr, obj, ctx);
+        }
+    }
+
+    int32_t refKind = Rtti_ReferenceKind(rtti);
+    if (refKind != 0) {
+        uintptr_t slotAddr = (uintptr_t)JadeObject_ReferentSlot(obj);
+        if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
+            if (mode == JADE_VISIT_ALL_REFS_FOR_UPDATE ||
+                (refKind == RTTI_REFERENCE_KIND_SOFT && includeSoftReferent)) {
+                visitor(heap, (_Atomic(uintptr_t) *)slotAddr, obj, ctx);
+            } else if (mode == JADE_VISIT_YOUNG_CARD) {
+                // Old/pinned Reference pointing into Young CSet must be
+                // updated (if referent survives) or cleared (if dead) at STW.
+                uintptr_t val = atomic_load_explicit(
+                    (_Atomic(uintptr_t) *)slotAddr, memory_order_acquire);
+                if (val != 0 && JadeHeap_ContainsAddr(heap, val)) {
+                    uint32_t targetR = JadeHeap_RegionIndex(heap, val);
+                    if (atomic_load_explicit(
+                            (_Atomic(uint8_t) *)&heap->csetTable[targetR],
+                            memory_order_acquire) == JADE_CSET_YOUNG) {
+                        void *item = (void *)obj;
+                        JadeWorkQueue_PushItems(&heap->youngWeakRefQueue, &item,
+                                                1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void visitObjectPreciseSlots(JadeHeap *heap, Object *obj,
+                                    bool includeSoftReferent,
+                                    JadeSlotVisitor visitor, void *ctx) {
+    visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoftReferent,
+                                 JADE_VISIT_STRONG, visitor, ctx);
+}
+
+// Iterate every valid published object overlapping 512B card `cardIdx`,
+// invoking `visitor` on all precise reference slots falling inside that card.
+static void scanCardPreciseSlots(JadeHeap *heap, size_t cardIdx,
+                                 bool includeSoftReferent,
+                                 JadeSlotVisitMode mode,
+                                 JadeSlotVisitor visitor, void *ctx) {
+    uintptr_t cardStart = JadeHeap_AddrForCard(heap, cardIdx);
+    uintptr_t cardEnd = cardStart + JADE_CARD_SIZE;
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, cardStart);
+    if (rIdx >= JadeHeap_CommittedRegions(heap))
+        return;
+
+    JadeRegion *r = &heap->regions[rIdx];
+    JadeRegionState st =
+        (JadeRegionState)atomic_load_explicit(&r->state, memory_order_acquire);
+    if (st == JADE_REGION_FREE)
+        return;
+
+    if (st == JADE_REGION_HUMONGOUS_START || st == JADE_REGION_HUMONGOUS_CONT) {
+        Object *hum = JadeHeap_FindObjectContaining(heap, cardStart);
+        if (hum != NULL) {
+            visitObjectPreciseSlotsRange(heap, hum, cardStart, cardEnd,
+                                         includeSoftReferent, mode, visitor,
+                                         ctx);
+        }
+        return;
+    }
+
+    uintptr_t regionBase =
+        JadeRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+    uintptr_t regionTop = atomic_load_explicit(&r->top, memory_order_acquire);
+    if (cardStart >= regionTop)
+        return;
+    if (cardEnd > regionTop)
+        cardEnd = regionTop;
+
+    // 1. Check if an object starting before cardStart spans into this card.
+    size_t minGranule = JadeHeap_GranuleIndex(heap, regionBase);
+    size_t cardStartGranule = JadeHeap_GranuleIndex(heap, cardStart);
+    if (cardStartGranule > minGranule) {
+        size_t prevGranule = 0;
+        if (JadeBitmap_FindPrevSet(&heap->allocBitmap, minGranule,
+                                   cardStartGranule - 1, &prevGranule)) {
+            Object *prevObj =
+                (Object *)JadeHeap_AddrForGranule(heap, prevGranule);
+            uintptr_t h = JadeObject_LoadHeaderAcquire(prevObj);
+            if (!JadeObject_IsForwardedWord(h)) {
+                size_t sz = JadeObject_SizeFromHeader(prevObj, h);
+                if ((uintptr_t)prevObj + sz > cardStart) {
+                    visitObjectPreciseSlotsRange(heap, prevObj, cardStart,
+                                                 cardEnd, includeSoftReferent,
+                                                 mode, visitor, ctx);
+                }
+            }
+        }
+    }
+
+    // 2. Visit all objects starting inside [cardStart, cardEnd).
+    size_t curGranule = cardStartGranule;
+    size_t endGranule = JadeHeap_GranuleIndex(heap, cardEnd);
+    size_t found = 0;
+    while (JadeBitmap_FindNextSet(&heap->allocBitmap, curGranule, endGranule,
+                                  &found)) {
+        Object *obj = (Object *)JadeHeap_AddrForGranule(heap, found);
+        visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
+                                     includeSoftReferent, mode, visitor, ctx);
+        curGranule = found + 1;
+    }
+}
+
+// =============================================================================
+// Special Objects (BlobArrays & ObjectTracer owners) Conservative Scanning
+// =============================================================================
+typedef struct SpecialScanCtx {
+    JadeHeap *heap;
+    bool pinRegions;
+    JadeRootObjectCallback onObj;
+    void *userCtx;
+} SpecialScanCtx;
+
+static void scanSpecialConservativeRange(void *rawCtx, void *low, void *high) {
+    SpecialScanCtx *ctx = (SpecialScanCtx *)rawCtx;
+    if (high <= low)
+        return;
+    const uintptr_t mask = ~(sizeof(word_t) - 1);
+    uint8_t *cur = (uint8_t *)((uintptr_t)low & mask);
+    uint8_t *end = (uint8_t *)((uintptr_t)high & mask);
+    for (; cur < end; cur += sizeof(word_t)) {
+        uintptr_t w = *(uintptr_t *)cur;
+        if (JadeHeap_ContainsAddr(ctx->heap, w)) {
+            Object *obj = JadeHeap_FindObjectContaining(ctx->heap, w);
+            if (obj != NULL) {
+                if (ctx->pinRegions) {
+                    uint32_t rIdx =
+                        JadeHeap_RegionIndex(ctx->heap, (uintptr_t)obj);
+                    JadeRegion_SetCyclePinned(&ctx->heap->regions[rIdx], true);
+                }
+                if (ctx->onObj != NULL) {
+                    ctx->onObj(ctx->heap, obj, ctx->userCtx);
+                }
+            }
+        }
+    }
+}
+
+static void acquireGcCycleLock(JadeHeap *heap, bool callerIsMutator) {
+    if (!callerIsMutator) {
+        mutex_lock(&heap->gcCycleLock);
+        return;
+    }
+    while (!mutex_tryLock(&heap->gcCycleLock)) {
+        scalanative_GC_yield();
+        thread_yield();
+    }
+}
+
+static void waitYoungGcIdle(JadeHeap *heap, bool callerIsMutator) {
+    while (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
+        if (callerIsMutator) {
+            scalanative_GC_yield();
+        }
+        thread_yield();
+    }
+}
+
+static void scanObjectConservativeFields(JadeHeap *heap, Object *obj,
+                                         bool pinRegions,
+                                         bool allowObjectTracer,
+                                         JadeRootObjectCallback onObj,
+                                         void *userCtx) {
+    uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+    if (JadeObject_IsForwardedWord(h))
+        return;
+    Rtti *rtti = JadeObject_RttiFromHeader(h);
+    SpecialScanCtx sctx = {heap, pinRegions, onObj, userCtx};
+
+    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+        if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_CONSERVATIVE) {
+            ArrayHeader *ah = (ArrayHeader *)obj;
+            size_t limit = BlobArray_ScannableLimit(ah);
+            uint8_t *start = (uint8_t *)(ah + 1);
+            scanSpecialConservativeRange(&sctx, start, start + limit);
+        }
+        return;
+    }
+
+    // Raw pointer fields in refFieldOffsets second section.
+    int32_t *offsets = rtti->refFieldOffsets;
+    int i = 0;
+    while (offsets[i] != LAST_FIELD_OFFSET)
+        i++;
+    for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+        uintptr_t w = *(uintptr_t *)((uint8_t *)obj + offsets[i]);
+        if (JadeHeap_ContainsAddr(heap, w)) {
+            Object *target = JadeHeap_FindObjectContaining(heap, w);
+            if (target != NULL) {
+                if (pinRegions) {
+                    uint32_t rIdx =
+                        JadeHeap_RegionIndex(heap, (uintptr_t)target);
+                    JadeRegion_SetCyclePinned(&heap->regions[rIdx], true);
+                }
+                if (onObj != NULL) {
+                    onObj(heap, target, userCtx);
+                }
+            }
+        }
+    }
+
+    if (allowObjectTracer &&
+        UNLIKELY(Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
+        GC_ObjectTracerFn *trace =
+            atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
+        if (trace != NULL) {
+            trace((void **)obj->fields, scanSpecialConservativeRange, &sctx);
+        }
+    }
+}
+
+static void scanAllSpecialObjects(JadeHeap *heap, bool pinRegions,
+                                  JadeRootObjectCallback onObj, void *userCtx) {
+    mutex_lock(&heap->specialObjectsLock);
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        Object *obj = heap->specialObjects[i];
+        if (obj != NULL && JadeHeap_ContainsPtr(heap, obj)) {
+            size_t g = JadeHeap_GranuleIndex(heap, (uintptr_t)obj);
+            if (JadeBitmap_Test(&heap->allocBitmap, g)) {
+                scanObjectConservativeFields(heap, obj, pinRegions, true, onObj,
+                                             userCtx);
+            }
+        }
+    }
+    mutex_unlock(&heap->specialObjectsLock);
+}
+
+// Update moved specialObjects (e.g. virtual-thread SuspendedStacks evacuated
+// out of CSet) and prune dead unforwarded Young CSet entries BEFORE freeing
+// CSet regions at STW.
+static void updateAndPruneSpecialObjectsSTW(JadeHeap *heap, uint8_t csetTag,
+                                            bool pruneUnforwarded) {
+    mutex_lock(&heap->specialObjectsLock);
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        Object *obj = heap->specialObjects[i];
+        if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+            continue;
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
+        if (heap->csetTable[rIdx] == csetTag) {
+            uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+            if (JadeObject_IsForwardedWord(h)) {
+                heap->specialObjects[writeIdx++] = JadeObject_ForwardedAddr(h);
+            } else if (!pruneUnforwarded ||
+                       JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                heap->specialObjects[writeIdx++] = obj;
+            }
+            // Else: unforwarded in unpinned CSet region being freed -> dead!
+        } else {
+            heap->specialObjects[writeIdx++] = obj;
+        }
+    }
+    heap->specialObjectCount = writeIdx;
+    mutex_unlock(&heap->specialObjectsLock);
+}
+
+// =============================================================================
+// WeakReferences & WeakSlots Updating / Nullification (Paper Section 4.4)
+// =============================================================================
+static void processYoungWeakReferencesSTW(JadeHeap *heap) {
+    JadeLocalStack local;
+    JadeLocalStack_Init(&local, &heap->youngWeakRefQueue);
+    Object *refObj;
+    while ((refObj = (Object *)JadeLocalStack_Pop(&local)) != NULL) {
+        refObj = JadeObject_ResolveForwarded(refObj);
+        if (!JadeHeap_ContainsPtr(heap, refObj))
+            continue;
+        _Atomic(uintptr_t) *refSlot = JadeObject_ReferentSlot(refObj);
+        uintptr_t val = atomic_load_explicit(refSlot, memory_order_acquire);
+        if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+            continue;
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+        if (heap->csetTable[rIdx] != JADE_CSET_YOUNG)
+            continue;
+
+        uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
+        if (JadeObject_IsForwardedWord(h)) {
+            // Referent survived and moved: update weak referent slot.
+            Object *newRef = JadeObject_ForwardedAddr(h);
+            atomic_store_explicit(refSlot, (uintptr_t)newRef,
+                                  memory_order_release);
+            JadeBarrier_MarkCardsRange(heap, (uintptr_t)refSlot,
+                                       sizeof(uintptr_t));
+        } else {
+            // Referent not reached strongly -> clear weak reference.
+            atomic_store_explicit(refSlot, 0, memory_order_release);
+            atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                  memory_order_release);
+        }
+    }
+
+    // Update or clear WeakSlots pointing into Young CSet.
+    for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
+        void **slots = heap->weakSlotRegions[r].slots;
+        size_t count = heap->weakSlotRegions[r].count;
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t val = (uintptr_t)slots[i];
+            if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+                continue;
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+            if (heap->csetTable[rIdx] != JADE_CSET_YOUNG)
+                continue;
+            uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
+            if (JadeObject_IsForwardedWord(h)) {
+                slots[i] = (void *)JadeObject_ForwardedAddr(h);
+            } else {
+                slots[i] = NULL;
+            }
+        }
+    }
+}
+
+static void updateWeakRefsAfterGroupEvacSTW(JadeHeap *heap) {
+    // Update WeakSlots pointing to objects evacuated in the finished Old group.
+    for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
+        void **slots = heap->weakSlotRegions[r].slots;
+        size_t count = heap->weakSlotRegions[r].count;
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t val = (uintptr_t)slots[i];
+            if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+                continue;
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+            if (heap->csetTable[rIdx] != JADE_CSET_OLD)
+                continue;
+            uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
+            if (JadeObject_IsForwardedWord(h)) {
+                slots[i] = (void *)JadeObject_ForwardedAddr(h);
+            }
+        }
+    }
+}
+
+// Recompute a region's permanentPinCount from live objects after full marking:
+// pinned objects that died release their pin immediately so long-running online
+// services never leak regions due to dead hashCode()/synchronized/Buffer
+// objects.
+static void recomputeRegionPermanentPinsSTW(JadeHeap *heap, JadeRegion *r) {
+    uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, r->id);
+    uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+    if (top <= base) {
+        atomic_store_explicit(&r->permanentPinCount, 0, memory_order_release);
+        return;
+    }
+
+    size_t gStart = JadeHeap_GranuleIndex(heap, base);
+    size_t gTams = JadeHeap_GranuleIndex(heap, tams);
+    size_t gTop = JadeHeap_GranuleIndex(heap, top);
+    if (gTams > gTop)
+        gTams = gTop;
+
+    size_t startWord = gStart >> 6;
+    size_t endWord = (gTop + 63) >> 6;
+    uint32_t livePinCount = 0;
+
+    for (size_t w = startWord; w < endWord; w++) {
+        uint64_t pins = atomic_load_explicit(&heap->pinBitmap.words[w],
+                                             memory_order_relaxed);
+        if (pins == 0)
+            continue;
+        size_t wordBitBase = w << 6;
+        uint64_t keepMask;
+        if (wordBitBase + 64 <= gTams) {
+            keepMask = atomic_load_explicit(&heap->liveBitmap.words[w],
+                                            memory_order_relaxed);
+        } else if (wordBitBase >= gTams) {
+            keepMask = ~0ULL; // Allocate-black region [tams, top)
+        } else {
+            unsigned split = (unsigned)(gTams - wordBitBase);
+            uint64_t belowMask = (1ULL << split) - 1ULL;
+            uint64_t liveW = atomic_load_explicit(&heap->liveBitmap.words[w],
+                                                  memory_order_relaxed);
+            keepMask = (liveW & belowMask) | ~belowMask;
+        }
+        uint64_t survivingPins = pins & keepMask;
+        if (survivingPins != pins) {
+            atomic_store_explicit(&heap->pinBitmap.words[w], survivingPins,
+                                  memory_order_relaxed);
+        }
+        livePinCount += (uint32_t)__builtin_popcountll(survivingPins);
+    }
+
+    atomic_store_explicit(&r->permanentPinCount, livePinCount,
+                          memory_order_release);
+}
+
+static bool isObjectLiveAfterOldMark(JadeHeap *heap, Object *obj) {
+    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+        return true;
+    uintptr_t addr = (uintptr_t)obj;
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
+    JadeRegion *r = &heap->regions[rIdx];
+    JadeRegionState st =
+        (JadeRegionState)atomic_load_explicit(&r->state, memory_order_acquire);
+    if (st == JADE_REGION_FREE)
+        return false;
+    // Allocate-black: objects allocated at or above TAMS are implicitly live.
+    uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
+    if (addr >= tams)
+        return true;
+    return JadeBitmap_Test(&heap->liveBitmap,
+                           JadeHeap_GranuleIndex(heap, addr));
+}
+
+static void processOldWeakReferencesSTW(JadeHeap *heap) {
+    JadeLocalStack local;
+    JadeLocalStack_Init(&local, &heap->oldWeakRefQueue);
+    Object *refObj;
+    while ((refObj = (Object *)JadeLocalStack_Pop(&local)) != NULL) {
+        refObj = JadeObject_ResolveForwarded(refObj);
+        if (!JadeHeap_ContainsPtr(heap, refObj))
+            continue;
+        if (!isObjectLiveAfterOldMark(heap, refObj))
+            continue;
+        _Atomic(uintptr_t) *refSlot = JadeObject_ReferentSlot(refObj);
+        uintptr_t val = atomic_load_explicit(refSlot, memory_order_acquire);
+        if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+            continue;
+        Object *target = JadeObject_ResolveForwarded((Object *)val);
+        if (!isObjectLiveAfterOldMark(heap, target)) {
+            atomic_store_explicit(refSlot, 0, memory_order_release);
+            atomic_store_explicit(&heap->weakRefsCollectedPending, true,
+                                  memory_order_release);
+        } else {
+            if (target != (Object *)val) {
+                atomic_store_explicit(refSlot, (uintptr_t)target,
+                                      memory_order_release);
+            }
+            // Record cross-region Weak/Soft/Phantom referent in CRDT so Phase 3
+            // Group RSet includes it for Phase 4 reference updating.
+            if (JadeHeap_ContainsPtr(heap, (const void *)refSlot) &&
+                JadeHeap_ContainsPtr(heap, target)) {
+                uint32_t srcRegion =
+                    JadeHeap_RegionIndex(heap, (uintptr_t)refSlot);
+                uint32_t dstRegion =
+                    JadeHeap_RegionIndex(heap, (uintptr_t)target);
+                if (srcRegion != dstRegion) {
+                    JadeCRDT_Record(
+                        &heap->crdt,
+                        JadeHeap_CardIndex(heap, (uintptr_t)refSlot),
+                        dstRegion);
+                }
+            }
+        }
+    }
+
+    for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
+        void **slots = heap->weakSlotRegions[r].slots;
+        size_t count = heap->weakSlotRegions[r].count;
+        for (size_t i = 0; i < count; i++) {
+            uintptr_t val = (uintptr_t)slots[i];
+            if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+                continue;
+            Object *target = JadeObject_ResolveForwarded((Object *)val);
+            if (!isObjectLiveAfterOldMark(heap, target)) {
+                slots[i] = NULL;
+            } else if (target != (Object *)val) {
+                slots[i] = (void *)target;
+            }
+        }
+    }
+
+    // Prune dead specialObjects (BlobArrays / ObjectTracer owners).
+    mutex_lock(&heap->specialObjectsLock);
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        Object *obj = heap->specialObjects[i];
+        if (obj != NULL && JadeHeap_ContainsPtr(heap, obj) &&
+            isObjectLiveAfterOldMark(heap, obj)) {
+            heap->specialObjects[writeIdx++] = obj;
+        }
+    }
+    heap->specialObjectCount = writeIdx;
+    mutex_unlock(&heap->specialObjectsLock);
+}
+
+// =============================================================================
+// Phase Implementation: Single-Phase Concurrent Young GC (Paper Section 4.1)
+// =============================================================================
+static void youngRootCallback(JadeHeap *heap, Object *obj, void *ctx) {
+    (void)ctx;
+    void *item = (void *)obj;
+    JadeWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
+}
+
+typedef struct YoungSlotCtx {
+    bool keepCardDirty;
+    bool oldMarkingActive;
+} YoungSlotCtx;
+
+static void youngVisitSlot(JadeHeap *heap, _Atomic(uintptr_t) *slot,
+                           Object *owner, void *rawCtx) {
+    YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+        return;
+
+    uint32_t targetRegionId = JadeHeap_RegionIndex(heap, val);
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[targetRegionId],
+        memory_order_acquire);
+
+    Object *resolved = (Object *)val;
+    if (cset == JADE_CSET_YOUNG) {
+        resolved = JadeCollector_EvacuateObject(
+            heap, (Object *)val, &workerYoungPlab, &workerOldPlab);
+        if (resolved != (Object *)val) {
+            uintptr_t expected = val;
+            atomic_compare_exchange_strong_explicit(
+                slot, &expected, (uintptr_t)resolved, memory_order_release,
+                memory_order_relaxed);
+        }
+    } else {
+        // Co-running (Paper Section 5.6): if an Old concurrent mark is active
+        // and we traverse a young-to-old reference, push it into Old mark
+        // stack.
+        if (ctx->oldMarkingActive && owner != NULL) {
+            JadeRegion *targetR = &heap->regions[targetRegionId];
+            JadeRegionState targetSt = (JadeRegionState)atomic_load_explicit(
+                &targetR->state, memory_order_acquire);
+            if (targetSt == JADE_REGION_OLD ||
+                targetSt == JADE_REGION_HUMONGOUS_START) {
+                void *item = (void *)resolved;
+                JadeWorkQueue_PushItems(&heap->oldMarkQueue, &item, 1);
+            }
+        }
+    }
+
+    // If the resolved target still resides in Young/Survivor, keep the Old card
+    // dirty.
+    if (JadeHeap_ContainsPtr(heap, resolved)) {
+        uint32_t resRIdx = JadeHeap_RegionIndex(heap, (uintptr_t)resolved);
+        JadeRegionState resSt = (JadeRegionState)atomic_load_explicit(
+            &heap->regions[resRIdx].state, memory_order_acquire);
+        if (resSt == JADE_REGION_YOUNG || resSt == JADE_REGION_YOUNG_SURVIVOR) {
+            ctx->keepCardDirty = true;
+        }
+    }
+}
+
+static void workerYoungEvac(JadeHeap *heap) {
+    resetWorkerPlabs();
+    bool oldMarking =
+        atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);
+
+    // Step 1: Parallel scan of Old-to-Young dirty cards from cardSnapshot.
+    const uint32_t cardBatch = 64;
+    uint32_t totalCards = heap->taskLimit;
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    for (;;) {
+        uint32_t start = atomic_fetch_add_explicit(&heap->taskCursor, cardBatch,
+                                                   memory_order_relaxed);
+        if (start >= totalCards)
+            break;
+        uint32_t end = start + cardBatch;
+        if (end > totalCards)
+            end = totalCards;
+        for (uint32_t c = start; c < end; c++) {
+            if (heap->cardSnapshot[c] == 0)
+                continue;
+            heap->cardSnapshot[c] = 0;
+
+            uintptr_t cardStart = JadeHeap_AddrForCard(heap, c);
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, cardStart);
+            if (rIdx >= committed)
+                continue;
+            JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+                &heap->regions[rIdx].state, memory_order_acquire);
+            if (st == JADE_REGION_FREE ||
+                heap->csetTable[rIdx] == JADE_CSET_YOUNG)
+                continue;
+
+            YoungSlotCtx sctx = {false, oldMarking};
+            scanCardPreciseSlots(heap, c, true, JADE_VISIT_YOUNG_CARD,
+                                 youngVisitSlot, &sctx);
+            if (sctx.keepCardDirty) {
+                atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c],
+                                      1, memory_order_release);
+            }
+        }
+    }
+
+    // Step 2: Parallel drain of single-phase mark-and-copy work queue.
+    JadeLocalStack local;
+    JadeLocalStack_Init(&local, &heap->youngWorkQueue);
+    Object *obj;
+    while ((obj = (Object *)JadeLocalStack_Pop(&local)) != NULL) {
+        obj = JadeObject_ResolveForwarded(obj);
+        if (!JadeHeap_ContainsPtr(heap, obj))
+            continue;
+        YoungSlotCtx sctx = {false, oldMarking};
+        bool includeSoft =
+            !shouldDeferReferenceKind(heap, JadeObject_SafeReferenceKind(obj));
+        visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
+                                     JADE_VISIT_YOUNG_CARD, youngVisitSlot,
+                                     &sctx);
+    }
+    resetWorkerPlabs();
+}
+
+bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
+    // Only one Young GC runs at a time; can co-run with Old GC Phases 1-3
+    // (Marking / Grouping / RSet build), but yields while Old Phase 4 has an
+    // active Old CSet or Full STW GC is preparing.
+    for (;;) {
+        if (atomic_load_explicit(&heap->oldGroupEvacActive,
+                                 memory_order_acquire)) {
+            if (!callerIsMutator)
+                return false;
+            scalanative_GC_yield();
+            thread_yield();
+            continue;
+        }
+        bool expected = false;
+        if (atomic_compare_exchange_strong_explicit(
+                &heap->youngGcActive, &expected, true, memory_order_acq_rel,
+                memory_order_acquire)) {
+            if (atomic_load_explicit(&heap->oldGroupEvacActive,
+                                     memory_order_acquire)) {
+                atomic_store_explicit(&heap->youngGcActive, false,
+                                      memory_order_release);
+                if (!callerIsMutator)
+                    return false;
+                scalanative_GC_yield();
+                thread_yield();
+                continue;
+            }
+            break;
+        }
+        if (!callerIsMutator) {
+            return false;
+        }
+        // Safepoint-friendly wait so an in-flight background Young GC can
+        // finish.
+        scalanative_GC_yield();
+        thread_yield();
+    }
+
+    uint64_t cycleStartNs = Time_current_nanos();
+    atomic_store_explicit(&heap->youngPromotedBytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&heap->youngEvacCopiedBytes, 0, memory_order_relaxed);
+
+    // -------------------------------------------------------------------------
+    // Short STW Init-Young
+    // -------------------------------------------------------------------------
+    JadeSynchronizer_AcquireBlocking(callerIsMutator);
+    MemoryPools_beforeCollection();
+
+    // Retire mutator TLABs so new allocations go to fresh non-CSet Young
+    // regions.
+    JadeMutatorThreads_ForEach(t) { JadeMutatorThread_RetireBuffers(t); }
+
+    // Clear cycle pins on Young regions.
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+            &heap->regions[i].state, memory_order_relaxed);
+        if (st == JADE_REGION_YOUNG || st == JADE_REGION_YOUNG_SURVIVOR) {
+            JadeRegion_SetCyclePinned(&heap->regions[i], false);
+        }
+    }
+
+    // Conservative root scan: pin any region directly referenced by
+    // stack/regs/roots.
+    JadeRoots_ScanAll(heap, /*pinRegions=*/true, youngRootCallback, NULL);
+    // Conservative scan of BlobArrays and ObjectTracer owners (cannot rewrite
+    // raw bytes).
+    scanAllSpecialObjects(heap, /*pinRegions=*/true, youngRootCallback, NULL);
+
+    // Populate Young CSet (all non-empty, unpinned Young/Survivor regions).
+    // Pinned Young regions stay in place and their objects are enqueued as
+    // roots so any references from them into Young CSet are evacuated and
+    // updated.
+    uint32_t csetCount = 0;
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegion *r = &heap->regions[i];
+        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != JADE_REGION_YOUNG && st != JADE_REGION_YOUNG_SURVIVOR)
+            continue;
+        if (JadeRegion_UsedBytes(r, heap->heapBase, heap->regionShift) == 0)
+            continue;
+        if (JadeRegion_IsPinned(r)) {
+            // Enqueue all published objects in pinned young region so outgoing
+            // references to CSet young objects get updated.
+            uintptr_t base =
+                JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+            uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+            size_t gCur = JadeHeap_GranuleIndex(heap, base);
+            size_t gEnd = JadeHeap_GranuleIndex(heap, top);
+            size_t found = 0;
+            while (JadeBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
+                                          &found)) {
+                Object *pObj = (Object *)JadeHeap_AddrForGranule(heap, found);
+                void *item = (void *)pObj;
+                JadeWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
+                gCur = found + 1;
+            }
+            continue;
+        }
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                              JADE_CSET_YOUNG, memory_order_release);
+        csetCount++;
+    }
+
+    if (csetCount == 0) {
+        GC_LOG_DEBUG("Jade Young GC skipped: csetCount=0 (youngRegions=%u)",
+                     atomic_load_explicit(&heap->youngRegionCount,
+                                          memory_order_relaxed));
+        // Nothing eligible to evacuate in Young.
+        JadeWorkQueue_Clear(&heap->youngWorkQueue);
+        JadeWorkQueue_Clear(&heap->youngWeakRefQueue);
+        for (uint32_t i = 0; i < committed; i++) {
+            JadeRegion_SetCyclePinned(&heap->regions[i], false);
+        }
+        JadeSynchronizer_Release(callerIsMutator);
+        atomic_store_explicit(&heap->youngGcActive, false,
+                              memory_order_release);
+        return false;
+    }
+
+    // Snapshot dirty cards (Old-to-Young remembered set) over committed prefix
+    // only (never fault uncommitted virtual reservation pages).
+    bool oldActive =
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+    size_t snapshotCards = JadeHeap_CommittedCards(heap);
+    for (size_t c = 0; c < snapshotCards; c++) {
+        uint8_t dirty = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->cardTable[c], memory_order_acquire);
+        heap->cardSnapshot[c] = dirty;
+        if (dirty != 0) {
+            if (oldActive) {
+                atomic_store_explicit(
+                    (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
+                    memory_order_release);
+            }
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c], 0,
+                                  memory_order_release);
+        }
+    }
+
+    atomic_thread_fence(memory_order_seq_cst);
+    JadeSynchronizer_Release(callerIsMutator);
+
+    // -------------------------------------------------------------------------
+    // Concurrent Single-Phase Mark-and-Copy & Reference Updating
+    // -------------------------------------------------------------------------
+    JadeHeap_RunParallelTask(heap, JADE_TASK_YOUNG_EVAC,
+                             (uint32_t)snapshotCards, false);
+
+    // -------------------------------------------------------------------------
+    // Short STW Finish-Young
+    // -------------------------------------------------------------------------
+    JadeSynchronizer_AcquireBlocking(callerIsMutator);
+
+    // Drain any final objects enqueued by mutator LVB right before STW.
+    workerYoungEvac(heap);
+    processYoungWeakReferencesSTW(heap);
+    updateAndPruneSpecialObjectsSTW(heap, JADE_CSET_YOUNG, true);
+
+    // Reclaim every Young CSet region that was not emergency-pinned due to OOM.
+    uint32_t reclaimed = 0;
+    uint32_t committedEnd = JadeHeap_CommittedRegions(heap);
+    for (uint32_t i = 0; i < committedEnd; i++) {
+        if (heap->csetTable[i] == JADE_CSET_YOUNG) {
+            heap->csetTable[i] = JADE_CSET_NONE;
+            if (!JadeRegion_IsPinned(&heap->regions[i])) {
+                JadeHeap_FreeRegion(heap, i);
+                reclaimed++;
+            } else {
+                JadeRegion_SetCyclePinned(&heap->regions[i], false);
+            }
+        } else {
+            JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+                &heap->regions[i].state, memory_order_relaxed);
+            if (st == JADE_REGION_YOUNG || st == JADE_REGION_YOUNG_SURVIVOR) {
+                JadeRegion_SetCyclePinned(&heap->regions[i], false);
+            }
+        }
+    }
+
+    // Update historical promotion rate for Algorithm 2 (Paper Section 4.2).
+    uint64_t nowNs = Time_current_nanos();
+    double elapsedSec = (double)(nowNs - heap->lastYoungGcTimeNs) / 1e9;
+    heap->lastYoungGcTimeNs = nowNs;
+    if (elapsedSec > 1e-6) {
+        double instRate = (double)atomic_load_explicit(
+                              &heap->youngPromotedBytes, memory_order_relaxed) /
+                          elapsedSec;
+        heap->promotionRateBytesPerSec =
+            heap->promotionRateBytesPerSec * 0.7 + instRate * 0.3;
+    }
+
+    atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
+    MemoryPools_afterCollection();
+    jmx_stats_record_collection(cycleStartNs, nowNs);
+
+    JadeSynchronizer_Release(callerIsMutator);
+    atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
+
+    JadeCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
+
+    GC_LOG_DEBUG("Jade Young GC #%llu: reclaimed %u/%u regions, copied %lluB, "
+                 "promoted %lluB in %.2fms",
+                 (unsigned long long)atomic_load(&heap->youngGcCount),
+                 reclaimed, csetCount,
+                 (unsigned long long)atomic_load(&heap->youngEvacCopiedBytes),
+                 (unsigned long long)atomic_load(&heap->youngPromotedBytes),
+                 (double)(nowNs - cycleStartNs) / 1e6);
+    return true;
+}
+
+// =============================================================================
+// Phase Implementation: Group-wise Concurrent Old GC (Paper Section 3 & 4.2)
+// =============================================================================
+static void markObjectLive(JadeHeap *heap, Object *obj, JadeLocalStack *stack) {
+    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+        return;
+    obj = JadeObject_ResolveForwarded(obj);
+    if (!JadeHeap_ContainsPtr(heap, obj))
+        return;
+
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (JADE_ALLOC_ALIGNMENT - 1)) != 0)
+        return;
+    size_t granule = JadeHeap_GranuleIndex(heap, addr);
+    if (!JadeBitmap_Test(&heap->allocBitmap, granule))
+        return;
+
+    if (JadeBitmap_SetAtomic(&heap->liveBitmap, granule)) {
+        uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+        if (JadeObject_IsForwardedWord(h))
+            return;
+        JadeObject_AssertLockWords(obj, h);
+        size_t size = JadeObject_SizeFromHeader(obj, h);
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
+        atomic_fetch_add_explicit(&heap->regions[rIdx].liveBytes, size,
+                                  memory_order_relaxed);
+        JadeLocalStack_Push(stack, (void *)obj);
+
+        Rtti *rtti = JadeObject_RttiFromHeader(h);
+        if (UNLIKELY(
+                shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti)))) {
+            void *item = (void *)obj;
+            JadeWorkQueue_PushItems(&heap->oldWeakRefQueue, &item, 1);
+        }
+    }
+}
+
+static void oldMarkRootCallback(JadeHeap *heap, Object *obj, void *ctx) {
+    JadeLocalStack *stack = (JadeLocalStack *)ctx;
+    markObjectLive(heap, obj, stack);
+}
+
+typedef struct OldMarkSlotCtx {
+    JadeLocalStack *stack;
+    bool recordCRDT;
+} OldMarkSlotCtx;
+
+static void oldMarkVisitSlot(JadeHeap *heap, _Atomic(uintptr_t) *slot,
+                             Object *owner, void *rawCtx) {
+    (void)owner;
+    OldMarkSlotCtx *ctx = (OldMarkSlotCtx *)rawCtx;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+        return;
+
+    Object *target = JadeObject_ResolveForwarded((Object *)val);
+    if (!JadeHeap_ContainsPtr(heap, target))
+        return;
+
+    markObjectLive(heap, target, ctx->stack);
+
+    // CRDT Piggyback (Paper Section 3.3): record outgoing cross-region
+    // reference at 512B card granularity while marking.
+    if (ctx->recordCRDT && JadeHeap_ContainsPtr(heap, (const void *)slot)) {
+        uint32_t srcRegion = JadeHeap_RegionIndex(heap, (uintptr_t)slot);
+        uint32_t dstRegion = JadeHeap_RegionIndex(heap, (uintptr_t)target);
+        if (srcRegion != dstRegion) {
+            size_t srcCard = JadeHeap_CardIndex(heap, (uintptr_t)slot);
+            JadeCRDT_Record(&heap->crdt, srcCard, dstRegion);
+        }
+    }
+}
+
+static void workerOldMark(JadeHeap *heap, bool recordCRDT,
+                          bool allowObjectTracer, bool pinConservative) {
+    JadeLocalStack stack;
+    JadeLocalStack_Init(&stack, &heap->oldMarkQueue);
+    OldMarkSlotCtx slotCtx = {&stack, recordCRDT};
+
+    for (;;) {
+        Object *obj = (Object *)JadeLocalStack_Pop(&stack);
+        if (obj == NULL) {
+            // Drain SATB pre-write queue as well.
+            JadeWorkChunk *satb = JadeWorkQueue_PopChunk(&heap->satbQueue);
+            if (satb != NULL) {
+                for (size_t i = 0; i < satb->count; i++) {
+                    markObjectLive(heap, (Object *)satb->items[i], &stack);
+                }
+                JadeWorkQueue_RecycleChunk(&heap->satbQueue, satb);
+                continue;
+            }
+            break;
+        }
+        obj = JadeObject_ResolveForwarded(obj);
+        if (!JadeHeap_ContainsPtr(heap, obj))
+            continue;
+        bool includeSoft =
+            !shouldDeferReferenceKind(heap, JadeObject_SafeReferenceKind(obj));
+        visitObjectPreciseSlots(heap, obj, includeSoft, oldMarkVisitSlot,
+                                &slotCtx);
+        scanObjectConservativeFields(heap, obj, pinConservative,
+                                     allowObjectTracer, oldMarkRootCallback,
+                                     &stack);
+    }
+    JadeLocalStack_Flush(&stack);
+}
+
+// Run ObjectTracer callbacks (e.g. virtual-thread SuspendedStacks) strictly
+// during STW so delimcc_oneshot.c never races with concurrent markCycle
+// updates.
+static void traceLiveVirtualThreadStacksSTW(JadeHeap *heap, bool recordCRDT) {
+    GC_ObjectTracerFn *trace =
+        atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
+    if (trace == NULL)
+        return;
+
+    // Fixpoint loop handles suspended virtual threads referencing other
+    // suspended virtual threads.
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        JadeLocalStack stack;
+        JadeLocalStack_Init(&stack, &heap->oldMarkQueue);
+        mutex_lock(&heap->specialObjectsLock);
+        for (size_t i = 0; i < heap->specialObjectCount; i++) {
+            Object *obj = heap->specialObjects[i];
+            if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+                continue;
+            size_t g = JadeHeap_GranuleIndex(heap, (uintptr_t)obj);
+            if (!JadeBitmap_Test(&heap->allocBitmap, g))
+                continue;
+            if (!isObjectLiveAfterOldMark(heap, obj))
+                continue;
+            uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+            if (JadeObject_IsForwardedWord(h))
+                continue;
+            Rtti *rtti = JadeObject_RttiFromHeader(h);
+            if (Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
+                // Ensure newly allocated (allocate-black) owner is also live.
+                SpecialScanCtx sctx = {heap, false, oldMarkRootCallback,
+                                       &stack};
+                trace((void **)obj->fields, scanSpecialConservativeRange,
+                      &sctx);
+            }
+        }
+        mutex_unlock(&heap->specialObjectsLock);
+        bool hadNewWork = (stack.cur != NULL && stack.cur->count > 0);
+        JadeLocalStack_Flush(&stack);
+        if (hadNewWork || !JadeWorkQueue_IsEmpty(&heap->oldMarkQueue)) {
+            progress = true;
+            workerOldMark(heap, recordCRDT, /*allowObjectTracer=*/true,
+                          /*pinConservative=*/false);
+        }
+    }
+}
+
+// Phase 3: Group-wise Remembered Set Build via CRDT (Paper Section 3.3)
+typedef struct BuildRSetCardCtx {
+    size_t cardIdx;
+    int8_t srcGroup;
+} BuildRSetCardCtx;
+
+static void buildRSetOverflowSlotVisitor(JadeHeap *heap,
+                                         _Atomic(uintptr_t) *slot,
+                                         Object *owner, void *rawCtx) {
+    (void)owner;
+    BuildRSetCardCtx *ctx = (BuildRSetCardCtx *)rawCtx;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+        return;
+    Object *target = JadeObject_ResolveForwarded((Object *)val);
+    if (!JadeHeap_ContainsPtr(heap, target))
+        return;
+    uint32_t dstRegion = JadeHeap_RegionIndex(heap, (uintptr_t)target);
+    int8_t dstGroup = heap->regions[dstRegion].groupId;
+    if (dstGroup >= 0 && dstGroup != ctx->srcGroup) {
+        JadeBitmap_SetAtomic(&heap->groupRSets[dstGroup], ctx->cardIdx);
+    }
+}
+
+static void workerOldBuildRSet(JadeHeap *heap) {
+    const uint32_t batch = 128;
+    uint32_t totalCards = heap->taskLimit;
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+
+    for (;;) {
+        uint32_t start = atomic_fetch_add_explicit(&heap->taskCursor, batch,
+                                                   memory_order_relaxed);
+        if (start >= totalCards)
+            break;
+        uint32_t end = start + batch;
+        if (end > totalCards)
+            end = totalCards;
+
+        for (uint32_t c = start; c < end; c++) {
+            uint32_t entry = JadeCRDT_Load(&heap->crdt, c);
+            if (entry == 0) {
+                // No outgoing cross-region refs in this card: skip scanning!
+                continue;
+            }
+
+            uintptr_t cardAddr = JadeHeap_AddrForCard(heap, c);
+            uint32_t srcRegion = JadeHeap_RegionIndex(heap, cardAddr);
+            if (srcRegion >= committed)
+                continue;
+            int8_t srcGroup = heap->regions[srcRegion].groupId;
+
+            if (entry != JADE_CRDT_OVERFLOW) {
+                // Fast path: translate up to 2 recorded region IDs directly to
+                // group-wise remembered sets WITHOUT scanning the card!
+                uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
+                uint16_t lane1 = (uint16_t)(entry >> 16);
+                if (lane0 != JADE_CRDT_LANE_EMPTY) {
+                    uint32_t r0 = (uint32_t)(lane0 - 1U);
+                    if (r0 < committed) {
+                        int8_t g0 = heap->regions[r0].groupId;
+                        if (g0 >= 0 && g0 != srcGroup) {
+                            JadeBitmap_SetAtomic(&heap->groupRSets[g0], c);
+                        }
+                    }
+                }
+                if (lane1 != JADE_CRDT_LANE_EMPTY) {
+                    uint32_t r1 = (uint32_t)(lane1 - 1U);
+                    if (r1 < committed) {
+                        int8_t g1 = heap->regions[r1].groupId;
+                        if (g1 >= 0 && g1 != srcGroup) {
+                            JadeBitmap_SetAtomic(&heap->groupRSets[g1], c);
+                        }
+                    }
+                }
+            } else {
+                // Slow path (-1 overflow): thoroughly scan this card only.
+                BuildRSetCardCtx ctx = {c, srcGroup};
+                scanCardPreciseSlots(heap, c, true,
+                                     JADE_VISIT_ALL_REFS_FOR_UPDATE,
+                                     buildRSetOverflowSlotVisitor, &ctx);
+            }
+        }
+    }
+}
+
+// Phase 4a: Evacuate live objects in the current Old Group `g`.
+static void workerOldEvacGroup(JadeHeap *heap) {
+    resetWorkerPlabs();
+    int gIdx =
+        atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
+    if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
+        return;
+    JadeGroup *group = &heap->groupPlan.groups[gIdx];
+
+    for (;;) {
+        uint32_t idx = atomic_fetch_add_explicit(&heap->taskCursor, 1,
+                                                 memory_order_relaxed);
+        if (idx >= group->count)
+            break;
+        uint32_t rIdx = group->regionIds[idx];
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                 memory_order_acquire) != JADE_CSET_OLD) {
+            continue;
+        }
+        JadeRegion *r = &heap->regions[rIdx];
+        uintptr_t base =
+            JadeRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
+
+        // 1. Evacuate marked live objects in [base, tams).
+        size_t gCur = JadeHeap_GranuleIndex(heap, base);
+        size_t gTams = JadeHeap_GranuleIndex(heap, tams);
+        size_t found = 0;
+        while (JadeBitmap_FindNextSet(&heap->liveBitmap, gCur, gTams, &found)) {
+            Object *obj = (Object *)JadeHeap_AddrForGranule(heap, found);
+            JadeCollector_EvacuateObject(heap, obj, NULL, &workerOldPlab);
+            gCur = found + 1;
+        }
+
+        // 2. Evacuate allocate-black objects in [tams, top).
+        size_t gTop = JadeHeap_GranuleIndex(heap, top);
+        gCur = gTams;
+        while (JadeBitmap_FindNextSet(&heap->allocBitmap, gCur, gTop, &found)) {
+            Object *obj = (Object *)JadeHeap_AddrForGranule(heap, found);
+            JadeCollector_EvacuateObject(heap, obj, NULL, &workerOldPlab);
+            gCur = found + 1;
+        }
+    }
+    resetWorkerPlabs();
+}
+
+// Phase 4b: Update references pointing into current Old Group `g`.
+static void updateOldGroupSlotVisitor(JadeHeap *heap, _Atomic(uintptr_t) *slot,
+                                      Object *owner, void *rawCtx) {
+    (void)owner;
+    (void)rawCtx;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+        return;
+    uint32_t dstRegion = JadeHeap_RegionIndex(heap, val);
+    if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[dstRegion],
+                             memory_order_acquire) != JADE_CSET_OLD) {
+        return;
+    }
+    Object *resolved =
+        JadeCollector_EvacuateObject(heap, (Object *)val, NULL, &workerOldPlab);
+    if (resolved != (Object *)val) {
+        uintptr_t expected = val;
+        atomic_compare_exchange_strong_explicit(
+            slot, &expected, (uintptr_t)resolved, memory_order_release,
+            memory_order_relaxed);
+    }
+}
+
+static void workerOldUpdateRefs(JadeHeap *heap) {
+    resetWorkerPlabs();
+    int gIdx =
+        atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
+    if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
+        return;
+    JadeBitmap *rset = &heap->groupRSets[gIdx];
+    const uint32_t batch = 64;
+    uint32_t totalCards = heap->taskLimit;
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+
+    for (;;) {
+        uint32_t start = atomic_fetch_add_explicit(&heap->taskCursor, batch,
+                                                   memory_order_relaxed);
+        if (start >= totalCards)
+            break;
+        uint32_t end = start + batch;
+        if (end > totalCards)
+            end = totalCards;
+
+        for (uint32_t c = start; c < end; c++) {
+            uintptr_t cardAddr = JadeHeap_AddrForCard(heap, c);
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, cardAddr);
+            if (rIdx >= committed)
+                continue;
+            JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+                &heap->regions[rIdx].state, memory_order_acquire);
+            if (st == JADE_REGION_FREE)
+                continue;
+            // Skip regions currently in Old CSet (they are about to be freed).
+            if (heap->csetTable[rIdx] == JADE_CSET_OLD)
+                continue;
+
+            bool needScan =
+                JadeBitmap_TestRelaxed(rset, c) ||
+                (atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                     memory_order_acquire) != 0) ||
+                (st == JADE_REGION_YOUNG || st == JADE_REGION_YOUNG_SURVIVOR);
+            if (!needScan)
+                continue;
+
+            scanCardPreciseSlots(heap, c, true, JADE_VISIT_ALL_REFS_FOR_UPDATE,
+                                 updateOldGroupSlotVisitor, NULL);
+        }
+    }
+    resetWorkerPlabs();
+}
+
+static void updateAllDirtyCardsForOldGroupSTW(JadeHeap *heap) {
+    // Final STW sweep over any cards dirtied concurrently after Phase 4b
+    // started.
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    size_t committedCards = JadeHeap_CommittedCards(heap);
+    for (size_t c = 0; c < committedCards; c++) {
+        if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->cardTable[c],
+                                 memory_order_acquire) != 0) {
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                  1, memory_order_release);
+            uintptr_t cardAddr = JadeHeap_AddrForCard(heap, c);
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, cardAddr);
+            if (rIdx < committed && heap->csetTable[rIdx] != JADE_CSET_OLD) {
+                scanCardPreciseSlots(heap, c, true,
+                                     JADE_VISIT_ALL_REFS_FOR_UPDATE,
+                                     updateOldGroupSlotVisitor, NULL);
+            }
+        }
+    }
+}
+
+bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
+    if (!callerIsMutator) {
+        if (!mutex_tryLock(&heap->gcCycleLock)) {
+            return false;
+        }
+    } else {
+        acquireGcCycleLock(heap, true);
+    }
+
+    // Ensure no Young GC worker holds a pre-TAMS PLAB before snapshotting TAMS.
+    atomic_store_explicit(&heap->oldGroupEvacActive, true,
+                          memory_order_release);
+    waitYoungGcIdle(heap, callerIsMutator);
+
+    atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
+    uint64_t cycleStartNs = Time_current_nanos();
+
+    // =========================================================================
+    // Phase 1: Concurrent SATB Marking + CRDT Piggyback
+    // =========================================================================
+    JadeSynchronizer_AcquireBlocking(callerIsMutator);
+    MemoryPools_beforeCollection();
+
+    // Retire mutator TLABs before snapshotting TAMS so every post-Init-Mark
+    // allocation lands at addr >= TAMS (allocate-black invariant).
+    JadeMutatorThreads_ForEach(t) { JadeMutatorThread_RetireBuffers(t); }
+
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    size_t committedCards = JadeHeap_CommittedCards(heap);
+    size_t committedGranules = JadeHeap_CommittedGranules(heap);
+
+    JadeBitmap_ClearAlignedRange(&heap->liveBitmap, 0, committedGranules);
+    JadeCRDT_ClearCardRange(&heap->crdt, 0, committedCards);
+    memset(heap->oldDeltaCards, 0, committedCards);
+    JadeWorkQueue_Clear(&heap->oldMarkQueue);
+    JadeWorkQueue_Clear(&heap->satbQueue);
+    JadeWorkQueue_Clear(&heap->oldWeakRefQueue);
+
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegion *r = &heap->regions[i];
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        atomic_store_explicit(&r->tams, top, memory_order_release);
+        atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+        r->groupId = -1;
+    }
+
+    JadeLocalStack initStack;
+    JadeLocalStack_Init(&initStack, &heap->oldMarkQueue);
+    JadeRoots_ScanAll(heap, /*pinRegions=*/false, oldMarkRootCallback,
+                      &initStack);
+    JadeLocalStack_Flush(&initStack);
+
+    atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 1,
+        memory_order_release);
+    atomic_store_explicit(&heap->phase, JADE_PHASE_OLD_MARK,
+                          memory_order_release);
+    JadeSynchronizer_Release(callerIsMutator);
+    // Allow Young GC to co-run during Phases 1-3 (Paper Section 5.6).
+    atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_release);
+
+    // Concurrent multi-threaded marking with CRDT piggyback.
+    JadeHeap_RunParallelTask(heap, JADE_TASK_OLD_MARK, 1, false);
+
+    // Short STW Final-Mark: flush SATB buffers, drain tail, trace virtual
+    // thread suspended stacks atomically with GCHooks markCycle, process
+    // WeakRefs, and immediately reclaim dead humongous & empty old regions.
+    JadeSynchronizer_AcquireBlocking(callerIsMutator);
+    JadeBarrier_FlushAllMutatorSatb(heap);
+    workerOldMark(heap, true, /*allowObjectTracer=*/false,
+                  /*pinConservative=*/false);
+
+    GCHooks_markStarted();
+    traceLiveVirtualThreadStacksSTW(heap, true);
+    GCHooks_markCompleted();
+
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 0,
+        memory_order_release);
+    atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_release);
+
+    processOldWeakReferencesSTW(heap);
+
+    uint32_t emptyReclaimed = 0;
+    committed = JadeHeap_CommittedRegions(heap);
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegion *r = &heap->regions[i];
+        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st == JADE_REGION_FREE || st == JADE_REGION_HUMONGOUS_CONT)
+            continue;
+        recomputeRegionPermanentPinsSTW(heap, r);
+        if (st == JADE_REGION_HUMONGOUS_START) {
+            uintptr_t base =
+                JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+            if (!isObjectLiveAfterOldMark(heap, (Object *)base)) {
+                JadeHeap_FreeHumongous(heap, i);
+                emptyReclaimed++;
+            }
+        } else if (st == JADE_REGION_OLD && !JadeRegion_IsPinned(r)) {
+            uintptr_t tams =
+                atomic_load_explicit(&r->tams, memory_order_relaxed);
+            uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+            size_t live =
+                atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
+            if (live == 0 && top == tams) {
+                JadeHeap_FreeRegion(heap, i);
+                emptyReclaimed++;
+            }
+        }
+    }
+    JadeSynchronizer_Release(callerIsMutator);
+
+    // =========================================================================
+    // Phase 2: Simulation-based Hand-over-Hand Grouping (Algorithm 1 & 2)
+    // =========================================================================
+    committed = JadeHeap_CommittedRegions(heap);
+    JadeGroupingInput gInput = {
+        .regions = heap->regions,
+        .regionCount = committed,
+        .regionSize = heap->regionSize,
+        .freeRegionCount =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire),
+        .promotionRateBytesPerSec = heap->promotionRateBytesPerSec,
+        .estimatedGcTimeSec = heap->estimatedOldGcTimeSec,
+        .liveThreshold = heap->liveThreshold,
+        .youngRatio = heap->youngRatio,
+        .maxGroups = heap->maxGroups};
+    JadeGrouping_ConstructGroups(&gInput, &heap->groupPlan);
+
+    // =========================================================================
+    // Phase 3: Group-wise Remembered Sets Build (using CRDT)
+    // =========================================================================
+    uint32_t groupReclaimedTotal = 0;
+    if (heap->groupPlan.groupCount > 0) {
+        atomic_store_explicit(&heap->phase, JADE_PHASE_OLD_BUILD_RSET,
+                              memory_order_release);
+        size_t rsetCards = JadeHeap_CommittedCards(heap);
+        for (uint32_t g = 0; g < heap->groupPlan.groupCount; g++) {
+            JadeBitmap_ClearAlignedRange(&heap->groupRSets[g], 0, rsetCards);
+        }
+        JadeHeap_RunParallelTask(heap, JADE_TASK_OLD_BUILD_RSET,
+                                 (uint32_t)rsetCards, false);
+
+        // =====================================================================
+        // Phase 4: Multi-Round Per-Group Concurrent Evacuation & Reclamation
+        // =====================================================================
+        atomic_store_explicit(&heap->phase, JADE_PHASE_OLD_EVAC_GROUP,
+                              memory_order_release);
+
+        for (uint32_t g = 0; g < heap->groupPlan.groupCount; g++) {
+            JadeGroup *group = &heap->groupPlan.groups[g];
+            if (group->count == 0)
+                continue;
+
+            // Pause new Young GCs and wait for any co-running Young GC to
+            // finish before arming Old CSet for Group g.
+            atomic_store_explicit(&heap->oldGroupEvacActive, true,
+                                  memory_order_release);
+            waitYoungGcIdle(heap, callerIsMutator);
+
+            // 4.1 Short STW Init-Group-g
+            JadeSynchronizer_AcquireBlocking(callerIsMutator);
+            JadeMutatorThreads_ForEach(t) {
+                t->oldCopyPlab.cursor = 0;
+                t->oldCopyPlab.limit = 0;
+                t->oldCopyPlab.regionId = UINT32_MAX;
+            }
+            for (uint32_t i = 0; i < group->count; i++) {
+                JadeRegion_SetCyclePinned(&heap->regions[group->regionIds[i]],
+                                          false);
+            }
+
+            // Conservative roots & special objects: pin hit regions out of
+            // Group g.
+            JadeRoots_ScanAll(heap, /*pinRegions=*/true, NULL, NULL);
+            scanAllSpecialObjects(heap, /*pinRegions=*/true, NULL, NULL);
+
+            uint32_t armedInGroup = 0;
+            for (uint32_t i = 0; i < group->count; i++) {
+                uint32_t rIdx = group->regionIds[i];
+                JadeRegion *r = &heap->regions[rIdx];
+                if (atomic_load_explicit(&r->state, memory_order_relaxed) !=
+                        JADE_REGION_OLD ||
+                    JadeRegion_IsPinned(r)) {
+                    continue;
+                }
+                atomic_store_explicit(
+                    (_Atomic(uint8_t) *)&heap->csetTable[rIdx], JADE_CSET_OLD,
+                    memory_order_release);
+                armedInGroup++;
+            }
+
+            // Merge live dirty cards into oldDeltaCards so concurrent mutations
+            // since Old Mark ended are guaranteed to be updated.
+            size_t groupCards = JadeHeap_CommittedCards(heap);
+            for (size_t c = 0; c < groupCards; c++) {
+                if (atomic_load_explicit(
+                        (_Atomic(uint8_t) *)&heap->cardTable[c],
+                        memory_order_acquire) != 0) {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
+                        memory_order_release);
+                }
+            }
+
+            atomic_store_explicit(&heap->currentOldGroup, (int)g,
+                                  memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
+            JadeSynchronizer_Release(callerIsMutator);
+
+            if (armedInGroup == 0) {
+                atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                                      memory_order_release);
+                continue;
+            }
+
+            // 4.2 Concurrent Evacuation of Group g
+            JadeHeap_RunParallelTask(heap, JADE_TASK_OLD_EVAC_GROUP,
+                                     group->count, false);
+
+            // 4.3 Concurrent Reference Updating for Group g
+            size_t updateCards = JadeHeap_CommittedCards(heap);
+            JadeHeap_RunParallelTask(heap, JADE_TASK_OLD_UPDATE_REFS,
+                                     (uint32_t)updateCards, false);
+
+            // 4.4 Short STW Finish-Group-g & Immediate Per-Group Reclamation
+            JadeSynchronizer_AcquireBlocking(callerIsMutator);
+            updateAllDirtyCardsForOldGroupSTW(heap);
+            updateWeakRefsAfterGroupEvacSTW(heap);
+            updateAndPruneSpecialObjectsSTW(heap, JADE_CSET_OLD, false);
+
+            for (uint32_t i = 0; i < group->count; i++) {
+                uint32_t rIdx = group->regionIds[i];
+                if (heap->csetTable[rIdx] == JADE_CSET_OLD) {
+                    heap->csetTable[rIdx] = JADE_CSET_NONE;
+                    if (!JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                        JadeHeap_FreeRegion(heap, rIdx);
+                        groupReclaimedTotal++;
+                    } else {
+                        JadeRegion_SetCyclePinned(&heap->regions[rIdx], false);
+                    }
+                }
+            }
+            uint32_t committedFinish = JadeHeap_CommittedRegions(heap);
+            for (uint32_t i = 0; i < committedFinish; i++) {
+                JadeRegion_SetCyclePinned(&heap->regions[i], false);
+            }
+            atomic_store_explicit(&heap->currentOldGroup, -1,
+                                  memory_order_release);
+            JadeSynchronizer_Release(callerIsMutator);
+            atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                                  memory_order_release);
+        }
+    }
+
+    uint64_t endNs = Time_current_nanos();
+    double elapsedSec = (double)(endNs - cycleStartNs) / 1e9;
+    heap->estimatedOldGcTimeSec =
+        heap->estimatedOldGcTimeSec * 0.7 + elapsedSec * 0.3;
+
+    atomic_fetch_add_explicit(&heap->oldGcCount, 1, memory_order_relaxed);
+    atomic_store_explicit(&heap->phase, JADE_PHASE_IDLE, memory_order_release);
+    atomic_store_explicit(&heap->oldGcActive, false, memory_order_release);
+
+    MemoryPools_afterCollection();
+    jmx_stats_record_collection(cycleStartNs, endNs);
+
+    mutex_unlock(&heap->gcCycleLock);
+
+    JadeCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
+
+    GC_LOG_DEBUG("Jade Old GC #%llu: groups=%u, emptyReclaimed=%u, "
+                 "groupReclaimed=%u in %.2fms",
+                 (unsigned long long)atomic_load(&heap->oldGcCount),
+                 heap->groupPlan.groupCount, emptyReclaimed,
+                 groupReclaimedTotal, elapsedSec * 1000.0);
+    return true;
+}
+
+// =============================================================================
+// Fallback Stop-The-World Full GC (Paper Section 4.3, uses all CPU cores)
+// =============================================================================
+static void fullUpdateSlotVisitor(JadeHeap *heap, _Atomic(uintptr_t) *slot,
+                                  Object *owner, void *rawCtx) {
+    (void)owner;
+    (void)rawCtx;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
+    if (val == 0 || !JadeHeap_ContainsAddr(heap, val))
+        return;
+    uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
+    if (JadeObject_IsForwardedWord(h)) {
+        Object *fwd = JadeObject_ForwardedAddr(h);
+        atomic_store_explicit(slot, (uintptr_t)fwd, memory_order_relaxed);
+    }
+}
+
+bool JadeCollector_CollectFullSTW(JadeHeap *heap, bool callerIsMutator,
+                                  bool clearSoftRefs) {
+    acquireGcCycleLock(heap, callerIsMutator);
+
+    // Block new Young GCs and wait for any in-flight concurrent Young GC to
+    // complete.
+    atomic_store_explicit(&heap->oldGroupEvacActive, true,
+                          memory_order_release);
+    waitYoungGcIdle(heap, callerIsMutator);
+
+    uint64_t startNs = Time_current_nanos();
+    atomic_store_explicit(&heap->clearSoftReferences, clearSoftRefs,
+                          memory_order_release);
+
+    JadeSynchronizer_AcquireBlocking(callerIsMutator);
+    atomic_store_explicit(&heap->phase, JADE_PHASE_FULL_STW,
+                          memory_order_release);
+    MemoryPools_beforeCollection();
+    GCHooks_markStarted();
+
+    JadeMutatorThreads_ForEach(t) {
+        JadeMutatorThread_RetireBuffers(t);
+        JadeBarrier_FlushMutatorSatb(heap, t);
+    }
+
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    size_t committedCards = JadeHeap_CommittedCards(heap);
+    size_t committedGranules = JadeHeap_CommittedGranules(heap);
+
+    JadeBitmap_ClearAlignedRange(&heap->liveBitmap, 0, committedGranules);
+    JadeWorkQueue_Clear(&heap->oldMarkQueue);
+    JadeWorkQueue_Clear(&heap->satbQueue);
+    JadeWorkQueue_Clear(&heap->oldWeakRefQueue);
+    memset(heap->cardTable, 0, committedCards);
+    memset(heap->oldDeltaCards, 0, committedCards);
+
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegion *r = &heap->regions[i];
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        atomic_store_explicit(&r->tams, top, memory_order_relaxed);
+        atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+        JadeRegion_SetCyclePinned(r, false);
+        heap->csetTable[i] = JADE_CSET_NONE;
+    }
+
+    // Parallel full mark using all available CPU cores (Chasing thread count).
+    // Do NOT pre-scan specialObjects before marking: JADE_TASK_FULL_MARK runs
+    // ObjectTracer & conservative BlobArray/raw-pointer scanning ONLY on live
+    // reachable objects with pinConservative=true, so dead virtual threads are
+    // reclaimable by delimcc_oneshot.c while live VT stack targets stay pinned.
+    JadeLocalStack initStack;
+    JadeLocalStack_Init(&initStack, &heap->oldMarkQueue);
+    JadeRoots_ScanAll(heap, /*pinRegions=*/true, oldMarkRootCallback,
+                      &initStack);
+    JadeLocalStack_Flush(&initStack);
+
+    JadeHeap_RunParallelTask(heap, JADE_TASK_FULL_MARK, 1,
+                             /*useChasingThreads=*/true);
+
+    processOldWeakReferencesSTW(heap);
+    GCHooks_markCompleted();
+
+    // Reclaim dead humongous & completely empty regions immediately.
+    uint32_t reclaimed = 0;
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegion *r = &heap->regions[i];
+        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st == JADE_REGION_FREE || st == JADE_REGION_HUMONGOUS_CONT)
+            continue;
+        recomputeRegionPermanentPinsSTW(heap, r);
+        if (st == JADE_REGION_HUMONGOUS_START) {
+            uintptr_t base =
+                JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+            if (!JadeBitmap_Test(&heap->liveBitmap,
+                                 JadeHeap_GranuleIndex(heap, base))) {
+                JadeHeap_FreeHumongous(heap, i);
+                reclaimed++;
+            }
+        } else if (st == JADE_REGION_YOUNG ||
+                   st == JADE_REGION_YOUNG_SURVIVOR || st == JADE_REGION_OLD) {
+            if (!JadeRegion_IsPinned(r) &&
+                atomic_load_explicit(&r->liveBytes, memory_order_relaxed) ==
+                    0) {
+                JadeHeap_FreeRegion(heap, i);
+                reclaimed++;
+            }
+        }
+    }
+
+    // Compact remaining sparse unpinned regions if free regions exist.
+    JadeAllocBuffer compactPlab = {0, 0, UINT32_MAX};
+    uint32_t compacted = 0;
+    for (uint32_t i = 0; i < committed; i++) {
+        JadeRegion *r = &heap->regions[i];
+        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if ((st != JADE_REGION_YOUNG && st != JADE_REGION_YOUNG_SURVIVOR &&
+             st != JADE_REGION_OLD) ||
+            JadeRegion_IsPinned(r)) {
+            continue;
+        }
+        size_t live = atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
+        if (live == 0 || live > (size_t)(heap->regionSize * 0.85)) {
+            continue;
+        }
+        if (atomic_load_explicit(&heap->freeRegionCount,
+                                 memory_order_relaxed) == 0) {
+            break;
+        }
+        heap->csetTable[i] = JADE_CSET_OLD;
+        uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        size_t gCur = JadeHeap_GranuleIndex(heap, base);
+        size_t gEnd = JadeHeap_GranuleIndex(heap, top);
+        size_t found = 0;
+        while (JadeBitmap_FindNextSet(&heap->liveBitmap, gCur, gEnd, &found)) {
+            Object *obj = (Object *)JadeHeap_AddrForGranule(heap, found);
+            JadeCollector_EvacuateObject(heap, obj, NULL, &compactPlab);
+            gCur = found + 1;
+        }
+    }
+
+    // Fix all precise references in every surviving region and weak slots.
+    uint32_t committedPostCompact = JadeHeap_CommittedRegions(heap);
+    for (uint32_t i = 0; i < committedPostCompact; i++) {
+        JadeRegion *r = &heap->regions[i];
+        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st == JADE_REGION_FREE || heap->csetTable[i] == JADE_CSET_OLD)
+            continue;
+        if (st == JADE_REGION_HUMONGOUS_START) {
+            uintptr_t base =
+                JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+            visitObjectPreciseSlots(heap, (Object *)base, true,
+                                    fullUpdateSlotVisitor, NULL);
+        } else if (st != JADE_REGION_HUMONGOUS_CONT) {
+            uintptr_t base =
+                JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+            uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+            size_t gCur = JadeHeap_GranuleIndex(heap, base);
+            size_t gEnd = JadeHeap_GranuleIndex(heap, top);
+            size_t found = 0;
+            while (JadeBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
+                                          &found)) {
+                Object *obj = (Object *)JadeHeap_AddrForGranule(heap, found);
+                // Only scan live objects or newly evacuated copies (above
+                // tams).
+                if (isObjectLiveAfterOldMark(heap, obj)) {
+                    visitObjectPreciseSlots(heap, obj, true,
+                                            fullUpdateSlotVisitor, NULL);
+                    // Also fix Weak/Soft/Phantom referents.
+                    if (JadeObject_SafeReferenceKind(obj) != 0) {
+                        fullUpdateSlotVisitor(
+                            heap, JadeObject_ReferentSlot(obj), obj, NULL);
+                    }
+                }
+                gCur = found + 1;
+            }
+        }
+    }
+    updateWeakRefsAfterGroupEvacSTW(heap);
+    updateAndPruneSpecialObjectsSTW(heap, JADE_CSET_OLD, false);
+
+    // Free all compacted regions & clear cycle pins.
+    for (uint32_t i = 0; i < committedPostCompact; i++) {
+        if (heap->csetTable[i] == JADE_CSET_OLD) {
+            heap->csetTable[i] = JADE_CSET_NONE;
+            if (!JadeRegion_IsPinned(&heap->regions[i])) {
+                JadeHeap_FreeRegion(heap, i);
+                compacted++;
+            }
+        }
+        JadeRegion_SetCyclePinned(&heap->regions[i], false);
+    }
+
+    // Dirty cards for any surviving pinned Young regions remain safe because
+    // full GC cleared cardTable; re-dirty Old regions conservatively only if
+    // any Young region survived in place.
+    if (atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) >
+        0) {
+        for (uint32_t i = 0; i < committedPostCompact; i++) {
+            JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+                &heap->regions[i].state, memory_order_relaxed);
+            if (st == JADE_REGION_OLD || st == JADE_REGION_HUMONGOUS_START) {
+                uintptr_t base =
+                    JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+                size_t startC = JadeHeap_CardIndex(heap, base);
+                size_t cardsPerR = heap->regionSize >> JADE_CARD_SHIFT;
+                memset(&heap->cardTable[startC], 1, cardsPerR);
+            }
+        }
+    }
+
+    atomic_store_explicit(&heap->clearSoftReferences, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->phase, JADE_PHASE_IDLE, memory_order_release);
+    atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_relaxed);
+
+    uint64_t endNs = Time_current_nanos();
+    MemoryPools_afterCollection();
+    jmx_stats_record_collection(startNs, endNs);
+
+    JadeSynchronizer_Release(callerIsMutator);
+    atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_release);
+    mutex_unlock(&heap->gcCycleLock);
+
+    JadeCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
+
+    GC_LOG_DEBUG(
+        "Jade Full STW GC #%llu: emptyReclaimed=%u compacted=%u in %.2fms",
+        (unsigned long long)atomic_load(&heap->fullGcCount), reclaimed,
+        compacted, (double)(endNs - startNs) / 1e6);
+    return true;
+}
+
+// =============================================================================
+// Worker Dispatch & Triggers
+// =============================================================================
+void JadeCollector_ExecuteWorkerTask(JadeHeap *heap, int workerId,
+                                     JadeWorkerTask task) {
+    (void)workerId;
+    switch (task) {
+    case JADE_TASK_YOUNG_EVAC:
+        workerYoungEvac(heap);
+        break;
+    case JADE_TASK_OLD_MARK:
+        workerOldMark(heap, true, /*allowObjectTracer=*/false,
+                      /*pinConservative=*/false);
+        break;
+    case JADE_TASK_OLD_BUILD_RSET:
+        workerOldBuildRSet(heap);
+        break;
+    case JADE_TASK_OLD_EVAC_GROUP:
+        workerOldEvacGroup(heap);
+        break;
+    case JADE_TASK_OLD_UPDATE_REFS:
+        workerOldUpdateRefs(heap);
+        break;
+    case JADE_TASK_FULL_MARK:
+        workerOldMark(heap, false, /*allowObjectTracer=*/true,
+                      /*pinConservative=*/true);
+        break;
+    default:
+        break;
+    }
+}
+
+void JadeCollector_CheckTriggers(JadeHeap *heap) {
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    if (committed == 0)
+        return;
+
+    uint32_t youngR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+    uint32_t oldR =
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+
+    bool needYoung =
+        ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
+    bool needOld = ((double)oldR / (double)committed) >= heap->oldTriggerRatio;
+
+    if (!needYoung && !needOld)
+        return;
+
+    if (heap->bgThreadStarted) {
+        JadeHeap_RequestAsyncGC(heap, needYoung, needOld);
+    } else {
+        // Single-threaded build: run synchronously when threshold is exceeded.
+        if (needYoung) {
+            JadeCollector_CollectYoung(heap, true);
+        }
+        if (needOld) {
+            JadeCollector_CollectOld(heap, true);
+        }
+    }
+}
+
+void JadeCollector_CollectExplicit(JadeHeap *heap) {
+    JadeCollector_CollectFullSTW(heap, true, false);
+}
+
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, jadeInWeakRefCallback,
+                       false);
+#define jadeInWeakRefCallback SN_THREAD_LOCAL(jadeInWeakRefCallback)
+
+NOINLINE void JadeCollector_InvokePendingWeakRefCallback(JadeHeap *heap,
+                                                         bool callerIsMutator) {
+    if (!callerIsMutator)
+        return;
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || !currentThreadInfo.isInitialized)
+        return;
+    if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
+        GC_MutatorThreadState_Managed)
+        return;
+    if (jadeInWeakRefCallback)
+        return;
+    if (!atomic_load_explicit(&heap->weakRefsCollectedPending,
+                              memory_order_acquire))
+        return;
+    if (!atomic_exchange_explicit(&heap->weakRefsCollectedPending, false,
+                                  memory_order_acq_rel))
+        return;
+    WeakReferencesCollectedCallback cb =
+        atomic_load_explicit(&heap->weakRefCallback, memory_order_acquire);
+    if (cb != NULL) {
+        jadeInWeakRefCallback = true;
+        cb();
+        jadeInWeakRefCallback = false;
+    }
+}
+
+#endif // SCALANATIVE_GC_JADE
