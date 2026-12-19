@@ -215,12 +215,50 @@ bool JadeMutatorThread_Init(word_t **stackBottom) {
 void JadeMutatorThread_Admit(MutatorThread *self) {
     if (self == NULL)
         return;
-    if (atomic_load_explicit(&self->state, memory_order_acquire) ==
-            GC_MutatorThreadState_Managed &&
-        !atomic_load_explicit(&self->inHost, memory_order_acquire)) {
+    bool inHost = atomic_load_explicit(&self->inHost, memory_order_acquire);
+    if (!inHost && atomic_load_explicit(&self->state, memory_order_acquire) ==
+                       GC_MutatorThreadState_Managed) {
         return;
     }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // Lock-free admission fast path (PR #5766): avoid mutatorThreadsLock
+    // contention on every @blocking I/O return when no STW is stopping threads.
+    // The seq_cst fence pairs with acquireCommonLocked in JadeSynchronizer.c:
+    // either the collector observes `tagged`/`0` (!IsAtSafepoint) and waits,
+    // or we observe `JadeSynchronizer_stopThreads == true` and fall back to
+    // the lifecycle write lock while keeping our published `stackTop` intact.
+    if (!inHost) {
+        intptr_t top =
+            atomic_load_explicit(&self->stackTop, memory_order_relaxed) &
+            ~JADE_MUTATOR_ADMITTING_TAG;
+        if (top == 0) {
+            // A signal handler interrupted an admission that already committed
+            // stackTop = 0 right before setting state = Managed.
+            JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
+            return;
+        }
+        intptr_t tagged = top | JADE_MUTATOR_ADMITTING_TAG;
+        atomic_store_explicit(&self->stackTop, tagged, memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!atomic_load_explicit(&JadeSynchronizer_stopThreads,
+                                  memory_order_acquire) &&
+            atomic_compare_exchange_strong(&self->stackTop, &tagged, 0)) {
+            JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
+            return;
+        }
+        // Use a fresh expected value: a failed CAS above overwrites `tagged`
+        // with the observed `stackTop` (e.g. 0 if a nested signal handler
+        // already committed admission), so reusing `tagged` would clobber 0
+        // back to `top` while `state == Managed`.
+        intptr_t rollbackExpected = top | JADE_MUTATOR_ADMITTING_TAG;
+        if (!atomic_compare_exchange_strong(&self->stackTop, &rollbackExpected,
+                                            top) &&
+            atomic_load_explicit(&self->state, memory_order_acquire) ==
+                GC_MutatorThreadState_Managed) {
+            return;
+        }
+    }
+
     JadeMutatorThreads_LockWrite();
     while (atomic_load_explicit(&JadeSynchronizer_stopThreads,
                                 memory_order_acquire)) {
@@ -287,6 +325,7 @@ void JadeMutatorThread_SwitchState(MutatorThread *self,
         return;
     if (newState == GC_MutatorThreadState_Unmanaged) {
         volatile word_t stackTop = 0;
+        assert(((intptr_t)&stackTop & JADE_MUTATOR_ADMITTING_TAG) == 0);
         RegistersCapture(self->registersBuffer);
         atomic_store_explicit(&self->stackTop, (intptr_t)&stackTop,
                               memory_order_release);
@@ -307,6 +346,7 @@ void JadeMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
     volatile word_t stackTop = 0;
+    assert(((intptr_t)&stackTop & JADE_MUTATOR_ADMITTING_TAG) == 0);
     atomic_store_explicit(&self->stackTop, (intptr_t)&stackTop,
                           memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
@@ -332,7 +372,8 @@ void JadeMutatorThread_SetThreadInfo(MutatorThread *self, ThreadInfo *info) {
 word_t **JadeMutatorThread_GetStackTop(MutatorThread *thread,
                                        bool allowEstimated) {
     intptr_t top =
-        atomic_load_explicit(&thread->stackTop, memory_order_acquire);
+        atomic_load_explicit(&thread->stackTop, memory_order_acquire) &
+        ~JADE_MUTATOR_ADMITTING_TAG;
     if (top != 0)
         return (word_t **)top;
     if (allowEstimated && thread->threadInfo != NULL)
@@ -347,7 +388,8 @@ bool JadeMutatorThread_IsAtSafepoint(MutatorThread *thread) {
         return false;
     if (atomic_load_explicit(&thread->inHost, memory_order_acquire))
         return true;
-    return atomic_load_explicit(&thread->stackTop, memory_order_acquire) != 0;
+    intptr_t sp = atomic_load_explicit(&thread->stackTop, memory_order_acquire);
+    return sp != 0 && !(sp & JADE_MUTATOR_ADMITTING_TAG);
 }
 
 bool JadeMutatorThread_HasTerminated(MutatorThread *thread) {

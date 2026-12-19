@@ -17,6 +17,10 @@
 #define JADE_WAKEUP_CONDVAR
 #endif
 
+// Bit 0 set in `stackTop` while a mutator transitions from Unmanaged -> Managed
+// without taking `mutatorThreadsLock` when no GC stop is active (PR #5766).
+#define JADE_MUTATOR_ADMITTING_TAG ((intptr_t)1)
+
 // Thread-local bump allocator buffer (used for both Young TLAB and Copy PLAB).
 typedef struct JadeAllocBuffer {
     uintptr_t cursor;

@@ -1437,6 +1437,98 @@ static void test_pr5082_signals_and_async_weakref_callback(void) {
            "WeakRef callback verified)\n");
 }
 
+// =============================================================================
+// Test 13: PR #5766 Lock-Free Mutator Admission Under Concurrent GC Storms
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+#define ADMIT_STRESS_THREADS 4
+#define ADMIT_STRESS_ITERS 8000
+static atomic_uint_fast64_t admitTransitionsDone = 0;
+
+static void *admitStressWorker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    for (int i = 0; i < ADMIT_STRESS_ITERS; i++) {
+        // Hold a live object on the C stack across @blocking Unmanaged ->
+        // lock-free Admit(Managed) transitions while concurrent Young & Old GCs
+        // repeatedly stop the world.
+        volatile TestNode *liveOnStack =
+            allocNode(880000ULL + (uint64_t)tid * 10000ULL + (uint64_t)i);
+
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        // Simulate short non-managed @blocking I/O work.
+        atomic_signal_fence(memory_order_seq_cst);
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+        verifyNode((TestNode *)liveOnStack,
+                   880000ULL + (uint64_t)tid * 10000ULL + (uint64_t)i);
+        atomic_fetch_add_explicit(&admitTransitionsDone, 1,
+                                  memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void test_pr5766_lockfree_mutator_admit(void) {
+    printf("[Test 13] PR #5766 Lock-Free Mutator Admission (%d threads x %d "
+           "@blocking transitions)...\n",
+           ADMIT_STRESS_THREADS, ADMIT_STRESS_ITERS);
+    atomic_store(&admitTransitionsDone, 0);
+
+    // 1. Deterministic edge-case checks for PR #5766 tag & signal-reentrancy:
+    JadeMutatorThreads_LockWrite();
+    // (a) Tagged stackTop in Unmanaged state must NOT count as at-safepoint,
+    //     and GetStackTop must strip bit 0.
+    volatile word_t dummyStackSlot = 0;
+    intptr_t alignedSp = (intptr_t)&dummyStackSlot;
+    assert((alignedSp & JADE_MUTATOR_ADMITTING_TAG) == 0);
+    atomic_store(&currentMutatorThread->stackTop,
+                 alignedSp | JADE_MUTATOR_ADMITTING_TAG);
+    atomic_store(&currentMutatorThread->state, GC_MutatorThreadState_Unmanaged);
+    assert(!JadeMutatorThread_IsAtSafepoint(currentMutatorThread));
+    assert(JadeMutatorThread_GetStackTop(currentMutatorThread, false) ==
+           (word_t **)alignedSp);
+
+    // (b) Interrupted window between CAS(tagged -> 0) and state = Managed
+    //     (`state == Unmanaged && stackTop == 0`) must finish without lock.
+    atomic_store(&currentMutatorThread->stackTop, 0);
+    assert(!JadeMutatorThread_IsAtSafepoint(currentMutatorThread));
+    JadeMutatorThread_Admit(currentMutatorThread);
+    assert(atomic_load(&currentMutatorThread->state) ==
+           GC_MutatorThreadState_Managed);
+    assert(atomic_load(&currentMutatorThread->stackTop) == 0);
+    JadeMutatorThreads_UnlockWrite();
+
+    pthread_t workers[ADMIT_STRESS_THREADS];
+    for (int i = 0; i < ADMIT_STRESS_THREADS; i++) {
+        int rc = scalanative_GC_pthread_create(
+            &workers[i], NULL, admitStressWorker, (void *)(intptr_t)i);
+        assert(rc == 0);
+    }
+
+    // Concurrently force repeated Young & Old STW+concurrent collections while
+    // workers execute 32,000 lock-free Unmanaged -> Managed admissions.
+    uint64_t target = (uint64_t)ADMIT_STRESS_THREADS * ADMIT_STRESS_ITERS;
+    uint32_t forcedCycles = 0;
+    while (atomic_load_explicit(&admitTransitionsDone, memory_order_relaxed) <
+           target) {
+        if ((forcedCycles & 3U) == 3U) {
+            JadeCollector_CollectOld(&jadeHeap, true);
+        } else {
+            JadeCollector_CollectYoung(&jadeHeap, true);
+        }
+        forcedCycles++;
+    }
+
+    for (int i = 0; i < ADMIT_STRESS_THREADS; i++) {
+        pthread_join(workers[i], NULL);
+    }
+    assert(atomic_load(&admitTransitionsDone) == target);
+    printf("  PASS (transitions=%llu, concurrentForcedGCs=%u, 0 Managed leaks "
+           "during STW)\n",
+           (unsigned long long)target, forcedCycles);
+}
+#endif
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -1468,6 +1560,11 @@ int main(void) {
     test_compact_object_headers();
     test_compact_strings_support();
     test_pr5082_signals_and_async_weakref_callback();
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    test_pr5766_lockfree_mutator_admit();
+#else
+    printf("[Test 13] Lock-Free Admit skipped (MT disabled)\n");
+#endif
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

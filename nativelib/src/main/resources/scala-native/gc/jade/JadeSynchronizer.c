@@ -643,10 +643,20 @@ void JadeSynchronizer_AcquireBlocking(bool callerIsMutator) {
 }
 
 void JadeSynchronizer_Release(bool callerIsMutator) {
+    MutatorThread *self = callerIsMutator ? currentMutatorThread : NULL;
+#ifdef GC_ASSERTIONS
+    // PR #5766 invariant: no mutator may have entered Managed state while
+    // JadeSynchronizer_stopThreads was true during this STW pause.
+    JadeMutatorThreads_ForEach(it) {
+        if (it != self) {
+            assert(atomic_load_explicit(&it->state, memory_order_acquire) ==
+                   GC_MutatorThreadState_Unmanaged);
+        }
+    }
+#endif
     resumeThreads();
-    if (callerIsMutator && currentMutatorThread != NULL) {
-        JadeMutatorThread_SwitchState(currentMutatorThread,
-                                      GC_MutatorThreadState_Managed);
+    if (self != NULL) {
+        JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
     JadeMutatorThreads_UnlockRead();
     mutex_unlock(&synchronizerLock);
