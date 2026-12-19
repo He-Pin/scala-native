@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "shared/ThreadUtil.h"
 
 // Chunked thread-safe work queue for concurrent marking, young mark-and-copy,
@@ -128,46 +129,80 @@ static inline void JadeWorkQueue_Clear(JadeWorkQueue *q) {
 }
 
 // Local thread-private work stack backed by a shared JadeWorkQueue.
+// Uses a 1-chunk empty cache and half-chunk (128-item) overflow splitting
+// (PR #5792) so workers avoid boundary lock thrashing while eagerly exposing
+// work to parallel sibling workers.
 typedef struct JadeLocalStack {
     JadeWorkQueue *shared;
     JadeWorkChunk *cur;
+    JadeWorkChunk *emptyCache;
 } JadeLocalStack;
 
 static inline void JadeLocalStack_Init(JadeLocalStack *ls,
                                        JadeWorkQueue *shared) {
     ls->shared = shared;
     ls->cur = NULL;
+    ls->emptyCache = NULL;
+}
+
+static inline JadeWorkChunk *JadeLocalStack_TakeEmptyChunk(JadeLocalStack *ls) {
+    if (ls->emptyCache != NULL) {
+        JadeWorkChunk *chunk = ls->emptyCache;
+        ls->emptyCache = NULL;
+        chunk->count = 0;
+        chunk->next = NULL;
+        return chunk;
+    }
+    return JadeWorkQueue_AllocChunk(ls->shared);
 }
 
 static inline void JadeLocalStack_Push(JadeLocalStack *ls, void *item) {
-    if (ls->cur == NULL) {
-        ls->cur = JadeWorkQueue_AllocChunk(ls->shared);
+    if (UNLIKELY(ls->cur == NULL)) {
+        ls->cur = JadeLocalStack_TakeEmptyChunk(ls);
     }
     ls->cur->items[ls->cur->count++] = item;
-    if (ls->cur->count == JADE_WORK_CHUNK_SIZE) {
-        JadeWorkQueue_PushChunk(ls->shared, ls->cur);
-        ls->cur = NULL;
+    if (UNLIKELY(ls->cur->count == JADE_WORK_CHUNK_SIZE)) {
+        JadeWorkChunk *half = JadeLocalStack_TakeEmptyChunk(ls);
+        const size_t split = JADE_WORK_CHUNK_SIZE / 2;
+        memcpy(half->items, ls->cur->items + split, split * sizeof(void *));
+        half->count = split;
+        ls->cur->count = split;
+        JadeWorkQueue_PushChunk(ls->shared, half);
     }
 }
 
 static inline void *JadeLocalStack_Pop(JadeLocalStack *ls) {
-    if (ls->cur == NULL || ls->cur->count == 0) {
-        if (ls->cur != NULL) {
+    if (LIKELY(ls->cur != NULL && ls->cur->count > 0)) {
+        return ls->cur->items[--ls->cur->count];
+    }
+    if (ls->cur != NULL) {
+        if (ls->emptyCache == NULL) {
+            ls->cur->next = NULL;
+            ls->emptyCache = ls->cur;
+        } else {
             JadeWorkQueue_RecycleChunk(ls->shared, ls->cur);
-            ls->cur = NULL;
         }
-        ls->cur = JadeWorkQueue_PopChunk(ls->shared);
-        if (ls->cur == NULL) {
-            return NULL;
-        }
+        ls->cur = NULL;
+    }
+    ls->cur = JadeWorkQueue_PopChunk(ls->shared);
+    if (ls->cur == NULL) {
+        return NULL;
     }
     return ls->cur->items[--ls->cur->count];
 }
 
 static inline void JadeLocalStack_Flush(JadeLocalStack *ls) {
     if (ls->cur != NULL) {
-        JadeWorkQueue_PushChunk(ls->shared, ls->cur);
+        if (ls->cur->count > 0) {
+            JadeWorkQueue_PushChunk(ls->shared, ls->cur);
+        } else {
+            JadeWorkQueue_RecycleChunk(ls->shared, ls->cur);
+        }
         ls->cur = NULL;
+    }
+    if (ls->emptyCache != NULL) {
+        JadeWorkQueue_RecycleChunk(ls->shared, ls->emptyCache);
+        ls->emptyCache = NULL;
     }
 }
 

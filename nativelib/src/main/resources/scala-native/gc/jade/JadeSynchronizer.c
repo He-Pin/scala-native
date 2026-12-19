@@ -57,12 +57,12 @@ bool JadeSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
 }
 #endif
 
-atomic_bool JadeSynchronizer_stopThreads = false;
-static mutex_t synchronizerLock;
+_Alignas(JADE_CACHE_LINE_SIZE) atomic_bool JadeSynchronizer_stopThreads = false;
+_Alignas(JADE_CACHE_LINE_SIZE) static mutex_t synchronizerLock;
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 
-atomic_int JadeSynchronizer_lifecycleWaiters = 0;
+_Alignas(JADE_CACHE_LINE_SIZE) atomic_int JadeSynchronizer_lifecycleWaiters = 0;
 
 static void diagnoseStuckThreads(MutatorThread *self, int activeCount) {
     GC_LOG_WARN("Jade GC: %d thread(s) not reaching safepoint:", activeCount);
@@ -359,7 +359,7 @@ static void setupTrapHandler(void) {
 static void waitForResumption(MutatorThread *selfThread) {
 #ifdef _WIN32
     if (WAIT_OBJECT_0 != WaitForSingleObject(selfThread->wakeupEvent, INFINITE))
-        exit(GetLastError());
+        _Exit((int)GetLastError());
 #else
     int oldCancelState;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldCancelState);
@@ -471,10 +471,7 @@ static void afterForkChild(void) {
     atomic_store_explicit(&JadeSynchronizer_lifecycleWaiters, 0,
                           memory_order_relaxed);
     JadeMutatorThreads_AfterForkChild();
-    mutex_init(&jadeHeap.regionLock);
-    mutex_init(&jadeHeap.gcCycleLock);
-    mutex_init(&jadeHeap.taskDispatchLock);
-    mutex_init(&jadeHeap.customRoots.lock);
+    JadeHeap_AfterForkChild(&jadeHeap);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);

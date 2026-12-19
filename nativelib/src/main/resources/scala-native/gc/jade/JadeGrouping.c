@@ -116,11 +116,12 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
     // that are not pinned.
     for (uint32_t i = 0; i < regionCount; i++) {
         JadeRegion *r = &input->regions[i];
-        r->groupId = -1;
         if (atomic_load_explicit(&r->state, memory_order_acquire) !=
             JADE_REGION_OLD) {
+            atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
             continue;
         }
+        atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
         if (JadeRegion_IsPinned(r)) {
             continue;
         }
@@ -179,14 +180,16 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
                     if (group->count == 0 && entry.liveBytes <= regionSize &&
                         input->freeRegionCount > 0) {
                         JadeGroup_Add(group, entry.id, entry.liveBytes);
-                        input->regions[entry.id].groupId = 0;
+                        atomic_store_explicit(&input->regions[entry.id].groupId,
+                                              0, memory_order_release);
                         cursor++;
                     }
                     break;
                 }
                 remainingFree = nextFree;
                 JadeGroup_Add(group, entry.id, entry.liveBytes);
-                input->regions[entry.id].groupId = 0;
+                atomic_store_explicit(&input->regions[entry.id].groupId, 0,
+                                      memory_order_release);
                 cursor++;
             }
             groupSize = group->count;
@@ -199,7 +202,9 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
             while (group->count < groupSize && cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor++];
                 JadeGroup_Add(group, entry.id, entry.liveBytes);
-                input->regions[entry.id].groupId = (int8_t)plan->groupCount;
+                atomic_store_explicit(&input->regions[entry.id].groupId,
+                                      (int8_t)plan->groupCount,
+                                      memory_order_release);
             }
         }
 

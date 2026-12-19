@@ -13,11 +13,15 @@ typedef enum JadeRegionState {
     JADE_REGION_YOUNG_SURVIVOR = 2,
     JADE_REGION_OLD = 3,
     JADE_REGION_HUMONGOUS_START = 4,
-    JADE_REGION_HUMONGOUS_CONT = 5
+    JADE_REGION_HUMONGOUS_CONT = 5,
+    // Pre-reserved emergency region for recoverable OutOfMemoryError throwing.
+    JADE_REGION_RESERVED = 6
 } JadeRegionState;
 
+// 64-byte aligned region descriptor: enables shift-based indexing and prevents
+// cross-region false sharing on hot atomic `top` and `liveBytes` fields.
 typedef struct JadeRegion {
-    uint32_t id;
+    _Alignas(64) uint32_t id;
     _Atomic(int) state;
 
     // Allocation bump pointer within [base, end].
@@ -43,7 +47,7 @@ typedef struct JadeRegion {
     // Generational age (for young survivor regions) and group assignment (-1 or
     // 0..15).
     uint8_t age;
-    int8_t groupId;
+    _Atomic(int8_t) groupId;
 
     // Number of regions spanned (1 for normal regions, >= 1 for humongous
     // start).

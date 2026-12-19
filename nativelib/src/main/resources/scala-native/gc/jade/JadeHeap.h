@@ -63,56 +63,85 @@ typedef enum JadeWorkerTask {
 #define JADE_CSET_YOUNG ((uint8_t)1)
 #define JADE_CSET_OLD ((uint8_t)2)
 
+struct JadeHeap;
+
+typedef struct JadeWorkerSlot {
+    struct JadeHeap *heap;
+    int id;
+} JadeWorkerSlot;
+
 typedef struct JadeHeap {
-    // Contiguous virtual address space for all regions.
+    // -------------------------------------------------------------------------
+    // Startup-immutable geometry & fast-path barrier/lookup tables
+    // -------------------------------------------------------------------------
     uintptr_t heapBase;
     size_t heapMaxBytes;
-    _Atomic(size_t) heapCommittedBytes;
-
     uint32_t regionShift;
     size_t regionSize;
     uint32_t maxRegions;
-    _Atomic(uint32_t) committedRegions;
+    size_t granuleCount;
+    size_t cardCount;
 
-    // Metadata tables (contiguous virtual mappings).
     JadeRegion *regions;
     // Fast-path CSet byte table indexed by region ID (exported to LLVM LVB).
     uint8_t *csetTable;
     // Fast-path 512B dirty card table (exported to LLVM post-write barrier).
     // Doubles as old-to-young RSet and incremental cross-group write tracker.
     uint8_t *cardTable;
-    // Snapshot of dirty cards taken at cycle start for concurrent scanning.
+    // Object-start bitmap: 1 bit per 8-byte granule (1.56% of heap).
+    // Set on every published object; enables exact interior pointer resolution,
+    // exact card object iteration, and zero-garbage CAS-loss rollback.
+    JadeBitmap allocBitmap;
+    // Permanent object pin bitmap: 1 bit per 8-byte granule.
+    JadeBitmap pinBitmap;
+
+    // Configuration parameters (from GarbageCollectorConfig & env vars).
+    size_t minHeapSize;
+    size_t maxHeapSize;
+    double liveThreshold;
+    double youngRatio;
+    double oldTriggerRatio;
+    double youngTriggerRatio;
+    uint32_t maxGroups;
+
+    // Lazily mapped GC-only auxiliary tables (deferred out of
+    // scalanative_GC_init so short-lived / young-only workloads avoid
+    // unnecessary mmaps and faults).
+    mutex_t metadataLock;
+    atomic_bool youngMetadataReady;
+    atomic_bool oldMetadataReady;
+    // Snapshot of dirty cards taken at Young GC start for concurrent scanning.
     uint8_t *cardSnapshot;
     // Accumulated incremental dirty cards during multi-round old evacuation
     // (captures mutator writes occurring between old mark end and group k
     // evac).
     uint8_t *oldDeltaCards;
-    size_t cardCount;
-
-    // Object-start bitmap: 1 bit per 8-byte granule (1.56% of heap).
-    // Set on every published object; enables exact interior pointer resolution,
-    // exact card object iteration, and zero-garbage CAS-loss rollback.
-    JadeBitmap allocBitmap;
-    // Live bitmap for Old concurrent marking: 1 bit per 8-byte granule (1.56%).
+    // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     JadeBitmap liveBitmap;
-    // Permanent object pin bitmap: 1 bit per 8-byte granule.
-    JadeBitmap pinBitmap;
     // Group-wise remembered sets: JADE_MAX_GROUPS x (1 bit per 512B card =
-    // 0.39%).
+    // 0.39%), lazily mapped per active group in Old GC Phase 3.
     JadeBitmap groupRSets[JADE_MAX_GROUPS];
     // Global Cross-Region Discover Table: 4 bytes per 512B card = 0.78%.
     JadeCRDT crdt;
 
-    // Region pool lock & free list.
+    // -------------------------------------------------------------------------
+    // Cache-line isolated region pool, free list & emergency OOM reserve
+    // -------------------------------------------------------------------------
+    _Alignas(JADE_CACHE_LINE_SIZE) _Atomic(size_t) heapCommittedBytes;
+    _Atomic(uint32_t) committedRegions;
     mutex_t regionLock;
     uint32_t freeListHead;
     atomic_uint_fast32_t freeRegionCount;
     atomic_uint_fast32_t youngRegionCount;
     atomic_uint_fast32_t oldRegionCount;
     atomic_uint_fast32_t humongousRegionCount;
+    atomic_uint_fast32_t emergencyRegionId;
+    atomic_bool emergencyClaimed;
 
-    // Active GC phase & concurrency controls.
-    mutex_t gcCycleLock;
+    // -------------------------------------------------------------------------
+    // Cache-line isolated active GC phase & concurrency controls
+    // -------------------------------------------------------------------------
+    _Alignas(JADE_CACHE_LINE_SIZE) mutex_t gcCycleLock;
     atomic_int phase;
     atomic_bool youngGcActive;
     atomic_bool oldGcActive;
@@ -125,12 +154,25 @@ typedef struct JadeHeap {
     atomic_uint_fast64_t fullGcCount;
     atomic_uint_fast64_t stalledMutators;
 
-    // Parallel work queues.
-    JadeWorkQueue youngWorkQueue;
-    JadeWorkQueue oldMarkQueue;
-    JadeWorkQueue satbQueue;
-    JadeWorkQueue youngWeakRefQueue;
-    JadeWorkQueue oldWeakRefQueue;
+    // -------------------------------------------------------------------------
+    // Cache-line isolated parallel work queues (PR #5792: prevent cross-queue
+    // false sharing when Young GC, Old Marking, and mutator SATB flushes
+    // co-run)
+    // -------------------------------------------------------------------------
+    _Alignas(JADE_CACHE_LINE_SIZE) JadeWorkQueue youngWorkQueue;
+    _Alignas(JADE_CACHE_LINE_SIZE) JadeWorkQueue oldMarkQueue;
+    _Alignas(JADE_CACHE_LINE_SIZE) JadeWorkQueue satbQueue;
+    _Alignas(JADE_CACHE_LINE_SIZE) JadeWorkQueue youngWeakRefQueue;
+    _Alignas(JADE_CACHE_LINE_SIZE) JadeWorkQueue oldWeakRefQueue;
+
+    // -------------------------------------------------------------------------
+    // Cache-line isolated evacuation byte counters & Algorithm 2 metrics
+    // -------------------------------------------------------------------------
+    _Alignas(JADE_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
+    atomic_uint_fast64_t youngEvacCopiedBytes;
+    double promotionRateBytesPerSec;
+    double estimatedOldGcTimeSec;
+    uint64_t lastYoungGcTimeNs;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.
@@ -142,26 +184,17 @@ typedef struct JadeHeap {
     // Grouping plan for current Old GC cycle.
     JadeGroupPlan groupPlan;
 
-    // Historical metrics for Algorithm 2 (free space estimation).
-    double promotionRateBytesPerSec;
-    double estimatedOldGcTimeSec;
-    uint64_t lastYoungGcTimeNs;
-    atomic_uint_fast64_t youngPromotedBytes;
-    atomic_uint_fast64_t youngEvacCopiedBytes;
-
-    // Configuration parameters (from GarbageCollectorConfig & env vars).
-    size_t minHeapSize;
-    size_t maxHeapSize;
-    double liveThreshold;
-    double youngRatio;
-    double oldTriggerRatio;
-    double youngTriggerRatio;
-    uint32_t maxGroups;
+    // -------------------------------------------------------------------------
+    // Lazy worker pool (normal concurrency + on-demand chasing mode core burst)
+    // -------------------------------------------------------------------------
+    _Alignas(JADE_CACHE_LINE_SIZE) int envGcThreads;
     int normalGcThreads;
     int chasingGcThreads;
-
-    // Worker pool (supports normal concurrency + chasing mode core burst).
-    int totalWorkerCount;
+    atomic_bool threadCountsResolved;
+    mutex_t workerSpawnLock;
+    atomic_bool workerSpawnFailed;
+    int spawnedWorkerCount;
+    atomic_int totalWorkerCount;
     atomic_bool workersShutdown;
     mutex_t taskDispatchLock;
     pthread_mutex_t workerLock;
@@ -171,11 +204,18 @@ typedef struct JadeHeap {
     uint64_t taskEpoch;
     int targetWorkersForTask;
     int runningWorkersForTask;
-    atomic_uint_fast32_t taskCursor;
-    uint32_t taskLimit;
+    JadeWorkerSlot workerSlots[JADE_MAX_GC_THREADS];
     thread_t workerThreads[JADE_MAX_GC_THREADS];
 
-    // Background coordinator thread for asynchronous concurrent GC cycles.
+    // Cache-line isolated parallel work cursor (contended across active
+    // workers).
+    _Alignas(JADE_CACHE_LINE_SIZE) atomic_uint_fast32_t taskCursor;
+    uint32_t taskLimit;
+
+    // -------------------------------------------------------------------------
+    // Lazy background coordinator thread for asynchronous concurrent GC cycles
+    // -------------------------------------------------------------------------
+    _Alignas(JADE_CACHE_LINE_SIZE) atomic_uint_fast8_t bgInitState;
     bool bgThreadStarted;
     atomic_bool bgShutdown;
     atomic_bool bgRequestYoung;
@@ -198,7 +238,6 @@ typedef struct JadeHeap {
     atomic_bool weakRefsCollectedPending;
     atomic_bool clearSoftReferences;
 
-    // Cycle counters for statistics & JMX.
     bool initialized;
 } JadeHeap;
 
@@ -267,6 +306,12 @@ static inline size_t JadeHeap_CommittedGranules(const JadeHeap *heap) {
 // Heap lifecycle & region management (implemented in JadeHeap.c).
 void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize);
 void JadeHeap_Shutdown(JadeHeap *heap);
+void JadeHeap_AfterForkChild(JadeHeap *heap);
+void JadeHeap_EnsureYoungMetadata(JadeHeap *heap);
+void JadeHeap_EnsureOldMetadata(JadeHeap *heap);
+bool JadeHeap_EnsureGroupRSet(JadeHeap *heap, uint32_t groupIdx);
+void JadeHeap_RefillEmergencyReserve(JadeHeap *heap);
+__attribute__((noreturn)) void JadeHeap_ThrowOutOfMemory(JadeHeap *heap);
 JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
                                  uint8_t age, bool allowReserve);
 JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span);
@@ -295,7 +340,9 @@ void JadeHeap_RemoveCustomRoots(JadeHeap *heap, void *low, void *high);
 bool JadeHeap_RegisterWeakSlots(JadeHeap *heap, void **slots, size_t count);
 void JadeHeap_UnregisterWeakSlots(JadeHeap *heap, void **slots);
 
-// Parallel worker dispatch (supports chasing mode dynamic burst).
+// Parallel worker dispatch (supports lazy init & chasing mode dynamic burst).
+bool JadeHeap_EnsureBgCoordinator(JadeHeap *heap);
+void JadeHeap_EnsureWorkersForTask(JadeHeap *heap, bool useChasingThreads);
 void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
                               uint32_t workUnits, bool useChasingThreads);
 void JadeHeap_EnterChasingMode(JadeHeap *heap);

@@ -1,5 +1,9 @@
 #if defined(SCALANATIVE_GC_JADE)
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
 #include "JadeHeap.h"
 #include "JadeBarrier.h"
 #include "JadeCollector.h"
@@ -23,8 +27,23 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+extern void *scalanative_createOutOfMemoryError(void);
+__attribute__((noreturn)) extern void scalanative_throw(void *obj);
+__attribute__((noreturn)) extern void
+scalanative_throwOutOfMemoryErrorFallback(void);
 
 JadeHeap jadeHeap;
+
+#ifdef __linux__
+static cpu_set_t jadeStartupAffinity;
+static bool jadeHasStartupAffinity = false;
+#endif
+
+enum { JADE_BG_UNINIT = 0, JADE_BG_RUNNING = 1, JADE_BG_FAILED = 2 };
 
 static int getProcessorCount(void) {
 #ifdef _WIN32
@@ -76,11 +95,21 @@ static uint32_t chooseRegionShift(size_t maxHeapBytes) {
 }
 
 static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
+    size_t pageSize = getPageSize();
+    if (alignment <= pageSize) {
+        size_t rounded = Jade_AlignUp(size > 0 ? size : 1, pageSize);
+        void *mem = (void *)memoryMap(rounded);
+        if (mem == NULL) {
+            GC_LOG_ERROR("Jade GC: failed to map %zu bytes for %s", size, what);
+            _Exit(1);
+        }
+        return mem;
+    }
     size_t allocSize = size + alignment;
     void *raw = (void *)memoryMap(allocSize);
     if (raw == NULL) {
         GC_LOG_ERROR("Jade GC: failed to map %zu bytes for %s", size, what);
-        exit(1);
+        _Exit(1);
     }
     uintptr_t rawAddr = (uintptr_t)raw;
     uintptr_t aligned = (rawAddr + alignment - 1) & ~(alignment - 1);
@@ -95,15 +124,85 @@ static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
     return (void *)aligned;
 }
 
-// =============================================================================
-// Worker Thread Pool & Background Coordinator Thread
-// =============================================================================
-typedef struct WorkerArg {
-    JadeHeap *heap;
-    int id;
-} WorkerArg;
+static void *mapMetadataOrExit(size_t size, const char *what) {
+    size_t pageSize = getPageSize();
+    size_t rounded = Jade_AlignUp(size > 0 ? size : 1, pageSize);
+    void *mem = mapAlignedOrExit(rounded, pageSize, what);
+#ifdef _WIN32
+    if (!memoryCommit(mem, rounded)) {
+        GC_LOG_ERROR("Jade GC: failed to commit %zu bytes for %s", rounded,
+                     what);
+        _Exit(1);
+    }
+#endif
+    return mem;
+}
 
-static void blockShutdownSignalsOnGCThread(void) {
+// =============================================================================
+// Lazy Auxiliary Metadata Initialization (PR #5792)
+// =============================================================================
+void JadeHeap_EnsureYoungMetadata(JadeHeap *heap) {
+    if (LIKELY(atomic_load_explicit(&heap->youngMetadataReady,
+                                    memory_order_acquire))) {
+        return;
+    }
+    mutex_lock(&heap->metadataLock);
+    if (!atomic_load_explicit(&heap->youngMetadataReady,
+                              memory_order_relaxed)) {
+        heap->cardSnapshot =
+            (uint8_t *)mapMetadataOrExit(heap->cardCount, "card snapshot");
+        atomic_store_explicit(&heap->youngMetadataReady, true,
+                              memory_order_release);
+    }
+    mutex_unlock(&heap->metadataLock);
+}
+
+void JadeHeap_EnsureOldMetadata(JadeHeap *heap) {
+    if (LIKELY(atomic_load_explicit(&heap->oldMetadataReady,
+                                    memory_order_acquire))) {
+        return;
+    }
+    mutex_lock(&heap->metadataLock);
+    if (!atomic_load_explicit(&heap->oldMetadataReady, memory_order_relaxed)) {
+        size_t objBitmapBytes = JadeBitmap_RequiredBytes(heap->granuleCount);
+        void *liveBmMem = mapMetadataOrExit(objBitmapBytes, "live bitmap");
+        JadeBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
+
+        heap->oldDeltaCards =
+            (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
+
+        size_t crdtBytes = JadeCRDT_RequiredBytes(heap->cardCount);
+        void *crdtMem = mapMetadataOrExit(crdtBytes, "CRDT");
+        JadeCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
+
+        atomic_store_explicit(&heap->oldMetadataReady, true,
+                              memory_order_release);
+    }
+    mutex_unlock(&heap->metadataLock);
+}
+
+bool JadeHeap_EnsureGroupRSet(JadeHeap *heap, uint32_t groupIdx) {
+    assert(groupIdx < JADE_MAX_GROUPS);
+    if (LIKELY(heap->groupRSets[groupIdx].words != NULL)) {
+        return false;
+    }
+    mutex_lock(&heap->metadataLock);
+    bool newlyMapped = false;
+    if (heap->groupRSets[groupIdx].words == NULL) {
+        size_t rsetBytes = JadeBitmap_RequiredBytes(heap->cardCount);
+        void *rsetMem = mapMetadataOrExit(rsetBytes, "group rset");
+        JadeBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
+        newlyMapped = true;
+    }
+    mutex_unlock(&heap->metadataLock);
+    return newlyMapped;
+}
+
+// =============================================================================
+// Lazy Worker Thread Pool & Background Coordinator Thread (PR #5792)
+// =============================================================================
+static void setupInternalGCThread(void) {
+    JadeMutator_MarkInternalGCThread();
 #ifndef _WIN32
     // Background GC workers are internal C pthreads (not managed mutators).
     // Block all JVM shutdown signals (SIGINT, SIGTERM, SIGHUP, see PR #5809)
@@ -117,22 +216,67 @@ static void blockShutdownSignalsOnGCThread(void) {
 #endif
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 #endif
+#ifdef __linux__
+    // Restore process startup CPU affinity mask so lazily-spawned GC threads
+    // never inherit a single-core pin from whichever mutator triggered GC #1.
+    if (jadeHasStartupAffinity) {
+        sched_setaffinity(0, sizeof(cpu_set_t), &jadeStartupAffinity);
+    }
+#endif
+}
+
+static void resolveThreadCountsLocked(JadeHeap *heap) {
+    if (atomic_load_explicit(&heap->threadCountsResolved,
+                             memory_order_relaxed)) {
+        return;
+    }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    int nprocs = getProcessorCount();
+    int defaultThreads = nprocs > 2 ? (nprocs / 2) : 1;
+    if (defaultThreads > 4)
+        defaultThreads = 4;
+#ifdef SCALANATIVE_GC_CONFIG_THREADS
+    defaultThreads = SCALANATIVE_GC_CONFIG_THREADS;
+#endif
+    int chosen = heap->envGcThreads > 0 ? heap->envGcThreads : defaultThreads;
+    if (chosen < 1)
+        chosen = 1;
+    if (chosen > nprocs)
+        chosen = nprocs;
+    heap->normalGcThreads = chosen;
+    // Paper Section 4.3: Chasing mode uses all available CPU cores.
+    heap->chasingGcThreads = nprocs >= chosen ? nprocs : chosen;
+#else
+    heap->normalGcThreads = 1;
+    heap->chasingGcThreads = 1;
+#endif
+    atomic_store_explicit(&heap->threadCountsResolved, true,
+                          memory_order_release);
+}
+
+static void ensureThreadCountsResolved(JadeHeap *heap) {
+    if (LIKELY(atomic_load_explicit(&heap->threadCountsResolved,
+                                    memory_order_acquire))) {
+        return;
+    }
+    mutex_lock(&heap->workerSpawnLock);
+    resolveThreadCountsLocked(heap);
+    mutex_unlock(&heap->workerSpawnLock);
 }
 
 static ThreadRoutineReturnType WINAPI jadeWorkerLoop(void *rawArg) {
-    WorkerArg *arg = (WorkerArg *)rawArg;
-    JadeHeap *heap = arg->heap;
-    int id = arg->id;
-    free(arg);
-    JadeMutator_MarkInternalGCThread();
-    blockShutdownSignalsOnGCThread();
+    JadeWorkerSlot *slot = (JadeWorkerSlot *)rawArg;
+    JadeHeap *heap = slot->heap;
+    int id = slot->id;
+    setupInternalGCThread();
 
     uint64_t seenEpoch = 0;
     for (;;) {
         pthread_mutex_lock(&heap->workerLock);
         while (!atomic_load_explicit(&heap->workersShutdown,
                                      memory_order_acquire) &&
-               (heap->taskEpoch == seenEpoch ||
+               (heap->activeTask == JADE_TASK_NONE ||
+                heap->taskEpoch == seenEpoch ||
                 id >= heap->targetWorkersForTask)) {
             pthread_cond_wait(&heap->workerWakeCond, &heap->workerLock);
         }
@@ -158,10 +302,79 @@ static ThreadRoutineReturnType WINAPI jadeWorkerLoop(void *rawArg) {
     return (ThreadRoutineReturnType)0;
 }
 
+static void ensureBgWorkers(JadeHeap *heap, int targetBgHelpers) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    ensureThreadCountsResolved(heap);
+    int maxHelpers = heap->chasingGcThreads - 1;
+    if (maxHelpers < 0)
+        maxHelpers = 0;
+    if (maxHelpers > JADE_MAX_GC_THREADS)
+        maxHelpers = JADE_MAX_GC_THREADS;
+    if (targetBgHelpers > maxHelpers)
+        targetBgHelpers = maxHelpers;
+    if (targetBgHelpers <= 0)
+        return;
+
+    if (LIKELY(atomic_load_explicit(&heap->totalWorkerCount,
+                                    memory_order_acquire) >= targetBgHelpers)) {
+        return;
+    }
+    if (UNLIKELY(atomic_load_explicit(&heap->workerSpawnFailed,
+                                      memory_order_relaxed))) {
+        return;
+    }
+
+    mutex_lock(&heap->workerSpawnLock);
+    if (!atomic_load_explicit(&heap->workersShutdown, memory_order_acquire) &&
+        !atomic_load_explicit(&heap->workerSpawnFailed, memory_order_relaxed)) {
+        for (int i = heap->spawnedWorkerCount; i < targetBgHelpers; i++) {
+            heap->workerSlots[i].heap = heap;
+            heap->workerSlots[i].id = i;
+            if (!thread_create(&heap->workerThreads[i], jadeWorkerLoop,
+                               &heap->workerSlots[i])) {
+                GC_LOG_WARN("Jade GC: continuing with %d of %d background "
+                            "workers after thread_create failure",
+                            i, targetBgHelpers);
+                atomic_store_explicit(&heap->workerSpawnFailed, true,
+                                      memory_order_relaxed);
+                break;
+            }
+            heap->spawnedWorkerCount = i + 1;
+            atomic_store_explicit(&heap->totalWorkerCount, i + 1,
+                                  memory_order_release);
+        }
+    }
+    mutex_unlock(&heap->workerSpawnLock);
+#else
+    (void)heap;
+    (void)targetBgHelpers;
+#endif
+}
+
+void JadeHeap_EnsureWorkersForTask(JadeHeap *heap, bool useChasingThreads) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    ensureThreadCountsResolved(heap);
+    int desired =
+        (useChasingThreads ||
+         atomic_load_explicit(&heap->chasingMode, memory_order_acquire))
+            ? heap->chasingGcThreads
+            : heap->normalGcThreads;
+    if (desired > 1) {
+        ensureBgWorkers(heap, desired - 1);
+    }
+#else
+    (void)heap;
+    (void)useChasingThreads;
+#endif
+}
+
 static ThreadRoutineReturnType WINAPI jadeBackgroundCoordinator(void *rawArg) {
     JadeHeap *heap = (JadeHeap *)rawArg;
-    JadeMutator_MarkInternalGCThread();
-    blockShutdownSignalsOnGCThread();
+    setupInternalGCThread();
+    // Pre-map cardSnapshot and fan out normal worker threads off the mutator
+    // path before the first collection is even requested.
+    JadeHeap_EnsureYoungMetadata(heap);
+    JadeHeap_EnsureWorkersForTask(heap, false);
 
     for (;;) {
         pthread_mutex_lock(&heap->bgLock);
@@ -196,8 +409,40 @@ static ThreadRoutineReturnType WINAPI jadeBackgroundCoordinator(void *rawArg) {
     return (ThreadRoutineReturnType)0;
 }
 
+bool JadeHeap_EnsureBgCoordinator(JadeHeap *heap) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    uint_fast8_t st =
+        atomic_load_explicit(&heap->bgInitState, memory_order_acquire);
+    if (LIKELY(st == JADE_BG_RUNNING))
+        return true;
+    if (UNLIKELY(st == JADE_BG_FAILED))
+        return false;
+
+    pthread_mutex_lock(&heap->bgLock);
+    st = atomic_load_explicit(&heap->bgInitState, memory_order_relaxed);
+    if (st == JADE_BG_UNINIT &&
+        !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
+        ensureThreadCountsResolved(heap);
+        if (thread_create(&heap->bgThread, jadeBackgroundCoordinator, heap)) {
+            heap->bgThreadStarted = true;
+            st = JADE_BG_RUNNING;
+        } else {
+            GC_LOG_WARN("Jade GC: background coordinator thread_create failed; "
+                        "continuing with synchronous collection");
+            st = JADE_BG_FAILED;
+        }
+        atomic_store_explicit(&heap->bgInitState, st, memory_order_release);
+    }
+    pthread_mutex_unlock(&heap->bgLock);
+    return st == JADE_BG_RUNNING;
+#else
+    (void)heap;
+    return false;
+#endif
+}
+
 void JadeHeap_RequestAsyncGC(JadeHeap *heap, bool needYoung, bool needOld) {
-    if (!heap->bgThreadStarted)
+    if (!JadeHeap_EnsureBgCoordinator(heap))
         return;
     bool notify = false;
     if (needYoung &&
@@ -221,15 +466,19 @@ void JadeHeap_RequestAsyncGC(JadeHeap *heap, bool needYoung, bool needOld) {
 void JadeHeap_EnterChasingMode(JadeHeap *heap) {
     bool prev = atomic_exchange_explicit(&heap->chasingMode, true,
                                          memory_order_acq_rel);
+    // On-demand burst: ensure all chasing worker threads exist outside STW.
+    JadeHeap_EnsureWorkersForTask(heap, true);
     if (!prev) {
-        GC_LOG_DEBUG("Jade GC: entering chasing mode (%d -> %d workers)",
+        GC_LOG_DEBUG("Jade GC: entering chasing mode (%d -> %d threads)",
                      heap->normalGcThreads, heap->chasingGcThreads);
     }
+    int availHelpers =
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
     // Wake idle workers immediately if a parallel task is currently running.
     pthread_mutex_lock(&heap->workerLock);
     if (heap->activeTask != JADE_TASK_NONE &&
-        heap->targetWorkersForTask < heap->chasingGcThreads) {
-        heap->targetWorkersForTask = heap->chasingGcThreads;
+        heap->targetWorkersForTask < availHelpers) {
+        heap->targetWorkersForTask = availHelpers;
         pthread_cond_broadcast(&heap->workerWakeCond);
     }
     pthread_mutex_unlock(&heap->workerLock);
@@ -239,27 +488,65 @@ void JadeHeap_LeaveChasingMode(JadeHeap *heap) {
     atomic_store_explicit(&heap->chasingMode, false, memory_order_release);
 }
 
+static int maxUsefulThreadsForTask(JadeHeap *heap, JadeWorkerTask task,
+                                   uint32_t workUnits) {
+    switch (task) {
+    case JADE_TASK_OLD_EVAC_GROUP:
+        return workUnits > 0 ? (int)workUnits : 1;
+    case JADE_TASK_OLD_BUILD_RSET:
+        return workUnits > 0 ? (int)((workUnits + 127U) / 128U) : 1;
+    case JADE_TASK_OLD_UPDATE_REFS:
+        return workUnits > 0 ? (int)((workUnits + 63U) / 64U) : 1;
+    case JADE_TASK_YOUNG_EVAC:
+        if (workUnits == 0U && heap->youngWorkQueue.chunkCount == 0U)
+            return 1;
+        return JADE_MAX_GC_THREADS;
+    case JADE_TASK_OLD_MARK:
+    case JADE_TASK_FULL_MARK:
+        if (heap->oldMarkQueue.chunkCount == 0U &&
+            heap->satbQueue.chunkCount == 0U)
+            return 1;
+        return JADE_MAX_GC_THREADS;
+    default:
+        return JADE_MAX_GC_THREADS;
+    }
+}
+
 void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
                               uint32_t workUnits, bool useChasingThreads) {
     mutex_lock(&heap->taskDispatchLock);
     atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
     heap->taskLimit = workUnits;
 
+    ensureThreadCountsResolved(heap);
     int desired =
         (useChasingThreads ||
          atomic_load_explicit(&heap->chasingMode, memory_order_acquire))
             ? heap->chasingGcThreads
             : heap->normalGcThreads;
-    if (desired > heap->totalWorkerCount)
-        desired = heap->totalWorkerCount;
+    int maxUseful = maxUsefulThreadsForTask(heap, task, workUnits);
+    if (desired > maxUseful)
+        desired = maxUseful;
 
-    if (desired <= 1 || heap->totalWorkerCount == 0) {
+    if (desired <= 1) {
         JadeCollector_ExecuteWorkerTask(heap, 0, task);
         mutex_unlock(&heap->taskDispatchLock);
         return;
     }
 
+    ensureBgWorkers(heap, desired - 1);
+    int availHelpers =
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
     int bgWorkers = desired - 1;
+    if (bgWorkers > availHelpers)
+        bgWorkers = availHelpers;
+
+    if (bgWorkers <= 0) {
+        JadeCollector_ExecuteWorkerTask(heap, 0, task);
+        mutex_unlock(&heap->taskDispatchLock);
+        return;
+    }
+
     pthread_mutex_lock(&heap->workerLock);
     heap->activeTask = (int)task;
     heap->targetWorkersForTask = bgWorkers;
@@ -268,16 +555,14 @@ void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
     pthread_cond_broadcast(&heap->workerWakeCond);
     pthread_mutex_unlock(&heap->workerLock);
 
-    // Calling thread participates as worker id = totalWorkerCount.
-    JadeCollector_ExecuteWorkerTask(heap, heap->totalWorkerCount, task);
+    // Calling thread participates alongside background helpers.
+    JadeCollector_ExecuteWorkerTask(heap, availHelpers, task);
 
     // Wait for all dispatched workers to complete this phase.
     pthread_mutex_lock(&heap->workerLock);
     while (heap->runningWorkersForTask > 0) {
         pthread_cond_wait(&heap->workerDoneCond, &heap->workerLock);
     }
-    // Note: some workers might not have woken yet if the task finished quickly;
-    // bumping activeTask = NONE prevents late wakeups from running stale work.
     heap->activeTask = JADE_TASK_NONE;
     heap->targetWorkersForTask = 0;
     pthread_mutex_unlock(&heap->workerLock);
@@ -296,6 +581,22 @@ static double parseDoubleEnv(const char *name, double defVal) {
     if (end == env || v <= 0.0 || v >= 1.0)
         return defVal;
     return v;
+}
+
+static void initRegionDescriptor(JadeHeap *heap, uint32_t i) {
+    JadeRegion *r = &heap->regions[i];
+    r->id = i;
+    atomic_init(&r->state, JADE_REGION_FREE);
+    uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+    atomic_init(&r->top, base);
+    atomic_init(&r->tams, base);
+    atomic_init(&r->liveBytes, 0);
+    atomic_init(&r->permanentPinCount, 0);
+    atomic_init(&r->cyclePinned, 0);
+    r->age = 0;
+    atomic_init(&r->groupId, -1);
+    r->humongousSpan = 1;
+    r->nextFree = UINT32_MAX;
 }
 
 void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
@@ -339,12 +640,13 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->regionShift = regionShift;
     heap->regionSize = regionSize;
     heap->maxRegions = maxRegions;
+    heap->granuleCount = granuleCount;
+    heap->cardCount = cardCount;
     atomic_init(&heap->committedRegions, initRegions);
     heap->heapMaxBytes = maxHeapSize;
     atomic_init(&heap->heapCommittedBytes, minHeapSize);
     heap->minHeapSize = minHeapSize;
     heap->maxHeapSize = maxHeapSize;
-    heap->cardCount = cardCount;
 
     // Configurable Jade ratios (Paper Section 3.2 & 4.2 defaults).
     heap->liveThreshold =
@@ -361,31 +663,28 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         heap->maxGroups = JADE_MAX_GROUPS;
     }
 
+    // PR #5792: Capture GC_NPROCS env override (and Linux startup CPU affinity)
+    // without calling sysconf(_SC_NPROCESSORS_ONLN) or spawning GC pthreads
+    // during process startup.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    int nprocs = getProcessorCount();
-    int defaultThreads = nprocs > 2 ? (nprocs / 2) : 1;
-    if (defaultThreads > 4)
-        defaultThreads = 4;
-#ifdef SCALANATIVE_GC_CONFIG_THREADS
-    defaultThreads = SCALANATIVE_GC_CONFIG_THREADS;
+#ifdef __linux__
+    jadeHasStartupAffinity =
+        (sched_getaffinity(0, sizeof(cpu_set_t), &jadeStartupAffinity) == 0);
 #endif
-    int envThreads =
-        (int)Parse_Env_Or_Default_Long("GC_NPROCS", defaultThreads);
-    if (envThreads < 1)
-        envThreads = 1;
-    if (envThreads > nprocs)
-        envThreads = nprocs;
-    heap->normalGcThreads = envThreads;
-    // Paper Section 4.3: Chasing mode uses all available CPU cores.
-    heap->chasingGcThreads = nprocs;
-    if (heap->chasingGcThreads < heap->normalGcThreads) {
-        heap->chasingGcThreads = heap->normalGcThreads;
-    }
+    long envNprocs = Parse_Env_Or_Default_Long("GC_NPROCS", 0);
+    heap->envGcThreads = envNprocs > 0 ? (int)envNprocs : 0;
+    heap->normalGcThreads = 1;
+    heap->chasingGcThreads = 1;
+    atomic_init(&heap->threadCountsResolved, false);
+    atomic_init(&heap->bgInitState, JADE_BG_UNINIT);
 #else
     // Single-threaded build (`SN_ThreadLocal` is non-TLS global storage): run
     // all GC work inline on the single thread with zero background pthreads.
+    heap->envGcThreads = 1;
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
+    atomic_init(&heap->threadCountsResolved, true);
+    atomic_init(&heap->bgInitState, JADE_BG_FAILED);
 #endif
 
     // Reserve main region-aligned heap virtual address space.
@@ -394,71 +693,44 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 #ifdef _WIN32
     if (!memoryCommit((void *)heap->heapBase, minHeapSize)) {
         GC_LOG_ERROR("Jade GC: failed to commit initial heap");
-        exit(1);
+        _Exit(1);
     }
 #endif
 
-    // Allocate region descriptors and fast-path byte tables.
+    // Allocate region descriptors (demand-zeroed calloc; only [0..initRegions)
+    // are touched at startup) and mutator fast-path barrier/lookup tables.
+    // Auxiliary GC-only tables (cardSnapshot, oldDeltaCards, liveBitmap, CRDT,
+    // and 16 groupRSets) are deferred until Young/Old GC actually runs.
     heap->regions = (JadeRegion *)calloc(maxRegions, sizeof(JadeRegion));
-    heap->csetTable =
-        (uint8_t *)mapAlignedOrExit(maxRegions, getPageSize(), "cset table");
-    heap->cardTable =
-        (uint8_t *)mapAlignedOrExit(cardCount, getPageSize(), "card table");
-    heap->cardSnapshot =
-        (uint8_t *)mapAlignedOrExit(cardCount, getPageSize(), "card snapshot");
-    heap->oldDeltaCards = (uint8_t *)mapAlignedOrExit(cardCount, getPageSize(),
-                                                      "old delta cards");
+    if (heap->regions == NULL) {
+        GC_LOG_ERROR("Jade GC: failed to allocate region descriptor table");
+        _Exit(1);
+    }
+    heap->csetTable = (uint8_t *)mapMetadataOrExit(maxRegions, "cset table");
+    heap->cardTable = (uint8_t *)mapMetadataOrExit(cardCount, "card table");
 
-    // Allocate bitmaps & CRDT.
     size_t objBitmapBytes = JadeBitmap_RequiredBytes(granuleCount);
-    void *allocBmMem =
-        mapAlignedOrExit(objBitmapBytes, getPageSize(), "alloc bitmap");
-    void *liveBmMem =
-        mapAlignedOrExit(objBitmapBytes, getPageSize(), "live bitmap");
-    void *pinBmMem =
-        mapAlignedOrExit(objBitmapBytes, getPageSize(), "pin bitmap");
+    void *allocBmMem = mapMetadataOrExit(objBitmapBytes, "alloc bitmap");
+    void *pinBmMem = mapMetadataOrExit(objBitmapBytes, "pin bitmap");
     JadeBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
-    JadeBitmap_Init(&heap->liveBitmap, liveBmMem, granuleCount);
     JadeBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
 
-    size_t rsetBytes = JadeBitmap_RequiredBytes(cardCount);
-    for (uint32_t g = 0; g < JADE_MAX_GROUPS; g++) {
-        void *rsetMem =
-            mapAlignedOrExit(rsetBytes, getPageSize(), "group rset");
-        JadeBitmap_Init(&heap->groupRSets[g], rsetMem, cardCount);
-    }
+    mutex_init(&heap->metadataLock);
+    atomic_init(&heap->youngMetadataReady, false);
+    atomic_init(&heap->oldMetadataReady, false);
 
-    size_t crdtBytes = JadeCRDT_RequiredBytes(cardCount);
-    void *crdtMem = mapAlignedOrExit(crdtBytes, getPageSize(), "CRDT");
-    JadeCRDT_Init(&heap->crdt, crdtMem, cardCount);
-
-    // Initialize region metadata and free list for initially committed regions.
+    // Initialize locks and region free list for initially committed regions.
     mutex_init(&heap->regionLock);
     mutex_init(&heap->gcCycleLock);
+    mutex_init(&heap->workerSpawnLock);
     mutex_init(&heap->taskDispatchLock);
     mutex_init(&heap->specialObjectsLock);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
 
     heap->freeListHead = UINT32_MAX;
-    for (uint32_t i = 0; i < maxRegions; i++) {
-        JadeRegion *r = &heap->regions[i];
-        r->id = i;
-        atomic_init(&r->state, JADE_REGION_FREE);
-        uintptr_t base = JadeRegion_Base(heap->heapBase, regionShift, i);
-        atomic_init(&r->top, base);
-        atomic_init(&r->tams, base);
-        atomic_init(&r->liveBytes, 0);
-        atomic_init(&r->permanentPinCount, 0);
-        atomic_init(&r->cyclePinned, 0);
-        r->age = 0;
-        r->groupId = -1;
-        r->humongousSpan = 1;
-        r->nextFree = UINT32_MAX;
-    }
-    // Link committed regions [0 .. initRegions - 1] onto the free list in
-    // ascending order.
     for (int64_t i = (int64_t)initRegions - 1; i >= 0; i--) {
+        initRegionDescriptor(heap, (uint32_t)i);
         heap->regions[i].nextFree = heap->freeListHead;
         heap->freeListHead = (uint32_t)i;
     }
@@ -466,6 +738,8 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngRegionCount, 0);
     atomic_init(&heap->oldRegionCount, 0);
     atomic_init(&heap->humongousRegionCount, 0);
+    atomic_init(&heap->emergencyRegionId, UINT32_MAX);
+    atomic_init(&heap->emergencyClaimed, false);
 
     atomic_init(&heap->phase, JADE_PHASE_IDLE);
     atomic_init(&heap->youngGcActive, false);
@@ -494,10 +768,17 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->estimatedOldGcTimeSec = 0.05;
     heap->lastYoungGcTimeNs = Time_current_nanos();
 
+    // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
+    JadeHeap_RefillEmergencyReserve(heap);
+
     // Publish barrier fast-path globals before any mutator code executes.
     JadeBarrier_Init(heap);
 
-    // Start GC worker threads (up to chasingGcThreads - 1 background helpers).
+    // Initialize worker & background coordinator synchronization primitives
+    // without spawning pthreads until GC is first triggered (PR #5792).
+    atomic_init(&heap->workerSpawnFailed, false);
+    heap->spawnedWorkerCount = 0;
+    atomic_init(&heap->totalWorkerCount, 0);
     atomic_init(&heap->workersShutdown, false);
     pthread_mutex_init(&heap->workerLock, NULL);
     pthread_cond_init(&heap->workerWakeCond, NULL);
@@ -508,43 +789,19 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->runningWorkersForTask = 0;
     atomic_init(&heap->taskCursor, 0);
 
-    int bgHelpers = heap->chasingGcThreads - 1;
-    if (bgHelpers < 0)
-        bgHelpers = 0;
-    if (bgHelpers > JADE_MAX_GC_THREADS)
-        bgHelpers = JADE_MAX_GC_THREADS;
-    heap->totalWorkerCount = bgHelpers;
-    for (int i = 0; i < bgHelpers; i++) {
-        WorkerArg *arg = (WorkerArg *)malloc(sizeof(WorkerArg));
-        arg->heap = heap;
-        arg->id = i;
-        if (!thread_create(&heap->workerThreads[i], jadeWorkerLoop, arg)) {
-            free(arg);
-            heap->totalWorkerCount = i;
-            break;
-        }
-    }
-
-    // Start asynchronous background GC coordinator when multithreading is
-    // enabled.
+    heap->bgThreadStarted = false;
     atomic_init(&heap->bgShutdown, false);
     atomic_init(&heap->bgRequestYoung, false);
     atomic_init(&heap->bgRequestOld, false);
     pthread_mutex_init(&heap->bgLock, NULL);
     pthread_cond_init(&heap->bgWakeCond, NULL);
     pthread_cond_init(&heap->bgDoneCond, NULL);
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (thread_create(&heap->bgThread, jadeBackgroundCoordinator, heap)) {
-        heap->bgThreadStarted = true;
-    }
-#endif
 
     heap->initialized = true;
     GC_LOG_INFO("Jade GC initialized: init=%zuMB max=%zuMB region=%zuKB "
-                "regions=%u/%u workers=%d (chasing=%d)",
+                "regions=%u/%u (lazy workers)",
                 minHeapSize / (1024 * 1024), maxHeapSize / (1024 * 1024),
-                regionSize / 1024, initRegions, maxRegions,
-                heap->normalGcThreads, heap->chasingGcThreads);
+                regionSize / 1024, initRegions, maxRegions);
 }
 
 void JadeHeap_Shutdown(JadeHeap *heap) {
@@ -552,23 +809,79 @@ void JadeHeap_Shutdown(JadeHeap *heap) {
         return;
     heap->initialized = false;
 
-    if (heap->bgThreadStarted) {
-        pthread_mutex_lock(&heap->bgLock);
-        atomic_store_explicit(&heap->bgShutdown, true, memory_order_release);
-        pthread_cond_broadcast(&heap->bgWakeCond);
-        pthread_mutex_unlock(&heap->bgLock);
+    pthread_mutex_lock(&heap->bgLock);
+    atomic_store_explicit(&heap->bgShutdown, true, memory_order_release);
+    bool joinBg = heap->bgThreadStarted;
+    pthread_cond_broadcast(&heap->bgWakeCond);
+    pthread_mutex_unlock(&heap->bgLock);
+    if (joinBg) {
         pthread_join(heap->bgThread, NULL);
         heap->bgThreadStarted = false;
     }
+    atomic_store_explicit(&heap->bgInitState, JADE_BG_UNINIT,
+                          memory_order_release);
 
+    mutex_lock(&heap->workerSpawnLock);
     pthread_mutex_lock(&heap->workerLock);
     atomic_store_explicit(&heap->workersShutdown, true, memory_order_release);
     pthread_cond_broadcast(&heap->workerWakeCond);
     pthread_mutex_unlock(&heap->workerLock);
-    for (int i = 0; i < heap->totalWorkerCount; i++) {
+    int toJoin = heap->spawnedWorkerCount;
+    heap->spawnedWorkerCount = 0;
+    atomic_store_explicit(&heap->totalWorkerCount, 0, memory_order_release);
+    mutex_unlock(&heap->workerSpawnLock);
+
+    for (int i = 0; i < toJoin; i++) {
         pthread_join(heap->workerThreads[i], NULL);
     }
     JadeGroupPlan_Destroy(&heap->groupPlan);
+}
+
+void JadeHeap_AfterForkChild(JadeHeap *heap) {
+    // Only the fork-calling mutator thread survives in the child process;
+    // reset all locks and mark background coordinator & workers unspawned so
+    // any subsequent GC in the child spawns fresh threads cleanly.
+    mutex_init(&heap->metadataLock);
+    mutex_init(&heap->regionLock);
+    mutex_init(&heap->gcCycleLock);
+    mutex_init(&heap->workerSpawnLock);
+    mutex_init(&heap->taskDispatchLock);
+    mutex_init(&heap->specialObjectsLock);
+    mutex_init(&heap->customRoots.lock);
+    atomic_flag_clear(&heap->weakSlotsLock);
+
+    mutex_init(&heap->youngWorkQueue.lock);
+    mutex_init(&heap->oldMarkQueue.lock);
+    mutex_init(&heap->satbQueue.lock);
+    mutex_init(&heap->youngWeakRefQueue.lock);
+    mutex_init(&heap->oldWeakRefQueue.lock);
+
+    pthread_mutex_init(&heap->workerLock, NULL);
+    pthread_cond_init(&heap->workerWakeCond, NULL);
+    pthread_cond_init(&heap->workerDoneCond, NULL);
+    heap->spawnedWorkerCount = 0;
+    atomic_store_explicit(&heap->totalWorkerCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&heap->workerSpawnFailed, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->workersShutdown, false, memory_order_relaxed);
+    heap->activeTask = JADE_TASK_NONE;
+    heap->targetWorkersForTask = 0;
+    heap->runningWorkersForTask = 0;
+
+    pthread_mutex_init(&heap->bgLock, NULL);
+    pthread_cond_init(&heap->bgWakeCond, NULL);
+    pthread_cond_init(&heap->bgDoneCond, NULL);
+    heap->bgThreadStarted = false;
+    atomic_store_explicit(&heap->bgShutdown, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->bgRequestOld, false, memory_order_relaxed);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&heap->bgInitState, JADE_BG_UNINIT,
+                          memory_order_relaxed);
+#else
+    atomic_store_explicit(&heap->bgInitState, JADE_BG_FAILED,
+                          memory_order_relaxed);
+#endif
 }
 
 // =============================================================================
@@ -599,10 +912,8 @@ bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions) {
     }
 #endif
     for (int64_t i = (int64_t)(cur + add) - 1; i >= (int64_t)cur; i--) {
-        JadeRegion *r = &heap->regions[i];
-        atomic_store_explicit(&r->state, JADE_REGION_FREE,
-                              memory_order_relaxed);
-        r->nextFree = heap->freeListHead;
+        initRegionDescriptor(heap, (uint32_t)i);
+        heap->regions[i].nextFree = heap->freeListHead;
         heap->freeListHead = (uint32_t)i;
     }
     uint32_t nextCommitted = cur + add;
@@ -684,7 +995,7 @@ JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     r->age = age;
-    r->groupId = -1;
+    atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->humongousSpan = 1;
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
     accountRegionStateChange(heap, JADE_REGION_FREE, newState);
@@ -751,7 +1062,8 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
                         atomic_store_explicit(&r->cyclePinned, 0,
                                               memory_order_relaxed);
                         r->age = 0;
-                        r->groupId = -1;
+                        atomic_store_explicit(&r->groupId, -1,
+                                              memory_order_relaxed);
                         r->humongousSpan = (k == 0) ? span : 0;
                         atomic_store_explicit(&r->state, (int)st,
                                               memory_order_release);
@@ -785,17 +1097,23 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     size_t startCard = JadeHeap_CardIndex(heap, base);
     size_t cardsPerRegion = heap->regionSize >> JADE_CARD_SHIFT;
 
-    // Clear metadata slices for this region before returning it to the free
-    // pool.
+    // Clear fast-path metadata slices for this region before returning it to
+    // the free pool. Only touch Old-GC auxiliary tables when an Old GC cycle is
+    // concurrently active (both CollectOld and CollectFullSTW bulk-clear them
+    // at cycle start, keeping Young-only runs zero-fault on Old tables).
     JadeBitmap_ClearAlignedRange(&heap->allocBitmap, startGranule,
-                                 startGranule + granulesPerRegion);
-    JadeBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
                                  startGranule + granulesPerRegion);
     JadeBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
                                  startGranule + granulesPerRegion);
     memset(&heap->cardTable[startCard], 0, cardsPerRegion);
-    memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
-    JadeCRDT_ClearCardRange(&heap->crdt, startCard, startCard + cardsPerRegion);
+    if (UNLIKELY(
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
+        JadeBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
+                                     startGranule + granulesPerRegion);
+        memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
+        JadeCRDT_ClearCardRange(&heap->crdt, startCard,
+                                startCard + cardsPerRegion);
+    }
     atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
                           JADE_CSET_NONE, memory_order_release);
 
@@ -817,7 +1135,7 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     r->age = 0;
-    r->groupId = -1;
+    atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->humongousSpan = 1;
     atomic_store_explicit(&r->state, JADE_REGION_FREE, memory_order_release);
     accountRegionStateChange(heap, prevState, JADE_REGION_FREE);
@@ -1024,10 +1342,90 @@ static void handleAllocationStall(JadeHeap *heap) {
     }
 }
 
+// =============================================================================
+// Emergency OOM Reserve & Recoverable OutOfMemoryError Throwing
+// =============================================================================
+void JadeHeap_RefillEmergencyReserve(JadeHeap *heap) {
+    if (atomic_load_explicit(&heap->emergencyRegionId, memory_order_acquire) !=
+        UINT32_MAX) {
+        return;
+    }
+    JadeRegion *r = JadeHeap_AllocRegion(heap, JADE_REGION_RESERVED, 0, false);
+    if (r != NULL) {
+        atomic_store_explicit(&heap->emergencyRegionId, r->id,
+                              memory_order_release);
+        atomic_store_explicit(&heap->emergencyClaimed, false,
+                              memory_order_release);
+    }
+}
+
+static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL)
+        return false;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(
+            &heap->emergencyClaimed, &expected, true, memory_order_acq_rel,
+            memory_order_relaxed)) {
+        return false;
+    }
+    uint32_t rId = atomic_exchange_explicit(&heap->emergencyRegionId,
+                                            UINT32_MAX, memory_order_acq_rel);
+    if (rId == UINT32_MAX) {
+        return false;
+    }
+    JadeRegion *r = &heap->regions[rId];
+    uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, rId);
+    size_t reserveSlice = JADE_TLAB_MAX_REFILL < heap->regionSize
+                              ? JADE_TLAB_MAX_REFILL
+                              : heap->regionSize;
+    uintptr_t end = base + reserveSlice;
+    atomic_store_explicit(&r->top, end, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_relaxed);
+    atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+    r->age = 0;
+    atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->humongousSpan = 1;
+    atomic_store_explicit(&r->state, JADE_REGION_YOUNG, memory_order_release);
+    atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
+
+    self->tlab.cursor = base;
+    self->tlab.limit = end;
+    self->tlab.regionId = rId;
+    return true;
+}
+
+__attribute__((noreturn)) void JadeHeap_ThrowOutOfMemory(JadeHeap *heap) {
+    if (!JadeHeap_BeginEmergencyAllocation(heap)) {
+        scalanative_throwOutOfMemoryErrorFallback();
+    }
+    uint32_t rId = currentMutatorThread->tlab.regionId;
+    void *error = scalanative_createOutOfMemoryError();
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
+        JadeRegion *r = &heap->regions[rId];
+        atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
+        self->tlab.cursor = 0;
+        self->tlab.limit = 0;
+        self->tlab.regionId = UINT32_MAX;
+    }
+    scalanative_throw(error);
+}
+
 static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
-    if (alignedSize > heap->regionSize / 2) {
+    if (UNLIKELY(alignedSize > heap->regionSize / 2)) {
+        if (UNLIKELY(alignedSize > heap->heapMaxBytes)) {
+            JadeCollector_CollectFullSTW(heap, true, true);
+            JadeHeap_ThrowOutOfMemory(heap);
+        }
         uint32_t span = (uint32_t)((alignedSize + heap->regionSize - 1) >>
                                    heap->regionShift);
+        if (UNLIKELY(span > heap->maxRegions)) {
+            JadeCollector_CollectFullSTW(heap, true, true);
+            JadeHeap_ThrowOutOfMemory(heap);
+        }
         JadeCollector_CheckTriggers(heap);
         for (int attempt = 0; attempt < 5; attempt++) {
             JadeRegion *head = JadeHeap_AllocHumongousRegions(heap, span);
@@ -1041,10 +1439,7 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
                 JadeCollector_CollectFullSTW(heap, true, true);
             }
         }
-        GC_LOG_ERROR("Jade GC: OutOfMemoryError allocating large object %zu "
-                     "bytes (%u regions)",
-                     alignedSize, span);
-        exit(1);
+        JadeHeap_ThrowOutOfMemory(heap);
     }
 
     MutatorThread *self = currentMutatorThread;
@@ -1092,9 +1487,11 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
             tlab->regionId = UINT32_MAX;
         }
 
-        void *mem =
-            allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
-                                       alignedSize, refillSize, attempt >= 3);
+        // Keep allowReserve=false for mutator TLABs so
+        // JADE_MIN_FREE_RESERVE_REGIONS remain available for
+        // evacuation/compaction when the heap fills up.
+        void *mem = allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
+                                               alignedSize, refillSize, false);
         if (mem != NULL) {
             return mem;
         }
@@ -1106,9 +1503,7 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
         }
     }
 
-    GC_LOG_ERROR("Jade GC: OutOfMemoryError allocating %zu bytes (maxHeap=%zu)",
-                 alignedSize, heap->heapMaxBytes);
-    exit(1);
+    JadeHeap_ThrowOutOfMemory(heap);
 }
 
 void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti, size_t alignedSize) {
@@ -1164,7 +1559,7 @@ Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr) {
     JadeRegion *r = &heap->regions[rIdx];
     JadeRegionState st =
         (JadeRegionState)atomic_load_explicit(&r->state, memory_order_acquire);
-    if (st == JADE_REGION_FREE) {
+    if (st == JADE_REGION_FREE || st == JADE_REGION_RESERVED) {
         return NULL;
     }
 
@@ -1357,7 +1752,11 @@ void MemoryPools_measure(PoolUsage *usage, bool lock) {
         atomic_load_explicit(&jadeHeap.humongousRegionCount,
                              memory_order_relaxed);
     uint64_t freeRegions =
-        atomic_load_explicit(&jadeHeap.freeRegionCount, memory_order_relaxed);
+        atomic_load_explicit(&jadeHeap.freeRegionCount, memory_order_relaxed) +
+        (atomic_load_explicit(&jadeHeap.emergencyRegionId,
+                              memory_order_relaxed) != UINT32_MAX
+             ? 1U
+             : 0U);
 
     usage[0].used = youngRegions * jadeHeap.regionSize;
     usage[0].committed = (youngRegions + freeRegions / 2) * jadeHeap.regionSize;

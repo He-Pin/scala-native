@@ -73,12 +73,11 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_large(Rtti *info, size_t size) {
 GC_ALLOC_INLINE void *scalanative_GC_alloc_array(Rtti *info, size_t length,
                                                  size_t stride) {
     size_t size;
-    if (__builtin_mul_overflow(length, stride, &size) ||
-        __builtin_add_overflow(size, (size_t)info->size, &size)) {
-        GC_LOG_ERROR(
-            "Jade GC: array allocation overflow (length=%zu, stride=%zu)",
-            length, stride);
-        exit(1);
+    if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
+                 __builtin_add_overflow(size, (size_t)info->size, &size) ||
+                 size > jadeHeap.heapMaxBytes)) {
+        JadeCollector_CollectFullSTW(&jadeHeap, true, true);
+        JadeHeap_ThrowOutOfMemory(&jadeHeap);
     }
     size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
     return JadeHeap_AllocArray(&jadeHeap, info, length, stride, size);
@@ -193,6 +192,32 @@ typedef struct JadeWrappedThreadArgs {
 extern void scalanative_StackOverflowGuards_close(void);
 
 #ifdef _WIN32
+static INIT_ONCE jadeProxyThreadKeyOnce = INIT_ONCE_STATIC_INIT;
+static DWORD jadeProxyThreadKey = FLS_OUT_OF_INDEXES;
+typedef BOOLEAN(NTAPI *JadeShutdownInProgressFn)(void);
+static JadeShutdownInProgressFn jadeShutdownInProgress;
+
+static void CALLBACK jadeProxyThreadCleanup(void *mutator) {
+    if (mutator == NULL ||
+        (jadeShutdownInProgress != NULL && jadeShutdownInProgress()))
+        return;
+    currentMutatorThread = (MutatorThread *)mutator;
+    JadeMutatorThread_Delete(currentMutatorThread);
+}
+
+static BOOL CALLBACK jadeProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
+                                            PVOID *context) {
+    (void)once;
+    (void)arg;
+    (void)context;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC probe =
+        ntdll ? GetProcAddress(ntdll, "RtlDllShutdownInProgress") : NULL;
+    jadeShutdownInProgress = (JadeShutdownInProgressFn)(uintptr_t)probe;
+    jadeProxyThreadKey = FlsAlloc(jadeProxyThreadCleanup);
+    return jadeProxyThreadKey != FLS_OUT_OF_INDEXES;
+}
+
 static ThreadRoutineReturnType WINAPI jadeProxyThreadStart(void *args) {
     volatile word_t stackBottom = 0;
     stackBottom = (word_t)&stackBottom;
@@ -202,7 +227,12 @@ static ThreadRoutineReturnType WINAPI jadeProxyThreadStart(void *args) {
     free(args);
     if (!JadeMutatorThread_Init((word_t **)stackBottom))
         abort();
+    if (!InitOnceExecuteOnce(&jadeProxyThreadKeyOnce, jadeProxyThreadKeyInit,
+                             NULL, NULL) ||
+        !FlsSetValue(jadeProxyThreadKey, currentMutatorThread))
+        abort();
     fn(origArgs);
+    FlsSetValue(jadeProxyThreadKey, NULL);
     scalanative_StackOverflowGuards_close();
     JadeMutatorThread_Delete(currentMutatorThread);
     return (ThreadRoutineReturnType)0;
@@ -228,6 +258,16 @@ static void jadeProxyThreadCleanup(void *unused) {
     }
 }
 
+#ifdef __GLIBC__
+// glibc's pthread_cleanup_push requires __gcc_personality_v0 with -fexceptions.
+static pthread_once_t jadeProxyThreadKeyOnce = PTHREAD_ONCE_INIT;
+static pthread_key_t jadeProxyThreadKey;
+static void jadeProxyThreadKeyInit(void) {
+    if (pthread_key_create(&jadeProxyThreadKey, jadeProxyThreadCleanup) != 0)
+        abort();
+}
+#endif
+
 static ThreadRoutineReturnType jadeProxyThreadStart(void *args) {
     volatile word_t stackBottom = 0;
     stackBottom = (word_t)&stackBottom;
@@ -237,9 +277,18 @@ static ThreadRoutineReturnType jadeProxyThreadStart(void *args) {
     free(args);
     if (!JadeMutatorThread_Init((word_t **)stackBottom))
         abort();
+#ifdef __GLIBC__
+    pthread_once(&jadeProxyThreadKeyOnce, jadeProxyThreadKeyInit);
+    if (pthread_setspecific(jadeProxyThreadKey, &jadeProxyThreadKey) != 0)
+        abort();
+    fn(origArgs);
+    pthread_setspecific(jadeProxyThreadKey, NULL);
+    jadeProxyThreadCleanup(NULL);
+#else
     pthread_cleanup_push(jadeProxyThreadCleanup, NULL);
     fn(origArgs);
     pthread_cleanup_pop(1);
+#endif
     return (ThreadRoutineReturnType)0;
 }
 

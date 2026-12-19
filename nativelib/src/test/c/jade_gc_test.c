@@ -7,9 +7,11 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +48,37 @@ char __scalanative_class_base[8192] __attribute__((aligned(64)));
 void scalanative_StackOverflowGuards_close(void) {}
 void StackTrace_PrintStackTrace(void) {}
 size_t scalanative_page_size(void) { return 16384; }
+
+// Recoverable OutOfMemoryError test hooks (simulate OutOfMemory.scala +
+// C++ exception unwind via thread-localjmp_buf when armed by Test 14).
+static SN_ThreadLocal jmp_buf *oomCatchBuf = NULL;
+static SN_ThreadLocal void *oomCaughtError = NULL;
+static SN_ThreadLocal bool oomCaughtWasFallback = false;
+static uint64_t mockFallbackOomSentinel = 0xFA11BAC000000001ULL;
+
+static Rtti *nodeRtti;
+
+void *scalanative_createOutOfMemoryError(void) {
+    // Allocate a fresh heap object + simulated stack-trace array from the
+    // emergency OOM reserve TLAB!
+    void *errObj = scalanative_GC_alloc_small(nodeRtti, 64);
+    assert(errObj != NULL);
+    return errObj;
+}
+
+__attribute__((noreturn)) void scalanative_throw(void *obj) {
+    if (oomCatchBuf != NULL) {
+        oomCaughtError = obj;
+        oomCaughtWasFallback = (obj == (void *)&mockFallbackOomSentinel);
+        longjmp(*oomCatchBuf, 1);
+    }
+    fprintf(stderr, "Unhandled mock OutOfMemoryError in jade_gc_test\n");
+    _Exit(1);
+}
+
+__attribute__((noreturn)) void scalanative_throwOutOfMemoryErrorFallback(void) {
+    scalanative_throw((void *)&mockFallbackOomSentinel);
+}
 
 static SN_ThreadLocal void *mockCurrentThread = NULL;
 static SN_ThreadLocal void *mockCurrentNativeThread = NULL;
@@ -87,7 +120,6 @@ static int32_t nodeRefOffsets[] = {(int32_t)offsetof(TestNode, next),
 
 static int32_t weakRefOffsets[] = {LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
 
-static Rtti *nodeRtti = NULL;
 static Rtti *objArrayRtti = NULL;
 static Rtti *byteArrayRtti = NULL;
 static Rtti *weakRefRtti = NULL;
@@ -1529,6 +1561,154 @@ static void test_pr5766_lockfree_mutator_admit(void) {
 }
 #endif
 
+// =============================================================================
+// Test 14: PR #5792 Cache-Line Alignment, Lazy Startup, WorkStack Split & OOM
+// =============================================================================
+static bool startupLazyInvariantsVerified = false;
+
+static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
+    // Compile-time & runtime cache-line isolation invariants (PR #5792):
+    assert(sizeof(JadeRegion) % 64 == 0);
+    assert(offsetof(JadeHeap, regionLock) % JADE_CACHE_LINE_SIZE == 0 ||
+           offsetof(JadeHeap, heapCommittedBytes) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, gcCycleLock) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, youngWorkQueue) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, oldMarkQueue) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, satbQueue) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, youngWeakRefQueue) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, oldWeakRefQueue) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, youngPromotedBytes) % JADE_CACHE_LINE_SIZE == 0);
+    assert(offsetof(JadeHeap, taskCursor) % JADE_CACHE_LINE_SIZE == 0);
+    assert(((uintptr_t)&JadeSynchronizer_stopThreads) % JADE_CACHE_LINE_SIZE ==
+           0);
+
+    // Immediately after scalanative_GC_init(), 0 background threads and 0
+    // auxiliary GC tables should be spawned/mapped yet:
+    assert(atomic_load(&jadeHeap.totalWorkerCount) == 0);
+    assert(!jadeHeap.bgThreadStarted);
+    assert(!atomic_load(&jadeHeap.youngMetadataReady));
+    assert(!atomic_load(&jadeHeap.oldMetadataReady));
+    assert(jadeHeap.cardSnapshot == NULL);
+    assert(jadeHeap.oldDeltaCards == NULL);
+    assert(jadeHeap.liveBitmap.words == NULL);
+    assert(jadeHeap.crdt.entries == NULL);
+    for (uint32_t g = 0; g < JADE_MAX_GROUPS; g++) {
+        assert(jadeHeap.groupRSets[g].words == NULL);
+    }
+    // Emergency OOM reserve region must be pre-reserved at startup:
+    assert(atomic_load(&jadeHeap.emergencyRegionId) != UINT32_MAX);
+    assert(!atomic_load(&jadeHeap.emergencyClaimed));
+    startupLazyInvariantsVerified = true;
+}
+
+static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
+    printf("[Test 14] PR #5792 Cache-Line Isolation, Lazy Init, Half-Chunk "
+           "WorkStack & Recoverable OOM...\n");
+    assert(startupLazyInvariantsVerified);
+    // By Test 14, both Young GC and Old Group GC have run and lazily mapped
+    // their metadata tables:
+    assert(atomic_load(&jadeHeap.youngMetadataReady));
+    assert(atomic_load(&jadeHeap.oldMetadataReady));
+    assert(jadeHeap.cardSnapshot != NULL);
+    assert(jadeHeap.liveBitmap.words != NULL);
+    assert(jadeHeap.crdt.entries != NULL);
+
+    // 1. Verify JadeLocalStack 128-item half-chunk overflow splitting &
+    //    emptyCache reuse preserve 100% of items without loss or duplication:
+    JadeWorkQueue q;
+    JadeWorkQueue_Init(&q);
+    JadeLocalStack ls;
+    JadeLocalStack_Init(&ls, &q);
+    enum { N_ITEMS = 1000 };
+    uint8_t seen[N_ITEMS];
+    memset(seen, 0, sizeof(seen));
+    for (uintptr_t i = 1; i <= N_ITEMS; i++) {
+        JadeLocalStack_Push(&ls, (void *)i);
+    }
+    // Half-chunk splitting must have exposed multiple 128-item chunks to `q`
+    // while keeping local items in `ls.cur`:
+    assert(q.chunkCount >= 6);
+    assert(ls.cur != NULL && ls.cur->count > 0);
+
+    size_t popped = 0;
+    void *it;
+    while ((it = JadeLocalStack_Pop(&ls)) != NULL) {
+        uintptr_t v = (uintptr_t)it;
+        assert(v >= 1 && v <= N_ITEMS);
+        assert(seen[v - 1] == 0);
+        seen[v - 1] = 1;
+        popped++;
+    }
+    assert(popped == N_ITEMS);
+    JadeLocalStack_Flush(&ls);
+    assert(ls.cur == NULL && ls.emptyCache == NULL);
+    assert(JadeWorkQueue_IsEmpty(&q));
+    // Clean up freeList chunks allocated in `q`
+    while (q.freeList != NULL) {
+        JadeWorkChunk *c = q.freeList;
+        q.freeList = c->next;
+        free(c);
+    }
+
+    // 2. Verify recoverable OutOfMemoryError on oversized allocation, emergency
+    //    reserve refill on next collection, array size_t overflow, and fallback
+    //    sharing when reserve is already claimed:
+    jmp_buf env;
+    oomCatchBuf = &env;
+
+    // (a) Oversized large allocation (> 32 MB maxHeap) allocates fresh OOM in
+    //     emergency reserve instead of aborting process:
+    oomCaughtError = NULL;
+    oomCaughtWasFallback = true;
+    if (setjmp(env) == 0) {
+        (void)scalanative_GC_alloc_large(nodeRtti, 128ULL * 1024ULL * 1024ULL);
+        assert(!"oversized scalanative_GC_alloc_large should have thrown OOM");
+    }
+    void *firstOom = oomCaughtError;
+    assert(firstOom != NULL);
+    assert(!oomCaughtWasFallback);
+    assert(JadeHeap_ContainsPtr(&jadeHeap, firstOom));
+
+    // (b) 64-bit array size overflow (`SIZE_MAX` elements) triggers collection
+    //     which refills the emergency reserve and throws a distinct fresh OOM:
+    oomCaughtError = NULL;
+    oomCaughtWasFallback = true;
+    if (setjmp(env) == 0) {
+        (void)scalanative_GC_alloc_array(objArrayRtti, SIZE_MAX / 2, 8);
+        assert(!"overflowing scalanative_GC_alloc_array should have thrown");
+    }
+    void *secondOom = oomCaughtError;
+    assert(secondOom != NULL);
+    assert(!oomCaughtWasFallback);
+    assert(secondOom != firstOom);
+    assert(JadeHeap_ContainsPtr(&jadeHeap, secondOom));
+
+    // (c) Direct JadeHeap_ThrowOutOfMemory while reserve is still claimed (no
+    //     intervening GC refill) falls back to preallocated fallback sentinel:
+    assert(atomic_load(&jadeHeap.emergencyClaimed));
+    oomCaughtError = NULL;
+    oomCaughtWasFallback = false;
+    if (setjmp(env) == 0) {
+        JadeHeap_ThrowOutOfMemory(&jadeHeap);
+        assert(!"JadeHeap_ThrowOutOfMemory should not return");
+    }
+    assert(oomCaughtWasFallback);
+    assert(oomCaughtError == (void *)&mockFallbackOomSentinel);
+
+    oomCatchBuf = NULL;
+
+    // Subsequent normal collection refills the emergency reserve cleanly:
+    scalanative_GC_collect();
+    assert(atomic_load(&jadeHeap.emergencyRegionId) != UINT32_MAX);
+    assert(!atomic_load(&jadeHeap.emergencyClaimed));
+    TestNode *afterOom = allocNode(990001ULL);
+    verifyNode(afterOom, 990001ULL);
+
+    printf("  PASS (align=%dB, 0-GC lazy init, half-chunk split %d/%d, "
+           "recoverable OOM + reserve refill + fallback)\n",
+           JADE_CACHE_LINE_SIZE, (int)popped, N_ITEMS);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -1539,6 +1719,7 @@ int main(void) {
 
     initTestRttis();
     scalanative_GC_init();
+    verifyStartupLazyInvariantsImmediatelyAfterInit();
     currentThreadInfo.isInitialized = true;
 
     // Pure data-structure & algorithm unit tests
@@ -1565,6 +1746,7 @@ int main(void) {
 #else
     printf("[Test 13] Lock-Free Admit skipped (MT disabled)\n");
 #endif
+    test_pr5792_alignment_workstack_and_recoverable_oom();
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

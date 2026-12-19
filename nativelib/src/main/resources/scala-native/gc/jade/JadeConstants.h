@@ -54,6 +54,16 @@
 #define JADE_ALLOC_ALIGNMENT_SHIFT 3
 #define JADE_ALLOC_ALIGNMENT_MASK (~(JADE_ALLOC_ALIGNMENT - 1))
 
+// Hardware coherence / spatial-prefetcher cache-line isolation size (PR #5792):
+// 128B on Apple Silicon arm64, 64B elsewhere.
+#ifndef JADE_CACHE_LINE_SIZE
+#if defined(__APPLE__) && defined(__aarch64__)
+#define JADE_CACHE_LINE_SIZE 128
+#else
+#define JADE_CACHE_LINE_SIZE 64
+#endif
+#endif
+
 // Forwarding tag placed in the low 2 bits of the first word of an object
 // header. In Scala Native:
 // - Compact header lockWord uses tags 00 (unlocked), 01 (lightweight), 10
