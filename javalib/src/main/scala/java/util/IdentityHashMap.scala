@@ -462,7 +462,7 @@ class IdentityHashMap[K, V] private (
       var result = 0
       val iter = iterator()
       while (iter.hasNext()) {
-        result += System.identityHashCode(iter.next())
+        result += System.identityHashCode(iter.next().asInstanceOf[AnyRef])
       }
       result
     }
@@ -521,6 +521,8 @@ class IdentityHashMap[K, V] private (
 
   private final class MapEntry(tab: Array[AnyRef], var index: Int)
       extends Map.Entry[K, V] {
+    private val expectedKey: AnyRef = tab(index)
+
     def invalidate(): Unit =
       index = -1
 
@@ -551,11 +553,13 @@ class IdentityHashMap[K, V] private (
       checkIndexForEntryUse()
       val v = value.asInstanceOf[AnyRef]
       if (tab eq self.table) {
+        if (tab(index) ne expectedKey)
+          throw new IllegalStateException("Entry was removed")
         val old = tab(index + 1).asInstanceOf[V]
         tab(index + 1) = v
         old
       } else {
-        val liveIdx = findKeyIndex(tab(index))
+        val liveIdx = findKeyIndex(expectedKey)
         if (liveIdx < 0)
           throw new IllegalStateException("Entry was removed")
         val old = self.table(liveIdx + 1).asInstanceOf[V]
