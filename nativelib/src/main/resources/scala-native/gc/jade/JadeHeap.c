@@ -1011,6 +1011,17 @@ bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions) {
     return true;
 }
 
+static inline void jadeRegionRaiseDirtyLimit(JadeRegion *r, uintptr_t limit) {
+    uintptr_t cur = atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+    while (limit > cur) {
+        if (atomic_compare_exchange_weak_explicit(&r->dirtyLimit, &cur, limit,
+                                                  memory_order_release,
+                                                  memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 static inline void zeroClaimedRange(uintptr_t start, uintptr_t end,
                                     uintptr_t dirtyLimit) {
     if (start < dirtyLimit) {
@@ -1271,7 +1282,7 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
                         uintptr_t baseK = JadeRegion_Base(
                             heap->heapBase, heap->regionShift, rk->id);
                         uintptr_t dirtyK = atomic_load_explicit(
-                            &rk->dirtyLimit, memory_order_relaxed);
+                            &rk->dirtyLimit, memory_order_acquire);
                         zeroClaimedRange(baseK, baseK + heap->regionSize,
                                          dirtyK);
                     }
@@ -1340,11 +1351,7 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     uintptr_t regEnd = base + heap->regionSize;
     if (prevTop > regEnd)
         prevTop = regEnd;
-    uintptr_t prevDirty =
-        atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
-    if (prevTop > prevDirty) {
-        atomic_store_explicit(&r->dirtyLimit, prevTop, memory_order_relaxed);
-    }
+    jadeRegionRaiseDirtyLimit(r, prevTop);
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
@@ -1402,7 +1409,7 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                                                   memory_order_relaxed)) {
             if (zeroSlice) {
                 uintptr_t dirty =
-                    atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+                    atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
                 zeroClaimedRange(cur, cur + take, dirty);
                 // Mark the 512B-aligned TLAB slice start as an anchor bit in
                 // allocBitmap so fast-path alloc_small needs zero bitmap RMWs.
@@ -1457,7 +1464,7 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                               memory_order_release);
         if (zeroMemory) {
             uintptr_t dirty =
-                atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+                atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
             zeroClaimedRange(base, base + alignedSize, dirty);
             JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
                                            JadeHeap_GranuleIndex(heap, base));
@@ -1580,10 +1587,13 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
 
 void JadeHeap_UndoCopy(JadeHeap *heap, JadeAllocBuffer *plab, void *copy,
                        size_t alignedSize) {
-    (void)heap;
     if (copy == NULL)
         return;
     if (plab != NULL && plab->cursor == (uintptr_t)copy + alignedSize) {
+        if (plab->regionId != UINT32_MAX) {
+            jadeRegionRaiseDirtyLimit(&heap->regions[plab->regionId],
+                                      (uintptr_t)copy + alignedSize);
+        }
         plab->cursor = (uintptr_t)copy;
     }
 }
@@ -1600,6 +1610,11 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab) {
                     JADE_REGION_FREE &&
                 alignedCursor >=
                     atomic_load_explicit(&r->tams, memory_order_acquire)) {
+                // Record the full claimed PLAB limit as potentially dirty
+                // BEFORE rolling r->top back, so any speculative memcpy rolled
+                // back via JadeHeap_UndoCopy is guaranteed to be zeroed if this
+                // region is later recycled as JADE_REGION_YOUNG.
+                jadeRegionRaiseDirtyLimit(r, plab->limit);
                 uintptr_t expected = plab->limit;
                 atomic_compare_exchange_strong_explicit(
                     &r->top, &expected, alignedCursor, memory_order_acq_rel,
@@ -1827,7 +1842,7 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     atomic_store_explicit(&r->state, JADE_REGION_YOUNG, memory_order_release);
     atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
     zeroClaimedRange(
-        base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed));
+        base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_acquire));
     JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
                                    JadeHeap_GranuleIndex(heap, base));
 
@@ -1848,6 +1863,7 @@ __attribute__((noreturn)) void JadeHeap_ThrowOutOfMemory(JadeHeap *heap) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
         JadeRegion *r = &heap->regions[rId];
+        jadeRegionRaiseDirtyLimit(r, self->tlab.limit);
         atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
         JadeMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
@@ -2151,7 +2167,7 @@ bool JadeHeap_VerifyObjectStartInSlice(JadeHeap *heap, uint32_t regionId,
             return true;
         }
         if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
-            atomic_thread_fence(memory_order_acquire);
+            h = JadeObject_LoadHeaderAcquire(curObj);
         }
         p += jadeSafeAlignedObjectSize(curObj, h);
     }

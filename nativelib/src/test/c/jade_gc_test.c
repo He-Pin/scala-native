@@ -2964,6 +2964,88 @@ static void test_corunning_young_during_old_phase1_mark(void) {
 }
 #endif
 
+// =============================================================================
+// Test 22: PLAB UndoCopy + RetirePlab dirtyLimit preservation & active Young
+//          IsValidObjectStart non-materializing verification
+// =============================================================================
+static void test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
+    printf("[Test 22] PLAB UndoCopy/RetirePlab dirtyLimit & active Young "
+           "IsValidObjectStart...\n");
+
+    // Claim a virgin Survivor region via AllocCopy, write bogus non-zero
+    // header-like payload bytes (simulating a speculative CharArray memcpy
+    // that loses forwarding CAS), then UndoCopy + RetirePlab so r->top rolls
+    // back to base.
+    atomic_store_explicit(&jadeHeap.activeSurvivorCopyRegionId, UINT32_MAX,
+                          memory_order_release);
+    JadeAllocBuffer plab;
+    memset(&plab, 0, sizeof(plab));
+    plab.regionId = UINT32_MAX;
+
+    const size_t copyBytes = 16384;
+    void *copy = JadeHeap_AllocCopy(
+        &jadeHeap, &plab, JADE_REGION_YOUNG_SURVIVOR, 1, copyBytes, false);
+    assert(copy != NULL);
+    uint32_t rId = plab.regionId;
+    assert(rId != UINT32_MAX);
+    JadeRegion *r = &jadeHeap.regions[rId];
+    uintptr_t base =
+        JadeRegion_Base(jadeHeap.heapBase, jadeHeap.regionShift, rId);
+    assert((uintptr_t)copy == base);
+    uintptr_t copyEnd = base + copyBytes;
+
+    // Paint bogus non-zero, non-forwarded payload words (same upper-32 pattern
+    // as sequential CharArray data that would decode to an invalid Rtti*).
+    uint64_t *words = (uint64_t *)copy;
+    for (size_t i = 0; i < copyBytes / sizeof(uint64_t); i++) {
+        words[i] = 0x7157715600000000ULL;
+    }
+
+    JadeHeap_UndoCopy(&jadeHeap, &plab, copy, copyBytes);
+    JadeHeap_RetirePlab(&jadeHeap, &plab);
+    assert(atomic_load_explicit(&r->top, memory_order_acquire) == base);
+    assert(atomic_load_explicit(&r->dirtyLimit, memory_order_acquire) >=
+           copyEnd);
+
+    // Free and immediately recycle the exact same region (freeListHead is LIFO)
+    // as a JADE_REGION_YOUNG region via mutator TLAB allocation.
+    JadeHeap_FreeRegion(&jadeHeap, rId);
+    assert(atomic_load_explicit(&r->dirtyLimit, memory_order_acquire) >=
+           copyEnd);
+
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    JadeMutatorThread_RetireBuffers(self);
+
+    TestNode *leaf =
+        (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
+    assert(leaf != NULL);
+    assert(self->tlab.regionId == rId);
+    assert(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
+           JADE_BM_ANCHORS_ONLY);
+
+    // Verify IsValidObjectStart succeeds on the active Young object WITHOUT
+    // prematurely flipping bitmapState to JADE_BM_FULL.
+    assert(JadeHeap_IsValidObjectStart(&jadeHeap, (const Object *)leaf));
+    assert(!JadeHeap_IsValidObjectStart(
+        &jadeHeap, (const Object *)((uintptr_t)leaf + sizeof(ObjectHeader))));
+    assert(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
+           JADE_BM_ANCHORS_ONLY);
+
+    // Retire the TLAB and materialize the full bitmap: the tail after `leaf`
+    // must have been zeroed by zeroClaimedRange (no stale 0x71577156 words).
+    JadeMutatorThread_RetireBuffers(self);
+    JadeHeap_EnsureRegionBitmapMaterialized(&jadeHeap, rId);
+    assert(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
+           JADE_BM_FULL);
+    assert(JadeBitmap_Test(&jadeHeap.allocBitmap,
+                           JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)leaf)));
+
+    printf(
+        "  PASS (dirtyLimit preserved across PLAB rollback, zeroed on "
+        "Young recycle, active Young IsValidObjectStart non-materializing)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -2981,6 +3063,7 @@ int main(void) {
     test_bitmap();
     test_crdt();
     test_grouping();
+    test_plab_undo_retire_dirty_limit_and_active_young_verify();
 
     // Full runtime GC integration & concurrency tests
     test_young_gc_and_pinning();

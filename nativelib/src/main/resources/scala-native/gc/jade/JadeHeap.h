@@ -465,7 +465,7 @@ static inline bool JadeHeap_IsValidObjectStart(JadeHeap *heap,
     }
     if (UNLIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
                  JADE_BM_FULL)) {
-        JadeHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+        return JadeHeap_VerifyObjectStartInSlice(heap, rIdx, obj);
     }
     return JadeBitmap_Test(&heap->allocBitmap,
                            JadeHeap_GranuleIndex(heap, addr));
