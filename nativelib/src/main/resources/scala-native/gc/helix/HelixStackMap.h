@@ -76,6 +76,12 @@ size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
 uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
                                     uintptr_t returnAddr);
 
+// Load and parse `.llvm_stackmaps` directly from `/proc/self/exe` (Linux ELF).
+// Writes the dynamic PIE load bias (0 for `-no-pie`) to `*outSlide` if non-null.
+// Caller owns `*outRawBuf` (if non-null) and should free it after destroy.
+bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
+                                   uintptr_t *outSlide);
+
 #ifdef __cplusplus
 }
 #endif

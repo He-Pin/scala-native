@@ -361,6 +361,11 @@ private[codegen] abstract class AbstractCodeGen(
     !targetsWindows &&
       (meta.buildConfig.targetsAarch64 || meta.buildConfig.targetsX86_64)
 
+  // Opt-in Helix GC statepoint mode (strictly gated on GC.helix + env flag).
+  private lazy val helixStatepointEnabled: Boolean =
+    meta.config.gc == scala.scalanative.build.GC.helix &&
+      sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true"))
+
   private def isHelixColdSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
       mn == "scalanative_GC_helix_load_barrier_fast" ||
@@ -1028,7 +1033,11 @@ private[codegen] abstract class AbstractCodeGen(
             else ir.Visibility.Default,
           dllStorage = dllStorage
         ),
-        null
+        null,
+        gcStrategy =
+          if (helixStatepointEnabled && !isDecl && !attrs.isExtern)
+            "statepoint-example"
+          else ""
       )
     )
 

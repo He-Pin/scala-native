@@ -182,4 +182,82 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
     GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
 }
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+#include "HelixStackMap.h"
+
+static atomic_bool g_smInitDone = false;
+static bool g_smAvailable = false;
+static HelixStackMap g_rootsStackMap;
+static uint8_t *g_rootsStackMapRaw = NULL;
+static uintptr_t g_rootsPieSlide = 0;
+
+bool HelixRoots_InitStackMap(void) {
+    bool expected = false;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_smInitDone, &expected, true, memory_order_acq_rel,
+            memory_order_acquire)) {
+        g_smAvailable = HelixStackMap_LoadFromSelfElf(
+            &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
+    }
+    return g_smAvailable;
+}
+
+typedef struct PreciseSlotAdapterCtx {
+    HelixHeap *heap;
+    HelixRootSlotCallback onSlot;
+    void *userCtx;
+} PreciseSlotAdapterCtx;
+
+static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx) {
+    PreciseSlotAdapterCtx *ctx = (PreciseSlotAdapterCtx *)rawCtx;
+    ctx->onSlot(ctx->heap, slot, isDerived, ctx->userCtx);
+}
+
+size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
+                                   uintptr_t framePtr, uintptr_t stackPtr,
+                                   HelixRootSlotCallback onSlot, void *userCtx,
+                                   size_t *outSlotsVisited) {
+    if (outSlotsVisited != NULL) {
+        *outSlotsVisited = 0;
+    }
+    if (!HelixRoots_InitStackMap() || onSlot == NULL) {
+        return 0;
+    }
+    PreciseSlotAdapterCtx adapter = {heap, onSlot, userCtx};
+    size_t frames = 0;
+    size_t totalSlots = 0;
+    uintptr_t curRet = returnAddr;
+    uintptr_t curFp = framePtr;
+    uintptr_t curSp = stackPtr;
+
+    // Walk contiguous statepoint-compiled frames using recorded stackSize.
+    // On x86_64 SysV ABI, `callerRsp = frameBottom + sizeof(void *)` where
+    // the saved return address lives at `curSp + frameSize`.
+    while (curRet >= g_rootsPieSlide) {
+        uintptr_t staticRet = curRet - g_rootsPieSlide;
+        const HelixStackMapEntry *rec =
+            HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
+        if (rec == NULL) {
+            break;
+        }
+        totalSlots += HelixStackMap_VisitFrameRoots(
+            &g_rootsStackMap, staticRet, curFp, curSp, preciseSlotAdapter,
+            &adapter);
+        frames++;
+        if (rec->stackSize == 0) {
+            break;
+        }
+        uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
+        curRet = *(uintptr_t *)retSlot;
+        curSp = retSlot + sizeof(void *);
+        curFp = 0;
+    }
+
+    if (outSlotsVisited != NULL) {
+        *outSlotsVisited = totalSlots;
+    }
+    return frames;
+}
+#endif // SCALANATIVE_HELIX_STATEPOINT
+
 #endif // SCALANATIVE_GC_HELIX

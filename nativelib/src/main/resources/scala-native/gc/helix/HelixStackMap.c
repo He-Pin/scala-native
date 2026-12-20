@@ -396,3 +396,110 @@ size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
 
     return visited;
 }
+
+#if defined(__linux__)
+#include <elf.h>
+#include <stdio.h>
+
+bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
+                                   uintptr_t *outSlide) {
+    if (map == NULL) {
+        return false;
+    }
+    if (outRawBuf != NULL) {
+        *outRawBuf = NULL;
+    }
+    if (outSlide != NULL) {
+        *outSlide = 0;
+    }
+
+    FILE *f = fopen("/proc/self/exe", "rb");
+    if (f == NULL) {
+        return false;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return false;
+    }
+    long fsize = ftell(f);
+    if (fsize <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsize);
+    if (buf == NULL) {
+        fclose(f);
+        return false;
+    }
+    size_t nread = fread(buf, 1, (size_t)fsize, f);
+    fclose(f);
+    if (nread != (size_t)fsize) {
+        free(buf);
+        return false;
+    }
+
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)buf;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64) {
+        free(buf);
+        return false;
+    }
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(buf + eh->e_shoff);
+    const char *shstr = (const char *)(buf + sh[eh->e_shstrndx].sh_offset);
+
+    uint8_t *secData = NULL;
+    size_t secSize = 0;
+    for (int i = 0; i < eh->e_shnum; i++) {
+        const char *name = shstr + sh[i].sh_name;
+        if (strcmp(name, ".llvm_stackmaps") == 0) {
+            secSize = (size_t)sh[i].sh_size;
+            if (secSize > 0) {
+                secData = (uint8_t *)malloc(secSize);
+                if (secData != NULL) {
+                    memcpy(secData, buf + sh[i].sh_offset, secSize);
+                }
+            }
+            break;
+        }
+    }
+    free(buf);
+    if (secData == NULL || secSize == 0) {
+        free(secData);
+        return false;
+    }
+
+    // Read PIE load bias from /proc/self/maps first executable mapping if PIE.
+    if (outSlide != NULL && eh->e_type == ET_DYN) {
+        FILE *mf = fopen("/proc/self/maps", "r");
+        if (mf != NULL) {
+            unsigned long start = 0, offset = 0;
+            char perms[8];
+            if (fscanf(mf, "%lx-%*lx %7s %lx", &start, perms, &offset) == 3) {
+                *outSlide = (uintptr_t)(start - offset);
+            }
+            fclose(mf);
+        }
+    }
+
+    if (!HelixStackMap_Parse(map, secData, secSize)) {
+        free(secData);
+        return false;
+    }
+    if (outRawBuf != NULL) {
+        *outRawBuf = secData;
+    }
+    return true;
+}
+#else
+bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
+                                   uintptr_t *outSlide) {
+    (void)map;
+    if (outRawBuf != NULL) {
+        *outRawBuf = NULL;
+    }
+    if (outSlide != NULL) {
+        *outSlide = 0;
+    }
+    return false;
+}
+#endif

@@ -315,6 +315,9 @@ private[scalanative] object TextWriter extends ModuleWriter {
       out.char(')')
       attrSet(al.fn, leadingSpace = true, trailingSpace = false)
       suffix(f, a, " ")
+      if (f.gcStrategy != null && f.gcStrategy.nonEmpty) {
+        out.str(" gc \"").str(f.gcStrategy).char('\"')
+      }
       if (!f.personality.isNone) {
         out.str(" personality ")
         typedValue(f.personality)
