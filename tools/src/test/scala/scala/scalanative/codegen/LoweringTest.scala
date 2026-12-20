@@ -547,6 +547,32 @@ class LoweringTest extends CodeGenSpec {
            |  }
            |  @noinline def isBoxEmpty(b: Box): Boolean =
            |    b.value == null
+           |  @noinline def maybeUseBox(b: Box): AnyRef = {
+           |    val v = b.value
+           |    if (v != null) v.toString else null
+           |  }
+           |  @noinline def extendArray(a: Array[AnyRef], v: AnyRef): Array[AnyRef] = {
+           |    val b = java.util.Arrays.copyOf(a, a.length + 1)
+           |    b(a.length) = v
+           |    b
+           |  }
+           |  @noinline def makeBox(): Box = new Box(null)
+           |  @noinline def initFromFactory(v: AnyRef): Box = {
+           |    val b = makeBox()
+           |    b.value = v
+           |    b
+           |  }
+           |  @noinline def maybeReuseBox(cond: Boolean, existing: Box): Box =
+           |    if (cond) new Box(null) else existing
+           |  @noinline def initFromMaybeReuse(
+           |      cond: Boolean,
+           |      existing: Box,
+           |      v: AnyRef
+           |  ): Box = {
+           |    val b = maybeReuseBox(cond, existing)
+           |    b.value = v
+           |    b
+           |  }
            |  @noinline def readOffHeapTag(h: TagHolder): OffHeapTag =
            |    h.tag
            |  @noinline def writeOffHeapTag(h: TagHolder, t: OffHeapTag): Unit =
@@ -595,6 +621,10 @@ class LoweringTest extends CodeGenSpec {
            |    setBaseHolder(ModuleHolder, b)
            |    setArrayElem(a2, aDyn(0))
            |    println(isBoxEmpty(b))
+           |    println(maybeUseBox(b))
+           |    println(extendArray(a1, b))
+           |    println(initFromFactory(b))
+           |    println(initFromMaybeReuse(args.nonEmpty, b, bb))
            |    println(swap(b, "b"))
            |    println(readFinalTwice(p, a2))
            |    println(readTwoFinalsOneFlag(p))
@@ -728,6 +758,99 @@ class LoweringTest extends CodeGenSpec {
         "Null-check-only reference load must not load evacActive",
         0,
         countJadeStateFieldLoadsIn(isBoxEmptyInsts, 0)
+      )
+      val maybeUseBoxInsts = mainMethod(
+        defns,
+        "maybeUseBox",
+        Seq(nir.Type.Ref(nir.Global.Top("Box")), nir.Rt.Object)
+      )
+      val firstNullCompIdx = maybeUseBoxInsts.indexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, _, nir.Val.Null),
+              _
+            ) =>
+          true
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Null, _),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+      val firstEvacElemIdx = maybeUseBoxInsts.indexWhere {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(0))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern("scalanative_GC_jade_state") =>
+          true
+        case _ => false
+      }
+      assertTrue(
+        "Nullable reference load compared against null must test null before loading evacActive",
+        firstNullCompIdx >= 0 && firstEvacElemIdx > firstNullCompIdx
+      )
+      val extendArrayInsts = mainMethod(
+        defns,
+        "extendArray",
+        Seq(
+          nir.Type.Array(nir.Rt.Object),
+          nir.Rt.Object,
+          nir.Type.Array(nir.Rt.Object)
+        )
+      )
+      assertFalse(
+        "Store into array freshly returned by Arrays.copyOf must elide SATB barrier",
+        hasJadeCallIn(extendArrayInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      assertEquals(
+        "Store into dynamic-length array returned by Arrays.copyOf must keep branchless card mark",
+        1,
+        countJadeStateFieldLoadsIn(extendArrayInsts, 8)
+      )
+      val initFromFactoryInsts = mainMethod(
+        defns,
+        "initFromFactory",
+        Seq(nir.Rt.Object, nir.Type.Ref(nir.Global.Top("Box")))
+      )
+      assertFalse(
+        "Store into fresh small young object returned by factory must elide SATB barrier",
+        hasJadeCallIn(initFromFactoryInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      assertEquals(
+        "Store into fresh small young object returned by factory must elide card mark",
+        0,
+        countJadeStateFieldLoadsIn(initFromFactoryInsts, 8) +
+          countJadeStateFieldLoadsIn(initFromFactoryInsts, 7)
+      )
+      val initFromMaybeReuseInsts = mainMethod(
+        defns,
+        "initFromMaybeReuse",
+        Seq(
+          nir.Type.Bool,
+          nir.Type.Ref(nir.Global.Top("Box")),
+          nir.Rt.Object,
+          nir.Type.Ref(nir.Global.Top("Box"))
+        )
+      )
+      assertTrue(
+        "Store into conditionally reused object must keep SATB barrier",
+        hasJadeCallIn(
+          initFromMaybeReuseInsts,
+          "scalanative_GC_jade_satb_barrier"
+        )
+      )
+      assertEquals(
+        "Store into conditionally reused object must keep branchless card mark",
+        1,
+        countJadeStateFieldLoadsIn(initFromMaybeReuseInsts, 8)
       )
       val readOffHeapTagInsts = mainMethod(
         defns,
@@ -924,6 +1047,51 @@ class LoweringTest extends CodeGenSpec {
       assertFalse(
         "Immix GC must not emit Jade SATB barrier",
         hasJadeCall(defns, "scalanative_GC_jade_satb_barrier")
+      )
+    }
+
+    // Programs forging custom off-heap objects via scalanative_object_set_rtti
+    // (e.g. CustomGCRootsTest) must fall back from branchless cardTableBias
+    // (field 8) to bounds-checked cardTable (field 7).
+    val customOffHeapSources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |@extern object CustomHeader {
+           |  @name("scalanative_object_set_rtti")
+           |  def setRtti(obj: Ptr[Byte], cls: Ptr[Byte]): Unit = extern
+           |}
+           |final class Node(var next: AnyRef)
+           |object Main {
+           |  @noinline def setNext(n: Node, v: AnyRef): Unit = n.next = v
+           |  def main(args: Array[String]): Unit = {
+           |    val buf = stackalloc[Byte](64)
+           |    if (args.length < 0) CustomHeader.setRtti(buf, buf)
+           |    val n = new Node(null)
+           |    setNext(n, args)
+           |  }
+           |}""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = customOffHeapSources,
+      setupConfig = _.withGC(build.GC.jade)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val setNextInsts = mainMethod(
+        defns,
+        "setNext",
+        Seq(nir.Type.Ref(nir.Global.Top("Node")), nir.Rt.Object, nir.Type.Unit)
+      )
+      assertEquals(
+        "Custom off-heap object forging must disable branchless cardTableBias (field 8)",
+        0,
+        countJadeStateFieldLoadsIn(setNextInsts, 8)
+      )
+      assertEquals(
+        "Custom off-heap object forging must fall back to guarded cardTable (field 7)",
+        1,
+        countJadeStateFieldLoadsIn(setNextInsts, 7)
       )
     }
   }

@@ -42,6 +42,38 @@ object Proxy {
     Intrinsics.castRawPtrToObject(GC.Jade.weakRefGet(field))
   def GC_Jade_weakRefRefersTo(field: RawPtr, obj: AnyRef): Boolean =
     GC.Jade.weakRefRefersTo(field, obj)
+  @alwaysinline def GC_Jade_arraycopyObjectArray(
+      dst: AnyRef,
+      src: AnyRef,
+      srcPos: Int,
+      length: Int
+  ): Unit = {
+    val dstPtr = Intrinsics.elemRawPtr(
+      Intrinsics.castObjectToRawPtr(dst),
+      MemoryLayout.Array.ValuesOffset
+    )
+    val srcPtr =
+      if (srcPos == 0)
+        Intrinsics.elemRawPtr(
+          Intrinsics.castObjectToRawPtr(src),
+          MemoryLayout.Array.ValuesOffset
+        )
+      else
+        Intrinsics.elemRawPtr(
+          Intrinsics.castObjectToRawPtr(src),
+          Intrinsics.castLongToRawSize(
+            MemoryLayout.Array.ValuesOffset.toLong +
+              srcPos.toLong * Intrinsics
+                .castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
+                .toLong
+          )
+        )
+    GC.arraycopyRefs(
+      dstPtr,
+      srcPtr,
+      Intrinsics.castIntToRawSizeUnsigned(length)
+    )
+  }
   @alwaysinline def GC_Jade_identityHashCode(obj: AnyRef): Int =
     if (obj == null) 0
     else if (LinktimeInfo.isCompactObjectHeadersEnabled ||

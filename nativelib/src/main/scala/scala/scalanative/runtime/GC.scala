@@ -240,7 +240,6 @@ object GC {
 
   /** Jade GC barrier-aware reference array copy (supports overlapping ranges).
    */
-  @noinline
   @name("scalanative_GC_jade_arraycopy_refs")
   private[runtime] def arraycopyRefs(
       dst: RawPtr,

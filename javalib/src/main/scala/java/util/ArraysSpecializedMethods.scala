@@ -11,6 +11,8 @@ import scala.annotation.tailrec
 
 import java.{lang => jl}
 
+import scala.scalanative.meta.LinktimeInfo
+import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.unsafe.{Ptr, stackalloc}
 
 /* Per element type copies of the helpers behind the public `Arrays`
@@ -4187,7 +4189,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
     val ret = new Array[scala.AnyRef](newLength)
-    System.arraycopy(original, 0, ret, 0, copyLength)
+    if (LinktimeInfo.gc.isJade) {
+      if (copyLength > 0) {
+        Proxy.GC_Jade_arraycopyObjectArray(ret, original, 0, copyLength)
+      }
+    } else {
+      System.arraycopy(original, 0, ret, 0, copyLength)
+    }
     ret
   }
 
@@ -4202,7 +4210,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     val retLength = end - start
     val copyLength = Math.min(retLength, original.length - start)
     val ret = new Array[scala.AnyRef](retLength)
-    System.arraycopy(original, start, ret, 0, copyLength)
+    if (LinktimeInfo.gc.isJade) {
+      if (start < 0 || start > original.length)
+        throw new ArrayIndexOutOfBoundsException(start)
+      if (copyLength > 0) {
+        Proxy.GC_Jade_arraycopyObjectArray(ret, original, start, copyLength)
+      }
+    } else {
+      System.arraycopy(original, start, ret, 0, copyLength)
+    }
     ret
   }
 

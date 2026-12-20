@@ -541,23 +541,23 @@ static NOINLINE void jadeArraycopyRefsSlow(JadeHeap *heap, void *dst, void *src,
 void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
     if (count == 0 || dst == src)
         return;
-    JadeHeap *heap = &jadeHeap;
     const JadeBarrierState *st = &scalanative_GC_jade_state;
     // evacActive & markingActive are armed strictly inside STW before safepoint
     // release, so relaxed loads avoid per-call ARM64 ldaprb barriers.
-    bool evacActive = atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
-                                           memory_order_relaxed) != 0;
-    bool marking = atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
-                                        memory_order_relaxed) != 0;
+    uint8_t evacActive = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&st->evacActive, memory_order_relaxed);
+    uint8_t marking = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&st->markingActive, memory_order_relaxed);
 
     // Fast path: when neither evacuation nor SATB marking is active, no
-    // safepoint can occur inside this C helper; copy small arrays inline to
-    // avoid PLT memmove overhead and use SIMD memmove for larger copies.
-    if (LIKELY(!evacActive && !marking)) {
+    // safepoint can occur inside this C helper; copy small arrays inline using
+    // only the hot barrier-state cache line and use SIMD memmove for larger
+    // copies.
+    if (LIKELY((evacActive | marking) == 0)) {
         if (LIKELY(count <= 8)) {
             uintptr_t *d = (uintptr_t *)dst;
             const uintptr_t *s = (const uintptr_t *)src;
-            if (d < s || d >= s + count) {
+            if (LIKELY(d < s || d >= s + count)) {
                 for (size_t i = 0; i < count; i++) {
                     d[i] = s[i];
                 }
@@ -566,15 +566,31 @@ void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
                     d[i - 1] = s[i - 1];
                 }
             }
-        } else {
-            memmove(dst, src, count * sizeof(uintptr_t));
+            uintptr_t startAddr = (uintptr_t)dst;
+            uintptr_t off = startAddr - st->heapBase;
+            if (LIKELY(off < st->heapSize)) {
+                uint8_t *bias = st->cardTableBias;
+                size_t startCard = startAddr >> JADE_CARD_SHIFT;
+                uintptr_t endAddr = startAddr + count * sizeof(uintptr_t) - 1;
+                size_t endCard = endAddr >> JADE_CARD_SHIFT;
+                atomic_store_explicit((_Atomic(uint8_t) *)&bias[startCard], 1,
+                                      memory_order_relaxed);
+                if (UNLIKELY(endCard != startCard &&
+                             (endAddr - st->heapBase) < st->heapSize)) {
+                    atomic_store_explicit((_Atomic(uint8_t) *)&bias[endCard], 1,
+                                          memory_order_relaxed);
+                }
+            }
+            return;
         }
-        JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst,
+        memmove(dst, src, count * sizeof(uintptr_t));
+        JadeBarrier_MarkCardsRange(&jadeHeap, (uintptr_t)dst,
                                    count * sizeof(uintptr_t));
         return;
     }
 
-    jadeArraycopyRefsSlow(heap, dst, src, count, evacActive, marking);
+    jadeArraycopyRefsSlow(&jadeHeap, dst, src, count, evacActive != 0,
+                          marking != 0);
 }
 
 NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
