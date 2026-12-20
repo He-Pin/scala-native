@@ -7,6 +7,7 @@
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "HelixStackMap.h"
 static atomic_bool g_smInitDone = false;
 static bool g_smAvailable = false;
@@ -280,13 +281,21 @@ bool HelixRoots_InitStackMap(void) {
     if (atomic_compare_exchange_strong_explicit(
             &g_smInitDone, &expected, true, memory_order_acq_rel,
             memory_order_acquire)) {
+        bool logInit = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL);
+        struct timespec t0, t1;
+        if (logInit) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+        }
         g_smAvailable = HelixStackMap_LoadFromSelfElf(
             &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
-        if (getenv("GC_HELIX_STATEPOINT_LOG") != NULL) {
+        if (logInit) {
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double initMs = (double)(t1.tv_sec - t0.tv_sec) * 1e3 +
+                            (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
             fprintf(stderr,
-                    "[HelixStatepoint] init=%d funcs=%u recs=%u locs=%zu "
-                    "slide=0x%lx\n",
-                    g_smAvailable ? 1 : 0, g_rootsStackMap.numFunctions,
+                    "[HelixStatepoint] init=%d init_ms=%.2f funcs=%u recs=%u "
+                    "locs=%zu slide=0x%lx\n",
+                    g_smAvailable ? 1 : 0, initMs, g_rootsStackMap.numFunctions,
                     g_rootsStackMap.numRecords, g_rootsStackMap.locationCount,
                     (unsigned long)g_rootsPieSlide);
         }

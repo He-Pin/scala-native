@@ -115,11 +115,23 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
     uint32_t totalFunctions = 0;
     uint32_t totalConstants = 0;
     size_t entryCount = 0;
-    size_t entryCap = 0;
-    HelixStackMapEntry *entries = NULL;
-    size_t locCap = 0;
+    size_t entryCap = (size >= 65536u) ? (size / 128u) : 0u;
+    HelixStackMapEntry *entries =
+        (entryCap > 0) ? (HelixStackMapEntry *)malloc(
+                             entryCap * sizeof(HelixStackMapEntry))
+                       : NULL;
+    if (entries == NULL) {
+        entryCap = 0;
+    }
+    size_t locCap = (size >= 65536u) ? (size / 16u) : 0u;
     size_t locCount = 0;
-    HelixStackMapLocation *locs = NULL;
+    HelixStackMapLocation *locs =
+        (locCap > 0) ? (HelixStackMapLocation *)malloc(
+                           locCap * sizeof(HelixStackMapLocation))
+                     : NULL;
+    if (locs == NULL) {
+        locCap = 0;
+    }
 
     // A linked ELF `.llvm_stackmaps` section concatenates one StackMap v3
     // chunk per object file that contained statepoints.
@@ -435,7 +447,11 @@ size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
 
 #if defined(__linux__)
 #include <elf.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
                                    uintptr_t *outSlide) {
@@ -449,59 +465,48 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
         *outSlide = 0;
     }
 
-    FILE *f = fopen("/proc/self/exe", "rb");
-    if (f == NULL) {
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd < 0) {
         return false;
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= (off_t)sizeof(Elf64_Ehdr)) {
+        close(fd);
         return false;
     }
-    long fsize = ftell(f);
-    if (fsize <= 0 || fseek(f, 0, SEEK_SET) != 0) {
-        fclose(f);
+    size_t fsize = (size_t)st.st_size;
+    void *mapped = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
         return false;
     }
-    uint8_t *buf = (uint8_t *)malloc((size_t)fsize);
-    if (buf == NULL) {
-        fclose(f);
-        return false;
-    }
-    size_t nread = fread(buf, 1, (size_t)fsize, f);
-    fclose(f);
-    if (nread != (size_t)fsize) {
-        free(buf);
-        return false;
-    }
+    const uint8_t *buf = (const uint8_t *)mapped;
 
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)buf;
     if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
         eh->e_ident[EI_CLASS] != ELFCLASS64) {
-        free(buf);
+        munmap(mapped, fsize);
         return false;
     }
     const bool isPie = (eh->e_type == ET_DYN);
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(buf + eh->e_shoff);
     const char *shstr = (const char *)(buf + sh[eh->e_shstrndx].sh_offset);
 
-    uint8_t *secData = NULL;
+    const uint8_t *secData = NULL;
     size_t secSize = 0;
     for (int i = 0; i < eh->e_shnum; i++) {
         const char *name = shstr + sh[i].sh_name;
         if (strcmp(name, ".llvm_stackmaps") == 0) {
             secSize = (size_t)sh[i].sh_size;
-            if (secSize > 0) {
-                secData = (uint8_t *)malloc(secSize);
-                if (secData != NULL) {
-                    memcpy(secData, buf + sh[i].sh_offset, secSize);
-                }
+            if (secSize > 0 && sh[i].sh_offset <= fsize &&
+                secSize <= fsize - (size_t)sh[i].sh_offset) {
+                secData = buf + sh[i].sh_offset;
             }
             break;
         }
     }
-    free(buf);
     if (secData == NULL || secSize == 0) {
-        free(secData);
+        munmap(mapped, fsize);
         return false;
     }
 
@@ -518,14 +523,11 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
         }
     }
 
-    if (!HelixStackMap_Parse(map, secData, secSize)) {
-        free(secData);
-        return false;
-    }
-    if (outRawBuf != NULL) {
-        *outRawBuf = secData;
-    }
-    return true;
+    bool ok = HelixStackMap_Parse(map, secData, secSize);
+    map->raw = NULL;
+    map->rawSize = 0;
+    munmap(mapped, fsize);
+    return ok;
 }
 #else
 bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
