@@ -82,6 +82,12 @@ private[scalanative] object LLVM {
     else Future.successful(objPath)
   }
 
+  private def isHelixStatepointEnabled(implicit config: Config): Boolean =
+    config.gc == GC.helix &&
+      sys.env.get("GC_HELIX_STATEPOINT").exists(v =>
+        v == "1" || v.equalsIgnoreCase("true")
+      )
+
   private def compileFile(
       srcPath: Path,
       objPath: Path,
@@ -91,9 +97,7 @@ private[scalanative] object LLVM {
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
   ): Future[Path] = Future {
-    val helixStatepointEnabled =
-      config.gc == GC.helix &&
-        sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true"))
+    val helixStatepointEnabled = isHelixStatepointEnabled
     val workDir = config.workDir
     val rawInpath = srcPath.abs
     val outpath = objPath.abs
@@ -111,19 +115,80 @@ private[scalanative] object LLVM {
             "GC_HELIX_STATEPOINT=1 requires LLVM opt (e.g. opt-16) alongside clang"
           )
         )
+        val inlineAsmBarrier =
+          """call void asm sideeffect "", "~{memory}"()"""
+        val optInpath = {
+          val rawPath = Paths.get(rawInpath)
+          val text = new String(Files.readAllBytes(rawPath), "UTF-8")
+          if (text.contains(inlineAsmBarrier)) {
+            val sanPath = Paths.get(rawInpath + ".san.ll")
+            val patched = text.replace(
+              inlineAsmBarrier,
+              inlineAsmBarrier + """ "gc-leaf-function""""
+            )
+            Files.write(sanPath, patched.getBytes("UTF-8"))
+            sanPath.toString
+          } else rawInpath
+        }
         val rewritten = Paths.get(rawInpath + ".rs4gc.bc")
         val cmd = Seq(
           optBin.toString,
           "-passes=rewrite-statepoints-for-gc",
-          rawInpath,
+          optInpath,
           "-o",
           rewritten.toString
         )
         val rc = Process(cmd, workDir.toFile).!
-        if (rc != 0)
-          throw new BuildException(
-            s"Failed to run rewrite-statepoints-for-gc (exit $rc) on $rawInpath"
+        if (rc != 0) {
+          // Work around LLVM 16 RewriteStatepointsForGC bug emitting a dead
+          // gc.relocate referencing @llvm.experimental.gc.statepoint.p0.
+          val rawOut = Paths.get(rawInpath + ".rs4gc.raw.ll")
+          val filteredOut = Paths.get(rawInpath + ".rs4gc.filtered.ll")
+          val emitCmd = Seq(
+            optBin.toString,
+            "-S",
+            "-disable-verify",
+            "-passes=rewrite-statepoints-for-gc",
+            optInpath,
+            "-o",
+            rawOut.toString
           )
+          val emitRc = Process(emitCmd, workDir.toFile).!
+          if (emitRc != 0)
+            throw new BuildException(
+              s"Failed to run rewrite-statepoints-for-gc (exit $emitRc) on $rawInpath"
+            )
+          val marker = "; (@llvm.experimental.gc.statepoint.p0,"
+          val rawLines = Files.readAllLines(rawOut)
+          val keptLines = new java.util.ArrayList[String](rawLines.size())
+          var dropped = 0
+          val it = rawLines.iterator()
+          while (it.hasNext) {
+            val line = it.next()
+            if (line.contains(marker)) dropped += 1
+            else keptLines.add(line)
+          }
+          if (dropped == 0)
+            throw new BuildException(
+              s"Failed to verify rewrite-statepoints-for-gc output (exit $rc) on $rawInpath"
+            )
+          Files.write(filteredOut, keptLines)
+          config.logger.info(
+            s"Filtered $dropped dead LLVM 16 rs4gc relocate line(s) in $rawInpath"
+          )
+          val verifyCmd = Seq(
+            optBin.toString,
+            "-passes=verify",
+            filteredOut.toString,
+            "-o",
+            rewritten.toString
+          )
+          val verifyRc = Process(verifyCmd, workDir.toFile).!
+          if (verifyRc != 0)
+            throw new BuildException(
+              s"Failed to verify filtered rewrite-statepoints-for-gc IR (exit $verifyRc) on $rawInpath"
+            )
+        }
         rewritten.toString
       } else rawInpath
     val keepsFramePointers = config.keepsFramePointers
@@ -361,12 +426,17 @@ private[scalanative] object LLVM {
     val debugFlags = sourceLevelDebugFlags
 
     val platformFlags =
-      if (!config.targetsWindows) Nil
-      else {
+      if (config.targetsWindows) {
         // https://github.com/scala-native/scala-native/issues/2372
         // Clang 22+ defaults to lld-link; allow duplicate UCRT/CPMT symbols.
         Seq("-fuse-ld=lld", "-Wl,/force:multiple")
-      }
+      } else if (
+        config.targetsLinux &&
+        config.compilerConfig.buildTarget == BuildTarget.Application &&
+        isHelixStatepointEnabled
+      ) {
+        Seq("-no-pie")
+      } else Nil
 
     // This is to ensure that the load path of the resulting dynamic library
     // only contains the library filename, instead of the full path

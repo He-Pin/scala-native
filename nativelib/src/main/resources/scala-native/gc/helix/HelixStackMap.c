@@ -112,175 +112,211 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
     }
 
     size_t off = 0;
-    uint8_t version = 0, reserved0 = 0;
-    uint16_t reserved1 = 0;
-    uint32_t numFunctions = 0, numConstants = 0, numRecords = 0;
-
-    if (!readU8(base, size, &off, &version) ||
-        !readU8(base, size, &off, &reserved0) ||
-        !readU16(base, size, &off, &reserved1) ||
-        !readU32(base, size, &off, &numFunctions) ||
-        !readU32(base, size, &off, &numConstants) ||
-        !readU32(base, size, &off, &numRecords)) {
-        return false;
-    }
-
-    // Only LLVM StackMap format v3 (LLVM 3.7+ including LLVM 16).
-    if (version != 3) {
-        return false;
-    }
-
-    FuncInfo *funcs = NULL;
-    if (numFunctions > 0) {
-        funcs = (FuncInfo *)malloc((size_t)numFunctions * sizeof(FuncInfo));
-        if (funcs == NULL) {
-            return false;
-        }
-        for (uint32_t i = 0; i < numFunctions; i++) {
-            if (!readU64(base, size, &off, &funcs[i].address) ||
-                !readU64(base, size, &off, &funcs[i].stackSize) ||
-                !readU64(base, size, &off, &funcs[i].recordCount)) {
-                free(funcs);
-                return false;
-            }
-        }
-    }
-
-    // Skip large constants array (8 bytes each).
-    if (numConstants > 0) {
-        size_t constBytes = (size_t)numConstants * 8u;
-        if (constBytes / 8u != numConstants || off + constBytes > size) {
-            free(funcs);
-            return false;
-        }
-        off += constBytes;
-    }
-
+    uint32_t totalFunctions = 0;
+    uint32_t totalConstants = 0;
+    size_t entryCount = 0;
+    size_t entryCap = 0;
     HelixStackMapEntry *entries = NULL;
-    if (numRecords > 0) {
-        entries = (HelixStackMapEntry *)calloc(
-            numRecords, sizeof(HelixStackMapEntry));
-        if (entries == NULL) {
-            free(funcs);
-            return false;
-        }
-    }
-
     size_t locCap = 0;
     size_t locCount = 0;
     HelixStackMapLocation *locs = NULL;
 
-    uint32_t funcIdx = 0;
-    uint64_t funcRecRem = (numFunctions > 0) ? funcs[0].recordCount : 0;
-
-    for (uint32_t r = 0; r < numRecords; r++) {
-        while (funcIdx < numFunctions && funcRecRem == 0) {
-            funcIdx++;
-            if (funcIdx < numFunctions) {
-                funcRecRem = funcs[funcIdx].recordCount;
-            }
-        }
-        uint64_t fnAddr = (funcIdx < numFunctions) ? funcs[funcIdx].address : 0;
-        uint64_t fnStackSize =
-            (funcIdx < numFunctions) ? funcs[funcIdx].stackSize : 0;
-        if (funcRecRem > 0) {
-            funcRecRem--;
-        }
-
-        uint64_t patchPointId = 0;
-        uint32_t instrOffset = 0;
-        uint16_t recReserved = 0;
-        uint16_t numLocs = 0;
-
-        if (!readU64(base, size, &off, &patchPointId) ||
-            !readU32(base, size, &off, &instrOffset) ||
-            !readU16(base, size, &off, &recReserved) ||
-            !readU16(base, size, &off, &numLocs)) {
+    // A linked ELF `.llvm_stackmaps` section concatenates one StackMap v3
+    // chunk per object file that contained statepoints.
+    while (off < size) {
+        if (size - off < 16) {
             free(locs);
             free(entries);
-            free(funcs);
+            return false;
+        }
+        uint8_t version = 0, reserved0 = 0;
+        uint16_t reserved1 = 0;
+        uint32_t numFunctions = 0, numConstants = 0, numRecords = 0;
+
+        if (!readU8(base, size, &off, &version) ||
+            !readU8(base, size, &off, &reserved0) ||
+            !readU16(base, size, &off, &reserved1) ||
+            !readU32(base, size, &off, &numFunctions) ||
+            !readU32(base, size, &off, &numConstants) ||
+            !readU32(base, size, &off, &numRecords)) {
+            free(locs);
+            free(entries);
             return false;
         }
 
-        if (locCount + numLocs > locCap) {
-            size_t newCap = locCap == 0 ? 64 : locCap * 2;
-            while (newCap < locCount + numLocs) {
+        // Only LLVM StackMap format v3 (LLVM 3.7+ including LLVM 16).
+        if (version != 3) {
+            free(locs);
+            free(entries);
+            return false;
+        }
+
+        FuncInfo *funcs = NULL;
+        if (numFunctions > 0) {
+            funcs = (FuncInfo *)malloc((size_t)numFunctions * sizeof(FuncInfo));
+            if (funcs == NULL) {
+                free(locs);
+                free(entries);
+                return false;
+            }
+            for (uint32_t i = 0; i < numFunctions; i++) {
+                if (!readU64(base, size, &off, &funcs[i].address) ||
+                    !readU64(base, size, &off, &funcs[i].stackSize) ||
+                    !readU64(base, size, &off, &funcs[i].recordCount)) {
+                    free(funcs);
+                    free(locs);
+                    free(entries);
+                    return false;
+                }
+            }
+        }
+
+        // Skip large constants array (8 bytes each).
+        if (numConstants > 0) {
+            size_t constBytes = (size_t)numConstants * 8u;
+            if (constBytes / 8u != numConstants || off + constBytes > size) {
+                free(funcs);
+                free(locs);
+                free(entries);
+                return false;
+            }
+            off += constBytes;
+        }
+
+        if (entryCount + numRecords > entryCap) {
+            size_t newCap = entryCap == 0 ? 64 : entryCap * 2;
+            while (newCap < entryCount + numRecords) {
                 newCap *= 2;
             }
-            HelixStackMapLocation *grown = (HelixStackMapLocation *)realloc(
-                locs, newCap * sizeof(HelixStackMapLocation));
+            HelixStackMapEntry *grown = (HelixStackMapEntry *)realloc(
+                entries, newCap * sizeof(HelixStackMapEntry));
             if (grown == NULL) {
+                free(funcs);
+                free(locs);
+                free(entries);
+                return false;
+            }
+            entries = grown;
+            entryCap = newCap;
+        }
+
+        uint32_t funcIdx = 0;
+        uint64_t funcRecRem = (numFunctions > 0) ? funcs[0].recordCount : 0;
+
+        for (uint32_t r = 0; r < numRecords; r++) {
+            while (funcIdx < numFunctions && funcRecRem == 0) {
+                funcIdx++;
+                if (funcIdx < numFunctions) {
+                    funcRecRem = funcs[funcIdx].recordCount;
+                }
+            }
+            uint64_t fnAddr =
+                (funcIdx < numFunctions) ? funcs[funcIdx].address : 0;
+            uint64_t fnStackSize =
+                (funcIdx < numFunctions) ? funcs[funcIdx].stackSize : 0;
+            if (funcRecRem > 0) {
+                funcRecRem--;
+            }
+
+            uint64_t patchPointId = 0;
+            uint32_t instrOffset = 0;
+            uint16_t recReserved = 0;
+            uint16_t numLocs = 0;
+
+            if (!readU64(base, size, &off, &patchPointId) ||
+                !readU32(base, size, &off, &instrOffset) ||
+                !readU16(base, size, &off, &recReserved) ||
+                !readU16(base, size, &off, &numLocs)) {
                 free(locs);
                 free(entries);
                 free(funcs);
                 return false;
             }
-            locs = grown;
-            locCap = newCap;
-        }
 
-        entries[r].returnAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
-        entries[r].patchPointId = patchPointId;
-        entries[r].stackSize = fnStackSize;
-        entries[r].locOffset = (uint32_t)locCount;
-        entries[r].numLocations = numLocs;
+            if (locCount + numLocs > locCap) {
+                size_t newCap = locCap == 0 ? 64 : locCap * 2;
+                while (newCap < locCount + numLocs) {
+                    newCap *= 2;
+                }
+                HelixStackMapLocation *grown = (HelixStackMapLocation *)realloc(
+                    locs, newCap * sizeof(HelixStackMapLocation));
+                if (grown == NULL) {
+                    free(locs);
+                    free(entries);
+                    free(funcs);
+                    return false;
+                }
+                locs = grown;
+                locCap = newCap;
+            }
 
-        for (uint16_t l = 0; l < numLocs; l++) {
-            uint8_t locType = 0, locRes0 = 0;
-            uint16_t locSize = 0, dwarfReg = 0, locRes1 = 0;
-            int32_t locOff = 0;
-            if (!readU8(base, size, &off, &locType) ||
-                !readU8(base, size, &off, &locRes0) ||
-                !readU16(base, size, &off, &locSize) ||
-                !readU16(base, size, &off, &dwarfReg) ||
-                !readU16(base, size, &off, &locRes1) ||
-                !readI32(base, size, &off, &locOff)) {
+            HelixStackMapEntry *e = &entries[entryCount++];
+            e->returnAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+            e->patchPointId = patchPointId;
+            e->stackSize = fnStackSize;
+            e->locOffset = (uint32_t)locCount;
+            e->numLocations = numLocs;
+
+            for (uint16_t l = 0; l < numLocs; l++) {
+                uint8_t locType = 0, locRes0 = 0;
+                uint16_t locSize = 0, dwarfReg = 0, locRes1 = 0;
+                int32_t locOff = 0;
+                if (!readU8(base, size, &off, &locType) ||
+                    !readU8(base, size, &off, &locRes0) ||
+                    !readU16(base, size, &off, &locSize) ||
+                    !readU16(base, size, &off, &dwarfReg) ||
+                    !readU16(base, size, &off, &locRes1) ||
+                    !readI32(base, size, &off, &locOff)) {
+                    free(locs);
+                    free(entries);
+                    free(funcs);
+                    return false;
+                }
+                locs[locCount].type = locType;
+                locs[locCount].size = locSize;
+                locs[locCount].dwarfRegNum = dwarfReg;
+                locs[locCount].offset = locOff;
+                locCount++;
+            }
+
+            align8(&off);
+            uint16_t pad = 0, numLiveOuts = 0;
+            if (!readU16(base, size, &off, &pad) ||
+                !readU16(base, size, &off, &numLiveOuts)) {
                 free(locs);
                 free(entries);
                 free(funcs);
                 return false;
             }
-            locs[locCount].type = locType;
-            locs[locCount].size = locSize;
-            locs[locCount].dwarfRegNum = dwarfReg;
-            locs[locCount].offset = locOff;
-            locCount++;
+            size_t liveOutBytes = (size_t)numLiveOuts * 4u;
+            if (off + liveOutBytes > size) {
+                free(locs);
+                free(entries);
+                free(funcs);
+                return false;
+            }
+            off += liveOutBytes;
+            align8(&off);
         }
 
-        align8(&off);
-        uint16_t pad = 0, numLiveOuts = 0;
-        if (!readU16(base, size, &off, &pad) ||
-            !readU16(base, size, &off, &numLiveOuts)) {
-            free(locs);
-            free(entries);
-            free(funcs);
-            return false;
-        }
-        size_t liveOutBytes = (size_t)numLiveOuts * 4u;
-        if (off + liveOutBytes > size) {
-            free(locs);
-            free(entries);
-            free(funcs);
-            return false;
-        }
-        off += liveOutBytes;
+        free(funcs);
+        totalFunctions += numFunctions;
+        totalConstants += numConstants;
         align8(&off);
     }
 
-    free(funcs);
-
-    if (numRecords > 1) {
-        qsort(entries, numRecords, sizeof(HelixStackMapEntry),
+    if (entryCount > 1) {
+        qsort(entries, entryCount, sizeof(HelixStackMapEntry),
               compareEntryByReturnAddr);
     }
 
     map->raw = base;
     map->rawSize = size;
-    map->numFunctions = numFunctions;
-    map->numConstants = numConstants;
-    map->numRecords = numRecords;
+    map->numFunctions = totalFunctions;
+    map->numConstants = totalConstants;
+    map->numRecords = (uint32_t)entryCount;
     map->entries = entries;
-    map->entryCount = numRecords;
+    map->entryCount = entryCount;
     map->locations = locs;
     map->locationCount = locCount;
     return true;
@@ -444,6 +480,7 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
         free(buf);
         return false;
     }
+    const bool isPie = (eh->e_type == ET_DYN);
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(buf + eh->e_shoff);
     const char *shstr = (const char *)(buf + sh[eh->e_shstrndx].sh_offset);
 
@@ -469,7 +506,7 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
     }
 
     // Read PIE load bias from /proc/self/maps first executable mapping if PIE.
-    if (outSlide != NULL && eh->e_type == ET_DYN) {
+    if (outSlide != NULL && isPie) {
         FILE *mf = fopen("/proc/self/maps", "r");
         if (mf != NULL) {
             unsigned long start = 0, offset = 0;

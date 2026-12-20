@@ -4,6 +4,26 @@
 #include "HelixObject.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+#include <stdio.h>
+#include <stdlib.h>
+#include "HelixStackMap.h"
+static atomic_bool g_smInitDone = false;
+static bool g_smAvailable = false;
+static HelixStackMap g_rootsStackMap;
+static uint8_t *g_rootsStackMapRaw = NULL;
+static uintptr_t g_rootsPieSlide = 0;
+
+typedef struct PreciseSlotAdapterCtx {
+    HelixHeap *heap;
+    HelixRootSlotCallback onSlot;
+    void *userCtx;
+} PreciseSlotAdapterCtx;
+
+static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx);
+static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
+                                    bool isDerived, void *userCtx);
+#endif
 
 typedef struct RootScanCtx {
     HelixHeap *heap;
@@ -122,14 +142,78 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
     StackScanRange ranges[2];
     int nRanges = threadStackScanableRanges(rangeStart, rangeEnd,
                                             thread->threadInfo, ranges);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    size_t spPreciseFrames = 0;
+    size_t spPreciseSlots = 0;
+    size_t spFallbackWords = 0;
+    bool spReady = HelixRoots_InitStackMap();
+#endif
     for (int i = 0; i < nRanges; i++) {
         word_t **from = (word_t **)ranges[i].from;
         word_t **to = (word_t **)ranges[i].to;
         if (to > from) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            size_t words = (size_t)(to - from);
+            spFallbackWords += words;
+            if (spReady) {
+                for (word_t **cur = from; cur < to; cur++) {
+                    uintptr_t retCand = (uintptr_t)*cur;
+                    uintptr_t nextSp = (uintptr_t)cur + sizeof(void *);
+                    if (retCand >= g_rootsPieSlide &&
+                        nextSp <= (uintptr_t)to) {
+                        const HelixStackMapEntry *hit =
+                            HelixStackMap_FindRecord(&g_rootsStackMap,
+                                                     retCand - g_rootsPieSlide);
+                        if (hit != NULL) {
+                            uintptr_t curRet = retCand;
+                            uintptr_t curSp = nextSp;
+                            uintptr_t stackEnd = (uintptr_t)to;
+                            PreciseSlotAdapterCtx adapter = {
+                                ctx->heap, helixStatepointNoteSlot, NULL};
+                            while (curRet >= g_rootsPieSlide) {
+                                uintptr_t staticRet = curRet - g_rootsPieSlide;
+                                const HelixStackMapEntry *rec =
+                                    HelixStackMap_FindRecord(&g_rootsStackMap,
+                                                             staticRet);
+                                if (rec == NULL) {
+                                    break;
+                                }
+                                spPreciseSlots +=
+                                    HelixStackMap_VisitFrameRoots(
+                                        &g_rootsStackMap, staticRet, 0, curSp,
+                                        preciseSlotAdapter, &adapter);
+                                spPreciseFrames++;
+                                if (rec->stackSize == 0 ||
+                                    rec->stackSize > (stackEnd - curSp)) {
+                                    break;
+                                }
+                                uintptr_t retSlot =
+                                    curSp + (uintptr_t)rec->stackSize;
+                                if (retSlot + sizeof(void *) > stackEnd) {
+                                    break;
+                                }
+                                curRet = *(uintptr_t *)retSlot;
+                                curSp = retSlot + sizeof(void *);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+#endif
             scanConservativeRange(ctx, from, (size_t)(to - from),
                                   sizeof(word_t));
         }
     }
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (getenv("GC_HELIX_STATEPOINT_LOG") != NULL) {
+        fprintf(stderr,
+                "[HelixStatepoint] ready=%d precise_frames=%zu "
+                "precise_slots=%zu fallback_words=%zu\n",
+                spReady ? 1 : 0, spPreciseFrames, spPreciseSlots,
+                spFallbackWords);
+    }
+#endif
 
     size_t regBytes = sizeof(thread->registersBuffer);
     size_t regStride =
@@ -183,13 +267,13 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
 }
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-#include "HelixStackMap.h"
-
-static atomic_bool g_smInitDone = false;
-static bool g_smAvailable = false;
-static HelixStackMap g_rootsStackMap;
-static uint8_t *g_rootsStackMapRaw = NULL;
-static uintptr_t g_rootsPieSlide = 0;
+static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
+                                    bool isDerived, void *userCtx) {
+    (void)heap;
+    (void)slot;
+    (void)isDerived;
+    (void)userCtx;
+}
 
 bool HelixRoots_InitStackMap(void) {
     bool expected = false;
@@ -198,15 +282,17 @@ bool HelixRoots_InitStackMap(void) {
             memory_order_acquire)) {
         g_smAvailable = HelixStackMap_LoadFromSelfElf(
             &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
+        if (getenv("GC_HELIX_STATEPOINT_LOG") != NULL) {
+            fprintf(stderr,
+                    "[HelixStatepoint] init=%d funcs=%u recs=%u locs=%zu "
+                    "slide=0x%lx\n",
+                    g_smAvailable ? 1 : 0, g_rootsStackMap.numFunctions,
+                    g_rootsStackMap.numRecords, g_rootsStackMap.locationCount,
+                    (unsigned long)g_rootsPieSlide);
+        }
     }
     return g_smAvailable;
 }
-
-typedef struct PreciseSlotAdapterCtx {
-    HelixHeap *heap;
-    HelixRootSlotCallback onSlot;
-    void *userCtx;
-} PreciseSlotAdapterCtx;
 
 static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx) {
     PreciseSlotAdapterCtx *ctx = (PreciseSlotAdapterCtx *)rawCtx;
