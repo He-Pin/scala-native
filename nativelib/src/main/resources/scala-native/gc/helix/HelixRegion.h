@@ -15,8 +15,16 @@ typedef enum HelixRegionState {
     HELIX_REGION_HUMONGOUS_START = 4,
     HELIX_REGION_HUMONGOUS_CONT = 5,
     // Pre-reserved emergency region for recoverable OutOfMemoryError throwing.
-    HELIX_REGION_RESERVED = 6
+    HELIX_REGION_RESERVED = 6,
+    // Unreachable evacuated/empty region whose metadata slices are being
+    // cleared concurrently outside STW before returning to HELIX_REGION_FREE.
+    HELIX_REGION_RECLAIMING = 7
 } HelixRegionState;
+
+static inline bool HelixRegion_IsInactiveState(HelixRegionState st) {
+    return st == HELIX_REGION_FREE || st == HELIX_REGION_RESERVED ||
+           st == HELIX_REGION_RECLAIMING;
+}
 
 typedef enum HelixRegionBitmapState {
     HELIX_BM_ANCHORS_ONLY = 0,
@@ -74,10 +82,6 @@ typedef struct HelixRegion {
     // 1 = single GC/LVB thread materializing per-object bits,
     // 2 = full per-object allocBitmap populated.
     _Atomic(uint8_t) bitmapState;
-    // Sparse evacuation-verification counter: after 8 hits in an unmaterialized
-    // Young CSet region, switch from per-slice walk to one-time whole-region
-    // bitmap materialization.
-    _Atomic(uint8_t) evacVerifyHits;
 } HelixRegion;
 
 _Static_assert(

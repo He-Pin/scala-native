@@ -59,26 +59,6 @@ NOINLINE void scalanative_GC_init(void) {
 #define HELIX_ALLOC_MAYBE_NOINLINE
 #endif
 
-static HELIX_BARRIER_SLOW_PATH NOINLINE void
-helixPublishSpecialSlow(Object *obj, Rtti *info) {
-    if (HelixObject_IsIntrinsicPinned(info)) {
-        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)obj);
-        if (HelixBitmap_SetAtomic(
-                &helixHeap.pinBitmap,
-                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)obj))) {
-            HelixRegion_AddPermanentPin(&helixHeap.regions[rIdx]);
-        }
-    }
-    HelixHeap_RegisterSpecialObject(&helixHeap, obj);
-}
-
-static INLINE void helixFastPublish(Object *obj, Rtti *info) {
-    Object_SetRtti(obj, info);
-    if (UNLIKELY(HelixObject_IsIntrinsicPinned(info))) {
-        helixPublishSpecialSlow(obj, info);
-    }
-}
-
 GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     MutatorThread *self = currentMutatorThread;
@@ -99,14 +79,14 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
 HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     MutatorThread *self = currentMutatorThread;
-    if (LIKELY(self != NULL)) {
+    if (LIKELY(self != NULL && !HelixObject_IsIntrinsicPinned(info))) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
         if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
             __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
             __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
-            helixFastPublish(obj, info);
+            Object_SetRtti(obj, info);
             return (void *)obj;
         }
     }
@@ -124,7 +104,11 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     // Only arrays within HELIX_TLAB_MAX_REFILL (64KB) can fit in a TLAB.
     // Guarding length <= 8192 && stride <= 8 avoids 128-bit mul/add overflow
     // checks on the fast path while guaranteeing size <= 65560.
-    if (LIKELY(length <= 8192 && stride <= 8)) {
+    // Intrinsically pinned BlobArrays (stride == 1 && conservative scan)
+    // bypass the ephemeral Young TLAB and pack densely into dedicated pinned
+    // Old regions so they never permanently pin ephemeral Young regions.
+    if (LIKELY(length <= 8192 && stride <= 8 &&
+               !(stride == 1 && HelixObject_IsIntrinsicPinned(info)))) {
         size_t size = Helix_AlignUp(sizeof(ArrayHeader) + length * stride,
                                     HELIX_ALLOC_ALIGNMENT);
         MutatorThread *self = currentMutatorThread;
@@ -139,13 +123,6 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
                 arr->length = (int32_t)length;
                 arr->stride = (int32_t)stride;
                 Object_SetRtti((Object *)arr, info);
-                // BlobArray (the only intrinsically pinned array type) extends
-                // Array[Byte] (stride == 1). Checking stride == 1 first lets
-                // LTO constant-fold away the flags check for non-Byte arrays.
-                if (UNLIKELY(stride == 1 &&
-                             HelixObject_IsIntrinsicPinned(info))) {
-                    helixPublishSpecialSlow((Object *)arr, info);
-                }
                 return (void *)arr;
             }
         }

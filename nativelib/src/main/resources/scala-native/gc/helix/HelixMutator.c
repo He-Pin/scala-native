@@ -205,9 +205,16 @@ uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread) {
 void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     if (thread == NULL)
         return;
+    uint32_t oldRegionId = thread->tlab.regionId;
     HelixMutatorThread_FlushTlabMetrics(thread);
     thread->tlab.regionId = UINT32_MAX;
     thread->tlab.nextPlabSize = 0;
+    if (oldRegionId != UINT32_MAX) {
+        uint32_t expected = oldRegionId;
+        atomic_compare_exchange_strong_explicit(
+            &helixHeap.activeYoungRegionId, &expected, UINT32_MAX,
+            memory_order_acq_rel, memory_order_relaxed);
+    }
     thread->youngCopyPlab.cursor = 0;
     thread->youngCopyPlab.limit = 0;
     thread->youngCopyPlab.spanStart = 0;

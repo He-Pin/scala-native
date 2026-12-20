@@ -120,13 +120,16 @@
 #define HELIX_CRDT_OVERFLOW ((uint32_t)0xFFFFFFFFU)
 #define HELIX_CRDT_MAX_REGIONS 65534U
 
-// Region sizing: adaptive default based on max heap size, configurable via
-// GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE (256 KB .. 128
-// MB). 256 KB minimum keeps metadata small on compact heaps; 128 MB maximum
-// supports multi-terabyte heaps (up to 8 TB with 16-bit CRDT region IDs) and
-// reduces humongous object fragmentation on large-heap services.
-#define HELIX_MIN_REGION_SHIFT 18 // 256 KB
-#define HELIX_MAX_REGION_SHIFT 27 // 128 MB
+// Region sizing: adaptive power-of-2 default targeting ~2,048 regions across
+// `(minHeap + maxHeap) / 2` (bounded so `minHeap` retains >= 32 regions),
+// configurable via GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE
+// (256 KB .. 128 MB). 256 KB minimum keeps metadata small on compact heaps;
+// 128 MB maximum supports multi-terabyte heaps (exact 16-bit CRDT up to 8 TB
+// and graceful overflow beyond) while bounding STW region loops to O(1).
+#define HELIX_MIN_REGION_SHIFT 18U          // 256 KB
+#define HELIX_MAX_REGION_SHIFT 27U          // 128 MB
+#define HELIX_TARGET_REGION_COUNT_SHIFT 11U // 2,048 target regions
+#define HELIX_MIN_INITIAL_REGIONS_SHIFT 5U  // >= 32 initial regions
 #define HELIX_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
 #define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 

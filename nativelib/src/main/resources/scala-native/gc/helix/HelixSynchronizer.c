@@ -61,6 +61,105 @@ _Alignas(HELIX_CACHE_LINE_SIZE)
     atomic_bool HelixSynchronizer_stopThreads = false;
 _Alignas(HELIX_CACHE_LINE_SIZE) static mutex_t synchronizerLock;
 
+// Optional zero-overhead STW pause telemetry enabled only when GC_STATS_FILE
+// is set in the environment. All formatting/flushing happens outside STW after
+// mutators have already resumed.
+typedef struct HelixStwRecord {
+    uint64_t startNs;
+    uint64_t ttspNs;
+    uint64_t workNs;
+    uint64_t totalNs;
+    int phase;
+    uint8_t youngActive;
+    uint8_t oldActive;
+} HelixStwRecord;
+
+#define HELIX_STW_STATS_BATCH 32
+static bool helixStwStatsEnabled = false;
+static FILE *helixStwStatsFile = NULL;
+static mutex_t helixStwStatsIoLock;
+static HelixStwRecord helixStwBuf[HELIX_STW_STATS_BATCH];
+static size_t helixStwBufCount = 0;
+static uint64_t helixCurStwStartNs = 0;
+static uint64_t helixCurStwStoppedNs = 0;
+
+static const char *helixStwLabel(const HelixStwRecord *r) {
+    if (r->phase == HELIX_PHASE_FULL_STW)
+        return "full_stw";
+    if (r->youngActive)
+        return "young_stw";
+    if (r->phase == HELIX_PHASE_OLD_EVAC_GROUP)
+        return "old_group_stw";
+    if (r->oldActive || r->phase == HELIX_PHASE_OLD_MARK)
+        return "old_mark_stw";
+    return "stw";
+}
+
+static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
+    if (n == 0 || helixStwStatsFile == NULL)
+        return;
+    mutex_lock(&helixStwStatsIoLock);
+    if (helixStwStatsFile != NULL) {
+        for (size_t i = 0; i < n; i++) {
+            fprintf(helixStwStatsFile, "stw_pause,%s,%llu,%llu,%llu,%llu\n",
+                    helixStwLabel(&recs[i]),
+                    (unsigned long long)recs[i].startNs,
+                    (unsigned long long)recs[i].ttspNs,
+                    (unsigned long long)recs[i].workNs,
+                    (unsigned long long)recs[i].totalNs);
+        }
+        fflush(helixStwStatsFile);
+    }
+    mutex_unlock(&helixStwStatsIoLock);
+}
+
+static void helixStwStatsOnExit(void) {
+    if (!helixStwStatsEnabled || helixStwStatsFile == NULL)
+        return;
+    HelixStwRecord tail[HELIX_STW_STATS_BATCH];
+    size_t n = 0;
+    mutex_lock(&synchronizerLock);
+    n = helixStwBufCount;
+    if (n > 0) {
+        memcpy(tail, helixStwBuf, n * sizeof(HelixStwRecord));
+        helixStwBufCount = 0;
+    }
+    mutex_unlock(&synchronizerLock);
+    helixStwStatsWriteBatch(tail, n);
+    mutex_lock(&helixStwStatsIoLock);
+    if (helixStwStatsFile != NULL) {
+        fclose(helixStwStatsFile);
+        helixStwStatsFile = NULL;
+    }
+    helixStwStatsEnabled = false;
+    mutex_unlock(&helixStwStatsIoLock);
+}
+
+static void helixStwStatsInit(void) {
+    mutex_init(&helixStwStatsIoLock);
+    const char *path = getenv("GC_STATS_FILE");
+    if (path != NULL && path[0] != '\0') {
+        FILE *f = fopen(path, "w");
+        if (f != NULL) {
+            fprintf(f, "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n");
+            fflush(f);
+            helixStwStatsFile = f;
+            helixStwBufCount = 0;
+            helixStwStatsEnabled = true;
+            atexit(helixStwStatsOnExit);
+        } else {
+            GC_LOG_WARN("Helix GC: failed to open GC_STATS_FILE=%s", path);
+        }
+    }
+}
+
+static void helixStwStatsAfterForkChild(void) {
+    mutex_init(&helixStwStatsIoLock);
+    helixStwStatsEnabled = false;
+    helixStwStatsFile = NULL;
+    helixStwBufCount = 0;
+}
+
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 
 _Alignas(HELIX_CACHE_LINE_SIZE)
@@ -465,6 +564,7 @@ static void resumeThreads(void) {
 #ifndef _WIN32
 static void afterForkChild(void) {
     mutex_init(&synchronizerLock);
+    helixStwStatsAfterForkChild();
 #ifndef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     pthread_mutex_init(&threadSuspension.lock, NULL);
     pthread_cond_init(&threadSuspension.resume, NULL);
@@ -504,6 +604,7 @@ static bool reapTerminated(MutatorThread *self) {
 
 void HelixSynchronizer_Init(void) {
     mutex_init(&synchronizerLock);
+    helixStwStatsInit();
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     cachedTrapPageSize = getPageSize();
     scalanative_GC_yieldpoint_trap = YieldPointTrap_init();
@@ -567,6 +668,9 @@ static void awaitLifecycleWaiters(void) {
 
 static void acquireCommonLocked(bool callerIsMutator) {
     awaitLifecycleWaiters();
+    if (UNLIKELY(helixStwStatsEnabled)) {
+        helixCurStwStartNs = Time_current_nanos();
+    }
     HelixMutatorThreads_LockRead();
     suspendThreads();
 
@@ -620,6 +724,9 @@ static void acquireCommonLocked(bool callerIsMutator) {
             thread_yield();
         }
     } while (activeThreads > 0);
+    if (UNLIKELY(helixStwStatsEnabled)) {
+        helixCurStwStoppedNs = Time_current_nanos();
+    }
 }
 
 bool HelixSynchronizer_Acquire(void) {
@@ -659,17 +766,56 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
     HelixMutatorThreads_UnlockRead();
+    HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
+    size_t flushCount = 0;
+    if (UNLIKELY(helixStwStatsEnabled)) {
+        uint64_t endNs = Time_current_nanos();
+        uint64_t sNs = helixCurStwStartNs;
+        uint64_t pNs = helixCurStwStoppedNs;
+        HelixStwRecord rec;
+        rec.startNs = sNs;
+        rec.ttspNs = pNs >= sNs ? (pNs - sNs) : 0ULL;
+        rec.workNs = endNs >= pNs ? (endNs - pNs) : 0ULL;
+        rec.totalNs = endNs >= sNs ? (endNs - sNs) : 0ULL;
+        rec.phase =
+            atomic_load_explicit(&helixHeap.phase, memory_order_relaxed);
+        rec.youngActive =
+            atomic_load_explicit(&helixHeap.youngGcActive, memory_order_relaxed)
+                ? 1U
+                : 0U;
+        rec.oldActive =
+            atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed)
+                ? 1U
+                : 0U;
+        helixStwBuf[helixStwBufCount++] = rec;
+        if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
+            memcpy(flushBatch, helixStwBuf,
+                   helixStwBufCount * sizeof(HelixStwRecord));
+            flushCount = helixStwBufCount;
+            helixStwBufCount = 0;
+        }
+    }
     mutex_unlock(&synchronizerLock);
+    if (UNLIKELY(flushCount > 0)) {
+        helixStwStatsWriteBatch(flushBatch, flushCount);
+    }
 }
 
 #else // !SCALANATIVE_MULTITHREADING_ENABLED
 
-void HelixSynchronizer_Init(void) { mutex_init(&synchronizerLock); }
+void HelixSynchronizer_Init(void) {
+    mutex_init(&synchronizerLock);
+    helixStwStatsInit();
+}
 
 NOINLINE void Synchronizer_yield(void) {}
 
 bool HelixSynchronizer_Acquire(void) {
     mutex_lock(&synchronizerLock);
+    if (UNLIKELY(helixStwStatsEnabled)) {
+        helixCurStwStartNs = Time_current_nanos();
+        helixCurStwStoppedNs = helixCurStwStartNs;
+    }
     if (currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
                                        GC_MutatorThreadState_Unmanaged);
@@ -679,6 +825,10 @@ bool HelixSynchronizer_Acquire(void) {
 
 void HelixSynchronizer_AcquireBlocking(bool callerIsMutator) {
     mutex_lock(&synchronizerLock);
+    if (UNLIKELY(helixStwStatsEnabled)) {
+        helixCurStwStartNs = Time_current_nanos();
+        helixCurStwStoppedNs = helixCurStwStartNs;
+    }
     if (callerIsMutator && currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
                                        GC_MutatorThreadState_Unmanaged);
@@ -690,7 +840,38 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
                                        GC_MutatorThreadState_Managed);
     }
+    HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
+    size_t flushCount = 0;
+    if (UNLIKELY(helixStwStatsEnabled)) {
+        uint64_t endNs = Time_current_nanos();
+        uint64_t sNs = helixCurStwStartNs;
+        HelixStwRecord rec;
+        rec.startNs = sNs;
+        rec.ttspNs = 0ULL;
+        rec.workNs = endNs >= sNs ? (endNs - sNs) : 0ULL;
+        rec.totalNs = rec.workNs;
+        rec.phase =
+            atomic_load_explicit(&helixHeap.phase, memory_order_relaxed);
+        rec.youngActive =
+            atomic_load_explicit(&helixHeap.youngGcActive, memory_order_relaxed)
+                ? 1U
+                : 0U;
+        rec.oldActive =
+            atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed)
+                ? 1U
+                : 0U;
+        helixStwBuf[helixStwBufCount++] = rec;
+        if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
+            memcpy(flushBatch, helixStwBuf,
+                   helixStwBufCount * sizeof(HelixStwRecord));
+            flushCount = helixStwBufCount;
+            helixStwBufCount = 0;
+        }
+    }
     mutex_unlock(&synchronizerLock);
+    if (UNLIKELY(flushCount > 0)) {
+        helixStwStatsWriteBatch(flushBatch, flushCount);
+    }
 }
 
 #endif // SCALANATIVE_MULTITHREADING_ENABLED

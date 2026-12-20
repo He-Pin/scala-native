@@ -54,7 +54,9 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_UPDATE_REFS = 5,
     HELIX_TASK_FULL_MARK = 6,
     HELIX_TASK_YOUNG_WEAK_PROC = 7,
-    HELIX_TASK_OLD_WEAK_PROC = 8
+    HELIX_TASK_OLD_WEAK_PROC = 8,
+    HELIX_TASK_OLD_DRAIN_CARDS = 9,
+    HELIX_TASK_RECLAIM_REGIONS = 10
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags (Paper Section 4.4).
@@ -80,6 +82,15 @@ typedef struct HelixWorkerSlot {
     int id;
 } HelixWorkerSlot;
 
+#define HELIX_EVAC_COPIER_STRIPES 64U
+#define HELIX_EVAC_NORMAL 0U
+#define HELIX_EVAC_ABORTING 1U
+#define HELIX_EVAC_QUIESCED 2U
+
+typedef struct HelixEvacCopierStripe {
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int_fast32_t count;
+} HelixEvacCopierStripe;
+
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     // Startup-immutable geometry & fast-path barrier/lookup tables
@@ -88,6 +99,7 @@ typedef struct HelixHeap {
     size_t heapMaxBytes;
     uint32_t regionShift;
     size_t regionSize;
+    size_t tlabRefillSize;
     uint32_t maxRegions;
     size_t granuleCount;
     size_t cardCount;
@@ -128,6 +140,9 @@ typedef struct HelixHeap {
     // (captures mutator writes occurring between old mark end and group k
     // evac).
     uint8_t *oldDeltaCards;
+    // Swappable dirty-card drain buffer for concurrent Phase 4 pre-drain
+    // before Finish-Group-g STW (zero-invariant outside active pre-drain).
+    uint8_t *oldGroupDrainCards;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
     // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte
@@ -156,10 +171,20 @@ typedef struct HelixHeap {
     atomic_uint_fast32_t humongousRegionCount;
     atomic_uint_fast32_t emergencyRegionId;
     atomic_bool emergencyClaimed;
+    // Shared active Young region for mutator TLAB slice packing so N threads
+    // share 1 active Young region via lock-free 512B-aligned CAS refills
+    // instead of grabbing N separate regions (critical on 16-32 MB heaps and
+    // multi-TB 128 MB-region heaps).
+    atomic_uint_fast32_t activeYoungRegionId;
     // Shared active To-Space copy regions reused across GC cycles & workers so
     // small promotions pack densely instead of wasting a 1MB region per cycle.
     atomic_uint_fast32_t activeOldCopyRegionId;
     atomic_uint_fast32_t activeSurvivorCopyRegionId;
+    // Shared active Old region for intrinsically pinned objects (BlobArrays) so
+    // small pinned buffers pack densely into 1-2 regions instead of pinning
+    // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
+    // heaps.
+    atomic_uint_fast32_t activePinnedRegionId;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -246,6 +271,13 @@ typedef struct HelixHeap {
     int runningWorkersForTask;
     HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
     thread_t workerThreads[HELIX_MAX_GC_THREADS];
+    // Cache-line-striped TryInstallForwarding presence counters and emergency
+    // evacuation abort handshake (`copyMem == NULL`). Lock-free (no rwlock
+    // acquisition inside STW); guarantees no thread can install a forwarding
+    // word after any thread observes an un-forwarded object on evacuation OOM.
+    HelixEvacCopierStripe evacCopierStripes[HELIX_EVAC_COPIER_STRIPES];
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast8_t evacAbortState;
+    mutex_t evacAbortLock;
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
     // so co-running Young GC (Paper Section 4.1 & 5.6) can safely rewrite and
@@ -260,26 +292,39 @@ typedef struct HelixHeap {
     // sibling workers stay alive while initial root objects fan out spans.
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int oldMarkWorkingWorkers;
 
-    // Cache-line isolated parallel work cursor (contended across active
-    // workers), plus dedicated Young card-scan cursor so Young GC can co-run
-    // even when Old GC holds taskDispatchLock during Phases 1-3.
-    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast32_t taskCursor;
-    uint32_t taskLimit;
-    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast32_t youngCardCursor;
-    uint32_t youngCardLimit;
+    // Cache-line isolated 64-bit parallel work cursors (supporting multi-TB
+    // card counts without 32-bit overflow), plus dedicated Young card-scan
+    // cursor so Young GC can co-run while Old GC holds taskDispatchLock.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t taskCursor;
+    size_t taskLimit;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t youngCardCursor;
+    size_t youngCardLimit;
+    // Scratch lists & parallel dispatch state for O(1)-STW deferred concurrent
+    // region reclamation outside STW (eliminates O(HeapSize) memset in STW).
+    uint32_t *youngReclaimIds;
+    uint32_t *oldReclaimIds;
+    const uint32_t *activeReclaimIds;
+    uint32_t activeReclaimCount;
+    bool activeReclaimClearOld;
 
     // -------------------------------------------------------------------------
-    // Lazy background coordinator thread for asynchronous concurrent GC cycles
+    // Lazy background coordinator threads for asynchronous concurrent GC cycles
+    // (bgThread = Young coordinator, oldBgThread = lazily spawned Old
+    // coordinator so proactive Young GCs keep co-running during Old Phase 1-3)
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast8_t bgInitState;
+    atomic_uint_fast8_t oldBgInitState;
     bool bgThreadStarted;
+    bool oldBgThreadStarted;
     atomic_bool bgShutdown;
     atomic_bool bgRequestYoung;
     atomic_bool bgRequestOld;
     pthread_mutex_t bgLock;
     pthread_cond_t bgWakeCond;
+    pthread_cond_t oldBgWakeCond;
     pthread_cond_t bgDoneCond;
     thread_t bgThread;
+    thread_t oldBgThread;
 
     // Custom roots & weak slots & object tracer hook.
     HelixCustomRoots customRoots;
@@ -425,6 +470,8 @@ static inline size_t HelixHeap_CommittedSpans(const HelixHeap *heap) {
 }
 
 // Heap lifecycle & region management (implemented in HelixHeap.c).
+uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
+                                     size_t configuredRegionSize);
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize);
 void HelixHeap_Shutdown(HelixHeap *heap);
 void HelixHeap_AfterForkChild(HelixHeap *heap);
@@ -438,13 +485,19 @@ HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
 HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span);
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
+void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
+void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
+                                   bool clearOldTables);
+void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
+                                     uint32_t count, bool clearOldTables);
+void HelixHeap_WorkerReclaimRegions(HelixHeap *heap);
 bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions);
 void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                         HelixRegionState oldState,
                                         HelixRegionState newState);
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
-void HelixHeap_RunYoungEvacTask(HelixHeap *heap, uint32_t snapshotCards);
+void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards);
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);
 
 // Object allocation APIs.
@@ -480,6 +533,9 @@ bool HelixHeap_TryEnsureRegionBitmapMaterialized(HelixHeap *heap,
                                                  uint32_t regionId);
 bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
                                         const Object *obj);
+bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
+                                                      uint32_t regionId,
+                                                      const Object *obj);
 void HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj);
 void HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj);
 
@@ -500,8 +556,7 @@ static inline bool HelixHeap_IsValidObjectStart(HelixHeap *heap,
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
-    if (st == HELIX_REGION_FREE || st == HELIX_REGION_RESERVED ||
-        st == HELIX_REGION_HUMONGOUS_CONT) {
+    if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_HUMONGOUS_CONT) {
         return false;
     }
     if (UNLIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
@@ -522,7 +577,7 @@ void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
-                               uint32_t workUnits, bool useChasingThreads);
+                               size_t workUnits, bool useChasingThreads);
 void HelixHeap_EnterChasingMode(HelixHeap *heap);
 void HelixHeap_LeaveChasingMode(HelixHeap *heap);
 void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld);
