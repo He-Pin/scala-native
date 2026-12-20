@@ -178,8 +178,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         HelixBitmap_Init(&heap->scannedBitmap, scannedBmMem,
                          heap->granuleCount);
 
-        heap->spanQueueState = (_Atomic(uint8_t) *)mapMetadataOrExit(
-            heap->spanCount, "span queue state");
+        heap->spanQueueState = (_Atomic(uint16_t) *)mapMetadataOrExit(
+            heap->spanCount * sizeof(_Atomic(uint16_t)), "span queue state");
 
         heap->oldDeltaCards =
             (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
@@ -1357,9 +1357,10 @@ static HelixRegion *allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
             return NULL;
         }
         // Attempt heap growth before giving up.
-        uint32_t growBy = HelixHeap_CommittedRegions(heap) / 4;
-        if (growBy < 4)
-            growBy = 4;
+        uint32_t curCommitted = HelixHeap_CommittedRegions(heap);
+        uint32_t growBy = curCommitted / 4U;
+        if (growBy < 4U)
+            growBy = 4U;
         if (HelixHeap_TryGrow(heap, growBy)) {
             mutex_lock(&heap->regionLock);
             freeCount = atomic_load_explicit(&heap->freeRegionCount,
@@ -1538,7 +1539,7 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
             size_t startSpan = HelixHeap_SpanIndex(heap, base);
             size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
             memset((void *)(heap->spanQueueState + startSpan), 0,
-                   spansPerRegion);
+                   spansPerRegion * sizeof(*heap->spanQueueState));
         }
         if (heap->oldDeltaCards != NULL) {
             memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);

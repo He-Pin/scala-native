@@ -149,9 +149,9 @@ typedef struct HelixHeap {
     // granule (1.56%), lazily mapped when Old GC runs. Paired with liveBitmap
     // (seen) so workers compute 8 KiB span diffs via NEON/AVX2/SSE2.
     HelixBitmap scannedBitmap;
-    // Per-8KiB-span queue state (0 = idle, 1 = queued/scanning; 0.012% of
-    // heap), lazily mapped when Old GC runs.
-    _Atomic(uint8_t) *spanQueueState;
+    // Per-8KiB-span packed Green Tea state (IDLE / SINGLE|repOffset / MULTI;
+    // 0.024% of heap), lazily mapped when Old GC runs.
+    _Atomic(uint16_t) *spanQueueState;
     // Group-wise remembered sets: HELIX_MAX_GROUPS x (1 bit per 512B card =
     // 0.39%), lazily mapped per active group in Old GC Phase 3.
     HelixBitmap groupRSets[HELIX_MAX_GROUPS];

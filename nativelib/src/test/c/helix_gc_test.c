@@ -242,7 +242,7 @@ static void testWeakCallback(void) { atomic_fetch_add(&weakCallbackCount, 1); }
 // =============================================================================
 // Test 1: HelixBitmap operations & boundary search
 // =============================================================================
-static void test_bitmap(void) {
+static NOINLINE void test_bitmap(void) {
     printf("[Test 1] HelixBitmap...\n");
     const size_t bits = 4096;
     void *mem = calloc(1, HelixBitmap_RequiredBytes(bits));
@@ -281,7 +281,7 @@ static void test_bitmap(void) {
 // =============================================================================
 // Test 2: Global CRDT deduplication & overflow (-1) (Paper Section 3.3)
 // =============================================================================
-static void test_crdt(void) {
+static NOINLINE void test_crdt(void) {
     printf("[Test 2] HelixCRDT...\n");
     const size_t cards = 1024;
     void *mem = calloc(1, HelixCRDT_RequiredBytes(cards));
@@ -328,7 +328,7 @@ static void test_crdt(void) {
 // =============================================================================
 // Test 3: Algorithm 1 & 2 Hand-over-Hand Grouping (Paper Section 3.2 & 4.2)
 // =============================================================================
-static void test_grouping(void) {
+static NOINLINE void test_grouping(void) {
     printf(
         "[Test 3] Simulation-based Hand-over-Hand Grouping (Alg 1 & 2)...\n");
     const size_t regionSize = 256 * 1024;
@@ -412,7 +412,7 @@ static void test_grouping(void) {
 // =============================================================================
 // Test 4: Single-Phase Young GC, Promotion, Pinning, Old-to-Young Card Table
 // =============================================================================
-static void test_young_gc_and_pinning(void) {
+static NOINLINE void test_young_gc_and_pinning(void) {
     printf("[Test 4] Single-Phase Young GC, Promotion & Pinning...\n");
 
     // Allocate an old-anchor array and promote it into Old via young
@@ -573,7 +573,7 @@ static NOINLINE void extractLiveBucketsRoot(_Atomic(uintptr_t) *oldGraphRoot,
     }
 }
 
-static void test_old_group_gc_and_crdt(void) {
+static NOINLINE void test_old_group_gc_and_crdt(void) {
     printf("[Test 5] Group-wise Concurrent Old GC + CRDT + Hand-over-Hand "
            "Reclamation...\n");
 
@@ -655,7 +655,7 @@ static void test_old_group_gc_and_crdt(void) {
 // =============================================================================
 // Test 6: LVB Self-Healing, Stale-CSet Atomic CAS, Overlapping arraycopyRefs
 // =============================================================================
-static void test_barriers_cas_and_arraycopy(void) {
+static NOINLINE void test_barriers_cas_and_arraycopy(void) {
     printf("[Test 6] LVB Self-Healing, Stale-CSet Atomic CAS & "
            "arraycopyRefs...\n");
 
@@ -828,7 +828,7 @@ static NOINLINE void setupWeakRefTargets(_Atomic(uintptr_t) *wrHolder,
     helixStoreRef(strongHolder, aliveTarget);
 }
 
-static void test_humongous_and_weak_refs(void) {
+static NOINLINE void test_humongous_and_weak_refs(void) {
     printf("[Test 7] Humongous Objects & WeakReferences / WeakSlots...\n");
 
     // Humongous allocation (> regionSize / 2 -> spans multiple regions)
@@ -952,7 +952,7 @@ static void *soakMutatorWorker(void *arg) {
     return NULL;
 }
 
-static void test_multithreaded_online_soak(void) {
+static NOINLINE void test_multithreaded_online_soak(void) {
     printf(
         "[Test 8] Multi-Threaded Online Soak Test (%d threads x %d iters)...\n",
         SOAK_THREADS, SOAK_ITERS);
@@ -1078,7 +1078,7 @@ static NOINLINE uintptr_t setupSuspendedVTOwner(_Atomic(uintptr_t) *vtOwnerRoot,
     return vtLocalOrigAddr;
 }
 
-static void test_virtual_thread_support(void) {
+static NOINLINE void test_virtual_thread_support(void) {
     printf("[Test 9] Virtual Thread SuspendedStacks ObjectTracer & TLS "
            "Slots...\n");
 #ifdef USES_COMPACT_CLASS_REF
@@ -1209,7 +1209,7 @@ static NOINLINE void verify8BSpacingAndPinLocks(_Atomic(uintptr_t) *holderRoot,
 }
 #endif
 
-static void test_compact_object_headers(void) {
+static NOINLINE void test_compact_object_headers(void) {
     printf("[Test 10] Compact Object Headers (sizeof(ObjectHeader)=%zu)...\n",
            sizeof(ObjectHeader));
 #ifdef SCALANATIVE_COMPACT_OBJECT_HEADER
@@ -1438,7 +1438,7 @@ static NOINLINE void setupCompactStringsAndMask(_Atomic(uintptr_t) *csRoots,
     *outHumXor = humInterior ^ 0x5A5A5A5A5A5A5A5AULL;
 }
 
-static void test_compact_strings_support(void) {
+static NOINLINE void test_compact_strings_support(void) {
     printf("[Test 11] Compact Strings (PR #5772: Latin1 ByteArray / UTF16 "
            "CharArray / unsafeElemRawPtr)...\n");
 #ifdef USES_COMPACT_CLASS_REF
@@ -1518,7 +1518,7 @@ static NOINLINE void setupAsyncWeakRef(_Atomic(uintptr_t) *wrRoot) {
     wr->referent = (Object *)ephemeral;
 }
 
-static void test_pr5082_signals_and_async_weakref_callback(void) {
+static NOINLINE void test_pr5082_signals_and_async_weakref_callback(void) {
     printf("[Test 12] PR #5082 Signal Classification & Async WeakRef Callback "
            "Safety...\n");
 
@@ -1639,7 +1639,7 @@ static void *admitStressWorker(void *arg) {
     return NULL;
 }
 
-static void test_pr5766_lockfree_mutator_admit(void) {
+static NOINLINE void test_pr5766_lockfree_mutator_admit(void) {
     printf("[Test 13] PR #5766 Lock-Free Mutator Admission (%d threads x %d "
            "@blocking transitions)...\n",
            ADMIT_STRESS_THREADS, ADMIT_STRESS_ITERS);
@@ -1743,7 +1743,7 @@ static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
     startupLazyInvariantsVerified = true;
 }
 
-static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
+static NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     printf("[Test 14] PR #5792 Cache-Line Isolation, Lazy Init, Half-Chunk "
            "WorkStack & Recoverable OOM...\n");
     assert(startupLazyInvariantsVerified);
@@ -1949,7 +1949,7 @@ static NOINLINE void verifyPinnedTenuredAndChild(_Atomic(uintptr_t) *rootSlot,
     assert((uintptr_t)childAfter != (childOrigXor ^ 0x5A5A5A5A5A5A5A5AULL));
 }
 
-static void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
+static NOINLINE void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
     printf("[Test 15] Lazy Slice Zeroing (dirtyLimit), Physical Decay & "
            "In-Place Pinned Young Tenuring...\n");
     dirtyAndDiscardLifecycles();
@@ -2029,7 +2029,7 @@ static NOINLINE void allocAndAttachChild(_Atomic(uintptr_t) *rootSlot) {
     helixStoreRef((_Atomic(uintptr_t) *)&pCur->next, c0);
 }
 
-static void test_intragroup_pinned_old_region_updates_peer_refs(void) {
+static NOINLINE void test_intragroup_pinned_old_region_updates_peer_refs(void) {
     printf("[Test 16] Intra-Group Pinned Old Region Peer Reference "
            "Updating...\n");
     static _Atomic(uintptr_t) intraGroupRoot = 0;
@@ -2302,7 +2302,7 @@ verifyConcurrentWeakBatch(_Atomic(uintptr_t) *weakArrRoot,
 static void quiesceBgGcBegin(void);
 static void quiesceBgGcEnd(void);
 
-static void test_concurrent_weak_reference_processing(void) {
+static NOINLINE void test_concurrent_weak_reference_processing(void) {
     printf("[Test 17] Helix V2 Concurrent WeakReference Processing "
            "(Young=%u, Old=%u)...\n",
            CONC_YOUNG_WEAK_COUNT, CONC_OLD_WEAK_COUNT);
@@ -2480,7 +2480,8 @@ static NOINLINE void attachSmallYoungChild(_Atomic(uintptr_t) *parentRoot,
     helixStoreRef(&slots[idx], n);
 }
 
-static void test_header_identity_hash_and_active_copy_region_packing(void) {
+static NOINLINE void
+test_header_identity_hash_and_active_copy_region_packing(void) {
     printf("[Test 18] Zero-Pinning Header Identity Hash & Active Copy Region "
            "Packing...\n");
 
@@ -2598,7 +2599,7 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
 // =============================================================================
 // Test 19: Outlined LVB Mid-Path, Adaptive Young Pacing & Growing PLABs
 // =============================================================================
-static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
+static NOINLINE void test_adaptive_young_pacing_and_lvb_mid_path(void) {
     printf("[Test 19] Outlined LVB Mid-Path, Adaptive Young Pacing & Growing "
            "PLABs...\n");
 
@@ -2655,7 +2656,7 @@ static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
 // =============================================================================
 // Test 20: V6 Offset-0 Fast-Alloc Cache Line & Byte-Exact TLAB-Span Metrics
 // =============================================================================
-static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
+static NOINLINE void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     printf("[Test 20] V6 Fast-Alloc Cache-Line Layout & Byte-Exact TLAB-Span "
            "Metrics...\n");
 
@@ -2952,7 +2953,7 @@ static NOINLINE void setupCoRunWeakTargets(_Atomic(uintptr_t) *wrArrayRoot,
     helixStoreRef(bridgeOldRoot, NULL);
 }
 
-static void test_corunning_young_during_old_phase1_mark(void) {
+static NOINLINE void test_corunning_young_during_old_phase1_mark(void) {
     printf("[Test 21] Co-running Young GC During Old Phase 1 Concurrent Mark "
            "(Paper §4.1/§5.6)...\n");
 
@@ -3103,7 +3104,8 @@ static void test_corunning_young_during_old_phase1_mark(void) {
 // Test 22: PLAB UndoCopy + RetirePlab dirtyLimit preservation & active Young
 //          IsValidObjectStart non-materializing verification
 // =============================================================================
-static void test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
+static NOINLINE void
+test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
     printf("[Test 22] PLAB UndoCopy/RetirePlab dirtyLimit & active Young "
            "IsValidObjectStart...\n");
 
@@ -3319,7 +3321,8 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     assert((uintptr_t)childAfter != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
 }
 
-static void test_double_card_table_swap_and_pinned_young_single_pass(void) {
+static NOINLINE void
+test_double_card_table_swap_and_pinned_young_single_pass(void) {
     printf("[Test 23] Double Card Table O(1) Swap & Unmaterialized Pinned "
            "Young Single-Pass Scan...\n");
 
@@ -3431,7 +3434,7 @@ buildRandomizedOldGraphForTest24(_Atomic(uintptr_t) *entryRootSlot,
     free(perm);
 }
 
-static void test_green_tea_span_marking_and_simd(void) {
+static NOINLINE void test_green_tea_span_marking_and_simd(void) {
     printf(
         "[Test 24] Green Tea 8 KiB Page-Centric Old Mark & SIMD Helpers...\n");
 
@@ -3559,10 +3562,113 @@ static void test_green_tea_span_marking_and_simd(void) {
     } while (cur != head && visited <= nNodes + 1);
     assert(visited == nNodes);
 
+    // Verify packed 16-bit Green Tea SINGLE representative + MULTI upgrade
+    // encoding constants are disjoint and cover all 1024 granules per 8 KiB
+    // span.
+    _Static_assert((HELIX_SPAN_STATE_MASK & HELIX_SPAN_REP_MASK) == 0U,
+                   "Span state bits must not overlap 10-bit rep offset");
+    _Static_assert((HELIX_SPAN_GRANULES - 1U) == HELIX_SPAN_REP_MASK,
+                   "Rep mask must cover every 8B granule in an 8 KiB span");
+
+    // Verify sparse single-object spans (1 live object per >8 KiB spacing)
+    // survive Old GC via the SINGLE representative fast path cleanly.
+    static _Atomic(uintptr_t) sparseSingleRoot = 0;
+    scalanative_GC_add_roots(&sparseSingleRoot, &sparseSingleRoot + 1);
+    {
+        const size_t nSparse = 32;
+        ArrayHeader *sArr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, nSparse, sizeof(uintptr_t));
+        scalanative_GC_helix_pin(sArr);
+        helixStoreRef(&sparseSingleRoot, sArr);
+        _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sArr + 1);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        for (size_t k = 0; k < nSparse; k++) {
+            TestNode *live = allocNode(249000ULL + k);
+            helixStoreRef(&sSlots[k], live);
+            // Pad >8 KiB of unreachable nodes between live objects so each
+            // lands in its own 8 KiB span (SINGLE fast path on Old Mark).
+            for (int pad = 0; pad < 256; pad++) {
+                (void)allocNode(249999ULL);
+            }
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+    {
+        ArrayHeader *sArr = (ArrayHeader *)helixLoadRef(&sparseSingleRoot);
+        _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sArr + 1);
+        for (size_t k = 0; k < 32; k++) {
+            TestNode *live = (TestNode *)helixLoadRef(&sSlots[k]);
+            verifyNode(live, 249000ULL + k);
+        }
+    }
+    atomic_store(&sparseSingleRoot, 0);
+    scalanative_GC_remove_roots(&sparseSingleRoot, &sparseSingleRoot + 1);
+
+    // Directional multi-worker Dekker SINGLE/MULTI/IDLE handoff stress test:
+    // 32 independent chains whose hop `j` nodes are interleaved into the same
+    // shared 8 KiB spans so parallel mark workers continuously contend on
+    // IDLE -> SINGLE|rep -> MULTI -> IDLE transitions across 64 hops.
+    static _Atomic(uintptr_t) dekkerChainsRoot = 0;
+    scalanative_GC_add_roots(&dekkerChainsRoot, &dekkerChainsRoot + 1);
+    {
+        const size_t nChains = 32;
+        const size_t nHops = 64;
+        ArrayHeader *heads = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, nChains, sizeof(uintptr_t));
+        scalanative_GC_helix_pin(heads);
+        helixStoreRef(&dekkerChainsRoot, heads);
+        _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(heads + 1);
+        TestNode *prevNodes[32];
+        for (size_t c = 0; c < nChains; c++) {
+            TestNode *n0 = allocNode(260000ULL + c * 1000ULL);
+            helixStoreRef(&hSlots[c], n0);
+            prevNodes[c] = n0;
+        }
+        for (size_t j = 1; j < nHops; j++) {
+            for (size_t c = 0; c < nChains; c++) {
+                TestNode *nj = allocNode(260000ULL + c * 1000ULL + j);
+                helixStoreRef((_Atomic(uintptr_t) *)&prevNodes[c]->next, nj);
+                prevNodes[c] = nj;
+            }
+        }
+        memset(prevNodes, 0, sizeof(prevNodes));
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    for (int round = 0; round < 3; round++) {
+        assert(HelixCollector_CollectOld(&helixHeap, true));
+        assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+        ArrayHeader *heads = (ArrayHeader *)helixLoadRef(&dekkerChainsRoot);
+        _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(heads + 1);
+        for (size_t c = 0; c < 32; c++) {
+            TestNode *curC = (TestNode *)helixLoadRef(&hSlots[c]);
+            for (size_t j = 0; j < 64; j++) {
+                assert(curC != NULL);
+                verifyNode(curC, 260000ULL + c * 1000ULL + j);
+                curC =
+                    (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&curC->next);
+            }
+            assert(curC == NULL);
+        }
+    }
+    atomic_store(&dekkerChainsRoot, 0);
+    scalanative_GC_remove_roots(&dekkerChainsRoot, &dekkerChainsRoot + 1);
+
     atomic_store(&gtRoot, 0);
-    printf("  PASS (SIMD span diff & 4-wide slot filter verified, FIFO span "
-           "queue verified, %zu-node randomized Old graph survived Old+Full "
-           "GC)\n",
+    scalanative_GC_remove_roots(&gtRoot, &gtRoot + 1);
+    printf("  PASS (SIMD span diff, SINGLE rep+hit shortcut, Dekker handoff "
+           "stress & 4-wide slot filter verified, FIFO span queue verified, "
+           "%zu-node randomized Old graph + sparse/interleaved spans survived "
+           "Old+Full GC)\n",
            nNodes);
 }
 
@@ -3624,7 +3730,7 @@ static NOINLINE void scrubTest25Stack(void) {
     }
 }
 
-static void test_inplace_tenured_young_anchors_only_old_mark(void) {
+static NOINLINE void test_inplace_tenured_young_anchors_only_old_mark(void) {
     printf("[Test 25] In-Place Tenured Young (ANCHORS_ONLY) Old Mark...\n");
     static bool rootRegistered = false;
     if (!rootRegistered) {
@@ -3704,7 +3810,8 @@ static void *test26FragmentedMutator(void *arg) {
 }
 #endif
 
-static void test_old_group_linear_predrain_and_shared_tlab_snapshot(void) {
+static NOINLINE void
+test_old_group_linear_predrain_and_shared_tlab_snapshot(void) {
     printf(
         "[Test 26] V14 Old Group Linear Pre-Drain & Multi-TLAB Snapshot...\n");
     static bool rootsRegistered = false;
@@ -3815,7 +3922,8 @@ static void test_old_group_linear_predrain_and_shared_tlab_snapshot(void) {
 // Test 27: Parallel Deferred Region Reclamation (count >= 16, poisoned cursor)
 //          & Formulaic Multi-TB Region Sizing Geometry (32 MB .. 16 TB)
 // =============================================================================
-static void test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
+static NOINLINE void
+test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     printf("[Test 27] Parallel deferred reclaim (count>=16) & multi-TB "
            "region sizing...\n");
 
@@ -3884,8 +3992,8 @@ static void test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
         helixHeap.cardTable[c0] = 1;
         helixHeap.cardTable[c0 + cardsPerRegion - 1U] = 1;
         helixHeap.oldDeltaCards[c0 + 3U] = 1;
-        atomic_store_explicit(&helixHeap.spanQueueState[s0], 1,
-                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.spanQueueState[s0],
+                              HELIX_SPAN_STATE_MULTI, memory_order_relaxed);
         HelixCRDT_Record(&helixHeap.crdt, c0 + 1U, r->id);
     }
 
@@ -4121,7 +4229,7 @@ static NOINLINE void verifyRootFilterChildren(_Atomic(uintptr_t) *oldHolderRoot,
     assert(c1Again == c1);
 }
 
-static void test_root_filter_young_only_and_old_group(void) {
+static NOINLINE void test_root_filter_young_only_and_old_group(void) {
     printf("[Test 28] Young-Only & Old-Group Root Filtering "
            "(HELIX_ROOT_FILTER_*)...\n");
     static _Atomic(uintptr_t) oldHolderRoot = 0;

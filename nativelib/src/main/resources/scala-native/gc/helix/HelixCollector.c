@@ -2646,20 +2646,40 @@ typedef struct OldMarkRootCtx {
 } OldMarkRootCtx;
 
 static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
+                                       size_t granule,
                                        HelixLocalSpanQueue *localSpans) {
-    // Pairs with HelixBitmap_SetAtomicSeqCst (RCsc STLR -> LDAR on ARM64,
-    // lock-or -> mov on x86_64) to guarantee Dekker visibility without an
-    // extra dmb ish fence on producers.
-    if (atomic_load_explicit(&heap->spanQueueState[spanId],
-                             memory_order_seq_cst) == 0U) {
-        uint8_t expected = 0U;
-        if (atomic_compare_exchange_strong_explicit(
-                &heap->spanQueueState[spanId], &expected, 1U,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            if (localSpans != NULL) {
-                HelixLocalSpanQueue_Push(localSpans, spanId);
-            } else {
-                HelixSpanQueue_PushOne(&heap->oldSpanQueue, spanId);
+    // Packed Green Tea representative+hit state machine:
+    // - IDLE -> SINGLE|rep: record 10-bit granule offset and enqueue spanId.
+    // - SINGLE -> MULTI:    second hit arrived while queued/scanning; upgrade
+    //                       to MULTI so consumer runs full SIMD diff sweep.
+    // - MULTI:              already batching; liveBitmap seq_cst bit is visible
+    //                       to consumer's Dekker re-check.
+    uint16_t cur = atomic_load_explicit(&heap->spanQueueState[spanId],
+                                        memory_order_seq_cst);
+    for (;;) {
+        uint16_t st = cur & HELIX_SPAN_STATE_MASK;
+        if (st == HELIX_SPAN_STATE_MULTI) {
+            return;
+        }
+        if (st == HELIX_SPAN_STATE_IDLE) {
+            uint16_t desired = HELIX_SPAN_STATE_SINGLE |
+                               (uint16_t)(granule & HELIX_SPAN_REP_MASK);
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->spanQueueState[spanId], &cur, desired,
+                    memory_order_acq_rel, memory_order_seq_cst)) {
+                if (localSpans != NULL) {
+                    HelixLocalSpanQueue_Push(localSpans, spanId);
+                } else {
+                    HelixSpanQueue_PushOne(&heap->oldSpanQueue, spanId);
+                }
+                return;
+            }
+        } else {
+            // st == HELIX_SPAN_STATE_SINGLE
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->spanQueueState[spanId], &cur, HELIX_SPAN_STATE_MULTI,
+                    memory_order_acq_rel, memory_order_seq_cst)) {
+                return;
             }
         }
     }
@@ -2702,7 +2722,7 @@ static void markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
             return;
         if (HelixBitmap_SetAtomicSeqCst(&heap->liveBitmap, granule)) {
             uint32_t spanId = HelixHeap_SpanIndex(heap, rawAddr);
-            helixEnqueueOldSpan(heap, spanId, localSpans);
+            helixEnqueueOldSpan(heap, spanId, granule, localSpans);
         }
         return;
     }
@@ -2784,7 +2804,7 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
             if (LIKELY(HelixBitmap_TestRelaxed(&heap->allocBitmap, granule)) &&
                 HelixBitmap_SetAtomicSeqCst(&heap->liveBitmap, granule)) {
                 uint32_t spanId = HelixHeap_SpanIndex(heap, val);
-                helixEnqueueOldSpan(heap, spanId, localSpans);
+                helixEnqueueOldSpan(heap, spanId, granule, localSpans);
             }
         }
         if (recordCRDT && srcRegion != targetRIdx && srcRegion != UINT32_MAX) {
@@ -2885,6 +2905,33 @@ static INLINE void oldMarkVisitObjectPrecise(
     }
 }
 
+static INLINE size_t scanOldMarkObject(
+    HelixHeap *heap, uintptr_t objAddr, uint32_t rIdx, HelixLocalStack *stack,
+    HelixLocalStack *weakStack, HelixLocalSpanQueue *localSpans,
+    OldMarkRootCtx *rootCtx, bool recordCRDT, bool allowObjectTracer,
+    bool pinConservative, bool isConcurrent) {
+    Object *obj = (Object *)objAddr;
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+        return 0;
+    HelixObject_AssertLockWords(obj, h);
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    size_t sz = HelixObject_SizeFromHeader(obj, h);
+
+    int32_t refKind = Rtti_ReferenceKind(rtti);
+    bool deferRef = shouldDeferReferenceKind(heap, refKind);
+    if (UNLIKELY(deferRef)) {
+        HelixLocalStack_Push(weakStack, (void *)obj);
+    }
+
+    oldMarkVisitObjectPrecise(heap, obj, rtti, !deferRef, stack, weakStack,
+                              localSpans, recordCRDT, rIdx);
+    scanObjectConservativeFields(heap, obj, pinConservative, allowObjectTracer,
+                                 isConcurrent, HELIX_ROOT_FILTER_ALL, -1,
+                                 oldMarkRootCallback, rootCtx);
+    return sz;
+}
+
 static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
                          HelixLocalStack *stack, HelixLocalStack *weakStack,
                          HelixLocalSpanQueue *localSpans, bool recordCRDT,
@@ -2893,15 +2940,51 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
     size_t firstWord = ((size_t)spanId) * HELIX_SPAN_WORDS;
     const _Atomic(uint64_t) *seenWords = &heap->liveBitmap.words[firstWord];
     uint64_t *scannedWords = (uint64_t *)&heap->scannedBitmap.words[firstWord];
+    uintptr_t spanBase = HelixHeap_AddrForSpan(heap, spanId);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, spanBase);
+    OldMarkRootCtx rootCtx = {stack, localSpans};
+
+    // Green Tea representative+hit single-object fast path:
+    // If only one object hit this 8 KiB span (state == SINGLE|rep), scan that
+    // single object directly without touching the 128B liveBitmap, 128B
+    // scannedBitmap, or 128B Dekker re-check. If no concurrent second hit
+    // upgraded state to MULTI during scanning, CAS(SINGLE -> IDLE) finishes
+    // the span in O(1).
+    uint16_t stWord = atomic_load_explicit(&heap->spanQueueState[spanId],
+                                           memory_order_acquire);
+    if ((stWord & HELIX_SPAN_STATE_MASK) == HELIX_SPAN_STATE_SINGLE) {
+        size_t rep = (size_t)(stWord & HELIX_SPAN_REP_MASK);
+        size_t wIdx = rep >> 6;
+        uint64_t bit = 1ULL << (rep & 63U);
+        if (LIKELY((scannedWords[wIdx] & bit) == 0ULL)) {
+            scannedWords[wIdx] |= bit;
+            uintptr_t objAddr =
+                spanBase + (rep << HELIX_BITMAP_GRANULARITY_SHIFT);
+            size_t sz = scanOldMarkObject(
+                heap, objAddr, rIdx, stack, weakStack, localSpans, &rootCtx,
+                recordCRDT, allowObjectTracer, pinConservative, isConcurrent);
+            if (sz > 0) {
+                atomic_fetch_add_explicit(&heap->regions[rIdx].liveBytes, sz,
+                                          memory_order_relaxed);
+            }
+        }
+        uint16_t expected = stWord;
+        if (LIKELY(atomic_compare_exchange_strong_explicit(
+                &heap->spanQueueState[spanId], &expected, HELIX_SPAN_STATE_IDLE,
+                memory_order_seq_cst, memory_order_acquire))) {
+            return;
+        }
+        // A concurrent hit upgraded SINGLE -> MULTI while we scanned `rep`;
+        // fall through to the full SIMD diff sweep below (which skips `rep`
+        // since its scannedBitmap bit is already set).
+    }
+
     uint64_t diff[HELIX_SPAN_WORDS];
     uint64_t localScanned[HELIX_SPAN_WORDS];
 
     if (LIKELY(HelixSimd_SpanDiffAndMark(seenWords, scannedWords, diff,
                                          localScanned))) {
-        uintptr_t spanBase = HelixHeap_AddrForSpan(heap, spanId);
-        uint32_t rIdx = HelixHeap_RegionIndex(heap, spanBase);
         size_t localLiveBytes = 0;
-        OldMarkRootCtx rootCtx = {stack, localSpans};
 
         for (size_t w = 0; w < HELIX_SPAN_WORDS; w++) {
             uint64_t word = diff[w];
@@ -2918,26 +3001,10 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
                 uintptr_t objAddr =
                     spanBase + (((w << 6) | (size_t)bit)
                                 << HELIX_BITMAP_GRANULARITY_SHIFT);
-                Object *obj = (Object *)objAddr;
-                uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-                if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
-                    continue;
-                HelixObject_AssertLockWords(obj, h);
-                Rtti *rtti = HelixObject_RttiFromHeader(h);
-                localLiveBytes += HelixObject_SizeFromHeader(obj, h);
-
-                int32_t refKind = Rtti_ReferenceKind(rtti);
-                bool deferRef = shouldDeferReferenceKind(heap, refKind);
-                if (UNLIKELY(deferRef)) {
-                    HelixLocalStack_Push(weakStack, (void *)obj);
-                }
-
-                oldMarkVisitObjectPrecise(heap, obj, rtti, !deferRef, stack,
-                                          weakStack, localSpans, recordCRDT,
-                                          rIdx);
-                scanObjectConservativeFields(
-                    heap, obj, pinConservative, allowObjectTracer, isConcurrent,
-                    HELIX_ROOT_FILTER_ALL, -1, oldMarkRootCallback, &rootCtx);
+                localLiveBytes += scanOldMarkObject(
+                    heap, objAddr, rIdx, stack, weakStack, localSpans, &rootCtx,
+                    recordCRDT, allowObjectTracer, pinConservative,
+                    isConcurrent);
             }
         }
 
@@ -2950,15 +3017,38 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
     // Release span ownership and perform Dekker post-release check against
     // stack-local `localScanned` (never touching shared scannedBitmap after
     // release so another worker owning the span cannot race under TSan).
-    atomic_store_explicit(&heap->spanQueueState[spanId], 0U,
+    // If a producer raced in after our IDLE store and transitioned the span to
+    // SINGLE|rep2 while an earlier object from our MULTI phase is still
+    // pending, we MUST upgrade SINGLE|rep2 -> MULTI so the queued consumer runs
+    // the full SIMD diff sweep instead of scanning only `rep2`.
+    atomic_store_explicit(&heap->spanQueueState[spanId], HELIX_SPAN_STATE_IDLE,
                           memory_order_seq_cst);
     atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(HelixSimd_SpanHasPending(seenWords, localScanned))) {
-        uint8_t expected = 0U;
-        if (atomic_compare_exchange_strong_explicit(
-                &heap->spanQueueState[spanId], &expected, 1U,
-                memory_order_acq_rel, memory_order_relaxed)) {
-            HelixLocalSpanQueue_Push(localSpans, spanId);
+        uint16_t cur = atomic_load_explicit(&heap->spanQueueState[spanId],
+                                            memory_order_acquire);
+        for (;;) {
+            uint16_t st = cur & HELIX_SPAN_STATE_MASK;
+            if (st == HELIX_SPAN_STATE_MULTI) {
+                break;
+            }
+            if (st == HELIX_SPAN_STATE_IDLE) {
+                if (atomic_compare_exchange_weak_explicit(
+                        &heap->spanQueueState[spanId], &cur,
+                        HELIX_SPAN_STATE_MULTI, memory_order_acq_rel,
+                        memory_order_acquire)) {
+                    HelixLocalSpanQueue_Push(localSpans, spanId);
+                    break;
+                }
+            } else {
+                // st == HELIX_SPAN_STATE_SINGLE
+                if (atomic_compare_exchange_weak_explicit(
+                        &heap->spanQueueState[spanId], &cur,
+                        HELIX_SPAN_STATE_MULTI, memory_order_acq_rel,
+                        memory_order_acquire)) {
+                    break;
+                }
+            }
         }
     }
 }
@@ -3975,7 +4065,8 @@ bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator) {
                       << (heap->regionShift - HELIX_SPAN_SHIFT);
     HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0, preGranules);
     HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0, preGranules);
-    memset((void *)heap->spanQueueState, 0, preSpans);
+    memset((void *)heap->spanQueueState, 0,
+           preSpans * sizeof(*heap->spanQueueState));
     HelixCRDT_ClearCardRange(&heap->crdt, 0, preCards);
     memset(heap->oldDeltaCards, 0, preCards);
     memset(heap->oldGroupDrainCards, 0, preCards);
@@ -4016,7 +4107,7 @@ bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator) {
     }
     if (UNLIKELY(committedSpans > preSpans)) {
         memset((void *)(heap->spanQueueState + preSpans), 0,
-               committedSpans - preSpans);
+               (committedSpans - preSpans) * sizeof(*heap->spanQueueState));
     }
     if (UNLIKELY(committedCards > preCards)) {
         HelixCRDT_ClearCardRange(&heap->crdt, preCards, committedCards);
@@ -4515,7 +4606,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 
     HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0, committedGranules);
     HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0, committedGranules);
-    memset((void *)heap->spanQueueState, 0, committedSpans);
+    memset((void *)heap->spanQueueState, 0,
+           committedSpans * sizeof(*heap->spanQueueState));
     HelixWorkQueue_Clear(&heap->oldMarkQueue);
     HelixSpanQueue_Clear(&heap->oldSpanQueue);
     HelixWorkQueue_Clear(&heap->satbQueue);

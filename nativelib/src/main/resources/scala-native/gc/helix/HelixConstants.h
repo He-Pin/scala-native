@@ -99,6 +99,15 @@
 #define HELIX_SPAN_GRANULES (HELIX_SPAN_SIZE >> HELIX_BITMAP_GRANULARITY_SHIFT)
 #define HELIX_SPAN_WORDS (HELIX_SPAN_GRANULES >> 6)
 
+// Packed 16-bit per-span Green Tea marking state (0.024% of heap):
+// - bits 15..14: queue state (IDLE / SINGLE representative / MULTI batch)
+// - bits 9..0:   representative granule offset inside the 8 KiB span (0..1023)
+#define HELIX_SPAN_STATE_MASK ((uint16_t)0xC000U)
+#define HELIX_SPAN_STATE_IDLE ((uint16_t)0x0000U)
+#define HELIX_SPAN_STATE_SINGLE ((uint16_t)0x4000U)
+#define HELIX_SPAN_STATE_MULTI ((uint16_t)0x8000U)
+#define HELIX_SPAN_REP_MASK ((uint16_t)0x03FFU)
+
 // Group-wise reclamation parameters (Paper Section 3.2 & 3.3).
 #define HELIX_MAX_GROUPS 16
 #define HELIX_DEFAULT_LIVE_THRESHOLD 0.85
