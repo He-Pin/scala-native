@@ -1,0 +1,58 @@
+From 0e4f7b0c21db45dab491f5903046b14d524a4507 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 18:22:46 +0000
+Subject: [PATCH 2/2] Helix GC: use uint_fast32_t for atomic_uint_fast32_t CAS
+ expected args
+
+---
+ .../src/main/resources/scala-native/gc/helix/HelixHeap.c  | 8 ++++----
+ .../main/resources/scala-native/gc/helix/HelixMutator.c   | 2 +-
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/nativelib/src/main/resources/scala-native/gc/helix/HelixHeap.c b/nativelib/src/main/resources/scala-native/gc/helix/HelixHeap.c
+index ed6c547..0157df4 100644
+--- a/nativelib/src/main/resources/scala-native/gc/helix/HelixHeap.c
++++ b/nativelib/src/main/resources/scala-native/gc/helix/HelixHeap.c
+@@ -1559,15 +1559,15 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
+     atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
+                           HELIX_CSET_NONE, memory_order_release);
+ 
+-    uint32_t expectedOld = regionId;
++    uint_fast32_t expectedOld = regionId;
+     atomic_compare_exchange_strong_explicit(
+         &heap->activeOldCopyRegionId, &expectedOld, UINT32_MAX,
+         memory_order_acq_rel, memory_order_relaxed);
+-    uint32_t expectedSurv = regionId;
++    uint_fast32_t expectedSurv = regionId;
+     atomic_compare_exchange_strong_explicit(
+         &heap->activeSurvivorCopyRegionId, &expectedSurv, UINT32_MAX,
+         memory_order_acq_rel, memory_order_relaxed);
+-    uint32_t expectedPin = regionId;
++    uint_fast32_t expectedPin = regionId;
+     atomic_compare_exchange_strong_explicit(
+         &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
+         memory_order_acq_rel, memory_order_relaxed);
+@@ -2739,7 +2739,7 @@ bool HelixHeap_TryEnsureRegionBitmapMaterialized(HelixHeap *heap,
+     if (atomic_compare_exchange_strong_explicit(
+             &r->bitmapState, &expected, HELIX_BM_MATERIALIZING,
+             memory_order_acq_rel, memory_order_acquire)) {
+-        uint32_t expectedYoung = regionId;
++        uint_fast32_t expectedYoung = regionId;
+         atomic_compare_exchange_strong_explicit(
+             &heap->activeYoungRegionId, &expectedYoung, UINT32_MAX,
+             memory_order_acq_rel, memory_order_relaxed);
+diff --git a/nativelib/src/main/resources/scala-native/gc/helix/HelixMutator.c b/nativelib/src/main/resources/scala-native/gc/helix/HelixMutator.c
+index 1fa3a64..0bed0a5 100644
+--- a/nativelib/src/main/resources/scala-native/gc/helix/HelixMutator.c
++++ b/nativelib/src/main/resources/scala-native/gc/helix/HelixMutator.c
+@@ -210,7 +210,7 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
+     thread->tlab.regionId = UINT32_MAX;
+     thread->tlab.nextPlabSize = 0;
+     if (oldRegionId != UINT32_MAX) {
+-        uint32_t expected = oldRegionId;
++        uint_fast32_t expected = oldRegionId;
+         atomic_compare_exchange_strong_explicit(
+             &helixHeap.activeYoungRegionId, &expected, UINT32_MAX,
+             memory_order_acq_rel, memory_order_relaxed);
+-- 
+2.39.5
