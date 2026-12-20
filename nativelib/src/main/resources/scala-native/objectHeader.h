@@ -201,8 +201,8 @@ static inline void ObjectHeader_CheckReserved(const ObjectHeader *header) {
 #if defined(GC_ASSERTIONS) || !defined(NDEBUG)
 #ifdef SCALANATIVE_COMPACT_OBJECT_HEADER
     uint32_t lw = __atomic_load_n(&header->lockWord, __ATOMIC_RELAXED);
-#ifdef SCALANATIVE_GC_JADE
-    // Jade stores a 29-bit identity hash in bits 3..31 of lockWord; only check
+#ifdef SCALANATIVE_GC_HELIX
+    // Helix stores a 29-bit identity hash in bits 3..31 of lockWord; only check
     // that the low 3 lock-state bits remain valid (never forwarding tag 0b11 or
     // contended bit without lightweight tag).
     uint32_t low = lw & LOCK_WORD_STATE_MASK;
@@ -310,7 +310,7 @@ static inline void Object_AssertLockWords(const Object *object) {
 #if defined(USES_LOCKWORD) && defined(GC_ASSERTIONS)
     uint32_t objectLock = Object_LockWord(object);
     uint32_t classLock = Object_LockWord((const Object *)Object_Rtti(object));
-#ifdef SCALANATIVE_GC_JADE
+#ifdef SCALANATIVE_GC_HELIX
     uint32_t oLow = objectLock & LOCK_WORD_STATE_MASK;
     uint32_t cLow = classLock & LOCK_WORD_STATE_MASK;
     bool badObj =

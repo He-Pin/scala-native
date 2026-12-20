@@ -147,7 +147,7 @@ object LinktimeInfo {
     @resolvedAtLinktime def isBoehm: Boolean = garbageCollector == "boehm"
     @resolvedAtLinktime def isImmix: Boolean = garbageCollector == "immix"
     @resolvedAtLinktime def isCommix: Boolean = garbageCollector == "commix"
-    @resolvedAtLinktime def isJade: Boolean = garbageCollector == "jade"
+    @resolvedAtLinktime def isHelix: Boolean = garbageCollector == "helix"
     @resolvedAtLinktime def isNone: Boolean = garbageCollector == "none"
   }
 

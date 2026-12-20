@@ -124,10 +124,10 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     loadInt(lockWordRef) & StateMask
 
   @alwaysinline private def storeState(state: Int): Unit =
-    if (!LinktimeInfo.gc.isJade) {
+    if (!LinktimeInfo.gc.isHelix) {
       atomic_store_int(lockWordRef, state, memory_order_release)
     } else {
-      // Preserve 29-bit Jade identity hash in bits 3..31 while updating
+      // Preserve 29-bit Helix identity hash in bits 3..31 while updating
       // lock state bits 0..2 atomically.
       var cur = loadInt(lockWordRef)
       val expectedPtr = stackalloc[Int]()
@@ -143,7 +143,7 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     }
 
   @alwaysinline private def casState(expected: Int, state: Int): Boolean =
-    if (!LinktimeInfo.gc.isJade) {
+    if (!LinktimeInfo.gc.isHelix) {
       val expectedPtr = stackalloc[Int]()
       storeInt(expectedPtr, expected)
       atomic_compare_exchange_int(lockWordRef, expectedPtr, state)

@@ -1,8 +1,7 @@
 // Comprehensive unit, algorithmic, concurrency, and long-running soak test
-// suite for Jade GC (EuroSys '24: Group-wise Concurrent Copying Generational
-// GC).
+// suite for Helix GC (Group-wise Concurrent Copying Generational GC).
 //
-// Build & run into target/Debug/ or target/Release/ (see Agent.md).
+// Build & run into target/Debug/ or target/Release/.
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -23,17 +22,17 @@
 #include "gc/shared/GCConfig.h"
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
-#include "gc/jade/JadeConstants.h"
-#include "gc/jade/JadeObject.h"
-#include "gc/jade/JadeBitmap.h"
-#include "gc/jade/JadeCRDT.h"
-#include "gc/jade/JadeRegion.h"
-#include "gc/jade/JadeGrouping.h"
-#include "gc/jade/JadeHeap.h"
-#include "gc/jade/JadeBarrier.h"
-#include "gc/jade/JadeMutator.h"
-#include "gc/jade/JadeSynchronizer.h"
-#include "gc/jade/JadeCollector.h"
+#include "gc/helix/HelixConstants.h"
+#include "gc/helix/HelixObject.h"
+#include "gc/helix/HelixBitmap.h"
+#include "gc/helix/HelixCRDT.h"
+#include "gc/helix/HelixRegion.h"
+#include "gc/helix/HelixGrouping.h"
+#include "gc/helix/HelixHeap.h"
+#include "gc/helix/HelixBarrier.h"
+#include "gc/helix/HelixMutator.h"
+#include "gc/helix/HelixSynchronizer.h"
+#include "gc/helix/HelixCollector.h"
 
 // =============================================================================
 // Minimal runtime stubs for standalone C harness
@@ -73,7 +72,7 @@ __attribute__((noreturn)) void scalanative_throw(void *obj) {
         oomCaughtWasFallback = (obj == (void *)&mockFallbackOomSentinel);
         longjmp(*oomCatchBuf, 1);
     }
-    fprintf(stderr, "Unhandled mock OutOfMemoryError in jade_gc_test\n");
+    fprintf(stderr, "Unhandled mock OutOfMemoryError in helix_gc_test\n");
     _Exit(1);
 }
 
@@ -160,15 +159,15 @@ static void initTestRttis(void) {
 }
 
 // Simulated LLVM-lowered reference load (LVB fast-path + slow-path)
-static inline void *jadeLoadRef(_Atomic(uintptr_t) *slot) {
+static inline void *helixLoadRef(_Atomic(uintptr_t) *slot) {
     void *val = (void *)atomic_load_explicit(slot, memory_order_acquire);
-    uintptr_t off = (uintptr_t)val - scalanative_GC_jade_heap_base;
-    if (off < scalanative_GC_jade_heap_size) {
-        size_t rIdx = off >> scalanative_GC_jade_region_shift;
+    uintptr_t off = (uintptr_t)val - scalanative_GC_helix_heap_base;
+    if (off < scalanative_GC_helix_heap_size) {
+        size_t rIdx = off >> scalanative_GC_helix_region_shift;
         if (atomic_load_explicit(
-                (_Atomic(uint8_t) *)&scalanative_GC_jade_cset_table[rIdx],
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_cset_table[rIdx],
                 memory_order_relaxed) != 0) {
-            val = scalanative_GC_jade_load_barrier(val, (void *)slot);
+            val = scalanative_GC_helix_load_barrier(val, (void *)slot);
         }
     }
     return val;
@@ -176,20 +175,20 @@ static inline void *jadeLoadRef(_Atomic(uintptr_t) *slot) {
 
 // Simulated LLVM-lowered reference store (SATB pre-write + store + Card
 // post-write)
-static inline void jadeStoreRef(_Atomic(uintptr_t) *slot, void *val) {
+static inline void helixStoreRef(_Atomic(uintptr_t) *slot, void *val) {
     if (atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
             memory_order_acquire) != 0) {
-        scalanative_GC_jade_satb_barrier((void *)slot);
+        scalanative_GC_helix_satb_barrier((void *)slot);
     }
     atomic_store_explicit(slot, (uintptr_t)val, memory_order_release);
     if (val != NULL) {
-        uintptr_t off = (uintptr_t)slot - scalanative_GC_jade_heap_base;
-        if (off < scalanative_GC_jade_heap_size) {
-            size_t cardIdx = off >> JADE_CARD_SHIFT;
+        uintptr_t off = (uintptr_t)slot - scalanative_GC_helix_heap_base;
+        if (off < scalanative_GC_helix_heap_size) {
+            size_t cardIdx = off >> HELIX_CARD_SHIFT;
             atomic_store_explicit(
-                (_Atomic(uint8_t) *)&scalanative_GC_jade_card_table[cardIdx], 1,
-                memory_order_relaxed);
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_card_table[cardIdx],
+                1, memory_order_relaxed);
         }
     }
 }
@@ -218,39 +217,39 @@ static atomic_int weakCallbackCount = 0;
 static void testWeakCallback(void) { atomic_fetch_add(&weakCallbackCount, 1); }
 
 // =============================================================================
-// Test 1: JadeBitmap operations & boundary search
+// Test 1: HelixBitmap operations & boundary search
 // =============================================================================
 static void test_bitmap(void) {
-    printf("[Test 1] JadeBitmap...\n");
+    printf("[Test 1] HelixBitmap...\n");
     const size_t bits = 4096;
-    void *mem = calloc(1, JadeBitmap_RequiredBytes(bits));
-    JadeBitmap bm;
-    JadeBitmap_Init(&bm, mem, bits);
+    void *mem = calloc(1, HelixBitmap_RequiredBytes(bits));
+    HelixBitmap bm;
+    HelixBitmap_Init(&bm, mem, bits);
 
-    assert(JadeBitmap_SetAtomic(&bm, 0) == true);
-    assert(JadeBitmap_SetAtomic(&bm, 0) == false);
-    assert(JadeBitmap_SetAtomic(&bm, 63) == true);
-    assert(JadeBitmap_SetAtomic(&bm, 64) == true);
-    assert(JadeBitmap_SetAtomic(&bm, 2000) == true);
-    assert(JadeBitmap_SetAtomic(&bm, 4095) == true);
+    assert(HelixBitmap_SetAtomic(&bm, 0) == true);
+    assert(HelixBitmap_SetAtomic(&bm, 0) == false);
+    assert(HelixBitmap_SetAtomic(&bm, 63) == true);
+    assert(HelixBitmap_SetAtomic(&bm, 64) == true);
+    assert(HelixBitmap_SetAtomic(&bm, 2000) == true);
+    assert(HelixBitmap_SetAtomic(&bm, 4095) == true);
 
     size_t out = 0;
-    assert(JadeBitmap_FindPrevSet(&bm, 0, 62, &out) && out == 0);
-    assert(JadeBitmap_FindPrevSet(&bm, 0, 63, &out) && out == 63);
-    assert(JadeBitmap_FindPrevSet(&bm, 0, 1999, &out) && out == 64);
-    assert(JadeBitmap_FindPrevSet(&bm, 65, 1999, &out) == false);
-    assert(JadeBitmap_FindPrevSet(&bm, 0, 4095, &out) && out == 4095);
+    assert(HelixBitmap_FindPrevSet(&bm, 0, 62, &out) && out == 0);
+    assert(HelixBitmap_FindPrevSet(&bm, 0, 63, &out) && out == 63);
+    assert(HelixBitmap_FindPrevSet(&bm, 0, 1999, &out) && out == 64);
+    assert(HelixBitmap_FindPrevSet(&bm, 65, 1999, &out) == false);
+    assert(HelixBitmap_FindPrevSet(&bm, 0, 4095, &out) && out == 4095);
 
-    assert(JadeBitmap_FindNextSet(&bm, 1, 4096, &out) && out == 63);
-    assert(JadeBitmap_FindNextSet(&bm, 64, 4096, &out) && out == 64);
-    assert(JadeBitmap_FindNextSet(&bm, 65, 2001, &out) && out == 2000);
-    assert(JadeBitmap_FindNextSet(&bm, 2001, 4095, &out) == false);
-    assert(JadeBitmap_FindNextSet(&bm, 2001, 4096, &out) && out == 4095);
+    assert(HelixBitmap_FindNextSet(&bm, 1, 4096, &out) && out == 63);
+    assert(HelixBitmap_FindNextSet(&bm, 64, 4096, &out) && out == 64);
+    assert(HelixBitmap_FindNextSet(&bm, 65, 2001, &out) && out == 2000);
+    assert(HelixBitmap_FindNextSet(&bm, 2001, 4095, &out) == false);
+    assert(HelixBitmap_FindNextSet(&bm, 2001, 4096, &out) && out == 4095);
 
-    JadeBitmap_ClearAlignedRange(&bm, 64, 128);
-    assert(JadeBitmap_Test(&bm, 63) == true);
-    assert(JadeBitmap_Test(&bm, 64) == false);
-    assert(JadeBitmap_Test(&bm, 2000) == true);
+    HelixBitmap_ClearAlignedRange(&bm, 64, 128);
+    assert(HelixBitmap_Test(&bm, 63) == true);
+    assert(HelixBitmap_Test(&bm, 64) == false);
+    assert(HelixBitmap_Test(&bm, 2000) == true);
 
     free(mem);
     printf("  PASS\n");
@@ -260,44 +259,44 @@ static void test_bitmap(void) {
 // Test 2: Global CRDT deduplication & overflow (-1) (Paper Section 3.3)
 // =============================================================================
 static void test_crdt(void) {
-    printf("[Test 2] JadeCRDT...\n");
+    printf("[Test 2] HelixCRDT...\n");
     const size_t cards = 1024;
-    void *mem = calloc(1, JadeCRDT_RequiredBytes(cards));
-    JadeCRDT crdt;
-    JadeCRDT_Init(&crdt, mem, cards);
+    void *mem = calloc(1, HelixCRDT_RequiredBytes(cards));
+    HelixCRDT crdt;
+    HelixCRDT_Init(&crdt, mem, cards);
 
-    assert(JadeCRDT_Load(&crdt, 10) == 0);
+    assert(HelixCRDT_Load(&crdt, 10) == 0);
 
     // Record target region 0 (encoded as 1)
-    JadeCRDT_Record(&crdt, 10, 0);
-    uint32_t e = JadeCRDT_Load(&crdt, 10);
+    HelixCRDT_Record(&crdt, 10, 0);
+    uint32_t e = HelixCRDT_Load(&crdt, 10);
     assert((e & 0xFFFFU) == 1 && (e >> 16) == 0);
 
     // Duplicate record of region 0 must stay in lane 0
-    JadeCRDT_Record(&crdt, 10, 0);
-    e = JadeCRDT_Load(&crdt, 10);
+    HelixCRDT_Record(&crdt, 10, 0);
+    e = HelixCRDT_Load(&crdt, 10);
     assert((e & 0xFFFFU) == 1 && (e >> 16) == 0);
 
     // Second distinct region 42 (encoded as 43)
-    JadeCRDT_Record(&crdt, 10, 42);
-    e = JadeCRDT_Load(&crdt, 10);
+    HelixCRDT_Record(&crdt, 10, 42);
+    e = HelixCRDT_Load(&crdt, 10);
     assert((e & 0xFFFFU) == 1 && (e >> 16) == 43);
 
     // Duplicate of either lane stays non-overflow
-    JadeCRDT_Record(&crdt, 10, 42);
-    JadeCRDT_Record(&crdt, 10, 0);
-    assert(JadeCRDT_Load(&crdt, 10) != JADE_CRDT_OVERFLOW);
+    HelixCRDT_Record(&crdt, 10, 42);
+    HelixCRDT_Record(&crdt, 10, 0);
+    assert(HelixCRDT_Load(&crdt, 10) != HELIX_CRDT_OVERFLOW);
 
-    // Third distinct region 99 -> transitions to JADE_CRDT_OVERFLOW (-1)
-    JadeCRDT_Record(&crdt, 10, 99);
-    assert(JadeCRDT_Load(&crdt, 10) == JADE_CRDT_OVERFLOW);
+    // Third distinct region 99 -> transitions to HELIX_CRDT_OVERFLOW (-1)
+    HelixCRDT_Record(&crdt, 10, 99);
+    assert(HelixCRDT_Load(&crdt, 10) == HELIX_CRDT_OVERFLOW);
 
     // Additional records stay overflow
-    JadeCRDT_Record(&crdt, 10, 5);
-    assert(JadeCRDT_Load(&crdt, 10) == JADE_CRDT_OVERFLOW);
+    HelixCRDT_Record(&crdt, 10, 5);
+    assert(HelixCRDT_Load(&crdt, 10) == HELIX_CRDT_OVERFLOW);
 
-    JadeCRDT_ClearCardRange(&crdt, 10, 11);
-    assert(JadeCRDT_Load(&crdt, 10) == 0);
+    HelixCRDT_ClearCardRange(&crdt, 10, 11);
+    assert(HelixCRDT_Load(&crdt, 10) == 0);
 
     free(mem);
     printf("  PASS\n");
@@ -311,13 +310,13 @@ static void test_grouping(void) {
         "[Test 3] Simulation-based Hand-over-Hand Grouping (Alg 1 & 2)...\n");
     const size_t regionSize = 256 * 1024;
     const uint32_t count = 40;
-    JadeRegion *regions = (JadeRegion *)calloc(count, sizeof(JadeRegion));
+    HelixRegion *regions = (HelixRegion *)calloc(count, sizeof(HelixRegion));
 
     for (uint32_t i = 0; i < count; i++) {
         regions[i].id = i;
         regions[i].groupId = -1;
         if (i < 30) {
-            atomic_init(&regions[i].state, JADE_REGION_OLD);
+            atomic_init(&regions[i].state, HELIX_REGION_OLD);
             // Varying live bytes:
             // i = 0: 0 bytes (empty, skipped)
             // i = 1: pinned (skipped)
@@ -336,27 +335,27 @@ static void test_grouping(void) {
                 atomic_init(&regions[i].liveBytes, (regionSize * pct) / 100);
             }
         } else {
-            atomic_init(&regions[i].state, JADE_REGION_FREE);
+            atomic_init(&regions[i].state, HELIX_REGION_FREE);
         }
     }
 
-    JadeGroupingInput input = {.regions = regions,
-                               .regionCount = count,
-                               .regionSize = regionSize,
-                               .freeRegionCount = 10,
-                               .promotionRateBytesPerSec = 0.0,
-                               .estimatedGcTimeSec = 0.0,
-                               .liveThreshold = 0.85,
-                               .youngRatio =
-                                   0.85, // 10 * 256KB * 0.15 = 384KB free_bytes
-                               .maxGroups = 16};
+    HelixGroupingInput input = {
+        .regions = regions,
+        .regionCount = count,
+        .regionSize = regionSize,
+        .freeRegionCount = 10,
+        .promotionRateBytesPerSec = 0.0,
+        .estimatedGcTimeSec = 0.0,
+        .liveThreshold = 0.85,
+        .youngRatio = 0.85, // 10 * 256KB * 0.15 = 384KB free_bytes
+        .maxGroups = 16};
 
-    size_t est = JadeGrouping_EstimateFreeSpace(&input);
+    size_t est = HelixGrouping_EstimateFreeSpace(&input);
     assert(est == (size_t)(10.0 * regionSize * 0.15));
 
-    JadeGroupPlan plan;
-    JadeGroupPlan_Init(&plan);
-    JadeGrouping_ConstructGroups(&input, &plan);
+    HelixGroupPlan plan;
+    HelixGroupPlan_Init(&plan);
+    HelixGrouping_ConstructGroups(&input, &plan);
 
     // Must exclude empty (0), pinned (1), and >=85% (2,3,4).
     assert(regions[0].groupId == -1);
@@ -366,7 +365,7 @@ static void test_grouping(void) {
     assert(regions[4].groupId == -1);
 
     assert(plan.groupCount >= 2);
-    assert(plan.groupCount <= JADE_MAX_GROUPS);
+    assert(plan.groupCount <= HELIX_MAX_GROUPS);
     assert(plan.totalSelectedRegions == 25);
 
     // First group must contain lightest regions, sorted ascending.
@@ -381,7 +380,7 @@ static void test_grouping(void) {
     assert(regions[29].groupId == 0);
 
     uint32_t builtGroups = plan.groupCount;
-    JadeGroupPlan_Destroy(&plan);
+    HelixGroupPlan_Destroy(&plan);
     free(regions);
     printf("  PASS (groups=%u, g0Size=%u, totalSelected=%u)\n", builtGroups,
            g0Size, 25U);
@@ -401,9 +400,9 @@ static void test_young_gc_and_pinning(void) {
 
     // Allocate a pinned object and verify its address never changes across GCs.
     TestNode *pinnedObj = allocNode(99999);
-    scalanative_GC_jade_pin(pinnedObj);
+    scalanative_GC_helix_pin(pinnedObj);
     uintptr_t pinnedOrigAddr = (uintptr_t)pinnedObj;
-    jadeStoreRef(&globalRootSlot, pinnedObj);
+    helixStoreRef(&globalRootSlot, pinnedObj);
 
     // Allocate a chain of unpinned young nodes in fresh regions (not on
     // stack!).
@@ -413,7 +412,7 @@ static void test_young_gc_and_pinning(void) {
         TestNode *prev = pinnedObj;
         for (uint64_t i = 1; i <= 40; i++) {
             TestNode *child = allocNode(i);
-            jadeStoreRef((_Atomic(uintptr_t) *)&prev->next, child);
+            helixStoreRef((_Atomic(uintptr_t) *)&prev->next, child);
             prev = child;
             // Allocate ~100KB of garbage between nodes so nodes span multiple
             // young regions.
@@ -430,31 +429,31 @@ static void test_young_gc_and_pinning(void) {
     // via globalRootSlot.
     pinnedObj = NULL;
 
-    uint32_t freeBefore = atomic_load(&jadeHeap.freeRegionCount);
+    uint32_t freeBefore = atomic_load(&helixHeap.freeRegionCount);
     // Run Young GC #1 (age 0 -> 1 survivor)
-    bool ran1 = JadeCollector_CollectYoung(&jadeHeap, true);
+    bool ran1 = HelixCollector_CollectYoung(&helixHeap, true);
     assert(ran1);
-    uint32_t freeAfter1 = atomic_load(&jadeHeap.freeRegionCount);
+    uint32_t freeAfter1 = atomic_load(&helixHeap.freeRegionCount);
     assert(freeAfter1 > freeBefore); // Garbage young regions reclaimed!
 
     // Run Young GC #2 (age 1 -> age 2 -> promoted to Old!)
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
     // Verify pinned object kept exact address and whole 40-node chain survived
     // intact!
-    TestNode *root = (TestNode *)jadeLoadRef(&globalRootSlot);
+    TestNode *root = (TestNode *)helixLoadRef(&globalRootSlot);
     assert((uintptr_t)root == pinnedOrigAddr);
     verifyNode(root, 99999);
 
-    TestNode *cur = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&root->next);
+    TestNode *cur = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&root->next);
     uint32_t promotedToOldCount = 0;
     for (uint64_t i = 1; i <= 40; i++) {
         verifyNode(cur, i);
-        uint32_t rIdx = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)cur);
-        if (atomic_load(&jadeHeap.regions[rIdx].state) == JADE_REGION_OLD) {
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)cur);
+        if (atomic_load(&helixHeap.regions[rIdx].state) == HELIX_REGION_OLD) {
             promotedToOldCount++;
         }
-        cur = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&cur->next);
+        cur = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&cur->next);
     }
     assert(cur == NULL);
     assert(promotedToOldCount > 0);
@@ -480,10 +479,10 @@ static NOINLINE void scrubStackFrame(void) {
 static NOINLINE void snapshotMaskedAddrs(_Atomic(uintptr_t) *oldGraphRoot,
                                          uintptr_t *origAddrs, int numBuckets,
                                          uintptr_t addrMask) {
-    ArrayHeader *arr = (ArrayHeader *)jadeLoadRef(oldGraphRoot);
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(oldGraphRoot);
     _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
     for (int b = 0; b < numBuckets; b++) {
-        origAddrs[b] = (uintptr_t)jadeLoadRef(&slots[b]) ^ addrMask;
+        origAddrs[b] = (uintptr_t)helixLoadRef(&slots[b]) ^ addrMask;
     }
 }
 
@@ -493,19 +492,19 @@ populateOldFragmentedGraph(_Atomic(uintptr_t) *oldGraphRoot,
                            int trashTotal) {
     ArrayHeader *bucketsArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, numBuckets, sizeof(uintptr_t));
-    scalanative_GC_jade_pin(bucketsArr);
-    jadeStoreRef(oldGraphRoot, bucketsArr);
+    scalanative_GC_helix_pin(bucketsArr);
+    helixStoreRef(oldGraphRoot, bucketsArr);
     _Atomic(uintptr_t) *bucketSlots = (_Atomic(uintptr_t) *)(bucketsArr + 1);
 
     ArrayHeader *trashArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, trashTotal, sizeof(uintptr_t));
-    scalanative_GC_jade_pin(trashArr);
-    jadeStoreRef(tempTrashRoot, trashArr);
+    scalanative_GC_helix_pin(trashArr);
+    helixStoreRef(tempTrashRoot, trashArr);
     _Atomic(uintptr_t) *trashSlots = (_Atomic(uintptr_t) *)(trashArr + 1);
 
     // Move to fresh unpinned Young regions so every live+doomed node promotes
     // to Old!
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
 
     int trashPerBucket = trashTotal / numBuckets;
     int trashIdx = 0;
@@ -513,23 +512,23 @@ populateOldFragmentedGraph(_Atomic(uintptr_t) *oldGraphRoot,
         // Interleave live nodes with doomed nodes so every Old region is
         // ~15-25% live.
         TestNode *live = allocNode(5000 + (uint64_t)b);
-        jadeStoreRef(&bucketSlots[b], live);
+        helixStoreRef(&bucketSlots[b], live);
         for (int k = 0; k < trashPerBucket && trashIdx < trashTotal; k++) {
             TestNode *doomed = allocNode(80000 + (uint64_t)trashIdx);
-            jadeStoreRef(&trashSlots[trashIdx++], doomed);
+            helixStoreRef(&trashSlots[trashIdx++], doomed);
         }
     }
 
     // Wire cross-region links across buckets (including >2 targets per card in
     // bucketsArr to trigger CRDT overflow -1 path!).
     for (int b = 0; b < numBuckets; b++) {
-        TestNode *n = (TestNode *)jadeLoadRef(&bucketSlots[b]);
+        TestNode *n = (TestNode *)helixLoadRef(&bucketSlots[b]);
         TestNode *target1 =
-            (TestNode *)jadeLoadRef(&bucketSlots[(b + 7) % numBuckets]);
+            (TestNode *)helixLoadRef(&bucketSlots[(b + 7) % numBuckets]);
         TestNode *target2 =
-            (TestNode *)jadeLoadRef(&bucketSlots[(b + 23) % numBuckets]);
-        jadeStoreRef((_Atomic(uintptr_t) *)&n->next, target1);
-        jadeStoreRef((_Atomic(uintptr_t) *)&n->aux, target2);
+            (TestNode *)helixLoadRef(&bucketSlots[(b + 23) % numBuckets]);
+        helixStoreRef((_Atomic(uintptr_t) *)&n->next, target1);
+        helixStoreRef((_Atomic(uintptr_t) *)&n->aux, target2);
     }
 }
 
@@ -549,8 +548,8 @@ static void test_old_group_gc_and_crdt(void) {
                                trashTotal);
 
     // Promote live + doomed objects into Old generation (2 young collections).
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
     // Record pre-OldGC addresses XOR-masked so conservative stack scanning does
     // not pin the Old regions we want to evacuate!
@@ -566,35 +565,35 @@ static void test_old_group_gc_and_crdt(void) {
 
     // Force smaller free estimation ratio temporarily to ensure multi-group
     // split (>=2 groups).
-    double savedYoungRatio = jadeHeap.youngRatio;
-    jadeHeap.youngRatio = 0.96;
+    double savedYoungRatio = helixHeap.youngRatio;
+    helixHeap.youngRatio = 0.96;
 
-    uint32_t oldRegionsBefore = atomic_load(&jadeHeap.oldRegionCount);
-    uint64_t oldGcBefore = atomic_load(&jadeHeap.oldGcCount);
+    uint32_t oldRegionsBefore = atomic_load(&helixHeap.oldRegionCount);
+    uint64_t oldGcBefore = atomic_load(&helixHeap.oldGcCount);
     assert(oldRegionsBefore >= 4);
 
     // Run Group-wise Concurrent Old GC!
-    bool oldRan = JadeCollector_CollectOld(&jadeHeap, true);
-    jadeHeap.youngRatio = savedYoungRatio;
+    bool oldRan = HelixCollector_CollectOld(&helixHeap, true);
+    helixHeap.youngRatio = savedYoungRatio;
     assert(oldRan);
-    assert(atomic_load(&jadeHeap.oldGcCount) == oldGcBefore + 1);
-    assert(jadeHeap.groupPlan.groupCount >= 1);
+    assert(atomic_load(&helixHeap.oldGcCount) == oldGcBefore + 1);
+    assert(helixHeap.groupPlan.groupCount >= 1);
 
-    uint32_t oldRegionsAfter = atomic_load(&jadeHeap.oldRegionCount);
+    uint32_t oldRegionsAfter = atomic_load(&helixHeap.oldRegionCount);
     assert(oldRegionsAfter < oldRegionsBefore);
 
     // Verify all 240 buckets and all cross-region next/aux references survived
     // intact AND verify objects actually moved during Old group evacuation!
     uint32_t movedCount = 0;
-    ArrayHeader *arr = (ArrayHeader *)jadeLoadRef(&oldGraphRoot);
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&oldGraphRoot);
     _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
     for (int b = 0; b < numBuckets; b++) {
-        TestNode *n = (TestNode *)jadeLoadRef(&slots[b]);
+        TestNode *n = (TestNode *)helixLoadRef(&slots[b]);
         verifyNode(n, 5000 + (uint64_t)b);
         if (((uintptr_t)n ^ addrMask) != origAddrs[b])
             movedCount++;
-        TestNode *t1 = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&n->next);
-        TestNode *t2 = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&n->aux);
+        TestNode *t1 = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&n->next);
+        TestNode *t2 = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&n->aux);
         verifyNode(t1, 5000 + (uint64_t)((b + 7) % numBuckets));
         verifyNode(t2, 5000 + (uint64_t)((b + 23) % numBuckets));
     }
@@ -603,7 +602,7 @@ static void test_old_group_gc_and_crdt(void) {
     atomic_store(&oldGraphRoot, 0);
     scalanative_GC_remove_roots(&oldGraphRoot, &oldGraphRoot + 1);
     printf("  PASS (oldRegions %u -> %u, groups=%u, movedOldObjs=%u/%d)\n",
-           oldRegionsBefore, oldRegionsAfter, jadeHeap.groupPlan.groupCount,
+           oldRegionsBefore, oldRegionsAfter, helixHeap.groupPlan.groupCount,
            movedCount, numBuckets);
 }
 
@@ -616,22 +615,22 @@ static void test_barriers_cas_and_arraycopy(void) {
 
     // Allocate an unpinned node in a fresh Young region, arm its region in
     // CSet, and test LVB + Atomic CAS + arraycopyRefs directly.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *orig = allocNode(777);
     TestNode *replacement = allocNode(888);
     // Put replacement in another region so it isn't in CSet.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *desired = allocNode(999);
     (void)replacement;
 
-    uint32_t origRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)orig);
+    uint32_t origRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)orig);
     uint32_t desiredRegion =
-        JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)desired);
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)desired);
     assert(origRegion != desiredRegion);
 
     // Put orig's region in Young CSet to simulate concurrent evacuation window.
-    jadeHeap.csetTable[origRegion] = JADE_CSET_YOUNG;
-    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+    helixHeap.csetTable[origRegion] = HELIX_CSET_YOUNG;
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                           1, memory_order_release);
 
     // 1. LVB self-healing on a heap slot
@@ -642,7 +641,7 @@ static void test_barriers_cas_and_arraycopy(void) {
     atomic_store(&hSlots[1], (uintptr_t)orig);
 
     // Load hSlots[0] through LVB -> evacuates `orig` and self-heals hSlots[0]!
-    TestNode *moved = (TestNode *)jadeLoadRef(&hSlots[0]);
+    TestNode *moved = (TestNode *)helixLoadRef(&hSlots[0]);
     assert(moved != orig);
     verifyNode(moved, 777);
     assert((TestNode *)atomic_load(&hSlots[0]) == moved); // Self-healed!
@@ -650,7 +649,7 @@ static void test_barriers_cas_and_arraycopy(void) {
     // 2. Atomic CAS against hSlots[1] which STILL holds stale `orig` while
     // expected holds To-Space `moved`! Must NOT spuriously fail!
     intptr_t expected = (intptr_t)(uintptr_t)moved;
-    bool casOk = scalanative_GC_jade_atomic_cas_intptr(
+    bool casOk = scalanative_GC_helix_atomic_cas_intptr(
         (void *)&hSlots[1], &expected, (intptr_t)(uintptr_t)desired, -1, -1,
         false);
     assert(casOk == true);
@@ -661,21 +660,21 @@ static void test_barriers_cas_and_arraycopy(void) {
     atomic_store(&hSlots[3], (uintptr_t)desired);
     atomic_store(&hSlots[4], (uintptr_t)orig);
     // Overlapping copy right: [2..4] -> [3..5]
-    scalanative_GC_jade_arraycopy_refs((void *)&hSlots[3], (void *)&hSlots[2],
-                                       3);
+    scalanative_GC_helix_arraycopy_refs((void *)&hSlots[3], (void *)&hSlots[2],
+                                        3);
     assert((TestNode *)atomic_load(&hSlots[3]) == moved);
     assert((TestNode *)atomic_load(&hSlots[4]) == desired);
     assert((TestNode *)atomic_load(&hSlots[5]) == moved);
     // Overlapping copy left: [3..5] -> [2..4]
-    scalanative_GC_jade_arraycopy_refs((void *)&hSlots[2], (void *)&hSlots[3],
-                                       3);
+    scalanative_GC_helix_arraycopy_refs((void *)&hSlots[2], (void *)&hSlots[3],
+                                        3);
     assert((TestNode *)atomic_load(&hSlots[2]) == moved);
     assert((TestNode *)atomic_load(&hSlots[3]) == desired);
     assert((TestNode *)atomic_load(&hSlots[4]) == moved);
 
     // 3b. Fused copy_of_refs with evac_active==1 forwards CSet refs cleanly.
     atomic_store(&hSlots[2], (uintptr_t)orig);
-    ArrayHeader *freshArr = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+    ArrayHeader *freshArr = (ArrayHeader *)scalanative_GC_helix_copy_of_refs(
         objArrayRtti, (void *)holder, 2, 3, 8);
     assert(freshArr->length == 8);
     assert(freshArr->stride == (int32_t)sizeof(uintptr_t));
@@ -686,21 +685,21 @@ static void test_barriers_cas_and_arraycopy(void) {
     assert(atomic_load(&freshSlots[3]) == 0);
 
     // Clean up manual CSet test state & test evac_active==0 fast paths.
-    jadeHeap.csetTable[origRegion] = JADE_CSET_NONE;
-    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+    helixHeap.csetTable[origRegion] = HELIX_CSET_NONE;
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                           0, memory_order_release);
-    JadeWorkQueue_Clear(&jadeHeap.youngWorkQueue);
+    HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
 
     // 4. evac_active==0 fast paths (arraycopy_refs, copy_of_refs small/0-len/
     // large/TLAB-miss slow path, and O(1) clone_barrier)
-    assert(scalanative_GC_jade_load_barrier_fast(moved, (void *)&hSlots[2]) ==
+    assert(scalanative_GC_helix_load_barrier_fast(moved, (void *)&hSlots[2]) ==
            moved);
-    scalanative_GC_jade_arraycopy_refs((void *)&hSlots[4], (void *)&hSlots[2],
-                                       3);
+    scalanative_GC_helix_arraycopy_refs((void *)&hSlots[4], (void *)&hSlots[2],
+                                        3);
     assert((TestNode *)atomic_load(&hSlots[4]) == moved);
     assert((TestNode *)atomic_load(&hSlots[5]) == desired);
     assert((TestNode *)atomic_load(&hSlots[6]) == moved);
-    ArrayHeader *freshFast = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+    ArrayHeader *freshFast = (ArrayHeader *)scalanative_GC_helix_copy_of_refs(
         objArrayRtti, (void *)holder, 4, 3, 8);
     assert(freshFast->length == 8);
     _Atomic(uintptr_t) *freshFastSlots = (_Atomic(uintptr_t) *)(freshFast + 1);
@@ -709,11 +708,11 @@ static void test_barriers_cas_and_arraycopy(void) {
     assert((TestNode *)atomic_load(&freshFastSlots[2]) == moved);
     assert(atomic_load(&freshFastSlots[7]) == 0);
     // 0-length & copyLen==0 edge case
-    ArrayHeader *freshEmpty = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+    ArrayHeader *freshEmpty = (ArrayHeader *)scalanative_GC_helix_copy_of_refs(
         objArrayRtti, (void *)holder, 0, 0, 0);
     assert(freshEmpty->length == 0);
-    // Large array slow path (> 1024 elements -> JadeHeap_CopyOfRefsSlow)
-    ArrayHeader *freshLarge = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+    // Large array slow path (> 1024 elements -> HelixHeap_CopyOfRefsSlow)
+    ArrayHeader *freshLarge = (ArrayHeader *)scalanative_GC_helix_copy_of_refs(
         objArrayRtti, (void *)holder, 4, 3, 2048);
     assert(freshLarge->length == 2048);
     _Atomic(uintptr_t) *freshLargeSlots =
@@ -722,18 +721,19 @@ static void test_barriers_cas_and_arraycopy(void) {
     assert((TestNode *)atomic_load(&freshLargeSlots[1]) == desired);
     assert((TestNode *)atomic_load(&freshLargeSlots[2]) == moved);
     assert(atomic_load(&freshLargeSlots[2047]) == 0);
-    // Force TLAB exhaustion into JadeHeap_CopyOfRefsSlow for small array
+    // Force TLAB exhaustion into HelixHeap_CopyOfRefsSlow for small array
     MutatorThread *selfMt = currentMutatorThread;
     selfMt->tlab.cursor = selfMt->tlab.limit;
-    ArrayHeader *freshSlow = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+    ArrayHeader *freshSlow = (ArrayHeader *)scalanative_GC_helix_copy_of_refs(
         objArrayRtti, (void *)holder, 4, 3, 6);
     assert(freshSlow->length == 6);
     _Atomic(uintptr_t) *freshSlowSlots = (_Atomic(uintptr_t) *)(freshSlow + 1);
     assert((TestNode *)atomic_load(&freshSlowSlots[0]) == moved);
     assert((TestNode *)atomic_load(&freshSlowSlots[1]) == desired);
     assert((TestNode *)atomic_load(&freshSlowSlots[2]) == moved);
-    scalanative_GC_jade_clone_barrier((void *)holder, (void *)holder,
-                                      sizeof(ArrayHeader) + 8 * sizeof(void *));
+    scalanative_GC_helix_clone_barrier((void *)holder, (void *)holder,
+                                       sizeof(ArrayHeader) +
+                                           8 * sizeof(void *));
     printf("  PASS\n");
 }
 
@@ -745,49 +745,49 @@ static NOINLINE void allocTemporaryHumongous(size_t humLen,
     ArrayHeader *hum =
         (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humLen, 1);
     assert(hum != NULL);
-    assert(atomic_load(&jadeHeap.humongousRegionCount) >= humBefore + 2);
+    assert(atomic_load(&helixHeap.humongousRegionCount) >= humBefore + 2);
 }
 
 static NOINLINE void setupWeakRefTargets(_Atomic(uintptr_t) *wrHolder,
                                          _Atomic(uintptr_t) *strongHolder,
                                          void **weakSlots) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestWeakRef *wrDead = (TestWeakRef *)scalanative_GC_alloc_small(
         weakRefRtti, sizeof(TestWeakRef));
     TestWeakRef *wrAlive = (TestWeakRef *)scalanative_GC_alloc_small(
         weakRefRtti, sizeof(TestWeakRef));
-    scalanative_GC_jade_pin(wrDead);
-    scalanative_GC_jade_pin(wrAlive);
+    scalanative_GC_helix_pin(wrDead);
+    scalanative_GC_helix_pin(wrAlive);
 
     ArrayHeader *wrPair = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, 2, sizeof(uintptr_t));
-    scalanative_GC_jade_pin(wrPair);
+    scalanative_GC_helix_pin(wrPair);
     _Atomic(uintptr_t) *pairSlots = (_Atomic(uintptr_t) *)(wrPair + 1);
-    jadeStoreRef(&pairSlots[0], wrDead);
-    jadeStoreRef(&pairSlots[1], wrAlive);
-    jadeStoreRef(wrHolder, wrPair);
+    helixStoreRef(&pairSlots[0], wrDead);
+    helixStoreRef(&pairSlots[1], wrAlive);
+    helixStoreRef(wrHolder, wrPair);
 
     // Allocate targets in a fresh unpinned young region.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *deadTarget = allocNode(1111);
     TestNode *aliveTarget = allocNode(2222);
     wrDead->referent = (Object *)deadTarget;
     wrAlive->referent = (Object *)aliveTarget;
     weakSlots[0] = (void *)deadTarget;
     weakSlots[1] = (void *)aliveTarget;
-    jadeStoreRef(strongHolder, aliveTarget);
+    helixStoreRef(strongHolder, aliveTarget);
 }
 
 static void test_humongous_and_weak_refs(void) {
     printf("[Test 7] Humongous Objects & WeakReferences / WeakSlots...\n");
 
     // Humongous allocation (> regionSize / 2 -> spans multiple regions)
-    size_t humLen = jadeHeap.regionSize * 2;
-    uint32_t humBefore = atomic_load(&jadeHeap.humongousRegionCount);
+    size_t humLen = helixHeap.regionSize * 2;
+    uint32_t humBefore = atomic_load(&helixHeap.humongousRegionCount);
     allocTemporaryHumongous(humLen, humBefore);
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, true);
-    assert(atomic_load(&jadeHeap.humongousRegionCount) == humBefore);
+    HelixCollector_CollectFullSTW(&helixHeap, true, true);
+    assert(atomic_load(&helixHeap.humongousRegionCount) == humBefore);
 
     // WeakReference + WeakSlots test
     scalanative_GC_set_weak_references_collected_callback(testWeakCallback);
@@ -804,13 +804,13 @@ static void test_humongous_and_weak_refs(void) {
     setupWeakRefTargets(&wrHolder, &strongHolder, weakSlots);
     scrubStackFrame();
 
-    JadeCollector_CollectFullSTW(&jadeHeap, true, true);
+    HelixCollector_CollectFullSTW(&helixHeap, true, true);
 
-    ArrayHeader *p = (ArrayHeader *)jadeLoadRef(&wrHolder);
+    ArrayHeader *p = (ArrayHeader *)helixLoadRef(&wrHolder);
     _Atomic(uintptr_t) *ps = (_Atomic(uintptr_t) *)(p + 1);
-    TestWeakRef *wd = (TestWeakRef *)jadeLoadRef(&ps[0]);
-    TestWeakRef *wa = (TestWeakRef *)jadeLoadRef(&ps[1]);
-    TestNode *aliveCheck = (TestNode *)jadeLoadRef(&strongHolder);
+    TestWeakRef *wd = (TestWeakRef *)helixLoadRef(&ps[0]);
+    TestWeakRef *wa = (TestWeakRef *)helixLoadRef(&ps[1]);
+    TestNode *aliveCheck = (TestNode *)helixLoadRef(&strongHolder);
     verifyNode(aliveCheck, 2222);
 
     // Dead target cleared in both WeakRef and WeakSlot; alive target kept &
@@ -857,21 +857,21 @@ static void *soakMutatorWorker(void *arg) {
         // table
         TestNode *n = allocNode(baseId + iter);
         TestNode *child = allocNode(baseId + iter + 500000ULL);
-        jadeStoreRef((_Atomic(uintptr_t) *)&n->next, child);
+        helixStoreRef((_Atomic(uintptr_t) *)&n->next, child);
 
         size_t slot = baseSlot + (size_t)(iter % SOAK_SLOTS_PER_THREAD);
-        jadeStoreRef(&soakGlobalTable[slot], n);
+        helixStoreRef(&soakGlobalTable[slot], n);
 
         // Cross-thread read via LVB + verify integrity!
         size_t peerSlot =
             ((size_t)((tid + 1) % SOAK_THREADS) * SOAK_SLOTS_PER_THREAD) +
             (size_t)(iter % SOAK_SLOTS_PER_THREAD);
-        TestNode *peer = (TestNode *)jadeLoadRef(&soakGlobalTable[peerSlot]);
+        TestNode *peer = (TestNode *)helixLoadRef(&soakGlobalTable[peerSlot]);
         if (peer != NULL) {
             uint64_t pid = peer->id;
             verifyNode(peer, pid);
             TestNode *pChild =
-                (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&peer->next);
+                (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&peer->next);
             if (pChild != NULL) {
                 verifyNode(pChild, pid + 500000ULL);
             }
@@ -879,12 +879,12 @@ static void *soakMutatorWorker(void *arg) {
 
         // Exercise Atomic CAS with LVB
         if ((iter & 31) == 0) {
-            TestNode *cur = (TestNode *)jadeLoadRef(&soakGlobalTable[slot]);
+            TestNode *cur = (TestNode *)helixLoadRef(&soakGlobalTable[slot]);
             if (cur != NULL) {
                 TestNode *fresh = allocNode(baseId + iter);
-                jadeStoreRef((_Atomic(uintptr_t) *)&fresh->next, child);
+                helixStoreRef((_Atomic(uintptr_t) *)&fresh->next, child);
                 intptr_t exp = (intptr_t)(uintptr_t)cur;
-                scalanative_GC_jade_atomic_cas_intptr(
+                scalanative_GC_helix_atomic_cas_intptr(
                     (void *)&soakGlobalTable[slot], &exp,
                     (intptr_t)(uintptr_t)fresh, -1, -1, false);
             }
@@ -892,7 +892,7 @@ static void *soakMutatorWorker(void *arg) {
 
         // Occasionally pin an object to test mixed pinned + movable regions
         if ((iter & 511) == 0) {
-            scalanative_GC_jade_pin(n);
+            scalanative_GC_helix_pin(n);
         }
 
         atomic_fetch_add_explicit(&soakOpsDone, 1, memory_order_relaxed);
@@ -909,8 +909,8 @@ static void test_multithreaded_online_soak(void) {
         (void *)soakGlobalTable,
         (void *)(soakGlobalTable + SOAK_THREADS * SOAK_SLOTS_PER_THREAD));
 
-    uint64_t youngBefore = atomic_load(&jadeHeap.youngGcCount);
-    uint64_t oldBefore = atomic_load(&jadeHeap.oldGcCount);
+    uint64_t youngBefore = atomic_load(&helixHeap.youngGcCount);
+    uint64_t oldBefore = atomic_load(&helixHeap.oldGcCount);
 
     pthread_t threads[SOAK_THREADS];
     for (int i = 0; i < SOAK_THREADS; i++) {
@@ -924,9 +924,9 @@ static void test_multithreaded_online_soak(void) {
     for (int round = 0; round < 6; round++) {
         scalanative_GC_yield();
         if (round % 2 == 0) {
-            JadeCollector_CollectYoung(&jadeHeap, true);
+            HelixCollector_CollectYoung(&helixHeap, true);
         } else {
-            JadeCollector_CollectOld(&jadeHeap, true);
+            HelixCollector_CollectOld(&helixHeap, true);
         }
     }
 
@@ -941,11 +941,11 @@ static void test_multithreaded_online_soak(void) {
     // Final verification of every retained object in soakGlobalTable
     size_t verified = 0;
     for (size_t i = 0; i < SOAK_THREADS * SOAK_SLOTS_PER_THREAD; i++) {
-        TestNode *n = (TestNode *)jadeLoadRef(&soakGlobalTable[i]);
+        TestNode *n = (TestNode *)helixLoadRef(&soakGlobalTable[i]);
         if (n != NULL) {
             verifyNode(n, n->id);
             TestNode *c =
-                (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&n->next);
+                (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&n->next);
             assert(c != NULL);
             verifyNode(c, n->id + 500000ULL);
             verified++;
@@ -961,12 +961,12 @@ static void test_multithreaded_online_soak(void) {
     // Final Full GC should reclaim almost all soak memory cleanly (including
     // dead pinned objects!).
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, true);
-    uint32_t freeAfterSoak = atomic_load(&jadeHeap.freeRegionCount);
-    uint32_t committedAfterSoak = JadeHeap_CommittedRegions(&jadeHeap);
+    HelixCollector_CollectFullSTW(&helixHeap, true, true);
+    uint32_t freeAfterSoak = atomic_load(&helixHeap.freeRegionCount);
+    uint32_t committedAfterSoak = HelixHeap_CommittedRegions(&helixHeap);
     assert(freeAfterSoak >= committedAfterSoak - 4);
-    uint64_t youngAfter = atomic_load(&jadeHeap.youngGcCount);
-    uint64_t oldAfter = atomic_load(&jadeHeap.oldGcCount);
+    uint64_t youngAfter = atomic_load(&helixHeap.youngGcCount);
+    uint64_t oldAfter = atomic_load(&helixHeap.oldGcCount);
     printf("  PASS (ops=%llu, verified=%zu, youngGCs=%llu, oldGCs=%llu, "
            "freeRegions=%u/%u)\n",
            (unsigned long long)atomic_load(&soakOpsDone), verified,
@@ -1005,7 +1005,7 @@ static void mockVThreadStackTracer(void **fields, GC_ScanRangeFn *scan,
 
 static NOINLINE uintptr_t setupSuspendedVTOwner(_Atomic(uintptr_t) *vtOwnerRoot,
                                                 MockCapturedStack *captured) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *vtLocalObj = allocNode(314159);
     uintptr_t vtLocalOrigAddr = (uintptr_t)vtLocalObj;
     captured->words[3] =
@@ -1016,13 +1016,13 @@ static NOINLINE uintptr_t setupSuspendedVTOwner(_Atomic(uintptr_t) *vtOwnerRoot,
         (MockSuspendedStacks *)scalanative_GC_alloc_small(
             suspendedStacksRtti, sizeof(MockSuspendedStacks));
     // Verify SuspendedStacks does NOT permanently pin its Young region.
-    uint32_t ownerRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)owner);
-    assert(atomic_load(&jadeHeap.regions[ownerRegion].permanentPinCount) == 0);
+    uint32_t ownerRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)owner);
+    assert(atomic_load(&helixHeap.regions[ownerRegion].permanentPinCount) == 0);
     owner->capturedStackBuf = (void *)captured;
     void **anchor = scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
                                                mockVThreadStackTracer);
-    assert(anchor == NULL); // Jade traces owner directly (no anchor needed)
-    jadeStoreRef(vtOwnerRoot, owner);
+    assert(anchor == NULL); // Helix traces owner directly (no anchor needed)
+    helixStoreRef(vtOwnerRoot, owner);
     return vtLocalOrigAddr;
 }
 
@@ -1042,11 +1042,11 @@ static void test_virtual_thread_support(void) {
 
     // 1. Test mounted VirtualThread in TLS slot (unpinned permanently, kept
     // alive & cycle-pinned)
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *mountedVT = allocNode(424242);
     uint32_t mountedRegion =
-        JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)mountedVT);
-    assert(atomic_load(&jadeHeap.regions[mountedRegion].permanentPinCount) ==
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)mountedVT);
+    assert(atomic_load(&helixHeap.regions[mountedRegion].permanentPinCount) ==
            0);
     mockCurrentThread = (void *)mountedVT;
     mountedVT = NULL;
@@ -1069,8 +1069,8 @@ static void test_virtual_thread_support(void) {
     // (cycle-pinned)
     // - captured->markedIn must equal scalanative_GC_completed_mark_cycle()
     // (never falsely reaped!)
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
     assert(mockCurrentThread != NULL);
     verifyNode((TestNode *)mockCurrentThread, 424242);
@@ -1085,7 +1085,7 @@ static void test_virtual_thread_support(void) {
     atomic_store(&vtOwnerRoot, 0);
     scalanative_GC_remove_roots(&vtOwnerRoot, &vtOwnerRoot + 1);
     scrubStackFrame();
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
     uint_fast64_t completed2 = scalanative_GC_completed_mark_cycle();
     assert(completed2 > completed);
     assert(atomic_load(&captured->markedIn) != completed2);
@@ -1104,19 +1104,19 @@ static Rtti *emptyObjRtti = NULL;
 
 static NOINLINE void allocAdjacentCompactObjects(ArrayHeader *holder, int count,
                                                  uintptr_t *xorBefore) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(holder + 1);
     for (int i = 0; i < count; i++) {
         if (i == 3) {
             // Put locked/pinned objects [0..2] in their own region so [3..127]
             // pack back-to-back at 8B spacing in an unpinned region and
             // evacuate!
-            JadeMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
         }
         Object *o = (Object *)scalanative_GC_alloc_small(emptyObjRtti,
                                                          sizeof(ObjectHeader));
         xorBefore[i] = ((uintptr_t)o) ^ 0x5A5A5A5A5A5A5A5AULL;
-        jadeStoreRef(&elems[i], o);
+        helixStoreRef(&elems[i], o);
     }
 }
 
@@ -1142,7 +1142,7 @@ static void test_compact_object_headers(void) {
     const int count = 128;
     ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, count, sizeof(void *));
-    jadeStoreRef(&holderRoot, holder);
+    helixStoreRef(&holderRoot, holder);
     holder = NULL;
 
     uintptr_t xorBefore[128];
@@ -1166,35 +1166,35 @@ static void test_compact_object_headers(void) {
     // Pin & stamp lockWord states (Lightweight=1, Contended=5, Inflated=2) on
     // three objects and verify forwarding detection never confuses them with
     // 0x3 and GC preserves their exact lockWords and classRefs in place.
-    ArrayHeader *hArr = (ArrayHeader *)jadeLoadRef(&holderRoot);
+    ArrayHeader *hArr = (ArrayHeader *)helixLoadRef(&holderRoot);
     _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(hArr + 1);
     uint32_t lockStates[3] = {1U, 5U, 2U};
     uintptr_t pinnedAddrs[3];
     for (int k = 0; k < 3; k++) {
-        Object *lo = (Object *)jadeLoadRef(&elems[k]);
-        scalanative_GC_jade_pin(lo);
+        Object *lo = (Object *)helixLoadRef(&elems[k]);
+        scalanative_GC_helix_pin(lo);
         pinnedAddrs[k] = (uintptr_t)lo;
         __atomic_store_n(&lo->header.lockWord, lockStates[k], __ATOMIC_RELEASE);
-        uintptr_t hw = JadeObject_LoadHeaderAcquire(lo);
-        assert(!JadeObject_IsForwardedWord(hw));
-        assert(JadeObject_SafeRtti(lo) == emptyObjRtti);
+        uintptr_t hw = HelixObject_LoadHeaderAcquire(lo);
+        assert(!HelixObject_IsForwardedWord(hw));
+        assert(HelixObject_SafeRtti(lo) == emptyObjRtti);
     }
     hArr = NULL;
     elems = NULL;
 #endif
 
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
-    ArrayHeader *afterHolder = (ArrayHeader *)jadeLoadRef(&holderRoot);
+    ArrayHeader *afterHolder = (ArrayHeader *)helixLoadRef(&holderRoot);
     _Atomic(uintptr_t) *afterElems = (_Atomic(uintptr_t) *)(afterHolder + 1);
     int movedCount = 0;
     for (int i = 0; i < count; i++) {
-        Object *o = (Object *)jadeLoadRef(&afterElems[i]);
+        Object *o = (Object *)helixLoadRef(&afterElems[i]);
         assert(o != NULL);
-        assert(JadeObject_SafeRtti(o) == emptyObjRtti);
+        assert(HelixObject_SafeRtti(o) == emptyObjRtti);
         uintptr_t orig = xorBefore[i] ^ 0x5A5A5A5A5A5A5A5AULL;
         if ((uintptr_t)o != orig) {
             movedCount++;
@@ -1202,7 +1202,7 @@ static void test_compact_object_headers(void) {
     }
 #if defined(SCALANATIVE_COMPACT_OBJECT_HEADER)
     for (int k = 0; k < 3; k++) {
-        Object *lo = (Object *)jadeLoadRef(&afterElems[k]);
+        Object *lo = (Object *)helixLoadRef(&afterElems[k]);
         assert((uintptr_t)lo == pinnedAddrs[k]);
         assert(Object_LockWord(lo) == lockStates[k]);
         assert(Object_Rtti(lo) == emptyObjRtti);
@@ -1252,7 +1252,7 @@ static NOINLINE void setupCompactStringsRoots(
     _Atomic(uintptr_t) *latin1StrRoot, _Atomic(uintptr_t) *widenedBuilderRoot,
     _Atomic(uintptr_t) *staticStrRoot, uintptr_t *outSmallInteriorPtr,
     uintptr_t *outHumongousInteriorPtr) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
 
     // 1. Heap Latin1 Compact String (ByteArray stride=1, odd length 37)
     ArrayHeader *bArr =
@@ -1263,11 +1263,11 @@ static NOINLINE void setupCompactStringsRoots(
     MockCompactString *sLatin1 =
         (MockCompactString *)scalanative_GC_alloc_small(
             compactStrRtti, sizeof(MockCompactString));
-    jadeStoreRef((_Atomic(uintptr_t) *)&sLatin1->value, bArr);
+    helixStoreRef((_Atomic(uintptr_t) *)&sLatin1->value, bArr);
     sLatin1->offset = 3;
     sLatin1->count = 29;
     sLatin1->coder = 0; // LATIN1
-    jadeStoreRef(latin1StrRoot, sLatin1);
+    helixStoreRef(latin1StrRoot, sLatin1);
 
     // 2. Compact StringBuilder initially holding ByteArray, then widened to
     // CharArray
@@ -1278,29 +1278,29 @@ static NOINLINE void setupCompactStringsRoots(
     MockCompactString *builder =
         (MockCompactString *)scalanative_GC_alloc_small(
             compactStrRtti, sizeof(MockCompactString));
-    jadeStoreRef((_Atomic(uintptr_t) *)&builder->value, initBytes);
+    helixStoreRef((_Atomic(uintptr_t) *)&builder->value, initBytes);
     builder->count = 2;
     builder->coder = 0;
-    jadeStoreRef(widenedBuilderRoot, builder);
+    helixStoreRef(widenedBuilderRoot, builder);
 
     // 3. Static off-heap Latin1 literal String
     memset(&staticLatin1Arr, 0, sizeof(staticLatin1Arr));
     Object_SetRtti((Object *)&staticLatin1Arr, byteArrayRtti);
     staticLatin1Arr.header.length = 11;
     staticLatin1Arr.header.stride = 1;
-    memcpy(staticLatin1Arr.bytes, "jade-latin1", 11);
+    memcpy(staticLatin1Arr.bytes, "helix-latin1", 11);
     MockCompactString *sStatic =
         (MockCompactString *)scalanative_GC_alloc_small(
             compactStrRtti, sizeof(MockCompactString));
-    jadeStoreRef((_Atomic(uintptr_t) *)&sStatic->value,
-                 &staticLatin1Arr.header);
+    helixStoreRef((_Atomic(uintptr_t) *)&sStatic->value,
+                  &staticLatin1Arr.header);
     sStatic->count = 11;
     sStatic->coder = 0;
-    jadeStoreRef(staticStrRoot, sStatic);
+    helixStoreRef(staticStrRoot, sStatic);
 
     // 4. Unaligned 1-byte interior pointer (unsafeElemRawPtr at odd offset +7)
     //    with NO base pointer kept anywhere!
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     ArrayHeader *onlyViaInterior =
         (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 64, 1);
     uint8_t *iBytes = (uint8_t *)(onlyViaInterior + 1);
@@ -1323,9 +1323,9 @@ static NOINLINE void verifyCompactStringsLive(_Atomic(uintptr_t) *csRoots,
                                               uintptr_t expectedSmallXor,
                                               uintptr_t expectedHumXor) {
     // Verify Latin1 heap String (evacuated cleanly with exact 1-byte stride)
-    MockCompactString *s1 = (MockCompactString *)jadeLoadRef(&csRoots[0]);
+    MockCompactString *s1 = (MockCompactString *)helixLoadRef(&csRoots[0]);
     ArrayHeader *s1Arr =
-        (ArrayHeader *)jadeLoadRef((_Atomic(uintptr_t) *)&s1->value);
+        (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)&s1->value);
     assert(s1->coder == 0 && s1->offset == 3 && s1->count == 29);
     assert(s1Arr->length == 37 && s1Arr->stride == 1);
     for (int i = 0; i < 37; i++) {
@@ -1333,9 +1333,9 @@ static NOINLINE void verifyCompactStringsLive(_Atomic(uintptr_t) *csRoots,
     }
 
     // Verify widened UTF16 StringBuilder
-    MockCompactString *s2 = (MockCompactString *)jadeLoadRef(&csRoots[1]);
+    MockCompactString *s2 = (MockCompactString *)helixLoadRef(&csRoots[1]);
     ArrayHeader *s2Arr =
-        (ArrayHeader *)jadeLoadRef((_Atomic(uintptr_t) *)&s2->value);
+        (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)&s2->value);
     assert(s2->coder == 1 && s2->count == 3);
     assert(s2Arr->length == 16 && s2Arr->stride == 2);
     assert(((uint16_t *)(s2Arr + 1))[0] == 'H');
@@ -1343,11 +1343,11 @@ static NOINLINE void verifyCompactStringsLive(_Atomic(uintptr_t) *csRoots,
     assert(((uint16_t *)(s2Arr + 1))[2] == 0x4E2DU);
 
     // Verify static off-heap Latin1 literal String untouched
-    MockCompactString *s3 = (MockCompactString *)jadeLoadRef(&csRoots[2]);
+    MockCompactString *s3 = (MockCompactString *)helixLoadRef(&csRoots[2]);
     ArrayHeader *s3Arr =
-        (ArrayHeader *)jadeLoadRef((_Atomic(uintptr_t) *)&s3->value);
+        (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)&s3->value);
     assert(s3Arr == &staticLatin1Arr.header);
-    assert(memcmp(s3Arr + 1, "jade-latin1", 11) == 0);
+    assert(memcmp(s3Arr + 1, "helix-latin1", 11) == 0);
 
     // Verify unaligned 1-byte interior pointers kept both small and Humongous
     // ByteArrays pinned & intact across Young + Old + Full STW GC!
@@ -1405,36 +1405,36 @@ static void test_compact_strings_support(void) {
 
     // Promote & exercise Young GC, then widen builder from ByteArray ->
     // CharArray
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    MockCompactString *b = (MockCompactString *)jadeLoadRef(&csRoots[1]);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    MockCompactString *b = (MockCompactString *)helixLoadRef(&csRoots[1]);
     ArrayHeader *wideChars =
         (ArrayHeader *)scalanative_GC_alloc_array(charArrayRtti, 16, 2);
     uint16_t *cData = (uint16_t *)(wideChars + 1);
     cData[0] = 'H';
     cData[1] = 'i';
     cData[2] = 0x4E2DU; // '中' (> 0xFF triggers Latin1 -> UTF16 widening)
-    jadeStoreRef((_Atomic(uintptr_t) *)&b->value, wideChars);
+    helixStoreRef((_Atomic(uintptr_t) *)&b->value, wideChars);
     b->count = 3;
     b->coder = 1; // UTF16
     b = NULL;
     wideChars = NULL;
 
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectOld(&jadeHeap, true);
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
 
     verifyCompactStringsLive(csRoots, smallXor, humXor);
 
     // Drop Humongous interior pointer -> next Old GC reclaims the 600KB
     // ByteArray!
-    uint32_t humBeforeDrop = atomic_load(&jadeHeap.humongousRegionCount);
+    uint32_t humBeforeDrop = atomic_load(&helixHeap.humongousRegionCount);
     assert(humBeforeDrop >= 3);
     memset((void *)csRoots, 0, sizeof(csRoots));
     scalanative_GC_remove_roots(&csRoots[0], &csRoots[5]);
     scrubStackFrame();
-    JadeCollector_CollectOld(&jadeHeap, true);
-    assert(atomic_load(&jadeHeap.humongousRegionCount) < humBeforeDrop);
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load(&helixHeap.humongousRegionCount) < humBeforeDrop);
 
     printf("  PASS (Latin1 1B stride, UTF16 widening, static literal & "
            "unaligned interior ptrs verified)\n");
@@ -1444,14 +1444,14 @@ static void test_compact_strings_support(void) {
 // Test 12: PR #5082 Signal Classification & Background WeakRef Callback Safety
 // =============================================================================
 static NOINLINE void setupAsyncWeakRef(_Atomic(uintptr_t) *wrRoot) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
         weakRefRtti, sizeof(TestWeakRef));
-    scalanative_GC_jade_pin(wr);
-    jadeStoreRef(wrRoot, wr);
+    scalanative_GC_helix_pin(wr);
+    helixStoreRef(wrRoot, wr);
 
     // Dead young referent in a separate unpinned young region.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *ephemeral = allocNode(424242);
     wr->referent = (Object *)ephemeral;
 }
@@ -1463,29 +1463,30 @@ static void test_pr5082_signals_and_async_weakref_callback(void) {
 #ifndef _WIN32
     // 1. Hardware permission faults must be accepted; SEGV_MAPERR & software
     // signals (SI_USER / SI_QUEUE) must NEVER be misclassified as safepoints.
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGSEGV, SEGV_ACCERR) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGSEGV, SEGV_ACCERR) ==
            true);
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGSEGV, SEGV_MAPERR) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGSEGV, SEGV_MAPERR) ==
            false);
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGSEGV, SI_USER) == false);
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGSEGV, SI_QUEUE) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGSEGV, SI_USER) ==
+           false);
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGSEGV, SI_QUEUE) ==
            false);
 #ifdef __APPLE__
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_ADRERR) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_ADRERR) ==
            true);
 #if defined(__aarch64__)
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_ADRALN) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_ADRALN) ==
            true);
 #else
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_ADRALN) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_ADRALN) ==
            false);
 #endif
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_OBJERR) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGBUS, BUS_OBJERR) ==
            false);
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGBUS, 0) == false);
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGBUS, SI_USER) == false);
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGBUS, 0) == false);
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGBUS, SI_USER) == false);
 #endif
-    assert(JadeSynchronizer_IsAccessPermissionFault(SIGINT, SEGV_ACCERR) ==
+    assert(HelixSynchronizer_IsAccessPermissionFault(SIGINT, SEGV_ACCERR) ==
            false);
 #endif
 
@@ -1493,7 +1494,7 @@ static void test_pr5082_signals_and_async_weakref_callback(void) {
     defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
     // End-to-end hardware trap test: a mutator polling ONLY the trap page
     // `*(void *volatile *)scalanative_GC_yieldpoint_trap` must fault via
-    // SEGV_ACCERR / BUS_ADRERR, pass JadeSynchronizer_IsAccessPermissionFault,
+    // SEGV_ACCERR / BUS_ADRERR, pass HelixSynchronizer_IsAccessPermissionFault,
     // enter Synchronizer_yield via SafepointPollTrampoline, and resume cleanly.
     {
         extern void **scalanative_GC_yieldpoint_trap;
@@ -1509,7 +1510,7 @@ static void test_pr5082_signals_and_async_weakref_callback(void) {
     // allocation must deliver the callback cleanly on the mutator thread.
     scalanative_GC_set_weak_references_collected_callback(testWeakCallback);
     atomic_store(&weakCallbackCount, 0);
-    atomic_store(&jadeHeap.weakRefsCollectedPending, false);
+    atomic_store(&helixHeap.weakRefsCollectedPending, false);
 
     static _Atomic(uintptr_t) asyncWrRoot = 0;
     scalanative_GC_add_roots(&asyncWrRoot, &asyncWrRoot + 1);
@@ -1520,23 +1521,24 @@ static void test_pr5082_signals_and_async_weakref_callback(void) {
     // temporarily switch self to Unmanaged at safepoint so
     // `AcquireBlocking(false)` sees 0 active mutators and runs Young GC as a
     // pure non-mutator caller.
-    JadeMutatorThread_SwitchState(currentMutatorThread,
-                                  GC_MutatorThreadState_Unmanaged);
-    bool ran = JadeCollector_CollectYoung(&jadeHeap, /*callerIsMutator=*/false);
-    JadeMutatorThread_Admit(currentMutatorThread);
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    bool ran =
+        HelixCollector_CollectYoung(&helixHeap, /*callerIsMutator=*/false);
+    HelixMutatorThread_Admit(currentMutatorThread);
     assert(ran);
 
-    TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&asyncWrRoot);
+    TestWeakRef *wr = (TestWeakRef *)helixLoadRef(&asyncWrRoot);
     assert(wr->referent == NULL);
     // Callback MUST NOT have run on `callerIsMutator=false`!
     assert(atomic_load(&weakCallbackCount) == 0);
-    assert(atomic_load(&jadeHeap.weakRefsCollectedPending) == true);
+    assert(atomic_load(&helixHeap.weakRefsCollectedPending) == true);
 
     // Next mutator allocation delivers the deferred callback on the mutator!
     TestNode *trigger = allocNode(909090);
     assert(trigger != NULL);
     assert(atomic_load(&weakCallbackCount) == 1);
-    assert(atomic_load(&jadeHeap.weakRefsCollectedPending) == false);
+    assert(atomic_load(&helixHeap.weakRefsCollectedPending) == false);
 
     atomic_store(&asyncWrRoot, 0);
     scalanative_GC_remove_roots(&asyncWrRoot, &asyncWrRoot + 1);
@@ -1582,28 +1584,28 @@ static void test_pr5766_lockfree_mutator_admit(void) {
     atomic_store(&admitTransitionsDone, 0);
 
     // 1. Deterministic edge-case checks for PR #5766 tag & signal-reentrancy:
-    JadeMutatorThreads_LockWrite();
+    HelixMutatorThreads_LockWrite();
     // (a) Tagged stackTop in Unmanaged state must NOT count as at-safepoint,
     //     and GetStackTop must strip bit 0.
     volatile word_t dummyStackSlot = 0;
     intptr_t alignedSp = (intptr_t)&dummyStackSlot;
-    assert((alignedSp & JADE_MUTATOR_ADMITTING_TAG) == 0);
+    assert((alignedSp & HELIX_MUTATOR_ADMITTING_TAG) == 0);
     atomic_store(&currentMutatorThread->stackTop,
-                 alignedSp | JADE_MUTATOR_ADMITTING_TAG);
+                 alignedSp | HELIX_MUTATOR_ADMITTING_TAG);
     atomic_store(&currentMutatorThread->state, GC_MutatorThreadState_Unmanaged);
-    assert(!JadeMutatorThread_IsAtSafepoint(currentMutatorThread));
-    assert(JadeMutatorThread_GetStackTop(currentMutatorThread, false) ==
+    assert(!HelixMutatorThread_IsAtSafepoint(currentMutatorThread));
+    assert(HelixMutatorThread_GetStackTop(currentMutatorThread, false) ==
            (word_t **)alignedSp);
 
     // (b) Interrupted window between CAS(tagged -> 0) and state = Managed
     //     (`state == Unmanaged && stackTop == 0`) must finish without lock.
     atomic_store(&currentMutatorThread->stackTop, 0);
-    assert(!JadeMutatorThread_IsAtSafepoint(currentMutatorThread));
-    JadeMutatorThread_Admit(currentMutatorThread);
+    assert(!HelixMutatorThread_IsAtSafepoint(currentMutatorThread));
+    HelixMutatorThread_Admit(currentMutatorThread);
     assert(atomic_load(&currentMutatorThread->state) ==
            GC_MutatorThreadState_Managed);
     assert(atomic_load(&currentMutatorThread->stackTop) == 0);
-    JadeMutatorThreads_UnlockWrite();
+    HelixMutatorThreads_UnlockWrite();
 
     pthread_t workers[ADMIT_STRESS_THREADS];
     for (int i = 0; i < ADMIT_STRESS_THREADS; i++) {
@@ -1619,9 +1621,9 @@ static void test_pr5766_lockfree_mutator_admit(void) {
     while (atomic_load_explicit(&admitTransitionsDone, memory_order_relaxed) <
            target) {
         if ((forcedCycles & 3U) == 3U) {
-            JadeCollector_CollectOld(&jadeHeap, true);
+            HelixCollector_CollectOld(&helixHeap, true);
         } else {
-            JadeCollector_CollectYoung(&jadeHeap, true);
+            HelixCollector_CollectYoung(&helixHeap, true);
         }
         forcedCycles++;
     }
@@ -1643,36 +1645,39 @@ static bool startupLazyInvariantsVerified = false;
 
 static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
     // Compile-time & runtime cache-line isolation invariants (PR #5792):
-    assert(sizeof(JadeRegion) % 64 == 0);
-    assert(offsetof(JadeHeap, regionLock) % JADE_CACHE_LINE_SIZE == 0 ||
-           offsetof(JadeHeap, heapCommittedBytes) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, gcCycleLock) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, youngWorkQueue) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, oldMarkQueue) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, satbQueue) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, youngWeakRefQueue) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, oldWeakRefQueue) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, youngPromotedBytes) % JADE_CACHE_LINE_SIZE == 0);
-    assert(offsetof(JadeHeap, taskCursor) % JADE_CACHE_LINE_SIZE == 0);
-    assert(((uintptr_t)&JadeSynchronizer_stopThreads) % JADE_CACHE_LINE_SIZE ==
+    assert(sizeof(HelixRegion) % 64 == 0);
+    assert(offsetof(HelixHeap, regionLock) % HELIX_CACHE_LINE_SIZE == 0 ||
+           offsetof(HelixHeap, heapCommittedBytes) % HELIX_CACHE_LINE_SIZE ==
+               0);
+    assert(offsetof(HelixHeap, gcCycleLock) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(offsetof(HelixHeap, youngWorkQueue) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(offsetof(HelixHeap, oldMarkQueue) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(offsetof(HelixHeap, satbQueue) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(offsetof(HelixHeap, youngWeakRefQueue) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(offsetof(HelixHeap, oldWeakRefQueue) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(offsetof(HelixHeap, youngPromotedBytes) % HELIX_CACHE_LINE_SIZE ==
+           0);
+    assert(offsetof(HelixHeap, taskCursor) % HELIX_CACHE_LINE_SIZE == 0);
+    assert(((uintptr_t)&HelixSynchronizer_stopThreads) %
+               HELIX_CACHE_LINE_SIZE ==
            0);
 
     // Immediately after scalanative_GC_init(), 0 background threads and 0
     // auxiliary GC tables should be spawned/mapped yet:
-    assert(atomic_load(&jadeHeap.totalWorkerCount) == 0);
-    assert(!jadeHeap.bgThreadStarted);
-    assert(!atomic_load(&jadeHeap.youngMetadataReady));
-    assert(!atomic_load(&jadeHeap.oldMetadataReady));
-    assert(jadeHeap.cardSnapshot == NULL);
-    assert(jadeHeap.oldDeltaCards == NULL);
-    assert(jadeHeap.liveBitmap.words == NULL);
-    assert(jadeHeap.crdt.entries == NULL);
-    for (uint32_t g = 0; g < JADE_MAX_GROUPS; g++) {
-        assert(jadeHeap.groupRSets[g].words == NULL);
+    assert(atomic_load(&helixHeap.totalWorkerCount) == 0);
+    assert(!helixHeap.bgThreadStarted);
+    assert(!atomic_load(&helixHeap.youngMetadataReady));
+    assert(!atomic_load(&helixHeap.oldMetadataReady));
+    assert(helixHeap.cardSnapshot == NULL);
+    assert(helixHeap.oldDeltaCards == NULL);
+    assert(helixHeap.liveBitmap.words == NULL);
+    assert(helixHeap.crdt.entries == NULL);
+    for (uint32_t g = 0; g < HELIX_MAX_GROUPS; g++) {
+        assert(helixHeap.groupRSets[g].words == NULL);
     }
     // Emergency OOM reserve region must be pre-reserved at startup:
-    assert(atomic_load(&jadeHeap.emergencyRegionId) != UINT32_MAX);
-    assert(!atomic_load(&jadeHeap.emergencyClaimed));
+    assert(atomic_load(&helixHeap.emergencyRegionId) != UINT32_MAX);
+    assert(!atomic_load(&helixHeap.emergencyClaimed));
     startupLazyInvariantsVerified = true;
 }
 
@@ -1682,23 +1687,23 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     assert(startupLazyInvariantsVerified);
     // By Test 14, both Young GC and Old Group GC have run and lazily mapped
     // their metadata tables:
-    assert(atomic_load(&jadeHeap.youngMetadataReady));
-    assert(atomic_load(&jadeHeap.oldMetadataReady));
-    assert(jadeHeap.cardSnapshot != NULL);
-    assert(jadeHeap.liveBitmap.words != NULL);
-    assert(jadeHeap.crdt.entries != NULL);
+    assert(atomic_load(&helixHeap.youngMetadataReady));
+    assert(atomic_load(&helixHeap.oldMetadataReady));
+    assert(helixHeap.cardSnapshot != NULL);
+    assert(helixHeap.liveBitmap.words != NULL);
+    assert(helixHeap.crdt.entries != NULL);
 
-    // 1. Verify JadeLocalStack 128-item half-chunk overflow splitting &
+    // 1. Verify HelixLocalStack 128-item half-chunk overflow splitting &
     //    emptyCache reuse preserve 100% of items without loss or duplication:
-    JadeWorkQueue q;
-    JadeWorkQueue_Init(&q);
-    JadeLocalStack ls;
-    JadeLocalStack_Init(&ls, &q);
+    HelixWorkQueue q;
+    HelixWorkQueue_Init(&q);
+    HelixLocalStack ls;
+    HelixLocalStack_Init(&ls, &q);
     enum { N_ITEMS = 1000 };
     uint8_t seen[N_ITEMS];
     memset(seen, 0, sizeof(seen));
     for (uintptr_t i = 1; i <= N_ITEMS; i++) {
-        JadeLocalStack_Push(&ls, (void *)i);
+        HelixLocalStack_Push(&ls, (void *)i);
     }
     // Half-chunk splitting must have exposed multiple 128-item chunks to `q`
     // while keeping local items in `ls.cur`:
@@ -1707,7 +1712,7 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
 
     size_t popped = 0;
     void *it;
-    while ((it = JadeLocalStack_Pop(&ls)) != NULL) {
+    while ((it = HelixLocalStack_Pop(&ls)) != NULL) {
         uintptr_t v = (uintptr_t)it;
         assert(v >= 1 && v <= N_ITEMS);
         assert(seen[v - 1] == 0);
@@ -1715,12 +1720,12 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
         popped++;
     }
     assert(popped == N_ITEMS);
-    JadeLocalStack_Flush(&ls);
+    HelixLocalStack_Flush(&ls);
     assert(ls.cur == NULL && ls.emptyCache == NULL);
-    assert(JadeWorkQueue_IsEmpty(&q));
+    assert(HelixWorkQueue_IsEmpty(&q));
     // Clean up freeList chunks allocated in `q`
     while (q.freeList != NULL) {
-        JadeWorkChunk *c = q.freeList;
+        HelixWorkChunk *c = q.freeList;
         q.freeList = c->next;
         free(c);
     }
@@ -1742,7 +1747,7 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     void *firstOom = oomCaughtError;
     assert(firstOom != NULL);
     assert(!oomCaughtWasFallback);
-    assert(JadeHeap_ContainsPtr(&jadeHeap, firstOom));
+    assert(HelixHeap_ContainsPtr(&helixHeap, firstOom));
 
     // (b) 64-bit array size overflow (`SIZE_MAX` elements) triggers collection
     //     which refills the emergency reserve and throws a distinct fresh OOM:
@@ -1756,16 +1761,16 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     assert(secondOom != NULL);
     assert(!oomCaughtWasFallback);
     assert(secondOom != firstOom);
-    assert(JadeHeap_ContainsPtr(&jadeHeap, secondOom));
+    assert(HelixHeap_ContainsPtr(&helixHeap, secondOom));
 
-    // (c) Direct JadeHeap_ThrowOutOfMemory while reserve is still claimed (no
+    // (c) Direct HelixHeap_ThrowOutOfMemory while reserve is still claimed (no
     //     intervening GC refill) falls back to preallocated fallback sentinel:
-    assert(atomic_load(&jadeHeap.emergencyClaimed));
+    assert(atomic_load(&helixHeap.emergencyClaimed));
     oomCaughtError = NULL;
     oomCaughtWasFallback = false;
     if (setjmp(env) == 0) {
-        JadeHeap_ThrowOutOfMemory(&jadeHeap);
-        assert(!"JadeHeap_ThrowOutOfMemory should not return");
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+        assert(!"HelixHeap_ThrowOutOfMemory should not return");
     }
     assert(oomCaughtWasFallback);
     assert(oomCaughtError == (void *)&mockFallbackOomSentinel);
@@ -1774,14 +1779,14 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
 
     // Subsequent normal collection refills the emergency reserve cleanly:
     scalanative_GC_collect();
-    assert(atomic_load(&jadeHeap.emergencyRegionId) != UINT32_MAX);
-    assert(!atomic_load(&jadeHeap.emergencyClaimed));
+    assert(atomic_load(&helixHeap.emergencyRegionId) != UINT32_MAX);
+    assert(!atomic_load(&helixHeap.emergencyClaimed));
     TestNode *afterOom = allocNode(990001ULL);
     verifyNode(afterOom, 990001ULL);
 
     printf("  PASS (align=%dB, 0-GC lazy init, half-chunk split %d/%d, "
            "recoverable OOM + reserve refill + fallback)\n",
-           JADE_CACHE_LINE_SIZE, (int)popped, N_ITEMS);
+           HELIX_CACHE_LINE_SIZE, (int)popped, N_ITEMS);
 }
 
 // =============================================================================
@@ -1790,7 +1795,7 @@ static void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
 // =============================================================================
 static NOINLINE void dirtyAndDiscardLifecycles(void) {
     // Lifecycle 1: dirty 120KB across TLAB slices with 0xCD pattern.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     for (int i = 0; i < 15; i++) {
         ArrayHeader *arr =
             (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 8000, 1);
@@ -1801,7 +1806,7 @@ static NOINLINE void dirtyAndDiscardLifecycles(void) {
         }
     }
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
     // Lifecycle 2: dirty only 24KB in recycled region, then collect so
     // monotonic dirtyLimit must still preserve the 120KB dirty high-water mark!
@@ -1815,12 +1820,12 @@ static NOINLINE void dirtyAndDiscardLifecycles(void) {
         }
     }
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
     // Exercise background physical page decay across 3 cycles.
-    JadeHeap_DecayFreeRegions(&jadeHeap);
-    JadeHeap_DecayFreeRegions(&jadeHeap);
-    JadeHeap_DecayFreeRegions(&jadeHeap);
+    HelixHeap_DecayFreeRegions(&helixHeap);
+    HelixHeap_DecayFreeRegions(&helixHeap);
+    HelixHeap_DecayFreeRegions(&helixHeap);
 
     // Lifecycle 3: allocate 160KB of fresh ByteArrays + Humongous ByteArray
     // and assert 100% zeroed memory everywhere.
@@ -1844,39 +1849,40 @@ static NOINLINE void dirtyAndDiscardLifecycles(void) {
 
 static NOINLINE uint32_t setupPinnedYoungWithChild(_Atomic(uintptr_t) *rootSlot,
                                                    uintptr_t *outChildOrigXor) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *pinnedParent = allocNode(151501ULL);
-    scalanative_GC_jade_pin(pinnedParent);
+    scalanative_GC_helix_pin(pinnedParent);
     uint32_t parentRegion =
-        JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)pinnedParent);
-    assert(atomic_load(&jadeHeap.regions[parentRegion].state) ==
-           JADE_REGION_YOUNG);
-    assert(atomic_load(&jadeHeap.regions[parentRegion].permanentPinCount) == 1);
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinnedParent);
+    assert(atomic_load(&helixHeap.regions[parentRegion].state) ==
+           HELIX_REGION_YOUNG);
+    assert(atomic_load(&helixHeap.regions[parentRegion].permanentPinCount) ==
+           1);
 
     // Put child in a separate unpinned Young region so Young GC evacuates
-    // child while tenuring pinnedParent's region in-place to JADE_REGION_OLD.
+    // child while tenuring pinnedParent's region in-place to HELIX_REGION_OLD.
     // Mask child's raw address on the caller's stack so conservative stack
     // scanning does not cycle-pin childRegion.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *child = allocNode(151502ULL);
-    uint32_t childRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)child);
+    uint32_t childRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
     assert(childRegion != parentRegion);
     *outChildOrigXor = (uintptr_t)child ^ 0x5A5A5A5A5A5A5A5AULL;
 
-    jadeStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, child);
-    jadeStoreRef(rootSlot, pinnedParent);
+    helixStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, child);
+    helixStoreRef(rootSlot, pinnedParent);
     return parentRegion;
 }
 
 static NOINLINE void verifyPinnedTenuredAndChild(_Atomic(uintptr_t) *rootSlot,
                                                  uint32_t parentRegion,
                                                  uintptr_t childOrigXor) {
-    assert(atomic_load(&jadeHeap.regions[parentRegion].state) ==
-           JADE_REGION_OLD);
-    TestNode *parentAfter = (TestNode *)jadeLoadRef(rootSlot);
+    assert(atomic_load(&helixHeap.regions[parentRegion].state) ==
+           HELIX_REGION_OLD);
+    TestNode *parentAfter = (TestNode *)helixLoadRef(rootSlot);
     verifyNode(parentAfter, 151501ULL);
     TestNode *childAfter =
-        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parentAfter->next);
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&parentAfter->next);
     verifyNode(childAfter, 151502ULL);
     assert((uintptr_t)childAfter != (childOrigXor ^ 0x5A5A5A5A5A5A5A5AULL));
 }
@@ -1886,7 +1892,7 @@ static void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
            "In-Place Pinned Young Tenuring...\n");
     dirtyAndDiscardLifecycles();
     scrubStackFrame();
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
     static _Atomic(uintptr_t) pinnedRoot = 0;
     scalanative_GC_add_roots(&pinnedRoot, &pinnedRoot + 1);
@@ -1895,9 +1901,9 @@ static void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
         setupPinnedYoungWithChild(&pinnedRoot, &childOrigXor);
     scrubStackFrame();
 
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
-    // Pinned Young region must promote in-place to JADE_REGION_OLD so it never
+    // Pinned Young region must promote in-place to HELIX_REGION_OLD so it never
     // causes csetCount=0 Young GC thrashing, while its unpinned Young child was
     // evacuated and updated via parallel card scanning.
     verifyPinnedTenuredAndChild(&pinnedRoot, parentRegion, childOrigXor);
@@ -1906,8 +1912,9 @@ static void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
     atomic_store(&pinnedRoot, 0);
     scalanative_GC_remove_roots(&pinnedRoot, &pinnedRoot + 1);
     scrubStackFrame();
-    JadeCollector_CollectOld(&jadeHeap, true);
-    assert(atomic_load(&jadeHeap.regions[parentRegion].permanentPinCount) == 0);
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(atomic_load(&helixHeap.regions[parentRegion].permanentPinCount) ==
+           0);
 
     printf(
         "  PASS (multi-lifecycle zeroing + decay + in-place pinned Young->Old "
@@ -1926,39 +1933,40 @@ static NOINLINE void captureOldPairRegions(_Atomic(uintptr_t) *rootSlot,
                                            uint32_t *outSrcRegion,
                                            uint32_t *outDstRegion,
                                            uintptr_t *outChildOrigXor) {
-    TestNode *p = (TestNode *)jadeLoadRef(rootSlot);
+    TestNode *p = (TestNode *)helixLoadRef(rootSlot);
     verifyNode(p, 161601ULL);
-    TestNode *c = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&p->next);
+    TestNode *c = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&p->next);
     verifyNode(c, 161602ULL);
-    *outSrcRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)p);
-    *outDstRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)c);
+    *outSrcRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)p);
+    *outDstRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c);
     *outChildOrigXor = (uintptr_t)c ^ 0xA5A5A5A5A5A5A5A5ULL;
     // Clear parent's card so Phase 4.3 relies strictly on CRDT -> groupRSets[g]
     // (NOT oldDeltaCards) to discover parent -> child.
-    size_t pCard = JadeHeap_CardIndex(&jadeHeap, (uintptr_t)p);
-    jadeHeap.cardTable[pCard] = 0;
+    size_t pCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)p);
+    helixHeap.cardTable[pCard] = 0;
 }
 
 static NOINLINE void verifyIntraGroupUpdated(_Atomic(uintptr_t) *rootSlot,
                                              uint32_t srcRegion,
                                              uint32_t dstRegion,
                                              uintptr_t childOrigXor) {
-    TestNode *p = (TestNode *)jadeLoadRef(rootSlot);
+    TestNode *p = (TestNode *)helixLoadRef(rootSlot);
     verifyNode(p, 161601ULL);
-    assert(JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)p) == srcRegion);
-    TestNode *c = (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&p->next);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)p) == srcRegion);
+    TestNode *c = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&p->next);
     verifyNode(c, 161602ULL);
     uintptr_t origChild = childOrigXor ^ 0xA5A5A5A5A5A5A5A5ULL;
     assert((uintptr_t)c != origChild);
-    assert(JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)c) != dstRegion);
-    assert(atomic_load(&jadeHeap.regions[dstRegion].state) != JADE_REGION_OLD);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c) != dstRegion);
+    assert(atomic_load(&helixHeap.regions[dstRegion].state) !=
+           HELIX_REGION_OLD);
 }
 
 static NOINLINE void allocAndAttachChild(_Atomic(uintptr_t) *rootSlot) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
-    TestNode *pCur = (TestNode *)jadeLoadRef(rootSlot);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *pCur = (TestNode *)helixLoadRef(rootSlot);
     TestNode *c0 = allocNode(161602ULL);
-    jadeStoreRef((_Atomic(uintptr_t) *)&pCur->next, c0);
+    helixStoreRef((_Atomic(uintptr_t) *)&pCur->next, c0);
 }
 
 static void test_intragroup_pinned_old_region_updates_peer_refs(void) {
@@ -1969,40 +1977,42 @@ static void test_intragroup_pinned_old_region_updates_peer_refs(void) {
 
     // Promote parent and child into two distinct unpinned Old regions.
     {
-        JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
         TestNode *p0 = allocNode(161601ULL);
-        jadeStoreRef(&intraGroupRoot, p0);
+        helixStoreRef(&intraGroupRoot, p0);
     }
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
     // p0 is cycle-pinned during Young GCs by intraGroupRoot, so in-place
-    // tenuring promotes p0's region to OLD after JADE_PROMOTION_AGE cycles.
+    // tenuring promotes p0's region to OLD after HELIX_PROMOTION_AGE cycles.
     // Now allocate child in a fresh Young region (in a NOINLINE frame so child
     // is never left on our stack), store into parent, and promote child into a
     // SECOND distinct Old region via 2 Young GCs.
     allocAndAttachChild(&intraGroupRoot);
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
     uint32_t srcRegion = 0, dstRegion = 0;
     uintptr_t childOrigXor = 0;
     captureOldPairRegions(&intraGroupRoot, &srcRegion, &dstRegion,
                           &childOrigXor);
-    assert(atomic_load(&jadeHeap.regions[srcRegion].state) == JADE_REGION_OLD);
-    assert(atomic_load(&jadeHeap.regions[dstRegion].state) == JADE_REGION_OLD);
+    assert(atomic_load(&helixHeap.regions[srcRegion].state) ==
+           HELIX_REGION_OLD);
+    assert(atomic_load(&helixHeap.regions[dstRegion].state) ==
+           HELIX_REGION_OLD);
     assert(srcRegion != dstRegion);
-    assert(atomic_load(&jadeHeap.regions[srcRegion].permanentPinCount) == 0);
-    assert(atomic_load(&jadeHeap.regions[dstRegion].permanentPinCount) == 0);
+    assert(atomic_load(&helixHeap.regions[srcRegion].permanentPinCount) == 0);
+    assert(atomic_load(&helixHeap.regions[dstRegion].permanentPinCount) == 0);
     scrubStackFrame();
 
     // CollectOld places both low-occupancy unpinned Old regions into Group 0.
     // Init-Group-0 cycle-pins srcRegion (via intraGroupRoot) while arming
     // dstRegion in CSET_OLD. Phase 4.3 must update parent->next to dstRegion's
     // To-Space copy via groupRSets[0] before Finish-Group-0 reclaims dstRegion.
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
     // Overwrite freed regions with fresh allocations to catch any dangling ref.
     dirtyAndDiscardLifecycles();
@@ -2012,14 +2022,14 @@ static void test_intragroup_pinned_old_region_updates_peer_refs(void) {
     atomic_store(&intraGroupRoot, 0);
     scalanative_GC_remove_roots(&intraGroupRoot, &intraGroupRoot + 1);
     scrubStackFrame();
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
     printf("  PASS (intra-group pinned R%u -> evacuated R%u reference updated "
            "cleanly)\n",
            srcRegion, dstRegion);
 }
 
 // =============================================================================
-// Test 17: Jade V2 Concurrent WeakReference Processing & Resurrection
+// Test 17: Helix V2 Concurrent WeakReference Processing & Resurrection
 // Prevention
 // =============================================================================
 #define CONC_YOUNG_WEAK_COUNT 8000
@@ -2046,13 +2056,13 @@ static void *weakStressMutatorReader(void *arg) {
         !atomic_load_explicit(&weakStressShared.stop, memory_order_acquire)) {
         scalanative_GC_yield();
         ArrayHeader *wArr =
-            (ArrayHeader *)jadeLoadRef(&weakStressShared.weakArrRoot);
+            (ArrayHeader *)helixLoadRef(&weakStressShared.weakArrRoot);
         if (wArr == NULL)
             continue;
         _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wArr + 1);
         uint32_t n = weakStressShared.count;
         uint8_t flags = atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             memory_order_acquire);
         bool inTargetWeakProc = (flags & weakStressShared.targetFlag) != 0;
         if (inTargetWeakProc) {
@@ -2065,17 +2075,17 @@ static void *weakStressMutatorReader(void *arg) {
             if ((i & 63U) == 0U) {
                 scalanative_GC_yield();
                 wArr =
-                    (ArrayHeader *)jadeLoadRef(&weakStressShared.weakArrRoot);
+                    (ArrayHeader *)helixLoadRef(&weakStressShared.weakArrRoot);
                 if (wArr == NULL)
                     break;
                 wSlots = (_Atomic(uintptr_t) *)(wArr + 1);
             }
-            TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&wSlots[i]);
+            TestWeakRef *wr = (TestWeakRef *)helixLoadRef(&wSlots[i]);
             if (wr == NULL)
                 continue;
-            void *refSlot = (void *)JadeObject_ReferentSlot((Object *)wr);
+            void *refSlot = (void *)HelixObject_ReferentSlot((Object *)wr);
             uint8_t curFlags = atomic_load_explicit(
-                (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
                 memory_order_acquire);
             bool inTargetNow = (curFlags & weakStressShared.targetFlag) != 0;
             if ((i & 3U) == 1U) {
@@ -2083,7 +2093,7 @@ static void *weakStressMutatorReader(void *arg) {
                 // window so no pre-Finish-Young get() could keep referent
                 // alive. Must ALWAYS observe NULL (zero resurrections!).
                 if (inTargetNow) {
-                    void *got = scalanative_GC_jade_weak_ref_get(refSlot);
+                    void *got = scalanative_GC_helix_weak_ref_get(refSlot);
                     atomic_fetch_add_explicit(&weakStressShared.dyingChecked, 1,
                                               memory_order_relaxed);
                     if (got != NULL) {
@@ -2092,7 +2102,7 @@ static void *weakStressMutatorReader(void *arg) {
                             memory_order_relaxed);
                     }
                     assert(
-                        scalanative_GC_jade_weak_ref_refers_to(refSlot, NULL));
+                        scalanative_GC_helix_weak_ref_refers_to(refSlot, NULL));
                 }
             } else if ((i & 1U) == 0U) {
                 if ((i & 7U) == 2U && inTargetNow) {
@@ -2102,11 +2112,11 @@ static void *weakStressMutatorReader(void *arg) {
                                           memory_order_release);
                 } else if ((i & 7U) != 2U) {
                     TestNode *live =
-                        (TestNode *)scalanative_GC_jade_weak_ref_get(refSlot);
+                        (TestNode *)scalanative_GC_helix_weak_ref_get(refSlot);
                     if (live != NULL) {
                         verifyNode(live, 1700000ULL + (uint64_t)i);
-                        assert(scalanative_GC_jade_weak_ref_refers_to(refSlot,
-                                                                      live));
+                        assert(scalanative_GC_helix_weak_ref_refers_to(refSlot,
+                                                                       live));
                         atomic_fetch_add_explicit(&weakStressShared.liveChecked,
                                                   1, memory_order_relaxed);
                     }
@@ -2122,61 +2132,61 @@ static NOINLINE void setupConcurrentWeakBatch(_Atomic(uintptr_t) *weakArrRoot,
                                               _Atomic(uintptr_t) *strongArrRoot,
                                               uint32_t count,
                                               bool retainOddInitially) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     ArrayHeader *wArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, (int32_t)count, sizeof(uintptr_t));
     ArrayHeader *sArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, (int32_t)count, sizeof(uintptr_t));
-    jadeStoreRef(weakArrRoot, wArr);
-    jadeStoreRef(strongArrRoot, sArr);
+    helixStoreRef(weakArrRoot, wArr);
+    helixStoreRef(strongArrRoot, sArr);
 
     // Allocate WeakRefs and live (even) targets first, then retire TLAB so
     // dying (odd) targets live in completely separate unpinned Young regions
     // (concurrent reader threads inspecting live targets will never
     // conservatively cycle-pin a dying target's Young region).
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     for (uint32_t i = 0; i < count; i += 2U) {
         TestNode *target = allocNode(1700000ULL + (uint64_t)i);
         TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
             weakRefRtti, sizeof(TestWeakRef));
-        jadeStoreRef((_Atomic(uintptr_t) *)&wr->referent, target);
+        helixStoreRef((_Atomic(uintptr_t) *)&wr->referent, target);
 
-        ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+        ArrayHeader *wa = (ArrayHeader *)helixLoadRef(weakArrRoot);
         _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
-        jadeStoreRef(&wSlots[i], wr);
+        helixStoreRef(&wSlots[i], wr);
 
-        ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+        ArrayHeader *sa = (ArrayHeader *)helixLoadRef(strongArrRoot);
         _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
-        jadeStoreRef(&sSlots[i], target);
+        helixStoreRef(&sSlots[i], target);
     }
     for (uint32_t i = 1; i < count; i += 2U) {
         TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
             weakRefRtti, sizeof(TestWeakRef));
-        ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+        ArrayHeader *wa = (ArrayHeader *)helixLoadRef(weakArrRoot);
         _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
-        jadeStoreRef(&wSlots[i], wr);
+        helixStoreRef(&wSlots[i], wr);
     }
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     for (uint32_t i = 1; i < count; i += 2U) {
         TestNode *target = allocNode(1700000ULL + (uint64_t)i);
-        ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
+        ArrayHeader *wa = (ArrayHeader *)helixLoadRef(weakArrRoot);
         _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
-        TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&wSlots[i]);
-        jadeStoreRef((_Atomic(uintptr_t) *)&wr->referent, target);
+        TestWeakRef *wr = (TestWeakRef *)helixLoadRef(&wSlots[i]);
+        helixStoreRef((_Atomic(uintptr_t) *)&wr->referent, target);
         if (retainOddInitially) {
-            ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+            ArrayHeader *sa = (ArrayHeader *)helixLoadRef(strongArrRoot);
             _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
-            jadeStoreRef(&sSlots[i], target);
+            helixStoreRef(&sSlots[i], target);
         }
     }
 }
 
 static NOINLINE void dropOddStrongRefs(_Atomic(uintptr_t) *strongArrRoot,
                                        uint32_t count) {
-    ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+    ArrayHeader *sa = (ArrayHeader *)helixLoadRef(strongArrRoot);
     _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
     for (uint32_t i = 1; i < count; i += 2U) {
-        jadeStoreRef(&sSlots[i], NULL);
+        helixStoreRef(&sSlots[i], NULL);
     }
 }
 
@@ -2185,39 +2195,39 @@ verifyConcurrentWeakBatch(_Atomic(uintptr_t) *weakArrRoot,
                           _Atomic(uintptr_t) *strongArrRoot, uint32_t count,
                           bool checkMutatorClears, uint32_t *outLiveVerified,
                           uint32_t *outDyingCleared) {
-    ArrayHeader *wa = (ArrayHeader *)jadeLoadRef(weakArrRoot);
-    ArrayHeader *sa = (ArrayHeader *)jadeLoadRef(strongArrRoot);
+    ArrayHeader *wa = (ArrayHeader *)helixLoadRef(weakArrRoot);
+    ArrayHeader *sa = (ArrayHeader *)helixLoadRef(strongArrRoot);
     _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
     _Atomic(uintptr_t) *sSlots = (_Atomic(uintptr_t) *)(sa + 1);
 
     uint32_t liveOk = 0;
     uint32_t dyingCleared = 0;
     for (uint32_t i = 0; i < count; i++) {
-        TestWeakRef *wr = (TestWeakRef *)jadeLoadRef(&wSlots[i]);
+        TestWeakRef *wr = (TestWeakRef *)helixLoadRef(&wSlots[i]);
         assert(wr != NULL);
-        void *refSlot = (void *)JadeObject_ReferentSlot((Object *)wr);
+        void *refSlot = (void *)HelixObject_ReferentSlot((Object *)wr);
         if ((i & 1U) == 1U) {
-            assert(scalanative_GC_jade_weak_ref_refers_to(refSlot, NULL));
-            assert(scalanative_GC_jade_weak_ref_get(refSlot) == NULL);
+            assert(scalanative_GC_helix_weak_ref_refers_to(refSlot, NULL));
+            assert(scalanative_GC_helix_weak_ref_get(refSlot) == NULL);
             dyingCleared++;
         } else if (checkMutatorClears && (i & 7U) == 2U) {
             // Either cleared by mutator or untouched (if flag wasn't caught on
             // this index): if non-null, must match strongArr[i] cleanly.
             TestNode *got =
-                (TestNode *)scalanative_GC_jade_weak_ref_get(refSlot);
-            TestNode *expected = (TestNode *)jadeLoadRef(&sSlots[i]);
+                (TestNode *)scalanative_GC_helix_weak_ref_get(refSlot);
+            TestNode *expected = (TestNode *)helixLoadRef(&sSlots[i]);
             verifyNode(expected, 1700000ULL + (uint64_t)i);
             assert(got == NULL || got == expected);
             liveOk++;
         } else {
             TestNode *got =
-                (TestNode *)scalanative_GC_jade_weak_ref_get(refSlot);
-            TestNode *expected = (TestNode *)jadeLoadRef(&sSlots[i]);
+                (TestNode *)scalanative_GC_helix_weak_ref_get(refSlot);
+            TestNode *expected = (TestNode *)helixLoadRef(&sSlots[i]);
             assert(got != NULL);
             assert(expected != NULL);
             assert(got == expected);
             verifyNode(got, 1700000ULL + (uint64_t)i);
-            assert(scalanative_GC_jade_weak_ref_refers_to(refSlot, expected));
+            assert(scalanative_GC_helix_weak_ref_refers_to(refSlot, expected));
             liveOk++;
         }
     }
@@ -2226,7 +2236,7 @@ verifyConcurrentWeakBatch(_Atomic(uintptr_t) *weakArrRoot,
 }
 
 static void test_concurrent_weak_reference_processing(void) {
-    printf("[Test 17] Jade V2 Concurrent WeakReference Processing "
+    printf("[Test 17] Helix V2 Concurrent WeakReference Processing "
            "(Young=%u, Old=%u)...\n",
            CONC_YOUNG_WEAK_COUNT, CONC_OLD_WEAK_COUNT);
     memset(&weakStressShared, 0, sizeof(weakStressShared));
@@ -2239,7 +2249,7 @@ static void test_concurrent_weak_reference_processing(void) {
     // Part A: Concurrent Young WeakReference Processing
     // -------------------------------------------------------------------------
     weakStressShared.count = CONC_YOUNG_WEAK_COUNT;
-    weakStressShared.targetFlag = JADE_WEAK_PROC_YOUNG;
+    weakStressShared.targetFlag = HELIX_WEAK_PROC_YOUNG;
     atomic_store(&weakStressShared.stop, false);
     setupConcurrentWeakBatch(&weakStressShared.weakArrRoot,
                              &weakStressShared.strongArrRoot,
@@ -2255,7 +2265,7 @@ static void test_concurrent_weak_reference_processing(void) {
     }
 #endif
 
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_store_explicit(&weakStressShared.stop, true, memory_order_release);
@@ -2267,8 +2277,8 @@ static void test_concurrent_weak_reference_processing(void) {
     assert(atomic_load(&weakStressShared.resurrections) == 0);
 #endif
     assert(atomic_load_explicit(
-               (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
-               memory_order_acquire) == JADE_WEAK_PROC_NONE);
+               (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+               memory_order_acquire) == HELIX_WEAK_PROC_NONE);
 
     uint32_t yLive = 0, yDead = 0;
     verifyConcurrentWeakBatch(&weakStressShared.weakArrRoot,
@@ -2281,13 +2291,13 @@ static void test_concurrent_weak_reference_processing(void) {
     atomic_store(&weakStressShared.weakArrRoot, 0);
     atomic_store(&weakStressShared.strongArrRoot, 0);
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
 
     // -------------------------------------------------------------------------
     // Part B: Concurrent Old WeakReference Processing + Phase 4 CRDT Updating
     // -------------------------------------------------------------------------
     weakStressShared.count = CONC_OLD_WEAK_COUNT;
-    weakStressShared.targetFlag = JADE_WEAK_PROC_OLD;
+    weakStressShared.targetFlag = HELIX_WEAK_PROC_OLD;
     atomic_store(&weakStressShared.stop, false);
     atomic_store(&weakStressShared.resurrections, 0);
 
@@ -2297,8 +2307,8 @@ static void test_concurrent_weak_reference_processing(void) {
                              &weakStressShared.strongArrRoot,
                              CONC_OLD_WEAK_COUNT, true);
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
     dropOddStrongRefs(&weakStressShared.strongArrRoot, CONC_OLD_WEAK_COUNT);
     scrubStackFrame();
 
@@ -2311,7 +2321,7 @@ static void test_concurrent_weak_reference_processing(void) {
     }
 #endif
 
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_store_explicit(&weakStressShared.stop, true, memory_order_release);
@@ -2323,8 +2333,8 @@ static void test_concurrent_weak_reference_processing(void) {
     assert(atomic_load(&weakStressShared.resurrections) == 0);
 #endif
     assert(atomic_load_explicit(
-               (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
-               memory_order_acquire) == JADE_WEAK_PROC_NONE);
+               (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+               memory_order_acquire) == HELIX_WEAK_PROC_NONE);
 
     // Overwrite freed Old regions to expose any dangling WeakRef referent!
     dirtyAndDiscardLifecycles();
@@ -2343,7 +2353,7 @@ static void test_concurrent_weak_reference_processing(void) {
     scalanative_GC_remove_roots(&weakStressShared.strongArrRoot,
                                 &weakStressShared.strongArrRoot + 1);
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
     printf("  PASS (Young=%u/%u live/cleared, Old=%u/%u live/cleared, "
            "0 resurrections, flagHits=%llu, dyingChecked=%llu)\n",
            yLive, yDead, oLive, oDead,
@@ -2357,38 +2367,38 @@ static void test_concurrent_weak_reference_processing(void) {
 static NOINLINE void setupHashedObjects(_Atomic(uintptr_t) *arrRoot,
                                         int32_t *savedHashes,
                                         uintptr_t *origAddrXors, int count) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, count, sizeof(uintptr_t));
-    jadeStoreRef(arrRoot, arr);
+    helixStoreRef(arrRoot, arr);
 
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     for (int i = 0; i < count; i++) {
         TestNode *n = allocNode(1800000ULL + (uint64_t)i);
-        int32_t h1 = scalanative_GC_jade_identity_hash_code(n);
-        int32_t h2 = scalanative_GC_jade_identity_hash_code(n);
+        int32_t h1 = scalanative_GC_helix_identity_hash_code(n);
+        int32_t h2 = scalanative_GC_helix_identity_hash_code(n);
         assert(h1 != 0);
         assert(h1 == h2);
         savedHashes[i] = h1;
         origAddrXors[i] = (uintptr_t)n ^ 0x5A5A5A5A5A5A5A5AULL;
 #ifdef USES_LOCKWORD
         // Header hash must NEVER permanently pin the object's region!
-        uint32_t rIdx = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)n);
-        assert(atomic_load(&jadeHeap.regions[rIdx].permanentPinCount) == 0);
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+        assert(atomic_load(&helixHeap.regions[rIdx].permanentPinCount) == 0);
 #endif
-        ArrayHeader *aCur = (ArrayHeader *)jadeLoadRef(arrRoot);
+        ArrayHeader *aCur = (ArrayHeader *)helixLoadRef(arrRoot);
         _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(aCur + 1);
-        jadeStoreRef(&slots[i], n);
+        helixStoreRef(&slots[i], n);
     }
 }
 
 static NOINLINE void attachSmallYoungChild(_Atomic(uintptr_t) *parentRoot,
                                            int idx, uint64_t id) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *n = allocNode(id);
-    ArrayHeader *parent = (ArrayHeader *)jadeLoadRef(parentRoot);
+    ArrayHeader *parent = (ArrayHeader *)helixLoadRef(parentRoot);
     _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(parent + 1);
-    jadeStoreRef(&slots[idx], n);
+    helixStoreRef(&slots[idx], n);
 }
 
 static void test_header_identity_hash_and_active_copy_region_packing(void) {
@@ -2399,10 +2409,10 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
     // hash without writing to header.
     static TestNode staticMock;
     memset(&staticMock, 0, sizeof(staticMock));
-    int32_t sh1 = scalanative_GC_jade_identity_hash_code(&staticMock);
-    int32_t sh2 = scalanative_GC_jade_identity_hash_code(&staticMock);
+    int32_t sh1 = scalanative_GC_helix_identity_hash_code(&staticMock);
+    int32_t sh2 = scalanative_GC_helix_identity_hash_code(&staticMock);
     assert(sh1 == sh2);
-    assert(scalanative_GC_jade_identity_hash_code(NULL) == 0);
+    assert(scalanative_GC_helix_identity_hash_code(NULL) == 0);
 
     // 2. 2,000 heap objects hashed in Young -> evacuated across Young GCs and
     // Old Group GC -> verify 0 permanent pins, object movement, and 100% hash
@@ -2417,17 +2427,17 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
     scrubStackFrame();
 
     // Evacuate across 2 Young GCs (Young -> Survivor -> Old) and 1 Old Group GC
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
-    ArrayHeader *aCur = (ArrayHeader *)jadeLoadRef(&hashArrRoot);
+    ArrayHeader *aCur = (ArrayHeader *)helixLoadRef(&hashArrRoot);
     _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(aCur + 1);
     int movedCount = 0;
     for (int i = 0; i < N; i++) {
-        TestNode *n = (TestNode *)jadeLoadRef(&slots[i]);
+        TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
         verifyNode(n, 1800000ULL + (uint64_t)i);
-        int32_t hAfter = scalanative_GC_jade_identity_hash_code(n);
+        int32_t hAfter = scalanative_GC_helix_identity_hash_code(n);
         assert(hAfter == savedHashes[i]);
         uintptr_t origAddr = origAddrXors[i] ^ 0x5A5A5A5A5A5A5A5AULL;
         if ((uintptr_t)n != origAddr) {
@@ -2450,7 +2460,7 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
     free(savedHashes);
     free(origAddrXors);
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
 
     // 3. Shared active Old copy-region packing: promote an Old parent array,
     // then run 10 consecutive small unpinned Young->Survivor->Old promotions.
@@ -2459,23 +2469,23 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
     static _Atomic(uintptr_t) promoParentRoot = 0;
     scalanative_GC_add_roots(&promoParentRoot, &promoParentRoot + 1);
     {
-        JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
         ArrayHeader *pArr = (ArrayHeader *)scalanative_GC_alloc_array(
             objArrayRtti, 10, sizeof(uintptr_t));
-        jadeStoreRef(&promoParentRoot, pArr);
+        helixStoreRef(&promoParentRoot, pArr);
     }
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectYoung(&jadeHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
 
-    uint32_t oldBefore = atomic_load(&jadeHeap.oldRegionCount);
+    uint32_t oldBefore = atomic_load(&helixHeap.oldRegionCount);
     for (int r = 0; r < 10; r++) {
         attachSmallYoungChild(&promoParentRoot, r, 1890000ULL + (uint64_t)r);
         scrubStackFrame();
-        JadeCollector_CollectYoung(&jadeHeap, true);
-        JadeCollector_CollectYoung(&jadeHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
     }
-    uint32_t oldAfter = atomic_load(&jadeHeap.oldRegionCount);
+    uint32_t oldAfter = atomic_load(&helixHeap.oldRegionCount);
     assert(oldAfter <= oldBefore + 2U);
     // Regression: run 5 repeated CollectFullSTW compaction cycles while
     // activeOldCopyRegionId is populated and fresh garbage regions are
@@ -2487,18 +2497,18 @@ static void test_header_identity_hash_and_active_copy_region_packing(void) {
             (void)tmp;
         }
         scrubStackFrame();
-        JadeCollector_CollectFullSTW(&jadeHeap, true, false);
-        ArrayHeader *pArr = (ArrayHeader *)jadeLoadRef(&promoParentRoot);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        ArrayHeader *pArr = (ArrayHeader *)helixLoadRef(&promoParentRoot);
         _Atomic(uintptr_t) *pSlots = (_Atomic(uintptr_t) *)(pArr + 1);
         for (int r = 0; r < 10; r++) {
-            TestNode *n = (TestNode *)jadeLoadRef(&pSlots[r]);
+            TestNode *n = (TestNode *)helixLoadRef(&pSlots[r]);
             verifyNode(n, 1890000ULL + (uint64_t)r);
         }
     }
     atomic_store(&promoParentRoot, 0);
     scalanative_GC_remove_roots(&promoParentRoot, &promoParentRoot + 1);
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
 
     printf(
         "  PASS (moved=%d/%d hashed objs with 0 pins, 10 small promotions -> "
@@ -2513,36 +2523,36 @@ static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
     printf("[Test 19] Outlined LVB Mid-Path, Adaptive Young Pacing & Growing "
            "PLABs...\n");
 
-    // 1. Outlined scalanative_GC_jade_load_barrier fast returns on NULL,
+    // 1. Outlined scalanative_GC_helix_load_barrier fast returns on NULL,
     // off-heap, and non-CSet heap objects.
-    assert(scalanative_GC_jade_load_barrier(NULL, NULL) == NULL);
+    assert(scalanative_GC_helix_load_barrier(NULL, NULL) == NULL);
     static TestNode staticObj;
-    assert(scalanative_GC_jade_load_barrier(&staticObj, NULL) == &staticObj);
+    assert(scalanative_GC_helix_load_barrier(&staticObj, NULL) == &staticObj);
     TestNode *liveObj = allocNode(1900001ULL);
-    assert(scalanative_GC_jade_load_barrier(liveObj, NULL) == liveObj);
+    assert(scalanative_GC_helix_load_barrier(liveObj, NULL) == liveObj);
 
     // 2. Adaptive PLAB growth starts small (4KB), grows 1.5x across refills up
-    // to 32KB, and resets cleanly on JadeHeap_RetirePlab.
-    JadeAllocBuffer testPlab = {0, 0, 0, UINT32_MAX, 0};
-    void *p1 =
-        JadeHeap_AllocCopy(&jadeHeap, &testPlab, JADE_REGION_OLD, 0, 64, true);
+    // to 32KB, and resets cleanly on HelixHeap_RetirePlab.
+    HelixAllocBuffer testPlab = {0, 0, 0, UINT32_MAX, 0};
+    void *p1 = HelixHeap_AllocCopy(&helixHeap, &testPlab, HELIX_REGION_OLD, 0,
+                                   64, true);
     assert(p1 != NULL);
-    assert(testPlab.nextPlabSize > JADE_PLAB_MIN_SIZE);
+    assert(testPlab.nextPlabSize > HELIX_PLAB_MIN_SIZE);
     size_t sizeAfter1 = testPlab.nextPlabSize;
     // Force a refill by exhausting the current PLAB slice
     testPlab.cursor = testPlab.limit;
-    void *p2 =
-        JadeHeap_AllocCopy(&jadeHeap, &testPlab, JADE_REGION_OLD, 0, 64, true);
+    void *p2 = HelixHeap_AllocCopy(&helixHeap, &testPlab, HELIX_REGION_OLD, 0,
+                                   64, true);
     assert(p2 != NULL);
     assert(testPlab.nextPlabSize > sizeAfter1);
-    assert(testPlab.nextPlabSize <= JADE_PLAB_SIZE);
-    JadeHeap_RetirePlab(&jadeHeap, &testPlab);
+    assert(testPlab.nextPlabSize <= HELIX_PLAB_SIZE);
+    HelixHeap_RetirePlab(&helixHeap, &testPlab);
     assert(testPlab.nextPlabSize == 0);
     assert(testPlab.regionId == UINT32_MAX);
 
     // 3. Adaptive Young pacing updates survival EWMA down on ephemeral bursts.
     scrubStackFrame();
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
     for (int cycle = 0; cycle < 3; cycle++) {
         for (int i = 0; i < 600; i++) {
             TestNode *trash =
@@ -2550,16 +2560,16 @@ static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
             (void)trash;
         }
         scrubStackFrame();
-        JadeCollector_CollectYoung(&jadeHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
     }
-    uint64_t survPermille = atomic_load(&jadeHeap.youngSurvivalPermille);
-    uint64_t gcNs = atomic_load(&jadeHeap.estimatedYoungGcNs);
+    uint64_t survPermille = atomic_load(&helixHeap.youngSurvivalPermille);
+    uint64_t gcNs = atomic_load(&helixHeap.estimatedYoungGcNs);
     assert(survPermille < 200ULL);
     assert(gcNs > 0ULL);
 
     printf("  PASS (LVB mid-path OK, PLAB %zu->%zuB->reset, ephemeral survival="
            "%llu/1000, estYoungGc=%.2fms)\n",
-           (size_t)JADE_PLAB_MIN_SIZE, sizeAfter1,
+           (size_t)HELIX_PLAB_MIN_SIZE, sizeAfter1,
            (unsigned long long)survPermille, (double)gcNs / 1e6);
 }
 
@@ -2571,10 +2581,10 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
            "Metrics...\n");
 
     // 1. Verify hot allocation state fits in the first 64-byte cache line.
-    assert(sizeof(JadeAllocBuffer) == 32);
-    assert(offsetof(JadeMutatorThread, tlab) == 0);
-    assert(offsetof(JadeMutatorThread, allocatedBytes) == 32);
-    assert(offsetof(JadeMutatorThread, allocatedBytes) + sizeof(uint64_t) <=
+    assert(sizeof(HelixAllocBuffer) == 32);
+    assert(offsetof(HelixMutatorThread, tlab) == 0);
+    assert(offsetof(HelixMutatorThread, allocatedBytes) == 32);
+    assert(offsetof(HelixMutatorThread, allocatedBytes) + sizeof(uint64_t) <=
            64);
 
 #if GC_METRICS_ENABLED
@@ -2587,7 +2597,7 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
 
     // 2. Small TLAB fast-path allocations must report exact aligned byte deltas
     //    without writing allocatedBytes on the fast path.
-    size_t nodeAligned = Jade_AlignUp(sizeof(TestNode), JADE_ALLOC_ALIGNMENT);
+    size_t nodeAligned = Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT);
     for (int i = 0; i < 64; i++) {
         TestNode *n = allocNode(2000000ULL + (uint64_t)i);
         verifyNode(n, 2000000ULL + (uint64_t)i);
@@ -2598,8 +2608,8 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
 
     // 3. Allocations spanning multiple 64KB TLAB refills must flush cleanly
     //    with zero undercount or double-count.
-    size_t arrAligned =
-        Jade_AlignUp((size_t)byteArrayRtti->size + 4096U, JADE_ALLOC_ALIGNMENT);
+    size_t arrAligned = Helix_AlignUp((size_t)byteArrayRtti->size + 4096U,
+                                      HELIX_ALLOC_ALIGNMENT);
     for (int i = 0; i < 32; i++) {
         ArrayHeader *a =
             (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096, 1);
@@ -2611,8 +2621,8 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     // 4. Humongous allocation (> regionSize / 2 = 128KB) must account directly
     //    without TLAB double-counting.
     size_t humLen = 160 * 1024;
-    size_t humAligned = Jade_AlignUp((size_t)byteArrayRtti->size + humLen,
-                                     JADE_ALLOC_ALIGNMENT);
+    size_t humAligned = Helix_AlignUp((size_t)byteArrayRtti->size + humLen,
+                                      HELIX_ALLOC_ALIGNMENT);
     ArrayHeader *hum =
         (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humLen, 1);
     assert(hum != NULL);
@@ -2622,9 +2632,9 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     // 5. Retiring buffers and running Young/Old/Full GC must preserve exact
     //    allocated bytes (zero lost TLAB tail).
     scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectOld(&jadeHeap, true);
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
     uint64_t b4 = scalanative_GC_get_current_thread_allocated_bytes();
     assert(b4 == b3);
     assert(scalanative_GC_get_total_allocated_bytes() >= b4);
@@ -2640,13 +2650,15 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
         verifyNode(n0, 2009999ULL);
         uint32_t rIdx1 = currentMutatorThread->tlab.regionId;
         assert(rIdx1 != UINT32_MAX);
-        uintptr_t alignedAnchor = JadeMutatorThread_AlignTlabForSnapshot(
-            currentMutatorThread, JADE_CARD_SIZE);
+        uintptr_t alignedAnchor = HelixMutatorThread_AlignTlabForSnapshot(
+            currentMutatorThread, HELIX_CARD_SIZE);
         assert(alignedAnchor != 0);
-        assert(JadeHeap_FindObjectContaining(&jadeHeap, alignedAnchor) == NULL);
-        JadeMutatorThread_RetireBuffers(currentMutatorThread);
-        JadeHeap_EnsureRegionBitmapMaterialized(&jadeHeap, rIdx1);
-        assert(JadeHeap_FindObjectContaining(&jadeHeap, alignedAnchor) == NULL);
+        assert(HelixHeap_FindObjectContaining(&helixHeap, alignedAnchor) ==
+               NULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, rIdx1);
+        assert(HelixHeap_FindObjectContaining(&helixHeap, alignedAnchor) ==
+               NULL);
 
         TestNode *n1 = allocNode(2009998ULL);
         verifyNode(n1, 2009998ULL);
@@ -2657,26 +2669,26 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
                 byteArrayRtti, 48 * 1024, 1);
             assert(big != NULL);
         }
-        JadeMutatorThread_RetireBuffers(currentMutatorThread);
-        JadeHeap_EnsureRegionBitmapMaterialized(&jadeHeap, rIdx2);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, rIdx2);
 
         uint32_t checkRegions[2] = {rIdx1, rIdx2};
         for (int k = 0; k < 2; k++) {
             uint32_t rIdx = checkRegions[k];
-            JadeRegion *r = &jadeHeap.regions[rIdx];
-            uintptr_t rBase =
-                JadeRegion_Base(jadeHeap.heapBase, jadeHeap.regionShift, rIdx);
+            HelixRegion *r = &helixHeap.regions[rIdx];
+            uintptr_t rBase = HelixRegion_Base(helixHeap.heapBase,
+                                               helixHeap.regionShift, rIdx);
             uintptr_t rTop =
                 atomic_load_explicit(&r->top, memory_order_acquire);
-            size_t gCur = JadeHeap_GranuleIndex(&jadeHeap, rBase);
-            size_t gEnd = JadeHeap_GranuleIndex(&jadeHeap, rTop);
+            size_t gCur = HelixHeap_GranuleIndex(&helixHeap, rBase);
+            size_t gEnd = HelixHeap_GranuleIndex(&helixHeap, rTop);
             size_t found = 0;
             size_t validCount = 0;
-            while (JadeBitmap_FindNextSet(&jadeHeap.allocBitmap, gCur, gEnd,
-                                          &found)) {
+            while (HelixBitmap_FindNextSet(&helixHeap.allocBitmap, gCur, gEnd,
+                                           &found)) {
                 const Object *obj =
-                    (const Object *)JadeHeap_AddrForGranule(&jadeHeap, found);
-                uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+                    (const Object *)HelixHeap_AddrForGranule(&helixHeap, found);
+                uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
                 assert(h != 0);
                 validCount++;
                 gCur = found + 1;
@@ -2693,7 +2705,7 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
         TestNode *targets[4];
         for (int i = 0; i < 4; i++) {
             targets[i] = allocNode(2011000ULL + (uint64_t)i);
-            JadeMutatorThread_RetireBuffers(currentMutatorThread);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
         }
         TestNode *roots[4];
         for (int i = 0; i < 4; i++) {
@@ -2701,28 +2713,28 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
             roots[i]->next = targets[i];
         }
         uint32_t rootRegion =
-            JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)roots[0]);
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)roots[0]);
         for (int i = 1; i < 4; i++) {
-            assert(JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)roots[i]) ==
+            assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)roots[i]) ==
                    rootRegion);
         }
         void *customRootSlots[4] = {roots[0], roots[1], roots[2], roots[3]};
-        assert(JadeHeap_AddCustomRoots(&jadeHeap, &customRootSlots[0],
-                                       &customRootSlots[4]));
+        assert(HelixHeap_AddCustomRoots(&helixHeap, &customRootSlots[0],
+                                        &customRootSlots[4]));
         for (int i = 0; i < 4; i++) {
             targets[i] = NULL;
             roots[i] = NULL;
         }
         scrubStackFrame();
-        JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
         for (int i = 0; i < 4; i++) {
             TestNode *r = (TestNode *)customRootSlots[i];
             verifyNode(r, 2012000ULL + (uint64_t)i);
             assert(r->next != NULL);
             verifyNode(r->next, 2011000ULL + (uint64_t)i);
         }
-        JadeHeap_RemoveCustomRoots(&jadeHeap, &customRootSlots[0],
-                                   &customRootSlots[4]);
+        HelixHeap_RemoveCustomRoots(&helixHeap, &customRootSlots[0],
+                                    &customRootSlots[4]);
     }
 
     printf(
@@ -2753,7 +2765,7 @@ typedef struct CoRunOldDriverArgs {
 static void *coRunOldDriverThread(void *raw) {
     CoRunOldDriverArgs *args = (CoRunOldDriverArgs *)raw;
     for (int i = 0; i < args->targetCycles; i++) {
-        JadeCollector_CollectOld(&jadeHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
         atomic_fetch_add_explicit(args->oldCyclesDone, 1, memory_order_release);
     }
     atomic_store_explicit(args->stopFlag, true, memory_order_release);
@@ -2779,14 +2791,14 @@ static void *coRunMutatorThread(void *raw) {
                           iter * 40ULL + (uint64_t)k);
             if ((k & 7) == 0) {
                 size_t idx = (size_t)((iter + (uint64_t)k) % args->slotCount);
-                jadeStoreRef(&args->sharedSlots[idx], n);
+                helixStoreRef(&args->sharedSlots[idx], n);
             }
         }
         // Whenever Old Phase 1 Concurrent Mark is active, aggressively trigger
         // a co-running Young GC directly!
-        if (atomic_load_explicit(&jadeHeap.oldMarkingActive,
+        if (atomic_load_explicit(&helixHeap.oldMarkingActive,
                                  memory_order_acquire)) {
-            JadeCollector_CollectYoung(&jadeHeap, true);
+            HelixCollector_CollectYoung(&helixHeap, true);
         }
         scalanative_GC_yield();
         iter++;
@@ -2812,35 +2824,35 @@ static NOINLINE void setupCoRunWeakTargets(_Atomic(uintptr_t) *wrArrayRoot,
         TestNode *liveT = allocNode(21500000ULL + i);
         TestNode *deadT = allocNode(21600000ULL + i);
         TestNode *bridgeT = allocNode(21700000ULL + i);
-        jadeStoreRef(&liveSlots[i], liveT);
-        jadeStoreRef(&bridgeSlots[i], bridgeT);
+        helixStoreRef(&liveSlots[i], liveT);
+        helixStoreRef(&bridgeSlots[i], bridgeT);
         deadOldTmp[i] = deadT;
     }
-    jadeStoreRef(liveOldRoot, liveOldArr);
-    jadeStoreRef(bridgeOldRoot, bridgeArr);
+    helixStoreRef(liveOldRoot, liveOldArr);
+    helixStoreRef(bridgeOldRoot, bridgeArr);
 
-    // Promote liveT, deadT, and bridgeT into JADE_REGION_OLD.
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    // Promote liveT, deadT, and bridgeT into HELIX_REGION_OLD.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     for (int g = 0; g < 3; g++) {
-        JadeCollector_CollectYoung(&jadeHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
     }
 
     // Create Young WeakReferences pointing to live Old targets (even) and
     // soon-to-be-dead Old targets (odd), plus Young bridge nodes pointing to
     // bridgeOld targets (and then drop bridgeOldRoot so ONLY the Young bridge
     // keeps those Old targets alive!).
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     ArrayHeader *wrArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, count * 3, sizeof(uintptr_t));
     _Atomic(uintptr_t) *wrSlots = (_Atomic(uintptr_t) *)(wrArr + 1);
-    liveOldArr = (ArrayHeader *)jadeLoadRef(liveOldRoot);
+    liveOldArr = (ArrayHeader *)helixLoadRef(liveOldRoot);
     liveSlots = (_Atomic(uintptr_t) *)(liveOldArr + 1);
-    bridgeArr = (ArrayHeader *)jadeLoadRef(bridgeOldRoot);
+    bridgeArr = (ArrayHeader *)helixLoadRef(bridgeOldRoot);
     bridgeSlots = (_Atomic(uintptr_t) *)(bridgeArr + 1);
     for (size_t i = 0; i < count; i++) {
         TestWeakRef *wrLive = (TestWeakRef *)scalanative_GC_alloc_small(
             weakRefRtti, sizeof(TestWeakRef));
-        wrLive->referent = (Object *)jadeLoadRef(&liveSlots[i]);
+        wrLive->referent = (Object *)helixLoadRef(&liveSlots[i]);
 
         TestWeakRef *wrDead = (TestWeakRef *)scalanative_GC_alloc_small(
             weakRefRtti, sizeof(TestWeakRef));
@@ -2848,17 +2860,17 @@ static NOINLINE void setupCoRunWeakTargets(_Atomic(uintptr_t) *wrArrayRoot,
         deadOldTmp[i] = NULL;
 
         TestNode *youngBridge = allocNode(21800000ULL + i);
-        jadeStoreRef((_Atomic(uintptr_t) *)&youngBridge->next,
-                     (TestNode *)jadeLoadRef(&bridgeSlots[i]));
+        helixStoreRef((_Atomic(uintptr_t) *)&youngBridge->next,
+                      (TestNode *)helixLoadRef(&bridgeSlots[i]));
 
-        jadeStoreRef(&wrSlots[i * 3 + 0], wrLive);
-        jadeStoreRef(&wrSlots[i * 3 + 1], wrDead);
-        jadeStoreRef(&wrSlots[i * 3 + 2], youngBridge);
+        helixStoreRef(&wrSlots[i * 3 + 0], wrLive);
+        helixStoreRef(&wrSlots[i * 3 + 1], wrDead);
+        helixStoreRef(&wrSlots[i * 3 + 2], youngBridge);
     }
-    jadeStoreRef(wrArrayRoot, wrArr);
+    helixStoreRef(wrArrayRoot, wrArr);
     // Drop direct root to bridgeArr so bridgeT Old nodes are ONLY reachable via
     // Young->Old references inside youngBridge!
-    jadeStoreRef(bridgeOldRoot, NULL);
+    helixStoreRef(bridgeOldRoot, NULL);
 }
 
 static void test_corunning_young_during_old_phase1_mark(void) {
@@ -2885,23 +2897,23 @@ static void test_corunning_young_during_old_phase1_mark(void) {
     // takes long enough for multiple co-running Young GCs to overlap cleanly.
     ArrayHeader *graphArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, graphSize, sizeof(uintptr_t));
-    jadeStoreRef(&graphRoot, graphArr);
+    helixStoreRef(&graphRoot, graphArr);
     for (size_t i = 0; i < graphSize; i++) {
         TestNode *n = allocNode(21100000ULL + i);
-        graphArr = (ArrayHeader *)jadeLoadRef(&graphRoot);
+        graphArr = (ArrayHeader *)helixLoadRef(&graphRoot);
         _Atomic(uintptr_t) *gSlots = (_Atomic(uintptr_t) *)(graphArr + 1);
-        jadeStoreRef(&gSlots[i], n);
+        helixStoreRef(&gSlots[i], n);
         if (i > 0) {
-            TestNode *prev = (TestNode *)jadeLoadRef(&gSlots[i - 1]);
-            jadeStoreRef((_Atomic(uintptr_t) *)&n->next, prev);
+            TestNode *prev = (TestNode *)helixLoadRef(&gSlots[i - 1]);
+            helixStoreRef((_Atomic(uintptr_t) *)&n->next, prev);
         }
     }
     ArrayHeader *sharedArr = (ArrayHeader *)scalanative_GC_alloc_array(
         objArrayRtti, sharedSlotsCount, sizeof(uintptr_t));
-    jadeStoreRef(&sharedRoot, sharedArr);
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    helixStoreRef(&sharedRoot, sharedArr);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     for (int g = 0; g < 3; g++) {
-        JadeCollector_CollectYoung(&jadeHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
     }
 
     setupCoRunWeakTargets(&wrArrayRoot, &liveOldRoot, &bridgeOldRoot,
@@ -2909,14 +2921,14 @@ static void test_corunning_young_during_old_phase1_mark(void) {
     scrubStackFrame();
 
     uint64_t coRunBefore = atomic_load_explicit(
-        &jadeHeap.coRunYoungDuringOldMarkCount, memory_order_acquire);
+        &helixHeap.coRunYoungDuringOldMarkCount, memory_order_acquire);
 
     atomic_bool stopFlag = false;
     atomic_int oldCyclesDone = 0;
     CoRunOldDriverArgs driverArgs = {&stopFlag, &oldCyclesDone, 6};
 
-    ArrayHeader *curShared = (ArrayHeader *)jadeLoadRef(&sharedRoot);
-    scalanative_GC_jade_pin(curShared);
+    ArrayHeader *curShared = (ArrayHeader *)helixLoadRef(&sharedRoot);
+    scalanative_GC_helix_pin(curShared);
     _Atomic(uintptr_t) *sharedSlots = (_Atomic(uintptr_t) *)(curShared + 1);
     CoRunMutatorArgs mArgs[2] = {
         {&stopFlag, sharedSlots, sharedSlotsCount, 1},
@@ -2938,9 +2950,9 @@ static void test_corunning_young_during_old_phase1_mark(void) {
         for (int k = 0; k < 64; k++) {
             (void)allocNode(21900000ULL + mainIter * 64ULL + (uint64_t)k);
         }
-        if (atomic_load_explicit(&jadeHeap.oldMarkingActive,
+        if (atomic_load_explicit(&helixHeap.oldMarkingActive,
                                  memory_order_acquire)) {
-            JadeCollector_CollectYoung(&jadeHeap, true);
+            HelixCollector_CollectYoung(&helixHeap, true);
         }
         scalanative_GC_yield();
         mainIter++;
@@ -2954,47 +2966,47 @@ static void test_corunning_young_during_old_phase1_mark(void) {
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
 
     uint64_t coRunAfter = atomic_load_explicit(
-        &jadeHeap.coRunYoungDuringOldMarkCount, memory_order_acquire);
+        &helixHeap.coRunYoungDuringOldMarkCount, memory_order_acquire);
     assert(coRunAfter > coRunBefore);
 
     // Run one final Old GC to verify dead Old WeakRef referents are cleared and
     // all live Old + Young->Old bridge objects survive completely intact.
-    JadeCollector_CollectOld(&jadeHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
 
-    graphArr = (ArrayHeader *)jadeLoadRef(&graphRoot);
+    graphArr = (ArrayHeader *)helixLoadRef(&graphRoot);
     _Atomic(uintptr_t) *gSlots = (_Atomic(uintptr_t) *)(graphArr + 1);
     for (size_t i = 0; i < graphSize; i += 257) {
-        TestNode *n = (TestNode *)jadeLoadRef(&gSlots[i]);
+        TestNode *n = (TestNode *)helixLoadRef(&gSlots[i]);
         verifyNode(n, 21100000ULL + i);
     }
 
-    ArrayHeader *wrArr = (ArrayHeader *)jadeLoadRef(&wrArrayRoot);
+    ArrayHeader *wrArr = (ArrayHeader *)helixLoadRef(&wrArrayRoot);
     _Atomic(uintptr_t) *wrSlots = (_Atomic(uintptr_t) *)(wrArr + 1);
-    ArrayHeader *liveArr = (ArrayHeader *)jadeLoadRef(&liveOldRoot);
+    ArrayHeader *liveArr = (ArrayHeader *)helixLoadRef(&liveOldRoot);
     _Atomic(uintptr_t) *liveSlots = (_Atomic(uintptr_t) *)(liveArr + 1);
     for (size_t i = 0; i < checkCount; i++) {
-        TestWeakRef *wrLive = (TestWeakRef *)jadeLoadRef(&wrSlots[i * 3 + 0]);
-        TestWeakRef *wrDead = (TestWeakRef *)jadeLoadRef(&wrSlots[i * 3 + 1]);
-        TestNode *bridge = (TestNode *)jadeLoadRef(&wrSlots[i * 3 + 2]);
-        TestNode *liveExpected = (TestNode *)jadeLoadRef(&liveSlots[i]);
+        TestWeakRef *wrLive = (TestWeakRef *)helixLoadRef(&wrSlots[i * 3 + 0]);
+        TestWeakRef *wrDead = (TestWeakRef *)helixLoadRef(&wrSlots[i * 3 + 1]);
+        TestNode *bridge = (TestNode *)helixLoadRef(&wrSlots[i * 3 + 2]);
+        TestNode *liveExpected = (TestNode *)helixLoadRef(&liveSlots[i]);
         verifyNode(liveExpected, 21500000ULL + i);
         TestNode *gotLive =
-            (TestNode *)scalanative_GC_jade_weak_ref_get(&wrLive->referent);
+            (TestNode *)scalanative_GC_helix_weak_ref_get(&wrLive->referent);
         assert(gotLive == liveExpected);
         TestNode *gotDead =
-            (TestNode *)scalanative_GC_jade_weak_ref_get(&wrDead->referent);
+            (TestNode *)scalanative_GC_helix_weak_ref_get(&wrDead->referent);
         assert(gotDead == NULL);
         verifyNode(bridge, 21800000ULL + i);
         TestNode *bridgeTarget =
-            (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&bridge->next);
+            (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&bridge->next);
         verifyNode(bridgeTarget, 21700000ULL + i);
     }
 
-    jadeStoreRef(&graphRoot, NULL);
-    jadeStoreRef(&sharedRoot, NULL);
-    jadeStoreRef(&wrArrayRoot, NULL);
-    jadeStoreRef(&liveOldRoot, NULL);
-    jadeStoreRef(&bridgeOldRoot, NULL);
+    helixStoreRef(&graphRoot, NULL);
+    helixStoreRef(&sharedRoot, NULL);
+    helixStoreRef(&wrArrayRoot, NULL);
+    helixStoreRef(&liveOldRoot, NULL);
+    helixStoreRef(&bridgeOldRoot, NULL);
     scalanative_GC_remove_roots(&graphRoot, &graphRoot + 1);
     scalanative_GC_remove_roots(&sharedRoot, &sharedRoot + 1);
     scalanative_GC_remove_roots(&wrArrayRoot, &wrArrayRoot + 1);
@@ -3020,21 +3032,21 @@ static void test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
     // header-like payload bytes (simulating a speculative CharArray memcpy
     // that loses forwarding CAS), then UndoCopy + RetirePlab so r->top rolls
     // back to base.
-    atomic_store_explicit(&jadeHeap.activeSurvivorCopyRegionId, UINT32_MAX,
+    atomic_store_explicit(&helixHeap.activeSurvivorCopyRegionId, UINT32_MAX,
                           memory_order_release);
-    JadeAllocBuffer plab;
+    HelixAllocBuffer plab;
     memset(&plab, 0, sizeof(plab));
     plab.regionId = UINT32_MAX;
 
     const size_t copyBytes = 16384;
-    void *copy = JadeHeap_AllocCopy(
-        &jadeHeap, &plab, JADE_REGION_YOUNG_SURVIVOR, 1, copyBytes, false);
+    void *copy = HelixHeap_AllocCopy(
+        &helixHeap, &plab, HELIX_REGION_YOUNG_SURVIVOR, 1, copyBytes, false);
     assert(copy != NULL);
     uint32_t rId = plab.regionId;
     assert(rId != UINT32_MAX);
-    JadeRegion *r = &jadeHeap.regions[rId];
+    HelixRegion *r = &helixHeap.regions[rId];
     uintptr_t base =
-        JadeRegion_Base(jadeHeap.heapBase, jadeHeap.regionShift, rId);
+        HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, rId);
     assert((uintptr_t)copy == base);
     uintptr_t copyEnd = base + copyBytes;
 
@@ -3045,45 +3057,46 @@ static void test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
         words[i] = 0x7157715600000000ULL;
     }
 
-    JadeHeap_UndoCopy(&jadeHeap, &plab, copy, copyBytes);
-    JadeHeap_RetirePlab(&jadeHeap, &plab);
+    HelixHeap_UndoCopy(&helixHeap, &plab, copy, copyBytes);
+    HelixHeap_RetirePlab(&helixHeap, &plab);
     assert(atomic_load_explicit(&r->top, memory_order_acquire) == base);
     assert(atomic_load_explicit(&r->dirtyLimit, memory_order_acquire) >=
            copyEnd);
 
     // Free and immediately recycle the exact same region (freeListHead is LIFO)
-    // as a JADE_REGION_YOUNG region via mutator TLAB allocation.
-    JadeHeap_FreeRegion(&jadeHeap, rId);
+    // as a HELIX_REGION_YOUNG region via mutator TLAB allocation.
+    HelixHeap_FreeRegion(&helixHeap, rId);
     assert(atomic_load_explicit(&r->dirtyLimit, memory_order_acquire) >=
            copyEnd);
 
     MutatorThread *self = currentMutatorThread;
     assert(self != NULL);
-    JadeMutatorThread_RetireBuffers(self);
+    HelixMutatorThread_RetireBuffers(self);
 
     TestNode *leaf =
         (TestNode *)scalanative_GC_alloc_small(nodeRtti, sizeof(TestNode));
     assert(leaf != NULL);
     assert(self->tlab.regionId == rId);
     assert(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
-           JADE_BM_ANCHORS_ONLY);
+           HELIX_BM_ANCHORS_ONLY);
 
     // Verify IsValidObjectStart succeeds on the active Young object WITHOUT
-    // prematurely flipping bitmapState to JADE_BM_FULL.
-    assert(JadeHeap_IsValidObjectStart(&jadeHeap, (const Object *)leaf));
-    assert(!JadeHeap_IsValidObjectStart(
-        &jadeHeap, (const Object *)((uintptr_t)leaf + sizeof(ObjectHeader))));
+    // prematurely flipping bitmapState to HELIX_BM_FULL.
+    assert(HelixHeap_IsValidObjectStart(&helixHeap, (const Object *)leaf));
+    assert(!HelixHeap_IsValidObjectStart(
+        &helixHeap, (const Object *)((uintptr_t)leaf + sizeof(ObjectHeader))));
     assert(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
-           JADE_BM_ANCHORS_ONLY);
+           HELIX_BM_ANCHORS_ONLY);
 
     // Retire the TLAB and materialize the full bitmap: the tail after `leaf`
     // must have been zeroed by zeroClaimedRange (no stale 0x71577156 words).
-    JadeMutatorThread_RetireBuffers(self);
-    JadeHeap_EnsureRegionBitmapMaterialized(&jadeHeap, rId);
+    HelixMutatorThread_RetireBuffers(self);
+    HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, rId);
     assert(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
-           JADE_BM_FULL);
-    assert(JadeBitmap_Test(&jadeHeap.allocBitmap,
-                           JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)leaf)));
+           HELIX_BM_FULL);
+    assert(
+        HelixBitmap_Test(&helixHeap.allocBitmap,
+                         HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)leaf)));
 
     printf(
         "  PASS (dirtyLimit preserved across PLAB rollback, zeroed on "
@@ -3094,8 +3107,8 @@ static void test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
 // Test 23: Double Card Table O(1) Pointer Swap & Single-Pass Unmaterialized
 //          Pinned Young Scan (per-slot keepCardDirty preservation)
 // =============================================================================
-static void assertCardSnapshotAllZero(const JadeHeap *heap) {
-    size_t committedCards = JadeHeap_CommittedCards(heap);
+static void assertCardSnapshotAllZero(const HelixHeap *heap) {
+    size_t committedCards = HelixHeap_CommittedCards(heap);
     for (size_t c = 0; c < committedCards; c++) {
         assert(heap->cardSnapshot[c] == 0);
     }
@@ -3103,32 +3116,32 @@ static void assertCardSnapshotAllZero(const JadeHeap *heap) {
 
 static NOINLINE uint32_t setupUnmaterializedPinnedYoungChain(
     _Atomic(uintptr_t) *rootSlot, uintptr_t *outChildOrigXor) {
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     // Populate >16 cards (>8KB) inside a fresh Young TLAB region so bitmapState
-    // is JADE_BM_ANCHORS_ONLY and Init-Young bulk-dirties a dense run (>=16
+    // is HELIX_BM_ANCHORS_ONLY and Init-Young bulk-dirties a dense run (>=16
     // cards). Holding `pinnedParent` on the stack in the caller cycle-pins its
     // region (transitioning YOUNG -> YOUNG_SURVIVOR) WITHOUT permanently
-    // tenuring it to JADE_REGION_OLD, exercising the single-pass
+    // tenuring it to HELIX_REGION_OLD, exercising the single-pass
     // zero-materialize scan path!
     for (int i = 0; i < 400; i++) {
         (void)allocNode(230000ULL + (uint64_t)i);
     }
     TestNode *pinnedParent = allocNode(230901ULL);
     uint32_t parentRegion =
-        JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)pinnedParent);
-    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].bitmapState,
-                                memory_order_acquire) == JADE_BM_ANCHORS_ONLY);
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinnedParent);
+    assert(atomic_load_explicit(&helixHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
 
     // Place child in a separate unpinned Young region so Young GC #1 evacuates
     // child into a Survivor region (still Young generation!).
-    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *child = allocNode(230902ULL);
-    uint32_t childRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)child);
+    uint32_t childRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
     assert(childRegion != parentRegion);
     *outChildOrigXor = (uintptr_t)child ^ 0xA5A5A5A5A5A5A5A5ULL;
 
-    jadeStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, child);
-    jadeStoreRef(rootSlot, pinnedParent);
+    helixStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, child);
+    helixStoreRef(rootSlot, pinnedParent);
     return parentRegion;
 }
 
@@ -3137,36 +3150,36 @@ static NOINLINE uintptr_t runCyclePinnedYoungGc1AndVerify(
     uint8_t *cardTableBefore1, uint8_t *cardSnapBefore1) {
     // Keep a volatile stack reference to `parent` so Init-Young conservatively
     // cycle-pins `parentRegion` (YOUNG -> YOUNG_SURVIVOR, age=1, NOT OLD).
-    TestNode *volatile stackPinParent = (TestNode *)jadeLoadRef(rootSlot);
+    TestNode *volatile stackPinParent = (TestNode *)helixLoadRef(rootSlot);
     assert(stackPinParent != NULL);
 
-    assert(JadeCollector_CollectYoung(&jadeHeap, true));
-    assert(jadeHeap.cardTable == cardSnapBefore1);
-    assert(jadeHeap.cardSnapshot == cardTableBefore1);
-    assert(scalanative_GC_jade_card_table == jadeHeap.cardTable);
-    assert(scalanative_GC_jade_card_table_bias ==
-           (uint8_t *)((uintptr_t)jadeHeap.cardTable -
-                       (jadeHeap.heapBase >> JADE_CARD_SHIFT)));
-    assertCardSnapshotAllZero(&jadeHeap);
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(helixHeap.cardTable == cardSnapBefore1);
+    assert(helixHeap.cardSnapshot == cardTableBefore1);
+    assert(scalanative_GC_helix_card_table == helixHeap.cardTable);
+    assert(scalanative_GC_helix_card_table_bias ==
+           (uint8_t *)((uintptr_t)helixHeap.cardTable -
+                       (helixHeap.heapBase >> HELIX_CARD_SHIFT)));
+    assertCardSnapshotAllZero(&helixHeap);
 
     // Parent region must have stayed YOUNG_SURVIVOR and unmaterialized
-    // (`JADE_BM_ANCHORS_ONLY` -> zero-atomic-write single-pass scan!).
-    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].state,
+    // (`HELIX_BM_ANCHORS_ONLY` -> zero-atomic-write single-pass scan!).
+    assert(atomic_load_explicit(&helixHeap.regions[parentRegion].state,
                                 memory_order_acquire) ==
-           JADE_REGION_YOUNG_SURVIVOR);
-    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].bitmapState,
-                                memory_order_acquire) == JADE_BM_ANCHORS_ONLY);
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == HELIX_BM_ANCHORS_ONLY);
 
     TestNode *parent = stackPinParent;
     verifyNode(parent, 230901ULL);
     TestNode *child =
-        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parent->next);
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&parent->next);
     verifyNode(child, 230902ULL);
     assert((uintptr_t)child != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
-    uint32_t childR = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)child);
-    assert(atomic_load_explicit(&jadeHeap.regions[childR].state,
+    uint32_t childR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
+    assert(atomic_load_explicit(&helixHeap.regions[childR].state,
                                 memory_order_acquire) ==
-           JADE_REGION_YOUNG_SURVIVOR);
+           HELIX_REGION_YOUNG_SURVIVOR);
     return (uintptr_t)child ^ 0xA5A5A5A5A5A5A5A5ULL;
 }
 
@@ -3174,29 +3187,29 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     _Atomic(uintptr_t) *rootSlot, uint32_t parentRegion, uintptr_t prevChildXor,
     uint8_t *cardTableBefore1, uint8_t *cardSnapBefore1) {
     // Permanently pin `parent` so Young GC #2 tenures `parentRegion` in-place
-    // to JADE_REGION_OLD, materializes its bitmap once for O(512B) sparse Old
+    // to HELIX_REGION_OLD, materializes its bitmap once for O(512B) sparse Old
     // scans, swaps card tables back cleanly, AND evacuates `child` via the
     // keepCardDirty mark preserved by Young GC #1!
-    TestNode *parent = (TestNode *)jadeLoadRef(rootSlot);
-    scalanative_GC_jade_pin(parent);
+    TestNode *parent = (TestNode *)helixLoadRef(rootSlot);
+    scalanative_GC_helix_pin(parent);
     parent = NULL;
 
     scrubStackFrame();
-    assert(JadeCollector_CollectYoung(&jadeHeap, true));
-    assert(jadeHeap.cardTable == cardTableBefore1);
-    assert(jadeHeap.cardSnapshot == cardSnapBefore1);
-    assert(scalanative_GC_jade_card_table == jadeHeap.cardTable);
-    assertCardSnapshotAllZero(&jadeHeap);
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(helixHeap.cardTable == cardTableBefore1);
+    assert(helixHeap.cardSnapshot == cardSnapBefore1);
+    assert(scalanative_GC_helix_card_table == helixHeap.cardTable);
+    assertCardSnapshotAllZero(&helixHeap);
 
-    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].state,
-                                memory_order_acquire) == JADE_REGION_OLD);
-    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].bitmapState,
-                                memory_order_acquire) == JADE_BM_FULL);
+    assert(atomic_load_explicit(&helixHeap.regions[parentRegion].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == HELIX_BM_FULL);
 
-    TestNode *parentAfter = (TestNode *)jadeLoadRef(rootSlot);
+    TestNode *parentAfter = (TestNode *)helixLoadRef(rootSlot);
     verifyNode(parentAfter, 230901ULL);
     TestNode *childAfter =
-        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parentAfter->next);
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&parentAfter->next);
     verifyNode(childAfter, 230902ULL);
     assert((uintptr_t)childAfter != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
 }
@@ -3208,19 +3221,19 @@ static void test_double_card_table_swap_and_pinned_young_single_pass(void) {
     static _Atomic(uintptr_t) rootSlot = 0;
     scalanative_GC_add_roots(&rootSlot, &rootSlot + 1);
 
-    JadeHeap_EnsureYoungMetadata(&jadeHeap);
-    assertCardSnapshotAllZero(&jadeHeap);
+    HelixHeap_EnsureYoungMetadata(&helixHeap);
+    assertCardSnapshotAllZero(&helixHeap);
 
     // Put survival EWMA into the low-survival regime (<10%) so Young GC #1
     // deterministically exercises the zero-materialize single-pass path.
-    atomic_store_explicit(&jadeHeap.youngSurvivalPermille, 10ULL,
+    atomic_store_explicit(&helixHeap.youngSurvivalPermille, 10ULL,
                           memory_order_relaxed);
 
     uintptr_t childXor1 = 0;
     uint32_t parentRegion =
         setupUnmaterializedPinnedYoungChain(&rootSlot, &childXor1);
-    uint8_t *cardTableBefore1 = jadeHeap.cardTable;
-    uint8_t *cardSnapBefore1 = jadeHeap.cardSnapshot;
+    uint8_t *cardTableBefore1 = helixHeap.cardTable;
+    uint8_t *cardSnapBefore1 = helixHeap.cardSnapshot;
 
     // Young GC #1: cycle-pinned Young -> YOUNG_SURVIVOR stays unmaterialized
     // (single-pass scan), swaps cardTable <-> cardSnapshot in O(1), and
@@ -3229,8 +3242,8 @@ static void test_double_card_table_swap_and_pinned_young_single_pass(void) {
     uintptr_t childXor2 = runCyclePinnedYoungGc1AndVerify(
         &rootSlot, parentRegion, childXor1, cardTableBefore1, cardSnapBefore1);
 
-    // Young GC #2: permanently-pinned region tenures to JADE_REGION_OLD,
-    // materializes once to JADE_BM_FULL, swaps card tables back cleanly, and
+    // Young GC #2: permanently-pinned region tenures to HELIX_REGION_OLD,
+    // materializes once to HELIX_BM_FULL, swaps card tables back cleanly, and
     // evacuates `child` out of Survivor.
     verifyTenuredOldMaterializesAndSurvives(&rootSlot, parentRegion, childXor2,
                                             cardTableBefore1, cardSnapBefore1);
@@ -3239,17 +3252,17 @@ static void test_double_card_table_swap_and_pinned_young_single_pass(void) {
     // Finish-Group-g leaves cardSnapshot 100% zeroed and preserves the
     // parent->child link.
     scrubStackFrame();
-    JadeCollector_CollectOld(&jadeHeap, true);
-    assert(scalanative_GC_jade_card_table == jadeHeap.cardTable);
-    assert(scalanative_GC_jade_card_table_bias ==
-           (uint8_t *)((uintptr_t)jadeHeap.cardTable -
-                       (jadeHeap.heapBase >> JADE_CARD_SHIFT)));
-    assertCardSnapshotAllZero(&jadeHeap);
+    HelixCollector_CollectOld(&helixHeap, true);
+    assert(scalanative_GC_helix_card_table == helixHeap.cardTable);
+    assert(scalanative_GC_helix_card_table_bias ==
+           (uint8_t *)((uintptr_t)helixHeap.cardTable -
+                       (helixHeap.heapBase >> HELIX_CARD_SHIFT)));
+    assertCardSnapshotAllZero(&helixHeap);
 
-    TestNode *parentFinal = (TestNode *)jadeLoadRef(&rootSlot);
+    TestNode *parentFinal = (TestNode *)helixLoadRef(&rootSlot);
     verifyNode(parentFinal, 230901ULL);
     TestNode *childFinal =
-        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parentFinal->next);
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&parentFinal->next);
     verifyNode(childFinal, 230902ULL);
     atomic_store(&rootSlot, 0);
 
@@ -3263,7 +3276,7 @@ int main(void) {
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
     setenv("GC_INITIAL_HEAP_SIZE", "8M", 1);
     setenv("GC_MAXIMUM_HEAP_SIZE", "32M", 1);
-    setenv("GC_JADE_REGION_SIZE", "256K", 1);
+    setenv("GC_HELIX_REGION_SIZE", "256K", 1);
     setenv("GC_NPROCS", "4", 1);
 
     initTestRttis();
@@ -3310,6 +3323,6 @@ int main(void) {
     printf("[Test 21] Phase 1 Co-running skipped (MT disabled)\n");
 #endif
 
-    printf("=== ALL JADE GC C TESTS PASSED ===\n");
+    printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
 }

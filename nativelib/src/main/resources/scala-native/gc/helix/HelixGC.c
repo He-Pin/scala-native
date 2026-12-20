@@ -1,11 +1,11 @@
-#if defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_HELIX)
 
-#include "JadeBarrier.h"
-#include "JadeCollector.h"
-#include "JadeHeap.h"
-#include "JadeMutator.h"
-#include "JadeObject.h"
-#include "JadeSynchronizer.h"
+#include "HelixBarrier.h"
+#include "HelixCollector.h"
+#include "HelixHeap.h"
+#include "HelixMutator.h"
+#include "HelixObject.h"
+#include "HelixSynchronizer.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include "shared/MemoryInfo.h"
@@ -18,13 +18,13 @@
 #include <assert.h>
 #include <stdlib.h>
 
-static size_t jadeSettingsMinHeapSize(void) {
+static size_t helixSettingsMinHeapSize(void) {
     return Parse_Env_Or_Default(
         "GC_INITIAL_HEAP_SIZE",
-        GC_CONFIG_INITIAL_HEAP_SIZE_OR(JADE_DEFAULT_MIN_HEAP_SIZE));
+        GC_CONFIG_INITIAL_HEAP_SIZE_OR(HELIX_DEFAULT_MIN_HEAP_SIZE));
 }
 
-static size_t jadeSettingsMaxHeapSize(void) {
+static size_t helixSettingsMaxHeapSize(void) {
     return Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE",
                                 GC_CONFIG_MAX_HEAP_SIZE_OR(getMemorySize()));
 }
@@ -32,10 +32,10 @@ static size_t jadeSettingsMaxHeapSize(void) {
 NOINLINE void scalanative_GC_init(void) {
     GC_Log_Init();
     SharedSettings_Init();
-    JadeHeap_Init(&jadeHeap, jadeSettingsMinHeapSize(),
-                  jadeSettingsMaxHeapSize());
-    JadeSynchronizer_Init();
-    JadeMutatorThreads_Init();
+    HelixHeap_Init(&helixHeap, helixSettingsMinHeapSize(),
+                   helixSettingsMaxHeapSize());
+    HelixSynchronizer_Init();
+    HelixMutatorThreads_Init();
 
     ThreadInfo threadStack;
     if (!scalanative_detectExternalThreadStack(&threadStack)) {
@@ -44,7 +44,7 @@ NOINLINE void scalanative_GC_init(void) {
         threadStack.stackBottom =
             (void *)((sp + pageSize - 1) & ~(pageSize - 1));
     }
-    if (!JadeMutatorThread_Init((word_t **)threadStack.stackBottom)) {
+    if (!HelixMutatorThread_Init((word_t **)threadStack.stackBottom)) {
         abort();
     }
     // Note: Like CommixGC, do NOT join background GC daemon threads in atexit.
@@ -54,38 +54,38 @@ NOINLINE void scalanative_GC_init(void) {
 }
 
 #ifdef SN_THREAD_LOCALS_OUT_OF_LINE
-#define JADE_ALLOC_MAYBE_NOINLINE NOINLINE
+#define HELIX_ALLOC_MAYBE_NOINLINE NOINLINE
 #else
-#define JADE_ALLOC_MAYBE_NOINLINE
+#define HELIX_ALLOC_MAYBE_NOINLINE
 #endif
 
-static JADE_BARRIER_SLOW_PATH NOINLINE void jadePublishSpecialSlow(Object *obj,
-                                                                   Rtti *info) {
-    if (JadeObject_IsIntrinsicPinned(info)) {
-        uint32_t rIdx = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)obj);
-        if (JadeBitmap_SetAtomic(
-                &jadeHeap.pinBitmap,
-                JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)obj))) {
-            JadeRegion_AddPermanentPin(&jadeHeap.regions[rIdx]);
+static HELIX_BARRIER_SLOW_PATH NOINLINE void
+helixPublishSpecialSlow(Object *obj, Rtti *info) {
+    if (HelixObject_IsIntrinsicPinned(info)) {
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)obj);
+        if (HelixBitmap_SetAtomic(
+                &helixHeap.pinBitmap,
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)obj))) {
+            HelixRegion_AddPermanentPin(&helixHeap.regions[rIdx]);
         }
     }
-    JadeHeap_RegisterSpecialObject(&jadeHeap, obj);
+    HelixHeap_RegisterSpecialObject(&helixHeap, obj);
 }
 
-static INLINE void jadeFastPublish(Object *obj, Rtti *info) {
+static INLINE void helixFastPublish(Object *obj, Rtti *info) {
     Object_SetRtti(obj, info);
-    if (UNLIKELY(JadeObject_IsIntrinsicPinned(info))) {
-        jadePublishSpecialSlow(obj, info);
+    if (UNLIKELY(HelixObject_IsIntrinsicPinned(info))) {
+        helixPublishSpecialSlow(obj, info);
     }
 }
 
 GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
-    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     MutatorThread *self = currentMutatorThread;
     if (LIKELY(self != NULL)) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
-        if (LIKELY(size >= JADE_ALLOC_ALIGNMENT && size <= limit - cur)) {
+        if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
             __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
             __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
@@ -93,40 +93,40 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
             return (void *)obj;
         }
     }
-    return JadeHeap_AllocSmallSlow(info, size);
+    return HelixHeap_AllocSmallSlow(info, size);
 }
 
-JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
-    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
+HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     MutatorThread *self = currentMutatorThread;
     if (LIKELY(self != NULL)) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
-        if (LIKELY(size >= JADE_ALLOC_ALIGNMENT && size <= limit - cur)) {
+        if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
             __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
             __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
-            jadeFastPublish(obj, info);
+            helixFastPublish(obj, info);
             return (void *)obj;
         }
     }
-    return JadeHeap_AllocSlow(info, size);
+    return HelixHeap_AllocSlow(info, size);
 }
 
-JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
-                                                           size_t size) {
-    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
-    return JadeHeap_AllocLarge(&jadeHeap, info, size);
+HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
+                                                            size_t size) {
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    return HelixHeap_AllocLarge(&helixHeap, info, size);
 }
 
-JADE_ALLOC_MAYBE_NOINLINE void *
+HELIX_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
-    // Only arrays within JADE_TLAB_MAX_REFILL (64KB) can fit in a TLAB.
+    // Only arrays within HELIX_TLAB_MAX_REFILL (64KB) can fit in a TLAB.
     // Guarding length <= 8192 && stride <= 8 avoids 128-bit mul/add overflow
     // checks on the fast path while guaranteeing size <= 65560.
     if (LIKELY(length <= 8192 && stride <= 8)) {
-        size_t size = Jade_AlignUp(sizeof(ArrayHeader) + length * stride,
-                                   JADE_ALLOC_ALIGNMENT);
+        size_t size = Helix_AlignUp(sizeof(ArrayHeader) + length * stride,
+                                    HELIX_ALLOC_ALIGNMENT);
         MutatorThread *self = currentMutatorThread;
         if (LIKELY(self != NULL)) {
             uintptr_t cur = self->tlab.cursor;
@@ -143,26 +143,26 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
                 // Array[Byte] (stride == 1). Checking stride == 1 first lets
                 // LTO constant-fold away the flags check for non-Byte arrays.
                 if (UNLIKELY(stride == 1 &&
-                             JadeObject_IsIntrinsicPinned(info))) {
-                    jadePublishSpecialSlow((Object *)arr, info);
+                             HelixObject_IsIntrinsicPinned(info))) {
+                    helixPublishSpecialSlow((Object *)arr, info);
                 }
                 return (void *)arr;
             }
         }
     }
-    return JadeHeap_AllocArraySlow(info, length, stride);
+    return HelixHeap_AllocArraySlow(info, length, stride);
 }
 
 GC_ALLOC_INLINE void *
-scalanative_GC_jade_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
-                                 size_t copyLen, size_t newLen) {
+scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
+                                  size_t copyLen, size_t newLen) {
     // Fused fast path for Arrays.copyOf / copyOfRange on ObjectArray:
     // newLen <= 1024 guarantees size <= 8216B (<< 64KB TLAB, strictly Young,
     // never humongous, never BlobArray, zeroed >= TAMS).
     if (LIKELY(newLen <= 1024)) {
         size_t size =
-            Jade_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(uintptr_t),
-                         JADE_ALLOC_ALIGNMENT);
+            Helix_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(uintptr_t),
+                          HELIX_ALLOC_ALIGNMENT);
         MutatorThread *self = currentMutatorThread;
         if (LIKELY(self != NULL)) {
             uintptr_t cur = self->tlab.cursor;
@@ -176,7 +176,7 @@ scalanative_GC_jade_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
                 arr->stride = (int32_t)sizeof(uintptr_t);
                 Object_SetRtti((Object *)arr, arrcls);
                 if (LIKELY(copyLen > 0)) {
-                    const JadeBarrierState *st = &scalanative_GC_jade_state;
+                    const HelixBarrierState *st = &scalanative_GC_helix_state;
                     uint8_t evacActive = atomic_load_explicit(
                         (_Atomic(uint8_t) *)&st->evacActive,
                         memory_order_relaxed);
@@ -194,7 +194,7 @@ scalanative_GC_jade_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
                             i++;
                         } while (i < copyLen);
                     } else {
-                        JadeBarrier_CopyRefsFreshSlow(
+                        HelixBarrier_CopyRefsFreshSlow(
                             dstSlots, (void *)srcSlots, copyLen, evacActive);
                     }
                 }
@@ -202,53 +202,54 @@ scalanative_GC_jade_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
             }
         }
     }
-    return JadeHeap_CopyOfRefsSlow(arrcls, srcObj, srcPos, copyLen, newLen);
+    return HelixHeap_CopyOfRefsSlow(arrcls, srcObj, srcPos, copyLen, newLen);
 }
 
 void scalanative_GC_collect(void) {
     SpillCalleeSavedRegisters();
-    JadeCollector_CollectExplicit(&jadeHeap);
+    HelixCollector_CollectExplicit(&helixHeap);
 }
 
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {
-    atomic_store_explicit(&jadeHeap.weakRefCallback, callback,
+    atomic_store_explicit(&helixHeap.weakRefCallback, callback,
                           memory_order_release);
 }
 
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {
-    return JadeHeap_RegisterWeakSlots(&jadeHeap, slots, count);
+    return HelixHeap_RegisterWeakSlots(&helixHeap, slots, count);
 }
 
 void scalanative_GC_weak_slots_unregister(void **slots) {
-    JadeHeap_UnregisterWeakSlots(&jadeHeap, slots);
+    HelixHeap_UnregisterWeakSlots(&helixHeap, slots);
 }
 
-size_t scalanative_GC_get_init_heapsize(void) { return jadeHeap.minHeapSize; }
+size_t scalanative_GC_get_init_heapsize(void) { return helixHeap.minHeapSize; }
 
-size_t scalanative_GC_get_max_heapsize(void) { return jadeHeap.maxHeapSize; }
+size_t scalanative_GC_get_max_heapsize(void) { return helixHeap.maxHeapSize; }
 
 size_t scalanative_GC_get_used_heapsize(void) {
     uint64_t usedRegions =
-        atomic_load_explicit(&jadeHeap.youngRegionCount, memory_order_relaxed) +
-        atomic_load_explicit(&jadeHeap.oldRegionCount, memory_order_relaxed) +
-        atomic_load_explicit(&jadeHeap.humongousRegionCount,
+        atomic_load_explicit(&helixHeap.youngRegionCount,
+                             memory_order_relaxed) +
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&helixHeap.humongousRegionCount,
                              memory_order_relaxed);
-    return (size_t)(usedRegions * jadeHeap.regionSize);
+    return (size_t)(usedRegions * helixHeap.regionSize);
 }
 
 size_t scalanative_GC_get_total_heapsize(void) {
-    return atomic_load_explicit(&jadeHeap.heapCommittedBytes,
+    return atomic_load_explicit(&helixHeap.heapCommittedBytes,
                                 memory_order_acquire);
 }
 
 size_t scalanative_GC_get_free_heapsize(void) {
     uint64_t freeRegions =
-        atomic_load_explicit(&jadeHeap.freeRegionCount, memory_order_relaxed);
-    return (size_t)(freeRegions * jadeHeap.regionSize);
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_relaxed);
+    return (size_t)(freeRegions * helixHeap.regionSize);
 }
 
-size_t scalanative_GC_get_heap_limit(void) { return jadeHeap.heapMaxBytes; }
+size_t scalanative_GC_get_heap_limit(void) { return helixHeap.heapMaxBytes; }
 
 size_t scalanative_GC_stats_collection_total(void) {
     return jmx_stats_get_collection_total();
@@ -266,7 +267,7 @@ NOINLINE uint64_t scalanative_GC_get_current_thread_allocated_bytes(void) {
     MutatorThread *self = currentMutatorThread;
     if (!GC_METRICS_ENABLED || self == NULL)
         return 0;
-    return JadeMutatorThread_AllocatedBytesExact(self);
+    return HelixMutatorThread_AllocatedBytesExact(self);
 }
 
 int64_t scalanative_GC_get_thread_allocated_bytes(void *handle) {
@@ -274,92 +275,92 @@ int64_t scalanative_GC_get_thread_allocated_bytes(void *handle) {
     if (handle == NULL)
         return result;
     MutatorThread *self = currentMutatorThread;
-    JadeMutatorThreads_LockRead();
-    JadeMutatorThreads_ForEach(node) {
+    HelixMutatorThreads_LockRead();
+    HelixMutatorThreads_ForEach(node) {
         if (node == (MutatorThread *)handle) {
             result =
                 (int64_t)(node == self
-                              ? JadeMutatorThread_AllocatedBytesExact(node)
-                              : JadeMutatorThread_AllocatedBytesRacy(node));
+                              ? HelixMutatorThread_AllocatedBytesExact(node)
+                              : HelixMutatorThread_AllocatedBytesRacy(node));
             break;
         }
     }
-    JadeMutatorThreads_UnlockRead();
+    HelixMutatorThreads_UnlockRead();
     return result;
 }
 
 uint64_t scalanative_GC_get_total_allocated_bytes(void) {
     if (!GC_METRICS_ENABLED)
         return 0;
-    JadeMutatorThreads_LockRead();
-    uint64_t total = JadeMutatorThreads_TotalAllocatedBytes();
-    JadeMutatorThreads_UnlockRead();
+    HelixMutatorThreads_LockRead();
+    uint64_t total = HelixMutatorThreads_TotalAllocatedBytes();
+    HelixMutatorThreads_UnlockRead();
     return total;
 }
 
 void scalanative_GC_add_roots(void *addr_low, void *addr_high) {
-    if (!JadeHeap_AddCustomRoots(&jadeHeap, addr_low, addr_high))
+    if (!HelixHeap_AddCustomRoots(&helixHeap, addr_low, addr_high))
         abort();
 }
 
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high) {
-    JadeHeap_RemoveCustomRoots(&jadeHeap, addr_low, addr_high);
+    HelixHeap_RemoveCustomRoots(&helixHeap, addr_low, addr_high);
 }
 
 // =============================================================================
 // Thread Creation Proxies
 // =============================================================================
-typedef struct JadeWrappedThreadArgs {
+typedef struct HelixWrappedThreadArgs {
     ThreadStartRoutine fn;
     RoutineArgs args;
-} JadeWrappedThreadArgs;
+} HelixWrappedThreadArgs;
 
 extern void scalanative_StackOverflowGuards_close(void);
 
 #ifdef _WIN32
-static INIT_ONCE jadeProxyThreadKeyOnce = INIT_ONCE_STATIC_INIT;
-static DWORD jadeProxyThreadKey = FLS_OUT_OF_INDEXES;
-typedef BOOLEAN(NTAPI *JadeShutdownInProgressFn)(void);
-static JadeShutdownInProgressFn jadeShutdownInProgress;
+static INIT_ONCE helixProxyThreadKeyOnce = INIT_ONCE_STATIC_INIT;
+static DWORD helixProxyThreadKey = FLS_OUT_OF_INDEXES;
+typedef BOOLEAN(NTAPI *HelixShutdownInProgressFn)(void);
+static HelixShutdownInProgressFn helixShutdownInProgress;
 
-static void CALLBACK jadeProxyThreadCleanup(void *mutator) {
+static void CALLBACK helixProxyThreadCleanup(void *mutator) {
     if (mutator == NULL ||
-        (jadeShutdownInProgress != NULL && jadeShutdownInProgress()))
+        (helixShutdownInProgress != NULL && helixShutdownInProgress()))
         return;
     currentMutatorThread = (MutatorThread *)mutator;
-    JadeMutatorThread_Delete(currentMutatorThread);
+    HelixMutatorThread_Delete(currentMutatorThread);
 }
 
-static BOOL CALLBACK jadeProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
-                                            PVOID *context) {
+static BOOL CALLBACK helixProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
+                                             PVOID *context) {
     (void)once;
     (void)arg;
     (void)context;
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     FARPROC probe =
         ntdll ? GetProcAddress(ntdll, "RtlDllShutdownInProgress") : NULL;
-    jadeShutdownInProgress = (JadeShutdownInProgressFn)(uintptr_t)probe;
-    jadeProxyThreadKey = FlsAlloc(jadeProxyThreadCleanup);
-    return jadeProxyThreadKey != FLS_OUT_OF_INDEXES;
+    helixShutdownInProgress = (HelixShutdownInProgressFn)(uintptr_t)probe;
+    helixProxyThreadKey = FlsAlloc(helixProxyThreadCleanup);
+    return helixProxyThreadKey != FLS_OUT_OF_INDEXES;
 }
 
-static ThreadRoutineReturnType WINAPI jadeProxyThreadStart(void *args) {
+static ThreadRoutineReturnType WINAPI helixProxyThreadStart(void *args) {
     volatile word_t stackBottom = 0;
     stackBottom = (word_t)&stackBottom;
-    JadeWrappedThreadArgs *wrapped = (JadeWrappedThreadArgs *)args;
+    HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
     free(args);
-    if (!JadeMutatorThread_Init((word_t **)stackBottom))
+    if (!HelixMutatorThread_Init((word_t **)stackBottom))
         abort();
-    if (!InitOnceExecuteOnce(&jadeProxyThreadKeyOnce, jadeProxyThreadKeyInit,
+    if (!InitOnceExecuteOnce(&helixProxyThreadKeyOnce, helixProxyThreadKeyInit,
                              NULL, NULL) ||
-        !FlsSetValue(jadeProxyThreadKey, currentMutatorThread))
+        !FlsSetValue(helixProxyThreadKey, currentMutatorThread))
         abort();
     fn(origArgs);
-    FlsSetValue(jadeProxyThreadKey, NULL);
+    FlsSetValue(helixProxyThreadKey, NULL);
     scalanative_StackOverflowGuards_close();
-    JadeMutatorThread_Delete(currentMutatorThread);
+    HelixMutatorThread_Delete(currentMutatorThread);
     return (ThreadRoutineReturnType)0;
 }
 
@@ -367,50 +368,50 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
                                    SIZE_T stackSize, ThreadStartRoutine routine,
                                    RoutineArgs args, DWORD creationFlags,
                                    DWORD *threadId) {
-    JadeWrappedThreadArgs *proxyArgs =
-        (JadeWrappedThreadArgs *)malloc(sizeof(JadeWrappedThreadArgs));
+    HelixWrappedThreadArgs *proxyArgs =
+        (HelixWrappedThreadArgs *)malloc(sizeof(HelixWrappedThreadArgs));
     proxyArgs->fn = routine;
     proxyArgs->args = args;
-    return CreateThread(threadAttributes, stackSize, &jadeProxyThreadStart,
+    return CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
                         (RoutineArgs)proxyArgs, creationFlags, threadId);
 }
 #else
-static void jadeProxyThreadCleanup(void *unused) {
+static void helixProxyThreadCleanup(void *unused) {
     (void)unused;
     scalanative_StackOverflowGuards_close();
     if (currentMutatorThread != NULL) {
-        JadeMutatorThread_Delete(currentMutatorThread);
+        HelixMutatorThread_Delete(currentMutatorThread);
     }
 }
 
 #ifdef __GLIBC__
 // glibc's pthread_cleanup_push requires __gcc_personality_v0 with -fexceptions.
-static pthread_once_t jadeProxyThreadKeyOnce = PTHREAD_ONCE_INIT;
-static pthread_key_t jadeProxyThreadKey;
-static void jadeProxyThreadKeyInit(void) {
-    if (pthread_key_create(&jadeProxyThreadKey, jadeProxyThreadCleanup) != 0)
+static pthread_once_t helixProxyThreadKeyOnce = PTHREAD_ONCE_INIT;
+static pthread_key_t helixProxyThreadKey;
+static void helixProxyThreadKeyInit(void) {
+    if (pthread_key_create(&helixProxyThreadKey, helixProxyThreadCleanup) != 0)
         abort();
 }
 #endif
 
-static ThreadRoutineReturnType jadeProxyThreadStart(void *args) {
+static ThreadRoutineReturnType helixProxyThreadStart(void *args) {
     volatile word_t stackBottom = 0;
     stackBottom = (word_t)&stackBottom;
-    JadeWrappedThreadArgs *wrapped = (JadeWrappedThreadArgs *)args;
+    HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
     free(args);
-    if (!JadeMutatorThread_Init((word_t **)stackBottom))
+    if (!HelixMutatorThread_Init((word_t **)stackBottom))
         abort();
 #ifdef __GLIBC__
-    pthread_once(&jadeProxyThreadKeyOnce, jadeProxyThreadKeyInit);
-    if (pthread_setspecific(jadeProxyThreadKey, &jadeProxyThreadKey) != 0)
+    pthread_once(&helixProxyThreadKeyOnce, helixProxyThreadKeyInit);
+    if (pthread_setspecific(helixProxyThreadKey, &helixProxyThreadKey) != 0)
         abort();
     fn(origArgs);
-    pthread_setspecific(jadeProxyThreadKey, NULL);
-    jadeProxyThreadCleanup(NULL);
+    pthread_setspecific(helixProxyThreadKey, NULL);
+    helixProxyThreadCleanup(NULL);
 #else
-    pthread_cleanup_push(jadeProxyThreadCleanup, NULL);
+    pthread_cleanup_push(helixProxyThreadCleanup, NULL);
     fn(origArgs);
     pthread_cleanup_pop(1);
 #endif
@@ -420,11 +421,11 @@ static ThreadRoutineReturnType jadeProxyThreadStart(void *args) {
 int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
                                   ThreadStartRoutine routine,
                                   RoutineArgs args) {
-    JadeWrappedThreadArgs *proxyArgs =
-        (JadeWrappedThreadArgs *)malloc(sizeof(JadeWrappedThreadArgs));
+    HelixWrappedThreadArgs *proxyArgs =
+        (HelixWrappedThreadArgs *)malloc(sizeof(HelixWrappedThreadArgs));
     proxyArgs->fn = routine;
     proxyArgs->args = args;
-    return pthread_create(thread, attr, &jadeProxyThreadStart,
+    return pthread_create(thread, attr, &helixProxyThreadStart,
                           (RoutineArgs)proxyArgs);
 }
 #endif
@@ -432,23 +433,23 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
 NOINLINE void
 scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     if (state == GC_MutatorThreadState_Managed) {
-        JadeMutatorThread_Admit(currentMutatorThread);
+        HelixMutatorThread_Admit(currentMutatorThread);
         return;
     }
-    MutatorThread *self = JadeMutatorThread_Current();
+    MutatorThread *self = HelixMutatorThread_Current();
     if (self == NULL)
         return;
     RegistersCapture(self->registersBuffer);
-    JadeMutatorThread_EnterUnmanaged(self);
+    HelixMutatorThread_EnterUnmanaged(self);
 }
 
 void scalanative_GC_yield(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (atomic_load_explicit(&JadeSynchronizer_stopThreads,
+    if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_relaxed)) {
         Synchronizer_yield();
     }
 #endif
 }
 
-#endif // SCALANATIVE_GC_JADE
+#endif // SCALANATIVE_GC_HELIX

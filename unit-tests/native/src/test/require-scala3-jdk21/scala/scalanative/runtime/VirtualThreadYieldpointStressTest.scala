@@ -23,8 +23,8 @@ class VirtualThreadYieldpointStressTest {
   @Test def migratingVirtualThreadsReachSafepoints(): Unit = {
     AssumesHelper.assumeSupportsVirtualThreads()
     assumeTrue(
-      "requires Immix, Commix or Jade",
-      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isJade
+      "requires Immix, Commix or Helix",
+      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isHelix
     )
     val count = Math.max(8, Runtime.getRuntime().availableProcessors() * 4)
     val stop = new AtomicBoolean(false)

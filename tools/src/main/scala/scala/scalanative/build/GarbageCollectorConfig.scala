@@ -33,7 +33,7 @@ sealed trait GarbageCollectorConfig {
    *
    *  Environment variable: `GC_MAXIMUM_HEAP_SIZE`
    *
-   *  Supported by: Immix, Commix, Jade, Boehm, None without multithreading
+   *  Supported by: Immix, Commix, Helix, Boehm, None without multithreading
    *
    *  Default: the size of the physical memory
    */
@@ -43,11 +43,11 @@ sealed trait GarbageCollectorConfig {
    *  (e.g. `256.kb`, `1.mb`, `2.mb`, `32.mb`, `128.mb`). Larger regions reduce
    *  humongous allocations and descriptor overhead on very large heaps.
    *
-   *  Environment variable: `GC_JADE_REGION_SIZE`
+   *  Environment variable: `GC_HELIX_REGION_SIZE`
    *
-   *  Supported by: Jade
+   *  Supported by: Helix
    *
-   *  Default: chosen adaptively by Jade GC based on max heap size
+   *  Default: chosen adaptively by Helix GC based on max heap size
    */
   def regionSize: Option[MemorySize]
 
@@ -627,7 +627,7 @@ object GarbageCollectorConfig {
         )
       } else None
 
-    private val tracing = Set[GC](GC.immix, GC.commix, GC.jade)
+    private val tracing = Set[GC](GC.immix, GC.commix, GC.helix)
 
     /* MIN_HEAP_SIZE of gc/immix_commix/Constants.h, these collectors refuse to
      * start with a smaller limit.
@@ -675,16 +675,16 @@ object GarbageCollectorConfig {
         }
     )
 
-    private val minJadeRegionSize = MemorySize.kb(256)
-    private val maxJadeRegionSize = MemorySize.mb(128)
+    private val minHelixRegionSize = MemorySize.kb(256)
+    private val maxHelixRegionSize = MemorySize.mb(128)
 
     val regionSize = new Setting[MemorySize](
       name = "regionSize",
-      envVar = Some("GC_JADE_REGION_SIZE"),
+      envVar = Some("GC_HELIX_REGION_SIZE"),
       define = Some("REGION_SIZE"),
-      supportedBy = Set(GC.jade),
+      supportedBy = Set(GC.helix),
       default = None,
-      legacyDefine = Some("GC_JADE_REGION_SIZE"),
+      legacyDefine = Some("GC_HELIX_REGION_SIZE"),
       get = _.regionSize,
       set = (c, v) => edit(c)(_.copy(regionSize = v)),
       parse = parseSize,
@@ -692,9 +692,9 @@ object GarbageCollectorConfig {
       validate = (size, ctx) => {
         val bytes = size.bytes
         val bounds =
-          if (size < minJadeRegionSize || size > maxJadeRegionSize)
+          if (size < minHelixRegionSize || size > maxHelixRegionSize)
             Seq(
-              s"of $size must be between $minJadeRegionSize and $maxJadeRegionSize"
+              s"of $size must be between $minHelixRegionSize and $maxHelixRegionSize"
             )
           else if ((bytes & (bytes - 1L)) != 0L)
             Seq(s"of $size must be a power of 2")
@@ -727,7 +727,7 @@ object GarbageCollectorConfig {
       name = "threads",
       envVar = Some("GC_NPROCS"),
       define = Some("THREADS"),
-      supportedBy = Set(GC.commix, GC.jade),
+      supportedBy = Set(GC.commix, GC.helix),
       default = None,
       legacyDefine = Some("GC_NPROCS"),
       get = _.threads,
@@ -755,7 +755,7 @@ object GarbageCollectorConfig {
       name = "freeRatio",
       envVar = Some("GC_FREE_RATIO"),
       define = Some("FREE_RATIO"),
-      supportedBy = Set(GC.commix, GC.jade),
+      supportedBy = Set(GC.commix, GC.helix),
       default = Some(0.5),
       get = _.freeRatio,
       set = (c, v) => edit(c)(_.copy(freeRatio = v)),

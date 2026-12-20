@@ -109,9 +109,9 @@ object NativeConfigJsonFormats {
       final val Boehm = "boehm"
       final val Immix = "immix"
       final val Commix = "commix"
-      final val Jade = "jade"
+      final val Helix = "helix"
       final val Experimental = "experimental"
-      val all: Set[String] = Set(None, Boehm, Immix, Commix, Jade, Experimental)
+      val all: Set[String] = Set(None, Boehm, Immix, Commix, Helix, Experimental)
     }
 
     def toJson(value: GC): String =
@@ -120,7 +120,7 @@ object NativeConfigJsonFormats {
         case GC.Boehm        => Values.Boehm
         case GC.Immix        => Values.Immix
         case GC.Commix       => Values.Commix
-        case GC.Jade         => Values.Jade
+        case GC.Helix        => Values.Helix
         case GC.Experimental => Values.Experimental
       }
 
@@ -130,7 +130,7 @@ object NativeConfigJsonFormats {
         case Values.Boehm        => GC.boehm
         case Values.Immix        => GC.immix
         case Values.Commix       => GC.commix
-        case Values.Jade         => GC.jade
+        case Values.Helix        => GC.helix
         case Values.Experimental => GC.experimental
         case other               => DeserializationError(other, Values.all)
       }

@@ -9,7 +9,7 @@ private[scalanative] case class PlatformInfo(
     is32Bit: Boolean,
     isMultithreadingEnabled: Boolean,
     useGCYieldPointTraps: Boolean,
-    useJadeGCBarriers: Boolean,
+    useHelixGCBarriers: Boolean,
     useCxxExceptions: Boolean,
     alignmentOf64BitPrimitives: Int
 ) {
@@ -24,7 +24,7 @@ private[scalanative] object PlatformInfo {
     is32Bit = config.compilerConfig.is32BitPlatform,
     isMultithreadingEnabled = config.compilerConfig.multithreadingSupport,
     useGCYieldPointTraps = config.useTrapBasedGCYieldPoints,
-    useJadeGCBarriers = config.useJadeGCBarriers,
+    useHelixGCBarriers = config.useHelixGCBarriers,
     useCxxExceptions = config.usingCppExceptions,
     alignmentOf64BitPrimitives = alignmentOf64BitPrimitives(
       config.compilerConfig.configuredOrDetectedTriple

@@ -1,35 +1,35 @@
-#ifndef JADE_BITMAP_H
-#define JADE_BITMAP_H
+#ifndef HELIX_BITMAP_H
+#define HELIX_BITMAP_H
 
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "JadeConstants.h"
+#include "HelixConstants.h"
 
 // Lock-free atomic 64-bit word bitmap supporting:
 // - 1 bit per 8-byte granule (live_bitmap, alloc_bitmap, pin_bitmap)
 // - 1 bit per 512-byte card (group_rset bitmaps)
-typedef struct JadeBitmap {
+typedef struct HelixBitmap {
     _Atomic(uint64_t) *words;
     size_t wordCount;
     size_t bitCount;
-} JadeBitmap;
+} HelixBitmap;
 
-static inline size_t JadeBitmap_RequiredBytes(size_t bitCount) {
+static inline size_t HelixBitmap_RequiredBytes(size_t bitCount) {
     size_t words = (bitCount + 63) / 64;
     return words * sizeof(uint64_t);
 }
 
-static inline void JadeBitmap_Init(JadeBitmap *bm, void *memory,
-                                   size_t bitCount) {
+static inline void HelixBitmap_Init(HelixBitmap *bm, void *memory,
+                                    size_t bitCount) {
     bm->words = (_Atomic(uint64_t) *)memory;
     bm->bitCount = bitCount;
     bm->wordCount = (bitCount + 63) / 64;
 }
 
-static inline void JadeBitmap_ClearAll(JadeBitmap *bm) {
+static inline void HelixBitmap_ClearAll(HelixBitmap *bm) {
     if (bm->words != NULL && bm->wordCount > 0) {
         memset((void *)bm->words, 0, bm->wordCount * sizeof(uint64_t));
     }
@@ -37,8 +37,8 @@ static inline void JadeBitmap_ClearAll(JadeBitmap *bm) {
 
 // Clear an aligned range of bits [startBit, endBit). Both must be multiples
 // of 64.
-static inline void JadeBitmap_ClearAlignedRange(JadeBitmap *bm, size_t startBit,
-                                                size_t endBit) {
+static inline void
+HelixBitmap_ClearAlignedRange(HelixBitmap *bm, size_t startBit, size_t endBit) {
     size_t startWord = startBit >> 6;
     size_t endWord = endBit >> 6;
     if (endWord > bm->wordCount) {
@@ -51,7 +51,7 @@ static inline void JadeBitmap_ClearAlignedRange(JadeBitmap *bm, size_t startBit,
 }
 
 // Atomically set bit; returns true if this thread flipped 0 -> 1.
-static inline bool JadeBitmap_SetAtomic(JadeBitmap *bm, size_t bit) {
+static inline bool HelixBitmap_SetAtomic(HelixBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63);
     // Fast pre-check avoids write cache-line bouncing on already-marked bits.
@@ -71,7 +71,8 @@ static inline bool JadeBitmap_SetAtomic(JadeBitmap *bm, size_t bit) {
 // TLABs are retired at STW before Young CSet / Old Mark / Old Group Phase 4b
 // scanning, and post-TAMS regions are skipped by concurrent marking/updating),
 // so relaxed store ordering is sound and avoids per-object ARM64 stlr fences.
-static inline void JadeBitmap_SetExclusiveRelaxed(JadeBitmap *bm, size_t bit) {
+static inline void HelixBitmap_SetExclusiveRelaxed(HelixBitmap *bm,
+                                                   size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63U);
     uint64_t cur =
@@ -80,7 +81,8 @@ static inline void JadeBitmap_SetExclusiveRelaxed(JadeBitmap *bm, size_t bit) {
                           memory_order_relaxed);
 }
 
-static inline void JadeBitmap_SetExclusiveRelease(JadeBitmap *bm, size_t bit) {
+static inline void HelixBitmap_SetExclusiveRelease(HelixBitmap *bm,
+                                                   size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63U);
     uint64_t cur =
@@ -89,7 +91,7 @@ static inline void JadeBitmap_SetExclusiveRelease(JadeBitmap *bm, size_t bit) {
                           memory_order_release);
 }
 
-static inline void JadeBitmap_SetNonAtomic(JadeBitmap *bm, size_t bit) {
+static inline void HelixBitmap_SetNonAtomic(HelixBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63);
     uint64_t cur =
@@ -98,20 +100,20 @@ static inline void JadeBitmap_SetNonAtomic(JadeBitmap *bm, size_t bit) {
                           memory_order_relaxed);
 }
 
-static inline void JadeBitmap_ClearBitAtomic(JadeBitmap *bm, size_t bit) {
+static inline void HelixBitmap_ClearBitAtomic(HelixBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = ~(1ULL << (bit & 63));
     atomic_fetch_and_explicit(&bm->words[wordIdx], mask, memory_order_release);
 }
 
-static inline bool JadeBitmap_Test(const JadeBitmap *bm, size_t bit) {
+static inline bool HelixBitmap_Test(const HelixBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63);
     return (atomic_load_explicit(&bm->words[wordIdx], memory_order_acquire) &
             mask) != 0;
 }
 
-static inline bool JadeBitmap_TestRelaxed(const JadeBitmap *bm, size_t bit) {
+static inline bool HelixBitmap_TestRelaxed(const HelixBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63);
     return (atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed) &
@@ -120,8 +122,8 @@ static inline bool JadeBitmap_TestRelaxed(const JadeBitmap *bm, size_t bit) {
 
 // Find the highest set bit <= startBit within [minBit, startBit].
 // Returns true and writes *outBit if found; false otherwise.
-static inline bool JadeBitmap_FindPrevSet(const JadeBitmap *bm, size_t minBit,
-                                          size_t startBit, size_t *outBit) {
+static inline bool HelixBitmap_FindPrevSet(const HelixBitmap *bm, size_t minBit,
+                                           size_t startBit, size_t *outBit) {
     if (startBit >= bm->bitCount) {
         if (bm->bitCount == 0)
             return false;
@@ -159,8 +161,9 @@ static inline bool JadeBitmap_FindPrevSet(const JadeBitmap *bm, size_t minBit,
 
 // Find the lowest set bit >= startBit within [startBit, endBit).
 // Returns true and writes *outBit if found; false otherwise.
-static inline bool JadeBitmap_FindNextSet(const JadeBitmap *bm, size_t startBit,
-                                          size_t endBit, size_t *outBit) {
+static inline bool HelixBitmap_FindNextSet(const HelixBitmap *bm,
+                                           size_t startBit, size_t endBit,
+                                           size_t *outBit) {
     if (endBit > bm->bitCount) {
         endBit = bm->bitCount;
     }
@@ -191,4 +194,4 @@ static inline bool JadeBitmap_FindNextSet(const JadeBitmap *bm, size_t startBit,
     return false;
 }
 
-#endif // JADE_BITMAP_H
+#endif // HELIX_BITMAP_H

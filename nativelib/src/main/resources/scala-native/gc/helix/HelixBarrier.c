@@ -1,67 +1,68 @@
-#if defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_HELIX)
 
-#include "JadeBarrier.h"
-#include "JadeCollector.h"
-#include "JadeObject.h"
+#include "HelixBarrier.h"
+#include "HelixCollector.h"
+#include "HelixObject.h"
 #include <string.h>
 
 // Single cache-line barrier state read by LLVM-generated fast paths.
-_Alignas(JADE_CACHE_LINE_SIZE) JadeBarrierState scalanative_GC_jade_state = {0};
+_Alignas(HELIX_CACHE_LINE_SIZE) HelixBarrierState scalanative_GC_helix_state = {
+    0};
 
-void JadeBarrier_Init(JadeHeap *heap) {
-    scalanative_GC_jade_heap_base = heap->heapBase;
-    scalanative_GC_jade_heap_size = heap->heapMaxBytes;
-    scalanative_GC_jade_cset_table = heap->csetTable;
-    scalanative_GC_jade_card_table = heap->cardTable;
-    scalanative_GC_jade_card_table_bias =
+void HelixBarrier_Init(HelixHeap *heap) {
+    scalanative_GC_helix_heap_base = heap->heapBase;
+    scalanative_GC_helix_heap_size = heap->heapMaxBytes;
+    scalanative_GC_helix_cset_table = heap->csetTable;
+    scalanative_GC_helix_card_table = heap->cardTable;
+    scalanative_GC_helix_card_table_bias =
         (uint8_t *)((uintptr_t)heap->cardTable -
-                    (heap->heapBase >> JADE_CARD_SHIFT));
-    scalanative_GC_jade_region_shift = (size_t)heap->regionShift;
+                    (heap->heapBase >> HELIX_CARD_SHIFT));
+    scalanative_GC_helix_region_shift = (size_t)heap->regionShift;
     atomic_store_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 0,
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
         memory_order_release);
-    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                           0, memory_order_release);
     atomic_store_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
-        JADE_WEAK_PROC_NONE, memory_order_release);
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+        HELIX_WEAK_PROC_NONE, memory_order_release);
 }
 
-void JadeBarrier_FlushMutatorSatb(JadeHeap *heap, MutatorThread *mutator) {
+void HelixBarrier_FlushMutatorSatb(HelixHeap *heap, MutatorThread *mutator) {
     if (mutator == NULL || mutator->satb.count == 0)
         return;
-    JadeWorkQueue_PushItems(&heap->satbQueue, mutator->satb.items,
-                            mutator->satb.count);
+    HelixWorkQueue_PushItems(&heap->satbQueue, mutator->satb.items,
+                             mutator->satb.count);
     mutator->satb.count = 0;
 }
 
-void JadeBarrier_FlushAllMutatorSatb(JadeHeap *heap) {
-    JadeMutatorThreads_ForEach(thread) {
-        JadeBarrier_FlushMutatorSatb(heap, thread);
+void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap) {
+    HelixMutatorThreads_ForEach(thread) {
+        HelixBarrier_FlushMutatorSatb(heap, thread);
     }
 }
 
-static inline void JadeBarrier_EnqueueSatbRef(JadeHeap *heap, void *ref) {
-    if (ref == NULL || !JadeHeap_ContainsPtr(heap, ref))
+static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
+    if (ref == NULL || !HelixHeap_ContainsPtr(heap, ref))
         return;
     uintptr_t addr = (uintptr_t)ref;
-    uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
     // SATB Allocate-Black: objects at or above TAMS are already live; skipping
     // them avoids reading active mutator TLAB headers/bitmaps and cuts SATB
     // queue traffic.
-    if (rIdx >= JadeHeap_CommittedRegions(heap) ||
+    if (rIdx >= HelixHeap_CommittedRegions(heap) ||
         addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
                                      memory_order_acquire))
         return;
     // If the reference points to a forwarded object, record its target.
-    uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)ref);
-    if (JadeObject_IsForwardedWord(h)) {
-        ref = (void *)JadeObject_ForwardedAddr(h);
-        if (!JadeHeap_ContainsPtr(heap, ref))
+    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)ref);
+    if (HelixObject_IsForwardedWord(h)) {
+        ref = (void *)HelixObject_ForwardedAddr(h);
+        if (!HelixHeap_ContainsPtr(heap, ref))
             return;
         uintptr_t fwdAddr = (uintptr_t)ref;
-        uint32_t fwdRIdx = JadeHeap_RegionIndex(heap, fwdAddr);
-        if (fwdRIdx >= JadeHeap_CommittedRegions(heap) ||
+        uint32_t fwdRIdx = HelixHeap_RegionIndex(heap, fwdAddr);
+        if (fwdRIdx >= HelixHeap_CommittedRegions(heap) ||
             fwdAddr >= atomic_load_explicit(&heap->regions[fwdRIdx].tams,
                                             memory_order_acquire))
             return;
@@ -69,43 +70,43 @@ static inline void JadeBarrier_EnqueueSatbRef(JadeHeap *heap, void *ref) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->satb.items[self->satb.count++] = ref;
-        if (self->satb.count >= JADE_SATB_BUFFER_CAPACITY) {
-            JadeBarrier_FlushMutatorSatb(heap, self);
+        if (self->satb.count >= HELIX_SATB_BUFFER_CAPACITY) {
+            HelixBarrier_FlushMutatorSatb(heap, self);
         }
     } else {
-        JadeWorkQueue_PushItems(&heap->satbQueue, &ref, 1);
+        HelixWorkQueue_PushItems(&heap->satbQueue, &ref, 1);
     }
 }
 
 // =============================================================================
 // Loaded Value Barrier (LVB) middle-path stub & evacuation slow path
 // =============================================================================
-static JADE_BARRIER_SLOW_PATH NOINLINE void *
-jadeLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
-    JadeHeap *heap = &jadeHeap;
+static HELIX_BARRIER_SLOW_PATH NOINLINE void *
+helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
+    HelixHeap *heap = &helixHeap;
     Object *result = (Object *)ref;
-    if (cset == JADE_CSET_YOUNG &&
+    if (cset == HELIX_CSET_YOUNG &&
         UNLIKELY((atomic_load_explicit(
-                      (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+                      (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
                       memory_order_acquire) &
-                  JADE_WEAK_PROC_YOUNG) != 0)) {
+                  HELIX_WEAK_PROC_YOUNG) != 0)) {
         // Young evacuation already completed; resolve any installed
         // forwarding pointer without initiating new evacuations during
         // concurrent Young weak processing.
-        if (JadeHeap_IsValidObjectStart(heap, (const Object *)ref)) {
-            result = JadeObject_ResolveForwarded((Object *)ref);
+        if (HelixHeap_IsValidObjectStart(heap, (const Object *)ref)) {
+            result = HelixObject_ResolveForwarded((Object *)ref);
         }
     } else {
         MutatorThread *self = currentMutatorThread;
-        JadeAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
-        JadeAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-        result = JadeCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
-                                              oldPlab);
+        HelixAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
+        HelixAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
+        result = HelixCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
+                                               oldPlab);
     }
 
     // Self-heal heap slot if it still points to the stale From-Space address.
     if (result != (Object *)ref && slot != NULL &&
-        JadeHeap_ContainsPtr(heap, slot)) {
+        HelixHeap_ContainsPtr(heap, slot)) {
         uintptr_t expected = (uintptr_t)ref;
         atomic_compare_exchange_strong_explicit(
             (_Atomic(uintptr_t) *)slot, &expected, (uintptr_t)result,
@@ -115,9 +116,9 @@ jadeLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
     return (void *)result;
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void *
-scalanative_GC_jade_load_barrier(void *ref, void *slot) {
-    const JadeBarrierState *st = &scalanative_GC_jade_state;
+HELIX_BARRIER_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_barrier(void *ref, void *slot) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
     uintptr_t off = (uintptr_t)ref - st->heapBase;
     if (LIKELY(off >= st->heapSize)) {
         return ref;
@@ -127,22 +128,22 @@ scalanative_GC_jade_load_barrier(void *ref, void *slot) {
     // relaxed loads are sound and avoid per-call ARM64 ldaprb barriers.
     uint8_t cset = atomic_load_explicit(
         (_Atomic(uint8_t) *)&st->csetTable[regionIdx], memory_order_relaxed);
-    if (LIKELY(cset == JADE_CSET_NONE)) {
+    if (LIKELY(cset == HELIX_CSET_NONE)) {
         return ref;
     }
-    return jadeLoadBarrierEvacSlow(ref, slot, cset);
+    return helixLoadBarrierEvacSlow(ref, slot, cset);
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void *
-scalanative_GC_jade_load_barrier_fast(void *ref, void *slot) {
-    const JadeBarrierState *st = &scalanative_GC_jade_state;
+HELIX_BARRIER_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
     if (UNLIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
                                       memory_order_relaxed) != 0)) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
         if (UNLIKELY(off < st->heapSize)) {
             size_t rIdx = off >> st->regionShift;
             if (UNLIKELY(st->csetTable[rIdx] != 0)) {
-                return scalanative_GC_jade_load_barrier(ref, slot);
+                return scalanative_GC_helix_load_barrier(ref, slot);
             }
         }
     }
@@ -152,58 +153,60 @@ scalanative_GC_jade_load_barrier_fast(void *ref, void *slot) {
 // =============================================================================
 // SATB Pre-Write Barrier & WeakReference.get() Keep-Alive
 // =============================================================================
-JADE_BARRIER_SLOW_PATH NOINLINE void
-scalanative_GC_jade_satb_barrier(void *slot) {
-    JadeHeap *heap = &jadeHeap;
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_barrier(void *slot) {
+    HelixHeap *heap = &helixHeap;
     if (slot == NULL)
         return;
     if (atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
             memory_order_acquire) == 0) {
         return;
     }
     void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
                                                 memory_order_relaxed);
-    if (oldVal != NULL && JadeHeap_ContainsPtr(heap, oldVal)) {
+    if (oldVal != NULL && HelixHeap_ContainsPtr(heap, oldVal)) {
         uintptr_t addr = (uintptr_t)oldVal;
-        uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
-        if (rIdx >= JadeHeap_CommittedRegions(heap) ||
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+        if (rIdx >= HelixHeap_CommittedRegions(heap) ||
             addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
                                          memory_order_acquire)) {
             return;
         }
-        if (JadeHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
-            JadeBarrier_EnqueueSatbRef(heap, oldVal);
+        if (HelixHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
+            HelixBarrier_EnqueueSatbRef(heap, oldVal);
         }
     }
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_satb_fast(void *slot) {
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_fast(void *slot) {
     if (UNLIKELY(atomic_load_explicit(
-                     (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
                      memory_order_relaxed) != 0)) {
-        scalanative_GC_jade_satb_barrier(slot);
+        scalanative_GC_helix_satb_barrier(slot);
     }
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_card_fast(void *slot) {
-    const JadeBarrierState *st = &scalanative_GC_jade_state;
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_card_fast(void *slot) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
     uintptr_t off = (uintptr_t)slot - st->heapBase;
     if (LIKELY(off < st->heapSize)) {
-        size_t cardIdx = off >> JADE_CARD_SHIFT;
+        size_t cardIdx = off >> HELIX_CARD_SHIFT;
         atomic_store_explicit((_Atomic(uint8_t) *)&st->cardTable[cardIdx], 1,
                               memory_order_relaxed);
     }
 }
 
-NOINLINE void scalanative_GC_jade_satb_keep_alive(void *ref) {
-    JadeHeap *heap = &jadeHeap;
+NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref) {
+    HelixHeap *heap = &helixHeap;
     if (ref == NULL)
         return;
     if (atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
             memory_order_acquire) != 0) {
-        JadeBarrier_EnqueueSatbRef(heap, ref);
+        HelixBarrier_EnqueueSatbRef(heap, ref);
     }
 }
 
@@ -212,39 +215,39 @@ NOINLINE void scalanative_GC_jade_satb_keep_alive(void *ref) {
 // Prevents resurrection of unmarked/unforwarded dying referents while Young or
 // Old weak reference queues are being drained concurrently outside STW.
 // =============================================================================
-NOINLINE void *scalanative_GC_jade_weak_ref_get(void *referentSlot) {
+NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     if (referentSlot == NULL)
         return NULL;
-    JadeHeap *heap = &jadeHeap;
+    HelixHeap *heap = &helixHeap;
     _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)referentSlot;
     uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
-    if (val == 0 || !JadeHeap_ContainsAddr(heap, val)) {
+    if (val == 0 || !HelixHeap_ContainsAddr(heap, val)) {
         return (void *)val;
     }
 
     uint8_t wflags = atomic_load_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
         memory_order_acquire);
-    uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
 
-    if (UNLIKELY((wflags & JADE_WEAK_PROC_YOUNG) != 0)) {
+    if (UNLIKELY((wflags & HELIX_WEAK_PROC_YOUNG) != 0)) {
         if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                 memory_order_acquire) == JADE_CSET_YOUNG) {
-            uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
-            if (JadeObject_IsForwardedWord(h)) {
-                Object *fwd = JadeObject_ForwardedAddr(h);
+                                 memory_order_acquire) == HELIX_CSET_YOUNG) {
+            uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
+            if (HelixObject_IsForwardedWord(h)) {
+                Object *fwd = HelixObject_ForwardedAddr(h);
                 uintptr_t expected = val;
                 if (atomic_compare_exchange_strong_explicit(
                         slot, &expected, (uintptr_t)fwd, memory_order_release,
                         memory_order_relaxed)) {
-                    JadeBarrier_MarkCardsRange(heap, (uintptr_t)referentSlot,
-                                               sizeof(uintptr_t));
+                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)referentSlot,
+                                                sizeof(uintptr_t));
                 }
                 val = (uintptr_t)fwd;
-                if (!JadeHeap_ContainsAddr(heap, val))
+                if (!HelixHeap_ContainsAddr(heap, val))
                     return (void *)val;
-                rIdx = JadeHeap_RegionIndex(heap, val);
-            } else if (!JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                rIdx = HelixHeap_RegionIndex(heap, val);
+            } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 // Dying Young referent: clear atomically and refuse
                 // resurrection.
                 uintptr_t expected = val;
@@ -259,9 +262,9 @@ NOINLINE void *scalanative_GC_jade_weak_ref_get(void *referentSlot) {
         }
     }
 
-    if (UNLIKELY((wflags & JADE_WEAK_PROC_OLD) != 0)) {
-        Object *resolved = JadeObject_ResolveForwarded((Object *)val);
-        if (!JadeCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
+    if (UNLIKELY((wflags & HELIX_WEAK_PROC_OLD) != 0)) {
+        Object *resolved = HelixObject_ResolveForwarded((Object *)val);
+        if (!HelixCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
             // Dying Old referent: clear atomically and refuse resurrection.
             uintptr_t expected = val;
             if (atomic_compare_exchange_strong_explicit(slot, &expected, 0,
@@ -278,55 +281,55 @@ NOINLINE void *scalanative_GC_jade_weak_ref_get(void *referentSlot) {
                 slot, &expected, (uintptr_t)resolved, memory_order_release,
                 memory_order_relaxed);
             val = (uintptr_t)resolved;
-            if (!JadeHeap_ContainsAddr(heap, val))
+            if (!HelixHeap_ContainsAddr(heap, val))
                 return (void *)val;
-            rIdx = JadeHeap_RegionIndex(heap, val);
+            rIdx = HelixHeap_RegionIndex(heap, val);
         }
     }
 
     if (UNLIKELY(
             atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                 memory_order_acquire) != JADE_CSET_NONE)) {
-        void *resolved = scalanative_GC_jade_load_barrier((void *)val, slot);
+                                 memory_order_acquire) != HELIX_CSET_NONE)) {
+        void *resolved = scalanative_GC_helix_load_barrier((void *)val, slot);
         val = (uintptr_t)resolved;
     }
 
     if (UNLIKELY(atomic_load_explicit(
-                     (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
                      memory_order_acquire) != 0) &&
         val != 0) {
-        JadeBarrier_EnqueueSatbRef(heap, (void *)val);
+        HelixBarrier_EnqueueSatbRef(heap, (void *)val);
     }
     return (void *)val;
 }
 
-NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
-                                                     void *expectedObj) {
+NOINLINE bool scalanative_GC_helix_weak_ref_refers_to(void *referentSlot,
+                                                      void *expectedObj) {
     if (referentSlot == NULL)
         return expectedObj == NULL;
-    JadeHeap *heap = &jadeHeap;
+    HelixHeap *heap = &helixHeap;
     _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)referentSlot;
     uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
     if (val == 0)
         return expectedObj == NULL;
-    if (!JadeHeap_ContainsAddr(heap, val))
+    if (!HelixHeap_ContainsAddr(heap, val))
         return (void *)val == expectedObj;
 
     uint8_t wflags = atomic_load_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
         memory_order_acquire);
-    uint32_t rIdx = JadeHeap_RegionIndex(heap, val);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
 
-    if (UNLIKELY((wflags & JADE_WEAK_PROC_YOUNG) != 0)) {
+    if (UNLIKELY((wflags & HELIX_WEAK_PROC_YOUNG) != 0)) {
         if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                 memory_order_acquire) == JADE_CSET_YOUNG) {
-            uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)val);
-            if (JadeObject_IsForwardedWord(h)) {
-                val = (uintptr_t)JadeObject_ForwardedAddr(h);
-                if (!JadeHeap_ContainsAddr(heap, val))
+                                 memory_order_acquire) == HELIX_CSET_YOUNG) {
+            uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
+            if (HelixObject_IsForwardedWord(h)) {
+                val = (uintptr_t)HelixObject_ForwardedAddr(h);
+                if (!HelixHeap_ContainsAddr(heap, val))
                     return (void *)val == expectedObj;
-                rIdx = JadeHeap_RegionIndex(heap, val);
-            } else if (!JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                rIdx = HelixHeap_RegionIndex(heap, val);
+            } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 uintptr_t expected = val;
                 if (atomic_compare_exchange_strong_explicit(
                         slot, &expected, 0, memory_order_release,
@@ -339,9 +342,9 @@ NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
         }
     }
 
-    if (UNLIKELY((wflags & JADE_WEAK_PROC_OLD) != 0)) {
-        Object *resolved = JadeObject_ResolveForwarded((Object *)val);
-        if (!JadeCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
+    if (UNLIKELY((wflags & HELIX_WEAK_PROC_OLD) != 0)) {
+        Object *resolved = HelixObject_ResolveForwarded((Object *)val);
+        if (!HelixCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
             uintptr_t expected = val;
             if (atomic_compare_exchange_strong_explicit(slot, &expected, 0,
                                                         memory_order_release,
@@ -356,10 +359,11 @@ NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
 
     // Resolve any forwarding pointer WITHOUT evacuating or keeping referent
     // strongly alive (JDK 16+ Reference.refersTo semantics).
-    Object *cur = JadeObject_ResolveForwarded((Object *)val);
-    Object *exp = expectedObj != NULL && JadeHeap_ContainsPtr(heap, expectedObj)
-                      ? JadeObject_ResolveForwarded((Object *)expectedObj)
-                      : (Object *)expectedObj;
+    Object *cur = HelixObject_ResolveForwarded((Object *)val);
+    Object *exp =
+        expectedObj != NULL && HelixHeap_ContainsPtr(heap, expectedObj)
+            ? HelixObject_ResolveForwarded((Object *)expectedObj)
+            : (Object *)expectedObj;
     return cur == exp;
 }
 
@@ -367,15 +371,15 @@ NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
 // Zero-Pinning Header Identity Hash Code (stored in lockWord bits 3..31)
 // =============================================================================
 #ifdef USES_LOCKWORD
-SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint32_t, jadeHashRngState, 0);
-#define jadeHashRngState SN_THREAD_LOCAL(jadeHashRngState)
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint32_t, helixHashRngState, 0);
+#define helixHashRngState SN_THREAD_LOCAL(helixHashRngState)
 #endif
 
-NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
+NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
     if (obj == NULL)
         return 0;
-    JadeHeap *heap = &jadeHeap;
-    if (!JadeHeap_ContainsPtr(heap, obj)) {
+    HelixHeap *heap = &helixHeap;
+    if (!HelixHeap_ContainsPtr(heap, obj)) {
         // Static / off-heap object (e.g., .rodata String literal): never moves
         // and may reside in read-only memory, so compute address hash directly.
         uintptr_t a = (uintptr_t)obj;
@@ -385,13 +389,13 @@ NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
     // If object resides in an active evacuation CSet, evacuate/resolve to
     // To-Space first so the identity hash installs on the canonical live copy.
     if (UNLIKELY(atomic_load_explicit(
-                     (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                      memory_order_acquire) != 0)) {
-        uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
-        if (UNLIKELY(
-                atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                     memory_order_acquire) != JADE_CSET_NONE)) {
-            obj = scalanative_GC_jade_load_barrier(obj, NULL);
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        if (UNLIKELY(atomic_load_explicit(
+                         (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                         memory_order_acquire) != HELIX_CSET_NONE)) {
+            obj = scalanative_GC_helix_load_barrier(obj, NULL);
         }
     }
 
@@ -408,7 +412,7 @@ NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
 
     // Fast Marsaglia xorshift32 per-thread PRNG producing a 29-bit non-zero
     // identity hash without pinning the object or its region.
-    uint32_t x = jadeHashRngState;
+    uint32_t x = helixHashRngState;
     if (UNLIKELY(x == 0U)) {
         uintptr_t seed = (uintptr_t)obj ^ (uintptr_t)&x;
         x = (uint32_t)(seed ^ (seed >> 32)) | 1U;
@@ -416,21 +420,21 @@ NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
-    jadeHashRngState = x;
+    helixHashRngState = x;
     uint32_t h = x & 0x1FFFFFFFU;
     if (UNLIKELY(h == 0U))
         h = 1U;
 
     for (;;) {
-        uintptr_t hdr = JadeObject_LoadHeaderAcquire(o);
-        if (UNLIKELY(JadeObject_IsForwardedWord(hdr))) {
-            o = JadeObject_ResolveForwarded(o);
+        uintptr_t hdr = HelixObject_LoadHeaderAcquire(o);
+        if (UNLIKELY(HelixObject_IsForwardedWord(hdr))) {
+            o = HelixObject_ResolveForwarded(o);
             lwSlot = (_Atomic(uint32_t) *)&o->header.lockWord;
             continue;
         }
         lw = atomic_load_explicit(lwSlot, memory_order_acquire);
         if (UNLIKELY((lw & 0x3U) == 0x3U)) {
-            o = JadeObject_ResolveForwarded(o);
+            o = HelixObject_ResolveForwarded(o);
             lwSlot = (_Atomic(uint32_t) *)&o->header.lockWord;
             continue;
         }
@@ -446,7 +450,7 @@ NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
         }
     }
 #else
-    scalanative_GC_jade_pin(obj);
+    scalanative_GC_helix_pin(obj);
     uintptr_t a = (uintptr_t)obj;
     return (int32_t)(a ^ (a >> 32));
 #endif
@@ -455,40 +459,40 @@ NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
 // =============================================================================
 // Object & Region Pinning (for identityHashCode, Array.at, Monitor, FFI, etc.)
 // =============================================================================
-JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
-    JadeHeap *heap = &jadeHeap;
-    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj)) {
+HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
+    HelixHeap *heap = &helixHeap;
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
         return;
     }
     // Resolve if already forwarded (defensive: callers normally hold To-Space
     // ref).
-    Object *target = JadeHeap_FindObjectContaining(heap, (uintptr_t)obj);
+    Object *target = HelixHeap_FindObjectContaining(heap, (uintptr_t)obj);
     if (target == NULL) {
         return;
     }
-    uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)target);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
     bool wasInCSet =
         atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                             memory_order_acquire) != JADE_CSET_NONE;
+                             memory_order_acquire) != HELIX_CSET_NONE;
     if (wasInCSet) {
         // Object's region is currently being evacuated; pin cannot safely keep
         // a CSet address if already copied, so follow forwarding first.
-        target = JadeObject_ResolveForwarded(target);
-        rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)target);
+        target = HelixObject_ResolveForwarded(target);
+        rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
     }
-    size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)target);
-    if (JadeBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-        JadeRegion_AddPermanentPin(&heap->regions[rIdx]);
+    size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)target);
+    if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+        HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
     }
     // Re-check forwarding in case a GC worker copied `target` after we checked
     // `ResolveForwarded` and before `pinBitmap` became visible.
     if (wasInCSet) {
-        Object *fwd = JadeObject_ResolveForwarded(target);
-        if (fwd != target && JadeHeap_ContainsPtr(heap, fwd)) {
-            uint32_t fwdIdx = JadeHeap_RegionIndex(heap, (uintptr_t)fwd);
-            size_t fwdGranule = JadeHeap_GranuleIndex(heap, (uintptr_t)fwd);
-            if (JadeBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
-                JadeRegion_AddPermanentPin(&heap->regions[fwdIdx]);
+        Object *fwd = HelixObject_ResolveForwarded(target);
+        if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
+            uint32_t fwdIdx = HelixHeap_RegionIndex(heap, (uintptr_t)fwd);
+            size_t fwdGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)fwd);
+            if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
+                HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
             }
         }
     }
@@ -497,9 +501,9 @@ JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
 // =============================================================================
 // Barrier-aware Reference Array Copy & Object Clone
 // =============================================================================
-static NOINLINE void jadeArraycopyRefsSlow(JadeHeap *heap, void *dst, void *src,
-                                           size_t count, bool evacActive,
-                                           bool marking) {
+static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
+                                            void *src, size_t count,
+                                            bool evacActive, bool marking) {
     _Atomic(uintptr_t) *dstSlots = (_Atomic(uintptr_t) *)dst;
     _Atomic(uintptr_t) *srcSlots = (_Atomic(uintptr_t) *)src;
 
@@ -508,12 +512,12 @@ static NOINLINE void jadeArraycopyRefsSlow(JadeHeap *heap, void *dst, void *src,
         for (size_t i = 0; i < count; i++) {
             void *val = (void *)atomic_load_explicit(&srcSlots[i],
                                                      memory_order_relaxed);
-            if (evacActive && val != NULL && JadeHeap_ContainsPtr(heap, val)) {
-                val =
-                    scalanative_GC_jade_load_barrier(val, (void *)&srcSlots[i]);
+            if (evacActive && val != NULL && HelixHeap_ContainsPtr(heap, val)) {
+                val = scalanative_GC_helix_load_barrier(val,
+                                                        (void *)&srcSlots[i]);
             }
             if (marking) {
-                scalanative_GC_jade_satb_barrier((void *)&dstSlots[i]);
+                scalanative_GC_helix_satb_barrier((void *)&dstSlots[i]);
             }
             atomic_store_explicit(&dstSlots[i], (uintptr_t)val,
                                   memory_order_relaxed);
@@ -523,46 +527,47 @@ static NOINLINE void jadeArraycopyRefsSlow(JadeHeap *heap, void *dst, void *src,
             size_t idx = i - 1;
             void *val = (void *)atomic_load_explicit(&srcSlots[idx],
                                                      memory_order_relaxed);
-            if (evacActive && val != NULL && JadeHeap_ContainsPtr(heap, val)) {
-                val = scalanative_GC_jade_load_barrier(val,
-                                                       (void *)&srcSlots[idx]);
+            if (evacActive && val != NULL && HelixHeap_ContainsPtr(heap, val)) {
+                val = scalanative_GC_helix_load_barrier(val,
+                                                        (void *)&srcSlots[idx]);
             }
             if (marking) {
-                scalanative_GC_jade_satb_barrier((void *)&dstSlots[idx]);
+                scalanative_GC_helix_satb_barrier((void *)&dstSlots[idx]);
             }
             atomic_store_explicit(&dstSlots[idx], (uintptr_t)val,
                                   memory_order_relaxed);
         }
     }
 
-    JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, count * sizeof(uintptr_t));
+    HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst,
+                                count * sizeof(uintptr_t));
 }
 
-static JADE_BARRIER_SLOW_PATH NOINLINE void
-jadeArraycopyRefsLarge(void *dst, void *src, size_t count) {
+static HELIX_BARRIER_SLOW_PATH NOINLINE void
+helixArraycopyRefsLarge(void *dst, void *src, size_t count) {
     memmove(dst, src, count * sizeof(uintptr_t));
-    JadeBarrier_MarkCardsRange(&jadeHeap, (uintptr_t)dst,
-                               count * sizeof(uintptr_t));
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
+                                count * sizeof(uintptr_t));
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void
-JadeBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
-                              uint8_t evacActive) {
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+HelixBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
+                               uint8_t evacActive) {
     if (UNLIKELY(evacActive != 0)) {
         // Fresh dst is zeroed & >= TAMS (never needs SATB); only evacuate CSet
         // pointers from src and mark destination cards if dst is humongous.
-        jadeArraycopyRefsSlow(&jadeHeap, dst, src, count, true, false);
+        helixArraycopyRefsSlow(&helixHeap, dst, src, count, true, false);
         return;
     }
     memcpy(dst, src, count * sizeof(uintptr_t));
-    JadeBarrier_MarkCardsRange(&jadeHeap, (uintptr_t)dst,
-                               count * sizeof(uintptr_t));
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
+                                count * sizeof(uintptr_t));
 }
 
-void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
+void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
     if (count == 0 || dst == src)
         return;
-    const JadeBarrierState *st = &scalanative_GC_jade_state;
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
     // evacActive & markingActive are armed strictly inside STW before safepoint
     // release, so relaxed loads avoid per-call ARM64 ldaprb barriers.
     uint8_t evacActive = atomic_load_explicit(
@@ -601,9 +606,9 @@ void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
             uintptr_t off = startAddr - st->heapBase;
             if (LIKELY(off < st->heapSize)) {
                 uint8_t *bias = st->cardTableBias;
-                size_t startCard = startAddr >> JADE_CARD_SHIFT;
+                size_t startCard = startAddr >> HELIX_CARD_SHIFT;
                 uintptr_t endAddr = startAddr + count * sizeof(uintptr_t) - 1;
-                size_t endCard = endAddr >> JADE_CARD_SHIFT;
+                size_t endCard = endAddr >> HELIX_CARD_SHIFT;
                 atomic_store_explicit((_Atomic(uint8_t) *)&bias[startCard], 1,
                                       memory_order_relaxed);
                 if (UNLIKELY(endCard != startCard &&
@@ -614,32 +619,32 @@ void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
             }
             return;
         }
-        jadeArraycopyRefsLarge(dst, src, count);
+        helixArraycopyRefsLarge(dst, src, count);
         return;
     }
 
-    jadeArraycopyRefsSlow(&jadeHeap, dst, src, count, evacActive != 0,
-                          marking != 0);
+    helixArraycopyRefsSlow(&helixHeap, dst, src, count, evacActive != 0,
+                           marking != 0);
 }
 
-NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
-                                                size_t size) {
+NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
+                                                 size_t size) {
     (void)src;
-    JadeHeap *heap = &jadeHeap;
-    if (dst == NULL || !JadeHeap_ContainsPtr(heap, dst))
+    HelixHeap *heap = &helixHeap;
+    if (dst == NULL || !HelixHeap_ContainsPtr(heap, dst))
         return;
 
     // Fast path: when no evacuation CSet is active, the raw memcpy cannot have
     // copied any From-Space pointers; only dirty the destination cards.
     if (LIKELY(atomic_load_explicit(
-                   (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                   (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                    memory_order_relaxed) == 0)) {
-        JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
+        HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
         return;
     }
 
     Object *obj = (Object *)dst;
-    Rtti *rtti = JadeObject_SafeRtti(obj);
+    Rtti *rtti = HelixObject_SafeRtti(obj);
 
     // Fix any stale CSet references that were copied by raw memcpy into dst.
     if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
@@ -649,8 +654,8 @@ NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
             for (int32_t i = 0; i < ah->length; i++) {
                 void *val = (void *)atomic_load_explicit(&elems[i],
                                                          memory_order_relaxed);
-                if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
-                    void *resolved = scalanative_GC_jade_load_barrier(
+                if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
+                    void *resolved = scalanative_GC_helix_load_barrier(
                         val, (void *)&elems[i]);
                     if (resolved != val) {
                         atomic_store_explicit(&elems[i], (uintptr_t)resolved,
@@ -666,9 +671,9 @@ NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
                 (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]);
             void *val =
                 (void *)atomic_load_explicit(field, memory_order_relaxed);
-            if (val != NULL && JadeHeap_ContainsPtr(heap, val)) {
+            if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
                 void *resolved =
-                    scalanative_GC_jade_load_barrier(val, (void *)field);
+                    scalanative_GC_helix_load_barrier(val, (void *)field);
                 if (resolved != val) {
                     atomic_store_explicit(field, (uintptr_t)resolved,
                                           memory_order_relaxed);
@@ -677,7 +682,7 @@ NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
         }
     }
 
-    JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
+    HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
 }
 
 // =============================================================================
@@ -697,21 +702,21 @@ static memory_order sanitizeFailOrder(memory_order order) {
     return order;
 }
 
-NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,
-                                                    intptr_t *expectedPtr,
-                                                    intptr_t desired,
-                                                    int succOrder,
-                                                    int failOrder, bool weak) {
-    JadeHeap *heap = &jadeHeap;
+NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
+                                                     intptr_t *expectedPtr,
+                                                     intptr_t desired,
+                                                     int succOrder,
+                                                     int failOrder, bool weak) {
+    HelixHeap *heap = &helixHeap;
     _Atomic(intptr_t) *atm = (_Atomic(intptr_t) *)slot;
     memory_order onSucc = decodeMemoryOrder(succOrder);
     memory_order onFail = sanitizeFailOrder(decodeMemoryOrder(failOrder));
 
     // SATB pre-write: preserve whatever was previously stored in slot.
     if (atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active,
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
             memory_order_acquire) != 0) {
-        scalanative_GC_jade_satb_barrier(slot);
+        scalanative_GC_helix_satb_barrier(slot);
     }
 
     intptr_t origExpected = *expectedPtr;
@@ -723,8 +728,8 @@ NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,
                              atm, &curExpected, desired, onSucc, onFail);
         if (ok) {
             if (desired != 0) {
-                JadeBarrier_MarkCardsRange(heap, (uintptr_t)slot,
-                                           sizeof(intptr_t));
+                HelixBarrier_MarkCardsRange(heap, (uintptr_t)slot,
+                                            sizeof(intptr_t));
             }
             return true;
         }
@@ -733,14 +738,14 @@ NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,
         // whose To-Space copy equals `origExpected`.
         void *witness = (void *)(uintptr_t)curExpected;
         if (UNLIKELY(atomic_load_explicit(
-                         (_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
+                         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                          memory_order_acquire) != 0) &&
-            witness != NULL && JadeHeap_ContainsPtr(heap, witness)) {
-            uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)witness);
+            witness != NULL && HelixHeap_ContainsPtr(heap, witness)) {
+            uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)witness);
             if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
-                                     memory_order_acquire) != JADE_CSET_NONE) {
+                                     memory_order_acquire) != HELIX_CSET_NONE) {
                 void *resolved =
-                    scalanative_GC_jade_load_barrier(witness, slot);
+                    scalanative_GC_helix_load_barrier(witness, slot);
                 if ((intptr_t)(uintptr_t)resolved == origExpected) {
                     // Self-heal succeeded or resolved to origExpected: retry
                     // CAS!
@@ -756,4 +761,4 @@ NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,
     }
 }
 
-#endif // SCALANATIVE_GC_JADE
+#endif // SCALANATIVE_GC_HELIX

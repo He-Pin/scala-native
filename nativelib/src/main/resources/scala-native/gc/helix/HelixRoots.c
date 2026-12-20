@@ -1,37 +1,38 @@
-#if defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_HELIX)
 
-#include "JadeRoots.h"
-#include "JadeObject.h"
+#include "HelixRoots.h"
+#include "HelixObject.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
 
 typedef struct RootScanCtx {
-    JadeHeap *heap;
+    HelixHeap *heap;
     bool pinRegions;
     bool skipPinnedYoungRoots;
-    JadeRootObjectCallback onRoot;
+    HelixRootObjectCallback onRoot;
     void *userCtx;
 } RootScanCtx;
 
 static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
-    JadeHeap *heap = ctx->heap;
-    if (!JadeHeap_ContainsAddr(heap, word)) {
+    HelixHeap *heap = ctx->heap;
+    if (!HelixHeap_ContainsAddr(heap, word)) {
         return;
     }
     if (ctx->pinRegions) {
-        uint32_t rIdx = JadeHeap_RegionIndex(heap, word);
-        if (rIdx < JadeHeap_CommittedRegions(heap)) {
-            JadeRegion *r = &heap->regions[rIdx];
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
+        if (rIdx < HelixHeap_CommittedRegions(heap)) {
+            HelixRegion *r = &heap->regions[rIdx];
             if (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) !=
                 0) {
                 if (ctx->onRoot == NULL) {
                     return;
                 }
                 if (ctx->skipPinnedYoungRoots) {
-                    JadeRegionState st = (JadeRegionState)atomic_load_explicit(
-                        &r->state, memory_order_relaxed);
-                    if (st == JADE_REGION_YOUNG ||
-                        st == JADE_REGION_YOUNG_SURVIVOR) {
+                    HelixRegionState st =
+                        (HelixRegionState)atomic_load_explicit(
+                            &r->state, memory_order_relaxed);
+                    if (st == HELIX_REGION_YOUNG ||
+                        st == HELIX_REGION_YOUNG_SURVIVOR) {
                         // Init-Young STW marks every populated card of every
                         // cycle-pinned Young/Survivor region dirty for parallel
                         // workerYoungEvac scanning, so redundant
@@ -43,13 +44,13 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
             }
         }
     }
-    Object *obj = JadeHeap_FindObjectContaining(heap, word);
+    Object *obj = HelixHeap_FindObjectContaining(heap, word);
     if (obj == NULL) {
         return;
     }
     if (ctx->pinRegions) {
-        uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
-        JadeRegion_SetCyclePinned(&heap->regions[rIdx], true);
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        HelixRegion_SetCyclePinned(&heap->regions[rIdx], true);
     }
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);
@@ -66,7 +67,7 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
 
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
         uintptr_t val = *(uintptr_t *)cur;
-        if (JadeHeap_ContainsAddr(ctx->heap, val)) {
+        if (HelixHeap_ContainsAddr(ctx->heap, val)) {
             scanConservativeWord(ctx, val);
         }
     }
@@ -88,7 +89,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
     word_t **stackBottom = thread->stackBottom;
     word_t **stackTop = NULL;
     do {
-        stackTop = JadeMutatorThread_GetStackTop(thread, false);
+        stackTop = HelixMutatorThread_GetStackTop(thread, false);
     } while (stackTop == NULL);
 
     stackBottom = (word_t **)threadStackScanBottom(thread->threadInfo, stackTop,
@@ -141,7 +142,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
     for (int i = 0; i < 3; i++) {
         if (thread->tlsSlots[i] != NULL) {
             uintptr_t val = *(uintptr_t *)thread->tlsSlots[i];
-            if (JadeHeap_ContainsAddr(ctx->heap, val)) {
+            if (HelixHeap_ContainsAddr(ctx->heap, val)) {
                 scanConservativeWord(ctx, val);
             }
         }
@@ -149,9 +150,9 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 }
 
 static void scanCustomRoots(RootScanCtx *ctx) {
-    JadeCustomRoots *roots = &ctx->heap->customRoots;
+    HelixCustomRoots *roots = &ctx->heap->customRoots;
     mutex_lock(&roots->lock);
-    for (JadeRootNode *it = roots->head; it != NULL; it = it->next) {
+    for (HelixRootNode *it = roots->head; it != NULL; it = it->next) {
         if (it->high > it->low) {
             size_t words =
                 ((uintptr_t)it->high - (uintptr_t)it->low) / sizeof(word_t);
@@ -162,15 +163,15 @@ static void scanCustomRoots(RootScanCtx *ctx) {
     mutex_unlock(&roots->lock);
 }
 
-void JadeRoots_ScanAll(JadeHeap *heap, bool pinRegions,
-                       bool skipPinnedYoungRoots, JadeRootObjectCallback onRoot,
-                       void *userCtx) {
+void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
+                        bool skipPinnedYoungRoots,
+                        HelixRootObjectCallback onRoot, void *userCtx) {
     atomic_thread_fence(memory_order_seq_cst);
     RootScanCtx ctx = {heap, pinRegions, skipPinnedYoungRoots, onRoot, userCtx};
 
-    JadeMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
+    HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);
     GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
 }
 
-#endif // SCALANATIVE_GC_JADE
+#endif // SCALANATIVE_GC_HELIX

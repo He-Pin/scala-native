@@ -1,45 +1,45 @@
-#ifndef JADE_CRDT_H
-#define JADE_CRDT_H
+#ifndef HELIX_CRDT_H
+#define HELIX_CRDT_H
 
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "JadeConstants.h"
-#include "JadeBitmap.h"
+#include "HelixConstants.h"
+#include "HelixBitmap.h"
 
 // Global Cross-Region Discover Table (CRDT) (Paper Section 3.3).
 // Maps each 512-byte card to a 32-bit atomic integer storing up to two outgoing
 // target region IDs (stored as regionId + 1 so 0 means empty).
 // When more than two distinct target regions are discovered from a card, the
-// entry transitions to JADE_CRDT_OVERFLOW (0xFFFFFFFF, i.e., -1), signaling
+// entry transitions to HELIX_CRDT_OVERFLOW (0xFFFFFFFF, i.e., -1), signaling
 // that the card must be thoroughly scanned during remembered-set building.
 // Memory overhead: 4 bytes / 512 bytes = 0.78% of heap.
 
-typedef struct JadeCRDT {
+typedef struct HelixCRDT {
     _Atomic(uint32_t) *entries;
     size_t cardCount;
-} JadeCRDT;
+} HelixCRDT;
 
-static inline size_t JadeCRDT_RequiredBytes(size_t cardCount) {
+static inline size_t HelixCRDT_RequiredBytes(size_t cardCount) {
     return cardCount * sizeof(uint32_t);
 }
 
-static inline void JadeCRDT_Init(JadeCRDT *crdt, void *memory,
-                                 size_t cardCount) {
+static inline void HelixCRDT_Init(HelixCRDT *crdt, void *memory,
+                                  size_t cardCount) {
     crdt->entries = (_Atomic(uint32_t) *)memory;
     crdt->cardCount = cardCount;
 }
 
-static inline void JadeCRDT_ClearAll(JadeCRDT *crdt) {
+static inline void HelixCRDT_ClearAll(HelixCRDT *crdt) {
     if (crdt->entries != NULL && crdt->cardCount > 0) {
         memset((void *)crdt->entries, 0, crdt->cardCount * sizeof(uint32_t));
     }
 }
 
-static inline void JadeCRDT_ClearCardRange(JadeCRDT *crdt, size_t startCard,
-                                           size_t endCard) {
+static inline void HelixCRDT_ClearCardRange(HelixCRDT *crdt, size_t startCard,
+                                            size_t endCard) {
     if (endCard > crdt->cardCount)
         endCard = crdt->cardCount;
     if (startCard < endCard) {
@@ -51,14 +51,14 @@ static inline void JadeCRDT_ClearCardRange(JadeCRDT *crdt, size_t startCard,
 // Lock-free piggyback recording during concurrent marking.
 // Records that card `cardIdx` holds an outgoing reference into
 // `targetRegionId`.
-static inline void JadeCRDT_Record(JadeCRDT *crdt, size_t cardIdx,
-                                   uint32_t targetRegionId) {
+static inline void HelixCRDT_Record(HelixCRDT *crdt, size_t cardIdx,
+                                    uint32_t targetRegionId) {
     if (cardIdx >= crdt->cardCount)
         return;
 
     // Region IDs beyond 16-bit capacity degrade cleanly to overflow (-1).
-    if (targetRegionId >= JADE_CRDT_MAX_REGIONS) {
-        atomic_store_explicit(&crdt->entries[cardIdx], JADE_CRDT_OVERFLOW,
+    if (targetRegionId >= HELIX_CRDT_MAX_REGIONS) {
+        atomic_store_explicit(&crdt->entries[cardIdx], HELIX_CRDT_OVERFLOW,
                               memory_order_relaxed);
         return;
     }
@@ -68,7 +68,7 @@ static inline void JadeCRDT_Record(JadeCRDT *crdt, size_t cardIdx,
     uint32_t cur = atomic_load_explicit(slot, memory_order_relaxed);
 
     for (;;) {
-        if (cur == JADE_CRDT_OVERFLOW) {
+        if (cur == HELIX_CRDT_OVERFLOW) {
             return;
         }
         uint16_t lane0 = (uint16_t)(cur & 0xFFFFU);
@@ -81,13 +81,13 @@ static inline void JadeCRDT_Record(JadeCRDT *crdt, size_t cardIdx,
         }
 
         uint32_t next;
-        if (lane0 == JADE_CRDT_LANE_EMPTY) {
+        if (lane0 == HELIX_CRDT_LANE_EMPTY) {
             next = (uint32_t)encoded;
-        } else if (lane1 == JADE_CRDT_LANE_EMPTY) {
+        } else if (lane1 == HELIX_CRDT_LANE_EMPTY) {
             next = (uint32_t)lane0 | ((uint32_t)encoded << 16);
         } else {
             // More than two distinct target regions -> mark overflow (-1).
-            next = JADE_CRDT_OVERFLOW;
+            next = HELIX_CRDT_OVERFLOW;
         }
 
         if (atomic_compare_exchange_weak_explicit(
@@ -97,8 +97,8 @@ static inline void JadeCRDT_Record(JadeCRDT *crdt, size_t cardIdx,
     }
 }
 
-static inline uint32_t JadeCRDT_Load(const JadeCRDT *crdt, size_t cardIdx) {
+static inline uint32_t HelixCRDT_Load(const HelixCRDT *crdt, size_t cardIdx) {
     return atomic_load_explicit(&crdt->entries[cardIdx], memory_order_acquire);
 }
 
-#endif // JADE_CRDT_H
+#endif // HELIX_CRDT_H

@@ -91,10 +91,10 @@ private[codegen] abstract class AbstractCodeGen(
 
   // By local id
   private val copies = mutable.LongMap.empty[nir.Val]
-  private val jadeFlagPtrIds = new ir.LongIntMap(32)
-  private val jadeInvariantPtrIds = new ir.LongIntMap(32)
-  private val jadeFlagLoadIds = new ir.LongIntMap(32)
-  private val jadeUnlikelyCondIds = new ir.LongIntMap(32)
+  private val helixFlagPtrIds = new ir.LongIntMap(32)
+  private val helixInvariantPtrIds = new ir.LongIntMap(32)
+  private val helixFlagLoadIds = new ir.LongIntMap(32)
+  private val helixUnlikelyCondIds = new ir.LongIntMap(32)
   private var cleanupPads = CleanupLandingPads.empty
   private val deps = mutable.Set.empty[nir.Global.Member]
   deps.sizeHint(1024)
@@ -353,31 +353,31 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
-  // Slow-path Jade barrier C entrypoints keep caller-saved registers intact
+  // Slow-path Helix barrier C entrypoints keep caller-saved registers intact
   // (`preserve_mostcc`) and are marked `cold` so inlined fast paths do not
   // spill registers across barrier checks (inspired by PR #5292).
-  // Must match `JADE_BARRIER_SLOW_PATH` in `gc/jade/JadeBarrier.h`.
+  // Must match `HELIX_BARRIER_SLOW_PATH` in `gc/helix/HelixBarrier.h`.
   private lazy val barrierPreservesMost: Boolean =
     !targetsWindows &&
       (meta.buildConfig.targetsAarch64 || meta.buildConfig.targetsX86_64)
 
-  private def isJadeColdSlowPathSymbol(mn: String): Boolean =
-    mn == "scalanative_GC_jade_load_barrier" ||
-      mn == "scalanative_GC_jade_load_barrier_fast" ||
-      mn == "scalanative_GC_jade_satb_barrier" ||
-      mn == "scalanative_GC_jade_satb_fast" ||
-      mn == "scalanative_GC_jade_card_fast" ||
-      mn == "scalanative_GC_jade_pin"
+  private def isHelixColdSlowPathSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_helix_load_barrier" ||
+      mn == "scalanative_GC_helix_load_barrier_fast" ||
+      mn == "scalanative_GC_helix_satb_barrier" ||
+      mn == "scalanative_GC_helix_satb_fast" ||
+      mn == "scalanative_GC_helix_card_fast" ||
+      mn == "scalanative_GC_helix_pin"
 
   private def callingConvForSymbol(mn: String): ir.CallingConv =
-    if (barrierPreservesMost && isJadeColdSlowPathSymbol(mn))
+    if (barrierPreservesMost && isHelixColdSlowPathSymbol(mn))
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
 
-  private def isJadeInvariantPtr(v: nir.Val): Boolean =
-    platform.useJadeGCBarriers && (v match {
+  private def isHelixInvariantPtr(v: nir.Val): Boolean =
+    platform.useHelixGCBarriers && (v match {
       case nir.Val.Local(id, _) =>
-        jadeInvariantPtrIds.get(id.id) != ir.LongIntMap.Absent
+        helixInvariantPtrIds.get(id.id) != ir.LongIntMap.Absent
       case _ => false
     })
 
@@ -405,7 +405,7 @@ private[codegen] abstract class AbstractCodeGen(
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
-    if (isDecl && isJadeColdSlowPathSymbol(mn)) {
+    if (isDecl && isHelixColdSlowPathSymbol(mn)) {
       add(ir.AttributeKind.Cold)
     }
     attrs.opt match {
@@ -1054,22 +1054,22 @@ private[codegen] abstract class AbstractCodeGen(
                   Seq(_, nir.Val.Int(fieldIdx))
                 ),
                 _
-              ) if platform.useJadeGCBarriers && g == Lower.GCJadeStateName =>
-            if (fieldIdx == 0 || fieldIdx == 1) jadeFlagPtrIds(n.id) = 1
+              ) if platform.useHelixGCBarriers && g == Lower.GCHelixStateName =>
+            if (fieldIdx == 0 || fieldIdx == 1) helixFlagPtrIds(n.id) = 1
             // Fields 3..6 (heapBase, heapSize, regionShift, csetTable) are
             // startup-immutable. Fields 7..8 (cardTable, cardTableBias) are
             // STW-swapped by the double card table and MUST NOT be marked
             // `!invariant.load` across safepoints.
             else if (fieldIdx >= 3 && fieldIdx <= 6)
-              jadeInvariantPtrIds(n.id) = 1
+              helixInvariantPtrIds(n.id) = 1
           case nir.Inst.Let(
                 n,
                 nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),
                 _
               )
-              if platform.useJadeGCBarriers &&
-                jadeFlagPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
-            jadeFlagLoadIds(n.id) = 1
+              if platform.useHelixGCBarriers &&
+                helixFlagPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
+            helixFlagLoadIds(n.id) = 1
           case nir.Inst.Let(
                 n,
                 nir.Op.Comp(
@@ -1080,9 +1080,9 @@ private[codegen] abstract class AbstractCodeGen(
                 ),
                 _
               )
-              if platform.useJadeGCBarriers &&
-                jadeFlagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
-            jadeUnlikelyCondIds(n.id) = 1
+              if platform.useHelixGCBarriers &&
+                helixFlagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
+            helixUnlikelyCondIds(n.id) = 1
           case _ => ()
         }
         collectLocalVariables(insts, debugInfo)
@@ -1112,10 +1112,10 @@ private[codegen] abstract class AbstractCodeGen(
         defnScopes = null
         this.debugInfo = DebugInfo.empty
         copies.clear()
-        jadeFlagPtrIds.clear()
-        jadeInvariantPtrIds.clear()
-        jadeFlagLoadIds.clear()
-        jadeUnlikelyCondIds.clear()
+        helixFlagPtrIds.clear()
+        helixInvariantPtrIds.clear()
+        helixFlagLoadIds.clear()
+        helixUnlikelyCondIds.clear()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -1365,8 +1365,8 @@ private[codegen] abstract class AbstractCodeGen(
       functionBuilder.condBr(value(cond), target(thenp), target(elsep))
       cond match {
         case nir.Val.Local(id, _)
-            if platform.useJadeGCBarriers &&
-              jadeUnlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
+            if platform.useHelixGCBarriers &&
+              helixUnlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
           if (unlikelyBranchWeightsNode.isNone) {
             unlikelyBranchWeightsNode = moduleBuilder.metadata.tuple(
               moduleBuilder.metadata.str("branch_weights"),
@@ -1496,7 +1496,7 @@ private[codegen] abstract class AbstractCodeGen(
             case refty: nir.Type.RefKind => loadedReferenceNodes(refty)
             case _                       => ()
           }
-          if (isJadeInvariantPtr(ptr)) {
+          if (isHelixInvariantPtr(ptr)) {
             if (invariantLoadNode.isNone)
               invariantLoadNode = moduleBuilder.metadata.inlineTuple()
             functionBuilder.attach(
@@ -1552,7 +1552,7 @@ private[codegen] abstract class AbstractCodeGen(
       constants.inlineAsm(
         gcPollType,
         "ldr x16, [$0]",
-        if (platform.useJadeGCBarriers) "r,~{x16},~{memory}" else "r,~{x16}",
+        if (platform.useHelixGCBarriers) "r,~{x16},~{memory}" else "r,~{x16}",
         sideEffect = true
       )
     )
@@ -1666,7 +1666,7 @@ private[codegen] abstract class AbstractCodeGen(
             freshLocal(types.ptr),
             volatile = true
           )
-          if (platform.useJadeGCBarriers) {
+          if (platform.useHelixGCBarriers) {
             functionBuilder.call(
               gcCompilerFenceType,
               gcCompilerFenceAsm,

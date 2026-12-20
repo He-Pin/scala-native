@@ -386,7 +386,7 @@ class LoweringTest extends CodeGenSpec {
 
   // Issue #122
   @Test def safepointPollDoesNotBreakTailCalls(): Unit =
-    for (gc <- Seq(build.GC.immix, build.GC.commix, build.GC.jade))
+    for (gc <- Seq(build.GC.immix, build.GC.commix, build.GC.helix))
       lowered(
         entry = "Main",
         sources = Map(
@@ -514,7 +514,7 @@ class LoweringTest extends CodeGenSpec {
       } finally Files.deleteIfExists(output)
   }
 
-  @Test def jadeGCEmitsLoadAndWriteBarriersOnlyForJade(): Unit = {
+  @Test def helixGCEmitsLoadAndWriteBarriersOnlyForHelix(): Unit = {
     val sources = Map(
       "Main.scala" ->
         """|final class Box(var value: AnyRef)
@@ -632,7 +632,7 @@ class LoweringTest extends CodeGenSpec {
            |  }
            |}""".stripMargin
     )
-    def countJadeCallsIn(insts: Seq[nir.Inst], sym: String): Int =
+    def countHelixCallsIn(insts: Seq[nir.Inst], sym: String): Int =
       insts.count {
         case nir.Inst.Let(
               _,
@@ -642,15 +642,18 @@ class LoweringTest extends CodeGenSpec {
           n.sig.unmangled == nir.Sig.Extern(sym)
         case _ => false
       }
-    def hasJadeCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
-      countJadeCallsIn(insts, sym) > 0
-    def hasJadeCall(defns: Seq[nir.Defn], sym: String): Boolean =
+    def hasHelixCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      countHelixCallsIn(insts, sym) > 0
+    def hasHelixCall(defns: Seq[nir.Defn], sym: String): Boolean =
       defns.exists {
-        case d: nir.Defn.Define => hasJadeCallIn(d.insts, sym)
+        case d: nir.Defn.Define => hasHelixCallIn(d.insts, sym)
         case _                  => false
       }
 
-    def countJadeStateFieldLoadsIn(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+    def countHelixStateFieldLoadsIn(
+        insts: Seq[nir.Inst],
+        fieldIdx: Int
+    ): Int = {
       val ptrIds = insts.collect {
         case nir.Inst.Let(
               n,
@@ -661,7 +664,9 @@ class LoweringTest extends CodeGenSpec {
               ),
               _
             )
-            if g.sig.unmangled == nir.Sig.Extern("scalanative_GC_jade_state") &&
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) &&
               idx == fieldIdx =>
           n
       }.toSet
@@ -672,32 +677,32 @@ class LoweringTest extends CodeGenSpec {
       }
     }
 
-    def hasJadeStateFieldLoad(defns: Seq[nir.Defn], fieldIdx: Int): Boolean =
+    def hasHelixStateFieldLoad(defns: Seq[nir.Defn], fieldIdx: Int): Boolean =
       defns.exists {
         case d: nir.Defn.Define =>
-          countJadeStateFieldLoadsIn(d.insts, fieldIdx) > 0
+          countHelixStateFieldLoadsIn(d.insts, fieldIdx) > 0
         case _ => false
       }
 
     lowered(
       entry = "Main",
       sources = sources,
-      setupConfig = _.withGC(build.GC.jade)
+      setupConfig = _.withGC(build.GC.helix)
         .withMultithreading(true)
         .withOptimize(true)
         .withSemanticsConfig(_.withStrictExternCallSemantics(true))
     ) { defns =>
       assertTrue(
-        "Jade GC must gate LVB on scalanative_GC_jade_state.evacActive fast path",
-        hasJadeStateFieldLoad(defns, 0)
+        "Helix GC must gate LVB on scalanative_GC_helix_state.evacActive fast path",
+        hasHelixStateFieldLoad(defns, 0)
       )
       assertTrue(
-        "Jade GC must emit LVB slow-path call",
-        hasJadeCall(defns, "scalanative_GC_jade_load_barrier")
+        "Helix GC must emit LVB slow-path call",
+        hasHelixCall(defns, "scalanative_GC_helix_load_barrier")
       )
       assertTrue(
-        "Jade GC must emit SATB pre-write barrier slow-path call",
-        hasJadeCall(defns, "scalanative_GC_jade_satb_barrier")
+        "Helix GC must emit SATB pre-write barrier slow-path call",
+        hasHelixCall(defns, "scalanative_GC_helix_satb_barrier")
       )
       val allocFreshInsts = mainMethod(
         defns,
@@ -705,8 +710,8 @@ class LoweringTest extends CodeGenSpec {
         Seq(nir.Rt.Object, nir.Type.Ref(nir.Global.Top("Box")))
       )
       assertFalse(
-        "Jade GC must elide write barrier on freshly allocated young Classalloc",
-        hasJadeCallIn(allocFreshInsts, "scalanative_GC_jade_satb_barrier")
+        "Helix GC must elide write barrier on freshly allocated young Classalloc",
+        hasHelixCallIn(allocFreshInsts, "scalanative_GC_helix_satb_barrier")
       )
       val allocFreshBranchInsts = mainMethod(
         defns,
@@ -719,8 +724,11 @@ class LoweringTest extends CodeGenSpec {
         )
       )
       assertFalse(
-        "Jade GC must elide write barrier on fresh young object across if/else diamond",
-        hasJadeCallIn(allocFreshBranchInsts, "scalanative_GC_jade_satb_barrier")
+        "Helix GC must elide write barrier on fresh young object across if/else diamond",
+        hasHelixCallIn(
+          allocFreshBranchInsts,
+          "scalanative_GC_helix_satb_barrier"
+        )
       )
       val allocFreshArrInsts = mainMethod(
         defns,
@@ -728,8 +736,8 @@ class LoweringTest extends CodeGenSpec {
         Seq(nir.Rt.Object, nir.Type.Array(nir.Rt.Object))
       )
       assertFalse(
-        "Jade GC must elide write barrier on freshly allocated small Arrayalloc",
-        hasJadeCallIn(allocFreshArrInsts, "scalanative_GC_jade_satb_barrier")
+        "Helix GC must elide write barrier on freshly allocated small Arrayalloc",
+        hasHelixCallIn(allocFreshArrInsts, "scalanative_GC_helix_satb_barrier")
       )
       val allocFreshDynArrInsts = mainMethod(
         defns,
@@ -737,13 +745,16 @@ class LoweringTest extends CodeGenSpec {
         Seq(nir.Type.Int, nir.Rt.Object, nir.Type.Array(nir.Rt.Object))
       )
       assertFalse(
-        "Jade GC must elide SATB on freshly allocated dynamic-length Arrayalloc",
-        hasJadeCallIn(allocFreshDynArrInsts, "scalanative_GC_jade_satb_barrier")
+        "Helix GC must elide SATB on freshly allocated dynamic-length Arrayalloc",
+        hasHelixCallIn(
+          allocFreshDynArrInsts,
+          "scalanative_GC_helix_satb_barrier"
+        )
       )
       assertEquals(
         "Dynamic-length Arrayalloc (may be humongous) must still emit branchless card mark",
         1,
-        countJadeStateFieldLoadsIn(allocFreshDynArrInsts, 8)
+        countHelixStateFieldLoadsIn(allocFreshDynArrInsts, 8)
       )
       val isBoxEmptyInsts = mainMethod(
         defns,
@@ -752,12 +763,12 @@ class LoweringTest extends CodeGenSpec {
       )
       assertFalse(
         "Null-check-only reference load must elide LVB",
-        hasJadeCallIn(isBoxEmptyInsts, "scalanative_GC_jade_load_barrier")
+        hasHelixCallIn(isBoxEmptyInsts, "scalanative_GC_helix_load_barrier")
       )
       assertEquals(
         "Null-check-only reference load must not load evacActive",
         0,
-        countJadeStateFieldLoadsIn(isBoxEmptyInsts, 0)
+        countHelixStateFieldLoadsIn(isBoxEmptyInsts, 0)
       )
       val maybeUseBoxInsts = mainMethod(
         defns,
@@ -789,7 +800,9 @@ class LoweringTest extends CodeGenSpec {
               ),
               _
             )
-            if g.sig.unmangled == nir.Sig.Extern("scalanative_GC_jade_state") =>
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) =>
           true
         case _ => false
       }
@@ -808,12 +821,12 @@ class LoweringTest extends CodeGenSpec {
       )
       assertFalse(
         "Store into array freshly returned by Arrays.copyOf must elide SATB barrier",
-        hasJadeCallIn(extendArrayInsts, "scalanative_GC_jade_satb_barrier")
+        hasHelixCallIn(extendArrayInsts, "scalanative_GC_helix_satb_barrier")
       )
       assertEquals(
         "Store into dynamic-length array returned by Arrays.copyOf must keep branchless card mark",
         1,
-        countJadeStateFieldLoadsIn(extendArrayInsts, 8)
+        countHelixStateFieldLoadsIn(extendArrayInsts, 8)
       )
       val initFromFactoryInsts = mainMethod(
         defns,
@@ -822,13 +835,16 @@ class LoweringTest extends CodeGenSpec {
       )
       assertFalse(
         "Store into fresh small young object returned by factory must elide SATB barrier",
-        hasJadeCallIn(initFromFactoryInsts, "scalanative_GC_jade_satb_barrier")
+        hasHelixCallIn(
+          initFromFactoryInsts,
+          "scalanative_GC_helix_satb_barrier"
+        )
       )
       assertEquals(
         "Store into fresh small young object returned by factory must elide card mark",
         0,
-        countJadeStateFieldLoadsIn(initFromFactoryInsts, 8) +
-          countJadeStateFieldLoadsIn(initFromFactoryInsts, 7)
+        countHelixStateFieldLoadsIn(initFromFactoryInsts, 8) +
+          countHelixStateFieldLoadsIn(initFromFactoryInsts, 7)
       )
       val initFromMaybeReuseInsts = mainMethod(
         defns,
@@ -842,15 +858,15 @@ class LoweringTest extends CodeGenSpec {
       )
       assertTrue(
         "Store into conditionally reused object must keep SATB barrier",
-        hasJadeCallIn(
+        hasHelixCallIn(
           initFromMaybeReuseInsts,
-          "scalanative_GC_jade_satb_barrier"
+          "scalanative_GC_helix_satb_barrier"
         )
       )
       assertEquals(
         "Store into conditionally reused object must keep branchless card mark",
         1,
-        countJadeStateFieldLoadsIn(initFromMaybeReuseInsts, 8)
+        countHelixStateFieldLoadsIn(initFromMaybeReuseInsts, 8)
       )
       val readOffHeapTagInsts = mainMethod(
         defns,
@@ -862,7 +878,7 @@ class LoweringTest extends CodeGenSpec {
       )
       assertFalse(
         "Closed-world off-heap-only sealed trait load must elide LVB",
-        hasJadeCallIn(readOffHeapTagInsts, "scalanative_GC_jade_load_barrier")
+        hasHelixCallIn(readOffHeapTagInsts, "scalanative_GC_helix_load_barrier")
       )
       val writeOffHeapTagInsts = mainMethod(
         defns,
@@ -875,13 +891,16 @@ class LoweringTest extends CodeGenSpec {
       )
       assertFalse(
         "Closed-world off-heap-only field store must elide SATB",
-        hasJadeCallIn(writeOffHeapTagInsts, "scalanative_GC_jade_satb_barrier")
+        hasHelixCallIn(
+          writeOffHeapTagInsts,
+          "scalanative_GC_helix_satb_barrier"
+        )
       )
       assertEquals(
         "Closed-world off-heap-only field store must elide card mark",
         0,
-        countJadeStateFieldLoadsIn(writeOffHeapTagInsts, 8) +
-          countJadeStateFieldLoadsIn(writeOffHeapTagInsts, 7)
+        countHelixStateFieldLoadsIn(writeOffHeapTagInsts, 8) +
+          countHelixStateFieldLoadsIn(writeOffHeapTagInsts, 7)
       )
       val writeOffHeapToAnyRefInsts = mainMethod(
         defns,
@@ -894,16 +913,16 @@ class LoweringTest extends CodeGenSpec {
       )
       assertTrue(
         "Storing off-heap value into AnyRef slot must still emit SATB for old value",
-        hasJadeCallIn(
+        hasHelixCallIn(
           writeOffHeapToAnyRefInsts,
-          "scalanative_GC_jade_satb_barrier"
+          "scalanative_GC_helix_satb_barrier"
         )
       )
       assertEquals(
         "Storing closed-world off-heap value into AnyRef slot must elide card mark",
         0,
-        countJadeStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 8) +
-          countJadeStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 7)
+        countHelixStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 8) +
+          countHelixStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 7)
       )
       val moduleHolderLoadDefn = defns
         .collectFirst {
@@ -916,12 +935,15 @@ class LoweringTest extends CodeGenSpec {
         .getOrElse(sys.error("missing ModuleHolder$.load"))
       assertFalse(
         "Module$.load reading pinned static root slot must elide LVB",
-        hasJadeCallIn(moduleHolderLoadDefn, "scalanative_GC_jade_load_barrier")
+        hasHelixCallIn(
+          moduleHolderLoadDefn,
+          "scalanative_GC_helix_load_barrier"
+        )
       )
       assertEquals(
         "Module$.load reading pinned static root slot must not load evacActive",
         0,
-        countJadeStateFieldLoadsIn(moduleHolderLoadDefn, 0)
+        countHelixStateFieldLoadsIn(moduleHolderLoadDefn, 0)
       )
       val swapInsts = mainMethod(
         defns,
@@ -931,12 +953,12 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Heap-guaranteed class field store must use branchless cardTableBias (field 8)",
         1,
-        countJadeStateFieldLoadsIn(swapInsts, 8)
+        countHelixStateFieldLoadsIn(swapInsts, 8)
       )
       assertEquals(
         "Heap-guaranteed class field store must not emit guarded cardTable (field 7) path",
         0,
-        countJadeStateFieldLoadsIn(swapInsts, 7)
+        countHelixStateFieldLoadsIn(swapInsts, 7)
       )
       val setBaseHolderInsts = mainMethod(
         defns,
@@ -950,12 +972,12 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Superclass of a module must NOT use branchless cardTableBias (field 8)",
         0,
-        countJadeStateFieldLoadsIn(setBaseHolderInsts, 8)
+        countHelixStateFieldLoadsIn(setBaseHolderInsts, 8)
       )
       assertEquals(
         "Superclass of a module must fall back to guarded cardTable (field 7)",
         1,
-        countJadeStateFieldLoadsIn(setBaseHolderInsts, 7)
+        countHelixStateFieldLoadsIn(setBaseHolderInsts, 7)
       )
       val setArrayElemInsts = mainMethod(
         defns,
@@ -965,7 +987,7 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Heap-guaranteed reference array store must use branchless cardTableBias (field 8)",
         1,
-        countJadeStateFieldLoadsIn(setArrayElemInsts, 8)
+        countHelixStateFieldLoadsIn(setArrayElemInsts, 8)
       )
       val readFinalTwiceInsts = mainMethod(
         defns,
@@ -979,9 +1001,9 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Repeated final val reference reads in a safepoint-free region must coalesce to 1 LVB",
         1,
-        countJadeCallsIn(
+        countHelixCallsIn(
           readFinalTwiceInsts,
-          "scalanative_GC_jade_load_barrier"
+          "scalanative_GC_helix_load_barrier"
         )
       )
       val readTwoFinalsInsts = mainMethod(
@@ -992,7 +1014,7 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Distinct reference loads in one safepoint-free interval must share 1 evacActive load",
         1,
-        countJadeStateFieldLoadsIn(readTwoFinalsInsts, 0)
+        countHelixStateFieldLoadsIn(readTwoFinalsInsts, 0)
       )
       val readAcrossCallInsts = mainMethod(
         defns,
@@ -1002,31 +1024,31 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "An intervening call must invalidate cached final val & evacActive state",
         2,
-        countJadeCallsIn(
+        countHelixCallsIn(
           readAcrossCallInsts,
-          "scalanative_GC_jade_load_barrier"
+          "scalanative_GC_helix_load_barrier"
         )
       )
       assertEquals(
         "An intervening call must reload evacActive after returning",
         2,
-        countJadeStateFieldLoadsIn(readAcrossCallInsts, 0)
+        countHelixStateFieldLoadsIn(readAcrossCallInsts, 0)
       )
-      // Under strictExternCallSemantics (PR #5540), scalanative_GC_jade_*
+      // Under strictExternCallSemantics (PR #5540), scalanative_GC_helix_*
       // helpers must NOT switch the mutator to Unmanaged mid-arraycopy.
       val arrayCopyDefns = defns.collect {
         case d: nir.Defn.Define
-            if hasJadeCallIn(d.insts, "scalanative_GC_jade_arraycopy_refs") =>
+            if hasHelixCallIn(d.insts, "scalanative_GC_helix_arraycopy_refs") =>
           d
       }
       assertTrue(
-        "Expected scalanative_GC_jade_arraycopy_refs call in lowered program",
+        "Expected scalanative_GC_helix_arraycopy_refs call in lowered program",
         arrayCopyDefns.nonEmpty
       )
       arrayCopyDefns.foreach { d =>
         assertFalse(
-          s"${d.name.show} must not switch mutator state around Jade arraycopy_refs",
-          hasJadeCallIn(d.insts, "scalanative_GC_set_mutator_thread_state")
+          s"${d.name.show} must not switch mutator state around Helix arraycopy_refs",
+          hasHelixCallIn(d.insts, "scalanative_GC_set_mutator_thread_state")
         )
       }
     }
@@ -1037,16 +1059,16 @@ class LoweringTest extends CodeGenSpec {
       setupConfig = _.withGC(build.GC.immix).withMultithreading(true)
     ) { defns =>
       assertFalse(
-        "Immix GC must not emit Jade evacActive gate",
-        hasJadeStateFieldLoad(defns, 0)
+        "Immix GC must not emit Helix evacActive gate",
+        hasHelixStateFieldLoad(defns, 0)
       )
       assertFalse(
-        "Immix GC must not emit Jade LVB",
-        hasJadeCall(defns, "scalanative_GC_jade_load_barrier")
+        "Immix GC must not emit Helix LVB",
+        hasHelixCall(defns, "scalanative_GC_helix_load_barrier")
       )
       assertFalse(
-        "Immix GC must not emit Jade SATB barrier",
-        hasJadeCall(defns, "scalanative_GC_jade_satb_barrier")
+        "Immix GC must not emit Helix SATB barrier",
+        hasHelixCall(defns, "scalanative_GC_helix_satb_barrier")
       )
     }
 
@@ -1074,7 +1096,7 @@ class LoweringTest extends CodeGenSpec {
     lowered(
       entry = "Main",
       sources = customOffHeapSources,
-      setupConfig = _.withGC(build.GC.jade)
+      setupConfig = _.withGC(build.GC.helix)
         .withMultithreading(true)
         .withOptimize(true)
     ) { defns =>
@@ -1086,12 +1108,12 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Custom off-heap object forging must disable branchless cardTableBias (field 8)",
         0,
-        countJadeStateFieldLoadsIn(setNextInsts, 8)
+        countHelixStateFieldLoadsIn(setNextInsts, 8)
       )
       assertEquals(
         "Custom off-heap object forging must fall back to guarded cardTable (field 7)",
         1,
-        countJadeStateFieldLoadsIn(setNextInsts, 7)
+        countHelixStateFieldLoadsIn(setNextInsts, 7)
       )
     }
 
@@ -1122,7 +1144,7 @@ class LoweringTest extends CodeGenSpec {
     lowered(
       entry = "Main",
       sources = doubleCardSources,
-      setupConfig = _.withGC(build.GC.jade)
+      setupConfig = _.withGC(build.GC.helix)
         .withMultithreading(true)
         .withOptimize(true)
     ) { defns =>
@@ -1135,7 +1157,7 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Safepoint-free consecutive stores must cache cardTableBias (1 load)",
         1,
-        countJadeStateFieldLoadsIn(noSpInsts, 8)
+        countHelixStateFieldLoadsIn(noSpInsts, 8)
       )
       val acrossSpInsts = mainMethod(
         defns,
@@ -1145,7 +1167,7 @@ class LoweringTest extends CodeGenSpec {
       assertEquals(
         "Stores separated by a safepoint-capable call must reload cardTableBias (2 loads)",
         2,
-        countJadeStateFieldLoadsIn(acrossSpInsts, 8)
+        countHelixStateFieldLoadsIn(acrossSpInsts, 8)
       )
     }
   }

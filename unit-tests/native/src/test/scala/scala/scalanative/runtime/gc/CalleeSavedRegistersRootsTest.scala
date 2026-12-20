@@ -17,7 +17,7 @@ class CalleeSavedRegistersRootsTest {
   @Test def objectsHeldOnlyInCalleeSavedRegistersSurviveCollection(): Unit = {
     assumeTrue(
       "requires Immix or Commix",
-      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isJade
+      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isHelix
     )
     assumeTrue("weak references", LinktimeInfo.isWeakReferenceSupported)
     assumeTrue("requires aarch64 or x86_64", Native.supported() != 0)

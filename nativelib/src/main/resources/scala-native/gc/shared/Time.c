@@ -1,7 +1,7 @@
 // Time utilities for GC - uses monotonic clocks for elapsed time measurement
 
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
-    defined(SCALANATIVE_GC_JADE) || defined(SCALANATIVE_GC_BOEHM)
+    defined(SCALANATIVE_GC_HELIX) || defined(SCALANATIVE_GC_BOEHM)
 
 #include "Time.h"
 #include <time.h>

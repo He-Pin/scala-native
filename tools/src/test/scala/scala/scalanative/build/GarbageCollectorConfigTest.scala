@@ -46,7 +46,7 @@ class GarbageCollectorConfigTest {
     )
   }
 
-  private val allGCs = Seq(GC.immix, GC.commix, GC.jade, GC.boehm, GC.none)
+  private val allGCs = Seq(GC.immix, GC.commix, GC.helix, GC.boehm, GC.none)
 
   // MemorySize
 
@@ -127,7 +127,7 @@ class GarbageCollectorConfigTest {
     )
     assertEquals(
       defines(GC.commix),
-      defines(GC.jade)
+      defines(GC.helix)
     )
     assertEquals(
       Set(
@@ -626,9 +626,9 @@ class GarbageCollectorConfigTest {
     assertThrows(classOf[IllegalArgumentException], () => LogLevel("trace"))
   }
 
-  @Test def jadeRegionSize(): Unit = {
+  @Test def helixRegionSize(): Unit = {
     for (size <- Seq(256.kb, 512.kb, 1.mb, 2.mb, 32.mb, 64.mb, 128.mb)) {
-      val resolved = resolve(GC.jade)(_.withRegionSize(size))
+      val resolved = resolve(GC.helix)(_.withRegionSize(size))
       assertValid(resolved)
       assertEquals(Some(size), resolved.values.regionSize)
       assertTrue(
@@ -639,22 +639,22 @@ class GarbageCollectorConfigTest {
     }
 
     // Large heap with 32 MB regions is valid
-    val large = resolve(GC.jade)(
+    val large = resolve(GC.helix)(
       _.withInitialHeapSize(1.gb).withMaxHeapSize(64.gb).withRegionSize(32.mb)
     )
     assertValid(large)
     assertEquals(Some(32.mb), large.values.regionSize)
 
     // Environment variable and legacy -D define work
-    val fromEnv = resolve(GC.jade, env = Map("GC_JADE_REGION_SIZE" -> "32m"))(
+    val fromEnv = resolve(GC.helix, env = Map("GC_HELIX_REGION_SIZE" -> "32m"))(
       identity
     )
     assertValid(fromEnv)
     assertEquals(Some(32.mb), fromEnv.values.regionSize)
 
     val fromDefine = resolve(
-      GC.jade,
-      compileOptions = Seq("-DGC_JADE_REGION_SIZE=64m")
+      GC.helix,
+      compileOptions = Seq("-DGC_HELIX_REGION_SIZE=64m")
     )(identity)
     assertValid(fromDefine)
     assertEquals(Some(64.mb), fromDefine.values.regionSize)
@@ -672,19 +672,19 @@ class GarbageCollectorConfigTest {
 
     // Bounds, power-of-2, and maxHeapSize >= 4 * regionSize validation
     assertIssue(
-      resolve(GC.jade)(_.withRegionSize(128.kb)),
+      resolve(GC.helix)(_.withRegionSize(128.kb)),
       "must be between 256k and 128m"
     )
     assertIssue(
-      resolve(GC.jade)(_.withRegionSize(256.mb)),
+      resolve(GC.helix)(_.withRegionSize(256.mb)),
       "must be between 256k and 128m"
     )
     assertIssue(
-      resolve(GC.jade)(_.withRegionSize(3.mb)),
+      resolve(GC.helix)(_.withRegionSize(3.mb)),
       "must be a power of 2"
     )
     assertIssue(
-      resolve(GC.jade)(_.withMaxHeapSize(64.mb).withRegionSize(32.mb)),
+      resolve(GC.helix)(_.withMaxHeapSize(64.mb).withRegionSize(32.mb)),
       "requires at least 4 regions"
     )
   }

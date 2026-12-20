@@ -1,5 +1,5 @@
-#ifndef JADE_CONSTANTS_H
-#define JADE_CONSTANTS_H
+#ifndef HELIX_CONSTANTS_H
+#define HELIX_CONSTANTS_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -53,23 +53,23 @@
 // paths: preserve_mostcc on POSIX aarch64/x86_64 prevents LLVM from spilling
 // caller-saved registers across hot allocation and barrier loops.
 #if (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
-#define JADE_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
+#define HELIX_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
 #else
-#define JADE_BARRIER_SLOW_PATH __attribute__((cold))
+#define HELIX_BARRIER_SLOW_PATH __attribute__((cold))
 #endif
 
 // Object alignment (must be >= 8 so forwarding tag 0x3 never collides).
-#define JADE_ALLOC_ALIGNMENT ((size_t)8)
-#define JADE_ALLOC_ALIGNMENT_SHIFT 3
-#define JADE_ALLOC_ALIGNMENT_MASK (~(JADE_ALLOC_ALIGNMENT - 1))
+#define HELIX_ALLOC_ALIGNMENT ((size_t)8)
+#define HELIX_ALLOC_ALIGNMENT_SHIFT 3
+#define HELIX_ALLOC_ALIGNMENT_MASK (~(HELIX_ALLOC_ALIGNMENT - 1))
 
 // Hardware coherence / spatial-prefetcher cache-line isolation size (PR #5792):
 // 128B on Apple Silicon arm64, 64B elsewhere.
-#ifndef JADE_CACHE_LINE_SIZE
+#ifndef HELIX_CACHE_LINE_SIZE
 #if defined(__APPLE__) && defined(__aarch64__)
-#define JADE_CACHE_LINE_SIZE 128
+#define HELIX_CACHE_LINE_SIZE 128
 #else
-#define JADE_CACHE_LINE_SIZE 64
+#define HELIX_CACHE_LINE_SIZE 64
 #endif
 #endif
 
@@ -80,68 +80,68 @@
 // - Non-compact header stores an 8-byte aligned Rtti* (low 3 bits = 000).
 // Tag 11 (0x3) is unused in every header mode and 8-byte aligned copies have
 // low 3 bits = 0.
-#define JADE_FORWARDING_TAG ((uintptr_t)0x3ULL)
-#define JADE_FORWARDING_MASK (~((uintptr_t)0x3ULL))
+#define HELIX_FORWARDING_TAG ((uintptr_t)0x3ULL)
+#define HELIX_FORWARDING_MASK (~((uintptr_t)0x3ULL))
 
 // Card granularity: 512 bytes (Paper Section 3.3 & 4.1).
-#define JADE_CARD_SHIFT 9
-#define JADE_CARD_SIZE ((size_t)1 << JADE_CARD_SHIFT)
+#define HELIX_CARD_SHIFT 9
+#define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)
 
 // Live/Alloc bitmap granularity: 1 bit per 8 bytes = 1.56% of heap (Paper
 // Section 3.1).
-#define JADE_BITMAP_GRANULARITY_SHIFT 3
-#define JADE_BITMAP_GRANULARITY ((size_t)1 << JADE_BITMAP_GRANULARITY_SHIFT)
+#define HELIX_BITMAP_GRANULARITY_SHIFT 3
+#define HELIX_BITMAP_GRANULARITY ((size_t)1 << HELIX_BITMAP_GRANULARITY_SHIFT)
 
 // Group-wise reclamation parameters (Paper Section 3.2 & 3.3).
-#define JADE_MAX_GROUPS 16
-#define JADE_DEFAULT_LIVE_THRESHOLD 0.85
-#define JADE_DEFAULT_YOUNG_RATIO 0.85
-#define JADE_DEFAULT_OLD_TRIGGER_RATIO 0.65
-#define JADE_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
+#define HELIX_MAX_GROUPS 16
+#define HELIX_DEFAULT_LIVE_THRESHOLD 0.85
+#define HELIX_DEFAULT_YOUNG_RATIO 0.85
+#define HELIX_DEFAULT_OLD_TRIGGER_RATIO 0.65
+#define HELIX_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
 
 // CRDT encoding: 4 bytes per 512B card = 0.78% of heap (Paper Section 3.3).
 // Each uint32_t holds up to two 16-bit target region IDs.
 // 0xFFFF = empty slot, 0xFFFFFFFF = overflow (-1, card must be rescanned).
-#define JADE_CRDT_EMPTY_ID ((uint16_t)0xFFFFU)
-#define JADE_CRDT_EMPTY_ENTRY ((uint32_t)0xFFFFFFFFU - 1U)
+#define HELIX_CRDT_EMPTY_ID ((uint16_t)0xFFFFU)
+#define HELIX_CRDT_EMPTY_ENTRY ((uint32_t)0xFFFFFFFFU - 1U)
 // Actually encode empty entry as (0xFFFF << 16 | 0xFFFF) = 0xFFFFFFFF? No!
 // Keep 0x00000000 as empty (zero-initialized mmap!) by storing (regionId + 1)
 // in each 16-bit lane, and 0xFFFFFFFF (-1) as overflow!
 // Max regions supported by 16-bit lane: 65534 (0 = empty, 1..65534 =
 // regionId+1, 0xFFFF = overflow).
-#define JADE_CRDT_LANE_EMPTY ((uint16_t)0x0000U)
-#define JADE_CRDT_OVERFLOW ((uint32_t)0xFFFFFFFFU)
-#define JADE_CRDT_MAX_REGIONS 65534U
+#define HELIX_CRDT_LANE_EMPTY ((uint16_t)0x0000U)
+#define HELIX_CRDT_OVERFLOW ((uint32_t)0xFFFFFFFFU)
+#define HELIX_CRDT_MAX_REGIONS 65534U
 
 // Region sizing: adaptive default based on max heap size, configurable via
-// GarbageCollectorConfig.withRegionSize / GC_JADE_REGION_SIZE (256 KB .. 128
+// GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE (256 KB .. 128
 // MB). 256 KB minimum keeps metadata small on compact heaps; 128 MB maximum
 // supports multi-terabyte heaps (up to 8 TB with 16-bit CRDT region IDs) and
 // reduces humongous object fragmentation on large-heap services.
-#define JADE_MIN_REGION_SHIFT 18 // 256 KB
-#define JADE_MAX_REGION_SHIFT 27 // 128 MB
-#define JADE_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
-#define JADE_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
+#define HELIX_MIN_REGION_SHIFT 18 // 256 KB
+#define HELIX_MAX_REGION_SHIFT 27 // 128 MB
+#define HELIX_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
+#define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 
 // Thread-local allocation buffers and SATB buffers.
-#define JADE_TLAB_MIN_REFILL ((size_t)16 * 1024)
-#define JADE_TLAB_MAX_REFILL ((size_t)64 * 1024)
-#define JADE_PLAB_MIN_SIZE ((size_t)4 * 1024)
-#define JADE_PLAB_SIZE ((size_t)32 * 1024)
-#define JADE_SATB_BUFFER_CAPACITY 256
+#define HELIX_TLAB_MIN_REFILL ((size_t)16 * 1024)
+#define HELIX_TLAB_MAX_REFILL ((size_t)64 * 1024)
+#define HELIX_PLAB_MIN_SIZE ((size_t)4 * 1024)
+#define HELIX_PLAB_SIZE ((size_t)32 * 1024)
+#define HELIX_SATB_BUFFER_CAPACITY 256
 
 // Generational promotion policy: objects surviving this many young cycles
 // promote to old.
-#define JADE_PROMOTION_AGE 2
+#define HELIX_PROMOTION_AGE 2
 
 // Maximum GC workers (including chasing mode burst workers).
-#define JADE_MAX_GC_THREADS 64
+#define HELIX_MAX_GC_THREADS 64
 
 // Minimum free regions kept reserved for emergency copying/promotion.
-#define JADE_MIN_FREE_RESERVE_REGIONS 2
+#define HELIX_MIN_FREE_RESERVE_REGIONS 2
 
-static inline size_t Jade_AlignUp(size_t value, size_t alignment) {
+static inline size_t Helix_AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-#endif // JADE_CONSTANTS_H
+#endif // HELIX_CONSTANTS_H

@@ -270,7 +270,7 @@ object NativeThread {
   @alwaysinline def currentNativeThread: NativeThread = TLS.currentNativeThread
 
   /** C thread locals (currentThread, currentNativeThread, currentLockStack) are
-   *  scanned directly by Jade GC at safepoints via scalanative_tls_gc_slots so
+   *  scanned directly by Helix GC at safepoints via scalanative_tls_gc_slots so
    *  short-lived virtual threads are never permanently pinned.
    */
   private[runtime] def assignCurrentThread(

@@ -251,7 +251,7 @@ sealed trait Config {
    */
   private[scalanative] lazy val useTrapBasedGCYieldPoints =
     compilerConfig.gc match {
-      case GC.Immix | GC.Commix | GC.Jade | GC.Experimental =>
+      case GC.Immix | GC.Commix | GC.Helix | GC.Experimental =>
         compilerConfig.multithreadingSupport && {
           /* GarbageCollectorConfig.trapBasedYieldPoints, else the
            * SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS environment variable.
@@ -265,11 +265,11 @@ sealed trait Config {
       case _ => false
     }
 
-  /** Whether generated code emits Jade GC read/write/SATB barriers and object
+  /** Whether generated code emits Helix GC read/write/SATB barriers and object
    *  pinning.
    */
-  private[scalanative] lazy val useJadeGCBarriers: Boolean =
-    compilerConfig.gc == GC.Jade
+  private[scalanative] lazy val useHelixGCBarriers: Boolean =
+    compilerConfig.gc == GC.Helix
 
   private[scalanative] lazy val usingCppExceptions: Boolean =
     targetsWindows || {

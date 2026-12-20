@@ -21,7 +21,7 @@ class MemoryPoolTest {
   private def pool(name: String) = pools.find(_.getName() == name).get
   private def isImmixOrCommix =
     LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix
-  private def isJade = LinktimeInfo.gc.isJade
+  private def isHelix = LinktimeInfo.gc.isHelix
   private final val MiB = 1024L * 1024L
 
   // Commix sweeps concurrently; the next collection waits for the sweep
@@ -42,8 +42,11 @@ class MemoryPoolTest {
     val names = pools.map(_.getName())
     if (isImmixOrCommix)
       assertEquals(List("Small Object Space", "Large Object Space"), names)
-    else if (isJade)
-      assertEquals(List("Jade Young Generation", "Jade Old Generation"), names)
+    else if (isHelix)
+      assertEquals(
+        List("Helix Young Generation", "Helix Old Generation"),
+        names
+      )
     else assertEquals(List("Heap"), names)
     val gcBean = ManagementFactory.getGarbageCollectorMXBeans().get(0)
     assertEquals(names, gcBean.getMemoryPoolNames().toList)
@@ -72,7 +75,7 @@ class MemoryPoolTest {
   }
 
   @Test def smallObjectsAreInTheSmallObjectSpace(): Unit = {
-    if (isJade) {
+    if (isHelix) {
       collect()
       val before = pools.map(_.getUsage().getUsed()).sum
       val retained = Array.fill(512 * 1024)(new Array[Byte](8))
@@ -139,7 +142,7 @@ class MemoryPoolTest {
   }
 
   @Test def peakIsKeptUntilReset(): Unit = {
-    val p = pools.last // Large Object Space, Jade Old Generation, or Heap
+    val p = pools.last // Large Object Space, Helix Old Generation, or Heap
     p.resetPeakUsage()
     val high = allocateAndMeasure(p)
     collect()
@@ -158,7 +161,7 @@ class MemoryPoolTest {
   @Test def collectionUsageIsKnownAfterACollection(): Unit = {
     collect()
     for (p <- pools) {
-      if (isImmixOrCommix || isJade) assertConsistent(p.getCollectionUsage())
+      if (isImmixOrCommix || isHelix) assertConsistent(p.getCollectionUsage())
       else assertNull(p.getCollectionUsage())
     }
   }

@@ -20,7 +20,7 @@
 > runHeapExhaustion
 
 # -----------------------------------------------------------------------------
-# Phase 3: Run with Jade GC
+# Phase 3: Run with Helix GC
 # -----------------------------------------------------------------------------
-> set nativeConfig ~= { _.withGC(scala.scalanative.build.GC.jade) }
+> set nativeConfig ~= { _.withGC(scala.scalanative.build.GC.helix) }
 > runHeapExhaustion

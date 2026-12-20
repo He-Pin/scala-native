@@ -1,0 +1,143 @@
+#ifndef HELIX_MUTATOR_H
+#define HELIX_MUTATOR_H
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "shared/ScalaNativeGC.h"
+#include "shared/GCTypes.h"
+#include "shared/ThreadUtil.h"
+#include "immix_commix/RegistersCapture.h"
+#include "nativeThreadTLS.h"
+#include "HelixConstants.h"
+#include "HelixRegion.h"
+
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(_WIN32)
+#define HELIX_WAKEUP_CONDVAR
+#endif
+
+// Bit 0 set in `stackTop` while a mutator transitions from Unmanaged -> Managed
+// without taking `mutatorThreadsLock` when no GC stop is active (PR #5766).
+#define HELIX_MUTATOR_ADMITTING_TAG ((intptr_t)1)
+
+// Thread-local bump allocator buffer (used for both Young TLAB and Copy PLAB).
+// Kept at exactly 32 bytes so `tlab` + cached fast-path pointers fit inside
+// the first 64-byte L1 cache line of `HelixMutatorThread`.
+typedef struct HelixAllocBuffer {
+    uintptr_t cursor;
+    uintptr_t limit;
+    uintptr_t spanStart; // base of current TLAB span for zero-cost metrics
+    uint32_t regionId;   // UINT32_MAX when none
+    uint32_t
+        nextPlabSize; // adaptive PLAB chunk size (0 => HELIX_PLAB_MIN_SIZE)
+} HelixAllocBuffer;
+
+// Thread-local SATB pre-write buffer flushed into global Old mark queue.
+typedef struct HelixSatbBuffer {
+    void *items[HELIX_SATB_BUFFER_CAPACITY];
+    size_t count;
+} HelixSatbBuffer;
+
+typedef struct HelixMutatorThread {
+    // Hot allocation cache line (bytes 0..63):
+    // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
+    // Young regions use TLAB-slice anchor bits in allocBitmap so fast-path
+    // scalanative_GC_alloc_small performs zero bitmap RMW instructions.
+    HelixAllocBuffer tlab;
+    // Per-thread flushed allocated bytes metric (TLAB deltas flushed on
+    // refill/retire; exact queries add `tlab.cursor - tlab.spanStart`).
+    atomic_uint_least64_t allocatedBytes;
+    ThreadInfo *threadInfo;
+
+    _Atomic(GC_MutatorThreadState) state;
+    atomic_intptr_t stackTop;
+    atomic_bool isWaiting;
+    atomic_bool inHost;
+    RegistersBuffer registersBuffer;
+    word_t **stackBottom;
+
+    // Copy PLABs for mutator LVB slow-path evacuation (young survivor & old
+    // copy).
+    HelixAllocBuffer youngCopyPlab;
+    HelixAllocBuffer oldCopyPlab;
+
+    // Thread-local SATB buffer for concurrent old marking.
+    HelixSatbBuffer satb;
+
+#ifdef _WIN32
+    HANDLE threadHandle;
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    HANDLE wakeupEvent;
+#endif
+#else
+    thread_t thread;
+#ifdef __linux__
+    pid_t kernelThreadId;
+#endif
+#ifdef HELIX_WAKEUP_CONDVAR
+    pthread_mutex_t wakeupLock;
+    pthread_cond_t wakeupCond;
+    bool wakeupPending;
+    bool wakeupInitialized;
+#endif
+#endif
+    // Addresses of this OS thread's managed TLS slots (currentThread,
+    // currentNativeThread, currentLockStack) for virtual-thread-safe scanning.
+    void **tlsSlots[3];
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+    uintptr_t safepointResumePc;
+#endif
+    struct HelixMutatorThread *next;
+} HelixMutatorThread;
+
+// Alias expected by shared/SafepointPollTrampoline.c
+typedef HelixMutatorThread MutatorThread;
+
+SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
+#define currentMutatorThread SN_THREAD_LOCAL(currentMutatorThread)
+extern MutatorThread *helixMutatorThreads;
+extern atomic_uint_least64_t helixExitedAllocatedBytes;
+
+void HelixMutatorThreads_Init(void);
+void HelixMutator_MarkInternalGCThread(void);
+void HelixMutatorThreads_LockRead(void);
+void HelixMutatorThreads_UnlockRead(void);
+void HelixMutatorThreads_LockWrite(void);
+void HelixMutatorThreads_UnlockWrite(void);
+void HelixMutatorThreads_AfterForkChild(void);
+
+bool HelixMutatorThread_Init(word_t **stackBottom);
+NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom);
+void HelixMutatorThread_Admit(MutatorThread *self);
+#ifndef SCALANATIVE_MULTITHREADING_ENABLED
+bool HelixMutatorThread_Rebind(word_t **stackBottom, ThreadInfo *info);
+void HelixMutatorThread_SuspendContext(MutatorThread *self);
+#endif
+void HelixMutatorThread_Delete(MutatorThread *self);
+NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
+                                             GC_MutatorThreadState newState);
+NOINLINE MutatorThread *HelixMutatorThread_Current(void);
+NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self);
+void HelixMutatorThread_ReturnToHost(MutatorThread *self);
+void HelixMutatorThread_SetThreadInfo(MutatorThread *self, ThreadInfo *info);
+
+word_t **HelixMutatorThread_GetStackTop(MutatorThread *thread,
+                                        bool allowEstimated);
+bool HelixMutatorThread_IsAtSafepoint(MutatorThread *thread);
+bool HelixMutatorThread_HasTerminated(MutatorThread *thread);
+bool HelixMutatorThread_IsAlive(MutatorThread *thread);
+void HelixMutatorThread_Reap(MutatorThread *thread);
+void HelixMutatorThread_FlushTlabMetrics(MutatorThread *thread);
+uintptr_t HelixMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
+                                                  size_t alignment);
+void HelixMutatorThread_RetireBuffers(MutatorThread *thread);
+uint64_t HelixMutatorThread_AllocatedBytesExact(const MutatorThread *thread);
+uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread);
+uint64_t HelixMutatorThreads_TotalAllocatedBytes(void);
+
+#define HelixMutatorThreads_ForEach(node)                                      \
+    for (MutatorThread *node = helixMutatorThreads; node != NULL;              \
+         node = node->next)
+
+#endif // HELIX_MUTATOR_H

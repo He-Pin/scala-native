@@ -1,4 +1,4 @@
-#if defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #if !defined(_WIN32)
 #if defined(__APPLE__)
@@ -19,9 +19,9 @@
 #endif
 #endif
 
-#include "JadeSynchronizer.h"
-#include "JadeMutator.h"
-#include "JadeHeap.h"
+#include "HelixSynchronizer.h"
+#include "HelixMutator.h"
+#include "HelixHeap.h"
 #include "shared/ScalaNativeGC.h"
 #include "shared/Settings.h"
 #include "shared/ThreadUtil.h"
@@ -37,7 +37,7 @@
 #include <string.h>
 
 #if !defined(_WIN32)
-bool JadeSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
+bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
     if (sig == SIGSEGV)
         return si_code == SEGV_ACCERR;
 #ifdef __APPLE__
@@ -57,18 +57,20 @@ bool JadeSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
 }
 #endif
 
-_Alignas(JADE_CACHE_LINE_SIZE) atomic_bool JadeSynchronizer_stopThreads = false;
-_Alignas(JADE_CACHE_LINE_SIZE) static mutex_t synchronizerLock;
+_Alignas(HELIX_CACHE_LINE_SIZE)
+    atomic_bool HelixSynchronizer_stopThreads = false;
+_Alignas(HELIX_CACHE_LINE_SIZE) static mutex_t synchronizerLock;
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 
-_Alignas(JADE_CACHE_LINE_SIZE) atomic_int JadeSynchronizer_lifecycleWaiters = 0;
+_Alignas(HELIX_CACHE_LINE_SIZE)
+    atomic_int HelixSynchronizer_lifecycleWaiters = 0;
 
 static void diagnoseStuckThreads(MutatorThread *self, int activeCount) {
-    GC_LOG_WARN("Jade GC: %d thread(s) not reaching safepoint:", activeCount);
-    JadeMutatorThreads_ForEach(thread) {
-        if (thread != self && !JadeMutatorThread_IsAtSafepoint(thread)) {
-            bool alive = JadeMutatorThread_IsAlive(thread);
+    GC_LOG_WARN("Helix GC: %d thread(s) not reaching safepoint:", activeCount);
+    HelixMutatorThreads_ForEach(thread) {
+        if (thread != self && !HelixMutatorThread_IsAtSafepoint(thread)) {
+            bool alive = HelixMutatorThread_IsAlive(thread);
             GC_MutatorThreadState state =
                 atomic_load_explicit(&thread->state, memory_order_acquire);
 #ifdef _WIN32
@@ -105,7 +107,7 @@ static void waitForResumption(MutatorThread *selfThread);
 #endif
 #if __has_include("../../SignalDiagnostics.h")
 #include "../../SignalDiagnostics.h"
-#define JADE_HAS_SHARED_SIGNAL_DIAGNOSTICS 1
+#define HELIX_HAS_SHARED_SIGNAL_DIAGNOSTICS 1
 #endif
 #endif
 
@@ -126,7 +128,7 @@ static bool isTrapFault(const void *faultAddress, MutatorThread *self) {
 }
 
 #ifdef _WIN32
-static LONG WINAPI JadeSafepointTrapHandler(EXCEPTION_POINTERS *ex) {
+static LONG WINAPI HelixSafepointTrapHandler(EXCEPTION_POINTERS *ex) {
     EXCEPTION_RECORD *record = ex->ExceptionRecord;
     if (record->ExceptionFlags == 0 &&
         record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
@@ -166,21 +168,21 @@ static struct sigaction *previousHandlerFor(int sig) {
     return NULL;
 }
 
-#ifndef JADE_HAS_SHARED_SIGNAL_DIAGNOSTICS
+#ifndef HELIX_HAS_SHARED_SIGNAL_DIAGNOSTICS
 // Async-signal-safe fatal signal reporter matching PR #5082
 // SignalDiagnostics.c: zero heap allocation, zero stdio locks, zero unwinding;
 // writes bounded record directly to STDERR_FILENO, restores SIG_DFL, unblocks,
 // and re-raises `sig` so the OS preserves the original signal exit status and
 // core dump.
-static atomic_flag jadeSignalReporting = ATOMIC_FLAG_INIT;
+static atomic_flag helixSignalReporting = ATOMIC_FLAG_INIT;
 
-static char *jadeSigText(char *p, const char *s) {
+static char *helixSigText(char *p, const char *s) {
     while (*s)
         *p++ = *s++;
     return p;
 }
 
-static char *jadeSigNumber(char *p, uintptr_t value, unsigned base) {
+static char *helixSigNumber(char *p, uintptr_t value, unsigned base) {
     char digits[sizeof(uintptr_t) * 8];
     unsigned n = 0;
     do {
@@ -192,14 +194,14 @@ static char *jadeSigNumber(char *p, uintptr_t value, unsigned base) {
     return p;
 }
 
-static char *jadeSigHexField(char *p, const char *name, uintptr_t value) {
-    return jadeSigNumber(jadeSigText(jadeSigText(p, name), "0x"), value, 16);
+static char *helixSigHexField(char *p, const char *name, uintptr_t value) {
+    return helixSigNumber(helixSigText(helixSigText(p, name), "0x"), value, 16);
 }
 
 __attribute__((noreturn)) static void
-jadeSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
-                const void *trap, bool stopping) {
-    if (atomic_flag_test_and_set_explicit(&jadeSignalReporting,
+helixSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
+                 const void *trap, bool stopping) {
+    if (atomic_flag_test_and_set_explicit(&helixSignalReporting,
                                           memory_order_relaxed)) {
         _exit(128 + sig);
     }
@@ -221,37 +223,38 @@ jadeSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
 #endif
     }
     char buffer[1024];
-    char *p = jadeSigText(buffer, "ScalaNative: fatal signal=");
-    p = jadeSigNumber(p, (unsigned)sig, 10);
-    p = jadeSigText(p, " code=");
+    char *p = helixSigText(buffer, "ScalaNative: fatal signal=");
+    p = helixSigNumber(p, (unsigned)sig, 10);
+    p = helixSigText(p, " code=");
     int code = info != NULL ? info->si_code : 0;
     if (code < 0)
-        p = jadeSigText(p, "-");
-    p = jadeSigNumber(
+        p = helixSigText(p, "-");
+    p = helixSigNumber(
         p, code < 0 ? (uintptr_t)(-(intptr_t)code) : (uintptr_t)code, 10);
     bool fromSender = (code == SI_USER || code == SI_QUEUE);
 #ifdef SI_TKILL
     fromSender = fromSender || (code == SI_TKILL);
 #endif
     if (info != NULL && fromSender) {
-        p = jadeSigNumber(jadeSigText(p, " sender_pid="),
-                          (uintptr_t)info->si_pid, 10);
-        p = jadeSigNumber(jadeSigText(p, " sender_uid="),
-                          (uintptr_t)info->si_uid, 10);
+        p = helixSigNumber(helixSigText(p, " sender_pid="),
+                           (uintptr_t)info->si_pid, 10);
+        p = helixSigNumber(helixSigText(p, " sender_uid="),
+                           (uintptr_t)info->si_uid, 10);
     } else if (info != NULL && code > 0 && (sig == SIGSEGV || sig == SIGBUS)) {
-        p = jadeSigHexField(p, " address=", (uintptr_t)info->si_addr);
+        p = helixSigHexField(p, " address=", (uintptr_t)info->si_addr);
     }
-    p = jadeSigHexField(p, " pc=", pc);
-    p = jadeSigHexField(p, " sp=", sp);
-    p = jadeSigNumber(jadeSigText(p, " pid="), (uintptr_t)getpid(), 10);
+    p = helixSigHexField(p, " pc=", pc);
+    p = helixSigHexField(p, " sp=", sp);
+    p = helixSigNumber(helixSigText(p, " pid="), (uintptr_t)getpid(), 10);
 #ifdef __linux__
-    p = jadeSigNumber(jadeSigText(p, " tid="), (uintptr_t)syscall(SYS_gettid),
-                      10);
+    p = helixSigNumber(helixSigText(p, " tid="), (uintptr_t)syscall(SYS_gettid),
+                       10);
 #endif
-    p = jadeSigHexField(p, " mutator=", (uintptr_t)mutator);
-    p = jadeSigHexField(p, " trap=", (uintptr_t)trap);
-    p = jadeSigNumber(jadeSigText(p, " gc_stopping="), (uintptr_t)stopping, 10);
-    p = jadeSigText(p, "\n");
+    p = helixSigHexField(p, " mutator=", (uintptr_t)mutator);
+    p = helixSigHexField(p, " trap=", (uintptr_t)trap);
+    p = helixSigNumber(helixSigText(p, " gc_stopping="), (uintptr_t)stopping,
+                       10);
+    p = helixSigText(p, "\n");
     ssize_t written = write(STDERR_FILENO, buffer, (size_t)(p - buffer));
     (void)written;
 
@@ -269,7 +272,7 @@ jadeSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
 }
 #endif
 
-static void JadeSafepointTrapHandler(int sig, siginfo_t *siginfo, void *uap) {
+static void HelixSafepointTrapHandler(int sig, siginfo_t *siginfo, void *uap) {
     int old_errno = errno;
     if (isSelfSentSignal(siginfo) ||
         (isSafepointTrapSignal(sig) && siginfo != NULL &&
@@ -283,7 +286,7 @@ static void JadeSafepointTrapHandler(int sig, siginfo_t *siginfo, void *uap) {
     // (SEGV_ACCERR / BUS_ACCERR) on the armed trap page. SEGV_MAPERR and
     // software signals (SI_USER / SI_QUEUE / SI_TKILL) are never safepoints.
     if (siginfo != NULL &&
-        JadeSynchronizer_IsAccessPermissionFault(sig, siginfo->si_code) &&
+        HelixSynchronizer_IsAccessPermissionFault(sig, siginfo->si_code) &&
         isTrapFault(siginfo->si_addr, self)) {
         if (!scalanative_gc_safepoint_prepare_redirect(uap, self)) {
             Synchronizer_yield();
@@ -296,7 +299,7 @@ static void JadeSafepointTrapHandler(int sig, siginfo_t *siginfo, void *uap) {
     if (prev != NULL && prev->sa_handler != NULL) {
         void *h = prev->sa_handler;
         if (h != SIG_DFL && h != SIG_IGN && h != SIG_ERR &&
-            h != (void *)JadeSafepointTrapHandler) {
+            h != (void *)HelixSafepointTrapHandler) {
             if (prev->sa_flags & SA_SIGINFO) {
                 void (*fn)(int, siginfo_t *, void *) =
                     (void (*)(int, siginfo_t *, void *))prev->sa_sigaction;
@@ -313,33 +316,33 @@ static void JadeSafepointTrapHandler(int sig, siginfo_t *siginfo, void *uap) {
         }
     }
 
-    bool stopping = atomic_load_explicit(&JadeSynchronizer_stopThreads,
+    bool stopping = atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                          memory_order_relaxed);
-#ifdef JADE_HAS_SHARED_SIGNAL_DIAGNOSTICS
+#ifdef HELIX_HAS_SHARED_SIGNAL_DIAGNOSTICS
     scalanative_signal_fatal(sig, siginfo, uap, self,
                              (const void *)scalanative_GC_yieldpoint_trap,
                              stopping);
 #else
-    jadeSignalFatal(sig, siginfo, uap, self,
-                    (const void *)scalanative_GC_yieldpoint_trap, stopping);
+    helixSignalFatal(sig, siginfo, uap, self,
+                     (const void *)scalanative_GC_yieldpoint_trap, stopping);
 #endif
 }
 #endif
 
 static void setupTrapHandler(void) {
 #ifdef _WIN32
-    if (AddVectoredExceptionHandler(1, &JadeSafepointTrapHandler) == NULL) {
-        GC_LOG_ERROR("Jade GC: Cannot setup safepoint handler");
+    if (AddVectoredExceptionHandler(1, &HelixSafepointTrapHandler) == NULL) {
+        GC_LOG_ERROR("Helix GC: Cannot setup safepoint handler");
         exit(GetLastError());
     }
 #else
     struct sigaction sa;
     memset(&sa, 0, sizeof(struct sigaction));
     sigemptyset(&sa.sa_mask);
-    sa.sa_sigaction = &JadeSafepointTrapHandler;
+    sa.sa_sigaction = &HelixSafepointTrapHandler;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     if (sigaction(SIGSEGV, &sa, &previousSigsegvHandler) == -1) {
-        GC_LOG_ERROR("Jade GC: Failed to install SIGSEGV trap handler: %s",
+        GC_LOG_ERROR("Helix GC: Failed to install SIGSEGV trap handler: %s",
                      strerror(errno));
         exit(errno);
     }
@@ -348,7 +351,7 @@ static void setupTrapHandler(void) {
     sigaddset(&trapSignals, SIGBUS);
     sigaddset(&trapSignals, SIGSEGV);
     if (sigaction(SIGBUS, &sa, &previousSigbusHandler) == -1) {
-        GC_LOG_ERROR("Jade GC: Failed to install SIGBUS trap handler: %s",
+        GC_LOG_ERROR("Helix GC: Failed to install SIGBUS trap handler: %s",
                      strerror(errno));
         exit(errno);
     }
@@ -384,7 +387,7 @@ static void resumeOneThread(MutatorThread *thread) {
 }
 
 static void suspendThreads(void) {
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, true,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
     YieldPointTrap_resetTaskMachBadAccessPorts();
 #ifdef __APPLE__
@@ -395,10 +398,10 @@ static void suspendThreads(void) {
 
 static void resumeThreads(void) {
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, false,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
-    JadeMutatorThreads_ForEach(thread) {
+    HelixMutatorThreads_ForEach(thread) {
         if (atomic_load_explicit(&thread->isWaiting, memory_order_acquire)) {
             resumeOneThread(thread);
         }
@@ -422,7 +425,7 @@ static void waitForResumption(MutatorThread *selfThread) {
     WaitForSingleObject(threadSuspensionEvent, INFINITE);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
-    while (atomic_load_explicit(&JadeSynchronizer_stopThreads,
+    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_acquire)) {
         pthread_cond_wait(&threadSuspension.resume, &threadSuspension.lock);
     }
@@ -433,11 +436,11 @@ static void waitForResumption(MutatorThread *selfThread) {
 static void suspendThreads(void) {
 #ifdef _WIN32
     ResetEvent(threadSuspensionEvent);
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, true,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, true,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
     pthread_mutex_unlock(&threadSuspension.lock);
 #endif
@@ -445,12 +448,12 @@ static void suspendThreads(void) {
 
 static void resumeThreads(void) {
 #ifdef _WIN32
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, false,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     SetEvent(threadSuspensionEvent);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, false,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     pthread_cond_broadcast(&threadSuspension.resume);
     pthread_mutex_unlock(&threadSuspension.lock);
@@ -466,12 +469,12 @@ static void afterForkChild(void) {
     pthread_mutex_init(&threadSuspension.lock, NULL);
     pthread_cond_init(&threadSuspension.resume, NULL);
 #endif
-    atomic_store_explicit(&JadeSynchronizer_stopThreads, false,
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_relaxed);
-    atomic_store_explicit(&JadeSynchronizer_lifecycleWaiters, 0,
+    atomic_store_explicit(&HelixSynchronizer_lifecycleWaiters, 0,
                           memory_order_relaxed);
-    JadeMutatorThreads_AfterForkChild();
-    JadeHeap_AfterForkChild(&jadeHeap);
+    HelixMutatorThreads_AfterForkChild();
+    HelixHeap_AfterForkChild(&helixHeap);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
@@ -483,23 +486,23 @@ static bool reapTerminated(MutatorThread *self) {
     bool reaped = false;
     for (;;) {
         MutatorThread *dead = NULL;
-        JadeMutatorThreads_ForEach(it) {
-            if (it != self && !JadeMutatorThread_IsAtSafepoint(it) &&
-                JadeMutatorThread_HasTerminated(it)) {
+        HelixMutatorThreads_ForEach(it) {
+            if (it != self && !HelixMutatorThread_IsAtSafepoint(it) &&
+                HelixMutatorThread_HasTerminated(it)) {
                 dead = it;
                 break;
             }
         }
         if (dead == NULL)
             return reaped;
-        JadeMutatorThreads_UnlockRead();
-        JadeMutatorThread_Reap(dead);
-        JadeMutatorThreads_LockRead();
+        HelixMutatorThreads_UnlockRead();
+        HelixMutatorThread_Reap(dead);
+        HelixMutatorThreads_LockRead();
         reaped = true;
     }
 }
 
-void JadeSynchronizer_Init(void) {
+void HelixSynchronizer_Init(void) {
     mutex_init(&synchronizerLock);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     cachedTrapPageSize = getPageSize();
@@ -532,30 +535,30 @@ NOINLINE void Synchronizer_yield(void) {
         return;
     if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
         GC_MutatorThreadState_Unmanaged) {
-        JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
     atomic_thread_fence(memory_order_seq_cst);
 
-    atomic_fetch_add_explicit(&JadeSynchronizer_lifecycleWaiters, 1,
+    atomic_fetch_add_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_relaxed);
     atomic_store_explicit(&self->isWaiting, true, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
 
-    while (atomic_load_explicit(&JadeSynchronizer_stopThreads,
+    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_acquire)) {
         waitForResumption(self);
     }
     atomic_store_explicit(&self->isWaiting, false, memory_order_release);
 
-    JadeMutatorThread_Admit(self);
-    atomic_fetch_sub_explicit(&JadeSynchronizer_lifecycleWaiters, 1,
+    HelixMutatorThread_Admit(self);
+    atomic_fetch_sub_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
 }
 
 static void awaitLifecycleWaiters(void) {
     uint64_t start = Time_current_millis();
-    while (atomic_load_explicit(&JadeSynchronizer_lifecycleWaiters,
+    while (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
                                 memory_order_acquire) > 0 &&
            Time_current_millis() - start < 100) {
         thread_yield();
@@ -564,12 +567,12 @@ static void awaitLifecycleWaiters(void) {
 
 static void acquireCommonLocked(bool callerIsMutator) {
     awaitLifecycleWaiters();
-    JadeMutatorThreads_LockRead();
+    HelixMutatorThreads_LockRead();
     suspendThreads();
 
     MutatorThread *self = callerIsMutator ? currentMutatorThread : NULL;
     if (self != NULL) {
-        JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
 
     uint64_t startTime = Time_current_millis();
@@ -580,8 +583,8 @@ static void acquireCommonLocked(bool callerIsMutator) {
     do {
         atomic_thread_fence(memory_order_seq_cst);
         activeThreads = 0;
-        JadeMutatorThreads_ForEach(it) {
-            if (it != self && !JadeMutatorThread_IsAtSafepoint(it)) {
+        HelixMutatorThreads_ForEach(it) {
+            if (it != self && !HelixMutatorThread_IsAtSafepoint(it)) {
                 activeThreads++;
             }
         }
@@ -597,7 +600,7 @@ static void acquireCommonLocked(bool callerIsMutator) {
             }
             if (warnMs > 0 && now - lastWarn >= warnMs) {
                 lastWarn = now;
-                GC_LOG_WARN("Jade GC: waiting for %d mutator(s) to reach "
+                GC_LOG_WARN("Helix GC: waiting for %d mutator(s) to reach "
                             "safepoint (%.1fs)",
                             activeThreads, elapsed / 1000.0);
                 diagnoseStuckThreads(self, activeThreads);
@@ -607,7 +610,7 @@ static void acquireCommonLocked(bool callerIsMutator) {
             }
             if (SharedSettings_TimeoutMs() > 0 &&
                 elapsed >= SharedSettings_TimeoutMs()) {
-                GC_LOG_ERROR("Jade GC: Fatal safepoint timeout after %.1fs",
+                GC_LOG_ERROR("Helix GC: Fatal safepoint timeout after %.1fs",
                              elapsed / 1000.0);
                 abort();
             }
@@ -619,7 +622,7 @@ static void acquireCommonLocked(bool callerIsMutator) {
     } while (activeThreads > 0);
 }
 
-bool JadeSynchronizer_Acquire(void) {
+bool HelixSynchronizer_Acquire(void) {
     if (!mutex_tryLock(&synchronizerLock)) {
         Synchronizer_yield();
         return false;
@@ -628,7 +631,7 @@ bool JadeSynchronizer_Acquire(void) {
     return true;
 }
 
-void JadeSynchronizer_AcquireBlocking(bool callerIsMutator) {
+void HelixSynchronizer_AcquireBlocking(bool callerIsMutator) {
     if (callerIsMutator) {
         while (!mutex_tryLock(&synchronizerLock)) {
             Synchronizer_yield();
@@ -639,12 +642,12 @@ void JadeSynchronizer_AcquireBlocking(bool callerIsMutator) {
     acquireCommonLocked(callerIsMutator);
 }
 
-void JadeSynchronizer_Release(bool callerIsMutator) {
+void HelixSynchronizer_Release(bool callerIsMutator) {
     MutatorThread *self = callerIsMutator ? currentMutatorThread : NULL;
 #ifdef GC_ASSERTIONS
     // PR #5766 invariant: no mutator may have entered Managed state while
-    // JadeSynchronizer_stopThreads was true during this STW pause.
-    JadeMutatorThreads_ForEach(it) {
+    // HelixSynchronizer_stopThreads was true during this STW pause.
+    HelixMutatorThreads_ForEach(it) {
         if (it != self) {
             assert(atomic_load_explicit(&it->state, memory_order_acquire) ==
                    GC_MutatorThreadState_Unmanaged);
@@ -653,43 +656,43 @@ void JadeSynchronizer_Release(bool callerIsMutator) {
 #endif
     resumeThreads();
     if (self != NULL) {
-        JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
-    JadeMutatorThreads_UnlockRead();
+    HelixMutatorThreads_UnlockRead();
     mutex_unlock(&synchronizerLock);
 }
 
 #else // !SCALANATIVE_MULTITHREADING_ENABLED
 
-void JadeSynchronizer_Init(void) { mutex_init(&synchronizerLock); }
+void HelixSynchronizer_Init(void) { mutex_init(&synchronizerLock); }
 
 NOINLINE void Synchronizer_yield(void) {}
 
-bool JadeSynchronizer_Acquire(void) {
+bool HelixSynchronizer_Acquire(void) {
     mutex_lock(&synchronizerLock);
     if (currentMutatorThread != NULL) {
-        JadeMutatorThread_SwitchState(currentMutatorThread,
-                                      GC_MutatorThreadState_Unmanaged);
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
     }
     return true;
 }
 
-void JadeSynchronizer_AcquireBlocking(bool callerIsMutator) {
+void HelixSynchronizer_AcquireBlocking(bool callerIsMutator) {
     mutex_lock(&synchronizerLock);
     if (callerIsMutator && currentMutatorThread != NULL) {
-        JadeMutatorThread_SwitchState(currentMutatorThread,
-                                      GC_MutatorThreadState_Unmanaged);
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
     }
 }
 
-void JadeSynchronizer_Release(bool callerIsMutator) {
+void HelixSynchronizer_Release(bool callerIsMutator) {
     if (callerIsMutator && currentMutatorThread != NULL) {
-        JadeMutatorThread_SwitchState(currentMutatorThread,
-                                      GC_MutatorThreadState_Managed);
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Managed);
     }
     mutex_unlock(&synchronizerLock);
 }
 
 #endif // SCALANATIVE_MULTITHREADING_ENABLED
 
-#endif // SCALANATIVE_GC_JADE
+#endif // SCALANATIVE_GC_HELIX

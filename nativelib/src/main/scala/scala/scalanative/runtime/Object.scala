@@ -13,7 +13,7 @@ private[runtime] class _Object {
 
   @inline def __hashCode(): scala.Int = {
     val ptr = castObjectToRawPtr(this)
-    if (LinktimeInfo.gc.isJade) {
+    if (LinktimeInfo.gc.isHelix) {
       if (LinktimeInfo.isCompactObjectHeadersEnabled || isMultithreadingEnabled) {
         val lw = loadInt(
           elemRawPtr(
@@ -23,8 +23,8 @@ private[runtime] class _Object {
         )
         val h = lw >>> 3
         if (h != 0 && (lw & 0x3) != 0x3) h
-        else GC.Jade.identityHashCode(ptr)
-      } else GC.Jade.identityHashCode(ptr)
+        else GC.Helix.identityHashCode(ptr)
+      } else GC.Helix.identityHashCode(ptr)
     } else {
       GC.pin(ptr)
       val addr = castRawPtrToLong(ptr)
@@ -70,9 +70,9 @@ private[runtime] class _Object {
       val src = castObjectToRawPtr(this)
       ffi.memcpy(clone, src, Intrinsics.castIntToRawSize(size))
       if (isMultithreadingEnabled ||
-          (LinktimeInfo.gc.isJade &&
+          (LinktimeInfo.gc.isHelix &&
           LinktimeInfo.isCompactObjectHeadersEnabled)) {
-        // Reset object monitor and any header-stored Jade identity hash
+        // Reset object monitor and any header-stored Helix identity hash
         storeInt(
           elemRawPtr(
             clone,
@@ -81,7 +81,7 @@ private[runtime] class _Object {
           0
         )
       }
-      if (LinktimeInfo.gc.isJade) {
+      if (LinktimeInfo.gc.isHelix) {
         GC.cloneBarrier(clone, src, Intrinsics.castIntToRawSizeUnsigned(size))
       }
       castRawPtrToObject(clone).asInstanceOf[_Object]

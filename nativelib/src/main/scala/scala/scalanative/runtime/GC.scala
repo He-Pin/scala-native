@@ -231,26 +231,26 @@ object GC {
   @name("scalanative_reachability_fence")
   private[scalanative] def reachabilityFence(obj: AnyRef): Unit = extern
 
-  /** Pins an object at its current address for moving collectors (e.g. Jade).
+  /** Pins an object at its current address for moving collectors (e.g. Helix).
    *  Code generation drops calls to this function for non-moving collectors.
    */
   @noinline
   @name("scalanative_GC_pin")
   def pin(obj: RawPtr): Unit = extern
 
-  /** Jade GC barrier-aware reference array copy (supports overlapping ranges).
+  /** Helix GC barrier-aware reference array copy (supports overlapping ranges).
    */
-  @name("scalanative_GC_jade_arraycopy_refs")
+  @name("scalanative_GC_helix_arraycopy_refs")
   private[runtime] def arraycopyRefs(
       dst: RawPtr,
       src: RawPtr,
       count: RawSize
   ): Unit = extern
 
-  /** Jade GC fused fast-path allocation + barrier-aware copy for
+  /** Helix GC fused fast-path allocation + barrier-aware copy for
    *  `Arrays.copyOf` / `copyOfRange` on reference arrays.
    */
-  @name("scalanative_GC_jade_copy_of_refs")
+  @name("scalanative_GC_helix_copy_of_refs")
   private[runtime] def copyOfRefs[T <: Array[_]](
       cls: Class[T],
       srcObj: RawPtr,
@@ -259,30 +259,30 @@ object GC {
       newLen: RawSize
   ): RawPtr = extern
 
-  /** Jade GC post-clone barrier for shallow object copies. */
+  /** Helix GC post-clone barrier for shallow object copies. */
   @noinline
-  @name("scalanative_GC_jade_clone_barrier")
+  @name("scalanative_GC_helix_clone_barrier")
   private[runtime] def cloneBarrier(
       dst: RawPtr,
       src: RawPtr,
       size: RawSize
   ): Unit = extern
 
-  /** Jade GC SATB keep-alive barrier for WeakReference/SoftReference.get(). */
+  /** Helix GC SATB keep-alive barrier for WeakReference/SoftReference.get(). */
   @noinline
-  @name("scalanative_GC_jade_satb_keep_alive")
+  @name("scalanative_GC_helix_satb_keep_alive")
   private[runtime] def satbKeepAlive(ref: RawPtr): Unit = extern
 
-  /** Concurrent WeakReference barriers under Jade GC (Paper Section 4.4). */
-  @extern object Jade {
-    @name("scalanative_GC_jade_weak_ref_get")
+  /** Concurrent WeakReference barriers under Helix GC (Paper Section 4.4). */
+  @extern object Helix {
+    @name("scalanative_GC_helix_weak_ref_get")
     private[runtime] def weakRefGet(field: RawPtr): RawPtr = extern
 
-    @name("scalanative_GC_jade_weak_ref_refers_to")
+    @name("scalanative_GC_helix_weak_ref_refers_to")
     private[runtime] def weakRefRefersTo(field: RawPtr, obj: Object): Boolean =
       extern
 
-    @name("scalanative_GC_jade_identity_hash_code")
+    @name("scalanative_GC_helix_identity_hash_code")
     private[runtime] def identityHashCode(obj: RawPtr): CInt = extern
   }
 

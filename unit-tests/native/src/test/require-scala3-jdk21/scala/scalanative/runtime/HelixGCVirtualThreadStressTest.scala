@@ -13,7 +13,7 @@ import org.junit.Test
 import scala.scalanative.junit.utils.AssumesHelper
 import scala.scalanative.meta.LinktimeInfo
 
-/** End-to-end stress test exercising Jade GC under realistic long-running
+/** End-to-end stress test exercising Helix GC under realistic long-running
  *  online service patterns:
  *    - High-rate allocation across many virtual threads (continuations +
  *      carrier migration)
@@ -23,12 +23,12 @@ import scala.scalanative.meta.LinktimeInfo
  *    - WeakReference clearing & survival
  *    - String.intern & ConcurrentHashMap concurrent graph mutation
  */
-class JadeGCVirtualThreadStressTest {
-  import JadeGCVirtualThreadStressTest._
+class HelixGCVirtualThreadStressTest {
+  import HelixGCVirtualThreadStressTest._
 
   @Test def onlineVirtualThreadsAllocationAndCompaction(): Unit = {
     AssumesHelper.assumeSupportsVirtualThreads()
-    assumeTrue("Jade GC stress test", LinktimeInfo.gc.isJade)
+    assumeTrue("Helix GC stress test", LinktimeInfo.gc.isHelix)
 
     val numVTs = 32
     val itersPerVT = 300
@@ -125,8 +125,8 @@ class JadeGCVirtualThreadStressTest {
     }
   }
 
-  @Test def weakReferenceAndStringInternUnderJade(): Unit = {
-    assumeTrue("Jade GC test", LinktimeInfo.gc.isJade)
+  @Test def weakReferenceAndStringInternUnderHelix(): Unit = {
+    assumeTrue("Helix GC test", LinktimeInfo.gc.isHelix)
 
     val strong = new PayloadNode(777, "strong", null)
     val wrStrong = new WeakReference(strong)
@@ -135,7 +135,7 @@ class JadeGCVirtualThreadStressTest {
     System.gc()
 
     assertSame(strong, wrStrong.get())
-    // String.intern must work cleanly with Jade GC
+    // String.intern must work cleanly with Helix GC
     val s1 = new String(scala.Array('j', 'a', 'd', 'e', '_', 'g', 'c')).intern()
     val s2 = new String(scala.Array('j', 'a', 'd', 'e', '_', 'g', 'c')).intern()
     assertTrue("interned strings share identity", s1 eq s2)
@@ -148,9 +148,9 @@ class JadeGCVirtualThreadStressTest {
     new WeakReference(new PayloadNode(888, "ephemeral", null))
   }
 
-  @Test def compactObjectHeadersAndContendedLazyValsUnderJade(): Unit = {
+  @Test def compactObjectHeadersAndContendedLazyValsUnderHelix(): Unit = {
     AssumesHelper.assumeSupportsVirtualThreads()
-    assumeTrue("Jade GC test", LinktimeInfo.gc.isJade)
+    assumeTrue("Helix GC test", LinktimeInfo.gc.isHelix)
 
     // Allocate back-to-back 8-byte Object instances (Compact Object Headers),
     // lock a subset with lightweight and contended monitors across virtual
@@ -204,7 +204,7 @@ class JadeGCVirtualThreadStressTest {
   }
 }
 
-object JadeGCVirtualThreadStressTest {
+object HelixGCVirtualThreadStressTest {
   final class PayloadNode(
       val id: Int,
       val label: String,

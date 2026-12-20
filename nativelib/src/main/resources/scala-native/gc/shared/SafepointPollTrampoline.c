@@ -29,9 +29,9 @@
 #endif
 
 #include "SafepointPollTrampoline.h"
-#if defined(SCALANATIVE_GC_JADE)
-#include "jade/JadeSynchronizer.h"
-#include "jade/JadeMutator.h"
+#if defined(SCALANATIVE_GC_HELIX)
+#include "helix/HelixSynchronizer.h"
+#include "helix/HelixMutator.h"
 #else
 #include "immix_commix/Synchronizer.h"
 #endif
@@ -45,10 +45,10 @@
 #elif defined(SCALANATIVE_GC_COMMIX)
 #include "commix/State.h"
 #include "commix/MutatorThread.h"
-#elif defined(SCALANATIVE_GC_JADE)
+#elif defined(SCALANATIVE_GC_HELIX)
 // Included above
 #else
-#error "SafepointPollTrampoline requires immix, commix, or jade"
+#error "SafepointPollTrampoline requires immix, commix, or helix"
 #endif
 
 void scalanative_gc_safepoint_poll_run_yield(void) { Synchronizer_yield(); }

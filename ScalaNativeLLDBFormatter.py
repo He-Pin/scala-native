@@ -2935,10 +2935,10 @@ def mutator_threads(rt):
             mutators.append(mutator)
             node = _member(node, 'next')
         return mutators
-    jade_head = _global_variable(rt.target, 'jadeMutatorThreads')
-    if jade_head is not None:
+    helix_head = _global_variable(rt.target, 'helixMutatorThreads')
+    if helix_head is not None:
         mutators = []
-        node = jade_head
+        node = helix_head
         while node is not None and node.GetValueAsUnsigned(0) and len(mutators) < 4096:
             mutators.append(node)
             node = _member(node, 'next')
@@ -2957,9 +2957,9 @@ def cmd_gc(debugger, args, exe_ctx, result):
     if mutators is None:
         raise CommandError(
             'no garbage collector state found: it is only known for Immix, Commix, '
-            'and Jade built with debug metadata')
+            'and Helix built with debug metadata')
     heap = _global_variable(target, 'heap')
-    jade_heap = _global_variable(target, 'jadeHeap') if heap is None else None
+    helix_heap = _global_variable(target, 'helixHeap') if heap is None else None
     if heap is not None:
         start = _unsigned(_member(heap, 'heapStart'))
         size = _unsigned(_member(heap, 'heapSize'))
@@ -2970,14 +2970,14 @@ def cmd_gc(debugger, args, exe_ctx, result):
         if start:
             line += ', at 0x%x' % start
         result.AppendMessage(line)
-    elif jade_heap is not None:
-        start = _unsigned(_member(jade_heap, 'heapBase'))
-        size = _unsigned(_member(jade_heap, 'heapCommittedBytes'))
-        limit = _unsigned(_member(jade_heap, 'maxHeapSize'))
-        young_gcs = _unsigned(_member(jade_heap, 'youngGcCount'))
-        old_gcs = _unsigned(_member(jade_heap, 'oldGcCount'))
-        full_gcs = _unsigned(_member(jade_heap, 'fullGcCount'))
-        line = 'Jade Heap: %.1f MB' % (size / 1048576.0)
+    elif helix_heap is not None:
+        start = _unsigned(_member(helix_heap, 'heapBase'))
+        size = _unsigned(_member(helix_heap, 'heapCommittedBytes'))
+        limit = _unsigned(_member(helix_heap, 'maxHeapSize'))
+        young_gcs = _unsigned(_member(helix_heap, 'youngGcCount'))
+        old_gcs = _unsigned(_member(helix_heap, 'oldGcCount'))
+        full_gcs = _unsigned(_member(helix_heap, 'fullGcCount'))
+        line = 'Helix Heap: %.1f MB' % (size / 1048576.0)
         if limit:
             line += ' of at most %.1f MB' % (limit / 1048576.0)
         if start:
@@ -2986,7 +2986,7 @@ def cmd_gc(debugger, args, exe_ctx, result):
             young_gcs, old_gcs, full_gcs)
         result.AppendMessage(line)
     stop = (_global_variable(target, 'Synchronizer_stopThreads')
-            or _global_variable(target, 'JadeSynchronizer_stopThreads'))
+            or _global_variable(target, 'HelixSynchronizer_stopThreads'))
     stopping = bool(_unsigned(stop)) if stop is not None else False
     result.AppendMessage('Collection in progress: %s' % (
         'yes, threads are being stopped' if stopping else 'no'))

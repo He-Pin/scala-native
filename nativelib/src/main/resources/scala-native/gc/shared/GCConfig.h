@@ -11,7 +11,7 @@
 //   Define                    Environment variable          Value
 //   INITIAL_HEAP_SIZE         GC_INITIAL_HEAP_SIZE          bytes, optional
 //   MAX_HEAP_SIZE             GC_MAXIMUM_HEAP_SIZE          bytes, optional
-//   REGION_SIZE               GC_JADE_REGION_SIZE           bytes, optional
+//   REGION_SIZE               GC_HELIX_REGION_SIZE           bytes, optional
 //   THREAD_HEAP_BLOCK_SIZE    GC_THREAD_HEAP_BLOCK_SIZE     bytes
 //   THREADS                   GC_NPROCS                     int, optional
 //   TIME_RATIO                GC_TIME_RATIO                 double
@@ -34,7 +34,7 @@
 #endif
 
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
-    defined(SCALANATIVE_GC_JADE)
+    defined(SCALANATIVE_GC_HELIX)
 #if !defined(SCALANATIVE_GC_CONFIG_TIME_RATIO) ||                              \
     !defined(SCALANATIVE_GC_CONFIG_MAX_FREE_RATIO) ||                          \
     !defined(SCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS) ||                         \
@@ -45,7 +45,7 @@
 #endif
 #endif
 
-#if defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_HELIX)
 #if !defined(SCALANATIVE_GC_CONFIG_FREE_RATIO)
 #error                                                                         \
     "SCALANATIVE_GC_CONFIG_FREE_RATIO has to be defined by the Scala Native build tools"

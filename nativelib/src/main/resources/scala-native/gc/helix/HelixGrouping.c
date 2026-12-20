@@ -1,6 +1,6 @@
-#if defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_HELIX)
 
-#include "JadeGrouping.h"
+#include "HelixGrouping.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,12 +23,12 @@ static int compareTrackedRegionByLiveBytes(const void *a, const void *b) {
     return 0;
 }
 
-void JadeGroupPlan_Init(JadeGroupPlan *plan) {
-    memset(plan, 0, sizeof(JadeGroupPlan));
+void HelixGroupPlan_Init(HelixGroupPlan *plan) {
+    memset(plan, 0, sizeof(HelixGroupPlan));
 }
 
-void JadeGroupPlan_Reset(JadeGroupPlan *plan) {
-    for (uint32_t i = 0; i < JADE_MAX_GROUPS; i++) {
+void HelixGroupPlan_Reset(HelixGroupPlan *plan) {
+    for (uint32_t i = 0; i < HELIX_MAX_GROUPS; i++) {
         plan->groups[i].count = 0;
         plan->groups[i].totalLiveBytes = 0;
     }
@@ -37,8 +37,8 @@ void JadeGroupPlan_Reset(JadeGroupPlan *plan) {
     plan->estimatedFreeBytes = 0;
 }
 
-void JadeGroupPlan_Destroy(JadeGroupPlan *plan) {
-    for (uint32_t i = 0; i < JADE_MAX_GROUPS; i++) {
+void HelixGroupPlan_Destroy(HelixGroupPlan *plan) {
+    for (uint32_t i = 0; i < HELIX_MAX_GROUPS; i++) {
         free(plan->groups[i].regionIds);
         plan->groups[i].regionIds = NULL;
         plan->groups[i].capacity = 0;
@@ -49,8 +49,8 @@ void JadeGroupPlan_Destroy(JadeGroupPlan *plan) {
     plan->totalSelectedRegions = 0;
 }
 
-static void JadeGroup_Add(JadeGroup *group, uint32_t regionId,
-                          size_t liveBytes) {
+static void HelixGroup_Add(HelixGroup *group, uint32_t regionId,
+                           size_t liveBytes) {
     if (group->count == group->capacity) {
         uint32_t newCap = group->capacity == 0 ? 16U : group->capacity * 2U;
         uint32_t *buf =
@@ -66,7 +66,7 @@ static void JadeGroup_Add(JadeGroup *group, uint32_t regionId,
 }
 
 // Paper Section 4.2, Algorithm 2: Estimating free space size for collection.
-size_t JadeGrouping_EstimateFreeSpace(const JadeGroupingInput *input) {
+size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input) {
     double freeSpace =
         (double)input->freeRegionCount * (double)input->regionSize;
     double promoBytes =
@@ -93,16 +93,16 @@ size_t JadeGrouping_EstimateFreeSpace(const JadeGroupingInput *input) {
 }
 
 // Paper Section 3.2, Algorithm 1: Constructing collection groups.
-void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
-                                  JadeGroupPlan *plan) {
-    JadeGroupPlan_Reset(plan);
+void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
+                                   HelixGroupPlan *plan) {
+    HelixGroupPlan_Reset(plan);
 
     uint32_t regionCount = input->regionCount;
     size_t regionSize = input->regionSize;
     double threshold = input->liveThreshold;
     uint32_t maxGroups = input->maxGroups;
-    if (maxGroups == 0 || maxGroups > JADE_MAX_GROUPS) {
-        maxGroups = JADE_MAX_GROUPS;
+    if (maxGroups == 0 || maxGroups > HELIX_MAX_GROUPS) {
+        maxGroups = HELIX_MAX_GROUPS;
     }
 
     TrackedRegionEntry *tracked =
@@ -115,14 +115,14 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
     // Lines 1-6: Collect eligible old regions whose live ratio < threshold and
     // that are not pinned.
     for (uint32_t i = 0; i < regionCount; i++) {
-        JadeRegion *r = &input->regions[i];
+        HelixRegion *r = &input->regions[i];
         if (atomic_load_explicit(&r->state, memory_order_acquire) !=
-            JADE_REGION_OLD) {
+            HELIX_REGION_OLD) {
             atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
             continue;
         }
         atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
-        if (JadeRegion_IsPinned(r)) {
+        if (HelixRegion_IsPinned(r)) {
             continue;
         }
         size_t liveBytes =
@@ -156,7 +156,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
           compareTrackedRegionByLiveBytes);
 
     // Line 9: Estimate free bytes available for the first group's evacuation.
-    size_t estimatedFreeBytes = JadeGrouping_EstimateFreeSpace(input);
+    size_t estimatedFreeBytes = HelixGrouping_EstimateFreeSpace(input);
     plan->estimatedFreeBytes = estimatedFreeBytes;
     if (estimatedFreeBytes == 0) {
         free(tracked);
@@ -170,7 +170,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
     bool needHandOverHandScale = false;
 
     while (cursor < trackedCount && plan->groupCount < maxGroups) {
-        JadeGroup *group = &plan->groups[plan->groupCount];
+        HelixGroup *group = &plan->groups[plan->groupCount];
         group->count = 0;
         group->totalLiveBytes = 0;
 
@@ -186,7 +186,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
                     // free region so we still reclaim garbage.
                     if (group->count == 0 && entry.liveBytes <= regionSize &&
                         input->freeRegionCount > 0) {
-                        JadeGroup_Add(group, entry.id, entry.liveBytes);
+                        HelixGroup_Add(group, entry.id, entry.liveBytes);
                         atomic_store_explicit(&input->regions[entry.id].groupId,
                                               0, memory_order_release);
                         cursor++;
@@ -195,7 +195,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
                     break;
                 }
                 remainingFree = nextFree;
-                JadeGroup_Add(group, entry.id, entry.liveBytes);
+                HelixGroup_Add(group, entry.id, entry.liveBytes);
                 atomic_store_explicit(&input->regions[entry.id].groupId, 0,
                                       memory_order_release);
                 cursor++;
@@ -213,7 +213,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
             // maxGroups.
             while (group->count < groupSize && cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor++];
-                JadeGroup_Add(group, entry.id, entry.liveBytes);
+                HelixGroup_Add(group, entry.id, entry.liveBytes);
                 atomic_store_explicit(&input->regions[entry.id].groupId,
                                       (int8_t)plan->groupCount,
                                       memory_order_release);
@@ -237,7 +237,7 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
                 remainingFree -= (int64_t)entry.liveBytes;
                 if (remainingFree < 0)
                     remainingFree = 0;
-                JadeGroup_Add(group, entry.id, entry.liveBytes);
+                HelixGroup_Add(group, entry.id, entry.liveBytes);
                 atomic_store_explicit(&input->regions[entry.id].groupId,
                                       (int8_t)plan->groupCount,
                                       memory_order_release);
@@ -258,4 +258,4 @@ void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
     free(tracked);
 }
 
-#endif // SCALANATIVE_GC_JADE
+#endif // SCALANATIVE_GC_HELIX

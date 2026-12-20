@@ -38,11 +38,11 @@ object Proxy {
     GC.WeakSlots.unregister(slots)
   def GC_pin(obj: RawPtr): Unit = GC.pin(obj)
   def GC_satbKeepAlive(ref: RawPtr): Unit = GC.satbKeepAlive(ref)
-  def GC_Jade_weakRefGet(field: RawPtr): AnyRef =
-    Intrinsics.castRawPtrToObject(GC.Jade.weakRefGet(field))
-  def GC_Jade_weakRefRefersTo(field: RawPtr, obj: AnyRef): Boolean =
-    GC.Jade.weakRefRefersTo(field, obj)
-  @alwaysinline def GC_Jade_copyOfObjectArray(
+  def GC_Helix_weakRefGet(field: RawPtr): AnyRef =
+    Intrinsics.castRawPtrToObject(GC.Helix.weakRefGet(field))
+  def GC_Helix_weakRefRefersTo(field: RawPtr, obj: AnyRef): Boolean =
+    GC.Helix.weakRefRefersTo(field, obj)
+  @alwaysinline def GC_Helix_copyOfObjectArray(
       original: scala.Array[AnyRef],
       srcPos: Int,
       copyLength: Int,
@@ -61,7 +61,7 @@ object Proxy {
       )
       .asInstanceOf[scala.Array[AnyRef]]
   }
-  @alwaysinline def GC_Jade_identityHashCode(obj: AnyRef): Int =
+  @alwaysinline def GC_Helix_identityHashCode(obj: AnyRef): Int =
     if (obj == null) 0
     else if (LinktimeInfo.isCompactObjectHeadersEnabled ||
         LinktimeInfo.isMultithreadingEnabled) {
@@ -76,8 +76,8 @@ object Proxy {
       )
       val h = lw >>> 3
       if (h != 0 && (lw & 0x3) != 0x3) h
-      else GC.Jade.identityHashCode(ptr)
-    } else GC.Jade.identityHashCode(Intrinsics.castObjectToRawPtr(obj))
+      else GC.Helix.identityHashCode(ptr)
+    } else GC.Helix.identityHashCode(Intrinsics.castObjectToRawPtr(obj))
 
   def stringListSection(): RawPtr = StaticRoots.stringListSection()
 

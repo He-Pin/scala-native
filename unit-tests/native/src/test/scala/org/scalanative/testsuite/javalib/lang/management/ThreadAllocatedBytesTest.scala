@@ -21,9 +21,9 @@ object ThreadAllocatedBytesTest {
   final class TwoLongs(val a: Long, val b: Long)
 
   private def ptrSize = castRawSizeToInt(sizeOf[RawPtr])
-  // Immix, Commix and Boehm GC align objects to two words; Jade and none to 8 bytes
+  // Immix, Commix and Boehm GC align objects to two words; Helix and none to 8 bytes
   def alignment: Int =
-    if (LinktimeInfo.gc.isNone || LinktimeInfo.gc.isJade) 8 else 2 * ptrSize
+    if (LinktimeInfo.gc.isNone || LinktimeInfo.gc.isHelix) 8 else 2 * ptrSize
   def aligned(size: Long): Long = (size + alignment - 1) & ~(alignment - 1L)
 
   // An object without fields is only a header; arrays add length and stride

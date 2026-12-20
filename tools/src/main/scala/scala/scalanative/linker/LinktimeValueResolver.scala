@@ -29,7 +29,7 @@ private[linker] trait LinktimeValueResolver { self: Reach =>
       s"$linktimeInfo.isWeakReferenceSupported" -> {
         conf.gc == GC.Immix ||
         conf.gc == GC.Commix ||
-        conf.gc == GC.Jade ||
+        conf.gc == GC.Helix ||
         conf.gc == GC.Boehm
       },
       s"$linktimeInfo.isGCMetricsEnabled" -> GarbageCollectorConfig.Settings

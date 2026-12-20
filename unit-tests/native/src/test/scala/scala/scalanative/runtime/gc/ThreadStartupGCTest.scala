@@ -13,7 +13,7 @@ class ThreadStartupGCTest {
     assumeTrue("requires multithreading", LinktimeInfo.isMultithreadingEnabled)
     assumeTrue(
       "requires Immix or Commix",
-      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isJade
+      LinktimeInfo.gc.isImmix || LinktimeInfo.gc.isCommix || LinktimeInfo.gc.isHelix
     )
     assertEquals(
       0,

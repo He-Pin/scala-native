@@ -41,8 +41,8 @@ object System {
     Runtime.getRuntime().exit(status)
 
   def identityHashCode(x: Object): scala.Int =
-    if (LinktimeInfo.gc.isJade) {
-      Proxy.GC_Jade_identityHashCode(x)
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_identityHashCode(x)
     } else {
       val ptr = Intrinsics.castObjectToRawPtr(x)
       scala.scalanative.runtime.GC.pin(ptr)

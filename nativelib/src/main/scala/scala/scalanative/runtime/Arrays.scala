@@ -130,7 +130,7 @@ object Array {
     } else {
       val fromPtr = from.atRawUnsafe(fromPos)
       val toPtr   = to.atRawUnsafe(toPos)
-      if (LinktimeInfo.gc.isJade) {
+      if (LinktimeInfo.gc.isHelix) {
         if (to.isInstanceOf[ObjectArray]) {
           GC.arraycopyRefs(toPtr, fromPtr, castIntToRawSizeUnsigned(len))
         } else {
@@ -788,7 +788,7 @@ final class ObjectArray private () extends Array[Object] {
     val arrcls  = classOf[ObjectArray]
     val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(castRawSizeToInt(Intrinsics.sizeOf[RawPtr])))
     val src     = castObjectToRawPtr(this)
-    if (LinktimeInfo.gc.isJade) {
+    if (LinktimeInfo.gc.isHelix) {
       GC.arraycopyRefs(
         elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
         elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
@@ -836,7 +836,7 @@ object ObjectArray {
     if(length > 0) {
       val dst  = arr.atRawUnsafe(0)
       val src  = data
-      if (LinktimeInfo.gc.isJade) {
+      if (LinktimeInfo.gc.isHelix) {
         GC.arraycopyRefs(dst, src, castIntToRawSizeUnsigned(length))
       } else {
         val size = castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)

@@ -165,7 +165,7 @@ private[runtime] object LockStack {
   @alwaysinline def InitialCapacity = 8
 
   /** The identity hash code of an object, the key of its monitor. Pins `obj`
-   *  for moving GCs (Jade, Sticky Immix) when a lock inflates so its
+   *  for moving GCs (Helix, Sticky Immix) when a lock inflates so its
    *  MonitorTable key remains invariant; uncontended lightweight locks never
    *  reach here and keep their objects freely movable.
    */

@@ -33,7 +33,7 @@ private[scalanative] object Lower {
     defn => impl.onDefn(defn).asInstanceOf[nir.Defn.Define]
   }
 
-  private final case class JadeBlockState(
+  private final case class HelixBlockState(
       freshYoung: Set[nir.Local],
       freshSatbFree: Set[nir.Local],
       cachedIsEvac: Option[nir.Val],
@@ -41,9 +41,9 @@ private[scalanative] object Lower {
       cachedCardTableBias: Option[nir.Val],
       knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
   )
-  private object JadeBlockState {
-    val Empty: JadeBlockState =
-      JadeBlockState(Set.empty, Set.empty, None, None, None, Map.empty)
+  private object HelixBlockState {
+    val Empty: HelixBlockState =
+      HelixBlockState(Set.empty, Set.empty, None, None, None, Map.empty)
   }
 
   private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
@@ -85,35 +85,35 @@ private[scalanative] object Lower {
     private implicit val intrinsicMethods: util.ScopedVar[mutable.Map[nir.Local, IntrinsicCall]] = new util.ScopedVar()
     private val generateLocalVariables =
       meta.config.sourceLevelDebuggingConfig.generateLocalVariables
-    // Safepoint-free forward-CFG dataflow state for Jade AOT barrier elision
+    // Safepoint-free forward-CFG dataflow state for Helix AOT barrier elision
     // and coalescing:
-    // - `jadeFreshYoungObjects`: small heap objects allocated since the last
+    // - `helixFreshYoungObjects`: small heap objects allocated since the last
     //   safepoint-capable op (reside in mutator Young TLAB >= TAMS, freshly
     //   zeroed -> elide SATB + Card write barriers even across if/else branches)
-    // - `jadeFreshSatbFreeObjects`: any heap object/array (including dynamic
+    // - `helixFreshSatbFreeObjects`: any heap object/array (including dynamic
     //   length arrays) allocated since the last safepoint-capable op (>= TAMS,
     //   freshly zeroed -> elide SATB pre-write barrier)
-    // - `jadeCachedIsEvac` / `jadeCachedIsMarking`: dominating SSA bools for
-    //   `scalanative_GC_jade_state.{evacActive,markingActive} != 0` valid until
+    // - `helixCachedIsEvac` / `helixCachedIsMarking`: dominating SSA bools for
+    //   `scalanative_GC_helix_state.{evacActive,markingActive} != 0` valid until
     //   the next safepoint-capable op (bypasses LLVM's conservative i8 alias
     //   reloads across intervening ByteArray/card stores)
-    // - `jadeKnownFinalFields`: dominating LVB-resolved values for Scala
+    // - `helixKnownFinalFields`: dominating LVB-resolved values for Scala
     //   `final` non-volatile reference fields `(canonObj, fieldName) -> val`
-    private val jadeFreshYoungObjects = mutable.Set.empty[nir.Local]
-    private val jadeFreshSatbFreeObjects = mutable.Set.empty[nir.Local]
-    private var jadeCachedIsEvac: Option[nir.Val] = None
-    private var jadeCachedIsMarking: Option[nir.Val] = None
-    private var jadeCachedCardTableBias: Option[nir.Val] = None
-    private val jadeKnownFinalFields =
+    private val helixFreshYoungObjects = mutable.Set.empty[nir.Local]
+    private val helixFreshSatbFreeObjects = mutable.Set.empty[nir.Local]
+    private var helixCachedIsEvac: Option[nir.Val] = None
+    private var helixCachedIsMarking: Option[nir.Val] = None
+    private var helixCachedCardTableBias: Option[nir.Val] = None
+    private val helixKnownFinalFields =
       mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
-    private val jadeLocalAliases = mutable.Map.empty[nir.Local, nir.Local]
-    private val jadeBlockOutState = mutable.Map.empty[Block, JadeBlockState]
-    private var jadeCurrentBlockReachable: Boolean = false
-    private val jadeModuleSlotLocals = mutable.Set.empty[nir.Local]
-    private val jadeNullCheckOnlyLocals = mutable.Set.empty[nir.Local]
-    private val jadeNullComparedLocals = mutable.Set.empty[nir.Local]
+    private val helixLocalAliases = mutable.Map.empty[nir.Local, nir.Local]
+    private val helixBlockOutState = mutable.Map.empty[Block, HelixBlockState]
+    private var helixCurrentBlockReachable: Boolean = false
+    private val helixModuleSlotLocals = mutable.Set.empty[nir.Local]
+    private val helixNullCheckOnlyLocals = mutable.Set.empty[nir.Local]
+    private val helixNullComparedLocals = mutable.Set.empty[nir.Local]
 
-    private def jadeExternName(g: nir.Global): Option[String] = g match {
+    private def helixExternName(g: nir.Global): Option[String] = g match {
       case nir.Global.Member(_, sig) =>
         sig.unmangled match {
           case nir.Sig.Extern(name) => Some(name)
@@ -122,10 +122,10 @@ private[scalanative] object Lower {
       case _ => None
     }
 
-    private def jadeAllocCallFreshness(
+    private def helixAllocCallFreshness(
         callee: nir.Global,
         args: Seq[nir.Val]
-    ): (Boolean, Boolean) = jadeExternName(callee) match {
+    ): (Boolean, Boolean) = helixExternName(callee) match {
       case Some("scalanative_GC_alloc_small") =>
         (true, true)
       case Some("scalanative_GC_alloc") =>
@@ -147,7 +147,7 @@ private[scalanative] object Lower {
         (true, isSmallYoung)
       case Some("scalanative_GC_alloc_large") =>
         (true, false)
-      case Some("scalanative_GC_jade_copy_of_refs") =>
+      case Some("scalanative_GC_helix_copy_of_refs") =>
         val isSmallYoung = args.lift(4).exists {
           case nir.Val.Size(len) => len >= 0L && len <= 1024L
           case nir.Val.Int(len)  => len >= 0 && len <= 1024
@@ -158,43 +158,43 @@ private[scalanative] object Lower {
         (false, false)
     }
 
-    private def isJadeSafepointFreeCallee(callee: nir.Global): Boolean =
+    private def isHelixSafepointFreeCallee(callee: nir.Global): Boolean =
       callee match {
         case nir.Global.Member(_, sig)
             if sig == Lower.ObjectRttiName.sig ||
               sig == Lower.ObjectHasRttiName.sig =>
           true
         case _ =>
-          jadeExternName(callee).exists { name =>
-            name == "scalanative_GC_jade_arraycopy_refs" ||
-            name == "scalanative_GC_jade_clone_barrier" ||
+          helixExternName(callee).exists { name =>
+            name == "scalanative_GC_helix_arraycopy_refs" ||
+            name == "scalanative_GC_helix_clone_barrier" ||
             name == "memcpy" || name == "memmove" || name == "memset" ||
             name.startsWith("llvm.")
           }
       }
 
     // Whole-program residency & fresh-return scan (closed world):
-    // 1. `jadeNonHeapClasses` / `jadeHasZoneAllocatedRefArray`: classes/arrays
+    // 1. `helixNonHeapClasses` / `helixHasZoneAllocatedRefArray`: classes/arrays
     //    that may reside outside the GC heap; complement allows a branchless
     //    2-instruction card mark via `cardTableBias[slot >> 9] = 1`.
-    // 2. `jadeOffHeapOnlyTypes` / `jadeNonLoadAllocatedClasses`: reference types
+    // 2. `helixOffHeapOnlyTypes` / `helixNonLoadAllocatedClasses`: reference types
     //    whose concrete allocated subtypes in the closed world consist strictly
     //    of static off-heap objects (`isConstantModule` or `java.lang.Class`)
     //    or no allocated classes at all -> 0 LVB on loads, 0 SATB/Card on stores.
-    // 3. `jadeFreshSatbFreeReturnMethods` / `jadeFreshYoungReturnMethods`:
+    // 3. `helixFreshSatbFreeReturnMethods` / `helixFreshYoungReturnMethods`:
     //    direct-call methods proven to return a freshly allocated (`>= TAMS`)
     //    heap object/array with no intervening safepoint before `Ret` (e.g.
     //    `Arrays.copyOf`, `ObjectArray.alloc`, small factory helpers).
     private lazy val (
-      jadeNonHeapClasses: Set[nir.Global],
-      jadeHasZoneAllocatedRefArray: Boolean,
-      jadeHasCustomOffHeapObjects: Boolean,
-      jadeOffHeapOnlyTypes: Set[nir.Global],
-      jadeNonLoadAllocatedClasses: Set[nir.Global],
-      jadeFreshSatbFreeReturnMethods: Set[nir.Global],
-      jadeFreshYoungReturnMethods: Set[nir.Global]
+      helixNonHeapClasses: Set[nir.Global],
+      helixHasZoneAllocatedRefArray: Boolean,
+      helixHasCustomOffHeapObjects: Boolean,
+      helixOffHeapOnlyTypes: Set[nir.Global],
+      helixNonLoadAllocatedClasses: Set[nir.Global],
+      helixFreshSatbFreeReturnMethods: Set[nir.Global],
+      helixFreshYoungReturnMethods: Set[nir.Global]
     ) = {
-      if (!platform.useJadeGCBarriers)
+      if (!platform.useHelixGCBarriers)
         (
           Set.empty[nir.Global],
           true,
@@ -233,7 +233,7 @@ private[scalanative] object Lower {
         meta.analysis.defns.foreach {
           case d: nir.Defn.Define =>
             var mayReturnFresh = false
-            val isRefRet = isJadeReferenceType(d.ty.ret)
+            val isRefRet = isHelixReferenceType(d.ty.ret)
             d.insts.foreach {
               case nir.Inst.Let(_, nir.Op.Classalloc(clsName, zoneOpt), _) =>
                 if (d.name != clsName.member(nir.Sig.Generated("load"))) {
@@ -248,7 +248,7 @@ private[scalanative] object Lower {
                   mayReturnFresh = true
                 }
               case nir.Inst.Let(_, nir.Op.Arrayalloc(ty, _, zoneOpt), _) =>
-                if (zoneOpt.isDefined && isJadeReferenceType(ty)) {
+                if (zoneOpt.isDefined && isHelixReferenceType(ty)) {
                   zoneRefArr = true
                 } else if (zoneOpt.isEmpty && isRefRet) {
                   mayReturnFresh = true
@@ -261,7 +261,7 @@ private[scalanative] object Lower {
                 if (callee == objArrayZoneAllocName) {
                   zoneRefArr = true
                 }
-                if (jadeExternName(callee).contains("scalanative_object_set_rtti")) {
+                if (helixExternName(callee).contains("scalanative_object_set_rtti")) {
                   hasCustomOffHeapObj = true
                   zoneRefArr = true
                 }
@@ -339,8 +339,8 @@ private[scalanative] object Lower {
                         curYoung ++= py
                         first = false
                       } else {
-                        curSatb.filterInPlace(ps.contains)
-                        curYoung.filterInPlace(py.contains)
+                        curSatb --= curSatb.filterNot(ps.contains(_))
+                        curYoung --= curYoung.filterNot(py.contains(_))
                       }
                     case None =>
                       okPreds = false
@@ -372,7 +372,7 @@ private[scalanative] object Lower {
                         case _ => ()
                       }
                     case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
-                      val (allocSatb, allocYoung) = jadeAllocCallFreshness(callee, args)
+                      val (allocSatb, allocYoung) = helixAllocCallFreshness(callee, args)
                       if (allocSatb) {
                         curSatb.clear()
                         curYoung.clear()
@@ -383,7 +383,7 @@ private[scalanative] object Lower {
                         curYoung.clear()
                         curSatb += n
                         if (freshYoungRet.contains(callee)) curYoung += n
-                      } else if (!isJadeSafepointFreeCallee(callee)) {
+                      } else if (!isHelixSafepointFreeCallee(callee)) {
                         curSatb.clear()
                         curYoung.clear()
                       }
@@ -461,11 +461,11 @@ private[scalanative] object Lower {
       }
     }
 
-    private def isJadeGuaranteedInHeapClass(cls: Class): Boolean =
-      !jadeHasCustomOffHeapObjects && !jadeNonHeapClasses.contains(cls.name)
+    private def isHelixGuaranteedInHeapClass(cls: Class): Boolean =
+      !helixHasCustomOffHeapObjects && !helixNonHeapClasses.contains(cls.name)
 
-    private def isJadeOffHeapOnlyType(ty: nir.Type): Boolean =
-      if (!platform.useJadeGCBarriers) false
+    private def isHelixOffHeapOnlyType(ty: nir.Type): Boolean =
+      if (!platform.useHelixGCBarriers) false
       else
         ty match {
           case nir.Type.Unit | nir.Type.Null | nir.Type.Nothing => true
@@ -473,22 +473,22 @@ private[scalanative] object Lower {
             meta.analysis.infos.get(name) match {
               case Some(cls: Class) =>
                 !cls.allocated || (
-                  !jadeNonLoadAllocatedClasses.contains(cls.name) &&
+                  !helixNonLoadAllocatedClasses.contains(cls.name) &&
                   ((cls.isModule && cls.isConstantModule) ||
                   cls.name == nir.Rt.ClassName)
                 )
               case _ => false
             }
           case nir.Type.Ref(name, false, _) =>
-            jadeOffHeapOnlyTypes.contains(name)
+            helixOffHeapOnlyTypes.contains(name)
           case _ => false
         }
 
-    private def isJadeModuleSlotPtr(ptr: nir.Val): Boolean =
-      if (!platform.useJadeGCBarriers) false
+    private def isHelixModuleSlotPtr(ptr: nir.Val): Boolean =
+      if (!platform.useHelixGCBarriers) false
       else
         ptr match {
-          case nir.Val.Local(id, _) => jadeModuleSlotLocals.contains(id)
+          case nir.Val.Local(id, _) => helixModuleSlotLocals.contains(id)
           case nir.Val.Global(g, _) =>
             currentDefn.get.name match {
               case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
@@ -498,36 +498,36 @@ private[scalanative] object Lower {
           case _ => false
         }
 
-    private def clearJadeSafepointState(): Unit = {
-      jadeFreshYoungObjects.clear()
-      jadeFreshSatbFreeObjects.clear()
-      jadeCachedIsEvac = None
-      jadeCachedIsMarking = None
-      jadeCachedCardTableBias = None
-      jadeKnownFinalFields.clear()
+    private def clearHelixSafepointState(): Unit = {
+      helixFreshYoungObjects.clear()
+      helixFreshSatbFreeObjects.clear()
+      helixCachedIsEvac = None
+      helixCachedIsMarking = None
+      helixCachedCardTableBias = None
+      helixKnownFinalFields.clear()
     }
 
-    private def resetJadeMethodState(): Unit = {
-      clearJadeSafepointState()
-      jadeLocalAliases.clear()
-      jadeBlockOutState.clear()
-      jadeCurrentBlockReachable = false
-      jadeModuleSlotLocals.clear()
-      jadeNullCheckOnlyLocals.clear()
-      jadeNullComparedLocals.clear()
+    private def resetHelixMethodState(): Unit = {
+      clearHelixSafepointState()
+      helixLocalAliases.clear()
+      helixBlockOutState.clear()
+      helixCurrentBlockReachable = false
+      helixModuleSlotLocals.clear()
+      helixNullCheckOnlyLocals.clear()
+      helixNullComparedLocals.clear()
     }
 
-    private def initJadeMethodAnalysis(
+    private def initHelixMethodAnalysis(
         defn: nir.Defn.Define,
         insts: Seq[nir.Inst]
     ): Unit = {
-      if (!platform.useJadeGCBarriers) return
+      if (!platform.useHelixGCBarriers) return
       defn.name match {
         case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
           val expectedSlot = owner.member(nir.Sig.Generated("slot"))
           insts.foreach {
             case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Global(g, _)), _) if g == expectedSlot =>
-              jadeModuleSlotLocals += id
+              helixModuleSlotLocals += id
             case _ => ()
           }
         case _ => ()
@@ -554,11 +554,11 @@ private[scalanative] object Lower {
           case _: nir.Inst.Label            => ()
           case nir.Inst.Let(id, op, unwind) =>
             op match {
-              case nir.Op.Fieldload(ty, _, _) if isJadeReferenceType(ty) =>
+              case nir.Op.Fieldload(ty, _, _) if isHelixReferenceType(ty) =>
                 candidates += id
-              case nir.Op.Arrayload(ty, _, _) if isJadeReferenceType(ty) =>
+              case nir.Op.Arrayload(ty, _, _) if isHelixReferenceType(ty) =>
                 candidates += id
-              case nir.Op.Load(ty, _, _) if isJadeReferenceType(ty) =>
+              case nir.Op.Load(ty, _, _) if isHelixReferenceType(ty) =>
                 candidates += id
               case _ => ()
             }
@@ -572,40 +572,40 @@ private[scalanative] object Lower {
       candidates.foreach { id =>
         if (nullChecked.contains(id)) {
           if (!generateLocalVariables && !disqualified.contains(id)) {
-            jadeNullCheckOnlyLocals += id
+            helixNullCheckOnlyLocals += id
           } else {
-            jadeNullComparedLocals += id
+            helixNullComparedLocals += id
           }
         }
       }
     }
 
-    private def canonJadeLocal(v: nir.Val): Option[nir.Local] = v match {
-      case nir.Val.Local(id, _) => Some(jadeLocalAliases.getOrElse(id, id))
+    private def canonHelixLocal(v: nir.Val): Option[nir.Local] = v match {
+      case nir.Val.Local(id, _) => Some(helixLocalAliases.getOrElse(id, id))
       case _                    => None
     }
 
-    private def snapshotJadeBlockState(): JadeBlockState =
-      JadeBlockState(
-        freshYoung = jadeFreshYoungObjects.toSet,
-        freshSatbFree = jadeFreshSatbFreeObjects.toSet,
-        cachedIsEvac = jadeCachedIsEvac,
-        cachedIsMarking = jadeCachedIsMarking,
-        cachedCardTableBias = jadeCachedCardTableBias,
-        knownFinalFields = jadeKnownFinalFields.toMap
+    private def snapshotHelixBlockState(): HelixBlockState =
+      HelixBlockState(
+        freshYoung = helixFreshYoungObjects.toSet,
+        freshSatbFree = helixFreshSatbFreeObjects.toSet,
+        cachedIsEvac = helixCachedIsEvac,
+        cachedIsMarking = helixCachedIsMarking,
+        cachedCardTableBias = helixCachedCardTableBias,
+        knownFinalFields = helixKnownFinalFields.toMap
       )
 
-    private def restoreJadeStateFromPredecessors(block: Block): Unit = {
-      clearJadeSafepointState()
+    private def restoreHelixStateFromPredecessors(block: Block): Unit = {
+      clearHelixSafepointState()
       if (block.isEntry || block.inEdges.isEmpty) return
       val edges = block.inEdges
-      var firstState: JadeBlockState = null
-      val predStates = new mutable.ArrayBuffer[JadeBlockState](edges.size)
+      var firstState: HelixBlockState = null
+      val predStates = new mutable.ArrayBuffer[HelixBlockState](edges.size)
       val it = edges.iterator
       while (it.hasNext) {
         val edge = it.next()
         if (edge.next.isInstanceOf[nir.Next.Unwind]) return
-        jadeBlockOutState.get(edge.from) match {
+        helixBlockOutState.get(edge.from) match {
           case Some(st) =>
             if (firstState == null) firstState = st
             predStates += st
@@ -625,7 +625,7 @@ private[scalanative] object Lower {
             if (!predStates(i).freshYoung.contains(id)) allHave = false
             i += 1
           }
-          if (allHave) jadeFreshYoungObjects += id
+          if (allHave) helixFreshYoungObjects += id
         }
       }
 
@@ -638,7 +638,7 @@ private[scalanative] object Lower {
             if (!predStates(i).freshSatbFree.contains(id)) allHave = false
             i += 1
           }
-          if (allHave) jadeFreshSatbFreeObjects += id
+          if (allHave) helixFreshSatbFreeObjects += id
         }
       }
 
@@ -650,7 +650,7 @@ private[scalanative] object Lower {
           if (!predStates(i).cachedIsEvac.contains(v)) allSame = false
           i += 1
         }
-        if (allSame) jadeCachedIsEvac = Some(v)
+        if (allSame) helixCachedIsEvac = Some(v)
       }
 
       // Preserve cachedIsMarking iff every predecessor shares the exact same SSA value
@@ -661,7 +661,7 @@ private[scalanative] object Lower {
           if (!predStates(i).cachedIsMarking.contains(v)) allSame = false
           i += 1
         }
-        if (allSame) jadeCachedIsMarking = Some(v)
+        if (allSame) helixCachedIsMarking = Some(v)
       }
 
       // Preserve cachedCardTableBias iff every predecessor shares the exact same SSA value
@@ -672,7 +672,7 @@ private[scalanative] object Lower {
           if (!predStates(i).cachedCardTableBias.contains(v)) allSame = false
           i += 1
         }
-        if (allSame) jadeCachedCardTableBias = Some(v)
+        if (allSame) helixCachedCardTableBias = Some(v)
       }
 
       // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
@@ -686,7 +686,7 @@ private[scalanative] object Lower {
                 allSame = false
               i += 1
             }
-            if (allSame) jadeKnownFinalFields(k) = v
+            if (allSame) helixKnownFinalFields(k) = v
         }
       }
     }
@@ -853,7 +853,7 @@ private[scalanative] object Lower {
           finally {
             blockInfo.clear()
             nullGuardedInMethod.clear()
-            resetJadeMethodState()
+            resetHelixMethodState()
           }
         }
       case _ =>
@@ -890,8 +890,8 @@ private[scalanative] object Lower {
 
     override def onInsts(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
       val defn = currentDefn.get
-      resetJadeMethodState()
-      initJadeMethodAnalysis(defn, insts)
+      resetHelixMethodState()
+      initHelixMethodAnalysis(defn, insts)
       val buf = new nir.InstructionBuilder()(fresh)
       val handlers = new nir.InstructionBuilder()(fresh)
 
@@ -983,7 +983,7 @@ private[scalanative] object Lower {
 
       val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
       currentBlock = currentDefnGraph.get.block(firstLabel)
-      jadeCurrentBlockReachable = true
+      helixCurrentBlockReachable = true
       val labelPositions = nir.LocalMap.empty[Int]
       locally {
         var position = 0
@@ -1010,8 +1010,8 @@ private[scalanative] object Lower {
           ) {
             lastScopeId = inst.scopeId
             genLet(buf, n, op)(inst.pos, lastScopeId)
-            if (platform.useJadeGCBarriers) {
-              trackJadeStateAfterOp(n, op)
+            if (platform.useHelixGCBarriers) {
+              trackHelixStateAfterOp(n, op)
             }
           }
 
@@ -1020,7 +1020,7 @@ private[scalanative] object Lower {
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
             genThrow(buf, v, unwind)(inst.pos, lastScopeId)
-            if (platform.useJadeGCBarriers) clearJadeSafepointState()
+            if (platform.useHelixGCBarriers) clearHelixSafepointState()
           }
 
         case inst @ nir.Inst.Unreachable(unwind) =>
@@ -1028,7 +1028,7 @@ private[scalanative] object Lower {
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
             genUnreachable(buf)(inst.pos)
-            if (platform.useJadeGCBarriers) clearJadeSafepointState()
+            if (platform.useHelixGCBarriers) clearHelixSafepointState()
           }
 
         case inst @ nir.Inst.Ret(v) =>
@@ -1049,7 +1049,7 @@ private[scalanative] object Lower {
             else genVal(buf, v)
           leaveEntry()
           buf += nir.Inst.Ret(retVal)
-          if (platform.useJadeGCBarriers) clearJadeSafepointState()
+          if (platform.useHelixGCBarriers) clearHelixSafepointState()
 
         case inst @ nir.Inst.Jump(next) =>
           implicit val pos: nir.SourcePosition = inst.pos
@@ -1057,22 +1057,22 @@ private[scalanative] object Lower {
           next match {
             case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
               genGCYieldpoint(buf)
-              if (platform.useJadeGCBarriers) clearJadeSafepointState()
+              if (platform.useHelixGCBarriers) clearHelixSafepointState()
             case _ => ()
           }
           buf += nir.Inst.Jump(genNext(buf, next))
 
         case inst @ nir.Inst.Label(id, params) =>
-          if (platform.useJadeGCBarriers && jadeCurrentBlockReachable) {
-            jadeBlockOutState(currentBlock) = snapshotJadeBlockState()
+          if (platform.useHelixGCBarriers && helixCurrentBlockReachable) {
+            helixBlockOutState(currentBlock) = snapshotHelixBlockState()
           }
           currentBlockPosition = labelPositions(id)
           currentDefnGraph.get.blockOption(id) match {
             case Some(blk) =>
               currentBlock = blk
-              jadeCurrentBlockReachable = true
-              if (platform.useJadeGCBarriers) {
-                restoreJadeStateFromPredecessors(blk)
+              helixCurrentBlockReachable = true
+              if (platform.useHelixGCBarriers) {
+                restoreHelixStateFromPredecessors(blk)
               }
             case None =>
               // Block is not reachable, it's not a part of control flow graph
@@ -1085,8 +1085,8 @@ private[scalanative] object Lower {
                 insts = insts.slice(instIdx, lastInstIdx + 1),
                 isEntry = false
               )(inst.pos)
-              jadeCurrentBlockReachable = false
-              if (platform.useJadeGCBarriers) clearJadeSafepointState()
+              helixCurrentBlockReachable = false
+              if (platform.useHelixGCBarriers) clearHelixSafepointState()
           }
           buf += inst
 
@@ -1536,7 +1536,7 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Fieldload,
-        allowJadeFinalCache: Boolean = true
+        allowHelixFinalCache: Boolean = true
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Fieldload(ty, obj, name) = op
       val field = name match {
@@ -1549,13 +1549,13 @@ private[scalanative] object Lower {
       // reference fields: within a safepoint-free dominated region, reuse the
       // previously LVB-resolved value instead of reloading and re-running LVB.
       val cacheFinalRef =
-        platform.useJadeGCBarriers && allowJadeFinalCache &&
-          isJadeReferenceType(ty) && !isJadeOffHeapOnlyType(ty) &&
-          !jadeNullCheckOnlyLocals.contains(n) &&
+        platform.useHelixGCBarriers && allowHelixFinalCache &&
+          isHelixReferenceType(ty) && !isHelixOffHeapOnlyType(ty) &&
+          !helixNullCheckOnlyLocals.contains(n) &&
           field.attrs.isFinal && !field.attrs.isVolatile
-      val objCanon = if (cacheFinalRef) canonJadeLocal(obj) else None
+      val objCanon = if (cacheFinalRef) canonHelixLocal(obj) else None
       if (cacheFinalRef) {
-        objCanon.flatMap(id => jadeKnownFinalFields.get((id, name))) match {
+        objCanon.flatMap(id => helixKnownFinalFields.get((id, name))) match {
           case Some(cachedVal) if cachedVal.ty == ty =>
             buf.let(n, copyOrNamedValue(n, ty, cachedVal), unwind)
             return
@@ -1579,7 +1579,7 @@ private[scalanative] object Lower {
       genLoadOp(buf, n, nir.Op.Load(ty, elem, Some(memoryOrder)))
       if (cacheFinalRef) {
         objCanon.foreach { id =>
-          jadeKnownFinalFields((id, name)) = nir.Val.Local(n, ty)
+          helixKnownFinalFields((id, name)) = nir.Val.Local(n, ty)
         }
       }
     }
@@ -1601,11 +1601,11 @@ private[scalanative] object Lower {
       val memoryOrder =
         if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
         else nir.MemoryOrder.Unordered
-      val objCanon = canonJadeLocal(obj)
-      val elideCardMark = objCanon.exists(jadeFreshYoungObjects.contains)
-      val elideSatb = elideCardMark || objCanon.exists(jadeFreshSatbFreeObjects.contains)
+      val objCanon = canonHelixLocal(obj)
+      val elideCardMark = objCanon.exists(helixFreshYoungObjects.contains)
+      val elideSatb = elideCardMark || objCanon.exists(helixFreshSatbFreeObjects.contains)
       val guaranteedInHeap = name match {
-        case FieldRef(cls: Class, _) => isJadeGuaranteedInHeapClass(cls)
+        case FieldRef(cls: Class, _) => isHelixGuaranteedInHeapClass(cls)
         case _                       => false
       }
       val elem = genFieldElemOp(buf, genVal(buf, obj), name)
@@ -1613,90 +1613,93 @@ private[scalanative] object Lower {
         buf,
         n,
         nir.Op.Store(ty, elem, value, Some(memoryOrder)),
-        elideJadeSatb = elideSatb,
-        elideJadeCardMark = elideCardMark,
-        jadeGuaranteedInHeap = guaranteedInHeap
+        elideHelixSatb = elideSatb,
+        elideHelixCardMark = elideCardMark,
+        helixGuaranteedInHeap = guaranteedInHeap
       )
-      if (platform.useJadeGCBarriers && field.attrs.isFinal) {
+      if (platform.useHelixGCBarriers && field.attrs.isFinal) {
         // Invalidate any cached reads of `name` across all aliases (handles
         // constructor initialization before forwarding fresh stores).
-        jadeKnownFinalFields.filterInPlace { case ((_, f), _) => f != name }
-        if (elideSatb && !field.attrs.isVolatile && isJadeReferenceType(ty) && !isJadeOffHeapOnlyType(ty)) {
+        if (helixKnownFinalFields.nonEmpty) {
+          helixKnownFinalFields --=
+            helixKnownFinalFields.keysIterator.filter(_._2 == name).toList
+        }
+        if (elideSatb && !field.attrs.isVolatile && isHelixReferenceType(ty) && !isHelixOffHeapOnlyType(ty)) {
           (objCanon, value) match {
             case (Some(id), v @ nir.Val.Local(_, vTy)) if vTy == ty =>
-              jadeKnownFinalFields((id, name)) = v
+              helixKnownFinalFields((id, name)) = v
             case _ => ()
           }
         }
       }
     }
 
-    /** Updates Jade safepoint-free dataflow state (fresh young objects, cached evac/marking flags, known final fields, and SSA aliases) after `op`.
+    /** Updates Helix safepoint-free dataflow state (fresh young objects, cached evac/marking flags, known final fields, and SSA aliases) after `op`.
      */
-    private def trackJadeStateAfterOp(n: nir.Local, op: nir.Op): Unit =
+    private def trackHelixStateAfterOp(n: nir.Local, op: nir.Op): Unit =
       op match {
         case nir.Op.Classalloc(ClassRef(cls), None) =>
-          clearJadeSafepointState()
-          jadeFreshSatbFreeObjects += n
+          clearHelixSafepointState()
+          helixFreshSatbFreeObjects += n
           if (meta.layout(cls).size <= 16384) {
-            jadeFreshYoungObjects += n
+            helixFreshYoungObjects += n
           }
         case nir.Op.Arrayalloc(_, lenVal, None) =>
-          clearJadeSafepointState()
-          jadeFreshSatbFreeObjects += n
+          clearHelixSafepointState()
+          helixFreshSatbFreeObjects += n
           lenVal match {
             case nir.Val.Int(len) if len >= 0 && len <= 1024 =>
-              jadeFreshYoungObjects += n
+              helixFreshYoungObjects += n
             case _ => ()
           }
         case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
-          val (allocSatb, allocYoung) = jadeAllocCallFreshness(callee, args)
+          val (allocSatb, allocYoung) = helixAllocCallFreshness(callee, args)
           if (allocSatb) {
-            clearJadeSafepointState()
-            jadeFreshSatbFreeObjects += n
-            if (allocYoung) jadeFreshYoungObjects += n
-          } else if (jadeFreshSatbFreeReturnMethods.contains(callee)) {
-            clearJadeSafepointState()
-            jadeFreshSatbFreeObjects += n
-            if (jadeFreshYoungReturnMethods.contains(callee)) {
-              jadeFreshYoungObjects += n
+            clearHelixSafepointState()
+            helixFreshSatbFreeObjects += n
+            if (allocYoung) helixFreshYoungObjects += n
+          } else if (helixFreshSatbFreeReturnMethods.contains(callee)) {
+            clearHelixSafepointState()
+            helixFreshSatbFreeObjects += n
+            if (helixFreshYoungReturnMethods.contains(callee)) {
+              helixFreshYoungObjects += n
             }
-          } else if (isJadeSafepointFreeCallee(callee)) {
+          } else if (isHelixSafepointFreeCallee(callee)) {
             // Non-safepoint memory/metadata helper (e.g. arraycopy_refs):
             // preserves fresh-allocation and cached flag state while
             // conservatively clearing cached final fields.
-            jadeKnownFinalFields.clear()
+            helixKnownFinalFields.clear()
           } else {
-            clearJadeSafepointState()
+            clearHelixSafepointState()
           }
         case nir.Op.Copy(v) =>
-          canonJadeLocal(v).foreach { canon =>
-            jadeLocalAliases(n) = canon
-            if (jadeFreshYoungObjects.contains(canon)) {
-              jadeFreshYoungObjects += n
+          canonHelixLocal(v).foreach { canon =>
+            helixLocalAliases(n) = canon
+            if (helixFreshYoungObjects.contains(canon)) {
+              helixFreshYoungObjects += n
             }
-            if (jadeFreshSatbFreeObjects.contains(canon)) {
-              jadeFreshSatbFreeObjects += n
+            if (helixFreshSatbFreeObjects.contains(canon)) {
+              helixFreshSatbFreeObjects += n
             }
           }
         case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
-          canonJadeLocal(v).foreach { canon =>
-            jadeLocalAliases(n) = canon
-            if (jadeFreshYoungObjects.contains(canon)) {
-              jadeFreshYoungObjects += n
+          canonHelixLocal(v).foreach { canon =>
+            helixLocalAliases(n) = canon
+            if (helixFreshYoungObjects.contains(canon)) {
+              helixFreshYoungObjects += n
             }
-            if (jadeFreshSatbFreeObjects.contains(canon)) {
-              jadeFreshSatbFreeObjects += n
+            if (helixFreshSatbFreeObjects.contains(canon)) {
+              helixFreshSatbFreeObjects += n
             }
           }
         case nir.Op.As(_, v) =>
-          canonJadeLocal(v).foreach { canon =>
-            jadeLocalAliases(n) = canon
-            if (jadeFreshYoungObjects.contains(canon)) {
-              jadeFreshYoungObjects += n
+          canonHelixLocal(v).foreach { canon =>
+            helixLocalAliases(n) = canon
+            if (helixFreshYoungObjects.contains(canon)) {
+              helixFreshYoungObjects += n
             }
-            if (jadeFreshSatbFreeObjects.contains(canon)) {
-              jadeFreshSatbFreeObjects += n
+            if (helixFreshSatbFreeObjects.contains(canon)) {
+              helixFreshSatbFreeObjects += n
             }
           }
         case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
@@ -1707,13 +1710,13 @@ private[scalanative] object Lower {
         case _: nir.Op.Store =>
           // Raw pointer store may alias any field; keep flags/freshYoung intact
           // (no safepoint) while conservatively clearing cached final fields.
-          jadeKnownFinalFields.clear()
+          helixKnownFinalFields.clear()
         case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Elem | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp |
             _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var |
             _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method =>
           ()
         case _ =>
-          clearJadeSafepointState()
+          clearHelixSafepointState()
       }
 
     def genFieldOp(
@@ -1726,13 +1729,13 @@ private[scalanative] object Lower {
       buf.let(n, nir.Op.Copy(elem), unwind)
     }
 
-    private def isJadeReferenceType(ty: nir.Type): Boolean = ty match {
+    private def isHelixReferenceType(ty: nir.Type): Boolean = ty match {
       case nir.Type.Unit | nir.Type.Null | nir.Type.Nothing => false
       case _: nir.Type.RefKind                              => true
       case _                                                => false
     }
 
-    private def isJadeConstantNonHeap(v: nir.Val): Boolean = v match {
+    private def isHelixConstantNonHeap(v: nir.Val): Boolean = v match {
       case nir.Val.Null | _: nir.Val.String | _: nir.Val.Global | _: nir.Val.Zero | _: nir.Val.Const | _: nir.Val.ClassOf =>
         true
       case _ => false
@@ -1743,18 +1746,18 @@ private[scalanative] object Lower {
     // CFG basic-block count stays linear and LLVM -O2 compiles in milliseconds.
     // Compact 1-branch LVB/SATB gates keep IR small enough to inline across
     // large optimized interpreter/match loops up to 32k NIR instructions.
-    private final val JadeInlineBarrierMaxInsts = 32768
+    private final val HelixInlineBarrierMaxInsts = 32768
 
-    private def genJadeStateFieldPtr(
+    private def genHelixStateFieldPtr(
         buf: nir.InstructionBuilder,
         fieldIdx: nir.Val.Int
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): nir.Val =
-      buf.elem(GCJadeStateStructTy, GCJadeState, Seq(zero, fieldIdx), unwind)
+      buf.elem(GCHelixStateStructTy, GCHelixState, Seq(zero, fieldIdx), unwind)
 
-    /** Jade GC Loaded Value Barrier (LVB): Ensures any loaded heap reference pointing into the active evacuation Collection Set is forwarded to its To-Space
+    /** Helix GC Loaded Value Barrier (LVB): Ensures any loaded heap reference pointing into the active evacuation Collection Set is forwarded to its To-Space
      *  copy and the slot is self-healed.
      */
-    private def genJadeLoadBarrier(
+    private def genHelixLoadBarrier(
         buf: nir.InstructionBuilder,
         loadedVal: nir.Val,
         slotPtr: nir.Val,
@@ -1766,10 +1769,10 @@ private[scalanative] object Lower {
       val rawPtr =
         if (loadedVal.ty == nir.Type.Ptr) loadedVal
         else conv(nir.Conv.Bitcast, nir.Type.Ptr, loadedVal, unwind)
-      if (buf.size > JadeInlineBarrierMaxInsts) {
+      if (buf.size > HelixInlineBarrierMaxInsts) {
         val fastPtr = call(
-          GCJadeLoadBarrierSig,
-          GCJadeLoadBarrierFast,
+          GCHelixLoadBarrierSig,
+          GCHelixLoadBarrierFast,
           Seq(rawPtr, slotPtr),
           nir.Next.None
         )
@@ -1782,7 +1785,7 @@ private[scalanative] object Lower {
         // null (e.g. `val p = profiler; if (p != null) ...`): LLVM jump-threads
         // the null edge directly into the user's null branch, skipping the
         // `evacActive` load + branch completely when the field is null.
-        // Do NOT cache `isEvac` in `jadeCachedIsEvac` because `checkEvacL` does
+        // Do NOT cache `isEvac` in `helixCachedIsEvac` because `checkEvacL` does
         // not dominate `doneL`.
         val isNull = comp(nir.Comp.Ieq, nir.Type.Ptr, rawPtr, nir.Val.Null, unwind)
         val checkEvacL = fresh()
@@ -1796,15 +1799,15 @@ private[scalanative] object Lower {
         branch(isNull, nir.Next.Label(doneL, Seq(nullResult)), nir.Next(checkEvacL))
 
         label(checkEvacL)
-        val evacPtr = genJadeStateFieldPtr(buf, GCJadeStateEvacIdx)
+        val evacPtr = genHelixStateFieldPtr(buf, GCHelixStateEvacIdx)
         val evac = load(nir.Type.Byte, evacPtr, unwind)
         val isEvac = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
         branch(isEvac, nir.Next(slowL), nir.Next.Label(doneL, Seq(loadedVal)))
 
         label(slowL)
         val forwardedPtr = call(
-          GCJadeLoadBarrierSig,
-          GCJadeLoadBarrier,
+          GCHelixLoadBarrierSig,
+          GCHelixLoadBarrier,
           Seq(rawPtr, slotPtr),
           nir.Next.None
         )
@@ -1819,15 +1822,15 @@ private[scalanative] object Lower {
 
       val isEvac =
         if (allowCachedFlag) {
-          jadeCachedIsEvac.getOrElse {
-            val evacPtr = genJadeStateFieldPtr(buf, GCJadeStateEvacIdx)
+          helixCachedIsEvac.getOrElse {
+            val evacPtr = genHelixStateFieldPtr(buf, GCHelixStateEvacIdx)
             val evac = load(nir.Type.Byte, evacPtr, unwind)
             val cond = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
-            jadeCachedIsEvac = Some(cond)
+            helixCachedIsEvac = Some(cond)
             cond
           }
         } else {
-          val evacPtr = genJadeStateFieldPtr(buf, GCJadeStateEvacIdx)
+          val evacPtr = genHelixStateFieldPtr(buf, GCHelixStateEvacIdx)
           val evac = load(nir.Type.Byte, evacPtr, unwind)
           comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
         }
@@ -1839,14 +1842,14 @@ private[scalanative] object Lower {
       // Compact 1-branch LVB gate (`if (unlikely(isEvac)) slowCall`):
       // keeps per-load IR to 2 blocks / 3 instructions so LLVM's inliner and
       // loop-unswitcher remain unrestricted, while cold `preserve_most`
-      // `scalanative_GC_jade_load_barrier` performs the off-heap/CSet check
+      // `scalanative_GC_helix_load_barrier` performs the off-heap/CSet check
       // out-of-line without spilling caller registers.
       branch(isEvac, nir.Next(slowL), nir.Next.Label(doneL, Seq(loadedVal)))
 
       label(slowL)
       val forwardedPtr = call(
-        GCJadeLoadBarrierSig,
-        GCJadeLoadBarrier,
+        GCHelixLoadBarrierSig,
+        GCHelixLoadBarrier,
         Seq(rawPtr, slotPtr),
         nir.Next.None
       )
@@ -1859,29 +1862,29 @@ private[scalanative] object Lower {
       merged
     }
 
-    /** Jade GC SATB pre-write barrier: records overwritten heap references while concurrent old marking is active.
+    /** Helix GC SATB pre-write barrier: records overwritten heap references while concurrent old marking is active.
      */
-    private def genJadeSatbPreWrite(
+    private def genHelixSatbPreWrite(
         buf: nir.InstructionBuilder,
         slotPtr: nir.Val,
         allowCachedFlag: Boolean = true
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       import buf._
-      if (buf.size > JadeInlineBarrierMaxInsts) {
-        call(GCJadeSatbBarrierSig, GCJadeSatbFast, Seq(slotPtr), nir.Next.None)
+      if (buf.size > HelixInlineBarrierMaxInsts) {
+        call(GCHelixSatbBarrierSig, GCHelixSatbFast, Seq(slotPtr), nir.Next.None)
         return
       }
       val isMarking =
         if (allowCachedFlag) {
-          jadeCachedIsMarking.getOrElse {
-            val markPtr = genJadeStateFieldPtr(buf, GCJadeStateMarkingIdx)
+          helixCachedIsMarking.getOrElse {
+            val markPtr = genHelixStateFieldPtr(buf, GCHelixStateMarkingIdx)
             val marking = load(nir.Type.Byte, markPtr, unwind)
             val cond = comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
-            jadeCachedIsMarking = Some(cond)
+            helixCachedIsMarking = Some(cond)
             cond
           }
         } else {
-          val markPtr = genJadeStateFieldPtr(buf, GCJadeStateMarkingIdx)
+          val markPtr = genHelixStateFieldPtr(buf, GCHelixStateMarkingIdx)
           val marking = load(nir.Type.Byte, markPtr, unwind)
           comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
         }
@@ -1889,21 +1892,21 @@ private[scalanative] object Lower {
       val doneL = fresh()
       branch(isMarking, nir.Next(slowL), nir.Next(doneL))
       label(slowL)
-      call(GCJadeSatbBarrierSig, GCJadeSatbBarrier, Seq(slotPtr), nir.Next.None)
+      call(GCHelixSatbBarrierSig, GCHelixSatbBarrier, Seq(slotPtr), nir.Next.None)
       jump(nir.Next(doneL))
       label(doneL)
     }
 
-    /** Jade GC post-write card mark (512B card granularity). When `guaranteedInHeap` is true (non-module, non-SafeZone class fields and heap reference arrays),
-     *  emits a branchless 2-instruction biased card mark (`cardTableBias[slot >> 9] = 1`) with zero extra basic blocks.
+    /** Helix GC post-write card mark (512B card granularity). When `guaranteedInHeap` is true (non-module, non-SafeZone class fields and heap reference
+     *  arrays), emits a branchless 2-instruction biased card mark (`cardTableBias[slot >> 9] = 1`) with zero extra basic blocks.
      */
-    private def genJadeCardPostWrite(
+    private def genHelixCardPostWrite(
         buf: nir.InstructionBuilder,
         slotPtr: nir.Val,
         value: nir.Val,
         guaranteedInHeap: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
-      if (isJadeConstantNonHeap(value)) return
+      if (isHelixConstantNonHeap(value)) return
       import buf._
       val sizeTy = nir.Type.Size
       val slotInt = conv(nir.Conv.Ptrtoint, sizeTy, slotPtr, unwind)
@@ -1913,22 +1916,22 @@ private[scalanative] object Lower {
         // safepoint-free regions so the STW-swappable double card table reloads
         // cleanly after any safepoint while avoiding redundant loads in a block.
         val cardIdx = bin(nir.Bin.Lshr, sizeTy, slotInt, nir.Val.Size(9), unwind)
-        val cardBias = jadeCachedCardTableBias.getOrElse {
+        val cardBias = helixCachedCardTableBias.getOrElse {
           val b = load(
             nir.Type.Ptr,
-            genJadeStateFieldPtr(buf, GCJadeStateCardTableBiasIdx),
+            genHelixStateFieldPtr(buf, GCHelixStateCardTableBiasIdx),
             unwind
           )
-          jadeCachedCardTableBias = Some(b)
+          helixCachedCardTableBias = Some(b)
           b
         }
         val cardPtr = elem(nir.Type.Byte, cardBias, Seq(cardIdx), unwind)
         store(nir.Type.Byte, cardPtr, nir.Val.Byte(1), unwind)
-      } else if (buf.size > JadeInlineBarrierMaxInsts) {
-        call(GCJadeSatbBarrierSig, GCJadeCardFast, Seq(slotPtr), nir.Next.None)
+      } else if (buf.size > HelixInlineBarrierMaxInsts) {
+        call(GCHelixSatbBarrierSig, GCHelixCardFast, Seq(slotPtr), nir.Next.None)
       } else {
-        val heapBase = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapBaseIdx), unwind)
-        val heapSize = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapSizeIdx), unwind)
+        val heapBase = load(sizeTy, genHelixStateFieldPtr(buf, GCHelixStateHeapBaseIdx), unwind)
+        val heapSize = load(sizeTy, genHelixStateFieldPtr(buf, GCHelixStateHeapSizeIdx), unwind)
         val offset = bin(nir.Bin.Isub, sizeTy, slotInt, heapBase, unwind)
         val inHeap = comp(nir.Comp.Ult, sizeTy, offset, heapSize, unwind)
 
@@ -1938,7 +1941,7 @@ private[scalanative] object Lower {
 
         label(markL)
         val cardIdx = bin(nir.Bin.Lshr, sizeTy, offset, nir.Val.Size(9), unwind)
-        val cardTable = load(nir.Type.Ptr, genJadeStateFieldPtr(buf, GCJadeStateCardTableIdx), unwind)
+        val cardTable = load(nir.Type.Ptr, genHelixStateFieldPtr(buf, GCHelixStateCardTableIdx), unwind)
         val cardPtr = elem(nir.Type.Byte, cardTable, Seq(cardIdx), unwind)
         store(nir.Type.Byte, cardPtr, nir.Val.Byte(1), unwind)
         jump(nir.Next(doneL))
@@ -1974,18 +1977,18 @@ private[scalanative] object Lower {
           )
 
         case nir.Op.Load(ty, ptr, memoryOrder) =>
-          val isModuleSlot = isJadeModuleSlotPtr(ptr)
+          val isModuleSlot = isHelixModuleSlotPtr(ptr)
           val slotPtr = genVal(buf, ptr)
-          if (platform.useJadeGCBarriers && isHeapOrGlobal && !isModuleSlot &&
-              isJadeReferenceType(ty) && !isJadeOffHeapOnlyType(ty) &&
-              !jadeNullCheckOnlyLocals.contains(n)) {
+          if (platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
+              isHelixReferenceType(ty) && !isHelixOffHeapOnlyType(ty) &&
+              !helixNullCheckOnlyLocals.contains(n)) {
             val loaded = buf.let(
               nir.Op.Load(ty, slotPtr, memoryOrder),
               unwind
             )
             val nullGuardFirst =
-              jadeNullComparedLocals.contains(n) && jadeCachedIsEvac.isEmpty
-            val resolved = genJadeLoadBarrier(
+              helixNullComparedLocals.contains(n) && helixCachedIsEvac.isEmpty
+            val resolved = genHelixLoadBarrier(
               buf,
               loaded,
               slotPtr,
@@ -2008,9 +2011,9 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Store,
         isHeapOrGlobal: Boolean = true,
-        elideJadeSatb: Boolean = false,
-        elideJadeCardMark: Boolean = false,
-        jadeGuaranteedInHeap: Boolean = false
+        elideHelixSatb: Boolean = false,
+        elideHelixCardMark: Boolean = false,
+        helixGuaranteedInHeap: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized store(bool) into store(byte)
@@ -2032,33 +2035,33 @@ private[scalanative] object Lower {
               memoryOrder
             ),
             isHeapOrGlobal = isHeapOrGlobal,
-            elideJadeSatb = elideJadeSatb,
-            elideJadeCardMark = elideJadeCardMark,
-            jadeGuaranteedInHeap = jadeGuaranteedInHeap
+            elideHelixSatb = elideHelixSatb,
+            elideHelixCardMark = elideHelixCardMark,
+            helixGuaranteedInHeap = helixGuaranteedInHeap
           )
 
         case nir.Op.Store(ty, ptr, value, memoryOrder) =>
-          val isModuleSlot = isJadeModuleSlotPtr(ptr)
+          val isModuleSlot = isHelixModuleSlotPtr(ptr)
           val isNonHeapVal =
-            isJadeConstantNonHeap(value) || isJadeOffHeapOnlyType(value.ty)
+            isHelixConstantNonHeap(value) || isHelixOffHeapOnlyType(value.ty)
           val isOffHeapSlotType =
-            ty != nir.Type.Ptr && isJadeOffHeapOnlyType(ty)
+            ty != nir.Type.Ptr && isHelixOffHeapOnlyType(ty)
           val slotPtr = genVal(buf, ptr)
           val storeVal = genVal(buf, value)
           val isRefSlot =
-            platform.useJadeGCBarriers && isHeapOrGlobal && !isModuleSlot &&
+            platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
               !isOffHeapSlotType &&
-              (isJadeReferenceType(ty) || ty == nir.Type.Ptr)
-          if (isRefSlot && !elideJadeSatb) {
-            genJadeSatbPreWrite(buf, slotPtr)
+              (isHelixReferenceType(ty) || ty == nir.Type.Ptr)
+          if (isRefSlot && !elideHelixSatb) {
+            genHelixSatbPreWrite(buf, slotPtr)
           }
           buf.let(
             n,
             nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
             unwind
           )
-          if (isRefSlot && !elideJadeCardMark && !isNonHeapVal) {
-            genJadeCardPostWrite(buf, slotPtr, storeVal, guaranteedInHeap = jadeGuaranteedInHeap)
+          if (isRefSlot && !elideHelixCardMark && !isNonHeapVal) {
+            genHelixCardPostWrite(buf, slotPtr, storeVal, guaranteedInHeap = helixGuaranteedInHeap)
           }
       }
     }
@@ -2102,8 +2105,8 @@ private[scalanative] object Lower {
       private var lastResult: Boolean = false
 
       private val supportedGC = meta.config.gc match {
-        case Immix | Commix | Jade => true
-        case _                     => false
+        case Immix | Commix | Helix => true
+        case _                      => false
       }
       private val multithreadingEnabled = meta.platform.isMultithreadingEnabled
       private val usesGCYieldPoints = multithreadingEnabled && supportedGC
@@ -2296,12 +2299,12 @@ private[scalanative] object Lower {
         nonBlocking.contains(sig) || {
           sig.unmangled match {
             case nir.Sig.Extern(name) =>
-              // The continuation runtime and Jade GC barrier helpers must run
+              // The continuation runtime and Helix GC barrier helpers must run
               // in Managed state without switching to Unmanaged mid-barrier.
               val isNonBlocking =
                 name.startsWith("scalanative_atomic_") ||
                   name.startsWith("scalanative_continuation_") ||
-                  name.startsWith("scalanative_GC_jade_") ||
+                  name.startsWith("scalanative_GC_helix_") ||
                   name.startsWith("llvm.")
               if (isNonBlocking) nonBlocking += sig
               isNonBlocking
@@ -2366,7 +2369,7 @@ private[scalanative] object Lower {
           case _                    => None
         }
 
-      def genJadeAtomicLoadWrap(slotArg: nir.Val): Unit = {
+      def genHelixAtomicLoadWrap(slotArg: nir.Val): Unit = {
         val rawRet = buf.let(
           nir.Op.Call(
             ty = ty,
@@ -2376,12 +2379,12 @@ private[scalanative] object Lower {
           unwind
         )
         val retTy = ty.ret
-        if (retTy == nir.Type.Ptr || isJadeReferenceType(retTy)) {
-          val resolved = genJadeLoadBarrier(buf, rawRet, slotArg, retTy, allowCachedFlag = false)
+        if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
+          val resolved = genHelixLoadBarrier(buf, rawRet, slotArg, retTy, allowCachedFlag = false)
           buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
         } else if (retTy == nir.Type.Size) {
           val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
-          val resolvedPtr = genJadeLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr, allowCachedFlag = false)
+          val resolvedPtr = genHelixLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr, allowCachedFlag = false)
           buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
         } else {
           buf.let(n, nir.Op.Copy(rawRet), unwind)
@@ -2401,49 +2404,50 @@ private[scalanative] object Lower {
           buf.let(n, nir.Op.Copy(genIsExactClass(buf, obj, clsRtti)), unwind)
 
         case nir.Val.Global(global: nir.Global.Member, _) if externName(global).contains(Lower.GCPinName) =>
-          if (platform.useJadeGCBarriers) {
+          if (platform.useHelixGCBarriers) {
             buf.call(
-              Lower.GCJadePinSig,
-              Lower.GCJadePin,
+              Lower.GCHelixPinSig,
+              Lower.GCHelixPin,
               Seq(genVal(buf, args.head)),
               nir.Next.None
             )
           }
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useJadeGCBarriers && externName(global).exists(Lower.JadeAtomicLoadNames.contains) =>
-          genJadeAtomicLoadWrap(genVal(buf, args.head))
+        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicLoadNames.contains) =>
+          genHelixAtomicLoadWrap(genVal(buf, args.head))
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useJadeGCBarriers && externName(global).exists(Lower.JadeAtomicStoreNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicStoreNames.contains) =>
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
-          genJadeSatbPreWrite(buf, slotPtr, allowCachedFlag = false)
+          genHelixSatbPreWrite(buf, slotPtr, allowCachedFlag = false)
           buf.let(n, nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs), unwind)
-          genJadeCardPostWrite(buf, slotPtr, storeVal)
+          genHelixCardPostWrite(buf, slotPtr, storeVal)
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useJadeGCBarriers && externName(global).exists(Lower.JadeAtomicExchangeNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _)
+            if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicExchangeNames.contains) =>
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
-          genJadeSatbPreWrite(buf, slotPtr, allowCachedFlag = false)
+          genHelixSatbPreWrite(buf, slotPtr, allowCachedFlag = false)
           val rawRet = buf.let(
             nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs),
             unwind
           )
-          genJadeCardPostWrite(buf, slotPtr, storeVal)
+          genHelixCardPostWrite(buf, slotPtr, storeVal)
           val retTy = ty.ret
-          if (retTy == nir.Type.Ptr || isJadeReferenceType(retTy)) {
-            val resolved = genJadeLoadBarrier(buf, rawRet, nir.Val.Null, retTy, allowCachedFlag = false)
+          if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
+            val resolved = genHelixLoadBarrier(buf, rawRet, nir.Val.Null, retTy, allowCachedFlag = false)
             buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
           } else if (retTy == nir.Type.Size) {
             val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
-            val resolvedPtr = genJadeLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr, allowCachedFlag = false)
+            val resolvedPtr = genHelixLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr, allowCachedFlag = false)
             buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
           } else {
             buf.let(n, nir.Op.Copy(rawRet), unwind)
           }
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useJadeGCBarriers && externName(global).exists(Lower.JadeAtomicCasNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicCasNames.contains) =>
           val name = externName(global).get
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs(0)
@@ -2457,8 +2461,8 @@ private[scalanative] object Lower {
           buf.let(
             n,
             nir.Op.Call(
-              Lower.GCJadeAtomicCasIntptrSig,
-              Lower.GCJadeAtomicCasIntptr,
+              Lower.GCHelixAtomicCasIntptrSig,
+              Lower.GCHelixAtomicCasIntptr,
               Seq(slotPtr, expPtr, desired, succOrder, failOrder, weakFlag)
             ),
             unwind
@@ -3199,7 +3203,7 @@ private[scalanative] object Lower {
       (ty, from.ty, unboxFields.get(ty)) match {
         case (boxed: nir.Type.Ref, ref: nir.Type.Ref, Some(field)) if ref.name == boxed.name =>
           def load(id: nir.Local, obj: nir.Val): Unit =
-            genFieldloadOp(buf, id, nir.Op.Fieldload(rt, obj, field), allowJadeFinalCache = false)
+            genFieldloadOp(buf, id, nir.Op.Fieldload(rt, obj, field), allowHelixFinalCache = false)
 
           if (!ref.nullable) load(n, from)
           else {
@@ -3350,18 +3354,18 @@ private[scalanative] object Lower {
       genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
       genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
 
-      val arrCanon = canonJadeLocal(arr)
-      val elideCardMark = arrCanon.exists(jadeFreshYoungObjects.contains)
-      val elideSatb = elideCardMark || arrCanon.exists(jadeFreshSatbFreeObjects.contains)
+      val arrCanon = canonHelixLocal(arr)
+      val elideCardMark = arrCanon.exists(helixFreshYoungObjects.contains)
+      val elideSatb = elideCardMark || arrCanon.exists(helixFreshSatbFreeObjects.contains)
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
       genStoreOp(
         buf,
         n,
         nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)),
-        elideJadeSatb = elideSatb,
-        elideJadeCardMark = elideCardMark,
-        jadeGuaranteedInHeap = !jadeHasZoneAllocatedRefArray
+        elideHelixSatb = elideSatb,
+        elideHelixCardMark = elideCardMark,
+        helixGuaranteedInHeap = !helixHasZoneAllocatedRefArray
       )
     }
 
@@ -3898,13 +3902,13 @@ private[scalanative] object Lower {
     nir.Type.Ptr
   )
 
-  // Jade GC barriers and pinning
+  // Helix GC barriers and pinning
   val GCPinName = "scalanative_GC_pin"
-  // Single cache-line barrier state struct (matches `JadeBarrierState` in
-  // `gc/jade/JadeHeap.h`).
-  val GCJadeStateName = Extern("scalanative_GC_jade_state")
-  val GCJadeState = nir.Val.Global(GCJadeStateName, nir.Type.Ptr)
-  val GCJadeStateStructTy = nir.Type.StructValue(
+  // Single cache-line barrier state struct (matches `HelixBarrierState` in
+  // `gc/helix/HelixHeap.h`).
+  val GCHelixStateName = Extern("scalanative_GC_helix_state")
+  val GCHelixState = nir.Val.Global(GCHelixStateName, nir.Type.Ptr)
+  val GCHelixStateStructTy = nir.Type.StructValue(
     Seq(
       nir.Type.Byte, // 0: evacActive
       nir.Type.Byte, // 1: markingActive
@@ -3917,58 +3921,58 @@ private[scalanative] object Lower {
       nir.Type.Ptr // 8: cardTableBias (cardTable - (heapBase >> 9))
     )
   )
-  val GCJadeStateEvacIdx = nir.Val.Int(0)
-  val GCJadeStateMarkingIdx = nir.Val.Int(1)
-  val GCJadeStateHeapBaseIdx = nir.Val.Int(3)
-  val GCJadeStateHeapSizeIdx = nir.Val.Int(4)
-  val GCJadeStateRegionShiftIdx = nir.Val.Int(5)
-  val GCJadeStateCSetTableIdx = nir.Val.Int(6)
-  val GCJadeStateCardTableIdx = nir.Val.Int(7)
-  val GCJadeStateCardTableBiasIdx = nir.Val.Int(8)
+  val GCHelixStateEvacIdx = nir.Val.Int(0)
+  val GCHelixStateMarkingIdx = nir.Val.Int(1)
+  val GCHelixStateHeapBaseIdx = nir.Val.Int(3)
+  val GCHelixStateHeapSizeIdx = nir.Val.Int(4)
+  val GCHelixStateRegionShiftIdx = nir.Val.Int(5)
+  val GCHelixStateCSetTableIdx = nir.Val.Int(6)
+  val GCHelixStateCardTableIdx = nir.Val.Int(7)
+  val GCHelixStateCardTableBiasIdx = nir.Val.Int(8)
 
-  val GCJadeLoadBarrierName = Extern("scalanative_GC_jade_load_barrier")
-  val GCJadeLoadBarrierSig =
+  val GCHelixLoadBarrierName = Extern("scalanative_GC_helix_load_barrier")
+  val GCHelixLoadBarrierSig =
     nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Ptr)
-  val GCJadeLoadBarrier = nir.Val.Global(GCJadeLoadBarrierName, nir.Type.Ptr)
-  val GCJadeLoadBarrierFastName = Extern("scalanative_GC_jade_load_barrier_fast")
-  val GCJadeLoadBarrierFast =
-    nir.Val.Global(GCJadeLoadBarrierFastName, nir.Type.Ptr)
+  val GCHelixLoadBarrier = nir.Val.Global(GCHelixLoadBarrierName, nir.Type.Ptr)
+  val GCHelixLoadBarrierFastName = Extern("scalanative_GC_helix_load_barrier_fast")
+  val GCHelixLoadBarrierFast =
+    nir.Val.Global(GCHelixLoadBarrierFastName, nir.Type.Ptr)
 
-  val GCJadeSatbBarrierName = Extern("scalanative_GC_jade_satb_barrier")
-  val GCJadeSatbBarrierSig =
+  val GCHelixSatbBarrierName = Extern("scalanative_GC_helix_satb_barrier")
+  val GCHelixSatbBarrierSig =
     nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
-  val GCJadeSatbBarrier = nir.Val.Global(GCJadeSatbBarrierName, nir.Type.Ptr)
-  val GCJadeSatbFastName = Extern("scalanative_GC_jade_satb_fast")
-  val GCJadeSatbFast = nir.Val.Global(GCJadeSatbFastName, nir.Type.Ptr)
-  val GCJadeCardFastName = Extern("scalanative_GC_jade_card_fast")
-  val GCJadeCardFast = nir.Val.Global(GCJadeCardFastName, nir.Type.Ptr)
+  val GCHelixSatbBarrier = nir.Val.Global(GCHelixSatbBarrierName, nir.Type.Ptr)
+  val GCHelixSatbFastName = Extern("scalanative_GC_helix_satb_fast")
+  val GCHelixSatbFast = nir.Val.Global(GCHelixSatbFastName, nir.Type.Ptr)
+  val GCHelixCardFastName = Extern("scalanative_GC_helix_card_fast")
+  val GCHelixCardFast = nir.Val.Global(GCHelixCardFastName, nir.Type.Ptr)
 
-  val GCJadePinName = Extern("scalanative_GC_jade_pin")
-  val GCJadePinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
-  val GCJadePin = nir.Val.Global(GCJadePinName, nir.Type.Ptr)
+  val GCHelixPinName = Extern("scalanative_GC_helix_pin")
+  val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val GCHelixPin = nir.Val.Global(GCHelixPinName, nir.Type.Ptr)
 
-  val GCJadeAtomicCasIntptrName = Extern("scalanative_GC_jade_atomic_cas_intptr")
-  val GCJadeAtomicCasIntptrSig = nir.Type.Function(
+  val GCHelixAtomicCasIntptrName = Extern("scalanative_GC_helix_atomic_cas_intptr")
+  val GCHelixAtomicCasIntptrSig = nir.Type.Function(
     Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Size, nir.Type.Int, nir.Type.Int, nir.Type.Bool),
     nir.Type.Bool
   )
-  val GCJadeAtomicCasIntptr =
-    nir.Val.Global(GCJadeAtomicCasIntptrName, nir.Type.Ptr)
+  val GCHelixAtomicCasIntptr =
+    nir.Val.Global(GCHelixAtomicCasIntptrName, nir.Type.Ptr)
 
-  val JadeAtomicLoadNames: Set[String] = Set(
+  val HelixAtomicLoadNames: Set[String] = Set(
     "scalanative_atomic_load_intptr",
     "scalanative_atomic_load_explicit_intptr"
   )
-  val JadeAtomicStoreNames: Set[String] = Set(
+  val HelixAtomicStoreNames: Set[String] = Set(
     "scalanative_atomic_init_intptr",
     "scalanative_atomic_store_intptr",
     "scalanative_atomic_store_explicit_intptr"
   )
-  val JadeAtomicExchangeNames: Set[String] = Set(
+  val HelixAtomicExchangeNames: Set[String] = Set(
     "scalanative_atomic_exchange_intptr",
     "scalanative_atomic_exchange_explicit_intptr"
   )
-  val JadeAtomicCasNames: Set[String] = Set(
+  val HelixAtomicCasNames: Set[String] = Set(
     "scalanative_atomic_compare_exchange_strong_intptr",
     "scalanative_atomic_compare_exchange_strong_explicit_intptr",
     "scalanative_atomic_compare_exchange_weak_intptr",
@@ -4027,9 +4031,9 @@ private[scalanative] object Lower {
     buf += externDecl(LeaveManagedAndThrowName, LeaveManagedAndThrowSig)
     buf += nir.Defn.Var(
       nir.Attrs.None.withIsExtern(true),
-      GCJadeStateName,
-      GCJadeStateStructTy,
-      nir.Val.Zero(GCJadeStateStructTy)
+      GCHelixStateName,
+      GCHelixStateStructTy,
+      nir.Val.Zero(GCHelixStateStructTy)
     )
     def noInlineExternDecl(
         name: nir.Global.Member,
@@ -4039,15 +4043,15 @@ private[scalanative] object Lower {
       name,
       signature
     )
-    buf += noInlineExternDecl(GCJadeLoadBarrierName, GCJadeLoadBarrierSig)
-    buf += noInlineExternDecl(GCJadeLoadBarrierFastName, GCJadeLoadBarrierSig)
-    buf += noInlineExternDecl(GCJadeSatbBarrierName, GCJadeSatbBarrierSig)
-    buf += noInlineExternDecl(GCJadeSatbFastName, GCJadeSatbBarrierSig)
-    buf += noInlineExternDecl(GCJadeCardFastName, GCJadeSatbBarrierSig)
-    buf += noInlineExternDecl(GCJadePinName, GCJadePinSig)
+    buf += noInlineExternDecl(GCHelixLoadBarrierName, GCHelixLoadBarrierSig)
+    buf += noInlineExternDecl(GCHelixLoadBarrierFastName, GCHelixLoadBarrierSig)
+    buf += noInlineExternDecl(GCHelixSatbBarrierName, GCHelixSatbBarrierSig)
+    buf += noInlineExternDecl(GCHelixSatbFastName, GCHelixSatbBarrierSig)
+    buf += noInlineExternDecl(GCHelixCardFastName, GCHelixSatbBarrierSig)
+    buf += noInlineExternDecl(GCHelixPinName, GCHelixPinSig)
     buf += noInlineExternDecl(
-      GCJadeAtomicCasIntptrName,
-      GCJadeAtomicCasIntptrSig
+      GCHelixAtomicCasIntptrName,
+      GCHelixAtomicCasIntptrSig
     )
     buf.toSeq
   }

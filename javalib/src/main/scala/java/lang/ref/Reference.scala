@@ -56,13 +56,13 @@ abstract class Reference[T] private[ref] (
     }
 
   def get(): T =
-    if (LinktimeInfo.gc.isJade) {
-      Proxy.GC_Jade_weakRefGet(referentField).asInstanceOf[T]
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_weakRefGet(referentField).asInstanceOf[T]
     } else referent
 
   final def refersTo(obj: T): Boolean =
-    if (LinktimeInfo.gc.isJade) {
-      Proxy.GC_Jade_weakRefRefersTo(referentField, obj.asInstanceOf[AnyRef])
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_weakRefRefersTo(referentField, obj.asInstanceOf[AnyRef])
     } else referent.asInstanceOf[AnyRef] eq obj.asInstanceOf[AnyRef]
 
   def clear(): Unit = clearReferent()

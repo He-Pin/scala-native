@@ -4188,8 +4188,8 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.AnyRef] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    if (LinktimeInfo.gc.isJade) {
-      Proxy.GC_Jade_copyOfObjectArray(original, 0, copyLength, newLength)
+    if (LinktimeInfo.gc.isHelix) {
+      Proxy.GC_Helix_copyOfObjectArray(original, 0, copyLength, newLength)
     } else {
       val ret = new Array[scala.AnyRef](newLength)
       System.arraycopy(original, 0, ret, 0, copyLength)
@@ -4207,10 +4207,10 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
     val copyLength = Math.min(retLength, original.length - start)
-    if (LinktimeInfo.gc.isJade) {
+    if (LinktimeInfo.gc.isHelix) {
       if (start < 0 || start > original.length)
         throw new ArrayIndexOutOfBoundsException(start)
-      Proxy.GC_Jade_copyOfObjectArray(original, start, copyLength, retLength)
+      Proxy.GC_Helix_copyOfObjectArray(original, start, copyLength, retLength)
     } else {
       val ret = new Array[scala.AnyRef](retLength)
       System.arraycopy(original, start, ret, 0, copyLength)

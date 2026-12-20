@@ -1,14 +1,14 @@
-#if defined(SCALANATIVE_GC_JADE)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif
 
-#include "JadeHeap.h"
-#include "JadeBarrier.h"
-#include "JadeCollector.h"
-#include "JadeObject.h"
-#include "JadeSynchronizer.h"
+#include "HelixHeap.h"
+#include "HelixBarrier.h"
+#include "HelixCollector.h"
+#include "HelixObject.h"
+#include "HelixSynchronizer.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include "shared/MemoryInfo.h"
@@ -36,14 +36,14 @@ __attribute__((noreturn)) extern void scalanative_throw(void *obj);
 __attribute__((noreturn)) extern void
 scalanative_throwOutOfMemoryErrorFallback(void);
 
-JadeHeap jadeHeap;
+HelixHeap helixHeap;
 
 #ifdef __linux__
-static cpu_set_t jadeStartupAffinity;
-static bool jadeHasStartupAffinity = false;
+static cpu_set_t helixStartupAffinity;
+static bool helixHasStartupAffinity = false;
 #endif
 
-enum { JADE_BG_UNINIT = 0, JADE_BG_RUNNING = 1, JADE_BG_FAILED = 2 };
+enum { HELIX_BG_UNINIT = 0, HELIX_BG_RUNNING = 1, HELIX_BG_FAILED = 2 };
 
 static int getProcessorCount(void) {
 #ifdef _WIN32
@@ -56,8 +56,8 @@ static int getProcessorCount(void) {
 #endif
     if (n < 1)
         n = 1;
-    if (n > JADE_MAX_GC_THREADS)
-        n = JADE_MAX_GC_THREADS;
+    if (n > HELIX_MAX_GC_THREADS)
+        n = HELIX_MAX_GC_THREADS;
     return n;
 }
 
@@ -71,11 +71,11 @@ static size_t getMemoryLimit(void) {
 
 static uint32_t chooseRegionShift(size_t maxHeapBytes) {
     size_t configuredRegionSize = Parse_Env_Or_Default(
-        "GC_JADE_REGION_SIZE", GC_CONFIG_REGION_SIZE_OR(0));
+        "GC_HELIX_REGION_SIZE", GC_CONFIG_REGION_SIZE_OR(0));
     uint32_t shift;
     if (configuredRegionSize > 0) {
-        shift = JADE_MIN_REGION_SHIFT;
-        while (shift < JADE_MAX_REGION_SHIFT &&
+        shift = HELIX_MIN_REGION_SHIFT;
+        while (shift < HELIX_MAX_REGION_SHIFT &&
                ((size_t)1 << shift) < configuredRegionSize) {
             shift++;
         }
@@ -92,8 +92,8 @@ static uint32_t chooseRegionShift(size_t maxHeapBytes) {
     }
 
     // Ensure maxRegions fits comfortably within 16-bit CRDT region IDs.
-    while (shift < JADE_MAX_REGION_SHIFT &&
-           (maxHeapBytes >> shift) > JADE_CRDT_MAX_REGIONS) {
+    while (shift < HELIX_MAX_REGION_SHIFT &&
+           (maxHeapBytes >> shift) > HELIX_CRDT_MAX_REGIONS) {
         shift++;
     }
     return shift;
@@ -102,10 +102,11 @@ static uint32_t chooseRegionShift(size_t maxHeapBytes) {
 static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
     size_t pageSize = getPageSize();
     if (alignment <= pageSize) {
-        size_t rounded = Jade_AlignUp(size > 0 ? size : 1, pageSize);
+        size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
         void *mem = (void *)memoryMap(rounded);
         if (mem == NULL) {
-            GC_LOG_ERROR("Jade GC: failed to map %zu bytes for %s", size, what);
+            GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", size,
+                         what);
             _Exit(1);
         }
         return mem;
@@ -113,7 +114,7 @@ static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
     size_t allocSize = size + alignment;
     void *raw = (void *)memoryMap(allocSize);
     if (raw == NULL) {
-        GC_LOG_ERROR("Jade GC: failed to map %zu bytes for %s", size, what);
+        GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", size, what);
         _Exit(1);
     }
     uintptr_t rawAddr = (uintptr_t)raw;
@@ -131,11 +132,11 @@ static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
 
 static void *mapMetadataOrExit(size_t size, const char *what) {
     size_t pageSize = getPageSize();
-    size_t rounded = Jade_AlignUp(size > 0 ? size : 1, pageSize);
+    size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
     void *mem = mapAlignedOrExit(rounded, pageSize, what);
 #ifdef _WIN32
     if (!memoryCommit(mem, rounded)) {
-        GC_LOG_ERROR("Jade GC: failed to commit %zu bytes for %s", rounded,
+        GC_LOG_ERROR("Helix GC: failed to commit %zu bytes for %s", rounded,
                      what);
         _Exit(1);
     }
@@ -146,7 +147,7 @@ static void *mapMetadataOrExit(size_t size, const char *what) {
 // =============================================================================
 // Lazy Auxiliary Metadata Initialization (PR #5792)
 // =============================================================================
-void JadeHeap_EnsureYoungMetadata(JadeHeap *heap) {
+void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
     if (LIKELY(atomic_load_explicit(&heap->youngMetadataReady,
                                     memory_order_acquire))) {
         return;
@@ -162,23 +163,23 @@ void JadeHeap_EnsureYoungMetadata(JadeHeap *heap) {
     mutex_unlock(&heap->metadataLock);
 }
 
-void JadeHeap_EnsureOldMetadata(JadeHeap *heap) {
+void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
     if (LIKELY(atomic_load_explicit(&heap->oldMetadataReady,
                                     memory_order_acquire))) {
         return;
     }
     mutex_lock(&heap->metadataLock);
     if (!atomic_load_explicit(&heap->oldMetadataReady, memory_order_relaxed)) {
-        size_t objBitmapBytes = JadeBitmap_RequiredBytes(heap->granuleCount);
+        size_t objBitmapBytes = HelixBitmap_RequiredBytes(heap->granuleCount);
         void *liveBmMem = mapMetadataOrExit(objBitmapBytes, "live bitmap");
-        JadeBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
+        HelixBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
 
         heap->oldDeltaCards =
             (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
 
-        size_t crdtBytes = JadeCRDT_RequiredBytes(heap->cardCount);
+        size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
         void *crdtMem = mapMetadataOrExit(crdtBytes, "CRDT");
-        JadeCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
+        HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
 
         atomic_store_explicit(&heap->oldMetadataReady, true,
                               memory_order_release);
@@ -186,17 +187,17 @@ void JadeHeap_EnsureOldMetadata(JadeHeap *heap) {
     mutex_unlock(&heap->metadataLock);
 }
 
-bool JadeHeap_EnsureGroupRSet(JadeHeap *heap, uint32_t groupIdx) {
-    assert(groupIdx < JADE_MAX_GROUPS);
+bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
+    assert(groupIdx < HELIX_MAX_GROUPS);
     if (LIKELY(heap->groupRSets[groupIdx].words != NULL)) {
         return false;
     }
     mutex_lock(&heap->metadataLock);
     bool newlyMapped = false;
     if (heap->groupRSets[groupIdx].words == NULL) {
-        size_t rsetBytes = JadeBitmap_RequiredBytes(heap->cardCount);
+        size_t rsetBytes = HelixBitmap_RequiredBytes(heap->cardCount);
         void *rsetMem = mapMetadataOrExit(rsetBytes, "group rset");
-        JadeBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
+        HelixBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
         newlyMapped = true;
     }
     mutex_unlock(&heap->metadataLock);
@@ -207,7 +208,7 @@ bool JadeHeap_EnsureGroupRSet(JadeHeap *heap, uint32_t groupIdx) {
 // Lazy Worker Thread Pool & Background Coordinator Thread (PR #5792)
 // =============================================================================
 static void setupInternalGCThread(void) {
-    JadeMutator_MarkInternalGCThread();
+    HelixMutator_MarkInternalGCThread();
 #ifndef _WIN32
     // Background GC workers are internal C pthreads (not managed mutators).
     // Block all JVM shutdown signals (SIGINT, SIGTERM, SIGHUP, see PR #5809)
@@ -224,13 +225,13 @@ static void setupInternalGCThread(void) {
 #ifdef __linux__
     // Restore process startup CPU affinity mask so lazily-spawned GC threads
     // never inherit a single-core pin from whichever mutator triggered GC #1.
-    if (jadeHasStartupAffinity) {
-        sched_setaffinity(0, sizeof(cpu_set_t), &jadeStartupAffinity);
+    if (helixHasStartupAffinity) {
+        sched_setaffinity(0, sizeof(cpu_set_t), &helixStartupAffinity);
     }
 #endif
 }
 
-static void resolveThreadCountsLocked(JadeHeap *heap) {
+static void resolveThreadCountsLocked(HelixHeap *heap) {
     if (atomic_load_explicit(&heap->threadCountsResolved,
                              memory_order_relaxed)) {
         return;
@@ -259,7 +260,7 @@ static void resolveThreadCountsLocked(JadeHeap *heap) {
                           memory_order_release);
 }
 
-static void ensureThreadCountsResolved(JadeHeap *heap) {
+static void ensureThreadCountsResolved(HelixHeap *heap) {
     if (LIKELY(atomic_load_explicit(&heap->threadCountsResolved,
                                     memory_order_acquire))) {
         return;
@@ -269,9 +270,9 @@ static void ensureThreadCountsResolved(JadeHeap *heap) {
     mutex_unlock(&heap->workerSpawnLock);
 }
 
-static ThreadRoutineReturnType WINAPI jadeWorkerLoop(void *rawArg) {
-    JadeWorkerSlot *slot = (JadeWorkerSlot *)rawArg;
-    JadeHeap *heap = slot->heap;
+static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
+    HelixWorkerSlot *slot = (HelixWorkerSlot *)rawArg;
+    HelixHeap *heap = slot->heap;
     int id = slot->id;
     setupInternalGCThread();
 
@@ -280,7 +281,7 @@ static ThreadRoutineReturnType WINAPI jadeWorkerLoop(void *rawArg) {
         pthread_mutex_lock(&heap->workerLock);
         while (!atomic_load_explicit(&heap->workersShutdown,
                                      memory_order_acquire) &&
-               (heap->activeTask == JADE_TASK_NONE ||
+               (heap->activeTask == HELIX_TASK_NONE ||
                 heap->taskEpoch == seenEpoch ||
                 id >= heap->targetWorkersForTask)) {
             pthread_cond_wait(&heap->workerWakeCond, &heap->workerLock);
@@ -291,11 +292,11 @@ static ThreadRoutineReturnType WINAPI jadeWorkerLoop(void *rawArg) {
             break;
         }
         seenEpoch = heap->taskEpoch;
-        JadeWorkerTask task = (JadeWorkerTask)heap->activeTask;
+        HelixWorkerTask task = (HelixWorkerTask)heap->activeTask;
         heap->runningWorkersForTask++;
         pthread_mutex_unlock(&heap->workerLock);
 
-        JadeCollector_ExecuteWorkerTask(heap, id, task);
+        HelixCollector_ExecuteWorkerTask(heap, id, task);
 
         pthread_mutex_lock(&heap->workerLock);
         heap->runningWorkersForTask--;
@@ -307,14 +308,14 @@ static ThreadRoutineReturnType WINAPI jadeWorkerLoop(void *rawArg) {
     return (ThreadRoutineReturnType)0;
 }
 
-static void ensureBgWorkers(JadeHeap *heap, int targetBgHelpers) {
+static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     ensureThreadCountsResolved(heap);
     int maxHelpers = heap->chasingGcThreads - 1;
     if (maxHelpers < 0)
         maxHelpers = 0;
-    if (maxHelpers > JADE_MAX_GC_THREADS)
-        maxHelpers = JADE_MAX_GC_THREADS;
+    if (maxHelpers > HELIX_MAX_GC_THREADS)
+        maxHelpers = HELIX_MAX_GC_THREADS;
     if (targetBgHelpers > maxHelpers)
         targetBgHelpers = maxHelpers;
     if (targetBgHelpers <= 0)
@@ -335,9 +336,9 @@ static void ensureBgWorkers(JadeHeap *heap, int targetBgHelpers) {
         for (int i = heap->spawnedWorkerCount; i < targetBgHelpers; i++) {
             heap->workerSlots[i].heap = heap;
             heap->workerSlots[i].id = i;
-            if (!thread_create(&heap->workerThreads[i], jadeWorkerLoop,
+            if (!thread_create(&heap->workerThreads[i], helixWorkerLoop,
                                &heap->workerSlots[i])) {
-                GC_LOG_WARN("Jade GC: continuing with %d of %d background "
+                GC_LOG_WARN("Helix GC: continuing with %d of %d background "
                             "workers after thread_create failure",
                             i, targetBgHelpers);
                 atomic_store_explicit(&heap->workerSpawnFailed, true,
@@ -356,7 +357,7 @@ static void ensureBgWorkers(JadeHeap *heap, int targetBgHelpers) {
 #endif
 }
 
-void JadeHeap_EnsureWorkersForTask(JadeHeap *heap, bool useChasingThreads) {
+void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     ensureThreadCountsResolved(heap);
     int desired =
@@ -373,13 +374,13 @@ void JadeHeap_EnsureWorkersForTask(JadeHeap *heap, bool useChasingThreads) {
 #endif
 }
 
-static ThreadRoutineReturnType WINAPI jadeBackgroundCoordinator(void *rawArg) {
-    JadeHeap *heap = (JadeHeap *)rawArg;
+static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
+    HelixHeap *heap = (HelixHeap *)rawArg;
     setupInternalGCThread();
     // Pre-map cardSnapshot and fan out normal worker threads off the mutator
     // path before the first collection is even requested.
-    JadeHeap_EnsureYoungMetadata(heap);
-    JadeHeap_EnsureWorkersForTask(heap, false);
+    HelixHeap_EnsureYoungMetadata(heap);
+    HelixHeap_EnsureWorkersForTask(heap, false);
 
     for (;;) {
         pthread_mutex_lock(&heap->bgLock);
@@ -401,19 +402,19 @@ static ThreadRoutineReturnType WINAPI jadeBackgroundCoordinator(void *rawArg) {
         pthread_mutex_unlock(&heap->bgLock);
 
         if (doYoung) {
-            JadeCollector_CollectYoung(heap, false);
+            HelixCollector_CollectYoung(heap, false);
         }
         if (doOld) {
-            JadeCollector_CollectOld(heap, false);
-            JadeHeap_DecayFreeRegions(heap);
+            HelixCollector_CollectOld(heap, false);
+            HelixHeap_DecayFreeRegions(heap);
         }
 
-        JadeHeap_NotifyGcProgress(heap);
+        HelixHeap_NotifyGcProgress(heap);
     }
     return (ThreadRoutineReturnType)0;
 }
 
-void JadeHeap_NotifyGcProgress(JadeHeap *heap) {
+void HelixHeap_NotifyGcProgress(HelixHeap *heap) {
     if (heap->bgThreadStarted) {
         pthread_mutex_lock(&heap->bgLock);
         pthread_cond_broadcast(&heap->bgDoneCond);
@@ -421,40 +422,41 @@ void JadeHeap_NotifyGcProgress(JadeHeap *heap) {
     }
 }
 
-bool JadeHeap_EnsureBgCoordinator(JadeHeap *heap) {
+bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     uint_fast8_t st =
         atomic_load_explicit(&heap->bgInitState, memory_order_acquire);
-    if (LIKELY(st == JADE_BG_RUNNING))
+    if (LIKELY(st == HELIX_BG_RUNNING))
         return true;
-    if (UNLIKELY(st == JADE_BG_FAILED))
+    if (UNLIKELY(st == HELIX_BG_FAILED))
         return false;
 
     pthread_mutex_lock(&heap->bgLock);
     st = atomic_load_explicit(&heap->bgInitState, memory_order_relaxed);
-    if (st == JADE_BG_UNINIT &&
+    if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
         ensureThreadCountsResolved(heap);
-        if (thread_create(&heap->bgThread, jadeBackgroundCoordinator, heap)) {
+        if (thread_create(&heap->bgThread, helixBackgroundCoordinator, heap)) {
             heap->bgThreadStarted = true;
-            st = JADE_BG_RUNNING;
+            st = HELIX_BG_RUNNING;
         } else {
-            GC_LOG_WARN("Jade GC: background coordinator thread_create failed; "
-                        "continuing with synchronous collection");
-            st = JADE_BG_FAILED;
+            GC_LOG_WARN(
+                "Helix GC: background coordinator thread_create failed; "
+                "continuing with synchronous collection");
+            st = HELIX_BG_FAILED;
         }
         atomic_store_explicit(&heap->bgInitState, st, memory_order_release);
     }
     pthread_mutex_unlock(&heap->bgLock);
-    return st == JADE_BG_RUNNING;
+    return st == HELIX_BG_RUNNING;
 #else
     (void)heap;
     return false;
 #endif
 }
 
-void JadeHeap_RequestAsyncGC(JadeHeap *heap, bool needYoung, bool needOld) {
-    if (!JadeHeap_EnsureBgCoordinator(heap))
+void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
+    if (!HelixHeap_EnsureBgCoordinator(heap))
         return;
     bool notify = false;
     if (needYoung &&
@@ -475,20 +477,20 @@ void JadeHeap_RequestAsyncGC(JadeHeap *heap, bool needYoung, bool needOld) {
     }
 }
 
-void JadeHeap_EnterChasingMode(JadeHeap *heap) {
+void HelixHeap_EnterChasingMode(HelixHeap *heap) {
     bool prev = atomic_exchange_explicit(&heap->chasingMode, true,
                                          memory_order_acq_rel);
     // On-demand burst: ensure all chasing worker threads exist outside STW.
-    JadeHeap_EnsureWorkersForTask(heap, true);
+    HelixHeap_EnsureWorkersForTask(heap, true);
     if (!prev) {
-        GC_LOG_DEBUG("Jade GC: entering chasing mode (%d -> %d threads)",
+        GC_LOG_DEBUG("Helix GC: entering chasing mode (%d -> %d threads)",
                      heap->normalGcThreads, heap->chasingGcThreads);
     }
     int availHelpers =
         atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
     // Wake idle workers immediately if a parallel task is currently running.
     pthread_mutex_lock(&heap->workerLock);
-    if (heap->activeTask != JADE_TASK_NONE &&
+    if (heap->activeTask != HELIX_TASK_NONE &&
         heap->targetWorkersForTask < availHelpers) {
         heap->targetWorkersForTask = availHelpers;
         pthread_cond_broadcast(&heap->workerWakeCond);
@@ -496,44 +498,44 @@ void JadeHeap_EnterChasingMode(JadeHeap *heap) {
     pthread_mutex_unlock(&heap->workerLock);
 }
 
-void JadeHeap_LeaveChasingMode(JadeHeap *heap) {
+void HelixHeap_LeaveChasingMode(HelixHeap *heap) {
     atomic_store_explicit(&heap->chasingMode, false, memory_order_release);
 }
 
-static int maxUsefulThreadsForTask(JadeHeap *heap, JadeWorkerTask task,
+static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
                                    uint32_t workUnits) {
     switch (task) {
-    case JADE_TASK_OLD_EVAC_GROUP:
+    case HELIX_TASK_OLD_EVAC_GROUP:
         return workUnits > 0 ? (int)workUnits : 1;
-    case JADE_TASK_OLD_BUILD_RSET:
+    case HELIX_TASK_OLD_BUILD_RSET:
         return workUnits > 0 ? (int)((workUnits + 127U) / 128U) : 1;
-    case JADE_TASK_OLD_UPDATE_REFS:
+    case HELIX_TASK_OLD_UPDATE_REFS:
         return workUnits > 0 ? (int)((workUnits + 63U) / 64U) : 1;
-    case JADE_TASK_YOUNG_EVAC:
+    case HELIX_TASK_YOUNG_EVAC:
         if (workUnits == 0U &&
-            JadeWorkQueue_ChunkCount(&heap->youngWorkQueue) == 0U)
+            HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) == 0U)
             return 1;
-        return JADE_MAX_GC_THREADS;
-    case JADE_TASK_OLD_MARK:
-    case JADE_TASK_FULL_MARK:
-        if (JadeWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
-            JadeWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
+        return HELIX_MAX_GC_THREADS;
+    case HELIX_TASK_OLD_MARK:
+    case HELIX_TASK_FULL_MARK:
+        if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
+            HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
             return 1;
-        return JADE_MAX_GC_THREADS;
-    case JADE_TASK_YOUNG_WEAK_PROC: {
-        size_t chunks = JadeWorkQueue_ChunkCount(&heap->youngWeakRefQueue);
+        return HELIX_MAX_GC_THREADS;
+    case HELIX_TASK_YOUNG_WEAK_PROC: {
+        size_t chunks = HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue);
         return chunks > 1U ? (int)chunks : 1;
     }
-    case JADE_TASK_OLD_WEAK_PROC: {
-        size_t chunks = JadeWorkQueue_ChunkCount(&heap->oldWeakRefQueue);
+    case HELIX_TASK_OLD_WEAK_PROC: {
+        size_t chunks = HelixWorkQueue_ChunkCount(&heap->oldWeakRefQueue);
         return chunks > 1U ? (int)chunks : 1;
     }
     default:
-        return JADE_MAX_GC_THREADS;
+        return HELIX_MAX_GC_THREADS;
     }
 }
 
-static void dispatchTaskLocked(JadeHeap *heap, JadeWorkerTask task,
+static void dispatchTaskLocked(HelixHeap *heap, HelixWorkerTask task,
                                uint32_t workUnits, bool useChasingThreads) {
     ensureThreadCountsResolved(heap);
     int desired =
@@ -546,7 +548,7 @@ static void dispatchTaskLocked(JadeHeap *heap, JadeWorkerTask task,
         desired = maxUseful;
 
     if (desired <= 1) {
-        JadeCollector_ExecuteWorkerTask(heap, 0, task);
+        HelixCollector_ExecuteWorkerTask(heap, 0, task);
         return;
     }
 
@@ -558,7 +560,7 @@ static void dispatchTaskLocked(JadeHeap *heap, JadeWorkerTask task,
         bgWorkers = availHelpers;
 
     if (bgWorkers <= 0) {
-        JadeCollector_ExecuteWorkerTask(heap, 0, task);
+        HelixCollector_ExecuteWorkerTask(heap, 0, task);
         return;
     }
 
@@ -571,20 +573,20 @@ static void dispatchTaskLocked(JadeHeap *heap, JadeWorkerTask task,
     pthread_mutex_unlock(&heap->workerLock);
 
     // Calling thread participates alongside background helpers.
-    JadeCollector_ExecuteWorkerTask(heap, availHelpers, task);
+    HelixCollector_ExecuteWorkerTask(heap, availHelpers, task);
 
     // Wait for all dispatched workers to complete this phase.
     pthread_mutex_lock(&heap->workerLock);
     while (heap->runningWorkersForTask > 0) {
         pthread_cond_wait(&heap->workerDoneCond, &heap->workerLock);
     }
-    heap->activeTask = JADE_TASK_NONE;
+    heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
     pthread_mutex_unlock(&heap->workerLock);
 }
 
-void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
-                              uint32_t workUnits, bool useChasingThreads) {
+void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
+                               uint32_t workUnits, bool useChasingThreads) {
     mutex_lock(&heap->taskDispatchLock);
     atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
     heap->taskLimit = workUnits;
@@ -592,28 +594,28 @@ void JadeHeap_RunParallelTask(JadeHeap *heap, JadeWorkerTask task,
     mutex_unlock(&heap->taskDispatchLock);
 }
 
-void JadeHeap_RunYoungEvacTask(JadeHeap *heap, uint32_t snapshotCards) {
+void HelixHeap_RunYoungEvacTask(HelixHeap *heap, uint32_t snapshotCards) {
     heap->youngCardLimit = snapshotCards;
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (mutex_tryLock(&heap->taskDispatchLock)) {
-        dispatchTaskLocked(heap, JADE_TASK_YOUNG_EVAC, snapshotCards, false);
+        dispatchTaskLocked(heap, HELIX_TASK_YOUNG_EVAC, snapshotCards, false);
         mutex_unlock(&heap->taskDispatchLock);
     } else {
         // Old GC Phase 1/3 currently holds the background worker pool; run
         // Young evacuation directly on the calling thread without blocking.
-        JadeCollector_ExecuteWorkerTask(heap, 0, JADE_TASK_YOUNG_EVAC);
+        HelixCollector_ExecuteWorkerTask(heap, 0, HELIX_TASK_YOUNG_EVAC);
     }
 }
 
-void JadeHeap_RunYoungWeakProcTask(JadeHeap *heap) {
+void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap) {
     if (mutex_tryLock(&heap->taskDispatchLock)) {
-        dispatchTaskLocked(heap, JADE_TASK_YOUNG_WEAK_PROC, 1, false);
+        dispatchTaskLocked(heap, HELIX_TASK_YOUNG_WEAK_PROC, 1, false);
         mutex_unlock(&heap->taskDispatchLock);
     } else {
         // Old GC Phase 3 currently holds the background worker pool; drain
         // Young weak references directly on the calling thread without
         // blocking.
-        JadeCollector_ExecuteWorkerTask(heap, 0, JADE_TASK_YOUNG_WEAK_PROC);
+        HelixCollector_ExecuteWorkerTask(heap, 0, HELIX_TASK_YOUNG_WEAK_PROC);
     }
 }
 
@@ -631,11 +633,11 @@ static double parseDoubleEnv(const char *name, double defVal) {
     return v;
 }
 
-static void initRegionDescriptor(JadeHeap *heap, uint32_t i) {
-    JadeRegion *r = &heap->regions[i];
+static void initRegionDescriptor(HelixHeap *heap, uint32_t i) {
+    HelixRegion *r = &heap->regions[i];
     r->id = i;
-    atomic_init(&r->state, JADE_REGION_FREE);
-    uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, i);
+    atomic_init(&r->state, HELIX_REGION_FREE);
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
     atomic_init(&r->top, base);
     atomic_init(&r->tams, base);
     atomic_init(&r->liveBytes, 0);
@@ -647,22 +649,22 @@ static void initRegionDescriptor(JadeHeap *heap, uint32_t i) {
     r->humongousSpan = 1;
     r->nextFree = UINT32_MAX;
     atomic_init(&r->dirtyLimit, base);
-    atomic_init(&r->bitmapState, JADE_BM_FULL);
+    atomic_init(&r->bitmapState, HELIX_BM_FULL);
     atomic_init(&r->evacVerifyHits, 0);
 }
 
-void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
-    memset(heap, 0, sizeof(JadeHeap));
+void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
+    memset(heap, 0, sizeof(HelixHeap));
 
     size_t memLimit = getMemoryLimit();
     if (maxHeapSize == 0 || maxHeapSize > memLimit) {
         maxHeapSize = memLimit;
     }
-    if (maxHeapSize < JADE_MIN_HEAP_SIZE) {
-        maxHeapSize = JADE_MIN_HEAP_SIZE;
+    if (maxHeapSize < HELIX_MIN_HEAP_SIZE) {
+        maxHeapSize = HELIX_MIN_HEAP_SIZE;
     }
-    if (minHeapSize < JADE_MIN_HEAP_SIZE) {
-        minHeapSize = JADE_MIN_HEAP_SIZE;
+    if (minHeapSize < HELIX_MIN_HEAP_SIZE) {
+        minHeapSize = HELIX_MIN_HEAP_SIZE;
     }
     if (minHeapSize > maxHeapSize) {
         minHeapSize = maxHeapSize;
@@ -686,8 +688,8 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     uint32_t maxRegions = (uint32_t)(maxHeapSize >> regionShift);
     uint32_t initRegions = (uint32_t)(minHeapSize >> regionShift);
-    size_t granuleCount = maxHeapSize >> JADE_BITMAP_GRANULARITY_SHIFT;
-    size_t cardCount = maxHeapSize >> JADE_CARD_SHIFT;
+    size_t granuleCount = maxHeapSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
+    size_t cardCount = maxHeapSize >> HELIX_CARD_SHIFT;
 
     heap->regionShift = regionShift;
     heap->regionSize = regionSize;
@@ -700,21 +702,21 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->minHeapSize = minHeapSize;
     heap->maxHeapSize = maxHeapSize;
 
-    // Configurable Jade ratios (Paper Section 3.2 & 4.2 defaults).
+    // Configurable Helix ratios (Paper Section 3.2 & 4.2 defaults).
     heap->liveThreshold =
-        parseDoubleEnv("GC_JADE_LIVE_THRESHOLD", JADE_DEFAULT_LIVE_THRESHOLD);
+        parseDoubleEnv("GC_HELIX_LIVE_THRESHOLD", HELIX_DEFAULT_LIVE_THRESHOLD);
     heap->youngRatio =
-        parseDoubleEnv("GC_JADE_YOUNG_RATIO", JADE_DEFAULT_YOUNG_RATIO);
-    heap->oldTriggerRatio = parseDoubleEnv("GC_JADE_OLD_TRIGGER_RATIO",
-                                           JADE_DEFAULT_OLD_TRIGGER_RATIO);
-    heap->youngTriggerRatio = parseDoubleEnv("GC_JADE_YOUNG_TRIGGER_RATIO",
-                                             JADE_DEFAULT_YOUNG_TRIGGER_RATIO);
+        parseDoubleEnv("GC_HELIX_YOUNG_RATIO", HELIX_DEFAULT_YOUNG_RATIO);
+    heap->oldTriggerRatio = parseDoubleEnv("GC_HELIX_OLD_TRIGGER_RATIO",
+                                           HELIX_DEFAULT_OLD_TRIGGER_RATIO);
+    heap->youngTriggerRatio = parseDoubleEnv("GC_HELIX_YOUNG_TRIGGER_RATIO",
+                                             HELIX_DEFAULT_YOUNG_TRIGGER_RATIO);
     heap->youngTriggerExplicit =
-        (getenv("GC_JADE_YOUNG_TRIGGER_RATIO") != NULL);
-    heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_JADE_MAX_GROUPS",
-                                                          JADE_MAX_GROUPS);
-    if (heap->maxGroups == 0 || heap->maxGroups > JADE_MAX_GROUPS) {
-        heap->maxGroups = JADE_MAX_GROUPS;
+        (getenv("GC_HELIX_YOUNG_TRIGGER_RATIO") != NULL);
+    heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_HELIX_MAX_GROUPS",
+                                                          HELIX_MAX_GROUPS);
+    if (heap->maxGroups == 0 || heap->maxGroups > HELIX_MAX_GROUPS) {
+        heap->maxGroups = HELIX_MAX_GROUPS;
     }
 
     // PR #5792: Capture GC_NPROCS env override (and Linux startup CPU affinity)
@@ -722,15 +724,15 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // during process startup.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 #ifdef __linux__
-    jadeHasStartupAffinity =
-        (sched_getaffinity(0, sizeof(cpu_set_t), &jadeStartupAffinity) == 0);
+    helixHasStartupAffinity =
+        (sched_getaffinity(0, sizeof(cpu_set_t), &helixStartupAffinity) == 0);
 #endif
     long envNprocs = Parse_Env_Or_Default_Long("GC_NPROCS", 0);
     heap->envGcThreads = envNprocs > 0 ? (int)envNprocs : 0;
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     atomic_init(&heap->threadCountsResolved, false);
-    atomic_init(&heap->bgInitState, JADE_BG_UNINIT);
+    atomic_init(&heap->bgInitState, HELIX_BG_UNINIT);
 #else
     // Single-threaded build (`SN_ThreadLocal` is non-TLS global storage): run
     // all GC work inline on the single thread with zero background pthreads.
@@ -738,15 +740,15 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     atomic_init(&heap->threadCountsResolved, true);
-    atomic_init(&heap->bgInitState, JADE_BG_FAILED);
+    atomic_init(&heap->bgInitState, HELIX_BG_FAILED);
 #endif
 
     // Reserve main region-aligned heap virtual address space.
     heap->heapBase =
-        (uintptr_t)mapAlignedOrExit(maxHeapSize, regionSize, "jade heap");
+        (uintptr_t)mapAlignedOrExit(maxHeapSize, regionSize, "helix heap");
 #ifdef _WIN32
     if (!memoryCommit((void *)heap->heapBase, minHeapSize)) {
-        GC_LOG_ERROR("Jade GC: failed to commit initial heap");
+        GC_LOG_ERROR("Helix GC: failed to commit initial heap");
         _Exit(1);
     }
 #endif
@@ -755,19 +757,19 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // are touched at startup) and mutator fast-path barrier/lookup tables.
     // Auxiliary GC-only tables (cardSnapshot, oldDeltaCards, liveBitmap, CRDT,
     // and 16 groupRSets) are deferred until Young/Old GC actually runs.
-    heap->regions = (JadeRegion *)calloc(maxRegions, sizeof(JadeRegion));
+    heap->regions = (HelixRegion *)calloc(maxRegions, sizeof(HelixRegion));
     if (heap->regions == NULL) {
-        GC_LOG_ERROR("Jade GC: failed to allocate region descriptor table");
+        GC_LOG_ERROR("Helix GC: failed to allocate region descriptor table");
         _Exit(1);
     }
     heap->csetTable = (uint8_t *)mapMetadataOrExit(maxRegions, "cset table");
     heap->cardTable = (uint8_t *)mapMetadataOrExit(cardCount, "card table");
 
-    size_t objBitmapBytes = JadeBitmap_RequiredBytes(granuleCount);
+    size_t objBitmapBytes = HelixBitmap_RequiredBytes(granuleCount);
     void *allocBmMem = mapMetadataOrExit(objBitmapBytes, "alloc bitmap");
     void *pinBmMem = mapMetadataOrExit(objBitmapBytes, "pin bitmap");
-    JadeBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
-    JadeBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
+    HelixBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
+    HelixBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
 
     mutex_init(&heap->metadataLock);
     atomic_init(&heap->youngMetadataReady, false);
@@ -797,7 +799,7 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->activeOldCopyRegionId, UINT32_MAX);
     atomic_init(&heap->activeSurvivorCopyRegionId, UINT32_MAX);
 
-    atomic_init(&heap->phase, JADE_PHASE_IDLE);
+    atomic_init(&heap->phase, HELIX_PHASE_IDLE);
     atomic_init(&heap->youngGcActive, false);
     atomic_init(&heap->oldGcActive, false);
     atomic_init(&heap->oldMarkingActive, false);
@@ -815,12 +817,12 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->weakRefsCollectedPending, false);
     atomic_init(&heap->clearSoftReferences, false);
 
-    JadeWorkQueue_Init(&heap->youngWorkQueue);
-    JadeWorkQueue_Init(&heap->oldMarkQueue);
-    JadeWorkQueue_Init(&heap->satbQueue);
-    JadeWorkQueue_Init(&heap->youngWeakRefQueue);
-    JadeWorkQueue_Init(&heap->oldWeakRefQueue);
-    JadeGroupPlan_Init(&heap->groupPlan);
+    HelixWorkQueue_Init(&heap->youngWorkQueue);
+    HelixWorkQueue_Init(&heap->oldMarkQueue);
+    HelixWorkQueue_Init(&heap->satbQueue);
+    HelixWorkQueue_Init(&heap->youngWeakRefQueue);
+    HelixWorkQueue_Init(&heap->oldWeakRefQueue);
+    HelixGroupPlan_Init(&heap->groupPlan);
 
     atomic_init(&heap->promotionRateBps, 0);
     atomic_init(&heap->estimatedOldGcNs, 50000000ULL); // 50ms initial estimate
@@ -835,10 +837,10 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
-    JadeHeap_RefillEmergencyReserve(heap);
+    HelixHeap_RefillEmergencyReserve(heap);
 
     // Publish barrier fast-path globals before any mutator code executes.
-    JadeBarrier_Init(heap);
+    HelixBarrier_Init(heap);
 
     // Initialize worker & background coordinator synchronization primitives
     // without spawning pthreads until GC is first triggered (PR #5792).
@@ -849,7 +851,7 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     pthread_mutex_init(&heap->workerLock, NULL);
     pthread_cond_init(&heap->workerWakeCond, NULL);
     pthread_cond_init(&heap->workerDoneCond, NULL);
-    heap->activeTask = JADE_TASK_NONE;
+    heap->activeTask = HELIX_TASK_NONE;
     heap->taskEpoch = 0;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
@@ -871,13 +873,13 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     pthread_cond_init(&heap->bgDoneCond, NULL);
 
     heap->initialized = true;
-    GC_LOG_INFO("Jade GC initialized: init=%zuMB max=%zuMB region=%zuKB "
+    GC_LOG_INFO("Helix GC initialized: init=%zuMB max=%zuMB region=%zuKB "
                 "regions=%u/%u (lazy workers)",
                 minHeapSize / (1024 * 1024), maxHeapSize / (1024 * 1024),
                 regionSize / 1024, initRegions, maxRegions);
 }
 
-void JadeHeap_Shutdown(JadeHeap *heap) {
+void HelixHeap_Shutdown(HelixHeap *heap) {
     if (!heap->initialized)
         return;
     heap->initialized = false;
@@ -891,7 +893,7 @@ void JadeHeap_Shutdown(JadeHeap *heap) {
         pthread_join(heap->bgThread, NULL);
         heap->bgThreadStarted = false;
     }
-    atomic_store_explicit(&heap->bgInitState, JADE_BG_UNINIT,
+    atomic_store_explicit(&heap->bgInitState, HELIX_BG_UNINIT,
                           memory_order_release);
 
     mutex_lock(&heap->workerSpawnLock);
@@ -909,10 +911,10 @@ void JadeHeap_Shutdown(JadeHeap *heap) {
     }
     pthread_cond_destroy(&heap->oldMarkPauseCond);
     pthread_mutex_destroy(&heap->oldMarkPauseLock);
-    JadeGroupPlan_Destroy(&heap->groupPlan);
+    HelixGroupPlan_Destroy(&heap->groupPlan);
 }
 
-void JadeHeap_AfterForkChild(JadeHeap *heap) {
+void HelixHeap_AfterForkChild(HelixHeap *heap) {
     // Only the fork-calling mutator thread survives in the child process;
     // reset all locks and mark background coordinator & workers unspawned so
     // any subsequent GC in the child spawns fresh threads cleanly.
@@ -939,7 +941,7 @@ void JadeHeap_AfterForkChild(JadeHeap *heap) {
     atomic_store_explicit(&heap->workerSpawnFailed, false,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->workersShutdown, false, memory_order_relaxed);
-    heap->activeTask = JADE_TASK_NONE;
+    heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
     pthread_mutex_init(&heap->oldMarkPauseLock, NULL);
@@ -957,10 +959,10 @@ void JadeHeap_AfterForkChild(JadeHeap *heap) {
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_relaxed);
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_relaxed);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    atomic_store_explicit(&heap->bgInitState, JADE_BG_UNINIT,
+    atomic_store_explicit(&heap->bgInitState, HELIX_BG_UNINIT,
                           memory_order_relaxed);
 #else
-    atomic_store_explicit(&heap->bgInitState, JADE_BG_FAILED,
+    atomic_store_explicit(&heap->bgInitState, HELIX_BG_FAILED,
                           memory_order_relaxed);
 #endif
 }
@@ -968,7 +970,7 @@ void JadeHeap_AfterForkChild(JadeHeap *heap) {
 // =============================================================================
 // Region Pool Operations & Heap Growth
 // =============================================================================
-bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions) {
+bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
     mutex_lock(&heap->regionLock);
     uint32_t cur =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
@@ -986,7 +988,7 @@ bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions) {
     }
 #ifdef _WIN32
     uintptr_t commitStart =
-        JadeRegion_Base(heap->heapBase, heap->regionShift, cur);
+        HelixRegion_Base(heap->heapBase, heap->regionShift, cur);
     if (!memoryCommit((void *)commitStart, (size_t)add * heap->regionSize)) {
         mutex_unlock(&heap->regionLock);
         return false;
@@ -1006,12 +1008,12 @@ bool JadeHeap_TryGrow(JadeHeap *heap, uint32_t additionalRegions) {
     atomic_fetch_add_explicit(&heap->freeRegionCount, add,
                               memory_order_release);
     mutex_unlock(&heap->regionLock);
-    GC_LOG_DEBUG("Jade GC: grew heap by %u regions (committed=%zuMB)", add,
+    GC_LOG_DEBUG("Helix GC: grew heap by %u regions (committed=%zuMB)", add,
                  nextBytes / (1024 * 1024));
     return true;
 }
 
-static inline void jadeRegionRaiseDirtyLimit(JadeRegion *r, uintptr_t limit) {
+static inline void helixRegionRaiseDirtyLimit(HelixRegion *r, uintptr_t limit) {
     uintptr_t cur = atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
     while (limit > cur) {
         if (atomic_compare_exchange_weak_explicit(&r->dirtyLimit, &cur, limit,
@@ -1030,33 +1032,36 @@ static inline void zeroClaimedRange(uintptr_t start, uintptr_t end,
     }
 }
 
-void JadeHeap_AccountRegionStateChange(JadeHeap *heap, JadeRegionState oldState,
-                                       JadeRegionState newState) {
-    if (oldState == JADE_REGION_YOUNG || oldState == JADE_REGION_YOUNG_SURVIVOR)
+void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
+                                        HelixRegionState oldState,
+                                        HelixRegionState newState) {
+    if (oldState == HELIX_REGION_YOUNG ||
+        oldState == HELIX_REGION_YOUNG_SURVIVOR)
         atomic_fetch_sub_explicit(&heap->youngRegionCount, 1,
                                   memory_order_relaxed);
-    else if (oldState == JADE_REGION_OLD)
+    else if (oldState == HELIX_REGION_OLD)
         atomic_fetch_sub_explicit(&heap->oldRegionCount, 1,
                                   memory_order_relaxed);
-    else if (oldState == JADE_REGION_HUMONGOUS_START ||
-             oldState == JADE_REGION_HUMONGOUS_CONT)
+    else if (oldState == HELIX_REGION_HUMONGOUS_START ||
+             oldState == HELIX_REGION_HUMONGOUS_CONT)
         atomic_fetch_sub_explicit(&heap->humongousRegionCount, 1,
                                   memory_order_relaxed);
 
-    if (newState == JADE_REGION_YOUNG || newState == JADE_REGION_YOUNG_SURVIVOR)
+    if (newState == HELIX_REGION_YOUNG ||
+        newState == HELIX_REGION_YOUNG_SURVIVOR)
         atomic_fetch_add_explicit(&heap->youngRegionCount, 1,
                                   memory_order_relaxed);
-    else if (newState == JADE_REGION_OLD)
+    else if (newState == HELIX_REGION_OLD)
         atomic_fetch_add_explicit(&heap->oldRegionCount, 1,
                                   memory_order_relaxed);
-    else if (newState == JADE_REGION_HUMONGOUS_START ||
-             newState == JADE_REGION_HUMONGOUS_CONT)
+    else if (newState == HELIX_REGION_HUMONGOUS_START ||
+             newState == HELIX_REGION_HUMONGOUS_CONT)
         atomic_fetch_add_explicit(&heap->humongousRegionCount, 1,
                                   memory_order_relaxed);
 }
 
-void JadeHeap_DecayFreeRegions(JadeHeap *heap) {
-    uint32_t committed = JadeHeap_CommittedRegions(heap);
+void HelixHeap_DecayFreeRegions(HelixHeap *heap) {
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
     uint32_t warmFloor = committed / 3U;
     if (warmFloor < minKeep)
@@ -1071,11 +1076,11 @@ void JadeHeap_DecayFreeRegions(JadeHeap *heap) {
     uint32_t *link = &heap->freeListHead;
     while (*link != UINT32_MAX) {
         uint32_t id = *link;
-        JadeRegion *r = &heap->regions[id];
+        HelixRegion *r = &heap->regions[id];
         if (r->idleCycles < 255U)
             r->idleCycles++;
         uintptr_t base =
-            JadeRegion_Base(heap->heapBase, heap->regionShift, r->id);
+            HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
         uintptr_t dirty =
             atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
         if (batchCount < 16U && avail - batchCount > warmFloor &&
@@ -1098,8 +1103,9 @@ void JadeHeap_DecayFreeRegions(JadeHeap *heap) {
 
     for (uint32_t i = 0; i < batchCount; i++) {
         uint32_t id = batch[i];
-        JadeRegion *r = &heap->regions[id];
-        uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, id);
+        HelixRegion *r = &heap->regions[id];
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, id);
         uintptr_t dirty =
             atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
         if (dirty > base) {
@@ -1136,23 +1142,24 @@ void JadeHeap_DecayFreeRegions(JadeHeap *heap) {
     mutex_unlock(&heap->regionLock);
 }
 
-static JadeRegion *allocRegionImpl(JadeHeap *heap, JadeRegionState newState,
-                                   uint8_t age, bool allowReserve,
-                                   bool allowGrow) {
+static HelixRegion *allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
+                                    uint8_t age, bool allowReserve,
+                                    bool allowGrow) {
     mutex_lock(&heap->regionLock);
     uint32_t freeCount =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    uint32_t minFree = allowReserve ? 0U : JadeHeap_MinFreeReserveRegions(heap);
+    uint32_t minFree =
+        allowReserve ? 0U : HelixHeap_MinFreeReserveRegions(heap);
     if (freeCount <= minFree || heap->freeListHead == UINT32_MAX) {
         mutex_unlock(&heap->regionLock);
         if (!allowGrow) {
             return NULL;
         }
         // Attempt heap growth before giving up.
-        uint32_t growBy = JadeHeap_CommittedRegions(heap) / 4;
+        uint32_t growBy = HelixHeap_CommittedRegions(heap) / 4;
         if (growBy < 4)
             growBy = 4;
-        if (JadeHeap_TryGrow(heap, growBy)) {
+        if (HelixHeap_TryGrow(heap, growBy)) {
             mutex_lock(&heap->regionLock);
             freeCount = atomic_load_explicit(&heap->freeRegionCount,
                                              memory_order_relaxed);
@@ -1166,12 +1173,12 @@ static JadeRegion *allocRegionImpl(JadeHeap *heap, JadeRegionState newState,
     }
 
     uint32_t id = heap->freeListHead;
-    JadeRegion *r = &heap->regions[id];
+    HelixRegion *r = &heap->regions[id];
     heap->freeListHead = r->nextFree;
     r->nextFree = UINT32_MAX;
     atomic_fetch_sub_explicit(&heap->freeRegionCount, 1, memory_order_relaxed);
 
-    uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, id);
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     // Allocate-black during concurrent old marking: TAMS = base so every object
     // allocated into this fresh region is >= TAMS and treated as live.
@@ -1184,13 +1191,14 @@ static JadeRegion *allocRegionImpl(JadeHeap *heap, JadeRegionState newState,
     r->idleCycles = 0;
     r->humongousSpan = 1;
     atomic_store_explicit(&r->bitmapState,
-                          (newState == JADE_REGION_YOUNG) ? JADE_BM_ANCHORS_ONLY
-                                                          : JADE_BM_FULL,
+                          (newState == HELIX_REGION_YOUNG)
+                              ? HELIX_BM_ANCHORS_ONLY
+                              : HELIX_BM_FULL,
                           memory_order_relaxed);
     atomic_store_explicit(&r->evacVerifyHits, 0, memory_order_relaxed);
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
-    JadeHeap_AccountRegionStateChange(heap, JADE_REGION_FREE, newState);
-    if (newState == JADE_REGION_YOUNG) {
+    HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE, newState);
+    if (newState == HELIX_REGION_YOUNG) {
         atomic_fetch_add_explicit(&heap->youngAllocatedRegions, 1,
                                   memory_order_relaxed);
     }
@@ -1199,12 +1207,12 @@ static JadeRegion *allocRegionImpl(JadeHeap *heap, JadeRegionState newState,
     return r;
 }
 
-JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
-                                 uint8_t age, bool allowReserve) {
+HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
+                                   uint8_t age, bool allowReserve) {
     return allocRegionImpl(heap, newState, age, allowReserve, true);
 }
 
-static bool removeRangeFromFreeListLocked(JadeHeap *heap, uint32_t startId,
+static bool removeRangeFromFreeListLocked(HelixHeap *heap, uint32_t startId,
                                           uint32_t span) {
     uint32_t endId = startId + span;
     uint32_t removed = 0;
@@ -1225,7 +1233,7 @@ static bool removeRangeFromFreeListLocked(JadeHeap *heap, uint32_t startId,
     return removed == span;
 }
 
-JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
+HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
     if (span == 0 || span > heap->maxRegions)
         return NULL;
 
@@ -1238,19 +1246,19 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
         for (uint32_t i = 0; i < committed; i++) {
             if (atomic_load_explicit(&heap->regions[i].state,
                                      memory_order_relaxed) ==
-                JADE_REGION_FREE) {
+                HELIX_REGION_FREE) {
                 if (runLen == 0)
                     runStart = i;
                 runLen++;
                 if (runLen == span) {
                     removeRangeFromFreeListLocked(heap, runStart, span);
                     for (uint32_t k = 0; k < span; k++) {
-                        JadeRegion *r = &heap->regions[runStart + k];
-                        uintptr_t base = JadeRegion_Base(
+                        HelixRegion *r = &heap->regions[runStart + k];
+                        uintptr_t base = HelixRegion_Base(
                             heap->heapBase, heap->regionShift, r->id);
-                        JadeRegionState st = (k == 0)
-                                                 ? JADE_REGION_HUMONGOUS_START
-                                                 : JADE_REGION_HUMONGOUS_CONT;
+                        HelixRegionState st = (k == 0)
+                                                  ? HELIX_REGION_HUMONGOUS_START
+                                                  : HELIX_REGION_HUMONGOUS_CONT;
                         atomic_store_explicit(&r->top, base + heap->regionSize,
                                               memory_order_relaxed);
                         atomic_store_explicit(&r->tams, base,
@@ -1266,20 +1274,20 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
                                               memory_order_relaxed);
                         r->idleCycles = 0;
                         r->humongousSpan = (k == 0) ? span : 0;
-                        atomic_store_explicit(&r->bitmapState, JADE_BM_FULL,
+                        atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                                               memory_order_relaxed);
                         atomic_store_explicit(&r->state, (int)st,
                                               memory_order_release);
-                        JadeHeap_AccountRegionStateChange(heap,
-                                                          JADE_REGION_FREE, st);
+                        HelixHeap_AccountRegionStateChange(
+                            heap, HELIX_REGION_FREE, st);
                     }
-                    JadeRegion *head = &heap->regions[runStart];
+                    HelixRegion *head = &heap->regions[runStart];
                     mutex_unlock(&heap->regionLock);
                     // Zero any recycled dirty prefixes outside STW and outside
                     // regionLock.
                     for (uint32_t k = 0; k < span; k++) {
-                        JadeRegion *rk = &heap->regions[runStart + k];
-                        uintptr_t baseK = JadeRegion_Base(
+                        HelixRegion *rk = &heap->regions[runStart + k];
+                        uintptr_t baseK = HelixRegion_Base(
                             heap->heapBase, heap->regionShift, rk->id);
                         uintptr_t dirtyK = atomic_load_explicit(
                             &rk->dirtyLimit, memory_order_acquire);
@@ -1295,42 +1303,42 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
         mutex_unlock(&heap->regionLock);
 
         uint32_t growBy = span > 4 ? span : 4;
-        if (!JadeHeap_TryGrow(heap, growBy)) {
+        if (!HelixHeap_TryGrow(heap, growBy)) {
             return NULL;
         }
     }
     return NULL;
 }
 
-void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
-    JadeRegion *r = &heap->regions[regionId];
+void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId) {
+    HelixRegion *r = &heap->regions[regionId];
     uintptr_t base =
-        JadeRegion_Base(heap->heapBase, heap->regionShift, regionId);
-    size_t startGranule = JadeHeap_GranuleIndex(heap, base);
+        HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
+    size_t startGranule = HelixHeap_GranuleIndex(heap, base);
     size_t granulesPerRegion =
-        heap->regionSize >> JADE_BITMAP_GRANULARITY_SHIFT;
-    size_t startCard = JadeHeap_CardIndex(heap, base);
-    size_t cardsPerRegion = heap->regionSize >> JADE_CARD_SHIFT;
+        heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
+    size_t startCard = HelixHeap_CardIndex(heap, base);
+    size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
 
     // Clear fast-path metadata slices for this region before returning it to
     // the free pool. Only touch Old-GC auxiliary tables when an Old GC cycle is
     // concurrently active (both CollectOld and CollectFullSTW bulk-clear them
     // at cycle start, keeping Young-only runs zero-fault on Old tables).
-    JadeBitmap_ClearAlignedRange(&heap->allocBitmap, startGranule,
-                                 startGranule + granulesPerRegion);
-    JadeBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
-                                 startGranule + granulesPerRegion);
+    HelixBitmap_ClearAlignedRange(&heap->allocBitmap, startGranule,
+                                  startGranule + granulesPerRegion);
+    HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
+                                  startGranule + granulesPerRegion);
     memset(&heap->cardTable[startCard], 0, cardsPerRegion);
     if (UNLIKELY(
             atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
-        JadeBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
-                                     startGranule + granulesPerRegion);
+        HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
+                                      startGranule + granulesPerRegion);
         memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
-        JadeCRDT_ClearCardRange(&heap->crdt, startCard,
-                                startCard + cardsPerRegion);
+        HelixCRDT_ClearCardRange(&heap->crdt, startCard,
+                                 startCard + cardsPerRegion);
     }
     atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
-                          JADE_CSET_NONE, memory_order_release);
+                          HELIX_CSET_NONE, memory_order_release);
 
     uint32_t expectedOld = regionId;
     atomic_compare_exchange_strong_explicit(
@@ -1345,13 +1353,13 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     // mutator TLAB/humongous allocations lazily zero claimed slices outside
     // STW.
     mutex_lock(&heap->regionLock);
-    JadeRegionState prevState =
-        (JadeRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    HelixRegionState prevState =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
     uintptr_t prevTop = atomic_load_explicit(&r->top, memory_order_relaxed);
     uintptr_t regEnd = base + heap->regionSize;
     if (prevTop > regEnd)
         prevTop = regEnd;
-    jadeRegionRaiseDirtyLimit(r, prevTop);
+    helixRegionRaiseDirtyLimit(r, prevTop);
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
@@ -1361,24 +1369,24 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
-    atomic_store_explicit(&r->bitmapState, JADE_BM_FULL, memory_order_relaxed);
+    atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_relaxed);
     atomic_store_explicit(&r->evacVerifyHits, 0, memory_order_relaxed);
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
-    atomic_store_explicit(&r->state, JADE_REGION_FREE, memory_order_release);
-    JadeHeap_AccountRegionStateChange(heap, prevState, JADE_REGION_FREE);
+    atomic_store_explicit(&r->state, HELIX_REGION_FREE, memory_order_release);
+    HelixHeap_AccountRegionStateChange(heap, prevState, HELIX_REGION_FREE);
     r->nextFree = heap->freeListHead;
     heap->freeListHead = regionId;
     atomic_fetch_add_explicit(&heap->freeRegionCount, 1, memory_order_release);
     mutex_unlock(&heap->regionLock);
 }
 
-void JadeHeap_FreeHumongous(JadeHeap *heap, uint32_t startRegionId) {
+void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId) {
     uint32_t span = heap->regions[startRegionId].humongousSpan;
     if (span == 0)
         span = 1;
     for (uint32_t i = 0; i < span; i++) {
-        JadeHeap_FreeRegion(heap, startRegionId + i);
+        HelixHeap_FreeRegion(heap, startRegionId + i);
     }
 }
 
@@ -1388,14 +1396,15 @@ void JadeHeap_FreeHumongous(JadeHeap *heap, uint32_t startRegionId) {
 // Each 64-bit allocBitmap word covers 64 x 8B granules = 512 bytes.
 // Aligning TLAB/PLAB slices to 512B guarantees every mutator owns disjoint
 // allocBitmap words, enabling fast non-RMW release-store publication.
-#define JADE_ALLOC_BITMAP_WORD_BYTES                                           \
-    ((size_t)64U << JADE_BITMAP_GRANULARITY_SHIFT)
+#define HELIX_ALLOC_BITMAP_WORD_BYTES                                          \
+    ((size_t)64U << HELIX_BITMAP_GRANULARITY_SHIFT)
 
-static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
-                                   JadeRegion *r, size_t minSize,
+static bool refillBufferFromRegion(HelixHeap *heap, HelixAllocBuffer *buf,
+                                   HelixRegion *r, size_t minSize,
                                    size_t chunkSize, bool zeroSlice) {
-    size_t alignedChunk = Jade_AlignUp(chunkSize, JADE_ALLOC_BITMAP_WORD_BYTES);
-    uintptr_t end = JadeRegion_End(heap->heapBase, heap->regionShift, r->id);
+    size_t alignedChunk =
+        Helix_AlignUp(chunkSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    uintptr_t end = HelixRegion_End(heap->heapBase, heap->regionShift, r->id);
     uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
     for (;;) {
         if (cur >= end)
@@ -1413,8 +1422,8 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                 zeroClaimedRange(cur, cur + take, dirty);
                 // Mark the 512B-aligned TLAB slice start as an anchor bit in
                 // allocBitmap so fast-path alloc_small needs zero bitmap RMWs.
-                JadeBitmap_SetExclusiveRelaxed(
-                    &heap->allocBitmap, JadeHeap_GranuleIndex(heap, cur));
+                HelixBitmap_SetExclusiveRelaxed(
+                    &heap->allocBitmap, HelixHeap_GranuleIndex(heap, cur));
             }
             // Write cursor before spanStart (spanStart was cleared by
             // FlushTlabMetrics before refill) so concurrent racy metric readers
@@ -1428,8 +1437,8 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
     }
 }
 
-static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
-                                        JadeRegionState targetState,
+static void *allocFromBufferOrNewRegion(HelixHeap *heap, HelixAllocBuffer *buf,
+                                        HelixRegionState targetState,
                                         uint8_t targetAge, size_t alignedSize,
                                         size_t refillSize, bool allowReserve,
                                         bool zeroMemory, bool allowGrow) {
@@ -1444,7 +1453,7 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
         return NULL;
     }
 
-    JadeRegion *r =
+    HelixRegion *r =
         allocRegionImpl(heap, targetState, targetAge, allowReserve, allowGrow);
     if (r == NULL) {
         return NULL;
@@ -1459,72 +1468,72 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
         }
     } else {
         uintptr_t base =
-            JadeRegion_Base(heap->heapBase, heap->regionShift, r->id);
+            HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
         atomic_store_explicit(&r->top, base + alignedSize,
                               memory_order_release);
         if (zeroMemory) {
             uintptr_t dirty =
                 atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
             zeroClaimedRange(base, base + alignedSize, dirty);
-            JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
-                                           JadeHeap_GranuleIndex(heap, base));
+            HelixBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
+                                            HelixHeap_GranuleIndex(heap, base));
         }
         return (void *)base;
     }
     return NULL;
 }
 
-static inline size_t jadePlabTargetSize(const JadeAllocBuffer *plab,
-                                        size_t alignedSize) {
-    size_t target = JADE_PLAB_MIN_SIZE;
-    if (plab != NULL && plab->nextPlabSize >= JADE_PLAB_MIN_SIZE) {
+static inline size_t helixPlabTargetSize(const HelixAllocBuffer *plab,
+                                         size_t alignedSize) {
+    size_t target = HELIX_PLAB_MIN_SIZE;
+    if (plab != NULL && plab->nextPlabSize >= HELIX_PLAB_MIN_SIZE) {
         target = plab->nextPlabSize;
     }
     return alignedSize > target ? alignedSize : target;
 }
 
-static inline void jadePlabAdvanceSize(JadeAllocBuffer *plab,
-                                       size_t currentTarget) {
+static inline void helixPlabAdvanceSize(HelixAllocBuffer *plab,
+                                        size_t currentTarget) {
     if (plab == NULL)
         return;
-    size_t base =
-        currentTarget < JADE_PLAB_MIN_SIZE ? JADE_PLAB_MIN_SIZE : currentTarget;
+    size_t base = currentTarget < HELIX_PLAB_MIN_SIZE ? HELIX_PLAB_MIN_SIZE
+                                                      : currentTarget;
     size_t next =
-        Jade_AlignUp(base + (base >> 1), JADE_ALLOC_BITMAP_WORD_BYTES);
-    if (next > JADE_PLAB_SIZE) {
-        next = JADE_PLAB_SIZE;
+        Helix_AlignUp(base + (base >> 1), HELIX_ALLOC_BITMAP_WORD_BYTES);
+    if (next > HELIX_PLAB_SIZE) {
+        next = HELIX_PLAB_SIZE;
     }
     plab->nextPlabSize = (uint32_t)next;
 }
 
-void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
-                         JadeRegionState targetState, uint8_t targetAge,
-                         size_t alignedSize, bool allowReserve) {
-    size_t plabTarget = jadePlabTargetSize(plab, alignedSize);
+void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
+                          HelixRegionState targetState, uint8_t targetAge,
+                          size_t alignedSize, bool allowReserve) {
+    size_t plabTarget = helixPlabTargetSize(plab, alignedSize);
     if (plab != NULL && plab->regionId != UINT32_MAX) {
         // Verify PLAB still belongs to a compatible non-CSet region of
         // targetState & age.
-        JadeRegion *curR = &heap->regions[plab->regionId];
+        HelixRegion *curR = &heap->regions[plab->regionId];
         if (atomic_load_explicit(&curR->state, memory_order_acquire) !=
                 (int)targetState ||
             atomic_load_explicit(&curR->age, memory_order_relaxed) !=
                 targetAge ||
             atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[plab->regionId],
-                memory_order_acquire) != JADE_CSET_NONE) {
+                memory_order_acquire) != HELIX_CSET_NONE) {
             plab->cursor = 0;
             plab->limit = 0;
             plab->spanStart = 0;
             plab->regionId = UINT32_MAX;
             plab->nextPlabSize = 0;
-            plabTarget = jadePlabTargetSize(plab, alignedSize);
+            plabTarget = helixPlabTargetSize(plab, alignedSize);
         } else if (plab->cursor + alignedSize <= plab->limit) {
             uintptr_t ptr = plab->cursor;
             plab->cursor += alignedSize;
             return (void *)ptr;
         } else if (refillBufferFromRegion(heap, plab, curR, alignedSize,
                                           plabTarget, false)) {
-            jadePlabAdvanceSize(plab, plabTarget);
+            helixPlabAdvanceSize(plab, plabTarget);
             if (plab->cursor + alignedSize <= plab->limit) {
                 uintptr_t ptr = plab->cursor;
                 plab->cursor += alignedSize;
@@ -1539,9 +1548,9 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
     // GC cycles and parallel workers.
     atomic_uint_fast32_t *activeSlot = NULL;
     if (plab != NULL) {
-        if (targetState == JADE_REGION_OLD) {
+        if (targetState == HELIX_REGION_OLD) {
             activeSlot = &heap->activeOldCopyRegionId;
-        } else if (targetState == JADE_REGION_YOUNG_SURVIVOR &&
+        } else if (targetState == HELIX_REGION_YOUNG_SURVIVOR &&
                    targetAge == 1U) {
             activeSlot = &heap->activeSurvivorCopyRegionId;
         }
@@ -1550,8 +1559,8 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
         uint32_t activeId =
             atomic_load_explicit(activeSlot, memory_order_acquire);
         if (activeId != UINT32_MAX &&
-            activeId < JadeHeap_CommittedRegions(heap)) {
-            JadeRegion *ar = &heap->regions[activeId];
+            activeId < HelixHeap_CommittedRegions(heap)) {
+            HelixRegion *ar = &heap->regions[activeId];
             if (atomic_load_explicit(&ar->state, memory_order_acquire) ==
                     (int)targetState &&
                 atomic_load_explicit(&ar->age, memory_order_relaxed) ==
@@ -1559,10 +1568,10 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                 atomic_load_explicit(&ar->groupId, memory_order_acquire) < 0 &&
                 atomic_load_explicit(
                     (_Atomic(uint8_t) *)&heap->csetTable[activeId],
-                    memory_order_acquire) == JADE_CSET_NONE &&
+                    memory_order_acquire) == HELIX_CSET_NONE &&
                 refillBufferFromRegion(heap, plab, ar, alignedSize, want,
                                        false)) {
-                jadePlabAdvanceSize(plab, want);
+                helixPlabAdvanceSize(plab, want);
                 if (plab->cursor + alignedSize <= plab->limit) {
                     uintptr_t ptr = plab->cursor;
                     plab->cursor += alignedSize;
@@ -1576,7 +1585,7 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                                            alignedSize, want, allowReserve,
                                            false, true);
     if (res != NULL && plab != NULL) {
-        jadePlabAdvanceSize(plab, want);
+        helixPlabAdvanceSize(plab, want);
         if (activeSlot != NULL && plab->regionId != UINT32_MAX) {
             atomic_store_explicit(activeSlot, plab->regionId,
                                   memory_order_release);
@@ -1585,36 +1594,36 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
     return res;
 }
 
-void JadeHeap_UndoCopy(JadeHeap *heap, JadeAllocBuffer *plab, void *copy,
-                       size_t alignedSize) {
+void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
+                        size_t alignedSize) {
     if (copy == NULL)
         return;
     if (plab != NULL && plab->cursor == (uintptr_t)copy + alignedSize) {
         if (plab->regionId != UINT32_MAX) {
-            jadeRegionRaiseDirtyLimit(&heap->regions[plab->regionId],
-                                      (uintptr_t)copy + alignedSize);
+            helixRegionRaiseDirtyLimit(&heap->regions[plab->regionId],
+                                       (uintptr_t)copy + alignedSize);
         }
         plab->cursor = (uintptr_t)copy;
     }
 }
 
-void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab) {
+void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab) {
     if (plab == NULL)
         return;
     if (plab->regionId != UINT32_MAX && plab->cursor < plab->limit) {
         uintptr_t alignedCursor =
-            Jade_AlignUp(plab->cursor, JADE_ALLOC_BITMAP_WORD_BYTES);
+            Helix_AlignUp(plab->cursor, HELIX_ALLOC_BITMAP_WORD_BYTES);
         if (alignedCursor < plab->limit) {
-            JadeRegion *r = &heap->regions[plab->regionId];
+            HelixRegion *r = &heap->regions[plab->regionId];
             if (atomic_load_explicit(&r->state, memory_order_acquire) !=
-                    JADE_REGION_FREE &&
+                    HELIX_REGION_FREE &&
                 alignedCursor >=
                     atomic_load_explicit(&r->tams, memory_order_acquire)) {
                 // Record the full claimed PLAB limit as potentially dirty
                 // BEFORE rolling r->top back, so any speculative memcpy rolled
-                // back via JadeHeap_UndoCopy is guaranteed to be zeroed if this
-                // region is later recycled as JADE_REGION_YOUNG.
-                jadeRegionRaiseDirtyLimit(r, plab->limit);
+                // back via HelixHeap_UndoCopy is guaranteed to be zeroed if
+                // this region is later recycled as HELIX_REGION_YOUNG.
+                helixRegionRaiseDirtyLimit(r, plab->limit);
                 uintptr_t expected = plab->limit;
                 atomic_compare_exchange_strong_explicit(
                     &r->top, &expected, alignedCursor, memory_order_acq_rel,
@@ -1629,7 +1638,7 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab) {
     plab->nextPlabSize = 0;
 }
 
-static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,
+static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
                                     Object *obj, Rtti *rtti, size_t alignedSize,
                                     bool usedTlab) {
     Object_SetRtti(obj, rtti);
@@ -1637,10 +1646,10 @@ static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,
     // on refill, so per-object TLAB allocations need zero bitmap writes.
     // Non-TLAB (Humongous / unattached) allocations publish per-object bits
     // with release ordering.
-    size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)obj);
+    size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
     if (UNLIKELY(!usedTlab || self == NULL)) {
         atomic_thread_fence(memory_order_release);
-        JadeBitmap_SetAtomic(&heap->allocBitmap, granule);
+        HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
 #if GC_METRICS_ENABLED
         if (self != NULL) {
             uint64_t prev = atomic_load_explicit(&self->allocatedBytes,
@@ -1657,32 +1666,32 @@ static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,
     // scalanative_GC_trace_owned before their captured stacks leave global
     // roots; only intrinsically pinned BlobArrays need allocation-time pinning
     // and specialObjects tracking.
-    if (UNLIKELY(JadeObject_IsIntrinsicPinned(rtti))) {
-        uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
-        if (JadeBitmap_SetAtomic(&heap->pinBitmap, granule)) {
-            JadeRegion_AddPermanentPin(&heap->regions[rIdx]);
+    if (UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))) {
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+            HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
         }
-        JadeHeap_RegisterSpecialObject(heap, obj);
+        HelixHeap_RegisterSpecialObject(heap, obj);
     }
 }
 
-static inline bool hasFreeRegionsForMutator(JadeHeap *heap,
+static inline bool hasFreeRegionsForMutator(HelixHeap *heap,
                                             uint32_t minRegionsNeeded) {
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
-    uint32_t reserve = JadeHeap_MinFreeReserveRegions(heap);
+    uint32_t reserve = HelixHeap_MinFreeReserveRegions(heap);
     if (minRegionsNeeded <= 1U) {
         return freeR > reserve;
     }
     return freeR >= minRegionsNeeded;
 }
 
-static void waitBgProgressSlice(JadeHeap *heap, long waitNs) {
+static void waitBgProgressSlice(HelixHeap *heap, long waitNs) {
     if (heap->bgThreadStarted) {
         MutatorThread *self = currentMutatorThread;
         if (self != NULL) {
-            JadeMutatorThread_SwitchState(self,
-                                          GC_MutatorThreadState_Unmanaged);
+            HelixMutatorThread_SwitchState(self,
+                                           GC_MutatorThreadState_Unmanaged);
         }
         pthread_mutex_lock(&heap->bgLock);
         if (!hasFreeRegionsForMutator(heap, 1U) &&
@@ -1699,7 +1708,7 @@ static void waitBgProgressSlice(JadeHeap *heap, long waitNs) {
         }
         pthread_mutex_unlock(&heap->bgLock);
         if (self != NULL) {
-            JadeMutatorThread_Admit(self);
+            HelixMutatorThread_Admit(self);
         }
     } else {
         if (currentMutatorThread != NULL) {
@@ -1709,7 +1718,7 @@ static void waitBgProgressSlice(JadeHeap *heap, long waitNs) {
     }
 }
 
-static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
+static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded) {
     // Paper Section 4.3: Sustained or multi-mutator stalls trigger Chasing Mode
     // to burst GC workers across CPU cores while running concurrent Young/Old
     // cycles before ever resorting to Fallback STW Full GC. Defer Chasing Mode
@@ -1720,7 +1729,7 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
     bool enteredChasing = false;
     if (prevStalled > 0U ||
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
-        JadeHeap_EnterChasingMode(heap);
+        HelixHeap_EnterChasingMode(heap);
         enteredChasing = true;
     }
 
@@ -1729,7 +1738,7 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
          step < 96 && !hasFreeRegionsForMutator(heap, minRegionsNeeded);
          step++) {
         if (step >= 1 && !enteredChasing) {
-            JadeHeap_EnterChasingMode(heap);
+            HelixHeap_EnterChasingMode(heap);
             enteredChasing = true;
         }
         bool yActive =
@@ -1752,7 +1761,7 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
                                       memory_order_acquire) &&
                 atomic_load_explicit(&heap->youngRegionCount,
                                      memory_order_acquire) > 0U) {
-                if (JadeCollector_CollectYoung(heap, true) &&
+                if (HelixCollector_CollectYoung(heap, true) &&
                     hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
                     break;
                 }
@@ -1766,14 +1775,14 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
         // objects.
         if (atomic_load_explicit(&heap->youngRegionCount,
                                  memory_order_acquire) > 0U) {
-            JadeCollector_CollectYoung(heap, true);
+            HelixCollector_CollectYoung(heap, true);
             if (hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
                 break;
             }
         }
         if (!triedFreshOldThisStall) {
             triedFreshOldThisStall = true;
-            JadeCollector_CollectOld(heap, true);
+            HelixCollector_CollectOld(heap, true);
             if (hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
                 break;
             }
@@ -1785,19 +1794,20 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
     if (atomic_fetch_sub_explicit(&heap->stalledMutators, 1,
                                   memory_order_acq_rel) == 1 &&
         enteredChasing) {
-        JadeHeap_LeaveChasingMode(heap);
+        HelixHeap_LeaveChasingMode(heap);
     }
 }
 
 // =============================================================================
 // Emergency OOM Reserve & Recoverable OutOfMemoryError Throwing
 // =============================================================================
-void JadeHeap_RefillEmergencyReserve(JadeHeap *heap) {
+void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
     if (atomic_load_explicit(&heap->emergencyRegionId, memory_order_acquire) !=
         UINT32_MAX) {
         return;
     }
-    JadeRegion *r = JadeHeap_AllocRegion(heap, JADE_REGION_RESERVED, 0, false);
+    HelixRegion *r =
+        HelixHeap_AllocRegion(heap, HELIX_REGION_RESERVED, 0, false);
     if (r != NULL) {
         atomic_store_explicit(&heap->emergencyRegionId, r->id,
                               memory_order_release);
@@ -1806,7 +1816,7 @@ void JadeHeap_RefillEmergencyReserve(JadeHeap *heap) {
     }
 }
 
-static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
+static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     MutatorThread *self = currentMutatorThread;
     if (self == NULL)
         return false;
@@ -1821,10 +1831,10 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     if (rId == UINT32_MAX) {
         return false;
     }
-    JadeRegion *r = &heap->regions[rId];
-    uintptr_t base = JadeRegion_Base(heap->heapBase, heap->regionShift, rId);
-    size_t reserveSlice = JADE_TLAB_MAX_REFILL < heap->regionSize
-                              ? JADE_TLAB_MAX_REFILL
+    HelixRegion *r = &heap->regions[rId];
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, rId);
+    size_t reserveSlice = HELIX_TLAB_MAX_REFILL < heap->regionSize
+                              ? HELIX_TLAB_MAX_REFILL
                               : heap->regionSize;
     uintptr_t end = base + reserveSlice;
     atomic_store_explicit(&r->top, end, memory_order_relaxed);
@@ -1836,17 +1846,17 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
-    atomic_store_explicit(&r->bitmapState, JADE_BM_ANCHORS_ONLY,
+    atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
                           memory_order_relaxed);
     atomic_store_explicit(&r->evacVerifyHits, 0, memory_order_relaxed);
-    atomic_store_explicit(&r->state, JADE_REGION_YOUNG, memory_order_release);
+    atomic_store_explicit(&r->state, HELIX_REGION_YOUNG, memory_order_release);
     atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
     zeroClaimedRange(
         base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_acquire));
-    JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
-                                   JadeHeap_GranuleIndex(heap, base));
+    HelixBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
+                                    HelixHeap_GranuleIndex(heap, base));
 
-    JadeMutatorThread_FlushTlabMetrics(self);
+    HelixMutatorThread_FlushTlabMetrics(self);
     __atomic_store_n(&self->tlab.cursor, base, __ATOMIC_RELAXED);
     __atomic_store_n(&self->tlab.spanStart, base, __ATOMIC_RELAXED);
     self->tlab.limit = end;
@@ -1854,87 +1864,88 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     return true;
 }
 
-__attribute__((noreturn)) void JadeHeap_ThrowOutOfMemory(JadeHeap *heap) {
-    if (!JadeHeap_BeginEmergencyAllocation(heap)) {
+__attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    if (!HelixHeap_BeginEmergencyAllocation(heap)) {
         scalanative_throwOutOfMemoryErrorFallback();
     }
     uint32_t rId = currentMutatorThread->tlab.regionId;
     void *error = scalanative_createOutOfMemoryError();
     MutatorThread *self = currentMutatorThread;
     if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
-        JadeRegion *r = &heap->regions[rId];
-        jadeRegionRaiseDirtyLimit(r, self->tlab.limit);
+        HelixRegion *r = &heap->regions[rId];
+        helixRegionRaiseDirtyLimit(r, self->tlab.limit);
         atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
-        JadeMutatorThread_FlushTlabMetrics(self);
+        HelixMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
     }
     scalanative_throw(error);
 }
 
-static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
+static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
                             bool *outUsedTlab) {
     if (UNLIKELY(alignedSize > heap->regionSize / 2)) {
         *outUsedTlab = false;
         if (UNLIKELY(alignedSize > heap->heapMaxBytes)) {
-            JadeCollector_CollectFullSTW(heap, true, true);
-            JadeHeap_ThrowOutOfMemory(heap);
+            HelixCollector_CollectFullSTW(heap, true, true);
+            HelixHeap_ThrowOutOfMemory(heap);
         }
         uint32_t span = (uint32_t)((alignedSize + heap->regionSize - 1) >>
                                    heap->regionShift);
         if (UNLIKELY(span > heap->maxRegions)) {
-            JadeCollector_CollectFullSTW(heap, true, true);
-            JadeHeap_ThrowOutOfMemory(heap);
+            HelixCollector_CollectFullSTW(heap, true, true);
+            HelixHeap_ThrowOutOfMemory(heap);
         }
-        JadeCollector_CheckTriggers(heap);
+        HelixCollector_CheckTriggers(heap);
         for (int attempt = 0; attempt < 4; attempt++) {
-            JadeRegion *head = JadeHeap_AllocHumongousRegions(heap, span);
+            HelixRegion *head = HelixHeap_AllocHumongousRegions(heap, span);
             if (head != NULL) {
-                return (void *)JadeRegion_Base(heap->heapBase,
-                                               heap->regionShift, head->id);
+                return (void *)HelixRegion_Base(heap->heapBase,
+                                                heap->regionShift, head->id);
             }
             if (attempt < 2) {
                 handleAllocationStall(heap, span);
             } else {
                 uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
                                                          memory_order_acquire);
-                JadeCollector_CollectFullSTWOnOOM(heap, seenFull);
+                HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
             }
         }
-        JadeRegion *lastTry = JadeHeap_AllocHumongousRegions(heap, span);
+        HelixRegion *lastTry = HelixHeap_AllocHumongousRegions(heap, span);
         if (lastTry != NULL) {
-            return (void *)JadeRegion_Base(heap->heapBase, heap->regionShift,
-                                           lastTry->id);
+            return (void *)HelixRegion_Base(heap->heapBase, heap->regionShift,
+                                            lastTry->id);
         }
-        JadeHeap_ThrowOutOfMemory(heap);
+        HelixHeap_ThrowOutOfMemory(heap);
     }
 
     MutatorThread *self = currentMutatorThread;
-    JadeAllocBuffer *tlab = self ? &self->tlab : NULL;
+    HelixAllocBuffer *tlab = self ? &self->tlab : NULL;
 
     // Fast path: bump pointer inside current thread-local Young TLAB.
     if (LIKELY(tlab != NULL && tlab->regionId != UINT32_MAX &&
                tlab->cursor + alignedSize <= tlab->limit)) {
         if (LIKELY(atomic_load_explicit(
                        (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
-                       memory_order_relaxed) == JADE_CSET_NONE)) {
+                       memory_order_relaxed) == HELIX_CSET_NONE)) {
             uintptr_t ptr = tlab->cursor;
             __atomic_store_n(&tlab->cursor, ptr + alignedSize,
                              __ATOMIC_RELAXED);
             *outUsedTlab = true;
             return (void *)ptr;
         }
-        JadeMutatorThread_FlushTlabMetrics(self);
+        HelixMutatorThread_FlushTlabMetrics(self);
         tlab->regionId = UINT32_MAX;
     }
 
     // Flush current TLAB span into allocatedBytes before refilling or switching
     // regions so `allocatedBytes + (cursor - spanStart)` stays byte-exact.
     if (self != NULL) {
-        JadeMutatorThread_FlushTlabMetrics(self);
+        HelixMutatorThread_FlushTlabMetrics(self);
     }
 
-    size_t refillSize =
-        alignedSize > JADE_TLAB_MAX_REFILL ? alignedSize : JADE_TLAB_MAX_REFILL;
+    size_t refillSize = alignedSize > HELIX_TLAB_MAX_REFILL
+                            ? alignedSize
+                            : HELIX_TLAB_MAX_REFILL;
     if (refillSize > heap->regionSize)
         refillSize = heap->regionSize;
 
@@ -1943,12 +1954,12 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
     // prematurely retire a mostly-empty 1MB Young region after its first 64KB
     // slice.
     if (tlab != NULL && tlab->regionId != UINT32_MAX) {
-        JadeRegion *r = &heap->regions[tlab->regionId];
+        HelixRegion *r = &heap->regions[tlab->regionId];
         if (atomic_load_explicit(&r->state, memory_order_acquire) ==
-                JADE_REGION_YOUNG &&
+                HELIX_REGION_YOUNG &&
             atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
-                memory_order_acquire) == JADE_CSET_NONE &&
+                memory_order_acquire) == HELIX_CSET_NONE &&
             refillBufferFromRegion(heap, tlab, r, alignedSize, refillSize,
                                    true)) {
             if (tlab->cursor + alignedSize <= tlab->limit) {
@@ -1959,19 +1970,19 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
                 return (void *)ptr;
             }
         }
-        JadeMutatorThread_FlushTlabMetrics(self);
+        HelixMutatorThread_FlushTlabMetrics(self);
         tlab->regionId = UINT32_MAX;
     }
 
-    JadeCollector_CheckTriggers(heap);
+    HelixCollector_CheckTriggers(heap);
 
     for (int attempt = 0; attempt < 4; attempt++) {
         // Keep allowReserve=false for mutator TLABs so
-        // JADE_MIN_FREE_RESERVE_REGIONS remain available for
+        // HELIX_MIN_FREE_RESERVE_REGIONS remain available for
         // evacuation/compaction when the heap fills up.
-        void *mem = allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
-                                               alignedSize, refillSize, false,
-                                               true, true);
+        void *mem = allocFromBufferOrNewRegion(heap, tlab, HELIX_REGION_YOUNG,
+                                               0, alignedSize, refillSize,
+                                               false, true, true);
         if (mem != NULL) {
             *outUsedTlab = (tlab != NULL);
             return mem;
@@ -1982,30 +1993,30 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
         } else {
             uint64_t seenFull =
                 atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-            JadeCollector_CollectFullSTWOnOOM(heap, seenFull);
+            HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
         }
     }
 
     void *finalMem =
-        allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
+        allocFromBufferOrNewRegion(heap, tlab, HELIX_REGION_YOUNG, 0,
                                    alignedSize, refillSize, false, true, true);
     if (finalMem != NULL) {
         *outUsedTlab = (tlab != NULL);
         return finalMem;
     }
 
-    JadeHeap_ThrowOutOfMemory(heap);
+    HelixHeap_ThrowOutOfMemory(heap);
 }
 
-NOINLINE void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti,
-                                   size_t alignedSize) {
+NOINLINE void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti,
+                                    size_t alignedSize) {
     // Drain any pending WeakReference callback BEFORE allocating `obj` so no
     // GC cycle or safepoint can ever run between allocation and returning to
     // the caller (preserves Initializing Store Elision and fresh-array Young
     // invariants).
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
-        JadeCollector_InvokePendingWeakRefCallback(heap, true);
+        HelixCollector_InvokePendingWeakRefCallback(heap, true);
     }
     bool usedTlab = false;
     Object *obj = (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
@@ -2014,61 +2025,61 @@ NOINLINE void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti,
     return (void *)obj;
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void *
-JadeHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
-    return JadeHeap_AllocSmall(&jadeHeap, rtti, alignedSize);
+HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
+    return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void *JadeHeap_AllocSlow(Rtti *rtti,
-                                                         size_t alignedSize) {
-    if (alignedSize > jadeHeap.regionSize / 2) {
-        return JadeHeap_AllocLarge(&jadeHeap, rtti, alignedSize);
+HELIX_BARRIER_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
+                                                           size_t alignedSize) {
+    if (alignedSize > helixHeap.regionSize / 2) {
+        return HelixHeap_AllocLarge(&helixHeap, rtti, alignedSize);
     }
-    return JadeHeap_AllocSmall(&jadeHeap, rtti, alignedSize);
+    return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void *
-JadeHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
+HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
-                 size > jadeHeap.heapMaxBytes)) {
-        JadeCollector_CollectFullSTW(&jadeHeap, true, true);
-        JadeHeap_ThrowOutOfMemory(&jadeHeap);
+                 size > helixHeap.heapMaxBytes)) {
+        HelixCollector_CollectFullSTW(&helixHeap, true, true);
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
     }
-    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
-    return JadeHeap_AllocArray(&jadeHeap, rtti, length, stride, size);
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    return HelixHeap_AllocArray(&helixHeap, rtti, length, stride, size);
 }
 
-JADE_BARRIER_SLOW_PATH NOINLINE void *
-JadeHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
-                        size_t copyLen, size_t newLen) {
-    // Keep srcObj on the C stack across JadeHeap_AllocArraySlow (which may
+HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
+                         size_t copyLen, size_t newLen) {
+    // Keep srcObj on the C stack across HelixHeap_AllocArraySlow (which may
     // trigger a Young or Full GC) so conservative stack scanning pins srcObj's
     // region, and resolve any prior forwarding word afterward.
     volatile Object *pinnedSrc = (Object *)srcObj;
-    ArrayHeader *arr = (ArrayHeader *)JadeHeap_AllocArraySlow(
+    ArrayHeader *arr = (ArrayHeader *)HelixHeap_AllocArraySlow(
         arrcls, newLen, sizeof(uintptr_t));
     if (copyLen > 0) {
         Object *resolvedSrc =
-            JadeObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
+            HelixObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
         uintptr_t *dstSlots = (uintptr_t *)(arr + 1);
         const uintptr_t *srcSlots =
             (const uintptr_t *)((const ArrayHeader *)resolvedSrc + 1) + srcPos;
         uint8_t evacActive = atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_jade_state.evacActive,
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_state.evacActive,
             memory_order_relaxed);
-        JadeBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots, copyLen,
-                                      evacActive);
+        HelixBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots, copyLen,
+                                       evacActive);
     }
     return (void *)arr;
 }
 
-NOINLINE void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti,
-                                   size_t alignedSize) {
+NOINLINE void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti,
+                                    size_t alignedSize) {
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
-        JadeCollector_InvokePendingWeakRefCallback(heap, true);
+        HelixCollector_InvokePendingWeakRefCallback(heap, true);
     }
     bool usedTlab = false;
     Object *obj = (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
@@ -2077,11 +2088,11 @@ NOINLINE void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti,
     return (void *)obj;
 }
 
-NOINLINE void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,
-                                   size_t stride, size_t alignedSize) {
+NOINLINE void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
+                                    size_t stride, size_t alignedSize) {
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
-        JadeCollector_InvokePendingWeakRefCallback(heap, true);
+        HelixCollector_InvokePendingWeakRefCallback(heap, true);
     }
     bool usedTlab = false;
     ArrayHeader *arr =
@@ -2098,22 +2109,23 @@ NOINLINE void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,
 // =============================================================================
 // Exact Object Lookup via AllocBitmap (supports conservative interior pointers)
 // =============================================================================
-static inline size_t jadeSafeAlignedObjectSize(const Object *obj, uintptr_t h) {
+static inline size_t helixSafeAlignedObjectSize(const Object *obj,
+                                                uintptr_t h) {
     size_t sz;
-    if (JadeObject_IsForwardedWord(h)) {
-        const Object *fwd = JadeObject_ForwardedAddr(h);
-        uintptr_t fh = JadeObject_LoadHeaderAcquire(fwd);
-        sz = JadeObject_SizeFromHeader(fwd, fh);
+    if (HelixObject_IsForwardedWord(h)) {
+        const Object *fwd = HelixObject_ForwardedAddr(h);
+        uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
+        sz = HelixObject_SizeFromHeader(fwd, fh);
     } else {
-        sz = JadeObject_SizeFromHeader(obj, h);
+        sz = HelixObject_SizeFromHeader(obj, h);
     }
     if (sz < sizeof(ObjectHeader)) {
         sz = sizeof(ObjectHeader);
     }
-    return Jade_AlignUp(sz, JADE_ALLOC_ALIGNMENT);
+    return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
 }
 
-static inline void jadeCpuPause(void) {
+static inline void helixCpuPause(void) {
 #if defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
@@ -2123,40 +2135,40 @@ static inline void jadeCpuPause(void) {
 #endif
 }
 
-static void materializeYoungRegionBitmapLocked(JadeHeap *heap,
+static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                                                uint32_t regionId) {
-    JadeRegion *r = &heap->regions[regionId];
+    HelixRegion *r = &heap->regions[regionId];
     uintptr_t base =
-        JadeRegion_Base(heap->heapBase, heap->regionShift, regionId);
+        HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
     if (top <= base)
         return;
 
-    size_t gCur = JadeHeap_GranuleIndex(heap, base);
-    size_t gTop = JadeHeap_GranuleIndex(heap, top);
+    size_t gCur = HelixHeap_GranuleIndex(heap, base);
+    size_t gTop = HelixHeap_GranuleIndex(heap, top);
     size_t anchorG = 0;
     while (gCur < gTop &&
-           JadeBitmap_FindNextSet(&heap->allocBitmap, gCur, gTop, &anchorG)) {
-        uintptr_t anchorAddr = JadeHeap_AddrForGranule(heap, anchorG);
+           HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gTop, &anchorG)) {
+        uintptr_t anchorAddr = HelixHeap_AddrForGranule(heap, anchorG);
         uintptr_t p = anchorAddr;
         size_t curWordIdx = SIZE_MAX;
         uint64_t curWordMask = 0ULL;
 
         while (p < top) {
             const Object *curObj = (const Object *)p;
-            uintptr_t h = JadeObject_LoadHeaderRelaxed(curObj);
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(curObj);
             if (h == 0) {
                 if (p == anchorAddr) {
                     // Empty TLAB/snapshot anchor with no object written; clear
                     // so subsequent bitmap scans never read a zero header.
-                    JadeBitmap_ClearBitAtomic(&heap->allocBitmap, anchorG);
+                    HelixBitmap_ClearBitAtomic(&heap->allocBitmap, anchorG);
                 }
                 break;
             }
-            if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
-                h = JadeObject_LoadHeaderAcquire(curObj);
+            if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+                h = HelixObject_LoadHeaderAcquire(curObj);
             }
-            size_t g = JadeHeap_GranuleIndex(heap, p);
+            size_t g = HelixHeap_GranuleIndex(heap, p);
             size_t wIdx = g >> 6;
             uint64_t bit = 1ULL << (g & 63U);
             if (wIdx == curWordIdx) {
@@ -2170,7 +2182,7 @@ static void materializeYoungRegionBitmapLocked(JadeHeap *heap,
                 curWordIdx = wIdx;
                 curWordMask = bit;
             }
-            p += jadeSafeAlignedObjectSize(curObj, h);
+            p += helixSafeAlignedObjectSize(curObj, h);
         }
         if (curWordMask != 0ULL) {
             atomic_fetch_or_explicit(&heap->allocBitmap.words[curWordIdx],
@@ -2179,151 +2191,152 @@ static void materializeYoungRegionBitmapLocked(JadeHeap *heap,
         if (p >= top)
             break;
         uintptr_t nextBoundary =
-            Jade_AlignUp(p + JADE_ALLOC_ALIGNMENT, JADE_CARD_SIZE);
+            Helix_AlignUp(p + HELIX_ALLOC_ALIGNMENT, HELIX_CARD_SIZE);
         if (nextBoundary >= top)
             break;
-        gCur = JadeHeap_GranuleIndex(heap, nextBoundary);
+        gCur = HelixHeap_GranuleIndex(heap, nextBoundary);
     }
 }
 
-bool JadeHeap_VerifyObjectStartInSlice(JadeHeap *heap, uint32_t regionId,
-                                       const Object *obj) {
-    JadeRegion *r = &heap->regions[regionId];
+bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
+                                        const Object *obj) {
+    HelixRegion *r = &heap->regions[regionId];
     uintptr_t base =
-        JadeRegion_Base(heap->heapBase, heap->regionShift, regionId);
+        HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
     uintptr_t addr = (uintptr_t)obj;
     if (addr < base || addr >= top) {
         return false;
     }
-    size_t minGranule = JadeHeap_GranuleIndex(heap, base);
-    size_t targetGranule = JadeHeap_GranuleIndex(heap, addr);
+    size_t minGranule = HelixHeap_GranuleIndex(heap, base);
+    size_t targetGranule = HelixHeap_GranuleIndex(heap, addr);
     size_t foundGranule = 0;
-    if (!JadeBitmap_FindPrevSet(&heap->allocBitmap, minGranule, targetGranule,
-                                &foundGranule)) {
+    if (!HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule, targetGranule,
+                                 &foundGranule)) {
         return false;
     }
-    uintptr_t p = JadeHeap_AddrForGranule(heap, foundGranule);
+    uintptr_t p = HelixHeap_AddrForGranule(heap, foundGranule);
     while (p <= addr && p < top) {
         const Object *curObj = (const Object *)p;
-        uintptr_t h = JadeObject_LoadHeaderRelaxed(curObj);
+        uintptr_t h = HelixObject_LoadHeaderRelaxed(curObj);
         if (h == 0) {
             return false;
         }
         if (p == addr) {
             return true;
         }
-        if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
-            h = JadeObject_LoadHeaderAcquire(curObj);
+        if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+            h = HelixObject_LoadHeaderAcquire(curObj);
         }
-        p += jadeSafeAlignedObjectSize(curObj, h);
+        p += helixSafeAlignedObjectSize(curObj, h);
     }
     return false;
 }
 
-bool JadeHeap_TryEnsureRegionBitmapMaterialized(JadeHeap *heap,
-                                                uint32_t regionId) {
-    JadeRegion *r = &heap->regions[regionId];
+bool HelixHeap_TryEnsureRegionBitmapMaterialized(HelixHeap *heap,
+                                                 uint32_t regionId) {
+    HelixRegion *r = &heap->regions[regionId];
     if (LIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
-               JADE_BM_FULL)) {
+               HELIX_BM_FULL)) {
         return true;
     }
-    uint8_t expected = JADE_BM_ANCHORS_ONLY;
+    uint8_t expected = HELIX_BM_ANCHORS_ONLY;
     if (atomic_compare_exchange_strong_explicit(
-            &r->bitmapState, &expected, JADE_BM_MATERIALIZING,
+            &r->bitmapState, &expected, HELIX_BM_MATERIALIZING,
             memory_order_acq_rel, memory_order_acquire)) {
         materializeYoungRegionBitmapLocked(heap, regionId);
-        atomic_store_explicit(&r->bitmapState, JADE_BM_FULL,
+        atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                               memory_order_release);
         return true;
     }
     return atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
-           JADE_BM_FULL;
+           HELIX_BM_FULL;
 }
 
-void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap,
-                                             uint32_t regionId) {
-    if (LIKELY(JadeHeap_TryEnsureRegionBitmapMaterialized(heap, regionId))) {
+void HelixHeap_EnsureRegionBitmapMaterialized(HelixHeap *heap,
+                                              uint32_t regionId) {
+    if (LIKELY(HelixHeap_TryEnsureRegionBitmapMaterialized(heap, regionId))) {
         return;
     }
-    JadeRegion *r = &heap->regions[regionId];
+    HelixRegion *r = &heap->regions[regionId];
     while (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
-           JADE_BM_FULL) {
-        jadeCpuPause();
+           HELIX_BM_FULL) {
+        helixCpuPause();
     }
 }
 
-Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr) {
-    if (!JadeHeap_ContainsAddr(heap, addr))
+Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
+    if (!HelixHeap_ContainsAddr(heap, addr))
         return NULL;
 
-    uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
-    if (rIdx >= JadeHeap_CommittedRegions(heap))
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+    if (rIdx >= HelixHeap_CommittedRegions(heap))
         return NULL;
 
-    JadeRegion *r = &heap->regions[rIdx];
-    JadeRegionState st =
-        (JadeRegionState)atomic_load_explicit(&r->state, memory_order_acquire);
-    if (st == JADE_REGION_FREE || st == JADE_REGION_RESERVED) {
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_acquire);
+    if (st == HELIX_REGION_FREE || st == HELIX_REGION_RESERVED) {
         return NULL;
     }
 
-    if (st == JADE_REGION_HUMONGOUS_START || st == JADE_REGION_HUMONGOUS_CONT) {
+    if (st == HELIX_REGION_HUMONGOUS_START ||
+        st == HELIX_REGION_HUMONGOUS_CONT) {
         uint32_t startIdx = rIdx;
         while (startIdx > 0 &&
                atomic_load_explicit(&heap->regions[startIdx].state,
                                     memory_order_acquire) ==
-                   JADE_REGION_HUMONGOUS_CONT) {
+                   HELIX_REGION_HUMONGOUS_CONT) {
             startIdx--;
         }
         if (atomic_load_explicit(&heap->regions[startIdx].state,
                                  memory_order_acquire) !=
-            JADE_REGION_HUMONGOUS_START) {
+            HELIX_REGION_HUMONGOUS_START) {
             return NULL;
         }
         uintptr_t base =
-            JadeRegion_Base(heap->heapBase, heap->regionShift, startIdx);
-        size_t g = JadeHeap_GranuleIndex(heap, base);
-        if (!JadeBitmap_Test(&heap->allocBitmap, g))
+            HelixRegion_Base(heap->heapBase, heap->regionShift, startIdx);
+        size_t g = HelixHeap_GranuleIndex(heap, base);
+        if (!HelixBitmap_Test(&heap->allocBitmap, g))
             return NULL;
         Object *obj = (Object *)base;
-        uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
-        if (JadeObject_IsForwardedWord(h))
+        uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+        if (HelixObject_IsForwardedWord(h))
             return obj;
-        size_t size = JadeObject_SizeFromHeader(obj, h);
+        size_t size = HelixObject_SizeFromHeader(obj, h);
         return (addr < base + size) ? obj : NULL;
     }
 
     uintptr_t regionBase =
-        JadeRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+        HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
     uintptr_t regionTop = atomic_load_explicit(&r->top, memory_order_acquire);
     if (addr < regionBase || addr >= regionTop) {
         return NULL;
     }
 
-    uintptr_t alignedAddr = addr & JADE_ALLOC_ALIGNMENT_MASK;
-    size_t minGranule = JadeHeap_GranuleIndex(heap, regionBase);
-    size_t startGranule = JadeHeap_GranuleIndex(heap, alignedAddr);
+    uintptr_t alignedAddr = addr & HELIX_ALLOC_ALIGNMENT_MASK;
+    size_t minGranule = HelixHeap_GranuleIndex(heap, regionBase);
+    size_t startGranule = HelixHeap_GranuleIndex(heap, alignedAddr);
     size_t foundGranule = 0;
 
-    if (!JadeBitmap_FindPrevSet(&heap->allocBitmap, minGranule, startGranule,
-                                &foundGranule)) {
+    if (!HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule, startGranule,
+                                 &foundGranule)) {
         return NULL;
     }
 
     if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
-        JADE_BM_FULL) {
-        uintptr_t p = JadeHeap_AddrForGranule(heap, foundGranule);
+        HELIX_BM_FULL) {
+        uintptr_t p = HelixHeap_AddrForGranule(heap, foundGranule);
         while (p <= alignedAddr && p < regionTop) {
             const Object *curObj = (const Object *)p;
-            uintptr_t h = JadeObject_LoadHeaderRelaxed(curObj);
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(curObj);
             if (h == 0) {
                 return NULL;
             }
-            if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
-                h = JadeObject_LoadHeaderAcquire(curObj);
+            if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+                h = HelixObject_LoadHeaderAcquire(curObj);
             }
-            size_t sz = jadeSafeAlignedObjectSize(curObj, h);
+            size_t sz = helixSafeAlignedObjectSize(curObj, h);
             if (addr < p + sz) {
                 return (Object *)curObj;
             }
@@ -2332,18 +2345,18 @@ Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr) {
         return NULL;
     }
 
-    uintptr_t objAddr = JadeHeap_AddrForGranule(heap, foundGranule);
+    uintptr_t objAddr = HelixHeap_AddrForGranule(heap, foundGranule);
     Object *obj = (Object *)objAddr;
-    uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
     if (UNLIKELY(h == 0)) {
         return NULL;
     }
-    size_t size = jadeSafeAlignedObjectSize(obj, h);
+    size_t size = helixSafeAlignedObjectSize(obj, h);
 
     return (addr < objAddr + size) ? obj : NULL;
 }
 
-void JadeHeap_RegisterSpecialObject(JadeHeap *heap, Object *obj) {
+void HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
     mutex_lock(&heap->specialObjectsLock);
     if (heap->specialObjectCount == heap->specialObjectCap) {
         size_t newCap =
@@ -2359,8 +2372,8 @@ void JadeHeap_RegisterSpecialObject(JadeHeap *heap, Object *obj) {
     mutex_unlock(&heap->specialObjectsLock);
 }
 
-void JadeHeap_RegisterSpecialObjectUnique(JadeHeap *heap, Object *obj) {
-    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+void HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return;
     mutex_lock(&heap->specialObjectsLock);
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
@@ -2386,8 +2399,8 @@ void JadeHeap_RegisterSpecialObjectUnique(JadeHeap *heap, Object *obj) {
 // =============================================================================
 // Custom Roots, WeakSlots, ObjectTracer, and MemoryPools (JMX)
 // =============================================================================
-bool JadeHeap_AddCustomRoots(JadeHeap *heap, void *low, void *high) {
-    JadeRootNode *node = (JadeRootNode *)malloc(sizeof(JadeRootNode));
+bool HelixHeap_AddCustomRoots(HelixHeap *heap, void *low, void *high) {
+    HelixRootNode *node = (HelixRootNode *)malloc(sizeof(HelixRootNode));
     if (node == NULL)
         return false;
     node->low = low;
@@ -2399,11 +2412,11 @@ bool JadeHeap_AddCustomRoots(JadeHeap *heap, void *low, void *high) {
     return true;
 }
 
-void JadeHeap_RemoveCustomRoots(JadeHeap *heap, void *low, void *high) {
+void HelixHeap_RemoveCustomRoots(HelixHeap *heap, void *low, void *high) {
     mutex_lock(&heap->customRoots.lock);
-    JadeRootNode **link = &heap->customRoots.head;
+    HelixRootNode **link = &heap->customRoots.head;
     while (*link != NULL) {
-        JadeRootNode *cur = *link;
+        HelixRootNode *cur = *link;
         if ((uintptr_t)cur->low >= (uintptr_t)low &&
             (uintptr_t)cur->high <= (uintptr_t)high) {
             *link = cur->next;
@@ -2415,24 +2428,24 @@ void JadeHeap_RemoveCustomRoots(JadeHeap *heap, void *low, void *high) {
     mutex_unlock(&heap->customRoots.lock);
 }
 
-static inline void lockWeakSlots(JadeHeap *heap) {
+static inline void lockWeakSlots(HelixHeap *heap) {
     while (atomic_flag_test_and_set_explicit(&heap->weakSlotsLock,
                                              memory_order_acquire)) {
         thread_yield();
     }
 }
 
-static inline void unlockWeakSlots(JadeHeap *heap) {
+static inline void unlockWeakSlots(HelixHeap *heap) {
     atomic_flag_clear_explicit(&heap->weakSlotsLock, memory_order_release);
 }
 
-bool JadeHeap_RegisterWeakSlots(JadeHeap *heap, void **slots, size_t count) {
+bool HelixHeap_RegisterWeakSlots(HelixHeap *heap, void **slots, size_t count) {
     lockWeakSlots(heap);
     if (heap->weakSlotRegionCount == heap->weakSlotRegionCap) {
         size_t newCap =
             heap->weakSlotRegionCap == 0 ? 4 : heap->weakSlotRegionCap * 2;
-        JadeWeakSlotRegion *items = (JadeWeakSlotRegion *)realloc(
-            heap->weakSlotRegions, newCap * sizeof(JadeWeakSlotRegion));
+        HelixWeakSlotRegion *items = (HelixWeakSlotRegion *)realloc(
+            heap->weakSlotRegions, newCap * sizeof(HelixWeakSlotRegion));
         if (items == NULL) {
             unlockWeakSlots(heap);
             return false;
@@ -2441,12 +2454,12 @@ bool JadeHeap_RegisterWeakSlots(JadeHeap *heap, void **slots, size_t count) {
         heap->weakSlotRegionCap = newCap;
     }
     heap->weakSlotRegions[heap->weakSlotRegionCount++] =
-        (JadeWeakSlotRegion){slots, count};
+        (HelixWeakSlotRegion){slots, count};
     unlockWeakSlots(heap);
     return true;
 }
 
-void JadeHeap_UnregisterWeakSlots(JadeHeap *heap, void **slots) {
+void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots) {
     lockWeakSlots(heap);
     for (size_t i = 0; i < heap->weakSlotRegionCount; i++) {
         if (heap->weakSlotRegions[i].slots == slots) {
@@ -2461,22 +2474,22 @@ void JadeHeap_UnregisterWeakSlots(JadeHeap *heap, void **slots) {
 void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
                                   GC_ObjectTracerFn *anchorTracer) {
     (void)anchorTracer;
-    if (owner != NULL && JadeHeap_ContainsPtr(&jadeHeap, owner)) {
-        owner = (void *)JadeObject_ResolveForwarded((Object *)owner);
+    if (owner != NULL && HelixHeap_ContainsPtr(&helixHeap, owner)) {
+        owner = (void *)HelixObject_ResolveForwarded((Object *)owner);
     }
-    if (!Rtti_HasFlag(JadeObject_SafeRtti((Object *)owner),
+    if (!Rtti_HasFlag(HelixObject_SafeRtti((Object *)owner),
                       RTTI_FLAG_HAS_OBJECT_TRACER)) {
-        fprintf(stderr, "Jade GC: class of owner is not flagged for tracer\n");
+        fprintf(stderr, "Helix GC: class of owner is not flagged for tracer\n");
         abort();
     }
     GC_ObjectTracerFn *cur = NULL;
-    if (!atomic_compare_exchange_strong(&jadeHeap.objectTracer, &cur,
+    if (!atomic_compare_exchange_strong(&helixHeap.objectTracer, &cur,
                                         ownerTracer) &&
         cur != ownerTracer) {
-        fprintf(stderr, "Jade GC: only one object tracer is supported\n");
+        fprintf(stderr, "Helix GC: only one object tracer is supported\n");
         abort();
     }
-    JadeHeap_RegisterSpecialObjectUnique(&jadeHeap, (Object *)owner);
+    HelixHeap_RegisterSpecialObjectUnique(&helixHeap, (Object *)owner);
     return NULL;
 }
 
@@ -2485,9 +2498,9 @@ int MemoryPools_count(void) { return 2; }
 const char *MemoryPools_name(int pool) {
     switch (pool) {
     case 0:
-        return "Jade Young Generation";
+        return "Helix Young Generation";
     case 1:
-        return "Jade Old Generation";
+        return "Helix Old Generation";
     default:
         return NULL;
     }
@@ -2496,23 +2509,24 @@ const char *MemoryPools_name(int pool) {
 void MemoryPools_measure(PoolUsage *usage, bool lock) {
     (void)lock;
     uint64_t youngRegions =
-        atomic_load_explicit(&jadeHeap.youngRegionCount, memory_order_relaxed);
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_relaxed);
     uint64_t oldRegions =
-        atomic_load_explicit(&jadeHeap.oldRegionCount, memory_order_relaxed) +
-        atomic_load_explicit(&jadeHeap.humongousRegionCount,
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&helixHeap.humongousRegionCount,
                              memory_order_relaxed);
     uint64_t freeRegions =
-        atomic_load_explicit(&jadeHeap.freeRegionCount, memory_order_relaxed) +
-        (atomic_load_explicit(&jadeHeap.emergencyRegionId,
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_relaxed) +
+        (atomic_load_explicit(&helixHeap.emergencyRegionId,
                               memory_order_relaxed) != UINT32_MAX
              ? 1U
              : 0U);
 
-    usage[0].used = youngRegions * jadeHeap.regionSize;
-    usage[0].committed = (youngRegions + freeRegions / 2) * jadeHeap.regionSize;
-    usage[1].used = oldRegions * jadeHeap.regionSize;
+    usage[0].used = youngRegions * helixHeap.regionSize;
+    usage[0].committed =
+        (youngRegions + freeRegions / 2) * helixHeap.regionSize;
+    usage[1].used = oldRegions * helixHeap.regionSize;
     usage[1].committed =
-        (oldRegions + (freeRegions - freeRegions / 2)) * jadeHeap.regionSize;
+        (oldRegions + (freeRegions - freeRegions / 2)) * helixHeap.regionSize;
 }
 
 void MemoryPools_startCollection(void) {}
@@ -2522,4 +2536,4 @@ void MemoryPools_collectionUsage(PoolUsage *usage) {
     MemoryPools_measure(usage, false);
 }
 
-#endif // SCALANATIVE_GC_JADE
+#endif // SCALANATIVE_GC_HELIX

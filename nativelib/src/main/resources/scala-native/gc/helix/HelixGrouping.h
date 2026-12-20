@@ -1,31 +1,31 @@
-#ifndef JADE_GROUPING_H
-#define JADE_GROUPING_H
+#ifndef HELIX_GROUPING_H
+#define HELIX_GROUPING_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "JadeConstants.h"
-#include "JadeRegion.h"
+#include "HelixConstants.h"
+#include "HelixRegion.h"
 
 // Simulation-based hand-over-hand grouping plan (Paper Section 3.2 & 4.2,
 // Algorithm 1 and Algorithm 2).
 
-typedef struct JadeGroup {
+typedef struct HelixGroup {
     uint32_t *regionIds;
     uint32_t count;
     uint32_t capacity;
     size_t totalLiveBytes;
-} JadeGroup;
+} HelixGroup;
 
-typedef struct JadeGroupPlan {
-    JadeGroup groups[JADE_MAX_GROUPS];
+typedef struct HelixGroupPlan {
+    HelixGroup groups[HELIX_MAX_GROUPS];
     uint32_t groupCount;
     uint32_t totalSelectedRegions;
     size_t estimatedFreeBytes;
-} JadeGroupPlan;
+} HelixGroupPlan;
 
-typedef struct JadeGroupingInput {
-    JadeRegion *regions;
+typedef struct HelixGroupingInput {
+    HelixRegion *regions;
     uint32_t regionCount;
     size_t regionSize;
     uint32_t freeRegionCount;
@@ -37,18 +37,18 @@ typedef struct JadeGroupingInput {
     double liveThreshold;
     double youngRatio;
     uint32_t maxGroups;
-} JadeGroupingInput;
+} HelixGroupingInput;
 
-void JadeGroupPlan_Init(JadeGroupPlan *plan);
-void JadeGroupPlan_Reset(JadeGroupPlan *plan);
-void JadeGroupPlan_Destroy(JadeGroupPlan *plan);
+void HelixGroupPlan_Init(HelixGroupPlan *plan);
+void HelixGroupPlan_Reset(HelixGroupPlan *plan);
+void HelixGroupPlan_Destroy(HelixGroupPlan *plan);
 
 // Algorithm 2: Estimating free space size for old GC evacuation.
-size_t JadeGrouping_EstimateFreeSpace(const JadeGroupingInput *input);
+size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input);
 
 // Algorithm 1: Constructing collection groups via hand-over-hand simulation.
 // Assigns region->groupId = g for selected regions and -1 for unselected ones.
-void JadeGrouping_ConstructGroups(const JadeGroupingInput *input,
-                                  JadeGroupPlan *plan);
+void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
+                                   HelixGroupPlan *plan);
 
-#endif // JADE_GROUPING_H
+#endif // HELIX_GROUPING_H

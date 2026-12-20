@@ -12,7 +12,7 @@ import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.{GC, Intrinsics}
 import scala.scalanative.unsigned._
 
-class JadeOutOfMemoryErrorTest {
+class HelixOutOfMemoryErrorTest {
 
   @noinline private def allocateOversized(): OutOfMemoryError =
     try {
@@ -50,7 +50,7 @@ class JadeOutOfMemoryErrorTest {
     if (depth > 0) clobberStack(depth - 1) + 1 else 0
 
   @Test def oversizedAndOverflowAllocationsThrowRecoverableOOM(): Unit = {
-    assumeTrue("Jade GC test", LinktimeInfo.gc.isJade)
+    assumeTrue("Helix GC test", LinktimeInfo.gc.isHelix)
 
     val softRefs = allocSoftReferents(24)
     clobberStack(512)
@@ -86,7 +86,7 @@ class JadeOutOfMemoryErrorTest {
   }
 
   @Test def concurrentOversizedAllocationsShareFallbackOrRetainStack(): Unit = {
-    assumeTrue("Jade GC test", LinktimeInfo.gc.isJade)
+    assumeTrue("Helix GC test", LinktimeInfo.gc.isHelix)
     AssumesHelper.assumeMultithreadingIsEnabled()
 
     val nThreads = 4

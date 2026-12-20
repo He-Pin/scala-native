@@ -12,8 +12,8 @@ package scala.scalanative.build
  *  * Commix GC. Mostly-precise mark-region garbage collector running
  *  concurrently.
  *
- *  * Jade GC. Generational concurrent copying garbage collector with group-wise
- *  reclamation.
+ *  * Helix GC. Generational concurrent copying garbage collector with
+ *  group-wise reclamation.
  *
  *  * Experimental GC. Stub so implementers can experiment with a new GC without
  *  having to change the build system.
@@ -44,7 +44,7 @@ object GC {
   private[scalanative] case object Boehm extends GC("boehm", Seq("gc"))
   private[scalanative] case object Immix extends GC("immix", Seq.empty)
   private[scalanative] case object Commix extends GC("commix", Seq.empty)
-  private[scalanative] case object Jade extends GC("jade", Seq.empty)
+  private[scalanative] case object Helix extends GC("helix", Seq.empty)
   private[scalanative] case object Experimental
       extends GC("experimental", Seq.empty)
 
@@ -63,7 +63,7 @@ object GC {
   /** Generational concurrent copying garbage collector with group-wise
    *  reclamation.
    */
-  def jade: GC = Jade
+  def helix: GC = Helix
 
   /** The default garbage collector. */
   def default: GC = Immix
@@ -81,13 +81,13 @@ object GC {
       immix
     case "commix" =>
       commix
-    case "jade" =>
-      jade
+    case "helix" =>
+      helix
     case "experimental" =>
       experimental
     case value =>
       throw new IllegalArgumentException(
-        "GC can be either \"none\", \"boehm\", \"immix\", \"commix\", \"jade\" or \"experimental\", not: " + value
+        "GC can be either \"none\", \"boehm\", \"immix\", \"commix\", \"helix\" or \"experimental\", not: " + value
       )
   }
 }
