@@ -5,7 +5,7 @@ package java.nio
 // Also has JDK 11 & 16 Additions for Scala Native
 import scala.scalanative.unsafe
 import scala.scalanative.unsafe.UnsafeRichArray
-import scala.scalanative.runtime.{fromRawPtr, toRawPtr}
+import scala.scalanative.runtime.{RawPtr, fromRawPtr, toRawPtr}
 import scala.scalanative.runtime.Intrinsics
 import scala.scalanative.annotation.alwaysinline
 
@@ -93,8 +93,12 @@ abstract class ByteBuffer private[nio] (
 
   private def genBuffer = GenBuffer[ByteBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Byte], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Byte], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Byte], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): ByteBuffer
 
@@ -183,8 +187,8 @@ abstract class ByteBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 1
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 1
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 1
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 1
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -362,13 +366,13 @@ abstract class ByteBuffer private[nio] (
     storeChar(validateIndex(index, 2), value)
   }
   @alwaysinline private def loadChar(index: Int): Char = {
-    val value = Intrinsics.loadChar(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadChar(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Character.reverseBytes(value) else value
     maybeReversed
   }
   @alwaysinline private def storeChar(index: Int, value: Char): ByteBuffer = {
     val maybeReversed = if (isBigEndian) java.lang.Character.reverseBytes(value) else value
-    Intrinsics.storeChar(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeChar(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
     this
   }
   def asShortBuffer(): ShortBuffer
@@ -383,13 +387,13 @@ abstract class ByteBuffer private[nio] (
     storeShort(validateIndex(index, 2), value)
   }
   @alwaysinline private def loadShort(index: Int): Short = {
-    val value = Intrinsics.loadShort(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadShort(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Short.reverseBytes(value) else value
     maybeReversed
   }
   @alwaysinline private def storeShort(index: Int, value: Short): ByteBuffer = {
     val maybeReversed = if (isBigEndian) java.lang.Short.reverseBytes(value) else value
-    Intrinsics.storeShort(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeShort(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
     this
   }
   def asIntBuffer(): IntBuffer
@@ -404,13 +408,13 @@ abstract class ByteBuffer private[nio] (
     storeInt(validateIndex(index, 4), value)
   }
   @alwaysinline private def loadInt(index: Int): Int = {
-    val value = Intrinsics.loadInt(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadInt(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Integer.reverseBytes(value) else value
     maybeReversed
   }
   @alwaysinline private def storeInt(index: Int, value: Int): ByteBuffer = {
     val maybeReversed = if (isBigEndian) java.lang.Integer.reverseBytes(value) else value
-    Intrinsics.storeInt(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeInt(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
     this
   }
   def asLongBuffer(): LongBuffer
@@ -425,13 +429,13 @@ abstract class ByteBuffer private[nio] (
     storeLong(validateIndex(index, 8), value)
   }
   @alwaysinline private def loadLong(index: Int): Long = {
-    val value = Intrinsics.loadLong(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadLong(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Long.reverseBytes(value) else value
     maybeReversed
   }
   @alwaysinline private def storeLong(index: Int, value: Long): ByteBuffer = {
     val maybeReversed = if (isBigEndian) java.lang.Long.reverseBytes(value) else value
-    Intrinsics.storeLong(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeLong(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
     this
   }
   def asFloatBuffer(): FloatBuffer
@@ -446,14 +450,14 @@ abstract class ByteBuffer private[nio] (
     storeFloat(validateIndex(index, 4), value)
   }
   @alwaysinline private def loadFloat(index: Int): Float = {
-    val value = Intrinsics.loadInt(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadInt(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Integer.reverseBytes(value) else value
     java.lang.Float.intBitsToFloat(maybeReversed)
   }
   @alwaysinline private def storeFloat(index: Int, value: Float): ByteBuffer = {
     val integerValue = java.lang.Float.floatToIntBits(value)
     val maybeReversed = if (isBigEndian) java.lang.Integer.reverseBytes(integerValue) else integerValue
-    Intrinsics.storeInt(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeInt(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
     this
   }
   def asDoubleBuffer(): DoubleBuffer
@@ -468,14 +472,14 @@ abstract class ByteBuffer private[nio] (
     storeDouble(validateIndex(index, 8), value)
   }
   @alwaysinline private def loadDouble(index: Int): Double = {
-    val value = Intrinsics.loadLong(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadLong(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Long.reverseBytes(value) else value
     java.lang.Double.longBitsToDouble(maybeReversed)
   }
   @alwaysinline private def storeDouble(index: Int, value: Double): ByteBuffer = {
     val integerValue = java.lang.Double.doubleToLongBits(value)
     val maybeReversed = if (isBigEndian) java.lang.Long.reverseBytes(integerValue) else integerValue
-    Intrinsics.storeLong(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeLong(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
     this
   }
 
@@ -601,8 +605,12 @@ abstract class CharBuffer private[nio] (
 
   private def genBuffer = GenBuffer[CharBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Char], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Char], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Char], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.CharArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): CharBuffer
 
@@ -706,8 +714,8 @@ abstract class CharBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 2
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 2
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 2
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 2
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -1010,8 +1018,12 @@ abstract class ShortBuffer private[nio] (
 
   private def genBuffer = GenBuffer[ShortBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Short], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Short], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Short], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.ShortArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): ShortBuffer
 
@@ -1100,8 +1112,8 @@ abstract class ShortBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 2
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 2
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 2
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 2
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -1354,8 +1366,12 @@ abstract class IntBuffer private[nio] (
 
   private def genBuffer = GenBuffer[IntBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Int], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Int], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Int], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.IntArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): IntBuffer
 
@@ -1444,8 +1460,8 @@ abstract class IntBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 4
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 4
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 4
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 4
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -1698,8 +1714,12 @@ abstract class LongBuffer private[nio] (
 
   private def genBuffer = GenBuffer[LongBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Long], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Long], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Long], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.LongArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): LongBuffer
 
@@ -1788,8 +1808,8 @@ abstract class LongBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 8
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 8
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 8
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 8
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -2049,8 +2069,12 @@ abstract class FloatBuffer private[nio] (
 
   private def genBuffer = GenBuffer[FloatBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Float], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Float], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Float], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.FloatArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): FloatBuffer
 
@@ -2139,8 +2163,8 @@ abstract class FloatBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 4
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 4
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 4
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 4
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -2400,8 +2424,12 @@ abstract class DoubleBuffer private[nio] (
 
   private def genBuffer = GenBuffer[DoubleBuffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[Double], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[Double], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[Double], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.DoubleArray].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): DoubleBuffer
 
@@ -2490,8 +2518,8 @@ abstract class DoubleBuffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * 8
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * 8
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * 8
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * 8
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {

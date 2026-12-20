@@ -75,6 +75,12 @@ private[nio] class HeapByteBuffer(
 
   // Internal API
 
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array
+      .asInstanceOf[scala.scalanative.runtime.ByteArray]
+      .atRawUnsafe(_offset)
+
   @inline
   override private[nio] def load(
       startIndex: Int,

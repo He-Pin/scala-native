@@ -15,7 +15,7 @@ private[nio] final class HeapByteBufferCharView private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends CharBuffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends CharBuffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -76,18 +76,24 @@ private[nio] final class HeapByteBufferCharView private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): Char = {
-    val raw = Intrinsics.loadChar(Intrinsics.elemRawPtr(_rawAddress, index * 2))
+    val base = rawAddress
+    val raw = Intrinsics.loadChar(Intrinsics.elemRawPtr(base, index * 2))
     if (isBigEndian) java.lang.Character.reverseBytes(raw) else raw
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: Char): Unit = {
-    Intrinsics.storeChar(Intrinsics.elemRawPtr(_rawAddress, index * 2), if (isBigEndian) java.lang.Character.reverseBytes(elem) else elem)
+    val base = rawAddress
+    Intrinsics.storeChar(Intrinsics.elemRawPtr(base, index * 2), if (isBigEndian) java.lang.Character.reverseBytes(elem) else elem)
   }
 
   private[nio] override def load(
@@ -155,7 +161,7 @@ private[nio] final class HeapByteBufferShortView private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends ShortBuffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends ShortBuffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -203,18 +209,24 @@ private[nio] final class HeapByteBufferShortView private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): Short = {
-    val raw = Intrinsics.loadShort(Intrinsics.elemRawPtr(_rawAddress, index * 2))
+    val base = rawAddress
+    val raw = Intrinsics.loadShort(Intrinsics.elemRawPtr(base, index * 2))
     if (isBigEndian) java.lang.Short.reverseBytes(raw) else raw
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: Short): Unit = {
-    Intrinsics.storeShort(Intrinsics.elemRawPtr(_rawAddress, index * 2), if (isBigEndian) java.lang.Short.reverseBytes(elem) else elem)
+    val base = rawAddress
+    Intrinsics.storeShort(Intrinsics.elemRawPtr(base, index * 2), if (isBigEndian) java.lang.Short.reverseBytes(elem) else elem)
   }
 
   private[nio] override def load(
@@ -282,7 +294,7 @@ private[nio] final class HeapByteBufferIntView private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends IntBuffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends IntBuffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -330,18 +342,24 @@ private[nio] final class HeapByteBufferIntView private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): Int = {
-    val raw = Intrinsics.loadInt(Intrinsics.elemRawPtr(_rawAddress, index * 4))
+    val base = rawAddress
+    val raw = Intrinsics.loadInt(Intrinsics.elemRawPtr(base, index * 4))
     if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: Int): Unit = {
-    Intrinsics.storeInt(Intrinsics.elemRawPtr(_rawAddress, index * 4), if (isBigEndian) java.lang.Integer.reverseBytes(elem) else elem)
+    val base = rawAddress
+    Intrinsics.storeInt(Intrinsics.elemRawPtr(base, index * 4), if (isBigEndian) java.lang.Integer.reverseBytes(elem) else elem)
   }
 
   private[nio] override def load(
@@ -409,7 +427,7 @@ private[nio] final class HeapByteBufferLongView private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends LongBuffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends LongBuffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -457,18 +475,24 @@ private[nio] final class HeapByteBufferLongView private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): Long = {
-    val raw = Intrinsics.loadLong(Intrinsics.elemRawPtr(_rawAddress, index * 8))
+    val base = rawAddress
+    val raw = Intrinsics.loadLong(Intrinsics.elemRawPtr(base, index * 8))
     if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: Long): Unit = {
-    Intrinsics.storeLong(Intrinsics.elemRawPtr(_rawAddress, index * 8), if (isBigEndian) java.lang.Long.reverseBytes(elem) else elem)
+    val base = rawAddress
+    Intrinsics.storeLong(Intrinsics.elemRawPtr(base, index * 8), if (isBigEndian) java.lang.Long.reverseBytes(elem) else elem)
   }
 
   private[nio] override def load(
@@ -536,7 +560,7 @@ private[nio] final class HeapByteBufferFloatView private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends FloatBuffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends FloatBuffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -584,19 +608,25 @@ private[nio] final class HeapByteBufferFloatView private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): Float = {
-    val raw = Intrinsics.loadInt(Intrinsics.elemRawPtr(_rawAddress, index * 4))
+    val base = rawAddress
+    val raw = Intrinsics.loadInt(Intrinsics.elemRawPtr(base, index * 4))
     java.lang.Float.intBitsToFloat(if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw)
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: Float): Unit = {
+    val base = rawAddress
     val raw = java.lang.Float.floatToRawIntBits(elem)
-    Intrinsics.storeInt(Intrinsics.elemRawPtr(_rawAddress, index * 4), if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw)
+    Intrinsics.storeInt(Intrinsics.elemRawPtr(base, index * 4), if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw)
   }
 
   private[nio] override def load(
@@ -664,7 +694,7 @@ private[nio] final class HeapByteBufferDoubleView private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends DoubleBuffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends DoubleBuffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -712,19 +742,25 @@ private[nio] final class HeapByteBufferDoubleView private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): Double = {
-    val raw = Intrinsics.loadLong(Intrinsics.elemRawPtr(_rawAddress, index * 8))
+    val base = rawAddress
+    val raw = Intrinsics.loadLong(Intrinsics.elemRawPtr(base, index * 8))
     java.lang.Double.longBitsToDouble(if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw)
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: Double): Unit = {
+    val base = rawAddress
     val raw = java.lang.Double.doubleToRawLongBits(elem)
-    Intrinsics.storeLong(Intrinsics.elemRawPtr(_rawAddress, index * 8), if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw)
+    Intrinsics.storeLong(Intrinsics.elemRawPtr(base, index * 8), if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw)
   }
 
   private[nio] override def load(

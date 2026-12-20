@@ -492,7 +492,7 @@ static void test_young_gc_and_pinning(void) {
 // Test 5: Group-wise Concurrent Old GC + CRDT + Multi-Round Immediate
 // Reclamation
 // =============================================================================
-static NOINLINE void scrubStackFrame(void) {
+static NOINLINE NO_SANITIZE void scrubStackFrame(void) {
     volatile uintptr_t zeroes[1024];
     for (int i = 0; i < 1024; i++)
         zeroes[i] = 0;
@@ -510,17 +510,13 @@ static NOINLINE void snapshotMaskedAddrs(_Atomic(uintptr_t) *oldGraphRoot,
 }
 
 static NOINLINE void
-populateOldFragmentedGraph(_Atomic(uintptr_t) *oldGraphRoot,
-                           _Atomic(uintptr_t) *tempTrashRoot, int numBuckets,
+populateOldFragmentedGraph(_Atomic(uintptr_t) *tempTrashRoot, int numBuckets,
                            int trashTotal) {
-    ArrayHeader *bucketsArr = (ArrayHeader *)scalanative_GC_alloc_array(
-        objArrayRtti, numBuckets, sizeof(uintptr_t));
-    scalanative_GC_helix_pin(bucketsArr);
-    helixStoreRef(oldGraphRoot, bucketsArr);
-    _Atomic(uintptr_t) *bucketSlots = (_Atomic(uintptr_t) *)(bucketsArr + 1);
-
+    // Store live + doomed nodes strictly interleaved in a single array so
+    // Young GC #1 and #2 promote each live node alongside its doomed neighbors
+    // (~1% live density across ~8 Old regions regardless of worker scheduling).
     ArrayHeader *trashArr = (ArrayHeader *)scalanative_GC_alloc_array(
-        objArrayRtti, trashTotal, sizeof(uintptr_t));
+        objArrayRtti, numBuckets + trashTotal, sizeof(uintptr_t));
     scalanative_GC_helix_pin(trashArr);
     helixStoreRef(tempTrashRoot, trashArr);
     _Atomic(uintptr_t) *trashSlots = (_Atomic(uintptr_t) *)(trashArr + 1);
@@ -530,28 +526,50 @@ populateOldFragmentedGraph(_Atomic(uintptr_t) *oldGraphRoot,
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 
     int trashPerBucket = trashTotal / numBuckets;
+    int stride = 1 + trashPerBucket;
     int trashIdx = 0;
     for (int b = 0; b < numBuckets; b++) {
-        // Interleave live nodes with doomed nodes so every Old region is
-        // ~15-25% live.
         TestNode *live = allocNode(5000 + (uint64_t)b);
-        helixStoreRef(&bucketSlots[b], live);
+        helixStoreRef(&trashSlots[b * stride], live);
         for (int k = 0; k < trashPerBucket && trashIdx < trashTotal; k++) {
             TestNode *doomed = allocNode(80000 + (uint64_t)trashIdx);
-            helixStoreRef(&trashSlots[trashIdx++], doomed);
+            helixStoreRef(&trashSlots[b * stride + 1 + k], doomed);
+            trashIdx++;
         }
     }
 
-    // Wire cross-region links across buckets (including >2 targets per card in
-    // bucketsArr to trigger CRDT overflow -1 path!).
+    // Wire cross-region links across buckets.
     for (int b = 0; b < numBuckets; b++) {
-        TestNode *n = (TestNode *)helixLoadRef(&bucketSlots[b]);
-        TestNode *target1 =
-            (TestNode *)helixLoadRef(&bucketSlots[(b + 7) % numBuckets]);
-        TestNode *target2 =
-            (TestNode *)helixLoadRef(&bucketSlots[(b + 23) % numBuckets]);
+        TestNode *n = (TestNode *)helixLoadRef(&trashSlots[b * stride]);
+        TestNode *target1 = (TestNode *)helixLoadRef(
+            &trashSlots[((b + 7) % numBuckets) * stride]);
+        TestNode *target2 = (TestNode *)helixLoadRef(
+            &trashSlots[((b + 23) % numBuckets) * stride]);
         helixStoreRef((_Atomic(uintptr_t) *)&n->next, target1);
         helixStoreRef((_Atomic(uintptr_t) *)&n->aux, target2);
+    }
+}
+
+static NOINLINE void extractLiveBucketsRoot(_Atomic(uintptr_t) *oldGraphRoot,
+                                            _Atomic(uintptr_t) *tempTrashRoot,
+                                            int numBuckets, int trashTotal) {
+    ArrayHeader *bucketsArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, numBuckets, sizeof(uintptr_t));
+    scalanative_GC_helix_pin(bucketsArr);
+    helixStoreRef(oldGraphRoot, bucketsArr);
+    _Atomic(uintptr_t) *bucketSlots = (_Atomic(uintptr_t) *)(bucketsArr + 1);
+
+    ArrayHeader *trashArr = (ArrayHeader *)helixLoadRef(tempTrashRoot);
+    _Atomic(uintptr_t) *trashSlots = (_Atomic(uintptr_t) *)(trashArr + 1);
+    int stride = 1 + (trashTotal / numBuckets);
+    for (int b = 0; b < numBuckets; b++) {
+        TestNode *live = (TestNode *)helixLoadRef(&trashSlots[b * stride]);
+        helixStoreRef(&bucketSlots[b], live);
+    }
+    // Clear trashArr slots so conservative stack/ASan pointers to trashArr
+    // cannot keep the 24,000 doomed Old nodes live during Old GC.
+    for (int i = 0; i < numBuckets + trashTotal; i++) {
+        atomic_store_explicit(&trashSlots[i], 0, memory_order_relaxed);
     }
 }
 
@@ -567,12 +585,17 @@ static void test_old_group_gc_and_crdt(void) {
     const int numBuckets = 240;
     const int trashTotal =
         24000; // ~2MB of mixed live + doomed spanning ~8 Old regions
-    populateOldFragmentedGraph(&oldGraphRoot, &tempTrashRoot, numBuckets,
-                               trashTotal);
+    populateOldFragmentedGraph(&tempTrashRoot, numBuckets, trashTotal);
 
-    // Promote live + doomed objects into Old generation (2 young collections).
+    // Promote interleaved live + doomed objects into Old generation (2 young
+    // collections).
     HelixCollector_CollectYoung(&helixHeap, true);
     HelixCollector_CollectYoung(&helixHeap, true);
+
+    // Extract the 240 live Old nodes into bucketsArr (including >2 targets per
+    // card to trigger CRDT overflow -1 path!) before dropping doomed trash.
+    extractLiveBucketsRoot(&oldGraphRoot, &tempTrashRoot, numBuckets,
+                           trashTotal);
 
     // Record pre-OldGC addresses XOR-masked so conservative stack scanning does
     // not pin the Old regions we want to evacuate!
@@ -763,12 +786,16 @@ static void test_barriers_cas_and_arraycopy(void) {
 // =============================================================================
 // Test 7: Humongous Objects & WeakReferences / WeakSlots
 // =============================================================================
-static NOINLINE void allocTemporaryHumongous(size_t humLen,
-                                             uint32_t humBefore) {
+static NOINLINE uint32_t allocTemporaryHumongous(size_t humLen,
+                                                 uint32_t humBefore) {
     ArrayHeader *hum =
         (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humLen, 1);
     assert(hum != NULL);
     assert(atomic_load(&helixHeap.humongousRegionCount) >= humBefore + 2);
+    uint32_t startId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)hum);
+    assert(atomic_load(&helixHeap.regions[startId].state) ==
+           HELIX_REGION_HUMONGOUS_START);
+    return startId;
 }
 
 static NOINLINE void setupWeakRefTargets(_Atomic(uintptr_t) *wrHolder,
@@ -807,10 +834,12 @@ static void test_humongous_and_weak_refs(void) {
     // Humongous allocation (> regionSize / 2 -> spans multiple regions)
     size_t humLen = helixHeap.regionSize * 2;
     uint32_t humBefore = atomic_load(&helixHeap.humongousRegionCount);
-    allocTemporaryHumongous(humLen, humBefore);
+    uint32_t humStartId = allocTemporaryHumongous(humLen, humBefore);
     scrubStackFrame();
     HelixCollector_CollectFullSTW(&helixHeap, true, true);
-    assert(atomic_load(&helixHeap.humongousRegionCount) == humBefore);
+    assert(atomic_load(&helixHeap.regions[humStartId].state) ==
+           HELIX_REGION_FREE);
+    assert(atomic_load(&helixHeap.humongousRegionCount) <= humBefore);
 
     // WeakReference + WeakSlots test
     scalanative_GC_set_weak_references_collected_callback(testWeakCallback);
@@ -4021,6 +4050,120 @@ static void test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
            "quiesce verified)\n");
 }
 
+// =============================================================================
+// Test 28: Young-Only & Old-Group Root Filtering (Init-Young / Init-Group STW)
+// =============================================================================
+static NOINLINE void setupRootFilterObjects(_Atomic(uintptr_t) *oldHolderRoot,
+                                            _Atomic(uintptr_t) *humHolderRoot,
+                                            uintptr_t *outOldYoungChildOrig,
+                                            uintptr_t *outHumYoungChildOrig,
+                                            uintptr_t addrMask) {
+    // 1. Promote an Old holder node into HELIX_REGION_OLD.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *oldHolder = allocNode(280001);
+    atomic_store(oldHolderRoot, (uintptr_t)oldHolder);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    oldHolder = (TestNode *)atomic_load(oldHolderRoot);
+    uint32_t oldRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldHolder);
+    assert(atomic_load(&helixHeap.regions[oldRIdx].state) == HELIX_REGION_OLD);
+
+    // 2. Allocate a Humongous ObjectArray (> regionSize / 2).
+    size_t humLen = (helixHeap.regionSize / sizeof(uintptr_t)) + 64U;
+    ArrayHeader *humArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, humLen, sizeof(uintptr_t));
+    atomic_store(humHolderRoot, (uintptr_t)humArr);
+    uint32_t humRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)humArr);
+    assert(atomic_load(&helixHeap.regions[humRIdx].state) ==
+           HELIX_REGION_HUMONGOUS_START);
+
+    // 3. Allocate fresh unpinned Young children and link ONLY through Old &
+    // Humongous holders (relying on post-write card marks, NOT stack roots).
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *youngFromOld = allocNode(280002);
+    TestNode *youngFromHum = allocNode(280003);
+    *outOldYoungChildOrig = ((uintptr_t)youngFromOld) ^ addrMask;
+    *outHumYoungChildOrig = ((uintptr_t)youngFromHum) ^ addrMask;
+
+    helixStoreRef((_Atomic(uintptr_t) *)&oldHolder->next, youngFromOld);
+    _Atomic(uintptr_t) *humSlots = (_Atomic(uintptr_t) *)(humArr + 1);
+    helixStoreRef(&humSlots[0], youngFromHum);
+    helixStoreRef(&humSlots[humLen - 1], youngFromOld);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void verifyRootFilterChildren(_Atomic(uintptr_t) *oldHolderRoot,
+                                              _Atomic(uintptr_t) *humHolderRoot,
+                                              uintptr_t origOldChild,
+                                              uintptr_t origHumChild,
+                                              uintptr_t addrMask,
+                                              bool expectMoved) {
+    TestNode *oldHolder = (TestNode *)atomic_load(oldHolderRoot);
+    verifyNode(oldHolder, 280001);
+    TestNode *c1 =
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&oldHolder->next);
+    verifyNode(c1, 280002);
+    if (expectMoved) {
+        assert((((uintptr_t)c1) ^ addrMask) != origOldChild);
+    }
+
+    ArrayHeader *humArr = (ArrayHeader *)atomic_load(humHolderRoot);
+    size_t humLen = (size_t)humArr->length;
+    _Atomic(uintptr_t) *humSlots = (_Atomic(uintptr_t) *)(humArr + 1);
+    TestNode *c2 = (TestNode *)helixLoadRef(&humSlots[0]);
+    TestNode *c1Again = (TestNode *)helixLoadRef(&humSlots[humLen - 1]);
+    verifyNode(c2, 280003);
+    if (expectMoved) {
+        assert((((uintptr_t)c2) ^ addrMask) != origHumChild);
+    }
+    assert(c1Again == c1);
+}
+
+static void test_root_filter_young_only_and_old_group(void) {
+    printf("[Test 28] Young-Only & Old-Group Root Filtering "
+           "(HELIX_ROOT_FILTER_*)...\n");
+    static _Atomic(uintptr_t) oldHolderRoot = 0;
+    static _Atomic(uintptr_t) humHolderRoot = 0;
+    scalanative_GC_add_roots(&oldHolderRoot, &oldHolderRoot + 1);
+    scalanative_GC_add_roots(&humHolderRoot, &humHolderRoot + 1);
+
+    const uintptr_t addrMask = 0x5555555555555555ULL;
+    uintptr_t origOldChild = 0;
+    uintptr_t origHumChild = 0;
+    setupRootFilterObjects(&oldHolderRoot, &humHolderRoot, &origOldChild,
+                           &origHumChild, addrMask);
+    scrubStackFrame();
+
+    // Young GC skips Old & Humongous custom roots via
+    // HELIX_ROOT_FILTER_YOUNG_ONLY, yet MUST evacuate and update both Young
+    // children referenced exclusively through dirty Old & Humongous cards.
+    bool ran = HelixCollector_CollectYoung(&helixHeap, true);
+    assert(ran);
+    verifyRootFilterChildren(&oldHolderRoot, &humHolderRoot, origOldChild,
+                             origHumChild, addrMask, true);
+    scrubStackFrame();
+
+    // Run a second Young GC to verify card-table keepCardDirty preservation
+    // across Survivor -> Old promotion without Old/Humongous root enqueueing.
+    ran = HelixCollector_CollectYoung(&helixHeap, true);
+    assert(ran);
+    verifyRootFilterChildren(&oldHolderRoot, &humHolderRoot, origOldChild,
+                             origHumChild, addrMask, false);
+    scrubStackFrame();
+
+    // Clean up and collect Old to reclaim humongous region cleanly.
+    atomic_store(&oldHolderRoot, 0);
+    atomic_store(&humHolderRoot, 0);
+    scalanative_GC_remove_roots(&oldHolderRoot, &oldHolderRoot + 1);
+    scalanative_GC_remove_roots(&humHolderRoot, &humHolderRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    printf("  PASS (Old & Humongous dirty-card Young evacuation & promotion "
+           "verified under HELIX_ROOT_FILTER_YOUNG_ONLY)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4071,6 +4214,7 @@ int main(void) {
     test_inplace_tenured_young_anchors_only_old_mark();
     test_old_group_linear_predrain_and_shared_tlab_snapshot();
     test_parallel_deferred_reclaim_and_multitb_region_sizing();
+    test_root_filter_young_only_and_old_group();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     test_corunning_young_during_old_phase1_mark();
 #else

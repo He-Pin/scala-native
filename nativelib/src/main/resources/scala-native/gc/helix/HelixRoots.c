@@ -7,8 +7,10 @@
 
 typedef struct RootScanCtx {
     HelixHeap *heap;
+    uint32_t committed;
     bool pinRegions;
-    bool skipPinnedYoungRoots;
+    HelixRootFilter filter;
+    int32_t filterGroupId;
     HelixRootObjectCallback onRoot;
     void *userCtx;
 } RootScanCtx;
@@ -18,39 +20,42 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
     if (!HelixHeap_ContainsAddr(heap, word)) {
         return;
     }
-    if (ctx->pinRegions) {
-        uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
-        if (rIdx < HelixHeap_CommittedRegions(heap)) {
-            HelixRegion *r = &heap->regions[rIdx];
-            if (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) !=
-                0) {
-                if (ctx->onRoot == NULL) {
-                    return;
-                }
-                if (ctx->skipPinnedYoungRoots) {
-                    HelixRegionState st =
-                        (HelixRegionState)atomic_load_explicit(
-                            &r->state, memory_order_relaxed);
-                    if (st == HELIX_REGION_YOUNG ||
-                        st == HELIX_REGION_YOUNG_SURVIVOR) {
-                        // Init-Young STW marks every populated card of every
-                        // cycle-pinned Young/Survivor region dirty for parallel
-                        // workerYoungEvac scanning, so redundant
-                        // FindObjectContaining walks on static/stack pointers
-                        // into the same already-pinned region are unnecessary.
-                        return;
-                    }
-                }
-            }
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
+    if (rIdx >= ctx->committed) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+            return;
         }
+        if (HelixRegion_IsPinned(r)) {
+            // Init-Young STW bulk-dirties every populated card of every pinned
+            // Young/Survivor region for parallel workerYoungEvac scanning.
+            return;
+        }
+    } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != HELIX_REGION_OLD ||
+            atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                ctx->filterGroupId ||
+            HelixRegion_IsPinned(r)) {
+            return;
+        }
+    } else if (ctx->pinRegions && ctx->onRoot == NULL &&
+               HelixRegion_IsPinned(r)) {
+        return;
     }
     Object *obj = HelixHeap_FindObjectContaining(heap, word);
     if (obj == NULL) {
         return;
     }
     if (ctx->pinRegions) {
-        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-        HelixRegion_SetCyclePinned(&heap->regions[rIdx], true);
+        uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
     }
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);
@@ -164,10 +169,13 @@ static void scanCustomRoots(RootScanCtx *ctx) {
 }
 
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
-                        bool skipPinnedYoungRoots,
+                        HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *userCtx) {
     atomic_thread_fence(memory_order_seq_cst);
-    RootScanCtx ctx = {heap, pinRegions, skipPinnedYoungRoots, onRoot, userCtx};
+    RootScanCtx ctx = {heap,          HelixHeap_CommittedRegions(heap),
+                       pinRegions,    filter,
+                       filterGroupId, onRoot,
+                       userCtx};
 
     HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);

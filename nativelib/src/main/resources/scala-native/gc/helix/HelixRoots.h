@@ -15,18 +15,27 @@
 typedef void (*HelixRootObjectCallback)(HelixHeap *heap, Object *obj,
                                         void *ctx);
 
+typedef enum HelixRootFilter {
+    HELIX_ROOT_FILTER_ALL = 0,
+    // Init-Young STW: only Young/Survivor regions can enter Young CSet, and
+    // Old/Humongous -> Young references are tracked by the card table; already
+    // pinned Young/Survivor regions have all populated cards bulk-dirtied for
+    // parallel workerYoungEvac scanning.
+    HELIX_ROOT_FILTER_YOUNG_ONLY = 1,
+    // Init-Group-g STW: only unpinned HELIX_REGION_OLD regions belonging to
+    // `filterGroupId` are candidates for Group g's CSet.
+    HELIX_ROOT_FILTER_OLD_GROUP = 2,
+} HelixRootFilter;
+
 // Scan all thread stacks, registers, customRoots, and dynamicRoots with all
 // mutators stopped at a safepoint.
 // - If `pinRegions` is true: marks the region containing every discovered root
 //   object with `cyclePinned = true` so it is excluded from the active CSet.
-// - If `skipPinnedYoungRoots` is true (Init-Young STW only, where every
-//   populated card of every cycle-pinned Young/Survivor region is bulk-dirtied
-//   for parallel workerYoungEvac scanning): skips redundant
-//   FindObjectContaining walks for additional root words falling in an
-//   already-pinned Young/Survivor region.
+// - `filter` / `filterGroupId` restrict root resolution to regions eligible for
+//   the active STW phase so Init-Young and Init-Group-g stay O(relevant roots).
 // - Calls `onRoot(heap, obj, ctx)` for every discovered valid heap object.
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
-                        bool skipPinnedYoungRoots,
+                        HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *ctx);
 
 #endif // HELIX_ROOTS_H

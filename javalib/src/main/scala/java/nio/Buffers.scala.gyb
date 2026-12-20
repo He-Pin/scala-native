@@ -5,7 +5,7 @@ package java.nio
 // Also has JDK 11 & 16 Additions for Scala Native
 import scala.scalanative.unsafe
 import scala.scalanative.unsafe.UnsafeRichArray
-import scala.scalanative.runtime.{fromRawPtr, toRawPtr}
+import scala.scalanative.runtime.{RawPtr, fromRawPtr, toRawPtr}
 import scala.scalanative.runtime.Intrinsics
 import scala.scalanative.annotation.alwaysinline
 
@@ -134,8 +134,12 @@ abstract class ${T}Buffer private[nio] (
 
   private def genBuffer = GenBuffer[${T}Buffer](this)
 
-  private[nio] def this(_capacity: Int, _array: Array[${T}], _offset: Int) = this(_capacity, _array, _offset, Buffer.pinned(_array).atUnsafe(_offset))
+  private[nio] def this(_capacity: Int, _array: Array[${T}], _offset: Int) = this(_capacity, _array, _offset, null: unsafe.CVoidPtr)
   private[nio] def this(_capacity: Int, address: unsafe.CVoidPtr) = this(_capacity, null: Array[${T}], -1, address)
+
+  @alwaysinline override private[nio] def rawAddress: RawPtr =
+    if (_array != null) _array.asInstanceOf[scala.scalanative.runtime.${T}Array].atRawUnsafe(_offset)
+    else _rawAddress
 
   def slice(): ${T}Buffer
 
@@ -241,8 +245,8 @@ abstract class ${T}Buffer private[nio] (
     } else if (_array != null) {
       src.load(srcIndex, _array, _offset + selfIndex, length)
     } else {
-      val selfAddr = Intrinsics.castRawPtrToLong(_rawAddress) + selfIndex.toLong * ${ElemSize}
-      val srcAddr = Intrinsics.castRawPtrToLong(src._rawAddress) + srcIndex.toLong * ${ElemSize}
+      val selfAddr = Intrinsics.castRawPtrToLong(rawAddress) + selfIndex.toLong * ${ElemSize}
+      val srcAddr = Intrinsics.castRawPtrToLong(src.rawAddress) + srcIndex.toLong * ${ElemSize}
       if (selfAddr > srcAddr) {
         var i = length - 1
         while (i >= 0) {
@@ -439,15 +443,15 @@ abstract class ${T}Buffer private[nio] (
   }
   @alwaysinline private def load${E}(index: Int): ${E} = {
 %if E == 'Float':
-    val value = Intrinsics.loadInt(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadInt(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Integer.reverseBytes(value) else value
     java.lang.Float.intBitsToFloat(maybeReversed)
 %elif E == 'Double':
-    val value = Intrinsics.loadLong(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.loadLong(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.Long.reverseBytes(value) else value
     java.lang.Double.longBitsToDouble(maybeReversed)
 %else:
-    val value = Intrinsics.load${E}(Intrinsics.elemRawPtr(_rawAddress, index))
+    val value = Intrinsics.load${E}(Intrinsics.elemRawPtr(rawAddress, index))
     val maybeReversed = if (isBigEndian) java.lang.${JavaType}.reverseBytes(value) else value
     maybeReversed
 %end
@@ -456,14 +460,14 @@ abstract class ${T}Buffer private[nio] (
 %if E == 'Float':
     val integerValue = java.lang.Float.floatToIntBits(value)
     val maybeReversed = if (isBigEndian) java.lang.Integer.reverseBytes(integerValue) else integerValue
-    Intrinsics.storeInt(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeInt(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
 %elif E == 'Double':
     val integerValue = java.lang.Double.doubleToLongBits(value)
     val maybeReversed = if (isBigEndian) java.lang.Long.reverseBytes(integerValue) else integerValue
-    Intrinsics.storeLong(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.storeLong(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
 %else:
     val maybeReversed = if (isBigEndian) java.lang.${JavaType}.reverseBytes(value) else value
-    Intrinsics.store${E}(Intrinsics.elemRawPtr(_rawAddress, index), maybeReversed)
+    Intrinsics.store${E}(Intrinsics.elemRawPtr(rawAddress, index), maybeReversed)
 %end
     this
   }

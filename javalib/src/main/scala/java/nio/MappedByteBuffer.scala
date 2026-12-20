@@ -29,6 +29,10 @@ abstract class MappedByteBuffer private[nio] (
 
   def load(): MappedByteBuffer
 
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @inline override def position(newPosition: Int): MappedByteBuffer = {
     super.position(newPosition)
     this

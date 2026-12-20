@@ -28,6 +28,10 @@ private[nio] final class PointerByteBufferCharView private (
 
   def isDirect(): Boolean = true
 
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @noinline
   def slice(): CharBuffer =
     GenPointerBufferView[CharBuffer](this).generic_slice()
@@ -170,6 +174,10 @@ private[nio] final class PointerByteBufferShortView private (
 
   def isDirect(): Boolean = true
 
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @noinline
   def slice(): ShortBuffer =
     GenPointerBufferView[ShortBuffer](this).generic_slice()
@@ -298,6 +306,10 @@ private[nio] final class PointerByteBufferIntView private (
   def isReadOnly(): Boolean = _readOnly
 
   def isDirect(): Boolean = true
+
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
 
   @noinline
   def slice(): IntBuffer =
@@ -428,6 +440,10 @@ private[nio] final class PointerByteBufferLongView private (
 
   def isDirect(): Boolean = true
 
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @noinline
   def slice(): LongBuffer =
     GenPointerBufferView[LongBuffer](this).generic_slice()
@@ -556,6 +572,10 @@ private[nio] final class PointerByteBufferFloatView private (
   def isReadOnly(): Boolean = _readOnly
 
   def isDirect(): Boolean = true
+
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
 
   @noinline
   def slice(): FloatBuffer =
@@ -686,6 +706,10 @@ private[nio] final class PointerByteBufferDoubleView private (
   def isReadOnly(): Boolean = _readOnly
 
   def isDirect(): Boolean = true
+
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
 
   @noinline
   def slice(): DoubleBuffer =

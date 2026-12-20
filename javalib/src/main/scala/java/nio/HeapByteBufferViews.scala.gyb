@@ -22,7 +22,7 @@ private[nio] final class HeapByteBuffer${T}View private (
     _initialLimit: Int,
     _readOnly: Boolean,
     override private[nio] val isBigEndian: Boolean
-) extends ${T}Buffer(_capacity, Buffer.pinned(_byteArray).atUnsafe(_offset)) {
+) extends ${T}Buffer(_capacity, null: CVoidPtr) {
 
   position(_initialPosition)
   limit(_initialLimit)
@@ -85,33 +85,39 @@ private[nio] final class HeapByteBuffer${T}View private (
 
   // Private API
 
-  /* Loads and stores go straight through `_rawAddress`, which points at
-   * element 0 of this view.
+  /* Recompute the element-0 raw pointer from the managed `_byteArray` so
+   * moving collectors relocate `_byteArray` freely without pinning regions.
    */
   @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _byteArray.asInstanceOf[scala.scalanative.runtime.ByteArray].atRawUnsafe(_offset)
+
+  @alwaysinline
   private[nio] override def load(index: Int): ${T} = {
+    val base = rawAddress
 % if T == 'Float':
-    val raw = Intrinsics.loadInt(Intrinsics.elemRawPtr(_rawAddress, index * ${size}))
+    val raw = Intrinsics.loadInt(Intrinsics.elemRawPtr(base, index * ${size}))
     java.lang.Float.intBitsToFloat(if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw)
 % elif T == 'Double':
-    val raw = Intrinsics.loadLong(Intrinsics.elemRawPtr(_rawAddress, index * ${size}))
+    val raw = Intrinsics.loadLong(Intrinsics.elemRawPtr(base, index * ${size}))
     java.lang.Double.longBitsToDouble(if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw)
 % else:
-    val raw = Intrinsics.load${T}(Intrinsics.elemRawPtr(_rawAddress, index * ${size}))
+    val raw = Intrinsics.load${T}(Intrinsics.elemRawPtr(base, index * ${size}))
     if (isBigEndian) java.lang.${JavaType}.reverseBytes(raw) else raw
 % end
   }
 
   @alwaysinline
   private[nio] override def store(index: Int, elem: ${T}): Unit = {
+    val base = rawAddress
 % if T == 'Float':
     val raw = java.lang.Float.floatToRawIntBits(elem)
-    Intrinsics.storeInt(Intrinsics.elemRawPtr(_rawAddress, index * ${size}), if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw)
+    Intrinsics.storeInt(Intrinsics.elemRawPtr(base, index * ${size}), if (isBigEndian) java.lang.Integer.reverseBytes(raw) else raw)
 % elif T == 'Double':
     val raw = java.lang.Double.doubleToRawLongBits(elem)
-    Intrinsics.storeLong(Intrinsics.elemRawPtr(_rawAddress, index * ${size}), if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw)
+    Intrinsics.storeLong(Intrinsics.elemRawPtr(base, index * ${size}), if (isBigEndian) java.lang.Long.reverseBytes(raw) else raw)
 % else:
-    Intrinsics.store${T}(Intrinsics.elemRawPtr(_rawAddress, index * ${size}), if (isBigEndian) java.lang.${JavaType}.reverseBytes(elem) else elem)
+    Intrinsics.store${T}(Intrinsics.elemRawPtr(base, index * ${size}), if (isBigEndian) java.lang.${JavaType}.reverseBytes(elem) else elem)
 % end
   }
 

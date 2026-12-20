@@ -21,6 +21,10 @@ private[nio] final class PointerByteBuffer private (
   def isReadOnly(): Boolean = _readOnly
   def isDirect(): Boolean = true
 
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @noinline
   def slice(): ByteBuffer =
     GenPointerBuffer[ByteBuffer](this).generic_slice()

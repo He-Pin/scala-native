@@ -1,6 +1,7 @@
 package java.nio
 
-import scala.scalanative.runtime.{fromRawPtr, toRawPtr}
+import scala.scalanative.annotation.alwaysinline
+import scala.scalanative.runtime.{RawPtr, fromRawPtr, toRawPtr}
 // Ported from Scala.js
 import scala.scalanative.unsafe
 
@@ -14,11 +15,14 @@ abstract class Buffer private[nio] (
     type ElementType = Buffer.this.ElementType
   }
 
-  // TODO: Teach optimizer to convert Ptr[A].asInstanceOf[Ptr[B]] as identity
-  // Keep only RawPtr as field, this way optimizer would erase boxed variant
+  // Direct/mapped/pointer buffers store their off-heap base pointer here;
+  // heap-backed buffers leave `_rawAddress` null and recompute from the managed
+  // backing array in `rawAddress` so moving GCs never permanently pin regions.
   protected val _rawAddress = toRawPtr(_address)
-  private[nio] def address: unsafe.Ptr[Byte] = fromRawPtr(_rawAddress)
-  private[nio] def data: unsafe.Ptr[ElementType] = fromRawPtr(_rawAddress)
+  @alwaysinline private[nio] def rawAddress: RawPtr = _rawAddress
+  @inline private[nio] def address: unsafe.Ptr[Byte] = fromRawPtr(rawAddress)
+  @inline private[nio] def data: unsafe.Ptr[ElementType] =
+    fromRawPtr(rawAddress)
 
   // Normal implementation of Buffer
 
@@ -235,16 +239,4 @@ abstract class Buffer private[nio] (
     throw new BufferOverflowException(
       s"Access at index $index overflows buffer of length ${limit()}"
     )
-}
-
-private[nio] object Buffer {
-
-  /** Pins `array`, whose address a heap buffer keeps in `_rawAddress`: a moving
-   *  collector does not update raw pointers.
-   */
-  @inline def pinned[A <: AnyRef](array: A): A = {
-    scala.scalanative.runtime.GC
-      .pin(scala.scalanative.runtime.Intrinsics.castObjectToRawPtr(array))
-    array
-  }
 }

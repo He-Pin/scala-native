@@ -67,6 +67,10 @@ private[nio] final class HeapCharBuffer private (
 
   // Internal API
 
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array.asInstanceOf[scala.scalanative.runtime.CharArray].atRawUnsafe(_offset)
+
   @inline
   override private[nio] def load(
       startIndex: Int,
@@ -180,6 +184,10 @@ private[nio] final class HeapShortBuffer private (
   def order(): ByteOrder = ByteOrder.nativeOrder()
 
   // Internal API
+
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array.asInstanceOf[scala.scalanative.runtime.ShortArray].atRawUnsafe(_offset)
 
   @inline
   override private[nio] def load(
@@ -295,6 +303,10 @@ private[nio] final class HeapIntBuffer private (
 
   // Internal API
 
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array.asInstanceOf[scala.scalanative.runtime.IntArray].atRawUnsafe(_offset)
+
   @inline
   override private[nio] def load(
       startIndex: Int,
@@ -408,6 +420,10 @@ private[nio] final class HeapLongBuffer private (
   def order(): ByteOrder = ByteOrder.nativeOrder()
 
   // Internal API
+
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array.asInstanceOf[scala.scalanative.runtime.LongArray].atRawUnsafe(_offset)
 
   @inline
   override private[nio] def load(
@@ -523,6 +539,10 @@ private[nio] final class HeapFloatBuffer private (
 
   // Internal API
 
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array.asInstanceOf[scala.scalanative.runtime.FloatArray].atRawUnsafe(_offset)
+
   @inline
   override private[nio] def load(
       startIndex: Int,
@@ -636,6 +656,10 @@ private[nio] final class HeapDoubleBuffer private (
   def order(): ByteOrder = ByteOrder.nativeOrder()
 
   // Internal API
+
+  @scala.scalanative.annotation.alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _array.asInstanceOf[scala.scalanative.runtime.DoubleArray].atRawUnsafe(_offset)
 
   @inline
   override private[nio] def load(

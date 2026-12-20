@@ -35,6 +35,10 @@ private[nio] final class PointerByteBuffer${T}View private (
 
   def isDirect(): Boolean = true
 
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @noinline
   def slice(): ${T}Buffer =
     GenPointerBufferView[${T}Buffer](this).generic_slice()

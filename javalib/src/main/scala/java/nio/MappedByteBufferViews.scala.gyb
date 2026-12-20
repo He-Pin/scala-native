@@ -33,6 +33,10 @@ private[nio] final class MappedByteBuffer${T}View private (
 
   def isDirect(): Boolean = true
 
+  @alwaysinline
+  override private[nio] def rawAddress: scala.scalanative.runtime.RawPtr =
+    _rawAddress
+
   @noinline
   def slice(): ${T}Buffer =
     GenMappedBufferView[${T}Buffer](this).generic_slice()
