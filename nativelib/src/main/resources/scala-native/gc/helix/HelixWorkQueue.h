@@ -212,4 +212,251 @@ static inline void HelixLocalStack_Flush(HelixLocalStack *ls) {
     }
 }
 
+// =============================================================================
+// FIFO Chunked Span Queue for Page-Centric Old Marking (8 KiB spans)
+// =============================================================================
+// FIFO ordering lets newly discovered 8 KiB spans age in the queue so multiple
+// live small objects in the same span coalesce their liveBitmap bits before
+// a worker pops and linearly sweeps the span.
+
+#define HELIX_SPAN_CHUNK_SIZE 64
+
+typedef struct HelixSpanChunk {
+    uint32_t spans[HELIX_SPAN_CHUNK_SIZE];
+    size_t count;
+    struct HelixSpanChunk *next;
+} HelixSpanChunk;
+
+typedef struct HelixSpanQueue {
+    mutex_t lock;
+    HelixSpanChunk *head;
+    HelixSpanChunk *tail;
+    HelixSpanChunk *freeList;
+    atomic_size_t chunkCount;
+    size_t freeChunkCount;
+} HelixSpanQueue;
+
+static inline void HelixSpanQueue_Init(HelixSpanQueue *q) {
+    mutex_init(&q->lock);
+    q->head = NULL;
+    q->tail = NULL;
+    q->freeList = NULL;
+    atomic_init(&q->chunkCount, 0);
+    q->freeChunkCount = 0;
+}
+
+static inline HelixSpanChunk *HelixSpanQueue_AllocChunk(HelixSpanQueue *q) {
+    HelixSpanChunk *chunk = NULL;
+    mutex_lock(&q->lock);
+    if (q->freeList != NULL) {
+        chunk = q->freeList;
+        q->freeList = chunk->next;
+        q->freeChunkCount--;
+    }
+    mutex_unlock(&q->lock);
+    if (chunk == NULL) {
+        chunk = (HelixSpanChunk *)malloc(sizeof(HelixSpanChunk));
+        if (chunk == NULL) {
+            abort();
+        }
+    }
+    chunk->count = 0;
+    chunk->next = NULL;
+    return chunk;
+}
+
+static inline void HelixSpanQueue_RecycleChunk(HelixSpanQueue *q,
+                                               HelixSpanChunk *chunk) {
+    chunk->count = 0;
+    chunk->next = NULL;
+    mutex_lock(&q->lock);
+    if (q->freeChunkCount < 256) {
+        chunk->next = q->freeList;
+        q->freeList = chunk;
+        q->freeChunkCount++;
+        mutex_unlock(&q->lock);
+    } else {
+        mutex_unlock(&q->lock);
+        free(chunk);
+    }
+}
+
+static inline void HelixSpanQueue_PushChunk(HelixSpanQueue *q,
+                                            HelixSpanChunk *chunk) {
+    if (chunk == NULL || chunk->count == 0) {
+        if (chunk != NULL)
+            HelixSpanQueue_RecycleChunk(q, chunk);
+        return;
+    }
+    chunk->next = NULL;
+    mutex_lock(&q->lock);
+    if (q->tail != NULL) {
+        q->tail->next = chunk;
+    } else {
+        q->head = chunk;
+    }
+    q->tail = chunk;
+    atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
+    mutex_unlock(&q->lock);
+}
+
+static inline void HelixSpanQueue_PushOne(HelixSpanQueue *q, uint32_t spanId) {
+    HelixSpanChunk *chunk = HelixSpanQueue_AllocChunk(q);
+    chunk->spans[0] = spanId;
+    chunk->count = 1;
+    HelixSpanQueue_PushChunk(q, chunk);
+}
+
+static inline HelixSpanChunk *HelixSpanQueue_PopChunk(HelixSpanQueue *q) {
+    mutex_lock(&q->lock);
+    HelixSpanChunk *chunk = q->head;
+    if (chunk != NULL) {
+        q->head = chunk->next;
+        if (q->head == NULL) {
+            q->tail = NULL;
+        }
+        chunk->next = NULL;
+        atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
+    }
+    mutex_unlock(&q->lock);
+    return chunk;
+}
+
+static inline size_t HelixSpanQueue_ChunkCount(const HelixSpanQueue *q) {
+    return atomic_load_explicit(&q->chunkCount, memory_order_acquire);
+}
+
+static inline bool HelixSpanQueue_IsEmpty(HelixSpanQueue *q) {
+    mutex_lock(&q->lock);
+    bool empty = (q->head == NULL);
+    mutex_unlock(&q->lock);
+    return empty;
+}
+
+static inline void HelixSpanQueue_Clear(HelixSpanQueue *q) {
+    HelixSpanChunk *chunk;
+    while ((chunk = HelixSpanQueue_PopChunk(q)) != NULL) {
+        HelixSpanQueue_RecycleChunk(q, chunk);
+    }
+}
+
+typedef struct HelixLocalSpanQueue {
+    HelixSpanQueue *shared;
+    HelixSpanChunk *pushChunk;
+    HelixSpanChunk *popChunk;
+    size_t popPos;
+    HelixSpanChunk *emptyCache;
+} HelixLocalSpanQueue;
+
+static inline void HelixLocalSpanQueue_Init(HelixLocalSpanQueue *lq,
+                                            HelixSpanQueue *shared) {
+    lq->shared = shared;
+    lq->pushChunk = NULL;
+    lq->popChunk = NULL;
+    lq->popPos = 0;
+    lq->emptyCache = NULL;
+}
+
+static inline HelixSpanChunk *
+HelixLocalSpanQueue_TakeEmpty(HelixLocalSpanQueue *lq) {
+    if (lq->emptyCache != NULL) {
+        HelixSpanChunk *c = lq->emptyCache;
+        lq->emptyCache = NULL;
+        c->count = 0;
+        c->next = NULL;
+        return c;
+    }
+    return HelixSpanQueue_AllocChunk(lq->shared);
+}
+
+static inline void HelixLocalSpanQueue_ReleaseEmpty(HelixLocalSpanQueue *lq,
+                                                    HelixSpanChunk *c) {
+    if (lq->emptyCache == NULL) {
+        c->count = 0;
+        c->next = NULL;
+        lq->emptyCache = c;
+    } else {
+        HelixSpanQueue_RecycleChunk(lq->shared, c);
+    }
+}
+
+static inline void HelixLocalSpanQueue_Push(HelixLocalSpanQueue *lq,
+                                            uint32_t spanId) {
+    if (UNLIKELY(lq->pushChunk == NULL)) {
+        lq->pushChunk = HelixLocalSpanQueue_TakeEmpty(lq);
+    }
+    lq->pushChunk->spans[lq->pushChunk->count++] = spanId;
+    if (UNLIKELY(lq->pushChunk->count == HELIX_SPAN_CHUNK_SIZE)) {
+        HelixSpanQueue_PushChunk(lq->shared, lq->pushChunk);
+        lq->pushChunk = NULL;
+    }
+}
+
+// Publish buffered pushChunk early (e.g. when sibling workers are idle or
+// when finishing a root object) so multi-core workers scale immediately.
+static inline void HelixLocalSpanQueue_Publish(HelixLocalSpanQueue *lq) {
+    if (lq->pushChunk != NULL && lq->pushChunk->count > 0) {
+        HelixSpanQueue_PushChunk(lq->shared, lq->pushChunk);
+        lq->pushChunk = NULL;
+    }
+}
+
+static inline bool HelixLocalSpanQueue_Pop(HelixLocalSpanQueue *lq,
+                                           uint32_t *outSpanId) {
+    if (LIKELY(lq->popChunk != NULL && lq->popPos < lq->popChunk->count)) {
+        *outSpanId = lq->popChunk->spans[lq->popPos++];
+        return true;
+    }
+    if (lq->popChunk != NULL) {
+        HelixLocalSpanQueue_ReleaseEmpty(lq, lq->popChunk);
+        lq->popChunk = NULL;
+        lq->popPos = 0;
+    }
+    // Always prefer the oldest chunk from the shared FIFO queue first so local
+    // newly discovered spans have time to accumulate hits.
+    lq->popChunk = HelixSpanQueue_PopChunk(lq->shared);
+    if (lq->popChunk != NULL) {
+        lq->popPos = 1;
+        *outSpanId = lq->popChunk->spans[0];
+        return true;
+    }
+    // Shared FIFO is empty: promote our own buffered pushChunk to popChunk.
+    if (lq->pushChunk != NULL && lq->pushChunk->count > 0) {
+        lq->popChunk = lq->pushChunk;
+        lq->pushChunk = NULL;
+        lq->popPos = 1;
+        *outSpanId = lq->popChunk->spans[0];
+        return true;
+    }
+    return false;
+}
+
+static inline void HelixLocalSpanQueue_Flush(HelixLocalSpanQueue *lq) {
+    if (lq->popChunk != NULL) {
+        if (lq->popPos < lq->popChunk->count) {
+            size_t rem = lq->popChunk->count - lq->popPos;
+            memmove(lq->popChunk->spans, lq->popChunk->spans + lq->popPos,
+                    rem * sizeof(uint32_t));
+            lq->popChunk->count = rem;
+            HelixSpanQueue_PushChunk(lq->shared, lq->popChunk);
+        } else {
+            HelixSpanQueue_RecycleChunk(lq->shared, lq->popChunk);
+        }
+        lq->popChunk = NULL;
+        lq->popPos = 0;
+    }
+    if (lq->pushChunk != NULL) {
+        if (lq->pushChunk->count > 0) {
+            HelixSpanQueue_PushChunk(lq->shared, lq->pushChunk);
+        } else {
+            HelixSpanQueue_RecycleChunk(lq->shared, lq->pushChunk);
+        }
+        lq->pushChunk = NULL;
+    }
+    if (lq->emptyCache != NULL) {
+        HelixSpanQueue_RecycleChunk(lq->shared, lq->emptyCache);
+        lq->emptyCache = NULL;
+    }
+}
+
 #endif // HELIX_WORK_QUEUE_H

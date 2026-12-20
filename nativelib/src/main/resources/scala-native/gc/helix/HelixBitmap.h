@@ -65,6 +65,22 @@ static inline bool HelixBitmap_SetAtomic(HelixBitmap *bm, size_t bit) {
     return (prev & mask) == 0;
 }
 
+// Seq-cst variant for Green Tea page-centric Old marking: pairs with
+// seq_cst loads/stores of spanQueueState to satisfy the Dekker lock-free
+// handoff without an explicit dmb fence on ARM64 producers (ldsetal + ldarb).
+static inline bool HelixBitmap_SetAtomicSeqCst(HelixBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63);
+    uint64_t cur =
+        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
+    if ((cur & mask) != 0) {
+        return false;
+    }
+    uint64_t prev = atomic_fetch_or_explicit(&bm->words[wordIdx], mask,
+                                             memory_order_seq_cst);
+    return (prev & mask) == 0;
+}
+
 // Fast lock-free publish for thread-exclusive 512B-aligned TLAB slices:
 // each 64-bit bitmap word covers 512B (64 x 8B granules), so no two mutators
 // share a word. No concurrent GC thread scans active mutator TLABs (all active

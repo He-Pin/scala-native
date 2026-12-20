@@ -91,6 +91,7 @@ typedef struct HelixHeap {
     uint32_t maxRegions;
     size_t granuleCount;
     size_t cardCount;
+    size_t spanCount;
 
     HelixRegion *regions;
     // Fast-path CSet byte table indexed by region ID (exported to LLVM LVB).
@@ -129,6 +130,13 @@ typedef struct HelixHeap {
     uint8_t *oldDeltaCards;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
+    // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte
+    // granule (1.56%), lazily mapped when Old GC runs. Paired with liveBitmap
+    // (seen) so workers compute 8 KiB span diffs via NEON/AVX2/SSE2.
+    HelixBitmap scannedBitmap;
+    // Per-8KiB-span queue state (0 = idle, 1 = queued/scanning; 0.012% of
+    // heap), lazily mapped when Old GC runs.
+    _Atomic(uint8_t) *spanQueueState;
     // Group-wise remembered sets: HELIX_MAX_GROUPS x (1 bit per 512B card =
     // 0.39%), lazily mapped per active group in Old GC Phase 3.
     HelixBitmap groupRSets[HELIX_MAX_GROUPS];
@@ -181,6 +189,7 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue youngWorkQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkQueue;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixSpanQueue oldSpanQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue satbQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue youngWeakRefQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldWeakRefQueue;
@@ -247,6 +256,9 @@ typedef struct HelixHeap {
     atomic_bool oldMarkPauseRequested;
     int oldMarkActiveWorkers;
     int oldMarkPausedWorkers;
+    // Active worker rendezvous counter for parallel Old/Full marking so
+    // sibling workers stay alive while initial root objects fan out spans.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int oldMarkWorkingWorkers;
 
     // Cache-line isolated parallel work cursor (contended across active
     // workers), plus dedicated Young card-scan cursor so Young GC can co-run
@@ -358,6 +370,16 @@ static inline size_t HelixHeap_CardIndex(const HelixHeap *heap,
     return (size_t)((addr - heap->heapBase) >> HELIX_CARD_SHIFT);
 }
 
+static inline uint32_t HelixHeap_SpanIndex(const HelixHeap *heap,
+                                           uintptr_t addr) {
+    return (uint32_t)((addr - heap->heapBase) >> HELIX_SPAN_SHIFT);
+}
+
+static inline uintptr_t HelixHeap_AddrForSpan(const HelixHeap *heap,
+                                              uint32_t spanIdx) {
+    return heap->heapBase + (((uintptr_t)spanIdx) << HELIX_SPAN_SHIFT);
+}
+
 static inline uintptr_t HelixHeap_AddrForGranule(const HelixHeap *heap,
                                                  size_t granule) {
     return heap->heapBase + (granule << HELIX_BITMAP_GRANULARITY_SHIFT);
@@ -395,6 +417,11 @@ static inline size_t HelixHeap_CommittedCards(const HelixHeap *heap) {
 static inline size_t HelixHeap_CommittedGranules(const HelixHeap *heap) {
     return ((size_t)HelixHeap_CommittedRegions(heap))
            << (heap->regionShift - HELIX_BITMAP_GRANULARITY_SHIFT);
+}
+
+static inline size_t HelixHeap_CommittedSpans(const HelixHeap *heap) {
+    return ((size_t)HelixHeap_CommittedRegions(heap))
+           << (heap->regionShift - HELIX_SPAN_SHIFT);
 }
 
 // Heap lifecycle & region management (implemented in HelixHeap.c).

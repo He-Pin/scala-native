@@ -174,6 +174,14 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         void *liveBmMem = mapMetadataOrExit(objBitmapBytes, "live bitmap");
         HelixBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
 
+        void *scannedBmMem =
+            mapMetadataOrExit(objBitmapBytes, "scanned bitmap");
+        HelixBitmap_Init(&heap->scannedBitmap, scannedBmMem,
+                         heap->granuleCount);
+
+        heap->spanQueueState = (_Atomic(uint8_t) *)mapMetadataOrExit(
+            heap->spanCount, "span queue state");
+
         heap->oldDeltaCards =
             (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
 
@@ -519,6 +527,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_OLD_MARK:
     case HELIX_TASK_FULL_MARK:
         if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
+            HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) == 0U &&
             HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
             return 1;
         return HELIX_MAX_GC_THREADS;
@@ -589,6 +598,10 @@ void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                uint32_t workUnits, bool useChasingThreads) {
     mutex_lock(&heap->taskDispatchLock);
     atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
+    if (task == HELIX_TASK_OLD_MARK || task == HELIX_TASK_FULL_MARK) {
+        atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                              memory_order_release);
+    }
     heap->taskLimit = workUnits;
     dispatchTaskLocked(heap, task, workUnits, useChasingThreads);
     mutex_unlock(&heap->taskDispatchLock);
@@ -690,12 +703,14 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     uint32_t initRegions = (uint32_t)(minHeapSize >> regionShift);
     size_t granuleCount = maxHeapSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
     size_t cardCount = maxHeapSize >> HELIX_CARD_SHIFT;
+    size_t spanCount = maxHeapSize >> HELIX_SPAN_SHIFT;
 
     heap->regionShift = regionShift;
     heap->regionSize = regionSize;
     heap->maxRegions = maxRegions;
     heap->granuleCount = granuleCount;
     heap->cardCount = cardCount;
+    heap->spanCount = spanCount;
     atomic_init(&heap->committedRegions, initRegions);
     heap->heapMaxBytes = maxHeapSize;
     atomic_init(&heap->heapCommittedBytes, minHeapSize);
@@ -819,6 +834,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     HelixWorkQueue_Init(&heap->youngWorkQueue);
     HelixWorkQueue_Init(&heap->oldMarkQueue);
+    HelixSpanQueue_Init(&heap->oldSpanQueue);
     HelixWorkQueue_Init(&heap->satbQueue);
     HelixWorkQueue_Init(&heap->youngWeakRefQueue);
     HelixWorkQueue_Init(&heap->oldWeakRefQueue);
@@ -860,6 +876,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldMarkPauseRequested, false);
     heap->oldMarkActiveWorkers = 0;
     heap->oldMarkPausedWorkers = 0;
+    atomic_init(&heap->oldMarkWorkingWorkers, 0);
     atomic_init(&heap->taskCursor, 0);
     atomic_init(&heap->youngCardCursor, 0);
     heap->youngCardLimit = 0;
@@ -929,9 +946,12 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
 
     mutex_init(&heap->youngWorkQueue.lock);
     mutex_init(&heap->oldMarkQueue.lock);
+    mutex_init(&heap->oldSpanQueue.lock);
     mutex_init(&heap->satbQueue.lock);
     mutex_init(&heap->youngWeakRefQueue.lock);
     mutex_init(&heap->oldWeakRefQueue.lock);
+    atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                          memory_order_relaxed);
 
     pthread_mutex_init(&heap->workerLock, NULL);
     pthread_cond_init(&heap->workerWakeCond, NULL);
@@ -1333,6 +1353,16 @@ void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId) {
             atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
         HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
                                       startGranule + granulesPerRegion);
+        if (heap->scannedBitmap.words != NULL) {
+            HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, startGranule,
+                                          startGranule + granulesPerRegion);
+        }
+        if (heap->spanQueueState != NULL) {
+            size_t startSpan = HelixHeap_SpanIndex(heap, base);
+            size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
+            memset((void *)(heap->spanQueueState + startSpan), 0,
+                   spansPerRegion);
+        }
         memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
         HelixCRDT_ClearCardRange(&heap->crdt, startCard,
                                  startCard + cardsPerRegion);

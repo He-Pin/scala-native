@@ -31,6 +31,7 @@
 #include "gc/helix/HelixHeap.h"
 #include "gc/helix/HelixBarrier.h"
 #include "gc/helix/HelixMutator.h"
+#include "gc/helix/HelixSimd.h"
 #include "gc/helix/HelixSynchronizer.h"
 #include "gc/helix/HelixCollector.h"
 
@@ -3271,6 +3272,298 @@ static void test_double_card_table_swap_and_pinned_young_single_pass(void) {
            "keepCardDirty & tenured-Old materialization verified)\n");
 }
 
+// =============================================================================
+// Test 24: Green Tea 8 KiB Page-Centric Old Marking & Cross-Platform SIMD
+// =============================================================================
+static NOINLINE void
+buildRandomizedOldGraphForTest24(_Atomic(uintptr_t) *entryRootSlot,
+                                 size_t nNodes) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, nNodes, sizeof(uintptr_t));
+    scalanative_GC_helix_pin(arr);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
+    for (size_t i = 0; i < nNodes; i++) {
+        TestNode *n = allocNode(240000ULL + (uint64_t)i);
+        helixStoreRef(&slots[i], n);
+    }
+    // Promote all nodes into HELIX_REGION_OLD.
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    // Wire a deterministic pseudo-random permutation Hamiltonian cycle + sparse
+    // ObjectArray buckets so Old Mark traverses randomized cross-region edges
+    // starting from a single root object.
+    uint64_t rng = 0x24242424cafe1234ULL;
+    size_t *perm = (size_t *)malloc(nNodes * sizeof(size_t));
+    assert(perm != NULL);
+    for (size_t i = 0; i < nNodes; i++)
+        perm[i] = i;
+    for (size_t i = nNodes - 1; i > 0; i--) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        size_t j = (size_t)(rng % (i + 1));
+        size_t t = perm[i];
+        perm[i] = perm[j];
+        perm[j] = t;
+    }
+    ArrayHeader *sparseArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 64, sizeof(uintptr_t));
+    _Atomic(uintptr_t) *spSlots = (_Atomic(uintptr_t) *)(sparseArr + 1);
+    for (size_t i = 0; i < nNodes; i++) {
+        TestNode *u = (TestNode *)helixLoadRef(&slots[perm[i]]);
+        TestNode *v = (TestNode *)helixLoadRef(&slots[perm[(i + 1) % nNodes]]);
+        helixStoreRef((_Atomic(uintptr_t) *)&u->next, v);
+        if (i < 16) {
+            helixStoreRef(&spSlots[i * 4 + (i & 3)], u);
+        }
+    }
+    // Attach sparseArr to head->aux so sparse ObjectArray SIMD path is tested.
+    TestNode *head = (TestNode *)helixLoadRef(&slots[perm[0]]);
+    helixStoreRef((_Atomic(uintptr_t) *)&head->aux, sparseArr);
+    helixStoreRef(entryRootSlot, head);
+    free(perm);
+}
+
+static void test_green_tea_span_marking_and_simd(void) {
+    printf(
+        "[Test 24] Green Tea 8 KiB Page-Centric Old Mark & SIMD Helpers...\n");
+
+    // 1. Unit test HelixSimd_SpanDiffAndMark & HelixSimd_SpanHasPending.
+    _Atomic(uint64_t) seen[HELIX_SPAN_WORDS];
+    uint64_t scanned[HELIX_SPAN_WORDS];
+    uint64_t diff[HELIX_SPAN_WORDS];
+    uint64_t localScanned[HELIX_SPAN_WORDS];
+    for (size_t i = 0; i < HELIX_SPAN_WORDS; i++) {
+        atomic_init(&seen[i], 0ULL);
+        scanned[i] = 0ULL;
+    }
+    assert(!HelixSimd_SpanDiffAndMark(seen, scanned, diff, localScanned));
+    assert(!HelixSimd_SpanHasPending(seen, localScanned));
+
+    for (size_t i = 0; i < HELIX_SPAN_WORDS; i++) {
+        uint64_t pattern = (1ULL << (i * 3)) | (1ULL << 63);
+        atomic_store_explicit(&seen[i], pattern, memory_order_relaxed);
+    }
+    assert(HelixSimd_SpanDiffAndMark(seen, scanned, diff, localScanned));
+    for (size_t i = 0; i < HELIX_SPAN_WORDS; i++) {
+        uint64_t pattern = (1ULL << (i * 3)) | (1ULL << 63);
+        assert(diff[i] == pattern);
+        assert(scanned[i] == pattern);
+        assert(localScanned[i] == pattern);
+    }
+    assert(!HelixSimd_SpanDiffAndMark(seen, scanned, diff, localScanned));
+    assert(!HelixSimd_SpanHasPending(seen, localScanned));
+
+    // Simulate concurrent producer setting a new bit after span release.
+    atomic_fetch_or_explicit(&seen[11], 1ULL << 7, memory_order_seq_cst);
+    assert(HelixSimd_SpanHasPending(seen, localScanned));
+    assert(HelixSimd_SpanDiffAndMark(seen, scanned, diff, localScanned));
+    assert(diff[11] == (1ULL << 7));
+    for (size_t i = 0; i < HELIX_SPAN_WORDS; i++) {
+        if (i != 11)
+            assert(diff[i] == 0ULL);
+    }
+
+    // 2. Unit test HelixSimd_InHeapMask4 across all 4 lanes.
+    uintptr_t fakeBase = (uintptr_t)0x10000000ULL;
+    size_t fakeSize = (size_t)0x04000000ULL;
+    uintptr_t allZero[4] = {0, 0, 0, 0};
+    assert(HelixSimd_InHeapMask4(allZero, fakeBase, fakeSize) == 0U);
+    uintptr_t mixed1[4] = {0, fakeBase + 64, fakeBase - 8,
+                           fakeBase + fakeSize - 8};
+    assert(HelixSimd_InHeapMask4(mixed1, fakeBase, fakeSize) ==
+           ((1U << 1) | (1U << 3)));
+    uintptr_t mixed2[4] = {fakeBase, fakeBase + fakeSize, fakeBase + 4096, 0};
+    assert(HelixSimd_InHeapMask4(mixed2, fakeBase, fakeSize) ==
+           ((1U << 0) | (1U << 2)));
+
+    // 3. Unit test HelixSpanQueue FIFO ordering across multiple chunks.
+    HelixSpanQueue testQ;
+    HelixSpanQueue_Init(&testQ);
+    HelixLocalSpanQueue lq;
+    HelixLocalSpanQueue_Init(&lq, &testQ);
+    for (uint32_t s = 0; s < 150; s++) {
+        HelixLocalSpanQueue_Push(&lq, s);
+    }
+    HelixLocalSpanQueue_Flush(&lq);
+    assert(HelixSpanQueue_ChunkCount(&testQ) == 3U); // 64 + 64 + 22
+    for (uint32_t expected = 0; expected < 150; expected++) {
+        uint32_t got = UINT32_MAX;
+        assert(HelixLocalSpanQueue_Pop(&lq, &got));
+        assert(got == expected);
+    }
+    uint32_t extra = 0;
+    assert(!HelixLocalSpanQueue_Pop(&lq, &extra));
+    HelixLocalSpanQueue_Flush(&lq);
+    HelixSpanQueue_Clear(&testQ);
+
+    // 4. End-to-end multi-threaded Green Tea Old Mark + Full STW Mark on a
+    // randomized 4,000-node cross-region Old graph + sparse ObjectArray.
+    static _Atomic(uintptr_t) gtRoot = 0;
+    scalanative_GC_add_roots(&gtRoot, &gtRoot + 1);
+    const size_t nNodes = 4000;
+    buildRandomizedOldGraphForTest24(&gtRoot, nNodes);
+    scrubStackFrame();
+
+    // Promote sparseArr to Old as well, then run Old GC + Full STW GC.
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+    size_t committedSpans = HelixHeap_CommittedSpans(&helixHeap);
+    for (size_t s = 0; s < committedSpans; s++) {
+        assert(atomic_load_explicit(&helixHeap.spanQueueState[s],
+                                    memory_order_acquire) == 0U);
+    }
+
+    // Walk all 4,000 nodes in the cycle and verify 0 lost marks / 0 corruption.
+    TestNode *head = (TestNode *)helixLoadRef(&gtRoot);
+    assert(head != NULL);
+    TestNode *cur = head;
+    size_t visited = 0;
+    do {
+        assert(cur != NULL);
+        assert(cur->id >= 240000ULL && cur->id < 240000ULL + nNodes);
+        verifyNode(cur, cur->id);
+        cur = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&cur->next);
+        visited++;
+    } while (cur != head && visited <= nNodes + 1);
+    assert(visited == nNodes);
+
+    // Verify sparseArr attached to head->aux survived intact as well.
+    ArrayHeader *sp =
+        (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)&head->aux);
+    assert(sp != NULL && sp->length == 64);
+
+    // Also exercise Full STW Mark with Green Tea span marking.
+    scrubStackFrame();
+    assert(HelixCollector_CollectFullSTW(&helixHeap, true, false));
+    assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+    head = (TestNode *)helixLoadRef(&gtRoot);
+    cur = head;
+    visited = 0;
+    do {
+        assert(cur != NULL);
+        assert(cur->id >= 240000ULL && cur->id < 240000ULL + nNodes);
+        verifyNode(cur, cur->id);
+        cur = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&cur->next);
+        visited++;
+    } while (cur != head && visited <= nNodes + 1);
+    assert(visited == nNodes);
+
+    atomic_store(&gtRoot, 0);
+    printf("  PASS (SIMD span diff & 4-wide slot filter verified, FIFO span "
+           "queue verified, %zu-node randomized Old graph survived Old+Full "
+           "GC)\n",
+           nNodes);
+}
+
+// =============================================================================
+// Test 25: Directional regression test for in-place tenured Young regions
+// (HELIX_BM_ANCHORS_ONLY -> HELIX_REGION_OLD via pinned CollectYoung, including
+// csetCount == 0 early return). Verifies Green Tea Old Mark never drops a
+// non-anchor object inside an unmaterialized tenured region.
+// =============================================================================
+static _Atomic(uintptr_t) tenuredAnchorsRoot = 0;
+
+static NOINLINE uint32_t setupInPlaceTenuredAnchorsOnlyRegion(void) {
+    // Allocate 6 objects sequentially in a fresh Young TLAB slice so objects
+    // 1..5 are NOT at the 512B slice anchor and have 0 bits in allocBitmap
+    // while bitmapState == HELIX_BM_ANCHORS_ONLY.
+    TestNode *anchor = allocNode(99000);
+    TestNode *nonAnchor = allocNode(99001);
+    TestNode *child = allocNode(99002);
+    for (int i = 0; i < 4; i++) {
+        (void)allocNode(99100 + i);
+    }
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)nonAnchor);
+    assert(rIdx == HelixHeap_RegionIndex(&helixHeap, (uintptr_t)anchor));
+    assert(rIdx == HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child));
+    HelixRegion *r = &helixHeap.regions[rIdx];
+    assert(atomic_load(&r->state) == HELIX_REGION_YOUNG);
+    assert(atomic_load(&r->bitmapState) == HELIX_BM_ANCHORS_ONLY);
+    assert(!HelixBitmap_Test(
+        &helixHeap.allocBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)nonAnchor)));
+
+    helixStoreRef((_Atomic(uintptr_t) *)&nonAnchor->next, (void *)child);
+
+    // Permanently pin `r` and run CollectYoung: because this is the only Young
+    // region, csetCount==0 tenures `r` in-place to HELIX_REGION_OLD WITHOUT
+    // running workerYoungEvac, leaving bitmapState == HELIX_BM_ANCHORS_ONLY.
+    HelixRegion_AddPermanentPin(r);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load(&r->state) == HELIX_REGION_OLD);
+
+    // Clear permanentPinCount so Old GC WILL reclaim `r` if it fails to mark
+    // nonAnchor live!
+    atomic_store(&r->permanentPinCount, 0);
+
+    // Store nonAnchor in a static root object-array slot (which goes through
+    // oldMarkProcessRef during Old Mark, exactly like ClassValue.table[idx]!).
+    ArrayHeader *holder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 8, sizeof(void *));
+    _Atomic(uintptr_t) *hElems = (_Atomic(uintptr_t) *)(holder + 1);
+    helixStoreRef(&hElems[3], (void *)nonAnchor);
+    atomic_store(&tenuredAnchorsRoot, (uintptr_t)holder);
+    return rIdx;
+}
+
+static NOINLINE void scrubTest25Stack(void) {
+    volatile uintptr_t pad[64];
+    for (size_t i = 0; i < 64; i++) {
+        pad[i] = 0;
+    }
+}
+
+static void test_inplace_tenured_young_anchors_only_old_mark(void) {
+    printf("[Test 25] In-Place Tenured Young (ANCHORS_ONLY) Old Mark...\n");
+    static bool rootRegistered = false;
+    if (!rootRegistered) {
+        scalanative_GC_add_roots((void *)&tenuredAnchorsRoot,
+                                 (void *)(&tenuredAnchorsRoot + 1));
+        rootRegistered = true;
+    }
+
+    // Start from a clean Young state so the only Young region is our target
+    // region (guaranteeing csetCount == 0 when permanently pinned).
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    uint32_t rIdx = setupInPlaceTenuredAnchorsOnlyRegion();
+    (void)rIdx;
+    scrubTest25Stack();
+
+    // Run Old GC: must materialize r's allocBitmap and mark BOTH nonAnchor and
+    // child live, keeping them intact even if r is evacuated or retained!
+    HelixCollector_CollectOld(&helixHeap, true);
+
+    // Overwrite any prematurely freed regions with fresh allocations so a
+    // use-after-free in a freed region is caught immediately!
+    for (int i = 0; i < 6000; i++) {
+        (void)allocNode(88000 + i);
+    }
+
+    ArrayHeader *hAfter = (ArrayHeader *)helixLoadRef(&tenuredAnchorsRoot);
+    assert(hAfter != NULL);
+    _Atomic(uintptr_t) *hElemsAfter = (_Atomic(uintptr_t) *)(hAfter + 1);
+    TestNode *naAfter = (TestNode *)helixLoadRef(&hElemsAfter[3]);
+    assert(naAfter != NULL);
+    uint32_t naRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)naAfter);
+    assert(atomic_load(&helixHeap.regions[naRegion].state) !=
+           HELIX_REGION_FREE);
+    verifyNode(naAfter, 99001);
+    TestNode *chAfter =
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&naAfter->next);
+    assert(chAfter != NULL);
+    verifyNode(chAfter, 99002);
+
+    atomic_store(&tenuredAnchorsRoot, 0);
+    printf("  PASS (non-anchor object + child in in-place tenured Young region "
+           "survived Old GC intact)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -3317,6 +3610,8 @@ int main(void) {
     test_adaptive_young_pacing_and_lvb_mid_path();
     test_v6_fast_alloc_layout_and_exact_metrics();
     test_double_card_table_swap_and_pinned_young_single_pass();
+    test_green_tea_span_marking_and_simd();
+    test_inplace_tenured_young_anchors_only_old_mark();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     test_corunning_young_during_old_phase1_mark();
 #else

@@ -92,6 +92,13 @@
 #define HELIX_BITMAP_GRANULARITY_SHIFT 3
 #define HELIX_BITMAP_GRANULARITY ((size_t)1 << HELIX_BITMAP_GRANULARITY_SHIFT)
 
+// Page-centric Old marking span geometry: 8 KiB spans (1024 granules = 16
+// uint64_t bitmap words = 128 bytes = 1 Apple Silicon / 2 x86 cache lines).
+#define HELIX_SPAN_SHIFT 13U
+#define HELIX_SPAN_SIZE ((size_t)1 << HELIX_SPAN_SHIFT)
+#define HELIX_SPAN_GRANULES (HELIX_SPAN_SIZE >> HELIX_BITMAP_GRANULARITY_SHIFT)
+#define HELIX_SPAN_WORDS (HELIX_SPAN_GRANULES >> 6)
+
 // Group-wise reclamation parameters (Paper Section 3.2 & 3.3).
 #define HELIX_MAX_GROUPS 16
 #define HELIX_DEFAULT_LIVE_THRESHOLD 0.85
