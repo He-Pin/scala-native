@@ -91,17 +91,48 @@ private[scalanative] object LLVM {
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
   ): Future[Path] = Future {
-    val inpath = srcPath.abs
-    val outpath = objPath.abs
-    val isCpp = inpath.endsWith(cppExt)
-    val isIR = isLlvmIR(inpath)
+    val helixStatepointEnabled =
+      config.gc == GC.helix &&
+        sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true"))
     val workDir = config.workDir
+    val rawInpath = srcPath.abs
+    val outpath = objPath.abs
+    val isCpp = rawInpath.endsWith(cppExt)
+    val isIR = isLlvmIR(rawInpath)
+    val inpath =
+      if (isIR && helixStatepointEnabled) {
+        val clangDir = config.clang.getParent
+        val optBin = Seq(
+          Option(clangDir).map(_.resolve("opt")).filter(_.toFile.canExecute),
+          Option(clangDir).map(_.resolve("opt-16")).filter(_.toFile.canExecute),
+          Some(Paths.get("/usr/bin/opt-16")).filter(_.toFile.canExecute)
+        ).flatten.headOption.getOrElse(
+          throw new BuildException(
+            "GC_HELIX_STATEPOINT=1 requires LLVM opt (e.g. opt-16) alongside clang"
+          )
+        )
+        val rewritten = Paths.get(rawInpath + ".rs4gc.bc")
+        val cmd = Seq(
+          optBin.toString,
+          "-passes=rewrite-statepoints-for-gc",
+          rawInpath,
+          "-o",
+          rewritten.toString
+        )
+        val rc = Process(cmd, workDir.toFile).!
+        if (rc != 0)
+          throw new BuildException(
+            s"Failed to run rewrite-statepoints-for-gc (exit $rc) on $rawInpath"
+          )
+        rewritten.toString
+      } else rawInpath
     val keepsFramePointers = config.keepsFramePointers
 
     val compiler = if (isCpp) config.clangPP.abs else config.clang.abs
     val langOptions = {
       if (isIR) Nil
       else if (isCpp) cppOptions(analysis)
+      else if (helixStatepointEnabled) cOptions :+ "-DSCALANATIVE_HELIX_STATEPOINT"
       else cOptions
     }
     val platformFlags = {
