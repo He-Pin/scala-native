@@ -67,6 +67,15 @@ static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
                                             memory_order_acquire))
             return;
     }
+    // SATB liveBitmap short-circuit (same strategy as G1/Shenandoah):
+    // liveBitmap is strictly monotonic 0 -> 1 while markingActive == 1, and
+    // markObjectLive sets the bit before pushing to the mark stack/span queue.
+    // All mark stacks drain before Final-Mark clears markingActive.
+    if (heap->liveBitmap.words != NULL) {
+        size_t canonGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)ref);
+        if (HelixBitmap_TestRelaxed(&heap->liveBitmap, canonGranule))
+            return;
+    }
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->satb.items[self->satb.count++] = ref;
@@ -171,6 +180,13 @@ scalanative_GC_helix_satb_barrier(void *slot) {
         if (rIdx >= HelixHeap_CommittedRegions(heap) ||
             addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
                                          memory_order_acquire)) {
+            return;
+        }
+        if (heap->liveBitmap.words != NULL &&
+            atomic_load_explicit(&heap->regions[rIdx].state,
+                                 memory_order_relaxed) == HELIX_REGION_OLD &&
+            HelixBitmap_TestRelaxed(&heap->liveBitmap,
+                                    HelixHeap_GranuleIndex(heap, addr))) {
             return;
         }
         if (HelixHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
