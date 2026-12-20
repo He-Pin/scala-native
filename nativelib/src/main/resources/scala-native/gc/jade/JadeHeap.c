@@ -2144,12 +2144,12 @@ bool JadeHeap_VerifyObjectStartInSlice(JadeHeap *heap, uint32_t regionId,
     return false;
 }
 
-void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap,
-                                             uint32_t regionId) {
+bool JadeHeap_TryEnsureRegionBitmapMaterialized(JadeHeap *heap,
+                                                uint32_t regionId) {
     JadeRegion *r = &heap->regions[regionId];
     if (LIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
                JADE_BM_FULL)) {
-        return;
+        return true;
     }
     uint8_t expected = JADE_BM_ANCHORS_ONLY;
     if (atomic_compare_exchange_strong_explicit(
@@ -2158,8 +2158,18 @@ void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap,
         materializeYoungRegionBitmapLocked(heap, regionId);
         atomic_store_explicit(&r->bitmapState, JADE_BM_FULL,
                               memory_order_release);
+        return true;
+    }
+    return atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
+           JADE_BM_FULL;
+}
+
+void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap,
+                                             uint32_t regionId) {
+    if (LIKELY(JadeHeap_TryEnsureRegionBitmapMaterialized(heap, regionId))) {
         return;
     }
+    JadeRegion *r = &heap->regions[regionId];
     while (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
            JADE_BM_FULL) {
         jadeCpuPause();

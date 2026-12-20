@@ -1226,6 +1226,11 @@ static INLINE void youngVisitSlot(JadeHeap *heap, _Atomic(uintptr_t) *slot,
     }
 }
 
+typedef struct JadeDeferredCardRange {
+    uint32_t start;
+    uint32_t end;
+} JadeDeferredCardRange;
+
 static void workerYoungEvac(JadeHeap *heap) {
     resetWorkerPlabs(heap);
     bool oldMarking =
@@ -1241,9 +1246,20 @@ static void workerYoungEvac(JadeHeap *heap) {
     JadeAllocBuffer *youngPlab = &workerYoungPlab;
     JadeAllocBuffer *oldPlab = &workerOldPlab;
 
+    JadeDeferredCardRange deferredStack[64];
+    JadeDeferredCardRange *deferred = deferredStack;
+    size_t deferredCount = 0;
+    size_t deferredCap = 64;
+
     // Step 1: Parallel scan of Old-to-Young dirty cards from cardSnapshot
     // using dedicated youngCardCursor and 64-bit word-wide clean-card skipping.
+    // When another worker is concurrently materializing an unmaterialized
+    // region's allocBitmap, defer that sub-range locally so this worker
+    // immediately proceeds to other regions / youngWorkQueue instead of
+    // spinning on JADE_BM_MATERIALIZING.
     const uint32_t cardBatch = 64;
+    const uint32_t cardsPerRegion =
+        (uint32_t)(heap->regionSize >> JADE_CARD_SHIFT);
     uint32_t totalCards = heap->youngCardLimit;
     uint32_t committed = JadeHeap_CommittedRegions(heap);
     bool includeSoftCards =
@@ -1269,11 +1285,11 @@ static void workerYoungEvac(JadeHeap *heap) {
                 c++;
                 continue;
             }
-            heap->cardSnapshot[c] = 0;
 
             uintptr_t cardStart = JadeHeap_AddrForCard(heap, c);
             uint32_t rIdx = JadeHeap_RegionIndex(heap, cardStart);
             if (rIdx >= committed) {
+                heap->cardSnapshot[c] = 0;
                 c++;
                 continue;
             }
@@ -1281,20 +1297,53 @@ static void workerYoungEvac(JadeHeap *heap) {
                 &heap->regions[rIdx].state, memory_order_acquire);
             if (st == JADE_REGION_FREE || st == JADE_REGION_RESERVED ||
                 heap->csetTable[rIdx] == JADE_CSET_YOUNG) {
+                heap->cardSnapshot[c] = 0;
                 c++;
                 continue;
             }
             if (UNLIKELY(atomic_load_explicit(&heap->regions[rIdx].bitmapState,
                                               memory_order_acquire) !=
                          JADE_BM_FULL)) {
-                // cardSnapshot was captured at Init-Young STW after retiring
-                // all mutator TLABs, so this non-CSet region (skipped Young or
-                // pinned-and-aged Young) is retired and immutable. Materialize
-                // its per-object allocBitmap once concurrently across GC
-                // workers instead of synchronously inside Init-Young STW.
-                JadeHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+                if (!JadeHeap_TryEnsureRegionBitmapMaterialized(heap, rIdx)) {
+                    uint32_t regionEndCard = (rIdx + 1U) * cardsPerRegion;
+                    uint32_t skipEnd =
+                        regionEndCard < end ? regionEndCard : end;
+                    if (deferredCount > 0 &&
+                        deferred[deferredCount - 1].end == c) {
+                        deferred[deferredCount - 1].end = skipEnd;
+                    } else {
+                        if (deferredCount == deferredCap) {
+                            size_t newCap = deferredCap * 2;
+                            JadeDeferredCardRange *grown =
+                                (JadeDeferredCardRange *)malloc(
+                                    newCap * sizeof(JadeDeferredCardRange));
+                            if (grown != NULL) {
+                                memcpy(grown, deferred,
+                                       deferredCount *
+                                           sizeof(JadeDeferredCardRange));
+                                if (deferred != deferredStack) {
+                                    free(deferred);
+                                }
+                                deferred = grown;
+                                deferredCap = newCap;
+                            } else {
+                                // OOM fallback: wait synchronously and scan now
+                                JadeHeap_EnsureRegionBitmapMaterialized(heap,
+                                                                        rIdx);
+                                goto scan_card_now;
+                            }
+                        }
+                        deferred[deferredCount].start = c;
+                        deferred[deferredCount].end = skipEnd;
+                        deferredCount++;
+                    }
+                    c = skipEnd;
+                    continue;
+                }
             }
 
+        scan_card_now:
+            heap->cardSnapshot[c] = 0;
             YoungSlotCtx sctx = {false,     oldMarking,
                                  &local,    &youngWeakStack,
                                  &stats,    oldMarking ? &coOldStack : NULL,
@@ -1310,6 +1359,8 @@ static void workerYoungEvac(JadeHeap *heap) {
     }
 
     // Step 2: Parallel drain of single-phase mark-and-copy work queue.
+    // Running before deferred card ranges overlaps root evacuation with any
+    // in-flight region bitmap materialization on another worker.
     Object *obj;
     while ((obj = (Object *)JadeLocalStack_Pop(&local)) != NULL) {
         obj = JadeObject_ResolveForwarded(obj);
@@ -1324,6 +1375,64 @@ static void workerYoungEvac(JadeHeap *heap) {
         visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
                                      JADE_VISIT_YOUNG_CARD, youngVisitSlot,
                                      &sctx);
+    }
+
+    // Step 2b: Process any locally deferred card ranges (regions should now
+    // be materialized) and drain newly discovered evacuees.
+    if (UNLIKELY(deferredCount > 0)) {
+        for (size_t di = 0; di < deferredCount; di++) {
+            uint32_t dStart = deferred[di].start;
+            uint32_t dEnd = deferred[di].end;
+            for (uint32_t c = dStart; c < dEnd; c++) {
+                if (heap->cardSnapshot[c] == 0)
+                    continue;
+                heap->cardSnapshot[c] = 0;
+                uintptr_t cardStart = JadeHeap_AddrForCard(heap, c);
+                uint32_t rIdx = JadeHeap_RegionIndex(heap, cardStart);
+                if (rIdx >= committed)
+                    continue;
+                JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+                    &heap->regions[rIdx].state, memory_order_acquire);
+                if (st == JADE_REGION_FREE || st == JADE_REGION_RESERVED ||
+                    heap->csetTable[rIdx] == JADE_CSET_YOUNG) {
+                    continue;
+                }
+                if (UNLIKELY(atomic_load_explicit(
+                                 &heap->regions[rIdx].bitmapState,
+                                 memory_order_acquire) != JADE_BM_FULL)) {
+                    JadeHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+                }
+                YoungSlotCtx sctx = {false,     oldMarking,
+                                     &local,    &youngWeakStack,
+                                     &stats,    oldMarking ? &coOldStack : NULL,
+                                     youngPlab, oldPlab};
+                scanCardPreciseSlots(heap, c, 0, includeSoftCards,
+                                     JADE_VISIT_YOUNG_CARD, youngVisitSlot,
+                                     &sctx);
+                if (sctx.keepCardDirty) {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->cardTable[c], 1,
+                        memory_order_release);
+                }
+            }
+        }
+        while ((obj = (Object *)JadeLocalStack_Pop(&local)) != NULL) {
+            obj = JadeObject_ResolveForwarded(obj);
+            if (!JadeHeap_ContainsPtr(heap, obj))
+                continue;
+            YoungSlotCtx sctx = {false,     oldMarking,
+                                 &local,    &youngWeakStack,
+                                 &stats,    oldMarking ? &coOldStack : NULL,
+                                 youngPlab, oldPlab};
+            bool includeSoft = !shouldDeferReferenceKind(
+                heap, JadeObject_SafeReferenceKind(obj));
+            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
+                                         JADE_VISIT_YOUNG_CARD, youngVisitSlot,
+                                         &sctx);
+        }
+        if (deferred != deferredStack) {
+            free(deferred);
+        }
     }
 
     JadeLocalStack_Flush(&local);
@@ -2258,8 +2367,6 @@ static void updateAllDirtyCardsForOldGroupSTW(JadeHeap *heap) {
             continue;
         }
         JadeRegion *r = &heap->regions[rIdx];
-        JadeRegionState st = (JadeRegionState)atomic_load_explicit(
-            &r->state, memory_order_relaxed);
         if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
             JADE_BM_FULL) {
             size_t regionEndCard = ((size_t)rIdx + 1U) * cardsPerRegion;

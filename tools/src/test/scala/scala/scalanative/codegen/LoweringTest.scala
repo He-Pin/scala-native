@@ -520,6 +520,10 @@ class LoweringTest extends CodeGenSpec {
         """|final class Box(var value: AnyRef)
            |class BaseHolder(var value: AnyRef)
            |object ModuleHolder extends BaseHolder(null)
+           |sealed trait OffHeapTag
+           |case object TagA extends OffHeapTag
+           |case object TagB extends OffHeapTag
+           |final class TagHolder(var tag: OffHeapTag)
            |final class Pair(val first: AnyRef, val second: AnyRef)
            |object Main {
            |  @noinline def sideEffect(): Unit = ()
@@ -536,6 +540,19 @@ class LoweringTest extends CodeGenSpec {
            |    a(1) = v
            |    a
            |  }
+           |  @noinline def allocFreshDynArray(n: Int, v: AnyRef): Array[AnyRef] = {
+           |    val a = new Array[AnyRef](n)
+           |    a(0) = v
+           |    a
+           |  }
+           |  @noinline def isBoxEmpty(b: Box): Boolean =
+           |    b.value == null
+           |  @noinline def readOffHeapTag(h: TagHolder): OffHeapTag =
+           |    h.tag
+           |  @noinline def writeOffHeapTag(h: TagHolder, t: OffHeapTag): Unit =
+           |    h.tag = t
+           |  @noinline def writeOffHeapTagToAnyRef(b: Box, t: OffHeapTag): Unit =
+           |    b.value = t
            |  @noinline def copyRefs(src: Array[AnyRef], dst: Array[AnyRef]): Unit =
            |    System.arraycopy(src, 0, dst, 0, src.length)
            |  @noinline def swap(b: Box, next: AnyRef): AnyRef = {
@@ -568,11 +585,16 @@ class LoweringTest extends CodeGenSpec {
            |    val b = allocFresh("a")
            |    val bb = allocFreshBranch(args.length > 0, "x", "y")
            |    val a1 = allocFreshArray(b)
+           |    val aDyn = allocFreshDynArray(args.length + 1, b)
            |    val a2 = new Array[AnyRef](2)
            |    copyRefs(a1, a2)
            |    val p = new Pair(b, bb)
+           |    val th = new TagHolder(if (args.isEmpty) TagA else TagB)
+           |    writeOffHeapTag(th, if (args.length > 1) TagA else TagB)
+           |    writeOffHeapTagToAnyRef(b, readOffHeapTag(th))
            |    setBaseHolder(ModuleHolder, b)
-           |    setArrayElem(a2, b)
+           |    setArrayElem(a2, aDyn(0))
+           |    println(isBoxEmpty(b))
            |    println(swap(b, "b"))
            |    println(readFinalTwice(p, a2))
            |    println(readTwoFinalsOneFlag(p))
@@ -678,6 +700,105 @@ class LoweringTest extends CodeGenSpec {
       assertFalse(
         "Jade GC must elide write barrier on freshly allocated small Arrayalloc",
         hasJadeCallIn(allocFreshArrInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      val allocFreshDynArrInsts = mainMethod(
+        defns,
+        "allocFreshDynArray",
+        Seq(nir.Type.Int, nir.Rt.Object, nir.Type.Array(nir.Rt.Object))
+      )
+      assertFalse(
+        "Jade GC must elide SATB on freshly allocated dynamic-length Arrayalloc",
+        hasJadeCallIn(allocFreshDynArrInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      assertEquals(
+        "Dynamic-length Arrayalloc (may be humongous) must still emit branchless card mark",
+        1,
+        countJadeStateFieldLoadsIn(allocFreshDynArrInsts, 8)
+      )
+      val isBoxEmptyInsts = mainMethod(
+        defns,
+        "isBoxEmpty",
+        Seq(nir.Type.Ref(nir.Global.Top("Box")), nir.Type.Bool)
+      )
+      assertFalse(
+        "Null-check-only reference load must elide LVB",
+        hasJadeCallIn(isBoxEmptyInsts, "scalanative_GC_jade_load_barrier")
+      )
+      assertEquals(
+        "Null-check-only reference load must not load evacActive",
+        0,
+        countJadeStateFieldLoadsIn(isBoxEmptyInsts, 0)
+      )
+      val readOffHeapTagInsts = mainMethod(
+        defns,
+        "readOffHeapTag",
+        Seq(
+          nir.Type.Ref(nir.Global.Top("TagHolder")),
+          nir.Type.Ref(nir.Global.Top("OffHeapTag"))
+        )
+      )
+      assertFalse(
+        "Closed-world off-heap-only sealed trait load must elide LVB",
+        hasJadeCallIn(readOffHeapTagInsts, "scalanative_GC_jade_load_barrier")
+      )
+      val writeOffHeapTagInsts = mainMethod(
+        defns,
+        "writeOffHeapTag",
+        Seq(
+          nir.Type.Ref(nir.Global.Top("TagHolder")),
+          nir.Type.Ref(nir.Global.Top("OffHeapTag")),
+          nir.Type.Unit
+        )
+      )
+      assertFalse(
+        "Closed-world off-heap-only field store must elide SATB",
+        hasJadeCallIn(writeOffHeapTagInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      assertEquals(
+        "Closed-world off-heap-only field store must elide card mark",
+        0,
+        countJadeStateFieldLoadsIn(writeOffHeapTagInsts, 8) +
+          countJadeStateFieldLoadsIn(writeOffHeapTagInsts, 7)
+      )
+      val writeOffHeapToAnyRefInsts = mainMethod(
+        defns,
+        "writeOffHeapTagToAnyRef",
+        Seq(
+          nir.Type.Ref(nir.Global.Top("Box")),
+          nir.Type.Ref(nir.Global.Top("OffHeapTag")),
+          nir.Type.Unit
+        )
+      )
+      assertTrue(
+        "Storing off-heap value into AnyRef slot must still emit SATB for old value",
+        hasJadeCallIn(
+          writeOffHeapToAnyRefInsts,
+          "scalanative_GC_jade_satb_barrier"
+        )
+      )
+      assertEquals(
+        "Storing closed-world off-heap value into AnyRef slot must elide card mark",
+        0,
+        countJadeStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 8) +
+          countJadeStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 7)
+      )
+      val moduleHolderLoadDefn = defns
+        .collectFirst {
+          case d: nir.Defn.Define
+              if d.name == nir.Global
+                .Top("ModuleHolder$")
+                .member(nir.Sig.Generated("load")) =>
+            d.insts
+        }
+        .getOrElse(sys.error("missing ModuleHolder$.load"))
+      assertFalse(
+        "Module$.load reading pinned static root slot must elide LVB",
+        hasJadeCallIn(moduleHolderLoadDefn, "scalanative_GC_jade_load_barrier")
+      )
+      assertEquals(
+        "Module$.load reading pinned static root slot must not load evacActive",
+        0,
+        countJadeStateFieldLoadsIn(moduleHolderLoadDefn, 0)
       )
       val swapInsts = mainMethod(
         defns,

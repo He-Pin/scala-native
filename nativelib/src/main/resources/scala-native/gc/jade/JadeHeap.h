@@ -420,6 +420,12 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab);
 // Exact object lookup via allocBitmap (supports interior pointers).
 Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr);
 void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap, uint32_t regionId);
+// Non-blocking variant for parallel GC workers: returns true if the region's
+// allocBitmap is now JADE_BM_FULL (either already full or materialized by this
+// thread), or false if another worker is currently materializing it so the
+// caller can defer this region's cards and do other work instead of spinning.
+bool JadeHeap_TryEnsureRegionBitmapMaterialized(JadeHeap *heap,
+                                                uint32_t regionId);
 bool JadeHeap_VerifyObjectStartInSlice(JadeHeap *heap, uint32_t regionId,
                                        const Object *obj);
 void JadeHeap_RegisterSpecialObject(JadeHeap *heap, Object *obj);

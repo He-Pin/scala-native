@@ -497,29 +497,9 @@ JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj) {
 // =============================================================================
 // Barrier-aware Reference Array Copy & Object Clone
 // =============================================================================
-NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
-                                                 size_t count) {
-    if (count == 0 || dst == src)
-        return;
-    JadeHeap *heap = &jadeHeap;
-    const JadeBarrierState *st = &scalanative_GC_jade_state;
-    // evacActive & markingActive are armed strictly inside STW before safepoint
-    // release, so relaxed loads avoid per-call ARM64 ldaprb barriers.
-    bool evacActive = atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
-                                           memory_order_relaxed) != 0;
-    bool marking = atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
-                                        memory_order_relaxed) != 0;
-
-    // Fast path: when neither evacuation nor SATB marking is active, no
-    // safepoint can occur inside this C helper, so use bulk SIMD memmove +
-    // card range marking instead of per-element barrier calls.
-    if (LIKELY(!evacActive && !marking)) {
-        memmove(dst, src, count * sizeof(uintptr_t));
-        JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst,
-                                   count * sizeof(uintptr_t));
-        return;
-    }
-
+static NOINLINE void jadeArraycopyRefsSlow(JadeHeap *heap, void *dst, void *src,
+                                           size_t count, bool evacActive,
+                                           bool marking) {
     _Atomic(uintptr_t) *dstSlots = (_Atomic(uintptr_t) *)dst;
     _Atomic(uintptr_t) *srcSlots = (_Atomic(uintptr_t) *)src;
 
@@ -556,6 +536,45 @@ NOINLINE void scalanative_GC_jade_arraycopy_refs(void *dst, void *src,
     }
 
     JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, count * sizeof(uintptr_t));
+}
+
+void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
+    if (count == 0 || dst == src)
+        return;
+    JadeHeap *heap = &jadeHeap;
+    const JadeBarrierState *st = &scalanative_GC_jade_state;
+    // evacActive & markingActive are armed strictly inside STW before safepoint
+    // release, so relaxed loads avoid per-call ARM64 ldaprb barriers.
+    bool evacActive = atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
+                                           memory_order_relaxed) != 0;
+    bool marking = atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
+                                        memory_order_relaxed) != 0;
+
+    // Fast path: when neither evacuation nor SATB marking is active, no
+    // safepoint can occur inside this C helper; copy small arrays inline to
+    // avoid PLT memmove overhead and use SIMD memmove for larger copies.
+    if (LIKELY(!evacActive && !marking)) {
+        if (LIKELY(count <= 8)) {
+            uintptr_t *d = (uintptr_t *)dst;
+            const uintptr_t *s = (const uintptr_t *)src;
+            if (d < s || d >= s + count) {
+                for (size_t i = 0; i < count; i++) {
+                    d[i] = s[i];
+                }
+            } else {
+                for (size_t i = count; i > 0; i--) {
+                    d[i - 1] = s[i - 1];
+                }
+            }
+        } else {
+            memmove(dst, src, count * sizeof(uintptr_t));
+        }
+        JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst,
+                                   count * sizeof(uintptr_t));
+        return;
+    }
+
+    jadeArraycopyRefsSlow(heap, dst, src, count, evacActive, marking);
 }
 
 NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
