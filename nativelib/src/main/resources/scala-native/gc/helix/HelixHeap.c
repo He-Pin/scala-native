@@ -1559,15 +1559,15 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
                           HELIX_CSET_NONE, memory_order_release);
 
-    uint32_t expectedOld = regionId;
+    uint_fast32_t expectedOld = regionId;
     atomic_compare_exchange_strong_explicit(
         &heap->activeOldCopyRegionId, &expectedOld, UINT32_MAX,
         memory_order_acq_rel, memory_order_relaxed);
-    uint32_t expectedSurv = regionId;
+    uint_fast32_t expectedSurv = regionId;
     atomic_compare_exchange_strong_explicit(
         &heap->activeSurvivorCopyRegionId, &expectedSurv, UINT32_MAX,
         memory_order_acq_rel, memory_order_relaxed);
-    uint32_t expectedPin = regionId;
+    uint_fast32_t expectedPin = regionId;
     atomic_compare_exchange_strong_explicit(
         &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
         memory_order_acq_rel, memory_order_relaxed);
@@ -2739,7 +2739,7 @@ bool HelixHeap_TryEnsureRegionBitmapMaterialized(HelixHeap *heap,
     if (atomic_compare_exchange_strong_explicit(
             &r->bitmapState, &expected, HELIX_BM_MATERIALIZING,
             memory_order_acq_rel, memory_order_acquire)) {
-        uint32_t expectedYoung = regionId;
+        uint_fast32_t expectedYoung = regionId;
         atomic_compare_exchange_strong_explicit(
             &heap->activeYoungRegionId, &expectedYoung, UINT32_MAX,
             memory_order_acq_rel, memory_order_relaxed);
