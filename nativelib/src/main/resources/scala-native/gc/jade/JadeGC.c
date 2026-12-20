@@ -72,11 +72,13 @@ static NOINLINE void jadePublishSpecialSlow(Object *obj, Rtti *info) {
 }
 
 static INLINE void jadePublishTlabBitmap(MutatorThread *self, Object *obj) {
-    size_t granule =
-        ((uintptr_t)obj - self->heapBase) >> JADE_BITMAP_GRANULARITY_SHIFT;
-    size_t wordIdx = granule >> 6;
-    uint64_t mask = 1ULL << (granule & 63U);
-    _Atomic(uint64_t) *word = &self->allocBitmapWords[wordIdx];
+    // heapBase is region-aligned (>= 256KB), so (heapBase & 511) == 0 and
+    // ((addr - heapBase) >> 9) * 8 == ((addr >> 6) & ~7) - (heapBase >> 6).
+    uintptr_t addr = (uintptr_t)obj;
+    size_t byteOff = (addr >> 6) & ~((size_t)7U);
+    _Atomic(uint64_t) *word =
+        (_Atomic(uint64_t) *)(self->allocBitmapBias + byteOff);
+    uint64_t mask = 1ULL << ((addr >> 3) & 63U);
     uint64_t cur = atomic_load_explicit(word, memory_order_relaxed);
     atomic_store_explicit(word, cur | mask, memory_order_relaxed);
 }

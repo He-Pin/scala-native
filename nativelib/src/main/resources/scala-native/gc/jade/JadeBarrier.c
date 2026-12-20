@@ -13,6 +13,9 @@ void JadeBarrier_Init(JadeHeap *heap) {
     scalanative_GC_jade_heap_size = heap->heapMaxBytes;
     scalanative_GC_jade_cset_table = heap->csetTable;
     scalanative_GC_jade_card_table = heap->cardTable;
+    scalanative_GC_jade_card_table_bias =
+        (uint8_t *)((uintptr_t)heap->cardTable -
+                    (heap->heapBase >> JADE_CARD_SHIFT));
     scalanative_GC_jade_region_shift = (size_t)heap->regionShift;
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_jade_marking_active, 0,
@@ -116,14 +119,16 @@ jadeLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
 
 JADE_BARRIER_SLOW_PATH NOINLINE void *
 scalanative_GC_jade_load_barrier(void *ref, void *slot) {
-    uintptr_t off = (uintptr_t)ref - scalanative_GC_jade_heap_base;
-    if (LIKELY(off >= scalanative_GC_jade_heap_size)) {
+    const JadeBarrierState *st = &scalanative_GC_jade_state;
+    uintptr_t off = (uintptr_t)ref - st->heapBase;
+    if (LIKELY(off >= st->heapSize)) {
         return ref;
     }
-    size_t regionIdx = off >> scalanative_GC_jade_region_shift;
+    size_t regionIdx = off >> st->regionShift;
+    // csetTable is mutated strictly inside STW before safepoint release, so
+    // relaxed loads are sound and avoid per-call ARM64 ldaprb barriers.
     uint8_t cset = atomic_load_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_jade_cset_table[regionIdx],
-        memory_order_acquire);
+        (_Atomic(uint8_t) *)&st->csetTable[regionIdx], memory_order_relaxed);
     if (LIKELY(cset == JADE_CSET_NONE)) {
         return ref;
     }

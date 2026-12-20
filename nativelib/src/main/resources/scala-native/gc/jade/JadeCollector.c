@@ -2150,18 +2150,42 @@ static bool shouldTriggerYoungGC(const JadeHeap *heap, uint32_t committed,
     if (heap->youngTriggerExplicit) {
         return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
     }
-    // Before GC #1 (no survival history yet), trigger at the baseline ratio so
-    // survival is measured early without over-growing a small initial heap.
-    uint64_t yCount =
-        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
-    if (yCount == 0ULL) {
-        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
-    }
-    if (youngR < 4U)
-        return false;
     uint32_t reserveR = JadeHeap_MinFreeReserveRegions(heap);
     if (freeR <= reserveR + 2U)
         return true;
+
+    // Before GC #1 (no survival history yet): when the heap still has growth
+    // headroom below maxRegions, let the initial nursery reach 50% of the
+    // committed heap so short-lived and high-survival ramp-up bursts avoid
+    // premature 25% collections; on tight fixed-cap heaps (committed ==
+    // maxRegions), measure survival early at the baseline 25% ratio.
+    uint64_t yCount =
+        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+    bool hasGrowthHeadroom = committed < ((heap->maxRegions * 3U) / 4U);
+    if (yCount == 0ULL) {
+        double initRatio = hasGrowthHeadroom ? 0.50 : heap->youngTriggerRatio;
+        return ((double)youngR / (double)committed) >= initRatio;
+    }
+    if (youngR < 4U)
+        return false;
+
+    // While committed heap is well below maxRegions (growth headroom available,
+    // so mutators will not stall on To-Space exhaustion), pace Young GC cleanly
+    // at 50% of committed regions (minimum 8 regions) so high-survival object
+    // graphs do not pay repeated small-nursery evacuation cycles.
+    if (hasGrowthHeadroom) {
+        uint32_t targetYoungR = committed / 2U;
+        if (targetYoungR < 8U)
+            targetYoungR = 8U;
+        return youngR >= targetYoungR;
+    }
+
+    uint32_t availR = youngR + freeR;
+    uint32_t minYoungR = availR / 4U;
+    if (minYoungR < 4U)
+        minYoungR = 4U;
+    if (youngR < minYoungR)
+        return false;
 
     double ewmaSurv = (double)atomic_load_explicit(&heap->youngSurvivalPermille,
                                                    memory_order_relaxed) /
@@ -2171,34 +2195,24 @@ static bool shouldTriggerYoungGC(const JadeHeap *heap, uint32_t committed,
                                      memory_order_relaxed) /
         1000.0;
     double rawSurv = ewmaSurv > peakSurv ? ewmaSurv : peakSurv;
-    // High-survival workloads (>= 35%): keep the baseline ~25% nursery so
-    // survivors stay cache-resident and promotions remain smooth without
-    // unnecessary heap growth.
-    if (rawSurv >= 0.35) {
-        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
-    }
 
-    // Low-survival workloads (< 35%): expand the nursery up to the
-    // headroom-bounded capacity so ephemeral allocation bursts skip redundant
-    // Young GC cycles while still keeping enough To-Space + allocation cushion.
-    uint32_t availR = youngR + freeR;
-    uint32_t minYoungR = availR / 4U;
-    if (minYoungR < 4U)
-        minYoungR = 4U;
-    if (youngR < minYoungR)
-        return false;
+    // Unified adaptive headroom formula across both ephemeral (<35%) and
+    // high-survival (>=35%) workloads: size To-Space reserve proportional to
+    // measured survival (with tighter spike factor when survival is already
+    // high so live-graph ramp-up uses ~48-55% of available space instead of
+    // thrashing at 25%).
+    double spikeFactor = rawSurv >= 0.35 ? 1.25 : 2.0;
+    double estSurv = rawSurv * spikeFactor;
+    if (estSurv < 0.05)
+        estSurv = 0.05;
+    if (estSurv > 1.0)
+        estSurv = 1.0;
 
     double regSize = (double)heap->regionSize;
     double youngBytes = (double)youngR * regSize;
     double availBytes = (double)availR * regSize;
     double usableFreeBytes =
         freeR > reserveR ? (double)(freeR - reserveR) * regSize : 0.0;
-
-    double estSurv = rawSurv * 2.5;
-    if (estSurv < 0.05)
-        estSurv = 0.05;
-    if (estSurv > 1.0)
-        estSurv = 1.0;
 
     double estToSpace = youngBytes * estSurv;
     if (estToSpace < regSize)
@@ -2213,8 +2227,8 @@ static bool shouldTriggerYoungGC(const JadeHeap *heap, uint32_t committed,
     double allocBps = (double)atomic_load_explicit(&heap->youngAllocRateBps,
                                                    memory_order_relaxed);
     double estMutatorAlloc = allocBps * ((double)estGcNs / 1e9) * 1.5;
-    if (estMutatorAlloc > availBytes * 0.50)
-        estMutatorAlloc = availBytes * 0.50;
+    if (estMutatorAlloc > availBytes * 0.40)
+        estMutatorAlloc = availBytes * 0.40;
 
     double minHeadroom = availBytes * 0.12;
     if (minHeadroom < 2.0 * regSize)

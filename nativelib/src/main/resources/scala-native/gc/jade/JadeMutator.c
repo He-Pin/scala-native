@@ -248,8 +248,8 @@ NOINLINE bool JadeMutatorThread_Register(word_t **stackBottom) {
     if (self == NULL)
         return false;
     currentMutatorThread = self;
-    self->heapBase = jadeHeap.heapBase;
-    self->allocBitmapWords = jadeHeap.allocBitmap.words;
+    self->allocBitmapBias =
+        (uintptr_t)jadeHeap.allocBitmap.words - (jadeHeap.heapBase >> 6);
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
     self->stackBottom = stackBottom;

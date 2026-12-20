@@ -2527,10 +2527,9 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     // 1. Verify hot allocation state fits in the first 64-byte cache line.
     assert(sizeof(JadeAllocBuffer) == 32);
     assert(offsetof(JadeMutatorThread, tlab) == 0);
-    assert(offsetof(JadeMutatorThread, heapBase) == 32);
-    assert(offsetof(JadeMutatorThread, allocBitmapWords) == 40);
-    assert(offsetof(JadeMutatorThread, allocatedBytes) == 48);
-    assert(offsetof(JadeMutatorThread, allocBitmapWords) + sizeof(void *) <=
+    assert(offsetof(JadeMutatorThread, allocBitmapBias) == 32);
+    assert(offsetof(JadeMutatorThread, allocatedBytes) == 40);
+    assert(offsetof(JadeMutatorThread, allocBitmapBias) + sizeof(uintptr_t) <=
            64);
 
 #if GC_METRICS_ENABLED
@@ -2585,8 +2584,8 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     assert(b4 == b3);
     assert(scalanative_GC_get_total_allocated_bytes() >= b4);
 
-    printf("  PASS (tlab@0, heapBase@32, bitmap@40, exact deltas: small=%lluB "
-           "refill=%lluB humongous=%lluB postGC=%lluB)\n",
+    printf("  PASS (tlab@0, bitmapBias@32, allocBytes@40, exact deltas: "
+           "small=%lluB refill=%lluB humongous=%lluB postGC=%lluB)\n",
            (unsigned long long)(b1 - b0), (unsigned long long)(b2 - b1),
            (unsigned long long)(b3 - b2), (unsigned long long)b4);
 #else

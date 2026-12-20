@@ -518,6 +518,8 @@ class LoweringTest extends CodeGenSpec {
     val sources = Map(
       "Main.scala" ->
         """|final class Box(var value: AnyRef)
+           |class BaseHolder(var value: AnyRef)
+           |object ModuleHolder extends BaseHolder(null)
            |final class Pair(val first: AnyRef, val second: AnyRef)
            |object Main {
            |  @noinline def sideEffect(): Unit = ()
@@ -541,6 +543,10 @@ class LoweringTest extends CodeGenSpec {
            |    b.value = next
            |    prev
            |  }
+           |  @noinline def setBaseHolder(h: BaseHolder, next: AnyRef): Unit =
+           |    h.value = next
+           |  @noinline def setArrayElem(a: Array[AnyRef], next: AnyRef): Unit =
+           |    a(0) = next
            |  @noinline def readFinalTwice(p: Pair, out: Array[AnyRef]): AnyRef = {
            |    val a = p.first
            |    out(0) = a
@@ -565,6 +571,8 @@ class LoweringTest extends CodeGenSpec {
            |    val a2 = new Array[AnyRef](2)
            |    copyRefs(a1, a2)
            |    val p = new Pair(b, bb)
+           |    setBaseHolder(ModuleHolder, b)
+           |    setArrayElem(a2, b)
            |    println(swap(b, "b"))
            |    println(readFinalTwice(p, a2))
            |    println(readTwoFinalsOneFlag(p))
@@ -670,6 +678,50 @@ class LoweringTest extends CodeGenSpec {
       assertFalse(
         "Jade GC must elide write barrier on freshly allocated small Arrayalloc",
         hasJadeCallIn(allocFreshArrInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      val swapInsts = mainMethod(
+        defns,
+        "swap",
+        Seq(nir.Type.Ref(nir.Global.Top("Box")), nir.Rt.Object, nir.Rt.Object)
+      )
+      assertEquals(
+        "Heap-guaranteed class field store must use branchless cardTableBias (field 8)",
+        1,
+        countJadeStateFieldLoadsIn(swapInsts, 8)
+      )
+      assertEquals(
+        "Heap-guaranteed class field store must not emit guarded cardTable (field 7) path",
+        0,
+        countJadeStateFieldLoadsIn(swapInsts, 7)
+      )
+      val setBaseHolderInsts = mainMethod(
+        defns,
+        "setBaseHolder",
+        Seq(
+          nir.Type.Ref(nir.Global.Top("BaseHolder")),
+          nir.Rt.Object,
+          nir.Type.Unit
+        )
+      )
+      assertEquals(
+        "Superclass of a module must NOT use branchless cardTableBias (field 8)",
+        0,
+        countJadeStateFieldLoadsIn(setBaseHolderInsts, 8)
+      )
+      assertEquals(
+        "Superclass of a module must fall back to guarded cardTable (field 7)",
+        1,
+        countJadeStateFieldLoadsIn(setBaseHolderInsts, 7)
+      )
+      val setArrayElemInsts = mainMethod(
+        defns,
+        "setArrayElem",
+        Seq(nir.Type.Array(nir.Rt.Object), nir.Rt.Object, nir.Type.Unit)
+      )
+      assertEquals(
+        "Heap-guaranteed reference array store must use branchless cardTableBias (field 8)",
+        1,
+        countJadeStateFieldLoadsIn(setArrayElemInsts, 8)
       )
       val readFinalTwiceInsts = mainMethod(
         defns,
