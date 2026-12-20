@@ -185,6 +185,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
         heap->oldGroupDrainCards = (uint8_t *)mapMetadataOrExit(
             heap->cardCount, "old group drain cards");
+        heap->oldGroupCardSnapshot = (uint8_t *)mapMetadataOrExit(
+            heap->cardCount, "old group card snapshot");
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
         void *crdtMem = mapMetadataOrExit(crdtBytes, "CRDT");
