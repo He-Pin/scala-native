@@ -167,6 +167,7 @@ typedef struct JadeHeap {
     atomic_uint_fast64_t youngGcCount;
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
+    atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t stalledMutators;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
@@ -236,6 +237,16 @@ typedef struct JadeHeap {
     int runningWorkersForTask;
     JadeWorkerSlot workerSlots[JADE_MAX_GC_THREADS];
     thread_t workerThreads[JADE_MAX_GC_THREADS];
+
+    // Cooperative pause handshake for concurrent Old Phase 1 marking workers
+    // so co-running Young GC (Paper Section 4.1 & 5.6) can safely rewrite and
+    // prune oldMarkQueue / satbQueue / oldWeakRefQueue at Finish-Young STW
+    // before reclaiming Young CSet regions.
+    pthread_mutex_t oldMarkPauseLock;
+    pthread_cond_t oldMarkPauseCond;
+    atomic_bool oldMarkPauseRequested;
+    int oldMarkActiveWorkers;
+    int oldMarkPausedWorkers;
 
     // Cache-line isolated parallel work cursor (contended across active
     // workers), plus dedicated Young card-scan cursor so Young GC can co-run

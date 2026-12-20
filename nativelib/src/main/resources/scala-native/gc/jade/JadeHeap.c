@@ -807,6 +807,7 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngGcCount, 0);
     atomic_init(&heap->oldGcCount, 0);
     atomic_init(&heap->fullGcCount, 0);
+    atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->stalledMutators, 0);
     atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->youngPromotedBytes, 0);
@@ -852,6 +853,11 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->taskEpoch = 0;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
+    pthread_mutex_init(&heap->oldMarkPauseLock, NULL);
+    pthread_cond_init(&heap->oldMarkPauseCond, NULL);
+    atomic_init(&heap->oldMarkPauseRequested, false);
+    heap->oldMarkActiveWorkers = 0;
+    heap->oldMarkPausedWorkers = 0;
     atomic_init(&heap->taskCursor, 0);
     atomic_init(&heap->youngCardCursor, 0);
     heap->youngCardLimit = 0;
@@ -901,6 +907,8 @@ void JadeHeap_Shutdown(JadeHeap *heap) {
     for (int i = 0; i < toJoin; i++) {
         pthread_join(heap->workerThreads[i], NULL);
     }
+    pthread_cond_destroy(&heap->oldMarkPauseCond);
+    pthread_mutex_destroy(&heap->oldMarkPauseLock);
     JadeGroupPlan_Destroy(&heap->groupPlan);
 }
 
@@ -934,6 +942,12 @@ void JadeHeap_AfterForkChild(JadeHeap *heap) {
     heap->activeTask = JADE_TASK_NONE;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
+    pthread_mutex_init(&heap->oldMarkPauseLock, NULL);
+    pthread_cond_init(&heap->oldMarkPauseCond, NULL);
+    atomic_store_explicit(&heap->oldMarkPauseRequested, false,
+                          memory_order_relaxed);
+    heap->oldMarkActiveWorkers = 0;
+    heap->oldMarkPausedWorkers = 0;
 
     pthread_mutex_init(&heap->bgLock, NULL);
     pthread_cond_init(&heap->bgWakeCond, NULL);
@@ -1150,7 +1164,7 @@ static JadeRegion *allocRegionImpl(JadeHeap *heap, JadeRegionState newState,
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     // Allocate-black during concurrent old marking: TAMS = base so every object
     // allocated into this fresh region is >= TAMS and treated as live.
-    atomic_store_explicit(&r->tams, base, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_release);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
@@ -1332,7 +1346,7 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
         atomic_store_explicit(&r->dirtyLimit, prevTop, memory_order_relaxed);
     }
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
-    atomic_store_explicit(&r->tams, base, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_release);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
@@ -1714,12 +1728,12 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
         }
 
         if (oActive) {
-            // If Old GC is in Phase 2/3 or between Phase 4 groups (marking
-            // complete and no active Old Group CSet) and Young regions exist,
-            // co-run concurrent Young GC immediately to free Young regions.
+            // Co-running (Paper Section 4.1 & 5.6): while Old GC is in Phase 1
+            // (Concurrent Mark), Phase 2 (Grouping), Phase 3 (RSet build), or
+            // between Phase 4 groups (no active Old Group CSet) and Young
+            // regions exist, co-run concurrent Young GC immediately to reclaim
+            // Young regions without stalling mutators.
             if (!atomic_load_explicit(&heap->oldGroupEvacActive,
-                                      memory_order_acquire) &&
-                !atomic_load_explicit(&heap->oldMarkingActive,
                                       memory_order_acquire) &&
                 atomic_load_explicit(&heap->youngRegionCount,
                                      memory_order_acquire) > 0U) {
@@ -1799,7 +1813,7 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
                               : heap->regionSize;
     uintptr_t end = base + reserveSlice;
     atomic_store_explicit(&r->top, end, memory_order_relaxed);
-    atomic_store_explicit(&r->tams, base, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_release);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
@@ -2077,7 +2091,7 @@ static void materializeYoungRegionBitmapLocked(JadeHeap *heap,
                 break;
             }
             if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
-                atomic_thread_fence(memory_order_acquire);
+                h = JadeObject_LoadHeaderAcquire(curObj);
             }
             size_t g = JadeHeap_GranuleIndex(heap, p);
             size_t wIdx = g >> 6;
@@ -2244,7 +2258,7 @@ Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr) {
                 return NULL;
             }
             if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
-                atomic_thread_fence(memory_order_acquire);
+                h = JadeObject_LoadHeaderAcquire(curObj);
             }
             size_t sz = jadeSafeAlignedObjectSize(curObj, h);
             if (addr < p + sz) {

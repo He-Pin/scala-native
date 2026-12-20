@@ -37,6 +37,10 @@ static bool shouldDeferReferenceKind(JadeHeap *heap, int32_t refKind) {
     return true; // Weak or Phantom
 }
 
+static void markObjectLive(JadeHeap *heap, Object *obj, JadeLocalStack *stack,
+                           JadeLocalStack *oldWeakStack,
+                           bool verifiedObjectStart);
+
 // =============================================================================
 // Core Concurrent Object Evacuation (used by LVB slow path & GC workers)
 // =============================================================================
@@ -52,6 +56,7 @@ typedef struct YoungSlotCtx {
     JadeLocalStack *youngWeakStack;
     JadeYoungWorkerStats *stats;
     JadeLocalStack *oldMarkStack;
+    JadeLocalStack *oldWeakStack;
     JadeAllocBuffer *youngPlab;
     JadeAllocBuffer *oldPlab;
 } YoungSlotCtx;
@@ -265,6 +270,21 @@ static Object *evacuateObjectImpl(JadeHeap *heap, Object *obj,
                 } else {
                     void *item = (void *)copy;
                     JadeWorkQueue_PushItems(&heap->youngWeakRefQueue, &item, 1);
+                }
+                // Co-running (Paper Section 5.6): if this surviving Reference
+                // was evacuated out of Young CSet before workerOldMark visited
+                // it, register its To-Space copy in oldWeakRefQueue so Old
+                // WeakProc still clears/updates any Old referent.
+                if (atomic_load_explicit(&heap->oldMarkingActive,
+                                         memory_order_acquire)) {
+                    if (youngCtx != NULL && youngCtx->oldWeakStack != NULL) {
+                        JadeLocalStack_Push(youngCtx->oldWeakStack,
+                                            (void *)copy);
+                    } else {
+                        void *item = (void *)copy;
+                        JadeWorkQueue_PushItems(&heap->oldWeakRefQueue, &item,
+                                                1);
+                    }
                 }
             }
         } else if (inOldPhase4EvacWorker) {
@@ -633,7 +653,9 @@ scanObjectConservativeFields(JadeHeap *heap, Object *obj, bool pinRegions,
         i++;
     uint32_t committed = JadeHeap_CommittedRegions(heap);
     for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        uintptr_t w = *(uintptr_t *)((uint8_t *)obj + offsets[i]);
+        uintptr_t w = atomic_load_explicit(
+            (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]),
+            memory_order_relaxed);
         if (JadeHeap_ContainsAddr(heap, w)) {
             if (skipAboveTams) {
                 uint32_t wRIdx = JadeHeap_RegionIndex(heap, w);
@@ -1196,19 +1218,24 @@ static INLINE void youngVisitSlot(JadeHeap *heap, _Atomic(uintptr_t) *slot,
         }
     } else {
         // Co-running (Paper Section 5.6): if an Old concurrent mark is active
-        // and we traverse a young-to-old reference, push it into Old mark
-        // stack.
-        if (UNLIKELY(ctx->oldMarkingActive) && owner != NULL) {
+        // and we traverse a young-to-old reference, mark the Old/Humongous
+        // target live (setting liveBitmap, liveBytes, and pushing onto
+        // oldMarkQueue) so it cannot be missed after Young CSet reclamation.
+        if (UNLIKELY(ctx->oldMarkingActive)) {
             JadeRegion *targetR = &heap->regions[targetRegionId];
             JadeRegionState targetSt = (JadeRegionState)atomic_load_explicit(
                 &targetR->state, memory_order_relaxed);
             if (targetSt == JADE_REGION_OLD ||
                 targetSt == JADE_REGION_HUMONGOUS_START) {
                 if (ctx->oldMarkStack != NULL) {
-                    JadeLocalStack_Push(ctx->oldMarkStack, (void *)resolved);
+                    markObjectLive(heap, resolved, ctx->oldMarkStack,
+                                   ctx->oldWeakStack, false);
                 } else {
-                    void *item = (void *)resolved;
-                    JadeWorkQueue_PushItems(&heap->oldMarkQueue, &item, 1);
+                    JadeLocalStack tmpStack;
+                    JadeLocalStack_Init(&tmpStack, &heap->oldMarkQueue);
+                    markObjectLive(heap, resolved, &tmpStack, ctx->oldWeakStack,
+                                   false);
+                    JadeLocalStack_Flush(&tmpStack);
                 }
             }
         }
@@ -1242,6 +1269,8 @@ static void workerYoungEvac(JadeHeap *heap) {
     JadeLocalStack_Init(&youngWeakStack, &heap->youngWeakRefQueue);
     JadeLocalStack coOldStack;
     JadeLocalStack_Init(&coOldStack, &heap->oldMarkQueue);
+    JadeLocalStack coOldWeakStack;
+    JadeLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
     JadeYoungWorkerStats stats = {0, 0};
     JadeAllocBuffer *youngPlab = &workerYoungPlab;
     JadeAllocBuffer *oldPlab = &workerOldPlab;
@@ -1344,10 +1373,15 @@ static void workerYoungEvac(JadeHeap *heap) {
 
         scan_card_now:
             heap->cardSnapshot[c] = 0;
-            YoungSlotCtx sctx = {false,     oldMarking,
-                                 &local,    &youngWeakStack,
-                                 &stats,    oldMarking ? &coOldStack : NULL,
-                                 youngPlab, oldPlab};
+            YoungSlotCtx sctx = {false,
+                                 oldMarking,
+                                 &local,
+                                 &youngWeakStack,
+                                 &stats,
+                                 oldMarking ? &coOldStack : NULL,
+                                 oldMarking ? &coOldWeakStack : NULL,
+                                 youngPlab,
+                                 oldPlab};
             scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                  JADE_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
             if (sctx.keepCardDirty) {
@@ -1366,10 +1400,15 @@ static void workerYoungEvac(JadeHeap *heap) {
         obj = JadeObject_ResolveForwarded(obj);
         if (!JadeHeap_ContainsPtr(heap, obj))
             continue;
-        YoungSlotCtx sctx = {false,     oldMarking,
-                             &local,    &youngWeakStack,
-                             &stats,    oldMarking ? &coOldStack : NULL,
-                             youngPlab, oldPlab};
+        YoungSlotCtx sctx = {false,
+                             oldMarking,
+                             &local,
+                             &youngWeakStack,
+                             &stats,
+                             oldMarking ? &coOldStack : NULL,
+                             oldMarking ? &coOldWeakStack : NULL,
+                             youngPlab,
+                             oldPlab};
         bool includeSoft =
             !shouldDeferReferenceKind(heap, JadeObject_SafeReferenceKind(obj));
         visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
@@ -1402,10 +1441,15 @@ static void workerYoungEvac(JadeHeap *heap) {
                                  memory_order_acquire) != JADE_BM_FULL)) {
                     JadeHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
                 }
-                YoungSlotCtx sctx = {false,     oldMarking,
-                                     &local,    &youngWeakStack,
-                                     &stats,    oldMarking ? &coOldStack : NULL,
-                                     youngPlab, oldPlab};
+                YoungSlotCtx sctx = {false,
+                                     oldMarking,
+                                     &local,
+                                     &youngWeakStack,
+                                     &stats,
+                                     oldMarking ? &coOldStack : NULL,
+                                     oldMarking ? &coOldWeakStack : NULL,
+                                     youngPlab,
+                                     oldPlab};
                 scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                      JADE_VISIT_YOUNG_CARD, youngVisitSlot,
                                      &sctx);
@@ -1420,10 +1464,15 @@ static void workerYoungEvac(JadeHeap *heap) {
             obj = JadeObject_ResolveForwarded(obj);
             if (!JadeHeap_ContainsPtr(heap, obj))
                 continue;
-            YoungSlotCtx sctx = {false,     oldMarking,
-                                 &local,    &youngWeakStack,
-                                 &stats,    oldMarking ? &coOldStack : NULL,
-                                 youngPlab, oldPlab};
+            YoungSlotCtx sctx = {false,
+                                 oldMarking,
+                                 &local,
+                                 &youngWeakStack,
+                                 &stats,
+                                 oldMarking ? &coOldStack : NULL,
+                                 oldMarking ? &coOldWeakStack : NULL,
+                                 youngPlab,
+                                 oldPlab};
             bool includeSoft = !shouldDeferReferenceKind(
                 heap, JadeObject_SafeReferenceKind(obj));
             visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
@@ -1438,6 +1487,7 @@ static void workerYoungEvac(JadeHeap *heap) {
     JadeLocalStack_Flush(&local);
     JadeLocalStack_Flush(&youngWeakStack);
     JadeLocalStack_Flush(&coOldStack);
+    JadeLocalStack_Flush(&coOldWeakStack);
     if (stats.copiedBytes > 0) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
                                   stats.copiedBytes, memory_order_relaxed);
@@ -1449,16 +1499,135 @@ static void workerYoungEvac(JadeHeap *heap) {
     resetWorkerPlabs(heap);
 }
 
+// Cooperative pause/resume handshake for concurrent Old Phase 1 marking
+// workers so a co-running Young GC can rewrite/prune oldMarkQueue, satbQueue,
+// and oldWeakRefQueue at Finish-Young STW before freeing Young CSet regions.
+static void enterOldMarkWorker(JadeHeap *heap) {
+    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    while (atomic_load_explicit(&heap->oldMarkPauseRequested,
+                                memory_order_acquire)) {
+        pthread_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
+    }
+    heap->oldMarkActiveWorkers++;
+    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+}
+
+static void leaveOldMarkWorker(JadeHeap *heap) {
+    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    heap->oldMarkActiveWorkers--;
+    pthread_cond_broadcast(&heap->oldMarkPauseCond);
+    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+}
+
+static void parkOldMarkWorker(JadeHeap *heap, JadeLocalStack *stack,
+                              JadeLocalStack *weakStack) {
+    // Flush worker-private chunks to shared queues so Finish-Young STW sees
+    // and rewrites every in-flight Young CSet reference.
+    JadeLocalStack_Flush(stack);
+    JadeLocalStack_Flush(weakStack);
+    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    heap->oldMarkPausedWorkers++;
+    pthread_cond_broadcast(&heap->oldMarkPauseCond);
+    while (atomic_load_explicit(&heap->oldMarkPauseRequested,
+                                memory_order_acquire)) {
+        pthread_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
+    }
+    heap->oldMarkPausedWorkers--;
+    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+}
+
+static void pauseOldMarkWorkers(JadeHeap *heap) {
+    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    atomic_store_explicit(&heap->oldMarkPauseRequested, true,
+                          memory_order_release);
+    while (heap->oldMarkPausedWorkers < heap->oldMarkActiveWorkers) {
+        pthread_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
+    }
+    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+}
+
+static void resumeOldMarkWorkers(JadeHeap *heap) {
+    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    atomic_store_explicit(&heap->oldMarkPauseRequested, false,
+                          memory_order_release);
+    pthread_cond_broadcast(&heap->oldMarkPauseCond);
+    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+}
+
+static void rewriteOldQueueForYoungCSetSTW(JadeHeap *heap,
+                                           JadeWorkQueue *srcQueue,
+                                           JadeWorkQueue *forwardedDest) {
+    JadeWorkChunk *pending = NULL;
+    JadeWorkChunk *chunk;
+    while ((chunk = JadeWorkQueue_PopChunk(srcQueue)) != NULL) {
+        chunk->next = pending;
+        pending = chunk;
+    }
+    if (pending == NULL) {
+        return;
+    }
+
+    uint32_t committed = JadeHeap_CommittedRegions(heap);
+    JadeLocalStack keepStack;
+    JadeLocalStack_Init(&keepStack, srcQueue);
+    JadeLocalStack fwdStack;
+    bool separateFwd = (forwardedDest != srcQueue);
+    if (separateFwd) {
+        JadeLocalStack_Init(&fwdStack, forwardedDest);
+    }
+
+    while (pending != NULL) {
+        JadeWorkChunk *cur = pending;
+        pending = cur->next;
+        cur->next = NULL;
+        for (size_t i = 0; i < cur->count; i++) {
+            Object *obj = (Object *)cur->items[i];
+            if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+                continue;
+            uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
+            if (rIdx >= committed)
+                continue;
+            if (heap->csetTable[rIdx] == JADE_CSET_YOUNG) {
+                uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+                if (JadeObject_IsForwardedWord(h)) {
+                    Object *fwd = JadeObject_ForwardedAddr(h);
+                    JadeLocalStack_Push(separateFwd ? &fwdStack : &keepStack,
+                                        (void *)fwd);
+                } else if (JadeRegion_IsPinned(&heap->regions[rIdx])) {
+                    JadeLocalStack_Push(&keepStack, (void *)obj);
+                }
+                // Else: unforwarded in unpinned Young CSet being freed -> dead.
+            } else {
+                JadeLocalStack_Push(&keepStack, (void *)obj);
+            }
+        }
+        JadeWorkQueue_RecycleChunk(srcQueue, cur);
+    }
+
+    JadeLocalStack_Flush(&keepStack);
+    if (separateFwd) {
+        JadeLocalStack_Flush(&fwdStack);
+    }
+}
+
+static void updateAndPruneOldMarkQueuesForYoungCSetSTW(JadeHeap *heap) {
+    rewriteOldQueueForYoungCSetSTW(heap, &heap->oldMarkQueue,
+                                   &heap->oldMarkQueue);
+    // Forwarded SATB objects now live in To-Space (>= TAMS), so route them
+    // into oldMarkQueue where workerOldMark visits their slots directly.
+    rewriteOldQueueForYoungCSetSTW(heap, &heap->satbQueue, &heap->oldMarkQueue);
+    rewriteOldQueueForYoungCSetSTW(heap, &heap->oldWeakRefQueue,
+                                   &heap->oldWeakRefQueue);
+}
+
 bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
-    // Only one Young GC runs at a time; can co-run with Old GC Phase 2
-    // (Grouping), Phase 3 (RSet build), and between Phase 4 Group evacuations,
-    // while yielding during Phase 1 SATB marking (so no Young region referenced
-    // by in-flight SATB/mark queues is freed under workerOldMark) and while an
-    // Old Group CSet is actively evacuating.
+    // Only one Young GC runs at a time; can co-run with Old GC Phase 1
+    // (Concurrent Mark, Paper Section 4.1 & 5.6), Phase 2 (Grouping), Phase 3
+    // (RSet build), and between Phase 4 Group evacuations, yielding only while
+    // an Old Group CSet or Old Init/Final-Mark transition holds
+    // oldGroupEvacActive.
     for (;;) {
         if (atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_acquire) ||
-            atomic_load_explicit(&heap->oldMarkingActive,
                                  memory_order_acquire)) {
             if (!callerIsMutator)
                 return false;
@@ -1471,8 +1640,6 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
                 &heap->youngGcActive, &expected, true, memory_order_acq_rel,
                 memory_order_acquire)) {
             if (atomic_load_explicit(&heap->oldGroupEvacActive,
-                                     memory_order_acquire) ||
-                atomic_load_explicit(&heap->oldMarkingActive,
                                      memory_order_acquire)) {
                 atomic_store_explicit(&heap->youngGcActive, false,
                                       memory_order_release);
@@ -1492,6 +1659,12 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
         scalanative_GC_yield();
         thread_yield();
     }
+
+    // Invariant: oldMarkingActive only transitions inside Init-Mark /
+    // Final-Mark STW while oldGroupEvacActive==true && youngGcActive==false,
+    // so coRunningOldMark stays constant for this entire Young GC cycle.
+    const bool coRunningOldMark =
+        atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);
 
     uint64_t cycleStartNs = Time_current_nanos();
     atomic_store_explicit(&heap->youngPromotedBytes, 0, memory_order_relaxed);
@@ -1640,6 +1813,11 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
         return false;
     }
 
+    if (coRunningOldMark) {
+        atomic_fetch_add_explicit(&heap->coRunYoungDuringOldMarkCount, 1,
+                                  memory_order_relaxed);
+    }
+
     // 64-bit word-wide snapshot of dirty cards (Old-to-Young remembered set)
     // over committed prefix only (8 cards = 4KB heap per 64-bit word).
     size_t snapshotCards = JadeHeap_CommittedCards(heap);
@@ -1678,6 +1856,15 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
     // -------------------------------------------------------------------------
     JadeHeap_RunYoungEvacTask(heap, (uint32_t)snapshotCards);
 
+    // If co-running with Old Phase 1 Concurrent Mark, pause workerOldMark
+    // threads OUTSIDE STW before Finish-Young so STW pause time stays <1ms
+    // and workerOldMark holds zero private chunks during Young CSet cleanup.
+    bool pausedOldMark = false;
+    if (coRunningOldMark) {
+        pauseOldMarkWorkers(heap);
+        pausedOldMark = true;
+    }
+
     // -------------------------------------------------------------------------
     // Short STW Finish-Young
     // -------------------------------------------------------------------------
@@ -1695,6 +1882,14 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
 
     processYoungWeakSlotsSTW(heap);
     updateAndPruneSpecialObjectsSTW(heap, JADE_CSET_YOUNG, true);
+
+    if (coRunningOldMark) {
+        // Flush mutator SATB buffers and rewrite/prune all Old Mark queues
+        // while both mutators and workerOldMark threads are paused so zero
+        // freed Young CSet pointers remain in any queue.
+        JadeBarrier_FlushAllMutatorSatb(heap);
+        updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);
+    }
 
     bool concurrentYoungWeak =
         (JadeWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U);
@@ -1721,6 +1916,10 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
         atomic_fetch_and_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_jade_weak_proc_flags,
             (uint8_t)~JADE_WEAK_PROC_YOUNG, memory_order_release);
+        if (coRunningOldMark) {
+            JadeBarrier_FlushAllMutatorSatb(heap);
+            updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);
+        }
     }
 
     // Reclaim every Young CSet region that was not pinned in place.
@@ -1838,6 +2037,9 @@ bool JadeCollector_CollectYoung(JadeHeap *heap, bool callerIsMutator) {
     jmx_stats_record_collection(cycleStartNs, nowNs);
 
     JadeSynchronizer_Release(callerIsMutator);
+    if (pausedOldMark) {
+        resumeOldMarkWorkers(heap);
+    }
     atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
     JadeHeap_NotifyGcProgress(heap);
 
@@ -1954,6 +2156,9 @@ static void oldMarkVisitSlot(JadeHeap *heap, _Atomic(uintptr_t) *slot,
 static void workerOldMark(JadeHeap *heap, bool recordCRDT,
                           bool allowObjectTracer, bool pinConservative,
                           bool isConcurrent) {
+    if (isConcurrent) {
+        enterOldMarkWorker(heap);
+    }
     JadeLocalStack stack;
     JadeLocalStack_Init(&stack, &heap->oldMarkQueue);
     JadeLocalStack weakStack;
@@ -1961,6 +2166,11 @@ static void workerOldMark(JadeHeap *heap, bool recordCRDT,
     OldMarkSlotCtx slotCtx = {&stack, &weakStack, recordCRDT};
 
     for (;;) {
+        if (isConcurrent &&
+            UNLIKELY(atomic_load_explicit(&heap->oldMarkPauseRequested,
+                                          memory_order_acquire))) {
+            parkOldMarkWorker(heap, &stack, &weakStack);
+        }
         Object *obj = (Object *)JadeLocalStack_Pop(&stack);
         if (obj == NULL) {
             // Drain SATB pre-write queue as well.
@@ -1975,19 +2185,37 @@ static void workerOldMark(JadeHeap *heap, bool recordCRDT,
             }
             break;
         }
-        obj = JadeObject_ResolveForwarded(obj);
-        if (!JadeHeap_ContainsPtr(heap, obj))
-            continue;
-        bool includeSoft =
-            !shouldDeferReferenceKind(heap, JadeObject_SafeReferenceKind(obj));
-        visitObjectPreciseSlots(heap, obj, includeSoft, oldMarkVisitSlot,
-                                &slotCtx);
-        scanObjectConservativeFields(heap, obj, pinConservative,
-                                     allowObjectTracer, isConcurrent,
-                                     oldMarkRootCallback, &stack);
+        for (;;) {
+            obj = JadeObject_ResolveForwarded(obj);
+            if (!JadeHeap_ContainsPtr(heap, obj))
+                break;
+            uintptr_t hCheck = JadeObject_LoadHeaderAcquire(obj);
+            if (UNLIKELY(hCheck == 0))
+                break;
+            if (UNLIKELY(JadeObject_IsForwardedWord(hCheck)))
+                continue;
+            bool includeSoft = !shouldDeferReferenceKind(
+                heap, Rtti_ReferenceKind(JadeObject_RttiFromHeader(hCheck)));
+            visitObjectPreciseSlots(heap, obj, includeSoft, oldMarkVisitSlot,
+                                    &slotCtx);
+            scanObjectConservativeFields(heap, obj, pinConservative,
+                                         allowObjectTracer, isConcurrent,
+                                         oldMarkRootCallback, &stack);
+            if (UNLIKELY(JadeObject_IsForwardedWord(
+                    JadeObject_LoadHeaderAcquire(obj)))) {
+                // Forwarded mid-scan by co-running Young GC: re-visit To-Space
+                // copy once to guarantee precise, conservative, and CRDT
+                // completeness.
+                continue;
+            }
+            break;
+        }
     }
     JadeLocalStack_Flush(&stack);
     JadeLocalStack_Flush(&weakStack);
+    if (isConcurrent) {
+        leaveOldMarkWorker(heap);
+    }
 }
 
 // Run ObjectTracer callbacks (e.g. virtual-thread SuspendedStacks) strictly
@@ -2628,10 +2856,32 @@ bool JadeCollector_CollectOld(JadeHeap *heap, bool callerIsMutator) {
                           memory_order_release);
     JadeSynchronizer_Release(callerIsMutator);
 
-    // Concurrent multi-threaded marking with CRDT piggyback. Keep
-    // oldGroupEvacActive asserted until Final-Mark finishes so SATB/mark queues
-    // never observe a Young region freed mid-mark.
+    // Concurrent multi-threaded marking with CRDT piggyback. Allow Young GC to
+    // co-run throughout Phase 1 (Paper Section 4.1 & 5.6); if this thread is a
+    // mutator driving Old GC, temporarily transition to Unmanaged so co-running
+    // Young GC STW safepoints never deadlock on oldMarkPauseCond / workerDone.
+    atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_release);
+    if (callerIsMutator) {
+        JadeMutatorThread_SwitchState(currentMutatorThread,
+                                      GC_MutatorThreadState_Unmanaged);
+    }
     JadeHeap_RunParallelTask(heap, JADE_TASK_OLD_MARK, 1, false);
+    if (callerIsMutator) {
+        JadeMutatorThread_SwitchState(currentMutatorThread,
+                                      GC_MutatorThreadState_Managed);
+    }
+
+    // Block new Young GCs and wait for any co-running Young GC to finish
+    // before Final-Mark STW; drain any promoted / Young->Old references
+    // discovered during the co-running Young GC concurrently before STW.
+    atomic_store_explicit(&heap->oldGroupEvacActive, true,
+                          memory_order_release);
+    waitYoungGcIdle(heap, callerIsMutator);
+    if (!JadeWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
+        !JadeWorkQueue_IsEmpty(&heap->satbQueue)) {
+        JadeHeap_RunParallelTask(heap, JADE_TASK_OLD_MARK, 1, false);
+    }
 
     // Short STW Final-Mark: flush SATB buffers, drain tail, trace virtual
     // thread suspended stacks atomically with GCHooks markCycle, process

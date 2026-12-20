@@ -165,7 +165,9 @@ static inline void *jadeLoadRef(_Atomic(uintptr_t) *slot) {
     uintptr_t off = (uintptr_t)val - scalanative_GC_jade_heap_base;
     if (off < scalanative_GC_jade_heap_size) {
         size_t rIdx = off >> scalanative_GC_jade_region_shift;
-        if (scalanative_GC_jade_cset_table[rIdx] != 0) {
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_jade_cset_table[rIdx],
+                memory_order_relaxed) != 0) {
             val = scalanative_GC_jade_load_barrier(val, (void *)slot);
         }
     }
@@ -185,9 +187,9 @@ static inline void jadeStoreRef(_Atomic(uintptr_t) *slot, void *val) {
         uintptr_t off = (uintptr_t)slot - scalanative_GC_jade_heap_base;
         if (off < scalanative_GC_jade_heap_size) {
             size_t cardIdx = off >> JADE_CARD_SHIFT;
-            if (scalanative_GC_jade_card_table[cardIdx] == 0) {
-                scalanative_GC_jade_card_table[cardIdx] = 1;
-            }
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_jade_card_table[cardIdx], 1,
+                memory_order_relaxed);
         }
     }
 }
@@ -2690,6 +2692,278 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
 #endif
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+// =============================================================================
+// Test 21: Co-running Young GC During Old Phase 1 Concurrent Mark (Paper §4.1,
+// §5.6): verifies that Young GC executes concurrently while oldMarkingActive
+// is true, rewrites/prunes oldMarkQueue/satbQueue/oldWeakRefQueue safely before
+// reclaiming Young CSet regions, preserves Young-to-Old reachable Old objects,
+// and accurately updates/clears Young WeakReferences pointing to Old referents.
+// =============================================================================
+typedef struct CoRunOldDriverArgs {
+    atomic_bool *stopFlag;
+    atomic_int *oldCyclesDone;
+    int targetCycles;
+} CoRunOldDriverArgs;
+
+static void *coRunOldDriverThread(void *raw) {
+    CoRunOldDriverArgs *args = (CoRunOldDriverArgs *)raw;
+    for (int i = 0; i < args->targetCycles; i++) {
+        JadeCollector_CollectOld(&jadeHeap, true);
+        atomic_fetch_add_explicit(args->oldCyclesDone, 1, memory_order_release);
+    }
+    atomic_store_explicit(args->stopFlag, true, memory_order_release);
+    return NULL;
+}
+
+typedef struct CoRunMutatorArgs {
+    atomic_bool *stopFlag;
+    _Atomic(uintptr_t) *sharedSlots;
+    size_t slotCount;
+    int tid;
+} CoRunMutatorArgs;
+
+static void *coRunMutatorThread(void *raw) {
+    CoRunMutatorArgs *args = (CoRunMutatorArgs *)raw;
+    uint64_t iter = 0;
+    while (!atomic_load_explicit(args->stopFlag, memory_order_acquire)) {
+        // Allocate short-lived Young garbage + live nodes so Young CSet is
+        // non-empty and SATB buffers stay active during Old Phase 1 marking.
+        for (int k = 0; k < 40; k++) {
+            TestNode *n =
+                allocNode(21000000ULL + (uint64_t)args->tid * 1000000ULL +
+                          iter * 40ULL + (uint64_t)k);
+            if ((k & 7) == 0) {
+                size_t idx = (size_t)((iter + (uint64_t)k) % args->slotCount);
+                jadeStoreRef(&args->sharedSlots[idx], n);
+            }
+        }
+        // Whenever Old Phase 1 Concurrent Mark is active, aggressively trigger
+        // a co-running Young GC directly!
+        if (atomic_load_explicit(&jadeHeap.oldMarkingActive,
+                                 memory_order_acquire)) {
+            JadeCollector_CollectYoung(&jadeHeap, true);
+        }
+        scalanative_GC_yield();
+        iter++;
+    }
+    return NULL;
+}
+
+static NOINLINE void setupCoRunWeakTargets(_Atomic(uintptr_t) *wrArrayRoot,
+                                           _Atomic(uintptr_t) *liveOldRoot,
+                                           _Atomic(uintptr_t) *bridgeOldRoot,
+                                           size_t count) {
+    // Allocate Old targets and promote them to Old generation.
+    ArrayHeader *liveOldArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count, sizeof(uintptr_t));
+    ArrayHeader *bridgeArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count, sizeof(uintptr_t));
+    _Atomic(uintptr_t) *liveSlots = (_Atomic(uintptr_t) *)(liveOldArr + 1);
+    _Atomic(uintptr_t) *bridgeSlots = (_Atomic(uintptr_t) *)(bridgeArr + 1);
+
+    TestNode *deadOldTmp[64];
+    assert(count <= 64);
+    for (size_t i = 0; i < count; i++) {
+        TestNode *liveT = allocNode(21500000ULL + i);
+        TestNode *deadT = allocNode(21600000ULL + i);
+        TestNode *bridgeT = allocNode(21700000ULL + i);
+        jadeStoreRef(&liveSlots[i], liveT);
+        jadeStoreRef(&bridgeSlots[i], bridgeT);
+        deadOldTmp[i] = deadT;
+    }
+    jadeStoreRef(liveOldRoot, liveOldArr);
+    jadeStoreRef(bridgeOldRoot, bridgeArr);
+
+    // Promote liveT, deadT, and bridgeT into JADE_REGION_OLD.
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int g = 0; g < 3; g++) {
+        JadeCollector_CollectYoung(&jadeHeap, true);
+    }
+
+    // Create Young WeakReferences pointing to live Old targets (even) and
+    // soon-to-be-dead Old targets (odd), plus Young bridge nodes pointing to
+    // bridgeOld targets (and then drop bridgeOldRoot so ONLY the Young bridge
+    // keeps those Old targets alive!).
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    ArrayHeader *wrArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count * 3, sizeof(uintptr_t));
+    _Atomic(uintptr_t) *wrSlots = (_Atomic(uintptr_t) *)(wrArr + 1);
+    liveOldArr = (ArrayHeader *)jadeLoadRef(liveOldRoot);
+    liveSlots = (_Atomic(uintptr_t) *)(liveOldArr + 1);
+    bridgeArr = (ArrayHeader *)jadeLoadRef(bridgeOldRoot);
+    bridgeSlots = (_Atomic(uintptr_t) *)(bridgeArr + 1);
+    for (size_t i = 0; i < count; i++) {
+        TestWeakRef *wrLive = (TestWeakRef *)scalanative_GC_alloc_small(
+            weakRefRtti, sizeof(TestWeakRef));
+        wrLive->referent = (Object *)jadeLoadRef(&liveSlots[i]);
+
+        TestWeakRef *wrDead = (TestWeakRef *)scalanative_GC_alloc_small(
+            weakRefRtti, sizeof(TestWeakRef));
+        wrDead->referent = (Object *)deadOldTmp[i];
+        deadOldTmp[i] = NULL;
+
+        TestNode *youngBridge = allocNode(21800000ULL + i);
+        jadeStoreRef((_Atomic(uintptr_t) *)&youngBridge->next,
+                     (TestNode *)jadeLoadRef(&bridgeSlots[i]));
+
+        jadeStoreRef(&wrSlots[i * 3 + 0], wrLive);
+        jadeStoreRef(&wrSlots[i * 3 + 1], wrDead);
+        jadeStoreRef(&wrSlots[i * 3 + 2], youngBridge);
+    }
+    jadeStoreRef(wrArrayRoot, wrArr);
+    // Drop direct root to bridgeArr so bridgeT Old nodes are ONLY reachable via
+    // Young->Old references inside youngBridge!
+    jadeStoreRef(bridgeOldRoot, NULL);
+}
+
+static void test_corunning_young_during_old_phase1_mark(void) {
+    printf("[Test 21] Co-running Young GC During Old Phase 1 Concurrent Mark "
+           "(Paper §4.1/§5.6)...\n");
+
+    const size_t graphSize = 32768;
+    const size_t sharedSlotsCount = 1024;
+    const size_t checkCount = 32;
+
+    static _Atomic(uintptr_t) graphRoot = 0;
+    static _Atomic(uintptr_t) sharedRoot = 0;
+    static _Atomic(uintptr_t) wrArrayRoot = 0;
+    static _Atomic(uintptr_t) liveOldRoot = 0;
+    static _Atomic(uintptr_t) bridgeOldRoot = 0;
+
+    scalanative_GC_add_roots(&graphRoot, &graphRoot + 1);
+    scalanative_GC_add_roots(&sharedRoot, &sharedRoot + 1);
+    scalanative_GC_add_roots(&wrArrayRoot, &wrArrayRoot + 1);
+    scalanative_GC_add_roots(&liveOldRoot, &liveOldRoot + 1);
+    scalanative_GC_add_roots(&bridgeOldRoot, &bridgeOldRoot + 1);
+
+    // Build a substantial multi-region Old graph so Phase 1 Concurrent Mark
+    // takes long enough for multiple co-running Young GCs to overlap cleanly.
+    ArrayHeader *graphArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, graphSize, sizeof(uintptr_t));
+    jadeStoreRef(&graphRoot, graphArr);
+    for (size_t i = 0; i < graphSize; i++) {
+        TestNode *n = allocNode(21100000ULL + i);
+        graphArr = (ArrayHeader *)jadeLoadRef(&graphRoot);
+        _Atomic(uintptr_t) *gSlots = (_Atomic(uintptr_t) *)(graphArr + 1);
+        jadeStoreRef(&gSlots[i], n);
+        if (i > 0) {
+            TestNode *prev = (TestNode *)jadeLoadRef(&gSlots[i - 1]);
+            jadeStoreRef((_Atomic(uintptr_t) *)&n->next, prev);
+        }
+    }
+    ArrayHeader *sharedArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, sharedSlotsCount, sizeof(uintptr_t));
+    jadeStoreRef(&sharedRoot, sharedArr);
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int g = 0; g < 3; g++) {
+        JadeCollector_CollectYoung(&jadeHeap, true);
+    }
+
+    setupCoRunWeakTargets(&wrArrayRoot, &liveOldRoot, &bridgeOldRoot,
+                          checkCount);
+    scrubStackFrame();
+
+    uint64_t coRunBefore = atomic_load_explicit(
+        &jadeHeap.coRunYoungDuringOldMarkCount, memory_order_acquire);
+
+    atomic_bool stopFlag = false;
+    atomic_int oldCyclesDone = 0;
+    CoRunOldDriverArgs driverArgs = {&stopFlag, &oldCyclesDone, 6};
+
+    ArrayHeader *curShared = (ArrayHeader *)jadeLoadRef(&sharedRoot);
+    scalanative_GC_jade_pin(curShared);
+    _Atomic(uintptr_t) *sharedSlots = (_Atomic(uintptr_t) *)(curShared + 1);
+    CoRunMutatorArgs mArgs[2] = {
+        {&stopFlag, sharedSlots, sharedSlotsCount, 1},
+        {&stopFlag, sharedSlots, sharedSlotsCount, 2},
+    };
+
+    pthread_t driverTh, mutTh[2];
+    assert(scalanative_GC_pthread_create(&driverTh, NULL, coRunOldDriverThread,
+                                         &driverArgs) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert(scalanative_GC_pthread_create(
+                   &mutTh[i], NULL, coRunMutatorThread, &mArgs[i]) == 0);
+    }
+
+    // Main thread also allocates Young churn & triggers co-running Young GCs
+    // whenever Old Phase 1 marking is active.
+    uint64_t mainIter = 0;
+    while (!atomic_load_explicit(&stopFlag, memory_order_acquire)) {
+        for (int k = 0; k < 64; k++) {
+            (void)allocNode(21900000ULL + mainIter * 64ULL + (uint64_t)k);
+        }
+        if (atomic_load_explicit(&jadeHeap.oldMarkingActive,
+                                 memory_order_acquire)) {
+            JadeCollector_CollectYoung(&jadeHeap, true);
+        }
+        scalanative_GC_yield();
+        mainIter++;
+    }
+
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    pthread_join(driverTh, NULL);
+    for (int i = 0; i < 2; i++) {
+        pthread_join(mutTh[i], NULL);
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    uint64_t coRunAfter = atomic_load_explicit(
+        &jadeHeap.coRunYoungDuringOldMarkCount, memory_order_acquire);
+    assert(coRunAfter > coRunBefore);
+
+    // Run one final Old GC to verify dead Old WeakRef referents are cleared and
+    // all live Old + Young->Old bridge objects survive completely intact.
+    JadeCollector_CollectOld(&jadeHeap, true);
+
+    graphArr = (ArrayHeader *)jadeLoadRef(&graphRoot);
+    _Atomic(uintptr_t) *gSlots = (_Atomic(uintptr_t) *)(graphArr + 1);
+    for (size_t i = 0; i < graphSize; i += 257) {
+        TestNode *n = (TestNode *)jadeLoadRef(&gSlots[i]);
+        verifyNode(n, 21100000ULL + i);
+    }
+
+    ArrayHeader *wrArr = (ArrayHeader *)jadeLoadRef(&wrArrayRoot);
+    _Atomic(uintptr_t) *wrSlots = (_Atomic(uintptr_t) *)(wrArr + 1);
+    ArrayHeader *liveArr = (ArrayHeader *)jadeLoadRef(&liveOldRoot);
+    _Atomic(uintptr_t) *liveSlots = (_Atomic(uintptr_t) *)(liveArr + 1);
+    for (size_t i = 0; i < checkCount; i++) {
+        TestWeakRef *wrLive = (TestWeakRef *)jadeLoadRef(&wrSlots[i * 3 + 0]);
+        TestWeakRef *wrDead = (TestWeakRef *)jadeLoadRef(&wrSlots[i * 3 + 1]);
+        TestNode *bridge = (TestNode *)jadeLoadRef(&wrSlots[i * 3 + 2]);
+        TestNode *liveExpected = (TestNode *)jadeLoadRef(&liveSlots[i]);
+        verifyNode(liveExpected, 21500000ULL + i);
+        TestNode *gotLive =
+            (TestNode *)scalanative_GC_jade_weak_ref_get(&wrLive->referent);
+        assert(gotLive == liveExpected);
+        TestNode *gotDead =
+            (TestNode *)scalanative_GC_jade_weak_ref_get(&wrDead->referent);
+        assert(gotDead == NULL);
+        verifyNode(bridge, 21800000ULL + i);
+        TestNode *bridgeTarget =
+            (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&bridge->next);
+        verifyNode(bridgeTarget, 21700000ULL + i);
+    }
+
+    jadeStoreRef(&graphRoot, NULL);
+    jadeStoreRef(&sharedRoot, NULL);
+    jadeStoreRef(&wrArrayRoot, NULL);
+    jadeStoreRef(&liveOldRoot, NULL);
+    jadeStoreRef(&bridgeOldRoot, NULL);
+    scalanative_GC_remove_roots(&graphRoot, &graphRoot + 1);
+    scalanative_GC_remove_roots(&sharedRoot, &sharedRoot + 1);
+    scalanative_GC_remove_roots(&wrArrayRoot, &wrArrayRoot + 1);
+    scalanative_GC_remove_roots(&liveOldRoot, &liveOldRoot + 1);
+    scalanative_GC_remove_roots(&bridgeOldRoot, &bridgeOldRoot + 1);
+
+    printf("  PASS (co-running Young GCs during Old Phase 1 Mark: %llu, "
+           "oldCycles=%d, Young->Old bridges & WeakRefs intact)\n",
+           (unsigned long long)(coRunAfter - coRunBefore),
+           atomic_load(&oldCyclesDone));
+}
+#endif
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -2734,6 +3008,11 @@ int main(void) {
     test_header_identity_hash_and_active_copy_region_packing();
     test_adaptive_young_pacing_and_lvb_mid_path();
     test_v6_fast_alloc_layout_and_exact_metrics();
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    test_corunning_young_during_old_phase1_mark();
+#else
+    printf("[Test 21] Phase 1 Co-running skipped (MT disabled)\n");
+#endif
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;
