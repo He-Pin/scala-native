@@ -108,6 +108,8 @@ private[scalanative] object Lower {
       mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
     private val helixLocalAliases = mutable.Map.empty[nir.Local, nir.Local]
     private val helixBlockOutState = mutable.Map.empty[Block, HelixBlockState]
+    private val helixSafepointFreeLoopHeaders =
+      mutable.Map.empty[Block, (Set[Block], Boolean)]
     private var helixCurrentBlockReachable: Boolean = false
     private val helixModuleSlotLocals = mutable.Set.empty[nir.Local]
     private val helixNullCheckOnlyLocals = mutable.Set.empty[nir.Local]
@@ -158,7 +160,9 @@ private[scalanative] object Lower {
         (false, false)
     }
 
-    private def isHelixSafepointFreeCallee(callee: nir.Global): Boolean =
+    private def isHelixReadOnlySafepointFreeIntrinsic(
+        callee: nir.Global
+    ): Boolean =
       callee match {
         case nir.Global.Member(_, sig)
             if sig == Lower.ObjectRttiName.sig ||
@@ -166,14 +170,122 @@ private[scalanative] object Lower {
           true
         case _ =>
           helixExternName(callee).exists { name =>
-            name == "scalanative_GC_helix_arraycopy_refs" ||
-            name == "scalanative_GC_helix_clone_barrier" ||
-            name == "memcpy" || name == "memmove" || name == "memset" ||
-            name.startsWith("llvm.")
+            name.startsWith("llvm.ctlz.") || name.startsWith("llvm.cttz.") ||
+            name.startsWith("llvm.ctpop.") || name.startsWith("llvm.bswap.") ||
+            name.startsWith("llvm.bitreverse.") ||
+            name.startsWith("llvm.fshl.") || name.startsWith("llvm.fshr.") ||
+            name.startsWith("llvm.abs.") || name.startsWith("llvm.smin.") ||
+            name.startsWith("llvm.smax.") || name.startsWith("llvm.umin.") ||
+            name.startsWith("llvm.umax.") || name.startsWith("llvm.fabs.") ||
+            name.startsWith("llvm.sqrt.") || name.startsWith("llvm.floor.") ||
+            name.startsWith("llvm.ceil.") || name.startsWith("llvm.trunc.") ||
+            name.startsWith("llvm.rint.") || name.startsWith("llvm.round.") ||
+            name.startsWith("llvm.minnum.") || name.startsWith("llvm.maxnum.") ||
+            name.startsWith("llvm.copysign.") ||
+            name.startsWith("llvm.expect.")
           }
       }
 
-    // Whole-program residency & fresh-return scan (closed world):
+    private def isHelixSafepointFreeIntrinsic(callee: nir.Global): Boolean =
+      isHelixReadOnlySafepointFreeIntrinsic(callee) ||
+        helixExternName(callee).exists { name =>
+          name == "scalanative_GC_helix_arraycopy_refs" ||
+          name == "scalanative_GC_helix_clone_barrier" ||
+          name == "memcpy" || name == "memmove" || name == "memset" ||
+          name.startsWith("llvm.")
+        }
+
+    private def isHelixSafepointFreeCallee(callee: nir.Global): Boolean =
+      isHelixSafepointFreeIntrinsic(callee) ||
+        helixSafepointFreeMethods.contains(callee)
+
+    private def isHelixReadOnlySafepointFreeCallee(
+        callee: nir.Global
+    ): Boolean =
+      isHelixReadOnlySafepointFreeIntrinsic(callee) ||
+        helixReadOnlySafepointFreeMethods.contains(callee)
+
+    private def isHelixSafepointFreePrimitiveOp(op: nir.Op): Boolean =
+      op match {
+        case nir.Op.Module(name) =>
+          meta.analysis.infos.get(name).exists {
+            case cls: Class => cls.isConstantModule
+            case _          => false
+          }
+        case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence | _: nir.Op.Elem |
+            _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload |
+            _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.As | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var |
+            _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Method =>
+          true
+        case _ => false
+      }
+
+    private def isHelixHeapWriteOp(op: nir.Op): Boolean = op match {
+      case _: nir.Op.Fieldstore | _: nir.Op.Store | _: nir.Op.Arraystore => true
+      case _                                                             => false
+    }
+
+    /** True iff `defn` is a tiny acyclic straight-line leaf method (`<= 32` NIR instructions) with zero loops, zero heap allocations, zero non-intrinsic calls,
+     *  and zero internal catch handlers. Under Helix GC, omitting the redundant method-entry safepoint poll is sound because execution finishes in O(1) bounded
+     *  steps and returns directly to a caller guarded by entry and backedge yieldpoints, while enabling inter-procedural barrier state preservation across leaf
+     *  helper calls.
+     */
+    private def isHelixStraightLineLeaf(defn: nir.Defn.Define): Boolean = {
+      if (defn.insts.size > 32 ||
+          ExternalThreadEntry.shouldGuard(defn) ||
+          shouldGenerateStackOverflowChecks(defn)) {
+        return false
+      }
+      val labelPos = mutable.LongMap.empty[Int]
+      var pos = 0
+      defn.insts.foreach {
+        case nir.Inst.Label(id, _) =>
+          labelPos(id.id) = pos
+          pos += 1
+        case _ => ()
+      }
+      var curPos = -1
+      var ok = true
+      val it = defn.insts.iterator
+      while (it.hasNext && ok) {
+        it.next() match {
+          case nir.Inst.Label(id, _) =>
+            curPos = labelPos(id.id)
+          case nir.Inst.Let(_, op, unwind) =>
+            if (unwind != nir.Next.None) ok = false
+            else
+              op match {
+                case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                  if (!isHelixReadOnlySafepointFreeIntrinsic(callee))
+                    ok = false
+                case _ =>
+                  if (!isHelixSafepointFreePrimitiveOp(op)) ok = false
+              }
+          case nir.Inst.Jump(nir.Next.Label(target, _)) =>
+            if (labelPos.getOrElse(target.id, -1) <= curPos) ok = false
+          case nir.Inst.If(_, nir.Next.Label(t1, _), nir.Next.Label(t2, _)) =>
+            if (labelPos.getOrElse(t1.id, -1) <= curPos ||
+                labelPos.getOrElse(t2.id, -1) <= curPos) ok = false
+          case nir.Inst.Switch(_, nir.Next.Label(defaultT, _), cases) =>
+            if (labelPos.getOrElse(defaultT.id, -1) <= curPos) ok = false
+            else {
+              val cit = cases.iterator
+              while (cit.hasNext && ok) {
+                cit.next() match {
+                  case nir.Next.Case(_, nir.Next.Label(ct, _)) =>
+                    if (labelPos.getOrElse(ct.id, -1) <= curPos) ok = false
+                  case _ => ok = false
+                }
+              }
+            }
+          case _: nir.Inst.Ret | _: nir.Inst.Unreachable => ()
+          case _                                         => ok = false
+        }
+      }
+      ok
+    }
+
+    // Whole-program residency, safepoint-free callee & fresh-return scan (closed world):
     // 1. `helixNonHeapClasses` / `helixHasZoneAllocatedRefArray`: classes/arrays
     //    that may reside outside the GC heap; complement allows a branchless
     //    2-instruction card mark via `cardTableBias[slot >> 9] = 1`.
@@ -181,7 +293,12 @@ private[scalanative] object Lower {
     //    whose concrete allocated subtypes in the closed world consist strictly
     //    of static off-heap objects (`isConstantModule` or `java.lang.Class`)
     //    or no allocated classes at all -> 0 LVB on loads, 0 SATB/Card on stores.
-    // 3. `helixFreshSatbFreeReturnMethods` / `helixFreshYoungReturnMethods`:
+    // 3. `helixSafepointFreeMethods` / `helixReadOnlySafepointFreeMethods`:
+    //    direct-call methods proven acyclic and 100% safepoint-free (zero
+    //    yieldpoints, allocations, or catch-and-resume handlers) so callers
+    //    keep cached barrier flags, fresh-allocation state, and (for read-only
+    //    callees) final-field caches intact across helper calls.
+    // 4. `helixFreshSatbFreeReturnMethods` / `helixFreshYoungReturnMethods`:
     //    direct-call methods proven to return a freshly allocated (`>= TAMS`)
     //    heap object/array with no intervening safepoint before `Ret` (e.g.
     //    `Arrays.copyOf`, `ObjectArray.alloc`, small factory helpers).
@@ -191,6 +308,8 @@ private[scalanative] object Lower {
       helixHasCustomOffHeapObjects: Boolean,
       helixOffHeapOnlyTypes: Set[nir.Global],
       helixNonLoadAllocatedClasses: Set[nir.Global],
+      helixSafepointFreeMethods: Set[nir.Global],
+      helixReadOnlySafepointFreeMethods: Set[nir.Global],
       helixFreshSatbFreeReturnMethods: Set[nir.Global],
       helixFreshYoungReturnMethods: Set[nir.Global]
     ) = {
@@ -199,6 +318,8 @@ private[scalanative] object Lower {
           Set.empty[nir.Global],
           true,
           true,
+          Set.empty[nir.Global],
+          Set.empty[nir.Global],
           Set.empty[nir.Global],
           Set.empty[nir.Global],
           Set.empty[nir.Global],
@@ -298,6 +419,98 @@ private[scalanative] object Lower {
           case _ => ()
         }
 
+        // Bottom-up inter-procedural safepoint-free callee fixpoint: proves
+        // acyclic direct-call methods with zero yieldpoints, allocations,
+        // catch-and-resume handlers, or non-safepoint-free calls.
+        val safepointFreeCandidates =
+          mutable.ArrayBuffer.empty[nir.Defn.Define]
+        meta.analysis.defns.foreach {
+          case d: nir.Defn.Define
+              if d.insts.length <= 128 &&
+                !ExternalThreadEntry.shouldGuard(d) &&
+                !shouldGenerateStackOverflowChecks(d) &&
+                !shouldGenerateGCYieldPoints(d) =>
+            safepointFreeCandidates += d
+          case _ => ()
+        }
+        val safepointFree = mutable.Set.empty[nir.Global]
+        val readOnlySafepointFree = mutable.Set.empty[nir.Global]
+        def analyzeSafepointFree(d: nir.Defn.Define): (Boolean, Boolean) = {
+          val labelPos = mutable.LongMap.empty[Int]
+          var pos = 0
+          d.insts.foreach {
+            case nir.Inst.Label(id, _) =>
+              labelPos(id.id) = pos
+              pos += 1
+            case _ => ()
+          }
+          var curPos = -1
+          var ok = true
+          var readOnly = true
+          val it = d.insts.iterator
+          while (it.hasNext && ok) {
+            it.next() match {
+              case nir.Inst.Label(id, _) =>
+                curPos = labelPos(id.id)
+              case nir.Inst.Let(_, op, unwind) =>
+                if (unwind != nir.Next.None) ok = false
+                else
+                  op match {
+                    case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                      val calleeSf =
+                        isHelixSafepointFreeIntrinsic(callee) ||
+                          safepointFree.contains(callee)
+                      if (!calleeSf) ok = false
+                      else if (readOnly &&
+                          !(isHelixReadOnlySafepointFreeIntrinsic(callee) ||
+                            readOnlySafepointFree.contains(callee))) {
+                        readOnly = false
+                      }
+                    case _ =>
+                      if (!isHelixSafepointFreePrimitiveOp(op)) ok = false
+                      else if (readOnly && isHelixHeapWriteOp(op)) {
+                        readOnly = false
+                      }
+                  }
+              case nir.Inst.Jump(nir.Next.Label(target, _)) =>
+                if (labelPos.getOrElse(target.id, -1) <= curPos) ok = false
+              case nir.Inst.If(_, nir.Next.Label(t1, _), nir.Next.Label(t2, _)) =>
+                if (labelPos.getOrElse(t1.id, -1) <= curPos ||
+                    labelPos.getOrElse(t2.id, -1) <= curPos) ok = false
+              case nir.Inst.Switch(_, nir.Next.Label(defaultT, _), cases) =>
+                if (labelPos.getOrElse(defaultT.id, -1) <= curPos) ok = false
+                else {
+                  val cit = cases.iterator
+                  while (cit.hasNext && ok) {
+                    cit.next() match {
+                      case nir.Next.Case(_, nir.Next.Label(ct, _)) =>
+                        if (labelPos.getOrElse(ct.id, -1) <= curPos) ok = false
+                      case _ => ok = false
+                    }
+                  }
+                }
+              case _: nir.Inst.Ret | _: nir.Inst.Unreachable => ()
+              case _                                         => ok = false
+            }
+          }
+          (ok, ok && readOnly)
+        }
+        locally {
+          var sfRound = 0
+          var sfChanged = true
+          while (sfChanged && sfRound < 6) {
+            sfChanged = false
+            safepointFreeCandidates.foreach { d =>
+              if (!readOnlySafepointFree.contains(d.name)) {
+                val (isSf, isRo) = analyzeSafepointFree(d)
+                if (isSf && safepointFree.add(d.name)) sfChanged = true
+                if (isRo && readOnlySafepointFree.add(d.name)) sfChanged = true
+              }
+            }
+            sfRound += 1
+          }
+        }
+
         // Bottom-up inter-procedural fresh-return fixpoint: proves methods
         // whose every reachable `Ret` returns a freshly allocated (`>= TAMS`)
         // object/array with no intervening safepoint (e.g. `Arrays.copyOf` ->
@@ -383,7 +596,8 @@ private[scalanative] object Lower {
                         curYoung.clear()
                         curSatb += n
                         if (freshYoungRet.contains(callee)) curYoung += n
-                      } else if (!isHelixSafepointFreeCallee(callee)) {
+                      } else if (!(isHelixSafepointFreeIntrinsic(callee) ||
+                            safepointFree.contains(callee))) {
                         curSatb.clear()
                         curYoung.clear()
                       }
@@ -455,6 +669,8 @@ private[scalanative] object Lower {
           hasCustomOffHeapObj,
           offHeapOnly.toSet,
           nonLoadAllocated.toSet,
+          safepointFree.toSet,
+          readOnlySafepointFree.toSet,
           freshSatbRet.toSet,
           freshYoungRet.toSet
         )
@@ -511,6 +727,7 @@ private[scalanative] object Lower {
       clearHelixSafepointState()
       helixLocalAliases.clear()
       helixBlockOutState.clear()
+      helixSafepointFreeLoopHeaders.clear()
       helixCurrentBlockReachable = false
       helixModuleSlotLocals.clear()
       helixNullCheckOnlyLocals.clear()
@@ -578,6 +795,114 @@ private[scalanative] object Lower {
           }
         }
       }
+
+      // Pre-compute safepoint-free single-entry natural loops so loop headers
+      // with zero safepoints/yieldpoints inside the loop body preserve forward
+      // entry barrier state (cached flags, cardTableBias, fresh objects, and
+      // final fields when the loop does not write the heap).
+      val cfg = currentDefnGraph.get
+      val labelPos = mutable.LongMap.empty[Int]
+      var pos = 0
+      insts.foreach {
+        case nir.Inst.Label(id, _) =>
+          labelPos(id.id) = pos
+          pos += 1
+        case _ => ()
+      }
+      val hasYieldPoints = shouldGenerateGCYieldPoints(defn)
+      cfg.all.foreach { header =>
+        if (!header.isEntry && header.inEdges.size >= 2) {
+          val hPos = labelPos.getOrElse(header.id.id, -1)
+          var hasUnwind = false
+          var hasForward = false
+          val backPreds = mutable.ArrayBuffer.empty[Block]
+          val eit = header.inEdges.iterator
+          while (eit.hasNext && !hasUnwind) {
+            val edge = eit.next()
+            if (edge.next.isInstanceOf[nir.Next.Unwind]) {
+              hasUnwind = true
+            } else {
+              val pPos = labelPos.getOrElse(edge.from.id.id, -1)
+              if (pPos >= hPos) backPreds += edge.from
+              else if (pPos >= 0) hasForward = true
+            }
+          }
+          if (!hasUnwind && hasForward && backPreds.nonEmpty) {
+            val loopBody = mutable.Set[Block](header)
+            val work = mutable.ArrayBuffer.empty[Block]
+            backPreds.foreach { bp =>
+              if (loopBody.add(bp)) work += bp
+            }
+            var wi = 0
+            var validLoop = true
+            while (wi < work.size && validLoop) {
+              val b = work(wi)
+              wi += 1
+              if (b.isEntry) {
+                validLoop = false
+              } else {
+                val pit = b.inEdges.iterator
+                while (pit.hasNext && validLoop) {
+                  val pe = pit.next()
+                  if (pe.next.isInstanceOf[nir.Next.Unwind]) {
+                    validLoop = false
+                  } else if (loopBody.add(pe.from)) {
+                    work += pe.from
+                  }
+                }
+              }
+            }
+            // Verify single-entry dominance and zero safepoints/yieldpoints in loopBody
+            var writesHeap = false
+            val bit = loopBody.iterator
+            while (bit.hasNext && validLoop) {
+              val b = bit.next()
+              if (b ne header) {
+                val pit = b.inEdges.iterator
+                while (pit.hasNext && validLoop) {
+                  val pe = pit.next()
+                  if (!loopBody.contains(pe.from)) validLoop = false
+                }
+              }
+              val bPos = labelPos.getOrElse(b.id.id, -1)
+              val iit = b.insts.iterator
+              while (iit.hasNext && validLoop) {
+                iit.next() match {
+                  case nir.Inst.Let(_, op, unwind) =>
+                    if (unwind != nir.Next.None) validLoop = false
+                    else
+                      op match {
+                        case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                          if (!isHelixSafepointFreeCallee(callee)) {
+                            validLoop = false
+                          } else if (!writesHeap &&
+                              !isHelixReadOnlySafepointFreeCallee(callee)) {
+                            writesHeap = true
+                          }
+                        case _ =>
+                          if (!isHelixSafepointFreePrimitiveOp(op)) {
+                            validLoop = false
+                          } else if (!writesHeap && isHelixHeapWriteOp(op)) {
+                            writesHeap = true
+                          }
+                      }
+                  case nir.Inst.Jump(nir.Next.Label(target, _)) =>
+                    if (hasYieldPoints &&
+                        labelPos.getOrElse(target.id, -1) <= bPos) {
+                      validLoop = false
+                    }
+                  case _: nir.Inst.Throw =>
+                    validLoop = false
+                  case _ => ()
+                }
+              }
+            }
+            if (validLoop) {
+              helixSafepointFreeLoopHeaders(header) = (loopBody.toSet, writesHeap)
+            }
+          }
+        }
+      }
     }
 
     private def canonHelixLocal(v: nir.Val): Option[nir.Local] = v match {
@@ -598,6 +923,7 @@ private[scalanative] object Lower {
     private def restoreHelixStateFromPredecessors(block: Block): Unit = {
       clearHelixSafepointState()
       if (block.isEntry || block.inEdges.isEmpty) return
+      val loopInfo = helixSafepointFreeLoopHeaders.get(block)
       val edges = block.inEdges
       var firstState: HelixBlockState = null
       val predStates = new mutable.ArrayBuffer[HelixBlockState](edges.size)
@@ -605,13 +931,17 @@ private[scalanative] object Lower {
       while (it.hasNext) {
         val edge = it.next()
         if (edge.next.isInstanceOf[nir.Next.Unwind]) return
-        helixBlockOutState.get(edge.from) match {
-          case Some(st) =>
-            if (firstState == null) firstState = st
-            predStates += st
-          case None =>
-            // Backedge or not-yet-lowered predecessor -> reset conservatively
-            return
+        val isSafepointFreeBackedge =
+          loopInfo.exists { case (body, _) => body.contains(edge.from) }
+        if (!isSafepointFreeBackedge) {
+          helixBlockOutState.get(edge.from) match {
+            case Some(st) =>
+              if (firstState == null) firstState = st
+              predStates += st
+            case None =>
+              // Backedge or not-yet-lowered predecessor -> reset conservatively
+              return
+          }
         }
       }
       if (firstState == null) return
@@ -676,7 +1006,8 @@ private[scalanative] object Lower {
       }
 
       // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
-      if (firstState.knownFinalFields.nonEmpty) {
+      val loopWritesHeap = loopInfo.exists(_._2)
+      if (!loopWritesHeap && firstState.knownFinalFields.nonEmpty) {
         firstState.knownFinalFields.foreach {
           case (k, v) =>
             var allSame = true
@@ -1664,10 +1995,19 @@ private[scalanative] object Lower {
             if (helixFreshYoungReturnMethods.contains(callee)) {
               helixFreshYoungObjects += n
             }
+          } else if (isHelixReadOnlySafepointFreeIntrinsic(callee)) {
+            // Pure read-only O(1) intrinsic (no C-ABI register clobber):
+            // preserves all safepoint-free state including cached flags and
+            // known final fields.
+            ()
           } else if (isHelixSafepointFreeCallee(callee)) {
-            // Non-safepoint memory/metadata helper (e.g. arraycopy_refs):
-            // preserves fresh-allocation and cached flag state while
-            // conservatively clearing cached final fields.
+            // Safepoint-free helper call (e.g. arraycopy_refs or acyclic Scala
+            // leaf): preserve fresh-allocation SATB/card elision (zero extra
+            // live values) while clearing cached flags/final fields so callers
+            // never spill callee-saved registers across non-inlined C-ABI calls.
+            helixCachedIsEvac = None
+            helixCachedIsMarking = None
+            helixCachedCardTableBias = None
             helixKnownFinalFields.clear()
           } else {
             clearHelixSafepointState()
@@ -2129,7 +2469,8 @@ private[scalanative] object Lower {
                   case nir.Inst.Jump(_: nir.Next.Label) => true
                   case _                                => false
                 }
-              !sig.isGenerated && (defn.insts.size > 4 || mayContainLoops)
+              !sig.isGenerated && (defn.insts.size > 4 || mayContainLoops) &&
+                !(meta.config.gc == Helix && isHelixStraightLineLeaf(defn))
           }
           lastResult
         }

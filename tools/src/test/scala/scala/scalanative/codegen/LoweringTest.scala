@@ -526,7 +526,16 @@ class LoweringTest extends CodeGenSpec {
            |final class TagHolder(var tag: OffHeapTag)
            |final class Pair(val first: AnyRef, val second: AnyRef)
            |object Main {
-           |  @noinline def sideEffect(): Unit = ()
+           |  var sink: AnyRef = null
+           |  @noinline def sideEffect(): Unit = { sink = new Box(null) }
+           |  @noinline def pureLeafHelper(x: Int): Int = {
+           |    val a = x * 3 + 1
+           |    val b = if (a > 10) a - 4 else a + 7
+           |    b ^ (x >>> 1)
+           |  }
+           |  @noinline def mutatingLeafHelper(b: Box, v: AnyRef): Unit = {
+           |    b.value = v
+           |  }
            |  @noinline def allocFresh(v: AnyRef): Box = new Box(v)
            |  @noinline def allocFreshBranch(cond: Boolean, a: AnyRef, b: AnyRef): Box = {
            |    val box = new Box(null)
@@ -607,6 +616,24 @@ class LoweringTest extends CodeGenSpec {
            |    val b = p.first
            |    a eq b
            |  }
+           |  @noinline def readFinalAcrossPureLeaf(p: Pair, x: Int): Int = {
+           |    val a = p.first
+           |    val r = pureLeafHelper(x)
+           |    val b = p.first
+           |    if (a eq b) r else r + 1
+           |  }
+           |  @noinline def initFreshAcrossPureLeaf(v: AnyRef, x: Int): Box = {
+           |    val box = new Box(null)
+           |    val _ = pureLeafHelper(x)
+           |    box.value = v
+           |    box
+           |  }
+           |  @noinline def readFinalAcrossMutatingLeaf(p: Pair, b: Box, v: AnyRef): Boolean = {
+           |    val a = p.first
+           |    mutatingLeafHelper(b, v)
+           |    val c = p.first
+           |    a eq c
+           |  }
            |  def main(args: Array[String]): Unit = {
            |    val b = allocFresh("a")
            |    val bb = allocFreshBranch(args.length > 0, "x", "y")
@@ -629,6 +656,9 @@ class LoweringTest extends CodeGenSpec {
            |    println(readFinalTwice(p, a2))
            |    println(readTwoFinalsOneFlag(p))
            |    println(readFinalAcrossCall(p))
+           |    println(readFinalAcrossPureLeaf(p, args.length))
+           |    println(initFreshAcrossPureLeaf(b, args.length))
+           |    println(readFinalAcrossMutatingLeaf(p, b, bb))
            |  }
            |}""".stripMargin
     )
@@ -1034,6 +1064,66 @@ class LoweringTest extends CodeGenSpec {
         2,
         countHelixStateFieldLoadsIn(readAcrossCallInsts, 0)
       )
+      val pureLeafInsts = mainMethod(
+        defns,
+        "pureLeafHelper",
+        Seq(nir.Type.Int, nir.Type.Int)
+      )
+      assertFalse(
+        "Helix straight-line leaf helper must omit redundant method-entry GCYield",
+        hasHelixCallIn(pureLeafInsts, "scalanative_GC_yield")
+      )
+      val readAcrossPureLeafInsts = mainMethod(
+        defns,
+        "readFinalAcrossPureLeaf",
+        Seq(nir.Type.Ref(nir.Global.Top("Pair")), nir.Type.Int, nir.Type.Int)
+      )
+      assertEquals(
+        "Non-inlined leaf call reloads evacActive instead of spilling callee-saved registers",
+        2,
+        countHelixStateFieldLoadsIn(readAcrossPureLeafInsts, 0)
+      )
+      val initAcrossPureLeafInsts = mainMethod(
+        defns,
+        "initFreshAcrossPureLeaf",
+        Seq(nir.Rt.Object, nir.Type.Int, nir.Type.Ref(nir.Global.Top("Box")))
+      )
+      assertFalse(
+        "Safepoint-free leaf call must preserve fresh young SATB elision",
+        hasHelixCallIn(
+          initAcrossPureLeafInsts,
+          "scalanative_GC_helix_satb_barrier"
+        )
+      )
+      assertEquals(
+        "Safepoint-free leaf call must preserve fresh young card-mark elision",
+        0,
+        countHelixStateFieldLoadsIn(initAcrossPureLeafInsts, 8) +
+          countHelixStateFieldLoadsIn(initAcrossPureLeafInsts, 7)
+      )
+      val readAcrossMutLeafInsts = mainMethod(
+        defns,
+        "readFinalAcrossMutatingLeaf",
+        Seq(
+          nir.Type.Ref(nir.Global.Top("Pair")),
+          nir.Type.Ref(nir.Global.Top("Box")),
+          nir.Rt.Object,
+          nir.Type.Bool
+        )
+      )
+      assertEquals(
+        "Mutating safepoint-free leaf call reloads evacActive cleanly without callee-saved spills",
+        2,
+        countHelixStateFieldLoadsIn(readAcrossMutLeafInsts, 0)
+      )
+      assertEquals(
+        "Mutating safepoint-free leaf call must conservatively invalidate cached final field",
+        2,
+        countHelixCallsIn(
+          readAcrossMutLeafInsts,
+          "scalanative_GC_helix_load_barrier"
+        )
+      )
       // Under strictExternCallSemantics (PR #5540), scalanative_GC_helix_*
       // helpers must NOT switch the mutator to Unmanaged mid-arraycopy.
       val arrayCopyDefns = defns.collect {
@@ -1168,6 +1258,77 @@ class LoweringTest extends CodeGenSpec {
         "Stores separated by a safepoint-capable call must reload cardTableBias (2 loads)",
         2,
         countHelixStateFieldLoadsIn(acrossSpInsts, 8)
+      )
+    }
+
+    // Safepoint-free natural-loop header state preservation (single-threaded
+    // mode has no backedge GCYield): a loop with zero allocations/calls reuses
+    // the pre-loop cached evacActive flag (1 load total), while a loop with an
+    // allocation must conservatively reload evacActive inside the loop (2 loads).
+    val loopBarrierSources = Map(
+      "Main.scala" ->
+        """|final class Node(val item: AnyRef)
+           |object Main {
+           |  var lastNode: Node = null
+           |  @noinline def scanSafepointFree(arr: Array[AnyRef], seed: Node): Int = {
+           |    val first = seed.item
+           |    var i = 0
+           |    var hits = 0
+           |    while (i < arr.length) {
+           |      if (arr(i) eq first) hits += 1
+           |      i += 1
+           |    }
+           |    hits
+           |  }
+           |  @noinline def scanWithAlloc(arr: Array[AnyRef], seed: Node): Int = {
+           |    val first = seed.item
+           |    var i = 0
+           |    var hits = 0
+           |    while (i < arr.length) {
+           |      val tmp = new Node(arr(i))
+           |      lastNode = tmp
+           |      if (tmp.item eq first) hits += 1
+           |      i += 1
+           |    }
+           |    hits
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val n = new Node(args)
+           |    val arr = new Array[AnyRef](args.length + 1)
+           |    arr(0) = args
+           |    println(scanSafepointFree(arr, n))
+           |    println(scanWithAlloc(arr, n))
+           |  }
+           |}""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = loopBarrierSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMultithreading(false)
+        .withOptimize(true)
+    ) { defns =>
+      val nodeTy = nir.Type.Ref(nir.Global.Top("Node"))
+      val arrTy = nir.Type.Array(nir.Rt.Object)
+      val sfLoopInsts = mainMethod(
+        defns,
+        "scanSafepointFree",
+        Seq(arrTy, nodeTy, nir.Type.Int)
+      )
+      assertEquals(
+        "Safepoint-free natural loop must reuse pre-loop cached evacActive (1 load)",
+        1,
+        countHelixStateFieldLoadsIn(sfLoopInsts, 0)
+      )
+      val allocLoopInsts = mainMethod(
+        defns,
+        "scanWithAlloc",
+        Seq(arrTy, nodeTy, nir.Type.Int)
+      )
+      assertEquals(
+        "Loop containing an allocation must reload evacActive at loop header (2 loads)",
+        2,
+        countHelixStateFieldLoadsIn(allocLoopInsts, 0)
       )
     }
   }
