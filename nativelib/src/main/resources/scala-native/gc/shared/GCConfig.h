@@ -11,6 +11,7 @@
 //   Define                    Environment variable          Value
 //   INITIAL_HEAP_SIZE         GC_INITIAL_HEAP_SIZE          bytes, optional
 //   MAX_HEAP_SIZE             GC_MAXIMUM_HEAP_SIZE          bytes, optional
+//   REGION_SIZE               GC_JADE_REGION_SIZE           bytes, optional
 //   THREAD_HEAP_BLOCK_SIZE    GC_THREAD_HEAP_BLOCK_SIZE     bytes
 //   THREADS                   GC_NPROCS                     int, optional
 //   TIME_RATIO                GC_TIME_RATIO                 double
@@ -78,6 +79,13 @@
     ((size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE)
 #else
 #define GC_CONFIG_MAX_HEAP_SIZE_OR(computed) (computed)
+#endif
+
+#ifdef SCALANATIVE_GC_CONFIG_REGION_SIZE
+#define GC_CONFIG_REGION_SIZE_OR(computed)                                     \
+    ((size_t)SCALANATIVE_GC_CONFIG_REGION_SIZE)
+#else
+#define GC_CONFIG_REGION_SIZE_OR(computed) (computed)
 #endif
 
 #endif // GC_SHARED_CONFIG_H

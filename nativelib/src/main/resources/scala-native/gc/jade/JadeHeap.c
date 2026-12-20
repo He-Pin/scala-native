@@ -70,20 +70,25 @@ static size_t getMemoryLimit(void) {
 }
 
 static uint32_t chooseRegionShift(size_t maxHeapBytes) {
-    size_t envRegionSize = Parse_Env_Or_Default("GC_JADE_REGION_SIZE", 0);
+    size_t configuredRegionSize = Parse_Env_Or_Default(
+        "GC_JADE_REGION_SIZE", GC_CONFIG_REGION_SIZE_OR(0));
     uint32_t shift;
-    if (envRegionSize >= ((size_t)1 << JADE_MIN_REGION_SHIFT)) {
+    if (configuredRegionSize > 0) {
         shift = JADE_MIN_REGION_SHIFT;
         while (shift < JADE_MAX_REGION_SHIFT &&
-               ((size_t)1 << shift) < envRegionSize) {
+               ((size_t)1 << shift) < configuredRegionSize) {
             shift++;
         }
     } else if (maxHeapBytes <= (size_t)256 * 1024 * 1024) {
         shift = 18; // 256 KB
     } else if (maxHeapBytes <= (size_t)16ULL * 1024 * 1024 * 1024) {
         shift = 20; // 1 MB
-    } else {
+    } else if (maxHeapBytes <= (size_t)64ULL * 1024 * 1024 * 1024) {
         shift = 22; // 4 MB
+    } else if (maxHeapBytes <= (size_t)256ULL * 1024 * 1024 * 1024) {
+        shift = 23; // 8 MB
+    } else {
+        shift = 24; // 16 MB (scales up to 128 MB via CRDT_MAX_REGIONS below)
     }
 
     // Ensure maxRegions fits comfortably within 16-bit CRDT region IDs.

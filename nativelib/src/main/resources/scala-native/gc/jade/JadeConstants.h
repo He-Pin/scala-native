@@ -113,11 +113,13 @@
 #define JADE_CRDT_OVERFLOW ((uint32_t)0xFFFFFFFFU)
 #define JADE_CRDT_MAX_REGIONS 65534U
 
-// Region sizing: adaptive default based on max heap size, overridable via
-// GC_JADE_REGION_SIZE. 256 KB minimum region size keeps metadata small and
-// allows fine grouping on small heaps.
+// Region sizing: adaptive default based on max heap size, configurable via
+// GarbageCollectorConfig.withRegionSize / GC_JADE_REGION_SIZE (256 KB .. 128
+// MB). 256 KB minimum keeps metadata small on compact heaps; 128 MB maximum
+// supports multi-terabyte heaps (up to 8 TB with 16-bit CRDT region IDs) and
+// reduces humongous object fragmentation on large-heap services.
 #define JADE_MIN_REGION_SHIFT 18 // 256 KB
-#define JADE_MAX_REGION_SHIFT 24 // 16 MB
+#define JADE_MAX_REGION_SHIFT 27 // 128 MB
 #define JADE_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
 #define JADE_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 

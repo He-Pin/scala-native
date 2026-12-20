@@ -33,11 +33,23 @@ sealed trait GarbageCollectorConfig {
    *
    *  Environment variable: `GC_MAXIMUM_HEAP_SIZE`
    *
-   *  Supported by: Immix, Commix, Boehm, None without multithreading
+   *  Supported by: Immix, Commix, Jade, Boehm, None without multithreading
    *
    *  Default: the size of the physical memory
    */
   def maxHeapSize: Option[MemorySize]
+
+  /** Size of each heap region. Must be a power of 2 between 256 KB and 128 MB
+   *  (e.g. `256.kb`, `1.mb`, `2.mb`, `32.mb`, `128.mb`). Larger regions reduce
+   *  humongous allocations and descriptor overhead on very large heaps.
+   *
+   *  Environment variable: `GC_JADE_REGION_SIZE`
+   *
+   *  Supported by: Jade
+   *
+   *  Default: chosen adaptively by Jade GC based on max heap size
+   */
+  def regionSize: Option[MemorySize]
 
   /** Size of the memory blocks each thread allocates from. A thread maps a new
    *  block when the current one is full, so the size has to be greater than the
@@ -189,6 +201,7 @@ sealed trait GarbageCollectorConfig {
 
   def withInitialHeapSize(value: MemorySize): GarbageCollectorConfig
   def withMaxHeapSize(value: MemorySize): GarbageCollectorConfig
+  def withRegionSize(value: MemorySize): GarbageCollectorConfig
   def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig
   def withThreads(value: Int): GarbageCollectorConfig
   def withTimeRatio(value: Double): GarbageCollectorConfig
@@ -244,6 +257,7 @@ object GarbageCollectorConfig {
   private final case class Impl(
       initialHeapSize: Option[MemorySize] = None,
       maxHeapSize: Option[MemorySize] = None,
+      regionSize: Option[MemorySize] = None,
       threadHeapBlockSize: Option[MemorySize] = None,
       threads: Option[Int] = None,
       timeRatio: Option[Double] = None,
@@ -261,6 +275,7 @@ object GarbageCollectorConfig {
     // format: off
     def withInitialHeapSize(value: MemorySize): GarbageCollectorConfig = copy(initialHeapSize = Some(value))
     def withMaxHeapSize(value: MemorySize): GarbageCollectorConfig = copy(maxHeapSize = Some(value))
+    def withRegionSize(value: MemorySize): GarbageCollectorConfig = copy(regionSize = Some(value))
     def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig = copy(threadHeapBlockSize = Some(value))
     def withThreads(value: Int): GarbageCollectorConfig = copy(threads = Some(value))
     def withTimeRatio(value: Double): GarbageCollectorConfig = copy(timeRatio = Some(value))
@@ -660,6 +675,39 @@ object GarbageCollectorConfig {
         }
     )
 
+    private val minJadeRegionSize = MemorySize.kb(256)
+    private val maxJadeRegionSize = MemorySize.mb(128)
+
+    val regionSize = new Setting[MemorySize](
+      name = "regionSize",
+      envVar = Some("GC_JADE_REGION_SIZE"),
+      define = Some("REGION_SIZE"),
+      supportedBy = Set(GC.jade),
+      default = None,
+      legacyDefine = Some("GC_JADE_REGION_SIZE"),
+      get = _.regionSize,
+      set = (c, v) => edit(c)(_.copy(regionSize = v)),
+      parse = parseSize,
+      encode = encodeSize,
+      validate = (size, ctx) => {
+        val bytes = size.bytes
+        val bounds =
+          if (size < minJadeRegionSize || size > maxJadeRegionSize)
+            Seq(
+              s"of $size must be between $minJadeRegionSize and $maxJadeRegionSize"
+            )
+          else if ((bytes & (bytes - 1L)) != 0L)
+            Seq(s"of $size must be a power of 2")
+          else Nil
+        val fitsMax = ctx.values.maxHeapSize
+          .filter(_.bytes < bytes * 4L)
+          .map(max =>
+            s"of $size is too large for maxHeapSize of $max (requires at least 4 regions)"
+          )
+        heapSize(size, ctx) ++ bounds ++ fitsMax
+      }
+    )
+
     val threadHeapBlockSize = new Setting[MemorySize](
       name = "threadHeapBlockSize",
       envVar = Some("GC_THREAD_HEAP_BLOCK_SIZE"),
@@ -844,6 +892,7 @@ object GarbageCollectorConfig {
     val all: Seq[Setting[_]] = Seq(
       initialHeapSize,
       maxHeapSize,
+      regionSize,
       threadHeapBlockSize,
       threads,
       timeRatio,

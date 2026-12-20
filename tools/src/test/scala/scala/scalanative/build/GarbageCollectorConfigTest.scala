@@ -625,4 +625,67 @@ class GarbageCollectorConfigTest {
     assertEquals(LogLevel.Off, LogLevel("NONE"))
     assertThrows(classOf[IllegalArgumentException], () => LogLevel("trace"))
   }
+
+  @Test def jadeRegionSize(): Unit = {
+    for (size <- Seq(256.kb, 512.kb, 1.mb, 2.mb, 32.mb, 64.mb, 128.mb)) {
+      val resolved = resolve(GC.jade)(_.withRegionSize(size))
+      assertValid(resolved)
+      assertEquals(Some(size), resolved.values.regionSize)
+      assertTrue(
+        resolved.defines.contains(
+          s"SCALANATIVE_GC_CONFIG_REGION_SIZE=${size.bytes}ULL"
+        )
+      )
+    }
+
+    // Large heap with 32 MB regions is valid
+    val large = resolve(GC.jade)(
+      _.withInitialHeapSize(1.gb).withMaxHeapSize(64.gb).withRegionSize(32.mb)
+    )
+    assertValid(large)
+    assertEquals(Some(32.mb), large.values.regionSize)
+
+    // Environment variable and legacy -D define work
+    val fromEnv = resolve(GC.jade, env = Map("GC_JADE_REGION_SIZE" -> "32m"))(
+      identity
+    )
+    assertValid(fromEnv)
+    assertEquals(Some(32.mb), fromEnv.values.regionSize)
+
+    val fromDefine = resolve(
+      GC.jade,
+      compileOptions = Seq("-DGC_JADE_REGION_SIZE=64m")
+    )(identity)
+    assertValid(fromDefine)
+    assertEquals(Some(64.mb), fromDefine.values.regionSize)
+
+    // Experimental GC accepts regionSize
+    assertValid(resolve(GC.experimental)(_.withRegionSize(32.mb)))
+
+    // Unsupported GCs reject explicit regionSize
+    for (gc <- Seq(GC.immix, GC.commix, GC.boehm, GC.none)) {
+      assertIssue(
+        resolve(gc)(_.withRegionSize(2.mb)),
+        s"regionSize is not supported by $gc GC"
+      )
+    }
+
+    // Bounds, power-of-2, and maxHeapSize >= 4 * regionSize validation
+    assertIssue(
+      resolve(GC.jade)(_.withRegionSize(128.kb)),
+      "must be between 256k and 128m"
+    )
+    assertIssue(
+      resolve(GC.jade)(_.withRegionSize(256.mb)),
+      "must be between 256k and 128m"
+    )
+    assertIssue(
+      resolve(GC.jade)(_.withRegionSize(3.mb)),
+      "must be a power of 2"
+    )
+    assertIssue(
+      resolve(GC.jade)(_.withMaxHeapSize(64.mb).withRegionSize(32.mb)),
+      "requires at least 4 regions"
+    )
+  }
 }
