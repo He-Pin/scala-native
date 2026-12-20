@@ -247,6 +247,18 @@ object GC {
       count: RawSize
   ): Unit = extern
 
+  /** Jade GC fused fast-path allocation + barrier-aware copy for
+   *  `Arrays.copyOf` / `copyOfRange` on reference arrays.
+   */
+  @name("scalanative_GC_jade_copy_of_refs")
+  private[runtime] def copyOfRefs[T <: Array[_]](
+      cls: Class[T],
+      srcObj: RawPtr,
+      srcPos: RawSize,
+      copyLen: RawSize,
+      newLen: RawSize
+  ): RawPtr = extern
+
   /** Jade GC post-clone barrier for shallow object copies. */
   @noinline
   @name("scalanative_GC_jade_clone_barrier")

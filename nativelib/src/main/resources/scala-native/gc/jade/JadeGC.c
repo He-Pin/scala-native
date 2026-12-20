@@ -59,7 +59,8 @@ NOINLINE void scalanative_GC_init(void) {
 #define JADE_ALLOC_MAYBE_NOINLINE
 #endif
 
-static NOINLINE void jadePublishSpecialSlow(Object *obj, Rtti *info) {
+static JADE_BARRIER_SLOW_PATH NOINLINE void jadePublishSpecialSlow(Object *obj,
+                                                                   Rtti *info) {
     if (JadeObject_IsIntrinsicPinned(info)) {
         uint32_t rIdx = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)obj);
         if (JadeBitmap_SetAtomic(
@@ -109,10 +110,7 @@ JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
             return (void *)obj;
         }
     }
-    if (size > jadeHeap.regionSize / 2) {
-        return JadeHeap_AllocLarge(&jadeHeap, info, size);
-    }
-    return JadeHeap_AllocSmall(&jadeHeap, info, size);
+    return JadeHeap_AllocSlow(info, size);
 }
 
 JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
@@ -123,29 +121,88 @@ JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
 
 JADE_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
-    size_t size;
-    if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
-                 __builtin_add_overflow(size, (size_t)info->size, &size) ||
-                 size > jadeHeap.heapMaxBytes)) {
-        JadeCollector_CollectFullSTW(&jadeHeap, true, true);
-        JadeHeap_ThrowOutOfMemory(&jadeHeap);
-    }
-    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
-    MutatorThread *self = currentMutatorThread;
-    if (LIKELY(self != NULL)) {
-        uintptr_t cur = self->tlab.cursor;
-        uintptr_t limit = self->tlab.limit;
-        if (LIKELY(size >= JADE_ALLOC_ALIGNMENT && size <= limit - cur)) {
-            __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
-            __builtin_prefetch((void *)(cur + 288), 0, 3);
-            ArrayHeader *arr = (ArrayHeader *)cur;
-            arr->length = (int32_t)length;
-            arr->stride = (int32_t)stride;
-            jadeFastPublish((Object *)arr, info);
-            return (void *)arr;
+    // Only arrays within JADE_TLAB_MAX_REFILL (64KB) can fit in a TLAB.
+    // Guarding length <= 8192 && stride <= 8 avoids 128-bit mul/add overflow
+    // checks on the fast path while guaranteeing size <= 65560.
+    if (LIKELY(length <= 8192 && stride <= 8)) {
+        size_t size = Jade_AlignUp(sizeof(ArrayHeader) + length * stride,
+                                   JADE_ALLOC_ALIGNMENT);
+        MutatorThread *self = currentMutatorThread;
+        if (LIKELY(self != NULL)) {
+            uintptr_t cur = self->tlab.cursor;
+            uintptr_t limit = self->tlab.limit;
+            if (LIKELY(size <= limit - cur)) {
+                __atomic_store_n(&self->tlab.cursor, cur + size,
+                                 __ATOMIC_RELAXED);
+                __builtin_prefetch((void *)(cur + 288), 0, 3);
+                ArrayHeader *arr = (ArrayHeader *)cur;
+                arr->length = (int32_t)length;
+                arr->stride = (int32_t)stride;
+                Object_SetRtti((Object *)arr, info);
+                // BlobArray (the only intrinsically pinned array type) extends
+                // Array[Byte] (stride == 1). Checking stride == 1 first lets
+                // LTO constant-fold away the flags check for non-Byte arrays.
+                if (UNLIKELY(stride == 1 &&
+                             JadeObject_IsIntrinsicPinned(info))) {
+                    jadePublishSpecialSlow((Object *)arr, info);
+                }
+                return (void *)arr;
+            }
         }
     }
-    return JadeHeap_AllocArray(&jadeHeap, info, length, stride, size);
+    return JadeHeap_AllocArraySlow(info, length, stride);
+}
+
+GC_ALLOC_INLINE void *
+scalanative_GC_jade_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
+                                 size_t copyLen, size_t newLen) {
+    // Fused fast path for Arrays.copyOf / copyOfRange on ObjectArray:
+    // newLen <= 1024 guarantees size <= 8216B (<< 64KB TLAB, strictly Young,
+    // never humongous, never BlobArray, zeroed >= TAMS).
+    if (LIKELY(newLen <= 1024)) {
+        size_t size =
+            Jade_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(uintptr_t),
+                         JADE_ALLOC_ALIGNMENT);
+        MutatorThread *self = currentMutatorThread;
+        if (LIKELY(self != NULL)) {
+            uintptr_t cur = self->tlab.cursor;
+            uintptr_t limit = self->tlab.limit;
+            if (LIKELY(size <= limit - cur)) {
+                __atomic_store_n(&self->tlab.cursor, cur + size,
+                                 __ATOMIC_RELAXED);
+                __builtin_prefetch((void *)(cur + 288), 0, 3);
+                ArrayHeader *arr = (ArrayHeader *)cur;
+                arr->length = (int32_t)newLen;
+                arr->stride = (int32_t)sizeof(uintptr_t);
+                Object_SetRtti((Object *)arr, arrcls);
+                if (LIKELY(copyLen > 0)) {
+                    const JadeBarrierState *st = &scalanative_GC_jade_state;
+                    uint8_t evacActive = atomic_load_explicit(
+                        (_Atomic(uint8_t) *)&st->evacActive,
+                        memory_order_relaxed);
+                    uintptr_t *dstSlots = (uintptr_t *)(arr + 1);
+                    const uintptr_t *srcSlots =
+                        (const uintptr_t *)((const ArrayHeader *)srcObj + 1) +
+                        srcPos;
+                    if (LIKELY(evacActive == 0 && copyLen <= 8)) {
+                        size_t i = 0;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#endif
+                        do {
+                            dstSlots[i] = srcSlots[i];
+                            i++;
+                        } while (i < copyLen);
+                    } else {
+                        JadeBarrier_CopyRefsFreshSlow(
+                            dstSlots, (void *)srcSlots, copyLen, evacActive);
+                    }
+                }
+                return (void *)arr;
+            }
+        }
+    }
+    return JadeHeap_CopyOfRefsSlow(arrcls, srcObj, srcPos, copyLen, newLen);
 }
 
 void scalanative_GC_collect(void) {

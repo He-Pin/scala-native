@@ -673,14 +673,26 @@ static void test_barriers_cas_and_arraycopy(void) {
     assert((TestNode *)atomic_load(&hSlots[3]) == desired);
     assert((TestNode *)atomic_load(&hSlots[4]) == moved);
 
+    // 3b. Fused copy_of_refs with evac_active==1 forwards CSet refs cleanly.
+    atomic_store(&hSlots[2], (uintptr_t)orig);
+    ArrayHeader *freshArr = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+        objArrayRtti, (void *)holder, 2, 3, 8);
+    assert(freshArr->length == 8);
+    assert(freshArr->stride == (int32_t)sizeof(uintptr_t));
+    _Atomic(uintptr_t) *freshSlots = (_Atomic(uintptr_t) *)(freshArr + 1);
+    assert((TestNode *)atomic_load(&freshSlots[0]) == moved);
+    assert((TestNode *)atomic_load(&freshSlots[1]) == desired);
+    assert((TestNode *)atomic_load(&freshSlots[2]) == moved);
+    assert(atomic_load(&freshSlots[3]) == 0);
+
     // Clean up manual CSet test state & test evac_active==0 fast paths.
     jadeHeap.csetTable[origRegion] = JADE_CSET_NONE;
     atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_jade_evac_active,
                           0, memory_order_release);
     JadeWorkQueue_Clear(&jadeHeap.youngWorkQueue);
 
-    // 4. evac_active==0 fast paths (memmove arraycopy_refs & O(1)
-    // clone_barrier)
+    // 4. evac_active==0 fast paths (arraycopy_refs, copy_of_refs small/0-len/
+    // large/TLAB-miss slow path, and O(1) clone_barrier)
     assert(scalanative_GC_jade_load_barrier_fast(moved, (void *)&hSlots[2]) ==
            moved);
     scalanative_GC_jade_arraycopy_refs((void *)&hSlots[4], (void *)&hSlots[2],
@@ -688,6 +700,38 @@ static void test_barriers_cas_and_arraycopy(void) {
     assert((TestNode *)atomic_load(&hSlots[4]) == moved);
     assert((TestNode *)atomic_load(&hSlots[5]) == desired);
     assert((TestNode *)atomic_load(&hSlots[6]) == moved);
+    ArrayHeader *freshFast = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+        objArrayRtti, (void *)holder, 4, 3, 8);
+    assert(freshFast->length == 8);
+    _Atomic(uintptr_t) *freshFastSlots = (_Atomic(uintptr_t) *)(freshFast + 1);
+    assert((TestNode *)atomic_load(&freshFastSlots[0]) == moved);
+    assert((TestNode *)atomic_load(&freshFastSlots[1]) == desired);
+    assert((TestNode *)atomic_load(&freshFastSlots[2]) == moved);
+    assert(atomic_load(&freshFastSlots[7]) == 0);
+    // 0-length & copyLen==0 edge case
+    ArrayHeader *freshEmpty = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+        objArrayRtti, (void *)holder, 0, 0, 0);
+    assert(freshEmpty->length == 0);
+    // Large array slow path (> 1024 elements -> JadeHeap_CopyOfRefsSlow)
+    ArrayHeader *freshLarge = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+        objArrayRtti, (void *)holder, 4, 3, 2048);
+    assert(freshLarge->length == 2048);
+    _Atomic(uintptr_t) *freshLargeSlots =
+        (_Atomic(uintptr_t) *)(freshLarge + 1);
+    assert((TestNode *)atomic_load(&freshLargeSlots[0]) == moved);
+    assert((TestNode *)atomic_load(&freshLargeSlots[1]) == desired);
+    assert((TestNode *)atomic_load(&freshLargeSlots[2]) == moved);
+    assert(atomic_load(&freshLargeSlots[2047]) == 0);
+    // Force TLAB exhaustion into JadeHeap_CopyOfRefsSlow for small array
+    MutatorThread *selfMt = currentMutatorThread;
+    selfMt->tlab.cursor = selfMt->tlab.limit;
+    ArrayHeader *freshSlow = (ArrayHeader *)scalanative_GC_jade_copy_of_refs(
+        objArrayRtti, (void *)holder, 4, 3, 6);
+    assert(freshSlow->length == 6);
+    _Atomic(uintptr_t) *freshSlowSlots = (_Atomic(uintptr_t) *)(freshSlow + 1);
+    assert((TestNode *)atomic_load(&freshSlowSlots[0]) == moved);
+    assert((TestNode *)atomic_load(&freshSlowSlots[1]) == desired);
+    assert((TestNode *)atomic_load(&freshSlowSlots[2]) == moved);
     scalanative_GC_jade_clone_barrier((void *)holder, (void *)holder,
                                       sizeof(ArrayHeader) + 8 * sizeof(void *));
     printf("  PASS\n");

@@ -36,9 +36,19 @@ NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
 NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj);
 JADE_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_jade_pin(void *obj);
 // Fast path touches only process-global barrier/heap state (no TLS) and calls
-// NOINLINE jadeArraycopyRefsSlow on the slow path, so LTO may safely inline
-// small non-evacuating reference array copies (e.g. Arrays.copyOf).
+// NOINLINE slow helpers, so LTO may safely inline small non-evacuating
+// reference array copies (e.g. Arrays.copyOf / Array.copy).
 void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count);
+// Fused fast-path allocation + barrier-aware copy for `Arrays.copyOf` /
+// `copyOfRange` on reference arrays.
+void *scalanative_GC_jade_copy_of_refs(Rtti *arrcls, void *srcObj,
+                                       size_t srcPos, size_t copyLen,
+                                       size_t newLen);
+// Slow helper for copying references into a freshly allocated disjoint array
+// (`scalanative_GC_jade_copy_of_refs` / `JadeHeap_CopyOfRefsSlow`).
+JADE_BARRIER_SLOW_PATH NOINLINE void
+JadeBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
+                              uint8_t evacActive);
 NOINLINE void scalanative_GC_jade_clone_barrier(void *dst, void *src,
                                                 size_t size);
 NOINLINE bool scalanative_GC_jade_atomic_cas_intptr(void *slot,

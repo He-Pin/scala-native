@@ -418,6 +418,13 @@ void JadeHeap_RunYoungWeakProcTask(JadeHeap *heap);
 // Object allocation APIs.
 JADE_BARRIER_SLOW_PATH NOINLINE void *
 JadeHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize);
+JADE_BARRIER_SLOW_PATH NOINLINE void *JadeHeap_AllocSlow(Rtti *rtti,
+                                                         size_t alignedSize);
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+JadeHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride);
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+JadeHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
+                        size_t copyLen, size_t newLen);
 void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti, size_t alignedSize);
 void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti, size_t alignedSize);
 void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,

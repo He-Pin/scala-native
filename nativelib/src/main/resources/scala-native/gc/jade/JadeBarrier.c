@@ -538,6 +538,27 @@ static NOINLINE void jadeArraycopyRefsSlow(JadeHeap *heap, void *dst, void *src,
     JadeBarrier_MarkCardsRange(heap, (uintptr_t)dst, count * sizeof(uintptr_t));
 }
 
+static JADE_BARRIER_SLOW_PATH NOINLINE void
+jadeArraycopyRefsLarge(void *dst, void *src, size_t count) {
+    memmove(dst, src, count * sizeof(uintptr_t));
+    JadeBarrier_MarkCardsRange(&jadeHeap, (uintptr_t)dst,
+                               count * sizeof(uintptr_t));
+}
+
+JADE_BARRIER_SLOW_PATH NOINLINE void
+JadeBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
+                              uint8_t evacActive) {
+    if (UNLIKELY(evacActive != 0)) {
+        // Fresh dst is zeroed & >= TAMS (never needs SATB); only evacuate CSet
+        // pointers from src and mark destination cards if dst is humongous.
+        jadeArraycopyRefsSlow(&jadeHeap, dst, src, count, true, false);
+        return;
+    }
+    memcpy(dst, src, count * sizeof(uintptr_t));
+    JadeBarrier_MarkCardsRange(&jadeHeap, (uintptr_t)dst,
+                               count * sizeof(uintptr_t));
+}
+
 void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
     if (count == 0 || dst == src)
         return;
@@ -551,20 +572,30 @@ void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
 
     // Fast path: when neither evacuation nor SATB marking is active, no
     // safepoint can occur inside this C helper; copy small arrays inline using
-    // only the hot barrier-state cache line and use SIMD memmove for larger
-    // copies.
+    // only the hot barrier-state cache line and defer larger copies to the
+    // cold preserve_most SIMD memmove helper.
     if (LIKELY((evacActive | marking) == 0)) {
         if (LIKELY(count <= 8)) {
             uintptr_t *d = (uintptr_t *)dst;
             const uintptr_t *s = (const uintptr_t *)src;
             if (LIKELY(d < s || d >= s + count)) {
-                for (size_t i = 0; i < count; i++) {
+                size_t i = 0;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#endif
+                do {
                     d[i] = s[i];
-                }
+                    i++;
+                } while (i < count);
             } else {
-                for (size_t i = count; i > 0; i--) {
-                    d[i - 1] = s[i - 1];
-                }
+                size_t i = count;
+#if defined(__clang__)
+#pragma clang loop unroll(disable) vectorize(disable)
+#endif
+                do {
+                    i--;
+                    d[i] = s[i];
+                } while (i > 0);
             }
             uintptr_t startAddr = (uintptr_t)dst;
             uintptr_t off = startAddr - st->heapBase;
@@ -583,9 +614,7 @@ void scalanative_GC_jade_arraycopy_refs(void *dst, void *src, size_t count) {
             }
             return;
         }
-        memmove(dst, src, count * sizeof(uintptr_t));
-        JadeBarrier_MarkCardsRange(&jadeHeap, (uintptr_t)dst,
-                                   count * sizeof(uintptr_t));
+        jadeArraycopyRefsLarge(dst, src, count);
         return;
     }
 

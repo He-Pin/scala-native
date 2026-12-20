@@ -4188,15 +4188,13 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
   ): Array[scala.AnyRef] = {
     checkArrayLength(newLength)
     val copyLength = Math.min(newLength, original.length)
-    val ret = new Array[scala.AnyRef](newLength)
     if (LinktimeInfo.gc.isJade) {
-      if (copyLength > 0) {
-        Proxy.GC_Jade_arraycopyObjectArray(ret, original, 0, copyLength)
-      }
+      Proxy.GC_Jade_copyOfObjectArray(original, 0, copyLength, newLength)
     } else {
+      val ret = new Array[scala.AnyRef](newLength)
       System.arraycopy(original, 0, ret, 0, copyLength)
+      ret
     }
-    ret
   }
 
   @inline
@@ -4209,17 +4207,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
     val copyLength = Math.min(retLength, original.length - start)
-    val ret = new Array[scala.AnyRef](retLength)
     if (LinktimeInfo.gc.isJade) {
       if (start < 0 || start > original.length)
         throw new ArrayIndexOutOfBoundsException(start)
-      if (copyLength > 0) {
-        Proxy.GC_Jade_arraycopyObjectArray(ret, original, start, copyLength)
-      }
+      Proxy.GC_Jade_copyOfObjectArray(original, start, copyLength, retLength)
     } else {
+      val ret = new Array[scala.AnyRef](retLength)
       System.arraycopy(original, start, ret, 0, copyLength)
+      ret
     }
-    ret
   }
 
   @inline

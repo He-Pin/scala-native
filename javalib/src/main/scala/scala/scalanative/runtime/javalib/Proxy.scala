@@ -42,37 +42,24 @@ object Proxy {
     Intrinsics.castRawPtrToObject(GC.Jade.weakRefGet(field))
   def GC_Jade_weakRefRefersTo(field: RawPtr, obj: AnyRef): Boolean =
     GC.Jade.weakRefRefersTo(field, obj)
-  @alwaysinline def GC_Jade_arraycopyObjectArray(
-      dst: AnyRef,
-      src: AnyRef,
+  @alwaysinline def GC_Jade_copyOfObjectArray(
+      original: scala.Array[AnyRef],
       srcPos: Int,
-      length: Int
-  ): Unit = {
-    val dstPtr = Intrinsics.elemRawPtr(
-      Intrinsics.castObjectToRawPtr(dst),
-      MemoryLayout.Array.ValuesOffset
-    )
-    val srcPtr =
-      if (srcPos == 0)
-        Intrinsics.elemRawPtr(
-          Intrinsics.castObjectToRawPtr(src),
-          MemoryLayout.Array.ValuesOffset
+      copyLength: Int,
+      newLength: Int
+  ): scala.Array[AnyRef] = {
+    val arrcls = classOf[ObjectArray]
+    Intrinsics
+      .castRawPtrToObject(
+        GC.copyOfRefs(
+          arrcls,
+          Intrinsics.castObjectToRawPtr(original),
+          Intrinsics.castIntToRawSizeUnsigned(srcPos),
+          Intrinsics.castIntToRawSizeUnsigned(copyLength),
+          Intrinsics.castIntToRawSizeUnsigned(newLength)
         )
-      else
-        Intrinsics.elemRawPtr(
-          Intrinsics.castObjectToRawPtr(src),
-          Intrinsics.castLongToRawSize(
-            MemoryLayout.Array.ValuesOffset.toLong +
-              srcPos.toLong * Intrinsics
-                .castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
-                .toLong
-          )
-        )
-    GC.arraycopyRefs(
-      dstPtr,
-      srcPtr,
-      Intrinsics.castIntToRawSizeUnsigned(length)
-    )
+      )
+      .asInstanceOf[scala.Array[AnyRef]]
   }
   @alwaysinline def GC_Jade_identityHashCode(obj: AnyRef): Int =
     if (obj == null) 0

@@ -147,6 +147,13 @@ private[scalanative] object Lower {
         (true, isSmallYoung)
       case Some("scalanative_GC_alloc_large") =>
         (true, false)
+      case Some("scalanative_GC_jade_copy_of_refs") =>
+        val isSmallYoung = args.lift(4).exists {
+          case nir.Val.Size(len) => len >= 0L && len <= 1024L
+          case nir.Val.Int(len)  => len >= 0 && len <= 1024
+          case _                 => false
+        }
+        (true, isSmallYoung)
       case _ =>
         (false, false)
     }

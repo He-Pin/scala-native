@@ -1999,15 +1999,18 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
 
 NOINLINE void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti,
                                    size_t alignedSize) {
-    bool usedTlab = false;
-    volatile Object *obj =
-        (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
-    recordAllocationPublish(heap, currentMutatorThread, (Object *)obj, rtti,
-                            alignedSize, usedTlab);
+    // Drain any pending WeakReference callback BEFORE allocating `obj` so no
+    // GC cycle or safepoint can ever run between allocation and returning to
+    // the caller (preserves Initializing Store Elision and fresh-array Young
+    // invariants).
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         JadeCollector_InvokePendingWeakRefCallback(heap, true);
     }
+    bool usedTlab = false;
+    Object *obj = (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
+    recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,
+                            usedTlab);
     return (void *)obj;
 }
 
@@ -2016,35 +2019,79 @@ JadeHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
     return JadeHeap_AllocSmall(&jadeHeap, rtti, alignedSize);
 }
 
+JADE_BARRIER_SLOW_PATH NOINLINE void *JadeHeap_AllocSlow(Rtti *rtti,
+                                                         size_t alignedSize) {
+    if (alignedSize > jadeHeap.regionSize / 2) {
+        return JadeHeap_AllocLarge(&jadeHeap, rtti, alignedSize);
+    }
+    return JadeHeap_AllocSmall(&jadeHeap, rtti, alignedSize);
+}
+
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+JadeHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
+    size_t size;
+    if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
+                 __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
+                 size > jadeHeap.heapMaxBytes)) {
+        JadeCollector_CollectFullSTW(&jadeHeap, true, true);
+        JadeHeap_ThrowOutOfMemory(&jadeHeap);
+    }
+    size = Jade_AlignUp(size, JADE_ALLOC_ALIGNMENT);
+    return JadeHeap_AllocArray(&jadeHeap, rtti, length, stride, size);
+}
+
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+JadeHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
+                        size_t copyLen, size_t newLen) {
+    // Keep srcObj on the C stack across JadeHeap_AllocArraySlow (which may
+    // trigger a Young or Full GC) so conservative stack scanning pins srcObj's
+    // region, and resolve any prior forwarding word afterward.
+    volatile Object *pinnedSrc = (Object *)srcObj;
+    ArrayHeader *arr = (ArrayHeader *)JadeHeap_AllocArraySlow(
+        arrcls, newLen, sizeof(uintptr_t));
+    if (copyLen > 0) {
+        Object *resolvedSrc =
+            JadeObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
+        uintptr_t *dstSlots = (uintptr_t *)(arr + 1);
+        const uintptr_t *srcSlots =
+            (const uintptr_t *)((const ArrayHeader *)resolvedSrc + 1) + srcPos;
+        uint8_t evacActive = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_jade_state.evacActive,
+            memory_order_relaxed);
+        JadeBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots, copyLen,
+                                      evacActive);
+    }
+    return (void *)arr;
+}
+
 NOINLINE void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti,
                                    size_t alignedSize) {
-    bool usedTlab = false;
-    volatile Object *obj =
-        (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
-    recordAllocationPublish(heap, currentMutatorThread, (Object *)obj, rtti,
-                            alignedSize, usedTlab);
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         JadeCollector_InvokePendingWeakRefCallback(heap, true);
     }
+    bool usedTlab = false;
+    Object *obj = (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
+    recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,
+                            usedTlab);
     return (void *)obj;
 }
 
 NOINLINE void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,
                                    size_t stride, size_t alignedSize) {
-    bool usedTlab = false;
-    volatile ArrayHeader *arr =
-        (ArrayHeader *)allocRawMemory(heap, alignedSize, &usedTlab);
-    // Write length and stride BEFORE publishing in allocBitmap so concurrent GC
-    // threads always observe valid array dimensions.
-    ((ArrayHeader *)arr)->length = (int32_t)length;
-    ((ArrayHeader *)arr)->stride = (int32_t)stride;
-    recordAllocationPublish(heap, currentMutatorThread, (Object *)arr, rtti,
-                            alignedSize, usedTlab);
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         JadeCollector_InvokePendingWeakRefCallback(heap, true);
     }
+    bool usedTlab = false;
+    ArrayHeader *arr =
+        (ArrayHeader *)allocRawMemory(heap, alignedSize, &usedTlab);
+    // Write length and stride BEFORE publishing in allocBitmap so concurrent GC
+    // threads always observe valid array dimensions.
+    arr->length = (int32_t)length;
+    arr->stride = (int32_t)stride;
+    recordAllocationPublish(heap, currentMutatorThread, (Object *)arr, rtti,
+                            alignedSize, usedTlab);
     return (void *)arr;
 }
 
