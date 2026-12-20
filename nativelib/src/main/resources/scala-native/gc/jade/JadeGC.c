@@ -71,31 +71,11 @@ static NOINLINE void jadePublishSpecialSlow(Object *obj, Rtti *info) {
     JadeHeap_RegisterSpecialObject(&jadeHeap, obj);
 }
 
-static INLINE void jadePublishTlabBitmap(MutatorThread *self, Object *obj) {
-    // heapBase is region-aligned (>= 256KB), so (heapBase & 511) == 0 and
-    // ((addr - heapBase) >> 9) * 8 == ((addr >> 6) & ~7) - (heapBase >> 6).
-    uintptr_t addr = (uintptr_t)obj;
-    size_t byteOff = (addr >> 6) & ~((size_t)7U);
-    _Atomic(uint64_t) *word =
-        (_Atomic(uint64_t) *)(self->allocBitmapBias + byteOff);
-    uint64_t mask = 1ULL << ((addr >> 3) & 63U);
-    uint64_t cur = atomic_load_explicit(word, memory_order_relaxed);
-    atomic_store_explicit(word, cur | mask, memory_order_relaxed);
-}
-
-static INLINE void jadeFastPublish(MutatorThread *self, Object *obj,
-                                   Rtti *info) {
+static INLINE void jadeFastPublish(Object *obj, Rtti *info) {
     Object_SetRtti(obj, info);
-    jadePublishTlabBitmap(self, obj);
     if (UNLIKELY(JadeObject_IsIntrinsicPinned(info))) {
         jadePublishSpecialSlow(obj, info);
     }
-}
-
-static INLINE void jadeFastPublishClass(MutatorThread *self, Object *obj,
-                                        Rtti *info) {
-    Object_SetRtti(obj, info);
-    jadePublishTlabBitmap(self, obj);
 }
 
 GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
@@ -108,7 +88,7 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
             __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
             __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
-            jadeFastPublishClass(self, obj, info);
+            Object_SetRtti(obj, info);
             return (void *)obj;
         }
     }
@@ -125,7 +105,7 @@ JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
             __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
             __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
-            jadeFastPublish(self, obj, info);
+            jadeFastPublish(obj, info);
             return (void *)obj;
         }
     }
@@ -161,7 +141,7 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
             ArrayHeader *arr = (ArrayHeader *)cur;
             arr->length = (int32_t)length;
             arr->stride = (int32_t)stride;
-            jadeFastPublish(self, (Object *)arr, info);
+            jadeFastPublish((Object *)arr, info);
             return (void *)arr;
         }
     }

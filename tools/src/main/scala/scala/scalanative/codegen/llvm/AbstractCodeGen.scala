@@ -363,7 +363,10 @@ private[codegen] abstract class AbstractCodeGen(
 
   private def isJadeColdSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_jade_load_barrier" ||
+      mn == "scalanative_GC_jade_load_barrier_fast" ||
       mn == "scalanative_GC_jade_satb_barrier" ||
+      mn == "scalanative_GC_jade_satb_fast" ||
+      mn == "scalanative_GC_jade_card_fast" ||
       mn == "scalanative_GC_jade_pin"
 
   private def callingConvForSymbol(mn: String): ir.CallingConv =

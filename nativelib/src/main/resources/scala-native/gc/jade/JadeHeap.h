@@ -168,6 +168,10 @@ typedef struct JadeHeap {
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
     atomic_uint_fast64_t stalledMutators;
+    // Monotonically flips false -> true on the first region free/recycle.
+    // While false (e.g. Young GC #1), zero stale recycled-region pointers can
+    // exist anywhere in the heap.
+    atomic_bool hasRecycledRegions;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated parallel work queues (PR #5792: prevent cross-queue
@@ -415,8 +419,40 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab);
 
 // Exact object lookup via allocBitmap (supports interior pointers).
 Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr);
+void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap, uint32_t regionId);
+bool JadeHeap_VerifyObjectStartInSlice(JadeHeap *heap, uint32_t regionId,
+                                       const Object *obj);
 void JadeHeap_RegisterSpecialObject(JadeHeap *heap, Object *obj);
 void JadeHeap_RegisterSpecialObjectUnique(JadeHeap *heap, Object *obj);
+
+// Returns true if `obj` is a valid published object start.
+// Old, Survivor, and Humongous regions maintain full per-object allocBitmap
+// coverage; retired Young regions materialize per-object bits on first demand.
+static inline bool JadeHeap_IsValidObjectStart(JadeHeap *heap,
+                                               const Object *obj) {
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (JADE_ALLOC_ALIGNMENT - 1)) != 0 ||
+        !JadeHeap_ContainsAddr(heap, addr)) {
+        return false;
+    }
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
+    if (rIdx >= JadeHeap_CommittedRegions(heap)) {
+        return false;
+    }
+    JadeRegion *r = &heap->regions[rIdx];
+    JadeRegionState st =
+        (JadeRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (st == JADE_REGION_FREE || st == JADE_REGION_RESERVED ||
+        st == JADE_REGION_HUMONGOUS_CONT) {
+        return false;
+    }
+    if (UNLIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+                 JADE_BM_FULL)) {
+        JadeHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+    }
+    return JadeBitmap_Test(&heap->allocBitmap,
+                           JadeHeap_GranuleIndex(heap, addr));
+}
 
 // Custom roots & weak slots.
 bool JadeHeap_AddCustomRoots(JadeHeap *heap, void *low, void *high);

@@ -40,12 +40,10 @@ typedef struct JadeSatbBuffer {
 
 typedef struct JadeMutatorThread {
     // Hot allocation cache line (bytes 0..63):
-    // Young generation TLAB at offset 0 (cursor/limit load in one ldp),
-    // followed by pre-biased allocBitmap pointer (`words - (heapBase >> 6)`)
-    // so fast-path scalanative_GC_alloc_small needs zero global `adrp` and
-    // zero `cur - heapBase` subtraction.
+    // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
+    // Young regions use TLAB-slice anchor bits in allocBitmap so fast-path
+    // scalanative_GC_alloc_small performs zero bitmap RMW instructions.
     JadeAllocBuffer tlab;
-    uintptr_t allocBitmapBias;
     // Per-thread flushed allocated bytes metric (TLAB deltas flushed on
     // refill/retire; exact queries add `tlab.cursor - tlab.spanStart`).
     atomic_uint_least64_t allocatedBytes;

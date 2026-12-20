@@ -18,6 +18,12 @@ typedef enum JadeRegionState {
     JADE_REGION_RESERVED = 6
 } JadeRegionState;
 
+typedef enum JadeRegionBitmapState {
+    JADE_BM_ANCHORS_ONLY = 0,
+    JADE_BM_MATERIALIZING = 1,
+    JADE_BM_FULL = 2
+} JadeRegionBitmapState;
+
 // 64-byte aligned region descriptor: enables shift-based indexing and prevents
 // cross-region false sharing on hot atomic `top` and `liveBytes` fields.
 typedef struct JadeRegion {
@@ -62,6 +68,16 @@ typedef struct JadeRegion {
     // TLAB/humongous allocations lazily zero [cur, min(end, dirtyLimit))
     // outside STW so Finish-Young / Finish-Group pauses never memset pages.
     _Atomic(uintptr_t) dirtyLimit;
+
+    // On-demand allocBitmap materialization state for JADE_REGION_YOUNG:
+    // 0 = 512B TLAB-slice anchor bits only (zero-bitmap alloc_small),
+    // 1 = single GC/LVB thread materializing per-object bits,
+    // 2 = full per-object allocBitmap populated.
+    _Atomic(uint8_t) bitmapState;
+    // Sparse evacuation-verification counter: after 8 hits in an unmaterialized
+    // Young CSet region, switch from per-slice walk to one-time whole-region
+    // bitmap materialization.
+    _Atomic(uint8_t) evacVerifyHits;
 } JadeRegion;
 
 _Static_assert(sizeof(JadeRegion) == 64,

@@ -152,6 +152,12 @@ uintptr_t JadeMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
     __atomic_store_n(&thread->tlab.spanStart, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&thread->tlab.cursor, aligned, __ATOMIC_RELAXED);
     __atomic_store_n(&thread->tlab.spanStart, aligned, __ATOMIC_RELAXED);
+    if (aligned != 0 && aligned < limit) {
+        // Record a fresh 512B-aligned TLAB slice anchor after the zeroed
+        // alignment gap so Young-region linear walks resume cleanly here.
+        JadeBitmap_SetExclusiveRelaxed(
+            &jadeHeap.allocBitmap, JadeHeap_GranuleIndex(&jadeHeap, aligned));
+    }
 #if GC_METRICS_ENABLED
     if (delta > 0ULL) {
         uint64_t prev =
@@ -248,8 +254,6 @@ NOINLINE bool JadeMutatorThread_Register(word_t **stackBottom) {
     if (self == NULL)
         return false;
     currentMutatorThread = self;
-    self->allocBitmapBias =
-        (uintptr_t)jadeHeap.allocBitmap.words - (jadeHeap.heapBase >> 6);
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
     self->stackBottom = stackBottom;

@@ -1278,7 +1278,9 @@ private[scalanative] object Lower {
     // Above this lowered NIR instruction count (e.g. massive static table
     // initializers like 50k-entry arrays), emit branchless 1-call barriers so
     // CFG basic-block count stays linear and LLVM -O2 compiles in milliseconds.
-    private final val JadeInlineBarrierMaxInsts = 4096
+    // Compact 1-branch LVB/SATB gates keep IR small enough to inline across
+    // large optimized interpreter/match loops up to 32k NIR instructions.
+    private final val JadeInlineBarrierMaxInsts = 32768
 
     private def genJadeStateFieldPtr(
         buf: nir.InstructionBuilder,
@@ -1398,18 +1400,18 @@ private[scalanative] object Lower {
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       if (isJadeConstantNonHeap(value)) return
       import buf._
-      if (buf.size > JadeInlineBarrierMaxInsts) {
-        call(GCJadeSatbBarrierSig, GCJadeCardFast, Seq(slotPtr), nir.Next.None)
-        return
-      }
       val sizeTy = nir.Type.Size
       val slotInt = conv(nir.Conv.Ptrtoint, sizeTy, slotPtr, unwind)
       if (guaranteedInHeap) {
+        // Branchless 2-instruction card mark adds zero basic blocks, so always
+        // emit inline regardless of function size.
         val cardIdx = bin(nir.Bin.Lshr, sizeTy, slotInt, nir.Val.Size(9), unwind)
         val cardBias =
           load(nir.Type.Ptr, genJadeStateFieldPtr(buf, GCJadeStateCardTableBiasIdx), unwind)
         val cardPtr = elem(nir.Type.Byte, cardBias, Seq(cardIdx), unwind)
         store(nir.Type.Byte, cardPtr, nir.Val.Byte(1), unwind)
+      } else if (buf.size > JadeInlineBarrierMaxInsts) {
+        call(GCJadeSatbBarrierSig, GCJadeCardFast, Seq(slotPtr), nir.Next.None)
       } else {
         val heapBase = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapBaseIdx), unwind)
         val heapSize = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapSizeIdx), unwind)

@@ -642,6 +642,8 @@ static void initRegionDescriptor(JadeHeap *heap, uint32_t i) {
     r->humongousSpan = 1;
     r->nextFree = UINT32_MAX;
     atomic_init(&r->dirtyLimit, base);
+    atomic_init(&r->bitmapState, JADE_BM_FULL);
+    atomic_init(&r->evacVerifyHits, 0);
 }
 
 void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
@@ -801,6 +803,7 @@ void JadeHeap_Init(JadeHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldGcCount, 0);
     atomic_init(&heap->fullGcCount, 0);
     atomic_init(&heap->stalledMutators, 0);
+    atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->youngPromotedBytes, 0);
     atomic_init(&heap->youngEvacCopiedBytes, 0);
     atomic_init(&heap->weakRefsCollectedPending, false);
@@ -1103,14 +1106,18 @@ void JadeHeap_DecayFreeRegions(JadeHeap *heap) {
     mutex_unlock(&heap->regionLock);
 }
 
-JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
-                                 uint8_t age, bool allowReserve) {
+static JadeRegion *allocRegionImpl(JadeHeap *heap, JadeRegionState newState,
+                                   uint8_t age, bool allowReserve,
+                                   bool allowGrow) {
     mutex_lock(&heap->regionLock);
     uint32_t freeCount =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t minFree = allowReserve ? 0U : JadeHeap_MinFreeReserveRegions(heap);
     if (freeCount <= minFree || heap->freeListHead == UINT32_MAX) {
         mutex_unlock(&heap->regionLock);
+        if (!allowGrow) {
+            return NULL;
+        }
         // Attempt heap growth before giving up.
         uint32_t growBy = JadeHeap_CommittedRegions(heap) / 4;
         if (growBy < 4)
@@ -1146,6 +1153,11 @@ JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
+    atomic_store_explicit(&r->bitmapState,
+                          (newState == JADE_REGION_YOUNG) ? JADE_BM_ANCHORS_ONLY
+                                                          : JADE_BM_FULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&r->evacVerifyHits, 0, memory_order_relaxed);
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
     JadeHeap_AccountRegionStateChange(heap, JADE_REGION_FREE, newState);
     if (newState == JADE_REGION_YOUNG) {
@@ -1155,6 +1167,11 @@ JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
 
     mutex_unlock(&heap->regionLock);
     return r;
+}
+
+JadeRegion *JadeHeap_AllocRegion(JadeHeap *heap, JadeRegionState newState,
+                                 uint8_t age, bool allowReserve) {
+    return allocRegionImpl(heap, newState, age, allowReserve, true);
 }
 
 static bool removeRangeFromFreeListLocked(JadeHeap *heap, uint32_t startId,
@@ -1219,6 +1236,8 @@ JadeRegion *JadeHeap_AllocHumongousRegions(JadeHeap *heap, uint32_t span) {
                                               memory_order_relaxed);
                         r->idleCycles = 0;
                         r->humongousSpan = (k == 0) ? span : 0;
+                        atomic_store_explicit(&r->bitmapState, JADE_BM_FULL,
+                                              memory_order_relaxed);
                         atomic_store_explicit(&r->state, (int)st,
                                               memory_order_release);
                         JadeHeap_AccountRegionStateChange(heap,
@@ -1316,6 +1335,10 @@ void JadeHeap_FreeRegion(JadeHeap *heap, uint32_t regionId) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
+    atomic_store_explicit(&r->bitmapState, JADE_BM_FULL, memory_order_relaxed);
+    atomic_store_explicit(&r->evacVerifyHits, 0, memory_order_relaxed);
+    atomic_store_explicit(&heap->hasRecycledRegions, true,
+                          memory_order_release);
     atomic_store_explicit(&r->state, JADE_REGION_FREE, memory_order_release);
     JadeHeap_AccountRegionStateChange(heap, prevState, JADE_REGION_FREE);
     r->nextFree = heap->freeListHead;
@@ -1343,8 +1366,8 @@ void JadeHeap_FreeHumongous(JadeHeap *heap, uint32_t startRegionId) {
     ((size_t)64U << JADE_BITMAP_GRANULARITY_SHIFT)
 
 static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
-                                   JadeRegion *r, size_t chunkSize,
-                                   bool zeroSlice) {
+                                   JadeRegion *r, size_t minSize,
+                                   size_t chunkSize, bool zeroSlice) {
     size_t alignedChunk = Jade_AlignUp(chunkSize, JADE_ALLOC_BITMAP_WORD_BYTES);
     uintptr_t end = JadeRegion_End(heap->heapBase, heap->regionShift, r->id);
     uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
@@ -1352,6 +1375,8 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
         if (cur >= end)
             return false;
         size_t avail = (size_t)(end - cur);
+        if (avail < minSize)
+            return false;
         size_t take = avail < alignedChunk ? avail : alignedChunk;
         if (atomic_compare_exchange_weak_explicit(&r->top, &cur, cur + take,
                                                   memory_order_acq_rel,
@@ -1360,6 +1385,10 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                 uintptr_t dirty =
                     atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
                 zeroClaimedRange(cur, cur + take, dirty);
+                // Mark the 512B-aligned TLAB slice start as an anchor bit in
+                // allocBitmap so fast-path alloc_small needs zero bitmap RMWs.
+                JadeBitmap_SetExclusiveRelaxed(
+                    &heap->allocBitmap, JadeHeap_GranuleIndex(heap, cur));
             }
             // Write cursor before spanStart (spanStart was cleared by
             // FlushTlabMetrics before refill) so concurrent racy metric readers
@@ -1377,7 +1406,7 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                                         JadeRegionState targetState,
                                         uint8_t targetAge, size_t alignedSize,
                                         size_t refillSize, bool allowReserve,
-                                        bool zeroMemory) {
+                                        bool zeroMemory, bool allowGrow) {
     if (buf != NULL && buf->cursor + alignedSize <= buf->limit) {
         uintptr_t ptr = buf->cursor;
         __atomic_store_n(&buf->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
@@ -1390,13 +1419,14 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
     }
 
     JadeRegion *r =
-        JadeHeap_AllocRegion(heap, targetState, targetAge, allowReserve);
+        allocRegionImpl(heap, targetState, targetAge, allowReserve, allowGrow);
     if (r == NULL) {
         return NULL;
     }
 
     if (buf != NULL) {
-        if (refillBufferFromRegion(heap, buf, r, want, zeroMemory)) {
+        if (refillBufferFromRegion(heap, buf, r, alignedSize, want,
+                                   zeroMemory)) {
             uintptr_t ptr = buf->cursor;
             __atomic_store_n(&buf->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
             return (void *)ptr;
@@ -1410,6 +1440,8 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
             uintptr_t dirty =
                 atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
             zeroClaimedRange(base, base + alignedSize, dirty);
+            JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
+                                           JadeHeap_GranuleIndex(heap, base));
         }
         return (void *)base;
     }
@@ -1464,8 +1496,8 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
             uintptr_t ptr = plab->cursor;
             plab->cursor += alignedSize;
             return (void *)ptr;
-        } else if (refillBufferFromRegion(heap, plab, curR, plabTarget,
-                                          false)) {
+        } else if (refillBufferFromRegion(heap, plab, curR, alignedSize,
+                                          plabTarget, false)) {
             jadePlabAdvanceSize(plab, plabTarget);
             if (plab->cursor + alignedSize <= plab->limit) {
                 uintptr_t ptr = plab->cursor;
@@ -1502,7 +1534,8 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                 atomic_load_explicit(
                     (_Atomic(uint8_t) *)&heap->csetTable[activeId],
                     memory_order_acquire) == JADE_CSET_NONE &&
-                refillBufferFromRegion(heap, plab, ar, want, false)) {
+                refillBufferFromRegion(heap, plab, ar, alignedSize, want,
+                                       false)) {
                 jadePlabAdvanceSize(plab, want);
                 if (plab->cursor + alignedSize <= plab->limit) {
                     uintptr_t ptr = plab->cursor;
@@ -1513,9 +1546,9 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
         }
     }
 
-    void *res =
-        allocFromBufferOrNewRegion(heap, plab, targetState, targetAge,
-                                   alignedSize, want, allowReserve, false);
+    void *res = allocFromBufferOrNewRegion(heap, plab, targetState, targetAge,
+                                           alignedSize, want, allowReserve,
+                                           false, true);
     if (res != NULL && plab != NULL) {
         jadePlabAdvanceSize(plab, want);
         if (activeSlot != NULL && plab->regionId != UINT32_MAX) {
@@ -1566,15 +1599,12 @@ static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,
                                     Object *obj, Rtti *rtti, size_t alignedSize,
                                     bool usedTlab) {
     Object_SetRtti(obj, rtti);
-    // Publish object in allocBitmap. Mutator TLAB slices are 512B-aligned
-    // (disjoint 64-bit bitmap words) and never scanned concurrently while
-    // active (all TLABs are retired at STW and post-TAMS regions are skipped),
-    // so TLAB allocations use relaxed store ordering with zero stlr fences.
-    // Non-TLAB (Humongous / unattached) allocations keep full release ordering.
+    // Young TLAB slices record a single 512B-aligned anchor bit in allocBitmap
+    // on refill, so per-object TLAB allocations need zero bitmap writes.
+    // Non-TLAB (Humongous / unattached) allocations publish per-object bits
+    // with release ordering.
     size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)obj);
-    if (LIKELY(usedTlab && self != NULL)) {
-        JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap, granule);
-    } else {
+    if (UNLIKELY(!usedTlab || self == NULL)) {
         atomic_thread_fence(memory_order_release);
         JadeBitmap_SetAtomic(&heap->allocBitmap, granule);
 #if GC_METRICS_ENABLED
@@ -1646,16 +1676,28 @@ static void waitBgProgressSlice(JadeHeap *heap, long waitNs) {
 }
 
 static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
-    // Paper Section 4.3: Mutator stall triggers Chasing Mode to burst GC
-    // workers across all CPU cores while running concurrent Young/Old cycles
-    // before ever resorting to Fallback STW Full GC.
-    atomic_fetch_add_explicit(&heap->stalledMutators, 1, memory_order_acq_rel);
-    JadeHeap_EnterChasingMode(heap);
+    // Paper Section 4.3: Sustained or multi-mutator stalls trigger Chasing Mode
+    // to burst GC workers across CPU cores while running concurrent Young/Old
+    // cycles before ever resorting to Fallback STW Full GC. Defer Chasing Mode
+    // on a single-mutator first-step handoff so short ephemeral Young cycles
+    // avoid unnecessary thread wakeups and context-switch storms.
+    uint32_t prevStalled = atomic_fetch_add_explicit(&heap->stalledMutators, 1,
+                                                     memory_order_acq_rel);
+    bool enteredChasing = false;
+    if (prevStalled > 0U ||
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+        JadeHeap_EnterChasingMode(heap);
+        enteredChasing = true;
+    }
 
     bool triedFreshOldThisStall = false;
     for (int step = 0;
          step < 96 && !hasFreeRegionsForMutator(heap, minRegionsNeeded);
          step++) {
+        if (step >= 1 && !enteredChasing) {
+            JadeHeap_EnterChasingMode(heap);
+            enteredChasing = true;
+        }
         bool yActive =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
         bool oActive =
@@ -1707,7 +1749,8 @@ static void handleAllocationStall(JadeHeap *heap, uint32_t minRegionsNeeded) {
     }
 
     if (atomic_fetch_sub_explicit(&heap->stalledMutators, 1,
-                                  memory_order_acq_rel) == 1) {
+                                  memory_order_acq_rel) == 1 &&
+        enteredChasing) {
         JadeHeap_LeaveChasingMode(heap);
     }
 }
@@ -1759,10 +1802,15 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
+    atomic_store_explicit(&r->bitmapState, JADE_BM_ANCHORS_ONLY,
+                          memory_order_relaxed);
+    atomic_store_explicit(&r->evacVerifyHits, 0, memory_order_relaxed);
     atomic_store_explicit(&r->state, JADE_REGION_YOUNG, memory_order_release);
     atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
     zeroClaimedRange(
         base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed));
+    JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
+                                   JadeHeap_GranuleIndex(heap, base));
 
     JadeMutatorThread_FlushTlabMetrics(self);
     __atomic_store_n(&self->tlab.cursor, base, __ATOMIC_RELAXED);
@@ -1866,7 +1914,8 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
             atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
                 memory_order_acquire) == JADE_CSET_NONE &&
-            refillBufferFromRegion(heap, tlab, r, refillSize, true)) {
+            refillBufferFromRegion(heap, tlab, r, alignedSize, refillSize,
+                                   true)) {
             if (tlab->cursor + alignedSize <= tlab->limit) {
                 uintptr_t ptr = tlab->cursor;
                 __atomic_store_n(&tlab->cursor, ptr + alignedSize,
@@ -1885,9 +1934,9 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
         // Keep allowReserve=false for mutator TLABs so
         // JADE_MIN_FREE_RESERVE_REGIONS remain available for
         // evacuation/compaction when the heap fills up.
-        void *mem =
-            allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
-                                       alignedSize, refillSize, false, true);
+        void *mem = allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
+                                               alignedSize, refillSize, false,
+                                               true, true);
         if (mem != NULL) {
             *outUsedTlab = (tlab != NULL);
             return mem;
@@ -1902,8 +1951,9 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
         }
     }
 
-    void *finalMem = allocFromBufferOrNewRegion(
-        heap, tlab, JADE_REGION_YOUNG, 0, alignedSize, refillSize, false, true);
+    void *finalMem =
+        allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
+                                   alignedSize, refillSize, false, true, true);
     if (finalMem != NULL) {
         *outUsedTlab = (tlab != NULL);
         return finalMem;
@@ -1966,6 +2016,151 @@ NOINLINE void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,
 // =============================================================================
 // Exact Object Lookup via AllocBitmap (supports conservative interior pointers)
 // =============================================================================
+static inline size_t jadeSafeAlignedObjectSize(const Object *obj, uintptr_t h) {
+    size_t sz;
+    if (JadeObject_IsForwardedWord(h)) {
+        const Object *fwd = JadeObject_ForwardedAddr(h);
+        uintptr_t fh = JadeObject_LoadHeaderAcquire(fwd);
+        sz = JadeObject_SizeFromHeader(fwd, fh);
+    } else {
+        sz = JadeObject_SizeFromHeader(obj, h);
+    }
+    if (sz < sizeof(ObjectHeader)) {
+        sz = sizeof(ObjectHeader);
+    }
+    return Jade_AlignUp(sz, JADE_ALLOC_ALIGNMENT);
+}
+
+static inline void jadeCpuPause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#else
+    thread_yield();
+#endif
+}
+
+static void materializeYoungRegionBitmapLocked(JadeHeap *heap,
+                                               uint32_t regionId) {
+    JadeRegion *r = &heap->regions[regionId];
+    uintptr_t base =
+        JadeRegion_Base(heap->heapBase, heap->regionShift, regionId);
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
+    if (top <= base)
+        return;
+
+    size_t gCur = JadeHeap_GranuleIndex(heap, base);
+    size_t gTop = JadeHeap_GranuleIndex(heap, top);
+    size_t anchorG = 0;
+    while (gCur < gTop &&
+           JadeBitmap_FindNextSet(&heap->allocBitmap, gCur, gTop, &anchorG)) {
+        uintptr_t anchorAddr = JadeHeap_AddrForGranule(heap, anchorG);
+        uintptr_t p = anchorAddr;
+        size_t curWordIdx = SIZE_MAX;
+        uint64_t curWordMask = 0ULL;
+
+        while (p < top) {
+            const Object *curObj = (const Object *)p;
+            uintptr_t h = JadeObject_LoadHeaderRelaxed(curObj);
+            if (h == 0) {
+                if (p == anchorAddr) {
+                    // Empty TLAB/snapshot anchor with no object written; clear
+                    // so subsequent bitmap scans never read a zero header.
+                    JadeBitmap_ClearBitAtomic(&heap->allocBitmap, anchorG);
+                }
+                break;
+            }
+            if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
+                atomic_thread_fence(memory_order_acquire);
+            }
+            size_t g = JadeHeap_GranuleIndex(heap, p);
+            size_t wIdx = g >> 6;
+            uint64_t bit = 1ULL << (g & 63U);
+            if (wIdx == curWordIdx) {
+                curWordMask |= bit;
+            } else {
+                if (curWordMask != 0ULL) {
+                    atomic_fetch_or_explicit(
+                        &heap->allocBitmap.words[curWordIdx], curWordMask,
+                        memory_order_release);
+                }
+                curWordIdx = wIdx;
+                curWordMask = bit;
+            }
+            p += jadeSafeAlignedObjectSize(curObj, h);
+        }
+        if (curWordMask != 0ULL) {
+            atomic_fetch_or_explicit(&heap->allocBitmap.words[curWordIdx],
+                                     curWordMask, memory_order_release);
+        }
+        if (p >= top)
+            break;
+        uintptr_t nextBoundary =
+            Jade_AlignUp(p + JADE_ALLOC_ALIGNMENT, JADE_CARD_SIZE);
+        if (nextBoundary >= top)
+            break;
+        gCur = JadeHeap_GranuleIndex(heap, nextBoundary);
+    }
+}
+
+bool JadeHeap_VerifyObjectStartInSlice(JadeHeap *heap, uint32_t regionId,
+                                       const Object *obj) {
+    JadeRegion *r = &heap->regions[regionId];
+    uintptr_t base =
+        JadeRegion_Base(heap->heapBase, heap->regionShift, regionId);
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
+    uintptr_t addr = (uintptr_t)obj;
+    if (addr < base || addr >= top) {
+        return false;
+    }
+    size_t minGranule = JadeHeap_GranuleIndex(heap, base);
+    size_t targetGranule = JadeHeap_GranuleIndex(heap, addr);
+    size_t foundGranule = 0;
+    if (!JadeBitmap_FindPrevSet(&heap->allocBitmap, minGranule, targetGranule,
+                                &foundGranule)) {
+        return false;
+    }
+    uintptr_t p = JadeHeap_AddrForGranule(heap, foundGranule);
+    while (p <= addr && p < top) {
+        const Object *curObj = (const Object *)p;
+        uintptr_t h = JadeObject_LoadHeaderRelaxed(curObj);
+        if (h == 0) {
+            return false;
+        }
+        if (p == addr) {
+            return true;
+        }
+        if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
+            atomic_thread_fence(memory_order_acquire);
+        }
+        p += jadeSafeAlignedObjectSize(curObj, h);
+    }
+    return false;
+}
+
+void JadeHeap_EnsureRegionBitmapMaterialized(JadeHeap *heap,
+                                             uint32_t regionId) {
+    JadeRegion *r = &heap->regions[regionId];
+    if (LIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
+               JADE_BM_FULL)) {
+        return;
+    }
+    uint8_t expected = JADE_BM_ANCHORS_ONLY;
+    if (atomic_compare_exchange_strong_explicit(
+            &r->bitmapState, &expected, JADE_BM_MATERIALIZING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        materializeYoungRegionBitmapLocked(heap, regionId);
+        atomic_store_explicit(&r->bitmapState, JADE_BM_FULL,
+                              memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+           JADE_BM_FULL) {
+        jadeCpuPause();
+    }
+}
+
 Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr) {
     if (!JadeHeap_ContainsAddr(heap, addr))
         return NULL;
@@ -2024,17 +2219,34 @@ Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr) {
         return NULL;
     }
 
+    if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+        JADE_BM_FULL) {
+        uintptr_t p = JadeHeap_AddrForGranule(heap, foundGranule);
+        while (p <= alignedAddr && p < regionTop) {
+            const Object *curObj = (const Object *)p;
+            uintptr_t h = JadeObject_LoadHeaderRelaxed(curObj);
+            if (h == 0) {
+                return NULL;
+            }
+            if (UNLIKELY(JadeObject_IsForwardedWord(h))) {
+                atomic_thread_fence(memory_order_acquire);
+            }
+            size_t sz = jadeSafeAlignedObjectSize(curObj, h);
+            if (addr < p + sz) {
+                return (Object *)curObj;
+            }
+            p += sz;
+        }
+        return NULL;
+    }
+
     uintptr_t objAddr = JadeHeap_AddrForGranule(heap, foundGranule);
     Object *obj = (Object *)objAddr;
     uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
-    size_t size;
-    if (JadeObject_IsForwardedWord(h)) {
-        Object *fwd = JadeObject_ForwardedAddr(h);
-        uintptr_t fh = JadeObject_LoadHeaderAcquire(fwd);
-        size = JadeObject_SizeFromHeader(fwd, fh);
-    } else {
-        size = JadeObject_SizeFromHeader(obj, h);
+    if (UNLIKELY(h == 0)) {
+        return NULL;
     }
+    size_t size = jadeSafeAlignedObjectSize(obj, h);
 
     return (addr < objAddr + size) ? obj : NULL;
 }

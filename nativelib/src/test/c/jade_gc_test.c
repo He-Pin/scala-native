@@ -2527,9 +2527,8 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     // 1. Verify hot allocation state fits in the first 64-byte cache line.
     assert(sizeof(JadeAllocBuffer) == 32);
     assert(offsetof(JadeMutatorThread, tlab) == 0);
-    assert(offsetof(JadeMutatorThread, allocBitmapBias) == 32);
-    assert(offsetof(JadeMutatorThread, allocatedBytes) == 40);
-    assert(offsetof(JadeMutatorThread, allocBitmapBias) + sizeof(uintptr_t) <=
+    assert(offsetof(JadeMutatorThread, allocatedBytes) == 32);
+    assert(offsetof(JadeMutatorThread, allocatedBytes) + sizeof(uint64_t) <=
            64);
 
 #if GC_METRICS_ENABLED
@@ -2584,12 +2583,110 @@ static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
     assert(b4 == b3);
     assert(scalanative_GC_get_total_allocated_bytes() >= b4);
 
-    printf("  PASS (tlab@0, bitmapBias@32, allocBytes@40, exact deltas: "
-           "small=%lluB refill=%lluB humongous=%lluB postGC=%lluB)\n",
-           (unsigned long long)(b1 - b0), (unsigned long long)(b2 - b1),
-           (unsigned long long)(b3 - b2), (unsigned long long)b4);
+    // 6. Directional regression test (V9b empty TLAB/snapshot anchor scrub):
+    //    (a) align a live Young TLAB without allocating at the new anchor and
+    //        retire immediately, then materialize and assert the empty anchor
+    //        is scrubbed (`h != 0` on all remaining set bits);
+    //    (b) trigger a tail-of-region large-array refill mismatch, then
+    //        materialize and assert zero `h == 0` bits survive.
+    {
+        TestNode *n0 = allocNode(2009999ULL);
+        verifyNode(n0, 2009999ULL);
+        uint32_t rIdx1 = currentMutatorThread->tlab.regionId;
+        assert(rIdx1 != UINT32_MAX);
+        uintptr_t alignedAnchor = JadeMutatorThread_AlignTlabForSnapshot(
+            currentMutatorThread, JADE_CARD_SIZE);
+        assert(alignedAnchor != 0);
+        assert(JadeHeap_FindObjectContaining(&jadeHeap, alignedAnchor) == NULL);
+        JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        JadeHeap_EnsureRegionBitmapMaterialized(&jadeHeap, rIdx1);
+        assert(JadeHeap_FindObjectContaining(&jadeHeap, alignedAnchor) == NULL);
+
+        TestNode *n1 = allocNode(2009998ULL);
+        verifyNode(n1, 2009998ULL);
+        uint32_t rIdx2 = currentMutatorThread->tlab.regionId;
+        assert(rIdx2 != UINT32_MAX);
+        for (int i = 0; i < 6; i++) {
+            ArrayHeader *big = (ArrayHeader *)scalanative_GC_alloc_array(
+                byteArrayRtti, 48 * 1024, 1);
+            assert(big != NULL);
+        }
+        JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        JadeHeap_EnsureRegionBitmapMaterialized(&jadeHeap, rIdx2);
+
+        uint32_t checkRegions[2] = {rIdx1, rIdx2};
+        for (int k = 0; k < 2; k++) {
+            uint32_t rIdx = checkRegions[k];
+            JadeRegion *r = &jadeHeap.regions[rIdx];
+            uintptr_t rBase =
+                JadeRegion_Base(jadeHeap.heapBase, jadeHeap.regionShift, rIdx);
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_acquire);
+            size_t gCur = JadeHeap_GranuleIndex(&jadeHeap, rBase);
+            size_t gEnd = JadeHeap_GranuleIndex(&jadeHeap, rTop);
+            size_t found = 0;
+            size_t validCount = 0;
+            while (JadeBitmap_FindNextSet(&jadeHeap.allocBitmap, gCur, gEnd,
+                                          &found)) {
+                const Object *obj =
+                    (const Object *)JadeHeap_AddrForGranule(&jadeHeap, found);
+                uintptr_t h = JadeObject_LoadHeaderAcquire(obj);
+                assert(h != 0);
+                validCount++;
+                gCur = found + 1;
+            }
+            assert(validCount >= 1);
+        }
+    }
+
+    // 7. Directional regression test (Full STW multi-root in same Young
+    //    region): multiple distinct roots residing in the SAME Young region
+    //    referencing distinct off-region targets must ALL be marked live during
+    //    CollectFullSTW (never skipped by Init-Young's cyclePinned shortcut).
+    {
+        TestNode *targets[4];
+        for (int i = 0; i < 4; i++) {
+            targets[i] = allocNode(2011000ULL + (uint64_t)i);
+            JadeMutatorThread_RetireBuffers(currentMutatorThread);
+        }
+        TestNode *roots[4];
+        for (int i = 0; i < 4; i++) {
+            roots[i] = allocNode(2012000ULL + (uint64_t)i);
+            roots[i]->next = targets[i];
+        }
+        uint32_t rootRegion =
+            JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)roots[0]);
+        for (int i = 1; i < 4; i++) {
+            assert(JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)roots[i]) ==
+                   rootRegion);
+        }
+        void *customRootSlots[4] = {roots[0], roots[1], roots[2], roots[3]};
+        assert(JadeHeap_AddCustomRoots(&jadeHeap, &customRootSlots[0],
+                                       &customRootSlots[4]));
+        for (int i = 0; i < 4; i++) {
+            targets[i] = NULL;
+            roots[i] = NULL;
+        }
+        scrubStackFrame();
+        JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+        for (int i = 0; i < 4; i++) {
+            TestNode *r = (TestNode *)customRootSlots[i];
+            verifyNode(r, 2012000ULL + (uint64_t)i);
+            assert(r->next != NULL);
+            verifyNode(r->next, 2011000ULL + (uint64_t)i);
+        }
+        JadeHeap_RemoveCustomRoots(&jadeHeap, &customRootSlots[0],
+                                   &customRootSlots[4]);
+    }
+
+    printf(
+        "  PASS (tlab@0, allocBytes@32, zero-bitmap alloc_small, empty-anchor "
+        "scrub OK, exact deltas: small=%lluB refill=%lluB humongous=%lluB "
+        "postGC=%lluB)\n",
+        (unsigned long long)(b1 - b0), (unsigned long long)(b2 - b1),
+        (unsigned long long)(b3 - b2), (unsigned long long)b4);
 #else
-    printf("  PASS (tlab@0, heapBase@32, bitmap@40, metrics disabled)\n");
+    printf("  PASS (tlab@0, allocBytes@32, metrics disabled)\n");
 #endif
 }
 

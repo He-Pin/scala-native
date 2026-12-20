@@ -8,6 +8,7 @@
 typedef struct RootScanCtx {
     JadeHeap *heap;
     bool pinRegions;
+    bool skipPinnedYoungRoots;
     JadeRootObjectCallback onRoot;
     void *userCtx;
 } RootScanCtx;
@@ -16,6 +17,31 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
     JadeHeap *heap = ctx->heap;
     if (!JadeHeap_ContainsAddr(heap, word)) {
         return;
+    }
+    if (ctx->pinRegions) {
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, word);
+        if (rIdx < JadeHeap_CommittedRegions(heap)) {
+            JadeRegion *r = &heap->regions[rIdx];
+            if (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) !=
+                0) {
+                if (ctx->onRoot == NULL) {
+                    return;
+                }
+                if (ctx->skipPinnedYoungRoots) {
+                    JadeRegionState st = (JadeRegionState)atomic_load_explicit(
+                        &r->state, memory_order_relaxed);
+                    if (st == JADE_REGION_YOUNG ||
+                        st == JADE_REGION_YOUNG_SURVIVOR) {
+                        // Init-Young STW marks every populated card of every
+                        // cycle-pinned Young/Survivor region dirty for parallel
+                        // workerYoungEvac scanning, so redundant
+                        // FindObjectContaining walks on static/stack pointers
+                        // into the same already-pinned region are unnecessary.
+                        return;
+                    }
+                }
+            }
+        }
     }
     Object *obj = JadeHeap_FindObjectContaining(heap, word);
     if (obj == NULL) {
@@ -137,9 +163,10 @@ static void scanCustomRoots(RootScanCtx *ctx) {
 }
 
 void JadeRoots_ScanAll(JadeHeap *heap, bool pinRegions,
-                       JadeRootObjectCallback onRoot, void *userCtx) {
+                       bool skipPinnedYoungRoots, JadeRootObjectCallback onRoot,
+                       void *userCtx) {
     atomic_thread_fence(memory_order_seq_cst);
-    RootScanCtx ctx = {heap, pinRegions, onRoot, userCtx};
+    RootScanCtx ctx = {heap, pinRegions, skipPinnedYoungRoots, onRoot, userCtx};
 
     JadeMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);
