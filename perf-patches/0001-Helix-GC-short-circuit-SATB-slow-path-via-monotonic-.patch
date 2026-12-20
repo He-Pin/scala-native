@@ -1,0 +1,46 @@
+From bf6d0722a2d04748bad8f84e05eefd686e7baf48 Mon Sep 17 00:00:00 2001
+From: He-Pin <hepin@apache.org>
+Date: Sun, 20 Dec 2026 18:22:46 +0000
+Subject: [PATCH 1/2] Helix GC: short-circuit SATB slow path via monotonic
+ liveBitmap
+
+---
+ .../scala-native/gc/helix/HelixBarrier.c         | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/nativelib/src/main/resources/scala-native/gc/helix/HelixBarrier.c b/nativelib/src/main/resources/scala-native/gc/helix/HelixBarrier.c
+index 2d93929..96dbb20 100644
+--- a/nativelib/src/main/resources/scala-native/gc/helix/HelixBarrier.c
++++ b/nativelib/src/main/resources/scala-native/gc/helix/HelixBarrier.c
+@@ -67,6 +67,15 @@ static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
+                                             memory_order_acquire))
+             return;
+     }
++    // SATB liveBitmap short-circuit (same strategy as G1/Shenandoah):
++    // liveBitmap is strictly monotonic 0 -> 1 while markingActive == 1, and
++    // markObjectLive sets the bit before pushing to the mark stack/span queue.
++    // All mark stacks drain before Final-Mark clears markingActive.
++    if (heap->liveBitmap.words != NULL) {
++        size_t canonGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)ref);
++        if (HelixBitmap_TestRelaxed(&heap->liveBitmap, canonGranule))
++            return;
++    }
+     MutatorThread *self = currentMutatorThread;
+     if (self != NULL) {
+         self->satb.items[self->satb.count++] = ref;
+@@ -173,6 +182,13 @@ scalanative_GC_helix_satb_barrier(void *slot) {
+                                          memory_order_acquire)) {
+             return;
+         }
++        if (heap->liveBitmap.words != NULL &&
++            atomic_load_explicit(&heap->regions[rIdx].state,
++                                 memory_order_relaxed) == HELIX_REGION_OLD &&
++            HelixBitmap_TestRelaxed(&heap->liveBitmap,
++                                    HelixHeap_GranuleIndex(heap, addr))) {
++            return;
++        }
+         if (HelixHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
+             HelixBarrier_EnqueueSatbRef(heap, oldVal);
+         }
+-- 
+2.39.5
