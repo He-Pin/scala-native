@@ -64,6 +64,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->next = NULL;
+        atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #ifdef HELIX_WAKEUP_CONDVAR
         self->wakeupPending = false;
         pthread_mutex_init(&self->wakeupLock, NULL);
@@ -297,6 +298,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
                           memory_order_relaxed);
     atomic_store_explicit(&self->stackTop, (intptr_t)stackBottom,
                           memory_order_relaxed);
+    atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
     atomic_store_explicit(&self->allocatedBytes, 0, memory_order_relaxed);

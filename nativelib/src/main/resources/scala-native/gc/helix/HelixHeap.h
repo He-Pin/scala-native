@@ -55,8 +55,10 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_FULL_MARK = 6,
     HELIX_TASK_YOUNG_WEAK_PROC = 7,
     HELIX_TASK_OLD_WEAK_PROC = 8,
-    HELIX_TASK_OLD_DRAIN_CARDS = 9,
-    HELIX_TASK_RECLAIM_REGIONS = 10
+    HELIX_TASK_OLD_DRAIN_LVB_COPIES = 9,
+    HELIX_TASK_RECLAIM_REGIONS = 10,
+    HELIX_TASK_OLD_MERGE_CARDS = 11,
+    HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS = 12
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags (Paper Section 4.4).
@@ -214,10 +216,13 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue youngWorkQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkQueue;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkYoungQueue;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkRawYoungRoots;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixSpanQueue oldSpanQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue satbQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue youngWeakRefQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldWeakRefQueue;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldLvbCopyQueue;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated evacuation byte counters & Algorithm 2 metrics

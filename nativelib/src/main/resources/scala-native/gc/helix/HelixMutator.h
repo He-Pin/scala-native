@@ -56,6 +56,12 @@ typedef struct HelixMutatorThread {
     atomic_bool inHost;
     RegistersBuffer registersBuffer;
     word_t **stackBottom;
+    // Mutator-GC stack boundary captured when this mutator drives a GC cycle
+    // itself: keeps stack scanning strictly above collector/retire/root-scan
+    // frames so GC-internal pointers (e.g. retired TLAB cursors) never falsely
+    // cycle-pin mutator Young regions.
+    atomic_intptr_t gcEntryStackTop;
+    RegistersBuffer gcEntryRegisters;
 
     // Copy PLABs for mutator LVB slow-path evacuation (young survivor & old
     // copy).

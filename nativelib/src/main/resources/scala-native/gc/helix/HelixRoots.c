@@ -13,6 +13,7 @@ typedef struct RootScanCtx {
     int32_t filterGroupId;
     HelixRootObjectCallback onRoot;
     void *userCtx;
+    HelixLocalStack *rawYoungStack;
 } RootScanCtx;
 
 static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
@@ -43,6 +44,22 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
             atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
                 ctx->filterGroupId ||
             HelixRegion_IsPinned(r)) {
+            return;
+        }
+    } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st)) {
+            return;
+        }
+        if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+            atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+                HELIX_BM_FULL) {
+            uintptr_t tams =
+                atomic_load_explicit(&r->tams, memory_order_relaxed);
+            if (word < tams && ctx->rawYoungStack != NULL) {
+                HelixLocalStack_Push(ctx->rawYoungStack, (void *)word);
+            }
             return;
         }
     } else if (ctx->pinRegions && ctx->onRoot == NULL &&
@@ -92,10 +109,18 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
         return;
     }
     word_t **stackBottom = thread->stackBottom;
+    intptr_t gcEntryTop =
+        atomic_load_explicit(&thread->gcEntryStackTop, memory_order_acquire);
     word_t **stackTop = NULL;
-    do {
-        stackTop = HelixMutatorThread_GetStackTop(thread, false);
-    } while (stackTop == NULL);
+    const RegistersBuffer *regsToScan = &thread->registersBuffer;
+    if (gcEntryTop != 0) {
+        stackTop = (word_t **)gcEntryTop;
+        regsToScan = &thread->gcEntryRegisters;
+    } else {
+        do {
+            stackTop = HelixMutatorThread_GetStackTop(thread, false);
+        } while (stackTop == NULL);
+    }
 
     stackBottom = (word_t **)threadStackScanBottom(thread->threadInfo, stackTop,
                                                    stackBottom);
@@ -138,8 +163,8 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 #else
         sizeof(word_t);
 #endif
-    scanConservativeRange(ctx, (word_t **)&thread->registersBuffer,
-                          regBytes / sizeof(word_t), regStride);
+    scanConservativeRange(ctx, (word_t **)regsToScan, regBytes / sizeof(word_t),
+                          regStride);
 
     // Scan managed TLS slots (currentThread, currentNativeThread,
     // currentLockStack). This handles mounted virtual threads accurately
@@ -172,14 +197,23 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *userCtx) {
     atomic_thread_fence(memory_order_seq_cst);
+    HelixLocalStack rawYoungStack;
+    HelixLocalStack *rawYoungPtr = NULL;
+    if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
+        rawYoungPtr = &rawYoungStack;
+    }
     RootScanCtx ctx = {heap,          HelixHeap_CommittedRegions(heap),
                        pinRegions,    filter,
                        filterGroupId, onRoot,
-                       userCtx};
+                       userCtx,       rawYoungPtr};
 
     HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);
     GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
+    if (rawYoungPtr != NULL) {
+        HelixLocalStack_Flush(rawYoungPtr);
+    }
 }
 
 #endif // SCALANATIVE_GC_HELIX
