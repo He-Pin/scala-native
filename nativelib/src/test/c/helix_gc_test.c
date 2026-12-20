@@ -2647,8 +2647,47 @@ static NOINLINE void test_adaptive_young_pacing_and_lvb_mid_path(void) {
     assert(survPermille < 200ULL);
     assert(gcNs > 0ULL);
 
+    // 4. Directional check for HelixCollector_ComputeBaseOldTriggerRegions:
+    //    - Before oldGcCount > 0 on a dynamic heap with growth headroom
+    //      (committed < 3/4 maxRegions), high promotion rate must NOT slash
+    //      the trigger below oldTriggerRatio (avoids premature Old GCs).
+    //    - On a fixed-cap / near-cap heap (committed == maxRegions), scaled
+    //      pre-measurement lead-time still pulls the trigger earlier.
+    //    - Once oldGcCount > 0, measured estimatedOldGcNs drives lead-time.
+    {
+        HelixHeap mockHeap;
+        memset(&mockHeap, 0, sizeof(mockHeap));
+        mockHeap.regionSize = (size_t)1024 * 1024; // 1 MB
+        mockHeap.oldTriggerRatio = 0.65;
+        mockHeap.maxRegions = 16384; // 16 GB max
+        atomic_init(&mockHeap.oldGcCount, 0ULL);
+        atomic_init(&mockHeap.promotionRateBps,
+                    (uint64_t)1024 * 1024 * 1024); // 1 GB/s burst
+        atomic_init(&mockHeap.estimatedOldGcNs, 50000000ULL);
+
+        // Dynamic ramp-up (32 MB of 16 GB, oldGcCount == 0): full 65% = 20
+        uint32_t dynTrig =
+            HelixCollector_ComputeBaseOldTriggerRegions(&mockHeap, 32U);
+        assert(dynTrig == 20U);
+
+        // Fixed-cap heap (64 MB of 64 MB, oldGcCount == 0): scaled lead-time
+        // pulls trigger earlier than baseTrigger (41), capped at base - base/3.
+        mockHeap.maxRegions = 64U;
+        uint32_t capTrig =
+            HelixCollector_ComputeBaseOldTriggerRegions(&mockHeap, 64U);
+        assert(capTrig < 41U && capTrig >= 41U - (41U / 3U));
+
+        // After first measured Old GC (oldGcCount == 1, 50ms) on dynamic heap:
+        // measured lead-time activates even with growth headroom.
+        mockHeap.maxRegions = 16384U;
+        atomic_store(&mockHeap.oldGcCount, 1ULL);
+        uint32_t postTrig =
+            HelixCollector_ComputeBaseOldTriggerRegions(&mockHeap, 64U);
+        assert(postTrig == 41U - (41U / 3U));
+    }
+
     printf("  PASS (LVB mid-path OK, PLAB %zu->%zuB->reset, ephemeral survival="
-           "%llu/1000, estYoungGc=%.2fms)\n",
+           "%llu/1000, estYoungGc=%.2fms, oldTrigger pacing verified)\n",
            (size_t)HELIX_PLAB_MIN_SIZE, sizeAfter1,
            (unsigned long long)survPermille, (double)gcNs / 1e6);
 }

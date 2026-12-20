@@ -44,6 +44,10 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
 // Decide whether Young GC or Old GC should be triggered after allocation.
 void HelixCollector_CheckTriggers(HelixHeap *heap);
 
+// Compute dynamic Old GC trigger threshold (in regions) for `committed`.
+uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
+                                                     uint32_t committed);
+
 // Check whether `obj` survived the most recent Old marking pass (allocate-black
 // [tams, top) or marked in liveBitmap). Used by both concurrent weak processing
 // workers and scalanative_GC_helix_weak_ref_get / refers_to barriers.

@@ -3846,17 +3846,37 @@ static void workerOldDrainCards(HelixHeap *heap) {
     resetWorkerPlabs(heap);
 }
 
-static uint32_t computeBaseOldTriggerRegions(const HelixHeap *heap,
-                                             uint32_t committed) {
+uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
+                                                     uint32_t committed) {
     uint32_t baseTrigger =
         (uint32_t)((double)committed * heap->oldTriggerRatio);
     if (baseTrigger < 1U)
         baseTrigger = 1U;
+    uint64_t completedOld =
+        atomic_load_explicit(&heap->oldGcCount, memory_order_relaxed);
+    // Before the first Old GC has measured real cycle latency, do not slash the
+    // trigger by an unmeasured 50ms lead time while the heap still has growth
+    // headroom (which otherwise fires premature Old GCs at ~43% of 32-64MB
+    // ramp-up heaps). On fixed-cap / near-cap heaps, scale the initial estimate
+    // proportionally to committed heap size (~4 GB/s) instead of assuming 50ms.
+    if (completedOld == 0ULL && committed < ((heap->maxRegions * 3U) / 4U)) {
+        return baseTrigger;
+    }
     double promoBps = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                    memory_order_relaxed);
-    double estSec = (double)atomic_load_explicit(&heap->estimatedOldGcNs,
-                                                 memory_order_relaxed) /
-                    1e9;
+    double estSec;
+    if (completedOld == 0ULL) {
+        double committedBytes = (double)committed * (double)heap->regionSize;
+        estSec = committedBytes / (4.0 * 1024.0 * 1024.0 * 1024.0);
+        if (estSec < 0.002)
+            estSec = 0.002;
+        if (estSec > 0.050)
+            estSec = 0.050;
+    } else {
+        estSec = (double)atomic_load_explicit(&heap->estimatedOldGcNs,
+                                              memory_order_relaxed) /
+                 1e9;
+    }
     double leadBytes = promoBps * estSec * 1.5;
     uint32_t leadRegions = (uint32_t)(leadBytes / (double)heap->regionSize);
     if (leadRegions > baseTrigger / 3U)
@@ -3883,7 +3903,8 @@ static void updateOldTriggerAfterMajorGC(HelixHeap *heap) {
             postCommitted = HelixHeap_CommittedRegions(heap);
         }
     }
-    uint32_t baseDyn = computeBaseOldTriggerRegions(heap, postCommitted);
+    uint32_t baseDyn =
+        HelixCollector_ComputeBaseOldTriggerRegions(heap, postCommitted);
     uint32_t hysteresisFloor = 0U;
     if (survivingOldR >= baseDyn) {
         uint32_t headroom = postCommitted > survivingOldR
@@ -4957,7 +4978,8 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     bool needYoung = shouldTriggerYoungGC(heap, committed, youngR, freeR);
-    uint32_t baseDyn = computeBaseOldTriggerRegions(heap, committed);
+    uint32_t baseDyn =
+        HelixCollector_ComputeBaseOldTriggerRegions(heap, committed);
     uint32_t oldMinR =
         atomic_load_explicit(&heap->oldTriggerMinRegions, memory_order_acquire);
     uint32_t effectiveOldTrigger = oldMinR > baseDyn ? oldMinR : baseDyn;
