@@ -5,15 +5,8 @@
 #include "JadeObject.h"
 #include <string.h>
 
-// Exported barrier globals read by LLVM-generated fast paths.
-uintptr_t scalanative_GC_jade_heap_base = 0;
-size_t scalanative_GC_jade_heap_size = 0;
-uint8_t *scalanative_GC_jade_cset_table = NULL;
-uint8_t *scalanative_GC_jade_card_table = NULL;
-size_t scalanative_GC_jade_region_shift = 0;
-uint8_t scalanative_GC_jade_marking_active = 0;
-uint8_t scalanative_GC_jade_evac_active = 0;
-uint8_t scalanative_GC_jade_weak_proc_flags = 0;
+// Single cache-line barrier state read by LLVM-generated fast paths.
+_Alignas(JADE_CACHE_LINE_SIZE) JadeBarrierState scalanative_GC_jade_state = {0};
 
 void JadeBarrier_Init(JadeHeap *heap) {
     scalanative_GC_jade_heap_base = heap->heapBase;

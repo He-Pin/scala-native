@@ -518,8 +518,16 @@ class LoweringTest extends CodeGenSpec {
     val sources = Map(
       "Main.scala" ->
         """|final class Box(var value: AnyRef)
+           |final class Pair(val first: AnyRef, val second: AnyRef)
            |object Main {
+           |  @noinline def sideEffect(): Unit = ()
            |  @noinline def allocFresh(v: AnyRef): Box = new Box(v)
+           |  @noinline def allocFreshBranch(cond: Boolean, a: AnyRef, b: AnyRef): Box = {
+           |    val box = new Box(null)
+           |    val chosen = if (cond) a else b
+           |    box.value = chosen
+           |    box
+           |  }
            |  @noinline def allocFreshArray(v: AnyRef): Array[AnyRef] = {
            |    val a = new Array[AnyRef](2)
            |    a(0) = v
@@ -533,17 +541,39 @@ class LoweringTest extends CodeGenSpec {
            |    b.value = next
            |    prev
            |  }
+           |  @noinline def readFinalTwice(p: Pair, out: Array[AnyRef]): AnyRef = {
+           |    val a = p.first
+           |    out(0) = a
+           |    val b = p.first
+           |    if (a eq b) a else b
+           |  }
+           |  @noinline def readTwoFinalsOneFlag(p: Pair): Boolean = {
+           |    val a = p.first
+           |    val b = p.second
+           |    a eq b
+           |  }
+           |  @noinline def readFinalAcrossCall(p: Pair): Boolean = {
+           |    val a = p.first
+           |    sideEffect()
+           |    val b = p.first
+           |    a eq b
+           |  }
            |  def main(args: Array[String]): Unit = {
            |    val b = allocFresh("a")
+           |    val bb = allocFreshBranch(args.length > 0, "x", "y")
            |    val a1 = allocFreshArray(b)
            |    val a2 = new Array[AnyRef](2)
            |    copyRefs(a1, a2)
+           |    val p = new Pair(b, bb)
            |    println(swap(b, "b"))
+           |    println(readFinalTwice(p, a2))
+           |    println(readTwoFinalsOneFlag(p))
+           |    println(readFinalAcrossCall(p))
            |  }
            |}""".stripMargin
     )
-    def hasJadeCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
-      insts.exists {
+    def countJadeCallsIn(insts: Seq[nir.Inst], sym: String): Int =
+      insts.count {
         case nir.Inst.Let(
               _,
               nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
@@ -552,24 +582,40 @@ class LoweringTest extends CodeGenSpec {
           n.sig.unmangled == nir.Sig.Extern(sym)
         case _ => false
       }
+    def hasJadeCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      countJadeCallsIn(insts, sym) > 0
     def hasJadeCall(defns: Seq[nir.Defn], sym: String): Boolean =
       defns.exists {
         case d: nir.Defn.Define => hasJadeCallIn(d.insts, sym)
         case _                  => false
       }
 
-    def hasJadeGlobalLoad(defns: Seq[nir.Defn], sym: String): Boolean =
+    def countJadeStateFieldLoadsIn(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern("scalanative_GC_jade_state") &&
+              idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    def hasJadeStateFieldLoad(defns: Seq[nir.Defn], fieldIdx: Int): Boolean =
       defns.exists {
         case d: nir.Defn.Define =>
-          d.insts.exists {
-            case nir.Inst.Let(
-                  _,
-                  nir.Op.Load(_, nir.Val.Global(n: nir.Global.Member, _), _),
-                  _
-                ) =>
-              n.sig.unmangled == nir.Sig.Extern(sym)
-            case _ => false
-          }
+          countJadeStateFieldLoadsIn(d.insts, fieldIdx) > 0
         case _ => false
       }
 
@@ -582,8 +628,8 @@ class LoweringTest extends CodeGenSpec {
         .withSemanticsConfig(_.withStrictExternCallSemantics(true))
     ) { defns =>
       assertTrue(
-        "Jade GC must gate LVB on scalanative_GC_jade_evac_active fast path",
-        hasJadeGlobalLoad(defns, "scalanative_GC_jade_evac_active")
+        "Jade GC must gate LVB on scalanative_GC_jade_state.evacActive fast path",
+        hasJadeStateFieldLoad(defns, 0)
       )
       assertTrue(
         "Jade GC must emit LVB slow-path call",
@@ -602,6 +648,20 @@ class LoweringTest extends CodeGenSpec {
         "Jade GC must elide write barrier on freshly allocated young Classalloc",
         hasJadeCallIn(allocFreshInsts, "scalanative_GC_jade_satb_barrier")
       )
+      val allocFreshBranchInsts = mainMethod(
+        defns,
+        "allocFreshBranch",
+        Seq(
+          nir.Type.Bool,
+          nir.Rt.Object,
+          nir.Rt.Object,
+          nir.Type.Ref(nir.Global.Top("Box"))
+        )
+      )
+      assertFalse(
+        "Jade GC must elide write barrier on fresh young object across if/else diamond",
+        hasJadeCallIn(allocFreshBranchInsts, "scalanative_GC_jade_satb_barrier")
+      )
       val allocFreshArrInsts = mainMethod(
         defns,
         "allocFreshArray",
@@ -610,6 +670,51 @@ class LoweringTest extends CodeGenSpec {
       assertFalse(
         "Jade GC must elide write barrier on freshly allocated small Arrayalloc",
         hasJadeCallIn(allocFreshArrInsts, "scalanative_GC_jade_satb_barrier")
+      )
+      val readFinalTwiceInsts = mainMethod(
+        defns,
+        "readFinalTwice",
+        Seq(
+          nir.Type.Ref(nir.Global.Top("Pair")),
+          nir.Type.Array(nir.Rt.Object),
+          nir.Rt.Object
+        )
+      )
+      assertEquals(
+        "Repeated final val reference reads in a safepoint-free region must coalesce to 1 LVB",
+        1,
+        countJadeCallsIn(
+          readFinalTwiceInsts,
+          "scalanative_GC_jade_load_barrier"
+        )
+      )
+      val readTwoFinalsInsts = mainMethod(
+        defns,
+        "readTwoFinalsOneFlag",
+        Seq(nir.Type.Ref(nir.Global.Top("Pair")), nir.Type.Bool)
+      )
+      assertEquals(
+        "Distinct reference loads in one safepoint-free interval must share 1 evacActive load",
+        1,
+        countJadeStateFieldLoadsIn(readTwoFinalsInsts, 0)
+      )
+      val readAcrossCallInsts = mainMethod(
+        defns,
+        "readFinalAcrossCall",
+        Seq(nir.Type.Ref(nir.Global.Top("Pair")), nir.Type.Bool)
+      )
+      assertEquals(
+        "An intervening call must invalidate cached final val & evacActive state",
+        2,
+        countJadeCallsIn(
+          readAcrossCallInsts,
+          "scalanative_GC_jade_load_barrier"
+        )
+      )
+      assertEquals(
+        "An intervening call must reload evacActive after returning",
+        2,
+        countJadeStateFieldLoadsIn(readAcrossCallInsts, 0)
       )
       // Under strictExternCallSemantics (PR #5540), scalanative_GC_jade_*
       // helpers must NOT switch the mutator to Unmanaged mid-arraycopy.
@@ -636,8 +741,8 @@ class LoweringTest extends CodeGenSpec {
       setupConfig = _.withGC(build.GC.immix).withMultithreading(true)
     ) { defns =>
       assertFalse(
-        "Immix GC must not emit Jade evac_active gate",
-        hasJadeGlobalLoad(defns, "scalanative_GC_jade_evac_active")
+        "Immix GC must not emit Jade evacActive gate",
+        hasJadeStateFieldLoad(defns, 0)
       )
       assertFalse(
         "Immix GC must not emit Jade LVB",

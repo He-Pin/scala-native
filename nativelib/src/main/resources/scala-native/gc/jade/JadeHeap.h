@@ -272,15 +272,39 @@ typedef struct JadeHeap {
 
 extern JadeHeap jadeHeap;
 
-// LLVM barrier fast-path exported globals (defined in JadeBarrier.c).
-extern uintptr_t scalanative_GC_jade_heap_base;
-extern size_t scalanative_GC_jade_heap_size;
-extern uint8_t *scalanative_GC_jade_cset_table;
-extern uint8_t *scalanative_GC_jade_card_table;
-extern size_t scalanative_GC_jade_region_shift;
-extern uint8_t scalanative_GC_jade_marking_active;
-extern uint8_t scalanative_GC_jade_evac_active;
-extern uint8_t scalanative_GC_jade_weak_proc_flags;
+// Single cache-line barrier state exported to LLVM-generated fast paths
+// (defined in JadeBarrier.c). Packing all barrier globals into one struct
+// reduces per-function ARM64/x86_64 global address materialization from 7
+// adrp/LEA instructions to 1 base pointer.
+// Field layout MUST match `Lower.GCJadeStateStructTy` in Lower.scala.
+typedef struct JadeBarrierState {
+    uint8_t evacActive;    // field 0: 1 while Young/Old evacuation CSet armed
+    uint8_t markingActive; // field 1: 1 while concurrent Old SATB mark active
+    uint8_t weakProcFlags; // field 2: JADE_WEAK_PROC_{YOUNG,OLD} bitmask
+    uintptr_t heapBase;    // field 3: startup-immutable heap base
+    size_t heapSize;       // field 4: startup-immutable heap reservation bytes
+    size_t regionShift;    // field 5: startup-immutable log2(regionSize)
+    uint8_t *csetTable;    // field 6: startup-immutable per-region CSet table
+    uint8_t *cardTable;    // field 7: startup-immutable 512B dirty card table
+} JadeBarrierState;
+
+_Static_assert(sizeof(JadeBarrierState) <= 64,
+               "JadeBarrierState must fit inside one 64-byte cache line");
+_Static_assert(offsetof(JadeBarrierState, heapBase) == sizeof(uintptr_t),
+               "JadeBarrierState layout must match NIR StructValue ABI");
+
+extern JadeBarrierState scalanative_GC_jade_state;
+
+#define scalanative_GC_jade_evac_active (scalanative_GC_jade_state.evacActive)
+#define scalanative_GC_jade_marking_active                                     \
+    (scalanative_GC_jade_state.markingActive)
+#define scalanative_GC_jade_weak_proc_flags                                    \
+    (scalanative_GC_jade_state.weakProcFlags)
+#define scalanative_GC_jade_heap_base (scalanative_GC_jade_state.heapBase)
+#define scalanative_GC_jade_heap_size (scalanative_GC_jade_state.heapSize)
+#define scalanative_GC_jade_region_shift (scalanative_GC_jade_state.regionShift)
+#define scalanative_GC_jade_cset_table (scalanative_GC_jade_state.csetTable)
+#define scalanative_GC_jade_card_table (scalanative_GC_jade_state.cardTable)
 
 // Inline address helpers.
 static inline bool JadeHeap_ContainsAddr(const JadeHeap *heap, uintptr_t addr) {

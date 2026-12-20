@@ -33,6 +33,17 @@ private[scalanative] object Lower {
     defn => impl.onDefn(defn).asInstanceOf[nir.Defn.Define]
   }
 
+  private final case class JadeBlockState(
+      freshYoung: Set[nir.Local],
+      cachedIsEvac: Option[nir.Val],
+      cachedIsMarking: Option[nir.Val],
+      knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
+  )
+  private object JadeBlockState {
+    val Empty: JadeBlockState =
+      JadeBlockState(Set.empty, None, None, Map.empty)
+  }
+
   private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
     import meta._
     import meta.layouts.{ArrayHeader, ClassRtti, ITable, Rtti}
@@ -69,11 +80,124 @@ private[scalanative] object Lower {
     private implicit val intrinsicMethods: util.ScopedVar[mutable.Map[nir.Local, IntrinsicCall]] = new util.ScopedVar()
     private val generateLocalVariables =
       meta.config.sourceLevelDebuggingConfig.generateLocalVariables
-    // Small heap objects allocated since the last operation that could allocate
-    // or reach a safepoint (inspired by PR #5291/#5292). Because they reside in
-    // the mutator's Young TLAB (>= TAMS) and were freshly zeroed, field stores
-    // into them before any safepoint need neither SATB nor Card Table barriers.
+    // Safepoint-free forward-CFG dataflow state for Jade AOT barrier elision
+    // and coalescing:
+    // - `jadeFreshYoungObjects`: small heap objects allocated since the last
+    //   safepoint-capable op (reside in mutator Young TLAB >= TAMS, freshly
+    //   zeroed -> elide SATB + Card write barriers even across if/else branches)
+    // - `jadeCachedIsEvac` / `jadeCachedIsMarking`: dominating SSA bools for
+    //   `scalanative_GC_jade_state.{evacActive,markingActive} != 0` valid until
+    //   the next safepoint-capable op (bypasses LLVM's conservative i8 alias
+    //   reloads across intervening ByteArray/card stores)
+    // - `jadeKnownFinalFields`: dominating LVB-resolved values for Scala
+    //   `final` non-volatile reference fields `(canonObj, fieldName) -> val`
     private val jadeFreshYoungObjects = mutable.Set.empty[nir.Local]
+    private var jadeCachedIsEvac: Option[nir.Val] = None
+    private var jadeCachedIsMarking: Option[nir.Val] = None
+    private val jadeKnownFinalFields =
+      mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
+    private val jadeLocalAliases = mutable.Map.empty[nir.Local, nir.Local]
+    private val jadeBlockOutState = mutable.Map.empty[Block, JadeBlockState]
+    private var jadeCurrentBlockReachable: Boolean = false
+
+    private def clearJadeSafepointState(): Unit = {
+      jadeFreshYoungObjects.clear()
+      jadeCachedIsEvac = None
+      jadeCachedIsMarking = None
+      jadeKnownFinalFields.clear()
+    }
+
+    private def resetJadeMethodState(): Unit = {
+      clearJadeSafepointState()
+      jadeLocalAliases.clear()
+      jadeBlockOutState.clear()
+      jadeCurrentBlockReachable = false
+    }
+
+    private def canonJadeLocal(v: nir.Val): Option[nir.Local] = v match {
+      case nir.Val.Local(id, _) => Some(jadeLocalAliases.getOrElse(id, id))
+      case _                    => None
+    }
+
+    private def snapshotJadeBlockState(): JadeBlockState =
+      JadeBlockState(
+        freshYoung = jadeFreshYoungObjects.toSet,
+        cachedIsEvac = jadeCachedIsEvac,
+        cachedIsMarking = jadeCachedIsMarking,
+        knownFinalFields = jadeKnownFinalFields.toMap
+      )
+
+    private def restoreJadeStateFromPredecessors(block: Block): Unit = {
+      clearJadeSafepointState()
+      if (block.isEntry || block.inEdges.isEmpty) return
+      val edges = block.inEdges
+      var firstState: JadeBlockState = null
+      val predStates = new mutable.ArrayBuffer[JadeBlockState](edges.size)
+      val it = edges.iterator
+      while (it.hasNext) {
+        val edge = it.next()
+        if (edge.next.isInstanceOf[nir.Next.Unwind]) return
+        jadeBlockOutState.get(edge.from) match {
+          case Some(st) =>
+            if (firstState == null) firstState = st
+            predStates += st
+          case None =>
+            // Backedge or not-yet-lowered predecessor -> reset conservatively
+            return
+        }
+      }
+      if (firstState == null) return
+
+      // Intersect freshYoung across all forward predecessors
+      if (firstState.freshYoung.nonEmpty) {
+        firstState.freshYoung.foreach { id =>
+          var allHave = true
+          var i = 1
+          while (i < predStates.size && allHave) {
+            if (!predStates(i).freshYoung.contains(id)) allHave = false
+            i += 1
+          }
+          if (allHave) jadeFreshYoungObjects += id
+        }
+      }
+
+      // Preserve cachedIsEvac iff every predecessor shares the exact same SSA value
+      firstState.cachedIsEvac.foreach { v =>
+        var allSame = true
+        var i = 1
+        while (i < predStates.size && allSame) {
+          if (!predStates(i).cachedIsEvac.contains(v)) allSame = false
+          i += 1
+        }
+        if (allSame) jadeCachedIsEvac = Some(v)
+      }
+
+      // Preserve cachedIsMarking iff every predecessor shares the exact same SSA value
+      firstState.cachedIsMarking.foreach { v =>
+        var allSame = true
+        var i = 1
+        while (i < predStates.size && allSame) {
+          if (!predStates(i).cachedIsMarking.contains(v)) allSame = false
+          i += 1
+        }
+        if (allSame) jadeCachedIsMarking = Some(v)
+      }
+
+      // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
+      if (firstState.knownFinalFields.nonEmpty) {
+        firstState.knownFinalFields.foreach {
+          case (k, v) =>
+            var allSame = true
+            var i = 1
+            while (i < predStates.size && allSame) {
+              if (!predStates(i).knownFinalFields.get(k).contains(v))
+                allSame = false
+              i += 1
+            }
+            if (allSame) jadeKnownFinalFields(k) = v
+        }
+      }
+    }
 
     /* A copy has the type of the value it copies, which lowering can make less
      * precise than the type the value had in the sources: a string constant
@@ -237,7 +361,7 @@ private[scalanative] object Lower {
           finally {
             blockInfo.clear()
             nullGuardedInMethod.clear()
-            jadeFreshYoungObjects.clear()
+            resetJadeMethodState()
           }
         }
       case _ =>
@@ -274,7 +398,7 @@ private[scalanative] object Lower {
 
     override def onInsts(insts: Seq[nir.Inst]): Seq[nir.Inst] = {
       val defn = currentDefn.get
-      jadeFreshYoungObjects.clear()
+      resetJadeMethodState()
       val buf = new nir.InstructionBuilder()(fresh)
       val handlers = new nir.InstructionBuilder()(fresh)
 
@@ -366,6 +490,7 @@ private[scalanative] object Lower {
 
       val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
       currentBlock = currentDefnGraph.get.block(firstLabel)
+      jadeCurrentBlockReachable = true
       val labelPositions = nir.LocalMap.empty[Int]
       locally {
         var position = 0
@@ -393,7 +518,7 @@ private[scalanative] object Lower {
             lastScopeId = inst.scopeId
             genLet(buf, n, op)(inst.pos, lastScopeId)
             if (platform.useJadeGCBarriers) {
-              trackJadeFreshYoungObjects(n, op)
+              trackJadeStateAfterOp(n, op)
             }
           }
 
@@ -402,6 +527,7 @@ private[scalanative] object Lower {
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
             genThrow(buf, v, unwind)(inst.pos, lastScopeId)
+            if (platform.useJadeGCBarriers) clearJadeSafepointState()
           }
 
         case inst @ nir.Inst.Unreachable(unwind) =>
@@ -409,6 +535,7 @@ private[scalanative] object Lower {
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
             genUnreachable(buf)(inst.pos)
+            if (platform.useJadeGCBarriers) clearJadeSafepointState()
           }
 
         case inst @ nir.Inst.Ret(v) =>
@@ -429,6 +556,7 @@ private[scalanative] object Lower {
             else genVal(buf, v)
           leaveEntry()
           buf += nir.Inst.Ret(retVal)
+          if (platform.useJadeGCBarriers) clearJadeSafepointState()
 
         case inst @ nir.Inst.Jump(next) =>
           implicit val pos: nir.SourcePosition = inst.pos
@@ -436,27 +564,37 @@ private[scalanative] object Lower {
           next match {
             case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
               genGCYieldpoint(buf)
+              if (platform.useJadeGCBarriers) clearJadeSafepointState()
             case _ => ()
           }
           buf += nir.Inst.Jump(genNext(buf, next))
 
         case inst @ nir.Inst.Label(id, params) =>
-          jadeFreshYoungObjects.clear()
+          if (platform.useJadeGCBarriers && jadeCurrentBlockReachable) {
+            jadeBlockOutState(currentBlock) = snapshotJadeBlockState()
+          }
           currentBlockPosition = labelPositions(id)
-          currentBlock = currentDefnGraph.get
-            .blockOption(id)
-            .getOrElse {
+          currentDefnGraph.get.blockOption(id) match {
+            case Some(blk) =>
+              currentBlock = blk
+              jadeCurrentBlockReachable = true
+              if (platform.useJadeGCBarriers) {
+                restoreJadeStateFromPredecessors(blk)
+              }
+            case None =>
               // Block is not reachable, it's not a part of control flow graph
               val instIdx = insts.indexOf(inst)
               val lastInstIdx =
                 insts.indexWhere(_.isInstanceOf[nir.Inst.Cf], from = instIdx)
-              Block(
+              currentBlock = Block(
                 id = id,
                 params = params,
                 insts = insts.slice(instIdx, lastInstIdx + 1),
                 isEntry = false
               )(inst.pos)
-            }
+              jadeCurrentBlockReachable = false
+              if (platform.useJadeGCBarriers) clearJadeSafepointState()
+          }
           buf += inst
 
         case inst =>
@@ -904,13 +1042,30 @@ private[scalanative] object Lower {
     def genFieldloadOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
-        op: nir.Op.Fieldload
-    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId) = {
+        op: nir.Op.Fieldload,
+        allowJadeFinalCache: Boolean = true
+    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Fieldload(ty, obj, name) = op
       val field = name match {
         case FieldRef(_, field) => field
         case _                  =>
           throw new LinkingException(s"Metadata for field '$name' not found")
+      }
+
+      // Dominator-based Load Barrier Coalescing for Scala immutable `final`
+      // reference fields: within a safepoint-free dominated region, reuse the
+      // previously LVB-resolved value instead of reloading and re-running LVB.
+      val cacheFinalRef =
+        platform.useJadeGCBarriers && allowJadeFinalCache &&
+          isJadeReferenceType(ty) && field.attrs.isFinal && !field.attrs.isVolatile
+      val objCanon = if (cacheFinalRef) canonJadeLocal(obj) else None
+      if (cacheFinalRef) {
+        objCanon.flatMap(id => jadeKnownFinalFields.get((id, name))) match {
+          case Some(cachedVal) if cachedVal.ty == ty =>
+            buf.let(n, copyOrNamedValue(n, ty, cachedVal), unwind)
+            return
+          case _ => ()
+        }
       }
 
       // No explicit memory order for load of final field,
@@ -927,6 +1082,11 @@ private[scalanative] object Lower {
 
       val elem = genFieldElemOp(buf, genVal(buf, obj), name)
       genLoadOp(buf, n, nir.Op.Load(ty, elem, Some(memoryOrder)))
+      if (cacheFinalRef) {
+        objCanon.foreach { id =>
+          jadeKnownFinalFields((id, name)) = nir.Val.Local(n, ty)
+        }
+      }
     }
 
     def genFieldstoreOp(
@@ -946,10 +1106,8 @@ private[scalanative] object Lower {
       val memoryOrder =
         if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
         else nir.MemoryOrder.Unordered
-      val elideWriteBarrier = obj match {
-        case nir.Val.Local(id, _) => jadeFreshYoungObjects.contains(id)
-        case _                    => false
-      }
+      val objCanon = canonJadeLocal(obj)
+      val elideWriteBarrier = objCanon.exists(jadeFreshYoungObjects.contains)
       val elem = genFieldElemOp(buf, genVal(buf, obj), name)
       genStoreOp(
         buf,
@@ -957,31 +1115,70 @@ private[scalanative] object Lower {
         nir.Op.Store(ty, elem, value, Some(memoryOrder)),
         elideJadeWriteBarrier = elideWriteBarrier
       )
+      if (platform.useJadeGCBarriers && field.attrs.isFinal) {
+        // Invalidate any cached reads of `name` across all aliases (handles
+        // constructor initialization before forwarding fresh stores).
+        jadeKnownFinalFields.filterInPlace { case ((_, f), _) => f != name }
+        if (elideWriteBarrier && !field.attrs.isVolatile && isJadeReferenceType(ty)) {
+          (objCanon, value) match {
+            case (Some(id), v @ nir.Val.Local(_, vTy)) if vTy == ty =>
+              jadeKnownFinalFields((id, name)) = v
+            case _ => ()
+          }
+        }
+      }
     }
 
-    /** Tracks small heap objects allocated by `Classalloc` / small constant-length `Arrayalloc` until the next operation that could allocate, call, or reach a
-     *  safepoint.
+    /** Updates Jade safepoint-free dataflow state (fresh young objects, cached evac/marking flags, known final fields, and SSA aliases) after `op`.
      */
-    private def trackJadeFreshYoungObjects(n: nir.Local, op: nir.Op): Unit =
+    private def trackJadeStateAfterOp(n: nir.Local, op: nir.Op): Unit =
       op match {
         case nir.Op.Classalloc(ClassRef(cls), None) =>
-          jadeFreshYoungObjects.clear()
+          clearJadeSafepointState()
           if (meta.layout(cls).size <= 16384) {
             jadeFreshYoungObjects += n
           }
         case nir.Op.Arrayalloc(_, nir.Val.Int(len), None) =>
-          jadeFreshYoungObjects.clear()
+          clearJadeSafepointState()
           if (len >= 0 && len <= 1024) {
             jadeFreshYoungObjects += n
           }
-        case nir.Op.Copy(nir.Val.Local(id, _)) if jadeFreshYoungObjects.contains(id) =>
-          jadeFreshYoungObjects += n
-        case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Elem | _: nir.Op.Copy |
-            _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.As |
-            _: nir.Op.SizeOf | _: nir.Op.AlignmentOf =>
+        case nir.Op.Copy(v) =>
+          canonJadeLocal(v).foreach { canon =>
+            jadeLocalAliases(n) = canon
+            if (jadeFreshYoungObjects.contains(canon)) {
+              jadeFreshYoungObjects += n
+            }
+          }
+        case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+          canonJadeLocal(v).foreach { canon =>
+            jadeLocalAliases(n) = canon
+            if (jadeFreshYoungObjects.contains(canon)) {
+              jadeFreshYoungObjects += n
+            }
+          }
+        case nir.Op.As(_, v) =>
+          canonJadeLocal(v).foreach { canon =>
+            jadeLocalAliases(n) = canon
+            if (jadeFreshYoungObjects.contains(canon)) {
+              jadeFreshYoungObjects += n
+            }
+          }
+        case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
+              case cls: Class => cls.isConstantModule
+              case _          => false
+            } =>
+          ()
+        case _: nir.Op.Store =>
+          // Raw pointer store may alias any field; keep flags/freshYoung intact
+          // (no safepoint) while conservatively clearing cached final fields.
+          jadeKnownFinalFields.clear()
+        case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Elem | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp |
+            _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var |
+            _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method =>
           ()
         case _ =>
-          jadeFreshYoungObjects.clear()
+          clearJadeSafepointState()
       }
 
     def genFieldOp(
@@ -1011,6 +1208,12 @@ private[scalanative] object Lower {
     // CFG basic-block count stays linear and LLVM -O2 compiles in milliseconds.
     private final val JadeInlineBarrierMaxInsts = 4096
 
+    private def genJadeStateFieldPtr(
+        buf: nir.InstructionBuilder,
+        fieldIdx: nir.Val.Int
+    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): nir.Val =
+      buf.elem(GCJadeStateStructTy, GCJadeState, Seq(zero, fieldIdx), unwind)
+
     /** Jade GC Loaded Value Barrier (LVB): Ensures any loaded heap reference pointing into the active evacuation Collection Set is forwarded to its To-Space
      *  copy and the slot is self-healed.
      */
@@ -1018,7 +1221,8 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         loadedVal: nir.Val,
         slotPtr: nir.Val,
-        resultTy: nir.Type
+        resultTy: nir.Type,
+        allowCachedFlag: Boolean = true
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): nir.Val = {
       import buf._
       val rawPtr =
@@ -1034,8 +1238,20 @@ private[scalanative] object Lower {
         return (if (resultTy == nir.Type.Ptr) fastPtr
                 else conv(nir.Conv.Bitcast, resultTy, fastPtr, unwind))
       }
-      val evac = load(nir.Type.Byte, GCJadeEvacActive, unwind)
-      val isEvac = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+      val isEvac =
+        if (allowCachedFlag) {
+          jadeCachedIsEvac.getOrElse {
+            val evacPtr = genJadeStateFieldPtr(buf, GCJadeStateEvacIdx)
+            val evac = load(nir.Type.Byte, evacPtr, unwind)
+            val cond = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+            jadeCachedIsEvac = Some(cond)
+            cond
+          }
+        } else {
+          val evacPtr = genJadeStateFieldPtr(buf, GCJadeStateEvacIdx)
+          val evac = load(nir.Type.Byte, evacPtr, unwind)
+          comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+        }
 
       val checkInHeapL = fresh()
       val checkCSetL = fresh()
@@ -1048,16 +1264,16 @@ private[scalanative] object Lower {
       label(checkInHeapL)
       val sizeTy = nir.Type.Size
       val addrInt = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
-      val heapBase = load(sizeTy, GCJadeHeapBase, unwind)
-      val heapSize = load(sizeTy, GCJadeHeapSize, unwind)
+      val heapBase = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapBaseIdx), unwind)
+      val heapSize = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapSizeIdx), unwind)
       val offset = bin(nir.Bin.Isub, sizeTy, addrInt, heapBase, unwind)
       val inHeap = comp(nir.Comp.Ult, sizeTy, offset, heapSize, unwind)
       branch(inHeap, nir.Next(checkCSetL), nir.Next.Label(doneL, Seq(loadedVal)))
 
       label(checkCSetL)
-      val regionShift = load(sizeTy, GCJadeRegionShift, unwind)
+      val regionShift = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateRegionShiftIdx), unwind)
       val regionIdx = bin(nir.Bin.Lshr, sizeTy, offset, regionShift, unwind)
-      val csetTable = load(nir.Type.Ptr, GCJadeCSetTable, unwind)
+      val csetTable = load(nir.Type.Ptr, genJadeStateFieldPtr(buf, GCJadeStateCSetTableIdx), unwind)
       val csetEntryPtr = elem(nir.Type.Byte, csetTable, Seq(regionIdx), unwind)
       val csetByte = load(nir.Type.Byte, csetEntryPtr, unwind)
       val inCSet = comp(nir.Comp.Ine, nir.Type.Byte, csetByte, nir.Val.Byte(0), unwind)
@@ -1083,15 +1299,28 @@ private[scalanative] object Lower {
      */
     private def genJadeSatbPreWrite(
         buf: nir.InstructionBuilder,
-        slotPtr: nir.Val
+        slotPtr: nir.Val,
+        allowCachedFlag: Boolean = true
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       import buf._
       if (buf.size > JadeInlineBarrierMaxInsts) {
         call(GCJadeSatbBarrierSig, GCJadeSatbFast, Seq(slotPtr), nir.Next.None)
         return
       }
-      val marking = load(nir.Type.Byte, GCJadeMarkingActive, unwind)
-      val isMarking = comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
+      val isMarking =
+        if (allowCachedFlag) {
+          jadeCachedIsMarking.getOrElse {
+            val markPtr = genJadeStateFieldPtr(buf, GCJadeStateMarkingIdx)
+            val marking = load(nir.Type.Byte, markPtr, unwind)
+            val cond = comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
+            jadeCachedIsMarking = Some(cond)
+            cond
+          }
+        } else {
+          val markPtr = genJadeStateFieldPtr(buf, GCJadeStateMarkingIdx)
+          val marking = load(nir.Type.Byte, markPtr, unwind)
+          comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
+        }
       val slowL = fresh()
       val doneL = fresh()
       branch(isMarking, nir.Next(slowL), nir.Next(doneL))
@@ -1115,8 +1344,8 @@ private[scalanative] object Lower {
       }
       val sizeTy = nir.Type.Size
       val slotInt = conv(nir.Conv.Ptrtoint, sizeTy, slotPtr, unwind)
-      val heapBase = load(sizeTy, GCJadeHeapBase, unwind)
-      val heapSize = load(sizeTy, GCJadeHeapSize, unwind)
+      val heapBase = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapBaseIdx), unwind)
+      val heapSize = load(sizeTy, genJadeStateFieldPtr(buf, GCJadeStateHeapSizeIdx), unwind)
       val offset = bin(nir.Bin.Isub, sizeTy, slotInt, heapBase, unwind)
       val inHeap = comp(nir.Comp.Ult, sizeTy, offset, heapSize, unwind)
 
@@ -1127,7 +1356,7 @@ private[scalanative] object Lower {
 
       label(markL)
       val cardIdx = bin(nir.Bin.Lshr, sizeTy, offset, nir.Val.Size(9), unwind)
-      val cardTable = load(nir.Type.Ptr, GCJadeCardTable, unwind)
+      val cardTable = load(nir.Type.Ptr, genJadeStateFieldPtr(buf, GCJadeStateCardTableIdx), unwind)
       val cardPtr = elem(nir.Type.Byte, cardTable, Seq(cardIdx), unwind)
       val cardVal = load(nir.Type.Byte, cardPtr, unwind)
       val isClean = comp(nir.Comp.Ieq, nir.Type.Byte, cardVal, nir.Val.Byte(0), unwind)
@@ -1551,11 +1780,11 @@ private[scalanative] object Lower {
         )
         val retTy = ty.ret
         if (retTy == nir.Type.Ptr || isJadeReferenceType(retTy)) {
-          val resolved = genJadeLoadBarrier(buf, rawRet, slotArg, retTy)
+          val resolved = genJadeLoadBarrier(buf, rawRet, slotArg, retTy, allowCachedFlag = false)
           buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
         } else if (retTy == nir.Type.Size) {
           val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
-          val resolvedPtr = genJadeLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr)
+          val resolvedPtr = genJadeLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr, allowCachedFlag = false)
           buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
         } else {
           buf.let(n, nir.Op.Copy(rawRet), unwind)
@@ -1591,7 +1820,7 @@ private[scalanative] object Lower {
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
-          genJadeSatbPreWrite(buf, slotPtr)
+          genJadeSatbPreWrite(buf, slotPtr, allowCachedFlag = false)
           buf.let(n, nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs), unwind)
           genJadeCardPostWrite(buf, slotPtr, storeVal)
 
@@ -1599,7 +1828,7 @@ private[scalanative] object Lower {
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
-          genJadeSatbPreWrite(buf, slotPtr)
+          genJadeSatbPreWrite(buf, slotPtr, allowCachedFlag = false)
           val rawRet = buf.let(
             nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs),
             unwind
@@ -1607,11 +1836,11 @@ private[scalanative] object Lower {
           genJadeCardPostWrite(buf, slotPtr, storeVal)
           val retTy = ty.ret
           if (retTy == nir.Type.Ptr || isJadeReferenceType(retTy)) {
-            val resolved = genJadeLoadBarrier(buf, rawRet, nir.Val.Null, retTy)
+            val resolved = genJadeLoadBarrier(buf, rawRet, nir.Val.Null, retTy, allowCachedFlag = false)
             buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
           } else if (retTy == nir.Type.Size) {
             val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
-            val resolvedPtr = genJadeLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr)
+            val resolvedPtr = genJadeLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr, allowCachedFlag = false)
             buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
           } else {
             buf.let(n, nir.Op.Copy(rawRet), unwind)
@@ -2373,7 +2602,7 @@ private[scalanative] object Lower {
       (ty, from.ty, unboxFields.get(ty)) match {
         case (boxed: nir.Type.Ref, ref: nir.Type.Ref, Some(field)) if ref.name == boxed.name =>
           def load(id: nir.Local, obj: nir.Val): Unit =
-            genFieldloadOp(buf, id, nir.Op.Fieldload(rt, obj, field))
+            genFieldloadOp(buf, id, nir.Op.Fieldload(rt, obj, field), allowJadeFinalCache = false)
 
           if (!ref.nullable) load(n, from)
           else {
@@ -2524,10 +2753,7 @@ private[scalanative] object Lower {
       genArraylengthOp(buf, len, nir.Op.Arraylength(arr))
       genGuardInBounds(buf, idx, nir.Val.Local(len, nir.Type.Int))
 
-      val elideWriteBarrier = arr match {
-        case nir.Val.Local(id, _) => jadeFreshYoungObjects.contains(id)
-        case _                    => false
-      }
+      val elideWriteBarrier = canonJadeLocal(arr).exists(jadeFreshYoungObjects.contains)
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
       genStoreOp(
@@ -3069,20 +3295,29 @@ private[scalanative] object Lower {
 
   // Jade GC barriers and pinning
   val GCPinName = "scalanative_GC_pin"
-  val GCJadeHeapBaseName = Extern("scalanative_GC_jade_heap_base")
-  val GCJadeHeapBase = nir.Val.Global(GCJadeHeapBaseName, nir.Type.Ptr)
-  val GCJadeHeapSizeName = Extern("scalanative_GC_jade_heap_size")
-  val GCJadeHeapSize = nir.Val.Global(GCJadeHeapSizeName, nir.Type.Ptr)
-  val GCJadeCSetTableName = Extern("scalanative_GC_jade_cset_table")
-  val GCJadeCSetTable = nir.Val.Global(GCJadeCSetTableName, nir.Type.Ptr)
-  val GCJadeCardTableName = Extern("scalanative_GC_jade_card_table")
-  val GCJadeCardTable = nir.Val.Global(GCJadeCardTableName, nir.Type.Ptr)
-  val GCJadeRegionShiftName = Extern("scalanative_GC_jade_region_shift")
-  val GCJadeRegionShift = nir.Val.Global(GCJadeRegionShiftName, nir.Type.Ptr)
-  val GCJadeMarkingActiveName = Extern("scalanative_GC_jade_marking_active")
-  val GCJadeMarkingActive = nir.Val.Global(GCJadeMarkingActiveName, nir.Type.Ptr)
-  val GCJadeEvacActiveName = Extern("scalanative_GC_jade_evac_active")
-  val GCJadeEvacActive = nir.Val.Global(GCJadeEvacActiveName, nir.Type.Ptr)
+  // Single cache-line barrier state struct (matches `JadeBarrierState` in
+  // `gc/jade/JadeHeap.h`).
+  val GCJadeStateName = Extern("scalanative_GC_jade_state")
+  val GCJadeState = nir.Val.Global(GCJadeStateName, nir.Type.Ptr)
+  val GCJadeStateStructTy = nir.Type.StructValue(
+    Seq(
+      nir.Type.Byte, // 0: evacActive
+      nir.Type.Byte, // 1: markingActive
+      nir.Type.Byte, // 2: weakProcFlags
+      nir.Type.Size, // 3: heapBase
+      nir.Type.Size, // 4: heapSize
+      nir.Type.Size, // 5: regionShift
+      nir.Type.Ptr, // 6: csetTable
+      nir.Type.Ptr // 7: cardTable
+    )
+  )
+  val GCJadeStateEvacIdx = nir.Val.Int(0)
+  val GCJadeStateMarkingIdx = nir.Val.Int(1)
+  val GCJadeStateHeapBaseIdx = nir.Val.Int(3)
+  val GCJadeStateHeapSizeIdx = nir.Val.Int(4)
+  val GCJadeStateRegionShiftIdx = nir.Val.Int(5)
+  val GCJadeStateCSetTableIdx = nir.Val.Int(6)
+  val GCJadeStateCardTableIdx = nir.Val.Int(7)
 
   val GCJadeLoadBarrierName = Extern("scalanative_GC_jade_load_barrier")
   val GCJadeLoadBarrierSig =
@@ -3183,13 +3418,12 @@ private[scalanative] object Lower {
     buf += externDecl(EnterManagedName, EnterManagedSig)
     buf += externDecl(LeaveManagedName, LeaveManagedSig)
     buf += externDecl(LeaveManagedAndThrowName, LeaveManagedAndThrowSig)
-    buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeHeapBaseName, nir.Type.Size, nir.Val.Size(0))
-    buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeHeapSizeName, nir.Type.Size, nir.Val.Size(0))
-    buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeCSetTableName, nir.Type.Ptr, nir.Val.Null)
-    buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeCardTableName, nir.Type.Ptr, nir.Val.Null)
-    buf += nir.Defn.Const(nir.Attrs.None.withIsExtern(true), GCJadeRegionShiftName, nir.Type.Size, nir.Val.Size(0))
-    buf += nir.Defn.Var(nir.Attrs.None.withIsExtern(true), GCJadeMarkingActiveName, nir.Type.Byte, nir.Val.Byte(0))
-    buf += nir.Defn.Var(nir.Attrs.None.withIsExtern(true), GCJadeEvacActiveName, nir.Type.Byte, nir.Val.Byte(0))
+    buf += nir.Defn.Var(
+      nir.Attrs.None.withIsExtern(true),
+      GCJadeStateName,
+      GCJadeStateStructTy,
+      nir.Val.Zero(GCJadeStateStructTy)
+    )
     def noInlineExternDecl(
         name: nir.Global.Member,
         signature: nir.Type.Function

@@ -91,6 +91,8 @@ private[codegen] abstract class AbstractCodeGen(
 
   // By local id
   private val copies = mutable.LongMap.empty[nir.Val]
+  private val jadeFlagPtrIds = new ir.LongIntMap(32)
+  private val jadeInvariantPtrIds = new ir.LongIntMap(32)
   private val jadeFlagLoadIds = new ir.LongIntMap(32)
   private val jadeUnlikelyCondIds = new ir.LongIntMap(32)
   private var cleanupPads = CleanupLandingPads.empty
@@ -369,14 +371,12 @@ private[codegen] abstract class AbstractCodeGen(
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
 
-  private def isJadeInvariantGlobal(g: nir.Global): Boolean =
-    platform.useJadeGCBarriers && (
-      g == Lower.GCJadeHeapBaseName ||
-      g == Lower.GCJadeHeapSizeName ||
-      g == Lower.GCJadeCSetTableName ||
-      g == Lower.GCJadeCardTableName ||
-      g == Lower.GCJadeRegionShiftName
-    )
+  private def isJadeInvariantPtr(v: nir.Val): Boolean =
+    platform.useJadeGCBarriers && (v match {
+      case nir.Val.Local(id, _) =>
+        jadeInvariantPtrIds.get(id.id) != ir.LongIntMap.Absent
+      case _ => false
+    })
 
   private def functionDeclaration(
       mn: String,
@@ -1045,12 +1045,22 @@ private[codegen] abstract class AbstractCodeGen(
           case nir.Inst.Let(n, nir.Op.Copy(v), _) => copies(n.id) = v
           case nir.Inst.Let(
                 n,
-                nir.Op.Load(nir.Type.Byte, nir.Val.Global(g, _), _),
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g, _),
+                  Seq(_, nir.Val.Int(fieldIdx))
+                ),
+                _
+              ) if platform.useJadeGCBarriers && g == Lower.GCJadeStateName =>
+            if (fieldIdx == 0 || fieldIdx == 1) jadeFlagPtrIds(n.id) = 1
+            else if (fieldIdx >= 3) jadeInvariantPtrIds(n.id) = 1
+          case nir.Inst.Let(
+                n,
+                nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),
                 _
               )
               if platform.useJadeGCBarriers &&
-                (g == Lower.GCJadeEvacActiveName ||
-                g == Lower.GCJadeMarkingActiveName) =>
+                jadeFlagPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
             jadeFlagLoadIds(n.id) = 1
           case nir.Inst.Let(
                 n,
@@ -1094,6 +1104,8 @@ private[codegen] abstract class AbstractCodeGen(
         defnScopes = null
         this.debugInfo = DebugInfo.empty
         copies.clear()
+        jadeFlagPtrIds.clear()
+        jadeInvariantPtrIds.clear()
         jadeFlagLoadIds.clear()
         jadeUnlikelyCondIds.clear()
         clearLocalVariables()
@@ -1476,15 +1488,13 @@ private[codegen] abstract class AbstractCodeGen(
             case refty: nir.Type.RefKind => loadedReferenceNodes(refty)
             case _                       => ()
           }
-          ptr match {
-            case nir.Val.Global(g, _) if isJadeInvariantGlobal(g) =>
-              if (invariantLoadNode.isNone)
-                invariantLoadNode = moduleBuilder.metadata.inlineTuple()
-              functionBuilder.attach(
-                ir.MetadataKind.InvariantLoad,
-                invariantLoadNode
-              )
-            case _ => ()
+          if (isJadeInvariantPtr(ptr)) {
+            if (invariantLoadNode.isNone)
+              invariantLoadNode = moduleBuilder.metadata.inlineTuple()
+            functionBuilder.attach(
+              ir.MetadataKind.InvariantLoad,
+              invariantLoadNode
+            )
           }
         }
         genDbgLine(inst.pos, inst.scopeId)
