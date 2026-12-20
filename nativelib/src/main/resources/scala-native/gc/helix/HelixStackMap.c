@@ -1,0 +1,398 @@
+#include "HelixStackMap.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static bool readU8(const uint8_t *base, size_t size, size_t *off,
+                   uint8_t *out) {
+    if (*off + 1 > size) {
+        return false;
+    }
+    *out = base[*off];
+    *off += 1;
+    return true;
+}
+
+static bool readU16(const uint8_t *base, size_t size, size_t *off,
+                    uint16_t *out) {
+    if (*off + 2 > size) {
+        return false;
+    }
+    memcpy(out, base + *off, 2);
+    *off += 2;
+    return true;
+}
+
+static bool readU32(const uint8_t *base, size_t size, size_t *off,
+                    uint32_t *out) {
+    if (*off + 4 > size) {
+        return false;
+    }
+    memcpy(out, base + *off, 4);
+    *off += 4;
+    return true;
+}
+
+static bool readI32(const uint8_t *base, size_t size, size_t *off,
+                    int32_t *out) {
+    if (*off + 4 > size) {
+        return false;
+    }
+    memcpy(out, base + *off, 4);
+    *off += 4;
+    return true;
+}
+
+static bool readU64(const uint8_t *base, size_t size, size_t *off,
+                    uint64_t *out) {
+    if (*off + 8 > size) {
+        return false;
+    }
+    memcpy(out, base + *off, 8);
+    *off += 8;
+    return true;
+}
+
+static void align8(size_t *off) { *off = (*off + 7u) & ~(size_t)7u; }
+
+static int compareEntryByReturnAddr(const void *a, const void *b) {
+    const HelixStackMapEntry *ea = (const HelixStackMapEntry *)a;
+    const HelixStackMapEntry *eb = (const HelixStackMapEntry *)b;
+    if (ea->returnAddr < eb->returnAddr) {
+        return -1;
+    }
+    if (ea->returnAddr > eb->returnAddr) {
+        return 1;
+    }
+    return 0;
+}
+
+static bool resolveBaseRegister(uint16_t dwarfRegNum, uintptr_t framePtr,
+                                uintptr_t stackPtr, uintptr_t *outBase) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dwarfRegNum == 6) { // RBP
+        *outBase = framePtr;
+        return framePtr != 0;
+    }
+    if (dwarfRegNum == 7) { // RSP
+        *outBase = stackPtr;
+        return stackPtr != 0;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (dwarfRegNum == 29) { // FP (x29)
+        *outBase = framePtr;
+        return framePtr != 0;
+    }
+    if (dwarfRegNum == 31) { // SP
+        *outBase = stackPtr;
+        return stackPtr != 0;
+    }
+#else
+    (void)dwarfRegNum;
+    (void)framePtr;
+    (void)stackPtr;
+    (void)outBase;
+#endif
+    return false;
+}
+
+typedef struct FuncInfo {
+    uint64_t address;
+    uint64_t stackSize;
+    uint64_t recordCount;
+} FuncInfo;
+
+bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
+    if (map == NULL) {
+        return false;
+    }
+    memset(map, 0, sizeof(*map));
+    if (base == NULL || size < 16) {
+        return false;
+    }
+
+    size_t off = 0;
+    uint8_t version = 0, reserved0 = 0;
+    uint16_t reserved1 = 0;
+    uint32_t numFunctions = 0, numConstants = 0, numRecords = 0;
+
+    if (!readU8(base, size, &off, &version) ||
+        !readU8(base, size, &off, &reserved0) ||
+        !readU16(base, size, &off, &reserved1) ||
+        !readU32(base, size, &off, &numFunctions) ||
+        !readU32(base, size, &off, &numConstants) ||
+        !readU32(base, size, &off, &numRecords)) {
+        return false;
+    }
+
+    // Only LLVM StackMap format v3 (LLVM 3.7+ including LLVM 16).
+    if (version != 3) {
+        return false;
+    }
+
+    FuncInfo *funcs = NULL;
+    if (numFunctions > 0) {
+        funcs = (FuncInfo *)malloc((size_t)numFunctions * sizeof(FuncInfo));
+        if (funcs == NULL) {
+            return false;
+        }
+        for (uint32_t i = 0; i < numFunctions; i++) {
+            if (!readU64(base, size, &off, &funcs[i].address) ||
+                !readU64(base, size, &off, &funcs[i].stackSize) ||
+                !readU64(base, size, &off, &funcs[i].recordCount)) {
+                free(funcs);
+                return false;
+            }
+        }
+    }
+
+    // Skip large constants array (8 bytes each).
+    if (numConstants > 0) {
+        size_t constBytes = (size_t)numConstants * 8u;
+        if (constBytes / 8u != numConstants || off + constBytes > size) {
+            free(funcs);
+            return false;
+        }
+        off += constBytes;
+    }
+
+    HelixStackMapEntry *entries = NULL;
+    if (numRecords > 0) {
+        entries = (HelixStackMapEntry *)calloc(
+            numRecords, sizeof(HelixStackMapEntry));
+        if (entries == NULL) {
+            free(funcs);
+            return false;
+        }
+    }
+
+    size_t locCap = 0;
+    size_t locCount = 0;
+    HelixStackMapLocation *locs = NULL;
+
+    uint32_t funcIdx = 0;
+    uint64_t funcRecRem = (numFunctions > 0) ? funcs[0].recordCount : 0;
+
+    for (uint32_t r = 0; r < numRecords; r++) {
+        while (funcIdx < numFunctions && funcRecRem == 0) {
+            funcIdx++;
+            if (funcIdx < numFunctions) {
+                funcRecRem = funcs[funcIdx].recordCount;
+            }
+        }
+        uint64_t fnAddr = (funcIdx < numFunctions) ? funcs[funcIdx].address : 0;
+        uint64_t fnStackSize =
+            (funcIdx < numFunctions) ? funcs[funcIdx].stackSize : 0;
+        if (funcRecRem > 0) {
+            funcRecRem--;
+        }
+
+        uint64_t patchPointId = 0;
+        uint32_t instrOffset = 0;
+        uint16_t recReserved = 0;
+        uint16_t numLocs = 0;
+
+        if (!readU64(base, size, &off, &patchPointId) ||
+            !readU32(base, size, &off, &instrOffset) ||
+            !readU16(base, size, &off, &recReserved) ||
+            !readU16(base, size, &off, &numLocs)) {
+            free(locs);
+            free(entries);
+            free(funcs);
+            return false;
+        }
+
+        if (locCount + numLocs > locCap) {
+            size_t newCap = locCap == 0 ? 64 : locCap * 2;
+            while (newCap < locCount + numLocs) {
+                newCap *= 2;
+            }
+            HelixStackMapLocation *grown = (HelixStackMapLocation *)realloc(
+                locs, newCap * sizeof(HelixStackMapLocation));
+            if (grown == NULL) {
+                free(locs);
+                free(entries);
+                free(funcs);
+                return false;
+            }
+            locs = grown;
+            locCap = newCap;
+        }
+
+        entries[r].returnAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+        entries[r].patchPointId = patchPointId;
+        entries[r].stackSize = fnStackSize;
+        entries[r].locOffset = (uint32_t)locCount;
+        entries[r].numLocations = numLocs;
+
+        for (uint16_t l = 0; l < numLocs; l++) {
+            uint8_t locType = 0, locRes0 = 0;
+            uint16_t locSize = 0, dwarfReg = 0, locRes1 = 0;
+            int32_t locOff = 0;
+            if (!readU8(base, size, &off, &locType) ||
+                !readU8(base, size, &off, &locRes0) ||
+                !readU16(base, size, &off, &locSize) ||
+                !readU16(base, size, &off, &dwarfReg) ||
+                !readU16(base, size, &off, &locRes1) ||
+                !readI32(base, size, &off, &locOff)) {
+                free(locs);
+                free(entries);
+                free(funcs);
+                return false;
+            }
+            locs[locCount].type = locType;
+            locs[locCount].size = locSize;
+            locs[locCount].dwarfRegNum = dwarfReg;
+            locs[locCount].offset = locOff;
+            locCount++;
+        }
+
+        align8(&off);
+        uint16_t pad = 0, numLiveOuts = 0;
+        if (!readU16(base, size, &off, &pad) ||
+            !readU16(base, size, &off, &numLiveOuts)) {
+            free(locs);
+            free(entries);
+            free(funcs);
+            return false;
+        }
+        size_t liveOutBytes = (size_t)numLiveOuts * 4u;
+        if (off + liveOutBytes > size) {
+            free(locs);
+            free(entries);
+            free(funcs);
+            return false;
+        }
+        off += liveOutBytes;
+        align8(&off);
+    }
+
+    free(funcs);
+
+    if (numRecords > 1) {
+        qsort(entries, numRecords, sizeof(HelixStackMapEntry),
+              compareEntryByReturnAddr);
+    }
+
+    map->raw = base;
+    map->rawSize = size;
+    map->numFunctions = numFunctions;
+    map->numConstants = numConstants;
+    map->numRecords = numRecords;
+    map->entries = entries;
+    map->entryCount = numRecords;
+    map->locations = locs;
+    map->locationCount = locCount;
+    return true;
+}
+
+void HelixStackMap_Destroy(HelixStackMap *map) {
+    if (map == NULL) {
+        return;
+    }
+    free(map->entries);
+    free(map->locations);
+    memset(map, 0, sizeof(*map));
+}
+
+const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
+                                                   uintptr_t returnAddr) {
+    if (map == NULL || map->entryCount == 0) {
+        return NULL;
+    }
+    size_t lo = 0;
+    size_t hi = map->entryCount;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uintptr_t cur = map->entries[mid].returnAddr;
+        if (cur == returnAddr) {
+            return &map->entries[mid];
+        }
+        if (cur < returnAddr) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return NULL;
+}
+
+uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
+                                    uintptr_t returnAddr) {
+    const HelixStackMapEntry *entry = HelixStackMap_FindRecord(map, returnAddr);
+    return entry != NULL ? entry->stackSize : 0;
+}
+
+size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
+                                     uintptr_t returnAddr, uintptr_t framePtr,
+                                     uintptr_t stackPtr,
+                                     HelixStackRootSlotVisitor visitor,
+                                     void *ctx) {
+    if (map == NULL || visitor == NULL) {
+        return 0;
+    }
+    const HelixStackMapEntry *entry = HelixStackMap_FindRecord(map, returnAddr);
+    if (entry == NULL) {
+        return 0;
+    }
+
+    // LLVM gc.statepoint record layout:
+    //   [0]: calling convention (Constant)
+    //   [1]: numPatchBytes (Constant)
+    //   [2]: numDeoptOperands (Constant)
+    //   [3 .. 3+numDeopt-1]: deopt operands
+    //   [3+numDeopt .. end]: GC pointer pairs (baseLoc, derivedLoc)
+    uint32_t startIdx = 0;
+    if (entry->numLocations >= 3 &&
+        map->locations[entry->locOffset].type == HELIX_SM_LOC_CONSTANT &&
+        map->locations[entry->locOffset + 1].type == HELIX_SM_LOC_CONSTANT &&
+        map->locations[entry->locOffset + 2].type == HELIX_SM_LOC_CONSTANT) {
+        int32_t numDeopt = map->locations[entry->locOffset + 2].offset;
+        if (numDeopt >= 0 && (uint32_t)(3 + numDeopt) <= entry->numLocations) {
+            startIdx = (uint32_t)(3 + numDeopt);
+        }
+    }
+
+    // Small fixed dedup buffer on stack for typical frames (fallback to linear
+    // scan for all visited slots since statepoints normally have < 64 roots).
+    uintptr_t seenInline[64];
+    size_t seenCount = 0;
+    size_t visited = 0;
+
+    for (uint32_t i = startIdx; i < entry->numLocations; i++) {
+        const HelixStackMapLocation *loc =
+            &map->locations[entry->locOffset + i];
+        if (loc->type != HELIX_SM_LOC_INDIRECT) {
+            continue;
+        }
+        if (loc->size != sizeof(void *)) {
+            continue;
+        }
+        uintptr_t baseAddr = 0;
+        if (!resolveBaseRegister(loc->dwarfRegNum, framePtr, stackPtr,
+                                 &baseAddr)) {
+            continue;
+        }
+        uintptr_t slotAddr = (uintptr_t)((intptr_t)baseAddr + loc->offset);
+        bool duplicate = false;
+        for (size_t s = 0; s < seenCount; s++) {
+            if (seenInline[s] == slotAddr) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        if (seenCount < 64) {
+            seenInline[seenCount++] = slotAddr;
+        }
+        // In LLVM gc.statepoint pairs after deopt operands, odd offset within
+        // the pair is the derived pointer, even offset is the base pointer.
+        bool isDerived = ((i - startIdx) & 1u) == 1u;
+        visitor((void **)slotAddr, isDerived, ctx);
+        visited++;
+    }
+
+    return visited;
+}

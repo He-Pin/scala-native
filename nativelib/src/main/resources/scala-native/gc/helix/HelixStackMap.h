@@ -1,0 +1,83 @@
+#ifndef HELIX_STACKMAP_H
+#define HELIX_STACKMAP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// LLVM StackMap Format v3 location types (from LLVM docs/StackMaps.rst).
+typedef enum HelixStackMapLocType {
+    HELIX_SM_LOC_REGISTER = 1,
+    HELIX_SM_LOC_DIRECT = 2,
+    HELIX_SM_LOC_INDIRECT = 3,
+    HELIX_SM_LOC_CONSTANT = 4,
+    HELIX_SM_LOC_CONST_INDEX = 5,
+} HelixStackMapLocType;
+
+typedef struct HelixStackMapLocation {
+    uint8_t type;
+    uint16_t size;
+    uint16_t dwarfRegNum;
+    int32_t offset;
+} HelixStackMapLocation;
+
+typedef struct HelixStackMapEntry {
+    uintptr_t returnAddr;
+    uint64_t patchPointId;
+    uint64_t stackSize;
+    uint32_t locOffset;
+    uint16_t numLocations;
+} HelixStackMapEntry;
+
+typedef struct HelixStackMap {
+    const uint8_t *raw;
+    size_t rawSize;
+    uint32_t numFunctions;
+    uint32_t numConstants;
+    uint32_t numRecords;
+    HelixStackMapEntry *entries; // sorted by returnAddr
+    size_t entryCount;
+    HelixStackMapLocation *locations;
+    size_t locationCount;
+} HelixStackMap;
+
+// Visitor receives the exact address of a live stack root slot (`Object **`)
+// so a relocating collector can update `*slot` in-place after evacuation.
+// `isDerived` is true when the location represents a derived pointer slot
+// emitted by LLVM gc.statepoint (base/derived pair).
+typedef void (*HelixStackRootSlotVisitor)(void **slot, bool isDerived,
+                                          void *ctx);
+
+// Parse an LLVM StackMap v3 section into a binary-searchable index.
+// Returns true on success, false if malformed or unsupported version.
+bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size);
+
+// Release memory allocated by HelixStackMap_Parse.
+void HelixStackMap_Destroy(HelixStackMap *map);
+
+// Binary-search for the stackmap record matching an exact callsite return IP.
+const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
+                                                   uintptr_t returnAddr);
+
+// Visit every relocatable stack root slot (`void **`) for the given frame.
+// Returns the number of unique indirect stack root slots visited.
+size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
+                                     uintptr_t returnAddr, uintptr_t framePtr,
+                                     uintptr_t stackPtr,
+                                     HelixStackRootSlotVisitor visitor,
+                                     void *ctx);
+
+// Return the stack frame size (in bytes) recorded for the function owning
+// `returnAddr`, or 0 if not found.
+uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
+                                    uintptr_t returnAddr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // HELIX_STACKMAP_H
