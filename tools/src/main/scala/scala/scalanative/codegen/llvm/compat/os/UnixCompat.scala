@@ -143,8 +143,16 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
 
     functionBuilder.startBlock(excsucc)
     val args = ir.Value.local(header) +: extraArgs
-    functionBuilder.call(enter, new ir.Values(args.map(_.bits).toArray), exc)
-    codegen.dbgLocation(pos, scopeId)
+    val excTy = functionBuilder.typeOf(ir.Value.local(exc))
+    if (excTy != ptr) {
+      val rawExc = codegen.freshLocal(ptr)
+      functionBuilder.call(enter, new ir.Values(args.map(_.bits).toArray), rawExc)
+      codegen.dbgLocation(pos, scopeId)
+      functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(rawExc), excTy, exc)
+    } else {
+      functionBuilder.call(enter, new ir.Values(args.map(_.bits).toArray), exc)
+      codegen.dbgLocation(pos, scopeId)
+    }
     functionBuilder.br(codegen.target(next))
   }
 }

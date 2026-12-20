@@ -790,7 +790,7 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   private def constAddrSpaceAs(v: ir.Value, expected: ir.TypeId): ir.Value = {
-    if (!helixStatepointEnabled) v
+    if (!helixStatepointEnabled || (!v.isConst && !v.isGlobal)) v
     else {
       val actual = moduleBuilder.typeOfConstant(v)
       if (actual == expected) v
@@ -1251,6 +1251,10 @@ private[codegen] abstract class AbstractCodeGen(
   private def genBlockPrologue(block: Block): Unit = {
     val params = block.params
     if (!block.isEntry) {
+      val pendingPhiCasts =
+        if (helixStatepointEnabled)
+          scala.collection.mutable.ArrayBuffer.empty[(ir.LocalId, ir.LocalId, ir.TypeId)]
+        else null
       var n = 0
       val it = params.iterator
       while (it.hasNext) {
@@ -1265,19 +1269,31 @@ private[codegen] abstract class AbstractCodeGen(
               i += 1
             }
             val t = llvmType(ty)
+            val rawVals = new Array[ir.Value](edges.size)
+            var needsCast = false
+            i = 0
+            while (i < edges.size) {
+              val v = valueAs(CleanupLandingPads.labelArgs(edges(i).next)(n), t)
+              rawVals(i) = v
+              if (helixStatepointEnabled && types.isPointer(t) && functionBuilder.typeOf(v) != t)
+                needsCast = true
+              i += 1
+            }
+            val phiTy = if (needsCast) gcPtrType else t
             val values = new Array[Int](edges.size)
             i = 0
             while (i < edges.size) {
-              values(i) =
-                valueAs(CleanupLandingPads.labelArgs(edges(i).next)(n), t).bits
+              values(i) = (if (needsCast) constAddrSpaceAs(rawVals(i), phiTy) else rawVals(i)).bits
               i += 1
             }
-            functionBuilder.phi(
-              t,
-              new ir.Values(values),
-              new ir.BlockIds(from),
-              localOf(id, t)
-            )
+            val dst = localOf(id, t)
+            if (needsCast) {
+              val tmp = freshLocal(phiTy)
+              functionBuilder.phi(phiTy, new ir.Values(values), new ir.BlockIds(from), tmp)
+              pendingPhiCasts += ((tmp, dst, t))
+            } else {
+              functionBuilder.phi(t, new ir.Values(values), new ir.BlockIds(from), dst)
+            }
             if (cleanupPads.contains(id)) {
               val headers = new Array[Int](edges.size)
               i = 0
@@ -1300,6 +1316,11 @@ private[codegen] abstract class AbstractCodeGen(
             }
         }
         n += 1
+      }
+      if (pendingPhiCasts != null && pendingPhiCasts.nonEmpty) {
+        pendingPhiCasts.foreach { case (src, dst, dstTy) =>
+          functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(src), dstTy, dst)
+        }
       }
     }
     if (generateLocalVariables) {
@@ -1409,7 +1430,13 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Inst.Ret(v) =>
       v match {
         case nir.Val.Unit => functionBuilder.retVoid()
-        case _            => functionBuilder.ret(value(v))
+        case _ =>
+          val rv = value(v)
+          functionBuilder.ret(
+            if (helixStatepointEnabled)
+              castAddrSpaceIfNeeded(rv, types.functionType(moduleBuilder.global(functionBuilder.function).valueType).ret)
+            else rv
+          )
       }
       genDbgLine(inst.pos, currentScopeId)
 
