@@ -49,6 +49,15 @@
 #endif
 #endif // !GC_ALLOC_INLINE
 
+// Cold slow-path calling convention for inlined allocation & barrier fast
+// paths: preserve_mostcc on POSIX aarch64/x86_64 prevents LLVM from spilling
+// caller-saved registers across hot allocation and barrier loops.
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
+#define JADE_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
+#else
+#define JADE_BARRIER_SLOW_PATH __attribute__((cold))
+#endif
+
 // Object alignment (must be >= 8 so forwarding tag 0x3 never collides).
 #define JADE_ALLOC_ALIGNMENT ((size_t)8)
 #define JADE_ALLOC_ALIGNMENT_SHIFT 3

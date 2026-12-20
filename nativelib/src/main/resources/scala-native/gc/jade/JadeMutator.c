@@ -5,6 +5,7 @@
 #include "JadeBarrier.h"
 #include "JadeSynchronizer.h"
 #include "externalThreadGC.h"
+#include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include <assert.h>
 #include <stdlib.h>
@@ -106,19 +107,106 @@ static void JadeMutatorThread_Dispose(MutatorThread *self) {
     free(self);
 }
 
+void JadeMutatorThread_FlushTlabMetrics(MutatorThread *thread) {
+    if (thread == NULL)
+        return;
+    uintptr_t start =
+        __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    uint64_t delta =
+        (start != 0 && cur > start) ? (uint64_t)(cur - start) : 0ULL;
+    // Clear spanStart before updating cursor & allocatedBytes so concurrent
+    // racy metric readers never double-count or observe negative deltas.
+    __atomic_store_n(&thread->tlab.spanStart, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&thread->tlab.cursor, 0, __ATOMIC_RELAXED);
+    thread->tlab.limit = 0;
+#if GC_METRICS_ENABLED
+    if (delta > 0ULL) {
+        uint64_t prev =
+            atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
+        atomic_store_explicit(&thread->allocatedBytes, prev + delta,
+                              memory_order_relaxed);
+    }
+#else
+    (void)delta;
+#endif
+}
+
+// Advance an active TLAB cursor to the next `alignment`-byte (512B card &
+// allocBitmap-word) boundary inside STW without retiring the TLAB slice or
+// abandoning its Young region. Flushes exact pre-padding bytes into
+// allocatedBytes so alignment padding is never charged to allocation metrics.
+uintptr_t JadeMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
+                                                 size_t alignment) {
+    if (thread == NULL || thread->tlab.regionId == UINT32_MAX)
+        return 0;
+    uintptr_t start =
+        __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    uintptr_t limit = thread->tlab.limit;
+    uint64_t delta =
+        (start != 0 && cur > start) ? (uint64_t)(cur - start) : 0ULL;
+    uintptr_t aligned = cur != 0 ? Jade_AlignUp(cur, alignment) : 0;
+    if (aligned > limit)
+        aligned = limit;
+    __atomic_store_n(&thread->tlab.spanStart, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&thread->tlab.cursor, aligned, __ATOMIC_RELAXED);
+    __atomic_store_n(&thread->tlab.spanStart, aligned, __ATOMIC_RELAXED);
+#if GC_METRICS_ENABLED
+    if (delta > 0ULL) {
+        uint64_t prev =
+            atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
+        atomic_store_explicit(&thread->allocatedBytes, prev + delta,
+                              memory_order_relaxed);
+    }
+#else
+    (void)delta;
+#endif
+    return aligned;
+}
+
+uint64_t JadeMutatorThread_AllocatedBytesExact(const MutatorThread *thread) {
+    if (thread == NULL)
+        return 0ULL;
+    uintptr_t start = thread->tlab.spanStart;
+    uintptr_t cur = thread->tlab.cursor;
+    uint64_t counted =
+        atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
+    if (start != 0 && cur > start) {
+        counted += (uint64_t)(cur - start);
+    }
+    return counted;
+}
+
+uint64_t JadeMutatorThread_AllocatedBytesRacy(const MutatorThread *thread) {
+    if (thread == NULL)
+        return 0ULL;
+    uintptr_t start =
+        __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    uint64_t counted =
+        atomic_load_explicit(&thread->allocatedBytes, memory_order_relaxed);
+    if (start != 0 && cur >= start &&
+        (size_t)(cur - start) <= jadeHeap.regionSize) {
+        counted += (uint64_t)(cur - start);
+    }
+    return counted;
+}
+
 void JadeMutatorThread_RetireBuffers(MutatorThread *thread) {
     if (thread == NULL)
         return;
-    thread->tlab.cursor = 0;
-    thread->tlab.limit = 0;
+    JadeMutatorThread_FlushTlabMetrics(thread);
     thread->tlab.regionId = UINT32_MAX;
     thread->tlab.nextPlabSize = 0;
     thread->youngCopyPlab.cursor = 0;
     thread->youngCopyPlab.limit = 0;
+    thread->youngCopyPlab.spanStart = 0;
     thread->youngCopyPlab.regionId = UINT32_MAX;
     thread->youngCopyPlab.nextPlabSize = 0;
     thread->oldCopyPlab.cursor = 0;
     thread->oldCopyPlab.limit = 0;
+    thread->oldCopyPlab.spanStart = 0;
     thread->oldCopyPlab.regionId = UINT32_MAX;
     thread->oldCopyPlab.nextPlabSize = 0;
 }
@@ -160,6 +248,8 @@ NOINLINE bool JadeMutatorThread_Register(word_t **stackBottom) {
     if (self == NULL)
         return false;
     currentMutatorThread = self;
+    self->heapBase = jadeHeap.heapBase;
+    self->allocBitmapWords = jadeHeap.allocBitmap.words;
     self->threadInfo = &currentThreadInfo;
     scalanative_tls_gc_slots(self->tlsSlots);
     self->stackBottom = stackBottom;
@@ -313,6 +403,7 @@ void JadeMutatorThread_SuspendContext(MutatorThread *self) {
 void JadeMutatorThread_Delete(MutatorThread *self) {
     if (self == NULL)
         return;
+    JadeMutatorThread_FlushTlabMetrics(self);
     JadeBarrier_FlushMutatorSatb(&jadeHeap, self);
     JadeMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     JadeMutatorThread_RemoveFromList(self);
@@ -422,6 +513,7 @@ bool JadeMutatorThread_IsAlive(MutatorThread *thread) {
 void JadeMutatorThread_Reap(MutatorThread *thread) {
     if (thread == NULL)
         return;
+    JadeMutatorThread_FlushTlabMetrics(thread);
     JadeBarrier_FlushMutatorSatb(&jadeHeap, thread);
     JadeMutatorThread_RemoveFromList(thread);
     JadeMutatorThread_Dispose(thread);
@@ -431,8 +523,7 @@ uint64_t JadeMutatorThreads_TotalAllocatedBytes(void) {
     uint64_t total =
         atomic_load_explicit(&jadeExitedAllocatedBytes, memory_order_relaxed);
     JadeMutatorThreads_ForEach(node) {
-        total +=
-            atomic_load_explicit(&node->allocatedBytes, memory_order_relaxed);
+        total += JadeMutatorThread_AllocatedBytesRacy(node);
     }
     return total;
 }

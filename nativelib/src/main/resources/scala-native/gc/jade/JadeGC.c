@@ -71,44 +71,29 @@ static NOINLINE void jadePublishSpecialSlow(Object *obj, Rtti *info) {
     JadeHeap_RegisterSpecialObject(&jadeHeap, obj);
 }
 
-static INLINE void jadeFastPublish(MutatorThread *self, Object *obj, Rtti *info,
-                                   size_t alignedSize) {
+static INLINE void jadePublishTlabBitmap(MutatorThread *self, Object *obj) {
+    size_t granule =
+        ((uintptr_t)obj - self->heapBase) >> JADE_BITMAP_GRANULARITY_SHIFT;
+    size_t wordIdx = granule >> 6;
+    uint64_t mask = 1ULL << (granule & 63U);
+    _Atomic(uint64_t) *word = &self->allocBitmapWords[wordIdx];
+    uint64_t cur = atomic_load_explicit(word, memory_order_relaxed);
+    atomic_store_explicit(word, cur | mask, memory_order_relaxed);
+}
+
+static INLINE void jadeFastPublish(MutatorThread *self, Object *obj,
+                                   Rtti *info) {
     Object_SetRtti(obj, info);
-    JadeBitmap_SetExclusiveRelease(
-        &jadeHeap.allocBitmap,
-        JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)obj));
-#if GC_METRICS_ENABLED
-    uint64_t prev =
-        atomic_load_explicit(&self->allocatedBytes, memory_order_relaxed);
-    atomic_store_explicit(&self->allocatedBytes, prev + alignedSize,
-                          memory_order_relaxed);
-#else
-    (void)self;
-    (void)alignedSize;
-#endif
-    if (UNLIKELY(JadeObject_IsSpecialTracked(info))) {
+    jadePublishTlabBitmap(self, obj);
+    if (UNLIKELY(JadeObject_IsIntrinsicPinned(info))) {
         jadePublishSpecialSlow(obj, info);
     }
 }
 
 static INLINE void jadeFastPublishClass(MutatorThread *self, Object *obj,
-                                        Rtti *info, size_t alignedSize) {
+                                        Rtti *info) {
     Object_SetRtti(obj, info);
-    JadeBitmap_SetExclusiveRelease(
-        &jadeHeap.allocBitmap,
-        JadeHeap_GranuleIndex(&jadeHeap, (uintptr_t)obj));
-#if GC_METRICS_ENABLED
-    uint64_t prev =
-        atomic_load_explicit(&self->allocatedBytes, memory_order_relaxed);
-    atomic_store_explicit(&self->allocatedBytes, prev + alignedSize,
-                          memory_order_relaxed);
-#else
-    (void)self;
-    (void)alignedSize;
-#endif
-    if (UNLIKELY(Rtti_HasFlag(info, RTTI_FLAG_HAS_OBJECT_TRACER))) {
-        jadePublishSpecialSlow(obj, info);
-    }
+    jadePublishTlabBitmap(self, obj);
 }
 
 GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
@@ -118,13 +103,14 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
         if (LIKELY(size >= JADE_ALLOC_ALIGNMENT && size <= limit - cur)) {
-            self->tlab.cursor = cur + size;
+            __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
+            __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
-            jadeFastPublishClass(self, obj, info, size);
+            jadeFastPublishClass(self, obj, info);
             return (void *)obj;
         }
     }
-    return JadeHeap_AllocSmall(&jadeHeap, info, size);
+    return JadeHeap_AllocSmallSlow(info, size);
 }
 
 JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
@@ -133,10 +119,11 @@ JADE_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
     if (LIKELY(self != NULL)) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
-        if (LIKELY(cur < limit && size <= limit - cur)) {
-            self->tlab.cursor = cur + size;
+        if (LIKELY(size >= JADE_ALLOC_ALIGNMENT && size <= limit - cur)) {
+            __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
+            __builtin_prefetch((void *)(cur + 288), 0, 3);
             Object *obj = (Object *)cur;
-            jadeFastPublish(self, obj, info, size);
+            jadeFastPublish(self, obj, info);
             return (void *)obj;
         }
     }
@@ -166,12 +153,13 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     if (LIKELY(self != NULL)) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
-        if (LIKELY(cur < limit && size <= limit - cur)) {
-            self->tlab.cursor = cur + size;
+        if (LIKELY(size >= JADE_ALLOC_ALIGNMENT && size <= limit - cur)) {
+            __atomic_store_n(&self->tlab.cursor, cur + size, __ATOMIC_RELAXED);
+            __builtin_prefetch((void *)(cur + 288), 0, 3);
             ArrayHeader *arr = (ArrayHeader *)cur;
             arr->length = (int32_t)length;
             arr->stride = (int32_t)stride;
-            jadeFastPublish(self, (Object *)arr, info, size);
+            jadeFastPublish(self, (Object *)arr, info);
             return (void *)arr;
         }
     }
@@ -239,18 +227,21 @@ NOINLINE uint64_t scalanative_GC_get_current_thread_allocated_bytes(void) {
     MutatorThread *self = currentMutatorThread;
     if (!GC_METRICS_ENABLED || self == NULL)
         return 0;
-    return atomic_load_explicit(&self->allocatedBytes, memory_order_relaxed);
+    return JadeMutatorThread_AllocatedBytesExact(self);
 }
 
 int64_t scalanative_GC_get_thread_allocated_bytes(void *handle) {
     int64_t result = -1;
     if (handle == NULL)
         return result;
+    MutatorThread *self = currentMutatorThread;
     JadeMutatorThreads_LockRead();
     JadeMutatorThreads_ForEach(node) {
         if (node == (MutatorThread *)handle) {
-            result = (int64_t)atomic_load_explicit(&node->allocatedBytes,
-                                                   memory_order_relaxed);
+            result =
+                (int64_t)(node == self
+                              ? JadeMutatorThread_AllocatedBytesExact(node)
+                              : JadeMutatorThread_AllocatedBytesRacy(node));
             break;
         }
     }

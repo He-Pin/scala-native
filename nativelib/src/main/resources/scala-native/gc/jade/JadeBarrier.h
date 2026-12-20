@@ -18,13 +18,8 @@ void JadeBarrier_FlushAllMutatorSatb(JadeHeap *heap);
 // LLVM fast-path slow entrypoints (extern C symbols declared in Lower.injects).
 // Marked NOINLINE so LTO never inlines thread-local accesses into suspending
 // virtual-thread / continuation frames (see PR #5799 / #5149).
-// Cold slow-path entrypoints also use preserve_mostcc on POSIX aarch64/x86_64
-// so caller registers live across inlined fast paths do not spill (PR #5292).
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
-#define JADE_BARRIER_SLOW_PATH __attribute__((preserve_most))
-#else
-#define JADE_BARRIER_SLOW_PATH
-#endif
+// JADE_BARRIER_SLOW_PATH (defined in JadeConstants.h) adds preserve_most +
+// cold on POSIX aarch64/x86_64 so live caller registers do not spill.
 
 JADE_BARRIER_SLOW_PATH NOINLINE void *
 scalanative_GC_jade_load_barrier(void *ref, void *slot);

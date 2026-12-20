@@ -1361,7 +1361,11 @@ static bool refillBufferFromRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                     atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
                 zeroClaimedRange(cur, cur + take, dirty);
             }
-            buf->cursor = cur;
+            // Write cursor before spanStart (spanStart was cleared by
+            // FlushTlabMetrics before refill) so concurrent racy metric readers
+            // never observe a stale cursor with a lower new spanStart.
+            __atomic_store_n(&buf->cursor, cur, __ATOMIC_RELAXED);
+            __atomic_store_n(&buf->spanStart, cur, __ATOMIC_RELAXED);
             buf->limit = cur + take;
             buf->regionId = r->id;
             return true;
@@ -1376,7 +1380,7 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
                                         bool zeroMemory) {
     if (buf != NULL && buf->cursor + alignedSize <= buf->limit) {
         uintptr_t ptr = buf->cursor;
-        buf->cursor += alignedSize;
+        __atomic_store_n(&buf->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
         return (void *)ptr;
     }
 
@@ -1394,7 +1398,7 @@ static void *allocFromBufferOrNewRegion(JadeHeap *heap, JadeAllocBuffer *buf,
     if (buf != NULL) {
         if (refillBufferFromRegion(heap, buf, r, want, zeroMemory)) {
             uintptr_t ptr = buf->cursor;
-            buf->cursor += alignedSize;
+            __atomic_store_n(&buf->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
             return (void *)ptr;
         }
     } else {
@@ -1432,7 +1436,7 @@ static inline void jadePlabAdvanceSize(JadeAllocBuffer *plab,
     if (next > JADE_PLAB_SIZE) {
         next = JADE_PLAB_SIZE;
     }
-    plab->nextPlabSize = next;
+    plab->nextPlabSize = (uint32_t)next;
 }
 
 void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
@@ -1452,6 +1456,7 @@ void *JadeHeap_AllocCopy(JadeHeap *heap, JadeAllocBuffer *plab,
                 memory_order_acquire) != JADE_CSET_NONE) {
             plab->cursor = 0;
             plab->limit = 0;
+            plab->spanStart = 0;
             plab->regionId = UINT32_MAX;
             plab->nextPlabSize = 0;
             plabTarget = jadePlabTargetSize(plab, alignedSize);
@@ -1552,48 +1557,49 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab) {
     }
     plab->cursor = 0;
     plab->limit = 0;
+    plab->spanStart = 0;
     plab->regionId = UINT32_MAX;
     plab->nextPlabSize = 0;
 }
 
 static void recordAllocationPublish(JadeHeap *heap, MutatorThread *self,
-                                    Object *obj, Rtti *rtti,
-                                    size_t alignedSize) {
+                                    Object *obj, Rtti *rtti, size_t alignedSize,
+                                    bool usedTlab) {
     Object_SetRtti(obj, rtti);
-    // Publish object in allocBitmap with release ordering so header & zeroed
-    // body are visible before GC scans observe the granule bit. Mutator TLAB
-    // slices are 512B-aligned (disjoint 64-bit bitmap words), avoiding an
-    // atomic RMW / standalone dmb fence on every small allocation.
+    // Publish object in allocBitmap. Mutator TLAB slices are 512B-aligned
+    // (disjoint 64-bit bitmap words) and never scanned concurrently while
+    // active (all TLABs are retired at STW and post-TAMS regions are skipped),
+    // so TLAB allocations use relaxed store ordering with zero stlr fences.
+    // Non-TLAB (Humongous / unattached) allocations keep full release ordering.
     size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)obj);
-    if (LIKELY(self != NULL)) {
-        JadeBitmap_SetExclusiveRelease(&heap->allocBitmap, granule);
+    if (LIKELY(usedTlab && self != NULL)) {
+        JadeBitmap_SetExclusiveRelaxed(&heap->allocBitmap, granule);
     } else {
         atomic_thread_fence(memory_order_release);
         JadeBitmap_SetAtomic(&heap->allocBitmap, granule);
+#if GC_METRICS_ENABLED
+        if (self != NULL) {
+            uint64_t prev = atomic_load_explicit(&self->allocatedBytes,
+                                                 memory_order_relaxed);
+            atomic_store_explicit(&self->allocatedBytes, prev + alignedSize,
+                                  memory_order_relaxed);
+        }
+#else
+        (void)alignedSize;
+#endif
     }
 
-    if (UNLIKELY(JadeObject_IsSpecialTracked(rtti))) {
-        if (JadeObject_IsIntrinsicPinned(rtti)) {
-            uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
-            if (JadeBitmap_SetAtomic(
-                    &heap->pinBitmap,
-                    JadeHeap_GranuleIndex(heap, (uintptr_t)obj))) {
-                JadeRegion_AddPermanentPin(&heap->regions[rIdx]);
-            }
+    // ObjectTracer owners (virtual-thread SuspendedStacks) register via
+    // scalanative_GC_trace_owned before their captured stacks leave global
+    // roots; only intrinsically pinned BlobArrays need allocation-time pinning
+    // and specialObjects tracking.
+    if (UNLIKELY(JadeObject_IsIntrinsicPinned(rtti))) {
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, (uintptr_t)obj);
+        if (JadeBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+            JadeRegion_AddPermanentPin(&heap->regions[rIdx]);
         }
         JadeHeap_RegisterSpecialObject(heap, obj);
     }
-
-#if GC_METRICS_ENABLED
-    if (self != NULL) {
-        uint64_t prev =
-            atomic_load_explicit(&self->allocatedBytes, memory_order_relaxed);
-        atomic_store_explicit(&self->allocatedBytes, prev + alignedSize,
-                              memory_order_relaxed);
-    }
-#else
-    (void)alignedSize;
-#endif
 }
 
 static inline bool hasFreeRegionsForMutator(JadeHeap *heap,
@@ -1758,7 +1764,9 @@ static bool JadeHeap_BeginEmergencyAllocation(JadeHeap *heap) {
     zeroClaimedRange(
         base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed));
 
-    self->tlab.cursor = base;
+    JadeMutatorThread_FlushTlabMetrics(self);
+    __atomic_store_n(&self->tlab.cursor, base, __ATOMIC_RELAXED);
+    __atomic_store_n(&self->tlab.spanStart, base, __ATOMIC_RELAXED);
     self->tlab.limit = end;
     self->tlab.regionId = rId;
     return true;
@@ -1774,15 +1782,16 @@ __attribute__((noreturn)) void JadeHeap_ThrowOutOfMemory(JadeHeap *heap) {
     if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
         JadeRegion *r = &heap->regions[rId];
         atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
-        self->tlab.cursor = 0;
-        self->tlab.limit = 0;
+        JadeMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
     }
     scalanative_throw(error);
 }
 
-static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
+static void *allocRawMemory(JadeHeap *heap, size_t alignedSize,
+                            bool *outUsedTlab) {
     if (UNLIKELY(alignedSize > heap->regionSize / 2)) {
+        *outUsedTlab = false;
         if (UNLIKELY(alignedSize > heap->heapMaxBytes)) {
             JadeCollector_CollectFullSTW(heap, true, true);
             JadeHeap_ThrowOutOfMemory(heap);
@@ -1826,12 +1835,19 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
                        (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
                        memory_order_relaxed) == JADE_CSET_NONE)) {
             uintptr_t ptr = tlab->cursor;
-            tlab->cursor += alignedSize;
+            __atomic_store_n(&tlab->cursor, ptr + alignedSize,
+                             __ATOMIC_RELAXED);
+            *outUsedTlab = true;
             return (void *)ptr;
         }
-        tlab->cursor = 0;
-        tlab->limit = 0;
+        JadeMutatorThread_FlushTlabMetrics(self);
         tlab->regionId = UINT32_MAX;
+    }
+
+    // Flush current TLAB span into allocatedBytes before refilling or switching
+    // regions so `allocatedBytes + (cursor - spanStart)` stays byte-exact.
+    if (self != NULL) {
+        JadeMutatorThread_FlushTlabMetrics(self);
     }
 
     size_t refillSize =
@@ -1853,12 +1869,13 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
             refillBufferFromRegion(heap, tlab, r, refillSize, true)) {
             if (tlab->cursor + alignedSize <= tlab->limit) {
                 uintptr_t ptr = tlab->cursor;
-                tlab->cursor += alignedSize;
+                __atomic_store_n(&tlab->cursor, ptr + alignedSize,
+                                 __ATOMIC_RELAXED);
+                *outUsedTlab = true;
                 return (void *)ptr;
             }
         }
-        tlab->cursor = 0;
-        tlab->limit = 0;
+        JadeMutatorThread_FlushTlabMetrics(self);
         tlab->regionId = UINT32_MAX;
     }
 
@@ -1872,6 +1889,7 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
             allocFromBufferOrNewRegion(heap, tlab, JADE_REGION_YOUNG, 0,
                                        alignedSize, refillSize, false, true);
         if (mem != NULL) {
+            *outUsedTlab = (tlab != NULL);
             return mem;
         }
 
@@ -1887,6 +1905,7 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
     void *finalMem = allocFromBufferOrNewRegion(
         heap, tlab, JADE_REGION_YOUNG, 0, alignedSize, refillSize, false, true);
     if (finalMem != NULL) {
+        *outUsedTlab = (tlab != NULL);
         return finalMem;
     }
 
@@ -1895,9 +1914,11 @@ static void *allocRawMemory(JadeHeap *heap, size_t alignedSize) {
 
 NOINLINE void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti,
                                    size_t alignedSize) {
-    volatile Object *obj = (Object *)allocRawMemory(heap, alignedSize);
+    bool usedTlab = false;
+    volatile Object *obj =
+        (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
     recordAllocationPublish(heap, currentMutatorThread, (Object *)obj, rtti,
-                            alignedSize);
+                            alignedSize, usedTlab);
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         JadeCollector_InvokePendingWeakRefCallback(heap, true);
@@ -1905,11 +1926,18 @@ NOINLINE void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti,
     return (void *)obj;
 }
 
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+JadeHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
+    return JadeHeap_AllocSmall(&jadeHeap, rtti, alignedSize);
+}
+
 NOINLINE void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti,
                                    size_t alignedSize) {
-    volatile Object *obj = (Object *)allocRawMemory(heap, alignedSize);
+    bool usedTlab = false;
+    volatile Object *obj =
+        (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
     recordAllocationPublish(heap, currentMutatorThread, (Object *)obj, rtti,
-                            alignedSize);
+                            alignedSize, usedTlab);
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         JadeCollector_InvokePendingWeakRefCallback(heap, true);
@@ -1919,14 +1947,15 @@ NOINLINE void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti,
 
 NOINLINE void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,
                                    size_t stride, size_t alignedSize) {
+    bool usedTlab = false;
     volatile ArrayHeader *arr =
-        (ArrayHeader *)allocRawMemory(heap, alignedSize);
+        (ArrayHeader *)allocRawMemory(heap, alignedSize, &usedTlab);
     // Write length and stride BEFORE publishing in allocBitmap so concurrent GC
     // threads always observe valid array dimensions.
     ((ArrayHeader *)arr)->length = (int32_t)length;
     ((ArrayHeader *)arr)->stride = (int32_t)stride;
     recordAllocationPublish(heap, currentMutatorThread, (Object *)arr, rtti,
-                            alignedSize);
+                            alignedSize, usedTlab);
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         JadeCollector_InvokePendingWeakRefCallback(heap, true);
@@ -2026,6 +2055,30 @@ void JadeHeap_RegisterSpecialObject(JadeHeap *heap, Object *obj) {
     mutex_unlock(&heap->specialObjectsLock);
 }
 
+void JadeHeap_RegisterSpecialObjectUnique(JadeHeap *heap, Object *obj) {
+    if (obj == NULL || !JadeHeap_ContainsPtr(heap, obj))
+        return;
+    mutex_lock(&heap->specialObjectsLock);
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        if (heap->specialObjects[i] == obj) {
+            mutex_unlock(&heap->specialObjectsLock);
+            return;
+        }
+    }
+    if (heap->specialObjectCount == heap->specialObjectCap) {
+        size_t newCap =
+            heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
+        Object **items =
+            (Object **)realloc(heap->specialObjects, newCap * sizeof(Object *));
+        if (items == NULL)
+            abort();
+        heap->specialObjects = items;
+        heap->specialObjectCap = newCap;
+    }
+    heap->specialObjects[heap->specialObjectCount++] = obj;
+    mutex_unlock(&heap->specialObjectsLock);
+}
+
 // =============================================================================
 // Custom Roots, WeakSlots, ObjectTracer, and MemoryPools (JMX)
 // =============================================================================
@@ -2104,6 +2157,9 @@ void JadeHeap_UnregisterWeakSlots(JadeHeap *heap, void **slots) {
 void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
                                   GC_ObjectTracerFn *anchorTracer) {
     (void)anchorTracer;
+    if (owner != NULL && JadeHeap_ContainsPtr(&jadeHeap, owner)) {
+        owner = (void *)JadeObject_ResolveForwarded((Object *)owner);
+    }
     if (!Rtti_HasFlag(JadeObject_SafeRtti((Object *)owner),
                       RTTI_FLAG_HAS_OBJECT_TRACER)) {
         fprintf(stderr, "Jade GC: class of owner is not flagged for tracer\n");
@@ -2116,6 +2172,7 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
         fprintf(stderr, "Jade GC: only one object tracer is supported\n");
         abort();
     }
+    JadeHeap_RegisterSpecialObjectUnique(&jadeHeap, (Object *)owner);
     return NULL;
 }
 

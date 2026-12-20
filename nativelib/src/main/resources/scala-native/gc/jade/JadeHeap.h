@@ -372,6 +372,8 @@ void JadeHeap_RunYoungEvacTask(JadeHeap *heap, uint32_t snapshotCards);
 void JadeHeap_RunYoungWeakProcTask(JadeHeap *heap);
 
 // Object allocation APIs.
+JADE_BARRIER_SLOW_PATH NOINLINE void *
+JadeHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize);
 void *JadeHeap_AllocSmall(JadeHeap *heap, Rtti *rtti, size_t alignedSize);
 void *JadeHeap_AllocLarge(JadeHeap *heap, Rtti *rtti, size_t alignedSize);
 void *JadeHeap_AllocArray(JadeHeap *heap, Rtti *rtti, size_t length,
@@ -386,6 +388,7 @@ void JadeHeap_RetirePlab(JadeHeap *heap, JadeAllocBuffer *plab);
 // Exact object lookup via allocBitmap (supports interior pointers).
 Object *JadeHeap_FindObjectContaining(JadeHeap *heap, uintptr_t addr);
 void JadeHeap_RegisterSpecialObject(JadeHeap *heap, Object *obj);
+void JadeHeap_RegisterSpecialObjectUnique(JadeHeap *heap, Object *obj);
 
 // Custom roots & weak slots.
 bool JadeHeap_AddCustomRoots(JadeHeap *heap, void *low, void *high);

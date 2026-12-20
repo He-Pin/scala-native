@@ -22,11 +22,14 @@
 #define JADE_MUTATOR_ADMITTING_TAG ((intptr_t)1)
 
 // Thread-local bump allocator buffer (used for both Young TLAB and Copy PLAB).
+// Kept at exactly 32 bytes so `tlab` + cached fast-path pointers fit inside
+// the first 64-byte L1 cache line of `JadeMutatorThread`.
 typedef struct JadeAllocBuffer {
     uintptr_t cursor;
     uintptr_t limit;
-    uint32_t regionId;   // UINT32_MAX when none
-    size_t nextPlabSize; // adaptive PLAB chunk size (0 => JADE_PLAB_MIN_SIZE)
+    uintptr_t spanStart;   // base of current TLAB span for zero-cost metrics
+    uint32_t regionId;     // UINT32_MAX when none
+    uint32_t nextPlabSize; // adaptive PLAB chunk size (0 => JADE_PLAB_MIN_SIZE)
 } JadeAllocBuffer;
 
 // Thread-local SATB pre-write buffer flushed into global Old mark queue.
@@ -36,6 +39,18 @@ typedef struct JadeSatbBuffer {
 } JadeSatbBuffer;
 
 typedef struct JadeMutatorThread {
+    // Hot allocation cache line (bytes 0..63):
+    // Young generation TLAB at offset 0 (cursor/limit load in one ldp),
+    // followed by immutable heapBase & allocBitmapWords so fast-path
+    // scalanative_GC_alloc_small needs zero global `adrp` instructions.
+    JadeAllocBuffer tlab;
+    uintptr_t heapBase;
+    _Atomic(uint64_t) *allocBitmapWords;
+    // Per-thread flushed allocated bytes metric (TLAB deltas flushed on
+    // refill/retire; exact queries add `tlab.cursor - tlab.spanStart`).
+    atomic_uint_least64_t allocatedBytes;
+    ThreadInfo *threadInfo;
+
     _Atomic(GC_MutatorThreadState) state;
     atomic_intptr_t stackTop;
     atomic_bool isWaiting;
@@ -43,8 +58,6 @@ typedef struct JadeMutatorThread {
     RegistersBuffer registersBuffer;
     word_t **stackBottom;
 
-    // Young generation TLAB for fast mutator allocation.
-    JadeAllocBuffer tlab;
     // Copy PLABs for mutator LVB slow-path evacuation (young survivor & old
     // copy).
     JadeAllocBuffer youngCopyPlab;
@@ -52,9 +65,6 @@ typedef struct JadeMutatorThread {
 
     // Thread-local SATB buffer for concurrent old marking.
     JadeSatbBuffer satb;
-
-    // Per-thread allocated bytes metric (relaxed monotonic counter).
-    atomic_uint_least64_t allocatedBytes;
 
 #ifdef _WIN32
     HANDLE threadHandle;
@@ -73,7 +83,6 @@ typedef struct JadeMutatorThread {
     bool wakeupInitialized;
 #endif
 #endif
-    ThreadInfo *threadInfo;
     // Addresses of this OS thread's managed TLS slots (currentThread,
     // currentNativeThread, currentLockStack) for virtual-thread-safe scanning.
     void **tlsSlots[3];
@@ -120,7 +129,12 @@ bool JadeMutatorThread_IsAtSafepoint(MutatorThread *thread);
 bool JadeMutatorThread_HasTerminated(MutatorThread *thread);
 bool JadeMutatorThread_IsAlive(MutatorThread *thread);
 void JadeMutatorThread_Reap(MutatorThread *thread);
+void JadeMutatorThread_FlushTlabMetrics(MutatorThread *thread);
+uintptr_t JadeMutatorThread_AlignTlabForSnapshot(MutatorThread *thread,
+                                                 size_t alignment);
 void JadeMutatorThread_RetireBuffers(MutatorThread *thread);
+uint64_t JadeMutatorThread_AllocatedBytesExact(const MutatorThread *thread);
+uint64_t JadeMutatorThread_AllocatedBytesRacy(const MutatorThread *thread);
 uint64_t JadeMutatorThreads_TotalAllocatedBytes(void);
 
 #define JadeMutatorThreads_ForEach(node)                                       \

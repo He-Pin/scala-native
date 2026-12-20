@@ -48,11 +48,26 @@ void JadeBarrier_FlushAllMutatorSatb(JadeHeap *heap) {
 static inline void JadeBarrier_EnqueueSatbRef(JadeHeap *heap, void *ref) {
     if (ref == NULL || !JadeHeap_ContainsPtr(heap, ref))
         return;
+    uintptr_t addr = (uintptr_t)ref;
+    uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
+    // SATB Allocate-Black: objects at or above TAMS are already live; skipping
+    // them avoids reading active mutator TLAB headers/bitmaps and cuts SATB
+    // queue traffic.
+    if (rIdx >= JadeHeap_CommittedRegions(heap) ||
+        addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
+                                     memory_order_acquire))
+        return;
     // If the reference points to a forwarded object, record its target.
     uintptr_t h = JadeObject_LoadHeaderAcquire((Object *)ref);
     if (JadeObject_IsForwardedWord(h)) {
         ref = (void *)JadeObject_ForwardedAddr(h);
         if (!JadeHeap_ContainsPtr(heap, ref))
+            return;
+        uintptr_t fwdAddr = (uintptr_t)ref;
+        uint32_t fwdRIdx = JadeHeap_RegionIndex(heap, fwdAddr);
+        if (fwdRIdx >= JadeHeap_CommittedRegions(heap) ||
+            fwdAddr >= atomic_load_explicit(&heap->regions[fwdRIdx].tams,
+                                            memory_order_acquire))
             return;
     }
     MutatorThread *self = currentMutatorThread;
@@ -153,8 +168,15 @@ scalanative_GC_jade_satb_barrier(void *slot) {
     void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
                                                 memory_order_relaxed);
     if (oldVal != NULL && JadeHeap_ContainsPtr(heap, oldVal)) {
-        size_t granule = JadeHeap_GranuleIndex(heap, (uintptr_t)oldVal);
-        if ((((uintptr_t)oldVal & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
+        uintptr_t addr = (uintptr_t)oldVal;
+        uint32_t rIdx = JadeHeap_RegionIndex(heap, addr);
+        if (rIdx >= JadeHeap_CommittedRegions(heap) ||
+            addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
+                                         memory_order_acquire)) {
+            return;
+        }
+        size_t granule = JadeHeap_GranuleIndex(heap, addr);
+        if (((addr & (JADE_ALLOC_ALIGNMENT - 1)) == 0) &&
             JadeBitmap_Test(&heap->allocBitmap, granule)) {
             JadeBarrier_EnqueueSatbRef(heap, oldVal);
         }
@@ -353,8 +375,10 @@ NOINLINE bool scalanative_GC_jade_weak_ref_refers_to(void *referentSlot,
 // =============================================================================
 // Zero-Pinning Header Identity Hash Code (stored in lockWord bits 3..31)
 // =============================================================================
+#ifdef USES_LOCKWORD
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint32_t, jadeHashRngState, 0);
 #define jadeHashRngState SN_THREAD_LOCAL(jadeHashRngState)
+#endif
 
 NOINLINE int32_t scalanative_GC_jade_identity_hash_code(void *obj) {
     if (obj == NULL)

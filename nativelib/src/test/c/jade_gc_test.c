@@ -20,6 +20,7 @@
 #include "objectHeader.h"
 #include "nativeThreadTLS.h"
 #include "stackOverflowGuards.h"
+#include "gc/shared/GCConfig.h"
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
 #include "gc/jade/JadeConstants.h"
@@ -1272,59 +1273,9 @@ static NOINLINE void setupCompactStringsRoots(
     *outHumongousInteriorPtr = (uintptr_t)(hData + 300003); // inside region+1!
 }
 
-static void test_compact_strings_support(void) {
-    printf("[Test 11] Compact Strings (PR #5772: Latin1 ByteArray / UTF16 "
-           "CharArray / unsafeElemRawPtr)...\n");
-#ifdef USES_COMPACT_CLASS_REF
-    charArrayRtti = (Rtti *)(__scalanative_class_base + 3072);
-    compactStrRtti = (Rtti *)(__scalanative_class_base + 3584);
-#else
-    static Rtti rCharArr, rCompactStr;
-    charArrayRtti = &rCharArr;
-    compactStrRtti = &rCompactStr;
-#endif
-    memset(charArrayRtti, 0, sizeof(Rtti));
-    charArrayRtti->rt.flags = RTTI_FLAG_IS_ARRAY | RTTI_ARRAY_SCAN_NONE;
-    charArrayRtti->size = (int32_t)sizeof(ArrayHeader);
-
-    memset(compactStrRtti, 0, sizeof(Rtti));
-    compactStrRtti->size = (int32_t)sizeof(MockCompactString);
-    compactStrRtti->refFieldOffsets = compactStrRefOffsets;
-
-    static _Atomic(uintptr_t) csRoots[5] = {0};
-    scalanative_GC_add_roots(&csRoots[0], &csRoots[5]);
-
-    uintptr_t smallInterior = 0;
-    uintptr_t humInterior = 0;
-    setupCompactStringsRoots(&csRoots[0], &csRoots[1], &csRoots[2],
-                             &smallInterior, &humInterior);
-    assert((smallInterior & 7ULL) != 0);
-    assert((humInterior & 7ULL) != 0);
-    atomic_store(&csRoots[3], smallInterior);
-    atomic_store(&csRoots[4], humInterior);
-    scrubStackFrame();
-
-    // Promote & exercise Young GC, then widen builder from ByteArray ->
-    // CharArray
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    MockCompactString *b = (MockCompactString *)jadeLoadRef(&csRoots[1]);
-    ArrayHeader *wideChars =
-        (ArrayHeader *)scalanative_GC_alloc_array(charArrayRtti, 16, 2);
-    uint16_t *cData = (uint16_t *)(wideChars + 1);
-    cData[0] = 'H';
-    cData[1] = 'i';
-    cData[2] = 0x4E2DU; // '中' (> 0xFF triggers Latin1 -> UTF16 widening)
-    jadeStoreRef((_Atomic(uintptr_t) *)&b->value, wideChars);
-    b->count = 3;
-    b->coder = 1; // UTF16
-    b = NULL;
-    wideChars = NULL;
-
-    scrubStackFrame();
-    JadeCollector_CollectYoung(&jadeHeap, true);
-    JadeCollector_CollectOld(&jadeHeap, true);
-    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
-
+static NOINLINE void verifyCompactStringsLive(_Atomic(uintptr_t) *csRoots,
+                                              uintptr_t expectedSmallXor,
+                                              uintptr_t expectedHumXor) {
     // Verify Latin1 heap String (evacuated cleanly with exact 1-byte stride)
     MockCompactString *s1 = (MockCompactString *)jadeLoadRef(&csRoots[0]);
     ArrayHeader *s1Arr =
@@ -1355,13 +1306,79 @@ static void test_compact_strings_support(void) {
     // Verify unaligned 1-byte interior pointers kept both small and Humongous
     // ByteArrays pinned & intact across Young + Old + Full STW GC!
     uint8_t *pSmall = (uint8_t *)atomic_load(&csRoots[3]);
-    assert((uintptr_t)pSmall == smallInterior);
+    assert(((uintptr_t)pSmall ^ 0x5A5A5A5A5A5A5A5AULL) == expectedSmallXor);
     assert(pSmall[0] == (uint8_t)(0xA0 + 7));
     assert(pSmall[10] == (uint8_t)(0xA0 + 17));
 
     uint8_t *pHum = (uint8_t *)atomic_load(&csRoots[4]);
-    assert((uintptr_t)pHum == humInterior);
+    assert(((uintptr_t)pHum ^ 0x5A5A5A5A5A5A5A5AULL) == expectedHumXor);
     assert(pHum[0] == 0x5CU && pHum[1] == 0xE9U);
+}
+
+static NOINLINE void setupCompactStringsAndMask(_Atomic(uintptr_t) *csRoots,
+                                                uintptr_t *outSmallXor,
+                                                uintptr_t *outHumXor) {
+    uintptr_t smallInterior = 0;
+    uintptr_t humInterior = 0;
+    setupCompactStringsRoots(&csRoots[0], &csRoots[1], &csRoots[2],
+                             &smallInterior, &humInterior);
+    assert((smallInterior & 7ULL) != 0);
+    assert((humInterior & 7ULL) != 0);
+    atomic_store(&csRoots[3], smallInterior);
+    atomic_store(&csRoots[4], humInterior);
+    *outSmallXor = smallInterior ^ 0x5A5A5A5A5A5A5A5AULL;
+    *outHumXor = humInterior ^ 0x5A5A5A5A5A5A5A5AULL;
+}
+
+static void test_compact_strings_support(void) {
+    printf("[Test 11] Compact Strings (PR #5772: Latin1 ByteArray / UTF16 "
+           "CharArray / unsafeElemRawPtr)...\n");
+#ifdef USES_COMPACT_CLASS_REF
+    charArrayRtti = (Rtti *)(__scalanative_class_base + 3072);
+    compactStrRtti = (Rtti *)(__scalanative_class_base + 3584);
+#else
+    static Rtti rCharArr, rCompactStr;
+    charArrayRtti = &rCharArr;
+    compactStrRtti = &rCompactStr;
+#endif
+    memset(charArrayRtti, 0, sizeof(Rtti));
+    charArrayRtti->rt.flags = RTTI_FLAG_IS_ARRAY | RTTI_ARRAY_SCAN_NONE;
+    charArrayRtti->size = (int32_t)sizeof(ArrayHeader);
+
+    memset(compactStrRtti, 0, sizeof(Rtti));
+    compactStrRtti->size = (int32_t)sizeof(MockCompactString);
+    compactStrRtti->refFieldOffsets = compactStrRefOffsets;
+
+    static _Atomic(uintptr_t) csRoots[5] = {0};
+    scalanative_GC_add_roots(&csRoots[0], &csRoots[5]);
+
+    uintptr_t smallXor = 0;
+    uintptr_t humXor = 0;
+    setupCompactStringsAndMask(csRoots, &smallXor, &humXor);
+    scrubStackFrame();
+
+    // Promote & exercise Young GC, then widen builder from ByteArray ->
+    // CharArray
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    MockCompactString *b = (MockCompactString *)jadeLoadRef(&csRoots[1]);
+    ArrayHeader *wideChars =
+        (ArrayHeader *)scalanative_GC_alloc_array(charArrayRtti, 16, 2);
+    uint16_t *cData = (uint16_t *)(wideChars + 1);
+    cData[0] = 'H';
+    cData[1] = 'i';
+    cData[2] = 0x4E2DU; // '中' (> 0xFF triggers Latin1 -> UTF16 widening)
+    jadeStoreRef((_Atomic(uintptr_t) *)&b->value, wideChars);
+    b->count = 3;
+    b->coder = 1; // UTF16
+    b = NULL;
+    wideChars = NULL;
+
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectOld(&jadeHeap, true);
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+
+    verifyCompactStringsLive(csRoots, smallXor, humXor);
 
     // Drop Humongous interior pointer -> next Old GC reclaims the 600KB
     // ByteArray!
@@ -1369,10 +1386,6 @@ static void test_compact_strings_support(void) {
     assert(humBeforeDrop >= 3);
     memset((void *)csRoots, 0, sizeof(csRoots));
     scalanative_GC_remove_roots(&csRoots[0], &csRoots[5]);
-    smallInterior = 0;
-    humInterior = 0;
-    pSmall = NULL;
-    pHum = NULL;
     scrubStackFrame();
     JadeCollector_CollectOld(&jadeHeap, true);
     assert(atomic_load(&jadeHeap.humongousRegionCount) < humBeforeDrop);
@@ -2464,7 +2477,7 @@ static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
 
     // 2. Adaptive PLAB growth starts small (4KB), grows 1.5x across refills up
     // to 32KB, and resets cleanly on JadeHeap_RetirePlab.
-    JadeAllocBuffer testPlab = {0, 0, UINT32_MAX, 0};
+    JadeAllocBuffer testPlab = {0, 0, 0, UINT32_MAX, 0};
     void *p1 =
         JadeHeap_AllocCopy(&jadeHeap, &testPlab, JADE_REGION_OLD, 0, 64, true);
     assert(p1 != NULL);
@@ -2502,6 +2515,83 @@ static void test_adaptive_young_pacing_and_lvb_mid_path(void) {
            "%llu/1000, estYoungGc=%.2fms)\n",
            (size_t)JADE_PLAB_MIN_SIZE, sizeAfter1,
            (unsigned long long)survPermille, (double)gcNs / 1e6);
+}
+
+// =============================================================================
+// Test 20: V6 Offset-0 Fast-Alloc Cache Line & Byte-Exact TLAB-Span Metrics
+// =============================================================================
+static void test_v6_fast_alloc_layout_and_exact_metrics(void) {
+    printf("[Test 20] V6 Fast-Alloc Cache-Line Layout & Byte-Exact TLAB-Span "
+           "Metrics...\n");
+
+    // 1. Verify hot allocation state fits in the first 64-byte cache line.
+    assert(sizeof(JadeAllocBuffer) == 32);
+    assert(offsetof(JadeMutatorThread, tlab) == 0);
+    assert(offsetof(JadeMutatorThread, heapBase) == 32);
+    assert(offsetof(JadeMutatorThread, allocBitmapWords) == 40);
+    assert(offsetof(JadeMutatorThread, allocatedBytes) == 48);
+    assert(offsetof(JadeMutatorThread, allocBitmapWords) + sizeof(void *) <=
+           64);
+
+#if GC_METRICS_ENABLED
+    void *handle = scalanative_GC_get_current_thread_handle();
+    assert(handle == (void *)currentMutatorThread);
+
+    uint64_t b0 = scalanative_GC_get_current_thread_allocated_bytes();
+    uint64_t t0 = scalanative_GC_get_total_allocated_bytes();
+    assert(t0 >= b0);
+
+    // 2. Small TLAB fast-path allocations must report exact aligned byte deltas
+    //    without writing allocatedBytes on the fast path.
+    size_t nodeAligned = Jade_AlignUp(sizeof(TestNode), JADE_ALLOC_ALIGNMENT);
+    for (int i = 0; i < 64; i++) {
+        TestNode *n = allocNode(2000000ULL + (uint64_t)i);
+        verifyNode(n, 2000000ULL + (uint64_t)i);
+    }
+    uint64_t b1 = scalanative_GC_get_current_thread_allocated_bytes();
+    assert(b1 - b0 == 64ULL * (uint64_t)nodeAligned);
+    assert((uint64_t)scalanative_GC_get_thread_allocated_bytes(handle) == b1);
+
+    // 3. Allocations spanning multiple 64KB TLAB refills must flush cleanly
+    //    with zero undercount or double-count.
+    size_t arrAligned =
+        Jade_AlignUp((size_t)byteArrayRtti->size + 4096U, JADE_ALLOC_ALIGNMENT);
+    for (int i = 0; i < 32; i++) {
+        ArrayHeader *a =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096, 1);
+        assert(a != NULL);
+    }
+    uint64_t b2 = scalanative_GC_get_current_thread_allocated_bytes();
+    assert(b2 - b1 == 32ULL * (uint64_t)arrAligned);
+
+    // 4. Humongous allocation (> regionSize / 2 = 128KB) must account directly
+    //    without TLAB double-counting.
+    size_t humLen = 160 * 1024;
+    size_t humAligned = Jade_AlignUp((size_t)byteArrayRtti->size + humLen,
+                                     JADE_ALLOC_ALIGNMENT);
+    ArrayHeader *hum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humLen, 1);
+    assert(hum != NULL);
+    uint64_t b3 = scalanative_GC_get_current_thread_allocated_bytes();
+    assert(b3 - b2 == (uint64_t)humAligned);
+
+    // 5. Retiring buffers and running Young/Old/Full GC must preserve exact
+    //    allocated bytes (zero lost TLAB tail).
+    scrubStackFrame();
+    JadeCollector_CollectYoung(&jadeHeap, true);
+    JadeCollector_CollectOld(&jadeHeap, true);
+    JadeCollector_CollectFullSTW(&jadeHeap, true, false);
+    uint64_t b4 = scalanative_GC_get_current_thread_allocated_bytes();
+    assert(b4 == b3);
+    assert(scalanative_GC_get_total_allocated_bytes() >= b4);
+
+    printf("  PASS (tlab@0, heapBase@32, bitmap@40, exact deltas: small=%lluB "
+           "refill=%lluB humongous=%lluB postGC=%lluB)\n",
+           (unsigned long long)(b1 - b0), (unsigned long long)(b2 - b1),
+           (unsigned long long)(b3 - b2), (unsigned long long)b4);
+#else
+    printf("  PASS (tlab@0, heapBase@32, bitmap@40, metrics disabled)\n");
+#endif
 }
 
 int main(void) {
@@ -2547,6 +2637,7 @@ int main(void) {
     test_concurrent_weak_reference_processing();
     test_header_identity_hash_and_active_copy_region_packing();
     test_adaptive_young_pacing_and_lvb_mid_path();
+    test_v6_fast_alloc_layout_and_exact_metrics();
 
     printf("=== ALL JADE GC C TESTS PASSED ===\n");
     return 0;

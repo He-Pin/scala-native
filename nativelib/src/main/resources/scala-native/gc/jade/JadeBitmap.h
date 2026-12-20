@@ -67,8 +67,19 @@ static inline bool JadeBitmap_SetAtomic(JadeBitmap *bm, size_t bit) {
 
 // Fast lock-free publish for thread-exclusive 512B-aligned TLAB slices:
 // each 64-bit bitmap word covers 512B (64 x 8B granules), so no two mutators
-// share a word. A release store orders header/body initialization before the
-// object becomes visible in allocBitmap without an atomic RMW or dmb fence.
+// share a word. No concurrent GC thread scans active mutator TLABs (all active
+// TLABs are retired at STW before Young CSet / Old Mark / Old Group Phase 4b
+// scanning, and post-TAMS regions are skipped by concurrent marking/updating),
+// so relaxed store ordering is sound and avoids per-object ARM64 stlr fences.
+static inline void JadeBitmap_SetExclusiveRelaxed(JadeBitmap *bm, size_t bit) {
+    size_t wordIdx = bit >> 6;
+    uint64_t mask = 1ULL << (bit & 63U);
+    uint64_t cur =
+        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
+    atomic_store_explicit(&bm->words[wordIdx], cur | mask,
+                          memory_order_relaxed);
+}
+
 static inline void JadeBitmap_SetExclusiveRelease(JadeBitmap *bm, size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63U);
