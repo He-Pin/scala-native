@@ -24,6 +24,70 @@ class NativeThreadParkGCTest {
   @Test def timedParkWhileProcessingWeakReferences(): Unit =
     checkPark(timed = true)
 
+  // Moving GCs (e.g. Helix) evacuate managed ByteArrays out of Young regions
+  // and reuse those regions for new TLABs. Verify that spawning, parking,
+  // unparking, and terminating threads across heavy Young allocation churn
+  // keeps native pthread mutex/cond storage intact.
+  @Test def threadLifecycleAcrossYoungEvacuation(): Unit = {
+    AssumesHelper.assumeMultithreadingIsEnabled()
+
+    val rounds = 8
+    val threadsPerRound = 8
+    val failure = new AtomicReference[java.lang.Throwable]()
+
+    var r = 0
+    while (r < rounds) {
+      val ready = new CountDownLatch(threadsPerRound)
+      val proceed = new CountDownLatch(1)
+      val threads = new scala.Array[Thread](threadsPerRound)
+      var i = 0
+      while (i < threadsPerRound) {
+        val t = new Thread(() => {
+          try {
+            ready.countDown()
+            proceed.await()
+            var k = 0
+            var acc = 0
+            while (k < 2048) {
+              val buf = new scala.Array[Byte](1024)
+              buf(0) = k.toByte
+              acc += buf(0)
+              k += 1
+            }
+            if (acc == Int.MinValue) throw new AssertionError("unreachable")
+          } catch {
+            case ex: java.lang.Throwable =>
+              failure.compareAndSet(null, ex)
+              ()
+          }
+        })
+        t.setDaemon(true)
+        threads(i) = t
+        t.start()
+        i += 1
+      }
+      assertTrue(ready.await(CompletionTimeoutSeconds, TimeUnit.SECONDS))
+      // Force GC + Young region churn while threads hold their park mutex/conds
+      var c = 0
+      while (c < 4096) {
+        val churn = new scala.Array[Byte](2048)
+        churn(0) = c.toByte
+        c += 1
+      }
+      GC.collect()
+      proceed.countDown()
+      i = 0
+      while (i < threadsPerRound) {
+        threads(i).join(CompletionTimeoutSeconds * 1000L)
+        assertFalse("worker thread did not terminate", threads(i).isAlive)
+        i += 1
+      }
+      val err = failure.get()
+      if (err != null) throw err
+      r += 1
+    }
+  }
+
   private def checkPark(timed: Boolean): Unit = {
     AssumesHelper.assumeMultithreadingIsEnabled()
     assumeTrue("weak references", LinktimeInfo.isWeakReferenceSupported)

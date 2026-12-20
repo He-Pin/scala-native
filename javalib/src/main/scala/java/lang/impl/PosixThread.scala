@@ -7,6 +7,7 @@ import scala.annotation._
 import scala.scalanative.annotation._
 import scala.scalanative.libc.stdatomic._
 import scala.scalanative.libc.stdatomic.memory_order.memory_order_seq_cst
+import scala.scalanative.libc.stdlib
 import scala.scalanative.meta.LinktimeInfo._
 import scala.scalanative.posix.errno._
 import scala.scalanative.posix.poll._
@@ -36,10 +37,19 @@ private[java] class PosixThread(
     osDefaultStackSize = PosixThread.defaultOSStackSize
   )
 
-  private val _state = new scala.Array[scala.Byte](StateSize)
+  // Allocate pthread mutex/cond storage off-heap: POSIX forbids relocating
+  // initialized synchronization primitives, and moving GCs (e.g. Helix) would
+  // otherwise evacuate a managed Array[Byte] while raw Ptr fields remain stale.
+  private val _state: Ptr[Byte] =
+    if (isMultithreadingEnabled) {
+      val ptr = stdlib.calloc(1.toUSize, StateSize.toUSize)
+      if (ptr == null)
+        throw new OutOfMemoryError("Cannot allocate PosixThread state")
+      ptr
+    } else null
 
   private def stateAt[T](offset: Int): Ptr[T] =
-    if (isMultithreadingEnabled) _state.at(offset).asInstanceOf[Ptr[T]]
+    if (isMultithreadingEnabled) (_state + offset).asInstanceOf[Ptr[T]]
     else null
 
   private val lock: Ptr[pthread_mutex_t] = stateAt(LockOffset)
@@ -78,6 +88,7 @@ private[java] class PosixThread(
       case ex: Throwable =>
         if (relativeReady) pthread_cond_destroy(condition(ConditionRelativeIdx))
         if (mutexReady) pthread_mutex_destroy(lock)
+        stdlib.free(_state)
         throw ex
     }
   }
@@ -94,10 +105,12 @@ private[java] class PosixThread(
       val attrs = stackalloc[Byte](pthread_attr_t_size)
         .asInstanceOf[Ptr[pthread_attr_t]]
 
-      checkStatus("thread attrs init") {
-        pthread_attr_init(attrs)
-      }
+      var attrsReady = false
       try {
+        checkStatus("thread attrs init") {
+          pthread_attr_init(attrs)
+        }
+        attrsReady = true
         checkStatus("thread attrs - set detach") {
           pthread_attr_setdetachstate(attrs, PTHREAD_CREATE_DETACHED)
         }
@@ -113,16 +126,26 @@ private[java] class PosixThread(
           )
         }
         !id
-      } finally if (attrs != null) pthread_attr_destroy(attrs)
+      } catch {
+        case ex: Throwable =>
+          pthread_cond_destroy(condition(ConditionAbsoluteIdx))
+          pthread_cond_destroy(condition(ConditionRelativeIdx))
+          pthread_mutex_destroy(lock)
+          stdlib.free(_state)
+          throw ex
+      } finally if (attrsReady) pthread_attr_destroy(attrs)
     }
 
   override def onTermination(): Unit = {
     if (isMultithreadingEnabled) {
-      terminated = true
-      UnparkGuard.close(unparkGuardAtomic)
-      pthread_cond_destroy(condition(0))
-      pthread_cond_destroy(condition(1))
-      pthread_mutex_destroy(lock)
+      if (!terminated) {
+        terminated = true
+        UnparkGuard.close(unparkGuardAtomic)
+        pthread_cond_destroy(condition(0))
+        pthread_cond_destroy(condition(1))
+        pthread_mutex_destroy(lock)
+        stdlib.free(_state)
+      }
     }
     super.onTermination()
   }
@@ -468,15 +491,24 @@ private[java] class PosixThread(
 private[lang] object PosixThread extends NativeThread.Companion {
   override type Impl = PosixThread
 
-  private val _state = new scala.Array[scala.Byte](CompanionStateSize)
-  private val conditionRelativeCondAttr =
-    _state
-      .at(ConditionRelativeAttrOffset)
-      .asInstanceOf[Ptr[pthread_condattr_t]]
-  private val mutexAttr =
-    _state
-      .at(MutexAttrOffset)
-      .asInstanceOf[Ptr[pthread_mutexattr_t]]
+  private val _state: Ptr[Byte] =
+    if (isMultithreadingEnabled) {
+      val ptr = stdlib.calloc(1.toUSize, CompanionStateSize.toUSize)
+      if (ptr == null)
+        throw new OutOfMemoryError(
+          "Cannot allocate PosixThread companion state"
+        )
+      ptr
+    } else null
+  private val conditionRelativeCondAttr: Ptr[pthread_condattr_t] =
+    if (isMultithreadingEnabled)
+      (_state + ConditionRelativeAttrOffset)
+        .asInstanceOf[Ptr[pthread_condattr_t]]
+    else null
+  private val mutexAttr: Ptr[pthread_mutexattr_t] =
+    if (isMultithreadingEnabled)
+      (_state + MutexAttrOffset).asInstanceOf[Ptr[pthread_mutexattr_t]]
+    else null
 
   if (isMultithreadingEnabled) {
     checkStatus("relative-time conditions attrs init") {
