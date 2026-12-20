@@ -1,7 +1,116 @@
+From feee6db38a330e612554669164eb61670e7bc0a5 Mon Sep 17 00:00:00 2001
+From: local-stack <local-stack@example.invalid>
+Date: Sun, 20 Dec 2026 00:58:00 +0000
+Subject: [PATCH 1/3] perf(javalib): add String slice fast paths in
+ AbstractStringBuilder.append0
+
+Mirror append0(String) inside append0(CharSequence, Int, Int) when chars is a String so Latin1-to-Latin1 and UTF16-to-UTF16 slices that already fit skip widens(), reserve(), and redundant destination dispatch.
+
+Adds appendStringSliceFastPaths test to StringBuilderCompactTest.
+
+Refs #5814
+---
+ .../java/lang/AbstractStringBuilder.scala     | 25 +++++++++++--
+ .../lang/StringBuilderCompactTest.scala       | 37 +++++++++++++++++++
+ 2 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala b/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala
+index 3d5402e5..2f1f8a92 100644
+--- a/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala
++++ b/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala
+@@ -247,6 +247,16 @@ protected abstract class AbstractStringBuilder private (unit: Unit) {
+     string.copyChars(0, adding, value, count)
+   }
+ 
++  @noinline private def appendGrowing(
++      string: String,
++      start: scala.Int,
++      end: scala.Int,
++      adding: scala.Int
++  ): Unit = {
++    reserve(adding, widens(string, start, end))
++    string.copyChars(start, end, value, count)
++  }
++
+   // Appends the chars of another builder, read once as above
+   protected final def appendBuilder(asb: AbstractStringBuilder): Unit =
+     appendBuffer(asb.value, 0, asb.length())
+@@ -289,9 +299,18 @@ protected abstract class AbstractStringBuilder private (unit: Unit) {
+     val length = end - start
+     chars0 match {
+       case str: String =>
+-        reserve(length, widens(str, start, end))
+-        str.copyChars(start, end, value, count)
+-        count += length
++        val c = count
++        value match {
++          // Fast paths: the chars fit as they are
++          case b: Array[scala.Byte]
++              if str.hasLatin1Coder() && length <= b.length - c =>
++            str.copyLatin1(start, end, b, c)
++          case a: Array[scala.Char] if length <= a.length - c =>
++            str.getChars(start, end, a, c)
++          case _ =>
++            appendGrowing(str, start, end, length)
++        }
++        count = c + length
+       case asb: AbstractStringBuilder =>
+         appendBuffer(asb.value, start, length)
+       case _ =>
+diff --git a/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala b/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala
+index 348b1290..cf6576c4 100644
+--- a/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala
++++ b/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala
+@@ -460,4 +460,41 @@ class StringBuilderCompactTest {
+       }
+     }
+   }
++
++  @Test def appendStringSliceFastPaths(): Unit = {
++    val latin = "0123456789abcdefghijklmnopqrstuvwxyz"
++    val mixed = "abcądef"
++
++    // Latin1 -> Latin1 within capacity
++    val sb1 = new java.lang.StringBuilder(32).append("pre:")
++    sb1.append(latin: CharSequence, 4, 14)
++    assertEquals("pre:456789abcd", sb1.toString)
++
++    // Latin1 -> Latin1 growing past capacity
++    val sb2 = new java.lang.StringBuilder(4).append("x")
++    sb2.append(latin: CharSequence, 0, latin.length)
++    assertEquals("x" + latin, sb2.toString)
++
++    // UTF16 string with Latin1-only slice -> Latin1 builder
++    val sb3 = new java.lang.StringBuilder(16).append("head-")
++    sb3.append(mixed: CharSequence, 4, 7)
++    assertEquals("head-def", sb3.toString)
++
++    // UTF16 string with non-Latin1 slice -> widens Latin1 builder
++    val sb4 = new java.lang.StringBuilder(16).append("head-")
++    sb4.append(mixed: CharSequence, 2, 5)
++    assertEquals("head-cąd", sb4.toString)
++
++    // UTF16 builder within capacity and growing
++    val sb5 = new java.lang.StringBuilder(16).append("ą:")
++    sb5.append(latin: CharSequence, 10, 15)
++    assertEquals("ą:abcde", sb5.toString)
++    sb5.append(mixed: CharSequence, 0, mixed.length)
++    assertEquals("ą:abcde" + mixed, sb5.toString)
++
++    // Empty slice and null CharSequence
++    sb5.append(latin: CharSequence, 3, 3)
++    sb5.append(null: CharSequence, 1, 3)
++    assertEquals("ą:abcde" + mixed + "ul", sb5.toString)
++  }
+ }
+-- 
+2.39.5
+
+
 From 3eba8becd75b8be75199bb7407962fd5cf9baf7d Mon Sep 17 00:00:00 2001
 From: local-stack <local-stack@example.invalid>
 Date: Sun, 20 Dec 2026 01:23:21 +0000
-Subject: [PATCH] perf(javalib): avoid noinline fallback for String slice
+Subject: [PATCH 2/3] perf(javalib): avoid noinline fallback for String slice
  appends
 
 Inline the Latin1/UTF16 slice branches in AbstractStringBuilder.append0(CharSequence, Int, Int) so UTF16 String slices that fit Latin1 and growing Latin1/UTF16 appends avoid the @noinline appendGrowing call overhead, widens(), and redundant copyChars() dispatch.
@@ -81,5 +190,110 @@ index 2f1f8a92..5a5d97c2 100644
          }
          count = c + length
        case asb: AbstractStringBuilder =>
+-- 
+2.39.5
+
+
+From d16acd19dada94f22869814b170d53d8c1c7ff4a Mon Sep 17 00:00:00 2001
+From: local-stack <local-stack@example.invalid>
+Date: Sun, 20 Dec 2026 02:57:19 +0000
+Subject: [PATCH 3/3] perf(javalib): avoid unsafe Array[Byte] cast after
+ enlargeBuffer
+
+---
+ .../java/lang/AbstractStringBuilder.scala     | 16 +++----
+ .../lang/StringBuilderCompactTest.scala       | 48 +++++++++++++++++++
+ 2 files changed, 56 insertions(+), 8 deletions(-)
+
+diff --git a/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala b/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala
+index 5a5d97c2..542f037d 100644
+--- a/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala
++++ b/javalib/src/main/scala/java/lang/AbstractStringBuilder.scala
+@@ -298,20 +298,20 @@ protected abstract class AbstractStringBuilder private (unit: Unit) {
+                 str.copyLatin1(start, end, b, c)
+               } else {
+                 enlargeBuffer(c + length)
+-                str.copyLatin1(
+-                  start,
+-                  end,
+-                  value.asInstanceOf[Array[scala.Byte]],
+-                  c
+-                )
++                str.copyChars(start, end, value, c)
+               }
+             } else {
+               if (str.fitsLatin1(start, end)) {
+-                if (length > b.length - c) enlargeBuffer(c + length)
++                if (length <= b.length - c) {
++                  str.copyChars(start, end, b, c)
++                } else {
++                  enlargeBuffer(c + length)
++                  str.copyChars(start, end, value, c)
++                }
+               } else {
+                 inflate(c + length)
++                str.copyChars(start, end, value, c)
+               }
+-              str.copyChars(start, end, value, c)
+             }
+           case a: Array[scala.Char] =>
+             if (length <= a.length - c) {
+diff --git a/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala b/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala
+index cf6576c4..fe9000c0 100644
+--- a/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala
++++ b/unit-tests/shared/src/test/scala/org/scalanative/testsuite/javalib/lang/StringBuilderCompactTest.scala
+@@ -497,4 +497,52 @@ class StringBuilderCompactTest {
+     sb5.append(null: CharSequence, 1, 3)
+     assertEquals("ą:abcde" + mixed + "ul", sb5.toString)
+   }
++
++  @Test def appendStringSliceEdgeCases(): Unit = {
++    val latin = "0123456789abcdefghijklmnopqrstuvwxyz"
++    val mixed = "abcądef"
++    val subMixed = mixed.substring(1) // non-zero offset UTF16 string
++
++    // Substring with non-zero offset: Latin1-only slice and non-Latin1 boundaries
++    val sb1 = new java.lang.StringBuilder(16).append("x")
++    sb1.append(subMixed: CharSequence, 3, 6) // "def" (adjacent to 'ą')
++    assertEquals("xdef", sb1.toString)
++    val sb2 = new java.lang.StringBuilder(16).append("x")
++    sb2.append(subMixed: CharSequence, 2, 3) // "ą" at start == end - 1
++    assertEquals("xą", sb2.toString)
++
++    // Published (shared) buffer remains immutable across in-capacity and growing slice appends
++    val sbShared = new java.lang.StringBuilder(16).append("base:")
++    val snap1 = sbShared.toString
++    sbShared.append(latin: CharSequence, 0, 4) // in-capacity
++    val snap2 = sbShared.toString
++    sbShared.append(latin: CharSequence, 4, 24) // forces grow
++    assertEquals("base:", snap1)
++    assertEquals("base:0123", snap2)
++    assertEquals("base:0123456789abcdefghijklmn", sbShared.toString)
++
++    // Bounds checks (including invalid empty ranges)
++    val sbErr = new java.lang.StringBuilder("ok")
++    assertThrows(
++      classOf[IndexOutOfBoundsException],
++      sbErr.append(latin: CharSequence, -1, 2)
++    )
++    assertThrows(
++      classOf[IndexOutOfBoundsException],
++      sbErr.append(latin: CharSequence, 5, 3)
++    )
++    assertThrows(
++      classOf[IndexOutOfBoundsException],
++      sbErr.append(latin: CharSequence, 0, latin.length + 1)
++    )
++    assertThrows(
++      classOf[IndexOutOfBoundsException],
++      sbErr.append(latin: CharSequence, -1, -1)
++    )
++    assertThrows(
++      classOf[IndexOutOfBoundsException],
++      sbErr.append(latin: CharSequence, latin.length + 1, latin.length + 1)
++    )
++    assertEquals("ok", sbErr.toString)
++  }
+ }
 -- 
 2.39.5
