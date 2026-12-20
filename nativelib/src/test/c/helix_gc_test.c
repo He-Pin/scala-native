@@ -4311,6 +4311,179 @@ static NOINLINE void test_root_filter_young_only_and_old_group(void) {
            "verified under HELIX_ROOT_FILTER_YOUNG_ONLY)\n");
 }
 
+// =============================================================================
+// Test 29: V16-4 Old LVB Copy Queue, Post-STW Card Merge & Young Mark Queue
+// =============================================================================
+static _Atomic(uintptr_t) test29Chains[64];
+static _Atomic(uintptr_t) test29OldToYoungHolders[64];
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static atomic_bool test29Stop = false;
+
+static void *test29LvbAndCardMutator(void *arg) {
+    (void)arg;
+    uint64_t iter = 0;
+    while (!atomic_load_explicit(&test29Stop, memory_order_acquire)) {
+        for (int i = 0; i < 64; i++) {
+            // Hammer LVB reads along 3-hop Old chains during Phase 4 Group
+            // evacuation so mutator LVB wins copies onto oldLvbCopyQueue.
+            TestNode *a = (TestNode *)helixLoadRef(&test29Chains[i]);
+            if (a != NULL) {
+                assert(a->id == (uint64_t)(290000 + i * 3));
+                TestNode *b =
+                    (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&a->next);
+                if (b != NULL) {
+                    assert(b->id == (uint64_t)(290000 + i * 3 + 1));
+                    TestNode *c = (TestNode *)helixLoadRef(
+                        (_Atomic(uintptr_t) *)&b->next);
+                    assert(c != NULL &&
+                           c->id == (uint64_t)(290000 + i * 3 + 2));
+                }
+            }
+            // Concurrently write fresh Young children into Old holders during
+            // Phase 4 to verify post-STW workerOldMergeCards preserves every
+            // Old->Young dirty card for the subsequent Young GC.
+            if ((iter & 3ULL) == 0ULL) {
+                TestNode *holder =
+                    (TestNode *)helixLoadRef(&test29OldToYoungHolders[i]);
+                if (holder != NULL) {
+                    TestNode *freshChild = allocNode((uint64_t)(295000 + i));
+                    helixStoreRef((_Atomic(uintptr_t) *)&holder->next,
+                                  (void *)freshChild);
+                }
+            }
+        }
+        iter++;
+        scalanative_GC_yield();
+    }
+    return NULL;
+}
+#endif
+
+static NOINLINE void setupTest29Chains(void) {
+    for (int i = 0; i < 64; i++) {
+        TestNode *c = allocNode((uint64_t)(290000 + i * 3 + 2));
+        TestNode *b = allocNode((uint64_t)(290000 + i * 3 + 1));
+        TestNode *a = allocNode((uint64_t)(290000 + i * 3));
+        helixStoreRef((_Atomic(uintptr_t) *)&b->next, (void *)c);
+        helixStoreRef((_Atomic(uintptr_t) *)&a->next, (void *)b);
+        helixStoreRef(&test29Chains[i], (void *)a);
+        TestNode *holder = allocNode((uint64_t)(294000 + i));
+        helixStoreRef(&test29OldToYoungHolders[i], (void *)holder);
+        // Pad with garbage so Old regions stay sparse and enter Phase 4 Groups.
+        for (int g = 0; g < 180; g++) {
+            (void)allocNode(2990000ULL + (uint64_t)(i * 180 + g));
+        }
+    }
+}
+
+static NOINLINE void attachFreshYoungToTest29Holders(void) {
+    for (int i = 0; i < 64; i++) {
+        TestNode *holder =
+            (TestNode *)helixLoadRef(&test29OldToYoungHolders[i]);
+        assert(holder != NULL);
+        TestNode *child = allocNode((uint64_t)(295000 + i));
+        helixStoreRef((_Atomic(uintptr_t) *)&holder->next, (void *)child);
+    }
+}
+
+static NOINLINE void verifyTest29Intact(void) {
+    for (int i = 0; i < 64; i++) {
+        TestNode *a = (TestNode *)helixLoadRef(&test29Chains[i]);
+        assert(a != NULL && a->id == (uint64_t)(290000 + i * 3));
+        uint32_t rA = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)a);
+        assert(atomic_load(&helixHeap.regions[rA].state) != HELIX_REGION_FREE);
+        TestNode *b = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&a->next);
+        assert(b != NULL && b->id == (uint64_t)(290000 + i * 3 + 1));
+        uint32_t rB = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)b);
+        assert(atomic_load(&helixHeap.regions[rB].state) != HELIX_REGION_FREE);
+        TestNode *c = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&b->next);
+        assert(c != NULL && c->id == (uint64_t)(290000 + i * 3 + 2));
+        uint32_t rC = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c);
+        assert(atomic_load(&helixHeap.regions[rC].state) != HELIX_REGION_FREE);
+
+        TestNode *holder =
+            (TestNode *)helixLoadRef(&test29OldToYoungHolders[i]);
+        assert(holder != NULL && holder->id == (uint64_t)(294000 + i));
+        TestNode *child =
+            (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&holder->next);
+        assert(child != NULL && child->id == (uint64_t)(295000 + i));
+        uint32_t rCh = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
+        assert(atomic_load(&helixHeap.regions[rCh].state) != HELIX_REGION_FREE);
+    }
+}
+
+static NOINLINE void test_old_lvb_copy_queue_and_young_mark_separation(void) {
+    printf("[Test 29] V16-4 Old LVB Copy Queue, Post-STW Card Merge & "
+           "Young Mark Queue Separation...\n");
+    static bool rootsRegistered = false;
+    if (!rootsRegistered) {
+        scalanative_GC_add_roots((void *)test29Chains,
+                                 (void *)(test29Chains + 64));
+        scalanative_GC_add_roots((void *)test29OldToYoungHolders,
+                                 (void *)(test29OldToYoungHolders + 64));
+        rootsRegistered = true;
+    }
+
+    setupTest29Chains();
+    scrubStackFrame();
+    for (int r = 0; r < 3; r++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    attachFreshYoungToTest29Holders();
+    scrubStackFrame();
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&test29Stop, false, memory_order_release);
+    pthread_t workers[2];
+    for (int t = 0; t < 2; t++) {
+        assert(scalanative_GC_pthread_create(
+                   &workers[t], NULL, test29LvbAndCardMutator, NULL) == 0);
+    }
+    for (int c = 0; c < 3; c++) {
+        HelixCollector_CollectOld(&helixHeap, true);
+    }
+    atomic_store_explicit(&test29Stop, true, memory_order_release);
+    for (int t = 0; t < 2; t++) {
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        pthread_join(workers[t], NULL);
+        HelixMutatorThread_Admit(currentMutatorThread);
+    }
+#else
+    HelixCollector_CollectOld(&helixHeap, true);
+#endif
+
+    // Verify all auxiliary queues and card buffers satisfy post-Old-GC
+    // invariants.
+    quiesceBgGcBegin();
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.oldMarkQueue));
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.oldMarkYoungQueue));
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.oldMarkRawYoungRoots));
+    size_t committedCards = HelixHeap_CommittedCards(&helixHeap);
+    for (size_t c = 0; c < committedCards; c++) {
+        assert(helixHeap.oldGroupDrainCards[c] == 0);
+        assert(helixHeap.cardSnapshot[c] == 0);
+    }
+    quiesceBgGcEnd();
+
+    // Trigger Young GC + recycle churn to prove merged Old->Young cards
+    // evacuated every Young child before reclaiming Young regions.
+    HelixCollector_CollectYoung(&helixHeap, true);
+    for (int i = 0; i < 4000; i++) {
+        (void)allocNode(2980000ULL + (uint64_t)i);
+    }
+    verifyTest29Intact();
+    scrubStackFrame();
+
+    for (int i = 0; i < 64; i++) {
+        atomic_store(&test29Chains[i], 0);
+        atomic_store(&test29OldToYoungHolders[i], 0);
+    }
+    printf("  PASS (oldLvbCopyQueue transitive updates, post-STW card merge, "
+           "and oldMarkYoungQueue separation verified)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4362,6 +4535,7 @@ int main(void) {
     test_old_group_linear_predrain_and_shared_tlab_snapshot();
     test_parallel_deferred_reclaim_and_multitb_region_sizing();
     test_root_filter_young_only_and_old_group();
+    test_old_lvb_copy_queue_and_young_mark_separation();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     test_corunning_young_during_old_phase1_mark();
 #else

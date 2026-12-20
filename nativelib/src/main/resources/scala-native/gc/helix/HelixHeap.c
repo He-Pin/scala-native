@@ -620,9 +620,17 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_OLD_BUILD_RSET:
     case HELIX_TASK_OLD_UPDATE_REFS:
-    case HELIX_TASK_OLD_DRAIN_CARDS:
+    case HELIX_TASK_OLD_MERGE_CARDS:
         return clampUsefulThreads(workUnits > 0 ? ((workUnits + 127U) / 128U)
                                                 : 1U);
+    case HELIX_TASK_OLD_DRAIN_LVB_COPIES: {
+        size_t chunks = HelixWorkQueue_ChunkCount(&heap->oldLvbCopyQueue);
+        return clampUsefulThreads(chunks);
+    }
+    case HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS: {
+        size_t chunks = HelixWorkQueue_ChunkCount(&heap->oldMarkRawYoungRoots);
+        return clampUsefulThreads(chunks);
+    }
     case HELIX_TASK_RECLAIM_REGIONS:
         return clampUsefulThreads(workUnits > 0 ? ((workUnits + 7U) / 8U) : 1U);
     case HELIX_TASK_YOUNG_EVAC:
@@ -633,6 +641,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_OLD_MARK:
     case HELIX_TASK_FULL_MARK:
         if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
+            HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) == 0U &&
             HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) == 0U &&
             HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
             return 1;
@@ -957,10 +966,13 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     HelixWorkQueue_Init(&heap->youngWorkQueue);
     HelixWorkQueue_Init(&heap->oldMarkQueue);
+    HelixWorkQueue_Init(&heap->oldMarkYoungQueue);
+    HelixWorkQueue_Init(&heap->oldMarkRawYoungRoots);
     HelixSpanQueue_Init(&heap->oldSpanQueue);
     HelixWorkQueue_Init(&heap->satbQueue);
     HelixWorkQueue_Init(&heap->youngWeakRefQueue);
     HelixWorkQueue_Init(&heap->oldWeakRefQueue);
+    HelixWorkQueue_Init(&heap->oldLvbCopyQueue);
     HelixGroupPlan_Init(&heap->groupPlan);
 
     atomic_init(&heap->promotionRateBps, 0);
@@ -1096,10 +1108,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
 
     mutex_init(&heap->youngWorkQueue.lock);
     mutex_init(&heap->oldMarkQueue.lock);
+    mutex_init(&heap->oldMarkYoungQueue.lock);
+    mutex_init(&heap->oldMarkRawYoungRoots.lock);
     mutex_init(&heap->oldSpanQueue.lock);
     mutex_init(&heap->satbQueue.lock);
     mutex_init(&heap->youngWeakRefQueue.lock);
     mutex_init(&heap->oldWeakRefQueue.lock);
+    mutex_init(&heap->oldLvbCopyQueue.lock);
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
 
@@ -2342,9 +2357,21 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
         }
     }
 
+    // Try once more respecting the evacuation reserve, then (only after two
+    // Full STW GCs have failed to lift freeRegionCount above the reserve, e.g.
+    // under transient conservative stack pinning on tight heaps) allow dipping
+    // into the reserve so mutators can allocate into the shared Young region,
+    // unwind their frames, and release transient pins instead of false-OOMing
+    // while free regions remain in freeList. `emergencyRegionId` stays
+    // separately reserved in HELIX_REGION_RESERVED for true OOM recovery.
     void *finalMem =
         allocFromBufferOrNewRegion(heap, tlab, HELIX_REGION_YOUNG, 0,
                                    alignedSize, refillSize, false, true, true);
+    if (finalMem == NULL) {
+        finalMem = allocFromBufferOrNewRegion(heap, tlab, HELIX_REGION_YOUNG, 0,
+                                              alignedSize, refillSize, true,
+                                              true, true);
+    }
     if (finalMem != NULL) {
         *outUsedTlab = (tlab != NULL);
         return finalMem;
@@ -2830,12 +2857,9 @@ Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
         uintptr_t p = HelixHeap_AddrForGranule(heap, foundGranule);
         while (p <= alignedAddr && p < regionTop) {
             const Object *curObj = (const Object *)p;
-            uintptr_t h = HelixObject_LoadHeaderRelaxed(curObj);
+            uintptr_t h = HelixObject_LoadHeaderAcquire(curObj);
             if (h == 0) {
                 return NULL;
-            }
-            if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
-                h = HelixObject_LoadHeaderAcquire(curObj);
             }
             size_t sz = helixSafeAlignedObjectSize(curObj, h);
             if (addr < p + sz) {
