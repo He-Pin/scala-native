@@ -186,8 +186,9 @@ private[codegen] abstract class AbstractCodeGen(
 
   /** Writes the module as `name.ll` or `name.bc`. */
   protected def write(dir: VirtualDirectory, name: String): Path = {
-    val path = Paths.get(s"$name.${moduleWriter.fileExtension}")
-    dir.write(path, moduleWriter.encode(moduleBuilder.finish()))
+    val writer: ir.ModuleWriter = if (helixStatepointEnabled) ir.TextWriter else moduleWriter
+    val path = Paths.get(s"$name.${writer.fileExtension}")
+    dir.write(path, writer.encode(moduleBuilder.finish()))
     dir.path.resolve(path)
   }
 
@@ -1283,7 +1284,19 @@ private[codegen] abstract class AbstractCodeGen(
             val values = new Array[Int](edges.size)
             i = 0
             while (i < edges.size) {
-              values(i) = (if (needsCast) constAddrSpaceAs(rawVals(i), phiTy) else rawVals(i)).bits
+              val rv = rawVals(i)
+              val normalized =
+                if (!needsCast) rv
+                else if (rv.isConst || rv.isGlobal) constAddrSpaceAs(rv, phiTy)
+                else if (functionBuilder.typeOf(rv) != phiTy)
+                  functionBuilder.insertCastBeforeTerminator(
+                    ir.BlockId(from(i)),
+                    ir.CastOp.AddrSpaceCast,
+                    rv,
+                    phiTy
+                  )
+                else rv
+              values(i) = normalized.bits
               i += 1
             }
             val dst = localOf(id, t)
@@ -1319,7 +1332,7 @@ private[codegen] abstract class AbstractCodeGen(
       }
       if (pendingPhiCasts != null && pendingPhiCasts.nonEmpty) {
         pendingPhiCasts.foreach { case (src, dst, dstTy) =>
-          functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(src), dstTy, dst)
+          functionBuilder.cast(if (functionBuilder.localType(src) == dstTy) ir.CastOp.BitCast else ir.CastOp.AddrSpaceCast, ir.Value.local(src), dstTy, dst)
         }
       }
     }
@@ -1868,12 +1881,23 @@ private[codegen] abstract class AbstractCodeGen(
         case nir.Comp.Fge => fcmp(ir.FloatPredicate.Oge)
       }
     case nir.Op.Conv(conv, ty, v) =>
-      functionBuilder.cast(
-        castOp(conv, v.ty, ty),
-        value(v),
-        llvmType(ty),
-        result
-      )
+      val srcVal = value(v)
+      val dstTy = llvmType(ty)
+      val rawOp = castOp(conv, v.ty, ty)
+      val op =
+        if (helixStatepointEnabled) {
+          val srcTy = functionBuilder.typeOf(srcVal)
+          if (rawOp == ir.CastOp.AddrSpaceCast && srcTy == dstTy)
+            ir.CastOp.BitCast
+          else if (rawOp == ir.CastOp.BitCast && types.isPointer(srcTy) && types.isPointer(dstTy) && srcTy != dstTy)
+            ir.CastOp.AddrSpaceCast
+          else if (rawOp == ir.CastOp.BitCast && types.isPointer(srcTy) && types.isInteger(dstTy))
+            ir.CastOp.PtrToInt
+          else if (rawOp == ir.CastOp.BitCast && types.isInteger(srcTy) && types.isPointer(dstTy))
+            ir.CastOp.IntToPtr
+          else rawOp
+        } else rawOp
+      functionBuilder.cast(op, srcVal, dstTy, result)
     case nir.Op.Fence(memoryOrder) =>
       functionBuilder.fence(ordering(memoryOrder))
     case op =>
