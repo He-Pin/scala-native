@@ -1056,7 +1056,12 @@ private[codegen] abstract class AbstractCodeGen(
                 _
               ) if platform.useJadeGCBarriers && g == Lower.GCJadeStateName =>
             if (fieldIdx == 0 || fieldIdx == 1) jadeFlagPtrIds(n.id) = 1
-            else if (fieldIdx >= 3) jadeInvariantPtrIds(n.id) = 1
+            // Fields 3..6 (heapBase, heapSize, regionShift, csetTable) are
+            // startup-immutable. Fields 7..8 (cardTable, cardTableBias) are
+            // STW-swapped by the double card table and MUST NOT be marked
+            // `!invariant.load` across safepoints.
+            else if (fieldIdx >= 3 && fieldIdx <= 6)
+              jadeInvariantPtrIds(n.id) = 1
           case nir.Inst.Let(
                 n,
                 nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),

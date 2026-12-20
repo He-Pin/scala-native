@@ -3046,6 +3046,174 @@ static void test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
         "Young recycle, active Young IsValidObjectStart non-materializing)\n");
 }
 
+// =============================================================================
+// Test 23: Double Card Table O(1) Pointer Swap & Single-Pass Unmaterialized
+//          Pinned Young Scan (per-slot keepCardDirty preservation)
+// =============================================================================
+static void assertCardSnapshotAllZero(const JadeHeap *heap) {
+    size_t committedCards = JadeHeap_CommittedCards(heap);
+    for (size_t c = 0; c < committedCards; c++) {
+        assert(heap->cardSnapshot[c] == 0);
+    }
+}
+
+static NOINLINE uint32_t setupUnmaterializedPinnedYoungChain(
+    _Atomic(uintptr_t) *rootSlot, uintptr_t *outChildOrigXor) {
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    // Populate >16 cards (>8KB) inside a fresh Young TLAB region so bitmapState
+    // is JADE_BM_ANCHORS_ONLY and Init-Young bulk-dirties a dense run (>=16
+    // cards). Holding `pinnedParent` on the stack in the caller cycle-pins its
+    // region (transitioning YOUNG -> YOUNG_SURVIVOR) WITHOUT permanently
+    // tenuring it to JADE_REGION_OLD, exercising the single-pass
+    // zero-materialize scan path!
+    for (int i = 0; i < 400; i++) {
+        (void)allocNode(230000ULL + (uint64_t)i);
+    }
+    TestNode *pinnedParent = allocNode(230901ULL);
+    uint32_t parentRegion =
+        JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)pinnedParent);
+    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == JADE_BM_ANCHORS_ONLY);
+
+    // Place child in a separate unpinned Young region so Young GC #1 evacuates
+    // child into a Survivor region (still Young generation!).
+    JadeMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *child = allocNode(230902ULL);
+    uint32_t childRegion = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)child);
+    assert(childRegion != parentRegion);
+    *outChildOrigXor = (uintptr_t)child ^ 0xA5A5A5A5A5A5A5A5ULL;
+
+    jadeStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, child);
+    jadeStoreRef(rootSlot, pinnedParent);
+    return parentRegion;
+}
+
+static NOINLINE uintptr_t runCyclePinnedYoungGc1AndVerify(
+    _Atomic(uintptr_t) *rootSlot, uint32_t parentRegion, uintptr_t prevChildXor,
+    uint8_t *cardTableBefore1, uint8_t *cardSnapBefore1) {
+    // Keep a volatile stack reference to `parent` so Init-Young conservatively
+    // cycle-pins `parentRegion` (YOUNG -> YOUNG_SURVIVOR, age=1, NOT OLD).
+    TestNode *volatile stackPinParent = (TestNode *)jadeLoadRef(rootSlot);
+    assert(stackPinParent != NULL);
+
+    assert(JadeCollector_CollectYoung(&jadeHeap, true));
+    assert(jadeHeap.cardTable == cardSnapBefore1);
+    assert(jadeHeap.cardSnapshot == cardTableBefore1);
+    assert(scalanative_GC_jade_card_table == jadeHeap.cardTable);
+    assert(scalanative_GC_jade_card_table_bias ==
+           (uint8_t *)((uintptr_t)jadeHeap.cardTable -
+                       (jadeHeap.heapBase >> JADE_CARD_SHIFT)));
+    assertCardSnapshotAllZero(&jadeHeap);
+
+    // Parent region must have stayed YOUNG_SURVIVOR and unmaterialized
+    // (`JADE_BM_ANCHORS_ONLY` -> zero-atomic-write single-pass scan!).
+    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].state,
+                                memory_order_acquire) ==
+           JADE_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == JADE_BM_ANCHORS_ONLY);
+
+    TestNode *parent = stackPinParent;
+    verifyNode(parent, 230901ULL);
+    TestNode *child =
+        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parent->next);
+    verifyNode(child, 230902ULL);
+    assert((uintptr_t)child != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
+    uint32_t childR = JadeHeap_RegionIndex(&jadeHeap, (uintptr_t)child);
+    assert(atomic_load_explicit(&jadeHeap.regions[childR].state,
+                                memory_order_acquire) ==
+           JADE_REGION_YOUNG_SURVIVOR);
+    return (uintptr_t)child ^ 0xA5A5A5A5A5A5A5A5ULL;
+}
+
+static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
+    _Atomic(uintptr_t) *rootSlot, uint32_t parentRegion, uintptr_t prevChildXor,
+    uint8_t *cardTableBefore1, uint8_t *cardSnapBefore1) {
+    // Permanently pin `parent` so Young GC #2 tenures `parentRegion` in-place
+    // to JADE_REGION_OLD, materializes its bitmap once for O(512B) sparse Old
+    // scans, swaps card tables back cleanly, AND evacuates `child` via the
+    // keepCardDirty mark preserved by Young GC #1!
+    TestNode *parent = (TestNode *)jadeLoadRef(rootSlot);
+    scalanative_GC_jade_pin(parent);
+    parent = NULL;
+
+    scrubStackFrame();
+    assert(JadeCollector_CollectYoung(&jadeHeap, true));
+    assert(jadeHeap.cardTable == cardTableBefore1);
+    assert(jadeHeap.cardSnapshot == cardSnapBefore1);
+    assert(scalanative_GC_jade_card_table == jadeHeap.cardTable);
+    assertCardSnapshotAllZero(&jadeHeap);
+
+    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].state,
+                                memory_order_acquire) == JADE_REGION_OLD);
+    assert(atomic_load_explicit(&jadeHeap.regions[parentRegion].bitmapState,
+                                memory_order_acquire) == JADE_BM_FULL);
+
+    TestNode *parentAfter = (TestNode *)jadeLoadRef(rootSlot);
+    verifyNode(parentAfter, 230901ULL);
+    TestNode *childAfter =
+        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parentAfter->next);
+    verifyNode(childAfter, 230902ULL);
+    assert((uintptr_t)childAfter != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
+}
+
+static void test_double_card_table_swap_and_pinned_young_single_pass(void) {
+    printf("[Test 23] Double Card Table O(1) Swap & Unmaterialized Pinned "
+           "Young Single-Pass Scan...\n");
+
+    static _Atomic(uintptr_t) rootSlot = 0;
+    scalanative_GC_add_roots(&rootSlot, &rootSlot + 1);
+
+    JadeHeap_EnsureYoungMetadata(&jadeHeap);
+    assertCardSnapshotAllZero(&jadeHeap);
+
+    // Put survival EWMA into the low-survival regime (<10%) so Young GC #1
+    // deterministically exercises the zero-materialize single-pass path.
+    atomic_store_explicit(&jadeHeap.youngSurvivalPermille, 10ULL,
+                          memory_order_relaxed);
+
+    uintptr_t childXor1 = 0;
+    uint32_t parentRegion =
+        setupUnmaterializedPinnedYoungChain(&rootSlot, &childXor1);
+    uint8_t *cardTableBefore1 = jadeHeap.cardTable;
+    uint8_t *cardSnapBefore1 = jadeHeap.cardSnapshot;
+
+    // Young GC #1: cycle-pinned Young -> YOUNG_SURVIVOR stays unmaterialized
+    // (single-pass scan), swaps cardTable <-> cardSnapshot in O(1), and
+    // preserves per-slot keepCardDirty.
+    scrubStackFrame();
+    uintptr_t childXor2 = runCyclePinnedYoungGc1AndVerify(
+        &rootSlot, parentRegion, childXor1, cardTableBefore1, cardSnapBefore1);
+
+    // Young GC #2: permanently-pinned region tenures to JADE_REGION_OLD,
+    // materializes once to JADE_BM_FULL, swaps card tables back cleanly, and
+    // evacuates `child` out of Survivor.
+    verifyTenuredOldMaterializesAndSurvives(&rootSlot, parentRegion, childXor2,
+                                            cardTableBefore1, cardSnapBefore1);
+
+    // Old GC: verify double card table swap across Init-Group-g /
+    // Finish-Group-g leaves cardSnapshot 100% zeroed and preserves the
+    // parent->child link.
+    scrubStackFrame();
+    JadeCollector_CollectOld(&jadeHeap, true);
+    assert(scalanative_GC_jade_card_table == jadeHeap.cardTable);
+    assert(scalanative_GC_jade_card_table_bias ==
+           (uint8_t *)((uintptr_t)jadeHeap.cardTable -
+                       (jadeHeap.heapBase >> JADE_CARD_SHIFT)));
+    assertCardSnapshotAllZero(&jadeHeap);
+
+    TestNode *parentFinal = (TestNode *)jadeLoadRef(&rootSlot);
+    verifyNode(parentFinal, 230901ULL);
+    TestNode *childFinal =
+        (TestNode *)jadeLoadRef((_Atomic(uintptr_t) *)&parentFinal->next);
+    verifyNode(childFinal, 230902ULL);
+    atomic_store(&rootSlot, 0);
+
+    printf("  PASS (O(1) double card swap verified across Young #1/#2 + Old "
+           "GC, cardSnapshot 100%% zeroed, cycle-pinned Young single-pass "
+           "keepCardDirty & tenured-Old materialization verified)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -3091,6 +3259,7 @@ int main(void) {
     test_header_identity_hash_and_active_copy_region_packing();
     test_adaptive_young_pacing_and_lvb_mid_path();
     test_v6_fast_alloc_layout_and_exact_metrics();
+    test_double_card_table_swap_and_pinned_young_single_pass();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     test_corunning_young_during_old_phase1_mark();
 #else

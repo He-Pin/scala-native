@@ -38,11 +38,12 @@ private[scalanative] object Lower {
       freshSatbFree: Set[nir.Local],
       cachedIsEvac: Option[nir.Val],
       cachedIsMarking: Option[nir.Val],
+      cachedCardTableBias: Option[nir.Val],
       knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
   )
   private object JadeBlockState {
     val Empty: JadeBlockState =
-      JadeBlockState(Set.empty, Set.empty, None, None, Map.empty)
+      JadeBlockState(Set.empty, Set.empty, None, None, None, Map.empty)
   }
 
   private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
@@ -102,6 +103,7 @@ private[scalanative] object Lower {
     private val jadeFreshSatbFreeObjects = mutable.Set.empty[nir.Local]
     private var jadeCachedIsEvac: Option[nir.Val] = None
     private var jadeCachedIsMarking: Option[nir.Val] = None
+    private var jadeCachedCardTableBias: Option[nir.Val] = None
     private val jadeKnownFinalFields =
       mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
     private val jadeLocalAliases = mutable.Map.empty[nir.Local, nir.Local]
@@ -494,6 +496,7 @@ private[scalanative] object Lower {
       jadeFreshSatbFreeObjects.clear()
       jadeCachedIsEvac = None
       jadeCachedIsMarking = None
+      jadeCachedCardTableBias = None
       jadeKnownFinalFields.clear()
     }
 
@@ -581,6 +584,7 @@ private[scalanative] object Lower {
         freshSatbFree = jadeFreshSatbFreeObjects.toSet,
         cachedIsEvac = jadeCachedIsEvac,
         cachedIsMarking = jadeCachedIsMarking,
+        cachedCardTableBias = jadeCachedCardTableBias,
         knownFinalFields = jadeKnownFinalFields.toMap
       )
 
@@ -651,6 +655,17 @@ private[scalanative] object Lower {
           i += 1
         }
         if (allSame) jadeCachedIsMarking = Some(v)
+      }
+
+      // Preserve cachedCardTableBias iff every predecessor shares the exact same SSA value
+      firstState.cachedCardTableBias.foreach { v =>
+        var allSame = true
+        var i = 1
+        while (i < predStates.size && allSame) {
+          if (!predStates(i).cachedCardTableBias.contains(v)) allSame = false
+          i += 1
+        }
+        if (allSame) jadeCachedCardTableBias = Some(v)
       }
 
       // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
@@ -1887,10 +1902,19 @@ private[scalanative] object Lower {
       val slotInt = conv(nir.Conv.Ptrtoint, sizeTy, slotPtr, unwind)
       if (guaranteedInHeap) {
         // Branchless 2-instruction card mark adds zero basic blocks, so always
-        // emit inline regardless of function size.
+        // emit inline regardless of function size. Cache `cardTableBias` across
+        // safepoint-free regions so the STW-swappable double card table reloads
+        // cleanly after any safepoint while avoiding redundant loads in a block.
         val cardIdx = bin(nir.Bin.Lshr, sizeTy, slotInt, nir.Val.Size(9), unwind)
-        val cardBias =
-          load(nir.Type.Ptr, genJadeStateFieldPtr(buf, GCJadeStateCardTableBiasIdx), unwind)
+        val cardBias = jadeCachedCardTableBias.getOrElse {
+          val b = load(
+            nir.Type.Ptr,
+            genJadeStateFieldPtr(buf, GCJadeStateCardTableBiasIdx),
+            unwind
+          )
+          jadeCachedCardTableBias = Some(b)
+          b
+        }
         val cardPtr = elem(nir.Type.Byte, cardBias, Seq(cardIdx), unwind)
         store(nir.Type.Byte, cardPtr, nir.Val.Byte(1), unwind)
       } else if (buf.size > JadeInlineBarrierMaxInsts) {

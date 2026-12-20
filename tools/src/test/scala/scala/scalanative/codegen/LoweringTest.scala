@@ -1094,5 +1094,59 @@ class LoweringTest extends CodeGenSpec {
         countJadeStateFieldLoadsIn(setNextInsts, 7)
       )
     }
+
+    // Double card table (JEP 522) STW pointer-swap soundness:
+    // `cardTableBias` (field 8) must be cached within a safepoint-free block
+    // (1 load for 2 consecutive stores) and reloaded after any safepoint call
+    // (2 loads across a safepoint-capable call).
+    val doubleCardSources = Map(
+      "Main.scala" ->
+        """|final class Pair(var a: AnyRef, var b: AnyRef)
+           |object Main {
+           |  @noinline def safepointHook(x: Int): AnyRef = new Array[AnyRef](x)
+           |  @noinline def setTwoNoSafepoint(p: Pair, x: AnyRef, y: AnyRef): Unit = {
+           |    p.a = x
+           |    p.b = y
+           |  }
+           |  @noinline def setTwoAcrossSafepoint(p: Pair, x: AnyRef, n: Int): Unit = {
+           |    p.a = x
+           |    p.b = safepointHook(n)
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val p = new Pair(null, null)
+           |    setTwoNoSafepoint(p, args, args)
+           |    setTwoAcrossSafepoint(p, args, args.length + 1)
+           |  }
+           |}""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = doubleCardSources,
+      setupConfig = _.withGC(build.GC.jade)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val pairTy = nir.Type.Ref(nir.Global.Top("Pair"))
+      val noSpInsts = mainMethod(
+        defns,
+        "setTwoNoSafepoint",
+        Seq(pairTy, nir.Rt.Object, nir.Rt.Object, nir.Type.Unit)
+      )
+      assertEquals(
+        "Safepoint-free consecutive stores must cache cardTableBias (1 load)",
+        1,
+        countJadeStateFieldLoadsIn(noSpInsts, 8)
+      )
+      val acrossSpInsts = mainMethod(
+        defns,
+        "setTwoAcrossSafepoint",
+        Seq(pairTy, nir.Rt.Object, nir.Type.Int, nir.Type.Unit)
+      )
+      assertEquals(
+        "Stores separated by a safepoint-capable call must reload cardTableBias (2 loads)",
+        2,
+        countJadeStateFieldLoadsIn(acrossSpInsts, 8)
+      )
+    }
   }
 }

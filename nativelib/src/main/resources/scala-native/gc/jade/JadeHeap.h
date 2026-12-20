@@ -293,16 +293,17 @@ extern JadeHeap jadeHeap;
 // adrp/LEA instructions to 1 base pointer.
 // Field layout MUST match `Lower.GCJadeStateStructTy` in Lower.scala.
 typedef struct JadeBarrierState {
-    uint8_t evacActive;     // field 0: 1 while Young/Old evacuation CSet armed
-    uint8_t markingActive;  // field 1: 1 while concurrent Old SATB mark active
-    uint8_t weakProcFlags;  // field 2: JADE_WEAK_PROC_{YOUNG,OLD} bitmask
-    uintptr_t heapBase;     // field 3: startup-immutable heap base
-    size_t heapSize;        // field 4: startup-immutable heap reservation bytes
-    size_t regionShift;     // field 5: startup-immutable log2(regionSize)
-    uint8_t *csetTable;     // field 6: startup-immutable per-region CSet table
-    uint8_t *cardTable;     // field 7: startup-immutable 512B dirty card table
-    uint8_t *cardTableBias; // field 8: cardTable - (heapBase >> 9) for 2-insn
-                            //          branchless in-heap card marks
+    uint8_t evacActive;    // field 0: 1 while Young/Old evacuation CSet armed
+    uint8_t markingActive; // field 1: 1 while concurrent Old SATB mark active
+    uint8_t weakProcFlags; // field 2: JADE_WEAK_PROC_{YOUNG,OLD} bitmask
+    uintptr_t heapBase;    // field 3: startup-immutable heap base
+    size_t heapSize;       // field 4: startup-immutable heap reservation bytes
+    size_t regionShift;    // field 5: startup-immutable log2(regionSize)
+    uint8_t *csetTable;    // field 6: startup-immutable per-region CSet table
+    uint8_t *cardTable;    // field 7: STW-swappable 512B dirty card table
+    uint8_t
+        *cardTableBias; // field 8: STW-swappable cardTable - (heapBase >> 9)
+                        //          for 2-insn branchless in-heap card marks
 } JadeBarrierState;
 
 _Static_assert(sizeof(JadeBarrierState) <= 64,
