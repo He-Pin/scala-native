@@ -43,6 +43,10 @@ object BinaryIncompatibilities {
     ),
     exclude[ReversedMissingMethodProblem]("scala.scalanative.build.Config*"),
     exclude[Problem]("scala.scalanative.build.Config*Impl*"),
+    exclude[ReversedMissingMethodProblem](
+      "scala.scalanative.build.GarbageCollectorConfig*"
+    ),
+    exclude[Problem]("scala.scalanative.build.GarbageCollectorConfig*Impl*"),
     // Should have never been public in the first place - contains local classpaths
     exclude[MissingClassProblem]("scala.scalanative.buildinfo.ScalaNativeBuildInfo*"),
     // Package private
