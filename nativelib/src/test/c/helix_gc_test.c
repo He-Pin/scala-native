@@ -15,6 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "objectHeader.h"
 #include "nativeThreadTLS.h"
@@ -2376,7 +2380,14 @@ static NOINLINE void test_concurrent_weak_reference_processing(void) {
     }
 #endif
 
+    uint64_t concWeakYoungBefore =
+        atomic_load_explicit(&helixHeap.youngConcurrentWeakProcCount,
+                             memory_order_relaxed);
     HelixCollector_CollectYoung(&helixHeap, true);
+    uint64_t concWeakYoungAfter =
+        atomic_load_explicit(&helixHeap.youngConcurrentWeakProcCount,
+                             memory_order_relaxed);
+    assert(concWeakYoungAfter > concWeakYoungBefore);
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_store_explicit(&weakStressShared.stop, true, memory_order_release);
@@ -5463,6 +5474,168 @@ static NOINLINE void test_concurrent_young_during_old_group_phase4(void) {
            (unsigned long long)(coRunAfter - coRunBefore));
 }
 
+// =============================================================================
+// Test 33: Targeted Regressions (Pinned-Rescued WeakRef, >=4MB Cross-Card
+//          Old Array Card-Marking, and POSIX fork() Mid-GC Safety)
+// =============================================================================
+static _Atomic(uintptr_t) t33WeakRoot;
+static _Atomic(uintptr_t) t33PinnedHolderRoot;
+static _Atomic(uintptr_t) t33BigArrRoot;
+
+static NOINLINE void test_pinned_rescued_weakref(void) {
+    printf("[Test 33a] Pinned Young CSet rescued WeakReference target...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    scalanative_GC_add_roots(&t33WeakRoot, &t33WeakRoot + 1);
+    scalanative_GC_add_roots(&t33PinnedHolderRoot, &t33PinnedHolderRoot + 1);
+
+    // Ensure fresh Young regions for holder & target.
+    MutatorThread *self = currentMutatorThread;
+    HelixMutatorThread_RetireBuffers(self);
+    TestNode *holder = allocNode(33001);
+    HelixMutatorThread_RetireBuffers(self);
+
+    TestNode *target = allocNode(33002);
+    holder->next = target;
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&holder->next, sizeof(uintptr_t));
+
+    TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wr != NULL);
+    wr->referent = (Object *)target;
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&wr->referent, sizeof(uintptr_t));
+
+    // Pin holder's region directly; keep holder rooted via pinned object so
+    // target stays transitively strongly reachable only via pinned region.
+    scalanative_GC_helix_pin(holder);
+    atomic_store(&t33PinnedHolderRoot, (uintptr_t)holder);
+    atomic_store(&t33WeakRoot, (uintptr_t)wr);
+    holder = NULL;
+    target = NULL;
+    wr = NULL;
+    scrubStackFrame();
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    TestWeakRef *wrAfter = (TestWeakRef *)atomic_load(&t33WeakRoot);
+    assert(wrAfter != NULL);
+    void *got = scalanative_GC_helix_weak_ref_get(&wrAfter->referent);
+    assert(got != NULL);
+    TestNode *tAfter = (TestNode *)got;
+    assert(tAfter->id == 33002);
+
+    atomic_store(&t33WeakRoot, 0);
+    atomic_store(&t33PinnedHolderRoot, 0);
+    scalanative_GC_remove_roots(&t33WeakRoot, &t33WeakRoot + 1);
+    scalanative_GC_remove_roots(&t33PinnedHolderRoot, &t33PinnedHolderRoot + 1);
+    printf("  PASS (pinned-region-reachable WeakReference preserved)\n");
+}
+
+static NOINLINE void test_large_crosscard_old_array_and_crdt_race(void) {
+    printf("[Test 33b] >=4MB cross-card Old Object[] + concurrent Young/Old GC...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    scalanative_GC_add_roots(&t33BigArrRoot, &t33BigArrRoot + 1);
+    const size_t elemCount = (4U * 1024U * 1024U) / sizeof(uintptr_t); // 4 MiB
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, elemCount, sizeof(uintptr_t));
+    assert(arr != NULL);
+    atomic_store(&t33BigArrRoot, (uintptr_t)arr);
+    uintptr_t *elems = (uintptr_t *)(arr + 1);
+
+    // Populate one Young ref per 512B card across the entire 4 MiB array.
+    const size_t stride = HELIX_CARD_SIZE / sizeof(uintptr_t); // 64 elems/card
+    size_t populated = 0;
+    for (size_t i = 0; i < elemCount; i += stride) {
+        TestNode *n = allocNode(400000ULL + populated);
+        elems[i] = (uintptr_t)n;
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&elems[i], sizeof(uintptr_t));
+        populated++;
+    }
+
+    uint64_t t0 = Time_current_nanos();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    // Dirty cards again with fresh Young refs and run another Young+Old pair.
+    arr = (ArrayHeader *)atomic_load(&t33BigArrRoot);
+    elems = (uintptr_t *)(arr + 1);
+    for (size_t i = 0; i < elemCount; i += stride) {
+        TestNode *n = allocNode(500000ULL + (i / stride));
+        elems[i] = (uintptr_t)n;
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&elems[i], sizeof(uintptr_t));
+    }
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    uint64_t elapsedMs = (Time_current_nanos() - t0) / 1000000ULL;
+
+    arr = (ArrayHeader *)atomic_load(&t33BigArrRoot);
+    elems = (uintptr_t *)(arr + 1);
+    for (size_t i = 0; i < elemCount; i += stride) {
+        TestNode *n = (TestNode *)scalanative_GC_helix_load_barrier(
+            (void *)elems[i], &elems[i]);
+        assert(n != NULL);
+        assert(n->id == 500000ULL + (i / stride));
+    }
+
+    atomic_store(&t33BigArrRoot, 0);
+    scalanative_GC_remove_roots(&t33BigArrRoot, &t33BigArrRoot + 1);
+    printf("  PASS (4MB array, cards=%zu, elapsed=%llums, 0 lost cross-gen refs)\n",
+           populated, (unsigned long long)elapsedMs);
+}
+
+#ifndef _WIN32
+static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
+    printf("[Test 33c] POSIX fork() concurrent GC state reset regression...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    // Ensure heap has live Young & Old objects before fork().
+    TestNode *root = allocNode(99001);
+    root->next = allocNode(99002);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&root->next, sizeof(uintptr_t));
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // Simulate a fork that happened mid-concurrent-GC with active flags
+        // and verify child resets cleanly and runs allocations + Young/Old GC.
+        atomic_store_explicit(&helixHeap.youngGcActive, true,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.oldGcActive, true,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_relaxed);
+        atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                              HELIX_EVAC_ACTIVE_YOUNG, memory_order_relaxed);
+        HelixHeap_AfterForkChild(&helixHeap);
+        assert(!atomic_load(&helixHeap.youngGcActive));
+        assert(!atomic_load(&helixHeap.oldGcActive));
+        assert(!atomic_load(&helixHeap.youngGcBlocked));
+        assert(atomic_load_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, memory_order_relaxed) == 0);
+
+        for (int i = 0; i < 64; i++) {
+            TestNode *n = allocNode(700000ULL + (uint64_t)i);
+            assert(n != NULL);
+            assert(n->id == 700000ULL + (uint64_t)i);
+        }
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+        _exit(0);
+    }
+
+    int status = 0;
+    pid_t waited = waitpid(pid, &status, 0);
+    assert(waited == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(root->id == 99001 && root->next->id == 99002);
+    printf("  PASS (fork child reset active GC flags, allocated & ran Young/Old GC)\n");
+}
+#endif
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5522,6 +5695,12 @@ int main(void) {
     test_corunning_young_during_old_phase1_mark();
 #else
     printf("[Test 21] Phase 1 Co-running skipped (MT disabled)\n");
+#endif
+
+    test_pinned_rescued_weakref();
+    test_large_crosscard_old_array_and_crdt_race();
+#ifndef _WIN32
+    test_posix_fork_after_gc_and_active_flags();
 #endif
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
