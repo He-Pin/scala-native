@@ -272,6 +272,7 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                 locCap = newCap;
             }
 
+            uint16_t lastBaseKeptIdx = HELIX_SM_NO_BASE;
             for (uint16_t l = 0; l < numLocs; l++) {
                 uint8_t locType = 0, locRes0 = 0;
                 uint16_t locSize = 0, dwarfReg = 0, locRes1 = 0;
@@ -298,32 +299,56 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                 }
                 // Retain only pointer-sized INDIRECT stack root slots after
                 // the statepoint header and deopt operands.
-                if (l >= gcStartIdx && locType == HELIX_SM_LOC_INDIRECT &&
-                    locSize == sizeof(void *)) {
+                if (l >= gcStartIdx) {
                     uint8_t isDerived = (uint8_t)(((l - gcStartIdx) & 1u) == 1u);
-                    // Deduplicate identical (dwarfRegNum, offset) pairs once at
-                    // parse time so STW SP-based walks never need an O(N^2)
-                    // seenInline scan. Conservatively preserve isDerived if any
-                    // LLVM emits self-rooted pointers as identical (base, derived)
-                    // pairs; if either occurrence is a base slot (isDerived == 0),
-                    // the slot holds a true base pointer.
-                    bool dup = false;
-                    for (uint16_t k = 0; k < keptLocs; k++) {
-                        HelixStackMapLocation *prev = &locs[recLocStart + k];
-                        if (prev->dwarfRegNum == dwarfReg &&
-                            prev->offset == locOff) {
-                            prev->isDerived &= isDerived;
-                            dup = true;
-                            break;
-                        }
+                    if (!isDerived) {
+                        lastBaseKeptIdx = HELIX_SM_NO_BASE;
                     }
-                    if (!dup) {
-                        locs[locCount].offset = locOff;
-                        locs[locCount].dwarfRegNum = dwarfReg;
-                        locs[locCount].isDerived = isDerived;
-                        locs[locCount].reserved = 0;
-                        locCount++;
-                        keptLocs++;
+                    if (locType == HELIX_SM_LOC_INDIRECT &&
+                        locSize == sizeof(void *)) {
+                        // Deduplicate identical (dwarfRegNum, offset) pairs once
+                        // at parse time while preserving the paired baseLocIndex
+                        // for genuine derived pointer slots. Self-rooted pairs
+                        // (base == derived) collapse to isDerived = 0.
+                        bool dup = false;
+                        for (uint16_t k = 0; k < keptLocs; k++) {
+                            HelixStackMapLocation *prev = &locs[recLocStart + k];
+                            if (prev->dwarfRegNum == dwarfReg &&
+                                prev->offset == locOff) {
+                                if (!isDerived) {
+                                    prev->isDerived = 0;
+                                    prev->baseLocIndex = HELIX_SM_NO_BASE;
+                                    lastBaseKeptIdx = k;
+                                } else if (k == lastBaseKeptIdx) {
+                                    prev->isDerived = 0;
+                                    prev->baseLocIndex = HELIX_SM_NO_BASE;
+                                } else if (prev->isDerived &&
+                                           prev->baseLocIndex ==
+                                               HELIX_SM_NO_BASE &&
+                                           lastBaseKeptIdx !=
+                                               HELIX_SM_NO_BASE) {
+                                    prev->baseLocIndex = lastBaseKeptIdx;
+                                }
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            locs[locCount].offset = locOff;
+                            locs[locCount].dwarfRegNum = dwarfReg;
+                            locs[locCount].isDerived = isDerived;
+                            locs[locCount].baseLocIndex =
+                                (isDerived &&
+                                 lastBaseKeptIdx != HELIX_SM_NO_BASE)
+                                    ? lastBaseKeptIdx
+                                    : HELIX_SM_NO_BASE;
+                            locs[locCount].reserved = 0;
+                            if (!isDerived) {
+                                lastBaseKeptIdx = keptLocs;
+                            }
+                            locCount++;
+                            keptLocs++;
+                        }
                     }
                 }
             }
@@ -460,7 +485,17 @@ size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
                 seenInline[seenCount++] = slotAddr;
             }
         }
-        visitor((void **)slotAddr, loc->isDerived != 0, ctx);
+        void **baseSlot = NULL;
+        if (loc->isDerived != 0 && loc->baseLocIndex != HELIX_SM_NO_BASE &&
+            loc->baseLocIndex < entry->numLocations) {
+            const HelixStackMapLocation *bLoc = &baseLoc[loc->baseLocIndex];
+            uintptr_t bRegAddr = 0;
+            if (resolveBaseRegister(bLoc->dwarfRegNum, framePtr, stackPtr,
+                                    &bRegAddr)) {
+                baseSlot = (void **)((intptr_t)bRegAddr + bLoc->offset);
+            }
+        }
+        visitor((void **)slotAddr, loc->isDerived != 0, baseSlot, ctx);
         visited++;
     }
 

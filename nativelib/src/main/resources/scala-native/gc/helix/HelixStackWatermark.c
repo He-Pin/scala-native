@@ -325,7 +325,8 @@ void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
 
 bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
                                 uintptr_t origWord, Object *obj,
-                                bool isDerived) {
+                                bool isDerived, void **baseSlot,
+                                uintptr_t origBase) {
     if (list->count >= list->capacity) {
         size_t newCap = list->capacity * 2;
         HelixPreciseRootSlot *grown = NULL;
@@ -347,7 +348,8 @@ bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
         list->items = grown;
         list->capacity = newCap;
     }
-    HelixPreciseRootSlot entry = {slot, origWord, obj, isDerived};
+    HelixPreciseRootSlot entry = {slot, origWord, obj, isDerived,
+                                  baseSlot, origBase};
     list->items[list->count++] = entry;
     return true;
 }

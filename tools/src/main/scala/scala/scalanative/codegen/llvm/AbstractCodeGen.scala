@@ -904,6 +904,9 @@ private[codegen] abstract class AbstractCodeGen(
         val baseId = baseOpt.get
         dst += baseId
         if (!spRefTypes.contains(baseId)) spRefTypes(baseId) = gcPtrType
+        if (!spNonHeapIds.contains(baseId)) {
+          dst += canon
+        }
       }
     case nir.Val.StructValue(vs)   => vs.foreach(collectRefUsesInVal(_, dst))
     case nir.Val.ArrayValue(_, vs) => vs.foreach(collectRefUsesInVal(_, dst))
@@ -3058,31 +3061,82 @@ private[codegen] abstract class AbstractCodeGen(
 
         val liveSlots = new Array[Int](liveArr.length)
         val uniqLiveBuf = new Array[Int](liveArr.length)
+        val liveBaseSlot = new Array[Int](liveArr.length)
+        java.util.Arrays.fill(liveBaseSlot, -1)
         var uniqCount = 0
+        // Pass 1: register non-derived base references first so derived pairs
+        // can reference their base slot index directly.
         var li = 0
         while (li < liveArr.length) {
           val r = liveArr(li)
-          val rv = spCurrentRef.getOrElse(r, {
-            val known = localIds.get(r)
-            if (known >= 0) ir.Value.local(ir.LocalId(known))
-            else ir.Value.const(constants.nullOf(gcPtrType))
-          })
-          if (rv.isConst || rv.isGlobal || spNonHeapIds.contains(canonicalRefId(r))) {
+          val derivedBaseOpt = spDerivedBase.get(r)
+          if (derivedBaseOpt.isDefined) {
             liveSlots(li) = -1
           } else {
-            val bits = castAddrSpaceIfNeeded(rv, gcPtrType).bits
-            var found = -1
-            var ui = 0
-            while (ui < uniqCount && found < 0) {
-              if (uniqLiveBuf(ui) == bits) found = ui
-              ui += 1
-            }
-            if (found >= 0) {
-              liveSlots(li) = found
+            val rv = spCurrentRef.getOrElse(r, {
+              val known = localIds.get(r)
+              if (known >= 0) ir.Value.local(ir.LocalId(known))
+              else ir.Value.const(constants.nullOf(gcPtrType))
+            })
+            if (rv.isConst || rv.isGlobal || spNonHeapIds.contains(canonicalRefId(r))) {
+              liveSlots(li) = -1
             } else {
-              liveSlots(li) = uniqCount
-              uniqLiveBuf(uniqCount) = bits
-              uniqCount += 1
+              val bits = castAddrSpaceIfNeeded(rv, gcPtrType).bits
+              var found = -1
+              var ui = 0
+              while (ui < uniqCount && found < 0) {
+                if (uniqLiveBuf(ui) == bits) found = ui
+                ui += 1
+              }
+              if (found >= 0) {
+                liveSlots(li) = found
+              } else {
+                liveSlots(li) = uniqCount
+                uniqLiveBuf(uniqCount) = bits
+                uniqCount += 1
+              }
+            }
+          }
+          li += 1
+        }
+        // Pass 2: register cross-BB / non-recomputable derived pointers paired
+        // with their base slot. Local recomputable GEPs (spLocalDerivedElem)
+        // stay out of gc-live for zero bloat.
+        li = 0
+        while (li < liveArr.length) {
+          val r = liveArr(li)
+          val derivedBaseOpt = spDerivedBase.get(r)
+          if (derivedBaseOpt.isDefined && !spLocalDerivedElem.contains(r)) {
+            val baseId = derivedBaseOpt.get
+            val basePos = liveArr.indexOf(baseId)
+            val baseSlot = if (basePos >= 0) liveSlots(basePos) else -1
+            if (baseSlot >= 0) {
+              val dvOpt = spLocalDerivedVal.get(r).orElse {
+                val known = localIds.get(r)
+                if (known >= 0) Some(ir.Value.local(ir.LocalId(known)))
+                else None
+              }
+              dvOpt.foreach { dv =>
+                if (!dv.isConst && !dv.isGlobal) {
+                  val bits = castAddrSpaceIfNeeded(dv, gcPtrType).bits
+                  var found = -1
+                  var ui = 0
+                  while (ui < uniqCount && found < 0) {
+                    if (uniqLiveBuf(ui) == bits) found = ui
+                    ui += 1
+                  }
+                  val slotIdx =
+                    if (found >= 0) found
+                    else {
+                      val idx = uniqCount
+                      uniqLiveBuf(idx) = bits
+                      uniqCount += 1
+                      idx
+                    }
+                  liveSlots(li) = slotIdx
+                  liveBaseSlot(li) = baseSlot
+                }
+              }
             }
           }
           li += 1
@@ -3109,14 +3163,28 @@ private[codegen] abstract class AbstractCodeGen(
             }
           }
           val slotRelocs = if (uniqCount > 0) new Array[ir.LocalId](uniqCount) else Array.empty[ir.LocalId]
+          // Map each gc-live slot to its paired base slot (self for base slots).
+          val slotBase = new Array[Int](uniqCount)
           var s = 0
+          while (s < uniqCount) {
+            slotBase(s) = s
+            s += 1
+          }
+          var bi = 0
+          while (bi < liveArr.length) {
+            val sl = liveSlots(bi)
+            val bsl = liveBaseSlot(bi)
+            if (sl >= 0 && bsl >= 0) slotBase(sl) = bsl
+            bi += 1
+          }
+          s = 0
           while (s < uniqCount) {
             val rel = freshLocal(gcPtrType)
             functionBuilder.call(
               gcRelocateP1Decl,
               ir.Values(
                 ir.Value.local(spToken),
-                ir.Value.const(constants.int(types.i32, s)),
+                ir.Value.const(constants.int(types.i32, slotBase(s))),
                 ir.Value.const(constants.int(types.i32, s))
               ),
               rel
@@ -3127,7 +3195,21 @@ private[codegen] abstract class AbstractCodeGen(
           var ri = 0
           while (ri < liveArr.length) {
             val slot = liveSlots(ri)
-            if (slot >= 0) spCurrentRef(liveArr(ri)) = ir.Value.local(slotRelocs(slot))
+            if (slot >= 0) {
+              val r = liveArr(ri)
+              if (liveBaseSlot(ri) >= 0) {
+                val relPtr = freshLocal(types.ptr)
+                functionBuilder.cast(
+                  ir.CastOp.AddrSpaceCast,
+                  ir.Value.local(slotRelocs(slot)),
+                  types.ptr,
+                  relPtr
+                )
+                spLocalDerivedVal(r) = ir.Value.local(relPtr)
+              } else {
+                spCurrentRef(r) = ir.Value.local(slotRelocs(slot))
+              }
+            }
             ri += 1
           }
           if (spLocalDerivedElem.nonEmpty && liveArr.length > 0) {

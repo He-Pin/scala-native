@@ -10,7 +10,8 @@
 
 bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
                                uintptr_t origWord, Object *obj,
-                               bool isDerived);
+                               bool isDerived, void **baseSlot,
+                               uintptr_t origBase);
 
 #if defined(__x86_64__)
 

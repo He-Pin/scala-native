@@ -54,6 +54,8 @@ typedef struct HelixPreciseRootSlot {
     uintptr_t origWord;
     Object *obj;
     bool isDerived;
+    void **baseSlot;
+    uintptr_t origBase;
 } HelixPreciseRootSlot;
 
 #define HELIX_PRECISE_ROOT_INLINE_CAP 128
@@ -78,7 +80,8 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
 // active. Receives the exact stack slot address (`void **`) so the collector
 // can relocate live stack roots in-place with zero cycle pinning.
 typedef void (*HelixRootSlotCallback)(HelixHeap *heap, void **slot,
-                                      bool isDerived, void *ctx);
+                                      bool isDerived, void **baseSlot,
+                                      void *ctx);
 
 // Lazy-load `.llvm_stackmaps` from the running executable. Returns true if
 // precise statepoint records are available.

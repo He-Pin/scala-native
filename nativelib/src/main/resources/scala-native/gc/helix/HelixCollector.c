@@ -1628,6 +1628,25 @@ static size_t relocatePreciseRootSlotsSTW(HelixHeap *heap,
             forwarded++;
         }
     }
+    // Pass 2: update paired derived/interior pointers using the delta applied
+    // to their relocated base slot (newDerived = oldDerived + (newBase - oldBase)).
+    for (size_t i = 0; i < roots->count; i++) {
+        HelixPreciseRootSlot *entry = &roots->items[i];
+        if (!entry->isDerived || entry->slot == NULL ||
+            entry->baseSlot == NULL) {
+            continue;
+        }
+        if ((uintptr_t)(*entry->slot) != entry->origWord) {
+            continue;
+        }
+        uintptr_t newBase = (uintptr_t)(*entry->baseSlot);
+        if (newBase != entry->origBase && newBase != 0) {
+            intptr_t delta = (intptr_t)(newBase - entry->origBase);
+            *entry->slot =
+                (void *)(uintptr_t)((intptr_t)entry->origWord + delta);
+            forwarded++;
+        }
+    }
     HelixHeap_RetirePlab(heap, &rootYoungPlab);
     HelixHeap_RetirePlab(heap, &rootOldPlab);
     static int cachedSpLog = -1;

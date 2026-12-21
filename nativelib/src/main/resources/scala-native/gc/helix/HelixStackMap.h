@@ -18,11 +18,15 @@ typedef enum HelixStackMapLocType {
     HELIX_SM_LOC_CONST_INDEX = 5,
 } HelixStackMapLocType;
 
-// Compact runtime representation of a relocatable stack slot (8 bytes).
+// Sentinel indicating no paired base location index (base or self-rooted slot).
+#define HELIX_SM_NO_BASE UINT16_MAX
+
+// Compact runtime representation of a relocatable stack slot (12 bytes).
 // Only HELIX_SM_LOC_INDIRECT pointer-sized slots are retained after parsing.
 typedef struct HelixStackMapLocation {
     int32_t offset;
     uint16_t dwarfRegNum;
+    uint16_t baseLocIndex; // index in this record's kept locations, or HELIX_SM_NO_BASE
     uint8_t isDerived;
     uint8_t reserved;
 } HelixStackMapLocation;
@@ -55,7 +59,7 @@ typedef struct HelixStackMap {
 // `isDerived` is true when the location represents a derived pointer slot
 // emitted by LLVM gc.statepoint (base/derived pair).
 typedef void (*HelixStackRootSlotVisitor)(void **slot, bool isDerived,
-                                          void *ctx);
+                                          void **baseSlot, void *ctx);
 
 // Parse an LLVM StackMap v3 section into a binary-searchable index.
 // Returns true on success, false if malformed or unsupported version.

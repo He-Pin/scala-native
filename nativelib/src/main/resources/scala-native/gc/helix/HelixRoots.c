@@ -63,9 +63,11 @@ static bool helixRootsIsKnownRetAddr(uintptr_t retAddr, void *ctx) {
     return helixSmFindCached(retAddr - g_rootsPieSlide) != NULL;
 }
 #endif
-static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx);
+static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
+                               void *rawCtx);
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
-                                    bool isDerived, void *userCtx);
+                                    bool isDerived, void **baseSlot,
+                                    void *userCtx);
 #endif
 
 
@@ -609,11 +611,31 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 #if defined(__x86_64__)
                                                     frameYoungSlots++;
 #endif
+                                                    void **bSlot = NULL;
+                                                    if (baseLoc[li].isDerived !=
+                                                            0 &&
+                                                        baseLoc[li]
+                                                                .baseLocIndex !=
+                                                            HELIX_SM_NO_BASE &&
+                                                        baseLoc[li]
+                                                                .baseLocIndex <
+                                                            rec->numLocations) {
+                                                        const HelixStackMapLocation *bLoc =
+                                                            &baseLoc
+                                                                [baseLoc[li]
+                                                                     .baseLocIndex];
+                                                        if (bLoc->dwarfRegNum ==
+                                                            HELIX_SM_SP_REG) {
+                                                            bSlot = (void **)(
+                                                                (intptr_t)curSp +
+                                                                bLoc->offset);
+                                                        }
+                                                    }
                                                     helixStatepointNoteSlot(
                                                         spHeap, slot,
                                                         baseLoc[li].isDerived !=
                                                             0,
-                                                        ctx);
+                                                        bSlot, ctx);
                                                 }
                                             }
                                         }
@@ -979,7 +1001,8 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
-                                    bool isDerived, void *userCtx) {
+                                    bool isDerived, void **baseSlot,
+                                    void *userCtx) {
     RootScanCtx *ctx = (RootScanCtx *)userCtx;
     if (ctx == NULL || slot == NULL) {
         return;
@@ -1025,15 +1048,33 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     if (obj == NULL) {
         return;
     }
-    // Derived or interior pointers cannot be safely relocated without their
-    // paired base slot pointer; fall back safely to cycle-pinning the region.
+    // Non-derived aligned exact roots relocate in-place directly.
     bool exactAlignedStart =
         (!isDerived && (uintptr_t)obj == word &&
          (word & (HELIX_ALLOC_ALIGNMENT - 1)) == 0);
     if (exactAlignedStart &&
-        HelixPreciseRootList_Push(ctx->preciseOut, slot, word, obj, isDerived)) {
+        HelixPreciseRootList_Push(ctx->preciseOut, slot, word, obj, false, NULL,
+                                  0)) {
         ctx->spPreciseDeferred++;
         return;
+    }
+
+    // Derived or interior pointers paired with an aligned exact base slot
+    // targeting the same object can relocate via delta = newBase - origBase
+    // without cycle-pinning the source region.
+    if (isDerived && baseSlot != NULL) {
+        uintptr_t baseWord = (uintptr_t)(*baseSlot);
+        if (HelixHeap_ContainsAddr(heap, baseWord) &&
+            (baseWord & (HELIX_ALLOC_ALIGNMENT - 1)) == 0) {
+            Object *baseObj = HelixHeap_FindObjectContaining(heap, baseWord);
+            if (baseObj != NULL && (uintptr_t)baseObj == baseWord &&
+                baseObj == obj &&
+                HelixPreciseRootList_Push(ctx->preciseOut, slot, word, baseObj,
+                                          true, baseSlot, baseWord)) {
+                ctx->spPreciseDeferred++;
+                return;
+            }
+        }
     }
 
     uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
@@ -1081,9 +1122,10 @@ bool HelixRoots_InitStackMap(void) {
     return g_smAvailable;
 }
 
-static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx) {
+static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
+                               void *rawCtx) {
     PreciseSlotAdapterCtx *ctx = (PreciseSlotAdapterCtx *)rawCtx;
-    ctx->onSlot(ctx->heap, slot, isDerived, ctx->userCtx);
+    ctx->onSlot(ctx->heap, slot, isDerived, baseSlot, ctx->userCtx);
 }
 
 size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,

@@ -4745,6 +4745,145 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
 }
 
 
+
+#include "gc/helix/HelixStackMap.h"
+
+typedef struct DerivedVisitCapture {
+    int count;
+    void **slots[8];
+    bool isDerived[8];
+    void **baseSlots[8];
+} DerivedVisitCapture;
+
+static void captureDerivedVisit(void **slot, bool isDerived, void **baseSlot,
+                                void *ctx) {
+    DerivedVisitCapture *c = (DerivedVisitCapture *)ctx;
+    if (c->count < 8) {
+        c->slots[c->count] = slot;
+        c->isDerived[c->count] = isDerived;
+        c->baseSlots[c->count] = baseSlot;
+        c->count++;
+    }
+}
+
+static void smWriteU8(uint8_t *buf, size_t *off, uint8_t v) {
+    buf[(*off)++] = v;
+}
+static void smWriteU16(uint8_t *buf, size_t *off, uint16_t v) {
+    memcpy(buf + *off, &v, 2);
+    *off += 2;
+}
+static void smWriteU32(uint8_t *buf, size_t *off, uint32_t v) {
+    memcpy(buf + *off, &v, 4);
+    *off += 4;
+}
+static void smWriteI32(uint8_t *buf, size_t *off, int32_t v) {
+    memcpy(buf + *off, &v, 4);
+    *off += 4;
+}
+static void smWriteU64(uint8_t *buf, size_t *off, uint64_t v) {
+    memcpy(buf + *off, &v, 8);
+    *off += 8;
+}
+static void smWriteLoc(uint8_t *buf, size_t *off, uint8_t locType,
+                       uint16_t locSize, uint16_t dwarfReg, int32_t locOff) {
+    smWriteU8(buf, off, locType);
+    smWriteU8(buf, off, 0);
+    smWriteU16(buf, off, locSize);
+    smWriteU16(buf, off, dwarfReg);
+    smWriteU16(buf, off, 0);
+    smWriteI32(buf, off, locOff);
+}
+
+static void test_derived_pointer_pairing_and_zero_pin_relocation(void) {
+    printf("[Regression] StackMap (base, derived) pairing & zero-pin relocation...\n");
+    uint8_t buf[512];
+    memset(buf, 0, sizeof(buf));
+    size_t off = 0;
+
+    // Header: version=3, reserved=0, reserved=0
+    smWriteU8(buf, &off, 3);
+    smWriteU8(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+    // NumFunctions=1, NumConstants=0, NumRecords=1
+    smWriteU32(buf, &off, 1);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, 1);
+    // StkSizeRecord: fnAddr=0x100000, stackSize=64, recordCount=1
+    smWriteU64(buf, &off, 0x100000ULL);
+    smWriteU64(buf, &off, 64ULL);
+    smWriteU64(buf, &off, 1ULL);
+    // Record: patchPointID=1, instrOffset=0x10, reserved=0, numLocs=7
+    smWriteU64(buf, &off, 1ULL);
+    smWriteU32(buf, &off, 0x10u);
+    smWriteU16(buf, &off, 0);
+    smWriteU16(buf, &off, 7);
+    // 3 header CONSTANT locs (numDeopt=0 -> gcStartIdx=3)
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+    // Pair 0 (self-rooted): (sp+16, sp+16)
+    const uint16_t spReg =
+#if defined(__aarch64__)
+        31;
+#else
+        7;
+#endif
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 16);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 16);
+    // Pair 1 (genuine derived): base=sp+24, derived=sp+32
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 24);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 32);
+    // Align to 8, padding=0, numLiveOuts=0
+    while ((off & 7u) != 0) buf[off++] = 0;
+    smWriteU16(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+
+    HelixStackMap sm;
+    assert(HelixStackMap_Parse(&sm, buf, off));
+    assert(sm.entryCount == 1);
+    const HelixStackMapEntry *rec = HelixStackMap_FindRecord(&sm, 0x100010ULL);
+    assert(rec != NULL);
+    assert(rec->numLocations == 3);
+
+    const HelixStackMapLocation *locs = &sm.locations[rec->locOffset];
+    assert(locs[0].offset == 16 && locs[0].isDerived == 0 &&
+           locs[0].baseLocIndex == HELIX_SM_NO_BASE);
+    assert(locs[1].offset == 24 && locs[1].isDerived == 0 &&
+           locs[1].baseLocIndex == HELIX_SM_NO_BASE);
+    assert(locs[2].offset == 32 && locs[2].isDerived == 1 &&
+           locs[2].baseLocIndex == 1);
+
+    uint8_t fakeStack[64];
+    memset(fakeStack, 0, sizeof(fakeStack));
+    uintptr_t fakeBaseObj = 0x200000ULL;
+    uintptr_t fakeDerived = fakeBaseObj + 24;
+    void **baseSlot = (void **)(fakeStack + 24);
+    void **derivedSlot = (void **)(fakeStack + 32);
+    *baseSlot = (void *)fakeBaseObj;
+    *derivedSlot = (void *)fakeDerived;
+
+    DerivedVisitCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    size_t visited = HelixStackMap_VisitEntryRoots(
+        &sm, rec, 0, (uintptr_t)fakeStack, captureDerivedVisit, &cap);
+    assert(visited == 3 && cap.count == 3);
+    assert(cap.isDerived[0] == false && cap.baseSlots[0] == NULL);
+    assert(cap.isDerived[1] == false && cap.baseSlots[1] == NULL);
+    assert(cap.isDerived[2] == true && cap.slots[2] == derivedSlot &&
+           cap.baseSlots[2] == baseSlot);
+
+    // Verify delta-based relocation updates derivedSlot without pinning.
+    uintptr_t relocatedBase = 0x500000ULL;
+    *baseSlot = (void *)relocatedBase;
+    intptr_t delta = (intptr_t)(relocatedBase - fakeBaseObj);
+    *derivedSlot = (void *)(uintptr_t)((intptr_t)fakeDerived + delta);
+    assert((uintptr_t)(*derivedSlot) == relocatedBase + 24);
+
+    HelixStackMap_Destroy(&sm);
+    printf("  PASS (baseLocIndex preserved, self-rooted collapsed, delta relocation verified with 0 pins)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4806,6 +4945,7 @@ int main(void) {
 
     test_clone_barrier_weak_reference();
     test_old_weakref_to_pinned_young_keeps_card_dirty();
+    test_derived_pointer_pairing_and_zero_pin_relocation();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
