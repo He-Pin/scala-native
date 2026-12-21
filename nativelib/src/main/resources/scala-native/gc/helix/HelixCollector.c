@@ -2668,6 +2668,9 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Pass onRoot=NULL so scanConservativeRange uses the O(1) val < r->top
     // direct-pin shortcut; pinned Young regions have all populated cards
     // bulk-dirtied below for parallel workerYoungEvac scanning.
+    bool stwPhaseRootsOn = UNLIKELY(atomic_load_explicit(
+        &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+    uint64_t stwPhaseRootsT0 = stwPhaseRootsOn ? Time_current_nanos() : 0ULL;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixPreciseRootList preciseYoungRoots;
     HelixPreciseRootList_Init(&preciseYoungRoots);
@@ -2678,6 +2681,10 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixRoots_ScanAll(heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY,
                        -1, NULL, NULL);
 #endif
+    if (stwPhaseRootsOn) {
+        HelixSynchronizer_RecordStwPhase(HELIX_STW_PHASE_ROOTS,
+                                         Time_current_nanos() - stwPhaseRootsT0);
+    }
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     // Conservative scan of BlobArrays and ObjectTracer owners (cannot rewrite
     // raw bytes).
@@ -2826,9 +2833,16 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
                           memory_order_release);
     size_t bdRelocSlots = 0, bdRelocFwd = 0;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
+    bool stwPhaseRelocOn = UNLIKELY(atomic_load_explicit(
+        &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+    uint64_t stwPhaseRelocT0 = stwPhaseRelocOn ? Time_current_nanos() : 0ULL;
     bdRelocSlots = preciseYoungRoots.count;
     bdRelocFwd = relocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
     HelixPreciseRootList_Destroy(&preciseYoungRoots);
+    if (stwPhaseRelocOn) {
+        HelixSynchronizer_RecordStwPhase(HELIX_STW_PHASE_RELOC,
+                                         Time_current_nanos() - stwPhaseRelocT0);
+    }
 #endif
     uint64_t iyT3d = bdOn ? Time_current_nanos() : 0ULL;
     atomic_fetch_or_explicit(
@@ -2897,7 +2911,14 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     uint64_t fyT0 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // Drain any final objects enqueued by mutator LVB right before STW.
+    bool stwPhaseFyEvacOn = UNLIKELY(atomic_load_explicit(
+        &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+    uint64_t stwPhaseFyEvacT0 = stwPhaseFyEvacOn ? Time_current_nanos() : 0ULL;
     workerYoungEvac(heap);
+    if (stwPhaseFyEvacOn) {
+        HelixSynchronizer_RecordStwPhase(HELIX_STW_PHASE_RELOC,
+                                         Time_current_nanos() - stwPhaseFyEvacT0);
+    }
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // If any armed Young CSet region became emergency-pinned (OOM) or
@@ -4737,9 +4758,16 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixLocalSpanQueue initSpans;
     HelixLocalSpanQueue_Init(&initSpans, &heap->oldSpanQueue);
     OldMarkRootCtx initRootCtx = {&initStack, &initYoungStack, &initSpans};
+    bool stwPhaseOmRootsOn = UNLIKELY(atomic_load_explicit(
+        &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+    uint64_t stwPhaseOmRootsT0 = stwPhaseOmRootsOn ? Time_current_nanos() : 0ULL;
     HelixRoots_ScanAll(heap, /*pinRegions=*/false,
                        HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, -1,
                        oldMarkRootCallback, &initRootCtx);
+    if (stwPhaseOmRootsOn) {
+        HelixSynchronizer_RecordStwPhase(HELIX_STW_PHASE_ROOTS,
+                                         Time_current_nanos() - stwPhaseOmRootsT0);
+    }
     HelixLocalStack_Flush(&initStack);
     HelixLocalStack_Flush(&initYoungStack);
     HelixLocalSpanQueue_Flush(&initSpans);
@@ -4980,6 +5008,10 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
 
             // Conservative roots & special objects: pin hit regions out of
             // Group g.
+            bool stwPhaseOgRootsOn = UNLIKELY(atomic_load_explicit(
+                &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+            uint64_t stwPhaseOgRootsT0 =
+                stwPhaseOgRootsOn ? Time_current_nanos() : 0ULL;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
             HelixPreciseRootList preciseOldRoots;
             HelixPreciseRootList_Init(&preciseOldRoots);
@@ -4992,6 +5024,11 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
                                HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
                                NULL);
 #endif
+            if (stwPhaseOgRootsOn) {
+                HelixSynchronizer_RecordStwPhase(
+                    HELIX_STW_PHASE_ROOTS,
+                    Time_current_nanos() - stwPhaseOgRootsT0);
+            }
             scanAllSpecialObjects(heap, /*pinRegions=*/true,
                                   HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
                                   NULL);
@@ -5035,8 +5072,17 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
             atomic_store_explicit(&heap->currentOldGroup, (int)g,
                                   memory_order_release);
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
+            bool stwPhaseOgRelocOn = UNLIKELY(atomic_load_explicit(
+                &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+            uint64_t stwPhaseOgRelocT0 =
+                stwPhaseOgRelocOn ? Time_current_nanos() : 0ULL;
             relocatePreciseRootSlotsSTW(heap, &preciseOldRoots, true);
             HelixPreciseRootList_Destroy(&preciseOldRoots);
+            if (stwPhaseOgRelocOn) {
+                HelixSynchronizer_RecordStwPhase(
+                    HELIX_STW_PHASE_RELOC,
+                    Time_current_nanos() - stwPhaseOgRelocT0);
+            }
 #endif
             atomic_fetch_or_explicit(
                 (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
@@ -5287,8 +5333,17 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixLocalSpanQueue initSpans;
     HelixLocalSpanQueue_Init(&initSpans, &heap->oldSpanQueue);
     OldMarkRootCtx initRootCtx = {&initStack, &initYoungStack, &initSpans};
+    bool stwPhaseFullRootsOn = UNLIKELY(atomic_load_explicit(
+        &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed));
+    uint64_t stwPhaseFullRootsT0 =
+        stwPhaseFullRootsOn ? Time_current_nanos() : 0ULL;
     HelixRoots_ScanAll(heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_ALL, -1,
                        oldMarkRootCallback, &initRootCtx);
+    if (stwPhaseFullRootsOn) {
+        HelixSynchronizer_RecordStwPhase(
+            HELIX_STW_PHASE_ROOTS,
+            Time_current_nanos() - stwPhaseFullRootsT0);
+    }
     HelixLocalStack_Flush(&initStack);
     HelixLocalStack_Flush(&initYoungStack);
     HelixLocalSpanQueue_Flush(&initSpans);

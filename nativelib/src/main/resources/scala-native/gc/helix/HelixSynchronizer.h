@@ -3,6 +3,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 extern atomic_bool HelixSynchronizer_stopThreads;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -40,6 +41,16 @@ bool HelixSynchronizer_OpenStatsFile(const char *path);
 // draining up to HELIX_STW_STATS_BATCH - 1 buffered tail records rather than
 // deadlocking process exit.
 void HelixSynchronizer_FlushStatsOnExit(void);
+
+// Optional zero-overhead STW phase timing (GC_HELIX_STW_STATS=1).
+enum {
+    HELIX_STW_PHASE_PARK = 0,
+    HELIX_STW_PHASE_ROOTS = 1,
+    HELIX_STW_PHASE_RELOC = 2,
+    HELIX_STW_PHASE_COUNT = 3
+};
+extern atomic_bool HelixSynchronizer_stwPhaseStatsEnabled;
+void HelixSynchronizer_RecordStwPhase(int phase, uint64_t elapsedNs);
 
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);

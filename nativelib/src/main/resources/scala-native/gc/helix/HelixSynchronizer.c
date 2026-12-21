@@ -250,17 +250,106 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
     return true;
 }
 
+// Optional opt-in STW phase timing (GC_HELIX_STW_STATS=1).
+// Uses relaxed atomics + fixed ring buffer, zero allocation, single atexit line.
+#define HELIX_STW_PHASE_SAMPLE_CAP 4096U
+atomic_bool HelixSynchronizer_stwPhaseStatsEnabled = false;
+static bool helixStwPhaseAtExitRegistered = false;
+static struct {
+    atomic_uint_fast64_t count;
+    atomic_uint_fast64_t totalNs;
+    atomic_uint_fast64_t maxNs;
+    atomic_uint_fast64_t samples[HELIX_STW_PHASE_SAMPLE_CAP];
+} helixStwPhaseStats[HELIX_STW_PHASE_COUNT];
+
+static int helixCompareU64(const void *a, const void *b) {
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+static void helixStwPhaseStatsDump(void) {
+    static const char *const kNames[HELIX_STW_PHASE_COUNT] = {
+        "park", "roots", "reloc"};
+    if (!atomic_load_explicit(&HelixSynchronizer_stwPhaseStatsEnabled,
+                              memory_order_relaxed)) {
+        return;
+    }
+    fprintf(stderr, "[HelixStwStats]");
+    uint64_t sorted[HELIX_STW_PHASE_SAMPLE_CAP];
+    for (int p = 0; p < HELIX_STW_PHASE_COUNT; p++) {
+        uint64_t n = atomic_load_explicit(&helixStwPhaseStats[p].count,
+                                          memory_order_relaxed);
+        uint64_t tot = atomic_load_explicit(&helixStwPhaseStats[p].totalNs,
+                                            memory_order_relaxed);
+        uint64_t mx = atomic_load_explicit(&helixStwPhaseStats[p].maxNs,
+                                           memory_order_relaxed);
+        uint64_t p99 = 0;
+        if (n > 0) {
+            size_t m = n < HELIX_STW_PHASE_SAMPLE_CAP
+                           ? (size_t)n
+                           : (size_t)HELIX_STW_PHASE_SAMPLE_CAP;
+            for (size_t i = 0; i < m; i++) {
+                sorted[i] = atomic_load_explicit(
+                    &helixStwPhaseStats[p].samples[i], memory_order_relaxed);
+            }
+            qsort(sorted, m, sizeof(uint64_t), helixCompareU64);
+            size_t idx = (size_t)((99ULL * (uint64_t)(m - 1)) / 100ULL);
+            p99 = sorted[idx];
+        }
+        double totalMs = (double)tot / 1e6;
+        double avgUs = n > 0 ? ((double)tot / (double)n) / 1e3 : 0.0;
+        double p99Us = (double)p99 / 1e3;
+        double maxUs = (double)mx / 1e3;
+        fprintf(stderr,
+                " %s(n=%llu, total=%.3fms, avg=%.1fus, p99=%.1fus, max=%.1fus)",
+                kNames[p], (unsigned long long)n, totalMs, avgUs, p99Us, maxUs);
+    }
+    fprintf(stderr, "\n");
+}
+
+void HelixSynchronizer_RecordStwPhase(int phase, uint64_t elapsedNs) {
+    if (phase < 0 || phase >= HELIX_STW_PHASE_COUNT) {
+        return;
+    }
+    uint64_t idx = atomic_fetch_add_explicit(&helixStwPhaseStats[phase].count,
+                                           1ULL, memory_order_relaxed);
+    atomic_fetch_add_explicit(&helixStwPhaseStats[phase].totalNs, elapsedNs,
+                              memory_order_relaxed);
+    uint64_t curMax = atomic_load_explicit(&helixStwPhaseStats[phase].maxNs,
+                                           memory_order_relaxed);
+    while (elapsedNs > curMax &&
+           !atomic_compare_exchange_weak_explicit(
+               &helixStwPhaseStats[phase].maxNs, &curMax, elapsedNs,
+               memory_order_relaxed, memory_order_relaxed)) {
+    }
+    atomic_store_explicit(
+        &helixStwPhaseStats[phase].samples[idx % HELIX_STW_PHASE_SAMPLE_CAP],
+        elapsedNs, memory_order_relaxed);
+}
+
 static void helixStwStatsInit(void) {
     mutex_init(&helixStwStatsIoLock);
     const char *path = getenv("GC_STATS_FILE");
     if (path != NULL && path[0] != '\0') {
         (void)HelixSynchronizer_OpenStatsFile(path);
     }
+    const char *phaseEnv = getenv("GC_HELIX_STW_STATS");
+    if (phaseEnv != NULL && phaseEnv[0] == '1') {
+        atomic_store_explicit(&HelixSynchronizer_stwPhaseStatsEnabled, true,
+                              memory_order_relaxed);
+        if (!helixStwPhaseAtExitRegistered) {
+            helixStwPhaseAtExitRegistered = true;
+            atexit(helixStwPhaseStatsDump);
+        }
+    }
 }
 
 static void helixStwStatsAfterForkChild(void) {
     mutex_init(&helixStwStatsIoLock);
     atomic_store_explicit(&helixStwStatsEnabled, false, memory_order_release);
+    atomic_store_explicit(&HelixSynchronizer_stwPhaseStatsEnabled, false,
+                          memory_order_relaxed);
     helixStwStatsFile = NULL;
     helixStwBufCount = 0;
     helixCurStwRecording = false;
@@ -830,10 +919,19 @@ static void awaitLifecycleWaiters(void) {
 
 static void acquireCommonLocked(bool callerIsMutator) {
     awaitLifecycleWaiters();
-    if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
-                                      memory_order_acquire))) {
-        helixCurStwRecording = true;
-        helixCurStwStartNs = Time_current_nanos();
+    bool stwCsvOn =
+        atomic_load_explicit(&helixStwStatsEnabled, memory_order_acquire);
+    bool stwPhaseOn = atomic_load_explicit(
+        &HelixSynchronizer_stwPhaseStatsEnabled, memory_order_relaxed);
+    uint64_t parkStartNs = 0ULL;
+    if (UNLIKELY(stwCsvOn || stwPhaseOn)) {
+        parkStartNs = Time_current_nanos();
+        if (stwCsvOn) {
+            helixCurStwRecording = true;
+            helixCurStwStartNs = parkStartNs;
+        } else {
+            helixCurStwRecording = false;
+        }
     } else {
         helixCurStwRecording = false;
     }
@@ -890,8 +988,15 @@ static void acquireCommonLocked(bool callerIsMutator) {
             thread_yield();
         }
     } while (activeThreads > 0);
-    if (UNLIKELY(helixCurStwRecording)) {
-        helixCurStwStoppedNs = Time_current_nanos();
+    if (UNLIKELY(helixCurStwRecording || stwPhaseOn)) {
+        uint64_t stoppedNs = Time_current_nanos();
+        if (helixCurStwRecording) {
+            helixCurStwStoppedNs = stoppedNs;
+        }
+        if (stwPhaseOn && stoppedNs >= parkStartNs) {
+            HelixSynchronizer_RecordStwPhase(HELIX_STW_PHASE_PARK,
+                                             stoppedNs - parkStartNs);
+        }
     }
 }
 
