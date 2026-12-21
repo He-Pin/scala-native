@@ -3598,7 +3598,7 @@ static void traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
         for (size_t i = 0; i < heap->specialObjectCount; i++) {
             Object *obj = heap->specialObjects[i];
             if (obj == NULL ||
-                HelixHeap_FindObjectContaining(heap, (uintptr_t)obj) != obj)
+                HelixHeap_FindObjectContainingSTW(heap, (uintptr_t)obj) != obj)
                 continue;
             if (!HelixCollector_IsObjectLiveAfterOldMark(heap, obj))
                 continue;

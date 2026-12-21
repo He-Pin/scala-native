@@ -534,7 +534,16 @@ void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
 void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab);
 
 // Exact object lookup via allocBitmap (supports interior pointers).
-Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr);
+Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
+                                         bool allowAnchorBackfill);
+static inline Object *HelixHeap_FindObjectContaining(HelixHeap *heap,
+                                                     uintptr_t addr) {
+    return HelixHeap_FindObjectContainingEx(heap, addr, false);
+}
+static inline Object *HelixHeap_FindObjectContainingSTW(HelixHeap *heap,
+                                                        uintptr_t addr) {
+    return HelixHeap_FindObjectContainingEx(heap, addr, true);
+}
 void HelixHeap_EnsureRegionBitmapMaterialized(HelixHeap *heap,
                                               uint32_t regionId);
 // Non-blocking variant for parallel GC workers: returns true if the region's

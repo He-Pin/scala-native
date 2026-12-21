@@ -2849,7 +2849,8 @@ void HelixHeap_EnsureRegionBitmapMaterialized(HelixHeap *heap,
     }
 }
 
-Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
+Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
+                                         bool allowAnchorBackfill) {
     if (!HelixHeap_ContainsAddr(heap, addr))
         return NULL;
 
@@ -2927,12 +2928,12 @@ Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
             // Cache one valid object-start anchor per 512B bitmap word crossed
             // and the matched object start itself so subsequent conservative
             // scans hit O(1) instead of re-walking the whole TLAB slice.
-            if (wIdx != lastWord) {
+            if (allowAnchorBackfill && wIdx != lastWord) {
                 HelixBitmap_SetAtomic(&heap->allocBitmap, g);
                 lastWord = wIdx;
             }
             if (addr < p + sz) {
-                if (g != foundGranule) {
+                if (allowAnchorBackfill && g != foundGranule) {
                     HelixBitmap_SetAtomic(&heap->allocBitmap, g);
                 }
                 return (Object *)curObj;
