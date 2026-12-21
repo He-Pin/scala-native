@@ -123,7 +123,7 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
     if (entries == NULL) {
         entryCap = 0;
     }
-    size_t locCap = (size >= 65536u) ? (size / 16u) : 0u;
+    size_t locCap = (size >= 65536u) ? (size / 48u) : 0u;
     size_t locCount = 0;
     HelixStackMapLocation *locs =
         (locCap > 0) ? (HelixStackMapLocation *)malloc(
@@ -245,6 +245,13 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                 return false;
             }
 
+            size_t recLocStart = locCount;
+            uint32_t gcStartIdx = 0;
+            bool headerAllConst = (numLocs >= 3);
+            int32_t numDeopt = 0;
+            uint16_t keptLocs = 0;
+            (void)patchPointId;
+
             if (locCount + numLocs > locCap) {
                 size_t newCap = locCap == 0 ? 64 : locCap * 2;
                 while (newCap < locCount + numLocs) {
@@ -262,13 +269,6 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                 locCap = newCap;
             }
 
-            HelixStackMapEntry *e = &entries[entryCount++];
-            e->returnAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
-            e->patchPointId = patchPointId;
-            e->stackSize = fnStackSize;
-            e->locOffset = (uint32_t)locCount;
-            e->numLocations = numLocs;
-
             for (uint16_t l = 0; l < numLocs; l++) {
                 uint8_t locType = 0, locRes0 = 0;
                 uint16_t locSize = 0, dwarfReg = 0, locRes1 = 0;
@@ -284,12 +284,35 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                     free(funcs);
                     return false;
                 }
-                locs[locCount].type = locType;
-                locs[locCount].size = locSize;
-                locs[locCount].dwarfRegNum = dwarfReg;
-                locs[locCount].offset = locOff;
-                locCount++;
+                if (l < 3 && locType != HELIX_SM_LOC_CONSTANT) {
+                    headerAllConst = false;
+                }
+                if (l == 2 && headerAllConst) {
+                    numDeopt = locOff;
+                    if (numDeopt >= 0 && (uint32_t)(3 + numDeopt) <= numLocs) {
+                        gcStartIdx = (uint32_t)(3 + numDeopt);
+                    }
+                }
+                // Retain only pointer-sized INDIRECT stack root slots after
+                // the statepoint header and deopt operands.
+                if (l >= gcStartIdx && locType == HELIX_SM_LOC_INDIRECT &&
+                    locSize == sizeof(void *)) {
+                    uint8_t isDerived = (uint8_t)(((l - gcStartIdx) & 1u) == 1u);
+                    locs[locCount].offset = locOff;
+                    locs[locCount].dwarfRegNum = dwarfReg;
+                    locs[locCount].isDerived = isDerived;
+                    locs[locCount].reserved = 0;
+                    locCount++;
+                    keptLocs++;
+                }
             }
+
+            HelixStackMapEntry *e = &entries[entryCount++];
+            e->returnAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+            e->stackSize = (fnStackSize <= UINT32_MAX) ? (uint32_t)fnStackSize : 0u;
+            e->locOffset = (uint32_t)recLocStart;
+            e->numLocations = keptLocs;
+            e->reserved = 0;
 
             align8(&off);
             uint16_t pad = 0, numLiveOuts = 0;
@@ -327,6 +350,9 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
     map->numFunctions = totalFunctions;
     map->numConstants = totalConstants;
     map->numRecords = (uint32_t)entryCount;
+    map->minReturnAddr = (entryCount > 0) ? entries[0].returnAddr : 0;
+    map->maxReturnAddr =
+        (entryCount > 0) ? entries[entryCount - 1].returnAddr : 0;
     map->entries = entries;
     map->entryCount = entryCount;
     map->locations = locs;
@@ -345,7 +371,8 @@ void HelixStackMap_Destroy(HelixStackMap *map) {
 
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr) {
-    if (map == NULL || map->entryCount == 0) {
+    if (map == NULL || map->entryCount == 0 ||
+        returnAddr < map->minReturnAddr || returnAddr > map->maxReturnAddr) {
         return NULL;
     }
     size_t lo = 0;
@@ -371,51 +398,23 @@ uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
     return entry != NULL ? entry->stackSize : 0;
 }
 
-size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
-                                     uintptr_t returnAddr, uintptr_t framePtr,
-                                     uintptr_t stackPtr,
+size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
+                                     const HelixStackMapEntry *entry,
+                                     uintptr_t framePtr, uintptr_t stackPtr,
                                      HelixStackRootSlotVisitor visitor,
                                      void *ctx) {
-    if (map == NULL || visitor == NULL) {
-        return 0;
-    }
-    const HelixStackMapEntry *entry = HelixStackMap_FindRecord(map, returnAddr);
-    if (entry == NULL) {
+    if (map == NULL || entry == NULL || visitor == NULL ||
+        entry->numLocations == 0) {
         return 0;
     }
 
-    // LLVM gc.statepoint record layout:
-    //   [0]: calling convention (Constant)
-    //   [1]: numPatchBytes (Constant)
-    //   [2]: numDeoptOperands (Constant)
-    //   [3 .. 3+numDeopt-1]: deopt operands
-    //   [3+numDeopt .. end]: GC pointer pairs (baseLoc, derivedLoc)
-    uint32_t startIdx = 0;
-    if (entry->numLocations >= 3 &&
-        map->locations[entry->locOffset].type == HELIX_SM_LOC_CONSTANT &&
-        map->locations[entry->locOffset + 1].type == HELIX_SM_LOC_CONSTANT &&
-        map->locations[entry->locOffset + 2].type == HELIX_SM_LOC_CONSTANT) {
-        int32_t numDeopt = map->locations[entry->locOffset + 2].offset;
-        if (numDeopt >= 0 && (uint32_t)(3 + numDeopt) <= entry->numLocations) {
-            startIdx = (uint32_t)(3 + numDeopt);
-        }
-    }
-
-    // Small fixed dedup buffer on stack for typical frames (fallback to linear
-    // scan for all visited slots since statepoints normally have < 64 roots).
     uintptr_t seenInline[64];
     size_t seenCount = 0;
     size_t visited = 0;
+    const HelixStackMapLocation *baseLoc = &map->locations[entry->locOffset];
 
-    for (uint32_t i = startIdx; i < entry->numLocations; i++) {
-        const HelixStackMapLocation *loc =
-            &map->locations[entry->locOffset + i];
-        if (loc->type != HELIX_SM_LOC_INDIRECT) {
-            continue;
-        }
-        if (loc->size != sizeof(void *)) {
-            continue;
-        }
+    for (uint32_t i = 0; i < entry->numLocations; i++) {
+        const HelixStackMapLocation *loc = &baseLoc[i];
         uintptr_t baseAddr = 0;
         if (!resolveBaseRegister(loc->dwarfRegNum, framePtr, stackPtr,
                                  &baseAddr)) {
@@ -435,14 +434,27 @@ size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
         if (seenCount < 64) {
             seenInline[seenCount++] = slotAddr;
         }
-        // In LLVM gc.statepoint pairs after deopt operands, odd offset within
-        // the pair is the derived pointer, even offset is the base pointer.
-        bool isDerived = ((i - startIdx) & 1u) == 1u;
-        visitor((void **)slotAddr, isDerived, ctx);
+        visitor((void **)slotAddr, loc->isDerived != 0, ctx);
         visited++;
     }
 
     return visited;
+}
+
+size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
+                                     uintptr_t returnAddr, uintptr_t framePtr,
+                                     uintptr_t stackPtr,
+                                     HelixStackRootSlotVisitor visitor,
+                                     void *ctx) {
+    if (map == NULL || visitor == NULL) {
+        return 0;
+    }
+    const HelixStackMapEntry *entry = HelixStackMap_FindRecord(map, returnAddr);
+    if (entry == NULL) {
+        return 0;
+    }
+    return HelixStackMap_VisitEntryRoots(map, entry, framePtr, stackPtr,
+                                         visitor, ctx);
 }
 
 #if defined(__linux__)

@@ -18,19 +18,22 @@ typedef enum HelixStackMapLocType {
     HELIX_SM_LOC_CONST_INDEX = 5,
 } HelixStackMapLocType;
 
+// Compact runtime representation of a relocatable stack slot (8 bytes).
+// Only HELIX_SM_LOC_INDIRECT pointer-sized slots are retained after parsing.
 typedef struct HelixStackMapLocation {
-    uint8_t type;
-    uint16_t size;
-    uint16_t dwarfRegNum;
     int32_t offset;
+    uint16_t dwarfRegNum;
+    uint8_t isDerived;
+    uint8_t reserved;
 } HelixStackMapLocation;
 
+// Compact sorted record entry (24 bytes; dead patchPointId omitted).
 typedef struct HelixStackMapEntry {
     uintptr_t returnAddr;
-    uint64_t patchPointId;
-    uint64_t stackSize;
+    uint32_t stackSize;
     uint32_t locOffset;
     uint16_t numLocations;
+    uint16_t reserved;
 } HelixStackMapEntry;
 
 typedef struct HelixStackMap {
@@ -39,6 +42,8 @@ typedef struct HelixStackMap {
     uint32_t numFunctions;
     uint32_t numConstants;
     uint32_t numRecords;
+    uintptr_t minReturnAddr;
+    uintptr_t maxReturnAddr;
     HelixStackMapEntry *entries; // sorted by returnAddr
     size_t entryCount;
     HelixStackMapLocation *locations;
@@ -62,6 +67,14 @@ void HelixStackMap_Destroy(HelixStackMap *map);
 // Binary-search for the stackmap record matching an exact callsite return IP.
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr);
+
+// Visit every relocatable stack root slot (`void **`) for an already-located
+// stackmap entry without repeating binary search.
+size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
+                                     const HelixStackMapEntry *entry,
+                                     uintptr_t framePtr, uintptr_t stackPtr,
+                                     HelixStackRootSlotVisitor visitor,
+                                     void *ctx);
 
 // Visit every relocatable stack root slot (`void **`) for the given frame.
 // Returns the number of unique indirect stack root slots visited.

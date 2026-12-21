@@ -192,11 +192,17 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
             uintptr_t preciseSpanStart = 0;
             uintptr_t preciseSpanEnd = 0;
             if (spReady) {
+                const uintptr_t smMin =
+                    g_rootsPieSlide + g_rootsStackMap.minReturnAddr;
+                const uintptr_t smMax =
+                    g_rootsPieSlide + g_rootsStackMap.maxReturnAddr;
                 for (word_t **cur = from; cur < to; cur++) {
                     uintptr_t retCand = (uintptr_t)*cur;
+                    if (retCand < smMin || retCand > smMax) {
+                        continue;
+                    }
                     uintptr_t nextSp = (uintptr_t)cur + sizeof(void *);
-                    if (retCand >= g_rootsPieSlide &&
-                        nextSp <= (uintptr_t)to) {
+                    if (nextSp <= (uintptr_t)to) {
                         const HelixStackMapEntry *hit =
                             HelixStackMap_FindRecord(&g_rootsStackMap,
                                                      retCand - g_rootsPieSlide);
@@ -204,19 +210,13 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                             uintptr_t curRet = retCand;
                             uintptr_t curSp = nextSp;
                             uintptr_t stackEnd = (uintptr_t)to;
+                            const HelixStackMapEntry *rec = hit;
                             PreciseSlotAdapterCtx adapter = {
                                 ctx->heap, helixStatepointNoteSlot, ctx};
-                            while (curRet >= g_rootsPieSlide) {
-                                uintptr_t staticRet = curRet - g_rootsPieSlide;
-                                const HelixStackMapEntry *rec =
-                                    HelixStackMap_FindRecord(&g_rootsStackMap,
-                                                             staticRet);
-                                if (rec == NULL) {
-                                    break;
-                                }
+                            while (rec != NULL) {
                                 spPreciseSlots +=
-                                    HelixStackMap_VisitFrameRoots(
-                                        &g_rootsStackMap, staticRet, 0, curSp,
+                                    HelixStackMap_VisitEntryRoots(
+                                        &g_rootsStackMap, rec, 0, curSp,
                                         preciseSlotAdapter, &adapter);
                                 spPreciseFrames++;
                                 if (rec->stackSize == 0 ||
@@ -235,6 +235,12 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 }
                                 curRet = *(uintptr_t *)retSlot;
                                 curSp = retSlot + sizeof(void *);
+                                if (curRet < smMin || curRet > smMax) {
+                                    break;
+                                }
+                                rec = HelixStackMap_FindRecord(
+                                    &g_rootsStackMap,
+                                    curRet - g_rootsPieSlide);
                             }
                             break;
                         }
@@ -554,9 +560,8 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
         if (rec == NULL) {
             break;
         }
-        totalSlots += HelixStackMap_VisitFrameRoots(
-            &g_rootsStackMap, staticRet, curFp, curSp, preciseSlotAdapter,
-            &adapter);
+        totalSlots += HelixStackMap_VisitEntryRoots(
+            &g_rootsStackMap, rec, curFp, curSp, preciseSlotAdapter, &adapter);
         frames++;
         if (rec->stackSize == 0) {
             break;
