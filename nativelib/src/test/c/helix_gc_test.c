@@ -4609,6 +4609,62 @@ static NOINLINE void test_stats_exit_deadlock_and_races(void) {
 #endif
 }
 
+static NOINLINE void test_clone_barrier_weak_reference(void) {
+    printf("[Regression] clone_barrier resolves WeakReference.referent...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    // Case 1: active marking + weak_proc_flags with evac_active == 0 must not
+    // early-return; cloning a WeakReference pointing to an unforwarded dying
+    // Young CSet target must clear dst->referent.
+    TestNode *target = allocNode(88001);
+    TestWeakRef *src = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    TestWeakRef *dst = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(src != NULL && dst != NULL && target != NULL);
+    src->referent = (Object *)target;
+    memcpy(dst, src, sizeof(TestWeakRef));
+
+    uint32_t targetRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+    uint8_t prevCset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&helixHeap.csetTable[targetRIdx],
+        memory_order_relaxed);
+    uint8_t prevEvac = scalanative_GC_helix_evac_active;
+    uint8_t prevMark = scalanative_GC_helix_marking_active;
+    uint8_t prevWeak = scalanative_GC_helix_weak_proc_flags;
+
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[targetRIdx],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, 0,
+        memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1,
+        memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+        HELIX_WEAK_PROC_YOUNG, memory_order_release);
+
+    scalanative_GC_helix_clone_barrier(dst, src, sizeof(TestWeakRef));
+
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[targetRIdx],
+                          prevCset, memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, prevEvac,
+        memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, prevMark,
+        memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags, prevWeak,
+        memory_order_release);
+
+    assert(dst->referent == NULL);
+    printf("  PASS (clone_barrier cleared dying Young WeakReference.referent with evac_active=0)\n");
+}
+
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4667,6 +4723,8 @@ int main(void) {
 #else
     printf("[Test 21] Phase 1 Co-running skipped (MT disabled)\n");
 #endif
+
+    test_clone_barrier_weak_reference();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
