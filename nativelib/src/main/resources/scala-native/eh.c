@@ -1,3 +1,6 @@
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
+#endif
 #ifndef SCALANATIVE_USING_CPP_EXCEPTIONS
 
 #include <stdlib.h>
@@ -595,6 +598,9 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
 #endif
 
 __attribute__((noreturn)) void scalanative_throw(Exception obj) {
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
     ExceptionWrapper *exceptionWrapper = acquireExceptionWrapper(obj);
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
@@ -639,6 +645,9 @@ Exception scalanative_enter_cleanup(_Unwind_Exception *unwindException,
 __attribute__((noreturn)) void
 scalanative_rethrow(Exception obj, _Unwind_Exception *unwindException,
                     void *frame) {
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
     ExceptionWrapper *embedded = scalanative_Throwable_exceptionWrapper(obj);
     if (embedded == NULL || unwindException != &embedded->unwindException ||
         !atomic_compare_exchange_strong_explicit(

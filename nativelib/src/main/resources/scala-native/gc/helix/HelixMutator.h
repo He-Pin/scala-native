@@ -39,6 +39,15 @@ typedef struct HelixSatbBuffer {
     size_t count;
 } HelixSatbBuffer;
 
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+#define HELIX_WM_MAX_TRAPS 16
+typedef struct HelixWatermarkTrap {
+    uintptr_t *retSlot;
+    uintptr_t origRetAddr;
+    uintptr_t frameSp;
+} HelixWatermarkTrap;
+#endif
+
 typedef struct HelixMutatorThread {
     // Hot allocation cache line (bytes 0..63):
     // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
@@ -70,6 +79,13 @@ typedef struct HelixMutatorThread {
 
     // Thread-local SATB buffer for concurrent old marking.
     HelixSatbBuffer satb;
+
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    // Opt-in return-barrier / concurrent stack watermark (GC_HELIX_STACK_WATERMARK=1).
+    uintptr_t stackWatermark;
+    HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
+    uint32_t wmTrapCount;
+#endif
 
 #ifdef _WIN32
     HANDLE threadHandle;

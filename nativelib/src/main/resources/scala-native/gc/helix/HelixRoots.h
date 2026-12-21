@@ -94,4 +94,10 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
                                    size_t *outSlotsVisited);
 #endif
 
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+// Disarm any active return-barrier traps on the calling mutator thread so
+// DWARF/C++ exception unwinding always sees real return addresses.
+void HelixRoots_DisarmWatermarkForCurrentThread(void);
+#endif
+
 #endif // HELIX_ROOTS_H
