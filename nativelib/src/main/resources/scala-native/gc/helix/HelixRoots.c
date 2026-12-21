@@ -1124,6 +1124,14 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
             }
         }
     }
+#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+    if (thread->currentException != NULL) {
+        uintptr_t excVal = (uintptr_t)thread->currentException;
+        if (HelixHeap_ContainsAddr(ctx->heap, excVal)) {
+            scanConservativeWord(ctx, excVal);
+        }
+    }
+#endif
     if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }
 

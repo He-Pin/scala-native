@@ -635,4 +635,24 @@ bool scalanative_externalGC_restoreContext(void *context) {
     return context != NULL;
 }
 
+
+#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+void HelixMutator_SetCurrentException(void *obj) {
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL) {
+        self->currentException = obj;
+    }
+}
+
+void *HelixMutator_TakeCurrentException(void) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL) {
+        return NULL;
+    }
+    void *obj = self->currentException;
+    self->currentException = NULL;
+    return obj;
+}
+#endif
+
 #endif // SCALANATIVE_GC_HELIX

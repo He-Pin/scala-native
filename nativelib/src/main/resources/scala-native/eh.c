@@ -106,27 +106,17 @@ void *scalanative_current_exception(void) {
 }
 
 #if defined(SCALANATIVE_HELIX_DIRECT_SP)
-// Per-thread GC-traced exception slot for direct gc.statepoint landingpad token.
-static _Thread_local Exception helixCurrentException = NULL;
-static _Thread_local bool helixExceptionRootRegistered = false;
-
-static void ensureHelixExceptionRoot(void) {
-    if (!helixExceptionRootRegistered) {
-        scalanative_GC_add_roots(&helixCurrentException,
-                                 &helixCurrentException + 1);
-        helixExceptionRootRegistered = true;
-    }
-}
+// Store the in-flight exception in HelixMutatorThread so it is scanned with
+// living mutator threads and never leaks a dangling TLS custom root on exit.
+extern void HelixMutator_SetCurrentException(void *obj);
+extern void *HelixMutator_TakeCurrentException(void);
 
 void scalanative_helix_set_current_exception(Exception obj) {
-    ensureHelixExceptionRoot();
-    helixCurrentException = obj;
+    HelixMutator_SetCurrentException((void *)obj);
 }
 
 Exception scalanative_take_current_exception(void) {
-    Exception obj = helixCurrentException;
-    helixCurrentException = NULL;
-    return obj;
+    return (Exception)HelixMutator_TakeCurrentException();
 }
 #endif
 

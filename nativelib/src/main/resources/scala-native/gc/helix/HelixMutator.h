@@ -114,6 +114,9 @@ typedef struct HelixMutatorThread {
     // Addresses of this OS thread's managed TLS slots (currentThread,
     // currentNativeThread, currentLockStack) for virtual-thread-safe scanning.
     void **tlsSlots[3];
+#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+    void *currentException;
+#endif
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     uintptr_t safepointResumePc;
 #endif
