@@ -5210,6 +5210,87 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
     printf("  PASS (Old WeakRef card preserved while pinned; cleared after unpin)\n");
 }
 
+
+#ifndef _WIN32
+static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
+    printf("[Regression] Fork recovery: HELIX_BM_MATERIALIZING & non-CSet 0b11...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // 2a: Simulate a region left in HELIX_BM_MATERIALIZING by a vanished
+        // parent GC worker; child recovery must reset and materialize cleanly
+        // without spinning forever.
+        TestNode *matNode = allocNode(66001);
+        assert(matNode != NULL);
+        uint32_t matR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)matNode);
+        atomic_store_explicit(&helixHeap.regions[matR].bitmapState,
+                              HELIX_BM_MATERIALIZING, memory_order_relaxed);
+
+        // 2b: Allocate a non-CSet object whose header word has 0b11 low bits
+        // (e.g. reused payload) and point an active slot at it. Recovery must
+        // ignore non-CSet targets instead of rewriting the slot to a bogus addr.
+        HelixRegion *nonCsetRegion =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, false);
+        assert(nonCsetRegion != NULL && nonCsetRegion->id != matR);
+        uint32_t nonCsetR = nonCsetRegion->id;
+        uintptr_t ncBase = HelixRegion_Base(helixHeap.heapBase,
+                                            helixHeap.regionShift, nonCsetR);
+        TestNode *nonCsetTarget = (TestNode *)ncBase;
+        atomic_store_explicit(&nonCsetRegion->top, ncBase + sizeof(TestNode),
+                              memory_order_relaxed);
+        HelixBitmap_SetExclusiveRelaxed(&helixHeap.allocBitmap,
+                        HelixHeap_GranuleIndex(&helixHeap, ncBase));
+        TestNode *holder = (TestNode *)(ncBase + sizeof(TestNode));
+        HelixObject_StoreHeaderRelaxed((Object *)holder, (uintptr_t)nodeRtti);
+        holder->id = 66003;
+        holder->next = NULL;
+        atomic_store_explicit(&nonCsetRegion->top,
+                              ncBase + 2 * sizeof(TestNode),
+                              memory_order_relaxed);
+        HelixBitmap_SetExclusiveRelaxed(&helixHeap.allocBitmap,
+                        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)holder));
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[nonCsetR],
+                              HELIX_CSET_NONE, memory_order_relaxed);
+        uintptr_t fakeFwd = ((uintptr_t)0x123450ULL) | 0x3ULL;
+        atomic_store_explicit((_Atomic(uintptr_t) *)&nonCsetTarget->header,
+                              fakeFwd, memory_order_relaxed);
+        holder->next = nonCsetTarget;
+
+        // 2c: Force non-zero SATB count and verify AfterForkChild clears it.
+        if (currentMutatorThread != NULL) {
+            currentMutatorThread->satb.count = 3;
+        }
+        // Ensure at least one CSet entry exists so hadAnyCSet path runs.
+        uint32_t dummyCsetR = matR == nonCsetR ? matR : matR;
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&helixHeap.csetTable[dummyCsetR],
+            HELIX_CSET_YOUNG, memory_order_relaxed);
+
+        HelixMutatorThreads_AfterForkChild();
+        HelixHeap_AfterForkChild(&helixHeap);
+
+        assert(atomic_load_explicit(&helixHeap.regions[matR].bitmapState,
+                                    memory_order_relaxed) == HELIX_BM_FULL);
+        assert(holder->next == nonCsetTarget);
+        assert(atomic_load_explicit((_Atomic(uintptr_t) *)&nonCsetTarget->header,
+                                    memory_order_relaxed) == fakeFwd);
+        if (currentMutatorThread != NULL) {
+            assert(currentMutatorThread->satb.count == 0);
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    pid_t waited = waitpid(pid, &status, 0);
+    assert(waited == pid);
+    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) { fprintf(stderr, "child failed: exited=%d code=%d signaled=%d sig=%d\n", WIFEXITED(status), WEXITSTATUS(status), WIFSIGNALED(status), WTERMSIG(status)); abort(); }
+    printf("  PASS (materializing reset, non-CSet 0b11 ignored, satb cleared)\n");
+}
+#endif
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5276,6 +5357,9 @@ int main(void) {
 #endif
     test_clone_barrier_weak_reference();
     test_old_weakref_to_pinned_young_keeps_card_dirty();
+#ifndef _WIN32
+    test_fork_recovery_materializing_and_non_cset_0b11();
+#endif
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

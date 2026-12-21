@@ -781,6 +781,14 @@ static void forkChildHealSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t targetR = HelixHeap_RegionIndex(heap, val);
+    if (targetR >= committed || heap->csetTable == NULL ||
+        atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[targetR],
+                             memory_order_relaxed) == HELIX_CSET_NONE ||
+        !HelixHeap_IsValidObjectStart(heap, (const Object *)val)) {
+        return;
+    }
     Object *resolved = HelixObject_ResolveForwarded((Object *)val);
     if (resolved != (Object *)val) {
         atomic_store_explicit(slot, (uintptr_t)resolved, memory_order_relaxed);
@@ -804,10 +812,20 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                 st != HELIX_REGION_HUMONGOUS_START) {
                 continue;
             }
-            if (st != HELIX_REGION_HUMONGOUS_START &&
-                atomic_load_explicit(&r->bitmapState, memory_order_relaxed) !=
-                    HELIX_BM_FULL) {
-                HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+            if (st != HELIX_REGION_HUMONGOUS_START) {
+                uint8_t bmState =
+                    atomic_load_explicit(&r->bitmapState, memory_order_relaxed);
+                if (bmState == HELIX_BM_MATERIALIZING) {
+                    // Vanished parent GC worker cannot finish materializing;
+                    // child has single-threaded exclusivity to restart cleanly.
+                    atomic_store_explicit(&r->bitmapState,
+                                          HELIX_BM_ANCHORS_ONLY,
+                                          memory_order_relaxed);
+                    bmState = HELIX_BM_ANCHORS_ONLY;
+                }
+                if (bmState != HELIX_BM_FULL) {
+                    HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+                }
             }
             uintptr_t base =
                 HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
@@ -826,6 +844,29 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                         forkChildHealSlotVisitor, NULL);
                 }
                 gCur = found + 1;
+            }
+        }
+        // Heal remaining root tables referencing forwarded objects before
+        // scrubbing 0b11 shells in former CSet regions.
+        for (size_t i = 0; i < heap->specialObjectCount; i++) {
+            forkChildHealSlotVisitor(
+                heap, (_Atomic(uintptr_t) *)&heap->specialObjects[i], NULL,
+                NULL);
+        }
+        for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
+            void **slots = heap->weakSlotRegions[r].slots;
+            size_t count = heap->weakSlotRegions[r].count;
+            for (size_t i = 0; i < count; i++) {
+                forkChildHealSlotVisitor(heap, (_Atomic(uintptr_t) *)&slots[i],
+                                         NULL, NULL);
+            }
+        }
+        HelixMutatorThreads_ForEach(t) {
+            for (int i = 0; i < 3; i++) {
+                if (t->tlsSlots[i] != NULL) {
+                    forkChildHealSlotVisitor(
+                        heap, (_Atomic(uintptr_t) *)t->tlsSlots[i], NULL, NULL);
+                }
             }
         }
         // Scrub forwarded 0b11 shells in every former CSet region before clearing

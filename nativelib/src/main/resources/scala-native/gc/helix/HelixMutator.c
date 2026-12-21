@@ -4,6 +4,7 @@
 #include "HelixMutator.h"
 #include "HelixHeap.h"
 #include "HelixBarrier.h"
+#include "HelixCollector.h"
 #include "HelixSynchronizer.h"
 #include "externalThreadGC.h"
 #include "shared/GCConfig.h"
@@ -65,6 +66,8 @@ void HelixMutatorThreads_AfterForkChild(void) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->next = NULL;
+        self->satb.count = 0;
+        HelixMutatorThread_RetireBuffers(self);
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #ifdef HELIX_WAKEUP_CONDVAR
         self->wakeupPending = false;
@@ -76,6 +79,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
     } else {
         helixMutatorThreads = NULL;
     }
+    resetWorkerPlabs(&helixHeap);
 }
 
 #ifdef HELIX_WAKEUP_CONDVAR
