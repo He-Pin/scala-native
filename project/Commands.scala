@@ -44,14 +44,21 @@ object Commands {
   lazy val testGC = projectVersionCommand("test-gc") {
     case (version, state) =>
       import scala.scalanative.build.GC
-      val targetsAppleEmbedded = sys.env
-        .get("SCALANATIVE_TARGET_TRIPLE")
-        .exists(t => Seq("-ios", "-tvos", "-watchos").exists(t.contains))
+      val targetTriple = sys.env.get("SCALANATIVE_TARGET_TRIPLE")
+      val targetsAppleEmbedded = targetTriple.exists(t =>
+        Seq("-ios", "-tvos", "-watchos").exists(t.contains)
+      )
+      val targets32Bit = targetTriple.exists { t =>
+        val arch = t.toLowerCase.takeWhile(_ != '-')
+        Set("i386", "i686", "x86", "armv6", "armv7a").contains(arch)
+      }
       val runs =
         for {
-          gc <- List(GC.none, GC.immix, GC.commix, GC.boehm)
+          gc <- List(GC.none, GC.immix, GC.commix, GC.boehm, GC.helix)
           // No Boehm GC library for iOS, tvOS and watchOS SDKs
           if !(gc == GC.boehm && targetsAppleEmbedded)
+          // Helix GC is only supported on 64-bit targets
+          if !(gc == GC.helix && targets32Bit)
           (project, command) <- Map(
             sandbox -> "run",
             testInterface -> "test",
