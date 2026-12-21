@@ -1924,6 +1924,160 @@ private[codegen] abstract class AbstractCodeGen(
       moduleBuilder.place(id)
     }
 
+
+  private def tryCseDominatedG4Load(cfg: CFG, insts: Seq[nir.Inst]): Option[Seq[nir.Inst]] = {
+    if (!inDirectStatepointFn || inColdThrowStub) return None
+
+    // Fast path: skip functions with fewer than 2 candidate G4load calls
+    var g4Count = 0
+    val it0 = insts.iterator
+    while (it0.hasNext && g4Count < 2) it0.next() match {
+      case nir.Inst.Let(_, nir.Op.Call(ty, nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
+          if isRefKindLocal(ty) && mangled(m).endsWith("G4load") =>
+        g4Count += 1
+      case _ => ()
+    }
+    if (g4Count < 2) return None
+
+    val blocks = cfg.all
+    val nBlocks = blocks.size
+    if (nBlocks == 0) return None
+
+    val blockIdx = mutable.HashMap.empty[nir.Local, Int]
+    var bi = 0
+    while (bi < nBlocks) {
+      blockIdx(blocks(bi).id) = bi
+      bi += 1
+    }
+
+    // Build successor & predecessor index arrays
+    val succs = Array.fill(nBlocks)(mutable.ArrayBuffer.empty[Int])
+    val preds = Array.fill(nBlocks)(mutable.ArrayBuffer.empty[Int])
+    bi = 0
+    while (bi < nBlocks) {
+      blocks(bi).outEdges.foreach { e =>
+        val targetOpt = e.next match {
+          case nir.Next.Label(id, _)                     => Some(id)
+          case nir.Next.Case(_, nir.Next.Label(id, _))   => Some(id)
+          case nir.Next.Unwind(_, nir.Next.Label(id, _)) => Some(id)
+          case _                                         => None
+        }
+        targetOpt.foreach { tid =>
+          blockIdx.get(tid).foreach { si =>
+            succs(bi) += si
+            preds(si) += bi
+          }
+        }
+      }
+      bi += 1
+    }
+
+    // Compute RPO from entry (index 0)
+    val visited = new Array[Boolean](nBlocks)
+    val postorder = mutable.ArrayBuffer.empty[Int]
+    val stack = mutable.ArrayBuffer[(Int, Int)]((0, 0))
+    visited(0) = true
+    while (stack.nonEmpty) {
+      val (u, si) = stack.last
+      if (si < succs(u).size) {
+        stack(stack.size - 1) = (u, si + 1)
+        val v = succs(u)(si)
+        if (!visited(v)) {
+          visited(v) = true
+          stack += ((v, 0))
+        }
+      } else {
+        stack.remove(stack.size - 1)
+        postorder += u
+      }
+    }
+    val rpo = postorder.reverse.toArray
+    val rpoNum = Array.fill(nBlocks)(-1)
+    var ri = 0
+    while (ri < rpo.length) {
+      rpoNum(rpo(ri)) = ri
+      ri += 1
+    }
+
+    // Cooper-Harvey-Kennedy immediate dominators on reachable blocks
+    val idom = Array.fill(nBlocks)(-1)
+    idom(0) = 0
+
+    def intersect(b1Init: Int, b2Init: Int): Int = {
+      var f1 = b1Init
+      var f2 = b2Init
+      while (f1 != f2) {
+        while (rpoNum(f1) > rpoNum(f2)) f1 = idom(f1)
+        while (rpoNum(f2) > rpoNum(f1)) f2 = idom(f2)
+      }
+      f1
+    }
+
+    var changed = true
+    while (changed) {
+      changed = false
+      var k = 1
+      while (k < rpo.length) {
+        val b = rpo(k)
+        var newIdom = -1
+        val ps = preds(b)
+        var pi = 0
+        while (pi < ps.size) {
+          val p = ps(pi)
+          if (idom(p) != -1) {
+            newIdom = if (newIdom == -1) p else intersect(p, newIdom)
+          }
+          pi += 1
+        }
+        if (newIdom != -1 && idom(b) != newIdom) {
+          idom(b) = newIdom
+          changed = true
+        }
+        k += 1
+      }
+    }
+
+    // Walk reachable blocks in RPO order and replace dominated G4load calls with Op.Copy
+    val availOut = new Array[mutable.HashMap[String, nir.Val.Local]](nBlocks)
+    val replaceInst = new mutable.LongMap[nir.Val.Local]()
+
+    var k = 0
+    while (k < rpo.length) {
+      val b = rpo(k)
+      val cur =
+        if (b == 0 || idom(b) == -1) mutable.HashMap.empty[String, nir.Val.Local]
+        else availOut(idom(b)).clone()
+
+      blocks(b).insts.foreach {
+        case nir.Inst.Let(id, nir.Op.Call(ty, nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
+            if isRefKindLocal(ty) =>
+          val mn = mangled(m)
+          if (mn.endsWith("G4load")) {
+            cur.get(mn) match {
+              case Some(domVal) =>
+                replaceInst(id.id) = domVal
+              case None =>
+                cur(mn) = nir.Val.Local(id, ty)
+            }
+          }
+        case _ => ()
+      }
+      availOut(b) = cur
+      k += 1
+    }
+
+    if (replaceInst.isEmpty) None
+    else {
+      replaceInst.foreach { case (k, v) => copies(k) = v }
+      val out = insts.map {
+        case let @ nir.Inst.Let(id, _, nir.Next.None) if replaceInst.contains(id.id) =>
+          nir.Inst.Let(id, nir.Op.Copy(replaceInst(id.id)), nir.Next.None)(let.pos, let.scopeId)
+        case other => other
+      }
+      Some(out)
+    }
+  }
+
   private[codegen] def genFunctionDefn(
       defn: nir.Defn,
       insts: Seq[nir.Inst],
@@ -2040,9 +2194,11 @@ private[codegen] abstract class AbstractCodeGen(
         val rawCfg = CFG(insts)
         implicit val cfg: CFG =
           if (inDirectStatepointFn) {
-            tryOutlineColdThrow(rawCfg, insts) match {
-              case Some(rewritten) => CFG(rewritten)
-              case None            => rawCfg
+            val insts1 = tryOutlineColdThrow(rawCfg, insts).getOrElse(insts)
+            val cfg1 = if (insts1 eq insts) rawCfg else CFG(insts1)
+            tryCseDominatedG4Load(cfg1, insts1) match {
+              case Some(insts2) => CFG(insts2)
+              case None         => cfg1
             }
           } else rawCfg
         if (os.supportsCleanupLandingPads && !helixDirectStatepointEnabled) cleanupPads = CleanupLandingPads(cfg)
