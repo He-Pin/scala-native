@@ -75,11 +75,14 @@ typedef struct HelixStwRecord {
 } HelixStwRecord;
 
 #define HELIX_STW_STATS_BATCH 32
-static bool helixStwStatsEnabled = false;
+#define HELIX_STW_STATS_EXIT_WAIT_MS 200ULL
+static atomic_bool helixStwStatsEnabled = false;
+static bool helixStwStatsAtExitRegistered = false;
 static FILE *helixStwStatsFile = NULL;
 static mutex_t helixStwStatsIoLock;
 static HelixStwRecord helixStwBuf[HELIX_STW_STATS_BATCH];
 static size_t helixStwBufCount = 0;
+static bool helixCurStwRecording = false;
 static uint64_t helixCurStwStartNs = 0;
 static uint64_t helixCurStwStoppedNs = 0;
 
@@ -96,7 +99,7 @@ static const char *helixStwLabel(const HelixStwRecord *r) {
 }
 
 static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
-    if (n == 0 || helixStwStatsFile == NULL)
+    if (n == 0)
         return;
     mutex_lock(&helixStwStatsIoLock);
     if (helixStwStatsFile != NULL) {
@@ -113,51 +116,126 @@ static void helixStwStatsWriteBatch(const HelixStwRecord *recs, size_t n) {
     mutex_unlock(&helixStwStatsIoLock);
 }
 
-static void helixStwStatsOnExit(void) {
-    if (!helixStwStatsEnabled || helixStwStatsFile == NULL)
+NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
+    if (!atomic_load_explicit(&helixStwStatsEnabled, memory_order_acquire))
         return;
+
+    // A Managed mutator entering atexit() (e.g. main() return or
+    // Runtime.exit()) must enter Unmanaged BEFORE waiting on synchronizerLock.
+    // Otherwise, a concurrent background GC thread holding synchronizerLock in
+    // acquireCommonLocked() blocks waiting for this thread to reach a
+    // safepoint, causing an AB-BA deadlock until the 60s safepoint timeout
+    // aborts the process. Guard with !IsAtSafepoint(self) so an already
+    // Unmanaged caller never overwrites registersBuffer concurrently with an
+    // active STW root scan.
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL && !HelixMutatorThread_IsAtSafepoint(self)) {
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+        atomic_thread_fence(memory_order_seq_cst);
+    }
+
     HelixStwRecord tail[HELIX_STW_STATS_BATCH];
     size_t n = 0;
-    mutex_lock(&synchronizerLock);
-    n = helixStwBufCount;
-    if (n > 0) {
-        memcpy(tail, helixStwBuf, n * sizeof(HelixStwRecord));
-        helixStwBufCount = 0;
+    bool locked = false;
+    uint64_t startMs = (uint64_t)Time_current_millis();
+    for (;;) {
+        if (mutex_tryLock(&synchronizerLock)) {
+            locked = true;
+            break;
+        }
+        if ((uint64_t)Time_current_millis() - startMs >=
+            HELIX_STW_STATS_EXIT_WAIT_MS) {
+            break;
+        }
+        thread_yield();
     }
-    mutex_unlock(&synchronizerLock);
-    helixStwStatsWriteBatch(tail, n);
+
+    if (locked) {
+        atomic_store_explicit(&helixStwStatsEnabled, false,
+                              memory_order_release);
+        n = helixStwBufCount;
+        if (n > 0) {
+            memcpy(tail, helixStwBuf, n * sizeof(HelixStwRecord));
+            helixStwBufCount = 0;
+        }
+        mutex_unlock(&synchronizerLock);
+        helixStwStatsWriteBatch(tail, n);
+    } else {
+        // Pathological 3-way exit race (e.g. another Managed thread blocked on
+        // libc's atexit lock while GC holds synchronizerLock): stop further
+        // buffering without deadlocking process exit.
+        atomic_store_explicit(&helixStwStatsEnabled, false,
+                              memory_order_release);
+    }
+
     mutex_lock(&helixStwStatsIoLock);
     if (helixStwStatsFile != NULL) {
+        fflush(helixStwStatsFile);
         fclose(helixStwStatsFile);
         helixStwStatsFile = NULL;
     }
-    helixStwStatsEnabled = false;
     mutex_unlock(&helixStwStatsIoLock);
+}
+
+bool HelixSynchronizer_OpenStatsFile(const char *path) {
+    if (path == NULL || path[0] == '\0')
+        return false;
+    FILE *f = fopen(path, "w");
+    if (f == NULL) {
+        GC_LOG_WARN("Helix GC: failed to open GC_STATS_FILE=%s", path);
+        return false;
+    }
+    fprintf(f, "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n");
+    fflush(f);
+
+    mutex_lock(&helixStwStatsIoLock);
+    if (helixStwStatsFile != NULL) {
+        fclose(helixStwStatsFile);
+    }
+    helixStwStatsFile = f;
+    bool needAtExit = !helixStwStatsAtExitRegistered;
+    if (needAtExit) {
+        helixStwStatsAtExitRegistered = true;
+    }
+    mutex_unlock(&helixStwStatsIoLock);
+
+    if (needAtExit) {
+        atexit(HelixSynchronizer_FlushStatsOnExit);
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL && !HelixMutatorThread_IsAtSafepoint(self)) {
+        while (!mutex_tryLock(&synchronizerLock)) {
+            Synchronizer_yield();
+        }
+    } else {
+        mutex_lock(&synchronizerLock);
+    }
+#else
+    mutex_lock(&synchronizerLock);
+#endif
+    helixStwBufCount = 0;
+    helixCurStwRecording = false;
+    atomic_store_explicit(&helixStwStatsEnabled, true, memory_order_release);
+    mutex_unlock(&synchronizerLock);
+    return true;
 }
 
 static void helixStwStatsInit(void) {
     mutex_init(&helixStwStatsIoLock);
     const char *path = getenv("GC_STATS_FILE");
     if (path != NULL && path[0] != '\0') {
-        FILE *f = fopen(path, "w");
-        if (f != NULL) {
-            fprintf(f, "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n");
-            fflush(f);
-            helixStwStatsFile = f;
-            helixStwBufCount = 0;
-            helixStwStatsEnabled = true;
-            atexit(helixStwStatsOnExit);
-        } else {
-            GC_LOG_WARN("Helix GC: failed to open GC_STATS_FILE=%s", path);
-        }
+        (void)HelixSynchronizer_OpenStatsFile(path);
     }
 }
 
 static void helixStwStatsAfterForkChild(void) {
     mutex_init(&helixStwStatsIoLock);
-    helixStwStatsEnabled = false;
+    atomic_store_explicit(&helixStwStatsEnabled, false, memory_order_release);
     helixStwStatsFile = NULL;
     helixStwBufCount = 0;
+    helixCurStwRecording = false;
 }
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -668,8 +746,12 @@ static void awaitLifecycleWaiters(void) {
 
 static void acquireCommonLocked(bool callerIsMutator) {
     awaitLifecycleWaiters();
-    if (UNLIKELY(helixStwStatsEnabled)) {
+    if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
+                                      memory_order_acquire))) {
+        helixCurStwRecording = true;
         helixCurStwStartNs = Time_current_nanos();
+    } else {
+        helixCurStwRecording = false;
     }
     HelixMutatorThreads_LockRead();
     suspendThreads();
@@ -724,7 +806,7 @@ static void acquireCommonLocked(bool callerIsMutator) {
             thread_yield();
         }
     } while (activeThreads > 0);
-    if (UNLIKELY(helixStwStatsEnabled)) {
+    if (UNLIKELY(helixCurStwRecording)) {
         helixCurStwStoppedNs = Time_current_nanos();
     }
 }
@@ -768,7 +850,9 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     HelixMutatorThreads_UnlockRead();
     HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
     size_t flushCount = 0;
-    if (UNLIKELY(helixStwStatsEnabled)) {
+    if (UNLIKELY(helixCurStwRecording &&
+                 atomic_load_explicit(&helixStwStatsEnabled,
+                                      memory_order_acquire))) {
         uint64_t endNs = Time_current_nanos();
         uint64_t sNs = helixCurStwStartNs;
         uint64_t pNs = helixCurStwStoppedNs;
@@ -795,6 +879,7 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
             helixStwBufCount = 0;
         }
     }
+    helixCurStwRecording = false;
     mutex_unlock(&synchronizerLock);
     if (UNLIKELY(flushCount > 0)) {
         helixStwStatsWriteBatch(flushBatch, flushCount);
@@ -812,9 +897,13 @@ NOINLINE void Synchronizer_yield(void) {}
 
 bool HelixSynchronizer_Acquire(void) {
     mutex_lock(&synchronizerLock);
-    if (UNLIKELY(helixStwStatsEnabled)) {
+    if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
+                                      memory_order_acquire))) {
+        helixCurStwRecording = true;
         helixCurStwStartNs = Time_current_nanos();
         helixCurStwStoppedNs = helixCurStwStartNs;
+    } else {
+        helixCurStwRecording = false;
     }
     if (currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
@@ -825,9 +914,13 @@ bool HelixSynchronizer_Acquire(void) {
 
 void HelixSynchronizer_AcquireBlocking(bool callerIsMutator) {
     mutex_lock(&synchronizerLock);
-    if (UNLIKELY(helixStwStatsEnabled)) {
+    if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
+                                      memory_order_acquire))) {
+        helixCurStwRecording = true;
         helixCurStwStartNs = Time_current_nanos();
         helixCurStwStoppedNs = helixCurStwStartNs;
+    } else {
+        helixCurStwRecording = false;
     }
     if (callerIsMutator && currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
@@ -842,7 +935,9 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     }
     HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
     size_t flushCount = 0;
-    if (UNLIKELY(helixStwStatsEnabled)) {
+    if (UNLIKELY(helixCurStwRecording &&
+                 atomic_load_explicit(&helixStwStatsEnabled,
+                                      memory_order_acquire))) {
         uint64_t endNs = Time_current_nanos();
         uint64_t sNs = helixCurStwStartNs;
         HelixStwRecord rec;
@@ -868,6 +963,7 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
             helixStwBufCount = 0;
         }
     }
+    helixCurStwRecording = false;
     mutex_unlock(&synchronizerLock);
     if (UNLIKELY(flushCount > 0)) {
         helixStwStatsWriteBatch(flushBatch, flushCount);

@@ -23,6 +23,13 @@ bool HelixSynchronizer_Acquire(void);
 void HelixSynchronizer_AcquireBlocking(bool callerIsMutator);
 void HelixSynchronizer_Release(bool callerIsMutator);
 
+// Open (or reopen) the STW pause telemetry CSV file and register the atexit
+// flush handler once. Returns true if the file was opened and stats enabled.
+bool HelixSynchronizer_OpenStatsFile(const char *path);
+// Flush buffered STW pause telemetry and close GC_STATS_FILE safely at process
+// exit without deadlocking against an active background GC safepoint pause.
+void HelixSynchronizer_FlushStatsOnExit(void);
+
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
 

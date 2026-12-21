@@ -22,6 +22,7 @@
 #include "gc/shared/GCConfig.h"
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
+#include "gc/shared/Time.h"
 #include "gc/helix/HelixConstants.h"
 #include "gc/helix/HelixObject.h"
 #include "gc/helix/HelixBitmap.h"
@@ -4484,6 +4485,130 @@ static NOINLINE void test_old_lvb_copy_queue_and_young_mark_separation(void) {
            "and oldMarkYoungQueue separation verified)\n");
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test31BgArgs {
+    atomic_bool started;
+    atomic_bool enteredStw;
+    atomic_int completedCycles;
+    int cycles;
+} Test31BgArgs;
+
+static void *test31BgStwWorker(void *raw) {
+    Test31BgArgs *a = (Test31BgArgs *)raw;
+    atomic_store_explicit(&a->started, true, memory_order_release);
+    for (int i = 0; i < a->cycles; i++) {
+        HelixSynchronizer_AcquireBlocking(false);
+        atomic_store_explicit(&a->enteredStw, true, memory_order_release);
+        HelixSynchronizer_Release(false);
+        atomic_fetch_add_explicit(&a->completedCycles, 1, memory_order_release);
+    }
+    return NULL;
+}
+#endif
+
+static size_t verifyStatsCsvFile(const char *path) {
+    FILE *f = fopen(path, "r");
+    assert(f != NULL);
+    char line[256];
+    assert(fgets(line, sizeof(line), f) != NULL);
+    assert(strcmp(line,
+                  "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n") == 0);
+    size_t stwRows = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        assert(strncmp(line, "stw_pause,", 10) == 0);
+        stwRows++;
+    }
+    fclose(f);
+    return stwRows;
+}
+
+static NOINLINE void test_stats_exit_deadlock_and_races(void) {
+    printf("[Test 31] GC_STATS_FILE atexit AB-BA Deadlock & TSan Race "
+           "Regression...\n");
+    if (getenv("GC_STATS_FILE") != NULL) {
+        printf("  SKIP (GC_STATS_FILE is set in environment)\n");
+        return;
+    }
+
+    char statsPath[128];
+    snprintf(statsPath, sizeof(statsPath), "/tmp/helix_test31_stats_%lu.csv",
+             (unsigned long)process_getid());
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // Subtest A: Exact AB-BA deadlock scenario — a background GC thread holds
+    // synchronizerLock waiting for this Managed thread to reach a safepoint,
+    // while this Managed thread enters HelixSynchronizer_FlushStatsOnExit().
+    assert(HelixSynchronizer_OpenStatsFile(statsPath));
+    Test31BgArgs a1 = {0};
+    a1.cycles = 1;
+    pthread_t bg1;
+    assert(pthread_create(&bg1, NULL, test31BgStwWorker, &a1) == 0);
+    while (!atomic_load_explicit(&a1.started, memory_order_acquire) ||
+           !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_acquire)) {
+        thread_yield();
+    }
+    // bg1 cannot have passed acquireCommonLocked() while main is still Managed.
+    assert(!atomic_load_explicit(&a1.enteredStw, memory_order_acquire));
+
+    uint64_t t0 = Time_current_millis();
+    HelixSynchronizer_FlushStatsOnExit();
+    assert(HelixMutatorThread_IsAtSafepoint(currentMutatorThread));
+    pthread_join(bg1, NULL);
+    uint64_t elapsedMs = Time_current_millis() - t0;
+
+    assert(atomic_load_explicit(&a1.enteredStw, memory_order_acquire));
+    assert(atomic_load_explicit(&a1.completedCycles, memory_order_acquire) ==
+           1);
+    assert(elapsedMs < 1000ULL);
+    HelixMutatorThread_Admit(currentMutatorThread);
+    size_t rowsA = verifyStatsCsvFile(statsPath);
+    assert(rowsA >= 1);
+
+    // Subtest B: Already-Unmanaged caller racing against concurrent 40-cycle
+    // STW batch flushes (crosses the 32-record helixStwStatsWriteBatch boundary
+    // to stress-test atomic enabled flag, ioLock file close, and registers
+    // guard under TSan), followed by idempotent second FlushStatsOnExit().
+    assert(HelixSynchronizer_OpenStatsFile(statsPath));
+    Test31BgArgs a2 = {0};
+    a2.cycles = 40;
+    pthread_t bg2;
+    assert(pthread_create(&bg2, NULL, test31BgStwWorker, &a2) == 0);
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    atomic_thread_fence(memory_order_seq_cst);
+    while (atomic_load_explicit(&a2.completedCycles, memory_order_acquire) <
+           16) {
+        thread_yield();
+    }
+    HelixSynchronizer_FlushStatsOnExit();
+    HelixSynchronizer_FlushStatsOnExit();
+    pthread_join(bg2, NULL);
+    assert(atomic_load_explicit(&a2.completedCycles, memory_order_acquire) ==
+           40);
+    HelixMutatorThread_Admit(currentMutatorThread);
+    size_t rowsB = verifyStatsCsvFile(statsPath);
+
+    remove(statsPath);
+    printf("  PASS (AB-BA exit unblocked in %llu ms, rowsA=%zu, concurrent "
+           "batch-flush race rowsB=%zu)\n",
+           (unsigned long long)elapsedMs, rowsA, rowsB);
+#else
+    assert(HelixSynchronizer_OpenStatsFile(statsPath));
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixSynchronizer_Release(true);
+    HelixSynchronizer_FlushStatsOnExit();
+    HelixSynchronizer_FlushStatsOnExit();
+    HelixMutatorThread_Admit(currentMutatorThread);
+    size_t rows = verifyStatsCsvFile(statsPath);
+    assert(rows >= 1);
+    remove(statsPath);
+    printf("  PASS (ST stats open/record/flush/idempotent verified, "
+           "rows=%zu)\n",
+           rows);
+#endif
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4536,6 +4661,7 @@ int main(void) {
     test_parallel_deferred_reclaim_and_multitb_region_sizing();
     test_root_filter_young_only_and_old_group();
     test_old_lvb_copy_queue_and_young_mark_separation();
+    test_stats_exit_deadlock_and_races();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     test_corunning_young_during_old_phase1_mark();
 #else
