@@ -49,6 +49,14 @@ typedef struct HelixWatermarkTrap {
 } HelixWatermarkTrap;
 #endif
 
+// Intrusive stack-allocated root frame for exact in-place relocation of
+// RefKind fields inside stack-allocated Op.Lambda closures.
+typedef struct HelixStackRootFrame {
+    struct HelixStackRootFrame *prev;
+    uint64_t count;
+    void **slots;
+} HelixStackRootFrame;
+
 typedef struct HelixMutatorThread {
     // Hot allocation cache line (bytes 0..63):
     // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
@@ -120,6 +128,9 @@ typedef struct HelixMutatorThread {
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     uintptr_t safepointResumePc;
 #endif
+    // Linked list of active stack-allocated closure root frames (LIFO,
+    // pruned automatically against stackTop / frame address on unwind).
+    HelixStackRootFrame *stackRootFrames;
     struct HelixMutatorThread *next;
 } HelixMutatorThread;
 
@@ -138,6 +149,9 @@ void HelixMutatorThreads_UnlockRead(void);
 void HelixMutatorThreads_LockWrite(void);
 void HelixMutatorThreads_UnlockWrite(void);
 void HelixMutatorThreads_AfterForkChild(void);
+void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
+                                        void **slots, uint64_t count);
+void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame);
 
 bool HelixMutatorThread_Init(word_t **stackBottom);
 NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom);

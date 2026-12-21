@@ -60,12 +60,44 @@ void HelixMutatorThreads_UnlockWrite(void) {
     rwlock_unlockWrite(&mutatorThreadsLock);
 }
 
+void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
+                                        void **slots, uint64_t count) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || frame == NULL) {
+        return;
+    }
+    // Prune any stale frames left behind by exception unwinding, longjmp, or
+    // re-push of the same loop-scoped slot (downward-growing stacks).
+    HelixStackRootFrame *prev = self->stackRootFrames;
+    while (prev != NULL && (uintptr_t)prev <= (uintptr_t)frame) {
+        prev = prev->prev;
+    }
+    frame->prev = prev;
+    frame->count = count;
+    frame->slots = slots;
+    self->stackRootFrames = frame;
+}
+
+void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || frame == NULL) {
+        return;
+    }
+    if (self->stackRootFrames == frame ||
+        (self->stackRootFrames != NULL &&
+         (uintptr_t)self->stackRootFrames <= (uintptr_t)frame)) {
+        self->stackRootFrames = frame->prev;
+        frame->slots = NULL;
+    }
+}
+
 void HelixMutatorThreads_AfterForkChild(void) {
     rwlock_init(&mutatorThreadsLock);
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->next = NULL;
         self->satb.count = 0;
+        self->stackRootFrames = NULL;
         HelixMutatorThread_RetireBuffers(self);
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)

@@ -990,6 +990,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   private def isGcLeafCall(call: nir.Op.Call, hasUnwind: Boolean = false): Boolean = call.ptr match {
     case Lower.GCYield => true
+    case Lower.HelixPushStackRoots | Lower.HelixPopStackRoots => true
     case nir.Val.Global(m: nir.Global.Member, _) =>
       val n = mangled(m)
       n.startsWith("llvm.") ||

@@ -25,6 +25,14 @@ private[codegen] object LambdaEscapeAnalysis {
     case _                             => false
   }
 
+  /** True if an aggregate (array/struct) capture embeds a GC-tracked reference.
+   *  Direct RefKind captures are tracked via HelixStackRootFrame. */
+  private def hasAggregateRefCapture(ty: nir.Type): Boolean = ty match {
+    case nir.Type.ArrayValue(elem, _) => hasRefCapture(elem)
+    case nir.Type.StructValue(tys)    => tys.exists(hasRefCapture)
+    case _                            => false
+  }
+
   private sealed trait Key
   private final case class ParamKey(method: nir.Global, idx: Int, shape: Class)
       extends Key
@@ -188,7 +196,7 @@ private[codegen] object LambdaEscapeAnalysis {
           defn.insts.foreach {
             case nir.Inst.Let(n, nir.Op.Lambda(desc, impl, captures), _)
                 if captures.nonEmpty &&
-                  !(forbidRefCaptures && desc.captureTypes.exists(hasRefCapture)) =>
+                  !(forbidRefCaptures && desc.captureTypes.exists(hasAggregateRefCapture)) =>
               val cls = LambdaClasses.classOf(analysis, desc, impl.name)
               val ClassRef(shape) = desc.className: @unchecked
               sites += SiteKey(defn.name, n, shape) -> cls

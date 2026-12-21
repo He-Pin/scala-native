@@ -392,6 +392,37 @@ static void dynamicRootScanAdapter(void *rawCtx, void *low, void *high) {
     scanConservativeRange(ctx, (word_t **)low, words, sizeof(word_t));
 }
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
+                                    bool isDerived, void **baseSlot,
+                                    void *userCtx);
+
+static void scanStackRootFrames(RootScanCtx *ctx, MutatorThread *thread,
+                                word_t **stackTop) {
+    HelixStackRootFrame *cur = thread->stackRootFrames;
+    // Prune frames strictly below the active stack pointer (left behind if
+    // exception unwinding or longjmp bypassed pop).
+    if (stackTop != NULL && thread->stackBottom != NULL &&
+        (uintptr_t)stackTop < (uintptr_t)thread->stackBottom) {
+        while (cur != NULL && (uintptr_t)cur < (uintptr_t)stackTop) {
+            cur = cur->prev;
+        }
+        thread->stackRootFrames = cur;
+    }
+    for (; cur != NULL; cur = cur->prev) {
+        if (cur->slots == NULL) {
+            continue;
+        }
+        for (uint64_t i = 0; i < cur->count; i++) {
+            void **slot = (void **)cur->slots[i];
+            if (slot != NULL) {
+                helixStatepointNoteSlot(ctx->heap, slot, false, NULL, ctx);
+            }
+        }
+    }
+}
+#endif
+
 NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                         MutatorThread *thread) {
     if (ctx->bdYoung) g_rootsBD.threadsTotal++;
@@ -878,6 +909,11 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
             scanConservativeWord(ctx, excVal);
         }
     }
+#endif
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    // Always scan active stack-allocated closure root frames, even when
+    // HelixStackWatermark skips their owning cold frames.
+    scanStackRootFrames(ctx, thread, stackTop);
 #endif
     if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }

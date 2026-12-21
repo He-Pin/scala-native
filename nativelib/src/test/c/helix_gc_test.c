@@ -4884,6 +4884,59 @@ static void test_derived_pointer_pairing_and_zero_pin_relocation(void) {
     printf("  PASS (baseLocIndex preserved, self-rooted collapsed, delta relocation verified with 0 pins)\n");
 }
 
+static void test_stack_root_frame_relocation_and_unwind(void) {
+    printf("[Regression] HelixStackRootFrame push/pop/unwind/re-push... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixStackRootFrame *saved = self->stackRootFrames;
+    self->stackRootFrames = NULL;
+
+    // 1. Allocate two distinct stack frames at ordered addresses (high > low).
+    HelixStackRootFrame frames[2];
+    void *dummyRefA = NULL;
+    void *dummyRefB = NULL;
+    void *slotsHigh[1] = {&dummyRefA};
+    void *slotsLow[1] = {&dummyRefB};
+
+    HelixStackRootFrame *high = &frames[1];
+    HelixStackRootFrame *low = &frames[0];
+    assert((uintptr_t)high > (uintptr_t)low);
+
+    // Push outer (higher address), then inner (lower address).
+    scalanative_helix_push_stack_roots(high, slotsHigh, 1);
+    assert(self->stackRootFrames == high);
+    assert(high->prev == NULL);
+    assert(high->count == 1);
+    assert(high->slots == slotsHigh);
+
+    scalanative_helix_push_stack_roots(low, slotsLow, 1);
+    assert(self->stackRootFrames == low);
+    assert(low->prev == high);
+
+    // 2. Re-pushing the same loop-scoped frame must NOT create a self-cycle.
+    scalanative_helix_push_stack_roots(low, slotsLow, 1);
+    assert(self->stackRootFrames == low);
+    assert(low->prev == high);
+
+    // 3. Simulated exception unwind: pushing `high` while `low` (below it) is
+    // still linked must prune `low` cleanly.
+    scalanative_helix_push_stack_roots(high, slotsHigh, 1);
+    assert(self->stackRootFrames == high);
+    assert(high->prev == NULL);
+
+    // 4. Normal pop clears stackRootFrames and slots pointer.
+    scalanative_helix_pop_stack_roots(high);
+    assert(self->stackRootFrames == NULL);
+    assert(high->slots == NULL);
+
+    // 5. Pop on an already-popped frame is a safe no-op.
+    scalanative_helix_pop_stack_roots(high);
+    assert(self->stackRootFrames == NULL);
+
+    self->stackRootFrames = saved;
+    printf("PASS\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4946,6 +4999,7 @@ int main(void) {
     test_clone_barrier_weak_reference();
     test_old_weakref_to_pinned_young_keeps_card_dirty();
     test_derived_pointer_pairing_and_zero_pin_relocation();
+    test_stack_root_frame_relocation_and_unwind();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

@@ -1305,13 +1305,56 @@ private[scalanative] object Lower {
 
       // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
       lambdaStackSlots.clear()
+      helixLambdaRootFrames.clear()
+      helixLambdaRootFrameInfo.clear()
       meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
         insts.foreach {
-          case inst @ nir.Inst.Let(n, _: nir.Op.Lambda, _) if stackAllocated.contains(n) =>
+          case inst @ nir.Inst.Let(n, lam: nir.Op.Lambda, _) if stackAllocated.contains(n) =>
+            val pos = inst.pos
+            val topScope = nir.ScopeId.TopLevel
             val struct = meta.layout(stackAllocated(n)).struct
-            val slot = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(inst.pos, nir.ScopeId.TopLevel)
+            val slot = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(pos, topScope)
             helixStackallocAliases += slot.id
             lambdaStackSlots(n) = slot
+            if (platform.useHelixGCBarriers) {
+              val refFields = lam.desc.captureTypes.zip(lam.desc.captureFields).collect {
+                case (_: nir.Type.RefKind, fld) => fld
+              }
+              if (refFields.nonEmpty) {
+                val frameTy = nir.Type.StructValue(Seq(nir.Type.Ptr, nir.Type.Long, nir.Type.Ptr))
+                val slotsTy = nir.Type.ArrayValue(nir.Type.Ptr, refFields.size)
+                val frame = buf.let(fresh(), nir.Op.Stackalloc(frameTy, one), nir.Next.None)(pos, topScope)
+                val slots = buf.let(fresh(), nir.Op.Stackalloc(slotsTy, one), nir.Next.None)(pos, topScope)
+                refFields.zipWithIndex.foreach { case (fld, idx) =>
+                  val FieldRef(fldCls: Class, fldInfo) = fld: @unchecked
+                  val fldLayout = meta.layout(fldCls)
+                  val fldPtr = buf.let(
+                    nir.Op.Elem(
+                      fldLayout.struct,
+                      slot,
+                      Seq(zero, nir.Val.Int(fldLayout.index(fldInfo)))
+                    ),
+                    nir.Next.None
+                  )(pos, topScope)
+                  buf.let(nir.Op.Store(nir.Type.Ptr, fldPtr, nir.Val.Null), nir.Next.None)(pos, topScope)
+                  val elemPtr = buf.let(
+                    nir.Op.Elem(slotsTy, slots, Seq(zero, nir.Val.Int(idx))),
+                    nir.Next.None
+                  )(pos, topScope)
+                  buf.let(nir.Op.Store(nir.Type.Ptr, elemPtr, fldPtr), nir.Next.None)(pos, topScope)
+                }
+                helixLambdaRootFrames += frame
+                helixLambdaRootFrameInfo(n) = (frame, slots, refFields.size)
+                if (!meta.usesMultiShotContinuations) {
+                  buf.call(
+                    HelixPushStackRootsSig,
+                    HelixPushStackRoots,
+                    Seq(frame, slots, nir.Val.Long(refFields.size.toLong)),
+                    nir.Next.None
+                  )(pos, topScope)
+                }
+              }
+            }
           case _ => ()
         }
       }
@@ -1354,6 +1397,11 @@ private[scalanative] object Lower {
           ScopedVar.scoped(
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
+            if (helixLambdaRootFrames.nonEmpty) {
+              helixLambdaRootFrames.foreach { frame =>
+                buf.call(HelixPopStackRootsSig, HelixPopStackRoots, Seq(frame), nir.Next.None)(inst.pos, lastScopeId)
+              }
+            }
             genThrow(buf, v, unwind)(inst.pos, lastScopeId)
             if (platform.useHelixGCBarriers) clearHelixSafepointState()
           }
@@ -1382,6 +1430,11 @@ private[scalanative] object Lower {
           val retVal =
             if (v.ty == nir.Type.Unit) optionallyBoxedUnit(v)
             else genVal(buf, v)
+          if (helixLambdaRootFrames.nonEmpty) {
+            helixLambdaRootFrames.foreach { frame =>
+              buf.call(HelixPopStackRootsSig, HelixPopStackRoots, Seq(frame), nir.Next.None)
+            }
+          }
           leaveEntry()
           buf += nir.Inst.Ret(retVal)
           if (platform.useHelixGCBarriers) clearHelixSafepointState()
@@ -3251,6 +3304,9 @@ private[scalanative] object Lower {
     }
 
     private val lambdaStackSlots = mutable.Map.empty[nir.Local, nir.Val.Local]
+    private val helixLambdaRootFrames = mutable.ArrayBuffer.empty[nir.Val.Local]
+    private val helixLambdaRootFrameInfo =
+      mutable.Map.empty[nir.Local, (nir.Val.Local, nir.Val.Local, Int)]
 
     def genLambdaOp(
         buf: nir.InstructionBuilder,
@@ -3296,6 +3352,16 @@ private[scalanative] object Lower {
         genConvOp(buf, result, nir.Op.Conv(nir.Conv.Bitcast, cls.ty, slot))
         helixStackallocAliases += result
         initFields(nir.Val.Local(result, cls.ty), isStackAlloc = true)
+        if (meta.usesMultiShotContinuations) {
+          helixLambdaRootFrameInfo.get(n).foreach { case (frame, slots, count) =>
+            buf.call(
+              HelixPushStackRootsSig,
+              HelixPushStackRoots,
+              Seq(frame, slots, nir.Val.Long(count.toLong)),
+              nir.Next.None
+            )
+          }
+        }
       }
       (lambdaStackSlots.get(n), impl.name) match {
         case (Some(slot), _) if !meta.usesMultiShotContinuations => stackAlloc(slot, n)
@@ -4100,6 +4166,14 @@ private[scalanative] object Lower {
   val ContinuationInBoundarySig = nir.Type.Function(Nil, nir.Type.Int)
   val ContinuationInBoundary = nir.Val.Global(ContinuationInBoundaryName, nir.Type.Ptr)
 
+  val HelixPushStackRootsName = Extern("scalanative_helix_push_stack_roots")
+  val HelixPushStackRootsSig = nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Long), nir.Type.Unit)
+  val HelixPushStackRoots = nir.Val.Global(HelixPushStackRootsName, nir.Type.Ptr)
+
+  val HelixPopStackRootsName = Extern("scalanative_helix_pop_stack_roots")
+  val HelixPopStackRootsSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val HelixPopStackRoots = nir.Val.Global(HelixPopStackRootsName, nir.Type.Ptr)
+
   val largeAllocName = Extern("scalanative_GC_alloc_large")
   val largeAlloc = nir.Val.Global(largeAllocName, allocSig)
 
@@ -4429,6 +4503,8 @@ private[scalanative] object Lower {
     buf += externDecl(allocSmallName, allocSig)
     buf += externDecl(largeAllocName, allocSig)
     buf += externDecl(ContinuationInBoundaryName, ContinuationInBoundarySig)
+    buf += externDecl(HelixPushStackRootsName, HelixPushStackRootsSig)
+    buf += externDecl(HelixPopStackRootsName, HelixPopStackRootsSig)
     buf += externDecl(dyndispatchName, dyndispatchSig)
     buf += externDecl(ItableFindName, ItableFindSig)
     buf += externDecl(throwName, throwSig)
