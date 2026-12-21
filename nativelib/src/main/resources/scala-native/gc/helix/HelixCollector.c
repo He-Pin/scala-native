@@ -4819,21 +4819,17 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
             atomic_thread_fence(memory_order_seq_cst);
             HelixSynchronizer_Release(callerIsMutator);
 
-            // Allow Young GC to co-run concurrently during Phase 4.2 & 4.3:
-            // Old Phase 4 uses dedicated oldGroupCardSnapshot + HELIX_EVAC_FLAG_OLD.
-            atomic_store_explicit(&heap->oldGroupEvacActive, false,
-                                  memory_order_release);
+            // Keep Young GC paused across Phase 4.2, 4.3, 4.3b, 4.4 STW, and
+            // workerOldMergeCards until oldGroupCardSnapshot (holding all
+            // pre-Group-g Old-to-Young dirty cards swapped out by helixSwapCardTableWithOldSnapshotSTW)
+            // and oldGroupDrainCards are fully merged back into cardTable.
+            // Allowing Young GC to co-run while cardTable is swapped out drops
+            // Old-to-Young roots and causes Young GC to reclaim live Young
+            // objects referenced from Old regions (dangling refs / SIGSEGV).
 
-            // 4.2 Concurrent Evacuation of Group g (co-runs with Young GC!)
+            // 4.2 Concurrent Evacuation of Group g
             HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_EVAC_GROUP,
                                       group->count, false);
-
-            // Pause new Young GCs and wait for any co-running Young GC to
-            // finish reclaiming Young CSet regions and merging into
-            // oldDeltaCards before 4.3 workerOldUpdateRefs scans Young regions.
-            atomic_store_explicit(&heap->oldGroupEvacActive, true,
-                                  memory_order_seq_cst);
-            waitYoungGcIdle(heap, callerIsMutator);
 
             // 4.3 Concurrent Reference Updating for Group g
             size_t updateCards = HelixHeap_CommittedCards(heap);
