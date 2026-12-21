@@ -13,13 +13,20 @@
 // SATB overflow buffers, and weak reference discovery.
 // Chunking amortizes lock acquisition over HELIX_WORK_CHUNK_SIZE items.
 
-#define HELIX_WORK_CHUNK_SIZE 256
+#define HELIX_WORK_CHUNK_SIZE 254
 
 typedef struct HelixWorkChunk {
     void *items[HELIX_WORK_CHUNK_SIZE];
     size_t count;
     struct HelixWorkChunk *next;
 } HelixWorkChunk;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(HelixWorkChunk) == 2048,
+               "HelixWorkChunk must fit exact 2048-byte power-of-2 size class");
+_Static_assert((HELIX_WORK_CHUNK_SIZE % 2) == 0,
+               "HELIX_WORK_CHUNK_SIZE must be even for half-chunk splitting");
+#endif
 
 typedef struct HelixWorkQueue {
     mutex_t lock;
@@ -211,9 +218,9 @@ static inline void HelixWorkQueue_Clear(HelixWorkQueue *q) {
 }
 
 // Local thread-private work stack backed by a shared HelixWorkQueue.
-// Uses a 1-chunk empty cache and half-chunk (128-item) overflow splitting
-// (PR #5792) so workers avoid boundary lock thrashing while eagerly exposing
-// work to parallel sibling workers.
+// Uses a 1-chunk empty cache and half-chunk (127-item) overflow splitting
+// so workers avoid boundary lock thrashing while eagerly exposing work to
+// parallel sibling workers.
 typedef struct HelixLocalStack {
     HelixWorkQueue *shared;
     HelixWorkChunk *cur;
@@ -296,13 +303,18 @@ static inline void HelixLocalStack_Flush(HelixLocalStack *ls) {
 // live small objects in the same span coalesce their liveBitmap bits before
 // a worker pops and linearly sweeps the span.
 
-#define HELIX_SPAN_CHUNK_SIZE 64
+#define HELIX_SPAN_CHUNK_SIZE 60
 
 typedef struct HelixSpanChunk {
     uint32_t spans[HELIX_SPAN_CHUNK_SIZE];
     size_t count;
     struct HelixSpanChunk *next;
 } HelixSpanChunk;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(HelixSpanChunk) == 256,
+               "HelixSpanChunk must fit exact 256-byte power-of-2 size class");
+#endif
 
 typedef struct HelixSpanQueue {
     mutex_t lock;

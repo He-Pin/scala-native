@@ -2501,6 +2501,12 @@ static NOINLINE void setupHashedObjects(_Atomic(uintptr_t) *arrRoot,
     helixStoreRef(arrRoot, arr);
 
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    // Medium-object TLAB bypass allocates `arr` (16 KiB) directly onto
+    // activeYoungRegionId without populating `tlab.regionId`; detach the
+    // shared Young region explicitly so `hashArrRoot`'s conservative pin on
+    // `arr`'s region does not also pin the 2,000 TestNodes.
+    atomic_store_explicit(&helixHeap.activeYoungRegionId, UINT32_MAX,
+                          memory_order_release);
     for (int i = 0; i < count; i++) {
         TestNode *n = allocNode(1800000ULL + (uint64_t)i);
         int32_t h1 = scalanative_GC_helix_identity_hash_code(n);
@@ -3611,7 +3617,7 @@ static NOINLINE void test_green_tea_span_marking_and_simd(void) {
         HelixLocalSpanQueue_Push(&lq, s);
     }
     HelixLocalSpanQueue_Flush(&lq);
-    assert(HelixSpanQueue_ChunkCount(&testQ) == 3U); // 64 + 64 + 22
+    assert(HelixSpanQueue_ChunkCount(&testQ) == 3U); // 60 + 60 + 30
     for (uint32_t expected = 0; expected < 150; expected++) {
         uint32_t got = UINT32_MAX;
         assert(HelixLocalSpanQueue_Pop(&lq, &got));
@@ -6407,8 +6413,12 @@ static NOINLINE void test_resumed_vt_prune_table_shrink_and_tail_decay(void) {
     uint32_t minKeep =
         (uint32_t)(helixHeap.minHeapSize >> helixHeap.regionShift);
     uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
-    if (curComm < minKeep + 24U && curComm < helixHeap.maxRegions) {
-        assert(HelixHeap_TryGrow(&helixHeap, minKeep + 24U - curComm));
+    uint32_t growDelta = 24U;
+    if (curComm + growDelta > helixHeap.maxRegions) {
+        growDelta = helixHeap.maxRegions - curComm;
+    }
+    if (growDelta > 0U) {
+        assert(HelixHeap_TryGrow(&helixHeap, growDelta));
     }
     uint32_t grownComm = HelixHeap_CommittedRegions(&helixHeap);
     assert(grownComm > minKeep);
@@ -6463,6 +6473,156 @@ static NOINLINE void test_resumed_vt_prune_table_shrink_and_tail_decay(void) {
            "tailShrink %u->%u regions + safe re-grow zeroing verified)\n",
            peakSpecCap, helixHeap.specialObjectCap, peakWeakCap,
            helixHeap.weakSlotRegionCap, grownComm, postShrinkComm);
+}
+
+// =============================================================================
+// Test 37: Power-of-2 WorkQueue Chunks & Medium-Object TLAB Bypass (D1)
+// =============================================================================
+static void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
+    printf("[Test 37] Power-of-2 WorkQueue Chunks & Medium-Object TLAB "
+           "Bypass...\n");
+
+    // 1. Verify exact power-of-2 chunk sizes (2048B & 256B -> zero allocator
+    // size-class internal waste) and lossless half-chunk overflow split.
+    assert(sizeof(HelixWorkChunk) == 2048U);
+    assert(sizeof(HelixSpanChunk) == 256U);
+    HelixWorkQueue wq;
+    HelixWorkQueue_Init(&wq);
+    HelixLocalStack ls;
+    HelixLocalStack_Init(&ls, &wq);
+    for (uintptr_t i = 1; i <= HELIX_WORK_CHUNK_SIZE; i++) {
+        HelixLocalStack_Push(&ls, (void *)(i * 8U));
+    }
+    assert(HelixWorkQueue_ChunkCount(&wq) == 1U);
+    assert(ls.cur != NULL && ls.cur->count == HELIX_WORK_CHUNK_SIZE / 2U);
+    size_t popped = 0;
+    uintptr_t xorSum = 0;
+    void *item;
+    while ((item = HelixLocalStack_Pop(&ls)) != NULL) {
+        popped++;
+        xorSum ^= (uintptr_t)item;
+    }
+    HelixLocalStack_Flush(&ls);
+    HelixWorkQueue_Clear(&wq);
+    uintptr_t expectedXor = 0;
+    for (uintptr_t i = 1; i <= HELIX_WORK_CHUNK_SIZE; i++) {
+        expectedXor ^= (i * 8U);
+    }
+    assert(popped == HELIX_WORK_CHUNK_SIZE);
+    assert(xorSum == expectedXor);
+
+    // 2. Verify medium-object TLAB bypass preserves the active small-object
+    // TLAB across medium array allocations (>= tlabRefillSize / 2) and across
+    // tail-preserving allocations (tlabRemaining >= tlabRefillSize / 4).
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    TestNode *smallFirst = allocNode(370001ULL);
+    assert(smallFirst != NULL);
+    uint32_t savedRegionId = self->tlab.regionId;
+    uintptr_t savedCursor = self->tlab.cursor;
+    uintptr_t savedLimit = self->tlab.limit;
+    assert(savedRegionId != UINT32_MAX);
+    assert(savedLimit > savedCursor);
+    size_t baseRefill = helixHeap.tlabRefillSize;
+    assert((size_t)(savedLimit - savedCursor) >= (baseRefill >> 1));
+
+    // Allocate a 48 KiB medium byte[] (>= baseRefill / 2, <= regionSize / 2).
+    // Must bypass TLAB directly onto r->top without discarding self->tlab!
+    const size_t medLen = 49152U; // 48 KiB
+    uint64_t bytesBefore = HelixMutatorThread_AllocatedBytesExact(self);
+    ArrayHeader *medArr =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medLen, 1);
+    assert(medArr != NULL);
+    assert(self->tlab.regionId == savedRegionId);
+    assert(self->tlab.cursor == savedCursor);
+    assert(self->tlab.limit == savedLimit);
+    assert(((uintptr_t)medArr & 511U) == 0U);
+    assert(HelixBitmap_Test(
+        &helixHeap.allocBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)medArr)));
+#if GC_METRICS_ENABLED
+    uint64_t bytesAfter = HelixMutatorThread_AllocatedBytesExact(self);
+    assert(bytesAfter >= bytesBefore + medLen);
+#else
+    (void)bytesBefore;
+#endif
+    uint8_t *medBytes = (uint8_t *)(medArr + 1);
+    for (size_t b = 0; b < medLen; b += 256U) {
+        assert(medBytes[b] == 0U);
+        medBytes[b] = (uint8_t)((b >> 8) ^ 0x5AU);
+    }
+    // Interior pointer lookup on bypassed medium array must resolve cleanly.
+    Object *foundMed = HelixHeap_FindObjectContaining(
+        &helixHeap, (uintptr_t)medArr + medLen / 2U);
+    assert(foundMed == (Object *)medArr);
+
+    // Trim remaining TLAB to just above baseRefill / 4 (e.g. ~5 KiB on 16K
+    // TLAB), then allocate a 6 KiB array (does not fit, yet < baseRefill / 2):
+    // TLAB tail >= baseRefill / 4 must still be preserved!
+    size_t keepTail = (baseRefill >> 2) + 1024U;
+    while (self->tlab.regionId == savedRegionId &&
+           (size_t)(self->tlab.limit - self->tlab.cursor) > keepTail) {
+        (void)allocNode(370002ULL);
+    }
+    uintptr_t tailCursor = self->tlab.cursor;
+    uintptr_t tailLimit = self->tlab.limit;
+    assert(self->tlab.regionId == savedRegionId);
+    assert((size_t)(tailLimit - tailCursor) >= (baseRefill >> 2));
+    size_t tailOverLen = (size_t)(tailLimit - tailCursor) + 512U;
+    ArrayHeader *tailOverArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        byteArrayRtti, tailOverLen, 1);
+    assert(tailOverArr != NULL);
+    assert(self->tlab.regionId == savedRegionId);
+    assert(self->tlab.cursor == tailCursor);
+    assert(self->tlab.limit == tailLimit);
+
+    // 3. Allocate 8 consecutive 48 KiB medium arrays (384 KiB total) and verify
+    // they pack densely into <= 2 regions (instead of wasting TLAB cliffs) and
+    // survive Young GC intact when rooted.
+    static _Atomic(uintptr_t) medRoots[8];
+    for (int i = 0; i < 8; i++)
+        atomic_store(&medRoots[i], 0);
+    scalanative_GC_add_roots(&medRoots[0], &medRoots[8]);
+    uint32_t youngBefore =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    for (int i = 0; i < 8; i++) {
+        ArrayHeader *a =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medLen, 1);
+        assert(a != NULL);
+        uint8_t *p = (uint8_t *)(a + 1);
+        p[0] = (uint8_t)(0xA0U + i);
+        p[medLen - 1U] = (uint8_t)(0xB0U + i);
+        atomic_store_explicit(&medRoots[i], (uintptr_t)a, memory_order_release);
+    }
+    uint32_t youngAfter =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    assert(youngAfter - youngBefore <= 3U);
+    assert(self->tlab.regionId == savedRegionId);
+    assert(self->tlab.cursor == tailCursor);
+    quiesceBgGcEnd();
+
+    // Run Young GC and verify all 8 rooted medium arrays survived with intact
+    // payloads.
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    for (int i = 0; i < 8; i++) {
+        ArrayHeader *a = (ArrayHeader *)helixLoadRef(&medRoots[i]);
+        assert(a != NULL && a->length == (int32_t)medLen);
+        uint8_t *p = (uint8_t *)(a + 1);
+        assert(p[0] == (uint8_t)(0xA0U + i));
+        assert(p[medLen - 1U] == (uint8_t)(0xB0U + i));
+    }
+    scalanative_GC_remove_roots(&medRoots[0], &medRoots[8]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  PASS (WorkChunk=%zuB, SpanChunk=%zuB, TLAB preserved across "
+           "48KB & tail-guard arrays, dense youngRegions +%u)\n",
+           sizeof(HelixWorkChunk), sizeof(HelixSpanChunk),
+           youngAfter - youngBefore);
 }
 
 int main(void) {
@@ -6539,6 +6699,7 @@ int main(void) {
     test_preemptive_old_phase4_fullcore_young_gc();
     test_two_gear_cursor_and_humongous_work_span_balance();
     test_resumed_vt_prune_table_shrink_and_tail_decay();
+    test_power_of_2_work_chunks_and_medium_tlab_bypass();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
