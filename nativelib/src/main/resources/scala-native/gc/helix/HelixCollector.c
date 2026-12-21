@@ -1841,20 +1841,20 @@ static void workerYoungEvac(HelixHeap *heap) {
 // workers so a co-running Young GC can rewrite/prune oldMarkQueue, satbQueue,
 // and oldWeakRefQueue at Finish-Young STW before freeing Young CSet regions.
 static void enterOldMarkWorker(HelixHeap *heap) {
-    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    helix_mutex_lock(&heap->oldMarkPauseLock);
     while (atomic_load_explicit(&heap->oldMarkPauseRequested,
                                 memory_order_acquire)) {
-        pthread_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
+        helix_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
     }
     heap->oldMarkActiveWorkers++;
-    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+    helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
 static void leaveOldMarkWorker(HelixHeap *heap) {
-    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    helix_mutex_lock(&heap->oldMarkPauseLock);
     heap->oldMarkActiveWorkers--;
-    pthread_cond_broadcast(&heap->oldMarkPauseCond);
-    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+    helix_cond_broadcast(&heap->oldMarkPauseCond);
+    helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
 static void parkOldMarkWorker(HelixHeap *heap, HelixLocalStack *stack,
@@ -1869,33 +1869,33 @@ static void parkOldMarkWorker(HelixHeap *heap, HelixLocalStack *stack,
     if (localSpans != NULL) {
         HelixLocalSpanQueue_Flush(localSpans);
     }
-    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    helix_mutex_lock(&heap->oldMarkPauseLock);
     heap->oldMarkPausedWorkers++;
-    pthread_cond_broadcast(&heap->oldMarkPauseCond);
+    helix_cond_broadcast(&heap->oldMarkPauseCond);
     while (atomic_load_explicit(&heap->oldMarkPauseRequested,
                                 memory_order_acquire)) {
-        pthread_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
+        helix_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
     }
     heap->oldMarkPausedWorkers--;
-    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+    helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
 static void pauseOldMarkWorkers(HelixHeap *heap) {
-    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, true,
                           memory_order_release);
     while (heap->oldMarkPausedWorkers < heap->oldMarkActiveWorkers) {
-        pthread_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
+        helix_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
     }
-    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+    helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
 static void resumeOldMarkWorkers(HelixHeap *heap) {
-    pthread_mutex_lock(&heap->oldMarkPauseLock);
+    helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
                           memory_order_release);
-    pthread_cond_broadcast(&heap->oldMarkPauseCond);
-    pthread_mutex_unlock(&heap->oldMarkPauseLock);
+    helix_cond_broadcast(&heap->oldMarkPauseCond);
+    helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
 static INLINE bool isYoungRegionState(HelixRegionState st) {
