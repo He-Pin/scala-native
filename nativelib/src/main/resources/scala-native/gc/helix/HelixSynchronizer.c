@@ -707,6 +707,9 @@ static void afterForkChild(void) {
     HelixMutatorThreads_AfterForkChild();
     HelixHeap_AfterForkChild(&helixHeap);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+#if defined(__linux__)
+    atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
+#endif
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
 #endif
