@@ -669,16 +669,23 @@ void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
 
 NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
                                                  size_t size) {
-    (void)src;
     HelixHeap *heap = &helixHeap;
     if (dst == NULL || !HelixHeap_ContainsPtr(heap, dst))
         return;
 
-    // Fast path: when no evacuation CSet is active, the raw memcpy cannot have
-    // copied any From-Space pointers; only dirty the destination cards.
-    if (LIKELY(atomic_load_explicit(
-                   (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
-                   memory_order_relaxed) == 0)) {
+    uint8_t evacActive = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+        memory_order_relaxed);
+    uint8_t markingActive = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+        memory_order_acquire);
+    uint8_t weakFlags = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+        memory_order_acquire);
+
+    // Fast path: when no evacuation CSet, concurrent marking, or weak-ref
+    // processing is active, the raw memcpy cannot copy stale or dying refs.
+    if (LIKELY(evacActive == 0 && markingActive == 0 && weakFlags == 0)) {
         HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
         return;
     }
@@ -688,7 +695,8 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
 
     // Fix any stale CSet references that were copied by raw memcpy into dst.
     if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
-        if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
+        if (evacActive != 0 &&
+            Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
             ArrayHeader *ah = (ArrayHeader *)obj;
             _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(ah + 1);
             for (int32_t i = 0; i < ah->length; i++) {
@@ -705,20 +713,33 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
             }
         }
     } else {
-        int32_t *offsets = rtti->refFieldOffsets;
-        for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-            _Atomic(uintptr_t) *field =
-                (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]);
-            void *val =
-                (void *)atomic_load_explicit(field, memory_order_relaxed);
-            if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
-                void *resolved =
-                    scalanative_GC_helix_load_barrier(val, (void *)field);
-                if (resolved != val) {
-                    atomic_store_explicit(field, (uintptr_t)resolved,
-                                          memory_order_relaxed);
+        if (evacActive != 0) {
+            int32_t *offsets = rtti->refFieldOffsets;
+            for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
+                _Atomic(uintptr_t) *field =
+                    (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]);
+                void *val =
+                    (void *)atomic_load_explicit(field, memory_order_relaxed);
+                if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
+                    void *resolved =
+                        scalanative_GC_helix_load_barrier(val, (void *)field);
+                    if (resolved != val) {
+                        atomic_store_explicit(field, (uintptr_t)resolved,
+                                              memory_order_relaxed);
+                    }
                 }
             }
+        }
+        // Handle Reference.referent via weak_ref_get so dead-clearing, LVB
+        // forwarding, and SATB keep-alive are honored when cloning a Reference.
+        if (Rtti_ReferenceKind(rtti) != 0) {
+            _Atomic(uintptr_t) *srcSlot =
+                (src != NULL && HelixHeap_ContainsPtr(heap, src))
+                    ? HelixObject_ReferentSlot((Object *)src)
+                    : HelixObject_ReferentSlot(obj);
+            void *resolved = scalanative_GC_helix_weak_ref_get(srcSlot);
+            atomic_store_explicit(HelixObject_ReferentSlot(obj),
+                                  (uintptr_t)resolved, memory_order_release);
         }
     }
 
