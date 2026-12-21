@@ -206,6 +206,13 @@ object CodeGen {
         })
         else None
 
+      if (directSp && sys.env.get("SCALANATIVE_HELIX_DIRECT_SP_LOG").exists(v => v == "1" || v.equalsIgnoreCase("true"))) {
+        Future.sequence(llvmIRGenerators).onComplete { _ =>
+          System.err.println(
+            s"[helix-direct-sp] SafepointFree promoted call sites: ${AbstractCodeGen.helixSafepointFreeCallSites.get()}"
+          )
+        }
+      }
       llvmIRGenerators ++ maybeBuildInfoGenerator ++ maybeSymbolTableGenerator
     }
 

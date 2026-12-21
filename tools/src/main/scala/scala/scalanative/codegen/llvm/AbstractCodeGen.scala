@@ -19,17 +19,31 @@ import scala.scalanative.{linker, nir}
 private[codegen] object AbstractCodeGen {
   @volatile private[llvm] var helixPureLeafCallees: Set[nir.Global.Member] = Set.empty
   @volatile private[llvm] var helixThrowOnlyLeafCallees: Set[nir.Global.Member] = Set.empty
+  private[llvm] val helixSafepointFreeCallSites = new java.util.concurrent.atomic.AtomicInteger(0)
+
+  private def isDirectSpLogEnabled: Boolean =
+    sys.env.get("SCALANATIVE_HELIX_DIRECT_SP_LOG").exists { v =>
+      v == "1" || v.equalsIgnoreCase("true")
+    }
 
   def computeHelixLeafCallees(assembly: Seq[nir.Defn]): Unit = {
     val strict = mutable.HashSet.empty[nir.Global.Member]
     val throwOnly = mutable.HashSet.empty[nir.Global.Member]
-    val candidates = mutable.ArrayBuffer.empty[(nir.Global.Member, nir.Defn.Define, Boolean)]
+    val candidates = mutable.ArrayBuffer.empty[(nir.Global.Member, Array[nir.Global.Member], Boolean)]
+    helixSafepointFreeCallSites.set(0)
 
     def isUnsafeOp(op: nir.Op): Boolean = op match {
       case _: nir.Op.Module | _: nir.Op.Classalloc | _: nir.Op.Arrayalloc |
            _: nir.Op.Box | _: nir.Op.Method | _: nir.Op.Dynmethod =>
         true
       case _ => false
+    }
+    def isForbiddenRuntimeCall(m: nir.Global.Member): Boolean = {
+      val nm = m.sig.mangle
+      nm == "scalanative_GC_yield" ||
+        nm == "scalanative_GC_safepoint_slow" ||
+        nm.startsWith("scalanative_GC_alloc") ||
+        nm.startsWith("scalanative_GC_collect")
     }
     def isMaybeThrowOp(op: nir.Op): Boolean = op match {
       case _: nir.Op.Fieldload | _: nir.Op.Fieldstore |
@@ -74,10 +88,13 @@ private[codegen] object AbstractCodeGen {
         nm.contains("throwUndefined")
     }
 
+    var totalDefines = 0
     assembly.foreach {
       case d: nir.Defn.Define =>
+        totalDefines += 1
         var ok = true
         var mayThrow = false
+        val callees = mutable.ArrayBuffer.empty[nir.Global.Member]
         d.insts.foreach {
           case _: nir.Inst.Throw => ok = false
           case nir.Inst.Let(_, op, unwind) =>
@@ -87,39 +104,50 @@ private[codegen] object AbstractCodeGen {
             op match {
               case nir.Op.Call(_, ptr, _) =>
                 ptr match {
-                  case nir.Val.Global(_: nir.Global.Member, _) => ()
-                  case _ => ok = false
+                  case Lower.GCYield =>
+                    ok = false
+                  case nir.Val.Global(m: nir.Global.Member, _) =>
+                    if (isForbiddenRuntimeCall(m)) ok = false
+                    else if (!isAllowedRuntimeLeaf(m)) callees += m
+                  case _ =>
+                    ok = false
                 }
               case _ => ()
             }
           case _ => ()
         }
         if (ok) {
-          candidates += ((d.name, d, mayThrow))
+          candidates += ((d.name, callees.distinct.toArray, mayThrow))
         }
       case _ => ()
     }
 
+    // Whole-program monotonic least fixed-point (no arbitrary iteration cap).
+    // Recursive cycles stay conservatively excluded unless broken by a
+    // non-allocating, non-yielding base case already proven SafepointFree.
     var iter = 0
     var changed = true
-    while (changed && iter < 8) {
+    while (changed) {
       changed = false
       iter += 1
-      candidates.foreach { case (nm, d, baseMayThrow) =>
+      var ci = 0
+      while (ci < candidates.length) {
+        val (nm, directCallees, baseMayThrow) = candidates(ci)
         if (!strict.contains(nm)) {
           var allStrict = !baseMayThrow
           var allThrowOnly = true
-          d.insts.foreach {
-            case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(m: nir.Global.Member, _), _), _) =>
-              if (isAllowedRuntimeLeaf(m) || strict.contains(m)) {
-                ()
-              } else if (isKnownThrowHelper(m) || throwOnly.contains(m)) {
-                allStrict = false
-              } else {
-                allStrict = false
-                allThrowOnly = false
-              }
-            case _ => ()
+          var di = 0
+          while (di < directCallees.length && allThrowOnly) {
+            val m = directCallees(di)
+            if (strict.contains(m)) {
+              ()
+            } else if (isKnownThrowHelper(m) || throwOnly.contains(m)) {
+              allStrict = false
+            } else {
+              allStrict = false
+              allThrowOnly = false
+            }
+            di += 1
           }
           if (allStrict) {
             strict += nm
@@ -130,10 +158,17 @@ private[codegen] object AbstractCodeGen {
             changed = true
           }
         }
+        ci += 1
       }
     }
     helixPureLeafCallees = strict.toSet
     helixThrowOnlyLeafCallees = throwOnly.toSet
+    if (isDirectSpLogEnabled) {
+      System.err.println(
+        s"[helix-direct-sp] SafepointFree: strict=${strict.size} throwOnly=${throwOnly.size} " +
+          s"total=${strict.size + throwOnly.size}/$totalDefines (candidates=${candidates.size}, iters=$iter)"
+      )
+    }
   }
 
   private final case class ConstantKey(
@@ -3429,8 +3464,19 @@ private[codegen] abstract class AbstractCodeGen(
             unsupported(unwind)
         }
       } else {
+        val isPromotedSafepointFree =
+          inDirectStatepointFn && (pointee match {
+            case nir.Val.Global(m: nir.Global.Member, _) =>
+              AbstractCodeGen.helixPureLeafCallees.contains(m) ||
+                ((unwind eq nir.Next.None) && AbstractCodeGen.helixThrowOnlyLeafCallees.contains(m))
+            case _ => false
+          })
+        if (isPromotedSafepointFree) {
+          AbstractCodeGen.helixSafepointFreeCallSites.incrementAndGet()
+        }
         val fnAttrSet =
-          if (isDeadThrow) moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
+          if (isDeadThrow || isPromotedSafepointFree)
+            moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
           else ir.AttributeSetId.Empty
         val attrs = moduleBuilder.attributes.list(
           fnAttrSet,
