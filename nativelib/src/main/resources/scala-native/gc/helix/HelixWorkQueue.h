@@ -132,9 +132,6 @@ static inline bool HelixWorkQueue_CountAtLeast(HelixWorkQueue *q,
         return true;
     size_t total = 0U;
     mutex_lock(&q->lock);
-    if (q->pushChunk != NULL) {
-        total += q->pushChunk->count;
-    }
     for (HelixWorkChunk *c = q->head; c != NULL && total < threshold;
          c = c->next) {
         total += c->count;
