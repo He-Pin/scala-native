@@ -117,16 +117,51 @@ private[scalanative] object LLVM {
         )
         val inlineAsmBarrier =
           """call void asm sideeffect "", "~{memory}"()"""
+        val gcLeafCallees = Seq(
+          "scalanative_GC_helix_load_barrier",
+          "scalanative_GC_helix_load_barrier_fast",
+          "scalanative_GC_helix_satb_barrier",
+          "scalanative_GC_helix_satb_fast",
+          "scalanative_GC_helix_card_fast",
+          "scalanative_GC_helix_satb_keep_alive",
+          "scalanative_GC_helix_identity_hash_code",
+          "scalanative_GC_helix_pin",
+          "scalanative_GC_helix_arraycopy_refs",
+          "scalanative_GC_helix_clone_barrier",
+          "scalanative_GC_helix_atomic_cas_intptr",
+          "scalanative_GC_helix_weak_ref_get",
+          "scalanative_GC_helix_weak_ref_refers_to",
+          "scalanative_atomic_memory_order_release",
+          "scalanative_atomic_thread_fence"
+        )
         val optInpath = {
           val rawPath = Paths.get(rawInpath)
-          val text = new String(Files.readAllBytes(rawPath), "UTF-8")
-          if (text.contains(inlineAsmBarrier)) {
+          val rawLines = Files.readAllLines(rawPath)
+          val outLines = new java.util.ArrayList[String](rawLines.size())
+          var modified = false
+          val it = rawLines.iterator()
+          while (it.hasNext) {
+            val line = it.next()
+            val updated =
+              if (line.contains(inlineAsmBarrier) && !line.contains("gc-leaf-function")) {
+                modified = true
+                line.replace(
+                  inlineAsmBarrier,
+                  inlineAsmBarrier + """ "gc-leaf-function""""
+                )
+              } else if (
+                line.startsWith("declare ") &&
+                !line.contains("gc-leaf-function") &&
+                gcLeafCallees.exists(n => line.contains(s"""@"$n"(""") || line.contains(s"@$n("))
+              ) {
+                modified = true
+                line + """ "gc-leaf-function""""
+              } else line
+            outLines.add(updated)
+          }
+          if (modified) {
             val sanPath = Paths.get(rawInpath + ".san.ll")
-            val patched = text.replace(
-              inlineAsmBarrier,
-              inlineAsmBarrier + """ "gc-leaf-function""""
-            )
-            Files.write(sanPath, patched.getBytes("UTF-8"))
+            Files.write(sanPath, outLines)
             sanPath.toString
           } else rawInpath
         }
