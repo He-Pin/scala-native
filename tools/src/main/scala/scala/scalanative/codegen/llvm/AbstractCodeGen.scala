@@ -1277,8 +1277,8 @@ private[codegen] abstract class AbstractCodeGen(
     isHelixVoidSlowPathSymbol(mn) || isHelixLvbSlowPathSymbol(mn)
 
   private def callingConvForSymbol(mn: String): ir.CallingConv =
-    if ((voidBarrierPreservesMost && isHelixVoidSlowPathSymbol(mn)) ||
-        (lvbBarrierPreservesMost && isHelixLvbSlowPathSymbol(mn)))
+    if ((isHelixVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
+        (isHelixLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost))
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
 
