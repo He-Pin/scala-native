@@ -105,7 +105,7 @@
 #define HELIX_FORWARDING_TAG ((uintptr_t)0x3ULL)
 #define HELIX_FORWARDING_MASK (~((uintptr_t)0x3ULL))
 
-// Card granularity: 512 bytes (Paper Section 3.3 & 4.1).
+// Card granularity: 512 bytes (shared by CRDT and Young/Old remembered sets).
 #define HELIX_CARD_SHIFT 9
 #define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)
 
@@ -130,7 +130,7 @@
 #define HELIX_SPAN_STATE_MULTI ((uint16_t)0x8000U)
 #define HELIX_SPAN_REP_MASK ((uint16_t)0x03FFU)
 
-// Group-wise reclamation parameters (Paper Section 3.2 & 3.3).
+// Group-wise reclamation parameters (per-cycle group cap and occupancy ratios).
 
 // Bitmask flags for scalanative_GC_helix_evac_active (field 0 of
 // HelixBarrierState). Fast paths check `evacActive != 0`, so zero LLVM IR
@@ -144,16 +144,11 @@
 #define HELIX_DEFAULT_OLD_TRIGGER_RATIO 0.65
 #define HELIX_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
 
-// CRDT encoding: 4 bytes per 512B card = 0.78% of heap (Paper Section 3.3).
-// Each uint32_t holds up to two 16-bit target region IDs.
-// 0xFFFF = empty slot, 0xFFFFFFFF = overflow (-1, card must be rescanned).
-#define HELIX_CRDT_EMPTY_ID ((uint16_t)0xFFFFU)
-#define HELIX_CRDT_EMPTY_ENTRY ((uint32_t)0xFFFFFFFFU - 1U)
-// Actually encode empty entry as (0xFFFF << 16 | 0xFFFF) = 0xFFFFFFFF? No!
-// Keep 0x00000000 as empty (zero-initialized mmap!) by storing (regionId + 1)
-// in each 16-bit lane, and 0xFFFFFFFF (-1) as overflow!
-// Max regions supported by 16-bit lane: 65534 (0 = empty, 1..65534 =
-// regionId+1, 0xFFFF = overflow).
+// CRDT encoding: 4 bytes per 512B card = 0.78% of heap.
+// Each uint32_t packs two 16-bit lanes holding (regionId + 1) so zero-filled
+// mmap memory represents empty entries without an initialization pass.
+// Lane values: 0 = empty, 1..65534 = regionId + 1, 0xFFFFFFFF = overflow
+// (card must be rescanned during remembered-set construction).
 #define HELIX_CRDT_LANE_EMPTY ((uint16_t)0x0000U)
 #define HELIX_CRDT_OVERFLOW ((uint32_t)0xFFFFFFFFU)
 #define HELIX_CRDT_MAX_REGIONS 65534U

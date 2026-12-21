@@ -405,7 +405,7 @@ evacuateObjectImpl(HelixHeap *heap, Object *obj, HelixAllocBuffer *youngPlab,
                     HelixWorkQueue_PushItems(&heap->youngWeakRefQueue, &item,
                                              1);
                 }
-                // Co-running (Paper Section 5.6): if this surviving Reference
+                // Co-running: if this surviving Reference
                 // was evacuated out of Young CSet before workerOldMark visited
                 // it, register its To-Space copy in oldWeakRefQueue so Old
                 // WeakProc still clears/updates any Old referent.
@@ -987,7 +987,7 @@ static void updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
 }
 
 // =============================================================================
-// WeakReferences & WeakSlots Updating / Nullification (Paper Section 4.4)
+// WeakReferences & WeakSlots Updating / Nullification
 // =============================================================================
 static void workerYoungWeakProc(HelixHeap *heap) {
     HelixWorkChunk *chunk;
@@ -1592,7 +1592,7 @@ static void scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
 }
 
 // =============================================================================
-// Phase Implementation: Single-Phase Concurrent Young GC (Paper Section 4.1)
+// Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 static size_t relocatePreciseRootSlotsSTW(HelixHeap *heap,
@@ -1681,7 +1681,7 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                 memory_order_relaxed);
         }
     } else {
-        // Co-running (Paper Section 5.6): if an Old concurrent mark is active
+        // Co-running: if an Old concurrent mark is active
         // and we traverse a young-to-old reference, mark the Old/Humongous
         // target live (setting liveBitmap, liveBytes, and pushing onto
         // oldMarkQueue) so it cannot be missed after Young CSet reclamation.
@@ -2563,7 +2563,7 @@ static inline bool helixYoungBreakdownEnabled(void) {
 
 static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Only one Young GC runs at a time; can co-run with Old GC Phase 1
-    // (Concurrent Mark, Paper Section 4.1 & 5.6), Phase 2 (Grouping), Phase 3
+    // (Concurrent Mark), Phase 2 (Grouping), Phase 3
     // (RSet build), and between Phase 4 Group evacuations, yielding only while
     // an Old Group CSet or Old Init/Final-Mark transition holds
     // oldGroupEvacActive.
@@ -2911,7 +2911,7 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         workerYoungWeakProc(heap);
         if (bdOn) fyT4b = Time_current_nanos();
     } else {
-        // Concurrent WeakReference processing (Paper Section 4.4): arm
+        // Concurrent WeakReference processing: arm
         // HELIX_WEAK_PROC_YOUNG inside Finish-Young STW before resuming
         // mutators so weak_ref_get/refers_to cannot resurrect dying referents
         // while parallel workers drain youngWeakRefQueue outside STW.
@@ -2984,7 +2984,7 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         (uint8_t)~HELIX_EVAC_FLAG_YOUNG, memory_order_release);
     uint64_t fyT4c = bdOn ? Time_current_nanos() : 0ULL;
 
-    // Update historical promotion rate (Algorithm 2) and adaptive Young GC
+    // Update historical promotion rate and adaptive Young GC
     // pacing metrics (survival ratio, allocation velocity, cycle duration).
     uint64_t nowNs = Time_current_nanos();
     double elapsedSec = (double)(nowNs - heap->lastYoungGcTimeNs) / 1e9;
@@ -3126,7 +3126,7 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 }
 
 // =============================================================================
-// Phase Implementation: Group-wise Concurrent Old GC (Paper Section 3 & 4.2)
+// Phase Implementation: Group-wise Concurrent Old GC
 // with Green Tea 8 KiB Page-Centric + SIMD Marking
 // =============================================================================
 typedef struct OldMarkRootCtx {
@@ -3319,7 +3319,7 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     markObjectLive(heap, target, stack, youngStack, weakStack, localSpans,
                    false);
 
-    // CRDT Piggyback (Paper Section 3.3): record outgoing cross-region
+    // CRDT Piggyback: record outgoing cross-region
     // reference at 512B card granularity while marking.
     if (recordCRDT && srcRegion != UINT32_MAX) {
         uint32_t dstRegion = HelixHeap_RegionIndex(heap, (uintptr_t)target);
@@ -3815,7 +3815,7 @@ static void traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
     }
 }
 
-// Phase 3: Group-wise Remembered Set Build via CRDT (Paper Section 3.3)
+// Phase 3: Group-wise Remembered Set Build via CRDT
 typedef struct BuildRSetCardCtx {
     size_t cardIdx;
     uint32_t srcRegion;
@@ -4749,7 +4749,7 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     }
 
     // Concurrent multi-threaded marking with CRDT piggyback. Allow Young GC to
-    // co-run throughout Phase 1 (Paper Section 4.1 & 5.6); if this thread is a
+    // co-run throughout Phase 1; if this thread is a
     // mutator driving Old GC, temporarily transition to Unmanaged so co-running
     // Young GC STW safepoints never deadlock on oldMarkPauseCond / workerDone.
     atomic_store_explicit(&heap->oldGroupEvacActive, false,
@@ -4803,7 +4803,7 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
         // STW with zero extra safepoint overhead.
         workerOldWeakProc(heap);
     } else {
-        // Concurrent Old WeakReference processing (Paper Section 4.4): arm
+        // Concurrent Old WeakReference processing: arm
         // HELIX_WEAK_PROC_OLD BEFORE releasing Final-Mark STW and hold
         // oldGroupEvacActive=true + defer empty region reclamation so no region
         // holding dying referents is recycled before parallel weak-proc ends.
@@ -4875,7 +4875,7 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     servicePendingYoungDuringOld(heap, callerIsMutator);
 
     // =========================================================================
-    // Phase 2: Simulation-based Hand-over-Hand Grouping (Algorithm 1 & 2)
+    // Phase 2: Simulation-based Hand-over-Hand Grouping
     // =========================================================================
     // Clear shared Old copy region before assigning groupIds so co-running
     // Young promotions never reuse a region entering a collection group.
@@ -5173,7 +5173,7 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
 }
 
 // =============================================================================
-// Fallback Stop-The-World Full GC (Paper Section 4.3, uses all CPU cores)
+// Fallback Stop-The-World Full GC (uses all CPU cores)
 // =============================================================================
 static void fullUpdateSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                                   Object *owner, void *rawCtx) {

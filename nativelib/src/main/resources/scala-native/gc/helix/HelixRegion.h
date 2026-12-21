@@ -44,7 +44,7 @@ typedef struct HelixRegion {
     // old marking are implicitly live (allocate-black).
     _Atomic(uintptr_t) tams;
 
-    // Live bytes recorded during concurrent old marking (for Algorithm 1).
+    // Live bytes recorded during concurrent old marking (for grouping).
     _Atomic(size_t) liveBytes;
 
     // Pinning counters:

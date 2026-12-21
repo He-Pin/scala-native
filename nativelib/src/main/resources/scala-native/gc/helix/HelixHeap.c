@@ -429,7 +429,7 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
     if (chosen > nprocs)
         chosen = nprocs;
     heap->normalGcThreads = chosen;
-    // Paper Section 4.3: Chasing mode uses all available CPU cores.
+    // Chasing mode uses all available CPU cores.
     heap->chasingGcThreads = nprocs >= chosen ? nprocs : chosen;
 #else
     heap->normalGcThreads = 1;
@@ -1019,7 +1019,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->minHeapSize = minHeapSize;
     heap->maxHeapSize = maxHeapSize;
 
-    // Configurable Helix ratios (Paper Section 3.2 & 4.2 defaults).
+    // Configurable Helix occupancy and trigger ratios.
     heap->liveThreshold =
         parseDoubleEnv("GC_HELIX_LIVE_THRESHOLD", HELIX_DEFAULT_LIVE_THRESHOLD);
     heap->youngRatio =
@@ -2333,7 +2333,7 @@ static void waitBgProgressSlice(HelixHeap *heap, long waitNs) {
 }
 
 static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded) {
-    // Paper Section 4.3: Sustained or multi-mutator stalls trigger Chasing Mode
+    // Sustained or multi-mutator stalls trigger Chasing Mode
     // to burst GC workers across CPU cores while running concurrent Young/Old
     // cycles before ever resorting to Fallback STW Full GC. Defer Chasing Mode
     // on a single-mutator first-step handoff so short ephemeral Young cycles
@@ -2366,7 +2366,7 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded) {
         }
 
         if (oActive) {
-            // Co-running (Paper Section 4.1 & 5.6): while Old GC is in Phase 1
+            // Co-running: while Old GC is in Phase 1
             // (Concurrent Mark), Phase 2 (Grouping), Phase 3 (RSet build), or
             // between Phase 4 groups (no active Old Group CSet) and Young
             // regions exist, co-run concurrent Young GC immediately to reclaim

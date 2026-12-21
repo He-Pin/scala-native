@@ -7,8 +7,7 @@
 #include "HelixConstants.h"
 #include "HelixRegion.h"
 
-// Simulation-based hand-over-hand grouping plan (Paper Section 3.2 & 4.2,
-// Algorithm 1 and Algorithm 2).
+// Simulation-based hand-over-hand grouping plan.
 
 typedef struct HelixGroup {
     uint32_t *regionIds;
@@ -43,10 +42,10 @@ void HelixGroupPlan_Init(HelixGroupPlan *plan);
 void HelixGroupPlan_Reset(HelixGroupPlan *plan);
 void HelixGroupPlan_Destroy(HelixGroupPlan *plan);
 
-// Algorithm 2: Estimating free space size for old GC evacuation.
+// Estimate free space available for Old GC evacuation.
 size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input);
 
-// Algorithm 1: Constructing collection groups via hand-over-hand simulation.
+// Construct collection groups via hand-over-hand simulation.
 // Assigns region->groupId = g for selected regions and -1 for unselected ones.
 void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                                    HelixGroupPlan *plan);
