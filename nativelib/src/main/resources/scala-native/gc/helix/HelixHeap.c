@@ -191,7 +191,7 @@ static void commitBitmapRegionRange(const HelixHeap *heap,
     if (bm->words == NULL || regionCount == 0) {
         return;
     }
-    size_t granulesPerRegion = heap->regionSize >> HELIX_GRANULE_SHIFT;
+    size_t granulesPerRegion = heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
     size_t startGranule = (size_t)startRegion * granulesPerRegion;
     size_t endGranule = startGranule + (size_t)regionCount * granulesPerRegion;
     size_t startWord = startGranule >> 6;
@@ -1352,9 +1352,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
         HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
         HelixSpanQueue_Clear(&heap->oldSpanQueue);
-        if (heap->spanQueueState != NULL && heap->spanCount > 0) {
+        size_t committedSpans = HelixHeap_CommittedSpans(heap);
+        if (heap->spanQueueState != NULL && committedSpans > 0) {
             memset((void *)heap->spanQueueState, 0,
-                   heap->spanCount * sizeof(*heap->spanQueueState));
+                   committedSpans * sizeof(*heap->spanQueueState));
         }
         // OR-merge any in-flight snapshot/delta dirty cards back into
         // cardTable before clearing the auxiliary buffers.
