@@ -120,9 +120,57 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
     uint8_t *to = alignedFrom + wordsLength * sizeof(word_t);
     uint8_t *limit = (uint8_t *)((uintptr_t)to & alignMask);
 
+    HelixHeap *const heap = ctx->heap;
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSpan = heap->heapMaxBytes;
+    const uint32_t committed = ctx->committed;
+    const uint32_t regionShift = heap->regionShift;
+    HelixRegion *const regions = heap->regions;
+
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && ctx->pinRegions &&
+        ctx->onRoot == NULL) {
+        uint64_t *const youngBits = ctx->useYoungBits ? ctx->youngBits : NULL;
+        for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
+            uintptr_t val = *(uintptr_t *)cur;
+            uintptr_t off = val - heapBase;
+            if (off >= heapSpan) {
+                continue;
+            }
+            uint32_t rIdx = (uint32_t)(off >> regionShift);
+            if (rIdx >= committed) {
+                continue;
+            }
+            if (youngBits != NULL &&
+                ((youngBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+                continue;
+            }
+            HelixRegion *r = &regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+                continue;
+            }
+            if (HelixRegion_IsPinned(r)) {
+                if (youngBits != NULL) {
+                    youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                }
+                continue;
+            }
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_relaxed);
+            if (val < rTop) {
+                HelixRegion_SetCyclePinned(r, true);
+                if (youngBits != NULL) {
+                    youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                }
+            }
+        }
+        return;
+    }
+
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
         uintptr_t val = *(uintptr_t *)cur;
-        if (HelixHeap_ContainsAddr(ctx->heap, val)) {
+        if ((val - heapBase) < heapSpan) {
             scanConservativeWord(ctx, val);
         }
     }
