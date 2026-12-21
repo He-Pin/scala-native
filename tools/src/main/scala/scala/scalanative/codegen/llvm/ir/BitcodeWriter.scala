@@ -682,6 +682,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
       s.emitRecord(Code.Module.Triple)
     }
     val sections = new java.util.HashMap[String, Integer]()
+    val gcNames = new java.util.HashMap[String, Integer]()
     var maxAlign = 0
     var maxVariableType = 0
     var hasVariables = false
@@ -701,9 +702,18 @@ private[ir] final class BitcodeEncoder(m: Module) {
         s.emitRecord(Code.Module.SectionName)
         sections.put(a.section, sections.size + 1)
       }
+      g match {
+        case f: Global.Function if f.gcStrategy != null && f.gcStrategy.nonEmpty && !gcNames.containsKey(f.gcStrategy) =>
+          pushChars(f.gcStrategy)
+          s.emitRecord(Code.Module.GCName)
+          gcNames.put(f.gcStrategy, gcNames.size + 1)
+        case _ => ()
+      }
       i += 1
     }
     def section(a: GlobalAttrs): Int = if (a.section == null) 0 else sections.get(a.section).intValue()
+    def gcName(f: Global.Function): Int =
+      if (f.gcStrategy == null || f.gcStrategy.isEmpty) 0 else gcNames.get(f.gcStrategy).intValue()
     def comdat(a: GlobalAttrs): Int =
       if (a.comdat.isNone) 0
       else if (comdatRecord(a.comdat.raw) > 0) comdatRecord(a.comdat.raw)
@@ -768,7 +778,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += encodedAlign(a.align)
           rec += section(a)
           rec += a.visibility.code
-          rec += 0 // gc
+          rec += gcName(f)
           rec += a.unnamedAddr.code
           rec += 0 // prologue data
           rec += a.dllStorage.code
