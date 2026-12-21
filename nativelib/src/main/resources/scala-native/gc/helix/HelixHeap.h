@@ -608,7 +608,7 @@ HELIX_INTERNAL void helix_saveStartupAffinity(void);
 
 HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                                              HelixWorkerTask task,
-                                             uint32_t workUnits,
-                                             bool chasingMode);
+                                             size_t workUnits,
+                                             bool useChasingThreads);
 
 #endif // HELIX_HEAP_H

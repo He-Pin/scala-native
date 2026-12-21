@@ -500,7 +500,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     }
 }
 
-HELIX_INTERNAL void helix_helix_dispatchTaskLocked(HelixHeap *heap, HelixWorkerTask task,
+HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap, HelixWorkerTask task,
                                size_t workUnits, bool useChasingThreads) {
     ensureThreadCountsResolved(heap);
     int desired =
