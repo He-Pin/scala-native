@@ -333,6 +333,9 @@ object Discover {
     _ => clangInfo.targetTriple
   }
 
+  private[build] def clangMajorVersion(implicit config: NativeConfig): Int =
+    clangInfo.majorVersion
+
   private def silentLogger(): ProcessLogger =
     ProcessLogger(_ => (), _ => ())
 

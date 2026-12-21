@@ -271,6 +271,15 @@ sealed trait Config {
   private[scalanative] lazy val useHelixGCBarriers: Boolean =
     compilerConfig.gc == GC.Helix
 
+  /** Single build-layer source of truth for Helix `preserve_mostcc` support
+   *  shared by LLVM IR codegen and nativelib C compilation (guards against
+   *  Clang < 17 LLVM D141020 and `.bc`/`.c` ABI mismatches).
+   */
+  private[scalanative] lazy val helixPreserveMostSupported: Boolean =
+    !targetsWindows &&
+      (targetsAarch64 || targetsX86_64) &&
+      Discover.clangMajorVersion(compilerConfig) >= 17
+
   private[scalanative] lazy val usingCppExceptions: Boolean =
     targetsWindows || {
       val disabled = compilerConfig.cppOptions.contains("-fno-cxx-exceptions")

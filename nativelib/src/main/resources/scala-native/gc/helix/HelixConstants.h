@@ -57,21 +57,24 @@
 // - HELIX_LVB_SLOW_PATH: cross-.bc/.c non-void read barriers; preserve_most
 //   ONLY on POSIX aarch64 so .bc and .c agree on standard C ABI on x86_64
 //   across Clang 15-22.
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
+#if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
+    (__clang_major__ >= 17) &&                                                 \
+    (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 #define HELIX_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
 #else
 #define HELIX_BARRIER_SLOW_PATH __attribute__((cold))
 #endif
 
-#if !defined(_WIN32) &&                                                        \
-    (defined(__aarch64__) ||                                                   \
-     (defined(__x86_64__) && defined(__clang__) && (__clang_major__ >= 17)))
+#if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
+    (__clang_major__ >= 17) &&                                                 \
+    (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 #define HELIX_ALLOC_SLOW_PATH __attribute__((preserve_most, cold))
 #else
 #define HELIX_ALLOC_SLOW_PATH __attribute__((cold))
 #endif
 
-#if defined(__aarch64__) && !defined(_WIN32)
+#if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
+    (__clang_major__ >= 17) && defined(__aarch64__) && !defined(_WIN32)
 #define HELIX_LVB_SLOW_PATH __attribute__((preserve_most, cold))
 #else
 #define HELIX_LVB_SLOW_PATH __attribute__((cold))

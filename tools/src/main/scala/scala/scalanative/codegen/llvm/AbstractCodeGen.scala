@@ -489,8 +489,7 @@ private[codegen] abstract class AbstractCodeGen(
   // Must match `HELIX_BARRIER_SLOW_PATH` (void) and `HELIX_LVB_SLOW_PATH`
   // (non-void read barriers) in `gc/helix/HelixConstants.h`.
   private lazy val voidBarrierPreservesMost: Boolean =
-    !targetsWindows &&
-      (meta.buildConfig.targetsAarch64 || meta.buildConfig.targetsX86_64)
+    meta.buildConfig.helixPreserveMostSupported
 
   // Opt-in Helix GC direct explicit gc.statepoint mode (zero opt-16!).
   protected[llvm] lazy val helixDirectStatepointEnabled: Boolean =
@@ -1261,7 +1260,8 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   private lazy val lvbBarrierPreservesMost: Boolean =
-    !targetsWindows && meta.buildConfig.targetsAarch64
+    meta.buildConfig.helixPreserveMostSupported &&
+      meta.buildConfig.targetsAarch64
 
   private def isHelixVoidSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_satb_barrier" ||
