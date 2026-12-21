@@ -65,6 +65,9 @@ void HelixMutatorThreads_AfterForkChild(void) {
     if (self != NULL) {
         self->next = NULL;
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
+#endif
 #ifdef HELIX_WAKEUP_CONDVAR
         self->wakeupPending = false;
         pthread_mutex_init(&self->wakeupLock, NULL);
@@ -299,6 +302,9 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     atomic_store_explicit(&self->stackTop, (intptr_t)stackBottom,
                           memory_order_relaxed);
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
+#endif
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
     atomic_store_explicit(&self->allocatedBytes, 0, memory_order_relaxed);
@@ -447,10 +453,18 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
         SpillCalleeSavedRegisters();
         RegistersCapture(self->registersBuffer);
         intptr_t top = helixApproximateStackTop();
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+        uintptr_t *curFp = (uintptr_t *)__builtin_frame_address(0);
+        intptr_t callerFp = (curFp != NULL) ? (intptr_t)(*curFp) : 0;
+        atomic_store_explicit(&self->wmExactFp, callerFp, memory_order_release);
+#endif
         atomic_store_explicit(&self->stackTop, top, memory_order_release);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                               memory_order_release);
     } else {
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+        atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
+#endif
         atomic_store_explicit(&self->stackTop, 0, memory_order_relaxed);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Managed,
                               memory_order_release);
@@ -465,6 +479,11 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
     intptr_t top = helixApproximateStackTop();
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    uintptr_t *curFp = (uintptr_t *)__builtin_frame_address(0);
+    intptr_t callerFp = (curFp != NULL) ? (intptr_t)(*curFp) : 0;
+    atomic_store_explicit(&self->wmExactFp, callerFp, memory_order_release);
+#endif
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);

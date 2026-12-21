@@ -83,6 +83,7 @@ typedef struct HelixMutatorThread {
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
     // Opt-in return-barrier / concurrent stack watermark (GC_HELIX_STACK_WATERMARK=1).
     uintptr_t stackWatermark;
+    atomic_intptr_t wmExactFp;
     HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
     uint32_t wmTrapCount;
 #endif

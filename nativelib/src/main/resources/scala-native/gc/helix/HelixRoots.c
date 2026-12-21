@@ -150,6 +150,44 @@ static void helixWmArmTrap(HelixMutatorThread *thread, uintptr_t *retSlot,
     atomic_fetch_add_explicit(&g_wmArmedCount, 1, memory_order_relaxed);
 }
 
+
+static const HelixStackMapEntry *helixSmFindCached(uintptr_t retAddr);
+static void helixWmArmFromExactFp(HelixMutatorThread *thread,
+                                  uintptr_t stackStart, uintptr_t stackEnd,
+                                  uintptr_t smMin, uintptr_t smMax) {
+    if (thread == NULL || thread->wmTrapCount != 0) {
+        return;
+    }
+    uintptr_t fp =
+        (uintptr_t)atomic_load_explicit(&thread->wmExactFp, memory_order_acquire);
+    if (fp == 0) {
+        return;
+    }
+    uint32_t liveScalaFrames = 0;
+    for (int depth = 0; depth < 32; depth++) {
+        if ((fp & 0x7u) != 0 || fp < stackStart ||
+            fp + 2 * sizeof(uintptr_t) > stackEnd) {
+            break;
+        }
+        uintptr_t nextFp = *(uintptr_t *)fp;
+        uintptr_t retSlot = fp + sizeof(uintptr_t);
+        uintptr_t retAddr = *(uintptr_t *)retSlot;
+        if (retAddr >= smMin && retAddr <= smMax &&
+            helixSmFindCached(retAddr - g_rootsPieSlide) != NULL) {
+            liveScalaFrames++;
+            if (liveScalaFrames == 2) {
+                helixWmArmTrap(thread, (uintptr_t *)retSlot, retAddr,
+                               retSlot + sizeof(uintptr_t));
+                break;
+            }
+        }
+        if (nextFp <= fp || nextFp >= stackEnd) {
+            break;
+        }
+        fp = nextFp;
+    }
+}
+
 void HelixRoots_DisarmWatermarkForCurrentThread(void) {
     if (!atomic_load_explicit(&g_wmEnabled, memory_order_acquire)) {
         return;
@@ -842,6 +880,14 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
         sizeof(uint32_t);
 #else
         sizeof(word_t);
+#endif
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(__x86_64__)
+    if (wmActive && gcEntryTop == 0 && spReady && thread->wmTrapCount == 0 &&
+        rangeEnd > rangeStart) {
+        helixWmArmFromExactFp(thread, (uintptr_t)rangeStart, (uintptr_t)rangeEnd,
+                              g_rootsPieSlide + g_rootsStackMap.minReturnAddr,
+                              g_rootsPieSlide + g_rootsStackMap.maxReturnAddr);
+    }
 #endif
     scanConservativeRange(ctx, (word_t **)regsToScan, regBytes / sizeof(word_t),
                           regStride);
