@@ -334,20 +334,25 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
                 }
                 if (fbMode == 1) g_fbProf.fbYoungHits++;
                 else if (fbMode == 2) g_fbProf.custYoungHits++;
-                Object *obj = HelixHeap_FindObjectContaining(heap, val);
-                if (obj != NULL) {
-                    if (ctx->pinRegions) {
-                        uint32_t objRIdx =
-                            HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-                        HelixRegion_SetCyclePinned(&regions[objRIdx], true);
-                        if (youngBits != NULL && objRIdx < ctx->committed) {
-                            youngBits[objRIdx >> 6] &=
-                                ~(1ULL << (objRIdx & 63u));
+                // In Init-Young STW (YOUNG_ONLY + pinRegions), every pinned
+                // Young/Survivor region has all populated cards bulk-dirtied
+                // for parallel workerYoungEvac scanning outside STW. Pinning
+                // directly on `val < r->top` avoids 64 KiB TLAB linear walks
+                // inside HelixHeap_FindObjectContaining.
+                if (ctx->pinRegions) {
+                    uintptr_t rTop =
+                        atomic_load_explicit(&r->top, memory_order_relaxed);
+                    if (val < rTop) {
+                        HelixRegion_SetCyclePinned(r, true);
+                        if (youngBits != NULL) {
+                            youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
                         }
                     }
-                    if (ctx->onRoot != NULL) {
-                        ctx->onRoot(heap, obj, ctx->userCtx);
-                    }
+                    continue;
+                }
+                Object *obj = HelixHeap_FindObjectContaining(heap, val);
+                if (obj != NULL && ctx->onRoot != NULL) {
+                    ctx->onRoot(heap, obj, ctx->userCtx);
                 }
             }
         }
