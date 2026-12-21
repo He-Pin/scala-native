@@ -4,6 +4,10 @@
 #include "HelixObject.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
+#include <string.h>
+
+#define HELIX_YOUNG_BITSET_MAX_REGIONS 4096u
+#define HELIX_YOUNG_BITSET_WORDS (HELIX_YOUNG_BITSET_MAX_REGIONS / 64u)
 
 typedef struct RootScanCtx {
     HelixHeap *heap;
@@ -14,6 +18,8 @@ typedef struct RootScanCtx {
     HelixRootObjectCallback onRoot;
     void *userCtx;
     HelixLocalStack *rawYoungStack;
+    bool useYoungBits;
+    uint64_t *youngBits;
 } RootScanCtx;
 
 static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
@@ -27,12 +33,20 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
     }
     HelixRegion *r = &heap->regions[rIdx];
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        uint64_t *const youngBits = ctx->useYoungBits ? ctx->youngBits : NULL;
+        if (youngBits != NULL &&
+            ((youngBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+            return;
+        }
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
             return;
         }
         if (HelixRegion_IsPinned(r)) {
+            if (youngBits != NULL) {
+                youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+            }
             // Init-Young STW bulk-dirties every populated card of every pinned
             // Young/Survivor region for parallel workerYoungEvac scanning.
             return;
@@ -47,6 +61,9 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
                 atomic_load_explicit(&r->top, memory_order_relaxed);
             if (word < rTop) {
                 HelixRegion_SetCyclePinned(r, true);
+                if (youngBits != NULL) {
+                    youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                }
             }
             return;
         }
@@ -86,6 +103,9 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
     if (ctx->pinRegions) {
         uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
         HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+        if (ctx->useYoungBits && objRIdx < ctx->committed) {
+            ctx->youngBits[objRIdx >> 6] &= ~(1ULL << (objRIdx & 63u));
+        }
     }
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);
@@ -216,10 +236,34 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
         HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
         rawYoungPtr = &rawYoungStack;
     }
-    RootScanCtx ctx = {heap,          HelixHeap_CommittedRegions(heap),
-                       pinRegions,    filter,
-                       filterGroupId, onRoot,
-                       userCtx,       rawYoungPtr};
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
+    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    if (useYoungBits) {
+        size_t nWords = ((size_t)committed + 63u) >> 6;
+        memset(youngBits, 0, nWords * sizeof(uint64_t));
+        for (uint32_t ri = 0; ri < committed; ri++) {
+            HelixRegion *rr = &heap->regions[ri];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &rr->state, memory_order_relaxed);
+            if ((st == HELIX_REGION_YOUNG ||
+                 st == HELIX_REGION_YOUNG_SURVIVOR) &&
+                !HelixRegion_IsPinned(rr)) {
+                youngBits[ri >> 6] |= (1ULL << (ri & 63u));
+            }
+        }
+    }
+    RootScanCtx ctx = {heap,
+                       committed,
+                       pinRegions,
+                       filter,
+                       filterGroupId,
+                       onRoot,
+                       userCtx,
+                       rawYoungPtr,
+                       useYoungBits,
+                       useYoungBits ? youngBits : NULL};
 
     HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);
