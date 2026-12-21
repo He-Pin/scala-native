@@ -1,8 +1,9 @@
-#if defined(SCALANATIVE_GC_HELIX)
-
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif
+
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixHeap.h"
 #include "HelixBarrier.h"
@@ -1005,14 +1006,14 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->spawnedWorkerCount = 0;
     atomic_init(&heap->totalWorkerCount, 0);
     atomic_init(&heap->workersShutdown, false);
-    helix_mutex_init(&heap->workerLock, NULL);
+    helix_mutex_init(&heap->workerLock);
     helix_cond_init(&heap->workerWakeCond);
     helix_cond_init(&heap->workerDoneCond);
     heap->activeTask = HELIX_TASK_NONE;
     heap->taskEpoch = 0;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
-    helix_mutex_init(&heap->oldMarkPauseLock, NULL);
+    helix_mutex_init(&heap->oldMarkPauseLock);
     helix_cond_init(&heap->oldMarkPauseCond);
     atomic_init(&heap->oldMarkPauseRequested, false);
     heap->oldMarkActiveWorkers = 0;
@@ -1037,7 +1038,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->bgShutdown, false);
     atomic_init(&heap->bgRequestYoung, false);
     atomic_init(&heap->bgRequestOld, false);
-    helix_mutex_init(&heap->bgLock, NULL);
+    helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);
     helix_cond_init(&heap->oldBgWakeCond);
     helix_cond_init(&heap->bgDoneCond);
@@ -1125,7 +1126,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
 
-    helix_mutex_init(&heap->workerLock, NULL);
+    helix_mutex_init(&heap->workerLock);
     helix_cond_init(&heap->workerWakeCond);
     helix_cond_init(&heap->workerDoneCond);
     heap->spawnedWorkerCount = 0;
@@ -1136,7 +1137,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
-    helix_mutex_init(&heap->oldMarkPauseLock, NULL);
+    helix_mutex_init(&heap->oldMarkPauseLock);
     helix_cond_init(&heap->oldMarkPauseCond);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
                           memory_order_relaxed);
@@ -1179,7 +1180,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
     }
 
-    helix_mutex_init(&heap->bgLock, NULL);
+    helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);
     helix_cond_init(&heap->oldBgWakeCond);
     helix_cond_init(&heap->bgDoneCond);
