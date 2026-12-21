@@ -16,14 +16,10 @@ private[interflow] trait Inline { self: Interflow =>
   // Under direct-sp, uninlined small/medium calls become LLVM-opaque gc.statepoint
   // barriers. Moderately raise inline thresholds while keeping caps bounded.
   private val smallFunctionSize: Int =
-    if (directSpInlineBoost) math.max(optimizerConfig.smallFunctionSize, 24)
+    if (directSpInlineBoost) math.max(optimizerConfig.smallFunctionSize, 16)
     else optimizerConfig.smallFunctionSize
-  private val maxCalleeSize: Int =
-    if (directSpInlineBoost) math.max(optimizerConfig.maxCalleeSize, 320)
-    else optimizerConfig.maxCalleeSize
-  private val maxCallerSize: Int =
-    if (directSpInlineBoost) math.max(optimizerConfig.maxCallerSize, 2560)
-    else optimizerConfig.maxCallerSize
+  private val maxCalleeSize: Int = optimizerConfig.maxCalleeSize
+  private val maxCallerSize: Int = optimizerConfig.maxCallerSize
 
   def shallInline(name: nir.Global.Member, args: Seq[nir.Val])(implicit
       state: State,
