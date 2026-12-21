@@ -1152,6 +1152,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     bool hadActiveGc =
         atomic_load_explicit(&heap->youngGcActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ||
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_relaxed) ||
         atomic_load_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
@@ -1162,6 +1163,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_relaxed);
     atomic_store_explicit(&heap->youngGcActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGcActive, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->currentOldGroup, -1, memory_order_relaxed);
     atomic_store_explicit(&heap->evacAbortState, 0, memory_order_relaxed);
