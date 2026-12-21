@@ -44,9 +44,9 @@ bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator);
 
 // Trigger a group-wise concurrent Old GC:
 // Phase 1: Concurrent SATB Marking + CRDT piggyback
-// Phase 2: Simulation-based Hand-over-Hand Grouping (free-space estimate + groups)
-// Phase 3: Group-wise Remembered Set Build (using CRDT)
-// Phase 4: Multi-round per-group concurrent evacuation + immediate reclamation
+// Phase 2: Simulation-based Hand-over-Hand Grouping (free-space estimate +
+// groups) Phase 3: Group-wise Remembered Set Build (using CRDT) Phase 4:
+// Multi-round per-group concurrent evacuation + immediate reclamation
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator);
 
 // Fallback stop-the-world Full GC using all available CPU cores.
@@ -83,7 +83,8 @@ NOINLINE void HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
                                                           bool callerIsMutator);
 
 // Single-threaded post-fork mid-GC recovery: self-heals live slots pointing
-// to forwarded objects and scrubs 0b11 forwarding shells in former CSet regions.
+// to forwarded objects and scrubs 0b11 forwarding shells in former CSet
+// regions.
 HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
 
 void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,

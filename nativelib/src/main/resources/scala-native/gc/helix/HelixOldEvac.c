@@ -114,7 +114,6 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
     mutex_unlock(&heap->specialObjectsLock);
 }
 
-
 // Phase 4a: Evacuate live objects in the current Old Group `g`.
 void helix_workerOldEvacGroup(HelixHeap *heap) {
     helix_resetWorkerPlabs(heap);
@@ -147,8 +146,8 @@ void helix_workerOldEvacGroup(HelixHeap *heap) {
         while (
             HelixBitmap_FindNextSet(&heap->liveBitmap, gCur, gTams, &found)) {
             Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-            helix_evacuateObjectImpl(heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true,
-                               NULL);
+            helix_evacuateObjectImpl(heap, obj, NULL, &(*helixWorkerOldPlab()),
+                                     NULL, true, NULL);
             gCur = found + 1;
         }
 
@@ -158,8 +157,8 @@ void helix_workerOldEvacGroup(HelixHeap *heap) {
         while (
             HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gTop, &found)) {
             Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-            helix_evacuateObjectImpl(heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true,
-                               NULL);
+            helix_evacuateObjectImpl(heap, obj, NULL, &(*helixWorkerOldPlab()),
+                                     NULL, true, NULL);
             gCur = found + 1;
         }
     }
@@ -227,7 +226,8 @@ static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     }
     bool wonCopy = false;
     Object *resolved = helix_evacuateObjectImpl(heap, (Object *)val, NULL,
-                                          &(*helixWorkerOldPlab()), NULL, true, &wonCopy);
+                                                &(*helixWorkerOldPlab()), NULL,
+                                                true, &wonCopy);
     if (wonCopy && rawCtx != NULL) {
         oldGroupLateCtxPush((OldGroupLateCopyCtx *)rawCtx, resolved);
     }
@@ -646,7 +646,6 @@ void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap) {
                           memory_order_release);
 }
 
-
 bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     if (!callerIsMutator) {
         if (!mutex_tryLock(&heap->gcCycleLock)) {
@@ -838,8 +837,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     HelixBarrier_FlushAllMutatorSatb(heap);
     helix_workerOldMark(heap, true, /*allowObjectTracer=*/false,
-                  /*pinConservative=*/false, /*isConcurrent=*/false,
-                  /*isParallel=*/false);
+                        /*pinConservative=*/false, /*isConcurrent=*/false,
+                        /*isParallel=*/false);
 
     GCHooks_markStarted();
     helix_traceLiveVirtualThreadStacksSTW(heap, true);
@@ -1020,8 +1019,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
                                HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
                                NULL);
             helix_scanAllSpecialObjects(heap, /*pinRegions=*/true,
-                                  HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
-                                  NULL);
+                                        HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g,
+                                        NULL, NULL);
 
             uint32_t armedInGroup = 0;
             for (uint32_t i = 0; i < group->count; i++) {
@@ -1102,8 +1101,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
             // permanently pinned during Phase 4.2/4.3, run the allocation-free
             // fixpoint to update forwarded peer refs / pin un-forwarded peers
             // BEFORE freeing remaining Group g regions.
-            helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_OLD, group->regionIds,
-                                       group->count);
+            helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_OLD,
+                                             group->regionIds, group->count);
             uint64_t fgT2 = dbgFg ? Time_current_nanos() : 0ULL;
 
             uint32_t deferredGroupReclaim = 0;
@@ -1198,6 +1197,5 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
                  groupReclaimedTotal, elapsedSec * 1000.0);
     return true;
 }
-
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

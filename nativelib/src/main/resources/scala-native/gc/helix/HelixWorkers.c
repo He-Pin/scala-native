@@ -472,8 +472,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         // so large Old/pinned heaps still parallelize card scanning.
         size_t regionUnits = (size_t)heap->youngEvacWorkUnits;
         size_t qChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
-        size_t cardUnits =
-            workUnits > 0U ? ((workUnits + 8191U) / 8192U) : 0U;
+        size_t cardUnits = workUnits > 0U ? ((workUnits + 8191U) / 8192U) : 0U;
         size_t units = regionUnits + qChunks;
         if (cardUnits > units)
             units = cardUnits;
@@ -500,8 +499,10 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     }
 }
 
-HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap, HelixWorkerTask task,
-                               size_t workUnits, bool useChasingThreads) {
+HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
+                                             HelixWorkerTask task,
+                                             size_t workUnits,
+                                             bool useChasingThreads) {
     ensureThreadCountsResolved(heap);
     int desired =
         (useChasingThreads ||
@@ -564,13 +565,13 @@ void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
 }
 
 void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
-                                uint32_t csetCount,
-                                uint32_t pinnedYoungCount) {
+                                uint32_t csetCount, uint32_t pinnedYoungCount) {
     heap->youngCardLimit = snapshotCards;
     heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (mutex_tryLock(&heap->taskDispatchLock)) {
-        helix_dispatchTaskLocked(heap, HELIX_TASK_YOUNG_EVAC, snapshotCards, false);
+        helix_dispatchTaskLocked(heap, HELIX_TASK_YOUNG_EVAC, snapshotCards,
+                                 false);
         mutex_unlock(&heap->taskDispatchLock);
     } else {
         // Old GC Phase 1/3 currently holds the background worker pool; run
@@ -590,6 +591,5 @@ void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap) {
         HelixCollector_ExecuteWorkerTask(heap, 0, HELIX_TASK_YOUNG_WEAK_PROC);
     }
 }
-
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

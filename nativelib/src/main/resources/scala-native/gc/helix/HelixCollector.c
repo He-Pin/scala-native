@@ -85,10 +85,12 @@ handleEvacAbortReturn(HelixHeap *heap, HelixRegion *srcRegion, Object *obj) {
     return obj;
 }
 
-HELIX_INTERNAL Object *helix_evacuateObjectImpl(
-    HelixHeap *heap, Object *obj, HelixAllocBuffer *youngPlab,
-    HelixAllocBuffer *oldPlab, YoungSlotCtx *youngCtx,
-    bool inOldPhase4EvacWorker, bool *outWonCopy) {
+HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
+                                                HelixAllocBuffer *youngPlab,
+                                                HelixAllocBuffer *oldPlab,
+                                                YoungSlotCtx *youngCtx,
+                                                bool inOldPhase4EvacWorker,
+                                                bool *outWonCopy) {
     if (outWonCopy != NULL)
         *outWonCopy = false;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
@@ -294,8 +296,8 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
                 void *item = (void *)copy;
                 HelixWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
             }
-            if (UNLIKELY(
-                    helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti)))) {
+            if (UNLIKELY(helix_shouldDeferReferenceKind(
+                    heap, Rtti_ReferenceKind(rtti)))) {
                 if (youngCtx != NULL && youngCtx->youngWeakStack != NULL) {
                     HelixLocalStack_Push(youngCtx->youngWeakStack,
                                          (void *)copy);
@@ -305,9 +307,9 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
                                              1);
                 }
                 // Co-running Young + Old GC: if this surviving Reference
-                // was evacuated out of Young CSet before helix_workerOldMark visited
-                // it, register its To-Space copy in oldWeakRefQueue so Old
-                // WeakProc still clears/updates any Old referent.
+                // was evacuated out of Young CSet before helix_workerOldMark
+                // visited it, register its To-Space copy in oldWeakRefQueue so
+                // Old WeakProc still clears/updates any Old referent.
                 if (atomic_load_explicit(&heap->oldMarkingActive,
                                          memory_order_acquire)) {
                     if (youngCtx != NULL && youngCtx->oldWeakStack != NULL) {
@@ -335,8 +337,9 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
             // oldLvbCopyQueue so Phase 4.3b/Finish-Group updates its outgoing
             // Group-g slots directly in O(LVB copies) without scanning the
             // full heap cardTable. Cards in oldDeltaCards/cardSnapshot are
-            // marked by helix_workerOldDrainLvbCopies strictly after Phase 4.3 ends
-            // (zero mixed-size atomic races with helix_workerOldUpdateRefs).
+            // marked by helix_workerOldDrainLvbCopies strictly after Phase 4.3
+            // ends (zero mixed-size atomic races with
+            // helix_workerOldUpdateRefs).
             void *item = (void *)copy;
             HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, &item, 1);
         }
@@ -353,9 +356,9 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(
 Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab) {
-    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, false, NULL);
+    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, false,
+                                    NULL);
 }
-
 
 void helix_scanSpecialConservativeRange(void *rawCtx, void *low, void *high) {
     SpecialScanCtx *ctx = (SpecialScanCtx *)rawCtx;
@@ -417,11 +420,10 @@ void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator) {
     }
 }
 
-void
-helix_scanObjectConservativeFields(HelixHeap *heap, Object *obj, bool pinRegions,
-                             bool allowObjectTracer, bool skipAboveTams,
-                             HelixRootFilter filter, int32_t filterGroupId,
-                             HelixRootObjectCallback onObj, void *userCtx) {
+void helix_scanObjectConservativeFields(
+    HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
+    bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,
+    HelixRootObjectCallback onObj, void *userCtx) {
     uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
     if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
         return;
@@ -482,15 +484,15 @@ helix_scanObjectConservativeFields(HelixHeap *heap, Object *obj, bool pinRegions
         GC_ObjectTracerFn *trace =
             atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
         if (trace != NULL) {
-            trace((void **)obj->fields, helix_scanSpecialConservativeRange, &sctx);
+            trace((void **)obj->fields, helix_scanSpecialConservativeRange,
+                  &sctx);
         }
     }
 }
 
 void helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
-                                  HelixRootFilter filter, int32_t filterGroupId,
-                                  HelixRootObjectCallback onObj,
-                                  void *userCtx) {
+                                 HelixRootFilter filter, int32_t filterGroupId,
+                                 HelixRootObjectCallback onObj, void *userCtx) {
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     mutex_lock(&heap->specialObjectsLock);
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
@@ -511,8 +513,9 @@ void helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
                               HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
             continue;
         }
-        helix_scanObjectConservativeFields(heap, obj, pinRegions, true, false, filter,
-                                     filterGroupId, onObj, userCtx);
+        helix_scanObjectConservativeFields(heap, obj, pinRegions, true, false,
+                                           filter, filterGroupId, onObj,
+                                           userCtx);
     }
     mutex_unlock(&heap->specialObjectsLock);
 }
@@ -521,7 +524,7 @@ void helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
 // out of CSet) and prune dead unforwarded Young CSet entries BEFORE freeing
 // CSet regions at STW.
 void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
-                                            bool pruneUnforwarded) {
+                                           bool pruneUnforwarded) {
     mutex_lock(&heap->specialObjectsLock);
     size_t writeIdx = 0;
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
@@ -545,7 +548,6 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
     heap->specialObjectCount = writeIdx;
     mutex_unlock(&heap->specialObjectsLock);
 }
-
 
 void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r) {
     if (atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) ==
@@ -618,7 +620,6 @@ bool HelixCollector_IsObjectLiveAfterOldMark(HelixHeap *heap, Object *obj) {
     return HelixBitmap_Test(&heap->liveBitmap,
                             HelixHeap_GranuleIndex(heap, addr));
 }
-
 
 typedef struct RescuePinnedCSetCtx {
     uint8_t csetTag;
@@ -704,8 +705,8 @@ static bool rescueScanGranuleRange(HelixHeap *heap, const HelixBitmap *bm,
 // un-forwarded peer regions so no surviving object ever points to a freed
 // region — without attempting any failing AllocCopy/TryGrow calls inside STW.
 void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
-                                       const uint32_t *regionIds,
-                                       uint32_t regionCount) {
+                                      const uint32_t *regionIds,
+                                      uint32_t regionCount) {
     uint32_t pinnedCount = 0;
     for (uint32_t k = 0; k < regionCount; k++) {
         uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
@@ -873,8 +874,8 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                 }
             }
         }
-        // Scrub forwarded 0b11 shells in every former CSet region before clearing
-        // csetTable entries.
+        // Scrub forwarded 0b11 shells in every former CSet region before
+        // clearing csetTable entries.
         for (uint32_t rIdx = 0; rIdx < committed; rIdx++) {
             if (heap->csetTable != NULL &&
                 atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
@@ -886,7 +887,7 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
 }
 
 void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
-                                                  uint32_t rIdx) {
+                                                 uint32_t rIdx) {
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
@@ -923,7 +924,6 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
         gCur = found + 1;
     }
 }
-
 
 // Level 2 of the mutator-GC stack boundary: stays live on the stack for the
 // entire GC invocation so `&stackTopMark` lies strictly below Level 1's
@@ -991,14 +991,12 @@ bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator) {
     return helix_collectYoungImpl(heap, false);
 }
 
-
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator) {
     if (callerIsMutator) {
         return helixRunAsMutatorGc(heap, HELIX_GC_OP_OLD, false, 0ULL);
     }
     return helix_collectOldImpl(heap, false);
 }
-
 
 // =============================================================================
 // Fallback Stop-The-World Full GC (uses all available CPU cores)
@@ -1358,7 +1356,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 }
 
 bool helix_collectFullSTWImpl(HelixHeap *heap, bool callerIsMutator,
-                                        bool clearSoftRefs) {
+                              bool clearSoftRefs) {
     helix_acquireGcCycleLock(heap, callerIsMutator);
     return collectFullSTWLocked(heap, callerIsMutator, clearSoftRefs);
 }
@@ -1372,7 +1370,7 @@ bool HelixCollector_CollectFullSTW(HelixHeap *heap, bool callerIsMutator,
 }
 
 bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
-                                             uint64_t expectedFullGcCount) {
+                                   uint64_t expectedFullGcCount) {
     helix_acquireGcCycleLock(heap, true);
     if (atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
             expectedFullGcCount &&
@@ -1402,8 +1400,8 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_OLD_MARK:
         helix_workerOldMark(heap, true, /*allowObjectTracer=*/false,
-                      /*pinConservative=*/false, /*isConcurrent=*/true,
-                      /*isParallel=*/true);
+                            /*pinConservative=*/false, /*isConcurrent=*/true,
+                            /*isParallel=*/true);
         break;
     case HELIX_TASK_OLD_BUILD_RSET:
         helix_workerOldBuildRSet(heap);
@@ -1428,8 +1426,8 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_FULL_MARK:
         helix_workerOldMark(heap, false, /*allowObjectTracer=*/true,
-                      /*pinConservative=*/true, /*isConcurrent=*/false,
-                      /*isParallel=*/true);
+                            /*pinConservative=*/true, /*isConcurrent=*/false,
+                            /*isParallel=*/true);
         break;
     case HELIX_TASK_YOUNG_WEAK_PROC:
         helix_workerYoungWeakProc(heap);
@@ -1529,14 +1527,12 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
     }
 }
 
-
-
 void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
-                                       uintptr_t rangeStart, uintptr_t rangeEnd,
-                                       uintptr_t scanLimit,
-                                       bool includeSoftReferent,
-                                       HelixSlotVisitMode mode,
-                                       HelixSlotVisitor visitor, void *ctx) {
+                                      uintptr_t rangeStart, uintptr_t rangeEnd,
+                                      uintptr_t scanLimit,
+                                      bool includeSoftReferent,
+                                      HelixSlotVisitMode mode,
+                                      HelixSlotVisitor visitor, void *ctx) {
     HelixRegion *r = &heap->regions[rIdx];
     uintptr_t regionBase =
         HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);

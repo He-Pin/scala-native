@@ -51,7 +51,8 @@
 
 // Cold slow-path calling conventions for allocation & barrier fast paths:
 // - HELIX_BARRIER_SLOW_PATH: void slow paths (unaffected by LLVM D141020 %rax
-//   bug); preserve_most + cold on POSIX aarch64/x86_64 across all Clang versions.
+//   bug); preserve_most + cold on POSIX aarch64/x86_64 across all Clang
+//   versions.
 // - HELIX_ALLOC_SLOW_PATH: C-internal non-void alloc slow paths; preserve_most
 //   on POSIX aarch64 or x86_64 Clang >= 17, cold otherwise.
 // - HELIX_LVB_SLOW_PATH: cross-.bc/.c non-void read barriers; preserve_most
@@ -180,7 +181,8 @@ static inline size_t Helix_AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-// Hide cross-TU Helix runtime helpers from shared-library dynamic symbol tables.
+// Hide cross-TU Helix runtime helpers from shared-library dynamic symbol
+// tables.
 #ifndef HELIX_INTERNAL
 #if defined(_WIN32)
 #define HELIX_INTERNAL

@@ -226,7 +226,8 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldLvbCopyQueue;
 
     // -------------------------------------------------------------------------
-    // Cache-line isolated evacuation byte counters & free-space estimate metrics
+    // Cache-line isolated evacuation byte counters & free-space estimate
+    // metrics
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
     atomic_uint_fast64_t youngEvacCopiedBytes;
@@ -505,8 +506,7 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
 void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
-                                uint32_t csetCount,
-                                uint32_t pinnedYoungCount);
+                                uint32_t csetCount, uint32_t pinnedYoungCount);
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);
 
 // Object allocation APIs.

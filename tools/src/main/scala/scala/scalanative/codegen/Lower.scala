@@ -34,7 +34,6 @@ private[scalanative] object Lower {
     defn => impl.onDefn(defn).asInstanceOf[nir.Defn.Define]
   }
 
-
   private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
     import meta._
     import meta.layouts.{ArrayHeader, ClassRtti, ITable, Rtti}
@@ -2724,10 +2723,12 @@ private[scalanative] object Lower {
             )
           }
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicLoadNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _)
+            if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicLoadNames.contains) =>
           genHelixAtomicLoadWrap(genVal(buf, args.head))
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicStoreNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _)
+            if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicStoreNames.contains) =>
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
@@ -2758,7 +2759,8 @@ private[scalanative] object Lower {
             buf.let(n, nir.Op.Copy(rawRet), unwind)
           }
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicCasNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _)
+            if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicCasNames.contains) =>
           val name = externName(global).get
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs(0)

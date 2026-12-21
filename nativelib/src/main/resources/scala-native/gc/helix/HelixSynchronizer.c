@@ -703,8 +703,7 @@ static void prepareFork(void) {
     // flags/queues/csetTable/cyclePinned, and completes deferred reclamation.
 }
 
-static void afterForkParent(void) {
-}
+static void afterForkParent(void) {}
 
 static void afterForkChild(void) {
     mutex_init(&synchronizerLock);

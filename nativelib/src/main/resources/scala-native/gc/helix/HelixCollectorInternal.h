@@ -26,13 +26,15 @@
 //   - Written concurrently by mutators (HelixBarrier_MarkCardsRange) whenever
 //     a reference store updates a card in an Old / Humongous / Survivor region.
 //   - Swapped in O(1) strictly inside STW:
-//       * Init-Young STW swaps cardTable <-> cardSnapshot (helixSwapCardTablesSTW).
+//       * Init-Young STW swaps cardTable <-> cardSnapshot
+//       (helixSwapCardTablesSTW).
 //       * Phase 4.3->4.4 STW swaps cardTable <-> oldGroupDrainCards
 //         (helixSwapCardTableWithDrainSTW).
 //   - Cleared on reclaimed regions by HelixHeap_ClearRegionMetadata.
 //
 // cardSnapshot (idle Young-GC scan buffer):
-//   - Zero-invariant between Young GC cycles (cleared by helix_workerYoungEvac as
+//   - Zero-invariant between Young GC cycles (cleared by helix_workerYoungEvac
+//   as
 //     cards are consumed and unconditionally cleared per reclaimed region).
 //   - Owned exclusively by Young GC workers outside STW during Young evac.
 //   - Also receives To-Space copy card marks during Old Phase 4.2 worker evac
@@ -42,13 +44,16 @@
 //   - Dirtied by mutators when oldGcActive == true (acquired load in
 //     HelixBarrier_MarkCardsRange) and by Old Phase 4.2 worker copies.
 //   - Consumed/cleared by Old Group ref-update and card-merge phases.
-//   - Unconditionally cleared per reclaimed region in HelixHeap_ClearRegionMetadata
+//   - Unconditionally cleared per reclaimed region in
+//   HelixHeap_ClearRegionMetadata
 //     because concurrent Young GCs pass clearOldTables=false.
 //
 // oldGroupDrainCards (Phase 4.3->4.4 concurrent pre-drain buffer):
 //   - Zero-invariant while idle; swapped into cardTable strictly inside STW
-//     so helix_workerOldMergeCards can scan & merge mutator-dirtied cards outside STW.
-//   - Unconditionally cleared per reclaimed region in HelixHeap_ClearRegionMetadata.
+//     so helix_workerOldMergeCards can scan & merge mutator-dirtied cards
+//     outside STW.
+//   - Unconditionally cleared per reclaimed region in
+//   HelixHeap_ClearRegionMetadata.
 //
 // Key Invariants:
 //   - oldGcActive: set with release before Old Phase 1, read with acquire by
@@ -263,11 +268,10 @@ static INLINE void visitObjectPreciseSlots(HelixHeap *heap, Object *obj,
 // Linear O(N) scan of Young TLAB-slice objects overlapping [rangeStart,
 // rangeEnd) inside a HELIX_REGION_YOUNG region (whose allocBitmap stores
 // 512B-aligned TLAB-slice anchor bits rather than per-object bits).
-HELIX_INTERNAL void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
-                                uintptr_t rangeStart, uintptr_t rangeEnd,
-                                uintptr_t scanLimit, bool includeSoftReferent,
-                                HelixSlotVisitMode mode,
-                                HelixSlotVisitor visitor, void *ctx);
+HELIX_INTERNAL void helix_scanYoungRangePreciseSlots(
+    HelixHeap *heap, uint32_t rIdx, uintptr_t rangeStart, uintptr_t rangeEnd,
+    uintptr_t scanLimit, bool includeSoftReferent, HelixSlotVisitMode mode,
+    HelixSlotVisitor visitor, void *ctx);
 
 // Iterate every valid published object overlapping 512B card `cardIdx`,
 // invoking `visitor` on all precise reference slots falling inside that card.
@@ -303,8 +307,9 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
 
     if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
         HELIX_BM_FULL) {
-        helix_scanYoungRangePreciseSlots(heap, rIdx, cardStart, cardEnd, scanLimit,
-                                   includeSoftReferent, mode, visitor, ctx);
+        helix_scanYoungRangePreciseSlots(heap, rIdx, cardStart, cardEnd,
+                                         scanLimit, includeSoftReferent, mode,
+                                         visitor, ctx);
         return;
     }
 
@@ -426,59 +431,80 @@ typedef enum HelixMutatorGcOp {
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void);
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldPlab(void);
 HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
-HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap, int32_t refKind);
+HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap,
+                                                   int32_t refKind);
 
 // Shared core evacuation & special-object helpers (HelixCollector.c).
 HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
-                           HelixAllocBuffer *youngPlab,
-                           HelixAllocBuffer *oldPlab, YoungSlotCtx *youngCtx,
-                           bool inOldPhase4EvacWorker, bool *outWonCopy);
-HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator);
-HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator);
-HELIX_INTERNAL void helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
-                           HelixRootFilter filter, int32_t filterGroupId,
-                           HelixRootObjectCallback onObj, void *userCtx);
-HELIX_INTERNAL void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
-                                     bool pruneDeadOld);
-HELIX_INTERNAL void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap, HelixRegion *r);
-HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
-                                const uint32_t *regionIds,
-                                uint32_t regionCount);
-HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap, uint32_t rIdx);
-HELIX_INTERNAL void helix_scanSpecialConservativeRange(void *rawCtx, void *low, void *high);
-HELIX_INTERNAL void helix_scanObjectConservativeFields(HelixHeap *heap, Object *obj, bool pinRegions,
-                                  bool allowObjectTracer, bool skipAboveTams,
-                                  HelixRootFilter filter, int32_t filterGroupId,
-                                  HelixRootObjectCallback onObj, void *userCtx);
-HELIX_INTERNAL bool helix_collectFullSTWImpl(HelixHeap *heap, bool callerIsMutator,
-                        bool clearSoftRefs);
-HELIX_INTERNAL bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap, uint64_t expectedFullGcCount);
+                                                HelixAllocBuffer *youngPlab,
+                                                HelixAllocBuffer *oldPlab,
+                                                YoungSlotCtx *youngCtx,
+                                                bool inOldPhase4EvacWorker,
+                                                bool *outWonCopy);
+HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
+                                             bool callerIsMutator);
+HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,
+                                          bool callerIsMutator);
+HELIX_INTERNAL void
+helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
+                            HelixRootFilter filter, int32_t filterGroupId,
+                            HelixRootObjectCallback onObj, void *userCtx);
+HELIX_INTERNAL void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap,
+                                                          uint8_t csetTag,
+                                                          bool pruneDeadOld);
+HELIX_INTERNAL void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap,
+                                                          HelixRegion *r);
+HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
+                                                     uint8_t csetTag,
+                                                     const uint32_t *regionIds,
+                                                     uint32_t regionCount);
+HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
+                                                                uint32_t rIdx);
+HELIX_INTERNAL void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
+                                                       void *high);
+HELIX_INTERNAL void helix_scanObjectConservativeFields(
+    HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
+    bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,
+    HelixRootObjectCallback onObj, void *userCtx);
+HELIX_INTERNAL bool helix_collectFullSTWImpl(HelixHeap *heap,
+                                             bool callerIsMutator,
+                                             bool clearSoftRefs);
+HELIX_INTERNAL bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
+                                                  uint64_t expectedFullGcCount);
 
 // Young GC domain (HelixYoungGC.c).
 HELIX_INTERNAL void helix_workerYoungWeakProc(HelixHeap *heap);
 HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap);
-HELIX_INTERNAL bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator);
-HELIX_INTERNAL bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
-                          uint32_t youngR, uint32_t freeR);
-HELIX_INTERNAL void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator);
+HELIX_INTERNAL bool helix_collectYoungImpl(HelixHeap *heap,
+                                           bool callerIsMutator);
+HELIX_INTERNAL bool helix_shouldTriggerYoungGC(const HelixHeap *heap,
+                                               uint32_t committed,
+                                               uint32_t youngR, uint32_t freeR);
+HELIX_INTERNAL void helix_servicePendingYoungDuringOld(HelixHeap *heap,
+                                                       bool callerIsMutator);
 
 // Old Mark & RSet build domain (HelixOldMark.c).
 HELIX_INTERNAL void helix_pauseOldMarkWorkers(HelixHeap *heap);
 HELIX_INTERNAL void helix_resumeOldMarkWorkers(HelixHeap *heap);
-HELIX_INTERNAL void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
-                    HelixLocalStack *youngStack, HelixLocalStack *oldWeakStack,
-                    HelixLocalSpanQueue *localSpans, bool verifiedObjectStart);
+HELIX_INTERNAL void
+helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
+                     HelixLocalStack *youngStack, HelixLocalStack *oldWeakStack,
+                     HelixLocalSpanQueue *localSpans, bool verifiedObjectStart);
 HELIX_INTERNAL void helix_workerOldResolveYoungRoots(HelixHeap *heap);
 typedef struct OldMarkRootCtx {
     HelixLocalStack *stack;
     HelixLocalStack *youngStack;
     HelixLocalSpanQueue *spans;
 } OldMarkRootCtx;
-HELIX_INTERNAL void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj, void *ctx);
-HELIX_INTERNAL void helix_workerOldMark(HelixHeap *heap, bool recordCRDT, bool allowObjectTracer,
-                   bool pinConservative, bool isConcurrent, bool isParallel);
-HELIX_INTERNAL void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT);
+HELIX_INTERNAL void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj,
+                                              void *ctx);
+HELIX_INTERNAL void helix_workerOldMark(HelixHeap *heap, bool recordCRDT,
+                                        bool allowObjectTracer,
+                                        bool pinConservative, bool isConcurrent,
+                                        bool isParallel);
+HELIX_INTERNAL void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap,
+                                                          bool recordCRDT);
 HELIX_INTERNAL void helix_workerOldBuildRSet(HelixHeap *heap);
 
 // Old Group Evac & Ref-Update domain (HelixOldEvac.c).

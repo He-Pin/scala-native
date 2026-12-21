@@ -61,7 +61,6 @@ void helix_resumeOldMarkWorkers(HelixHeap *heap) {
     helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
-
 // =============================================================================
 // Phase Implementation: Group-wise Concurrent Old GC
 // with Green Tea 8 KiB Page-Centric + SIMD Marking
@@ -108,10 +107,10 @@ static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
 }
 
 void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
-                           HelixLocalStack *youngStack,
-                           HelixLocalStack *oldWeakStack,
-                           HelixLocalSpanQueue *localSpans,
-                           bool verifiedObjectStart) {
+                          HelixLocalStack *youngStack,
+                          HelixLocalStack *oldWeakStack,
+                          HelixLocalSpanQueue *localSpans,
+                          bool verifiedObjectStart) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return;
     uintptr_t rawAddr = (uintptr_t)obj;
@@ -182,8 +181,8 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
         HelixLocalStack_Push(dstStack, (void *)obj);
 
         Rtti *rtti = HelixObject_RttiFromHeader(h);
-        if (UNLIKELY(
-                helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti)))) {
+        if (UNLIKELY(helix_shouldDeferReferenceKind(
+                heap, Rtti_ReferenceKind(rtti)))) {
             if (oldWeakStack != NULL) {
                 HelixLocalStack_Push(oldWeakStack, (void *)obj);
             } else {
@@ -199,8 +198,8 @@ void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj, void *ctx) {
     // obj was already verified as an exact object start by
     // HelixHeap_FindObjectContaining; avoid materializing whole Young regions
     // inside Init-Mark STW.
-    helix_markObjectLive(heap, obj, rctx->stack, rctx->youngStack, NULL, rctx->spans,
-                   true);
+    helix_markObjectLive(heap, obj, rctx->stack, rctx->youngStack, NULL,
+                         rctx->spans, true);
 }
 
 static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
@@ -249,7 +248,7 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         return;
 
     helix_markObjectLive(heap, target, stack, youngStack, weakStack, localSpans,
-                   false);
+                         false);
 
     // CRDT Piggyback: record outgoing cross-region
     // reference at 512B card granularity while marking.
@@ -359,9 +358,9 @@ static INLINE size_t scanOldMarkObject(
 
     oldMarkVisitObjectPrecise(heap, obj, rtti, !deferRef, stack, youngStack,
                               weakStack, localSpans, recordCRDT, rIdx);
-    helix_scanObjectConservativeFields(heap, obj, pinConservative, allowObjectTracer,
-                                 isConcurrent, HELIX_ROOT_FILTER_ALL, -1,
-                                 helix_oldMarkRootCallback, rootCtx);
+    helix_scanObjectConservativeFields(
+        heap, obj, pinConservative, allowObjectTracer, isConcurrent,
+        HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, rootCtx);
     return sz;
 }
 
@@ -510,7 +509,7 @@ void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
             Object *obj = HelixHeap_FindObjectContaining(heap, word);
             if (obj != NULL) {
                 helix_markObjectLive(heap, obj, &stack, &youngStack, &weakStack,
-                               &localSpans, true);
+                                     &localSpans, true);
             }
         }
         HelixWorkQueue_RecycleChunk(&heap->oldMarkRawYoungRoots, chunk);
@@ -523,8 +522,8 @@ void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
 }
 
 void helix_workerOldMark(HelixHeap *heap, bool recordCRDT,
-                          bool allowObjectTracer, bool pinConservative,
-                          bool isConcurrent, bool isParallel) {
+                         bool allowObjectTracer, bool pinConservative,
+                         bool isConcurrent, bool isParallel) {
     if (isConcurrent) {
         enterOldMarkWorker(heap);
     }
@@ -568,15 +567,16 @@ void helix_workerOldMark(HelixHeap *heap, bool recordCRDT,
                 if (UNLIKELY(HelixObject_IsForwardedWord(hCheck)))
                     continue;
                 Rtti *rtti = HelixObject_RttiFromHeader(hCheck);
-                bool includeSoft =
-                    !helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti));
+                bool includeSoft = !helix_shouldDeferReferenceKind(
+                    heap, Rtti_ReferenceKind(rtti));
                 uint32_t srcRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
                 oldMarkVisitObjectPrecise(heap, obj, rtti, includeSoft, &stack,
                                           &youngStack, &weakStack, &localSpans,
                                           recordCRDT, srcRIdx);
                 helix_scanObjectConservativeFields(
                     heap, obj, pinConservative, allowObjectTracer, isConcurrent,
-                    HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, &rootCtx);
+                    HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback,
+                    &rootCtx);
                 if (UNLIKELY(HelixObject_IsForwardedWord(
                         HelixObject_LoadHeaderAcquire(obj)))) {
                     // Forwarded mid-scan by co-running Young GC: re-visit
@@ -615,7 +615,8 @@ void helix_workerOldMark(HelixHeap *heap, bool recordCRDT,
         if (satb != NULL) {
             for (size_t i = 0; i < satb->count; i++) {
                 helix_markObjectLive(heap, (Object *)satb->items[i], &stack,
-                               &youngStack, &weakStack, &localSpans, false);
+                                     &youngStack, &weakStack, &localSpans,
+                                     false);
             }
             HelixWorkQueue_RecycleChunk(&heap->satbQueue, satb);
             continue;
@@ -741,8 +742,9 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue)) {
             progress = true;
             helix_workerOldMark(heap, recordCRDT, /*allowObjectTracer=*/true,
-                          /*pinConservative=*/false, /*isConcurrent=*/false,
-                          /*isParallel=*/false);
+                                /*pinConservative=*/false,
+                                /*isConcurrent=*/false,
+                                /*isParallel=*/false);
         }
     }
 }
@@ -831,34 +833,36 @@ void helix_workerOldBuildRSet(HelixHeap *heap) {
                     continue;
                 }
                 if (entry != HELIX_CRDT_OVERFLOW) {
-                // Fast path: translate up to 2 recorded region IDs directly to
-                // group-wise remembered sets WITHOUT scanning the card!
-                // Include intra-group cross-region targets (g == srcGroup,
-                // r != srcRegion) so regions pinned out of Group g at
-                // Init-Group-g still have their references into evacuated
-                // peers updated in Phase 4.3.
-                uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
-                uint16_t lane1 = (uint16_t)(entry >> 16);
-                if (lane0 != HELIX_CRDT_LANE_EMPTY) {
-                    uint32_t r0 = (uint32_t)(lane0 - 1U);
-                    if (r0 < committed && r0 != srcRegion) {
-                        int8_t g0 = atomic_load_explicit(
-                            &heap->regions[r0].groupId, memory_order_acquire);
-                        if (g0 >= 0) {
-                            HelixBitmap_SetAtomic(&heap->groupRSets[g0], c);
+                    // Fast path: translate up to 2 recorded region IDs directly
+                    // to group-wise remembered sets WITHOUT scanning the card!
+                    // Include intra-group cross-region targets (g == srcGroup,
+                    // r != srcRegion) so regions pinned out of Group g at
+                    // Init-Group-g still have their references into evacuated
+                    // peers updated in Phase 4.3.
+                    uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
+                    uint16_t lane1 = (uint16_t)(entry >> 16);
+                    if (lane0 != HELIX_CRDT_LANE_EMPTY) {
+                        uint32_t r0 = (uint32_t)(lane0 - 1U);
+                        if (r0 < committed && r0 != srcRegion) {
+                            int8_t g0 =
+                                atomic_load_explicit(&heap->regions[r0].groupId,
+                                                     memory_order_acquire);
+                            if (g0 >= 0) {
+                                HelixBitmap_SetAtomic(&heap->groupRSets[g0], c);
+                            }
                         }
                     }
-                }
-                if (lane1 != HELIX_CRDT_LANE_EMPTY) {
-                    uint32_t r1 = (uint32_t)(lane1 - 1U);
-                    if (r1 < committed && r1 != srcRegion) {
-                        int8_t g1 = atomic_load_explicit(
-                            &heap->regions[r1].groupId, memory_order_acquire);
-                        if (g1 >= 0) {
-                            HelixBitmap_SetAtomic(&heap->groupRSets[g1], c);
+                    if (lane1 != HELIX_CRDT_LANE_EMPTY) {
+                        uint32_t r1 = (uint32_t)(lane1 - 1U);
+                        if (r1 < committed && r1 != srcRegion) {
+                            int8_t g1 =
+                                atomic_load_explicit(&heap->regions[r1].groupId,
+                                                     memory_order_acquire);
+                            if (g1 >= 0) {
+                                HelixBitmap_SetAtomic(&heap->groupRSets[g1], c);
+                            }
                         }
                     }
-                }
                 } else {
                     // Slow path (-1 overflow): scan this card clamped to the
                     // region's Phase 1 TAMS (already loaded above).
@@ -871,6 +875,5 @@ void helix_workerOldBuildRSet(HelixHeap *heap) {
         }
     }
 }
-
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

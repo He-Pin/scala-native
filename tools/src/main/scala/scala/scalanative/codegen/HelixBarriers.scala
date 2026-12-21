@@ -2,8 +2,7 @@
 package scala.scalanative
 package codegen
 
-/** Helix GC barrier IR constants, signatures, safepoint-free dataflow state,
- *  and shared barrier lowering predicates extracted from [[Lower]].
+/** Helix GC barrier IR constants, signatures, safepoint-free dataflow state, and shared barrier lowering predicates extracted from [[Lower]].
  */
 private[scalanative] object HelixBarriers {
   private def Extern(id: String): nir.Global.Member =
