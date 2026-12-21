@@ -68,8 +68,9 @@ typedef struct HelixRegion {
     // start).
     uint32_t humongousSpan;
 
-    // Intrusive free-list next index (UINT32_MAX = none).
-    uint32_t nextFree;
+    // Reserved 32-bit slot (preserves exact 64-byte HelixRegion layout now that
+    // free regions are tracked via flat lowest-address bitmaps in HelixHeap).
+    uint32_t reserved0;
 
     // High-water mark of potentially dirty bytes [base, dirtyLimit) from prior
     // lifecycles. Bytes in [dirtyLimit, end) are guaranteed OS-zeroed; mutator
@@ -83,8 +84,8 @@ typedef struct HelixRegion {
     // 2 = full per-object allocBitmap populated.
     _Atomic(uint8_t) bitmapState;
 
-    // Physical page decay state (protected by heap->regionLock while on
-    // freeListHead): HELIX_REGION_DECAY_{DIRTY,MUZZY,CLEAN}.
+    // Physical page decay state (protected by heap->regionLock while FREE in
+    // freeHotBitmap/freeColdBitmap): HELIX_REGION_DECAY_{DIRTY,MUZZY,CLEAN}.
     uint8_t decayState;
 } HelixRegion;
 

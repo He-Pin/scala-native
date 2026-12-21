@@ -187,7 +187,15 @@ typedef struct HelixHeap {
     // re-growing tail-shrunk regions preserves their dirtyLimit & decayState.
     uint32_t highWaterCommitted;
     mutex_t regionLock;
-    uint32_t freeListHead;
+    // Lowest-address first-fit flat bitmaps over [0..maxRegions) (protected by
+    // regionLock; jemalloc fb.h + pac.c dirty->muzzy/clean priority):
+    // - freeHotBitmap:  FREE regions in HELIX_REGION_DECAY_DIRTY (allocated
+    //                   first by lowest region ID for TLB/cache warmth).
+    // - freeColdBitmap: FREE regions in MUZZY/CLEAN (allocated once hot is
+    //                   empty, keeping high-address tails clear for shrink).
+    uint64_t *freeHotBitmap;
+    uint64_t *freeColdBitmap;
+    uint32_t freeBitmapWords;
     _Atomic(uint32_t) freeRegionCount;
     _Atomic(uint32_t) youngRegionCount;
     _Atomic(uint32_t) oldRegionCount;

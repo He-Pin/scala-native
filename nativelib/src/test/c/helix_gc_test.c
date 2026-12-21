@@ -3243,7 +3243,8 @@ test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
     assert(atomic_load_explicit(&r->dirtyLimit, memory_order_acquire) >=
            copyEnd);
 
-    // Free and immediately recycle the exact same region (freeListHead is LIFO)
+    // Free and immediately recycle the exact same region (lowest-address hot
+    // bitmap picks this DIRTY region before untouched CLEAN startup regions)
     // as a HELIX_REGION_YOUNG region via mutator TLAB allocation.
     HelixHeap_FreeRegion(&helixHeap, rId);
     assert(atomic_load_explicit(&r->dirtyLimit, memory_order_acquire) >=
@@ -5224,6 +5225,19 @@ static NOINLINE void test_clone_barrier_weak_reference(void) {
 
 static _Atomic(uintptr_t) tPinnedWrRoot;
 
+static NOINLINE uint32_t setupPinnedWeakTarget(_Atomic(uintptr_t) *wrRoot,
+                                               size_t *outWrCard) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *target = allocNode(77001);
+    uint32_t targetR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+    TestWeakRef *wr = (TestWeakRef *)atomic_load(wrRoot);
+    wr->referent = (Object *)target;
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&wr->referent,
+                                sizeof(uintptr_t));
+    *outWrCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&wr->referent);
+    return targetR;
+}
+
 static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
     printf("[Regression] Old WeakRef -> pinned Young keeps card dirty...\n");
     quiesceBgGcBegin();
@@ -5238,16 +5252,12 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
     HelixCollector_CollectYoung(&helixHeap, true);
     HelixCollector_CollectYoung(&helixHeap, true);
     HelixCollector_CollectYoung(&helixHeap, true);
-    wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
 
-    // Allocate a Young target in a fresh region and point Old wr -> target.
-    HelixMutatorThread_RetireBuffers(currentMutatorThread);
-    TestNode *target = allocNode(77001);
-    uint32_t targetR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
-    wr->referent = (Object *)target;
-    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&wr->referent,
-                                sizeof(uintptr_t));
-    size_t wrCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&wr->referent);
+    // Allocate a Young target in a separate NOINLINE frame so UBSan/debug
+    // stack spills cannot conservatively pin `targetR` after unpinning.
+    size_t wrCard = 0;
+    uint32_t targetR = setupPinnedWeakTarget(&tPinnedWrRoot, &wrCard);
+    scrubStackFrame();
 
     // Pin target's region with oldGcActive=true so Round 1 excludes it from
     // Young CSet without in-place tenuring (state stays YOUNG_SURVIVOR).
@@ -5255,8 +5265,6 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
         atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire);
     atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
     HelixRegion_AddPermanentPin(&helixHeap.regions[targetR]);
-    target = NULL;
-    scrubStackFrame();
     HelixCollector_CollectYoung(&helixHeap, true);
     atomic_store_explicit(&helixHeap.oldGcActive, prevOldActive,
                           memory_order_release);
@@ -6779,6 +6787,161 @@ static void test_striped_active_region_pool_and_anti_orphan_race(void) {
            deltaRegions);
 }
 
+// =============================================================================
+// Test 39: Lowest-Address First-Fit Free Bitmaps (Hot/Cold) & Cross-Word Run
+// =============================================================================
+static void verifyFreeBitmapInvariants(void) {
+    mutex_lock(&helixHeap.regionLock);
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t totalPop = 0U;
+    for (uint32_t w = 0; w < helixHeap.freeBitmapWords; w++) {
+        uint64_t h = helixHeap.freeHotBitmap[w];
+        uint64_t c = helixHeap.freeColdBitmap[w];
+        assert((h & c) == 0ULL);
+        totalPop += (uint32_t)__builtin_popcountll(h | c);
+    }
+    assert(totalPop == atomic_load_explicit(&helixHeap.freeRegionCount,
+                                            memory_order_acquire));
+    for (uint32_t i = 0; i < committed; i++) {
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[i].state, memory_order_relaxed);
+        bool inHot =
+            (helixHeap.freeHotBitmap[i >> 6] & (1ULL << (i & 63U))) != 0ULL;
+        bool inCold =
+            (helixHeap.freeColdBitmap[i >> 6] & (1ULL << (i & 63U))) != 0ULL;
+        if (st == HELIX_REGION_FREE) {
+            assert(inHot != inCold);
+        } else {
+            assert(!inHot && !inCold);
+        }
+    }
+    mutex_unlock(&helixHeap.regionLock);
+}
+
+static void test_lowest_address_free_bitmaps_and_humongous_run(void) {
+    printf("[Test 39] Lowest-Address First-Fit Free Bitmaps (Hot/Cold) & "
+           "Cross-Word Humongous Run...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    verifyFreeBitmapInvariants();
+
+    // 1. Allocate 10 regions, dirty them, and free in scrambled order.
+    //    Lowest-address first-fit must re-allocate them in strict ascending ID
+    //    order (unlike LIFO free lists) while preferring hot over cold.
+    uint32_t ids[10];
+    for (int i = 0; i < 10; i++) {
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+        assert(r != NULL);
+        uintptr_t base =
+            HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, r->id);
+        atomic_store_explicit(&r->top, base + 4096U, memory_order_release);
+        ids[i] = r->id;
+    }
+    // Sort expected ascending IDs, free in scrambled order.
+    uint32_t sorted[10];
+    memcpy(sorted, ids, sizeof(sorted));
+    for (int i = 0; i < 10; i++) {
+        for (int j = i + 1; j < 10; j++) {
+            if (sorted[j] < sorted[i]) {
+                uint32_t tmp = sorted[i];
+                sorted[i] = sorted[j];
+                sorted[j] = tmp;
+            }
+        }
+    }
+    int scramble[10] = {9, 2, 7, 0, 5, 8, 1, 6, 3, 4};
+    for (int i = 0; i < 10; i++) {
+        HelixHeap_FreeRegion(&helixHeap, ids[scramble[i]]);
+    }
+    verifyFreeBitmapInvariants();
+
+    // Re-allocate 10 regions: every popped ID must strictly equal sorted[i]!
+    // Wait: other lower-ID hot regions from earlier tests could also be in
+    // freeHotBitmap, so verify strictly monotonic ascending order <= sorted[i]!
+    uint32_t reIds[10];
+    for (int i = 0; i < 10; i++) {
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+        assert(r != NULL);
+        reIds[i] = r->id;
+        if (i > 0) {
+            assert(reIds[i] > reIds[i - 1]);
+        }
+        assert(reIds[i] <= sorted[i]);
+    }
+    for (int i = 0; i < 10; i++) {
+        HelixHeap_FreeRegion(&helixHeap, reIds[i]);
+    }
+    verifyFreeBitmapInvariants();
+
+    // 2. Cross-word (64-bit boundary: regions 62..66) Humongous contiguous run:
+    //    grow to 80 regions, occupy every region in [0..61], then allocate a
+    //    5-region Humongous span -> must land at exact cross-word run [62..66].
+    uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+    if (comm < 80U) {
+        assert(HelixHeap_TryGrow(&helixHeap, 80U - comm));
+    }
+    uint32_t held[64];
+    uint32_t heldCount = 0U;
+    uint32_t highHeld[128];
+    uint32_t highHeldCount = 0U;
+    const uint64_t low62Mask = (1ULL << 62) - 1ULL;
+    for (;;) {
+        mutex_lock(&helixHeap.regionLock);
+        uint64_t lowFree =
+            (helixHeap.freeHotBitmap[0] | helixHeap.freeColdBitmap[0]) &
+            low62Mask;
+        mutex_unlock(&helixHeap.regionLock);
+        if (lowFree == 0ULL)
+            break;
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+        assert(r != NULL);
+        if (r->id < 62U) {
+            held[heldCount++] = r->id;
+        } else {
+            highHeld[highHeldCount++] = r->id;
+        }
+    }
+    for (uint32_t i = 0; i < highHeldCount; i++) {
+        HelixHeap_FreeRegion(&helixHeap, highHeld[i]);
+    }
+    // Now every region in [0..61] is occupied (either held or pinned/reserved);
+    // regions [62..79] are FREE, spanning the w=0/w=1 64-bit word boundary!
+    HelixRegion *hum = HelixHeap_AllocHumongousRegions(&helixHeap, 5U);
+    assert(hum != NULL);
+    assert(hum->id == 62U);
+    assert(hum->humongousSpan == 5U);
+    verifyFreeBitmapInvariants();
+
+    HelixHeap_FreeHumongous(&helixHeap, hum->id);
+    for (uint32_t i = 0; i < heldCount; i++) {
+        HelixHeap_FreeRegion(&helixHeap, held[i]);
+    }
+    verifyFreeBitmapInvariants();
+
+    // 3. With lowest-address packing, all high-tail regions are FREE so
+    //    HelixHeap_TryShrinkTail must cleanly shrink committedRegions back to
+    //    minHeapSize!
+    uint32_t minKeep =
+        (uint32_t)(helixHeap.minHeapSize >> helixHeap.regionShift);
+    uint32_t beforeShrink = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t shrank = HelixHeap_TryShrinkTail(&helixHeap);
+    uint32_t afterShrink = HelixHeap_CommittedRegions(&helixHeap);
+    assert(shrank > 0U);
+    assert(afterShrink == beforeShrink - shrank);
+    assert(afterShrink == minKeep);
+    verifyFreeBitmapInvariants();
+
+    quiesceBgGcEnd();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (strict ascending hot-first pop, cross-word [62..66] "
+           "5-region Humongous run, tail shrunk %u->%u == minKeep)\n",
+           beforeShrink, afterShrink);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -6855,6 +7018,7 @@ int main(void) {
     test_resumed_vt_prune_table_shrink_and_tail_decay();
     test_power_of_2_work_chunks_and_medium_tlab_bypass();
     test_striped_active_region_pool_and_anti_orphan_race();
+    test_lowest_address_free_bitmaps_and_humongous_run();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
