@@ -6,6 +6,11 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <stdint.h>
+#endif
+
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #elif defined(__FreeBSD__)
@@ -30,7 +35,53 @@ void scalanative_zone_stats(int64_t *stats) {
         stats[i] = atomic_load_explicit(&zoneStats[i], memory_order_relaxed);
 }
 
+#if defined(__linux__) && defined(__GLIBC__)
+typedef int (*sn_mallctl_fn)(const char *, void *, size_t *, void *, size_t);
+
+static sn_mallctl_fn resolveJemallocMallctl(void) {
+    static _Atomic(int) state = 0; // 0=uninit, 1=probing, 2=ready
+    static _Atomic(uintptr_t) cached = 0;
+    if (atomic_load_explicit(&state, memory_order_acquire) == 2) {
+        return (sn_mallctl_fn)atomic_load_explicit(&cached,
+                                                   memory_order_relaxed);
+    }
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        sn_mallctl_fn fn = (sn_mallctl_fn)dlsym(RTLD_DEFAULT, "mallctl");
+        atomic_store_explicit(&cached, (uintptr_t)fn, memory_order_relaxed);
+        atomic_store_explicit(&state, 2, memory_order_release);
+        return fn;
+    }
+    return (sn_mallctl_fn)dlsym(RTLD_DEFAULT, "mallctl");
+}
+#endif
+
 bool scalanative_native_heap_usage(int64_t *used, int64_t *committed) {
+#if defined(__linux__) && defined(__GLIBC__)
+    sn_mallctl_fn jemalloc_mallctl = resolveJemallocMallctl();
+    if (jemalloc_mallctl != NULL) {
+        uint64_t epoch = 1;
+        size_t sz = sizeof(epoch);
+        size_t allocated = 0;
+        size_t allocatedSz = sizeof(allocated);
+        if (jemalloc_mallctl("epoch", &epoch, &sz, &epoch, sz) == 0 &&
+            jemalloc_mallctl("stats.allocated", &allocated, &allocatedSz, NULL,
+                             0) == 0 &&
+            allocated > 0) {
+            size_t resident = allocated;
+            size_t residentSz = sizeof(resident);
+            if (jemalloc_mallctl("stats.resident", &resident, &residentSz, NULL,
+                                 0) != 0 ||
+                resident < allocated) {
+                resident = allocated;
+            }
+            *used = (int64_t)allocated;
+            *committed = (int64_t)resident;
+            return true;
+        }
+    }
+#endif
 #if defined(__APPLE__)
     malloc_statistics_t stats;
     malloc_zone_statistics(NULL, &stats); // all zones
