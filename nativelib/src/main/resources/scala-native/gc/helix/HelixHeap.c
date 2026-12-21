@@ -2859,6 +2859,7 @@ Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
     if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
         HELIX_BM_FULL) {
         uintptr_t p = HelixHeap_AddrForGranule(heap, foundGranule);
+        size_t lastWord = foundGranule >> 6;
         while (p <= alignedAddr && p < regionTop) {
             const Object *curObj = (const Object *)p;
             uintptr_t h = HelixObject_LoadHeaderAcquire(curObj);
@@ -2866,7 +2867,19 @@ Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
                 return NULL;
             }
             size_t sz = helixSafeAlignedObjectSize(curObj, h);
+            size_t g = HelixHeap_GranuleIndex(heap, p);
+            size_t wIdx = g >> 6;
+            // Cache one valid object-start anchor per 512B bitmap word crossed
+            // and the matched object start itself so subsequent conservative
+            // scans hit O(1) instead of re-walking the whole TLAB slice.
+            if (wIdx != lastWord) {
+                HelixBitmap_SetAtomic(&heap->allocBitmap, g);
+                lastWord = wIdx;
+            }
             if (addr < p + sz) {
+                if (g != foundGranule) {
+                    HelixBitmap_SetAtomic(&heap->allocBitmap, g);
+                }
                 return (Object *)curObj;
             }
             p += sz;
