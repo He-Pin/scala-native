@@ -177,6 +177,21 @@ NOINLINE void HelixSynchronizer_FlushStatsOnExit(void) {
     mutex_unlock(&helixStwStatsIoLock);
 }
 
+static void lockSynchronizerSafely(void) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL && !HelixMutatorThread_IsAtSafepoint(self)) {
+        while (!mutex_tryLock(&synchronizerLock)) {
+            Synchronizer_yield();
+        }
+    } else {
+        mutex_lock(&synchronizerLock);
+    }
+#else
+    mutex_lock(&synchronizerLock);
+#endif
+}
+
 bool HelixSynchronizer_OpenStatsFile(const char *path) {
     if (path == NULL || path[0] == '\0')
         return false;
@@ -188,8 +203,25 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
     fprintf(f, "event_type,phase,start_ns,ttsp_ns,work_ns,time_ns\n");
     fflush(f);
 
+    if (atomic_load_explicit(&helixStwStatsEnabled, memory_order_acquire)) {
+        HelixStwRecord prevTail[HELIX_STW_STATS_BATCH];
+        size_t prevCount = 0;
+        lockSynchronizerSafely();
+        atomic_store_explicit(&helixStwStatsEnabled, false,
+                              memory_order_release);
+        prevCount = helixStwBufCount;
+        if (prevCount > 0) {
+            memcpy(prevTail, helixStwBuf, prevCount * sizeof(HelixStwRecord));
+            helixStwBufCount = 0;
+        }
+        helixCurStwRecording = false;
+        mutex_unlock(&synchronizerLock);
+        helixStwStatsWriteBatch(prevTail, prevCount);
+    }
+
     mutex_lock(&helixStwStatsIoLock);
     if (helixStwStatsFile != NULL) {
+        fflush(helixStwStatsFile);
         fclose(helixStwStatsFile);
     }
     helixStwStatsFile = f;
@@ -203,18 +235,7 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
         atexit(HelixSynchronizer_FlushStatsOnExit);
     }
 
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    MutatorThread *self = currentMutatorThread;
-    if (self != NULL && !HelixMutatorThread_IsAtSafepoint(self)) {
-        while (!mutex_tryLock(&synchronizerLock)) {
-            Synchronizer_yield();
-        }
-    } else {
-        mutex_lock(&synchronizerLock);
-    }
-#else
-    mutex_lock(&synchronizerLock);
-#endif
+    lockSynchronizerSafely();
     helixStwBufCount = 0;
     helixCurStwRecording = false;
     atomic_store_explicit(&helixStwStatsEnabled, true, memory_order_release);
