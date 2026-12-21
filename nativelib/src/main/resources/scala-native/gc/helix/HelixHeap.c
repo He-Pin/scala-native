@@ -243,6 +243,9 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
     commitCardRegionRange(heap, heap->oldGroupDrainCards, startRegion,
                           regionCount, sizeof(uint8_t),
                           "old group drain cards");
+    commitCardRegionRange(heap, heap->oldGroupCardSnapshot, startRegion,
+                          regionCount, sizeof(uint8_t),
+                          "old group card snapshot");
     if (heap->crdt.entries != NULL) {
         commitCardRegionRange(heap, (uint8_t *)heap->crdt.entries, startRegion,
                               regionCount, sizeof(uint32_t), "CRDT");
@@ -299,6 +302,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             heap->cardCount, "old delta cards");
         heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
             heap->cardCount, "old group drain cards");
+        heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
+            heap->cardCount, "old group card snapshot");
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
         void *crdtMem = reserveMetadataOrExit(crdtBytes, "CRDT");
@@ -503,10 +508,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     mutex_init(&heap->gcCycleLock);
     mutex_init(&heap->workerSpawnLock);
     mutex_init(&heap->taskDispatchLock);
-    mutex_init(&heap->evacAbortLock);
-    atomic_init(&heap->evacAbortState, HELIX_EVAC_NORMAL);
-    for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
-        atomic_init(&heap->evacCopierStripes[i].count, 0);
+    for (uint32_t d = 0; d < HELIX_EVAC_DOMAIN_COUNT; d++) {
+        mutex_init(&heap->evacAbortLock[d]);
+        atomic_init(&heap->evacAbortState[d], HELIX_EVAC_NORMAL);
+        for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
+            atomic_init(&heap->evacCopierStripes[d][i].count, 0);
+        }
     }
     mutex_init(&heap->specialObjectsLock);
     mutex_init(&heap->customRoots.lock);
@@ -534,12 +541,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldGcActive, false);
     atomic_init(&heap->oldMarkingActive, false);
     atomic_init(&heap->oldGroupEvacActive, false);
+    atomic_init(&heap->youngGcBlocked, false);
+    atomic_init(&heap->oldPhase4Preemptible, false);
+    atomic_init(&heap->oldPhase4PreemptRequested, false);
     atomic_init(&heap->chasingMode, false);
     atomic_init(&heap->currentOldGroup, -1);
     atomic_init(&heap->youngGcCount, 0);
     atomic_init(&heap->oldGcCount, 0);
     atomic_init(&heap->fullGcCount, 0);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
+    atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
     atomic_init(&heap->stalledMutators, 0);
     atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->youngPromotedBytes, 0);
@@ -596,6 +607,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->oldMarkPausedWorkers = 0;
     atomic_init(&heap->oldMarkWorkingWorkers, 0);
     atomic_init(&heap->taskCursor, 0);
+    atomic_init(&heap->oldPhase4Cursor, 0);
     atomic_init(&heap->youngCardCursor, 0);
     heap->youngCardLimit = 0;
     heap->youngEvacWorkUnits = 0U;
@@ -679,12 +691,14 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     mutex_init(&heap->gcCycleLock);
     mutex_init(&heap->workerSpawnLock);
     mutex_init(&heap->taskDispatchLock);
-    mutex_init(&heap->evacAbortLock);
-    atomic_store_explicit(&heap->evacAbortState, HELIX_EVAC_NORMAL,
-                          memory_order_relaxed);
-    for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
-        atomic_store_explicit(&heap->evacCopierStripes[i].count, 0,
+    for (uint32_t d = 0; d < HELIX_EVAC_DOMAIN_COUNT; d++) {
+        mutex_init(&heap->evacAbortLock[d]);
+        atomic_store_explicit(&heap->evacAbortState[d], HELIX_EVAC_NORMAL,
                               memory_order_relaxed);
+        for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
+            atomic_store_explicit(&heap->evacCopierStripes[d][i].count, 0,
+                                  memory_order_relaxed);
+        }
     }
     mutex_init(&heap->specialObjectsLock);
     mutex_init(&heap->customRoots.lock);
@@ -728,6 +742,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_relaxed) ||
+        atomic_load_explicit(&heap->youngGcBlocked, memory_order_relaxed) ||
         atomic_load_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
             memory_order_relaxed) != 0 ||
@@ -743,10 +758,14 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGroupEvacActive, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldPhase4Preemptible, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->currentOldGroup, -1, memory_order_relaxed);
-    atomic_store_explicit(&heap->evacAbortState, 0, memory_order_relaxed);
     atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
-                          0, memory_order_relaxed);
+                          HELIX_EVAC_ACTIVE_NONE, memory_order_relaxed);
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
         memory_order_relaxed);
@@ -790,8 +809,21 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                     }
                 }
             }
+            if (heap->oldGroupCardSnapshot != NULL) {
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->oldGroupCardSnapshot[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->oldGroupCardSnapshot[c] = 0;
+                    }
+                }
+            }
             if (heap->oldGroupDrainCards != NULL) {
-                memset(heap->oldGroupDrainCards, 0, activeCards);
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->oldGroupDrainCards[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->oldGroupDrainCards[c] = 0;
+                    }
+                }
             }
         }
     }
@@ -1244,6 +1276,9 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     }
     if (heap->oldGroupDrainCards != NULL) {
         memset(&heap->oldGroupDrainCards[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldGroupCardSnapshot != NULL) {
+        memset(&heap->oldGroupCardSnapshot[startCard], 0, cardsPerRegion);
     }
     if (heap->oldDeltaCards != NULL) {
         memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
@@ -1770,18 +1805,26 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded) {
         }
 
         if (oActive) {
-            // Co-running Young + Old GC: while Old GC is in Phase 1
-            // (Concurrent Mark), Phase 2 (Grouping), Phase 3 (RSet build), or
-            // between Phase 4 groups (no active Old Group CSet) and Young
-            // regions exist, co-run concurrent Young GC immediately to reclaim
-            // Young regions without stalling mutators.
-            if (!atomic_load_explicit(&heap->oldGroupEvacActive,
-                                      memory_order_acquire) &&
-                atomic_load_explicit(&heap->youngRegionCount,
+            // Co-running & Preemptive Young + Old GC: while Old GC is outside
+            // a STW transition (`!youngGcBlocked`) and Young regions exist,
+            // run full-core Young GC immediately; if Old Phase 4 is running
+            // a preemptible worker slice, signal preemption so Old yields at
+            // the next 64 KiB / card-batch boundary (~30us) and hands the
+            // worker pool to Young GC.
+            if (atomic_load_explicit(&heap->youngRegionCount,
                                      memory_order_acquire) > 0U) {
-                if (HelixCollector_CollectYoung(heap, true) &&
-                    hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
-                    break;
+                if (!atomic_load_explicit(&heap->youngGcBlocked,
+                                          memory_order_acquire)) {
+                    if (HelixCollector_CollectYoung(heap, true) &&
+                        hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
+                        break;
+                    }
+                } else if (atomic_load_explicit(&heap->oldPhase4Preemptible,
+                                                memory_order_acquire)) {
+                    atomic_store_explicit(&heap->bgRequestYoung, true,
+                                          memory_order_release);
+                    atomic_store_explicit(&heap->oldPhase4PreemptRequested,
+                                          true, memory_order_release);
                 }
             }
             waitBgProgressSlice(heap, 2000000L);

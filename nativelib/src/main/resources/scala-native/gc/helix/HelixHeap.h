@@ -146,6 +146,10 @@ typedef struct HelixHeap {
     // Swappable dirty-card drain buffer for concurrent Phase 4 pre-drain
     // before Finish-Group-g STW (zero-invariant outside active pre-drain).
     uint8_t *oldGroupDrainCards;
+    // Dedicated Old Group-g card snapshot swapped from active cardTable at
+    // Init-Group-g STW so preemptive Young GCs keep owning `cardSnapshot`
+    // independently while union-scanning `cardSnapshot | oldGroupCardSnapshot`.
+    uint8_t *oldGroupCardSnapshot;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
     // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte
@@ -197,13 +201,23 @@ typedef struct HelixHeap {
     atomic_bool youngGcActive;
     atomic_bool oldGcActive;
     atomic_bool oldMarkingActive;
+    // True while an Old Group-g CSet is armed or merging cards after
+    // Finish-Group-g (oldGroupCardSnapshot is live).
     atomic_bool oldGroupEvacActive;
+    // Admission gate blocking new Young GCs during STW transition boundaries
+    // and active Phase 4 worker slices (opened between slices on preemption).
+    atomic_bool youngGcBlocked;
+    // True while Old Group Phase 4.2/4.3/4.3b can yield at chunk boundaries
+    // for a full-core preemptive Young GC.
+    atomic_bool oldPhase4Preemptible;
+    atomic_bool oldPhase4PreemptRequested;
     atomic_bool chasingMode;
     atomic_int currentOldGroup;
     atomic_uint_fast64_t youngGcCount;
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
+    atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
     atomic_uint_fast64_t stalledMutators;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
@@ -278,13 +292,15 @@ typedef struct HelixHeap {
     int runningWorkersForTask;
     HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
     thread_t workerThreads[HELIX_MAX_GC_THREADS];
-    // Cache-line-striped TryInstallForwarding presence counters and emergency
-    // evacuation abort handshake (`copyMem == NULL`). Lock-free (no rwlock
-    // acquisition inside STW); guarantees no thread can install a forwarding
-    // word after any thread observes an un-forwarded object on evacuation OOM.
-    HelixEvacCopierStripe evacCopierStripes[HELIX_EVAC_COPIER_STRIPES];
-    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast8_t evacAbortState;
-    mutex_t evacAbortLock;
+    // Dual-domain cache-line-striped TryInstallForwarding presence counters
+    // and emergency evacuation abort handshakes (`copyMem == NULL`), isolated
+    // between YOUNG (0) and OLD (1) CSet domains so an abort on one side never
+    // pollutes the other domain's forwarding state machine.
+    HelixEvacCopierStripe evacCopierStripes[HELIX_EVAC_DOMAIN_COUNT]
+                                           [HELIX_EVAC_COPIER_STRIPES];
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        atomic_uint_fast8_t evacAbortState[HELIX_EVAC_DOMAIN_COUNT];
+    mutex_t evacAbortLock[HELIX_EVAC_DOMAIN_COUNT];
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
     // so co-running Young GC can safely rewrite and
@@ -304,6 +320,9 @@ typedef struct HelixHeap {
     // cursor so Young GC can co-run while Old GC holds taskDispatchLock.
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t taskCursor;
     size_t taskLimit;
+    // Persistent cursor for cursor-resumable preemptive Old Phase 4.2/4.3
+    // slices (survives preemption for full-core Young GC).
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t oldPhase4Cursor;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t youngCardCursor;
     size_t youngCardLimit;
     uint32_t youngEvacWorkUnits;
@@ -596,6 +615,9 @@ bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                size_t workUnits, bool useChasingThreads);
+void HelixHeap_RunParallelTaskResumable(HelixHeap *heap, HelixWorkerTask task,
+                                        size_t workUnits, size_t remainingUnits,
+                                        bool useChasingThreads);
 void HelixHeap_EnterChasingMode(HelixHeap *heap);
 void HelixHeap_LeaveChasingMode(HelixHeap *heap);
 void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld);

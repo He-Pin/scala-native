@@ -91,16 +91,37 @@ _Static_assert(
 static inline bool HelixRegion_IsPinned(const HelixRegion *r) {
     return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
                0 ||
-           atomic_load_explicit(&r->cyclePinned, memory_order_acquire) != 0;
+           atomic_load_explicit(&r->cyclePinned, memory_order_acquire) !=
+               HELIX_CYCLE_PIN_NONE;
+}
+
+static inline bool HelixRegion_IsPinnedForDomain(const HelixRegion *r,
+                                                 uint8_t domainMask) {
+    return atomic_load_explicit(&r->permanentPinCount, memory_order_acquire) >
+               0 ||
+           (atomic_load_explicit(&r->cyclePinned, memory_order_acquire) &
+            domainMask) != 0U;
 }
 
 static inline void HelixRegion_AddPermanentPin(HelixRegion *r) {
     atomic_fetch_add_explicit(&r->permanentPinCount, 1, memory_order_acq_rel);
 }
 
+static inline void HelixRegion_SetCyclePinMask(HelixRegion *r, uint8_t mask) {
+    atomic_fetch_or_explicit(&r->cyclePinned, mask, memory_order_acq_rel);
+}
+
+static inline void HelixRegion_ClearCyclePinMask(HelixRegion *r, uint8_t mask) {
+    atomic_fetch_and_explicit(&r->cyclePinned, (uint8_t)~mask,
+                              memory_order_acq_rel);
+}
+
 static inline void HelixRegion_SetCyclePinned(HelixRegion *r, bool pinned) {
-    atomic_store_explicit(&r->cyclePinned, pinned ? 1 : 0,
-                          memory_order_release);
+    atomic_store_explicit(
+        &r->cyclePinned,
+        pinned ? (HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP)
+               : HELIX_CYCLE_PIN_NONE,
+        memory_order_release);
 }
 
 static inline uintptr_t HelixRegion_Base(uintptr_t heapBase,

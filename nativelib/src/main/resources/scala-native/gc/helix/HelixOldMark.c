@@ -492,7 +492,7 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
 
 // Resolve deferred unmaterialized Young/Survivor root words captured by
 // Init-Old-Mark STW (HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) in parallel
-// outside STW while `oldGroupEvacActive == true` keeps Young regions fixed and
+// outside STW while `youngGcBlocked == true` keeps Young regions fixed and
 // pre-TAMS headers immutable.
 void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLocalStack stack;

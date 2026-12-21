@@ -29,10 +29,18 @@ typedef enum HelixRootFilter {
     // inside STW, and defer raw pointer words hitting unmaterialized
     // (HELIX_BM_ANCHORS_ONLY) Young/Survivor regions onto
     // `heap->oldMarkRawYoungRoots` for parallel resolution immediately after
-    // STW release (while `oldGroupEvacActive == true` keeps Young regions
+    // STW release (while `youngGcBlocked == true` keeps Young regions
     // fixed). Eliminates 64 KiB Young TLAB linear walks inside Init-Old-Mark.
     HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG = 3,
 } HelixRootFilter;
+
+static inline uint8_t HelixRoots_CyclePinMaskForFilter(HelixRootFilter filter) {
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY)
+        return HELIX_CYCLE_PIN_YOUNG;
+    if (filter == HELIX_ROOT_FILTER_OLD_GROUP)
+        return HELIX_CYCLE_PIN_OLD_GROUP;
+    return (uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+}
 
 // Scan all thread stacks, registers, customRoots, and dynamicRoots with all
 // mutators stopped at a safepoint.

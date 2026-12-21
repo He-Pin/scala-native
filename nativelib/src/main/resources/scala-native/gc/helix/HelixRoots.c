@@ -63,7 +63,7 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
             uintptr_t rTop =
                 atomic_load_explicit(&r->top, memory_order_relaxed);
             if (word < rTop) {
-                HelixRegion_SetCyclePinned(r, true);
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                 if (youngBits != NULL) {
                     youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
                 }
@@ -105,7 +105,9 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
     }
     if (ctx->pinRegions) {
         uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-        HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+        HelixRegion_SetCyclePinMask(
+            &heap->regions[objRIdx],
+            HelixRoots_CyclePinMaskForFilter(ctx->filter));
         if (ctx->useYoungBits && objRIdx < ctx->committed) {
             ctx->youngBits[objRIdx >> 6] &= ~(1ULL << (objRIdx & 63u));
         }
@@ -169,7 +171,7 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
                     uintptr_t rTop =
                         atomic_load_explicit(&r->top, memory_order_relaxed);
                     if (val < rTop) {
-                        HelixRegion_SetCyclePinned(r, true);
+                        HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                         if (youngBits != NULL) {
                             youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
                         }
@@ -208,7 +210,7 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
             uintptr_t rTop =
                 atomic_load_explicit(&r->top, memory_order_relaxed);
             if (val < rTop) {
-                HelixRegion_SetCyclePinned(r, true);
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
                 if (youngBits != NULL) {
                     youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
                 }

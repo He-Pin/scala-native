@@ -231,15 +231,20 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         while (!atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
             bool reqYoung = atomic_load_explicit(&heap->bgRequestYoung,
                                                  memory_order_acquire);
-            bool oldGroupBusy = atomic_load_explicit(&heap->oldGroupEvacActive,
+            bool youngBlocked = atomic_load_explicit(&heap->youngGcBlocked,
                                                      memory_order_acquire);
             bool reqOldFallback =
                 !heap->oldBgThreadStarted &&
                 atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire);
-            if ((reqYoung && !oldGroupBusy) || reqOldFallback) {
+            if ((reqYoung && !youngBlocked) || reqOldFallback) {
                 break;
             }
-            if (reqYoung && oldGroupBusy) {
+            if (reqYoung && youngBlocked) {
+                if (atomic_load_explicit(&heap->oldPhase4Preemptible,
+                                         memory_order_acquire)) {
+                    atomic_store_explicit(&heap->oldPhase4PreemptRequested,
+                                          true, memory_order_release);
+                }
                 helix_cond_wait(&heap->bgDoneCond, &heap->bgLock);
             } else {
                 helix_cond_wait(&heap->bgWakeCond, &heap->bgLock);
@@ -250,7 +255,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
             break;
         }
         bool doYoung = false;
-        if (!atomic_load_explicit(&heap->oldGroupEvacActive,
+        if (!atomic_load_explicit(&heap->youngGcBlocked,
                                   memory_order_acquire)) {
             doYoung = atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                memory_order_acq_rel);
@@ -390,6 +395,12 @@ void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
         !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
         atomic_store_explicit(&heap->bgRequestYoung, true,
                               memory_order_release);
+        if (atomic_load_explicit(&heap->oldPhase4Preemptible,
+                                 memory_order_acquire) &&
+            atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
+            atomic_store_explicit(&heap->oldPhase4PreemptRequested, true,
+                                  memory_order_release);
+        }
         notifyYoung = true;
     }
     if (needOld &&
@@ -561,6 +572,15 @@ void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
     }
     heap->taskLimit = workUnits;
     helix_dispatchTaskLocked(heap, task, workUnits, useChasingThreads);
+    mutex_unlock(&heap->taskDispatchLock);
+}
+
+void HelixHeap_RunParallelTaskResumable(HelixHeap *heap, HelixWorkerTask task,
+                                        size_t workUnits, size_t remainingUnits,
+                                        bool useChasingThreads) {
+    mutex_lock(&heap->taskDispatchLock);
+    heap->taskLimit = workUnits;
+    helix_dispatchTaskLocked(heap, task, remainingUnits, useChasingThreads);
     mutex_unlock(&heap->taskDispatchLock);
 }
 

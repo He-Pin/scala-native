@@ -106,6 +106,29 @@
 #define HELIX_FORWARDING_TAG ((uintptr_t)0x3ULL)
 #define HELIX_FORWARDING_MASK (~((uintptr_t)0x3ULL))
 
+// Dual-domain evacActive bitmask (stored in HelixBarrierState.evacActive;
+// Lower.scala & C fast paths check `evacActive != 0` with zero ABI change).
+#define HELIX_EVAC_ACTIVE_NONE ((uint8_t)0x0U)
+#define HELIX_EVAC_ACTIVE_YOUNG ((uint8_t)0x1U)
+#define HELIX_EVAC_ACTIVE_OLD ((uint8_t)0x2U)
+
+// Dual-domain cyclePinned bitmask (stored in HelixRegion.cyclePinned;
+// preserves sizeof(HelixRegion) == 64).
+#define HELIX_CYCLE_PIN_NONE ((uint8_t)0x0U)
+#define HELIX_CYCLE_PIN_YOUNG ((uint8_t)0x1U)
+#define HELIX_CYCLE_PIN_OLD_GROUP ((uint8_t)0x2U)
+
+// Dual-domain evacuation abort isolation (YOUNG vs OLD CSet).
+#define HELIX_EVAC_DOMAIN_YOUNG 0U
+#define HELIX_EVAC_DOMAIN_OLD 1U
+#define HELIX_EVAC_DOMAIN_COUNT 2U
+
+// Phase 4.2 chunk granularity for cursor-resumable preemptive Old Group evac:
+// 64 KiB slices bound preemption latency to <50us even on 128 MB regions while
+// improving multi-worker load balance on uneven live-density regions.
+#define HELIX_OLD_EVAC_CHUNK_SHIFT 16U
+#define HELIX_OLD_EVAC_CHUNK_SIZE ((size_t)1U << HELIX_OLD_EVAC_CHUNK_SHIFT)
+
 // Card granularity: 512 bytes (shared by CRDT and Young/Old remembered sets).
 #define HELIX_CARD_SHIFT 9
 #define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)

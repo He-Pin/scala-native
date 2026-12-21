@@ -34,11 +34,19 @@
 //
 // cardSnapshot (idle Young-GC scan buffer):
 //   - Zero-invariant between Young GC cycles (cleared by helix_workerYoungEvac
-//   as
-//     cards are consumed and unconditionally cleared per reclaimed region).
+//     as cards are consumed and unconditionally cleared per reclaimed region).
 //   - Owned exclusively by Young GC workers outside STW during Young evac.
-//   - Also receives To-Space copy card marks during Old Phase 4.2 worker evac
-//     so post-Group Old-to-Young refs are preserved without forcing STW rescan.
+//
+// oldGroupCardSnapshot (idle Old-Group-g scan buffer):
+//   - Zero-invariant outside active Old Group-g evacuation (swapped from
+//     cardTable at Init-Group-g STW via
+//     helixSwapCardTableWithOldGroupSnapshotSTW, merged & cleared by
+//     helix_workerOldMergeCards after Finish-Group-g STW, and cleared per
+//     reclaimed region in HelixHeap_ClearRegionMetadata).
+//   - Receives To-Space copy card marks during Old Phase 4.2 worker evac and
+//     Phase 4.3b LVB drain.
+//   - Read-only union-scanned by preemptive Young GCs alongside cardSnapshot
+//     (Young GC clears ONLY cardSnapshot, never oldGroupCardSnapshot).
 //
 // oldDeltaCards (Old GC concurrent delta card table):
 //   - Dirtied by mutators when oldGcActive == true (acquired load in
@@ -84,6 +92,8 @@ typedef struct YoungSlotCtx {
     bool keepCardDirty;
     bool markSlotCardDirectly;
     size_t lastDirtyCard;
+    bool oldGcActive;
+    bool oldGroupEvacActive;
     bool oldMarkingActive;
     HelixLocalStack *youngStack;
     HelixLocalStack *youngWeakStack;
@@ -103,6 +113,19 @@ static inline void helixSwapCardTablesSTW(HelixHeap *heap) {
     uint8_t *prevActive = heap->cardTable;
     heap->cardTable = heap->cardSnapshot;
     heap->cardSnapshot = prevActive;
+    scalanative_GC_helix_card_table = heap->cardTable;
+    scalanative_GC_helix_card_table_bias =
+        (uint8_t *)((uintptr_t)heap->cardTable -
+                    (heap->heapBase >> HELIX_CARD_SHIFT));
+}
+
+// O(1) swap of the active mutator `cardTable` with the zero-invariant
+// `oldGroupCardSnapshot` buffer strictly inside Init-Group-g STW so preemptive
+// Young GCs keep owning `cardSnapshot` independently.
+static inline void helixSwapCardTableWithOldGroupSnapshotSTW(HelixHeap *heap) {
+    uint8_t *prevActive = heap->cardTable;
+    heap->cardTable = heap->oldGroupCardSnapshot;
+    heap->oldGroupCardSnapshot = prevActive;
     scalanative_GC_helix_card_table = heap->cardTable;
     scalanative_GC_helix_card_table_bias =
         (uint8_t *)((uintptr_t)heap->cardTable -
@@ -273,6 +296,67 @@ HELIX_INTERNAL void helix_scanYoungRangePreciseSlots(
     uintptr_t scanLimit, bool includeSoftReferent, HelixSlotVisitMode mode,
     HelixSlotVisitor visitor, void *ctx);
 
+// Preemptive Young GC card scan hitting an armed HELIX_CSET_OLD region:
+// if `srcObj` is already a forwarded shell in Old From-Space, redirect the
+// card's relative byte interval [loOff, hiOff) onto the canonical Old To-Space
+// copy `copy` and dirty `copy`'s own card on surviving Young refs (covers both
+// normal objects and cross-card reference arrays without leaking stale refs).
+static INLINE void
+visitCardObjectInOldCSetForYoung(HelixHeap *heap, Object *srcObj,
+                                 uintptr_t cardStart, uintptr_t cardEnd,
+                                 bool checkOverlap, bool includeSoftReferent,
+                                 HelixSlotVisitor visitor, void *ctx) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(srcObj);
+    if (UNLIKELY(h == 0))
+        return;
+    if (HelixObject_IsForwardedWord(h)) {
+        Object *copy =
+            HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(h));
+        if (!HelixHeap_ContainsPtr(heap, copy))
+            return;
+        uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
+        if (UNLIKELY(ch == 0 || HelixObject_IsForwardedWord(ch)))
+            return;
+        size_t sz = HelixObject_SizeFromHeader(copy, ch);
+        uintptr_t srcAddr = (uintptr_t)srcObj;
+        if (checkOverlap && srcAddr + sz <= cardStart)
+            return;
+        size_t loOff =
+            (cardStart > srcAddr) ? (size_t)(cardStart - srcAddr) : 0U;
+        size_t hiOff = (cardEnd > srcAddr) ? (size_t)(cardEnd - srcAddr) : 0U;
+        if (hiOff > sz)
+            hiOff = sz;
+        if (loOff >= hiOff)
+            return;
+        YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
+        bool savedDirect = false;
+        size_t savedLastCard = SIZE_MAX;
+        if (yctx != NULL) {
+            savedDirect = yctx->markSlotCardDirectly;
+            savedLastCard = yctx->lastDirtyCard;
+            yctx->markSlotCardDirectly = true;
+            yctx->lastDirtyCard = SIZE_MAX;
+        }
+        uintptr_t copyAddr = (uintptr_t)copy;
+        visitObjectPreciseSlotsRange(heap, copy, copyAddr + loOff,
+                                     copyAddr + hiOff, includeSoftReferent,
+                                     HELIX_VISIT_YOUNG_CARD, visitor, ctx);
+        if (yctx != NULL) {
+            yctx->markSlotCardDirectly = savedDirect;
+            yctx->lastDirtyCard = savedLastCard;
+        }
+        return;
+    }
+    if (checkOverlap) {
+        size_t sz = HelixObject_SizeFromHeader(srcObj, h);
+        if ((uintptr_t)srcObj + sz <= cardStart)
+            return;
+    }
+    visitObjectPreciseSlotsRange(heap, srcObj, cardStart, cardEnd,
+                                 includeSoftReferent, HELIX_VISIT_YOUNG_CARD,
+                                 visitor, ctx);
+}
+
 // Iterate every valid published object overlapping 512B card `cardIdx`,
 // invoking `visitor` on all precise reference slots falling inside that card.
 // When `scanLimit != 0`, stop scanning at `scanLimit` (e.g. snapshotted `tams`
@@ -323,8 +407,13 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
     if (cardEnd > regionTop)
         cardEnd = regionTop;
 
+    bool isOldCSetForYoung =
+        (mode == HELIX_VISIT_YOUNG_CARD && st == HELIX_REGION_OLD &&
+         atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                              memory_order_relaxed) == HELIX_CSET_OLD);
     bool filterLiveOld =
-        (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE && st == HELIX_REGION_OLD);
+        (st == HELIX_REGION_OLD) &&
+        (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE || isOldCSetForYoung);
     uintptr_t oldTams =
         filterLiveOld ? atomic_load_explicit(&r->tams, memory_order_acquire)
                       : 0;
@@ -340,13 +429,19 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
                 (Object *)HelixHeap_AddrForGranule(heap, prevGranule);
             if (!filterLiveOld || (uintptr_t)prevObj >= oldTams ||
                 HelixBitmap_Test(&heap->liveBitmap, prevGranule)) {
-                uintptr_t h = HelixObject_LoadHeaderAcquire(prevObj);
-                if (LIKELY(h != 0) && !HelixObject_IsForwardedWord(h)) {
-                    size_t sz = HelixObject_SizeFromHeader(prevObj, h);
-                    if ((uintptr_t)prevObj + sz > cardStart) {
-                        visitObjectPreciseSlotsRange(
-                            heap, prevObj, cardStart, cardEnd,
-                            includeSoftReferent, mode, visitor, ctx);
+                if (UNLIKELY(isOldCSetForYoung)) {
+                    visitCardObjectInOldCSetForYoung(
+                        heap, prevObj, cardStart, cardEnd, true,
+                        includeSoftReferent, visitor, ctx);
+                } else {
+                    uintptr_t h = HelixObject_LoadHeaderAcquire(prevObj);
+                    if (LIKELY(h != 0) && !HelixObject_IsForwardedWord(h)) {
+                        size_t sz = HelixObject_SizeFromHeader(prevObj, h);
+                        if ((uintptr_t)prevObj + sz > cardStart) {
+                            visitObjectPreciseSlotsRange(
+                                heap, prevObj, cardStart, cardEnd,
+                                includeSoftReferent, mode, visitor, ctx);
+                        }
                     }
                 }
             }
@@ -354,8 +449,9 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
     }
 
     // 2. Visit all objects starting inside [cardStart, cardEnd).
-    // During Old Phase 3/4, skip dead pre-TAMS Old objects directly via
-    // liveBitmap so dead Old slots never scan or resurrect dead Group-g graphs.
+    // During Old Phase 3/4 (and preemptive Young scans of HELIX_CSET_OLD),
+    // skip dead pre-TAMS Old objects directly via liveBitmap so dead Old slots
+    // never scan or resurrect dead Group-g graphs.
     size_t curGranule = cardStartGranule;
     size_t endGranule = HelixHeap_GranuleIndex(heap, cardEnd);
     size_t found = 0;
@@ -365,9 +461,15 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
         while (HelixBitmap_FindNextSet(&heap->liveBitmap, curGranule,
                                        splitGranule, &found)) {
             Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-            visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
-                                         includeSoftReferent, mode, visitor,
-                                         ctx);
+            if (UNLIKELY(isOldCSetForYoung)) {
+                visitCardObjectInOldCSetForYoung(heap, obj, cardStart, cardEnd,
+                                                 false, includeSoftReferent,
+                                                 visitor, ctx);
+            } else {
+                visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
+                                             includeSoftReferent, mode, visitor,
+                                             ctx);
+            }
             curGranule = found + 1;
         }
         curGranule = splitGranule;
@@ -375,8 +477,15 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
     while (HelixBitmap_FindNextSet(&heap->allocBitmap, curGranule, endGranule,
                                    &found)) {
         Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-        visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
-                                     includeSoftReferent, mode, visitor, ctx);
+        if (UNLIKELY(isOldCSetForYoung)) {
+            visitCardObjectInOldCSetForYoung(heap, obj, cardStart, cardEnd,
+                                             false, includeSoftReferent,
+                                             visitor, ctx);
+        } else {
+            visitObjectPreciseSlotsRange(heap, obj, cardStart, cardEnd,
+                                         includeSoftReferent, mode, visitor,
+                                         ctx);
+        }
         curGranule = found + 1;
     }
 }
