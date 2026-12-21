@@ -404,7 +404,7 @@ private[codegen] abstract class AbstractCodeGen(
   /** The type of the global, which it refers to as a dependency. */
   protected final def lookup(n: nir.Global.Member): nir.Type =
     if (isConstName(n)) constTypes(n)
-    else if (coldThrowStubMembers.contains(n)) nir.Type.Function(Nil, nir.Type.Unit)
+    else if (coldThrowStubMembers.contains(n)) coldThrowStubMembers(n)
     else {
       touch(n)
       env(n) match {
@@ -451,7 +451,7 @@ private[codegen] abstract class AbstractCodeGen(
       functionDeclaration(
         mn,
         nir.Attrs.None.withInlineHint(nir.Attr.NoInline),
-        nir.Type.Function(Nil, nir.Type.Unit)
+        coldThrowStubMembers(n)
       )
     else env(n) match {
       case nir.Defn.Var(_, _, ty, _) =>
@@ -643,22 +643,22 @@ private[codegen] abstract class AbstractCodeGen(
   private var inColdThrowStub: Boolean = false
   private var currentModuleId: String = "0"
   private val coldThrowStubs =
-    mutable.LinkedHashMap.empty[String, (nir.Global.Member, Seq[nir.Inst])]
+    mutable.LinkedHashMap.empty[String, (nir.Global.Member, nir.Type.Function, Seq[nir.Inst])]
   private val coldThrowStubMembers =
-    mutable.HashSet.empty[nir.Global.Member]
+    mutable.HashMap.empty[nir.Global.Member, nir.Type.Function]
 
   private def emitColdThrowStubs(): Unit = {
     if (coldThrowStubs.nonEmpty) {
       inColdThrowStub = true
       try {
-        coldThrowStubs.valuesIterator.foreach { case (stubMember, stubInsts) =>
+        coldThrowStubs.valuesIterator.foreach { case (stubMember, stubSig, stubInsts) =>
           val mn = mangled(stubMember)
           if (!generated.contains(mn)) {
             implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
             val stubDefn = nir.Defn.Define(
               nir.Attrs.None.withInlineHint(nir.Attr.NoInline),
               stubMember,
-              nir.Type.Function(Nil, nir.Type.Unit),
+              stubSig,
               stubInsts
             )
             val id = genFunctionDefn(stubDefn, stubInsts, nir.Fresh(stubInsts), DebugInfo.empty)
@@ -688,13 +688,6 @@ private[codegen] abstract class AbstractCodeGen(
       }
     }
 
-    def valLocalsOk(v: nir.Val, defined: mutable.HashSet[Long]): Boolean = v match {
-      case nir.Val.Local(id, _) => defined.contains(id.id)
-      case nir.Val.StructValue(vals) => vals.forall(valLocalsOk(_, defined))
-      case nir.Val.ArrayValue(_, vals) => vals.forall(valLocalsOk(_, defined))
-      case _ => true
-    }
-
     def normVal(v: nir.Val, ren: mutable.HashMap[Long, Int]): String = v match {
       case nir.Val.Local(id, _) => s"%${ren(id.id)}"
       case other                => other.show
@@ -708,11 +701,33 @@ private[codegen] abstract class AbstractCodeGen(
           case _: nir.Inst.Unreachable =>
             val body = b.insts.init
             val defined = mutable.HashSet.empty[Long]
+            var freePrim: Option[nir.Val.Local] = None
             var ok = true
             var nonLeafCalls = 0
             var endsWithThrow = false
             val ren = mutable.HashMap.empty[Long, Int]
             val keyBuf = new StringBuilder
+
+            def valLocalsOk(v: nir.Val, defd: mutable.HashSet[Long]): Boolean = v match {
+              case loc @ nir.Val.Local(id, ty) =>
+                if (defd.contains(id.id)) true
+                else if (ty.isInstanceOf[nir.Type.PrimitiveKind] && !isRefKindLocal(ty) && ty != nir.Type.Unit) {
+                  freePrim match {
+                    case None =>
+                      freePrim = Some(loc)
+                      ren(id.id) = ren.size
+                      keyBuf.append(s"p:${ren(id.id)}:${ty.show};")
+                      true
+                    case Some(prev) if prev.id == id =>
+                      true
+                    case _ =>
+                      false
+                  }
+                } else false
+              case nir.Val.StructValue(vals)   => vals.forall(valLocalsOk(_, defd))
+              case nir.Val.ArrayValue(_, vals) => vals.forall(valLocalsOk(_, defd))
+              case _                           => true
+            }
 
             var i = 0
             while (i < body.length && ok) {
@@ -774,15 +789,19 @@ private[codegen] abstract class AbstractCodeGen(
 
             if (ok && endsWithThrow && nonLeafCalls >= 2) {
               val key = keyBuf.toString
-              val (stubMember, _) = coldThrowStubs.getOrElseUpdate(
+              val argsList: List[nir.Val] = freePrim.toList
+              val paramTys: List[nir.Type] = freePrim.map(_.ty).toList
+              val stubSig = nir.Type.Function(paramTys, nir.Type.Unit)
+              val (stubMember, _, _) = coldThrowStubs.getOrElseUpdate(
                 key, {
                   val idx = coldThrowStubs.size
                   val sym = s"__sn_cold_throw_${currentModuleId}_${idx}"
                   val member = nir.Global.Top(sym).member(nir.Sig.Extern(sym))
-                  coldThrowStubMembers += member
-                  val stubEntry = nir.Inst.Label(nir.Fresh(b.insts)(), Nil)
+                  coldThrowStubMembers(member) = stubSig
+                  val entryParams = freePrim.toList
+                  val stubEntry = nir.Inst.Label(nir.Fresh(b.insts)(), entryParams)
                   val stubBody = stubEntry +: b.insts.toVector
-                  (member, stubBody)
+                  (member, stubSig, stubBody)
                 }
               )
               val callId = b.insts.head.asInstanceOf[nir.Inst.Let].id
@@ -790,9 +809,9 @@ private[codegen] abstract class AbstractCodeGen(
                 nir.Inst.Let(
                   callId,
                   nir.Op.Call(
-                    nir.Type.Function(Nil, nir.Type.Unit),
+                    stubSig,
                     nir.Val.Global(stubMember, nir.Type.Ptr),
-                    Nil
+                    argsList
                   ),
                   nir.Next.None
                 ),
