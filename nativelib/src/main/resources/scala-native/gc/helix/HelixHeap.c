@@ -631,11 +631,19 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     }
     case HELIX_TASK_RECLAIM_REGIONS:
         return clampUsefulThreads(workUnits > 0 ? ((workUnits + 7U) / 8U) : 1U);
-    case HELIX_TASK_YOUNG_EVAC:
-        if (workUnits == 0U &&
-            HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) == 0U)
-            return 1;
-        return HELIX_MAX_GC_THREADS;
+    case HELIX_TASK_YOUNG_EVAC: {
+        // Scale worker count with actual Young work (cset + pinned Young
+        // regions + queued root chunks) plus a 4 MiB/worker (8192 cards) floor
+        // so large Old/pinned heaps still parallelize card scanning.
+        size_t regionUnits = (size_t)heap->youngEvacWorkUnits;
+        size_t qChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
+        size_t cardUnits =
+            workUnits > 0U ? ((workUnits + 8191U) / 8192U) : 0U;
+        size_t units = regionUnits + qChunks;
+        if (cardUnits > units)
+            units = cardUnits;
+        return clampUsefulThreads(units);
+    }
     case HELIX_TASK_OLD_MARK:
     case HELIX_TASK_FULL_MARK:
         if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
@@ -720,8 +728,11 @@ void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
     mutex_unlock(&heap->taskDispatchLock);
 }
 
-void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards) {
+void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
+                                uint32_t csetCount,
+                                uint32_t pinnedYoungCount) {
     heap->youngCardLimit = snapshotCards;
+    heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (mutex_tryLock(&heap->taskDispatchLock)) {
         dispatchTaskLocked(heap, HELIX_TASK_YOUNG_EVAC, snapshotCards, false);
@@ -1013,6 +1024,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->taskCursor, 0);
     atomic_init(&heap->youngCardCursor, 0);
     heap->youngCardLimit = 0;
+    heap->youngEvacWorkUnits = 0U;
     heap->youngReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
     heap->oldReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
     if (heap->youngReclaimIds == NULL || heap->oldReclaimIds == NULL) {

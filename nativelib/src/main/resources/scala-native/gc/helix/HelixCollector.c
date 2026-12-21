@@ -2365,6 +2365,7 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
             maxYoungCSet = 4U;
     }
     uint32_t csetCount = 0;
+    uint32_t pinnedYoungCount = 0;
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
@@ -2385,6 +2386,7 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
                 memset(&heap->cardTable[startCard], 1, usedCards);
             }
             if (HelixRegion_IsPinned(r)) {
+                pinnedYoungCount++;
                 uint8_t curAge =
                     atomic_load_explicit(&r->age, memory_order_relaxed);
                 uint8_t nextAge = curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
@@ -2459,7 +2461,8 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // -------------------------------------------------------------------------
     // Concurrent Single-Phase Mark-and-Copy & Reference Updating
     // -------------------------------------------------------------------------
-    HelixHeap_RunYoungEvacTask(heap, snapshotCards);
+    HelixHeap_RunYoungEvacTask(heap, snapshotCards, csetCount,
+                               pinnedYoungCount);
 
     // If co-running with Old Phase 1 Concurrent Mark, pause workerOldMark
     // threads OUTSIDE STW before Finish-Young and pre-rewrite non-CSet /

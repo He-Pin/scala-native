@@ -304,6 +304,7 @@ typedef struct HelixHeap {
     size_t taskLimit;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t youngCardCursor;
     size_t youngCardLimit;
+    uint32_t youngEvacWorkUnits;
     // Scratch lists & parallel dispatch state for O(1)-STW deferred concurrent
     // region reclamation outside STW (eliminates O(HeapSize) memset in STW).
     uint32_t *youngReclaimIds;
@@ -502,7 +503,9 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                         HelixRegionState newState);
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
-void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards);
+void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
+                                uint32_t csetCount,
+                                uint32_t pinnedYoungCount);
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);
 
 // Object allocation APIs.
