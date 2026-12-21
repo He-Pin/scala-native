@@ -749,6 +749,12 @@ __attribute__((unused)) static void resumeThreads(void) {
 
 #ifdef _WIN32
 static HANDLE threadSuspensionEvent;
+#elif defined(__linux__)
+// Lock-free single-epoch private futex for flag-poll mode: avoids mprotect
+// TLB shootdown IPIs on park and avoids pthread_cond_broadcast mutex contention
+// on STW release.
+static _Atomic(uint32_t) g_helixResumeEpoch = 0;
+static _Atomic(uint32_t) g_helixResumeWaiters = 0;
 #else
 static struct {
     pthread_mutex_t lock;
@@ -760,6 +766,28 @@ static void waitForResumption(MutatorThread *selfThread) {
     (void)selfThread;
 #ifdef _WIN32
     WaitForSingleObject(threadSuspensionEvent, INFINITE);
+#elif defined(__linux__)
+    int savedErrno = errno;
+    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                memory_order_acquire)) {
+        uint32_t epoch =
+            atomic_load_explicit(&g_helixResumeEpoch, memory_order_acquire);
+        atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_seq_cst);
+        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                  memory_order_acquire) ||
+            atomic_load_explicit(&g_helixResumeEpoch, memory_order_acquire) !=
+                epoch) {
+            atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
+                                      memory_order_relaxed);
+            continue;
+        }
+        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAIT_PRIVATE, (int)epoch,
+                NULL, NULL, 0);
+        atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_relaxed);
+    }
+    errno = savedErrno;
 #else
     pthread_mutex_lock(&threadSuspension.lock);
     while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
@@ -775,6 +803,9 @@ static void suspendThreads(void) {
     ResetEvent(threadSuspensionEvent);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
+#elif defined(__linux__)
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
+                          memory_order_release);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
@@ -783,11 +814,21 @@ static void suspendThreads(void) {
 #endif
 }
 
-static void resumeThreads(void) {
+__attribute__((unused)) static void resumeThreads(void) {
 #ifdef _WIN32
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     SetEvent(threadSuspensionEvent);
+#elif defined(__linux__)
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
+                          memory_order_release);
+    atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
+    uint32_t waiters =
+        atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
+    if (waiters > 0U) {
+        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
+                NULL, NULL, 0);
+    }
 #else
     pthread_mutex_lock(&threadSuspension.lock);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
@@ -813,13 +854,13 @@ static void afterForkParent(void) {
 static void afterForkChild(void) {
     mutex_init(&synchronizerLock);
     helixStwStatsAfterForkChild();
-#ifndef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+#if !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(__linux__)
     pthread_mutex_init(&threadSuspension.lock, NULL);
     pthread_cond_init(&threadSuspension.resume, NULL);
 #endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_relaxed);
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+#if defined(__linux__)
     atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
 #endif
     atomic_store_explicit(&HelixSynchronizer_lifecycleWaiters, 0,
@@ -868,7 +909,7 @@ void HelixSynchronizer_Init(void) {
     threadSuspensionEvent = CreateEvent(NULL, true, false, NULL);
     if (threadSuspensionEvent == NULL)
         exit(1);
-#else
+#elif !defined(__linux__)
     if (pthread_mutex_init(&threadSuspension.lock, NULL) != 0 ||
         pthread_cond_init(&threadSuspension.resume, NULL) != 0) {
         exit(1);
@@ -1048,8 +1089,10 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
         }
     }
 #endif
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+#if defined(__linux__)
+#ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+#endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
@@ -1095,7 +1138,7 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     }
     helixCurStwRecording = false;
     mutex_unlock(&synchronizerLock);
-#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+#if defined(__linux__)
     // Issue FUTEX_WAKE_PRIVATE strictly after releasing both MutatorThreads
     // read lock and synchronizerLock so woken mutators never immediately block
     // on locks still held by a preempted GC thread.
