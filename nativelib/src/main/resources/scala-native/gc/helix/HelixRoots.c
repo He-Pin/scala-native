@@ -588,7 +588,8 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
         const bool trackBd = ctx->bdYoung;
         const int fbMode = g_fbMode;
         for (uint8_t *cur = alignedFrom; cur < limit; cur += sizeof(word_t)) {
-            uintptr_t val = *(uintptr_t *)cur;
+            uintptr_t val;
+            __builtin_memcpy(&val, cur, sizeof(val));
             uintptr_t off = val - heapBase;
             if (off < heapSpan) {
                 if (trackBd) g_rootsBD.heapHits++;
@@ -643,7 +644,8 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
     }
 
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
-        uintptr_t val = *(uintptr_t *)cur;
+        uintptr_t val;
+        __builtin_memcpy(&val, cur, sizeof(val));
         if (HelixHeap_ContainsAddr(ctx->heap, val)) {
             if (ctx->bdYoung) g_rootsBD.heapHits++;
             if (g_fbMode == 1) g_fbProf.fbHeapHits++;
