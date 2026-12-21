@@ -17,6 +17,125 @@ import scala.scalanative.util.{unreachable, unsupported}
 import scala.scalanative.{linker, nir}
 
 private[codegen] object AbstractCodeGen {
+  @volatile private[llvm] var helixPureLeafCallees: Set[nir.Global.Member] = Set.empty
+  @volatile private[llvm] var helixThrowOnlyLeafCallees: Set[nir.Global.Member] = Set.empty
+
+  def computeHelixLeafCallees(assembly: Seq[nir.Defn]): Unit = {
+    val strict = mutable.HashSet.empty[nir.Global.Member]
+    val throwOnly = mutable.HashSet.empty[nir.Global.Member]
+    val candidates = mutable.ArrayBuffer.empty[(nir.Global.Member, nir.Defn.Define, Boolean)]
+
+    def isUnsafeOp(op: nir.Op): Boolean = op match {
+      case _: nir.Op.Module | _: nir.Op.Classalloc | _: nir.Op.Arrayalloc |
+           _: nir.Op.Box | _: nir.Op.Method | _: nir.Op.Dynmethod =>
+        true
+      case _ => false
+    }
+    def isMaybeThrowOp(op: nir.Op): Boolean = op match {
+      case _: nir.Op.Fieldload | _: nir.Op.Fieldstore |
+           _: nir.Op.Arrayload | _: nir.Op.Arraystore |
+           _: nir.Op.Arraylength | _: nir.Op.As | _: nir.Op.Unbox |
+           _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Load | _: nir.Op.Store =>
+        true
+      case _ => false
+    }
+    def isAllowedRuntimeLeaf(m: nir.Global.Member): Boolean = {
+      val nm = m.sig.mangle
+      nm.startsWith("llvm.") ||
+        nm.startsWith("scalanative_GC_helix_load_barrier") ||
+        nm.startsWith("scalanative_GC_helix_satb_") ||
+        nm.startsWith("scalanative_GC_helix_card_") ||
+        nm.startsWith("scalanative_GC_helix_pin") ||
+        nm.startsWith("scalanative_GC_helix_identity_hash_code") ||
+        nm.startsWith("scalanative_GC_helix_atomic_cas_intptr") ||
+        nm.startsWith("scalanative_GC_helix_weak_ref_") ||
+        nm.startsWith("scalanative_atomic_") ||
+        nm == "scalanative_currentThread" ||
+        nm == "scalanative_currentThreadInfo" ||
+        nm == "scalanative_currentNativeThread" ||
+        nm == "scalanative_currentLockStack" ||
+        nm == "scalanative_setCurrentLockStack" ||
+        nm == "scalanative_currentOSThreadId" ||
+        nm == "scalanative_assignCurrentThread" ||
+        nm == "scalanative_is_static_object" ||
+        nm == "scalanative_errno" ||
+        nm == "scalanative_set_errno" ||
+        nm == "scalanative_StackOverflowGuards_check" ||
+        nm == "memcpy" || nm == "memmove" || nm == "memset" ||
+        nm == "memcmp" || nm == "strlen" || nm == "strcmp" || nm == "strncmp"
+    }
+    def isKnownThrowHelper(m: nir.Global.Member): Boolean = {
+      val nm = m.sig.mangle
+      nm == "scalanative_throw" ||
+        nm.contains("throwNullPointer") ||
+        nm.contains("throwClassCast") ||
+        nm.contains("throwOutOfBounds") ||
+        nm.contains("throwDivisionByZero") ||
+        nm.contains("throwUndefined")
+    }
+
+    assembly.foreach {
+      case d: nir.Defn.Define =>
+        var ok = true
+        var mayThrow = false
+        d.insts.foreach {
+          case _: nir.Inst.Throw => ok = false
+          case nir.Inst.Let(_, op, unwind) =>
+            if (unwind ne nir.Next.None) ok = false
+            if (isUnsafeOp(op)) ok = false
+            else if (isMaybeThrowOp(op)) mayThrow = true
+            op match {
+              case nir.Op.Call(_, ptr, _) =>
+                ptr match {
+                  case nir.Val.Global(_: nir.Global.Member, _) => ()
+                  case _ => ok = false
+                }
+              case _ => ()
+            }
+          case _ => ()
+        }
+        if (ok) {
+          candidates += ((d.name, d, mayThrow))
+        }
+      case _ => ()
+    }
+
+    var iter = 0
+    var changed = true
+    while (changed && iter < 8) {
+      changed = false
+      iter += 1
+      candidates.foreach { case (nm, d, baseMayThrow) =>
+        if (!strict.contains(nm)) {
+          var allStrict = !baseMayThrow
+          var allThrowOnly = true
+          d.insts.foreach {
+            case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(m: nir.Global.Member, _), _), _) =>
+              if (isAllowedRuntimeLeaf(m) || strict.contains(m)) {
+                ()
+              } else if (isKnownThrowHelper(m) || throwOnly.contains(m)) {
+                allStrict = false
+              } else {
+                allStrict = false
+                allThrowOnly = false
+              }
+            case _ => ()
+          }
+          if (allStrict) {
+            strict += nm
+            throwOnly -= nm
+            changed = true
+          } else if (allThrowOnly && !throwOnly.contains(nm)) {
+            throwOnly += nm
+            changed = true
+          }
+        }
+      }
+    }
+    helixPureLeafCallees = strict.toSet
+    helixThrowOnlyLeafCallees = throwOnly.toSet
+  }
+
   private final case class ConstantKey(
       value: nir.Val,
       section: Option[GlobalSections.Section]
@@ -619,10 +738,15 @@ private[codegen] abstract class AbstractCodeGen(
     case _                                       => None
   }
 
-  private def isGcLeafCall(call: nir.Op.Call): Boolean = call.ptr match {
+  private def isGcLeafCall(call: nir.Op.Call, hasUnwind: Boolean = false): Boolean = call.ptr match {
     case Lower.GCYield => true
-    case _ =>
-      calleeMangledName(call).exists(n => n.startsWith("llvm.") || helixGcLeafCallees.contains(n))
+    case nir.Val.Global(m: nir.Global.Member, _) =>
+      val n = mangled(m)
+      n.startsWith("llvm.") ||
+        helixGcLeafCallees.contains(n) ||
+        AbstractCodeGen.helixPureLeafCallees.contains(m) ||
+        (!hasUnwind && AbstractCodeGen.helixThrowOnlyLeafCallees.contains(m))
+    case _ => false
   }
 
   private def isDeadAfterThrowCall(call: nir.Op.Call, nextIsUnreach: Boolean): Boolean =
@@ -785,7 +909,7 @@ private[codegen] abstract class AbstractCodeGen(
                 val deadThrow = (unwind eq nir.Next.None) && isDeadAfterThrowCall(call, nextUnreach)
                 if (deadThrow) {
                   spDeadAfterThrow.put(let, java.lang.Boolean.TRUE)
-                } else if (!isGcLeafCall(call)) {
+                } else if (!isGcLeafCall(call, hasUnwind = (unwind ne nir.Next.None))) {
                   val across = live.clone()
                   across ++= unwindLive
                   val arr = across.toArray.sorted
@@ -1764,7 +1888,7 @@ private[codegen] abstract class AbstractCodeGen(
         spCurrentRef.clear()
         spBlockExitRef.clear()
         spInvokeLive.clear()
-    spInvokeLiveSlots.clear()
+        spInvokeLiveSlots.clear()
         spInvokeEntryRefs.clear()
         spPhis.clear()
         spNirRefPhis.clear()

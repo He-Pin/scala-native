@@ -88,6 +88,12 @@ object CodeGen {
       ec: ExecutionContext
   ): IRGenerators =
     Scope { implicit in =>
+      val directSp =
+        sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").contains("1") ||
+          sys.env.get("GC_HELIX_DIRECT_SP").contains("1")
+      if (directSp) {
+        AbstractCodeGen.computeHelixLeafCallees(assembly)
+      }
       // Of a method only the name, the attributes and the type are read
       val env = assembly.map(defn => defn.name -> defn).toMap
       // To be called by the thread that generates the code
