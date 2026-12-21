@@ -24,10 +24,21 @@ void HelixSynchronizer_AcquireBlocking(bool callerIsMutator);
 void HelixSynchronizer_Release(bool callerIsMutator);
 
 // Open (or reopen) the STW pause telemetry CSV file and register the atexit
-// flush handler once. Returns true if the file was opened and stats enabled.
+// flush handler once. If a previous stats file is active, buffered records are
+// flushed to it before closing. Returns true if the file was opened and stats
+// enabled.
 bool HelixSynchronizer_OpenStatsFile(const char *path);
 // Flush buffered STW pause telemetry and close GC_STATS_FILE safely at process
 // exit without deadlocking against an active background GC safepoint pause.
+//
+// Contract: if called from a Managed mutator thread, this function transitions
+// the caller to GC_MutatorThreadState_Unmanaged and intentionally leaves it
+// Unmanaged without re-admitting (process exit will not re-enter managed code).
+// Any non-exit caller (such as unit tests) continuing managed execution MUST
+// call HelixMutatorThread_Admit(currentMutatorThread) after this returns.
+// Under a pathological 3-way exit race, the bounded tryLock wait may skip
+// draining up to HELIX_STW_STATS_BATCH - 1 buffered tail records rather than
+// deadlocking process exit.
 void HelixSynchronizer_FlushStatsOnExit(void);
 
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
