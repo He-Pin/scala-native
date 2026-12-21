@@ -276,7 +276,8 @@ sealed trait Config {
    *  Clang < 17 LLVM D141020 and `.bc`/`.c` ABI mismatches).
    */
   private[scalanative] lazy val helixPreserveMostSupported: Boolean =
-    !targetsWindows &&
+    useHelixGCBarriers &&
+      !targetsWindows &&
       (targetsAarch64 || targetsX86_64) &&
       Discover.clangMajorVersion(compilerConfig) >= 17
 

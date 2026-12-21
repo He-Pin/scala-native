@@ -334,7 +334,10 @@ object Discover {
   }
 
   private[build] def clangMajorVersion(implicit config: NativeConfig): Int =
-    clangInfo.majorVersion
+    if (!Files.isRegularFile(config.clang)) 0
+    else
+      try clangInfo.majorVersion
+      catch { case _: Exception => 0 }
 
   private def silentLogger(): ProcessLogger =
     ProcessLogger(_ => (), _ => ())
