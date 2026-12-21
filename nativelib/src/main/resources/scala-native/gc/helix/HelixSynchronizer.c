@@ -577,6 +577,7 @@ static void waitForResumption(MutatorThread *selfThread) {
         _Exit((int)GetLastError());
 #elif defined(__linux__)
     (void)selfThread;
+    int savedErrno = errno;
     while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_acquire)) {
         uint32_t epoch =
@@ -596,6 +597,7 @@ static void waitForResumption(MutatorThread *selfThread) {
         atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
                                   memory_order_relaxed);
     }
+    errno = savedErrno;
 #else
     int oldCancelState;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldCancelState);
