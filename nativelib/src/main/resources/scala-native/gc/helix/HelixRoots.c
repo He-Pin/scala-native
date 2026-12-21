@@ -185,6 +185,9 @@ static inline bool helixFbProfEnabled(void) {
     return e == 1;
 }
 
+#define HELIX_YOUNG_BITSET_MAX_REGIONS 4096u
+#define HELIX_YOUNG_BITSET_WORDS (HELIX_YOUNG_BITSET_MAX_REGIONS / 64u)
+
 typedef struct RootScanCtx {
     HelixHeap *heap;
     uint32_t committed;
@@ -195,6 +198,8 @@ typedef struct RootScanCtx {
     void *userCtx;
     HelixLocalStack *rawYoungStack;
     bool bdYoung;
+    bool useYoungBits;
+    uint64_t *youngBits;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixPreciseRootList *preciseOut;
     size_t spPreciseDeferred;
@@ -288,6 +293,7 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
         const uint8_t regionShift = heap->regionShift;
         const uintptr_t heapSpan = (uintptr_t)ctx->committed << regionShift;
         HelixRegion *const regions = heap->regions;
+        uint64_t *const youngBits = ctx->useYoungBits ? ctx->youngBits : NULL;
         const bool trackBd = ctx->bdYoung;
         const int fbMode = g_fbMode;
         for (uint8_t *cur = alignedFrom; cur < limit; cur += sizeof(word_t)) {
@@ -298,6 +304,10 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
                 if (fbMode == 1) g_fbProf.fbHeapHits++;
                 else if (fbMode == 2) g_fbProf.custHeapHits++;
                 uint32_t rIdx = (uint32_t)(off >> regionShift);
+                if (youngBits != NULL &&
+                    ((youngBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+                    continue;
+                }
                 HelixRegion *r = &regions[rIdx];
                 HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                     &r->state, memory_order_relaxed);
@@ -308,6 +318,9 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
                     continue;
                 }
                 if (HelixRegion_IsPinned(r)) {
+                    if (youngBits != NULL) {
+                        youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                    }
                     if (fbMode == 1) g_fbProf.fbPinnedSkip++;
                     continue;
                 }
@@ -319,6 +332,10 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
                         uint32_t objRIdx =
                             HelixHeap_RegionIndex(heap, (uintptr_t)obj);
                         HelixRegion_SetCyclePinned(&regions[objRIdx], true);
+                        if (youngBits != NULL && objRIdx < ctx->committed) {
+                            youngBits[objRIdx >> 6] &=
+                                ~(1ULL << (objRIdx & 63u));
+                        }
                     }
                     if (ctx->onRoot != NULL) {
                         ctx->onRoot(heap, obj, ctx->userCtx);
@@ -658,12 +675,30 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
         HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
         rawYoungPtr = &rawYoungStack;
     }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
+    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    if (useYoungBits) {
+        size_t nWords = ((size_t)committed + 63u) >> 6;
+        memset(youngBits, 0, nWords * sizeof(uint64_t));
+        for (uint32_t ri = 0; ri < committed; ri++) {
+            HelixRegion *rr = &heap->regions[ri];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &rr->state, memory_order_relaxed);
+            if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+                !HelixRegion_IsPinned(rr)) {
+                youngBits[ri >> 6] |= (1ULL << (ri & 63u));
+            }
+        }
+    }
     bool bdYoung = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixRootsBDEnabled();
-    RootScanCtx ctx = {heap,          HelixHeap_CommittedRegions(heap),
+    RootScanCtx ctx = {heap,          committed,
                        pinRegions,    filter,
                        filterGroupId, onRoot,
                        userCtx,       rawYoungPtr,
-                       bdYoung,
+                       bdYoung,       useYoungBits,
+                       useYoungBits ? youngBits : NULL,
                        preciseOut,    0,
                        0};
     if (bdYoung) g_rootsBD.calls++;
@@ -710,7 +745,8 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                        pinRegions,    filter,
                        filterGroupId, onRoot,
                        userCtx,       rawYoungPtr,
-                       false};
+                       false,         false,
+                       NULL};
 
     HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);
@@ -782,6 +818,9 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
 
     uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
     HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+    if (ctx->useYoungBits && objRIdx < ctx->committed) {
+        ctx->youngBits[objRIdx >> 6] &= ~(1ULL << (objRIdx & 63u));
+    }
     ctx->spPrecisePinned++;
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);
