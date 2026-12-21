@@ -536,6 +536,39 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                             HelixWorkQueue_PushItems(&heap->youngWeakRefQueue,
                                                      &item, 1);
                         }
+                    } else {
+                        // Even when targetR is excluded from Young CSet (e.g.
+                        // cycle-pinned Young/Survivor), keep the card dirty so
+                        // a later Young GC still discovers this cross-gen
+                        // Reference once the target is unpinned.
+                        HelixRegionState targetSt =
+                            (HelixRegionState)atomic_load_explicit(
+                                &heap->regions[targetR].state,
+                                memory_order_acquire);
+                        if (targetSt == HELIX_REGION_YOUNG ||
+                            targetSt == HELIX_REGION_YOUNG_SURVIVOR) {
+                            YoungSlotCtx *yctx = (YoungSlotCtx *)ctx;
+                            if (yctx != NULL) {
+                                if (yctx->markSlotCardDirectly) {
+                                    size_t slotCard =
+                                        HelixHeap_CardIndex(heap, slotAddr);
+                                    atomic_store_explicit(
+                                        (_Atomic(uint8_t) *)&heap
+                                            ->cardTable[slotCard],
+                                        1, memory_order_release);
+                                    if (atomic_load_explicit(
+                                            &heap->oldGcActive,
+                                            memory_order_relaxed)) {
+                                        atomic_store_explicit(
+                                            (_Atomic(uint8_t) *)&heap
+                                                ->oldDeltaCards[slotCard],
+                                            1, memory_order_release);
+                                    }
+                                } else {
+                                    yctx->keepCardDirty = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
