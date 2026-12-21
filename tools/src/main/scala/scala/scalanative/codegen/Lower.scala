@@ -3583,6 +3583,71 @@ private[scalanative] object Lower {
             unwind
           )
 
+        case cls: Class
+            if platform.useHelixGCBarriers &&
+              sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")) &&
+              unwind == nir.Next.None =>
+          val clsTy = nir.Type.Ref(name)
+          val loadSig = nir.Type.Function(Seq.empty, clsTy)
+          val load =
+            nir.Val.Global(name.member(nir.Sig.Generated("load")), nir.Type.Ptr)
+          val slot =
+            nir.Val.Global(name.member(nir.Sig.Generated("slot")), nir.Type.Ptr)
+          val slow = fresh()
+          val merge = fresh()
+
+          if (meta.platform.isMultithreadingEnabled) {
+            val rtti = meta.rtti(cls).const
+            val checkTag = fresh()
+            val checkRtti = fresh()
+            val self = buf.let(
+              nir.Op.Load(clsTy, slot, Some(nir.MemoryOrder.Acquire)),
+              nir.Next.None
+            )
+            val notNull = buf.let(
+              nir.Op.Comp(nir.Comp.Ine, nir.Rt.Object, self, nir.Val.Null),
+              nir.Next.None
+            )
+            buf.branch(notNull, nir.Next(checkTag), nir.Next(slow))
+
+            buf.label(checkTag, Seq.empty)
+            val asLong = buf.let(
+              nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Long, self),
+              nir.Next.None
+            )
+            val tagBit = buf.let(
+              nir.Op.Bin(nir.Bin.And, nir.Type.Long, asLong, nir.Val.Long(1L)),
+              nir.Next.None
+            )
+            val untagged = buf.let(
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Long, tagBit, nir.Val.Long(0L)),
+              nir.Next.None
+            )
+            buf.branch(untagged, nir.Next(checkRtti), nir.Next(slow))
+
+            buf.label(checkRtti, Seq.empty)
+            val selfPtr = buf.let(
+              nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, self),
+              nir.Next.None
+            )
+            val rttiOk = genIsExactClass(buf, selfPtr, rtti)
+            buf.branch(rttiOk, nir.Next.Label(merge, Seq(self)), nir.Next(slow))
+          } else {
+            val self = buf.let(nir.Op.Load(clsTy, slot), nir.Next.None)
+            val notNull = buf.let(
+              nir.Op.Comp(nir.Comp.Ine, nir.Rt.Object, self, nir.Val.Null),
+              nir.Next.None
+            )
+            buf.branch(notNull, nir.Next.Label(merge, Seq(self)), nir.Next(slow))
+          }
+
+          buf.label(slow, Seq.empty)
+          val loaded = buf.let(nir.Op.Call(loadSig, load, Seq.empty), nir.Next.None)
+          buf.jump(nir.Next.Label(merge, Seq(loaded)))
+
+          buf.label(merge, Seq(nir.Val.Local(n, clsTy)))
+          nir.Val.Local(n, clsTy)
+
         case _ =>
           val loadSig = nir.Type.Function(Seq.empty, nir.Type.Ref(name))
           val load =
