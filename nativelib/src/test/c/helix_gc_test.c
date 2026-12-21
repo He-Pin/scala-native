@@ -5109,6 +5109,61 @@ static NOINLINE void test_clone_barrier_weak_reference(void) {
     printf("  PASS (clone_barrier cleared dying Young WeakReference.referent with evac_active=0)\n");
 }
 
+static _Atomic(uintptr_t) tPinnedWrRoot;
+
+static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
+    printf("[Regression] Old WeakRef -> pinned Young keeps card dirty...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    scalanative_GC_add_roots(&tPinnedWrRoot, &tPinnedWrRoot + 1);
+    TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wr != NULL);
+    atomic_store(&tPinnedWrRoot, (uintptr_t)wr);
+    // Promote wr to Old.
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
+
+    // Allocate a Young target in a fresh region and point Old wr -> target.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *target = allocNode(77001);
+    uint32_t targetR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+    wr->referent = (Object *)target;
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&wr->referent,
+                                sizeof(uintptr_t));
+    size_t wrCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&wr->referent);
+
+    // Permanently pin target's region so Round 1 excludes it from Young CSet
+    // (csetTable[targetR] == HELIX_CSET_NONE while state is YOUNG/SURVIVOR).
+    HelixRegion_AddPermanentPin(&helixHeap.regions[targetR]);
+    target = NULL;
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
+    assert(wr != NULL);
+    uint32_t wrR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)wr);
+    HelixRegionState wrSt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[wrR].state, memory_order_relaxed);
+    if (wrSt == HELIX_REGION_OLD) {
+        assert(helixHeap.cardTable[wrCard] != 0);
+    }
+
+    // Unpin target's region and run Round 2 Young GC: WeakRef must be cleared.
+    atomic_store_explicit(&helixHeap.regions[targetR].permanentPins, 0,
+                          memory_order_release);
+    HelixCollector_CollectYoung(&helixHeap, true);
+    wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
+    assert(wr != NULL && wr->referent == NULL);
+
+    atomic_store(&tPinnedWrRoot, 0);
+    scalanative_GC_remove_roots(&tPinnedWrRoot, &tPinnedWrRoot + 1);
+    printf("  PASS (Old WeakRef card preserved while pinned; cleared after unpin)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5174,6 +5229,7 @@ int main(void) {
     test_posix_fork_after_gc_and_active_flags();
 #endif
     test_clone_barrier_weak_reference();
+    test_old_weakref_to_pinned_young_keeps_card_dirty();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
