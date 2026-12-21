@@ -249,6 +249,7 @@ private[codegen] abstract class AbstractCodeGen(
    *  module before the function bodies.
    */
   private def genWhole(id: String, dir: VirtualDirectory): Path = {
+    currentModuleId = id
     genPlatformMetadata()
     genPrelude()
     genDefns(defns)(_ => ())
@@ -295,6 +296,7 @@ private[codegen] abstract class AbstractCodeGen(
    *  declarations they need, as text writes them.
    */
   private def genModuleTail(): Unit = {
+    emitColdThrowStubs()
     genConsts()
     genUsedGlobals()
     genDeps()
@@ -630,6 +632,189 @@ private[codegen] abstract class AbstractCodeGen(
 
   // Per-function direct statepoint tracking state
   private var inDirectStatepointFn: Boolean = false
+  private var inColdThrowStub: Boolean = false
+  private var currentModuleId: String = "0"
+  private val coldThrowStubs =
+    mutable.LinkedHashMap.empty[String, (nir.Global.Member, Seq[nir.Inst])]
+
+  private def emitColdThrowStubs(): Unit = {
+    if (coldThrowStubs.nonEmpty) {
+      inColdThrowStub = true
+      try {
+        coldThrowStubs.valuesIterator.foreach { case (stubMember, stubInsts) =>
+          val mn = mangled(stubMember)
+          if (!generated.contains(mn)) {
+            implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+            val stubDefn = nir.Defn.Define(
+              nir.Attrs.None.withInlineHint(nir.Attr.NoInline),
+              stubMember,
+              nir.Type.Function(Nil, nir.Type.Unit),
+              stubInsts
+            )
+            val id = genFunctionDefn(stubDefn, stubInsts, nir.Fresh(stubInsts), DebugInfo.empty)
+            definedGlobals += id.raw
+            generated += mn
+          }
+        }
+      } finally {
+        inColdThrowStub = false
+        coldThrowStubs.clear()
+      }
+    }
+  }
+
+  private def tryOutlineColdThrow(cfg: CFG, insts: Seq[nir.Inst]): Option[Seq[nir.Inst]] = {
+    if (!inDirectStatepointFn || inColdThrowStub) return None
+    implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+    implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+
+    val unwindTargets = mutable.HashSet.empty[nir.Local]
+    cfg.all.foreach { b =>
+      b.insts.foreach {
+        case nir.Inst.Let(_, _, nir.Next.Unwind(_, nir.Next.Label(lbl, _))) =>
+          unwindTargets += lbl
+        case _ => ()
+      }
+    }
+
+    def valLocalsOk(v: nir.Val, defined: mutable.HashSet[Long]): Boolean = v match {
+      case nir.Val.Local(id, _) => defined.contains(id.id)
+      case nir.Val.StructValue(vals) => vals.forall(valLocalsOk(_, defined))
+      case nir.Val.ArrayValue(_, vals) => vals.forall(valLocalsOk(_, defined))
+      case _ => true
+    }
+
+    def normVal(v: nir.Val, ren: mutable.HashMap[Long, Int]): String = v match {
+      case nir.Val.Local(id, _) => s"%${ren(id.id)}"
+      case other                => other.show
+    }
+
+    val rewrittenBlocks = mutable.HashMap.empty[nir.Local, Seq[nir.Inst]]
+
+    cfg.all.foreach { b =>
+      if (!b.isEntry && b.params.isEmpty && !unwindTargets.contains(b.id) && b.insts.length >= 3) {
+        b.insts.last match {
+          case _: nir.Inst.Unreachable =>
+            val body = b.insts.init
+            val defined = mutable.HashSet.empty[Long]
+            var ok = true
+            var nonLeafCalls = 0
+            var endsWithThrow = false
+            val ren = mutable.HashMap.empty[Long, Int]
+            val keyBuf = new StringBuilder
+
+            var i = 0
+            while (i < body.length && ok) {
+              body(i) match {
+                case nir.Inst.Let(id, op, nir.Next.None) =>
+                  val isLast = i == body.length - 1
+                  op match {
+                    case call @ nir.Op.Call(ty, ptr @ nir.Val.Global(m: nir.Global.Member, _), args) =>
+                      if (!args.forall(valLocalsOk(_, defined))) {
+                        ok = false
+                      } else {
+                        val mn = mangled(m)
+                        if (isLast) {
+                          if (mn == "scalanative_throw") endsWithThrow = true
+                          else ok = false
+                        } else if (!isGcLeafCall(call, hasUnwind = false)) {
+                          nonLeafCalls += 1
+                        }
+                        val nid = ren.size
+                        ren(id.id) = nid
+                        defined += id.id
+                        keyBuf.append(s"c:$nid:${ty.show}:${mn}(")
+                        args.foreach(a => keyBuf.append(normVal(a, ren)).append(','))
+                        keyBuf.append(");")
+                      }
+                    case nir.Op.Conv(conv, ty, v) if valLocalsOk(v, defined) =>
+                      val nid = ren.size
+                      ren(id.id) = nid
+                      defined += id.id
+                      keyBuf.append(s"cv:$nid:${conv.show}:${ty.show}:${normVal(v, ren)};")
+                    case nir.Op.Elem(ty, ptr, idxs)
+                        if valLocalsOk(ptr, defined) && idxs.forall(valLocalsOk(_, defined)) =>
+                      val nid = ren.size
+                      ren(id.id) = nid
+                      defined += id.id
+                      keyBuf.append(s"e:$nid:${ty.show}:${normVal(ptr, ren)}[")
+                      idxs.foreach(ix => keyBuf.append(normVal(ix, ren)).append(','))
+                      keyBuf.append("];")
+                    case nir.Op.Fieldstore(ty, obj, name, v)
+                        if obj.isInstanceOf[nir.Val.Local] && valLocalsOk(obj, defined) && valLocalsOk(v, defined) =>
+                      val nid = ren.size
+                      ren(id.id) = nid
+                      defined += id.id
+                      keyBuf.append(s"fs:$nid:${ty.show}:${normVal(obj, ren)}.${name.show}=${normVal(v, ren)};")
+                    case nir.Op.Store(ty, ptr, v, syncAttrs)
+                        if ptr.isInstanceOf[nir.Val.Local] && valLocalsOk(ptr, defined) && valLocalsOk(v, defined) =>
+                      val nid = ren.size
+                      ren(id.id) = nid
+                      defined += id.id
+                      keyBuf.append(s"st:$nid:${ty.show}:${normVal(ptr, ren)}=${normVal(v, ren)}:${syncAttrs};")
+                    case _ =>
+                      ok = false
+                  }
+                case _ =>
+                  ok = false
+              }
+              i += 1
+            }
+
+            if (ok && endsWithThrow && nonLeafCalls >= 2) {
+              val key = keyBuf.toString
+              val (stubMember, _) = coldThrowStubs.getOrElseUpdate(
+                key, {
+                  val idx = coldThrowStubs.size
+                  val sym = s"__sn_cold_throw_${currentModuleId}_${idx}"
+                  val member = nir.Global.Top(sym).member(nir.Sig.Extern(sym))
+                  val stubEntry = nir.Inst.Label(nir.Fresh(b.insts)(), Nil)
+                  val stubBody = stubEntry +: b.insts.toVector
+                  (member, stubBody)
+                }
+              )
+              val callId = b.insts.head.asInstanceOf[nir.Inst.Let].id
+              rewrittenBlocks(b.id) = Seq(
+                nir.Inst.Let(
+                  callId,
+                  nir.Op.Call(
+                    nir.Type.Function(Nil, nir.Type.Unit),
+                    nir.Val.Global(stubMember, nir.Type.Ptr),
+                    Nil
+                  ),
+                  nir.Next.None
+                ),
+                nir.Inst.Unreachable(nir.Next.None)
+              )
+            }
+          case _ => ()
+        }
+      }
+    }
+
+    if (rewrittenBlocks.isEmpty) None
+    else {
+      val out = mutable.ArrayBuffer.empty[nir.Inst]
+      out.sizeHint(insts.size)
+      var idx = 0
+      val n = insts.size
+      while (idx < n) {
+        insts(idx) match {
+          case lbl @ nir.Inst.Label(id, _) if rewrittenBlocks.contains(id) =>
+            out += lbl
+            out ++= rewrittenBlocks(id)
+            idx += 1
+            while (idx < n && !insts(idx).isInstanceOf[nir.Inst.Label]) {
+              idx += 1
+            }
+          case other =>
+            out += other
+            idx += 1
+        }
+      }
+      Some(out.toSeq)
+    }
+  }
   private var spLiveIn = mutable.HashMap.empty[nir.Local, mutable.LinkedHashSet[Long]]
   private var spCallLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
   private var spDeadAfterThrow = new java.util.IdentityHashMap[nir.Inst.Let, java.lang.Boolean]()
@@ -1851,13 +2036,20 @@ private[codegen] abstract class AbstractCodeGen(
         }
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
-        implicit val cfg: CFG = CFG(insts)
+        inDirectStatepointFn = helixDirectStatepointEnabled && !attrs.isExtern
+        val rawCfg = CFG(insts)
+        implicit val cfg: CFG =
+          if (inDirectStatepointFn) {
+            tryOutlineColdThrow(rawCfg, insts) match {
+              case Some(rewritten) => CFG(rewritten)
+              case None            => rawCfg
+            }
+          } else rawCfg
         if (os.supportsCleanupLandingPads && !helixDirectStatepointEnabled) cleanupPads = CleanupLandingPads(cfg)
         val subprogram =
           if (generateLocalVariables && generateDebugMetadata)
             defnScopes.reserveSubprogram()
           else ir.MetadataRef.None
-        inDirectStatepointFn = helixDirectStatepointEnabled && !attrs.isExtern
         if (inDirectStatepointFn) {
           ensureStatepointDecls()
           spComputeLiveness(cfg)
