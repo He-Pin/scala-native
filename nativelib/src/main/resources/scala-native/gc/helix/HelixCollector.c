@@ -222,9 +222,7 @@ evacuateObjectImpl(HelixHeap *heap, Object *obj, HelixAllocBuffer *youngPlab,
     size_t srcGranule = HelixHeap_GranuleIndex(heap, addr);
     if (LIKELY(atomic_load_explicit(&srcRegion->bitmapState,
                                     memory_order_acquire) == HELIX_BM_FULL)) {
-        if (UNLIKELY(!HelixBitmap_Test(&heap->allocBitmap, srcGranule)) &&
-            !HelixHeap_VerifyAndMaterializeObjectStartInSlice(heap, srcRegionId,
-                                                              obj)) {
+        if (!HelixBitmap_Test(&heap->allocBitmap, srcGranule)) {
             return obj;
         }
     } else if (atomic_load_explicit(&heap->hasRecycledRegions,
