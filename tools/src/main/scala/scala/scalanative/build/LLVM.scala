@@ -132,9 +132,17 @@ private[scalanative] object LLVM {
           "scalanative_GC_helix_weak_ref_get",
           "scalanative_GC_helix_weak_ref_refers_to",
           "scalanative_atomic_memory_order_release",
-          "scalanative_atomic_thread_fence"
+          "scalanative_atomic_thread_fence",
+          "scalanative_StackOverflowGuards_check",
+          "memcpy",
+          "memmove",
+          "memset",
+          "memcmp",
+          "strlen",
+          "strcmp",
+          "strncmp"
         )
-        val optInpath = {
+        val optInpath = if (!rawInpath.endsWith(".ll")) rawInpath else {
           val rawPath = Paths.get(rawInpath)
           val rawLines = Files.readAllLines(rawPath)
           val outLines = new java.util.ArrayList[String](rawLines.size())
