@@ -999,10 +999,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // regions, and clear stale shared Survivor To-Space region before CSet
     // selection.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
-    atomic_store_explicit(&heap->activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
-    atomic_store_explicit(&heap->activeSurvivorCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
 
     // Clear Young-domain cycle pins on Young/Survivor regions (never touch
     // HELIX_CYCLE_PIN_OLD_GROUP bits).

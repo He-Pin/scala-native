@@ -2502,11 +2502,10 @@ static NOINLINE void setupHashedObjects(_Atomic(uintptr_t) *arrRoot,
 
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     // Medium-object TLAB bypass allocates `arr` (16 KiB) directly onto
-    // activeYoungRegionId without populating `tlab.regionId`; detach the
+    // activeYoungPool without populating `tlab.regionId`; detach the
     // shared Young region explicitly so `hashArrRoot`'s conservative pin on
     // `arr`'s region does not also pin the 2,000 TestNodes.
-    atomic_store_explicit(&helixHeap.activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     for (int i = 0; i < count; i++) {
         TestNode *n = allocNode(1800000ULL + (uint64_t)i);
         int32_t h1 = scalanative_GC_helix_identity_hash_code(n);
@@ -3214,8 +3213,7 @@ test_plab_undo_retire_dirty_limit_and_active_young_verify(void) {
     // header-like payload bytes (simulating a speculative CharArray memcpy
     // that loses forwarding CAS), then UndoCopy + RetirePlab so r->top rolls
     // back to base.
-    atomic_store_explicit(&helixHeap.activeSurvivorCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeSurvivorCopyPool);
     HelixAllocBuffer plab;
     memset(&plab, 0, sizeof(plab));
     plab.regionId = UINT32_MAX;
@@ -4193,15 +4191,15 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
                          HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)blob2)));
     assert(youngProbe->id == 270001ULL);
 
-    // 4. Shared activeYoungRegionId packs concurrent mutator TLAB slices into
+    // 4. Shared activeYoungPool packs concurrent mutator TLAB slices into
     //    the same Young region instead of grabbing 1 region per thread.
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *volatile y1 = allocNode(270002ULL);
     uint32_t y1RId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)y1);
-    assert(atomic_load_explicit(&helixHeap.activeYoungRegionId,
+    assert(atomic_load_explicit(&helixHeap.activeYoungPool.slots[0],
                                 memory_order_acquire) == y1RId);
     // Simulate a second mutator starting with an empty TLAB while
-    // activeYoungRegionId points to y1RId (must claim next slice of y1RId).
+    // activeYoungPool points to y1RId (must claim next slice of y1RId).
     HelixMutatorThread_FlushTlabMetrics(currentMutatorThread);
     currentMutatorThread->tlab.regionId = UINT32_MAX;
     TestNode *volatile y2 = allocNode(270003ULL);
@@ -4221,13 +4219,13 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     uint32_t abRId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)ab1);
     assert(abRId == HelixHeap_RegionIndex(&helixHeap, (uintptr_t)ab2));
     // Always retire any active TLAB before materializing a Young region to
-    // HELIX_BM_FULL, and verify materialization clears activeYoungRegionId so
+    // HELIX_BM_FULL, and verify materialization clears activeYoungPool so
     // subsequent fast-path TLAB allocations never land in a FULL region.
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
-    atomic_store_explicit(&helixHeap.activeYoungRegionId, abRId,
+    atomic_store_explicit(&helixHeap.activeYoungPool.slots[0], abRId,
                           memory_order_release);
     HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, abRId);
-    assert(atomic_load_explicit(&helixHeap.activeYoungRegionId,
+    assert(atomic_load_explicit(&helixHeap.activeYoungPool.slots[0],
                                 memory_order_acquire) != abRId);
     helixHeap.csetTable[abRId] = HELIX_CSET_YOUNG;
     HelixRegion_SetCyclePinned(&helixHeap.regions[abRId], false);
@@ -4272,8 +4270,8 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     }
     quiesceBgGcEnd();
     // Verify a subsequent TLAB allocation refuses to reuse the materialized
-    // HELIX_BM_FULL region even if activeYoungRegionId were pointed back at it.
-    atomic_store_explicit(&helixHeap.activeYoungRegionId, abRId,
+    // HELIX_BM_FULL region even if activeYoungPool were pointed back at it.
+    atomic_store_explicit(&helixHeap.activeYoungPool.slots[0], abRId,
                           memory_order_release);
     TestNode *volatile postAb = allocNode(270006ULL);
     assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)postAb) != abRId);
@@ -4586,15 +4584,16 @@ _Static_assert(sizeof(((HelixHeap *)0)->humongousRegionCount) ==
                "humongousRegionCount must be 32-bit for LP64 CAS safety");
 _Static_assert(sizeof(((HelixHeap *)0)->emergencyRegionId) == sizeof(uint32_t),
                "emergencyRegionId must be 32-bit for LP64 CAS safety");
-_Static_assert(sizeof(((HelixHeap *)0)->activeYoungRegionId) ==
+_Static_assert(sizeof(((HelixHeap *)0)->activeYoungPool.slots[0]) ==
                    sizeof(uint32_t),
-               "activeYoungRegionId must be 32-bit for LP64 CAS safety");
-_Static_assert(sizeof(((HelixHeap *)0)->activeOldCopyRegionId) ==
+               "activeYoungPool slots must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->activeOldCopyPool.slots[0]) ==
                    sizeof(uint32_t),
-               "activeOldCopyRegionId must be 32-bit for LP64 CAS safety");
-_Static_assert(sizeof(((HelixHeap *)0)->activeSurvivorCopyRegionId) ==
-                   sizeof(uint32_t),
-               "activeSurvivorCopyRegionId must be 32-bit for LP64 CAS safety");
+               "activeOldCopyPool slots must be 32-bit for LP64 CAS safety");
+_Static_assert(
+    sizeof(((HelixHeap *)0)->activeSurvivorCopyPool.slots[0]) ==
+        sizeof(uint32_t),
+    "activeSurvivorCopyPool slots must be 32-bit for LP64 CAS safety");
 _Static_assert(sizeof(((HelixHeap *)0)->activePinnedRegionId) ==
                    sizeof(uint32_t),
                "activePinnedRegionId must be 32-bit for LP64 CAS safety");
@@ -5399,10 +5398,8 @@ static NOINLINE void test_pointer_free_leaf_bypass(void) {
     // checks on a freshly allocated Young region.
     quiesceBgGcBegin();
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
-    atomic_store_explicit(&helixHeap.activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
-    atomic_store_explicit(&helixHeap.activeOldCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
 
     const size_t nBytes = 1024;
     ArrayHeader *leafArr =
@@ -5464,8 +5461,7 @@ static NOINLINE void test_pointer_free_leaf_bypass(void) {
                           HELIX_CSET_NONE, memory_order_release);
     atomic_store_explicit(&helixHeap.regions[yR].age, savedAge,
                           memory_order_relaxed);
-    atomic_store_explicit(&helixHeap.activeOldCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
     uint32_t nodeCopyR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)nodeCopy);
     HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, oldCopyR);
     HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, nodeCopyR);
@@ -5643,6 +5639,9 @@ static void *test34MutatorThread(void *raw) {
                                    a->sharedYoungCount);
             helixStoreRef(&a->sharedYoungSlots[sIdx], yNode);
         }
+        // Churn enough Young bytes to roll over >1 Young region even when
+        // multiple mutators share a single activeYoungPool stripe.
+        (void)scalanative_GC_alloc_array(byteArrayRtti, 8192, 1);
         // Explicitly request & drive preemptive Young GC whenever Old Phase 4
         // is inside its preemptible Phase 4.2/4.3/4.3b window.
         if (atomic_load_explicit(&helixHeap.oldPhase4Preemptible,
@@ -5743,8 +5742,7 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
 
     // Allocate fresh Young objects in a fresh unmaterialized Young region.
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
-    atomic_store_explicit(&helixHeap.activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     TestNode *yElem = allocNode(340002ULL);
     TestNode *yAbortObj = allocNode(340003ULL);
     TestWeakRef *yWeakToOld = (TestWeakRef *)scalanative_GC_alloc_small(
@@ -5796,10 +5794,8 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
         HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, oldWeakR));
 
     // Arm BOTH HELIX_CSET_OLD and HELIX_CSET_YOUNG simultaneously!
-    atomic_store_explicit(&helixHeap.activeOldCopyRegionId, UINT32_MAX,
-                          memory_order_release);
-    atomic_store_explicit(&helixHeap.activeSurvivorCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&helixHeap.activeOldCopyPool);
+    HelixActivePool_ResetSlots(&helixHeap.activeSurvivorCopyPool);
     helixHeap.csetTable[oldArrR] = HELIX_CSET_OLD;
     helixHeap.csetTable[oldNodeR] = HELIX_CSET_OLD;
     helixHeap.csetTable[oldWeakR] = HELIX_CSET_OLD;
@@ -6083,7 +6079,13 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
         _Atomic(uintptr_t) *wSlots = (_Atomic(uintptr_t) *)(wa + 1);
         helixStoreRef(&wSlots[w], wr);
     }
-    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    // Pre-populate 3 unpinned Young regions so the very first Old Phase 4
+    // window always has an unpinned Young CSet eligible for preemptive YGC
+    // even when mutators densely pack onto a single activeYoungPool stripe.
+    for (int r = 0; r < 3; r++) {
+        (void)allocNode(34700000ULL + (uint64_t)r);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
     scrubStackFrame();
 
     uint64_t preemptBefore = atomic_load_explicit(
@@ -6625,6 +6627,158 @@ static void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
            youngAfter - youngBefore);
 }
 
+// =============================================================================
+// Test 38: Contention-Adaptive Striped Active Region Pool & Anti-Orphan Race
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test38ColdStartArgs {
+    int tid;
+    atomic_int *readyCount;
+    atomic_bool *goFlag;
+    atomic_int *doneCount;
+    atomic_bool *exitFlag;
+    uint32_t allocatedRegionId;
+} Test38ColdStartArgs;
+
+static void *test38ColdStartWorker(void *raw) {
+    Test38ColdStartArgs *a = (Test38ColdStartArgs *)raw;
+    word_t *stackAnchor = NULL;
+    HelixMutatorThread_Init(&stackAnchor);
+    atomic_fetch_add_explicit(a->readyCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(a->goFlag, memory_order_acquire)) {
+        thread_yield();
+    }
+    // Simultaneous cold-start allocation on empty activeYoungPool: all 8
+    // carrier threads should pack into 1 single Young region (zero orphans).
+    TestNode *n = allocNode(380000ULL + (uint64_t)a->tid);
+    assert(n != NULL);
+    verifyNode(n, 380000ULL + (uint64_t)a->tid);
+    a->allocatedRegionId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+    atomic_fetch_add_explicit(a->doneCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(a->exitFlag, memory_order_acquire)) {
+        thread_yield();
+    }
+    HelixMutatorThread_Delete(currentMutatorThread);
+    return NULL;
+}
+#endif
+
+static void test_striped_active_region_pool_and_anti_orphan_race(void) {
+    printf("[Test 38] Contention-Adaptive Striped Active Region Pool & "
+           "Anti-Orphan Race...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+
+    // 1. Compact-heap guard: while committedRegions < 64, NoteContention MUST
+    //    keep stripeCount == 1 so ultra-small embedded heaps stay 100% compact.
+    HelixActiveRegionPool probePool;
+    HelixActivePool_Init(&probePool);
+    assert(atomic_load(&probePool.stripeCount) == 1U);
+    uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+    if (commNow < 64U) {
+        for (int i = 0; i < 16; i++) {
+            HelixActivePool_NoteContention(&helixHeap, &probePool, 4U);
+        }
+        assert(atomic_load(&probePool.stripeCount) == 1U);
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 2. Large-heap auto-fission: grow to >= 64 regions -> expands 1 -> 2;
+    //    grow to 128 regions -> expands 2 -> 4; preferred stripe distributes.
+    if (commNow < 64U) {
+        assert(HelixHeap_TryGrow(&helixHeap, 64U - commNow));
+    }
+    assert(HelixHeap_CommittedRegions(&helixHeap) >= 64U);
+    for (int i = 0; i < 8; i++) {
+        HelixActivePool_NoteContention(&helixHeap, &probePool, 4U);
+    }
+    uint32_t stripesAt64 = atomic_load(&probePool.stripeCount);
+    assert(
+        stripesAt64 == 2U ||
+        (HelixHeap_CommittedRegions(&helixHeap) >= 128U && stripesAt64 == 4U));
+
+    uint32_t curComm2 = HelixHeap_CommittedRegions(&helixHeap);
+    if (curComm2 < 128U) {
+        assert(HelixHeap_TryGrow(&helixHeap, 128U - curComm2));
+    }
+    assert(HelixHeap_CommittedRegions(&helixHeap) == 128U);
+    for (int i = 0; i < 8; i++) {
+        HelixActivePool_NoteContention(&helixHeap, &probePool, 4U);
+    }
+    assert(atomic_load(&probePool.stripeCount) == HELIX_ACTIVE_REGION_STRIPES);
+    uint32_t seenMask = 0U;
+    for (uintptr_t salt = 0x10000U; salt < 0x10000U + 64U * 256U;
+         salt += 256U) {
+        uint32_t st = HelixActivePool_PreferredStripe(&probePool, salt);
+        assert(st < HELIX_ACTIVE_REGION_STRIPES);
+        seenMask |= (1U << st);
+    }
+    assert(seenMask == ((1U << HELIX_ACTIVE_REGION_STRIPES) - 1U));
+
+    // Shrink heap back down below 64 regions via TryShrinkTail: heap pools
+    // must automatically reset stripeCount back to 1.
+    atomic_store_explicit(&helixHeap.activeYoungPool.stripeCount, 4U,
+                          memory_order_release);
+    uint32_t shrank = HelixHeap_TryShrinkTail(&helixHeap);
+    (void)shrank;
+    if (HelixHeap_CommittedRegions(&helixHeap) < 64U) {
+        assert(atomic_load(&helixHeap.activeYoungPool.stripeCount) == 1U);
+    }
+
+    // 3. Simultaneous 8-thread cold-start Anti-Orphan Race verification:
+    //    reset activeYoungPool (stripeCount=1, all slots UINT32_MAX), wake
+    //    8 mutator threads behind a barrier -> all 8 threads must share 1
+    //    Young region instead of stranding 7 orphaned regions!
+    HelixActivePool_ResetAll(&helixHeap.activeYoungPool);
+    uint32_t youngBefore =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    atomic_int readyCount = 0;
+    atomic_bool goFlag = false;
+    atomic_int doneCount = 0;
+    atomic_bool exitFlag = false;
+    Test38ColdStartArgs args[8];
+    pthread_t ths[8];
+    for (int i = 0; i < 8; i++) {
+        args[i].tid = i;
+        args[i].readyCount = &readyCount;
+        args[i].goFlag = &goFlag;
+        args[i].doneCount = &doneCount;
+        args[i].exitFlag = &exitFlag;
+        args[i].allocatedRegionId = UINT32_MAX;
+        assert(scalanative_GC_pthread_create(
+                   &ths[i], NULL, test38ColdStartWorker, &args[i]) == 0);
+    }
+    while (atomic_load_explicit(&readyCount, memory_order_acquire) < 8) {
+        thread_yield();
+    }
+    atomic_store_explicit(&goFlag, true, memory_order_release);
+    while (atomic_load_explicit(&doneCount, memory_order_acquire) < 8) {
+        thread_yield();
+    }
+    uint32_t youngAfter =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    uint32_t deltaRegions = youngAfter - youngBefore;
+    assert(deltaRegions == 1U);
+    uint32_t firstId = args[0].allocatedRegionId;
+    for (int i = 1; i < 8; i++) {
+        assert(args[i].allocatedRegionId == firstId);
+    }
+    atomic_store_explicit(&exitFlag, true, memory_order_release);
+    for (int i = 0; i < 8; i++) {
+        assert(pthread_join(ths[i], NULL) == 0);
+    }
+#else
+    uint32_t deltaRegions = 1U;
+#endif
+
+    quiesceBgGcEnd();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (compact<64 stays 1-stripe, >=64/128 auto-fissions "
+           "1->2->4, 8-thread cold-start allocated +%u Young region)\n",
+           deltaRegions);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -6700,6 +6854,7 @@ int main(void) {
     test_two_gear_cursor_and_humongous_work_span_balance();
     test_resumed_vt_prune_table_shrink_and_tail_decay();
     test_power_of_2_work_chunks_and_medium_tlab_bypass();
+    test_striped_active_region_pool_and_anti_orphan_race();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

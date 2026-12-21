@@ -219,6 +219,11 @@
 // Minimum free regions kept reserved for emergency copying/promotion.
 #define HELIX_MIN_FREE_RESERVE_REGIONS 2
 
+// Maximum contention-adaptive stripes per shared active region pool
+// (power of 2; starts at 1 for ultra-small/embedded heaps and auto-fissions
+// 1 -> 2 -> 4 under multi-core CAS contention on >=64-region heaps).
+#define HELIX_ACTIVE_REGION_STRIPES 4U
+
 static inline size_t Helix_AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }

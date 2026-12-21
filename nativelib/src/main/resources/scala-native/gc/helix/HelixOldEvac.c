@@ -852,10 +852,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     // shared Old To-Space so post-TAMS promotions do not dirty pre-TAMS sparse
     // Old candidates.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
-    atomic_store_explicit(&heap->activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
-    atomic_store_explicit(&heap->activeOldCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_release);
     uint64_t imT1 = dbgOld ? Time_current_nanos() : 0ULL;
@@ -1070,8 +1068,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     // =========================================================================
     // Clear shared Old copy region before assigning groupIds so co-running
     // Young promotions never reuse a region entering a collection group.
-    atomic_store_explicit(&heap->activeOldCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_release);
     committed = HelixHeap_CommittedRegions(heap);

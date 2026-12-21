@@ -1114,8 +1114,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         HelixMutatorThread_RetireBuffers(t);
         HelixBarrier_FlushMutatorSatb(heap, t);
     }
-    atomic_store_explicit(&heap->activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     size_t committedCards = HelixHeap_CommittedCards(heap);
@@ -1222,12 +1221,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // To-Space copy capacity exist. Clear shared allocation/copy regions FIRST
     // so compactPlab never copies into an existing sparse Old region (with
     // liveBytes > 0) that a later iteration of this loop would mark CSet!
-    atomic_store_explicit(&heap->activeYoungRegionId, UINT32_MAX,
-                          memory_order_release);
-    atomic_store_explicit(&heap->activeOldCopyRegionId, UINT32_MAX,
-                          memory_order_release);
-    atomic_store_explicit(&heap->activeSurvivorCopyRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
+    HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_release);
     HelixAllocBuffer compactPlab = {0, 0, 0, UINT32_MAX, 0};
@@ -1265,19 +1261,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 compactPlab.limit > compactPlab.cursor
                     ? (size_t)(compactPlab.limit - compactPlab.cursor)
                     : 0U;
-            size_t copyRem = 0U;
-            uint32_t activeCopyId = atomic_load_explicit(
-                &heap->activeOldCopyRegionId, memory_order_relaxed);
-            if (activeCopyId != UINT32_MAX &&
-                activeCopyId < HelixHeap_CommittedRegions(heap)) {
-                uintptr_t cEnd = HelixRegion_End(
-                    heap->heapBase, heap->regionShift, activeCopyId);
-                uintptr_t cTop = atomic_load_explicit(
-                    &heap->regions[activeCopyId].top, memory_order_relaxed);
-                if (cEnd > cTop) {
-                    copyRem = (size_t)(cEnd - cTop);
-                }
-            }
+            size_t copyRem = HelixActivePool_TotalRemainingBytes(
+                heap, &heap->activeOldCopyPool);
             size_t availBytes =
                 plabRem + copyRem + (size_t)freeNow * heap->regionSize;
             if (availBytes < live) {

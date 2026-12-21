@@ -219,10 +219,7 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     thread->tlab.regionId = UINT32_MAX;
     thread->tlab.nextPlabSize = 0;
     if (oldRegionId != UINT32_MAX) {
-        uint32_t expected = oldRegionId;
-        atomic_compare_exchange_strong_explicit(
-            &helixHeap.activeYoungRegionId, &expected, UINT32_MAX,
-            memory_order_acq_rel, memory_order_relaxed);
+        HelixActivePool_ClearRegion(&helixHeap.activeYoungPool, oldRegionId);
     }
     thread->youngCopyPlab.cursor = 0;
     thread->youngCopyPlab.limit = 0;

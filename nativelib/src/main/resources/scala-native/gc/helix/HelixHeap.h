@@ -94,6 +94,19 @@ typedef struct HelixEvacCopierStripe {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int_fast32_t count;
 } HelixEvacCopierStripe;
 
+// Contention-adaptive striped active region pool (Netty MagazineGroup +
+// jemalloc shard-selection hybrid):
+// - Starts at stripeCount = 1 (zero fragmentation on ultra-small embedded
+//   heaps, single-core targets, or low-concurrency workloads).
+// - On multi-core heaps with >= 64 committed regions, accumulated CAS retries
+//   on r->top automatically expand stripes 1 -> 2 -> 4 (power of 2) so
+//   carrier threads and GC workers stop contending on one cache line.
+typedef struct HelixActiveRegionPool {
+    _Atomic(uint32_t) slots[HELIX_ACTIVE_REGION_STRIPES];
+    _Atomic(uint32_t) stripeCount;
+    _Atomic(uint32_t) contentionCounter;
+} HelixActiveRegionPool;
+
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     // Startup-immutable geometry & fast-path barrier/lookup tables
@@ -181,15 +194,16 @@ typedef struct HelixHeap {
     _Atomic(uint32_t) humongousRegionCount;
     _Atomic(uint32_t) emergencyRegionId;
     atomic_bool emergencyClaimed;
-    // Shared active Young region for mutator TLAB slice packing so N threads
-    // share 1 active Young region via lock-free 512B-aligned CAS refills
-    // instead of grabbing N separate regions (critical on 16-32 MB heaps and
-    // multi-TB 128 MB-region heaps).
-    _Atomic(uint32_t) activeYoungRegionId;
-    // Shared active To-Space copy regions reused across GC cycles & workers so
-    // small promotions pack densely instead of wasting a 1MB region per cycle.
-    _Atomic(uint32_t) activeOldCopyRegionId;
-    _Atomic(uint32_t) activeSurvivorCopyRegionId;
+    // Shared active Young region pool for mutator TLAB slice packing so N
+    // threads pack densely via lock-free 512B-aligned CAS refills on 1 stripe
+    // (small heaps) or auto-fission to 2..4 stripes under multi-core CAS
+    // contention (eliminating Orphaned Region Race via lock-serialized
+    // install).
+    HelixActiveRegionPool activeYoungPool;
+    // Shared active To-Space copy region pools reused across GC cycles &
+    // workers so small promotions pack densely without multi-core CAS hotspots.
+    HelixActiveRegionPool activeOldCopyPool;
+    HelixActiveRegionPool activeSurvivorCopyPool;
     // Shared active Old region for intrinsically pinned objects (BlobArrays) so
     // small pinned buffers pack densely into 1-2 regions instead of pinning
     // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
@@ -474,6 +488,122 @@ static inline uintptr_t HelixHeap_AddrForCard(const HelixHeap *heap,
 
 static inline uint32_t HelixHeap_CommittedRegions(const HelixHeap *heap) {
     return atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
+}
+
+static inline void HelixActivePool_Init(HelixActiveRegionPool *pool) {
+    for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        atomic_init(&pool->slots[i], UINT32_MAX);
+    }
+    atomic_init(&pool->stripeCount, 1U);
+    atomic_init(&pool->contentionCounter, 0U);
+}
+
+static inline void HelixActivePool_ResetSlots(HelixActiveRegionPool *pool) {
+    for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        atomic_store_explicit(&pool->slots[i], UINT32_MAX,
+                              memory_order_release);
+    }
+}
+
+static inline void HelixActivePool_ResetAll(HelixActiveRegionPool *pool) {
+    HelixActivePool_ResetSlots(pool);
+    atomic_store_explicit(&pool->stripeCount, 1U, memory_order_release);
+    atomic_store_explicit(&pool->contentionCounter, 0U, memory_order_relaxed);
+}
+
+static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
+                                               uint32_t regionId) {
+    for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        uint32_t expected = regionId;
+        atomic_compare_exchange_strong_explicit(
+            &pool->slots[i], &expected, UINT32_MAX, memory_order_acq_rel,
+            memory_order_relaxed);
+    }
+}
+
+static inline uint32_t
+HelixActivePool_PreferredStripe(const HelixActiveRegionPool *pool,
+                                uintptr_t threadSalt) {
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (LIKELY(stripes <= 1U)) {
+        return 0U;
+    }
+    if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES)) {
+        stripes = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    uint32_t h = (uint32_t)((threadSalt >> 6) ^ (threadSalt >> 17));
+    h *= 2654435761U;
+    return (h >> 24) & (stripes - 1U);
+}
+
+static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
+                                                  HelixActiveRegionPool *pool,
+                                                  uint32_t retries) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (retries < 2U)
+        return;
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (stripes >= HELIX_ACTIVE_REGION_STRIPES)
+        return;
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t maxAllowed = (committed >= 128U) ? HELIX_ACTIVE_REGION_STRIPES
+                                              : ((committed >= 64U) ? 2U : 1U);
+    if (stripes >= maxAllowed)
+        return;
+    uint32_t total = atomic_fetch_add_explicit(&pool->contentionCounter,
+                                               retries, memory_order_relaxed) +
+                     retries;
+    if (total >= 16U) {
+        uint32_t nextStripes = stripes << 1;
+        if (nextStripes > maxAllowed)
+            nextStripes = maxAllowed;
+        if (atomic_compare_exchange_strong_explicit(
+                &pool->stripeCount, &stripes, nextStripes, memory_order_acq_rel,
+                memory_order_relaxed)) {
+            atomic_store_explicit(&pool->contentionCounter, 0U,
+                                  memory_order_relaxed);
+        }
+    }
+#else
+    (void)heap;
+    (void)pool;
+    (void)retries;
+#endif
+}
+
+static inline size_t
+HelixActivePool_TotalRemainingBytes(const HelixHeap *heap,
+                                    const HelixActiveRegionPool *pool) {
+    size_t total = 0U;
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t seen[HELIX_ACTIVE_REGION_STRIPES];
+    uint32_t seenCount = 0U;
+    for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        uint32_t rId =
+            atomic_load_explicit(&pool->slots[i], memory_order_relaxed);
+        if (rId == UINT32_MAX || rId >= committed)
+            continue;
+        bool dup = false;
+        for (uint32_t k = 0; k < seenCount; k++) {
+            if (seen[k] == rId) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        seen[seenCount++] = rId;
+        uintptr_t cEnd =
+            HelixRegion_End(heap->heapBase, heap->regionShift, rId);
+        uintptr_t cTop =
+            atomic_load_explicit(&heap->regions[rId].top, memory_order_relaxed);
+        if (cEnd > cTop) {
+            total += (size_t)(cEnd - cTop);
+        }
+    }
+    return total;
 }
 
 // Dynamic evacuation reserve: 6.25% of committed regions (minimum 2 regions)
