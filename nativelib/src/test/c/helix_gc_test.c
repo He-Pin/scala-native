@@ -15,6 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "objectHeader.h"
 #include "nativeThreadTLS.h"
@@ -4926,6 +4930,130 @@ static NOINLINE void test_stats_exit_deadlock_and_races(void) {
 #endif
 }
 
+// =============================================================================
+// Standalone Regressions (>=4MB Cross-Card Old Array, POSIX fork() Mid-GC Reset)
+// =============================================================================
+static _Atomic(uintptr_t) tRegBigArrRoot;
+
+static NOINLINE void test_large_crosscard_old_array_and_crdt_race(void) {
+    printf("[Regression] >=4MB cross-card Old Object[] + Young/Old GC...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    scalanative_GC_add_roots(&tRegBigArrRoot, &tRegBigArrRoot + 1);
+    const size_t elemCount = (4U * 1024U * 1024U) / sizeof(uintptr_t); // 4 MiB
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, elemCount, sizeof(uintptr_t));
+    assert(arr != NULL);
+    atomic_store(&tRegBigArrRoot, (uintptr_t)arr);
+    uintptr_t *elems = (uintptr_t *)(arr + 1);
+
+    const size_t stride = HELIX_CARD_SIZE / sizeof(uintptr_t); // 64 elems/card
+    size_t populated = 0;
+    for (size_t i = 0; i < elemCount; i += stride) {
+        TestNode *n = allocNode(400000ULL + populated);
+        elems[i] = (uintptr_t)n;
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&elems[i],
+                                    sizeof(uintptr_t));
+        populated++;
+    }
+
+    uint64_t t0 = Time_current_nanos();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    arr = (ArrayHeader *)atomic_load(&tRegBigArrRoot);
+    elems = (uintptr_t *)(arr + 1);
+    for (size_t i = 0; i < elemCount; i += stride) {
+        TestNode *n = allocNode(500000ULL + (i / stride));
+        elems[i] = (uintptr_t)n;
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&elems[i],
+                                    sizeof(uintptr_t));
+    }
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    uint64_t elapsedMs = (Time_current_nanos() - t0) / 1000000ULL;
+
+    arr = (ArrayHeader *)atomic_load(&tRegBigArrRoot);
+    elems = (uintptr_t *)(arr + 1);
+    for (size_t i = 0; i < elemCount; i += stride) {
+        TestNode *n = (TestNode *)scalanative_GC_helix_load_barrier(
+            (void *)elems[i], &elems[i]);
+        assert(n != NULL);
+        assert(n->id == 500000ULL + (i / stride));
+    }
+
+    atomic_store(&tRegBigArrRoot, 0);
+    scalanative_GC_remove_roots(&tRegBigArrRoot, &tRegBigArrRoot + 1);
+    printf("  PASS (4MB array, cards=%zu, elapsed=%llums, 0 lost cross-gen refs)\n",
+           populated, (unsigned long long)elapsedMs);
+}
+
+#ifndef _WIN32
+static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
+    printf("[Regression] POSIX fork() concurrent GC state reset...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    TestNode *root = allocNode(99001);
+    root->next = allocNode(99002);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&root->next,
+                                sizeof(uintptr_t));
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    fflush(stdout);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        // Simulate a fork that happened mid-concurrent-GC with active flags
+        // and verify child resets cleanly and runs allocations + Young/Old GC.
+        atomic_store_explicit(&helixHeap.youngGcActive, true,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.oldGcActive, true,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.oldMarkingActive, true,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.currentOldGroup, 0,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.evacAbortState, 1,
+                              memory_order_relaxed);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1,
+            memory_order_relaxed);
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags, 1,
+            memory_order_relaxed);
+        HelixHeap_AfterForkChild(&helixHeap);
+        assert(!atomic_load(&helixHeap.youngGcActive));
+        assert(!atomic_load(&helixHeap.oldGcActive));
+        assert(!atomic_load(&helixHeap.oldMarkingActive));
+        assert(atomic_load(&helixHeap.currentOldGroup) == -1);
+        assert(atomic_load(&helixHeap.evacAbortState) == 0);
+        assert(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+                   memory_order_relaxed) == 0);
+        assert(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+                   memory_order_relaxed) == 0);
+
+        for (int i = 0; i < 64; i++) {
+            TestNode *n = allocNode(700000ULL + (uint64_t)i);
+            assert(n != NULL);
+            assert(n->id == 700000ULL + (uint64_t)i);
+        }
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+        _exit(0);
+    }
+
+    int status = 0;
+    pid_t waited = waitpid(pid, &status, 0);
+    assert(waited == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(root->id == 99001 && root->next->id == 99002);
+    printf("  PASS (fork child reset active GC flags, allocated & ran Young/Old GC)\n");
+}
+#endif
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4984,6 +5112,11 @@ int main(void) {
     test_corunning_young_during_old_phase1_mark();
 #else
     printf("[Test 21] Phase 1 Co-running skipped (MT disabled)\n");
+#endif
+
+    test_large_crosscard_old_array_and_crdt_race();
+#ifndef _WIN32
+    test_posix_fork_after_gc_and_active_flags();
 #endif
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
