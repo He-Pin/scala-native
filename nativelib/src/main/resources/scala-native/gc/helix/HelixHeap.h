@@ -600,4 +600,15 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap);
 void HelixHeap_LeaveChasingMode(HelixHeap *heap);
 void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld);
 
+enum { HELIX_BG_UNINIT = 0, HELIX_BG_RUNNING = 1, HELIX_BG_FAILED = 2 };
+
+#ifdef __linux__
+HELIX_INTERNAL void helix_saveStartupAffinity(void);
+#endif
+
+HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
+                                             HelixWorkerTask task,
+                                             uint32_t workUnits,
+                                             bool chasingMode);
+
 #endif // HELIX_HEAP_H
