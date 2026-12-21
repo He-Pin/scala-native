@@ -1,3 +1,6 @@
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
+#endif
 #if (!defined(_WIN32) &&                                                       \
      (defined(__x86_64__) || defined(__aarch64__) || defined(__i386__) ||      \
       (defined(__arm__) && (!defined(__thumb__) || defined(__thumb2__))) ||    \
@@ -1176,6 +1179,9 @@ switchTo(ThreadState *thread, Coroutine *self, Coroutine *target) {
     self->pendingOverflow = thread->info->pendingStackOverflowException;
     self->guardOpen = thread->info->stackGuardOpen;
     target->from = self;
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
 #ifdef _WIN32
     self->lastResortGuard = thread->info->lastResortGuard;
     switchStacks(&self->sp, target->sp, &self->teb, &target->teb);

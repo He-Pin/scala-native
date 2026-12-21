@@ -1,3 +1,6 @@
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
+#endif
 // Multi-shot delimited continuations: captured stack fragments are copied
 // out on suspend and copied back, possibly to another address, on resume.
 #if defined(SCALANATIVE_COMPILE_ALWAYS) ||                                     \
@@ -250,6 +253,9 @@ handler_head_longjmp(int arg, ContinuationBoundaryLabel expected) {
             cur == NULL ? 0UL : (unsigned long)cur->id,
             cur == NULL ? NULL : cur->stack_btm);
     }
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
     return _lh_longjmp(cur->buf, arg);
 }
 
@@ -289,6 +295,9 @@ int scalanative_continuation_exception_escape(Exception exception) {
         handlers_store(head->next);
     }
 
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
     _lh_longjmp(head->buf, 1);
     __builtin_unreachable();
 }
@@ -584,6 +593,9 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
 
         debug_printf("Putting result %p to slot %p, header = %p\n",
                      tail->result, tail->result, tail);
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
         return _lh_longjmp(tail->buf, 1);
     } else {
         // We're back, ret_val should be populated.
@@ -979,6 +991,9 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
     rebase_saved_registers(return_buf, continuation->stack_top,
                            continuation->size, target, ret_addr);
 #endif
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
     _lh_longjmp(return_buf, 1);
 #undef fixed_addr
 #undef fixed_addr_clamped
@@ -1038,6 +1053,9 @@ void *scalanative_continuation_multishot_resume(Continuation *continuation,
     handler_push(&h);
     resume_handler_pushed = 1;
     if (_lh_setjmp(h.buf) == 0) {
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
         result = _lh_resume_entry(continuation->size, continuation,
                                   (void *)resume_out);
         handler_head_longjmp(1, label);
