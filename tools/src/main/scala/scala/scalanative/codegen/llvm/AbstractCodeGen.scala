@@ -570,7 +570,18 @@ private[codegen] abstract class AbstractCodeGen(
     "memcmp",
     "strlen",
     "strcmp",
-    "strncmp"
+    "strncmp",
+    "snprintf",
+    "sscanf",
+    "sprintf",
+    "vsnprintf",
+    "vsscanf",
+    "vsprintf",
+    "printf",
+    "fprintf",
+    "fcntl",
+    "open",
+    "ioctl"
   )
 
   // Verified non-allocating, non-safepointing helpers whose only non-leaf calls
@@ -2880,12 +2891,11 @@ private[codegen] abstract class AbstractCodeGen(
            else rawArg).bits
         i += 1
       }
-      val skipNonVoidVarargSp = varargs && retty != nir.Type.Unit
       val liveArr =
-        if (inDirectStatepointFn && letInst != null && !skipNonVoidVarargSp) spCallLive.get(letInst)
+        if (inDirectStatepointFn && letInst != null) spCallLive.get(letInst)
         else null
       val isDeadThrow =
-        inDirectStatepointFn && letInst != null && (spDeadAfterThrow.containsKey(letInst) || skipNonVoidVarargSp)
+        inDirectStatepointFn && letInst != null && spDeadAfterThrow.containsKey(letInst)
 
       if (inDirectStatepointFn && liveArr != null) {
         val spId = gcNextStatepointId
