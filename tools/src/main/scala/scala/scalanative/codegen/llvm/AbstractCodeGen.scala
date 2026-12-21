@@ -566,9 +566,7 @@ private[codegen] abstract class AbstractCodeGen(
   // Verified non-allocating, non-safepointing helpers whose only non-leaf calls
   // are cold dead-after-throw paths (never skipped when hasUnwind is true).
   private val helixVerifiedThrowOnlyLeafCallees: Set[String] = Set(
-    "_SM16java.lang.ObjectD8getClassL15java.lang.ClassEO",
-    "_SM16java.lang.StringD8getCharsiiLAc_iuEO",
-    "_SM16java.lang.StringD6equalsL16java.lang.ObjectzEO"
+    "_SM16java.lang.ObjectD8getClassL15java.lang.ClassEO"
   )
 
   private val helixDeadAfterThrowCallees: Set[String] = Set(
