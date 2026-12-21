@@ -3732,34 +3732,39 @@ static void workerOldUpdateRefs(HelixHeap *heap) {
                 uint64_t rsetWord = atomic_load_explicit(&rset->words[c >> 6],
                                                          memory_order_relaxed);
                 if (rsetWord == 0ULL) {
-                    // Check 8-card words in oldDeltaCards and swapped
-                    // cardSnapshot concurrently outside STW, propagating
-                    // pre-Group-g dirty cards into oldDeltaCards for future
-                    // groups.
-                    for (uint32_t sub = 0; sub < 64U; sub += 8U) {
-                        uint64_t sw = atomic_load_explicit(
-                            (_Atomic(uint64_t) *)&heap->cardSnapshot[c + sub],
+                    // Concurrent mutator barriers write 1-byte atomics into
+                    // oldDeltaCards; use matching 1-byte atomic loads on both
+                    // shared card tables (no mixed-width 8-byte atomic UB).
+                    uint8_t snapBytes[64];
+                    uint8_t deltaBytes[64];
+                    bool anyDirty = false;
+                    for (uint32_t k = 0; k < 64U; k++) {
+                        uint8_t sv = atomic_load_explicit(
+                            (_Atomic(uint8_t) *)&heap->cardSnapshot[c + k],
                             memory_order_acquire);
-                        uint64_t dw = atomic_load_explicit(
-                            (_Atomic(uint64_t) *)&heap->oldDeltaCards[c + sub],
+                        uint8_t dv = atomic_load_explicit(
+                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c + k],
                             memory_order_acquire);
-                        uint64_t combined = dw | sw;
-                        if (combined == 0ULL)
-                            continue;
-                        for (uint32_t k = 0; k < 8U; k++) {
-                            if (((sw >> (k * 8U)) & 0xFFULL) != 0ULL &&
-                                ((dw >> (k * 8U)) & 0xFFULL) == 0ULL) {
-                                atomic_store_explicit(
-                                    (_Atomic(uint8_t) *)&heap
-                                        ->oldDeltaCards[c + sub + k],
-                                    1, memory_order_release);
-                            }
-                            if (((combined >> (k * 8U)) & 0xFFULL) != 0ULL) {
-                                scanCardPreciseSlots(
-                                    heap, c + sub + k, 0, true,
-                                    HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                    updateOldGroupSlotVisitor, &lateCtx);
-                            }
+                        snapBytes[k] = sv;
+                        deltaBytes[k] = dv;
+                        if (sv != 0 || dv != 0)
+                            anyDirty = true;
+                    }
+                    if (!anyDirty) {
+                        c += 64U;
+                        continue;
+                    }
+                    for (uint32_t k = 0; k < 64U; k++) {
+                        if (snapBytes[k] != 0 && deltaBytes[k] == 0) {
+                            atomic_store_explicit(
+                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[c + k],
+                                1, memory_order_release);
+                        }
+                        if (snapBytes[k] != 0 || deltaBytes[k] != 0) {
+                            scanCardPreciseSlots(
+                                heap, c + k, 0, true,
+                                HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                updateOldGroupSlotVisitor, &lateCtx);
                         }
                     }
                     c += 64U;
@@ -3921,7 +3926,9 @@ static void workerOldMergeCards(HelixHeap *heap) {
                 if (dw != 0ULL) {
                     for (size_t k = 0; k < 8U; k++) {
                         if (((dw >> (k * 8U)) & 0xFFULL) != 0ULL) {
-                            deltaCards[c + k] = 1;
+                            atomic_store_explicit(
+                                (_Atomic(uint8_t) *)&deltaCards[c + k], 1,
+                                memory_order_release);
                             atomic_store_explicit(
                                 (_Atomic(uint8_t) *)&activeCards[c + k], 1,
                                 memory_order_relaxed);
@@ -3946,7 +3953,8 @@ static void workerOldMergeCards(HelixHeap *heap) {
             }
             if (drainCards[c] != 0) {
                 drainCards[c] = 0;
-                deltaCards[c] = 1;
+                atomic_store_explicit((_Atomic(uint8_t) *)&deltaCards[c], 1,
+                                      memory_order_release);
                 atomic_store_explicit((_Atomic(uint8_t) *)&activeCards[c], 1,
                                       memory_order_relaxed);
             }
