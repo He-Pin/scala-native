@@ -43,8 +43,9 @@ static inline void HelixCRDT_ClearCardRange(HelixCRDT *crdt, size_t startCard,
     if (endCard > crdt->cardCount)
         endCard = crdt->cardCount;
     if (startCard < endCard) {
-        memset((void *)(crdt->entries + startCard), 0,
-               (endCard - startCard) * sizeof(uint32_t));
+        for (size_t c = startCard; c < endCard; c++) {
+            atomic_store_explicit(&crdt->entries[c], 0U, memory_order_relaxed);
+        }
     }
 }
 
