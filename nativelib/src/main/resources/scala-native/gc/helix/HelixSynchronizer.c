@@ -30,6 +30,11 @@
 #include "shared/Time.h"
 #include "stackOverflowGuards.h"
 #include <errno.h>
+#if defined(__linux__)
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -287,7 +292,9 @@ static void diagnoseStuckThreads(MutatorThread *self, int activeCount) {
 }
 
 static void suspendThreads(void);
+#if !(defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__))
 static void resumeThreads(void);
+#endif
 static void waitForResumption(MutatorThread *selfThread);
 
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
@@ -557,10 +564,33 @@ static void setupTrapHandler(void) {
 #endif
 }
 
+#if defined(__linux__)
+static _Atomic(uint32_t) g_helixResumeEpoch = 0U;
+static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
+#endif
+
 static void waitForResumption(MutatorThread *selfThread) {
 #ifdef _WIN32
     if (WAIT_OBJECT_0 != WaitForSingleObject(selfThread->wakeupEvent, INFINITE))
         _Exit((int)GetLastError());
+#elif defined(__linux__)
+    (void)selfThread;
+    int savedErrno = errno;
+    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                memory_order_acquire)) {
+        uint32_t epoch =
+            atomic_load_explicit(&g_helixResumeEpoch, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_seq_cst);
+        if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_seq_cst)) {
+            syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAIT_PRIVATE, epoch,
+                    NULL, NULL, 0);
+        }
+        atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_relaxed);
+    }
+    errno = savedErrno;
 #else
     int oldCancelState;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldCancelState);
@@ -573,6 +603,7 @@ static void waitForResumption(MutatorThread *selfThread) {
 #endif
 }
 
+#if !defined(__linux__)
 static void resumeOneThread(MutatorThread *thread) {
 #ifdef _WIN32
     SetEvent(thread->wakeupEvent);
@@ -583,6 +614,7 @@ static void resumeOneThread(MutatorThread *thread) {
     pthread_mutex_unlock(&thread->wakeupLock);
 #endif
 }
+#endif
 
 static void suspendThreads(void) {
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
@@ -594,6 +626,7 @@ static void suspendThreads(void) {
     YieldPointTrap_arm(scalanative_GC_yieldpoint_trap);
 }
 
+#if !defined(__linux__)
 static void resumeThreads(void) {
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
@@ -605,6 +638,7 @@ static void resumeThreads(void) {
         }
     }
 }
+#endif
 
 #else // !SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 
@@ -875,7 +909,16 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
         }
     }
 #endif
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+    YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
+                          memory_order_release);
+    atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
+    uint32_t deferredFutexWaiters =
+        atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
+#else
     resumeThreads();
+#endif
     if (self != NULL) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
@@ -913,6 +956,15 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     }
     helixCurStwRecording = false;
     mutex_unlock(&synchronizerLock);
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+    // Issue FUTEX_WAKE_PRIVATE strictly after releasing both MutatorThreads
+    // read lock and synchronizerLock so woken mutators never immediately block
+    // on locks still held by a preempted GC thread.
+    if (deferredFutexWaiters > 0U) {
+        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
+                NULL, NULL, 0);
+    }
+#endif
     if (UNLIKELY(flushCount > 0)) {
         helixStwStatsWriteBatch(flushBatch, flushCount);
     }

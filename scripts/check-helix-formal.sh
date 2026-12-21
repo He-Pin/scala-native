@@ -62,20 +62,52 @@ case "$APALACHE_VERSION_LINE" in
 esac
 echo "apalache: $APALACHE_VERSION_LINE ($APALACHE_BIN)"
 
-DEFAULT_LEAN="$TOOLS/lean-extract/lean-4.19.0-darwin_aarch64/bin/lean"
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+case "${OS_NAME}_${ARCH_NAME}" in
+Darwin_arm64 | Darwin_aarch64)
+    LEAN_PLATFORM="darwin_aarch64"
+    LEAN_DEFAULT_SHA256="94d4246fd90a152a4819419498d3e45c941a31638a57a0a8e32561494ab6cea7"
+    ;;
+Darwin_x86_64)
+    LEAN_PLATFORM="darwin"
+    LEAN_DEFAULT_SHA256=""
+    ;;
+Linux_x86_64 | Linux_amd64)
+    LEAN_PLATFORM="linux"
+    LEAN_DEFAULT_SHA256=""
+    ;;
+Linux_aarch64 | Linux_arm64)
+    LEAN_PLATFORM="linux_aarch64"
+    LEAN_DEFAULT_SHA256=""
+    ;;
+*)
+    die "unsupported platform for Lean 4.19.0: ${OS_NAME}_${ARCH_NAME}"
+    ;;
+esac
+LEAN_ARCHIVE="lean-4.19.0-${LEAN_PLATFORM}.tar.zst"
+DEFAULT_LEAN="$TOOLS/lean-extract/lean-4.19.0-${LEAN_PLATFORM}/bin/lean"
 LEAN_BIN="${LEAN_BIN:-$DEFAULT_LEAN}"
 if [ ! -x "$LEAN_BIN" ]; then
     LEAN_BIN="$(find "$TOOLS/lean-extract" -type f -name lean \
         -perm -111 2>/dev/null | sort | sed -n '1p' || true)"
 fi
 [ -n "$LEAN_BIN" ] && [ -x "$LEAN_BIN" ] ||
-    die "Lean 4.19.0 not found under $TOOLS/lean-extract (set LEAN_BIN)"
+    die "Lean 4.19.0 ($LEAN_PLATFORM) not found under $TOOLS/lean-extract (set LEAN_BIN)"
 LEAN_VERSION_LINE="$("$LEAN_BIN" --version 2>&1 | first_line)"
 case "$LEAN_VERSION_LINE" in
 *"version 4.19.0"*) ;;
 *) die "expected Lean 4.19.0, got: $LEAN_VERSION_LINE" ;;
 esac
-echo "lean: $LEAN_VERSION_LINE ($LEAN_BIN)"
+echo "lean: $LEAN_VERSION_LINE ($LEAN_BIN, platform=$LEAN_PLATFORM)"
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
 
 check_sha256() {
     local file="$1" expected="$2" label="$3"
@@ -83,8 +115,12 @@ check_sha256() {
         echo "WARN: $label archive not found at $file (skipping archive SHA-256)"
         return 0
     fi
+    if [ -z "$expected" ]; then
+        echo "WARN: no pinned SHA-256 for $label (set LEAN_ARCHIVE_SHA256 to verify)"
+        return 0
+    fi
     local actual
-    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+    actual="$(sha256_file "$file")"
     if [ "$actual" != "$expected" ]; then
         die "$label SHA-256 mismatch: expected $expected, got $actual"
     fi
@@ -94,9 +130,9 @@ check_sha256() {
 check_sha256 "$TOOLS/apalache-download/apalache-0.63.0.tgz" \
     "a756e96af249bf33cd7629667a49472cb26ac8227c48583da139b414834d59df" \
     "apalache-0.63.0.tgz"
-check_sha256 "$TOOLS/lean-download/lean-4.19.0-darwin_aarch64.tar.zst" \
-    "94d4246fd90a152a4819419498d3e45c941a31638a57a0a8e32561494ab6cea7" \
-    "lean-4.19.0-darwin_aarch64.tar.zst"
+check_sha256 "$TOOLS/lean-download/$LEAN_ARCHIVE" \
+    "${LEAN_ARCHIVE_SHA256:-$LEAN_DEFAULT_SHA256}" \
+    "$LEAN_ARCHIVE"
 
 RUN_ID="formal-$(date +%Y%m%d-%H%M%S)-$$"
 RUN_DIR="$TARGET/helix-formal/$RUN_ID"

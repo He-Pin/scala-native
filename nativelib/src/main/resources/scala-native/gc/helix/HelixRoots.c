@@ -37,6 +37,19 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
             // Young/Survivor region for parallel workerYoungEvac scanning.
             return;
         }
+        // In Init-Young STW (YOUNG_ONLY + pinRegions), every pinned
+        // Young/Survivor region has all populated cards bulk-dirtied for
+        // parallel workerYoungEvac scanning outside STW. Pinning directly on
+        // `word < r->top` avoids 64 KiB TLAB linear walks inside
+        // HelixHeap_FindObjectContaining.
+        if (ctx->pinRegions && ctx->onRoot == NULL) {
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_relaxed);
+            if (word < rTop) {
+                HelixRegion_SetCyclePinBits(r, HELIX_CYCLE_PIN_YOUNG, true);
+            }
+            return;
+        }
     } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
