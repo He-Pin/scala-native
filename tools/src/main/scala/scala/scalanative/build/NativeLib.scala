@@ -188,7 +188,10 @@ private[scalanative] object NativeLib {
           if (config.compilerConfig.gc != GC.boehm) None
           else Some("-DSCALANATIVE_GC_STOPS_THREADS_ANYWHERE"),
           if (!config.useTrapBasedGCYieldPoints) None
-          else Some("-DSCALANATIVE_GC_USE_YIELDPOINT_TRAPS")
+          else Some("-DSCALANATIVE_GC_USE_YIELDPOINT_TRAPS"),
+          if (!(config.compilerConfig.gc == GC.Helix &&
+                config.helixPreserveMostSupported)) None
+          else Some("-DSCALANATIVE_HELIX_PRESERVE_MOST=1")
         ).flatten ++
           GarbageCollectorConfig.Settings
             .resolve(config.compilerConfig)
