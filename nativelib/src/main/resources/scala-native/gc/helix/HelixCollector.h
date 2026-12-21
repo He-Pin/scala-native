@@ -58,4 +58,9 @@ bool HelixCollector_IsObjectLiveAfterOldMark(HelixHeap *heap, Object *obj);
 NOINLINE void HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
                                                           bool callerIsMutator);
 
+// Single-threaded post-fork mid-GC recovery: self-heals live slots pointing
+// to forwarded objects and scrubs 0b11 forwarding shells in former CSet regions.
+void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
+                                          bool hadAnyCSet);
+
 #endif // HELIX_COLLECTOR_H

@@ -4691,24 +4691,33 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
                                 sizeof(uintptr_t));
     size_t wrCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&wr->referent);
 
-    // Permanently pin target's region so Round 1 excludes it from Young CSet
-    // (csetTable[targetR] == HELIX_CSET_NONE while state is YOUNG/SURVIVOR).
+    // Pin target's region with oldGcActive=true so Round 1 excludes it from
+    // Young CSet without in-place tenuring (state stays YOUNG_SURVIVOR).
+    bool prevOldActive = atomic_load_explicit(&helixHeap.oldGcActive,
+                                              memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
     HelixRegion_AddPermanentPin(&helixHeap.regions[targetR]);
     target = NULL;
     scrubStackFrame();
     HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.oldGcActive, prevOldActive,
+                          memory_order_release);
 
     wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
     assert(wr != NULL);
     uint32_t wrR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)wr);
     HelixRegionState wrSt = (HelixRegionState)atomic_load_explicit(
         &helixHeap.regions[wrR].state, memory_order_relaxed);
+    HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[targetR].state, memory_order_relaxed);
+    assert(targetSt == HELIX_REGION_YOUNG ||
+           targetSt == HELIX_REGION_YOUNG_SURVIVOR);
     if (wrSt == HELIX_REGION_OLD) {
         assert(helixHeap.cardTable[wrCard] != 0);
     }
 
     // Unpin target's region and run Round 2 Young GC: WeakRef must be cleared.
-    atomic_store_explicit(&helixHeap.regions[targetR].permanentPins, 0,
+    atomic_store_explicit(&helixHeap.regions[targetR].permanentPinCount, 0,
                           memory_order_release);
     HelixCollector_CollectYoung(&helixHeap, true);
     wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);

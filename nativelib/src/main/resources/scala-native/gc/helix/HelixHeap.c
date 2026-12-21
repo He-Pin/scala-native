@@ -1155,6 +1155,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_relaxed) ||
         atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+            memory_order_relaxed) != 0 ||
+        atomic_load_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
             memory_order_relaxed) != 0 ||
         atomic_load_explicit(
@@ -1168,6 +1171,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->currentOldGroup, -1, memory_order_relaxed);
     atomic_store_explicit(&heap->evacAbortState, 0, memory_order_relaxed);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, 0,
+        memory_order_relaxed);
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
         memory_order_relaxed);
@@ -1183,6 +1189,50 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixWorkQueue_Clear(&heap->youngWeakRefQueue);
         HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
         HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+        HelixSpanQueue_Clear(&heap->oldSpanQueue);
+        if (heap->spanQueueState != NULL && heap->spanCount > 0) {
+            memset((void *)heap->spanQueueState, 0,
+                   heap->spanCount * sizeof(*heap->spanQueueState));
+        }
+        // OR-merge any in-flight snapshot/delta/group dirty cards back into
+        // cardTable before clearing the auxiliary buffers.
+        size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
+        size_t activeCards =
+            (size_t)HelixHeap_CommittedRegions(heap) * cardsPerRegion;
+        if (heap->cardTable != NULL && activeCards > 0) {
+            if (heap->cardSnapshot != NULL) {
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->cardSnapshot[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->cardSnapshot[c] = 0;
+                    }
+                }
+            }
+            if (heap->oldDeltaCards != NULL) {
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->oldDeltaCards[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->oldDeltaCards[c] = 0;
+                    }
+                }
+            }
+            if (heap->oldGroupCardSnapshot != NULL) {
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->oldGroupCardSnapshot[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->oldGroupCardSnapshot[c] = 0;
+                    }
+                }
+            }
+            if (heap->oldGroupDrainCards != NULL) {
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->oldGroupDrainCards[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->oldGroupDrainCards[c] = 0;
+                    }
+                }
+            }
+        }
     }
 
     helix_mutex_init(&heap->bgLock);
@@ -1220,6 +1270,19 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     // threads that do not survive fork(), and clear any active CSet entries
     // and cycle pin bits left behind by an interrupted concurrent cycle.
     uint32_t committed = HelixHeap_CommittedRegions(heap);
+    bool hadAnyCSet = false;
+    if (heap->csetTable != NULL) {
+        for (uint32_t i = 0; i < committed; i++) {
+            if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                     memory_order_relaxed) != HELIX_CSET_NONE) {
+                hadAnyCSet = true;
+                break;
+            }
+        }
+    }
+    if (hadActiveGc || hadAnyCSet) {
+        HelixCollector_RecoverAfterForkChild(heap, hadActiveGc, hadAnyCSet);
+    }
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];
         if (heap->csetTable != NULL &&
