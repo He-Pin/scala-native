@@ -130,6 +130,12 @@ static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
     return (void *)aligned;
 }
 
+static void *reserveMetadataOrExit(size_t size, const char *what) {
+    size_t pageSize = getPageSize();
+    size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
+    return mapAlignedOrExit(rounded, pageSize, what);
+}
+
 static void *mapMetadataOrExit(size_t size, const char *what) {
     size_t pageSize = getPageSize();
     size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
@@ -144,6 +150,157 @@ static void *mapMetadataOrExit(size_t size, const char *what) {
     return mem;
 }
 
+static void commitMetadataRange(void *base, size_t byteOff, size_t byteLen,
+                                const char *what) {
+#ifdef _WIN32
+    if (base == NULL || byteLen == 0) {
+        return;
+    }
+    size_t pageSize = getPageSize();
+    size_t pageMask = pageSize - 1U;
+    size_t start = byteOff & ~pageMask;
+    size_t end = byteOff + byteLen;
+    if (end < byteOff) {
+        GC_LOG_ERROR("Helix GC: overflow committing %s", what);
+        _Exit(1);
+    }
+    size_t roundedEnd = Helix_AlignUp(end, pageSize);
+    if (roundedEnd < end) {
+        GC_LOG_ERROR("Helix GC: overflow rounding commit end for %s", what);
+        _Exit(1);
+    }
+    size_t commitSize = roundedEnd - start;
+    if (!memoryCommit((void *)((uintptr_t)base + start), commitSize)) {
+        GC_LOG_ERROR("Helix GC: failed to commit %zu bytes at +%zu for %s",
+                     commitSize, start, what);
+        _Exit(1);
+    }
+#else
+    (void)base;
+    (void)byteOff;
+    (void)byteLen;
+    (void)what;
+#endif
+}
+
+static void commitBitmapRegionRange(const HelixHeap *heap,
+                                    const HelixBitmap *bm,
+                                    uint32_t startRegion, uint32_t regionCount,
+                                    const char *what) {
+#ifdef _WIN32
+    if (bm->words == NULL || regionCount == 0) {
+        return;
+    }
+    size_t granulesPerRegion = heap->regionSize >> HELIX_GRANULE_SHIFT;
+    size_t startGranule = (size_t)startRegion * granulesPerRegion;
+    size_t endGranule = startGranule + (size_t)regionCount * granulesPerRegion;
+    size_t startWord = startGranule >> 6;
+    size_t endWord = (endGranule + 63U) >> 6;
+    commitMetadataRange((void *)bm->words, startWord * sizeof(uint64_t),
+                        (endWord - startWord) * sizeof(uint64_t), what);
+#else
+    (void)heap;
+    (void)bm;
+    (void)startRegion;
+    (void)regionCount;
+    (void)what;
+#endif
+}
+
+static void commitCardRegionRange(const HelixHeap *heap, uint8_t *table,
+                                  uint32_t startRegion, uint32_t regionCount,
+                                  size_t elemSize, const char *what) {
+#ifdef _WIN32
+    if (table == NULL || regionCount == 0) {
+        return;
+    }
+    size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
+    size_t startCard = (size_t)startRegion * cardsPerRegion;
+    size_t cardCount = (size_t)regionCount * cardsPerRegion;
+    commitMetadataRange((void *)table, startCard * elemSize,
+                        cardCount * elemSize, what);
+#else
+    (void)heap;
+    (void)table;
+    (void)startRegion;
+    (void)regionCount;
+    (void)elemSize;
+    (void)what;
+#endif
+}
+
+static void commitCoreMetadataRange(HelixHeap *heap, uint32_t startRegion,
+                                    uint32_t regionCount) {
+#ifdef _WIN32
+    if (regionCount == 0) {
+        return;
+    }
+    commitMetadataRange((void *)heap->regions,
+                        (size_t)startRegion * sizeof(HelixRegion),
+                        (size_t)regionCount * sizeof(HelixRegion),
+                        "region descriptor table");
+    commitMetadataRange((void *)heap->csetTable, (size_t)startRegion,
+                        (size_t)regionCount, "cset table");
+    commitCardRegionRange(heap, heap->cardTable, startRegion, regionCount,
+                          sizeof(uint8_t), "card table");
+    commitBitmapRegionRange(heap, &heap->allocBitmap, startRegion, regionCount,
+                            "alloc bitmap");
+    commitBitmapRegionRange(heap, &heap->pinBitmap, startRegion, regionCount,
+                            "pin bitmap");
+#else
+    (void)heap;
+    (void)startRegion;
+    (void)regionCount;
+#endif
+}
+
+static void commitYoungMetadataRange(HelixHeap *heap, uint32_t startRegion,
+                                     uint32_t regionCount) {
+#ifdef _WIN32
+    commitCardRegionRange(heap, heap->cardSnapshot, startRegion, regionCount,
+                          sizeof(uint8_t), "card snapshot");
+#else
+    (void)heap;
+    (void)startRegion;
+    (void)regionCount;
+#endif
+}
+
+static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
+                                   uint32_t regionCount) {
+#ifdef _WIN32
+    if (regionCount == 0) {
+        return;
+    }
+    commitBitmapRegionRange(heap, &heap->liveBitmap, startRegion, regionCount,
+                            "live bitmap");
+    commitBitmapRegionRange(heap, &heap->scannedBitmap, startRegion,
+                            regionCount, "scanned bitmap");
+    if (heap->spanQueueState != NULL) {
+        size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
+        size_t startSpan = (size_t)startRegion * spansPerRegion;
+        size_t spanCount = (size_t)regionCount * spansPerRegion;
+        commitMetadataRange((void *)heap->spanQueueState,
+                            startSpan * sizeof(_Atomic(uint16_t)),
+                            spanCount * sizeof(_Atomic(uint16_t)),
+                            "span queue state");
+    }
+    commitCardRegionRange(heap, heap->oldDeltaCards, startRegion, regionCount,
+                          sizeof(uint8_t), "old delta cards");
+    commitCardRegionRange(heap, heap->oldGroupDrainCards, startRegion,
+                          regionCount, sizeof(uint8_t),
+                          "old group drain cards");
+    if (heap->crdt.entries != NULL) {
+        commitCardRegionRange(heap, (uint8_t *)heap->crdt.entries, startRegion,
+                              regionCount, sizeof(uint32_t), "CRDT");
+    }
+#else
+    (void)heap;
+    (void)startRegion;
+    (void)regionCount;
+#endif
+}
+
 // =============================================================================
 // Lazy Auxiliary Metadata Initialization (PR #5792)
 // =============================================================================
@@ -156,7 +313,10 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
     if (!atomic_load_explicit(&heap->youngMetadataReady,
                               memory_order_relaxed)) {
         heap->cardSnapshot =
-            (uint8_t *)mapMetadataOrExit(heap->cardCount, "card snapshot");
+            (uint8_t *)reserveMetadataOrExit(heap->cardCount, "card snapshot");
+        uint32_t committed =
+            atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
+        commitYoungMetadataRange(heap, 0, committed);
         atomic_store_explicit(&heap->youngMetadataReady, true,
                               memory_order_release);
     }
@@ -171,25 +331,29 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
     mutex_lock(&heap->metadataLock);
     if (!atomic_load_explicit(&heap->oldMetadataReady, memory_order_relaxed)) {
         size_t objBitmapBytes = HelixBitmap_RequiredBytes(heap->granuleCount);
-        void *liveBmMem = mapMetadataOrExit(objBitmapBytes, "live bitmap");
+        void *liveBmMem = reserveMetadataOrExit(objBitmapBytes, "live bitmap");
         HelixBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
 
         void *scannedBmMem =
-            mapMetadataOrExit(objBitmapBytes, "scanned bitmap");
+            reserveMetadataOrExit(objBitmapBytes, "scanned bitmap");
         HelixBitmap_Init(&heap->scannedBitmap, scannedBmMem,
                          heap->granuleCount);
 
-        heap->spanQueueState = (_Atomic(uint16_t) *)mapMetadataOrExit(
+        heap->spanQueueState = (_Atomic(uint16_t) *)reserveMetadataOrExit(
             heap->spanCount * sizeof(_Atomic(uint16_t)), "span queue state");
 
-        heap->oldDeltaCards =
-            (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
-        heap->oldGroupDrainCards = (uint8_t *)mapMetadataOrExit(
+        heap->oldDeltaCards = (uint8_t *)reserveMetadataOrExit(
+            heap->cardCount, "old delta cards");
+        heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
             heap->cardCount, "old group drain cards");
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
-        void *crdtMem = mapMetadataOrExit(crdtBytes, "CRDT");
+        void *crdtMem = reserveMetadataOrExit(crdtBytes, "CRDT");
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
+
+        uint32_t committed =
+            atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
+        commitOldMetadataRange(heap, 0, committed);
 
         atomic_store_explicit(&heap->oldMetadataReady, true,
                               memory_order_release);
@@ -907,16 +1071,19 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // are touched at startup) and mutator fast-path barrier/lookup tables.
     // Auxiliary GC-only tables (cardSnapshot, oldDeltaCards, liveBitmap, CRDT,
     // and 16 groupRSets) are deferred until Young/Old GC actually runs.
-    heap->regions = (HelixRegion *)mapMetadataOrExit(
+    heap->regions = (HelixRegion *)reserveMetadataOrExit(
         (size_t)maxRegions * sizeof(HelixRegion), "region descriptor table");
-    heap->csetTable = (uint8_t *)mapMetadataOrExit(maxRegions, "cset table");
-    heap->cardTable = (uint8_t *)mapMetadataOrExit(cardCount, "card table");
+    heap->csetTable =
+        (uint8_t *)reserveMetadataOrExit(maxRegions, "cset table");
+    heap->cardTable = (uint8_t *)reserveMetadataOrExit(cardCount, "card table");
 
     size_t objBitmapBytes = HelixBitmap_RequiredBytes(granuleCount);
-    void *allocBmMem = mapMetadataOrExit(objBitmapBytes, "alloc bitmap");
-    void *pinBmMem = mapMetadataOrExit(objBitmapBytes, "pin bitmap");
+    void *allocBmMem = reserveMetadataOrExit(objBitmapBytes, "alloc bitmap");
+    void *pinBmMem = reserveMetadataOrExit(objBitmapBytes, "pin bitmap");
     HelixBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
     HelixBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
+
+    commitCoreMetadataRange(heap, 0, initRegions);
 
     mutex_init(&heap->metadataLock);
     atomic_init(&heap->youngMetadataReady, false);
@@ -1313,6 +1480,18 @@ bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
         mutex_unlock(&heap->regionLock);
         return false;
     }
+    // Commit metadata slices for [cur, cur + add) before exposing the new
+    // regions on freeListHead or advancing committedRegions.
+    mutex_lock(&heap->metadataLock);
+    commitCoreMetadataRange(heap, cur, add);
+    if (atomic_load_explicit(&heap->youngMetadataReady,
+                             memory_order_acquire)) {
+        commitYoungMetadataRange(heap, cur, add);
+    }
+    if (atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire)) {
+        commitOldMetadataRange(heap, cur, add);
+    }
+    mutex_unlock(&heap->metadataLock);
 #endif
     for (int64_t i = (int64_t)(cur + add) - 1; i >= (int64_t)cur; i--) {
         initRegionDescriptor(heap, (uint32_t)i);
