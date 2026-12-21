@@ -12,6 +12,7 @@ import scalanative.util.{ScopedVar, unsupported}
 
 private[scalanative] object Lower {
   import ExternalThreadEntry._
+  import HelixBarriers._
 
   def apply(
       defns: Seq[nir.Defn]
@@ -33,18 +34,6 @@ private[scalanative] object Lower {
     defn => impl.onDefn(defn).asInstanceOf[nir.Defn.Define]
   }
 
-  private final case class HelixBlockState(
-      freshYoung: Set[nir.Local],
-      freshSatbFree: Set[nir.Local],
-      cachedIsEvac: Option[nir.Val],
-      cachedIsMarking: Option[nir.Val],
-      cachedCardTableBias: Option[nir.Val],
-      knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
-  )
-  private object HelixBlockState {
-    val Empty: HelixBlockState =
-      HelixBlockState(Set.empty, Set.empty, None, None, None, Map.empty)
-  }
 
   private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
     import meta._
@@ -2069,30 +2058,11 @@ private[scalanative] object Lower {
       buf.let(n, nir.Op.Copy(elem), unwind)
     }
 
-    private def isHelixReferenceType(ty: nir.Type): Boolean = ty match {
-      case nir.Type.Unit | nir.Type.Null | nir.Type.Nothing => false
-      case _: nir.Type.RefKind                              => true
-      case _                                                => false
-    }
-
-    private def isHelixConstantNonHeap(v: nir.Val): Boolean = v match {
-      case nir.Val.Null | _: nir.Val.String | _: nir.Val.Global | _: nir.Val.Zero | _: nir.Val.Const | _: nir.Val.ClassOf =>
-        true
-      case _ => false
-    }
-
-    // Above this lowered NIR instruction count (e.g. massive static table
-    // initializers like 50k-entry arrays), emit branchless 1-call barriers so
-    // CFG basic-block count stays linear and LLVM -O2 compiles in milliseconds.
-    // Compact 1-branch LVB/SATB gates keep IR small enough to inline across
-    // large optimized interpreter/match loops up to 32k NIR instructions.
-    private final val HelixInlineBarrierMaxInsts = 32768
-
     private def genHelixStateFieldPtr(
         buf: nir.InstructionBuilder,
         fieldIdx: nir.Val.Int
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): nir.Val =
-      buf.elem(GCHelixStateStructTy, GCHelixState, Seq(zero, fieldIdx), unwind)
+      HelixBarriers.genHelixStateFieldPtr(buf, fieldIdx, unwind)
 
     /** Helix GC Loaded Value Barrier (LVB): Ensures any loaded heap reference pointing into the active evacuation Collection Set is forwarded to its To-Space
      *  copy and the slot is self-healed.
@@ -2744,20 +2714,20 @@ private[scalanative] object Lower {
           val Seq(obj, clsRtti: nir.Val.Global) = args.map(genVal(buf, _)): @unchecked
           buf.let(n, nir.Op.Copy(genIsExactClass(buf, obj, clsRtti)), unwind)
 
-        case nir.Val.Global(global: nir.Global.Member, _) if externName(global).contains(Lower.GCPinName) =>
+        case nir.Val.Global(global: nir.Global.Member, _) if externName(global).contains(HelixBarriers.GCPinName) =>
           if (platform.useHelixGCBarriers) {
             buf.call(
-              Lower.GCHelixPinSig,
-              Lower.GCHelixPin,
+              HelixBarriers.GCHelixPinSig,
+              HelixBarriers.GCHelixPin,
               Seq(genVal(buf, args.head)),
               nir.Next.None
             )
           }
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicLoadNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicLoadNames.contains) =>
           genHelixAtomicLoadWrap(genVal(buf, args.head))
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicStoreNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicStoreNames.contains) =>
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
@@ -2766,7 +2736,7 @@ private[scalanative] object Lower {
           genHelixCardPostWrite(buf, slotPtr, storeVal)
 
         case nir.Val.Global(global: nir.Global.Member, _)
-            if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicExchangeNames.contains) =>
+            if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicExchangeNames.contains) =>
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs.head
           val storeVal = loweredArgs(1)
@@ -2788,7 +2758,7 @@ private[scalanative] object Lower {
             buf.let(n, nir.Op.Copy(rawRet), unwind)
           }
 
-        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(Lower.HelixAtomicCasNames.contains) =>
+        case nir.Val.Global(global: nir.Global.Member, _) if platform.useHelixGCBarriers && externName(global).exists(HelixBarriers.HelixAtomicCasNames.contains) =>
           val name = externName(global).get
           val loweredArgs = args.map(genVal(buf, _))
           val slotPtr = loweredArgs(0)
@@ -2802,8 +2772,8 @@ private[scalanative] object Lower {
           buf.let(
             n,
             nir.Op.Call(
-              Lower.GCHelixAtomicCasIntptrSig,
-              Lower.GCHelixAtomicCasIntptr,
+              HelixBarriers.GCHelixAtomicCasIntptrSig,
+              HelixBarriers.GCHelixAtomicCasIntptr,
               Seq(slotPtr, expPtr, desired, succOrder, failOrder, weakFlag)
             ),
             unwind
@@ -4243,82 +4213,8 @@ private[scalanative] object Lower {
     nir.Type.Ptr
   )
 
-  // Helix GC barriers and pinning
-  val GCPinName = "scalanative_GC_pin"
-  // Single cache-line barrier state struct (matches `HelixBarrierState` in
-  // `gc/helix/HelixHeap.h`).
-  val GCHelixStateName = Extern("scalanative_GC_helix_state")
-  val GCHelixState = nir.Val.Global(GCHelixStateName, nir.Type.Ptr)
-  val GCHelixStateStructTy = nir.Type.StructValue(
-    Seq(
-      nir.Type.Byte, // 0: evacActive
-      nir.Type.Byte, // 1: markingActive
-      nir.Type.Byte, // 2: weakProcFlags
-      nir.Type.Size, // 3: heapBase
-      nir.Type.Size, // 4: heapSize
-      nir.Type.Size, // 5: regionShift
-      nir.Type.Ptr, // 6: csetTable
-      nir.Type.Ptr, // 7: cardTable
-      nir.Type.Ptr // 8: cardTableBias (cardTable - (heapBase >> 9))
-    )
-  )
-  val GCHelixStateEvacIdx = nir.Val.Int(0)
-  val GCHelixStateMarkingIdx = nir.Val.Int(1)
-  val GCHelixStateHeapBaseIdx = nir.Val.Int(3)
-  val GCHelixStateHeapSizeIdx = nir.Val.Int(4)
-  val GCHelixStateRegionShiftIdx = nir.Val.Int(5)
-  val GCHelixStateCSetTableIdx = nir.Val.Int(6)
-  val GCHelixStateCardTableIdx = nir.Val.Int(7)
-  val GCHelixStateCardTableBiasIdx = nir.Val.Int(8)
-
-  val GCHelixLoadBarrierName = Extern("scalanative_GC_helix_load_barrier")
-  val GCHelixLoadBarrierSig =
-    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr), nir.Type.Ptr)
-  val GCHelixLoadBarrier = nir.Val.Global(GCHelixLoadBarrierName, nir.Type.Ptr)
-  val GCHelixLoadBarrierFastName = Extern("scalanative_GC_helix_load_barrier_fast")
-  val GCHelixLoadBarrierFast =
-    nir.Val.Global(GCHelixLoadBarrierFastName, nir.Type.Ptr)
-
-  val GCHelixSatbBarrierName = Extern("scalanative_GC_helix_satb_barrier")
-  val GCHelixSatbBarrierSig =
-    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
-  val GCHelixSatbBarrier = nir.Val.Global(GCHelixSatbBarrierName, nir.Type.Ptr)
-  val GCHelixSatbFastName = Extern("scalanative_GC_helix_satb_fast")
-  val GCHelixSatbFast = nir.Val.Global(GCHelixSatbFastName, nir.Type.Ptr)
-  val GCHelixCardFastName = Extern("scalanative_GC_helix_card_fast")
-  val GCHelixCardFast = nir.Val.Global(GCHelixCardFastName, nir.Type.Ptr)
-
-  val GCHelixPinName = Extern("scalanative_GC_helix_pin")
-  val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
-  val GCHelixPin = nir.Val.Global(GCHelixPinName, nir.Type.Ptr)
-
-  val GCHelixAtomicCasIntptrName = Extern("scalanative_GC_helix_atomic_cas_intptr")
-  val GCHelixAtomicCasIntptrSig = nir.Type.Function(
-    Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Size, nir.Type.Int, nir.Type.Int, nir.Type.Bool),
-    nir.Type.Bool
-  )
-  val GCHelixAtomicCasIntptr =
-    nir.Val.Global(GCHelixAtomicCasIntptrName, nir.Type.Ptr)
-
-  val HelixAtomicLoadNames: Set[String] = Set(
-    "scalanative_atomic_load_intptr",
-    "scalanative_atomic_load_explicit_intptr"
-  )
-  val HelixAtomicStoreNames: Set[String] = Set(
-    "scalanative_atomic_init_intptr",
-    "scalanative_atomic_store_intptr",
-    "scalanative_atomic_store_explicit_intptr"
-  )
-  val HelixAtomicExchangeNames: Set[String] = Set(
-    "scalanative_atomic_exchange_intptr",
-    "scalanative_atomic_exchange_explicit_intptr"
-  )
-  val HelixAtomicCasNames: Set[String] = Set(
-    "scalanative_atomic_compare_exchange_strong_intptr",
-    "scalanative_atomic_compare_exchange_strong_explicit_intptr",
-    "scalanative_atomic_compare_exchange_weak_intptr",
-    "scalanative_atomic_compare_exchange_weak_explicit_intptr"
-  )
+  // Re-exported for AbstractCodeGen (see HelixBarriers for full definitions).
+  val GCHelixStateName = HelixBarriers.GCHelixStateName
 
   private val RuntimeVirtualThread = nir.Global.Top("scala.scalanative.runtime.VirtualThread")
   private val RuntimeBlockerModule = nir.Global.Top("scala.scalanative.runtime.Blocker$")
