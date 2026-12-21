@@ -2532,20 +2532,20 @@ NOINLINE void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti,
     return (void *)obj;
 }
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
     return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
-                                                           size_t alignedSize) {
+HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
+                                                         size_t alignedSize) {
     if (alignedSize > helixHeap.regionSize / 2) {
         return HelixHeap_AllocLarge(&helixHeap, rtti, alignedSize);
     }
     return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
@@ -2558,7 +2558,7 @@ HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
     return HelixHeap_AllocArray(&helixHeap, rtti, length, stride, size);
 }
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen) {
     // Keep srcObj on the C stack across HelixHeap_AllocArraySlow (which may

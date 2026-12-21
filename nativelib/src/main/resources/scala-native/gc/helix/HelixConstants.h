@@ -49,16 +49,32 @@
 #endif
 #endif // !GC_ALLOC_INLINE
 
-// Cold slow-path calling convention for inlined allocation & barrier fast
-// paths: preserve_mostcc on POSIX aarch64/x86_64 prevents LLVM from spilling
-// caller-saved registers across hot allocation and barrier loops.
-// Guard preserve_most against Clang < 17 x86_64 miscompilation where %rax is
-// saved/restored around non-void slow-path return values.
-#if defined(__clang__) && (__clang_major__ >= 17) &&                           \
-    (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
+// Cold slow-path calling conventions for allocation & barrier fast paths:
+// - HELIX_BARRIER_SLOW_PATH: void slow paths (unaffected by LLVM D141020 %rax
+//   bug); preserve_most + cold on POSIX aarch64/x86_64 across all Clang versions.
+// - HELIX_ALLOC_SLOW_PATH: C-internal non-void alloc slow paths; preserve_most
+//   on POSIX aarch64 or x86_64 Clang >= 17, cold otherwise.
+// - HELIX_LVB_SLOW_PATH: cross-.bc/.c non-void read barriers; preserve_most
+//   ONLY on POSIX aarch64 so .bc and .c agree on standard C ABI on x86_64
+//   across Clang 15-22.
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 #define HELIX_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
 #else
 #define HELIX_BARRIER_SLOW_PATH __attribute__((cold))
+#endif
+
+#if !defined(_WIN32) &&                                                        \
+    (defined(__aarch64__) ||                                                   \
+     (defined(__x86_64__) && defined(__clang__) && (__clang_major__ >= 17)))
+#define HELIX_ALLOC_SLOW_PATH __attribute__((preserve_most, cold))
+#else
+#define HELIX_ALLOC_SLOW_PATH __attribute__((cold))
+#endif
+
+#if defined(__aarch64__) && !defined(_WIN32)
+#define HELIX_LVB_SLOW_PATH __attribute__((preserve_most, cold))
+#else
+#define HELIX_LVB_SLOW_PATH __attribute__((cold))
 #endif
 
 // Object alignment (must be >= 8 so forwarding tag 0x3 never collides).
