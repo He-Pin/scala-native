@@ -906,11 +906,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // are touched at startup) and mutator fast-path barrier/lookup tables.
     // Auxiliary GC-only tables (cardSnapshot, oldDeltaCards, liveBitmap, CRDT,
     // and 16 groupRSets) are deferred until Young/Old GC actually runs.
-    heap->regions = (HelixRegion *)calloc(maxRegions, sizeof(HelixRegion));
-    if (heap->regions == NULL) {
-        GC_LOG_ERROR("Helix GC: failed to allocate region descriptor table");
-        _Exit(1);
-    }
+    heap->regions = (HelixRegion *)mapMetadataOrExit(
+        (size_t)maxRegions * sizeof(HelixRegion), "region descriptor table");
     heap->csetTable = (uint8_t *)mapMetadataOrExit(maxRegions, "cset table");
     heap->cardTable = (uint8_t *)mapMetadataOrExit(cardCount, "card table");
 
