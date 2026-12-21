@@ -3,7 +3,7 @@
 
 #include "HelixCollectorInternal.h"
 
-void workerYoungWeakProc(HelixHeap *heap) {
+void helix_workerYoungWeakProc(HelixHeap *heap) {
     HelixWorkChunk *chunk;
     while ((chunk = HelixWorkQueue_PopChunk(&heap->youngWeakRefQueue)) !=
            NULL) {
@@ -58,7 +58,7 @@ void workerYoungWeakProc(HelixHeap *heap) {
     }
 }
 
-void processYoungWeakSlotsSTW(HelixHeap *heap) {
+void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
     // Update or clear unbarriered external WeakSlots pointing into Young CSet
     // strictly inside STW so mutators cannot observe dying WeakSlot entries.
     for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
@@ -101,7 +101,7 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
 
     Object *resolved = (Object *)val;
     if (cset == HELIX_CSET_YOUNG) {
-        resolved = evacuateObjectImpl(heap, (Object *)val, ctx->youngPlab,
+        resolved = helix_evacuateObjectImpl(heap, (Object *)val, ctx->youngPlab,
                                       ctx->oldPlab, ctx, false, NULL);
         if (resolved != (Object *)val) {
             uintptr_t expected = val;
@@ -121,12 +121,12 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
             if (targetSt == HELIX_REGION_OLD ||
                 targetSt == HELIX_REGION_HUMONGOUS_START) {
                 if (ctx->oldMarkStack != NULL) {
-                    markObjectLive(heap, resolved, ctx->oldMarkStack, NULL,
+                    helix_markObjectLive(heap, resolved, ctx->oldMarkStack, NULL,
                                    ctx->oldWeakStack, ctx->oldSpanQueue, false);
                 } else {
                     HelixLocalStack tmpStack;
                     HelixLocalStack_Init(&tmpStack, &heap->oldMarkQueue);
-                    markObjectLive(heap, resolved, &tmpStack, NULL,
+                    helix_markObjectLive(heap, resolved, &tmpStack, NULL,
                                    ctx->oldWeakStack, ctx->oldSpanQueue, false);
                     HelixLocalStack_Flush(&tmpStack);
                 }
@@ -162,8 +162,8 @@ typedef struct HelixDeferredCardRange {
     size_t end;
 } HelixDeferredCardRange;
 
-void workerYoungEvac(HelixHeap *heap) {
-    resetWorkerPlabs(heap);
+void helix_workerYoungEvac(HelixHeap *heap) {
+    helix_resetWorkerPlabs(heap);
     bool oldActive =
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     bool oldMarking =
@@ -177,7 +177,7 @@ void workerYoungEvac(HelixHeap *heap) {
     // tens of thousands of dead objects. High-survival workloads
     // pre-materialize non-blockingly (with local deferral) so Cycle N+1 CSet
     // evacuations get O(1) allocBitmap lookups without contention inside
-    // evacuateObjectImpl.
+    // helix_evacuateObjectImpl.
     bool lowSurvival = (completedYoungGcs == 0ULL) ||
                        (atomic_load_explicit(&heap->youngSurvivalPermille,
                                              memory_order_relaxed) < 100ULL);
@@ -315,7 +315,7 @@ void workerYoungEvac(HelixHeap *heap) {
                                              oldMarking ? &coOldSpans : NULL,
                                              youngPlab,
                                              oldPlab};
-                        scanYoungRangePreciseSlots(
+                        helix_scanYoungRangePreciseSlots(
                             heap, rIdx, cardStart, rangeEnd, 0,
                             includeSoftCards, HELIX_VISIT_YOUNG_CARD,
                             youngVisitSlot, &sctx);
@@ -414,7 +414,7 @@ void workerYoungEvac(HelixHeap *heap) {
                              youngPlab,
                              oldPlab};
         bool includeSoft =
-            !shouldDeferReferenceKind(heap, HelixObject_SafeReferenceKind(obj));
+            !helix_shouldDeferReferenceKind(heap, HelixObject_SafeReferenceKind(obj));
         visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
                                      HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
                                      &sctx);
@@ -493,7 +493,7 @@ void workerYoungEvac(HelixHeap *heap) {
                                  oldMarking ? &coOldSpans : NULL,
                                  youngPlab,
                                  oldPlab};
-            bool includeSoft = !shouldDeferReferenceKind(
+            bool includeSoft = !helix_shouldDeferReferenceKind(
                 heap, HelixObject_SafeReferenceKind(obj));
             visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
                                          HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
@@ -517,7 +517,7 @@ void workerYoungEvac(HelixHeap *heap) {
         atomic_fetch_add_explicit(&heap->youngPromotedBytes,
                                   stats.promotedBytes, memory_order_relaxed);
     }
-    resetWorkerPlabs(heap);
+    helix_resetWorkerPlabs(heap);
 }
 
 // Cooperative pause/resume handshake for concurrent Old Phase 1 marking
@@ -646,8 +646,8 @@ static void spliceChunkList(HelixWorkQueue *dst, HelixWorkChunk *head) {
     }
 }
 
-// Concurrent pre-pass outside Finish-Young STW (after workerYoungEvac finished
-// and workerOldMark threads are paused): partitions `oldMarkYoungQueue`,
+// Concurrent pre-pass outside Finish-Young STW (after helix_workerYoungEvac finished
+// and helix_workerOldMark threads are paused): partitions `oldMarkYoungQueue`,
 // `satbQueue`, and `oldWeakRefQueue` so all non-CSet items (e.g. Old SATB
 // writes) and already-forwarded Young CSet items are moved into clean lists
 // (restored right after Finish-Young STW releases) or `oldMarkQueue`, leaving
@@ -757,7 +757,7 @@ static void updateAndPruneOldMarkQueuesForYoungCSetSTW(HelixHeap *heap) {
 }
 
 
-bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
+bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Only one Young GC runs at a time; can co-run with Old GC Phase 1
     // (Concurrent Mark, Paper Section 4.1 & 5.6), Phase 2 (Grouping), Phase 3
     // (RSet build), and between Phase 4 Group evacuations, yielding only while
@@ -842,13 +842,13 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // by stack/regs/roots (Old/Humongous -> Young refs are covered by cards).
     // Pass onRoot=NULL so HelixRoots_ScanAll uses the O(1) word < r->top
     // direct-pin shortcut; pinned Young regions have all populated cards
-    // bulk-dirtied below for parallel workerYoungEvac scanning.
+    // bulk-dirtied below for parallel helix_workerYoungEvac scanning.
     HelixRoots_ScanAll(heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY,
                        -1, NULL, NULL);
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     // Conservative scan of BlobArrays and ObjectTracer owners (cannot rewrite
     // raw bytes).
-    scanAllSpecialObjects(heap, /*pinRegions=*/true,
+    helix_scanAllSpecialObjects(heap, /*pinRegions=*/true,
                           HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL);
     uint64_t iyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
 
@@ -1007,7 +1007,7 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixHeap_RunYoungEvacTask(heap, snapshotCards, csetCount,
                                pinnedYoungCount);
 
-    // If co-running with Old Phase 1 Concurrent Mark, pause workerOldMark
+    // If co-running with Old Phase 1 Concurrent Mark, pause helix_workerOldMark
     // threads OUTSIDE STW before Finish-Young and pre-rewrite non-CSet /
     // already-forwarded entries out of oldMarkYoungQueue, satbQueue, and
     // oldWeakRefQueue so Finish-Young STW stays strictly <1ms even on 12 GB
@@ -1017,7 +1017,7 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixWorkChunk *cleanSatbHead = NULL;
     HelixWorkChunk *cleanOldWeakHead = NULL;
     if (coRunningOldMark) {
-        pauseOldMarkWorkers(heap);
+        helix_pauseOldMarkWorkers(heap);
         pausedOldMark = true;
         preRewriteOldQueueOutsideSTW(heap, &heap->oldMarkYoungQueue,
                                      &heap->oldMarkQueue, &cleanOldYoungHead,
@@ -1037,7 +1037,7 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     uint64_t fyT0 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // Drain any final objects enqueued by mutator LVB right before STW.
-    workerYoungEvac(heap);
+    helix_workerYoungEvac(heap);
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // If any armed Young CSet region became emergency-pinned (OOM) or
@@ -1045,16 +1045,16 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // fixpoint to update forwarded peer refs / pin un-forwarded peers before
     // freeing the remaining CSet regions.
     uint32_t committedEnd = HelixHeap_CommittedRegions(heap);
-    rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL, committedEnd);
+    helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL, committedEnd);
     uint64_t fyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
 
-    processYoungWeakSlotsSTW(heap);
-    updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
+    helix_processYoungWeakSlotsSTW(heap);
+    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
     uint64_t fyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     if (coRunningOldMark) {
         // Flush mutator SATB buffers and rewrite/prune Young-only Old Mark
-        // queues while both mutators and workerOldMark threads are paused so
+        // queues while both mutators and helix_workerOldMark threads are paused so
         // zero freed Young CSet pointers remain in any queue.
         HelixBarrier_FlushAllMutatorSatb(heap);
         updateAndPruneOldMarkQueuesForYoungCSetSTW(heap);
@@ -1067,7 +1067,7 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     if (!concurrentYoungWeak) {
         // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in
         // Finish-Young STW with zero extra safepoint overhead.
-        workerYoungWeakProc(heap);
+        helix_workerYoungWeakProc(heap);
     } else {
         // Concurrent WeakReference processing (Paper Section 4.4): arm
         // HELIX_WEAK_PROC_YOUNG inside Finish-Young STW before resuming
@@ -1124,7 +1124,7 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
                 }
                 reclaimed++;
             } else {
-                scrubForwardedShellsInPinnedRegionSTW(heap, i);
+                helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
                 HelixRegion_SetCyclePinned(&heap->regions[i], false);
             }
         } else {
@@ -1249,11 +1249,11 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 
     if (pausedOldMark) {
         // Restore pre-rewritten non-CSet & To-Space items before waking
-        // workerOldMark threads (strictly outside STW).
+        // helix_workerOldMark threads (strictly outside STW).
         spliceChunkList(&heap->oldMarkYoungQueue, cleanOldYoungHead);
         spliceChunkList(&heap->satbQueue, cleanSatbHead);
         spliceChunkList(&heap->oldWeakRefQueue, cleanOldWeakHead);
-        resumeOldMarkWorkers(heap);
+        helix_resumeOldMarkWorkers(heap);
     }
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
@@ -1272,7 +1272,7 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 }
 
 
-bool shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
+bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                  uint32_t youngR, uint32_t freeR) {
     if (committed == 0U || youngR == 0U)
         return false;
@@ -1374,7 +1374,7 @@ bool shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     return (estToSpace + neededHeadroom) >= usableFreeBytes;
 }
 
-void servicePendingYoungDuringOld(HelixHeap *heap,
+void helix_servicePendingYoungDuringOld(HelixHeap *heap,
                                          bool callerIsMutator) {
     bool requested = atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                               memory_order_acq_rel);
@@ -1383,7 +1383,7 @@ void servicePendingYoungDuringOld(HelixHeap *heap,
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
     uint32_t freeR =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    if (requested || shouldTriggerYoungGC(heap, committed, youngR, freeR)) {
+    if (requested || helix_shouldTriggerYoungGC(heap, committed, youngR, freeR)) {
         HelixCollector_CollectYoung(heap, callerIsMutator);
     }
 }

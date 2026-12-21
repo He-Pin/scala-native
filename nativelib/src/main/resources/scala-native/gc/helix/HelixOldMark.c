@@ -43,7 +43,7 @@ static void parkOldMarkWorker(HelixHeap *heap, HelixLocalStack *stack,
     helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
-void pauseOldMarkWorkers(HelixHeap *heap) {
+void helix_pauseOldMarkWorkers(HelixHeap *heap) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, true,
                           memory_order_release);
@@ -53,7 +53,7 @@ void pauseOldMarkWorkers(HelixHeap *heap) {
     helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
-void resumeOldMarkWorkers(HelixHeap *heap) {
+void helix_resumeOldMarkWorkers(HelixHeap *heap) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
                           memory_order_release);
@@ -107,7 +107,7 @@ static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
     }
 }
 
-void markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
+void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                            HelixLocalStack *youngStack,
                            HelixLocalStack *oldWeakStack,
                            HelixLocalSpanQueue *localSpans,
@@ -183,7 +183,7 @@ void markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
 
         Rtti *rtti = HelixObject_RttiFromHeader(h);
         if (UNLIKELY(
-                shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti)))) {
+                helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti)))) {
             if (oldWeakStack != NULL) {
                 HelixLocalStack_Push(oldWeakStack, (void *)obj);
             } else {
@@ -194,12 +194,12 @@ void markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
     }
 }
 
-void oldMarkRootCallback(HelixHeap *heap, Object *obj, void *ctx) {
+void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj, void *ctx) {
     OldMarkRootCtx *rctx = (OldMarkRootCtx *)ctx;
     // obj was already verified as an exact object start by
     // HelixHeap_FindObjectContaining; avoid materializing whole Young regions
     // inside Init-Mark STW.
-    markObjectLive(heap, obj, rctx->stack, rctx->youngStack, NULL, rctx->spans,
+    helix_markObjectLive(heap, obj, rctx->stack, rctx->youngStack, NULL, rctx->spans,
                    true);
 }
 
@@ -248,7 +248,7 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     if (!HelixHeap_ContainsPtr(heap, target))
         return;
 
-    markObjectLive(heap, target, stack, youngStack, weakStack, localSpans,
+    helix_markObjectLive(heap, target, stack, youngStack, weakStack, localSpans,
                    false);
 
     // CRDT Piggyback (Paper Section 3.3): record outgoing cross-region
@@ -352,16 +352,16 @@ static INLINE size_t scanOldMarkObject(
     size_t sz = HelixObject_SizeFromHeader(obj, h);
 
     int32_t refKind = Rtti_ReferenceKind(rtti);
-    bool deferRef = shouldDeferReferenceKind(heap, refKind);
+    bool deferRef = helix_shouldDeferReferenceKind(heap, refKind);
     if (UNLIKELY(deferRef)) {
         HelixLocalStack_Push(weakStack, (void *)obj);
     }
 
     oldMarkVisitObjectPrecise(heap, obj, rtti, !deferRef, stack, youngStack,
                               weakStack, localSpans, recordCRDT, rIdx);
-    scanObjectConservativeFields(heap, obj, pinConservative, allowObjectTracer,
+    helix_scanObjectConservativeFields(heap, obj, pinConservative, allowObjectTracer,
                                  isConcurrent, HELIX_ROOT_FILTER_ALL, -1,
-                                 oldMarkRootCallback, rootCtx);
+                                 helix_oldMarkRootCallback, rootCtx);
     return sz;
 }
 
@@ -492,7 +492,7 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
 // Init-Old-Mark STW (HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) in parallel
 // outside STW while `oldGroupEvacActive == true` keeps Young regions fixed and
 // pre-TAMS headers immutable.
-void workerOldResolveYoungRoots(HelixHeap *heap) {
+void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLocalStack stack;
     HelixLocalStack_Init(&stack, &heap->oldMarkQueue);
     HelixLocalStack youngStack;
@@ -509,7 +509,7 @@ void workerOldResolveYoungRoots(HelixHeap *heap) {
             uintptr_t word = (uintptr_t)chunk->items[i];
             Object *obj = HelixHeap_FindObjectContaining(heap, word);
             if (obj != NULL) {
-                markObjectLive(heap, obj, &stack, &youngStack, &weakStack,
+                helix_markObjectLive(heap, obj, &stack, &youngStack, &weakStack,
                                &localSpans, true);
             }
         }
@@ -522,7 +522,7 @@ void workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLocalSpanQueue_Flush(&localSpans);
 }
 
-void workerOldMark(HelixHeap *heap, bool recordCRDT,
+void helix_workerOldMark(HelixHeap *heap, bool recordCRDT,
                           bool allowObjectTracer, bool pinConservative,
                           bool isConcurrent, bool isParallel) {
     if (isConcurrent) {
@@ -569,14 +569,14 @@ void workerOldMark(HelixHeap *heap, bool recordCRDT,
                     continue;
                 Rtti *rtti = HelixObject_RttiFromHeader(hCheck);
                 bool includeSoft =
-                    !shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti));
+                    !helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti));
                 uint32_t srcRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
                 oldMarkVisitObjectPrecise(heap, obj, rtti, includeSoft, &stack,
                                           &youngStack, &weakStack, &localSpans,
                                           recordCRDT, srcRIdx);
-                scanObjectConservativeFields(
+                helix_scanObjectConservativeFields(
                     heap, obj, pinConservative, allowObjectTracer, isConcurrent,
-                    HELIX_ROOT_FILTER_ALL, -1, oldMarkRootCallback, &rootCtx);
+                    HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, &rootCtx);
                 if (UNLIKELY(HelixObject_IsForwardedWord(
                         HelixObject_LoadHeaderAcquire(obj)))) {
                     // Forwarded mid-scan by co-running Young GC: re-visit
@@ -614,7 +614,7 @@ void workerOldMark(HelixHeap *heap, bool recordCRDT,
         HelixWorkChunk *satb = HelixWorkQueue_PopChunk(&heap->satbQueue);
         if (satb != NULL) {
             for (size_t i = 0; i < satb->count; i++) {
-                markObjectLive(heap, (Object *)satb->items[i], &stack,
+                helix_markObjectLive(heap, (Object *)satb->items[i], &stack,
                                &youngStack, &weakStack, &localSpans, false);
             }
             HelixWorkQueue_RecycleChunk(&heap->satbQueue, satb);
@@ -688,7 +688,7 @@ void workerOldMark(HelixHeap *heap, bool recordCRDT,
 // Run ObjectTracer callbacks (e.g. virtual-thread SuspendedStacks) strictly
 // during STW so delimcc_oneshot.c never races with concurrent markCycle
 // updates.
-void traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
+void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
     GC_ObjectTracerFn *trace =
         atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
     if (trace == NULL)
@@ -722,9 +722,9 @@ void traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
                 // Ensure newly allocated (allocate-black) owner is also live.
                 SpecialScanCtx sctx = {heap,    false,
                                        false,   HELIX_ROOT_FILTER_ALL,
-                                       -1,      oldMarkRootCallback,
+                                       -1,      helix_oldMarkRootCallback,
                                        &rootCtx};
-                trace((void **)obj->fields, scanSpecialConservativeRange,
+                trace((void **)obj->fields, helix_scanSpecialConservativeRange,
                       &sctx);
             }
         }
@@ -740,7 +740,7 @@ void traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
             !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue)) {
             progress = true;
-            workerOldMark(heap, recordCRDT, /*allowObjectTracer=*/true,
+            helix_workerOldMark(heap, recordCRDT, /*allowObjectTracer=*/true,
                           /*pinConservative=*/false, /*isConcurrent=*/false,
                           /*isParallel=*/false);
         }
@@ -775,12 +775,12 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap,
         // pinning while dstRegion is evacuated, Phase 4.3 must still update
         // references from srcRegion into dstRegion. Evacuated regions in
         // csetTable == HELIX_CSET_OLD are skipped in O(1) by
-        // workerOldUpdateRefs.
+        // helix_workerOldUpdateRefs.
         HelixBitmap_SetAtomic(&heap->groupRSets[dstGroup], ctx->cardIdx);
     }
 }
 
-void workerOldBuildRSet(HelixHeap *heap) {
+void helix_workerOldBuildRSet(HelixHeap *heap) {
     size_t totalCards = heap->taskLimit;
     const size_t batch = totalCards >= 65536U ? 2048U : 128U;
     const size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;

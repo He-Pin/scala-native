@@ -79,7 +79,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
     } else {
         helixMutatorThreads = NULL;
     }
-    resetWorkerPlabs(&helixHeap);
+    helix_resetWorkerPlabs(&helixHeap);
 }
 
 #ifdef HELIX_WAKEUP_CONDVAR

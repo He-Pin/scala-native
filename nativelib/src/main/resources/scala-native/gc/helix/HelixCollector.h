@@ -60,7 +60,7 @@ NOINLINE void HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
 
 // Single-threaded post-fork mid-GC recovery: self-heals live slots pointing
 // to forwarded objects and scrubs 0b11 forwarding shells in former CSet regions.
-void resetWorkerPlabs(HelixHeap *heap);
+HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
 
 void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                                           bool hadAnyCSet);

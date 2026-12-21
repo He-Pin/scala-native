@@ -3783,7 +3783,7 @@ static NOINLINE uint32_t setupInPlaceTenuredAnchorsOnlyRegion(void) {
 
     // Permanently pin `r` and run CollectYoung: because this is the only Young
     // region, csetCount==0 tenures `r` in-place to HELIX_REGION_OLD WITHOUT
-    // running workerYoungEvac, leaving bitmapState == HELIX_BM_ANCHORS_ONLY.
+    // running helix_workerYoungEvac, leaving bitmapState == HELIX_BM_ANCHORS_ONLY.
     HelixRegion_AddPermanentPin(r);
     HelixCollector_CollectYoung(&helixHeap, true);
     assert(atomic_load(&r->state) == HELIX_REGION_OLD);
@@ -4380,7 +4380,7 @@ static void *test29LvbAndCardMutator(void *arg) {
                 }
             }
             // Concurrently write fresh Young children into Old holders during
-            // Phase 4 to verify post-STW workerOldMergeCards preserves every
+            // Phase 4 to verify post-STW helix_workerOldMergeCards preserves every
             // Old->Young dirty card for the subsequent Young GC.
             if ((iter & 3ULL) == 0ULL) {
                 TestNode *holder =

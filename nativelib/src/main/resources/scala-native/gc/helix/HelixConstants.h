@@ -185,4 +185,13 @@ static inline size_t Helix_AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
+// Hide cross-TU Helix runtime helpers from shared-library dynamic symbol tables.
+#ifndef HELIX_INTERNAL
+#if defined(_WIN32)
+#define HELIX_INTERNAL
+#else
+#define HELIX_INTERNAL __attribute__((visibility("hidden")))
+#endif
+#endif
+
 #endif // HELIX_CONSTANTS_H

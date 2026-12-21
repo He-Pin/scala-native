@@ -20,7 +20,7 @@ typedef enum HelixRootFilter {
     // Init-Young STW: only Young/Survivor regions can enter Young CSet, and
     // Old/Humongous -> Young references are tracked by the card table; already
     // pinned Young/Survivor regions have all populated cards bulk-dirtied for
-    // parallel workerYoungEvac scanning.
+    // parallel helix_workerYoungEvac scanning.
     HELIX_ROOT_FILTER_YOUNG_ONLY = 1,
     // Init-Group-g STW: only unpinned HELIX_REGION_OLD regions belonging to
     // `filterGroupId` are candidates for Group g's CSet.
