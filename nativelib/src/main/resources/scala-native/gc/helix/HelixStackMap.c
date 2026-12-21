@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "HelixStackMap.h"
 
 #include <stdlib.h>
@@ -480,13 +483,9 @@ size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,
                                          visitor, ctx);
 }
 
-#if defined(__linux__)
-#include <elf.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 
 bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
                                    uintptr_t *outSlide) {
@@ -500,6 +499,88 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
         *outSlide = 0;
     }
 
+    const struct mach_header *hdr = _dyld_get_image_header(0);
+    if (hdr == NULL) {
+        return false;
+    }
+    if (outSlide != NULL) {
+        *outSlide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    }
+    unsigned long secSize = 0;
+#if defined(__LP64__)
+    const uint8_t *secData = getsectiondata(
+        (const struct mach_header_64 *)hdr, "__LLVM_STACKMAPS",
+        "__llvm_stackmaps", &secSize);
+#else
+    const uint8_t *secData = getsectiondata(
+        hdr, "__LLVM_STACKMAPS", "__llvm_stackmaps", &secSize);
+#endif
+    if (secData == NULL || secSize == 0) {
+        return false;
+    }
+    bool ok = HelixStackMap_Parse(map, secData, (size_t)secSize);
+    map->raw = NULL;
+    map->rawSize = 0;
+    return ok;
+}
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) ||         defined(__OpenBSD__)
+#include <elf.h>
+#include <fcntl.h>
+#include <link.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern const uint8_t __start___llvm_stackmaps[] __attribute__((weak));
+extern const uint8_t __stop___llvm_stackmaps[] __attribute__((weak));
+
+static int helixMainImagePhdrCb(struct dl_phdr_info *info, size_t size,
+                                void *data) {
+    (void)size;
+    uintptr_t *outBias = (uintptr_t *)data;
+    if (info->dlpi_name == NULL || info->dlpi_name[0] == '\0') {
+        *outBias = (uintptr_t)info->dlpi_addr;
+        return 1;
+    }
+    return 0;
+}
+
+static uintptr_t helixQueryMainImageSlide(void) {
+    uintptr_t bias = 0;
+    dl_iterate_phdr(helixMainImagePhdrCb, &bias);
+    return bias;
+}
+
+bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
+                                   uintptr_t *outSlide) {
+    if (map == NULL) {
+        return false;
+    }
+    if (outRawBuf != NULL) {
+        *outRawBuf = NULL;
+    }
+    if (outSlide != NULL) {
+        *outSlide = 0;
+    }
+
+    uintptr_t slide = helixQueryMainImageSlide();
+
+    // Fast strip-resistant zero-I/O path via linker-provided section symbols.
+    if (__start___llvm_stackmaps != NULL && __stop___llvm_stackmaps != NULL &&
+        __stop___llvm_stackmaps > __start___llvm_stackmaps) {
+        size_t secSize =
+            (size_t)(__stop___llvm_stackmaps - __start___llvm_stackmaps);
+        if (outSlide != NULL) {
+            *outSlide = slide;
+        }
+        bool ok = HelixStackMap_Parse(map, __start___llvm_stackmaps, secSize);
+        map->raw = NULL;
+        map->rawSize = 0;
+        return ok;
+    }
+
+    // Fallback: mmap /proc/self/exe and parse .llvm_stackmaps section header.
     int fd = open("/proc/self/exe", O_RDONLY);
     if (fd < 0) {
         return false;
@@ -545,16 +626,20 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
         return false;
     }
 
-    // Read PIE load bias from /proc/self/maps first executable mapping if PIE.
     if (outSlide != NULL && isPie) {
-        FILE *mf = fopen("/proc/self/maps", "r");
-        if (mf != NULL) {
-            unsigned long start = 0, offset = 0;
-            char perms[8];
-            if (fscanf(mf, "%lx-%*lx %7s %lx", &start, perms, &offset) == 3) {
-                *outSlide = (uintptr_t)(start - offset);
+        if (slide != 0) {
+            *outSlide = slide;
+        } else {
+            FILE *mf = fopen("/proc/self/maps", "r");
+            if (mf != NULL) {
+                unsigned long start = 0, offset = 0;
+                char perms[8];
+                if (fscanf(mf, "%lx-%*lx %7s %lx", &start, perms, &offset) ==
+                    3) {
+                    *outSlide = (uintptr_t)(start - offset);
+                }
+                fclose(mf);
             }
-            fclose(mf);
         }
     }
 

@@ -1441,10 +1441,29 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
         if (rec->stackSize == 0) {
             break;
         }
+#if defined(__x86_64__)
         uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
         curRet = *(uintptr_t *)retSlot;
         curSp = retSlot + sizeof(void *);
         curFp = 0;
+#elif defined(__aarch64__)
+        uintptr_t callerSp = curSp + (uintptr_t)rec->stackSize;
+        if (curFp == 0 || (curFp & (sizeof(uintptr_t) - 1u)) != 0 ||
+            curFp < curSp || curFp + sizeof(uintptr_t) > callerSp) {
+            break;
+        }
+        uintptr_t prevFp = *(uintptr_t *)curFp;
+        curRet = *((uintptr_t *)curFp + 1);
+        curSp = callerSp;
+        if (prevFp != 0 && (prevFp & (sizeof(uintptr_t) - 1u)) == 0 &&
+            prevFp >= curSp) {
+            curFp = prevFp;
+        } else {
+            curFp = 0;
+        }
+#else
+        break;
+#endif
     }
 
     if (outSlotsVisited != NULL) {
