@@ -749,10 +749,18 @@ __attribute__((unused)) static void resumeThreads(void) {
 
 #ifdef _WIN32
 static HANDLE threadSuspensionEvent;
-#elif defined(__linux__)
-// Lock-free single-epoch private futex for flag-poll mode: avoids mprotect
-// TLB shootdown IPIs on park and avoids pthread_cond_broadcast mutex contention
-// on STW release.
+#elif defined(__linux__) || defined(__APPLE__)
+// Lock-free single-epoch wake primitive for flag-poll mode: Linux private futex
+// or macOS XNU __ulock_wait/__ulock_wake. Avoids mprotect TLB shootdown IPIs
+// on park and avoids pthread_cond_broadcast mutex contention on STW release.
+#if defined(__APPLE__)
+#define HELIX_UL_COMPARE_AND_WAIT 1U
+#define HELIX_ULF_WAKE_ALL 0x00000100U
+#define HELIX_ULF_NO_ERRNO 0x01000000U
+extern int __ulock_wait(uint32_t operation, void *addr, uint64_t value,
+                        uint32_t timeout);
+extern int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value);
+#endif
 static _Atomic(uint32_t) g_helixResumeEpoch = 0;
 static _Atomic(uint32_t) g_helixResumeWaiters = 0;
 #else
@@ -766,7 +774,7 @@ static void waitForResumption(MutatorThread *selfThread) {
     (void)selfThread;
 #ifdef _WIN32
     WaitForSingleObject(threadSuspensionEvent, INFINITE);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     int savedErrno = errno;
     while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_acquire)) {
@@ -782,8 +790,13 @@ static void waitForResumption(MutatorThread *selfThread) {
                                       memory_order_relaxed);
             continue;
         }
+#if defined(__linux__)
         syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAIT_PRIVATE, (int)epoch,
                 NULL, NULL, 0);
+#else
+        __ulock_wait(HELIX_UL_COMPARE_AND_WAIT | HELIX_ULF_NO_ERRNO,
+                     (void *)&g_helixResumeEpoch, (uint64_t)epoch, 0U);
+#endif
         atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
                                   memory_order_relaxed);
     }
@@ -803,7 +816,7 @@ static void suspendThreads(void) {
     ResetEvent(threadSuspensionEvent);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
 #else
@@ -819,15 +832,21 @@ __attribute__((unused)) static void resumeThreads(void) {
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     SetEvent(threadSuspensionEvent);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
     atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
     uint32_t waiters =
         atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
     if (waiters > 0U) {
+#if defined(__linux__)
         syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
                 NULL, NULL, 0);
+#else
+        __ulock_wake(HELIX_UL_COMPARE_AND_WAIT | HELIX_ULF_WAKE_ALL |
+                         HELIX_ULF_NO_ERRNO,
+                     (void *)&g_helixResumeEpoch, 0U);
+#endif
     }
 #else
     pthread_mutex_lock(&threadSuspension.lock);
@@ -854,13 +873,13 @@ static void afterForkParent(void) {
 static void afterForkChild(void) {
     mutex_init(&synchronizerLock);
     helixStwStatsAfterForkChild();
-#if !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(__linux__)
+#if !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(__linux__) && !defined(__APPLE__)
     pthread_mutex_init(&threadSuspension.lock, NULL);
     pthread_cond_init(&threadSuspension.resume, NULL);
 #endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_relaxed);
-#if defined(__linux__)
+#if defined(__linux__) || (defined(__APPLE__) && !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS))
     atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
 #endif
     atomic_store_explicit(&HelixSynchronizer_lifecycleWaiters, 0,
@@ -909,7 +928,7 @@ void HelixSynchronizer_Init(void) {
     threadSuspensionEvent = CreateEvent(NULL, true, false, NULL);
     if (threadSuspensionEvent == NULL)
         exit(1);
-#elif !defined(__linux__)
+#elif !defined(__linux__) && !defined(__APPLE__)
     if (pthread_mutex_init(&threadSuspension.lock, NULL) != 0 ||
         pthread_cond_init(&threadSuspension.resume, NULL) != 0) {
         exit(1);
@@ -1089,7 +1108,7 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
         }
     }
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || (defined(__APPLE__) && !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS))
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
 #endif
@@ -1138,13 +1157,19 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     }
     helixCurStwRecording = false;
     mutex_unlock(&synchronizerLock);
-#if defined(__linux__)
-    // Issue FUTEX_WAKE_PRIVATE strictly after releasing both MutatorThreads
-    // read lock and synchronizerLock so woken mutators never immediately block
-    // on locks still held by a preempted GC thread.
+#if defined(__linux__) || (defined(__APPLE__) && !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS))
+    // Issue wake strictly after releasing both MutatorThreads read lock and
+    // synchronizerLock so woken mutators never immediately block on locks still
+    // held by a preempted GC thread.
     if (deferredFutexWaiters > 0U) {
+#if defined(__linux__)
         syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
                 NULL, NULL, 0);
+#else
+        __ulock_wake(HELIX_UL_COMPARE_AND_WAIT | HELIX_ULF_WAKE_ALL |
+                         HELIX_ULF_NO_ERRNO,
+                     (void *)&g_helixResumeEpoch, 0U);
+#endif
     }
 #endif
     if (UNLIKELY(flushCount > 0)) {
