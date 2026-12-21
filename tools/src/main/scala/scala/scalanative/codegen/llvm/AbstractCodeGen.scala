@@ -404,6 +404,7 @@ private[codegen] abstract class AbstractCodeGen(
   /** The type of the global, which it refers to as a dependency. */
   protected final def lookup(n: nir.Global.Member): nir.Type =
     if (isConstName(n)) constTypes(n)
+    else if (coldThrowStubMembers.contains(n)) nir.Type.Function(Nil, nir.Type.Unit)
     else {
       touch(n)
       env(n) match {
@@ -438,6 +439,7 @@ private[codegen] abstract class AbstractCodeGen(
   /** The global `n` refers to, a dependency unless a constant. */
   protected[llvm] final def globalRef(n: nir.Global.Member): ir.GlobalId =
     if (isConstName(n)) moduleBuilder.find(mangled(n))
+    else if (coldThrowStubMembers.contains(n)) globalId(n, mangled(n))
     else {
       touch(n)
       globalId(n, mangled(n))
@@ -445,7 +447,13 @@ private[codegen] abstract class AbstractCodeGen(
 
   /** The declaration of `n`, also if defined. */
   private def declaration(n: nir.Global.Member, mn: String): ir.Global =
-    env(n) match {
+    if (coldThrowStubMembers.contains(n))
+      functionDeclaration(
+        mn,
+        nir.Attrs.None.withInlineHint(nir.Attr.NoInline),
+        nir.Type.Function(Nil, nir.Type.Unit)
+      )
+    else env(n) match {
       case nir.Defn.Var(_, _, ty, _) =>
         variableDeclaration(n, mn, ty, isConst = false)
       case nir.Defn.Const(_, _, ty, _) =>
@@ -636,6 +644,8 @@ private[codegen] abstract class AbstractCodeGen(
   private var currentModuleId: String = "0"
   private val coldThrowStubs =
     mutable.LinkedHashMap.empty[String, (nir.Global.Member, Seq[nir.Inst])]
+  private val coldThrowStubMembers =
+    mutable.HashSet.empty[nir.Global.Member]
 
   private def emitColdThrowStubs(): Unit = {
     if (coldThrowStubs.nonEmpty) {
@@ -659,6 +669,7 @@ private[codegen] abstract class AbstractCodeGen(
       } finally {
         inColdThrowStub = false
         coldThrowStubs.clear()
+        coldThrowStubMembers.clear()
       }
     }
   }
@@ -768,6 +779,7 @@ private[codegen] abstract class AbstractCodeGen(
                   val idx = coldThrowStubs.size
                   val sym = s"__sn_cold_throw_${currentModuleId}_${idx}"
                   val member = nir.Global.Top(sym).member(nir.Sig.Extern(sym))
+                  coldThrowStubMembers += member
                   val stubEntry = nir.Inst.Label(nir.Fresh(b.insts)(), Nil)
                   val stubBody = stubEntry +: b.insts.toVector
                   (member, stubBody)
@@ -1932,8 +1944,8 @@ private[codegen] abstract class AbstractCodeGen(
     var g4Count = 0
     val it0 = insts.iterator
     while (it0.hasNext && g4Count < 2) it0.next() match {
-      case nir.Inst.Let(_, nir.Op.Call(ty, nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
-          if isRefKindLocal(ty) && mangled(m).endsWith("G4load") =>
+      case nir.Inst.Let(_, nir.Op.Call(nir.Type.Function(Nil, retty), nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
+          if isRefKindLocal(retty) && mangled(m).endsWith("G4load") =>
         g4Count += 1
       case _ => ()
     }
@@ -2049,15 +2061,15 @@ private[codegen] abstract class AbstractCodeGen(
         else availOut(idom(b)).clone()
 
       blocks(b).insts.foreach {
-        case nir.Inst.Let(id, nir.Op.Call(ty, nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
-            if isRefKindLocal(ty) =>
+        case nir.Inst.Let(id, nir.Op.Call(nir.Type.Function(Nil, retty), nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
+            if isRefKindLocal(retty) =>
           val mn = mangled(m)
           if (mn.endsWith("G4load")) {
             cur.get(mn) match {
               case Some(domVal) =>
                 replaceInst(id.id) = domVal
               case None =>
-                cur(mn) = nir.Val.Local(id, ty)
+                cur(mn) = nir.Val.Local(id, retty)
             }
           }
         case _ => ()
