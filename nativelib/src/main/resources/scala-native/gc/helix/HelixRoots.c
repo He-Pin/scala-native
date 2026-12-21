@@ -64,6 +64,8 @@ static atomic_uint_least64_t g_wmDisarmedCount = 0;
 static atomic_uint_least64_t g_wmScanDisarmedCount = 0;
 static atomic_uint_least64_t g_wmThrowDisarmedCount = 0;
 static atomic_uint_least64_t g_wmMismatchCount = 0;
+static atomic_uint_least64_t g_wmSkippedFramesCount = 0;
+static atomic_uint_least64_t g_wmFullCycleGen = 1;
 
 extern void helix_return_barrier(void);
 
@@ -78,11 +80,14 @@ static void helixWmReportStats(void) {
         atomic_load_explicit(&g_wmThrowDisarmedCount, memory_order_relaxed);
     uint64_t mismatch =
         atomic_load_explicit(&g_wmMismatchCount, memory_order_relaxed);
+    uint64_t skipped =
+        atomic_load_explicit(&g_wmSkippedFramesCount, memory_order_relaxed);
     fprintf(stderr,
-            "[helix-wm] armed=%llu fired=%llu disarmed=%llu (scan=%llu throw=%llu) mismatch=%llu\n",
+            "[helix-wm] armed=%llu fired=%llu disarmed=%llu (scan=%llu throw=%llu) mismatch=%llu skipped_frames=%llu\n",
             (unsigned long long)armed, (unsigned long long)fired,
             (unsigned long long)disarmed, (unsigned long long)scanD,
-            (unsigned long long)throwD, (unsigned long long)mismatch);
+            (unsigned long long)throwD, (unsigned long long)mismatch,
+            (unsigned long long)skipped);
 }
 
 static bool helixWmEnabled(void) {
@@ -98,11 +103,23 @@ static bool helixWmEnabled(void) {
     return atomic_load_explicit(&g_wmEnabled, memory_order_relaxed);
 }
 
-static void helixWmDisarmThread(HelixMutatorThread *thread, bool fromThrow) {
-    if (thread == NULL || thread->wmTrapCount == 0) {
-        return;
+static inline void helixWmClearCleanSuffix(HelixMutatorThread *thread) {
+    atomic_store_explicit(&thread->wmCleanFloor, 0, memory_order_release);
+    thread->wmCleanSpanEnd = 0;
+    thread->wmCleanFrames = 0;
+    thread->wmCleanEpoch = 0;
+}
+
+static bool helixWmDisarmThread(HelixMutatorThread *thread, bool fromThrow) {
+    if (thread == NULL) {
+        return false;
+    }
+    if (thread->wmTrapCount == 0) {
+        helixWmClearCleanSuffix(thread);
+        return false;
     }
     uint32_t n = thread->wmTrapCount;
+    bool survived = !fromThrow;
     for (uint32_t i = n; i > 0; i--) {
         HelixWatermarkTrap *t = &thread->wmTraps[i - 1];
         if (t->retSlot != NULL) {
@@ -114,6 +131,7 @@ static void helixWmDisarmThread(HelixMutatorThread *thread, bool fromThrow) {
                                                     : &g_wmScanDisarmedCount,
                                           1, memory_order_relaxed);
             } else {
+                survived = false;
                 atomic_fetch_add_explicit(&g_wmMismatchCount, 1,
                                           memory_order_relaxed);
             }
@@ -123,6 +141,10 @@ static void helixWmDisarmThread(HelixMutatorThread *thread, bool fromThrow) {
         t->frameSp = 0;
     }
     thread->wmTrapCount = 0;
+    if (!survived) {
+        helixWmClearCleanSuffix(thread);
+    }
+    return survived;
 }
 
 static void helixWmArmTrap(HelixMutatorThread *thread, uintptr_t *retSlot,
@@ -152,16 +174,18 @@ static void helixWmArmTrap(HelixMutatorThread *thread, uintptr_t *retSlot,
 
 
 static const HelixStackMapEntry *helixSmFindCached(uintptr_t retAddr);
-static void helixWmArmFromExactFp(HelixMutatorThread *thread,
-                                  uintptr_t stackStart, uintptr_t stackEnd,
-                                  uintptr_t smMin, uintptr_t smMax) {
+static bool helixWmFindExactFpTrap(HelixMutatorThread *thread,
+                                 uintptr_t stackStart, uintptr_t stackEnd,
+                                 uintptr_t smMin, uintptr_t smMax,
+                                 uintptr_t **outRetSlot, uintptr_t *outOrigRet,
+                                 uintptr_t *outFrameSp) {
     if (thread == NULL || thread->wmTrapCount != 0) {
-        return;
+        return false;
     }
     uintptr_t fp =
         (uintptr_t)atomic_load_explicit(&thread->wmExactFp, memory_order_acquire);
     if (fp == 0) {
-        return;
+        return false;
     }
     uint32_t liveScalaFrames = 0;
     for (int depth = 0; depth < 32; depth++) {
@@ -176,9 +200,10 @@ static void helixWmArmFromExactFp(HelixMutatorThread *thread,
             helixSmFindCached(retAddr - g_rootsPieSlide) != NULL) {
             liveScalaFrames++;
             if (liveScalaFrames == 2) {
-                helixWmArmTrap(thread, (uintptr_t *)retSlot, retAddr,
-                               retSlot + sizeof(uintptr_t));
-                break;
+                *outRetSlot = (uintptr_t *)retSlot;
+                *outOrigRet = retAddr;
+                *outFrameSp = retSlot + sizeof(uintptr_t);
+                return true;
             }
         }
         if (nextFp <= fp || nextFp >= stackEnd) {
@@ -186,6 +211,7 @@ static void helixWmArmFromExactFp(HelixMutatorThread *thread,
         }
         fp = nextFp;
     }
+    return false;
 }
 
 void HelixRoots_DisarmWatermarkForCurrentThread(void) {
@@ -209,6 +235,9 @@ __attribute__((used)) void helix_return_barrier_handler(uintptr_t *retSlot) {
                 if (newWm > thread->stackWatermark) {
                     thread->stackWatermark = newWm;
                 }
+                // Conservative invalidation: any return through the barrier
+                // clears the cached clean cold suffix until the next Young GC.
+                helixWmClearCleanSuffix(thread);
                 // Compact trap list
                 uint32_t last = thread->wmTrapCount - 1;
                 if (i - 1 != last) {
@@ -652,14 +681,44 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 #if defined(__x86_64__)
     const bool wmActive = helixWmEnabled();
+    bool wmTrapSurvived = false;
+    uintptr_t wmSkipFloor = 0;
+    uintptr_t wmSkipSpanEnd = 0;
+    uint32_t wmSkipFrames = 0;
+    uint64_t wmCurGen = 0;
     if (wmActive) {
-        helixWmDisarmThread(thread, false);
+        wmTrapSurvived = helixWmDisarmThread(thread, false);
+        wmCurGen = atomic_load_explicit(&g_wmFullCycleGen, memory_order_acquire);
+        if (wmTrapSurvived && ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+            uintptr_t fl =
+                atomic_load_explicit(&thread->wmCleanFloor, memory_order_acquire);
+            if (fl != 0 && thread->wmCleanEpoch == wmCurGen &&
+                thread->wmCleanSpanEnd > fl) {
+                wmSkipFloor = fl;
+                wmSkipSpanEnd = thread->wmCleanSpanEnd;
+                wmSkipFrames = thread->wmCleanFrames;
+            }
+        }
+        helixWmClearCleanSuffix(thread);
     }
 #endif
     size_t spPreciseFrames = 0;
     size_t spPreciseSlots = 0;
     size_t spFallbackWords = 0;
     bool spReady = HelixRoots_InitStackMap();
+#if defined(__x86_64__)
+    uintptr_t *wmPlannedRetSlot = NULL;
+    uintptr_t wmPlannedOrigRet = 0;
+    uintptr_t wmPlannedFrameSp = 0;
+    if (wmActive && gcEntryTop == 0 && spReady && thread->wmTrapCount == 0 &&
+        rangeEnd > rangeStart) {
+        helixWmFindExactFpTrap(thread, (uintptr_t)rangeStart, (uintptr_t)rangeEnd,
+                               g_rootsPieSlide + g_rootsStackMap.minReturnAddr,
+                               g_rootsPieSlide + g_rootsStackMap.maxReturnAddr,
+                               &wmPlannedRetSlot, &wmPlannedOrigRet,
+                               &wmPlannedFrameSp);
+    }
+#endif
 #endif
     for (int i = 0; i < nRanges; i++) {
         word_t **from = (word_t **)ranges[i].from;
@@ -709,7 +768,35 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                             const HelixStackMapLocation *const spLocs =
                                 g_rootsStackMap.locations;
                             uint64_t tW0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
+#if defined(__x86_64__)
+                            uintptr_t wmCandCleanFloor = 0;
+                            uint32_t wmCandCleanFrames = 0;
+#endif
                             while (rec != NULL) {
+#if defined(__x86_64__)
+                                if (spYoungFast && wmSkipFloor != 0 &&
+                                    curSp >= wmSkipFloor &&
+                                    wmSkipSpanEnd <= stackEnd) {
+                                    if (preciseSpanStart == 0) {
+                                        preciseSpanStart = curSp;
+                                        firstRet = curRet;
+                                    }
+                                    preciseSpanEnd = wmSkipSpanEnd;
+                                    spPreciseFrames += wmSkipFrames;
+                                    atomic_fetch_add_explicit(
+                                        &g_wmSkippedFramesCount, wmSkipFrames,
+                                        memory_order_relaxed);
+                                    if (wmCandCleanFloor == 0) {
+                                        wmCandCleanFloor = wmSkipFloor;
+                                        wmCandCleanFrames = wmSkipFrames;
+                                    } else {
+                                        wmCandCleanFrames += wmSkipFrames;
+                                    }
+                                    break;
+                                }
+                                uint32_t frameYoungSlots = 0;
+                                bool frameAllSpReg = true;
+#endif
                                 uint32_t nLocs = rec->numLocations;
                                 if (nLocs > 0) {
                                     if (spYoungFast) {
@@ -718,6 +805,9 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                         for (uint32_t li = 0; li < nLocs; li++) {
                                             if (baseLoc[li].dwarfRegNum !=
                                                 HELIX_SM_SP_REG) {
+#if defined(__x86_64__)
+                                                frameAllSpReg = false;
+#endif
                                                 continue;
                                             }
                                             void **slot =
@@ -733,6 +823,9 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                 if (((spYoungBits[rIdx >> 6] >>
                                                       (rIdx & 63u)) &
                                                      1ULL) != 0ULL) {
+#if defined(__x86_64__)
+                                                    frameYoungSlots++;
+#endif
                                                     helixStatepointNoteSlot(
                                                         spHeap, slot,
                                                         baseLoc[li].isDerived !=
@@ -748,6 +841,22 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                 preciseSlotAdapter, &adapter);
                                     }
                                 }
+#if defined(__x86_64__)
+                                if (spYoungFast) {
+                                    if (wmPlannedFrameSp != 0 &&
+                                        curSp >= wmPlannedFrameSp) {
+                                        if (frameYoungSlots > 0 || !frameAllSpReg) {
+                                            wmCandCleanFloor = 0;
+                                            wmCandCleanFrames = 0;
+                                        } else if (wmCandCleanFloor == 0) {
+                                            wmCandCleanFloor = curSp;
+                                            wmCandCleanFrames = 1;
+                                        } else {
+                                            wmCandCleanFrames++;
+                                        }
+                                    }
+                                }
+#endif
                                 spPreciseFrames++;
                                 if (rec->stackSize == 0 ||
                                     (rec->stackSize % sizeof(void *)) != 0 ||
@@ -787,6 +896,19 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 }
 #endif
                             }
+#if defined(__x86_64__)
+                            if (wmActive && spYoungFast &&
+                                wmCandCleanFloor != 0 &&
+                                wmCandCleanFrames > 0 &&
+                                preciseSpanEnd > wmCandCleanFloor) {
+                                thread->wmCleanSpanEnd = preciseSpanEnd;
+                                thread->wmCleanFrames = wmCandCleanFrames;
+                                thread->wmCleanEpoch = wmCurGen;
+                                atomic_store_explicit(&thread->wmCleanFloor,
+                                                      wmCandCleanFloor,
+                                                      memory_order_release);
+                            }
+#endif
                             if (tW0) tWalkNs += (Time_current_nanos() - tW0);
                             break;
                         }
@@ -883,10 +1005,20 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(__x86_64__)
     if (wmActive && gcEntryTop == 0 && spReady && thread->wmTrapCount == 0 &&
-        rangeEnd > rangeStart) {
-        helixWmArmFromExactFp(thread, (uintptr_t)rangeStart, (uintptr_t)rangeEnd,
-                              g_rootsPieSlide + g_rootsStackMap.minReturnAddr,
-                              g_rootsPieSlide + g_rootsStackMap.maxReturnAddr);
+        wmPlannedRetSlot != NULL) {
+        helixWmArmTrap(thread, wmPlannedRetSlot, wmPlannedOrigRet,
+                       wmPlannedFrameSp);
+    }
+    if (wmActive && ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        uintptr_t fl =
+            atomic_load_explicit(&thread->wmCleanFloor, memory_order_relaxed);
+        if (fl != 0) {
+            if (thread->wmTrapCount == 0 ||
+                thread->wmTraps[0].frameSp == 0 ||
+                thread->wmTraps[0].frameSp > fl) {
+                helixWmClearCleanSuffix(thread);
+            }
+        }
     }
 #endif
     scanConservativeRange(ctx, (word_t **)regsToScan, regBytes / sizeof(word_t),
@@ -972,6 +1104,12 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
                                       HelixRootObjectCallback onRoot,
                                       void *userCtx,
                                       HelixPreciseRootList *preciseOut) {
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (filter != HELIX_ROOT_FILTER_YOUNG_ONLY &&
+        atomic_load_explicit(&g_wmEnabled, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&g_wmFullCycleGen, 1, memory_order_release);
+    }
+#endif
     atomic_thread_fence(memory_order_seq_cst);
     HelixLocalStack rawYoungStack;
     HelixLocalStack *rawYoungPtr = NULL;
