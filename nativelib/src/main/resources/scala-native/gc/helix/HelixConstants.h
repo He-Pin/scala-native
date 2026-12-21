@@ -52,7 +52,10 @@
 // Cold slow-path calling convention for inlined allocation & barrier fast
 // paths: preserve_mostcc on POSIX aarch64/x86_64 prevents LLVM from spilling
 // caller-saved registers across hot allocation and barrier loops.
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
+// Guard preserve_most against Clang < 17 x86_64 miscompilation where %rax is
+// saved/restored around non-void slow-path return values.
+#if defined(__clang__) && (__clang_major__ >= 17) &&                           \
+    (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 #define HELIX_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
 #else
 #define HELIX_BARRIER_SLOW_PATH __attribute__((cold))
