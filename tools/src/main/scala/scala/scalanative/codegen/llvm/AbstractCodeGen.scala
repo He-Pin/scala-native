@@ -186,7 +186,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   /** Writes the module as `name.ll` or `name.bc`. */
   protected def write(dir: VirtualDirectory, name: String): Path = {
-    val writer: ir.ModuleWriter = if (helixStatepointEnabled) ir.TextWriter else moduleWriter
+    val writer: ir.ModuleWriter = if (helixStatepointEnabled && !helixDirectStatepointEnabled) ir.TextWriter else moduleWriter
     val path = Paths.get(s"$name.${writer.fileExtension}")
     dir.write(path, writer.encode(moduleBuilder.finish()))
     dir.path.resolve(path)

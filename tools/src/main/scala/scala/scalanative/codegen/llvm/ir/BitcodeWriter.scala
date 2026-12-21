@@ -420,6 +420,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
     writeMetadataKinds()
     writeModuleMetadata()
     writeSyncScopeNames()
+    writeOperandBundleTags()
     val functionOffsets = new IntBuf(math.max(m.bodies.length, 1))
     var i = 0
     while (i < numGlobals) {
@@ -1203,6 +1204,76 @@ private[ir] final class BitcodeEncoder(m: Module) {
     s.exitBlock()
   }
 
+  private val operandBundleTags = new java.util.ArrayList[String]()
+  private val operandBundleTagIds = new java.util.HashMap[String, Integer]()
+
+  private def collectOperandBundleTags(): Unit = {
+    var bi = 0
+    val bodies = m.bodies
+    while (bi < bodies.length) {
+      val insts = bodies(bi).insts
+      var ii = 0
+      while (ii < insts.length) {
+        insts(ii) match {
+          case Inst.Call(_, _, _, _, _, _, _, bundles) if bundles.nonEmpty =>
+            var k = 0
+            while (k < bundles.length) {
+              val tag = bundles(k).tag
+              if (!operandBundleTagIds.containsKey(tag)) {
+                operandBundleTagIds.put(tag, operandBundleTags.size)
+                operandBundleTags.add(tag)
+              }
+              k += 1
+            }
+          case Inst.Invoke(_, _, _, _, _, _, _, bundles) if bundles.nonEmpty =>
+            var k = 0
+            while (k < bundles.length) {
+              val tag = bundles(k).tag
+              if (!operandBundleTagIds.containsKey(tag)) {
+                operandBundleTagIds.put(tag, operandBundleTags.size)
+                operandBundleTags.add(tag)
+              }
+              k += 1
+            }
+          case _ => ()
+        }
+        ii += 1
+      }
+      bi += 1
+    }
+  }
+
+  private def writeOperandBundleTags(): Unit = {
+    collectOperandBundleTags()
+    if (operandBundleTags.isEmpty) return
+    s.enterBlock(Code.Block.OperandBundleTags, CodeWidth.OperandBundleTags)
+    var i = 0
+    while (i < operandBundleTags.size) {
+      pushChars(operandBundleTags.get(i))
+      s.emitRecord(Code.OperandBundleTag.Tag)
+      i += 1
+    }
+    s.exitBlock()
+  }
+
+  private def emitOperandBundles(bundles: Seq[Inst.OperandBundle]): Unit = {
+    var i = 0
+    while (i < bundles.length) {
+      val b = bundles(i)
+      val tagId = operandBundleTagIds.get(b.tag)
+      rec += tagId.intValue()
+      var j = 0
+      while (j < b.values.length) {
+        val v = b.values(j)
+        if (v.isMetadata) rec += valueId(v).toLong | Code.Call.OperandBundleMetadata
+        else pushValueAndType(v)
+        j += 1
+      }
+      s.emitRecord(Code.Function.OperandBundle)
+      i += 1
+    }
+  }
+
   // Functions
 
   private def writeFunction(f: Global.Function): Unit = {
@@ -1531,7 +1602,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
       if (f != 0) rec += f
       s.emitRecord(Code.Function.Phi)
     case Inst.Call(fnTy, callee, args, cc, attrs, tail, flags, bundles) =>
-      if (bundles.nonEmpty) throw new UnsupportedOperationException("BitcodeWriter operand bundles not yet implemented; use TextWriter")
+      if (bundles.nonEmpty) emitOperandBundles(bundles)
       rec += attrs.raw
       val f = fastMathFlags(flags)
       rec += cc.code.toLong << Code.Call.CallingConv | 1L << Code.Call.ExplicitType |
@@ -1547,7 +1618,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
       pushArgs(fnTy, args)
       s.emitRecord(Code.Function.Call)
     case Inst.Invoke(fnTy, callee, args, cc, attrs, normal, unwind, bundles) =>
-      if (bundles.nonEmpty) throw new UnsupportedOperationException("BitcodeWriter operand bundles not yet implemented; use TextWriter")
+      if (bundles.nonEmpty) emitOperandBundles(bundles)
       rec += attrs.raw
       rec += cc.code.toLong | 1L << Code.Call.InvokeExplicitType
       rec += block(normal)
@@ -1701,6 +1772,7 @@ private[ir] object BitcodeEncoder {
     final val Metadata = 4
     final val FunctionMetadata = 3
     final val SyncScopeNames = 2
+    final val OperandBundleTags = 2
     final val Function = 4
     final val MetadataAttachment = 3
     final val ValueSymtab = 4
