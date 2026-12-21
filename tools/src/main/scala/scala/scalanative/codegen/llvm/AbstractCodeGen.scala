@@ -1945,7 +1945,7 @@ private[codegen] abstract class AbstractCodeGen(
     val it0 = insts.iterator
     while (it0.hasNext && g4Count < 2) it0.next() match {
       case nir.Inst.Let(_, nir.Op.Call(nir.Type.Function(Nil, retty), nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
-          if isRefKindLocal(retty) && mangled(m).endsWith("G4load") =>
+          if isRefKindLocal(retty) && (m.sig == nir.Sig.Generated("load") || mangled(m).endsWith("G4load")) =>
         g4Count += 1
       case _ => ()
     }
@@ -1968,14 +1968,8 @@ private[codegen] abstract class AbstractCodeGen(
     bi = 0
     while (bi < nBlocks) {
       blocks(bi).outEdges.foreach { e =>
-        val targetOpt = e.next match {
-          case nir.Next.Label(id, _)                     => Some(id)
-          case nir.Next.Case(_, nir.Next.Label(id, _))   => Some(id)
-          case nir.Next.Unwind(_, nir.Next.Label(id, _)) => Some(id)
-          case _                                         => None
-        }
-        targetOpt.foreach { tid =>
-          blockIdx.get(tid).foreach { si =>
+        blockIdx.get(e.to.id).foreach { si =>
+          if (!succs(bi).contains(si)) {
             succs(bi) += si
             preds(si) += bi
           }
@@ -1984,11 +1978,12 @@ private[codegen] abstract class AbstractCodeGen(
       bi += 1
     }
 
-    // Compute RPO from entry (index 0)
+    // Compute RPO from cfg.entry (not assuming index 0)
+    val entryIdx = blockIdx.getOrElse(cfg.entry.id, 0)
     val visited = new Array[Boolean](nBlocks)
     val postorder = mutable.ArrayBuffer.empty[Int]
-    val stack = mutable.ArrayBuffer[(Int, Int)]((0, 0))
-    visited(0) = true
+    val stack = mutable.ArrayBuffer[(Int, Int)]((entryIdx, 0))
+    visited(entryIdx) = true
     while (stack.nonEmpty) {
       val (u, si) = stack.last
       if (si < succs(u).size) {
@@ -2013,7 +2008,7 @@ private[codegen] abstract class AbstractCodeGen(
 
     // Cooper-Harvey-Kennedy immediate dominators on reachable blocks
     val idom = Array.fill(nBlocks)(-1)
-    idom(0) = 0
+    idom(entryIdx) = entryIdx
 
     def intersect(b1Init: Int, b2Init: Int): Int = {
       var f1 = b1Init
@@ -2057,14 +2052,14 @@ private[codegen] abstract class AbstractCodeGen(
     while (k < rpo.length) {
       val b = rpo(k)
       val cur =
-        if (b == 0 || idom(b) == -1) mutable.HashMap.empty[String, nir.Val.Local]
+        if (b == entryIdx || idom(b) == -1) mutable.HashMap.empty[String, nir.Val.Local]
         else availOut(idom(b)).clone()
 
       blocks(b).insts.foreach {
         case nir.Inst.Let(id, nir.Op.Call(nir.Type.Function(Nil, retty), nir.Val.Global(m: nir.Global.Member, _), Nil), nir.Next.None)
             if isRefKindLocal(retty) =>
           val mn = mangled(m)
-          if (mn.endsWith("G4load")) {
+          if (m.sig == nir.Sig.Generated("load") || mn.endsWith("G4load")) {
             cur.get(mn) match {
               case Some(domVal) =>
                 replaceInst(id.id) = domVal
