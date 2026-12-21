@@ -1541,6 +1541,19 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
                                   startGranule + granulesPerRegion);
     memset(&heap->cardTable[startCard], 0, cardsPerRegion);
+    // Every auxiliary card-table buffer must remain zero-invariant for a
+    // reclaimed region: O(1) table swaps rotate these buffers into the active
+    // cardTable, so clearing only the currently active buffer would let stale
+    // dirty cards from a previous life resurface after a region is recycled.
+    if (heap->cardSnapshot != NULL) {
+        memset(&heap->cardSnapshot[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldGroupDrainCards != NULL) {
+        memset(&heap->oldGroupDrainCards[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldDeltaCards != NULL) {
+        memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
+    }
     if (UNLIKELY(clearOldTables)) {
         if (heap->liveBitmap.words != NULL) {
             HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
@@ -1555,9 +1568,6 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
             size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
             memset((void *)(heap->spanQueueState + startSpan), 0,
                    spansPerRegion * sizeof(*heap->spanQueueState));
-        }
-        if (heap->oldDeltaCards != NULL) {
-            memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
         }
         if (heap->crdt.entries != NULL) {
             HelixCRDT_ClearCardRange(&heap->crdt, startCard,
@@ -1874,11 +1884,15 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
         if (activeId != UINT32_MAX &&
             activeId < HelixHeap_CommittedRegions(heap)) {
             HelixRegion *ar = &heap->regions[activeId];
+            uintptr_t activeBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, activeId);
             if (atomic_load_explicit(&ar->state, memory_order_acquire) ==
                     (int)targetState &&
                 atomic_load_explicit(&ar->age, memory_order_relaxed) ==
                     targetAge &&
                 atomic_load_explicit(&ar->groupId, memory_order_acquire) < 0 &&
+                atomic_load_explicit(&ar->tams, memory_order_acquire) ==
+                    activeBase &&
                 atomic_load_explicit(
                     (_Atomic(uint8_t) *)&heap->csetTable[activeId],
                     memory_order_acquire) == HELIX_CSET_NONE &&
