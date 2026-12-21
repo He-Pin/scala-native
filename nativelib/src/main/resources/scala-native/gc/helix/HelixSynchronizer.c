@@ -658,7 +658,7 @@ static inline bool syncBdEnabled(void) {
     return e == 1;
 }
 
-static void resumeThreads(void) {
+__attribute__((unused)) static void resumeThreads(void) {
     bool bd = syncBdEnabled();
     uint64_t t0 = bd ? Time_current_nanos() : 0ULL;
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
@@ -954,7 +954,16 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
         }
     }
 #endif
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+    YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
+                          memory_order_release);
+    atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
+    uint32_t deferredFutexWaiters =
+        atomic_load_explicit(&g_helixResumeWaiters, memory_order_relaxed);
+#else
     resumeThreads();
+#endif
     if (self != NULL) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
@@ -998,6 +1007,15 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     }
     helixCurStwRecording = false;
     mutex_unlock(&synchronizerLock);
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+    // Issue FUTEX_WAKE_PRIVATE strictly after releasing both MutatorThreads
+    // read lock and synchronizerLock so woken mutators never immediately block
+    // on locks still held by a preempted GC thread.
+    if (deferredFutexWaiters > 0U) {
+        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
+                NULL, NULL, 0);
+    }
+#endif
     if (UNLIKELY(flushCount > 0)) {
         helixStwStatsWriteBatch(flushBatch, flushCount);
     }
