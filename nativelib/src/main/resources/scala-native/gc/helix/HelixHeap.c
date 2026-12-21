@@ -565,11 +565,41 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     heap->regionShift = regionShift;
     heap->regionSize = regionSize;
-    heap->tlabRefillSize = (maxHeapSize <= ((size_t)32U << 20))
-                               ? ((size_t)16U << 10)
-                               : HELIX_TLAB_MAX_REFILL;
+    // Scale TLAB bounds cleanly across both ultra-small embedded heaps
+    // (4-16 MB -> 8K..16K) and large multi-core Pekko/http4s server heaps
+    // (> 32 MB -> 16K cold start, ramping up to 128K-256K for hot carriers).
+    if (maxHeapSize <= ((size_t)16U << 20)) {
+        heap->tlabMinRefillSize = HELIX_TLAB_EMBEDDED_MIN_REFILL;
+        heap->tlabRefillSize = HELIX_TLAB_EMBEDDED_MIN_REFILL;
+        heap->tlabMaxRefillSize = HELIX_TLAB_MIN_REFILL;
+    } else if (maxHeapSize <= ((size_t)32U << 20)) {
+        heap->tlabMinRefillSize = HELIX_TLAB_MIN_REFILL;
+        heap->tlabRefillSize = HELIX_TLAB_MIN_REFILL;
+        heap->tlabMaxRefillSize = ((size_t)32U << 10);
+    } else {
+        heap->tlabMinRefillSize = HELIX_TLAB_MIN_REFILL;
+        heap->tlabRefillSize = HELIX_TLAB_MAX_REFILL;
+        size_t maxByHeap = (maxHeapSize > ((size_t)512U << 20))
+                               ? HELIX_TLAB_SERVER_MAX_REFILL
+                               : ((size_t)128U << 10);
+        size_t maxByRegion = regionSize >> 3; // <= 12.5% of regionSize
+        if (maxByRegion < HELIX_TLAB_MIN_REFILL) {
+            maxByRegion = HELIX_TLAB_MIN_REFILL;
+        }
+        heap->tlabMaxRefillSize =
+            maxByHeap < maxByRegion ? maxByHeap : maxByRegion;
+    }
+    if (heap->tlabMinRefillSize > regionSize) {
+        heap->tlabMinRefillSize = regionSize;
+    }
     if (heap->tlabRefillSize > regionSize) {
         heap->tlabRefillSize = regionSize;
+    }
+    if (heap->tlabMaxRefillSize > regionSize) {
+        heap->tlabMaxRefillSize = regionSize;
+    }
+    if (heap->tlabMaxRefillSize < heap->tlabMinRefillSize) {
+        heap->tlabMaxRefillSize = heap->tlabMinRefillSize;
     }
     heap->maxRegions = maxRegions;
     heap->granuleCount = granuleCount;
@@ -598,6 +628,20 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     if (heap->maxGroups == 0 || heap->maxGroups > HELIX_MAX_GROUPS) {
         heap->maxGroups = HELIX_MAX_GROUPS;
     }
+    long defaultMaxAge = (maxHeapSize > ((size_t)32U << 20))
+                             ? (long)HELIX_MAX_PROMOTION_AGE
+                             : (long)HELIX_PROMOTION_AGE;
+    long cfgMaxAge =
+        Parse_Env_Or_Default_Long("GC_HELIX_MAX_TENURING_AGE", defaultMaxAge);
+    if (cfgMaxAge < (long)HELIX_MIN_PROMOTION_AGE)
+        cfgMaxAge = (long)HELIX_MIN_PROMOTION_AGE;
+    if (cfgMaxAge > (long)HELIX_MAX_PROMOTION_AGE)
+        cfgMaxAge = (long)HELIX_MAX_PROMOTION_AGE;
+    heap->maxPromotionAge = (uint8_t)cfgMaxAge;
+    uint8_t initThresh = (heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE)
+                             ? heap->maxPromotionAge
+                             : (uint8_t)HELIX_PROMOTION_AGE;
+    atomic_init(&heap->tenuringThreshold, initThresh);
 
     // PR #5792: Capture GC_NPROCS env override (and Linux startup CPU affinity)
     // without calling sysconf(_SC_NPROCESSORS_ONLN) or spawning GC pthreads
@@ -627,6 +671,17 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // Reserve main region-aligned heap virtual address space.
     heap->heapBase =
         (uintptr_t)mapAlignedOrExit(maxHeapSize, regionSize, "helix heap");
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // jemalloc THP alignment guard: only hint 2 MiB Transparent Huge Pages on
+    // large Linux heaps (>= 64 MB) with >= 2 MiB regions so every region
+    // aligns to a whole hugepage (zero partial split on MADV_DONTNEED) and
+    // ultra-small embedded heaps never suffer 2 MiB THP RSS inflation.
+    if (maxHeapSize >= ((size_t)64U << 20) &&
+        regionSize >= ((size_t)2U << 20) &&
+        Parse_Env_Or_Default_Long("GC_HELIX_THP", 1L) != 0L) {
+        (void)madvise((void *)heap->heapBase, maxHeapSize, MADV_HUGEPAGE);
+    }
+#endif
 #ifdef _WIN32
     if (!memoryCommit((void *)heap->heapBase, minHeapSize)) {
         GC_LOG_ERROR("Helix GC: failed to commit initial heap");
@@ -694,6 +749,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixActivePool_Init(&heap->activeYoungPool);
     HelixActivePool_Init(&heap->activeOldCopyPool);
     HelixActivePool_Init(&heap->activeSurvivorCopyPool);
+    for (uint32_t a = 0; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        atomic_init(&heap->activeSurvivorByAge[a], UINT32_MAX);
+    }
     atomic_init(&heap->activePinnedRegionId, UINT32_MAX);
 
     atomic_init(&heap->phase, HELIX_PHASE_IDLE);
@@ -1017,6 +1075,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixActivePool_ResetAll(&heap->activeYoungPool);
     HelixActivePool_ResetAll(&heap->activeOldCopyPool);
     HelixActivePool_ResetAll(&heap->activeSurvivorCopyPool);
+    HelixHeap_ResetSurvivorAgeSlots(heap);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_relaxed);
 
@@ -1839,6 +1898,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
 
     HelixActivePool_ClearRegion(&heap->activeOldCopyPool, regionId);
     HelixActivePool_ClearRegion(&heap->activeSurvivorCopyPool, regionId);
+    HelixHeap_ClearSurvivorAgeRegion(heap, regionId);
     uint32_t expectedPin = regionId;
     atomic_compare_exchange_strong_explicit(
         &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
@@ -2116,6 +2176,36 @@ static void *allocFromBufferOrNewRegion(HelixHeap *heap, HelixAllocBuffer *buf,
     return (void *)base;
 }
 
+static inline size_t helixTlabTargetSize(const HelixHeap *heap,
+                                         const HelixAllocBuffer *tlab) {
+    size_t target = heap->tlabMinRefillSize;
+    if (tlab != NULL && tlab->nextPlabSize >= heap->tlabMinRefillSize) {
+        target = tlab->nextPlabSize;
+    }
+    if (target > heap->tlabMaxRefillSize) {
+        target = heap->tlabMaxRefillSize;
+    }
+    return target;
+}
+
+static inline void helixTlabAdvanceSize(const HelixHeap *heap,
+                                        HelixAllocBuffer *tlab,
+                                        size_t currentTarget) {
+    if (tlab == NULL)
+        return;
+    size_t base = currentTarget < heap->tlabMinRefillSize
+                      ? heap->tlabMinRefillSize
+                      : currentTarget;
+    // jemalloc tcache_ncached_fill_after_refill: double on consecutive refills
+    // within a Young cycle up to tlabMaxRefillSize so hot carrier threads cut
+    // slow-path r->top CAS traffic by up to 75%.
+    size_t next = Helix_AlignUp(base << 1, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    if (next > heap->tlabMaxRefillSize) {
+        next = heap->tlabMaxRefillSize;
+    }
+    tlab->nextPlabSize = (uint32_t)next;
+}
+
 static inline size_t helixPlabTargetSize(const HelixAllocBuffer *plab,
                                          size_t alignedSize) {
     size_t target = HELIX_PLAB_MIN_SIZE;
@@ -2176,16 +2266,20 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
     }
 
     size_t want = plabTarget;
-    // Reuse shared active Old / age-1 Survivor To-Space pool before allocating
-    // a brand-new region so small promotions pack densely across GC cycles and
-    // parallel workers while auto-fissioning under multi-core CAS contention.
+    // Reuse shared active Old / Survivor To-Space regions before allocating a
+    // brand-new region so small promotions and multi-age survivors pack densely
+    // across GC cycles and parallel workers.
     HelixActiveRegionPool *activePool = NULL;
+    _Atomic(uint32_t) *ageSlot = NULL;
     if (plab != NULL) {
         if (targetState == HELIX_REGION_OLD) {
             activePool = &heap->activeOldCopyPool;
-        } else if (targetState == HELIX_REGION_YOUNG_SURVIVOR &&
-                   targetAge == 1U) {
-            activePool = &heap->activeSurvivorCopyPool;
+        } else if (targetState == HELIX_REGION_YOUNG_SURVIVOR) {
+            if (targetAge == 1U) {
+                activePool = &heap->activeSurvivorCopyPool;
+            } else if (targetAge >= 2U && targetAge < HELIX_MAX_PROMOTION_AGE) {
+                ageSlot = &heap->activeSurvivorByAge[targetAge];
+            }
         }
     }
     uintptr_t threadSalt =
@@ -2200,12 +2294,31 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
             return (void *)ptr;
         }
     }
+    uint32_t seenAgeId = UINT32_MAX;
+    if (ageSlot != NULL && want <= heap->regionSize) {
+        seenAgeId = atomic_load_explicit(ageSlot, memory_order_acquire);
+        if (isRegionEligibleForPool(heap, seenAgeId, targetState, targetAge) &&
+            refillBufferFromRegion(heap, plab, &heap->regions[seenAgeId],
+                                   alignedSize, want, false, NULL)) {
+            helixPlabAdvanceSize(plab, want);
+            if (plab->cursor + alignedSize <= plab->limit) {
+                uintptr_t ptr = plab->cursor;
+                plab->cursor += alignedSize;
+                return (void *)ptr;
+            }
+        }
+    }
 
     void *res = allocFromBufferOrNewRegion(heap, plab, activePool, threadSalt,
                                            targetState, targetAge, alignedSize,
                                            want, allowReserve, false, true);
     if (res != NULL && plab != NULL) {
         helixPlabAdvanceSize(plab, want);
+        if (ageSlot != NULL && plab->regionId != UINT32_MAX) {
+            atomic_compare_exchange_strong_explicit(
+                ageSlot, &seenAgeId, plab->regionId, memory_order_acq_rel,
+                memory_order_relaxed);
+        }
     }
     return res;
 }
@@ -2732,14 +2845,14 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
         HelixMutatorThread_FlushTlabMetrics(self);
     }
 
-    size_t refillSize = alignedSize > baseRefill ? alignedSize : baseRefill;
+    size_t tlabTarget = helixTlabTargetSize(heap, tlab);
+    size_t refillSize = alignedSize > tlabTarget ? alignedSize : tlabTarget;
     if (refillSize > heap->regionSize)
         refillSize = heap->regionSize;
 
     // Refill another TLAB slice from the mutator's current active Young region
     // BEFORE checking region-level GC triggers so synchronous Young GC does not
-    // prematurely retire a mostly-empty 1MB Young region after its first 64KB
-    // slice.
+    // prematurely retire a mostly-empty 1MB Young region after its first slice.
     if (tlab != NULL && tlab->regionId != UINT32_MAX) {
         HelixRegion *r = &heap->regions[tlab->regionId];
         uint32_t casRetries = 0U;
@@ -2754,6 +2867,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
                 HelixActivePool_NoteContention(heap, &heap->activeYoungPool,
                                                casRetries);
             }
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
             if (tlab->cursor + alignedSize <= tlab->limit) {
                 uintptr_t ptr = tlab->cursor;
                 __atomic_store_n(&tlab->cursor, ptr + alignedSize,
@@ -2772,6 +2886,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
     void *sharedMem = tryRefillFromSharedYoungRegion(heap, tlab, alignedSize,
                                                      refillSize, threadSalt);
     if (sharedMem != NULL) {
+        helixTlabAdvanceSize(heap, tlab, tlabTarget);
         *outUsedTlab = true;
         return sharedMem;
     }
@@ -2782,6 +2897,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
         sharedMem = tryRefillFromSharedYoungRegion(heap, tlab, alignedSize,
                                                    refillSize, threadSalt);
         if (sharedMem != NULL) {
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
             *outUsedTlab = true;
             return sharedMem;
         }
@@ -2792,6 +2908,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
             heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG,
             0, alignedSize, refillSize, false, true, true);
         if (mem != NULL) {
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
             *outUsedTlab = (tlab != NULL);
             return mem;
         }
@@ -2821,6 +2938,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
             0, alignedSize, refillSize, true, true, true);
     }
     if (finalMem != NULL) {
+        helixTlabAdvanceSize(heap, tlab, tlabTarget);
         *outUsedTlab = (tlab != NULL);
         return finalMem;
     }

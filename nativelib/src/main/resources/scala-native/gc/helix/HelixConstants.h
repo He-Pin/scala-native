@@ -203,15 +203,20 @@
 #define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 
 // Thread-local allocation buffers and SATB buffers.
+#define HELIX_TLAB_EMBEDDED_MIN_REFILL ((size_t)8 * 1024)
 #define HELIX_TLAB_MIN_REFILL ((size_t)16 * 1024)
 #define HELIX_TLAB_MAX_REFILL ((size_t)64 * 1024)
+#define HELIX_TLAB_SERVER_MAX_REFILL ((size_t)256 * 1024)
 #define HELIX_PLAB_MIN_SIZE ((size_t)4 * 1024)
 #define HELIX_PLAB_SIZE ((size_t)32 * 1024)
 #define HELIX_SATB_BUFFER_CAPACITY 256
 
-// Generational promotion policy: objects surviving this many young cycles
-// promote to old.
+// Generational promotion policy: baseline promotion age (and compact-heap cap),
+// plus dynamic tenuring bounds [1..8] for server heaps (> 32 MB, >= 64 regions)
+// to prevent premature promotion of queued Actor/virtual-thread messages.
 #define HELIX_PROMOTION_AGE 2
+#define HELIX_MIN_PROMOTION_AGE 1U
+#define HELIX_MAX_PROMOTION_AGE 8U
 
 // Maximum GC workers (including chasing mode burst workers).
 #define HELIX_MAX_GC_THREADS 64

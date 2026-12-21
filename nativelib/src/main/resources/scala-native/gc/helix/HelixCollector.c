@@ -169,10 +169,12 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
     HelixAllocBuffer *chosenPlab = NULL;
 
     if (csetTag == HELIX_CSET_YOUNG) {
+        uint8_t promoAge = atomic_load_explicit(&heap->tenuringThreshold,
+                                                memory_order_relaxed);
         uint8_t nextAge = (uint8_t)(atomic_load_explicit(&srcRegion->age,
                                                          memory_order_relaxed) +
                                     1U);
-        if (nextAge >= HELIX_PROMOTION_AGE) {
+        if (nextAge >= promoAge) {
             targetState = HELIX_REGION_OLD;
             chosenPlab = oldPlab;
         } else {
@@ -1224,6 +1226,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
+    HelixHeap_ResetSurvivorAgeSlots(heap);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_release);
     HelixAllocBuffer compactPlab = {0, 0, 0, UINT32_MAX, 0};

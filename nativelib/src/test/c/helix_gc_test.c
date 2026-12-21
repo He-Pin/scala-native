@@ -6249,7 +6249,10 @@ test_two_gear_cursor_and_humongous_work_span_balance(void) {
     }
 
     // Populate 4,096 fresh Young nodes across all 4,096 cards of `hum` so
-    // every single card of the Humongous array is dirty in `cardTable`.
+    // every single card of the Humongous array is dirty in `cardTable` for a
+    // single measured Young GC sweep (quiesce background GC mid-population so
+    // an opportunistic async YGC does not split the 4,096 cards across 2 GCs).
+    quiesceBgGcBegin();
     ArrayHeader *humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
     _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(humLive + 1);
     for (size_t idx = 0; idx < humLen; idx += strideSlots) {
@@ -6257,6 +6260,7 @@ test_two_gear_cursor_and_humongous_work_span_balance(void) {
         helixStoreRef(&hSlots[idx], yNode);
     }
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    quiesceBgGcEnd();
     scrubStackFrame();
 
     // Run Young GC: Two-Gear Fine Gear (64 cards = 32 KiB) must fan out the
@@ -6942,6 +6946,181 @@ static void test_lowest_address_free_bitmaps_and_humongous_run(void) {
            beforeShrink, afterShrink);
 }
 
+// =============================================================================
+// Test 40: Dynamic Tenuring Threshold (Age 1..8) & Thread-Adaptive TLAB Sizing
+// =============================================================================
+static NOINLINE void setupTest40MailboxHolder(_Atomic(uintptr_t) *holderRoot) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 16, sizeof(uintptr_t));
+    scalanative_GC_helix_pin(arr);
+    helixStoreRef(holderRoot, arr);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void attachTest40Envelope(_Atomic(uintptr_t) *holderRoot,
+                                          size_t idx, uint64_t id) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *env = allocNode(id);
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(holder + 1);
+    helixStoreRef(&slots[idx], env);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static void test_dynamic_tenuring_and_adaptive_tlab(void) {
+    printf("[Test 40] Dynamic Tenuring Threshold (Age 1..8) & Thread-Adaptive "
+           "TLAB Sizing...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+
+    // 1. Thread-Adaptive TLAB sizing (jemalloc tcache fill/underuse pattern):
+    //    - Cold thread starts at tlabMinRefillSize (16 KiB on 32MB heap).
+    //    - Consecutive refills double up to tlabMaxRefillSize (32 KiB).
+    //    - Idle retire (<50% used) halves nextPlabSize; busy retire (>=50%)
+    //      preserves hot TLAB sizing across Young GC boundaries.
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixMutatorThread_RetireBuffers(self);
+    self->tlab.nextPlabSize = 0U;
+
+    TestNode *t0 = allocNode(400001ULL);
+    assert(t0 != NULL);
+    size_t firstCap = (size_t)(self->tlab.limit - self->tlab.spanStart);
+    assert(firstCap == helixHeap.tlabMinRefillSize);
+    assert(self->tlab.nextPlabSize == helixHeap.tlabMaxRefillSize);
+
+    // Burn through the first 16 KiB TLAB -> next refill must jump to 32 KiB!
+    uint32_t firstReg = self->tlab.regionId;
+    uintptr_t firstLim = self->tlab.limit;
+    while (self->tlab.regionId == firstReg && self->tlab.limit == firstLim) {
+        (void)allocNode(400002ULL);
+    }
+    size_t secondCap = (size_t)(self->tlab.limit - self->tlab.spanStart);
+    assert(secondCap == helixHeap.tlabMaxRefillSize);
+
+    // Idle retire (<50% of 32 KiB used): nextPlabSize must halve back down!
+    HelixMutatorThread_RetireBuffers(self);
+    assert(self->tlab.nextPlabSize == (helixHeap.tlabMaxRefillSize >> 1));
+
+    // Re-ramp to max, then consume >=60% and retire: hot size must stay intact!
+    self->tlab.nextPlabSize = (uint32_t)helixHeap.tlabMaxRefillSize;
+    (void)allocNode(400003ULL);
+    assert((size_t)(self->tlab.limit - self->tlab.spanStart) ==
+           helixHeap.tlabMaxRefillSize);
+    while ((size_t)(self->tlab.cursor - self->tlab.spanStart) <
+           (helixHeap.tlabMaxRefillSize * 3U) / 5U) {
+        (void)allocNode(400004ULL);
+    }
+    HelixMutatorThread_RetireBuffers(self);
+    assert(self->tlab.nextPlabSize == helixHeap.tlabMaxRefillSize);
+    quiesceBgGcEnd();
+
+    // 2. Dynamic Tenuring Threshold (Pekko Actor mailbox burst protection):
+    //    Simulate a >=64-region server heap with maxPromotionAge = 8.
+    uint8_t savedMaxAge = helixHeap.maxPromotionAge;
+    uint8_t savedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_acquire);
+    uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
+    if (curComm < 64U) {
+        assert(HelixHeap_TryGrow(&helixHeap, 64U - curComm));
+    }
+    helixHeap.maxPromotionAge = (uint8_t)HELIX_MAX_PROMOTION_AGE;
+    atomic_store_explicit(&helixHeap.tenuringThreshold,
+                          (uint8_t)HELIX_PROMOTION_AGE, memory_order_release);
+
+    static _Atomic(uintptr_t) mailboxHolderRoot = 0;
+    scalanative_GC_add_roots(&mailboxHolderRoot, &mailboxHolderRoot + 1);
+    setupTest40MailboxHolder(&mailboxHolderRoot);
+    scrubStackFrame();
+    // Promote pinned mailboxHolder to Old (age 0 -> 1 -> Old).
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    // Attach 1 small Young envelope (negligible Survivor volume << 25% budget)
+    // and run 4 consecutive Young GCs: dynamic tenuring must climb smoothly
+    // (2 -> 3 -> 4 -> 5+) and keep the queued envelope in YOUNG_SURVIVOR
+    // (age >= 3) instead of prematurely promoting it to HELIX_REGION_OLD!
+    attachTest40Envelope(&mailboxHolderRoot, 0, 401001ULL);
+    scrubStackFrame();
+    for (int c = 0; c < 4; c++) {
+        // Ensure a fresh unpinned Young region exists alongside the survivor.
+        (void)allocNode(402000ULL + (uint64_t)c);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+    }
+    uint8_t climbedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                                 memory_order_acquire);
+    assert(climbedThresh >= 4U);
+    {
+        ArrayHeader *holder = (ArrayHeader *)helixLoadRef(&mailboxHolderRoot);
+        _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(holder + 1);
+        TestNode *env = (TestNode *)helixLoadRef(&slots[0]);
+        verifyNode(env, 401001ULL);
+        uint32_t envR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)env);
+        HelixRegionState envSt = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[envR].state, memory_order_acquire);
+        uint8_t envAge = atomic_load_explicit(&helixHeap.regions[envR].age,
+                                              memory_order_acquire);
+        assert(envSt == HELIX_REGION_YOUNG_SURVIVOR);
+        assert(envAge >= 3U);
+    }
+
+    // Now test downward pressure adaptation: keep >25% of non-Old space as
+    // age-1 Survivors (24 roots * 200KB = 4.8MB > 4MB budget on 16MB heap),
+    // run a Young GC, and verify tenuringThreshold drops immediately to <= 2!
+    quiesceBgGcBegin();
+    static _Atomic(uintptr_t) burstRoots[24];
+    for (int i = 0; i < 24; i++)
+        atomic_store(&burstRoots[i], 0);
+    scalanative_GC_add_roots(&burstRoots[0], &burstRoots[24]);
+    for (int i = 0; i < 24; i++) {
+        // Two 100KB medium arrays per root -> ~200KB live per region.
+        ArrayHeader *a1 =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 102400, 1);
+        ArrayHeader *a2 =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 102400, 1);
+        TestNode *pair = allocNode(403000ULL + (uint64_t)i);
+        helixStoreRef((_Atomic(uintptr_t) *)&pair->next, a1);
+        helixStoreRef((_Atomic(uintptr_t) *)&pair->aux, a2);
+        helixStoreRef(&burstRoots[i], pair);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    // Allocate 1 unpinned Young region so CollectYoung always has csetCount>=1
+    // and runs Finish-Young STW to recompute tenuringThreshold.
+    {
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(403999ULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uint8_t droppedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                                 memory_order_acquire);
+    assert(droppedThresh <= 2U);
+
+    // Clean up and restore test-heap promotion defaults.
+    for (int i = 0; i < 24; i++)
+        atomic_store(&burstRoots[i], 0);
+    scalanative_GC_remove_roots(&burstRoots[0], &burstRoots[24]);
+    atomic_store(&mailboxHolderRoot, 0);
+    scalanative_GC_remove_roots(&mailboxHolderRoot, &mailboxHolderRoot + 1);
+    helixHeap.maxPromotionAge = savedMaxAge;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixHeap_TryShrinkTail(&helixHeap);
+
+    printf("  PASS (adaptive TLAB %zuK->%zuK ramp + idle halve/hot preserve, "
+           "dynamic tenuring climbed to %u & dropped to %u under burst)\n",
+           firstCap / 1024U, secondCap / 1024U, (unsigned)climbedThresh,
+           (unsigned)droppedThresh);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -7019,6 +7198,7 @@ int main(void) {
     test_power_of_2_work_chunks_and_medium_tlab_bypass();
     test_striped_active_region_pool_and_anti_orphan_race();
     test_lowest_address_free_bitmaps_and_humongous_run();
+    test_dynamic_tenuring_and_adaptive_tlab();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

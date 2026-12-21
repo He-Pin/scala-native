@@ -215,9 +215,24 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     if (thread == NULL)
         return;
     uint32_t oldRegionId = thread->tlab.regionId;
+    uintptr_t spanStart =
+        __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    uintptr_t lim = thread->tlab.limit;
+    if (oldRegionId != UINT32_MAX && lim > spanStart) {
+        size_t cap = (size_t)(lim - spanStart);
+        size_t used = cur > spanStart ? (size_t)(cur - spanStart) : 0U;
+        // jemalloc tcache_ncached_fill_after_underuse: halve adaptive TLAB size
+        // for idle/cooling threads (<50% TLAB utilization in this cycle) while
+        // preserving hot TLAB sizing for active carrier threads.
+        if (used * 2U < cap) {
+            thread->tlab.nextPlabSize >>= 1;
+        }
+    } else if (oldRegionId == UINT32_MAX) {
+        thread->tlab.nextPlabSize >>= 1;
+    }
     HelixMutatorThread_FlushTlabMetrics(thread);
     thread->tlab.regionId = UINT32_MAX;
-    thread->tlab.nextPlabSize = 0;
     if (oldRegionId != UINT32_MAX) {
         HelixActivePool_ClearRegion(&helixHeap.activeYoungPool, oldRegionId);
     }

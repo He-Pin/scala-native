@@ -1001,6 +1001,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
+    HelixHeap_ResetSurvivorAgeSlots(heap);
 
     // Clear Young-domain cycle pins on Young/Survivor regions (never touch
     // HELIX_CYCLE_PIN_OLD_GROUP bits).
@@ -1302,6 +1303,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         (canDeferReclaim && freeBeforeReclaim > reserveR + 8U) ? 0U : 8U;
     uint32_t reclaimed = 0;
     uint32_t deferredYoungReclaim = 0;
+    size_t survAgeBytes[HELIX_MAX_PROMOTION_AGE + 1];
+    memset(survAgeBytes, 0, sizeof(survAgeBytes));
     committedEnd = HelixHeap_CommittedRegions(heap);
     for (uint32_t i = 0; i < committedEnd; i++) {
         if (heap->csetTable[i] == HELIX_CSET_YOUNG) {
@@ -1326,8 +1329,66 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
             if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
                 HelixRegion_ClearCyclePinMask(&heap->regions[i],
                                               HELIX_CYCLE_PIN_YOUNG);
+                if (st == HELIX_REGION_YOUNG_SURVIVOR) {
+                    uint8_t age = atomic_load_explicit(&heap->regions[i].age,
+                                                       memory_order_relaxed);
+                    if (age >= 1U) {
+                        uint8_t bucket = (age <= HELIX_MAX_PROMOTION_AGE)
+                                             ? age
+                                             : (uint8_t)HELIX_MAX_PROMOTION_AGE;
+                        survAgeBytes[bucket] += HelixRegion_UsedBytes(
+                            &heap->regions[i], heap->heapBase,
+                            heap->regionShift);
+                    }
+                }
             }
         }
+    }
+
+    // Dynamic Tenuring Threshold (age 1..maxPromotionAge):
+    // - On ultra-small/compact heaps (< 64 committed regions or maxPromotionAge
+    //   <= 2), stays bounded at <= HELIX_PROMOTION_AGE to avoid Survivor bloat.
+    // - On server heaps (>= 64 committed regions, maxPromotionAge up to 8),
+    //   adapts from per-age Survivor volume vs 25% of non-Old capacity:
+    //   climbs +1/cycle when Survivor stays within budget (shielding Actor
+    //   mailboxes / virtual-thread queues from premature Old promotion) and
+    //   drops immediately when Survivor volume exceeds budget.
+    {
+        uint8_t effMaxAge = heap->maxPromotionAge;
+        if (committedEnd < 64U && effMaxAge > (uint8_t)HELIX_PROMOTION_AGE) {
+            effMaxAge = (uint8_t)HELIX_PROMOTION_AGE;
+        }
+        if (effMaxAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+            effMaxAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+        }
+        uint32_t youngNow =
+            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+        uint32_t freeNowEnd =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        uint32_t nonOldR = youngNow + freeNowEnd;
+        size_t targetSurvBytes = ((size_t)nonOldR * heap->regionSize) / 4U;
+        if (nonOldR >= 16U && targetSurvBytes < 2U * heap->regionSize) {
+            targetSurvBytes = 2U * heap->regionSize;
+        }
+        size_t cumSurv = 0U;
+        uint8_t nextThresh = effMaxAge;
+        for (uint8_t a = 1U; a < effMaxAge; a++) {
+            cumSurv += survAgeBytes[a];
+            if (cumSurv > targetSurvBytes) {
+                nextThresh = a;
+                break;
+            }
+        }
+        if (nextThresh < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+            nextThresh = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+        }
+        uint8_t curThresh = atomic_load_explicit(&heap->tenuringThreshold,
+                                                 memory_order_relaxed);
+        if (nextThresh > (uint8_t)(curThresh + 1U)) {
+            nextThresh = (uint8_t)(curThresh + 1U);
+        }
+        atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
+                              memory_order_release);
     }
     atomic_store_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
                           HELIX_EVAC_NORMAL, memory_order_release);

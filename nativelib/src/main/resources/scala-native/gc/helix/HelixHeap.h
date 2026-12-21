@@ -116,6 +116,8 @@ typedef struct HelixHeap {
     uint32_t regionShift;
     size_t regionSize;
     size_t tlabRefillSize;
+    size_t tlabMinRefillSize;
+    size_t tlabMaxRefillSize;
     uint32_t maxRegions;
     size_t granuleCount;
     size_t cardCount;
@@ -143,6 +145,8 @@ typedef struct HelixHeap {
     double youngTriggerRatio;
     bool youngTriggerExplicit;
     uint32_t maxGroups;
+    uint8_t maxPromotionAge;
+    _Atomic(uint8_t) tenuringThreshold;
 
     // Lazily mapped GC-only auxiliary tables (deferred out of
     // scalanative_GC_init so short-lived / young-only workloads avoid
@@ -212,6 +216,9 @@ typedef struct HelixHeap {
     // workers so small promotions pack densely without multi-core CAS hotspots.
     HelixActiveRegionPool activeOldCopyPool;
     HelixActiveRegionPool activeSurvivorCopyPool;
+    // Shared To-Space Survivor regions for ages 2..HELIX_MAX_PROMOTION_AGE-1
+    // when dynamic tenuring raises tenuringThreshold above HELIX_PROMOTION_AGE.
+    _Atomic(uint32_t) activeSurvivorByAge[HELIX_MAX_PROMOTION_AGE];
     // Shared active Old region for intrinsically pinned objects (BlobArrays) so
     // small pinned buffers pack densely into 1-2 regions instead of pinning
     // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
@@ -526,6 +533,23 @@ static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
         atomic_compare_exchange_strong_explicit(
             &pool->slots[i], &expected, UINT32_MAX, memory_order_acq_rel,
             memory_order_relaxed);
+    }
+}
+
+static inline void HelixHeap_ResetSurvivorAgeSlots(HelixHeap *heap) {
+    for (uint32_t a = 0; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        atomic_store_explicit(&heap->activeSurvivorByAge[a], UINT32_MAX,
+                              memory_order_release);
+    }
+}
+
+static inline void HelixHeap_ClearSurvivorAgeRegion(HelixHeap *heap,
+                                                    uint32_t regionId) {
+    for (uint32_t a = 0; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        uint32_t expected = regionId;
+        atomic_compare_exchange_strong_explicit(
+            &heap->activeSurvivorByAge[a], &expected, UINT32_MAX,
+            memory_order_acq_rel, memory_order_relaxed);
     }
 }
 
