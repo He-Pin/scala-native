@@ -87,9 +87,17 @@ typedef struct HelixSmCacheSlot {
     uintptr_t staticRet;
     const HelixStackMapEntry *entry;
 } HelixSmCacheSlot;
-static HelixSmCacheSlot g_smCache[HELIX_SM_CACHE_SIZE];
+static _Thread_local HelixSmCacheSlot g_smCache[HELIX_SM_CACHE_SIZE];
+static _Thread_local bool g_smCacheReady = false;
 
 static inline const HelixStackMapEntry *helixSmFindCached(uintptr_t staticRet) {
+    if (UNLIKELY(!g_smCacheReady)) {
+        for (size_t ci = 0; ci < HELIX_SM_CACHE_SIZE; ci++) {
+            g_smCache[ci].staticRet = UINTPTR_MAX;
+            g_smCache[ci].entry = NULL;
+        }
+        g_smCacheReady = true;
+    }
     uint32_t idx = (uint32_t)(((staticRet >> 2) ^ (staticRet >> 11)) &
                               (HELIX_SM_CACHE_SIZE - 1u));
     if (g_smCache[idx].staticRet == staticRet) {
@@ -1023,6 +1031,125 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
     if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }
 
+void HelixRootScanCursor_Init(HelixRootScanCursor *cursor) {
+    cursor->threads = cursor->inlineBuf;
+    cursor->count = 0;
+    atomic_init(&cursor->nextIdx, 0);
+
+    size_t cap = HELIX_ROOT_CURSOR_INLINE_CAP;
+    HelixMutatorThreads_ForEach(thread) {
+        if (cursor->count == cap) {
+            size_t newCap = cap * 2u;
+            MutatorThread **grown = NULL;
+            if (cursor->threads == cursor->inlineBuf) {
+                grown = (MutatorThread **)malloc(newCap * sizeof(MutatorThread *));
+                if (grown != NULL) {
+                    memcpy(grown, cursor->inlineBuf,
+                           cursor->count * sizeof(MutatorThread *));
+                }
+            } else {
+                grown = (MutatorThread **)realloc(
+                    cursor->threads, newCap * sizeof(MutatorThread *));
+            }
+            if (grown == NULL) {
+                break;
+            }
+            cursor->threads = grown;
+            cap = newCap;
+        }
+        cursor->threads[cursor->count++] = thread;
+    }
+}
+
+void HelixRootScanCursor_Destroy(HelixRootScanCursor *cursor) {
+    if (cursor->threads != NULL && cursor->threads != cursor->inlineBuf) {
+        free(cursor->threads);
+    }
+    cursor->threads = NULL;
+    cursor->count = 0;
+    atomic_store_explicit(&cursor->nextIdx, 0, memory_order_relaxed);
+}
+
+MutatorThread *HelixRootScanCursor_Claim(HelixRootScanCursor *cursor) {
+    size_t idx =
+        atomic_fetch_add_explicit(&cursor->nextIdx, 1u, memory_order_relaxed);
+    if (idx >= cursor->count) {
+        return NULL;
+    }
+    return cursor->threads[idx];
+}
+
+static void initYoungRegionBits(HelixHeap *heap, uint32_t committed,
+                                uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS]) {
+    size_t nWords = ((size_t)committed + 63u) >> 6;
+    memset(youngBits, 0, nWords * sizeof(uint64_t));
+    for (uint32_t ri = 0; ri < committed; ri++) {
+        HelixRegion *rr = &heap->regions[ri];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &rr->state, memory_order_relaxed);
+        if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+            !HelixRegion_IsPinned(rr)) {
+            youngBits[ri >> 6] |= (1ULL << (ri & 63u));
+        }
+    }
+}
+
+void HelixRoots_ScanThreadsStealing(HelixHeap *heap, uint32_t committed,
+                                    bool pinRegions, HelixRootFilter filter,
+                                    int32_t filterGroupId,
+                                    HelixRootScanCursor *cursor,
+                                    void *preciseOutOpt) {
+    if (cursor == NULL) {
+        return;
+    }
+    HelixLocalStack rawYoungStack;
+    HelixLocalStack *rawYoungPtr = NULL;
+    if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
+        rawYoungPtr = &rawYoungStack;
+    }
+    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
+    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    if (useYoungBits) {
+        initYoungRegionBits(heap, committed, youngBits);
+    }
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    RootScanCtx ctx = {heap,          committed,
+                       pinRegions,    filter,
+                       filterGroupId, NULL,
+                       NULL,          rawYoungPtr,
+                       false,         useYoungBits,
+                       useYoungBits ? youngBits : NULL,
+                       (HelixPreciseRootList *)preciseOutOpt,
+                       0,
+                       0};
+#else
+    (void)preciseOutOpt;
+    RootScanCtx ctx = {heap,          committed,
+                       pinRegions,    filter,
+                       filterGroupId, NULL,
+                       NULL,          rawYoungPtr,
+                       false,         useYoungBits,
+                       useYoungBits ? youngBits : NULL};
+#endif
+    MutatorThread *thread;
+    while ((thread = HelixRootScanCursor_Claim(cursor)) != NULL) {
+        scanThreadStack(&ctx, thread);
+    }
+    if (rawYoungPtr != NULL) {
+        HelixLocalStack_Flush(rawYoungPtr);
+    }
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (g_smLogMode >= 1 && preciseOutOpt != NULL) {
+        atomic_fetch_add_explicit(&g_spDeferred, (uint64_t)ctx.spPreciseDeferred,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_spPinned, (uint64_t)ctx.spPrecisePinned,
+                                  memory_order_relaxed);
+    }
+#endif
+}
+
 static void scanCustomRoots(RootScanCtx *ctx) {
     HelixCustomRoots *roots = &ctx->heap->customRoots;
     mutex_lock(&roots->lock);
@@ -1063,17 +1190,7 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
     bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
                          committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
     if (useYoungBits) {
-        size_t nWords = ((size_t)committed + 63u) >> 6;
-        memset(youngBits, 0, nWords * sizeof(uint64_t));
-        for (uint32_t ri = 0; ri < committed; ri++) {
-            HelixRegion *rr = &heap->regions[ri];
-            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-                &rr->state, memory_order_relaxed);
-            if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
-                !HelixRegion_IsPinned(rr)) {
-                youngBits[ri >> 6] |= (1ULL << (ri & 63u));
-            }
-        }
+        initYoungRegionBits(heap, committed, youngBits);
     }
     bool bdYoung = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixRootsBDEnabled();
     RootScanCtx ctx = {heap,          committed,
@@ -1137,7 +1254,13 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                        false,         false,
                        NULL};
 
-    HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
+    HelixRootScanCursor cursor;
+    HelixRootScanCursor_Init(&cursor);
+    MutatorThread *thread;
+    while ((thread = HelixRootScanCursor_Claim(&cursor)) != NULL) {
+        scanThreadStack(&ctx, thread);
+    }
+    HelixRootScanCursor_Destroy(&cursor);
     scanCustomRoots(&ctx);
     GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
     if (rawYoungPtr != NULL) {
@@ -1251,10 +1374,7 @@ bool HelixRoots_InitStackMap(void) {
         if (logInit) {
             clock_gettime(CLOCK_MONOTONIC, &t0);
         }
-        for (size_t ci = 0; ci < HELIX_SM_CACHE_SIZE; ci++) {
-            g_smCache[ci].staticRet = UINTPTR_MAX;
-            g_smCache[ci].entry = NULL;
-        }
+        g_smCacheReady = false;
         g_smAvailable = HelixStackMap_LoadFromSelfElf(
             &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
         if (logInit) {

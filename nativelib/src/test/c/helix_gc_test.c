@@ -5141,6 +5141,59 @@ static void test_vt_stack_roots_swap_and_watermark_disarm(void) {
     printf("PASS\n");
 }
 
+#include "gc/helix/HelixRoots.h"
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+typedef struct RootCursorTestCtx {
+    HelixRootScanCursor *cursor;
+    _Atomic(size_t) totalClaimed;
+} RootCursorTestCtx;
+
+static void *rootCursorTestWorker(void *arg) {
+    RootCursorTestCtx *tc = (RootCursorTestCtx *)arg;
+    size_t local = 0;
+    while (HelixRootScanCursor_Claim(tc->cursor) != NULL) {
+        local++;
+    }
+    atomic_fetch_add_explicit(&tc->totalClaimed, local, memory_order_relaxed);
+    return NULL;
+}
+
+static void test_parallel_root_scan_cursor_stealing(void) {
+    printf("[Regression] HelixRootScanCursor atomic work-stealing...\n");
+    HelixRootScanCursor cursor;
+    cursor.threads = cursor.inlineBuf;
+    cursor.count = HELIX_ROOT_CURSOR_INLINE_CAP;
+    atomic_init(&cursor.nextIdx, 0);
+    for (size_t i = 0; i < cursor.count; i++) {
+        cursor.inlineBuf[i] = (MutatorThread *)(uintptr_t)(0x1000u + i * 8u);
+    }
+
+    RootCursorTestCtx tc = {&cursor, 0};
+    pthread_t workers[4];
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_create(&workers[i], NULL, rootCursorTestWorker, &tc) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_join(workers[i], NULL) == 0);
+    }
+    assert(atomic_load_explicit(&tc.totalClaimed, memory_order_relaxed) ==
+           HELIX_ROOT_CURSOR_INLINE_CAP);
+    assert(HelixRootScanCursor_Claim(&cursor) == NULL);
+
+    // Single-thread snapshot roundtrip against live MutatorThreads.
+    HelixRootScanCursor live;
+    HelixRootScanCursor_Init(&live);
+    size_t seen = 0;
+    while (HelixRootScanCursor_Claim(&live) != NULL) {
+        seen++;
+    }
+    assert(seen >= 1);
+    HelixRootScanCursor_Destroy(&live);
+    printf("  PASS (64/64 exact disjoint claims across 4 workers + live snapshot=%zu)\n",
+           seen);
+}
+#endif
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5204,6 +5257,9 @@ int main(void) {
     test_old_weakref_to_pinned_young_keeps_card_dirty();
     test_derived_pointer_pairing_and_zero_pin_relocation();
     test_stackmap_register_loc_and_callee_saved_relocation();
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    test_parallel_root_scan_cursor_stealing();
+#endif
     test_stack_root_frame_relocation_and_unwind();
     test_vt_stack_roots_swap_and_watermark_disarm();
 

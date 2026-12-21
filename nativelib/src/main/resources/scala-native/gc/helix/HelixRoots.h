@@ -41,6 +41,30 @@ typedef enum HelixRootFilter {
 // - `filter` / `filterGroupId` restrict root resolution to regions eligible for
 //   the active STW phase so Init-Young and Init-Group-g stay O(relevant roots).
 // - Calls `onRoot(heap, obj, ctx)` for every discovered valid heap object.
+// Snapshot + atomic-cursor work-stealing descriptor for scanning
+// MutatorThreads in parallel across STW root-scan workers.
+#define HELIX_ROOT_CURSOR_INLINE_CAP 64u
+
+typedef struct HelixRootScanCursor {
+    MutatorThread **threads;
+    size_t count;
+    _Atomic(size_t) nextIdx;
+    MutatorThread *inlineBuf[HELIX_ROOT_CURSOR_INLINE_CAP];
+} HelixRootScanCursor;
+
+void HelixRootScanCursor_Init(HelixRootScanCursor *cursor);
+void HelixRootScanCursor_Destroy(HelixRootScanCursor *cursor);
+MutatorThread *HelixRootScanCursor_Claim(HelixRootScanCursor *cursor);
+
+// Worker entry point for parallel thread-stack stealing during STW when
+// `onRoot == NULL`. Each worker claims threads atomically from `cursor` and
+// appends any precise stack slots into its caller-owned `preciseOut` (optional).
+void HelixRoots_ScanThreadsStealing(HelixHeap *heap, uint32_t committed,
+                                    bool pinRegions, HelixRootFilter filter,
+                                    int32_t filterGroupId,
+                                    HelixRootScanCursor *cursor,
+                                    void *preciseOutOpt);
+
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *ctx);
