@@ -862,6 +862,9 @@ private[codegen] abstract class AbstractCodeGen(
   private var spDeadAfterThrow = new java.util.IdentityHashMap[nir.Inst.Let, java.lang.Boolean]()
   private var spRelocatedIds = mutable.LinkedHashSet.empty[Long]
   private var spRefTypes = mutable.LongMap.empty[ir.TypeId]
+  private var spDerivedBase = mutable.LongMap.empty[Long]
+  private var spLocalDerivedElem = mutable.LongMap.empty[(Long, nir.Type, Seq[nir.Val])]
+  private var spLocalDerivedVal = mutable.LongMap.empty[ir.Value]
   private var spCurrentRef = mutable.LongMap.empty[ir.Value]
   private var spBlockExitRef = mutable.HashMap.empty[Int, mutable.LongMap[ir.Value]]
   private var spInvokeLive = mutable.LongMap.empty[Array[Long]]
@@ -893,6 +896,14 @@ private[codegen] abstract class AbstractCodeGen(
       val canon = canonicalRefId(id.id)
       dst += canon
       if (!spRefTypes.contains(canon)) spRefTypes(canon) = gcPtrType
+    case nir.Val.Local(id, nir.Type.Ptr) =>
+      val canon = canonicalRefId(id.id)
+      val baseOpt = spDerivedBase.get(canon)
+      if (baseOpt.isDefined) {
+        val baseId = baseOpt.get
+        dst += baseId
+        if (!spRefTypes.contains(baseId)) spRefTypes(baseId) = gcPtrType
+      }
     case nir.Val.StructValue(vs)   => vs.foreach(collectRefUsesInVal(_, dst))
     case nir.Val.ArrayValue(_, vs) => vs.foreach(collectRefUsesInVal(_, dst))
     case _                         => ()
@@ -996,6 +1007,9 @@ private[codegen] abstract class AbstractCodeGen(
     spDeadAfterThrow.clear()
     spRelocatedIds.clear()
     spRefTypes.clear()
+    spDerivedBase.clear()
+    spLocalDerivedElem.clear()
+    spLocalDerivedVal.clear()
     spCurrentRef.clear()
     spBlockExitRef.clear()
     spInvokeLive.clear()
@@ -1022,6 +1036,41 @@ private[codegen] abstract class AbstractCodeGen(
         case nir.Inst.Let(_, _, nir.Next.Unwind(nir.Val.Local(exc, ty), _)) if isRefKindLocal(ty) =>
           spRefTypes(exc.id) = gcPtrType
         case _ => ()
+      }
+    }
+
+    // Populate spDerivedBase(derivedPtrId -> baseRefCanonId) for Elem/Copy/Bitcast
+    // chains originating from RefKind values so any live derived Type.Ptr keeps
+    // its base object alive in gc-live across non-leaf statepoints.
+    var derivedChanged = true
+    while (derivedChanged) {
+      derivedChanged = false
+      blocks.foreach { b =>
+        b.insts.foreach {
+          case nir.Inst.Let(id, op, _) =>
+            val canonId = canonicalRefId(id.id)
+            if (!spDerivedBase.contains(canonId)) {
+              val foundBase: Long = op match {
+                case nir.Op.Elem(_, nir.Val.Local(ptrId, ptrTy), _) =>
+                  if (isRefKindLocal(ptrTy)) canonicalRefId(ptrId.id)
+                  else if (ptrTy == nir.Type.Ptr) spDerivedBase.getOrElse(canonicalRefId(ptrId.id), -1L)
+                  else -1L
+                case nir.Op.Copy(nir.Val.Local(srcId, nir.Type.Ptr)) =>
+                  spDerivedBase.getOrElse(canonicalRefId(srcId.id), -1L)
+                case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, nir.Val.Local(srcId, srcTy)) =>
+                  if (isRefKindLocal(srcTy)) canonicalRefId(srcId.id)
+                  else if (srcTy == nir.Type.Ptr) spDerivedBase.getOrElse(canonicalRefId(srcId.id), -1L)
+                  else -1L
+                case _ => -1L
+              }
+              if (foundBase >= 0L) {
+                spDerivedBase(canonId) = foundBase
+                if (!spRefTypes.contains(foundBase)) spRefTypes(foundBase) = gcPtrType
+                derivedChanged = true
+              }
+            }
+          case _ => ()
+        }
       }
     }
 
@@ -1629,9 +1678,14 @@ private[codegen] abstract class AbstractCodeGen(
       val copied = copies.getOrNull(local.id)
       if (copied != null) value(copied)
       else {
-        if (inDirectStatepointFn && isRefKindLocal(ty)) {
-          val cur = spCurrentRef.get(local.id)
-          if (cur.isDefined) return cur.get
+        if (inDirectStatepointFn) {
+          if (isRefKindLocal(ty)) {
+            val cur = spCurrentRef.get(local.id)
+            if (cur.isDefined) return cur.get
+          } else if (ty == nir.Type.Ptr) {
+            val cur = spLocalDerivedVal.get(local.id)
+            if (cur.isDefined) return cur.get
+          }
         }
         // The type only for a new local
         val known = localIds.get(local.id)
@@ -2362,6 +2416,8 @@ private[codegen] abstract class AbstractCodeGen(
   private def genBlockPrologue(block: Block): Unit = {
     if (inDirectStatepointFn) {
       spCurrentRef.clear()
+      spLocalDerivedElem.clear()
+      spLocalDerivedVal.clear()
       if (block.isEntry) {
         block.params.foreach {
           case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
@@ -2793,6 +2849,18 @@ private[codegen] abstract class AbstractCodeGen(
           val tmp = freshLocal(baseTy)
           functionBuilder.gep(src, base, values(indexes), tmp)
           functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(tmp), types.ptr, result())
+          if (inDirectStatepointFn) {
+            ptr match {
+              case nir.Val.Local(ptrId, ptrTy)
+                  if isRefKindLocal(ptrTy) &&
+                    indexes.forall {
+                      case nir.Val.Local(_, idxTy) => !isRefKindLocal(idxTy) && idxTy != nir.Type.Ptr
+                      case _                       => true
+                    } =>
+                spLocalDerivedElem(id.id) = (canonicalRefId(ptrId.id), ty, indexes)
+              case _ => ()
+            }
+          }
         } else {
           functionBuilder.gep(src, base, values(indexes), result())
         }
@@ -2998,6 +3066,23 @@ private[codegen] abstract class AbstractCodeGen(
             val slot = liveSlots(ri)
             if (slot >= 0) spCurrentRef(liveArr(ri)) = ir.Value.local(slotRelocs(slot))
             ri += 1
+          }
+          if (spLocalDerivedElem.nonEmpty && liveArr.length > 0) {
+            spLocalDerivedElem.foreach {
+              case (derivedId, (baseId, elemTy, elemIdxs)) =>
+                val baseReloc = spCurrentRef.get(baseId)
+                if (baseReloc.isDefined && liveArr.contains(baseId)) {
+                  val relVal = baseReloc.get
+                  val relTy = functionBuilder.typeOf(relVal)
+                  if (relTy != types.ptr) {
+                    val tmpGep = freshLocal(relTy)
+                    val newPtr = freshLocal(types.ptr)
+                    functionBuilder.gep(llvmType(elemTy), relVal, this.values(elemIdxs), tmpGep)
+                    functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(tmpGep), types.ptr, newPtr)
+                    spLocalDerivedVal(derivedId) = ir.Value.local(newPtr)
+                  }
+                }
+            }
           }
         }
 
