@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="default"
+case "${1:-}" in
+  "")       MODE="default" ;;
+  --asan)   MODE="asan" ;;
+  --tsan)   MODE="tsan" ;;
+  --ubsan)  MODE="ubsan" ;;
+  -h|--help)
+    echo "Usage: $0 [--asan | --tsan | --ubsan]"
+    exit 0
+    ;;
+  *)
+    echo "Unknown option: $1" >&2
+    echo "Usage: $0 [--asan | --tsan | --ubsan]" >&2
+    exit 2
+    ;;
+esac
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
+OUT="$(mktemp "${TMPDIR:-/tmp}/helix_gc_test.XXXXXX")"
+trap 'rm -f "$OUT"' EXIT
+
+SAN_FLAGS=()
+RUN_PREFIX=()
+case "$MODE" in
+  default) SAN_FLAGS=(-O2 -DGC_ASSERTIONS) ;;
+  asan)    SAN_FLAGS=(-O1 -g -fsanitize=address -fno-omit-frame-pointer -DGC_ASSERTIONS) ;;
+  tsan)
+    SAN_FLAGS=(-O1 -g -fsanitize=thread -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    if command -v setarch >/dev/null 2>&1 && [[ "$(uname -m)" == "x86_64" ]]; then
+      RUN_PREFIX=(setarch x86_64 -R)
+    fi
+    export TSAN_OPTIONS="${TSAN_OPTIONS:-die_after_fork=0}"
+    ;;
+  ubsan)   SAN_FLAGS=(-O1 -g -fsanitize=undefined,alignment -fno-sanitize-recover=all -fno-omit-frame-pointer -DGC_ASSERTIONS) ;;
+esac
+
+CFG_FLAGS=(
+  -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+  -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED
+  -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0
+  -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05
+  -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.7
+  -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5
+  -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=5000
+  -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000
+  -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=1
+  -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
+  "-I$ROOT/nativelib/src/main/resources/scala-native"
+  "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
+  "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
+)
+
+SRCS=()
+while IFS= read -r src; do
+  SRCS+=("$src")
+done < <(
+  echo "$ROOT/nativelib/src/test/c/helix_gc_test.c"
+  find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
+       "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
+       -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
+)
+
+echo "Building helix_gc_test ($MODE) with $CC..."
+"$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" "${SRCS[@]}" -lpthread -lm -o "$OUT"
+echo "Running helix_gc_test ($MODE)..."
+"${RUN_PREFIX[@]}" "$OUT"
