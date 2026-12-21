@@ -173,6 +173,10 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
         size_t size = HelixObject_SizeFromHeader(obj, h);
         atomic_fetch_add_explicit(&heap->regions[rIdx].liveBytes, size,
                                   memory_order_relaxed);
+        Rtti *rtti = HelixObject_RttiFromHeader(h);
+        if (HelixObject_IsPointerFreeArray(rtti)) {
+            return;
+        }
         HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[rIdx].state, memory_order_relaxed);
         HelixLocalStack *dstStack =
@@ -180,7 +184,6 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                                                               : stack;
         HelixLocalStack_Push(dstStack, (void *)obj);
 
-        Rtti *rtti = HelixObject_RttiFromHeader(h);
         if (UNLIKELY(helix_shouldDeferReferenceKind(
                 heap, Rtti_ReferenceKind(rtti)))) {
             if (oldWeakStack != NULL) {

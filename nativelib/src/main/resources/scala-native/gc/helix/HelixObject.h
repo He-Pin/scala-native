@@ -167,6 +167,14 @@ static inline bool HelixObject_IsIntrinsicPinned(const Rtti *rtti) {
     return false;
 }
 
+// True iff `rtti` is a primitive array (byte[]/char[]/int[]/long[]/etc.) that
+// holds zero managed references or conservative pointers. Evaluated in one
+// bitmask test on already-loaded `rtti->rt.flags` with zero pointer chases.
+static inline bool HelixObject_IsPointerFreeArray(const Rtti *rtti) {
+    return (rtti->rt.flags & (RTTI_FLAG_IS_ARRAY | RTTI_ARRAY_SCAN_MASK)) ==
+           RTTI_FLAG_IS_ARRAY;
+}
+
 // Check if object requires conservative / ObjectTracer scanning tracked in
 // heap->specialObjects (BlobArrays and virtual-thread SuspendedStacks).
 static inline bool HelixObject_IsSpecialTracked(const Rtti *rtti) {

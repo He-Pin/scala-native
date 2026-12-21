@@ -5323,6 +5323,146 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
 }
 #endif
 
+static NOINLINE void test_pointer_free_leaf_bypass(void) {
+    printf("[Test 32] Pointer-Free Leaf Object Evacuation Bypass...\n");
+
+    // 1. Verify HelixObject_IsPointerFreeArray() truth table across RTTI kinds.
+    assert(HelixObject_IsPointerFreeArray(byteArrayRtti));
+    assert(HelixObject_IsPointerFreeArray(charArrayRtti));
+    assert(!HelixObject_IsPointerFreeArray(emptyObjRtti));
+    assert(!HelixObject_IsPointerFreeArray(objArrayRtti));
+    assert(!HelixObject_IsPointerFreeArray(blobArrayRtti));
+    assert(!HelixObject_IsPointerFreeArray(nodeRtti));
+    assert(!HelixObject_IsPointerFreeArray(weakRefRtti));
+    assert(!HelixObject_IsPointerFreeArray(suspendedStacksRtti));
+
+    // Quiesce background GC while performing controlled direct evacuation unit
+    // checks on a freshly allocated Young region.
+    atomic_store_explicit(&helixHeap.oldGroupEvacActive, true,
+                          memory_order_seq_cst);
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire)) {
+        scalanative_GC_yield();
+        thread_yield();
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    atomic_store_explicit(&helixHeap.activeYoungRegionId, UINT32_MAX,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.activeOldCopyRegionId, UINT32_MAX,
+                          memory_order_release);
+
+    const size_t nBytes = 1024;
+    ArrayHeader *leafArr =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, nBytes, 1);
+    uint8_t *leafPayload = (uint8_t *)(leafArr + 1);
+    for (size_t i = 0; i < nBytes; i++) {
+        leafPayload[i] = (uint8_t)(0x5AU ^ (i & 0xFFU));
+    }
+    TestNode *refNode = allocNode(320001ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    uint32_t yR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)leafArr);
+    assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)refNode) == yR);
+    HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, yR);
+    uint8_t savedAge =
+        atomic_load_explicit(&helixHeap.regions[yR].age, memory_order_relaxed);
+    atomic_store_explicit(&helixHeap.regions[yR].age, HELIX_PROMOTION_AGE - 1U,
+                          memory_order_relaxed);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[yR],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
+
+    // 2. Young promotion of byte[1024]: must skip youngWorkQueue and skip
+    // dirtying cardTable in its fresh Old copy region.
+    Object *leafCopy = HelixCollector_EvacuateObject(
+        &helixHeap, (Object *)leafArr, NULL, NULL);
+    assert(leafCopy != (Object *)leafArr);
+    uint32_t oldCopyR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)leafCopy);
+    assert(atomic_load_explicit(&helixHeap.regions[oldCopyR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
+    size_t copySz = HelixObject_SizeFromHeader(
+        leafCopy, HelixObject_LoadHeaderAcquire(leafCopy));
+    size_t cFirst = HelixHeap_CardIndex(&helixHeap, (uintptr_t)leafCopy);
+    size_t cLast =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)leafCopy + copySz - 1U);
+    for (size_t c = cFirst; c <= cLast; c++) {
+        assert(helixHeap.cardTable[c] == 0);
+    }
+    const uint8_t *copiedPayload =
+        (const uint8_t *)(((ArrayHeader *)leafCopy) + 1);
+    for (size_t i = 0; i < nBytes; i++) {
+        assert(copiedPayload[i] == (uint8_t)(0x5AU ^ (i & 0xFFU)));
+    }
+
+    // 3. Young promotion of TestNode (has reference fields): must enqueue onto
+    // youngWorkQueue and dirty cardTable.
+    Object *nodeCopy = HelixCollector_EvacuateObject(
+        &helixHeap, (Object *)refNode, NULL, NULL);
+    assert(nodeCopy != (Object *)refNode);
+    assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
+    assert(helixHeap.cardTable[HelixHeap_CardIndex(&helixHeap,
+                                                   (uintptr_t)nodeCopy)] == 1);
+
+    // 4. Old Phase 4 LVB copy: byte[1024] must skip oldLvbCopyQueue, while
+    // TestNode must enqueue onto oldLvbCopyQueue.
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[yR],
+                          HELIX_CSET_NONE, memory_order_release);
+    atomic_store_explicit(&helixHeap.regions[yR].age, savedAge,
+                          memory_order_relaxed);
+    atomic_store_explicit(&helixHeap.activeOldCopyRegionId, UINT32_MAX,
+                          memory_order_release);
+    uint32_t nodeCopyR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)nodeCopy);
+    HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, oldCopyR);
+    HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, nodeCopyR);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[oldCopyR],
+                          HELIX_CSET_OLD, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[nodeCopyR],
+                          HELIX_CSET_OLD, memory_order_release);
+    atomic_store_explicit(&helixHeap.phase, HELIX_PHASE_OLD_EVAC_GROUP,
+                          memory_order_release);
+    HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
+
+    Object *leafCopy2 =
+        HelixCollector_EvacuateObject(&helixHeap, leafCopy, NULL, NULL);
+    assert(leafCopy2 != leafCopy);
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
+    const uint8_t *copiedPayload2 =
+        (const uint8_t *)(((ArrayHeader *)leafCopy2) + 1);
+    for (size_t i = 0; i < nBytes; i++) {
+        assert(copiedPayload2[i] == (uint8_t)(0x5AU ^ (i & 0xFFU)));
+    }
+
+    Object *nodeCopy2 =
+        HelixCollector_EvacuateObject(&helixHeap, nodeCopy, NULL, NULL);
+    assert(nodeCopy2 != nodeCopy);
+    assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
+
+    // Clean up synthetic state before resuming normal GCs.
+    HelixObject_StoreHeaderRelaxed((Object *)leafArr, 0);
+    HelixObject_StoreHeaderRelaxed((Object *)refNode, 0);
+    HelixObject_StoreHeaderRelaxed(leafCopy, 0);
+    HelixObject_StoreHeaderRelaxed(nodeCopy, 0);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[oldCopyR],
+                          HELIX_CSET_NONE, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[nodeCopyR],
+                          HELIX_CSET_NONE, memory_order_release);
+    atomic_store_explicit(&helixHeap.phase, HELIX_PHASE_IDLE,
+                          memory_order_release);
+    HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
+    atomic_store_explicit(&helixHeap.oldGroupEvacActive, false,
+                          memory_order_release);
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+
+    printf("  PASS (RTTI truth table + Young promo zero-queue/zero-card + Old "
+           "Phase 4 LVB zero-queue verified)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5392,6 +5532,7 @@ int main(void) {
 #ifndef _WIN32
     test_fork_recovery_materializing_and_non_cset_0b11();
 #endif
+    test_pointer_free_leaf_bypass();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

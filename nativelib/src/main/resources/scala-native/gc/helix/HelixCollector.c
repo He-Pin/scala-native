@@ -256,6 +256,7 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
+        const bool pointerFree = HelixObject_IsPointerFreeArray(rtti);
 
         if (csetTag == HELIX_CSET_YOUNG) {
             if (youngCtx != NULL && youngCtx->stats != NULL) {
@@ -271,77 +272,91 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                     atomic_fetch_add_explicit(&heap->youngPromotedBytes, size,
                                               memory_order_relaxed);
                 }
-                // Old object may still reference Young objects: dirty its
-                // cards.
-                HelixBarrier_MarkCardsRange(heap, (uintptr_t)copy, size);
-                // Co-running: notify concurrent Old marking about promoted
-                // object.
-                if (atomic_load_explicit(&heap->oldMarkingActive,
-                                         memory_order_acquire)) {
-                    if (youngCtx != NULL && youngCtx->oldMarkStack != NULL) {
-                        HelixLocalStack_Push(youngCtx->oldMarkStack,
-                                             (void *)copy);
-                    } else {
-                        void *item = (void *)copy;
-                        HelixWorkQueue_PushItems(&heap->oldMarkQueue, &item, 1);
+                if (!pointerFree) {
+                    // Old object may still reference Young objects: dirty its
+                    // cards.
+                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)copy, size);
+                    // Co-running: notify concurrent Old marking about promoted
+                    // object.
+                    if (atomic_load_explicit(&heap->oldMarkingActive,
+                                             memory_order_acquire)) {
+                        if (youngCtx != NULL &&
+                            youngCtx->oldMarkStack != NULL) {
+                            HelixLocalStack_Push(youngCtx->oldMarkStack,
+                                                 (void *)copy);
+                        } else {
+                            void *item = (void *)copy;
+                            HelixWorkQueue_PushItems(&heap->oldMarkQueue, &item,
+                                                     1);
+                        }
                     }
                 }
             }
-            // Enqueue for single-phase young traversal & child reference
-            // update (fast L1 local stack for GC workers, shared queue for
-            // LVB).
-            if (youngCtx != NULL && youngCtx->youngStack != NULL) {
-                HelixLocalStack_Push(youngCtx->youngStack, (void *)copy);
-            } else {
-                void *item = (void *)copy;
-                HelixWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
-            }
-            if (UNLIKELY(helix_shouldDeferReferenceKind(
-                    heap, Rtti_ReferenceKind(rtti)))) {
-                if (youngCtx != NULL && youngCtx->youngWeakStack != NULL) {
-                    HelixLocalStack_Push(youngCtx->youngWeakStack,
-                                         (void *)copy);
+            if (!pointerFree) {
+                // Enqueue for single-phase young traversal & child reference
+                // update (fast L1 local stack for GC workers, shared queue for
+                // LVB).
+                if (youngCtx != NULL && youngCtx->youngStack != NULL) {
+                    HelixLocalStack_Push(youngCtx->youngStack, (void *)copy);
                 } else {
                     void *item = (void *)copy;
-                    HelixWorkQueue_PushItems(&heap->youngWeakRefQueue, &item,
-                                             1);
+                    HelixWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
                 }
-                // Co-running Young + Old GC: if this surviving Reference
-                // was evacuated out of Young CSet before helix_workerOldMark
-                // visited it, register its To-Space copy in oldWeakRefQueue so
-                // Old WeakProc still clears/updates any Old referent.
-                if (atomic_load_explicit(&heap->oldMarkingActive,
-                                         memory_order_acquire)) {
-                    if (youngCtx != NULL && youngCtx->oldWeakStack != NULL) {
-                        HelixLocalStack_Push(youngCtx->oldWeakStack,
+                if (UNLIKELY(helix_shouldDeferReferenceKind(
+                        heap, Rtti_ReferenceKind(rtti)))) {
+                    if (youngCtx != NULL && youngCtx->youngWeakStack != NULL) {
+                        HelixLocalStack_Push(youngCtx->youngWeakStack,
                                              (void *)copy);
                     } else {
                         void *item = (void *)copy;
-                        HelixWorkQueue_PushItems(&heap->oldWeakRefQueue, &item,
-                                                 1);
+                        HelixWorkQueue_PushItems(&heap->youngWeakRefQueue,
+                                                 &item, 1);
+                    }
+                    // Co-running Young + Old GC: if this surviving Reference
+                    // was evacuated out of Young CSet before
+                    // helix_workerOldMark visited it, register its To-Space
+                    // copy in oldWeakRefQueue so Old WeakProc still
+                    // clears/updates any Old referent.
+                    if (atomic_load_explicit(&heap->oldMarkingActive,
+                                             memory_order_acquire)) {
+                        if (youngCtx != NULL &&
+                            youngCtx->oldWeakStack != NULL) {
+                            HelixLocalStack_Push(youngCtx->oldWeakStack,
+                                                 (void *)copy);
+                        } else {
+                            void *item = (void *)copy;
+                            HelixWorkQueue_PushItems(&heap->oldWeakRefQueue,
+                                                     &item, 1);
+                        }
                     }
                 }
             }
         } else if (inOldPhase4EvacWorker) {
-            // Phase 4.2 worker copy (strictly before Phase 4.3 starts): mark
-            // oldDeltaCards for parallel Phase 4.3 reference updating and
-            // cardSnapshot for post-Group Old-to-Young restoration, without
-            // forcing single-threaded Finish-Group STW to re-scan To-Space.
-            markCardsInByteTable(heap, heap->oldDeltaCards, (uintptr_t)copy,
-                                 size);
-            markCardsInByteTable(heap, heap->cardSnapshot, (uintptr_t)copy,
-                                 size);
+            if (!pointerFree) {
+                // Phase 4.2 worker copy (strictly before Phase 4.3 starts):
+                // mark oldDeltaCards for parallel Phase 4.3 reference updating
+                // and cardSnapshot for post-Group Old-to-Young restoration,
+                // without forcing single-threaded Finish-Group STW to re-scan
+                // To-Space.
+                markCardsInByteTable(heap, heap->oldDeltaCards, (uintptr_t)copy,
+                                     size);
+                markCardsInByteTable(heap, heap->cardSnapshot, (uintptr_t)copy,
+                                     size);
+            }
         } else if (atomic_load_explicit(&heap->phase, memory_order_relaxed) ==
                    HELIX_PHASE_OLD_EVAC_GROUP) {
-            // Late mutator LVB copy of an Old Group-g object: enqueue onto
-            // oldLvbCopyQueue so Phase 4.3b/Finish-Group updates its outgoing
-            // Group-g slots directly in O(LVB copies) without scanning the
-            // full heap cardTable. Cards in oldDeltaCards/cardSnapshot are
-            // marked by helix_workerOldDrainLvbCopies strictly after Phase 4.3
-            // ends (zero mixed-size atomic races with
-            // helix_workerOldUpdateRefs).
-            void *item = (void *)copy;
-            HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, &item, 1);
+            if (!pointerFree) {
+                // Late mutator LVB copy of an Old Group-g object: enqueue onto
+                // oldLvbCopyQueue so Phase 4.3b/Finish-Group updates its
+                // outgoing Group-g slots directly in O(LVB copies) without
+                // scanning the full heap cardTable. Cards in
+                // oldDeltaCards/cardSnapshot are marked by
+                // helix_workerOldDrainLvbCopies strictly after Phase 4.3 ends
+                // (zero mixed-size atomic races with
+                // helix_workerOldUpdateRefs).
+                void *item = (void *)copy;
+                HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, &item, 1);
+            }
         }
         if (outWonCopy != NULL)
             *outWonCopy = true;
