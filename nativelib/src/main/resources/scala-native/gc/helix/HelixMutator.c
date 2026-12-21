@@ -67,9 +67,13 @@ void HelixMutatorThreads_AfterForkChild(void) {
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
         atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
-        atomic_store_explicit(&self->wmCleanFloor, 0, memory_order_relaxed);
-        self->wmCleanSpanEnd = 0;
-        self->wmCleanFrames = 0;
+        for (int _ti = 0; _ti < HELIX_WM_MAX_TIERS; _ti++) {
+            atomic_store_explicit(&self->wmTierFloor[_ti], 0,
+                                  memory_order_relaxed);
+            self->wmTierSpanEnd[_ti] = 0;
+            self->wmTierFrames[_ti] = 0;
+        }
+        self->wmShallowTrapSp = 0;
         self->wmCleanEpoch = 0;
 #endif
 #ifdef HELIX_WAKEUP_CONDVAR
@@ -308,9 +312,13 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
         atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
-        atomic_store_explicit(&self->wmCleanFloor, 0, memory_order_relaxed);
-        self->wmCleanSpanEnd = 0;
-        self->wmCleanFrames = 0;
+        for (int _ti = 0; _ti < HELIX_WM_MAX_TIERS; _ti++) {
+            atomic_store_explicit(&self->wmTierFloor[_ti], 0,
+                                  memory_order_relaxed);
+            self->wmTierSpanEnd[_ti] = 0;
+            self->wmTierFrames[_ti] = 0;
+        }
+        self->wmShallowTrapSp = 0;
         self->wmCleanEpoch = 0;
 #endif
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);

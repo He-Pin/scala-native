@@ -41,6 +41,7 @@ typedef struct HelixSatbBuffer {
 
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
 #define HELIX_WM_MAX_TRAPS 16
+#define HELIX_WM_MAX_TIERS 3
 typedef struct HelixWatermarkTrap {
     uintptr_t *retSlot;
     uintptr_t origRetAddr;
@@ -84,9 +85,10 @@ typedef struct HelixMutatorThread {
     // Opt-in return-barrier / concurrent stack watermark (GC_HELIX_STACK_WATERMARK=1).
     uintptr_t stackWatermark;
     atomic_intptr_t wmExactFp;
-    atomic_uintptr_t wmCleanFloor;
-    uintptr_t wmCleanSpanEnd;
-    uint32_t wmCleanFrames;
+    atomic_uintptr_t wmTierFloor[HELIX_WM_MAX_TIERS];
+    uintptr_t wmTierSpanEnd[HELIX_WM_MAX_TIERS];
+    uint32_t wmTierFrames[HELIX_WM_MAX_TIERS];
+    uintptr_t wmShallowTrapSp;
     uint64_t wmCleanEpoch;
     HelixWatermarkTrap wmTraps[HELIX_WM_MAX_TRAPS];
     uint32_t wmTrapCount;
