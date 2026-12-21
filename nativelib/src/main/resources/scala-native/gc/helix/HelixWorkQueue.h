@@ -186,6 +186,23 @@ static inline size_t HelixWorkQueue_ChunkCount(const HelixWorkQueue *q) {
     return atomic_load_explicit(&q->chunkCount, memory_order_acquire);
 }
 
+static inline bool HelixWorkQueue_CountAtLeast(HelixWorkQueue *q,
+                                               size_t threshold) {
+    if (threshold == 0U)
+        return true;
+    size_t total = 0U;
+    mutex_lock(&q->lock);
+    if (q->pushChunk != NULL) {
+        total += q->pushChunk->count;
+    }
+    for (HelixWorkChunk *c = q->head; c != NULL && total < threshold;
+         c = c->next) {
+        total += c->count;
+    }
+    mutex_unlock(&q->lock);
+    return total >= threshold;
+}
+
 static inline void HelixWorkQueue_Clear(HelixWorkQueue *q) {
     HelixWorkChunk *chunk;
     while ((chunk = HelixWorkQueue_PopChunk(q)) != NULL) {

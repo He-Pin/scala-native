@@ -1062,7 +1062,8 @@ bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     uint64_t fyT4 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     bool concurrentYoungWeak =
-        (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U);
+        (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U) ||
+        HelixWorkQueue_CountAtLeast(&heap->youngWeakRefQueue, 64U);
     if (!concurrentYoungWeak) {
         // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in
         // Finish-Young STW with zero extra safepoint overhead.
