@@ -35,6 +35,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #if !defined(_WIN32)
 bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
@@ -557,10 +563,40 @@ static void setupTrapHandler(void) {
 #endif
 }
 
+#if defined(__linux__)
+// Single-epoch private futex broadcast for resuming parked mutators without
+// taking per-thread wakeupLock mutexes or issuing N cond_signal calls inside
+// STW release.
+static _Atomic(uint32_t) g_helixResumeEpoch = 0;
+static _Atomic(uint32_t) g_helixResumeWaiters = 0;
+#endif
+
 static void waitForResumption(MutatorThread *selfThread) {
 #ifdef _WIN32
     if (WAIT_OBJECT_0 != WaitForSingleObject(selfThread->wakeupEvent, INFINITE))
         _Exit((int)GetLastError());
+#elif defined(__linux__)
+    (void)selfThread;
+    while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                memory_order_acquire)) {
+        uint32_t epoch =
+            atomic_load_explicit(&g_helixResumeEpoch, memory_order_acquire);
+        atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                  memory_order_acquire) ||
+            atomic_load_explicit(&g_helixResumeEpoch, memory_order_acquire) !=
+                epoch) {
+            atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
+                                      memory_order_relaxed);
+            continue;
+        }
+        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAIT_PRIVATE, (int)epoch,
+                NULL, NULL, 0);
+        atomic_fetch_sub_explicit(&g_helixResumeWaiters, 1U,
+                                  memory_order_relaxed);
+    }
 #else
     int oldCancelState;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldCancelState);
@@ -573,6 +609,7 @@ static void waitForResumption(MutatorThread *selfThread) {
 #endif
 }
 
+#if !defined(__linux__)
 static void resumeOneThread(MutatorThread *thread) {
 #ifdef _WIN32
     SetEvent(thread->wakeupEvent);
@@ -583,6 +620,7 @@ static void resumeOneThread(MutatorThread *thread) {
     pthread_mutex_unlock(&thread->wakeupLock);
 #endif
 }
+#endif // !__linux__
 
 static void suspendThreads(void) {
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
@@ -594,15 +632,64 @@ static void suspendThreads(void) {
     YieldPointTrap_arm(scalanative_GC_yieldpoint_trap);
 }
 
+static uint64_t g_syncDisarmNs = 0, g_syncWakeNs = 0, g_syncUnlockNs = 0, g_syncResCount = 0;
+static uint64_t g_syncWokeThreads = 0;
+static int8_t g_syncBdOn = -1;
+static void syncBdDump(void) {
+    if (g_syncBdOn != 1) return;
+    fprintf(stderr, "[HelixSyncBD] n=%llu disarm=%.2fms wake=%.2fms unlock=%.2fms woke=%llu avg_disarm_us=%.1f avg_wake_us=%.1f\n",
+            (unsigned long long)g_syncResCount,
+            (double)g_syncDisarmNs / 1e6,
+            (double)g_syncWakeNs / 1e6,
+            (double)g_syncUnlockNs / 1e6,
+            (unsigned long long)g_syncWokeThreads,
+            g_syncResCount ? (double)g_syncDisarmNs / (1e3 * g_syncResCount) : 0.0,
+            g_syncResCount ? (double)g_syncWakeNs / (1e3 * g_syncResCount) : 0.0);
+    fflush(stderr);
+}
+static inline bool syncBdEnabled(void) {
+    int8_t e = g_syncBdOn;
+    if (UNLIKELY(e < 0)) {
+        const char *env = getenv("GC_HELIX_YOUNG_BREAKDOWN");
+        e = (env != NULL && env[0] == '1') ? 1 : 0;
+        g_syncBdOn = e;
+        if (e == 1) atexit(syncBdDump);
+    }
+    return e == 1;
+}
+
 static void resumeThreads(void) {
+    bool bd = syncBdEnabled();
+    uint64_t t0 = bd ? Time_current_nanos() : 0ULL;
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
+    uint64_t t1 = bd ? Time_current_nanos() : 0ULL;
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
+    uint64_t woke = 0;
+#if defined(__linux__)
+    atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
+    uint32_t waiters =
+        atomic_load_explicit(&g_helixResumeWaiters, memory_order_relaxed);
+    if (waiters > 0U) {
+        syscall(SYS_futex, &g_helixResumeEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
+                NULL, NULL, 0);
+        woke = waiters;
+    }
+#else
     atomic_thread_fence(memory_order_seq_cst);
     HelixMutatorThreads_ForEach(thread) {
         if (atomic_load_explicit(&thread->isWaiting, memory_order_acquire)) {
             resumeOneThread(thread);
+            woke++;
         }
+    }
+#endif
+    if (bd) {
+        uint64_t t2 = Time_current_nanos();
+        g_syncDisarmNs += (t1 - t0);
+        g_syncWakeNs += (t2 - t1);
+        g_syncWokeThreads += woke;
+        g_syncResCount++;
     }
 }
 
@@ -670,6 +757,9 @@ static void afterForkChild(void) {
 #endif
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_relaxed);
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
+    atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
+#endif
     atomic_store_explicit(&HelixSynchronizer_lifecycleWaiters, 0,
                           memory_order_relaxed);
     HelixMutatorThreads_AfterForkChild();
@@ -868,7 +958,13 @@ void HelixSynchronizer_Release(bool callerIsMutator) {
     if (self != NULL) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
+    uint64_t u0 = syncBdEnabled() ? Time_current_nanos() : 0ULL;
     HelixMutatorThreads_UnlockRead();
+    if (u0) g_syncUnlockNs += (Time_current_nanos() - u0);
+#else
+    HelixMutatorThreads_UnlockRead();
+#endif
     HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
     size_t flushCount = 0;
     if (UNLIKELY(helixCurStwRecording &&
