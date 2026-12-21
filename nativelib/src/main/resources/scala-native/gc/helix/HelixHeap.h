@@ -145,6 +145,10 @@ typedef struct HelixHeap {
     // Swappable dirty-card drain buffer for concurrent Phase 4 pre-drain
     // before Finish-Group-g STW (zero-invariant outside active pre-drain).
     uint8_t *oldGroupDrainCards;
+    // Dedicated dirty-card snapshot for Old Phase 4 Group g evacuation so
+    // concurrent Young GC can swap `cardTable <-> cardSnapshot` without
+    // clobbering Old Phase 4 state.
+    uint8_t *oldGroupCardSnapshot;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
     // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte

@@ -507,6 +507,68 @@ private[scalanative] final class FunctionBuilder private[ir] (
     add(Inst.GetElementPtr(source, base, indices, flags), result, typeOf(base))
   }
 
+  /** Inserts a cast immediately before the terminator of an already-emitted block.
+   *  Used for mixed-address-space phi normalization in opt-in Helix GC statepoint mode.
+   */
+  private val pendingPreTermCasts =
+    mutable.ArrayBuffer.empty[(Int, CastOp, Value, TypeId, LocalId)]
+
+  private def spliceCastIntoBlock(blockRaw: Int, op: CastOp, v: Value, to: TypeId, res: LocalId): Boolean = {
+    val start = scratch.blockStarts(blockRaw)
+    if (start < 0) return false
+    var orderIdx = -1
+    var oi = 0
+    while (oi < blockOrder.size && orderIdx < 0) {
+      if (blockOrder(oi) == blockRaw) orderIdx = oi
+      oi += 1
+    }
+    val end =
+      if (orderIdx >= 0 && orderIdx + 1 < blockOrder.size)
+        scratch.blockStarts(blockOrder(orderIdx + 1))
+      else insts.size
+    if (end <= start) return false
+    val pos = end - 1
+    define(res.raw)
+    val effOp = if (op == CastOp.AddrSpaceCast && typeOf(v) == to) CastOp.BitCast else op
+    insts.insert(pos, Inst.Cast(effOp, v, to, InstFlags.None))
+    results += 0
+    debugLocs += -1
+    var k = results.size - 1
+    while (k > pos) {
+      results(k) = results(k - 1)
+      debugLocs(k) = debugLocs(k - 1)
+      k -= 1
+    }
+    results(pos) = res.raw
+    debugLocs(pos) = -1
+    if (hasAttachments) {
+      val att = scratch.attachments
+      att += -1
+      var a = att.size - 1
+      while (a > pos) {
+        att(a) = att(a - 1)
+        a -= 1
+      }
+      att(pos) = -1
+    }
+    var b = 0
+    while (b < scratch.blockStarts.size) {
+      if (scratch.blockStarts(b) > pos) scratch.blockStarts(b) = scratch.blockStarts(b) + 1
+      b += 1
+    }
+    if (currentBlockStart > pos) currentBlockStart += 1
+    true
+  }
+
+  def insertCastBeforeTerminator(block: BlockId, op: CastOp, v: Value, to: TypeId): Value = {
+    val res = newLocal(to)
+    if (!spliceCastIntoBlock(block.raw, op, v, to, res)) {
+      define(res.raw)
+      pendingPreTermCasts += ((block.raw, op, v, to, res))
+    }
+    Value.local(res)
+  }
+
   /** `phi`; the arrays are not copied. Incoming values may be defined later. */
   def phi(ty: TypeId, values: Values, from: BlockIds, result: LocalId, flags: InstFlags = InstFlags.None): Value = {
     use(values)
@@ -679,6 +741,12 @@ private[scalanative] final class FunctionBuilder private[ir] (
 
   /** Ends the body; `subprogram` is the function's `!dbg`. */
   def finish(subprogram: MetadataRef = MetadataRef.None): FunctionBody = {
+    if (pendingPreTermCasts.nonEmpty) {
+      pendingPreTermCasts.foreach { case (b, op, v, to, res) =>
+        spliceCastIntoBlock(b, op, v, to, res)
+      }
+      pendingPreTermCasts.clear()
+    }
     checkOpen()
     if (blockOrder.size == 0) fail("a function body has blocks")
     val nBlocks = scratch.blockNames.size
