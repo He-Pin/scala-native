@@ -1146,6 +1146,42 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     heap->oldMarkActiveWorkers = 0;
     heap->oldMarkPausedWorkers = 0;
 
+    // Defensively clear all active concurrent GC phase/barrier flags so a
+    // child forked mid-evacuation or mid-marking never hangs or dereferences
+    // stale state from vanished parent GC threads.
+    bool hadActiveGc =
+        atomic_load_explicit(&heap->youngGcActive, memory_order_relaxed) ||
+        atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ||
+        atomic_load_explicit(&heap->oldMarkingActive, memory_order_relaxed) ||
+        atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+            memory_order_relaxed) != 0 ||
+        atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
+            memory_order_relaxed) != 0;
+    atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_relaxed);
+    atomic_store_explicit(&heap->youngGcActive, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldGcActive, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->currentOldGroup, -1, memory_order_relaxed);
+    atomic_store_explicit(&heap->evacAbortState, 0, memory_order_relaxed);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
+        memory_order_relaxed);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags, 0,
+        memory_order_relaxed);
+    if (hadActiveGc) {
+        HelixWorkQueue_Clear(&heap->youngWorkQueue);
+        HelixWorkQueue_Clear(&heap->oldMarkQueue);
+        HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
+        HelixWorkQueue_Clear(&heap->oldMarkRawYoungRoots);
+        HelixWorkQueue_Clear(&heap->satbQueue);
+        HelixWorkQueue_Clear(&heap->youngWeakRefQueue);
+        HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
+        HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+    }
+
     pthread_mutex_init(&heap->bgLock, NULL);
     pthread_cond_init(&heap->bgWakeCond, NULL);
     pthread_cond_init(&heap->oldBgWakeCond, NULL);
@@ -1178,10 +1214,18 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
 
     // Complete any in-flight deferred region reclamation abandoned by parent GC
-    // threads that do not survive fork().
+    // threads that do not survive fork(), and clear any active CSet entries
+    // and cycle pin bits left behind by an interrupted concurrent cycle.
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];
+        if (heap->csetTable != NULL &&
+            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                 memory_order_relaxed) != HELIX_CSET_NONE) {
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                  HELIX_CSET_NONE, memory_order_relaxed);
+        }
+        atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             HelixHeap_ClearRegionMetadata(heap, i, true);
