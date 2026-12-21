@@ -1859,7 +1859,7 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
     // Reuse shared active Old / age-1 Survivor To-Space region before
     // allocating a brand-new region so small promotions pack densely across
     // GC cycles and parallel workers.
-    atomic_uint_fast32_t *activeSlot = NULL;
+    _Atomic(uint32_t) *activeSlot = NULL;
     if (plab != NULL) {
         if (targetState == HELIX_REGION_OLD) {
             activeSlot = &heap->activeOldCopyRegionId;

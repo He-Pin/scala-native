@@ -167,26 +167,26 @@ typedef struct HelixHeap {
     _Atomic(uint32_t) committedRegions;
     mutex_t regionLock;
     uint32_t freeListHead;
-    atomic_uint_fast32_t freeRegionCount;
-    atomic_uint_fast32_t youngRegionCount;
-    atomic_uint_fast32_t oldRegionCount;
-    atomic_uint_fast32_t humongousRegionCount;
-    atomic_uint_fast32_t emergencyRegionId;
+    _Atomic(uint32_t) freeRegionCount;
+    _Atomic(uint32_t) youngRegionCount;
+    _Atomic(uint32_t) oldRegionCount;
+    _Atomic(uint32_t) humongousRegionCount;
+    _Atomic(uint32_t) emergencyRegionId;
     atomic_bool emergencyClaimed;
     // Shared active Young region for mutator TLAB slice packing so N threads
     // share 1 active Young region via lock-free 512B-aligned CAS refills
     // instead of grabbing N separate regions (critical on 16-32 MB heaps and
     // multi-TB 128 MB-region heaps).
-    atomic_uint_fast32_t activeYoungRegionId;
+    _Atomic(uint32_t) activeYoungRegionId;
     // Shared active To-Space copy regions reused across GC cycles & workers so
     // small promotions pack densely instead of wasting a 1MB region per cycle.
-    atomic_uint_fast32_t activeOldCopyRegionId;
-    atomic_uint_fast32_t activeSurvivorCopyRegionId;
+    _Atomic(uint32_t) activeOldCopyRegionId;
+    _Atomic(uint32_t) activeSurvivorCopyRegionId;
     // Shared active Old region for intrinsically pinned objects (BlobArrays) so
     // small pinned buffers pack densely into 1-2 regions instead of pinning
     // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
     // heaps.
-    atomic_uint_fast32_t activePinnedRegionId;
+    _Atomic(uint32_t) activePinnedRegionId;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -232,7 +232,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;
-    atomic_uint_fast32_t oldTriggerMinRegions;
+    _Atomic(uint32_t) oldTriggerMinRegions;
     // Adaptive Young GC pacing statistics (atomic, lock-free reads from
     // CheckTriggers): survival EWMA/peak in permille (0..1000), allocation
     // velocity (bytes/sec), and recent Young GC cycle duration (ns).
