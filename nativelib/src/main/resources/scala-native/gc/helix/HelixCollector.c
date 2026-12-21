@@ -1481,10 +1481,9 @@ bool HelixCollector_CollectFullSTWOnOOM(HelixHeap *heap,
 // =============================================================================
 void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
                                       HelixWorkerTask task) {
-    (void)workerId;
     switch (task) {
     case HELIX_TASK_YOUNG_EVAC:
-        helix_workerYoungEvac(heap);
+        helix_workerYoungEvac(heap, workerId);
         break;
     case HELIX_TASK_OLD_MARK:
         helix_workerOldMark(heap, true, /*allowObjectTracer=*/false,

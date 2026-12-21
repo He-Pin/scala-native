@@ -133,6 +133,14 @@
 #define HELIX_CARD_SHIFT 9
 #define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)
 
+// Two-Gear parallel card-cursor quanta (formally verified via Brent's Theorem
+// in HelixWorkSpan.lean & Z3 SMT in scripts/check-helix-workspan.py):
+// - Fine Gear: 64 cards (32 KiB) bounds single-claim span S regardless of
+//   regionSize (256 KB .. 128 MB) or Humongous array span.
+// - Young CSet clear slice: 1024 cards (1 KiB memset) for fast zeroing.
+#define HELIX_CARD_FINE_BATCH ((size_t)64U)
+#define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)1024U)
+
 // Live/Alloc bitmap granularity: 1 bit per 8 bytes = 1.56% of heap (Paper
 // Section 3.1).
 #define HELIX_BITMAP_GRANULARITY_SHIFT 3

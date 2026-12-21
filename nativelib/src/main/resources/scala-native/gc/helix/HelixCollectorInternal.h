@@ -584,7 +584,7 @@ HELIX_INTERNAL bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
 // Young GC domain (HelixYoungGC.c).
 HELIX_INTERNAL void helix_workerYoungWeakProc(HelixHeap *heap);
 HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap);
-HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap);
+HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_collectYoungImpl(HelixHeap *heap,
                                            bool callerIsMutator);
 HELIX_INTERNAL bool helix_shouldTriggerYoungGC(const HelixHeap *heap,

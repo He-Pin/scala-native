@@ -224,7 +224,7 @@ typedef struct HelixDeferredCardRange {
     size_t end;
 } HelixDeferredCardRange;
 
-void helix_workerYoungEvac(HelixHeap *heap) {
+void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     helix_resetWorkerPlabs(heap);
     bool oldActive =
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
@@ -267,263 +267,269 @@ void helix_workerYoungEvac(HelixHeap *heap) {
     size_t deferredCount = 0;
     size_t deferredCap = 64;
 
-    // Step 1: Active-prefix region-first parallel SIMD/SWAR card sweep.
-    // Partition each claimed batch by region boundary FIRST so Inactive
-    // (FREE/RECLAIMING) regions and unallocated tails above r->top skip DRAM
-    // cardSnapshot reads completely, while hoisting region state/CSet/topCard
-    // lookups out of the inner dirty-card loop. Every non-zero byte of
-    // `cardSnapshot` is cleared to 0 here (and merged into `oldDeltaCards`
-    // when Old GC is active) so `cardSnapshot` stays all-zero before
-    // Finish-Young STW.
+    // Step 1: Two-Gear CAS parallel SIMD/SWAR card sweep (formally verified via
+    // Brent's Theorem in HelixWorkSpan.lean & Z3 SMT in
+    // check-helix-workspan.py):
+    //   - Fast Gear 1: single monotonic CAS leaps straight past contiguous
+    //     Inactive (FREE/RECLAIMING) region runs with 0 cardSnapshot DRAM
+    //     reads.
+    //   - Fast Gear 2: single monotonic CAS leaps straight past unallocated
+    //     region tails [topCard, regionEndCard) with 0 cardSnapshot DRAM reads.
+    //   - Fine Gear: bounded 64-card (32 KiB) CAS claims inside populated
+    //   active
+    //     prefixes / Humongous arrays guarantee S <= 64 cards regardless of
+    //     regionSize (256 KB .. 128 MB), feeding all CPU cores evenly.
     const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
     const size_t cardsPerRegion = (size_t)1U << cardsPerRegionShift;
-    size_t totalCards = heap->youngCardLimit;
-    // Keep card chunks fine-grained (<= 256 cards = 128 KiB) so densely-dirty
-    // humongous arrays (e.g. multi-MB AtomicReferenceArray) fan out across all
-    // GC workers, while contiguous Inactive (FREE/RECLAIMING) region runs are
-    // fast-forwarded past via a single monotonic CAS on `youngCardCursor`.
-    size_t cardBatch =
-        lowSurvival ? (HELIX_TLAB_MAX_REFILL >> HELIX_CARD_SHIFT) : 64U;
-    if (totalCards >= 262144U && cardBatch < 256U) {
-        cardBatch = cardsPerRegion < 256U ? cardsPerRegion : 256U;
-    }
-    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    const size_t totalCards = heap->youngCardLimit;
+    const size_t fineBatch = HELIX_CARD_FINE_BATCH;
+    const uint32_t committed = HelixHeap_CommittedRegions(heap);
     bool includeSoftCards =
         !atomic_load_explicit(&heap->clearSoftReferences, memory_order_acquire);
+    size_t localDirtyCardsScanned = 0U;
+
     for (;;) {
-        size_t start = atomic_fetch_add_explicit(
-            &heap->youngCardCursor, cardBatch, memory_order_relaxed);
-        if (start >= totalCards)
+        size_t cur =
+            atomic_load_explicit(&heap->youngCardCursor, memory_order_relaxed);
+        if (cur >= totalCards)
             break;
-        size_t end = start + cardBatch;
-        if (end > totalCards)
-            end = totalCards;
-        size_t c = start;
-        while (c < end) {
-            uint32_t rIdx = (uint32_t)(c >> cardsPerRegionShift);
-            size_t regionBaseCard = (size_t)rIdx << cardsPerRegionShift;
-            size_t regionEndCard = regionBaseCard + cardsPerRegion;
-            size_t sliceEnd = regionEndCard < end ? regionEndCard : end;
 
-            if (UNLIKELY(rIdx >= committed)) {
-                memset(&heap->cardSnapshot[c], 0, sliceEnd - c);
-                c = sliceEnd;
-                continue;
+        uint32_t rIdx = (uint32_t)(cur >> cardsPerRegionShift);
+        size_t regionBaseCard = (size_t)rIdx << cardsPerRegionShift;
+        size_t regionEndCard = regionBaseCard + cardsPerRegion;
+        if (regionEndCard > totalCards)
+            regionEndCard = totalCards;
+
+        if (UNLIKELY(rIdx >= committed)) {
+            size_t next = cur + HELIX_CARD_CSET_CLEAR_BATCH;
+            if (next > regionEndCard)
+                next = regionEndCard;
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->youngCardCursor, &cur, next, memory_order_relaxed,
+                    memory_order_relaxed)) {
+                memset(&heap->cardSnapshot[cur], 0, next - cur);
             }
+            continue;
+        }
 
-            HelixRegion *reg = &heap->regions[rIdx];
-            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-                &reg->state, memory_order_acquire);
+        HelixRegion *reg = &heap->regions[rIdx];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &reg->state, memory_order_acquire);
 
-            // Layer 1: Skip Inactive (FREE/RECLAIMING) regions without touching
-            // cardSnapshot DRAM (zero-invariant maintained by
-            // ClearRegionMetadata), and monotonically CAS-advance
-            // `youngCardCursor` across contiguous Inactive runs so multi-GB
-            // sparse heaps skip thousands of FREE regions in O(1) atomics.
-            if (HelixRegion_IsInactiveState(st)) {
-                uint32_t nextR = rIdx + 1U;
-                while (nextR < committed &&
-                       HelixRegion_IsInactiveState(
-                           (HelixRegionState)atomic_load_explicit(
-                               &heap->regions[nextR].state,
-                               memory_order_acquire))) {
-                    nextR++;
-                }
-                size_t skipTarget = (size_t)nextR << cardsPerRegionShift;
-                if (skipTarget > totalCards)
-                    skipTarget = totalCards;
-                size_t cur = atomic_load_explicit(&heap->youngCardCursor,
-                                                  memory_order_relaxed);
-                while (cur < skipTarget &&
-                       !atomic_compare_exchange_weak_explicit(
-                           &heap->youngCardCursor, &cur, skipTarget,
-                           memory_order_relaxed, memory_order_relaxed)) {
-                }
-                c = sliceEnd;
-                continue;
+        // Fast Gear 1: Contiguous Inactive (FREE/RECLAIMING) run -> single CAS.
+        if (HelixRegion_IsInactiveState(st)) {
+            uint32_t nextR = rIdx + 1U;
+            while (
+                nextR < committed &&
+                HelixRegion_IsInactiveState(
+                    (HelixRegionState)atomic_load_explicit(
+                        &heap->regions[nextR].state, memory_order_acquire))) {
+                nextR++;
             }
+            size_t skipTarget = (size_t)nextR << cardsPerRegionShift;
+            if (skipTarget > totalCards)
+                skipTarget = totalCards;
+            atomic_compare_exchange_weak_explicit(
+                &heap->youngCardCursor, &cur, skipTarget, memory_order_relaxed,
+                memory_order_relaxed);
+            continue;
+        }
 
-            // Layer 2: Truncate unallocated region tail above r->top once per
-            // region slice (skip humongous regions, which span full regions).
-            size_t scanEnd = sliceEnd;
-            if (st != HELIX_REGION_HUMONGOUS_START &&
-                st != HELIX_REGION_HUMONGOUS_CONT) {
-                uintptr_t rBase =
-                    HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
-                uintptr_t rTop =
-                    atomic_load_explicit(&reg->top, memory_order_acquire);
-                size_t usedBytes = (rTop > rBase) ? (size_t)(rTop - rBase) : 0U;
-                size_t usedCards =
-                    (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
-                size_t topCard = regionBaseCard + usedCards;
-                if (topCard < scanEnd) {
-                    scanEnd = topCard;
-                }
+        // Compute active populated prefix [regionBaseCard, activeEnd).
+        size_t activeEnd = regionEndCard;
+        if (st != HELIX_REGION_HUMONGOUS_START &&
+            st != HELIX_REGION_HUMONGOUS_CONT) {
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+            uintptr_t rTop =
+                atomic_load_explicit(&reg->top, memory_order_acquire);
+            size_t usedBytes = (rTop > rBase) ? (size_t)(rTop - rBase) : 0U;
+            size_t usedCards =
+                (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+            size_t topCard = regionBaseCard + usedCards;
+            if (topCard < activeEnd) {
+                activeEnd = topCard;
             }
+        }
+
+        // Fast Gear 2: Unallocated tail [activeEnd, regionEndCard) -> single
+        // CAS.
+        if (cur >= activeEnd) {
+            atomic_compare_exchange_weak_explicit(
+                &heap->youngCardCursor, &cur, regionEndCard,
+                memory_order_relaxed, memory_order_relaxed);
+            continue;
+        }
+
+        // Fine Gear: Bounded slice claim inside populated region `rIdx`.
+        uint8_t rCset = heap->csetTable[rIdx];
+        size_t step = (rCset == HELIX_CSET_YOUNG && !oldActive)
+                          ? HELIX_CARD_CSET_CLEAR_BATCH
+                          : fineBatch;
+        size_t scanEnd = cur + step;
+        if (scanEnd > activeEnd)
+            scanEnd = activeEnd;
+
+        if (!atomic_compare_exchange_weak_explicit(
+                &heap->youngCardCursor, &cur, scanEnd, memory_order_relaxed,
+                memory_order_relaxed)) {
+            continue;
+        }
+
+        size_t c = cur;
+        if (rCset == HELIX_CSET_YOUNG) {
+            if (UNLIKELY(oldActive)) {
+                for (size_t k = c; k < scanEnd;) {
+                    k = HelixSimd_FindNextDirtyCard(heap->cardSnapshot, k,
+                                                    scanEnd);
+                    if (k >= scanEnd)
+                        break;
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[k], 1,
+                        memory_order_release);
+                    heap->cardSnapshot[k] = 0;
+                    k++;
+                }
+            } else {
+                memset(&heap->cardSnapshot[c], 0, scanEnd - c);
+            }
+            continue;
+        }
+
+        // Active OLD / HUMONGOUS / Pinned YOUNG slice [c, scanEnd): sweep with
+        // 64B cache-line SIMD/SWAR. When preempting active Old Group Phase 4,
+        // union-scan `cardSnapshot | oldGroupCardSnapshot` while clearing ONLY
+        // `cardSnapshot` (never `oldGroupCardSnapshot`).
+        while (c < scanEnd) {
+            c = oldGroupSnap != NULL
+                    ? HelixSimd_FindNextDirtyCardPair(heap->cardSnapshot,
+                                                      oldGroupSnap, c, scanEnd)
+                    : HelixSimd_FindNextDirtyCard(heap->cardSnapshot, c,
+                                                  scanEnd);
             if (c >= scanEnd) {
-                c = sliceEnd;
-                continue;
+                break;
             }
 
-            if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
-                if (UNLIKELY(oldActive)) {
-                    for (size_t k = c; k < scanEnd;) {
-                        k = HelixSimd_FindNextDirtyCard(heap->cardSnapshot, k,
-                                                        scanEnd);
-                        if (k >= scanEnd)
-                            break;
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[k], 1,
-                            memory_order_release);
-                        heap->cardSnapshot[k] = 0;
-                        k++;
+            uintptr_t cardStart = HelixHeap_AddrForCard(heap, c);
+            if (UNLIKELY(atomic_load_explicit(&reg->bitmapState,
+                                              memory_order_acquire) !=
+                         HELIX_BM_FULL)) {
+                if (lowSurvival && st != HELIX_REGION_OLD) {
+                    size_t runEnd = c;
+                    while (
+                        runEnd < scanEnd &&
+                        (heap->cardSnapshot[runEnd] != 0 ||
+                         (oldGroupSnap != NULL && oldGroupSnap[runEnd] != 0))) {
+                        runEnd++;
                     }
-                } else {
-                    memset(&heap->cardSnapshot[c], 0, scanEnd - c);
+                    size_t runLen = runEnd - c;
+                    if (runLen >= 16U) {
+                        if (UNLIKELY(oldActive)) {
+                            for (size_t k = c; k < runEnd; k++) {
+                                if (heap->cardSnapshot[k] != 0) {
+                                    atomic_store_explicit(
+                                        (_Atomic(uint8_t) *)&heap
+                                            ->oldDeltaCards[k],
+                                        1, memory_order_release);
+                                }
+                            }
+                        }
+                        memset(&heap->cardSnapshot[c], 0, runLen);
+                        uintptr_t rangeEnd =
+                            HelixHeap_AddrForCard(heap, runEnd);
+                        YoungSlotCtx sctx = {false,
+                                             true,
+                                             SIZE_MAX,
+                                             oldActive,
+                                             oldGroupActive,
+                                             oldMarking,
+                                             &local,
+                                             &youngWeakStack,
+                                             &stats,
+                                             oldMarking ? &coOldStack : NULL,
+                                             oldMarking ? &coOldWeakStack
+                                                        : NULL,
+                                             oldMarking ? &coOldSpans : NULL,
+                                             youngPlab,
+                                             oldPlab};
+                        helix_scanYoungRangePreciseSlots(
+                            heap, rIdx, cardStart, rangeEnd, 0,
+                            includeSoftCards, HELIX_VISIT_YOUNG_CARD,
+                            youngVisitSlot, &sctx);
+                        localDirtyCardsScanned += runLen;
+                        c = runEnd;
+                        continue;
+                    }
                 }
-                c = sliceEnd;
-                continue;
-            }
-
-            // Layer 3: Active OLD / HUMONGOUS / Pinned YOUNG region — sweep
-            // ONLY populated prefix [c, scanEnd) with 64B cache-line SIMD/SWAR.
-            // When preempting active Old Group Phase 4, union-scan
-            // `cardSnapshot | oldGroupCardSnapshot` while clearing ONLY
-            // `cardSnapshot` (never `oldGroupCardSnapshot`).
-            while (c < scanEnd) {
-                c = oldGroupSnap != NULL
-                        ? HelixSimd_FindNextDirtyCardPair(
-                              heap->cardSnapshot, oldGroupSnap, c, scanEnd)
-                        : HelixSimd_FindNextDirtyCard(heap->cardSnapshot, c,
-                                                      scanEnd);
-                if (c >= scanEnd) {
+                if (!HelixHeap_TryEnsureRegionBitmapMaterialized(heap, rIdx)) {
+                    if (deferredCount > 0 &&
+                        deferred[deferredCount - 1].end == c) {
+                        deferred[deferredCount - 1].end = scanEnd;
+                    } else {
+                        if (deferredCount == deferredCap) {
+                            size_t newCap = deferredCap * 2;
+                            HelixDeferredCardRange *grown =
+                                (HelixDeferredCardRange *)malloc(
+                                    newCap * sizeof(HelixDeferredCardRange));
+                            if (grown != NULL) {
+                                memcpy(grown, deferred,
+                                       deferredCount *
+                                           sizeof(HelixDeferredCardRange));
+                                if (deferred != deferredStack) {
+                                    free(deferred);
+                                }
+                                deferred = grown;
+                                deferredCap = newCap;
+                            } else {
+                                HelixHeap_EnsureRegionBitmapMaterialized(heap,
+                                                                         rIdx);
+                                goto scan_card_now;
+                            }
+                        }
+                        deferred[deferredCount].start = c;
+                        deferred[deferredCount].end = scanEnd;
+                        deferredCount++;
+                    }
                     break;
                 }
-
-                uintptr_t cardStart = HelixHeap_AddrForCard(heap, c);
-                if (UNLIKELY(atomic_load_explicit(&reg->bitmapState,
-                                                  memory_order_acquire) !=
-                             HELIX_BM_FULL)) {
-                    if (lowSurvival && st != HELIX_REGION_OLD) {
-                        size_t runEnd = c;
-                        while (runEnd < scanEnd &&
-                               (heap->cardSnapshot[runEnd] != 0 ||
-                                (oldGroupSnap != NULL &&
-                                 oldGroupSnap[runEnd] != 0))) {
-                            runEnd++;
-                        }
-                        size_t runLen = runEnd - c;
-                        if (runLen >= 16U) {
-                            if (UNLIKELY(oldActive)) {
-                                for (size_t k = c; k < runEnd; k++) {
-                                    if (heap->cardSnapshot[k] != 0) {
-                                        atomic_store_explicit(
-                                            (_Atomic(uint8_t) *)&heap
-                                                ->oldDeltaCards[k],
-                                            1, memory_order_release);
-                                    }
-                                }
-                            }
-                            memset(&heap->cardSnapshot[c], 0, runLen);
-                            uintptr_t rangeEnd =
-                                HelixHeap_AddrForCard(heap, runEnd);
-                            YoungSlotCtx sctx = {
-                                false,
-                                true,
-                                SIZE_MAX,
-                                oldActive,
-                                oldGroupActive,
-                                oldMarking,
-                                &local,
-                                &youngWeakStack,
-                                &stats,
-                                oldMarking ? &coOldStack : NULL,
-                                oldMarking ? &coOldWeakStack : NULL,
-                                oldMarking ? &coOldSpans : NULL,
-                                youngPlab,
-                                oldPlab};
-                            helix_scanYoungRangePreciseSlots(
-                                heap, rIdx, cardStart, rangeEnd, 0,
-                                includeSoftCards, HELIX_VISIT_YOUNG_CARD,
-                                youngVisitSlot, &sctx);
-                            c = runEnd;
-                            continue;
-                        }
-                    }
-                    if (!HelixHeap_TryEnsureRegionBitmapMaterialized(heap,
-                                                                     rIdx)) {
-                        if (deferredCount > 0 &&
-                            deferred[deferredCount - 1].end == c) {
-                            deferred[deferredCount - 1].end = scanEnd;
-                        } else {
-                            if (deferredCount == deferredCap) {
-                                size_t newCap = deferredCap * 2;
-                                HelixDeferredCardRange *grown =
-                                    (HelixDeferredCardRange *)malloc(
-                                        newCap *
-                                        sizeof(HelixDeferredCardRange));
-                                if (grown != NULL) {
-                                    memcpy(grown, deferred,
-                                           deferredCount *
-                                               sizeof(HelixDeferredCardRange));
-                                    if (deferred != deferredStack) {
-                                        free(deferred);
-                                    }
-                                    deferred = grown;
-                                    deferredCap = newCap;
-                                } else {
-                                    HelixHeap_EnsureRegionBitmapMaterialized(
-                                        heap, rIdx);
-                                    goto scan_card_now;
-                                }
-                            }
-                            deferred[deferredCount].start = c;
-                            deferred[deferredCount].end = scanEnd;
-                            deferredCount++;
-                        }
-                        break;
-                    }
-                }
-
-            scan_card_now:
-                if (heap->cardSnapshot[c] != 0) {
-                    heap->cardSnapshot[c] = 0;
-                    if (UNLIKELY(oldActive)) {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                            memory_order_release);
-                    }
-                }
-                YoungSlotCtx sctx = {false,
-                                     false,
-                                     SIZE_MAX,
-                                     oldActive,
-                                     oldGroupActive,
-                                     oldMarking,
-                                     &local,
-                                     &youngWeakStack,
-                                     &stats,
-                                     oldMarking ? &coOldStack : NULL,
-                                     oldMarking ? &coOldWeakStack : NULL,
-                                     oldMarking ? &coOldSpans : NULL,
-                                     youngPlab,
-                                     oldPlab};
-                scanCardPreciseSlots(heap, c, 0, includeSoftCards,
-                                     HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                     &sctx);
-                if (sctx.keepCardDirty) {
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->cardTable[c], 1,
-                        memory_order_release);
-                    if (UNLIKELY(oldActive)) {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                            memory_order_release);
-                    }
-                }
-                c++;
             }
-            c = sliceEnd;
+
+        scan_card_now:
+            if (heap->cardSnapshot[c] != 0) {
+                heap->cardSnapshot[c] = 0;
+                if (UNLIKELY(oldActive)) {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
+                        memory_order_release);
+                }
+            }
+            YoungSlotCtx sctx = {false,
+                                 false,
+                                 SIZE_MAX,
+                                 oldActive,
+                                 oldGroupActive,
+                                 oldMarking,
+                                 &local,
+                                 &youngWeakStack,
+                                 &stats,
+                                 oldMarking ? &coOldStack : NULL,
+                                 oldMarking ? &coOldWeakStack : NULL,
+                                 oldMarking ? &coOldSpans : NULL,
+                                 youngPlab,
+                                 oldPlab};
+            scanCardPreciseSlots(heap, c, 0, includeSoftCards,
+                                 HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
+            if (sctx.keepCardDirty) {
+                atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c],
+                                      1, memory_order_release);
+                if (UNLIKELY(oldActive)) {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
+                        memory_order_release);
+                }
+            }
+            localDirtyCardsScanned++;
+            c++;
         }
     }
 
@@ -621,6 +627,7 @@ void helix_workerYoungEvac(HelixHeap *heap) {
                             memory_order_release);
                     }
                 }
+                localDirtyCardsScanned++;
             }
         }
         while ((obj = (Object *)HelixLocalStack_Pop(&local)) != NULL) {
@@ -669,6 +676,10 @@ void helix_workerYoungEvac(HelixHeap *heap) {
     if (stats.promotedBytes > 0) {
         atomic_fetch_add_explicit(&heap->youngPromotedBytes,
                                   stats.promotedBytes, memory_order_relaxed);
+    }
+    if (workerId >= 0 && workerId <= HELIX_MAX_GC_THREADS) {
+        atomic_store_explicit(&heap->youngWorkerCardsScanned[workerId],
+                              localDirtyCardsScanned, memory_order_release);
     }
     helix_resetWorkerPlabs(heap);
 }
@@ -1213,7 +1224,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Drain any final objects (including late Window-B mutator LVB Old copies)
     // to a strict fixpoint while all mutators are paused at safepoints.
     do {
-        helix_workerYoungEvac(heap);
+        helix_workerYoungEvac(heap, 0);
     } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
@@ -1267,7 +1278,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_YOUNG, memory_order_release);
         while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue)) {
-            helix_workerYoungEvac(heap);
+            helix_workerYoungEvac(heap, 0);
         }
         if (coRunningOldMark) {
             HelixBarrier_FlushAllMutatorSatb(heap);

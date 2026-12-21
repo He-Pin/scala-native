@@ -786,94 +786,147 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap,
 }
 
 void helix_workerOldBuildRSet(HelixHeap *heap) {
-    size_t totalCards = heap->taskLimit;
-    const size_t batch = totalCards >= 65536U ? 2048U : 128U;
-    const size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
-    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    const size_t totalCards = heap->taskLimit;
+    const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
+    const size_t cardsPerRegion = (size_t)1U << cardsPerRegionShift;
+    const size_t fineBatch = HELIX_CARD_FINE_BATCH;
+    const uint32_t committed = HelixHeap_CommittedRegions(heap);
 
+    // Two-Gear CAS cursor on `heap->taskCursor`:
+    //   - Fast Gear 1: skips contiguous Inactive / Young / empty-TAMS runs in
+    //     1 CAS without touching CRDT DRAM.
+    //   - Fast Gear 2: skips unallocated tails above r->top (preserving any
+    //     post-TAMS WeakRef CRDT entries recorded during Old WeakProc).
+    //   - Fine Gear: bounded 64-card (32 KiB) slices so dense CRDT-overflow
+    //     Humongous arrays distribute evenly across all GC workers.
     for (;;) {
-        size_t start = atomic_fetch_add_explicit(&heap->taskCursor, batch,
-                                                 memory_order_relaxed);
-        if (start >= totalCards)
+        size_t cur =
+            atomic_load_explicit(&heap->taskCursor, memory_order_relaxed);
+        if (cur >= totalCards)
             break;
-        size_t end = start + batch;
-        if (end > totalCards)
-            end = totalCards;
 
-        for (size_t c = start; c < end;) {
-            uintptr_t sliceAddr = HelixHeap_AddrForCard(heap, c);
-            uint32_t srcRegion = HelixHeap_RegionIndex(heap, sliceAddr);
-            if (srcRegion >= committed)
-                break;
-            size_t nextRegionCard = ((size_t)srcRegion + 1U) * cardsPerRegion;
-            size_t skipEnd = nextRegionCard < end ? nextRegionCard : end;
-            HelixRegion *sr = &heap->regions[srcRegion];
-            HelixRegionState srcSt = (HelixRegionState)atomic_load_explicit(
-                &sr->state, memory_order_acquire);
-            // Guard BEFORE HelixCRDT_Load so concurrent Young GC reclamation
-            // (HelixHeap_ClearRegionMetadata -> HelixCRDT_ClearCardRange)
-            // never races with CRDT reads. Phase 4.3 unconditionally scans
-            // Young/Survivor [base, tams) and pinned Young cannot promote to
-            // Old while oldGcActive == true.
-            if (HelixRegion_IsInactiveState(srcSt) ||
-                srcSt == HELIX_REGION_YOUNG ||
-                srcSt == HELIX_REGION_YOUNG_SURVIVOR) {
-                c = skipEnd;
+        uint32_t srcRegion = (uint32_t)(cur >> cardsPerRegionShift);
+        size_t regionBaseCard = (size_t)srcRegion << cardsPerRegionShift;
+        size_t regionEndCard = regionBaseCard + cardsPerRegion;
+        if (regionEndCard > totalCards)
+            regionEndCard = totalCards;
+
+        if (UNLIKELY(srcRegion >= committed)) {
+            atomic_compare_exchange_weak_explicit(
+                &heap->taskCursor, &cur, totalCards, memory_order_relaxed,
+                memory_order_relaxed);
+            continue;
+        }
+
+        HelixRegion *sr = &heap->regions[srcRegion];
+        HelixRegionState srcSt = (HelixRegionState)atomic_load_explicit(
+            &sr->state, memory_order_acquire);
+        uintptr_t regionBase =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, srcRegion);
+        uintptr_t scanLimit =
+            atomic_load_explicit(&sr->tams, memory_order_acquire);
+
+        // Guard BEFORE HelixCRDT_Load so concurrent Young GC reclamation
+        // never races with CRDT reads.
+        if (HelixRegion_IsInactiveState(srcSt) || srcSt == HELIX_REGION_YOUNG ||
+            srcSt == HELIX_REGION_YOUNG_SURVIVOR || scanLimit <= regionBase) {
+            uint32_t nextR = srcRegion + 1U;
+            while (nextR < committed) {
+                HelixRegion *nr = &heap->regions[nextR];
+                HelixRegionState nst = (HelixRegionState)atomic_load_explicit(
+                    &nr->state, memory_order_acquire);
+                uintptr_t nBase =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, nextR);
+                uintptr_t nTams =
+                    atomic_load_explicit(&nr->tams, memory_order_acquire);
+                if (!HelixRegion_IsInactiveState(nst) &&
+                    nst != HELIX_REGION_YOUNG &&
+                    nst != HELIX_REGION_YOUNG_SURVIVOR && nTams > nBase) {
+                    break;
+                }
+                nextR++;
+            }
+            size_t skipTarget = (size_t)nextR << cardsPerRegionShift;
+            if (skipTarget > totalCards)
+                skipTarget = totalCards;
+            atomic_compare_exchange_weak_explicit(
+                &heap->taskCursor, &cur, skipTarget, memory_order_relaxed,
+                memory_order_relaxed);
+            continue;
+        }
+
+        size_t activeEnd = regionEndCard;
+        if (srcSt != HELIX_REGION_HUMONGOUS_START &&
+            srcSt != HELIX_REGION_HUMONGOUS_CONT) {
+            uintptr_t rTop =
+                atomic_load_explicit(&sr->top, memory_order_acquire);
+            size_t usedBytes =
+                (rTop > regionBase) ? (size_t)(rTop - regionBase) : 0U;
+            size_t usedCards =
+                (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+            size_t topCard = regionBaseCard + usedCards;
+            if (topCard < activeEnd)
+                activeEnd = topCard;
+        }
+
+        if (cur >= activeEnd) {
+            atomic_compare_exchange_weak_explicit(
+                &heap->taskCursor, &cur, regionEndCard, memory_order_relaxed,
+                memory_order_relaxed);
+            continue;
+        }
+
+        size_t sliceEnd = cur + fineBatch;
+        if (sliceEnd > activeEnd)
+            sliceEnd = activeEnd;
+        if (!atomic_compare_exchange_weak_explicit(
+                &heap->taskCursor, &cur, sliceEnd, memory_order_relaxed,
+                memory_order_relaxed)) {
+            continue;
+        }
+
+        for (size_t c = cur; c < sliceEnd; c++) {
+            uint32_t entry = HelixCRDT_Load(&heap->crdt, c);
+            if (entry == 0) {
+                // No outgoing cross-region refs in this card: skip!
                 continue;
             }
-            uintptr_t regionBase =
-                HelixRegion_Base(heap->heapBase, heap->regionShift, srcRegion);
-            uintptr_t scanLimit =
-                atomic_load_explicit(&sr->tams, memory_order_acquire);
-            if (scanLimit <= regionBase) {
-                c = skipEnd;
-                continue;
-            }
-            for (; c < skipEnd; c++) {
-                uint32_t entry = HelixCRDT_Load(&heap->crdt, c);
-                if (entry == 0) {
-                    // No outgoing cross-region refs in this card: skip!
-                    continue;
-                }
-                if (entry != HELIX_CRDT_OVERFLOW) {
-                    // Fast path: translate up to 2 recorded region IDs directly
-                    // to group-wise remembered sets WITHOUT scanning the card!
-                    // Include intra-group cross-region targets (g == srcGroup,
-                    // r != srcRegion) so regions pinned out of Group g at
-                    // Init-Group-g still have their references into evacuated
-                    // peers updated in Phase 4.3.
-                    uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
-                    uint16_t lane1 = (uint16_t)(entry >> 16);
-                    if (lane0 != HELIX_CRDT_LANE_EMPTY) {
-                        uint32_t r0 = (uint32_t)(lane0 - 1U);
-                        if (r0 < committed && r0 != srcRegion) {
-                            int8_t g0 =
-                                atomic_load_explicit(&heap->regions[r0].groupId,
-                                                     memory_order_acquire);
-                            if (g0 >= 0) {
-                                HelixBitmap_SetAtomic(&heap->groupRSets[g0], c);
-                            }
+            if (entry != HELIX_CRDT_OVERFLOW) {
+                // Fast path: translate up to 2 recorded region IDs directly to
+                // group-wise remembered sets WITHOUT scanning the card!
+                // Include intra-group cross-region targets (g == srcGroup,
+                // r != srcRegion) so regions pinned out of Group g at
+                // Init-Group-g still have their references into evacuated peers
+                // updated in Phase 4.3.
+                uint16_t lane0 = (uint16_t)(entry & 0xFFFFU);
+                uint16_t lane1 = (uint16_t)(entry >> 16);
+                if (lane0 != HELIX_CRDT_LANE_EMPTY) {
+                    uint32_t r0 = (uint32_t)(lane0 - 1U);
+                    if (r0 < committed && r0 != srcRegion) {
+                        int8_t g0 = atomic_load_explicit(
+                            &heap->regions[r0].groupId, memory_order_acquire);
+                        if (g0 >= 0) {
+                            HelixBitmap_SetAtomic(&heap->groupRSets[g0], c);
                         }
                     }
-                    if (lane1 != HELIX_CRDT_LANE_EMPTY) {
-                        uint32_t r1 = (uint32_t)(lane1 - 1U);
-                        if (r1 < committed && r1 != srcRegion) {
-                            int8_t g1 =
-                                atomic_load_explicit(&heap->regions[r1].groupId,
-                                                     memory_order_acquire);
-                            if (g1 >= 0) {
-                                HelixBitmap_SetAtomic(&heap->groupRSets[g1], c);
-                            }
+                }
+                if (lane1 != HELIX_CRDT_LANE_EMPTY) {
+                    uint32_t r1 = (uint32_t)(lane1 - 1U);
+                    if (r1 < committed && r1 != srcRegion) {
+                        int8_t g1 = atomic_load_explicit(
+                            &heap->regions[r1].groupId, memory_order_acquire);
+                        if (g1 >= 0) {
+                            HelixBitmap_SetAtomic(&heap->groupRSets[g1], c);
                         }
                     }
-                } else {
-                    // Slow path (-1 overflow): scan this card clamped to the
-                    // region's Phase 1 TAMS (already loaded above).
-                    BuildRSetCardCtx ctx = {c, srcRegion};
-                    scanCardPreciseSlots(heap, c, scanLimit, true,
-                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         buildRSetOverflowSlotVisitor, &ctx);
                 }
+            } else {
+                // Slow path (-1 overflow): scan this card clamped to the
+                // region's Phase 1 TAMS (already loaded above).
+                BuildRSetCardCtx ctx = {c, srcRegion};
+                scanCardPreciseSlots(heap, c, scanLimit, true,
+                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                     buildRSetOverflowSlotVisitor, &ctx);
             }
         }
     }

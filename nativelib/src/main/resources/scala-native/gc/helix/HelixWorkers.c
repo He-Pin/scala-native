@@ -479,11 +479,11 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         return clampUsefulThreads(workUnits > 0 ? ((workUnits + 7U) / 8U) : 1U);
     case HELIX_TASK_YOUNG_EVAC: {
         // Scale worker count with actual Young work (cset + pinned Young
-        // regions + queued root chunks) plus a 4 MiB/worker (8192 cards) floor
-        // so large Old/pinned heaps still parallelize card scanning.
+        // regions + queued root chunks) plus a 2 MiB/worker (4096 cards) floor
+        // so concentrated dirty Humongous arrays fan out across all workers.
         size_t regionUnits = (size_t)heap->youngEvacWorkUnits;
         size_t qChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
-        size_t cardUnits = workUnits > 0U ? ((workUnits + 8191U) / 8192U) : 0U;
+        size_t cardUnits = workUnits > 0U ? ((workUnits + 4095U) / 4096U) : 0U;
         size_t units = regionUnits + qChunks;
         if (cardUnits > units)
             units = cardUnits;
@@ -525,6 +525,7 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
         desired = maxUseful;
 
     if (desired <= 1) {
+        heap->lastTaskWorkerCount = 1;
         HelixCollector_ExecuteWorkerTask(heap, 0, task);
         return;
     }
@@ -537,10 +538,12 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
         bgWorkers = availHelpers;
 
     if (bgWorkers <= 0) {
+        heap->lastTaskWorkerCount = 1;
         HelixCollector_ExecuteWorkerTask(heap, 0, task);
         return;
     }
 
+    heap->lastTaskWorkerCount = bgWorkers + 1;
     helix_mutex_lock(&heap->workerLock);
     heap->activeTask = (int)task;
     heap->targetWorkersForTask = bgWorkers;
@@ -590,8 +593,43 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
     heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (mutex_tryLock(&heap->taskDispatchLock)) {
+        for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
+            atomic_store_explicit(&heap->youngWorkerCardsScanned[w], 0U,
+                                  memory_order_relaxed);
+        }
         helix_dispatchTaskLocked(heap, HELIX_TASK_YOUNG_EVAC, snapshotCards,
                                  false);
+        int workers = heap->lastTaskWorkerCount;
+        size_t totalDirty = 0U;
+        size_t maxDirty = 0U;
+        for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
+            size_t scanned = atomic_load_explicit(
+                &heap->youngWorkerCardsScanned[w], memory_order_acquire);
+            totalDirty += scanned;
+            if (scanned > maxDirty) {
+                maxDirty = scanned;
+            }
+        }
+        atomic_store_explicit(&heap->lastYoungCardTotalScanned, totalDirty,
+                              memory_order_release);
+        uint32_t imbalancePermille = 1000U;
+        if (workers >= 2 &&
+            totalDirty >= (size_t)workers * 4U * HELIX_CARD_FINE_BATCH) {
+            uint64_t scaled =
+                ((uint64_t)workers * (uint64_t)maxDirty * 1000ULL) /
+                (uint64_t)totalDirty;
+            imbalancePermille =
+                scaled > UINT32_MAX ? UINT32_MAX : (uint32_t)scaled;
+            if (UNLIKELY(imbalancePermille > 2500U)) {
+                GC_LOG_WARN(
+                    "Helix GC: Young card-scan work skew detected "
+                    "(IF=%.2f, workers=%d, maxWorkerCards=%zu, totalCards=%zu)",
+                    (double)imbalancePermille / 1000.0, workers, maxDirty,
+                    totalDirty);
+            }
+        }
+        atomic_store_explicit(&heap->lastYoungCardImbalancePermille,
+                              imbalancePermille, memory_order_release);
         mutex_unlock(&heap->taskDispatchLock);
     } else {
         // Old GC Phase 1/3 currently holds the background worker pool; run

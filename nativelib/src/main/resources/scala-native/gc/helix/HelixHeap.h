@@ -326,6 +326,13 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t youngCardCursor;
     size_t youngCardLimit;
     uint32_t youngEvacWorkUnits;
+    int lastTaskWorkerCount;
+    // Runtime Work-Span Skew Diagnostic Gate: per-worker dirty card counters
+    // written once at worker exit and aggregated after Young card sweep to
+    // detect multi-core stragglers (`IF = P * max(W_i) / sum(W_i)`).
+    atomic_size_t youngWorkerCardsScanned[HELIX_MAX_GC_THREADS + 1];
+    atomic_size_t lastYoungCardTotalScanned;
+    atomic_uint_fast32_t lastYoungCardImbalancePermille;
     // Scratch lists & parallel dispatch state for O(1)-STW deferred concurrent
     // region reclamation outside STW (eliminates O(HeapSize) memset in STW).
     uint32_t *youngReclaimIds;

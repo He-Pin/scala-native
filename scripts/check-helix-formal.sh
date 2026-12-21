@@ -3,12 +3,14 @@ set -euo pipefail
 
 MODE="full"
 APALACHE_LENGTH="${APALACHE_LENGTH:-16}"
+WORKSPAN_LENGTH="${WORKSPAN_LENGTH:-16}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --quick)
       MODE="quick"
       APALACHE_LENGTH="${APALACHE_LENGTH_QUICK:-10}"
+      WORKSPAN_LENGTH="${WORKSPAN_LENGTH_QUICK:-10}"
       shift
       ;;
     --lean-only)
@@ -19,15 +21,19 @@ while [[ $# -gt 0 ]]; do
       cat <<'USAGE'
 Usage: scripts/check-helix-formal.sh [--quick | --lean-only]
 
-Verifies Helix GC's formal safety proofs for Cursor-Resumable Preemptive
-Old Phase 4 with Full-Core Concurrent Young GC:
-  1. Lean 4.19.0 machine-checked unbounded inductive proof (Core/Std only, zero sorry)
-  2. Apalache 0.63.0 Snowcat typecheck + symbolic model check (Java 21+)
+Verifies Helix GC's 4-layer formal safety & quantitative Work-Span gates:
+  1. Lean 4.19.0 unbounded inductive safety proof (HelixConcurrentGC.lean, zero sorry)
+  2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
+  3. Z3 SMT adversarial topology counterexample search & 5-topology simulator (check-helix-workspan.py)
+  4. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
+     - HelixConcurrentGC.tla (qualitative concurrency safety)
+     - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
 
 Environment overrides:
   LEAN_BIN         Path to Lean 4 binary
   APALACHE_BIN     Path to apalache-mc binary
-  APALACHE_LENGTH  Bounded model-check trace length (default: 16, --quick: 10)
+  APALACHE_LENGTH  Bounded model-check trace length for safety spec (default: 16, --quick: 10)
+  WORKSPAN_LENGTH  Bounded model-check trace length for Work-Span spec (default: 16, --quick: 10)
 USAGE
       exit 0
       ;;
@@ -43,6 +49,10 @@ FORMAL_DIR="$ROOT/nativelib/src/test/formal/helix"
 TLA_SPEC="$FORMAL_DIR/HelixConcurrentGC.tla"
 TLA_CFG="$FORMAL_DIR/HelixConcurrentGC.cfg"
 LEAN_SPEC="$FORMAL_DIR/HelixConcurrentGC.lean"
+WS_TLA_SPEC="$FORMAL_DIR/HelixWorkSpan.tla"
+WS_TLA_CFG="$FORMAL_DIR/HelixWorkSpan.cfg"
+WS_LEAN_SPEC="$FORMAL_DIR/HelixWorkSpan.lean"
+WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 
 # --- Locate Lean 4.19.0 ---
 if [[ -z "${LEAN_BIN:-}" ]]; then
@@ -61,11 +71,11 @@ if [[ -z "${LEAN_BIN:-}" || ! -x "$LEAN_BIN" ]]; then
   exit 1
 fi
 
-echo "=== [1/2] Lean 4 Unbounded Inductive Proof ==="
+echo "=== [1/4] Lean 4 Unbounded Safety Proof (HelixConcurrentGC.lean) ==="
 "$LEAN_BIN" --version
 "$LEAN_BIN" "$LEAN_SPEC"
 
-# Kernel axiom audit: reject sorryAx or any custom axiom
+# Kernel axiom audit: reject sorryAx or any custom/unsound axiom
 AXIOM_OUT="$(
   cat "$LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
 #print axioms HelixConcurrentGC.evacActive_bitmask_abi
@@ -79,14 +89,40 @@ EOF
 )"
 echo "$AXIOM_OUT"
 if echo "$AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
-  echo "ERROR: Unexpected or unsound axiom detected in Lean proof!" >&2
+  echo "ERROR: Unexpected or unsound axiom detected in HelixConcurrentGC.lean!" >&2
   exit 1
 fi
-echo "Lean 4 verification PASSED (zero sorry, constructive Core/Std axioms only)."
+echo "Lean 4 safety proof PASSED (zero sorry, constructive Core/Std axioms only)."
+
+echo "=== [2/4] Lean 4 Unbounded Work-Span Brent Proof (HelixWorkSpan.lean) ==="
+"$LEAN_BIN" "$WS_LEAN_SPEC"
+
+WS_AXIOM_OUT="$(
+  cat "$WS_LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
+#print axioms HelixWorkSpan.brent_makespan_bound
+#print axioms HelixWorkSpan.over_decomposition_efficiency
+#print axioms HelixWorkSpan.twoGear_span_bounded
+#print axioms HelixWorkSpan.twoGear_zero_empty_dram_reads
+#print axioms HelixWorkSpan.twoGear_fast_skip_reaches_region_end
+#print axioms HelixWorkSpan.twoGear_strict_progress
+#print axioms HelixWorkSpan.helix_twoGear_brent_guarantee
+#print axioms HelixWorkSpan.old_single_gear_12gb_skew_counterexample
+#print axioms HelixWorkSpan.helix_twoGear_12gb_over_decomposed
+EOF
+)"
+echo "$WS_AXIOM_OUT"
+if echo "$WS_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
+  echo "ERROR: Unexpected or unsound axiom detected in HelixWorkSpan.lean!" >&2
+  exit 1
+fi
+echo "Lean 4 Work-Span Brent proof PASSED (zero sorry, constructive Core/Std axioms only)."
 
 if [[ "$MODE" == "lean-only" ]]; then
   exit 0
 fi
+
+echo "=== [3/4] Z3 SMT Adversarial Topology & 5-Topology Simulator ==="
+python3 "$WS_PY_GATE"
 
 # --- Check Java >= 21 for Apalache 0.63.0 ---
 if ! command -v java >/dev/null 2>&1; then
@@ -122,7 +158,7 @@ mkdir -p "$OUT_BASE"
 RUN_DIR="$(mktemp -d "$OUT_BASE/apalache.XXXXXX")"
 trap 'rm -rf "$RUN_DIR"' EXIT
 
-echo "=== [2/2] Apalache Symbolic Model Check (Java $JAVA_MAJOR, length=$APALACHE_LENGTH) ==="
+echo "=== [4a/4] Apalache Symbolic Safety Check (Java $JAVA_MAJOR, length=$APALACHE_LENGTH) ==="
 "$APALACHE_BIN" version
 "$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/typecheck" "$TLA_SPEC"
 "$APALACHE_BIN" check \
@@ -133,7 +169,7 @@ echo "=== [2/2] Apalache Symbolic Model Check (Java $JAVA_MAJOR, length=$APALACH
   "$TLA_SPEC"
 
 if [[ "$MODE" == "quick" ]]; then
-  echo "=== [2b] Apalache Deep Randomized Simulation (length=24, max-run=40) ==="
+  echo "=== [4b/4] Apalache Deep Randomized Simulation (length=24, max-run=40) ==="
   "$APALACHE_BIN" simulate \
     --out-dir="$RUN_DIR/simulate" \
     --config="$TLA_CFG" \
@@ -143,4 +179,13 @@ if [[ "$MODE" == "quick" ]]; then
     "$TLA_SPEC"
 fi
 
-echo "ALL HELIX GC FORMAL VERIFICATION CHECKS PASSED."
+echo "=== [4c/4] Apalache Quantitative Min-Time-Advance Work-Span Check (length=$WORKSPAN_LENGTH) ==="
+"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/ws-typecheck" "$WS_TLA_SPEC"
+"$APALACHE_BIN" check \
+  --out-dir="$RUN_DIR/ws-check" \
+  --config="$WS_TLA_CFG" \
+  --smt-encoding=arrays \
+  --length="$WORKSPAN_LENGTH" \
+  "$WS_TLA_SPEC"
+
+echo "ALL HELIX GC FORMAL SAFETY & QUANTITATIVE WORK-SPAN CHECKS PASSED."

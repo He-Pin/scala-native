@@ -6177,6 +6177,119 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
            (unsigned long long)preemptDelta);
 }
 
+// =============================================================================
+// Test 35: Two-Gear Card Cursor & Runtime Work-Span Imbalance Factor (IF) Gate
+// =============================================================================
+static NOINLINE void
+test_two_gear_cursor_and_humongous_work_span_balance(void) {
+    printf("[Test 35] Two-Gear Card Cursor & Humongous Work-Span Balance "
+           "(IF Gate)...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixHeap_EnsureWorkersForTask(&helixHeap, false);
+
+    static _Atomic(uintptr_t) humArrRoot = 0;
+    static _Atomic(uintptr_t) sparseOldRoot = 0;
+    scalanative_GC_add_roots(&humArrRoot, &humArrRoot + 1);
+    scalanative_GC_add_roots(&sparseOldRoot, &sparseOldRoot + 1);
+
+    // 1. Allocate a concentrated 2 MB Humongous Object[] (262,144 slots = 4,096
+    //    512B cards across 8 x 256 KB regions) and dirty every single card with
+    //    live Young pointers (1 per 512B card = 4,096 live Young objects).
+    const size_t humLen = 262144U;
+    const size_t strideSlots = HELIX_CARD_SIZE / sizeof(uintptr_t); // 64
+    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, humLen, sizeof(uintptr_t));
+    assert(hum != NULL);
+    helixStoreRef(&humArrRoot, hum);
+
+    // Also allocate a tiny 1-object Old region (99.9% unallocated tail) to
+    // exercise Fast Gear 2 unallocated-tail CAS skipping.
+    TestNode *sparseNode = allocNode(359999ULL);
+    helixStoreRef(&sparseOldRoot, sparseNode);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    // Populate 4,096 fresh Young nodes across all 4,096 cards of `hum` so
+    // every single card of the Humongous array is dirty in `cardTable`.
+    ArrayHeader *humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
+    _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(humLive + 1);
+    for (size_t idx = 0; idx < humLen; idx += strideSlots) {
+        TestNode *yNode = allocNode(350000ULL + (uint64_t)(idx / strideSlots));
+        helixStoreRef(&hSlots[idx], yNode);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scrubStackFrame();
+
+    // Run Young GC: Two-Gear Fine Gear (64 cards = 32 KiB) must fan out the
+    // 4,096 dirty cards across all workers (64 slices) while Fast Gear skips
+    // surrounding FREE regions and sparseOldRoot's unallocated tail.
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+
+    size_t totalScanned = atomic_load_explicit(
+        &helixHeap.lastYoungCardTotalScanned, memory_order_acquire);
+    uint32_t ifPermille = atomic_load_explicit(
+        &helixHeap.lastYoungCardImbalancePermille, memory_order_acquire);
+    assert(totalScanned >= 4096U);
+
+    int workersWithWork = 0;
+    for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
+        if (atomic_load_explicit(&helixHeap.youngWorkerCardsScanned[w],
+                                 memory_order_acquire) > 0U) {
+            workersWithWork++;
+        }
+    }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (helixHeap.normalGcThreads >= 2) {
+        // Any single-worker straggler regression on 4 workers produces IF=4000;
+        // Two-Gear must spread slices across >=2 workers with IF <= 2.50.
+        assert(workersWithWork >= 2);
+        assert(ifPermille <= 2500U);
+    }
+#endif
+
+    // Verify every evacuated Young child & sparse Old node survived intact,
+    // and exercise Two-Gear Old BuildRSet + Old UpdateRefs as well.
+    humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
+    hSlots = (_Atomic(uintptr_t) *)(humLive + 1);
+    for (size_t idx = 0; idx < humLen; idx += strideSlots) {
+        TestNode *n = (TestNode *)helixLoadRef(&hSlots[idx]);
+        verifyNode(n, 350000ULL + (uint64_t)(idx / strideSlots));
+    }
+    TestNode *spCheck = (TestNode *)helixLoadRef(&sparseOldRoot);
+    verifyNode(spCheck, 359999ULL);
+
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
+    hSlots = (_Atomic(uintptr_t) *)(humLive + 1);
+    for (size_t idx = 0; idx < humLen; idx += strideSlots * 16U) {
+        TestNode *n = (TestNode *)helixLoadRef(&hSlots[idx]);
+        verifyNode(n, 350000ULL + (uint64_t)(idx / strideSlots));
+    }
+    spCheck = (TestNode *)helixLoadRef(&sparseOldRoot);
+    verifyNode(spCheck, 359999ULL);
+
+    // Zero-invariant check on cardSnapshot after quiescing.
+    quiesceBgGcBegin();
+    size_t committedCards = HelixHeap_CommittedCards(&helixHeap);
+    for (size_t c = 0; c < committedCards; c++) {
+        assert(helixHeap.cardSnapshot[c] == 0);
+    }
+    quiesceBgGcEnd();
+
+    atomic_store_explicit(&humArrRoot, 0, memory_order_release);
+    atomic_store_explicit(&sparseOldRoot, 0, memory_order_release);
+    scalanative_GC_remove_roots(&humArrRoot, &humArrRoot + 1);
+    scalanative_GC_remove_roots(&sparseOldRoot, &sparseOldRoot + 1);
+    scrubStackFrame();
+
+    printf("  PASS (4096-card Humongous fanout: scanned=%zu workers=%d "
+           "IF=%.2f)\n",
+           totalScanned, workersWithWork, (double)ifPermille / 1000.0);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -6249,6 +6362,7 @@ int main(void) {
     test_pointer_free_leaf_bypass();
     test_simd_swar_cards_and_active_prefix_sweep();
     test_preemptive_old_phase4_fullcore_young_gc();
+    test_two_gear_cursor_and_humongous_work_span_balance();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
