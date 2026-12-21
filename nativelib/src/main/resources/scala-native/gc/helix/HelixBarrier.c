@@ -42,6 +42,64 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap) {
     }
 }
 
+static inline bool helixSatbOldAlreadyMarked(HelixHeap *heap, uintptr_t addr,
+                                             uint32_t rIdx) {
+    // Only pre-TAMS OLD regions outside any active CSet can short-circuit:
+    // - liveBitmap is strictly monotonic 0->1 for pre-TAMS OLD regions while
+    //   scalanative_GC_helix_marking_active == 1 (never cleared until next
+    //   Old/Full GC cycle; liveBitmap bits are a strict subset of valid object
+    //   starts in allocBitmap).
+    // - Every OLD liveBitmap 0->1 transition obeys mark-before-enqueue via
+    //   SetAtomicSeqCst + helixEnqueueOldSpan.
+    // - csetTable[rIdx] == HELIX_CSET_NONE guarantees the object cannot be
+    //   forwarded, so `addr` is already the canonical post-forwarding address.
+    // Relaxed loads are sound because `addr < tams` (acquire) already proves a
+    // pre-Init-Old-Mark region and returning performs zero dependent reads.
+    return (addr & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U &&
+           atomic_load_explicit(&heap->regions[rIdx].state,
+                                memory_order_relaxed) == HELIX_REGION_OLD &&
+           atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                memory_order_relaxed) == HELIX_CSET_NONE &&
+           heap->liveBitmap.words != NULL &&
+           HelixBitmap_TestRelaxed(&heap->liveBitmap,
+                                   HelixHeap_GranuleIndex(heap, addr));
+}
+
+static inline void HelixBarrier_EnqueueSatbValidated(HelixHeap *heap, void *ref,
+                                                     uintptr_t addr,
+                                                     uint32_t rIdx) {
+    if (helixSatbOldAlreadyMarked(heap, addr, rIdx)) {
+        return;
+    }
+    // If the reference points to a forwarded object, resolve to its canonical
+    // post-forwarding target before any TAMS or liveBitmap filtering.
+    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)ref);
+    if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+        ref =
+            (void *)HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(h));
+        if (!HelixHeap_ContainsPtr(heap, ref))
+            return;
+        addr = (uintptr_t)ref;
+        rIdx = HelixHeap_RegionIndex(heap, addr);
+        if (rIdx >= HelixHeap_CommittedRegions(heap) ||
+            addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
+                                         memory_order_acquire))
+            return;
+        if (helixSatbOldAlreadyMarked(heap, addr, rIdx)) {
+            return;
+        }
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL) {
+        self->satb.items[self->satb.count++] = ref;
+        if (self->satb.count >= HELIX_SATB_BUFFER_CAPACITY) {
+            HelixBarrier_FlushMutatorSatb(heap, self);
+        }
+    } else {
+        HelixWorkQueue_PushItems(&heap->satbQueue, &ref, 1);
+    }
+}
+
 static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
     if (ref == NULL || !HelixHeap_ContainsPtr(heap, ref))
         return;
@@ -54,28 +112,7 @@ static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
         addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
                                      memory_order_acquire))
         return;
-    // If the reference points to a forwarded object, record its target.
-    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)ref);
-    if (HelixObject_IsForwardedWord(h)) {
-        ref = (void *)HelixObject_ForwardedAddr(h);
-        if (!HelixHeap_ContainsPtr(heap, ref))
-            return;
-        uintptr_t fwdAddr = (uintptr_t)ref;
-        uint32_t fwdRIdx = HelixHeap_RegionIndex(heap, fwdAddr);
-        if (fwdRIdx >= HelixHeap_CommittedRegions(heap) ||
-            fwdAddr >= atomic_load_explicit(&heap->regions[fwdRIdx].tams,
-                                            memory_order_acquire))
-            return;
-    }
-    MutatorThread *self = currentMutatorThread;
-    if (self != NULL) {
-        self->satb.items[self->satb.count++] = ref;
-        if (self->satb.count >= HELIX_SATB_BUFFER_CAPACITY) {
-            HelixBarrier_FlushMutatorSatb(heap, self);
-        }
-    } else {
-        HelixWorkQueue_PushItems(&heap->satbQueue, &ref, 1);
-    }
+    HelixBarrier_EnqueueSatbValidated(heap, ref, addr, rIdx);
 }
 
 // =============================================================================
@@ -173,8 +210,11 @@ scalanative_GC_helix_satb_barrier(void *slot) {
                                          memory_order_acquire)) {
             return;
         }
+        if (helixSatbOldAlreadyMarked(heap, addr, rIdx)) {
+            return;
+        }
         if (HelixHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
-            HelixBarrier_EnqueueSatbRef(heap, oldVal);
+            HelixBarrier_EnqueueSatbValidated(heap, oldVal, addr, rIdx);
         }
     }
 }

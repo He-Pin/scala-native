@@ -4484,6 +4484,288 @@ static NOINLINE void test_old_lvb_copy_queue_and_young_mark_separation(void) {
            "and oldMarkYoungQueue separation verified)\n");
 }
 
+// =============================================================================
+// Test 30: LP64 32-bit Atomic Type Unification & SATB liveBitmap Short-Circuit
+// =============================================================================
+_Static_assert(sizeof(((HelixHeap *)0)->freeRegionCount) == sizeof(uint32_t),
+               "freeRegionCount must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->youngRegionCount) == sizeof(uint32_t),
+               "youngRegionCount must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->oldRegionCount) == sizeof(uint32_t),
+               "oldRegionCount must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->humongousRegionCount) ==
+                   sizeof(uint32_t),
+               "humongousRegionCount must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->emergencyRegionId) == sizeof(uint32_t),
+               "emergencyRegionId must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->activeYoungRegionId) ==
+                   sizeof(uint32_t),
+               "activeYoungRegionId must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->activeOldCopyRegionId) ==
+                   sizeof(uint32_t),
+               "activeOldCopyRegionId must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->activeSurvivorCopyRegionId) ==
+                   sizeof(uint32_t),
+               "activeSurvivorCopyRegionId must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->activePinnedRegionId) ==
+                   sizeof(uint32_t),
+               "activePinnedRegionId must be 32-bit for LP64 CAS safety");
+_Static_assert(sizeof(((HelixHeap *)0)->oldTriggerMinRegions) ==
+                   sizeof(uint32_t),
+               "oldTriggerMinRegions must be 32-bit for LP64 CAS safety");
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test30SatbArgs {
+    int tid;
+    _Atomic(uintptr_t) *slots;
+    int perThread;
+    int iters;
+    atomic_uint_least64_t *flushes;
+    atomic_uint_least64_t *enqueued;
+    atomic_bool *startFlag;
+} Test30SatbArgs;
+
+static void *test30SatbWorker(void *raw) {
+    Test30SatbArgs *a = (Test30SatbArgs *)raw;
+    word_t *stackAnchor = NULL;
+    HelixMutatorThread_Init(&stackAnchor);
+    while (!atomic_load_explicit(a->startFlag, memory_order_acquire)) {
+        thread_yield();
+    }
+    MutatorThread *self = currentMutatorThread;
+    uint64_t localFlushes = 0;
+    uint64_t localEnq = 0;
+    int base = a->tid * a->perThread;
+    for (int i = 0; i < a->iters; i++) {
+        int idx = base + (i & (a->perThread - 1));
+        int nextIdx = base + ((i + 1) & (a->perThread - 1));
+        TestNode *holder = (TestNode *)atomic_load_explicit(
+            &a->slots[idx], memory_order_acquire);
+        uintptr_t nextVal =
+            atomic_load_explicit(&a->slots[nextIdx], memory_order_acquire);
+        size_t before = self->satb.count;
+        scalanative_GC_helix_satb_barrier((void *)&holder->next);
+        size_t after = self->satb.count;
+        if (after > before) {
+            localEnq += (uint64_t)(after - before);
+        } else if (before > 0 && after == 0) {
+            localFlushes++;
+            localEnq++;
+        }
+        atomic_store_explicit((_Atomic(uintptr_t) *)&holder->next, nextVal,
+                              memory_order_release);
+    }
+    atomic_fetch_add_explicit(a->flushes, localFlushes, memory_order_relaxed);
+    atomic_fetch_add_explicit(a->enqueued, localEnq, memory_order_relaxed);
+    HelixMutatorThread_Delete(self);
+    return NULL;
+}
+#endif
+
+static NOINLINE void test_lp64_atomics_and_satb_livebitmap_filter(void) {
+    printf("[Test 30] LP64 32-bit Atomic Unification & SATB liveBitmap "
+           "Short-Circuit...\n");
+    static _Atomic(uintptr_t) t30OldArr = 0;
+    static _Atomic(uintptr_t) t30YoungNode = 0;
+    static _Atomic(uintptr_t) t30HumArr = 0;
+    scalanative_GC_add_roots(&t30OldArr, &t30OldArr + 1);
+    scalanative_GC_add_roots(&t30YoungNode, &t30YoungNode + 1);
+    scalanative_GC_add_roots(&t30HumArr, &t30HumArr + 1);
+
+    const int nThreads = 4;
+    const int perThread = 64;
+    const int total = nThreads * perThread;
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (size_t)total, sizeof(void *));
+    atomic_store_explicit(&t30OldArr, (uintptr_t)arr, memory_order_release);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
+    for (int i = 0; i < total; i++) {
+        TestNode *n = allocNode(300000ULL + (uint64_t)i);
+        atomic_store_explicit(&slots[i], (uintptr_t)n, memory_order_release);
+    }
+    for (int i = 0; i < total; i++) {
+        TestNode *n =
+            (TestNode *)atomic_load_explicit(&slots[i], memory_order_acquire);
+        uintptr_t nxt =
+            atomic_load_explicit(&slots[(i + 1) % total], memory_order_acquire);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&n->next, nxt,
+                              memory_order_release);
+    }
+    // Promote all Old test nodes.
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    // Allocate a fresh Young node and a Humongous array.
+    TestNode *yNode = allocNode(309901ULL);
+    atomic_store_explicit(&t30YoungNode, (uintptr_t)yNode,
+                          memory_order_release);
+    ArrayHeader *hum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 180000, 1);
+    atomic_store_explicit(&t30HumArr, (uintptr_t)hum, memory_order_release);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    arr = (ArrayHeader *)atomic_load_explicit(&t30OldArr, memory_order_acquire);
+    slots = (_Atomic(uintptr_t) *)(arr + 1);
+    TestNode *oldMarked =
+        (TestNode *)atomic_load_explicit(&slots[1], memory_order_acquire);
+    TestNode *oldUnmarked =
+        (TestNode *)atomic_load_explicit(&slots[0], memory_order_acquire);
+
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    HelixBitmap_ClearAlignedRange(&helixHeap.liveBitmap, 0,
+                                  HelixHeap_CommittedGranules(&helixHeap));
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t r = 0; r < committed; r++) {
+        uintptr_t top = atomic_load_explicit(&helixHeap.regions[r].top,
+                                             memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.regions[r].tams, top,
+                              memory_order_release);
+    }
+
+    // Verify region states.
+    uint32_t oldR1 = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldMarked);
+    uint32_t oldR0 = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldUnmarked);
+    uint32_t yR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)yNode);
+    uint32_t hR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)hum);
+    assert(atomic_load(&helixHeap.regions[oldR1].state) == HELIX_REGION_OLD);
+    assert(atomic_load(&helixHeap.regions[oldR0].state) == HELIX_REGION_OLD);
+    assert(atomic_load(&helixHeap.regions[yR].state) == HELIX_REGION_YOUNG);
+    assert(atomic_load(&helixHeap.regions[hR].state) ==
+           HELIX_REGION_HUMONGOUS_START);
+
+    // Pre-mark 90% of Old nodes (i % 10 != 0), PLUS mark yNode & hum in
+    // liveBitmap to prove ONLY OLD regions short-circuit!
+    for (int i = 0; i < total; i++) {
+        TestNode *n =
+            (TestNode *)atomic_load_explicit(&slots[i], memory_order_acquire);
+        if (i % 10 != 0) {
+            HelixBitmap_SetAtomicSeqCst(
+                &helixHeap.liveBitmap,
+                HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)n));
+        }
+    }
+    HelixBitmap_SetAtomicSeqCst(
+        &helixHeap.liveBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)yNode));
+    HelixBitmap_SetAtomicSeqCst(
+        &helixHeap.liveBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)hum));
+
+    HelixBarrier_FlushMutatorSatb(&helixHeap, currentMutatorThread);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    atomic_store_explicit(&helixHeap.oldMarkingActive, true,
+                          memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1,
+        memory_order_release);
+
+    // 1. Marked OLD -> skipped
+    _Atomic(uintptr_t) probeSlot = (uintptr_t)oldMarked;
+    assert(currentMutatorThread->satb.count == 0);
+    scalanative_GC_helix_satb_barrier((void *)&probeSlot);
+    assert(currentMutatorThread->satb.count == 0);
+
+    // 2. Unmarked OLD -> enqueued
+    atomic_store(&probeSlot, (uintptr_t)oldUnmarked);
+    scalanative_GC_helix_satb_barrier((void *)&probeSlot);
+    assert(currentMutatorThread->satb.count == 1);
+    assert(currentMutatorThread->satb.items[0] == (void *)oldUnmarked);
+
+    // 3. Marked YOUNG -> NOT skipped (non-OLD always enqueues)
+    atomic_store(&probeSlot, (uintptr_t)yNode);
+    scalanative_GC_helix_satb_barrier((void *)&probeSlot);
+    assert(currentMutatorThread->satb.count == 2);
+    assert(currentMutatorThread->satb.items[1] == (void *)yNode);
+
+    // 4. Marked HUMONGOUS -> NOT skipped (non-OLD always enqueues)
+    atomic_store(&probeSlot, (uintptr_t)hum);
+    scalanative_GC_helix_satb_barrier((void *)&probeSlot);
+    assert(currentMutatorThread->satb.count == 3);
+    assert(currentMutatorThread->satb.items[2] == (void *)hum);
+
+    // 5. Canonical post-forwarding check: install synthetic forwarding word in
+    // yNode pointing to oldMarked (must skip!) and then oldUnmarked (must
+    // enqueue canonical oldUnmarked!). Restore yNode header afterward.
+    uintptr_t savedYHeader = HelixObject_LoadHeaderAcquire((Object *)yNode);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)yNode)->header,
+                          HelixObject_MakeForwardingWord((Object *)oldMarked),
+                          memory_order_release);
+    atomic_store(&probeSlot, (uintptr_t)yNode);
+    scalanative_GC_helix_satb_barrier((void *)&probeSlot);
+    assert(currentMutatorThread->satb.count == 3);
+
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)yNode)->header,
+                          HelixObject_MakeForwardingWord((Object *)oldUnmarked),
+                          memory_order_release);
+    scalanative_GC_helix_satb_barrier((void *)&probeSlot);
+    assert(currentMutatorThread->satb.count == 4);
+    assert(currentMutatorThread->satb.items[3] == (void *)oldUnmarked);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&((Object *)yNode)->header,
+                          savedYHeader, memory_order_release);
+
+    currentMutatorThread->satb.count = 0;
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+
+    uint64_t stressFlushes = 0;
+    uint64_t stressEnq = 0;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    const int itersPerThread = 40000;
+    atomic_uint_least64_t flushes = 0;
+    atomic_uint_least64_t enqueued = 0;
+    atomic_bool startFlag = false;
+    pthread_t th[4];
+    Test30SatbArgs wargs[4];
+    for (int t = 0; t < nThreads; t++) {
+        wargs[t].tid = t;
+        wargs[t].slots = slots;
+        wargs[t].perThread = perThread;
+        wargs[t].iters = itersPerThread;
+        wargs[t].flushes = &flushes;
+        wargs[t].enqueued = &enqueued;
+        wargs[t].startFlag = &startFlag;
+        assert(pthread_create(&th[t], NULL, test30SatbWorker, &wargs[t]) == 0);
+    }
+    atomic_store_explicit(&startFlag, true, memory_order_release);
+    for (int t = 0; t < nThreads; t++) {
+        pthread_join(th[t], NULL);
+    }
+    stressFlushes = atomic_load(&flushes);
+    stressEnq = atomic_load(&enqueued);
+    // Unfiltered would enqueue 4*40000 = 160000 (~624 flushes); 90% pre-marked
+    // OLD must cut enqueues & flushes by >80%!
+    assert(stressEnq < 32000ULL);
+    assert(stressFlushes < 125ULL);
+#endif
+
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
+        memory_order_release);
+    atomic_store_explicit(&helixHeap.oldMarkingActive, false,
+                          memory_order_release);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+
+    // Run real Old GC to confirm heap consistency after SATB stress.
+    HelixCollector_CollectOld(&helixHeap, true);
+    arr = (ArrayHeader *)atomic_load_explicit(&t30OldArr, memory_order_acquire);
+    slots = (_Atomic(uintptr_t) *)(arr + 1);
+    for (int i = 0; i < total; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
+        verifyNode(n, 300000ULL + (uint64_t)i);
+    }
+
+    atomic_store_explicit(&t30OldArr, 0, memory_order_release);
+    atomic_store_explicit(&t30YoungNode, 0, memory_order_release);
+    atomic_store_explicit(&t30HumArr, 0, memory_order_release);
+    scalanative_GC_remove_roots(&t30OldArr, &t30OldArr + 1);
+    scalanative_GC_remove_roots(&t30YoungNode, &t30YoungNode + 1);
+    scalanative_GC_remove_roots(&t30HumArr, &t30HumArr + 1);
+    scrubStackFrame();
+
+    printf("  PASS (LP64 4B atomics static-asserted; OLD/YOUNG/HUM/forwarded "
+           "SATB filter verified; 4T flushes=%llu, enqueued=%llu)\n",
+           (unsigned long long)stressFlushes, (unsigned long long)stressEnq);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -4536,6 +4818,7 @@ int main(void) {
     test_parallel_deferred_reclaim_and_multitb_region_sizing();
     test_root_filter_young_only_and_old_group();
     test_old_lvb_copy_queue_and_young_mark_separation();
+    test_lp64_atomics_and_satb_livebitmap_filter();
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     test_corunning_young_during_old_phase1_mark();
 #else
