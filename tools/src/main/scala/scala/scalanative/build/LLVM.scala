@@ -142,14 +142,26 @@ private[scalanative] object LLVM {
           "strcmp",
           "strncmp"
         )
+        val deadAfterThrowCallees = Seq(
+          "scalanative_throw",
+          "_SM34scala.scalanative.runtime.package$D16throwNullPointernEO",
+          "_SM34scala.scalanative.runtime.package$D14throwClassCastR_R_nEO",
+          "_SM34scala.scalanative.runtime.package$D16throwOutOfBoundsiinEO",
+          "_SM34scala.scalanative.runtime.package$D19throwDivisionByZeronEO"
+        )
         val optInpath = if (!rawInpath.endsWith(".ll")) rawInpath else {
           val rawPath = Paths.get(rawInpath)
           val rawLines = Files.readAllLines(rawPath)
-          val outLines = new java.util.ArrayList[String](rawLines.size())
+          val nLines = rawLines.size()
+          val outLines = new java.util.ArrayList[String](nLines)
           var modified = false
-          val it = rawLines.iterator()
-          while (it.hasNext) {
-            val line = it.next()
+          var throwCallsTrimmed = 0
+          var idx = 0
+          while (idx < nLines) {
+            val line = rawLines.get(idx)
+            val trimmed = line.trim
+            val nextIsUnreachable =
+              (idx + 1 < nLines) && rawLines.get(idx + 1).trim == "unreachable"
             val updated =
               if (line.contains(inlineAsmBarrier) && !line.contains("gc-leaf-function")) {
                 modified = true
@@ -164,8 +176,24 @@ private[scalanative] object LLVM {
               ) {
                 modified = true
                 line + """ "gc-leaf-function""""
+              } else if (
+                nextIsUnreachable &&
+                (trimmed.startsWith("call ") || trimmed.startsWith("tail call ")) &&
+                !line.contains("gc-leaf-function") &&
+                !line.contains(" #") &&
+                deadAfterThrowCallees.exists(n => line.contains(s"""@"$n"(""") || line.contains(s"@$n("))
+              ) {
+                modified = true
+                throwCallsTrimmed += 1
+                line + """ "gc-leaf-function""""
               } else line
             outLines.add(updated)
+            idx += 1
+          }
+          if (throwCallsTrimmed > 0) {
+            config.logger.info(
+              s"Marked $throwCallsTrimmed dead-after-throw callsite(s) as gc-leaf-function in $rawInpath"
+            )
           }
           if (modified) {
             val sanPath = Paths.get(rawInpath + ".san.ll")
