@@ -423,13 +423,13 @@ typedef enum HelixMutatorGcOp {
 } HelixMutatorGcOp;
 
 // Shared per-worker PLAB helpers (TLS owned by HelixCollector.c).
-HelixAllocBuffer *helixWorkerYoungPlab(void);
-HelixAllocBuffer *helixWorkerOldPlab(void);
+HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void);
+HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldPlab(void);
 HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
 HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap, int32_t refKind);
 
 // Shared core evacuation & special-object helpers (HelixCollector.c).
-Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
+HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                            HelixAllocBuffer *youngPlab,
                            HelixAllocBuffer *oldPlab, YoungSlotCtx *youngCtx,
                            bool inOldPhase4EvacWorker, bool *outWonCopy);

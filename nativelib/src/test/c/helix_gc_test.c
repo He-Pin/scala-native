@@ -338,7 +338,11 @@ static NOINLINE void test_grouping(void) {
         "[Test 3] Simulation-based Hand-over-Hand Grouping (Alg 1 & 2)...\n");
     const size_t regionSize = 256 * 1024;
     const uint32_t count = 40;
-    HelixRegion *regions = (HelixRegion *)calloc(count, sizeof(HelixRegion));
+    const size_t regionsBytes =
+        ((count * sizeof(HelixRegion)) + 63U) & ~(size_t)63U;
+    HelixRegion *regions = (HelixRegion *)aligned_alloc(64, regionsBytes);
+    assert(regions != NULL);
+    memset(regions, 0, regionsBytes);
 
     for (uint32_t i = 0; i < count; i++) {
         regions[i].id = i;

@@ -11,8 +11,8 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer, workerOldPlab,
                        {0, 0, 0, UINT32_MAX, 0});
 #define workerOldPlab SN_THREAD_LOCAL(workerOldPlab)
 
-HelixAllocBuffer *helixWorkerYoungPlab(void) { return &workerYoungPlab; }
-HelixAllocBuffer *helixWorkerOldPlab(void) { return &workerOldPlab; }
+HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void) { return &workerYoungPlab; }
+HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldPlab(void) { return &workerOldPlab; }
 
 void helix_resetWorkerPlabs(HelixHeap *heap) {
     HelixHeap_RetirePlab(heap, &workerYoungPlab);
@@ -81,7 +81,7 @@ handleEvacAbortReturn(HelixHeap *heap, HelixRegion *srcRegion, Object *obj) {
     return obj;
 }
 
-Object *
+HELIX_INTERNAL Object *
 helix_evacuateObjectImpl(HelixHeap *heap, Object *obj, HelixAllocBuffer *youngPlab,
                    HelixAllocBuffer *oldPlab, YoungSlotCtx *youngCtx,
                    bool inOldPhase4EvacWorker, bool *outWonCopy) {

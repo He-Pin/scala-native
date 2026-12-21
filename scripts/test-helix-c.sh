@@ -20,7 +20,7 @@ esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
-OUT="$(mktemp -t helix_gc_test.XXXXXX)"
+OUT="$(mktemp "${TMPDIR:-/tmp}/helix_gc_test.XXXXXX")"
 trap 'rm -f "$OUT"' EXIT
 
 SAN_FLAGS=()
@@ -35,7 +35,7 @@ case "$MODE" in
     fi
     export TSAN_OPTIONS="${TSAN_OPTIONS:-die_after_fork=0}"
     ;;
-  ubsan)   SAN_FLAGS=(-O1 -g -fsanitize=alignment -fno-omit-frame-pointer -DGC_ASSERTIONS) ;;
+  ubsan)   SAN_FLAGS=(-O1 -g -fsanitize=undefined,alignment -fno-sanitize-recover=all -fno-omit-frame-pointer -DGC_ASSERTIONS) ;;
 esac
 
 CFG_FLAGS=(
@@ -54,11 +54,14 @@ CFG_FLAGS=(
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
 )
 
-mapfile -t SRCS < <(
+SRCS=()
+while IFS= read -r src; do
+  SRCS+=("$src")
+done < <(
   echo "$ROOT/nativelib/src/test/c/helix_gc_test.c"
   find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
-       -name '*.c' | grep -vE 'YieldPointTrap_mach|SafepointPollTrampoline' | sort
+       -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
 
 echo "Building helix_gc_test ($MODE) with $CC..."
