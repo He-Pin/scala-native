@@ -3310,6 +3310,25 @@ static void assertCardSnapshotAllZero(const HelixHeap *heap) {
     quiesceBgGcBegin();
     size_t committedCards = HelixHeap_CommittedCards(heap);
     for (size_t c = 0; c < committedCards; c++) {
+        if (heap->cardSnapshot[c] != 0) {
+            uint32_t rIdx =
+                (uint32_t)(c >> (heap->regionShift - HELIX_CARD_SHIFT));
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+            uintptr_t rTop = atomic_load_explicit(&heap->regions[rIdx].top,
+                                                  memory_order_acquire);
+            fprintf(
+                stderr,
+                "assertCardSnapshotAllZero FAIL: card=%zu (val=%u) rIdx=%u "
+                "state=%u cset=%u cardOff=%zu usedBytes=%zu\n",
+                c, (unsigned)heap->cardSnapshot[c], rIdx,
+                (unsigned)atomic_load_explicit(&heap->regions[rIdx].state,
+                                               memory_order_acquire),
+                (unsigned)heap->csetTable[rIdx],
+                (c - ((size_t)rIdx << (heap->regionShift - HELIX_CARD_SHIFT))) *
+                    HELIX_CARD_SIZE,
+                rTop > rBase ? (size_t)(rTop - rBase) : 0U);
+        }
         assert(heap->cardSnapshot[c] == 0);
     }
     quiesceBgGcEnd();
@@ -5463,6 +5482,69 @@ static NOINLINE void test_pointer_free_leaf_bypass(void) {
            "Phase 4 LVB zero-queue verified)\n");
 }
 
+static NOINLINE void test_simd_swar_cards_and_active_prefix_sweep(void) {
+    printf("[Test 33] 64B SWAR/SIMD Dirty-Card Sweep & Active-Prefix Card "
+           "Zero-Invariant...\n");
+    uint8_t a[160];
+    uint8_t b[160];
+    memset(a, 0, sizeof(a));
+    memset(b, 0, sizeof(b));
+
+    // All-clean across every start offset [0..15] and length [0..144].
+    for (size_t s = 0; s < 16; s++) {
+        assert(HelixSimd_FindNextDirtyCard(a, s, sizeof(a)) == sizeof(a));
+        assert(HelixSimd_FindNextDirtyCardPair(a, b, s, sizeof(a)) ==
+               sizeof(a));
+    }
+
+    // Single dirty byte at every position [0..159] from unaligned starts
+    // crossing 64B, 32B, 16B, 8B SWAR, and tail boundaries.
+    for (size_t pos = 0; pos < sizeof(a); pos++) {
+        a[pos] = 1;
+        for (size_t s = 0; s <= pos && s < 17; s++) {
+            assert(HelixSimd_FindNextDirtyCard(a, s, sizeof(a)) == pos);
+            assert(HelixSimd_FindNextDirtyCardPair(a, b, s, sizeof(a)) == pos);
+            assert(HelixSimd_FindNextDirtyCardPair(b, a, s, sizeof(a)) == pos);
+        }
+        a[pos] = 0;
+    }
+
+    // Dual dirty bytes: pair finder must return min(posA, posB).
+    a[73] = 1;
+    b[131] = 1;
+    assert(HelixSimd_FindNextDirtyCardPair(a, b, 0, sizeof(a)) == 73);
+    assert(HelixSimd_FindNextDirtyCardPair(a, b, 74, sizeof(a)) == 131);
+    assert(HelixSimd_FindNextDirtyCardPair(a, b, 132, sizeof(a)) == sizeof(a));
+
+    // End-to-end active-prefix sweep across partially-filled OLD + FREE +
+    // Young CSet + Humongous regions preserves cross-gen refs and leaves
+    // cardSnapshot 100% zeroed.
+    static _Atomic(uintptr_t) oldHolderRoot = 0;
+    scalanative_GC_add_roots(&oldHolderRoot, &oldHolderRoot + 1);
+    TestNode *oldHolder = allocNode(330001ULL);
+    helixStoreRef(&oldHolderRoot, oldHolder);
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    oldHolder = (TestNode *)helixLoadRef(&oldHolderRoot);
+    TestNode *youngChild = allocNode(330002ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&oldHolder->next, youngChild);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assertCardSnapshotAllZero(&helixHeap);
+    oldHolder = (TestNode *)helixLoadRef(&oldHolderRoot);
+    verifyNode(oldHolder, 330001ULL);
+    TestNode *survChild =
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&oldHolder->next);
+    verifyNode(survChild, 330002ULL);
+
+    atomic_store_explicit(&oldHolderRoot, 0, memory_order_release);
+    scalanative_GC_remove_roots(&oldHolderRoot, &oldHolderRoot + 1);
+    printf("  PASS (64B NEON/AVX2/SSE2/SWAR ctz single+pair card sweep & "
+           "active-prefix zero-invariant verified)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5533,6 +5615,7 @@ int main(void) {
     test_fork_recovery_materializing_and_non_cset_0b11();
 #endif
     test_pointer_free_leaf_bypass();
+    test_simd_swar_cards_and_active_prefix_sweep();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

@@ -1324,14 +1324,29 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     }
 
     // Dirty cards for any surviving pinned Young regions remain safe because
-    // full GC cleared cardTable; re-dirty Old regions conservatively only if
-    // any Young region survived in place.
+    // full GC cleared cardTable; re-dirty Old active prefixes (and Humongous
+    // spans) conservatively only if any Young region survived in place.
+    // Never dirty unallocated region tails above r->top so active-prefix Young
+    // card sweeps preserve the all-zero cardSnapshot invariant.
     if (atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) >
         0) {
         for (uint32_t i = 0; i < committedPostCompact; i++) {
+            HelixRegion *r = &heap->regions[i];
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-                &heap->regions[i].state, memory_order_relaxed);
-            if (st == HELIX_REGION_OLD || st == HELIX_REGION_HUMONGOUS_START) {
+                &r->state, memory_order_relaxed);
+            if (st == HELIX_REGION_OLD) {
+                size_t usedBytes =
+                    HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
+                size_t usedCards =
+                    (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+                if (usedCards > 0) {
+                    uintptr_t base =
+                        HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                    size_t startC = HelixHeap_CardIndex(heap, base);
+                    memset(&heap->cardTable[startC], 1, usedCards);
+                }
+            } else if (st == HELIX_REGION_HUMONGOUS_START ||
+                       st == HELIX_REGION_HUMONGOUS_CONT) {
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, i);
                 size_t startC = HelixHeap_CardIndex(heap, base);

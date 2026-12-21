@@ -3,6 +3,7 @@
 
 #include "HelixRoots.h"
 #include "HelixObject.h"
+#include "HelixSimd.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
 #include <string.h>
@@ -132,7 +133,52 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && ctx->pinRegions &&
         ctx->onRoot == NULL) {
         uint64_t *const youngBits = ctx->useYoungBits ? ctx->youngBits : NULL;
-        for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
+        uint8_t *cur = alignedFrom;
+        if (stride == sizeof(word_t)) {
+            while (cur + 4U * sizeof(uintptr_t) <= limit) {
+                uintptr_t vals[4];
+                __builtin_memcpy(vals, cur, sizeof(vals));
+                uint32_t mask = HelixSimd_InHeapMask4(vals, heapBase, heapSpan);
+                while (mask != 0U) {
+                    unsigned lane = (unsigned)__builtin_ctz(mask);
+                    mask &= mask - 1U;
+                    uintptr_t val = vals[lane];
+                    uint32_t rIdx = (uint32_t)((val - heapBase) >> regionShift);
+                    if (rIdx >= committed) {
+                        continue;
+                    }
+                    if (youngBits != NULL &&
+                        ((youngBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) ==
+                            0ULL) {
+                        continue;
+                    }
+                    HelixRegion *r = &regions[rIdx];
+                    HelixRegionState st =
+                        (HelixRegionState)atomic_load_explicit(
+                            &r->state, memory_order_relaxed);
+                    if (st != HELIX_REGION_YOUNG &&
+                        st != HELIX_REGION_YOUNG_SURVIVOR) {
+                        continue;
+                    }
+                    if (HelixRegion_IsPinned(r)) {
+                        if (youngBits != NULL) {
+                            youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                        }
+                        continue;
+                    }
+                    uintptr_t rTop =
+                        atomic_load_explicit(&r->top, memory_order_relaxed);
+                    if (val < rTop) {
+                        HelixRegion_SetCyclePinned(r, true);
+                        if (youngBits != NULL) {
+                            youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                        }
+                    }
+                }
+                cur += 4U * sizeof(uintptr_t);
+            }
+        }
+        for (; cur < limit; cur += stride) {
             uintptr_t val;
             __builtin_memcpy(&val, cur, sizeof(val));
             uintptr_t off = val - heapBase;
@@ -171,7 +217,21 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
         return;
     }
 
-    for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
+    uint8_t *cur = alignedFrom;
+    if (stride == sizeof(word_t)) {
+        while (cur + 4U * sizeof(uintptr_t) <= limit) {
+            uintptr_t vals[4];
+            __builtin_memcpy(vals, cur, sizeof(vals));
+            uint32_t mask = HelixSimd_InHeapMask4(vals, heapBase, heapSpan);
+            while (mask != 0U) {
+                unsigned lane = (unsigned)__builtin_ctz(mask);
+                mask &= mask - 1U;
+                scanConservativeWord(ctx, vals[lane]);
+            }
+            cur += 4U * sizeof(uintptr_t);
+        }
+    }
+    for (; cur < limit; cur += stride) {
         uintptr_t val;
         __builtin_memcpy(&val, cur, sizeof(val));
         if ((val - heapBase) < heapSpan) {

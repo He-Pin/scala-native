@@ -514,41 +514,9 @@ void helix_workerOldMergeCards(HelixHeap *heap) {
 
         size_t c = start;
         while (c < end) {
-            if ((c & 7U) == 0U && c + 8U <= end) {
-                uint64_t dw, sw;
-                memcpy(&dw, &drainCards[c], sizeof(uint64_t));
-                memcpy(&sw, &snapCards[c], sizeof(uint64_t));
-                if ((dw | sw) == 0ULL) {
-                    c += 8U;
-                    continue;
-                }
-                if (dw != 0ULL) {
-                    for (size_t k = 0; k < 8U; k++) {
-                        if (((dw >> (k * 8U)) & 0xFFULL) != 0ULL) {
-                            atomic_store_explicit(
-                                (_Atomic(uint8_t) *)&deltaCards[c + k], 1,
-                                memory_order_release);
-                            atomic_store_explicit(
-                                (_Atomic(uint8_t) *)&activeCards[c + k], 1,
-                                memory_order_relaxed);
-                        }
-                    }
-                    uint64_t zero = 0ULL;
-                    memcpy(&drainCards[c], &zero, sizeof(uint64_t));
-                }
-                if (sw != 0ULL) {
-                    for (size_t k = 0; k < 8U; k++) {
-                        if (((sw >> (k * 8U)) & 0xFFULL) != 0ULL) {
-                            atomic_store_explicit(
-                                (_Atomic(uint8_t) *)&activeCards[c + k], 1,
-                                memory_order_relaxed);
-                        }
-                    }
-                    uint64_t zero = 0ULL;
-                    memcpy(&snapCards[c], &zero, sizeof(uint64_t));
-                }
-                c += 8U;
-                continue;
+            c = HelixSimd_FindNextDirtyCardPair(drainCards, snapCards, c, end);
+            if (c >= end) {
+                break;
             }
             if (drainCards[c] != 0) {
                 drainCards[c] = 0;
