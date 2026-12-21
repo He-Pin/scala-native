@@ -134,7 +134,7 @@ private[build] object Validator {
     )
 
     if (c.gc == GC.Helix && c.is32BitPlatform) {
-      error("GC.Helix is only supported on 64-bit platforms.")
+      issues += "GC.Helix is only supported on 64-bit platforms."
     }
 
     issues.result() match {
