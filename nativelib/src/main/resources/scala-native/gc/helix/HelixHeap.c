@@ -185,6 +185,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
         heap->oldGroupDrainCards = (uint8_t *)mapMetadataOrExit(
             heap->cardCount, "old group drain cards");
+        heap->oldGroupCardSnapshot = (uint8_t *)mapMetadataOrExit(
+            heap->cardCount, "old group card snapshot");
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
         void *crdtMem = mapMetadataOrExit(crdtBytes, "CRDT");
@@ -2096,6 +2098,7 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded) {
                 break;
             }
         }
+
         if (!triedFreshOldThisStall) {
             triedFreshOldThisStall = true;
             HelixCollector_CollectOld(heap, true);
@@ -2845,8 +2848,11 @@ Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
     size_t startGranule = HelixHeap_GranuleIndex(heap, alignedAddr);
     size_t foundGranule = 0;
 
-    if (!HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule, startGranule,
-                                 &foundGranule)) {
+    if (addr == alignedAddr &&
+        HelixBitmap_Test(&heap->allocBitmap, startGranule)) {
+        foundGranule = startGranule;
+    } else if (!HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule,
+                                        startGranule, &foundGranule)) {
         return NULL;
     }
 
