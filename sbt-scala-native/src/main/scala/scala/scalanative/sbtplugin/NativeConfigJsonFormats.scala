@@ -288,6 +288,7 @@ object NativeConfigJsonFormats {
       final val MaxCallerSize = "maxCallerSize"
       final val MaxCalleeSize = "maxCalleeSize"
       final val SmallFunctionSize = "smallFunctionSize"
+      final val StackAllocateLambdas = "stackAllocateLambdas"
     }
 
     def write[J](obj: OptimizerConfig, builder: Builder[J]): Unit = {
@@ -296,6 +297,7 @@ object NativeConfigJsonFormats {
       builder.addField(Field.MaxCallerSize, obj.maxCallerSize)
       builder.addField(Field.MaxCalleeSize, obj.maxCalleeSize)
       builder.addField(Field.SmallFunctionSize, obj.smallFunctionSize)
+      builder.addField(Field.StackAllocateLambdas, obj.stackAllocateLambdas)
       builder.endObject()
     }
 
@@ -308,6 +310,11 @@ object NativeConfigJsonFormats {
           .withMaxCallerSize(unbuilder.readField[Int](Field.MaxCallerSize))
           .withMaxCalleeSize(unbuilder.readField[Int](Field.MaxCalleeSize))
           .withSmallFunctionSize(unbuilder.readField[Int](Field.SmallFunctionSize))
+          .withStackAllocateLambdas(
+            unbuilder
+              .readField[Option[Boolean]](Field.StackAllocateLambdas)
+              .getOrElse(OptimizerConfig.empty.stackAllocateLambdas)
+          )
       finally unbuilder.endObject()
     }
   }

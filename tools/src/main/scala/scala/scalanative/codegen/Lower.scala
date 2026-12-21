@@ -1303,6 +1303,19 @@ private[scalanative] object Lower {
         }
       }
 
+      // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
+      lambdaStackSlots.clear()
+      meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
+        insts.foreach {
+          case inst @ nir.Inst.Let(n, _: nir.Op.Lambda, _) if stackAllocated.contains(n) =>
+            val struct = meta.layout(stackAllocated(n)).struct
+            val slot = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(inst.pos, nir.ScopeId.TopLevel)
+            helixStackallocAliases += slot.id
+            lambdaStackSlots(n) = slot
+          case _ => ()
+        }
+      }
+
       val nir.Inst.Label(firstLabel, _) = insts.head: @unchecked
       currentBlock = currentDefnGraph.get.block(firstLabel)
       helixCurrentBlockReachable = true
@@ -1737,6 +1750,8 @@ private[scalanative] object Lower {
           genAlignmentOfOp(buf, n, op)
         case op: nir.Op.Classalloc =>
           genClassallocOp(buf, n, op)
+        case op: nir.Op.Lambda =>
+          genLambdaOp(buf, n, op)
         case op: nir.Op.Conv =>
           genConvOp(buf, n, op)
         case op: nir.Op.Call =>
@@ -1909,7 +1924,8 @@ private[scalanative] object Lower {
     def genFieldstoreOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
-        op: nir.Op.Fieldstore
+        op: nir.Op.Fieldstore,
+        forceStackAlloc: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId) = {
       val nir.Op.Fieldstore(ty, obj, name, value) = op
       val field = name match {
@@ -1924,7 +1940,7 @@ private[scalanative] object Lower {
         if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
         else nir.MemoryOrder.Unordered
       val objCanon = canonHelixLocal(obj)
-      val isStackallocObj = objCanon.exists(helixStackallocAliases.contains)
+      val isStackallocObj = forceStackAlloc || objCanon.exists(helixStackallocAliases.contains)
       val elideCardMark = isStackallocObj || objCanon.exists(helixFreshYoungObjects.contains)
       val elideSatb = isStackallocObj || elideCardMark || objCanon.exists(helixFreshSatbFreeObjects.contains)
       val guaranteedInHeap =
@@ -3234,6 +3250,77 @@ private[scalanative] object Lower {
       }
     }
 
+    private val lambdaStackSlots = mutable.Map.empty[nir.Local, nir.Val.Local]
+
+    def genLambdaOp(
+        buf: nir.InstructionBuilder,
+        n: nir.Local,
+        op: nir.Op.Lambda
+    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+      val nir.Op.Lambda(desc, impl, captures) = op
+      val cls = meta.lambdaClass(desc, impl.name)
+      def initFields(obj: nir.Val.Local, isStackAlloc: Boolean): Unit = {
+        if (linker.LambdaClasses.usesImplField(cls))
+          genFieldstoreOp(
+            buf,
+            fresh(),
+            nir.Op.Fieldstore(nir.Type.Ptr, obj, desc.implField, impl),
+            forceStackAlloc = isStackAlloc
+          )
+        desc.captureTypes.zip(desc.captureFields).zip(captures).foreach {
+          case ((ty, fld), value) =>
+            genFieldstoreOp(
+              buf,
+              fresh(),
+              nir.Op.Fieldstore(ty, obj, fld, value),
+              forceStackAlloc = isStackAlloc
+            )
+        }
+      }
+      def heapAlloc(result: nir.Local): Unit = {
+        genClassallocOp(buf, result, nir.Op.Classalloc(cls.name, None))
+        initFields(nir.Val.Local(result, cls.ty), isStackAlloc = false)
+        // Publish the implementation pointer, captures follow final fields semantics
+        if (meta.platform.isMultithreadingEnabled &&
+            (linker.LambdaClasses.usesImplField(cls) || config.semanticsConfig.finalFields.isStrict))
+          buf.fence(nir.MemoryOrder.Release)
+      }
+      // Header and fields are reinitialized, the previous lambda in the slot is dead
+      def stackAlloc(slot: nir.Val.Local, result: nir.Local): Unit = {
+        buf.let(nir.Op.Store(meta.headerWordType, slot, meta.staticHeaderWord(cls)), unwind)
+        if (meta.usesLockWords) {
+          val path = Seq(zero, nir.Val.Int(meta.layouts.Object.ObjectHeaderIdx), nir.Val.Int(meta.layouts.ObjectHeader.LockWordIdx))
+          val lockWord = buf.let(nir.Op.Elem(meta.layout(cls).struct, slot, path), unwind)
+          buf.let(nir.Op.Store(nir.Type.Ptr, lockWord, nir.Val.Null), unwind)
+        }
+        genConvOp(buf, result, nir.Op.Conv(nir.Conv.Bitcast, cls.ty, slot))
+        helixStackallocAliases += result
+        initFields(nir.Val.Local(result, cls.ty), isStackAlloc = true)
+      }
+      (lambdaStackSlots.get(n), impl.name) match {
+        case (Some(slot), _) if !meta.usesMultiShotContinuations => stackAlloc(slot, n)
+        case (Some(slot), _)                                     =>
+          // Multi-shot continuations relocate frames, allocate on the heap there
+          val inBoundary = buf.call(ContinuationInBoundarySig, ContinuationInBoundary, Nil, unwind)
+          val isInBoundary = buf.comp(nir.Comp.Ine, nir.Type.Int, inBoundary, zero, unwind)
+          val heapL, stackL, mergeL, heapObj, stackObj = fresh()
+          buf.branch(isInBoundary, nir.Next(heapL), nir.Next(stackL))
+          buf.label(heapL)
+          heapAlloc(heapObj)
+          buf.jump(nir.Next.Label(mergeL, Seq(nir.Val.Local(heapObj, cls.ty))))
+          buf.label(stackL)
+          stackAlloc(slot, stackObj)
+          buf.jump(nir.Next.Label(mergeL, Seq(nir.Val.Local(stackObj, cls.ty))))
+          buf.label(mergeL, Seq(nir.Val.Local(n, cls.ty)))
+        case (None, implName: nir.Global.Member) if captures.isEmpty =>
+          // Statically allocated instance, see Generate.genLambdaInstances
+          val instance = nir.LambdaDescriptor.constantInstance(implName)
+          val value = nir.Val.Global(instance, nir.Type.Ptr)
+          buf.let(n, copyOrNamedValue(n, cls.ty, value), unwind)
+        case _ => heapAlloc(n)
+      }
+    }
+
     def genConvOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
@@ -4009,6 +4096,10 @@ private[scalanative] object Lower {
   val allocSmallName = Extern("scalanative_GC_alloc_small")
   val alloc = nir.Val.Global(allocSmallName, allocSig)
 
+  val ContinuationInBoundaryName = Extern("scalanative_continuation_in_boundary")
+  val ContinuationInBoundarySig = nir.Type.Function(Nil, nir.Type.Int)
+  val ContinuationInBoundary = nir.Val.Global(ContinuationInBoundaryName, nir.Type.Ptr)
+
   val largeAllocName = Extern("scalanative_GC_alloc_large")
   val largeAlloc = nir.Val.Global(largeAllocName, allocSig)
 
@@ -4337,6 +4428,7 @@ private[scalanative] object Lower {
     def externDecl(name: nir.Global.Member, signature: nir.Type.Function) = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), name, signature)
     buf += externDecl(allocSmallName, allocSig)
     buf += externDecl(largeAllocName, allocSig)
+    buf += externDecl(ContinuationInBoundaryName, ContinuationInBoundarySig)
     buf += externDecl(dyndispatchName, dyndispatchSig)
     buf += externDecl(ItableFindName, ItableFindSig)
     buf += externDecl(throwName, throwSig)
