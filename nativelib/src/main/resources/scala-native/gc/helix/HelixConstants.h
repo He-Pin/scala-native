@@ -118,6 +118,17 @@
 #define HELIX_CYCLE_PIN_YOUNG ((uint8_t)0x1U)
 #define HELIX_CYCLE_PIN_OLD_GROUP ((uint8_t)0x2U)
 
+// Physical page decay states for FREE regions (stored in
+// HelixRegion.decayState; preserves sizeof(HelixRegion) == 64):
+//   DIRTY -> hot physical pages (may contain stale non-zero bytes)
+//   MUZZY -> lazily advised reusable (Linux MADV_FREE / macOS
+//            MADV_FREE_REUSABLE / Windows MEM_RESET; preserves dirtyLimit)
+//   CLEAN -> OS-zeroed unbacked pages (fresh or Linux MADV_DONTNEED;
+//            dirtyLimit == base)
+#define HELIX_REGION_DECAY_DIRTY ((uint8_t)0U)
+#define HELIX_REGION_DECAY_MUZZY ((uint8_t)1U)
+#define HELIX_REGION_DECAY_CLEAN ((uint8_t)2U)
+
 // Dual-domain evacuation abort isolation (YOUNG vs OLD CSet).
 #define HELIX_EVAC_DOMAIN_YOUNG 0U
 #define HELIX_EVAC_DOMAIN_OLD 1U

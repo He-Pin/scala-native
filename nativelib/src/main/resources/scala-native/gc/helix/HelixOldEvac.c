@@ -100,17 +100,20 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
         }
     }
 
-    // Prune dead specialObjects (BlobArrays / ObjectTracer owners).
+    // Prune dead specialObjects (BlobArrays / ObjectTracer owners) and resumed
+    // one-shot virtual-thread SuspendedStacks whose `stacks` field is NULL.
     mutex_lock(&heap->specialObjectsLock);
     size_t writeIdx = 0;
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         Object *obj = heap->specialObjects[i];
         if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
-            HelixCollector_IsObjectLiveAfterOldMark(heap, obj)) {
+            HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
+            !helixIsResumedObjectTracerOwner(obj)) {
             heap->specialObjects[writeIdx++] = obj;
         }
     }
     heap->specialObjectCount = writeIdx;
+    HelixHeap_ShrinkSpecialObjectsLocked(heap);
     mutex_unlock(&heap->specialObjectsLock);
 }
 
@@ -1348,6 +1351,11 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     atomic_store_explicit(&heap->estimatedOldGcNs, nextEstNs,
                           memory_order_relaxed);
 
+    // Hold youngGcBlocked while shrinking free tail regions so no co-running
+    // Young GC observes a concurrently shrinking committedRegions limit.
+    atomic_store_explicit(&heap->youngGcBlocked, true, memory_order_seq_cst);
+    helix_waitYoungGcIdle(heap, callerIsMutator);
+    HelixHeap_TryShrinkTail(heap);
     helix_updateOldTriggerAfterMajorGC(heap);
 
     atomic_fetch_add_explicit(&heap->oldGcCount, 1, memory_order_relaxed);
@@ -1357,20 +1365,28 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     // reclaiming Old regions.
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
     atomic_store_explicit(&heap->oldGcActive, false, memory_order_release);
+    atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     HelixHeap_NotifyGcProgress(heap);
 
     MemoryPools_afterCollection();
     jmx_stats_record_collection(cycleStartNs, endNs);
 
     mutex_unlock(&heap->gcCycleLock);
+    HelixHeap_DecayFreeRegionsMode(heap, true);
 
     HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
 
-    GC_LOG_DEBUG("Helix Old GC #%llu: groups=%u, emptyReclaimed=%u, "
-                 "groupReclaimed=%u in %.2fms",
-                 (unsigned long long)atomic_load(&heap->oldGcCount),
-                 heap->groupPlan.groupCount, emptyReclaimed,
-                 groupReclaimedTotal, elapsedSec * 1000.0);
+    GC_LOG_DEBUG(
+        "Helix Old GC #%llu: groups=%u, emptyReclaimed=%u, "
+        "groupReclaimed=%u in %.2fms (y=%u o=%u h=%u free=%u comm=%u)",
+        (unsigned long long)atomic_load(&heap->oldGcCount),
+        heap->groupPlan.groupCount, emptyReclaimed, groupReclaimedTotal,
+        elapsedSec * 1000.0,
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed),
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed),
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed),
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed),
+        HelixHeap_CommittedRegions(heap));
     return true;
 }
 

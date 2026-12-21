@@ -572,6 +572,9 @@ void helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
                               HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
             continue;
         }
+        if (helixIsResumedObjectTracerOwner(obj)) {
+            continue;
+        }
         helix_scanObjectConservativeFields(heap, obj, pinRegions, true, false,
                                            filter, filterGroupId, onObj,
                                            userCtx);
@@ -591,20 +594,25 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
         if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
             continue;
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        Object *resolved = NULL;
         if (heap->csetTable[rIdx] == csetTag) {
             uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
             if (HelixObject_IsForwardedWord(h)) {
-                heap->specialObjects[writeIdx++] = HelixObject_ForwardedAddr(h);
+                resolved = HelixObject_ForwardedAddr(h);
             } else if (!pruneUnforwarded ||
                        HelixRegion_IsPinned(&heap->regions[rIdx])) {
-                heap->specialObjects[writeIdx++] = obj;
+                resolved = obj;
             }
             // Else: unforwarded in unpinned CSet region being freed -> dead!
         } else {
-            heap->specialObjects[writeIdx++] = obj;
+            resolved = obj;
+        }
+        if (resolved != NULL && !helixIsResumedObjectTracerOwner(resolved)) {
+            heap->specialObjects[writeIdx++] = resolved;
         }
     }
     heap->specialObjectCount = writeIdx;
+    HelixHeap_ShrinkSpecialObjectsLocked(heap);
     mutex_unlock(&heap->specialObjectsLock);
 }
 
@@ -1419,6 +1427,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
     atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_relaxed);
+    HelixHeap_TryShrinkTail(heap);
     helix_updateOldTriggerAfterMajorGC(heap);
 
     uint64_t endNs = Time_current_nanos();
@@ -1429,6 +1438,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixSynchronizer_Release(callerIsMutator);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     mutex_unlock(&heap->gcCycleLock);
+    HelixHeap_DecayFreeRegionsMode(heap, true);
     HelixHeap_NotifyGcProgress(heap);
 
     HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);

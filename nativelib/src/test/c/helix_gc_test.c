@@ -5,6 +5,7 @@
 
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -5042,6 +5043,8 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
     HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&root->next,
                                 sizeof(uintptr_t));
     HelixCollector_CollectYoung(&helixHeap, true);
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
 
     fflush(stdout);
     pid_t pid = fork();
@@ -5148,7 +5151,10 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
     }
 
     int status = 0;
-    pid_t waited = waitpid(pid, &status, 0);
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
     assert(waited == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(root->id == 99001 && root->next->id == 99002);
@@ -5354,7 +5360,10 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
     }
 
     int status = 0;
-    pid_t waited = waitpid(pid, &status, 0);
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
     assert(waited == pid);
     if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
         fprintf(stderr, "child failed: exited=%d code=%d signaled=%d sig=%d\n",
@@ -5569,12 +5578,17 @@ static NOINLINE void test_simd_swar_cards_and_active_prefix_sweep(void) {
 typedef struct Test34OldDriverArgs {
     atomic_bool *stopFlag;
     atomic_int *oldCyclesDone;
+    atomic_int *mutatorsReady;
     int maxCycles;
     uint64_t preemptBefore;
 } Test34OldDriverArgs;
 
 static void *test34OldDriverThread(void *raw) {
     Test34OldDriverArgs *a = (Test34OldDriverArgs *)raw;
+    while (atomic_load_explicit(a->mutatorsReady, memory_order_acquire) < 2) {
+        scalanative_GC_yield();
+        thread_yield();
+    }
     for (int i = 0; i < a->maxCycles; i++) {
         HelixCollector_CollectOld(&helixHeap, true);
         atomic_fetch_add_explicit(a->oldCyclesDone, 1, memory_order_release);
@@ -5590,6 +5604,7 @@ static void *test34OldDriverThread(void *raw) {
 
 typedef struct Test34MutatorArgs {
     atomic_bool *stopFlag;
+    atomic_int *mutatorsReady;
     _Atomic(uintptr_t) *oldTargets;
     size_t oldTargetCount;
     _Atomic(uintptr_t) *sharedYoungSlots;
@@ -5599,6 +5614,7 @@ typedef struct Test34MutatorArgs {
 
 static void *test34MutatorThread(void *raw) {
     Test34MutatorArgs *a = (Test34MutatorArgs *)raw;
+    atomic_fetch_add_explicit(a->mutatorsReady, 1, memory_order_release);
     uint64_t iter = 0;
     while (!atomic_load_explicit(a->stopFlag, memory_order_acquire)) {
         // Allocate Young burst and link bidirectionally with Old Group targets
@@ -6069,12 +6085,16 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
 
     atomic_bool stopFlag = false;
     atomic_int oldCyclesDone = 0;
-    Test34OldDriverArgs drvArgs = {&stopFlag, &oldCyclesDone, 8, preemptBefore};
+    atomic_int mutatorsReady = 0;
+    Test34OldDriverArgs drvArgs = {&stopFlag, &oldCyclesDone, &mutatorsReady, 8,
+                                   preemptBefore};
     _Atomic(uintptr_t) *sharedSlots =
         (_Atomic(uintptr_t) *)(sharedYoungArr + 1);
     Test34MutatorArgs mArgs[2] = {
-        {&stopFlag, oldSlots, nLiveOld, sharedSlots, nSharedYoung, 1},
-        {&stopFlag, oldSlots, nLiveOld, sharedSlots, nSharedYoung, 2},
+        {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
+         nSharedYoung, 1},
+        {&stopFlag, &mutatorsReady, oldSlots, nLiveOld, sharedSlots,
+         nSharedYoung, 2},
     };
 
     pthread_t drvTh, mTh[2];
@@ -6290,6 +6310,161 @@ test_two_gear_cursor_and_humongous_work_span_balance(void) {
            totalScanned, workersWithWork, (double)ifPermille / 1000.0);
 }
 
+// =============================================================================
+// Test 36: Resumed SuspendedStacks Pruning, Table Shrinking, Two-Stage Decay,
+//          and Tail Heap Shrink + Safe Re-Grow Zeroing
+// =============================================================================
+static NOINLINE void test_resumed_vt_prune_table_shrink_and_tail_decay(void) {
+    printf("[Test 36] Resumed VT SpecialObjects Pruning, Table Shrink & Tail "
+           "Decay/Shrink...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // 1. Register 600 mock SuspendedStacks owners (some kept live in Old, some
+    //    resumed by clearing fields[0] = NULL), verifying resumed zombies in
+    //    Old are pruned immediately on the next Young GC and specialObjectCap
+    //    shrinks back down!
+    static _Atomic(uintptr_t) vtHoldersRoot = 0;
+    scalanative_GC_add_roots(&vtHoldersRoot, &vtHoldersRoot + 1);
+    const size_t nVts = 600U;
+    ArrayHeader *holders = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, nVts, sizeof(uintptr_t));
+    scalanative_GC_helix_pin(holders);
+    helixStoreRef(&vtHoldersRoot, holders);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(holders + 1);
+
+    MockCapturedStack dummyStack;
+    memset(&dummyStack, 0, sizeof(dummyStack));
+    dummyStack.capturedIn = scalanative_GC_completed_mark_cycle();
+
+    for (size_t i = 0; i < nVts; i++) {
+        MockSuspendedStacks *owner =
+            (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                suspendedStacksRtti, sizeof(MockSuspendedStacks));
+        owner->capturedStackBuf = (void *)&dummyStack;
+        scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                                   mockVThreadStackTracer);
+        helixStoreRef(&slots[i], owner);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    // Promote all 600 owners to Old so Young GC will NOT reclaim their regions.
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    size_t peakSpecCap = helixHeap.specialObjectCap;
+    assert(helixHeap.specialObjectCount >= nVts);
+    assert(peakSpecCap >= 512U);
+
+    // Resume 595 of the 600 Old SuspendedStacks (fields[0] = NULL); keep 5
+    // live.
+    for (size_t i = 0; i < nVts - 5U; i++) {
+        MockSuspendedStacks *owner =
+            (MockSuspendedStacks *)helixLoadRef(&slots[i]);
+        assert(owner != NULL);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&owner->capturedStackBuf, 0,
+                              memory_order_release);
+    }
+    // Allocate a Young object so Young GC has csetCount >= 1.
+    (void)allocNode(360001ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+
+    // All 595 resumed Old zombies must be pruned immediately & capacity shrunk!
+    assert(helixHeap.specialObjectCount <= 64U);
+    assert(helixHeap.specialObjectCap < peakSpecCap);
+
+    // Release remaining 5 owners too.
+    for (size_t i = nVts - 5U; i < nVts; i++) {
+        MockSuspendedStacks *owner =
+            (MockSuspendedStacks *)helixLoadRef(&slots[i]);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&owner->capturedStackBuf, 0,
+                              memory_order_release);
+    }
+    atomic_store_explicit(&vtHoldersRoot, 0, memory_order_release);
+    scalanative_GC_remove_roots(&vtHoldersRoot, &vtHoldersRoot + 1);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // 2. WeakSlotRegions capacity must shrink after burst unregistration.
+    void *dummySlots[128];
+    memset(dummySlots, 0, sizeof(dummySlots));
+    for (size_t i = 0; i < 128U; i++) {
+        assert(HelixHeap_RegisterWeakSlots(&helixHeap, &dummySlots[i], 1));
+    }
+    size_t peakWeakCap = helixHeap.weakSlotRegionCap;
+    assert(peakWeakCap >= 128U);
+    for (size_t i = 0; i < 128U; i++) {
+        HelixHeap_UnregisterWeakSlots(&helixHeap, &dummySlots[i]);
+    }
+    assert(helixHeap.weakSlotRegionCount == 0U);
+    assert(helixHeap.weakSlotRegionCap < peakWeakCap);
+
+    // 3. Grow heap past minHeapSize, dirty high-tail regions with 0xCC,
+    // collect,
+    //    shrink committedRegions via HelixHeap_TryShrinkTail, decay remaining
+    //    free regions, then re-grow and verify 100% zeroed memory!
+    quiesceBgGcBegin();
+    uint32_t minKeep =
+        (uint32_t)(helixHeap.minHeapSize >> helixHeap.regionShift);
+    uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
+    if (curComm < minKeep + 24U && curComm < helixHeap.maxRegions) {
+        assert(HelixHeap_TryGrow(&helixHeap, minKeep + 24U - curComm));
+    }
+    uint32_t grownComm = HelixHeap_CommittedRegions(&helixHeap);
+    assert(grownComm > minKeep);
+
+    // Dirty the top 8 tail regions directly via alloc + fill + free so they
+    // carry non-zero dirtyLimit > base before tail shrinking!
+    uint32_t dirtyIds[8];
+    uint32_t dirtyCount = 0;
+    for (uint32_t i = 0; i < 8U; i++) {
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+        if (r == NULL)
+            break;
+        uintptr_t base =
+            HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, r->id);
+        memset((void *)base, 0xCC, 65536U);
+        atomic_store_explicit(&r->top, base + 65536U, memory_order_release);
+        dirtyIds[dirtyCount++] = r->id;
+    }
+    for (uint32_t i = 0; i < dirtyCount; i++) {
+        HelixHeap_FreeRegion(&helixHeap, dirtyIds[i]);
+    }
+
+    // Two-stage decay + tail shrink must lower committedRegions cleanly.
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+    uint32_t shrank = HelixHeap_TryShrinkTail(&helixHeap);
+    uint32_t postShrinkComm = HelixHeap_CommittedRegions(&helixHeap);
+    assert(shrank > 0U);
+    assert(postShrinkComm == grownComm - shrank);
+    assert(postShrinkComm >= minKeep);
+
+    // Re-grow back to grownComm: highWaterCommitted must preserve dirtyLimit &
+    // decayState so newly allocated ByteArrays from re-grown tail are 100%
+    // zero!
+    assert(HelixHeap_TryGrow(&helixHeap, shrank));
+    assert(HelixHeap_CommittedRegions(&helixHeap) == grownComm);
+    quiesceBgGcEnd();
+
+    for (int i = 0; i < 64; i++) {
+        ArrayHeader *arr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 16384, 1);
+        uint8_t *bytes = (uint8_t *)(arr + 1);
+        for (int b = 0; b < 16384; b += 64) {
+            assert(bytes[b] == 0);
+        }
+    }
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  PASS (resumed VT specCap %zu->%zu, weakCap %zu->%zu, "
+           "tailShrink %u->%u regions + safe re-grow zeroing verified)\n",
+           peakSpecCap, helixHeap.specialObjectCap, peakWeakCap,
+           helixHeap.weakSlotRegionCap, grownComm, postShrinkComm);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -6363,6 +6538,7 @@ int main(void) {
     test_simd_swar_cards_and_active_prefix_sweep();
     test_preemptive_old_phase4_fullcore_young_gc();
     test_two_gear_cursor_and_humongous_work_span_balance();
+    test_resumed_vt_prune_table_shrink_and_tail_decay();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

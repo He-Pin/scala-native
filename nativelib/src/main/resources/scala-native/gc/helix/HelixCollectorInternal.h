@@ -529,6 +529,25 @@ static INLINE bool isYoungRegionState(HelixRegionState st) {
     return st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR;
 }
 
+// One-shot virtual-thread SuspendedStacks (`RTTI_FLAG_HAS_OBJECT_TRACER`)
+// initializes its sole field `stacks` (`fields[0]`) to non-NULL before calling
+// `scalanative_GC_trace_owned`, and `scalanative_continuation_oneshot_resume`
+// clears `*stacks = NULL` upon resume. Once cleared it owns no suspended
+// stacks and can be pruned immediately from `specialObjects` even if tenured
+// to Old or residing in a pinned Young region.
+static inline bool helixIsResumedObjectTracerOwner(const Object *obj) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+        return false;
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (!Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
+        HelixObject_IsIntrinsicPinned(rtti)) {
+        return false;
+    }
+    return atomic_load_explicit((_Atomic(uintptr_t) *)&obj->fields[0],
+                                memory_order_acquire) == 0U;
+}
+
 typedef enum HelixMutatorGcOp {
     HELIX_GC_OP_YOUNG = 0,
     HELIX_GC_OP_OLD = 1,

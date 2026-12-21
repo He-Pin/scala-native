@@ -367,6 +367,28 @@ static void initRegionDescriptor(HelixHeap *heap, uint32_t i) {
     r->nextFree = UINT32_MAX;
     atomic_init(&r->dirtyLimit, base);
     atomic_init(&r->bitmapState, HELIX_BM_FULL);
+    r->decayState = HELIX_REGION_DECAY_CLEAN;
+}
+
+static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
+    HelixRegion *r = &heap->regions[i];
+    r->id = i;
+    atomic_store_explicit(&r->state, HELIX_REGION_FREE, memory_order_relaxed);
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+    atomic_store_explicit(&r->top, base, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_relaxed);
+    atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->age, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->idleCycles = 0;
+    r->humongousSpan = 1;
+    r->nextFree = UINT32_MAX;
+    // Preserve r->dirtyLimit and r->decayState across tail-shrink + re-grow so
+    // macOS/Windows MADV_FREE_REUSABLE/MEM_RESET pages still zero dirty bytes
+    // and restore footprint accounting on reuse.
+    atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_relaxed);
 }
 
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
@@ -424,6 +446,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->cardCount = cardCount;
     heap->spanCount = spanCount;
     atomic_init(&heap->committedRegions, initRegions);
+    heap->highWaterCommitted = initRegions;
     heap->heapMaxBytes = maxHeapSize;
     atomic_init(&heap->heapCommittedBytes, minHeapSize);
     heap->minHeapSize = minHeapSize;
@@ -901,12 +924,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
 // =============================================================================
 // Region Pool Operations & Heap Growth
 // =============================================================================
-bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
-    mutex_lock(&heap->regionLock);
+static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions) {
     uint32_t cur =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     if (cur >= heap->maxRegions) {
-        mutex_unlock(&heap->regionLock);
         return false;
     }
     uint32_t add = additionalRegions;
@@ -914,14 +935,12 @@ bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
         add = heap->maxRegions - cur;
     }
     if (add == 0) {
-        mutex_unlock(&heap->regionLock);
         return false;
     }
 #ifdef _WIN32
     uintptr_t commitStart =
         HelixRegion_Base(heap->heapBase, heap->regionShift, cur);
     if (!memoryCommit((void *)commitStart, (size_t)add * heap->regionSize)) {
-        mutex_unlock(&heap->regionLock);
         return false;
     }
     // Commit metadata slices for [cur, cur + add) before exposing the new
@@ -937,11 +956,19 @@ bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
     mutex_unlock(&heap->metadataLock);
 #endif
     for (int64_t i = (int64_t)(cur + add) - 1; i >= (int64_t)cur; i--) {
-        initRegionDescriptor(heap, (uint32_t)i);
-        heap->regions[i].nextFree = heap->freeListHead;
-        heap->freeListHead = (uint32_t)i;
+        uint32_t idx = (uint32_t)i;
+        if (idx < heap->highWaterCommitted) {
+            reinitShrunkRegionDescriptor(heap, idx);
+        } else {
+            initRegionDescriptor(heap, idx);
+        }
+        heap->regions[idx].nextFree = heap->freeListHead;
+        heap->freeListHead = idx;
     }
     uint32_t nextCommitted = cur + add;
+    if (nextCommitted > heap->highWaterCommitted) {
+        heap->highWaterCommitted = nextCommitted;
+    }
     size_t nextBytes = (size_t)nextCommitted * heap->regionSize;
     atomic_store_explicit(&heap->heapCommittedBytes, nextBytes,
                           memory_order_release);
@@ -949,10 +976,16 @@ bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
                           memory_order_release);
     atomic_fetch_add_explicit(&heap->freeRegionCount, add,
                               memory_order_release);
-    mutex_unlock(&heap->regionLock);
     GC_LOG_DEBUG("Helix GC: grew heap by %u regions (committed=%zuMB)", add,
                  nextBytes / (1024 * 1024));
     return true;
+}
+
+bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
+    mutex_lock(&heap->regionLock);
+    bool ok = tryGrowLocked(heap, additionalRegions);
+    mutex_unlock(&heap->regionLock);
+    return ok;
 }
 
 static inline void helixRegionRaiseDirtyLimit(HelixRegion *r, uintptr_t limit) {
@@ -1002,115 +1035,301 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                   memory_order_relaxed);
 }
 
-void HelixHeap_DecayFreeRegions(HelixHeap *heap) {
+static uint32_t helixComputeDecayWarmFloor(const HelixHeap *heap,
+                                           bool aggressive) {
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
-    uint32_t warmFloor = committed / 3U;
-    if (warmFloor < minKeep)
-        warmFloor = minKeep;
-
-    uint32_t batch[16];
-    uint32_t batchCount = 0;
-
-    mutex_lock(&heap->regionLock);
-    uint32_t avail =
-        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    uint32_t *link = &heap->freeListHead;
-    while (*link != UINT32_MAX) {
-        uint32_t id = *link;
-        HelixRegion *r = &heap->regions[id];
-        if (r->idleCycles < 255U)
-            r->idleCycles++;
-        uintptr_t base =
-            HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
-        uintptr_t dirty =
-            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
-        if (batchCount < 16U && avail - batchCount > warmFloor &&
-            r->idleCycles >= 2U && dirty > base) {
-            *link = r->nextFree;
-            r->nextFree = UINT32_MAX;
-            batch[batchCount++] = id;
-        } else {
-            link = &r->nextFree;
-        }
+    uint32_t usedR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    if (aggressive) {
+        uint32_t floor = (usedR >> 1) + 4U;
+        if (floor < 4U)
+            floor = 4U;
+        if (floor > minKeep)
+            floor = minKeep;
+        return floor;
     }
-    if (batchCount > 0U) {
-        atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
-                                  memory_order_relaxed);
+    uint32_t floor = usedR + (usedR >> 1) + 8U;
+    uint32_t halfMin = minKeep >> 1;
+    if (halfMin < 8U)
+        halfMin = 8U;
+    if (floor < halfMin)
+        floor = halfMin;
+    if (committed > minKeep && floor > committed / 2U) {
+        floor = committed / 2U;
     }
-    mutex_unlock(&heap->regionLock);
-
-    if (batchCount == 0U)
-        return;
-
-    for (uint32_t i = 0; i < batchCount; i++) {
-        uint32_t id = batch[i];
-        HelixRegion *r = &heap->regions[id];
-        uintptr_t base =
-            HelixRegion_Base(heap->heapBase, heap->regionShift, id);
-        uintptr_t dirty =
-            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
-        if (dirty > base) {
-            size_t len = (size_t)(dirty - base);
-#if defined(__linux__)
-            if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
-                atomic_store_explicit(&r->dirtyLimit, base,
-                                      memory_order_relaxed);
-            }
-#elif defined(__APPLE__)
-            (void)madvise((void *)base, len, MADV_FREE);
-#elif defined(_WIN32)
-            (void)VirtualAlloc((void *)base, len, MEM_RESET, PAGE_READWRITE);
-#endif
-        }
-        r->idleCycles = 0;
-    }
-
-    // Re-attach cooled regions at the tail of the free list so LIFO allocations
-    // prefer hot physical regions first.
-    mutex_lock(&heap->regionLock);
-    uint32_t *tail = &heap->freeListHead;
-    while (*tail != UINT32_MAX) {
-        tail = &heap->regions[*tail].nextFree;
-    }
-    for (uint32_t i = 0; i < batchCount; i++) {
-        uint32_t id = batch[i];
-        heap->regions[id].nextFree = UINT32_MAX;
-        *tail = id;
-        tail = &heap->regions[id].nextFree;
-    }
-    atomic_fetch_add_explicit(&heap->freeRegionCount, batchCount,
-                              memory_order_release);
-    mutex_unlock(&heap->regionLock);
+    return floor;
 }
+
+static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
+                                    bool aggressive) {
+    HelixRegion *r = &heap->regions[id];
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+    uintptr_t dirty =
+        atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+    if (dirty <= base) {
+        r->decayState = HELIX_REGION_DECAY_CLEAN;
+        r->idleCycles = 0;
+        return;
+    }
+    size_t len = (size_t)(dirty - base);
+#if defined(__linux__)
+    if (aggressive || r->decayState == HELIX_REGION_DECAY_MUZZY) {
+        if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
+            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
+            r->decayState = HELIX_REGION_DECAY_CLEAN;
+        }
+    } else {
+#ifdef MADV_FREE
+        if (madvise((void *)base, len, MADV_FREE) == 0) {
+            r->decayState = HELIX_REGION_DECAY_MUZZY;
+        } else if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
+            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
+            r->decayState = HELIX_REGION_DECAY_CLEAN;
+        }
+#else
+        if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
+            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
+            r->decayState = HELIX_REGION_DECAY_CLEAN;
+        }
+#endif
+    }
+#elif defined(__APPLE__)
+    (void)aggressive;
+    if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+        // MADV_FREE_REUSABLE immediately lowers macOS phys_footprint/RSS while
+        // preserving dirtyLimit so reuse still zeroes unpurged bytes.
+        if (madvise((void *)base, len, MADV_FREE_REUSABLE) == 0) {
+            r->decayState = HELIX_REGION_DECAY_MUZZY;
+        }
+    }
+#elif defined(_WIN32)
+    (void)aggressive;
+    if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+        if (VirtualAlloc((void *)base, len, MEM_RESET, PAGE_READWRITE) !=
+            NULL) {
+            r->decayState = HELIX_REGION_DECAY_MUZZY;
+        }
+    }
+#else
+    (void)aggressive;
+    (void)len;
+#endif
+    r->idleCycles = 0;
+}
+
+bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
+    uint32_t warmFloor = helixComputeDecayWarmFloor(heap, false);
+    uint32_t dirtyCount = 0U;
+    bool hasMuzzy = false;
+
+    mutex_lock(&heap->regionLock);
+    uint32_t id = heap->freeListHead;
+    while (id != UINT32_MAX) {
+        HelixRegion *r = &heap->regions[id];
+        if (r->decayState == HELIX_REGION_DECAY_DIRTY) {
+            uintptr_t base =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+            if (atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed) >
+                base) {
+                dirtyCount++;
+                if (dirtyCount > warmFloor) {
+                    mutex_unlock(&heap->regionLock);
+                    return true;
+                }
+            }
+        }
+#if defined(__linux__)
+        else if (r->decayState == HELIX_REGION_DECAY_MUZZY) {
+            hasMuzzy = true;
+        }
+#endif
+        id = r->nextFree;
+    }
+    mutex_unlock(&heap->regionLock);
+    return hasMuzzy;
+}
+
+void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
+    if (!aggressive &&
+        atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
+        return;
+    }
+    uint32_t warmFloor = helixComputeDecayWarmFloor(heap, aggressive);
+    uint32_t maxBatch = aggressive ? 64U : 16U;
+    uint32_t maxPasses =
+        aggressive ? (HelixHeap_CommittedRegions(heap) / 64U + 1U) : 1U;
+    uint32_t minSafeFree = HelixHeap_MinFreeReserveRegions(heap) + 4U;
+
+    for (uint32_t pass = 0; pass < maxPasses; pass++) {
+        uint32_t batch[64];
+        uint32_t batchCount = 0;
+        uint32_t hotDirtySeen = 0;
+
+        mutex_lock(&heap->regionLock);
+        uint32_t avail =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        uint32_t *link = &heap->freeListHead;
+        while (*link != UINT32_MAX) {
+            uint32_t id = *link;
+            HelixRegion *r = &heap->regions[id];
+            uintptr_t base =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+            uintptr_t dirty =
+                atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+            bool canUnlink =
+                batchCount < maxBatch && (avail - batchCount > minSafeFree);
+            bool pick = false;
+
+            if (r->decayState == HELIX_REGION_DECAY_DIRTY) {
+                if (dirty <= base) {
+                    r->decayState = HELIX_REGION_DECAY_CLEAN;
+                    r->idleCycles = 0;
+                } else if (hotDirtySeen < warmFloor) {
+                    hotDirtySeen++;
+                } else {
+                    if (r->idleCycles < 255U)
+                        r->idleCycles++;
+                    if (canUnlink && (aggressive || r->idleCycles >= 1U)) {
+                        pick = true;
+                    }
+                }
+            }
+#if defined(__linux__)
+            else if (r->decayState == HELIX_REGION_DECAY_MUZZY) {
+                if (dirty <= base) {
+                    r->decayState = HELIX_REGION_DECAY_CLEAN;
+                    r->idleCycles = 0;
+                } else {
+                    if (r->idleCycles < 255U)
+                        r->idleCycles++;
+                    if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
+                        pick = true;
+                    }
+                }
+            }
+#endif
+            if (pick) {
+                *link = r->nextFree;
+                r->nextFree = UINT32_MAX;
+                // Mark RECLAIMING while unlocked so AllocHumongousRegions and
+                // TryShrinkTail never claim a region mid-madvise.
+                atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
+                                      memory_order_release);
+                batch[batchCount++] = id;
+            } else {
+                link = &r->nextFree;
+            }
+        }
+        if (batchCount > 0U) {
+            atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
+                                      memory_order_relaxed);
+        }
+        mutex_unlock(&heap->regionLock);
+
+        if (batchCount == 0U)
+            break;
+
+        for (uint32_t i = 0; i < batchCount; i++) {
+            helixReleaseRegionPages(heap, batch[i], aggressive);
+        }
+
+        // Re-attach cooled regions at the tail of the free list so LIFO
+        // allocations prefer hot physical regions first.
+        mutex_lock(&heap->regionLock);
+        uint32_t *tail = &heap->freeListHead;
+        while (*tail != UINT32_MAX) {
+            tail = &heap->regions[*tail].nextFree;
+        }
+        for (uint32_t i = 0; i < batchCount; i++) {
+            uint32_t id = batch[i];
+            HelixRegion *r = &heap->regions[id];
+            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                                  memory_order_release);
+            r->nextFree = UINT32_MAX;
+            *tail = id;
+            tail = &r->nextFree;
+        }
+        atomic_fetch_add_explicit(&heap->freeRegionCount, batchCount,
+                                  memory_order_release);
+        mutex_unlock(&heap->regionLock);
+
+        if (batchCount < maxBatch)
+            break;
+    }
+}
+
+void HelixHeap_DecayFreeRegions(HelixHeap *heap) {
+    HelixHeap_DecayFreeRegionsMode(heap, false);
+}
+
+static void waitBgProgressSlice(HelixHeap *heap, long waitNs);
 
 static HelixRegion *allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
                                     uint8_t age, bool allowReserve,
                                     bool allowGrow) {
+    bool kickOldAfterUnlock = false;
+    bool waitedForYoung = false;
+retry_alloc_region:
     mutex_lock(&heap->regionLock);
     uint32_t freeCount =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t minFree =
         allowReserve ? 0U : HelixHeap_MinFreeReserveRegions(heap);
     if (freeCount <= minFree || heap->freeListHead == UINT32_MAX) {
-        mutex_unlock(&heap->regionLock);
         if (!allowGrow) {
+            mutex_unlock(&heap->regionLock);
             return NULL;
         }
-        // Attempt heap growth before giving up.
-        uint32_t curCommitted = HelixHeap_CommittedRegions(heap);
+        uint32_t curCommitted =
+            atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+        uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+        // When an ephemeral workload (<35% survival) has already grown past
+        // 2x initial heap and a Young GC is already in flight (about to free
+        // dozens of regions within a few ms), wait one bounded slice outside
+        // regionLock before expanding committedRegions by +25% so high-rate
+        // burst churn (e.g. 1M+ virtual threads) stays flat in RSS instead of
+        // ratcheting heap size upward on every Young GC cycle.
+        if (!waitedForYoung && !allowReserve && currentMutatorThread != NULL &&
+            curCommitted >= minKeep * 2U &&
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
+            atomic_load_explicit(&heap->youngSurvivalPermille,
+                                 memory_order_relaxed) < 350ULL) {
+            waitedForYoung = true;
+            mutex_unlock(&heap->regionLock);
+            waitBgProgressSlice(heap, 5000000L);
+            goto retry_alloc_region;
+        }
+        // Grow directly under regionLock so N concurrent mutators hitting an
+        // empty free list perform a single +25% growth instead of a
+        // thundering-herd N-way exponential expansion.
+        uint32_t oldR =
+            atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+            atomic_load_explicit(&heap->humongousRegionCount,
+                                 memory_order_relaxed);
+        if (oldR >= (curCommitted * 40U) / 100U &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+            kickOldAfterUnlock = true;
+        }
         uint32_t growBy = curCommitted / 4U;
         if (growBy < 4U)
             growBy = 4U;
-        if (HelixHeap_TryGrow(heap, growBy)) {
-            mutex_lock(&heap->regionLock);
-            freeCount = atomic_load_explicit(&heap->freeRegionCount,
-                                             memory_order_relaxed);
-            if (freeCount <= minFree || heap->freeListHead == UINT32_MAX) {
-                mutex_unlock(&heap->regionLock);
-                return NULL;
+        if (!tryGrowLocked(heap, growBy)) {
+            mutex_unlock(&heap->regionLock);
+            if (kickOldAfterUnlock) {
+                HelixHeap_RequestAsyncGC(heap, false, true);
             }
-        } else {
+            return NULL;
+        }
+        freeCount =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        if (freeCount <= minFree || heap->freeListHead == UINT32_MAX) {
+            mutex_unlock(&heap->regionLock);
+            if (kickOldAfterUnlock) {
+                HelixHeap_RequestAsyncGC(heap, false, true);
+            }
             return NULL;
         }
     }
@@ -1119,6 +1338,8 @@ static HelixRegion *allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
     HelixRegion *r = &heap->regions[id];
     heap->freeListHead = r->nextFree;
     r->nextFree = UINT32_MAX;
+    uint8_t prevDecay = r->decayState;
+    r->decayState = HELIX_REGION_DECAY_DIRTY;
     atomic_fetch_sub_explicit(&heap->freeRegionCount, 1, memory_order_relaxed);
 
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
@@ -1146,6 +1367,16 @@ static HelixRegion *allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
     }
 
     mutex_unlock(&heap->regionLock);
+    if (UNLIKELY(kickOldAfterUnlock)) {
+        HelixHeap_RequestAsyncGC(heap, false, true);
+    }
+#if defined(__APPLE__)
+    if (prevDecay == HELIX_REGION_DECAY_MUZZY) {
+        (void)madvise((void *)base, heap->regionSize, MADV_FREE_REUSE);
+    }
+#else
+    (void)prevDecay;
+#endif
     return r;
 }
 
@@ -1175,6 +1406,95 @@ static bool removeRangeFromFreeListLocked(HelixHeap *heap, uint32_t startId,
     return removed == span;
 }
 
+uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
+    uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+    uint32_t usedR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t target = usedR * 2U + 8U;
+    if (target < minKeep)
+        target = minKeep;
+
+    // Phase 1: Unlink contiguous FREE tail regions under regionLock and mark
+    // them RECLAIMING without lowering committedRegions yet so any concurrent
+    // TryGrow cannot re-allocate them while backing pages are being advised.
+    mutex_lock(&heap->regionLock);
+    uint32_t oldCommitted =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    if (oldCommitted <= target) {
+        mutex_unlock(&heap->regionLock);
+        return 0U;
+    }
+    uint32_t newCommitted = oldCommitted;
+    while (newCommitted > target) {
+        HelixRegion *r = &heap->regions[newCommitted - 1U];
+        if ((HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed) != HELIX_REGION_FREE ||
+            atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) !=
+                0U ||
+            atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) != 0U) {
+            break;
+        }
+        newCommitted--;
+    }
+    if (newCommitted >= oldCommitted) {
+        mutex_unlock(&heap->regionLock);
+        return 0U;
+    }
+    uint32_t shrinkCount = oldCommitted - newCommitted;
+    removeRangeFromFreeListLocked(heap, newCommitted, shrinkCount);
+    for (uint32_t i = newCommitted; i < oldCommitted; i++) {
+        atomic_store_explicit(&heap->regions[i].state, HELIX_REGION_RECLAIMING,
+                              memory_order_release);
+    }
+    mutex_unlock(&heap->regionLock);
+
+    // Phase 2: Release backing physical pages outside regionLock.
+    for (uint32_t i = newCommitted; i < oldCommitted; i++) {
+        helixReleaseRegionPages(heap, i, true);
+    }
+
+    // Phase 3: Lower committedRegions if no concurrent TryGrow intervened;
+    // otherwise return the cooled regions safely to the tail of freeListHead.
+    mutex_lock(&heap->regionLock);
+    uint32_t curCommitted =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    if (curCommitted == oldCommitted) {
+        for (uint32_t i = newCommitted; i < oldCommitted; i++) {
+            atomic_store_explicit(&heap->regions[i].state, HELIX_REGION_FREE,
+                                  memory_order_release);
+        }
+        size_t nextBytes = (size_t)newCommitted * heap->regionSize;
+        atomic_store_explicit(&heap->heapCommittedBytes, nextBytes,
+                              memory_order_release);
+        atomic_store_explicit(&heap->committedRegions, newCommitted,
+                              memory_order_release);
+        mutex_unlock(&heap->regionLock);
+        GC_LOG_DEBUG("Helix GC: shrank heap tail by %u regions "
+                     "(committed=%zuMB)",
+                     shrinkCount, nextBytes / (1024 * 1024));
+        return shrinkCount;
+    }
+
+    uint32_t *tail = &heap->freeListHead;
+    while (*tail != UINT32_MAX) {
+        tail = &heap->regions[*tail].nextFree;
+    }
+    for (uint32_t i = newCommitted; i < oldCommitted; i++) {
+        HelixRegion *r = &heap->regions[i];
+        atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                              memory_order_release);
+        r->nextFree = UINT32_MAX;
+        *tail = i;
+        tail = &r->nextFree;
+    }
+    atomic_fetch_add_explicit(&heap->freeRegionCount, shrinkCount,
+                              memory_order_release);
+    mutex_unlock(&heap->regionLock);
+    return 0U;
+}
+
 HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
     if (span == 0 || span > heap->maxRegions)
         return NULL;
@@ -1194,8 +1514,13 @@ HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
                 runLen++;
                 if (runLen == span) {
                     removeRangeFromFreeListLocked(heap, runStart, span);
+                    bool anyMuzzy = false;
                     for (uint32_t k = 0; k < span; k++) {
                         HelixRegion *r = &heap->regions[runStart + k];
+                        if (r->decayState == HELIX_REGION_DECAY_MUZZY) {
+                            anyMuzzy = true;
+                        }
+                        r->decayState = HELIX_REGION_DECAY_DIRTY;
                         uintptr_t base = HelixRegion_Base(
                             heap->heapBase, heap->regionShift, r->id);
                         HelixRegionState st = (k == 0)
@@ -1225,6 +1550,17 @@ HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
                     }
                     HelixRegion *head = &heap->regions[runStart];
                     mutex_unlock(&heap->regionLock);
+#if defined(__APPLE__)
+                    if (anyMuzzy) {
+                        uintptr_t startBase = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, runStart);
+                        (void)madvise((void *)startBase,
+                                      (size_t)span * heap->regionSize,
+                                      MADV_FREE_REUSE);
+                    }
+#else
+                    (void)anyMuzzy;
+#endif
                     // Zero any recycled dirty prefixes outside STW and outside
                     // regionLock.
                     for (uint32_t k = 0; k < span; k++) {
@@ -1337,6 +1673,10 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     if (prevTop > regEnd)
         prevTop = regEnd;
     helixRegionRaiseDirtyLimit(r, prevTop);
+    uintptr_t curDirty =
+        atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+    r->decayState =
+        (curDirty > base) ? HELIX_REGION_DECAY_DIRTY : HELIX_REGION_DECAY_CLEAN;
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
@@ -2641,30 +2981,35 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
     return (addr < objAddr + size) ? obj : NULL;
 }
 
-void HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
+bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
     mutex_lock(&heap->specialObjectsLock);
     if (heap->specialObjectCount == heap->specialObjectCap) {
         size_t newCap =
             heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
         Object **items =
             (Object **)realloc(heap->specialObjects, newCap * sizeof(Object *));
-        if (items == NULL)
-            abort();
+        if (items == NULL) {
+            mutex_unlock(&heap->specialObjectsLock);
+            GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
+                         newCap);
+            return false;
+        }
         heap->specialObjects = items;
         heap->specialObjectCap = newCap;
     }
     heap->specialObjects[heap->specialObjectCount++] = obj;
     mutex_unlock(&heap->specialObjectsLock);
+    return true;
 }
 
-void HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
+bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
-        return;
+        return false;
     mutex_lock(&heap->specialObjectsLock);
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i] == obj) {
             mutex_unlock(&heap->specialObjectsLock);
-            return;
+            return true;
         }
     }
     if (heap->specialObjectCount == heap->specialObjectCap) {
@@ -2672,13 +3017,36 @@ void HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
             heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
         Object **items =
             (Object **)realloc(heap->specialObjects, newCap * sizeof(Object *));
-        if (items == NULL)
-            abort();
+        if (items == NULL) {
+            mutex_unlock(&heap->specialObjectsLock);
+            GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
+                         newCap);
+            return false;
+        }
         heap->specialObjects = items;
         heap->specialObjectCap = newCap;
     }
     heap->specialObjects[heap->specialObjectCount++] = obj;
     mutex_unlock(&heap->specialObjectsLock);
+    return true;
+}
+
+void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap) {
+    if (heap->specialObjectCap > 256U &&
+        heap->specialObjectCount * 4U <= heap->specialObjectCap) {
+        size_t targetCap = 256U;
+        while (targetCap < heap->specialObjectCount * 2U) {
+            targetCap *= 2U;
+        }
+        if (targetCap < heap->specialObjectCap) {
+            Object **shrunk = (Object **)realloc(heap->specialObjects,
+                                                 targetCap * sizeof(Object *));
+            if (shrunk != NULL) {
+                heap->specialObjects = shrunk;
+                heap->specialObjectCap = targetCap;
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -2751,6 +3119,18 @@ void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots) {
             heap->weakSlotRegions[i] =
                 heap->weakSlotRegions[--heap->weakSlotRegionCount];
             break;
+        }
+    }
+    if (heap->weakSlotRegionCap > 16U &&
+        heap->weakSlotRegionCount * 4U <= heap->weakSlotRegionCap) {
+        size_t newCap = heap->weakSlotRegionCap / 2U;
+        if (newCap < 16U)
+            newCap = 16U;
+        HelixWeakSlotRegion *shrunk = (HelixWeakSlotRegion *)realloc(
+            heap->weakSlotRegions, newCap * sizeof(HelixWeakSlotRegion));
+        if (shrunk != NULL) {
+            heap->weakSlotRegions = shrunk;
+            heap->weakSlotRegionCap = newCap;
         }
     }
     unlockWeakSlots(heap);

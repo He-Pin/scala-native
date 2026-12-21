@@ -170,6 +170,9 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(size_t) heapCommittedBytes;
     _Atomic(uint32_t) committedRegions;
+    // Highest committedRegions ever reached (protected by regionLock) so
+    // re-growing tail-shrunk regions preserves their dirtyLimit & decayState.
+    uint32_t highWaterCommitted;
     mutex_t regionLock;
     uint32_t freeListHead;
     _Atomic(uint32_t) freeRegionCount;
@@ -530,6 +533,10 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                         HelixRegionState oldState,
                                         HelixRegionState newState);
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
+void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive);
+bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
+uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);
+void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
 void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                                 uint32_t csetCount, uint32_t pinnedYoungCount);
@@ -580,8 +587,8 @@ bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
 bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
                                                       uint32_t regionId,
                                                       const Object *obj);
-void HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj);
-void HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj);
+bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj);
+bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj);
 
 // Returns true if `obj` is a valid published object start.
 // Old, Survivor, and Humongous regions maintain full per-object allocBitmap

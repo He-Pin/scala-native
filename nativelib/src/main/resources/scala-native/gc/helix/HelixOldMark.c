@@ -716,7 +716,8 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             if (obj == NULL ||
                 HelixHeap_FindObjectContainingSTW(heap, (uintptr_t)obj) != obj)
                 continue;
-            if (!HelixCollector_IsObjectLiveAfterOldMark(heap, obj))
+            if (!HelixCollector_IsObjectLiveAfterOldMark(heap, obj) ||
+                helixIsResumedObjectTracerOwner(obj))
                 continue;
             uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
             if (HelixObject_IsForwardedWord(h))

@@ -1496,16 +1496,18 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
 
     // While committed heap is well below maxRegions (growth headroom available,
     // so mutators will not stall on To-Space exhaustion), pace Young GC cleanly
-    // at 50% of committed regions (minimum 8 regions) so high-survival object
-    // graphs do not pay repeated small-nursery evacuation cycles.
+    // at 50% of non-Old available regions (`availR = youngR + freeR`, minimum 8
+    // regions). Using `availR` instead of `committed` prevents promoted Old
+    // regions from pushing `oldR + targetYoungR >= committed` into an infinite
+    // +25% heap-growth loop ahead of `oldTriggerRatio`.
+    uint32_t availR = youngR + freeR;
     if (hasGrowthHeadroom) {
-        uint32_t targetYoungR = committed / 2U;
+        uint32_t targetYoungR = availR / 2U;
         if (targetYoungR < 8U)
             targetYoungR = 8U;
         return youngR >= targetYoungR;
     }
 
-    uint32_t availR = youngR + freeR;
     uint32_t minYoungR = availR / 4U;
     if (minYoungR < 4U)
         minYoungR = 4U;

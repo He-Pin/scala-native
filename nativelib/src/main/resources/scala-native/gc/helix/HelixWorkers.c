@@ -269,10 +269,19 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
 
         if (doYoung) {
             HelixCollector_CollectYoung(heap, false);
+            if (HelixHeap_HasDecayableFreeRegions(heap)) {
+                if (heap->oldBgThreadStarted) {
+                    helix_mutex_lock(&heap->bgLock);
+                    helix_cond_signal(&heap->oldBgWakeCond);
+                    helix_mutex_unlock(&heap->bgLock);
+                } else {
+                    HelixHeap_DecayFreeRegionsMode(heap, false);
+                }
+            }
         }
         if (doOldFallback) {
             HelixCollector_CollectOld(heap, false);
-            HelixHeap_DecayFreeRegions(heap);
+            HelixHeap_DecayFreeRegionsMode(heap, true);
         }
 
         HelixHeap_NotifyGcProgress(heap);
@@ -288,11 +297,38 @@ helixOldBackgroundCoordinator(void *rawArg) {
     HelixHeap_EnsureWorkersForTask(heap, false);
 
     for (;;) {
+        bool doIdleDecay = false;
+        bool hasDecayable = HelixHeap_HasDecayableFreeRegions(heap);
         helix_mutex_lock(&heap->bgLock);
         while (
             !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) &&
             !atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire)) {
-            helix_cond_wait(&heap->oldBgWakeCond, &heap->bgLock);
+            if (hasDecayable) {
+                // Time-driven idle physical-page decay (jemalloc-style): wake
+                // every 1.5s only while excess DIRTY/MUZZY free regions exist;
+                // once fully decayed, fall back to infinite cond_wait (0 CPU).
+                helix_cond_timedwait_ns(&heap->oldBgWakeCond, &heap->bgLock,
+                                        1500000000L);
+                if (!atomic_load_explicit(&heap->bgShutdown,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->bgRequestOld,
+                                          memory_order_acquire)) {
+                    doIdleDecay = true;
+                    break;
+                }
+            } else {
+                helix_cond_wait(&heap->oldBgWakeCond, &heap->bgLock);
+                hasDecayable = false;
+                if (!atomic_load_explicit(&heap->bgShutdown,
+                                          memory_order_acquire) &&
+                    !atomic_load_explicit(&heap->bgRequestOld,
+                                          memory_order_acquire)) {
+                    // Signaled by Young coordinator after burst; re-check
+                    // decayability outside bgLock to keep lock graph acyclic.
+                    doIdleDecay = true;
+                    break;
+                }
+            }
         }
         if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
             helix_mutex_unlock(&heap->bgLock);
@@ -304,8 +340,10 @@ helixOldBackgroundCoordinator(void *rawArg) {
 
         if (doOld) {
             HelixCollector_CollectOld(heap, false);
-            HelixHeap_DecayFreeRegions(heap);
+            HelixHeap_DecayFreeRegionsMode(heap, true);
             HelixHeap_NotifyGcProgress(heap);
+        } else if (doIdleDecay && HelixHeap_HasDecayableFreeRegions(heap)) {
+            HelixHeap_DecayFreeRegionsMode(heap, false);
         }
     }
     return (ThreadRoutineReturnType)0;

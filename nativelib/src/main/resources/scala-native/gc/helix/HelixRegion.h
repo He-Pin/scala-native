@@ -82,6 +82,10 @@ typedef struct HelixRegion {
     // 1 = single GC/LVB thread materializing per-object bits,
     // 2 = full per-object allocBitmap populated.
     _Atomic(uint8_t) bitmapState;
+
+    // Physical page decay state (protected by heap->regionLock while on
+    // freeListHead): HELIX_REGION_DECAY_{DIRTY,MUZZY,CLEAN}.
+    uint8_t decayState;
 } HelixRegion;
 
 _Static_assert(
