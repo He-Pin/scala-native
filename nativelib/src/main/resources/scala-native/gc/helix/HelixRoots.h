@@ -86,6 +86,9 @@ typedef void (*HelixRootSlotCallback)(HelixHeap *heap, void **slot,
 // Lazy-load `.llvm_stackmaps` from the running executable. Returns true if
 // precise statepoint records are available.
 bool HelixRoots_InitStackMap(void);
+int HelixRoots_GetStatepointLogMode(void);
+void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
+                                    int oldPhase4);
 
 // Walk a statepoint-compiled call chain starting at `(returnAddr, framePtr,
 // stackPtr)` and invoke `onSlot` for every unique live stack root slot.

@@ -13,7 +13,60 @@
 #include "HelixStackMap.h"
 static atomic_bool g_smInitDone = false;
 static bool g_smAvailable = false;
-static bool g_smLogEnabled = false;
+static int g_smLogMode = 0; // 0=off, 1=exit summary, 2=verbose per-cycle
+static _Atomic(uint64_t) g_spScans = 0;
+static _Atomic(uint64_t) g_spReadyCount = 0;
+static _Atomic(uint64_t) g_spPreciseFrames = 0;
+static _Atomic(uint64_t) g_spPreciseSlots = 0;
+static _Atomic(uint64_t) g_spFallbackWords = 0;
+static _Atomic(uint64_t) g_spDeferred = 0;
+static _Atomic(uint64_t) g_spPinned = 0;
+static _Atomic(uint64_t) g_spRelocCycles = 0;
+static _Atomic(uint64_t) g_spRelocOldPhase4 = 0;
+static _Atomic(uint64_t) g_spRelocSlots = 0;
+static _Atomic(uint64_t) g_spRelocForwarded = 0;
+
+static int parseStatepointLogEnv(const char *env) {
+    if (env == NULL || env[0] == '\0' || (env[0] == '0' && env[1] == '\0')) {
+        return 0;
+    }
+    if ((env[0] == '2' && env[1] == '\0') || strcmp(env, "verbose") == 0) {
+        return 2;
+    }
+    return 1;
+}
+
+static void helixStatepointSummaryDump(void) {
+    fprintf(stderr,
+            "[HelixStatepoint] summary scans=%llu ready=%llu "
+            "precise_frames=%llu precise_slots=%llu fallback_words=%llu "
+            "deferred=%llu pinned=%llu reloc_cycles=%llu old_phase4=%llu "
+            "reloc_slots=%llu forwarded=%llu\n",
+            (unsigned long long)atomic_load_explicit(&g_spScans, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spReadyCount, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spPreciseFrames, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spPreciseSlots, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spFallbackWords, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spDeferred, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spPinned, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spRelocCycles, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spRelocOldPhase4, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spRelocSlots, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spRelocForwarded, memory_order_relaxed));
+}
+
+int HelixRoots_GetStatepointLogMode(void) { return g_smLogMode; }
+
+void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
+                                    int oldPhase4) {
+    if (g_smLogMode == 0) return;
+    atomic_fetch_add_explicit(&g_spRelocCycles, 1, memory_order_relaxed);
+    if (oldPhase4) {
+        atomic_fetch_add_explicit(&g_spRelocOldPhase4, 1, memory_order_relaxed);
+    }
+    atomic_fetch_add_explicit(&g_spRelocSlots, (uint64_t)slots, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_spRelocForwarded, (uint64_t)forwarded, memory_order_relaxed);
+}
 static bool g_smShadowMode = false;
 static bool g_smPinPrecise = false;
 static HelixStackMap g_rootsStackMap;
@@ -832,12 +885,24 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
         }
     }
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-    if (g_smLogEnabled) {
-        fprintf(stderr,
-                "[HelixStatepoint] ready=%d precise_frames=%zu "
-                "precise_slots=%zu fallback_words=%zu\n",
-                spReady ? 1 : 0, spPreciseFrames, spPreciseSlots,
-                spFallbackWords);
+    if (g_smLogMode >= 1) {
+        atomic_fetch_add_explicit(&g_spScans, 1, memory_order_relaxed);
+        if (spReady) {
+            atomic_fetch_add_explicit(&g_spReadyCount, 1, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&g_spPreciseFrames, (uint64_t)spPreciseFrames,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_spPreciseSlots, (uint64_t)spPreciseSlots,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_spFallbackWords, (uint64_t)spFallbackWords,
+                                  memory_order_relaxed);
+        if (g_smLogMode >= 2) {
+            fprintf(stderr,
+                    "[HelixStatepoint] ready=%d precise_frames=%zu "
+                    "precise_slots=%zu fallback_words=%zu\n",
+                    spReady ? 1 : 0, spPreciseFrames, spPreciseSlots,
+                    spFallbackWords);
+        }
     }
 #endif
 
@@ -998,11 +1063,17 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
     if (rawYoungPtr != NULL) {
         HelixLocalStack_Flush(rawYoungPtr);
     }
-    if (g_smLogEnabled && preciseOut != NULL) {
-        fprintf(stderr,
-                "[HelixStatepoint] scan_summary filter=%d precise_deferred=%zu "
-                "precise_pinned=%zu\n",
-                (int)filter, ctx.spPreciseDeferred, ctx.spPrecisePinned);
+    if (g_smLogMode >= 1 && preciseOut != NULL) {
+        atomic_fetch_add_explicit(&g_spDeferred, (uint64_t)ctx.spPreciseDeferred,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_spPinned, (uint64_t)ctx.spPrecisePinned,
+                                  memory_order_relaxed);
+        if (g_smLogMode >= 2) {
+            fprintf(stderr,
+                    "[HelixStatepoint] scan_summary filter=%d precise_deferred=%zu "
+                    "precise_pinned=%zu\n",
+                    (int)filter, ctx.spPreciseDeferred, ctx.spPrecisePinned);
+        }
     }
 }
 #endif
@@ -1131,10 +1202,13 @@ bool HelixRoots_InitStackMap(void) {
     if (atomic_compare_exchange_strong_explicit(
             &g_smInitDone, &expected, true, memory_order_acq_rel,
             memory_order_acquire)) {
-        g_smLogEnabled = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL);
+        g_smLogMode = parseStatepointLogEnv(getenv("GC_HELIX_STATEPOINT_LOG"));
+        if (g_smLogMode >= 1) {
+            atexit(helixStatepointSummaryDump);
+        }
         g_smShadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
         g_smPinPrecise = (getenv("GC_HELIX_STATEPOINT_PIN_PRECISE") != NULL);
-        bool logInit = g_smLogEnabled;
+        bool logInit = (g_smLogMode >= 2);
         struct timespec t0, t1;
         if (logInit) {
             clock_gettime(CLOCK_MONOTONIC, &t0);

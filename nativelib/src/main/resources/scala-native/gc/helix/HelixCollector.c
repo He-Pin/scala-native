@@ -1649,15 +1649,16 @@ static size_t relocatePreciseRootSlotsSTW(HelixHeap *heap,
     }
     HelixHeap_RetirePlab(heap, &rootYoungPlab);
     HelixHeap_RetirePlab(heap, &rootOldPlab);
-    static int cachedSpLog = -1;
-    if (UNLIKELY(cachedSpLog < 0)) {
-        cachedSpLog = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL) ? 1 : 0;
-    }
-    if (UNLIKELY(cachedSpLog == 1)) {
-        fprintf(stderr,
-                "[HelixStatepoint] relocate_stw old_phase4=%d slots=%zu "
-                "forwarded=%zu\n",
-                inOldPhase4EvacWorker ? 1 : 0, roots->count, forwarded);
+    int spLogMode = HelixRoots_GetStatepointLogMode();
+    if (UNLIKELY(spLogMode >= 1)) {
+        HelixRoots_RecordRelocateStats(roots->count, forwarded,
+                                       inOldPhase4EvacWorker ? 1 : 0);
+        if (spLogMode >= 2) {
+            fprintf(stderr,
+                    "[HelixStatepoint] relocate_stw old_phase4=%d slots=%zu "
+                    "forwarded=%zu\n",
+                    inOldPhase4EvacWorker ? 1 : 0, roots->count, forwarded);
+        }
     }
     return forwarded;
 }
