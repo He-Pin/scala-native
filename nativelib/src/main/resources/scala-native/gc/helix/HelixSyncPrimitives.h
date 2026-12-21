@@ -1,0 +1,110 @@
+#ifndef HELIX_SYNC_PRIMITIVES_H
+#define HELIX_SYNC_PRIMITIVES_H
+
+#include "shared/ThreadUtil.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+typedef CRITICAL_SECTION helix_mutex_t;
+typedef CONDITION_VARIABLE helix_cond_t;
+
+static inline void helix_mutex_init(helix_mutex_t *m) {
+    InitializeCriticalSection(m);
+}
+static inline void helix_mutex_destroy(helix_mutex_t *m) {
+    DeleteCriticalSection(m);
+}
+static inline void helix_mutex_lock(helix_mutex_t *m) {
+    EnterCriticalSection(m);
+}
+static inline void helix_mutex_unlock(helix_mutex_t *m) {
+    LeaveCriticalSection(m);
+}
+static inline void helix_cond_init(helix_cond_t *c) {
+    InitializeConditionVariable(c);
+}
+static inline void helix_cond_destroy(helix_cond_t *c) {
+    (void)c;
+}
+static inline void helix_cond_signal(helix_cond_t *c) {
+    WakeConditionVariable(c);
+}
+static inline void helix_cond_broadcast(helix_cond_t *c) {
+    WakeAllConditionVariable(c);
+}
+static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m) {
+    SleepConditionVariableCS(c, m, INFINITE);
+}
+static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
+                                           long waitNs) {
+    DWORD ms = (waitNs <= 0) ? 0 : (DWORD)((waitNs + 999999L) / 1000000L);
+    if (ms == 0)
+        ms = 1;
+    SleepConditionVariableCS(c, m, ms);
+}
+static inline void helix_thread_join(thread_t t) {
+    if (t != NULL) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+}
+
+#else // POSIX
+
+#include <pthread.h>
+#include <time.h>
+
+typedef pthread_mutex_t helix_mutex_t;
+typedef pthread_cond_t helix_cond_t;
+
+static inline void helix_mutex_init(helix_mutex_t *m) {
+    pthread_mutex_init(m, NULL);
+}
+static inline void helix_mutex_destroy(helix_mutex_t *m) {
+    pthread_mutex_destroy(m);
+}
+static inline void helix_mutex_lock(helix_mutex_t *m) {
+    pthread_mutex_lock(m);
+}
+static inline void helix_mutex_unlock(helix_mutex_t *m) {
+    pthread_mutex_unlock(m);
+}
+static inline void helix_cond_init(helix_cond_t *c) {
+    pthread_cond_init(c, NULL);
+}
+static inline void helix_cond_destroy(helix_cond_t *c) {
+    pthread_cond_destroy(c);
+}
+static inline void helix_cond_signal(helix_cond_t *c) {
+    pthread_cond_signal(c);
+}
+static inline void helix_cond_broadcast(helix_cond_t *c) {
+    pthread_cond_broadcast(c);
+}
+static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m) {
+    pthread_cond_wait(c, m);
+}
+static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
+                                           long waitNs) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += waitNs;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+    }
+    pthread_cond_timedwait(c, m, &ts);
+}
+static inline void helix_thread_join(thread_t t) {
+    pthread_join(t, NULL);
+}
+
+#endif // _WIN32
+
+#endif // HELIX_SYNC_PRIMITIVES_H

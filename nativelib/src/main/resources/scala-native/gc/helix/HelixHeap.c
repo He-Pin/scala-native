@@ -289,32 +289,32 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
 
     uint64_t seenEpoch = 0;
     for (;;) {
-        pthread_mutex_lock(&heap->workerLock);
+        helix_mutex_lock(&heap->workerLock);
         while (!atomic_load_explicit(&heap->workersShutdown,
                                      memory_order_acquire) &&
                (heap->activeTask == HELIX_TASK_NONE ||
                 heap->taskEpoch == seenEpoch ||
                 id >= heap->targetWorkersForTask)) {
-            pthread_cond_wait(&heap->workerWakeCond, &heap->workerLock);
+            helix_cond_wait(&heap->workerWakeCond, &heap->workerLock);
         }
         if (atomic_load_explicit(&heap->workersShutdown,
                                  memory_order_acquire)) {
-            pthread_mutex_unlock(&heap->workerLock);
+            helix_mutex_unlock(&heap->workerLock);
             break;
         }
         seenEpoch = heap->taskEpoch;
         HelixWorkerTask task = (HelixWorkerTask)heap->activeTask;
         heap->runningWorkersForTask++;
-        pthread_mutex_unlock(&heap->workerLock);
+        helix_mutex_unlock(&heap->workerLock);
 
         HelixCollector_ExecuteWorkerTask(heap, id, task);
 
-        pthread_mutex_lock(&heap->workerLock);
+        helix_mutex_lock(&heap->workerLock);
         heap->runningWorkersForTask--;
         if (heap->runningWorkersForTask == 0) {
-            pthread_cond_signal(&heap->workerDoneCond);
+            helix_cond_signal(&heap->workerDoneCond);
         }
-        pthread_mutex_unlock(&heap->workerLock);
+        helix_mutex_unlock(&heap->workerLock);
     }
     return (ThreadRoutineReturnType)0;
 }
@@ -394,7 +394,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
     HelixHeap_EnsureWorkersForTask(heap, false);
 
     for (;;) {
-        pthread_mutex_lock(&heap->bgLock);
+        helix_mutex_lock(&heap->bgLock);
         while (!atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
             bool reqYoung = atomic_load_explicit(&heap->bgRequestYoung,
                                                  memory_order_acquire);
@@ -407,13 +407,13 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                 break;
             }
             if (reqYoung && oldGroupBusy) {
-                pthread_cond_wait(&heap->bgDoneCond, &heap->bgLock);
+                helix_cond_wait(&heap->bgDoneCond, &heap->bgLock);
             } else {
-                pthread_cond_wait(&heap->bgWakeCond, &heap->bgLock);
+                helix_cond_wait(&heap->bgWakeCond, &heap->bgLock);
             }
         }
         if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
-            pthread_mutex_unlock(&heap->bgLock);
+            helix_mutex_unlock(&heap->bgLock);
             break;
         }
         bool doYoung = false;
@@ -427,7 +427,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
             doOldFallback = atomic_exchange_explicit(&heap->bgRequestOld, false,
                                                      memory_order_acq_rel);
         }
-        pthread_mutex_unlock(&heap->bgLock);
+        helix_mutex_unlock(&heap->bgLock);
 
         if (doYoung) {
             HelixCollector_CollectYoung(heap, false);
@@ -450,19 +450,19 @@ helixOldBackgroundCoordinator(void *rawArg) {
     HelixHeap_EnsureWorkersForTask(heap, false);
 
     for (;;) {
-        pthread_mutex_lock(&heap->bgLock);
+        helix_mutex_lock(&heap->bgLock);
         while (
             !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) &&
             !atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire)) {
-            pthread_cond_wait(&heap->oldBgWakeCond, &heap->bgLock);
+            helix_cond_wait(&heap->oldBgWakeCond, &heap->bgLock);
         }
         if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
-            pthread_mutex_unlock(&heap->bgLock);
+            helix_mutex_unlock(&heap->bgLock);
             break;
         }
         bool doOld = atomic_exchange_explicit(&heap->bgRequestOld, false,
                                               memory_order_acq_rel);
-        pthread_mutex_unlock(&heap->bgLock);
+        helix_mutex_unlock(&heap->bgLock);
 
         if (doOld) {
             HelixCollector_CollectOld(heap, false);
@@ -482,7 +482,7 @@ static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
     if (UNLIKELY(st == HELIX_BG_FAILED))
         return false;
 
-    pthread_mutex_lock(&heap->bgLock);
+    helix_mutex_lock(&heap->bgLock);
     st = atomic_load_explicit(&heap->oldBgInitState, memory_order_relaxed);
     if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
@@ -499,7 +499,7 @@ static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
         }
         atomic_store_explicit(&heap->oldBgInitState, st, memory_order_release);
     }
-    pthread_mutex_unlock(&heap->bgLock);
+    helix_mutex_unlock(&heap->bgLock);
     return st == HELIX_BG_RUNNING;
 #else
     (void)heap;
@@ -509,9 +509,9 @@ static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
 
 void HelixHeap_NotifyGcProgress(HelixHeap *heap) {
     if (heap->bgThreadStarted) {
-        pthread_mutex_lock(&heap->bgLock);
-        pthread_cond_broadcast(&heap->bgDoneCond);
-        pthread_mutex_unlock(&heap->bgLock);
+        helix_mutex_lock(&heap->bgLock);
+        helix_cond_broadcast(&heap->bgDoneCond);
+        helix_mutex_unlock(&heap->bgLock);
     }
 }
 
@@ -524,7 +524,7 @@ bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
     if (UNLIKELY(st == HELIX_BG_FAILED))
         return false;
 
-    pthread_mutex_lock(&heap->bgLock);
+    helix_mutex_lock(&heap->bgLock);
     st = atomic_load_explicit(&heap->bgInitState, memory_order_relaxed);
     if (st == HELIX_BG_UNINIT &&
         !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
@@ -540,7 +540,7 @@ bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
         }
         atomic_store_explicit(&heap->bgInitState, st, memory_order_release);
     }
-    pthread_mutex_unlock(&heap->bgLock);
+    helix_mutex_unlock(&heap->bgLock);
     return st == HELIX_BG_RUNNING;
 #else
     (void)heap;
@@ -570,14 +570,14 @@ void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
         }
     }
     if (notifyYoung || notifyOld) {
-        pthread_mutex_lock(&heap->bgLock);
+        helix_mutex_lock(&heap->bgLock);
         if (notifyYoung) {
-            pthread_cond_signal(&heap->bgWakeCond);
+            helix_cond_signal(&heap->bgWakeCond);
         }
         if (notifyOld) {
-            pthread_cond_signal(&heap->oldBgWakeCond);
+            helix_cond_signal(&heap->oldBgWakeCond);
         }
-        pthread_mutex_unlock(&heap->bgLock);
+        helix_mutex_unlock(&heap->bgLock);
     }
 }
 
@@ -593,13 +593,13 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap) {
     int availHelpers =
         atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
     // Wake idle workers immediately if a parallel task is currently running.
-    pthread_mutex_lock(&heap->workerLock);
+    helix_mutex_lock(&heap->workerLock);
     if (heap->activeTask != HELIX_TASK_NONE &&
         heap->targetWorkersForTask < availHelpers) {
         heap->targetWorkersForTask = availHelpers;
-        pthread_cond_broadcast(&heap->workerWakeCond);
+        helix_cond_broadcast(&heap->workerWakeCond);
     }
-    pthread_mutex_unlock(&heap->workerLock);
+    helix_mutex_unlock(&heap->workerLock);
 }
 
 void HelixHeap_LeaveChasingMode(HelixHeap *heap) {
@@ -696,25 +696,25 @@ static void dispatchTaskLocked(HelixHeap *heap, HelixWorkerTask task,
         return;
     }
 
-    pthread_mutex_lock(&heap->workerLock);
+    helix_mutex_lock(&heap->workerLock);
     heap->activeTask = (int)task;
     heap->targetWorkersForTask = bgWorkers;
     heap->runningWorkersForTask = 0;
     heap->taskEpoch++;
-    pthread_cond_broadcast(&heap->workerWakeCond);
-    pthread_mutex_unlock(&heap->workerLock);
+    helix_cond_broadcast(&heap->workerWakeCond);
+    helix_mutex_unlock(&heap->workerLock);
 
     // Calling thread participates alongside background helpers.
     HelixCollector_ExecuteWorkerTask(heap, availHelpers, task);
 
     // Wait for all dispatched workers to complete this phase.
-    pthread_mutex_lock(&heap->workerLock);
+    helix_mutex_lock(&heap->workerLock);
     while (heap->runningWorkersForTask > 0) {
-        pthread_cond_wait(&heap->workerDoneCond, &heap->workerLock);
+        helix_cond_wait(&heap->workerDoneCond, &heap->workerLock);
     }
     heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
-    pthread_mutex_unlock(&heap->workerLock);
+    helix_mutex_unlock(&heap->workerLock);
 }
 
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
@@ -1007,15 +1007,15 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->spawnedWorkerCount = 0;
     atomic_init(&heap->totalWorkerCount, 0);
     atomic_init(&heap->workersShutdown, false);
-    pthread_mutex_init(&heap->workerLock, NULL);
-    pthread_cond_init(&heap->workerWakeCond, NULL);
-    pthread_cond_init(&heap->workerDoneCond, NULL);
+    helix_mutex_init(&heap->workerLock, NULL);
+    helix_cond_init(&heap->workerWakeCond);
+    helix_cond_init(&heap->workerDoneCond);
     heap->activeTask = HELIX_TASK_NONE;
     heap->taskEpoch = 0;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
-    pthread_mutex_init(&heap->oldMarkPauseLock, NULL);
-    pthread_cond_init(&heap->oldMarkPauseCond, NULL);
+    helix_mutex_init(&heap->oldMarkPauseLock, NULL);
+    helix_cond_init(&heap->oldMarkPauseCond);
     atomic_init(&heap->oldMarkPauseRequested, false);
     heap->oldMarkActiveWorkers = 0;
     heap->oldMarkPausedWorkers = 0;
@@ -1039,10 +1039,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->bgShutdown, false);
     atomic_init(&heap->bgRequestYoung, false);
     atomic_init(&heap->bgRequestOld, false);
-    pthread_mutex_init(&heap->bgLock, NULL);
-    pthread_cond_init(&heap->bgWakeCond, NULL);
-    pthread_cond_init(&heap->oldBgWakeCond, NULL);
-    pthread_cond_init(&heap->bgDoneCond, NULL);
+    helix_mutex_init(&heap->bgLock, NULL);
+    helix_cond_init(&heap->bgWakeCond);
+    helix_cond_init(&heap->oldBgWakeCond);
+    helix_cond_init(&heap->bgDoneCond);
 
     heap->initialized = true;
     GC_LOG_INFO("Helix GC initialized: init=%zuMB max=%zuMB region=%zuKB "
@@ -1056,20 +1056,20 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
         return;
     heap->initialized = false;
 
-    pthread_mutex_lock(&heap->bgLock);
+    helix_mutex_lock(&heap->bgLock);
     atomic_store_explicit(&heap->bgShutdown, true, memory_order_release);
     bool joinBg = heap->bgThreadStarted;
     bool joinOldBg = heap->oldBgThreadStarted;
-    pthread_cond_broadcast(&heap->bgWakeCond);
-    pthread_cond_broadcast(&heap->oldBgWakeCond);
-    pthread_cond_broadcast(&heap->bgDoneCond);
-    pthread_mutex_unlock(&heap->bgLock);
+    helix_cond_broadcast(&heap->bgWakeCond);
+    helix_cond_broadcast(&heap->oldBgWakeCond);
+    helix_cond_broadcast(&heap->bgDoneCond);
+    helix_mutex_unlock(&heap->bgLock);
     if (joinBg) {
-        pthread_join(heap->bgThread, NULL);
+        helix_thread_join(heap->bgThread);
         heap->bgThreadStarted = false;
     }
     if (joinOldBg) {
-        pthread_join(heap->oldBgThread, NULL);
+        helix_thread_join(heap->oldBgThread);
         heap->oldBgThreadStarted = false;
     }
     atomic_store_explicit(&heap->bgInitState, HELIX_BG_UNINIT,
@@ -1078,20 +1078,20 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_release);
 
     mutex_lock(&heap->workerSpawnLock);
-    pthread_mutex_lock(&heap->workerLock);
+    helix_mutex_lock(&heap->workerLock);
     atomic_store_explicit(&heap->workersShutdown, true, memory_order_release);
-    pthread_cond_broadcast(&heap->workerWakeCond);
-    pthread_mutex_unlock(&heap->workerLock);
+    helix_cond_broadcast(&heap->workerWakeCond);
+    helix_mutex_unlock(&heap->workerLock);
     int toJoin = heap->spawnedWorkerCount;
     heap->spawnedWorkerCount = 0;
     atomic_store_explicit(&heap->totalWorkerCount, 0, memory_order_release);
     mutex_unlock(&heap->workerSpawnLock);
 
     for (int i = 0; i < toJoin; i++) {
-        pthread_join(heap->workerThreads[i], NULL);
+        helix_thread_join(heap->workerThreads[i]);
     }
-    pthread_cond_destroy(&heap->oldMarkPauseCond);
-    pthread_mutex_destroy(&heap->oldMarkPauseLock);
+    helix_cond_destroy(&heap->oldMarkPauseCond);
+    helix_mutex_destroy(&heap->oldMarkPauseLock);
     HelixGroupPlan_Destroy(&heap->groupPlan);
 }
 
@@ -1127,9 +1127,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
 
-    pthread_mutex_init(&heap->workerLock, NULL);
-    pthread_cond_init(&heap->workerWakeCond, NULL);
-    pthread_cond_init(&heap->workerDoneCond, NULL);
+    helix_mutex_init(&heap->workerLock, NULL);
+    helix_cond_init(&heap->workerWakeCond);
+    helix_cond_init(&heap->workerDoneCond);
     heap->spawnedWorkerCount = 0;
     atomic_store_explicit(&heap->totalWorkerCount, 0, memory_order_relaxed);
     atomic_store_explicit(&heap->workerSpawnFailed, false,
@@ -1138,8 +1138,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
-    pthread_mutex_init(&heap->oldMarkPauseLock, NULL);
-    pthread_cond_init(&heap->oldMarkPauseCond, NULL);
+    helix_mutex_init(&heap->oldMarkPauseLock, NULL);
+    helix_cond_init(&heap->oldMarkPauseCond);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
                           memory_order_relaxed);
     heap->oldMarkActiveWorkers = 0;
@@ -1181,10 +1181,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
     }
 
-    pthread_mutex_init(&heap->bgLock, NULL);
-    pthread_cond_init(&heap->bgWakeCond, NULL);
-    pthread_cond_init(&heap->oldBgWakeCond, NULL);
-    pthread_cond_init(&heap->bgDoneCond, NULL);
+    helix_mutex_init(&heap->bgLock, NULL);
+    helix_cond_init(&heap->bgWakeCond);
+    helix_cond_init(&heap->oldBgWakeCond);
+    helix_cond_init(&heap->bgDoneCond);
     heap->bgThreadStarted = false;
     heap->oldBgThreadStarted = false;
     atomic_store_explicit(&heap->bgShutdown, false, memory_order_relaxed);
@@ -2064,20 +2064,13 @@ static void waitBgProgressSlice(HelixHeap *heap, long waitNs) {
             HelixMutatorThread_SwitchState(self,
                                            GC_MutatorThreadState_Unmanaged);
         }
-        pthread_mutex_lock(&heap->bgLock);
+        helix_mutex_lock(&heap->bgLock);
         if (!hasFreeRegionsForMutator(heap, 1U) &&
             (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
              atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_nsec += waitNs;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-            pthread_cond_timedwait(&heap->bgDoneCond, &heap->bgLock, &ts);
+            helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock, waitNs);
         }
-        pthread_mutex_unlock(&heap->bgLock);
+        helix_mutex_unlock(&heap->bgLock);
         if (self != NULL) {
             HelixMutatorThread_Admit(self);
         }

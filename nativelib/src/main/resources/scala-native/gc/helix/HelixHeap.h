@@ -9,6 +9,7 @@
 #include "shared/GCHooks.h"
 #include "objectHeader.h"
 #include "HelixConstants.h"
+#include "HelixSyncPrimitives.h"
 #include "HelixBitmap.h"
 #include "HelixCRDT.h"
 #include "HelixRegion.h"
@@ -271,9 +272,9 @@ typedef struct HelixHeap {
     atomic_int totalWorkerCount;
     atomic_bool workersShutdown;
     mutex_t taskDispatchLock;
-    pthread_mutex_t workerLock;
-    pthread_cond_t workerWakeCond;
-    pthread_cond_t workerDoneCond;
+    helix_mutex_t workerLock;
+    helix_cond_t workerWakeCond;
+    helix_cond_t workerDoneCond;
     int activeTask;
     uint64_t taskEpoch;
     int targetWorkersForTask;
@@ -292,8 +293,8 @@ typedef struct HelixHeap {
     // so co-running Young GC (Paper Section 4.1 & 5.6) can safely rewrite and
     // prune oldMarkQueue / satbQueue / oldWeakRefQueue at Finish-Young STW
     // before reclaiming Young CSet regions.
-    pthread_mutex_t oldMarkPauseLock;
-    pthread_cond_t oldMarkPauseCond;
+    helix_mutex_t oldMarkPauseLock;
+    helix_cond_t oldMarkPauseCond;
     atomic_bool oldMarkPauseRequested;
     int oldMarkActiveWorkers;
     int oldMarkPausedWorkers;
@@ -329,10 +330,10 @@ typedef struct HelixHeap {
     atomic_bool bgShutdown;
     atomic_bool bgRequestYoung;
     atomic_bool bgRequestOld;
-    pthread_mutex_t bgLock;
-    pthread_cond_t bgWakeCond;
-    pthread_cond_t oldBgWakeCond;
-    pthread_cond_t bgDoneCond;
+    helix_mutex_t bgLock;
+    helix_cond_t bgWakeCond;
+    helix_cond_t oldBgWakeCond;
+    helix_cond_t bgDoneCond;
     thread_t bgThread;
     thread_t oldBgThread;
 
