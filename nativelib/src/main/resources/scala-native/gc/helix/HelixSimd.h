@@ -198,4 +198,50 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
 #endif
 }
 
+// Return the smallest index `i` in `[start, end)` where `cards[i] != 0`, or
+// `end` if the entire range is clean.
+static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
+                                                 size_t start, size_t end) {
+    size_t c = start;
+#if defined(HELIX_SIMD_NEON)
+    while (c + 16U <= end) {
+        uint8x16_t v = vld1q_u8(cards + c);
+        if (vmaxvq_u8(v) != 0U) {
+            break;
+        }
+        c += 16U;
+    }
+#elif defined(HELIX_SIMD_AVX2)
+    while (c + 32U <= end) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(cards + c));
+        if (_mm256_testz_si256(v, v) == 0) {
+            break;
+        }
+        c += 32U;
+    }
+#elif defined(HELIX_SIMD_SSE2)
+    const __m128i zero = _mm_setzero_si128();
+    while (c + 16U <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(cards + c));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) != 0xFFFF) {
+            break;
+        }
+        c += 16U;
+    }
+#else
+    while (c + 8U <= end) {
+        uint64_t w;
+        __builtin_memcpy(&w, cards + c, sizeof(uint64_t));
+        if (w != 0ULL) {
+            break;
+        }
+        c += 8U;
+    }
+#endif
+    while (c < end && cards[c] == 0U) {
+        c++;
+    }
+    return c;
+}
+
 #endif // HELIX_SIMD_H
