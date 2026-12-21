@@ -1554,17 +1554,21 @@ retry_alloc_region:
         uint32_t curCommitted =
             atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
         uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
-        // When an ephemeral workload (<35% survival) has already grown past
-        // 2x initial heap and a Young GC is already in flight (about to free
-        // dozens of regions within a few ms), wait one bounded slice outside
-        // regionLock before expanding committedRegions by +25% so high-rate
-        // burst churn (e.g. 1M+ virtual threads) stays flat in RSS instead of
-        // ratcheting heap size upward on every Young GC cycle.
+        // When a Young GC is already in flight (about to free dozens of regions
+        // within a few ms), wait one bounded slice outside regionLock before
+        // expanding committedRegions by +25% so burst churn (e.g. 1M+ virtual
+        // threads) stays flat in RSS instead of ratcheting heap size upward:
+        // - >= 2x initial heap: wait for ephemeral workloads (<35% survival).
+        // - >= 4x initial heap: also wait for mixed-survival bursts (<65%
+        //   survival) where the in-flight Young GC will reclaim >35% of CSet.
+        uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                 memory_order_relaxed);
+        bool shouldWaitForYoung =
+            (curCommitted >= minKeep * 2U && survEwma < 350ULL) ||
+            (curCommitted >= minKeep * 4U && survEwma < 650ULL);
         if (!waitedForYoung && !allowReserve && currentMutatorThread != NULL &&
-            curCommitted >= minKeep * 2U &&
-            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
-            atomic_load_explicit(&heap->youngSurvivalPermille,
-                                 memory_order_relaxed) < 350ULL) {
+            shouldWaitForYoung &&
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
             waitedForYoung = true;
             mutex_unlock(&heap->regionLock);
             waitBgProgressSlice(heap, 5000000L);
@@ -1577,7 +1581,8 @@ retry_alloc_region:
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
             atomic_load_explicit(&heap->humongousRegionCount,
                                  memory_order_relaxed);
-        if (oldR >= (curCommitted * 40U) / 100U &&
+        if (curCommitted >= minKeep * 4U &&
+            oldR >= (curCommitted * 50U) / 100U &&
             !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
             kickOldAfterUnlock = true;
         }

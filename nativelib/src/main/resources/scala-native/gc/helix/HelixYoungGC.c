@@ -1344,52 +1344,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
             }
         }
     }
-
-    // Dynamic Tenuring Threshold (age 1..maxPromotionAge):
-    // - On ultra-small/compact heaps (< 64 committed regions or maxPromotionAge
-    //   <= 2), stays bounded at <= HELIX_PROMOTION_AGE to avoid Survivor bloat.
-    // - On server heaps (>= 64 committed regions, maxPromotionAge up to 8),
-    //   adapts from per-age Survivor volume vs 25% of non-Old capacity:
-    //   climbs +1/cycle when Survivor stays within budget (shielding Actor
-    //   mailboxes / virtual-thread queues from premature Old promotion) and
-    //   drops immediately when Survivor volume exceeds budget.
-    {
-        uint8_t effMaxAge = heap->maxPromotionAge;
-        if (committedEnd < 64U && effMaxAge > (uint8_t)HELIX_PROMOTION_AGE) {
-            effMaxAge = (uint8_t)HELIX_PROMOTION_AGE;
-        }
-        if (effMaxAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
-            effMaxAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
-        }
-        uint32_t youngNow =
-            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-        uint32_t freeNowEnd =
-            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-        uint32_t nonOldR = youngNow + freeNowEnd;
-        size_t targetSurvBytes = ((size_t)nonOldR * heap->regionSize) / 4U;
-        if (nonOldR >= 16U && targetSurvBytes < 2U * heap->regionSize) {
-            targetSurvBytes = 2U * heap->regionSize;
-        }
-        size_t cumSurv = 0U;
-        uint8_t nextThresh = effMaxAge;
-        for (uint8_t a = 1U; a < effMaxAge; a++) {
-            cumSurv += survAgeBytes[a];
-            if (cumSurv > targetSurvBytes) {
-                nextThresh = a;
-                break;
-            }
-        }
-        if (nextThresh < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
-            nextThresh = (uint8_t)HELIX_MIN_PROMOTION_AGE;
-        }
-        uint8_t curThresh = atomic_load_explicit(&heap->tenuringThreshold,
-                                                 memory_order_relaxed);
-        if (nextThresh > (uint8_t)(curThresh + 1U)) {
-            nextThresh = (uint8_t)(curThresh + 1U);
-        }
-        atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
-                              memory_order_release);
-    }
     atomic_store_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
                           HELIX_EVAC_NORMAL, memory_order_release);
     atomic_fetch_and_explicit(
@@ -1462,6 +1416,65 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
                               memory_order_relaxed);
         atomic_store_explicit(&heap->youngSurvivalPeakPermille, nextPeak,
                               memory_order_relaxed);
+    }
+
+    // Dynamic Tenuring Threshold (age HELIX_PROMOTION_AGE..maxPromotionAge):
+    // - Never drop automatically below HELIX_PROMOTION_AGE (2) so freshly
+    //   allocated age-0 Eden objects always pass through the 2-step
+    //   generational filter instead of dumping directly into Old on GC #1.
+    // - On ultra-small/compact heaps (< 64 committed regions) or high-survival
+    //   graph-building workloads (youngSurvivalPermille >= 350, e.g. AST
+    //   materialization), stay at HELIX_PROMOTION_AGE (2) to avoid redundant
+    //   Survivor re-copying.
+    // - On ephemeral server workloads (>= 64 regions && survival < 35%, e.g.
+    //   Pekko Actor mailboxes / virtual threads), smoothly climb +1/cycle up
+    //   to maxPromotionAge (8) while Survivor volume stays within 25% of
+    //   non-Old capacity, dropping immediately back to HELIX_PROMOTION_AGE
+    //   when Survivor pressure rises.
+    {
+        uint8_t minAge = (heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE)
+                             ? heap->maxPromotionAge
+                             : (uint8_t)HELIX_PROMOTION_AGE;
+        if (minAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+            minAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+        }
+        uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                 memory_order_relaxed);
+        uint8_t effMaxAge = heap->maxPromotionAge;
+        if ((committedEnd < 64U || survEwma >= 350ULL) && effMaxAge > minAge) {
+            effMaxAge = minAge;
+        }
+        if (effMaxAge < minAge) {
+            effMaxAge = minAge;
+        }
+        uint32_t youngNow =
+            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+        uint32_t freeNowEnd =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        uint32_t nonOldR = youngNow + freeNowEnd;
+        size_t targetSurvBytes = ((size_t)nonOldR * heap->regionSize) / 4U;
+        if (nonOldR >= 16U && targetSurvBytes < 2U * heap->regionSize) {
+            targetSurvBytes = 2U * heap->regionSize;
+        }
+        size_t cumSurv = 0U;
+        uint8_t nextThresh = effMaxAge;
+        for (uint8_t a = 1U; a < effMaxAge; a++) {
+            cumSurv += survAgeBytes[a];
+            if (cumSurv > targetSurvBytes) {
+                nextThresh = a;
+                break;
+            }
+        }
+        if (nextThresh < minAge) {
+            nextThresh = minAge;
+        }
+        uint8_t curThresh = atomic_load_explicit(&heap->tenuringThreshold,
+                                                 memory_order_relaxed);
+        if (nextThresh > (uint8_t)(curThresh + 1U)) {
+            nextThresh = (uint8_t)(curThresh + 1U);
+        }
+        atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
+                              memory_order_release);
     }
     uint64_t cycleNs =
         nowNs > cycleStartNs ? (nowNs - cycleStartNs) : 100000ULL;
@@ -1554,14 +1567,27 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
         return false;
 
     // While committed heap is well below maxRegions (growth headroom available,
-    // so mutators will not stall on To-Space exhaustion), pace Young GC cleanly
-    // at 50% of non-Old available regions (`availR = youngR + freeR`, minimum 8
-    // regions). Using `availR` instead of `committed` prevents promoted Old
-    // regions from pushing `oldR + targetYoungR >= committed` into an infinite
-    // +25% heap-growth loop ahead of `oldTriggerRatio`.
+    // so mutators will not stall on To-Space exhaustion):
+    // - Always pace at `availR / 2` once past the initial 4x working-set ramp
+    //   so promoted Old regions never shrink free To-Space headroom into an
+    //   unbounded +25% expansion spiral (even if a burst wave transiently
+    //   raises survival EWMA above 35%).
+    // - During initial working-set ramp (`committed < 4 * minKeep`) on
+    //   high-survival workloads (>= 35% survival, e.g. AST/JSON graph
+    //   building), allow `committed / 2` so the nursery scales smoothly instead
+    //   of shrinking into a premature Old GC spiral on a small initial heap.
     uint32_t availR = youngR + freeR;
     if (hasGrowthHeadroom) {
+        uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+        uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
+                                                 memory_order_relaxed);
         uint32_t targetYoungR = availR / 2U;
+        if (survEwma >= 350ULL && committed < minKeep * 4U) {
+            uint32_t warmTarget = committed / 2U;
+            if (warmTarget > targetYoungR) {
+                targetYoungR = warmTarget;
+            }
+        }
         if (targetYoungR < 8U)
             targetYoungR = 8U;
         return youngR >= targetYoungR;
