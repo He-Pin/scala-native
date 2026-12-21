@@ -402,9 +402,11 @@ static void scanStackRootFrames(RootScanCtx *ctx, MutatorThread *thread,
     HelixStackRootFrame *cur = thread->stackRootFrames;
     // Prune frames strictly below the active stack pointer (left behind if
     // exception unwinding or longjmp bypassed pop).
-    if (stackTop != NULL && thread->stackBottom != NULL &&
-        (uintptr_t)stackTop < (uintptr_t)thread->stackBottom) {
-        while (cur != NULL && (uintptr_t)cur < (uintptr_t)stackTop) {
+    if (stackTop != NULL &&
+        HelixMutator_InActiveStackSegment(thread, (uintptr_t)stackTop)) {
+        while (cur != NULL &&
+               HelixMutator_InActiveStackSegment(thread, (uintptr_t)cur) &&
+               (uintptr_t)cur < (uintptr_t)stackTop) {
             cur = cur->prev;
         }
         thread->stackRootFrames = cur;

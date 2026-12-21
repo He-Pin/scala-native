@@ -4937,6 +4937,98 @@ static void test_stack_root_frame_relocation_and_unwind(void) {
     printf("PASS\n");
 }
 
+
+typedef struct VtSuspendedScanCtx {
+    void *expected[2];
+    int hits[2];
+    int total;
+} VtSuspendedScanCtx;
+
+static void vtSuspendedScanRange(void *rawCtx, void *low, void *high) {
+    VtSuspendedScanCtx *ctx = (VtSuspendedScanCtx *)rawCtx;
+    assert((uintptr_t)high == (uintptr_t)low + sizeof(void *));
+    ctx->total++;
+    for (int i = 0; i < 2; i++) {
+        if (low == ctx->expected[i]) {
+            ctx->hits[i]++;
+        }
+    }
+}
+
+extern void scalanative_helix_on_stack_switch(void);
+
+static void test_vt_stack_roots_swap_and_watermark_disarm(void) {
+    printf("[Regression] VT stackRootFrames swap/scan & watermark disarm... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixStackRootFrame *orig = self->stackRootFrames;
+    self->stackRootFrames = NULL;
+
+    // Simulate two distinct virtual-thread root lists (ordered high > low).
+    HelixStackRootFrame vtFrames[2];
+    void *slotObjA = NULL;
+    void *slotObjB = NULL;
+    void *slotsA[1] = {&slotObjA};
+    void *slotsB[1] = {&slotObjB};
+    HelixStackRootFrame *frameA = &vtFrames[1];
+    HelixStackRootFrame *frameB = &vtFrames[0];
+    scalanative_helix_push_stack_roots(frameA, slotsA, 1);
+    scalanative_helix_push_stack_roots(frameB, slotsB, 1);
+    assert(self->stackRootFrames == frameB);
+
+    // 1. Suspend VT: swap to NULL carrier head. Carrier must not retain VT frames.
+    void *savedVt = scalanative_helix_swap_stack_roots(NULL);
+    assert(savedVt == (void *)frameB);
+    assert(self->stackRootFrames == NULL);
+
+    // 2. While suspended, suspended-stack scanner must visit every live slot.
+    VtSuspendedScanCtx scanCtx = {{&slotObjA, &slotObjB}, {0, 0}, 0};
+    scalanative_helix_scan_suspended_stack_roots(savedVt, vtSuspendedScanRange,
+                                                 &scanCtx);
+    assert(scanCtx.total == 2);
+    assert(scanCtx.hits[0] == 1);
+    assert(scanCtx.hits[1] == 1);
+
+    // 3. Resume VT on carrier: swap back saved head.
+    void *carrierHead = scalanative_helix_swap_stack_roots(savedVt);
+    assert(carrierHead == NULL);
+    assert(self->stackRootFrames == frameB);
+
+    // 4. Watermark disarm hook on stack switch clears wmExactFp even if set.
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    atomic_store_explicit(&self->wmExactFp, (intptr_t)0xdeadbeefULL,
+                          memory_order_release);
+    scalanative_helix_on_stack_switch();
+    assert(atomic_load_explicit(&self->wmExactFp, memory_order_acquire) == 0);
+#else
+    scalanative_helix_on_stack_switch();
+#endif
+
+    scalanative_helix_pop_stack_roots(frameB);
+    scalanative_helix_pop_stack_roots(frameA);
+    assert(self->stackRootFrames == NULL);
+
+    // 5. Cross-segment non-pruning: a frame outside the active stack segment
+    // must NOT be pruned when pushing a frame inside the active segment.
+    HelixStackRootFrame *heapFrame =
+        (HelixStackRootFrame *)malloc(sizeof(HelixStackRootFrame));
+    assert(heapFrame != NULL);
+    void *heapSlotObj = NULL;
+    void *heapSlots[1] = {&heapSlotObj};
+    heapFrame->prev = NULL;
+    heapFrame->count = 1;
+    heapFrame->slots = heapSlots;
+    self->stackRootFrames = heapFrame;
+    scalanative_helix_push_stack_roots(frameA, slotsA, 1);
+    assert(self->stackRootFrames == frameA);
+    assert(frameA->prev == heapFrame);
+    scalanative_helix_pop_stack_roots(frameA);
+    assert(self->stackRootFrames == heapFrame);
+    self->stackRootFrames = orig;
+    free(heapFrame);
+    printf("PASS\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -5000,6 +5092,7 @@ int main(void) {
     test_old_weakref_to_pinned_young_keeps_card_dirty();
     test_derived_pointer_pairing_and_zero_pin_relocation();
     test_stack_root_frame_relocation_and_unwind();
+    test_vt_stack_roots_swap_and_watermark_disarm();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

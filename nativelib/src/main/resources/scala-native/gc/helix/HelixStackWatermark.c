@@ -193,10 +193,14 @@ uint32_t HelixWm_FindExactFpTraps(HelixMutatorThread *thread,
 }
 
 void HelixRoots_DisarmWatermarkForCurrentThread(void) {
+    HelixMutatorThread *thread = HelixMutatorThread_Current();
+    if (thread != NULL) {
+        atomic_store_explicit(&thread->wmExactFp, 0, memory_order_release);
+    }
     if (!atomic_load_explicit(&g_wmEnabled, memory_order_acquire)) {
         return;
     }
-    HelixWm_DisarmThread(HelixMutatorThread_Current(), true);
+    HelixWm_DisarmThread(thread, true);
 }
 
 // Invoked from helix_return_barrier trampoline with retSlot == placeholder slot.
@@ -354,5 +358,11 @@ bool HelixPreciseRootList_Push(HelixPreciseRootList *list, void **slot,
     return true;
 }
 #endif // SCALANATIVE_HELIX_STATEPOINT
+
+void scalanative_helix_on_stack_switch(void) {
+#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_DisarmWatermarkForCurrentThread();
+#endif
+}
 
 #endif // SCALANATIVE_GC_HELIX && 64-bit

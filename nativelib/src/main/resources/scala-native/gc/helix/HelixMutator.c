@@ -69,7 +69,11 @@ void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
     // Prune any stale frames left behind by exception unwinding, longjmp, or
     // re-push of the same loop-scoped slot (downward-growing stacks).
     HelixStackRootFrame *prev = self->stackRootFrames;
-    while (prev != NULL && (uintptr_t)prev <= (uintptr_t)frame) {
+    bool frameInSeg =
+        HelixMutator_InActiveStackSegment(self, (uintptr_t)frame);
+    while (prev != NULL && frameInSeg &&
+           HelixMutator_InActiveStackSegment(self, (uintptr_t)prev) &&
+           (uintptr_t)prev <= (uintptr_t)frame) {
         prev = prev->prev;
     }
     frame->prev = prev;
@@ -88,6 +92,35 @@ void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame) {
          (uintptr_t)self->stackRootFrames <= (uintptr_t)frame)) {
         self->stackRootFrames = frame->prev;
         frame->slots = NULL;
+    }
+}
+
+void *scalanative_helix_swap_stack_roots(void *newHead) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL) {
+        return NULL;
+    }
+    HelixStackRootFrame *prev = self->stackRootFrames;
+    self->stackRootFrames = (HelixStackRootFrame *)newHead;
+    return (void *)prev;
+}
+
+void scalanative_helix_scan_suspended_stack_roots(
+    void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx) {
+    if (head == NULL || scan == NULL) {
+        return;
+    }
+    for (HelixStackRootFrame *cur = (HelixStackRootFrame *)head; cur != NULL;
+         cur = cur->prev) {
+        if (cur->slots == NULL) {
+            continue;
+        }
+        for (uint64_t i = 0; i < cur->count; i++) {
+            void **slot = (void **)cur->slots[i];
+            if (slot != NULL) {
+                scan(ctx, (void *)slot, (void *)(slot + 1));
+            }
+        }
     }
 }
 

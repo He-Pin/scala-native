@@ -152,6 +152,11 @@ private[scalanative] class Metadata(
     analysis.preprocessorDefinitions
       .exists(_.name == "__SCALANATIVE_DELIMCC_MULTISHOT")
 
+  /** One-shot continuations / virtual threads switch stacks across carriers */
+  lazy val usesOneShotContinuations: Boolean =
+    analysis.preprocessorDefinitions
+      .exists(_.name == "__SCALANATIVE_DELIMCC_ONESHOT")
+
   /** Proxies of reflectively called methods, registered at startup */
   lazy val reflectiveProxies: nir.Defn.Const =
     ReflectiveProxyTable.defn(proxies)

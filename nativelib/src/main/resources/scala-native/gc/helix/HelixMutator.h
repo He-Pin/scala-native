@@ -149,9 +149,30 @@ void HelixMutatorThreads_UnlockRead(void);
 void HelixMutatorThreads_LockWrite(void);
 void HelixMutatorThreads_UnlockWrite(void);
 void HelixMutatorThreads_AfterForkChild(void);
+static inline bool HelixMutator_InActiveStackSegment(MutatorThread *thread,
+                                                     uintptr_t addr) {
+    if (thread == NULL || thread->stackBottom == NULL) {
+        return false;
+    }
+    uintptr_t high = (uintptr_t)thread->stackBottom;
+    if (addr >= high) {
+        return false;
+    }
+    ThreadInfo *info = thread->threadInfo;
+    if (info != NULL && info->stackTop != NULL &&
+        (uintptr_t)info->stackTop < high) {
+        return addr >= (uintptr_t)info->stackTop;
+    }
+    const uintptr_t maxWin = 8ULL * 1024ULL * 1024ULL;
+    return (high - addr) <= maxWin;
+}
+
 void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
                                         void **slots, uint64_t count);
 void scalanative_helix_pop_stack_roots(HelixStackRootFrame *frame);
+void *scalanative_helix_swap_stack_roots(void *newHead);
+void scalanative_helix_scan_suspended_stack_roots(
+    void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);
 
 bool HelixMutatorThread_Init(word_t **stackBottom);
 NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom);

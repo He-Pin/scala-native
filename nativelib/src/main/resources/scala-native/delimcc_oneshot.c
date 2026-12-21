@@ -1,5 +1,9 @@
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
-extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+extern void scalanative_helix_on_stack_switch(void);
+extern void *scalanative_helix_swap_stack_roots(void *newHead);
+extern void scalanative_helix_scan_suspended_stack_roots(
+    void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);
 #endif
 #if (!defined(_WIN32) &&                                                       \
      (defined(__x86_64__) || defined(__aarch64__) || defined(__i386__) ||      \
@@ -147,6 +151,9 @@ typedef struct StackSlot {
     atomic_uint_fast64_t capturedIn;
     atomic_uint_fast64_t capture; // 0 while no continuation holds the stack
     void *captured;
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    void *helixStackRoots;
+#endif
 } StackSlot;
 
 #define STACK_SLOTS_PER_BLOCK 80
@@ -172,6 +179,9 @@ typedef struct SuspendedStack {
     void *guardPage; // inaccessible, may lie inside [top, bottom)
     struct SuspendedStack *next;
     StackSlot *slot;
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    void *helixStackRoots;
+#endif
 } SuspendedStack;
 
 #ifdef _WIN32
@@ -189,6 +199,9 @@ struct Coroutine {
     SuspendedStack captured; // first: a SuspendedStacks object points here
     StackSlot *slot;         // what the collector reads about this stack
     void *sp;                // saved by the switch while parked
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    void *helixStackRoots;
+#endif
     Coroutine *returnTo;
     Coroutine *from; // the coroutine that last switched to this one
     CoroutineState state;
@@ -312,8 +325,13 @@ static void scanWaitingStacks(void *data, GC_ScanRangeFn *scan, void *ctx) {
     FOREACH_STACK_SLOT(slot) {
         void *top =
             atomic_load_explicit(&slot->waitingTop, memory_order_relaxed);
-        if (top != NULL)
+        if (top != NULL) {
             scanStack(scan, ctx, top, slot->bottom, slot->guardPage);
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+            scalanative_helix_scan_suspended_stack_roots(slot->helixStackRoots,
+                                                         scan, ctx);
+#endif
+        }
     }
 }
 
@@ -327,6 +345,10 @@ static void scanCapturedStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     atomic_store(&stacks->slot->markedIn, scalanative_GC_mark_cycle());
     for (SuspendedStack *it = stacks; it != NULL; it = it->next) {
         scanStack(scan, ctx, it->top, it->bottom, it->guardPage);
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+        scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
+                                                     ctx);
+#endif
     }
 }
 
@@ -341,6 +363,10 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     // The first stack; a SuspendedStack is the start of its coroutine.
     for (SuspendedStack *it = slot->captured; it != NULL; it = it->next) {
         scanStack(scan, ctx, it->top, it->bottom, it->guardPage);
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+        scalanative_helix_scan_suspended_stack_roots(it->helixStackRoots, scan,
+                                                     ctx);
+#endif
     }
 }
 
@@ -1136,6 +1162,9 @@ static void addRoots(Coroutine *coroutine) {
     StackSlot *slot = coroutine->slot;
     slot->bottom = coroutine->bounds.bottom;
     slot->guardPage = closedGuardPage(coroutine);
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    slot->helixStackRoots = coroutine->helixStackRoots;
+#endif
     atomic_store_explicit(&slot->waitingTop, scanTop(coroutine),
                           memory_order_relaxed);
 }
@@ -1143,6 +1172,9 @@ static void addRoots(Coroutine *coroutine) {
 static void removeRoots(Coroutine *coroutine) {
     atomic_store_explicit(&coroutine->slot->waitingTop, NULL,
                           memory_order_relaxed);
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    coroutine->slot->helixStackRoots = NULL;
+#endif
 }
 
 // First thing a coroutine does when it gets control. The switch stored the
@@ -1179,8 +1211,10 @@ switchTo(ThreadState *thread, Coroutine *self, Coroutine *target) {
     self->pendingOverflow = thread->info->pendingStackOverflowException;
     self->guardOpen = thread->info->stackGuardOpen;
     target->from = self;
-#if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
-    HelixRoots_DisarmWatermarkForCurrentThread();
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    scalanative_helix_on_stack_switch();
+    self->helixStackRoots =
+        scalanative_helix_swap_stack_roots(target->helixStackRoots);
 #endif
 #ifdef _WIN32
     self->lastResortGuard = thread->info->lastResortGuard;
@@ -1455,6 +1489,9 @@ void *scalanative_continuation_oneshot_captured(Continuation *continuation,
         it->captured.guardPage = closedGuardPage(it);
         it->captured.next = it == top->label ? NULL : &it->returnTo->captured;
         it->captured.slot = top->slot;
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+        it->captured.helixStackRoots = it->helixStackRoots;
+#endif
         removeRoots(it);
     }
     atomic_store(&top->slot->markedIn, 0);

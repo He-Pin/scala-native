@@ -1345,7 +1345,7 @@ private[scalanative] object Lower {
                 }
                 helixLambdaRootFrames += frame
                 helixLambdaRootFrameInfo(n) = (frame, slots, refFields.size)
-                if (!meta.usesMultiShotContinuations) {
+                if (!meta.usesMultiShotContinuations && !meta.usesOneShotContinuations) {
                   buf.call(
                     HelixPushStackRootsSig,
                     HelixPushStackRoots,
@@ -3364,8 +3364,17 @@ private[scalanative] object Lower {
         }
       }
       (lambdaStackSlots.get(n), impl.name) match {
-        case (Some(slot), _) if !meta.usesMultiShotContinuations => stackAlloc(slot, n)
-        case (Some(slot), _)                                     =>
+        case (Some(slot), _)
+            if !meta.usesMultiShotContinuations && !meta.usesOneShotContinuations =>
+          stackAlloc(slot, n)
+        case (Some(_), _)
+            if meta.usesOneShotContinuations && !meta.usesMultiShotContinuations =>
+          // One-shot continuations / virtual threads may suspend and migrate
+          // between carrier OS threads; keep lambdas on the heap when only
+          // delimcc_oneshot is linked (scalanative_continuation_in_boundary is
+          // only defined by delimcc_multishot).
+          heapAlloc(n)
+        case (Some(slot), _) =>
           // Multi-shot continuations relocate frames, allocate on the heap there
           val inBoundary = buf.call(ContinuationInBoundarySig, ContinuationInBoundary, Nil, unwind)
           val isInBoundary = buf.comp(nir.Comp.Ine, nir.Type.Int, inBoundary, zero, unwind)

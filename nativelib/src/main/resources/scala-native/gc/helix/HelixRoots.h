@@ -103,4 +103,8 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
 void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #endif
 
+// Disarm watermark traps and clear cached frame pointers across continuation
+// or virtual-thread stack switches.
+void scalanative_helix_on_stack_switch(void);
+
 #endif // HELIX_ROOTS_H
