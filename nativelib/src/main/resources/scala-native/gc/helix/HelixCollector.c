@@ -774,6 +774,72 @@ void rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
     free(scanned);
 }
 
+static void forkChildHealSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+                                     Object *owner, void *ctx) {
+    (void)owner;
+    (void)ctx;
+    uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
+    if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
+        return;
+    Object *resolved = HelixObject_ResolveForwarded((Object *)val);
+    if (resolved != (Object *)val) {
+        atomic_store_explicit(slot, (uintptr_t)resolved, memory_order_relaxed);
+    }
+}
+
+void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
+                                          bool hadAnyCSet) {
+    if (!hadActiveGc && !hadAnyCSet)
+        return;
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    if (hadAnyCSet) {
+        // Child is strictly single-threaded: self-heal all live object slots
+        // pointing to forwarded objects before scrubbing 0b11 shells.
+        for (uint32_t rIdx = 0; rIdx < committed; rIdx++) {
+            HelixRegion *r = &heap->regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (st != HELIX_REGION_OLD && st != HELIX_REGION_YOUNG &&
+                st != HELIX_REGION_YOUNG_SURVIVOR &&
+                st != HELIX_REGION_HUMONGOUS_START) {
+                continue;
+            }
+            if (st != HELIX_REGION_HUMONGOUS_START &&
+                atomic_load_explicit(&r->bitmapState, memory_order_relaxed) !=
+                    HELIX_BM_FULL) {
+                HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+            }
+            uintptr_t base =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+            uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+            size_t gCur = HelixHeap_GranuleIndex(heap, base);
+            size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+            size_t found = 0;
+            while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
+                                           &found)) {
+                Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
+                uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+                if (h != 0 && !HelixObject_IsForwardedWord(h)) {
+                    visitObjectPreciseSlotsRange(
+                        heap, obj, 0, UINTPTR_MAX, true,
+                        HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                        forkChildHealSlotVisitor, NULL);
+                }
+                gCur = found + 1;
+            }
+        }
+        // Scrub forwarded 0b11 shells in every former CSet region before clearing
+        // csetTable entries.
+        for (uint32_t rIdx = 0; rIdx < committed; rIdx++) {
+            if (heap->csetTable != NULL &&
+                atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                     memory_order_relaxed) != HELIX_CSET_NONE) {
+                scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
+            }
+        }
+    }
+}
+
 void scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                                                   uint32_t rIdx) {
     HelixRegion *r = &heap->regions[rIdx];

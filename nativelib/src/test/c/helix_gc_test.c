@@ -5004,8 +5004,26 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
-        // Simulate a fork that happened mid-concurrent-GC with active flags
-        // and verify child resets cleanly and runs allocations + Young/Old GC.
+        // Simulate a fork mid-evacuation with:
+        // - active GC & barrier flags (incl. evac_active != 0)
+        // - a forwarded From-Space object (0b11 header) + unhealed ref slot
+        // - a dirty cardSnapshot entry that must be merged back into cardTable
+        TestNode *holder = allocNode(99100);
+        TestNode *fromObj = allocNode(99101);
+        TestNode *toCopy = allocNode(99101);
+        holder->next = fromObj;
+        atomic_store_explicit((_Atomic(uintptr_t) *)&fromObj->header,
+                              (uintptr_t)toCopy | HELIX_FORWARDING_TAG,
+                              memory_order_release);
+        uint32_t fromR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)fromObj);
+        size_t holderCard =
+            HelixHeap_CardIndex(&helixHeap, (uintptr_t)&holder->next);
+        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[fromR],
+                              HELIX_CSET_YOUNG, memory_order_release);
+        HelixHeap_EnsureYoungMetadata(&helixHeap);
+        helixHeap.cardTable[holderCard] = 0;
+        helixHeap.cardSnapshot[holderCard] = 1;
+
         atomic_store_explicit(&helixHeap.youngGcActive, true,
                               memory_order_relaxed);
         atomic_store_explicit(&helixHeap.oldGcActive, true,
@@ -5017,23 +5035,42 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
         atomic_store_explicit(&helixHeap.evacAbortState, 1,
                               memory_order_relaxed);
         atomic_store_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, 1,
+            memory_order_relaxed);
+        atomic_store_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1,
             memory_order_relaxed);
         atomic_store_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags, 1,
             memory_order_relaxed);
+
         HelixHeap_AfterForkChild(&helixHeap);
+
         assert(!atomic_load(&helixHeap.youngGcActive));
         assert(!atomic_load(&helixHeap.oldGcActive));
         assert(!atomic_load(&helixHeap.oldMarkingActive));
         assert(atomic_load(&helixHeap.currentOldGroup) == -1);
         assert(atomic_load(&helixHeap.evacAbortState) == 0);
         assert(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                   memory_order_relaxed) == 0);
+        assert(atomic_load_explicit(
                    (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
                    memory_order_relaxed) == 0);
         assert(atomic_load_explicit(
                    (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
                    memory_order_relaxed) == 0);
+        // Mid-evac recovery healed holder->next, scrubbed 0b11 header, and
+        // OR-merged dirty cardSnapshot back into cardTable.
+        assert(holder->next == toCopy);
+        assert(holder->next->id == 99101);
+        assert(atomic_load_explicit((_Atomic(uintptr_t) *)&fromObj->header,
+                                    memory_order_relaxed) == 0);
+        assert(helixHeap.cardTable[holderCard] == 1);
+        assert(helixHeap.cardSnapshot[holderCard] == 0);
+        assert(atomic_load_explicit(
+                   (_Atomic(uint8_t) *)&helixHeap.csetTable[fromR],
+                   memory_order_relaxed) == HELIX_CSET_NONE);
 
         for (int i = 0; i < 64; i++) {
             TestNode *n = allocNode(700000ULL + (uint64_t)i);
@@ -5136,24 +5173,33 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
                                 sizeof(uintptr_t));
     size_t wrCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&wr->referent);
 
-    // Permanently pin target's region so Round 1 excludes it from Young CSet
-    // (csetTable[targetR] == HELIX_CSET_NONE while state is YOUNG/SURVIVOR).
+    // Pin target's region with oldGcActive=true so Round 1 excludes it from
+    // Young CSet without in-place tenuring (state stays YOUNG_SURVIVOR).
+    bool prevOldActive = atomic_load_explicit(&helixHeap.oldGcActive,
+                                              memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
     HelixRegion_AddPermanentPin(&helixHeap.regions[targetR]);
     target = NULL;
     scrubStackFrame();
     HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.oldGcActive, prevOldActive,
+                          memory_order_release);
 
     wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
     assert(wr != NULL);
     uint32_t wrR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)wr);
     HelixRegionState wrSt = (HelixRegionState)atomic_load_explicit(
         &helixHeap.regions[wrR].state, memory_order_relaxed);
+    HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[targetR].state, memory_order_relaxed);
+    assert(targetSt == HELIX_REGION_YOUNG ||
+           targetSt == HELIX_REGION_YOUNG_SURVIVOR);
     if (wrSt == HELIX_REGION_OLD) {
         assert(helixHeap.cardTable[wrCard] != 0);
     }
 
     // Unpin target's region and run Round 2 Young GC: WeakRef must be cleared.
-    atomic_store_explicit(&helixHeap.regions[targetR].permanentPins, 0,
+    atomic_store_explicit(&helixHeap.regions[targetR].permanentPinCount, 0,
                           memory_order_release);
     HelixCollector_CollectYoung(&helixHeap, true);
     wr = (TestWeakRef *)atomic_load(&tPinnedWrRoot);
