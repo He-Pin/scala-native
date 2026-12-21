@@ -96,7 +96,11 @@ void scalanative_tls_gc_slots(void **outSlots[3]) {
 }
 
 bool scalanative_detectExternalThreadStack(ThreadInfo *info) {
-    volatile uintptr_t sp = (uintptr_t)&info;
+#ifdef _MSC_VER
+    uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
+#else
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+#endif
     info->stackTop = (void *)sp;
     info->stackBottom = (void *)((sp + 4096) & ~(uintptr_t)4095);
     return true;
@@ -2923,11 +2927,17 @@ typedef struct CoRunOldDriverArgs {
     atomic_bool *stopFlag;
     atomic_int *oldCyclesDone;
     int targetCycles;
+    uint64_t coRunBefore;
 } CoRunOldDriverArgs;
 
 static void *coRunOldDriverThread(void *raw) {
     CoRunOldDriverArgs *args = (CoRunOldDriverArgs *)raw;
-    for (int i = 0; i < args->targetCycles; i++) {
+    for (int i = 0;
+         i < args->targetCycles ||
+         (i < 64 &&
+          atomic_load_explicit(&helixHeap.coRunYoungDuringOldMarkCount,
+                               memory_order_acquire) == args->coRunBefore);
+         i++) {
         HelixCollector_CollectOld(&helixHeap, true);
         atomic_fetch_add_explicit(args->oldCyclesDone, 1, memory_order_release);
     }
@@ -2961,6 +2971,7 @@ static void *coRunMutatorThread(void *raw) {
         // a co-running Young GC directly!
         if (atomic_load_explicit(&helixHeap.oldMarkingActive,
                                  memory_order_acquire)) {
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
             HelixCollector_CollectYoung(&helixHeap, true);
         }
         scalanative_GC_yield();
@@ -3088,7 +3099,7 @@ static NOINLINE void test_corunning_young_during_old_phase1_mark(void) {
 
     atomic_bool stopFlag = false;
     atomic_int oldCyclesDone = 0;
-    CoRunOldDriverArgs driverArgs = {&stopFlag, &oldCyclesDone, 6};
+    CoRunOldDriverArgs driverArgs = {&stopFlag, &oldCyclesDone, 6, coRunBefore};
 
     ArrayHeader *curShared = (ArrayHeader *)helixLoadRef(&sharedRoot);
     scalanative_GC_helix_pin(curShared);
@@ -3115,6 +3126,7 @@ static NOINLINE void test_corunning_young_during_old_phase1_mark(void) {
         }
         if (atomic_load_explicit(&helixHeap.oldMarkingActive,
                                  memory_order_acquire)) {
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
             HelixCollector_CollectYoung(&helixHeap, true);
         }
         scalanative_GC_yield();

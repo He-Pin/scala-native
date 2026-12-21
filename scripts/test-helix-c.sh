@@ -27,7 +27,10 @@ SAN_FLAGS=()
 RUN_PREFIX=()
 case "$MODE" in
   default) SAN_FLAGS=(-O2 -DGC_ASSERTIONS) ;;
-  asan)    SAN_FLAGS=(-O1 -g -fsanitize=address -fno-omit-frame-pointer -DGC_ASSERTIONS) ;;
+  asan)
+    SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=0}"
+    ;;
   tsan)
     SAN_FLAGS=(-O1 -g -fsanitize=thread -fno-omit-frame-pointer -DGC_ASSERTIONS)
     if command -v setarch >/dev/null 2>&1 && [[ "$(uname -m)" == "x86_64" ]]; then

@@ -20,7 +20,8 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap);
 // virtual-thread / continuation frames (see PR #5799 / #5149).
 // HELIX_BARRIER_SLOW_PATH (void) uses preserve_most + cold on POSIX
 // aarch64/x86_64; HELIX_LVB_SLOW_PATH (non-void read barriers) uses
-// preserve_most + cold on POSIX aarch64 only so .bc/.c match across Clang 15-22.
+// preserve_most + cold on POSIX aarch64 only so .bc/.c match across Clang
+// 15-22.
 
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot);

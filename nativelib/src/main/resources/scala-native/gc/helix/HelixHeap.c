@@ -128,9 +128,9 @@ static void *mapMetadataOrExit(size_t size, const char *what) {
     return mem;
 }
 
+#ifdef _WIN32
 static void commitMetadataRange(void *base, size_t byteOff, size_t byteLen,
                                 const char *what) {
-#ifdef _WIN32
     if (base == NULL || byteLen == 0) {
         return;
     }
@@ -153,19 +153,12 @@ static void commitMetadataRange(void *base, size_t byteOff, size_t byteLen,
                      commitSize, start, what);
         _Exit(1);
     }
-#else
-    (void)base;
-    (void)byteOff;
-    (void)byteLen;
-    (void)what;
-#endif
 }
 
 static void commitBitmapRegionRange(const HelixHeap *heap,
                                     const HelixBitmap *bm,
                                     uint32_t startRegion, uint32_t regionCount,
                                     const char *what) {
-#ifdef _WIN32
     if (bm->words == NULL || regionCount == 0) {
         return;
     }
@@ -176,19 +169,11 @@ static void commitBitmapRegionRange(const HelixHeap *heap,
     size_t endWord = (endGranule + 63U) >> 6;
     commitMetadataRange((void *)bm->words, startWord * sizeof(uint64_t),
                         (endWord - startWord) * sizeof(uint64_t), what);
-#else
-    (void)heap;
-    (void)bm;
-    (void)startRegion;
-    (void)regionCount;
-    (void)what;
-#endif
 }
 
 static void commitCardRegionRange(const HelixHeap *heap, uint8_t *table,
                                   uint32_t startRegion, uint32_t regionCount,
                                   size_t elemSize, const char *what) {
-#ifdef _WIN32
     if (table == NULL || regionCount == 0) {
         return;
     }
@@ -197,15 +182,8 @@ static void commitCardRegionRange(const HelixHeap *heap, uint8_t *table,
     size_t cardCount = (size_t)regionCount * cardsPerRegion;
     commitMetadataRange((void *)table, startCard * elemSize,
                         cardCount * elemSize, what);
-#else
-    (void)heap;
-    (void)table;
-    (void)startRegion;
-    (void)regionCount;
-    (void)elemSize;
-    (void)what;
-#endif
 }
+#endif
 
 static void commitCoreMetadataRange(HelixHeap *heap, uint32_t startRegion,
                                     uint32_t regionCount) {

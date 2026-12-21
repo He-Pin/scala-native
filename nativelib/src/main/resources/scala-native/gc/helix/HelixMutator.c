@@ -1,4 +1,7 @@
 #include <stdint.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixMutator.h"
@@ -438,8 +441,11 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
 // slots in inlined allocation / safepoint frames (matches
 // MutatorThread_approximateStackTop in immix_commix/MutatorThread.c).
 NOINLINE static intptr_t helixApproximateStackTop(void) {
-    volatile word_t sp = 0;
-    sp = (word_t)&sp;
+#ifdef _MSC_VER
+    uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
+#else
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+#endif
     assert(((intptr_t)sp & HELIX_MUTATOR_ADMITTING_TAG) == 0);
     return (intptr_t)sp;
 }
