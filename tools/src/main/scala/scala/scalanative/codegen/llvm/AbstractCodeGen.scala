@@ -472,6 +472,7 @@ private[codegen] abstract class AbstractCodeGen(
   private var spCurrentRef = mutable.LongMap.empty[ir.Value]
   private var spBlockExitRef = mutable.HashMap.empty[Int, mutable.LongMap[ir.Value]]
   private var spInvokeLive = mutable.LongMap.empty[Array[Long]]
+  private var spInvokeLiveSlots = mutable.LongMap.empty[Array[Int]]
   private var spInvokeEntryRefs = mutable.LongMap.empty[mutable.LongMap[ir.Value]]
   private var spPhis = mutable.ArrayBuffer.empty[(Block, Long, ir.LocalId)]
   private var spNirRefPhis = mutable.ArrayBuffer.empty[(Block, Int, ir.LocalId, ir.TypeId)]
@@ -597,6 +598,7 @@ private[codegen] abstract class AbstractCodeGen(
     spCurrentRef.clear()
     spBlockExitRef.clear()
     spInvokeLive.clear()
+    spInvokeLiveSlots.clear()
     spInvokeEntryRefs.clear()
     spPhis.clear()
     spNirRefPhis.clear()
@@ -765,22 +767,35 @@ private[codegen] abstract class AbstractCodeGen(
   protected[llvm] def emitLandingPadRelocates(excname: nir.Local, lpToken: ir.Value): Unit = {
     if (!inDirectStatepointFn) return
     val live = spInvokeLive.getOrElse(excname.id, Array.emptyLongArray)
+    val slots = spInvokeLiveSlots.getOrElse(excname.id, Array.emptyIntArray)
     val entryRefs = spInvokeEntryRefs.getOrElse(excname.id, mutable.LongMap.empty[ir.Value])
     val newRefs = entryRefs.clone()
-    var i = 0
-    while (i < live.length) {
-      val r = live(i)
+    var maxSlot = -1
+    var si = 0
+    while (si < slots.length) {
+      if (slots(si) > maxSlot) maxSlot = slots(si)
+      si += 1
+    }
+    val slotRelocs = if (maxSlot >= 0) new Array[ir.LocalId](maxSlot + 1) else Array.empty[ir.LocalId]
+    var s = 0
+    while (s <= maxSlot) {
       val rel = freshLocal(gcPtrType)
       functionBuilder.call(
         gcRelocateP1Decl,
         ir.Values(
           lpToken,
-          ir.Value.const(constants.int(types.i32, i)),
-          ir.Value.const(constants.int(types.i32, i))
+          ir.Value.const(constants.int(types.i32, s)),
+          ir.Value.const(constants.int(types.i32, s))
         ),
         rel
       )
-      newRefs(r) = ir.Value.local(rel)
+      slotRelocs(s) = rel
+      s += 1
+    }
+    var i = 0
+    while (i < live.length) {
+      val slot = slots(i)
+      if (slot >= 0) newRefs(live(i)) = ir.Value.local(slotRelocs(slot))
       i += 1
     }
     spCurrentRef = newRefs
@@ -1710,6 +1725,7 @@ private[codegen] abstract class AbstractCodeGen(
         spCurrentRef.clear()
         spBlockExitRef.clear()
         spInvokeLive.clear()
+    spInvokeLiveSlots.clear()
         spInvokeEntryRefs.clear()
         spPhis.clear()
         spNirRefPhis.clear()
@@ -2341,7 +2357,9 @@ private[codegen] abstract class AbstractCodeGen(
           spArgs.length
         )
 
-        val liveVals = new Array[Int](liveArr.length)
+        val liveSlots = new Array[Int](liveArr.length)
+        val uniqLiveBuf = new Array[Int](liveArr.length)
+        var uniqCount = 0
         var li = 0
         while (li < liveArr.length) {
           val r = liveArr(li)
@@ -2350,9 +2368,29 @@ private[codegen] abstract class AbstractCodeGen(
             if (known >= 0) ir.Value.local(ir.LocalId(known))
             else ir.Value.const(constants.nullOf(gcPtrType))
           })
-          liveVals(li) = castAddrSpaceIfNeeded(rv, gcPtrType).bits
+          if (rv.isConst || rv.isGlobal) {
+            liveSlots(li) = -1
+          } else {
+            val bits = castAddrSpaceIfNeeded(rv, gcPtrType).bits
+            var found = -1
+            var ui = 0
+            while (ui < uniqCount && found < 0) {
+              if (uniqLiveBuf(ui) == bits) found = ui
+              ui += 1
+            }
+            if (found >= 0) {
+              liveSlots(li) = found
+            } else {
+              liveSlots(li) = uniqCount
+              uniqLiveBuf(uniqCount) = bits
+              uniqCount += 1
+            }
+          }
           li += 1
         }
+        val liveVals =
+          if (uniqCount == uniqLiveBuf.length) uniqLiveBuf
+          else java.util.Arrays.copyOf(uniqLiveBuf, uniqCount)
         val bundles =
           if (liveVals.isEmpty) Nil
           else Seq(ir.Inst.OperandBundle("gc-live", new ir.Values(liveVals)))
@@ -2371,20 +2409,26 @@ private[codegen] abstract class AbstractCodeGen(
               spCurrentRef(letInst.id.id) = ir.Value.local(resId)
             }
           }
-          var ri = 0
-          while (ri < liveArr.length) {
-            val r = liveArr(ri)
+          val slotRelocs = if (uniqCount > 0) new Array[ir.LocalId](uniqCount) else Array.empty[ir.LocalId]
+          var s = 0
+          while (s < uniqCount) {
             val rel = freshLocal(gcPtrType)
             functionBuilder.call(
               gcRelocateP1Decl,
               ir.Values(
                 ir.Value.local(spToken),
-                ir.Value.const(constants.int(types.i32, ri)),
-                ir.Value.const(constants.int(types.i32, ri))
+                ir.Value.const(constants.int(types.i32, s)),
+                ir.Value.const(constants.int(types.i32, s))
               ),
               rel
             )
-            spCurrentRef(r) = ir.Value.local(rel)
+            slotRelocs(s) = rel
+            s += 1
+          }
+          var ri = 0
+          while (ri < liveArr.length) {
+            val slot = liveSlots(ri)
+            if (slot >= 0) spCurrentRef(liveArr(ri)) = ir.Value.local(slotRelocs(slot))
             ri += 1
           }
         }
@@ -2405,6 +2449,7 @@ private[codegen] abstract class AbstractCodeGen(
           case nir.Next.Unwind(nir.Val.Local(excname, _), _) =>
             val entryRefsCopy = spCurrentRef.clone()
             spInvokeLive(excname.id) = liveArr
+            spInvokeLiveSlots(excname.id) = liveSlots
             spInvokeEntryRefs(excname.id) = entryRefsCopy
             currentBlockSplit += 1
             val normal = blockOf(currentBlockName, currentBlockSplit)
