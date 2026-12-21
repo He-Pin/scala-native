@@ -552,6 +552,8 @@ private[codegen] abstract class AbstractCodeGen(
     "scalanative_set_errno",
     "scalanative_StackOverflowGuards_check",
     "scalanative_take_current_exception",
+    "_SM17java.lang.String$D11narrowCharsLAc_iLAb_iiuEO",
+    "_SM35scala.scalanative.runtime.LazyVals$D6objCASR_L16java.lang.ObjectL16java.lang.ObjectzEO",
     "memcpy",
     "memmove",
     "memset",
@@ -559,6 +561,14 @@ private[codegen] abstract class AbstractCodeGen(
     "strlen",
     "strcmp",
     "strncmp"
+  )
+
+  // Verified non-allocating, non-safepointing helpers whose only non-leaf calls
+  // are cold dead-after-throw paths (never skipped when hasUnwind is true).
+  private val helixVerifiedThrowOnlyLeafCallees: Set[String] = Set(
+    "_SM16java.lang.ObjectD8getClassL15java.lang.ClassEO",
+    "_SM16java.lang.StringD8getCharsiiLAc_iuEO",
+    "_SM16java.lang.StringD6equalsL16java.lang.ObjectzEO"
   )
 
   private val helixDeadAfterThrowCallees: Set[String] = Set(
@@ -745,7 +755,10 @@ private[codegen] abstract class AbstractCodeGen(
       n.startsWith("llvm.") ||
         helixGcLeafCallees.contains(n) ||
         AbstractCodeGen.helixPureLeafCallees.contains(m) ||
-        (!hasUnwind && AbstractCodeGen.helixThrowOnlyLeafCallees.contains(m))
+        (!hasUnwind && (
+          AbstractCodeGen.helixThrowOnlyLeafCallees.contains(m) ||
+          helixVerifiedThrowOnlyLeafCallees.contains(n)
+        ))
     case _ => false
   }
 
