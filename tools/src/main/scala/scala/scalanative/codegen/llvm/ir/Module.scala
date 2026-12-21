@@ -109,7 +109,9 @@ private[scalanative] object Global {
       subprogram: MetadataRef,
       attrs: GlobalAttrs,
       /** null for a declaration */
-      body: FunctionBody
+      body: FunctionBody,
+      /** Optional LLVM GC strategy name (e.g. "statepoint-example"), empty if none. */
+      gcStrategy: String = ""
   ) extends Global {
     def isDeclaration: Boolean = body == null
   }
