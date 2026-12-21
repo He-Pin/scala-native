@@ -632,6 +632,27 @@ private[scalanative] object TextWriter extends ModuleWriter {
       value(callee)
     }
 
+    private def operandBundles(bundles: Seq[Inst.OperandBundle]): Unit = {
+      if (bundles.nonEmpty) {
+        out.str(" [ ")
+        var bi = 0
+        while (bi < bundles.length) {
+          if (bi > 0) out.str(", ")
+          val b = bundles(bi)
+          out.char('"').str(b.tag).str("\"(")
+          var vi = 0
+          while (vi < b.values.length) {
+            if (vi > 0) out.str(", ")
+            typedValue(b.values(vi))
+            vi += 1
+          }
+          out.char(')')
+          bi += 1
+        }
+        out.str(" ]")
+      }
+    }
+
     private def args(args: Values, attrs: AttributeListId): Unit = {
       val al = m.attributes(attrs)
       out.char('(')
@@ -787,17 +808,19 @@ private[scalanative] object TextWriter extends ModuleWriter {
           out.char(']')
           i += 1
         }
-      case Inst.Call(fnTy, fn, as, cc, attrs, tail, flags) =>
+      case Inst.Call(fnTy, fn, as, cc, attrs, tail, flags, bundles) =>
         if (tail != TailCallKind.None) out.str(tail.name).char(' ')
         out.str("call")
         fastMath(flags)
         out.char(' ')
         callee(fnTy, fn, attrs, cc)
         args(as, attrs)
-      case Inst.Invoke(fnTy, fn, as, cc, attrs, normal, unwind) =>
+        operandBundles(bundles)
+      case Inst.Invoke(fnTy, fn, as, cc, attrs, normal, unwind, bundles) =>
         out.str("invoke ")
         callee(fnTy, fn, attrs, cc)
         args(as, attrs)
+        operandBundles(bundles)
         out.str(" to ")
         blockRef(normal)
         out.str(" unwind ")

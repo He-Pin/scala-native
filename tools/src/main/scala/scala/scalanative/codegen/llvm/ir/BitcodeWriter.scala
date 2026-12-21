@@ -1530,7 +1530,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
       val f = fastMathFlags(flags)
       if (f != 0) rec += f
       s.emitRecord(Code.Function.Phi)
-    case Inst.Call(fnTy, callee, args, cc, attrs, tail, flags) =>
+    case Inst.Call(fnTy, callee, args, cc, attrs, tail, flags, bundles) =>
+      if (bundles.nonEmpty) throw new UnsupportedOperationException("BitcodeWriter operand bundles not yet implemented; use TextWriter")
       rec += attrs.raw
       val f = fastMathFlags(flags)
       rec += cc.code.toLong << Code.Call.CallingConv | 1L << Code.Call.ExplicitType |
@@ -1545,7 +1546,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
       pushValueAndType(callee)
       pushArgs(fnTy, args)
       s.emitRecord(Code.Function.Call)
-    case Inst.Invoke(fnTy, callee, args, cc, attrs, normal, unwind) =>
+    case Inst.Invoke(fnTy, callee, args, cc, attrs, normal, unwind, bundles) =>
+      if (bundles.nonEmpty) throw new UnsupportedOperationException("BitcodeWriter operand bundles not yet implemented; use TextWriter")
       rec += attrs.raw
       rec += cc.code.toLong | 1L << Code.Call.InvokeExplicitType
       rec += block(normal)

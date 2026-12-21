@@ -609,6 +609,30 @@ private[scalanative] final class FunctionBuilder private[ir] (
   def call(callee: GlobalId, args: Values, result: LocalId): Value =
     call(module.global(callee).valueType, Value.global(callee), args, result)
 
+  def patchPhi(result: LocalId, values: Values, from: BlockIds): Unit = {
+    var i = 0
+    while (i < insts.size) {
+      if (results(i) == result.raw) {
+        insts(i) match {
+          case p: Inst.Phi =>
+            use(values)
+            var k = 0
+            while (k < values.length) {
+              expect(values(k), p.ty, "patchPhi")
+              checkBlock(from(k))
+              k += 1
+            }
+            insts(i) = p.copy(values = values, from = from)
+            return
+          case other =>
+            fail(s"patchPhi expected Phi for $result, found $other")
+        }
+      }
+      i += 1
+    }
+    fail(s"patchPhi could not find Phi for $result")
+  }
+
   def call(
       fnTy: TypeId,
       callee: Value,
@@ -617,10 +641,12 @@ private[scalanative] final class FunctionBuilder private[ir] (
       attrs: AttributeListId = AttributeListId.Empty,
       callingConv: CallingConv = CallingConv.C,
       tail: TailCallKind = TailCallKind.None,
-      flags: InstFlags = InstFlags.None
+      flags: InstFlags = InstFlags.None,
+      bundles: Seq[Inst.OperandBundle] = Nil
   ): Value = {
     val f = checkCall(fnTy, callee, args)
-    add(Inst.Call(fnTy, callee, args, callingConv, attrs, tail, flags), result, f.ret)
+    bundles.foreach(b => use(b.values))
+    add(Inst.Call(fnTy, callee, args, callingConv, attrs, tail, flags, bundles), result, f.ret)
   }
 
   def invoke(
@@ -631,11 +657,13 @@ private[scalanative] final class FunctionBuilder private[ir] (
       unwind: BlockId,
       result: LocalId = LocalId.None,
       attrs: AttributeListId = AttributeListId.Empty,
-      callingConv: CallingConv = CallingConv.C
+      callingConv: CallingConv = CallingConv.C,
+      bundles: Seq[Inst.OperandBundle] = Nil
   ): Value = {
     val f = checkCall(fnTy, callee, args)
     checkBlock(normal); checkBlock(unwind)
-    add(Inst.Invoke(fnTy, callee, args, callingConv, attrs, normal, unwind), result, f.ret)
+    bundles.foreach(b => use(b.values))
+    add(Inst.Invoke(fnTy, callee, args, callingConv, attrs, normal, unwind, bundles), result, f.ret)
   }
 
   def landingPad(ty: TypeId, cleanup: Boolean, clauses: Values, filters: Array[Boolean], result: LocalId): Value = {

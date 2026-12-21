@@ -82,11 +82,17 @@ private[scalanative] object LLVM {
     else Future.successful(objPath)
   }
 
+  private def isHelixDirectStatepointEnabled(implicit config: Config): Boolean =
+    config.gc == GC.helix &&
+      (sys.env.get("GC_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")) ||
+        sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")))
+
   private def isHelixStatepointEnabled(implicit config: Config): Boolean =
     config.gc == GC.helix &&
-      sys.env.get("GC_HELIX_STATEPOINT").exists(v =>
-        v == "1" || v.equalsIgnoreCase("true")
-      )
+      (isHelixDirectStatepointEnabled ||
+        sys.env.get("GC_HELIX_STATEPOINT").exists(v =>
+          v == "1" || v.equalsIgnoreCase("true")
+        ))
 
   private def compileFile(
       srcPath: Path,
@@ -97,6 +103,7 @@ private[scalanative] object LLVM {
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
   ): Future[Path] = Future {
+    val helixDirectSpEnabled = isHelixDirectStatepointEnabled
     val helixStatepointEnabled = isHelixStatepointEnabled
     val workDir = config.workDir
     val rawInpath = srcPath.abs
@@ -104,7 +111,7 @@ private[scalanative] object LLVM {
     val isCpp = rawInpath.endsWith(cppExt)
     val isIR = isLlvmIR(rawInpath)
     val inpath =
-      if (isIR && helixStatepointEnabled) {
+      if (isIR && helixStatepointEnabled && !helixDirectSpEnabled) {
         val clangDir = config.clang.getParent
         val optBin = Seq(
           Option(clangDir).map(_.resolve("opt")).filter(_.toFile.canExecute),
@@ -268,6 +275,7 @@ private[scalanative] object LLVM {
     val langOptions = {
       if (isIR) Nil
       else if (isCpp) cppOptions(analysis)
+      else if (helixDirectSpEnabled) cOptions ++ Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP")
       else if (helixStatepointEnabled) cOptions :+ "-DSCALANATIVE_HELIX_STATEPOINT"
       else cOptions
     }

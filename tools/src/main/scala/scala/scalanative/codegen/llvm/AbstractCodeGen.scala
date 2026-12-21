@@ -362,13 +362,496 @@ private[codegen] abstract class AbstractCodeGen(
     !targetsWindows &&
       (meta.buildConfig.targetsAarch64 || meta.buildConfig.targetsX86_64)
 
+  // Opt-in Helix GC direct explicit gc.statepoint mode (zero opt-16!).
+  protected[llvm] lazy val helixDirectStatepointEnabled: Boolean =
+    meta.config.gc == scala.scalanative.build.GC.helix &&
+      (sys.env.get("GC_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")) ||
+        sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")))
+
   // Opt-in Helix GC statepoint mode (strictly gated on GC.helix + env flag).
   private lazy val helixStatepointEnabled: Boolean =
     meta.config.gc == scala.scalanative.build.GC.helix &&
-      sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true"))
+      (helixDirectStatepointEnabled ||
+        sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true")))
 
-  private lazy val gcPtrType: ir.TypeId =
+  protected[llvm] lazy val gcPtrType: ir.TypeId =
     if (helixStatepointEnabled) types.ptr(ir.AddressSpace(1)) else types.ptr
+
+  private val helixGcLeafCallees: Set[String] = Set(
+    "scalanative_GC_helix_load_barrier",
+    "scalanative_GC_helix_load_barrier_fast",
+    "scalanative_GC_helix_satb_barrier",
+    "scalanative_GC_helix_satb_fast",
+    "scalanative_GC_helix_card_fast",
+    "scalanative_GC_helix_satb_keep_alive",
+    "scalanative_GC_helix_identity_hash_code",
+    "scalanative_GC_helix_pin",
+    "scalanative_GC_helix_arraycopy_refs",
+    "scalanative_GC_helix_clone_barrier",
+    "scalanative_GC_helix_atomic_cas_intptr",
+    "scalanative_GC_helix_weak_ref_get",
+    "scalanative_GC_helix_weak_ref_refers_to",
+    "scalanative_atomic_memory_order_release",
+    "scalanative_atomic_thread_fence",
+    "scalanative_StackOverflowGuards_check",
+    "scalanative_take_current_exception",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "strlen",
+    "strcmp",
+    "strncmp"
+  )
+
+  private val helixDeadAfterThrowCallees: Set[String] = Set(
+    "scalanative_throw",
+    "_SM34scala.scalanative.runtime.package$D16throwNullPointernEO",
+    "_SM34scala.scalanative.runtime.package$D14throwClassCastR_R_nEO",
+    "_SM34scala.scalanative.runtime.package$D16throwOutOfBoundsiinEO",
+    "_SM34scala.scalanative.runtime.package$D19throwDivisionByZeronEO"
+  )
+
+  // Per-module statepoint intrinsic declarations
+  private var gcStatepointDecl: ir.GlobalId = ir.GlobalId.None
+  private var gcRelocateP1Decl: ir.GlobalId = ir.GlobalId.None
+  private val gcResultDecls = mutable.HashMap.empty[ir.TypeId, ir.GlobalId]
+  private var gcNextStatepointId: Long = 2882400000L
+
+  private def ensureStatepointDecls(): Unit = {
+    if (gcStatepointDecl.isNone) {
+      gcStatepointDecl = moduleBuilder.function(
+        "llvm.experimental.gc.statepoint.p0",
+        types.function(
+          types.token,
+          new ir.TypeIds(Array(types.i64.raw, types.i32.raw, types.ptr.raw, types.i32.raw, types.i32.raw)),
+          varargs = true
+        )
+      )
+      moduleBuilder.place(gcStatepointDecl)
+      gcRelocateP1Decl = moduleBuilder.function(
+        "llvm.experimental.gc.relocate.p1",
+        types.function(
+          gcPtrType,
+          new ir.TypeIds(Array(types.token.raw, types.i32.raw, types.i32.raw)),
+          varargs = false
+        )
+      )
+      moduleBuilder.place(gcRelocateP1Decl)
+    }
+  }
+
+  private def gcResultSuffix(ty: ir.TypeId): String = types(ty) match {
+    case ir.Type.Integer(bits) => s"i$bits"
+    case ir.Type.Float         => "f32"
+    case ir.Type.Double        => "f64"
+    case ir.Type.Ptr(as)       => s"p${as.number}"
+    case other                 => s"t${ty.raw}"
+  }
+
+  private def gcResultDecl(retTy: ir.TypeId): ir.GlobalId = {
+    gcResultDecls.getOrElseUpdate(
+      retTy, {
+        val id = moduleBuilder.function(
+          s"llvm.experimental.gc.result.${gcResultSuffix(retTy)}",
+          types.function(retTy, new ir.TypeIds(Array(types.token.raw)), varargs = false)
+        )
+        moduleBuilder.place(id)
+        id
+      }
+    )
+  }
+
+  // Per-function direct statepoint tracking state
+  private var inDirectStatepointFn: Boolean = false
+  private var spLiveIn = mutable.HashMap.empty[nir.Local, mutable.LinkedHashSet[Long]]
+  private var spCallLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
+  private var spDeadAfterThrow = new java.util.IdentityHashMap[nir.Inst.Let, java.lang.Boolean]()
+  private var spRelocatedIds = mutable.LinkedHashSet.empty[Long]
+  private var spRefTypes = mutable.LongMap.empty[ir.TypeId]
+  private var spCurrentRef = mutable.LongMap.empty[ir.Value]
+  private var spBlockExitRef = mutable.HashMap.empty[Int, mutable.LongMap[ir.Value]]
+  private var spInvokeLive = mutable.LongMap.empty[Array[Long]]
+  private var spInvokeEntryRefs = mutable.LongMap.empty[mutable.LongMap[ir.Value]]
+  private var spPhis = mutable.ArrayBuffer.empty[(Block, Long, ir.LocalId)]
+  private var spNirRefPhis = mutable.ArrayBuffer.empty[(Block, Int, ir.LocalId, ir.TypeId)]
+  private var spNextInstIsUnreachable: Boolean = false
+
+  private def isRefKindLocal(ty: nir.Type): Boolean =
+    ty.isInstanceOf[nir.Type.RefKind] && ty != nir.Type.Unit
+
+  private def canonicalRefId(id: Long): Long = {
+    var cur = id
+    var guard = 0
+    while (guard < 64) {
+      val c = copies.getOrNull(cur)
+      c match {
+        case nir.Val.Local(next, _) => cur = next.id
+        case _                      => return cur
+      }
+      guard += 1
+    }
+    cur
+  }
+
+  private def collectRefUsesInVal(v: nir.Val, dst: mutable.Set[Long]): Unit = v match {
+    case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
+      val canon = canonicalRefId(id.id)
+      dst += canon
+      if (!spRefTypes.contains(canon)) spRefTypes(canon) = gcPtrType
+    case nir.Val.StructValue(vs)   => vs.foreach(collectRefUsesInVal(_, dst))
+    case nir.Val.ArrayValue(_, vs) => vs.foreach(collectRefUsesInVal(_, dst))
+    case _                         => ()
+  }
+
+  private def collectRefUsesInOp(op: nir.Op, dst: mutable.Set[Long]): Unit = op match {
+    case nir.Op.Call(_, ptr, args) =>
+      collectRefUsesInVal(ptr, dst)
+      args.foreach(collectRefUsesInVal(_, dst))
+    case nir.Op.Load(_, ptr, _) =>
+      collectRefUsesInVal(ptr, dst)
+    case nir.Op.Store(_, ptr, v, _) =>
+      collectRefUsesInVal(ptr, dst)
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Elem(_, ptr, idxs) =>
+      collectRefUsesInVal(ptr, dst)
+      idxs.foreach(collectRefUsesInVal(_, dst))
+    case nir.Op.Extract(aggr, _) =>
+      collectRefUsesInVal(aggr, dst)
+    case nir.Op.Insert(aggr, v, _) =>
+      collectRefUsesInVal(aggr, dst)
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Bin(_, _, l, r) =>
+      collectRefUsesInVal(l, dst)
+      collectRefUsesInVal(r, dst)
+    case nir.Op.Comp(_, _, l, r) =>
+      collectRefUsesInVal(l, dst)
+      collectRefUsesInVal(r, dst)
+    case nir.Op.Conv(_, _, v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Copy(v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.As(_, v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Is(_, v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Fieldload(_, obj, _) =>
+      collectRefUsesInVal(obj, dst)
+    case nir.Op.Fieldstore(_, obj, _, v) =>
+      collectRefUsesInVal(obj, dst)
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Field(obj, _) =>
+      collectRefUsesInVal(obj, dst)
+    case nir.Op.Method(obj, _) =>
+      collectRefUsesInVal(obj, dst)
+    case nir.Op.Dynmethod(obj, _) =>
+      collectRefUsesInVal(obj, dst)
+    case nir.Op.Arrayload(_, arr, idx) =>
+      collectRefUsesInVal(arr, dst)
+      collectRefUsesInVal(idx, dst)
+    case nir.Op.Arraystore(_, arr, idx, v) =>
+      collectRefUsesInVal(arr, dst)
+      collectRefUsesInVal(idx, dst)
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Arraylength(arr) =>
+      collectRefUsesInVal(arr, dst)
+    case nir.Op.Box(_, v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Unbox(_, v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Varload(v) =>
+      collectRefUsesInVal(v, dst)
+    case nir.Op.Varstore(slot, v) =>
+      collectRefUsesInVal(slot, dst)
+      collectRefUsesInVal(v, dst)
+    case _ => ()
+  }
+
+  private def collectRefUsesInNext(next: nir.Next, dst: mutable.Set[Long]): Unit = next match {
+    case nir.Next.Label(_, args)     => args.foreach(collectRefUsesInVal(_, dst))
+    case nir.Next.Case(_, n)         => collectRefUsesInNext(n, dst)
+    case nir.Next.Unwind(_, n)       => collectRefUsesInNext(n, dst)
+    case _                           => ()
+  }
+
+  private def calleeMangledName(call: nir.Op.Call): Option[String] = call.ptr match {
+    case nir.Val.Global(m: nir.Global.Member, _) => Some(mangled(m))
+    case _                                       => None
+  }
+
+  private def isGcLeafCall(call: nir.Op.Call): Boolean = call.ptr match {
+    case Lower.GCYield => true
+    case _ =>
+      calleeMangledName(call).exists(n => n.startsWith("llvm.") || helixGcLeafCallees.contains(n))
+  }
+
+  private def isDeadAfterThrowCall(call: nir.Op.Call, nextIsUnreach: Boolean): Boolean =
+    nextIsUnreach && calleeMangledName(call).exists(helixDeadAfterThrowCallees.contains)
+
+  private def spComputeLiveness(cfg: CFG): Unit = {
+    spLiveIn.clear()
+    spCallLive.clear()
+    spDeadAfterThrow.clear()
+    spRelocatedIds.clear()
+    spRefTypes.clear()
+    spCurrentRef.clear()
+    spBlockExitRef.clear()
+    spInvokeLive.clear()
+    spInvokeEntryRefs.clear()
+    spPhis.clear()
+    spNirRefPhis.clear()
+
+    val blocks = cfg.all
+    val liveOutMap = mutable.HashMap.empty[nir.Local, mutable.LinkedHashSet[Long]]
+    val blockMap = mutable.HashMap.empty[nir.Local, Block]
+    blocks.foreach { b =>
+      blockMap(b.id) = b
+      spLiveIn(b.id) = mutable.LinkedHashSet.empty[Long]
+      liveOutMap(b.id) = mutable.LinkedHashSet.empty[Long]
+      b.params.foreach {
+        case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
+          spRefTypes(id.id) = gcPtrType
+        case _ => ()
+      }
+      b.insts.foreach {
+        case nir.Inst.Let(id, op, _) if isRefKindLocal(op.resty) =>
+          spRefTypes(id.id) = gcPtrType
+        case nir.Inst.Let(_, _, nir.Next.Unwind(nir.Val.Local(exc, ty), _)) if isRefKindLocal(ty) =>
+          spRefTypes(exc.id) = gcPtrType
+        case _ => ()
+      }
+    }
+
+    def succBlockNames(b: Block): Seq[nir.Local] = {
+      val buf = mutable.ArrayBuffer.empty[nir.Local]
+      b.outEdges.foreach { e =>
+        e.next match {
+          case nir.Next.Label(id, _)        => buf += id
+          case nir.Next.Case(_, nir.Next.Label(id, _)) => buf += id
+          case nir.Next.Unwind(_, nir.Next.Label(id, _)) => buf += id
+          case _ => ()
+        }
+      }
+      buf.toSeq
+    }
+
+    var changed = true
+    while (changed) {
+      changed = false
+      var bi = blocks.size - 1
+      while (bi >= 0) {
+        val b = blocks(bi)
+        val liveOut = liveOutMap(b.id)
+        val newOut = mutable.LinkedHashSet.empty[Long]
+        b.outEdges.foreach { e =>
+          e.next match {
+            case nir.Next.Label(id, _) =>
+              newOut ++= spLiveIn.getOrElse(id, Nil)
+            case nir.Next.Case(_, nir.Next.Label(id, _)) =>
+              newOut ++= spLiveIn.getOrElse(id, Nil)
+            case nir.Next.Unwind(nir.Val.Local(exc, _), nir.Next.Label(id, _)) =>
+              val succIn = spLiveIn.getOrElse(id, Nil)
+              succIn.foreach { r =>
+                if (r != exc.id) newOut += r
+              }
+            case _ => ()
+          }
+        }
+        val live = newOut.clone()
+        val insts = b.insts
+        var ii = insts.size - 1
+        while (ii >= 0) {
+          insts(ii) match {
+            case nir.Inst.Ret(v) =>
+              collectRefUsesInVal(v, live)
+            case nir.Inst.Jump(next) =>
+              collectRefUsesInNext(next, live)
+            case nir.Inst.If(cond, thenp, elsep) =>
+              collectRefUsesInVal(cond, live)
+              collectRefUsesInNext(thenp, live)
+              collectRefUsesInNext(elsep, live)
+            case nir.Inst.Switch(scrut, default, cases) =>
+              collectRefUsesInVal(scrut, live)
+              collectRefUsesInNext(default, live)
+              cases.foreach(collectRefUsesInNext(_, live))
+            case nir.Inst.Throw(v, unwind) =>
+              collectRefUsesInVal(v, live)
+              collectRefUsesInNext(unwind, live)
+            case nir.Inst.Let(id, op, unwind) =>
+              if (isRefKindLocal(op.resty)) {
+                live -= id.id
+              }
+              unwind match {
+                case nir.Next.Unwind(nir.Val.Local(exc, _), next) =>
+                  collectRefUsesInNext(next, live)
+                  live -= exc.id
+                case _ => ()
+              }
+              collectRefUsesInOp(op, live)
+            case _ => ()
+          }
+          ii -= 1
+        }
+        b.params.foreach {
+          case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
+            live -= id.id
+          case _ => ()
+        }
+        if (newOut.size != liveOut.size || !newOut.forall(liveOut.contains)) {
+          liveOutMap(b.id) = newOut
+          changed = true
+        }
+        val oldIn = spLiveIn(b.id)
+        if (live.size != oldIn.size || !live.forall(oldIn.contains)) {
+          spLiveIn(b.id) = live
+          changed = true
+        }
+        bi -= 1
+      }
+    }
+
+    // Final backward pass to record exact per-call live sets
+    blocks.foreach { b =>
+      val live = liveOutMap(b.id).clone()
+      val insts = b.insts
+      var ii = insts.size - 1
+      while (ii >= 0) {
+        insts(ii) match {
+          case nir.Inst.Ret(v) =>
+            collectRefUsesInVal(v, live)
+          case nir.Inst.Jump(next) =>
+            collectRefUsesInNext(next, live)
+          case nir.Inst.If(cond, thenp, elsep) =>
+            collectRefUsesInVal(cond, live)
+            collectRefUsesInNext(thenp, live)
+            collectRefUsesInNext(elsep, live)
+          case nir.Inst.Switch(scrut, default, cases) =>
+            collectRefUsesInVal(scrut, live)
+            collectRefUsesInNext(default, live)
+            cases.foreach(collectRefUsesInNext(_, live))
+          case nir.Inst.Throw(v, unwind) =>
+            collectRefUsesInVal(v, live)
+            collectRefUsesInNext(unwind, live)
+          case let @ nir.Inst.Let(id, op, unwind) =>
+            if (isRefKindLocal(op.resty)) {
+              live -= id.id
+            }
+            val unwindLive = mutable.LinkedHashSet.empty[Long]
+            unwind match {
+              case nir.Next.Unwind(nir.Val.Local(exc, _), next @ nir.Next.Label(nid, _)) =>
+                spLiveIn.getOrElse(nid, Nil).foreach { r =>
+                  if (r != exc.id) unwindLive += r
+                }
+                collectRefUsesInNext(next, unwindLive)
+                unwindLive -= exc.id
+              case _ => ()
+            }
+            op match {
+              case call: nir.Op.Call =>
+                val nextUnreach = (ii + 1 < insts.size) && insts(ii + 1).isInstanceOf[nir.Inst.Unreachable]
+                val deadThrow = (unwind eq nir.Next.None) && isDeadAfterThrowCall(call, nextUnreach)
+                if (deadThrow) {
+                  spDeadAfterThrow.put(let, java.lang.Boolean.TRUE)
+                } else if (!isGcLeafCall(call)) {
+                  val across = live.clone()
+                  across ++= unwindLive
+                  val arr = across.toArray.sorted
+                  spCallLive.put(let, arr)
+                  arr.foreach(spRelocatedIds += _)
+                }
+              case _ => ()
+            }
+            live ++= unwindLive
+            collectRefUsesInOp(op, live)
+          case _ => ()
+        }
+        ii -= 1
+      }
+    }
+  }
+
+  protected[llvm] def emitLandingPadRelocates(excname: nir.Local, lpToken: ir.Value): Unit = {
+    if (!inDirectStatepointFn) return
+    val live = spInvokeLive.getOrElse(excname.id, Array.emptyLongArray)
+    val entryRefs = spInvokeEntryRefs.getOrElse(excname.id, mutable.LongMap.empty[ir.Value])
+    val newRefs = entryRefs.clone()
+    var i = 0
+    while (i < live.length) {
+      val r = live(i)
+      val rel = freshLocal(gcPtrType)
+      functionBuilder.call(
+        gcRelocateP1Decl,
+        ir.Values(
+          lpToken,
+          ir.Value.const(constants.int(types.i32, i)),
+          ir.Value.const(constants.int(types.i32, i))
+        ),
+        rel
+      )
+      newRefs(r) = ir.Value.local(rel)
+      i += 1
+    }
+    spCurrentRef = newRefs
+  }
+
+  protected[llvm] def recordLandingPadExit(excname: nir.Local, excsucc: ir.BlockId, excLocal: ir.LocalId): Unit = {
+    if (!inDirectStatepointFn) return
+    spCurrentRef(excname.id) = ir.Value.local(excLocal)
+    spBlockExitRef(excsucc.raw) = spCurrentRef.clone()
+  }
+
+  private def patchDirectStatepointPhis(): Unit = {
+    if (!inDirectStatepointFn) return
+    spCurrentRef.clear()
+    spPhis.foreach { case (block, r, phiLocal) =>
+      val edges = block.inEdges
+      val vals = new Array[Int](edges.size)
+      val preds = new Array[Int](edges.size)
+      var i = 0
+      while (i < edges.size) {
+        val predId = predecessor(edges(i))
+        preds(i) = predId.raw
+        val exitMap = spBlockExitRef.get(predId.raw)
+        val v = exitMap.flatMap(_.get(r)).getOrElse(
+          ir.Value.const(constants.nullOf(gcPtrType))
+        )
+        vals(i) = if (functionBuilder.typeOf(v) != gcPtrType) {
+          if (v.isConst || v.isGlobal) constAddrSpaceAs(v, gcPtrType).bits
+          else functionBuilder.insertCastBeforeTerminator(predId, ir.CastOp.AddrSpaceCast, v, gcPtrType).bits
+        } else v.bits
+        i += 1
+      }
+      functionBuilder.patchPhi(phiLocal, new ir.Values(vals), new ir.BlockIds(preds))
+    }
+    spNirRefPhis.foreach { case (block, paramIdx, phiLocal, phiTy) =>
+      val edges = block.inEdges
+      val vals = new Array[Int](edges.size)
+      val preds = new Array[Int](edges.size)
+      var i = 0
+      while (i < edges.size) {
+        val predId = predecessor(edges(i))
+        preds(i) = predId.raw
+        val arg = CleanupLandingPads.labelArgs(edges(i).next)(paramIdx)
+        val rv = arg match {
+          case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
+            val canon = canonicalRefId(id.id)
+            spBlockExitRef.get(predId.raw).flatMap(_.get(canon)).getOrElse {
+              val known = localIds.get(canon)
+              if (known >= 0) ir.Value.local(ir.LocalId(known))
+              else ir.Value.const(constants.nullOf(phiTy))
+            }
+          case _ => valueAs(arg, phiTy)
+        }
+        vals(i) =
+          if (functionBuilder.typeOf(rv) != phiTy) {
+            if (rv.isConst || rv.isGlobal) constAddrSpaceAs(rv, phiTy).bits
+            else functionBuilder.insertCastBeforeTerminator(predId, ir.CastOp.AddrSpaceCast, rv, phiTy).bits
+          } else rv.bits
+        i += 1
+      }
+      functionBuilder.patchPhi(phiLocal, new ir.Values(vals), new ir.BlockIds(preds))
+    }
+  }
 
   private def isHelixColdSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
@@ -416,6 +899,9 @@ private[codegen] abstract class AbstractCodeGen(
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
     if (isDecl && isHelixColdSlowPathSymbol(mn)) {
       add(ir.AttributeKind.Cold)
+    }
+    if (isDecl && helixDirectStatepointEnabled && helixGcLeafCallees.contains(mn)) {
+      fn += ir.Attribute.Str("gc-leaf-function", "")
     }
     attrs.opt match {
       case nir.Attr.NoOpt =>
@@ -716,6 +1202,10 @@ private[codegen] abstract class AbstractCodeGen(
       val copied = copies.getOrNull(local.id)
       if (copied != null) value(copied)
       else {
+        if (inDirectStatepointFn && isRefKindLocal(ty)) {
+          val cur = spCurrentRef.get(local.id)
+          if (cur.isDefined) return cur.get
+        }
         // The type only for a new local
         val known = localIds.get(local.id)
         ir.Value.local(
@@ -1106,6 +1596,9 @@ private[codegen] abstract class AbstractCodeGen(
         gcStrategy =
           defn match {
             case d: nir.Defn.Define
+                if helixDirectStatepointEnabled && !isDecl && !attrs.isExtern =>
+              "statepoint-example"
+            case d: nir.Defn.Define
                 if helixStatepointEnabled && !isDecl && !attrs.isExtern && !d.hasUnwind =>
               "statepoint-example"
             case _ => ""
@@ -1169,14 +1662,20 @@ private[codegen] abstract class AbstractCodeGen(
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
         implicit val cfg: CFG = CFG(insts)
-        if (os.supportsCleanupLandingPads) cleanupPads = CleanupLandingPads(cfg)
+        if (os.supportsCleanupLandingPads && !helixDirectStatepointEnabled) cleanupPads = CleanupLandingPads(cfg)
         val subprogram =
           if (generateLocalVariables && generateDebugMetadata)
             defnScopes.reserveSubprogram()
           else ir.MetadataRef.None
+        inDirectStatepointFn = helixDirectStatepointEnabled && !attrs.isExtern
+        if (inDirectStatepointFn) {
+          ensureStatepointDecls()
+          spComputeLiveness(cfg)
+        }
         try {
           cfg.all.foreach(genBlock)
           cfg.all.foreach(genBlockLandingPads)
+          if (inDirectStatepointFn) patchDirectStatepointPhis()
         } catch {
           case e: IllegalArgumentException =>
             throw new IllegalStateException(
@@ -1187,7 +1686,11 @@ private[codegen] abstract class AbstractCodeGen(
         }
         if (subprogram.isDefined) defnScopes.getDISubprogramScope
         defnScopes.retainLocalVariables()
-        functionBuilder.finish(subprogram)
+        try functionBuilder.finish(subprogram)
+        catch {
+          case e: IllegalArgumentException =>
+            throw new IllegalArgumentException(s"In ${name.show}: ${e.getMessage}", e)
+        }
 
         functionBuilder = null
         defnScopes = null
@@ -1197,6 +1700,18 @@ private[codegen] abstract class AbstractCodeGen(
         helixInvariantPtrIds.clear()
         helixFlagLoadIds.clear()
         helixUnlikelyCondIds.clear()
+        inDirectStatepointFn = false
+        spLiveIn.clear()
+        spCallLive.clear()
+        spDeadAfterThrow.clear()
+        spRelocatedIds.clear()
+        spRefTypes.clear()
+        spCurrentRef.clear()
+        spBlockExitRef.clear()
+        spInvokeLive.clear()
+        spInvokeEntryRefs.clear()
+        spPhis.clear()
+        spNirRefPhis.clear()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -1226,8 +1741,17 @@ private[codegen] abstract class AbstractCodeGen(
       genGCYieldTrapLoad()
     }
     genBlockPrologue(block)
-    val it = insts.iterator
-    while (it.hasNext) genInst(it.next())
+    var idx = 0
+    val n = insts.size
+    while (idx < n) {
+      spNextInstIsUnreachable =
+        (idx + 1 < n) && insts(idx + 1).isInstanceOf[nir.Inst.Unreachable]
+      genInst(insts(idx))
+      idx += 1
+    }
+    if (inDirectStatepointFn) {
+      spBlockExitRef(blockOf(name, currentBlockSplit).raw) = spCurrentRef.clone()
+    }
   }
 
   private def hasGCYieldPoint(insts: Seq[nir.Inst]): Boolean =
@@ -1250,6 +1774,16 @@ private[codegen] abstract class AbstractCodeGen(
     }
 
   private def genBlockPrologue(block: Block): Unit = {
+    if (inDirectStatepointFn) {
+      spCurrentRef.clear()
+      if (block.isEntry) {
+        block.params.foreach {
+          case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
+            spCurrentRef(id.id) = ir.Value.local(localOf(id, llvmType(ty)))
+          case _ => ()
+        }
+      }
+    }
     val params = block.params
     if (!block.isEntry) {
       val pendingPhiCasts =
@@ -1304,8 +1838,16 @@ private[codegen] abstract class AbstractCodeGen(
               val tmp = freshLocal(phiTy)
               functionBuilder.phi(phiTy, new ir.Values(values), new ir.BlockIds(from), tmp)
               pendingPhiCasts += ((tmp, dst, t))
+              if (inDirectStatepointFn && isRefKindLocal(ty)) {
+                spNirRefPhis += ((block, n, tmp, phiTy))
+                spCurrentRef(id.id) = ir.Value.local(dst)
+              }
             } else {
               functionBuilder.phi(t, new ir.Values(values), new ir.BlockIds(from), dst)
+              if (inDirectStatepointFn && isRefKindLocal(ty)) {
+                spNirRefPhis += ((block, n, dst, t))
+                spCurrentRef(id.id) = ir.Value.local(dst)
+              }
             }
             if (cleanupPads.contains(id)) {
               val headers = new Array[Int](edges.size)
@@ -1329,6 +1871,19 @@ private[codegen] abstract class AbstractCodeGen(
             }
         }
         n += 1
+      }
+      if (inDirectStatepointFn) {
+        val liveIn = spLiveIn.getOrElse(block.id, Nil)
+        val sortedLiveIn = liveIn.filter(spRelocatedIds.contains).toArray.sorted
+        var li = 0
+        while (li < sortedLiveIn.length) {
+          val r = sortedLiveIn(li)
+          val phiLocal = freshLocal(gcPtrType)
+          functionBuilder.phi(gcPtrType, ir.Values.empty, new ir.BlockIds(Array.emptyIntArray), phiLocal)
+          spPhis += ((block, r, phiLocal))
+          spCurrentRef(r) = ir.Value.local(phiLocal)
+          li += 1
+        }
       }
       if (pendingPhiCasts != null && pendingPhiCasts.nonEmpty) {
         pendingPhiCasts.foreach { case (src, dst, dstTy) =>
@@ -1548,7 +2103,7 @@ private[codegen] abstract class AbstractCodeGen(
 
     // A throw of an exception received by a cleanup landing pad
     val rethrowHeader =
-      if (cleanupPads.isEmpty || (unwind ne nir.Next.None)) None
+      if (inDirectStatepointFn || cleanupPads.isEmpty || (unwind ne nir.Next.None)) None
       else
         op match {
           case call @ nir.Op.Call(_, _, Seq(exc))
@@ -1589,7 +2144,7 @@ private[codegen] abstract class AbstractCodeGen(
             else call.copy(ptr = nir.Val.Global(glob, valty))
           case _ => call
         }
-        genCall(result, callDef, unwind, inst.pos, inst.scopeId)
+        genCall(result, callDef, unwind, inst.pos, inst.scopeId, inst)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
 
       case nir.Op.Load(ty, ptr, memoryOrder) =>
@@ -1604,13 +2159,17 @@ private[codegen] abstract class AbstractCodeGen(
             ir.Alignment(MemoryLayout.accessAlignmentOf(ty).toInt)
           case _ => ir.Alignment.Unspecified
         }
+        val loadRes = result()
         functionBuilder.load(
           t,
           p,
-          result(),
+          loadRes,
           align = align,
           ordering = atomicOrdering
         )
+        if (inDirectStatepointFn && isRefKindLocal(ty) && loadRes != ir.LocalId.None) {
+          spCurrentRef(id.id) = ir.Value.local(loadRes)
+        }
         if (!isAtomic) {
           ty match {
             case refty: nir.Type.RefKind => loadedReferenceNodes(refty)
@@ -1664,7 +2223,11 @@ private[codegen] abstract class AbstractCodeGen(
         dbgLocalVariable(inst.id, ty)(inst.pos, inst.scopeId)
 
       case _ =>
-        genOp(op, result())
+        val opRes = result()
+        genOp(op, opRes)
+        if (inDirectStatepointFn && isRefKindLocal(ty) && opRes != ir.LocalId.None) {
+          spCurrentRef(id.id) = ir.Value.local(opRes)
+        }
         genDbgLine(inst.pos, inst.scopeId)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
     }
@@ -1701,7 +2264,8 @@ private[codegen] abstract class AbstractCodeGen(
       call: nir.Op.Call,
       unwind: nir.Next,
       srcPos: nir.SourcePosition,
-      scopeId: nir.ScopeId
+      scopeId: nir.ScopeId,
+      letInst: nir.Inst.Let = null
   ): Unit = {
 
     /** There are situations where the position is empty, for example in
@@ -1741,38 +2305,170 @@ private[codegen] abstract class AbstractCodeGen(
            else rawArg).bits
         i += 1
       }
-      val attrs = moduleBuilder.attributes.list(
-        ir.AttributeSetId.Empty,
-        if (varargs) ir.AttributeSetId.Empty else returnAttrs(retty),
-        paramAttrs,
-        argCount
-      )
-      unwind match {
-        case nir.Next.None =>
-          functionBuilder.call(
-            fnTy,
-            callee,
-            new ir.Values(values),
-            result(),
-            attrs,
-            callingConv = callConv
-          )
-          genDbgPosition()
-        case _ =>
-          currentBlockSplit += 1
-          val normal = blockOf(currentBlockName, currentBlockSplit)
-          functionBuilder.invoke(
-            fnTy,
-            callee,
-            new ir.Values(values),
-            normal,
-            target(unwind),
-            result(),
-            attrs,
-            callingConv = callConv
-          )
-          genDbgPosition()
-          functionBuilder.startBlock(normal)
+      val skipNonVoidVarargSp = varargs && retty != nir.Type.Unit
+      val liveArr =
+        if (inDirectStatepointFn && letInst != null && !skipNonVoidVarargSp) spCallLive.get(letInst)
+        else null
+      val isDeadThrow =
+        inDirectStatepointFn && letInst != null && (spDeadAfterThrow.containsKey(letInst) || skipNonVoidVarargSp)
+
+      if (inDirectStatepointFn && liveArr != null) {
+        val spId = gcNextStatepointId
+        gcNextStatepointId += 1
+        val spArgs = new Array[Int](5 + argCount + 2)
+        spArgs(0) = ir.Value.const(constants.int(types.i64, spId)).bits
+        spArgs(1) = ir.Value.const(constants.int(types.i32, 0)).bits
+        val calleePtr = castAddrSpaceIfNeeded(callee, types.ptr)
+        spArgs(2) = calleePtr.bits
+        spArgs(3) = ir.Value.const(constants.int(types.i32, argCount)).bits
+        spArgs(4) = ir.Value.const(constants.int(types.i32, 0)).bits
+        System.arraycopy(values, 0, spArgs, 5, argCount)
+        spArgs(5 + argCount) = ir.Value.const(constants.int(types.i32, 0)).bits
+        spArgs(6 + argCount) = ir.Value.const(constants.int(types.i32, 0)).bits
+
+        val spParamAttrs = new Array[Int](spArgs.length)
+        spParamAttrs(2) = moduleBuilder.attributes.set(ir.Attribute.TypeAttr(ir.AttributeKind.ElementType, fnTy)).raw
+        var pi = 0
+        while (pi < argCount) {
+          spParamAttrs(5 + pi) = paramAttrs(pi)
+          pi += 1
+        }
+        val spAttrs = moduleBuilder.attributes.list(
+          ir.AttributeSetId.Empty,
+          ir.AttributeSetId.Empty,
+          spParamAttrs,
+          spArgs.length
+        )
+
+        val liveVals = new Array[Int](liveArr.length)
+        var li = 0
+        while (li < liveArr.length) {
+          val r = liveArr(li)
+          val rv = spCurrentRef.getOrElse(r, {
+            val known = localIds.get(r)
+            if (known >= 0) ir.Value.local(ir.LocalId(known))
+            else ir.Value.const(constants.nullOf(gcPtrType))
+          })
+          liveVals(li) = castAddrSpaceIfNeeded(rv, gcPtrType).bits
+          li += 1
+        }
+        val bundles =
+          if (liveVals.isEmpty) Nil
+          else Seq(ir.Inst.OperandBundle("gc-live", new ir.Values(liveVals)))
+
+        val spToken = freshLocal(types.token)
+        val spFnTy = moduleBuilder.global(gcStatepointDecl).valueType
+        val spCallee = ir.Value.global(gcStatepointDecl)
+
+        def emitResultAndRelocates(): Unit = {
+          val resId = result()
+          if (!isVoid(retty) && resId != ir.LocalId.None) {
+            val retTy = llvmType(retty)
+            val resDecl = gcResultDecl(retTy)
+            functionBuilder.call(resDecl, ir.Values(ir.Value.local(spToken)), resId)
+            if (isRefKindLocal(retty)) {
+              spCurrentRef(letInst.id.id) = ir.Value.local(resId)
+            }
+          }
+          var ri = 0
+          while (ri < liveArr.length) {
+            val r = liveArr(ri)
+            val rel = freshLocal(gcPtrType)
+            functionBuilder.call(
+              gcRelocateP1Decl,
+              ir.Values(
+                ir.Value.local(spToken),
+                ir.Value.const(constants.int(types.i32, ri)),
+                ir.Value.const(constants.int(types.i32, ri))
+              ),
+              rel
+            )
+            spCurrentRef(r) = ir.Value.local(rel)
+            ri += 1
+          }
+        }
+
+        unwind match {
+          case nir.Next.None =>
+            functionBuilder.call(
+              spFnTy,
+              spCallee,
+              new ir.Values(spArgs),
+              spToken,
+              spAttrs,
+              callingConv = callConv,
+              bundles = bundles
+            )
+            genDbgPosition()
+            emitResultAndRelocates()
+          case nir.Next.Unwind(nir.Val.Local(excname, _), _) =>
+            val entryRefsCopy = spCurrentRef.clone()
+            spInvokeLive(excname.id) = liveArr
+            spInvokeEntryRefs(excname.id) = entryRefsCopy
+            currentBlockSplit += 1
+            val normal = blockOf(currentBlockName, currentBlockSplit)
+            functionBuilder.invoke(
+              spFnTy,
+              spCallee,
+              new ir.Values(spArgs),
+              normal,
+              target(unwind),
+              spToken,
+              spAttrs,
+              callingConv = callConv,
+              bundles = bundles
+            )
+            genDbgPosition()
+            functionBuilder.startBlock(normal)
+            emitResultAndRelocates()
+          case _ =>
+            unsupported(unwind)
+        }
+      } else {
+        val fnAttrSet =
+          if (isDeadThrow) moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
+          else ir.AttributeSetId.Empty
+        val attrs = moduleBuilder.attributes.list(
+          fnAttrSet,
+          if (varargs) ir.AttributeSetId.Empty else returnAttrs(retty),
+          paramAttrs,
+          argCount
+        )
+        unwind match {
+          case nir.Next.None =>
+            val resId = result()
+            functionBuilder.call(
+              fnTy,
+              callee,
+              new ir.Values(values),
+              resId,
+              attrs,
+              callingConv = callConv
+            )
+            if (inDirectStatepointFn && letInst != null && isRefKindLocal(retty) && resId != ir.LocalId.None) {
+              spCurrentRef(letInst.id.id) = ir.Value.local(resId)
+            }
+            genDbgPosition()
+          case _ =>
+            currentBlockSplit += 1
+            val normal = blockOf(currentBlockName, currentBlockSplit)
+            val resId = result()
+            functionBuilder.invoke(
+              fnTy,
+              callee,
+              new ir.Values(values),
+              normal,
+              target(unwind),
+              resId,
+              attrs,
+              callingConv = callConv
+            )
+            genDbgPosition()
+            functionBuilder.startBlock(normal)
+            if (inDirectStatepointFn && letInst != null && isRefKindLocal(retty) && resId != ir.LocalId.None) {
+              spCurrentRef(letInst.id.id) = ir.Value.local(resId)
+            }
+        }
       }
     }
 
@@ -1800,10 +2496,17 @@ private[codegen] abstract class AbstractCodeGen(
             volatile = true
           )
           if (platform.useHelixGCBarriers) {
+            val fenceAttrs =
+              if (inDirectStatepointFn)
+                moduleBuilder.attributes.list(
+                  fn = moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
+                )
+              else ir.AttributeListId.Empty
             functionBuilder.call(
               gcCompilerFenceType,
               gcCompilerFenceAsm,
-              ir.Values.empty
+              ir.Values.empty,
+              attrs = fenceAttrs
             )
           }
         }

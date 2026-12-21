@@ -102,6 +102,31 @@ void *scalanative_current_exception(void) {
     return hostExceptions != NULL ? hostExceptions->wrapper.obj : NULL;
 }
 
+#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+// Per-thread GC-traced exception slot for direct gc.statepoint landingpad token.
+static _Thread_local Exception helixCurrentException = NULL;
+static _Thread_local bool helixExceptionRootRegistered = false;
+
+static void ensureHelixExceptionRoot(void) {
+    if (!helixExceptionRootRegistered) {
+        scalanative_GC_add_roots(&helixCurrentException,
+                                 &helixCurrentException + 1);
+        helixExceptionRootRegistered = true;
+    }
+}
+
+void scalanative_helix_set_current_exception(Exception obj) {
+    ensureHelixExceptionRoot();
+    helixCurrentException = obj;
+}
+
+Exception scalanative_take_current_exception(void) {
+    Exception obj = helixCurrentException;
+    helixCurrentException = NULL;
+    return obj;
+}
+#endif
+
 extern OnCatchHandler scalanative_Throwable_onCatchHandler(Exception exception);
 extern char *scalanative_Throwable_describe(Exception exception,
                                             int withStackTrace);
@@ -574,6 +599,9 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
     exceptionWrapper->obj = obj;
+#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+    scalanative_helix_set_current_exception(obj);
+#endif
     _Unwind_Exception *unwindException = &exceptionWrapper->unwindException;
 #ifdef SCALANATIVE_THROW_TO_FIRST_HANDLER
     throwToFirstHandler(unwindException);

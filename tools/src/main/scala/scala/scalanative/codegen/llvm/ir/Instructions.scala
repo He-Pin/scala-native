@@ -278,6 +278,7 @@ private[scalanative] object Inst {
   ) extends Inst
   final case class GetElementPtr(source: TypeId, base: Value, indices: Values, flags: InstFlags) extends Inst
   final case class Phi(ty: TypeId, values: Values, from: BlockIds, flags: InstFlags) extends Inst
+  final case class OperandBundle(tag: String, values: Values)
   final case class Call(
       fnTy: TypeId,
       callee: Value,
@@ -285,7 +286,8 @@ private[scalanative] object Inst {
       callingConv: CallingConv,
       attrs: AttributeListId,
       tail: TailCallKind,
-      flags: InstFlags
+      flags: InstFlags,
+      bundles: Seq[OperandBundle] = Nil
   ) extends Inst
   final case class Invoke(
       fnTy: TypeId,
@@ -294,7 +296,8 @@ private[scalanative] object Inst {
       callingConv: CallingConv,
       attrs: AttributeListId,
       normal: BlockId,
-      unwind: BlockId
+      unwind: BlockId,
+      bundles: Seq[OperandBundle] = Nil
   ) extends Inst
 
   /** Each clause is a `catch`, or a `filter` where `filters` says so. */
