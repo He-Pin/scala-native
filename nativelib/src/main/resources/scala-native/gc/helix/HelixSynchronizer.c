@@ -947,6 +947,8 @@ static void acquireCommonLocked(bool callerIsMutator) {
     uint64_t lastWarn = startTime;
     uint64_t lastReap = startTime;
     int activeThreads;
+    uint32_t parkSpinIters = 0U;
+    const uint32_t kParkSpinLimit = 64U;
 
     do {
         atomic_thread_fence(memory_order_seq_cst);
@@ -957,6 +959,20 @@ static void acquireCommonLocked(bool callerIsMutator) {
             }
         }
         if (activeThreads > 0) {
+            // Brief bounded CPU pause before calling sched_yield() so mutators
+            // that are microseconds from a yieldpoint park without forcing a
+            // Linux CFS reschedule of the GC coordinator thread.
+            if (parkSpinIters < kParkSpinLimit) {
+                parkSpinIters++;
+#if defined(__x86_64__) || defined(__i386__)
+                __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+                __asm__ __volatile__("yield" ::: "memory");
+#else
+                atomic_signal_fence(memory_order_seq_cst);
+#endif
+                continue;
+            }
             uint64_t now = Time_current_millis();
             uint64_t elapsed = now - startTime;
             uint64_t warnMs = SharedSettings_WarningIntervalMs();
