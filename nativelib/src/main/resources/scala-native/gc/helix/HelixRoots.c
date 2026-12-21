@@ -4,6 +4,189 @@
 #include "HelixObject.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "HelixStackMap.h"
+static atomic_bool g_smInitDone = false;
+static bool g_smAvailable = false;
+static bool g_smLogEnabled = false;
+static bool g_smShadowMode = false;
+static bool g_smPinPrecise = false;
+static HelixStackMap g_rootsStackMap;
+static uint8_t *g_rootsStackMapRaw = NULL;
+static uintptr_t g_rootsPieSlide = 0;
+
+// Direct-mapped L1 cache (512 * 16B = 8 KB) for immutable stackmap lookups.
+#define HELIX_SM_CACHE_SIZE 512u
+typedef struct HelixSmCacheSlot {
+    uintptr_t staticRet;
+    const HelixStackMapEntry *entry;
+} HelixSmCacheSlot;
+static HelixSmCacheSlot g_smCache[HELIX_SM_CACHE_SIZE];
+
+static inline const HelixStackMapEntry *helixSmFindCached(uintptr_t staticRet) {
+    uint32_t idx = (uint32_t)(((staticRet >> 2) ^ (staticRet >> 11)) &
+                              (HELIX_SM_CACHE_SIZE - 1u));
+    if (g_smCache[idx].staticRet == staticRet) {
+        return g_smCache[idx].entry;
+    }
+    const HelixStackMapEntry *entry =
+        HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
+    g_smCache[idx].staticRet = staticRet;
+    g_smCache[idx].entry = entry;
+    return entry;
+}
+
+typedef struct PreciseSlotAdapterCtx {
+    HelixHeap *heap;
+    HelixRootSlotCallback onSlot;
+    void *userCtx;
+} PreciseSlotAdapterCtx;
+
+static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx);
+static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
+                                    bool isDerived, void *userCtx);
+#endif
+
+
+// Optional env-gated root-scan breakdown profiler (GC_HELIX_YOUNG_BREAKDOWN=1).
+#include "shared/Time.h"
+typedef struct {
+    int8_t enabled;
+    uint64_t calls;
+    uint64_t threadsTotal;
+    uint64_t threadsInHost;
+    uint64_t threadsManaged;
+    uint64_t threadsUnmanaged;
+    uint64_t threadsGcEntry;
+    uint64_t smSearchNs;
+    uint64_t smWalkNs;
+    uint64_t fallbackNs;
+    uint64_t regsTlsNs;
+    uint64_t customNs;
+    uint64_t dynamicNs;
+    uint64_t fallbackWords;
+    uint64_t dynamicWords;
+    uint64_t customWords;
+    uint64_t heapHits;
+    uint64_t preciseFrames;
+    uint64_t preciseSlots;
+    uint64_t stackBytes;
+} HelixRootsBD;
+
+static HelixRootsBD g_rootsBD = {.enabled = -1};
+
+static void helixRootsBDDump(void) {
+    if (g_rootsBD.enabled != 1) return;
+    uint64_t tot = g_rootsBD.smSearchNs + g_rootsBD.smWalkNs +
+                   g_rootsBD.fallbackNs + g_rootsBD.regsTlsNs +
+                   g_rootsBD.customNs + g_rootsBD.dynamicNs;
+    double td = tot > 0 ? (double)tot : 1.0;
+    double n = g_rootsBD.calls > 0 ? (double)g_rootsBD.calls : 1.0;
+    fprintf(stderr,
+            "\n[HelixRootsBD] calls=%llu total=%.2fms (%.1fus/call)\n"
+            "  threads/call: total=%.1f inHost=%.1f managed=%.1f unmanaged=%.1f gcEntry=%.1f stackKB=%.1f\n"
+            "  smSearch=%.2fms(%.1f%%) smWalk=%.2fms(%.1f%%) fallback=%.2fms(%.1f%%) "
+            "regsTls=%.2fms(%.1f%%) custom=%.2fms(%.1f%%) dynamic=%.2fms(%.1f%%)\n"
+            "  words/call: fallback=%.0f custom=%.0f dynamic=%.0f heapHits=%.0f pFrames=%.1f pSlots=%.1f\n",
+            (unsigned long long)g_rootsBD.calls, (double)tot / 1e6, (double)tot / (1e3 * n),
+            g_rootsBD.threadsTotal / n, g_rootsBD.threadsInHost / n,
+            g_rootsBD.threadsManaged / n, g_rootsBD.threadsUnmanaged / n,
+            g_rootsBD.threadsGcEntry / n, g_rootsBD.stackBytes / (1024.0 * n),
+            (double)g_rootsBD.smSearchNs / 1e6, 100.0 * g_rootsBD.smSearchNs / td,
+            (double)g_rootsBD.smWalkNs / 1e6, 100.0 * g_rootsBD.smWalkNs / td,
+            (double)g_rootsBD.fallbackNs / 1e6, 100.0 * g_rootsBD.fallbackNs / td,
+            (double)g_rootsBD.regsTlsNs / 1e6, 100.0 * g_rootsBD.regsTlsNs / td,
+            (double)g_rootsBD.customNs / 1e6, 100.0 * g_rootsBD.customNs / td,
+            (double)g_rootsBD.dynamicNs / 1e6, 100.0 * g_rootsBD.dynamicNs / td,
+            g_rootsBD.fallbackWords / n, g_rootsBD.customWords / n,
+            g_rootsBD.dynamicWords / n, g_rootsBD.heapHits / n,
+            g_rootsBD.preciseFrames / n, g_rootsBD.preciseSlots / n);
+    fflush(stderr);
+}
+
+static inline bool helixRootsBDEnabled(void) {
+    int8_t e = g_rootsBD.enabled;
+    if (UNLIKELY(e < 0)) {
+        const char *env = getenv("GC_HELIX_YOUNG_BREAKDOWN");
+        e = (env != NULL && env[0] == '1') ? 1 : 0;
+        g_rootsBD.enabled = e;
+        if (e == 1) atexit(helixRootsBDDump);
+    }
+    return e == 1;
+}
+
+
+// Optional env-gated fallback profiler (GC_HELIX_FALLBACK_PROFILE=1).
+typedef struct {
+    int8_t enabled;
+    uint64_t calls;
+    uint64_t belowWords, belowNs;
+    uint64_t aboveWords, aboveNs;
+    uint64_t noSpanWords, noSpanNs;
+    uint64_t spanFound, spanMissed;
+    uint64_t fbHeapHits, fbYoungHits, fbPinnedSkip, fbOldHits;
+    uint64_t custHeapHits, custYoungHits, custOldHits;
+    uintptr_t topStartRet[8];
+    uint64_t topStartCnt[8];
+    uintptr_t topEndRet[8];
+    uint64_t topEndCnt[8];
+} HelixFbProf;
+
+static HelixFbProf g_fbProf = {.enabled = -1};
+static int g_fbMode = 0; // 0=none, 1=fb, 2=custom
+
+static void fbRecordAddr(uintptr_t *addrs, uint64_t *cnts, uintptr_t a) {
+    if (a == 0) return;
+    for (int i = 0; i < 8; i++) {
+        if (addrs[i] == a) { cnts[i]++; return; }
+        if (addrs[i] == 0) { addrs[i] = a; cnts[i] = 1; return; }
+    }
+}
+
+static void helixFbProfDump(void) {
+    if (g_fbProf.enabled != 1) return;
+    double n = g_fbProf.calls ? (double)g_fbProf.calls : 1.0;
+    fprintf(stderr,
+            "\n[HelixFbProf] calls=%llu spanFound=%.1f/call spanMissed=%.1f/call\n"
+            "  below (top/C):  %.1f words/call  %.2fms (%.1fus/call)\n"
+            "  above (bottom): %.1f words/call  %.2fms (%.1fus/call)\n"
+            "  noSpan (full):  %.1f words/call  %.2fms (%.1fus/call)\n"
+            "  fbHits/call:   heap=%.1f young=%.1f pinnedSkip=%.1f old=%.1f\n"
+            "  custHits/call: heap=%.1f young=%.1f old=%.1f\n",
+            (unsigned long long)g_fbProf.calls,
+            g_fbProf.spanFound / n, g_fbProf.spanMissed / n,
+            g_fbProf.belowWords / n, (double)g_fbProf.belowNs / 1e6, (double)g_fbProf.belowNs / (1e3 * n),
+            g_fbProf.aboveWords / n, (double)g_fbProf.aboveNs / 1e6, (double)g_fbProf.aboveNs / (1e3 * n),
+            g_fbProf.noSpanWords / n, (double)g_fbProf.noSpanNs / 1e6, (double)g_fbProf.noSpanNs / (1e3 * n),
+            g_fbProf.fbHeapHits / n, g_fbProf.fbYoungHits / n, g_fbProf.fbPinnedSkip / n, g_fbProf.fbOldHits / n,
+            g_fbProf.custHeapHits / n, g_fbProf.custYoungHits / n, g_fbProf.custOldHits / n);
+    fprintf(stderr, "  topStartRet:");
+    for (int i = 0; i < 8 && g_fbProf.topStartRet[i]; i++)
+        fprintf(stderr, " 0x%lx(%llu)", (unsigned long)g_fbProf.topStartRet[i], (unsigned long long)g_fbProf.topStartCnt[i]);
+    fprintf(stderr, "\n  topEndRet:  ");
+    for (int i = 0; i < 8 && g_fbProf.topEndRet[i]; i++)
+        fprintf(stderr, " 0x%lx(%llu)", (unsigned long)g_fbProf.topEndRet[i], (unsigned long long)g_fbProf.topEndCnt[i]);
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+static inline bool helixFbProfEnabled(void) {
+    int8_t e = g_fbProf.enabled;
+    if (UNLIKELY(e < 0)) {
+        const char *env = getenv("GC_HELIX_FALLBACK_PROFILE");
+        e = (env != NULL && env[0] == '1') ? 1 : 0;
+        g_fbProf.enabled = e;
+        if (e == 1) atexit(helixFbProfDump);
+    }
+    return e == 1;
+}
+
+#define HELIX_YOUNG_BITSET_MAX_REGIONS 4096u
+#define HELIX_YOUNG_BITSET_WORDS (HELIX_YOUNG_BITSET_MAX_REGIONS / 64u)
 
 typedef struct RootScanCtx {
     HelixHeap *heap;
@@ -14,6 +197,14 @@ typedef struct RootScanCtx {
     HelixRootObjectCallback onRoot;
     void *userCtx;
     HelixLocalStack *rawYoungStack;
+    bool bdYoung;
+    bool useYoungBits;
+    uint64_t *youngBits;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixPreciseRootList *preciseOut;
+    size_t spPreciseDeferred;
+    size_t spPrecisePinned;
+#endif
 } RootScanCtx;
 
 static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
@@ -30,13 +221,18 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+            if (g_fbMode == 1) g_fbProf.fbOldHits++;
+            else if (g_fbMode == 2) g_fbProf.custOldHits++;
             return;
         }
         if (HelixRegion_IsPinned(r)) {
+            if (g_fbMode == 1) g_fbProf.fbPinnedSkip++;
             // Init-Young STW bulk-dirties every populated card of every pinned
             // Young/Survivor region for parallel workerYoungEvac scanning.
             return;
         }
+        if (g_fbMode == 1) g_fbProf.fbYoungHits++;
+        else if (g_fbMode == 2) g_fbProf.custYoungHits++;
     } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
@@ -87,9 +283,75 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
     uint8_t *to = alignedFrom + wordsLength * sizeof(word_t);
     uint8_t *limit = (uint8_t *)((uintptr_t)to & alignMask);
 
+    // Fast path for HELIX_ROOT_FILTER_YOUNG_ONLY with word stride: hoist heap
+    // bounds/shift/regions into registers and filter out OLD + already-pinned
+    // Young regions inline without calling scanConservativeWord.
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+        stride == sizeof(word_t)) {
+        HelixHeap *const heap = ctx->heap;
+        const uintptr_t heapBase = heap->heapBase;
+        const uint8_t regionShift = heap->regionShift;
+        const uintptr_t heapSpan = (uintptr_t)ctx->committed << regionShift;
+        HelixRegion *const regions = heap->regions;
+        uint64_t *const youngBits = ctx->useYoungBits ? ctx->youngBits : NULL;
+        const bool trackBd = ctx->bdYoung;
+        const int fbMode = g_fbMode;
+        for (uint8_t *cur = alignedFrom; cur < limit; cur += sizeof(word_t)) {
+            uintptr_t val = *(uintptr_t *)cur;
+            uintptr_t off = val - heapBase;
+            if (off < heapSpan) {
+                if (trackBd) g_rootsBD.heapHits++;
+                if (fbMode == 1) g_fbProf.fbHeapHits++;
+                else if (fbMode == 2) g_fbProf.custHeapHits++;
+                uint32_t rIdx = (uint32_t)(off >> regionShift);
+                if (youngBits != NULL &&
+                    ((youngBits[rIdx >> 6] >> (rIdx & 63u)) & 1ULL) == 0ULL) {
+                    continue;
+                }
+                HelixRegion *r = &regions[rIdx];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_relaxed);
+                if (st != HELIX_REGION_YOUNG &&
+                    st != HELIX_REGION_YOUNG_SURVIVOR) {
+                    if (fbMode == 1) g_fbProf.fbOldHits++;
+                    else if (fbMode == 2) g_fbProf.custOldHits++;
+                    continue;
+                }
+                if (HelixRegion_IsPinned(r)) {
+                    if (youngBits != NULL) {
+                        youngBits[rIdx >> 6] &= ~(1ULL << (rIdx & 63u));
+                    }
+                    if (fbMode == 1) g_fbProf.fbPinnedSkip++;
+                    continue;
+                }
+                if (fbMode == 1) g_fbProf.fbYoungHits++;
+                else if (fbMode == 2) g_fbProf.custYoungHits++;
+                Object *obj = HelixHeap_FindObjectContaining(heap, val);
+                if (obj != NULL) {
+                    if (ctx->pinRegions) {
+                        uint32_t objRIdx =
+                            HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+                        HelixRegion_SetCyclePinned(&regions[objRIdx], true);
+                        if (youngBits != NULL && objRIdx < ctx->committed) {
+                            youngBits[objRIdx >> 6] &=
+                                ~(1ULL << (objRIdx & 63u));
+                        }
+                    }
+                    if (ctx->onRoot != NULL) {
+                        ctx->onRoot(heap, obj, ctx->userCtx);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
         uintptr_t val = *(uintptr_t *)cur;
         if (HelixHeap_ContainsAddr(ctx->heap, val)) {
+            if (ctx->bdYoung) g_rootsBD.heapHits++;
+            if (g_fbMode == 1) g_fbProf.fbHeapHits++;
+            else if (g_fbMode == 2) g_fbProf.custHeapHits++;
             scanConservativeWord(ctx, val);
         }
     }
@@ -100,13 +362,23 @@ static void dynamicRootScanAdapter(void *rawCtx, void *low, void *high) {
     if (high <= low)
         return;
     size_t words = ((uintptr_t)high - (uintptr_t)low) / sizeof(word_t);
+    if (ctx->bdYoung) g_rootsBD.dynamicWords += words;
     scanConservativeRange(ctx, (word_t **)low, words, sizeof(word_t));
 }
 
 NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                         MutatorThread *thread) {
+    if (ctx->bdYoung) g_rootsBD.threadsTotal++;
     if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+        if (ctx->bdYoung) g_rootsBD.threadsInHost++;
         return;
+    }
+    if (ctx->bdYoung) {
+        if (atomic_load_explicit(&thread->state, memory_order_relaxed) ==
+            GC_MutatorThreadState_Managed)
+            g_rootsBD.threadsManaged++;
+        else
+            g_rootsBD.threadsUnmanaged++;
     }
     word_t **stackBottom = thread->stackBottom;
     intptr_t gcEntryTop =
@@ -114,6 +386,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
     word_t **stackTop = NULL;
     const RegistersBuffer *regsToScan = &thread->registersBuffer;
     if (gcEntryTop != 0) {
+        if (ctx->bdYoung) g_rootsBD.threadsGcEntry++;
         stackTop = (word_t **)gcEntryTop;
         regsToScan = &thread->gcEntryRegisters;
     } else {
@@ -147,15 +420,164 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
     StackScanRange ranges[2];
     int nRanges = threadStackScanableRanges(rangeStart, rangeEnd,
                                             thread->threadInfo, ranges);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    size_t spPreciseFrames = 0;
+    size_t spPreciseSlots = 0;
+    size_t spFallbackWords = 0;
+    bool spReady = HelixRoots_InitStackMap();
+#endif
     for (int i = 0; i < nRanges; i++) {
         word_t **from = (word_t **)ranges[i].from;
         word_t **to = (word_t **)ranges[i].to;
         if (to > from) {
+            if (ctx->bdYoung) g_rootsBD.stackBytes += (uint64_t)((uintptr_t)to - (uintptr_t)from);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            bool shadowMode = g_smShadowMode;
+            uintptr_t preciseSpanStart = 0;
+            uintptr_t preciseSpanEnd = 0;
+            uintptr_t firstRet = 0;
+            uintptr_t lastRet = 0;
+            uint64_t tSm0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
+            uint64_t tWalkNs = 0ULL;
+            if (spReady) {
+                const uintptr_t smMin =
+                    g_rootsPieSlide + g_rootsStackMap.minReturnAddr;
+                const uintptr_t smMax =
+                    g_rootsPieSlide + g_rootsStackMap.maxReturnAddr;
+                for (word_t **cur = from; cur < to; cur++) {
+                    uintptr_t retCand = (uintptr_t)*cur;
+                    if (retCand < smMin || retCand > smMax) {
+                        continue;
+                    }
+                    uintptr_t nextSp = (uintptr_t)cur + sizeof(void *);
+                    if (nextSp <= (uintptr_t)to) {
+                        const HelixStackMapEntry *hit =
+                            helixSmFindCached(retCand - g_rootsPieSlide);
+                        if (hit != NULL) {
+                            uintptr_t curRet = retCand;
+                            uintptr_t curSp = nextSp;
+                            uintptr_t stackEnd = (uintptr_t)to;
+                            const HelixStackMapEntry *rec = hit;
+                            PreciseSlotAdapterCtx adapter = {
+                                ctx->heap, helixStatepointNoteSlot, ctx};
+                            uint64_t tW0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
+                            while (rec != NULL) {
+                                spPreciseSlots +=
+                                    HelixStackMap_VisitEntryRoots(
+                                        &g_rootsStackMap, rec, 0, curSp,
+                                        preciseSlotAdapter, &adapter);
+                                spPreciseFrames++;
+                                if (rec->stackSize == 0 ||
+                                    (rec->stackSize % sizeof(void *)) != 0 ||
+                                    rec->stackSize > (stackEnd - curSp)) {
+                                    break;
+                                }
+                                if (preciseSpanStart == 0) {
+                                    preciseSpanStart = curSp;
+                                    firstRet = curRet;
+                                }
+                                lastRet = curRet;
+                                preciseSpanEnd =
+                                    curSp + (uintptr_t)rec->stackSize;
+                                uintptr_t retSlot = preciseSpanEnd;
+                                if (retSlot + sizeof(void *) > stackEnd) {
+                                    break;
+                                }
+                                curRet = *(uintptr_t *)retSlot;
+                                curSp = retSlot + sizeof(void *);
+                                if (curRet < smMin || curRet > smMax) {
+                                    break;
+                                }
+                                rec = helixSmFindCached(
+                                    curRet - g_rootsPieSlide);
+                            }
+                            if (tW0) tWalkNs += (Time_current_nanos() - tW0);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (tSm0) {
+                uint64_t tSm1 = Time_current_nanos();
+                g_rootsBD.smWalkNs += tWalkNs;
+                g_rootsBD.smSearchNs += (tSm1 - tSm0) > tWalkNs ? ((tSm1 - tSm0) - tWalkNs) : 0ULL;
+            }
+            uint64_t tFb0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
+            size_t fbBefore = spFallbackWords;
+            bool fbOn = (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixFbProfEnabled();
+            if (fbOn) g_fbMode = 1;
+            if (!shadowMode && preciseSpanEnd > preciseSpanStart &&
+                preciseSpanStart >= (uintptr_t)from &&
+                preciseSpanEnd <= (uintptr_t)to) {
+                if (fbOn) {
+                    g_fbProf.spanFound++;
+                    fbRecordAddr(g_fbProf.topStartRet, g_fbProf.topStartCnt, firstRet);
+                    fbRecordAddr(g_fbProf.topEndRet, g_fbProf.topEndCnt, lastRet);
+                }
+                size_t belowWords =
+                    ((size_t)(preciseSpanStart - (uintptr_t)from)) /
+                    sizeof(word_t);
+                if (belowWords > 0) {
+                    uint64_t tb0 = fbOn ? Time_current_nanos() : 0ULL;
+                    spFallbackWords += belowWords;
+                    scanConservativeRange(ctx, from, belowWords,
+                                          sizeof(word_t));
+                    if (tb0) {
+                        g_fbProf.belowWords += belowWords;
+                        g_fbProf.belowNs += (Time_current_nanos() - tb0);
+                    }
+                }
+                size_t aboveWords =
+                    ((size_t)((uintptr_t)to - preciseSpanEnd)) / sizeof(word_t);
+                if (aboveWords > 0) {
+                    uint64_t ta0 = fbOn ? Time_current_nanos() : 0ULL;
+                    spFallbackWords += aboveWords;
+                    scanConservativeRange(ctx, (word_t **)preciseSpanEnd,
+                                          aboveWords, sizeof(word_t));
+                    if (ta0) {
+                        g_fbProf.aboveWords += aboveWords;
+                        g_fbProf.aboveNs += (Time_current_nanos() - ta0);
+                    }
+                }
+            } else {
+                if (fbOn) g_fbProf.spanMissed++;
+                size_t words = (size_t)(to - from);
+                uint64_t tn0 = fbOn ? Time_current_nanos() : 0ULL;
+                spFallbackWords += words;
+                scanConservativeRange(ctx, from, words, sizeof(word_t));
+                if (tn0) {
+                    g_fbProf.noSpanWords += words;
+                    g_fbProf.noSpanNs += (Time_current_nanos() - tn0);
+                }
+            }
+            if (fbOn) g_fbMode = 0;
+            if (tFb0) {
+                g_rootsBD.fallbackNs += (Time_current_nanos() - tFb0);
+                g_rootsBD.fallbackWords += (spFallbackWords - fbBefore);
+            }
+#else
             scanConservativeRange(ctx, from, (size_t)(to - from),
                                   sizeof(word_t));
+#endif
         }
     }
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (g_smLogEnabled) {
+        fprintf(stderr,
+                "[HelixStatepoint] ready=%d precise_frames=%zu "
+                "precise_slots=%zu fallback_words=%zu\n",
+                spReady ? 1 : 0, spPreciseFrames, spPreciseSlots,
+                spFallbackWords);
+    }
+#endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (ctx->bdYoung) {
+        g_rootsBD.preciseFrames += spPreciseFrames;
+        g_rootsBD.preciseSlots += spPreciseSlots;
+    }
+#endif
+    uint64_t tReg0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
     size_t regBytes = sizeof(thread->registersBuffer);
     size_t regStride =
 #if defined(CAPTURE_SETJMP)
@@ -177,6 +599,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
             }
         }
     }
+    if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }
 
 static void scanCustomRoots(RootScanCtx *ctx) {
@@ -186,6 +609,7 @@ static void scanCustomRoots(RootScanCtx *ctx) {
         if (it->high > it->low) {
             size_t words =
                 ((uintptr_t)it->high - (uintptr_t)it->low) / sizeof(word_t);
+            if (ctx->bdYoung) g_rootsBD.customWords += words;
             scanConservativeRange(ctx, (word_t **)it->low, words,
                                   sizeof(word_t));
         }
@@ -193,9 +617,123 @@ static void scanCustomRoots(RootScanCtx *ctx) {
     mutex_unlock(&roots->lock);
 }
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+void HelixPreciseRootList_Init(HelixPreciseRootList *list) {
+    list->items = list->inlineBuf;
+    list->count = 0;
+    list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
+}
+
+void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
+    if (list->items != list->inlineBuf) {
+        free(list->items);
+    }
+    list->items = list->inlineBuf;
+    list->count = 0;
+    list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
+}
+
+static bool preciseRootListPush(HelixPreciseRootList *list, void **slot,
+                                uintptr_t origWord, Object *obj,
+                                bool isDerived) {
+    if (list->count >= list->capacity) {
+        size_t newCap = list->capacity * 2;
+        HelixPreciseRootSlot *grown = NULL;
+        if (list->items == list->inlineBuf) {
+            grown = (HelixPreciseRootSlot *)malloc(
+                newCap * sizeof(HelixPreciseRootSlot));
+            if (grown == NULL) {
+                return false;
+            }
+            memcpy(grown, list->inlineBuf,
+                   list->count * sizeof(HelixPreciseRootSlot));
+        } else {
+            grown = (HelixPreciseRootSlot *)realloc(
+                list->items, newCap * sizeof(HelixPreciseRootSlot));
+            if (grown == NULL) {
+                return false;
+            }
+        }
+        list->items = grown;
+        list->capacity = newCap;
+    }
+    HelixPreciseRootSlot entry = {slot, origWord, obj, isDerived};
+    list->items[list->count++] = entry;
+    return true;
+}
+
+void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
+                                      HelixRootFilter filter,
+                                      int32_t filterGroupId,
+                                      HelixRootObjectCallback onRoot,
+                                      void *userCtx,
+                                      HelixPreciseRootList *preciseOut) {
+    atomic_thread_fence(memory_order_seq_cst);
+    HelixLocalStack rawYoungStack;
+    HelixLocalStack *rawYoungPtr = NULL;
+    if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
+        rawYoungPtr = &rawYoungStack;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
+    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    if (useYoungBits) {
+        size_t nWords = ((size_t)committed + 63u) >> 6;
+        memset(youngBits, 0, nWords * sizeof(uint64_t));
+        for (uint32_t ri = 0; ri < committed; ri++) {
+            HelixRegion *rr = &heap->regions[ri];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &rr->state, memory_order_relaxed);
+            if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
+                !HelixRegion_IsPinned(rr)) {
+                youngBits[ri >> 6] |= (1ULL << (ri & 63u));
+            }
+        }
+    }
+    bool bdYoung = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixRootsBDEnabled();
+    RootScanCtx ctx = {heap,          committed,
+                       pinRegions,    filter,
+                       filterGroupId, onRoot,
+                       userCtx,       rawYoungPtr,
+                       bdYoung,       useYoungBits,
+                       useYoungBits ? youngBits : NULL,
+                       preciseOut,    0,
+                       0};
+    if (bdYoung) g_rootsBD.calls++;
+    HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
+    uint64_t tC0 = bdYoung ? Time_current_nanos() : 0ULL;
+    bool fbCust = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixFbProfEnabled();
+    if (fbCust) { g_fbProf.calls++; g_fbMode = 2; }
+    scanCustomRoots(&ctx);
+    if (fbCust) g_fbMode = 0;
+    uint64_t tC1 = bdYoung ? Time_current_nanos() : 0ULL;
+    GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
+    if (bdYoung) {
+        uint64_t tC2 = Time_current_nanos();
+        g_rootsBD.customNs += (tC1 - tC0);
+        g_rootsBD.dynamicNs += (tC2 - tC1);
+    }
+    if (rawYoungPtr != NULL) {
+        HelixLocalStack_Flush(rawYoungPtr);
+    }
+    if (g_smLogEnabled && preciseOut != NULL) {
+        fprintf(stderr,
+                "[HelixStatepoint] scan_summary filter=%d precise_deferred=%zu "
+                "precise_pinned=%zu\n",
+                (int)filter, ctx.spPreciseDeferred, ctx.spPrecisePinned);
+    }
+}
+#endif
+
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *userCtx) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_ScanAllCollectPrecise(heap, pinRegions, filter, filterGroupId,
+                                     onRoot, userCtx, NULL);
+#else
     atomic_thread_fence(memory_order_seq_cst);
     HelixLocalStack rawYoungStack;
     HelixLocalStack *rawYoungPtr = NULL;
@@ -206,7 +744,9 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
     RootScanCtx ctx = {heap,          HelixHeap_CommittedRegions(heap),
                        pinRegions,    filter,
                        filterGroupId, onRoot,
-                       userCtx,       rawYoungPtr};
+                       userCtx,       rawYoungPtr,
+                       false,         false,
+                       NULL};
 
     HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     scanCustomRoots(&ctx);
@@ -214,6 +754,162 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
     if (rawYoungPtr != NULL) {
         HelixLocalStack_Flush(rawYoungPtr);
     }
+#endif
 }
+
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
+                                    bool isDerived, void *userCtx) {
+    RootScanCtx *ctx = (RootScanCtx *)userCtx;
+    if (ctx == NULL || slot == NULL) {
+        return;
+    }
+    uintptr_t word = (uintptr_t)(*slot);
+    if (!HelixHeap_ContainsAddr(heap, word)) {
+        return;
+    }
+    bool pinPrecise = g_smPinPrecise;
+    if (pinPrecise || ctx->preciseOut == NULL || !ctx->pinRegions ||
+        ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        scanConservativeWord(ctx, word);
+        if (pinPrecise) {
+            ctx->spPrecisePinned++;
+        }
+        return;
+    }
+
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
+    if (rIdx >= ctx->committed) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+            return;
+        }
+        if (HelixRegion_IsPinned(r)) {
+            return;
+        }
+    } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
+        if (st != HELIX_REGION_OLD ||
+            atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                ctx->filterGroupId ||
+            HelixRegion_IsPinned(r)) {
+            return;
+        }
+    }
+
+    Object *obj = HelixHeap_FindObjectContaining(heap, word);
+    if (obj == NULL) {
+        return;
+    }
+    // Derived or interior pointers cannot be safely relocated without their
+    // paired base slot pointer; fall back safely to cycle-pinning the region.
+    bool exactAlignedStart =
+        (!isDerived && (uintptr_t)obj == word &&
+         (word & (HELIX_ALLOC_ALIGNMENT - 1)) == 0);
+    if (exactAlignedStart &&
+        preciseRootListPush(ctx->preciseOut, slot, word, obj, isDerived)) {
+        ctx->spPreciseDeferred++;
+        return;
+    }
+
+    uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+    HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+    if (ctx->useYoungBits && objRIdx < ctx->committed) {
+        ctx->youngBits[objRIdx >> 6] &= ~(1ULL << (objRIdx & 63u));
+    }
+    ctx->spPrecisePinned++;
+    if (ctx->onRoot != NULL) {
+        ctx->onRoot(heap, obj, ctx->userCtx);
+    }
+}
+
+bool HelixRoots_InitStackMap(void) {
+    bool expected = false;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_smInitDone, &expected, true, memory_order_acq_rel,
+            memory_order_acquire)) {
+        g_smLogEnabled = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL);
+        g_smShadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
+        g_smPinPrecise = (getenv("GC_HELIX_STATEPOINT_PIN_PRECISE") != NULL);
+        bool logInit = g_smLogEnabled;
+        struct timespec t0, t1;
+        if (logInit) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+        }
+        for (size_t ci = 0; ci < HELIX_SM_CACHE_SIZE; ci++) {
+            g_smCache[ci].staticRet = UINTPTR_MAX;
+            g_smCache[ci].entry = NULL;
+        }
+        g_smAvailable = HelixStackMap_LoadFromSelfElf(
+            &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
+        if (logInit) {
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double initMs = (double)(t1.tv_sec - t0.tv_sec) * 1e3 +
+                            (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+            fprintf(stderr,
+                    "[HelixStatepoint] init=%d init_ms=%.2f funcs=%u recs=%u "
+                    "locs=%zu slide=0x%lx\n",
+                    g_smAvailable ? 1 : 0, initMs, g_rootsStackMap.numFunctions,
+                    g_rootsStackMap.numRecords, g_rootsStackMap.locationCount,
+                    (unsigned long)g_rootsPieSlide);
+        }
+    }
+    return g_smAvailable;
+}
+
+static void preciseSlotAdapter(void **slot, bool isDerived, void *rawCtx) {
+    PreciseSlotAdapterCtx *ctx = (PreciseSlotAdapterCtx *)rawCtx;
+    ctx->onSlot(ctx->heap, slot, isDerived, ctx->userCtx);
+}
+
+size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
+                                   uintptr_t framePtr, uintptr_t stackPtr,
+                                   HelixRootSlotCallback onSlot, void *userCtx,
+                                   size_t *outSlotsVisited) {
+    if (outSlotsVisited != NULL) {
+        *outSlotsVisited = 0;
+    }
+    if (!HelixRoots_InitStackMap() || onSlot == NULL) {
+        return 0;
+    }
+    PreciseSlotAdapterCtx adapter = {heap, onSlot, userCtx};
+    size_t frames = 0;
+    size_t totalSlots = 0;
+    uintptr_t curRet = returnAddr;
+    uintptr_t curFp = framePtr;
+    uintptr_t curSp = stackPtr;
+
+    // Walk contiguous statepoint-compiled frames using recorded stackSize.
+    // On x86_64 SysV ABI, `callerRsp = frameBottom + sizeof(void *)` where
+    // the saved return address lives at `curSp + frameSize`.
+    while (curRet >= g_rootsPieSlide) {
+        uintptr_t staticRet = curRet - g_rootsPieSlide;
+        const HelixStackMapEntry *rec =
+            HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
+        if (rec == NULL) {
+            break;
+        }
+        totalSlots += HelixStackMap_VisitEntryRoots(
+            &g_rootsStackMap, rec, curFp, curSp, preciseSlotAdapter, &adapter);
+        frames++;
+        if (rec->stackSize == 0) {
+            break;
+        }
+        uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
+        curRet = *(uintptr_t *)retSlot;
+        curSp = retSlot + sizeof(void *);
+        curFp = 0;
+    }
+
+    if (outSlotsVisited != NULL) {
+        *outSlotsVisited = totalSlots;
+    }
+    return frames;
+}
+#endif // SCALANATIVE_HELIX_STATEPOINT
 
 #endif // SCALANATIVE_GC_HELIX
