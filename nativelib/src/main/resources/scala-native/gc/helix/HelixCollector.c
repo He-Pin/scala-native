@@ -1465,12 +1465,6 @@ static size_t relocatePreciseRootSlotsSTW(HelixHeap *heap,
 }
 #endif
 
-static void youngRootCallback(HelixHeap *heap, Object *obj, void *ctx) {
-    (void)heap;
-    HelixLocalStack *stack = (HelixLocalStack *)ctx;
-    HelixLocalStack_Push(stack, (void *)obj);
-}
-
 static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                                   Object *owner, void *rawCtx) {
     (void)owner;
@@ -2454,28 +2448,26 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     }
     uint64_t iyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
-    HelixLocalStack initYoungStack;
-    HelixLocalStack_Init(&initYoungStack, &heap->youngWorkQueue);
-
     // Conservative root scan: pin any Young/Survivor region directly referenced
     // by stack/regs/roots (Old/Humongous -> Young refs are covered by cards).
+    // Pass onRoot=NULL so scanConservativeRange uses the O(1) val < r->top
+    // direct-pin shortcut; pinned Young regions have all populated cards
+    // bulk-dirtied below for parallel workerYoungEvac scanning.
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     HelixPreciseRootList preciseYoungRoots;
     HelixPreciseRootList_Init(&preciseYoungRoots);
     HelixRoots_ScanAllCollectPrecise(heap, /*pinRegions=*/true,
-                                     HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
-                                     youngRootCallback, &initYoungStack,
-                                     &preciseYoungRoots);
+                                     HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL,
+                                     NULL, &preciseYoungRoots);
 #else
     HelixRoots_ScanAll(heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY,
-                       -1, youngRootCallback, &initYoungStack);
+                       -1, NULL, NULL);
 #endif
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     // Conservative scan of BlobArrays and ObjectTracer owners (cannot rewrite
     // raw bytes).
     scanAllSpecialObjects(heap, /*pinRegions=*/true,
-                          HELIX_ROOT_FILTER_YOUNG_ONLY, -1, youngRootCallback,
-                          &initYoungStack);
+                          HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL);
     uint64_t iyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // Populate Young CSet (all non-empty, unpinned Young/Survivor regions).
@@ -2578,7 +2570,6 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
                               HELIX_CSET_YOUNG, memory_order_release);
         csetCount++;
     }
-    HelixLocalStack_Flush(&initYoungStack);
 
     if (csetCount == 0) {
         GC_LOG_DEBUG("Helix Young GC skipped: csetCount=0 (youngRegions=%u)",
