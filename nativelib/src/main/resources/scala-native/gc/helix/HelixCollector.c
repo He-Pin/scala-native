@@ -3453,6 +3453,7 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap,
 static void workerOldBuildRSet(HelixHeap *heap) {
     size_t totalCards = heap->taskLimit;
     const size_t batch = totalCards >= 65536U ? 2048U : 128U;
+    const size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
 
     for (;;) {
@@ -3464,18 +3465,42 @@ static void workerOldBuildRSet(HelixHeap *heap) {
         if (end > totalCards)
             end = totalCards;
 
-        for (size_t c = start; c < end; c++) {
-            uint32_t entry = HelixCRDT_Load(&heap->crdt, c);
-            if (entry == 0) {
-                // No outgoing cross-region refs in this card: skip scanning!
+        for (size_t c = start; c < end;) {
+            uintptr_t sliceAddr = HelixHeap_AddrForCard(heap, c);
+            uint32_t srcRegion = HelixHeap_RegionIndex(heap, sliceAddr);
+            if (srcRegion >= committed)
+                break;
+            size_t nextRegionCard = ((size_t)srcRegion + 1U) * cardsPerRegion;
+            size_t skipEnd = nextRegionCard < end ? nextRegionCard : end;
+            HelixRegion *sr = &heap->regions[srcRegion];
+            HelixRegionState srcSt = (HelixRegionState)atomic_load_explicit(
+                &sr->state, memory_order_acquire);
+            // Guard BEFORE HelixCRDT_Load so concurrent Young GC reclamation
+            // (HelixHeap_ClearRegionMetadata -> HelixCRDT_ClearCardRange)
+            // never races with CRDT reads. Phase 4.3 unconditionally scans
+            // Young/Survivor [base, tams) and pinned Young cannot promote to
+            // Old while oldGcActive == true.
+            if (HelixRegion_IsInactiveState(srcSt) ||
+                srcSt == HELIX_REGION_YOUNG ||
+                srcSt == HELIX_REGION_YOUNG_SURVIVOR) {
+                c = skipEnd;
                 continue;
             }
-
-            uintptr_t cardAddr = HelixHeap_AddrForCard(heap, c);
-            uint32_t srcRegion = HelixHeap_RegionIndex(heap, cardAddr);
-            if (srcRegion >= committed)
+            uintptr_t regionBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, srcRegion);
+            uintptr_t scanLimit =
+                atomic_load_explicit(&sr->tams, memory_order_acquire);
+            if (scanLimit <= regionBase) {
+                c = skipEnd;
                 continue;
-            if (entry != HELIX_CRDT_OVERFLOW) {
+            }
+            for (; c < skipEnd; c++) {
+                uint32_t entry = HelixCRDT_Load(&heap->crdt, c);
+                if (entry == 0) {
+                    // No outgoing cross-region refs in this card: skip!
+                    continue;
+                }
+                if (entry != HELIX_CRDT_OVERFLOW) {
                 // Fast path: translate up to 2 recorded region IDs directly to
                 // group-wise remembered sets WITHOUT scanning the card!
                 // Include intra-group cross-region targets (g == srcGroup,
@@ -3504,24 +3529,14 @@ static void workerOldBuildRSet(HelixHeap *heap) {
                         }
                     }
                 }
-            } else {
-                // Slow path (-1 overflow): thoroughly scan this card only.
-                // Skip Young/Survivor regions (Phase 4b scans them directly)
-                // and clamp Old regions to their Phase 1 TAMS so concurrent
-                // Phase 3 never reads active mutator TLABs.
-                HelixRegionState srcSt = (HelixRegionState)atomic_load_explicit(
-                    &heap->regions[srcRegion].state, memory_order_acquire);
-                if (HelixRegion_IsInactiveState(srcSt) ||
-                    srcSt == HELIX_REGION_YOUNG ||
-                    srcSt == HELIX_REGION_YOUNG_SURVIVOR) {
-                    continue;
+                } else {
+                    // Slow path (-1 overflow): scan this card clamped to the
+                    // region's Phase 1 TAMS (already loaded above).
+                    BuildRSetCardCtx ctx = {c, srcRegion};
+                    scanCardPreciseSlots(heap, c, scanLimit, true,
+                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                         buildRSetOverflowSlotVisitor, &ctx);
                 }
-                uintptr_t scanLimit = atomic_load_explicit(
-                    &heap->regions[srcRegion].tams, memory_order_acquire);
-                BuildRSetCardCtx ctx = {c, srcRegion};
-                scanCardPreciseSlots(heap, c, scanLimit, true,
-                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                     buildRSetOverflowSlotVisitor, &ctx);
             }
         }
     }
