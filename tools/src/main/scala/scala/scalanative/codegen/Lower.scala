@@ -88,6 +88,7 @@ private[scalanative] object Lower {
     // - `helixKnownFinalFields`: dominating LVB-resolved values for Scala
     //   `final` non-volatile reference fields `(canonObj, fieldName) -> val`
     private val helixFreshYoungObjects = mutable.Set.empty[nir.Local]
+    private val helixStackallocAliases = mutable.Set.empty[nir.Local]
     private val helixFreshSatbFreeObjects = mutable.Set.empty[nir.Local]
     private var helixCachedIsEvac: Option[nir.Val] = None
     private var helixCachedIsMarking: Option[nir.Val] = None
@@ -713,6 +714,7 @@ private[scalanative] object Lower {
 
     private def resetHelixMethodState(): Unit = {
       clearHelixSafepointState()
+      helixStackallocAliases.clear()
       helixLocalAliases.clear()
       helixBlockOutState.clear()
       helixSafepointFreeLoopHeaders.clear()
@@ -1921,12 +1923,19 @@ private[scalanative] object Lower {
         if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
         else nir.MemoryOrder.Unordered
       val objCanon = canonHelixLocal(obj)
-      val elideCardMark = objCanon.exists(helixFreshYoungObjects.contains)
-      val elideSatb = elideCardMark || objCanon.exists(helixFreshSatbFreeObjects.contains)
-      val guaranteedInHeap = name match {
-        case FieldRef(cls: Class, _) => isHelixGuaranteedInHeapClass(cls)
-        case _                       => false
-      }
+      val isStackallocObj = objCanon.exists(helixStackallocAliases.contains)
+      val elideCardMark =
+        isStackallocObj || objCanon.exists(helixFreshYoungObjects.contains)
+      val elideSatb =
+        isStackallocObj || elideCardMark ||
+          objCanon.exists(helixFreshSatbFreeObjects.contains)
+      val guaranteedInHeap =
+        if (isStackallocObj) false
+        else
+          name match {
+            case FieldRef(cls: Class, _) => isHelixGuaranteedInHeapClass(cls)
+            case _                       => false
+          }
       val elem = genFieldElemOp(buf, genVal(buf, obj), name)
       genStoreOp(
         buf,
@@ -1963,6 +1972,8 @@ private[scalanative] object Lower {
           if (meta.layout(cls).size <= 16384) {
             helixFreshYoungObjects += n
           }
+        case _: nir.Op.Stackalloc =>
+          helixStackallocAliases += n
         case nir.Op.Arrayalloc(_, lenVal, None) =>
           clearHelixSafepointState()
           helixFreshSatbFreeObjects += n
@@ -2009,6 +2020,9 @@ private[scalanative] object Lower {
             if (helixFreshSatbFreeObjects.contains(canon)) {
               helixFreshSatbFreeObjects += n
             }
+            if (helixStackallocAliases.contains(canon)) {
+              helixStackallocAliases += n
+            }
           }
         case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
           canonHelixLocal(v).foreach { canon =>
@@ -2019,6 +2033,9 @@ private[scalanative] object Lower {
             if (helixFreshSatbFreeObjects.contains(canon)) {
               helixFreshSatbFreeObjects += n
             }
+            if (helixStackallocAliases.contains(canon)) {
+              helixStackallocAliases += n
+            }
           }
         case nir.Op.As(_, v) =>
           canonHelixLocal(v).foreach { canon =>
@@ -2028,6 +2045,9 @@ private[scalanative] object Lower {
             }
             if (helixFreshSatbFreeObjects.contains(canon)) {
               helixFreshSatbFreeObjects += n
+            }
+            if (helixStackallocAliases.contains(canon)) {
+              helixStackallocAliases += n
             }
           }
         case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
