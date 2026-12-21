@@ -45,4 +45,53 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *ctx);
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+// Captured non-derived, aligned exact root slots from statepoint stackmaps
+// so STW phases can relocate them in-place after CSet selection without
+// cycle-pinning their source regions.
+typedef struct HelixPreciseRootSlot {
+    void **slot;
+    uintptr_t origWord;
+    Object *obj;
+    bool isDerived;
+} HelixPreciseRootSlot;
+
+#define HELIX_PRECISE_ROOT_INLINE_CAP 128
+
+typedef struct HelixPreciseRootList {
+    HelixPreciseRootSlot *items;
+    size_t count;
+    size_t capacity;
+    HelixPreciseRootSlot inlineBuf[HELIX_PRECISE_ROOT_INLINE_CAP];
+} HelixPreciseRootList;
+
+void HelixPreciseRootList_Init(HelixPreciseRootList *list);
+void HelixPreciseRootList_Destroy(HelixPreciseRootList *list);
+
+void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
+                                      HelixRootFilter filter,
+                                      int32_t filterGroupId,
+                                      HelixRootObjectCallback onRoot, void *ctx,
+                                      HelixPreciseRootList *preciseOut);
+
+// Optional precise slot callback used when LLVM gc.statepoint stackmaps are
+// active. Receives the exact stack slot address (`void **`) so the collector
+// can relocate live stack roots in-place with zero cycle pinning.
+typedef void (*HelixRootSlotCallback)(HelixHeap *heap, void **slot,
+                                      bool isDerived, void *ctx);
+
+// Lazy-load `.llvm_stackmaps` from the running executable. Returns true if
+// precise statepoint records are available.
+bool HelixRoots_InitStackMap(void);
+
+// Walk a statepoint-compiled call chain starting at `(returnAddr, framePtr,
+// stackPtr)` and invoke `onSlot` for every unique live stack root slot.
+// Stops at the first frame without a stackmap record and returns the number
+// of stackmap frames walked.
+size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
+                                   uintptr_t framePtr, uintptr_t stackPtr,
+                                   HelixRootSlotCallback onSlot, void *ctx,
+                                   size_t *outSlotsVisited);
+#endif
+
 #endif // HELIX_ROOTS_H

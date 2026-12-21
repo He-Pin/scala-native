@@ -109,6 +109,13 @@
 #define HELIX_SPAN_REP_MASK ((uint16_t)0x03FFU)
 
 // Group-wise reclamation parameters (Paper Section 3.2 & 3.3).
+
+// Bitmask flags for scalanative_GC_helix_evac_active (field 0 of
+// HelixBarrierState). Fast paths check `evacActive != 0`, so zero LLVM IR
+// changes are required while allowing concurrent Young GC and Old Phase 4.
+#define HELIX_EVAC_FLAG_NONE 0U
+#define HELIX_EVAC_FLAG_YOUNG (1U << 0)
+#define HELIX_EVAC_FLAG_OLD (1U << 1)
 #define HELIX_MAX_GROUPS 16
 #define HELIX_DEFAULT_LIVE_THRESHOLD 0.85
 #define HELIX_DEFAULT_YOUNG_RATIO 0.85
