@@ -263,73 +263,11 @@ static INLINE void visitObjectPreciseSlots(HelixHeap *heap, Object *obj,
 // Linear O(N) scan of Young TLAB-slice objects overlapping [rangeStart,
 // rangeEnd) inside a HELIX_REGION_YOUNG region (whose allocBitmap stores
 // 512B-aligned TLAB-slice anchor bits rather than per-object bits).
-static void scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
-                                       uintptr_t rangeStart, uintptr_t rangeEnd,
-                                       uintptr_t scanLimit,
-                                       bool includeSoftReferent,
-                                       HelixSlotVisitMode mode,
-                                       HelixSlotVisitor visitor, void *ctx) {
-    HelixRegion *r = &heap->regions[rIdx];
-    uintptr_t regionBase =
-        HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
-    uintptr_t regionTop =
-        scanLimit != 0 ? scanLimit
-                       : atomic_load_explicit(&r->top, memory_order_acquire);
-    if (rangeStart >= regionTop)
-        return;
-    if (rangeEnd > regionTop)
-        rangeEnd = regionTop;
-
-    size_t minGranule = HelixHeap_GranuleIndex(heap, regionBase);
-    size_t curGranule = HelixHeap_GranuleIndex(heap, rangeStart);
-    size_t endGranule = HelixHeap_GranuleIndex(heap, rangeEnd);
-
-    // Find the 512B-aligned slice anchor at or before rangeStart.
-    size_t anchorGranule = 0;
-    bool haveAnchor = HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule,
-                                              curGranule, &anchorGranule);
-    if (!haveAnchor) {
-        haveAnchor = HelixBitmap_FindNextSet(&heap->allocBitmap, curGranule,
-                                             endGranule, &anchorGranule);
-    }
-
-    while (haveAnchor) {
-        uintptr_t p = HelixHeap_AddrForGranule(heap, anchorGranule);
-        while (p < rangeEnd) {
-            Object *obj = (Object *)p;
-            uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-            if (h == 0) {
-                break;
-            }
-            size_t sz;
-            if (HelixObject_IsForwardedWord(h)) {
-                Object *fwd = HelixObject_ForwardedAddr(h);
-                uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
-                sz = HelixObject_SizeFromHeader(fwd, fh);
-            } else {
-                sz = HelixObject_SizeFromHeader(obj, h);
-            }
-            if (sz < sizeof(ObjectHeader))
-                break;
-            size_t alignedSz = Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
-            if (p + alignedSz > rangeStart) {
-                visitObjectPreciseSlotsRange(heap, obj, rangeStart, rangeEnd,
-                                             includeSoftReferent, mode, visitor,
-                                             ctx);
-            }
-            p += alignedSz;
-        }
-        if (p >= rangeEnd)
-            break;
-        uintptr_t nextBoundary =
-            Helix_AlignUp(p + HELIX_ALLOC_ALIGNMENT, HELIX_CARD_SIZE);
-        if (nextBoundary >= rangeEnd)
-            break;
-        size_t nextG = HelixHeap_GranuleIndex(heap, nextBoundary);
-        haveAnchor = HelixBitmap_FindNextSet(&heap->allocBitmap, nextG,
-                                             endGranule, &anchorGranule);
-    }
-}
+void scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
+                                uintptr_t rangeStart, uintptr_t rangeEnd,
+                                uintptr_t scanLimit, bool includeSoftReferent,
+                                HelixSlotVisitMode mode,
+                                HelixSlotVisitor visitor, void *ctx);
 
 // Iterate every valid published object overlapping 512B card `cardIdx`,
 // invoking `visitor` on all precise reference slots falling inside that card.
