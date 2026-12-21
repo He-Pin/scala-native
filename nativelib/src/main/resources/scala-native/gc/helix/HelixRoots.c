@@ -131,7 +131,8 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
         ctx->onRoot == NULL) {
         uint64_t *const youngBits = ctx->useYoungBits ? ctx->youngBits : NULL;
         for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
-            uintptr_t val = *(uintptr_t *)cur;
+            uintptr_t val;
+            __builtin_memcpy(&val, cur, sizeof(val));
             uintptr_t off = val - heapBase;
             if (off >= heapSpan) {
                 continue;
@@ -169,7 +170,8 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
     }
 
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
-        uintptr_t val = *(uintptr_t *)cur;
+        uintptr_t val;
+        __builtin_memcpy(&val, cur, sizeof(val));
         if ((val - heapBase) < heapSpan) {
             scanConservativeWord(ctx, val);
         }
