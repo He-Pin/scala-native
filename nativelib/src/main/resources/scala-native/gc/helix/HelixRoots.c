@@ -96,7 +96,7 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
                HelixRegion_IsPinned(r)) {
         return;
     }
-    Object *obj = HelixHeap_FindObjectContaining(heap, word);
+    Object *obj = HelixHeap_FindObjectContainingSTW(heap, word);
     if (obj == NULL) {
         return;
     }

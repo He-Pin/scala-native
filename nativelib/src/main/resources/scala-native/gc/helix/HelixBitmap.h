@@ -91,20 +91,14 @@ static inline void HelixBitmap_SetExclusiveRelaxed(HelixBitmap *bm,
                                                    size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63U);
-    uint64_t cur =
-        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
-    atomic_store_explicit(&bm->words[wordIdx], cur | mask,
-                          memory_order_relaxed);
+    atomic_fetch_or_explicit(&bm->words[wordIdx], mask, memory_order_relaxed);
 }
 
 static inline void HelixBitmap_SetExclusiveRelease(HelixBitmap *bm,
                                                    size_t bit) {
     size_t wordIdx = bit >> 6;
     uint64_t mask = 1ULL << (bit & 63U);
-    uint64_t cur =
-        atomic_load_explicit(&bm->words[wordIdx], memory_order_relaxed);
-    atomic_store_explicit(&bm->words[wordIdx], cur | mask,
-                          memory_order_release);
+    atomic_fetch_or_explicit(&bm->words[wordIdx], mask, memory_order_release);
 }
 
 static inline void HelixBitmap_SetNonAtomic(HelixBitmap *bm, size_t bit) {
