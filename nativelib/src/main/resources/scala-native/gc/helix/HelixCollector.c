@@ -1,4 +1,5 @@
-#if defined(SCALANATIVE_GC_HELIX)
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixCollector.h"
 #include "HelixBarrier.h"
