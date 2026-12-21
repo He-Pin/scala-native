@@ -2279,6 +2279,99 @@ bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator) {
     return collectYoungImpl(heap, false);
 }
 
+
+// Optional env-gated Young STW breakdown profiler (GC_HELIX_YOUNG_BREAKDOWN=1).
+typedef struct {
+    int8_t enabled;
+    uint64_t iyCount;
+    uint64_t fyCount;
+    uint64_t iyPrepNs;
+    uint64_t iyRootsNs;
+    uint64_t iySpecNs;
+    uint64_t iyCsetNs;
+    uint64_t iySwapNs;
+    uint64_t iyRelocNs;
+    uint64_t iyArmNs;
+    uint64_t iyCsetRegions;
+    uint64_t iyCommittedSum;
+    uint64_t iyRelocSlots;
+    uint64_t iyRelocForwarded;
+    uint64_t fyEvacNs;
+    uint64_t fyRescueNs;
+    uint64_t fyWeakNs;
+    uint64_t fyCoOldNs;
+    uint64_t fyWeakProcNs;
+    uint64_t fyReclaimNs;
+    uint64_t fyBookkeepNs;
+} HelixYoungBreakdown;
+
+static HelixYoungBreakdown g_youngBD = {.enabled = -1};
+
+static void helixYoungBreakdownDump(void) {
+    if (g_youngBD.enabled != 1)
+        return;
+    uint64_t iyTot = g_youngBD.iyPrepNs + g_youngBD.iyRootsNs +
+                     g_youngBD.iySpecNs + g_youngBD.iyCsetNs +
+                     g_youngBD.iySwapNs + g_youngBD.iyRelocNs +
+                     g_youngBD.iyArmNs;
+    uint64_t fyTot = g_youngBD.fyEvacNs + g_youngBD.fyRescueNs +
+                     g_youngBD.fyWeakNs + g_youngBD.fyCoOldNs +
+                     g_youngBD.fyWeakProcNs + g_youngBD.fyReclaimNs +
+                     g_youngBD.fyBookkeepNs;
+    uint64_t grand = iyTot + fyTot;
+    double gd = grand > 0 ? (double)grand : 1.0;
+    fprintf(stderr,
+            "\n[HelixYoungBreakdown] iy_n=%llu fy_n=%llu total=%.2fms "
+            "(iy=%.2fms %.1f%% | fy=%.2fms %.1f%%)\n",
+            (unsigned long long)g_youngBD.iyCount,
+            (unsigned long long)g_youngBD.fyCount, (double)grand / 1e6,
+            (double)iyTot / 1e6, 100.0 * iyTot / gd,
+            (double)fyTot / 1e6, 100.0 * fyTot / gd);
+    fprintf(stderr,
+            "  IY prep=%.2fms(%.1f%%) roots=%.2fms(%.1f%%) spec=%.2fms(%.1f%%) "
+            "cset=%.2fms(%.1f%%) swap=%.2fms(%.1f%%) reloc=%.2fms(%.1f%%) "
+            "arm=%.2fms(%.1f%%)\n",
+            (double)g_youngBD.iyPrepNs / 1e6, 100.0 * g_youngBD.iyPrepNs / gd,
+            (double)g_youngBD.iyRootsNs / 1e6, 100.0 * g_youngBD.iyRootsNs / gd,
+            (double)g_youngBD.iySpecNs / 1e6, 100.0 * g_youngBD.iySpecNs / gd,
+            (double)g_youngBD.iyCsetNs / 1e6, 100.0 * g_youngBD.iyCsetNs / gd,
+            (double)g_youngBD.iySwapNs / 1e6, 100.0 * g_youngBD.iySwapNs / gd,
+            (double)g_youngBD.iyRelocNs / 1e6, 100.0 * g_youngBD.iyRelocNs / gd,
+            (double)g_youngBD.iyArmNs / 1e6, 100.0 * g_youngBD.iyArmNs / gd);
+    fprintf(stderr,
+            "  IY avg_committed=%.1f avg_cset=%.1f reloc_slots=%llu "
+            "reloc_fwd=%llu\n",
+            g_youngBD.iyCount ? (double)g_youngBD.iyCommittedSum / g_youngBD.iyCount : 0.0,
+            g_youngBD.iyCount ? (double)g_youngBD.iyCsetRegions / g_youngBD.iyCount : 0.0,
+            (unsigned long long)g_youngBD.iyRelocSlots,
+            (unsigned long long)g_youngBD.iyRelocForwarded);
+    fprintf(stderr,
+            "  FY evac=%.2fms(%.1f%%) rescue=%.2fms(%.1f%%) weak=%.2fms(%.1f%%) "
+            "coOld=%.2fms(%.1f%%) weakProc=%.2fms(%.1f%%) reclaim=%.2fms(%.1f%%) "
+            "bookkeep=%.2fms(%.1f%%)\n",
+            (double)g_youngBD.fyEvacNs / 1e6, 100.0 * g_youngBD.fyEvacNs / gd,
+            (double)g_youngBD.fyRescueNs / 1e6, 100.0 * g_youngBD.fyRescueNs / gd,
+            (double)g_youngBD.fyWeakNs / 1e6, 100.0 * g_youngBD.fyWeakNs / gd,
+            (double)g_youngBD.fyCoOldNs / 1e6, 100.0 * g_youngBD.fyCoOldNs / gd,
+            (double)g_youngBD.fyWeakProcNs / 1e6, 100.0 * g_youngBD.fyWeakProcNs / gd,
+            (double)g_youngBD.fyReclaimNs / 1e6, 100.0 * g_youngBD.fyReclaimNs / gd,
+            (double)g_youngBD.fyBookkeepNs / 1e6, 100.0 * g_youngBD.fyBookkeepNs / gd);
+    fflush(stderr);
+}
+
+static inline bool helixYoungBreakdownEnabled(void) {
+    int8_t e = g_youngBD.enabled;
+    if (UNLIKELY(e < 0)) {
+        const char *env = getenv("GC_HELIX_YOUNG_BREAKDOWN");
+        e = (env != NULL && env[0] == '1') ? 1 : 0;
+        g_youngBD.enabled = e;
+        if (e == 1) {
+            atexit(helixYoungBreakdownDump);
+        }
+    }
+    return e == 1;
+}
+
 static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Only one Young GC runs at a time; can co-run with Old GC Phase 1
     // (Concurrent Mark, Paper Section 4.1 & 5.6), Phase 2 (Grouping), Phase 3
@@ -2336,7 +2429,8 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Short STW Init-Young
     // -------------------------------------------------------------------------
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
-    bool dbgTiming = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG);
+    bool bdOn = helixYoungBreakdownEnabled();
+    bool dbgTiming = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) || bdOn;
     uint64_t iyT0 = dbgTiming ? Time_current_nanos() : 0ULL;
     MemoryPools_beforeCollection();
 
@@ -2515,20 +2609,39 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // the clean zeroed card table while parallel workers scan, merge into
     // oldDeltaCards (when co-running with Old GC), and re-zero `cardSnapshot`
     // concurrently outside STW.
+    uint64_t iyT3b = bdOn ? Time_current_nanos() : 0ULL;
     size_t snapshotCards = HelixHeap_CommittedCards(heap);
     helixSwapCardTablesSTW(heap);
+    uint64_t iyT3c = bdOn ? Time_current_nanos() : 0ULL;
 
     atomic_store_explicit(&heap->evacAbortState, HELIX_EVAC_NORMAL,
                           memory_order_release);
+    size_t bdRelocSlots = 0, bdRelocFwd = 0;
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-    relocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
+    bdRelocSlots = preciseYoungRoots.count;
+    bdRelocFwd = relocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
     HelixPreciseRootList_Destroy(&preciseYoungRoots);
 #endif
+    uint64_t iyT3d = bdOn ? Time_current_nanos() : 0ULL;
     atomic_fetch_or_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
         HELIX_EVAC_FLAG_YOUNG, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
     uint64_t iyT4 = dbgTiming ? Time_current_nanos() : 0ULL;
+    if (bdOn) {
+        g_youngBD.iyCount++;
+        g_youngBD.iyPrepNs += (iyT1 - iyT0);
+        g_youngBD.iyRootsNs += (iyT2 - iyT1);
+        g_youngBD.iySpecNs += (iyT3 - iyT2);
+        g_youngBD.iyCsetNs += (iyT3b - iyT3);
+        g_youngBD.iySwapNs += (iyT3c - iyT3b);
+        g_youngBD.iyRelocNs += (iyT3d - iyT3c);
+        g_youngBD.iyArmNs += (iyT4 - iyT3d);
+        g_youngBD.iyCsetRegions += csetCount;
+        g_youngBD.iyCommittedSum += committed;
+        g_youngBD.iyRelocSlots += bdRelocSlots;
+        g_youngBD.iyRelocForwarded += bdRelocFwd;
+    }
     HelixSynchronizer_Release(callerIsMutator);
     if (UNLIKELY(dbgTiming && (iyT4 - iyT0) >= 500000ULL)) {
         GC_LOG_DEBUG("Helix Init-Young STW slow (%.3fms): prep=%.3fms "
@@ -2601,10 +2714,12 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 
     bool concurrentYoungWeak =
         (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U);
+    uint64_t fyT4b = fyT4;
     if (!concurrentYoungWeak) {
         // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in
         // Finish-Young STW with zero extra safepoint overhead.
         workerYoungWeakProc(heap);
+        if (bdOn) fyT4b = Time_current_nanos();
     } else {
         // Concurrent WeakReference processing (Paper Section 4.4): arm
         // HELIX_WEAK_PROC_YOUNG inside Finish-Young STW before resuming
@@ -2677,6 +2792,7 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     atomic_fetch_and_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
         (uint8_t)~HELIX_EVAC_FLAG_YOUNG, memory_order_release);
+    uint64_t fyT4c = bdOn ? Time_current_nanos() : 0ULL;
 
     // Update historical promotion rate (Algorithm 2) and adaptive Young GC
     // pacing metrics (survival ratio, allocation velocity, cycle duration).
@@ -2765,6 +2881,16 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 
     atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
     uint64_t fyT5 = dbgTiming ? Time_current_nanos() : 0ULL;
+    if (bdOn && !concurrentYoungWeak) {
+        g_youngBD.fyCount++;
+        g_youngBD.fyEvacNs += (fyT1 - fyT0);
+        g_youngBD.fyRescueNs += (fyT2 - fyT1);
+        g_youngBD.fyWeakNs += (fyT3 - fyT2);
+        g_youngBD.fyCoOldNs += (fyT4 - fyT3);
+        g_youngBD.fyWeakProcNs += (fyT4b - fyT4);
+        g_youngBD.fyReclaimNs += (fyT4c - fyT4b);
+        g_youngBD.fyBookkeepNs += (fyT5 - fyT4c);
+    }
     HelixSynchronizer_Release(callerIsMutator);
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
                  (fyT5 - fyT0) >= 500000ULL)) {
