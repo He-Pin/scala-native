@@ -2859,8 +2859,11 @@ Object *HelixHeap_FindObjectContaining(HelixHeap *heap, uintptr_t addr) {
     size_t startGranule = HelixHeap_GranuleIndex(heap, alignedAddr);
     size_t foundGranule = 0;
 
-    if (!HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule, startGranule,
-                                 &foundGranule)) {
+    if (addr == alignedAddr &&
+        HelixBitmap_Test(&heap->allocBitmap, startGranule)) {
+        foundGranule = startGranule;
+    } else if (!HelixBitmap_FindPrevSet(&heap->allocBitmap, minGranule,
+                                        startGranule, &foundGranule)) {
         return NULL;
     }
 
