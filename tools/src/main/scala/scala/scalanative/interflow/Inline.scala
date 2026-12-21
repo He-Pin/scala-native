@@ -7,9 +7,23 @@ import scala.scalanative.util.unreachable
 
 private[interflow] trait Inline { self: Interflow =>
   val optimizerConfig = config.compilerConfig.optimizerConfig
-  import optimizerConfig.{
-    maxCalleeSize, maxCallerSize, maxInlineDepth, smallFunctionSize
-  }
+  import optimizerConfig.{maxInlineDepth}
+  private val directSpInlineBoost: Boolean =
+    config.useHelixGCBarriers &&
+      (mode == build.Mode.ReleaseFast || mode == build.Mode.ReleaseFull) &&
+      (sys.env.get("GC_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")) ||
+        sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")))
+  // Under direct-sp, uninlined small/medium calls become LLVM-opaque gc.statepoint
+  // barriers. Moderately raise inline thresholds while keeping caps bounded.
+  private val smallFunctionSize: Int =
+    if (directSpInlineBoost) math.max(optimizerConfig.smallFunctionSize, 24)
+    else optimizerConfig.smallFunctionSize
+  private val maxCalleeSize: Int =
+    if (directSpInlineBoost) math.max(optimizerConfig.maxCalleeSize, 320)
+    else optimizerConfig.maxCalleeSize
+  private val maxCallerSize: Int =
+    if (directSpInlineBoost) math.max(optimizerConfig.maxCallerSize, 2560)
+    else optimizerConfig.maxCallerSize
 
   def shallInline(name: nir.Global.Member, args: Seq[nir.Val])(implicit
       state: State,
