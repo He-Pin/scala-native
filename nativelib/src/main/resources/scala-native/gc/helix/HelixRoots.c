@@ -735,7 +735,12 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 rec = helixSmFindCached(
                                     curRet - g_rootsPieSlide);
 #if defined(__x86_64__)
-                                if (wmActive && rec != NULL &&
+                                // Only arm a return barrier when the frame walk is
+                                // rooted at an exact gcEntryStackTop boundary; on
+                                // Unmanaged threads with gcEntryTop == 0, the linear
+                                // scan from helixApproximateStackTop() can match a
+                                // stale return address inside dead/C stack space.
+                                if (wmActive && gcEntryTop != 0 && rec != NULL &&
                                     thread->wmTrapCount == 0 &&
                                     spPreciseFrames >= 2) {
                                     helixWmArmTrap(thread,
