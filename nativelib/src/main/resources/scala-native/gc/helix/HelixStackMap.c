@@ -297,24 +297,29 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                         gcStartIdx = (uint32_t)(3 + numDeopt);
                     }
                 }
-                // Retain only pointer-sized INDIRECT stack root slots after
-                // the statepoint header and deopt operands.
+                // Retain pointer-sized INDIRECT (3) stack slots and REGISTER (1)
+                // root locations after the statepoint header and deopt operands.
                 if (l >= gcStartIdx) {
                     uint8_t isDerived = (uint8_t)(((l - gcStartIdx) & 1u) == 1u);
                     if (!isDerived) {
                         lastBaseKeptIdx = HELIX_SM_NO_BASE;
                     }
-                    if (locType == HELIX_SM_LOC_INDIRECT &&
+                    if ((locType == HELIX_SM_LOC_INDIRECT ||
+                         locType == HELIX_SM_LOC_REGISTER) &&
                         locSize == sizeof(void *)) {
-                        // Deduplicate identical (dwarfRegNum, offset) pairs once
-                        // at parse time while preserving the paired baseLocIndex
-                        // for genuine derived pointer slots. Self-rooted pairs
-                        // (base == derived) collapse to isDerived = 0.
+                        int32_t normOff =
+                            (locType == HELIX_SM_LOC_REGISTER) ? 0 : locOff;
+                        // Deduplicate identical (locType, dwarfRegNum, offset)
+                        // tuples once at parse time while preserving the paired
+                        // baseLocIndex for genuine derived pointer slots.
+                        // Self-rooted pairs (base == derived) collapse to
+                        // isDerived = 0.
                         bool dup = false;
                         for (uint16_t k = 0; k < keptLocs; k++) {
                             HelixStackMapLocation *prev = &locs[recLocStart + k];
-                            if (prev->dwarfRegNum == dwarfReg &&
-                                prev->offset == locOff) {
+                            if (prev->locType == locType &&
+                                prev->dwarfRegNum == dwarfReg &&
+                                prev->offset == normOff) {
                                 if (!isDerived) {
                                     prev->isDerived = 0;
                                     prev->baseLocIndex = HELIX_SM_NO_BASE;
@@ -334,7 +339,7 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                             }
                         }
                         if (!dup) {
-                            locs[locCount].offset = locOff;
+                            locs[locCount].offset = normOff;
                             locs[locCount].dwarfRegNum = dwarfReg;
                             locs[locCount].isDerived = isDerived;
                             locs[locCount].baseLocIndex =
@@ -342,7 +347,7 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                                  lastBaseKeptIdx != HELIX_SM_NO_BASE)
                                     ? lastBaseKeptIdx
                                     : HELIX_SM_NO_BASE;
-                            locs[locCount].reserved = 0;
+                            locs[locCount].locType = locType;
                             if (!isDerived) {
                                 lastBaseKeptIdx = keptLocs;
                             }
@@ -444,19 +449,45 @@ uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
     return entry != NULL ? entry->stackSize : 0;
 }
 
-size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
-                                     const HelixStackMapEntry *entry,
-                                     uintptr_t framePtr, uintptr_t stackPtr,
-                                     HelixStackRootSlotVisitor visitor,
-                                     void *ctx) {
+static inline bool resolveLocationSlot(
+    const HelixStackMapLocation *loc, uintptr_t framePtr, uintptr_t stackPtr,
+    void **const calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS],
+    uintptr_t *outSlotAddr) {
+    if (loc->locType == HELIX_SM_LOC_INDIRECT) {
+        uintptr_t baseAddr = 0;
+        if (!resolveBaseRegister(loc->dwarfRegNum, framePtr, stackPtr,
+                                 &baseAddr)) {
+            return false;
+        }
+        *outSlotAddr = (uintptr_t)((intptr_t)baseAddr + loc->offset);
+        return true;
+    }
+    if (loc->locType == HELIX_SM_LOC_REGISTER) {
+        if (calleeSavedSlot != NULL &&
+            loc->dwarfRegNum < HELIX_SM_CALLEE_SAVED_REGS &&
+            calleeSavedSlot[loc->dwarfRegNum] != NULL) {
+            *outSlotAddr = (uintptr_t)calleeSavedSlot[loc->dwarfRegNum];
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+size_t HelixStackMap_VisitEntryRootsWithRegs(
+    const HelixStackMap *map, const HelixStackMapEntry *entry,
+    uintptr_t framePtr, uintptr_t stackPtr,
+    void **const calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS],
+    HelixStackRootSlotVisitor visitor, void *ctx) {
     if (map == NULL || entry == NULL || visitor == NULL ||
         entry->numLocations == 0) {
         return 0;
     }
 
-    // When framePtr == 0 only SP is resolvable, and identical (dwarfRegNum,
-    // offset) pairs are already deduplicated in HelixStackMap_Parse.
-    const bool needRuntimeDedup = (framePtr != 0);
+    // When framePtr == 0 and calleeSavedSlot == NULL, only SP-indirect slots
+    // are resolvable, and identical tuples are already deduplicated in
+    // HelixStackMap_Parse.
+    const bool needRuntimeDedup = (framePtr != 0 || calleeSavedSlot != NULL);
     uintptr_t seenInline[64];
     size_t seenCount = 0;
     size_t visited = 0;
@@ -464,12 +495,11 @@ size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
 
     for (uint32_t i = 0; i < entry->numLocations; i++) {
         const HelixStackMapLocation *loc = &baseLoc[i];
-        uintptr_t baseAddr = 0;
-        if (!resolveBaseRegister(loc->dwarfRegNum, framePtr, stackPtr,
-                                 &baseAddr)) {
+        uintptr_t slotAddr = 0;
+        if (!resolveLocationSlot(loc, framePtr, stackPtr, calleeSavedSlot,
+                                 &slotAddr)) {
             continue;
         }
-        uintptr_t slotAddr = (uintptr_t)((intptr_t)baseAddr + loc->offset);
         if (needRuntimeDedup) {
             bool duplicate = false;
             for (size_t s = 0; s < seenCount; s++) {
@@ -489,10 +519,10 @@ size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
         if (loc->isDerived != 0 && loc->baseLocIndex != HELIX_SM_NO_BASE &&
             loc->baseLocIndex < entry->numLocations) {
             const HelixStackMapLocation *bLoc = &baseLoc[loc->baseLocIndex];
-            uintptr_t bRegAddr = 0;
-            if (resolveBaseRegister(bLoc->dwarfRegNum, framePtr, stackPtr,
-                                    &bRegAddr)) {
-                baseSlot = (void **)((intptr_t)bRegAddr + bLoc->offset);
+            uintptr_t bSlotAddr = 0;
+            if (resolveLocationSlot(bLoc, framePtr, stackPtr, calleeSavedSlot,
+                                    &bSlotAddr)) {
+                baseSlot = (void **)bSlotAddr;
             }
         }
         visitor((void **)slotAddr, loc->isDerived != 0, baseSlot, ctx);
@@ -500,6 +530,15 @@ size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
     }
 
     return visited;
+}
+
+size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
+                                     const HelixStackMapEntry *entry,
+                                     uintptr_t framePtr, uintptr_t stackPtr,
+                                     HelixStackRootSlotVisitor visitor,
+                                     void *ctx) {
+    return HelixStackMap_VisitEntryRootsWithRegs(map, entry, framePtr, stackPtr,
+                                                 NULL, visitor, ctx);
 }
 
 size_t HelixStackMap_VisitFrameRoots(const HelixStackMap *map,

@@ -21,14 +21,19 @@ typedef enum HelixStackMapLocType {
 // Sentinel indicating no paired base location index (base or self-rooted slot).
 #define HELIX_SM_NO_BASE UINT16_MAX
 
-// Compact runtime representation of a relocatable stack slot (12 bytes).
-// Only HELIX_SM_LOC_INDIRECT pointer-sized slots are retained after parsing.
+// Number of DWARF registers tracked by the callee-saved slot table during
+// exact frame unwind (covers x86_64 rbx/rbp/r12-r15 and AArch64 x19-x28).
+#define HELIX_SM_CALLEE_SAVED_REGS 32u
+
+// Compact runtime representation of a relocatable root location (12 bytes).
+// Retains HELIX_SM_LOC_INDIRECT (3) stack slots and HELIX_SM_LOC_REGISTER (1)
+// register-resident roots; locType reuses the trailing padding byte.
 typedef struct HelixStackMapLocation {
     int32_t offset;
     uint16_t dwarfRegNum;
     uint16_t baseLocIndex; // index in this record's kept locations, or HELIX_SM_NO_BASE
     uint8_t isDerived;
-    uint8_t reserved;
+    uint8_t locType; // HELIX_SM_LOC_INDIRECT (3) or HELIX_SM_LOC_REGISTER (1)
 } HelixStackMapLocation;
 
 // Compact sorted record entry (24 bytes; dead patchPointId omitted).
@@ -71,6 +76,15 @@ void HelixStackMap_Destroy(HelixStackMap *map);
 // Binary-search for the stackmap record matching an exact callsite return IP.
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr);
+
+// Visit every relocatable root slot (`void **`) for an already-located
+// stackmap entry, resolving HELIX_SM_LOC_REGISTER locations through
+// `calleeSavedSlot` when non-null.
+size_t HelixStackMap_VisitEntryRootsWithRegs(
+    const HelixStackMap *map, const HelixStackMapEntry *entry,
+    uintptr_t framePtr, uintptr_t stackPtr,
+    void **const calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS],
+    HelixStackRootSlotVisitor visitor, void *ctx);
 
 // Visit every relocatable stack root slot (`void **`) for an already-located
 // stackmap entry without repeating binary search.

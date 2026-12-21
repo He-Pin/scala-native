@@ -4884,6 +4884,118 @@ static void test_derived_pointer_pairing_and_zero_pin_relocation(void) {
     printf("  PASS (baseLocIndex preserved, self-rooted collapsed, delta relocation verified with 0 pins)\n");
 }
 
+static void test_stackmap_register_loc_and_callee_saved_relocation(void) {
+    printf("[Regression] StackMap HELIX_SM_LOC_REGISTER & calleeSavedSlot relocation...\n");
+    uint8_t buf[512];
+    memset(buf, 0, sizeof(buf));
+    size_t off = 0;
+
+    // Header: version=3, numFunctions=1, numConstants=0, numRecords=1
+    smWriteU8(buf, &off, 3);
+    smWriteU8(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+    smWriteU32(buf, &off, 1);
+    smWriteU32(buf, &off, 0);
+    smWriteU32(buf, &off, 1);
+    // StkSizeRecord: fnAddr=0x200000, stackSize=64, recordCount=1
+    smWriteU64(buf, &off, 0x200000ULL);
+    smWriteU64(buf, &off, 64ULL);
+    smWriteU64(buf, &off, 1ULL);
+    // Record: patchPointID=2, instrOffset=0x20, reserved=0, numLocs=8
+    smWriteU64(buf, &off, 2ULL);
+    smWriteU32(buf, &off, 0x20u);
+    smWriteU16(buf, &off, 0);
+    smWriteU16(buf, &off, 8);
+    // 3 header CONSTANT locs (numDeopt=0 -> gcStartIdx=3)
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_CONSTANT, 4, 0, 0);
+
+    const uint16_t spReg =
+#if defined(__aarch64__)
+        31;
+#else
+        7;
+#endif
+    const uint16_t regSaved =
+#if defined(__aarch64__)
+        19; // x19
+#else
+        12; // r12
+#endif
+    const uint16_t regUnsaved =
+#if defined(__aarch64__)
+        20; // x20
+#else
+        13; // r13
+#endif
+
+    // Pair 0 (self-rooted REGISTER in regSaved, duplicate reg entry collapses)
+    smWriteLoc(buf, &off, HELIX_SM_LOC_REGISTER, sizeof(void *), regSaved, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_REGISTER, sizeof(void *), regSaved, 0);
+    // Pair 1 (INDIRECT at [sp+0] vs REGISTER in regUnsaved — must NOT dedup across locType!)
+    smWriteLoc(buf, &off, HELIX_SM_LOC_INDIRECT, sizeof(void *), spReg, 0);
+    smWriteLoc(buf, &off, HELIX_SM_LOC_REGISTER, sizeof(void *), regUnsaved, 0);
+    // Ignored non-pointer DIRECT loc (must not be kept)
+    smWriteLoc(buf, &off, HELIX_SM_LOC_DIRECT, sizeof(void *), spReg, 8);
+
+    while ((off & 7u) != 0) buf[off++] = 0;
+    smWriteU16(buf, &off, 0);
+    smWriteU16(buf, &off, 0);
+
+    HelixStackMap sm;
+    assert(HelixStackMap_Parse(&sm, buf, off));
+    assert(sm.entryCount == 1);
+    const HelixStackMapEntry *rec = HelixStackMap_FindRecord(&sm, 0x200020ULL);
+    assert(rec != NULL);
+    assert(rec->numLocations == 3);
+
+    const HelixStackMapLocation *locs = &sm.locations[rec->locOffset];
+    assert(locs[0].locType == HELIX_SM_LOC_REGISTER &&
+           locs[0].dwarfRegNum == regSaved && locs[0].isDerived == 0 &&
+           locs[0].baseLocIndex == HELIX_SM_NO_BASE);
+    assert(locs[1].locType == HELIX_SM_LOC_INDIRECT &&
+           locs[1].dwarfRegNum == spReg && locs[1].offset == 0 &&
+           locs[1].isDerived == 0);
+    assert(locs[2].locType == HELIX_SM_LOC_REGISTER &&
+           locs[2].dwarfRegNum == regUnsaved && locs[2].isDerived == 1 &&
+           locs[2].baseLocIndex == 1);
+
+    // Populate fake stack and calleeSavedSlot ONLY for regSaved.
+    uint8_t fakeStack[64];
+    memset(fakeStack, 0, sizeof(fakeStack));
+    void *savedRegSlot = (void *)0x300000ULL;
+    void **indirectSlot = (void **)(fakeStack + 0);
+    *indirectSlot = (void *)0x400000ULL;
+    void **calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS];
+    memset(calleeSavedSlot, 0, sizeof(calleeSavedSlot));
+    calleeSavedSlot[regSaved] = &savedRegSlot;
+
+    DerivedVisitCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    size_t visited = HelixStackMap_VisitEntryRootsWithRegs(
+        &sm, rec, 0, (uintptr_t)fakeStack, calleeSavedSlot, captureDerivedVisit,
+        &cap);
+    // regSaved resolves to &savedRegSlot, sp+0 resolves to indirectSlot,
+    // regUnsaved has NULL calleeSavedSlot so it is skipped safely (fallback pins).
+    assert(visited == 2 && cap.count == 2);
+    assert(cap.slots[0] == &savedRegSlot && cap.isDerived[0] == false);
+    assert(cap.slots[1] == indirectSlot && cap.isDerived[1] == false);
+
+    // In-place relocation through the resolved calleeSavedSlot pointer.
+    *cap.slots[0] = (void *)0x700000ULL;
+    assert(savedRegSlot == (void *)0x700000ULL);
+
+    // With NULL calleeSavedSlot (default helper), only INDIRECT is visited.
+    memset(&cap, 0, sizeof(cap));
+    visited = HelixStackMap_VisitEntryRoots(
+        &sm, rec, 0, (uintptr_t)fakeStack, captureDerivedVisit, &cap);
+    assert(visited == 1 && cap.count == 1 && cap.slots[0] == indirectSlot);
+
+    HelixStackMap_Destroy(&sm);
+    printf("  PASS (locType=1 preserved, distinct from indirect, calleeSavedSlot relocated in-place)\n");
+}
+
 static void test_stack_root_frame_relocation_and_unwind(void) {
     printf("[Regression] HelixStackRootFrame push/pop/unwind/re-push... ");
     MutatorThread *self = currentMutatorThread;
@@ -5091,6 +5203,7 @@ int main(void) {
     test_clone_barrier_weak_reference();
     test_old_weakref_to_pinned_young_keeps_card_dirty();
     test_derived_pointer_pairing_and_zero_pin_relocation();
+    test_stackmap_register_loc_and_callee_saved_relocation();
     test_stack_root_frame_relocation_and_unwind();
     test_vt_stack_roots_swap_and_watermark_disarm();
 
