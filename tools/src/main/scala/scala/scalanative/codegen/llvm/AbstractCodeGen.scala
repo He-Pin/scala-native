@@ -602,8 +602,36 @@ private[codegen] abstract class AbstractCodeGen(
   // Per-module statepoint intrinsic declarations
   private var gcStatepointDecl: ir.GlobalId = ir.GlobalId.None
   private var gcRelocateP1Decl: ir.GlobalId = ir.GlobalId.None
+  private var helixStopThreadsDecl: ir.GlobalId = ir.GlobalId.None
+  private var helixSafepointSlowDecl: ir.GlobalId = ir.GlobalId.None
+  private var safepointColdBranchWeightsNode: ir.MetadataRef = ir.MetadataRef.None
   private val gcResultDecls = mutable.HashMap.empty[ir.TypeId, ir.GlobalId]
   private var gcNextStatepointId: Long = 2882400000L
+
+  private def ensureHelixSafepointPollDecls(): Unit = {
+    if (helixStopThreadsDecl.isNone) {
+      helixStopThreadsDecl = moduleBuilder.variable(
+        "HelixSynchronizer_stopThreads",
+        types.i8,
+        isConstant = false
+      )
+      moduleBuilder.place(helixStopThreadsDecl)
+    }
+    if (helixSafepointSlowDecl.isNone) {
+      helixSafepointSlowDecl = moduleBuilder.function(
+        "scalanative_GC_safepoint_slow",
+        types.function(types.void, ir.TypeIds.empty, varargs = false)
+      )
+      moduleBuilder.place(helixSafepointSlowDecl)
+    }
+    if (safepointColdBranchWeightsNode.isNone) {
+      safepointColdBranchWeightsNode = moduleBuilder.metadata.tuple(
+        moduleBuilder.metadata.str("branch_weights"),
+        moduleBuilder.metadata.value(ir.Value.const(constants.int(types.i32, 1L))),
+        moduleBuilder.metadata.value(ir.Value.const(constants.int(types.i32, 100000L)))
+      )
+    }
+  }
 
   private def ensureStatepointDecls(): Unit = {
     if (gcStatepointDecl.isNone) {
@@ -868,6 +896,7 @@ private[codegen] abstract class AbstractCodeGen(
   private var spLocalDerivedVal = mutable.LongMap.empty[ir.Value]
   private var spCurrentRef = mutable.LongMap.empty[ir.Value]
   private var spBlockExitRef = mutable.HashMap.empty[Int, mutable.LongMap[ir.Value]]
+  private var spExtraSplits = mutable.HashMap.empty[Long, Int]
   private var spInvokeLive = mutable.LongMap.empty[Array[Long]]
   private var spInvokeLiveSlots = mutable.LongMap.empty[Array[Int]]
   private var spInvokeEntryRefs = mutable.LongMap.empty[mutable.LongMap[ir.Value]]
@@ -989,7 +1018,8 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   private def isGcLeafCall(call: nir.Op.Call, hasUnwind: Boolean = false): Boolean = call.ptr match {
-    case Lower.GCYield => true
+    case Lower.GCYield =>
+      !(inDirectStatepointFn && !useGCYieldPointTraps && platform.isMultithreadingEnabled)
     case Lower.HelixPushStackRoots | Lower.HelixPopStackRoots => true
     case nir.Val.Global(m: nir.Global.Member, _) =>
       val n = mangled(m)
@@ -1018,6 +1048,7 @@ private[codegen] abstract class AbstractCodeGen(
     spLocalDerivedVal.clear()
     spCurrentRef.clear()
     spBlockExitRef.clear()
+    spExtraSplits.clear()
     spInvokeLive.clear()
     spInvokeLiveSlots.clear()
     spInvokeEntryRefs.clear()
@@ -1269,6 +1300,10 @@ private[codegen] abstract class AbstractCodeGen(
                   val arr = across.toArray.sorted
                   spCallLive.put(let, arr)
                   arr.foreach(spRelocatedIds += _)
+                  if (call.ptr == Lower.GCYield && !useGCYieldPointTraps && platform.isMultithreadingEnabled && unwind == nir.Next.None) {
+                    val bId = b.id.id
+                    spExtraSplits(bId) = spExtraSplits.getOrElse(bId, 0) + 1
+                  }
                 }
               case _ => ()
             }
@@ -2628,7 +2663,8 @@ private[codegen] abstract class AbstractCodeGen(
       case nir.Next.Unwind(nir.Val.Local(exc, _), _) =>
         landingPadSuccOf(exc)
       case _: nir.Next.Label | nir.Next.Case(_, _: nir.Next.Label) =>
-        blockOf(edge.from.id, edge.from.splitCount)
+        val extra = if (inDirectStatepointFn) spExtraSplits.getOrElse(edge.from.id.id, 0) else 0
+        blockOf(edge.from.id, edge.from.splitCount + extra)
       case _ => unreachable
     }
 
@@ -3153,9 +3189,13 @@ private[codegen] abstract class AbstractCodeGen(
         val spFnTy = moduleBuilder.global(gcStatepointDecl).valueType
         val spCallee = ir.Value.global(gcStatepointDecl)
 
-        def emitResultAndRelocates(): Unit = {
+        def emitResultAndRelocates(
+            outRelocs: Array[ir.LocalId] = null,
+            emitResult: Boolean = true,
+            updateMaps: Boolean = true
+        ): Unit = {
           val resId = result()
-          if (!isVoid(retty) && resId != ir.LocalId.None) {
+          if (emitResult && !isVoid(retty) && resId != ir.LocalId.None) {
             val retTy = llvmType(retty)
             val resDecl = gcResultDecl(retTy)
             functionBuilder.call(resDecl, ir.Values(ir.Value.local(spToken)), resId)
@@ -3191,8 +3231,10 @@ private[codegen] abstract class AbstractCodeGen(
               rel
             )
             slotRelocs(s) = rel
+            if (outRelocs != null) outRelocs(s) = rel
             s += 1
           }
+          if (!updateMaps) return
           var ri = 0
           while (ri < liveArr.length) {
             val slot = liveSlots(ri)
@@ -3232,7 +3274,124 @@ private[codegen] abstract class AbstractCodeGen(
           }
         }
 
+        val isColdGCYieldPoll =
+          pointee == Lower.GCYield &&
+            !useGCYieldPointTraps &&
+            platform.isMultithreadingEnabled &&
+            unwind == nir.Next.None
         unwind match {
+          case nir.Next.None if isColdGCYieldPoll =>
+            ensureHelixSafepointPollDecls()
+            val preBlock = blockOf(currentBlockName, currentBlockSplit)
+            val flagId = freshLocal(types.i8)
+            functionBuilder.load(
+              types.i8,
+              ir.Value.global(helixStopThreadsDecl),
+              flagId,
+              align = ir.Alignment(1),
+              ordering = ir.AtomicOrdering.Monotonic
+            )
+            val armedId = freshLocal(types.i1)
+            functionBuilder.icmp(
+              ir.IntPredicate.Ne,
+              ir.Value.local(flagId),
+              ir.Value.const(constants.int(types.i8, 0L)),
+              armedId
+            )
+            val coldSlowBlock = functionBuilder.newBlock(
+              moduleBuilder.names.whole(s"gcyield_slow.$spId")
+            )
+            currentBlockSplit += 1
+            val mergeBlock = blockOf(currentBlockName, currentBlockSplit)
+            functionBuilder.condBr(ir.Value.local(armedId), coldSlowBlock, mergeBlock)
+            functionBuilder.attach(ir.MetadataKind.Prof, safepointColdBranchWeightsNode)
+            genDbgPosition()
+
+            functionBuilder.startBlock(coldSlowBlock)
+            val slowFnTy = moduleBuilder.global(helixSafepointSlowDecl).valueType
+            val slowCallee = castAddrSpaceIfNeeded(ir.Value.global(helixSafepointSlowDecl), types.ptr)
+            val slowArgs = new Array[Int](7)
+            slowArgs(0) = ir.Value.const(constants.int(types.i64, spId)).bits
+            slowArgs(1) = ir.Value.const(constants.int(types.i32, 0)).bits
+            slowArgs(2) = slowCallee.bits
+            slowArgs(3) = ir.Value.const(constants.int(types.i32, 0)).bits
+            slowArgs(4) = ir.Value.const(constants.int(types.i32, 0)).bits
+            slowArgs(5) = ir.Value.const(constants.int(types.i32, 0)).bits
+            slowArgs(6) = ir.Value.const(constants.int(types.i32, 0)).bits
+            val slowParamAttrs = new Array[Int](7)
+            slowParamAttrs(2) = moduleBuilder.attributes.set(ir.Attribute.TypeAttr(ir.AttributeKind.ElementType, slowFnTy)).raw
+            val slowAttrs = moduleBuilder.attributes.list(
+              ir.AttributeSetId.Empty,
+              ir.AttributeSetId.Empty,
+              slowParamAttrs,
+              7
+            )
+            functionBuilder.call(
+              spFnTy,
+              spCallee,
+              new ir.Values(slowArgs),
+              spToken,
+              slowAttrs,
+              callingConv = ir.CallingConv.C,
+              bundles = bundles
+            )
+            val slowRelocs = if (uniqCount > 0) new Array[ir.LocalId](uniqCount) else null
+            emitResultAndRelocates(outRelocs = slowRelocs, emitResult = false, updateMaps = false)
+            functionBuilder.br(mergeBlock)
+
+            functionBuilder.startBlock(mergeBlock)
+            if (uniqCount > 0) {
+              val mergedRelocs = new Array[ir.LocalId](uniqCount)
+              var ms = 0
+              while (ms < uniqCount) {
+                val phiId = freshLocal(gcPtrType)
+                functionBuilder.phi(
+                  gcPtrType,
+                  new ir.Values(Array(uniqLiveBuf(ms), ir.Value.local(slowRelocs(ms)).bits)),
+                  new ir.BlockIds(Array(preBlock.raw, coldSlowBlock.raw)),
+                  phiId
+                )
+                mergedRelocs(ms) = phiId
+                ms += 1
+              }
+              var ri = 0
+              while (ri < liveArr.length) {
+                val slot = liveSlots(ri)
+                if (slot >= 0) {
+                  val r = liveArr(ri)
+                  if (liveBaseSlot(ri) >= 0) {
+                    val relPtr = freshLocal(types.ptr)
+                    functionBuilder.cast(
+                      ir.CastOp.AddrSpaceCast,
+                      ir.Value.local(mergedRelocs(slot)),
+                      types.ptr,
+                      relPtr
+                    )
+                    spLocalDerivedVal(r) = ir.Value.local(relPtr)
+                  } else {
+                    spCurrentRef(r) = ir.Value.local(mergedRelocs(slot))
+                  }
+                }
+                ri += 1
+              }
+              if (spLocalDerivedElem.nonEmpty && liveArr.length > 0) {
+                spLocalDerivedElem.foreach {
+                  case (derivedId, (baseId, elemTy, elemIdxs)) =>
+                    val baseReloc = spCurrentRef.get(baseId)
+                    if (baseReloc.isDefined && liveArr.contains(baseId)) {
+                      val relVal = baseReloc.get
+                      val relTy = functionBuilder.typeOf(relVal)
+                      if (relTy != types.ptr) {
+                        val tmpGep = freshLocal(relTy)
+                        val newPtr = freshLocal(types.ptr)
+                        functionBuilder.gep(llvmType(elemTy), relVal, this.values(elemIdxs), tmpGep)
+                        functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(tmpGep), types.ptr, newPtr)
+                        spLocalDerivedVal(derivedId) = ir.Value.local(newPtr)
+                      }
+                    }
+                }
+              }
+            }
           case nir.Next.None =>
             functionBuilder.call(
               spFnTy,

@@ -435,11 +435,17 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     HelixMutatorThread_EnterUnmanaged(self);
 }
 
+void scalanative_GC_safepoint_slow(void) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    Synchronizer_yield();
+#endif
+}
+
 void scalanative_GC_yield(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_relaxed)) {
-        Synchronizer_yield();
+        scalanative_GC_safepoint_slow();
     }
 #endif
 }
