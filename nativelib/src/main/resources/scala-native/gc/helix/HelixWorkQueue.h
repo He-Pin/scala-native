@@ -24,6 +24,10 @@ typedef struct HelixWorkChunk {
 typedef struct HelixWorkQueue {
     mutex_t lock;
     HelixWorkChunk *head;
+    // Open chunk used to batch single-item pushes so one-element publishes
+    // (e.g. Window A/B Old copies) do not allocate a full 256-entry chunk per
+    // item. Sealed and moved to `head` when full, or returned by PopChunk.
+    HelixWorkChunk *pushChunk;
     HelixWorkChunk *freeList;
     atomic_size_t chunkCount;
     size_t freeChunkCount;
@@ -32,6 +36,7 @@ typedef struct HelixWorkQueue {
 static inline void HelixWorkQueue_Init(HelixWorkQueue *q) {
     mutex_init(&q->lock);
     q->head = NULL;
+    q->pushChunk = NULL;
     q->freeList = NULL;
     atomic_init(&q->chunkCount, 0);
     q->freeChunkCount = 0;
@@ -93,13 +98,68 @@ static inline HelixWorkChunk *HelixWorkQueue_PopChunk(HelixWorkQueue *q) {
         q->head = chunk->next;
         chunk->next = NULL;
         atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
+    } else {
+        chunk = q->pushChunk;
+        if (chunk != NULL) {
+            q->pushChunk = NULL;
+            chunk->next = NULL;
+            atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
+        }
     }
     mutex_unlock(&q->lock);
     return chunk;
 }
 
+static inline void HelixWorkQueue_PushItem(HelixWorkQueue *q, void *item) {
+    HelixWorkChunk *discard = NULL;
+    mutex_lock(&q->lock);
+    HelixWorkChunk *pc = q->pushChunk;
+    if (pc == NULL) {
+        if (q->freeList != NULL) {
+            pc = q->freeList;
+            q->freeList = pc->next;
+            q->freeChunkCount--;
+            pc->count = 0;
+            pc->next = NULL;
+            q->pushChunk = pc;
+            atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
+        } else {
+            mutex_unlock(&q->lock);
+            HelixWorkChunk *fresh =
+                (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
+            if (fresh == NULL)
+                abort();
+            mutex_lock(&q->lock);
+            pc = q->pushChunk;
+            if (pc == NULL) {
+                fresh->count = 0;
+                fresh->next = NULL;
+                q->pushChunk = fresh;
+                atomic_fetch_add_explicit(&q->chunkCount, 1,
+                                          memory_order_release);
+                pc = fresh;
+            } else {
+                discard = fresh;
+            }
+        }
+    }
+    pc->items[pc->count++] = item;
+    if (pc->count == HELIX_WORK_CHUNK_SIZE) {
+        pc->next = q->head;
+        q->head = pc;
+        q->pushChunk = NULL;
+    }
+    mutex_unlock(&q->lock);
+    if (discard != NULL)
+        free(discard);
+}
+
 static inline void HelixWorkQueue_PushItems(HelixWorkQueue *q, void **items,
                                             size_t count) {
+    if (count == 1 && items != NULL) {
+        HelixWorkQueue_PushItem(q, items[0]);
+        return;
+    }
     size_t offset = 0;
     while (offset < count) {
         HelixWorkChunk *chunk = HelixWorkQueue_AllocChunk(q);
@@ -117,7 +177,7 @@ static inline void HelixWorkQueue_PushItems(HelixWorkQueue *q, void **items,
 
 static inline bool HelixWorkQueue_IsEmpty(HelixWorkQueue *q) {
     mutex_lock(&q->lock);
-    bool empty = (q->head == NULL);
+    bool empty = (q->head == NULL && q->pushChunk == NULL);
     mutex_unlock(&q->lock);
     return empty;
 }
