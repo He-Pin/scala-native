@@ -81,7 +81,7 @@ static inline void HelixBarrier_MarkCardsRange(HelixHeap *heap, uintptr_t addr,
     size_t startCard = HelixHeap_CardIndex(heap, addr);
     size_t endCard = HelixHeap_CardIndex(heap, endAddr);
     bool oldActive =
-        atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     if (LIKELY(!oldActive)) {
         for (size_t c = startCard; c <= endCard; c++) {
             atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c], 1,

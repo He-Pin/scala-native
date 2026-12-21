@@ -264,6 +264,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;
+    atomic_uint_fast64_t youngConcurrentWeakProcCount;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.

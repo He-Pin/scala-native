@@ -590,10 +590,16 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                 if (ch != 0 && !HelixObject_IsForwardedWord(ch)) {
                     size_t csize = HelixObject_SizeFromHeader(canonical, ch);
                     if (csize >= sizeof(ObjectHeader)) {
-                        markCardsInByteTable(heap, heap->cardTable,
-                                             (uintptr_t)canonical, csize);
-                        markCardsInByteTable(heap, heap->oldDeltaCards,
-                                             (uintptr_t)canonical, csize);
+                        uintptr_t cEnd = dstBase + csize;
+                        uintptr_t clampLo =
+                            newStart > dstBase ? newStart : dstBase;
+                        uintptr_t clampHi = newEnd < cEnd ? newEnd : cEnd;
+                        if (clampLo < clampHi) {
+                            markCardsInByteTable(heap, heap->cardTable,
+                                                 clampLo, clampHi - clampLo);
+                            markCardsInByteTable(heap, heap->oldDeltaCards,
+                                                 clampLo, clampHi - clampLo);
+                        }
                     }
                 }
             }
@@ -2188,22 +2194,17 @@ static void resumeOldMarkWorkers(HelixHeap *heap) {
     pthread_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
-// Finish-Young STW fixed point: Old Phase 4 workers are paused and all
-// mutators stopped, so drain the shared Young traversal queue (including
-// Window B late Old copies and weak-proc-published copies) until empty.
+// Finish-Young STW strong-ref fixed point: Old Phase 4 workers are paused
+// and all mutators stopped, so drain ONLY youngWorkQueue (including Window B
+// late Old copies and weak-proc-published copies) until empty.
+// youngWeakRefQueue is intentionally left untouched here so pinned Young CSet
+// regions are rescued by rescuePinnedCSetRegionsSTW before weak processing
+// clears referents, and so concurrent weak-proc volume evaluation sees the full
+// discovered Reference batch (workerYoungEvac may still enqueue newly
+// discovered active References into youngWeakRefQueue).
 static void drainYoungQueueFixedPointSTW(HelixHeap *heap) {
-    for (;;) {
-        bool progress = false;
-        while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue)) {
-            workerYoungEvac(heap);
-            progress = true;
-        }
-        if (!HelixWorkQueue_IsEmpty(&heap->youngWeakRefQueue)) {
-            workerYoungWeakProc(heap);
-            progress = true;
-        }
-        if (!progress)
-            break;
+    while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue)) {
+        workerYoungEvac(heap);
     }
 }
 
@@ -2948,9 +2949,10 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     uint64_t fyT4 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     bool concurrentYoungWeak =
-        (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U);
+        (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U) ||
+        HelixWorkQueue_CountAtLeast(&heap->youngWeakRefQueue, 64U);
     if (!concurrentYoungWeak) {
-        // Fast path (<= 1 chunk / <= 256 WeakRefs): drain inline in
+        // Fast path (< 64 WeakRefs and <= 1 chunk): drain inline in
         // Finish-Young STW with zero extra safepoint overhead.
         workerYoungWeakProc(heap);
         drainYoungQueueFixedPointSTW(heap);
@@ -2959,6 +2961,8 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         // HELIX_WEAK_PROC_YOUNG inside Finish-Young STW before resuming
         // mutators so weak_ref_get/refers_to cannot resurrect dying referents
         // while parallel workers drain youngWeakRefQueue outside STW.
+        atomic_fetch_add_explicit(&heap->youngConcurrentWeakProcCount, 1ULL,
+                                  memory_order_relaxed);
         atomic_fetch_or_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             HELIX_WEAK_PROC_YOUNG, memory_order_release);
@@ -3906,17 +3910,31 @@ static void workerOldBuildRSet(HelixHeap *heap) {
         if (end > totalCards)
             end = totalCards;
 
+        const size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
         for (size_t c = start; c < end; c++) {
+            uintptr_t cardAddr = HelixHeap_AddrForCard(heap, c);
+            uint32_t srcRegion = HelixHeap_RegionIndex(heap, cardAddr);
+            if (srcRegion >= committed)
+                break;
+            HelixRegionState srcRegionSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[srcRegion].state, memory_order_acquire);
+            if (srcRegionSt != HELIX_REGION_OLD &&
+                srcRegionSt != HELIX_REGION_HUMONGOUS_START &&
+                srcRegionSt != HELIX_REGION_HUMONGOUS_CONT) {
+                // Skip non-Old (Free / Reclaiming / Young / Survivor) regions
+                // in O(1) so concurrent Young reclaim never races Phase 3.
+                size_t regionEndCard = (size_t)(srcRegion + 1U) * cardsPerRegion;
+                if (regionEndCard > c + 1U) {
+                    c = regionEndCard - 1U;
+                }
+                continue;
+            }
+
             uint32_t entry = HelixCRDT_Load(&heap->crdt, c);
             if (entry == 0) {
                 // No outgoing cross-region refs in this card: skip scanning!
                 continue;
             }
-
-            uintptr_t cardAddr = HelixHeap_AddrForCard(heap, c);
-            uint32_t srcRegion = HelixHeap_RegionIndex(heap, cardAddr);
-            if (srcRegion >= committed)
-                continue;
             if (entry != HELIX_CRDT_OVERFLOW) {
                 // Fast path: translate up to 2 recorded region IDs directly to
                 // group-wise remembered sets WITHOUT scanning the card!
