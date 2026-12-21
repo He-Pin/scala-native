@@ -1,6 +1,3 @@
-#include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
-
 #if !defined(_WIN32)
 #if defined(__APPLE__)
 #ifndef _DARWIN_C_SOURCE
@@ -19,6 +16,9 @@
 #endif
 #endif
 #endif
+
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixSynchronizer.h"
 #include "HelixMutator.h"
