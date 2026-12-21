@@ -7,10 +7,14 @@
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "HelixStackMap.h"
 static atomic_bool g_smInitDone = false;
 static bool g_smAvailable = false;
+static bool g_smLogEnabled = false;
+static bool g_smShadowMode = false;
+static bool g_smPinPrecise = false;
 static HelixStackMap g_rootsStackMap;
 static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
@@ -35,6 +39,11 @@ typedef struct RootScanCtx {
     HelixRootObjectCallback onRoot;
     void *userCtx;
     HelixLocalStack *rawYoungStack;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixPreciseRootList *preciseOut;
+    size_t spPreciseDeferred;
+    size_t spPrecisePinned;
+#endif
 } RootScanCtx;
 
 static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
@@ -179,7 +188,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
         word_t **to = (word_t **)ranges[i].to;
         if (to > from) {
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-            bool shadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
+            bool shadowMode = g_smShadowMode;
             uintptr_t preciseSpanStart = 0;
             uintptr_t preciseSpanEnd = 0;
             if (spReady) {
@@ -262,7 +271,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
         }
     }
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-    if (getenv("GC_HELIX_STATEPOINT_LOG") != NULL) {
+    if (g_smLogEnabled) {
         fprintf(stderr,
                 "[HelixStatepoint] ready=%d precise_frames=%zu "
                 "precise_slots=%zu fallback_words=%zu\n",
@@ -308,9 +317,93 @@ static void scanCustomRoots(RootScanCtx *ctx) {
     mutex_unlock(&roots->lock);
 }
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+void HelixPreciseRootList_Init(HelixPreciseRootList *list) {
+    list->items = list->inlineBuf;
+    list->count = 0;
+    list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
+}
+
+void HelixPreciseRootList_Destroy(HelixPreciseRootList *list) {
+    if (list->items != list->inlineBuf) {
+        free(list->items);
+    }
+    list->items = list->inlineBuf;
+    list->count = 0;
+    list->capacity = HELIX_PRECISE_ROOT_INLINE_CAP;
+}
+
+static bool preciseRootListPush(HelixPreciseRootList *list, void **slot,
+                                uintptr_t origWord, Object *obj,
+                                bool isDerived) {
+    if (list->count >= list->capacity) {
+        size_t newCap = list->capacity * 2;
+        HelixPreciseRootSlot *grown = NULL;
+        if (list->items == list->inlineBuf) {
+            grown = (HelixPreciseRootSlot *)malloc(
+                newCap * sizeof(HelixPreciseRootSlot));
+            if (grown == NULL) {
+                return false;
+            }
+            memcpy(grown, list->inlineBuf,
+                   list->count * sizeof(HelixPreciseRootSlot));
+        } else {
+            grown = (HelixPreciseRootSlot *)realloc(
+                list->items, newCap * sizeof(HelixPreciseRootSlot));
+            if (grown == NULL) {
+                return false;
+            }
+        }
+        list->items = grown;
+        list->capacity = newCap;
+    }
+    HelixPreciseRootSlot entry = {slot, origWord, obj, isDerived};
+    list->items[list->count++] = entry;
+    return true;
+}
+
+void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
+                                      HelixRootFilter filter,
+                                      int32_t filterGroupId,
+                                      HelixRootObjectCallback onRoot,
+                                      void *userCtx,
+                                      HelixPreciseRootList *preciseOut) {
+    atomic_thread_fence(memory_order_seq_cst);
+    HelixLocalStack rawYoungStack;
+    HelixLocalStack *rawYoungPtr = NULL;
+    if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+        HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
+        rawYoungPtr = &rawYoungStack;
+    }
+    RootScanCtx ctx = {heap,          HelixHeap_CommittedRegions(heap),
+                       pinRegions,    filter,
+                       filterGroupId, onRoot,
+                       userCtx,       rawYoungPtr,
+                       preciseOut,    0,
+                       0};
+
+    HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
+    scanCustomRoots(&ctx);
+    GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
+    if (rawYoungPtr != NULL) {
+        HelixLocalStack_Flush(rawYoungPtr);
+    }
+    if (g_smLogEnabled && preciseOut != NULL) {
+        fprintf(stderr,
+                "[HelixStatepoint] scan_summary filter=%d precise_deferred=%zu "
+                "precise_pinned=%zu\n",
+                (int)filter, ctx.spPreciseDeferred, ctx.spPrecisePinned);
+    }
+}
+#endif
+
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *userCtx) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_ScanAllCollectPrecise(heap, pinRegions, filter, filterGroupId,
+                                     onRoot, userCtx, NULL);
+#else
     atomic_thread_fence(memory_order_seq_cst);
     HelixLocalStack rawYoungStack;
     HelixLocalStack *rawYoungPtr = NULL;
@@ -329,19 +422,73 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
     if (rawYoungPtr != NULL) {
         HelixLocalStack_Flush(rawYoungPtr);
     }
+#endif
 }
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
                                     bool isDerived, void *userCtx) {
-    (void)isDerived;
     RootScanCtx *ctx = (RootScanCtx *)userCtx;
     if (ctx == NULL || slot == NULL) {
         return;
     }
     uintptr_t word = (uintptr_t)(*slot);
-    if (HelixHeap_ContainsAddr(heap, word)) {
+    if (!HelixHeap_ContainsAddr(heap, word)) {
+        return;
+    }
+    bool pinPrecise = g_smPinPrecise;
+    if (pinPrecise || ctx->preciseOut == NULL || !ctx->pinRegions ||
+        ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
         scanConservativeWord(ctx, word);
+        if (pinPrecise) {
+            ctx->spPrecisePinned++;
+        }
+        return;
+    }
+
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
+    if (rIdx >= ctx->committed) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+            return;
+        }
+        if (HelixRegion_IsPinned(r)) {
+            return;
+        }
+    } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
+        if (st != HELIX_REGION_OLD ||
+            atomic_load_explicit(&r->groupId, memory_order_relaxed) !=
+                ctx->filterGroupId ||
+            HelixRegion_IsPinned(r)) {
+            return;
+        }
+    }
+
+    Object *obj = HelixHeap_FindObjectContaining(heap, word);
+    if (obj == NULL) {
+        return;
+    }
+    // Derived or interior pointers cannot be safely relocated without their
+    // paired base slot pointer; fall back safely to cycle-pinning the region.
+    bool exactAlignedStart =
+        (!isDerived && (uintptr_t)obj == word &&
+         (word & (HELIX_ALLOC_ALIGNMENT - 1)) == 0);
+    if (exactAlignedStart &&
+        preciseRootListPush(ctx->preciseOut, slot, word, obj, isDerived)) {
+        ctx->spPreciseDeferred++;
+        return;
+    }
+
+    uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+    HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+    ctx->spPrecisePinned++;
+    if (ctx->onRoot != NULL) {
+        ctx->onRoot(heap, obj, ctx->userCtx);
     }
 }
 
@@ -350,7 +497,10 @@ bool HelixRoots_InitStackMap(void) {
     if (atomic_compare_exchange_strong_explicit(
             &g_smInitDone, &expected, true, memory_order_acq_rel,
             memory_order_acquire)) {
-        bool logInit = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL);
+        g_smLogEnabled = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL);
+        g_smShadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
+        g_smPinPrecise = (getenv("GC_HELIX_STATEPOINT_PIN_PRECISE") != NULL);
+        bool logInit = g_smLogEnabled;
         struct timespec t0, t1;
         if (logInit) {
             clock_gettime(CLOCK_MONOTONIC, &t0);

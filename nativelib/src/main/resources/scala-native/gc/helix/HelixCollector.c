@@ -1415,6 +1415,56 @@ static void scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC (Paper Section 4.1)
 // =============================================================================
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+static size_t relocatePreciseRootSlotsSTW(HelixHeap *heap,
+                                          HelixPreciseRootList *roots,
+                                          bool inOldPhase4EvacWorker) {
+    if (roots == NULL || roots->count == 0) {
+        return 0;
+    }
+    HelixAllocBuffer rootYoungPlab = {0, 0, 0, UINT32_MAX, 0};
+    HelixAllocBuffer rootOldPlab = {0, 0, 0, UINT32_MAX, 0};
+    size_t forwarded = 0;
+    for (size_t i = 0; i < roots->count; i++) {
+        HelixPreciseRootSlot *entry = &roots->items[i];
+        if (entry->slot == NULL || entry->obj == NULL || entry->isDerived) {
+            continue;
+        }
+        // Guard against duplicate stackmap entries aliasing the same slot.
+        if ((uintptr_t)(*entry->slot) != entry->origWord) {
+            continue;
+        }
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, entry->origWord);
+        uint8_t cset = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_relaxed);
+        if (cset != HELIX_CSET_YOUNG && cset != HELIX_CSET_OLD) {
+            continue;
+        }
+        Object *fwd = evacuateObjectImpl(
+            heap, entry->obj,
+            cset == HELIX_CSET_YOUNG ? &rootYoungPlab : NULL, &rootOldPlab,
+            NULL, inOldPhase4EvacWorker, NULL);
+        if (fwd != entry->obj) {
+            *entry->slot = (void *)fwd;
+            forwarded++;
+        }
+    }
+    HelixHeap_RetirePlab(heap, &rootYoungPlab);
+    HelixHeap_RetirePlab(heap, &rootOldPlab);
+    static int cachedSpLog = -1;
+    if (UNLIKELY(cachedSpLog < 0)) {
+        cachedSpLog = (getenv("GC_HELIX_STATEPOINT_LOG") != NULL) ? 1 : 0;
+    }
+    if (UNLIKELY(cachedSpLog == 1)) {
+        fprintf(stderr,
+                "[HelixStatepoint] relocate_stw old_phase4=%d slots=%zu "
+                "forwarded=%zu\n",
+                inOldPhase4EvacWorker ? 1 : 0, roots->count, forwarded);
+    }
+    return forwarded;
+}
+#endif
+
 static void youngRootCallback(HelixHeap *heap, Object *obj, void *ctx) {
     (void)heap;
     HelixLocalStack *stack = (HelixLocalStack *)ctx;
@@ -2315,8 +2365,17 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 
     // Conservative root scan: pin any Young/Survivor region directly referenced
     // by stack/regs/roots (Old/Humongous -> Young refs are covered by cards).
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixPreciseRootList preciseYoungRoots;
+    HelixPreciseRootList_Init(&preciseYoungRoots);
+    HelixRoots_ScanAllCollectPrecise(heap, /*pinRegions=*/true,
+                                     HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+                                     youngRootCallback, &initYoungStack,
+                                     &preciseYoungRoots);
+#else
     HelixRoots_ScanAll(heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY,
                        -1, youngRootCallback, &initYoungStack);
+#endif
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     // Conservative scan of BlobArrays and ObjectTracer owners (cannot rewrite
     // raw bytes).
@@ -2437,6 +2496,9 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         for (uint32_t i = 0; i < committed; i++) {
             HelixRegion_SetCyclePinned(&heap->regions[i], false);
         }
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        HelixPreciseRootList_Destroy(&preciseYoungRoots);
+#endif
         HelixSynchronizer_Release(callerIsMutator);
         atomic_store_explicit(&heap->youngGcActive, false,
                               memory_order_release);
@@ -2458,6 +2520,10 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
 
     atomic_store_explicit(&heap->evacAbortState, HELIX_EVAC_NORMAL,
                           memory_order_release);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    relocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
+    HelixPreciseRootList_Destroy(&preciseYoungRoots);
+#endif
     atomic_fetch_or_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
         HELIX_EVAC_FLAG_YOUNG, memory_order_release);
@@ -4563,9 +4629,18 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
 
             // Conservative roots & special objects: pin hit regions out of
             // Group g.
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            HelixPreciseRootList preciseOldRoots;
+            HelixPreciseRootList_Init(&preciseOldRoots);
+            HelixRoots_ScanAllCollectPrecise(heap, /*pinRegions=*/true,
+                                             HELIX_ROOT_FILTER_OLD_GROUP,
+                                             (int32_t)g, NULL, NULL,
+                                             &preciseOldRoots);
+#else
             HelixRoots_ScanAll(heap, /*pinRegions=*/true,
                                HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
                                NULL);
+#endif
             scanAllSpecialObjects(heap, /*pinRegions=*/true,
                                   HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
                                   NULL);
@@ -4588,6 +4663,9 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
             if (armedInGroup == 0) {
                 // No evacuable regions in this group: skip card table swap and
                 // release STW directly with zero extra safepoint round-trip.
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                HelixPreciseRootList_Destroy(&preciseOldRoots);
+#endif
                 HelixSynchronizer_Release(callerIsMutator);
                 atomic_store_explicit(&heap->oldGroupEvacActive, false,
                                       memory_order_release);
@@ -4605,6 +4683,10 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
                                   memory_order_release);
             atomic_store_explicit(&heap->currentOldGroup, (int)g,
                                   memory_order_release);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            relocatePreciseRootSlotsSTW(heap, &preciseOldRoots, true);
+            HelixPreciseRootList_Destroy(&preciseOldRoots);
+#endif
             atomic_fetch_or_explicit(
                 (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                 HELIX_EVAC_FLAG_OLD, memory_order_release);

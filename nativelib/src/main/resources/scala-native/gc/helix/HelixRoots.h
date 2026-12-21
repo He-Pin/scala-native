@@ -46,6 +46,34 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootObjectCallback onRoot, void *ctx);
 
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
+// Captured non-derived, aligned exact root slots from statepoint stackmaps
+// so STW phases can relocate them in-place after CSet selection without
+// cycle-pinning their source regions.
+typedef struct HelixPreciseRootSlot {
+    void **slot;
+    uintptr_t origWord;
+    Object *obj;
+    bool isDerived;
+} HelixPreciseRootSlot;
+
+#define HELIX_PRECISE_ROOT_INLINE_CAP 128
+
+typedef struct HelixPreciseRootList {
+    HelixPreciseRootSlot *items;
+    size_t count;
+    size_t capacity;
+    HelixPreciseRootSlot inlineBuf[HELIX_PRECISE_ROOT_INLINE_CAP];
+} HelixPreciseRootList;
+
+void HelixPreciseRootList_Init(HelixPreciseRootList *list);
+void HelixPreciseRootList_Destroy(HelixPreciseRootList *list);
+
+void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
+                                      HelixRootFilter filter,
+                                      int32_t filterGroupId,
+                                      HelixRootObjectCallback onRoot, void *ctx,
+                                      HelixPreciseRootList *preciseOut);
+
 // Optional precise slot callback used when LLVM gc.statepoint stackmaps are
 // active. Receives the exact stack slot address (`void **`) so the collector
 // can relocate live stack roots in-place with zero cycle pinning.
