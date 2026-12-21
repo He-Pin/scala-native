@@ -678,9 +678,7 @@ private[codegen] abstract class AbstractCodeGen(
               collectRefUsesInVal(v, live)
               collectRefUsesInNext(unwind, live)
             case nir.Inst.Let(id, op, unwind) =>
-              if (isRefKindLocal(op.resty)) {
-                live -= id.id
-              }
+              live -= id.id
               unwind match {
                 case nir.Next.Unwind(nir.Val.Local(exc, _), next) =>
                   collectRefUsesInNext(next, live)
@@ -692,11 +690,7 @@ private[codegen] abstract class AbstractCodeGen(
           }
           ii -= 1
         }
-        b.params.foreach {
-          case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
-            live -= id.id
-          case _ => ()
-        }
+        b.params.foreach(p => live -= p.id.id)
         if (newOut.size != liveOut.size || !newOut.forall(liveOut.contains)) {
           liveOutMap(b.id) = newOut
           changed = true
@@ -733,9 +727,7 @@ private[codegen] abstract class AbstractCodeGen(
             collectRefUsesInVal(v, live)
             collectRefUsesInNext(unwind, live)
           case let @ nir.Inst.Let(id, op, unwind) =>
-            if (isRefKindLocal(op.resty)) {
-              live -= id.id
-            }
+            live -= id.id
             val unwindLive = mutable.LinkedHashSet.empty[Long]
             unwind match {
               case nir.Next.Unwind(nir.Val.Local(exc, _), next @ nir.Next.Label(nid, _)) =>
@@ -812,9 +804,15 @@ private[codegen] abstract class AbstractCodeGen(
         val predId = predecessor(edges(i))
         preds(i) = predId.raw
         val exitMap = spBlockExitRef.get(predId.raw)
-        val v = exitMap.flatMap(_.get(r)).getOrElse(
-          ir.Value.const(constants.nullOf(gcPtrType))
-        )
+        val v = exitMap.flatMap(_.get(r)).getOrElse {
+          val c = copies.getOrNull(r)
+          if (c != null) valueAs(c, gcPtrType)
+          else {
+            val known = localIds.get(r)
+            if (known >= 0) ir.Value.local(ir.LocalId(known))
+            else ir.Value.const(constants.nullOf(gcPtrType))
+          }
+        }
         vals(i) = if (functionBuilder.typeOf(v) != gcPtrType) {
           if (v.isConst || v.isGlobal) constAddrSpaceAs(v, gcPtrType).bits
           else functionBuilder.insertCastBeforeTerminator(predId, ir.CastOp.AddrSpaceCast, v, gcPtrType).bits
@@ -835,11 +833,14 @@ private[codegen] abstract class AbstractCodeGen(
         val rv = arg match {
           case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
             val canon = canonicalRefId(id.id)
-            spBlockExitRef.get(predId.raw).flatMap(_.get(canon)).getOrElse {
-              val known = localIds.get(canon)
-              if (known >= 0) ir.Value.local(ir.LocalId(known))
-              else ir.Value.const(constants.nullOf(phiTy))
-            }
+            val copied = copies.getOrNull(canon)
+            if (copied != null) valueAs(copied, phiTy)
+            else
+              spBlockExitRef.get(predId.raw).flatMap(_.get(canon)).getOrElse {
+                val known = localIds.get(canon)
+                if (known >= 0) ir.Value.local(ir.LocalId(known))
+                else ir.Value.const(constants.nullOf(phiTy))
+              }
           case _ => valueAs(arg, phiTy)
         }
         vals(i) =
