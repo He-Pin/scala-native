@@ -1407,16 +1407,30 @@ static void rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
     free(scanned);
 }
 
+static inline uintptr_t forkChildResolveIfCSet(HelixHeap *heap,
+                                               uint32_t committed,
+                                               uintptr_t val) {
+    if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
+        return val;
+    uint32_t targetR = HelixHeap_RegionIndex(heap, val);
+    if (targetR >= committed || heap->csetTable == NULL ||
+        atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[targetR],
+                             memory_order_relaxed) == HELIX_CSET_NONE) {
+        return val;
+    }
+    if (!HelixHeap_IsValidObjectStart(heap, (const Object *)val))
+        return val;
+    return (uintptr_t)HelixObject_ResolveForwarded((Object *)val);
+}
+
 static void forkChildHealSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                                      Object *owner, void *ctx) {
     (void)owner;
-    (void)ctx;
+    uint32_t committed = *(const uint32_t *)ctx;
     uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
-    if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
-        return;
-    Object *resolved = HelixObject_ResolveForwarded((Object *)val);
-    if (resolved != (Object *)val) {
-        atomic_store_explicit(slot, (uintptr_t)resolved, memory_order_relaxed);
+    uintptr_t resolved = forkChildResolveIfCSet(heap, committed, val);
+    if (resolved != val) {
+        atomic_store_explicit(slot, resolved, memory_order_relaxed);
     }
 }
 
@@ -1425,12 +1439,24 @@ static void scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
 
 void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                                           bool hadAnyCSet) {
+    resetWorkerPlabs(heap);
     if (!hadActiveGc && !hadAnyCSet)
         return;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     if (hadAnyCSet) {
-        // Child is strictly single-threaded: self-heal all live object slots
-        // pointing to forwarded objects before scrubbing 0b11 shells.
+        // Child is strictly single-threaded: reset any region left in
+        // HELIX_BM_MATERIALIZING before materializing so we never spin forever
+        // waiting on a vanished parent worker thread.
+        for (uint32_t rIdx = 0; rIdx < committed; rIdx++) {
+            HelixRegion *r = &heap->regions[rIdx];
+            if (atomic_load_explicit(&r->bitmapState, memory_order_relaxed) ==
+                HELIX_BM_MATERIALIZING) {
+                atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
+                                      memory_order_relaxed);
+            }
+        }
+        // Self-heal all live object slots pointing to forwarded CSet objects
+        // before scrubbing 0b11 shells.
         for (uint32_t rIdx = 0; rIdx < committed; rIdx++) {
             HelixRegion *r = &heap->regions[rIdx];
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
@@ -1459,10 +1485,60 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                     visitObjectPreciseSlotsRange(
                         heap, obj, 0, UINTPTR_MAX, true,
                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                        forkChildHealSlotVisitor, NULL);
+                        forkChildHealSlotVisitor, &committed);
                 }
                 gCur = found + 1;
             }
+        }
+        // Heal specialObjects (e.g. virtual thread SuspendedStack),
+        // weakSlotRegions, and surviving mutator TLS slots + currentException
+        // before scrubbing 0b11 forwarding headers in former CSet regions.
+        if (heap->specialObjects != NULL) {
+            for (size_t i = 0; i < heap->specialObjectCount; i++) {
+                uintptr_t raw = (uintptr_t)heap->specialObjects[i];
+                uintptr_t resolved =
+                    forkChildResolveIfCSet(heap, committed, raw);
+                if (resolved != raw) {
+                    heap->specialObjects[i] = (Object *)resolved;
+                }
+            }
+        }
+        if (heap->weakSlotRegions != NULL) {
+            for (size_t i = 0; i < heap->weakSlotRegionCount; i++) {
+                HelixWeakSlotRegion *wr = &heap->weakSlotRegions[i];
+                if (wr->slots == NULL)
+                    continue;
+                for (size_t j = 0; j < wr->count; j++) {
+                    uintptr_t raw = (uintptr_t)wr->slots[j];
+                    uintptr_t resolved =
+                        forkChildResolveIfCSet(heap, committed, raw);
+                    if (resolved != raw) {
+                        wr->slots[j] = (void *)resolved;
+                    }
+                }
+            }
+        }
+        HelixMutatorThreads_ForEach(thread) {
+            for (int i = 0; i < 3; i++) {
+                if (thread->tlsSlots[i] != NULL) {
+                    uintptr_t raw = *(uintptr_t *)thread->tlsSlots[i];
+                    uintptr_t resolved =
+                        forkChildResolveIfCSet(heap, committed, raw);
+                    if (resolved != raw) {
+                        *(uintptr_t *)thread->tlsSlots[i] = resolved;
+                    }
+                }
+            }
+#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+            if (thread->currentException != NULL) {
+                uintptr_t raw = (uintptr_t)thread->currentException;
+                uintptr_t resolved =
+                    forkChildResolveIfCSet(heap, committed, raw);
+                if (resolved != raw) {
+                    thread->currentException = (void *)resolved;
+                }
+            }
+#endif
         }
         // Scrub forwarded 0b11 shells in every former CSet region before clearing
         // csetTable entries.

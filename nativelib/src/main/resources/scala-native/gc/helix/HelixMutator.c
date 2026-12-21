@@ -65,6 +65,8 @@ void HelixMutatorThreads_AfterForkChild(void) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->next = NULL;
+        self->satb.count = 0;
+        HelixMutatorThread_RetireBuffers(self);
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
         atomic_store_explicit(&self->wmExactFp, 0, memory_order_relaxed);
