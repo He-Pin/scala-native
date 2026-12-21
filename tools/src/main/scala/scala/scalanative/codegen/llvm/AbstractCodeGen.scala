@@ -486,8 +486,9 @@ private[codegen] abstract class AbstractCodeGen(
   // Slow-path Helix barrier C entrypoints keep caller-saved registers intact
   // (`preserve_mostcc`) and are marked `cold` so inlined fast paths do not
   // spill registers across barrier checks (inspired by PR #5292).
-  // Must match `HELIX_BARRIER_SLOW_PATH` in `gc/helix/HelixBarrier.h`.
-  private lazy val barrierPreservesMost: Boolean =
+  // Must match `HELIX_BARRIER_SLOW_PATH` (void) and `HELIX_LVB_SLOW_PATH`
+  // (non-void read barriers) in `gc/helix/HelixConstants.h`.
+  private lazy val voidBarrierPreservesMost: Boolean =
     !targetsWindows &&
       (meta.buildConfig.targetsAarch64 || meta.buildConfig.targetsX86_64)
 
@@ -1259,16 +1260,25 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
-  private def isHelixColdSlowPathSymbol(mn: String): Boolean =
-    mn == "scalanative_GC_helix_load_barrier" ||
-      mn == "scalanative_GC_helix_load_barrier_fast" ||
-      mn == "scalanative_GC_helix_satb_barrier" ||
+  private lazy val lvbBarrierPreservesMost: Boolean =
+    !targetsWindows && meta.buildConfig.targetsAarch64
+
+  private def isHelixVoidSlowPathSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_helix_satb_barrier" ||
       mn == "scalanative_GC_helix_satb_fast" ||
       mn == "scalanative_GC_helix_card_fast" ||
       mn == "scalanative_GC_helix_pin"
 
+  private def isHelixLvbSlowPathSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_helix_load_barrier" ||
+      mn == "scalanative_GC_helix_load_barrier_fast"
+
+  private def isHelixColdSlowPathSymbol(mn: String): Boolean =
+    isHelixVoidSlowPathSymbol(mn) || isHelixLvbSlowPathSymbol(mn)
+
   private def callingConvForSymbol(mn: String): ir.CallingConv =
-    if (barrierPreservesMost && isHelixColdSlowPathSymbol(mn))
+    if ((voidBarrierPreservesMost && isHelixVoidSlowPathSymbol(mn)) ||
+        (lvbBarrierPreservesMost && isHelixLvbSlowPathSymbol(mn)))
       ir.CallingConv.PreserveMost
     else ir.CallingConv.C
 

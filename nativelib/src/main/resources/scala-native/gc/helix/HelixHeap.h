@@ -514,13 +514,13 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
 void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap);
 
 // Object allocation APIs.
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize);
-HELIX_BARRIER_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
-                                                           size_t alignedSize);
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
+                                                         size_t alignedSize);
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride);
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen);
 void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti, size_t alignedSize);

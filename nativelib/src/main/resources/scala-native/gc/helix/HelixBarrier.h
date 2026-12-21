@@ -18,12 +18,13 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap);
 // LLVM fast-path slow entrypoints (extern C symbols declared in Lower.injects).
 // Marked NOINLINE so LTO never inlines thread-local accesses into suspending
 // virtual-thread / continuation frames (see PR #5799 / #5149).
-// HELIX_BARRIER_SLOW_PATH (defined in HelixConstants.h) adds preserve_most +
-// cold on POSIX aarch64/x86_64 so live caller registers do not spill.
+// HELIX_BARRIER_SLOW_PATH (void) uses preserve_most + cold on POSIX
+// aarch64/x86_64; HELIX_LVB_SLOW_PATH (non-void read barriers) uses
+// preserve_most + cold on POSIX aarch64 only so .bc/.c match across Clang 15-22.
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot);
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_satb_barrier(void *slot);

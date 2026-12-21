@@ -91,7 +91,7 @@ static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
 // =============================================================================
 // Loaded Value Barrier (LVB) middle-path stub & evacuation slow path
 // =============================================================================
-static HELIX_BARRIER_SLOW_PATH NOINLINE void *
+static HELIX_LVB_SLOW_PATH NOINLINE void *
 helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
     HelixHeap *heap = &helixHeap;
     Object *result = (Object *)ref;
@@ -126,7 +126,7 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
     return (void *)result;
 }
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     const HelixBarrierState *st = &scalanative_GC_helix_state;
     uintptr_t off = (uintptr_t)ref - st->heapBase;
@@ -144,7 +144,7 @@ scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     return helixLoadBarrierEvacSlow(ref, slot, cset);
 }
 
-HELIX_BARRIER_SLOW_PATH NOINLINE void *
+HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
     const HelixBarrierState *st = &scalanative_GC_helix_state;
     if (UNLIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
