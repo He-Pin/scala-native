@@ -710,6 +710,16 @@ static void resumeThreads(void) {
 #endif // SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 
 #ifndef _WIN32
+static void prepareFork(void) {
+    // Intentionally avoid blocking on internal GC locks in prepare() because
+    // the calling thread or a vanished sibling may already hold them.
+    // afterForkChild() defensively reinitializes locks, clears active GC
+    // flags/queues/csetTable/cyclePinned, and completes deferred reclamation.
+}
+
+static void afterForkParent(void) {
+}
+
 static void afterForkChild(void) {
     mutex_init(&synchronizerLock);
     helixStwStatsAfterForkChild();
@@ -776,7 +786,7 @@ void HelixSynchronizer_Init(void) {
 #endif
 #endif
 #ifndef _WIN32
-    pthread_atfork(NULL, NULL, afterForkChild);
+    pthread_atfork(prepareFork, afterForkParent, afterForkChild);
 #endif
 }
 
