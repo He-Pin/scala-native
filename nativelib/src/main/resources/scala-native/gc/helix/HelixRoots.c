@@ -57,10 +57,13 @@ typedef struct PreciseSlotAdapterCtx {
 
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
 static atomic_bool g_wmInitDone = false;
-static bool g_wmEnabled = false;
+static atomic_bool g_wmEnabled = false;
 static atomic_uint_least64_t g_wmArmedCount = 0;
 static atomic_uint_least64_t g_wmFiredCount = 0;
 static atomic_uint_least64_t g_wmDisarmedCount = 0;
+static atomic_uint_least64_t g_wmScanDisarmedCount = 0;
+static atomic_uint_least64_t g_wmThrowDisarmedCount = 0;
+static atomic_uint_least64_t g_wmMismatchCount = 0;
 
 extern void helix_return_barrier(void);
 
@@ -69,37 +72,51 @@ static void helixWmReportStats(void) {
     uint64_t fired = atomic_load_explicit(&g_wmFiredCount, memory_order_relaxed);
     uint64_t disarmed =
         atomic_load_explicit(&g_wmDisarmedCount, memory_order_relaxed);
+    uint64_t scanD =
+        atomic_load_explicit(&g_wmScanDisarmedCount, memory_order_relaxed);
+    uint64_t throwD =
+        atomic_load_explicit(&g_wmThrowDisarmedCount, memory_order_relaxed);
+    uint64_t mismatch =
+        atomic_load_explicit(&g_wmMismatchCount, memory_order_relaxed);
     fprintf(stderr,
-            "[helix-wm] armed=%llu fired=%llu disarmed=%llu\n",
+            "[helix-wm] armed=%llu fired=%llu disarmed=%llu (scan=%llu throw=%llu) mismatch=%llu\n",
             (unsigned long long)armed, (unsigned long long)fired,
-            (unsigned long long)disarmed);
+            (unsigned long long)disarmed, (unsigned long long)scanD,
+            (unsigned long long)throwD, (unsigned long long)mismatch);
 }
 
 static bool helixWmEnabled(void) {
     if (!atomic_load_explicit(&g_wmInitDone, memory_order_acquire)) {
         const char *env = getenv("GC_HELIX_STACK_WATERMARK");
         bool en = (env != NULL && (env[0] == '1' || strcmp(env, "true") == 0));
-        g_wmEnabled = en;
+        atomic_store_explicit(&g_wmEnabled, en, memory_order_relaxed);
         if (en) {
             atexit(helixWmReportStats);
         }
         atomic_store_explicit(&g_wmInitDone, true, memory_order_release);
     }
-    return g_wmEnabled;
+    return atomic_load_explicit(&g_wmEnabled, memory_order_relaxed);
 }
 
-static void helixWmDisarmThread(HelixMutatorThread *thread) {
+static void helixWmDisarmThread(HelixMutatorThread *thread, bool fromThrow) {
     if (thread == NULL || thread->wmTrapCount == 0) {
         return;
     }
     uint32_t n = thread->wmTrapCount;
     for (uint32_t i = n; i > 0; i--) {
         HelixWatermarkTrap *t = &thread->wmTraps[i - 1];
-        if (t->retSlot != NULL &&
-            *t->retSlot == (uintptr_t)&helix_return_barrier) {
-            *t->retSlot = t->origRetAddr;
-            atomic_fetch_add_explicit(&g_wmDisarmedCount, 1,
-                                      memory_order_relaxed);
+        if (t->retSlot != NULL) {
+            if (*t->retSlot == (uintptr_t)&helix_return_barrier) {
+                *t->retSlot = t->origRetAddr;
+                atomic_fetch_add_explicit(&g_wmDisarmedCount, 1,
+                                          memory_order_relaxed);
+                atomic_fetch_add_explicit(fromThrow ? &g_wmThrowDisarmedCount
+                                                    : &g_wmScanDisarmedCount,
+                                          1, memory_order_relaxed);
+            } else {
+                atomic_fetch_add_explicit(&g_wmMismatchCount, 1,
+                                          memory_order_relaxed);
+            }
         }
         t->retSlot = NULL;
         t->origRetAddr = 0;
@@ -134,10 +151,10 @@ static void helixWmArmTrap(HelixMutatorThread *thread, uintptr_t *retSlot,
 }
 
 void HelixRoots_DisarmWatermarkForCurrentThread(void) {
-    if (!g_wmEnabled) {
+    if (!atomic_load_explicit(&g_wmEnabled, memory_order_acquire)) {
         return;
     }
-    helixWmDisarmThread(HelixMutatorThread_Current());
+    helixWmDisarmThread(HelixMutatorThread_Current(), true);
 }
 
 // Invoked from helix_return_barrier trampoline with retSlot == placeholder slot.
@@ -598,7 +615,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 #if defined(__x86_64__)
     const bool wmActive = helixWmEnabled();
     if (wmActive) {
-        helixWmDisarmThread(thread);
+        helixWmDisarmThread(thread, false);
     }
 #endif
     size_t spPreciseFrames = 0;
