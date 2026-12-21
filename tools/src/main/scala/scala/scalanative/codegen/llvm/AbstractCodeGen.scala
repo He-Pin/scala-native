@@ -863,6 +863,7 @@ private[codegen] abstract class AbstractCodeGen(
   private var spRelocatedIds = mutable.LinkedHashSet.empty[Long]
   private var spRefTypes = mutable.LongMap.empty[ir.TypeId]
   private var spDerivedBase = mutable.LongMap.empty[Long]
+  private var spNonHeapIds = mutable.HashSet.empty[Long]
   private var spLocalDerivedElem = mutable.LongMap.empty[(Long, nir.Type, Seq[nir.Val])]
   private var spLocalDerivedVal = mutable.LongMap.empty[ir.Value]
   private var spCurrentRef = mutable.LongMap.empty[ir.Value]
@@ -1008,6 +1009,7 @@ private[codegen] abstract class AbstractCodeGen(
     spRelocatedIds.clear()
     spRefTypes.clear()
     spDerivedBase.clear()
+    spNonHeapIds.clear()
     spLocalDerivedElem.clear()
     spLocalDerivedVal.clear()
     spCurrentRef.clear()
@@ -1036,6 +1038,67 @@ private[codegen] abstract class AbstractCodeGen(
         case nir.Inst.Let(_, _, nir.Next.Unwind(nir.Val.Local(exc, ty), _)) if isRefKindLocal(ty) =>
           spRefTypes(exc.id) = gcPtrType
         case _ => ()
+      }
+    }
+
+    // Identify locals strictly derived from Op.Stackalloc (through Copy,
+    // Conv.Bitcast, As, and block-arg Phis where all incoming values are
+    // stackalloc-derived) so they are never placed in gc-live or gc.relocate.
+    val blockParamsMap = mutable.HashMap.empty[nir.Local, Seq[nir.Val.Local]]
+    val incomingArgsMap = mutable.HashMap.empty[(nir.Local, Int), mutable.ArrayBuffer[nir.Val]]
+    blocks.foreach { b =>
+      blockParamsMap(b.id) = b.params
+      b.outEdges.foreach { e =>
+        e.next match {
+          case nir.Next.Label(tid, args) =>
+            args.zipWithIndex.foreach {
+              case (arg, idx) =>
+                incomingArgsMap.getOrElseUpdate((tid, idx), mutable.ArrayBuffer.empty) += arg
+            }
+          case _ => ()
+        }
+      }
+    }
+    var nonHeapChanged = true
+    while (nonHeapChanged) {
+      nonHeapChanged = false
+      blocks.foreach { b =>
+        b.params.zipWithIndex.foreach {
+          case (param, idx) =>
+            val pid = canonicalRefId(param.id.id)
+            if (!spNonHeapIds.contains(pid)) {
+              incomingArgsMap.get((b.id, idx)).foreach { args =>
+                if (args.nonEmpty && args.forall {
+                      case nir.Val.Local(aid, _) => spNonHeapIds.contains(canonicalRefId(aid.id))
+                      case _                     => false
+                    }) {
+                  spNonHeapIds += pid
+                  nonHeapChanged = true
+                }
+              }
+            }
+        }
+        b.insts.foreach {
+          case nir.Inst.Let(id, op, _) =>
+            val cid = canonicalRefId(id.id)
+            if (!spNonHeapIds.contains(cid)) {
+              val isNonHeap = op match {
+                case _: nir.Op.Stackalloc => true
+                case nir.Op.Copy(nir.Val.Local(srcId, _)) =>
+                  spNonHeapIds.contains(canonicalRefId(srcId.id))
+                case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(srcId, _)) =>
+                  spNonHeapIds.contains(canonicalRefId(srcId.id))
+                case nir.Op.As(_, nir.Val.Local(srcId, _)) =>
+                  spNonHeapIds.contains(canonicalRefId(srcId.id))
+                case _ => false
+              }
+              if (isNonHeap) {
+                spNonHeapIds += cid
+                nonHeapChanged = true
+              }
+            }
+          case _ => ()
+        }
       }
     }
 
@@ -3004,7 +3067,7 @@ private[codegen] abstract class AbstractCodeGen(
             if (known >= 0) ir.Value.local(ir.LocalId(known))
             else ir.Value.const(constants.nullOf(gcPtrType))
           })
-          if (rv.isConst || rv.isGlobal) {
+          if (rv.isConst || rv.isGlobal || spNonHeapIds.contains(canonicalRefId(r))) {
             liveSlots(li) = -1
           } else {
             val bits = castAddrSpaceIfNeeded(rv, gcPtrType).bits
