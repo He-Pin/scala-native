@@ -1793,6 +1793,41 @@ static NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
         free(c);
     }
 
+    // 1b. Single-item pushes must share the open chunk instead of allocating
+    //     one 256-entry chunk per item:
+    HelixWorkQueue q1;
+    HelixWorkQueue_Init(&q1);
+    enum { N_SINGLE = 600 };
+    for (uintptr_t i = 1; i <= N_SINGLE; i++) {
+        void *item = (void *)i;
+        HelixWorkQueue_PushItems(&q1, &item, 1);
+    }
+    assert(HelixWorkQueue_ChunkCount(&q1) <= 3);
+    size_t singlePopped = 0;
+    uintptr_t singleSum = 0;
+    HelixWorkChunk *singleChunk;
+    while ((singleChunk = HelixWorkQueue_PopChunk(&q1)) != NULL) {
+        for (size_t i = 0; i < singleChunk->count; i++) {
+            singleSum += (uintptr_t)singleChunk->items[i];
+        }
+        singlePopped += singleChunk->count;
+        HelixWorkQueue_RecycleChunk(&q1, singleChunk);
+    }
+    assert(singlePopped == N_SINGLE);
+    assert(singleSum == (uintptr_t)N_SINGLE * (N_SINGLE + 1) / 2);
+    assert(HelixWorkQueue_IsEmpty(&q1));
+    // Partial open chunk must be visible to IsEmpty/Clear and recycled cleanly.
+    void *oneItem = (void *)1;
+    HelixWorkQueue_PushItems(&q1, &oneItem, 1);
+    assert(!HelixWorkQueue_IsEmpty(&q1));
+    HelixWorkQueue_Clear(&q1);
+    assert(HelixWorkQueue_IsEmpty(&q1));
+    while (q1.freeList != NULL) {
+        HelixWorkChunk *c = q1.freeList;
+        q1.freeList = c->next;
+        free(c);
+    }
+
     // 2. Verify recoverable OutOfMemoryError on oversized allocation, emergency
     //    reserve refill on next collection, array size_t overflow, and fallback
     //    sharing when reserve is already claimed:
