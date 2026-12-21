@@ -179,8 +179,9 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
         word_t **to = (word_t **)ranges[i].to;
         if (to > from) {
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-            size_t words = (size_t)(to - from);
-            spFallbackWords += words;
+            bool shadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
+            uintptr_t preciseSpanStart = 0;
+            uintptr_t preciseSpanEnd = 0;
             if (spReady) {
                 for (word_t **cur = from; cur < to; cur++) {
                     uintptr_t retCand = (uintptr_t)*cur;
@@ -195,7 +196,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                             uintptr_t curSp = nextSp;
                             uintptr_t stackEnd = (uintptr_t)to;
                             PreciseSlotAdapterCtx adapter = {
-                                ctx->heap, helixStatepointNoteSlot, NULL};
+                                ctx->heap, helixStatepointNoteSlot, ctx};
                             while (curRet >= g_rootsPieSlide) {
                                 uintptr_t staticRet = curRet - g_rootsPieSlide;
                                 const HelixStackMapEntry *rec =
@@ -210,11 +211,16 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                         preciseSlotAdapter, &adapter);
                                 spPreciseFrames++;
                                 if (rec->stackSize == 0 ||
+                                    (rec->stackSize % sizeof(void *)) != 0 ||
                                     rec->stackSize > (stackEnd - curSp)) {
                                     break;
                                 }
-                                uintptr_t retSlot =
+                                if (preciseSpanStart == 0) {
+                                    preciseSpanStart = curSp;
+                                }
+                                preciseSpanEnd =
                                     curSp + (uintptr_t)rec->stackSize;
+                                uintptr_t retSlot = preciseSpanEnd;
                                 if (retSlot + sizeof(void *) > stackEnd) {
                                     break;
                                 }
@@ -226,9 +232,33 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                     }
                 }
             }
-#endif
+            if (!shadowMode && preciseSpanEnd > preciseSpanStart &&
+                preciseSpanStart >= (uintptr_t)from &&
+                preciseSpanEnd <= (uintptr_t)to) {
+                size_t belowWords =
+                    ((size_t)(preciseSpanStart - (uintptr_t)from)) /
+                    sizeof(word_t);
+                if (belowWords > 0) {
+                    spFallbackWords += belowWords;
+                    scanConservativeRange(ctx, from, belowWords,
+                                          sizeof(word_t));
+                }
+                size_t aboveWords =
+                    ((size_t)((uintptr_t)to - preciseSpanEnd)) / sizeof(word_t);
+                if (aboveWords > 0) {
+                    spFallbackWords += aboveWords;
+                    scanConservativeRange(ctx, (word_t **)preciseSpanEnd,
+                                          aboveWords, sizeof(word_t));
+                }
+            } else {
+                size_t words = (size_t)(to - from);
+                spFallbackWords += words;
+                scanConservativeRange(ctx, from, words, sizeof(word_t));
+            }
+#else
             scanConservativeRange(ctx, from, (size_t)(to - from),
                                   sizeof(word_t));
+#endif
         }
     }
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
@@ -304,10 +334,15 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
 static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
                                     bool isDerived, void *userCtx) {
-    (void)heap;
-    (void)slot;
     (void)isDerived;
-    (void)userCtx;
+    RootScanCtx *ctx = (RootScanCtx *)userCtx;
+    if (ctx == NULL || slot == NULL) {
+        return;
+    }
+    uintptr_t word = (uintptr_t)(*slot);
+    if (HelixHeap_ContainsAddr(heap, word)) {
+        scanConservativeWord(ctx, word);
+    }
 }
 
 bool HelixRoots_InitStackMap(void) {
