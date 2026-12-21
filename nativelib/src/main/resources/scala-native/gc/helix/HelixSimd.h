@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "HelixConstants.h"
 
 // Cross-platform zero-dependency C11 SIMD helpers for Helix GC page-centric
@@ -149,6 +150,24 @@ static inline bool HelixSimd_SpanHasPending(const _Atomic(uint64_t) *seenWords,
         any |= (s & ~localScanned[i]);
     }
     return any != 0ULL;
+#endif
+}
+
+// 16-byte nonzero detector for card-table block merges/skips (non-concurrent
+// read-only buffers only; concurrent byte-atomic tables must use 1-byte
+// atomic loads to avoid mixed-width TSan races).
+static inline bool HelixSimd_AnyNonZero16(const uint8_t *p) {
+#if defined(HELIX_SIMD_NEON)
+    uint64x2_t q = vreinterpretq_u64_u8(vld1q_u8(p));
+    return (vgetq_lane_u64(q, 0) | vgetq_lane_u64(q, 1)) != 0ULL;
+#elif defined(HELIX_SIMD_AVX2) || defined(HELIX_SIMD_SSE2)
+    __m128i v = _mm_loadu_si128((const __m128i *)p);
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0xFFFF;
+#else
+    uint64_t a, b;
+    memcpy(&a, p, sizeof(uint64_t));
+    memcpy(&b, p + sizeof(uint64_t), sizeof(uint64_t));
+    return (a | b) != 0ULL;
 #endif
 }
 

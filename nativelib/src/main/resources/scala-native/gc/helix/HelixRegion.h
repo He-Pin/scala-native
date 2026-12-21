@@ -98,9 +98,26 @@ static inline void HelixRegion_AddPermanentPin(HelixRegion *r) {
     atomic_fetch_add_explicit(&r->permanentPinCount, 1, memory_order_acq_rel);
 }
 
-static inline void HelixRegion_SetCyclePinned(HelixRegion *r, bool pinned) {
-    atomic_store_explicit(&r->cyclePinned, pinned ? 1 : 0,
-                          memory_order_release);
+// Dual-domain cycle-pin bitmask (sizeof(HelixRegion) remains 64 bytes):
+// bit 0 = Young GC cycle pin, bit 1 = Old Group cycle pin. Each GC domain
+// only sets/clears its own bit; only Full STW (exclusive) clears both.
+#define HELIX_CYCLE_PIN_YOUNG ((uint8_t)0x1U)
+#define HELIX_CYCLE_PIN_OLD_GROUP ((uint8_t)0x2U)
+#define HELIX_CYCLE_PIN_ALL                                                    \
+    ((uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP))
+
+static inline void HelixRegion_SetCyclePinBits(HelixRegion *r, uint8_t bits,
+                                               bool pinned) {
+    if (pinned) {
+        atomic_fetch_or_explicit(&r->cyclePinned, bits, memory_order_acq_rel);
+    } else {
+        atomic_fetch_and_explicit(&r->cyclePinned, (uint8_t)~bits,
+                                  memory_order_release);
+    }
+}
+
+static inline void HelixRegion_ClearAllCyclePins(HelixRegion *r) {
+    atomic_store_explicit(&r->cyclePinned, 0, memory_order_release);
 }
 
 static inline uintptr_t HelixRegion_Base(uintptr_t heapBase,

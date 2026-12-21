@@ -89,6 +89,16 @@ typedef struct HelixWorkerSlot {
 #define HELIX_EVAC_ABORTING 1U
 #define HELIX_EVAC_QUIESCED 2U
 
+// Dual evacuation domains (independent abort state machine & copier stripes).
+#define HELIX_EVAC_DOMAIN_YOUNG 0U
+#define HELIX_EVAC_DOMAIN_OLD 1U
+#define HELIX_EVAC_DOMAIN_COUNT 2U
+
+// Dual-domain evacActive bitmask in scalanative_GC_helix_state.evacActive
+// (single uint8_t; HelixBarrierState ABI remains unchanged).
+#define HELIX_EVAC_ACTIVE_YOUNG ((uint8_t)0x1U)
+#define HELIX_EVAC_ACTIVE_OLD ((uint8_t)0x2U)
+
 typedef struct HelixEvacCopierStripe {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int_fast32_t count;
 } HelixEvacCopierStripe;
@@ -145,6 +155,10 @@ typedef struct HelixHeap {
     // Swappable dirty-card drain buffer for concurrent Phase 4 pre-drain
     // before Finish-Group-g STW (zero-invariant outside active pre-drain).
     uint8_t *oldGroupDrainCards;
+    // Independent Old Group card snapshot swapped with active cardTable at
+    // Init-Group-g and merged back at Finish-Group-g (zero-invariant outside
+    // an armed Old Group cycle; never cleared by concurrent Young GC).
+    uint8_t *oldGroupCardSnapshot;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
     // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte
@@ -196,13 +210,20 @@ typedef struct HelixHeap {
     atomic_bool youngGcActive;
     atomic_bool oldGcActive;
     atomic_bool oldMarkingActive;
+    // True while an Old Group CSet is armed or winding down (Phase 4.1..4.4
+    // merge/reclaim). Young GC admission is separately controlled by
+    // youngGcBlocked, which is false during Phase 4.2/4.3/4.3b.
     atomic_bool oldGroupEvacActive;
+    // Admission gate for new Young GC cycles (seq_cst Dekker paired with
+    // youngGcActive CAS in collectYoungImpl).
+    atomic_bool youngGcBlocked;
     atomic_bool chasingMode;
     atomic_int currentOldGroup;
     atomic_uint_fast64_t youngGcCount;
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
+    atomic_uint_fast64_t coRunYoungDuringOldGroupCount;
     atomic_uint_fast64_t stalledMutators;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
@@ -280,9 +301,11 @@ typedef struct HelixHeap {
     // evacuation abort handshake (`copyMem == NULL`). Lock-free (no rwlock
     // acquisition inside STW); guarantees no thread can install a forwarding
     // word after any thread observes an un-forwarded object on evacuation OOM.
-    HelixEvacCopierStripe evacCopierStripes[HELIX_EVAC_COPIER_STRIPES];
-    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast8_t evacAbortState;
-    mutex_t evacAbortLock;
+    HelixEvacCopierStripe evacCopierStripes[HELIX_EVAC_DOMAIN_COUNT]
+                                           [HELIX_EVAC_COPIER_STRIPES];
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        atomic_uint_fast8_t evacAbortState[HELIX_EVAC_DOMAIN_COUNT];
+    mutex_t evacAbortLock[HELIX_EVAC_DOMAIN_COUNT];
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
     // so co-running Young GC (Paper Section 4.1 & 5.6) can safely rewrite and
@@ -293,6 +316,14 @@ typedef struct HelixHeap {
     atomic_bool oldMarkPauseRequested;
     int oldMarkActiveWorkers;
     int oldMarkPausedWorkers;
+    // Cooperative pause handshake for Old Phase 4 workers (workerOldEvacGroup,
+    // workerOldUpdateRefs, workerOldDrainLvbCopies) so concurrent Young GC can
+    // safely pause them outside STW before Init-Young / Finish-Young reclaim.
+    pthread_mutex_t oldGroupPauseLock;
+    pthread_cond_t oldGroupPauseCond;
+    atomic_bool oldGroupPauseRequested;
+    int oldGroupActiveWorkers;
+    int oldGroupPausedWorkers;
     // Active worker rendezvous counter for parallel Old/Full marking so
     // sibling workers stay alive while initial root objects fan out spans.
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int oldMarkWorkingWorkers;

@@ -185,6 +185,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             (uint8_t *)mapMetadataOrExit(heap->cardCount, "old delta cards");
         heap->oldGroupDrainCards = (uint8_t *)mapMetadataOrExit(
             heap->cardCount, "old group drain cards");
+        heap->oldGroupCardSnapshot = (uint8_t *)mapMetadataOrExit(
+            heap->cardCount, "old group card snapshot");
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
         void *crdtMem = mapMetadataOrExit(crdtBytes, "CRDT");
@@ -396,15 +398,15 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         while (!atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
             bool reqYoung = atomic_load_explicit(&heap->bgRequestYoung,
                                                  memory_order_acquire);
-            bool oldGroupBusy = atomic_load_explicit(&heap->oldGroupEvacActive,
+            bool youngBlocked = atomic_load_explicit(&heap->youngGcBlocked,
                                                      memory_order_acquire);
             bool reqOldFallback =
                 !heap->oldBgThreadStarted &&
                 atomic_load_explicit(&heap->bgRequestOld, memory_order_acquire);
-            if ((reqYoung && !oldGroupBusy) || reqOldFallback) {
+            if ((reqYoung && !youngBlocked) || reqOldFallback) {
                 break;
             }
-            if (reqYoung && oldGroupBusy) {
+            if (reqYoung && youngBlocked) {
                 pthread_cond_wait(&heap->bgDoneCond, &heap->bgLock);
             } else {
                 pthread_cond_wait(&heap->bgWakeCond, &heap->bgLock);
@@ -415,7 +417,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
             break;
         }
         bool doYoung = false;
-        if (!atomic_load_explicit(&heap->oldGroupEvacActive,
+        if (!atomic_load_explicit(&heap->youngGcBlocked,
                                   memory_order_acquire)) {
             doYoung = atomic_exchange_explicit(&heap->bgRequestYoung, false,
                                                memory_order_acq_rel);
@@ -918,10 +920,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     mutex_init(&heap->gcCycleLock);
     mutex_init(&heap->workerSpawnLock);
     mutex_init(&heap->taskDispatchLock);
-    mutex_init(&heap->evacAbortLock);
-    atomic_init(&heap->evacAbortState, HELIX_EVAC_NORMAL);
-    for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
-        atomic_init(&heap->evacCopierStripes[i].count, 0);
+    for (uint32_t d = 0; d < HELIX_EVAC_DOMAIN_COUNT; d++) {
+        mutex_init(&heap->evacAbortLock[d]);
+        atomic_init(&heap->evacAbortState[d], HELIX_EVAC_NORMAL);
+        for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
+            atomic_init(&heap->evacCopierStripes[d][i].count, 0);
+        }
     }
     mutex_init(&heap->specialObjectsLock);
     mutex_init(&heap->customRoots.lock);
@@ -949,12 +953,14 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldGcActive, false);
     atomic_init(&heap->oldMarkingActive, false);
     atomic_init(&heap->oldGroupEvacActive, false);
+    atomic_init(&heap->youngGcBlocked, false);
     atomic_init(&heap->chasingMode, false);
     atomic_init(&heap->currentOldGroup, -1);
     atomic_init(&heap->youngGcCount, 0);
     atomic_init(&heap->oldGcCount, 0);
     atomic_init(&heap->fullGcCount, 0);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
+    atomic_init(&heap->coRunYoungDuringOldGroupCount, 0);
     atomic_init(&heap->stalledMutators, 0);
     atomic_init(&heap->hasRecycledRegions, false);
     atomic_init(&heap->youngPromotedBytes, 0);
@@ -1009,6 +1015,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldMarkPauseRequested, false);
     heap->oldMarkActiveWorkers = 0;
     heap->oldMarkPausedWorkers = 0;
+    pthread_mutex_init(&heap->oldGroupPauseLock, NULL);
+    pthread_cond_init(&heap->oldGroupPauseCond, NULL);
+    atomic_init(&heap->oldGroupPauseRequested, false);
+    heap->oldGroupActiveWorkers = 0;
+    heap->oldGroupPausedWorkers = 0;
     atomic_init(&heap->oldMarkWorkingWorkers, 0);
     atomic_init(&heap->taskCursor, 0);
     atomic_init(&heap->youngCardCursor, 0);
@@ -1081,6 +1092,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     }
     pthread_cond_destroy(&heap->oldMarkPauseCond);
     pthread_mutex_destroy(&heap->oldMarkPauseLock);
+    pthread_cond_destroy(&heap->oldGroupPauseCond);
+    pthread_mutex_destroy(&heap->oldGroupPauseLock);
     HelixGroupPlan_Destroy(&heap->groupPlan);
 }
 
@@ -1093,12 +1106,14 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     mutex_init(&heap->gcCycleLock);
     mutex_init(&heap->workerSpawnLock);
     mutex_init(&heap->taskDispatchLock);
-    mutex_init(&heap->evacAbortLock);
-    atomic_store_explicit(&heap->evacAbortState, HELIX_EVAC_NORMAL,
-                          memory_order_relaxed);
-    for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
-        atomic_store_explicit(&heap->evacCopierStripes[i].count, 0,
+    for (uint32_t d = 0; d < HELIX_EVAC_DOMAIN_COUNT; d++) {
+        mutex_init(&heap->evacAbortLock[d]);
+        atomic_store_explicit(&heap->evacAbortState[d], HELIX_EVAC_NORMAL,
                               memory_order_relaxed);
+        for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
+            atomic_store_explicit(&heap->evacCopierStripes[d][i].count, 0,
+                                  memory_order_relaxed);
+        }
     }
     mutex_init(&heap->specialObjectsLock);
     mutex_init(&heap->customRoots.lock);
@@ -1133,6 +1148,17 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     heap->oldMarkActiveWorkers = 0;
     heap->oldMarkPausedWorkers = 0;
+    pthread_mutex_init(&heap->oldGroupPauseLock, NULL);
+    pthread_cond_init(&heap->oldGroupPauseCond, NULL);
+    atomic_store_explicit(&heap->oldGroupPauseRequested, false,
+                          memory_order_relaxed);
+    heap->oldGroupActiveWorkers = 0;
+    heap->oldGroupPausedWorkers = 0;
+    atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_relaxed);
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                          0, memory_order_relaxed);
 
     pthread_mutex_init(&heap->bgLock, NULL);
     pthread_cond_init(&heap->bgWakeCond, NULL);
@@ -1541,6 +1567,23 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
                                   startGranule + granulesPerRegion);
     memset(&heap->cardTable[startCard], 0, cardsPerRegion);
+    // Every auxiliary card-table buffer must remain zero-invariant for a
+    // reclaimed region: O(1) table swaps rotate these buffers into the active
+    // cardTable, so clearing only the currently active buffer would let stale
+    // dirty cards from a previous life resurface after a region is recycled
+    // and is concurrently allocated into as a fresh Young region.
+    if (heap->cardSnapshot != NULL) {
+        memset(&heap->cardSnapshot[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldGroupDrainCards != NULL) {
+        memset(&heap->oldGroupDrainCards[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldGroupCardSnapshot != NULL) {
+        memset(&heap->oldGroupCardSnapshot[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldDeltaCards != NULL) {
+        memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
+    }
     if (UNLIKELY(clearOldTables)) {
         if (heap->liveBitmap.words != NULL) {
             HelixBitmap_ClearAlignedRange(&heap->liveBitmap, startGranule,
@@ -1555,9 +1598,6 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
             size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
             memset((void *)(heap->spanQueueState + startSpan), 0,
                    spansPerRegion * sizeof(*heap->spanQueueState));
-        }
-        if (heap->oldDeltaCards != NULL) {
-            memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
         }
         if (heap->crdt.entries != NULL) {
             HelixCRDT_ClearCardRange(&heap->crdt, startCard,
@@ -1874,11 +1914,15 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
         if (activeId != UINT32_MAX &&
             activeId < HelixHeap_CommittedRegions(heap)) {
             HelixRegion *ar = &heap->regions[activeId];
+            uintptr_t activeBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, activeId);
             if (atomic_load_explicit(&ar->state, memory_order_acquire) ==
                     (int)targetState &&
                 atomic_load_explicit(&ar->age, memory_order_relaxed) ==
                     targetAge &&
                 atomic_load_explicit(&ar->groupId, memory_order_acquire) < 0 &&
+                atomic_load_explicit(&ar->tams, memory_order_acquire) ==
+                    activeBase &&
                 atomic_load_explicit(
                     (_Atomic(uint8_t) *)&heap->csetTable[activeId],
                     memory_order_acquire) == HELIX_CSET_NONE &&
@@ -2073,7 +2117,7 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded) {
             // between Phase 4 groups (no active Old Group CSet) and Young
             // regions exist, co-run concurrent Young GC immediately to reclaim
             // Young regions without stalling mutators.
-            if (!atomic_load_explicit(&heap->oldGroupEvacActive,
+            if (!atomic_load_explicit(&heap->youngGcBlocked,
                                       memory_order_acquire) &&
                 atomic_load_explicit(&heap->youngRegionCount,
                                      memory_order_acquire) > 0U) {

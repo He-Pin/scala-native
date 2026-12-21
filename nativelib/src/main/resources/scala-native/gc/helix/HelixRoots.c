@@ -72,7 +72,12 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
     }
     if (ctx->pinRegions) {
         uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-        HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+        uint8_t pinBits = (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY)
+                              ? HELIX_CYCLE_PIN_YOUNG
+                          : (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP)
+                              ? HELIX_CYCLE_PIN_OLD_GROUP
+                              : HELIX_CYCLE_PIN_ALL;
+        HelixRegion_SetCyclePinBits(&heap->regions[objRIdx], pinBits, true);
     }
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);
