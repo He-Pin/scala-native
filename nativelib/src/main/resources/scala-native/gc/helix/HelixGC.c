@@ -45,7 +45,11 @@ NOINLINE void scalanative_GC_init(void) {
     ThreadInfo threadStack;
     if (!scalanative_detectExternalThreadStack(&threadStack)) {
         uintptr_t pageSize = getPageSize();
-        uintptr_t sp = (uintptr_t)&threadStack;
+#if defined(_MSC_VER)
+        uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
+#else
+        uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+#endif
         threadStack.stackBottom =
             (void *)((sp + pageSize - 1) & ~(pageSize - 1));
     }
@@ -327,8 +331,11 @@ static BOOL CALLBACK helixProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
 }
 
 static ThreadRoutineReturnType WINAPI helixProxyThreadStart(void *args) {
-    volatile word_t stackBottom = 0;
-    stackBottom = (word_t)&stackBottom;
+#if defined(_MSC_VER)
+    word_t stackBottom = (word_t)_AddressOfReturnAddress();
+#else
+    word_t stackBottom = (word_t)__builtin_frame_address(0);
+#endif
     HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;
@@ -377,8 +384,11 @@ static void helixProxyThreadKeyInit(void) {
 #endif
 
 static ThreadRoutineReturnType helixProxyThreadStart(void *args) {
-    volatile word_t stackBottom = 0;
-    stackBottom = (word_t)&stackBottom;
+#if defined(_MSC_VER)
+    word_t stackBottom = (word_t)_AddressOfReturnAddress();
+#else
+    word_t stackBottom = (word_t)__builtin_frame_address(0);
+#endif
     HelixWrappedThreadArgs *wrapped = (HelixWrappedThreadArgs *)args;
     ThreadStartRoutine fn = wrapped->fn;
     RoutineArgs origArgs = wrapped->args;

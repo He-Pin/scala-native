@@ -458,8 +458,11 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
 // slots in inlined allocation / safepoint frames (matches
 // MutatorThread_approximateStackTop in immix_commix/MutatorThread.c).
 NOINLINE static intptr_t helixApproximateStackTop(void) {
-    volatile word_t sp = 0;
-    sp = (word_t)&sp;
+#if defined(_MSC_VER)
+    word_t sp = (word_t)_AddressOfReturnAddress();
+#else
+    word_t sp = (word_t)__builtin_frame_address(0);
+#endif
     assert(((intptr_t)sp & HELIX_MUTATOR_ADMITTING_TAG) == 0);
     return (intptr_t)sp;
 }
