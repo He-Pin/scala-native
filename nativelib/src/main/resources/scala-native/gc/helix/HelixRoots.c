@@ -119,6 +119,72 @@ static inline bool helixRootsBDEnabled(void) {
     return e == 1;
 }
 
+
+// Optional env-gated fallback profiler (GC_HELIX_FALLBACK_PROFILE=1).
+typedef struct {
+    int8_t enabled;
+    uint64_t calls;
+    uint64_t belowWords, belowNs;
+    uint64_t aboveWords, aboveNs;
+    uint64_t noSpanWords, noSpanNs;
+    uint64_t spanFound, spanMissed;
+    uint64_t fbHeapHits, fbYoungHits, fbPinnedSkip, fbOldHits;
+    uint64_t custHeapHits, custYoungHits, custOldHits;
+    uintptr_t topStartRet[8];
+    uint64_t topStartCnt[8];
+    uintptr_t topEndRet[8];
+    uint64_t topEndCnt[8];
+} HelixFbProf;
+
+static HelixFbProf g_fbProf = {.enabled = -1};
+static int g_fbMode = 0; // 0=none, 1=fb, 2=custom
+
+static void fbRecordAddr(uintptr_t *addrs, uint64_t *cnts, uintptr_t a) {
+    if (a == 0) return;
+    for (int i = 0; i < 8; i++) {
+        if (addrs[i] == a) { cnts[i]++; return; }
+        if (addrs[i] == 0) { addrs[i] = a; cnts[i] = 1; return; }
+    }
+}
+
+static void helixFbProfDump(void) {
+    if (g_fbProf.enabled != 1) return;
+    double n = g_fbProf.calls ? (double)g_fbProf.calls : 1.0;
+    fprintf(stderr,
+            "\n[HelixFbProf] calls=%llu spanFound=%.1f/call spanMissed=%.1f/call\n"
+            "  below (top/C):  %.1f words/call  %.2fms (%.1fus/call)\n"
+            "  above (bottom): %.1f words/call  %.2fms (%.1fus/call)\n"
+            "  noSpan (full):  %.1f words/call  %.2fms (%.1fus/call)\n"
+            "  fbHits/call:   heap=%.1f young=%.1f pinnedSkip=%.1f old=%.1f\n"
+            "  custHits/call: heap=%.1f young=%.1f old=%.1f\n",
+            (unsigned long long)g_fbProf.calls,
+            g_fbProf.spanFound / n, g_fbProf.spanMissed / n,
+            g_fbProf.belowWords / n, (double)g_fbProf.belowNs / 1e6, (double)g_fbProf.belowNs / (1e3 * n),
+            g_fbProf.aboveWords / n, (double)g_fbProf.aboveNs / 1e6, (double)g_fbProf.aboveNs / (1e3 * n),
+            g_fbProf.noSpanWords / n, (double)g_fbProf.noSpanNs / 1e6, (double)g_fbProf.noSpanNs / (1e3 * n),
+            g_fbProf.fbHeapHits / n, g_fbProf.fbYoungHits / n, g_fbProf.fbPinnedSkip / n, g_fbProf.fbOldHits / n,
+            g_fbProf.custHeapHits / n, g_fbProf.custYoungHits / n, g_fbProf.custOldHits / n);
+    fprintf(stderr, "  topStartRet:");
+    for (int i = 0; i < 8 && g_fbProf.topStartRet[i]; i++)
+        fprintf(stderr, " 0x%lx(%llu)", (unsigned long)g_fbProf.topStartRet[i], (unsigned long long)g_fbProf.topStartCnt[i]);
+    fprintf(stderr, "\n  topEndRet:  ");
+    for (int i = 0; i < 8 && g_fbProf.topEndRet[i]; i++)
+        fprintf(stderr, " 0x%lx(%llu)", (unsigned long)g_fbProf.topEndRet[i], (unsigned long long)g_fbProf.topEndCnt[i]);
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+static inline bool helixFbProfEnabled(void) {
+    int8_t e = g_fbProf.enabled;
+    if (UNLIKELY(e < 0)) {
+        const char *env = getenv("GC_HELIX_FALLBACK_PROFILE");
+        e = (env != NULL && env[0] == '1') ? 1 : 0;
+        g_fbProf.enabled = e;
+        if (e == 1) atexit(helixFbProfDump);
+    }
+    return e == 1;
+}
+
 typedef struct RootScanCtx {
     HelixHeap *heap;
     uint32_t committed;
@@ -150,13 +216,18 @@ static void scanConservativeWord(RootScanCtx *ctx, uintptr_t word) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+            if (g_fbMode == 1) g_fbProf.fbOldHits++;
+            else if (g_fbMode == 2) g_fbProf.custOldHits++;
             return;
         }
         if (HelixRegion_IsPinned(r)) {
+            if (g_fbMode == 1) g_fbProf.fbPinnedSkip++;
             // Init-Young STW bulk-dirties every populated card of every pinned
             // Young/Survivor region for parallel workerYoungEvac scanning.
             return;
         }
+        if (g_fbMode == 1) g_fbProf.fbYoungHits++;
+        else if (g_fbMode == 2) g_fbProf.custYoungHits++;
     } else if (ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
         HelixRegionState st = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
@@ -207,10 +278,63 @@ NO_SANITIZE static void scanConservativeRange(RootScanCtx *ctx, word_t **from,
     uint8_t *to = alignedFrom + wordsLength * sizeof(word_t);
     uint8_t *limit = (uint8_t *)((uintptr_t)to & alignMask);
 
+    // Fast path for HELIX_ROOT_FILTER_YOUNG_ONLY with word stride: hoist heap
+    // bounds/shift/regions into registers and filter out OLD + already-pinned
+    // Young regions inline without calling scanConservativeWord.
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+        stride == sizeof(word_t)) {
+        HelixHeap *const heap = ctx->heap;
+        const uintptr_t heapBase = heap->heapBase;
+        const uint8_t regionShift = heap->regionShift;
+        const uintptr_t heapSpan = (uintptr_t)ctx->committed << regionShift;
+        HelixRegion *const regions = heap->regions;
+        const bool trackBd = ctx->bdYoung;
+        const int fbMode = g_fbMode;
+        for (uint8_t *cur = alignedFrom; cur < limit; cur += sizeof(word_t)) {
+            uintptr_t val = *(uintptr_t *)cur;
+            uintptr_t off = val - heapBase;
+            if (off < heapSpan) {
+                if (trackBd) g_rootsBD.heapHits++;
+                if (fbMode == 1) g_fbProf.fbHeapHits++;
+                else if (fbMode == 2) g_fbProf.custHeapHits++;
+                uint32_t rIdx = (uint32_t)(off >> regionShift);
+                HelixRegion *r = &regions[rIdx];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_relaxed);
+                if (st != HELIX_REGION_YOUNG &&
+                    st != HELIX_REGION_YOUNG_SURVIVOR) {
+                    if (fbMode == 1) g_fbProf.fbOldHits++;
+                    else if (fbMode == 2) g_fbProf.custOldHits++;
+                    continue;
+                }
+                if (HelixRegion_IsPinned(r)) {
+                    if (fbMode == 1) g_fbProf.fbPinnedSkip++;
+                    continue;
+                }
+                if (fbMode == 1) g_fbProf.fbYoungHits++;
+                else if (fbMode == 2) g_fbProf.custYoungHits++;
+                Object *obj = HelixHeap_FindObjectContaining(heap, val);
+                if (obj != NULL) {
+                    if (ctx->pinRegions) {
+                        uint32_t objRIdx =
+                            HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+                        HelixRegion_SetCyclePinned(&regions[objRIdx], true);
+                    }
+                    if (ctx->onRoot != NULL) {
+                        ctx->onRoot(heap, obj, ctx->userCtx);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (uint8_t *cur = alignedFrom; cur < limit; cur += stride) {
         uintptr_t val = *(uintptr_t *)cur;
         if (HelixHeap_ContainsAddr(ctx->heap, val)) {
             if (ctx->bdYoung) g_rootsBD.heapHits++;
+            if (g_fbMode == 1) g_fbProf.fbHeapHits++;
+            else if (g_fbMode == 2) g_fbProf.custHeapHits++;
             scanConservativeWord(ctx, val);
         }
     }
@@ -294,6 +418,8 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
             bool shadowMode = g_smShadowMode;
             uintptr_t preciseSpanStart = 0;
             uintptr_t preciseSpanEnd = 0;
+            uintptr_t firstRet = 0;
+            uintptr_t lastRet = 0;
             uint64_t tSm0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
             uint64_t tWalkNs = 0ULL;
             if (spReady) {
@@ -331,7 +457,9 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 }
                                 if (preciseSpanStart == 0) {
                                     preciseSpanStart = curSp;
+                                    firstRet = curRet;
                                 }
+                                lastRet = curRet;
                                 preciseSpanEnd =
                                     curSp + (uintptr_t)rec->stackSize;
                                 uintptr_t retSlot = preciseSpanEnd;
@@ -359,29 +487,53 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
             }
             uint64_t tFb0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
             size_t fbBefore = spFallbackWords;
+            bool fbOn = (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixFbProfEnabled();
+            if (fbOn) g_fbMode = 1;
             if (!shadowMode && preciseSpanEnd > preciseSpanStart &&
                 preciseSpanStart >= (uintptr_t)from &&
                 preciseSpanEnd <= (uintptr_t)to) {
+                if (fbOn) {
+                    g_fbProf.spanFound++;
+                    fbRecordAddr(g_fbProf.topStartRet, g_fbProf.topStartCnt, firstRet);
+                    fbRecordAddr(g_fbProf.topEndRet, g_fbProf.topEndCnt, lastRet);
+                }
                 size_t belowWords =
                     ((size_t)(preciseSpanStart - (uintptr_t)from)) /
                     sizeof(word_t);
                 if (belowWords > 0) {
+                    uint64_t tb0 = fbOn ? Time_current_nanos() : 0ULL;
                     spFallbackWords += belowWords;
                     scanConservativeRange(ctx, from, belowWords,
                                           sizeof(word_t));
+                    if (tb0) {
+                        g_fbProf.belowWords += belowWords;
+                        g_fbProf.belowNs += (Time_current_nanos() - tb0);
+                    }
                 }
                 size_t aboveWords =
                     ((size_t)((uintptr_t)to - preciseSpanEnd)) / sizeof(word_t);
                 if (aboveWords > 0) {
+                    uint64_t ta0 = fbOn ? Time_current_nanos() : 0ULL;
                     spFallbackWords += aboveWords;
                     scanConservativeRange(ctx, (word_t **)preciseSpanEnd,
                                           aboveWords, sizeof(word_t));
+                    if (ta0) {
+                        g_fbProf.aboveWords += aboveWords;
+                        g_fbProf.aboveNs += (Time_current_nanos() - ta0);
+                    }
                 }
             } else {
+                if (fbOn) g_fbProf.spanMissed++;
                 size_t words = (size_t)(to - from);
+                uint64_t tn0 = fbOn ? Time_current_nanos() : 0ULL;
                 spFallbackWords += words;
                 scanConservativeRange(ctx, from, words, sizeof(word_t));
+                if (tn0) {
+                    g_fbProf.noSpanWords += words;
+                    g_fbProf.noSpanNs += (Time_current_nanos() - tn0);
+                }
             }
+            if (fbOn) g_fbMode = 0;
             if (tFb0) {
                 g_rootsBD.fallbackNs += (Time_current_nanos() - tFb0);
                 g_rootsBD.fallbackWords += (spFallbackWords - fbBefore);
@@ -517,7 +669,10 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
     if (bdYoung) g_rootsBD.calls++;
     HelixMutatorThreads_ForEach(thread) { scanThreadStack(&ctx, thread); }
     uint64_t tC0 = bdYoung ? Time_current_nanos() : 0ULL;
+    bool fbCust = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixFbProfEnabled();
+    if (fbCust) { g_fbProf.calls++; g_fbMode = 2; }
     scanCustomRoots(&ctx);
+    if (fbCust) g_fbMode = 0;
     uint64_t tC1 = bdYoung ? Time_current_nanos() : 0ULL;
     GCHooks_scanDynamicRoots(dynamicRootScanAdapter, &ctx);
     if (bdYoung) {
