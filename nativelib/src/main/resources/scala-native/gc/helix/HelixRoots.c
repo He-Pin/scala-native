@@ -20,6 +20,14 @@ static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
 
 // Direct-mapped L1 cache (512 * 16B = 8 KB) for immutable stackmap lookups.
+#if defined(__x86_64__) || defined(_M_X64)
+#define HELIX_SM_SP_REG 7u
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define HELIX_SM_SP_REG 31u
+#else
+#define HELIX_SM_SP_REG 0xFFFFu
+#endif
+
 #define HELIX_SM_CACHE_SIZE 512u
 typedef struct HelixSmCacheSlot {
     uintptr_t staticRet;
@@ -460,12 +468,59 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                             const HelixStackMapEntry *rec = hit;
                             PreciseSlotAdapterCtx adapter = {
                                 ctx->heap, helixStatepointNoteSlot, ctx};
+                            const bool spYoungFast =
+                                (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                                 ctx->useYoungBits && !g_smPinPrecise &&
+                                 ctx->preciseOut != NULL && ctx->pinRegions &&
+                                 HELIX_SM_SP_REG != 0xFFFFu);
+                            HelixHeap *const spHeap = ctx->heap;
+                            const uintptr_t spHeapBase = spHeap->heapBase;
+                            const uint8_t spRegionShift = spHeap->regionShift;
+                            const uintptr_t spHeapSpan =
+                                (uintptr_t)ctx->committed << spRegionShift;
+                            uint64_t *const spYoungBits = ctx->youngBits;
+                            const HelixStackMapLocation *const spLocs =
+                                g_rootsStackMap.locations;
                             uint64_t tW0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
                             while (rec != NULL) {
-                                spPreciseSlots +=
-                                    HelixStackMap_VisitEntryRoots(
-                                        &g_rootsStackMap, rec, 0, curSp,
-                                        preciseSlotAdapter, &adapter);
+                                uint32_t nLocs = rec->numLocations;
+                                if (nLocs > 0) {
+                                    if (spYoungFast) {
+                                        const HelixStackMapLocation *baseLoc =
+                                            &spLocs[rec->locOffset];
+                                        for (uint32_t li = 0; li < nLocs; li++) {
+                                            if (baseLoc[li].dwarfRegNum !=
+                                                HELIX_SM_SP_REG) {
+                                                continue;
+                                            }
+                                            void **slot =
+                                                (void **)((intptr_t)curSp +
+                                                          baseLoc[li].offset);
+                                            spPreciseSlots++;
+                                            uintptr_t w = (uintptr_t)(*slot);
+                                            uintptr_t off = w - spHeapBase;
+                                            if (off < spHeapSpan) {
+                                                uint32_t rIdx =
+                                                    (uint32_t)(off >>
+                                                               spRegionShift);
+                                                if (((spYoungBits[rIdx >> 6] >>
+                                                      (rIdx & 63u)) &
+                                                     1ULL) != 0ULL) {
+                                                    helixStatepointNoteSlot(
+                                                        spHeap, slot,
+                                                        baseLoc[li].isDerived !=
+                                                            0,
+                                                        ctx);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        spPreciseSlots +=
+                                            HelixStackMap_VisitEntryRoots(
+                                                &g_rootsStackMap, rec, 0, curSp,
+                                                preciseSlotAdapter, &adapter);
+                                    }
+                                }
                                 spPreciseFrames++;
                                 if (rec->stackSize == 0 ||
                                     (rec->stackSize % sizeof(void *)) != 0 ||

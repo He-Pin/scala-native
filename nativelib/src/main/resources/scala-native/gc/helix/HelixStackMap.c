@@ -298,12 +298,30 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                 if (l >= gcStartIdx && locType == HELIX_SM_LOC_INDIRECT &&
                     locSize == sizeof(void *)) {
                     uint8_t isDerived = (uint8_t)(((l - gcStartIdx) & 1u) == 1u);
-                    locs[locCount].offset = locOff;
-                    locs[locCount].dwarfRegNum = dwarfReg;
-                    locs[locCount].isDerived = isDerived;
-                    locs[locCount].reserved = 0;
-                    locCount++;
-                    keptLocs++;
+                    // Deduplicate identical (dwarfRegNum, offset) pairs once at
+                    // parse time so STW SP-based walks never need an O(N^2)
+                    // seenInline scan. Conservatively preserve isDerived if any
+                    // LLVM emits self-rooted pointers as identical (base, derived)
+                    // pairs; if either occurrence is a base slot (isDerived == 0),
+                    // the slot holds a true base pointer.
+                    bool dup = false;
+                    for (uint16_t k = 0; k < keptLocs; k++) {
+                        HelixStackMapLocation *prev = &locs[recLocStart + k];
+                        if (prev->dwarfRegNum == dwarfReg &&
+                            prev->offset == locOff) {
+                            prev->isDerived &= isDerived;
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        locs[locCount].offset = locOff;
+                        locs[locCount].dwarfRegNum = dwarfReg;
+                        locs[locCount].isDerived = isDerived;
+                        locs[locCount].reserved = 0;
+                        locCount++;
+                        keptLocs++;
+                    }
                 }
             }
 
@@ -408,6 +426,9 @@ size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
         return 0;
     }
 
+    // When framePtr == 0 only SP is resolvable, and identical (dwarfRegNum,
+    // offset) pairs are already deduplicated in HelixStackMap_Parse.
+    const bool needRuntimeDedup = (framePtr != 0);
     uintptr_t seenInline[64];
     size_t seenCount = 0;
     size_t visited = 0;
@@ -421,18 +442,20 @@ size_t HelixStackMap_VisitEntryRoots(const HelixStackMap *map,
             continue;
         }
         uintptr_t slotAddr = (uintptr_t)((intptr_t)baseAddr + loc->offset);
-        bool duplicate = false;
-        for (size_t s = 0; s < seenCount; s++) {
-            if (seenInline[s] == slotAddr) {
-                duplicate = true;
-                break;
+        if (needRuntimeDedup) {
+            bool duplicate = false;
+            for (size_t s = 0; s < seenCount; s++) {
+                if (seenInline[s] == slotAddr) {
+                    duplicate = true;
+                    break;
+                }
             }
-        }
-        if (duplicate) {
-            continue;
-        }
-        if (seenCount < 64) {
-            seenInline[seenCount++] = slotAddr;
+            if (duplicate) {
+                continue;
+            }
+            if (seenCount < 64) {
+                seenInline[seenCount++] = slotAddr;
+            }
         }
         visitor((void **)slotAddr, loc->isDerived != 0, ctx);
         visited++;
