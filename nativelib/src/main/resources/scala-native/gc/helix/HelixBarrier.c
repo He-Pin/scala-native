@@ -252,7 +252,7 @@ NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref) {
 }
 
 // =============================================================================
-// Concurrent WeakReference Barriers (Paper Section 4.4)
+// Concurrent WeakReference Barriers (deferred clearing during weak-ref window)
 // Prevents resurrection of unmarked/unforwarded dying referents while Young or
 // Old weak reference queues are being drained concurrently outside STW.
 // =============================================================================

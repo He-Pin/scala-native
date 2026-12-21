@@ -83,7 +83,7 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 
 
 // =============================================================================
-// Phase Implementation: Single-Phase Concurrent Young GC (Paper Section 4.1)
+// Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
 static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                                   Object *owner, void *rawCtx) {
@@ -110,7 +110,7 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                 memory_order_relaxed);
         }
     } else {
-        // Co-running (Paper Section 5.6): if an Old concurrent mark is active
+        // Co-running Young + Old GC: if an Old concurrent mark is active
         // and we traverse a young-to-old reference, mark the Old/Humongous
         // target live (setting liveBitmap, liveBytes, and pushing onto
         // oldMarkQueue) so it cannot be missed after Young CSet reclamation.
@@ -759,7 +759,7 @@ static void updateAndPruneOldMarkQueuesForYoungCSetSTW(HelixHeap *heap) {
 
 bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Only one Young GC runs at a time; can co-run with Old GC Phase 1
-    // (Concurrent Mark, Paper Section 4.1 & 5.6), Phase 2 (Grouping), Phase 3
+    // (Concurrent Mark), Phase 2 (Grouping), Phase 3
     // (RSet build), and between Phase 4 Group evacuations, yielding only while
     // an Old Group CSet or Old Init/Final-Mark transition holds
     // oldGroupEvacActive.
@@ -1069,7 +1069,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         // Finish-Young STW with zero extra safepoint overhead.
         helix_workerYoungWeakProc(heap);
     } else {
-        // Concurrent WeakReference processing (Paper Section 4.4): arm
+        // Concurrent WeakReference processing: arm
         // HELIX_WEAK_PROC_YOUNG inside Finish-Young STW before resuming
         // mutators so weak_ref_get/refers_to cannot resurrect dying referents
         // while parallel workers drain youngWeakRefQueue outside STW.
@@ -1140,7 +1140,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                           0, memory_order_release);
 
-    // Update historical promotion rate (Algorithm 2) and adaptive Young GC
+    // Update historical promotion rate (free-space estimate) and adaptive Young GC
     // pacing metrics (survival ratio, allocation velocity, cycle duration).
     uint64_t nowNs = Time_current_nanos();
     double elapsedSec = (double)(nowNs - heap->lastYoungGcTimeNs) / 1e9;

@@ -6,6 +6,31 @@
 #include <stdint.h>
 #include "HelixHeap.h"
 
+// ---------------------------------------------------------------------------
+// Helix Architecture & Lock Hierarchy Overview
+// ---------------------------------------------------------------------------
+// Helix is a concurrent, region-based copying collector with:
+//   - Single-phase concurrent Young GC (evacuates young regions while mutators
+//     run with SATB + load-value barriers).
+//   - Group-wise concurrent Old GC: (1) SATB concurrent mark with CRDT
+//     piggyback, (2) simulation-based hand-over-hand grouping, (3) CRDT-backed
+//     per-group remembered-set build, (4) per-group concurrent evacuation and
+//     immediate reclamation.
+//   - Co-running Young GC permitted during Old GC Phase 1 (concurrent mark).
+//   - Stop-the-world Full GC fallback using all available CPU cores.
+//
+// Lock acquisition order (outer -> inner):
+//   1. `gcCycleLock` (serializes major collector phase transitions)
+//   2. `taskDispatchLock` (protects worker-pool task queue & phase handoff)
+//   3. `synchronizerLock` (protects safepoint/STW pause state)
+//   4. Region / free-list / `metaLock` leaf locks (never call pause/wait)
+//
+// Deadlock invariant:
+//   NEVER wait for a worker pause rendezvous while holding `taskDispatchLock`
+//   or `synchronizerLock`. Always release those locks before entering a pause
+//   or safepoint wait so GC workers can make forward progress to rendezvous.
+// ---------------------------------------------------------------------------
+
 // Evacuate a single object located in the active CSet (called by both GC worker
 // threads and mutator LVB slow paths).
 // Returns the To-Space address (or `obj` unchanged if not in CSet / pinned).
@@ -13,19 +38,18 @@ Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab);
 
-// Trigger a single-phase concurrent Young GC (Paper Section 4.1).
+// Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.
 bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator);
 
-// Trigger a group-wise concurrent Old GC (Paper Section 3 & 4.2):
+// Trigger a group-wise concurrent Old GC:
 // Phase 1: Concurrent SATB Marking + CRDT piggyback
-// Phase 2: Simulation-based Hand-over-Hand Grouping (Algorithm 1 & 2)
+// Phase 2: Simulation-based Hand-over-Hand Grouping (free-space estimate + groups)
 // Phase 3: Group-wise Remembered Set Build (using CRDT)
 // Phase 4: Multi-round per-group concurrent evacuation + immediate reclamation
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator);
 
-// Fallback stop-the-world Full GC using all available CPU cores (Paper
-// Section 4.3).
+// Fallback stop-the-world Full GC using all available CPU cores.
 bool HelixCollector_CollectFullSTW(HelixHeap *heap, bool callerIsMutator,
                                    bool clearSoftRefs);
 

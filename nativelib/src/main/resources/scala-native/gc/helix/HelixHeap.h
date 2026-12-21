@@ -62,7 +62,7 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS = 12
 } HelixWorkerTask;
 
-// Concurrent WeakReference processing bitmask flags (Paper Section 4.4).
+// Concurrent WeakReference processing bitmask flags.
 // 2-bit independent flags ensure Young and Old weak processing never clobber
 // each other and allow scalanative_GC_helix_weak_ref_get / refers_to to prevent
 // resurrection of unmarked/unforwarded dying referents outside STW.
@@ -226,7 +226,7 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldLvbCopyQueue;
 
     // -------------------------------------------------------------------------
-    // Cache-line isolated evacuation byte counters & Algorithm 2 metrics
+    // Cache-line isolated evacuation byte counters & free-space estimate metrics
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
     atomic_uint_fast64_t youngEvacCopiedBytes;
@@ -286,7 +286,7 @@ typedef struct HelixHeap {
     mutex_t evacAbortLock;
 
     // Cooperative pause handshake for concurrent Old Phase 1 marking workers
-    // so co-running Young GC (Paper Section 4.1 & 5.6) can safely rewrite and
+    // so co-running Young GC can safely rewrite and
     // prune oldMarkQueue / satbQueue / oldWeakRefQueue at Finish-Young STW
     // before reclaiming Young CSet regions.
     helix_mutex_t oldMarkPauseLock;

@@ -300,7 +300,7 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj, HelixAllocBuffer *youngPl
                     HelixWorkQueue_PushItems(&heap->youngWeakRefQueue, &item,
                                              1);
                 }
-                // Co-running (Paper Section 5.6): if this surviving Reference
+                // Co-running Young + Old GC: if this surviving Reference
                 // was evacuated out of Young CSet before helix_workerOldMark visited
                 // it, register its To-Space copy in oldWeakRefQueue so Old
                 // WeakProc still clears/updates any Old referent.
@@ -997,7 +997,7 @@ bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator) {
 
 
 // =============================================================================
-// Fallback Stop-The-World Full GC (Paper Section 4.3, uses all CPU cores)
+// Fallback Stop-The-World Full GC (uses all available CPU cores)
 // =============================================================================
 static void fullUpdateSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                                   Object *owner, void *rawCtx) {

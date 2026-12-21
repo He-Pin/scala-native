@@ -66,7 +66,7 @@ static void HelixGroup_Add(HelixGroup *group, uint32_t regionId,
     group->totalLiveBytes += liveBytes;
 }
 
-// Paper Section 4.2, Algorithm 2: Estimating free space size for collection.
+// Estimate free space available for group-wise old GC evacuation.
 size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input) {
     double freeSpace =
         (double)input->freeRegionCount * (double)input->regionSize;
@@ -93,7 +93,7 @@ size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input) {
     return (size_t)freeBytes;
 }
 
-// Paper Section 3.2, Algorithm 1: Constructing collection groups.
+// Construct collection groups via hand-over-hand free-space simulation.
 void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                                    HelixGroupPlan *plan) {
     HelixGroupPlan_Reset(plan);

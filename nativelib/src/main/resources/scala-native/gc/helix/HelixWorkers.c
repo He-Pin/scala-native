@@ -94,7 +94,7 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
     if (chosen > nprocs)
         chosen = nprocs;
     heap->normalGcThreads = chosen;
-    // Paper Section 4.3: Chasing mode uses all available CPU cores.
+    // Chasing mode scales the worker pool to all available CPU cores.
     heap->chasingGcThreads = nprocs >= chosen ? nprocs : chosen;
 #else
     heap->normalGcThreads = 1;

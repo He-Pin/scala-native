@@ -63,7 +63,7 @@ void helix_resumeOldMarkWorkers(HelixHeap *heap) {
 
 
 // =============================================================================
-// Phase Implementation: Group-wise Concurrent Old GC (Paper Section 3 & 4.2)
+// Phase Implementation: Group-wise Concurrent Old GC
 // with Green Tea 8 KiB Page-Centric + SIMD Marking
 // =============================================================================
 
@@ -251,7 +251,7 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     helix_markObjectLive(heap, target, stack, youngStack, weakStack, localSpans,
                    false);
 
-    // CRDT Piggyback (Paper Section 3.3): record outgoing cross-region
+    // CRDT Piggyback: record outgoing cross-region
     // reference at 512B card granularity while marking.
     if (recordCRDT && srcRegion != UINT32_MAX) {
         uint32_t dstRegion = HelixHeap_RegionIndex(heap, (uintptr_t)target);
@@ -747,7 +747,7 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
     }
 }
 
-// Phase 3: Group-wise Remembered Set Build via CRDT (Paper Section 3.3)
+// Phase 3: Group-wise Remembered Set Build via CRDT
 typedef struct BuildRSetCardCtx {
     size_t cardIdx;
     uint32_t srcRegion;

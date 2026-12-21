@@ -805,7 +805,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     }
 
     // Concurrent multi-threaded marking with CRDT piggyback. Allow Young GC to
-    // co-run throughout Phase 1 (Paper Section 4.1 & 5.6); if this thread is a
+    // co-run throughout Phase 1; if this thread is a
     // mutator driving Old GC, temporarily transition to Unmanaged so co-running
     // Young GC STW safepoints never deadlock on oldMarkPauseCond / workerDone.
     atomic_store_explicit(&heap->oldGroupEvacActive, false,
@@ -859,7 +859,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
         // STW with zero extra safepoint overhead.
         helix_workerOldWeakProc(heap);
     } else {
-        // Concurrent Old WeakReference processing (Paper Section 4.4): arm
+        // Concurrent Old WeakReference processing: arm
         // HELIX_WEAK_PROC_OLD BEFORE releasing Final-Mark STW and hold
         // oldGroupEvacActive=true + defer empty region reclamation so no region
         // holding dying referents is recycled before parallel weak-proc ends.
@@ -931,7 +931,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     helix_servicePendingYoungDuringOld(heap, callerIsMutator);
 
     // =========================================================================
-    // Phase 2: Simulation-based Hand-over-Hand Grouping (Algorithm 1 & 2)
+    // Phase 2: Simulation-based Hand-over-Hand Grouping
     // =========================================================================
     // Clear shared Old copy region before assigning groupIds so co-running
     // Young promotions never reuse a region entering a collection group.
