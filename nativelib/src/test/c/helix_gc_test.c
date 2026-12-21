@@ -2932,11 +2932,10 @@ typedef struct CoRunOldDriverArgs {
 
 static void *coRunOldDriverThread(void *raw) {
     CoRunOldDriverArgs *args = (CoRunOldDriverArgs *)raw;
-    for (int i = 0;
-         i < args->targetCycles ||
-         (i < 64 &&
-          atomic_load_explicit(&helixHeap.coRunYoungDuringOldMarkCount,
-                               memory_order_acquire) == args->coRunBefore);
+    for (int i = 0; i < args->targetCycles ||
+                    (i < 64 && atomic_load_explicit(
+                                   &helixHeap.coRunYoungDuringOldMarkCount,
+                                   memory_order_acquire) == args->coRunBefore);
          i++) {
         HelixCollector_CollectOld(&helixHeap, true);
         atomic_fetch_add_explicit(args->oldCyclesDone, 1, memory_order_release);
@@ -3799,7 +3798,8 @@ static NOINLINE uint32_t setupInPlaceTenuredAnchorsOnlyRegion(void) {
 
     // Permanently pin `r` and run CollectYoung: because this is the only Young
     // region, csetCount==0 tenures `r` in-place to HELIX_REGION_OLD WITHOUT
-    // running helix_workerYoungEvac, leaving bitmapState == HELIX_BM_ANCHORS_ONLY.
+    // running helix_workerYoungEvac, leaving bitmapState ==
+    // HELIX_BM_ANCHORS_ONLY.
     HelixRegion_AddPermanentPin(r);
     HelixCollector_CollectYoung(&helixHeap, true);
     assert(atomic_load(&r->state) == HELIX_REGION_OLD);
@@ -4396,8 +4396,8 @@ static void *test29LvbAndCardMutator(void *arg) {
                 }
             }
             // Concurrently write fresh Young children into Old holders during
-            // Phase 4 to verify post-STW helix_workerOldMergeCards preserves every
-            // Old->Young dirty card for the subsequent Young GC.
+            // Phase 4 to verify post-STW helix_workerOldMergeCards preserves
+            // every Old->Young dirty card for the subsequent Young GC.
             if ((iter & 3ULL) == 0ULL) {
                 TestNode *holder =
                     (TestNode *)helixLoadRef(&test29OldToYoungHolders[i]);
@@ -4947,7 +4947,8 @@ static NOINLINE void test_stats_exit_deadlock_and_races(void) {
 }
 
 // =============================================================================
-// Standalone Regressions (>=4MB Cross-Card Old Array, POSIX fork() Mid-GC Reset)
+// Standalone Regressions (>=4MB Cross-Card Old Array, POSIX fork() Mid-GC
+// Reset)
 // =============================================================================
 static _Atomic(uintptr_t) tRegBigArrRoot;
 
@@ -5000,7 +5001,8 @@ static NOINLINE void test_large_crosscard_old_array_and_crdt_race(void) {
 
     atomic_store(&tRegBigArrRoot, 0);
     scalanative_GC_remove_roots(&tRegBigArrRoot, &tRegBigArrRoot + 1);
-    printf("  PASS (4MB array, cards=%zu, elapsed=%llums, 0 lost cross-gen refs)\n",
+    printf("  PASS (4MB array, cards=%zu, elapsed=%llums, 0 lost cross-gen "
+           "refs)\n",
            populated, (unsigned long long)elapsedMs);
 }
 
@@ -5046,6 +5048,8 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
                               memory_order_relaxed);
         atomic_store_explicit(&helixHeap.oldMarkingActive, true,
                               memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.oldGroupEvacActive, true,
+                              memory_order_relaxed);
         atomic_store_explicit(&helixHeap.currentOldGroup, 0,
                               memory_order_relaxed);
         atomic_store_explicit(&helixHeap.evacAbortState, 1,
@@ -5065,6 +5069,7 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
         assert(!atomic_load(&helixHeap.youngGcActive));
         assert(!atomic_load(&helixHeap.oldGcActive));
         assert(!atomic_load(&helixHeap.oldMarkingActive));
+        assert(!atomic_load(&helixHeap.oldGroupEvacActive));
         assert(atomic_load(&helixHeap.currentOldGroup) == -1);
         assert(atomic_load(&helixHeap.evacAbortState) == 0);
         assert(atomic_load_explicit(
@@ -5103,7 +5108,8 @@ static NOINLINE void test_posix_fork_after_gc_and_active_flags(void) {
     assert(waited == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(root->id == 99001 && root->next->id == 99002);
-    printf("  PASS (fork child reset active GC flags, allocated & ran Young/Old GC)\n");
+    printf("  PASS (fork child reset active GC flags, allocated & ran "
+           "Young/Old GC)\n");
 }
 #endif
 
@@ -5134,9 +5140,8 @@ static NOINLINE void test_clone_barrier_weak_reference(void) {
 
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[targetRIdx],
                           HELIX_CSET_YOUNG, memory_order_release);
-    atomic_store_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, 0,
-        memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                          0, memory_order_release);
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1,
         memory_order_release);
@@ -5148,9 +5153,8 @@ static NOINLINE void test_clone_barrier_weak_reference(void) {
 
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[targetRIdx],
                           prevCset, memory_order_release);
-    atomic_store_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, prevEvac,
-        memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                          prevEvac, memory_order_release);
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, prevMark,
         memory_order_release);
@@ -5159,7 +5163,8 @@ static NOINLINE void test_clone_barrier_weak_reference(void) {
         memory_order_release);
 
     assert(dst->referent == NULL);
-    printf("  PASS (clone_barrier cleared dying Young WeakReference.referent with evac_active=0)\n");
+    printf("  PASS (clone_barrier cleared dying Young WeakReference.referent "
+           "with evac_active=0)\n");
 }
 
 static _Atomic(uintptr_t) tPinnedWrRoot;
@@ -5191,8 +5196,8 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
 
     // Pin target's region with oldGcActive=true so Round 1 excludes it from
     // Young CSet without in-place tenuring (state stays YOUNG_SURVIVOR).
-    bool prevOldActive = atomic_load_explicit(&helixHeap.oldGcActive,
-                                              memory_order_acquire);
+    bool prevOldActive =
+        atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire);
     atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
     HelixRegion_AddPermanentPin(&helixHeap.regions[targetR]);
     target = NULL;
@@ -5223,13 +5228,14 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
 
     atomic_store(&tPinnedWrRoot, 0);
     scalanative_GC_remove_roots(&tPinnedWrRoot, &tPinnedWrRoot + 1);
-    printf("  PASS (Old WeakRef card preserved while pinned; cleared after unpin)\n");
+    printf("  PASS (Old WeakRef card preserved while pinned; cleared after "
+           "unpin)\n");
 }
-
 
 #ifndef _WIN32
 static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
-    printf("[Regression] Fork recovery: HELIX_BM_MATERIALIZING & non-CSet 0b11...\n");
+    printf("[Regression] Fork recovery: HELIX_BM_MATERIALIZING & non-CSet "
+           "0b11...\n");
     quiesceBgGcBegin();
     quiesceBgGcEnd();
 
@@ -5247,7 +5253,8 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
 
         // 2b: Allocate a non-CSet object whose header word has 0b11 low bits
         // (e.g. reused payload) and point an active slot at it. Recovery must
-        // ignore non-CSet targets instead of rewriting the slot to a bogus addr.
+        // ignore non-CSet targets instead of rewriting the slot to a bogus
+        // addr.
         HelixRegion *nonCsetRegion =
             HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, false);
         assert(nonCsetRegion != NULL && nonCsetRegion->id != matR);
@@ -5257,8 +5264,8 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
         TestNode *nonCsetTarget = (TestNode *)ncBase;
         atomic_store_explicit(&nonCsetRegion->top, ncBase + sizeof(TestNode),
                               memory_order_relaxed);
-        HelixBitmap_SetExclusiveRelaxed(&helixHeap.allocBitmap,
-                        HelixHeap_GranuleIndex(&helixHeap, ncBase));
+        HelixBitmap_SetExclusiveRelaxed(
+            &helixHeap.allocBitmap, HelixHeap_GranuleIndex(&helixHeap, ncBase));
         TestNode *holder = (TestNode *)(ncBase + sizeof(TestNode));
         HelixObject_StoreHeaderRelaxed((Object *)holder, (uintptr_t)nodeRtti);
         holder->id = 66003;
@@ -5266,10 +5273,12 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
         atomic_store_explicit(&nonCsetRegion->top,
                               ncBase + 2 * sizeof(TestNode),
                               memory_order_relaxed);
-        HelixBitmap_SetExclusiveRelaxed(&helixHeap.allocBitmap,
-                        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)holder));
-        atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[nonCsetR],
-                              HELIX_CSET_NONE, memory_order_relaxed);
+        HelixBitmap_SetExclusiveRelaxed(
+            &helixHeap.allocBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)holder));
+        atomic_store_explicit(
+            (_Atomic(uint8_t) *)&helixHeap.csetTable[nonCsetR], HELIX_CSET_NONE,
+            memory_order_relaxed);
         uintptr_t fakeFwd = ((uintptr_t)0x123450ULL) | 0x3ULL;
         atomic_store_explicit((_Atomic(uintptr_t) *)&nonCsetTarget->header,
                               fakeFwd, memory_order_relaxed);
@@ -5291,8 +5300,9 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
         assert(atomic_load_explicit(&helixHeap.regions[matR].bitmapState,
                                     memory_order_relaxed) == HELIX_BM_FULL);
         assert(holder->next == nonCsetTarget);
-        assert(atomic_load_explicit((_Atomic(uintptr_t) *)&nonCsetTarget->header,
-                                    memory_order_relaxed) == fakeFwd);
+        assert(
+            atomic_load_explicit((_Atomic(uintptr_t) *)&nonCsetTarget->header,
+                                 memory_order_relaxed) == fakeFwd);
         if (currentMutatorThread != NULL) {
             assert(currentMutatorThread->satb.count == 0);
         }
@@ -5302,8 +5312,14 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
     int status = 0;
     pid_t waited = waitpid(pid, &status, 0);
     assert(waited == pid);
-    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) { fprintf(stderr, "child failed: exited=%d code=%d signaled=%d sig=%d\n", WIFEXITED(status), WEXITSTATUS(status), WIFSIGNALED(status), WTERMSIG(status)); abort(); }
-    printf("  PASS (materializing reset, non-CSet 0b11 ignored, satb cleared)\n");
+    if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+        fprintf(stderr, "child failed: exited=%d code=%d signaled=%d sig=%d\n",
+                WIFEXITED(status), WEXITSTATUS(status), WIFSIGNALED(status),
+                WTERMSIG(status));
+        abort();
+    }
+    printf(
+        "  PASS (materializing reset, non-CSet 0b11 ignored, satb cleared)\n");
 }
 #endif
 

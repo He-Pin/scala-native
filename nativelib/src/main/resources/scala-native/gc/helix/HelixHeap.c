@@ -39,7 +39,6 @@ scalanative_throwOutOfMemoryErrorFallback(void);
 
 HelixHeap helixHeap;
 
-
 static size_t getMemoryLimit(void) {
     size_t mem = getMemorySize();
     if (mem == 0) {
@@ -156,13 +155,13 @@ static void commitMetadataRange(void *base, size_t byteOff, size_t byteLen,
 }
 
 static void commitBitmapRegionRange(const HelixHeap *heap,
-                                    const HelixBitmap *bm,
-                                    uint32_t startRegion, uint32_t regionCount,
-                                    const char *what) {
+                                    const HelixBitmap *bm, uint32_t startRegion,
+                                    uint32_t regionCount, const char *what) {
     if (bm->words == NULL || regionCount == 0) {
         return;
     }
-    size_t granulesPerRegion = heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
+    size_t granulesPerRegion =
+        heap->regionSize >> HELIX_BITMAP_GRANULARITY_SHIFT;
     size_t startGranule = (size_t)startRegion * granulesPerRegion;
     size_t endGranule = startGranule + (size_t)regionCount * granulesPerRegion;
     size_t startWord = startGranule >> 6;
@@ -191,10 +190,9 @@ static void commitCoreMetadataRange(HelixHeap *heap, uint32_t startRegion,
     if (regionCount == 0) {
         return;
     }
-    commitMetadataRange((void *)heap->regions,
-                        (size_t)startRegion * sizeof(HelixRegion),
-                        (size_t)regionCount * sizeof(HelixRegion),
-                        "region descriptor table");
+    commitMetadataRange(
+        (void *)heap->regions, (size_t)startRegion * sizeof(HelixRegion),
+        (size_t)regionCount * sizeof(HelixRegion), "region descriptor table");
     commitMetadataRange((void *)heap->csetTable, (size_t)startRegion,
                         (size_t)regionCount, "cset table");
     commitCardRegionRange(heap, heap->cardTable, startRegion, regionCount,
@@ -236,10 +234,9 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
         size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
         size_t startSpan = (size_t)startRegion * spansPerRegion;
         size_t spanCount = (size_t)regionCount * spansPerRegion;
-        commitMetadataRange((void *)heap->spanQueueState,
-                            startSpan * sizeof(_Atomic(uint16_t)),
-                            spanCount * sizeof(_Atomic(uint16_t)),
-                            "span queue state");
+        commitMetadataRange(
+            (void *)heap->spanQueueState, startSpan * sizeof(_Atomic(uint16_t)),
+            spanCount * sizeof(_Atomic(uint16_t)), "span queue state");
     }
     commitCardRegionRange(heap, heap->oldDeltaCards, startRegion, regionCount,
                           sizeof(uint8_t), "old delta cards");
@@ -730,6 +727,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         atomic_load_explicit(&heap->youngGcActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ||
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_relaxed) ||
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_relaxed) ||
         atomic_load_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
             memory_order_relaxed) != 0 ||
@@ -743,11 +741,12 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngGcActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGcActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->oldGroupEvacActive, false,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->currentOldGroup, -1, memory_order_relaxed);
     atomic_store_explicit(&heap->evacAbortState, 0, memory_order_relaxed);
-    atomic_store_explicit(
-        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active, 0,
-        memory_order_relaxed);
+    atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+                          0, memory_order_relaxed);
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
         memory_order_relaxed);
@@ -897,8 +896,7 @@ bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions) {
     // regions on freeListHead or advancing committedRegions.
     mutex_lock(&heap->metadataLock);
     commitCoreMetadataRange(heap, cur, add);
-    if (atomic_load_explicit(&heap->youngMetadataReady,
-                             memory_order_acquire)) {
+    if (atomic_load_explicit(&heap->youngMetadataReady, memory_order_acquire)) {
         commitYoungMetadataRange(heap, cur, add);
     }
     if (atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire)) {
@@ -1355,7 +1353,8 @@ void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
         heap->activeReclaimClearOld = clearOldTables;
         heap->taskLimit = count;
         atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
-        helix_dispatchTaskLocked(heap, HELIX_TASK_RECLAIM_REGIONS, count, false);
+        helix_dispatchTaskLocked(heap, HELIX_TASK_RECLAIM_REGIONS, count,
+                                 false);
         heap->activeReclaimIds = NULL;
         heap->activeReclaimCount = 0U;
         mutex_unlock(&heap->taskDispatchLock);
