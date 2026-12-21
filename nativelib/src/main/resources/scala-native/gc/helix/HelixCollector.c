@@ -1540,17 +1540,11 @@ static void workerYoungEvac(HelixHeap *heap) {
         if (end > totalCards)
             end = totalCards;
         for (size_t c = start; c < end;) {
-            if ((c & 7U) == 0U && c + 8U <= end) {
-                uint64_t w;
-                memcpy(&w, &heap->cardSnapshot[c], sizeof(uint64_t));
-                if (w == 0ULL) {
-                    c += 8U;
-                    continue;
-                }
-            }
-            if (heap->cardSnapshot[c] == 0) {
-                c++;
-                continue;
+            // Layer 1: SIMD clean-card skip (NEON 16B / AVX2 32B / SSE2 16B /
+            // portable 8B scalar fallback).
+            c = HelixSimd_FindNextDirtyCard(heap->cardSnapshot, c, end);
+            if (c >= end) {
+                break;
             }
 
             uintptr_t cardStart = HelixHeap_AddrForCard(heap, c);
@@ -1579,6 +1573,28 @@ static void workerYoungEvac(HelixHeap *heap) {
                 memset(&heap->cardSnapshot[c], 0, skipEnd - c);
                 c = skipEnd;
                 continue;
+            }
+            // Layer 3: Truncate unallocated region tail above r->top (skip
+            // humongous regions, whose r->top always spans the full region).
+            // Concurrent mutator writes land in cardTable, not cardSnapshot,
+            // and r->top grows monotonically while active.
+            if (st != HELIX_REGION_HUMONGOUS_START &&
+                st != HELIX_REGION_HUMONGOUS_CONT) {
+                uintptr_t rBase =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+                uintptr_t rTop = atomic_load_explicit(
+                    &heap->regions[rIdx].top, memory_order_acquire);
+                size_t usedBytes = (rTop > rBase) ? (size_t)(rTop - rBase) : 0U;
+                size_t usedCards =
+                    (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+                size_t topCard = (size_t)rIdx * cardsPerRegion + usedCards;
+                if (c >= topCard) {
+                    size_t regionEndCard = ((size_t)rIdx + 1U) * cardsPerRegion;
+                    size_t skipEnd = regionEndCard < end ? regionEndCard : end;
+                    memset(&heap->cardSnapshot[c], 0, skipEnd - c);
+                    c = skipEnd;
+                    continue;
+                }
             }
             if (UNLIKELY(atomic_load_explicit(&heap->regions[rIdx].bitmapState,
                                               memory_order_acquire) !=
