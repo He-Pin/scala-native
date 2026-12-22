@@ -1471,7 +1471,11 @@ private[codegen] abstract class AbstractCodeGen(
       mn == "scalanative_GC_helix_load_barrier_fast"
 
   private def isHelixColdSlowPathSymbol(mn: String): Boolean =
-    isHelixVoidSlowPathSymbol(mn) || isHelixLvbSlowPathSymbol(mn)
+    isHelixVoidSlowPathSymbol(mn) ||
+      isHelixLvbSlowPathSymbol(mn) ||
+      mn == "scalanative_GC_safepoint_slow" ||
+      mn == "scalanative_GC_alloc_large" ||
+      mn == "scalanative_GC_yield"
 
   private def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isHelixVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
@@ -1512,6 +1516,7 @@ private[codegen] abstract class AbstractCodeGen(
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
     if (isDecl && isHelixColdSlowPathSymbol(mn)) {
       add(ir.AttributeKind.Cold)
+      add(ir.AttributeKind.NoInline)
     }
     if (isDecl && helixDirectStatepointEnabled && helixGcLeafCallees.contains(mn)) {
       fn += ir.Attribute.Str("gc-leaf-function", "")
