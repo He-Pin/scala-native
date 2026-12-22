@@ -971,6 +971,13 @@ private[codegen] abstract class AbstractCodeGen(
   private var spLocalDerivedVal = mutable.LongMap.empty[ir.Value]
   private val spElemAs1 = mutable.LongMap.empty[ir.Value]
   private val spElemNonMemOnly = mutable.LongMap.empty[Boolean]
+  private val spDeferredCastCandidates = mutable.LongMap.empty[Boolean]
+  private val spDeferredCastAs1 = mutable.LongMap.empty[ir.Value]
+  private def isColdBarrierCallee(ptr: nir.Val): Boolean = ptr match {
+    case nir.Val.Global(m: nir.Global.Member, _) =>
+      helix.isColdSlowPathSymbol(mangled(m))
+    case _ => false
+  }
 
   private def spElemAs1OrValue(ptr: nir.Val): ir.Value = ptr match {
     case nir.Val.Local(pid, nir.Type.Ptr) if inDirectStatepointFn =>
@@ -980,30 +987,97 @@ private[codegen] abstract class AbstractCodeGen(
 
   private def spComputeElemNonMemOnly(cfg: CFG): Unit = {
     spElemNonMemOnly.clear()
+    spDeferredCastCandidates.clear()
     val defBlock = mutable.LongMap.empty[Int]
     val defIdx = mutable.LongMap.empty[Int]
+    val convDefBlock = mutable.LongMap.empty[Int]
+    val convDefIdx = mutable.LongMap.empty[Int]
+    val blockFirstCallIdx = new Array[Int](cfg.all.size)
+    val blockLastCallIdx = new Array[Int](cfg.all.size)
     var bIdx = 0
     while (bIdx < cfg.all.size) {
       val b = cfg.all(bIdx)
+      var firstCall = Int.MaxValue
+      var lastCall = -1
       var i = 0
       while (i < b.insts.size) {
         b.insts(i) match {
           case nir.Inst.Let(id, _: nir.Op.Elem, _) =>
             defBlock(id.id) = bIdx
             defIdx(id.id) = i
+          case nir.Inst.Let(
+                id,
+                nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, nir.Val.Local(_, srcTy)),
+                _
+              ) if isRefKindLocal(srcTy) =>
+            convDefBlock(id.id) = bIdx
+            convDefIdx(id.id) = i
+            spDeferredCastCandidates(id.id) = true
+          case nir.Inst.Let(_, _: nir.Op.Call, _) =>
+            if (firstCall == Int.MaxValue) firstCall = i
+            lastCall = i
           case _ => ()
         }
         i += 1
       }
+      blockFirstCallIdx(bIdx) = firstCall
+      blockLastCallIdx(bIdx) = lastCall
       bIdx += 1
     }
-    if (defBlock.isEmpty) return
+    if (defBlock.isEmpty && convDefBlock.isEmpty) return
+
+    val elemSeenColdBarrier = mutable.LongMap.empty[Boolean]
+    val convSeenColdBarrier = mutable.LongMap.empty[Boolean]
+    val elemBadForDefer = mutable.LongMap.empty[Boolean]
+    val convBadForDefer = mutable.LongMap.empty[Boolean]
 
     def markNonMem(v: nir.Val): Unit = v match {
-      case nir.Val.Local(id, _) if defBlock.contains(id.id) =>
-        spElemNonMemOnly(id.id) = true
+      case nir.Val.Local(id, _) =>
+        if (defBlock.contains(id.id)) {
+          spElemNonMemOnly(id.id) = true
+          elemBadForDefer(id.id) = true
+        }
+        if (convDefBlock.contains(id.id)) {
+          convBadForDefer(id.id) = true
+        }
       case nir.Val.StructValue(vs) => vs.foreach(markNonMem)
       case nir.Val.ArrayValue(_, vs) => vs.foreach(markNonMem)
+      case _ => ()
+    }
+
+    def checkColdBarrierArg(v: nir.Val, useBlock: Int, useIdx: Int, lastCallIdxInBlock: Int): Unit = v match {
+      case nir.Val.Local(id, _) =>
+        val eb = defBlock.getOrElse(id.id, -1)
+        if (eb >= 0) {
+          elemSeenColdBarrier(id.id) = true
+          val dIdx = defIdx(id.id)
+          val sameBlockSafe = eb == useBlock && lastCallIdxInBlock < dIdx
+          val predSafe =
+            eb != useBlock &&
+              cfg.all(useBlock).inEdges.size == 1 &&
+              cfg.all(useBlock).inEdges(0).from.eq(cfg.all(eb)) &&
+              blockLastCallIdx(eb) < dIdx &&
+              lastCallIdxInBlock < 0
+          if (!sameBlockSafe && !predSafe) {
+            elemBadForDefer(id.id) = true
+            spElemNonMemOnly(id.id) = true
+          }
+        }
+        val cb = convDefBlock.getOrElse(id.id, -1)
+        if (cb >= 0) {
+          convSeenColdBarrier(id.id) = true
+          val dIdx = convDefIdx(id.id)
+          val sameBlockSafe = cb == useBlock && lastCallIdxInBlock < dIdx
+          val predSafe =
+            cb != useBlock &&
+              cfg.all(useBlock).inEdges.size == 1 &&
+              cfg.all(useBlock).inEdges(0).from.eq(cfg.all(cb)) &&
+              blockLastCallIdx(cb) < dIdx &&
+              lastCallIdxInBlock < 0
+          if (!sameBlockSafe && !predSafe) {
+            convBadForDefer(id.id) = true
+          }
+        }
       case _ => ()
     }
 
@@ -1012,6 +1086,7 @@ private[codegen] abstract class AbstractCodeGen(
         val db = defBlock.getOrElse(id.id, -1)
         if (db >= 0 && (db != bIdx || hasCallBetween)) {
           spElemNonMemOnly(id.id) = true
+          elemBadForDefer(id.id) = true
         }
       case _ => ()
     }
@@ -1055,7 +1130,11 @@ private[codegen] abstract class AbstractCodeGen(
                 indexes.foreach(markNonMem)
               case nir.Op.Call(_, ptr, args) =>
                 markNonMem(ptr)
-                args.foreach(markNonMem)
+                if (isColdBarrierCallee(ptr)) {
+                  args.foreach(a => checkColdBarrierArg(a, bIdx, i, lastCallIdx))
+                } else {
+                  args.foreach(markNonMem)
+                }
                 lastCallIdx = i
               case nir.Op.Bin(_, _, l, r) =>
                 markNonMem(l); markNonMem(r)
@@ -1116,6 +1195,13 @@ private[codegen] abstract class AbstractCodeGen(
         i += 1
       }
       bIdx += 1
+    }
+    spDeferredCastCandidates.clear()
+    elemSeenColdBarrier.foreach { case (id, _) =>
+      if (!elemBadForDefer.contains(id)) spDeferredCastCandidates(id) = true
+    }
+    convSeenColdBarrier.foreach { case (id, _) =>
+      if (!convBadForDefer.contains(id)) spDeferredCastCandidates(id) = true
     }
   }
   private var spCurrentRef = mutable.LongMap.empty[ir.Value]
@@ -2679,6 +2765,8 @@ private[codegen] abstract class AbstractCodeGen(
         spNirRefPhis.clear()
         spElemAs1.clear()
         spElemNonMemOnly.clear()
+        spDeferredCastCandidates.clear()
+        spDeferredCastAs1.clear()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -3168,7 +3256,9 @@ private[codegen] abstract class AbstractCodeGen(
           if (inDirectStatepointFn) {
             spElemAs1(id.id) = ir.Value.local(tmp)
           }
-          if (!inDirectStatepointFn || spElemNonMemOnly.contains(id.id)) {
+          if (inDirectStatepointFn && spDeferredCastCandidates.contains(id.id)) {
+            spDeferredCastAs1(id.id) = ir.Value.local(tmp)
+          } else if (!inDirectStatepointFn || spElemNonMemOnly.contains(id.id)) {
             functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(tmp), types.ptr, result())
           }
           if (inDirectStatepointFn) {
@@ -3197,6 +3287,17 @@ private[codegen] abstract class AbstractCodeGen(
           align = ir.Alignment(platform.sizeOfPtr)
         )
         dbgLocalVariable(inst.id, ty)(inst.pos, inst.scopeId)
+
+      case nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, v)
+          if inDirectStatepointFn && spDeferredCastCandidates.contains(id.id) =>
+        val srcVal = value(v)
+        val srcTy = functionBuilder.typeOf(srcVal)
+        if (srcTy != types.ptr && types.isPointer(srcTy)) {
+          spDeferredCastAs1(id.id) = srcVal
+        } else {
+          functionBuilder.cast(castOp(nir.Conv.Bitcast, v.ty, nir.Type.Ptr), srcVal, types.ptr, result())
+        }
+        genDbgLine(inst.pos, inst.scopeId)
 
       case _ =>
         val opRes = result()
@@ -3262,7 +3363,11 @@ private[codegen] abstract class AbstractCodeGen(
             paramAttrs(i) = referenceAttrs(refty).raw
           case _ => paramAttrs(i) = ir.AttributeSetId.Empty.raw
         }
-        val rawArg = value(arg)
+        val rawArg = arg match {
+          case nir.Val.Local(aid, _) if inDirectStatepointFn =>
+            spDeferredCastAs1.getOrElse(aid.id, value(arg))
+          case _ => value(arg)
+        }
         val paramTys = types.functionType(fnTy).params
         values(i) =
           (if (helixStatepointEnabled && i < paramTys.length)
