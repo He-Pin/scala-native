@@ -18,11 +18,11 @@
 
 ---
 
-## 2. Helix GC 5-Layer Formal & Quantitative Verification Gate
+## 2. Helix GC 6-Layer Formal & Quantitative Verification Gate
 
-Qualitative formal proofs (standard Lean safety invariants and non-deterministic TLA+) catch **correctness / safety** bugs (dangling pointers, lost dirty cards, deadlocks), but are blind to **parallel work-span skew / multi-core stragglers** (e.g., 1 worker swallowing a 16 MB Humongous array while 15 cores sit idle) and **multi-cycle adaptive pacing collapses**.
+Qualitative formal proofs (standard Lean safety invariants and non-deterministic TLA+) catch **correctness / safety** bugs (dangling pointers, lost dirty cards, deadlocks), but are blind to **parallel work-span skew / multi-core stragglers** (e.g., 1 worker swallowing a 16 MB Humongous array while 15 cores sit idle), **multi-cycle adaptive pacing collapses**, and **C11/ARMv8 weak-memory reorderings** on lock-free atomics.
 
-Any change touching Helix GC concurrency protocols, barriers, card/region parallel cursors, work queues, preemption, pacing, grouping, or scheduling **must pass all 5 layers** before landing:
+Any change touching Helix GC concurrency protocols, barriers, card/region parallel cursors, work queues, preemption, pacing, grouping, or scheduling **must pass all 6 layers** before landing:
 
 ### Layer 1 — Qualitative Concurrency Safety (Unbounded Lean 4 + Apalache TLA+)
 - **Lean 4.19.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.lean` & `HelixPinRescue.lean`)**:
@@ -59,12 +59,13 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
   - `scripts/check-helix-mca.sh`: compiles Helix's 5 hottest SIMD/SWAR/write-barrier kernels under `target/Debug/formal-runs/mca/`, always verifies single-open/single-close MCA regions (no tail-duplicated `LLVM-MCA-END`), hardware SIMD emission (ARM64 NEON; x86_64 SSE2 + AVX2) & instruction-count budgets, and runs cycle-accurate `llvm-mca` IPC & `Block RThroughput` floors whenever `llvm-mca` is installed.
 - **Required Verification Commands**:
   ```bash
-  # 1. Full 5-layer formal + quantitative + microarchitecture gate (Lean 4 + Z3 + Layer 5 + Roofline/MCA + Apalache)
+  # 1. Full 6-layer formal + quantitative + microarchitecture + GenMC gate
   ./scripts/check-helix-formal.sh          # or --quick for fast iteration
   ./scripts/check-helix-workspan.py        # standalone Layer 3 Z3 + 5-topology gate
   ./scripts/check-helix-pacing.py          # standalone Layer 5 Pacing DES + Hypothesis gate
   ./scripts/check-helix-roofline.py        # standalone Roofline + host offsetof cache-line gate
   ./scripts/check-helix-mca.sh             # standalone SIMD/instruction-budget + optional llvm-mca gate
+  ./scripts/check-helix-genmc.sh           # standalone Layer 6 GenMC RC11 + ARMv8 DPOR gate
 
   # 2. C unit & concurrency test suite (default + ASan + UBSan + TSan + compact)
   TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
@@ -86,10 +87,22 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 - **Hypothesis Stateful Fuzzer Gate C**:
   - `RuleBasedStateMachine` explores randomized survival jumps, proportional allocation bursts, Humongous injections, Old death waves, and pin-rescue recycled-gap cycles across `32 MB .. 128 GB` (including fixed-cap large heaps), asserting region accounting conservation, tenuring bounds, grouping feasibility, `oldTriggerMinRegions <= committed - reserveR - 2` (whenever `committed > reserveR + 2` and `oldTriggerMinRegions > 0`), zero proactive gap thrashing, zero unjustified Full-STW collapse under provisioned live sets (`<= 55%` live and `<= 25%` pinned), and non-vacuous coverage telemetry.
 
+### Layer 6 — GenMC RC11 & ARMv8 DPOR Lock-Free Weak-Memory Verification
+- **Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`) & Runner (`scripts/check-helix-genmc.sh`)**:
+  - Exhaustively model-checks 5 C11 lock-free weak-memory kernels mirroring exact production Helix memory orders under **both `--rc11` and `--arm8`** Dynamic Partial Order Reduction (auto-detecting native `genmc` or Docker `genmc/genmc:latest`, wired as step `[4c/5]` of `scripts/check-helix-formal.sh`; pass `REQUIRE_GENMC=1` to fail-closed in CI environments):
+    1. `span_queue_dpor.c`: Green Tea `spanQueueState` (`IDLE -> SINGLE|rep -> MULTI`), `liveBitmap` (`seq_cst`), acquire-fence diff, non-atomic `scannedBitmap` race freedom, and Dekker post-release relaxed re-check (`HelixOldMark.c`, `HelixSimd.h`).
+    2. `two_gear_cursor_dpor.c`: Two-Gear monotonic CAS card cursor exact-once active coverage, zero empty-region/tail reads, and non-atomic data-race freedom (`HelixYoungGC.c`, `HelixOldMark.c`).
+    3. `bitmap_materialize_dpor.c`: `HelixRegion.bitmapState` (`ANCHORS_ONLY -> MATERIALIZING -> FULL`) exclusive materialization and `HelixBitmap_TestRelaxed` visibility (`HelixHeap.c`, `HelixOldMark.c`).
+    4. `futex_sync_dpor.c`: Linux `g_helixResumeEpoch` / `g_helixResumeWaiters` `FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` zero-lost-wakeup and post-`EAGAIN` `stopThreads == false` visibility proof (`HelixSynchronizer.c`).
+    5. `evac_abort_dpor.c`: Dual-domain striped copier quiesce Dekker protocol (`evacStripe` + `evacAbortState`) proving zero post-quiesce forwarding and race-free To-Space payload publication (`HelixCollector.c`, `HelixObject.h`).
+  - **Gate A (Negative Self-Tests)**: Every kernel MUST fail with a recognized GenMC safety/race/assertion error under `-DHELIX_GENMC_BROKEN_MODEL=1` (rejecting Docker/compile failures as errors).
+  - **Gate B (Production Proofs)**: Every kernel MUST complete without `--unroll` truncation with `No errors were detected`, zero `Warning: Unordered writes!`, and `> 0` complete executions explored under both RC11 and ARMv8.
+
 ### Isolated Formal Toolchain Paths (Do Not Pollute Global Environment)
 - Lean `4.19.0`: `target/Debug/formal-tools/lean-extract/lean-4.19.0-*/bin/lean`
 - Apalache `0.63.0` (requires Java 21+): `target/Debug/formal-tools/apalache-extract/apalache-0.63.0/bin/apalache-mc`
 - Z3 + Hypothesis Python venv: `target/Debug/formal-tools/z3-venv/bin/python`
+- GenMC `0.20.0` (RC11/ARMv8 DPOR): native `genmc` or Docker `genmc/genmc:latest`
 
 ---
 

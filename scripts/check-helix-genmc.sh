@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
+#
+# Exhaustively verifies Helix GC's 5 lock-free C11 weak-memory microkernels
+# under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
+#   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
+#     rejected by GenMC with a concrete safety/race/assertion failure (never a
+#     docker or compilation error), proving every microkernel is non-vacuous.
+#   - Gate B (Production Weak-Memory Proofs): Exact production C11 memory
+#     orders MUST pass with 0 errors and > 0 complete executions explored (no
+#     default `--unroll` cap, avoiding silent loop truncation).
+#
+# Execution backend (auto-detected):
+#   1. Native `genmc` binary (`GENMC_BIN` or on `PATH`), OR
+#   2. Official Docker image `genmc/genmc` (`GENMC_DOCKER_IMAGE`, default
+#      `genmc/genmc:latest`).
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GENMC_DIR="$ROOT/nativelib/src/test/formal/helix/genmc"
+GENMC_TMP_DIR="$ROOT/target/Debug/formal-runs/genmc"
+GENMC_DOCKER_IMAGE="${GENMC_DOCKER_IMAGE:-genmc/genmc:latest}"
+if [[ -n "${GENMC_MODEL:-}" ]]; then
+  GENMC_MODELS="${GENMC_MODEL}"
+else
+  GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}"
+fi
+# Omit `--unroll` by default so GenMC's spin-assume verifies unbounded loops
+# without risk of silent loop-unroll truncation (optional override via env).
+UNROLL_LIMIT="${GENMC_UNROLL:-}"
+REQUIRE_GENMC="${REQUIRE_GENMC:-0}"
+
+KERNELS=(
+  "span_queue_dpor.c"
+  "two_gear_cursor_dpor.c"
+  "bitmap_materialize_dpor.c"
+  "futex_sync_dpor.c"
+  "evac_abort_dpor.c"
+)
+
+# Resolve GenMC runner backend (native binary or Docker image).
+BACKEND=""
+DOCKER_PLATFORM_ARGS=()
+GENMC_BIN="${GENMC_BIN:-$(command -v genmc 2>/dev/null || true)}"
+if [[ -n "$GENMC_BIN" && -x "$GENMC_BIN" ]]; then
+  BACKEND="native"
+elif command -v docker >/dev/null 2>&1 && docker image inspect "$GENMC_DOCKER_IMAGE" >/dev/null 2>&1; then
+  BACKEND="docker"
+  IMG_ARCH="$(docker image inspect --format '{{.Architecture}}' "$GENMC_DOCKER_IMAGE" 2>/dev/null || true)"
+  if [[ "$IMG_ARCH" == "amd64" ]]; then
+    DOCKER_PLATFORM_ARGS=(--platform linux/amd64)
+  fi
+fi
+
+if [[ -z "$BACKEND" ]]; then
+  if [[ "$REQUIRE_GENMC" == "1" ]]; then
+    echo "ERROR: GenMC not found (neither native 'genmc' nor Docker image '$GENMC_DOCKER_IMAGE')." >&2
+    exit 1
+  fi
+  echo "=== [Layer 6] GenMC RC11/ARMv8 DPOR Gate (Optional — Not Installed) ==="
+  echo "  [INFO] Install native 'genmc' or run 'docker pull genmc/genmc' (or set REQUIRE_GENMC=1 to fail-closed)."
+  exit 0
+fi
+
+run_genmc() {
+  local model="$1"
+  local kernel_file="$2"
+  shift 2
+  local extra_cflags=("$@")
+  local flags=(
+    "--${model}"
+    "--disable-estimation"
+  )
+  if [[ -n "$UNROLL_LIMIT" ]]; then
+    flags+=("--unroll=${UNROLL_LIMIT}")
+  fi
+  flags+=("--" "-std=c11")
+  if [[ ${#extra_cflags[@]} -gt 0 ]]; then
+    flags+=("${extra_cflags[@]}")
+  fi
+  if [[ "$BACKEND" == "native" ]]; then
+    mkdir -p "$GENMC_TMP_DIR"
+    TMPDIR="$GENMC_TMP_DIR" "$GENMC_BIN" "${flags[@]}" "$GENMC_DIR/$kernel_file"
+  else
+    docker run --rm ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"} \
+      -v "$GENMC_DIR:/work:ro" \
+      "$GENMC_DOCKER_IMAGE" \
+      genmc "${flags[@]}" "/work/$kernel_file"
+  fi
+}
+
+echo "=== [Layer 6] GenMC DPOR Weak-Memory Gate (backend=${BACKEND}, models=${GENMC_MODELS}) ==="
+if [[ "$BACKEND" == "native" ]]; then
+  "$GENMC_BIN" --version | sed 's/^/  /'
+else
+  docker run --rm ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"} \
+    "$GENMC_DOCKER_IMAGE" genmc --version | sed 's/^/  /'
+fi
+
+for model in $GENMC_MODELS; do
+  model_upper="$(printf '%s' "$model" | tr '[:lower:]' '[:upper:]')"
+  echo ""
+  echo "=== [GenMC/${model_upper} Gate A] Negative Self-Tests (-DHELIX_GENMC_BROKEN_MODEL=1 MUST FAIL) ==="
+  for k in "${KERNELS[@]}"; do
+    set +e
+    out="$(run_genmc "$model" "$k" -DHELIX_GENMC_BROKEN_MODEL=1 2>&1)"
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: $k with BROKEN_MODEL unexpectedly PASSED!" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    err_line="$(printf '%s\n' "$out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Error: Deadlock!|Error: Liveness|Assertion violation:" || true)"
+    if [[ -z "$err_line" ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: $k failed without a recognized GenMC safety/race error (rc=$rc; check compiler/docker error)!" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    echo "  [Self-Test PASS] $k -> rejected broken model ($err_line)"
+  done
+
+  echo ""
+  echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
+  for k in "${KERNELS[@]}"; do
+    set +e
+    out="$(run_genmc "$model" "$k" 2>&1)"
+    rc=$?
+    set -e
+    if [[ "$rc" -ne 0 ]] || ! printf '%s\n' "$out" | grep -q "No errors were detected"; then
+      echo "FAIL [Gate B/${model_upper}]: $k failed under GenMC --${model} (rc=$rc)!" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    exec_count="$(printf '%s\n' "$out" | sed -nE 's/^Number of complete executions explored:[[:space:]]*([0-9]+).*/\1/p' | head -n 1)"
+    if [[ -z "$exec_count" || "$exec_count" -le 0 ]]; then
+      echo "FAIL [Gate B/${model_upper}]: $k explored 0 complete executions (vacuous pass)!" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    if printf '%s\n' "$out" | grep -q "Warning: Unordered writes!"; then
+      echo "FAIL [Gate B/${model_upper}]: $k emitted unexpected GenMC 'Warning: Unordered writes!'!" >&2
+      echo "$out" >&2
+      exit 1
+    fi
+    wall_time="$(printf '%s\n' "$out" | sed -nE 's/^Total wall-clock time:[[:space:]]*(.*)$/\1/p' | head -n 1)"
+    echo "  [PASS] $k -> 0 errors (${exec_count} complete ${model_upper} executions in ${wall_time:-?})"
+  done
+done
+
+echo ""
+echo "ALL HELIX GC LAYER-6 GENMC (${GENMC_MODELS}) DPOR WEAK-MEMORY GATES PASSED."

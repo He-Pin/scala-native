@@ -21,12 +21,13 @@ while [[ $# -gt 0 ]]; do
       cat <<'USAGE'
 Usage: scripts/check-helix-formal.sh [--quick | --lean-only]
 
-Verifies Helix GC's 5-layer formal safety & quantitative verification gates:
+Verifies Helix GC's 6-layer formal safety & quantitative verification gates:
   1. Lean 4.19.0 unbounded inductive safety proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, zero sorry)
   2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
   3. Z3 SMT adversarial topology counterexample search & 5-topology simulator (check-helix-workspan.py)
   4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
   4b. Layer 4 Microarchitectural Roofline / Cache-Line ABI & Hot-Path SIMD/MCA gates (check-helix-roofline.py, check-helix-mca.sh)
+  4c. Layer 6 GenMC RC11/ARMv8 DPOR weak-memory verification on lock-free C11 microkernels (check-helix-genmc.sh)
   5. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
      - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
@@ -62,6 +63,7 @@ WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
 MCA_SH_GATE="$ROOT/scripts/check-helix-mca.sh"
+GENMC_SH_GATE="$ROOT/scripts/check-helix-genmc.sh"
 
 # --- Locate Lean 4.19.0 ---
 if [[ -z "${LEAN_BIN:-}" ]]; then
@@ -176,6 +178,18 @@ echo "=== [4b/5] Microarchitecture Roofline, Cache-Line ABI & Hot-Path SIMD/MCA 
 "$FORMAL_PY" "$ROOFLINE_PY_GATE"
 PYTHON="$FORMAL_PY" "$MCA_SH_GATE"
 
+echo "=== [4c/5] Layer 6 GenMC RC11/ARMv8 DPOR Weak-Memory Gate ==="
+GENMC_RAN=0
+if [[ -n "${GENMC_BIN:-}" && -x "${GENMC_BIN:-}" ]] || command -v genmc >/dev/null 2>&1 || \
+   (command -v docker >/dev/null 2>&1 && docker image inspect "${GENMC_DOCKER_IMAGE:-genmc/genmc:latest}" >/dev/null 2>&1); then
+  GENMC_RAN=1
+fi
+if [[ "$MODE" == "quick" ]]; then
+  GENMC_MODELS="${GENMC_MODELS:-rc11}" "$GENMC_SH_GATE"
+else
+  GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}" "$GENMC_SH_GATE"
+fi
+
 # --- Check Java >= 21 for Apalache 0.63.0 ---
 if ! command -v java >/dev/null 2>&1; then
   echo "ERROR: Java 21+ is required to run Apalache 0.63.0." >&2
@@ -260,4 +274,8 @@ if [[ "$MODE" == "quick" ]]; then
     "$PIN_TLA_SPEC"
 fi
 
-echo "ALL HELIX GC 5-LAYER FORMAL SAFETY & QUANTITATIVE WORK-SPAN/PACING CHECKS PASSED."
+if [[ "$GENMC_RAN" -eq 1 ]]; then
+  echo "ALL HELIX GC 6-LAYER FORMAL SAFETY, QUANTITATIVE & WEAK-MEMORY CHECKS PASSED."
+else
+  echo "HELIX GC LAYERS 1-5 PASSED (Layer 6 GenMC skipped — install genmc or 'docker pull genmc/genmc', or pass REQUIRE_GENMC=1 to fail-closed)."
+fi
