@@ -8,12 +8,79 @@
 #include "HelixHeapInternal.h"
 #include "shared/Log.h"
 #ifndef _WIN32
+#include "shared/MemoryInfo.h"
 #include <sys/mman.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
+#ifdef __linux__
+#include "shared/MemoryMap.h"
+#include <errno.h>
+#endif
+
+#if defined(__linux__)
+// Runtime probe for anonymous-page zeroing semantics of Linux MADV_DONTNEED.
+// Bare-metal Linux zeroes private anonymous pages on MADV_DONTNEED, allowing
+// Helix to reset `r->dirtyLimit = base` and skip user-space re-zeroing on
+// reuse. However, Linux translation/sandbox layers (e.g. Rosetta-for-Linux,
+// QEMU-user, gVisor) can return 0 from MADV_DONTNEED without discarding page
+// contents; clearing `dirtyLimit` there leaves stale object/forwarding words
+// across TLAB boundaries and corrupts the heap. Probe a 2-page mapping once
+// lazily outside `regionLock` on first decay and fall back to MUZZY semantics
+// (preserving `dirtyLimit`) if pages are not actually zeroed.
+static bool helixLinuxMadvDontNeedZeroes(void) {
+    static _Atomic(int) cached = 0; // 0 = unprobed, 1 = zeroes, -1 = preserves
+    int state = atomic_load_explicit(&cached, memory_order_acquire);
+    if (LIKELY(state != 0)) {
+        return state > 0;
+    }
+    int savedErrno = errno;
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize < sizeof(uint64_t)) {
+        pageSize = 4096U;
+    }
+    size_t probeSize = pageSize * 2U;
+    void *probe = (void *)memoryMap(probeSize);
+    if (probe == NULL) {
+        errno = savedErrno;
+        return false; // Fail-closed without caching transient mmap failure.
+    }
+    volatile uint64_t *words = (volatile uint64_t *)probe;
+    size_t pageWords = pageSize / sizeof(uint64_t);
+    size_t lastIdx = (probeSize / sizeof(uint64_t)) - 1U;
+    words[0] = 0xDEADBEEFCAFEBABEULL;
+    words[pageWords - 1U] = 0x0123456789ABCDEFULL;
+    words[pageWords] = 0xFEDCBA9876543210ULL;
+    words[lastIdx] = 0xCAFEBABEDEADBEEFULL;
+    int rc = madvise(probe, probeSize, MADV_DONTNEED);
+    bool zeroes =
+        (rc == 0 && words[0] == 0ULL && words[pageWords - 1U] == 0ULL &&
+         words[pageWords] == 0ULL && words[lastIdx] == 0ULL);
+    (void)memoryUnmap(probe, probeSize);
+    if (rc != 0) {
+        // Transient madvise error (e.g. ENOMEM/EAGAIN): fail-closed without
+        // permanently poisoning `cached`.
+        errno = savedErrno;
+        return false;
+    }
+    int desired = zeroes ? 1 : -1;
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&cached, &expected, desired,
+                                                memory_order_acq_rel,
+                                                memory_order_acquire)) {
+        if (!zeroes) {
+            GC_LOG_WARN("Helix GC: MADV_DONTNEED did not zero anonymous pages; "
+                        "preserving dirtyLimit for safe reuse");
+        }
+        errno = savedErrno;
+        return zeroes;
+    }
+    errno = savedErrno;
+    return expected > 0;
+}
 #endif
 
 // =============================================================================
@@ -59,24 +126,58 @@ static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
         return;
     }
     size_t len = (size_t)(dirty - base);
+#ifndef _WIN32
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize > 1U) {
+        len = Helix_AlignUp(len, pageSize);
+        if (len > heap->regionSize) {
+            len = heap->regionSize;
+        }
+    }
+#endif
 #if defined(__linux__)
+    bool dontNeedZeroes = helixLinuxMadvDontNeedZeroes();
     if (aggressive || r->decayState == HELIX_REGION_DECAY_MUZZY) {
-        if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
-            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
-            r->decayState = HELIX_REGION_DECAY_CLEAN;
+        if (dontNeedZeroes) {
+            if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
+                atomic_store_explicit(&r->dirtyLimit, base,
+                                      memory_order_release);
+                r->decayState = HELIX_REGION_DECAY_CLEAN;
+            }
+        } else if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+#ifdef MADV_FREE
+            if (madvise((void *)base, len, MADV_FREE) == 0 ||
+                madvise((void *)base, len, MADV_DONTNEED) == 0) {
+                r->decayState = HELIX_REGION_DECAY_MUZZY;
+            }
+#else
+            if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
+                r->decayState = HELIX_REGION_DECAY_MUZZY;
+            }
+#endif
         }
     } else {
 #ifdef MADV_FREE
         if (madvise((void *)base, len, MADV_FREE) == 0) {
             r->decayState = HELIX_REGION_DECAY_MUZZY;
         } else if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
-            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
-            r->decayState = HELIX_REGION_DECAY_CLEAN;
+            if (dontNeedZeroes) {
+                atomic_store_explicit(&r->dirtyLimit, base,
+                                      memory_order_release);
+                r->decayState = HELIX_REGION_DECAY_CLEAN;
+            } else {
+                r->decayState = HELIX_REGION_DECAY_MUZZY;
+            }
         }
 #else
         if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
-            atomic_store_explicit(&r->dirtyLimit, base, memory_order_release);
-            r->decayState = HELIX_REGION_DECAY_CLEAN;
+            if (dontNeedZeroes) {
+                atomic_store_explicit(&r->dirtyLimit, base,
+                                      memory_order_release);
+                r->decayState = HELIX_REGION_DECAY_CLEAN;
+            } else {
+                r->decayState = HELIX_REGION_DECAY_MUZZY;
+            }
         }
 #endif
     }
@@ -108,6 +209,9 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
     uint32_t warmFloor = helixComputeDecayWarmFloor(heap, false);
     uint32_t hotCount = 0U;
     bool hasMuzzy = false;
+#if defined(__linux__)
+    bool checkMuzzy = helixLinuxMadvDontNeedZeroes();
+#endif
 
     mutex_lock(&heap->regionLock);
     uint32_t committed =
@@ -121,15 +225,17 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
         }
     }
 #if defined(__linux__)
-    for (uint32_t w = 0; w < wordLimit && !hasMuzzy; w++) {
-        uint64_t bits = heap->freeColdBitmap[w];
-        while (bits != 0ULL) {
-            uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
-            bits &= bits - 1ULL;
-            if (id < committed &&
-                heap->regions[id].decayState == HELIX_REGION_DECAY_MUZZY) {
-                hasMuzzy = true;
-                break;
+    if (checkMuzzy) {
+        for (uint32_t w = 0; w < wordLimit && !hasMuzzy; w++) {
+            uint64_t bits = heap->freeColdBitmap[w];
+            while (bits != 0ULL) {
+                uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                if (id < committed &&
+                    heap->regions[id].decayState == HELIX_REGION_DECAY_MUZZY) {
+                    hasMuzzy = true;
+                    break;
+                }
             }
         }
     }
@@ -148,6 +254,9 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
     uint32_t maxPasses =
         aggressive ? (HelixHeap_CommittedRegions(heap) / 64U + 1U) : 1U;
     uint32_t minSafeFree = HelixHeap_MinFreeReserveRegions(heap) + 4U;
+#if defined(__linux__)
+    bool canPromoteMuzzyToClean = helixLinuxMadvDontNeedZeroes();
+#endif
 
     for (uint32_t pass = 0; pass < maxPasses; pass++) {
         uint32_t batch[64];
@@ -206,36 +315,39 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
 
 #if defined(__linux__)
         // Second stage on Linux: transition MUZZY (MADV_FREE) regions in
-        // freeColdBitmap to CLEAN (MADV_DONTNEED) after sustained idle time.
-        for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
-            uint64_t bits = heap->freeColdBitmap[w];
-            while (bits != 0ULL && batchCount < maxBatch) {
-                uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
-                uint64_t bitMask = 1ULL << bitIdx;
-                bits &= bits - 1ULL;
-                uint32_t id = (w << 6) + bitIdx;
-                if (id >= committed)
-                    break;
-                HelixRegion *r = &heap->regions[id];
-                if (r->decayState != HELIX_REGION_DECAY_MUZZY)
-                    continue;
-                uintptr_t base =
-                    HelixRegion_Base(heap->heapBase, heap->regionShift, id);
-                uintptr_t dirty =
-                    atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
-                if (dirty <= base) {
-                    r->decayState = HELIX_REGION_DECAY_CLEAN;
-                    r->idleCycles = 0;
-                } else {
-                    if (r->idleCycles < 255U)
-                        r->idleCycles++;
-                    bool canUnlink = (avail - batchCount > minSafeFree);
-                    if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
-                        heap->freeColdBitmap[w] &= ~bitMask;
-                        atomic_store_explicit(&r->state,
-                                              HELIX_REGION_RECLAIMING,
-                                              memory_order_release);
-                        batch[batchCount++] = id;
+        // freeColdBitmap to CLEAN (MADV_DONTNEED) after sustained idle time
+        // (only when MADV_DONTNEED actually zeroes anonymous pages).
+        if (canPromoteMuzzyToClean) {
+            for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
+                uint64_t bits = heap->freeColdBitmap[w];
+                while (bits != 0ULL && batchCount < maxBatch) {
+                    uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
+                    uint64_t bitMask = 1ULL << bitIdx;
+                    bits &= bits - 1ULL;
+                    uint32_t id = (w << 6) + bitIdx;
+                    if (id >= committed)
+                        break;
+                    HelixRegion *r = &heap->regions[id];
+                    if (r->decayState != HELIX_REGION_DECAY_MUZZY)
+                        continue;
+                    uintptr_t base =
+                        HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+                    uintptr_t dirty = atomic_load_explicit(
+                        &r->dirtyLimit, memory_order_relaxed);
+                    if (dirty <= base) {
+                        r->decayState = HELIX_REGION_DECAY_CLEAN;
+                        r->idleCycles = 0;
+                    } else {
+                        if (r->idleCycles < 255U)
+                            r->idleCycles++;
+                        bool canUnlink = (avail - batchCount > minSafeFree);
+                        if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
+                            heap->freeColdBitmap[w] &= ~bitMask;
+                            atomic_store_explicit(&r->state,
+                                                  HELIX_REGION_RECLAIMING,
+                                                  memory_order_release);
+                            batch[batchCount++] = id;
+                        }
                     }
                 }
             }
