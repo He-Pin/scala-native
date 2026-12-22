@@ -41,9 +41,12 @@ typedef struct HelixStackMapLocation {
     uint8_t locType; // HELIX_SM_LOC_INDIRECT (3) or HELIX_SM_LOC_REGISTER (1)
 } HelixStackMapLocation;
 
-// Compact sorted record entry (24 bytes; dead patchPointId omitted).
+// Sentinel for empty slot in the read-only open-addressing hash table.
+#define HELIX_SM_HASH_EMPTY UINT32_MAX
+
+// Compact SoA record payload (12 bytes; returnAddr stored separately in
+// HelixStackMap.returnAddrs for 8 keys/cache-line binary search & O(1) hash).
 typedef struct HelixStackMapEntry {
-    uintptr_t returnAddr;
     uint32_t stackSize;
     uint32_t locOffset;
     uint16_t numLocations;
@@ -58,8 +61,11 @@ typedef struct HelixStackMap {
     uint32_t numRecords;
     uintptr_t minReturnAddr;
     uintptr_t maxReturnAddr;
+    uintptr_t *returnAddrs;      // sorted, parallel to entries (SoA)
     HelixStackMapEntry *entries; // sorted by returnAddr
     size_t entryCount;
+    uint32_t *hashSlots;         // power-of-2 open-addressing table -> entryIdx
+    uint32_t hashMask;           // tableSize - 1
     HelixStackMapLocation *locations;
     size_t locationCount;
 } HelixStackMap;

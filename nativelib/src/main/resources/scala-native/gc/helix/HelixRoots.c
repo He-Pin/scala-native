@@ -85,32 +85,8 @@ static uintptr_t g_rootsPieSlide = 0;
 #define HELIX_SM_FP_REG 0xFFFFu
 #endif
 
-#define HELIX_SM_CACHE_SIZE 4096u
-typedef struct HelixSmCacheSlot {
-    uintptr_t staticRet;
-    const HelixStackMapEntry *entry;
-} HelixSmCacheSlot;
-static _Thread_local HelixSmCacheSlot g_smCache[HELIX_SM_CACHE_SIZE];
-static _Thread_local bool g_smCacheReady = false;
-
 static inline const HelixStackMapEntry *helixSmFindCached(uintptr_t staticRet) {
-    if (UNLIKELY(!g_smCacheReady)) {
-        for (size_t ci = 0; ci < HELIX_SM_CACHE_SIZE; ci++) {
-            g_smCache[ci].staticRet = UINTPTR_MAX;
-            g_smCache[ci].entry = NULL;
-        }
-        g_smCacheReady = true;
-    }
-    uint32_t idx = (uint32_t)(((staticRet >> 2) ^ (staticRet >> 11)) &
-                              (HELIX_SM_CACHE_SIZE - 1u));
-    if (g_smCache[idx].staticRet == staticRet) {
-        return g_smCache[idx].entry;
-    }
-    const HelixStackMapEntry *entry =
-        HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
-    g_smCache[idx].staticRet = staticRet;
-    g_smCache[idx].entry = entry;
-    return entry;
+    return HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
 }
 
 typedef struct PreciseSlotAdapterCtx {
@@ -1817,7 +1793,6 @@ bool HelixRoots_InitStackMap(void) {
         if (logInit) {
             clock_gettime(CLOCK_MONOTONIC, &t0);
         }
-        g_smCacheReady = false;
         g_smAvailable = HelixStackMap_LoadFromSelfElf(
             &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
         if (logInit) {

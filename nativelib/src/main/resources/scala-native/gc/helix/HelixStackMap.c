@@ -48,16 +48,60 @@ static bool readU64(const uint8_t *base, size_t size, size_t *off,
 
 static void align8(size_t *off) { *off = (*off + 7u) & ~(size_t)7u; }
 
-static int compareEntryByReturnAddr(const void *a, const void *b) {
-    const HelixStackMapEntry *ea = (const HelixStackMapEntry *)a;
-    const HelixStackMapEntry *eb = (const HelixStackMapEntry *)b;
-    if (ea->returnAddr < eb->returnAddr) {
+static const uintptr_t *g_sortReturnAddrs = NULL;
+
+static int compareIndexByReturnAddr(const void *a, const void *b) {
+    uint32_t ia = *(const uint32_t *)a;
+    uint32_t ib = *(const uint32_t *)b;
+    uintptr_t ra = g_sortReturnAddrs[ia];
+    uintptr_t rb = g_sortReturnAddrs[ib];
+    if (ra < rb) {
         return -1;
     }
-    if (ea->returnAddr > eb->returnAddr) {
+    if (ra > rb) {
         return 1;
     }
     return 0;
+}
+
+static inline uint32_t helixStackMapHash(uintptr_t addr) {
+    uint64_t h = (uint64_t)addr;
+    h ^= h >> 17;
+    h *= UINT64_C(0xbf58476d1ce4e5b9);
+    h ^= h >> 31;
+    return (uint32_t)(h ^ (h >> 16));
+}
+
+static uint32_t *buildHashTable(const uintptr_t *returnAddrs, size_t entryCount,
+                                uint32_t *outMask) {
+    *outMask = 0;
+    if (entryCount == 0 || entryCount >= (size_t)UINT32_MAX / 2u) {
+        return NULL;
+    }
+    // Load factor <= 0.5 for ~1.25 avg probes with 4-byte uint32_t slots.
+    size_t minCap = entryCount * 2u;
+    size_t cap = 64u;
+    while (cap < minCap) {
+        cap <<= 1;
+        if (cap == 0 || cap > (size_t)UINT32_MAX) {
+            return NULL;
+        }
+    }
+    uint32_t *slots = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (slots == NULL) {
+        return NULL;
+    }
+    memset(slots, 0xFF, cap * sizeof(uint32_t)); // HELIX_SM_HASH_EMPTY
+    uint32_t mask = (uint32_t)(cap - 1u);
+    for (size_t i = 0; i < entryCount; i++) {
+        uint32_t idx = helixStackMapHash(returnAddrs[i]) & mask;
+        while (slots[idx] != HELIX_SM_HASH_EMPTY) {
+            idx = (idx + 1u) & mask;
+        }
+        slots[idx] = (uint32_t)i;
+    }
+    *outMask = mask;
+    return slots;
 }
 
 static bool resolveBaseRegister(uint16_t dwarfRegNum, uintptr_t framePtr,
@@ -113,11 +157,18 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
     bool entriesSorted = true;
     uintptr_t prevReturnAddr = 0;
     size_t entryCap = (size >= 65536u) ? (size / 96u) : 0u;
+    uintptr_t *returnAddrs =
+        (entryCap > 0) ? (uintptr_t *)malloc(entryCap * sizeof(uintptr_t))
+                       : NULL;
     HelixStackMapEntry *entries =
         (entryCap > 0) ? (HelixStackMapEntry *)malloc(
                              entryCap * sizeof(HelixStackMapEntry))
                        : NULL;
-    if (entries == NULL) {
+    if (returnAddrs == NULL || entries == NULL) {
+        free(returnAddrs);
+        free(entries);
+        returnAddrs = NULL;
+        entries = NULL;
         entryCap = 0;
     }
     size_t locCap = (size >= 65536u) ? (size / 48u) : 0u;
@@ -135,6 +186,7 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
     while (off < size) {
         if (size - off < 16) {
             free(locs);
+            free(returnAddrs);
             free(entries);
             return false;
         }
@@ -149,6 +201,7 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             !readU32(base, size, &off, &numConstants) ||
             !readU32(base, size, &off, &numRecords)) {
             free(locs);
+            free(returnAddrs);
             free(entries);
             return false;
         }
@@ -156,6 +209,7 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
         // Only LLVM StackMap format v3 (LLVM 3.7+ including LLVM 16).
         if (version != 3) {
             free(locs);
+            free(returnAddrs);
             free(entries);
             return false;
         }
@@ -165,7 +219,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             funcs = (FuncInfo *)malloc((size_t)numFunctions * sizeof(FuncInfo));
             if (funcs == NULL) {
                 free(locs);
-                free(entries);
+                free(returnAddrs);
+            free(entries);
                 return false;
             }
             for (uint32_t i = 0; i < numFunctions; i++) {
@@ -174,7 +229,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                     !readU64(base, size, &off, &funcs[i].recordCount)) {
                     free(funcs);
                     free(locs);
-                    free(entries);
+                    free(returnAddrs);
+            free(entries);
                     return false;
                 }
             }
@@ -186,7 +242,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             if (constBytes / 8u != numConstants || off + constBytes > size) {
                 free(funcs);
                 free(locs);
-                free(entries);
+                free(returnAddrs);
+            free(entries);
                 return false;
             }
             off += constBytes;
@@ -197,11 +254,22 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             while (newCap < entryCount + numRecords) {
                 newCap *= 2;
             }
+            uintptr_t *grownAddrs = (uintptr_t *)realloc(
+                returnAddrs, newCap * sizeof(uintptr_t));
+            if (grownAddrs == NULL) {
+                free(funcs);
+                free(locs);
+                free(returnAddrs);
+                free(entries);
+                return false;
+            }
+            returnAddrs = grownAddrs;
             HelixStackMapEntry *grown = (HelixStackMapEntry *)realloc(
                 entries, newCap * sizeof(HelixStackMapEntry));
             if (grown == NULL) {
                 free(funcs);
                 free(locs);
+                free(returnAddrs);
                 free(entries);
                 return false;
             }
@@ -239,7 +307,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                 !readU16(base, size, &off, &recReserved) ||
                 !readU16(base, size, &off, &numLocs)) {
                 free(locs);
-                free(entries);
+                free(returnAddrs);
+            free(entries);
                 free(funcs);
                 return false;
             }
@@ -261,7 +330,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                     locs, newCap * sizeof(HelixStackMapLocation));
                 if (grown == NULL) {
                     free(locs);
-                    free(entries);
+                    free(returnAddrs);
+            free(entries);
                     free(funcs);
                     return false;
                 }
@@ -272,7 +342,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             size_t locBytes = (size_t)numLocs * 12u;
             if (locBytes > size - off) {
                 free(locs);
-                free(entries);
+                free(returnAddrs);
+            free(entries);
                 free(funcs);
                 return false;
             }
@@ -367,8 +438,9 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                 entriesSorted = false;
             }
             prevReturnAddr = retAddr;
-            HelixStackMapEntry *e = &entries[entryCount++];
-            e->returnAddr = retAddr;
+            size_t curIdx = entryCount++;
+            returnAddrs[curIdx] = retAddr;
+            HelixStackMapEntry *e = &entries[curIdx];
             e->stackSize = (fnStackSize <= UINT32_MAX) ? (uint32_t)fnStackSize : 0u;
             e->locOffset = (uint32_t)recLocStart;
             e->numLocations = keptLocs;
@@ -414,14 +486,16 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             if (!readU16(base, size, &off, &pad) ||
                 !readU16(base, size, &off, &numLiveOuts)) {
                 free(locs);
-                free(entries);
+                free(returnAddrs);
+            free(entries);
                 free(funcs);
                 return false;
             }
             size_t liveOutBytes = (size_t)numLiveOuts * 4u;
             if (off + liveOutBytes > size) {
                 free(locs);
-                free(entries);
+                free(returnAddrs);
+            free(entries);
                 free(funcs);
                 return false;
             }
@@ -435,21 +509,57 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
         align8(&off);
     }
 
-    if (entryCount > 1 && !entriesSorted) {
-        qsort(entries, entryCount, sizeof(HelixStackMapEntry),
-              compareEntryByReturnAddr);
+    if (entryCount > 1 && !entriesSorted && entryCount < (size_t)UINT32_MAX) {
+        uint32_t *order = (uint32_t *)malloc(entryCount * sizeof(uint32_t));
+        uintptr_t *sortedAddrs =
+            (uintptr_t *)malloc(entryCount * sizeof(uintptr_t));
+        HelixStackMapEntry *sortedEntries = (HelixStackMapEntry *)malloc(
+            entryCount * sizeof(HelixStackMapEntry));
+        if (order != NULL && sortedAddrs != NULL && sortedEntries != NULL) {
+            for (size_t i = 0; i < entryCount; i++) {
+                order[i] = (uint32_t)i;
+            }
+            g_sortReturnAddrs = returnAddrs;
+            qsort(order, entryCount, sizeof(uint32_t),
+                  compareIndexByReturnAddr);
+            g_sortReturnAddrs = NULL;
+            for (size_t i = 0; i < entryCount; i++) {
+                uint32_t src = order[i];
+                sortedAddrs[i] = returnAddrs[src];
+                sortedEntries[i] = entries[src];
+            }
+            free(order);
+            free(returnAddrs);
+            free(entries);
+            returnAddrs = sortedAddrs;
+            entries = sortedEntries;
+        } else {
+            free(order);
+            free(sortedAddrs);
+            free(sortedEntries);
+            free(locs);
+            free(returnAddrs);
+            free(entries);
+            return false;
+        }
     }
+
+    uint32_t hashMask = 0;
+    uint32_t *hashSlots = buildHashTable(returnAddrs, entryCount, &hashMask);
 
     map->raw = base;
     map->rawSize = size;
     map->numFunctions = totalFunctions;
     map->numConstants = totalConstants;
     map->numRecords = (uint32_t)entryCount;
-    map->minReturnAddr = (entryCount > 0) ? entries[0].returnAddr : 0;
+    map->minReturnAddr = (entryCount > 0) ? returnAddrs[0] : 0;
     map->maxReturnAddr =
-        (entryCount > 0) ? entries[entryCount - 1].returnAddr : 0;
+        (entryCount > 0) ? returnAddrs[entryCount - 1] : 0;
+    map->returnAddrs = returnAddrs;
     map->entries = entries;
     map->entryCount = entryCount;
+    map->hashSlots = hashSlots;
+    map->hashMask = hashMask;
     map->locations = locs;
     map->locationCount = locCount;
     return true;
@@ -463,23 +573,21 @@ void HelixStackMap_Destroy(HelixStackMap *map) {
     if (map == NULL) {
         return;
     }
+    free(map->hashSlots);
+    free(map->returnAddrs);
     free(map->entries);
     free(map->locations);
     memset(map, 0, sizeof(*map));
 }
 
-const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
-                                                   uintptr_t returnAddr) {
-    returnAddr = HelixStackMap_StripReturnAddr(returnAddr);
-    if (map == NULL || map->entryCount == 0 ||
-        returnAddr < map->minReturnAddr || returnAddr > map->maxReturnAddr) {
-        return NULL;
-    }
+static const HelixStackMapEntry *helixStackMapFindBinary(
+    const HelixStackMap *map, uintptr_t returnAddr) {
+    const uintptr_t *addrs = map->returnAddrs;
     size_t lo = 0;
     size_t hi = map->entryCount;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        uintptr_t cur = map->entries[mid].returnAddr;
+        uintptr_t cur = addrs[mid];
         if (cur == returnAddr) {
             return &map->entries[mid];
         }
@@ -490,6 +598,32 @@ const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
         }
     }
     return NULL;
+}
+
+const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
+                                                   uintptr_t returnAddr) {
+    returnAddr = HelixStackMap_StripReturnAddr(returnAddr);
+    if (map == NULL || map->entryCount == 0 ||
+        returnAddr < map->minReturnAddr || returnAddr > map->maxReturnAddr) {
+        return NULL;
+    }
+    const uint32_t *slots = map->hashSlots;
+    if (slots != NULL) {
+        const uintptr_t *addrs = map->returnAddrs;
+        const uint32_t mask = map->hashMask;
+        uint32_t idx = helixStackMapHash(returnAddr) & mask;
+        for (;;) {
+            uint32_t ei = slots[idx];
+            if (ei == HELIX_SM_HASH_EMPTY) {
+                return NULL;
+            }
+            if (addrs[ei] == returnAddr) {
+                return &map->entries[ei];
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+    return helixStackMapFindBinary(map, returnAddr);
 }
 
 uint64_t HelixStackMap_GetFrameSize(const HelixStackMap *map,
