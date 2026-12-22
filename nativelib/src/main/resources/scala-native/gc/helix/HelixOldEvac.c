@@ -138,6 +138,8 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
     for (;;) {
         if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                           memory_order_acquire))) {
+            atomic_store_explicit(&heap->taskSlicePreempted, true,
+                                  memory_order_release);
             break;
         }
         size_t unit = atomic_fetch_add_explicit(&heap->oldPhase4Cursor, 1,
@@ -180,7 +182,7 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
                 Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
                 bool wonCopy = false;
                 Object *copy = helix_evacuateObjectImpl(
-                    heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true,
+                    heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true, true,
                     &wonCopy);
                 if (wonCopy && copy != NULL) {
                     uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
@@ -204,7 +206,7 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
                 Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
                 bool wonCopy = false;
                 Object *copy = helix_evacuateObjectImpl(
-                    heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true,
+                    heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true, true,
                     &wonCopy);
                 if (wonCopy && copy != NULL) {
                     uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
@@ -305,7 +307,7 @@ static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     bool wonCopy = false;
     Object *resolved = helix_evacuateObjectImpl(heap, (Object *)val, NULL,
                                                 &(*helixWorkerOldPlab()), NULL,
-                                                true, &wonCopy);
+                                                true, false, &wonCopy);
     if (wonCopy && uctx != NULL && uctx->lateCtx != NULL) {
         oldGroupLateCtxPush(uctx->lateCtx, resolved);
     }
@@ -365,6 +367,8 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
     for (;;) {
         if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                           memory_order_acquire))) {
+            atomic_store_explicit(&heap->taskSlicePreempted, true,
+                                  memory_order_release);
             break;
         }
         size_t cur =
@@ -633,9 +637,16 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap) {
     oldGroupLateCtxInit(&lateCtx);
     OldGroupUpdateCtx lvbCtx = {&lateCtx, gIdx, hasFutureGroups, 0ULL};
     HelixWorkChunk *chunk;
-    while (!atomic_load_explicit(&heap->oldPhase4PreemptRequested,
-                                 memory_order_acquire) &&
-           (chunk = HelixWorkQueue_PopChunk(&heap->oldLvbCopyQueue)) != NULL) {
+    for (;;) {
+        if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
+                                          memory_order_acquire))) {
+            atomic_store_explicit(&heap->taskSlicePreempted, true,
+                                  memory_order_release);
+            break;
+        }
+        chunk = HelixWorkQueue_PopChunk(&heap->oldLvbCopyQueue);
+        if (chunk == NULL)
+            break;
         for (size_t i = 0; i < chunk->count; i++) {
             Object *copy = (Object *)chunk->items[i];
             if (copy == NULL || !HelixHeap_ContainsPtr(heap, copy))
@@ -927,6 +938,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                       << (heap->regionShift - HELIX_CARD_SHIFT);
     size_t preSpans = ((size_t)preCommitted)
                       << (heap->regionShift - HELIX_SPAN_SHIFT);
+    atomic_store_explicit(&heap->oldLiveBitmapValid, false,
+                          memory_order_release);
     HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0, preGranules);
     HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0, preGranules);
     memset((void *)heap->spanQueueState, 0,
@@ -1069,19 +1082,82 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
 
     // Concurrent multi-threaded marking with CRDT piggyback. Allow Young GC to
-    // co-run throughout Phase 1; if this thread is a
-    // mutator driving Old GC, temporarily transition to Unmanaged so co-running
-    // Young GC STW safepoints never deadlock on oldMarkPauseCond / workerDone.
+    // co-run throughout Phase 1 AND yield the worker pool cleanly on Young GC
+    // requests (`oldMarkPreemptible`) so co-running Young GCs run full-core
+    // parallel instead of falling back single-threaded while OldMark holds
+    // `taskDispatchLock`.
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
     HelixHeap_NotifyGcProgress(heap);
-    if (callerIsMutator) {
-        HelixMutatorThread_SwitchState(currentMutatorThread,
-                                       GC_MutatorThreadState_Unmanaged);
+
+    for (;;) {
+        // Dekker handshake: clear any stale request, publish preemptibility
+        // (`seq_cst`), then check `youngGcActive` / `bgRequestYoung`
+        // (`seq_cst`) BEFORE dispatching `OLD_MARK`. Pairs with Young GC
+        // setting `youngGcActive = true (seq_cst)` (or `RequestAsyncGC` setting
+        // `bgRequestYoung = true (seq_cst)`) before checking
+        // `oldMarkPreemptible (seq_cst)`.
+        atomic_store_explicit(&heap->oldMarkPreemptRequested, false,
+                              memory_order_release);
+        atomic_store_explicit(&heap->oldMarkPreemptible, true,
+                              memory_order_seq_cst);
+        if (atomic_load_explicit(&heap->youngGcActive, memory_order_seq_cst) ||
+            atomic_load_explicit(&heap->bgRequestYoung, memory_order_seq_cst)) {
+            atomic_store_explicit(&heap->oldMarkPreemptible, false,
+                                  memory_order_seq_cst);
+            atomic_store_explicit(&heap->oldMarkPreemptRequested, false,
+                                  memory_order_release);
+            if (atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire)) {
+                helix_waitYoungGcIdle(heap, callerIsMutator);
+            } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
+                                                memory_order_acq_rel) &&
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                HelixCollector_CollectYoung(heap, callerIsMutator);
+            }
+            continue;
+        }
+
+        if (callerIsMutator) {
+            HelixMutatorThread_SwitchState(currentMutatorThread,
+                                           GC_MutatorThreadState_Unmanaged);
+        }
+        HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
+        if (callerIsMutator) {
+            HelixMutatorThread_Admit(currentMutatorThread);
+        }
+
+        // Disarm preemptibility immediately after the slice returns so neither
+        // `CollectYoung` nor `tryLockDispatchForYoung` can arm a stale request
+        // across the wait/collection boundary.
+        atomic_store_explicit(&heap->oldMarkPreemptible, false,
+                              memory_order_seq_cst);
+        bool preempted =
+            atomic_exchange_explicit(&heap->oldMarkPreemptRequested, false,
+                                     memory_order_acq_rel) ||
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&heap->bgRequestYoung, memory_order_acquire);
+        if (preempted) {
+            if (atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire)) {
+                helix_waitYoungGcIdle(heap, callerIsMutator);
+            } else if (atomic_exchange_explicit(&heap->bgRequestYoung, false,
+                                                memory_order_acq_rel) &&
+                       !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                HelixCollector_CollectYoung(heap, callerIsMutator);
+            }
+            continue;
+        }
+        if (HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) &&
+            HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) &&
+            HelixSpanQueue_IsEmpty(&heap->oldSpanQueue) &&
+            HelixWorkQueue_IsEmpty(&heap->satbQueue)) {
+            break;
+        }
     }
-    HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
-    if (callerIsMutator) {
-        HelixMutatorThread_Admit(currentMutatorThread);
-    }
+    atomic_store_explicit(&heap->oldMarkPreemptible, false,
+                          memory_order_seq_cst);
+    atomic_store_explicit(&heap->oldMarkPreemptRequested, false,
+                          memory_order_release);
 
     // Block new Young GCs and wait for any co-running Young GC to finish
     // before Final-Mark STW; drain any promoted / Young->Old references
@@ -1113,6 +1189,13 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
         memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_release);
+    // Flip `oldReclaimedEver` unconditionally alongside `oldLiveBitmapValid`:
+    // once `filterLiveOld` can skip dead pre-TAMS Old objects during Young GC,
+    // their stale Young slots may later point into recycled Young regions if
+    // `oldLiveBitmapValid` is subsequently cleared at the next Old GC.
+    atomic_store_explicit(&heap->oldReclaimedEver, true, memory_order_release);
+    atomic_store_explicit(&heap->oldLiveBitmapValid, true,
+                          memory_order_release);
 
     helix_processOldWeakSlotsAndSpecialsSTW(heap);
 

@@ -191,7 +191,8 @@ class ParsedHelixGeometry:
     merge_cards_per_worker: int
     merge_max_cap: int
     mark_mib_per_worker: int
-    reclaim_regions_per_worker: int
+    reclaim_mib_per_worker: int
+    reclaim_max_cap: int
 
 
 # =============================================================================
@@ -335,11 +336,22 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
     young_cards_per_worker = int(m_ydiv.group(2))
 
     reclaim_blk = _extract_case_block(max_useful_body, r"case\s+HELIX_TASK_RECLAIM_REGIONS:")
-    m_rec = re.search(r"\+\s*(\d+)U?\)\s*/\s*(\d+)U?", reclaim_blk)
-    assert m_rec and int(m_rec.group(1)) == int(m_rec.group(2)) - 1, (
-        "Could not parse exact ceil divisor in RECLAIM_REGIONS"
+    m_rec = re.search(
+        r"stepBytes\s*=\s*\(\s*size_t\s*\)\s*(\d+)U?\s*\*\s*1024U?\s*\*\s*1024U?",
+        reclaim_blk,
     )
-    reclaim_regions_per_worker = int(m_rec.group(2))
+    m_recceil = re.search(
+        r"\(\s*\w+\s*\+\s*stepBytes\s*-\s*1U?\s*\)\s*/\s*stepBytes",
+        reclaim_blk,
+    )
+    m_reccap = re.search(r"t\s*>\s*(\d+)\s*\?\s*(\d+)\s*:\s*t", reclaim_blk)
+    assert m_rec, "Could not parse byte-weighted stepBytes in RECLAIM_REGIONS"
+    assert m_recceil, "Could not verify exact ceil(bytes / stepBytes) in RECLAIM_REGIONS"
+    assert m_reccap and int(m_reccap.group(1)) == int(m_reccap.group(2)), (
+        "Could not parse thread cap in RECLAIM_REGIONS"
+    )
+    reclaim_mib_per_worker = int(m_rec.group(1))
+    reclaim_max_cap = int(m_reccap.group(1))
 
     mark_blk = _extract_case_block(
         max_useful_body, r"case\s+HELIX_TASK_OLD_MARK:\s*case\s+HELIX_TASK_FULL_MARK:"
@@ -465,7 +477,8 @@ int main(void) {
         merge_cards_per_worker=merge_cards_per_worker,
         merge_max_cap=merge_max_cap,
         mark_mib_per_worker=mark_mib_per_worker,
-        reclaim_regions_per_worker=reclaim_regions_per_worker,
+        reclaim_mib_per_worker=reclaim_mib_per_worker,
+        reclaim_max_cap=reclaim_max_cap,
     )
 
 
@@ -568,8 +581,8 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
         f"OldUpdateRefs divisor={geom.updref_cards_per_worker} < 4096 "
         "wakes pthreads on tiny <2MB heaps!"
     )
-    assert 4 <= geom.reclaim_regions_per_worker <= 32, (
-        f"ReclaimRegions divisor={geom.reclaim_regions_per_worker} outside [4..32]!"
+    assert 16 <= geom.reclaim_mib_per_worker <= 64, (
+        f"ReclaimRegions byte step={geom.reclaim_mib_per_worker}MiB outside [16..64]MiB!"
     )
 
     for prof in HARDWARE_PROFILES:
@@ -643,9 +656,18 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
                     f"YoungEvac floor {floor_mib:.1f}MiB ({slice_us:.1f}us) too small on {prof.name}!"
                 )
             elif ph.name.startswith("ReclaimRegions"):
-                # Pure DRAM write-BW phase saturates well below 64 cores.
-                assert p_sat <= 16, (
-                    f"Unexpected ReclaimRegions P_sat={p_sat} > 16 on {prof.name}"
+                # Pure DRAM write-BW phase: verify byte-weighted 1-worker slice
+                # exceeds wakeup latency and saturates P_sat within cap <= 16.
+                slice_us = (
+                    (geom.reclaim_mib_per_worker * ph.bytes_per_mb_heap)
+                    / (per_core_bw * 1e9)
+                ) * 1e6
+                assert slice_us >= 3.0 * prof.wake_latency_us, (
+                    f"ReclaimRegions slice {geom.reclaim_mib_per_worker}MiB ({slice_us:.1f}us) "
+                    f"too small vs wake={prof.wake_latency_us}us on {prof.name}!"
+                )
+                assert p_sat <= geom.reclaim_max_cap <= 16, (
+                    f"ReclaimRegions cap={geom.reclaim_max_cap} invalid for {prof.name} (P_sat={p_sat})!"
                 )
 
     print(
@@ -655,7 +677,7 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
         f"RSet={geom.rset_cards_per_worker}c/t cap={geom.rset_max_cap}, "
         f"UpdRef={geom.updref_cards_per_worker}c/t, "
         f"MergeCards={geom.merge_cards_per_worker}c/t cap={geom.merge_max_cap}, "
-        f"Reclaim={geom.reclaim_regions_per_worker}reg/t)."
+        f"Reclaim={geom.reclaim_mib_per_worker}MiB/t cap={geom.reclaim_max_cap})."
     )
 
 

@@ -37,6 +37,12 @@
 Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab);
+// Fast path for callers that already hold a verified live object start (e.g.
+// mutator LVB slow paths loading from live objects), bypassing slice-walk
+// allocBitmap verification on HELIX_BM_ANCHORS_ONLY Young CSet regions.
+Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
+                                              HelixAllocBuffer *youngPlab,
+                                              HelixAllocBuffer *oldPlab);
 
 // Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.

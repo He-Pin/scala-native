@@ -270,6 +270,8 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
                 // a tight first Full STW where zero whole regions were freed.
                 atomic_store_explicit(&heap->hasRecycledRegions, true,
                                       memory_order_release);
+                atomic_store_explicit(&heap->oldReclaimedEver, true,
+                                      memory_order_release);
                 uintptr_t gLo =
                     Helix_AlignUp(prevEnd, HELIX_ALLOC_BITMAP_WORD_BYTES);
                 uintptr_t gHi =
@@ -313,6 +315,8 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
             sweptZeroBytes += tailZeroLen;
             atomic_store_explicit(&heap->hasRecycledRegions, true,
                                   memory_order_release);
+            atomic_store_explicit(&heap->oldReclaimedEver, true,
+                                  memory_order_release);
         }
 
         uintptr_t tailStart =
@@ -329,6 +333,9 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         atomic_store_explicit(&r->liveBytes, survivingBytes,
                               memory_order_relaxed);
         atomic_store_explicit(&r->top, tailStart, memory_order_release);
+        if (atomic_load_explicit(&r->tams, memory_order_relaxed) > tailStart) {
+            atomic_store_explicit(&r->tams, tailStart, memory_order_release);
+        }
         atomic_store_explicit(&r->dirtyLimit, tailStart, memory_order_release);
 
         if (reclaimableBytes < minGap) {
@@ -354,6 +361,8 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
                               memory_order_release);
         atomic_store_explicit(&heap->hasRecycledRegions, true,
+                              memory_order_release);
+        atomic_store_explicit(&heap->oldReclaimedEver, true,
                               memory_order_release);
 
         // Publish all 512B-aligned interior gaps + trailing tail gap.
@@ -424,6 +433,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     size_t committedGranules = HelixHeap_CommittedGranules(heap);
     size_t committedSpans = HelixHeap_CommittedSpans(heap);
 
+    atomic_store_explicit(&heap->oldLiveBitmapValid, false,
+                          memory_order_release);
     HelixBitmap_ClearAlignedRange(&heap->liveBitmap, 0, committedGranules);
     HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0, committedGranules);
     memset((void *)heap->spanQueueState, 0,
@@ -889,6 +900,12 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // Clear stale pre-Full-STW async GC requests before releasing STW so
     // background coordinators never immediately wake up and wipe freshly swept
     // recycledGaps (or run redundant Young/Old cycles) right after Full STW.
+    // Always flip `oldReclaimedEver` whenever `oldLiveBitmapValid` is enabled
+    // so subsequent Young GCs that skip dead pre-TAMS Old objects cannot leave
+    // unverified stale pointers if `oldLiveBitmapValid` is later cleared.
+    atomic_store_explicit(&heap->oldReclaimedEver, true, memory_order_release);
+    atomic_store_explicit(&heap->oldLiveBitmapValid, true,
+                          memory_order_release);
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
 

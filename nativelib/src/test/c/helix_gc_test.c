@@ -10531,6 +10531,425 @@ static NOINLINE void test_asymmetric_membarrier_safepoint_handshake(void) {
         (unsigned long long)admitsTotal);
 }
 
+// =============================================================================
+// Test 48: Verified-Start Fast Evacuation, oldLiveBitmapValid Card Filtering,
+//          In-Place Tenure TAMS Reset, Fixed-Cap Warm Decay & Preemptible Mark
+// =============================================================================
+static NOINLINE void
+test48_allocateDeadAndLiveSharedCard(_Atomic(uintptr_t) *liveOldSlot,
+                                     _Atomic(uintptr_t) *deadOldSlot,
+                                     uint32_t *outDeadTargetRegion) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    // Guarantee `deadOld` and `liveOld` land in the EXACT same 512B card
+    // (avoiding card-straddle probability) and link `deadOld->next` to a
+    // dedicated Humongous Object[] region so Old Final-Mark STW
+    // deterministically frees `deadTargetRegion` to `HELIX_REGION_FREE`.
+    TestNode *deadOld = NULL;
+    TestNode *liveOld = NULL;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        TestNode *a = allocNode(480001ULL);
+        TestNode *b = allocNode(480002ULL);
+        if (HelixHeap_CardIndex(&helixHeap, (uintptr_t)a) ==
+            HelixHeap_CardIndex(&helixHeap, (uintptr_t)b)) {
+            deadOld = a;
+            liveOld = b;
+            break;
+        }
+    }
+    assert(deadOld != NULL && liveOld != NULL);
+    assert(HelixHeap_CardIndex(&helixHeap, (uintptr_t)deadOld) ==
+           HelixHeap_CardIndex(&helixHeap, (uintptr_t)liveOld));
+
+    size_t humLen = (helixHeap.regionSize / sizeof(uintptr_t)) + 16U;
+    ArrayHeader *deadTarget = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)humLen, sizeof(uintptr_t));
+    assert(deadTarget != NULL);
+    uint32_t deadTargetR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)deadTarget);
+    assert(deadTargetR !=
+           HelixHeap_RegionIndex(&helixHeap, (uintptr_t)liveOld));
+    assert(atomic_load_explicit(&helixHeap.regions[deadTargetR].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_HUMONGOUS_START);
+
+    helixStoreRef((_Atomic(uintptr_t) *)&deadOld->next, deadTarget);
+    helixStoreRef(liveOldSlot, liveOld);
+    helixStoreRef(deadOldSlot, deadOld);
+    *outDeadTargetRegion = deadTargetR;
+}
+
+static NOINLINE void test48_readPromotedGranules(
+    _Atomic(uintptr_t) *liveOldSlot, _Atomic(uintptr_t) *deadOldSlot,
+    uint32_t deadTargetRegion, size_t *outDeadOldGranule,
+    size_t *outLiveOldGranule) {
+    TestNode *liveOldPre = (TestNode *)helixLoadRef(liveOldSlot);
+    TestNode *deadOldPre = (TestNode *)helixLoadRef(deadOldSlot);
+    assert(liveOldPre != NULL && deadOldPre != NULL);
+    uint32_t liveOldR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)liveOldPre);
+    uint32_t deadOldR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)deadOldPre);
+    assert(atomic_load_explicit(&helixHeap.regions[liveOldR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[deadOldR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(deadTargetRegion != liveOldR && deadTargetRegion != deadOldR);
+    *outDeadOldGranule =
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)deadOldPre);
+    *outLiveOldGranule =
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)liveOldPre);
+}
+
+static void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
+    printf("[Test 48] Verified-Start Evacuation, oldLiveBitmapValid Filter, "
+           "Fixed-Cap Warm Floor & Preemptible OldMark...\n");
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&helixHeap.oldLiveBitmapValid,
+                                memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.oldReclaimedEver,
+                                memory_order_acquire));
+
+    static bool test48RootsRegistered = false;
+    static _Atomic(uintptr_t) liveOldRoot = 0;
+    static _Atomic(uintptr_t) tempDeadOldRoot = 0;
+    static _Atomic(uintptr_t) humRoot = 0;
+    if (!test48RootsRegistered) {
+        scalanative_GC_add_roots(&liveOldRoot, &liveOldRoot + 1);
+        scalanative_GC_add_roots(&tempDeadOldRoot, &tempDeadOldRoot + 1);
+        scalanative_GC_add_roots(&humRoot, &humRoot + 1);
+        test48RootsRegistered = true;
+    }
+
+    uint32_t deadTargetRegion = UINT32_MAX;
+    test48_allocateDeadAndLiveSharedCard(&liveOldRoot, &tempDeadOldRoot,
+                                         &deadTargetRegion);
+
+    // Promote deadOld and liveOld into Old regions and verify both reside in
+    // HELIX_REGION_OLD (and deadTarget stays in its own Humongous region).
+    // Capture only small integer granule indices in a NOINLINE helper so no
+    // raw pointer to `deadOld` remains on this stack frame across `CollectOld`.
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    size_t deadOldGranule = 0U;
+    size_t liveOldGranule = 0U;
+    test48_readPromotedGranules(&liveOldRoot, &tempDeadOldRoot,
+                                deadTargetRegion, &deadOldGranule,
+                                &liveOldGranule);
+
+    // Drop `tempDeadOldRoot` so `deadOld` and Humongous `deadTarget` die, then
+    // run Old GC: assert `deadTargetRegion` was actually reclaimed out of
+    // HUMONGOUS_START (`humongousRegionCount == 0`; Phase 4 LAFF may reuse the
+    // freed slot as OLD To-Space) and `oldLiveBitmapValid == true`.
+    atomic_store_explicit(&tempDeadOldRoot, 0U, memory_order_release);
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.regions[deadTargetRegion].state,
+                                memory_order_acquire) !=
+           HELIX_REGION_HUMONGOUS_START);
+    assert(atomic_load_explicit(&helixHeap.humongousRegionCount,
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&helixHeap.oldReclaimedEver,
+                                memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.oldLiveBitmapValid,
+                                memory_order_acquire));
+    // Verify dead pre-TAMS `deadOld` is unmarked in `liveBitmap` while
+    // `liveOld` is marked live (note: if `liveOld` was evacuated during Group
+    // evacuation, re-read its live granule from `liveOldRoot`).
+    assert(!HelixBitmap_Test(&helixHeap.liveBitmap, deadOldGranule));
+    TestNode *liveOldPost = (TestNode *)helixLoadRef(&liveOldRoot);
+    assert(liveOldPost != NULL);
+    uint32_t liveOldPostR =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)liveOldPost);
+    uintptr_t liveOldPostTams = atomic_load_explicit(
+        &helixHeap.regions[liveOldPostR].tams, memory_order_acquire);
+    size_t liveOldPostGranule =
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)liveOldPost);
+    assert((uintptr_t)liveOldPost >= liveOldPostTams ||
+           HelixBitmap_Test(&helixHeap.liveBitmap, liveOldPostGranule));
+    (void)liveOldGranule;
+
+    // 1. Allocate a fresh Humongous Object[] (region-size derived) and store
+    //    Young children into both `liveOld` and the Humongous array, then run
+    //    Young GC with `oldLiveBitmapValid == true` so verified-start fast
+    //    evacuation + live-Old card filtering evacuate both cleanly.
+    size_t humLen = (helixHeap.regionSize / sizeof(uintptr_t)) + 16U;
+    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)humLen, sizeof(uintptr_t));
+    assert(hum != NULL);
+    helixStoreRef(&humRoot, hum);
+    _Atomic(uintptr_t) *humSlots = (_Atomic(uintptr_t) *)(hum + 1);
+
+    TestNode *liveOld = (TestNode *)helixLoadRef(&liveOldRoot);
+    assert(liveOld != NULL);
+    TestNode *youngChild1 = allocNode(481001ULL);
+    TestNode *youngChild2 = allocNode(481002ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&liveOld->aux, youngChild1);
+    helixStoreRef(&humSlots[17], youngChild2);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scrubStackFrame();
+    assert(atomic_load_explicit(&helixHeap.oldLiveBitmapValid,
+                                memory_order_acquire));
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    liveOld = (TestNode *)helixLoadRef(&liveOldRoot);
+    verifyNode(liveOld, 480002ULL);
+    verifyNode((TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&liveOld->aux),
+               481001ULL);
+    hum = (ArrayHeader *)helixLoadRef(&humRoot);
+    humSlots = (_Atomic(uintptr_t) *)(hum + 1);
+    verifyNode((TestNode *)helixLoadRef(&humSlots[17]), 481002ULL);
+
+    // 1b. Non-vacuous regression test for zero-reclaim Old GC: temporarily bump
+    //     `permanentPinCount` on every currently active OLD region so zero
+    //     Old/Humongous regions are dead or evacuable (`groupCount == 0`, 0
+    //     regions freed across default/ASan/UBSan/TSan), then verify Final-Mark
+    //     STW unconditionally flips `oldReclaimedEver` false -> true alongside
+    //     `oldLiveBitmapValid`.
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    uint32_t pinnedOldIds[64];
+    uint32_t pinnedOldCount = 0U;
+    uint32_t commZeroRec = HelixHeap_CommittedRegions(&helixHeap);
+    for (uint32_t i = 0U; i < commZeroRec && pinnedOldCount < 64U; i++) {
+        if (atomic_load_explicit(&helixHeap.regions[i].state,
+                                 memory_order_acquire) == HELIX_REGION_OLD) {
+            atomic_fetch_add_explicit(&helixHeap.regions[i].permanentPinCount,
+                                      1U, memory_order_acq_rel);
+            pinnedOldIds[pinnedOldCount++] = i;
+        }
+    }
+    uint32_t oldBeforeZeroRec =
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_acquire);
+    uint32_t humBeforeZeroRec = atomic_load_explicit(
+        &helixHeap.humongousRegionCount, memory_order_acquire);
+    uint32_t freeBeforeZeroRec =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.oldReclaimedEver, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.oldRegionCount,
+                                memory_order_acquire) == oldBeforeZeroRec);
+    assert(atomic_load_explicit(&helixHeap.humongousRegionCount,
+                                memory_order_acquire) == humBeforeZeroRec);
+    assert(atomic_load_explicit(&helixHeap.freeRegionCount,
+                                memory_order_acquire) == freeBeforeZeroRec);
+    assert(atomic_load_explicit(&helixHeap.oldLiveBitmapValid,
+                                memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.oldReclaimedEver,
+                                memory_order_acquire));
+    quiesceBgGcBegin();
+    for (uint32_t k = 0U; k < pinnedOldCount; k++) {
+        atomic_fetch_sub_explicit(
+            &helixHeap.regions[pinnedOldIds[k]].permanentPinCount, 1U,
+            memory_order_acq_rel);
+    }
+    quiesceBgGcEnd();
+
+    // 2. Verify in-place tenuring of a permanently pinned Young region resets
+    //    `r->tams = base` so `oldLiveBitmapValid` filtering never skips live
+    //    objects in the newly promoted Old region on subsequent Young GCs.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    TestNode *pinnedParent = allocNode(482001ULL);
+    scalanative_GC_helix_pin(pinnedParent);
+    uint32_t pinRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinnedParent);
+    uintptr_t pinBase =
+        HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, pinRIdx);
+    // Artificially set a non-base TAMS inside a quiesced window (no concurrent
+    // Old mark can observe the synthetic TAMS mutation) to simulate a leftover
+    // snapshot TAMS.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.regions[pinRIdx].tams,
+                          pinBase + helixHeap.regionSize, memory_order_release);
+    quiesceBgGcEnd();
+    TestNode *pinYoungChild = allocNode(482002ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&pinnedParent->next, pinYoungChild);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.regions[pinRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[pinRIdx].tams,
+                                memory_order_acquire) == pinBase);
+    // Re-assert `oldLiveBitmapValid == true` right before the second Young GC
+    // so `filterLiveOld` is strictly exercised on the in-place tenured region.
+    assert(atomic_load_explicit(&helixHeap.oldLiveBitmapValid,
+                                memory_order_acquire));
+    TestNode *pinYoungChild2 = allocNode(482003ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&pinnedParent->aux, pinYoungChild2);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    verifyNode(
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&pinnedParent->next),
+        482002ULL);
+    verifyNode(
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&pinnedParent->aux),
+        482003ULL);
+
+    // 3. Verify public `HelixCollector_EvacuateObject` (non-verified) rejects
+    //    synthetic interior pointers and pushes untagged (bit-0 == 0) items
+    //    into `youngWorkQueue`, whereas `HelixCollector_EvacuateObjectVerified`
+    //    tags verified-live items with bit-0 == 1 for Step-2 quarantine.
+    _Static_assert(offsetof(TestNode, next) >= 16U &&
+                       offsetof(TestNode, next) < sizeof(TestNode),
+                   "TestNode::next must be a valid interior offset");
+    quiesceBgGcBegin();
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
+    TestNode *csetProbe = allocNode(483001ULL);
+    TestNode *csetProbe2 = allocNode(483002ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uint32_t probeR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)csetProbe);
+    uint32_t probeR2 = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)csetProbe2);
+    uint8_t savedCset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&helixHeap.csetTable[probeR], memory_order_acquire);
+    uint8_t savedCset2 =
+        atomic_load_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR2],
+                             memory_order_acquire);
+    uintptr_t origH1 = HelixObject_LoadHeaderAcquire((Object *)csetProbe);
+    uintptr_t origH2 = HelixObject_LoadHeaderAcquire((Object *)csetProbe2);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR2],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    Object *interiorPtr =
+        (Object *)((uintptr_t)csetProbe + offsetof(TestNode, next));
+    assert(HelixCollector_EvacuateObject(&helixHeap, interiorPtr, NULL, NULL) ==
+           interiorPtr);
+
+    Object *evacUnver = HelixCollector_EvacuateObject(
+        &helixHeap, (Object *)csetProbe, NULL, NULL);
+    assert(evacUnver != (Object *)csetProbe);
+    HelixWorkChunk *ch1 = HelixWorkQueue_PopChunk(&helixHeap.youngWorkQueue);
+    assert(ch1 != NULL && ch1->count == 1U);
+    assert(((uintptr_t)ch1->items[0] & (uintptr_t)1U) == 0U);
+    assert((Object *)ch1->items[0] == evacUnver);
+    HelixWorkQueue_RecycleChunk(&helixHeap.youngWorkQueue, ch1);
+
+    Object *evacVer = HelixCollector_EvacuateObjectVerified(
+        &helixHeap, (Object *)csetProbe2, NULL, NULL);
+    assert(evacVer != (Object *)csetProbe2);
+    HelixWorkChunk *ch2 = HelixWorkQueue_PopChunk(&helixHeap.youngWorkQueue);
+    assert(ch2 != NULL && ch2->count == 1U);
+    assert(((uintptr_t)ch2->items[0] & (uintptr_t)1U) == (uintptr_t)1U);
+    assert((Object *)((uintptr_t)ch2->items[0] & ~(uintptr_t)1U) == evacVer);
+    HelixWorkQueue_RecycleChunk(&helixHeap.youngWorkQueue, ch2);
+    assert(HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
+
+    // Neutralize probe forwarding headers before restoring `csetTable` so no
+    // `0b11` shell remains inside a non-CSet region after quiesce ends.
+    HelixObject_StoreHeaderRelaxed((Object *)csetProbe, origH1);
+    HelixObject_StoreHeaderRelaxed((Object *)csetProbe2, origH2);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR],
+                          savedCset, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[probeR2],
+                          savedCset2, memory_order_release);
+    quiesceBgGcEnd();
+
+    // 4. Verify fixed-cap warm floor (`minHeapSize == maxHeapSize`) suppresses
+    //    steady-state non-aggressive madvise thrashing while preserving
+    //    aggressive decay (cross-platform on both macOS and Linux).
+    //    Note: `HelixHeap_DecayFreeRegionsMode(false)` early-returns when
+    //    `youngGcBlocked == true`, so hold `youngGcActive = true` (plus
+    //    `gcCycleLock` via `quiesceBgGcBegin`) and clear `youngGcBlocked`
+    //    during the decay calls to keep background GCs quiescent while
+    //    genuinely exercising non-aggressive decay.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.youngGcActive, true, memory_order_seq_cst);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+    size_t savedMinHeap = helixHeap.minHeapSize;
+    helixHeap.minHeapSize = helixHeap.maxHeapSize;
+    uint32_t warmIds[32];
+    uint32_t warmCount = 0U;
+    // Allocate >= 24 regions (> elastic warmFloor = 16) before freeing them all
+    // back to freeHotBitmap so the elastic non-aggressive positive control and
+    // fixed-cap aggressive check both operate well above their warm floors.
+    for (uint32_t k = 0U; k < 24U; k++) {
+        HelixRegion *wr =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+        if (wr == NULL)
+            break;
+        uintptr_t wb =
+            HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, wr->id);
+        memset((void *)wb, 0xA5, 8192U);
+        atomic_store_explicit(&wr->top, wb + 8192U, memory_order_release);
+        atomic_store_explicit(&wr->dirtyLimit, wb + 8192U,
+                              memory_order_release);
+        warmIds[warmCount++] = wr->id;
+    }
+    assert(warmCount >= 22U);
+    for (uint32_t k = 0U; k < warmCount; k++) {
+        HelixHeap_FreeRegion(&helixHeap, warmIds[k]);
+        assert(helixHeap.regions[warmIds[k]].decayState ==
+               HELIX_REGION_DECAY_DIRTY);
+    }
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+    for (uint32_t k = 0U; k < warmCount; k++) {
+        assert(helixHeap.regions[warmIds[k]].decayState ==
+               HELIX_REGION_DECAY_DIRTY);
+    }
+    // Positive control: restoring elastic `minHeapSize < maxHeapSize` allows
+    // the exact same non-aggressive calls to decay excess regions (proving the
+    // fixed-cap check above was not vacuously bypassed).
+    helixHeap.minHeapSize = savedMinHeap;
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+    uint32_t decayedElasticNonAggr = 0U;
+    for (uint32_t k = 0U; k < warmCount; k++) {
+        if (helixHeap.regions[warmIds[k]].decayState !=
+            HELIX_REGION_DECAY_DIRTY) {
+            decayedElasticNonAggr++;
+        }
+    }
+    assert(decayedElasticNonAggr > 0U);
+    // Aggressive decay (Old/Full/Periodic GC) must STILL release excess idle
+    // pages even when `minHeapSize == maxHeapSize`.
+    helixHeap.minHeapSize = helixHeap.maxHeapSize;
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+    uint32_t decayedAfterAggressive = 0U;
+    for (uint32_t k = 0U; k < warmCount; k++) {
+        if (helixHeap.regions[warmIds[k]].decayState !=
+            HELIX_REGION_DECAY_DIRTY) {
+            decayedAfterAggressive++;
+        }
+    }
+    assert(decayedAfterAggressive > decayedElasticNonAggr);
+    helixHeap.minHeapSize = savedMinHeap;
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    atomic_store_explicit(&helixHeap.youngGcActive, false,
+                          memory_order_seq_cst);
+
+    // 5. Verify preemption flags remain cleanly disarmed inside the quiesced
+    //    window (no race with background periodic GC).
+    assert(!atomic_load_explicit(&helixHeap.oldMarkPreemptible,
+                                 memory_order_acquire));
+    assert(!atomic_load_explicit(&helixHeap.oldMarkPreemptRequested,
+                                 memory_order_acquire));
+    assert(!atomic_load_explicit(&helixHeap.taskSlicePreempted,
+                                 memory_order_acquire));
+    quiesceBgGcEnd();
+
+    atomic_store_explicit(&liveOldRoot, 0U, memory_order_release);
+    atomic_store_explicit(&humRoot, 0U, memory_order_release);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (oldReclaimed=%d, oldLiveValid=%d, 0-reclaim flip, in-place "
+           "tenure TAMS reset, interior-ptr rejected, fixed-cap warm+aggr "
+           "decay OK)\n",
+           (int)atomic_load(&helixHeap.oldReclaimedEver),
+           (int)atomic_load(&helixHeap.oldLiveBitmapValid));
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -10616,6 +11035,7 @@ int main(void) {
     test_young_promo_from_young_only_card_marks_old_delta();
     test_chasing_mode_lifecycle_and_emergency_reserve_cas();
     test_asymmetric_membarrier_safepoint_handshake();
+    test_verified_evac_live_old_filter_and_fixed_cap_decay();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

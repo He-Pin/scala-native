@@ -138,8 +138,8 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
         MutatorThread *self = currentMutatorThread;
         HelixAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
         HelixAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-        result = HelixCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
-                                               oldPlab);
+        result = HelixCollector_EvacuateObjectVerified(heap, (Object *)ref,
+                                                       youngPlab, oldPlab);
     }
 
     // Self-heal heap slot if it still points to the stale From-Space address.

@@ -583,6 +583,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     uint64_t localWorkUnits = 0ULL;
     uint64_t localBytesScanned = 0ULL;
     uint64_t localStallSpins = 0ULL;
+    uint32_t localSpansSwept = 0U;
 
     for (;;) {
         if (isConcurrent &&
@@ -590,6 +591,28 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                                           memory_order_acquire))) {
             parkOldMarkWorker(heap, &stack, &youngStack, &weakStack,
                               &localSpans);
+        }
+        // Guarantee bounded monotonic forward progress (>= 256 objects or >= 2
+        // 8 KiB spans, ~20 us) before honoring preemption so back-to-back
+        // co-running Young GC bursts can never starve Old Phase 1 marking.
+        if (isConcurrent &&
+            (localWorkUnits >= 256ULL || localSpansSwept >= 2U) &&
+            UNLIKELY(atomic_load_explicit(&heap->oldMarkPreemptRequested,
+                                          memory_order_acquire))) {
+            atomic_store_explicit(&heap->taskSlicePreempted, true,
+                                  memory_order_release);
+            // Flush thread-local queues BEFORE decrementing active-worker count
+            // so sibling idle workers can never observe workingWorkers == 0
+            // while newly discovered children remain buffered locally.
+            HelixLocalStack_Flush(&stack);
+            HelixLocalStack_Flush(&youngStack);
+            HelixLocalStack_Flush(&weakStack);
+            HelixLocalSpanQueue_Flush(&localSpans);
+            if (isParallel) {
+                atomic_fetch_sub_explicit(&heap->oldMarkWorkingWorkers, 1,
+                                          memory_order_acq_rel);
+            }
+            break;
         }
 
         // 1. Drain Young-only queue eagerly first so oldMarkYoungQueue stays
@@ -647,6 +670,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                          &localSpans, recordCRDT, allowObjectTracer,
                          pinConservative, isConcurrent, isParallel,
                          &localWorkUnits, &localBytesScanned);
+            localSpansSwept++;
             if (isParallel) {
                 HelixLocalStack_ShareHalf(&youngStack);
                 HelixLocalStack_ShareHalf(&stack);
@@ -698,6 +722,13 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                                               memory_order_acquire))) {
                 parkOldMarkWorker(heap, &stack, &youngStack, &weakStack,
                                   &localSpans);
+            }
+            if (isConcurrent &&
+                UNLIKELY(atomic_load_explicit(&heap->oldMarkPreemptRequested,
+                                              memory_order_acquire))) {
+                atomic_store_explicit(&heap->taskSlicePreempted, true,
+                                      memory_order_release);
+                break;
             }
             if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) > 0U ||
                 HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) > 0U ||

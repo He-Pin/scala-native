@@ -111,7 +111,24 @@ CLANG_FORMAT_PATH=/Library/Developer/CommandLineTools/usr/bin/clang-format \
 
 ---
 
-## 3. Two-Stage Pre-Commit Adversarial Review Pipeline
+## 3. Full Doubling-Ladder Runtime Benchmark Gate (`16M -> 12G`)
+
+Whenever changing pacing, region sizing, card sweeping, work stealing, Old Mark / Phase-4 concurrency, or STW root scanning, run a **quiet** (zero competing background CPU tasks) full **2x heap-doubling sweep** rather than spot-checking only 1–2 heap sizes:
+
+- **Doubling Ladder (11 Tiers)**: `16M -> 32M -> 64M -> 128M -> 256M -> 512M -> 1G -> 2G -> 4G -> 8G -> 12G` (scaling live Old-gen sessions proportionally at each step to maintain realistic ~22–44% live occupancy while exercising both Young GC and Old Mark + Group Evacuation):
+  - **`16M / 32M / 64M`**: tight reserve headroom, `regionSize = 256 KB`, active-region pool `1 -> 2` stripe threshold (`64` regions).
+  - **`128M / 256M / 512M`**: `256 KB` regions scaling up to the `2,048`-region cap, `2 -> 4` stripe fission (`128` regions), `youngBits` fast-path boundary.
+  - **`1G / 2G / 4G / 8G / 12G`**: every `regionSize` power-of-2 step-up (`512 KB -> 1 MB -> 2 MB -> 4 MB -> 8 MB`), LAFF low-address `h = 1..3` Humongous arrays, multi-group Old HOH evacuation, and concurrent Young-during-OldMark / Phase-4 scheduling.
+- **Required Diagnostics & Pass Criteria**:
+  - Enable `SCALANATIVE_GC_LOG_LEVEL=WARNING` and `GC_STATS_FILE` on every tier (and `DEBUG` on any tier showing an anomaly).
+  - Assert **0 HTTP/load errors**, **0 unexpected Full-STW collapses (`phase == "stw"`)**, **0 evacuation aborts**, and **0 parallel skew warnings** (`StwScanRoots`, `YoungEvac`, `OldUpdateRefs`, `OldMark`).
+  - Always inspect **`STW Work`** separately from **`TTSP`** (Time-To-SafePoint): flat `STW Work` with elevated `TTSP` diagnoses concurrent GC/mutator CPU oversubscription (e.g. concurrent `OldMark` holding `taskDispatchLock` while Young GC falls back single-threaded), rather than STW root-scan slowness.
+  - Always check steady-state Young GC duration **during** concurrent Old Mark & Phase 4 (flagging any >2x single-thread fallback cliff).
+  - Pair with the 11-case `sjsonnet` real-world + benchmark suite verifying **11/11 SHA-256 bit-identical output** and no throughput regression vs baseline / `Commix`.
+
+---
+
+## 4. Two-Stage Pre-Commit Adversarial Review Pipeline
 
 ### Stage 0 — Self-Adversarial Review First (Token-Saving Pre-Gate)
 1. Re-read the full `git diff` and every new/modified file line-by-line across all 6 audit dimensions:
@@ -121,7 +138,7 @@ CLANG_FORMAT_PATH=/Library/Developer/CommandLineTools/usr/bin/clang-format \
    - ABI (`sizeof(HelixRegion) == 64`, `HelixBarrierState`) & 32-bit compile guards (no platform header like `<intrin.h>` before the 64-bit guard)
    - Performance regressions, skew/thrashing, and non-vacuous test/fuzzer assertions
    - Edge cases, error handling & doc/CLI hygiene
-2. Run every applicable verification gate from Section 2 (both `--quick` and full pacing/formal modes, all 4 C configs, cross-platform 32-bit audit, lint).
+2. Run every applicable verification gate from Section 2 (both `--quick` and full pacing/formal modes, all 4 C configs, cross-platform 32-bit audit, lint) and Section 3 (doubling-ladder benchmark sweep when touching performance/concurrency paths).
 3. Fix every self-identifiable defect and re-verify until **0 self-found defects remain**. Never invoke external reviewers on issues catchable locally.
 
 ### Stage 1 — Parallel Dual Independent Adversarial Review (Only After Stage 0 Is Clean)
@@ -142,7 +159,7 @@ Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (
 
 ---
 
-## 4. Isolated Formal Toolchain Paths (Do Not Pollute Global Environment)
+## 5. Isolated Formal Toolchain Paths (Do Not Pollute Global Environment)
 - Lean `4.19.0`: `target/Debug/formal-tools/lean-extract/lean-4.19.0-*/bin/lean`
 - Apalache `0.63.0` (Java 21+): `target/Debug/formal-tools/apalache-extract/apalache-0.63.0/bin/apalache-mc`
 - Z3 + Hypothesis Python venv: `target/Debug/formal-tools/z3-venv/bin/python`

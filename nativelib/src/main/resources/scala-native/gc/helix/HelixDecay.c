@@ -102,6 +102,13 @@ static uint32_t helixComputeDecayWarmFloor(const HelixHeap *heap,
             floor = minKeep;
         return floor;
     }
+    if (heap->minHeapSize >= heap->maxHeapSize) {
+        // Fixed-cap server heap: keep committed free regions warm between
+        // steady-state Young GCs so active traffic avoids madvise <->
+        // page-fault thrashing; aggressive decay (Old/Full/Periodic GC) still
+        // releases excess idle pages cleanly.
+        return committed;
+    }
     uint32_t floor = usedR + (usedR >> 1) + 8U;
     uint32_t halfMin = minKeep >> 1;
     if (halfMin < 8U)
@@ -299,7 +306,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                         r->idleCycles++;
                     bool canUnlink = batchCount < maxBatch &&
                                      (avail - batchCount > minSafeFree);
-                    if (canUnlink && (aggressive || r->idleCycles >= 1U)) {
+                    if (canUnlink && (aggressive || r->idleCycles >= 2U)) {
                         heap->freeHotBitmap[w] &= ~bitMask;
                         // Mark RECLAIMING while unlocked so
                         // AllocHumongousRegions and TryShrinkTail never claim

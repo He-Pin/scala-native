@@ -93,12 +93,11 @@ static NOINLINE Object *handleEvacAbortReturn(HelixHeap *heap,
     return obj;
 }
 
-HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
-                                                HelixAllocBuffer *youngPlab,
-                                                HelixAllocBuffer *oldPlab,
-                                                YoungSlotCtx *youngCtx,
-                                                bool inOldPhase4EvacWorker,
-                                                bool *outWonCopy) {
+HELIX_INTERNAL Object *
+helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
+                         HelixAllocBuffer *youngPlab, HelixAllocBuffer *oldPlab,
+                         YoungSlotCtx *youngCtx, bool inOldPhase4EvacWorker,
+                         bool verifiedObjectStart, bool *outWonCopy) {
     if (outWonCopy != NULL)
         *outWonCopy = false;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
@@ -119,20 +118,24 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
 
     HelixRegion *srcRegion = &heap->regions[srcRegionId];
     size_t srcGranule = HelixHeap_GranuleIndex(heap, addr);
-    if (LIKELY(atomic_load_explicit(&srcRegion->bitmapState,
-                                    memory_order_acquire) == HELIX_BM_FULL)) {
-        if (!HelixBitmap_Test(&heap->allocBitmap, srcGranule)) {
-            return obj;
-        }
-    } else if (atomic_load_explicit(&heap->hasRecycledRegions,
-                                    memory_order_acquire)) {
-        // Verify and cache ONLY the local TLAB slice (+8 KB lookahead) in
-        // allocBitmap, keeping evacuation strictly O(live TLAB slices) even on
-        // 8-128 MB regions instead of walking gigabytes of dead Young objects.
-        if (!HelixBitmap_Test(&heap->allocBitmap, srcGranule) &&
-            !HelixHeap_VerifyAndMaterializeObjectStartInSlice(heap, srcRegionId,
-                                                              obj)) {
-            return obj;
+    if (!verifiedObjectStart) {
+        if (LIKELY(atomic_load_explicit(&srcRegion->bitmapState,
+                                        memory_order_acquire) ==
+                   HELIX_BM_FULL)) {
+            if (!HelixBitmap_Test(&heap->allocBitmap, srcGranule)) {
+                return obj;
+            }
+        } else if (atomic_load_explicit(&heap->hasRecycledRegions,
+                                        memory_order_acquire)) {
+            // Verify and cache ONLY the local TLAB slice (+8 KB lookahead) in
+            // allocBitmap, keeping evacuation strictly O(live TLAB slices) even
+            // on 8-128 MB regions instead of walking gigabytes of dead Young
+            // objects.
+            if (!HelixBitmap_Test(&heap->allocBitmap, srcGranule) &&
+                !HelixHeap_VerifyAndMaterializeObjectStartInSlice(
+                    heap, srcRegionId, obj)) {
+                return obj;
+            }
         }
     }
 
@@ -310,12 +313,19 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
             if (!pointerFree) {
                 // Enqueue for single-phase young traversal & child reference
                 // update (fast L1 local stack for GC workers, shared queue for
-                // LVB).
+                // LVB). Tag bit 0 when evacuated from a verified-live source
+                // (Humongous, mutator LVB, !oldReclaimedEver, or a tagged
+                // Step-2 parent) so Step 2 preserves O(1) verified-start
+                // evacuation along verified live graphs while keeping objects
+                // reached from unverified Old/Pinned cards quarantined.
+                void *yItem = verifiedObjectStart
+                                  ? (void *)((uintptr_t)copy |
+                                             HELIX_YOUNG_ITEM_VERIFIED_TAG)
+                                  : (void *)copy;
                 if (youngCtx != NULL && youngCtx->youngStack != NULL) {
-                    HelixLocalStack_Push(youngCtx->youngStack, (void *)copy);
+                    HelixLocalStack_Push(youngCtx->youngStack, yItem);
                 } else {
-                    void *item = (void *)copy;
-                    HelixWorkQueue_PushItems(&heap->youngWorkQueue, &item, 1);
+                    HelixWorkQueue_PushItems(&heap->youngWorkQueue, &yItem, 1);
                 }
                 if (UNLIKELY(helix_shouldDeferReferenceKind(
                         heap, Rtti_ReferenceKind(rtti)))) {
@@ -379,11 +389,13 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                                        *)&scalanative_GC_helix_evac_active,
                                   memory_order_acquire) &
                               HELIX_EVAC_ACTIVE_YOUNG) != 0U)) {
+                    void *yItem = verifiedObjectStart
+                                      ? (void *)((uintptr_t)copy |
+                                                 HELIX_YOUNG_ITEM_VERIFIED_TAG)
+                                      : (void *)copy;
                     if (youngCtx != NULL && youngCtx->youngStack != NULL) {
-                        HelixLocalStack_Push(youngCtx->youngStack,
-                                             (void *)copy);
+                        HelixLocalStack_Push(youngCtx->youngStack, yItem);
                     } else {
-                        void *yItem = (void *)copy;
                         HelixWorkQueue_PushItems(&heap->youngWorkQueue, &yItem,
                                                  1);
                     }
@@ -416,7 +428,14 @@ Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab) {
     return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, false,
-                                    NULL);
+                                    false, NULL);
+}
+
+Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
+                                              HelixAllocBuffer *youngPlab,
+                                              HelixAllocBuffer *oldPlab) {
+    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, false,
+                                    true, NULL);
 }
 
 void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator) {
@@ -809,12 +828,16 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
     size_t gCur = HelixHeap_GranuleIndex(heap, base);
     size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+    bool hasLiveBitmap = (heap->liveBitmap.words != NULL);
     size_t found = 0;
     while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &found)) {
         Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
         uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
         if (HelixObject_IsForwardedWord(h)) {
             HelixBitmap_ClearBitAtomic(&heap->allocBitmap, found);
+            if (hasLiveBitmap) {
+                HelixBitmap_ClearBitAtomic(&heap->liveBitmap, found);
+            }
             atomic_store_explicit((_Atomic(uintptr_t) *)&obj->header, 0,
                                   memory_order_relaxed);
         }

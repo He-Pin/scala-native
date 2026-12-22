@@ -83,6 +83,13 @@
 //     with populated cards dirtied for parallel helix_workerYoungEvac scanning.
 // =============================================================================
 
+// Low-bit verified-live source tag for items queued in `heap->youngWorkQueue`
+// (sole consumer: `helix_workerYoungEvac` Step 2). Bit 0 is always free on
+// aligned managed objects (`HELIX_ALLOC_ALIGNMENT >= 16`).
+#define HELIX_YOUNG_ITEM_VERIFIED_TAG ((uintptr_t)1U)
+_Static_assert(HELIX_ALLOC_ALIGNMENT >= 2U,
+               "HELIX_YOUNG_ITEM_VERIFIED_TAG requires >= 2B object alignment");
+
 typedef struct HelixYoungWorkerStats {
     uint64_t copiedBytes;
     uint64_t promotedBytes;
@@ -92,6 +99,7 @@ typedef struct YoungSlotCtx {
     bool keepCardDirty;
     bool keepOldDeltaDirty;
     bool markSlotCardDirectly;
+    bool verifiedObjectStart;
     size_t lastDirtyCard;
     bool oldGcActive;
     bool oldGroupEvacActive;
@@ -422,9 +430,13 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
         (mode == HELIX_VISIT_YOUNG_CARD && st == HELIX_REGION_OLD &&
          atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                               memory_order_relaxed) == HELIX_CSET_OLD);
+    bool oldLiveValidForYoung =
+        (mode == HELIX_VISIT_YOUNG_CARD && st == HELIX_REGION_OLD &&
+         heap->liveBitmap.words != NULL &&
+         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire));
     bool filterLiveOld =
-        (st == HELIX_REGION_OLD) &&
-        (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE || isOldCSetForYoung);
+        (st == HELIX_REGION_OLD) && (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE ||
+                                     isOldCSetForYoung || oldLiveValidForYoung);
     uintptr_t oldTams =
         filterLiveOld ? atomic_load_explicit(&r->tams, memory_order_acquire)
                       : 0;
@@ -655,12 +667,11 @@ HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap,
                                                    int32_t refKind);
 
 // Shared core evacuation & cycle coordination helpers (HelixCollector.c).
-HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
-                                                HelixAllocBuffer *youngPlab,
-                                                HelixAllocBuffer *oldPlab,
-                                                YoungSlotCtx *youngCtx,
-                                                bool inOldPhase4EvacWorker,
-                                                bool *outWonCopy);
+HELIX_INTERNAL Object *
+helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
+                         HelixAllocBuffer *youngPlab, HelixAllocBuffer *oldPlab,
+                         YoungSlotCtx *youngCtx, bool inOldPhase4EvacWorker,
+                         bool verifiedObjectStart, bool *outWonCopy);
 HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
                                              bool callerIsMutator);
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,

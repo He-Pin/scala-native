@@ -318,10 +318,19 @@ typedef struct HelixHeap {
     // Admission gate blocking new Young GCs during STW transition boundaries
     // and active Phase 4 worker slices (opened between slices on preemption).
     atomic_bool youngGcBlocked;
+    // True while Old Phase 1 concurrent marking can yield its worker pool at
+    // object/span boundaries so co-running Young GC runs full-core parallel
+    // instead of degrading to single-threaded fallback.
+    atomic_bool oldMarkPreemptible;
+    atomic_bool oldMarkPreemptRequested;
     // True while Old Group Phase 4.2/4.3/4.3b can yield at chunk boundaries
     // for a full-core preemptive Young GC.
     atomic_bool oldPhase4Preemptible;
     atomic_bool oldPhase4PreemptRequested;
+    // Set strictly by a worker that actually yields on a preemption request
+    // during the current `helix_dispatchTaskLocked` slice (reset at dispatch
+    // entry) so skew reporting never races with global preemption flags.
+    atomic_bool taskSlicePreempted;
     atomic_bool chasingMode;
     atomic_int currentOldGroup;
     atomic_uint_fast64_t youngGcCount;
@@ -339,6 +348,17 @@ typedef struct HelixHeap {
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
     // exist anywhere in the heap.
     atomic_bool hasRecycledRegions;
+    // Monotonically flips false -> true on the first Old/Humongous region free,
+    // Full-STW dead-object sweep/recycle, `oldLiveBitmapValid = true` enable
+    // (which lets Young GC skip dead pre-TAMS Old objects whose stale Young
+    // slots could later point into recycled Young regions), or Young emergency
+    // pin rescue. While false, no dead Old/pinned object can retain a stale
+    // pointer to a region later recycled into Young CSet.
+    atomic_bool oldReclaimedEver;
+    // True whenever `liveBitmap` accurately marks all live pre-TAMS objects in
+    // every HELIX_REGION_OLD region (valid from Final-Mark / Full STW until
+    // the next Old/Full GC clears `liveBitmap` while Young GCs are blocked).
+    atomic_bool oldLiveBitmapValid;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated parallel work queues (PR #5792: prevent cross-queue
@@ -1056,9 +1076,22 @@ enum { HELIX_BG_UNINIT = 0, HELIX_BG_RUNNING = 1, HELIX_BG_FAILED = 2 };
 HELIX_INTERNAL void helix_saveStartupAffinity(void);
 #endif
 
+typedef struct HelixTaskSkewWarn {
+    bool pending;
+    HelixWorkerTask task;
+    uint32_t workIF;
+    uint32_t bytesIF;
+    int workers;
+    uint64_t totalWork;
+    uint64_t totalBytes;
+    uint64_t totalStalls;
+} HelixTaskSkewWarn;
+
 HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                                              HelixWorkerTask task,
                                              size_t workUnits,
-                                             bool useChasingThreads);
+                                             bool useChasingThreads,
+                                             HelixTaskSkewWarn *outWarn);
+HELIX_INTERNAL void helix_emitTaskSkewWarnSafe(const HelixTaskSkewWarn *warn);
 
 #endif // HELIX_HEAP_H
