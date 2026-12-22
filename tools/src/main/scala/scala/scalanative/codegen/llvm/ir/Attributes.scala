@@ -93,6 +93,32 @@ private[scalanative] object Attribute {
 
   /** A string attribute, `"key"="value"`, or `"key"` if the value is empty. */
   final case class Str(key: String, value: String) extends Attribute
+
+  /** LLVM 16+ `memory(...)` attribute bit-packing (`MemoryEffectsBase::toIntValue()`).
+   *  Bits `[1:0]` = argmem, `[3:2]` = inaccessiblemem, `[5:4]` = other.
+   */
+  object Memory {
+    final val EffectNone = 0
+    final val EffectRead = 1
+    final val EffectWrite = 2
+    final val EffectReadWrite = 3
+
+    def pack(argMem: Int = EffectNone, inaccessibleMem: Int = EffectNone, other: Int = EffectNone): Long = {
+      ((argMem & 3) | ((inaccessibleMem & 3) << 2) | ((other & 3) << 4)).toLong
+    }
+
+    def all(effect: Int): Long = pack(effect, effect, effect)
+
+    def attr(argMem: Int = EffectNone, inaccessibleMem: Int = EffectNone, other: Int = EffectNone): IntAttr =
+      IntAttr(AttributeKind.Memory, pack(argMem, inaccessibleMem, other))
+
+    final val None: IntAttr = IntAttr(AttributeKind.Memory, 0L)
+    final val ReadOnly: IntAttr = IntAttr(AttributeKind.Memory, all(EffectRead))
+    final val WriteOnly: IntAttr = IntAttr(AttributeKind.Memory, all(EffectWrite))
+    final val ArgMemReadOnly: IntAttr = attr(argMem = EffectRead)
+    final val ArgMemReadWrite: IntAttr = attr(argMem = EffectReadWrite)
+    final val InaccessibleMemReadWrite: IntAttr = attr(inaccessibleMem = EffectReadWrite)
+  }
 }
 
 /** The attributes of a function, of its result and of each parameter, as sets of [[AttributeTable]], in the order they
