@@ -3665,10 +3665,15 @@ private[codegen] abstract class AbstractCodeGen(
             ri += 1
           }
           if (spLocalDerivedElem.nonEmpty && liveArr.length > 0) {
+            val activeLive = if (normalLiveArr != null) normalLiveArr else liveArr
             spLocalDerivedElem.foreach {
               case (derivedId, (baseId, elemTy, elemIdxs)) =>
                 val baseReloc = spCurrentRef.get(baseId)
-                if (baseReloc.isDefined && liveArr.contains(baseId)) {
+                if (
+                  baseReloc.isDefined &&
+                  java.util.Arrays.binarySearch(activeLive, baseId) >= 0 &&
+                  java.util.Arrays.binarySearch(activeLive, derivedId) >= 0
+                ) {
                   val relVal = baseReloc.get
                   val relTy = functionBuilder.typeOf(relVal)
                   if (relTy != types.ptr) {
@@ -3784,10 +3789,15 @@ private[codegen] abstract class AbstractCodeGen(
                 ri += 1
               }
               if (spLocalDerivedElem.nonEmpty && liveArr.length > 0) {
+                val activeUnwindLive = liveArr
                 spLocalDerivedElem.foreach {
                   case (derivedId, (baseId, elemTy, elemIdxs)) =>
                     val baseReloc = spCurrentRef.get(baseId)
-                    if (baseReloc.isDefined && liveArr.contains(baseId)) {
+                    if (
+                      baseReloc.isDefined &&
+                      java.util.Arrays.binarySearch(activeUnwindLive, baseId) >= 0 &&
+                      java.util.Arrays.binarySearch(activeUnwindLive, derivedId) >= 0
+                    ) {
                       val relVal = baseReloc.get
                       val relTy = functionBuilder.typeOf(relVal)
                       if (relTy != types.ptr) {
