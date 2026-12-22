@@ -1,0 +1,1430 @@
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+
+#include "HelixHeapInternal.h"
+#include "HelixBarrier.h"
+#include "HelixCollector.h"
+#include "HelixObject.h"
+#include "HelixSynchronizer.h"
+#include "shared/GCConfig.h"
+#include <assert.h>
+#include <string.h>
+
+extern void *scalanative_createOutOfMemoryError(void);
+__attribute__((noreturn)) extern void scalanative_throw(void *obj);
+__attribute__((noreturn)) extern void
+scalanative_throwOutOfMemoryErrorFallback(void);
+
+// =============================================================================
+// Fast TLAB / Copy PLAB Allocation & Rollback
+// =============================================================================
+// See HELIX_ALLOC_BITMAP_WORD_BYTES in HelixHeap.h.
+
+static bool refillBufferFromRegion(HelixHeap *heap, HelixAllocBuffer *buf,
+                                   HelixRegion *r, size_t minSize,
+                                   size_t chunkSize, bool zeroSlice,
+                                   uint32_t *outRetries) {
+    size_t alignedChunk =
+        Helix_AlignUp(chunkSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    uintptr_t end = HelixRegion_End(heap->heapBase, heap->regionShift, r->id);
+    uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uint32_t retries = 0U;
+    for (;;) {
+        if (cur >= end) {
+            if (outRetries != NULL)
+                *outRetries = retries;
+            return false;
+        }
+        size_t avail = (size_t)(end - cur);
+        if (avail < minSize) {
+            if (outRetries != NULL)
+                *outRetries = retries;
+            return false;
+        }
+        size_t take = avail < alignedChunk ? avail : alignedChunk;
+        if (atomic_compare_exchange_weak_explicit(&r->top, &cur, cur + take,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
+            if (outRetries != NULL)
+                *outRetries = retries;
+            if (zeroSlice) {
+                uintptr_t dirty =
+                    atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+                helixZeroClaimedRange(cur, cur + take, dirty);
+                // Mark the 512B-aligned TLAB slice start as an anchor bit in
+                // allocBitmap so fast-path alloc_small needs zero bitmap RMWs.
+                // Atomic OR keeps concurrent multi-mutator slices in a shared
+                // Young region race-free with on-demand slice materialization.
+                HelixBitmap_SetAtomic(&heap->allocBitmap,
+                                      HelixHeap_GranuleIndex(heap, cur));
+            }
+            // Write cursor before spanStart (spanStart was cleared by
+            // FlushTlabMetrics before refill) so concurrent racy metric readers
+            // never observe a stale cursor with a lower new spanStart.
+            __atomic_store_n(&buf->cursor, cur, __ATOMIC_RELAXED);
+            __atomic_store_n(&buf->spanStart, cur, __ATOMIC_RELAXED);
+            buf->limit = cur + take;
+            buf->regionId = r->id;
+            return true;
+        }
+        retries++;
+    }
+}
+
+static bool tryRefillFromActivePool(
+    HelixHeap *heap, HelixActiveRegionPool *pool, HelixAllocBuffer *buf,
+    HelixRegionState targetState, uint8_t targetAge, size_t alignedSize,
+    size_t refillSize, bool zeroSlice, uintptr_t threadSalt) {
+    if (pool == NULL || buf == NULL)
+        return false;
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (UNLIKELY(stripes == 0U))
+        stripes = 1U;
+    if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
+        stripes = HELIX_ACTIVE_REGION_STRIPES;
+    uint32_t start = HelixActivePool_PreferredStripe(pool, threadSalt);
+    uint32_t mask = stripes - 1U;
+    for (uint32_t s = 0; s < stripes; s++) {
+        uint32_t idx = (start + s) & mask;
+        uint32_t activeId =
+            atomic_load_explicit(&pool->slots[idx], memory_order_acquire);
+        if (!helixIsRegionEligibleForPool(heap, activeId, targetState,
+                                          targetAge))
+            continue;
+        uint32_t retries = 0U;
+        bool ok = refillBufferFromRegion(heap, buf, &heap->regions[activeId],
+                                         alignedSize, refillSize, zeroSlice,
+                                         &retries);
+        if (UNLIKELY(retries >= 2U)) {
+            HelixActivePool_NoteContention(heap, pool, retries);
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void *allocFromBufferOrNewRegion(HelixHeap *heap, HelixAllocBuffer *buf,
+                                        HelixActiveRegionPool *pool,
+                                        uintptr_t threadSalt,
+                                        HelixRegionState targetState,
+                                        uint8_t targetAge, size_t alignedSize,
+                                        size_t refillSize, bool allowReserve,
+                                        bool zeroMemory, bool allowGrow) {
+    if (buf != NULL && buf->cursor + alignedSize <= buf->limit) {
+        uintptr_t ptr = buf->cursor;
+        __atomic_store_n(&buf->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
+        return (void *)ptr;
+    }
+
+    size_t want = alignedSize > refillSize ? alignedSize : refillSize;
+    if (want > heap->regionSize) {
+        return NULL;
+    }
+
+    if (buf != NULL) {
+        for (int retry = 0; retry < 3; retry++) {
+            uint32_t stripeIdx =
+                (pool != NULL)
+                    ? HelixActivePool_PreferredStripe(pool, threadSalt)
+                    : 0U;
+            HelixRegion *r = helix_allocRegionForPoolImpl(
+                heap, pool, stripeIdx, targetState, targetAge, alignedSize,
+                allowReserve, allowGrow);
+            if (r == NULL) {
+                return NULL;
+            }
+            uint32_t casRetries = 0U;
+            if (refillBufferFromRegion(heap, buf, r, alignedSize, want,
+                                       zeroMemory, &casRetries)) {
+                if (UNLIKELY(pool != NULL && casRetries >= 2U)) {
+                    HelixActivePool_NoteContention(heap, pool, casRetries);
+                }
+                uintptr_t ptr = buf->cursor;
+                __atomic_store_n(&buf->cursor, ptr + alignedSize,
+                                 __ATOMIC_RELAXED);
+                return (void *)ptr;
+            }
+            if (UNLIKELY(pool != NULL && casRetries >= 2U)) {
+                HelixActivePool_NoteContention(heap, pool, casRetries);
+            }
+        }
+        return NULL;
+    }
+
+    HelixRegion *r = helix_allocRegionImpl(heap, targetState, targetAge,
+                                           allowReserve, allowGrow);
+    if (r == NULL) {
+        return NULL;
+    }
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
+    atomic_store_explicit(&r->top, base + alignedSize, memory_order_release);
+    if (zeroMemory) {
+        uintptr_t dirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+        helixZeroClaimedRange(base, base + alignedSize, dirty);
+        HelixBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
+                                        HelixHeap_GranuleIndex(heap, base));
+    }
+    return (void *)base;
+}
+
+static inline size_t helixTlabTargetSize(const HelixHeap *heap,
+                                         const HelixAllocBuffer *tlab) {
+    size_t target = heap->tlabMinRefillSize;
+    if (tlab != NULL && tlab->nextPlabSize >= heap->tlabMinRefillSize) {
+        target = tlab->nextPlabSize;
+    }
+    if (target > heap->tlabMaxRefillSize) {
+        target = heap->tlabMaxRefillSize;
+    }
+    return target;
+}
+
+static inline void helixTlabAdvanceSize(const HelixHeap *heap,
+                                        HelixAllocBuffer *tlab,
+                                        size_t currentTarget) {
+    if (tlab == NULL)
+        return;
+    size_t base = currentTarget < heap->tlabMinRefillSize
+                      ? heap->tlabMinRefillSize
+                      : currentTarget;
+    // jemalloc tcache_ncached_fill_after_refill: double on consecutive refills
+    // within a Young cycle up to tlabMaxRefillSize so hot carrier threads cut
+    // slow-path r->top CAS traffic by up to 75%.
+    size_t next = Helix_AlignUp(base << 1, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    if (next > heap->tlabMaxRefillSize) {
+        next = heap->tlabMaxRefillSize;
+    }
+    tlab->nextPlabSize = (uint32_t)next;
+}
+
+static inline size_t helixPlabTargetSize(const HelixAllocBuffer *plab,
+                                         size_t alignedSize) {
+    size_t target = HELIX_PLAB_MIN_SIZE;
+    if (plab != NULL && plab->nextPlabSize >= HELIX_PLAB_MIN_SIZE) {
+        target = plab->nextPlabSize;
+    }
+    return alignedSize > target ? alignedSize : target;
+}
+
+static inline void helixPlabAdvanceSize(HelixAllocBuffer *plab,
+                                        size_t currentTarget) {
+    if (plab == NULL)
+        return;
+    size_t base = currentTarget < HELIX_PLAB_MIN_SIZE ? HELIX_PLAB_MIN_SIZE
+                                                      : currentTarget;
+    size_t next =
+        Helix_AlignUp(base + (base >> 1), HELIX_ALLOC_BITMAP_WORD_BYTES);
+    if (next > HELIX_PLAB_SIZE) {
+        next = HELIX_PLAB_SIZE;
+    }
+    plab->nextPlabSize = (uint32_t)next;
+}
+
+void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
+                          HelixRegionState targetState, uint8_t targetAge,
+                          size_t alignedSize, bool allowReserve) {
+    size_t plabTarget = helixPlabTargetSize(plab, alignedSize);
+    if (plab != NULL && plab->regionId != UINT32_MAX) {
+        // Verify PLAB still belongs to a compatible non-CSet region of
+        // targetState & age.
+        HelixRegion *curR = &heap->regions[plab->regionId];
+        if (atomic_load_explicit(&curR->state, memory_order_acquire) !=
+                (int)targetState ||
+            atomic_load_explicit(&curR->age, memory_order_relaxed) !=
+                targetAge ||
+            atomic_load_explicit(
+                (_Atomic(uint8_t) *)&heap->csetTable[plab->regionId],
+                memory_order_acquire) != HELIX_CSET_NONE) {
+            plab->cursor = 0;
+            plab->limit = 0;
+            plab->spanStart = 0;
+            plab->regionId = UINT32_MAX;
+            plab->nextPlabSize = 0;
+            plabTarget = helixPlabTargetSize(plab, alignedSize);
+        } else if (plab->cursor + alignedSize <= plab->limit) {
+            uintptr_t ptr = plab->cursor;
+            plab->cursor += alignedSize;
+            return (void *)ptr;
+        } else if (refillBufferFromRegion(heap, plab, curR, alignedSize,
+                                          plabTarget, false, NULL)) {
+            helixPlabAdvanceSize(plab, plabTarget);
+            if (plab->cursor + alignedSize <= plab->limit) {
+                uintptr_t ptr = plab->cursor;
+                plab->cursor += alignedSize;
+                return (void *)ptr;
+            }
+        }
+    }
+
+    size_t want = plabTarget;
+    // Reuse shared active Old / Survivor To-Space regions before allocating a
+    // brand-new region so small promotions and multi-age survivors pack densely
+    // across GC cycles and parallel workers.
+    HelixActiveRegionPool *activePool = NULL;
+    _Atomic(uint32_t) *ageSlot = NULL;
+    if (plab != NULL) {
+        if (targetState == HELIX_REGION_OLD) {
+            activePool = &heap->activeOldCopyPool;
+        } else if (targetState == HELIX_REGION_YOUNG_SURVIVOR) {
+            if (targetAge == 1U) {
+                activePool = &heap->activeSurvivorCopyPool;
+            } else if (targetAge >= 2U && targetAge < HELIX_MAX_PROMOTION_AGE) {
+                ageSlot = &heap->activeSurvivorByAge[targetAge];
+            }
+        }
+    }
+    uintptr_t threadSalt =
+        (plab != NULL) ? (uintptr_t)plab : (uintptr_t)&threadSalt;
+    if (activePool != NULL && want <= heap->regionSize &&
+        tryRefillFromActivePool(heap, activePool, plab, targetState, targetAge,
+                                alignedSize, want, false, threadSalt)) {
+        helixPlabAdvanceSize(plab, want);
+        if (plab->cursor + alignedSize <= plab->limit) {
+            uintptr_t ptr = plab->cursor;
+            plab->cursor += alignedSize;
+            return (void *)ptr;
+        }
+    }
+    uint32_t seenAgeId = UINT32_MAX;
+    if (ageSlot != NULL && want <= heap->regionSize) {
+        seenAgeId = atomic_load_explicit(ageSlot, memory_order_acquire);
+        if (helixIsRegionEligibleForPool(heap, seenAgeId, targetState,
+                                         targetAge) &&
+            refillBufferFromRegion(heap, plab, &heap->regions[seenAgeId],
+                                   alignedSize, want, false, NULL)) {
+            helixPlabAdvanceSize(plab, want);
+            if (plab->cursor + alignedSize <= plab->limit) {
+                uintptr_t ptr = plab->cursor;
+                plab->cursor += alignedSize;
+                return (void *)ptr;
+            }
+        }
+    }
+
+    void *res = allocFromBufferOrNewRegion(heap, plab, activePool, threadSalt,
+                                           targetState, targetAge, alignedSize,
+                                           want, allowReserve, false, true);
+    if (res != NULL && plab != NULL) {
+        helixPlabAdvanceSize(plab, want);
+        if (ageSlot != NULL && plab->regionId != UINT32_MAX) {
+            atomic_compare_exchange_strong_explicit(
+                ageSlot, &seenAgeId, plab->regionId, memory_order_acq_rel,
+                memory_order_relaxed);
+        }
+    }
+    return res;
+}
+
+void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
+                        size_t alignedSize) {
+    if (copy == NULL)
+        return;
+    if (plab != NULL && plab->cursor == (uintptr_t)copy + alignedSize) {
+        if (plab->regionId != UINT32_MAX) {
+            helixRegionRaiseDirtyLimit(&heap->regions[plab->regionId],
+                                       (uintptr_t)copy + alignedSize);
+        }
+        plab->cursor = (uintptr_t)copy;
+    }
+}
+
+void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab) {
+    if (plab == NULL)
+        return;
+    if (plab->regionId != UINT32_MAX && plab->cursor < plab->limit) {
+        uintptr_t alignedCursor =
+            Helix_AlignUp(plab->cursor, HELIX_ALLOC_BITMAP_WORD_BYTES);
+        if (alignedCursor < plab->limit) {
+            HelixRegion *r = &heap->regions[plab->regionId];
+            if (atomic_load_explicit(&r->state, memory_order_acquire) !=
+                    HELIX_REGION_FREE &&
+                alignedCursor >=
+                    atomic_load_explicit(&r->tams, memory_order_acquire)) {
+                // Record the full claimed PLAB limit as potentially dirty
+                // BEFORE rolling r->top back, so any speculative memcpy rolled
+                // back via HelixHeap_UndoCopy is guaranteed to be zeroed if
+                // this region is later recycled as HELIX_REGION_YOUNG.
+                helixRegionRaiseDirtyLimit(r, plab->limit);
+                uintptr_t expected = plab->limit;
+                atomic_compare_exchange_strong_explicit(
+                    &r->top, &expected, alignedCursor, memory_order_acq_rel,
+                    memory_order_relaxed);
+            }
+        }
+    }
+    plab->cursor = 0;
+    plab->limit = 0;
+    plab->spanStart = 0;
+    plab->regionId = UINT32_MAX;
+    plab->nextPlabSize = 0;
+}
+
+static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
+                                    Object *obj, Rtti *rtti, size_t alignedSize,
+                                    bool usedTlab) {
+    Object_SetRtti(obj, rtti);
+    // Young TLAB slices record a single 512B-aligned anchor bit in allocBitmap
+    // on refill, so per-object TLAB allocations need zero bitmap writes.
+    // Non-TLAB (Humongous / unattached) allocations publish per-object bits
+    // with release ordering.
+    size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
+    if (UNLIKELY(!usedTlab || self == NULL)) {
+        atomic_thread_fence(memory_order_release);
+        HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+#if GC_METRICS_ENABLED
+        if (self != NULL) {
+            uint64_t prev = atomic_load_explicit(&self->allocatedBytes,
+                                                 memory_order_relaxed);
+            atomic_store_explicit(&self->allocatedBytes, prev + alignedSize,
+                                  memory_order_relaxed);
+        }
+#else
+        (void)alignedSize;
+#endif
+    }
+
+    // ObjectTracer owners (virtual-thread SuspendedStacks) register via
+    // scalanative_GC_trace_owned before their captured stacks leave global
+    // roots; only intrinsically pinned BlobArrays need allocation-time pinning
+    // and specialObjects tracking.
+    if (UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))) {
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        // Ensure allocBitmap bit is set for specialObjects so Init-Young STW
+        // verifies liveness in O(1) instead of walking Young TLAB slices.
+        HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+        if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
+            HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
+        }
+        HelixHeap_RegisterSpecialObject(heap, obj);
+    }
+}
+
+static inline bool hasFreeRegionsForMutator(HelixHeap *heap,
+                                            uint32_t minRegionsNeeded) {
+    uint32_t freeR =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t reserve = HelixHeap_MinFreeReserveRegions(heap);
+    if (minRegionsNeeded <= 1U) {
+        return freeR > reserve;
+    }
+    return freeR >= minRegionsNeeded;
+}
+
+void helix_waitBgProgressSlice(HelixHeap *heap, long waitNs) {
+    if (heap->bgThreadStarted) {
+        MutatorThread *self = currentMutatorThread;
+        if (self != NULL) {
+            HelixMutatorThread_SwitchState(self,
+                                           GC_MutatorThreadState_Unmanaged);
+        }
+        helix_mutex_lock(&heap->bgLock);
+        if (!hasFreeRegionsForMutator(heap, 1U) &&
+            (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+             atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
+            helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock, waitNs);
+        }
+        helix_mutex_unlock(&heap->bgLock);
+        if (self != NULL) {
+            HelixMutatorThread_Admit(self);
+        }
+    } else {
+        if (currentMutatorThread != NULL) {
+            scalanative_GC_yield();
+        }
+        thread_yield();
+    }
+}
+
+static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
+                                  uint64_t entryFullGcCount,
+                                  bool canUseRecycledGaps) {
+    // Sustained or multi-mutator stalls trigger Chasing Mode (all CPU cores)
+    // to burst GC workers across CPU cores while running concurrent Young/Old
+    // cycles before ever resorting to Fallback STW Full GC. Defer Chasing Mode
+    // on a single-mutator first-step handoff so short ephemeral Young cycles
+    // avoid unnecessary thread wakeups and context-switch storms.
+    uint32_t prevStalled = atomic_fetch_add_explicit(&heap->stalledMutators, 1,
+                                                     memory_order_acq_rel);
+    bool enteredChasing = false;
+    if (prevStalled > 0U ||
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+        HelixHeap_EnterChasingMode(heap);
+        enteredChasing = true;
+    }
+
+    bool triedFreshOldThisStall = false;
+    for (int step = 0;
+         step < 96 && !hasFreeRegionsForMutator(heap, minRegionsNeeded);
+         step++) {
+        if (canUseRecycledGaps &&
+            atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
+                entryFullGcCount &&
+            HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+            break;
+        }
+        if (step >= 1 && !enteredChasing) {
+            HelixHeap_EnterChasingMode(heap);
+            enteredChasing = true;
+        }
+        bool yActive =
+            atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
+        bool oActive =
+            atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+
+        if (yActive) {
+            helix_waitBgProgressSlice(heap, 2000000L); // 2ms bounded slice
+            continue;
+        }
+
+        if (oActive) {
+            // Co-running & Preemptive Young + Old GC: while Old GC is outside
+            // a STW transition (`!youngGcBlocked`) and Young regions exist,
+            // run full-core Young GC immediately; if Old Phase 4 is running
+            // a preemptible worker slice, signal preemption so Old yields at
+            // the next 64 KiB / card-batch boundary (~30us) and hands the
+            // worker pool to Young GC.
+            if (atomic_load_explicit(&heap->youngRegionCount,
+                                     memory_order_acquire) > 0U) {
+                if (!atomic_load_explicit(&heap->youngGcBlocked,
+                                          memory_order_acquire)) {
+                    if (HelixCollector_CollectYoungIfNoFull(heap, true,
+                                                            entryFullGcCount) &&
+                        hasFreeRegionsForMutator(heap, minRegionsNeeded)) {
+                        break;
+                    }
+                } else if (atomic_load_explicit(&heap->oldPhase4Preemptible,
+                                                memory_order_acquire)) {
+                    atomic_store_explicit(&heap->bgRequestYoung, true,
+                                          memory_order_release);
+                    atomic_store_explicit(&heap->oldPhase4PreemptRequested,
+                                          true, memory_order_release);
+                }
+            }
+            helix_waitBgProgressSlice(heap, 2000000L);
+            continue;
+        }
+
+        // Neither Young nor Old GC is currently active: run concurrent Young
+        // GC first, then a fresh concurrent Old GC covering newly promoted
+        // objects.
+        if (atomic_load_explicit(&heap->youngRegionCount,
+                                 memory_order_acquire) > 0U) {
+            HelixCollector_CollectYoungIfNoFull(heap, true, entryFullGcCount);
+            if (hasFreeRegionsForMutator(heap, minRegionsNeeded) ||
+                (canUseRecycledGaps &&
+                 atomic_load_explicit(&heap->fullGcCount,
+                                      memory_order_acquire) !=
+                     entryFullGcCount &&
+                 HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+                break;
+            }
+        }
+        if (!triedFreshOldThisStall) {
+            triedFreshOldThisStall = true;
+            HelixCollector_CollectOldIfNoFull(heap, true, entryFullGcCount);
+            if (hasFreeRegionsForMutator(heap, minRegionsNeeded) ||
+                (canUseRecycledGaps &&
+                 atomic_load_explicit(&heap->fullGcCount,
+                                      memory_order_acquire) !=
+                     entryFullGcCount &&
+                 HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if (atomic_fetch_sub_explicit(&heap->stalledMutators, 1,
+                                  memory_order_acq_rel) == 1 &&
+        enteredChasing) {
+        HelixHeap_LeaveChasingMode(heap);
+    }
+}
+
+// =============================================================================
+// Emergency OOM Reserve & Recoverable OutOfMemoryError Throwing
+// =============================================================================
+void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
+    if (atomic_load_explicit(&heap->emergencyRegionId, memory_order_acquire) !=
+        UINT32_MAX) {
+        return;
+    }
+    HelixRegion *r =
+        HelixHeap_AllocRegion(heap, HELIX_REGION_RESERVED, 0, false);
+    if (r != NULL) {
+        atomic_store_explicit(&heap->emergencyRegionId, r->id,
+                              memory_order_release);
+        atomic_store_explicit(&heap->emergencyClaimed, false,
+                              memory_order_release);
+    }
+}
+
+static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL)
+        return false;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong_explicit(
+            &heap->emergencyClaimed, &expected, true, memory_order_acq_rel,
+            memory_order_relaxed)) {
+        return false;
+    }
+    uint32_t rId = atomic_exchange_explicit(&heap->emergencyRegionId,
+                                            UINT32_MAX, memory_order_acq_rel);
+    if (rId == UINT32_MAX) {
+        return false;
+    }
+    HelixRegion *r = &heap->regions[rId];
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, rId);
+    size_t reserveSlice = HELIX_TLAB_MAX_REFILL < heap->regionSize
+                              ? HELIX_TLAB_MAX_REFILL
+                              : heap->regionSize;
+    uintptr_t end = base + reserveSlice;
+    atomic_store_explicit(&r->top, end, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_release);
+    atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->age, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->idleCycles = 0;
+    r->humongousSpan = 1;
+    atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
+                          memory_order_relaxed);
+    atomic_store_explicit(&r->state, HELIX_REGION_YOUNG, memory_order_release);
+    atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
+    helixZeroClaimedRange(
+        base, end, atomic_load_explicit(&r->dirtyLimit, memory_order_acquire));
+    HelixBitmap_SetExclusiveRelaxed(&heap->allocBitmap,
+                                    HelixHeap_GranuleIndex(heap, base));
+
+    HelixMutatorThread_FlushTlabMetrics(self);
+    __atomic_store_n(&self->tlab.cursor, base, __ATOMIC_RELAXED);
+    __atomic_store_n(&self->tlab.spanStart, base, __ATOMIC_RELAXED);
+    self->tlab.limit = end;
+    self->tlab.regionId = rId;
+    return true;
+}
+
+__attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    if (!HelixHeap_BeginEmergencyAllocation(heap)) {
+        scalanative_throwOutOfMemoryErrorFallback();
+    }
+    uint32_t rId = currentMutatorThread->tlab.regionId;
+    void *error = scalanative_createOutOfMemoryError();
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL && self->tlab.regionId == rId && rId != UINT32_MAX) {
+        HelixRegion *r = &heap->regions[rId];
+        helixRegionRaiseDirtyLimit(r, self->tlab.limit);
+        atomic_store_explicit(&r->top, self->tlab.cursor, memory_order_release);
+        HelixMutatorThread_FlushTlabMetrics(self);
+        self->tlab.regionId = UINT32_MAX;
+    }
+    scalanative_throw(error);
+}
+
+static void *tryDirectAllocFromYoungRegion(HelixHeap *heap, uint32_t regionId,
+                                           size_t alignedSize,
+                                           uint32_t *outRetries) {
+    if (!helixIsRegionEligibleForPool(heap, regionId, HELIX_REGION_YOUNG, 0U)) {
+        return NULL;
+    }
+    HelixRegion *r = &heap->regions[regionId];
+    size_t take = Helix_AlignUp(alignedSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    uintptr_t end =
+        HelixRegion_End(heap->heapBase, heap->regionShift, regionId);
+    uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uint32_t retries = 0U;
+    for (;;) {
+        if (cur >= end || (size_t)(end - cur) < take ||
+            UNLIKELY((cur & (HELIX_ALLOC_BITMAP_WORD_BYTES - 1U)) != 0U)) {
+            if (outRetries != NULL)
+                *outRetries = retries;
+            return NULL;
+        }
+        if (atomic_compare_exchange_weak_explicit(&r->top, &cur, cur + take,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
+            if (outRetries != NULL)
+                *outRetries = retries;
+            uintptr_t dirty =
+                atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+            helixZeroClaimedRange(cur, cur + take, dirty);
+            return (void *)cur;
+        }
+        retries++;
+    }
+}
+
+static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
+                                               size_t alignedSize,
+                                               uintptr_t threadSalt) {
+    HelixActiveRegionPool *pool = &heap->activeYoungPool;
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (UNLIKELY(stripes == 0U))
+        stripes = 1U;
+    if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
+        stripes = HELIX_ACTIVE_REGION_STRIPES;
+    uint32_t start = HelixActivePool_PreferredStripe(pool, threadSalt);
+    uint32_t mask = stripes - 1U;
+    for (uint32_t s = 0; s < stripes; s++) {
+        uint32_t idx = (start + s) & mask;
+        uint32_t sharedId =
+            atomic_load_explicit(&pool->slots[idx], memory_order_acquire);
+        uint32_t retries = 0U;
+        void *mem = tryDirectAllocFromYoungRegion(heap, sharedId, alignedSize,
+                                                  &retries);
+        if (UNLIKELY(retries >= 2U)) {
+            HelixActivePool_NoteContention(heap, pool, retries);
+        }
+        if (mem != NULL)
+            return mem;
+    }
+    return NULL;
+}
+
+static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
+                                           uintptr_t threadSalt,
+                                           bool allowReserve) {
+    size_t take = Helix_AlignUp(alignedSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    if (take > heap->regionSize)
+        return NULL;
+    HelixActiveRegionPool *pool = &heap->activeYoungPool;
+    for (int retry = 0; retry < 3; retry++) {
+        uint32_t stripeIdx = HelixActivePool_PreferredStripe(pool, threadSalt);
+        HelixRegion *r = helix_allocRegionForPoolImpl(heap, pool, stripeIdx,
+                                                      HELIX_REGION_YOUNG, 0U,
+                                                      take, allowReserve, true);
+        if (r == NULL)
+            return NULL;
+        uint32_t casRetries = 0U;
+        void *mem = tryDirectAllocFromYoungRegion(heap, r->id, alignedSize,
+                                                  &casRetries);
+        if (UNLIKELY(casRetries >= 2U)) {
+            HelixActivePool_NoteContention(heap, pool, casRetries);
+        }
+        if (mem != NULL)
+            return mem;
+    }
+    return NULL;
+}
+
+static void *tryRefillFromSharedYoungRegion(HelixHeap *heap,
+                                            HelixAllocBuffer *tlab,
+                                            size_t alignedSize,
+                                            size_t refillSize,
+                                            uintptr_t threadSalt) {
+    if (tlab == NULL)
+        return NULL;
+    if (tryRefillFromActivePool(heap, &heap->activeYoungPool, tlab,
+                                HELIX_REGION_YOUNG, 0U, alignedSize, refillSize,
+                                true, threadSalt) &&
+        tlab->cursor + alignedSize <= tlab->limit) {
+        uintptr_t ptr = tlab->cursor;
+        __atomic_store_n(&tlab->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
+        return (void *)ptr;
+    }
+    return NULL;
+}
+
+void HelixHeap_ClearRecycledGaps(HelixHeap *heap) {
+    mutex_lock(&heap->regionLock);
+    heap->recycledGapCount = 0U;
+    atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_release);
+    atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_release);
+    atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_release);
+    mutex_unlock(&heap->regionLock);
+}
+
+bool HelixHeap_PushRecycledGapSTW(HelixHeap *heap, uint32_t regionId,
+                                  uintptr_t start, uintptr_t end) {
+    uintptr_t alignedStart =
+        Helix_AlignUp(start, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    uintptr_t alignedEnd =
+        end & ~(uintptr_t)(HELIX_ALLOC_BITMAP_WORD_BYTES - 1U);
+    if (alignedEnd <= alignedStart ||
+        (size_t)(alignedEnd - alignedStart) < heap->tlabMinRefillSize) {
+        return false;
+    }
+    mutex_lock(&heap->regionLock);
+    if (heap->recycledGapCount == heap->recycledGapCapacity) {
+        uint32_t newCap = heap->recycledGapCapacity == 0U
+                              ? 32U
+                              : heap->recycledGapCapacity * 2U;
+        struct HelixRecycledGap *grown = (struct HelixRecycledGap *)realloc(
+            heap->recycledGaps, (size_t)newCap * sizeof(*grown));
+        if (grown == NULL) {
+            mutex_unlock(&heap->regionLock);
+            return false;
+        }
+        heap->recycledGaps = grown;
+        heap->recycledGapCapacity = newCap;
+    }
+    struct HelixRecycledGap *g = &heap->recycledGaps[heap->recycledGapCount++];
+    g->regionId = regionId;
+    g->cursor = alignedStart;
+    g->end = alignedEnd;
+    size_t gapBytes = (size_t)(alignedEnd - alignedStart);
+    size_t prevBytes =
+        atomic_load_explicit(&heap->recycledGapBytes, memory_order_relaxed);
+    atomic_store_explicit(&heap->recycledGapBytes, prevBytes + gapBytes,
+                          memory_order_release);
+    atomic_store_explicit(&heap->recycledGapHint, heap->recycledGapCount,
+                          memory_order_release);
+    mutex_unlock(&heap->regionLock);
+    return true;
+}
+
+static void *tryAllocFromRecycledGaps(HelixHeap *heap, HelixAllocBuffer *tlab,
+                                      size_t alignedSize, size_t refillSize,
+                                      bool countUnfitMiss) {
+    if (LIKELY(atomic_load_explicit(&heap->recycledGapHint,
+                                    memory_order_acquire) == 0U)) {
+        return NULL;
+    }
+    size_t minSlice = Helix_AlignUp(alignedSize, HELIX_ALLOC_BITMAP_WORD_BYTES);
+    size_t want =
+        Helix_AlignUp(refillSize > alignedSize ? refillSize : alignedSize,
+                      HELIX_ALLOC_BITMAP_WORD_BYTES);
+    size_t minRetain = heap->tlabMinRefillSize;
+    if (minRetain < HELIX_ALLOC_BITMAP_WORD_BYTES) {
+        minRetain = HELIX_ALLOC_BITMAP_WORD_BYTES;
+    }
+    uint32_t rId = UINT32_MAX;
+    uintptr_t sliceStart = 0;
+    uintptr_t sliceEnd = 0;
+
+    mutex_lock(&heap->regionLock);
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t idx = 0U;
+    while (idx < heap->recycledGapCount) {
+        struct HelixRecycledGap *g = &heap->recycledGaps[idx];
+        uint32_t candId = g->regionId;
+        size_t avail = (g->end > g->cursor) ? (size_t)(g->end - g->cursor) : 0U;
+        bool eligible =
+            candId < committed &&
+            atomic_load_explicit(&heap->regions[candId].state,
+                                 memory_order_acquire) == HELIX_REGION_YOUNG &&
+            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[candId],
+                                 memory_order_acquire) == HELIX_CSET_NONE;
+        if (!eligible || avail < minRetain) {
+            if (avail > 0U) {
+                size_t curB = atomic_load_explicit(&heap->recycledGapBytes,
+                                                   memory_order_relaxed);
+                atomic_store_explicit(&heap->recycledGapBytes,
+                                      curB > avail ? (curB - avail) : 0U,
+                                      memory_order_relaxed);
+            }
+            heap->recycledGaps[idx] =
+                heap->recycledGaps[--heap->recycledGapCount];
+            continue;
+        }
+        if (avail < minSlice) {
+            idx++;
+            continue;
+        }
+        size_t take = want <= avail ? want : avail;
+        // Absorb any trailing sliver smaller than minRetain into this slice
+        // (for TLABs) or retire it so tiny un-refillable stubs never linger
+        // and suppress proactive GC triggers.
+        size_t consumedBytes = take;
+        if (avail > take && (avail - take) < minRetain) {
+            if (tlab != NULL) {
+                take = avail;
+                consumedBytes = avail;
+            } else {
+                consumedBytes = avail;
+            }
+        }
+        rId = candId;
+        sliceStart = g->cursor;
+        sliceEnd = sliceStart + take;
+        g->cursor = sliceStart + consumedBytes;
+        size_t curB =
+            atomic_load_explicit(&heap->recycledGapBytes, memory_order_relaxed);
+        atomic_store_explicit(&heap->recycledGapBytes,
+                              curB > consumedBytes ? (curB - consumedBytes)
+                                                   : 0U,
+                              memory_order_release);
+        if (g->end <= g->cursor || (size_t)(g->end - g->cursor) < minRetain) {
+            heap->recycledGaps[idx] =
+                heap->recycledGaps[--heap->recycledGapCount];
+        }
+        // Publish the 512B-aligned anchor bit BEFORE advancing r->top with
+        // release ordering while holding regionLock so any reader observing
+        // r->top >= sliceEnd also observes the sliceStart anchor bit.
+        HelixBitmap_SetAtomic(&heap->allocBitmap,
+                              HelixHeap_GranuleIndex(heap, sliceStart));
+        HelixRegion *r = &heap->regions[rId];
+        uintptr_t curTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+        while (sliceEnd > curTop) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &r->top, &curTop, sliceEnd, memory_order_release,
+                    memory_order_relaxed)) {
+                break;
+            }
+        }
+        uintptr_t curDirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        while (sliceEnd > curDirty) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &r->dirtyLimit, &curDirty, sliceEnd, memory_order_release,
+                    memory_order_relaxed)) {
+                break;
+            }
+        }
+        break;
+    }
+    if (heap->recycledGapCount == 0U) {
+        atomic_store_explicit(&heap->recycledGapBytes, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&heap->recycledGapMisses, 0U,
+                              memory_order_release);
+    } else if (rId != UINT32_MAX) {
+        atomic_store_explicit(&heap->recycledGapMisses, 0U,
+                              memory_order_release);
+    } else if (countUnfitMiss) {
+        atomic_fetch_add_explicit(&heap->recycledGapMisses, 1U,
+                                  memory_order_acq_rel);
+    }
+    atomic_store_explicit(&heap->recycledGapHint, heap->recycledGapCount,
+                          memory_order_release);
+    mutex_unlock(&heap->regionLock);
+
+    if (rId == UINT32_MAX) {
+        return NULL;
+    }
+    // Gap memory was zeroed during Full STW sweep. Keep tlab->regionId =
+    // UINT32_MAX so subsequent slow-path refills never bump r->top into
+    // sibling gaps.
+    if (tlab != NULL) {
+        tlab->spanStart = sliceStart;
+        __atomic_store_n(&tlab->cursor, sliceStart + alignedSize,
+                         __ATOMIC_RELAXED);
+        tlab->limit = sliceEnd;
+        tlab->regionId = UINT32_MAX;
+    }
+    return (void *)sliceStart;
+}
+
+static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
+                            bool *outUsedTlab) {
+    if (UNLIKELY(alignedSize > heap->regionSize / 2)) {
+        *outUsedTlab = false;
+        if (UNLIKELY(alignedSize > heap->heapMaxBytes)) {
+            HelixCollector_CollectFullSTW(heap, true, true);
+            HelixHeap_ThrowOutOfMemory(heap);
+        }
+        uint32_t span = (uint32_t)((alignedSize + heap->regionSize - 1) >>
+                                   heap->regionShift);
+        if (UNLIKELY(span > heap->maxRegions)) {
+            HelixCollector_CollectFullSTW(heap, true, true);
+            HelixHeap_ThrowOutOfMemory(heap);
+        }
+        if (UNLIKELY(atomic_load_explicit(&heap->recycledGapBytes,
+                                          memory_order_acquire) >=
+                     heap->tlabMinRefillSize)) {
+            // Humongous allocations cannot consume recycled gaps; count toward
+            // unfit misses so proactive GC resumes instead of stalling.
+            atomic_fetch_add_explicit(&heap->recycledGapMisses, 1U,
+                                      memory_order_acq_rel);
+        }
+        uint64_t humEntryFull =
+            atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+        HelixCollector_CheckTriggers(heap);
+        for (int attempt = 0; attempt < 4; attempt++) {
+            HelixRegion *head = HelixHeap_AllocHumongousRegions(heap, span);
+            if (head != NULL) {
+                return (void *)HelixRegion_Base(heap->heapBase,
+                                                heap->regionShift, head->id);
+            }
+            if (attempt < 2) {
+                handleAllocationStall(heap, span, humEntryFull, false);
+            } else {
+                uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
+                                                         memory_order_acquire);
+                HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
+            }
+        }
+        HelixRegion *lastTry = HelixHeap_AllocHumongousRegions(heap, span);
+        if (lastTry != NULL) {
+            return (void *)HelixRegion_Base(heap->heapBase, heap->regionShift,
+                                            lastTry->id);
+        }
+        HelixHeap_ThrowOutOfMemory(heap);
+    }
+
+    MutatorThread *self = currentMutatorThread;
+    HelixAllocBuffer *tlab = self ? &self->tlab : NULL;
+    uintptr_t threadSalt =
+        (self != NULL) ? (uintptr_t)self : (uintptr_t)&threadSalt;
+
+    // Fast path: bump pointer inside current thread-local Young TLAB (including
+    // recycled-gap slices whose regionId is UINT32_MAX and are retired at STW).
+    if (LIKELY(tlab != NULL && tlab->cursor + alignedSize <= tlab->limit)) {
+        if (LIKELY(tlab->regionId == UINT32_MAX ||
+                   atomic_load_explicit(
+                       (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
+                       memory_order_relaxed) == HELIX_CSET_NONE)) {
+            uintptr_t ptr = tlab->cursor;
+            __atomic_store_n(&tlab->cursor, ptr + alignedSize,
+                             __ATOMIC_RELAXED);
+            *outUsedTlab = true;
+            return (void *)ptr;
+        }
+        HelixMutatorThread_FlushTlabMetrics(self);
+        tlab->regionId = UINT32_MAX;
+    }
+
+    size_t baseRefill = heap->tlabRefillSize;
+    bool tlabValid = (tlab != NULL && tlab->regionId != UINT32_MAX &&
+                      atomic_load_explicit(
+                          (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
+                          memory_order_relaxed) == HELIX_CSET_NONE);
+    size_t tlabRemaining = (tlabValid && tlab->limit > tlab->cursor)
+                               ? (size_t)(tlab->limit - tlab->cursor)
+                               : 0U;
+
+    // Medium-object TLAB bypass (jemalloc Small-tcache vs Large-extent rule):
+    // When an allocation overflows the active TLAB and is either medium-sized
+    // (>= baseRefill / 2) or would discard a substantial remaining TLAB tail
+    // (>= baseRefill / 4), claim a 512B-aligned slice directly from a Young
+    // region's r->top while keeping the thread's small-object TLAB intact.
+    if (UNLIKELY(alignedSize >= (baseRefill >> 1) ||
+                 tlabRemaining >= (baseRefill >> 2))) {
+        void *directMem = NULL;
+        if (tlabValid) {
+            directMem = tryDirectAllocFromYoungRegion(heap, tlab->regionId,
+                                                      alignedSize, NULL);
+        }
+        if (directMem == NULL) {
+            directMem = tryDirectAllocFromActiveYoungPool(heap, alignedSize,
+                                                          threadSalt);
+        }
+        uint64_t medEntryFull =
+            atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+        if (directMem == NULL) {
+            directMem = tryAllocFromRecycledGaps(heap, NULL, alignedSize,
+                                                 alignedSize, true);
+        }
+        if (directMem != NULL) {
+            *outUsedTlab = false;
+            return directMem;
+        }
+
+        HelixCollector_CheckTriggers(heap);
+        for (int attempt = 0; attempt < 4; attempt++) {
+            directMem = tryDirectAllocFromActiveYoungPool(heap, alignedSize,
+                                                          threadSalt);
+            if (directMem == NULL) {
+                directMem = allocDirectFromNewYoungRegion(heap, alignedSize,
+                                                          threadSalt, false);
+            }
+            if (directMem == NULL) {
+                directMem = tryAllocFromRecycledGaps(heap, NULL, alignedSize,
+                                                     alignedSize, false);
+            }
+            if (directMem != NULL) {
+                *outUsedTlab = false;
+                return directMem;
+            }
+            if (attempt < 2) {
+                handleAllocationStall(heap, 1U, medEntryFull, true);
+            } else {
+                uint64_t seenFull = atomic_load_explicit(&heap->fullGcCount,
+                                                         memory_order_acquire);
+                HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
+            }
+        }
+        directMem =
+            allocDirectFromNewYoungRegion(heap, alignedSize, threadSalt, false);
+        if (directMem == NULL) {
+            directMem = tryAllocFromRecycledGaps(heap, NULL, alignedSize,
+                                                 alignedSize, false);
+        }
+        if (directMem == NULL) {
+            directMem = allocDirectFromNewYoungRegion(heap, alignedSize,
+                                                      threadSalt, true);
+        }
+        if (directMem != NULL) {
+            *outUsedTlab = false;
+            return directMem;
+        }
+        HelixHeap_ThrowOutOfMemory(heap);
+    }
+
+    // Flush current TLAB span into allocatedBytes before refilling or switching
+    // regions so `allocatedBytes + (cursor - spanStart)` stays byte-exact.
+    if (self != NULL) {
+        HelixMutatorThread_FlushTlabMetrics(self);
+    }
+
+    size_t tlabTarget = helixTlabTargetSize(heap, tlab);
+    size_t refillSize = alignedSize > tlabTarget ? alignedSize : tlabTarget;
+    if (refillSize > heap->regionSize)
+        refillSize = heap->regionSize;
+
+    // Refill another TLAB slice from the mutator's current active Young region
+    // BEFORE checking region-level GC triggers so synchronous Young GC does not
+    // prematurely retire a mostly-empty 1MB Young region after its first slice.
+    if (tlab != NULL && tlab->regionId != UINT32_MAX) {
+        HelixRegion *r = &heap->regions[tlab->regionId];
+        uint32_t casRetries = 0U;
+        if (atomic_load_explicit(&r->state, memory_order_acquire) ==
+                HELIX_REGION_YOUNG &&
+            atomic_load_explicit(
+                (_Atomic(uint8_t) *)&heap->csetTable[tlab->regionId],
+                memory_order_acquire) == HELIX_CSET_NONE &&
+            refillBufferFromRegion(heap, tlab, r, alignedSize, refillSize, true,
+                                   &casRetries)) {
+            if (UNLIKELY(casRetries >= 2U)) {
+                HelixActivePool_NoteContention(heap, &heap->activeYoungPool,
+                                               casRetries);
+            }
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            if (tlab->cursor + alignedSize <= tlab->limit) {
+                uintptr_t ptr = tlab->cursor;
+                __atomic_store_n(&tlab->cursor, ptr + alignedSize,
+                                 __ATOMIC_RELAXED);
+                *outUsedTlab = true;
+                return (void *)ptr;
+            }
+        }
+        HelixMutatorThread_FlushTlabMetrics(self);
+        tlab->regionId = UINT32_MAX;
+    }
+
+    // Try claiming a slice from the striped active Young region pool so N
+    // concurrent mutators pack densely into 1..4 Young regions instead of
+    // grabbing and cycle-pinning N separate Young regions.
+    void *sharedMem = tryRefillFromSharedYoungRegion(heap, tlab, alignedSize,
+                                                     refillSize, threadSalt);
+    if (sharedMem != NULL) {
+        helixTlabAdvanceSize(heap, tlab, tlabTarget);
+        *outUsedTlab = true;
+        return sharedMem;
+    }
+
+    // Drain pin-swept recycled gaps before checking proactive GC triggers so
+    // mutators consume the freshly reclaimed headroom instead of re-triggering
+    // Young/Old GC on every TLAB refill and wiping recycledGaps.
+    uint64_t smallEntryFull =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    void *gapMem =
+        tryAllocFromRecycledGaps(heap, tlab, alignedSize, refillSize, true);
+    if (gapMem != NULL) {
+        helixTlabAdvanceSize(heap, tlab, tlabTarget);
+        *outUsedTlab = (tlab != NULL);
+        return gapMem;
+    }
+
+    HelixCollector_CheckTriggers(heap);
+
+    for (int attempt = 0; attempt < 4; attempt++) {
+        sharedMem = tryRefillFromSharedYoungRegion(heap, tlab, alignedSize,
+                                                   refillSize, threadSalt);
+        if (sharedMem != NULL) {
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            *outUsedTlab = true;
+            return sharedMem;
+        }
+        // Keep allowReserve=false for mutator TLABs so
+        // HELIX_MIN_FREE_RESERVE_REGIONS remain available for
+        // evacuation/compaction when the heap fills up.
+        void *mem = allocFromBufferOrNewRegion(
+            heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG,
+            0, alignedSize, refillSize, false, true, true);
+        if (mem == NULL) {
+            mem = tryAllocFromRecycledGaps(heap, tlab, alignedSize, refillSize,
+                                           false);
+        }
+        if (mem != NULL) {
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            *outUsedTlab = (tlab != NULL);
+            return mem;
+        }
+
+        if (attempt < 2) {
+            handleAllocationStall(heap, 1U, smallEntryFull, true);
+        } else {
+            uint64_t seenFull =
+                atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+            HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
+        }
+    }
+
+    // Try once more respecting the evacuation reserve, then recycled pin-swept
+    // gaps, then (only after two Full STW GCs have failed to lift
+    // freeRegionCount above the reserve, e.g. under transient conservative
+    // stack pinning on tight heaps) allow dipping into the reserve so mutators
+    // can allocate, unwind their frames, and release transient pins instead of
+    // false-OOMing. `emergencyRegionId` stays separately reserved in
+    // HELIX_REGION_RESERVED for true OOM recovery.
+    void *finalMem = allocFromBufferOrNewRegion(
+        heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG, 0,
+        alignedSize, refillSize, false, true, true);
+    if (finalMem == NULL) {
+        finalMem = tryAllocFromRecycledGaps(heap, tlab, alignedSize, refillSize,
+                                            false);
+    }
+    if (finalMem == NULL) {
+        finalMem = allocFromBufferOrNewRegion(
+            heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG,
+            0, alignedSize, refillSize, true, true, true);
+    }
+    if (finalMem != NULL) {
+        helixTlabAdvanceSize(heap, tlab, tlabTarget);
+        *outUsedTlab = (tlab != NULL);
+        return finalMem;
+    }
+
+    HelixHeap_ThrowOutOfMemory(heap);
+}
+
+static void *tryBumpInPinnedRegion(HelixHeap *heap, uint32_t rId,
+                                   size_t alignedSize) {
+    if (rId == UINT32_MAX || rId >= HelixHeap_CommittedRegions(heap))
+        return NULL;
+    HelixRegion *r = &heap->regions[rId];
+    if (atomic_load_explicit(&r->state, memory_order_acquire) !=
+            HELIX_REGION_OLD ||
+        atomic_load_explicit(&r->groupId, memory_order_acquire) >= 0 ||
+        atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rId],
+                             memory_order_acquire) != HELIX_CSET_NONE) {
+        return NULL;
+    }
+    uintptr_t end = HelixRegion_End(heap->heapBase, heap->regionShift, rId);
+    uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
+    while (cur + alignedSize <= end) {
+        if (atomic_compare_exchange_weak_explicit(
+                &r->top, &cur, cur + alignedSize, memory_order_acq_rel,
+                memory_order_relaxed)) {
+            uintptr_t dirty =
+                atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
+            helixZeroClaimedRange(cur, cur + alignedSize, dirty);
+            return (void *)cur;
+        }
+    }
+    return NULL;
+}
+
+static HelixRegion *allocOrReusePinnedRegion(HelixHeap *heap,
+                                             size_t alignedSize,
+                                             bool allowReserve) {
+    // Check if another thread already installed an eligible pinned Old region
+    // with room before committing a brand-new region (anti-orphan install).
+    uint32_t curId =
+        atomic_load_explicit(&heap->activePinnedRegionId, memory_order_acquire);
+    if (curId != UINT32_MAX && curId < HelixHeap_CommittedRegions(heap)) {
+        HelixRegion *existing = &heap->regions[curId];
+        if (atomic_load_explicit(&existing->state, memory_order_acquire) ==
+                HELIX_REGION_OLD &&
+            atomic_load_explicit(&existing->groupId, memory_order_acquire) <
+                0 &&
+            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[curId],
+                                 memory_order_acquire) == HELIX_CSET_NONE) {
+            uintptr_t end =
+                HelixRegion_End(heap->heapBase, heap->regionShift, curId);
+            uintptr_t top =
+                atomic_load_explicit(&existing->top, memory_order_acquire);
+            if (top + alignedSize <= end) {
+                return existing;
+            }
+        }
+    }
+    HelixRegion *r =
+        HelixHeap_AllocRegion(heap, HELIX_REGION_OLD, 0, allowReserve);
+    if (r == NULL) {
+        return NULL;
+    }
+    // CAS-install if slot still holds `curId` (avoids overwriting a sibling's
+    // fresh pinned region under concurrent slow-path arrivals). On CAS loss,
+    // return our completely empty fresh region `r` directly to the free pool
+    // (no objects or metadata were ever written to `r`) and reuse the winner
+    // region so concurrent BlobArray allocations never strand orphan pinned
+    // regions.
+    uint32_t expected = curId;
+    if (!atomic_compare_exchange_strong_explicit(
+            &heap->activePinnedRegionId, &expected, r->id, memory_order_acq_rel,
+            memory_order_acquire)) {
+        mutex_lock(&heap->regionLock);
+        atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                              memory_order_release);
+        HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_OLD,
+                                           HELIX_REGION_FREE);
+        helixFreeBitmapAddLocked(heap, r->id);
+        atomic_fetch_add_explicit(&heap->freeRegionCount, 1,
+                                  memory_order_release);
+        mutex_unlock(&heap->regionLock);
+        if (expected != UINT32_MAX &&
+            expected < HelixHeap_CommittedRegions(heap)) {
+            return &heap->regions[expected];
+        }
+        return NULL;
+    }
+    return r;
+}
+
+static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
+    if (alignedSize > heap->regionSize / 2) {
+        bool dummy = false;
+        return allocRawMemory(heap, alignedSize, &dummy);
+    }
+    uint32_t activeId =
+        atomic_load_explicit(&heap->activePinnedRegionId, memory_order_acquire);
+    void *ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
+    if (LIKELY(ptr != NULL))
+        return ptr;
+
+    if (UNLIKELY(atomic_load_explicit(&heap->recycledGapBytes,
+                                      memory_order_acquire) >=
+                 heap->tlabMinRefillSize)) {
+        // Permanently pinned allocations need a dedicated pinned Old region and
+        // cannot consume Young recycled gaps; count toward unfit misses.
+        atomic_fetch_add_explicit(&heap->recycledGapMisses, 1U,
+                                  memory_order_acq_rel);
+    }
+    uint64_t pinEntryFull =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    HelixCollector_CheckTriggers(heap);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        activeId = atomic_load_explicit(&heap->activePinnedRegionId,
+                                        memory_order_acquire);
+        ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
+        if (ptr != NULL)
+            return ptr;
+
+        HelixRegion *r = allocOrReusePinnedRegion(heap, alignedSize, false);
+        if (r != NULL) {
+            ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
+            if (ptr != NULL)
+                return ptr;
+        }
+        if (attempt < 2) {
+            handleAllocationStall(heap, 1U, pinEntryFull, false);
+        } else {
+            uint64_t seenFull =
+                atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+            HelixCollector_CollectFullSTWOnOOM(heap, seenFull);
+        }
+    }
+    HelixRegion *r = allocOrReusePinnedRegion(heap, alignedSize, true);
+    if (r != NULL) {
+        ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
+        if (ptr != NULL)
+            return ptr;
+    }
+    HelixHeap_ThrowOutOfMemory(heap);
+}
+
+NOINLINE void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti,
+                                    size_t alignedSize) {
+    // Drain any pending WeakReference callback BEFORE allocating `obj` so no
+    // GC cycle or safepoint can ever run between allocation and returning to
+    // the caller (preserves Initializing Store Elision and fresh-array Young
+    // invariants).
+    if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
+                                      memory_order_relaxed))) {
+        HelixCollector_InvokePendingWeakRefCallback(heap, true);
+    }
+    bool usedTlab = false;
+    Object *obj = UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))
+                      ? (Object *)allocPinnedMemory(heap, alignedSize)
+                      : (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
+    recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,
+                            usedTlab);
+    return (void *)obj;
+}
+
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
+    return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
+}
+
+HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
+                                                         size_t alignedSize) {
+    if (alignedSize > helixHeap.regionSize / 2) {
+        return HelixHeap_AllocLarge(&helixHeap, rtti, alignedSize);
+    }
+    return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
+}
+
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
+    size_t size;
+    if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
+                 __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
+                 size > helixHeap.heapMaxBytes)) {
+        HelixCollector_CollectFullSTW(&helixHeap, true, true);
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+    }
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    return HelixHeap_AllocArray(&helixHeap, rtti, length, stride, size);
+}
+
+HELIX_ALLOC_SLOW_PATH NOINLINE void *
+HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
+                         size_t copyLen, size_t newLen) {
+    // Keep srcObj on the C stack across HelixHeap_AllocArraySlow (which may
+    // trigger a Young or Full GC) so conservative stack scanning pins srcObj's
+    // region, and resolve any prior forwarding word afterward.
+    volatile Object *pinnedSrc = (Object *)srcObj;
+    ArrayHeader *arr = (ArrayHeader *)HelixHeap_AllocArraySlow(
+        arrcls, newLen, sizeof(uintptr_t));
+    if (copyLen > 0) {
+        Object *resolvedSrc =
+            HelixObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
+        uintptr_t *dstSlots = (uintptr_t *)(arr + 1);
+        const uintptr_t *srcSlots =
+            (const uintptr_t *)((const ArrayHeader *)resolvedSrc + 1) + srcPos;
+        uint8_t evacActive = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_state.evacActive,
+            memory_order_relaxed);
+        HelixBarrier_CopyRefsFreshSlow(dstSlots, (void *)srcSlots, copyLen,
+                                       evacActive);
+    }
+    return (void *)arr;
+}
+
+NOINLINE void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti,
+                                    size_t alignedSize) {
+    if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
+                                      memory_order_relaxed))) {
+        HelixCollector_InvokePendingWeakRefCallback(heap, true);
+    }
+    bool usedTlab = false;
+    Object *obj = UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))
+                      ? (Object *)allocPinnedMemory(heap, alignedSize)
+                      : (Object *)allocRawMemory(heap, alignedSize, &usedTlab);
+    recordAllocationPublish(heap, currentMutatorThread, obj, rtti, alignedSize,
+                            usedTlab);
+    return (void *)obj;
+}
+
+NOINLINE void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
+                                    size_t stride, size_t alignedSize) {
+    if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
+                                      memory_order_relaxed))) {
+        HelixCollector_InvokePendingWeakRefCallback(heap, true);
+    }
+    bool usedTlab = false;
+    ArrayHeader *arr =
+        UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))
+            ? (ArrayHeader *)allocPinnedMemory(heap, alignedSize)
+            : (ArrayHeader *)allocRawMemory(heap, alignedSize, &usedTlab);
+    // Write length and stride BEFORE publishing in allocBitmap so concurrent GC
+    // threads always observe valid array dimensions.
+    arr->length = (int32_t)length;
+    arr->stride = (int32_t)stride;
+    recordAllocationPublish(heap, currentMutatorThread, (Object *)arr, rtti,
+                            alignedSize, usedTlab);
+    return (void *)arr;
+}
+
+#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
