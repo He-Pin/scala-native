@@ -40,6 +40,22 @@ private[scalanative] final class FunctionBuilder private[ir] (
   private var currentBlockStart = 0
   private var hasAttachments = false
   private var finished = false
+  private var phiCount = 0
+  private var localToPhiInst: Array[Int] = Array.emptyIntArray
+
+  private def recordPhiIndex(resultRaw: Int, idx: Int): Unit = {
+    if (resultRaw < 0) return
+    if (resultRaw >= localToPhiInst.length) {
+      val newLen = math.max(localToPhiInst.length * 2, math.max(resultRaw + 1, 64))
+      val next = new Array[Int](newLen)
+      if (localToPhiInst.length > 0)
+        System.arraycopy(localToPhiInst, 0, next, 0, localToPhiInst.length)
+      java.util.Arrays.fill(next, localToPhiInst.length, newLen, -1)
+      localToPhiInst = next
+    }
+    localToPhiInst(resultRaw) = idx
+    phiCount += 1
+  }
 
   // The arguments
   locally {
@@ -537,6 +553,10 @@ private[scalanative] final class FunctionBuilder private[ir] (
     while (k > pos) {
       results(k) = results(k - 1)
       debugLocs(k) = debugLocs(k - 1)
+      if (phiCount > 0 && insts(k).isInstanceOf[Inst.Phi]) {
+        val r = results(k)
+        if (r >= 0 && r < localToPhiInst.length) localToPhiInst(r) = k
+      }
       k -= 1
     }
     results(pos) = res.raw
@@ -584,7 +604,10 @@ private[scalanative] final class FunctionBuilder private[ir] (
       checkBlock(from(i))
       i += 1
     }
-    add(Inst.Phi(ty, values, from, flags), result, ty)
+    val idx = insts.size
+    val v = add(Inst.Phi(ty, values, from, flags), result, ty)
+    recordPhiIndex(result.raw, idx)
+    v
   }
 
   private def checkCall(fnTy: TypeId, callee: Value, args: Values): Type.Function = {
@@ -610,25 +633,23 @@ private[scalanative] final class FunctionBuilder private[ir] (
     call(module.global(callee).valueType, Value.global(callee), args, result)
 
   def patchPhi(result: LocalId, values: Values, from: BlockIds): Unit = {
-    var i = 0
-    while (i < insts.size) {
-      if (results(i) == result.raw) {
-        insts(i) match {
-          case p: Inst.Phi =>
-            use(values)
-            var k = 0
-            while (k < values.length) {
-              expect(values(k), p.ty, "patchPhi")
-              checkBlock(from(k))
-              k += 1
-            }
-            insts(i) = p.copy(values = values, from = from)
-            return
-          case other =>
-            fail(s"patchPhi expected Phi for $result, found $other")
-        }
+    val raw = result.raw
+    val i = if (raw >= 0 && raw < localToPhiInst.length) localToPhiInst(raw) else -1
+    if (i >= 0 && i < insts.size && results(i) == raw) {
+      insts(i) match {
+        case p: Inst.Phi =>
+          use(values)
+          var k = 0
+          while (k < values.length) {
+            expect(values(k), p.ty, "patchPhi")
+            checkBlock(from(k))
+            k += 1
+          }
+          insts(i) = p.copy(values = values, from = from)
+          return
+        case other =>
+          fail(s"patchPhi expected Phi for $result, found $other")
       }
-      i += 1
     }
     fail(s"patchPhi could not find Phi for $result")
   }
