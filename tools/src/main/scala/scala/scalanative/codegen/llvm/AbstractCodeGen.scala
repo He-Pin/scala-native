@@ -1302,13 +1302,27 @@ private[codegen] abstract class AbstractCodeGen(
       }
     }
 
-    // Final backward pass to record exact per-call live sets
+    // Final backward pass to record exact per-call live sets.
+    // Seed `live` from non-Unwind successors only so landing-pad-only values
+    // never leak into `spCallNormalLive` (each Unwind edge is added explicitly
+    // into `unwindLive` / `live` at its Let/Throw site below).
     blocks.foreach { b =>
-      val live = liveOutMap(b.id).clone()
+      val live = mutable.LinkedHashSet.empty[Long]
+      b.outEdges.foreach { e =>
+        e.next match {
+          case nir.Next.Label(id, _) =>
+            live ++= spLiveIn.getOrElse(id, Nil)
+          case nir.Next.Case(_, nir.Next.Label(id, _)) =>
+            live ++= spLiveIn.getOrElse(id, Nil)
+          case _ => ()
+        }
+      }
       val insts = b.insts
       var ii = insts.size - 1
       while (ii >= 0) {
         insts(ii) match {
+          case _: nir.Inst.Unreachable =>
+            live.clear()
           case nir.Inst.Ret(v) =>
             collectRefUsesInVal(v, live)
           case nir.Inst.Jump(next) =>
@@ -1322,8 +1336,16 @@ private[codegen] abstract class AbstractCodeGen(
             collectRefUsesInNext(default, live)
             cases.foreach(collectRefUsesInNext(_, live))
           case nir.Inst.Throw(v, unwind) =>
+            unwind match {
+              case nir.Next.Unwind(nir.Val.Local(exc, _), next @ nir.Next.Label(nid, _)) =>
+                spLiveIn.getOrElse(nid, Nil).foreach { r =>
+                  if (r != exc.id) live += r
+                }
+                collectRefUsesInNext(next, live)
+                live -= exc.id
+              case _ => ()
+            }
             collectRefUsesInVal(v, live)
-            collectRefUsesInNext(unwind, live)
           case let @ nir.Inst.Let(id, op, unwind) =>
             live -= id.id
             val unwindLive = mutable.LinkedHashSet.empty[Long]

@@ -676,7 +676,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                             const uint8_t spRegionShift = spHeap->regionShift;
                             const uintptr_t spHeapSpan =
                                 (uintptr_t)ctx->committed << spRegionShift;
-                            uint64_t *const spYoungBits = ctx->youngBits;
+                            const uint64_t *const spYoungBits = ctx->youngBits;
                             const HelixStackMapLocation *const spLocs =
                                 g_rootsStackMap.locations;
                             uint64_t tW0 = ctx->bdYoung ? Time_current_nanos() : 0ULL;
@@ -1273,23 +1273,35 @@ void HelixRoots_ScanThreadsStealing(HelixHeap *heap, uint32_t committed,
         initYoungRegionBits(heap, committed, youngBits);
     }
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
-    RootScanCtx ctx = {heap,          committed,
-                       pinRegions,    filter,
-                       filterGroupId, NULL,
-                       NULL,          rawYoungPtr,
-                       false,         useYoungBits,
-                       useYoungBits ? youngBits : NULL,
-                       (HelixPreciseRootList *)preciseOutOpt,
-                       0,
-                       0};
+    RootScanCtx ctx = {.heap = heap,
+                       .committed = committed,
+                       .pinRegions = pinRegions,
+                       .filter = filter,
+                       .filterGroupId = filterGroupId,
+                       .onRoot = NULL,
+                       .userCtx = NULL,
+                       .rawYoungStack = rawYoungPtr,
+                       .bdYoung = false,
+                       .useYoungBits = useYoungBits,
+                       .youngBits = useYoungBits ? youngBits : NULL,
+                       .scannedBytes = 0ULL,
+                       .preciseOut = (HelixPreciseRootList *)preciseOutOpt,
+                       .spPreciseDeferred = 0,
+                       .spPrecisePinned = 0};
 #else
     (void)preciseOutOpt;
-    RootScanCtx ctx = {heap,          committed,
-                       pinRegions,    filter,
-                       filterGroupId, NULL,
-                       NULL,          rawYoungPtr,
-                       false,         useYoungBits,
-                       useYoungBits ? youngBits : NULL};
+    RootScanCtx ctx = {.heap = heap,
+                       .committed = committed,
+                       .pinRegions = pinRegions,
+                       .filter = filter,
+                       .filterGroupId = filterGroupId,
+                       .onRoot = NULL,
+                       .userCtx = NULL,
+                       .rawYoungStack = rawYoungPtr,
+                       .bdYoung = false,
+                       .useYoungBits = useYoungBits,
+                       .youngBits = useYoungBits ? youngBits : NULL,
+                       .scannedBytes = 0ULL};
 #endif
     MutatorThread *thread;
     while ((thread = HelixRootScanCursor_Claim(cursor)) != NULL) {
@@ -1394,17 +1406,18 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
         }
     }
 
-    RootScanCtx ctx = {heap,
-                       st->committed,
-                       st->pinRegions,
-                       st->filter,
-                       st->filterGroupId,
-                       onRoot,
-                       userCtx,
-                       rawYoungPtr,
-                       st->useYoungBits,
-                       st->youngBits,
-                       0ULL};
+    RootScanCtx ctx = {.heap = heap,
+                       .committed = st->committed,
+                       .pinRegions = st->pinRegions,
+                       .filter = st->filter,
+                       .filterGroupId = st->filterGroupId,
+                       .onRoot = onRoot,
+                       .userCtx = userCtx,
+                       .rawYoungStack = rawYoungPtr,
+                       .bdYoung = false,
+                       .useYoungBits = st->useYoungBits,
+                       .youngBits = st->youngBits,
+                       .scannedBytes = 0ULL};
 
     uint64_t localWorkUnits = 0ULL;
     // 1. Steal mutator thread stacks & registers lock-free (zero malloc).
@@ -1778,9 +1791,6 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
 
     uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
     HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
-    if (ctx->useYoungBits && objRIdx < ctx->committed) {
-        ctx->youngBits[objRIdx >> 6] &= ~(1ULL << (objRIdx & 63u));
-    }
     ctx->spPrecisePinned++;
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);
