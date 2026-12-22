@@ -710,10 +710,11 @@ void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap) {
         if (step < 2U)
             step = 2U;
         hysteresisFloor = survivingOldR + step;
-        uint32_t maxCap =
-            postCommitted > (HELIX_MIN_FREE_RESERVE_REGIONS + 2U)
-                ? (postCommitted - HELIX_MIN_FREE_RESERVE_REGIONS - 2U)
-                : postCommitted;
+        uint32_t reserveR =
+            HelixHeap_MinFreeReserveForCommitted(heap, postCommitted);
+        uint32_t maxCap = postCommitted > (reserveR + 2U)
+                              ? (postCommitted - reserveR - 2U)
+                              : postCommitted;
         if (hysteresisFloor > maxCap)
             hysteresisFloor = maxCap;
     }

@@ -1597,21 +1597,22 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     if (heap->youngTriggerExplicit) {
         return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
     }
-    uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
+    uint32_t reserveR = HelixHeap_MinFreeReserveForCommitted(heap, committed);
     if (freeR <= reserveR + 2U)
         return true;
 
-    // Before GC #1 (no survival history yet): when the heap still has growth
-    // headroom below maxRegions, let the initial nursery reach 50% of the
-    // committed heap so short-lived and high-survival ramp-up bursts avoid
-    // premature 25% collections; on tight fixed-cap heaps (committed ==
-    // maxRegions), measure survival early at the baseline 25% ratio.
+    // Before GC #1 (no survival history yet): measure against non-Old
+    // available space (`availR = youngR + freeR`, which equals
+    // `committed - reserved` on cold startup when Old/Humongous == 0, while
+    // preventing Young #1 from consuming >50% of remaining non-Old space and
+    // exhausting To-Space when Humongous/Old allocations precede GC #1).
+    uint32_t availR = youngR + freeR;
     uint64_t yCount =
         atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
     bool hasGrowthHeadroom = committed < ((heap->maxRegions * 3U) / 4U);
     if (yCount == 0ULL) {
         double initRatio = hasGrowthHeadroom ? 0.50 : heap->youngTriggerRatio;
-        return ((double)youngR / (double)committed) >= initRatio;
+        return availR > 0U && ((double)youngR / (double)availR) >= initRatio;
     }
     if (youngR < 4U)
         return false;
@@ -1626,7 +1627,6 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     //   high-survival workloads (>= 35% survival, e.g. AST/JSON graph
     //   building), allow `committed / 2` so the nursery scales smoothly instead
     //   of shrinking into a premature Old GC spiral on a small initial heap.
-    uint32_t availR = youngR + freeR;
     if (hasGrowthHeadroom) {
         uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
         uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,

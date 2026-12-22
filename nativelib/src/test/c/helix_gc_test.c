@@ -355,6 +355,11 @@ static NOINLINE void test_crdt(void) {
 // =============================================================================
 // Test 3: Algorithm 1 & 2 Hand-over-Hand Grouping (Paper Section 3.2 & 4.2)
 // =============================================================================
+extern void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap);
+extern bool helix_shouldTriggerYoungGC(const HelixHeap *heap,
+                                       uint32_t committed, uint32_t youngR,
+                                       uint32_t freeR);
+
 static NOINLINE void test_grouping(void) {
     printf(
         "[Test 3] Simulation-based Hand-over-Hand Grouping (Alg 1 & 2)...\n");
@@ -436,8 +441,53 @@ static NOINLINE void test_grouping(void) {
     uint32_t builtGroups = plan.groupCount;
     HelixGroupPlan_Destroy(&plan);
     free(regions);
-    printf("  PASS (groups=%u, g0Size=%u, totalSelected=%u)\n", builtGroups,
-           g0Size, 25U);
+
+    // Layer-5 Pacing regression: verify helix_updateOldTriggerAfterMajorGC
+    // caps hysteresisFloor at or below `committed - reserveR - 2` (strictly
+    // below `committed - reserveR`) on large fixed-cap heaps (e.g. 16 GB /
+    // 8 MB regions -> reserveR = 128) so proactive Old GC stays reachable
+    // before mutators stall on the reserve.
+    {
+        size_t heapAlign = _Alignof(HelixHeap);
+        size_t heapBytes =
+            ((sizeof(HelixHeap) + heapAlign - 1U) / heapAlign) * heapAlign;
+        HelixHeap *mock = (HelixHeap *)aligned_alloc(heapAlign, heapBytes);
+        assert(mock != NULL);
+        memset(mock, 0, sizeof(HelixHeap));
+        mock->regionShift = 23U; // 8 MB
+        mock->regionSize = (size_t)1U << 23U;
+        mock->maxRegions = 2048U; // 16 GB fixed-cap
+        mock->oldTriggerRatio = HELIX_DEFAULT_OLD_TRIGGER_RATIO;
+        mock->youngTriggerRatio = HELIX_DEFAULT_YOUNG_TRIGGER_RATIO;
+        mock->tlabMinRefillSize = 16U * 1024U;
+        atomic_init(&mock->committedRegions, 2048U);
+        atomic_init(&mock->oldRegionCount, 1890U);
+        atomic_init(&mock->humongousRegionCount, 0U);
+        atomic_init(&mock->oldGcCount, 1ULL);
+        atomic_init(&mock->youngGcCount, 0ULL);
+        atomic_init(&mock->estimatedOldGcNs, 10000000ULL);
+        atomic_init(&mock->promotionRateBps, 0ULL);
+        atomic_init(&mock->oldTriggerMinRegions, 0U);
+        atomic_init(&mock->recycledGapBytes, 0U);
+        atomic_init(&mock->recycledGapMisses, 0U);
+        helix_updateOldTriggerAfterMajorGC(mock);
+        uint32_t reserveR = HelixHeap_MinFreeReserveRegions(mock);
+        assert(reserveR == 128U);
+        uint32_t floorR = atomic_load_explicit(&mock->oldTriggerMinRegions,
+                                               memory_order_acquire);
+        assert(floorR == 2048U - reserveR - 2U);
+        assert(floorR < 2048U - reserveR);
+        // Layer-5 Hypothesis regression: when Old/Humongous occupy 1574/2048
+        // regions before Young GC #1 (availR = 474), Young #1 must trigger at
+        // 25% of availR (~119 regions, leaving 355 free) rather than waiting
+        // for 25% of committed (512) and exhausting To-Space.
+        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 100U, 374U));
+        assert(helix_shouldTriggerYoungGC(mock, 2048U, 120U, 354U));
+        free(mock);
+        printf("  PASS (groups=%u, g0Size=%u, totalSelected=%u, 16GB fixed-cap "
+               "oldTriggerFloor=%u < %u, Young#1 availR pacing verified)\n",
+               builtGroups, g0Size, 25U, floorR, 2048U - reserveR);
+    }
 }
 
 // =============================================================================

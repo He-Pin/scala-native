@@ -656,8 +656,9 @@ HelixActivePool_TotalRemainingBytes(const HelixHeap *heap,
 // when committed heap cannot grow further, or minimum 2 regions while heap
 // still has growth headroom, ensuring concurrent Young / Old Group evacuation
 // always has To-Space headroom before mutators stall.
-static inline uint32_t HelixHeap_MinFreeReserveRegions(const HelixHeap *heap) {
-    uint32_t committed = HelixHeap_CommittedRegions(heap);
+static inline uint32_t
+HelixHeap_MinFreeReserveForCommitted(const HelixHeap *heap,
+                                     uint32_t committed) {
     if (committed < heap->maxRegions) {
         return HELIX_MIN_FREE_RESERVE_REGIONS;
     }
@@ -665,6 +666,11 @@ static inline uint32_t HelixHeap_MinFreeReserveRegions(const HelixHeap *heap) {
     return scaled > HELIX_MIN_FREE_RESERVE_REGIONS
                ? scaled
                : HELIX_MIN_FREE_RESERVE_REGIONS;
+}
+
+static inline uint32_t HelixHeap_MinFreeReserveRegions(const HelixHeap *heap) {
+    return HelixHeap_MinFreeReserveForCommitted(
+        heap, HelixHeap_CommittedRegions(heap));
 }
 
 static inline size_t HelixHeap_CommittedCards(const HelixHeap *heap) {
