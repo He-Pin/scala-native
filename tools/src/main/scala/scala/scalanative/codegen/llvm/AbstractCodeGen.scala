@@ -1085,7 +1085,9 @@ private[codegen] abstract class AbstractCodeGen(
   }
 
   private def isDeadAfterThrowCall(call: nir.Op.Call, nextIsUnreach: Boolean): Boolean =
-    nextIsUnreach && calleeMangledName(call).exists(helixDeadAfterThrowCallees.contains)
+    nextIsUnreach && calleeMangledName(call).exists { n =>
+      helixDeadAfterThrowCallees.contains(n) || n.startsWith("__sn_cold_throw_")
+    }
 
   private def spComputeLiveness(cfg: CFG): Unit = {
     spLiveIn.clear()
