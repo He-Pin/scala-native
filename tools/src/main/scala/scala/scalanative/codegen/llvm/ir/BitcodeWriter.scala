@@ -408,6 +408,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
   private var extractValueAbbrev, insertValueAbbrev: Code.Abbrev = 0
   private var phiAbbrev, debugLocAgainAbbrev, debugLocAbbrev, switchAbbrev, operandBundleAbbrev: Code.Abbrev = 0
   private var landingPadAbbrev, resumeAbbrev: Code.Abbrev = 0
+  private var loadAtomicAbbrev, storeAtomicAbbrev: Code.Abbrev = 0
+  private var hasDebugLocs: Boolean = false
   private var constWideIntAbbrev, constFloatAbbrev, constUndefAbbrev, constPoisonAbbrev: Code.Abbrev = 0
   private val attrListBits: Int = math.max(1, bitsFor(math.max(0, attributes.listCount - 1)))
 
@@ -458,7 +460,26 @@ private[ir] final class BitcodeEncoder(m: Module) {
     s.exitBlock()
   }
 
+  private def computeHasDebugLocs(): Boolean = {
+    var i = 0
+    while (i < numGlobals) {
+      m.globals(globalOrder(i)) match {
+        case f: Global.Function if !f.isDeclaration && f.body != null =>
+          val locs = f.body.debugLocs
+          var j = 0
+          while (j < locs.length) {
+            if (locs(j) >= 0) return true
+            j += 1
+          }
+        case _ => ()
+      }
+      i += 1
+    }
+    false
+  }
+
   private def writeBlockInfo(): Unit = {
+    hasDebugLocs = computeHasDebugLocs()
     s.enterBlockInfo()
     // The abbreviations of every constants and function block, as LLVM defines them. Operands of instructions are
     // value ids relative to the instruction, types are type indices, opcodes those of `BitcodeCodes`.
@@ -606,14 +627,47 @@ private[ir] final class BitcodeEncoder(m: Module) {
       Code.Block.Function,
       abbrev(literal(Code.Function.Phi), fixed(typeBits), array, Field.small)
     )
-    // []
-    debugLocAgainAbbrev =
-      s.defineBlockInfoAbbrev(Code.Block.Function, abbrev(literal(Code.Function.DebugLocAgain)))
-    // [line, col, scope, inlinedAt, implicit=0]
-    debugLocAbbrev = s.defineBlockInfoAbbrev(
-      Code.Block.Function,
-      abbrev(literal(Code.Function.DebugLoc), Field.small, Field.small, Field.large, Field.large, Field.zero)
-    )
+    if (hasDebugLocs) {
+      // []
+      debugLocAgainAbbrev =
+        s.defineBlockInfoAbbrev(Code.Block.Function, abbrev(literal(Code.Function.DebugLocAgain)))
+      // [line, col, scope, inlinedAt, implicit=0]
+      debugLocAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Function,
+        abbrev(literal(Code.Function.DebugLoc), Field.small, Field.small, Field.large, Field.large, Field.zero)
+      )
+      loadAtomicAbbrev = 0
+      storeAtomicAbbrev = 0
+    } else {
+      debugLocAgainAbbrev = 0
+      debugLocAbbrev = 0
+      // [pointer, loaded type, align: log2 + 1, volatile, ordering, syncScope]
+      loadAtomicAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Function,
+        abbrev(
+          literal(Code.Function.LoadAtomic),
+          Field.relativeValue,
+          fixed(typeBits),
+          Field.alignment,
+          Field.flag,
+          fixed(3),
+          Field.small
+        )
+      )
+      // [ptr, val, align: log2 + 1, volatile, ordering, syncScope]
+      storeAtomicAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Function,
+        abbrev(
+          literal(Code.Function.StoreAtomic),
+          Field.relativeValue,
+          Field.relativeValue,
+          Field.alignment,
+          Field.flag,
+          fixed(3),
+          Field.small
+        )
+      )
+    }
     // [condTy, cond, default, n x (caseValId, targetBlock)] (non-forward cond)
     switchAbbrev = s.defineBlockInfoAbbrev(
       Code.Block.Function,
@@ -887,6 +941,30 @@ private[ir] final class BitcodeEncoder(m: Module) {
         Field.zero // addrSpace
       )
     )
+    val gcFunctionAbbrev = s.defineAbbrev(
+      abbrev(
+        literal(Code.Module.Function),
+        Field.large, // name offset
+        Field.large, // name length
+        fixed(typeBits), // value type
+        Field.small, // calling conv
+        Field.flag, // is declaration
+        Field.linkage,
+        Field.small, // attribute list
+        if (maxAlign == 0) Field.zero else fixed(bitsFor(maxAlign)),
+        if (sections.isEmpty) Field.zero else fixed(bitsFor(sections.size)),
+        fixed(2), // visibility
+        Field.small, // gc
+        fixed(2), // unnamed_addr
+        Field.zero, // prologue data
+        fixed(2), // dll storage
+        Field.zero, // comdat
+        Field.zero, // prefix data
+        Field.zero, // personality
+        Field.flag, // dso_local
+        Field.zero // addrSpace
+      )
+    )
     // Common alias form
     val fullVariableAbbrev =
       if (!hasVariables) 0
@@ -977,8 +1055,12 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += (if (f.personality.isNone) 0 else valueId(f.personality) + 1)
           rec += (if (a.dsoLocal) 1 else 0)
           rec += a.addrSpace.number
-          val commonFn = gcName(f) == 0 && a.comdat.isNone && f.personality.isNone && a.addrSpace.isDefault
-          s.emitRecord(Code.Module.Function, if (commonFn) functionAbbrev else 0)
+          val noExtra = a.comdat.isNone && f.personality.isNone && a.addrSpace.isDefault
+          val fnAbbrev =
+            if (!noExtra) 0
+            else if (gcName(f) == 0) functionAbbrev
+            else gcFunctionAbbrev
+          s.emitRecord(Code.Module.Function, fnAbbrev)
         case al: Global.Alias =>
           val a = al.attrs
           pushName(al.name)
@@ -1790,7 +1872,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
       rec += (if (volatile) 1 else 0)
       if (ordering != AtomicOrdering.NotAtomic) {
         pushAtomic(ordering, scope)
-        s.emitRecord(Code.Function.LoadAtomic)
+        val canAbbrev = !forward && loadAtomicAbbrev != 0 && ordering.code < 8
+        s.emitRecord(Code.Function.LoadAtomic, if (canAbbrev) loadAtomicAbbrev else 0)
       } else s.emitRecord(Code.Function.Load, if (forward) 0 else loadAbbrev)
     case Inst.Store(v, ptr, align, volatile, ordering, scope) =>
       val forwardPtr = pushValueAndType(ptr)
@@ -1799,7 +1882,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
       rec += (if (volatile) 1 else 0)
       if (ordering != AtomicOrdering.NotAtomic) {
         pushAtomic(ordering, scope)
-        s.emitRecord(Code.Function.StoreAtomic)
+        val canAbbrev = !forwardPtr && !forwardVal && storeAtomicAbbrev != 0 && ordering.code < 8
+        s.emitRecord(Code.Function.StoreAtomic, if (canAbbrev) storeAtomicAbbrev else 0)
       } else s.emitRecord(Code.Function.Store, if (forwardPtr || forwardVal) 0 else storeAbbrev)
     case Inst.Fence(ordering, scope) =>
       pushAtomic(ordering, scope)
@@ -1861,7 +1945,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
       rec += ty(fnTy)
       val forwardCallee = pushValueAndType(callee)
       val paramCount = types.functionType(fnTy).params.length
-      var canAbbrev = bundles.isEmpty && f == 0 && ccv < (1L << 18) && !forwardCallee && args.length == paramCount
+      var canAbbrev = f == 0 && ccv < (1L << 18) && !forwardCallee
       var ai = 0
       while (ai < args.length) {
         val a = args(ai)
@@ -1869,7 +1953,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           if (canAbbrev && valueId(a) >= instId) canAbbrev = false
           pushValue(a)
         } else {
-          pushValueAndType(a)
+          if (pushValueAndType(a)) canAbbrev = false
         }
         ai += 1
       }
@@ -1884,7 +1968,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
       rec += ty(fnTy)
       val forwardCallee = pushValueAndType(callee)
       val paramCount = types.functionType(fnTy).params.length
-      var canAbbrev = bundles.isEmpty && ccv < (1L << 18) && !forwardCallee && args.length == paramCount
+      var canAbbrev = ccv < (1L << 18) && !forwardCallee
       var ai = 0
       while (ai < args.length) {
         val a = args(ai)
@@ -1892,7 +1976,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           if (canAbbrev && valueId(a) >= instId) canAbbrev = false
           pushValue(a)
         } else {
-          pushValueAndType(a)
+          if (pushValueAndType(a)) canAbbrev = false
         }
         ai += 1
       }
