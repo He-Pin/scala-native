@@ -1047,12 +1047,28 @@ private[codegen] abstract class AbstractCodeGen(
     case _                           => ()
   }
 
-  private def calleeMangledName(call: nir.Op.Call): Option[String] = call.ptr match {
+  private def resolveCalleePtr(v: nir.Val): nir.Val = {
+    var cur = v
+    var steps = 0
+    while (steps < 16) {
+      cur match {
+        case nir.Val.Local(id, _) =>
+          val next = copies.getOrNull(id.id)
+          if (next == null) return cur
+          cur = next
+        case _ => return cur
+      }
+      steps += 1
+    }
+    cur
+  }
+
+  private def calleeMangledName(call: nir.Op.Call): Option[String] = resolveCalleePtr(call.ptr) match {
     case nir.Val.Global(m: nir.Global.Member, _) => Some(mangled(m))
     case _                                       => None
   }
 
-  private def isGcLeafCall(call: nir.Op.Call, hasUnwind: Boolean = false): Boolean = call.ptr match {
+  private def isGcLeafCall(call: nir.Op.Call, hasUnwind: Boolean = false): Boolean = resolveCalleePtr(call.ptr) match {
     case Lower.GCYield =>
       !(inDirectStatepointFn && !useGCYieldPointTraps && platform.isMultithreadingEnabled)
     case Lower.HelixPushStackRoots | Lower.HelixPopStackRoots => true
@@ -3485,7 +3501,7 @@ private[codegen] abstract class AbstractCodeGen(
         }
       } else {
         val isPromotedSafepointFree =
-          inDirectStatepointFn && (pointee match {
+          inDirectStatepointFn && (resolveCalleePtr(pointee) match {
             case nir.Val.Global(m: nir.Global.Member, _) =>
               AbstractCodeGen.helixPureLeafCallees.contains(m) ||
                 ((unwind eq nir.Next.None) && AbstractCodeGen.helixThrowOnlyLeafCallees.contains(m))
