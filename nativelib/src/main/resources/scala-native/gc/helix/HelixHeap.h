@@ -198,6 +198,8 @@ typedef struct HelixHeap {
     double youngRatio;
     double oldTriggerRatio;
     double youngTriggerRatio;
+    double minYoungRatio;
+    double maxYoungRatio;
     bool youngTriggerExplicit;
     bool thpEnabled;
     uint32_t maxGroups;
@@ -373,6 +375,13 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;
+    // Optional idle periodic GC interval (`GC_HELIX_PERIODIC_GC_SEC`, 0 = off):
+    // when non-zero, `oldBgThread` wakes after `periodicGcIntervalNs` since
+    // `lastAnyGcEndNs` to run an idle collection and aggressively return excess
+    // physical pages to the OS without any polling tick thread.
+    atomic_uint_fast64_t periodicGcIntervalNs;
+    atomic_uint_fast64_t lastAnyGcEndNs;
+    atomic_bool periodicGcRunning;
     // Count of pinned Young/Survivor regions retained across the previous
     // Young GC (prevents csetCount=0/1 proactive spin loops; reset on heap
     // growth outside Young GC so mid-cycle unpins re-probe promptly), plus
@@ -391,6 +400,11 @@ typedef struct HelixHeap {
     _Atomic(void *) stwRootScanState;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
     atomic_uint_fast32_t lastStwRootWorkers;
+    // Self-calibrating STW root-scan feedback (updated strictly inside STW
+    // whenever scanSpecials == true; reset on Full STW and AfterForkChild).
+    atomic_size_t lastStwRootScanBytes;
+    atomic_size_t lastStwSpecialCount;
+    atomic_size_t lastStwMutatorCount;
 
     // Grouping plan for current Old GC cycle.
     HelixGroupPlan groupPlan;
@@ -460,8 +474,9 @@ typedef struct HelixHeap {
     // Runtime Work-Span Skew Diagnostic Gate: per-worker dirty card counters
     // written once at worker exit and aggregated after Young card sweep to
     // detect multi-core stragglers (`IF = P * max(W_i) / sum(W_i)`).
-    atomic_size_t youngWorkerCardsScanned[HELIX_MAX_GC_THREADS + 1];
-    atomic_size_t lastYoungCardTotalScanned;
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        atomic_size_t youngWorkerCardsScanned[HELIX_MAX_GC_THREADS + 1];
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t lastYoungCardTotalScanned;
     atomic_uint_fast32_t lastYoungCardImbalancePermille;
     // Full-phase zero-contention worker skew oracle: cache-line-padded slots
     // written once per worker at phase exit (synchronized via `workerLock`
@@ -1005,6 +1020,8 @@ bool HelixHeap_RegisterWeakSlots(HelixHeap *heap, void **slots, size_t count);
 void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);
 
 // Parallel worker dispatch (supports lazy init & chasing mode dynamic burst).
+int HelixHeap_ComputeDefaultNormalThreads(int nprocs);
+void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs);
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
 // Run a parallel worker task strictly inside STW using ONLY already-spawned

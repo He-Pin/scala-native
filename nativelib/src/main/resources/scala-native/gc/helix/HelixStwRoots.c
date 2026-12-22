@@ -217,7 +217,8 @@ void helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
                                HelixRootFilter filter, int32_t filterGroupId,
                                HelixRootObjectCallback onObj, void *userCtx,
                                uint64_t *outYoungSkipped,
-                               uint64_t *outScannedBytes) {
+                               uint64_t *outScannedBytes,
+                               uint64_t *outDynamicTracers) {
     Object *obj = entry->obj;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return;
@@ -240,6 +241,14 @@ void helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
     if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
         return;
     Rtti *rtti = HelixObject_RttiFromHeader(h);
+    // BlobArrays use RTTI_ARRAY_SCAN_CONSERVATIVE (fixed size); only
+    // variable-depth ObjectTracer owners (e.g. VT SuspendedStacks, including
+    // cacheable-handle owners whose stack depth can grow on resume/suspend)
+    // carry RTTI_FLAG_HAS_OBJECT_TRACER.
+    if (outDynamicTracers != NULL &&
+        Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
+        (*outDynamicTracers)++;
+    }
 
     if (helixIsCacheableObjectTracerOwner(rtti)) {
         void *curHandle = (void *)atomic_load_explicit(
@@ -416,6 +425,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     // 3. Steal specialObjects (BlobArrays & SuspendedStacks VT stacks) in
     //    disjoint batches of 16 (coordinator holds specialObjectsLock).
     uint64_t localYoungSkipped = 0ULL;
+    uint64_t localDynamicTracers = 0ULL;
     if (st->scanSpecials) {
         for (;;) {
             size_t start = atomic_fetch_add_explicit(&st->specialCursor,
@@ -428,7 +438,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
             if (end > st->specialCount) {
                 end = st->specialCount;
             }
-            uint64_t skipBefore = localYoungSkipped;
+            uint64_t bytesBefore = ctx.scannedBytes;
             for (size_t i = start; i < end; i++) {
                 if (i + 4U < end && heap->specialObjects[i + 4U].obj != NULL) {
                     HelixSwar_PrefetchReadNT(heap->specialObjects[i + 4U].obj);
@@ -436,14 +446,16 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                 helix_scanSpecialEntrySTW(
                     heap, &heap->specialObjects[i], st->committed,
                     st->pinRegions, st->filter, st->filterGroupId, NULL, NULL,
-                    &localYoungSkipped, &ctx.scannedBytes);
+                    &localYoungSkipped, &ctx.scannedBytes,
+                    &localDynamicTracers);
             }
-            uint64_t batchCount = (uint64_t)(end - start);
-            uint64_t skippedInBatch = localYoungSkipped - skipBefore;
-            uint64_t scannedInBatch = batchCount > skippedInBatch
-                                          ? (batchCount - skippedInBatch)
-                                          : 0ULL;
-            localWorkUnits += scannedInBatch > 0ULL ? scannedInBatch : 1ULL;
+            uint64_t batchBytes = ctx.scannedBytes - bytesBefore;
+            // Weight specialObjects batches by actual scanned bytes (4
+            // KiB/unit, floor 1/batch) so ~600 tiny BlobArrays (~4 KiB total)
+            // do not inflate workIF while 4+ KiB VT stacks still credit >= 1
+            // unit each.
+            uint64_t byteUnits = batchBytes / HELIX_STW_SPECIAL_EST_BYTES;
+            localWorkUnits += byteUnits > 0ULL ? byteUnits : 1ULL;
         }
     }
 
@@ -455,6 +467,14 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
 
     if (localYoungSkipped > 0ULL) {
         atomic_fetch_add_explicit(&st->specialYoungSkipped, localYoungSkipped,
+                                  memory_order_relaxed);
+    }
+    if (localDynamicTracers > 0ULL) {
+        atomic_fetch_add_explicit(&st->dynamicTracerCount, localDynamicTracers,
+                                  memory_order_relaxed);
+    }
+    if (ctx.scannedBytes > 0ULL) {
+        atomic_fetch_add_explicit(&st->totalScannedBytes, ctx.scannedBytes,
                                   memory_order_relaxed);
     }
     if (st->isOldMarkMode) {
@@ -523,19 +543,39 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     atomic_init(&st.specialCursor, 0U);
     st.specialCount = specialCount;
     atomic_init(&st.specialYoungSkipped, 0ULL);
+    atomic_init(&st.totalScannedBytes, 0ULL);
+    atomic_init(&st.dynamicTracerCount, 0ULL);
 
     size_t specialBatches =
         scanSpecials ? ((specialCount + HELIX_STW_SPECIAL_BATCH - 1U) /
                         HELIX_STW_SPECIAL_BATCH)
                      : 0U;
-    // Roofline STW wakeup gate: 1 worker scans ~128 KiB of root slots in
-    // ~30-40 us (matching OS condvar wakeup latency). Weight mutator stacks
-    // (~8 KiB each), specialObjects (~4 KiB each), and exact customRoots byte
-    // spans so ~500 tiny 8-byte global singletons (~4 KiB) do not wake idle
-    // STW helpers for ~15 us of work.
-    size_t estScanBytes =
-        mutatorCount * 8192U + specialCount * 4096U + customBytes;
-    size_t workUnits = (estScanBytes + 131071U) / 131072U;
+    // Self-calibrating Roofline STW wakeup gate: 1 worker scans ~128 KiB of
+    // root slots in ~30-40 us (matching OS condvar wakeup latency).
+    // - When `specialObjects` has not changed since the last calibrated scan
+    //   (`lastStwRootScanBytes > 0` — eagerly reset to 0 on any registration/
+    //   re-registration, on any dynamic ObjectTracer owner, and on Full STW),
+    //   use measured scanned bytes so hundreds of tiny fixed-size BlobArrays
+    //   stay single-threaded.
+    // - Otherwise fall back immediately to the conservative 4 KiB/special
+    //   estimate for immediate multi-core fanout with zero 1-cycle lag.
+    size_t baseBytes = mutatorCount * HELIX_STW_MUTATOR_EST_BYTES + customBytes;
+    size_t prevScanBytes =
+        atomic_load_explicit(&heap->lastStwRootScanBytes, memory_order_relaxed);
+    size_t prevSpecialCount =
+        atomic_load_explicit(&heap->lastStwSpecialCount, memory_order_relaxed);
+    size_t prevMutatorCount =
+        atomic_load_explicit(&heap->lastStwMutatorCount, memory_order_relaxed);
+    size_t estScanBytes;
+    if (scanSpecials && prevScanBytes > 0U &&
+        specialCount <= prevSpecialCount &&
+        mutatorCount <= prevMutatorCount + 4U) {
+        estScanBytes = baseBytes > prevScanBytes ? baseBytes : prevScanBytes;
+    } else {
+        estScanBytes = baseBytes + specialCount * HELIX_STW_SPECIAL_EST_BYTES;
+    }
+    size_t workUnits = (estScanBytes + HELIX_STW_ROOT_WAKEUP_BYTES - 1U) /
+                       HELIX_STW_ROOT_WAKEUP_BYTES;
     size_t maxStealable = mutatorCount + specialBatches + customCount;
     if (workUnits > maxStealable) {
         workUnits = maxStealable;
@@ -551,10 +591,36 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_release);
 
     if (scanSpecials) {
+        uint64_t skippedNow =
+            atomic_load_explicit(&st.specialYoungSkipped, memory_order_relaxed);
+        uint64_t dynamicTracersNow =
+            atomic_load_explicit(&st.dynamicTracerCount, memory_order_relaxed);
+        uint64_t measuredBytes =
+            atomic_load_explicit(&st.totalScannedBytes, memory_order_relaxed);
+        // Only calibrate from unskipped scans containing fixed-size specials
+        // (no variable-depth ObjectTracer / VT stacks) on full/young-only
+        // filters so neither VT Epoch Young-clean-skip nor mid-cycle VT stack
+        // depth growth can under-provision a subsequent STW root scan.
+        if (dynamicTracersNow > 0ULL) {
+            atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwSpecialCount, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwMutatorCount, 0U,
+                                  memory_order_relaxed);
+        } else if (skippedNow == 0ULL && measuredBytes > 0ULL &&
+                   filterGroupId < 0 &&
+                   (filter == HELIX_ROOT_FILTER_ALL ||
+                    filter == HELIX_ROOT_FILTER_YOUNG_ONLY)) {
+            atomic_store_explicit(&heap->lastStwRootScanBytes,
+                                  (size_t)measuredBytes, memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwSpecialCount, specialCount,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwMutatorCount, mutatorCount,
+                                  memory_order_relaxed);
+        }
         if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
-            atomic_store_explicit(&heap->lastStwSpecialYoungSkipped,
-                                  atomic_load_explicit(&st.specialYoungSkipped,
-                                                       memory_order_relaxed),
+            atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, skippedNow,
                                   memory_order_release);
         }
         mutex_unlock(&heap->specialObjectsLock);

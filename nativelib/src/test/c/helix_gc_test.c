@@ -486,6 +486,8 @@ static NOINLINE void test_grouping(void) {
         mock->maxRegions = 2048U; // 16 GB fixed-cap
         mock->oldTriggerRatio = HELIX_DEFAULT_OLD_TRIGGER_RATIO;
         mock->youngTriggerRatio = HELIX_DEFAULT_YOUNG_TRIGGER_RATIO;
+        mock->minYoungRatio = HELIX_DEFAULT_MIN_YOUNG_RATIO;
+        mock->maxYoungRatio = HELIX_DEFAULT_MAX_YOUNG_RATIO;
         mock->tlabMinRefillSize = 16U * 1024U;
         atomic_init(&mock->committedRegions, 2048U);
         atomic_init(&mock->oldRegionCount, 1890U);
@@ -547,6 +549,76 @@ static NOINLINE void test_grouping(void) {
         atomic_store(&mock->oldGcActive, true);
         assert(!helix_shouldTriggerYoungGC(mock, 32U, 12U, 4U));
         atomic_store(&mock->oldGcActive, false);
+
+        // G1-style configurable minYoungRatio / maxYoungRatio bounds:
+        // Probe exact min-1/min and max-1/max boundaries with low 1% survival
+        // (so the adaptive survival curve does not trigger early) on fixed-cap
+        // 2048-region heap (availR=1000).
+        mock->maxRegions = 2048U;
+        mock->minYoungRatio = 0.10;
+        mock->maxYoungRatio = 0.35;
+        atomic_store(&mock->committedRegions, 2048U);
+        atomic_store(&mock->youngGcCount, 4ULL);
+        atomic_store(&mock->youngSurvivalPermille, 10ULL);
+        atomic_store(&mock->youngSurvivalPeakPermille, 10ULL);
+        atomic_store(&mock->lastYoungPinnedRegions, 0U);
+        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 99U, 901U));
+        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 349U, 651U));
+        assert(helix_shouldTriggerYoungGC(mock, 2048U, 350U, 650U));
+        // Custom [0.40, 0.70]: min-1=399 suppressed even under high survival,
+        // max-1=699 suppressed at low survival, max=700 fires exact cap.
+        mock->minYoungRatio = 0.40;
+        mock->maxYoungRatio = 0.70;
+        atomic_store(&mock->youngSurvivalPermille, 900ULL);
+        atomic_store(&mock->youngSurvivalPeakPermille, 900ULL);
+        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 399U, 601U));
+        assert(helix_shouldTriggerYoungGC(mock, 2048U, 400U, 600U));
+        atomic_store(&mock->youngSurvivalPermille, 10ULL);
+        atomic_store(&mock->youngSurvivalPeakPermille, 10ULL);
+        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 699U, 301U));
+        assert(helix_shouldTriggerYoungGC(mock, 2048U, 700U, 300U));
+        // Exercise youngGcCount == 0 & warm-up growth-headroom branches with
+        // custom maxYoungRatio = 0.35 (committed=100 < 3/4*2048, minKeep=64).
+        mock->minHeapSize = 64ULL << mock->regionShift;
+        mock->minYoungRatio = 0.10;
+        mock->maxYoungRatio = 0.35;
+        atomic_store(&mock->committedRegions, 100U);
+        atomic_store(&mock->youngGcCount, 0ULL);
+        assert(!helix_shouldTriggerYoungGC(mock, 100U, 34U, 66U));
+        assert(helix_shouldTriggerYoungGC(mock, 100U, 35U, 65U));
+        atomic_store(&mock->youngGcCount, 2ULL);
+        assert(!helix_shouldTriggerYoungGC(mock, 100U, 34U, 66U));
+        assert(helix_shouldTriggerYoungGC(mock, 100U, 35U, 65U));
+
+        // Smooth multi-core default normalGcThreads scaling (0..128 +
+        // odd/edge):
+        assert(HelixHeap_ComputeDefaultNormalThreads(0) == 1);
+        assert(HelixHeap_ComputeDefaultNormalThreads(1) == 1);
+        assert(HelixHeap_ComputeDefaultNormalThreads(2) == 1);
+        assert(HelixHeap_ComputeDefaultNormalThreads(3) == 1);
+        assert(HelixHeap_ComputeDefaultNormalThreads(4) == 2);
+        assert(HelixHeap_ComputeDefaultNormalThreads(5) == 2);
+        assert(HelixHeap_ComputeDefaultNormalThreads(7) == 3);
+        assert(HelixHeap_ComputeDefaultNormalThreads(8) == 4);
+        assert(HelixHeap_ComputeDefaultNormalThreads(9) == 4);
+        assert(HelixHeap_ComputeDefaultNormalThreads(10) == 4);
+        assert(HelixHeap_ComputeDefaultNormalThreads(16) == 4);
+        assert(HelixHeap_ComputeDefaultNormalThreads(17) == 4);
+        assert(HelixHeap_ComputeDefaultNormalThreads(24) == 6);
+        assert(HelixHeap_ComputeDefaultNormalThreads(32) == 8);
+        assert(HelixHeap_ComputeDefaultNormalThreads(63) == 15);
+        assert(HelixHeap_ComputeDefaultNormalThreads(64) == 16);
+        assert(HelixHeap_ComputeDefaultNormalThreads(128) == 16);
+        int prevThreads = 1;
+        for (int n = 0; n <= 256; n++) {
+            int t = HelixHeap_ComputeDefaultNormalThreads(n);
+            assert(t >= 1 && t <= 16);
+            assert(t >= prevThreads);
+            if (n >= 2) {
+                assert(t < n);
+            }
+            prevThreads = t;
+        }
 
         free(mock);
         printf("  PASS (groups=%u, g0Size=%u, totalSelected=%u, 16GB fixed-cap "
@@ -9771,6 +9843,101 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
         scrubStackFrame();
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
     }
+
+    // Verify optional GC_HELIX_PERIODIC_GC_SEC idle collection:
+    // 1) Disabled control arm (interval == 0) stays completely flat;
+    // 2) Enabled arm (30ms) fires an automatic background collection while
+    //    mutators are idle;
+    // 3) Disabling (0) drains any in-flight cycle and stays strictly flat
+    //    across > 3x intervals (zero leaked periodic wakeups).
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {
+        test44_allocFreshUnpinnedYoungDummy(449955ULL);
+        scrubStackFrame();
+        // Disable periodic GC first, then wait for any pre-existing async/
+        // periodic cycle to settle before running the flat control window.
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 0ULL);
+        while (atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestYoung,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestOld,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        // Control arm: interval == 0 for 60ms -> zero spurious GCs.
+        uint64_t yCtrl =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        uint64_t oCtrl =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        uint64_t ctrlStart = Time_current_nanos();
+        while ((Time_current_nanos() - ctrlStart) < 60000000ULL) {
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                    memory_order_acquire) == yCtrl);
+        assert(atomic_load_explicit(&helixHeap.oldGcCount,
+                                    memory_order_acquire) == oCtrl);
+
+        // Enabled arm: snapshot AFTER allocation & control, enable 30ms timer.
+        uint64_t yBefore = yCtrl;
+        uint64_t oBefore = oCtrl;
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 30000000ULL); // 30ms
+        uint64_t waitStart = Time_current_nanos();
+        bool triggered = false;
+        while ((Time_current_nanos() - waitStart) < 5000000000ULL) {
+            scalanative_GC_yield();
+            uint64_t yNow = atomic_load_explicit(&helixHeap.youngGcCount,
+                                                 memory_order_acquire);
+            uint64_t oNow = atomic_load_explicit(&helixHeap.oldGcCount,
+                                                 memory_order_acquire);
+            if (yNow > yBefore || oNow > oBefore) {
+                triggered = true;
+                break;
+            }
+            thread_yield();
+        }
+        HelixHeap_SetPeriodicGcIntervalNs(&helixHeap, 0ULL);
+        assert(triggered);
+
+        // Post-disable quiescence arm: wait for any in-flight periodic tick
+        // (including CollectYoung -> CollectOld handoff or queued async follow-
+        // up) to finish using the exact same 5-flag predicate, then confirm
+        // zero further ticks over 100ms (> 3x 30ms).
+        while (atomic_load_explicit(&helixHeap.periodicGcRunning,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestYoung,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.bgRequestOld,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.youngGcActive,
+                                    memory_order_acquire) ||
+               atomic_load_explicit(&helixHeap.oldGcActive,
+                                    memory_order_acquire)) {
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        uint64_t yDis =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        uint64_t oDis =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        uint64_t disStart = Time_current_nanos();
+        while ((Time_current_nanos() - disStart) < 100000000ULL) {
+            scalanative_GC_yield();
+            thread_yield();
+        }
+        assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                    memory_order_acquire) == yDis);
+        assert(atomic_load_explicit(&helixHeap.oldGcCount,
+                                    memory_order_acquire) == oDis);
+    }
+#endif
 
     printf("  PASS (stwWorkers=%u vtTraceW=%u, yg1Calls=%llu/skip=%llu -> "
            "yg2Calls=%llu/skip=%llu, postFullRescan=%llu -> reSkip=%llu, "

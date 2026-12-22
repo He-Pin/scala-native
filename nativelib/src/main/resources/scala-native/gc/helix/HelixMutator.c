@@ -1,8 +1,8 @@
 #include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixMutator.h"
 #include "HelixHeap.h"

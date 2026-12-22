@@ -168,6 +168,12 @@
 //   to eliminate youngCardCursor CAS contention on multi-GB Young CSets.
 #define HELIX_CARD_FINE_BATCH ((size_t)64U)
 #define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)8192U)
+
+// Roofline STW root-scan wakeup gate constants (128 KiB per worker matches
+// ~30-40 us OS condvar wakeup latency so tiny root sets stay single-threaded).
+#define HELIX_STW_ROOT_WAKEUP_BYTES ((size_t)131072U)
+#define HELIX_STW_MUTATOR_EST_BYTES ((size_t)8192U)
+#define HELIX_STW_SPECIAL_EST_BYTES ((size_t)4096U)
 // Microarchitectural cache-line false-sharing invariants:
 // Card tables are 1 byte/card, so claiming fine batches in multiples of 64
 // cards aligns concurrent worker card-table writes to 64B cache-line
@@ -206,6 +212,16 @@ _Static_assert(
 #define HELIX_DEFAULT_YOUNG_RATIO 0.85
 #define HELIX_DEFAULT_OLD_TRIGGER_RATIO 0.65
 #define HELIX_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
+// G1-style adaptive Young generation ratio bounds (fraction of non-Old space,
+// configurable via GC_HELIX_MIN_YOUNG_RATIO / GC_HELIX_MAX_YOUNG_RATIO).
+#define HELIX_DEFAULT_MIN_YOUNG_RATIO 0.25
+#define HELIX_DEFAULT_MAX_YOUNG_RATIO 0.50
+
+// Idle physical-page decay cadence (1.5s) and optional periodic GC interval
+// clamps (10ms floor .. 24h cap, shared by env parser and runtime setter).
+#define HELIX_IDLE_DECAY_INTERVAL_NS ((uint64_t)1500000000ULL)
+#define HELIX_PERIODIC_GC_MIN_NS ((uint64_t)10000000ULL)
+#define HELIX_PERIODIC_GC_MAX_NS ((uint64_t)86400000000000ULL)
 
 // CRDT encoding: 4 bytes per 512B card = 0.78% of heap.
 // Each uint32_t packs two 16-bit lanes holding (regionId + 1) so zero-filled

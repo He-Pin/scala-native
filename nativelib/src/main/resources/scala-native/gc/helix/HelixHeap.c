@@ -702,6 +702,36 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
                                              HELIX_DEFAULT_YOUNG_TRIGGER_RATIO);
     heap->youngTriggerExplicit =
         (getenv("GC_HELIX_YOUNG_TRIGGER_RATIO") != NULL);
+    double minYRatio = parseDoubleEnv("GC_HELIX_MIN_YOUNG_RATIO",
+                                      HELIX_DEFAULT_MIN_YOUNG_RATIO);
+    if (!(minYRatio >= 0.05))
+        minYRatio = 0.05;
+    if (!(minYRatio <= 0.80))
+        minYRatio = 0.80;
+    double maxYRatio = parseDoubleEnv("GC_HELIX_MAX_YOUNG_RATIO",
+                                      HELIX_DEFAULT_MAX_YOUNG_RATIO);
+    if (!(maxYRatio <= 0.85))
+        maxYRatio = 0.85;
+    if (!(maxYRatio >= minYRatio))
+        maxYRatio = minYRatio;
+    heap->minYoungRatio = minYRatio;
+    heap->maxYoungRatio = maxYRatio;
+    double periodicSec = parseDoubleEnv("GC_HELIX_PERIODIC_GC_SEC", 0.0);
+    uint64_t periodicNs = 0ULL;
+    if (periodicSec > 0.0) {
+        if (periodicSec > 86400.0) {
+            periodicSec = 86400.0;
+        }
+        periodicNs = (uint64_t)(periodicSec * 1e9);
+        if (periodicNs < HELIX_PERIODIC_GC_MIN_NS) {
+            periodicNs = HELIX_PERIODIC_GC_MIN_NS;
+        } else if (periodicNs > HELIX_PERIODIC_GC_MAX_NS) {
+            periodicNs = HELIX_PERIODIC_GC_MAX_NS;
+        }
+    }
+    atomic_init(&heap->periodicGcIntervalNs, periodicNs);
+    atomic_init(&heap->lastAnyGcEndNs, Time_current_nanos());
+    atomic_init(&heap->periodicGcRunning, false);
     heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_HELIX_MAX_GROUPS",
                                                           HELIX_MAX_GROUPS);
     if (heap->maxGroups == 0 || heap->maxGroups > HELIX_MAX_GROUPS) {
@@ -729,8 +759,17 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 #ifdef __linux__
     helix_saveStartupAffinity();
 #endif
-    long envNprocs = Parse_Env_Or_Default_Long("GC_NPROCS", 0);
-    heap->envGcThreads = envNprocs > 0 ? (int)envNprocs : 0;
+    int64_t envThreads =
+        (int64_t)Parse_Env_Or_Default_Long("GC_HELIX_THREADS", 0);
+    if (envThreads <= 0) {
+        envThreads = (int64_t)Parse_Env_Or_Default_Long("GC_NPROCS", 0);
+    }
+    if (envThreads < 0) {
+        envThreads = 0;
+    } else if (envThreads > (int64_t)HELIX_MAX_GC_THREADS) {
+        envThreads = (int64_t)HELIX_MAX_GC_THREADS;
+    }
+    heap->envGcThreads = (int)envThreads;
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     atomic_init(&heap->threadCountsResolved, false);
@@ -814,6 +853,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
     atomic_init(&heap->lastStwRootWorkers, 0U);
+    atomic_init(&heap->lastStwRootScanBytes, 0U);
+    atomic_init(&heap->lastStwSpecialCount, 0U);
+    atomic_init(&heap->lastStwMutatorCount, 0U);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
 
@@ -1050,9 +1092,17 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastAnyGcEndNs, Time_current_nanos(),
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicGcRunning, false,
                           memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
@@ -2160,6 +2210,11 @@ bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
     heap->specialObjects[heap->specialObjectCount].obj = obj;
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
     heap->specialObjectCount++;
+    // Eagerly invalidate STW root-scan byte calibration so the very next STW
+    // uses the conservative multi-core estimate if a large BlobArray or VT
+    // SuspendedStacks was just registered.
+    atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                          memory_order_relaxed);
     mutex_unlock(&heap->specialObjectsLock);
     return true;
 }
@@ -2174,6 +2229,8 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
             // re-registration so reused owner/handle pairs are always
             // rescanned.
             heap->specialObjects[i].youngCleanHandle = NULL;
+            atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                  memory_order_relaxed);
             mutex_unlock(&heap->specialObjectsLock);
             return true;
         }
@@ -2195,6 +2252,11 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     heap->specialObjects[heap->specialObjectCount].obj = obj;
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
     heap->specialObjectCount++;
+    // Eagerly invalidate STW root-scan byte calibration so the very next STW
+    // uses the conservative multi-core estimate if a large BlobArray or VT
+    // SuspendedStacks was just registered.
+    atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                          memory_order_relaxed);
     mutex_unlock(&heap->specialObjectsLock);
     return true;
 }

@@ -40,10 +40,15 @@ static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m) {
     SleepConditionVariableCS(c, m, INFINITE);
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
-                                           long waitNs) {
-    DWORD ms = (waitNs <= 0) ? 0 : (DWORD)((waitNs + 999999L) / 1000000L);
-    if (ms == 0)
+                                           uint64_t waitNs) {
+    DWORD ms;
+    if (waitNs == 0ULL) {
         ms = 1;
+    } else {
+        uint64_t ms64 = (waitNs / 1000000ULL) +
+                        ((waitNs % 1000000ULL) != 0ULL ? 1ULL : 0ULL);
+        ms = ms64 > 0xFFFFFFFEULL ? 0xFFFFFFFEU : (DWORD)ms64;
+    }
     SleepConditionVariableCS(c, m, ms);
 }
 static inline void helix_thread_join(thread_t t) {
@@ -90,13 +95,20 @@ static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m) {
     pthread_cond_wait(c, m);
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
-                                           long waitNs) {
+                                           uint64_t waitNs) {
+    if (waitNs == 0ULL) {
+        waitNs =
+            1000000ULL; // 1ms floor matching Windows SleepConditionVariable
+    } else if (waitNs > 31536000000000000ULL) {
+        waitNs = 31536000000000000ULL; // Cap at 1 year to prevent time_t wrap
+    }
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += waitNs;
+    ts.tv_sec += (time_t)(waitNs / 1000000000ULL);
+    ts.tv_nsec += (long)(waitNs % 1000000000ULL);
     if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += ts.tv_nsec / 1000000000L;
-        ts.tv_nsec %= 1000000000L;
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
     }
     pthread_cond_timedwait(c, m, &ts);
 }

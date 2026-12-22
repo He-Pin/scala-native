@@ -1522,6 +1522,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     helix_updateOldTriggerAfterMajorGC(heap);
 
     atomic_fetch_add_explicit(&heap->oldGcCount, 1, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastAnyGcEndNs, endNs, memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
     // Clear any stale async Old GC request set during pre-STW startup before
     // `oldGcActive` became true so Old GC never fires back-to-back right after

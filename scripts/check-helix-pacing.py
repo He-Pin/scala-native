@@ -91,6 +91,8 @@ HELIX_DEFAULT_LIVE_THRESHOLD = 0.85
 HELIX_DEFAULT_YOUNG_RATIO = 0.85
 HELIX_DEFAULT_OLD_TRIGGER_RATIO = 0.65
 HELIX_DEFAULT_YOUNG_TRIGGER_RATIO = 0.25
+HELIX_DEFAULT_MIN_YOUNG_RATIO = 0.25
+HELIX_DEFAULT_MAX_YOUNG_RATIO = 0.50
 HELIX_PROMOTION_AGE = 2
 HELIX_MIN_PROMOTION_AGE = 1
 HELIX_MAX_PROMOTION_AGE = 8
@@ -123,6 +125,8 @@ class HelixHeapPacingSim:
     cores: int = 16
     old_trigger_ratio: float = HELIX_DEFAULT_OLD_TRIGGER_RATIO
     young_trigger_ratio: float = HELIX_DEFAULT_YOUNG_TRIGGER_RATIO
+    min_young_ratio: float = HELIX_DEFAULT_MIN_YOUNG_RATIO
+    max_young_ratio: float = HELIX_DEFAULT_MAX_YOUNG_RATIO
     young_trigger_explicit: bool = False
     live_threshold: float = HELIX_DEFAULT_LIVE_THRESHOLD
     young_ratio: float = HELIX_DEFAULT_YOUNG_RATIO
@@ -347,26 +351,28 @@ class HelixHeapPacingSim:
         if self.young_gc_count == 0:
             if pinned_young > 0 and evacuable_young_r < 4:
                 return False
-            init_ratio = 0.50 if has_growth_headroom else self.young_trigger_ratio
+            init_ratio = (
+                self.max_young_ratio if has_growth_headroom else self.young_trigger_ratio
+            )
             denom = committed if self.broken_init_young_committed_denom else avail_r
             return denom > 0 and (young_r / denom) >= init_ratio
         if evacuable_young_r < 4:
             return False
 
         if has_growth_headroom:
-            target_young_r = avail_r // 2
+            target_young_r = int(avail_r * self.max_young_ratio)
             if committed < self.min_regions * 4:
-                warm_target = committed // 2
+                warm_target = int(committed * self.max_young_ratio)
                 if warm_target > target_young_r:
                     target_young_r = warm_target
             if target_young_r < 8:
                 target_young_r = 8
             return evacuable_young_r >= target_young_r
 
-        min_young_r = max(avail_r // 4, 4)
+        min_young_r = max(int(avail_r * self.min_young_ratio), 4)
         if young_r < min_young_r:
             return False
-        max_young_r = avail_r // 2
+        max_young_r = int(avail_r * self.max_young_ratio)
         if max_young_r >= 8 and young_r >= max_young_r:
             return True
 
@@ -1639,11 +1645,29 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
             (16 << 30, 16 << 30, 8 << 20, 16),
             (16 << 30, 64 << 30, 32 << 20, 32),
             (32 << 30, 128 << 30, 64 << 20, 64),
-        ])
+        ]),
+        young_bounds=st.sampled_from([
+            (0.25, 0.50),
+            (0.15, 0.40),
+            (0.20, 0.50),
+            (0.30, 0.55),
+        ]),
     )
-    def init_heap(self, config: Tuple[int, int, int, int]) -> None:
+    def init_heap(
+        self,
+        config: Tuple[int, int, int, int],
+        young_bounds: Tuple[float, float],
+    ) -> None:
         min_b, max_b, reg_b, cores = config
-        self.sim = HelixHeapPacingSim(min_b, max_b, reg_b, cores=cores)
+        min_yr, max_yr = young_bounds
+        self.sim = HelixHeapPacingSim(
+            min_b,
+            max_b,
+            reg_b,
+            cores=cores,
+            min_young_ratio=min_yr,
+            max_young_ratio=max_yr,
+        )
         self.active_hum_spans: List[int] = []
         GATE_C_COVERAGE["traces"] += 1
         if min_b == max_b:
@@ -1721,8 +1745,14 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
         if s.young_region_count() > 0 and not s.has_usable_recycled_gap_headroom():
             s.run_young_gc(survival_ratio=0.10, proactive=True)
         target_old = (s.committed * fill_pct) // 100
-        # Keep within available free regions while respecting reserve
-        max_add = max(s.free_regions - s.min_free_reserve_regions() - 4, 0)
+        # Keep within available free regions while respecting both reserve and
+        # To-Space headroom for any surviving Young regions so we never
+        # synthetically teleport free_regions below an existing nursery.
+        keep_free = max(
+            s.min_free_reserve_regions() + 4,
+            s.young_region_count() + 4,
+        )
+        max_add = max(s.free_regions - keep_free, 0)
         add = min(max(target_old - len(s.old_regions), 0), max_add)
         per_live = (s.region_size * live_pct) // 100
         for _ in range(add):

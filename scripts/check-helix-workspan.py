@@ -19,7 +19,7 @@ Verifies two quantitative performance layers that qualitative safety models
          - Empty-region DRAM reads == 0
          - Fast-Gear empty CAS steps <= 2 * num_regions
 
-  Gate B — 5 Adversarial Production Heap Topologies Discrete-Event Simulator:
+  Gate B — 6 Adversarial Production Heap Topologies Discrete-Event Simulator:
     Min-Time-Advance multi-core simulation (P = 4, 8, 16, 32) comparing the
     legacy fixed-region-batch cursor against Helix's Two-Gear CAS cursor:
       1. 12GB_16MB_Humongous_Skew     (http4s 12G /service exact repro)
@@ -27,6 +27,7 @@ Verifies two quantitative performance layers that qualitative safety models
       3. 8GB_Sparse_Old_Fragments     (4 MB regions, 97% unallocated tails)
       4. 64GB_Pinned_Young_Burst      (32 MB regions, pinned Young + Humongous)
       5. 12GB_CSet_Interleaved        (Phase 4.3 mixed FREE/CSET/OLD)
+      6. 12GB_LAFF_LowAddr_Old        (LAFF h=3 Humongous + 269 Old prefix)
 
     Asserts on every topology:
       - Imbalance Factor IF = (P * max_w(time_w)) / sum(time_w) <= 1.35
@@ -388,6 +389,17 @@ def build_adversarial_topologies() -> List[Tuple[str, int, List[SimRegion]]]:
             t5.append(SimRegion("FREE", 0, 0))
     topologies.append(("12GB_CSet_Interleaved", cpr_8m, t5))
 
+    # 6. 12 GB Lowest-Address First-Fit Old Prefix + h=3 Humongous (real http4s 12G layout):
+    #    regions 0..2 = 24 MB dirty Humongous SessionRecord[], regions 3..271 =
+    #    dirty Old cache, regions 272..899 = CSET_YOUNG, regions 900..1535 = FREE
+    t6: List[SimRegion] = (
+        [SimRegion("HUMONGOUS", cpr_8m, cpr_8m) for _ in range(3)]
+        + [SimRegion("ACTIVE", cpr_8m, 128) for _ in range(269)]
+        + [SimRegion("CSET_YOUNG", cpr_8m, 0) for _ in range(628)]
+        + [SimRegion("FREE", 0, 0) for _ in range(636)]
+    )
+    topologies.append(("12GB_LAFF_LowAddr_Old", cpr_8m, t6))
+
     return topologies
 
 
@@ -427,7 +439,7 @@ def main() -> int:
     smt_check_single_gear_counterexample()
     smt_verify_two_gear_over_decomposition()
 
-    print("\n=== [Work-Span Gate B] 5 Adversarial Heap Topologies Discrete-Event Simulation ===")
+    print("\n=== [Work-Span Gate B] 6 Adversarial Heap Topologies Discrete-Event Simulation ===")
     run_discrete_simulations()
     print("\nALL HELIX GC WORK-SPAN SMT & DISCRETE SIMULATION GATES PASSED.")
     return 0

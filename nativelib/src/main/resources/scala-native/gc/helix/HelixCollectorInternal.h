@@ -556,6 +556,8 @@ typedef struct HelixStwRootScanState {
     atomic_size_t specialCursor;
     size_t specialCount;
     atomic_uint_fast64_t specialYoungSkipped;
+    atomic_uint_fast64_t totalScannedBytes;
+    atomic_uint_fast64_t dynamicTracerCount;
 } HelixStwRootScanState;
 
 // Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
@@ -687,12 +689,11 @@ HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 
 // Parallel STW root stealing & special-object/VT-stack scanning
 // (HelixStwRoots.c).
-HELIX_INTERNAL void
-helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
-                          uint32_t committed, bool pinRegions,
-                          HelixRootFilter filter, int32_t filterGroupId,
-                          HelixRootObjectCallback onObj, void *userCtx,
-                          uint64_t *outYoungSkipped, uint64_t *outScannedBytes);
+HELIX_INTERNAL void helix_scanSpecialEntrySTW(
+    HelixHeap *heap, HelixSpecialEntry *entry, uint32_t committed,
+    bool pinRegions, HelixRootFilter filter, int32_t filterGroupId,
+    HelixRootObjectCallback onObj, void *userCtx, uint64_t *outYoungSkipped,
+    uint64_t *outScannedBytes, uint64_t *outDynamicTracers);
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void
 helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,

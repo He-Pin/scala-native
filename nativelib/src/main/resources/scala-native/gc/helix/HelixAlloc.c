@@ -425,7 +425,9 @@ void helix_waitBgProgressSlice(HelixHeap *heap, long waitNs) {
         if (!hasFreeRegionsForMutator(heap, 1U) &&
             (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
              atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
-            helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock, waitNs);
+            uint64_t clampedNs = (waitNs > 0L) ? (uint64_t)waitNs : 1000000ULL;
+            helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock,
+                                    clampedNs);
         }
         helix_mutex_unlock(&heap->bgLock);
         if (self != NULL) {

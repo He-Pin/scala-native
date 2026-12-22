@@ -871,12 +871,17 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
                           memory_order_release);
-    atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
-    atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_release);
+    atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
     HelixHeap_TryShrinkTail(heap);
     helix_updateOldTriggerAfterMajorGC(heap);
 
     uint64_t endNs = Time_current_nanos();
+    atomic_store_explicit(&heap->lastAnyGcEndNs, endNs, memory_order_release);
+    atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
+    atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_release);
     HelixHeap_RefillEmergencyReserve(heap);
     MemoryPools_afterCollection();
     jmx_stats_record_collection(startNs, endNs);

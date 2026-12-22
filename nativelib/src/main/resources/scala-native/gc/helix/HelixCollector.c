@@ -1004,7 +1004,9 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     // Early async pre-warm: once allocations span >= 2 regions (well ahead of
     // youngTriggerRatio), start the background coordinator so cardSnapshot and
     // normal GC workers are already warm before GC #1 triggers.
-    if (UNLIKELY(youngR + oldR >= 2U &&
+    if (UNLIKELY((youngR + oldR >= 2U ||
+                  atomic_load_explicit(&heap->periodicGcIntervalNs,
+                                       memory_order_relaxed) > 0ULL) &&
                  atomic_load_explicit(&heap->bgInitState,
                                       memory_order_relaxed) == 0U)) {
         HelixHeap_EnsureBgCoordinator(heap);

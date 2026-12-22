@@ -252,6 +252,7 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
 typedef struct HelixDeferredCardRange {
     size_t start;
     size_t end;
+    uint32_t regionId;
 } HelixDeferredCardRange;
 
 void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
@@ -299,10 +300,11 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixAllocBuffer *youngPlab = &(*helixWorkerYoungPlab());
     HelixAllocBuffer *oldPlab = &(*helixWorkerOldPlab());
 
-    HelixDeferredCardRange deferredStack[64];
-    HelixDeferredCardRange *deferred = deferredStack;
+    // Cap private deferred slices at 4 x 64 cards (<= 1 slice per materializing
+    // region) so a worker never hoards an entire 8 MB pinned region into its
+    // private stack while another worker materializes `allocBitmap`.
+    HelixDeferredCardRange deferred[4];
     size_t deferredCount = 0;
-    size_t deferredCap = 64;
 
     // Step 1: Two-Gear CAS parallel SIMD/SWAR card sweep (formally verified via
     // Brent's Theorem in HelixWorkSpan.lean & Z3 SMT in
@@ -510,34 +512,26 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     }
                 }
                 if (!HelixHeap_TryEnsureRegionBitmapMaterialized(heap, rIdx)) {
-                    if (deferredCount > 0 &&
-                        deferred[deferredCount - 1].end == c) {
-                        deferred[deferredCount - 1].end = scanEnd;
-                    } else {
-                        if (deferredCount == deferredCap) {
-                            size_t newCap = deferredCap * 2;
-                            HelixDeferredCardRange *grown =
-                                (HelixDeferredCardRange *)malloc(
-                                    newCap * sizeof(HelixDeferredCardRange));
-                            if (grown != NULL) {
-                                memcpy(grown, deferred,
-                                       deferredCount *
-                                           sizeof(HelixDeferredCardRange));
-                                if (deferred != deferredStack) {
-                                    free(deferred);
-                                }
-                                deferred = grown;
-                                deferredCap = newCap;
-                            } else {
-                                HelixHeap_EnsureRegionBitmapMaterialized(heap,
-                                                                         rIdx);
-                                goto scan_card_now;
-                            }
+                    // Defer at most 1 single 64-card slice per materializing
+                    // region (cap 4 slices total) so a worker never monopolizes
+                    // an entire 8 MB pinned region in its private stack; once
+                    // the same region is hit again, wait briefly for
+                    // materialization so all workers split it 64-card parallel.
+                    bool alreadyDeferredRegion = false;
+                    for (size_t di = 0U; di < deferredCount; di++) {
+                        if (deferred[di].regionId == rIdx) {
+                            alreadyDeferredRegion = true;
+                            break;
                         }
-                        deferred[deferredCount].start = c;
-                        deferred[deferredCount].end = scanEnd;
-                        deferredCount++;
                     }
+                    if (deferredCount >= 4U || alreadyDeferredRegion) {
+                        HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+                        goto scan_card_now;
+                    }
+                    deferred[deferredCount].start = c;
+                    deferred[deferredCount].end = scanEnd;
+                    deferred[deferredCount].regionId = rIdx;
+                    deferredCount++;
                     break;
                 }
             }
@@ -708,6 +702,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         }
                     }
                     localDirtyCardsScanned++;
+                    if (isParallel && ((c & 15U) == 15U)) {
+                        HelixLocalStack_ShareHalf(&local);
+                    }
                 }
                 if (isParallel) {
                     HelixLocalStack_ShareHalf(&local);
@@ -755,10 +752,6 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         if (!resumed) {
             break;
         }
-    }
-
-    if (deferred != deferredStack) {
-        free(deferred);
     }
 
     HelixLocalStack_Flush(&local);
@@ -1703,6 +1696,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                           memory_order_relaxed);
 
     atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastAnyGcEndNs, nowNs, memory_order_release);
     uint64_t fyT5 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
@@ -1789,7 +1783,8 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     if (yCount == 0ULL) {
         if (pinnedYoung > 0U && evacuableYoungR < 4U)
             return false;
-        double initRatio = hasGrowthHeadroom ? 0.50 : heap->youngTriggerRatio;
+        double initRatio =
+            hasGrowthHeadroom ? heap->maxYoungRatio : heap->youngTriggerRatio;
         return availR > 0U && ((double)youngR / (double)availR) >= initRatio;
     }
     if (evacuableYoungR < 4U)
@@ -1798,18 +1793,19 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     // While committed heap is well below maxRegions (growth headroom available,
     // so mutators will not stall on To-Space exhaustion):
     // - During initial working-set ramp (`committed < 4 * minKeep`), pace at
-    //   `committed / 2` across all survival profiles so short-lived growing
-    //   heaps (e.g. 32 MB -> 128 MB CLI/AST workloads) scale smoothly instead
-    //   of shrinking the nursery into tiny 1-4 region YGC + premature Old GC
-    //   spirals.
-    // - Once past `4 * minKeep`, pace at `availR / 2` so promoted Old regions
-    //   never starve free To-Space headroom into an unbounded +25% expansion
-    //   spiral on sustained virtual-thread bursts.
+    //   `committed * maxYoungRatio` (default 50%) across all survival profiles
+    //   so short-lived growing heaps scale smoothly instead of shrinking into
+    //   tiny 1-4 region YGC + premature Old GC spirals.
+    // - Once past `4 * minKeep`, pace at `availR * maxYoungRatio` so promoted
+    //   Old regions never starve free To-Space headroom into an unbounded +25%
+    //   expansion spiral on sustained virtual-thread bursts.
     if (hasGrowthHeadroom) {
         uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
-        uint32_t targetYoungR = availR / 2U;
+        uint32_t targetYoungR =
+            (uint32_t)((double)availR * heap->maxYoungRatio);
         if (committed < minKeep * 4U) {
-            uint32_t warmTarget = committed / 2U;
+            uint32_t warmTarget =
+                (uint32_t)((double)committed * heap->maxYoungRatio);
             if (warmTarget > targetYoungR) {
                 targetYoungR = warmTarget;
             }
@@ -1819,15 +1815,15 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
         return evacuableYoungR >= targetYoungR;
     }
 
-    uint32_t minYoungR = availR / 4U;
+    // G1-style adaptive Young generation bounds (`minYoungRatio..maxYoungRatio`
+    // of non-Old available space, default 25%..50%, configurable via
+    // GC_HELIX_MIN_YOUNG_RATIO / GC_HELIX_MAX_YOUNG_RATIO).
+    uint32_t minYoungR = (uint32_t)((double)availR * heap->minYoungRatio);
     if (minYoungR < 4U)
         minYoungR = 4U;
     if (youngR < minYoungR)
         return false;
-    // Cap Young generation at 50% of non-Old space so large 4-12 GB+ heaps
-    // keep generous free To-Space headroom for concurrent Old Group evacuation
-    // and avoid multi-GB Young working-set RSS bloat.
-    uint32_t maxYoungR = availR / 2U;
+    uint32_t maxYoungR = (uint32_t)((double)availR * heap->maxYoungRatio);
     if (maxYoungR >= 8U && youngR >= maxYoungR)
         return true;
 
