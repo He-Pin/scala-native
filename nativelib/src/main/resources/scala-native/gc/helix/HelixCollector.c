@@ -37,9 +37,9 @@ static INLINE atomic_int_fast32_t *helixCurrentEvacStripe(HelixHeap *heap,
                                                           uint32_t evacDomain) {
     // Hash stack address onto one of 64 cache-line-isolated stripes per
     // evacuation domain (works identically for mutator threads, GC workers,
-    // and STW with zero TLS or rwlock dependency).
+    // and STW with zero TLS, vDSO, or rwlock overhead per copied object).
     uintptr_t sp = (uintptr_t)&heap;
-    size_t idx = ((sp >> 12) ^ (sp >> 18)) & (HELIX_EVAC_COPIER_STRIPES - 1U);
+    size_t idx = (size_t)HelixHeap_SelectEvacStripe(sp);
     return &heap->evacCopierStripes[evacDomain][idx].count;
 }
 

@@ -21,6 +21,7 @@
 #include <unistd.h>
 #endif
 #ifdef __linux__
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #ifndef PR_SET_VMA
@@ -1882,6 +1883,54 @@ static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
         assert(HelixHeap_ShouldEnableThp(128ULL << 20, 2ULL << 20, 1L));
 #else
         assert(!HelixHeap_ShouldEnableThp(128ULL << 20, 2ULL << 20, 1L));
+#endif
+    }
+    // Verify CPU-affinity & fallback stripe selection plus 8/16 MiB pthread
+    // stack stride spread for evacCopierStripes (guards against 1-2 stripe
+    // hash collapse on Linux default 8 MiB thread stacks).
+    {
+        assert(HelixHeap_SelectStripe(3, 0x123400ULL, 1U) == 0U);
+        assert(HelixHeap_SelectStripe(0, 0x123400ULL, 4U) == 0U);
+        assert(HelixHeap_SelectStripe(1, 0x123400ULL, 4U) == 1U);
+        assert(HelixHeap_SelectStripe(2, 0x123400ULL, 4U) == 2U);
+        assert(HelixHeap_SelectStripe(3, 0x123400ULL, 4U) == 3U);
+        assert(HelixHeap_SelectStripe(6, 0x123400ULL, 4U) == 2U);
+        assert(HelixHeap_SelectStripe(7, 0x123400ULL, 2U) == 1U);
+        assert(HelixHeap_SelectStripe(5, 0x123400ULL, 3U) == 2U);
+
+        uint32_t seenMask = 0U;
+        for (uintptr_t k = 0; k < 16U; k++) {
+            uint32_t s = HelixHeap_SelectStripe(
+                -1, 0x600000100000ULL + k * 256U, HELIX_ACTIVE_REGION_STRIPES);
+            assert(s < HELIX_ACTIVE_REGION_STRIPES);
+            seenMask |= (1U << s);
+        }
+        assert(seenMask == ((1U << HELIX_ACTIVE_REGION_STRIPES) - 1U));
+
+        // Deterministic golden spread check: legacy `((sp>>12)^(sp>>18))&63`
+        // collapsed 16 threads onto 2 stripes (8 MiB) and 1 stripe (16 MiB);
+        // the golden-ratio mix hits all 16 distinct stripes for these strides.
+        const uintptr_t strides[3] = {512ULL << 10, 8ULL << 20, 16ULL << 20};
+        for (size_t si = 0; si < 3U; si++) {
+            uint64_t evacMask = 0ULL;
+            for (uintptr_t k = 0; k < 16U; k++) {
+                uint32_t idx = HelixHeap_SelectEvacStripe(0x7f1234567000ULL +
+                                                          k * strides[si]);
+                assert(idx < HELIX_EVAC_COPIER_STRIPES);
+                evacMask |= (1ULL << idx);
+            }
+            assert(__builtin_popcountll(evacMask) == 16);
+        }
+
+        errno = ENOENT;
+        int cpu = HelixHeap_CurrentCpuId();
+        assert(errno == ENOENT);
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+        if (sched_getcpu() >= 0) {
+            assert(cpu >= 0);
+        }
+#else
+        assert(cpu == -1);
 #endif
     }
 #ifdef __linux__
@@ -7030,14 +7079,70 @@ static void test_striped_active_region_pool_and_anti_orphan_race(void) {
         HelixActivePool_NoteContention(&helixHeap, &probePool, 4U);
     }
     assert(atomic_load(&probePool.stripeCount) == HELIX_ACTIVE_REGION_STRIPES);
-    uint32_t seenMask = 0U;
-    for (uintptr_t salt = 0x10000U; salt < 0x10000U + 64U * 256U;
-         salt += 256U) {
-        uint32_t st = HelixActivePool_PreferredStripe(&probePool, salt);
-        assert(st < HELIX_ACTIVE_REGION_STRIPES);
-        seenMask |= (1U << st);
+    if (HelixHeap_CurrentCpuId() < 0) {
+        uint32_t seenMask = 0U;
+        for (uintptr_t salt = 0x10000U; salt < 0x10000U + 64U * 256U;
+             salt += 256U) {
+            uint32_t st = HelixActivePool_PreferredStripe(&probePool, salt);
+            assert(st < HELIX_ACTIVE_REGION_STRIPES);
+            seenMask |= (1U << st);
+        }
+        assert(seenMask == ((1U << HELIX_ACTIVE_REGION_STRIPES) - 1U));
+    } else {
+        // End-to-end pool CPU-affinity check on Linux MT: verify
+        // HelixActivePool_PreferredStripe routes through the live CPU ID
+        // rather than salt, and when sched_setaffinity can migrate across
+        // distinct online CPU stripe classes, verify real multi-stripe fanout
+        // through HelixActivePool_PreferredStripe with a constant salt.
+        bool matchedStableCpu = false;
+        for (int attempt = 0; attempt < 32; attempt++) {
+            int cpuBefore = HelixHeap_CurrentCpuId();
+            uint32_t st = HelixActivePool_PreferredStripe(
+                &probePool, 0x10000U + (uintptr_t)attempt * 256U);
+            int cpuAfter = HelixHeap_CurrentCpuId();
+            assert(st < HELIX_ACTIVE_REGION_STRIPES);
+            if (cpuBefore >= 0 && cpuBefore == cpuAfter) {
+                assert(st == ((uint32_t)cpuBefore &
+                              (HELIX_ACTIVE_REGION_STRIPES - 1U)));
+                matchedStableCpu = true;
+                break;
+            }
+        }
+        assert(matchedStableCpu);
+#ifdef __linux__
+        cpu_set_t origMask;
+        CPU_ZERO(&origMask);
+        if (sched_getaffinity(0, sizeof(origMask), &origMask) == 0) {
+            uint32_t expectedCpuMask = 0U;
+            uint32_t observedPoolMask = 0U;
+            for (int cpu = 0;
+                 cpu < CPU_SETSIZE &&
+                 expectedCpuMask != ((1U << HELIX_ACTIVE_REGION_STRIPES) - 1U);
+                 cpu++) {
+                if (!CPU_ISSET(cpu, &origMask))
+                    continue;
+                uint32_t bit =
+                    1U << ((uint32_t)cpu & (HELIX_ACTIVE_REGION_STRIPES - 1U));
+                if ((expectedCpuMask & bit) != 0U)
+                    continue;
+                cpu_set_t one;
+                CPU_ZERO(&one);
+                CPU_SET(cpu, &one);
+                if (sched_setaffinity(0, sizeof(one), &one) == 0 &&
+                    HelixHeap_CurrentCpuId() == cpu) {
+                    expectedCpuMask |= bit;
+                    uint32_t st =
+                        HelixActivePool_PreferredStripe(&probePool, 0x10000U);
+                    assert(st == ((uint32_t)cpu &
+                                  (HELIX_ACTIVE_REGION_STRIPES - 1U)));
+                    observedPoolMask |= (1U << st);
+                }
+            }
+            (void)sched_setaffinity(0, sizeof(origMask), &origMask);
+            assert(observedPoolMask == expectedCpuMask);
+        }
+#endif
     }
-    assert(seenMask == ((1U << HELIX_ACTIVE_REGION_STRIPES) - 1U));
 
     // Shrink heap back down below 64 regions via TryShrinkTail: heap pools
     // must automatically reset stripeCount back to 1.

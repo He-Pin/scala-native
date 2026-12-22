@@ -91,6 +91,34 @@ bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
 #endif
 }
 
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+// 0 = unprobed, 1 = sched_getcpu() available (vDSO fast path on modern Linux),
+// -1 = unavailable.
+static _Atomic(int) helixSchedGetcpuState = 0;
+#endif
+
+int HelixHeap_CurrentCpuId(void) {
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    int st = atomic_load_explicit(&helixSchedGetcpuState, memory_order_relaxed);
+    if (UNLIKELY(st < 0)) {
+        return -1;
+    }
+    int savedErrno = errno;
+    int cpu = sched_getcpu();
+    if (UNLIKELY(cpu < 0)) {
+        errno = savedErrno;
+        atomic_store_explicit(&helixSchedGetcpuState, -1, memory_order_relaxed);
+        return -1;
+    }
+    if (UNLIKELY(st == 0)) {
+        atomic_store_explicit(&helixSchedGetcpuState, 1, memory_order_relaxed);
+    }
+    return cpu;
+#else
+    return -1;
+#endif
+}
+
 static void helixTagAnonVma(void *addr, size_t len, const char *name) {
 #ifdef __linux__
     if (addr == NULL || len == 0U || name == NULL) {

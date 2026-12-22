@@ -647,6 +647,44 @@ static inline void HelixHeap_ClearSurvivorAgeRegion(HelixHeap *heap,
     }
 }
 
+int HelixHeap_CurrentCpuId(void);
+
+// Pure cache-local stripe selector shared by HelixActivePool_PreferredStripe
+// and unit tests: uses Linux sched_getcpu() (vDSO fast path on modern kernels)
+// when available (`cpuId >= 0`) so carrier threads and GC workers pack into
+// CPU-local active regions (matching hardware concurrency and keeping
+// alternating even/odd NUMA nodes disjoint), falling back to a 64-bit
+// golden-ratio mix of `fallbackSalt` elsewhere.
+static inline uint32_t HelixHeap_SelectStripe(int cpuId, uintptr_t fallbackSalt,
+                                              uint32_t stripeCount) {
+    if (LIKELY(stripeCount <= 1U)) {
+        return 0U;
+    }
+    uint32_t idx;
+    if (cpuId >= 0) {
+        idx = (uint32_t)cpuId;
+    } else {
+        uint64_t x = (uint64_t)(fallbackSalt >> 6);
+        x ^= x >> 11;
+        idx = (uint32_t)((x * 11400714819323198485ULL) >> 58);
+    }
+    if (LIKELY((stripeCount & (stripeCount - 1U)) == 0U)) {
+        return idx & (stripeCount - 1U);
+    }
+    return idx % stripeCount;
+}
+
+// Fast zero-TLS/zero-vDSO stripe hash for per-object evacuation copier
+// counters (`evacCopierStripes[domain][64]`): folds bit 23 (8 MiB Linux
+// pthread stack stride) into the multiplicative mix so 16-64 threads at
+// identical call depth spread cleanly instead of collapsing onto 1-2 stripes.
+static inline uint32_t HelixHeap_SelectEvacStripe(uintptr_t stackAddr) {
+    uint64_t x = (uint64_t)(stackAddr >> 12);
+    x ^= x >> 11;
+    return (uint32_t)((x * 11400714819323198485ULL) >> 58) &
+           (HELIX_EVAC_COPIER_STRIPES - 1U);
+}
+
 static inline uint32_t
 HelixActivePool_PreferredStripe(const HelixActiveRegionPool *pool,
                                 uintptr_t threadSalt) {
@@ -658,9 +696,8 @@ HelixActivePool_PreferredStripe(const HelixActiveRegionPool *pool,
     if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES)) {
         stripes = HELIX_ACTIVE_REGION_STRIPES;
     }
-    uint32_t h = (uint32_t)((threadSalt >> 6) ^ (threadSalt >> 17));
-    h *= 2654435761U;
-    return (h >> 24) & (stripes - 1U);
+    return HelixHeap_SelectStripe(HelixHeap_CurrentCpuId(), threadSalt,
+                                  stripes);
 }
 
 static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
