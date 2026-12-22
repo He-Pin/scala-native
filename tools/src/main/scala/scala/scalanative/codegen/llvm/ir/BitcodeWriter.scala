@@ -405,6 +405,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
   private var loadAbbrev, unopAbbrev, unopFlagsAbbrev, binopAbbrev, binopFlagsAbbrev, castAbbrev: Code.Abbrev = 0
   private var retVoidAbbrev, retValueAbbrev, unreachableAbbrev, gepAbbrev: Code.Abbrev = 0
   private var storeAbbrev, icmpAbbrev, brAbbrev, condBrAbbrev, callAbbrev: Code.Abbrev = 0
+  private var declareBlocksAbbrev, selectAbbrev, allocaAbbrev, invokeAbbrev: Code.Abbrev = 0
+  private var extractValueAbbrev, insertValueAbbrev: Code.Abbrev = 0
   private val attrListBits: Int = math.max(1, bitsFor(math.max(0, attributes.listCount - 1)))
 
   def encode(): ByteBuf = {
@@ -546,6 +548,44 @@ private[ir] final class BitcodeEncoder(m: Module) {
         array,
         Field.relativeValue
       )
+    )
+    // [block count]
+    declareBlocksAbbrev =
+      s.defineBlockInfoAbbrev(Code.Block.Function, abbrev(literal(Code.Function.DeclareBlocks), Field.small))
+    // [ifTrue, ifFalse, cond] (no fast-math flags, no forward refs)
+    selectAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Function,
+      abbrev(literal(Code.Function.VSelect), Field.relativeValue, Field.relativeValue, Field.relativeValue)
+    )
+    // [allocated type, count type, count: absolute value id, encoded align + explicit type] (default addrspace)
+    allocaAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Function,
+      abbrev(literal(Code.Function.Alloca), fixed(typeBits), fixed(typeBits), Field.large, Field.small)
+    )
+    // [attrListId, ccv, normal, unwind, fnTy, callee, n x arg] (no bundles, non-varargs, no forward refs)
+    invokeAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Function,
+      abbrev(
+        literal(Code.Function.Invoke),
+        fixed(attrListBits),
+        fixed(18),
+        Field.small,
+        Field.small,
+        fixed(typeBits),
+        Field.relativeValue,
+        array,
+        Field.relativeValue
+      )
+    )
+    // [aggregate, n x index] (no forward ref)
+    extractValueAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Function,
+      abbrev(literal(Code.Function.ExtractValue), Field.relativeValue, array, Field.small)
+    )
+    // [aggregate, value, n x index] (no forward refs)
+    insertValueAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Function,
+      abbrev(literal(Code.Function.InsertValue), Field.relativeValue, Field.relativeValue, array, Field.small)
     )
     s.exitBlock()
   }
@@ -1324,7 +1364,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
     var l = 0
     while (l < b.blockOrder.length) { blockIndex(b.blockOrder(l)) = l; l += 1 }
     rec += b.blockOrder.length
-    s.emitRecord(Code.Function.DeclareBlocks)
+    s.emitRecord(Code.Function.DeclareBlocks, declareBlocksAbbrev)
 
     // Constants not in the module's: those of the instructions and of function metadata, and their operands
     val mark = b.ordinal + 1
@@ -1532,28 +1572,30 @@ private[ir] final class BitcodeEncoder(m: Module) {
       if (!flags.isEmpty) throw new UnsupportedOperationException("bitcode of an icmp with flags")
       s.emitRecord(Code.Function.Cmp2, if (forward || forwardRhs) 0 else icmpAbbrev)
     case Inst.FCmp(pred, lhs, rhs, flags) =>
-      pushValueAndType(lhs)
+      val forward = pushValueAndType(lhs)
+      val forwardRhs = valueId(rhs) >= instId
       pushValue(rhs)
       rec += pred.code
       val f = fastMathFlags(flags)
       if (f != 0) rec += f
-      s.emitRecord(Code.Function.Cmp2)
+      s.emitRecord(Code.Function.Cmp2, if (forward || forwardRhs || f != 0) 0 else icmpAbbrev)
     case Inst.Select(cond, ifTrue, ifFalse, flags) =>
-      pushValueAndType(ifTrue)
+      val forwardTrue = pushValueAndType(ifTrue)
+      val forwardFalse = valueId(ifFalse) >= instId
       pushValue(ifFalse)
-      pushValueAndType(cond)
+      val forwardCond = pushValueAndType(cond)
       val f = fastMathFlags(flags)
       if (f != 0) rec += f
-      s.emitRecord(Code.Function.VSelect)
+      s.emitRecord(Code.Function.VSelect, if (forwardTrue || forwardFalse || forwardCond || f != 0) 0 else selectAbbrev)
     case Inst.ExtractValue(agg, indices) =>
-      pushValueAndType(agg)
+      val forward = pushValueAndType(agg)
       pushInts(indices)
-      s.emitRecord(Code.Function.ExtractValue)
+      s.emitRecord(Code.Function.ExtractValue, if (forward) 0 else extractValueAbbrev)
     case Inst.InsertValue(agg, v, indices) =>
-      pushValueAndType(agg)
-      pushValueAndType(v)
+      val forwardAgg = pushValueAndType(agg)
+      val forwardVal = pushValueAndType(v)
       pushInts(indices)
-      s.emitRecord(Code.Function.InsertValue)
+      s.emitRecord(Code.Function.InsertValue, if (forwardAgg || forwardVal) 0 else insertValueAbbrev)
     case Inst.ExtractElement(vec, idx) =>
       pushValueAndType(vec)
       pushValueAndType(idx)
@@ -1576,8 +1618,10 @@ private[ir] final class BitcodeEncoder(m: Module) {
       val a = encodedAlign(align)
       rec += (a & ((1 << Code.Alloca.AlignLowerBits) - 1)) | Code.Alloca.ExplicitType |
         (a >> Code.Alloca.AlignLowerBits) << Code.Alloca.AlignUpperShift
-      if (!addrSpace.isDefault) rec += addrSpace.number
-      s.emitRecord(Code.Function.Alloca)
+      if (!addrSpace.isDefault) {
+        rec += addrSpace.number
+        s.emitRecord(Code.Function.Alloca)
+      } else s.emitRecord(Code.Function.Alloca, allocaAbbrev)
     case Inst.Load(t, ptr, align, volatile, ordering, scope) =>
       val forward = pushValueAndType(ptr)
       rec += ty(t)
@@ -1672,13 +1716,26 @@ private[ir] final class BitcodeEncoder(m: Module) {
     case Inst.Invoke(fnTy, callee, args, cc, attrs, normal, unwind, bundles) =>
       if (bundles.nonEmpty) emitOperandBundles(bundles)
       rec += attrs.raw
-      rec += Code.Call.packInvokeFlags(cc.code)
+      val ccv = Code.Call.packInvokeFlags(cc.code)
+      rec += ccv
       rec += block(normal)
       rec += block(unwind)
       rec += ty(fnTy)
-      pushValueAndType(callee)
-      pushArgs(fnTy, args)
-      s.emitRecord(Code.Function.Invoke)
+      val forwardCallee = pushValueAndType(callee)
+      val paramCount = types.functionType(fnTy).params.length
+      var canAbbrev = bundles.isEmpty && ccv < (1L << 18) && !forwardCallee && args.length == paramCount
+      var ai = 0
+      while (ai < args.length) {
+        val a = args(ai)
+        if (ai < paramCount) {
+          if (canAbbrev && valueId(a) >= instId) canAbbrev = false
+          pushValue(a)
+        } else {
+          pushValueAndType(a)
+        }
+        ai += 1
+      }
+      s.emitRecord(Code.Function.Invoke, if (canAbbrev) invokeAbbrev else 0)
     case Inst.LandingPad(t, cleanup, clauses, filters) =>
       rec += ty(t)
       rec += (if (cleanup) 1 else 0)
