@@ -352,10 +352,13 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     // Lock-free admission fast path (PR #5766): avoid mutatorThreadsLock
     // contention on every @blocking I/O return when no STW is stopping threads.
-    // The seq_cst fence pairs with acquireCommonLocked in HelixSynchronizer.c:
-    // either the collector observes `tagged`/`0` (!IsAtSafepoint) and waits,
-    // or we observe `HelixSynchronizer_stopThreads == true` and fall back to
-    // the lifecycle write lock while keeping our published `stackTop` intact.
+    // HelixSynchronizer_AsymmetricFastBarrier() (Linux atomic_signal_fence
+    // paired with MEMBARRIER_CMD_PRIVATE_EXPEDITED in acquireCommonLocked, or
+    // symmetric seq_cst fence fallback) enforces Dekker ordering: either the
+    // collector observes `tagged`/`0` (!IsAtSafepoint) and waits, or we observe
+    // `HelixSynchronizer_stopThreads == true` and fall back to the lifecycle
+    // write lock while keeping our published `stackTop` intact. Threads with
+    // `inHost == true` bypass this fast path and always take LockWrite().
     if (!inHost) {
         intptr_t top =
             atomic_load_explicit(&self->stackTop, memory_order_relaxed) &
@@ -368,10 +371,12 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
         }
         intptr_t tagged = top | HELIX_MUTATOR_ADMITTING_TAG;
         atomic_store_explicit(&self->stackTop, tagged, memory_order_relaxed);
-        atomic_thread_fence(memory_order_seq_cst);
+        HelixSynchronizer_AsymmetricFastBarrier();
         if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                   memory_order_acquire) &&
-            atomic_compare_exchange_strong(&self->stackTop, &tagged, 0)) {
+            atomic_compare_exchange_strong_explicit(&self->stackTop, &tagged, 0,
+                                                    memory_order_relaxed,
+                                                    memory_order_relaxed)) {
             HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
             return;
         }
@@ -380,8 +385,9 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
         // already committed admission), so reusing `tagged` would clobber 0
         // back to `top` while `state == Managed`.
         intptr_t rollbackExpected = top | HELIX_MUTATOR_ADMITTING_TAG;
-        if (!atomic_compare_exchange_strong(&self->stackTop, &rollbackExpected,
-                                            top) &&
+        if (!atomic_compare_exchange_strong_explicit(
+                &self->stackTop, &rollbackExpected, top, memory_order_release,
+                memory_order_relaxed) &&
             atomic_load_explicit(&self->state, memory_order_acquire) ==
                 GC_MutatorThreadState_Managed) {
             return;
@@ -522,14 +528,26 @@ word_t **HelixMutatorThread_GetStackTop(MutatorThread *thread,
 }
 
 bool HelixMutatorThread_IsAtSafepoint(MutatorThread *thread) {
-    GC_MutatorThreadState st =
-        atomic_load_explicit(&thread->state, memory_order_acquire);
-    if (st != GC_MutatorThreadState_Unmanaged)
-        return false;
-    if (atomic_load_explicit(&thread->inHost, memory_order_acquire))
-        return true;
+    // Both ReturnToHost and SwitchState(Unmanaged) publish their guard
+    // (`inHost = true` / `stackTop = top`, release) BEFORE storing
+    // `state = Unmanaged` (release). Meanwhile, `inHost == true` threads NEVER
+    // use the lock-free Admit fast path (they always serialize on
+    // mutatorThreadsLock write lock before clearing `inHost`), and non-inHost
+    // Admit invalidates `stackTop` (pre-barrier) BEFORE storing
+    // `state = Managed`. Reading `inHost` / `stackTop` (acquire) FIRST and
+    // `state` (acquire) SECOND guarantees Read-After-Acquire coherence: any
+    // thread observed at safepoint has already completed `state = Unmanaged`
+    // (proven by GenMC membarrier_handshake_dpor).
+    if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+        return atomic_load_explicit(&thread->state, memory_order_acquire) ==
+               GC_MutatorThreadState_Unmanaged;
+    }
     intptr_t sp = atomic_load_explicit(&thread->stackTop, memory_order_acquire);
-    return sp != 0 && !(sp & HELIX_MUTATOR_ADMITTING_TAG);
+    if (sp == 0 || (sp & HELIX_MUTATOR_ADMITTING_TAG)) {
+        return false;
+    }
+    return atomic_load_explicit(&thread->state, memory_order_acquire) ==
+           GC_MutatorThreadState_Unmanaged;
 }
 
 bool HelixMutatorThread_HasTerminated(MutatorThread *thread) {

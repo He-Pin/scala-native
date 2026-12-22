@@ -24,6 +24,7 @@
 #include "HelixMutator.h"
 #include "HelixHeap.h"
 #include "shared/ScalaNativeGC.h"
+#include "shared/Parsing.h"
 #include "shared/Settings.h"
 #include "shared/ThreadUtil.h"
 #include "shared/Log.h"
@@ -35,6 +36,22 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if defined(__has_include)
+#if __has_include(<linux/membarrier.h>)
+#include <linux/membarrier.h>
+#endif
+#endif
+#ifndef MEMBARRIER_CMD_QUERY
+#define MEMBARRIER_CMD_QUERY 0
+#endif
+#ifndef MEMBARRIER_CMD_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED (1 << 3)
+#endif
+#ifndef MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED (1 << 4)
+#endif
+#endif
 #endif
 #include <signal.h>
 #include <stdatomic.h>
@@ -66,6 +83,64 @@ bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
 _Alignas(HELIX_CACHE_LINE_SIZE)
     atomic_bool HelixSynchronizer_stopThreads = false;
 _Alignas(HELIX_CACHE_LINE_SIZE) static mutex_t synchronizerLock;
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+// Read-mostly flag padded to a full cache line so STW writes to neighboring
+// globals (stopThreads, synchronizerLock, telemetry) never invalidate mutator
+// L1 caches on HelixMutatorThread_Admit's fast path.
+HelixMembarrierFlag HelixSynchronizer_membarrier = {.enabled = false};
+
+// Async-signal-safe raw syscall probe + registration + one-shot self-test.
+// Returns true strictly when MEMBARRIER_CMD_PRIVATE_EXPEDITED is both
+// registered and confirmed executable (zero chance of silent runtime fallback).
+static bool helixProbeAndRegisterMembarrierSyscall(void) {
+#ifdef SYS_membarrier
+    int savedErrno = errno;
+    const long needed = (long)(MEMBARRIER_CMD_PRIVATE_EXPEDITED |
+                               MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
+    long supported = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0);
+    bool ok = false;
+    if (supported >= 0 && (supported & needed) == needed &&
+        syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) ==
+            0 &&
+        syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0) {
+        ok = true;
+    }
+    errno = savedErrno;
+    return ok;
+#else
+    return false;
+#endif
+}
+#endif
+
+bool HelixSynchronizer_IsMembarrierEnabled(void) {
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    return atomic_load_explicit(&HelixSynchronizer_membarrier.enabled,
+                                memory_order_relaxed);
+#else
+    return false;
+#endif
+}
+
+void HelixSynchronizer_AsymmetricHeavyBarrier(void) {
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    defined(SYS_membarrier)
+    if (LIKELY(atomic_load_explicit(&HelixSynchronizer_membarrier.enabled,
+                                    memory_order_relaxed))) {
+        int savedErrno = errno;
+        if (UNLIKELY(syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+                             0) != 0)) {
+            GC_LOG_ERROR("Helix GC: fatal membarrier(PRIVATE_EXPEDITED) "
+                         "failure (errno=%d)",
+                         errno);
+            abort();
+        }
+        errno = savedErrno;
+        return;
+    }
+#endif
+    atomic_thread_fence(memory_order_seq_cst);
+}
 
 // Optional zero-overhead STW pause telemetry enabled only when GC_STATS_FILE
 // is set in the environment. All formatting/flushing happens outside STW after
@@ -725,6 +800,16 @@ static void afterForkChild(void) {
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
 #endif
+#if defined(__linux__)
+    // Re-verify process-private expedited membarrier registration in the
+    // forked child using only async-signal-safe raw syscalls.
+    if (atomic_load_explicit(&HelixSynchronizer_membarrier.enabled,
+                             memory_order_relaxed)) {
+        atomic_store_explicit(&HelixSynchronizer_membarrier.enabled,
+                              helixProbeAndRegisterMembarrierSyscall(),
+                              memory_order_release);
+    }
+#endif
 }
 #endif
 
@@ -751,6 +836,16 @@ static bool reapTerminated(MutatorThread *self) {
 void HelixSynchronizer_Init(void) {
     mutex_init(&synchronizerLock);
     helixStwStatsInit();
+#if defined(__linux__)
+    bool mbEnabled = false;
+    if (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 1L) != 0L) {
+        mbEnabled = helixProbeAndRegisterMembarrierSyscall();
+    }
+    atomic_store_explicit(&HelixSynchronizer_membarrier.enabled, mbEnabled,
+                          memory_order_release);
+    GC_LOG_DEBUG("Helix GC: Linux private-expedited membarrier %s",
+                 mbEnabled ? "enabled" : "disabled (symmetric seq_cst fence)");
+#endif
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     cachedTrapPageSize = getPageSize();
     scalanative_GC_yieldpoint_trap = YieldPointTrap_init();
@@ -858,6 +953,13 @@ static void acquireCommonLocked(bool callerIsMutator) {
     }
     HelixMutatorThreads_LockRead();
     suspendThreads();
+    // Asymmetric Dekker handshake paired with HelixMutatorThread_Admit's
+    // HelixSynchronizer_AsymmetricFastBarrier(): issues a single process-wide
+    // MEMBARRIER_CMD_PRIVATE_EXPEDITED IPI barrier (or symmetric seq_cst fence)
+    // once per STW after setting stopThreads=true, ordering every mutator's
+    // pre-barrier stackTop tag before our safepoint reads and making
+    // stopThreads=true visible to all subsequent fast-path admissions.
+    HelixSynchronizer_AsymmetricHeavyBarrier();
 
     MutatorThread *self = callerIsMutator ? currentMutatorThread : NULL;
     if (self != NULL) {
@@ -872,7 +974,6 @@ static void acquireCommonLocked(bool callerIsMutator) {
     int activeThreads;
 
     do {
-        atomic_thread_fence(memory_order_seq_cst);
         activeThreads = 0;
         HelixMutatorThreads_ForEach(it) {
             if (it != self && !HelixMutatorThread_IsAtSafepoint(it)) {

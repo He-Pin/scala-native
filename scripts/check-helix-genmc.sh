@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 8 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 9 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -40,6 +40,7 @@ KERNELS=(
   "delta_demotion_dpor.c"
   "chasing_mode_dpor.c"
   "emergency_reserve_dpor.c"
+  "membarrier_handshake_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -179,6 +180,27 @@ for model in $GENMC_MODELS; do
     exit 1
   fi
   echo "  [Self-Test PASS] chasing_mode_dpor.c (unlocked LeaveChasingMode race) -> rejected broken model ($chase_err)"
+
+  # Independent Gate A self-test for membarrier_handshake_dpor.c IsAtSafepoint
+  # read-order bug: keeps asymmetric membarrier intact and reads `state` before
+  # `stackTop`, proving GenMC catches stale pre-Admit UNMANAGED pairing with
+  # post-Managed `stackTop` before `SwitchState(Unmanaged)` stores `state`.
+  set +e
+  mb_order_out="$(run_genmc "$model" "membarrier_handshake_dpor.c" -- -DHELIX_GENMC_BROKEN_ORDER_MODEL=1 2>&1)"
+  mb_order_rc=$?
+  set -e
+  if [[ "$mb_order_rc" -eq 0 ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: membarrier_handshake_dpor.c with BROKEN_ORDER_MODEL unexpectedly PASSED!" >&2
+    echo "$mb_order_out" >&2
+    exit 1
+  fi
+  mb_order_err="$(printf '%s\n' "$mb_order_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Error: Deadlock!|Error: Liveness|Assertion violation:" || true)"
+  if [[ -z "$mb_order_err" ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: membarrier_handshake_dpor.c (BROKEN_ORDER_MODEL) failed without a recognized GenMC safety/race error (rc=$mb_order_rc)!" >&2
+    echo "$mb_order_out" >&2
+    exit 1
+  fi
+  echo "  [Self-Test PASS] membarrier_handshake_dpor.c (IsAtSafepoint state-before-stackTop order) -> rejected broken model ($mb_order_err)"
 
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="

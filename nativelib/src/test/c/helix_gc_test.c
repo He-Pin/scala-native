@@ -24,11 +24,26 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/membarrier.h>)
+#include <linux/membarrier.h>
+#endif
+#endif
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
 #endif
 #ifndef PR_SET_VMA_ANON_NAME
 #define PR_SET_VMA_ANON_NAME 0
+#endif
+#ifndef MEMBARRIER_CMD_QUERY
+#define MEMBARRIER_CMD_QUERY 0
+#endif
+#ifndef MEMBARRIER_CMD_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED (1 << 3)
+#endif
+#ifndef MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED (1 << 4)
 #endif
 #endif
 
@@ -38,6 +53,7 @@
 #include "gc/shared/GCConfig.h"
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
+#include "gc/shared/Parsing.h"
 #include "gc/shared/Time.h"
 #include "gc/helix/HelixConstants.h"
 #include "gc/helix/HelixObject.h"
@@ -9930,6 +9946,158 @@ test_chasing_mode_lifecycle_and_emergency_reserve_cas(void) {
            reservedCount);
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test47WorkerArgs {
+    int tid;
+    atomic_int *readyCount;
+    atomic_bool *stopFlag;
+    atomic_int *inManagedCS;
+    uint64_t *managedWord;
+    atomic_uint_fast64_t *totalAdmits;
+} Test47WorkerArgs;
+
+static void *test47AdmitWorker(void *arg) {
+    volatile word_t stackBase = 0;
+    Test47WorkerArgs *a = (Test47WorkerArgs *)arg;
+    assert(HelixMutatorThread_Init((word_t **)&stackBase));
+    MutatorThread *self = currentMutatorThread;
+    atomic_fetch_add_explicit(a->readyCount, 1, memory_order_release);
+
+    uint64_t count = 0ULL;
+    while (!atomic_load_explicit(a->stopFlag, memory_order_acquire)) {
+        // Odd workers alternate ReturnToHost (inHost=true slow path) with
+        // SwitchState(Unmanaged) (membarrier fast path) so both branches of
+        // HelixMutatorThread_IsAtSafepoint are stressed against concurrent STW.
+        if ((a->tid & 1) != 0 && (count & 15ULL) == 0ULL) {
+            HelixMutatorThread_ReturnToHost(self);
+        } else {
+            HelixMutatorThread_SwitchState(self,
+                                           GC_MutatorThreadState_Unmanaged);
+        }
+        HelixMutatorThread_Admit(self);
+        atomic_store_explicit(&a->inManagedCS[a->tid], 1, memory_order_relaxed);
+        a->managedWord[a->tid] = ++count;
+        atomic_store_explicit(&a->inManagedCS[a->tid], 0, memory_order_relaxed);
+        scalanative_GC_yield();
+    }
+    atomic_fetch_add_explicit(a->totalAdmits, count, memory_order_relaxed);
+    HelixMutatorThread_Delete(self);
+    return NULL;
+}
+#endif
+
+static NOINLINE void test_asymmetric_membarrier_safepoint_handshake(void) {
+    printf("[Test 47] Asymmetric Linux membarrier Safepoint Handshake & STW "
+           "Exclusion...\n");
+    bool mbEnabled = HelixSynchronizer_IsMembarrierEnabled();
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    defined(SYS_membarrier)
+    const long needed = (long)(MEMBARRIER_CMD_PRIVATE_EXPEDITED |
+                               MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED);
+    long supported = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0);
+    bool envAllowed =
+        (Parse_Env_Or_Default_Long("GC_HELIX_MEMBARRIER", 1L) != 0L);
+    if (!envAllowed) {
+        assert(!mbEnabled);
+    } else if (supported >= 0 && (supported & needed) == needed) {
+        assert(mbEnabled);
+    }
+#else
+    assert(!mbEnabled);
+#endif
+
+    // Verify AsymmetricHeavyBarrier preserves errno cleanly on every platform.
+    errno = ENOENT;
+    HelixSynchronizer_AsymmetricHeavyBarrier();
+    assert(errno == ENOENT);
+
+    uint64_t admitsTotal = 0ULL;
+    uint32_t stwRounds = 0U;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    enum { N_T47 = 4, N_STW_ROUNDS = 120 };
+    pthread_t threads[N_T47];
+    Test47WorkerArgs args[N_T47];
+    atomic_int readyCount;
+    atomic_bool stopFlag;
+    atomic_int inManagedCS[N_T47];
+    uint64_t managedWord[N_T47];
+    atomic_uint_fast64_t totalAdmits;
+    atomic_init(&readyCount, 0);
+    atomic_init(&stopFlag, false);
+    atomic_init(&totalAdmits, 0ULL);
+    for (int i = 0; i < N_T47; i++) {
+        atomic_init(&inManagedCS[i], 0);
+        managedWord[i] = 0ULL;
+        args[i].tid = i;
+        args[i].readyCount = &readyCount;
+        args[i].stopFlag = &stopFlag;
+        args[i].inManagedCS = inManagedCS;
+        args[i].managedWord = managedWord;
+        args[i].totalAdmits = &totalAdmits;
+        assert(pthread_create(&threads[i], NULL, test47AdmitWorker, &args[i]) ==
+               0);
+    }
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    while (atomic_load_explicit(&readyCount, memory_order_acquire) < N_T47) {
+        thread_yield();
+    }
+    HelixMutatorThread_Admit(currentMutatorThread);
+
+    uint64_t lastSeen[N_T47] = {0};
+    for (uint32_t r = 0; r < N_STW_ROUNDS; r++) {
+        HelixSynchronizer_AcquireBlocking(true);
+        // Inside STW: every worker must be strictly outside Managed CS and its
+        // non-atomic managedWord must be monotonically non-decreasing with
+        // zero concurrent mutations.
+        for (int i = 0; i < N_T47; i++) {
+            assert(atomic_load_explicit(&inManagedCS[i],
+                                        memory_order_relaxed) == 0);
+            uint64_t v = managedWord[i];
+            assert(v >= lastSeen[i]);
+            lastSeen[i] = v;
+        }
+        HelixSynchronizer_Release(true);
+        stwRounds++;
+        thread_yield();
+    }
+
+    atomic_store_explicit(&stopFlag, true, memory_order_release);
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    for (int i = 0; i < N_T47; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
+    HelixMutatorThread_Admit(currentMutatorThread);
+    admitsTotal = atomic_load_explicit(&totalAdmits, memory_order_acquire);
+    assert(admitsTotal > 0ULL);
+#endif
+
+#ifndef _WIN32
+    // Verify post-fork child re-validates membarrier registration cleanly and
+    // executes AsymmetricHeavyBarrier without failing or aborting.
+    quiesceBgGcBegin();
+    pid_t pid = fork();
+    if (pid == 0) {
+        errno = EINVAL;
+        HelixSynchronizer_AsymmetricHeavyBarrier();
+        assert(errno == EINVAL);
+        assert(HelixSynchronizer_IsMembarrierEnabled() == mbEnabled);
+        _exit(0);
+    }
+    assert(pid > 0);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    quiesceBgGcEnd();
+#endif
+
+    printf(
+        "  PASS (membarrier=%s, stwRounds=%u, admits=%llu, fork-reprobe OK)\n",
+        mbEnabled ? "enabled" : "symmetric-seq_cst", stwRounds,
+        (unsigned long long)admitsTotal);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -10014,6 +10182,7 @@ int main(void) {
     test_stw_parallel_root_stealing_and_vt_young_clean_skip();
     test_young_promo_from_young_only_card_marks_old_delta();
     test_chasing_mode_lifecycle_and_emergency_reserve_cas();
+    test_asymmetric_membarrier_safepoint_handshake();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
