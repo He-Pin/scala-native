@@ -104,4 +104,18 @@ static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
 
 #endif // _WIN32
 
+// Short architecture-native spin-wait hint shared by lock-free bitmap waits,
+// Green Tea termination loops, and STW safepoint/resumption bounded spins.
+static inline void Helix_CpuPause(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(_WIN32)
+    YieldProcessor();
+#else
+    thread_yield();
+#endif
+}
+
 #endif // HELIX_SYNC_PRIMITIVES_H

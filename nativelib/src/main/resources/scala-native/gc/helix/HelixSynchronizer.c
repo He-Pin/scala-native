@@ -775,6 +775,16 @@ void HelixSynchronizer_Init(void) {
 #endif
 }
 
+// Short bounded spin counts before falling back to OS sleep/yield:
+// - HELIX_STW_RESUME_SPIN_ITERS: mutator spin before registering as a
+//   futex/condvar waiter (~1-5 us), letting sub-10 us Init/Finish STW pauses
+//   resume mutators without kernel wakeups while keeping 0% idle CPU on longer
+//   pauses and avoiding coordinator starvation on 1-2 vCPU containers.
+// - HELIX_STW_POLL_SPIN_ITERS: coordinator TTSP/lifecycle spin (~1-3 us) before
+//   issuing Time_current_millis() + sched_yield().
+#define HELIX_STW_RESUME_SPIN_ITERS 128U
+#define HELIX_STW_POLL_SPIN_ITERS 64U
+
 NOINLINE void Synchronizer_yield(void) {
     SpillCalleeSavedRegisters();
     MutatorThread *self = currentMutatorThread;
@@ -788,6 +798,19 @@ NOINLINE void Synchronizer_yield(void) {
 
     atomic_fetch_add_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_relaxed);
+    // Spin briefly BEFORE setting `isWaiting = true` or incrementing
+    // `g_helixResumeWaiters` so a fast STW release completes without touching
+    // wakeupLock/wakeupPending (macOS/Windows) or issuing FUTEX_WAKE_PRIVATE
+    // (Linux). Observing `stopThreads == false` with acquire establishes the
+    // exact happens-before edge with HelixSynchronizer_Release's release store.
+    for (uint32_t spin = 0; spin < HELIX_STW_RESUME_SPIN_ITERS; spin++) {
+        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                  memory_order_acquire)) {
+            goto resumed;
+        }
+        Helix_CpuPause();
+    }
+
     atomic_store_explicit(&self->isWaiting, true, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
 
@@ -797,6 +820,7 @@ NOINLINE void Synchronizer_yield(void) {
     }
     atomic_store_explicit(&self->isWaiting, false, memory_order_release);
 
+resumed:
     HelixMutatorThread_Admit(self);
     atomic_fetch_sub_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_release);
@@ -804,6 +828,17 @@ NOINLINE void Synchronizer_yield(void) {
 }
 
 static void awaitLifecycleWaiters(void) {
+    for (uint32_t spin = 0; spin < HELIX_STW_POLL_SPIN_ITERS; spin++) {
+        if (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
+                                 memory_order_acquire) <= 0) {
+            return;
+        }
+        Helix_CpuPause();
+    }
+    if (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
+                             memory_order_acquire) <= 0) {
+        return;
+    }
     uint64_t start = Time_current_millis();
     while (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
                                 memory_order_acquire) > 0 &&
@@ -829,9 +864,11 @@ static void acquireCommonLocked(bool callerIsMutator) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     }
 
-    uint64_t startTime = Time_current_millis();
-    uint64_t lastWarn = startTime;
-    uint64_t lastReap = startTime;
+    bool pollTimed = false;
+    uint64_t startTime = 0;
+    uint64_t lastWarn = 0;
+    uint64_t lastReap = 0;
+    uint32_t pollSpins = 0U;
     int activeThreads;
 
     do {
@@ -843,7 +880,18 @@ static void acquireCommonLocked(bool callerIsMutator) {
             }
         }
         if (activeThreads > 0) {
+            if (pollSpins < HELIX_STW_POLL_SPIN_ITERS) {
+                pollSpins++;
+                Helix_CpuPause();
+                continue;
+            }
             uint64_t now = Time_current_millis();
+            if (UNLIKELY(!pollTimed)) {
+                pollTimed = true;
+                startTime = now;
+                lastWarn = now;
+                lastReap = now;
+            }
             uint64_t elapsed = now - startTime;
             uint64_t warnMs = SharedSettings_WarningIntervalMs();
             uint64_t reapMs = warnMs > 0 ? warnMs : 1000;

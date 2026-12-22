@@ -83,16 +83,6 @@
 //     with populated cards dirtied for parallel helix_workerYoungEvac scanning.
 // =============================================================================
 
-static inline void helixCollectorCpuPause(void) {
-#if defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#else
-    thread_yield();
-#endif
-}
-
 typedef struct HelixYoungWorkerStats {
     uint64_t copiedBytes;
     uint64_t promotedBytes;

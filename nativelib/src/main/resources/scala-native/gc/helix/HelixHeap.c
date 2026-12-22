@@ -1815,16 +1815,6 @@ static inline size_t helixSafeAlignedObjectSize(const Object *obj,
     return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
 }
 
-static inline void helixCpuPause(void) {
-#if defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-    __asm__ volatile("pause" ::: "memory");
-#else
-    thread_yield();
-#endif
-}
-
 static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                                                uint32_t regionId) {
     HelixRegion *r = &heap->regions[regionId];
@@ -2023,7 +2013,7 @@ void HelixHeap_EnsureRegionBitmapMaterialized(HelixHeap *heap,
     HelixRegion *r = &heap->regions[regionId];
     while (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
            HELIX_BM_FULL) {
-        helixCpuPause();
+        Helix_CpuPause();
     }
 }
 

@@ -722,7 +722,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 break;
             }
             localStallSpins++;
-            helixCollectorCpuPause();
+            Helix_CpuPause();
         }
         if (!resumed) {
             break;
