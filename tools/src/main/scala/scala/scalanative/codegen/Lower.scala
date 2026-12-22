@@ -2255,7 +2255,16 @@ private[scalanative] object Lower {
           b
         }
         val cardPtr = elem(nir.Type.Byte, cardBias, Seq(cardIdx), unwind)
-        store(nir.Type.Byte, cardPtr, nir.Val.Byte(1), unwind)
+        // Monotonic (C11 memory_order_relaxed) byte store compiles to the same
+        // single strb/mov instruction on ARM64/x86_64 while remaining race-free
+        // with HelixBarrier_MarkCardYoungOnly's CAS(CLEAN -> YOUNG_ONLY).
+        store(
+          nir.Type.Byte,
+          cardPtr,
+          nir.Val.Byte(1),
+          unwind,
+          Some(nir.MemoryOrder.Monotonic)
+        )
       } else if (buf.size > HelixInlineBarrierMaxInsts) {
         call(GCHelixSatbBarrierSig, GCHelixCardFast, Seq(slotPtr), nir.Next.None)
       } else {
@@ -2272,7 +2281,13 @@ private[scalanative] object Lower {
         val cardIdx = bin(nir.Bin.Lshr, sizeTy, offset, nir.Val.Size(9), unwind)
         val cardTable = load(nir.Type.Ptr, genHelixStateFieldPtr(buf, GCHelixStateCardTableIdx), unwind)
         val cardPtr = elem(nir.Type.Byte, cardTable, Seq(cardIdx), unwind)
-        store(nir.Type.Byte, cardPtr, nir.Val.Byte(1), unwind)
+        store(
+          nir.Type.Byte,
+          cardPtr,
+          nir.Val.Byte(1),
+          unwind,
+          Some(nir.MemoryOrder.Monotonic)
+        )
         jump(nir.Next(doneL))
         label(doneL)
       }

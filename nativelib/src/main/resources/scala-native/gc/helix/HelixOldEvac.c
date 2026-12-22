@@ -221,19 +221,27 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
     helix_resetWorkerPlabs(heap);
 }
 
-// Phase 4b / 4.3b / 4.4: Update references pointing into current Old Group `g`.
+// Phase 4b / 4.3b / 4.4: Update references pointing into current Old Group `g`
+// and demote future-group (`dstG > g`) references from delta/snapshot cards
+// into `groupRSets[dstG]` so subsequent groups skip already-demoted cards.
 // Any late evacuation of an unforwarded Group-g object marks its To-Space copy
-// in `oldDeltaCards` & `oldGroupCardSnapshot` (NEVER `cardTable`) and pushes
+// in `oldGroupCardSnapshot` (NEVER `cardTable` or `oldDeltaCards`) and pushes
 // `copy` onto the worker-local `OldGroupLateCopyCtx` stack so outgoing Group-g
-// slots inside `copy` are transitively updated in-place in O(late copies)
-// instead of forcing full-heap single-threaded cardTable rescans inside
-// Finish-Group STW.
+// and future-group slots inside `copy` are transitively updated/demoted
+// in-place in O(late copies).
 typedef struct OldGroupLateCopyCtx {
     Object *inlineBuf[256];
     Object **items;
     size_t count;
     size_t cap;
 } OldGroupLateCopyCtx;
+
+typedef struct OldGroupUpdateCtx {
+    OldGroupLateCopyCtx *lateCtx;
+    int currentGroup;
+    bool routeFutureGroups;
+    uint64_t demotedEdges;
+} OldGroupUpdateCtx;
 
 static inline void oldGroupLateCtxInit(OldGroupLateCopyCtx *ctx) {
     ctx->items = ctx->inlineBuf;
@@ -271,9 +279,21 @@ static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
+    OldGroupUpdateCtx *uctx = (OldGroupUpdateCtx *)rawCtx;
     uint32_t dstRegion = HelixHeap_RegionIndex(heap, val);
     if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[dstRegion],
                              memory_order_acquire) != HELIX_CSET_OLD) {
+        if (uctx != NULL && uctx->routeFutureGroups) {
+            int8_t dstGroup = atomic_load_explicit(
+                &heap->regions[dstRegion].groupId, memory_order_acquire);
+            if (dstGroup > uctx->currentGroup &&
+                (uint32_t)dstGroup < heap->groupPlan.groupCount) {
+                HelixBitmap_SetAtomic(
+                    &heap->groupRSets[dstGroup],
+                    HelixHeap_CardIndex(heap, (uintptr_t)slot));
+                uctx->demotedEdges++;
+            }
+        }
         return;
     }
     // Never evacuate/resurrect dead pre-TAMS Group-g objects reachable only
@@ -285,8 +305,8 @@ static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     Object *resolved = helix_evacuateObjectImpl(heap, (Object *)val, NULL,
                                                 &(*helixWorkerOldPlab()), NULL,
                                                 true, &wonCopy);
-    if (wonCopy && rawCtx != NULL) {
-        oldGroupLateCtxPush((OldGroupLateCopyCtx *)rawCtx, resolved);
+    if (wonCopy && uctx != NULL && uctx->lateCtx != NULL) {
+        oldGroupLateCtxPush(uctx->lateCtx, resolved);
     }
     if (resolved != (Object *)val) {
         uintptr_t expected = val;
@@ -297,12 +317,13 @@ static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
 }
 
 static inline void drainOldGroupLateCopies(HelixHeap *heap,
-                                           OldGroupLateCopyCtx *ctx) {
-    while (ctx->count > 0) {
-        Object *copy = ctx->items[--ctx->count];
+                                           OldGroupUpdateCtx *drainCtx) {
+    OldGroupLateCopyCtx *late = drainCtx->lateCtx;
+    while (late->count > 0) {
+        Object *copy = late->items[--late->count];
         visitObjectPreciseSlotsRange(heap, copy, 0, UINTPTR_MAX, true,
                                      HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                     updateOldGroupSlotVisitor, ctx);
+                                     updateOldGroupSlotVisitor, drainCtx);
     }
 }
 
@@ -312,8 +333,18 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
     if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
         return;
+    const bool hasFutureGroups =
+        ((uint32_t)(gIdx + 1) < heap->groupPlan.groupCount);
     OldGroupLateCopyCtx lateCtx;
     oldGroupLateCtxInit(&lateCtx);
+    // `deltaCtx` routes future-group (`dstG > gIdx`) edges into
+    // `groupRSets[dstG]` while `rsetCtx` skips `groupId` lookups on pure
+    // Phase 3 RSet cards & Young regions (surviving Young regions are scanned
+    // directly in every group). `lateDrainCtx` ALWAYS routes future groups so
+    // late Old To-Space copies discovered from Young regions never drop edges.
+    OldGroupUpdateCtx deltaCtx = {&lateCtx, gIdx, hasFutureGroups, 0ULL};
+    OldGroupUpdateCtx rsetCtx = {&lateCtx, gIdx, false, 0ULL};
+    OldGroupUpdateCtx lateDrainCtx = {&lateCtx, gIdx, hasFutureGroups, 0ULL};
     HelixBitmap *rset = &heap->groupRSets[gIdx];
     const size_t totalCards = heap->taskLimit;
     const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
@@ -321,6 +352,7 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
     const size_t fineBatch = HELIX_CARD_FINE_BATCH;
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t localCardsScanned = 0ULL;
+    uint64_t localDeltaCardsScanned = 0ULL;
     uint64_t localCasRetries = 0ULL;
 
     // Two-Gear CAS cursor on persistent `heap->oldPhase4Cursor`:
@@ -442,12 +474,12 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                 helix_scanYoungRangePreciseSlots(
                     heap, rIdx, startAddr, endAddr, scanLimit, true,
                     HELIX_VISIT_ALL_REFS_FOR_UPDATE, updateOldGroupSlotVisitor,
-                    &lateCtx);
+                    &rsetCtx);
             } else {
                 for (size_t c = cur; c < sliceEnd; c++) {
                     scanCardPreciseSlots(heap, c, scanLimit, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         updateOldGroupSlotVisitor, &lateCtx);
+                                         updateOldGroupSlotVisitor, &rsetCtx);
                 }
             }
         } else {
@@ -457,23 +489,26 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                     uint64_t rsetWord = atomic_load_explicit(
                         &rset->words[c >> 6], memory_order_relaxed);
                     if (rsetWord == 0ULL) {
-                        // Concurrent mutator barriers write 1-byte atomics into
-                        // oldDeltaCards; use matching 1-byte atomic loads on
-                        // both shared card tables (no mixed-width 8B UB).
-                        uint8_t snapBytes[64];
-                        uint8_t deltaBytes[64];
+                        // Phase 4.3 Delta-to-RSet Demotion: scan only cards
+                        // with `oldGroupCardSnapshot == HELIX_CARD_DIRTY (1)`
+                        // or `oldGroupDeltaSnap != 0`, skipping carried-over
+                        // `HELIX_CARD_YOUNG_ONLY (2)` cards already demoted by
+                        // earlier groups. Use matching 1-byte atomic loads on
+                        // `oldGroupCardSnapshot` (concurrent late-copy marks).
+                        uint8_t dirtyMask[64];
                         bool anyDirty = false;
                         for (uint32_t k = 0; k < 64U; k++) {
                             uint8_t sv = atomic_load_explicit(
                                 (_Atomic(uint8_t) *)&heap
                                     ->oldGroupCardSnapshot[c + k],
                                 memory_order_acquire);
-                            uint8_t dv = atomic_load_explicit(
-                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[c + k],
-                                memory_order_acquire);
-                            snapBytes[k] = sv;
-                            deltaBytes[k] = dv;
-                            if (sv != 0 || dv != 0)
+                            uint8_t dv = heap->oldGroupDeltaSnap[c + k];
+                            uint8_t isDirty = (sv == HELIX_CARD_DIRTY ||
+                                               dv != HELIX_CARD_CLEAN)
+                                                  ? 1U
+                                                  : 0U;
+                            dirtyMask[k] = isDirty;
+                            if (isDirty != 0U)
                                 anyDirty = true;
                         }
                         if (!anyDirty) {
@@ -481,17 +516,12 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                             continue;
                         }
                         for (uint32_t k = 0; k < 64U; k++) {
-                            if (snapBytes[k] != 0 && deltaBytes[k] == 0) {
-                                atomic_store_explicit(
-                                    (_Atomic(uint8_t) *)&heap
-                                        ->oldDeltaCards[c + k],
-                                    1, memory_order_release);
-                            }
-                            if (snapBytes[k] != 0 || deltaBytes[k] != 0) {
+                            if (dirtyMask[k] != 0U) {
+                                localDeltaCardsScanned++;
                                 scanCardPreciseSlots(
                                     heap, c + k, 0, true,
                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                    updateOldGroupSlotVisitor, &lateCtx);
+                                    updateOldGroupSlotVisitor, &deltaCtx);
                             }
                         }
                         c += 64U;
@@ -499,36 +529,40 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                     }
                 }
 
-                uint8_t snapDirty = atomic_load_explicit(
+                uint8_t snapVal = atomic_load_explicit(
                     (_Atomic(uint8_t) *)&heap->oldGroupCardSnapshot[c],
                     memory_order_acquire);
-                if (snapDirty != 0 &&
-                    atomic_load_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                        memory_order_relaxed) == 0) {
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                        memory_order_release);
-                }
-                bool needScan =
-                    HelixBitmap_TestRelaxed(rset, c) || snapDirty != 0 ||
-                    (atomic_load_explicit(
-                         (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                         memory_order_acquire) != 0);
-                if (needScan) {
+                uint8_t deltaVal = heap->oldGroupDeltaSnap[c];
+                bool isDeltaDirty = (snapVal == HELIX_CARD_DIRTY) ||
+                                    (deltaVal != HELIX_CARD_CLEAN);
+                if (isDeltaDirty) {
+                    localDeltaCardsScanned++;
                     scanCardPreciseSlots(heap, c, 0, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         updateOldGroupSlotVisitor, &lateCtx);
+                                         updateOldGroupSlotVisitor, &deltaCtx);
+                } else if (HelixBitmap_TestRelaxed(rset, c)) {
+                    scanCardPreciseSlots(heap, c, 0, true,
+                                         HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                         updateOldGroupSlotVisitor, &rsetCtx);
                 }
                 c++;
             }
         }
         if (UNLIKELY(lateCtx.count > 0)) {
-            drainOldGroupLateCopies(heap, &lateCtx);
+            drainOldGroupLateCopies(heap, &lateDrainCtx);
         }
     }
-    drainOldGroupLateCopies(heap, &lateCtx);
+    drainOldGroupLateCopies(heap, &lateDrainCtx);
     oldGroupLateCtxDestroy(&lateCtx);
+    if (localDeltaCardsScanned > 0ULL && gIdx >= 0 && gIdx < HELIX_MAX_GROUPS) {
+        atomic_fetch_add_explicit(&heap->lastOldGroupDeltaScans[gIdx],
+                                  localDeltaCardsScanned, memory_order_relaxed);
+    }
+    uint64_t totalDemoted = deltaCtx.demotedEdges + lateDrainCtx.demotedEdges;
+    if (totalDemoted > 0ULL) {
+        atomic_fetch_add_explicit(&heap->lastOldGroupDemotedEdges, totalDemoted,
+                                  memory_order_relaxed);
+    }
     HelixHeap_RecordWorkerMetrics(heap, workerId, localCardsScanned,
                                   localCardsScanned * (uint64_t)HELIX_CARD_SIZE,
                                   localCasRetries);
@@ -592,8 +626,11 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap) {
     if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
         return;
 
+    const bool hasFutureGroups =
+        ((uint32_t)(gIdx + 1) < heap->groupPlan.groupCount);
     OldGroupLateCopyCtx lateCtx;
     oldGroupLateCtxInit(&lateCtx);
+    OldGroupUpdateCtx lvbCtx = {&lateCtx, gIdx, hasFutureGroups, 0ULL};
     HelixWorkChunk *chunk;
     while (!atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                  memory_order_acquire) &&
@@ -606,35 +643,39 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap) {
             if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
                 continue;
             size_t sz = HelixObject_SizeFromHeader(copy, h);
-            markCardsInByteTable(heap, heap->oldDeltaCards, (uintptr_t)copy,
-                                 sz);
             markCardsInByteTable(heap, heap->oldGroupCardSnapshot,
                                  (uintptr_t)copy, sz);
             visitObjectPreciseSlotsRange(heap, copy, 0, UINTPTR_MAX, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
-                                         updateOldGroupSlotVisitor, &lateCtx);
+                                         updateOldGroupSlotVisitor, &lvbCtx);
             if (UNLIKELY(lateCtx.count > 0)) {
-                drainOldGroupLateCopies(heap, &lateCtx);
+                drainOldGroupLateCopies(heap, &lvbCtx);
             }
         }
         HelixWorkQueue_RecycleChunk(&heap->oldLvbCopyQueue, chunk);
     }
-    drainOldGroupLateCopies(heap, &lateCtx);
+    drainOldGroupLateCopies(heap, &lvbCtx);
     oldGroupLateCtxDestroy(&lateCtx);
+    if (lvbCtx.demotedEdges > 0ULL) {
+        atomic_fetch_add_explicit(&heap->lastOldGroupDemotedEdges,
+                                  lvbCtx.demotedEdges, memory_order_relaxed);
+    }
     helix_resetWorkerPlabs(heap);
 }
 
 // Post-STW parallel card-table union after Finish-Group-g STW swaps the active
-// mutator cardTable onto the all-zero `oldGroupDrainCards` buffer. Merges both
-// `oldGroupDrainCards` (Phase 4.2/4.3 mutator writes -> `oldDeltaCards` and
-// `cardTable`) and `oldGroupCardSnapshot` (pre-Group-g Old-to-Young cards ->
-// `cardTable`) outside STW while `youngGcBlocked` holds Young GC until the
-// merge finishes, restoring the zero-invariant on both auxiliary card tables.
+// mutator cardTable onto the all-zero `oldGroupDrainCards` buffer. Merges
+// `oldGroupDrainCards` (Phase 4.2/4.3 mutator `DIRTY` writes -> `oldDeltaCards`
+// + `YOUNG_ONLY` into `cardTable`) and `oldGroupCardSnapshot` (carried-over
+// Old-to-Young cards -> `YOUNG_ONLY` into `cardTable` via `CAS(0 -> 2)`), and
+// zeroes `oldGroupDeltaSnap` in a single 3-table SIMD pass outside STW while
+// `youngGcBlocked` holds Young GC until the merge finishes.
 void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     size_t totalCards = heap->taskLimit;
     const size_t batch = totalCards >= 65536U ? 8192U : 1024U;
     uint8_t *drainCards = heap->oldGroupDrainCards;
     uint8_t *snapCards = heap->oldGroupCardSnapshot;
+    uint8_t *deltaSnapCards = heap->oldGroupDeltaSnap;
     uint8_t *deltaCards = heap->oldDeltaCards;
     uint8_t *activeCards = heap->cardTable;
     uint64_t localCardsScanned = 0ULL;
@@ -651,21 +692,35 @@ void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
 
         size_t c = start;
         while (c < end) {
-            c = HelixSimd_FindNextDirtyCardPair(drainCards, snapCards, c, end);
+            c = HelixSimd_FindNextDirtyCardTriple(drainCards, snapCards,
+                                                  deltaSnapCards, c, end);
             if (c >= end) {
                 break;
             }
-            if (drainCards[c] != 0) {
-                drainCards[c] = 0;
-                atomic_store_explicit((_Atomic(uint8_t) *)&deltaCards[c], 1,
-                                      memory_order_release);
-                atomic_store_explicit((_Atomic(uint8_t) *)&activeCards[c], 1,
-                                      memory_order_relaxed);
+            if (deltaSnapCards[c] != HELIX_CARD_CLEAN) {
+                deltaSnapCards[c] = HELIX_CARD_CLEAN;
             }
-            if (snapCards[c] != 0) {
-                snapCards[c] = 0;
-                atomic_store_explicit((_Atomic(uint8_t) *)&activeCards[c], 1,
-                                      memory_order_relaxed);
+            bool preserveYoung = false;
+            uint8_t dv = drainCards[c];
+            if (dv != HELIX_CARD_CLEAN) {
+                drainCards[c] = HELIX_CARD_CLEAN;
+                if (dv == HELIX_CARD_DIRTY) {
+                    atomic_store_explicit((_Atomic(uint8_t) *)&deltaCards[c],
+                                          HELIX_CARD_DIRTY,
+                                          memory_order_release);
+                }
+                preserveYoung = true;
+            }
+            if (snapCards[c] != HELIX_CARD_CLEAN) {
+                snapCards[c] = HELIX_CARD_CLEAN;
+                preserveYoung = true;
+            }
+            if (preserveYoung) {
+                // `CAS(CLEAN -> YOUNG_ONLY)` keeps the card non-zero for
+                // future Young GCs, avoids re-arming Old Phase 4.3 rescanning
+                // on Group g+1, and NEVER downgrades a concurrent mutator
+                // inline write barrier `store 1` (`HELIX_CARD_DIRTY`).
+                HelixBarrier_MarkCardYoungOnly(activeCards, c);
             }
             c++;
         }
@@ -876,8 +931,15 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
            preSpans * sizeof(*heap->spanQueueState));
     HelixCRDT_ClearCardRange(&heap->crdt, 0, preCards);
     memset(heap->oldDeltaCards, 0, preCards);
+    memset(heap->oldGroupDeltaSnap, 0, preCards);
     memset(heap->oldGroupDrainCards, 0, preCards);
     memset(heap->oldGroupCardSnapshot, 0, preCards);
+    for (uint32_t g = 0; g < HELIX_MAX_GROUPS; g++) {
+        atomic_store_explicit(&heap->lastOldGroupDeltaScans[g], 0ULL,
+                              memory_order_relaxed);
+    }
+    atomic_store_explicit(&heap->lastOldGroupDemotedEdges, 0ULL,
+                          memory_order_relaxed);
     HelixWorkQueue_Clear(&heap->oldMarkQueue);
     HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
     HelixWorkQueue_Clear(&heap->oldMarkRawYoungRoots);
@@ -951,6 +1013,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     if (UNLIKELY(committedCards > preCards)) {
         HelixCRDT_ClearCardRange(&heap->crdt, preCards, committedCards);
         memset(heap->oldDeltaCards + preCards, 0, committedCards - preCards);
+        memset(heap->oldGroupDeltaSnap + preCards, 0,
+               committedCards - preCards);
         memset(heap->oldGroupDrainCards + preCards, 0,
                committedCards - preCards);
         memset(heap->oldGroupCardSnapshot + preCards, 0,
@@ -1268,11 +1332,15 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                 continue;
             }
 
-            // O(1) Double Card Table swap inside Init-Group-g STW using the
-            // dedicated `oldGroupCardSnapshot` buffer so preemptive Young GCs
-            // during Phase 4.2/4.3/4.3b keep owning `cardSnapshot`
-            // independently.
+            // O(1) Double Card Table swaps inside Init-Group-g STW:
+            // 1) Swap active `cardTable` <-> `oldGroupCardSnapshot` so
+            //    preemptive Young GCs keep owning `cardSnapshot` independently.
+            // 2) Swap `oldDeltaCards` <-> zero-invariant `oldGroupDeltaSnap`
+            //    so Group g scans & demotes its frozen delta snapshot ONCE
+            //    into future `groupRSets[dstG]` while new mutator/Young writes
+            //    accumulate cleanly in `oldDeltaCards` for Group g+1.
             helixSwapCardTableWithOldGroupSnapshotSTW(heap);
+            helixSwapOldDeltaCardsSTW(heap);
 
             atomic_store_explicit(&heap->oldGroupEvacActive, true,
                                   memory_order_release);
@@ -1377,6 +1445,27 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                         helix_scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
                         HelixRegion_ClearCyclePinMask(
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP);
+                        // Because `helix_workerOldUpdateRefs` skipped
+                        // `HELIX_CSET_OLD` regions during Group g, any
+                        // surviving pinned region must dirty its populated
+                        // cards in `oldDeltaCards` so Group g+1 demotes its
+                        // outgoing future-group edges.
+                        if (g + 1U < heap->groupPlan.groupCount) {
+                            uintptr_t rBase = HelixRegion_Base(
+                                heap->heapBase, heap->regionShift, rIdx);
+                            size_t usedBytes = HelixRegion_UsedBytes(
+                                &heap->regions[rIdx], heap->heapBase,
+                                heap->regionShift);
+                            size_t usedCards =
+                                (usedBytes + HELIX_CARD_SIZE - 1U) >>
+                                HELIX_CARD_SHIFT;
+                            if (usedCards > 0U) {
+                                size_t startCard =
+                                    HelixHeap_CardIndex(heap, rBase);
+                                memset(&heap->oldDeltaCards[startCard],
+                                       HELIX_CARD_DIRTY, usedCards);
+                            }
+                        }
                     }
                 }
             }

@@ -985,6 +985,23 @@ class LoweringTest extends CodeGenSpec {
         1,
         countHelixStateFieldLoadsIn(swapInsts, 8)
       )
+      assertTrue(
+        "Helix biased card-mark store must use Monotonic (relaxed) atomicity for CAS(0->2) race freedom",
+        swapInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(
+                  nir.Type.Byte,
+                  _,
+                  nir.Val.Byte(1),
+                  Some(nir.MemoryOrder.Monotonic)
+                ),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
       assertEquals(
         "Heap-guaranteed class field store must not emit guarded cardTable (field 7) path",
         0,
@@ -1008,6 +1025,23 @@ class LoweringTest extends CodeGenSpec {
         "Superclass of a module must fall back to guarded cardTable (field 7)",
         1,
         countHelixStateFieldLoadsIn(setBaseHolderInsts, 7)
+      )
+      assertTrue(
+        "Helix guarded card-mark store must use Monotonic (relaxed) atomicity for CAS(0->2) race freedom",
+        setBaseHolderInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(
+                  nir.Type.Byte,
+                  _,
+                  nir.Val.Byte(1),
+                  Some(nir.MemoryOrder.Monotonic)
+                ),
+                _
+              ) =>
+            true
+          case _ => false
+        }
       )
       val setArrayElemInsts = mainMethod(
         defns,

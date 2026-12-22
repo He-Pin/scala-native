@@ -197,9 +197,16 @@ typedef struct HelixHeap {
     // Snapshot of dirty cards taken at Young GC start for concurrent scanning.
     uint8_t *cardSnapshot;
     // Accumulated incremental dirty cards during multi-round old evacuation
-    // (captures mutator writes occurring between old mark end and group k
-    // evac).
+    // (captures mutator/Young-GC writes occurring between old mark end and
+    // group g, swapped O(1) with `oldGroupDeltaSnap` at Init-Group-g STW so
+    // Group g demotes each delta card once into future `groupRSets[dstG]`).
     uint8_t *oldDeltaCards;
+    // Frozen per-group delta snapshot swapped from `oldDeltaCards` inside
+    // Init-Group-g STW (read-only across all Old/Humongous regions during
+    // Phase 4.2/4.3 — preemptive Young GC ClearRegionMetadata only touches
+    // disjoint reclaimed Young CSet regions; cleared in parallel by
+    // `helix_workerOldMergeCards`; zero-invariant outside active Group g).
+    uint8_t *oldGroupDeltaSnap;
     // Swappable dirty-card drain buffer for concurrent Phase 4 pre-drain
     // before Finish-Group-g STW (zero-invariant outside active pre-drain).
     uint8_t *oldGroupDrainCards;
@@ -304,6 +311,11 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t fullGcCount;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
+    // Telemetry for Phase 4 Delta-to-RSet Demotion: delta-dirty cards scanned
+    // per group in the most recent Old GC cycle and total future-group edges
+    // demoted from delta/snapshot cards into `groupRSets[dstG]`.
+    atomic_uint_fast64_t lastOldGroupDeltaScans[HELIX_MAX_GROUPS];
+    atomic_uint_fast64_t lastOldGroupDemotedEdges;
     atomic_uint_fast64_t stalledMutators;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can

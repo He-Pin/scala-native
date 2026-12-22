@@ -191,8 +191,10 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     }
 
     // If the resolved target still resides in Young/Survivor, keep the Old/
-    // Pinned-Young card dirty in the newly active cardTable (and oldDeltaCards
-    // when an Old GC cycle is active).
+    // Pinned-Young card non-zero in the newly active cardTable. When an Old GC
+    // is active, use `CAS(CLEAN -> YOUNG_ONLY)` so promoted/LVB objects keep
+    // their pre-existing `DIRTY (1)` mark while redirected Phase 4.2 copies &
+    // pinned Young regions avoid poisoning `oldDeltaCards` for Group g+1.
     if (HelixHeap_ContainsPtr(heap, resolved)) {
         uint32_t resRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
@@ -202,13 +204,12 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
             if (ctx->markSlotCardDirectly) {
                 size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
                 if (sc != ctx->lastDirtyCard) {
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->cardTable[sc], 1,
-                        memory_order_release);
                     if (UNLIKELY(ctx->oldGcActive)) {
+                        HelixBarrier_MarkCardYoungOnly(heap->cardTable, sc);
+                    } else {
                         atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[sc], 1,
-                            memory_order_release);
+                            (_Atomic(uint8_t) *)&heap->cardTable[sc],
+                            HELIX_CARD_DIRTY, memory_order_release);
                     }
                     ctx->lastDirtyCard = sc;
                 }
@@ -386,10 +387,13 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                                     scanEnd);
                     if (k >= scanEnd)
                         break;
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[k], 1,
-                        memory_order_release);
+                    uint8_t sv = heap->cardSnapshot[k];
                     heap->cardSnapshot[k] = 0;
+                    if (sv == HELIX_CARD_DIRTY) {
+                        atomic_store_explicit(
+                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[k],
+                            HELIX_CARD_DIRTY, memory_order_release);
+                    }
                     k++;
                 }
             } else {
@@ -433,11 +437,11 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     if (runLen >= 16U || (c == cur && runEnd == activeEnd)) {
                         if (UNLIKELY(oldActive)) {
                             for (size_t k = c; k < runEnd; k++) {
-                                if (heap->cardSnapshot[k] != 0) {
+                                if (heap->cardSnapshot[k] == HELIX_CARD_DIRTY) {
                                     atomic_store_explicit(
                                         (_Atomic(uint8_t) *)&heap
                                             ->oldDeltaCards[k],
-                                        1, memory_order_release);
+                                        HELIX_CARD_DIRTY, memory_order_release);
                                 }
                             }
                         }
@@ -501,13 +505,14 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 }
             }
 
-        scan_card_now:
-            if (heap->cardSnapshot[c] != 0) {
-                heap->cardSnapshot[c] = 0;
-                if (UNLIKELY(oldActive)) {
+        scan_card_now: {
+            uint8_t snapVal = heap->cardSnapshot[c];
+            if (snapVal != HELIX_CARD_CLEAN) {
+                heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
+                if (UNLIKELY(oldActive && snapVal == HELIX_CARD_DIRTY)) {
                     atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                        memory_order_release);
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                        HELIX_CARD_DIRTY, memory_order_release);
                 }
             }
             YoungSlotCtx sctx = {false,
@@ -527,16 +532,21 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                  HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
             if (sctx.keepCardDirty) {
-                atomic_store_explicit((_Atomic(uint8_t) *)&heap->cardTable[c],
-                                      1, memory_order_release);
                 if (UNLIKELY(oldActive)) {
+                    // Preserve Old->Young without re-arming Old Phase 4.3
+                    // rescanning (any `snapVal == DIRTY` was already copied to
+                    // `oldDeltaCards` above; `CAS(0 -> 2)` never downgrades a
+                    // concurrent mutator inline `store 1`).
+                    HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
+                } else {
                     atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                        memory_order_release);
+                        (_Atomic(uint8_t) *)&heap->cardTable[c],
+                        HELIX_CARD_DIRTY, memory_order_release);
                 }
             }
             localDirtyCardsScanned++;
             c++;
+        }
         }
     }
 
@@ -581,15 +591,16 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             size_t dStart = deferred[di].start;
             size_t dEnd = deferred[di].end;
             for (size_t c = dStart; c < dEnd; c++) {
-                if (heap->cardSnapshot[c] == 0 &&
+                uint8_t snapVal = heap->cardSnapshot[c];
+                if (snapVal == HELIX_CARD_CLEAN &&
                     (oldGroupSnap == NULL || oldGroupSnap[c] == 0))
                     continue;
-                if (heap->cardSnapshot[c] != 0) {
-                    heap->cardSnapshot[c] = 0;
-                    if (UNLIKELY(oldActive)) {
+                if (snapVal != HELIX_CARD_CLEAN) {
+                    heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
+                    if (UNLIKELY(oldActive && snapVal == HELIX_CARD_DIRTY)) {
                         atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                            memory_order_release);
+                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                            HELIX_CARD_DIRTY, memory_order_release);
                     }
                 }
                 uintptr_t cardStart = HelixHeap_AddrForCard(heap, c);
@@ -625,13 +636,12 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                      HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
                                      &sctx);
                 if (sctx.keepCardDirty) {
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->cardTable[c], 1,
-                        memory_order_release);
                     if (UNLIKELY(oldActive)) {
+                        HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
+                    } else {
                         atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c], 1,
-                            memory_order_release);
+                            (_Atomic(uint8_t) *)&heap->cardTable[c],
+                            HELIX_CARD_DIRTY, memory_order_release);
                     }
                 }
                 localDirtyCardsScanned++;
@@ -1147,7 +1157,13 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             size_t usedCards =
                 (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
             if (usedCards > 0) {
-                memset(&heap->cardTable[startCard], 1, usedCards);
+                // During an active Old GC, pinned/overflow Young regions cannot
+                // tenure in-place and Phase 4.3 scans all Young regions
+                // directly, so mark with `YOUNG_ONLY (2)` to keep Young GC
+                // scanning them without polluting `oldDeltaCards`.
+                memset(&heap->cardTable[startCard],
+                       oldActive ? HELIX_CARD_YOUNG_ONLY : HELIX_CARD_DIRTY,
+                       usedCards);
             }
             if (HelixRegion_IsPinned(r)) {
                 pinnedYoungCount++;

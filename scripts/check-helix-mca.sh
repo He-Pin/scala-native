@@ -72,6 +72,17 @@ size_t helix_mca_find_next_dirty_card_pair(const uint8_t *a, const uint8_t *b,
 }
 
 __attribute__((noinline))
+size_t helix_mca_find_next_dirty_card_triple(const uint8_t *a, const uint8_t *b,
+                                             const uint8_t *d, size_t start,
+                                             size_t end) {
+    HELIX_MCA_BEGIN(helix_find_next_dirty_card_triple);
+    size_t r = HelixSimd_FindNextDirtyCardTriple(a, b, d, start, end);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_find_next_dirty_card_triple);
+    return r;
+}
+
+__attribute__((noinline))
 bool helix_mca_span_diff_and_mark(const _Atomic(uint64_t) *seenWords,
                                   uint64_t *scannedWords,
                                   uint64_t outDiff[16],
@@ -95,11 +106,14 @@ uint32_t helix_mca_in_heap_mask4(const uintptr_t vals[4], uintptr_t heapBase,
 }
 
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
-// (`cardTableBias[slot >> 9] = 1`).
+// (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
+// `memory_order_relaxed`).
 __attribute__((noinline))
 void helix_mca_card_write_barrier(uint8_t *cardTableBias, uintptr_t slotAddr) {
     HELIX_MCA_BEGIN(helix_card_write_barrier);
-    cardTableBias[slotAddr >> HELIX_CARD_SHIFT] = (uint8_t)1U;
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&cardTableBias[slotAddr >> HELIX_CARD_SHIFT],
+        (uint8_t)1U, memory_order_relaxed);
     HELIX_MCA_END(helix_card_write_barrier);
 }
 EOF
@@ -165,6 +179,7 @@ expected = {
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card_triple": (210, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
 }
 
 # Require genuine vector compute/compare/bitmask instructions (not pure loads
@@ -262,6 +277,7 @@ max_rthroughput = {
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
     "helix_find_next_dirty_card_pair": 75.0,
+    "helix_find_next_dirty_card_triple": 95.0,
 }
 
 blocks = re.split(r"(?=\[\d+\]\s+Code Region\s+-)", text)

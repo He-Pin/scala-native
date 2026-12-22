@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 5 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 6 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -37,6 +37,7 @@ KERNELS=(
   "bitmap_materialize_dpor.c"
   "futex_sync_dpor.c"
   "evac_abort_dpor.c"
+  "delta_demotion_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -140,9 +141,57 @@ for model in $GENMC_MODELS; do
       exit 1
     fi
     if printf '%s\n' "$out" | grep -q "Warning: Unordered writes!"; then
-      echo "FAIL [Gate B/${model_upper}]: $k emitted unexpected GenMC 'Warning: Unordered writes!'!" >&2
-      echo "$out" >&2
-      exit 1
+      # In `delta_demotion_dpor.c`, mutator's 2-instruction inline write barrier
+      # (`store atomic i8 1 ... monotonic`) intentionally races with
+      # `CAS(0 -> 2)` strictly on `activeCardTable[0]` (proven safe across all
+      # RC11/ARM8 executions). Parse EVERY `Warning: Unordered writes!` block
+      # and verify BOTH conflicting events in `Event (a, b) conflicts with event
+      # (c, d) in graph:` target strictly `activeCardTable[0]`, rejecting any
+      # warning on any other variable or kernel.
+      if [[ "$k" != "delta_demotion_dpor.c" ]] || ! printf '%s\n' "$out" | awk '
+        BEGIN { in_warn = 0; bad = 0; seen = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0 }
+        function finish_block() {
+          if (in_warn) {
+            if (ev1 == "" || ev2 == "" || !ok1 || !ok2) bad = 1
+            in_warn = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0
+          }
+        }
+        /Warning: Unordered writes!/ {
+          finish_block()
+          in_warn = 1; seen++
+          next
+        }
+        in_warn && /^Event \([0-9]+, [0-9]+\) conflicts with event \([0-9]+, [0-9]+\) in graph:/ {
+          if (ev1 != "") {
+            if (!ok1 || !ok2) bad = 1
+          }
+          ok1 = 0; ok2 = 0
+          line = $0
+          sub(/^Event /, "", line)
+          ev1 = line
+          sub(/ conflicts with event .*/, "", ev1)
+          ev2 = line
+          sub(/.* conflicts with event /, "", ev2)
+          sub(/ in graph:.*/, "", ev2)
+          next
+        }
+        in_warn && /^Coherence:/ {
+          finish_block()
+          next
+        }
+        in_warn && ev1 != "" {
+          if (index($0, ev1 ": ") > 0 && index($0, "(activeCardTable[0],") > 0) ok1 = 1
+          if (index($0, ev2 ": ") > 0 && index($0, "(activeCardTable[0],") > 0) ok2 = 1
+        }
+        END {
+          finish_block()
+          exit (seen > 0 && !bad) ? 0 : 1
+        }
+      '; then
+        echo "FAIL [Gate B/${model_upper}]: $k emitted unexpected GenMC 'Warning: Unordered writes!'!" >&2
+        echo "$out" >&2
+        exit 1
+      fi
     fi
     wall_time="$(printf '%s\n' "$out" | sed -nE 's/^Total wall-clock time:[[:space:]]*(.*)$/\1/p' | head -n 1)"
     echo "  [PASS] $k -> 0 errors (${exec_count} complete ${model_upper} executions in ${wall_time:-?})"

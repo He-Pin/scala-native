@@ -346,12 +346,12 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
             }
         } else if (inOldPhase4EvacWorker) {
             if (!pointerFree) {
-                // Phase 4.2 worker copy (strictly before Phase 4.3 starts):
-                // mark oldDeltaCards for parallel Phase 4.3 reference updating
-                // and oldGroupCardSnapshot for post-Group Old-to-Young
-                // restoration & preemptive Young GC union scanning.
-                markCardsInByteTable(heap, heap->oldDeltaCards, (uintptr_t)copy,
-                                     size);
+                // Phase 4.2 worker copy (strictly before Phase 4.3 starts) or
+                // Phase 4.3 late copy (drained directly with future-group RSet
+                // routing): mark `oldGroupCardSnapshot` (`HELIX_CARD_DIRTY`) so
+                // Phase 4.3 updates Group-g slots & demotes future-group edges
+                // ONCE and `workerOldMergeCards` preserves Old->Young as
+                // `HELIX_CARD_YOUNG_ONLY` without triggering O(G) rescans.
                 markCardsInByteTable(heap, heap->oldGroupCardSnapshot,
                                      (uintptr_t)copy, size);
             }
@@ -1523,8 +1523,15 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
     memset(heap->cardTable, 0, committedCards);
     memset(heap->oldDeltaCards, 0, committedCards);
+    memset(heap->oldGroupDeltaSnap, 0, committedCards);
     memset(heap->oldGroupDrainCards, 0, committedCards);
     memset(heap->oldGroupCardSnapshot, 0, committedCards);
+    for (uint32_t g = 0; g < HELIX_MAX_GROUPS; g++) {
+        atomic_store_explicit(&heap->lastOldGroupDeltaScans[g], 0ULL,
+                              memory_order_relaxed);
+    }
+    atomic_store_explicit(&heap->lastOldGroupDemotedEdges, 0ULL,
+                          memory_order_relaxed);
 
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];

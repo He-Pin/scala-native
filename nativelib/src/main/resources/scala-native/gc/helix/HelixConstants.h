@@ -144,6 +144,22 @@
 #define HELIX_CARD_SHIFT 9
 #define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)
 
+// Three-state card byte encoding (formally verified in
+// HelixDeltaDemotion.lean/.tla and genmc/delta_demotion_dpor.c):
+// - CLEAN (0): clean card.
+// - DIRTY (1): written by the 2-instruction inline LLVM post-write barrier
+//   (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
+//   `memory_order_relaxed`), `HelixBarrier_MarkCardsRange`, and Phase 4.2/4.3b
+//   copies; carries BOTH Old->Young and unrouted Old->Old refs.
+// - YOUNG_ONLY (2): carried-over Old->Young card already demoted into future
+//   `groupRSets[dstG]`; scanned by Young GC (`!= 0`), skipped by subsequent
+//   Old Phase 4.3 groups (`!= DIRTY`). Installed strictly via
+//   `CAS(CLEAN -> YOUNG_ONLY)` so a concurrent mutator relaxed `store 1` is
+//   never downgraded and remains C11/LLVM-IR race-free.
+#define HELIX_CARD_CLEAN ((uint8_t)0U)
+#define HELIX_CARD_DIRTY ((uint8_t)1U)
+#define HELIX_CARD_YOUNG_ONLY ((uint8_t)2U)
+
 // Two-Gear parallel card-cursor quanta (formally verified via Brent's Theorem
 // in HelixWorkSpan.lean & Z3 SMT in scripts/check-helix-workspan.py):
 // - Fine Gear: 64 cards (32 KiB) bounds single-claim span S regardless of

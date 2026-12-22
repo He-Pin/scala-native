@@ -48,13 +48,23 @@
 //   - Read-only union-scanned by preemptive Young GCs alongside cardSnapshot
 //     (Young GC clears ONLY cardSnapshot, never oldGroupCardSnapshot).
 //
-// oldDeltaCards (Old GC concurrent delta card table):
-//   - Dirtied by mutators when oldGcActive == true (acquired load in
-//     HelixBarrier_MarkCardsRange) and by Old Phase 4.2 worker copies.
-//   - Consumed/cleared by Old Group ref-update and card-merge phases.
+// oldDeltaCards & oldGroupDeltaSnap (double-buffered Old GC delta card tables):
+//   - `oldDeltaCards` receives unrouted Old-to-Old delta marks from mutators
+//     (`HelixBarrier_MarkCardsRange`), Young GC `cardSnapshot == DIRTY`
+//     propagation, `workerOldMergeCards` (`oldGroupDrainCards == DIRTY`), and
+//     rescued pinned Group-g regions at Finish-Group-g STW. Reset to all-zero
+//     at the start of every Old GC cycle and inside Full STW.
+//   - At Init-Group-g STW, `helixSwapOldDeltaCardsSTW` swaps `oldDeltaCards`
+//     with zero-invariant `oldGroupDeltaSnap` in O(1): Group g's Phase 4.3
+//     reads `oldGroupDeltaSnap` (strictly read-only on Old/Humongous regions;
+//     preemptive Young GC `ClearRegionMetadata` only zeroes disjoint reclaimed
+//     Young CSet regions) & `oldGroupCardSnapshot == DIRTY`, demotes every
+//     future-group slot (`dstG > g`) into `groupRSets[dstG]`, and
+//     `workerOldMergeCards` zeroes `oldGroupDeltaSnap` and merges carried-over
+//     Old->Young cards into `cardTable` via `CAS(CLEAN -> YOUNG_ONLY)` so
+//     subsequent groups skip already-demoted cards (`O(|DeltaCards|)` total).
 //   - Unconditionally cleared per reclaimed region in
-//   HelixHeap_ClearRegionMetadata
-//     because concurrent Young GCs pass clearOldTables=false.
+//     HelixHeap_ClearRegionMetadata.
 //
 // oldGroupDrainCards (Phase 4.3->4.4 concurrent pre-drain buffer):
 //   - Zero-invariant while idle; swapped into cardTable strictly inside STW
@@ -130,6 +140,16 @@ static inline void helixSwapCardTableWithOldGroupSnapshotSTW(HelixHeap *heap) {
     scalanative_GC_helix_card_table_bias =
         (uint8_t *)((uintptr_t)heap->cardTable -
                     (heap->heapBase >> HELIX_CARD_SHIFT));
+}
+
+// O(1) swap of `oldDeltaCards` with the zero-invariant `oldGroupDeltaSnap`
+// buffer strictly inside Init-Group-g STW so Group g consumes & demotes its
+// delta snapshot once while concurrent mutators / preemptive Young GCs record
+// new delta marks cleanly into the fresh `oldDeltaCards` for Group g+1.
+static inline void helixSwapOldDeltaCardsSTW(HelixHeap *heap) {
+    uint8_t *prevDelta = heap->oldDeltaCards;
+    heap->oldDeltaCards = heap->oldGroupDeltaSnap;
+    heap->oldGroupDeltaSnap = prevDelta;
 }
 
 // O(1) swap of the active mutator `cardTable` with the zero-invariant
@@ -256,17 +276,17 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                                 if (yctx->markSlotCardDirectly) {
                                     size_t slotCard =
                                         HelixHeap_CardIndex(heap, slotAddr);
-                                    atomic_store_explicit(
-                                        (_Atomic(uint8_t) *)&heap
-                                            ->cardTable[slotCard],
-                                        1, memory_order_release);
-                                    if (atomic_load_explicit(
+                                    if (UNLIKELY(atomic_load_explicit(
                                             &heap->oldGcActive,
-                                            memory_order_relaxed)) {
+                                            memory_order_relaxed))) {
+                                        HelixBarrier_MarkCardYoungOnly(
+                                            heap->cardTable, slotCard);
+                                    } else {
                                         atomic_store_explicit(
                                             (_Atomic(uint8_t) *)&heap
-                                                ->oldDeltaCards[slotCard],
-                                            1, memory_order_release);
+                                                ->cardTable[slotCard],
+                                            HELIX_CARD_DIRTY,
+                                            memory_order_release);
                                     }
                                 } else {
                                     yctx->keepCardDirty = true;

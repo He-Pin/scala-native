@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
 Usage: scripts/check-helix-formal.sh [--quick | --lean-only]
 
 Verifies Helix GC's 6-layer formal safety & quantitative verification gates:
-  1. Lean 4.19.0 unbounded inductive safety proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, zero sorry)
+  1. Lean 4.19.0 unbounded inductive safety proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, HelixDeltaDemotion.lean, zero sorry)
   2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
   3. Z3 SMT adversarial topology counterexample search & 5-topology simulator (check-helix-workspan.py)
   4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
@@ -32,6 +32,7 @@ Verifies Helix GC's 6-layer formal safety & quantitative verification gates:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
      - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
      - HelixPinRescue.tla (pin-aware Full STW sweep, recycled gaps & anti-thrashing)
+     - HelixDeltaDemotion.tla (Phase 4 double-buffered delta-to-RSet demotion & 3-state cards)
 
 Environment overrides:
   LEAN_BIN         Path to Lean 4 binary
@@ -59,6 +60,9 @@ WS_LEAN_SPEC="$FORMAL_DIR/HelixWorkSpan.lean"
 PIN_TLA_SPEC="$FORMAL_DIR/HelixPinRescue.tla"
 PIN_TLA_CFG="$FORMAL_DIR/HelixPinRescue.cfg"
 PIN_LEAN_SPEC="$FORMAL_DIR/HelixPinRescue.lean"
+DELTA_TLA_SPEC="$FORMAL_DIR/HelixDeltaDemotion.tla"
+DELTA_TLA_CFG="$FORMAL_DIR/HelixDeltaDemotion.cfg"
+DELTA_LEAN_SPEC="$FORMAL_DIR/HelixDeltaDemotion.lean"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
@@ -154,6 +158,26 @@ if echo "$PIN_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBoo
   exit 1
 fi
 echo "Lean 4 Pin-Rescue proof PASSED (zero sorry, constructive Core/Std axioms only)."
+
+echo "=== [2c/5] Lean 4 Unbounded Phase-4 Delta-to-RSet Demotion Proof (HelixDeltaDemotion.lean) ==="
+"$LEAN_BIN" "$DELTA_LEAN_SPEC"
+
+DELTA_AXIOM_OUT="$(
+  cat "$DELTA_LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
+#print axioms HelixDeltaDemotion.casDemote_preserves_dirty_order1
+#print axioms HelixDeltaDemotion.casDemote_preserves_dirty_order2
+#print axioms HelixDeltaDemotion.casDemote_quiet_youngOnly
+#print axioms HelixDeltaDemotion.delta_demotion_reachable_safe
+#print axioms HelixDeltaDemotion.delta_demotion_full_witness
+#print axioms HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness
+EOF
+)"
+echo "$DELTA_AXIOM_OUT"
+if echo "$DELTA_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
+  echo "ERROR: Unexpected or unsound axiom detected in HelixDeltaDemotion.lean!" >&2
+  exit 1
+fi
+echo "Lean 4 Delta-to-RSet Demotion proof PASSED (zero sorry, constructive Core/Std axioms only)."
 
 if [[ "$MODE" == "lean-only" ]]; then
   exit 0
@@ -272,6 +296,26 @@ if [[ "$MODE" == "quick" ]]; then
     --length=20 \
     --max-run=30 \
     "$PIN_TLA_SPEC"
+fi
+
+echo "=== [5f/5] Apalache Symbolic Phase-4 Delta-to-RSet Demotion Check (length=$APALACHE_LENGTH) ==="
+"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/delta-typecheck" "$DELTA_TLA_SPEC"
+"$APALACHE_BIN" check \
+  --out-dir="$RUN_DIR/delta-check" \
+  --config="$DELTA_TLA_CFG" \
+  --smt-encoding=arrays \
+  --length="$APALACHE_LENGTH" \
+  "$DELTA_TLA_SPEC"
+
+if [[ "$MODE" == "quick" ]]; then
+  echo "=== [5g/5] Apalache Randomized Phase-4 Delta-to-RSet Simulation (length=20, max-run=30) ==="
+  "$APALACHE_BIN" simulate \
+    --out-dir="$RUN_DIR/delta-simulate" \
+    --config="$DELTA_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$DELTA_TLA_SPEC"
 fi
 
 if [[ "$GENMC_RAN" -eq 1 ]]; then

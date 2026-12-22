@@ -102,4 +102,16 @@ static inline void HelixBarrier_MarkCardsRange(HelixHeap *heap, uintptr_t addr,
     }
 }
 
+// Mark a card as `HELIX_CARD_YOUNG_ONLY (2)` strictly via `CAS(CLEAN -> 2)` so
+// Old->Young cards remain non-zero for future Young GCs without re-triggering
+// Old Phase 4.3 rescanning AND never downgrade a concurrent mutator inline
+// write barrier `store 1` (`HELIX_CARD_DIRTY`).
+static inline void HelixBarrier_MarkCardYoungOnly(uint8_t *cardTable,
+                                                  size_t cardIdx) {
+    uint8_t expected = HELIX_CARD_CLEAN;
+    (void)atomic_compare_exchange_strong_explicit(
+        (_Atomic(uint8_t) *)&cardTable[cardIdx], &expected,
+        HELIX_CARD_YOUNG_ONLY, memory_order_release, memory_order_relaxed);
+}
+
 #endif // HELIX_BARRIER_H

@@ -162,8 +162,8 @@ def _check_merge_cards_wakeup_policy(
         max(1, (small_cards + cards_per_worker - 1) // cards_per_worker),
         max_threads_cap,
     )
-    # 2 byte tables scanned (drainCards + snapCards) = 2 bytes/card
-    bytes_read = small_cards * 2.0
+    # 3 byte tables scanned (drainCards + snapCards + deltaSnapCards) = 3 bytes/card
+    bytes_read = small_cards * 3.0
     single_core_us = (bytes_read / (per_core_bw_gbps * 1e9)) * 1e6
     if single_core_us < wake_latency_us:
         assert threads_woken == 1, (
@@ -531,7 +531,7 @@ def _build_phase_models(geom: ParsedHelixGeometry) -> List[PhaseTrafficModel]:
         ),
         PhaseTrafficModel(
             "OldMergeCards (SIMD)",
-            bytes_per_mb_heap=2.0 * card_bytes_per_mib + 0.25 * card_bytes_per_mib,
+            bytes_per_mb_heap=3.0 * card_bytes_per_mib + 0.25 * card_bytes_per_mib,
             is_latency_bound=False,
         ),
         PhaseTrafficModel(

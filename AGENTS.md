@@ -25,11 +25,12 @@ Qualitative formal proofs (standard Lean safety invariants and non-deterministic
 Any change touching Helix GC concurrency protocols, barriers, card/region parallel cursors, work queues, preemption, pacing, grouping, or scheduling **must pass all 6 layers** before landing:
 
 ### Layer 1 — Qualitative Concurrency Safety (Unbounded Lean 4 + Apalache TLA+)
-- **Lean 4.19.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.lean` & `HelixPinRescue.lean`)**:
+- **Lean 4.19.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.lean`, `HelixPinRescue.lean`, `HelixDeltaDemotion.lean`)**:
   - Core/Std library only (no `Mathlib`, no external Lake network deps), zero `sorry`, verified by `#print axioms` (rejecting `sorryAx`, `Classical.choice`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
   - `HelixConcurrentGC.lean` must preserve the 5 concurrency safety invariants: `Inv1_NoDangling`, `Inv2_CrossGenDirtyCards`, `Inv3_PreemptReclaimIsolation`, `Inv4_DualDomainIsolation`, `Inv5_NoDeadlockProgress`.
   - `HelixPinRescue.lean` must preserve the 29-bit `lockWord` monitor identity hash ABI proofs, unbounded 512B-aligned recycled-gap disjointness & `tams == top` guard proofs, 8 pin-rescue safety & anti-thrashing invariants (`Inv1..Inv8_NoProactiveGapThrashing`), and unbounded amortized progress theorem (`amortized_gaps_consumed_before_proactive_gc`).
-- **Apalache 0.63.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.tla` + `HelixPinRescue.tla` + `.cfg`)**:
+  - `HelixDeltaDemotion.lean` must preserve 3-state card `CAS(0 -> 2)` mutator-write preservation, multi-group future-group RSet coverage (`Inv1_NoDanglingFutureGroup`), Old->Young preservation (`Inv2_CrossGenYoungPreserved`), idle zero-invariants (`Inv3_IdleCardTablesZero`), and amortized `O(|DeltaCards|)` zero spurious Group-1 rescan (`Inv4_NoSpuriousG1YoungRescan`).
+- **Apalache 0.63.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.tla` + `HelixPinRescue.tla` + `HelixDeltaDemotion.tla` + `.cfg`)**:
   - Full Snowcat `@type:` annotations on all constants, variables, and operators; verified with `typecheck` + `check` (+ `simulate` in `--quick` mode) on Java 21+.
 
 ### Layer 2 — Quantitative Work-Span / Brent's Theorem Proofs (Lean 4 + Virtual-Clock TLA+)
@@ -56,7 +57,7 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
   - `helix_dispatchTaskLocked` aggregates per-task `workIF` and `bytesIF` (`P * max(W_i) / sum(W_i)`) into `heap->taskSkewReports[task]` (preserving primary reports across empty resumed tail slices) and warns when significant parallel phases exceed `IF > 2.5` (`YoungEvac` warns on `workIF > 2.5` via its card-scan warning and on `bytesIF > 2.5` via `helix_aggregateTaskSkewReport`). C tests (`Test 35` & `Test 42`) verify non-vacuous multi-worker fanout (`workers >= 2`, `IF <= 2.5`), real `HELIX_WORKER_ID_FALLBACK` isolation, and hardware cache-line `offsetof` separation (`HelixActiveRegionPool`, `HelixWorkerMetrics`, `HelixEvacCopierStripe`, parallel cursors).
 - **Microarchitecture Roofline, Cache-Line False-Sharing & Hot-Path SIMD/MCA Gates**:
   - `scripts/check-helix-roofline.py`: enforces compile-time & compiled host `offsetof` cache-line isolation across hot concurrent `HelixHeap` structures (with `TMPDIR` pinned under `target/Debug/formal-runs/roofline/`), verifies 64B fine-batch (`== 64`) and 128B bulk clear/merge card-batch alignment, derives phase memory traffic directly from `HelixConstants.h` shifts, and validates `HelixWorkers.c`'s `maxUsefulThreadsForTask` formulas (`YoungEvac`, `OldMark`/`FullMark`, `OldBuildRSet`/`OldUpdateRefs`, `OldMergeCards`, `ReclaimRegions`) against analytical DRAM bandwidth saturation & wakeup latency (`Apple_M4_10C`, `Cloud_16C_DDR4`, `Server_64C_DDR5`).
-  - `scripts/check-helix-mca.sh`: compiles Helix's 5 hottest SIMD/SWAR/write-barrier kernels under `target/Debug/formal-runs/mca/`, always verifies single-open/single-close MCA regions (no tail-duplicated `LLVM-MCA-END`), hardware SIMD emission (ARM64 NEON; x86_64 SSE2 + AVX2) & instruction-count budgets, and runs cycle-accurate `llvm-mca` IPC & `Block RThroughput` floors whenever `llvm-mca` is installed.
+  - `scripts/check-helix-mca.sh`: compiles Helix's 6 hottest SIMD/SWAR/write-barrier kernels (including `HelixSimd_FindNextDirtyCardTriple` and the atomic monotonic inline card store) under `target/Debug/formal-runs/mca/`, always verifies single-open/single-close MCA regions (no tail-duplicated `LLVM-MCA-END`), hardware SIMD emission (ARM64 NEON; x86_64 SSE2 + AVX2) & instruction-count budgets, and runs cycle-accurate `llvm-mca` IPC & `Block RThroughput` floors whenever `llvm-mca` is installed.
 - **Required Verification Commands**:
   ```bash
   # 1. Full 6-layer formal + quantitative + microarchitecture + GenMC gate
@@ -89,14 +90,15 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 
 ### Layer 6 — GenMC RC11 & ARMv8 DPOR Lock-Free Weak-Memory Verification
 - **Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`) & Runner (`scripts/check-helix-genmc.sh`)**:
-  - Exhaustively model-checks 5 C11 lock-free weak-memory kernels mirroring exact production Helix memory orders under **both `--rc11` and `--arm8`** Dynamic Partial Order Reduction (auto-detecting native `genmc` or Docker `genmc/genmc:latest`, wired as step `[4c/5]` of `scripts/check-helix-formal.sh`; pass `REQUIRE_GENMC=1` to fail-closed in CI environments):
+  - Exhaustively model-checks 6 C11 lock-free weak-memory kernels mirroring exact production Helix memory orders under **both `--rc11` and `--arm8`** Dynamic Partial Order Reduction (auto-detecting native `genmc` or Docker `genmc/genmc:latest`, wired as step `[4c/5]` of `scripts/check-helix-formal.sh`; pass `REQUIRE_GENMC=1` to fail-closed in CI environments):
     1. `span_queue_dpor.c`: Green Tea `spanQueueState` (`IDLE -> SINGLE|rep -> MULTI`), `liveBitmap` (`seq_cst`), acquire-fence diff, non-atomic `scannedBitmap` race freedom, and Dekker post-release relaxed re-check (`HelixOldMark.c`, `HelixSimd.h`).
     2. `two_gear_cursor_dpor.c`: Two-Gear monotonic CAS card cursor exact-once active coverage, zero empty-region/tail reads, and non-atomic data-race freedom (`HelixYoungGC.c`, `HelixOldMark.c`).
     3. `bitmap_materialize_dpor.c`: `HelixRegion.bitmapState` (`ANCHORS_ONLY -> MATERIALIZING -> FULL`) exclusive materialization and `HelixBitmap_TestRelaxed` visibility (`HelixHeap.c`, `HelixOldMark.c`).
     4. `futex_sync_dpor.c`: Linux `g_helixResumeEpoch` / `g_helixResumeWaiters` `FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` zero-lost-wakeup and post-`EAGAIN` `stopThreads == false` visibility proof (`HelixSynchronizer.c`).
     5. `evac_abort_dpor.c`: Dual-domain striped copier quiesce Dekker protocol (`evacStripe` + `evacAbortState`) proving zero post-quiesce forwarding and race-free To-Space payload publication (`HelixCollector.c`, `HelixObject.h`).
+    6. `delta_demotion_dpor.c`: Phase 4 `workerOldMergeCards` / `workerYoungEvac` `CAS(CLEAN -> YOUNG_ONLY)` racing with mutator inline 2-instruction monotonic `store 1` write barrier (`Lower.scala`, `HelixBarrier.h`, `HelixOldEvac.c`, `HelixYoungGC.c`) plus non-vacuous Phase 4.3 `oldGroupCardSnapshot` release-acquire late-copy handoff.
   - **Gate A (Negative Self-Tests)**: Every kernel MUST fail with a recognized GenMC safety/race/assertion error under `-DHELIX_GENMC_BROKEN_MODEL=1` (rejecting Docker/compile failures as errors).
-  - **Gate B (Production Proofs)**: Every kernel MUST complete without `--unroll` truncation with `No errors were detected`, zero `Warning: Unordered writes!`, and `> 0` complete executions explored under both RC11 and ARMv8.
+  - **Gate B (Production Proofs)**: Every kernel MUST complete without `--unroll` truncation with `No errors were detected`, zero unexpected `Warning: Unordered writes!`, and `> 0` complete executions explored under both RC11 and ARMv8.
 
 ### Isolated Formal Toolchain Paths (Do Not Pollute Global Environment)
 - Lean `4.19.0`: `target/Debug/formal-tools/lean-extract/lean-4.19.0-*/bin/lean`

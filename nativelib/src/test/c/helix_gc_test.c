@@ -6078,8 +6078,8 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
         &copyElems[1100], memory_order_acquire);
     assert(healedElem != yElem);
     verifyNode(healedElem, 340002ULL);
-    assert(helixHeap.cardTable[dstCard17] == 1);
-    assert(helixHeap.oldDeltaCards[dstCard17] == 1);
+    assert(helixHeap.cardTable[dstCard17] == HELIX_CARD_YOUNG_ONLY);
+    assert(helixHeap.oldDeltaCards[dstCard17] == HELIX_CARD_CLEAN);
 
     // A2c. Young WeakRef pointing to live HELIX_CSET_OLD target (oldNode):
     // workerYoungWeakProc must evacuate oldNode and CAS-update referent!
@@ -8120,6 +8120,286 @@ static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
            (unsigned long long)mcWork);
 }
 
+// =============================================================================
+// Test 43: Phase 4 Double-Buffered Delta-to-RSet Demotion & 3-State Cards
+// =============================================================================
+static NOINLINE void test43_populateOldRegions(_Atomic(uintptr_t) *oldListRoot,
+                                               size_t numPairs) {
+    for (size_t i = 0; i < numPairs; i++) {
+        TestNode *n = allocNode(430000ULL + i);
+        ArrayHeader *payload = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 2000U, sizeof(uint8_t));
+        assert(n != NULL && payload != NULL);
+        helixStoreRef((_Atomic(uintptr_t) *)&n->next, payload);
+        ArrayHeader *ol = (ArrayHeader *)helixLoadRef(oldListRoot);
+        _Atomic(uintptr_t) *olSlots = (_Atomic(uintptr_t) *)(ol + 1);
+        helixStoreRef(&olSlots[i], n);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test43_dropThirdOldNodes(_Atomic(uintptr_t) *oldListRoot,
+                                              size_t numPairs) {
+    ArrayHeader *ol = (ArrayHeader *)helixLoadRef(oldListRoot);
+    _Atomic(uintptr_t) *olSlots = (_Atomic(uintptr_t) *)(ol + 1);
+    for (size_t i = 0; i < numPairs; i += 3U) {
+        helixStoreRef(&olSlots[i], NULL);
+    }
+}
+
+static NOINLINE void test43_wireHolderCards(_Atomic(uintptr_t) *holderRoot,
+                                            _Atomic(uintptr_t) *oldListRoot,
+                                            size_t holderCards,
+                                            size_t cardStrideSlots,
+                                            size_t numPairs) {
+    for (size_t card = 0; card < holderCards; card++) {
+        size_t slotIdx = card * cardStrideSlots;
+        if ((card & 1U) == 0U) {
+            TestNode *yNode = allocNode(440000ULL + card);
+            assert(yNode != NULL);
+            ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
+            _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(hCur + 1);
+            helixStoreRef(&hSlots[slotIdx], yNode);
+        } else {
+            // Point to surviving non-multiple-of-3 Old nodes spread across all
+            // candidate Old regions (including future groups g >= 1).
+            size_t idx = (card * 17U) % numPairs;
+            if ((idx % 3U) == 0U) {
+                idx = (idx + 1U) % numPairs;
+            }
+            ArrayHeader *olCur = (ArrayHeader *)helixLoadRef(oldListRoot);
+            _Atomic(uintptr_t) *olSlots = (_Atomic(uintptr_t) *)(olCur + 1);
+            TestNode *oTarget = (TestNode *)helixLoadRef(&olSlots[idx]);
+            assert(oTarget != NULL);
+            ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(holderRoot);
+            _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(hCur + 1);
+            helixStoreRef(&hSlots[slotIdx], oTarget);
+        }
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test_phase4_delta_to_rset_demotion(void) {
+    printf("[Test 43] Phase 4 Double-Buffered Delta-to-RSet Demotion & 3-State "
+           "Cards...\n");
+
+    // 1. Unit audit of 3-state card CAS (`HelixBarrier_MarkCardYoungOnly`) and
+    //    3-way SIMD card scan (`HelixSimd_FindNextDirtyCardTriple`).
+    uint8_t cardA[256];
+    uint8_t cardB[256];
+    uint8_t cardD[256];
+    memset(cardA, 0, sizeof(cardA));
+    memset(cardB, 0, sizeof(cardB));
+    memset(cardD, 0, sizeof(cardD));
+    HelixBarrier_MarkCardYoungOnly(cardA, 7);
+    assert(cardA[7] == HELIX_CARD_YOUNG_ONLY);
+    // Must NEVER downgrade a concurrent mutator `HELIX_CARD_DIRTY (1)` write!
+    cardA[19] = HELIX_CARD_DIRTY;
+    HelixBarrier_MarkCardYoungOnly(cardA, 19);
+    assert(cardA[19] == HELIX_CARD_DIRTY);
+
+    memset(cardA, 0, sizeof(cardA));
+    cardA[73] = HELIX_CARD_DIRTY;
+    cardB[141] = HELIX_CARD_YOUNG_ONLY;
+    cardD[219] = HELIX_CARD_DIRTY;
+    assert(HelixSimd_FindNextDirtyCardTriple(cardA, cardB, cardD, 0, 256) ==
+           73U);
+    assert(HelixSimd_FindNextDirtyCardTriple(cardA, cardB, cardD, 74, 256) ==
+           141U);
+    assert(HelixSimd_FindNextDirtyCardTriple(cardA, cardB, cardD, 142, 256) ==
+           219U);
+    assert(HelixSimd_FindNextDirtyCardTriple(cardA, cardB, cardD, 220, 256) ==
+           256U);
+
+    // 2. End-to-end multi-group Phase 4 demotion verification:
+    //    Build ~77 sparse Old regions (~67% live, forcing Hand-Over-Hand
+    //    Grouping into >= 2 groups on the 32 MB / 128-region test heap), plus
+    //    a 768 KiB (1536-card) Humongous `holderArr` holding BOTH persistent
+    //    Old->Young refs and cross-group Old->Old refs dirtied in `cardTable`
+    //    right before CollectOld.
+    _Static_assert(8U <= HELIX_MAX_GROUPS,
+                   "Test 43 requires HELIX_MAX_GROUPS >= 8");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // Synchronize test knob mutations (`tenuringThreshold`, `maxGroups`,
+    // `oldTriggerMinRegions`) strictly under `gcCycleLock` so background GC
+    // threads never race on non-atomic heap config fields or fire a proactive
+    // Old GC before Test 43's explicit `CollectOld`.
+    quiesceBgGcBegin();
+    uint8_t savedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_acquire);
+    uint32_t savedMaxGroups = helixHeap.maxGroups;
+    atomic_store_explicit(&helixHeap.tenuringThreshold,
+                          (uint8_t)HELIX_PROMOTION_AGE, memory_order_release);
+    helixHeap.maxGroups = 8U;
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    static _Atomic(uintptr_t) holderRoot;
+    static _Atomic(uintptr_t) oldListRoot;
+    atomic_store_explicit(&holderRoot, 0U, memory_order_release);
+    atomic_store_explicit(&oldListRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&holderRoot, &holderRoot + 1);
+    scalanative_GC_add_roots(&oldListRoot, &oldListRoot + 1);
+
+    const size_t cardStrideSlots = HELIX_CARD_SIZE / sizeof(uintptr_t);
+    const size_t holderCards = 1536U;
+    const size_t holderSlots = holderCards * cardStrideSlots;
+    test42_allocObjArray(&holderRoot, holderSlots);
+
+    const size_t numPairs = 9600U;
+    test42_allocObjArray(&oldListRoot, numPairs);
+    test43_populateOldRegions(&oldListRoot, numPairs);
+
+    // Promote all 9,600 nodes + 2 KB payloads (~19 MB = ~77 Old regions) into
+    // Old regions until `youngRegionCount == 0` so no leftover Young regions
+    // trigger a pre-group Young GC during CollectOld, then drop every 3rd entry
+    // so ~77 Old regions sit at ~67% live density (~51 live regions vs <= 45
+    // free regions -> forces Hand-Over-Hand Grouping into >= 2 groups
+    // deterministically in ST & MT!).
+    for (int c = 0; c < 12; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+        if (atomic_load_explicit(&helixHeap.youngRegionCount,
+                                 memory_order_acquire) == 0U) {
+            break;
+        }
+    }
+    assert(atomic_load_explicit(&helixHeap.oldRegionCount,
+                                memory_order_acquire) >= 40U);
+    assert(atomic_load_explicit(&helixHeap.youngRegionCount,
+                                memory_order_acquire) == 0U);
+    test43_dropThirdOldNodes(&oldListRoot, numPairs);
+
+    // Clear any stale async GC flags before wiring fresh Young & Old refs into
+    // `holderArr` (which allocates only ~64 KiB = 1 Young region, well below
+    // Young GC trigger thresholds so `yNode` stays Young throughout
+    // CollectOld).
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+
+    // Wire fresh Young & Old refs into `holderArr` OUTSIDE `quiesceBgGcBegin`
+    // (never allocate while holding `gcCycleLock`), and assert neither a
+    // Young GC nor a background Old GC intervened before our `CollectOld`.
+    uint64_t ygcBeforeWire =
+        atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+    uint64_t oldBeforeWire =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    test43_wireHolderCards(&holderRoot, &oldListRoot, holderCards,
+                           cardStrideSlots, numPairs);
+    assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                memory_order_acquire) == ygcBeforeWire);
+    assert(atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire) ==
+           oldBeforeWire);
+    scrubStackFrame();
+
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                memory_order_acquire) == ygcBeforeWire);
+
+    // Read `groupPlan.groupCount`, restore test config knobs, check auxiliary
+    // card-table zero-invariants, and directly verify `YOUNG_ONLY (2)` card
+    // demotion strictly under `gcCycleLock` (100% TSan race-free).
+    quiesceBgGcBegin();
+    uint32_t gCount = helixHeap.groupPlan.groupCount;
+    helixHeap.maxGroups = savedMaxGroups;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
+    uint64_t g0Delta = atomic_load_explicit(
+        &helixHeap.lastOldGroupDeltaScans[0], memory_order_acquire);
+    uint64_t laterDeltaSum = 0ULL;
+    for (uint32_t g = 1; g < gCount && g < HELIX_MAX_GROUPS; g++) {
+        laterDeltaSum += atomic_load_explicit(
+            &helixHeap.lastOldGroupDeltaScans[g], memory_order_acquire);
+    }
+    uint64_t demotedEdges = atomic_load_explicit(
+        &helixHeap.lastOldGroupDemotedEdges, memory_order_acquire);
+
+    // Non-vacuous multi-group verification: Group 0 scanned the pre-Group-0
+    // dirty cards, demoted future-group edges (`demotedEdges > 0`), and
+    // subsequent groups did NOT rescan the quiet YOUNG_ONLY cards (eliminating
+    // O(G * |DeltaCards|) amplification).
+    assert(gCount >= 2U);
+    assert(g0Delta >= holderCards / 2U);
+    assert(demotedEdges > 0ULL);
+    assert(laterDeltaSum < g0Delta);
+
+    // Auxiliary Old Phase 4 card buffers must satisfy strict zero-invariants!
+    size_t commCards = HelixHeap_CommittedCards(&helixHeap);
+    for (size_t c = 0; c < commCards; c++) {
+        assert(helixHeap.oldGroupDeltaSnap[c] == HELIX_CARD_CLEAN);
+        assert(helixHeap.oldGroupCardSnapshot[c] == HELIX_CARD_CLEAN);
+        assert(helixHeap.oldGroupDrainCards[c] == HELIX_CARD_CLEAN);
+    }
+
+    // Directly verify end-to-end 3-state card demotion: even cards of
+    // `holderArr` (which carry persistent Old->Young refs and saw no mutator
+    // writes after CollectOld began) must now be `HELIX_CARD_YOUNG_ONLY (2)`.
+    {
+        ArrayHeader *hSnap = (ArrayHeader *)helixLoadRef(&holderRoot);
+        _Atomic(uintptr_t) *hSnapSlots = (_Atomic(uintptr_t) *)(hSnap + 1);
+        for (size_t card = 0; card < holderCards; card += 2U) {
+            size_t cIdx = HelixHeap_CardIndex(
+                &helixHeap, (uintptr_t)&hSnapSlots[card * cardStrideSlots]);
+            assert(helixHeap.cardTable[cIdx] == HELIX_CARD_YOUNG_ONLY);
+        }
+    }
+    quiesceBgGcEnd();
+
+    // Verify 100% of Old->Young cards (demoted to `HELIX_CARD_YOUNG_ONLY = 2`)
+    // are still preserved across a subsequent Young GC, AND 100% of cross-group
+    // Old->Old pointers survived multi-group evacuation with zero dangling
+    // refs!
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(&holderRoot);
+    _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(hCur + 1);
+    for (size_t card = 0; card < holderCards; card++) {
+        size_t slotIdx = card * cardStrideSlots;
+        TestNode *n = (TestNode *)helixLoadRef(&hSlots[slotIdx]);
+        if ((card & 1U) == 0U) {
+            verifyNode(n, 440000ULL + card);
+        } else {
+            size_t idx = (card * 17U) % numPairs;
+            if ((idx % 3U) == 0U) {
+                idx = (idx + 1U) % numPairs;
+            }
+            verifyNode(n, 430000ULL + idx);
+        }
+    }
+    ArrayHeader *olCur = (ArrayHeader *)helixLoadRef(&oldListRoot);
+    _Atomic(uintptr_t) *olSlots = (_Atomic(uintptr_t) *)(olCur + 1);
+    for (size_t i = 0; i < numPairs; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&olSlots[i]);
+        if ((i % 3U) == 0U) {
+            assert(n == NULL);
+        } else {
+            verifyNode(n, 430000ULL + i);
+            ArrayHeader *p =
+                (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)&n->next);
+            assert(p != NULL && p->length == 2000U);
+        }
+    }
+
+    atomic_store_explicit(&holderRoot, 0U, memory_order_release);
+    atomic_store_explicit(&oldListRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&oldListRoot, &oldListRoot + 1);
+    scalanative_GC_remove_roots(&holderRoot, &holderRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  PASS (groups=%u, G0_deltaCards=%llu, G1..G%u_deltaCards=%llu, "
+           "demotedEdges=%llu, 100%% Old->Young & cross-group refs intact)\n",
+           gCount, (unsigned long long)g0Delta, gCount > 0 ? gCount - 1U : 0U,
+           (unsigned long long)laterDeltaSum, (unsigned long long)demotedEdges);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -8200,6 +8480,7 @@ int main(void) {
     test_dynamic_tenuring_and_adaptive_tlab();
     test_full_stw_pin_aware_sweep_and_recycled_gaps();
     test_worker_slot_skew_oracle_and_cache_line_audit();
+    test_phase4_delta_to_rset_demotion();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

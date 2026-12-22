@@ -240,6 +240,8 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
     }
     commitCardRegionRange(heap, heap->oldDeltaCards, startRegion, regionCount,
                           sizeof(uint8_t), "old delta cards");
+    commitCardRegionRange(heap, heap->oldGroupDeltaSnap, startRegion,
+                          regionCount, sizeof(uint8_t), "old group delta snap");
     commitCardRegionRange(heap, heap->oldGroupDrainCards, startRegion,
                           regionCount, sizeof(uint8_t),
                           "old group drain cards");
@@ -300,6 +302,8 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
 
         heap->oldDeltaCards = (uint8_t *)reserveMetadataOrExit(
             heap->cardCount, "old delta cards");
+        heap->oldGroupDeltaSnap = (uint8_t *)reserveMetadataOrExit(
+            heap->cardCount, "old group delta snap");
         heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
             heap->cardCount, "old group drain cards");
         heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
@@ -1072,6 +1076,14 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                     if (heap->oldDeltaCards[c] != 0) {
                         heap->cardTable[c] = 1;
                         heap->oldDeltaCards[c] = 0;
+                    }
+                }
+            }
+            if (heap->oldGroupDeltaSnap != NULL) {
+                for (size_t c = 0; c < activeCards; c++) {
+                    if (heap->oldGroupDeltaSnap[c] != 0) {
+                        heap->cardTable[c] = 1;
+                        heap->oldGroupDeltaSnap[c] = 0;
                     }
                 }
             }
@@ -1918,6 +1930,9 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     }
     if (heap->oldDeltaCards != NULL) {
         memset(&heap->oldDeltaCards[startCard], 0, cardsPerRegion);
+    }
+    if (heap->oldGroupDeltaSnap != NULL) {
+        memset(&heap->oldGroupDeltaSnap[startCard], 0, cardsPerRegion);
     }
     if (UNLIKELY(clearOldTables)) {
         if (heap->liveBitmap.words != NULL) {
