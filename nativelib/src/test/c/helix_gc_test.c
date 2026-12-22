@@ -8228,6 +8228,42 @@ static NOINLINE void test42_populateYoungBatch(_Atomic(uintptr_t) *anchorRoot,
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 }
 
+static NOINLINE void
+test42_buildSingleRootYoungTree(_Atomic(uintptr_t) *singleRootHolder) {
+    // 3-level Young fanout reachable strictly from 1 Old card slot:
+    // 1 Object[32] -> 32 Object[16] non-leaf branches -> 512 byte[4096] leaves
+    // (~2.1 MB total) so HelixLocalStack_ShareHalf + youngEvacWorkingWorkers
+    // rendezvous must fan out the 32 non-leaf branches across parallel workers.
+    ArrayHeader *fanout = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 32U, sizeof(uintptr_t));
+    assert(fanout != NULL);
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(singleRootHolder);
+    _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(holder + 1);
+    helixStoreRef(&hSlots[0], fanout);
+    for (size_t i = 0; i < 32U; i++) {
+        ArrayHeader *branch = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 16U, sizeof(uintptr_t));
+        assert(branch != NULL);
+        ArrayHeader *hCur = (ArrayHeader *)helixLoadRef(singleRootHolder);
+        ArrayHeader *fCur =
+            (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)(hCur + 1));
+        _Atomic(uintptr_t) *fSlots = (_Atomic(uintptr_t) *)(fCur + 1);
+        helixStoreRef(&fSlots[i], branch);
+        for (size_t j = 0; j < 16U; j++) {
+            void *leaf = scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+            assert(leaf != NULL);
+            hCur = (ArrayHeader *)helixLoadRef(singleRootHolder);
+            fCur =
+                (ArrayHeader *)helixLoadRef((_Atomic(uintptr_t) *)(hCur + 1));
+            ArrayHeader *bCur = (ArrayHeader *)helixLoadRef(
+                &((_Atomic(uintptr_t) *)(fCur + 1))[i]);
+            _Atomic(uintptr_t) *bSlots = (_Atomic(uintptr_t) *)(bCur + 1);
+            helixStoreRef(&bSlots[j], leaf);
+        }
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
 static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     printf("[Test 42] Full-Phase HelixWorkerMetrics Skew Oracle & Cache-Line "
            "Isolation Audit...\n");
@@ -8241,6 +8277,7 @@ static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     assert((sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U);
     assert((sizeof(HelixEvacCopierStripe) % HELIX_CACHE_LINE_SIZE) == 0U);
     assert((HELIX_CARD_FINE_BATCH % 64U) == 0U);
+    assert(HELIX_CARD_CSET_CLEAR_BATCH == 8192U);
 
     assert((offsetof(HelixHeap, activeYoungPool) % HELIX_CACHE_LINE_SIZE) ==
            0U);
@@ -8257,6 +8294,11 @@ static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
 
     assert((offsetof(HelixHeap, oldMarkWorkingWorkers) %
             HELIX_CACHE_LINE_SIZE) == 0U);
+    assert((offsetof(HelixHeap, youngEvacWorkingWorkers) %
+            HELIX_CACHE_LINE_SIZE) == 0U);
+    assert(offsetof(HelixHeap, youngEvacWorkingWorkers) -
+               offsetof(HelixHeap, oldMarkWorkingWorkers) >=
+           HELIX_CACHE_LINE_SIZE);
     assert((offsetof(HelixHeap, taskCursor) % HELIX_CACHE_LINE_SIZE) == 0U);
     assert((offsetof(HelixHeap, oldPhase4Cursor) % HELIX_CACHE_LINE_SIZE) ==
            0U);
@@ -8470,12 +8512,97 @@ static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     scrubStackFrame();
     HelixCollector_CollectFullSTW(&helixHeap, true, false);
 
+    // Verify concentrated single-root deep Young graph evacuation fans out
+    // across parallel GC workers via HelixLocalStack_ShareHalf +
+    // youngEvacWorkingWorkers rendezvous (strictly seeded by 1 dirty Old card,
+    // bytesIF <= 2.50, zero skew).
+    uint64_t srWork = 0ULL;
+    uint32_t srBytesIF = 1000U;
+    {
+        static _Atomic(uintptr_t) singleRootHolder = 0;
+        scalanative_GC_add_roots(&singleRootHolder, &singleRootHolder + 1);
+        test42_allocObjArray(&singleRootHolder, 1U);
+        scrubStackFrame();
+        // Promote/tenure singleRootHolder into Old, then run 1 dummy Young GC
+        // (csetCount >= 1) to swap & clear its in-place tenuring dirty cards so
+        // ONLY 1 dirty card seeds the entire 2.1 MB Young tree.
+        for (int p = 0; p < HELIX_PROMOTION_AGE + 1; p++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        (void)allocNode(428888ULL);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        {
+            Object *holderObj = helixLoadRef(&singleRootHolder);
+            uint32_t holderR =
+                HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holderObj);
+            assert(atomic_load_explicit(&helixHeap.regions[holderR].state,
+                                        memory_order_acquire) ==
+                   HELIX_REGION_OLD);
+        }
+        quiesceBgGcBegin();
+        test42_buildSingleRootYoungTree(&singleRootHolder);
+        // Reset skew report & pending bg flags before measured CollectYoung so
+        // metrics strictly reflect this single-root Young evacuation.
+        atomic_store_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC].lastWorkTotal,
+            0ULL, memory_order_release);
+        atomic_store_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC].lastBytesTotal,
+            0ULL, memory_order_release);
+        atomic_store_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC].lastWorkerCount,
+            0U, memory_order_release);
+        atomic_store_explicit(&helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC]
+                                   .lastBytesImbalancePermille,
+                              0U, memory_order_release);
+        atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_release);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        srWork = atomic_load_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC].lastWorkTotal,
+            memory_order_acquire);
+        uint64_t srBytes = atomic_load_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC].lastBytesTotal,
+            memory_order_acquire);
+        uint32_t srWorkers = atomic_load_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC].lastWorkerCount,
+            memory_order_acquire);
+        srBytesIF = atomic_load_explicit(
+            &helixHeap.taskSkewReports[HELIX_TASK_YOUNG_EVAC]
+                 .lastBytesImbalancePermille,
+            memory_order_acquire);
+        uint32_t srPinned = atomic_load_explicit(
+            &helixHeap.lastYoungPinnedRegions, memory_order_acquire);
+        if (srPinned == 0U) {
+            assert(srWork >= 1ULL && srWork <= 4ULL);
+        }
+        assert(srBytes >= 1500000ULL);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        if (helixHeap.normalGcThreads >= 2) {
+            assert(srWorkers >= 2U);
+            assert(srBytesIF <= 2500U);
+        }
+#endif
+        atomic_store_explicit(&singleRootHolder, 0U, memory_order_release);
+        scalanative_GC_remove_roots(&singleRootHolder, &singleRootHolder + 1);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
     printf("  PASS (cache-line=%uB isolated pools/cursors/metrics; Young "
-           "w=%u work=%llu/bytes=%llu IF=%.2f/%.2f; OldMark w=%u work=%llu "
-           "IF=%.2f; RSet=%llu Evac=%llu UpdRef=%llu Merge=%llu)\n",
+           "w=%u work=%llu/bytes=%llu IF=%.2f/%.2f; 1-card tree cards=%llu "
+           "bytesIF=%.2f; OldMark w=%u work=%llu IF=%.2f; RSet=%llu Evac=%llu "
+           "UpdRef=%llu Merge=%llu)\n",
            (unsigned)HELIX_CACHE_LINE_SIZE, yWorkers, (unsigned long long)yWork,
            (unsigned long long)yBytes, (double)yWorkIF / 1000.0,
-           (double)yBytesIF / 1000.0, omWorkers, (unsigned long long)omWork,
+           (double)yBytesIF / 1000.0, (unsigned long long)srWork,
+           (double)srBytesIF / 1000.0, omWorkers, (unsigned long long)omWork,
            (double)omWorkIF / 1000.0, (unsigned long long)rsetWork,
            (unsigned long long)oeWork, (unsigned long long)urWork,
            (unsigned long long)mcWork);
@@ -9608,6 +9735,42 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
     free(raceStack);
     free(extraBuf);
     free(sleepStacks);
+
+    // Verify tiny 8-byte customRoots (512 global singletons = 4 KiB total) with
+    // minimal specialObjects do NOT wake idle STW helper threads (Roofline
+    // 128 KiB wakeup gate keeps Init-Young STW single-threaded on tiny root
+    // sets even when multi-worker STW pool is active, as proved by stwWorkers
+    // >= 2 above).
+    {
+        static _Atomic(uintptr_t) tinyGlobals[512];
+        assert(helixHeap.specialObjectCount < 16U);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        if (helixHeap.normalGcThreads >= 2) {
+            assert(stwWorkers >= 2U);
+        }
+#endif
+        quiesceBgGcBegin();
+        for (size_t i = 0; i < 512U; i++) {
+            atomic_store_explicit(&tinyGlobals[i], 0U, memory_order_relaxed);
+            scalanative_GC_add_roots(&tinyGlobals[i], &tinyGlobals[i] + 1);
+        }
+        test44_allocFreshUnpinnedYoungDummy(449901ULL);
+        atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                              memory_order_release);
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_release);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        uint32_t tinyStwWorkers = atomic_load_explicit(
+            &helixHeap.lastStwRootWorkers, memory_order_acquire);
+        assert(tinyStwWorkers == 1U);
+        for (size_t i = 0; i < 512U; i++) {
+            scalanative_GC_remove_roots(&tinyGlobals[i], &tinyGlobals[i] + 1);
+        }
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
 
     printf("  PASS (stwWorkers=%u vtTraceW=%u, yg1Calls=%llu/skip=%llu -> "
            "yg2Calls=%llu/skip=%llu, postFullRescan=%llu -> reSkip=%llu, "

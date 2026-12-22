@@ -256,6 +256,13 @@ typedef struct HelixDeferredCardRange {
 
 void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     helix_resetWorkerPlabs(heap);
+    const bool isParallel =
+        (workerId != HELIX_WORKER_ID_FALLBACK &&
+         atomic_load_explicit(&heap->taskHasHelpers, memory_order_acquire));
+    if (isParallel) {
+        atomic_fetch_add_explicit(&heap->youngEvacWorkingWorkers, 1,
+                                  memory_order_acq_rel);
+    }
     bool oldActive =
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     bool oldGroupActive =
@@ -317,7 +324,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     bool includeSoftCards =
         !atomic_load_explicit(&heap->clearSoftReferences, memory_order_acquire);
     size_t localDirtyCardsScanned = 0U;
-    uint64_t localCursorCasRetries = 0ULL;
+    uint64_t localStallSpins = 0ULL;
 
     for (;;) {
         size_t cur =
@@ -404,7 +411,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         if (!atomic_compare_exchange_weak_explicit(
                 &heap->youngCardCursor, &cur, scanEnd, memory_order_relaxed,
                 memory_order_relaxed)) {
-            localCursorCasRetries++;
+            localStallSpins++;
             continue;
         }
 
@@ -585,114 +592,19 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             c++;
         }
         }
-    }
-
-    // Step 2: Parallel drain of single-phase mark-and-copy work queue.
-    // Running before deferred card ranges overlaps root evacuation with any
-    // in-flight region bitmap materialization on another worker.
-    Object *obj;
-    while ((obj = (Object *)HelixLocalStack_Pop(&local)) != NULL) {
-        obj = HelixObject_ResolveForwarded(obj);
-        if (!HelixHeap_ContainsPtr(heap, obj))
-            continue;
-        uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-        HelixRegionState objSt = (HelixRegionState)atomic_load_explicit(
-            &heap->regions[objRIdx].state, memory_order_relaxed);
-        bool objNeedsCard = (objSt == HELIX_REGION_OLD ||
-                             objSt == HELIX_REGION_HUMONGOUS_START);
-        YoungSlotCtx sctx = {false,
-                             false,
-                             objNeedsCard,
-                             SIZE_MAX,
-                             oldActive,
-                             oldGroupActive,
-                             oldMarking,
-                             &local,
-                             &youngWeakStack,
-                             &stats,
-                             oldMarking ? &coOldStack : NULL,
-                             oldMarking ? &coOldWeakStack : NULL,
-                             oldMarking ? &coOldSpans : NULL,
-                             youngPlab,
-                             oldPlab};
-        bool includeSoft = !helix_shouldDeferReferenceKind(
-            heap, HelixObject_SafeReferenceKind(obj));
-        visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
-                                     HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                     &sctx);
-    }
-
-    // Step 2b: Process any locally deferred card ranges (regions should now
-    // be materialized) and drain newly discovered evacuees.
-    if (UNLIKELY(deferredCount > 0)) {
-        for (size_t di = 0; di < deferredCount; di++) {
-            size_t dStart = deferred[di].start;
-            size_t dEnd = deferred[di].end;
-            for (size_t c = dStart; c < dEnd; c++) {
-                uint8_t snapVal = heap->cardSnapshot[c];
-                if (snapVal == HELIX_CARD_CLEAN &&
-                    (oldGroupSnap == NULL || oldGroupSnap[c] == 0))
-                    continue;
-                if (snapVal != HELIX_CARD_CLEAN) {
-                    heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
-                    if (UNLIKELY(oldActive && snapVal == HELIX_CARD_DIRTY)) {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                            HELIX_CARD_DIRTY, memory_order_release);
-                    }
-                }
-                uintptr_t cardStart = HelixHeap_AddrForCard(heap, c);
-                uint32_t rIdx = HelixHeap_RegionIndex(heap, cardStart);
-                if (rIdx >= committed)
-                    continue;
-                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-                    &heap->regions[rIdx].state, memory_order_acquire);
-                if (HelixRegion_IsInactiveState(st) ||
-                    heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
-                    continue;
-                }
-                if (UNLIKELY(atomic_load_explicit(
-                                 &heap->regions[rIdx].bitmapState,
-                                 memory_order_acquire) != HELIX_BM_FULL)) {
-                    HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
-                }
-                YoungSlotCtx sctx = {false,
-                                     false,
-                                     false,
-                                     SIZE_MAX,
-                                     oldActive,
-                                     oldGroupActive,
-                                     oldMarking,
-                                     &local,
-                                     &youngWeakStack,
-                                     &stats,
-                                     oldMarking ? &coOldStack : NULL,
-                                     oldMarking ? &coOldWeakStack : NULL,
-                                     oldMarking ? &coOldSpans : NULL,
-                                     youngPlab,
-                                     oldPlab};
-                scanCardPreciseSlots(heap, c, 0, includeSoftCards,
-                                     HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
-                                     &sctx);
-                if (UNLIKELY(sctx.keepOldDeltaDirty &&
-                             st != HELIX_REGION_YOUNG &&
-                             st != HELIX_REGION_YOUNG_SURVIVOR)) {
-                    atomic_store_explicit(
-                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
-                        HELIX_CARD_DIRTY, memory_order_release);
-                }
-                if (sctx.keepCardDirty) {
-                    if (UNLIKELY(oldActive)) {
-                        HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
-                    } else {
-                        atomic_store_explicit(
-                            (_Atomic(uint8_t) *)&heap->cardTable[c],
-                            HELIX_CARD_DIRTY, memory_order_release);
-                    }
-                }
-                localDirtyCardsScanned++;
-            }
+        if (isParallel) {
+            HelixLocalStack_ShareHalf(&local);
         }
+    }
+
+    // Step 2 + Step 2b + parallel termination rendezvous:
+    // Drain thread-local & shared Young evacuation work queues with O(log P)
+    // half-chunk sharing (`HelixLocalStack_ShareHalf`) so concentrated root
+    // graphs fan out evenly across all GC workers, interleave any locally
+    // deferred card ranges once their bitmaps materialize, and stay alive in
+    // `youngEvacWorkingWorkers` while sibling workers are still sharing work.
+    for (;;) {
+        Object *obj;
         while ((obj = (Object *)HelixLocalStack_Pop(&local)) != NULL) {
             obj = HelixObject_ResolveForwarded(obj);
             if (!HelixHeap_ContainsPtr(heap, obj))
@@ -722,10 +634,131 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
                                          HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
                                          &sctx);
+            if (isParallel) {
+                HelixLocalStack_ShareHalf(&local);
+            }
         }
-        if (deferred != deferredStack) {
-            free(deferred);
+
+        if (UNLIKELY(deferredCount > 0)) {
+            for (size_t di = 0; di < deferredCount; di++) {
+                size_t dStart = deferred[di].start;
+                size_t dEnd = deferred[di].end;
+                for (size_t c = dStart; c < dEnd; c++) {
+                    uint8_t snapVal = heap->cardSnapshot[c];
+                    if (snapVal == HELIX_CARD_CLEAN &&
+                        (oldGroupSnap == NULL || oldGroupSnap[c] == 0))
+                        continue;
+                    if (snapVal != HELIX_CARD_CLEAN) {
+                        heap->cardSnapshot[c] = HELIX_CARD_CLEAN;
+                        if (UNLIKELY(oldActive &&
+                                     snapVal == HELIX_CARD_DIRTY)) {
+                            atomic_store_explicit(
+                                (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                                HELIX_CARD_DIRTY, memory_order_release);
+                        }
+                    }
+                    uintptr_t cardStart = HelixHeap_AddrForCard(heap, c);
+                    uint32_t rIdx = HelixHeap_RegionIndex(heap, cardStart);
+                    if (rIdx >= committed)
+                        continue;
+                    HelixRegionState st =
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[rIdx].state, memory_order_acquire);
+                    if (HelixRegion_IsInactiveState(st) ||
+                        heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
+                        continue;
+                    }
+                    if (UNLIKELY(atomic_load_explicit(
+                                     &heap->regions[rIdx].bitmapState,
+                                     memory_order_acquire) != HELIX_BM_FULL)) {
+                        HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+                    }
+                    YoungSlotCtx sctx = {false,
+                                         false,
+                                         false,
+                                         SIZE_MAX,
+                                         oldActive,
+                                         oldGroupActive,
+                                         oldMarking,
+                                         &local,
+                                         &youngWeakStack,
+                                         &stats,
+                                         oldMarking ? &coOldStack : NULL,
+                                         oldMarking ? &coOldWeakStack : NULL,
+                                         oldMarking ? &coOldSpans : NULL,
+                                         youngPlab,
+                                         oldPlab};
+                    scanCardPreciseSlots(heap, c, 0, includeSoftCards,
+                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
+                                         &sctx);
+                    if (UNLIKELY(sctx.keepOldDeltaDirty &&
+                                 st != HELIX_REGION_YOUNG &&
+                                 st != HELIX_REGION_YOUNG_SURVIVOR)) {
+                        atomic_store_explicit(
+                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                            HELIX_CARD_DIRTY, memory_order_release);
+                    }
+                    if (sctx.keepCardDirty) {
+                        if (UNLIKELY(oldActive)) {
+                            HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
+                        } else {
+                            atomic_store_explicit(
+                                (_Atomic(uint8_t) *)&heap->cardTable[c],
+                                HELIX_CARD_DIRTY, memory_order_release);
+                        }
+                    }
+                    localDirtyCardsScanned++;
+                }
+                if (isParallel) {
+                    HelixLocalStack_ShareHalf(&local);
+                }
+            }
+            deferredCount = 0;
+            continue;
         }
+
+        if (!isParallel) {
+            break;
+        }
+        HelixLocalStack_Flush(&local);
+        if (HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) > 0U) {
+            continue;
+        }
+
+        atomic_fetch_sub_explicit(&heap->youngEvacWorkingWorkers, 1,
+                                  memory_order_acq_rel);
+        bool resumed = false;
+        for (;;) {
+            if (HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) > 0U) {
+                atomic_fetch_add_explicit(&heap->youngEvacWorkingWorkers, 1,
+                                          memory_order_acq_rel);
+                resumed = true;
+                break;
+            }
+            if (atomic_load_explicit(&heap->youngEvacWorkingWorkers,
+                                     memory_order_acquire) == 0) {
+                if (HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) == 0U) {
+                    break;
+                }
+                atomic_fetch_add_explicit(&heap->youngEvacWorkingWorkers, 1,
+                                          memory_order_acq_rel);
+                resumed = true;
+                break;
+            }
+            localStallSpins++;
+            if ((localStallSpins & 255U) == 255U) {
+                thread_yield();
+            } else {
+                Helix_CpuPause();
+            }
+        }
+        if (!resumed) {
+            break;
+        }
+    }
+
+    if (deferred != deferredStack) {
+        free(deferred);
     }
 
     HelixLocalStack_Flush(&local);
@@ -745,9 +778,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_store_explicit(&heap->youngWorkerCardsScanned[workerId],
                               localDirtyCardsScanned, memory_order_release);
     }
-    HelixHeap_RecordWorkerMetrics(
-        heap, workerId, (uint64_t)localDirtyCardsScanned,
-        (uint64_t)stats.copiedBytes, localCursorCasRetries);
+    HelixHeap_RecordWorkerMetrics(heap, workerId,
+                                  (uint64_t)localDirtyCardsScanned,
+                                  (uint64_t)stats.copiedBytes, localStallSpins);
     helix_resetWorkerPlabs(heap);
 }
 

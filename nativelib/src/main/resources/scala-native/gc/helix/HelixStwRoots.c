@@ -395,17 +395,22 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     }
 
     // 2. Steal custom root ranges lock-free (coordinator holds
-    // customRoots.lock).
+    // customRoots.lock). Weight custom roots by scanned byte span (8 KiB/unit,
+    // matching mutator stack scale) so hundreds of tiny 8-byte global
+    // singletons do not distort workIF.
+    size_t localCustomBytes = 0U;
     HelixRootNode *rootNode;
     while ((rootNode = stealNextCustomRoot(&st->customRootCursor)) != NULL) {
         if (rootNode->high > rootNode->low) {
-            size_t words =
-                ((uintptr_t)rootNode->high - (uintptr_t)rootNode->low) /
-                sizeof(word_t);
+            size_t bytes = (uintptr_t)rootNode->high - (uintptr_t)rootNode->low;
+            size_t words = bytes / sizeof(word_t);
             HelixRoots_ScanConservativeRange(&ctx, (word_t **)rootNode->low,
                                              words, sizeof(word_t));
+            localCustomBytes += bytes;
         }
-        localWorkUnits++;
+    }
+    if (localCustomBytes > 0U) {
+        localWorkUnits += (uint64_t)((localCustomBytes + 8191U) / 8192U);
     }
 
     // 3. Steal specialObjects (BlobArrays & SuspendedStacks VT stacks) in
@@ -491,9 +496,13 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
 
     mutex_lock(&heap->customRoots.lock);
     size_t customCount = 0U;
+    size_t customBytes = 0U;
     for (HelixRootNode *it = heap->customRoots.head; it != NULL;
          it = it->next) {
         customCount++;
+        if (it->high > it->low) {
+            customBytes += (uintptr_t)it->high - (uintptr_t)it->low;
+        }
     }
     if (scanSpecials) {
         mutex_lock(&heap->specialObjectsLock);
@@ -519,7 +528,21 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
         scanSpecials ? ((specialCount + HELIX_STW_SPECIAL_BATCH - 1U) /
                         HELIX_STW_SPECIAL_BATCH)
                      : 0U;
-    size_t workUnits = mutatorCount + specialBatches + customCount;
+    // Roofline STW wakeup gate: 1 worker scans ~128 KiB of root slots in
+    // ~30-40 us (matching OS condvar wakeup latency). Weight mutator stacks
+    // (~8 KiB each), specialObjects (~4 KiB each), and exact customRoots byte
+    // spans so ~500 tiny 8-byte global singletons (~4 KiB) do not wake idle
+    // STW helpers for ~15 us of work.
+    size_t estScanBytes =
+        mutatorCount * 8192U + specialCount * 4096U + customBytes;
+    size_t workUnits = (estScanBytes + 131071U) / 131072U;
+    size_t maxStealable = mutatorCount + specialBatches + customCount;
+    if (workUnits > maxStealable) {
+        workUnits = maxStealable;
+    }
+    if (workUnits == 0U && maxStealable > 0U) {
+        workUnits = 1U;
+    }
 
     atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
                           memory_order_release);

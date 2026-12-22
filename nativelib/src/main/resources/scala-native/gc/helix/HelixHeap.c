@@ -927,11 +927,13 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->oldMarkActiveWorkers = 0;
     heap->oldMarkPausedWorkers = 0;
     atomic_init(&heap->oldMarkWorkingWorkers, 0);
+    atomic_init(&heap->youngEvacWorkingWorkers, 0);
     atomic_init(&heap->taskCursor, 0);
     atomic_init(&heap->oldPhase4Cursor, 0);
     atomic_init(&heap->youngCardCursor, 0);
     heap->youngCardLimit = 0;
     heap->youngEvacWorkUnits = 0U;
+    atomic_init(&heap->taskHasHelpers, false);
     memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
     for (int t = 0; t < HELIX_TASK_COUNT; t++) {
         atomic_init(&heap->taskSkewReports[t].lastWorkTotal, 0ULL);
@@ -1066,6 +1068,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     mutex_init(&heap->oldLvbCopyQueue.lock);
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
+                          memory_order_relaxed);
 
     helix_mutex_init(&heap->workerLock);
     helix_cond_init(&heap->workerWakeCond);
@@ -1080,6 +1084,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     heap->maxTargetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
     heap->completedWorkersForTask = 0;
+    atomic_store_explicit(&heap->taskHasHelpers, false, memory_order_relaxed);
     memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
     for (int t = 0; t < HELIX_TASK_COUNT; t++) {
         atomic_store_explicit(&heap->taskSkewReports[t].lastWorkTotal, 0ULL,

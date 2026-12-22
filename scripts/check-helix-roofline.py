@@ -383,6 +383,7 @@ int main(void) {
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
     PROBE_FIELD(oldMarkWorkingWorkers);
+    PROBE_FIELD(youngEvacWorkingWorkers);
     PROBE_FIELD(taskCursor);
     PROBE_FIELD(oldPhase4Cursor);
     PROBE_FIELD(youngCardCursor);

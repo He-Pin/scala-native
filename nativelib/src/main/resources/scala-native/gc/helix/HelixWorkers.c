@@ -797,6 +797,8 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
 
     if (desired <= 1) {
         heap->lastTaskWorkerCount = 1;
+        atomic_store_explicit(&heap->taskHasHelpers, false,
+                              memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
@@ -815,6 +817,8 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
 
     if (bgWorkers <= 0) {
         heap->lastTaskWorkerCount = 1;
+        atomic_store_explicit(&heap->taskHasHelpers, false,
+                              memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
@@ -834,6 +838,7 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     // clean, cache-line-isolated slot disjoint from
     // HELIX_WORKER_ID_COORDINATOR.
     memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
+    atomic_store_explicit(&heap->taskHasHelpers, true, memory_order_release);
 
     helix_mutex_lock(&heap->workerLock);
     heap->activeTask = (int)task;
@@ -907,6 +912,8 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
         }
     }
     if (bgWorkers <= 0) {
+        atomic_store_explicit(&heap->taskHasHelpers, false,
+                              memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
@@ -922,6 +929,7 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
     // Clear workerMetrics before waking helpers (taskDispatchLock is held, so
     // no other parallel phase can write workerMetrics concurrently).
     memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
+    atomic_store_explicit(&heap->taskHasHelpers, true, memory_order_release);
 
     helix_mutex_lock(&heap->workerLock);
     heap->activeTask = (int)task;
@@ -981,6 +989,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
     heap->youngEvacWorkUnits = csetCount + pinnedYoungCount;
     atomic_store_explicit(&heap->youngCardCursor, 0, memory_order_release);
     if (mutex_tryLock(&heap->taskDispatchLock)) {
+        atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
+                              memory_order_release);
         for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
             atomic_store_explicit(&heap->youngWorkerCardsScanned[w], 0U,
                                   memory_order_relaxed);

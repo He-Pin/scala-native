@@ -417,6 +417,7 @@ typedef struct HelixHeap {
     int maxTargetWorkersForTask;
     int runningWorkersForTask;
     int completedWorkersForTask;
+    atomic_bool taskHasHelpers;
     HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
     thread_t workerThreads[HELIX_MAX_GC_THREADS];
     // Dual-domain cache-line-striped TryInstallForwarding presence counters
@@ -438,9 +439,11 @@ typedef struct HelixHeap {
     atomic_bool oldMarkPauseRequested;
     int oldMarkActiveWorkers;
     int oldMarkPausedWorkers;
-    // Active worker rendezvous counter for parallel Old/Full marking so
-    // sibling workers stay alive while initial root objects fan out spans.
+    // Active worker rendezvous counters for parallel Old/Full marking and
+    // parallel Young evacuation so sibling workers stay alive while initial
+    // root objects fan out spans / shared half-chunks.
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int oldMarkWorkingWorkers;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int youngEvacWorkingWorkers;
 
     // Cache-line isolated 64-bit parallel work cursors (supporting multi-TB
     // card counts without 32-bit overflow), plus dedicated Young card-scan

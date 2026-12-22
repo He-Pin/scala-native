@@ -722,7 +722,11 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 break;
             }
             localStallSpins++;
-            Helix_CpuPause();
+            if (isConcurrent && (localStallSpins & 255U) == 255U) {
+                thread_yield();
+            } else {
+                Helix_CpuPause();
+            }
         }
         if (!resumed) {
             break;

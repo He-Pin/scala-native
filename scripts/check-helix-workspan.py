@@ -71,7 +71,7 @@ DIRTY_CARD_COST = 64       # precise object/slot scan of 1 dirty 512B card
 CLEAN_SLICE_COST = 1       # 64B SIMD/SWAR zero-check over a 64-card clean slice
 FAST_SKIP_CAS_COST = 1     # register-level region descriptor check + monotonic CAS
 HELIX_FINE_BATCH = 64      # 64 cards = 32 KiB per active claim (Two-Gear Fine Gear)
-HELIX_CSET_CLEAR_BATCH = 1024  # 1 KiB memset slice on HELIX_CSET_YOUNG (!oldActive)
+HELIX_CSET_CLEAR_BATCH = 8192  # 8 KiB memset slice on HELIX_CSET_YOUNG (!oldActive)
 
 
 # =============================================================================
@@ -258,7 +258,7 @@ def simulate_two_gear(
                 cost = FAST_SKIP_CAS_COST
                 fast_skips += 1
             elif reg.kind == "CSET_YOUNG":
-                # Fast memset clear on Young CSet prefix (up to 1 KiB per slice)
+                # Fast memset clear on Young CSet prefix (up to 8 KiB per slice)
                 nxt = min(cursor + HELIX_CSET_CLEAR_BATCH, active_end)
                 cursor = nxt
                 cost = CLEAN_SLICE_COST

@@ -164,9 +164,10 @@
 // in HelixWorkSpan.lean & Z3 SMT in scripts/check-helix-workspan.py):
 // - Fine Gear: 64 cards (32 KiB) bounds single-claim span S regardless of
 //   regionSize (256 KB .. 128 MB) or Humongous array span.
-// - Young CSet clear slice: 1024 cards (1 KiB memset) for fast zeroing.
+// - Young CSet clear slice: 8192 cards (8 KiB memset = 4 MiB Young CSet slice)
+//   to eliminate youngCardCursor CAS contention on multi-GB Young CSets.
 #define HELIX_CARD_FINE_BATCH ((size_t)64U)
-#define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)1024U)
+#define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)8192U)
 // Microarchitectural cache-line false-sharing invariants:
 // Card tables are 1 byte/card, so claiming fine batches in multiples of 64
 // cards aligns concurrent worker card-table writes to 64B cache-line
