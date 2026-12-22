@@ -199,6 +199,7 @@ typedef struct HelixHeap {
     double oldTriggerRatio;
     double youngTriggerRatio;
     bool youngTriggerExplicit;
+    bool thpEnabled;
     uint32_t maxGroups;
     uint8_t maxPromotionAge;
     _Atomic(uint8_t) tenuringThreshold;
@@ -770,6 +771,44 @@ static inline size_t HelixHeap_CommittedSpans(const HelixHeap *heap) {
 // Heap lifecycle & region management (implemented in HelixHeap.c).
 uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
                                      size_t configuredRegionSize);
+
+#define HELIX_THP_PAGE_SIZE ((size_t)2U << 20)
+
+// Pure THP policy & metadata mapping geometry helpers (used directly by
+// HelixHeap_Init and mapAlignedOrExit, and unit-tested across small/large
+// heap and sub-2 MiB tail cases on all platforms).
+bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
+                               long thpEnvValue);
+
+static inline bool HelixHeap_ResolveThpMapping(size_t size, size_t alignment,
+                                               size_t pageSize, bool thpEnabled,
+                                               size_t *outRounded,
+                                               size_t *outAlignment,
+                                               size_t *outThpPrefixLen) {
+    if (pageSize == 0U) {
+        pageSize = 4096U;
+    }
+    size_t rawSize = size > 0U ? size : 1U;
+    size_t rounded = Helix_AlignUp(rawSize, pageSize);
+    if (rounded < rawSize) {
+        return false;
+    }
+    size_t effAlign = alignment;
+    if (thpEnabled && rounded >= HELIX_THP_PAGE_SIZE &&
+        pageSize <= HELIX_THP_PAGE_SIZE && effAlign < HELIX_THP_PAGE_SIZE) {
+        effAlign = HELIX_THP_PAGE_SIZE;
+    }
+    size_t thpLen = 0U;
+    if (thpEnabled && rounded >= HELIX_THP_PAGE_SIZE &&
+        effAlign >= HELIX_THP_PAGE_SIZE &&
+        (effAlign & (HELIX_THP_PAGE_SIZE - 1U)) == 0U) {
+        thpLen = rounded & ~(HELIX_THP_PAGE_SIZE - 1U);
+    }
+    *outRounded = rounded;
+    *outAlignment = effAlign;
+    *outThpPrefixLen = thpLen;
+    return true;
+}
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize);
 void HelixHeap_Shutdown(HelixHeap *heap);
 void HelixHeap_AfterForkChild(HelixHeap *heap);

@@ -20,6 +20,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+#endif
 
 #include "objectHeader.h"
 #include "nativeThreadTLS.h"
@@ -1835,6 +1845,89 @@ static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
     for (uint32_t g = 0; g < HELIX_MAX_GROUPS; g++) {
         assert(helixHeap.groupRSets[g].words == NULL);
     }
+    // Small 32 MB / 256 KB-region test heap must keep THP disabled to avoid
+    // 2 MiB RSS bloat on compact/embedded heaps.
+    assert(!helixHeap.thpEnabled);
+    // Directly exercise the THP policy & 2 MiB metadata alignment/prefix-only
+    // geometry helpers across enabled/disabled, sub-2 MiB, exact-2 MiB,
+    // non-multiple (3 MiB tail exclusion), and size overflow cases.
+    {
+        size_t r = 0U, a = 0U, thp = 0U;
+        assert(HelixHeap_ResolveThpMapping(1048576U, 4096U, 4096U, true, &r, &a,
+                                           &thp));
+        assert(r == 1048576U && a == 4096U && thp == 0U);
+
+        assert(HelixHeap_ResolveThpMapping(2097152U, 4096U, 4096U, true, &r, &a,
+                                           &thp));
+        assert(r == HELIX_THP_PAGE_SIZE && a == HELIX_THP_PAGE_SIZE &&
+               thp == HELIX_THP_PAGE_SIZE);
+
+        assert(HelixHeap_ResolveThpMapping(3145728U, 4096U, 4096U, true, &r, &a,
+                                           &thp));
+        assert(r == 3145728U && a == HELIX_THP_PAGE_SIZE &&
+               thp == HELIX_THP_PAGE_SIZE);
+
+        assert(HelixHeap_ResolveThpMapping(3145728U, 4096U, 4096U, false, &r,
+                                           &a, &thp));
+        assert(r == 3145728U && a == 4096U && thp == 0U);
+
+        assert(!HelixHeap_ResolveThpMapping(SIZE_MAX, 4096U, 4096U, true, &r,
+                                            &a, &thp));
+
+        assert(!HelixHeap_ShouldEnableThp(32ULL << 20, 2ULL << 20, 1L));
+        assert(!HelixHeap_ShouldEnableThp(128ULL << 20, 1ULL << 20, 1L));
+        assert(!HelixHeap_ShouldEnableThp(128ULL << 20, 2ULL << 20, 0L));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        assert(HelixHeap_ShouldEnableThp(64ULL << 20, 2ULL << 20, 1L));
+        assert(HelixHeap_ShouldEnableThp(128ULL << 20, 2ULL << 20, 1L));
+#else
+        assert(!HelixHeap_ShouldEnableThp(128ULL << 20, 2ULL << 20, 1L));
+#endif
+    }
+#ifdef __linux__
+    // On Linux 5.17+ kernels with CONFIG_ANON_VMA_NAME (probed independently
+    // so a broken helixTagAnonVma cannot make this check vacuous), verify
+    // PR_SET_VMA_ANON_NAME tagged Helix's anonymous mappings in
+    // /proc/self/maps.
+    {
+        long pgRaw = sysconf(_SC_PAGESIZE);
+        size_t pg = pgRaw > 0 ? (size_t)pgRaw : 4096U;
+        void *probe = mmap(NULL, pg, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        bool kernelSupportsAnonVmaName = false;
+        if (probe != MAP_FAILED) {
+            kernelSupportsAnonVmaName =
+                (prctl(PR_SET_VMA, (unsigned long)PR_SET_VMA_ANON_NAME,
+                       (unsigned long)(uintptr_t)probe, (unsigned long)pg,
+                       (unsigned long)(uintptr_t)"helix-probe") == 0);
+            (void)munmap(probe, pg);
+        }
+        if (kernelSupportsAnonVmaName) {
+            FILE *maps = fopen("/proc/self/maps", "r");
+            assert(maps != NULL);
+            bool sawHeap = false;
+            bool sawRegions = false;
+            bool sawCards = false;
+            bool sawAllocBm = false;
+            char line[512];
+            while (fgets(line, sizeof(line), maps) != NULL) {
+                if (strstr(line, "[anon:helix-heap]") != NULL)
+                    sawHeap = true;
+                if (strstr(line, "[anon:helix-regions]") != NULL)
+                    sawRegions = true;
+                if (strstr(line, "[anon:helix-card-table]") != NULL)
+                    sawCards = true;
+                if (strstr(line, "[anon:helix-alloc-bitmap]") != NULL)
+                    sawAllocBm = true;
+            }
+            fclose(maps);
+            assert(sawHeap);
+            assert(sawRegions);
+            assert(sawCards);
+            assert(sawAllocBm);
+        }
+    }
+#endif
     // Emergency OOM reserve region must be pre-reserved at startup:
     assert(atomic_load(&helixHeap.emergencyRegionId) != UINT32_MAX);
     assert(!atomic_load(&helixHeap.emergencyClaimed));

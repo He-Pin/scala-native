@@ -30,6 +30,13 @@
 #endif
 #ifdef __linux__
 #include <sched.h>
+#include <sys/prctl.h>
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 #endif
 
 HelixHeap helixHeap;
@@ -71,47 +78,127 @@ uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
     return shift;
 }
 
-static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what) {
-    size_t pageSize = getPageSize();
-    if (alignment <= pageSize) {
-        size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
+bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
+                               long thpEnvValue) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    return maxHeapSize >= ((size_t)64U << 20) &&
+           regionSize >= HELIX_THP_PAGE_SIZE && thpEnvValue != 0L;
+#else
+    (void)maxHeapSize;
+    (void)regionSize;
+    (void)thpEnvValue;
+    return false;
+#endif
+}
+
+static void helixTagAnonVma(void *addr, size_t len, const char *name) {
+#ifdef __linux__
+    if (addr == NULL || len == 0U || name == NULL) {
+        return;
+    }
+    int savedErrno = errno;
+    (void)prctl(PR_SET_VMA, (unsigned long)PR_SET_VMA_ANON_NAME,
+                (unsigned long)(uintptr_t)addr, (unsigned long)len,
+                (unsigned long)(uintptr_t)name);
+    errno = savedErrno;
+#else
+    (void)addr;
+    (void)len;
+    (void)name;
+#endif
+}
+
+static void helixHintHugePages(void *addr, size_t thpLen) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (addr == NULL || thpLen < HELIX_THP_PAGE_SIZE) {
+        return;
+    }
+    if (((uintptr_t)addr & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
+        return;
+    }
+    int savedErrno = errno;
+    (void)madvise(addr, thpLen, MADV_HUGEPAGE);
+    errno = savedErrno;
+#else
+    (void)addr;
+    (void)thpLen;
+#endif
+}
+
+static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what,
+                              bool thpEnabled) {
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize == 0U) {
+        pageSize = 4096U;
+    }
+    size_t rounded = 0U;
+    size_t effAlign = 0U;
+    size_t thpLen = 0U;
+    if (!HelixHeap_ResolveThpMapping(size, alignment, pageSize, thpEnabled,
+                                     &rounded, &effAlign, &thpLen)) {
+        GC_LOG_ERROR("Helix GC: size overflow mapping %zu bytes for %s", size,
+                     what);
+        _Exit(1);
+    }
+    if (effAlign <= pageSize) {
         void *mem = (void *)memoryMap(rounded);
         if (mem == NULL) {
-            GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", size,
+            GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", rounded,
                          what);
             _Exit(1);
         }
+        helixTagAnonVma(mem, rounded, what);
+        helixHintHugePages(mem, thpLen);
         return mem;
     }
-    size_t allocSize = size + alignment;
+    size_t allocSize = rounded + effAlign;
+    if (allocSize < rounded) {
+        GC_LOG_ERROR("Helix GC: alignment overflow mapping %zu bytes for %s",
+                     rounded, what);
+        _Exit(1);
+    }
     void *raw = (void *)memoryMap(allocSize);
     if (raw == NULL) {
-        GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", size, what);
+        GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", rounded, what);
         _Exit(1);
     }
     uintptr_t rawAddr = (uintptr_t)raw;
-    uintptr_t aligned = (rawAddr + alignment - 1) & ~(alignment - 1);
+    uintptr_t aligned = (rawAddr + effAlign - 1) & ~(effAlign - 1);
 #ifndef _WIN32
     size_t prefix = (size_t)(aligned - rawAddr);
-    size_t suffix = allocSize - prefix - size;
+    size_t suffix = allocSize - prefix - rounded;
     if (prefix > 0)
         munmap((void *)rawAddr, prefix);
     if (suffix > 0)
-        munmap((void *)(aligned + size), suffix);
+        munmap((void *)(aligned + rounded), suffix);
 #endif
-    return (void *)aligned;
+    void *result = (void *)aligned;
+    helixTagAnonVma(result, rounded, what);
+    helixHintHugePages(result, thpLen);
+    return result;
 }
 
-static void *reserveMetadataOrExit(size_t size, const char *what) {
-    size_t pageSize = getPageSize();
-    size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
-    return mapAlignedOrExit(rounded, pageSize, what);
+static void *reserveMetadataOrExit(const HelixHeap *heap, size_t size,
+                                   const char *what, bool allowThp) {
+    size_t pageSize = (size_t)getPageSize();
+    return mapAlignedOrExit(size, pageSize, what, allowThp && heap->thpEnabled);
 }
 
-static void *mapMetadataOrExit(size_t size, const char *what) {
-    size_t pageSize = getPageSize();
-    size_t rounded = Helix_AlignUp(size > 0 ? size : 1, pageSize);
-    void *mem = mapAlignedOrExit(rounded, pageSize, what);
+static void *mapMetadataOrExit(const HelixHeap *heap, size_t size,
+                               const char *what, bool allowThp) {
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize == 0U) {
+        pageSize = 4096U;
+    }
+    size_t rawSize = size > 0 ? size : 1;
+    size_t rounded = Helix_AlignUp(rawSize, pageSize);
+    if (rounded < rawSize) {
+        GC_LOG_ERROR("Helix GC: size overflow mapping %zu bytes for %s", size,
+                     what);
+        _Exit(1);
+    }
+    void *mem =
+        mapAlignedOrExit(rounded, pageSize, what, allowThp && heap->thpEnabled);
 #ifdef _WIN32
     if (!memoryCommit(mem, rounded)) {
         GC_LOG_ERROR("Helix GC: failed to commit %zu bytes for %s", rounded,
@@ -265,8 +352,8 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
     mutex_lock(&heap->metadataLock);
     if (!atomic_load_explicit(&heap->youngMetadataReady,
                               memory_order_relaxed)) {
-        heap->cardSnapshot =
-            (uint8_t *)reserveMetadataOrExit(heap->cardCount, "card snapshot");
+        heap->cardSnapshot = (uint8_t *)reserveMetadataOrExit(
+            heap, heap->cardCount, "helix-card-snapshot", true);
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
         commitYoungMetadataRange(heap, 0, committed);
@@ -284,28 +371,31 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
     mutex_lock(&heap->metadataLock);
     if (!atomic_load_explicit(&heap->oldMetadataReady, memory_order_relaxed)) {
         size_t objBitmapBytes = HelixBitmap_RequiredBytes(heap->granuleCount);
-        void *liveBmMem = reserveMetadataOrExit(objBitmapBytes, "live bitmap");
+        void *liveBmMem = reserveMetadataOrExit(heap, objBitmapBytes,
+                                                "helix-live-bitmap", true);
         HelixBitmap_Init(&heap->liveBitmap, liveBmMem, heap->granuleCount);
 
-        void *scannedBmMem =
-            reserveMetadataOrExit(objBitmapBytes, "scanned bitmap");
+        void *scannedBmMem = reserveMetadataOrExit(
+            heap, objBitmapBytes, "helix-scanned-bitmap", true);
         HelixBitmap_Init(&heap->scannedBitmap, scannedBmMem,
                          heap->granuleCount);
 
         heap->spanQueueState = (_Atomic(uint16_t) *)reserveMetadataOrExit(
-            heap->spanCount * sizeof(_Atomic(uint16_t)), "span queue state");
+            heap, heap->spanCount * sizeof(_Atomic(uint16_t)),
+            "helix-span-queue", true);
 
         heap->oldDeltaCards = (uint8_t *)reserveMetadataOrExit(
-            heap->cardCount, "old delta cards");
+            heap, heap->cardCount, "helix-old-delta-cards", true);
         heap->oldGroupDeltaSnap = (uint8_t *)reserveMetadataOrExit(
-            heap->cardCount, "old group delta snap");
+            heap, heap->cardCount, "helix-old-delta-snap", true);
         heap->oldGroupDrainCards = (uint8_t *)reserveMetadataOrExit(
-            heap->cardCount, "old group drain cards");
+            heap, heap->cardCount, "helix-old-drain-cards", true);
         heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
-            heap->cardCount, "old group card snapshot");
+            heap, heap->cardCount, "helix-old-card-snapshot", true);
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
-        void *crdtMem = reserveMetadataOrExit(crdtBytes, "CRDT");
+        void *crdtMem =
+            reserveMetadataOrExit(heap, crdtBytes, "helix-crdt", true);
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
 
         uint32_t committed =
@@ -327,7 +417,8 @@ bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
     bool newlyMapped = false;
     if (heap->groupRSets[groupIdx].words == NULL) {
         size_t rsetBytes = HelixBitmap_RequiredBytes(heap->cardCount);
-        void *rsetMem = mapMetadataOrExit(rsetBytes, "group rset");
+        void *rsetMem =
+            mapMetadataOrExit(heap, rsetBytes, "helix-group-rset", true);
         HelixBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
         newlyMapped = true;
     }
@@ -628,20 +719,18 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldBgInitState, HELIX_BG_FAILED);
 #endif
 
-    // Reserve main region-aligned heap virtual address space.
-    heap->heapBase =
-        (uintptr_t)mapAlignedOrExit(maxHeapSize, regionSize, "helix heap");
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
     // jemalloc THP alignment guard: only hint 2 MiB Transparent Huge Pages on
-    // large Linux heaps (>= 64 MB) with >= 2 MiB regions so every region
-    // aligns to a whole hugepage (zero partial split on MADV_DONTNEED) and
-    // ultra-small embedded heaps never suffer 2 MiB THP RSS inflation.
-    if (maxHeapSize >= ((size_t)64U << 20) &&
-        regionSize >= ((size_t)2U << 20) &&
-        Parse_Env_Or_Default_Long("GC_HELIX_THP", 1L) != 0L) {
-        (void)madvise((void *)heap->heapBase, maxHeapSize, MADV_HUGEPAGE);
-    }
-#endif
+    // large Linux heaps (>= 64 MB) with >= 2 MiB regions so heap regions align
+    // to whole hugepages (zero partial split on MADV_DONTNEED) and dense
+    // >= 2 MiB metadata tables align to 2 MiB for dTLB locality (advising only
+    // the whole 2 MiB prefix), while small/embedded heaps never suffer 2 MiB
+    // THP RSS inflation.
+    heap->thpEnabled = HelixHeap_ShouldEnableThp(
+        maxHeapSize, regionSize, Parse_Env_Or_Default_Long("GC_HELIX_THP", 1L));
+
+    // Reserve main region-aligned heap virtual address space.
+    heap->heapBase = (uintptr_t)mapAlignedOrExit(
+        maxHeapSize, regionSize, "helix-heap", heap->thpEnabled);
 #ifdef _WIN32
     if (!memoryCommit((void *)heap->heapBase, minHeapSize)) {
         GC_LOG_ERROR("Helix GC: failed to commit initial heap");
@@ -649,19 +738,26 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     }
 #endif
 
-    // Allocate region descriptors (demand-zeroed calloc; only [0..initRegions)
-    // are touched at startup) and mutator fast-path barrier/lookup tables.
+    // Allocate region descriptors (demand-zeroed; only [0..initRegions) are
+    // touched at startup) and mutator fast-path barrier/lookup tables.
     // Auxiliary GC-only tables (cardSnapshot, oldDeltaCards, liveBitmap, CRDT,
     // and 16 groupRSets) are deferred until Young/Old GC actually runs.
+    // Sparse/small control tables (`regions`, `csetTable`, `pinBitmap`) stay
+    // 4 KiB-aligned (`allowThp = false`) so sparse pinning never faults 2 MiB
+    // hugepages; dense hot-scanned tables (`cardTable`, `allocBitmap`, and
+    // lazy Mark/CRDT/Card tables) opt into 2 MiB THP when >= 2 MiB.
     heap->regions = (HelixRegion *)reserveMetadataOrExit(
-        (size_t)maxRegions * sizeof(HelixRegion), "region descriptor table");
+        heap, (size_t)maxRegions * sizeof(HelixRegion), "helix-regions", false);
     heap->csetTable =
-        (uint8_t *)reserveMetadataOrExit(maxRegions, "cset table");
-    heap->cardTable = (uint8_t *)reserveMetadataOrExit(cardCount, "card table");
+        (uint8_t *)reserveMetadataOrExit(heap, maxRegions, "helix-cset", false);
+    heap->cardTable = (uint8_t *)reserveMetadataOrExit(
+        heap, cardCount, "helix-card-table", true);
 
     size_t objBitmapBytes = HelixBitmap_RequiredBytes(granuleCount);
-    void *allocBmMem = reserveMetadataOrExit(objBitmapBytes, "alloc bitmap");
-    void *pinBmMem = reserveMetadataOrExit(objBitmapBytes, "pin bitmap");
+    void *allocBmMem =
+        reserveMetadataOrExit(heap, objBitmapBytes, "helix-alloc-bitmap", true);
+    void *pinBmMem =
+        reserveMetadataOrExit(heap, objBitmapBytes, "helix-pin-bitmap", false);
     HelixBitmap_Init(&heap->allocBitmap, allocBmMem, granuleCount);
     HelixBitmap_Init(&heap->pinBitmap, pinBmMem, granuleCount);
 
