@@ -6,14 +6,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "HelixConstants.h"
+#include "HelixSwar.h"
 
 // Cross-platform zero-dependency C11 SIMD helpers for Helix GC page-centric
-// Old marking (8 KiB span bitmap diff/update and 4-wide reference slot
-// filtering):
+// Old marking (8 KiB span bitmap diff/update), 4/8-wide conservative stack &
+// reference slot filtering, and 64B dirty-card sweeps:
 // - ARM64 (macOS / Linux / Windows): NEON (<arm_neon.h>)
 // - x86_64 with -mavx2: AVX2 (<immintrin.h>)
+// - x86_64 with -msse4.2: SSE4.2 (<nmmintrin.h>)
 // - x86_64 baseline: SSE2 (<emmintrin.h>)
-// - RISC-V / PPC64 / LoongArch / 32-bit / TSan: portable C11 scalar fallback.
+// - RISC-V / PPC64 / LoongArch / 32-bit / TSan: portable C11 SWAR fallback.
 
 #if defined(__SANITIZE_THREAD__)
 #define HELIX_SIMD_TSAN 1
@@ -32,7 +34,11 @@
 #elif !defined(HELIX_SIMD_TSAN) &&                                             \
     (defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64))
 #define HELIX_SIMD_SSE2 1
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
+#else
 #include <emmintrin.h>
+#endif
 #endif
 
 _Static_assert(
@@ -160,21 +166,20 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
 #if defined(HELIX_SIMD_NEON) && (UINTPTR_MAX == UINT64_MAX)
     uint64x2_t v01 = vld1q_u64((const uint64_t *)&vals[0]);
     uint64x2_t v23 = vld1q_u64((const uint64_t *)&vals[2]);
-    uint64x2_t any = vorrq_u64(v01, v23);
-    if (vmaxvq_u32(vreinterpretq_u32_u64(any)) == 0U)
-        return 0U;
     uint64x2_t baseV = vdupq_n_u64((uint64_t)heapBase);
     uint64x2_t sizeV = vdupq_n_u64((uint64_t)heapSize);
     uint64x2_t m01 = vcltq_u64(vsubq_u64(v01, baseV), sizeV);
     uint64x2_t m23 = vcltq_u64(vsubq_u64(v23, baseV), sizeV);
-    return (uint32_t)((vgetq_lane_u64(m01, 0) & 1U) |
-                      ((vgetq_lane_u64(m01, 1) & 1U) << 1) |
-                      ((vgetq_lane_u64(m23, 0) & 1U) << 2) |
-                      ((vgetq_lane_u64(m23, 1) & 1U) << 3));
+    uint64x2_t anyHit = vorrq_u64(m01, m23);
+    if (vmaxvq_u32(vreinterpretq_u32_u64(anyHit)) == 0U) {
+        return 0U;
+    }
+    static const uint32_t kLaneBits[4] = {1U, 2U, 4U, 8U};
+    uint32x4_t packed =
+        vuzp1q_u32(vreinterpretq_u32_u64(m01), vreinterpretq_u32_u64(m23));
+    return vaddvq_u32(vandq_u32(packed, vld1q_u32(kLaneBits)));
 #elif defined(HELIX_SIMD_AVX2) && (UINTPTR_MAX == UINT64_MAX)
     __m256i v = _mm256_loadu_si256((const __m256i *)vals);
-    if (_mm256_testz_si256(v, v) != 0)
-        return 0U;
     const uint64_t signBit = 0x8000000000000000ULL;
     __m256i baseV = _mm256_set1_epi64x((long long)heapBase);
     __m256i signV = _mm256_set1_epi64x((long long)signBit);
@@ -182,30 +187,156 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
     __m256i diff = _mm256_xor_si256(_mm256_sub_epi64(v, baseV), signV);
     __m256i cmp = _mm256_cmpgt_epi64(limV, diff);
     return (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(cmp));
+#elif defined(HELIX_SIMD_SSE2) && defined(__SSE4_2__) &&                       \
+    (UINTPTR_MAX == UINT64_MAX)
+    __m128i v01 = _mm_loadu_si128((const __m128i *)&vals[0]);
+    __m128i v23 = _mm_loadu_si128((const __m128i *)&vals[2]);
+    const uint64_t signBit = 0x8000000000000000ULL;
+    __m128i baseV = _mm_set1_epi64x((long long)heapBase);
+    __m128i signV = _mm_set1_epi64x((long long)signBit);
+    __m128i limV = _mm_set1_epi64x((long long)(heapSize ^ signBit));
+    __m128i c01 =
+        _mm_cmpgt_epi64(limV, _mm_xor_si128(_mm_sub_epi64(v01, baseV), signV));
+    __m128i c23 =
+        _mm_cmpgt_epi64(limV, _mm_xor_si128(_mm_sub_epi64(v23, baseV), signV));
+    uint32_t m0 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c01));
+    uint32_t m1 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c23));
+    return m0 | (m1 << 2);
 #else
-    if ((vals[0] | vals[1] | vals[2] | vals[3]) == 0)
-        return 0U;
-    uint32_t mask = 0U;
-    if ((vals[0] - heapBase) < heapSize)
-        mask |= 1U;
-    if ((vals[1] - heapBase) < heapSize)
-        mask |= 2U;
-    if ((vals[2] - heapBase) < heapSize)
-        mask |= 4U;
-    if ((vals[3] - heapBase) < heapSize)
-        mask |= 8U;
-    return mask;
+    return HelixSwar_InHeapMask4(vals, heapBase, heapSize);
 #endif
 }
 
-// SWAR: return the byte index [0..7] of the first non-zero byte in a non-zero
-// 64-bit word loaded from memory (O(1) via ctzll/clzll, zero byte-loop).
-static inline size_t helixSwarFirstNonZeroByte(uint64_t w) {
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
-    return (size_t)(__builtin_clzll(w) >> 3);
+// 8-wide full cache-line (64-byte) conservative stack/slot filter: returns an
+// 8-bit mask where bit `k` is 1 iff `(vals[k] - heapBase) < heapSize`.
+// Rejects clean stack cache lines (the 90%+ common case of return addresses,
+// frame pointers, and scalar locals) with a single SIMD zero-hit check and
+// ZERO cross-bank SIMD->GPR lane transfers on ARM64 NEON.
+static inline uint32_t HelixSimd_InHeapMask8(const uintptr_t vals[8],
+                                             uintptr_t heapBase,
+                                             size_t heapSize) {
+#if defined(HELIX_SIMD_NEON) && (UINTPTR_MAX == UINT64_MAX)
+    uint64x2_t v01 = vld1q_u64((const uint64_t *)&vals[0]);
+    uint64x2_t v23 = vld1q_u64((const uint64_t *)&vals[2]);
+    uint64x2_t v45 = vld1q_u64((const uint64_t *)&vals[4]);
+    uint64x2_t v67 = vld1q_u64((const uint64_t *)&vals[6]);
+    uint64x2_t baseV = vdupq_n_u64((uint64_t)heapBase);
+    uint64x2_t sizeV = vdupq_n_u64((uint64_t)heapSize);
+    uint64x2_t m01 = vcltq_u64(vsubq_u64(v01, baseV), sizeV);
+    uint64x2_t m23 = vcltq_u64(vsubq_u64(v23, baseV), sizeV);
+    uint64x2_t m45 = vcltq_u64(vsubq_u64(v45, baseV), sizeV);
+    uint64x2_t m67 = vcltq_u64(vsubq_u64(v67, baseV), sizeV);
+    uint64x2_t anyHit = vorrq_u64(vorrq_u64(m01, m23), vorrq_u64(m45, m67));
+    if (vmaxvq_u32(vreinterpretq_u32_u64(anyHit)) == 0U) {
+        return 0U;
+    }
+    static const uint32_t kBits03[4] = {1U, 2U, 4U, 8U};
+    static const uint32_t kBits47[4] = {16U, 32U, 64U, 128U};
+    uint32x4_t p03 =
+        vuzp1q_u32(vreinterpretq_u32_u64(m01), vreinterpretq_u32_u64(m23));
+    uint32x4_t p47 =
+        vuzp1q_u32(vreinterpretq_u32_u64(m45), vreinterpretq_u32_u64(m67));
+    uint32x4_t bits = vorrq_u32(vandq_u32(p03, vld1q_u32(kBits03)),
+                                vandq_u32(p47, vld1q_u32(kBits47)));
+    return vaddvq_u32(bits);
+#elif defined(HELIX_SIMD_AVX2) && (UINTPTR_MAX == UINT64_MAX)
+    __m256i v03 = _mm256_loadu_si256((const __m256i *)&vals[0]);
+    __m256i v47 = _mm256_loadu_si256((const __m256i *)&vals[4]);
+    const uint64_t signBit = 0x8000000000000000ULL;
+    __m256i baseV = _mm256_set1_epi64x((long long)heapBase);
+    __m256i signV = _mm256_set1_epi64x((long long)signBit);
+    __m256i limV = _mm256_set1_epi64x((long long)(heapSize ^ signBit));
+    __m256i c03 = _mm256_cmpgt_epi64(
+        limV, _mm256_xor_si256(_mm256_sub_epi64(v03, baseV), signV));
+    __m256i c47 = _mm256_cmpgt_epi64(
+        limV, _mm256_xor_si256(_mm256_sub_epi64(v47, baseV), signV));
+    uint32_t m0 = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(c03));
+    uint32_t m1 = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(c47));
+    return m0 | (m1 << 4);
+#elif defined(HELIX_SIMD_SSE2) && defined(__SSE4_2__) &&                       \
+    (UINTPTR_MAX == UINT64_MAX)
+    __m128i v01 = _mm_loadu_si128((const __m128i *)&vals[0]);
+    __m128i v23 = _mm_loadu_si128((const __m128i *)&vals[2]);
+    __m128i v45 = _mm_loadu_si128((const __m128i *)&vals[4]);
+    __m128i v67 = _mm_loadu_si128((const __m128i *)&vals[6]);
+    const uint64_t signBit = 0x8000000000000000ULL;
+    __m128i baseV = _mm_set1_epi64x((long long)heapBase);
+    __m128i signV = _mm_set1_epi64x((long long)signBit);
+    __m128i limV = _mm_set1_epi64x((long long)(heapSize ^ signBit));
+    __m128i c01 =
+        _mm_cmpgt_epi64(limV, _mm_xor_si128(_mm_sub_epi64(v01, baseV), signV));
+    __m128i c23 =
+        _mm_cmpgt_epi64(limV, _mm_xor_si128(_mm_sub_epi64(v23, baseV), signV));
+    __m128i c45 =
+        _mm_cmpgt_epi64(limV, _mm_xor_si128(_mm_sub_epi64(v45, baseV), signV));
+    __m128i c67 =
+        _mm_cmpgt_epi64(limV, _mm_xor_si128(_mm_sub_epi64(v67, baseV), signV));
+    uint32_t m0 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c01));
+    uint32_t m1 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c23));
+    uint32_t m2 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c45));
+    uint32_t m3 = (uint32_t)_mm_movemask_pd(_mm_castsi128_pd(c67));
+    return m0 | (m1 << 2) | (m2 << 4) | (m3 << 6);
 #else
-    return (size_t)(__builtin_ctzll(w) >> 3);
+    return HelixSwar_InHeapMask8(vals, heapBase, heapSize);
 #endif
+}
+
+// Unified 8-wide 64B cache-line SIMD + streaming prefetch + 4-wide tail +
+// scalar tail scanner over word-aligned conservative memory ranges. Expands
+// inline so callers marked `NO_SANITIZE` preserve ASan stack-scan exemption
+// and hoist loop-invariant SIMD vectors out of the loop.
+// Contract for `body`: `continue` cleanly skips the current candidate word;
+// do NOT use `break` or unparenthesized top-level commas inside `body`.
+#define HELIX_SIMD_FOR_EACH_HEAP_WORD(curPtr, endPtr, heapBaseExpr,            \
+                                      heapSpanExpr, wordVar, body)             \
+    do {                                                                       \
+        uint8_t *_helixCur = (curPtr);                                         \
+        uint8_t *const _helixEnd = (endPtr);                                   \
+        const uintptr_t _helixBase = (heapBaseExpr);                           \
+        const size_t _helixSpan = (heapSpanExpr);                              \
+        if (_helixCur < _helixEnd) {                                           \
+            while ((size_t)(_helixEnd - _helixCur) >=                          \
+                   8U * sizeof(uintptr_t)) {                                   \
+                if ((size_t)(_helixEnd - _helixCur) > 256U) {                  \
+                    HelixSwar_PrefetchReadNT(_helixCur + 256U);                \
+                }                                                              \
+                uintptr_t _helixVals[8];                                       \
+                HELIX_SWAR_MEMCPY(_helixVals, _helixCur, sizeof(_helixVals));  \
+                uint32_t _helixMask =                                          \
+                    HelixSimd_InHeapMask8(_helixVals, _helixBase, _helixSpan); \
+                while (_helixMask != 0U) {                                     \
+                    unsigned _helixLane = HelixSwar_Ctz32(_helixMask);         \
+                    _helixMask = HelixSwar_ClearLowestBit32(_helixMask);       \
+                    uintptr_t wordVar = _helixVals[_helixLane];                \
+                    body                                                       \
+                }                                                              \
+                _helixCur += 8U * sizeof(uintptr_t);                           \
+            }                                                                  \
+            if ((size_t)(_helixEnd - _helixCur) >= 4U * sizeof(uintptr_t)) {   \
+                uintptr_t _helixVals[4];                                       \
+                HELIX_SWAR_MEMCPY(_helixVals, _helixCur, sizeof(_helixVals));  \
+                uint32_t _helixMask =                                          \
+                    HelixSimd_InHeapMask4(_helixVals, _helixBase, _helixSpan); \
+                while (_helixMask != 0U) {                                     \
+                    unsigned _helixLane = HelixSwar_Ctz32(_helixMask);         \
+                    _helixMask = HelixSwar_ClearLowestBit32(_helixMask);       \
+                    uintptr_t wordVar = _helixVals[_helixLane];                \
+                    body                                                       \
+                }                                                              \
+                _helixCur += 4U * sizeof(uintptr_t);                           \
+            }                                                                  \
+            for (; _helixCur < _helixEnd; _helixCur += sizeof(uintptr_t)) {    \
+                uintptr_t wordVar;                                             \
+                HELIX_SWAR_MEMCPY(&wordVar, _helixCur, sizeof(wordVar));       \
+                if ((wordVar - _helixBase) < _helixSpan) {                     \
+                    body                                                       \
+                }                                                              \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
+
+static inline size_t helixSwarFirstNonZeroByte(uint64_t w) {
+    return HelixSwar_FirstNonZeroByte64(w);
 }
 
 // Return the smallest index `i` in `[start, end)` where `cards[i] != 0`, or
@@ -280,7 +411,7 @@ static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
 #endif
     while (c + 8U <= end) {
         uint64_t w;
-        __builtin_memcpy(&w, cards + c, sizeof(uint64_t));
+        HELIX_SWAR_MEMCPY(&w, cards + c, sizeof(uint64_t));
         if (w != 0ULL) {
             return c + helixSwarFirstNonZeroByte(w);
         }
@@ -378,8 +509,8 @@ static inline size_t HelixSimd_FindNextDirtyCardPair(const uint8_t *a,
 #endif
     while (c + 8U <= end) {
         uint64_t wa, wb;
-        __builtin_memcpy(&wa, a + c, sizeof(uint64_t));
-        __builtin_memcpy(&wb, b + c, sizeof(uint64_t));
+        HELIX_SWAR_MEMCPY(&wa, a + c, sizeof(uint64_t));
+        HELIX_SWAR_MEMCPY(&wb, b + c, sizeof(uint64_t));
         uint64_t w = wa | wb;
         if (w != 0ULL) {
             return c + helixSwarFirstNonZeroByte(w);
@@ -499,9 +630,9 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
 #endif
     while (c + 8U <= end) {
         uint64_t wa, wb, wd;
-        __builtin_memcpy(&wa, a + c, sizeof(uint64_t));
-        __builtin_memcpy(&wb, b + c, sizeof(uint64_t));
-        __builtin_memcpy(&wd, d + c, sizeof(uint64_t));
+        HELIX_SWAR_MEMCPY(&wa, a + c, sizeof(uint64_t));
+        HELIX_SWAR_MEMCPY(&wb, b + c, sizeof(uint64_t));
+        HELIX_SWAR_MEMCPY(&wd, d + c, sizeof(uint64_t));
         uint64_t w = wa | wb | wd;
         if (w != 0ULL) {
             return c + helixSwarFirstNonZeroByte(w);

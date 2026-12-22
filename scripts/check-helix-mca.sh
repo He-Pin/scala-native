@@ -5,10 +5,10 @@ set -euo pipefail
 #
 # Always verifies (macOS & Linux, using system clang/gcc):
 #   1. HelixSimd hot kernels compile with genuine hardware SIMD instructions:
-#      - ARM64: NEON across all 4 SIMD kernels
-#      - x86_64: baseline SSE2 across card/span kernels + AVX2 pass across all 4
-#        SIMD kernels (including `HelixSimd_InHeapMask4`)
-#      - Other archs (RISC-V/PPC64/etc.): clean scalar fallback within budgets
+#      - ARM64: NEON across all 6 SIMD kernels (+ 1 write-barrier kernel)
+#      - x86_64: baseline SSE2 across card/span kernels + AVX2 pass across all 6
+#        SIMD kernels (including `HelixSimd_InHeapMask4` & `InHeapMask8`)
+#      - Other archs (RISC-V/PPC64/etc.): clean SWAR fallback within budgets
 #   2. Every `LLVM-MCA-BEGIN` region has EXACTLY ONE matching `LLVM-MCA-END`
 #      (rejecting compiler tail-duplication that breaks `llvm-mca` parsing).
 #   3. Instruction counts stay within strict regression budgets.
@@ -105,6 +105,16 @@ uint32_t helix_mca_in_heap_mask4(const uintptr_t vals[4], uintptr_t heapBase,
     return r;
 }
 
+__attribute__((noinline))
+uint32_t helix_mca_in_heap_mask8(const uintptr_t vals[8], uintptr_t heapBase,
+                                 size_t heapSize) {
+    HELIX_MCA_BEGIN(helix_in_heap_mask8);
+    uint32_t r = HelixSimd_InHeapMask8(vals, heapBase, heapSize);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_in_heap_mask8);
+    return r;
+}
+
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
 // (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
 // `memory_order_relaxed`).
@@ -176,6 +186,7 @@ assert cur is None, f"Unclosed MCA region `{cur}` at EOF!"
 expected = {
     "helix_card_write_barrier": (8, False),
     "helix_in_heap_mask4": (36, mode in ("arm64", "x86_64-avx2")),
+    "helix_in_heap_mask8": (68, mode in ("arm64", "x86_64-avx2")),
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
@@ -274,6 +285,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
 max_rthroughput = {
     "helix_card_write_barrier": 3.0,
     "helix_in_heap_mask4": 18.0,
+    "helix_in_heap_mask8": 34.0,
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
     "helix_find_next_dirty_card_pair": 75.0,

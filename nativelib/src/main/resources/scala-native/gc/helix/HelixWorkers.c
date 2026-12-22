@@ -22,6 +22,9 @@
 #ifdef __linux__
 #include <sched.h>
 #endif
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #ifdef __linux__
 static cpu_set_t helixStartupAffinity;
@@ -66,6 +69,12 @@ static void setupInternalGCThread(void) {
     sigaddset(&set, SIGHUP);
 #endif
     pthread_sigmask(SIG_BLOCK, &set, NULL);
+#endif
+#ifdef __APPLE__
+    // Hint XNU to schedule STW & parallel GC worker threads onto Performance
+    // cores (P-cores) on Apple Silicon instead of Efficiency cores, avoiding
+    // asymmetric multi-core straggler skew during STW root stealing & evac.
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
 #ifdef __linux__
     // Restore process startup CPU affinity mask so lazily-spawned GC threads
@@ -584,6 +593,9 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         size_t chunks = HelixWorkQueue_ChunkCount(&heap->oldWeakRefQueue);
         return clampUsefulThreads(chunks);
     }
+    case HELIX_TASK_STW_SCAN_ROOTS:
+    case HELIX_TASK_STW_TRACE_VT_STACKS:
+        return clampUsefulThreads(workUnits);
     default:
         return HELIX_MAX_GC_THREADS;
     }
@@ -607,6 +619,10 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "ReclaimRegions";
     case HELIX_TASK_OLD_MERGE_CARDS:
         return "OldMergeCards";
+    case HELIX_TASK_STW_SCAN_ROOTS:
+        return "StwScanRoots";
+    case HELIX_TASK_STW_TRACE_VT_STACKS:
+        return "StwTraceVtStacks";
     default:
         return "Other";
     }
@@ -629,6 +645,9 @@ static uint64_t helix_minWorkForSkewCheck(HelixWorkerTask task, int workers) {
         return p * 8ULL;
     case HELIX_TASK_RECLAIM_REGIONS:
         return p * 8ULL;
+    case HELIX_TASK_STW_SCAN_ROOTS:
+    case HELIX_TASK_STW_TRACE_VT_STACKS:
+        return p * 32ULL;
     default:
         return UINT64_MAX;
     }
@@ -842,6 +861,88 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     heap->lastTaskWorkerCount = actualWorkers;
     helix_aggregateTaskSkewReport(heap, task, actualWorkers, scanBgWorkers,
                                   HELIX_WORKER_ID_COORDINATOR);
+}
+
+void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
+                                  size_t workUnits, bool useChasingThreads) {
+    // STW safety invariant: NEVER call `ensureBgWorkers` (pthread_create),
+    // `resolveThreadCountsLocked` (sysconf), or blocking `mutex_lock` on
+    // `taskDispatchLock` inside STW. Wake ONLY already-spawned helper workers
+    // when `taskDispatchLock` is immediately uncontended.
+    if (!mutex_tryLock(&heap->taskDispatchLock)) {
+        HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_FALLBACK, task);
+        atomic_store_explicit(&heap->lastStwRootWorkers, 1U,
+                              memory_order_release);
+        return;
+    }
+
+    int availHelpers =
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
+    int bgWorkers = 0;
+    if (availHelpers > 0 && workUnits > 1U) {
+        int desired = availHelpers + 1;
+        if (atomic_load_explicit(&heap->threadCountsResolved,
+                                 memory_order_acquire)) {
+            desired =
+                (useChasingThreads ||
+                 atomic_load_explicit(&heap->chasingMode, memory_order_acquire))
+                    ? heap->chasingGcThreads
+                    : heap->normalGcThreads;
+        }
+        int maxUseful = maxUsefulThreadsForTask(heap, task, workUnits);
+        if (desired > maxUseful) {
+            desired = maxUseful;
+        }
+        bgWorkers = desired - 1;
+        if (bgWorkers > availHelpers) {
+            bgWorkers = availHelpers;
+        }
+    }
+    if (bgWorkers <= 0) {
+        memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
+               sizeof(HelixWorkerMetrics));
+        HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
+                                         task);
+        helix_aggregateTaskSkewReport(heap, task, 1, 0,
+                                      HELIX_WORKER_ID_COORDINATOR);
+        atomic_store_explicit(&heap->lastStwRootWorkers, 1U,
+                              memory_order_release);
+        mutex_unlock(&heap->taskDispatchLock);
+        return;
+    }
+
+    // Clear workerMetrics before waking helpers (taskDispatchLock is held, so
+    // no other parallel phase can write workerMetrics concurrently).
+    memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
+
+    helix_mutex_lock(&heap->workerLock);
+    heap->activeTask = (int)task;
+    heap->targetWorkersForTask = bgWorkers;
+    heap->maxTargetWorkersForTask = bgWorkers;
+    heap->runningWorkersForTask = 0;
+    heap->completedWorkersForTask = 0;
+    heap->taskEpoch++;
+    helix_cond_broadcast(&heap->workerWakeCond);
+    helix_mutex_unlock(&heap->workerLock);
+
+    HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR, task);
+
+    helix_mutex_lock(&heap->workerLock);
+    while (heap->runningWorkersForTask > 0) {
+        helix_cond_wait(&heap->workerDoneCond, &heap->workerLock);
+    }
+    int actualWorkers = heap->completedWorkersForTask + 1;
+    heap->activeTask = HELIX_TASK_NONE;
+    heap->targetWorkersForTask = 0;
+    heap->maxTargetWorkersForTask = 0;
+    heap->completedWorkersForTask = 0;
+    helix_mutex_unlock(&heap->workerLock);
+
+    helix_aggregateTaskSkewReport(heap, task, actualWorkers, bgWorkers,
+                                  HELIX_WORKER_ID_COORDINATOR);
+    atomic_store_explicit(&heap->lastStwRootWorkers, (uint32_t)actualWorkers,
+                          memory_order_release);
+    mutex_unlock(&heap->taskDispatchLock);
 }
 
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,

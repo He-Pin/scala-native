@@ -1125,15 +1125,32 @@ typedef struct MockCapturedStack {
     uintptr_t words[16];
     _Atomic(uint_fast64_t) markedIn;
     uint_fast64_t capturedIn;
+    uintptr_t *extraWords;
+    size_t extraWordCount;
+    bool skipScan;
+    bool emptyRange;
 } MockCapturedStack;
+
+static atomic_uint_fast64_t mockVThreadTracerCalls = 0;
 
 static void mockVThreadStackTracer(void **fields, GC_ScanRangeFn *scan,
                                    void *ctx) {
     MockCapturedStack *cs = (MockCapturedStack *)fields[0];
     if (cs == NULL)
         return;
+    atomic_fetch_add_explicit(&mockVThreadTracerCalls, 1ULL,
+                              memory_order_relaxed);
+    if (cs->skipScan)
+        return;
     atomic_store(&cs->markedIn, scalanative_GC_mark_cycle());
+    if (cs->emptyRange) {
+        scan(ctx, &cs->words[0], &cs->words[0]);
+        return;
+    }
     scan(ctx, &cs->words[0], &cs->words[16]);
+    if (cs->extraWords != NULL && cs->extraWordCount > 0U) {
+        scan(ctx, &cs->extraWords[0], &cs->extraWords[cs->extraWordCount]);
+    }
 }
 
 static NOINLINE uintptr_t setupSuspendedVTOwner(_Atomic(uintptr_t) *vtOwnerRoot,
@@ -8400,6 +8417,864 @@ static NOINLINE void test_phase4_delta_to_rset_demotion(void) {
            (unsigned long long)laterDeltaSum, (unsigned long long)demotedEdges);
 }
 
+// =============================================================================
+// Test 44: STW Parallel Root Stealing, O(1) Young-Clean VT Stack Skipping,
+//          Shared-Pinned-Region Soundness & Parallel Final-Mark VT Tracing
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test44StackMutatorArgs {
+    uint64_t id;
+    atomic_int *readyCount;
+    atomic_bool *stopFlag;
+    atomic_uintptr_t origYoungAddr;
+    atomic_bool verifiedOk;
+} Test44StackMutatorArgs;
+
+static NOINLINE void *test44StackMutatorThread(void *raw) {
+    Test44StackMutatorArgs *a = (Test44StackMutatorArgs *)raw;
+    // Keep a Young node live SOLELY on this carrier thread's C stack across
+    // multiple parallel STW root scans (proving parallel stack-stealing pins
+    // every mutator thread's stack root without dropping any thread).
+    TestNode *volatile stackYoung = allocNode(449000ULL + a->id);
+    assert(stackYoung != NULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uintptr_t origAddr = (uintptr_t)stackYoung;
+    atomic_store_explicit(&a->origYoungAddr, origAddr, memory_order_release);
+    atomic_fetch_add_explicit(a->readyCount, 1, memory_order_acq_rel);
+
+    while (!atomic_load_explicit(a->stopFlag, memory_order_acquire)) {
+        scalanative_GC_yield();
+        thread_yield();
+    }
+
+    TestNode *after = stackYoung;
+    assert((uintptr_t)after == origAddr);
+    verifyNode(after, 449000ULL + a->id);
+    atomic_store_explicit(&a->verifiedOk, true, memory_order_release);
+    return NULL;
+}
+#endif
+
+static NOINLINE void test44_allocFreshUnpinnedYoungDummy(uint64_t id) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    (void)allocNode(id);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+}
+
+static NOINLINE void test44_allocRaceOwner(_Atomic(uintptr_t) *raceOwnerRoot,
+                                           MockCapturedStack *raceStack) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    MockSuspendedStacks *raceOwner =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    raceOwner->capturedStackBuf = (void *)raceStack;
+    scalanative_GC_trace_owned(raceOwner, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    helixStoreRef(raceOwnerRoot, raceOwner);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+#define TEST44_ADDR_MASK ((uintptr_t)0x5A5A5A5A5A5A5A5AULL)
+
+static NOINLINE
+    uintptr_t test44_setupCaptureRaceYoungTarget(MockCapturedStack *raceStack,
+                                                 uint32_t *outReg) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *yRace = allocNode(445100ULL);
+    assert(yRace != NULL);
+    uintptr_t origAddr = (uintptr_t)yRace;
+    *outReg = HelixHeap_RegionIndex(&helixHeap, origAddr);
+    raceStack->words[2] = origAddr;
+    raceStack->skipScan = false;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return origAddr ^ TEST44_ADDR_MASK;
+}
+
+static NOINLINE void test44_setupSharedPinnedPair(
+    _Atomic(uintptr_t) *vtARoot, _Atomic(uintptr_t) *vtBRoot,
+    MockCapturedStack *stackA, MockCapturedStack *stackB, uintptr_t *outMaskA,
+    uintptr_t *outMaskB, uint32_t *outSharedRegion) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *yA = allocNode(446100ULL);
+    TestNode *yB = allocNode(446200ULL);
+    assert(yA != NULL && yB != NULL);
+    uint32_t regA = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)yA);
+    uint32_t regB = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)yB);
+    assert(regA == regB);
+    *outMaskA = (uintptr_t)yA ^ TEST44_ADDR_MASK;
+    *outMaskB = (uintptr_t)yB ^ TEST44_ADDR_MASK;
+    *outSharedRegion = regA;
+    stackA->words[1] = (uintptr_t)yA;
+    stackB->words[5] = (uintptr_t)yB;
+    // Isolate `vtA`/`vtB` into a separate Young region so ONLY
+    // `stackA`/`stackB` can keep `regA` alive & pinned!
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    MockSuspendedStacks *vtA =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    MockSuspendedStacks *vtB =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    vtA->capturedStackBuf = (void *)stackA;
+    vtB->capturedStackBuf = (void *)stackB;
+    // Register both vtA and vtB (work-stealing scan order is arbitrary;
+    // whichever runs second must record hitYoungGen BEFORE IsPinned!).
+    scalanative_GC_trace_owned(vtA, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    scalanative_GC_trace_owned(vtB, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    helixStoreRef(vtARoot, vtA);
+    helixStoreRef(vtBRoot, vtB);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+}
+
+static NOINLINE void test44_verifyStackWord(const MockCapturedStack *st,
+                                            size_t slot, uintptr_t maskedAddr,
+                                            uint64_t expectedId) {
+    uintptr_t actual = st->words[slot];
+    assert((actual ^ TEST44_ADDR_MASK) == maskedAddr);
+    verifyNode((TestNode *)actual, expectedId);
+}
+
+static NOINLINE void test44_populateOldTargets(_Atomic(uintptr_t) *oldRoot,
+                                               size_t nOldTargets) {
+    for (size_t i = 0; i < nOldTargets; i++) {
+        TestNode *n = allocNode(441000ULL + i);
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(oldRoot);
+        _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
+        helixStoreRef(&slots[i], n);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE uintptr_t
+test44_setupEvacControl(_Atomic(uintptr_t) *oldTargetsRoot, uint64_t id) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *ctrl = allocNode(id);
+    assert(ctrl != NULL);
+    uintptr_t masked = (uintptr_t)ctrl ^ TEST44_ADDR_MASK;
+    // Anchor `ctrl` strictly from an already-Old object (`oldTargets[0]->next`)
+    // rather than a conservative root so `ctrl`'s Young region stays UNPINNED
+    // in Young CSet and MUST actually evacuate & relocate on the next Young GC!
+    ArrayHeader *oldArr = (ArrayHeader *)helixLoadRef(oldTargetsRoot);
+    _Atomic(uintptr_t) *oldSlots = (_Atomic(uintptr_t) *)(oldArr + 1);
+    TestNode *oldAnchor = (TestNode *)helixLoadRef(&oldSlots[0]);
+    assert(oldAnchor != NULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&oldAnchor->next, ctrl);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return masked;
+}
+
+static NOINLINE void
+test44_verifyEvacControlMoved(_Atomic(uintptr_t) *oldTargetsRoot,
+                              uintptr_t origMask, uint64_t expectedId) {
+    ArrayHeader *oldArr = (ArrayHeader *)helixLoadRef(oldTargetsRoot);
+    _Atomic(uintptr_t) *oldSlots = (_Atomic(uintptr_t) *)(oldArr + 1);
+    TestNode *oldAnchor = (TestNode *)helixLoadRef(&oldSlots[0]);
+    assert(oldAnchor != NULL);
+    TestNode *moved =
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&oldAnchor->next);
+    assert(moved != NULL);
+    assert(((uintptr_t)moved ^ TEST44_ADDR_MASK) != origMask);
+    verifyNode(moved, expectedId);
+    helixStoreRef((_Atomic(uintptr_t) *)&oldAnchor->next, NULL);
+}
+
+static NOINLINE uintptr_t test44_reRegisterWithExtraTailYoung(
+    _Atomic(uintptr_t) *ownersRoot, size_t idx, MockCapturedStack *stackSlot,
+    size_t extraTailIdx, uint32_t *outReg) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *yFresh = allocNode(447100ULL);
+    assert(yFresh != NULL);
+    uintptr_t origAddr = (uintptr_t)yFresh;
+    *outReg = HelixHeap_RegionIndex(&helixHeap, origAddr);
+    // Place the Young target SOLELY in the trailing `extraWords` scalar/SIMD
+    // tail slot so we exercise BOTH `RegisterSpecialObjectUnique` cache
+    // invalidation AND Young discovery via `extraWords`!
+    stackSlot->extraWords[extraTailIdx] = origAddr;
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(ownersRoot);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
+    MockSuspendedStacks *owner =
+        (MockSuspendedStacks *)helixLoadRef(&slots[idx]);
+    assert(owner != NULL);
+    scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    return origAddr ^ TEST44_ADDR_MASK;
+}
+
+static NOINLINE void test44_verifyExtraWord(const MockCapturedStack *st,
+                                            size_t extraIdx,
+                                            uintptr_t maskedAddr,
+                                            uint64_t expectedId) {
+    uintptr_t actual = st->extraWords[extraIdx];
+    assert((actual ^ TEST44_ADDR_MASK) == maskedAddr);
+    verifyNode((TestNode *)actual, expectedId);
+}
+
+static NOINLINE void test44_setupNestedAndCyclicVtChains(
+    _Atomic(uintptr_t) *outerRoot, MockCapturedStack *outerStack,
+    MockCapturedStack *innerStack, MockCapturedStack *cycleAStack,
+    MockCapturedStack *cycleBStack) {
+    TestNode *nestedTarget = allocNode(448100ULL);
+    TestNode *cycleTarget = allocNode(448200ULL);
+    assert(nestedTarget != NULL && cycleTarget != NULL);
+    innerStack->words[7] = (uintptr_t)nestedTarget;
+    cycleBStack->words[6] = (uintptr_t)cycleTarget;
+
+    MockSuspendedStacks *vtInner =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    vtInner->capturedStackBuf = (void *)innerStack;
+    scalanative_GC_trace_owned(vtInner, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+
+    // Mutual VT-to-VT cycle (`vtCycleA <-> vtCycleB`) reachable ONLY via
+    // `vtInner`, proving Final-Mark fixpoint terminates cleanly on cycles.
+    MockSuspendedStacks *vtCycleA =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    MockSuspendedStacks *vtCycleB =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    vtCycleA->capturedStackBuf = (void *)cycleAStack;
+    vtCycleB->capturedStackBuf = (void *)cycleBStack;
+    scalanative_GC_trace_owned(vtCycleA, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    scalanative_GC_trace_owned(vtCycleB, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    cycleAStack->words[2] = (uintptr_t)vtCycleB;
+    cycleBStack->words[2] = (uintptr_t)vtCycleA;
+    innerStack->words[4] = (uintptr_t)vtCycleA;
+
+    // vtInner is reachable ONLY via vtOuter's suspended stack (never rooted!).
+    outerStack->words[3] = (uintptr_t)vtInner;
+
+    MockSuspendedStacks *vtOuter =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    vtOuter->capturedStackBuf = (void *)outerStack;
+    scalanative_GC_trace_owned(vtOuter, mockVThreadStackTracer,
+                               mockVThreadStackTracer);
+    helixStoreRef(outerRoot, vtOuter);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void
+test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
+    printf("[Test 44] STW Parallel Root Stealing, O(1) VT Young-Clean Skip & "
+           "Parallel Final-Mark VT Tracing...\n");
+
+    // 0. Unit audit of 4-wide & 8-wide 64B cache-line SIMD heap filters
+    //    (`HelixSimd_InHeapMask4` / `HelixSimd_InHeapMask8`), covering zero,
+    //    span==0, base==0, all-hit, individual lanes, exact bounds, high-bit
+    //    (>2^63) values, and 256-iteration PRNG cross-check vs scalar SWAR.
+    {
+        const uintptr_t base = (uintptr_t)0x0000100000000000ULL;
+        const size_t span = (size_t)0x0000000100000000ULL; // 4 GiB
+        uintptr_t zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        assert(HelixSimd_InHeapMask4(zeros, base, span) == 0U);
+        assert(HelixSimd_InHeapMask8(zeros, base, span) == 0U);
+        // span == 0 rejects all values; base == 0 matches 0 when span > 0.
+        assert(HelixSimd_InHeapMask4(zeros, base, 0U) == 0U);
+        assert(HelixSimd_InHeapMask8(zeros, base, 0U) == 0U);
+        assert(HelixSimd_InHeapMask8(zeros, 0U, 0U) == 0U);
+        assert(HelixSimd_InHeapMask4(zeros, 0U, 64U) == 0x0FU);
+        assert(HelixSimd_InHeapMask8(zeros, 0U, 64U) == 0xFFU);
+
+        uintptr_t nonHeap[8] = {
+            0U,
+            base - 1U,
+            base + span,
+            (uintptr_t)0x7FFFFFFFFFFFFFFFULL,
+            (uintptr_t)0x8000000000000000ULL,
+            (uintptr_t)0xFFFFFFFFFFFFFFFFULL,
+            0x12345U,
+            base - 8U,
+        };
+        assert(HelixSimd_InHeapMask4(&nonHeap[0], base, span) == 0U);
+        assert(HelixSimd_InHeapMask4(&nonHeap[4], base, span) == 0U);
+        assert(HelixSimd_InHeapMask8(nonHeap, base, span) == 0U);
+
+        uintptr_t allHits[8] = {
+            base,      base + 8U,          base + 0x10000U,  base + span - 1U,
+            base + 1U, base + (span >> 1), base + span - 8U, base + 0xDEAD000U,
+        };
+        assert(HelixSimd_InHeapMask4(&allHits[0], base, span) == 0x0FU);
+        assert(HelixSimd_InHeapMask4(&allHits[4], base, span) == 0x0FU);
+        assert(HelixSimd_InHeapMask8(allHits, base, span) == 0xFFU);
+
+        for (unsigned lane = 0U; lane < 8U; lane++) {
+            uintptr_t single[8];
+            memcpy(single, nonHeap, sizeof(single));
+            single[lane] = base + (uintptr_t)lane * 64U;
+            assert(HelixSimd_InHeapMask8(single, base, span) == (1U << lane));
+            if (lane < 4U) {
+                assert(HelixSimd_InHeapMask4(&single[0], base, span) ==
+                       (1U << lane));
+            } else {
+                assert(HelixSimd_InHeapMask4(&single[4], base, span) ==
+                       (1U << (lane - 4U)));
+            }
+        }
+        // High-bit (> 2^63) heap base verifies AVX2/SSE4.2 signed-xor compare.
+        const uintptr_t hiBase = (uintptr_t)0x8000100000000000ULL;
+        uintptr_t hiVals[8] = {
+            hiBase - 1U, hiBase,       hiBase + span - 1U,    hiBase + span,
+            0U,          hiBase + 16U, 0x7FFF000000000000ULL, hiBase + 0x1000U,
+        };
+        assert(HelixSimd_InHeapMask8(hiVals, hiBase, span) == 0xA6U);
+        assert(HelixSimd_InHeapMask4(&hiVals[0], hiBase, span) == 0x06U);
+        assert(HelixSimd_InHeapMask4(&hiVals[4], hiBase, span) == 0x0AU);
+
+        // 256-iteration deterministic PRNG cross-check against scalar SWAR.
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        for (int it = 0; it < 256; it++) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            uintptr_t rBase = (uintptr_t)(rng * 0x2545F4914F6CDD1DULL);
+            size_t rSpan = (size_t)(((rng >> 16) & 0xFFFFULL) << 12);
+            uintptr_t rVals[8];
+            for (int k = 0; k < 8; k++) {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                uint64_t v = rng * 0x2545F4914F6CDD1DULL;
+                rVals[k] = ((k + it) & 1)
+                               ? (uintptr_t)(rBase + (v % (rSpan + 1U)))
+                               : (uintptr_t)v;
+            }
+            assert(HelixSimd_InHeapMask8(rVals, rBase, rSpan) ==
+                   HelixSwar_InHeapMask8(rVals, rBase, rSpan));
+            assert(HelixSimd_InHeapMask4(&rVals[0], rBase, rSpan) ==
+                   HelixSwar_InHeapMask4(&rVals[0], rBase, rSpan));
+            assert(HelixSimd_InHeapMask4(&rVals[4], rBase, rSpan) ==
+                   HelixSwar_InHeapMask4(&rVals[4], rBase, rSpan));
+        }
+    }
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    uint8_t savedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_acquire);
+    uint8_t savedMaxPromoAge = helixHeap.maxPromotionAge;
+    uint32_t savedOldTrig = atomic_load_explicit(
+        &helixHeap.oldTriggerMinRegions, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.tenuringThreshold,
+                          (uint8_t)HELIX_PROMOTION_AGE, memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+
+    static _Atomic(uintptr_t) oldTargetsRoot;
+    static _Atomic(uintptr_t) vtOwnersRoot;
+    static _Atomic(uintptr_t) raceOwnerRoot;
+    static _Atomic(uintptr_t) emptyRangeOwnerRoot;
+    static _Atomic(uintptr_t) sharedVtARoot;
+    static _Atomic(uintptr_t) sharedVtBRoot;
+    static _Atomic(uintptr_t) nestedOuterRoot;
+    atomic_store_explicit(&oldTargetsRoot, 0U, memory_order_release);
+    atomic_store_explicit(&vtOwnersRoot, 0U, memory_order_release);
+    atomic_store_explicit(&raceOwnerRoot, 0U, memory_order_release);
+    atomic_store_explicit(&emptyRangeOwnerRoot, 0U, memory_order_release);
+    atomic_store_explicit(&sharedVtARoot, 0U, memory_order_release);
+    atomic_store_explicit(&sharedVtBRoot, 0U, memory_order_release);
+    atomic_store_explicit(&nestedOuterRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&oldTargetsRoot, &oldTargetsRoot + 1);
+    scalanative_GC_add_roots(&vtOwnersRoot, &vtOwnersRoot + 1);
+    scalanative_GC_add_roots(&raceOwnerRoot, &raceOwnerRoot + 1);
+    scalanative_GC_add_roots(&emptyRangeOwnerRoot, &emptyRangeOwnerRoot + 1);
+    scalanative_GC_add_roots(&sharedVtARoot, &sharedVtARoot + 1);
+    scalanative_GC_add_roots(&sharedVtBRoot, &sharedVtBRoot + 1);
+    scalanative_GC_add_roots(&nestedOuterRoot, &nestedOuterRoot + 1);
+
+    // 1. Build 128 Old target nodes in a NOINLINE helper + scrub stack before
+    //    promotion so no stale Young pointer lingers on main stack.
+    const size_t nOldTargets = 128U;
+    test42_allocObjArray(&oldTargetsRoot, nOldTargets);
+    test44_populateOldTargets(&oldTargetsRoot, nOldTargets);
+    scrubStackFrame();
+    for (int c = 0; c < 12; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+        if (atomic_load_explicit(&helixHeap.youngRegionCount,
+                                 memory_order_acquire) == 0U) {
+            break;
+        }
+    }
+    assert(atomic_load_explicit(&helixHeap.youngRegionCount,
+                                memory_order_acquire) == 0U);
+
+    // 2. Allocate 512 sleeping Old-only VT stacks (each with a 515-word buffer
+    //    exercising 8-wide 64B SIMD + 4-wide tail + 3-word scalar tail across
+    //    32 batches of 16 -> reliably exercises parallel STW root stealing!).
+    const size_t nSleepVts = 512U;
+    const size_t extraWordsPerVt = 515U;
+    MockCapturedStack *sleepStacks =
+        (MockCapturedStack *)calloc(nSleepVts, sizeof(MockCapturedStack));
+    uintptr_t *extraBuf =
+        (uintptr_t *)calloc(nSleepVts * extraWordsPerVt, sizeof(uintptr_t));
+    assert(sleepStacks != NULL && extraBuf != NULL);
+
+    test42_allocObjArray(&vtOwnersRoot, nSleepVts);
+    ArrayHeader *oldArrSnap = (ArrayHeader *)helixLoadRef(&oldTargetsRoot);
+    _Atomic(uintptr_t) *oldSlotsSnap = (_Atomic(uintptr_t) *)(oldArrSnap + 1);
+    for (size_t i = 0; i < nSleepVts; i++) {
+        sleepStacks[i].capturedIn = scalanative_GC_completed_mark_cycle();
+        uintptr_t *wbuf = &extraBuf[i * extraWordsPerVt];
+        for (size_t k = 0; k < extraWordsPerVt; k++) {
+            wbuf[k] = 0x10000ULL + k;
+        }
+        uintptr_t oldTargetAddr =
+            (uintptr_t)helixLoadRef(&oldSlotsSnap[i % nOldTargets]);
+        sleepStacks[i].words[i & 15U] = oldTargetAddr;
+        wbuf[(i & 7U) + 16U] = oldTargetAddr;
+        wbuf[extraWordsPerVt - 1U] = oldTargetAddr;
+        sleepStacks[i].extraWords = wbuf;
+        sleepStacks[i].extraWordCount = extraWordsPerVt;
+
+        MockSuspendedStacks *owner =
+            (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                suspendedStacksRtti, sizeof(MockSuspendedStacks));
+        owner->capturedStackBuf = (void *)&sleepStacks[i];
+        scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                                   mockVThreadStackTracer);
+        ArrayHeader *vtArr = (ArrayHeader *)helixLoadRef(&vtOwnersRoot);
+        _Atomic(uintptr_t) *vtSlots = (_Atomic(uintptr_t) *)(vtArr + 1);
+        helixStoreRef(&vtSlots[i], owner);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+
+    // Spawn 3 MT mutator threads holding live Young stack roots across STWs.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    const int nMutators = 3;
+    atomic_int mutatorsReady;
+    atomic_bool mutatorsStop;
+    atomic_init(&mutatorsReady, 0);
+    atomic_init(&mutatorsStop, false);
+    Test44StackMutatorArgs mutArgs[3];
+    pthread_t mutThreads[3];
+    for (int m = 0; m < nMutators; m++) {
+        mutArgs[m].id = (uint64_t)m;
+        mutArgs[m].readyCount = &mutatorsReady;
+        mutArgs[m].stopFlag = &mutatorsStop;
+        atomic_init(&mutArgs[m].origYoungAddr, 0U);
+        atomic_init(&mutArgs[m].verifiedOk, false);
+        assert(scalanative_GC_pthread_create(&mutThreads[m], NULL,
+                                             test44StackMutatorThread,
+                                             &mutArgs[m]) == 0);
+    }
+    while (atomic_load_explicit(&mutatorsReady, memory_order_acquire) <
+           nMutators) {
+        scalanative_GC_yield();
+        thread_yield();
+    }
+#endif
+
+    // Young GC #1: scans all 512 sleeping Old-only VT stacks EXACTLY ONCE,
+    // caches `youngCleanHandle`, and fans out across parallel STW workers.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    atomic_store_explicit(&mockVThreadTracerCalls, 0ULL, memory_order_release);
+    test44_allocFreshUnpinnedYoungDummy(442001ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uint64_t yg1Calls =
+        atomic_load_explicit(&mockVThreadTracerCalls, memory_order_acquire);
+    uint64_t yg1Skipped = atomic_load_explicit(
+        &helixHeap.lastStwSpecialYoungSkipped, memory_order_acquire);
+    uint32_t stwWorkers = atomic_load_explicit(&helixHeap.lastStwRootWorkers,
+                                               memory_order_acquire);
+    uint64_t stwScanWork = atomic_load_explicit(
+        &helixHeap.taskSkewReports[HELIX_TASK_STW_SCAN_ROOTS].lastWorkTotal,
+        memory_order_acquire);
+    assert(yg1Calls == nSleepVts);
+    assert(yg1Skipped == 0ULL);
+    assert(stwScanWork >= nSleepVts);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (helixHeap.normalGcThreads >= 2) {
+        assert(stwWorkers >= 2U);
+    }
+#endif
+
+    // Young GC #2: all 512 sleeping Old-only VT stacks MUST be O(1)-skipped
+    // with ZERO tracer callbacks invoked!
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    atomic_store_explicit(&mockVThreadTracerCalls, 0ULL, memory_order_release);
+    test44_allocFreshUnpinnedYoungDummy(442002ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uint64_t yg2Calls =
+        atomic_load_explicit(&mockVThreadTracerCalls, memory_order_acquire);
+    uint64_t yg2Skipped = atomic_load_explicit(
+        &helixHeap.lastStwSpecialYoungSkipped, memory_order_acquire);
+    assert(yg2Skipped == nSleepVts);
+    assert(yg2Calls == 0ULL);
+
+    // 3. Invariant 2: `scannedAnyRange == false` capture-race & zero-length
+    //    range guards (delimcc_oneshot.c:1443 before stacks->top set, and
+    //    empty `scan(ctx, p, p)` calls). Raise
+    //    tenuringThreshold/maxPromotionAge to 4 so pinned Young test regions
+    //    remain in YOUNG_SURVIVOR across 2-3 cycles and reclaim to FREE upon
+    //    unpinning, while a co-allocated unpinned `evacCtrlRoot` proves Young
+    //    evacuation was genuinely active!
+    quiesceBgGcBegin();
+    helixHeap.maxPromotionAge = 4U;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 4U,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    MockCapturedStack *raceStack =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    MockCapturedStack *emptyRangeStack =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    assert(raceStack != NULL && emptyRangeStack != NULL);
+    raceStack->capturedIn = scalanative_GC_completed_mark_cycle();
+    raceStack->skipScan = true;
+    emptyRangeStack->capturedIn = scalanative_GC_completed_mark_cycle();
+    emptyRangeStack->emptyRange = true;
+    test44_allocRaceOwner(&raceOwnerRoot, raceStack);
+    test44_allocRaceOwner(&emptyRangeOwnerRoot, emptyRangeStack);
+    test44_allocFreshUnpinnedYoungDummy(445001ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+
+    // Publish fresh Young targets onto both `raceStack` (no-call) and
+    // `emptyRangeStack` (zero-length range) with NO re-registration: next Young
+    // GC MUST scan & pin BOTH while evacuating `evacCtrlRoot`!
+    uint32_t raceYoungReg = UINT32_MAX;
+    uint32_t emptyRangeYoungReg = UINT32_MAX;
+    uintptr_t raceYoungMask =
+        test44_setupCaptureRaceYoungTarget(raceStack, &raceYoungReg);
+    emptyRangeStack->emptyRange = false;
+    uintptr_t emptyRangeYoungMask = test44_setupCaptureRaceYoungTarget(
+        emptyRangeStack, &emptyRangeYoungReg);
+    uintptr_t ctrlMask2 = test44_setupEvacControl(&oldTargetsRoot, 445901ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    test44_verifyEvacControlMoved(&oldTargetsRoot, ctrlMask2, 445901ULL);
+    assert(atomic_load(&helixHeap.regions[raceYoungReg].state) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load(&helixHeap.regions[emptyRangeYoungReg].state) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    test44_verifyStackWord(raceStack, 2U, raceYoungMask, 445100ULL);
+    test44_verifyStackWord(emptyRangeStack, 2U, emptyRangeYoungMask, 445100ULL);
+    // Resume & retire both -> next Young GC must reclaim both regions to FREE!
+    {
+        MockSuspendedStacks *ro =
+            (MockSuspendedStacks *)helixLoadRef(&raceOwnerRoot);
+        MockSuspendedStacks *eo =
+            (MockSuspendedStacks *)helixLoadRef(&emptyRangeOwnerRoot);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&ro->capturedStackBuf, 0U,
+                              memory_order_release);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&eo->capturedStackBuf, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&raceOwnerRoot, 0U, memory_order_release);
+        atomic_store_explicit(&emptyRangeOwnerRoot, 0U, memory_order_release);
+    }
+    // Safe: `capturedStackBuf` was cleared above before zeroing stack words.
+    raceStack->words[2] = 0U;
+    emptyRangeStack->words[2] = 0U;
+    test44_allocFreshUnpinnedYoungDummy(445003ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load(&helixHeap.regions[raceYoungReg].state) ==
+           HELIX_REGION_FREE);
+    assert(atomic_load(&helixHeap.regions[emptyRangeYoungReg].state) ==
+           HELIX_REGION_FREE);
+
+    // 4. Invariant 3: Shared-pinned-Young-region soundness (`hitYoungGen`
+    //    recorded BEFORE `HelixRegion_IsPinned`), with positive evac control.
+    MockCapturedStack *stackA =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    MockCapturedStack *stackB =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    assert(stackA != NULL && stackB != NULL);
+    stackA->capturedIn = scalanative_GC_completed_mark_cycle();
+    stackB->capturedIn = scalanative_GC_completed_mark_cycle();
+    uintptr_t sharedMaskA = 0, sharedMaskB = 0;
+    uint32_t sharedReg = UINT32_MAX;
+    test44_setupSharedPinnedPair(&sharedVtARoot, &sharedVtBRoot, stackA, stackB,
+                                 &sharedMaskA, &sharedMaskB, &sharedReg);
+    uintptr_t ctrlMask3a = test44_setupEvacControl(&oldTargetsRoot, 446901ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    test44_verifyEvacControlMoved(&oldTargetsRoot, ctrlMask3a, 446901ULL);
+    assert(atomic_load(&helixHeap.regions[sharedReg].state) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    test44_verifyStackWord(stackA, 1U, sharedMaskA, 446100ULL);
+    test44_verifyStackWord(stackB, 5U, sharedMaskB, 446200ULL);
+
+    // Resume vtA so ONLY vtB keeps `sharedReg` alive; vtB MUST NOT have cached
+    // `youngCleanHandle` when sharing `sharedReg`!
+    {
+        MockSuspendedStacks *va =
+            (MockSuspendedStacks *)helixLoadRef(&sharedVtARoot);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&va->capturedStackBuf, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&sharedVtARoot, 0U, memory_order_release);
+    }
+    stackA->words[1] = 0U;
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 4U,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    uintptr_t ctrlMask3b = test44_setupEvacControl(&oldTargetsRoot, 446902ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    test44_verifyEvacControlMoved(&oldTargetsRoot, ctrlMask3b, 446902ULL);
+    assert(atomic_load(&helixHeap.regions[sharedReg].state) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    test44_verifyStackWord(stackB, 5U, sharedMaskB, 446200ULL);
+    // Resume & retire vtB -> prove ONLY vtB was keeping `sharedReg` pinned!
+    {
+        MockSuspendedStacks *vb =
+            (MockSuspendedStacks *)helixLoadRef(&sharedVtBRoot);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&vb->capturedStackBuf, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&sharedVtBRoot, 0U, memory_order_release);
+    }
+    stackB->words[5] = 0U;
+    test44_allocFreshUnpinnedYoungDummy(446400ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load(&helixHeap.regions[sharedReg].state) ==
+           HELIX_REGION_FREE);
+
+    // 5. Invariant 4: Explicit re-registration (`RegisterSpecialObjectUnique`)
+    //    must invalidate `youngCleanHandle` for reused `(owner, handle)`, AND
+    //    Young targets discovered solely in `extraWords` scalar tail must pin!
+    uintptr_t savedTailOldAddr =
+        sleepStacks[0].extraWords[extraWordsPerVt - 1U];
+    uint32_t reusedYoungReg = UINT32_MAX;
+    uintptr_t reusedYoungMask = test44_reRegisterWithExtraTailYoung(
+        &vtOwnersRoot, 0U, &sleepStacks[0], extraWordsPerVt - 1U,
+        &reusedYoungReg);
+    uintptr_t ctrlMask4 = test44_setupEvacControl(&oldTargetsRoot, 447901ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    test44_verifyEvacControlMoved(&oldTargetsRoot, ctrlMask4, 447901ULL);
+    assert(atomic_load(&helixHeap.regions[reusedYoungReg].state) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    test44_verifyExtraWord(&sleepStacks[0], extraWordsPerVt - 1U,
+                           reusedYoungMask, 447100ULL);
+    // Restore Old target in `sleepStacks[0]` tail, prove `reusedYoungReg`
+    // reclaims to FREE, and restore tenuringThreshold for Invariants 5 & 6.
+    quiesceBgGcBegin();
+    sleepStacks[0].extraWords[extraWordsPerVt - 1U] = savedTailOldAddr;
+    quiesceBgGcEnd();
+    test44_allocFreshUnpinnedYoungDummy(447002ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(atomic_load(&helixHeap.regions[reusedYoungReg].state) ==
+           HELIX_REGION_FREE);
+    quiesceBgGcBegin();
+    helixHeap.maxPromotionAge = savedMaxPromoAge;
+    atomic_store_explicit(&helixHeap.tenuringThreshold,
+                          (uint8_t)HELIX_PROMOTION_AGE, memory_order_release);
+    quiesceBgGcEnd();
+
+    // 6. Invariant 5: Full STW MUST reset all cached `youngCleanHandle`s so
+    //    the next Young GC rescans all sleeping VTs once, and the following
+    //    Young GC re-caches and skips all 512 at O(1) again!
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    atomic_store_explicit(&mockVThreadTracerCalls, 0ULL, memory_order_release);
+    test44_allocFreshUnpinnedYoungDummy(447201ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uint64_t postFullCalls1 =
+        atomic_load_explicit(&mockVThreadTracerCalls, memory_order_acquire);
+    uint64_t postFullSkip1 = atomic_load_explicit(
+        &helixHeap.lastStwSpecialYoungSkipped, memory_order_acquire);
+    assert(postFullSkip1 == 0ULL);
+    assert(postFullCalls1 == nSleepVts);
+
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    atomic_store_explicit(&mockVThreadTracerCalls, 0ULL, memory_order_release);
+    test44_allocFreshUnpinnedYoungDummy(447202ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uint64_t postFullCalls2 =
+        atomic_load_explicit(&mockVThreadTracerCalls, memory_order_acquire);
+    uint64_t postFullSkip2 = atomic_load_explicit(
+        &helixHeap.lastStwSpecialYoungSkipped, memory_order_acquire);
+    assert(postFullSkip2 == nSleepVts);
+    assert(postFullCalls2 == 0ULL);
+
+    // 7. Invariant 6: Parallel Final-Mark STW VT Tracing
+    //    (`HELIX_TASK_STW_TRACE_VT_STACKS`) + nested & cyclic VT-to-VT
+    //    fixpoint + Layer 4 parallel worker fanout & metrics verification!
+    MockCapturedStack *outerStack =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    MockCapturedStack *innerStack =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    MockCapturedStack *cycleAStack =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    MockCapturedStack *cycleBStack =
+        (MockCapturedStack *)calloc(1, sizeof(MockCapturedStack));
+    assert(outerStack != NULL && innerStack != NULL && cycleAStack != NULL &&
+           cycleBStack != NULL);
+    outerStack->capturedIn = scalanative_GC_completed_mark_cycle();
+    innerStack->capturedIn = scalanative_GC_completed_mark_cycle();
+    cycleAStack->capturedIn = scalanative_GC_completed_mark_cycle();
+    cycleBStack->capturedIn = scalanative_GC_completed_mark_cycle();
+    test44_setupNestedAndCyclicVtChains(&nestedOuterRoot, outerStack,
+                                        innerStack, cycleAStack, cycleBStack);
+    // Promote nested/cyclic VT chain to Old with bg requests cleared first.
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    for (int c = 0; c < HELIX_PROMOTION_AGE + 2; c++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    uint64_t completedCycle = scalanative_GC_completed_mark_cycle();
+    for (size_t i = 0; i < nSleepVts; i++) {
+        assert(atomic_load(&sleepStacks[i].markedIn) == completedCycle);
+    }
+    assert(atomic_load(&outerStack->markedIn) == completedCycle);
+    assert(atomic_load(&innerStack->markedIn) == completedCycle);
+    assert(atomic_load(&cycleAStack->markedIn) == completedCycle);
+    assert(atomic_load(&cycleBStack->markedIn) == completedCycle);
+    verifyNode((TestNode *)innerStack->words[7], 448100ULL);
+    verifyNode((TestNode *)cycleBStack->words[6], 448200ULL);
+
+    uint64_t vtTraceWork = atomic_load_explicit(
+        &helixHeap.taskSkewReports[HELIX_TASK_STW_TRACE_VT_STACKS]
+             .lastWorkTotal,
+        memory_order_acquire);
+    uint32_t vtTraceWorkers = atomic_load_explicit(
+        &helixHeap.taskSkewReports[HELIX_TASK_STW_TRACE_VT_STACKS]
+             .lastWorkerCount,
+        memory_order_acquire);
+    assert(vtTraceWork >= nSleepVts);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (helixHeap.normalGcThreads >= 2) {
+        assert(vtTraceWorkers >= 2U);
+    }
+#endif
+
+    // Verify all 128 Old targets survived intact across all STWs.
+    {
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&oldTargetsRoot);
+        _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(arr + 1);
+        for (size_t i = 0; i < nOldTargets; i++) {
+            TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
+            verifyNode(n, 441000ULL + i);
+        }
+    }
+
+    // Stop and verify MT stack-root mutator threads.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&mutatorsStop, true, memory_order_release);
+    for (int m = 0; m < nMutators; m++) {
+        assert(pthread_join(mutThreads[m], NULL) == 0);
+        assert(
+            atomic_load_explicit(&mutArgs[m].verifiedOk, memory_order_acquire));
+    }
+#endif
+
+    // Clean up all suspended VT owners & off-heap mock stacks before final GC.
+    {
+        ArrayHeader *vtArr = (ArrayHeader *)helixLoadRef(&vtOwnersRoot);
+        _Atomic(uintptr_t) *vtSlots = (_Atomic(uintptr_t) *)(vtArr + 1);
+        for (size_t i = 0; i < nSleepVts; i++) {
+            MockSuspendedStacks *owner =
+                (MockSuspendedStacks *)helixLoadRef(&vtSlots[i]);
+            atomic_store_explicit(
+                (_Atomic(uintptr_t) *)&owner->capturedStackBuf, 0U,
+                memory_order_release);
+        }
+        MockSuspendedStacks *vtOuter =
+            (MockSuspendedStacks *)helixLoadRef(&nestedOuterRoot);
+        MockSuspendedStacks *vtInner =
+            (MockSuspendedStacks *)outerStack->words[3];
+        MockSuspendedStacks *vtCycleA =
+            (MockSuspendedStacks *)innerStack->words[4];
+        MockSuspendedStacks *vtCycleB =
+            (MockSuspendedStacks *)cycleAStack->words[2];
+        atomic_store_explicit((_Atomic(uintptr_t) *)&vtCycleB->capturedStackBuf,
+                              0U, memory_order_release);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&vtCycleA->capturedStackBuf,
+                              0U, memory_order_release);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&vtInner->capturedStackBuf,
+                              0U, memory_order_release);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&vtOuter->capturedStackBuf,
+                              0U, memory_order_release);
+    }
+
+    quiesceBgGcBegin();
+    helixHeap.maxPromotionAge = savedMaxPromoAge;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldTrig,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    atomic_store_explicit(&oldTargetsRoot, 0U, memory_order_release);
+    atomic_store_explicit(&vtOwnersRoot, 0U, memory_order_release);
+    atomic_store_explicit(&nestedOuterRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&nestedOuterRoot, &nestedOuterRoot + 1);
+    scalanative_GC_remove_roots(&sharedVtBRoot, &sharedVtBRoot + 1);
+    scalanative_GC_remove_roots(&sharedVtARoot, &sharedVtARoot + 1);
+    scalanative_GC_remove_roots(&emptyRangeOwnerRoot, &emptyRangeOwnerRoot + 1);
+    scalanative_GC_remove_roots(&raceOwnerRoot, &raceOwnerRoot + 1);
+    scalanative_GC_remove_roots(&vtOwnersRoot, &vtOwnersRoot + 1);
+    scalanative_GC_remove_roots(&oldTargetsRoot, &oldTargetsRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    free(cycleBStack);
+    free(cycleAStack);
+    free(outerStack);
+    free(innerStack);
+    free(stackA);
+    free(stackB);
+    free(emptyRangeStack);
+    free(raceStack);
+    free(extraBuf);
+    free(sleepStacks);
+
+    printf("  PASS (stwWorkers=%u vtTraceW=%u, yg1Calls=%llu/skip=%llu -> "
+           "yg2Calls=%llu/skip=%llu, postFullRescan=%llu -> reSkip=%llu, "
+           "evac-ctrl + capture/empty-range + shared-pin + tail-rereg + cyclic "
+           "VT Final-Mark OK)\n",
+           stwWorkers, vtTraceWorkers, (unsigned long long)yg1Calls,
+           (unsigned long long)yg1Skipped, (unsigned long long)yg2Calls,
+           (unsigned long long)yg2Skipped, (unsigned long long)postFullCalls1,
+           (unsigned long long)postFullSkip2);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -8481,6 +9356,7 @@ int main(void) {
     test_full_stw_pin_aware_sweep_and_recycled_gaps();
     test_worker_slot_skew_oracle_and_cache_line_audit();
     test_phase4_delta_to_rset_demotion();
+    test_stw_parallel_root_stealing_and_vt_young_clean_skip();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

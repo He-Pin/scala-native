@@ -1022,8 +1022,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->youngPromotedBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&heap->youngEvacCopiedBytes, 0, memory_order_relaxed);
 
-    // Ensure cardSnapshot is mapped before entering STW.
+    // Ensure cardSnapshot is mapped and normal GC helper workers are spawned
+    // BEFORE entering STW (never pthread_create inside STW).
     HelixHeap_EnsureYoungMetadata(heap);
+    HelixHeap_EnsureWorkersForTask(heap, false);
 
     // -------------------------------------------------------------------------
     // Short STW Init-Young
@@ -1069,19 +1071,14 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t iyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
-    // Conservative root scan: pin any Young/Survivor region directly referenced
-    // by stack/regs/roots (Old/Humongous -> Young refs are covered by cards).
-    // Pass onRoot=NULL so HelixRoots_ScanAll uses the O(1) word < r->top
-    // direct-pin shortcut; pinned Young regions have all populated cards
-    // bulk-dirtied below for parallel helix_workerYoungEvac scanning.
-    HelixRoots_ScanAll(heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY,
-                       -1, NULL, NULL);
+    // Fused parallel STW root + specialObjects scan: steals mutator thread
+    // stacks, custom roots, and specialObjects (BlobArrays & SuspendedStacks
+    // with O(1) youngCleanHandle skipping) across already-spawned GC workers
+    // using 8-wide 64B SIMD in-heap filtering + O(1) word < r->top pinning.
+    HelixRoots_ScanAllAndSpecialsSTW(heap, /*pinRegions=*/true,
+                                     HELIX_ROOT_FILTER_YOUNG_ONLY, -1);
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
-    // Conservative scan of BlobArrays and ObjectTracer owners (cannot rewrite
-    // raw bytes).
-    helix_scanAllSpecialObjects(heap, /*pinRegions=*/true,
-                                HELIX_ROOT_FILTER_YOUNG_ONLY, -1, NULL, NULL);
-    uint64_t iyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
+    uint64_t iyT3 = iyT2;
 
     // Populate Young CSet (all non-empty, unpinned Young/Survivor regions).
     // Pinned Young regions stay in place: mark their populated cards dirty for

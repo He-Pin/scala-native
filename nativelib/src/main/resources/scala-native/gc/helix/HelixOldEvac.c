@@ -105,11 +105,12 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
     mutex_lock(&heap->specialObjectsLock);
     size_t writeIdx = 0;
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
-        Object *obj = heap->specialObjects[i];
+        HelixSpecialEntry entry = heap->specialObjects[i];
+        Object *obj = entry.obj;
         if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
             HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
             !helixIsResumedObjectTracerOwner(obj)) {
-            heap->specialObjects[writeIdx++] = obj;
+            heap->specialObjects[writeIdx++] = entry;
         }
     }
     heap->specialObjectCount = writeIdx;
@@ -892,9 +893,10 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
 
     // Ensure cardSnapshot, liveBitmap, oldDeltaCards, oldGroupCardSnapshot,
-    // and CRDT are mapped before entering STW or publishing oldGcActive = true.
+    // CRDT, and normal helper workers are ready BEFORE entering STW.
     HelixHeap_EnsureYoungMetadata(heap);
     HelixHeap_EnsureOldMetadata(heap);
+    HelixHeap_EnsureWorkersForTask(heap, false);
 
     // Block new Young GCs and wait for any active Young GC to finish so no
     // Young worker holds a pre-TAMS PLAB before snapshotting TAMS.
@@ -1038,19 +1040,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t imT2 = dbgOld ? Time_current_nanos() : 0ULL;
 
-    HelixLocalStack initStack;
-    HelixLocalStack_Init(&initStack, &heap->oldMarkQueue);
-    HelixLocalStack initYoungStack;
-    HelixLocalStack_Init(&initYoungStack, &heap->oldMarkYoungQueue);
-    HelixLocalSpanQueue initSpans;
-    HelixLocalSpanQueue_Init(&initSpans, &heap->oldSpanQueue);
-    OldMarkRootCtx initRootCtx = {&initStack, &initYoungStack, &initSpans};
-    HelixRoots_ScanAll(heap, /*pinRegions=*/false,
-                       HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, -1,
-                       helix_oldMarkRootCallback, &initRootCtx);
-    HelixLocalStack_Flush(&initStack);
-    HelixLocalStack_Flush(&initYoungStack);
-    HelixLocalSpanQueue_Flush(&initSpans);
+    HelixRoots_ScanOldMarkRootsSTW(heap, /*pinRegions=*/false,
+                                   HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG,
+                                   false);
 
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);
@@ -1298,14 +1290,12 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                     HELIX_CYCLE_PIN_OLD_GROUP);
             }
 
-            // Conservative roots & special objects: pin hit regions out of
-            // Group g (using HELIX_CYCLE_PIN_OLD_GROUP bit only).
-            HelixRoots_ScanAll(heap, /*pinRegions=*/true,
-                               HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g, NULL,
-                               NULL);
-            helix_scanAllSpecialObjects(heap, /*pinRegions=*/true,
-                                        HELIX_ROOT_FILTER_OLD_GROUP, (int32_t)g,
-                                        NULL, NULL);
+            // Fused parallel conservative roots & special objects scan: pin hit
+            // regions out of Group g (using HELIX_CYCLE_PIN_OLD_GROUP bit
+            // only).
+            HelixRoots_ScanAllAndSpecialsSTW(heap, /*pinRegions=*/true,
+                                             HELIX_ROOT_FILTER_OLD_GROUP,
+                                             (int32_t)g);
 
             uint32_t armedInGroup = 0;
             for (uint32_t i = 0; i < group->count; i++) {

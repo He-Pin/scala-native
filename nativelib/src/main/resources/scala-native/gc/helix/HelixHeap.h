@@ -29,6 +29,19 @@ typedef struct HelixCustomRoots {
     HelixRootNode *head;
 } HelixCustomRoots;
 
+// Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
+// one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
+// `youngCleanHandle` keeps single-realloc accounting and L1 cache locality.
+typedef struct HelixSpecialEntry {
+    Object *obj;
+    // Cached non-NULL `obj->fields[0]` handle observed when Init-Young STW
+    // confirmed an immutable one-shot ObjectTracer owner held zero references
+    // into any Young/Survivor region (enabling O(1) skip on subsequent Young
+    // GCs while sleeping). Cleared on resume/handle change, re-registration,
+    // Full STW, and AfterForkChild.
+    void *youngCleanHandle;
+} HelixSpecialEntry;
+
 // WeakSlots regions registered outside the heap (e.g. GC.WeakSlots).
 typedef struct HelixWeakSlotRegion {
     void **slots;
@@ -60,7 +73,9 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_RECLAIM_REGIONS = 10,
     HELIX_TASK_OLD_MERGE_CARDS = 11,
     HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS = 12,
-    HELIX_TASK_COUNT = 13
+    HELIX_TASK_STW_SCAN_ROOTS = 13,
+    HELIX_TASK_STW_TRACE_VT_STACKS = 14,
+    HELIX_TASK_COUNT = 15
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -361,9 +376,14 @@ typedef struct HelixHeap {
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.
     mutex_t specialObjectsLock;
-    Object **specialObjects;
+    HelixSpecialEntry *specialObjects;
     size_t specialObjectCount;
     size_t specialObjectCap;
+    // Ephemeral STW parallel root-stealing / VT-tracing state pointer (set
+    // strictly inside STW around `HelixHeap_RunStwParallelTask`, NULL idle).
+    _Atomic(void *) stwRootScanState;
+    atomic_uint_fast64_t lastStwSpecialYoungSkipped;
+    atomic_uint_fast32_t lastStwRootWorkers;
 
     // Grouping plan for current Old GC cycle.
     HelixGroupPlan groupPlan;
@@ -902,6 +922,23 @@ void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);
 // Parallel worker dispatch (supports lazy init & chasing mode dynamic burst).
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
+// Run a parallel worker task strictly inside STW using ONLY already-spawned
+// helper workers via non-blocking `mutex_tryLock(&heap->taskDispatchLock)`
+// (never calls pthread_create/sysconf/malloc inside STW; falls back cleanly to
+// the calling coordinator when helpers are unspawned or taskDispatchLock is
+// held by a co-running Old GC).
+void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
+                                  size_t workUnits, bool useChasingThreads);
+
+// Invalidate all cached `youngCleanHandle` entries in `specialObjects` (must
+// hold `specialObjectsLock` or run exclusively in STW / single-threaded child).
+static inline void
+HelixHeap_ResetSpecialYoungCleanHandlesLocked(HelixHeap *heap) {
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        heap->specialObjects[i].youngCleanHandle = NULL;
+    }
+}
+
 void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                size_t workUnits, bool useChasingThreads);
 void HelixHeap_RunParallelTaskResumable(HelixHeap *heap, HelixWorkerTask task,

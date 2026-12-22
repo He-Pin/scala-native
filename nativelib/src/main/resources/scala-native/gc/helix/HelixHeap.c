@@ -728,6 +728,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         }
     }
     mutex_init(&heap->specialObjectsLock);
+    heap->specialObjects = NULL;
+    heap->specialObjectCount = 0;
+    heap->specialObjectCap = 0;
+    atomic_init(&heap->stwRootScanState, NULL);
+    atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
+    atomic_init(&heap->lastStwRootWorkers, 0U);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
 
@@ -952,6 +958,11 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         }
     }
     mutex_init(&heap->specialObjectsLock);
+    HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
+    atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
 
@@ -3841,8 +3852,8 @@ bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
     if (heap->specialObjectCount == heap->specialObjectCap) {
         size_t newCap =
             heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
-        Object **items =
-            (Object **)realloc(heap->specialObjects, newCap * sizeof(Object *));
+        HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
+            heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
         if (items == NULL) {
             mutex_unlock(&heap->specialObjectsLock);
             GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
@@ -3852,7 +3863,9 @@ bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
         heap->specialObjects = items;
         heap->specialObjectCap = newCap;
     }
-    heap->specialObjects[heap->specialObjectCount++] = obj;
+    heap->specialObjects[heap->specialObjectCount].obj = obj;
+    heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    heap->specialObjectCount++;
     mutex_unlock(&heap->specialObjectsLock);
     return true;
 }
@@ -3862,7 +3875,11 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
         return false;
     mutex_lock(&heap->specialObjectsLock);
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
-        if (heap->specialObjects[i] == obj) {
+        if (heap->specialObjects[i].obj == obj) {
+            // Invalidate any cached Young-clean handle on explicit
+            // re-registration so reused owner/handle pairs are always
+            // rescanned.
+            heap->specialObjects[i].youngCleanHandle = NULL;
             mutex_unlock(&heap->specialObjectsLock);
             return true;
         }
@@ -3870,8 +3887,8 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     if (heap->specialObjectCount == heap->specialObjectCap) {
         size_t newCap =
             heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
-        Object **items =
-            (Object **)realloc(heap->specialObjects, newCap * sizeof(Object *));
+        HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
+            heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
         if (items == NULL) {
             mutex_unlock(&heap->specialObjectsLock);
             GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
@@ -3881,7 +3898,9 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
         heap->specialObjects = items;
         heap->specialObjectCap = newCap;
     }
-    heap->specialObjects[heap->specialObjectCount++] = obj;
+    heap->specialObjects[heap->specialObjectCount].obj = obj;
+    heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    heap->specialObjectCount++;
     mutex_unlock(&heap->specialObjectsLock);
     return true;
 }
@@ -3894,8 +3913,8 @@ void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap) {
             targetCap *= 2U;
         }
         if (targetCap < heap->specialObjectCap) {
-            Object **shrunk = (Object **)realloc(heap->specialObjects,
-                                                 targetCap * sizeof(Object *));
+            HelixSpecialEntry *shrunk = (HelixSpecialEntry *)realloc(
+                heap->specialObjects, targetCap * sizeof(HelixSpecialEntry));
             if (shrunk != NULL) {
                 heap->specialObjects = shrunk;
                 heap->specialObjectCap = targetCap;

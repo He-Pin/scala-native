@@ -515,13 +515,44 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
 // =============================================================================
 typedef struct SpecialScanCtx {
     HelixHeap *heap;
+    uint32_t committed;
     bool pinRegions;
     bool skipAboveTams;
     HelixRootFilter filter;
     int32_t filterGroupId;
     HelixRootObjectCallback onObj;
     void *userCtx;
+    bool scannedAnyRange;
+    bool hitYoungGen;
+    uint64_t scannedBytes;
 } SpecialScanCtx;
+
+// Ephemeral stack-allocated work-stealing descriptor for STW parallel root
+// scanning (`HELIX_TASK_STW_SCAN_ROOTS`, zero malloc inside STW).
+typedef struct HelixStwRootScanState {
+    uint32_t committed;
+    bool pinRegions;
+    bool scanSpecials;
+    bool isOldMarkMode;
+    HelixRootFilter filter;
+    int32_t filterGroupId;
+    bool useYoungBits;
+    const uint64_t *youngBits;
+    atomic_uintptr_t mutatorCursor;
+    atomic_uintptr_t customRootCursor;
+    atomic_size_t specialCursor;
+    size_t specialCount;
+    atomic_uint_fast64_t specialYoungSkipped;
+} HelixStwRootScanState;
+
+// Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
+// parallel suspended virtual-thread stack tracing
+// (`HELIX_TASK_STW_TRACE_VT_STACKS`).
+typedef struct HelixStwTraceVtState {
+    GC_ObjectTracerFn *trace;
+    size_t specialCount;
+    atomic_size_t specialCursor;
+} HelixStwTraceVtState;
 
 static inline bool helixRootFilterSkipRegion(HelixRegion *r,
                                              HelixRootFilter filter,
@@ -549,19 +580,45 @@ static INLINE bool isYoungRegionState(HelixRegionState st) {
     return st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR;
 }
 
+// Eligible for O(1) Young-clean handle caching & resumed-owner pruning iff the
+// object has an ObjectTracer (`RTTI_FLAG_HAS_OBJECT_TRACER`, e.g. one-shot
+// SuspendedStacks), is not an array / intrinsically pinned BlobArray, and has
+// no mutable raw pointer fields outside `fields[0]`.
+static inline bool helixIsCacheableObjectTracerOwner(const Rtti *rtti) {
+    if (!Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
+        Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY) ||
+        HelixObject_IsIntrinsicPinned(rtti)) {
+        return false;
+    }
+    const int32_t *offsets = rtti->refFieldOffsets;
+    if (offsets == NULL) {
+        return false;
+    }
+    int i = 0;
+    while (offsets[i] != LAST_FIELD_OFFSET) {
+        i++;
+    }
+    for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+        if (offsets[i] != (int32_t)offsetof(Object, fields)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // One-shot virtual-thread SuspendedStacks (`RTTI_FLAG_HAS_OBJECT_TRACER`)
 // initializes its sole field `stacks` (`fields[0]`) to non-NULL before calling
 // `scalanative_GC_trace_owned`, and `scalanative_continuation_oneshot_resume`
 // clears `*stacks = NULL` upon resume. Once cleared it owns no suspended
-// stacks and can be pruned immediately from `specialObjects` even if tenured
-// to Old or residing in a pinned Young region.
+// stacks (and no other mutable raw Ptr fields) and can be pruned immediately
+// from `specialObjects` even if tenured to Old or residing in a pinned Young
+// region.
 static inline bool helixIsResumedObjectTracerOwner(const Object *obj) {
     uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
     if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
         return false;
     Rtti *rtti = HelixObject_RttiFromHeader(h);
-    if (!Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
-        HelixObject_IsIntrinsicPinned(rtti)) {
+    if (!helixIsCacheableObjectTracerOwner(rtti)) {
         return false;
     }
     return atomic_load_explicit((_Atomic(uintptr_t) *)&obj->fields[0],
@@ -594,9 +651,13 @@ HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,
                                           bool callerIsMutator);
 HELIX_INTERNAL void
-helix_scanAllSpecialObjects(HelixHeap *heap, bool pinRegions,
-                            HelixRootFilter filter, int32_t filterGroupId,
-                            HelixRootObjectCallback onObj, void *userCtx);
+helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
+                          uint32_t committed, bool pinRegions,
+                          HelixRootFilter filter, int32_t filterGroupId,
+                          HelixRootObjectCallback onObj, void *userCtx,
+                          uint64_t *outYoungSkipped, uint64_t *outScannedBytes);
+HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap,
                                                           uint8_t csetTag,
                                                           bool pruneDeadOld);
@@ -608,8 +669,8 @@ HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
                                                      uint32_t regionCount);
 HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                                                                 uint32_t rIdx);
-HELIX_INTERNAL void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
-                                                       void *high);
+HELIX_INTERNAL NO_SANITIZE void
+helix_scanSpecialConservativeRange(void *rawCtx, void *low, void *high);
 HELIX_INTERNAL void helix_scanObjectConservativeFields(
     HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
     bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,

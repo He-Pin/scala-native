@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixCollectorInternal.h"
+#include "stackOverflowGuards.h"
 
 static void enterOldMarkWorker(HelixHeap *heap) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
@@ -728,30 +729,43 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     }
 }
 
-// Run ObjectTracer callbacks (e.g. virtual-thread SuspendedStacks) strictly
-// during STW so delimcc_oneshot.c never races with concurrent markCycle
-// updates.
-void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
-    GC_ObjectTracerFn *trace =
-        atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
-    if (trace == NULL)
+// Run ObjectTracer callbacks (e.g. virtual-thread SuspendedStacks) in parallel
+// strictly during STW so delimcc_oneshot.c never races with concurrent
+// markCycle updates while scaling to tens of thousands of sleeping coroutines.
+void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
+    HelixStwTraceVtState *st = (HelixStwTraceVtState *)atomic_load_explicit(
+        &heap->stwRootScanState, memory_order_acquire);
+    if (st == NULL || st->trace == NULL) {
         return;
+    }
 
-    // Fixpoint loop handles suspended virtual threads referencing other
-    // suspended virtual threads.
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        HelixLocalStack stack;
-        HelixLocalStack_Init(&stack, &heap->oldMarkQueue);
-        HelixLocalStack youngStack;
-        HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
-        HelixLocalSpanQueue spans;
-        HelixLocalSpanQueue_Init(&spans, &heap->oldSpanQueue);
-        OldMarkRootCtx rootCtx = {&stack, &youngStack, &spans};
-        mutex_lock(&heap->specialObjectsLock);
-        for (size_t i = 0; i < heap->specialObjectCount; i++) {
-            Object *obj = heap->specialObjects[i];
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    HelixLocalStack stack;
+    HelixLocalStack_Init(&stack, &heap->oldMarkQueue);
+    HelixLocalStack youngStack;
+    HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
+    HelixLocalSpanQueue spans;
+    HelixLocalSpanQueue_Init(&spans, &heap->oldSpanQueue);
+    OldMarkRootCtx rootCtx = {&stack, &youngStack, &spans};
+
+    uint64_t localWorkUnits = 0ULL;
+    uint64_t localBytesScanned = 0ULL;
+    const size_t batch = 16U;
+    for (;;) {
+        size_t start = atomic_fetch_add_explicit(&st->specialCursor, batch,
+                                                 memory_order_relaxed);
+        if (start >= st->specialCount) {
+            break;
+        }
+        size_t end = start + batch;
+        if (end > st->specialCount) {
+            end = st->specialCount;
+        }
+        for (size_t i = start; i < end; i++) {
+            if (i + 4U < end && heap->specialObjects[i + 4U].obj != NULL) {
+                HelixSwar_PrefetchReadNT(heap->specialObjects[i + 4U].obj);
+            }
+            Object *obj = heap->specialObjects[i].obj;
             if (obj == NULL ||
                 HelixHeap_FindObjectContainingSTW(heap, (uintptr_t)obj) != obj)
                 continue;
@@ -763,24 +777,64 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
                 continue;
             Rtti *rtti = HelixObject_RttiFromHeader(h);
             if (Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
-                // Ensure newly allocated (allocate-black) owner is also live.
-                SpecialScanCtx sctx = {heap,    false,
-                                       false,   HELIX_ROOT_FILTER_ALL,
-                                       -1,      helix_oldMarkRootCallback,
-                                       &rootCtx};
-                trace((void **)obj->fields, helix_scanSpecialConservativeRange,
-                      &sctx);
+                SpecialScanCtx sctx = {heap,
+                                       committed,
+                                       false,
+                                       false,
+                                       HELIX_ROOT_FILTER_ALL,
+                                       -1,
+                                       helix_oldMarkRootCallback,
+                                       &rootCtx,
+                                       false,
+                                       false,
+                                       0ULL};
+                st->trace((void **)obj->fields,
+                          helix_scanSpecialConservativeRange, &sctx);
+                localBytesScanned += sctx.scannedBytes;
             }
         }
+        localWorkUnits += (uint64_t)(end - start);
+    }
+
+    HelixLocalStack_Flush(&stack);
+    HelixLocalStack_Flush(&youngStack);
+    HelixLocalSpanQueue_Flush(&spans);
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localWorkUnits,
+                                  localBytesScanned, 0ULL);
+}
+
+void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
+    GC_ObjectTracerFn *trace =
+        atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
+    if (trace == NULL)
+        return;
+
+    // Prime stackOverflowGuards.h / scalanative_page_size() lazy static caches
+    // once on the coordinator before waking parallel STW VT-tracing helpers.
+    (void)stackGuardPages();
+
+    // Fixpoint loop handles suspended virtual threads referencing other
+    // suspended virtual threads.
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        mutex_lock(&heap->specialObjectsLock);
+        size_t count = heap->specialObjectCount;
+        if (count > 0U) {
+            HelixStwTraceVtState st;
+            st.trace = trace;
+            st.specialCount = count;
+            atomic_init(&st.specialCursor, 0U);
+            size_t workUnits = (count + 15U) / 16U;
+            atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
+                                  memory_order_release);
+            HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_TRACE_VT_STACKS,
+                                         workUnits, false);
+            atomic_store_explicit(&heap->stwRootScanState, NULL,
+                                  memory_order_release);
+        }
         mutex_unlock(&heap->specialObjectsLock);
-        bool hadNewWork =
-            (stack.cur != NULL && stack.cur->count > 0) ||
-            (youngStack.cur != NULL && youngStack.cur->count > 0) ||
-            (spans.pushChunk != NULL && spans.pushChunk->count > 0);
-        HelixLocalStack_Flush(&stack);
-        HelixLocalStack_Flush(&youngStack);
-        HelixLocalSpanQueue_Flush(&spans);
-        if (hadNewWork || !HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
+        if (!HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
             !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue)) {
             progress = true;
