@@ -174,7 +174,7 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
         atomic_fetch_add_explicit(&heap->regions[rIdx].liveBytes, size,
                                   memory_order_relaxed);
         Rtti *rtti = HelixObject_RttiFromHeader(h);
-        if (HelixObject_IsPointerFreeArray(rtti)) {
+        if (HelixObject_IsPointerFree(rtti)) {
             return;
         }
         HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
@@ -365,6 +365,9 @@ static INLINE size_t scanOldMarkObject(
     HelixObject_AssertLockWords(obj, h);
     Rtti *rtti = HelixObject_RttiFromHeader(h);
     size_t sz = HelixObject_SizeFromHeader(obj, h);
+    if (HelixObject_IsPointerFree(rtti)) {
+        return sz;
+    }
 
     int32_t refKind = Rtti_ReferenceKind(rtti);
     bool deferRef = helix_shouldDeferReferenceKind(heap, refKind);

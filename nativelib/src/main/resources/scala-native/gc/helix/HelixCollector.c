@@ -269,7 +269,7 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
-        const bool pointerFree = HelixObject_IsPointerFreeArray(rtti);
+        const bool pointerFree = HelixObject_IsPointerFree(rtti);
 
         if (csetTag == HELIX_CSET_YOUNG) {
             if (youngCtx != NULL && youngCtx->stats != NULL) {
