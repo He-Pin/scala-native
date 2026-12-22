@@ -26,6 +26,7 @@ Verifies Helix GC's 5-layer formal safety & quantitative verification gates:
   2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
   3. Z3 SMT adversarial topology counterexample search & 5-topology simulator (check-helix-workspan.py)
   4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
+  4b. Layer 4 Microarchitectural Roofline / Cache-Line ABI & Hot-Path SIMD/MCA gates (check-helix-roofline.py, check-helix-mca.sh)
   5. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
      - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
@@ -59,6 +60,8 @@ PIN_TLA_CFG="$FORMAL_DIR/HelixPinRescue.cfg"
 PIN_LEAN_SPEC="$FORMAL_DIR/HelixPinRescue.lean"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
+ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
+MCA_SH_GATE="$ROOT/scripts/check-helix-mca.sh"
 
 # --- Locate Lean 4.19.0 ---
 if [[ -z "${LEAN_BIN:-}" ]]; then
@@ -168,6 +171,10 @@ if [[ "$MODE" == "quick" ]]; then
 else
   "$FORMAL_PY" "$PACING_PY_GATE"
 fi
+
+echo "=== [4b/5] Microarchitecture Roofline, Cache-Line ABI & Hot-Path SIMD/MCA Gates ==="
+"$FORMAL_PY" "$ROOFLINE_PY_GATE"
+PYTHON="$FORMAL_PY" "$MCA_SH_GATE"
 
 # --- Check Java >= 21 for Apalache 0.63.0 ---
 if ! command -v java >/dev/null 2>&1; then
