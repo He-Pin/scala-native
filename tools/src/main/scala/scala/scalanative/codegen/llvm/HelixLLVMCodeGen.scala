@@ -1,0 +1,164 @@
+package scala.scalanative
+package codegen
+package llvm
+
+/** Helix GC LLVM IR codegen helpers extracted from [[AbstractCodeGen]].
+ *
+ *  Encapsulates `preserve_mostcc` / `cold` slow-path barrier calling
+ *  conventions, per-function tracking of `scalanative_GC_helix_state` flag
+ *  checks (`!prof` unlikely branch weights) and startup-immutable fields
+ *  (`!invariant.load`), and safepoint trap compiler fences (`~{memory}`).
+ */
+private[llvm] final class HelixLLVMCodeGen(
+    meta: Metadata,
+    moduleBuilder: ir.ModuleBuilder
+) {
+  private val useBarriers: Boolean = meta.platform.useHelixGCBarriers
+  private val types = moduleBuilder.types
+  private val constants = moduleBuilder.constants
+
+  // Slow-path Helix barrier C entrypoints keep caller-saved registers intact
+  // (`preserve_mostcc`) and are marked `cold` so inlined fast paths do not
+  // spill registers across barrier checks (inspired by PR #5292).
+  // Must match `HELIX_BARRIER_SLOW_PATH` (void) and `HELIX_LVB_SLOW_PATH`
+  // (non-void read barriers) in `gc/helix/HelixConstants.h`.
+  private lazy val voidBarrierPreservesMost: Boolean =
+    meta.buildConfig.helixPreserveMostSupported
+
+  private lazy val lvbBarrierPreservesMost: Boolean =
+    meta.buildConfig.helixPreserveMostSupported &&
+      meta.buildConfig.targetsAarch64
+
+  private val flagPtrIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(32) else null
+  private val invariantPtrIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(32) else null
+  private val flagLoadIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(32) else null
+  private val unlikelyCondIds: ir.LongIntMap =
+    if (useBarriers) new ir.LongIntMap(32) else null
+
+  private var invariantLoadNode = ir.MetadataRef.None
+  private var unlikelyBranchWeightsNode = ir.MetadataRef.None
+
+  private lazy val gcCompilerFenceType =
+    types.function(types.void, ir.TypeIds.empty, varargs = false)
+  private lazy val gcCompilerFenceAsm: ir.Value =
+    ir.Value.const(
+      constants.inlineAsm(
+        gcCompilerFenceType,
+        "",
+        "~{memory}",
+        sideEffect = true
+      )
+    )
+
+  private def isVoidSlowPathSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_helix_satb_barrier" ||
+      mn == "scalanative_GC_helix_satb_fast" ||
+      mn == "scalanative_GC_helix_card_fast" ||
+      mn == "scalanative_GC_helix_pin"
+
+  private def isLvbSlowPathSymbol(mn: String): Boolean =
+    mn == "scalanative_GC_helix_load_barrier" ||
+      mn == "scalanative_GC_helix_load_barrier_fast"
+
+  def isColdSlowPathSymbol(mn: String): Boolean =
+    isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn)
+
+  def callingConvForSymbol(mn: String): ir.CallingConv =
+    if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
+        (isLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost))
+      ir.CallingConv.PreserveMost
+    else ir.CallingConv.C
+
+  def gcPollAsmConstraints: String =
+    if (useBarriers) "r,~{x16},~{memory}" else "r,~{x16}"
+
+  def recordFunctionInst(inst: nir.Inst): Unit = {
+    if (!useBarriers) return
+    inst match {
+      case nir.Inst.Let(
+            n,
+            nir.Op.Elem(
+              _,
+              nir.Val.Global(g, _),
+              Seq(_, nir.Val.Int(fieldIdx))
+            ),
+            _
+          ) if g == Lower.GCHelixStateName =>
+        if (fieldIdx == 0 || fieldIdx == 1) flagPtrIds(n.id) = 1
+        // Fields 3..6 (heapBase, heapSize, regionShift, csetTable) are
+        // startup-immutable. Fields 7..8 (cardTable, cardTableBias) are
+        // STW-swapped by the double card table and MUST NOT be marked
+        // `!invariant.load` across safepoints.
+        else if (fieldIdx >= 3 && fieldIdx <= 6)
+          invariantPtrIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),
+            _
+          ) if flagPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
+        flagLoadIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Comp(
+              nir.Comp.Ine,
+              nir.Type.Byte,
+              nir.Val.Local(src, _),
+              nir.Val.Byte(0)
+            ),
+            _
+          ) if flagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
+        unlikelyCondIds(n.id) = 1
+      case _ => ()
+    }
+  }
+
+  def clearFunction(): Unit = {
+    if (!useBarriers) return
+    flagPtrIds.clear()
+    invariantPtrIds.clear()
+    flagLoadIds.clear()
+    unlikelyCondIds.clear()
+  }
+
+  def attachBranchWeights(fb: ir.FunctionBuilder, cond: nir.Val): Unit = {
+    if (!useBarriers) return
+    cond match {
+      case nir.Val.Local(id, _)
+          if unlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
+        if (unlikelyBranchWeightsNode.isNone) {
+          unlikelyBranchWeightsNode = moduleBuilder.metadata.tuple(
+            moduleBuilder.metadata.str("branch_weights"),
+            moduleBuilder.metadata.value(
+              ir.Value.const(constants.int(types.i32, 1L))
+            ),
+            moduleBuilder.metadata.value(
+              ir.Value.const(constants.int(types.i32, 2000L))
+            )
+          )
+        }
+        fb.attach(ir.MetadataKind.Prof, unlikelyBranchWeightsNode)
+      case _ => ()
+    }
+  }
+
+  def attachInvariantLoad(fb: ir.FunctionBuilder, ptr: nir.Val): Unit = {
+    if (!useBarriers) return
+    ptr match {
+      case nir.Val.Local(id, _)
+          if invariantPtrIds.get(id.id) != ir.LongIntMap.Absent =>
+        if (invariantLoadNode.isNone)
+          invariantLoadNode = moduleBuilder.metadata.inlineTuple()
+        fb.attach(ir.MetadataKind.InvariantLoad, invariantLoadNode)
+      case _ => ()
+    }
+  }
+
+  def emitYieldPointCompilerFence(fb: ir.FunctionBuilder): Unit = {
+    if (useBarriers) {
+      fb.call(gcCompilerFenceType, gcCompilerFenceAsm, ir.Values.empty)
+    }
+  }
+}

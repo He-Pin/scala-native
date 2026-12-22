@@ -91,10 +91,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   // By local id
   private val copies = mutable.LongMap.empty[nir.Val]
-  private val helixFlagPtrIds = new ir.LongIntMap(32)
-  private val helixInvariantPtrIds = new ir.LongIntMap(32)
-  private val helixFlagLoadIds = new ir.LongIntMap(32)
-  private val helixUnlikelyCondIds = new ir.LongIntMap(32)
+  private val helix = new HelixLLVMCodeGen(meta, moduleBuilder)
   private var cleanupPads = CleanupLandingPads.empty
   private val deps = mutable.Set.empty[nir.Global.Member]
   deps.sizeHint(1024)
@@ -353,44 +350,6 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
-  // Slow-path Helix barrier C entrypoints keep caller-saved registers intact
-  // (`preserve_mostcc`) and are marked `cold` so inlined fast paths do not
-  // spill registers across barrier checks (inspired by PR #5292).
-  // Must match `HELIX_BARRIER_SLOW_PATH` (void) and `HELIX_LVB_SLOW_PATH`
-  // (non-void read barriers) in `gc/helix/HelixConstants.h`.
-  private lazy val voidBarrierPreservesMost: Boolean =
-    meta.buildConfig.helixPreserveMostSupported
-
-  private lazy val lvbBarrierPreservesMost: Boolean =
-    meta.buildConfig.helixPreserveMostSupported &&
-      meta.buildConfig.targetsAarch64
-
-  private def isHelixVoidSlowPathSymbol(mn: String): Boolean =
-    mn == "scalanative_GC_helix_satb_barrier" ||
-      mn == "scalanative_GC_helix_satb_fast" ||
-      mn == "scalanative_GC_helix_card_fast" ||
-      mn == "scalanative_GC_helix_pin"
-
-  private def isHelixLvbSlowPathSymbol(mn: String): Boolean =
-    mn == "scalanative_GC_helix_load_barrier" ||
-      mn == "scalanative_GC_helix_load_barrier_fast"
-
-  private def isHelixColdSlowPathSymbol(mn: String): Boolean =
-    isHelixVoidSlowPathSymbol(mn) || isHelixLvbSlowPathSymbol(mn)
-
-  private def callingConvForSymbol(mn: String): ir.CallingConv =
-    if ((isHelixVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
-        (isHelixLvbSlowPathSymbol(mn) && lvbBarrierPreservesMost))
-      ir.CallingConv.PreserveMost
-    else ir.CallingConv.C
-
-  private def isHelixInvariantPtr(v: nir.Val): Boolean =
-    platform.useHelixGCBarriers && (v match {
-      case nir.Val.Local(id, _) =>
-        helixInvariantPtrIds.get(id.id) != ir.LongIntMap.Absent
-      case _ => false
-    })
-
   private def functionDeclaration(
       mn: String,
       attrs: nir.Attrs,
@@ -399,7 +358,7 @@ private[codegen] abstract class AbstractCodeGen(
     ir.Global.Function(
       mn,
       functionType(sig),
-      callingConvForSymbol(mn),
+      helix.callingConvForSymbol(mn),
       functionAttrs(mn, attrs, sig.ret, isDecl = true),
       ir.Value.None,
       ir.MetadataRef.None,
@@ -415,7 +374,7 @@ private[codegen] abstract class AbstractCodeGen(
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
-    if (isDecl && isHelixColdSlowPathSymbol(mn)) {
+    if (isDecl && helix.isColdSlowPathSymbol(mn)) {
       add(ir.AttributeKind.Cold)
     }
     attrs.opt match {
@@ -490,8 +449,6 @@ private[codegen] abstract class AbstractCodeGen(
 
   // The metadata of loads of references: `!{}`, and `!{i64 <size>}` by size
   private var nonNullNode = ir.MetadataRef.None
-  private var invariantLoadNode = ir.MetadataRef.None
-  private var unlikelyBranchWeightsNode = ir.MetadataRef.None
   private val dereferenceableNodes = new ir.LongIntMap()
 
   private def loadedReferenceNodes(refty: nir.Type.RefKind): Unit = {
@@ -1024,7 +981,7 @@ private[codegen] abstract class AbstractCodeGen(
       ir.Global.Function(
         mn,
         functionType(sig),
-        callingConvForSymbol(mn),
+        helix.callingConvForSymbol(mn),
         functionAttrs(mn, attrs, retty, isDecl),
         // Only with landing pads, or the unwinder calls it in every frame
         defn match {
@@ -1054,46 +1011,14 @@ private[codegen] abstract class AbstractCodeGen(
         this.debugInfo = debugInfo
         defnScopes = new DefnScopes(defn)
         val it = insts.iterator
-        while (it.hasNext) it.next() match {
-          case nir.Inst.Let(n, nir.Op.Copy(v), _) => copies(n.id) = v
-          case nir.Inst.Let(
-                n,
-                nir.Op.Elem(
-                  _,
-                  nir.Val.Global(g, _),
-                  Seq(_, nir.Val.Int(fieldIdx))
-                ),
-                _
-              ) if platform.useHelixGCBarriers && g == Lower.GCHelixStateName =>
-            if (fieldIdx == 0 || fieldIdx == 1) helixFlagPtrIds(n.id) = 1
-            // Fields 3..6 (heapBase, heapSize, regionShift, csetTable) are
-            // startup-immutable. Fields 7..8 (cardTable, cardTableBias) are
-            // STW-swapped by the double card table and MUST NOT be marked
-            // `!invariant.load` across safepoints.
-            else if (fieldIdx >= 3 && fieldIdx <= 6)
-              helixInvariantPtrIds(n.id) = 1
-          case nir.Inst.Let(
-                n,
-                nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),
-                _
-              )
-              if platform.useHelixGCBarriers &&
-                helixFlagPtrIds.get(ptrId.id) != ir.LongIntMap.Absent =>
-            helixFlagLoadIds(n.id) = 1
-          case nir.Inst.Let(
-                n,
-                nir.Op.Comp(
-                  nir.Comp.Ine,
-                  nir.Type.Byte,
-                  nir.Val.Local(src, _),
-                  nir.Val.Byte(0)
-                ),
-                _
-              )
-              if platform.useHelixGCBarriers &&
-                helixFlagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
-            helixUnlikelyCondIds(n.id) = 1
-          case _ => ()
+        while (it.hasNext) {
+          val inst = it.next()
+          inst match {
+            case nir.Inst.Let(n, nir.Op.Copy(v), _) => copies(n.id) = v
+            case _ if platform.useHelixGCBarriers   =>
+              helix.recordFunctionInst(inst)
+            case _ => ()
+          }
         }
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
@@ -1122,10 +1047,7 @@ private[codegen] abstract class AbstractCodeGen(
         defnScopes = null
         this.debugInfo = DebugInfo.empty
         copies.clear()
-        helixFlagPtrIds.clear()
-        helixInvariantPtrIds.clear()
-        helixFlagLoadIds.clear()
-        helixUnlikelyCondIds.clear()
+        helix.clearFunction()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -1373,27 +1295,7 @@ private[codegen] abstract class AbstractCodeGen(
 
     case nir.Inst.If(cond, thenp, elsep) =>
       functionBuilder.condBr(value(cond), target(thenp), target(elsep))
-      cond match {
-        case nir.Val.Local(id, _)
-            if platform.useHelixGCBarriers &&
-              helixUnlikelyCondIds.get(id.id) != ir.LongIntMap.Absent =>
-          if (unlikelyBranchWeightsNode.isNone) {
-            unlikelyBranchWeightsNode = moduleBuilder.metadata.tuple(
-              moduleBuilder.metadata.str("branch_weights"),
-              moduleBuilder.metadata.value(
-                ir.Value.const(constants.int(types.i32, 1L))
-              ),
-              moduleBuilder.metadata.value(
-                ir.Value.const(constants.int(types.i32, 2000L))
-              )
-            )
-          }
-          functionBuilder.attach(
-            ir.MetadataKind.Prof,
-            unlikelyBranchWeightsNode
-          )
-        case _ => ()
-      }
+      helix.attachBranchWeights(functionBuilder, cond)
       genDbgLine(inst.pos, currentScopeId)
 
     case nir.Inst.Switch(scrut, default, cases) =>
@@ -1506,14 +1408,7 @@ private[codegen] abstract class AbstractCodeGen(
             case refty: nir.Type.RefKind => loadedReferenceNodes(refty)
             case _                       => ()
           }
-          if (isHelixInvariantPtr(ptr)) {
-            if (invariantLoadNode.isNone)
-              invariantLoadNode = moduleBuilder.metadata.inlineTuple()
-            functionBuilder.attach(
-              ir.MetadataKind.InvariantLoad,
-              invariantLoadNode
-            )
-          }
+          helix.attachInvariantLoad(functionBuilder, ptr)
         }
         genDbgLine(inst.pos, inst.scopeId)
         dbgLocalValue(id, ty)(inst.pos, inst.scopeId)
@@ -1562,18 +1457,7 @@ private[codegen] abstract class AbstractCodeGen(
       constants.inlineAsm(
         gcPollType,
         "ldr x16, [$0]",
-        if (platform.useHelixGCBarriers) "r,~{x16},~{memory}" else "r,~{x16}",
-        sideEffect = true
-      )
-    )
-  private lazy val gcCompilerFenceType =
-    types.function(types.void, ir.TypeIds.empty, varargs = false)
-  private lazy val gcCompilerFenceAsm: ir.Value =
-    ir.Value.const(
-      constants.inlineAsm(
-        gcCompilerFenceType,
-        "",
-        "~{memory}",
+        helix.gcPollAsmConstraints,
         sideEffect = true
       )
     )
@@ -1595,7 +1479,7 @@ private[codegen] abstract class AbstractCodeGen(
     val nir.Op.Call(ty, pointee, args) = call
     val callConv = pointee match {
       case nir.Val.Global(m: nir.Global.Member, _) =>
-        callingConvForSymbol(mangled(m))
+        helix.callingConvForSymbol(mangled(m))
       case _ => ir.CallingConv.C
     }
 
@@ -1676,13 +1560,7 @@ private[codegen] abstract class AbstractCodeGen(
             freshLocal(types.ptr),
             volatile = true
           )
-          if (platform.useHelixGCBarriers) {
-            functionBuilder.call(
-              gcCompilerFenceType,
-              gcCompilerFenceAsm,
-              ir.Values.empty
-            )
-          }
+          helix.emitYieldPointCompilerFence(functionBuilder)
         }
 
       case nir.Val.Global(pointee: nir.Global.Member, _)
