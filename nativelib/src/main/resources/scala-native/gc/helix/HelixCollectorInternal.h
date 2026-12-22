@@ -512,6 +512,28 @@ static INLINE void scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx,
 }
 
 // =============================================================================
+// Conservative Root Scanning & STW Parallel Root Stealing
+// =============================================================================
+#define HELIX_YOUNG_BITSET_MAX_REGIONS 4096u
+#define HELIX_YOUNG_BITSET_WORDS (HELIX_YOUNG_BITSET_MAX_REGIONS / 64u)
+
+typedef struct HelixRootScanCtx {
+    HelixHeap *heap;
+    uint32_t committed;
+    bool pinRegions;
+    HelixRootFilter filter;
+    int32_t filterGroupId;
+    HelixRootObjectCallback onRoot;
+    void *userCtx;
+    HelixLocalStack *rawYoungStack;
+    bool useYoungBits;
+    // Strictly read-only L1 snapshot across parallel STW workers (zero MESI
+    // cache-line invalidation or data races).
+    const uint64_t *youngBits;
+    uint64_t scannedBytes;
+} HelixRootScanCtx;
+
+// =============================================================================
 // Special Objects (BlobArrays & ObjectTracer owners) Conservative Scanning
 // =============================================================================
 typedef struct SpecialScanCtx {
@@ -640,7 +662,7 @@ HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
 HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap,
                                                    int32_t refKind);
 
-// Shared core evacuation & special-object helpers (HelixCollector.c).
+// Shared core evacuation & cycle coordination helpers (HelixCollector.c).
 HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                                                 HelixAllocBuffer *youngPlab,
                                                 HelixAllocBuffer *oldPlab,
@@ -651,17 +673,6 @@ HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
                                              bool callerIsMutator);
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,
                                           bool callerIsMutator);
-HELIX_INTERNAL void
-helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
-                          uint32_t committed, bool pinRegions,
-                          HelixRootFilter filter, int32_t filterGroupId,
-                          HelixRootObjectCallback onObj, void *userCtx,
-                          uint64_t *outYoungSkipped, uint64_t *outScannedBytes);
-HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
-HELIX_INTERNAL void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId);
-HELIX_INTERNAL void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap,
-                                                          uint8_t csetTag,
-                                                          bool pruneDeadOld);
 HELIX_INTERNAL void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap,
                                                           HelixRegion *r);
 HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
@@ -670,12 +681,40 @@ HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
                                                      uint32_t regionCount);
 HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                                                                 uint32_t rIdx);
+
+// Conservative stack/range/TLS root primitives (HelixRoots.c).
+HELIX_INTERNAL NO_SANITIZE void
+HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx, word_t **from,
+                                 size_t wordsLength, size_t stride);
+HELIX_INTERNAL void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low,
+                                                      void *high);
+HELIX_INTERNAL NO_SANITIZE void
+HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx, MutatorThread *thread);
+HELIX_INTERNAL void HelixRoots_BuildReadOnlyYoungBits(HelixHeap *heap,
+                                                      uint32_t committed,
+                                                      uint64_t *youngBits);
+HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
+
+// Parallel STW root stealing & special-object/VT-stack scanning
+// (HelixStwRoots.c).
+HELIX_INTERNAL void
+helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
+                          uint32_t committed, bool pinRegions,
+                          HelixRootFilter filter, int32_t filterGroupId,
+                          HelixRootObjectCallback onObj, void *userCtx,
+                          uint64_t *outYoungSkipped, uint64_t *outScannedBytes);
+HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void
+helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
+                                      bool pruneUnforwarded);
 HELIX_INTERNAL NO_SANITIZE void
 helix_scanSpecialConservativeRange(void *rawCtx, void *low, void *high);
 HELIX_INTERNAL void helix_scanObjectConservativeFields(
     HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
     bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,
     HelixRootObjectCallback onObj, void *userCtx);
+
+// Fallback Stop-The-World Full GC domain (HelixFullGC.c).
 HELIX_INTERNAL bool helix_collectFullSTWImpl(HelixHeap *heap,
                                              bool callerIsMutator,
                                              bool clearSoftRefs);
@@ -714,6 +753,7 @@ HELIX_INTERNAL void helix_workerOldMark(HelixHeap *heap, int workerId,
                                         bool recordCRDT, bool allowObjectTracer,
                                         bool pinConservative, bool isConcurrent,
                                         bool isParallel);
+HELIX_INTERNAL void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap,
                                                           bool recordCRDT);
 HELIX_INTERNAL void helix_workerOldBuildRSet(HelixHeap *heap, int workerId);
