@@ -981,7 +981,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   private def spElemAs1OrValue(ptr: nir.Val): ir.Value = ptr match {
     case nir.Val.Local(pid, nir.Type.Ptr) if inDirectStatepointFn =>
-      spElemAs1.getOrElse(pid.id, value(ptr))
+      spElemAs1.getOrElse(pid.id, spDeferredCastAs1.getOrElse(pid.id, value(ptr)))
     case _ => value(ptr)
   }
 
@@ -994,11 +994,15 @@ private[codegen] abstract class AbstractCodeGen(
     val convDefIdx = mutable.LongMap.empty[Int]
     val blockFirstCallIdx = new Array[Int](cfg.all.size)
     val blockLastCallIdx = new Array[Int](cfg.all.size)
+    val blockHasNonBarrierCall = new Array[Boolean](cfg.all.size)
+    val blockToIdx = mutable.AnyRefMap.empty[Block, Int]
     var bIdx = 0
     while (bIdx < cfg.all.size) {
       val b = cfg.all(bIdx)
+      blockToIdx(b) = bIdx
       var firstCall = Int.MaxValue
       var lastCall = -1
+      var hasNonBarrierCall = false
       var i = 0
       while (i < b.insts.size) {
         b.insts(i) match {
@@ -1013,15 +1017,17 @@ private[codegen] abstract class AbstractCodeGen(
             convDefBlock(id.id) = bIdx
             convDefIdx(id.id) = i
             spDeferredCastCandidates(id.id) = true
-          case nir.Inst.Let(_, _: nir.Op.Call, _) =>
+          case nir.Inst.Let(_, c: nir.Op.Call, _) =>
             if (firstCall == Int.MaxValue) firstCall = i
             lastCall = i
+            if (!isColdBarrierCallee(c.ptr)) hasNonBarrierCall = true
           case _ => ()
         }
         i += 1
       }
       blockFirstCallIdx(bIdx) = firstCall
       blockLastCallIdx(bIdx) = lastCall
+      blockHasNonBarrierCall(bIdx) = hasNonBarrierCall
       bIdx += 1
     }
     if (defBlock.isEmpty && convDefBlock.isEmpty) return
@@ -1068,25 +1074,81 @@ private[codegen] abstract class AbstractCodeGen(
           convSeenColdBarrier(id.id) = true
           val dIdx = convDefIdx(id.id)
           val sameBlockSafe = cb == useBlock && lastCallIdxInBlock < dIdx
-          val predSafe =
+          val defB = cfg.all(cb)
+          val useB = cfg.all(useBlock)
+          val oneHopSafe =
             cb != useBlock &&
-              cfg.all(useBlock).inEdges.size == 1 &&
-              cfg.all(useBlock).inEdges(0).from.eq(cfg.all(cb)) &&
+              useB.inEdges.size == 1 &&
+              useB.inEdges(0).from.eq(defB) &&
               blockLastCallIdx(cb) < dIdx &&
               lastCallIdxInBlock < 0
-          if (!sameBlockSafe && !predSafe) {
+          val twoHopSafe =
+            cb != useBlock &&
+              useB.inEdges.size == 1 &&
+              blockLastCallIdx(cb) < dIdx &&
+              lastCallIdxInBlock < 0 && {
+                val mid = useB.inEdges(0).from
+                val midIdx = blockToIdx.getOrElse(mid, -1)
+                midIdx >= 0 &&
+                  mid.inEdges.size == 1 &&
+                  mid.inEdges(0).from.eq(defB) &&
+                  blockLastCallIdx(midIdx) < 0
+              }
+          if (!sameBlockSafe && !oneHopSafe && !twoHopSafe) {
             convBadForDefer(id.id) = true
           }
         }
       case _ => ()
     }
 
-    def checkMemPtr(v: nir.Val, bIdx: Int, hasCallBetween: Boolean): Unit = v match {
+    def isBarrierDiamondSafe(db: Int, dIdx: Int, useBlock: Int): Boolean = {
+      if (db == useBlock || blockLastCallIdx(db) >= dIdx) return false
+      val defB = cfg.all(db)
+      val useB = cfg.all(useBlock)
+      if (useB.inEdges.isEmpty || useB.inEdges.size > 4) return false
+      var k = 0
+      while (k < useB.inEdges.size) {
+        val pred = useB.inEdges(k).from
+        if (!pred.eq(defB)) {
+          val pIdx = blockToIdx.getOrElse(pred, -1)
+          if (
+            pIdx < 0 ||
+            blockHasNonBarrierCall(pIdx) ||
+            pred.inEdges.size != 1 ||
+            !pred.inEdges(0).from.eq(defB)
+          ) return false
+        }
+        k += 1
+      }
+      true
+    }
+
+    def checkMemPtr(v: nir.Val, bIdx: Int, hasCallBetween: Boolean, lastCallIdxInBlock: Int): Unit = v match {
       case nir.Val.Local(id, _) =>
         val db = defBlock.getOrElse(id.id, -1)
         if (db >= 0 && (db != bIdx || hasCallBetween)) {
+          val dIdx = defIdx(id.id)
+          val diamondOk = db != bIdx && lastCallIdxInBlock < 0 && isBarrierDiamondSafe(db, dIdx, bIdx)
+          if (!diamondOk) {
+            spElemNonMemOnly(id.id) = true
+            elemBadForDefer(id.id) = true
+          }
+        }
+      case _ => ()
+    }
+
+    def checkNullCompArg(v: nir.Val, bIdx: Int, lastCallIdxInBlock: Int): Unit = v match {
+      case nir.Val.Local(id, _) =>
+        if (defBlock.contains(id.id)) {
           spElemNonMemOnly(id.id) = true
           elemBadForDefer(id.id) = true
+        }
+        val cb = convDefBlock.getOrElse(id.id, -1)
+        if (cb >= 0) {
+          val dIdx = convDefIdx(id.id)
+          if (cb != bIdx || lastCallIdxInBlock >= dIdx) {
+            convBadForDefer(id.id) = true
+          }
         }
       case _ => ()
     }
@@ -1113,20 +1175,20 @@ private[codegen] abstract class AbstractCodeGen(
                   case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
                   case _ => -1
                 }
-                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx)
+                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx, lastCallIdx)
               case nir.Op.Store(_, ptr, v, _) =>
                 val dIdx = ptr match {
                   case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
                   case _ => -1
                 }
-                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx)
+                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx, lastCallIdx)
                 markNonMem(v)
               case nir.Op.Elem(_, ptr, indexes) =>
                 val dIdx = ptr match {
                   case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
                   case _ => -1
                 }
-                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx)
+                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx, lastCallIdx)
                 indexes.foreach(markNonMem)
               case nir.Op.Call(_, ptr, args) =>
                 markNonMem(ptr)
@@ -1138,8 +1200,23 @@ private[codegen] abstract class AbstractCodeGen(
                 lastCallIdx = i
               case nir.Op.Bin(_, _, l, r) =>
                 markNonMem(l); markNonMem(r)
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, nir.Type.Ptr, l, nir.Val.Null) =>
+                checkNullCompArg(l, bIdx, lastCallIdx)
+              case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, nir.Type.Ptr, nir.Val.Null, r) =>
+                checkNullCompArg(r, bIdx, lastCallIdx)
               case nir.Op.Comp(_, _, l, r) =>
                 markNonMem(l); markNonMem(r)
+              case nir.Op.Conv(nir.Conv.Ptrtoint, _, v) =>
+                val dIdx = v match {
+                  case nir.Val.Local(vid, _) => defIdx.getOrElse(vid.id, -1)
+                  case _ => -1
+                }
+                checkMemPtr(v, bIdx, lastCallIdx > dIdx, lastCallIdx)
+                v match {
+                  case nir.Val.Local(vid, _) if convDefBlock.contains(vid.id) =>
+                    convBadForDefer(vid.id) = true
+                  case _ => ()
+                }
               case nir.Op.Conv(_, _, v) =>
                 markNonMem(v)
               case nir.Op.Extract(aggr, _) =>
@@ -3921,9 +3998,29 @@ private[codegen] abstract class AbstractCodeGen(
         result
       )
     case nir.Op.Comp(opcode, ty, l, r) =>
-      val lv = value(l)
+      val isNullPtrCmp =
+        inDirectStatepointFn &&
+          (opcode == nir.Comp.Ieq || opcode == nir.Comp.Ine) &&
+          ty == nir.Type.Ptr &&
+          (l == nir.Val.Null || r == nir.Val.Null)
+      def resolveCmpVal(v: nir.Val): ir.Value = v match {
+        case nir.Val.Local(vid, _) if isNullPtrCmp =>
+          spDeferredCastAs1.getOrElse(vid.id, value(v))
+        case _ => value(v)
+      }
+      val lv: ir.Value =
+        if (isNullPtrCmp && l == nir.Val.Null) {
+          val rvTmp = resolveCmpVal(r)
+          valueAs(l, functionBuilder.typeOf(rvTmp))
+        } else if (isNullPtrCmp) {
+          resolveCmpVal(l)
+        } else {
+          value(l)
+        }
       val lvt = functionBuilder.typeOf(lv)
-      val rvRaw = valueAs(r, lvt)
+      val rvRaw =
+        if (isNullPtrCmp && l == nir.Val.Null) resolveCmpVal(r)
+        else valueAs(r, lvt)
       val rv = if (helixStatepointEnabled) castAddrSpaceIfNeeded(rvRaw, lvt) else rvRaw
       def icmp(pred: ir.IntPredicate) =
         functionBuilder.icmp(pred, lv, rv, result)
@@ -3948,7 +4045,11 @@ private[codegen] abstract class AbstractCodeGen(
         case nir.Comp.Fge => fcmp(ir.FloatPredicate.Oge)
       }
     case nir.Op.Conv(conv, ty, v) =>
-      val srcVal = value(v)
+      val srcVal =
+        if (conv == nir.Conv.Ptrtoint && inDirectStatepointFn)
+          spElemAs1OrValue(v)
+        else
+          value(v)
       val dstTy = llvmType(ty)
       val rawOp = castOp(conv, v.ty, ty)
       val op =
