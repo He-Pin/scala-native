@@ -4,8 +4,6 @@ package monitor
 import scala.scalanative.annotation.{alwaysinline, nospecialize}
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics._
-import scala.scalanative.runtime.ffi.stdatomic._
-import scala.scalanative.runtime.ffi.stdatomic.memory_order._
 
 /** The objects a thread holds through lightweight locks, in the order it first
  *  entered them. Each object appears once, with the number of times it was
@@ -175,21 +173,8 @@ private[runtime] object LockStack {
    */
   @alwaysinline def hashOf(obj: Object): Int = {
     val ptr = castObjectToRawPtr(obj)
-    if (LinktimeInfo.gc.isHelix) {
-      if (LinktimeInfo.isCompactObjectHeadersEnabled ||
-          LinktimeInfo.isMultithreadingEnabled) {
-        val lw = atomic_load_int(
-          elemRawPtr(
-            ptr,
-            castIntToRawSize(MemoryLayout.Object.IdentityHashWordOffset)
-          ),
-          memory_order_acquire
-        )
-        val h = lw >>> 3
-        if (h != 0 && (lw & 0x3) != 0x3) h
-        else GC.Helix.identityHashCode(ptr)
-      } else GC.Helix.identityHashCode(ptr)
-    } else {
+    if (LinktimeInfo.gc.isHelix) HelixRuntime.identityHashCodeAcquire(ptr)
+    else {
       GC.pin(ptr)
       val address = castRawPtrToLong(ptr)
       (address ^ (address >>> 32)).toInt
