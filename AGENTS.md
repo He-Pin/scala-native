@@ -6,7 +6,7 @@
 - **Formatting & Linting**:
   - Always export `CLANG_FORMAT_PATH=/Library/Developer/CommandLineTools/usr/bin/clang-format` before running `./scripts/clangfmt`, `./scripts/check-lint.sh`, or `git commit` (never use `--no-verify`).
   - Always pass `CHECK_MODIFIED_ONLY=1` when running `./scripts/scalafmt` or `./scripts/check-lint.sh`.
-- **32-bit Compile Guard**: Every Helix GC C file under `nativelib/src/main/resources/scala-native/gc/helix/` must begin with `#include <stdint.h>` followed by `#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)` and pass 32-bit syntax audit (`clang -fsyntax-only -target i386-unknown-linux-gnu ...`).
+- **32-bit Compile Guard**: Every Helix GC C file under `nativelib/src/main/resources/scala-native/gc/helix/` must begin (after any optional `#ifdef __linux__` `_GNU_SOURCE` feature-test preamble) with `#include <stdint.h>` followed by `#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)` and pass 32-bit syntax audit (`clang -fsyntax-only -target i386-unknown-linux-gnu ...`).
 - **ABI & Layout Invariants**: Preserve `sizeof(HelixRegion) == 64` and `HelixBarrierState` struct layout matching `Lower.scala`. Keep the modular Helix C layout (`HelixYoungGC.c`, `HelixOldMark.c`, `HelixOldEvac.c`, `HelixWorkers.c`, `HelixCollectorInternal.h`).
 - **Commit Hygiene**: Use MMR format (`Motivation / Modification / Result`), one logical change per commit, zero AI/`Co-authored-by` trailers, no force-push, and never push to `origin` unless explicitly instructed.
 - **Mandatory Pre-Commit Adversarial Review Pipeline (Self-Review First -> Independent Subagent + `qodercli`)**: Before EVERY `git commit`, MUST execute in strict order:
@@ -49,15 +49,22 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 - **Discrete-Event Simulator Gate B**:
   - Simulates 5 adversarial multi-GB heap topologies (`12GB_16MB_Humongous_Skew`, `128GB_Sparse_Tail_Cluster`, `8GB_Sparse_Old_Fragments`, `64GB_Pinned_Young_Burst`, `12GB_CSet_Interleaved`) at `P = 8, 16`: asserts Imbalance Factor `IF <= 1.35`, parallel efficiency `>= 75%`, `empty_dram_reads == 0`, and `fast_skips <= 2 * numRegions`.
 
-### Layer 4 — Runtime Self-Diagnostic Skew Gate & Multi-Config C Test Matrix
-- **Two-Gear Card Cursor Rule**: Never couple empty-region skip stride to active-card scan stride. All parallel card-scanning phases (`helix_workerYoungEvac`, `helix_workerOldUpdateRefs`, `helix_workerOldBuildRSet`) must use Fast Gear (monotonic CAS skipping contiguous `Inactive` runs and unallocated `[topCard, regionEndCard)` tails with zero DRAM reads) + Fine Gear (`<= 64` cards = 32 KiB per active claim).
-- **Runtime Imbalance Factor (IF) Guard**: Parallel Young card sweep records per-worker scanned cards (`youngWorkerCardsScanned[]`) and computes `IF = (P * max_w(W_w)) / sum(W_w)` after completion; warns when `totalActiveCards >= 4 * P * 64` and `IF > 2.5`, and C tests assert balanced multi-worker fanout (`IF <= 1.5`) on concentrated multi-MB dirty Humongous arrays.
+### Layer 4 — Runtime Full-Phase Skew Oracle, Microarchitecture Roofline/MCA & Multi-Config C Test Matrix
+- **Two-Gear Card Cursor Rule**: Never couple empty-region skip stride to active-card scan stride. All parallel card-scanning phases (`helix_workerYoungEvac`, `helix_workerOldUpdateRefs`, `helix_workerOldBuildRSet`) must use Fast Gear (monotonic CAS skipping contiguous `Inactive` runs and unallocated `[topCard, regionEndCard)` tails with zero DRAM reads) + Fine Gear (`64` cards = 32 KiB per active claim, aligned to a 64B cache-line boundary).
+- **Full-Phase Zero-Contention `HelixWorkerMetrics` Skew Oracle**: Every parallel GC phase (`YoungEvac`, `OldMark`, `FullMark`, `OldBuildRSet`, `OldEvacGroup`, `OldUpdateRefs`, `OldMergeCards`, `ReclaimRegions`) accumulates pure local register counters (`workUnits`, `bytesProcessed`, `stallSpins`) and writes once at worker exit into cache-line-padded `heap->workerMetrics[workerId]`:
+  - Helper workers use IDs `0..HELIX_MAX_GC_THREADS - 1`; the dispatching coordinator uses dedicated slot `HELIX_WORKER_ID_COORDINATOR = HELIX_MAX_GC_THREADS` (so mid-task `HelixHeap_EnterChasingMode` worker spawns never collide with the coordinator and are included in join aggregation); lockless fallback & Finish-Young/Reclaim-Young STW paths pass `HELIX_WORKER_ID_FALLBACK = -1` (strict no-op, TSan race-free).
+  - `helix_dispatchTaskLocked` aggregates per-task `workIF` and `bytesIF` (`P * max(W_i) / sum(W_i)`) into `heap->taskSkewReports[task]` (preserving primary reports across empty resumed tail slices) and warns when significant parallel phases exceed `IF > 2.5` (`YoungEvac` warns on `workIF > 2.5` via its card-scan warning and on `bytesIF > 2.5` via `helix_aggregateTaskSkewReport`). C tests (`Test 35` & `Test 42`) verify non-vacuous multi-worker fanout (`workers >= 2`, `IF <= 2.5`), real `HELIX_WORKER_ID_FALLBACK` isolation, and hardware cache-line `offsetof` separation (`HelixActiveRegionPool`, `HelixWorkerMetrics`, `HelixEvacCopierStripe`, parallel cursors).
+- **Microarchitecture Roofline, Cache-Line False-Sharing & Hot-Path SIMD/MCA Gates**:
+  - `scripts/check-helix-roofline.py`: enforces compile-time & compiled host `offsetof` cache-line isolation across hot concurrent `HelixHeap` structures (with `TMPDIR` pinned under `target/Debug/formal-runs/roofline/`), verifies 64B fine-batch (`== 64`) and 128B bulk clear/merge card-batch alignment, derives phase memory traffic directly from `HelixConstants.h` shifts, and validates `HelixWorkers.c`'s `maxUsefulThreadsForTask` formulas (`YoungEvac`, `OldMark`/`FullMark`, `OldBuildRSet`/`OldUpdateRefs`, `OldMergeCards`, `ReclaimRegions`) against analytical DRAM bandwidth saturation & wakeup latency (`Apple_M4_10C`, `Cloud_16C_DDR4`, `Server_64C_DDR5`).
+  - `scripts/check-helix-mca.sh`: compiles Helix's 5 hottest SIMD/SWAR/write-barrier kernels under `target/Debug/formal-runs/mca/`, always verifies single-open/single-close MCA regions (no tail-duplicated `LLVM-MCA-END`), hardware SIMD emission (ARM64 NEON; x86_64 SSE2 + AVX2) & instruction-count budgets, and runs cycle-accurate `llvm-mca` IPC & `Block RThroughput` floors whenever `llvm-mca` is installed.
 - **Required Verification Commands**:
   ```bash
-  # 1. Full 5-layer formal + quantitative gate (Lean 4 + Z3 Work-Span + Layer 5 Pacing/Hypothesis + Apalache)
+  # 1. Full 5-layer formal + quantitative + microarchitecture gate (Lean 4 + Z3 + Layer 5 + Roofline/MCA + Apalache)
   ./scripts/check-helix-formal.sh          # or --quick for fast iteration
   ./scripts/check-helix-workspan.py        # standalone Layer 3 Z3 + 5-topology gate
   ./scripts/check-helix-pacing.py          # standalone Layer 5 Pacing DES + Hypothesis gate
+  ./scripts/check-helix-roofline.py        # standalone Roofline + host offsetof cache-line gate
+  ./scripts/check-helix-mca.sh             # standalone SIMD/instruction-budget + optional llvm-mca gate
 
   # 2. C unit & concurrency test suite (default + ASan + UBSan + TSan + compact)
   TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
@@ -98,12 +105,13 @@ Before **every** `git commit`, follow this two-stage pipeline strictly (never wa
 ### Stage 1 — Parallel Dual Independent Adversarial Review (Independent Subagent + `qodercli`)
 Once Stage 0 is completely clean, run **both** independent adversarial review gates in parallel against the current diff and modified files:
 
-1. **Independent Subagent Review**:
-   - Launch an isolated review subagent (via `invoke_subagent` / dedicated read-only reviewer) passing ONLY the git diff / modified file paths and test outputs (no author rationale) to perform a fresh-eyes 6-dimension adversarial audit (correctness, concurrency/memory-ordering, GC barriers/pinning/safepoints, ABI/32-bit guards, performance/thrashing, edge cases) with exact `file:line` evidence and an explicit `BLOCKER / MAJOR / MINOR` verdict.
+1. **Independent Subagent Review (Persistent Reviewer Reuse for KV Cache)**:
+   - Reuse a single persistent read-only review subagent across passes and adjacent GC commits via `send_message` so its Helix GC codebase context and KV Cache are preserved (only launch a fresh reviewer via `invoke_subagent` when none exists yet, when context grows very large across many features, or when switching to an unrelated subsystem). Pass ONLY the git diff / modified file paths and test outputs (never the author's reasoning narrative) to perform a 6-dimension adversarial audit (correctness, concurrency/memory-ordering, GC barriers/pinning/safepoints, ABI/32-bit guards, performance/thrashing, edge cases) with exact `file:line` evidence and an explicit `BLOCKER / MAJOR / MINOR` verdict.
 2. **External `qodercli` Adversarial Review**:
    ```bash
    qodercli -p --no-session-persistence --permission-mode dont_ask \
      "Perform a ruthless adversarial code review of the current git diff in this repository. Focus on concurrency races, memory ordering, GC barriers/pinning/safepoints, ABI/32-bit guards, performance regressions/thrashing, and edge cases. Cite exact file:line evidence for every real defect."
    ```
+   - For large multi-file diffs where multi-turn tool loops stall, pipe exact `git diff` (plus full contents of new files, split into ~50 KB slices if needed) into single-pass `qodercli -p --no-session-persistence --tools "" --reasoning-effort medium -- "..." < slice.diff`.
 
 - Every credible blocker/major defect flagged by **either** the independent subagent or `qodercli` must be fixed (or disproved with concrete `file:line` / test / formal proof evidence), self-audited again (Stage 0 on the fix), followed by re-running the affected verification gates (`check-helix-formal.sh`, `test-helix-c.sh`, `check-lint.sh`) and confirming passes from both gates before creating the commit.
