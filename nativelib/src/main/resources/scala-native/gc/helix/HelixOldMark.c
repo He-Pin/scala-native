@@ -87,7 +87,7 @@ static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
                                (uint16_t)(granule & HELIX_SPAN_REP_MASK);
             if (atomic_compare_exchange_weak_explicit(
                     &heap->spanQueueState[spanId], &cur, desired,
-                    memory_order_acq_rel, memory_order_seq_cst)) {
+                    memory_order_seq_cst, memory_order_seq_cst)) {
                 if (localSpans != NULL) {
                     HelixLocalSpanQueue_Push(localSpans, spanId);
                 } else {
@@ -99,7 +99,7 @@ static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
             // st == HELIX_SPAN_STATE_SINGLE
             if (atomic_compare_exchange_weak_explicit(
                     &heap->spanQueueState[spanId], &cur, HELIX_SPAN_STATE_MULTI,
-                    memory_order_acq_rel, memory_order_seq_cst)) {
+                    memory_order_seq_cst, memory_order_seq_cst)) {
                 return;
             }
         }
