@@ -85,7 +85,7 @@ static uintptr_t g_rootsPieSlide = 0;
 #define HELIX_SM_FP_REG 0xFFFFu
 #endif
 
-#define HELIX_SM_CACHE_SIZE 512u
+#define HELIX_SM_CACHE_SIZE 4096u
 typedef struct HelixSmCacheSlot {
     uintptr_t staticRet;
     const HelixStackMapEntry *entry;
@@ -715,16 +715,23 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                     // silently dropping live roots.
                                     const HelixStackMapLocation *checkLoc =
                                         &spLocs[rec->locOffset];
+                                    void **resolvedSlotsBuf[64];
+                                    bool useResolvedBuf = (nLocs <= 64u);
+                                    bool allSpRegCheck = true;
                                     bool hasUnresolvedLoc = false;
                                     for (uint32_t li = 0; li < nLocs; li++) {
+                                        void **rSlot = NULL;
                                         if (checkLoc[li].locType ==
                                             HELIX_SM_LOC_INDIRECT) {
                                             uint16_t reg =
                                                 checkLoc[li].dwarfRegNum;
                                             if (reg == HELIX_SM_SP_REG) {
-                                                // SP-indirect slot
+                                                rSlot = (void **)(
+                                                    (intptr_t)curSp +
+                                                    checkLoc[li].offset);
                                             } else if (reg == HELIX_SM_FP_REG &&
                                                        effFp != 0) {
+                                                allSpRegCheck = false;
                                                 uintptr_t sAddr = (uintptr_t)(
                                                     (intptr_t)effFp +
                                                     checkLoc[li].offset);
@@ -737,12 +744,14 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                     hasUnresolvedLoc = true;
                                                     break;
                                                 }
+                                                rSlot = (void **)sAddr;
                                             } else {
                                                 hasUnresolvedLoc = true;
                                                 break;
                                             }
                                         } else if (checkLoc[li].locType ==
                                                    HELIX_SM_LOC_REGISTER) {
+                                            allSpRegCheck = false;
                                             uint16_t reg =
                                                 checkLoc[li].dwarfRegNum;
                                             if (reg >= HELIX_SM_CALLEE_SAVED_REGS ||
@@ -750,21 +759,32 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                 hasUnresolvedLoc = true;
                                                 break;
                                             }
+                                            rSlot = calleeSavedSlot[reg];
                                         } else {
                                             hasUnresolvedLoc = true;
                                             break;
+                                        }
+                                        if (useResolvedBuf) {
+                                            resolvedSlotsBuf[li] = rSlot;
                                         }
                                     }
                                     if (hasUnresolvedLoc) {
                                         break;
                                     }
                                     if (spYoungFast) {
+#if defined(__x86_64__)
+                                        if (!allSpRegCheck) {
+                                            frameAllSpReg = false;
+                                        }
+#endif
                                         const HelixStackMapLocation *baseLoc =
                                             checkLoc;
                                         for (uint32_t li = 0; li < nLocs; li++) {
                                             void **slot = NULL;
-                                            if (baseLoc[li].locType ==
-                                                HELIX_SM_LOC_INDIRECT) {
+                                            if (useResolvedBuf) {
+                                                slot = resolvedSlotsBuf[li];
+                                            } else if (baseLoc[li].locType ==
+                                                       HELIX_SM_LOC_INDIRECT) {
                                                 uint16_t reg =
                                                     baseLoc[li].dwarfRegNum;
                                                 if (reg == HELIX_SM_SP_REG) {
@@ -774,23 +794,14 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                 } else if (reg ==
                                                                HELIX_SM_FP_REG &&
                                                            effFp != 0) {
-#if defined(__x86_64__)
-                                                    frameAllSpReg = false;
-#endif
                                                     slot = (void **)(
                                                         (intptr_t)effFp +
                                                         baseLoc[li].offset);
                                                 } else {
-#if defined(__x86_64__)
-                                                    frameAllSpReg = false;
-#endif
                                                     continue;
                                                 }
                                             } else if (baseLoc[li].locType ==
                                                        HELIX_SM_LOC_REGISTER) {
-#if defined(__x86_64__)
-                                                frameAllSpReg = false;
-#endif
                                                 uint16_t reg =
                                                     baseLoc[li].dwarfRegNum;
                                                 if (reg < HELIX_SM_CALLEE_SAVED_REGS) {
@@ -800,9 +811,6 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                     continue;
                                                 }
                                             } else {
-#if defined(__x86_64__)
-                                                frameAllSpReg = false;
-#endif
                                                 continue;
                                             }
                                             spPreciseSlots++;
