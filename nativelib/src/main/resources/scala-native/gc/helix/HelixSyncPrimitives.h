@@ -29,9 +29,7 @@ static inline void helix_mutex_unlock(helix_mutex_t *m) {
 static inline void helix_cond_init(helix_cond_t *c) {
     InitializeConditionVariable(c);
 }
-static inline void helix_cond_destroy(helix_cond_t *c) {
-    (void)c;
-}
+static inline void helix_cond_destroy(helix_cond_t *c) { (void)c; }
 static inline void helix_cond_signal(helix_cond_t *c) {
     WakeConditionVariable(c);
 }
@@ -58,24 +56,25 @@ static inline void helix_thread_join(thread_t t) {
 #else // POSIX
 
 #include <pthread.h>
+#include <string.h>
 #include <time.h>
 
 typedef pthread_mutex_t helix_mutex_t;
 typedef pthread_cond_t helix_cond_t;
 
 static inline void helix_mutex_init(helix_mutex_t *m) {
+    memset(m, 0, sizeof(*m));
     pthread_mutex_init(m, NULL);
 }
 static inline void helix_mutex_destroy(helix_mutex_t *m) {
     pthread_mutex_destroy(m);
 }
-static inline void helix_mutex_lock(helix_mutex_t *m) {
-    pthread_mutex_lock(m);
-}
+static inline void helix_mutex_lock(helix_mutex_t *m) { pthread_mutex_lock(m); }
 static inline void helix_mutex_unlock(helix_mutex_t *m) {
     pthread_mutex_unlock(m);
 }
 static inline void helix_cond_init(helix_cond_t *c) {
+    memset(c, 0, sizeof(*c));
     pthread_cond_init(c, NULL);
 }
 static inline void helix_cond_destroy(helix_cond_t *c) {
@@ -101,9 +100,7 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
     }
     pthread_cond_timedwait(c, m, &ts);
 }
-static inline void helix_thread_join(thread_t t) {
-    pthread_join(t, NULL);
-}
+static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
 
 #endif // _WIN32
 

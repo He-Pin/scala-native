@@ -9,7 +9,7 @@
 #include "HelixConstants.h"
 #include "HelixBitmap.h"
 
-// Global Cross-Region Discover Table (CRDT).
+// Global Cross-Region Discover Table (CRDT) for group-wise RSet discovery.
 // Maps each 512-byte card to a 32-bit atomic integer storing up to two outgoing
 // target region IDs (stored as regionId + 1 so 0 means empty).
 // When more than two distinct target regions are discovered from a card, the

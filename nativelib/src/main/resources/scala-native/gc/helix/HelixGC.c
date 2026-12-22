@@ -1,4 +1,7 @@
 #include <stdint.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixBarrier.h"
@@ -6,7 +9,6 @@
 #include "HelixHeap.h"
 #include "HelixMutator.h"
 #include "HelixObject.h"
-#include "HelixRoots.h"
 #include "HelixSynchronizer.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
@@ -42,7 +44,7 @@ NOINLINE void scalanative_GC_init(void) {
     ThreadInfo threadStack;
     if (!scalanative_detectExternalThreadStack(&threadStack)) {
         uintptr_t pageSize = getPageSize();
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
         uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
 #else
         uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
@@ -328,7 +330,7 @@ static BOOL CALLBACK helixProxyThreadKeyInit(PINIT_ONCE once, PVOID arg,
 }
 
 static ThreadRoutineReturnType WINAPI helixProxyThreadStart(void *args) {
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
     word_t stackBottom = (word_t)_AddressOfReturnAddress();
 #else
     word_t stackBottom = (word_t)__builtin_frame_address(0);
@@ -381,7 +383,7 @@ static void helixProxyThreadKeyInit(void) {
 #endif
 
 static ThreadRoutineReturnType helixProxyThreadStart(void *args) {
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
     word_t stackBottom = (word_t)_AddressOfReturnAddress();
 #else
     word_t stackBottom = (word_t)__builtin_frame_address(0);
@@ -432,17 +434,11 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     HelixMutatorThread_EnterUnmanaged(self);
 }
 
-void scalanative_GC_safepoint_slow(void) {
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    Synchronizer_yield();
-#endif
-}
-
 void scalanative_GC_yield(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_relaxed)) {
-        scalanative_GC_safepoint_slow();
+        Synchronizer_yield();
     }
 #endif
 }

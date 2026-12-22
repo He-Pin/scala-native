@@ -1,0 +1,1827 @@
+#!/usr/bin/env python3
+"""
+Helix GC Layer 5 Quantitative Pacing & Grouping Gate:
+Discrete-Event Fluid Simulator + Hypothesis Adversarial Phase-Transition Fuzzer.
+
+Models Helix GC's multi-cycle adaptive feedback loops 1-to-1 with C source:
+  - HelixHeap_MinFreeReserveForCommitted         (HelixHeap.h:660)
+  - HelixHeap_MinFreeReserveRegions              (HelixHeap.h:671)
+  - HelixHeap_HasUsableRecycledGapHeadroom       (HelixHeap.h:762)
+  - helix_shouldTriggerYoungGC                   (HelixYoungGC.c:1590)
+  - Dynamic Tenuring Threshold (age 2..8)        (HelixYoungGC.c:1468)
+  - Survival EWMA / Peak + Young GC duration     (HelixYoungGC.c:1405)
+  - HelixCollector_ComputeBaseOldTriggerRegions  (HelixOldEvac.c:645)
+  - helix_updateOldTriggerAfterMajorGC           (HelixOldEvac.c:684)
+  - HelixGrouping_EstimateFreeSpace              (HelixGrouping.c:69)
+  - HelixGrouping_ConstructGroups                (HelixGrouping.c:96)
+  - Pin-aware Full STW sweep budget & gaps       (HelixCollector.c:1861)
+
+Three verification gates:
+  Gate A — Self-Test (5 Broken-Policy Regression Proofs):
+    Confirms the simulator + assertions catch broken pacing policies:
+      1. Disabled proactive headroom / lead-time pacing -> Full STW / emergency pin collapse
+      2. Disabled recycledGapMisses < 4 escape -> permanent proactive suppression livelock
+      3. Legacy hardcoded HELIX_MIN_FREE_RESERVE_REGIONS cap -> hysteresisFloor overshoot
+      4. Disabled recycled-gap proactive suppression -> proactive_gc_wasted_gaps > 0 thrashing
+      5. Legacy yCount == 0 committed denominator -> emergency-floor & partial-CSet truncation
+
+  Gate B — 7 Adversarial Production Multi-Cycle DES Scenarios (8M .. 128G):
+    Simulates concurrent Young + Old GC cycles with real per-phase/per-group DES
+    time progression across survival jumps (5% -> 75%), 16-32 MB Humongous bursts
+    mid-Old-Phase-4 (with verified concurrent YGC & Humongous overlap), 128 GB /
+    64-core Pekko Actor tenuring (2 -> 8 -> 2), 16 GB high-promotion Old
+    fragmentation, 8 MB tight VT pin-rescue recycled gaps + real 4-miss Humongous
+    escape, 64 GB oscillating sawtooth phase shifts, and 16 GB tight multi-group
+    Hand-Over-Hand expansion (4..16 groups).
+
+  Gate C — Hypothesis RuleBasedStateMachine Adversarial Phase-Transition Fuzzer:
+    Explores randomized multi-step allocation bursts (scaled to heap size),
+    survival jumps, Humongous injections, Old death waves, and pin-rescue
+    recycled-gap cycles across 32 MB .. 128 GB heaps (including fixed-cap large
+    heaps), asserting universal pacing/grouping/tenuring invariants and
+    non-vacuous coverage telemetry.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Unconditionally pin Hypothesis storage strictly inside target/Debug/ (never pollute repo root).
+os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = os.path.join(
+    REPO_ROOT, "target", "Debug", "formal-runs", "hypothesis"
+)
+
+try:
+    from hypothesis import HealthCheck, Verbosity, settings  # type: ignore
+    from hypothesis import strategies as st  # type: ignore
+    from hypothesis.stateful import (  # type: ignore
+        RuleBasedStateMachine,
+        initialize,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+except ImportError:
+    venv_dir = os.path.join(REPO_ROOT, "target", "Debug", "formal-tools", "z3-venv")
+    venv_py = os.path.join(venv_dir, "bin", "python")
+    if (
+        os.path.exists(venv_py)
+        and os.environ.get("_HELIX_PACING_REEXEC") != "1"
+        and os.path.realpath(sys.prefix) != os.path.realpath(venv_dir)
+    ):
+        os.environ["_HELIX_PACING_REEXEC"] = "1"
+        os.execv(venv_py, [venv_py] + sys.argv)
+    print(
+        "ERROR: Python hypothesis not found. Install into target/Debug/formal-tools/z3-venv:\n"
+        "  target/Debug/formal-tools/z3-venv/bin/pip install hypothesis",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+# =============================================================================
+# Exact C Constants (HelixConstants.h; miss threshold is literal 4U in HelixHeap.h:768)
+# =============================================================================
+HELIX_MAX_GROUPS = 16
+HELIX_DEFAULT_LIVE_THRESHOLD = 0.85
+HELIX_DEFAULT_YOUNG_RATIO = 0.85
+HELIX_DEFAULT_OLD_TRIGGER_RATIO = 0.65
+HELIX_DEFAULT_YOUNG_TRIGGER_RATIO = 0.25
+HELIX_PROMOTION_AGE = 2
+HELIX_MIN_PROMOTION_AGE = 1
+HELIX_MAX_PROMOTION_AGE = 8
+HELIX_MIN_FREE_RESERVE_REGIONS = 2
+HELIX_UNFIT_MISS_THRESHOLD = 4  # literal 4U in HelixHeap.h:768
+
+
+@dataclass
+class OldRegionSim:
+    region_id: int
+    live_bytes: int
+    pinned: bool = False  # True = permanentPinCount > 0 (e.g., pinned monitors/VT stack anchors)
+    age: int = 0          # region age (reset to 0 on sweep, HelixCollector.c:1437)
+
+
+@dataclass
+class GroupPlanSim:
+    groups: List[List[OldRegionSim]] = field(default_factory=list)
+    total_selected_regions: int = 0
+    estimated_free_bytes: int = 0
+
+
+@dataclass
+class HelixHeapPacingSim:
+    """1-to-1 discrete-event fluid simulator of Helix GC pacing & grouping."""
+
+    min_heap_bytes: int
+    max_heap_bytes: int
+    region_size: int
+    cores: int = 16
+    old_trigger_ratio: float = HELIX_DEFAULT_OLD_TRIGGER_RATIO
+    young_trigger_ratio: float = HELIX_DEFAULT_YOUNG_TRIGGER_RATIO
+    young_trigger_explicit: bool = False
+    live_threshold: float = HELIX_DEFAULT_LIVE_THRESHOLD
+    young_ratio: float = HELIX_DEFAULT_YOUNG_RATIO
+    max_groups: int = HELIX_MAX_GROUPS
+
+    # Fault-injection knobs for Gate A self-tests (all False in production model)
+    broken_no_pacing_headroom: bool = False
+    broken_no_miss_escape: bool = False
+    broken_fixed_reserve_cap: bool = False
+    broken_no_gap_suppression: bool = False
+    broken_init_young_committed_denom: bool = False
+
+    # Dynamic state (initialized in __post_init__)
+    min_regions: int = 0
+    max_regions: int = 0
+    committed: int = 0
+    young_eden_regions: int = 0
+    young_eden_live_bytes: int = 0
+    survivor_age_bytes: List[int] = field(default_factory=list)
+    swept_pinned_young: List[OldRegionSim] = field(default_factory=list)
+    old_regions: List[OldRegionSim] = field(default_factory=list)
+    humongous_regions: int = 0
+    free_regions: int = 0
+    next_old_id: int = 1
+
+    # Adaptive metrics (initialized to exact C defaults in HelixHeap.c:798-804)
+    young_gc_count: int = 0
+    old_gc_count: int = 0
+    full_gc_count: int = 0
+    unjustified_full_gc_count: int = 0
+    oom_events: int = 0
+    emergency_pin_events: int = 0
+    partial_young_cset_events: int = 0
+    stall_young_gc_count: int = 0
+    co_run_ygc_during_old_mark: int = 0
+    preemptive_ygc_during_old_phase4: int = 0
+    humongous_during_old_mark: int = 0
+    humongous_during_old_phase4: int = 0
+
+    young_survival_permille: int = 800       # HelixHeap.c:802
+    young_survival_peak_permille: int = 800  # HelixHeap.c:803
+    young_alloc_rate_bps: int = 0
+    estimated_young_gc_ns: int = 1_000_000   # HelixHeap.c:805
+    max_recent_young_gc_ns: int = 1_000_000  # HelixHeap.c:806
+    promotion_rate_bps: int = 0
+    estimated_old_gc_ns: int = 50_000_000    # HelixHeap.c:797 (50 ms)
+    old_trigger_min_regions: int = 0
+
+    max_promotion_age: int = HELIX_MAX_PROMOTION_AGE
+    tenuring_threshold: int = HELIX_PROMOTION_AGE
+    tlab_min_refill_size: int = 16 * 1024
+
+    # Recycled-gap state (Immix-style pin-aware Full STW)
+    recycled_gap_bytes: int = 0
+    recycled_gap_misses: int = 0
+    recycled_gaps_published_total: int = 0
+    recycled_gaps_consumed_total: int = 0
+    proactive_gc_wasted_gaps: int = 0
+
+    # Concurrent Old GC in-flight DES state (with exact per-phase/per-group clocks)
+    old_gc_active: bool = False
+    old_gc_start_time_s: float = 0.0
+    old_gc_mark_rem_s: float = 0.0
+    old_gc_death_ratio: float = 0.0
+    old_gc_plan: Optional[GroupPlanSim] = None
+    old_gc_group_idx: int = 0
+    old_gc_group_durations_s: List[float] = field(default_factory=list)
+    old_gc_group_rem_s: float = 0.0
+
+    # Telemetry
+    sim_time_s: float = 0.0
+    last_young_time_s: float = 0.0
+    young_alloc_regions_since_gc: int = 0
+    max_committed_regions: int = 0
+    max_tenuring_seen: int = 0
+    min_tenuring_seen: int = 8
+    total_groups_constructed: int = 0
+    total_old_regions_reclaimed: int = 0
+    max_groups_in_cycle: int = 0
+    min_free_regions_seen: int = 10**9
+
+    def __post_init__(self) -> None:
+        # Exact C region alignment (HelixHeap.c:548-558): floor-round maxHeapSize,
+        # ceil-round minHeapSize, floor 4 regions each, clamp min <= max.
+        self.max_regions = max(self.max_heap_bytes // self.region_size, 4)
+        self.min_regions = min(
+            max((self.min_heap_bytes + self.region_size - 1) // self.region_size, 4),
+            self.max_regions,
+        )
+        self.committed = self.min_regions
+        self.free_regions = self.committed
+        if self.max_groups <= 0 or self.max_groups > HELIX_MAX_GROUPS:
+            self.max_groups = HELIX_MAX_GROUPS
+        max_heap_aligned = self.max_regions * self.region_size
+        self.max_promotion_age = (
+            HELIX_MAX_PROMOTION_AGE
+            if max_heap_aligned > (32 << 20)
+            else HELIX_PROMOTION_AGE
+        )
+        self.tenuring_threshold = min(self.max_promotion_age, HELIX_PROMOTION_AGE)
+        self.survivor_age_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
+        # Exact C tlabMinRefillSize selection keyed by aligned maxHeapSize (HelixHeap.c:571-594)
+        self.tlab_min_refill_size = (
+            8 * 1024 if max_heap_aligned <= (16 << 20) else 16 * 1024
+        )
+        if self.tlab_min_refill_size > self.region_size:
+            self.tlab_min_refill_size = self.region_size
+        self.max_committed_regions = self.committed
+        self.max_tenuring_seen = self.tenuring_threshold
+        self.min_tenuring_seen = self.tenuring_threshold
+        self.min_free_regions_seen = self.free_regions
+
+    # -------------------------------------------------------------------------
+    # Exact C Formulas
+    # -------------------------------------------------------------------------
+    def survivor_regions(self) -> int:
+        total = 0
+        for a in range(1, HELIX_MAX_PROMOTION_AGE + 1):
+            b = self.survivor_age_bytes[a]
+            if b > 0:
+                total += (b + self.region_size - 1) // self.region_size
+        return total
+
+    def young_region_count(self) -> int:
+        return self.young_eden_regions + self.survivor_regions() + len(self.swept_pinned_young)
+
+    def old_region_count(self) -> int:
+        return len(self.old_regions)
+
+    def old_and_hum_count(self) -> int:
+        return len(self.old_regions) + self.humongous_regions
+
+    def total_live_bytes(self) -> int:
+        return (
+            sum(r.live_bytes for r in self.old_regions)
+            + sum(r.live_bytes for r in self.swept_pinned_young)
+            + self.young_eden_live_bytes
+            + sum(self.survivor_age_bytes)
+            + self.humongous_regions * self.region_size
+        )
+
+    def pinned_region_count(self) -> int:
+        return sum(1 for r in self.old_regions if r.pinned) + sum(
+            1 for r in self.swept_pinned_young if r.pinned
+        )
+
+    def recompute_free_regions(self) -> None:
+        used = self.young_region_count() + len(self.old_regions) + self.humongous_regions
+        self.free_regions = self.committed - used
+        if self.free_regions < self.min_free_regions_seen:
+            self.min_free_regions_seen = self.free_regions
+
+    def min_free_reserve_regions(self) -> int:
+        """Exact replica of HelixHeap_MinFreeReserveForCommitted (HelixHeap.h:660)."""
+        if self.committed < self.max_regions:
+            return HELIX_MIN_FREE_RESERVE_REGIONS
+        scaled = self.committed >> 4  # 6.25%
+        return scaled if scaled > HELIX_MIN_FREE_RESERVE_REGIONS else HELIX_MIN_FREE_RESERVE_REGIONS
+
+    def has_usable_recycled_gap_headroom(self) -> bool:
+        """Exact replica of HelixHeap_HasUsableRecycledGapHeadroom (HelixHeap.h:762)."""
+        if self.recycled_gap_bytes < self.tlab_min_refill_size:
+            return False
+        if self.broken_no_miss_escape:
+            return True
+        return self.recycled_gap_misses < HELIX_UNFIT_MISS_THRESHOLD
+
+    def try_grow_exact(self, additional: int) -> int:
+        """Exact replica of HelixHeap_TryGrow / tryGrowLocked (HelixHeap.c:1140-1152)."""
+        if additional <= 0 or self.committed >= self.max_regions:
+            return 0
+        room = self.max_regions - self.committed
+        actual = min(additional, room)
+        self.committed += actual
+        self.free_regions += actual
+        if self.committed > self.max_committed_regions:
+            self.max_committed_regions = self.committed
+        return actual
+
+    def try_grow_alloc(self, min_additional: int = 1) -> int:
+        """Exact replica of allocRegionForPoolImpl growth step (HelixHeap.c:1606)."""
+        grow_by = max(min_additional, max(self.committed // 4, 4))
+        return self.try_grow_exact(grow_by)
+
+    def try_grow_humongous(self, span: int) -> int:
+        """Exact replica of HelixHeap_AllocHumongousRegions growth step (HelixHeap.c:1852)."""
+        return self.try_grow_exact(max(span, 4))
+
+    def should_trigger_young_gc(self) -> bool:
+        """Exact replica of helix_shouldTriggerYoungGC (HelixYoungGC.c:1590)."""
+        committed = self.committed
+        young_r = self.young_region_count()
+        free_r = self.free_regions
+        if committed == 0 or young_r == 0:
+            return False
+        if (not self.broken_no_gap_suppression) and self.has_usable_recycled_gap_headroom():
+            return False
+        if self.broken_no_pacing_headroom:
+            return free_r <= 1
+        if self.young_trigger_explicit:
+            return (young_r / committed) >= self.young_trigger_ratio
+        reserve_r = self.min_free_reserve_regions()
+        if free_r <= reserve_r + 2:
+            return True
+
+        avail_r = young_r + free_r
+        has_growth_headroom = committed < ((self.max_regions * 3) // 4)
+        if self.young_gc_count == 0:
+            init_ratio = 0.50 if has_growth_headroom else self.young_trigger_ratio
+            denom = committed if self.broken_init_young_committed_denom else avail_r
+            return denom > 0 and (young_r / denom) >= init_ratio
+        if young_r < 4:
+            return False
+
+        if has_growth_headroom:
+            target_young_r = avail_r // 2
+            if self.young_survival_permille >= 350 and committed < self.min_regions * 4:
+                warm_target = committed // 2
+                if warm_target > target_young_r:
+                    target_young_r = warm_target
+            if target_young_r < 8:
+                target_young_r = 8
+            return young_r >= target_young_r
+
+        min_young_r = max(avail_r // 4, 4)
+        if young_r < min_young_r:
+            return False
+        max_young_r = avail_r // 2
+        if max_young_r >= 8 and young_r >= max_young_r:
+            return True
+
+        ewma_surv = self.young_survival_permille / 1000.0
+        peak_surv = self.young_survival_peak_permille / 1000.0
+        raw_surv = max(ewma_surv, peak_surv)
+        spike_factor = 1.25 if raw_surv >= 0.35 else 2.0
+        est_surv = min(max(raw_surv * spike_factor, 0.05), 1.0)
+
+        reg_size = float(self.region_size)
+        young_bytes = young_r * reg_size
+        avail_bytes = avail_r * reg_size
+        usable_free_bytes = (free_r - reserve_r) * reg_size if free_r > reserve_r else 0.0
+
+        est_to_space = max(young_bytes * est_surv, reg_size)
+        est_gc_ns = max(self.estimated_young_gc_ns, self.max_recent_young_gc_ns)
+        est_mutator_alloc = min(
+            float(self.young_alloc_rate_bps) * (est_gc_ns / 1e9) * 1.5,
+            avail_bytes * 0.40,
+        )
+        min_headroom = max(avail_bytes * 0.12, 2.0 * reg_size)
+        needed_headroom = max(est_mutator_alloc, min_headroom)
+        return (est_to_space + needed_headroom) >= usable_free_bytes
+
+    def compute_base_old_trigger_regions(self) -> int:
+        """Exact replica of HelixCollector_ComputeBaseOldTriggerRegions (HelixOldEvac.c:645)."""
+        committed = self.committed
+        base_trigger = max(int(committed * self.old_trigger_ratio), 1)
+        if self.broken_no_pacing_headroom:
+            return max(committed - 1, 1)
+        if self.old_gc_count == 0 and committed < ((self.max_regions * 3) // 4):
+            return base_trigger
+        if self.old_gc_count == 0:
+            committed_bytes = float(committed) * float(self.region_size)
+            est_sec = min(max(committed_bytes / (4.0 * (1 << 30)), 0.002), 0.050)
+        else:
+            est_sec = self.estimated_old_gc_ns / 1e9
+        lead_bytes = float(self.promotion_rate_bps) * est_sec * 1.5
+        lead_regions = min(int(lead_bytes / float(self.region_size)), base_trigger // 3)
+        return (base_trigger - lead_regions) if base_trigger > lead_regions else base_trigger
+
+    def should_trigger_old_gc(self) -> bool:
+        if self.old_gc_active or self.committed == 0:
+            return False
+        if (not self.broken_no_gap_suppression) and self.has_usable_recycled_gap_headroom():
+            return False
+        base_dyn = self.compute_base_old_trigger_regions()
+        effective = min(max(self.old_trigger_min_regions, base_dyn), self.committed)
+        return self.old_and_hum_count() >= effective
+
+    def update_old_trigger_after_major_gc(self) -> None:
+        """Exact replica of helix_updateOldTriggerAfterMajorGC (HelixOldEvac.c:684)."""
+        surviving_old_r = self.old_and_hum_count()
+        if self.committed < self.max_regions and surviving_old_r >= (
+            self.committed * (self.old_trigger_ratio * 0.75)
+        ):
+            target_denom = max(self.old_trigger_ratio * 0.60, 0.25)
+            desired_committed = int(surviving_old_r / target_denom) + 4
+            if desired_committed > self.committed:
+                self.try_grow_exact(desired_committed - self.committed)
+
+        base_dyn = self.compute_base_old_trigger_regions()
+        hysteresis_floor = 0
+        if surviving_old_r >= base_dyn:
+            headroom = max(self.committed - surviving_old_r, 0)
+            step = max(headroom // 4, 2)
+            hysteresis_floor = surviving_old_r + step
+            # Exact replica of HelixOldEvac.c:713-714 (uses HelixHeap_MinFreeReserveForCommitted)
+            reserve_r = (
+                HELIX_MIN_FREE_RESERVE_REGIONS
+                if self.broken_fixed_reserve_cap
+                else self.min_free_reserve_regions()
+            )
+            max_cap = (
+                (self.committed - reserve_r - 2)
+                if self.committed > (reserve_r + 2)
+                else self.committed
+            )
+            if hysteresis_floor > max_cap:
+                hysteresis_floor = max_cap
+        self.old_trigger_min_regions = hysteresis_floor
+
+    def grouping_estimate_free_space(self) -> int:
+        """Exact replica of HelixGrouping_EstimateFreeSpace (HelixGrouping.c:69)."""
+        free_space = float(self.free_regions) * float(self.region_size)
+        promo_bytes = float(self.promotion_rate_bps) * (self.estimated_old_gc_ns / 1e9)
+        if promo_bytes > 0.0:
+            free_space -= promo_bytes
+        if free_space <= 0.0:
+            return self.region_size if self.free_regions > 0 else 0
+        yr = min(max(self.young_ratio, 0.0), 0.99)
+        free_bytes = free_space * (1.0 - yr)
+        if free_bytes < float(self.region_size) and self.free_regions > 0:
+            free_bytes = float(self.region_size)
+        return int(free_bytes)
+
+    def grouping_construct_groups(self) -> GroupPlanSim:
+        """Exact replica of HelixGrouping_ConstructGroups (HelixGrouping.c:96)."""
+        plan = GroupPlanSim()
+        tracked: List[OldRegionSim] = [
+            r
+            for r in self.old_regions
+            if (not r.pinned)
+            and r.live_bytes > 0
+            and (r.live_bytes / float(self.region_size)) < self.live_threshold
+        ]
+        if not tracked:
+            return plan
+        tracked.sort(key=lambda r: (r.live_bytes, r.region_id))
+
+        est_free = self.grouping_estimate_free_space()
+        plan.estimated_free_bytes = est_free
+        if est_free == 0:
+            return plan
+
+        cursor = 0
+        group_size = 0
+        sim_free = est_free
+        need_hoh_scale = False
+        max_g = self.max_groups
+        if max_g <= 0 or max_g > HELIX_MAX_GROUPS:
+            max_g = HELIX_MAX_GROUPS
+
+        while cursor < len(tracked) and len(plan.groups) < max_g:
+            grp: List[OldRegionSim] = []
+            if len(plan.groups) == 0:
+                rem_free = est_free
+                while cursor < len(tracked):
+                    entry = tracked[cursor]
+                    next_free = rem_free - entry.live_bytes
+                    if next_free < 0:
+                        if (
+                            len(grp) == 0
+                            and entry.live_bytes <= self.region_size
+                            and self.free_regions > 0
+                        ):
+                            grp.append(entry)
+                            cursor += 1
+                            rem_free = 0
+                        break
+                    rem_free = next_free
+                    grp.append(entry)
+                    cursor += 1
+                group_size = len(grp)
+                if group_size == 0:
+                    break
+                need_hoh_scale = (group_size * max_g) < len(tracked)
+                sim_free = rem_free + len(grp) * self.region_size
+            elif not need_hoh_scale:
+                while len(grp) < group_size and cursor < len(tracked):
+                    grp.append(tracked[cursor])
+                    cursor += 1
+            else:
+                groups_left = max_g - len(plan.groups)
+                rem_regions = len(tracked) - cursor
+                target_count = max(
+                    (rem_regions + groups_left - 1) // groups_left, group_size
+                )
+                rem_free = sim_free
+                while len(grp) < target_count and cursor < len(tracked):
+                    entry = tracked[cursor]
+                    if len(grp) > 0 and rem_free < entry.live_bytes:
+                        break
+                    rem_free = max(rem_free - entry.live_bytes, 0)
+                    grp.append(entry)
+                    cursor += 1
+                sim_free = rem_free + len(grp) * self.region_size
+
+            if grp:
+                plan.groups.append(grp)
+                plan.total_selected_regions += len(grp)
+            else:
+                break
+
+        return plan
+
+    # -------------------------------------------------------------------------
+    # Discrete-Event GC Execution Models
+    # -------------------------------------------------------------------------
+    def _gc_bandwidth_bps(self) -> float:
+        # Realistic parallel memory copy/scan throughput scaling across cores
+        # (DRAM-capped at ~40 GB/s on 64 cores, ~6.4 GB/s on 8 cores).
+        return min(0.8 * self.cores, 40.0) * (1 << 30)
+
+    def run_young_gc(self, survival_ratio: float, proactive: bool = True) -> None:
+        if proactive and self.has_usable_recycled_gap_headroom():
+            self.proactive_gc_wasted_gaps += 1
+
+        # Clear recycled gaps at Init-Young STW (HelixYoungGC.c:1042)
+        self.recycled_gap_bytes = 0
+        self.recycled_gap_misses = 0
+
+        # Exact replica of HelixYoungGC.c:1149-1170: every pinned Young region
+        # ages by +1 in Init-Young STW (even during active Old GC) BEFORE the
+        # csetCount == 0 early exit, and tenures back to OLD whenever !oldActive
+        # AND (nextAge >= promoAge || permanentPinCount > 0).
+        if self.swept_pinned_young:
+            floor_age = min(self.max_promotion_age, HELIX_PROMOTION_AGE)
+            promo_age = max(self.tenuring_threshold, floor_age)
+            kept_swept: List[OldRegionSim] = []
+            tenured_any = False
+            for r in self.swept_pinned_young:
+                r.age = min(r.age + 1, 255)
+                if (not self.old_gc_active) and (r.pinned or r.age >= promo_age):
+                    self.old_regions.append(r)
+                    tenured_any = True
+                else:
+                    kept_swept.append(r)
+            if tenured_any:
+                self.swept_pinned_young = kept_swept
+                self.recompute_free_regions()
+
+        # Exact replica of Init-Young maxYoungCSet cap (HelixYoungGC.c:1080-1126):
+        # bounds Young CSet size against remaining To-Space headroom so a sudden
+        # Old occupancy spike or survival jump evacuates cleanly in bounded steps
+        # without exhausting free_regions.
+        total_eden = self.young_eden_regions
+        total_surv_r = self.survivor_regions()
+        if total_eden + total_surv_r == 0:
+            # Pinned swept Young regions cannot enter CSet (HelixYoungGC.c:1138),
+            # matching csetCount == 0 early exit after clearing recycledGaps.
+            return
+
+        max_young_cset = total_eden + total_surv_r
+        if not self.broken_no_pacing_headroom:
+            growable_r = max(self.max_regions - self.committed, 0)
+            total_free_headroom = self.free_regions + growable_r
+            if total_free_headroom < self.committed:
+                ewma_s = self.young_survival_permille / 1000.0
+                peak_s = self.young_survival_peak_permille / 1000.0
+                est_s = max(ewma_s * 1.5, peak_s)
+                floor_s = 0.40 if self.young_gc_count == 0 else 0.15
+                est_s = min(max(est_s, floor_s), 1.0)
+                reserve_r = self.min_free_reserve_regions()
+                guaranteed = min(total_free_headroom, reserve_r)
+                shared = max(total_free_headroom - reserve_r, 0)
+                to_space_budget = guaranteed + (shared >> 1)
+                max_young_cset = max(int(to_space_budget / est_s), 4)
+
+        cset_eden = min(total_eden, max_young_cset)
+        rem_cset = max(max_young_cset - cset_eden, 0)
+        selected_surv_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
+        leftover_surv_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
+        cset_surv_regions = 0
+        for a in range(1, HELIX_MAX_PROMOTION_AGE + 1):
+            b = self.survivor_age_bytes[a]
+            if b <= 0:
+                continue
+            r_cnt = (b + self.region_size - 1) // self.region_size
+            take_r = min(r_cnt, rem_cset)
+            if take_r == r_cnt:
+                selected_surv_bytes[a] = b
+            elif take_r > 0:
+                take_b = min(b, take_r * self.region_size)
+                selected_surv_bytes[a] = take_b
+                leftover_surv_bytes[a] = b - take_b
+            else:
+                leftover_surv_bytes[a] = b
+            cset_surv_regions += take_r
+            rem_cset -= take_r
+
+        cset_count = cset_eden + cset_surv_regions
+        if cset_count == 0:
+            return
+        if not proactive:
+            self.stall_young_gc_count += 1
+        if cset_count < total_eden + total_surv_r:
+            self.partial_young_cset_events += 1
+
+        if self.old_gc_active:
+            if self.old_gc_plan is None:
+                self.co_run_ygc_during_old_mark += 1
+            else:
+                self.preemptive_ygc_during_old_phase4 += 1
+
+        # Compute surviving bytes from armed Eden + armed aged Survivors
+        eden_surv_bytes = int(
+            cset_eden * self.region_size * min(max(survival_ratio, 0.0), 1.0)
+        )
+        surv_decay = min(0.92, max(0.25, survival_ratio + 0.15))
+
+        new_surv_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
+        promoted_bytes = 0
+
+        thresh = self.tenuring_threshold
+        for a in range(1, HELIX_MAX_PROMOTION_AGE + 1):
+            b = int(selected_surv_bytes[a] * surv_decay)
+            if b <= 0:
+                continue
+            next_age = a + 1
+            if next_age >= thresh:
+                promoted_bytes += b
+            else:
+                new_surv_bytes[next_age] += b
+
+        if thresh <= 1:
+            promoted_bytes += eden_surv_bytes
+        else:
+            new_surv_bytes[1] += eden_surv_bytes
+
+        copied_bytes = sum(new_surv_bytes[1:]) + promoted_bytes
+        # Account for both newly evacuated survivors and un-armed leftover survivors
+        merged_surv_bytes = [
+            new_surv_bytes[a] + leftover_surv_bytes[a]
+            for a in range(HELIX_MAX_PROMOTION_AGE + 1)
+        ]
+        old_leftover_r = sum(
+            (b + self.region_size - 1) // self.region_size
+            for b in leftover_surv_bytes
+            if b > 0
+        )
+        merged_surv_r = sum(
+            (b + self.region_size - 1) // self.region_size
+            for b in merged_surv_bytes
+            if b > 0
+        )
+        needed_surv_r = max(merged_surv_r - old_leftover_r, 0)
+        needed_promo_r = (
+            (promoted_bytes + self.region_size - 1) // self.region_size
+            if promoted_bytes > 0
+            else 0
+        )
+        needed_to_space = needed_surv_r + needed_promo_r
+
+        if needed_to_space > self.free_regions:
+            self.try_grow_alloc(needed_to_space - self.free_regions)
+        if needed_to_space > self.free_regions:
+            self.emergency_pin_events += 1
+            self.run_full_stw()
+            return
+
+        if total_eden > 0 and cset_eden >= total_eden:
+            self.young_eden_live_bytes = 0
+        elif total_eden > 0:
+            self.young_eden_live_bytes = (
+                self.young_eden_live_bytes * (total_eden - cset_eden)
+            ) // total_eden
+        self.young_eden_regions -= cset_eden
+        self.survivor_age_bytes = merged_surv_bytes
+        if promoted_bytes > 0:
+            rem = promoted_bytes
+            while rem > 0:
+                chunk = min(rem, self.region_size)
+                self.old_regions.append(
+                    OldRegionSim(self.next_old_id, chunk, pinned=False)
+                )
+                self.next_old_id += 1
+                rem -= chunk
+        self.recompute_free_regions()
+
+        bw = self._gc_bandwidth_bps()
+        cycle_s = max(0.00025, copied_bytes / bw + (cset_count * 2e-6))
+        cycle_ns = int(cycle_s * 1e9)
+        self.sim_time_s += cycle_s
+        elapsed_s = max(self.sim_time_s - self.last_young_time_s, 1e-4)
+        self.last_young_time_s = self.sim_time_s
+
+        prev_y = self.young_gc_count
+        if self.young_alloc_regions_since_gc > 0:
+            inst_alloc_bps = (
+                self.young_alloc_regions_since_gc * self.region_size
+            ) / elapsed_s
+            self.young_alloc_rate_bps = int(
+                inst_alloc_bps
+                if prev_y == 0
+                else (self.young_alloc_rate_bps * 0.6 + inst_alloc_bps * 0.4)
+            )
+        self.young_alloc_regions_since_gc = 0
+
+        # Exact C promotionRateBps EWMA: blends EVERY cycle (decays on 0 promotion,
+        # HelixYoungGC.c:1411-1420).
+        inst_promo = promoted_bytes / elapsed_s
+        self.promotion_rate_bps = int(
+            inst_promo
+            if prev_y == 0
+            else (self.promotion_rate_bps * 0.7 + inst_promo * 0.3)
+        )
+
+        inst_surv = min(copied_bytes / float(cset_count * self.region_size), 1.0)
+        inst_permille = min(int(inst_surv * 1000.0 + 0.5), 1000)
+        if prev_y == 0:
+            self.young_survival_permille = inst_permille
+            self.young_survival_peak_permille = inst_permille
+        else:
+            self.young_survival_permille = (
+                self.young_survival_permille + inst_permille
+            ) // 2
+            decayed_peak = (self.young_survival_peak_permille * 85) // 100
+            self.young_survival_peak_permille = max(inst_permille, decayed_peak)
+
+        # Dynamic Tenuring Threshold (HelixYoungGC.c:1482-1518)
+        min_age = max(min(self.max_promotion_age, HELIX_PROMOTION_AGE), HELIX_MIN_PROMOTION_AGE)
+        eff_max_age = self.max_promotion_age
+        if (self.committed < 64 or self.young_survival_permille >= 350) and eff_max_age > min_age:
+            eff_max_age = min_age
+        if eff_max_age < min_age:
+            eff_max_age = min_age
+
+        non_old_r = self.young_region_count() + self.free_regions
+        target_surv_bytes = (non_old_r * self.region_size) // 4
+        if non_old_r >= 16 and target_surv_bytes < 2 * self.region_size:
+            target_surv_bytes = 2 * self.region_size
+        cum_surv = 0
+        next_thresh = eff_max_age
+        for a in range(1, eff_max_age):
+            cum_surv += self.survivor_age_bytes[a]
+            if cum_surv > target_surv_bytes:
+                next_thresh = a
+                break
+        if next_thresh < min_age:
+            next_thresh = min_age
+        if next_thresh > self.tenuring_threshold + 1:
+            next_thresh = self.tenuring_threshold + 1
+        self.tenuring_threshold = next_thresh
+        self.max_tenuring_seen = max(self.max_tenuring_seen, next_thresh)
+        self.min_tenuring_seen = min(self.min_tenuring_seen, next_thresh)
+
+        if prev_y == 0:
+            self.estimated_young_gc_ns = cycle_ns
+            self.max_recent_young_gc_ns = cycle_ns
+        else:
+            self.estimated_young_gc_ns = (
+                self.estimated_young_gc_ns * 6 + cycle_ns * 4
+            ) // 10
+            decayed_max = (self.max_recent_young_gc_ns * 85) // 100
+            self.max_recent_young_gc_ns = max(cycle_ns, decayed_max)
+
+        self.young_gc_count += 1
+
+    def start_old_gc(self, old_death_ratio: float, proactive: bool = True) -> None:
+        """Start concurrent Old Phase 1..4 cycle with real phase/group virtual clocks."""
+        if proactive and self.has_usable_recycled_gap_headroom():
+            self.proactive_gc_wasted_gaps += 1
+
+        self.recycled_gap_bytes = 0
+        self.recycled_gap_misses = 0
+        self.old_gc_active = True
+        self.old_gc_start_time_s = self.sim_time_s
+        self.old_gc_death_ratio = old_death_ratio
+        self.old_gc_plan = None
+        self.old_gc_group_idx = 0
+        self.old_gc_group_durations_s = []
+        self.old_gc_group_rem_s = 0.0
+
+        # Phase 1 Concurrent SATB Mark duration (Green Tea concurrent scan ~0.4x DRAM BW)
+        old_live_est = sum(r.live_bytes for r in self.old_regions)
+        mark_bw = self._gc_bandwidth_bps() * 0.40
+        self.old_gc_mark_rem_s = max(0.002, old_live_est / max(mark_bw, 1.0))
+
+    def _complete_old_mark_and_plan(self) -> None:
+        """Finish Phase 1 Mark, reclaim empty Old regions, and build Phase 2 GroupPlan."""
+        keep_factor = min(max(1.0 - self.old_gc_death_ratio, 0.05), 1.0)
+        surviving_old: List[OldRegionSim] = []
+        empty_reclaimed = 0
+        for r in self.old_regions:
+            r.live_bytes = int(r.live_bytes * keep_factor)
+            if r.live_bytes < 4096 and not r.pinned:
+                r.live_bytes = 0
+                empty_reclaimed += 1
+            else:
+                surviving_old.append(r)
+        self.old_regions = surviving_old
+        self.total_old_regions_reclaimed += empty_reclaimed
+        self.recompute_free_regions()
+
+        plan = self.grouping_construct_groups()
+        self.old_gc_plan = plan
+        self.old_gc_group_idx = 0
+        self.total_groups_constructed += len(plan.groups)
+        self.max_groups_in_cycle = max(self.max_groups_in_cycle, len(plan.groups))
+
+        evac_bw = self._gc_bandwidth_bps() * 0.35
+        self.old_gc_group_durations_s = [
+            max(0.001, sum(r.live_bytes for r in grp) / max(evac_bw, 1.0) + 0.0005)
+            for grp in plan.groups
+        ]
+        self.old_gc_group_rem_s = (
+            self.old_gc_group_durations_s[0] if self.old_gc_group_durations_s else 0.0
+        )
+
+    def advance_old_gc(self, dt_s: float) -> None:
+        """Advance concurrent Old Phase 1 Mark & Phase 4 Groups faithfully by dt_s."""
+        if not self.old_gc_active or dt_s <= 0.0:
+            return
+        time_left = dt_s
+
+        # Phase 1: Concurrent SATB Mark
+        if self.old_gc_plan is None:
+            if time_left < self.old_gc_mark_rem_s:
+                self.old_gc_mark_rem_s -= time_left
+                return
+            time_left -= self.old_gc_mark_rem_s
+            self.old_gc_mark_rem_s = 0.0
+            self._complete_old_mark_and_plan()
+
+        plan = self.old_gc_plan
+        if plan is None or len(plan.groups) == 0:
+            self._finish_old_gc()
+            return
+
+        total_groups = len(plan.groups)
+        while self.old_gc_group_idx < total_groups and time_left > 0.0:
+            if time_left < self.old_gc_group_rem_s:
+                self.old_gc_group_rem_s -= time_left
+                return
+            time_left -= self.old_gc_group_rem_s
+            self._evacuate_current_old_group(plan)
+            self.old_gc_group_idx += 1
+            if self.old_gc_group_idx < total_groups:
+                self.old_gc_group_rem_s = self.old_gc_group_durations_s[
+                    self.old_gc_group_idx
+                ]
+            else:
+                self.old_gc_group_rem_s = 0.0
+
+        if self.old_gc_group_idx >= total_groups:
+            self._finish_old_gc()
+
+    def drain_old_gc_sync(self) -> None:
+        """Synchronously finish an in-flight Old GC (used during mutator stall)."""
+        if not self.old_gc_active:
+            return
+        if self.old_gc_plan is None:
+            self.sim_time_s += self.old_gc_mark_rem_s
+            self.old_gc_mark_rem_s = 0.0
+            self._complete_old_mark_and_plan()
+        plan = self.old_gc_plan
+        if plan is not None:
+            while self.old_gc_group_idx < len(plan.groups):
+                self.sim_time_s += self.old_gc_group_rem_s
+                self._evacuate_current_old_group(plan)
+                self.old_gc_group_idx += 1
+                if self.old_gc_group_idx < len(plan.groups):
+                    self.old_gc_group_rem_s = self.old_gc_group_durations_s[
+                        self.old_gc_group_idx
+                    ]
+        self._finish_old_gc()
+
+    def _evacuate_current_old_group(self, plan: GroupPlanSim) -> None:
+        grp = plan.groups[self.old_gc_group_idx]
+        grp_live = sum(r.live_bytes for r in grp)
+        needed_to = (
+            (grp_live + self.region_size - 1) // self.region_size
+            if grp_live > 0
+            else 0
+        )
+        if needed_to > self.free_regions:
+            self.try_grow_alloc(needed_to - self.free_regions)
+        if needed_to > self.free_regions:
+            self.emergency_pin_events += 1
+            return
+
+        grp_ids = {r.region_id for r in grp}
+        self.old_regions = [r for r in self.old_regions if r.region_id not in grp_ids]
+        rem = grp_live
+        while rem > 0:
+            chunk = min(rem, self.region_size)
+            self.old_regions.append(OldRegionSim(self.next_old_id, chunk, pinned=False))
+            self.next_old_id += 1
+            rem -= chunk
+        self.total_old_regions_reclaimed += len(grp)
+        self.recompute_free_regions()
+
+    def _finish_old_gc(self) -> None:
+        actual_elapsed_s = max(self.sim_time_s - self.old_gc_start_time_s, 0.0001)
+        cycle_ns = max(int(actual_elapsed_s * 1e9), 100_000)
+        self.estimated_old_gc_ns = max(
+            int(self.estimated_old_gc_ns * 0.7 + cycle_ns * 0.3), 100_000
+        )
+        self.old_gc_active = False
+        self.old_gc_plan = None
+        self.old_gc_group_idx = 0
+        self.old_gc_group_durations_s = []
+        self.old_gc_group_rem_s = 0.0
+        # Exact C ordering (HelixOldEvac.c:1408-1410): update trigger BEFORE oldGcCount++
+        self.update_old_trigger_after_major_gc()
+        self.old_gc_count += 1
+
+    def run_full_stw(self, explicit: bool = False) -> None:
+        """Model Fallback Full STW + pin-aware sweep & recycledGaps publication."""
+        # Point-in-time justification check BEFORE mutating live state:
+        # flag unjustified fallback Full-STW collapse whenever an unplanned
+        # (non-explicit) Full STW fires with live set <= 55% of max_heap and
+        # pinned regions <= 25% of committed.
+        if (
+            (not explicit)
+            and self.total_live_bytes() <= int(self.max_heap_bytes * 0.55)
+            and self.pinned_region_count() <= (self.committed // 4)
+        ):
+            self.unjustified_full_gc_count += 1
+
+        self.full_gc_count += 1
+        self.old_gc_active = False
+        self.old_gc_plan = None
+        self.old_gc_group_durations_s = []
+        self.old_gc_group_rem_s = 0.0
+        self.recycled_gap_bytes = 0
+        self.recycled_gap_misses = 0
+
+        live_eden = self.young_eden_live_bytes
+        self.young_eden_regions = 0
+        self.young_eden_live_bytes = 0
+        total_surv = sum(self.survivor_age_bytes)
+        self.survivor_age_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
+
+        pinned_old = [r for r in self.old_regions if r.pinned] + [
+            r for r in self.swept_pinned_young if r.pinned
+        ]
+        unpinned_swept_live = sum(
+            r.live_bytes for r in self.swept_pinned_young if not r.pinned
+        )
+        self.swept_pinned_young = []
+        unpinned_live = (
+            sum(r.live_bytes for r in self.old_regions if not r.pinned)
+            + unpinned_swept_live
+            + total_surv
+            + live_eden
+        )
+        new_old: List[OldRegionSim] = list(pinned_old)
+        while unpinned_live > 0:
+            chunk = min(unpinned_live, self.region_size)
+            new_old.append(OldRegionSim(self.next_old_id, chunk, pinned=False))
+            self.next_old_id += 1
+            unpinned_live -= chunk
+        self.old_regions = new_old
+        self.recompute_free_regions()
+
+        # Pin-aware dead sweep & recycledGap publication (HelixCollector.c:1271-1438, 1861):
+        # Because run_full_stw() compacts 100% of unpinned live bytes into fresh
+        # To-Space chunks (where tams != oldTop), C's `tams == oldTop` guard
+        # (HelixCollector.c:1273, proved in HelixPinRescue.lean::tams_guard_protects_compact_targets)
+        # skips all freshly compacted unpinned chunks and sweeps only sparse
+        # pre-existing pinned regions (live <= 75%), resetting age = 0 and
+        # converting them to HELIX_REGION_YOUNG (ANCHORS_ONLY).
+        min_free_target = max(self.committed // 4, 4)
+        if self.free_regions < min_free_target and pinned_old:
+            sweep_budget = min(
+                max(min_free_target * self.region_size, 16 << 20), 64 << 20
+            )
+            sweep_budget = max(sweep_budget, self.region_size)
+            max_sweep_regions = max(sweep_budget // self.region_size, 1)
+            swept_zero = 0
+            swept_regions = 0
+            published = 0
+            swept_ids = set()
+            for r in self.old_regions:
+                if swept_zero >= sweep_budget or swept_regions >= max_sweep_regions:
+                    break
+                if not r.pinned:
+                    continue
+                if r.live_bytes > (self.region_size * 3) // 4:
+                    continue
+                dead_gap = max(self.region_size - r.live_bytes - 512, 0)
+                if dead_gap < self.tlab_min_refill_size:
+                    continue
+                swept_regions += 1
+                swept_zero += dead_gap
+                published += dead_gap
+                r.age = 0
+                swept_ids.add(r.region_id)
+                self.swept_pinned_young.append(r)
+            if swept_ids:
+                self.old_regions = [r for r in self.old_regions if r.region_id not in swept_ids]
+                self.recompute_free_regions()
+            self.recycled_gap_bytes = published
+            self.recycled_gaps_published_total += published
+
+        self.update_old_trigger_after_major_gc()
+
+    def check_proactive_triggers(
+        self, survival_ratio: float, old_death_ratio: float = 0.0
+    ) -> None:
+        """Model HelixCollector_CheckTriggers / background coordinator wakeup."""
+        if self.should_trigger_young_gc():
+            self.run_young_gc(survival_ratio, proactive=True)
+        if self.should_trigger_old_gc():
+            self.start_old_gc(old_death_ratio, proactive=True)
+
+    def allocate_small_burst(
+        self,
+        num_regions: int,
+        alloc_rate_bps: float,
+        survival_ratio: float,
+        old_death_ratio: float = 0.0,
+    ) -> None:
+        """Allocate `num_regions` worth of small/TLAB objects with concurrent GC pacing."""
+        for _ in range(num_regions):
+            dt_s = self.region_size / max(alloc_rate_bps, 1.0)
+            self.sim_time_s += dt_s
+
+            # Advance any concurrent Old GC concurrently with mutator allocation
+            if self.old_gc_active:
+                self.advance_old_gc(dt_s)
+
+            # First try pin-swept recycled gaps (HelixHeap.c:3142) before proactive triggers;
+            # also poll proactive triggers (modeling sibling/bg coordinator wakeups) so
+            # suppression is genuinely exercised while recycled gaps are live.
+            if self.recycled_gap_bytes >= self.tlab_min_refill_size:
+                take = min(self.region_size, self.recycled_gap_bytes)
+                self.recycled_gap_bytes -= take
+                self.recycled_gaps_consumed_total += take
+                self.recycled_gap_misses = 0
+                if self.recycled_gap_bytes < self.tlab_min_refill_size:
+                    self.recycled_gap_bytes = 0
+                self.check_proactive_triggers(survival_ratio, old_death_ratio)
+                continue
+
+            self.check_proactive_triggers(survival_ratio, old_death_ratio)
+
+            # Exact C allowReserve=false enforcement (HelixHeap.c:1562-1565, 3155-3194):
+            # normal mutator TLABs must not dip into <= reserveR before escalating
+            # through growth -> concurrent Young/Old -> Full STW.
+            reserve_r = self.min_free_reserve_regions()
+            if self.free_regions <= reserve_r:
+                if self.committed < self.max_regions:
+                    self.try_grow_alloc(1)
+                if self.free_regions <= reserve_r and self.young_region_count() > 0:
+                    self.run_young_gc(survival_ratio, proactive=False)
+                if self.free_regions <= reserve_r and self.old_gc_active:
+                    self.drain_old_gc_sync()
+                if (
+                    self.free_regions <= reserve_r
+                    and not self.old_gc_active
+                    and self.old_regions
+                ):
+                    self.start_old_gc(old_death_ratio, proactive=False)
+                    self.drain_old_gc_sync()
+                if self.free_regions <= reserve_r:
+                    self.run_full_stw()
+                    if (
+                        self.free_regions <= 0
+                        and self.recycled_gap_bytes < self.tlab_min_refill_size
+                    ):
+                        self.oom_events += 1
+                        return
+
+            if self.free_regions > 0:
+                self.young_eden_regions += 1
+                self.young_eden_live_bytes += int(
+                    self.region_size * min(max(survival_ratio, 0.0), 1.0)
+                )
+                self.young_alloc_regions_since_gc += 1
+                self.recompute_free_regions()
+
+    def allocate_humongous(
+        self,
+        span_regions: int,
+        survival_ratio: float,
+        old_death_ratio: float = 0.0,
+    ) -> bool:
+        """Allocate a `span_regions` Humongous array (cannot consume recycledGaps)."""
+        if self.old_gc_active:
+            if self.old_gc_plan is None:
+                self.humongous_during_old_mark += 1
+            else:
+                self.humongous_during_old_phase4 += 1
+
+        if self.recycled_gap_bytes >= self.tlab_min_refill_size:
+            self.recycled_gap_misses += 1
+
+        self.check_proactive_triggers(survival_ratio, old_death_ratio)
+
+        if self.free_regions < span_regions:
+            self.try_grow_humongous(span_regions)
+        if self.free_regions < span_regions and self.young_region_count() > 0:
+            self.run_young_gc(survival_ratio, proactive=False)
+        if self.free_regions < span_regions and self.old_gc_active:
+            self.drain_old_gc_sync()
+        if (
+            self.free_regions < span_regions
+            and not self.old_gc_active
+            and self.old_regions
+        ):
+            self.start_old_gc(old_death_ratio, proactive=False)
+            self.drain_old_gc_sync()
+        if self.free_regions < span_regions:
+            self.run_full_stw()
+        if self.free_regions < span_regions:
+            self.oom_events += 1
+            return False
+
+        self.humongous_regions += span_regions
+        self.recompute_free_regions()
+        return True
+
+    def free_humongous(self, span_regions: int) -> None:
+        freed = min(span_regions, self.humongous_regions)
+        self.humongous_regions -= freed
+        self.recompute_free_regions()
+
+    def kill_old_fraction(self, death_fraction: float) -> None:
+        """Simulate application dropping old references (creating Old fragmentation)."""
+        keep = min(max(1.0 - death_fraction, 0.05), 1.0)
+        for r in self.old_regions:
+            r.live_bytes = int(r.live_bytes * keep)
+
+
+# =============================================================================
+# Gate A: Self-Test (5 Broken-Policy Regression Proofs)
+# =============================================================================
+def run_gate_a_self_test() -> None:
+    print("=== [Pacing Gate A] Self-Test (Broken Policy Regression Detection) ===")
+
+    # 1. Broken pacing (no proactive headroom / lead time) MUST collapse into Full STW / emergency pin
+    broken = HelixHeapPacingSim(
+        min_heap_bytes=4 << 30,
+        max_heap_bytes=4 << 30,
+        region_size=2 << 20,
+        cores=16,
+        broken_no_pacing_headroom=True,
+    )
+    for _ in range(30):
+        broken.allocate_small_burst(
+            256, alloc_rate_bps=500e6, survival_ratio=0.55, old_death_ratio=0.50
+        )
+        broken.kill_old_fraction(0.35)
+    assert broken.full_gc_count > 0 or broken.emergency_pin_events > 0, (
+        "Self-test 1 failed: broken no-headroom pacing did not trigger Full STW or emergency pin!"
+    )
+    print(
+        f"  [Self-Test 1 PASS] Caught broken no-headroom pacing: "
+        f"fullGCs={broken.full_gc_count}, emergencyPins={broken.emergency_pin_events}"
+    )
+
+    # 2. Broken recycled-gap suppression (no recycledGapMisses < 4 escape) MUST stay
+    # permanently suppressed across 4+ real Humongous allocations, whereas the real
+    # 4-miss escape lifts suppression on miss #4 and resumes proactive GC.
+    broken_gap = HelixHeapPacingSim(
+        min_heap_bytes=8 << 20,
+        max_heap_bytes=8 << 20,
+        region_size=256 << 10,
+        cores=8,
+        broken_no_miss_escape=True,
+    )
+    for i in range(26):
+        broken_gap.old_regions.append(OldRegionSim(i + 1, 12 * 1024, pinned=True))
+    broken_gap.recompute_free_regions()
+    broken_gap.run_full_stw()
+    assert broken_gap.recycled_gap_bytes >= 4 << 20
+    for _ in range(4):
+        assert broken_gap.allocate_humongous(1, survival_ratio=0.05, old_death_ratio=0.0)
+    assert broken_gap.has_usable_recycled_gap_headroom() is True
+    assert not broken_gap.old_gc_active and broken_gap.old_gc_count == 0
+    real_gap = HelixHeapPacingSim(
+        min_heap_bytes=8 << 20,
+        max_heap_bytes=8 << 20,
+        region_size=256 << 10,
+        cores=8,
+    )
+    for i in range(26):
+        real_gap.old_regions.append(OldRegionSim(i + 1, 12 * 1024, pinned=True))
+    real_gap.recompute_free_regions()
+    real_gap.run_full_stw()
+    assert real_gap.recycled_gap_bytes >= 4 << 20
+    for m in range(4):
+        assert real_gap.allocate_humongous(1, survival_ratio=0.05, old_death_ratio=0.0)
+        if m < 3:
+            assert real_gap.has_usable_recycled_gap_headroom() is True
+            assert not real_gap.old_gc_active
+    assert real_gap.has_usable_recycled_gap_headroom() is False
+    assert real_gap.old_gc_active or real_gap.old_gc_count > 0
+    print("  [Self-Test 2 PASS] Verified 4-miss recycled-gap escape separates real vs broken suppression.")
+
+    # 3. Legacy hardcoded HELIX_MIN_FREE_RESERVE_REGIONS cap in hysteresisFloor MUST overshoot reserve
+    broken_cap = HelixHeapPacingSim(
+        min_heap_bytes=16 << 30,
+        max_heap_bytes=16 << 30,
+        region_size=8 << 20,
+        cores=16,
+        broken_fixed_reserve_cap=True,
+    )
+    for i in range(1890):
+        broken_cap.old_regions.append(OldRegionSim(i + 1, 7 << 20, pinned=False))
+    broken_cap.recompute_free_regions()
+    broken_cap.update_old_trigger_after_major_gc()
+    reserve_16g = broken_cap.min_free_reserve_regions()
+    assert broken_cap.old_trigger_min_regions >= broken_cap.committed - reserve_16g, (
+        "Self-test 3 failed: expected legacy fixed cap to exceed committed - reserveR!"
+    )
+    fixed_cap = HelixHeapPacingSim(
+        min_heap_bytes=16 << 30,
+        max_heap_bytes=16 << 30,
+        region_size=8 << 20,
+        cores=16,
+    )
+    for i in range(1890):
+        fixed_cap.old_regions.append(OldRegionSim(i + 1, 7 << 20, pinned=False))
+    fixed_cap.recompute_free_regions()
+    fixed_cap.update_old_trigger_after_major_gc()
+    assert fixed_cap.old_trigger_min_regions <= fixed_cap.committed - reserve_16g - 2, (
+        f"Fixed hysteresisFloor {fixed_cap.old_trigger_min_regions} still exceeds cap!"
+    )
+    print(
+        f"  [Self-Test 3 PASS] Caught legacy fixed-reserve hysteresisFloor overshoot "
+        f"(legacy={broken_cap.old_trigger_min_regions} >= nonStallMax={broken_cap.committed - reserve_16g} "
+        f"vs fixed={fixed_cap.old_trigger_min_regions} <= {fixed_cap.committed - reserve_16g - 2})."
+    )
+
+    # 4. Broken recycled-gap proactive trigger suppression MUST trigger proactive_gc_wasted_gaps > 0
+    broken_thrash = HelixHeapPacingSim(
+        min_heap_bytes=8 << 20,
+        max_heap_bytes=8 << 20,
+        region_size=256 << 10,
+        cores=8,
+        broken_no_gap_suppression=True,
+    )
+    for i in range(26):
+        broken_thrash.old_regions.append(OldRegionSim(i + 1, 12 * 1024, pinned=True))
+    broken_thrash.recompute_free_regions()
+    broken_thrash.run_full_stw()
+    assert broken_thrash.recycled_gap_bytes >= 4 << 20
+    broken_thrash.allocate_small_burst(4, alloc_rate_bps=50e6, survival_ratio=0.05)
+    assert broken_thrash.proactive_gc_wasted_gaps > 0, (
+        "Self-test 4 failed: broken gap suppression did not waste freshly published recycled gaps!"
+    )
+    print(
+        f"  [Self-Test 4 PASS] Caught broken recycled-gap trigger suppression: "
+        f"proactive_gc_wasted_gaps={broken_thrash.proactive_gc_wasted_gaps}"
+    )
+
+    # 5. Legacy yCount == 0 denominator `committed` (instead of `availR = youngR + freeR`)
+    # MUST miss the initRatio pacing trigger entirely when Old/Humongous occupancy
+    # precedes Young GC #1, delaying Young #1 until the emergency `free <= reserveR + 2`
+    # floor and causing partial CSet truncation (>200 un-evacuated Young regions),
+    # whereas fixed `availR` triggers proactively with ample headroom and evacuates
+    # 100% of Young Eden in a single clean pass.
+    broken_init = HelixHeapPacingSim(
+        min_heap_bytes=16 << 30,
+        max_heap_bytes=16 << 30,
+        region_size=8 << 20,
+        cores=16,
+        broken_init_young_committed_denom=True,
+    )
+    for i in range(1574):
+        broken_init.old_regions.append(OldRegionSim(i + 1, 1600 << 10, pinned=False))
+    broken_init.recompute_free_regions()
+    broken_init.update_old_trigger_after_major_gc()
+    broken_init.allocate_small_burst(368, alloc_rate_bps=800e6, survival_ratio=0.38)
+    reserve_init = broken_init.min_free_reserve_regions()
+    assert (
+        broken_init.partial_young_cset_events > 0
+        and broken_init.min_free_regions_seen <= reserve_init + 2
+    ), (
+        f"Self-test 5 failed: expected legacy yCount==0 committed denominator to hit "
+        f"emergency floor & partial CSet truncation (partial={broken_init.partial_young_cset_events}, "
+        f"minFree={broken_init.min_free_regions_seen}, reserve={reserve_init})!"
+    )
+    fixed_init = HelixHeapPacingSim(
+        min_heap_bytes=16 << 30,
+        max_heap_bytes=16 << 30,
+        region_size=8 << 20,
+        cores=16,
+    )
+    for i in range(1574):
+        fixed_init.old_regions.append(OldRegionSim(i + 1, 1600 << 10, pinned=False))
+    fixed_init.recompute_free_regions()
+    fixed_init.update_old_trigger_after_major_gc()
+    fixed_init.allocate_small_burst(368, alloc_rate_bps=800e6, survival_ratio=0.38)
+    assert (
+        fixed_init.full_gc_count == 0
+        and fixed_init.emergency_pin_events == 0
+        and fixed_init.stall_young_gc_count == 0
+        and fixed_init.partial_young_cset_events == 0
+        and fixed_init.min_free_regions_seen >= reserve_init + 100
+    ), (
+        f"Fixed yCount==0 availR denominator degraded: full={fixed_init.full_gc_count}, "
+        f"stalls={fixed_init.stall_young_gc_count}, partial={fixed_init.partial_young_cset_events}, "
+        f"minFree={fixed_init.min_free_regions_seen}"
+    )
+    print(
+        f"  [Self-Test 5 PASS] Caught legacy yCount==0 committed-denom emergency-floor & partial-CSet "
+        f"(legacy partial={broken_init.partial_young_cset_events}/minFree={broken_init.min_free_regions_seen} "
+        f"vs fixed partial={fixed_init.partial_young_cset_events}/minFree={fixed_init.min_free_regions_seen})."
+    )
+
+
+# =============================================================================
+# Gate B: 7 Adversarial Multi-Cycle Production Scenarios (8M .. 128G)
+# =============================================================================
+def run_gate_b_scenarios() -> None:
+    print("\n=== [Pacing Gate B] 7 Adversarial Production Multi-Cycle DES Scenarios ===")
+    header = (
+        f"  {'Scenario':<40} {'Heap':>6} | {'YGC':>5} {'OGC':>4} {'Full':>4} {'OOM':>3} "
+        f"| {'Tenure':>6} {'MaxGrp':>6} {'MinFree':>7}"
+    )
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+
+    # Scenario 1: 32 MB tight fixed-cap survival jump 5% -> 75% -> 5%
+    s1 = HelixHeapPacingSim(32 << 20, 32 << 20, 256 << 10, cores=8)
+    s1_peak_during_jump = 0
+    for cycle in range(60):
+        surv = 0.05 if cycle < 20 else (0.75 if cycle < 30 else 0.05)
+        s1.allocate_small_burst(24, alloc_rate_bps=120e6, survival_ratio=surv, old_death_ratio=0.60)
+        if 20 <= cycle < 30:
+            s1_peak_during_jump = max(s1_peak_during_jump, s1.young_survival_peak_permille)
+        if cycle % 5 == 0:
+            s1.kill_old_fraction(0.55)
+    assert s1.oom_events == 0
+    assert s1.full_gc_count == 0, f"S1 unexpected Full GC: {s1.full_gc_count}"
+    assert s1_peak_during_jump >= 650, (
+        f"S1 failed to observe 75% survival jump: peak_during_jump={s1_peak_during_jump}"
+    )
+    assert s1.young_survival_peak_permille <= 150, (
+        f"S1 survival peak failed to decay back after burst: peak={s1.young_survival_peak_permille}"
+    )
+    assert s1.tenuring_threshold == 2, f"S1 expected tenuring==2 on 32MB heap, got {s1.tenuring_threshold}"
+    _print_row("1. 32M_Tight_Survival_Jump_5_to_75", "32M", s1)
+
+    # Scenario 2: 4 GB http4s /service container (4 cores, 2.5 GB/s burst) with
+    # warm live Old cache + 16 MB Humongous session arrays injected mid-Old-Phase-4,
+    # verifying genuine Phase-4 (old_gc_plan != None) preemptive YGC & Humongous
+    # overlap with zero Full-STW collapse.
+    s2 = HelixHeapPacingSim(4 << 30, 4 << 30, 2 << 20, cores=4)
+    for wave in range(320):
+        s2.allocate_small_burst(64, alloc_rate_bps=2.5e9, survival_ratio=0.38, old_death_ratio=0.35)
+        if wave % 2 == 0:
+            ok = s2.allocate_humongous(8, survival_ratio=0.38, old_death_ratio=0.35)  # 16 MB
+            assert ok
+        if wave % 2 == 1:
+            s2.free_humongous(8)
+        if wave % 12 == 0:
+            s2.kill_old_fraction(0.25)
+    assert s2.oom_events == 0
+    assert s2.old_gc_count >= 1, f"S2 expected concurrent Old GC cycles, got {s2.old_gc_count}"
+    assert s2.preemptive_ygc_during_old_phase4 >= 1, (
+        f"S2 expected preemptive YGC during Phase 4 (old_gc_plan != None), got "
+        f"phase4={s2.preemptive_ygc_during_old_phase4}, mark={s2.co_run_ygc_during_old_mark}"
+    )
+    assert s2.humongous_during_old_phase4 >= 1, (
+        f"S2 expected 16MB Humongous during Phase 4 (old_gc_plan != None), got "
+        f"phase4={s2.humongous_during_old_phase4}, mark={s2.humongous_during_old_mark}"
+    )
+    assert s2.full_gc_count == 0, f"S2 unexpected Full GC: {s2.full_gc_count}"
+    assert s2.emergency_pin_events == 0, f"S2 unexpected emergency pin: {s2.emergency_pin_events}"
+    _print_row("2. 4G_http4s_16M_Humongous_MidPhase4", "4G", s2)
+
+    # Scenario 3: 128 GB / 64-core Pekko Actor burst (tenuring climbs 2 -> 8, drops back to 2)
+    s3 = HelixHeapPacingSim(32 << 30, 128 << 30, 64 << 20, cores=64)
+    for _ in range(35):
+        s3.allocate_small_burst(64, alloc_rate_bps=8e9, survival_ratio=0.06, old_death_ratio=0.70)
+    assert s3.max_tenuring_seen == HELIX_MAX_PROMOTION_AGE, (
+        f"S3 dynamic tenuring expected to reach 8, got max={s3.max_tenuring_seen}"
+    )
+    for _ in range(10):
+        s3.allocate_small_burst(64, alloc_rate_bps=8e9, survival_ratio=0.55, old_death_ratio=0.50)
+        s3.kill_old_fraction(0.45)
+    assert s3.tenuring_threshold == HELIX_PROMOTION_AGE, (
+        f"S3 tenuring failed to drop to 2 under burst: {s3.tenuring_threshold}"
+    )
+    assert s3.oom_events == 0
+    assert s3.full_gc_count == 0, f"S3 unexpected Full GC: {s3.full_gc_count}"
+    _print_row("3. 128G_64C_Pekko_Actor_Tenuring", "128G", s3)
+
+    # Scenario 4: 16 GB high-promotion Old fragmentation -> concurrent Old grouping
+    s4 = HelixHeapPacingSim(16 << 30, 16 << 30, 8 << 20, cores=16)
+    for wave in range(140):
+        s4.allocate_small_burst(96, alloc_rate_bps=600e6, survival_ratio=0.40, old_death_ratio=0.55)
+        if wave % 4 == 0:
+            s4.kill_old_fraction(0.45)
+    assert s4.oom_events == 0
+    assert s4.full_gc_count == 0, f"S4 unexpected Full GC: {s4.full_gc_count}"
+    assert s4.old_gc_count >= 1
+    assert 1 <= s4.max_groups_in_cycle <= HELIX_MAX_GROUPS
+    assert s4.total_old_regions_reclaimed > 0
+    _print_row("4. 16G_HighPromo_Old_HOH_Grouping", "16G", s4)
+
+    # Scenario 5: 8 MB tight VT pin-rescue recycled gaps + real 4-miss Humongous escape
+    s5 = HelixHeapPacingSim(8 << 20, 8 << 20, 256 << 10, cores=8)
+    for _ in range(26):
+        s5.old_regions.append(OldRegionSim(s5.next_old_id, 12 * 1024, pinned=True))
+        s5.next_old_id += 1
+    s5.recompute_free_regions()
+    s5.run_full_stw()
+    assert s5.recycled_gap_bytes >= 4 << 20, (
+        f"S5 expected >=4MB recycled gaps, got {s5.recycled_gap_bytes}"
+    )
+    published = s5.recycled_gap_bytes
+    # Stream small allocations with proactive trigger polling -> must consume >=90%
+    # of recycled gaps with ZERO proactive GC wipe!
+    s5.allocate_small_burst(24, alloc_rate_bps=50e6, survival_ratio=0.05)
+    assert s5.proactive_gc_wasted_gaps == 0, f"S5 wasted gaps: {s5.proactive_gc_wasted_gaps}"
+    assert s5.recycled_gaps_consumed_total >= int(published * 0.90), (
+        f"S5 under-consumed gaps: {s5.recycled_gaps_consumed_total} / {published}"
+    )
+    # Re-publish gaps, then issue 4 REAL allocate_humongous(1) calls:
+    # misses 1..3 keep gap headroom usable (proactive Young & Old GC stay
+    # suppressed and recycled_gap_bytes stays intact), miss 4 lifts suppression,
+    # lets Init-Young tenure swept pinned Young back to Old (HelixYoungGC.c:1165-1170),
+    # and genuinely resumes proactive Old GC!
+    s5.run_full_stw()
+    published2 = s5.recycled_gap_bytes
+    assert published2 >= 4 << 20
+    assert len(s5.swept_pinned_young) == 26
+    assert s5.has_usable_recycled_gap_headroom() is True
+    old_before = s5.old_gc_count
+    for m in range(4):
+        assert s5.allocate_humongous(1, survival_ratio=0.05, old_death_ratio=0.0)
+        if m < 3:
+            assert s5.recycled_gap_misses == m + 1
+            assert s5.recycled_gap_bytes == published2
+            assert len(s5.swept_pinned_young) == 26
+            assert s5.has_usable_recycled_gap_headroom() is True
+            assert s5.old_gc_count == old_before and not s5.old_gc_active
+    assert s5.has_usable_recycled_gap_headroom() is False
+    assert s5.recycled_gap_bytes == 0
+    assert len(s5.swept_pinned_young) == 0
+    assert len(s5.old_regions) == 26
+    assert s5.old_gc_active or s5.old_gc_count > old_before, (
+        f"S5 miss #4 failed to resume proactive Old GC (active={s5.old_gc_active}, "
+        f"old_gc_count={s5.old_gc_count}, old={len(s5.old_regions)}, hum={s5.humongous_regions})"
+    )
+    assert s5.proactive_gc_wasted_gaps == 0
+    _print_row("5. 8M_Tight_VT_PinRescue_RecycledGaps", "8M", s5)
+
+    # Scenario 6: 64 GB oscillating sawtooth phase transitions + 32 MB Humongous spikes
+    s6 = HelixHeapPacingSim(16 << 30, 64 << 30, 32 << 20, cores=32)
+    for wave in range(50):
+        surv = 0.08 if (wave % 10) < 6 else 0.65
+        s6.allocate_small_burst(48, alloc_rate_bps=3e9, survival_ratio=surv, old_death_ratio=0.60)
+        if wave % 7 == 0:
+            assert s6.allocate_humongous(1, survival_ratio=surv, old_death_ratio=0.60)
+        if wave % 7 == 3:
+            s6.free_humongous(1)
+        if wave % 4 == 0:
+            s6.kill_old_fraction(0.45)
+    assert s6.oom_events == 0
+    assert s6.full_gc_count == 0, f"S6 unexpected Full GC: {s6.full_gc_count}"
+    _print_row("6. 64G_Sawtooth_PhaseShift_Humongous", "64G", s6)
+
+    # Scenario 7: 16 GB tight multi-group Hand-Over-Hand expansion (need_hoh_scale == True)
+    s7 = HelixHeapPacingSim(16 << 30, 16 << 30, 8 << 20, cores=16)
+    for i in range(1600):
+        s7.old_regions.append(
+            OldRegionSim(i + 1, (3600 << 10) + ((i % 7) * (200 << 10)), pinned=False)
+        )
+    s7.next_old_id = 1601
+    s7.young_eden_regions = 328
+    s7.recompute_free_regions()
+    plan7 = s7.grouping_construct_groups()
+    assert 4 <= len(plan7.groups) <= HELIX_MAX_GROUPS, (
+        f"S7 expected multi-group HOH expansion (4..16 groups), got {len(plan7.groups)}"
+    )
+    assert plan7.total_selected_regions >= 1200, (
+        f"S7 HOH grouping selected too few fragmented regions: {plan7.total_selected_regions}"
+    )
+    s7.start_old_gc(old_death_ratio=0.10, proactive=True)
+    s7.drain_old_gc_sync()
+    assert s7.oom_events == 0 and s7.full_gc_count == 0
+    assert s7.free_regions >= 800, f"S7 HOH Old GC failed to reclaim free space: free={s7.free_regions}"
+    _print_row("7. 16G_Tight_MultiGroup_HOH_Expansion", "16G", s7)
+
+    print(
+        "  [Gate B PASS] All 7 multi-cycle production DES scenarios passed "
+        f"(S2 Phase-4 preemptYGC={s2.preemptive_ygc_during_old_phase4} "
+        f"[mark={s2.co_run_ygc_during_old_mark}], "
+        f"Phase-4 hum={s2.humongous_during_old_phase4} "
+        f"[mark={s2.humongous_during_old_mark}], "
+        "0 OOM, 0 Full-STW collapse)."
+    )
+
+
+def _print_row(name: str, heap_lbl: str, s: HelixHeapPacingSim) -> None:
+    t_range = f"{s.min_tenuring_seen}..{s.max_tenuring_seen}"
+    print(
+        f"  {name:<40} {heap_lbl:>6} | {s.young_gc_count:>5} {s.old_gc_count:>4} "
+        f"{s.full_gc_count:>4} {s.oom_events:>3} | {t_range:>6} {s.max_groups_in_cycle:>6} "
+        f"{s.min_free_regions_seen:>7}"
+    )
+
+
+# =============================================================================
+# Gate C: Hypothesis RuleBasedStateMachine Adversarial Phase-Transition Fuzzer
+# =============================================================================
+GATE_C_COVERAGE: Dict[str, int] = {
+    "traces": 0,
+    "old_gc_traces": 0,
+    "hysteresis_floor_checks": 0,
+    "fixed_cap_traces": 0,
+    "recycled_gap_cycles": 0,
+    "recycled_gap_escapes": 0,
+    "tenuring_climb_traces": 0,
+}
+
+
+class HelixPacingStateMachine(RuleBasedStateMachine):
+    """Stateful Hypothesis fuzzer exploring adversarial multi-cycle workload phase shifts."""
+
+    @initialize(
+        config=st.sampled_from([
+            (32 << 20, 32 << 20, 256 << 10, 8),
+            (64 << 20, 256 << 20, 1 << 20, 8),
+            (512 << 20, 4 << 30, 2 << 20, 16),
+            (4 << 30, 4 << 30, 2 << 20, 16),
+            (4 << 30, 16 << 30, 8 << 20, 16),
+            (16 << 30, 16 << 30, 8 << 20, 16),
+            (16 << 30, 64 << 30, 32 << 20, 32),
+            (32 << 30, 128 << 30, 64 << 20, 64),
+        ])
+    )
+    def init_heap(self, config: Tuple[int, int, int, int]) -> None:
+        min_b, max_b, reg_b, cores = config
+        self.sim = HelixHeapPacingSim(min_b, max_b, reg_b, cores=cores)
+        self.active_hum_spans: List[int] = []
+        GATE_C_COVERAGE["traces"] += 1
+        if min_b == max_b:
+            GATE_C_COVERAGE["fixed_cap_traces"] += 1
+        self._seen_old_gc = False
+        self._seen_tenuring_climb = False
+
+    def _burst_regions(self, pct: int) -> int:
+        # Scale burst size proportionally to committed regions so 4G..128G heaps
+        # genuinely traverse multiple Young & Old GC cycles within 35..55 steps.
+        return max(1, (self.sim.committed * pct) // 100)
+
+    @rule(
+        burst_pct=st.integers(min_value=8, max_value=32),
+        rate_mb_s=st.integers(min_value=200, max_value=4000),
+        surv_pct=st.integers(min_value=2, max_value=22),
+    )
+    def ephemeral_wave(self, burst_pct: int, rate_mb_s: int, surv_pct: int) -> None:
+        self.sim.allocate_small_burst(
+            self._burst_regions(burst_pct),
+            alloc_rate_bps=rate_mb_s * 1e6,
+            survival_ratio=surv_pct / 100.0,
+            old_death_ratio=0.50,
+        )
+
+    @rule(
+        burst_pct=st.integers(min_value=12, max_value=30),
+        surv_pct=st.integers(min_value=38, max_value=72),
+    )
+    def survival_jump_burst(self, burst_pct: int, surv_pct: int) -> None:
+        # Keep steady live set within provisioned envelope (<= 48% of max_heap)
+        if self.sim.total_live_bytes() > int(self.sim.max_heap_bytes * 0.45):
+            self.sim.kill_old_fraction(0.60)
+        self.sim.allocate_small_burst(
+            self._burst_regions(burst_pct),
+            alloc_rate_bps=800e6,
+            survival_ratio=surv_pct / 100.0,
+            old_death_ratio=0.55,
+        )
+
+    @rule(span=st.integers(min_value=1, max_value=4))
+    def humongous_inject(self, span: int) -> None:
+        if (
+            (self.sim.humongous_regions + span) * self.sim.region_size
+            > int(self.sim.max_heap_bytes * 0.12)
+        ):
+            return
+        ok = self.sim.allocate_humongous(span, survival_ratio=0.15, old_death_ratio=0.50)
+        if ok:
+            self.active_hum_spans.append(span)
+
+    @rule()
+    def humongous_release(self) -> None:
+        if self.active_hum_spans:
+            span = self.active_hum_spans.pop(0)
+            self.sim.free_humongous(span)
+
+    @rule(death_pct=st.integers(min_value=30, max_value=80))
+    def old_death_wave(self, death_pct: int) -> None:
+        self.sim.kill_old_fraction(death_pct / 100.0)
+
+    @rule(
+        fill_pct=st.integers(min_value=68, max_value=92),
+        live_pct=st.integers(min_value=20, max_value=70),
+    )
+    def high_old_occupancy_hysteresis_step(self, fill_pct: int, live_pct: int) -> None:
+        """Directly exercise fixed-cap / high-occupancy Old hysteresisFloor & grouping."""
+        s = self.sim
+        if s.old_gc_active:
+            s.drain_old_gc_sync()
+        # In real C, Old occupancy grows via Young GC promotion (or Humongous
+        # allocations that poll young triggers at young >= availR/2); flush any
+        # pending Young regions before synthesizing post-major-GC Old occupancy
+        # so we do not teleport free_regions below an uncollected nursery.
+        if s.young_region_count() > 0 and not s.has_usable_recycled_gap_headroom():
+            s.run_young_gc(survival_ratio=0.10, proactive=True)
+        target_old = (s.committed * fill_pct) // 100
+        # Keep within available free regions while respecting reserve
+        max_add = max(s.free_regions - s.min_free_reserve_regions() - 4, 0)
+        add = min(max(target_old - len(s.old_regions), 0), max_add)
+        per_live = (s.region_size * live_pct) // 100
+        for _ in range(add):
+            s.old_regions.append(OldRegionSim(s.next_old_id, per_live, pinned=False))
+            s.next_old_id += 1
+        s.recompute_free_regions()
+        s.update_old_trigger_after_major_gc()
+        if s.old_trigger_min_regions > 0:
+            GATE_C_COVERAGE["hysteresis_floor_checks"] += 1
+
+    @rule(miss_count=st.integers(min_value=0, max_value=4))
+    def pin_rescue_recycled_gap_cycle(self, miss_count: int) -> None:
+        """Exercise pin-swept recycledGaps consumption + 4-miss unfit Humongous escape."""
+        s = self.sim
+        if s.old_gc_active:
+            s.drain_old_gc_sync()
+        # Inject synthetic pinned sparse Old regions so post-Full-STW free_regions
+        # drops below min_free_target (committed // 4), genuinely triggering
+        # pin-aware dead sweep, gap consumption, and the 4-miss Humongous escape,
+        # then release pins cleanly so subsequent rules stay provisioned.
+        pin_target = max((s.committed * 4) // 5, 4)
+        # Leave >= 5 free regions (still far below min_free_target >= 16 on all
+        # Gate C configs) so all 4 Humongous miss allocations can actually execute.
+        max_add = max(s.free_regions - 5, 0)
+        added_ids = set()
+        for _ in range(min(pin_target, max_add)):
+            rid = s.next_old_id
+            s.old_regions.append(OldRegionSim(rid, max(s.region_size // 16, 4096), pinned=True))
+            added_ids.add(rid)
+            s.next_old_id += 1
+        s.recompute_free_regions()
+        if not added_ids:
+            return
+        s.run_full_stw(explicit=True)
+        if s.recycled_gap_bytes >= s.tlab_min_refill_size:
+            GATE_C_COVERAGE["recycled_gap_cycles"] += 1
+            if s.recycled_gap_bytes >= 2 * s.region_size:
+                s.allocate_small_burst(1, alloc_rate_bps=200e6, survival_ratio=0.05)
+            for _ in range(miss_count):
+                if s.recycled_gap_bytes >= s.tlab_min_refill_size and s.free_regions >= 1:
+                    if s.allocate_humongous(1, survival_ratio=0.05):
+                        self.active_hum_spans.append(1)
+            if miss_count == HELIX_UNFIT_MISS_THRESHOLD and not s.has_usable_recycled_gap_headroom():
+                GATE_C_COVERAGE["recycled_gap_escapes"] += 1
+        # Unpin & drop synthetic pinned regions so subsequent rules stay provisioned
+        if s.old_gc_active:
+            s.drain_old_gc_sync()
+        s.old_regions = [r for r in s.old_regions if r.region_id not in added_ids]
+        s.swept_pinned_young = [r for r in s.swept_pinned_young if r.region_id not in added_ids]
+        s.recycled_gap_bytes = 0
+        s.recycled_gap_misses = 0
+        s.recompute_free_regions()
+        s.update_old_trigger_after_major_gc()
+
+    @rule()
+    def check_grouping_feasibility(self) -> None:
+        plan = self.sim.grouping_construct_groups()
+        assert len(plan.groups) <= self.sim.max_groups
+        eligible = [
+            r
+            for r in self.sim.old_regions
+            if (not r.pinned)
+            and r.live_bytes > 0
+            and (r.live_bytes / float(self.sim.region_size)) < self.sim.live_threshold
+        ]
+        if eligible and self.sim.free_regions > 0:
+            assert len(plan.groups) >= 1, (
+                "Grouping selected 0 groups despite eligible Old regions & free space!"
+            )
+            assert plan.total_selected_regions >= 1
+
+    @invariant()
+    def inv_region_accounting_conservation(self) -> None:
+        s = self.sim
+        used = s.young_region_count() + len(s.old_regions) + s.humongous_regions
+        assert s.min_regions <= s.committed <= s.max_regions
+        assert used + s.free_regions == s.committed
+        assert s.free_regions >= 0
+        assert s.oom_events == 0
+        if s.old_gc_count > 0 and not self._seen_old_gc:
+            self._seen_old_gc = True
+            GATE_C_COVERAGE["old_gc_traces"] += 1
+        if s.max_tenuring_seen > HELIX_PROMOTION_AGE and not self._seen_tenuring_climb:
+            self._seen_tenuring_climb = True
+            GATE_C_COVERAGE["tenuring_climb_traces"] += 1
+
+    @invariant()
+    def inv_tenuring_bounds(self) -> None:
+        s = self.sim
+        min_age = max(min(s.max_promotion_age, HELIX_PROMOTION_AGE), HELIX_MIN_PROMOTION_AGE)
+        assert min_age <= s.tenuring_threshold <= s.max_promotion_age
+        if s.young_gc_count > 0 and (s.committed < 64 or s.young_survival_permille >= 350):
+            assert s.tenuring_threshold == min_age
+
+    @invariant()
+    def inv_no_proactive_gap_thrashing(self) -> None:
+        assert self.sim.proactive_gc_wasted_gaps == 0
+
+    @invariant()
+    def inv_old_trigger_reachable_before_stall(self) -> None:
+        s = self.sim
+        reserve_r = s.min_free_reserve_regions()
+        if s.committed > reserve_r + 2 and s.old_trigger_min_regions > 0:
+            assert s.old_trigger_min_regions <= s.committed - reserve_r - 2, (
+                f"oldTriggerMinRegions ({s.old_trigger_min_regions}) exceeds non-stall cap "
+                f"committed({s.committed}) - reserve({reserve_r}) - 2!"
+            )
+
+    @invariant()
+    def inv_no_unjustified_full_gc_collapse(self) -> None:
+        assert self.sim.unjustified_full_gc_count == 0, (
+            f"Pacing collapse! Triggered unjustified Full STW GC with live set <= 55% "
+            f"and pinned <= 25%: committed={self.sim.committed}/{self.sim.max_regions}, "
+            f"young={self.sim.young_region_count()}, old={len(self.sim.old_regions)}, "
+            f"hum={self.sim.humongous_regions}, free={self.sim.free_regions}, "
+            f"oldTriggerMin={self.sim.old_trigger_min_regions}, "
+            f"baseOld={self.sim.compute_base_old_trigger_regions()}"
+        )
+
+
+def run_gate_c_hypothesis(quick: bool) -> None:
+    for k in GATE_C_COVERAGE:
+        GATE_C_COVERAGE[k] = 0
+    max_examples = 80 if quick else 150
+    step_count = 45 if quick else 55
+    print(
+        f"\n=== [Pacing Gate C] Hypothesis RuleBasedStateMachine Fuzzer "
+        f"(examples={max_examples}, steps={step_count}) ==="
+    )
+    run_state_machine_as_test(
+        HelixPacingStateMachine,
+        settings=settings(
+            max_examples=max_examples,
+            stateful_step_count=step_count,
+            derandomize=True,
+            database=None,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+            verbosity=Verbosity.quiet,
+        ),
+    )
+    # Non-vacuity coverage assertions: ensure Gate C actually exercised every
+    # major subsystem instead of silently skipping them!
+    assert GATE_C_COVERAGE["old_gc_traces"] >= 5, (
+        f"Gate C vacuous: old_gc_traces={GATE_C_COVERAGE['old_gc_traces']} < 5"
+    )
+    assert GATE_C_COVERAGE["hysteresis_floor_checks"] >= 10, (
+        f"Gate C vacuous: hysteresis_floor_checks={GATE_C_COVERAGE['hysteresis_floor_checks']} < 10"
+    )
+    assert GATE_C_COVERAGE["fixed_cap_traces"] >= 5, (
+        f"Gate C vacuous: fixed_cap_traces={GATE_C_COVERAGE['fixed_cap_traces']} < 5"
+    )
+    assert GATE_C_COVERAGE["recycled_gap_cycles"] >= 5, (
+        f"Gate C vacuous: recycled_gap_cycles={GATE_C_COVERAGE['recycled_gap_cycles']} < 5"
+    )
+    assert GATE_C_COVERAGE["recycled_gap_escapes"] >= 2, (
+        f"Gate C vacuous: recycled_gap_escapes={GATE_C_COVERAGE['recycled_gap_escapes']} < 2"
+    )
+    assert GATE_C_COVERAGE["tenuring_climb_traces"] >= 5, (
+        f"Gate C vacuous: tenuring_climb_traces={GATE_C_COVERAGE['tenuring_climb_traces']} < 5"
+    )
+    print(
+        f"  [Gate C PASS] Zero counterexamples across {max_examples} traces "
+        f"(oldGCTraces={GATE_C_COVERAGE['old_gc_traces']}, "
+        f"hysteresisChecks={GATE_C_COVERAGE['hysteresis_floor_checks']}, "
+        f"fixedCapTraces={GATE_C_COVERAGE['fixed_cap_traces']}, "
+        f"recycledGapCycles={GATE_C_COVERAGE['recycled_gap_cycles']}, "
+        f"recycledGapEscapes={GATE_C_COVERAGE['recycled_gap_escapes']}, "
+        f"tenuringClimbTraces={GATE_C_COVERAGE['tenuring_climb_traces']})."
+    )
+
+
+def main() -> int:
+    quick = False
+    for arg in sys.argv[1:]:
+        if arg == "--quick":
+            quick = True
+        elif arg in ("-h", "--help"):
+            print("Usage: scripts/check-helix-pacing.py [--quick]")
+            return 0
+        else:
+            print(f"ERROR: unknown argument: {arg}", file=sys.stderr)
+            return 2
+    run_gate_a_self_test()
+    run_gate_b_scenarios()
+    run_gate_c_hypothesis(quick=quick)
+    print("\nALL HELIX GC LAYER-5 PACING & GROUPING DES/HYPOTHESIS GATES PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

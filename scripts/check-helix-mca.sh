@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Helix GC Hot-Path Instruction & Pipeline Gate (Assembly SIMD Audit + llvm-mca)
+#
+# Always verifies (macOS & Linux, using system clang/gcc):
+#   1. HelixSimd hot kernels compile with genuine hardware SIMD instructions:
+#      - ARM64: NEON across all 6 SIMD kernels (+ 1 write-barrier kernel)
+#      - x86_64: baseline SSE2 across card/span kernels + AVX2 pass across all 6
+#        SIMD kernels (including `HelixSimd_InHeapMask4` & `InHeapMask8`)
+#      - Other archs (RISC-V/PPC64/etc.): clean SWAR fallback within budgets
+#   2. Every `LLVM-MCA-BEGIN` region has EXACTLY ONE matching `LLVM-MCA-END`
+#      (rejecting compiler tail-duplication that breaks `llvm-mca` parsing).
+#   3. Instruction counts stay within strict regression budgets.
+#
+# Additionally, whenever `llvm-mca` is installed (`LLVM_MCA_BIN`, PATH, or
+# Homebrew `/opt/homebrew/opt/llvm/bin/llvm-mca`), runs static out-of-order
+# pipeline analysis and enforces both IPC and Block RThroughput floors.
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HELIX_DIR="$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
+GC_DIR="$ROOT/nativelib/src/main/resources/scala-native/gc"
+NATIVELIB_INC="$ROOT/nativelib/src/main/resources/scala-native"
+OUT_DIR="$ROOT/target/Debug/formal-runs/mca"
+mkdir -p "$OUT_DIR"
+
+CC="${CC:-$(command -v clang || command -v gcc || echo cc)}"
+PYTHON="${PYTHON:-python3}"
+ARCH="$(uname -m)"
+
+HARNESS_C="$OUT_DIR/helix_mca_kernels.c"
+HARNESS_S="$OUT_DIR/helix_mca_kernels.s"
+HARNESS_AVX2_S="$OUT_DIR/helix_mca_kernels_avx2.s"
+
+cat >"$HARNESS_C" <<'EOF'
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "HelixSimd.h"
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define HELIX_MCA_BEGIN(name) __asm__ volatile("// LLVM-MCA-BEGIN " #name ::: "memory")
+#define HELIX_MCA_END(name) __asm__ volatile("// LLVM-MCA-END " #name ::: "memory")
+#else
+#define HELIX_MCA_BEGIN(name) __asm__ volatile("# LLVM-MCA-BEGIN " #name ::: "memory")
+#define HELIX_MCA_END(name) __asm__ volatile("# LLVM-MCA-END " #name ::: "memory")
+#endif
+
+// Prevent tail-duplication of LLVM-MCA-END into early-return basic blocks by
+// sinking the result into a volatile out-slot before closing the region.
+static volatile uint64_t helixMcaSink = 0ULL;
+
+__attribute__((noinline))
+size_t helix_mca_find_next_dirty_card(const uint8_t *cards, size_t start,
+                                      size_t end) {
+    HELIX_MCA_BEGIN(helix_find_next_dirty_card);
+    size_t r = HelixSimd_FindNextDirtyCard(cards, start, end);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_find_next_dirty_card);
+    return r;
+}
+
+__attribute__((noinline))
+size_t helix_mca_find_next_dirty_card_pair(const uint8_t *a, const uint8_t *b,
+                                           size_t start, size_t end) {
+    HELIX_MCA_BEGIN(helix_find_next_dirty_card_pair);
+    size_t r = HelixSimd_FindNextDirtyCardPair(a, b, start, end);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_find_next_dirty_card_pair);
+    return r;
+}
+
+__attribute__((noinline))
+size_t helix_mca_find_next_dirty_card_triple(const uint8_t *a, const uint8_t *b,
+                                             const uint8_t *d, size_t start,
+                                             size_t end) {
+    HELIX_MCA_BEGIN(helix_find_next_dirty_card_triple);
+    size_t r = HelixSimd_FindNextDirtyCardTriple(a, b, d, start, end);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_find_next_dirty_card_triple);
+    return r;
+}
+
+__attribute__((noinline))
+bool helix_mca_span_diff_and_mark(const _Atomic(uint64_t) *seenWords,
+                                  uint64_t *scannedWords,
+                                  uint64_t outDiff[16],
+                                  uint64_t outScanned[16]) {
+    HELIX_MCA_BEGIN(helix_span_diff_and_mark);
+    bool r = HelixSimd_SpanDiffAndMark(seenWords, scannedWords, outDiff,
+                                       outScanned);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_span_diff_and_mark);
+    return r;
+}
+
+__attribute__((noinline))
+uint32_t helix_mca_in_heap_mask4(const uintptr_t vals[4], uintptr_t heapBase,
+                                 size_t heapSize) {
+    HELIX_MCA_BEGIN(helix_in_heap_mask4);
+    uint32_t r = HelixSimd_InHeapMask4(vals, heapBase, heapSize);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_in_heap_mask4);
+    return r;
+}
+
+__attribute__((noinline))
+uint32_t helix_mca_in_heap_mask8(const uintptr_t vals[8], uintptr_t heapBase,
+                                 size_t heapSize) {
+    HELIX_MCA_BEGIN(helix_in_heap_mask8);
+    uint32_t r = HelixSimd_InHeapMask8(vals, heapBase, heapSize);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_in_heap_mask8);
+    return r;
+}
+
+// Models the LLVM-inlined 2-instruction card-table post-write barrier
+// (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
+// `memory_order_relaxed`).
+__attribute__((noinline))
+void helix_mca_card_write_barrier(uint8_t *cardTableBias, uintptr_t slotAddr) {
+    HELIX_MCA_BEGIN(helix_card_write_barrier);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&cardTableBias[slotAddr >> HELIX_CARD_SHIFT],
+        (uint8_t)1U, memory_order_relaxed);
+    HELIX_MCA_END(helix_card_write_barrier);
+}
+EOF
+
+verify_asm() {
+  local asm_file="$1"
+  local mode="$2"
+  "$PYTHON" - "$asm_file" "$mode" <<'PY'
+import re
+import sys
+
+asm_path, mode = sys.argv[1], sys.argv[2]
+with open(asm_path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+regions = {}
+begins = {}
+ends = {}
+cur = None
+for raw in text.splitlines():
+    line = raw.strip()
+    m_beg = re.search(r"(?:;|//|#)\s*LLVM-MCA-BEGIN\s+(\S+)", line)
+    if m_beg:
+        name = m_beg.group(1)
+        begins[name] = begins.get(name, 0) + 1
+        assert cur is None, f"Nested MCA begin `{name}` while `{cur}` is open!"
+        cur = name
+        regions[cur] = []
+        continue
+    m_end = re.search(r"(?:;|//|#)\s*LLVM-MCA-END\s+(\S+)", line)
+    if m_end:
+        name = m_end.group(1)
+        ends[name] = ends.get(name, 0) + 1
+        assert cur == name, (
+            f"Unmatched/duplicated MCA end `{name}` (currently open: `{cur}`)! "
+            "Tail-duplication of LLVM-MCA-END breaks llvm-mca parsing."
+        )
+        cur = None
+        continue
+    if cur is None:
+        continue
+    if (
+        not line
+        or line.startswith(".")
+        or line.startswith(";")
+        or line.startswith("#")
+        or line.startswith("//")
+        or line.endswith(":")
+    ):
+        continue
+    regions[cur].append(line)
+
+assert cur is None, f"Unclosed MCA region `{cur}` at EOF!"
+
+# `need_simd` reflects HelixSimd.h's actual vectorization targets:
+#   - arm64: NEON on all 4 SIMD kernels
+#   - x86_64-avx2: AVX2 on all 4 SIMD kernels
+#   - x86_64-sse2: SSE2 on card/span kernels (`InHeapMask4` is scalar without AVX2)
+#   - scalar: portable C11 fallback platforms (RISC-V/PPC64/etc.)
+expected = {
+    "helix_card_write_barrier": (8, False),
+    "helix_in_heap_mask4": (36, mode in ("arm64", "x86_64-avx2")),
+    "helix_in_heap_mask8": (68, mode in ("arm64", "x86_64-avx2")),
+    "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_next_dirty_card_triple": (210, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+}
+
+# Require genuine vector compute/compare/bitmask instructions (not pure loads
+# or moves like movdqu/movaps/vmovdqu/ldr/ldp that scalar code can emit).
+if mode == "arm64":
+    simd_regex = r"\b(orr|bic|umaxv|cmhi|cmeq)(?:\.[0-9]+[bhsd])?\b.*\bv[0-9]+\b"
+elif mode == "x86_64-avx2":
+    simd_regex = r"\b(vpor|vpandn|vpcmpeqb|vpmovmskb|vptest|vpcmpgtq|vmovmskpd)\b"
+elif mode == "x86_64-sse2":
+    simd_regex = r"\b(por|pandn|pcmpeqb|pmovmskb|pxor|pand)\b"
+else:
+    simd_regex = None
+
+for name, (max_insns, need_simd) in expected.items():
+    assert begins.get(name, 0) == 1 and ends.get(name, 0) == 1, (
+        f"Region `{name}` must have exactly 1 BEGIN & 1 END "
+        f"(got begins={begins.get(name, 0)}, ends={ends.get(name, 0)})!"
+    )
+    insns = regions[name]
+    count = len(insns)
+    assert count > 0, f"Empty instruction region `{name}`!"
+    assert count <= max_insns, (
+        f"Instruction budget regression in `{name}` ({mode}): {count} insns > max {max_insns}!"
+    )
+    has_simd = bool(simd_regex and any(re.search(simd_regex, ln) for ln in insns))
+    if need_simd:
+        assert has_simd, (
+            f"SIMD vectorization lost in `{name}` ({mode})! Instructions:\n"
+            + "\n".join(insns[:30])
+        )
+    tag = "SIMD=YES" if has_simd else "SCALAR"
+    print(f"  [PASS] {name:<32} [{mode:<11}] insns={count:>3}/{max_insns:<3} ({tag})")
+PY
+}
+
+echo "=== [MCA Gate 1/2] Hot-Path Assembly SIMD & Instruction-Budget Audit ($ARCH) ==="
+TMPDIR="$OUT_DIR" "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
+  -DSCALANATIVE_GC_HELIX \
+  -I"$NATIVELIB_INC" -I"$GC_DIR" -I"$HELIX_DIR" \
+  -S "$HARNESS_C" -o "$HARNESS_S"
+
+case "$ARCH" in
+  arm64|aarch64)
+    verify_asm "$HARNESS_S" "arm64"
+    ;;
+  x86_64|amd64)
+    verify_asm "$HARNESS_S" "x86_64-sse2"
+    TMPDIR="$OUT_DIR" "$CC" -std=c11 -O2 -mavx2 -Wall -Wextra -Werror \
+      -DSCALANATIVE_GC_HELIX \
+      -I"$NATIVELIB_INC" -I"$GC_DIR" -I"$HELIX_DIR" \
+      -S "$HARNESS_C" -o "$HARNESS_AVX2_S"
+    verify_asm "$HARNESS_AVX2_S" "x86_64-avx2"
+    ;;
+  *)
+    verify_asm "$HARNESS_S" "scalar"
+    ;;
+esac
+
+# Locate optional llvm-mca binary
+LLVM_MCA_BIN="${LLVM_MCA_BIN:-}"
+if [[ -z "$LLVM_MCA_BIN" ]]; then
+  for cand in \
+    "$(command -v llvm-mca 2>/dev/null || true)" \
+    "/opt/homebrew/opt/llvm/bin/llvm-mca" \
+    "/usr/local/opt/llvm/bin/llvm-mca"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      LLVM_MCA_BIN="$cand"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$LLVM_MCA_BIN" ]]; then
+  echo "=== [MCA Gate 2/2] llvm-mca Pipeline Analysis (Optional — Not Installed) ==="
+  echo "  [INFO] llvm-mca not found; install via 'brew install llvm' (macOS) or 'apt install llvm' (Linux) for cycle-accurate IPC/RThroughput analysis."
+  echo "  [PASS] Assembly SIMD & instruction-budget gate PASSED."
+  exit 0
+fi
+
+echo "=== [MCA Gate 2/2] llvm-mca Static Pipeline Analysis ($LLVM_MCA_BIN) ==="
+MCA_OUT="$OUT_DIR/mca_report.txt"
+TMPDIR="$OUT_DIR" "$LLVM_MCA_BIN" --iterations=100 "$HARNESS_S" >"$MCA_OUT"
+grep -E "^\[[0-9]+\] Code Region|Instructions:|Total Cycles:|IPC:|Block RThroughput:" "$MCA_OUT"
+
+"$PYTHON" - "$MCA_OUT" <<'PY'
+import re
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    text = f.read()
+
+max_rthroughput = {
+    "helix_card_write_barrier": 3.0,
+    "helix_in_heap_mask4": 18.0,
+    "helix_in_heap_mask8": 34.0,
+    "helix_span_diff_and_mark": 45.0,
+    "helix_find_next_dirty_card": 60.0,
+    "helix_find_next_dirty_card_pair": 75.0,
+    "helix_find_next_dirty_card_triple": 95.0,
+}
+
+blocks = re.split(r"(?=\[\d+\]\s+Code Region\s+-)", text)
+parsed_names = set()
+for blk in blocks:
+    m_name = re.search(r"\[\d+\]\s+Code Region\s+-\s+(\S+)", blk)
+    if not m_name:
+        continue
+    name = m_name.group(1)
+    parsed_names.add(name)
+    m_ipc = re.search(r"IPC:\s+([0-9.]+)", blk)
+    m_rt = re.search(r"Block RThroughput:\s+([0-9.]+)", blk)
+    assert m_ipc and m_rt, f"Failed to parse llvm-mca metrics for {name}"
+    ipc = float(m_ipc.group(1))
+    rt = float(m_rt.group(1))
+    assert ipc >= 0.50, f"Severe pipeline stall in {name}: IPC={ipc:.2f} < 0.50"
+    assert name in max_rthroughput, f"Unexpected llvm-mca code region `{name}`"
+    assert rt <= max_rthroughput[name], (
+        f"RThroughput regression in {name}: {rt:.2f} > max {max_rthroughput[name]:.2f}"
+    )
+assert parsed_names == set(max_rthroughput.keys()), (
+    f"llvm-mca code region mismatch: expected {sorted(max_rthroughput.keys())}, "
+    f"parsed {sorted(parsed_names)}"
+)
+print(f"  [PASS] All {len(parsed_names)} hot-path kernels passed llvm-mca IPC & Block RThroughput floors.")
+PY

@@ -20,7 +20,7 @@ typedef enum HelixRootFilter {
     // Init-Young STW: only Young/Survivor regions can enter Young CSet, and
     // Old/Humongous -> Young references are tracked by the card table; already
     // pinned Young/Survivor regions have all populated cards bulk-dirtied for
-    // parallel workerYoungEvac scanning.
+    // parallel helix_workerYoungEvac scanning.
     HELIX_ROOT_FILTER_YOUNG_ONLY = 1,
     // Init-Group-g STW: only unpinned HELIX_REGION_OLD regions belonging to
     // `filterGroupId` are candidates for Group g's CSet.
@@ -29,10 +29,18 @@ typedef enum HelixRootFilter {
     // inside STW, and defer raw pointer words hitting unmaterialized
     // (HELIX_BM_ANCHORS_ONLY) Young/Survivor regions onto
     // `heap->oldMarkRawYoungRoots` for parallel resolution immediately after
-    // STW release (while `oldGroupEvacActive == true` keeps Young regions
+    // STW release (while `youngGcBlocked == true` keeps Young regions
     // fixed). Eliminates 64 KiB Young TLAB linear walks inside Init-Old-Mark.
     HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG = 3,
 } HelixRootFilter;
+
+static inline uint8_t HelixRoots_CyclePinMaskForFilter(HelixRootFilter filter) {
+    if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY)
+        return HELIX_CYCLE_PIN_YOUNG;
+    if (filter == HELIX_ROOT_FILTER_OLD_GROUP)
+        return HELIX_CYCLE_PIN_OLD_GROUP;
+    return (uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+}
 
 // Scan all thread stacks, registers, customRoots, and dynamicRoots with all
 // mutators stopped at a safepoint.
@@ -133,5 +141,20 @@ void HelixRoots_DisarmWatermarkForCurrentThread(void);
 // Disarm watermark traps and clear cached frame pointers across continuation
 // or virtual-thread stack switches.
 void scalanative_helix_on_stack_switch(void);
+
+// Fused parallel STW root + specialObjects scan for `Init-Young STW` and
+// `Init-Group-g STW` (`onRoot == NULL`): steals mutator stacks, custom roots,
+// and specialObjects batches (with O(1) `youngCleanHandle` VT skipping) across
+// already-spawned GC helper workers with zero malloc/pthread_create inside STW.
+void HelixRoots_ScanAllAndSpecialsSTW(HelixHeap *heap, bool pinRegions,
+                                      HelixRootFilter filter,
+                                      int32_t filterGroupId);
+
+// Parallel STW root scan for `Init-Old-Mark STW` and `Full STW`: steals
+// mutator stacks and custom roots across already-spawned GC helper workers,
+// each with its own thread-local `OldMarkRootCtx` flushed once at worker exit.
+void HelixRoots_ScanOldMarkRootsSTW(HelixHeap *heap, bool pinRegions,
+                                    HelixRootFilter filter,
+                                    bool useChasingThreads);
 
 #endif // HELIX_ROOTS_H

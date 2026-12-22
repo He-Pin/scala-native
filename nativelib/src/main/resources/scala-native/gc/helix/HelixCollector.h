@@ -41,16 +41,22 @@ Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
 // Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.
 bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator);
+// Same as HelixCollector_CollectYoung, but aborts cleanly without clearing
+// recycledGaps if a Full STW GC completed since `expectedFullGcCount` and
+// published usable pin-swept recycled gap headroom.
+bool HelixCollector_CollectYoungIfNoFull(HelixHeap *heap, bool callerIsMutator,
+                                         uint64_t expectedFullGcCount);
 
 // Trigger a group-wise concurrent Old GC:
 // Phase 1: Concurrent SATB Marking + CRDT piggyback
-// Phase 2: Simulation-based Hand-over-Hand Grouping (free-space estimate + groups)
-// Phase 3: Group-wise Remembered Set Build (using CRDT)
-// Phase 4: Multi-round per-group concurrent evacuation + immediate reclamation
+// Phase 2: Simulation-based Hand-over-Hand Grouping (free-space estimate +
+// groups) Phase 3: Group-wise Remembered Set Build (using CRDT) Phase 4:
+// Multi-round per-group concurrent evacuation + immediate reclamation
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator);
+bool HelixCollector_CollectOldIfNoFull(HelixHeap *heap, bool callerIsMutator,
+                                       uint64_t expectedFullGcCount);
 
-// Fallback stop-the-world Full GC using all available CPU cores (Paper
-// Section 4.3).
+// Fallback stop-the-world Full GC using all available CPU cores.
 bool HelixCollector_CollectFullSTW(HelixHeap *heap, bool callerIsMutator,
                                    bool clearSoftRefs);
 
@@ -84,7 +90,10 @@ NOINLINE void HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
                                                           bool callerIsMutator);
 
 // Single-threaded post-fork mid-GC recovery: self-heals live slots pointing
-// to forwarded objects and scrubs 0b11 forwarding shells in former CSet regions.
+// to forwarded objects and scrubs 0b11 forwarding shells in former CSet
+// regions.
+HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
+
 void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                                           bool hadAnyCSet);
 

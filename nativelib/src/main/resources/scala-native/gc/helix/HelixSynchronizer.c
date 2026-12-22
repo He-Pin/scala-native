@@ -31,6 +31,11 @@
 #include "shared/Time.h"
 #include "stackOverflowGuards.h"
 #include <errno.h>
+#if defined(__linux__)
+#include <limits.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -383,7 +388,9 @@ static void diagnoseStuckThreads(MutatorThread *self, int activeCount) {
 }
 
 static void suspendThreads(void);
+#if !(defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__))
 static void resumeThreads(void);
+#endif
 static void waitForResumption(MutatorThread *selfThread);
 
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
@@ -653,12 +660,9 @@ static void setupTrapHandler(void) {
 #endif
 }
 
-#if defined(__linux__)
-// Single-epoch private futex broadcast for resuming parked mutators without
-// taking per-thread wakeupLock mutexes or issuing N cond_signal calls inside
-// STW release.
-static _Atomic(uint32_t) g_helixResumeEpoch = 0;
-static _Atomic(uint32_t) g_helixResumeWaiters = 0;
+#if defined(__linux__) || (defined(__APPLE__) && !defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS))
+static _Atomic(uint32_t) g_helixResumeEpoch = 0U;
+static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
 #endif
 
 static void waitForResumption(MutatorThread *selfThread) {
@@ -711,7 +715,7 @@ static void resumeOneThread(MutatorThread *thread) {
     pthread_mutex_unlock(&thread->wakeupLock);
 #endif
 }
-#endif // !__linux__
+#endif
 
 static void suspendThreads(void) {
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
@@ -723,7 +727,8 @@ static void suspendThreads(void) {
     YieldPointTrap_arm(scalanative_GC_yieldpoint_trap);
 }
 
-__attribute__((unused)) static void resumeThreads(void) {
+#if !defined(__linux__)
+static void resumeThreads(void) {
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
@@ -744,6 +749,7 @@ __attribute__((unused)) static void resumeThreads(void) {
     }
 #endif
 }
+#endif
 
 #else // !SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 
@@ -867,8 +873,7 @@ static void prepareFork(void) {
     // flags/queues/csetTable/cyclePinned, and completes deferred reclamation.
 }
 
-static void afterForkParent(void) {
-}
+static void afterForkParent(void) {}
 
 static void afterForkChild(void) {
     mutex_init(&synchronizerLock);
@@ -887,6 +892,9 @@ static void afterForkChild(void) {
     HelixMutatorThreads_AfterForkChild();
     HelixHeap_AfterForkChild(&helixHeap);
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
+#if defined(__linux__)
+    atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
+#endif
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
 #endif

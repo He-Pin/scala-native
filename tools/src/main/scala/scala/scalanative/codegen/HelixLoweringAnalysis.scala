@@ -1,0 +1,601 @@
+// scalafmt: {maxColumn = 160}
+package scala.scalanative
+package codegen
+
+import scala.collection.mutable
+
+import scalanative.linker._
+import scalanative.nir.ControlFlow.{Block, Graph}
+
+/** Whole-program closed-world Helix GC barrier analysis extracted from [[Lower]].
+ *
+ *  Computes four immutable closed-world facts once per lowering pass:
+ *  1. `nonHeapClasses` / `hasZoneAllocatedRefArray` / `hasCustomOffHeapObjects`:
+ *     identifies classes and reference arrays that may reside outside the GC
+ *     heap; the complement enables branchless 2-instruction card marks via
+ *     `cardTableBias[slot >> 9] = 1`.
+ *  2. `offHeapOnlyTypes` / `nonLoadAllocatedClasses`: reference types whose
+ *     allocated concrete subtypes consist strictly of static off-heap objects
+ *     (`isConstantModule` or `java.lang.Class`) or no allocated classes ->
+ *     0 LVB on loads, 0 SATB/Card on stores.
+ *  3. `safepointFreeMethods` / `readOnlySafepointFreeMethods`: acyclic
+ *     direct-call methods proven 100% safepoint-free (zero yieldpoints,
+ *     allocations, or catch-and-resume handlers) so callers preserve fresh
+ *     allocation barrier elision across helper calls.
+ *  4. `freshSatbFreeReturnMethods` / `freshYoungReturnMethods`: direct-call
+ *     methods proven to return a freshly allocated (`>= TAMS`) heap object or
+ *     array with no intervening safepoint before `Ret`.
+ */
+private[scalanative] final class HelixLoweringAnalysis(
+    val nonHeapClasses: Set[nir.Global],
+    val hasZoneAllocatedRefArray: Boolean,
+    val hasCustomOffHeapObjects: Boolean,
+    val offHeapOnlyTypes: Set[nir.Global],
+    val nonLoadAllocatedClasses: Set[nir.Global],
+    val safepointFreeMethods: Set[nir.Global],
+    val readOnlySafepointFreeMethods: Set[nir.Global],
+    val freshSatbFreeReturnMethods: Set[nir.Global],
+    val freshYoungReturnMethods: Set[nir.Global]
+) {
+  def isSafepointFreeCallee(callee: nir.Global): Boolean =
+    HelixLoweringAnalysis.isSafepointFreeIntrinsic(callee) ||
+      safepointFreeMethods.contains(callee)
+
+  def isReadOnlySafepointFreeCallee(callee: nir.Global): Boolean =
+    HelixLoweringAnalysis.isReadOnlySafepointFreeIntrinsic(callee) ||
+      readOnlySafepointFreeMethods.contains(callee)
+
+  def isGuaranteedInHeapClass(cls: Class): Boolean =
+    !hasCustomOffHeapObjects && !nonHeapClasses.contains(cls.name)
+
+  def isOffHeapOnlyType(ty: nir.Type)(implicit meta: Metadata): Boolean =
+    if (!meta.platform.useHelixGCBarriers) false
+    else {
+      implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
+      ty match {
+        case nir.Type.Unit | nir.Type.Null | nir.Type.Nothing => true
+        case nir.Type.Ref(name, true, _)                      =>
+          meta.analysis.infos.get(name) match {
+            case Some(cls: Class) =>
+              !cls.allocated || (
+                !nonLoadAllocatedClasses.contains(cls.name) &&
+                ((cls.isModule && cls.isConstantModule) ||
+                cls.name == nir.Rt.ClassName)
+              )
+            case _ => false
+          }
+        case nir.Type.Ref(name, false, _) =>
+          offHeapOnlyTypes.contains(name)
+        case _ => false
+      }
+    }
+}
+
+private[scalanative] object HelixLoweringAnalysis {
+  import HelixBarriers._
+
+  val Empty: HelixLoweringAnalysis = new HelixLoweringAnalysis(
+    nonHeapClasses = Set.empty,
+    hasZoneAllocatedRefArray = true,
+    hasCustomOffHeapObjects = true,
+    offHeapOnlyTypes = Set.empty,
+    nonLoadAllocatedClasses = Set.empty,
+    safepointFreeMethods = Set.empty,
+    readOnlySafepointFreeMethods = Set.empty,
+    freshSatbFreeReturnMethods = Set.empty,
+    freshYoungReturnMethods = Set.empty
+  )
+
+  def allocCallFreshness(
+      callee: nir.Global,
+      args: Seq[nir.Val]
+  ): (Boolean, Boolean) = externName(callee) match {
+    case Some("scalanative_GC_alloc_small") =>
+      (true, true)
+    case Some("scalanative_GC_alloc") =>
+      val isSmallYoung = args.lift(1).exists {
+        case nir.Val.Size(s) => s >= 0L && s <= 16384L
+        case nir.Val.Long(s) => s >= 0L && s <= 16384L
+        case nir.Val.Int(s)  => s >= 0 && s <= 16384
+        case _               => false
+      }
+      (true, isSmallYoung)
+    case Some("scalanative_GC_alloc_array") =>
+      val isSmallYoung = (args.lift(1), args.lift(2)) match {
+        case (Some(nir.Val.Size(len)), Some(nir.Val.Size(stride))) =>
+          len >= 0L && stride >= 0L && len <= 1024L && len * stride <= 16384L
+        case (Some(nir.Val.Int(len)), Some(nir.Val.Int(stride))) =>
+          len >= 0 && stride >= 0 && len <= 1024 && len.toLong * stride.toLong <= 16384L
+        case _ => false
+      }
+      (true, isSmallYoung)
+    case Some("scalanative_GC_alloc_large") =>
+      (true, false)
+    case Some("scalanative_GC_helix_copy_of_refs") =>
+      val isSmallYoung = args.lift(4).exists {
+        case nir.Val.Size(len) => len >= 0L && len <= 1024L
+        case nir.Val.Int(len)  => len >= 0 && len <= 1024
+        case _                 => false
+      }
+      (true, isSmallYoung)
+    case _ =>
+      (false, false)
+  }
+
+  def isReadOnlySafepointFreeIntrinsic(callee: nir.Global): Boolean =
+    callee match {
+      case nir.Global.Member(_, sig)
+          if sig == Lower.ObjectRttiName.sig ||
+            sig == Lower.ObjectHasRttiName.sig =>
+        true
+      case _ =>
+        externName(callee).exists { name =>
+          name.startsWith("llvm.ctlz.") || name.startsWith("llvm.cttz.") ||
+          name.startsWith("llvm.ctpop.") || name.startsWith("llvm.bswap.") ||
+          name.startsWith("llvm.bitreverse.") ||
+          name.startsWith("llvm.fshl.") || name.startsWith("llvm.fshr.") ||
+          name.startsWith("llvm.abs.") || name.startsWith("llvm.smin.") ||
+          name.startsWith("llvm.smax.") || name.startsWith("llvm.umin.") ||
+          name.startsWith("llvm.umax.") || name.startsWith("llvm.fabs.") ||
+          name.startsWith("llvm.sqrt.") || name.startsWith("llvm.floor.") ||
+          name.startsWith("llvm.ceil.") || name.startsWith("llvm.trunc.") ||
+          name.startsWith("llvm.rint.") || name.startsWith("llvm.round.") ||
+          name.startsWith("llvm.minnum.") || name.startsWith("llvm.maxnum.") ||
+          name.startsWith("llvm.copysign.") ||
+          name.startsWith("llvm.expect.")
+        }
+    }
+
+  def isSafepointFreeIntrinsic(callee: nir.Global): Boolean =
+    isReadOnlySafepointFreeIntrinsic(callee) ||
+      externName(callee).exists { name =>
+        name == "scalanative_GC_helix_arraycopy_refs" ||
+        name == "scalanative_GC_helix_clone_barrier" ||
+        name == "memcpy" || name == "memmove" || name == "memset" ||
+        name.startsWith("llvm.")
+      }
+
+  def isSafepointFreePrimitiveOp(op: nir.Op)(implicit meta: Metadata): Boolean = {
+    implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
+    op match {
+      case nir.Op.Module(name) =>
+        meta.analysis.infos.get(name).exists {
+          case cls: Class => cls.isConstantModule
+          case _          => false
+        }
+      case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence | _: nir.Op.Elem |
+          _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload |
+          _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.As | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var |
+          _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Method =>
+        true
+      case _ => false
+    }
+  }
+
+  def isHeapWriteOp(op: nir.Op): Boolean = op match {
+    case _: nir.Op.Fieldstore | _: nir.Op.Store | _: nir.Op.Arraystore => true
+    case _                                                             => false
+  }
+
+  /** True iff `defn` is a tiny acyclic straight-line leaf method (`<= 32` NIR instructions) with zero loops, zero heap allocations, zero non-intrinsic calls,
+   *  and zero internal catch handlers. Under Helix GC, omitting the redundant method-entry safepoint poll is sound because execution finishes in O(1) bounded
+   *  steps and returns directly to a caller guarded by entry and backedge yieldpoints, while enabling inter-procedural barrier state preservation across leaf
+   *  helper calls.
+   */
+  def isStraightLineLeaf(
+      defn: nir.Defn.Define,
+      hasStackOverflowCheck: => Boolean
+  )(implicit meta: Metadata): Boolean = {
+    if (defn.insts.size > 32 ||
+        ExternalThreadEntry.shouldGuard(defn) ||
+        hasStackOverflowCheck) {
+      return false
+    }
+    val labelPos = mutable.LongMap.empty[Int]
+    var pos = 0
+    defn.insts.foreach {
+      case nir.Inst.Label(id, _) =>
+        labelPos(id.id) = pos
+        pos += 1
+      case _ => ()
+    }
+    var curPos = -1
+    var ok = true
+    val it = defn.insts.iterator
+    while (it.hasNext && ok) {
+      it.next() match {
+        case nir.Inst.Label(id, _) =>
+          curPos = labelPos(id.id)
+        case nir.Inst.Let(_, op, unwind) =>
+          if (unwind != nir.Next.None) ok = false
+          else
+            op match {
+              case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                if (!isReadOnlySafepointFreeIntrinsic(callee))
+                  ok = false
+              case _ =>
+                if (!isSafepointFreePrimitiveOp(op)) ok = false
+            }
+        case nir.Inst.Jump(nir.Next.Label(target, _)) =>
+          if (labelPos.getOrElse(target.id, -1) <= curPos) ok = false
+        case nir.Inst.If(_, nir.Next.Label(t1, _), nir.Next.Label(t2, _)) =>
+          if (labelPos.getOrElse(t1.id, -1) <= curPos ||
+              labelPos.getOrElse(t2.id, -1) <= curPos) ok = false
+        case nir.Inst.Switch(_, nir.Next.Label(defaultT, _), cases) =>
+          if (labelPos.getOrElse(defaultT.id, -1) <= curPos) ok = false
+          else {
+            val cit = cases.iterator
+            while (cit.hasNext && ok) {
+              cit.next() match {
+                case nir.Next.Case(_, nir.Next.Label(ct, _)) =>
+                  if (labelPos.getOrElse(ct.id, -1) <= curPos) ok = false
+                case _ => ok = false
+              }
+            }
+          }
+        case _: nir.Inst.Ret | _: nir.Inst.Unreachable => ()
+        case _                                         => ok = false
+      }
+    }
+    ok
+  }
+
+  def analyze(
+      shouldGenerateStackOverflowChecks: nir.Defn.Define => Boolean,
+      shouldGenerateGCYieldPoints: nir.Defn.Define => Boolean
+  )(implicit meta: Metadata): HelixLoweringAnalysis = {
+    if (!meta.platform.useHelixGCBarriers) return Empty
+
+    implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
+
+    val nonHeap = mutable.Set.empty[nir.Global]
+    def markNonHeapWithAncestors(cls: Class): Unit = {
+      var cur: Option[Class] = Some(cls)
+      while (cur.isDefined) {
+        val c = cur.get
+        if (nonHeap.add(c.name)) {
+          cur = c.parent
+        } else {
+          cur = None
+        }
+      }
+    }
+    meta.analysis.infos.values.foreach {
+      case cls: Class
+          if cls.isModule ||
+            cls.name == nir.Rt.ClassName ||
+            cls.name == nir.Rt.StringName =>
+        markNonHeapWithAncestors(cls)
+      case _ => ()
+    }
+    val objArrayZoneAllocName = Lower.arrayZoneAlloc(nir.Rt.Object)
+    var zoneRefArr = false
+    var hasCustomOffHeapObj = false
+    val nonLoadAllocated = mutable.Set.empty[nir.Global]
+    val freshReturnCandidates = mutable.ArrayBuffer.empty[nir.Defn.Define]
+    meta.analysis.defns.foreach {
+      case d: nir.Defn.Define =>
+        var mayReturnFresh = false
+        val isRefRet = isHelixReferenceType(d.ty.ret)
+        d.insts.foreach {
+          case nir.Inst.Let(_, nir.Op.Classalloc(clsName, zoneOpt), _) =>
+            if (d.name != clsName.member(nir.Sig.Generated("load"))) {
+              nonLoadAllocated += clsName
+            }
+            if (zoneOpt.isDefined) {
+              meta.analysis.infos.get(clsName).foreach {
+                case cls: Class => markNonHeapWithAncestors(cls)
+                case _          => nonHeap += clsName
+              }
+            } else if (isRefRet) {
+              mayReturnFresh = true
+            }
+          case nir.Inst.Let(_, nir.Op.Arrayalloc(ty, _, zoneOpt), _) =>
+            if (zoneOpt.isDefined && isHelixReferenceType(ty)) {
+              zoneRefArr = true
+            } else if (zoneOpt.isEmpty && isRefRet) {
+              mayReturnFresh = true
+            }
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(callee, _), _),
+                _
+              ) =>
+            if (callee == objArrayZoneAllocName) {
+              zoneRefArr = true
+            }
+            if (externName(callee).contains("scalanative_object_set_rtti")) {
+              hasCustomOffHeapObj = true
+              zoneRefArr = true
+            }
+            if (isRefRet) {
+              mayReturnFresh = true
+            }
+          case nir.Inst.Let(_, nir.Op.Method(obj, sig), _)
+              if sig == objArrayZoneAllocName.sig &&
+                obj.ty == nir.Type.Ref(objArrayZoneAllocName.owner) =>
+            zoneRefArr = true
+          case _ => ()
+        }
+        if (mayReturnFresh && d.insts.length <= 256) {
+          freshReturnCandidates += d
+        }
+      case _ => ()
+    }
+    def isOffHeapOnlyConcreteClass(cls: Class): Boolean =
+      !cls.allocated || (
+        !nonLoadAllocated.contains(cls.name) &&
+        ((cls.isModule && cls.isConstantModule) ||
+        cls.name == nir.Rt.ClassName)
+      )
+    val offHeapOnly = mutable.Set.empty[nir.Global]
+    meta.analysis.infos.values.foreach {
+      case cls: Class =>
+        if (isOffHeapOnlyConcreteClass(cls) && cls.subclasses.forall(isOffHeapOnlyConcreteClass)) {
+          offHeapOnly += cls.name
+        }
+      case trt: Trait =>
+        if (trt.implementors.forall(isOffHeapOnlyConcreteClass)) {
+          offHeapOnly += trt.name
+        }
+      case _ => ()
+    }
+
+    // Bottom-up inter-procedural safepoint-free callee fixpoint: proves
+    // acyclic direct-call methods with zero yieldpoints, allocations,
+    // catch-and-resume handlers, or non-safepoint-free calls.
+    val safepointFreeCandidates =
+      mutable.ArrayBuffer.empty[nir.Defn.Define]
+    meta.analysis.defns.foreach {
+      case d: nir.Defn.Define
+          if d.insts.length <= 128 &&
+            !ExternalThreadEntry.shouldGuard(d) &&
+            !shouldGenerateStackOverflowChecks(d) &&
+            !shouldGenerateGCYieldPoints(d) =>
+        safepointFreeCandidates += d
+      case _ => ()
+    }
+    val safepointFree = mutable.Set.empty[nir.Global]
+    val readOnlySafepointFree = mutable.Set.empty[nir.Global]
+    def analyzeSafepointFree(d: nir.Defn.Define): (Boolean, Boolean) = {
+      val labelPos = mutable.LongMap.empty[Int]
+      var pos = 0
+      d.insts.foreach {
+        case nir.Inst.Label(id, _) =>
+          labelPos(id.id) = pos
+          pos += 1
+        case _ => ()
+      }
+      var curPos = -1
+      var ok = true
+      var readOnly = true
+      val it = d.insts.iterator
+      while (it.hasNext && ok) {
+        it.next() match {
+          case nir.Inst.Label(id, _) =>
+            curPos = labelPos(id.id)
+          case nir.Inst.Let(_, op, unwind) =>
+            if (unwind != nir.Next.None) ok = false
+            else
+              op match {
+                case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                  val calleeSf =
+                    isSafepointFreeIntrinsic(callee) ||
+                      safepointFree.contains(callee)
+                  if (!calleeSf) ok = false
+                  else if (readOnly &&
+                      !(isReadOnlySafepointFreeIntrinsic(callee) ||
+                        readOnlySafepointFree.contains(callee))) {
+                    readOnly = false
+                  }
+                case _ =>
+                  if (!isSafepointFreePrimitiveOp(op)) ok = false
+                  else if (readOnly && isHeapWriteOp(op)) {
+                    readOnly = false
+                  }
+              }
+          case nir.Inst.Jump(nir.Next.Label(target, _)) =>
+            if (labelPos.getOrElse(target.id, -1) <= curPos) ok = false
+          case nir.Inst.If(_, nir.Next.Label(t1, _), nir.Next.Label(t2, _)) =>
+            if (labelPos.getOrElse(t1.id, -1) <= curPos ||
+                labelPos.getOrElse(t2.id, -1) <= curPos) ok = false
+          case nir.Inst.Switch(_, nir.Next.Label(defaultT, _), cases) =>
+            if (labelPos.getOrElse(defaultT.id, -1) <= curPos) ok = false
+            else {
+              val cit = cases.iterator
+              while (cit.hasNext && ok) {
+                cit.next() match {
+                  case nir.Next.Case(_, nir.Next.Label(ct, _)) =>
+                    if (labelPos.getOrElse(ct.id, -1) <= curPos) ok = false
+                  case _ => ok = false
+                }
+              }
+            }
+          case _: nir.Inst.Ret | _: nir.Inst.Unreachable => ()
+          case _                                         => ok = false
+        }
+      }
+      (ok, ok && readOnly)
+    }
+    locally {
+      var sfRound = 0
+      var sfChanged = true
+      while (sfChanged && sfRound < 6) {
+        sfChanged = false
+        safepointFreeCandidates.foreach { d =>
+          if (!readOnlySafepointFree.contains(d.name)) {
+            val (isSf, isRo) = analyzeSafepointFree(d)
+            if (isSf && safepointFree.add(d.name)) sfChanged = true
+            if (isRo && readOnlySafepointFree.add(d.name)) sfChanged = true
+          }
+        }
+        sfRound += 1
+      }
+    }
+
+    // Bottom-up inter-procedural fresh-return fixpoint: proves methods
+    // whose every reachable `Ret` returns a freshly allocated (`>= TAMS`)
+    // object/array with no intervening safepoint (e.g. `Arrays.copyOf` ->
+    // `Arrays$.copyOf` -> `Arrays$.copyOfImpl` -> `ObjectArray$.alloc`).
+    val freshSatbRet = mutable.Set.empty[nir.Global]
+    val freshYoungRet = mutable.Set.empty[nir.Global]
+    def analyzeFreshReturn(d: nir.Defn.Define): (Boolean, Boolean) = {
+      val cfg = Graph(d.insts)
+      val outSatb = mutable.Map.empty[Block, Set[nir.Local]]
+      val outYoung = mutable.Map.empty[Block, Set[nir.Local]]
+      val aliases = mutable.Map.empty[nir.Local, nir.Local]
+      def canon(v: nir.Val): Option[nir.Local] = v match {
+        case nir.Val.Local(id, _) => Some(aliases.getOrElse(id, id))
+        case _                    => None
+      }
+      var sawRet = false
+      var allSatb = true
+      var allYoung = true
+      val blocks = cfg.all
+      var bi = 0
+      while (bi < blocks.size && allSatb) {
+        val blk = blocks(bi)
+        val curSatb = mutable.Set.empty[nir.Local]
+        val curYoung = mutable.Set.empty[nir.Local]
+        if (!blk.isEntry && blk.inEdges.nonEmpty) {
+          var okPreds = true
+          var first = true
+          val pit = blk.inEdges.iterator
+          while (pit.hasNext && okPreds) {
+            val edge = pit.next()
+            if (edge.next.isInstanceOf[nir.Next.Unwind]) {
+              okPreds = false
+            } else {
+              outSatb.get(edge.from) match {
+                case Some(ps) =>
+                  val py = outYoung(edge.from)
+                  if (first) {
+                    curSatb ++= ps
+                    curYoung ++= py
+                    first = false
+                  } else {
+                    curSatb --= curSatb.filterNot(ps.contains(_))
+                    curYoung --= curYoung.filterNot(py.contains(_))
+                  }
+                case None =>
+                  okPreds = false
+              }
+            }
+          }
+          if (!okPreds) {
+            curSatb.clear()
+            curYoung.clear()
+          }
+        }
+        val iit = blk.insts.iterator
+        while (iit.hasNext && allSatb) {
+          iit.next() match {
+            case nir.Inst.Let(n, op, _) =>
+              op match {
+                case nir.Op.Classalloc(ClassRef(cls), None) =>
+                  curSatb.clear()
+                  curYoung.clear()
+                  curSatb += n
+                  if (meta.layout(cls).size <= 16384) curYoung += n
+                case nir.Op.Arrayalloc(_, lenVal, None) =>
+                  curSatb.clear()
+                  curYoung.clear()
+                  curSatb += n
+                  lenVal match {
+                    case nir.Val.Int(len) if len >= 0 && len <= 1024 =>
+                      curYoung += n
+                    case _ => ()
+                  }
+                case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                  val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
+                  if (allocSatb) {
+                    curSatb.clear()
+                    curYoung.clear()
+                    curSatb += n
+                    if (allocYoung) curYoung += n
+                  } else if (freshSatbRet.contains(callee)) {
+                    curSatb.clear()
+                    curYoung.clear()
+                    curSatb += n
+                    if (freshYoungRet.contains(callee)) curYoung += n
+                  } else if (!(isSafepointFreeIntrinsic(callee) ||
+                        safepointFree.contains(callee))) {
+                    curSatb.clear()
+                    curYoung.clear()
+                  }
+                case nir.Op.Copy(v) =>
+                  canon(v).foreach { c =>
+                    aliases(n) = c
+                    if (curSatb.contains(c)) curSatb += n
+                    if (curYoung.contains(c)) curYoung += n
+                  }
+                case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+                  canon(v).foreach { c =>
+                    aliases(n) = c
+                    if (curSatb.contains(c)) curSatb += n
+                    if (curYoung.contains(c)) curYoung += n
+                  }
+                case nir.Op.As(_, v) =>
+                  canon(v).foreach { c =>
+                    aliases(n) = c
+                    if (curSatb.contains(c)) curSatb += n
+                    if (curYoung.contains(c)) curYoung += n
+                  }
+                case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
+                      case cls: Class => cls.isConstantModule
+                      case _          => false
+                    } =>
+                  ()
+                case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Elem | _: nir.Op.Conv |
+                    _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf |
+                    _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method =>
+                  ()
+                case _ =>
+                  curSatb.clear()
+                  curYoung.clear()
+              }
+            case nir.Inst.Ret(v) =>
+              sawRet = true
+              val c = canon(v)
+              if (!c.exists(curSatb.contains)) {
+                allSatb = false
+                allYoung = false
+              } else if (!c.exists(curYoung.contains)) {
+                allYoung = false
+              }
+            case _ => ()
+          }
+        }
+        outSatb(blk) = curSatb.toSet
+        outYoung(blk) = curYoung.toSet
+        bi += 1
+      }
+      (sawRet && allSatb, sawRet && allYoung)
+    }
+    var round = 0
+    var changed = true
+    while (changed && round < 6) {
+      changed = false
+      freshReturnCandidates.foreach { d =>
+        if (!freshYoungRet.contains(d.name)) {
+          val (isSatb, isYoung) = analyzeFreshReturn(d)
+          if (isSatb && freshSatbRet.add(d.name)) changed = true
+          if (isYoung && freshYoungRet.add(d.name)) changed = true
+        }
+      }
+      round += 1
+    }
+
+    new HelixLoweringAnalysis(
+      nonHeapClasses = nonHeap.toSet,
+      hasZoneAllocatedRefArray = zoneRefArr,
+      hasCustomOffHeapObjects = hasCustomOffHeapObj,
+      offHeapOnlyTypes = offHeapOnly.toSet,
+      nonLoadAllocatedClasses = nonLoadAllocated.toSet,
+      safepointFreeMethods = safepointFree.toSet,
+      readOnlySafepointFreeMethods = readOnlySafepointFree.toSet,
+      freshSatbFreeReturnMethods = freshSatbRet.toSet,
+      freshYoungReturnMethods = freshYoungRet.toSet
+    )
+  }
+}

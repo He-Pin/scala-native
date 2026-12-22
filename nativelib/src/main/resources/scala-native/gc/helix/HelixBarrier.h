@@ -20,7 +20,8 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap);
 // virtual-thread / continuation frames (see PR #5799 / #5149).
 // HELIX_BARRIER_SLOW_PATH (void) uses preserve_most + cold on POSIX
 // aarch64/x86_64; HELIX_LVB_SLOW_PATH (non-void read barriers) uses
-// preserve_most + cold on POSIX aarch64 only so .bc/.c match across Clang 15-22.
+// preserve_most + cold on POSIX aarch64 only so .bc/.c match across Clang
+// 15-22.
 
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot);
@@ -99,6 +100,18 @@ static inline void HelixBarrier_MarkCardsRange(HelixHeap *heap, uintptr_t addr,
                                   1, memory_order_release);
         }
     }
+}
+
+// Mark a card as `HELIX_CARD_YOUNG_ONLY (2)` strictly via `CAS(CLEAN -> 2)` so
+// Old->Young cards remain non-zero for future Young GCs without re-triggering
+// Old Phase 4.3 rescanning AND never downgrade a concurrent mutator inline
+// write barrier `store 1` (`HELIX_CARD_DIRTY`).
+static inline void HelixBarrier_MarkCardYoungOnly(uint8_t *cardTable,
+                                                  size_t cardIdx) {
+    uint8_t expected = HELIX_CARD_CLEAN;
+    (void)atomic_compare_exchange_strong_explicit(
+        (_Atomic(uint8_t) *)&cardTable[cardIdx], &expected,
+        HELIX_CARD_YOUNG_ONLY, memory_order_release, memory_order_relaxed);
 }
 
 #endif // HELIX_BARRIER_H

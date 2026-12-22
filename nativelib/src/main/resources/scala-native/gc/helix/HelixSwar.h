@@ -1,0 +1,180 @@
+#ifndef HELIX_SWAR_H
+#define HELIX_SWAR_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#if defined(_M_X64) || defined(_M_AMD64)
+#include <xmmintrin.h>
+#endif
+#endif
+
+// =============================================================================
+// Portable Hardware Bit-Manipulation, SWAR (SIMD Within A Register) & Prefetch
+// Helpers for Helix GC.
+//
+// Kept header-only (`static inline`) so hot loops hoist loop-invariant vectors,
+// emit single hardware instructions (ARM64 rbit+clz/cnt/prfm, x86_64
+// tzcnt/lzcnt/popcnt/blsr/prefetchnta), and pay zero function-call overhead.
+// =============================================================================
+
+// Inline fixed-size unaligned copy helper: uses `__builtin_memcpy` on GCC/Clang
+// (guaranteeing inline lowering with zero `___asan_memcpy` interception inside
+// `NO_SANITIZE` conservative stack scanners) and standard `memcpy` on MSVC.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define HELIX_SWAR_MEMCPY(dst, src, sz) memcpy((dst), (src), (sz))
+#else
+#define HELIX_SWAR_MEMCPY(dst, src, sz) __builtin_memcpy((dst), (src), (sz))
+#endif
+
+// Count trailing zeros of a non-zero 32-bit integer (ARM64 rbit+clz / x86
+// tzcnt/bsf).
+static inline unsigned HelixSwar_Ctz32(uint32_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, x);
+    return (unsigned)idx;
+#else
+    return (unsigned)__builtin_ctz(x);
+#endif
+}
+
+// Count trailing zeros of a non-zero 64-bit integer (ARM64 rbit+clz / x86
+// tzcnt/bsf).
+static inline unsigned HelixSwar_Ctz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (unsigned)idx;
+#else
+    unsigned long idx = 0;
+    uint32_t lo = (uint32_t)x;
+    if (lo != 0U) {
+        _BitScanForward(&idx, lo);
+        return (unsigned)idx;
+    }
+    _BitScanForward(&idx, (uint32_t)(x >> 32));
+    return 32U + (unsigned)idx;
+#endif
+#else
+    return (unsigned)__builtin_ctzll(x);
+#endif
+}
+
+// Count leading zeros of a non-zero 64-bit integer (ARM64 clz / x86 lzcnt/bsr).
+static inline unsigned HelixSwar_Clz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_AMD64) || defined(_M_ARM64)
+    unsigned long idx = 0;
+    _BitScanReverse64(&idx, x);
+    return 63U - (unsigned)idx;
+#else
+    unsigned long idx = 0;
+    uint32_t hi = (uint32_t)(x >> 32);
+    if (hi != 0U) {
+        _BitScanReverse(&idx, hi);
+        return 31U - (unsigned)idx;
+    }
+    _BitScanReverse(&idx, (uint32_t)x);
+    return 63U - (unsigned)idx;
+#endif
+#else
+    return (unsigned)__builtin_clzll(x);
+#endif
+}
+
+// Population count of a 64-bit word (ARM64 cnt / x86 popcnt).
+static inline uint32_t HelixSwar_Popcount64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_AMD64)
+    return (uint32_t)__popcnt64(x);
+#elif defined(_M_ARM64)
+    return (uint32_t)_CountOneBits64(x);
+#else
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (uint32_t)((x * 0x0101010101010101ULL) >> 56);
+#endif
+#else
+    return (uint32_t)__builtin_popcountll(x);
+#endif
+}
+
+// Clear lowest set bit (`x & (x - 1)` -> single x86 BMI1 `blsr` instruction).
+static inline uint32_t HelixSwar_ClearLowestBit32(uint32_t x) {
+    return x & (x - 1U);
+}
+
+static inline uint64_t HelixSwar_ClearLowestBit64(uint64_t x) {
+    return x & (x - 1ULL);
+}
+
+// SWAR: return the byte index [0..7] of the first non-zero byte in a non-zero
+// 64-bit word loaded from memory (O(1) via ctzll/clzll, zero byte-loop).
+static inline size_t HelixSwar_FirstNonZeroByte64(uint64_t w) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return (size_t)(HelixSwar_Clz64(w) >> 3);
+#else
+    return (size_t)(HelixSwar_Ctz64(w) >> 3);
+#endif
+}
+
+// Streaming non-temporal read prefetch (ARM64 `prfm pldl1strm` / x86
+// `prefetchnta`): hides DRAM/LLC latency during linear stack & specialObjects
+// scans without polluting L1/L2 mutator working sets.
+static inline void HelixSwar_PrefetchReadNT(const void *ptr) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_AMD64)
+    _mm_prefetch((const char *)ptr, _MM_HINT_NTA);
+#else
+    (void)ptr;
+#endif
+#else
+    __builtin_prefetch(ptr, 0, 0);
+#endif
+}
+
+// Temporal L1 read prefetch (ARM64 `prfm pldl1keep` / x86 `prefetcht0`).
+static inline void HelixSwar_PrefetchReadL1(const void *ptr) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_AMD64)
+    _mm_prefetch((const char *)ptr, _MM_HINT_T0);
+#else
+    (void)ptr;
+#endif
+#else
+    __builtin_prefetch(ptr, 0, 3);
+#endif
+}
+
+// Branchless 4-wide / 8-wide scalar SWAR range filters (used on platforms
+// without 64-bit SIMD compares and under TSan).
+static inline uint32_t HelixSwar_InHeapMask4(const uintptr_t vals[4],
+                                             uintptr_t heapBase,
+                                             size_t heapSize) {
+    return ((uint32_t)((vals[0] - heapBase) < heapSize)) |
+           ((uint32_t)((vals[1] - heapBase) < heapSize) << 1) |
+           ((uint32_t)((vals[2] - heapBase) < heapSize) << 2) |
+           ((uint32_t)((vals[3] - heapBase) < heapSize) << 3);
+}
+
+static inline uint32_t HelixSwar_InHeapMask8(const uintptr_t vals[8],
+                                             uintptr_t heapBase,
+                                             size_t heapSize) {
+    return ((uint32_t)((vals[0] - heapBase) < heapSize)) |
+           ((uint32_t)((vals[1] - heapBase) < heapSize) << 1) |
+           ((uint32_t)((vals[2] - heapBase) < heapSize) << 2) |
+           ((uint32_t)((vals[3] - heapBase) < heapSize) << 3) |
+           ((uint32_t)((vals[4] - heapBase) < heapSize) << 4) |
+           ((uint32_t)((vals[5] - heapBase) < heapSize) << 5) |
+           ((uint32_t)((vals[6] - heapBase) < heapSize) << 6) |
+           ((uint32_t)((vals[7] - heapBase) < heapSize) << 7);
+}
+
+#endif // HELIX_SWAR_H

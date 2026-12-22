@@ -13,19 +13,8 @@ private[runtime] class _Object {
 
   @inline def __hashCode(): scala.Int = {
     val ptr = castObjectToRawPtr(this)
-    if (LinktimeInfo.gc.isHelix) {
-      if (LinktimeInfo.isCompactObjectHeadersEnabled || isMultithreadingEnabled) {
-        val lw = loadInt(
-          elemRawPtr(
-            ptr,
-            castIntToRawSize(MemoryLayout.Object.IdentityHashWordOffset)
-          )
-        )
-        val h = lw >>> 3
-        if (h != 0 && (lw & 0x3) != 0x3) h
-        else GC.Helix.identityHashCode(ptr)
-      } else GC.Helix.identityHashCode(ptr)
-    } else {
+    if (LinktimeInfo.gc.isHelix) HelixRuntime.identityHashCode(ptr)
+    else {
       GC.pin(ptr)
       val addr = castRawPtrToLong(ptr)
       addr.toInt ^ (addr >> 32).toInt
@@ -69,20 +58,12 @@ private[runtime] class _Object {
         GC.alloc(cls.asInstanceOf[Class[_]], castIntToRawSizeUnsigned(size))
       val src = castObjectToRawPtr(this)
       ffi.memcpy(clone, src, Intrinsics.castIntToRawSize(size))
-      if (isMultithreadingEnabled ||
-          (LinktimeInfo.gc.isHelix &&
-          LinktimeInfo.isCompactObjectHeadersEnabled)) {
-        // Reset object monitor and any header-stored Helix identity hash
-        storeInt(
-          elemRawPtr(
-            clone,
-            castIntToRawSize(MemoryLayout.Object.IdentityHashWordOffset)
-          ),
-          0
-        )
+      if (isMultithreadingEnabled) {
+        // Reset object monitor
+        storeInt(elemRawPtr(clone, MemoryLayout.Object.LockWordOffset), 0)
       }
       if (LinktimeInfo.gc.isHelix) {
-        GC.cloneBarrier(clone, src, Intrinsics.castIntToRawSizeUnsigned(size))
+        HelixRuntime.postClone(clone, src, size)
       }
       castRawPtrToObject(clone).asInstanceOf[_Object]
     case _ =>

@@ -1,0 +1,1050 @@
+// scalafmt: {maxColumn = 160}
+package scala.scalanative
+package codegen
+
+import scala.collection.mutable
+
+import scalanative.linker._
+import scalanative.nir.ControlFlow.{Block, Graph}
+
+/** Per-method Helix GC safepoint-free forward-CFG dataflow tracker and barrier / atomic intrinsic emitter extracted from [[Lower]].
+ *
+ *  Not thread-safe: owned per [[Lower.Impl]] instance and reset across methods.
+ */
+private[scalanative] final class HelixLowering(
+    meta: Metadata,
+    programAnalysisProvider: () => HelixLoweringAnalysis,
+    generateLocalVariables: Boolean
+) {
+  import HelixBarriers._
+  import HelixLowering.StoreBarrierHints
+  import HelixLoweringAnalysis._
+
+  private implicit val implicitMeta: Metadata = meta
+  private implicit val reachabilityAnalysis: ReachabilityAnalysis.Result =
+    meta.analysis
+  private val platform: PlatformInfo = meta.platform
+
+  private lazy val programAnalysis: HelixLoweringAnalysis =
+    programAnalysisProvider()
+
+  // Safepoint-free forward-CFG dataflow state for Helix AOT barrier elision
+  // and coalescing:
+  // - `freshYoungObjects`: small heap objects allocated since the last
+  //   safepoint-capable op (reside in mutator Young TLAB >= TAMS, freshly
+  //   zeroed -> elide SATB + Card write barriers even across if/else branches)
+  // - `freshSatbFreeObjects`: any heap object/array (including dynamic length
+  //   arrays) allocated since the last safepoint-capable op (>= TAMS, freshly
+  //   zeroed -> elide SATB pre-write barrier)
+  // - `cachedIsEvac` / `cachedIsMarking` / `cachedCardTableBias`: dominating
+  //   SSA values valid until the next safepoint-capable op (bypasses LLVM's
+  //   conservative i8 alias reloads across intervening ByteArray/card stores)
+  // - `knownFinalFields`: dominating LVB-resolved values for Scala `final`
+  //   non-volatile reference fields `(canonObj, fieldName) -> val`
+  private val freshYoungObjects = mutable.Set.empty[nir.Local]
+  private val stackallocAliases = mutable.Set.empty[nir.Local]
+
+  def recordStackallocAlias(id: nir.Local): Unit =
+    stackallocAliases += id
+  private val freshSatbFreeObjects = mutable.Set.empty[nir.Local]
+  private var cachedIsEvac: Option[nir.Val] = None
+  private var cachedIsMarking: Option[nir.Val] = None
+  private var cachedCardTableBias: Option[nir.Val] = None
+  private val knownFinalFields =
+    mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
+  private val localAliases = mutable.Map.empty[nir.Local, nir.Local]
+  private val blockOutState = mutable.Map.empty[Block, HelixBlockState]
+  private val safepointFreeLoopHeaders =
+    mutable.Map.empty[Block, (Set[Block], Boolean)]
+  private var currentBlockReachable: Boolean = false
+  private val moduleSlotLocals = mutable.Set.empty[nir.Local]
+  private val nullCheckOnlyLocals = mutable.Set.empty[nir.Local]
+  private val nullComparedLocals = mutable.Set.empty[nir.Local]
+
+  def clearSafepointState(): Unit = {
+    freshYoungObjects.clear()
+    freshSatbFreeObjects.clear()
+    cachedIsEvac = None
+    cachedIsMarking = None
+    cachedCardTableBias = None
+    knownFinalFields.clear()
+  }
+
+  def resetMethodState(): Unit = {
+    clearSafepointState()
+    stackallocAliases.clear()
+    localAliases.clear()
+    blockOutState.clear()
+    safepointFreeLoopHeaders.clear()
+    currentBlockReachable = false
+    moduleSlotLocals.clear()
+    nullCheckOnlyLocals.clear()
+    nullComparedLocals.clear()
+  }
+
+  def markCurrentBlockReachable(reachable: Boolean): Unit =
+    currentBlockReachable = reachable
+
+  def initMethodAnalysis(
+      defn: nir.Defn.Define,
+      insts: Seq[nir.Inst],
+      cfg: Graph,
+      hasYieldPoints: Boolean
+  ): Unit = {
+    if (!platform.useHelixGCBarriers) return
+    defn.name match {
+      case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
+        val expectedSlot = owner.member(nir.Sig.Generated("slot"))
+        insts.foreach {
+          case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Global(g, _)), _) if g == expectedSlot =>
+            moduleSlotLocals += id
+          case _ => ()
+        }
+      case _ => ()
+    }
+    val candidates = mutable.Set.empty[nir.Local]
+    val nullChecked = mutable.Set.empty[nir.Local]
+    val disqualified = mutable.Set.empty[nir.Local]
+    val collector = new nir.Traverse {
+      override def onOp(op: nir.Op): Unit = op match {
+        case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Local(id, _), nir.Val.Null) =>
+          nullChecked += id
+        case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Null, nir.Val.Local(id, _)) =>
+          nullChecked += id
+        case _ =>
+          super.onOp(op)
+      }
+
+      override def onVal(value: nir.Val): Unit = value match {
+        case nir.Val.Local(id, _) => disqualified += id
+        case _                    => super.onVal(value)
+      }
+
+      override def onInst(inst: nir.Inst): Unit = inst match {
+        case _: nir.Inst.Label            => ()
+        case nir.Inst.Let(id, op, unwind) =>
+          op match {
+            case nir.Op.Fieldload(ty, _, _) if isHelixReferenceType(ty) =>
+              candidates += id
+            case nir.Op.Arrayload(ty, _, _) if isHelixReferenceType(ty) =>
+              candidates += id
+            case nir.Op.Load(ty, _, _) if isHelixReferenceType(ty) =>
+              candidates += id
+            case _ => ()
+          }
+          onOp(op)
+          onNext(unwind)
+        case _ =>
+          super.onInst(inst)
+      }
+    }
+    insts.foreach(collector.onInst)
+    candidates.foreach { id =>
+      if (nullChecked.contains(id)) {
+        if (!generateLocalVariables && !disqualified.contains(id)) {
+          nullCheckOnlyLocals += id
+        } else {
+          nullComparedLocals += id
+        }
+      }
+    }
+
+    // Pre-compute safepoint-free single-entry natural loops so loop headers
+    // with zero safepoints/yieldpoints inside the loop body preserve forward
+    // entry barrier state (cached flags, cardTableBias, fresh objects, and
+    // final fields when the loop does not write the heap).
+    val labelPos = mutable.LongMap.empty[Int]
+    var pos = 0
+    insts.foreach {
+      case nir.Inst.Label(id, _) =>
+        labelPos(id.id) = pos
+        pos += 1
+      case _ => ()
+    }
+    cfg.all.foreach { header =>
+      if (!header.isEntry && header.inEdges.size >= 2) {
+        val hPos = labelPos.getOrElse(header.id.id, -1)
+        var hasUnwind = false
+        var hasForward = false
+        val backPreds = mutable.ArrayBuffer.empty[Block]
+        val eit = header.inEdges.iterator
+        while (eit.hasNext && !hasUnwind) {
+          val edge = eit.next()
+          if (edge.next.isInstanceOf[nir.Next.Unwind]) {
+            hasUnwind = true
+          } else {
+            val pPos = labelPos.getOrElse(edge.from.id.id, -1)
+            if (pPos >= hPos) backPreds += edge.from
+            else if (pPos >= 0) hasForward = true
+          }
+        }
+        if (!hasUnwind && hasForward && backPreds.nonEmpty) {
+          val loopBody = mutable.Set[Block](header)
+          val work = mutable.ArrayBuffer.empty[Block]
+          backPreds.foreach { bp =>
+            if (loopBody.add(bp)) work += bp
+          }
+          var wi = 0
+          var validLoop = true
+          while (wi < work.size && validLoop) {
+            val b = work(wi)
+            wi += 1
+            if (b.isEntry) {
+              validLoop = false
+            } else {
+              val pit = b.inEdges.iterator
+              while (pit.hasNext && validLoop) {
+                val pe = pit.next()
+                if (pe.next.isInstanceOf[nir.Next.Unwind]) {
+                  validLoop = false
+                } else if (loopBody.add(pe.from)) {
+                  work += pe.from
+                }
+              }
+            }
+          }
+          // Verify single-entry dominance and zero safepoints/yieldpoints in loopBody
+          var writesHeap = false
+          val bit = loopBody.iterator
+          while (bit.hasNext && validLoop) {
+            val b = bit.next()
+            if (b ne header) {
+              val pit = b.inEdges.iterator
+              while (pit.hasNext && validLoop) {
+                val pe = pit.next()
+                if (!loopBody.contains(pe.from)) validLoop = false
+              }
+            }
+            val bPos = labelPos.getOrElse(b.id.id, -1)
+            val iit = b.insts.iterator
+            while (iit.hasNext && validLoop) {
+              iit.next() match {
+                case nir.Inst.Let(_, op, unwind) =>
+                  if (unwind != nir.Next.None) validLoop = false
+                  else
+                    op match {
+                      case nir.Op.Call(_, nir.Val.Global(callee, _), _) =>
+                        if (!programAnalysis.isSafepointFreeCallee(callee)) {
+                          validLoop = false
+                        } else if (!writesHeap &&
+                            !programAnalysis.isReadOnlySafepointFreeCallee(callee)) {
+                          writesHeap = true
+                        }
+                      case _ =>
+                        if (!isSafepointFreePrimitiveOp(op)) {
+                          validLoop = false
+                        } else if (!writesHeap && isHeapWriteOp(op)) {
+                          writesHeap = true
+                        }
+                    }
+                case nir.Inst.Jump(nir.Next.Label(target, _)) =>
+                  if (hasYieldPoints &&
+                      labelPos.getOrElse(target.id, -1) <= bPos) {
+                    validLoop = false
+                  }
+                case _: nir.Inst.Throw =>
+                  validLoop = false
+                case _ => ()
+              }
+            }
+          }
+          if (validLoop) {
+            safepointFreeLoopHeaders(header) = (loopBody.toSet, writesHeap)
+          }
+        }
+      }
+    }
+  }
+
+  private def canonLocal(v: nir.Val): Option[nir.Local] = v match {
+    case nir.Val.Local(id, _) => Some(localAliases.getOrElse(id, id))
+    case _                    => None
+  }
+
+  private def isModuleSlotPtr(ptr: nir.Val, currentDefnName: nir.Global): Boolean =
+    if (!platform.useHelixGCBarriers) false
+    else
+      ptr match {
+        case nir.Val.Local(id, _) => moduleSlotLocals.contains(id)
+        case nir.Val.Global(g, _) =>
+          currentDefnName match {
+            case nir.Global.Member(owner, sig) if sig.unmangled == nir.Sig.Generated("load") =>
+              g == owner.member(nir.Sig.Generated("slot"))
+            case _ => false
+          }
+        case _ => false
+      }
+
+  private def snapshotBlockState(): HelixBlockState =
+    HelixBlockState(
+      freshYoung = freshYoungObjects.toSet,
+      freshSatbFree = freshSatbFreeObjects.toSet,
+      cachedIsEvac = cachedIsEvac,
+      cachedIsMarking = cachedIsMarking,
+      cachedCardTableBias = cachedCardTableBias,
+      knownFinalFields = knownFinalFields.toMap
+    )
+
+  def onBlockExit(block: Block): Unit = {
+    if (platform.useHelixGCBarriers && currentBlockReachable) {
+      blockOutState(block) = snapshotBlockState()
+    }
+  }
+
+  def onBlockEnter(block: Block): Unit = {
+    currentBlockReachable = true
+    if (platform.useHelixGCBarriers) {
+      restoreStateFromPredecessors(block)
+    }
+  }
+
+  def onUnreachableBlock(): Unit = {
+    currentBlockReachable = false
+    if (platform.useHelixGCBarriers) {
+      clearSafepointState()
+    }
+  }
+
+  private def restoreStateFromPredecessors(block: Block): Unit = {
+    clearSafepointState()
+    if (block.isEntry || block.inEdges.isEmpty) return
+    val loopInfo = safepointFreeLoopHeaders.get(block)
+    val edges = block.inEdges
+    var firstState: HelixBlockState = null
+    val predStates = new mutable.ArrayBuffer[HelixBlockState](edges.size)
+    val it = edges.iterator
+    while (it.hasNext) {
+      val edge = it.next()
+      if (edge.next.isInstanceOf[nir.Next.Unwind]) return
+      val isSafepointFreeBackedge =
+        loopInfo.exists { case (body, _) => body.contains(edge.from) }
+      if (!isSafepointFreeBackedge) {
+        blockOutState.get(edge.from) match {
+          case Some(st) =>
+            if (firstState == null) firstState = st
+            predStates += st
+          case None =>
+            // Backedge or not-yet-lowered predecessor -> reset conservatively
+            return
+        }
+      }
+    }
+    if (firstState == null) return
+
+    // Intersect freshYoung across all forward predecessors
+    if (firstState.freshYoung.nonEmpty) {
+      firstState.freshYoung.foreach { id =>
+        var allHave = true
+        var i = 1
+        while (i < predStates.size && allHave) {
+          if (!predStates(i).freshYoung.contains(id)) allHave = false
+          i += 1
+        }
+        if (allHave) freshYoungObjects += id
+      }
+    }
+
+    // Intersect freshSatbFree across all forward predecessors
+    if (firstState.freshSatbFree.nonEmpty) {
+      firstState.freshSatbFree.foreach { id =>
+        var allHave = true
+        var i = 1
+        while (i < predStates.size && allHave) {
+          if (!predStates(i).freshSatbFree.contains(id)) allHave = false
+          i += 1
+        }
+        if (allHave) freshSatbFreeObjects += id
+      }
+    }
+
+    // Preserve cachedIsEvac iff every predecessor shares the exact same SSA value
+    firstState.cachedIsEvac.foreach { v =>
+      var allSame = true
+      var i = 1
+      while (i < predStates.size && allSame) {
+        if (!predStates(i).cachedIsEvac.contains(v)) allSame = false
+        i += 1
+      }
+      if (allSame) cachedIsEvac = Some(v)
+    }
+
+    // Preserve cachedIsMarking iff every predecessor shares the exact same SSA value
+    firstState.cachedIsMarking.foreach { v =>
+      var allSame = true
+      var i = 1
+      while (i < predStates.size && allSame) {
+        if (!predStates(i).cachedIsMarking.contains(v)) allSame = false
+        i += 1
+      }
+      if (allSame) cachedIsMarking = Some(v)
+    }
+
+    // Preserve cachedCardTableBias iff every predecessor shares the exact same SSA value
+    firstState.cachedCardTableBias.foreach { v =>
+      var allSame = true
+      var i = 1
+      while (i < predStates.size && allSame) {
+        if (!predStates(i).cachedCardTableBias.contains(v)) allSame = false
+        i += 1
+      }
+      if (allSame) cachedCardTableBias = Some(v)
+    }
+
+    // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
+    val loopWritesHeap = loopInfo.exists(_._2)
+    if (!loopWritesHeap && firstState.knownFinalFields.nonEmpty) {
+      firstState.knownFinalFields.foreach {
+        case (k, v) =>
+          var allSame = true
+          var i = 1
+          while (i < predStates.size && allSame) {
+            if (!predStates(i).knownFinalFields.get(k).contains(v))
+              allSame = false
+            i += 1
+          }
+          if (allSame) knownFinalFields(k) = v
+      }
+    }
+  }
+
+  /** Updates Helix safepoint-free dataflow state (fresh young objects, cached evac/marking flags, known final fields, and SSA aliases) after `op`.
+   */
+  def trackStateAfterOp(n: nir.Local, op: nir.Op): Unit =
+    op match {
+      case nir.Op.Classalloc(ClassRef(cls), None) =>
+        clearSafepointState()
+        freshSatbFreeObjects += n
+        if (meta.layout(cls).size <= 16384) {
+          freshYoungObjects += n
+        }
+      case _: nir.Op.Stackalloc =>
+        stackallocAliases += n
+      case nir.Op.Arrayalloc(_, lenVal, None) =>
+        clearSafepointState()
+        freshSatbFreeObjects += n
+        lenVal match {
+          case nir.Val.Int(len) if len >= 0 && len <= 1024 =>
+            freshYoungObjects += n
+          case _ => ()
+        }
+      case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+        val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
+        if (allocSatb) {
+          clearSafepointState()
+          freshSatbFreeObjects += n
+          if (allocYoung) freshYoungObjects += n
+        } else if (programAnalysis.freshSatbFreeReturnMethods.contains(callee)) {
+          clearSafepointState()
+          freshSatbFreeObjects += n
+          if (programAnalysis.freshYoungReturnMethods.contains(callee)) {
+            freshYoungObjects += n
+          }
+        } else if (isReadOnlySafepointFreeIntrinsic(callee)) {
+          // Pure read-only O(1) intrinsic (no C-ABI register clobber):
+          // preserves all safepoint-free state including cached flags and
+          // known final fields.
+          ()
+        } else if (programAnalysis.isSafepointFreeCallee(callee)) {
+          // Safepoint-free helper call (e.g. arraycopy_refs or acyclic Scala
+          // leaf): preserve fresh-allocation SATB/card elision (zero extra
+          // live values) while clearing cached flags/final fields so callers
+          // never spill callee-saved registers across non-inlined C-ABI calls.
+          cachedIsEvac = None
+          cachedIsMarking = None
+          cachedCardTableBias = None
+          knownFinalFields.clear()
+        } else {
+          clearSafepointState()
+        }
+      case nir.Op.Copy(v) =>
+        propagateAlias(n, v)
+      case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+        propagateAlias(n, v)
+      case nir.Op.As(_, v) =>
+        propagateAlias(n, v)
+      case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
+            case cls: Class => cls.isConstantModule
+            case _          => false
+          } =>
+        ()
+      case _: nir.Op.Store =>
+        // Raw pointer store may alias any field; keep flags/freshYoung intact
+        // (no safepoint) while conservatively clearing cached final fields.
+        knownFinalFields.clear()
+      case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Elem | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp |
+          _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var |
+          _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method =>
+        ()
+      case _ =>
+        clearSafepointState()
+    }
+
+  private def propagateAlias(n: nir.Local, v: nir.Val): Unit =
+    canonLocal(v).foreach { canon =>
+      localAliases(n) = canon
+      if (freshYoungObjects.contains(canon)) {
+        freshYoungObjects += n
+      }
+      if (freshSatbFreeObjects.contains(canon)) {
+        freshSatbFreeObjects += n
+      }
+      if (stackallocAliases.contains(canon)) {
+        stackallocAliases += n
+      }
+    }
+
+  def finalFieldCacheKey(
+      n: nir.Local,
+      ty: nir.Type,
+      obj: nir.Val,
+      field: Field,
+      allowFinalCache: Boolean
+  ): Option[nir.Local] = {
+    val cacheFinalRef =
+      platform.useHelixGCBarriers && allowFinalCache &&
+        isHelixReferenceType(ty) && !programAnalysis.isOffHeapOnlyType(ty) &&
+        !nullCheckOnlyLocals.contains(n) &&
+        field.attrs.isFinal && !field.attrs.isVolatile
+    if (cacheFinalRef) canonLocal(obj) else None
+  }
+
+  def lookupCachedFinalField(
+      objCanon: Option[nir.Local],
+      name: nir.Global.Member,
+      ty: nir.Type
+  ): Option[nir.Val] =
+    objCanon.flatMap(id => knownFinalFields.get((id, name))).filter(_.ty == ty)
+
+  def recordFinalFieldLoad(
+      objCanon: Option[nir.Local],
+      name: nir.Global.Member,
+      n: nir.Local,
+      ty: nir.Type
+  ): Unit =
+    objCanon.foreach { id =>
+      knownFinalFields((id, name)) = nir.Val.Local(n, ty)
+    }
+
+  def fieldStoreHints(
+      obj: nir.Val,
+      name: nir.Global.Member,
+      forceStackAlloc: Boolean = false
+  ): StoreBarrierHints = {
+    if (!platform.useHelixGCBarriers) return StoreBarrierHints.Default
+    val objCanon = canonLocal(obj)
+    val isStackallocObj = forceStackAlloc || objCanon.exists(stackallocAliases.contains)
+    val elideCardMark =
+      isStackallocObj || objCanon.exists(freshYoungObjects.contains)
+    val elideSatb =
+      isStackallocObj || elideCardMark ||
+        objCanon.exists(freshSatbFreeObjects.contains)
+    val guaranteedInHeap =
+      if (isStackallocObj) false
+      else
+        name match {
+          case FieldRef(cls: Class, _) =>
+            programAnalysis.isGuaranteedInHeapClass(cls)
+          case _ => false
+        }
+    StoreBarrierHints(objCanon, elideSatb, elideCardMark, guaranteedInHeap)
+  }
+
+  def onFieldStoreComplete(
+      hints: StoreBarrierHints,
+      name: nir.Global.Member,
+      field: Field,
+      ty: nir.Type,
+      value: nir.Val
+  ): Unit = {
+    if (platform.useHelixGCBarriers && field.attrs.isFinal) {
+      // Invalidate any cached reads of `name` across all aliases (handles
+      // constructor initialization before forwarding fresh stores).
+      if (knownFinalFields.nonEmpty) {
+        knownFinalFields --=
+          knownFinalFields.keysIterator.filter(_._2 == name).toList
+      }
+      if (hints.elideSatb && !field.attrs.isVolatile &&
+          isHelixReferenceType(ty) && !programAnalysis.isOffHeapOnlyType(ty)) {
+        (hints.objCanon, value) match {
+          case (Some(id), v @ nir.Val.Local(_, vTy)) if vTy == ty =>
+            knownFinalFields((id, name)) = v
+          case _ => ()
+        }
+      }
+    }
+  }
+
+  def arrayStoreHints(arr: nir.Val): StoreBarrierHints = {
+    if (!platform.useHelixGCBarriers) return StoreBarrierHints.Default
+    val arrCanon = canonLocal(arr)
+    val elideCardMark = arrCanon.exists(freshYoungObjects.contains)
+    val elideSatb =
+      elideCardMark || arrCanon.exists(freshSatbFreeObjects.contains)
+    StoreBarrierHints(
+      arrCanon,
+      elideSatb,
+      elideCardMark,
+      !programAnalysis.hasZoneAllocatedRefArray
+    )
+  }
+
+  def genLoadWithBarrier(
+      buf: nir.InstructionBuilder,
+      n: nir.Local,
+      ty: nir.Type,
+      origPtr: nir.Val,
+      slotPtr: nir.Val,
+      memoryOrder: Option[nir.MemoryOrder],
+      isHeapOrGlobal: Boolean,
+      currentDefnName: nir.Global,
+      copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    val isModuleSlot = isModuleSlotPtr(origPtr, currentDefnName)
+    if (platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
+        isHelixReferenceType(ty) && !programAnalysis.isOffHeapOnlyType(ty) &&
+        !nullCheckOnlyLocals.contains(n)) {
+      val loaded = buf.let(
+        nir.Op.Load(ty, slotPtr, memoryOrder),
+        unwind
+      )
+      val nullGuardFirst =
+        nullComparedLocals.contains(n) && cachedIsEvac.isEmpty
+      val resolved = genLoadBarrier(
+        buf,
+        loaded,
+        slotPtr,
+        ty,
+        unwind,
+        nullGuardFirst = nullGuardFirst
+      )
+      buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
+    } else {
+      buf.let(
+        n,
+        nir.Op.Load(ty, slotPtr, memoryOrder),
+        unwind
+      )
+    }
+  }
+
+  def genStoreWithBarriers(
+      buf: nir.InstructionBuilder,
+      n: nir.Local,
+      ty: nir.Type,
+      origPtr: nir.Val,
+      slotPtr: nir.Val,
+      origValue: nir.Val,
+      storeVal: nir.Val,
+      memoryOrder: Option[nir.MemoryOrder],
+      isHeapOrGlobal: Boolean,
+      elideSatb: Boolean,
+      elideCardMark: Boolean,
+      guaranteedInHeap: Boolean,
+      currentDefnName: nir.Global,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    if (!platform.useHelixGCBarriers || !isHeapOrGlobal) {
+      buf.let(
+        n,
+        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
+        unwind
+      )
+      return
+    }
+    val isModuleSlot = isModuleSlotPtr(origPtr, currentDefnName)
+    val isNonHeapVal =
+      isHelixConstantNonHeap(origValue) ||
+        programAnalysis.isOffHeapOnlyType(origValue.ty)
+    val isOffHeapSlotType =
+      ty != nir.Type.Ptr && programAnalysis.isOffHeapOnlyType(ty)
+    val isRefSlot =
+      !isModuleSlot && !isOffHeapSlotType &&
+        (isHelixReferenceType(ty) || ty == nir.Type.Ptr)
+    if (isRefSlot && !elideSatb) {
+      genSatbPreWrite(buf, slotPtr, unwind)
+    }
+    buf.let(
+      n,
+      nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
+      unwind
+    )
+    if (isRefSlot && !elideCardMark && !isNonHeapVal) {
+      genCardPostWrite(
+        buf,
+        slotPtr,
+        storeVal,
+        unwind,
+        guaranteedInHeap = guaranteedInHeap
+      )
+    }
+  }
+
+  /** Attempts to lower Helix GC intrinsic calls (`scalanative_GC_pin`, atomic intptr load/store/exchange/CAS). Returns `true` if handled (including the
+   *  non-Helix no-op for `scalanative_GC_pin`).
+   */
+  def tryGenIntrinsicCall(
+      buf: nir.InstructionBuilder,
+      n: nir.Local,
+      op: nir.Op.Call,
+      global: nir.Global.Member,
+      genVal: (nir.InstructionBuilder, nir.Val) => nir.Val,
+      copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Boolean = {
+    val nir.Op.Call(ty, ptr, args) = op
+    val extName = externName(global)
+
+    def toSizeArg(v: nir.Val): nir.Val =
+      if (v.ty == nir.Type.Size) v
+      else buf.conv(nir.Conv.Ptrtoint, nir.Type.Size, v, unwind)
+
+    if (extName.contains(GCPinName)) {
+      if (platform.useHelixGCBarriers) {
+        buf.call(
+          GCHelixPinSig,
+          GCHelixPin,
+          Seq(genVal(buf, args.head)),
+          nir.Next.None
+        )
+      }
+      true
+    } else if (!platform.useHelixGCBarriers) {
+      false
+    } else if (extName.exists(HelixAtomicLoadNames.contains)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotArg = loweredArgs.head
+      val rawRet = buf.let(
+        nir.Op.Call(
+          ty = ty,
+          ptr = genVal(buf, ptr),
+          args = loweredArgs
+        ),
+        unwind
+      )
+      val retTy = ty.ret
+      if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
+        val resolved =
+          genLoadBarrier(buf, rawRet, slotArg, retTy, unwind, allowCachedFlag = false)
+        buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
+      } else if (retTy == nir.Type.Size) {
+        val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
+        val resolvedPtr =
+          genLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr, unwind, allowCachedFlag = false)
+        buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
+      } else {
+        buf.let(n, nir.Op.Copy(rawRet), unwind)
+      }
+      true
+    } else if (extName.exists(HelixAtomicStoreNames.contains)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = loweredArgs.head
+      val storeVal = loweredArgs(1)
+      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false)
+      buf.let(n, nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs), unwind)
+      genCardPostWrite(buf, slotPtr, storeVal, unwind)
+      true
+    } else if (extName.exists(HelixAtomicExchangeNames.contains)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = loweredArgs.head
+      val storeVal = loweredArgs(1)
+      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false)
+      val rawRet = buf.let(
+        nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs),
+        unwind
+      )
+      genCardPostWrite(buf, slotPtr, storeVal, unwind)
+      val retTy = ty.ret
+      if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
+        val resolved =
+          genLoadBarrier(buf, rawRet, nir.Val.Null, retTy, unwind, allowCachedFlag = false)
+        buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
+      } else if (retTy == nir.Type.Size) {
+        val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
+        val resolvedPtr =
+          genLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr, unwind, allowCachedFlag = false)
+        buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
+      } else {
+        buf.let(n, nir.Op.Copy(rawRet), unwind)
+      }
+      true
+    } else if (extName.exists(HelixAtomicCasNames.contains)) {
+      val name = extName.get
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = loweredArgs(0)
+      val expPtr = loweredArgs(1)
+      val desired = toSizeArg(loweredArgs(2))
+      val isExplicit = name.contains("_explicit_")
+      val isWeak = name.contains("_weak_")
+      val succOrder = if (isExplicit) loweredArgs(3) else nir.Val.Int(-1)
+      val failOrder = if (isExplicit) loweredArgs(4) else nir.Val.Int(-1)
+      val weakFlag = if (isWeak) nir.Val.True else nir.Val.False
+      buf.let(
+        n,
+        nir.Op.Call(
+          GCHelixAtomicCasIntptrSig,
+          GCHelixAtomicCasIntptr,
+          Seq(slotPtr, expPtr, desired, succOrder, failOrder, weakFlag)
+        ),
+        unwind
+      )
+      true
+    } else {
+      false
+    }
+  }
+
+  /** Helix GC Loaded Value Barrier (LVB): Ensures any loaded heap reference pointing into the active evacuation Collection Set is forwarded to its To-Space
+   *  copy and the slot is self-healed.
+   */
+  private def genLoadBarrier(
+      buf: nir.InstructionBuilder,
+      loadedVal: nir.Val,
+      slotPtr: nir.Val,
+      resultTy: nir.Type,
+      unwind: => nir.Next,
+      allowCachedFlag: Boolean = true,
+      nullGuardFirst: Boolean = false
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    import buf._
+    val rawPtr =
+      if (loadedVal.ty == nir.Type.Ptr) loadedVal
+      else conv(nir.Conv.Bitcast, nir.Type.Ptr, loadedVal, unwind)
+    if (buf.size > HelixInlineBarrierMaxInsts) {
+      val fastPtr = call(
+        GCHelixLoadBarrierSig,
+        GCHelixLoadBarrierFast,
+        Seq(rawPtr, slotPtr),
+        nir.Next.None
+      )
+      return (if (resultTy == nir.Type.Ptr) fastPtr
+              else conv(nir.Conv.Bitcast, resultTy, fastPtr, unwind))
+    }
+
+    if (nullGuardFirst) {
+      // Null-first LVB sinking for nullable loads explicitly compared against
+      // null (e.g. `val p = profiler; if (p != null) ...`): LLVM jump-threads
+      // the null edge directly into the user's null branch, skipping the
+      // `evacActive` load + branch completely when the field is null.
+      // Do NOT cache `isEvac` in `cachedIsEvac` because `checkEvacL` does not
+      // dominate `doneL`.
+      val isNull = comp(nir.Comp.Ieq, nir.Type.Ptr, rawPtr, nir.Val.Null, unwind)
+      val checkEvacL = fresh()
+      val slowL = fresh()
+      val doneL = fresh()
+      val merged = nir.Val.Local(fresh(), resultTy)
+      val nullResult =
+        if (resultTy == nir.Type.Ptr) nir.Val.Null
+        else nir.Val.Zero(resultTy).canonicalize
+
+      branch(isNull, nir.Next.Label(doneL, Seq(nullResult)), nir.Next(checkEvacL))
+
+      label(checkEvacL)
+      val evacPtr = genHelixStateFieldPtr(buf, GCHelixStateEvacIdx, unwind)
+      val evac = load(nir.Type.Byte, evacPtr, unwind)
+      val isEvac = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+      branch(isEvac, nir.Next(slowL), nir.Next.Label(doneL, Seq(loadedVal)))
+
+      label(slowL)
+      val forwardedPtr = call(
+        GCHelixLoadBarrierSig,
+        GCHelixLoadBarrier,
+        Seq(rawPtr, slotPtr),
+        nir.Next.None
+      )
+      val forwardedTyped =
+        if (resultTy == nir.Type.Ptr) forwardedPtr
+        else conv(nir.Conv.Bitcast, resultTy, forwardedPtr, unwind)
+      jump(nir.Next.Label(doneL, Seq(forwardedTyped)))
+
+      label(doneL, Seq(merged))
+      return merged
+    }
+
+    val isEvac =
+      if (allowCachedFlag) {
+        cachedIsEvac.getOrElse {
+          val evacPtr = genHelixStateFieldPtr(buf, GCHelixStateEvacIdx, unwind)
+          val evac = load(nir.Type.Byte, evacPtr, unwind)
+          val cond = comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+          cachedIsEvac = Some(cond)
+          cond
+        }
+      } else {
+        val evacPtr = genHelixStateFieldPtr(buf, GCHelixStateEvacIdx, unwind)
+        val evac = load(nir.Type.Byte, evacPtr, unwind)
+        comp(nir.Comp.Ine, nir.Type.Byte, evac, nir.Val.Byte(0), unwind)
+      }
+
+    val slowL = fresh()
+    val doneL = fresh()
+    val merged = nir.Val.Local(fresh(), resultTy)
+
+    // Compact 1-branch LVB gate (`if (unlikely(isEvac)) slowCall`):
+    // keeps per-load IR to 2 blocks / 3 instructions so LLVM's inliner and
+    // loop-unswitcher remain unrestricted, while cold `preserve_most`
+    // `scalanative_GC_helix_load_barrier` performs the off-heap/CSet check
+    // out-of-line without spilling caller registers.
+    branch(isEvac, nir.Next(slowL), nir.Next.Label(doneL, Seq(loadedVal)))
+
+    label(slowL)
+    val forwardedPtr = call(
+      GCHelixLoadBarrierSig,
+      GCHelixLoadBarrier,
+      Seq(rawPtr, slotPtr),
+      nir.Next.None
+    )
+    val forwardedTyped =
+      if (resultTy == nir.Type.Ptr) forwardedPtr
+      else conv(nir.Conv.Bitcast, resultTy, forwardedPtr, unwind)
+    jump(nir.Next.Label(doneL, Seq(forwardedTyped)))
+
+    label(doneL, Seq(merged))
+    merged
+  }
+
+  /** Helix GC SATB pre-write barrier: records overwritten heap references while concurrent old marking is active.
+   */
+  private def genSatbPreWrite(
+      buf: nir.InstructionBuilder,
+      slotPtr: nir.Val,
+      unwind: => nir.Next,
+      allowCachedFlag: Boolean = true
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    import buf._
+    if (buf.size > HelixInlineBarrierMaxInsts) {
+      call(GCHelixSatbBarrierSig, GCHelixSatbFast, Seq(slotPtr), nir.Next.None)
+      return
+    }
+    val isMarking =
+      if (allowCachedFlag) {
+        cachedIsMarking.getOrElse {
+          val markPtr = genHelixStateFieldPtr(buf, GCHelixStateMarkingIdx, unwind)
+          val marking = load(nir.Type.Byte, markPtr, unwind)
+          val cond = comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
+          cachedIsMarking = Some(cond)
+          cond
+        }
+      } else {
+        val markPtr = genHelixStateFieldPtr(buf, GCHelixStateMarkingIdx, unwind)
+        val marking = load(nir.Type.Byte, markPtr, unwind)
+        comp(nir.Comp.Ine, nir.Type.Byte, marking, nir.Val.Byte(0), unwind)
+      }
+    val slowL = fresh()
+    val doneL = fresh()
+    branch(isMarking, nir.Next(slowL), nir.Next(doneL))
+    label(slowL)
+    call(GCHelixSatbBarrierSig, GCHelixSatbBarrier, Seq(slotPtr), nir.Next.None)
+    jump(nir.Next(doneL))
+    label(doneL)
+  }
+
+  /** Helix GC post-write card mark (512B card granularity). When `guaranteedInHeap` is true (non-module, non-SafeZone class fields and heap reference arrays),
+   *  emits a branchless 2-instruction biased card mark (`cardTableBias[slot >> 9] = 1`) with zero extra basic blocks.
+   */
+  private def genCardPostWrite(
+      buf: nir.InstructionBuilder,
+      slotPtr: nir.Val,
+      value: nir.Val,
+      unwind: => nir.Next,
+      guaranteedInHeap: Boolean = false
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    if (isHelixConstantNonHeap(value)) return
+    import buf._
+    val sizeTy = nir.Type.Size
+    val slotInt = conv(nir.Conv.Ptrtoint, sizeTy, slotPtr, unwind)
+    if (guaranteedInHeap) {
+      // Branchless 2-instruction card mark adds zero basic blocks, so always
+      // emit inline regardless of function size. Cache `cardTableBias` across
+      // safepoint-free regions so the STW-swappable double card table reloads
+      // cleanly after any safepoint while avoiding redundant loads in a block.
+      val cardIdx = bin(nir.Bin.Lshr, sizeTy, slotInt, nir.Val.Size(9), unwind)
+      val cardBias = cachedCardTableBias.getOrElse {
+        val b = load(
+          nir.Type.Ptr,
+          genHelixStateFieldPtr(buf, GCHelixStateCardTableBiasIdx, unwind),
+          unwind
+        )
+        cachedCardTableBias = Some(b)
+        b
+      }
+      val cardPtr = elem(nir.Type.Byte, cardBias, Seq(cardIdx), unwind)
+      // Monotonic (C11 memory_order_relaxed) byte store compiles to the same
+      // single strb/mov instruction on ARM64/x86_64 while remaining race-free
+      // with HelixBarrier_MarkCardYoungOnly's CAS(CLEAN -> YOUNG_ONLY).
+      store(
+        nir.Type.Byte,
+        cardPtr,
+        nir.Val.Byte(1),
+        unwind,
+        Some(nir.MemoryOrder.Monotonic)
+      )
+    } else if (buf.size > HelixInlineBarrierMaxInsts) {
+      call(GCHelixSatbBarrierSig, GCHelixCardFast, Seq(slotPtr), nir.Next.None)
+    } else {
+      val heapBase =
+        load(sizeTy, genHelixStateFieldPtr(buf, GCHelixStateHeapBaseIdx, unwind), unwind)
+      val heapSize =
+        load(sizeTy, genHelixStateFieldPtr(buf, GCHelixStateHeapSizeIdx, unwind), unwind)
+      val offset = bin(nir.Bin.Isub, sizeTy, slotInt, heapBase, unwind)
+      val inHeap = comp(nir.Comp.Ult, sizeTy, offset, heapSize, unwind)
+
+      val markL = fresh()
+      val doneL = fresh()
+      branch(inHeap, nir.Next(markL), nir.Next(doneL))
+
+      label(markL)
+      val cardIdx = bin(nir.Bin.Lshr, sizeTy, offset, nir.Val.Size(9), unwind)
+      val cardTable =
+        load(nir.Type.Ptr, genHelixStateFieldPtr(buf, GCHelixStateCardTableIdx, unwind), unwind)
+      val cardPtr = elem(nir.Type.Byte, cardTable, Seq(cardIdx), unwind)
+      store(
+        nir.Type.Byte,
+        cardPtr,
+        nir.Val.Byte(1),
+        unwind,
+        Some(nir.MemoryOrder.Monotonic)
+      )
+      jump(nir.Next(doneL))
+      label(doneL)
+    }
+  }
+}
+
+private[scalanative] object HelixLowering {
+  final case class StoreBarrierHints(
+      objCanon: Option[nir.Local],
+      elideSatb: Boolean,
+      elideCardMark: Boolean,
+      guaranteedInHeap: Boolean
+  )
+
+  object StoreBarrierHints {
+    val Default: StoreBarrierHints =
+      StoreBarrierHints(None, elideSatb = false, elideCardMark = false, guaranteedInHeap = false)
+  }
+}

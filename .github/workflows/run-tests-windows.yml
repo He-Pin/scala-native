@@ -94,7 +94,7 @@ jobs:
         scala: ["2.13", "3"]
         build-mode: [debug, release-fast]
         lto: [none, thin]
-        gc: [boehm, immix, commix]
+        gc: [boehm, immix, commix, helix]
         exclude:
           # Covered by runtime-extended
           - scala: "3"

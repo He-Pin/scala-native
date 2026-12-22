@@ -1,9 +1,13 @@
 #include <stdint.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixMutator.h"
 #include "HelixHeap.h"
 #include "HelixBarrier.h"
+#include "HelixCollector.h"
 #include "HelixSynchronizer.h"
 #include "externalThreadGC.h"
 #include "shared/GCConfig.h"
@@ -156,6 +160,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
     } else {
         helixMutatorThreads = NULL;
     }
+    helix_resetWorkerPlabs(&helixHeap);
 }
 
 #ifdef HELIX_WAKEUP_CONDVAR
@@ -288,14 +293,26 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     if (thread == NULL)
         return;
     uint32_t oldRegionId = thread->tlab.regionId;
+    uintptr_t spanStart =
+        __atomic_load_n(&thread->tlab.spanStart, __ATOMIC_RELAXED);
+    uintptr_t cur = __atomic_load_n(&thread->tlab.cursor, __ATOMIC_RELAXED);
+    uintptr_t lim = thread->tlab.limit;
+    if (oldRegionId != UINT32_MAX && lim > spanStart) {
+        size_t cap = (size_t)(lim - spanStart);
+        size_t used = cur > spanStart ? (size_t)(cur - spanStart) : 0U;
+        // jemalloc tcache_ncached_fill_after_underuse: halve adaptive TLAB size
+        // for idle/cooling threads (<50% TLAB utilization in this cycle) while
+        // preserving hot TLAB sizing for active carrier threads.
+        if (used * 2U < cap) {
+            thread->tlab.nextPlabSize >>= 1;
+        }
+    } else if (oldRegionId == UINT32_MAX) {
+        thread->tlab.nextPlabSize >>= 1;
+    }
     HelixMutatorThread_FlushTlabMetrics(thread);
     thread->tlab.regionId = UINT32_MAX;
-    thread->tlab.nextPlabSize = 0;
     if (oldRegionId != UINT32_MAX) {
-        uint_fast32_t expected = oldRegionId;
-        atomic_compare_exchange_strong_explicit(
-            &helixHeap.activeYoungRegionId, &expected, UINT32_MAX,
-            memory_order_acq_rel, memory_order_relaxed);
+        HelixActivePool_ClearRegion(&helixHeap.activeYoungPool, oldRegionId);
     }
     thread->youngCopyPlab.cursor = 0;
     thread->youngCopyPlab.limit = 0;
@@ -525,10 +542,10 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
 // slots in inlined allocation / safepoint frames (matches
 // MutatorThread_approximateStackTop in immix_commix/MutatorThread.c).
 NOINLINE static intptr_t helixApproximateStackTop(void) {
-#if defined(_MSC_VER)
-    word_t sp = (word_t)_AddressOfReturnAddress();
+#ifdef _MSC_VER
+    uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
 #else
-    word_t sp = (word_t)__builtin_frame_address(0);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
 #endif
     assert(((intptr_t)sp & HELIX_MUTATOR_ADMITTING_TAG) == 0);
     return (intptr_t)sp;

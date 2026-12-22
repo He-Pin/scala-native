@@ -46,9 +46,8 @@ static sn_mallctl_fn resolveJemallocMallctl(void) {
                                                    memory_order_relaxed);
     }
     int expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&state, &expected, 1,
-                                                memory_order_acq_rel,
-                                                memory_order_acquire)) {
+    if (atomic_compare_exchange_strong_explicit(
+            &state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
         sn_mallctl_fn fn = (sn_mallctl_fn)dlsym(RTLD_DEFAULT, "mallctl");
         atomic_store_explicit(&cached, (uintptr_t)fn, memory_order_relaxed);
         atomic_store_explicit(&state, 2, memory_order_release);

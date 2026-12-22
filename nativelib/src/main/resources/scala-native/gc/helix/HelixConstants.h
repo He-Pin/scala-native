@@ -51,7 +51,8 @@
 
 // Cold slow-path calling conventions for allocation & barrier fast paths:
 // - HELIX_BARRIER_SLOW_PATH: void slow paths (unaffected by LLVM D141020 %rax
-//   bug); preserve_most + cold on POSIX aarch64/x86_64 across all Clang versions.
+//   bug); preserve_most + cold on POSIX aarch64/x86_64 across all Clang
+//   versions.
 // - HELIX_ALLOC_SLOW_PATH: C-internal non-void alloc slow paths; preserve_most
 //   on POSIX aarch64 or x86_64 Clang >= 17, cold otherwise.
 // - HELIX_LVB_SLOW_PATH: cross-.bc/.c non-void read barriers; preserve_most
@@ -105,9 +106,77 @@
 #define HELIX_FORWARDING_TAG ((uintptr_t)0x3ULL)
 #define HELIX_FORWARDING_MASK (~((uintptr_t)0x3ULL))
 
+// Dual-domain evacActive bitmask (stored in HelixBarrierState.evacActive;
+// Lower.scala & C fast paths check `evacActive != 0` with zero ABI change).
+#define HELIX_EVAC_ACTIVE_NONE ((uint8_t)0x0U)
+#define HELIX_EVAC_ACTIVE_YOUNG ((uint8_t)0x1U)
+#define HELIX_EVAC_ACTIVE_OLD ((uint8_t)0x2U)
+
+// Dual-domain cyclePinned bitmask (stored in HelixRegion.cyclePinned;
+// preserves sizeof(HelixRegion) == 64).
+#define HELIX_CYCLE_PIN_NONE ((uint8_t)0x0U)
+#define HELIX_CYCLE_PIN_YOUNG ((uint8_t)0x1U)
+#define HELIX_CYCLE_PIN_OLD_GROUP ((uint8_t)0x2U)
+
+// Physical page decay states for FREE regions (stored in
+// HelixRegion.decayState; preserves sizeof(HelixRegion) == 64):
+//   DIRTY -> hot physical pages (may contain stale non-zero bytes)
+//   MUZZY -> lazily advised reusable (Linux MADV_FREE / macOS
+//            MADV_FREE_REUSABLE / Windows MEM_RESET; preserves dirtyLimit)
+//   CLEAN -> OS-zeroed unbacked pages (fresh or Linux MADV_DONTNEED;
+//            dirtyLimit == base)
+#define HELIX_REGION_DECAY_DIRTY ((uint8_t)0U)
+#define HELIX_REGION_DECAY_MUZZY ((uint8_t)1U)
+#define HELIX_REGION_DECAY_CLEAN ((uint8_t)2U)
+
+// Dual-domain evacuation abort isolation (YOUNG vs OLD CSet).
+#define HELIX_EVAC_DOMAIN_YOUNG 0U
+#define HELIX_EVAC_DOMAIN_OLD 1U
+#define HELIX_EVAC_DOMAIN_COUNT 2U
+
+// Phase 4.2 chunk granularity for cursor-resumable preemptive Old Group evac:
+// 64 KiB slices bound preemption latency to <50us even on 128 MB regions while
+// improving multi-worker load balance on uneven live-density regions.
+#define HELIX_OLD_EVAC_CHUNK_SHIFT 16U
+#define HELIX_OLD_EVAC_CHUNK_SIZE ((size_t)1U << HELIX_OLD_EVAC_CHUNK_SHIFT)
+
 // Card granularity: 512 bytes (shared by CRDT and Young/Old remembered sets).
 #define HELIX_CARD_SHIFT 9
 #define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)
+
+// Three-state card byte encoding (formally verified in
+// HelixDeltaDemotion.lean/.tla and genmc/delta_demotion_dpor.c):
+// - CLEAN (0): clean card.
+// - DIRTY (1): written by the 2-instruction inline LLVM post-write barrier
+//   (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
+//   `memory_order_relaxed`), `HelixBarrier_MarkCardsRange`, and Phase 4.2/4.3b
+//   copies; carries BOTH Old->Young and unrouted Old->Old refs.
+// - YOUNG_ONLY (2): carried-over Old->Young card already demoted into future
+//   `groupRSets[dstG]`; scanned by Young GC (`!= 0`), skipped by subsequent
+//   Old Phase 4.3 groups (`!= DIRTY`). Installed strictly via
+//   `CAS(CLEAN -> YOUNG_ONLY)` so a concurrent mutator relaxed `store 1` is
+//   never downgraded and remains C11/LLVM-IR race-free.
+#define HELIX_CARD_CLEAN ((uint8_t)0U)
+#define HELIX_CARD_DIRTY ((uint8_t)1U)
+#define HELIX_CARD_YOUNG_ONLY ((uint8_t)2U)
+
+// Two-Gear parallel card-cursor quanta (formally verified via Brent's Theorem
+// in HelixWorkSpan.lean & Z3 SMT in scripts/check-helix-workspan.py):
+// - Fine Gear: 64 cards (32 KiB) bounds single-claim span S regardless of
+//   regionSize (256 KB .. 128 MB) or Humongous array span.
+// - Young CSet clear slice: 1024 cards (1 KiB memset) for fast zeroing.
+#define HELIX_CARD_FINE_BATCH ((size_t)64U)
+#define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)1024U)
+// Microarchitectural cache-line false-sharing invariants:
+// Card tables are 1 byte/card, so claiming fine batches in multiples of 64
+// cards aligns concurrent worker card-table writes to 64B cache-line
+// boundaries and prevents cross-worker MESI HITM bouncing.
+_Static_assert(
+    (HELIX_CARD_FINE_BATCH % 64U) == 0U,
+    "HELIX_CARD_FINE_BATCH must be a multiple of 64 cards (64B cache line)");
+_Static_assert(
+    (HELIX_CARD_CSET_CLEAR_BATCH % HELIX_CACHE_LINE_SIZE) == 0U,
+    "HELIX_CARD_CSET_CLEAR_BATCH must be a hardware cache-line multiple");
 
 // Live/Alloc bitmap granularity: 1 bit per 8 bytes = 1.56% of heap (Paper
 // Section 3.1).
@@ -131,13 +200,6 @@
 #define HELIX_SPAN_REP_MASK ((uint16_t)0x03FFU)
 
 // Group-wise reclamation parameters (per-cycle group cap and occupancy ratios).
-
-// Bitmask flags for scalanative_GC_helix_evac_active (field 0 of
-// HelixBarrierState). Fast paths check `evacActive != 0`, so zero LLVM IR
-// changes are required while allowing concurrent Young GC and Old Phase 4.
-#define HELIX_EVAC_FLAG_NONE 0U
-#define HELIX_EVAC_FLAG_YOUNG (1U << 0)
-#define HELIX_EVAC_FLAG_OLD (1U << 1)
 #define HELIX_MAX_GROUPS 16
 #define HELIX_DEFAULT_LIVE_THRESHOLD 0.85
 #define HELIX_DEFAULT_YOUNG_RATIO 0.85
@@ -167,15 +229,20 @@
 #define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 
 // Thread-local allocation buffers and SATB buffers.
+#define HELIX_TLAB_EMBEDDED_MIN_REFILL ((size_t)8 * 1024)
 #define HELIX_TLAB_MIN_REFILL ((size_t)16 * 1024)
 #define HELIX_TLAB_MAX_REFILL ((size_t)64 * 1024)
+#define HELIX_TLAB_SERVER_MAX_REFILL ((size_t)256 * 1024)
 #define HELIX_PLAB_MIN_SIZE ((size_t)4 * 1024)
 #define HELIX_PLAB_SIZE ((size_t)32 * 1024)
 #define HELIX_SATB_BUFFER_CAPACITY 256
 
-// Generational promotion policy: objects surviving this many young cycles
-// promote to old.
+// Generational promotion policy: baseline promotion age (and compact-heap cap),
+// plus dynamic tenuring bounds [1..8] for server heaps (> 32 MB, >= 64 regions)
+// to prevent premature promotion of queued Actor/virtual-thread messages.
 #define HELIX_PROMOTION_AGE 2
+#define HELIX_MIN_PROMOTION_AGE 1U
+#define HELIX_MAX_PROMOTION_AGE 8U
 
 // Maximum GC workers (including chasing mode burst workers).
 #define HELIX_MAX_GC_THREADS 64
@@ -183,8 +250,23 @@
 // Minimum free regions kept reserved for emergency copying/promotion.
 #define HELIX_MIN_FREE_RESERVE_REGIONS 2
 
+// Maximum contention-adaptive stripes per shared active region pool
+// (power of 2; starts at 1 for ultra-small/embedded heaps and auto-fissions
+// 1 -> 2 -> 4 under multi-core CAS contention on >=64-region heaps).
+#define HELIX_ACTIVE_REGION_STRIPES 4U
+
 static inline size_t Helix_AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
+
+// Hide cross-TU Helix runtime helpers from shared-library dynamic symbol
+// tables.
+#ifndef HELIX_INTERNAL
+#if defined(_WIN32)
+#define HELIX_INTERNAL
+#else
+#define HELIX_INTERNAL __attribute__((visibility("hidden")))
+#endif
+#endif
 
 #endif // HELIX_CONSTANTS_H

@@ -2,6 +2,7 @@ package scala.scalanative.runtime
 package monitor
 
 import scala.scalanative.annotation.{alwaysinline, nospecialize}
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics._
 
 /** The objects a thread holds through lightweight locks, in the order it first
@@ -164,16 +165,20 @@ private[runtime] object LockStack {
   /** Enough for the nesting of most programs, see `LockStack.grow`. */
   @alwaysinline def InitialCapacity = 8
 
-  /** The identity hash code of an object, the key of its monitor. Pins `obj`
-   *  for moving GCs (Helix, Sticky Immix) when a lock inflates so its
-   *  MonitorTable key remains invariant; uncontended lightweight locks never
-   *  reach here and keep their objects freely movable.
+  /** The identity hash code of an object, the key of its monitor. Under Helix
+   *  GC, uses the zero-pin 29-bit lock-word identity hash (preserved across
+   *  monitor state transitions by BasicMonitor) so monitor inflation never
+   *  permanently pins objects or regions; other moving GCs pin `obj` so its
+   *  address-derived MonitorTable key remains invariant.
    */
   @alwaysinline def hashOf(obj: Object): Int = {
     val ptr = castObjectToRawPtr(obj)
-    GC.pin(ptr)
-    val address = castRawPtrToLong(ptr)
-    (address ^ (address >>> 32)).toInt
+    if (LinktimeInfo.gc.isHelix) HelixRuntime.identityHashCodeAcquire(ptr)
+    else {
+      GC.pin(ptr)
+      val address = castRawPtrToLong(ptr)
+      (address ^ (address >>> 32)).toInt
+    }
   }
 
   @alwaysinline private def CacheBits = 3

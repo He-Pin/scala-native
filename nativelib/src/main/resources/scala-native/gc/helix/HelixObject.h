@@ -167,6 +167,32 @@ static inline bool HelixObject_IsIntrinsicPinned(const Rtti *rtti) {
     return false;
 }
 
+// True iff `rtti` is a primitive array (byte[]/char[]/int[]/long[]/etc.) that
+// holds zero managed references or conservative pointers. Evaluated in one
+// bitmask test on already-loaded `rtti->rt.flags` with zero pointer chases.
+static inline bool HelixObject_IsPointerFreeArray(const Rtti *rtti) {
+    return (rtti->rt.flags & (RTTI_FLAG_IS_ARRAY | RTTI_ARRAY_SCAN_MASK)) ==
+           RTTI_FLAG_IS_ARRAY;
+}
+
+// True iff `rtti` holds zero managed references, zero conservative raw pointer
+// fields, zero Weak/Soft/Phantom referent, and zero ObjectTracer hook. Covers
+// both primitive arrays and pure-value classes (boxed primitives, UUID,
+// pure-value case classes, primitive-only closures).
+static inline bool HelixObject_IsPointerFree(const Rtti *rtti) {
+    int32_t flags = rtti->rt.flags;
+    if (flags & RTTI_FLAG_IS_ARRAY) {
+        return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_NONE;
+    }
+    if ((flags & (RTTI_REFERENCE_KIND_MASK | RTTI_FLAG_HAS_OBJECT_TRACER)) !=
+        0) {
+        return false;
+    }
+    const int32_t *offsets = rtti->refFieldOffsets;
+    return offsets != NULL && offsets[0] == LAST_FIELD_OFFSET &&
+           offsets[1] == LAST_FIELD_OFFSET;
+}
+
 // Check if object requires conservative / ObjectTracer scanning tracked in
 // heap->specialObjects (BlobArrays and virtual-thread SuspendedStacks).
 static inline bool HelixObject_IsSpecialTracked(const Rtti *rtti) {

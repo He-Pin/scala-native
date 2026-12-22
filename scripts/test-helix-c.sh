@@ -20,8 +20,9 @@ esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
-OUT="$(mktemp "${TMPDIR:-/tmp}/helix_gc_test.XXXXXX")"
-trap 'rm -f "$OUT"' EXIT
+TMPWORK="$(mktemp -d "${TMPDIR:-/tmp}/helix_gc_test.XXXXXX")"
+OUT="$TMPWORK/helix_gc_test"
+trap 'rm -rf "$TMPWORK"' EXIT
 
 SAN_FLAGS=()
 RUN_PREFIX=()
@@ -69,5 +70,12 @@ done < <(
 
 echo "Building helix_gc_test ($MODE) with $CC..."
 "$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" "${SRCS[@]}" -lpthread -lm -o "$OUT"
+if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$OUT" >/dev/null 2>&1
+fi
 echo "Running helix_gc_test ($MODE)..."
-"${RUN_PREFIX[@]}" "$OUT"
+if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
+  "${RUN_PREFIX[@]}" "$OUT"
+else
+  "$OUT"
+fi
