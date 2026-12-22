@@ -36,16 +36,6 @@ static bool readU32(const uint8_t *base, size_t size, size_t *off,
     return true;
 }
 
-static bool readI32(const uint8_t *base, size_t size, size_t *off,
-                    int32_t *out) {
-    if (*off + 4 > size) {
-        return false;
-    }
-    memcpy(out, base + *off, 4);
-    *off += 4;
-    return true;
-}
-
 static bool readU64(const uint8_t *base, size_t size, size_t *off,
                     uint64_t *out) {
     if (*off + 8 > size) {
@@ -120,7 +110,9 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
     uint32_t totalFunctions = 0;
     uint32_t totalConstants = 0;
     size_t entryCount = 0;
-    size_t entryCap = (size >= 65536u) ? (size / 128u) : 0u;
+    bool entriesSorted = true;
+    uintptr_t prevReturnAddr = 0;
+    size_t entryCap = (size >= 65536u) ? (size / 96u) : 0u;
     HelixStackMapEntry *entries =
         (entryCap > 0) ? (HelixStackMapEntry *)malloc(
                              entryCap * sizeof(HelixStackMapEntry))
@@ -219,6 +211,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
 
         uint32_t funcIdx = 0;
         uint64_t funcRecRem = (numFunctions > 0) ? funcs[0].recordCount : 0;
+        uint32_t cachedPrologueFuncIdx = UINT32_MAX;
+        bool cachedFnFpAtTop = false;
 
         for (uint32_t r = 0; r < numRecords; r++) {
             while (funcIdx < numFunctions && funcRecRem == 0) {
@@ -275,22 +269,23 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                 locCap = newCap;
             }
 
+            size_t locBytes = (size_t)numLocs * 12u;
+            if (locBytes > size - off) {
+                free(locs);
+                free(entries);
+                free(funcs);
+                return false;
+            }
+            const uint8_t *locPtr = base + off;
+            off += locBytes;
             uint16_t lastBaseKeptIdx = HELIX_SM_NO_BASE;
-            for (uint16_t l = 0; l < numLocs; l++) {
-                uint8_t locType = 0, locRes0 = 0;
-                uint16_t locSize = 0, dwarfReg = 0, locRes1 = 0;
+            for (uint16_t l = 0; l < numLocs; l++, locPtr += 12u) {
+                uint8_t locType = locPtr[0];
+                uint16_t locSize = 0, dwarfReg = 0;
                 int32_t locOff = 0;
-                if (!readU8(base, size, &off, &locType) ||
-                    !readU8(base, size, &off, &locRes0) ||
-                    !readU16(base, size, &off, &locSize) ||
-                    !readU16(base, size, &off, &dwarfReg) ||
-                    !readU16(base, size, &off, &locRes1) ||
-                    !readI32(base, size, &off, &locOff)) {
-                    free(locs);
-                    free(entries);
-                    free(funcs);
-                    return false;
-                }
+                memcpy(&locSize, locPtr + 2u, 2u);
+                memcpy(&dwarfReg, locPtr + 4u, 2u);
+                memcpy(&locOff, locPtr + 8u, 4u);
                 if (l < 3 && locType != HELIX_SM_LOC_CONSTANT) {
                     headerAllConst = false;
                 }
@@ -367,8 +362,13 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
                 }
             }
 
+            uintptr_t retAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+            if (entryCount > 0 && retAddr < prevReturnAddr) {
+                entriesSorted = false;
+            }
+            prevReturnAddr = retAddr;
             HelixStackMapEntry *e = &entries[entryCount++];
-            e->returnAddr = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+            e->returnAddr = retAddr;
             e->stackSize = (fnStackSize <= UINT32_MAX) ? (uint32_t)fnStackSize : 0u;
             e->locOffset = (uint32_t)recLocStart;
             e->numLocations = keptLocs;
@@ -376,17 +376,27 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
 #if defined(__x86_64__) || defined(_M_X64)
             if (hasFpIndirect && textData != NULL && textSize >= 4u &&
                 fnStackSize >= sizeof(void *) && fnStackSize <= UINT32_MAX &&
-                (fnStackSize % sizeof(void *)) == 0 &&
-                (uintptr_t)fnAddr >= textVaddr &&
-                (uintptr_t)fnAddr - textVaddr + 4u <= textSize) {
-                const uint8_t *pro =
-                    textData + ((uintptr_t)fnAddr - textVaddr);
-                size_t avail = textSize - ((uintptr_t)fnAddr - textVaddr);
-                if ((pro[0] == 0x55 && pro[1] == 0x48 && pro[2] == 0x89 &&
-                     pro[3] == 0xe5) ||
-                    (avail >= 8u && pro[0] == 0xf3 && pro[1] == 0x0f &&
-                     pro[2] == 0x1e && pro[3] == 0xfa && pro[4] == 0x55 &&
-                     pro[5] == 0x48 && pro[6] == 0x89 && pro[7] == 0xe5)) {
+                (fnStackSize % sizeof(void *)) == 0) {
+                if (cachedPrologueFuncIdx != funcIdx) {
+                    cachedPrologueFuncIdx = funcIdx;
+                    cachedFnFpAtTop = false;
+                    if ((uintptr_t)fnAddr >= textVaddr &&
+                        (uintptr_t)fnAddr - textVaddr + 4u <= textSize) {
+                        const uint8_t *pro =
+                            textData + ((uintptr_t)fnAddr - textVaddr);
+                        size_t avail =
+                            textSize - ((uintptr_t)fnAddr - textVaddr);
+                        if ((pro[0] == 0x55 && pro[1] == 0x48 &&
+                             pro[2] == 0x89 && pro[3] == 0xe5) ||
+                            (avail >= 8u && pro[0] == 0xf3 && pro[1] == 0x0f &&
+                             pro[2] == 0x1e && pro[3] == 0xfa &&
+                             pro[4] == 0x55 && pro[5] == 0x48 &&
+                             pro[6] == 0x89 && pro[7] == 0xe5)) {
+                            cachedFnFpAtTop = true;
+                        }
+                    }
+                }
+                if (cachedFnFpAtTop) {
                     e->reserved |= HELIX_SM_ENTRY_FP_AT_TOP;
                 }
             }
@@ -395,6 +405,8 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
             (void)textData;
             (void)textVaddr;
             (void)textSize;
+            (void)cachedPrologueFuncIdx;
+            (void)cachedFnFpAtTop;
 #endif
 
             align8(&off);
@@ -423,7 +435,7 @@ static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
         align8(&off);
     }
 
-    if (entryCount > 1) {
+    if (entryCount > 1 && !entriesSorted) {
         qsort(entries, entryCount, sizeof(HelixStackMapEntry),
               compareEntryByReturnAddr);
     }
