@@ -100,6 +100,7 @@ typedef struct HelixYoungWorkerStats {
 
 typedef struct YoungSlotCtx {
     bool keepCardDirty;
+    bool keepOldDeltaDirty;
     bool markSlotCardDirectly;
     size_t lastDirtyCard;
     bool oldGcActive;

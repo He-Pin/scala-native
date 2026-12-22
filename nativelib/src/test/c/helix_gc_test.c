@@ -3039,6 +3039,7 @@ typedef struct CoRunMutatorArgs {
     _Atomic(uintptr_t) *sharedSlots;
     size_t slotCount;
     int tid;
+    uint64_t finalIters;
 } CoRunMutatorArgs;
 
 static void *coRunMutatorThread(void *raw) {
@@ -3066,6 +3067,7 @@ static void *coRunMutatorThread(void *raw) {
         scalanative_GC_yield();
         iter++;
     }
+    args->finalIters = iter;
     return NULL;
 }
 
@@ -3194,8 +3196,8 @@ static NOINLINE void test_corunning_young_during_old_phase1_mark(void) {
     scalanative_GC_helix_pin(curShared);
     _Atomic(uintptr_t) *sharedSlots = (_Atomic(uintptr_t) *)(curShared + 1);
     CoRunMutatorArgs mArgs[2] = {
-        {&stopFlag, sharedSlots, sharedSlotsCount, 1},
-        {&stopFlag, sharedSlots, sharedSlotsCount, 2},
+        {&stopFlag, sharedSlots, sharedSlotsCount, 1, 0ULL},
+        {&stopFlag, sharedSlots, sharedSlotsCount, 2, 0ULL},
     };
 
     pthread_t driverTh, mutTh[2];
@@ -3243,6 +3245,31 @@ static NOINLINE void test_corunning_young_during_old_phase1_mark(void) {
         TestNode *n = (TestNode *)helixLoadRef(&gSlots[i]);
         verifyNode(n, 21100000ULL + i);
     }
+
+    // Verify every non-NULL slot in sharedArr points into an active region
+    // with an intact TestNode header/magic/payload (catches dangling pointers
+    // if co-running Young->Old promotion dropped oldDeltaCards before Phase 4).
+    ArrayHeader *sharedCheck = (ArrayHeader *)helixLoadRef(&sharedRoot);
+    _Atomic(uintptr_t) *sCheckSlots = (_Atomic(uintptr_t) *)(sharedCheck + 1);
+    size_t sharedVerified = 0;
+    for (size_t i = 0; i < sharedSlotsCount; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&sCheckSlots[i]);
+        if (n == NULL)
+            continue;
+        assert(HelixHeap_ContainsPtr(&helixHeap, n));
+        uint32_t nr = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
+        HelixRegionState nst = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[nr].state, memory_order_acquire);
+        assert(!HelixRegion_IsInactiveState(nst));
+        bool inT1 = (n->id >= 22000000ULL &&
+                     n->id < 22000000ULL + mArgs[0].finalIters * 40ULL);
+        bool inT2 = (n->id >= 23000000ULL &&
+                     n->id < 23000000ULL + mArgs[1].finalIters * 40ULL);
+        assert((inT1 || inT2) && (n->id % 8ULL) == 0ULL);
+        verifyNode(n, n->id);
+        sharedVerified++;
+    }
+    assert(sharedVerified > 0);
 
     ArrayHeader *wrArr = (ArrayHeader *)helixLoadRef(&wrArrayRoot);
     _Atomic(uintptr_t) *wrSlots = (_Atomic(uintptr_t) *)(wrArr + 1);
@@ -5449,7 +5476,7 @@ static NOINLINE void test_fork_recovery_materializing_and_non_cset_0b11(void) {
         HelixBitmap_SetExclusiveRelaxed(
             &helixHeap.allocBitmap, HelixHeap_GranuleIndex(&helixHeap, ncBase));
         TestNode *holder = (TestNode *)(ncBase + sizeof(TestNode));
-        HelixObject_StoreHeaderRelaxed((Object *)holder, (uintptr_t)nodeRtti);
+        Object_SetRtti((Object *)holder, nodeRtti);
         holder->id = 66003;
         holder->next = NULL;
         atomic_store_explicit(&nonCsetRegion->top,
@@ -9275,6 +9302,239 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
            (unsigned long long)postFullSkip2);
 }
 
+// =============================================================================
+// Test 45: Young->Old Promotion from YOUNG_ONLY (2) Card Marks oldDeltaCards
+//          (Both Worker youngVisitSlot and Mutator LVB Self-Heal Paths)
+// =============================================================================
+static NOINLINE void test45_allocAndStoreNode(_Atomic(uintptr_t) *holderRoot,
+                                              size_t slotIdx, uint64_t nodeId) {
+    TestNode *n = allocNode(nodeId);
+    ArrayHeader *h = (ArrayHeader *)helixLoadRef(holderRoot);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(h + 1);
+    helixStoreRef(&slots[slotIdx], n);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static const uintptr_t TEST45_ADDR_MASK = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+
+static NOINLINE void test45_runPromoPaths(_Atomic(uintptr_t) *holderRoot,
+                                          size_t slotWorker, size_t slotQuiet,
+                                          size_t slotLvb,
+                                          uintptr_t *outMaskedWorker,
+                                          uintptr_t *outMaskedLvb) {
+    ArrayHeader *holderArr = (ArrayHeader *)helixLoadRef(holderRoot);
+    _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(holderArr + 1);
+    size_t cWorker =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[slotWorker]);
+    size_t cQuiet =
+        HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[slotQuiet]);
+    size_t cLvb = HelixHeap_CardIndex(&helixHeap, (uintptr_t)&hSlots[slotLvb]);
+    assert(cWorker != cQuiet && cQuiet != cLvb && cWorker != cLvb);
+
+    // 2. Path A (workerYoungEvac / youngVisitSlot):
+    //    Simulate an active Old GC cycle where both `cWorker` and `cQuiet`
+    //    were carried over as `HELIX_CARD_YOUNG_ONLY (2)` (NOT DIRTY) with
+    //    `oldDeltaCards == 0`. Run a co-running Young GC:
+    //    - `slotWorker` promotes age 1 -> Old and MUST mark
+    //      `oldDeltaCards[cWorker] == HELIX_CARD_DIRTY (1)`.
+    //    - `slotQuiet` evacuates age 0 -> Survivor (age 1) and MUST keep
+    //      `oldDeltaCards[cQuiet] == HELIX_CARD_CLEAN (0)` and
+    //      `cardTable[cQuiet] == HELIX_CARD_YOUNG_ONLY (2)`.
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    quiesceBgGcBegin();
+    size_t committedCards = HelixHeap_CommittedCards(&helixHeap);
+    memset(helixHeap.oldDeltaCards, 0, committedCards);
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cWorker],
+                          HELIX_CARD_YOUNG_ONLY, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cQuiet],
+                          HELIX_CARD_YOUNG_ONLY, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+    bool ranYoung = HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_seq_cst)) {
+        scalanative_GC_yield();
+        thread_yield();
+    }
+    assert(ranYoung);
+
+    TestNode *promotedW = (TestNode *)atomic_load_explicit(
+        &hSlots[slotWorker], memory_order_acquire);
+    uint32_t wR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)promotedW);
+    assert(atomic_load_explicit(&helixHeap.regions[wR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    verifyNode(promotedW, 450001ULL);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cWorker],
+               memory_order_acquire) == HELIX_CARD_DIRTY);
+
+    TestNode *survQ = (TestNode *)atomic_load_explicit(&hSlots[slotQuiet],
+                                                       memory_order_acquire);
+    uint32_t qR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)survQ);
+    assert(atomic_load_explicit(&helixHeap.regions[qR].state,
+                                memory_order_acquire) ==
+           HELIX_REGION_YOUNG_SURVIVOR);
+    assert(atomic_load_explicit(&helixHeap.regions[qR].age,
+                                memory_order_acquire) == 1U);
+    verifyNode(survQ, 450002ULL);
+    assert(atomic_load_explicit(
+               (_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cQuiet],
+               memory_order_acquire) == HELIX_CARD_CLEAN);
+    assert(
+        atomic_load_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cQuiet],
+                             memory_order_acquire) == HELIX_CARD_YOUNG_ONLY);
+
+    // 3. Path B (mutator LVB self-heal `helixLoadBarrierEvacSlow`):
+    //    Point `slotLvb` at age-1 Survivor `survQ`, clear `oldDeltaCards[cLvb]`
+    //    and set `cardTable[cLvb] = HELIX_CARD_YOUNG_ONLY`, arm `qR` as
+    //    `HELIX_CSET_YOUNG` while `oldGcActive == true`, and invoke the LVB.
+    //    LVB must promote `survQ` to Old, self-heal `slotLvb`, AND mark
+    //    `oldDeltaCards[cLvb] == HELIX_CARD_DIRTY (1)`.
+    atomic_store_explicit(&hSlots[slotQuiet], 0U, memory_order_release);
+    atomic_store_explicit(&hSlots[slotLvb], (uintptr_t)survQ,
+                          memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.cardTable[cLvb],
+                          HELIX_CARD_YOUNG_ONLY, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cLvb],
+                          HELIX_CARD_CLEAN, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[qR],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit(&helixHeap.evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
+                          HELIX_EVAC_NORMAL, memory_order_release);
+    atomic_fetch_or_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+        HELIX_EVAC_ACTIVE_YOUNG, memory_order_release);
+
+    TestNode *lvbPromoted = (TestNode *)scalanative_GC_helix_load_barrier(
+        (void *)survQ, (void *)&hSlots[slotLvb]);
+    assert(lvbPromoted != survQ);
+    assert((TestNode *)atomic_load_explicit(
+               &hSlots[slotLvb], memory_order_acquire) == lvbPromoted);
+    uint32_t lvbR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)lvbPromoted);
+    assert(atomic_load_explicit(&helixHeap.regions[lvbR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    verifyNode(lvbPromoted, 450002ULL);
+    assert(
+        atomic_load_explicit((_Atomic(uint8_t) *)&helixHeap.oldDeltaCards[cLvb],
+                             memory_order_acquire) == HELIX_CARD_DIRTY);
+
+    *outMaskedWorker = (uintptr_t)promotedW ^ TEST45_ADDR_MASK;
+    *outMaskedLvb = (uintptr_t)lvbPromoted ^ TEST45_ADDR_MASK;
+
+    // Clean up synthetic CSet/oldGcActive state and scrub the single forwarded
+    // shell in `qR` so no 0b11 header remains outside active evacuation.
+    atomic_fetch_and_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+        (uint8_t)~HELIX_EVAC_ACTIVE_YOUNG, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[qR],
+                          HELIX_CSET_NONE, memory_order_release);
+    HelixObject_StoreHeaderRelaxed((Object *)survQ, 0U);
+    HelixBitmap_ClearBitAtomic(
+        &helixHeap.allocBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)survQ));
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
+    HelixWorkQueue_Clear(&helixHeap.youngWeakRefQueue);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+}
+
+static NOINLINE void
+test_young_promo_from_young_only_card_marks_old_delta(void) {
+    printf("[Test 45] Young->Old Promotion from YOUNG_ONLY Card Marks "
+           "oldDeltaCards (Worker & LVB)...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+    uint8_t savedThresh = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_acquire);
+    uint8_t savedMaxPromo = helixHeap.maxPromotionAge;
+    uint32_t savedOldMin = atomic_load_explicit(&helixHeap.oldTriggerMinRegions,
+                                                memory_order_acquire);
+    helixHeap.maxPromotionAge = (uint8_t)HELIX_PROMOTION_AGE;
+    atomic_store_explicit(&helixHeap.tenuringThreshold,
+                          (uint8_t)HELIX_PROMOTION_AGE, memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    static _Atomic(uintptr_t) holderRoot;
+    atomic_store_explicit(&holderRoot, 0U, memory_order_release);
+    scalanative_GC_add_roots(&holderRoot, &holderRoot + 1);
+
+    const size_t cardStrideSlots = HELIX_CARD_SIZE / sizeof(uintptr_t);
+    const size_t slotWorker = 0U;
+    const size_t slotQuiet = cardStrideSlots;
+    const size_t slotLvb = cardStrideSlots * 2U;
+
+    // Allocate a permanently pinned Old holder spanning 3 distinct 512B cards.
+    {
+        ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, cardStrideSlots * 3U, sizeof(uintptr_t));
+        scalanative_GC_helix_pin(arr);
+        helixStoreRef(&holderRoot, arr);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    {
+        ArrayHeader *holderArr = (ArrayHeader *)helixLoadRef(&holderRoot);
+        uint32_t holderR =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)holderArr);
+        assert(atomic_load_explicit(&helixHeap.regions[holderR].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+    }
+
+    // 1. Place a Survivor (age 1) node in `slotWorker` and a fresh Eden
+    //    (age 0) node in `slotQuiet`.
+    test45_allocAndStoreNode(&holderRoot, slotWorker, 450001ULL);
+    scrubStackFrame();
+    HelixCollector_CollectYoung(&helixHeap, true);
+
+    test45_allocAndStoreNode(&holderRoot, slotQuiet, 450002ULL);
+    scrubStackFrame();
+
+    uintptr_t maskedWorkerAddr = 0U;
+    uintptr_t maskedLvbAddr = 0U;
+    test45_runPromoPaths(&holderRoot, slotWorker, slotQuiet, slotLvb,
+                         &maskedWorkerAddr, &maskedLvbAddr);
+
+    helixHeap.maxPromotionAge = savedMaxPromo;
+    atomic_store_explicit(&helixHeap.tenuringThreshold, savedThresh,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldTriggerMinRegions, savedOldMin,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    // End-to-end Old GC check: inner promo frame is popped & scrubbed so
+    // conservative stack scanning does NOT pin the sparse promoted Old
+    // regions; CollectOld must select, evacuate both promoted nodes to new
+    // addresses, and update both holder slots cleanly.
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    ArrayHeader *holderArr = (ArrayHeader *)helixLoadRef(&holderRoot);
+    _Atomic(uintptr_t) *hSlots = (_Atomic(uintptr_t) *)(holderArr + 1);
+    TestNode *afterW = (TestNode *)helixLoadRef(&hSlots[slotWorker]);
+    TestNode *afterLvb = (TestNode *)helixLoadRef(&hSlots[slotLvb]);
+    assert(((uintptr_t)afterW ^ TEST45_ADDR_MASK) != maskedWorkerAddr);
+    assert(((uintptr_t)afterLvb ^ TEST45_ADDR_MASK) != maskedLvbAddr);
+    verifyNode(afterW, 450001ULL);
+    verifyNode(afterLvb, 450002ULL);
+
+    helixStoreRef(&holderRoot, NULL);
+    scalanative_GC_remove_roots(&holderRoot, &holderRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (worker promo -> oldDelta=1, quiet Y->S -> oldDelta=0 & "
+           "card=2, LVB promo -> oldDelta=1)\n");
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -9357,6 +9617,7 @@ int main(void) {
     test_worker_slot_skew_oracle_and_cache_line_audit();
     test_phase4_delta_to_rset_demotion();
     test_stw_parallel_root_stealing_and_vt_young_clean_skip();
+    test_young_promo_from_young_only_card_marks_old_delta();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

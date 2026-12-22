@@ -139,12 +139,13 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         memory_order_relaxed);
 
     Object *resolved = (Object *)val;
+    bool youngCasWon = false;
     if (cset == HELIX_CSET_YOUNG) {
         resolved = helix_evacuateObjectImpl(heap, (Object *)val, ctx->youngPlab,
                                             ctx->oldPlab, ctx, false, NULL);
         if (resolved != (Object *)val) {
             uintptr_t expected = val;
-            atomic_compare_exchange_strong_explicit(
+            youngCasWon = atomic_compare_exchange_strong_explicit(
                 slot, &expected, (uintptr_t)resolved, memory_order_release,
                 memory_order_relaxed);
         }
@@ -190,6 +191,12 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         }
     }
 
+    // If a Young CSet target was promoted into Old during an active Old GC,
+    // record the source slot's card in `oldDeltaCards`: a carried-over
+    // `HELIX_CARD_YOUNG_ONLY (2)` snapshot card does not propagate to
+    // `oldDeltaCards` on its own, yet Phase 2 Grouping can select the freshly
+    // promoted Old region into a collection group whose Phase 4.3 update scan
+    // must visit this brand-new Old->Old edge.
     // If the resolved target still resides in Young/Survivor, keep the Old/
     // Pinned-Young card non-zero in the newly active cardTable. When an Old GC
     // is active, use `CAS(CLEAN -> YOUNG_ONLY)` so promoted/LVB objects keep
@@ -199,6 +206,28 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         uint32_t resRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
         HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
             &heap->regions[resRIdx].state, memory_order_relaxed);
+        if (UNLIKELY(youngCasWon && ctx->oldGcActive &&
+                     resSt == HELIX_REGION_OLD)) {
+            if (ctx->markSlotCardDirectly) {
+                if (HelixHeap_ContainsPtr(heap, (const void *)slot)) {
+                    uint32_t slotRIdx =
+                        HelixHeap_RegionIndex(heap, (uintptr_t)slot);
+                    HelixRegionState slotSt =
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[slotRIdx].state,
+                            memory_order_relaxed);
+                    if (slotSt != HELIX_REGION_YOUNG &&
+                        slotSt != HELIX_REGION_YOUNG_SURVIVOR) {
+                        size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
+                        atomic_store_explicit(
+                            (_Atomic(uint8_t) *)&heap->oldDeltaCards[sc],
+                            HELIX_CARD_DIRTY, memory_order_release);
+                    }
+                }
+            } else {
+                ctx->keepOldDeltaDirty = true;
+            }
+        }
         if (resSt == HELIX_REGION_YOUNG ||
             resSt == HELIX_REGION_YOUNG_SURVIVOR) {
             if (ctx->markSlotCardDirectly) {
@@ -449,6 +478,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         uintptr_t rangeEnd =
                             HelixHeap_AddrForCard(heap, runEnd);
                         YoungSlotCtx sctx = {false,
+                                             false,
                                              true,
                                              SIZE_MAX,
                                              oldActive,
@@ -517,6 +547,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             }
             YoungSlotCtx sctx = {false,
                                  false,
+                                 false,
                                  SIZE_MAX,
                                  oldActive,
                                  oldGroupActive,
@@ -531,6 +562,12 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                  oldPlab};
             scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                  HELIX_VISIT_YOUNG_CARD, youngVisitSlot, &sctx);
+            if (UNLIKELY(sctx.keepOldDeltaDirty && st != HELIX_REGION_YOUNG &&
+                         st != HELIX_REGION_YOUNG_SURVIVOR)) {
+                atomic_store_explicit(
+                    (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                    HELIX_CARD_DIRTY, memory_order_release);
+            }
             if (sctx.keepCardDirty) {
                 if (UNLIKELY(oldActive)) {
                     // Preserve Old->Young without re-arming Old Phase 4.3
@@ -564,6 +601,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         bool objNeedsCard = (objSt == HELIX_REGION_OLD ||
                              objSt == HELIX_REGION_HUMONGOUS_START);
         YoungSlotCtx sctx = {false,
+                             false,
                              objNeedsCard,
                              SIZE_MAX,
                              oldActive,
@@ -620,6 +658,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 }
                 YoungSlotCtx sctx = {false,
                                      false,
+                                     false,
                                      SIZE_MAX,
                                      oldActive,
                                      oldGroupActive,
@@ -635,6 +674,13 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                      HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
                                      &sctx);
+                if (UNLIKELY(sctx.keepOldDeltaDirty &&
+                             st != HELIX_REGION_YOUNG &&
+                             st != HELIX_REGION_YOUNG_SURVIVOR)) {
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[c],
+                        HELIX_CARD_DIRTY, memory_order_release);
+                }
                 if (sctx.keepCardDirty) {
                     if (UNLIKELY(oldActive)) {
                         HelixBarrier_MarkCardYoungOnly(heap->cardTable, c);
@@ -657,6 +703,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             bool objNeedsCard = (objSt == HELIX_REGION_OLD ||
                                  objSt == HELIX_REGION_HUMONGOUS_START);
             YoungSlotCtx sctx = {false,
+                                 false,
                                  objNeedsCard,
                                  SIZE_MAX,
                                  oldActive,

@@ -218,6 +218,8 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         return;
 
     uint32_t targetRIdx = HelixHeap_RegionIndex(heap, val);
+    if (UNLIKELY(targetRIdx >= HelixHeap_CommittedRegions(heap)))
+        return;
     HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
         &heap->regions[targetRIdx].state, memory_order_relaxed);
 
@@ -225,9 +227,8 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         // Fast Old-to-Old/Young-to-Old path: Old objects never move during
         // Phase 1 Mark, so zero ResolveForwarded / header dereference is needed
         // for either marking or CRDT piggybacking.
-        if (targetRIdx < HelixHeap_CommittedRegions(heap) &&
-            val < atomic_load_explicit(&heap->regions[targetRIdx].tams,
-                                       memory_order_relaxed)) {
+        if (val < atomic_load_explicit(&heap->regions[targetRIdx].tams,
+                                       memory_order_acquire)) {
             if (UNLIKELY(atomic_load_explicit(
                              &heap->regions[targetRIdx].bitmapState,
                              memory_order_acquire) != HELIX_BM_FULL)) {
@@ -244,6 +245,16 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
             size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
             HelixCRDT_Record(&heap->crdt, srcCard, targetRIdx);
         }
+        return;
+    }
+
+    // SATB Allocate-Black: non-OLD objects at or above TAMS (or in inactive
+    // regions) are implicitly live and may belong to active mutator TLABs.
+    // Never dereference post-TAMS headers (matching helix_markObjectLive);
+    // co-running Young->Old promotions mark oldDeltaCards directly.
+    if (HelixRegion_IsInactiveState(targetSt) ||
+        val >= atomic_load_explicit(&heap->regions[targetRIdx].tams,
+                                    memory_order_acquire)) {
         return;
     }
 

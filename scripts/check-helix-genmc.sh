@@ -122,6 +122,27 @@ for model in $GENMC_MODELS; do
     echo "  [Self-Test PASS] $k -> rejected broken model ($err_line)"
   done
 
+  # Independent Gate A self-test for delta_demotion_dpor.c LVB-only omission:
+  # keeps CAS(0->2) & youngVisitSlot intact and omits ONLY mutator LVB's
+  # `oldDeltaCardsPromo = DIRTY`, proving GenMC catches the LVB-win race
+  # independently under both RC11 and ARMv8.
+  set +e
+  promo_out="$(run_genmc "$model" "delta_demotion_dpor.c" -DHELIX_GENMC_BROKEN_PROMO_MODEL=1 2>&1)"
+  promo_rc=$?
+  set -e
+  if [[ "$promo_rc" -eq 0 ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: delta_demotion_dpor.c with BROKEN_PROMO_MODEL unexpectedly PASSED!" >&2
+    echo "$promo_out" >&2
+    exit 1
+  fi
+  promo_err="$(printf '%s\n' "$promo_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Error: Deadlock!|Error: Liveness|Assertion violation:" || true)"
+  if [[ -z "$promo_err" ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: delta_demotion_dpor.c (BROKEN_PROMO_MODEL) failed without a recognized GenMC safety/race error (rc=$promo_rc)!" >&2
+    echo "$promo_out" >&2
+    exit 1
+  fi
+  echo "  [Self-Test PASS] delta_demotion_dpor.c (LVB promo-only) -> rejected broken model ($promo_err)"
+
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do

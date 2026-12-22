@@ -23,6 +23,15 @@ scan-elimination proof for Helix GC's multi-group Phase 4 card demotion:
 - `cG0` / `g0Pinned` / `g0Exists`
     ↔ `HELIX_CSET_OLD` region emergency/permanently pinned mid-Group 0, rescued
       and marked in `oldDeltaCards` at `Finish-Group-0 STW`
+- `cPromo` / `youngPromoteToG1InPreG0`
+    ↔ Non-Group Old card starting as `YOUNG_ONLY (2)` whose `HELIX_CSET_YOUNG`
+      target is promoted into a fresh Old region (later grouped into Group 1)
+      during a co-running pre-G0 Young GC via `youngVisitSlot` (`HelixYoungGC.c`)
+      or mutator LVB `helixLoadBarrierEvacSlow` (`HelixBarrier.c`), explicitly
+      marking `oldDeltaCards[cPromo] = dirty`. Restricted to `preG0` because
+      `HelixOldEvac.c` resets `activeOldCopyPool` strictly before Phase 2
+      `HelixGrouping_ConstructGroups` freezes Group 1 membership, so any
+      post-`Init-Group-0` promotion lands in an ungrouped Old region (`groupId = -1`).
 - `mutatorWriteG1NewDuringG1`
     ↔ Mutator stores during Group 1 active phase obeying the LVB To-Space
       invariant (`Init-Group-1 STW` pins conservative roots & arms
@@ -32,9 +41,9 @@ scan-elimination proof for Helix GC's multi-group Phase 4 card demotion:
 1. `casDemote_preserves_dirty_order1` / `casDemote_preserves_dirty_order2` —
    `CAS(0 -> 2)` racing with mutator relaxed `store 1` ALWAYS yields `1` (`dirty`).
 2. `Inv1_NoDanglingFutureGroup` — every live edge targeting Group 1 (`toG1Old`)
-   in `cMut`, rescued `cG0`, or evacuated Group-0 To-Space `cG0To` is always
-   covered by `groupRSet1` or an unconsumed dirty/delta card until Group 1
-   updates it, so reclaiming Group 1 leaves ZERO dangling pointers.
+   in `cMut`, `cPromo`, rescued `cG0`, or evacuated Group-0 To-Space `cG0To` is
+   always covered by `groupRSet1` or an unconsumed dirty/delta card until
+   Group 1 updates it, so reclaiming Group 1 leaves ZERO dangling pointers.
 3. `Inv2_CrossGenYoungPreserved` — persistent Old→Young card `cYoung` is NEVER
    lost (`!= clean` in `cardTable ∨ cardSnapshot ∨ oldGroupCardSnapshot ∨
    oldGroupDrainCards` in every reachable state).
@@ -52,6 +61,12 @@ scan-elimination proof for Helix GC's multi-group Phase 4 card demotion:
    to `groupRSet1`), mid-`g0Active` mutator write, preemptive mid-`g0Active`
    YGC, mid-`g1Active` To-Space mutator write + preemptive mid-`g1Active` YGC,
    and Group 1 completion with zero dangling pointers and `g1ScannedCYoung = false`.
+9. `delta_demotion_young_promo_witness` &
+   `broken_young_promo_without_oldDelta_violates_inv1` — positive witness
+   proving `cPromo` promotes into Group 1 from `YOUNG_ONLY (2)`, demotes into
+   `groupRSet1`, updates to `toG1New`, and leaves `cardTable .cPromo = .clean`
+   while `g1ScannedCYoung = false`; paired with a constructive counterexample
+   proving omitting `oldDeltaCards .cPromo := true` violates `Inv1_NoDanglingFutureGroup`.
 -/
 
 namespace HelixDeltaDemotion
@@ -93,7 +108,7 @@ theorem casDemote_quiet_youngOnly :
 /-! ## 2. Multi-Group Phase 4 + Preemptive Young GC State Machine -/
 
 inductive CardId where
-  | cYoung | cMut | cG0 | cG0To
+  | cYoung | cMut | cG0 | cG0To | cPromo
   deriving DecidableEq, Repr
 
 inductive Phase where
@@ -156,12 +171,17 @@ def isCoveredForG1 (s : State) (c : CardId) : Prop :=
 def Inv1_NoDanglingFutureGroup (s : State) : Prop :=
   (s.g1Reclaimed = true →
     s.slotRef .cMut ≠ .toG1Old ∧
+    s.slotRef .cPromo ≠ .toG1Old ∧
     (s.g0Exists = true → s.slotRef .cG0 ≠ .toG1Old) ∧
     (s.g0ToCreated = true → s.slotRef .cG0To ≠ .toG1Old)) ∧
   (s.slotRef .cMut = .toG1Old →
     (s.phase = .g1Active ∧ s.g1Scanned = true → False) ∧
     (s.phase ≠ .g1Merge ∧ s.phase ≠ .done) ∧
     isCoveredForG1 s .cMut) ∧
+  (s.slotRef .cPromo = .toG1Old →
+    (s.phase = .g1Active ∧ s.g1Scanned = true → False) ∧
+    (s.phase ≠ .g1Merge ∧ s.phase ≠ .done) ∧
+    isCoveredForG1 s .cPromo) ∧
   (s.g0Exists = true → s.slotRef .cG0 = .toG1Old →
     (s.phase = .g1Active ∧ s.g1Scanned = true → False) ∧
     (s.phase ≠ .g1Merge ∧ s.phase ≠ .done) ∧
@@ -211,6 +231,7 @@ def initState : State where
     | _    => .none
   cardTable            := fun c => match c with
     | .cYoung => .dirty
+    | .cPromo => .youngOnly
     | _       => .clean
   cardSnapshot         := fun _ => .clean
   oldGroupCardSnapshot := fun _ => .clean
@@ -240,7 +261,8 @@ structure IndInv (s : State) : Prop where
   -- `oldGroupCardSnapshot`, or `oldGroupDeltaSnap` (never relying solely on
   -- post-Init-G1 `cardTable`/`cardSnapshot`/`oldDeltaCards`).
   g1ActiveCoveredDirect : s.phase = .g1Active →
-                          ∀ c, (c = .cMut ∨ (c = .cG0 ∧ s.g0Exists = true) ∨
+                          ∀ c, (c = .cMut ∨ c = .cPromo ∨
+                                (c = .cG0 ∧ s.g0Exists = true) ∨
                                 (c = .cG0To ∧ s.g0ToCreated = true)) →
                                s.slotRef c = .toG1Old →
                                s.g1Scanned = false ∧
@@ -319,7 +341,7 @@ inductive Step : State → State → Prop where
       Step s { s with
         g0Scanned  := true
         groupRSet1 := fun c =>
-          if (c = .cMut ∨ c = .cG0To) ∧
+          if (c = .cMut ∨ c = .cG0To ∨ c = .cPromo) ∧
              (s.oldGroupCardSnapshot c = .dirty ∨ s.oldGroupDeltaSnap c = true) ∧
              s.slotRef c = .toG1Old
           then true
@@ -359,6 +381,13 @@ inductive Step : State → State → Prop where
         ygcActive    := true
         cardTable    := s.cardSnapshot
         cardSnapshot := s.cardTable }
+
+  | youngPromoteToG1InPreG0 (s : State)
+      (hPh : s.phase = .preG0) (hY : s.ygcActive = true)
+      (hNone : s.slotRef .cPromo = .none) :
+      Step s { s with
+        slotRef       := updC s.slotRef .cPromo .toG1Old
+        oldDeltaCards := updC s.oldDeltaCards .cPromo true }
 
   | youngEvacAndFinish (s : State)
       (hY : s.ygcActive = true) :
@@ -437,7 +466,8 @@ private theorem casDemote_eq_dirty_of_dirty {v : CardVal} (hv : v = .dirty) :
 
 private theorem init_indInv : IndInv initState where
   inv1 := by
-    refine ⟨(by intro h; cases h), ?_, ?_, ?_⟩
+    refine ⟨(by intro h; cases h), ?_, ?_, ?_, ?_⟩
+    · intro h; simp [initState] at h
     · intro h; simp [initState] at h
     · intro _ _
       refine ⟨(by intro ⟨h, _⟩; cases h), ⟨by decide, by decide⟩, ?_⟩
@@ -496,18 +526,21 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedM0 := fun hc => by simpa [updC] using h.cYoungDemotedM0 hc
       cYoungDemotedBG := fun hc => by simpa [updC] using h.cYoungDemotedBG hc
       cYoungDemotedG1 := fun hc => absurd hc hNotG1 }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro _
         refine ⟨fun ⟨hg1, _⟩ => absurd hg1 hNotG1, hNotDone, ?_⟩
         exact Or.inr (Or.inl (by simp [updC]))
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 (by simpa [updC] using hPr)
+        exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
       · intro hg0 hr0
-        have hOrig := h.inv1.2.2.1 hg0 (by simpa [updC] using hr0)
+        have hOrig := h.inv1.2.2.2.1 hg0 (by simpa [updC] using hr0)
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with hAct | hCov
         · exact Or.inl hAct
         · exact Or.inr (cov_lift_updCardTable (by decide) hCov)
       · intro hg0To hrTo
-        have hOrig := h.inv1.2.2.2 hg0To (by simpa [updC] using hrTo)
+        have hOrig := h.inv1.2.2.2.2 hg0To (by simpa [updC] using hrTo)
         exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
     · rcases h.inv2 with h1 | h2 | h3 | h4
       · exact Or.inl (by simp [updC, h1])
@@ -527,24 +560,28 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       inv4 := h.inv4
       cYoungNoG1Ref := by simp [updC, h.cYoungNoG1Ref]
       g1ActiveCoveredDirect := fun hp c hC hRef => by
-        rcases hC with rfl | ⟨rfl, hg0⟩ | ⟨rfl, hg0To⟩
+        rcases hC with rfl | rfl | ⟨rfl, hg0⟩ | ⟨rfl, hg0To⟩
         · simp [updC] at hRef
-        · exact h.g1ActiveCoveredDirect hp .cG0 (Or.inr (Or.inl ⟨rfl, hg0⟩)) (by simpa [updC] using hRef)
-        · exact h.g1ActiveCoveredDirect hp .cG0To (Or.inr (Or.inr ⟨rfl, hg0To⟩)) (by simpa [updC] using hRef)
+        · exact h.g1ActiveCoveredDirect hp .cPromo (Or.inr (Or.inl rfl)) (by simpa [updC] using hRef)
+        · exact h.g1ActiveCoveredDirect hp .cG0 (Or.inr (Or.inr (Or.inl ⟨rfl, hg0⟩))) (by simpa [updC] using hRef)
+        · exact h.g1ActiveCoveredDirect hp .cG0To (Or.inr (Or.inr (Or.inr ⟨rfl, hg0To⟩))) (by simpa [updC] using hRef)
       cYoungDemotedG0 := fun hc => by rw [hPh] at hc; cases hc
       cYoungDemotedM0 := fun hc => by rw [hPh] at hc; cases hc
       cYoungDemotedBG := fun hc => by rw [hPh] at hc; cases hc
       cYoungDemotedG1 := fun hp => by simpa [updC] using h.cYoungDemotedG1 hp }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut; simp [updC] at hMut
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 (by simpa [updC] using hPr)
+        exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
       · intro hg0 hr0
-        have hOrig := h.inv1.2.2.1 hg0 (by simpa [updC] using hr0)
+        have hOrig := h.inv1.2.2.2.1 hg0 (by simpa [updC] using hr0)
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with hAct | hCov
         · exact Or.inl hAct
         · exact Or.inr (cov_lift_updCardTable (by decide) hCov)
       · intro hg0To hrTo
-        have hOrig := h.inv1.2.2.2 hg0To (by simpa [updC] using hrTo)
+        have hOrig := h.inv1.2.2.2.2 hg0To (by simpa [updC] using hrTo)
         exact ⟨hOrig.1, hOrig.2.1, cov_lift_updCardTable (by decide) hOrig.2.2⟩
     · rcases h.inv2 with h1 | h2 | h3 | h4
       · exact Or.inl (by simp [updC, h1])
@@ -576,7 +613,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedM0 := by intro hc; cases hc
       cYoungDemotedBG := by intro hc; cases hc
       cYoungDemotedG1 := by intro hc; cases hc }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hCov := (h.inv1.2.1 hMut).2.2
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
@@ -588,10 +625,21 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, Or.inr h5⟩)))))
         · rw [hPh] at hp; cases hp
         · rw [hPh] at hp; cases hp
+      · intro hPr
+        have hCov := (h.inv1.2.2.1 hPr).2.2
+        refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
+        rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨hp, _⟩ | ⟨hp, _⟩
+        · exact Or.inl h1
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, Or.inl h2⟩)))))
+        · rw [hSnapC .cPromo] at h3; cases h3
+        · rw [hIdle.2.1 .cPromo] at h4; cases h4
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, rfl, Or.inr h5⟩)))))
+        · rw [hPh] at hp; cases hp
+        · rw [hPh] at hp; cases hp
       · intro _ _
         exact ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, Or.inl rfl⟩
       · intro hg0To hrTo
-        have hCov := (h.inv1.2.2.2 hg0To hrTo).2.2
+        have hCov := (h.inv1.2.2.2.2 hg0To hrTo).2.2
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
         rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨hp, _⟩ | ⟨hp, _⟩
         · exact Or.inl h1
@@ -621,9 +669,23 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungNoG1Ref := by simp [updC, h.cYoungNoG1Ref]
       g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc
       cYoungDemotedG1 := fun hc => by rw [hPh] at hc; cases hc }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hOrig := h.inv1.2.1 (by simpa [updC] using hMut)
+        refine ⟨hOrig.1, hOrig.2.1, ?_⟩
+        rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | ⟨hp, hs, h6⟩ | ⟨hp, _⟩
+        · exact Or.inl h1
+        · exact Or.inr (Or.inl h2)
+        · exact Or.inr (Or.inr (Or.inl h3))
+        · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨hp, hs, by
+            rcases h6 with ha | hb
+            · exact Or.inl (by simp [updC, ha])
+            · exact Or.inr hb⟩)))))
+        · rw [hPh] at hp; cases hp
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 (by simpa [updC] using hPr)
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | ⟨hp, hs, h6⟩ | ⟨hp, _⟩
         · exact Or.inl h1
@@ -663,7 +725,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       inv1 := ?_
       cYoungNoRSet1 := by simp [h.cYoungNoRSet1]
       g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hCov := (h.inv1.2.1 hMut).2.2
         refine ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
@@ -676,11 +738,23 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
         · exact Or.inl (by dsimp only at hMut; rcases h6 with h6 | h6 <;> simp [h6, hMut])
         · rw [hPh] at hp; cases hp
+      · intro hPr
+        have hCov := (h.inv1.2.2.1 hPr).2.2
+        refine ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
+                ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, ?_⟩
+        rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨_, _, h6⟩ | ⟨hp, _⟩
+        · exact Or.inl (by simp [h1])
+        · exact Or.inr (Or.inl h2)
+        · rw [hSnapC .cPromo] at h3; cases h3
+        · rw [hDrainC .cPromo] at h4; cases h4
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
+        · exact Or.inl (by dsimp only at hPr; rcases h6 with h6 | h6 <;> simp [h6, hPr])
+        · rw [hPh] at hp; cases hp
       · intro _ _
         exact ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
                ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, Or.inl hPh⟩
       · intro hg0To hrTo
-        have hCov := (h.inv1.2.2.2 hg0To hrTo).2.2
+        have hCov := (h.inv1.2.2.2.2 hg0To hrTo).2.2
         refine ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
                 ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, ?_⟩
         rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨_, _, h6⟩ | ⟨hp, _⟩
@@ -718,7 +792,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
          (by dsimp only; cases hp : s.g0Pinned <;> simp [updC, hDemG0.2.2])⟩
       cYoungDemotedBG := by intro hc; cases hc
       cYoungDemotedG1 := by intro hc; cases hc }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hCov := (h.inv1.2.1 hMut).2.2
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
@@ -730,12 +804,23 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by cases s.g0Pinned <;> simp [updC, h5])))))
         · rw [hScan] at hS; cases hS
         · rw [hPh] at hp; cases hp
+      · intro hPr
+        have hCov := (h.inv1.2.2.1 hPr).2.2
+        refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
+        rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨_, hS, _⟩ | ⟨hp, _⟩
+        · exact Or.inl h1
+        · exact Or.inr (Or.inr (Or.inr (Or.inl h2)))
+        · rw [hSnapC .cPromo] at h3; cases h3
+        · rw [hDrainC .cPromo] at h4; cases h4
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by cases s.g0Pinned <;> simp [updC, h5])))))
+        · rw [hScan] at hS; cases hS
+        · rw [hPh] at hp; cases hp
       · intro hg0 _
         dsimp only at hg0
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
         exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by dsimp only; simp [hg0, updC]))))))
       · intro hg0To hrTo
-        have hCov := (h.inv1.2.2.2 hg0To hrTo).2.2
+        have hCov := (h.inv1.2.2.2.2 hg0To hrTo).2.2
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
         rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨_, hS, _⟩ | ⟨hp, _⟩
         · exact Or.inl h1
@@ -784,7 +869,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
          hDemM0.2.1,
          (by simp [hDemM0.2.2.2, hDrainYNotDirty])⟩
       cYoungDemotedG1 := by intro hc; cases hc }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hCov := (h.inv1.2.1 hMut).2.2
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
@@ -796,8 +881,19 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
         · rw [hPh] at hp; cases hp
         · rw [hPh] at hp; cases hp
+      · intro hPr
+        have hCov := (h.inv1.2.2.1 hPr).2.2
+        refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
+        rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨hp, _⟩ | ⟨hp, _⟩
+        · exact Or.inl h1
+        · exact Or.inr (Or.inl (by dsimp only; split; exact casDemote_eq_dirty_of_dirty h2; exact h2))
+        · rw [hSnapC .cPromo] at h3; cases h3
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h4])))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
+        · rw [hPh] at hp; cases hp
+        · rw [hPh] at hp; cases hp
       · intro hg0 hr0
-        have hOrig := h.inv1.2.2.1 hg0 hr0
+        have hOrig := h.inv1.2.2.2.1 hg0 hr0
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, Or.inr ?_⟩
         rcases hOrig.2.2 with hAct | hCov
         · rw [hPh] at hAct; cases hAct
@@ -810,7 +906,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
           · rw [hPh] at hp; cases hp
           · rw [hPh] at hp; cases hp
       · intro hg0To hrTo
-        have hCov := (h.inv1.2.2.2 hg0To hrTo).2.2
+        have hCov := (h.inv1.2.2.2.2 hg0To hrTo).2.2
         refine ⟨(by intro ⟨hc, _⟩; cases hc), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
         rcases hCov with h1 | h2 | h3 | h4 | h5 | ⟨hp, _⟩ | ⟨hp, _⟩
         · exact Or.inl h1
@@ -850,7 +946,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungDemotedG1 := fun hp =>
         let hd := h.cYoungDemotedG1 hp
         ⟨(by dsimp only; rw [hSnapC .cYoung]; decide), hd.1, hd.2.2.1, hd.2.2.2.1, hd.2.2.2.2⟩ }
-    · refine ⟨h.inv1.1, ?_, ?_, ?_⟩
+    · refine ⟨h.inv1.1, ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hOrig := h.inv1.2.1 hMut
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
@@ -862,8 +958,19 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 hPr
+        refine ⟨hOrig.1, hOrig.2.1, ?_⟩
+        rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
+        · exact Or.inl h1
+        · exact Or.inr (Or.inr (Or.inl h2))
+        · rw [hSnapC .cPromo] at h3; cases h3
+        · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h5))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
       · intro hg0 hr0
-        have hOrig := h.inv1.2.2.1 hg0 hr0
+        have hOrig := h.inv1.2.2.2.1 hg0 hr0
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with hAct | hCov
         · exact Or.inl hAct
@@ -877,7 +984,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
             · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
             · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7))))))
       · intro hg0To hrTo
-        have hOrig := h.inv1.2.2.2 hg0To hrTo
+        have hOrig := h.inv1.2.2.2.2 hg0To hrTo
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
         · exact Or.inl h1
@@ -892,6 +999,50 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       · rw [hSnapC .cYoung] at h2; cases h2
       · exact Or.inr (Or.inr (Or.inl h3))
       · exact Or.inr (Or.inr (Or.inr h4))
+
+  | youngPromoteToG1InPreG0 hPh hY _ =>
+    have hNoRecl : s.g1Reclaimed = false := by
+      cases hr : s.g1Reclaimed with
+      | false => rfl
+      | true => rcases h.g1ReclPhase hr with h1 | h1 <;> (rw [hPh] at h1; cases h1)
+    have liftOldDelta : ∀ c, c ≠ .cPromo → isCoveredForG1 s c →
+        isCoveredForG1 { s with
+          slotRef := updC s.slotRef .cPromo .toG1Old
+          oldDeltaCards := updC s.oldDeltaCards .cPromo true } c := by
+      intro c hNe hCov
+      rcases hCov with h1 | h2 | h3 | h4 | h5 | h6 | h7
+      · exact Or.inl h1
+      · exact Or.inr (Or.inl h2)
+      · exact Or.inr (Or.inr (Or.inl h3))
+      · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [updC, hNe, h5])))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
+    refine { h with
+      inv1 := ?_
+      cYoungNoG1Ref := by simp [updC, h.cYoungNoG1Ref]
+      g1ActiveCoveredDirect := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG0 := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedM0 := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedBG := fun hc => by rw [hPh] at hc; cases hc
+      cYoungDemotedG1 := fun hc => by rw [hPh] at hc; cases hc }
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
+      · intro hMut
+        have hOrig := h.inv1.2.1 (by simpa [updC] using hMut)
+        exact ⟨hOrig.1, hOrig.2.1, liftOldDelta .cMut (by decide) hOrig.2.2⟩
+      · intro _
+        refine ⟨(by intro ⟨hc, _⟩; rw [hPh] at hc; cases hc),
+                ⟨(by rw [hPh]; decide), (by rw [hPh]; decide)⟩, ?_⟩
+        exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [updC])))))
+      · intro hg0 hr0
+        have hOrig := h.inv1.2.2.2.1 hg0 (by simpa [updC] using hr0)
+        refine ⟨hOrig.1, hOrig.2.1, ?_⟩
+        rcases hOrig.2.2 with hAct | hCov
+        · exact Or.inl hAct
+        · exact Or.inr (liftOldDelta .cG0 (by decide) hCov)
+      · intro hg0To hrTo
+        have hOrig := h.inv1.2.2.2.2 hg0To (by simpa [updC] using hrTo)
+        exact ⟨hOrig.1, hOrig.2.1, liftOldDelta .cG0To (by decide) hOrig.2.2⟩
 
   | youngEvacAndFinish hY =>
     have hPh := h.ygcOnlyAllowed hY
@@ -932,7 +1083,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
          hd.2.2.1,
          hd.2.2.2.1,
          (by dsimp only; simp [hd.2.2.2.2, hSY])⟩ }
-    · refine ⟨h.inv1.1, ?_, ?_, ?_⟩
+    · refine ⟨h.inv1.1, ?_, ?_, ?_, ?_⟩
       · intro hMut
         have hOrig := h.inv1.2.1 hMut
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
@@ -944,8 +1095,19 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
+      · intro hPr
+        have hOrig := h.inv1.2.2.1 hPr
+        refine ⟨hOrig.1, hOrig.2.1, ?_⟩
+        rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
+        · exact Or.inl h1
+        · exact Or.inr (Or.inl (by simp [updC, h2]))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h3])))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inl h4)))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by simp [h5])))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7)))))
       · intro hg0 hr0
-        have hOrig := h.inv1.2.2.1 hg0 hr0
+        have hOrig := h.inv1.2.2.2.1 hg0 hr0
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with hAct | hCov
         · exact Or.inl hAct
@@ -959,7 +1121,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
             · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl h6)))))
             · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr h7))))))
       · intro hg0To hrTo
-        have hOrig := h.inv1.2.2.2 hg0To hrTo
+        have hOrig := h.inv1.2.2.2.2 hg0To hrTo
         refine ⟨hOrig.1, hOrig.2.1, ?_⟩
         rcases hOrig.2.2 with h1 | h2 | h3 | h4 | h5 | h6 | h7
         · exact Or.inl h1
@@ -1000,12 +1162,13 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       ygcOnlyAllowed := by intro hc; rw [hY] at hc; cases hc
       g1ActiveCoveredDirect := fun _ c hC hRef => by
         refine ⟨rfl, ?_⟩
-        rcases hC with rfl | ⟨rfl, hg0⟩ | ⟨rfl, hg0To⟩
+        rcases hC with rfl | rfl | ⟨rfl, hg0⟩ | ⟨rfl, hg0To⟩
         · exact hDirectOfCov .cMut (h.inv1.2.1 hRef).2.2
-        · rcases (h.inv1.2.2.1 hg0 hRef).2.2 with hAct | hCov
+        · exact hDirectOfCov .cPromo (h.inv1.2.2.1 hRef).2.2
+        · rcases (h.inv1.2.2.2.1 hg0 hRef).2.2 with hAct | hCov
           · rw [hPh] at hAct; cases hAct
           · exact hDirectOfCov .cG0 hCov
-        · exact hDirectOfCov .cG0To (h.inv1.2.2.2 hg0To hRef).2.2
+        · exact hDirectOfCov .cG0To (h.inv1.2.2.2.2 hg0To hRef).2.2
       cYoungDemotedG0 := by intro hc; cases hc
       cYoungDemotedM0 := by intro hc; cases hc
       cYoungDemotedBG := by intro hc; cases hc
@@ -1013,16 +1176,22 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
         ⟨(by dsimp only; rw [hIdle.1 .cYoung]; decide),
          (by dsimp only; rw [hSnapC .cYoung]; decide),
          hDemBG.1, hDemBG.2.2, hIdle.2.2 .cYoung⟩ }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut
         refine ⟨(by intro ⟨_, hs⟩; cases hs), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
         rcases hDirectOfCov .cMut (h.inv1.2.1 hMut).2.2 with h1 | h2 | h5
         · exact Or.inl h1
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inl h2⟩)))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inr h5⟩)))))
+      · intro hPr
+        refine ⟨(by intro ⟨_, hs⟩; cases hs), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
+        rcases hDirectOfCov .cPromo (h.inv1.2.2.1 hPr).2.2 with h1 | h2 | h5
+        · exact Or.inl h1
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inl h2⟩)))))
+        · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inr h5⟩)))))
       · intro hg0 hr0
         refine ⟨(by intro ⟨_, hs⟩; cases hs), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, Or.inr ?_⟩
-        rcases (h.inv1.2.2.1 hg0 hr0).2.2 with hAct | hCov
+        rcases (h.inv1.2.2.2.1 hg0 hr0).2.2 with hAct | hCov
         · rw [hPh] at hAct; cases hAct
         · rcases hDirectOfCov .cG0 hCov with h1 | h2 | h5
           · exact Or.inl h1
@@ -1030,7 +1199,7 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
           · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inr h5⟩)))))
       · intro hg0To hrTo
         refine ⟨(by intro ⟨_, hs⟩; cases hs), ⟨(by intro hc; cases hc), (by intro hc; cases hc)⟩, ?_⟩
-        rcases hDirectOfCov .cG0To (h.inv1.2.2.2 hg0To hrTo).2.2 with h1 | h2 | h5
+        rcases hDirectOfCov .cG0To (h.inv1.2.2.2.2 hg0To hrTo).2.2 with h1 | h2 | h5
         · exact Or.inl h1
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inl h2⟩)))))
         · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨rfl, rfl, Or.inr h5⟩)))))
@@ -1064,7 +1233,8 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       · simp [h2]
       · simp [h3]
     have hCleared : ∀ c,
-        (c = .cMut ∨ (c = .cG0 ∧ s.g0Exists = true) ∨ (c = .cG0To ∧ s.g0ToCreated = true)) →
+        (c = .cMut ∨ c = .cPromo ∨
+         (c = .cG0 ∧ s.g0Exists = true) ∨ (c = .cG0To ∧ s.g0ToCreated = true)) →
         (if (s.groupRSet1 c || s.oldGroupCardSnapshot c == .dirty || s.oldGroupDeltaSnap c) &&
             s.slotRef c == .toG1Old
          then RefState.toG1New else s.slotRef c) ≠ .toG1Old := by
@@ -1084,22 +1254,25 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
       cYoungNoG1Ref := by dsimp only; simp [hYNotScanned, h.cYoungNoG1Ref]
       g1ActiveCoveredDirect := fun _ c hC hRef =>
         absurd hRef (hCleared c hC) }
-    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_⟩
+    · refine ⟨(by intro hr; rw [hNoRecl] at hr; cases hr), ?_, ?_, ?_, ?_⟩
       · intro hMut; exact absurd hMut (hCleared .cMut (Or.inl rfl))
-      · intro hg0 hr0; exact absurd hr0 (hCleared .cG0 (Or.inr (Or.inl ⟨rfl, hg0⟩)))
-      · intro hg0To hrTo; exact absurd hrTo (hCleared .cG0To (Or.inr (Or.inr ⟨rfl, hg0To⟩)))
+      · intro hPr; exact absurd hPr (hCleared .cPromo (Or.inr (Or.inl rfl)))
+      · intro hg0 hr0; exact absurd hr0 (hCleared .cG0 (Or.inr (Or.inr (Or.inl ⟨rfl, hg0⟩))))
+      · intro hg0To hrTo; exact absurd hrTo (hCleared .cG0To (Or.inr (Or.inr (Or.inr ⟨rfl, hg0To⟩))))
 
   | finishGroup1STW hPh hY hScan =>
     have hSnapC := h.inv3.1 hY
     have hDrainC := h.inv3.2.2 (Or.inr hPh)
     have hNoMutOld : s.slotRef .cMut ≠ .toG1Old := fun hm => (h.inv1.2.1 hm).1 ⟨hPh, hScan⟩
+    have hNoPromoOld : s.slotRef .cPromo ≠ .toG1Old := fun hp => (h.inv1.2.2.1 hp).1 ⟨hPh, hScan⟩
     have hNoG0Old : s.g0Exists = true → s.slotRef .cG0 ≠ .toG1Old :=
-      fun hg0 hr0 => (h.inv1.2.2.1 hg0 hr0).1 ⟨hPh, hScan⟩
+      fun hg0 hr0 => (h.inv1.2.2.2.1 hg0 hr0).1 ⟨hPh, hScan⟩
     have hNoG0ToOld : s.g0ToCreated = true → s.slotRef .cG0To ≠ .toG1Old :=
-      fun hg0To hrTo => (h.inv1.2.2.2 hg0To hrTo).1 ⟨hPh, hScan⟩
+      fun hg0To hrTo => (h.inv1.2.2.2.2 hg0To hrTo).1 ⟨hPh, hScan⟩
     refine { h with
-      inv1 := ⟨fun _ => ⟨hNoMutOld, hNoG0Old, hNoG0ToOld⟩,
+      inv1 := ⟨fun _ => ⟨hNoMutOld, hNoPromoOld, hNoG0Old, hNoG0ToOld⟩,
                fun hm => absurd hm hNoMutOld,
+               fun hp => absurd hp hNoPromoOld,
                fun hg0 hr0 => absurd hr0 (hNoG0Old hg0),
                fun hg0To hrTo => absurd hrTo (hNoG0ToOld hg0To)⟩
       inv2 := ?_
@@ -1123,13 +1296,15 @@ theorem step_preserves_indInv {s s' : State} (h : IndInv s) (hStep : Step s s') 
   | mergeCardsAfterG1 hPh hY =>
     have hSnapC := h.inv3.1 hY
     have hNoMutOld : s.slotRef .cMut ≠ .toG1Old := fun hm => (h.inv1.2.1 hm).2.1.1 hPh
+    have hNoPromoOld : s.slotRef .cPromo ≠ .toG1Old := fun hp => (h.inv1.2.2.1 hp).2.1.1 hPh
     have hNoG0Old : s.g0Exists = true → s.slotRef .cG0 ≠ .toG1Old :=
-      fun hg0 hr0 => (h.inv1.2.2.1 hg0 hr0).2.1.1 hPh
+      fun hg0 hr0 => (h.inv1.2.2.2.1 hg0 hr0).2.1.1 hPh
     have hNoG0ToOld : s.g0ToCreated = true → s.slotRef .cG0To ≠ .toG1Old :=
-      fun hg0To hrTo => (h.inv1.2.2.2 hg0To hrTo).2.1.1 hPh
+      fun hg0To hrTo => (h.inv1.2.2.2.2 hg0To hrTo).2.1.1 hPh
     refine { h with
-      inv1 := ⟨fun _ => ⟨hNoMutOld, hNoG0Old, hNoG0ToOld⟩,
+      inv1 := ⟨fun _ => ⟨hNoMutOld, hNoPromoOld, hNoG0Old, hNoG0ToOld⟩,
                fun hm => absurd hm hNoMutOld,
+               fun hp => absurd hp hNoPromoOld,
                fun hg0 hr0 => absurd hr0 (hNoG0Old hg0),
                fun hg0To hrTo => absurd hrTo (hNoG0ToOld hg0To)⟩
       inv2 := ?_
@@ -1234,5 +1409,115 @@ theorem delta_demotion_nonpinned_preempt_ygc_witness :
   have r14 := Reachable.step r13 (Step.finishGroup1STW _ rfl rfl rfl)
   have r15 := Reachable.step r14 (Step.mergeCardsAfterG1 _ rfl rfl)
   exact ⟨_, r15, rfl, rfl, rfl, rfl, (by decide), (by decide), (by decide), (by decide)⟩
+
+/-- Witness 3 (Co-running Young->Old Promotion from a `YOUNG_ONLY (2)` Card):
+    1. `cPromo` starts in `PRE_G0` with `cardTable[cPromo] = youngOnly` and
+       `oldDeltaCards[cPromo] = false`.
+    2. Co-running Young GC starts (`youngInitSTW`: `cardSnapshot[cPromo] = youngOnly`).
+    3. `youngPromoteToG1InPreG0` (modeling `youngVisitSlot` or LVB
+       `helixLoadBarrierEvacSlow`) promotes the Young target to a fresh Old
+       region grouped into Group 1 and marks `oldDeltaCards[cPromo] = true`.
+    4. `youngEvacAndFinish` clears `cardSnapshot`.
+    5. `Init-G0` swaps `oldDeltaCards -> oldGroupDeltaSnap`; Phase 4.2 evacuates
+       Group 0; Phase 4.3 demotes `cPromo -> groupRSet1`.
+    6. Group 1 updates `cPromo` to `toG1New` while skipping quiet `cYoung`
+       (`g1ScannedCYoung = false`) -> Done! -/
+theorem delta_demotion_young_promo_witness :
+    ∃ s : State,
+      Reachable s ∧
+      s.phase = .done ∧
+      s.g1Reclaimed = true ∧
+      s.slotRef .cPromo = .toG1New ∧
+      s.groupRSet1 .cPromo = true ∧
+      s.cardTable .cPromo = .clean ∧
+      s.g1ScannedCYoung = false ∧
+      s.cardTable .cYoung = .youngOnly := by
+  have r0 := Reachable.init
+  have r1 := Reachable.step r0 (Step.youngInitSTW _ (Or.inl rfl) rfl)
+  have r2 := Reachable.step r1 (Step.youngPromoteToG1InPreG0 _ rfl rfl rfl)
+  have r3 := Reachable.step r2 (Step.youngEvacAndFinish _ rfl)
+  have r4 := Reachable.step r3 (Step.initGroup0STW _ rfl rfl)
+  have r5 := Reachable.step r4 (Step.group0EvacCopy _ rfl rfl rfl rfl)
+  have r6 := Reachable.step r5 (Step.group0UpdateAndDemote _ rfl rfl rfl (Or.inr rfl))
+  have r7 := Reachable.step r6 (Step.finishGroup0STW _ rfl rfl rfl)
+  have r8 := Reachable.step r7 (Step.mergeCardsAfterG0 _ rfl rfl)
+  have r9 := Reachable.step r8 (Step.initGroup1STW _ rfl rfl)
+  have r10 := Reachable.step r9 (Step.group1UpdateRefs _ rfl rfl rfl)
+  have r11 := Reachable.step r10 (Step.finishGroup1STW _ rfl rfl rfl)
+  have r12 := Reachable.step r11 (Step.mergeCardsAfterG1 _ rfl rfl)
+  exact ⟨_, r12, rfl, rfl, (by decide), (by decide), (by decide), (by decide), (by decide)⟩
+
+/-- Constructive Negative Counterexample (Regression Proof for Test 21 Bug):
+    If a co-running Young->Old promotion from a `youngOnly (2)` card omits
+    marking `oldDeltaCards[cPromo] := true`, the exact same Group 0 -> Group 1
+    schedule finishes reclaiming Group 1 while `slotRef .cPromo = .toG1Old`
+    (violating `Inv1_NoDanglingFutureGroup` with a live dangling pointer!). -/
+theorem broken_young_promo_without_oldDelta_violates_inv1 :
+    let s1 : State := { initState with
+      ygcActive    := true
+      cardTable    := initState.cardSnapshot
+      cardSnapshot := initState.cardTable }
+    -- BROKEN transition: promotes `cPromo -> toG1Old` WITHOUT setting `oldDeltaCards .cPromo := true`
+    let s2 : State := { s1 with slotRef := updC s1.slotRef .cPromo .toG1Old }
+    let s3 : State := { s2 with
+      ygcActive     := false
+      oldDeltaCards := fun c => s2.oldDeltaCards c || (s2.cardSnapshot c == CardVal.dirty)
+      cardTable     := updC s2.cardTable .cYoung (casDemoteYoungOnly (s2.cardTable .cYoung))
+      cardSnapshot  := fun _ => .clean }
+    let s4 : State := { s3 with
+      phase                := .g0Active
+      g0Scanned            := false
+      cardTable            := s3.oldGroupCardSnapshot
+      oldGroupCardSnapshot := s3.cardTable
+      oldDeltaCards        := s3.oldGroupDeltaSnap
+      oldGroupDeltaSnap    := s3.oldDeltaCards }
+    let s5 : State := { s4 with
+      g0ToCreated          := true
+      slotRef              := updC s4.slotRef .cG0To (s4.slotRef .cG0)
+      oldGroupCardSnapshot := updC s4.oldGroupCardSnapshot .cG0To .dirty }
+    let s6 : State := { s5 with
+      g0Scanned  := true
+      groupRSet1 := fun c =>
+        if (c = CardId.cMut ∨ c = CardId.cG0To ∨ c = CardId.cPromo) ∧
+           (s5.oldGroupCardSnapshot c = CardVal.dirty ∨ s5.oldGroupDeltaSnap c = true) ∧
+           s5.slotRef c = RefState.toG1Old
+        then true else s5.groupRSet1 c }
+    let s7 : State := { s6 with
+      phase              := .g0Merge
+      cardTable          := s6.oldGroupDrainCards
+      oldGroupDrainCards := s6.cardTable
+      g0Exists           := s6.g0Pinned }
+    let s8 : State := { s7 with
+      phase                := .betweenG0G1
+      cardTable            := fun c =>
+        if (s7.oldGroupDrainCards c).isNonZero || (s7.oldGroupCardSnapshot c).isNonZero
+        then casDemoteYoungOnly (s7.cardTable c) else s7.cardTable c
+      oldDeltaCards        := fun c => s7.oldDeltaCards c || (s7.oldGroupDrainCards c == CardVal.dirty)
+      oldGroupDrainCards   := fun _ => .clean
+      oldGroupCardSnapshot := fun _ => .clean
+      oldGroupDeltaSnap    := fun _ => false }
+    let s9 : State := { s8 with
+      phase                := .g1Active
+      g1Scanned            := false
+      cardTable            := s8.oldGroupCardSnapshot
+      oldGroupCardSnapshot := s8.cardTable
+      oldDeltaCards        := s8.oldGroupDeltaSnap
+      oldGroupDeltaSnap    := s8.oldDeltaCards }
+    let s10 : State := { s9 with
+      g1Scanned := true
+      slotRef   := fun c =>
+        if (s9.groupRSet1 c || s9.oldGroupCardSnapshot c == CardVal.dirty || s9.oldGroupDeltaSnap c) &&
+           s9.slotRef c == RefState.toG1Old
+        then .toG1New else s9.slotRef c }
+    let s11 : State := { s10 with
+      phase              := .g1Merge
+      g1Reclaimed        := true
+      cardTable          := s10.oldGroupDrainCards
+      oldGroupDrainCards := s10.cardTable }
+    ¬ Inv1_NoDanglingFutureGroup s11 := by
+  intro s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 hInv
+  have hNoDangling : s11.slotRef .cPromo ≠ .toG1Old := (hInv.1 rfl).2.1
+  have hDangling : s11.slotRef .cPromo = .toG1Old := by decide
+  exact hNoDangling hDangling
 
 end HelixDeltaDemotion
