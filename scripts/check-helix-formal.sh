@@ -21,13 +21,15 @@ while [[ $# -gt 0 ]]; do
       cat <<'USAGE'
 Usage: scripts/check-helix-formal.sh [--quick | --lean-only]
 
-Verifies Helix GC's 4-layer formal safety & quantitative Work-Span gates:
-  1. Lean 4.19.0 unbounded inductive safety proof (HelixConcurrentGC.lean, zero sorry)
+Verifies Helix GC's 5-layer formal safety & quantitative verification gates:
+  1. Lean 4.19.0 unbounded inductive safety proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, zero sorry)
   2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
   3. Z3 SMT adversarial topology counterexample search & 5-topology simulator (check-helix-workspan.py)
-  4. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
+  4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
+  5. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
      - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
+     - HelixPinRescue.tla (pin-aware Full STW sweep, recycled gaps & anti-thrashing)
 
 Environment overrides:
   LEAN_BIN         Path to Lean 4 binary
@@ -56,6 +58,7 @@ PIN_TLA_SPEC="$FORMAL_DIR/HelixPinRescue.tla"
 PIN_TLA_CFG="$FORMAL_DIR/HelixPinRescue.cfg"
 PIN_LEAN_SPEC="$FORMAL_DIR/HelixPinRescue.lean"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
+PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 
 # --- Locate Lean 4.19.0 ---
 if [[ -z "${LEAN_BIN:-}" ]]; then
@@ -74,7 +77,7 @@ if [[ -z "${LEAN_BIN:-}" || ! -x "$LEAN_BIN" ]]; then
   exit 1
 fi
 
-echo "=== [1/4] Lean 4 Unbounded Safety Proof (HelixConcurrentGC.lean) ==="
+echo "=== [1/5] Lean 4 Unbounded Safety Proof (HelixConcurrentGC.lean) ==="
 "$LEAN_BIN" --version
 "$LEAN_BIN" "$LEAN_SPEC"
 
@@ -97,7 +100,7 @@ if echo "$AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Le
 fi
 echo "Lean 4 safety proof PASSED (zero sorry, constructive Core/Std axioms only)."
 
-echo "=== [2/4] Lean 4 Unbounded Work-Span Brent Proof (HelixWorkSpan.lean) ==="
+echo "=== [2/5] Lean 4 Unbounded Work-Span Brent Proof (HelixWorkSpan.lean) ==="
 "$LEAN_BIN" "$WS_LEAN_SPEC"
 
 WS_AXIOM_OUT="$(
@@ -120,7 +123,7 @@ if echo "$WS_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool
 fi
 echo "Lean 4 Work-Span Brent proof PASSED (zero sorry, constructive Core/Std axioms only)."
 
-echo "=== [2b/4] Lean 4 Unbounded Pin-Rescue & Recycled-Gap Proof (HelixPinRescue.lean) ==="
+echo "=== [2b/5] Lean 4 Unbounded Pin-Rescue & Recycled-Gap Proof (HelixPinRescue.lean) ==="
 "$LEAN_BIN" "$PIN_LEAN_SPEC"
 
 PIN_AXIOM_OUT="$(
@@ -151,8 +154,20 @@ if [[ "$MODE" == "lean-only" ]]; then
   exit 0
 fi
 
-echo "=== [3/4] Z3 SMT Adversarial Topology & 5-Topology Simulator ==="
-python3 "$WS_PY_GATE"
+FORMAL_PY="$ROOT/target/Debug/formal-tools/z3-venv/bin/python"
+if [[ ! -x "$FORMAL_PY" ]]; then
+  FORMAL_PY="python3"
+fi
+
+echo "=== [3/5] Z3 SMT Adversarial Topology & 5-Topology Simulator ==="
+"$FORMAL_PY" "$WS_PY_GATE"
+
+echo "=== [4/5] Layer 5 Pacing & Grouping DES + Hypothesis Fuzzer ==="
+if [[ "$MODE" == "quick" ]]; then
+  "$FORMAL_PY" "$PACING_PY_GATE" --quick
+else
+  "$FORMAL_PY" "$PACING_PY_GATE"
+fi
 
 # --- Check Java >= 21 for Apalache 0.63.0 ---
 if ! command -v java >/dev/null 2>&1; then
@@ -188,7 +203,7 @@ mkdir -p "$OUT_BASE"
 RUN_DIR="$(mktemp -d "$OUT_BASE/apalache.XXXXXX")"
 trap 'rm -rf "$RUN_DIR"' EXIT
 
-echo "=== [4a/4] Apalache Symbolic Safety Check (Java $JAVA_MAJOR, length=$APALACHE_LENGTH) ==="
+echo "=== [5a/5] Apalache Symbolic Safety Check (Java $JAVA_MAJOR, length=$APALACHE_LENGTH) ==="
 "$APALACHE_BIN" version
 "$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/typecheck" "$TLA_SPEC"
 "$APALACHE_BIN" check \
@@ -199,7 +214,7 @@ echo "=== [4a/4] Apalache Symbolic Safety Check (Java $JAVA_MAJOR, length=$APALA
   "$TLA_SPEC"
 
 if [[ "$MODE" == "quick" ]]; then
-  echo "=== [4b/4] Apalache Deep Randomized Simulation (length=24, max-run=40) ==="
+  echo "=== [5b/5] Apalache Deep Randomized Simulation (length=24, max-run=40) ==="
   "$APALACHE_BIN" simulate \
     --out-dir="$RUN_DIR/simulate" \
     --config="$TLA_CFG" \
@@ -209,7 +224,7 @@ if [[ "$MODE" == "quick" ]]; then
     "$TLA_SPEC"
 fi
 
-echo "=== [4c/4] Apalache Quantitative Min-Time-Advance Work-Span Check (length=$WORKSPAN_LENGTH) ==="
+echo "=== [5c/5] Apalache Quantitative Min-Time-Advance Work-Span Check (length=$WORKSPAN_LENGTH) ==="
 "$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/ws-typecheck" "$WS_TLA_SPEC"
 "$APALACHE_BIN" check \
   --out-dir="$RUN_DIR/ws-check" \
@@ -218,7 +233,7 @@ echo "=== [4c/4] Apalache Quantitative Min-Time-Advance Work-Span Check (length=
   --length="$WORKSPAN_LENGTH" \
   "$WS_TLA_SPEC"
 
-echo "=== [4d/4] Apalache Symbolic Pin-Rescue & Recycled-Gap Check (length=$APALACHE_LENGTH) ==="
+echo "=== [5d/5] Apalache Symbolic Pin-Rescue & Recycled-Gap Check (length=$APALACHE_LENGTH) ==="
 "$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/pin-typecheck" "$PIN_TLA_SPEC"
 "$APALACHE_BIN" check \
   --out-dir="$RUN_DIR/pin-check" \
@@ -228,7 +243,7 @@ echo "=== [4d/4] Apalache Symbolic Pin-Rescue & Recycled-Gap Check (length=$APAL
   "$PIN_TLA_SPEC"
 
 if [[ "$MODE" == "quick" ]]; then
-  echo "=== [4e/4] Apalache Randomized Pin-Rescue Simulation (length=20, max-run=30) ==="
+  echo "=== [5e/5] Apalache Randomized Pin-Rescue Simulation (length=20, max-run=30) ==="
   "$APALACHE_BIN" simulate \
     --out-dir="$RUN_DIR/pin-simulate" \
     --config="$PIN_TLA_CFG" \
@@ -238,4 +253,4 @@ if [[ "$MODE" == "quick" ]]; then
     "$PIN_TLA_SPEC"
 fi
 
-echo "ALL HELIX GC FORMAL SAFETY & QUANTITATIVE WORK-SPAN CHECKS PASSED."
+echo "ALL HELIX GC 5-LAYER FORMAL SAFETY & QUANTITATIVE WORK-SPAN/PACING CHECKS PASSED."
