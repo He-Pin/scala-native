@@ -684,9 +684,45 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
 #endif
                                 uint32_t nLocs = rec->numLocations;
                                 if (nLocs > 0) {
+                                    // Pre-check that every recorded root location
+                                    // in this frame is resolvable without framePtr
+                                    // or missing callee-saved register slots (e.g.
+                                    // RBP-indirect slots when framePtr == 0). If
+                                    // any location is unresolvable, break BEFORE
+                                    // advancing preciseSpanEnd so this frame and
+                                    // its callers fall back to conservative scan
+                                    // instead of silently dropping live roots.
+                                    const HelixStackMapLocation *checkLoc =
+                                        &spLocs[rec->locOffset];
+                                    bool hasUnresolvedLoc = false;
+                                    for (uint32_t li = 0; li < nLocs; li++) {
+                                        if (checkLoc[li].locType ==
+                                            HELIX_SM_LOC_INDIRECT) {
+                                            if (checkLoc[li].dwarfRegNum !=
+                                                HELIX_SM_SP_REG) {
+                                                hasUnresolvedLoc = true;
+                                                break;
+                                            }
+                                        } else if (checkLoc[li].locType ==
+                                                   HELIX_SM_LOC_REGISTER) {
+                                            uint16_t reg =
+                                                checkLoc[li].dwarfRegNum;
+                                            if (reg >= HELIX_SM_CALLEE_SAVED_REGS ||
+                                                calleeSavedSlot[reg] == NULL) {
+                                                hasUnresolvedLoc = true;
+                                                break;
+                                            }
+                                        } else {
+                                            hasUnresolvedLoc = true;
+                                            break;
+                                        }
+                                    }
+                                    if (hasUnresolvedLoc) {
+                                        break;
+                                    }
                                     if (spYoungFast) {
                                         const HelixStackMapLocation *baseLoc =
-                                            &spLocs[rec->locOffset];
+                                            checkLoc;
                                         for (uint32_t li = 0; li < nLocs; li++) {
                                             void **slot = NULL;
                                             if (baseLoc[li].locType ==
