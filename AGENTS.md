@@ -9,6 +9,7 @@
 - **32-bit Compile Guard**: Every Helix GC C file under `nativelib/src/main/resources/scala-native/gc/helix/` must begin with `#include <stdint.h>` followed by `#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)` and pass 32-bit syntax audit (`clang -fsyntax-only -target i386-unknown-linux-gnu ...`).
 - **ABI & Layout Invariants**: Preserve `sizeof(HelixRegion) == 64` and `HelixBarrierState` struct layout matching `Lower.scala`. Keep the modular Helix C layout (`HelixYoungGC.c`, `HelixOldMark.c`, `HelixOldEvac.c`, `HelixWorkers.c`, `HelixCollectorInternal.h`).
 - **Commit Hygiene**: Use MMR format (`Motivation / Modification / Result`), one logical change per commit, zero AI/`Co-authored-by` trailers, no force-push, and never push to `origin` unless explicitly instructed.
+- **Mandatory Pre-Commit Adversarial Review (`qodercli`)**: Before EVERY `git commit`, MUST run an independent adversarial code review of the full staged/unstaged diff using `qodercli` (e.g., `qodercli -p --no-session-persistence ...`), inspect every finding critically with `file:line` evidence, fix all valid correctness/concurrency/performance/edge-case defects, re-run verification gates, and re-review until clean. Never commit without passing the `qodercli` adversarial review gate.
 
 ---
 
@@ -19,10 +20,11 @@ Qualitative formal proofs (standard Lean safety invariants and non-deterministic
 Any change touching Helix GC concurrency protocols, barriers, card/region parallel cursors, work queues, preemption, or scheduling **must pass all 4 layers** before landing:
 
 ### Layer 1 — Qualitative Concurrency Safety (Unbounded Lean 4 + Apalache TLA+)
-- **Lean 4.19.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.lean`)**:
+- **Lean 4.19.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.lean` & `HelixPinRescue.lean`)**:
   - Core/Std library only (no `Mathlib`, no external Lake network deps), zero `sorry`, verified by `#print axioms` (rejecting `sorryAx`, `Classical.choice`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
-  - Must preserve the 5 safety invariants: `Inv1_NoDangling`, `Inv2_CrossGenDirtyCards`, `Inv3_PreemptReclaimIsolation`, `Inv4_DualDomainIsolation`, `Inv5_NoDeadlockProgress`.
-- **Apalache 0.63.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.tla` + `.cfg`)**:
+  - `HelixConcurrentGC.lean` must preserve the 5 concurrency safety invariants: `Inv1_NoDangling`, `Inv2_CrossGenDirtyCards`, `Inv3_PreemptReclaimIsolation`, `Inv4_DualDomainIsolation`, `Inv5_NoDeadlockProgress`.
+  - `HelixPinRescue.lean` must preserve the 29-bit `lockWord` monitor identity hash ABI proofs, unbounded 512B-aligned recycled-gap disjointness & `tams == top` guard proofs, 8 pin-rescue safety & anti-thrashing invariants (`Inv1..Inv8_NoProactiveGapThrashing`), and unbounded amortized progress theorem (`amortized_gaps_consumed_before_proactive_gc`).
+- **Apalache 0.63.0 (`nativelib/src/test/formal/helix/HelixConcurrentGC.tla` + `HelixPinRescue.tla` + `.cfg`)**:
   - Full Snowcat `@type:` annotations on all constants, variables, and operators; verified with `typecheck` + `check` (+ `simulate` in `--quick` mode) on Java 21+.
 
 ### Layer 2 — Quantitative Work-Span / Brent's Theorem Proofs (Lean 4 + Virtual-Clock TLA+)
@@ -66,3 +68,16 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 - Lean `4.19.0`: `target/Debug/formal-tools/lean-extract/lean-4.19.0-*/bin/lean`
 - Apalache `0.63.0` (requires Java 21+): `target/Debug/formal-tools/apalache-extract/apalache-0.63.0/bin/apalache-mc`
 - Z3 Python venv: `target/Debug/formal-tools/z3-venv/bin/python`
+
+---
+
+## 3. Mandatory Pre-Commit Adversarial Review Gate (`qodercli`)
+
+Before **every** `git commit`, run an adversarial review using `/Users/hepin/.local/bin/qodercli` (non-interactive `-p --no-session-persistence`) against the current diff and modified files:
+
+```bash
+qodercli -p --no-session-persistence --permission-mode dont_ask \
+  "Perform a ruthless adversarial code review of the current git diff in this repository. Focus on concurrency races, memory ordering, GC barriers/pinning/safepoints, ABI/32-bit guards, performance regressions/thrashing, and edge cases. Cite exact file:line evidence for every real defect."
+```
+
+- Every credible blocker/defect flagged by `qodercli` must be fixed (or disproved with concrete `file:line` / test / formal proof evidence), followed by re-running the affected verification gates (`check-helix-formal.sh`, `test-helix-c.sh`, `check-lint.sh`) and a confirming pass before creating the commit.
