@@ -482,19 +482,18 @@ void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
 }
 
 void HelixHeap_EnterChasingMode(HelixHeap *heap) {
-    bool prev = atomic_exchange_explicit(&heap->chasingMode, true,
-                                         memory_order_acq_rel);
     // On-demand burst: ensure all chasing worker threads exist outside STW.
     HelixHeap_EnsureWorkersForTask(heap, true);
-    if (!prev) {
-        GC_LOG_DEBUG("Helix GC: entering chasing mode (%d -> %d threads)",
-                     heap->normalGcThreads, heap->chasingGcThreads);
-    }
     int availHelpers =
         atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire);
+    // Serialize chasingMode transitions with HelixHeap_LeaveChasingMode under
+    // workerLock so an exiting mutator cannot clear chasingMode concurrently
+    // with a newly stalled mutator entering it.
+    helix_mutex_lock(&heap->workerLock);
+    bool prev = atomic_exchange_explicit(&heap->chasingMode, true,
+                                         memory_order_acq_rel);
     // Wake idle workers immediately if a parallel task is currently running,
     // staying within the active task's Roofline useful-thread ceiling.
-    helix_mutex_lock(&heap->workerLock);
     if (heap->activeTask != HELIX_TASK_NONE) {
         int cappedHelpers = availHelpers;
         if (cappedHelpers > heap->maxTargetWorkersForTask) {
@@ -506,10 +505,19 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap) {
         }
     }
     helix_mutex_unlock(&heap->workerLock);
+    if (!prev) {
+        GC_LOG_DEBUG("Helix GC: entering chasing mode (%d -> %d threads)",
+                     heap->normalGcThreads, heap->chasingGcThreads);
+    }
 }
 
 void HelixHeap_LeaveChasingMode(HelixHeap *heap) {
-    atomic_store_explicit(&heap->chasingMode, false, memory_order_release);
+    helix_mutex_lock(&heap->workerLock);
+    if (atomic_load_explicit(&heap->stalledMutators, memory_order_acquire) ==
+        0U) {
+        atomic_store_explicit(&heap->chasingMode, false, memory_order_release);
+    }
+    helix_mutex_unlock(&heap->workerLock);
 }
 
 static int clampUsefulThreads(size_t units) {

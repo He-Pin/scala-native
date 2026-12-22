@@ -447,7 +447,7 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
     // cycles before ever resorting to Fallback STW Full GC. Defer Chasing Mode
     // on a single-mutator first-step handoff so short ephemeral Young cycles
     // avoid unnecessary thread wakeups and context-switch storms.
-    uint32_t prevStalled = atomic_fetch_add_explicit(&heap->stalledMutators, 1,
+    uint64_t prevStalled = atomic_fetch_add_explicit(&heap->stalledMutators, 1,
                                                      memory_order_acq_rel);
     bool enteredChasing = false;
     if (prevStalled > 0U ||
@@ -541,7 +541,8 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
 
     if (atomic_fetch_sub_explicit(&heap->stalledMutators, 1,
                                   memory_order_acq_rel) == 1 &&
-        enteredChasing) {
+        (enteredChasing ||
+         atomic_load_explicit(&heap->chasingMode, memory_order_acquire))) {
         HelixHeap_LeaveChasingMode(heap);
     }
 }
@@ -549,6 +550,26 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
 // =============================================================================
 // Emergency OOM Reserve & Recoverable OutOfMemoryError Throwing
 // =============================================================================
+// Return a freshly allocated, completely untouched region (zero objects and
+// zero metadata writes since HelixHeap_AllocRegion) directly to the free
+// bitmap under regionLock. Avoids HelixHeap_FreeRegion's non-atomic metadata
+// memsets, which would data-race with concurrent workerOldMergeCards outside
+// STW and spuriously mark heap->hasRecycledRegions.
+static void returnUntouchedFreshRegion(HelixHeap *heap, HelixRegion *r,
+                                       HelixRegionState oldState) {
+    mutex_lock(&heap->regionLock);
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, r->id);
+    uintptr_t curDirty =
+        atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+    r->decayState =
+        (curDirty > base) ? HELIX_REGION_DECAY_DIRTY : HELIX_REGION_DECAY_CLEAN;
+    atomic_store_explicit(&r->state, HELIX_REGION_FREE, memory_order_release);
+    HelixHeap_AccountRegionStateChange(heap, oldState, HELIX_REGION_FREE);
+    helixFreeBitmapAddLocked(heap, r->id);
+    atomic_fetch_add_explicit(&heap->freeRegionCount, 1, memory_order_release);
+    mutex_unlock(&heap->regionLock);
+}
+
 void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
     if (atomic_load_explicit(&heap->emergencyRegionId, memory_order_acquire) !=
         UINT32_MAX) {
@@ -556,12 +577,21 @@ void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
     }
     HelixRegion *r =
         HelixHeap_AllocRegion(heap, HELIX_REGION_RESERVED, 0, false);
-    if (r != NULL) {
-        atomic_store_explicit(&heap->emergencyRegionId, r->id,
-                              memory_order_release);
-        atomic_store_explicit(&heap->emergencyClaimed, false,
-                              memory_order_release);
+    if (r == NULL) {
+        return;
     }
+    uint32_t expected = UINT32_MAX;
+    if (!atomic_compare_exchange_strong_explicit(
+            &heap->emergencyRegionId, &expected, r->id, memory_order_acq_rel,
+            memory_order_relaxed)) {
+        // Another concurrent GC cycle already installed a fresh emergency
+        // reserve; return our untouched RESERVED region directly under
+        // regionLock so zero regions leak and no non-atomic metadata memsets
+        // race with concurrent Old GC phases.
+        returnUntouchedFreshRegion(heap, r, HELIX_REGION_RESERVED);
+        return;
+    }
+    atomic_store_explicit(&heap->emergencyClaimed, false, memory_order_release);
 }
 
 static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
@@ -1253,15 +1283,7 @@ static HelixRegion *allocOrReusePinnedRegion(HelixHeap *heap,
     if (!atomic_compare_exchange_strong_explicit(
             &heap->activePinnedRegionId, &expected, r->id, memory_order_acq_rel,
             memory_order_acquire)) {
-        mutex_lock(&heap->regionLock);
-        atomic_store_explicit(&r->state, HELIX_REGION_FREE,
-                              memory_order_release);
-        HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_OLD,
-                                           HELIX_REGION_FREE);
-        helixFreeBitmapAddLocked(heap, r->id);
-        atomic_fetch_add_explicit(&heap->freeRegionCount, 1,
-                                  memory_order_release);
-        mutex_unlock(&heap->regionLock);
+        returnUntouchedFreshRegion(heap, r, HELIX_REGION_OLD);
         if (expected != UINT32_MAX &&
             expected < HelixHeap_CommittedRegions(heap)) {
             return &heap->regions[expected];

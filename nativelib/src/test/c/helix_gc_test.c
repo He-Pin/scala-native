@@ -9535,6 +9535,203 @@ test_young_promo_from_young_only_card_marks_old_delta(void) {
            "card=2, LVB promo -> oldDelta=1)\n");
 }
 
+// =============================================================================
+// Test 46: Chasing-Mode Multi-Mutator Exit Lifecycle & Concurrent Emergency
+//          Reserve Refill CAS (Zero Leak / Zero Premature Clear)
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test46RefillArgs {
+    atomic_int *readyCount;
+    atomic_bool *goFlag;
+} Test46RefillArgs;
+
+static void *test46RefillWorker(void *raw) {
+    Test46RefillArgs *a = (Test46RefillArgs *)raw;
+    atomic_fetch_add_explicit(a->readyCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(a->goFlag, memory_order_acquire)) {
+        thread_yield();
+    }
+    HelixHeap_RefillEmergencyReserve(&helixHeap);
+    return NULL;
+}
+
+typedef struct Test46StallArgs {
+    int tid;
+    atomic_int *readyCount;
+    atomic_bool *goFlag;
+} Test46StallArgs;
+
+static void *test46StallMutator(void *raw) {
+    Test46StallArgs *a = (Test46StallArgs *)raw;
+    word_t *stackAnchor = NULL;
+    HelixMutatorThread_Init(&stackAnchor);
+    atomic_fetch_add_explicit(a->readyCount, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(a->goFlag, memory_order_acquire)) {
+        thread_yield();
+    }
+    // Rapidly allocate 32 KiB byte arrays in bursts to exercise real
+    // multi-mutator allocation stalls and chasing-mode entry/exit under load.
+    for (int i = 0; i < 400; i++) {
+        ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 32768U, 1U);
+        assert(arr != NULL);
+        uint8_t *b = (uint8_t *)(arr + 1);
+        b[0] = (uint8_t)(a->tid + i);
+        b[32767] = (uint8_t)(a->tid ^ i);
+    }
+    HelixMutatorThread_Delete(currentMutatorThread);
+    return NULL;
+}
+#endif
+
+static NOINLINE void
+test_chasing_mode_lifecycle_and_emergency_reserve_cas(void) {
+    printf("[Test 46] Chasing-Mode Multi-Mutator Lifecycle & Concurrent "
+           "Emergency Reserve Refill CAS...\n");
+
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    quiesceBgGcBegin();
+
+    // 1. Deterministic chasing-mode multi-mutator exit-order regression:
+    //    Mutator A enters stall (`prevStalled == 0`, `enteredChasing = false`),
+    //    Mutator B enters stall (`prevStalled == 1`, calls EnterChasingMode),
+    //    Mutator B exits first (`fetch_sub == 2`), and Mutator A exits on
+    //    step 0 (`fetch_sub == 1`).
+    assert(atomic_load_explicit(&helixHeap.stalledMutators,
+                                memory_order_acquire) == 0U);
+    assert(!atomic_load_explicit(&helixHeap.chasingMode, memory_order_acquire));
+
+    uint64_t prevA = atomic_fetch_add_explicit(&helixHeap.stalledMutators, 1U,
+                                               memory_order_acq_rel);
+    assert(prevA == 0U);
+    uint64_t prevB = atomic_fetch_add_explicit(&helixHeap.stalledMutators, 1U,
+                                               memory_order_acq_rel);
+    assert(prevB == 1U);
+    HelixHeap_EnterChasingMode(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.chasingMode, memory_order_acquire));
+
+    // Mutator B exits while A is still stalled: LeaveChasingMode must NOT
+    // clear chasingMode even if called while `stalledMutators > 0`.
+    assert(atomic_fetch_sub_explicit(&helixHeap.stalledMutators, 1U,
+                                     memory_order_acq_rel) == 2U);
+    HelixHeap_LeaveChasingMode(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.chasingMode, memory_order_acquire));
+
+    // Mutator A exits (`1 -> 0`) without having entered chasing itself:
+    // observing `chasingMode == true` must invoke LeaveChasingMode and clear
+    // chasingMode cleanly (zero leak).
+    assert(atomic_fetch_sub_explicit(&helixHeap.stalledMutators, 1U,
+                                     memory_order_acq_rel) == 1U);
+    assert(atomic_load_explicit(&helixHeap.chasingMode, memory_order_acquire));
+    HelixHeap_LeaveChasingMode(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.stalledMutators,
+                                memory_order_acquire) == 0U);
+    assert(!atomic_load_explicit(&helixHeap.chasingMode, memory_order_acquire));
+
+    // 2. Concurrent `HelixHeap_RefillEmergencyReserve` CAS zero-leak check:
+    //    Clear the current reserve cleanly and race 4 refill callers.
+    uint32_t oldReserve = atomic_exchange_explicit(
+        &helixHeap.emergencyRegionId, UINT32_MAX, memory_order_acq_rel);
+    assert(oldReserve != UINT32_MAX);
+    atomic_store_explicit(&helixHeap.emergencyClaimed, true,
+                          memory_order_release);
+    HelixHeap_FreeRegion(&helixHeap, oldReserve);
+    uint32_t freeWithEmptyReserve =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {
+        enum { N_REFILL = 4 };
+        pthread_t threads[N_REFILL];
+        atomic_int readyCount;
+        atomic_bool goFlag;
+        atomic_init(&readyCount, 0);
+        atomic_init(&goFlag, false);
+        Test46RefillArgs args = {&readyCount, &goFlag};
+        for (int i = 0; i < N_REFILL; i++) {
+            assert(pthread_create(&threads[i], NULL, test46RefillWorker,
+                                  &args) == 0);
+        }
+        while (atomic_load_explicit(&readyCount, memory_order_acquire) <
+               N_REFILL) {
+            thread_yield();
+        }
+        atomic_store_explicit(&goFlag, true, memory_order_release);
+        for (int i = 0; i < N_REFILL; i++) {
+            assert(pthread_join(threads[i], NULL) == 0);
+        }
+    }
+#else
+    HelixHeap_RefillEmergencyReserve(&helixHeap);
+    HelixHeap_RefillEmergencyReserve(&helixHeap);
+#endif
+
+    uint32_t newReserve = atomic_load_explicit(&helixHeap.emergencyRegionId,
+                                               memory_order_acquire);
+    assert(newReserve != UINT32_MAX);
+    assert(!atomic_load_explicit(&helixHeap.emergencyClaimed,
+                                 memory_order_acquire));
+    uint32_t freeAfterRefill =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+    assert(freeAfterRefill + 1U == freeWithEmptyReserve);
+
+    uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t reservedCount = 0U;
+    for (uint32_t i = 0; i < committed; i++) {
+        if (atomic_load_explicit(&helixHeap.regions[i].state,
+                                 memory_order_acquire) ==
+            HELIX_REGION_RESERVED) {
+            reservedCount++;
+            assert(i == newReserve);
+        }
+    }
+    assert(reservedCount == 1U);
+    quiesceBgGcEnd();
+
+    // 3. Real multi-threaded allocation pressure verifying chasingMode never
+    //    remains leaked after concurrent mutators complete.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {
+        enum { N_STALL = 4 };
+        pthread_t stallThreads[N_STALL];
+        Test46StallArgs stallArgs[N_STALL];
+        atomic_int readyCount;
+        atomic_bool goFlag;
+        atomic_init(&readyCount, 0);
+        atomic_init(&goFlag, false);
+        for (int i = 0; i < N_STALL; i++) {
+            stallArgs[i].tid = i;
+            stallArgs[i].readyCount = &readyCount;
+            stallArgs[i].goFlag = &goFlag;
+            assert(pthread_create(&stallThreads[i], NULL, test46StallMutator,
+                                  &stallArgs[i]) == 0);
+        }
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        while (atomic_load_explicit(&readyCount, memory_order_acquire) <
+               N_STALL) {
+            thread_yield();
+        }
+        atomic_store_explicit(&goFlag, true, memory_order_release);
+        for (int i = 0; i < N_STALL; i++) {
+            assert(pthread_join(stallThreads[i], NULL) == 0);
+        }
+        HelixMutatorThread_Admit(currentMutatorThread);
+    }
+    quiesceBgGcBegin();
+    assert(atomic_load_explicit(&helixHeap.stalledMutators,
+                                memory_order_acquire) == 0U);
+    assert(!atomic_load_explicit(&helixHeap.chasingMode, memory_order_acquire));
+    quiesceBgGcEnd();
+#endif
+
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (chasingMode exit leak & premature-clear guarded, "
+           "concurrent reserve refill CAS leaked=0, reserved=%u)\n",
+           reservedCount);
+}
+
 int main(void) {
     // Configure compact 16MB test heap with 256KB regions (64 regions total)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -9618,6 +9815,7 @@ int main(void) {
     test_phase4_delta_to_rset_demotion();
     test_stw_parallel_root_stealing_and_vt_young_clean_skip();
     test_young_promo_from_young_only_card_marks_old_delta();
+    test_chasing_mode_lifecycle_and_emergency_reserve_cas();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

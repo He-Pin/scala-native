@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 6 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 8 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -38,6 +38,8 @@ KERNELS=(
   "futex_sync_dpor.c"
   "evac_abort_dpor.c"
   "delta_demotion_dpor.c"
+  "chasing_mode_dpor.c"
+  "emergency_reserve_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -68,6 +70,14 @@ run_genmc() {
   local model="$1"
   local kernel_file="$2"
   shift 2
+  local extra_genmc_flags=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    extra_genmc_flags+=("$1")
+    shift
+  done
+  if [[ $# -gt 0 && "$1" == "--" ]]; then
+    shift
+  fi
   local extra_cflags=("$@")
   local flags=(
     "--${model}"
@@ -75,6 +85,9 @@ run_genmc() {
   )
   if [[ -n "$UNROLL_LIMIT" ]]; then
     flags+=("--unroll=${UNROLL_LIMIT}")
+  fi
+  if [[ ${#extra_genmc_flags[@]} -gt 0 ]]; then
+    flags+=("${extra_genmc_flags[@]}")
   fi
   flags+=("--" "-std=c11")
   if [[ ${#extra_cflags[@]} -gt 0 ]]; then
@@ -105,7 +118,7 @@ for model in $GENMC_MODELS; do
   echo "=== [GenMC/${model_upper} Gate A] Negative Self-Tests (-DHELIX_GENMC_BROKEN_MODEL=1 MUST FAIL) ==="
   for k in "${KERNELS[@]}"; do
     set +e
-    out="$(run_genmc "$model" "$k" -DHELIX_GENMC_BROKEN_MODEL=1 2>&1)"
+    out="$(run_genmc "$model" "$k" -- -DHELIX_GENMC_BROKEN_MODEL=1 2>&1)"
     rc=$?
     set -e
     if [[ "$rc" -eq 0 ]]; then
@@ -127,7 +140,7 @@ for model in $GENMC_MODELS; do
   # `oldDeltaCardsPromo = DIRTY`, proving GenMC catches the LVB-win race
   # independently under both RC11 and ARMv8.
   set +e
-  promo_out="$(run_genmc "$model" "delta_demotion_dpor.c" -DHELIX_GENMC_BROKEN_PROMO_MODEL=1 2>&1)"
+  promo_out="$(run_genmc "$model" "delta_demotion_dpor.c" -- -DHELIX_GENMC_BROKEN_PROMO_MODEL=1 2>&1)"
   promo_rc=$?
   set -e
   if [[ "$promo_rc" -eq 0 ]]; then
@@ -142,6 +155,30 @@ for model in $GENMC_MODELS; do
     exit 1
   fi
   echo "  [Self-Test PASS] delta_demotion_dpor.c (LVB promo-only) -> rejected broken model ($promo_err)"
+
+  # Independent Gate A self-test for chasing_mode_dpor.c unlocked LeaveChasingMode
+  # race: keeps the fixed exit condition intact and removes workerLock +
+  # stalledMutators==0 re-check, proving GenMC catches premature clearing.
+  # `--disable-ipr --disable-sr` is passed ONLY for this broken self-test because
+  # GenMC's IPR/SR otherwise aborts early on `Warning: Unordered writes!` for
+  # the intentionally unlocked write to `chasingMode` before reaching the
+  # live-chasing `Safety violation!` assertion; Gate B runs default flags.
+  set +e
+  chase_out="$(run_genmc "$model" "chasing_mode_dpor.c" --disable-ipr --disable-sr -- -DHELIX_GENMC_BROKEN_RACE_MODEL=1 2>&1)"
+  chase_rc=$?
+  set -e
+  if [[ "$chase_rc" -eq 0 ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: chasing_mode_dpor.c with BROKEN_RACE_MODEL unexpectedly PASSED!" >&2
+    echo "$chase_out" >&2
+    exit 1
+  fi
+  chase_err="$(printf '%s\n' "$chase_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Error: Deadlock!|Error: Liveness|Assertion violation:" || true)"
+  if [[ -z "$chase_err" ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: chasing_mode_dpor.c (BROKEN_RACE_MODEL) failed without a recognized GenMC safety/race error (rc=$chase_rc)!" >&2
+    echo "$chase_out" >&2
+    exit 1
+  fi
+  echo "  [Self-Test PASS] chasing_mode_dpor.c (unlocked LeaveChasingMode race) -> rejected broken model ($chase_err)"
 
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="

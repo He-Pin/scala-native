@@ -711,7 +711,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldRegionCount, 0);
     atomic_init(&heap->humongousRegionCount, 0);
     atomic_init(&heap->emergencyRegionId, UINT32_MAX);
-    atomic_init(&heap->emergencyClaimed, false);
+    // Starts unavailable (`true`) until HelixHeap_RefillEmergencyReserve
+    // installs a valid reserve region, maintaining the invariant
+    // `(!emergencyClaimed) => (emergencyRegionId != UINT32_MAX)`.
+    atomic_init(&heap->emergencyClaimed, true);
     HelixActivePool_Init(&heap->activeYoungPool);
     HelixActivePool_Init(&heap->activeOldCopyPool);
     HelixActivePool_Init(&heap->activeSurvivorCopyPool);
@@ -1000,6 +1003,13 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->chasingMode, false, memory_order_relaxed);
+    atomic_store_explicit(&heap->stalledMutators, 0U, memory_order_relaxed);
+    atomic_store_explicit(
+        &heap->emergencyClaimed,
+        atomic_load_explicit(&heap->emergencyRegionId, memory_order_relaxed) ==
+            UINT32_MAX,
+        memory_order_relaxed);
     atomic_store_explicit(&heap->currentOldGroup, -1, memory_order_relaxed);
     atomic_store_explicit((_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                           HELIX_EVAC_ACTIVE_NONE, memory_order_relaxed);
