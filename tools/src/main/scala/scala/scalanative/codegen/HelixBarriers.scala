@@ -30,6 +30,15 @@ private[scalanative] object HelixBarriers {
   // large optimized interpreter/match loops up to 32k NIR instructions.
   final val HelixInlineBarrierMaxInsts = 32768
 
+  def externName(g: nir.Global): Option[String] = g match {
+    case nir.Global.Member(_, sig) =>
+      sig.unmangled match {
+        case nir.Sig.Extern(name) => Some(name)
+        case _                    => None
+      }
+    case _ => None
+  }
+
   def isHelixReferenceType(ty: nir.Type): Boolean = ty match {
     case nir.Type.Unit | nir.Type.Null | nir.Type.Nothing => false
     case _: nir.Type.RefKind                              => true
@@ -125,4 +134,34 @@ private[scalanative] object HelixBarriers {
     "scalanative_atomic_compare_exchange_weak_intptr",
     "scalanative_atomic_compare_exchange_weak_explicit_intptr"
   )
+
+  val injects: Seq[nir.Defn] = {
+    implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+    def noInlineExternDecl(
+        name: nir.Global.Member,
+        signature: nir.Type.Function
+    ): nir.Defn.Declare = nir.Defn.Declare(
+      nir.Attrs.None.withIsExtern(true).withInlineHint(nir.Attr.NoInline),
+      name,
+      signature
+    )
+    Seq(
+      nir.Defn.Var(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixStateName,
+        GCHelixStateStructTy,
+        nir.Val.Zero(GCHelixStateStructTy)
+      ),
+      noInlineExternDecl(GCHelixLoadBarrierName, GCHelixLoadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierFastName, GCHelixLoadBarrierSig),
+      noInlineExternDecl(GCHelixSatbBarrierName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(GCHelixSatbFastName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(GCHelixCardFastName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(GCHelixPinName, GCHelixPinSig),
+      noInlineExternDecl(
+        GCHelixAtomicCasIntptrName,
+        GCHelixAtomicCasIntptrSig
+      )
+    )
+  }
 }
