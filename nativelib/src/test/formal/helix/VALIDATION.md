@@ -1,0 +1,149 @@
+# Scala Native Helix GC — Mandatory Pre-Commit Validation Playbook
+
+Before creating **any** `git commit` touching Helix GC C/Scala code, formal models, or scripts, read this checklist and pass every applicable gate in order (**Stage 0 -> Stage 1**).
+
+---
+
+## 1. Six-Layer Formal, Quantitative & Microarchitecture Gates
+
+Any change touching Helix GC concurrency protocols, barriers, card/region parallel cursors, work queues, preemption, pacing, grouping, or scheduling **must pass all 6 layers**:
+
+### Layer 1 — Qualitative Concurrency Safety (Unbounded Lean 4 + Apalache TLA+)
+- **Lean 4.19.0** (`nativelib/src/test/formal/helix/HelixConcurrentGC.lean`, `HelixPinRescue.lean`, `HelixDeltaDemotion.lean`):
+  - Core/Std library only (no `Mathlib`, no external Lake network deps), zero `sorry`, verified by `#print axioms` (rejecting `sorryAx`, `Classical.choice`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
+  - `HelixConcurrentGC.lean`: `Inv1_NoDangling`, `Inv2_CrossGenDirtyCards`, `Inv3_PreemptReclaimIsolation`, `Inv4_DualDomainIsolation`, `Inv5_NoDeadlockProgress`.
+  - `HelixPinRescue.lean`: 29-bit `lockWord` monitor identity hash ABI proofs, unbounded 512B-aligned recycled-gap disjointness & `tams == top` guard proofs, 8 pin-rescue safety & anti-thrashing invariants (`Inv1..Inv8_NoProactiveGapThrashing`), and unbounded amortized progress theorem (`amortized_gaps_consumed_before_proactive_gc`).
+  - `HelixDeltaDemotion.lean`: 3-state card `CAS(0 -> 2)` mutator-write preservation, multi-group future-group RSet coverage (`Inv1_NoDanglingFutureGroup`), Old->Young preservation (`Inv2_CrossGenYoungPreserved`), idle zero-invariants (`Inv3_IdleCardTablesZero`), and amortized `O(|DeltaCards|)` zero spurious Group-1 rescan (`Inv4_NoSpuriousG1YoungRescan`).
+- **Apalache 0.63.0** (`HelixConcurrentGC.tla`, `HelixPinRescue.tla`, `HelixDeltaDemotion.tla` + `.cfg`):
+  - Full Snowcat `@type:` annotations; verified with `typecheck` + `check` (+ `simulate` in `--quick` mode) on Java 21+.
+
+### Layer 2 — Quantitative Work-Span / Brent's Theorem Proofs (Lean 4 + Virtual-Clock TLA+)
+- **Lean 4.19.0** (`nativelib/src/test/formal/helix/HelixWorkSpan.lean`):
+  - Unbounded **Brent's Theorem** for Min-Time-Advance parallel dispatch (`P * Makespan <= TotalWork + (P - 1) * S` and Over-Decomposition `4 * P * Makespan <= 5 * TotalWork` whenever `TotalWork >= 4 * P * S`).
+  - Proves Two-Gear Cursor span bound (`activeCards <= fineBatch`), zero empty-region card-table DRAM reads (`emptyDramReads = 0`), bounded Fast-Gear skips (`<= 1` per region, coalesced across contiguous `Inactive` runs), and constructive counterexample for legacy `cardBatch = cardsPerRegion`.
+- **Quantitative Virtual-Clock TLA+** (`HelixWorkSpan.tla` + `.cfg`):
+  - Ghost virtual clocks `workerTime[w]` + Min-Time-Advance scheduling over adversarial topologies (`FREE`, sparse `ACTIVE` tails, concentrated dirty `HUMONGOUS` arrays) asserting `Inv_ZeroEmptyDramReads`, `Inv_EmptyStepsBounded`, `Inv_SpanBounded`, `Inv_BrentMakespan`.
+
+### Layer 3 — Z3 SMT Adversarial Counterexample Search & 6-Topology Simulator
+- **Script**: `scripts/check-helix-workspan.py` (`target/Debug/formal-tools/z3-venv`).
+- **Gate A (SMT)**: Confirms `SAT` counterexample for legacy `cardBatch = cardsPerRegion`; confirms `UNSAT` for Helix Two-Gear (`fineBatch = 64` cards = 32 KiB) across `(regionSize ∈ [256 KB .. 128 MB]) × (P ∈ [4 .. 64])`.
+- **Gate B (6-Topology DES)**: `12GB_16MB_Humongous_Skew`, `128GB_Sparse_Tail_Cluster`, `8GB_Sparse_Old_Fragments`, `64GB_Pinned_Young_Burst`, `12GB_CSet_Interleaved`, `12GB_LAFF_LowAddr_Old` at `P = 8, 16`: asserts `IF <= 1.35`, efficiency `>= 75%`, `empty_dram_reads == 0`, and `fast_skips <= 2 * numRegions`.
+
+### Layer 4 — Runtime Skew Oracle, Microarchitecture Roofline/MCA & Multi-Config C Tests
+- **Full-Phase Zero-Contention `HelixWorkerMetrics` Skew Oracle**:
+  - Helpers use `0..HELIX_MAX_GC_THREADS - 1`; coordinator uses `HELIX_WORKER_ID_COORDINATOR = HELIX_MAX_GC_THREADS`; lockless fallback & STW fallback paths pass `HELIX_WORKER_ID_FALLBACK = -1` (strict no-op, TSan race-free).
+  - `helix_dispatchTaskLocked` aggregates `workIF` & `bytesIF` (`P * max(W_i) / sum(W_i)`) and warns on `IF > 2.5`. `Test 35` & `Test 42` verify non-vacuous fanout (`workers >= 2`, `IF <= 2.5`), fallback isolation, and cache-line `offsetof` isolation (`HelixActiveRegionPool`, `HelixWorkerMetrics`, `HelixEvacCopierStripe`, parallel cursors).
+- **Roofline & Cache-Line Gate (`scripts/check-helix-roofline.py`)**: Compiled host `offsetof` cache-line isolation (with `TMPDIR` under `target/Debug/formal-runs/roofline/`), 64B fine-batch & 128B bulk clear/merge alignment, and `maxUsefulThreadsForTask` validation across `Apple_M4_10C`, `Cloud_16C_DDR4`, `Server_64C_DDR5`.
+- **SIMD / MCA Gate (`scripts/check-helix-mca.sh`)**: Compiles the 7 hottest SIMD/SWAR/write-barrier kernels under `target/Debug/formal-runs/mca/`, verifies single-open/single-close MCA regions, hardware SIMD emission (ARM64 NEON; x86_64 SSE2 + AVX2), instruction-count budgets, and optional `llvm-mca` IPC/`Block RThroughput` floors.
+
+### Layer 5 — Multi-Cycle Pacing & Grouping DES + Hypothesis Phase-Transition Gate
+- **Script**: `scripts/check-helix-pacing.py` (pins `HYPOTHESIS_STORAGE_DIRECTORY` under `target/Debug/formal-runs/hypothesis`, `database=None`).
+- **Gate A (Self-Tests)**: Catches broken no-headroom pacing, missing `recycledGapMisses < 4` escape, fixed-reserve `hysteresisFloor` overshoot, missing recycled-gap suppression, legacy `yCount == 0` `committed` denominator, and missing mortality-aware cohort retention.
+- **Gate B (7 DES Scenarios)**: `8 MB .. 128 GB` adversarial multi-cycle workloads (`32M` survival jump `5% -> 75%`, `4G` http4s + mid-Phase-4 16 MB Humongous, `128G/64C` Pekko dynamic tenuring `2..8`, `16G` high-promo HOH grouping, `8M` VT pin-rescue recycled gaps + 4-miss escape, `64G` oscillating sawtooth + 32 MB Humongous, `16G` 4..16-group HOH expansion).
+- **Gate C (Hypothesis Stateful Fuzzer)**: `RuleBasedStateMachine` across `32 MB .. 128 GB` (including fixed-cap & custom G1 `minYoungRatio`/`maxYoungRatio` bounds) asserting region conservation, tenuring bounds, grouping feasibility, `oldTriggerMinRegions <= committed - reserveR - 2`, zero proactive gap thrashing, zero unjustified Full-STW collapse (`<= 55%` live, `<= 25%` pinned), and non-vacuous coverage telemetry.
+
+### Layer 6 — GenMC RC11 & ARMv8 DPOR Lock-Free Weak-Memory Verification
+- **Runner**: `scripts/check-helix-genmc.sh` (`REQUIRE_GENMC=1` fails closed in CI; auto-detects native `genmc` or Docker `genmc/genmc:latest`; wired as `[4c/5]` of `check-helix-formal.sh`).
+- **9 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
+  1. `span_queue_dpor.c` (Green Tea `spanQueueState` + `liveBitmap` + Dekker re-check)
+  2. `two_gear_cursor_dpor.c` (Two-Gear monotonic CAS card cursor)
+  3. `bitmap_materialize_dpor.c` (`bitmapState` exclusive materialization)
+  4. `futex_sync_dpor.c` (Linux `g_helixResumeEpoch`/`g_helixResumeWaiters` futex wake/EAGAIN visibility)
+  5. `evac_abort_dpor.c` (Dual-domain striped copier quiesce Dekker protocol)
+  6. `delta_demotion_dpor.c` (3-state card `CAS(0 -> 2)` vs 2-inst barrier + `oldGroupCardSnapshot` handoff)
+  7. `chasing_mode_dpor.c` (Multi-mutator `stalledMutators` + `chasingMode` lifecycle)
+  8. `emergency_reserve_dpor.c` (Concurrent `RefillEmergencyReserve` CAS vs `BeginEmergencyAllocation`)
+  9. `membarrier_handshake_dpor.c` (Asymmetric `Admit` + Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` + `IsAtSafepoint`)
+
+---
+
+## 2. Exact Validation Command Checklist
+
+Run all commands from the repository root (`/Users/hepin/scala-native`):
+
+```bash
+# 1. 6-Layer Formal + Quantitative + Microarchitecture + GenMC Gate
+REQUIRE_GENMC=1 ./scripts/check-helix-formal.sh --quick   # fast full-stack gate (or drop --quick for exhaustive TLA+)
+./scripts/check-helix-workspan.py                         # Layer 3 Z3 + 6-topology DES
+./scripts/check-helix-pacing.py                           # Layer 5 full 150-trace DES + Hypothesis
+./scripts/check-helix-roofline.py                         # Layer 4 Roofline + host offsetof isolation
+./scripts/check-helix-mca.sh                              # Layer 4 SIMD / instruction budget + llvm-mca
+REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh            # Layer 6 all 9 RC11 + ARMv8 DPOR kernels
+
+# 2. Host C Unit & Concurrency Test Matrix (default + sanitizers)
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --asan
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --ubsan
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --tsan
+
+# 3. Cross-Platform 32-bit Syntax Audit (Linux i386, Win32 MSVC/MinGW, Apple Watch ARMv7k/ARM64_32 ILP32, ARM32, RV32, WASM32)
+for tgt in i386-unknown-linux-gnu i686-pc-windows-msvc i686-w64-mingw32 \
+           armv7k-apple-watchos arm64_32-apple-watchos \
+           arm-linux-gnueabihf riscv32-unknown-linux-gnu wasm32-unknown-unknown; do
+  for f in nativelib/src/main/resources/scala-native/gc/helix/*.c; do
+    clang -fsyntax-only -Wno-incompatible-sysroot -target "$tgt" -DSCALANATIVE_GC_HELIX \
+      -Inativelib/src/main/resources/scala-native -Inativelib/src/main/resources/scala-native/gc "$f" || exit 1
+  done
+done
+
+# 4. Real Linux Docker Verification (when touching OS sync/futex/membarrier/mmap/threading/32-bit guards)
+# 4a. Linux 6.8 x86_64 C test suite (exercises membarrier=enabled & Linux futex):
+docker run --rm -v "$PWD:/work" -w /work genmc/genmc:latest bash -c \
+  'TMPDIR=/work/target/Debug ./scripts/test-helix-c.sh && rm -rf /work/target/Debug/helix_gc_test*'
+# 4b. Real 32-bit i686 Linux build (-Werror + 0 symbols emitted by gc/helix/*.c + 32-bit Commix/Immix):
+docker run --rm --platform linux/386 -v "$PWD:/work" -w /work i386/alpine:latest sh -c '
+  set -e; apk add --no-cache gcc musl-dev binutils >/dev/null
+  mkdir -p /work/target/Debug/i386_audit; trap "rm -rf /work/target/Debug/i386_audit" EXIT
+  for f in nativelib/src/main/resources/scala-native/gc/helix/*.c; do
+    obj="/work/target/Debug/i386_audit/$(basename "$f" .c).o"
+    gcc -std=gnu11 -Wall -Wextra -Werror -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED \
+      -Inativelib/src/main/resources/scala-native -Inativelib/src/main/resources/scala-native/gc -c "$f" -o "$obj"
+    [ "$(nm --defined-only "$obj" | wc -l)" -eq 0 ] || exit 1
+  done'
+# 4c. Real Win32 & Win64 cross-compile (optional when touching _WIN32 code in HelixSyncPrimitives.h/HelixDecay.c/HelixHeap.c):
+#     i686-w64-mingw32-gcc (Win32 -Werror + 0 symbols) & x86_64-w64-mingw32-gcc (Win64 full compile).
+
+# 5. Formatting & Lint (format ONLY modified C files to avoid touching unrelated upstream files)
+/Library/Developer/CommandLineTools/usr/bin/clang-format -i <modified_c_and_h_files>
+CLANG_FORMAT_PATH=/Library/Developer/CommandLineTools/usr/bin/clang-format \
+  CHECK_MODIFIED_ONLY=1 ./scripts/check-lint.sh
+```
+
+---
+
+## 3. Two-Stage Pre-Commit Adversarial Review Pipeline
+
+### Stage 0 — Self-Adversarial Review First (Token-Saving Pre-Gate)
+1. Re-read the full `git diff` and every new/modified file line-by-line across all 6 audit dimensions:
+   - Correctness & C/Python/formal formula parity
+   - Concurrency, memory ordering, TSan/ASan/UBSan & IEEE-754/integer overflow UB
+   - GC write/load barriers, pinning, safepoints, fork/shutdown/quiesce lifecycles
+   - ABI (`sizeof(HelixRegion) == 64`, `HelixBarrierState`) & 32-bit compile guards (no platform header like `<intrin.h>` before the 64-bit guard)
+   - Performance regressions, skew/thrashing, and non-vacuous test/fuzzer assertions
+   - Edge cases, error handling & doc/CLI hygiene
+2. Run every applicable verification gate from Section 2 (both `--quick` and full pacing/formal modes, all 4 C configs, cross-platform 32-bit audit, lint).
+3. Fix every self-identifiable defect and re-verify until **0 self-found defects remain**. Never invoke external reviewers on issues catchable locally.
+
+### Stage 1 — Parallel Dual Independent Adversarial Review (Only After Stage 0 Is Clean)
+Run **both** independent reviewers in parallel against the exact diff and verification outputs (never pass the author's reasoning narrative):
+
+1. **Persistent Independent Review Subagent** (reuse a single read-only `research` subagent across passes & adjacent GC commits via `send_message` to preserve Helix codebase KV Cache; spawn fresh only when none exists, context becomes bloated, or switching subsystems):
+   - Provide ONLY modified file paths / `git diff` and test outputs; request a 6-dimension audit with `file:line` evidence and explicit `BLOCKER / MAJOR / MINOR` counts.
+2. **External `qodercli` Adversarial Review**:
+   - Split diffs into `<= 25 KB` slices (plus full contents of new files) and pipe each slice into single-pass `qodercli` with bounded reasoning to prevent tool/thinking stalls:
+     ```bash
+     qodercli -p --no-session-persistence --tools "" --disallowed-tools mcp_list \
+       --reasoning-effort low --thinking-budget 1024 \
+       "Perform a ruthless adversarial code review of this Helix GC diff. Focus on concurrency races, memory ordering, GC barriers/pinning/safepoints, ABI/32-bit guards, performance regressions/thrashing, and edge cases. Cite exact file:line evidence and classify every finding as BLOCKER, MAJOR, or MINOR." \
+       < slice.diff
+     ```
+
+Every credible `BLOCKER` or `MAJOR` finding from **either** gate must be fixed (or disproved with `file:line` / test / formal proof evidence), re-audited through Stage 0, re-verified across affected gates, and re-confirmed by **both** reviewers until clean (`0 BLOCKERS / 0 MAJORS`).
+
+---
+
+## 4. Isolated Formal Toolchain Paths (Do Not Pollute Global Environment)
+- Lean `4.19.0`: `target/Debug/formal-tools/lean-extract/lean-4.19.0-*/bin/lean`
+- Apalache `0.63.0` (Java 21+): `target/Debug/formal-tools/apalache-extract/apalache-0.63.0/bin/apalache-mc`
+- Z3 + Hypothesis Python venv: `target/Debug/formal-tools/z3-venv/bin/python`
+- GenMC `0.20.0` (RC11/ARMv8 DPOR): native `genmc` or Docker `genmc/genmc:latest`
