@@ -628,23 +628,23 @@ typedef struct OldMarkRootCtx {
 } OldMarkRootCtx;
 HELIX_INTERNAL void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj,
                                               void *ctx);
-HELIX_INTERNAL void helix_workerOldMark(HelixHeap *heap, bool recordCRDT,
-                                        bool allowObjectTracer,
+HELIX_INTERNAL void helix_workerOldMark(HelixHeap *heap, int workerId,
+                                        bool recordCRDT, bool allowObjectTracer,
                                         bool pinConservative, bool isConcurrent,
                                         bool isParallel);
 HELIX_INTERNAL void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap,
                                                           bool recordCRDT);
-HELIX_INTERNAL void helix_workerOldBuildRSet(HelixHeap *heap);
+HELIX_INTERNAL void helix_workerOldBuildRSet(HelixHeap *heap, int workerId);
 
 // Old Group Evac & Ref-Update domain (HelixOldEvac.c).
 HELIX_INTERNAL void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerOldWeakProc(HelixHeap *heap);
 HELIX_INTERNAL void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap);
-HELIX_INTERNAL void helix_workerOldEvacGroup(HelixHeap *heap);
-HELIX_INTERNAL void helix_workerOldUpdateRefs(HelixHeap *heap);
+HELIX_INTERNAL void helix_workerOldEvacGroup(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap);
-HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap);
+HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                          uint64_t expectedFullGcCount);
 

@@ -823,7 +823,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->activeTask = HELIX_TASK_NONE;
     heap->taskEpoch = 0;
     heap->targetWorkersForTask = 0;
+    heap->maxTargetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
+    heap->completedWorkersForTask = 0;
     helix_mutex_init(&heap->oldMarkPauseLock);
     helix_cond_init(&heap->oldMarkPauseCond);
     atomic_init(&heap->oldMarkPauseRequested, false);
@@ -835,6 +837,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngCardCursor, 0);
     heap->youngCardLimit = 0;
     heap->youngEvacWorkUnits = 0U;
+    memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
+    for (int t = 0; t < HELIX_TASK_COUNT; t++) {
+        atomic_init(&heap->taskSkewReports[t].lastWorkTotal, 0ULL);
+        atomic_init(&heap->taskSkewReports[t].lastBytesTotal, 0ULL);
+        atomic_init(&heap->taskSkewReports[t].lastStallSpins, 0ULL);
+        atomic_init(&heap->taskSkewReports[t].lastWorkImbalancePermille, 1000U);
+        atomic_init(&heap->taskSkewReports[t].lastBytesImbalancePermille,
+                    1000U);
+        atomic_init(&heap->taskSkewReports[t].lastWorkerCount, 0U);
+    }
     heap->youngReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
     heap->oldReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
     if (heap->youngReclaimIds == NULL || heap->oldReclaimIds == NULL) {
@@ -961,7 +973,26 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->workersShutdown, false, memory_order_relaxed);
     heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
+    heap->maxTargetWorkersForTask = 0;
     heap->runningWorkersForTask = 0;
+    heap->completedWorkersForTask = 0;
+    memset(heap->workerMetrics, 0, sizeof(heap->workerMetrics));
+    for (int t = 0; t < HELIX_TASK_COUNT; t++) {
+        atomic_store_explicit(&heap->taskSkewReports[t].lastWorkTotal, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->taskSkewReports[t].lastBytesTotal, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->taskSkewReports[t].lastStallSpins, 0ULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(
+            &heap->taskSkewReports[t].lastWorkImbalancePermille, 1000U,
+            memory_order_relaxed);
+        atomic_store_explicit(
+            &heap->taskSkewReports[t].lastBytesImbalancePermille, 1000U,
+            memory_order_relaxed);
+        atomic_store_explicit(&heap->taskSkewReports[t].lastWorkerCount, 0U,
+                              memory_order_relaxed);
+    }
     helix_mutex_init(&heap->oldMarkPauseLock);
     helix_cond_init(&heap->oldMarkPauseCond);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
@@ -1959,13 +1990,14 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     mutex_unlock(&heap->regionLock);
 }
 
-void HelixHeap_WorkerReclaimRegions(HelixHeap *heap) {
+void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId) {
     const uint32_t *ids = heap->activeReclaimIds;
     size_t total = heap->activeReclaimCount;
     bool clearOld = heap->activeReclaimClearOld;
     if (ids == NULL || total == 0U)
         return;
     const size_t batch = 8U;
+    uint64_t localRegions = 0ULL;
     for (;;) {
         size_t start = atomic_fetch_add_explicit(&heap->taskCursor, batch,
                                                  memory_order_relaxed);
@@ -1977,7 +2009,11 @@ void HelixHeap_WorkerReclaimRegions(HelixHeap *heap) {
         for (size_t k = start; k < end; k++) {
             HelixHeap_ClearRegionMetadata(heap, ids[k], clearOld);
         }
+        localRegions += (uint64_t)(end - start);
     }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions,
+                                  localRegions * (uint64_t)heap->regionSize,
+                                  0ULL);
 }
 
 void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,

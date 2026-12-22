@@ -151,6 +151,16 @@
 // - Young CSet clear slice: 1024 cards (1 KiB memset) for fast zeroing.
 #define HELIX_CARD_FINE_BATCH ((size_t)64U)
 #define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)1024U)
+// Microarchitectural cache-line false-sharing invariants:
+// Card tables are 1 byte/card, so claiming fine batches in multiples of 64
+// cards aligns concurrent worker card-table writes to 64B cache-line
+// boundaries and prevents cross-worker MESI HITM bouncing.
+_Static_assert(
+    (HELIX_CARD_FINE_BATCH % 64U) == 0U,
+    "HELIX_CARD_FINE_BATCH must be a multiple of 64 cards (64B cache line)");
+_Static_assert(
+    (HELIX_CARD_CSET_CLEAR_BATCH % HELIX_CACHE_LINE_SIZE) == 0U,
+    "HELIX_CARD_CSET_CLEAR_BATCH must be a hardware cache-line multiple");
 
 // Live/Alloc bitmap granularity: 1 bit per 8 bytes = 1.56% of heap (Paper
 // Section 3.1).

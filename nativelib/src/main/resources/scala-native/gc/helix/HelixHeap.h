@@ -59,7 +59,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_DRAIN_LVB_COPIES = 9,
     HELIX_TASK_RECLAIM_REGIONS = 10,
     HELIX_TASK_OLD_MERGE_CARDS = 11,
-    HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS = 12
+    HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS = 12,
+    HELIX_TASK_COUNT = 13
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -80,10 +81,43 @@ typedef enum HelixWorkerTask {
 
 struct HelixHeap;
 
+// Sentinel workerIds:
+// - HELIX_WORKER_ID_FALLBACK (-1): lockless single-threaded fallback/STW paths
+//   not holding `taskDispatchLock` (never touches shared `workerMetrics[]`).
+// - HELIX_WORKER_ID_COORDINATOR (HELIX_MAX_GC_THREADS): dedicated slot for the
+//   dispatching thread, disjoint from background helper IDs `0..MAX-1` even if
+//   `HelixHeap_EnterChasingMode` spawns new workers mid-task.
+#define HELIX_WORKER_ID_FALLBACK (-1)
+#define HELIX_WORKER_ID_COORDINATOR HELIX_MAX_GC_THREADS
+
 typedef struct HelixWorkerSlot {
     struct HelixHeap *heap;
     int id;
 } HelixWorkerSlot;
+
+// Cache-line isolated per-worker runtime skew counters written ONCE at worker
+// phase exit (zero atomic overhead or false sharing in hot loops) and
+// aggregated at `helix_dispatchTaskLocked` rendezvous join.
+typedef struct HelixWorkerMetrics {
+    _Alignas(HELIX_CACHE_LINE_SIZE) uint64_t workUnits;
+    uint64_t bytesProcessed;
+    uint64_t stallSpins;
+} HelixWorkerMetrics;
+
+_Static_assert(
+    (sizeof(HelixWorkerMetrics) % HELIX_CACHE_LINE_SIZE) == 0U,
+    "HelixWorkerMetrics must be cache-line padded to prevent false sharing");
+
+// Aggregated per-phase work-span imbalance report published after every
+// dispatched parallel task (`IF_permille = P * max(W_i) * 1000 / sum(W_i)`).
+typedef struct HelixTaskSkewReport {
+    atomic_uint_fast64_t lastWorkTotal;
+    atomic_uint_fast64_t lastBytesTotal;
+    atomic_uint_fast64_t lastStallSpins;
+    atomic_uint_fast32_t lastWorkImbalancePermille;
+    atomic_uint_fast32_t lastBytesImbalancePermille;
+    atomic_uint_fast32_t lastWorkerCount;
+} HelixTaskSkewReport;
 
 #define HELIX_EVAC_COPIER_STRIPES 64U
 #define HELIX_EVAC_NORMAL 0U
@@ -102,10 +136,16 @@ typedef struct HelixEvacCopierStripe {
 //   on r->top automatically expand stripes 1 -> 2 -> 4 (power of 2) so
 //   carrier threads and GC workers stop contending on one cache line.
 typedef struct HelixActiveRegionPool {
-    _Atomic(uint32_t) slots[HELIX_ACTIVE_REGION_STRIPES];
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t)
+        slots[HELIX_ACTIVE_REGION_STRIPES];
     _Atomic(uint32_t) stripeCount;
     _Atomic(uint32_t) contentionCounter;
 } HelixActiveRegionPool;
+
+_Static_assert(
+    (sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U,
+    "HelixActiveRegionPool must be cache-line padded to isolate mutator "
+    "Eden refills from GC Survivor/Old PLAB refills");
 
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
@@ -335,7 +375,9 @@ typedef struct HelixHeap {
     int activeTask;
     uint64_t taskEpoch;
     int targetWorkersForTask;
+    int maxTargetWorkersForTask;
     int runningWorkersForTask;
+    int completedWorkersForTask;
     HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
     thread_t workerThreads[HELIX_MAX_GC_THREADS];
     // Dual-domain cache-line-striped TryInstallForwarding presence counters
@@ -379,6 +421,11 @@ typedef struct HelixHeap {
     atomic_size_t youngWorkerCardsScanned[HELIX_MAX_GC_THREADS + 1];
     atomic_size_t lastYoungCardTotalScanned;
     atomic_uint_fast32_t lastYoungCardImbalancePermille;
+    // Full-phase zero-contention worker skew oracle: cache-line-padded slots
+    // written once per worker at phase exit (synchronized via `workerLock`
+    // rendezvous) and summarized per `HelixWorkerTask`.
+    HelixWorkerMetrics workerMetrics[HELIX_MAX_GC_THREADS + 1];
+    HelixTaskSkewReport taskSkewReports[HELIX_TASK_COUNT];
     // Scratch lists & parallel dispatch state for O(1)-STW deferred concurrent
     // region reclamation outside STW (eliminates O(HeapSize) memset in STW).
     uint32_t *youngReclaimIds;
@@ -709,7 +756,18 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);
 void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
                                      uint32_t count, bool clearOldTables);
-void HelixHeap_WorkerReclaimRegions(HelixHeap *heap);
+void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId);
+
+static inline void HelixHeap_RecordWorkerMetrics(HelixHeap *heap, int workerId,
+                                                 uint64_t workUnits,
+                                                 uint64_t bytesProcessed,
+                                                 uint64_t stallSpins) {
+    if (workerId >= 0 && workerId <= HELIX_MAX_GC_THREADS) {
+        heap->workerMetrics[workerId].workUnits = workUnits;
+        heap->workerMetrics[workerId].bytesProcessed = bytesProcessed;
+        heap->workerMetrics[workerId].stallSpins = stallSpins;
+    }
+}
 bool HelixHeap_TryGrow(HelixHeap *heap, uint32_t additionalRegions);
 void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                         HelixRegionState oldState,

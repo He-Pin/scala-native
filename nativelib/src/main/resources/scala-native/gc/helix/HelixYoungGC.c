@@ -287,6 +287,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     bool includeSoftCards =
         !atomic_load_explicit(&heap->clearSoftReferences, memory_order_acquire);
     size_t localDirtyCardsScanned = 0U;
+    uint64_t localCursorCasRetries = 0ULL;
 
     for (;;) {
         size_t cur =
@@ -373,6 +374,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         if (!atomic_compare_exchange_weak_explicit(
                 &heap->youngCardCursor, &cur, scanEnd, memory_order_relaxed,
                 memory_order_relaxed)) {
+            localCursorCasRetries++;
             continue;
         }
 
@@ -686,6 +688,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
         atomic_store_explicit(&heap->youngWorkerCardsScanned[workerId],
                               localDirtyCardsScanned, memory_order_release);
     }
+    HelixHeap_RecordWorkerMetrics(
+        heap, workerId, (uint64_t)localDirtyCardsScanned,
+        (uint64_t)stats.copiedBytes, localCursorCasRetries);
     helix_resetWorkerPlabs(heap);
 }
 
@@ -1269,8 +1274,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     // Drain any final objects (including late Window-B mutator LVB Old copies)
     // to a strict fixpoint while all mutators are paused at safepoints.
+    // Pass HELIX_WORKER_ID_FALLBACK: Finish-Young STW does not hold
+    // `taskDispatchLock` and may overlap with Old Phase 3 worker 0.
     do {
-        helix_workerYoungEvac(heap, 0);
+        helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
     } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
@@ -1324,7 +1331,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_YOUNG, memory_order_release);
         while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue)) {
-            helix_workerYoungEvac(heap, 0);
+            helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
         }
         if (coRunningOldMark) {
             HelixBarrier_FlushAllMutatorSatb(heap);

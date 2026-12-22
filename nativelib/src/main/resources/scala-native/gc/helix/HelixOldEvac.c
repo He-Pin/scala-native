@@ -121,7 +121,7 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
 // Splits each group region into 64 KiB chunks claimed via persistent
 // `heap->oldPhase4Cursor` so preempting Young GCs observe <50us yield latency
 // even on 128 MB regions while balancing uneven live-density regions cleanly.
-void helix_workerOldEvacGroup(HelixHeap *heap) {
+void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
     helix_resetWorkerPlabs(heap);
     int gIdx =
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
@@ -131,6 +131,8 @@ void helix_workerOldEvacGroup(HelixHeap *heap) {
     const size_t chunksPerRegion =
         heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT;
     const size_t totalChunks = (size_t)group->count * chunksPerRegion;
+    uint64_t localChunks = 0ULL;
+    uint64_t localBytesCopied = 0ULL;
 
     for (;;) {
         if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
@@ -166,6 +168,7 @@ void helix_workerOldEvacGroup(HelixHeap *heap) {
             tams = top;
 
         // 1. Evacuate marked live objects in [chunkStart, min(chunkEnd, tams)).
+        localChunks++;
         size_t found = 0;
         if (chunkStart < tams) {
             uintptr_t liveEnd = chunkEnd < tams ? chunkEnd : tams;
@@ -174,9 +177,17 @@ void helix_workerOldEvacGroup(HelixHeap *heap) {
             while (HelixBitmap_FindNextSet(&heap->liveBitmap, gCur, gEnd,
                                            &found)) {
                 Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-                helix_evacuateObjectImpl(heap, obj, NULL,
-                                         &(*helixWorkerOldPlab()), NULL, true,
-                                         NULL);
+                bool wonCopy = false;
+                Object *copy = helix_evacuateObjectImpl(
+                    heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true,
+                    &wonCopy);
+                if (wonCopy && copy != NULL) {
+                    uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
+                    if (ch != 0 && !HelixObject_IsForwardedWord(ch)) {
+                        localBytesCopied +=
+                            (uint64_t)HelixObject_SizeFromHeader(copy, ch);
+                    }
+                }
                 gCur = found + 1;
             }
         }
@@ -190,13 +201,23 @@ void helix_workerOldEvacGroup(HelixHeap *heap) {
             while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
                                            &found)) {
                 Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-                helix_evacuateObjectImpl(heap, obj, NULL,
-                                         &(*helixWorkerOldPlab()), NULL, true,
-                                         NULL);
+                bool wonCopy = false;
+                Object *copy = helix_evacuateObjectImpl(
+                    heap, obj, NULL, &(*helixWorkerOldPlab()), NULL, true,
+                    &wonCopy);
+                if (wonCopy && copy != NULL) {
+                    uintptr_t ch = HelixObject_LoadHeaderAcquire(copy);
+                    if (ch != 0 && !HelixObject_IsForwardedWord(ch)) {
+                        localBytesCopied +=
+                            (uint64_t)HelixObject_SizeFromHeader(copy, ch);
+                    }
+                }
                 gCur = found + 1;
             }
         }
     }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localChunks, localBytesCopied,
+                                  0ULL);
     helix_resetWorkerPlabs(heap);
 }
 
@@ -285,7 +306,7 @@ static inline void drainOldGroupLateCopies(HelixHeap *heap,
     }
 }
 
-void helix_workerOldUpdateRefs(HelixHeap *heap) {
+void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
     helix_resetWorkerPlabs(heap);
     int gIdx =
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
@@ -299,6 +320,8 @@ void helix_workerOldUpdateRefs(HelixHeap *heap) {
     const size_t cardsPerRegion = (size_t)1U << cardsPerRegionShift;
     const size_t fineBatch = HELIX_CARD_FINE_BATCH;
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint64_t localCardsScanned = 0ULL;
+    uint64_t localCasRetries = 0ULL;
 
     // Two-Gear CAS cursor on persistent `heap->oldPhase4Cursor`:
     //   - Fast Gear 1: skips contiguous Inactive / CSET_OLD / CSET_YOUNG runs.
@@ -406,8 +429,10 @@ void helix_workerOldUpdateRefs(HelixHeap *heap) {
         if (!atomic_compare_exchange_weak_explicit(
                 &heap->oldPhase4Cursor, &cur, sliceEnd, memory_order_relaxed,
                 memory_order_relaxed)) {
+            localCasRetries++;
             continue;
         }
+        localCardsScanned += (uint64_t)(sliceEnd - cur);
 
         if (isYoung) {
             if (atomic_load_explicit(&reg->bitmapState, memory_order_acquire) !=
@@ -504,6 +529,9 @@ void helix_workerOldUpdateRefs(HelixHeap *heap) {
     }
     drainOldGroupLateCopies(heap, &lateCtx);
     oldGroupLateCtxDestroy(&lateCtx);
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localCardsScanned,
+                                  localCardsScanned * (uint64_t)HELIX_CARD_SIZE,
+                                  localCasRetries);
     helix_resetWorkerPlabs(heap);
 }
 
@@ -602,13 +630,14 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap) {
 // `cardTable`) and `oldGroupCardSnapshot` (pre-Group-g Old-to-Young cards ->
 // `cardTable`) outside STW while `youngGcBlocked` holds Young GC until the
 // merge finishes, restoring the zero-invariant on both auxiliary card tables.
-void helix_workerOldMergeCards(HelixHeap *heap) {
+void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     size_t totalCards = heap->taskLimit;
     const size_t batch = totalCards >= 65536U ? 8192U : 1024U;
     uint8_t *drainCards = heap->oldGroupDrainCards;
     uint8_t *snapCards = heap->oldGroupCardSnapshot;
     uint8_t *deltaCards = heap->oldDeltaCards;
     uint8_t *activeCards = heap->cardTable;
+    uint64_t localCardsScanned = 0ULL;
 
     for (;;) {
         size_t start = atomic_fetch_add_explicit(&heap->taskCursor, batch,
@@ -618,6 +647,7 @@ void helix_workerOldMergeCards(HelixHeap *heap) {
         size_t end = start + batch;
         if (end > totalCards)
             end = totalCards;
+        localCardsScanned += (uint64_t)(end - start);
 
         size_t c = start;
         while (c < end) {
@@ -640,6 +670,9 @@ void helix_workerOldMergeCards(HelixHeap *heap) {
             c++;
         }
     }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localCardsScanned,
+                                  localCardsScanned * (uint64_t)HELIX_CARD_SIZE,
+                                  0ULL);
 }
 
 uint32_t HelixCollector_ComputeBaseOldTriggerRegions(const HelixHeap *heap,
@@ -1011,7 +1044,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // WeakRefs, and immediately reclaim dead humongous & empty old regions.
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     HelixBarrier_FlushAllMutatorSatb(heap);
-    helix_workerOldMark(heap, true, /*allowObjectTracer=*/false,
+    helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, true,
+                        /*allowObjectTracer=*/false,
                         /*pinConservative=*/false, /*isConcurrent=*/false,
                         /*isParallel=*/false);
 

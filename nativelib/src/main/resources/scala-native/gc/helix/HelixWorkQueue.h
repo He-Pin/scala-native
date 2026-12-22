@@ -296,6 +296,27 @@ static inline void HelixLocalStack_Flush(HelixLocalStack *ls) {
     }
 }
 
+// Work-stealing half-split for multi-core object-stack tracing:
+// Checks thread-local shareability first (zero shared cache-line traffic in
+// the common <8-item case), then checks if the shared work queue is empty and
+// splits the upper half into a shared chunk so idle sibling workers steal work
+// in O(log P) rounds while the caller continues on its lower half.
+static inline void HelixLocalStack_ShareHalf(HelixLocalStack *ls) {
+    if (ls->cur == NULL || ls->cur->count < 8U) {
+        return;
+    }
+    if (HelixWorkQueue_ChunkCount(ls->shared) != 0U) {
+        return;
+    }
+    size_t share = ls->cur->count / 2U;
+    size_t keep = ls->cur->count - share;
+    HelixWorkChunk *half = HelixLocalStack_TakeEmptyChunk(ls);
+    memcpy(half->items, ls->cur->items + keep, share * sizeof(void *));
+    half->count = share;
+    ls->cur->count = keep;
+    HelixWorkQueue_PushChunk(ls->shared, half);
+}
+
 // =============================================================================
 // FIFO Chunked Span Queue for Page-Centric Old Marking (8 KiB spans)
 // =============================================================================
@@ -485,6 +506,52 @@ static inline void HelixLocalSpanQueue_Push(HelixLocalSpanQueue *lq,
 // when finishing a root object) so multi-core workers scale immediately.
 static inline void HelixLocalSpanQueue_Publish(HelixLocalSpanQueue *lq) {
     if (lq->pushChunk != NULL && lq->pushChunk->count > 0) {
+        HelixSpanQueue_PushChunk(lq->shared, lq->pushChunk);
+        lq->pushChunk = NULL;
+    }
+}
+
+// Work-stealing half-split for multi-core Green Tea Old marking:
+// Checks thread-local shareability first (zero shared cache-line polling when
+// <4 spans are buffered), then exposes the OLDEST half of locally buffered
+// spans (preserving FIFO aging & liveBitmap coalescing) to idle sibling
+// workers while keeping the remaining spans in `popChunk` so the caller does
+// not immediately pop back the chunk it just published.
+static inline void HelixLocalSpanQueue_ShareHalf(HelixLocalSpanQueue *lq) {
+    size_t popRem = (lq->popChunk != NULL && lq->popChunk->count > lq->popPos)
+                        ? (lq->popChunk->count - lq->popPos)
+                        : 0U;
+    size_t pushCnt = (lq->pushChunk != NULL) ? lq->pushChunk->count : 0U;
+    if (popRem < 4U && pushCnt < 4U) {
+        return;
+    }
+    if (HelixSpanQueue_ChunkCount(lq->shared) != 0U) {
+        return;
+    }
+    if (lq->popChunk != NULL && popRem == 0U) {
+        HelixLocalSpanQueue_ReleaseEmpty(lq, lq->popChunk);
+        lq->popChunk = NULL;
+        lq->popPos = 0;
+    }
+    if (lq->popChunk == NULL && pushCnt > 0U) {
+        lq->popChunk = lq->pushChunk;
+        lq->pushChunk = NULL;
+        lq->popPos = 0;
+        popRem = pushCnt;
+        pushCnt = 0U;
+    }
+    // Prefer splitting the oldest half of `popChunk` first (FIFO aging).
+    if (popRem >= 4U) {
+        size_t share = popRem / 2U;
+        HelixSpanChunk *half = HelixLocalSpanQueue_TakeEmpty(lq);
+        memcpy(half->spans, lq->popChunk->spans + lq->popPos,
+               share * sizeof(uint32_t));
+        half->count = share;
+        lq->popPos += share;
+        HelixSpanQueue_PushChunk(lq->shared, half);
+        return;
+    }
+    if (lq->popChunk != NULL && pushCnt >= 4U) {
         HelixSpanQueue_PushChunk(lq->shared, lq->pushChunk);
         lq->pushChunk = NULL;
     }

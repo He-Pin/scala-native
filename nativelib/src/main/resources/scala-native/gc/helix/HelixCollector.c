@@ -2025,33 +2025,33 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         helix_workerYoungEvac(heap, workerId);
         break;
     case HELIX_TASK_OLD_MARK:
-        helix_workerOldMark(heap, true, /*allowObjectTracer=*/false,
+        helix_workerOldMark(heap, workerId, true, /*allowObjectTracer=*/false,
                             /*pinConservative=*/false, /*isConcurrent=*/true,
                             /*isParallel=*/true);
         break;
     case HELIX_TASK_OLD_BUILD_RSET:
-        helix_workerOldBuildRSet(heap);
+        helix_workerOldBuildRSet(heap, workerId);
         break;
     case HELIX_TASK_OLD_EVAC_GROUP:
-        helix_workerOldEvacGroup(heap);
+        helix_workerOldEvacGroup(heap, workerId);
         break;
     case HELIX_TASK_OLD_UPDATE_REFS:
-        helix_workerOldUpdateRefs(heap);
+        helix_workerOldUpdateRefs(heap, workerId);
         break;
     case HELIX_TASK_OLD_DRAIN_LVB_COPIES:
         helix_workerOldDrainLvbCopies(heap);
         break;
     case HELIX_TASK_OLD_MERGE_CARDS:
-        helix_workerOldMergeCards(heap);
+        helix_workerOldMergeCards(heap, workerId);
         break;
     case HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS:
         helix_workerOldResolveYoungRoots(heap);
         break;
     case HELIX_TASK_RECLAIM_REGIONS:
-        HelixHeap_WorkerReclaimRegions(heap);
+        HelixHeap_WorkerReclaimRegions(heap, workerId);
         break;
     case HELIX_TASK_FULL_MARK:
-        helix_workerOldMark(heap, false, /*allowObjectTracer=*/true,
+        helix_workerOldMark(heap, workerId, false, /*allowObjectTracer=*/true,
                             /*pinConservative=*/true, /*isConcurrent=*/false,
                             /*isParallel=*/true);
         break;
