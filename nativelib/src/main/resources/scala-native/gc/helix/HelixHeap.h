@@ -224,6 +224,20 @@ typedef struct HelixHeap {
     // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
     // heaps.
     _Atomic(uint32_t) activePinnedRegionId;
+    // Immix-style 512B-aligned zeroed free gaps inside swept pinned Young
+    // regions (populated only during Full STW under pin-fragmented low-free
+    // conditions; cleared at every GC cycle start and fork; protected by
+    // regionLock with lock-free hint/bytes for zero fast-path overhead).
+    struct HelixRecycledGap {
+        uint32_t regionId;
+        uintptr_t cursor;
+        uintptr_t end;
+    } *recycledGaps;
+    uint32_t recycledGapCount;
+    uint32_t recycledGapCapacity;
+    _Atomic(uint32_t) recycledGapHint;
+    _Atomic(size_t) recycledGapBytes;
+    _Atomic(uint32_t) recycledGapMisses;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -724,6 +738,29 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
 void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize);
 void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab);
+
+// Each 64-bit allocBitmap word covers 64 x 8B granules = 512 bytes.
+// Aligning TLAB/PLAB/recycled-gap slices to 512B guarantees every slice owns
+// disjoint allocBitmap words and card boundaries.
+#define HELIX_ALLOC_BITMAP_WORD_BYTES                                          \
+    ((size_t)64U << HELIX_BITMAP_GRANULARITY_SHIFT)
+
+void HelixHeap_ClearRecycledGaps(HelixHeap *heap);
+bool HelixHeap_PushRecycledGapSTW(HelixHeap *heap, uint32_t regionId,
+                                  uintptr_t start, uintptr_t end);
+
+// True while pin-swept recycled gaps provide usable free headroom for the
+// active allocation stream. After 4 consecutive size-mismatched/Humongous
+// misses (unfit residuals), stops suppressing proactive GC triggers so the
+// heap never grows unnecessarily or stalls waiting for OOM.
+static inline bool
+HelixHeap_HasUsableRecycledGapHeadroom(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->recycledGapBytes,
+                                memory_order_acquire) >=
+               heap->tlabMinRefillSize &&
+           atomic_load_explicit(&heap->recycledGapMisses,
+                                memory_order_acquire) < 4U;
+}
 
 // Exact object lookup via allocBitmap (supports interior pointers).
 Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,

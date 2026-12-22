@@ -780,13 +780,26 @@ static void helix_runPreemptibleOldPhase4Task(HelixHeap *heap,
     }
 }
 
-bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
+bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
+                          uint64_t expectedFullGcCount) {
     if (!callerIsMutator) {
         if (!mutex_tryLock(&heap->gcCycleLock)) {
             return false;
         }
     } else {
         helix_acquireGcCycleLock(heap, true);
+    }
+
+    // Abort stale or proactive-background Old GC if usable pin-swept recycled
+    // gaps are available (closing both Full-STW-epoch races and concurrent
+    // gap-hit `recycledGapMisses` 4 -> 0 flips).
+    if (UNLIKELY(
+            (!callerIsMutator ||
+             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
+                 expectedFullGcCount) &&
+            HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        mutex_unlock(&heap->gcCycleLock);
+        return false;
     }
 
     // Ensure cardSnapshot, liveBitmap, oldDeltaCards, oldGroupCardSnapshot,
@@ -844,6 +857,20 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     // =========================================================================
     bool dbgOld = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG);
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
+    // Atomic STW recheck with all mutators paused: closes any TOCTOU window
+    // where a mutator gap hit flipped `recycledGapMisses` 4 -> 0 before STW.
+    if (UNLIKELY(
+            (!callerIsMutator ||
+             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
+                 expectedFullGcCount) &&
+            HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        HelixSynchronizer_Release(callerIsMutator);
+        atomic_store_explicit(&heap->youngGcBlocked, false,
+                              memory_order_release);
+        mutex_unlock(&heap->gcCycleLock);
+        HelixHeap_NotifyGcProgress(heap);
+        return false;
+    }
     uint64_t imT0 = dbgOld ? Time_current_nanos() : 0ULL;
     MemoryPools_beforeCollection();
 
@@ -854,8 +881,21 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
-    atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixHeap_ClearRecycledGaps(heap);
+    // Keep activePinnedRegionId intact across Old Mark if it still holds
+    // permanent pins so subsequent BlobArray allocations continue packing into
+    // the same pinned region instead of pinning a new region every Old GC.
+    {
+        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
+                                              memory_order_relaxed);
+        if (pinId != UINT32_MAX &&
+            (pinId >= HelixHeap_CommittedRegions(heap) ||
+             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
+                                  memory_order_relaxed) == 0U)) {
+            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
+                                  memory_order_release);
+        }
+    }
     uint64_t imT1 = dbgOld ? Time_current_nanos() : 0ULL;
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
@@ -1048,6 +1088,20 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
             }
         }
     }
+    // Reset activePinnedRegionId strictly inside Final-Mark STW if it no longer
+    // holds permanent pins (preserving any pinned region excluded from Phase 2
+    // grouping, and preventing concurrent mutator CAS clobbering after STW).
+    {
+        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
+                                              memory_order_relaxed);
+        if (pinId != UINT32_MAX &&
+            (pinId >= committed ||
+             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
+                                  memory_order_relaxed) == 0U)) {
+            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
+                                  memory_order_release);
+        }
+    }
     HelixSynchronizer_Release(callerIsMutator);
     if (deferredFinalReclaim > 0U) {
         HelixHeap_FinishDeferredReclaim(heap, heap->oldReclaimIds,
@@ -1069,8 +1123,6 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     // Clear shared Old copy region before assigning groupIds so co-running
     // Young promotions never reuse a region entering a collection group.
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
-    atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                          memory_order_release);
     committed = HelixHeap_CommittedRegions(heap);
     double curPromoBps = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                       memory_order_relaxed);

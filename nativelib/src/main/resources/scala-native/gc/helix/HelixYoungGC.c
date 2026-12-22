@@ -423,7 +423,12 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         runEnd++;
                     }
                     size_t runLen = runEnd - c;
-                    if (runLen >= 16U) {
+                    // Also stay on the linear zero-materialization path for the
+                    // final contiguous dirty tail slice [cur, activeEnd) of a
+                    // pinned/non-CSet Young region (< 16 remainder cards), so
+                    // `(usedCards % 64) in [1..15]` never forces full-region
+                    // allocBitmap materialization.
+                    if (runLen >= 16U || (c == cur && runEnd == activeEnd)) {
                         if (UNLIKELY(oldActive)) {
                             for (size_t k = c; k < runEnd; k++) {
                                 if (heap->cardSnapshot[k] != 0) {
@@ -920,7 +925,8 @@ static void updateAndPruneOldMarkQueuesForYoungCSetSTW(HelixHeap *heap) {
                                    &heap->oldWeakRefQueue, false);
 }
 
-bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
+bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
+                            uint64_t expectedFullGcCount) {
     // Only one Young GC runs at a time; can co-run with Old GC Phase 1
     // (Concurrent Mark), Phase 2 (Grouping), Phase 3 (RSet build), between
     // Phase 4 Groups, and preemptively inside Phase 4.2/4.3/4.3b once Old
@@ -968,6 +974,23 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
         thread_yield();
     }
 
+    // Abort stale or proactive-background Young GC if usable pin-swept recycled
+    // gaps are available: background coordinators (`!callerIsMutator`) must
+    // always defer to usable recycled gaps (even if a concurrent gap hit reset
+    // `recycledGapMisses` from 4 -> 0 without changing `fullGcCount`), while
+    // mutator callers abort when a Full STW completed since
+    // `expectedFullGcCount`.
+    if (UNLIKELY(
+            (!callerIsMutator ||
+             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
+                 expectedFullGcCount) &&
+            HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        atomic_store_explicit(&heap->youngGcActive, false,
+                              memory_order_release);
+        HelixHeap_NotifyGcProgress(heap);
+        return false;
+    }
+
     // Clear any stale preemption request now that Young GC has entered.
     atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                           memory_order_release);
@@ -991,6 +1014,20 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // Short STW Init-Young
     // -------------------------------------------------------------------------
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
+    // Atomic STW recheck with all mutators paused: closes any TOCTOU window
+    // where a mutator gap hit flipped `recycledGapMisses` 4 -> 0 (or a Full
+    // STW completed) before STW acquisition.
+    if (UNLIKELY(
+            (!callerIsMutator ||
+             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
+                 expectedFullGcCount) &&
+            HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        HelixSynchronizer_Release(callerIsMutator);
+        atomic_store_explicit(&heap->youngGcActive, false,
+                              memory_order_release);
+        HelixHeap_NotifyGcProgress(heap);
+        return false;
+    }
     bool dbgTiming = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG);
     uint64_t iyT0 = dbgTiming ? Time_current_nanos() : 0ULL;
     MemoryPools_beforeCollection();
@@ -1002,6 +1039,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
+    HelixHeap_ClearRecycledGaps(heap);
 
     // Clear Young-domain cycle pins on Young/Survivor regions (never touch
     // HELIX_CYCLE_PIN_OLD_GROUP bits).
@@ -1112,8 +1150,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
                     atomic_load_explicit(&r->age, memory_order_relaxed);
                 uint8_t nextAge = curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
                 atomic_store_explicit(&r->age, nextAge, memory_order_relaxed);
+                uint8_t promoAge = atomic_load_explicit(
+                    &heap->tenuringThreshold, memory_order_relaxed);
+                uint8_t floorAge =
+                    heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE
+                        ? heap->maxPromotionAge
+                        : (uint8_t)HELIX_PROMOTION_AGE;
+                if (promoAge < floorAge) {
+                    promoAge = floorAge;
+                }
                 if (!oldActive &&
-                    (nextAge >= HELIX_PROMOTION_AGE ||
+                    (nextAge >= promoAge ||
                      atomic_load_explicit(&r->permanentPinCount,
                                           memory_order_relaxed) > 0U)) {
                     atomic_store_explicit(&r->state, HELIX_REGION_OLD,
@@ -1544,6 +1591,9 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                 uint32_t youngR, uint32_t freeR) {
     if (committed == 0U || youngR == 0U)
         return false;
+    if (UNLIKELY(HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        return false;
+    }
     if (heap->youngTriggerExplicit) {
         return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
     }

@@ -52,6 +52,9 @@ LEAN_SPEC="$FORMAL_DIR/HelixConcurrentGC.lean"
 WS_TLA_SPEC="$FORMAL_DIR/HelixWorkSpan.tla"
 WS_TLA_CFG="$FORMAL_DIR/HelixWorkSpan.cfg"
 WS_LEAN_SPEC="$FORMAL_DIR/HelixWorkSpan.lean"
+PIN_TLA_SPEC="$FORMAL_DIR/HelixPinRescue.tla"
+PIN_TLA_CFG="$FORMAL_DIR/HelixPinRescue.cfg"
+PIN_LEAN_SPEC="$FORMAL_DIR/HelixPinRescue.lean"
 WS_PY_GATE="$ROOT/scripts/check-helix-workspan.py"
 
 # --- Locate Lean 4.19.0 ---
@@ -116,6 +119,33 @@ if echo "$WS_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool
   exit 1
 fi
 echo "Lean 4 Work-Span Brent proof PASSED (zero sorry, constructive Core/Std axioms only)."
+
+echo "=== [2b/4] Lean 4 Unbounded Pin-Rescue & Recycled-Gap Proof (HelixPinRescue.lean) ==="
+"$LEAN_BIN" "$PIN_LEAN_SPEC"
+
+PIN_AXIOM_OUT="$(
+  cat "$PIN_LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
+#print axioms HelixPinRescue.lockWord_storeState_preserves_hash
+#print axioms HelixPinRescue.lockWord_storeState_sets_state
+#print axioms HelixPinRescue.lockWord_installHash_preserves_state
+#print axioms HelixPinRescue.lockWord_installHash_sets_hash
+#print axioms HelixPinRescue.aligned_gap_strictly_disjoint
+#print axioms HelixPinRescue.tail_gap_strictly_disjoint
+#print axioms HelixPinRescue.tams_guard_protects_compact_targets
+#print axioms HelixPinRescue.moved_holder_discovered_via_allocBitmap
+#print axioms HelixPinRescue.intraCard_granuleStep_finds_survivor
+#print axioms HelixPinRescue.pin_rescue_reachable_safe
+#print axioms HelixPinRescue.gap_progress_conservation
+#print axioms HelixPinRescue.amortized_gaps_consumed_before_proactive_gc
+#print axioms HelixPinRescue.pin_rescue_full_cycle_witness
+EOF
+)"
+echo "$PIN_AXIOM_OUT"
+if echo "$PIN_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
+  echo "ERROR: Unexpected or unsound axiom detected in HelixPinRescue.lean!" >&2
+  exit 1
+fi
+echo "Lean 4 Pin-Rescue proof PASSED (zero sorry, constructive Core/Std axioms only)."
 
 if [[ "$MODE" == "lean-only" ]]; then
   exit 0
@@ -187,5 +217,25 @@ echo "=== [4c/4] Apalache Quantitative Min-Time-Advance Work-Span Check (length=
   --smt-encoding=arrays \
   --length="$WORKSPAN_LENGTH" \
   "$WS_TLA_SPEC"
+
+echo "=== [4d/4] Apalache Symbolic Pin-Rescue & Recycled-Gap Check (length=$APALACHE_LENGTH) ==="
+"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/pin-typecheck" "$PIN_TLA_SPEC"
+"$APALACHE_BIN" check \
+  --out-dir="$RUN_DIR/pin-check" \
+  --config="$PIN_TLA_CFG" \
+  --smt-encoding=arrays \
+  --length="$APALACHE_LENGTH" \
+  "$PIN_TLA_SPEC"
+
+if [[ "$MODE" == "quick" ]]; then
+  echo "=== [4e/4] Apalache Randomized Pin-Rescue Simulation (length=20, max-run=30) ==="
+  "$APALACHE_BIN" simulate \
+    --out-dir="$RUN_DIR/pin-simulate" \
+    --config="$PIN_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length=20 \
+    --max-run=30 \
+    "$PIN_TLA_SPEC"
+fi
 
 echo "ALL HELIX GC FORMAL SAFETY & QUANTITATIVE WORK-SPAN CHECKS PASSED."

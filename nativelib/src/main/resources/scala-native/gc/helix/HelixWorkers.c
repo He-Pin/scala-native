@@ -268,7 +268,9 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
         helix_mutex_unlock(&heap->bgLock);
 
         if (doYoung) {
-            HelixCollector_CollectYoung(heap, false);
+            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                HelixCollector_CollectYoung(heap, false);
+            }
             if (HelixHeap_HasDecayableFreeRegions(heap)) {
                 if (heap->oldBgThreadStarted) {
                     helix_mutex_lock(&heap->bgLock);
@@ -279,7 +281,7 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                 }
             }
         }
-        if (doOldFallback) {
+        if (doOldFallback && !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
             HelixCollector_CollectOld(heap, false);
             HelixHeap_DecayFreeRegionsMode(heap, true);
         }
@@ -339,8 +341,10 @@ helixOldBackgroundCoordinator(void *rawArg) {
         helix_mutex_unlock(&heap->bgLock);
 
         if (doOld) {
-            HelixCollector_CollectOld(heap, false);
-            HelixHeap_DecayFreeRegionsMode(heap, true);
+            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+                HelixCollector_CollectOld(heap, false);
+                HelixHeap_DecayFreeRegionsMode(heap, true);
+            }
             HelixHeap_NotifyGcProgress(heap);
         } else if (doIdleDecay && HelixHeap_HasDecayableFreeRegions(heap)) {
             HelixHeap_DecayFreeRegionsMode(heap, false);
@@ -425,6 +429,9 @@ bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {
 }
 
 void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
+    if (HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+        return;
+    }
     if (!HelixHeap_EnsureBgCoordinator(heap))
         return;
     bool notifyYoung = false;

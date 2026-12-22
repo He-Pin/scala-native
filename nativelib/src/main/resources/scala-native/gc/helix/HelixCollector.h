@@ -41,6 +41,11 @@ Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
 // Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.
 bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator);
+// Same as HelixCollector_CollectYoung, but aborts cleanly without clearing
+// recycledGaps if a Full STW GC completed since `expectedFullGcCount` and
+// published usable pin-swept recycled gap headroom.
+bool HelixCollector_CollectYoungIfNoFull(HelixHeap *heap, bool callerIsMutator,
+                                         uint64_t expectedFullGcCount);
 
 // Trigger a group-wise concurrent Old GC:
 // Phase 1: Concurrent SATB Marking + CRDT piggyback
@@ -48,6 +53,8 @@ bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator);
 // groups) Phase 3: Group-wise Remembered Set Build (using CRDT) Phase 4:
 // Multi-round per-group concurrent evacuation + immediate reclamation
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator);
+bool HelixCollector_CollectOldIfNoFull(HelixHeap *heap, bool callerIsMutator,
+                                       uint64_t expectedFullGcCount);
 
 // Fallback stop-the-world Full GC using all available CPU cores.
 bool HelixCollector_CollectFullSTW(HelixHeap *heap, bool callerIsMutator,

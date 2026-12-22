@@ -1014,10 +1014,10 @@ helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
     bool res = false;
     switch (op) {
     case HELIX_GC_OP_YOUNG:
-        res = helix_collectYoungImpl(heap, true);
+        res = helix_collectYoungImpl(heap, true, argU64);
         break;
     case HELIX_GC_OP_OLD:
-        res = helix_collectOldImpl(heap, true);
+        res = helix_collectOldImpl(heap, true, argU64);
         break;
     case HELIX_GC_OP_FULL:
         res = helix_collectFullSTWImpl(heap, true, argBool);
@@ -1042,9 +1042,9 @@ static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
                                              memory_order_relaxed) != 0) {
         switch (op) {
         case HELIX_GC_OP_YOUNG:
-            return helix_collectYoungImpl(heap, self != NULL);
+            return helix_collectYoungImpl(heap, self != NULL, argU64);
         case HELIX_GC_OP_OLD:
-            return helix_collectOldImpl(heap, self != NULL);
+            return helix_collectOldImpl(heap, self != NULL, argU64);
         case HELIX_GC_OP_FULL:
             return helix_collectFullSTWImpl(heap, self != NULL, argBool);
         case HELIX_GC_OP_FULL_OOM:
@@ -1059,18 +1059,34 @@ static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
     return res;
 }
 
-bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator) {
+bool HelixCollector_CollectYoungIfNoFull(HelixHeap *heap, bool callerIsMutator,
+                                         uint64_t expectedFullGcCount) {
     if (callerIsMutator) {
-        return helixRunAsMutatorGc(heap, HELIX_GC_OP_YOUNG, false, 0ULL);
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_YOUNG, false,
+                                   expectedFullGcCount);
     }
-    return helix_collectYoungImpl(heap, false);
+    return helix_collectYoungImpl(heap, false, expectedFullGcCount);
+}
+
+bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator) {
+    uint64_t seenFull =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    return HelixCollector_CollectYoungIfNoFull(heap, callerIsMutator, seenFull);
+}
+
+bool HelixCollector_CollectOldIfNoFull(HelixHeap *heap, bool callerIsMutator,
+                                       uint64_t expectedFullGcCount) {
+    if (callerIsMutator) {
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_OLD, false,
+                                   expectedFullGcCount);
+    }
+    return helix_collectOldImpl(heap, false, expectedFullGcCount);
 }
 
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator) {
-    if (callerIsMutator) {
-        return helixRunAsMutatorGc(heap, HELIX_GC_OP_OLD, false, 0ULL);
-    }
-    return helix_collectOldImpl(heap, false);
+    uint64_t seenFull =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    return HelixCollector_CollectOldIfNoFull(heap, callerIsMutator, seenFull);
 }
 
 // =============================================================================
@@ -1088,6 +1104,376 @@ static void fullUpdateSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         Object *fwd = HelixObject_ForwardedAddr(h);
         atomic_store_explicit(slot, (uintptr_t)fwd, memory_order_relaxed);
     }
+}
+
+static void markExactFullPinCallback(HelixHeap *heap, Object *obj,
+                                     void *userCtx) {
+    (void)userCtx;
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
+        return;
+    }
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        return;
+    }
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+    if (rIdx >= HelixHeap_CommittedRegions(heap)) {
+        return;
+    }
+    HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+        &heap->regions[rIdx].state, memory_order_relaxed);
+    if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
+        st != HELIX_REGION_OLD) {
+        return;
+    }
+    size_t g = HelixHeap_GranuleIndex(heap, addr);
+    HelixBitmap_SetExclusiveRelaxed(&heap->scannedBitmap, g);
+}
+
+static inline bool rttiHasConservativeFields(const Rtti *rtti) {
+    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+        return Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_CONSERVATIVE;
+    }
+    if (UNLIKELY(Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
+        return true;
+    }
+    int32_t *offsets = rtti->refFieldOffsets;
+    int i = 0;
+    while (offsets[i] != LAST_FIELD_OFFSET) {
+        i++;
+    }
+    return offsets[i + 1] != LAST_FIELD_OFFSET;
+}
+
+// Reuses `heap->scannedBitmap` (idle after HELIX_TASK_FULL_MARK completes) as
+// an exact per-object conservative-pin bitmap so Full STW can safely evacuate
+// unpinned live objects out of conservatively cycle-pinned regions while
+// keeping every root/stack/waiting-stack/ObjectTracer/BlobArray/raw-Ptr target
+// strictly in place. Scans `allocBitmap` live objects across ALL committed
+// regions (including newly compacted To-Space copies whose `liveBitmap` bits
+// are not set, where `addr >= tams`) plus `specialObjects` as defense in depth.
+static void markExactConservativePinnedObjectsSTW(HelixHeap *heap) {
+    uint32_t committedNow = HelixHeap_CommittedRegions(heap);
+    size_t committedGranules =
+        (size_t)committedNow *
+        (heap->regionSize >> HELIX_ALLOC_ALIGNMENT_SHIFT);
+    HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0, committedGranules);
+
+    // 1. OS thread stacks, registers, waiting coroutine stacks, static roots.
+    HelixRoots_ScanAll(heap, /*pinRegions=*/false, HELIX_ROOT_FILTER_ALL, -1,
+                       markExactFullPinCallback, NULL);
+
+    // 2. Live conservative heap objects (ObjectTracer SuspendedStacks,
+    //    BlobArrays, and objects with raw Ptr fields in refFieldOffsets),
+    //    covering both unmoved marked objects and To-Space copies moved during
+    //    normal unpinned compaction (`addr >= tams` -> live without
+    //    liveBitmap).
+    for (uint32_t i = 0; i < committedNow; i++) {
+        HelixRegion *r = &heap->regions[i];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st) ||
+            st == HELIX_REGION_HUMONGOUS_CONT) {
+            continue;
+        }
+        uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+        if (st == HELIX_REGION_HUMONGOUS_START) {
+            size_t g = HelixHeap_GranuleIndex(heap, base);
+            if (HelixBitmap_Test(&heap->liveBitmap, g)) {
+                Object *obj = (Object *)base;
+                uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+                if (h != 0U && !HelixObject_IsForwardedWord(h) &&
+                    rttiHasConservativeFields(HelixObject_RttiFromHeader(h))) {
+                    helix_scanObjectConservativeFields(
+                        heap, obj, /*pinRegions=*/false,
+                        /*allowObjectTracer=*/true, /*skipAboveTams=*/false,
+                        HELIX_ROOT_FILTER_ALL, -1, markExactFullPinCallback,
+                        NULL);
+                }
+            }
+            continue;
+        }
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        size_t gCur = HelixHeap_GranuleIndex(heap, base);
+        size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+        size_t found = 0;
+        while (
+            HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &found)) {
+            Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+            if (h != 0U && !HelixObject_IsForwardedWord(h) &&
+                HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
+                rttiHasConservativeFields(HelixObject_RttiFromHeader(h))) {
+                helix_scanObjectConservativeFields(
+                    heap, obj, /*pinRegions=*/false,
+                    /*allowObjectTracer=*/true, /*skipAboveTams=*/false,
+                    HELIX_ROOT_FILTER_ALL, -1, markExactFullPinCallback, NULL);
+            }
+            gCur = found + 1U;
+        }
+    }
+
+    // 3. Defense-in-depth over specialObjects (resolving any forwarding from
+    //    normal unpinned compaction).
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        Object *raw = heap->specialObjects[i];
+        if (raw == NULL || !HelixHeap_ContainsPtr(heap, raw)) {
+            continue;
+        }
+        Object *obj = HelixObject_ResolveForwarded(raw);
+        if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
+            continue;
+        }
+        if (HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
+            !helixIsResumedObjectTracerOwner(obj)) {
+            helix_scanObjectConservativeFields(
+                heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/true,
+                /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,
+                markExactFullPinCallback, NULL);
+        }
+    }
+}
+
+// Sweep dead objects from surviving pinned or sparse pre-compaction regions
+// during Full STW when freeRegionCount is low (e.g. conservative virtual-thread
+// stack pinning on tight 4-16 MB heaps): clears dead allocBitmap bits, zeroes
+// dead intervals, trims r->top, converts eligible swept regions to YOUNG
+// (HELIX_BM_ANCHORS_ONLY), and publishes 512B-aligned zeroed gaps into
+// heap->recycledGaps so mutators reclaim >90% of dead space without OOM.
+// Bounded by BOTH `sweepBudgetBytes` (zeroing bytes) and `maxSweepRegions`
+// (scanned/converted region count) per Full STW cycle to prevent O(heap) STW
+// pauses on multi-GB heaps.
+static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
+                                                uint32_t committed,
+                                                size_t sweepBudgetBytes,
+                                                uint32_t maxSweepRegions,
+                                                uint32_t *outFreed) {
+    uint32_t gapsPushed = 0U;
+    uint32_t sweptRegions = 0U;
+    size_t sweptZeroBytes = 0U;
+    size_t minGap = heap->tlabMinRefillSize;
+    for (uint32_t i = 0; i < committed; i++) {
+        if (sweptZeroBytes >= sweepBudgetBytes ||
+            sweptRegions >= maxSweepRegions) {
+            break;
+        }
+        HelixRegion *r = &heap->regions[i];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR &&
+            st != HELIX_REGION_OLD) {
+            continue;
+        }
+        uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+        uintptr_t regionEnd = base + heap->regionSize;
+        uintptr_t oldTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        // Strictly restrict sweep to pre-compaction marked regions (tams ==
+        // oldTop > base) so freshly populated compactPlab To-Space regions
+        // (tams == base < top, allocate-black) are never touched.
+        if (oldTop <= base || tams != oldTop) {
+            continue;
+        }
+        bool isPinned = HelixRegion_IsPinned(r);
+        size_t estLive =
+            atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
+        // Never touch dense unpinned regions (> 50% live; normal compaction
+        // handles unpinned sparse regions while dense unpinned regions stay
+        // intact) and never demote dense pinned OLD regions (> 75% live) to
+        // YOUNG just to harvest a small tail sliver.
+        if (!isPinned && estLive > heap->regionSize / 2U) {
+            continue;
+        }
+        if (st == HELIX_REGION_OLD && estLive > (heap->regionSize * 3U) / 4U) {
+            continue;
+        }
+        size_t used = (size_t)(oldTop - base);
+        if (estLive > 0U && used <= estLive + minGap &&
+            (size_t)(regionEnd - oldTop) < minGap) {
+            continue;
+        }
+        uintptr_t oldDirtyEst =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        uintptr_t zeroEndEst = oldTop > oldDirtyEst ? oldTop : oldDirtyEst;
+        if (zeroEndEst > regionEnd) {
+            zeroEndEst = regionEnd;
+        }
+        size_t estZeroWork =
+            zeroEndEst > base ? (size_t)(zeroEndEst - base) : 0U;
+        if (estZeroWork > estLive) {
+            estZeroWork -= estLive;
+        } else {
+            estZeroWork = 0U;
+        }
+        if (sweptZeroBytes > 0U &&
+            sweptZeroBytes + estZeroWork > sweepBudgetBytes) {
+            continue;
+        }
+        sweptRegions++;
+
+        // Intersect allocBitmap with liveBitmap: clears both dead unmarked
+        // objects and leaves already-scrubbed forwarded shells cleared.
+        size_t gStart = HelixHeap_GranuleIndex(heap, base);
+        size_t gEnd = HelixHeap_GranuleIndex(heap, oldTop);
+        size_t wStart = gStart >> 6;
+        size_t wEnd = (gEnd + 63U) >> 6;
+        for (size_t w = wStart; w < wEnd; w++) {
+            uint64_t a = atomic_load_explicit(&heap->allocBitmap.words[w],
+                                              memory_order_relaxed);
+            uint64_t l = atomic_load_explicit(&heap->liveBitmap.words[w],
+                                              memory_order_relaxed);
+            uint64_t kept = a & l;
+            if (kept != a) {
+                atomic_store_explicit(&heap->allocBitmap.words[w], kept,
+                                      memory_order_relaxed);
+            }
+        }
+
+        // First scan surviving objects: zero dead gaps and count reclaimable
+        // aligned space.
+        uintptr_t prevEnd = base;
+        size_t survivingBytes = 0U;
+        size_t reclaimableBytes = 0U;
+        size_t gCur = gStart;
+        size_t found = 0U;
+        while (
+            HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &found)) {
+            uintptr_t objAddr = HelixHeap_AddrForGranule(heap, found);
+            Object *obj = (Object *)objAddr;
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+            if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+                HelixBitmap_ClearBitAtomic(&heap->allocBitmap, found);
+                gCur = found + 1U;
+                continue;
+            }
+            if (objAddr > prevEnd) {
+                size_t holeLen = (size_t)(objAddr - prevEnd);
+                memset((void *)prevEnd, 0, holeLen);
+                sweptZeroBytes += holeLen;
+                // Reusing previously occupied addresses inside ANCHORS_ONLY
+                // regions requires `hasRecycledRegions == true` so
+                // helix_evacuateObjectImpl verifies slice object starts even on
+                // a tight first Full STW where zero whole regions were freed.
+                atomic_store_explicit(&heap->hasRecycledRegions, true,
+                                      memory_order_release);
+                uintptr_t gLo =
+                    Helix_AlignUp(prevEnd, HELIX_ALLOC_BITMAP_WORD_BYTES);
+                uintptr_t gHi =
+                    objAddr & ~(uintptr_t)(HELIX_ALLOC_BITMAP_WORD_BYTES - 1U);
+                if (gHi > gLo && (size_t)(gHi - gLo) >= minGap) {
+                    reclaimableBytes += (size_t)(gHi - gLo);
+                }
+            }
+            size_t sz = Helix_AlignUp(HelixObject_SizeFromHeader(obj, h),
+                                      HELIX_ALLOC_ALIGNMENT);
+            survivingBytes += sz;
+            prevEnd = objAddr + sz;
+            if (prevEnd > oldTop) {
+                prevEnd = oldTop;
+            }
+            gCur = found + 1U;
+        }
+
+        // If every object in this region died or was evacuated and no permanent
+        // pins remain, reclaim the entire region immediately.
+        if (survivingBytes == 0U &&
+            atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) ==
+                0U) {
+            HelixRegion_SetCyclePinned(r, false);
+            HelixHeap_FreeRegion(heap, i);
+            if (outFreed != NULL) {
+                (*outFreed)++;
+            }
+            continue;
+        }
+
+        uintptr_t oldDirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        uintptr_t zeroUntil = oldTop > oldDirty ? oldTop : oldDirty;
+        if (zeroUntil > regionEnd) {
+            zeroUntil = regionEnd;
+        }
+        if (zeroUntil > prevEnd) {
+            size_t tailZeroLen = (size_t)(zeroUntil - prevEnd);
+            memset((void *)prevEnd, 0, tailZeroLen);
+            sweptZeroBytes += tailZeroLen;
+            atomic_store_explicit(&heap->hasRecycledRegions, true,
+                                  memory_order_release);
+        }
+
+        uintptr_t tailStart =
+            Helix_AlignUp(prevEnd, HELIX_ALLOC_BITMAP_WORD_BYTES);
+        if (tailStart > regionEnd) {
+            tailStart = regionEnd;
+        }
+        size_t tailGap =
+            regionEnd > tailStart ? (size_t)(regionEnd - tailStart) : 0U;
+        if (tailGap >= minGap) {
+            reclaimableBytes += tailGap;
+        }
+
+        atomic_store_explicit(&r->liveBytes, survivingBytes,
+                              memory_order_relaxed);
+        atomic_store_explicit(&r->top, tailStart, memory_order_release);
+        atomic_store_explicit(&r->dirtyLimit, tailStart, memory_order_release);
+
+        if (reclaimableBytes < minGap) {
+            continue;
+        }
+
+        // Convert swept region to YOUNG (HELIX_BM_ANCHORS_ONLY) so recycled
+        // TLAB slices obey Initializing Store Elision, while existing surviving
+        // pinned objects retain their exact allocBitmap start bits and
+        // Full STW below dirties all active Old cards pointing into Young.
+        uint32_t expectedPin = i;
+        atomic_compare_exchange_strong_explicit(
+            &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
+            memory_order_acq_rel, memory_order_relaxed);
+        if (st != HELIX_REGION_YOUNG) {
+            HelixHeap_AccountRegionStateChange(heap, st, HELIX_REGION_YOUNG);
+            atomic_store_explicit(&r->state, HELIX_REGION_YOUNG,
+                                  memory_order_release);
+        }
+        atomic_store_explicit(&r->age, 0U, memory_order_relaxed);
+        atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+        atomic_store_explicit(&r->tams, base, memory_order_release);
+        atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
+                              memory_order_release);
+        atomic_store_explicit(&heap->hasRecycledRegions, true,
+                              memory_order_release);
+
+        // Publish all 512B-aligned interior gaps + trailing tail gap.
+        prevEnd = base;
+        gCur = gStart;
+        size_t gTailEnd = HelixHeap_GranuleIndex(heap, tailStart);
+        while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gTailEnd,
+                                       &found)) {
+            uintptr_t objAddr = HelixHeap_AddrForGranule(heap, found);
+            Object *obj = (Object *)objAddr;
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+            if (objAddr > prevEnd) {
+                uintptr_t gLo =
+                    Helix_AlignUp(prevEnd, HELIX_ALLOC_BITMAP_WORD_BYTES);
+                uintptr_t gHi =
+                    objAddr & ~(uintptr_t)(HELIX_ALLOC_BITMAP_WORD_BYTES - 1U);
+                if (gHi > gLo && (size_t)(gHi - gLo) >= minGap) {
+                    if (HelixHeap_PushRecycledGapSTW(heap, i, gLo, gHi)) {
+                        gapsPushed++;
+                    }
+                }
+            }
+            size_t sz = Helix_AlignUp(HelixObject_SizeFromHeader(obj, h),
+                                      HELIX_ALLOC_ALIGNMENT);
+            prevEnd = objAddr + sz;
+            gCur = found + 1U;
+        }
+        if (tailGap >= minGap) {
+            if (HelixHeap_PushRecycledGapSTW(heap, i, tailStart, regionEnd)) {
+                gapsPushed++;
+            }
+        }
+    }
+    return gapsPushed;
 }
 
 static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
@@ -1117,6 +1503,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         HelixBarrier_FlushMutatorSatb(heap, t);
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    HelixHeap_ClearRecycledGaps(heap);
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     size_t committedCards = HelixHeap_CommittedCards(heap);
@@ -1227,8 +1614,17 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
-    atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                          memory_order_release);
+    {
+        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
+                                              memory_order_relaxed);
+        if (pinId != UINT32_MAX &&
+            (pinId >= committed ||
+             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
+                                  memory_order_relaxed) == 0U)) {
+            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
+                                  memory_order_release);
+        }
+    }
     HelixAllocBuffer compactPlab = {0, 0, 0, UINT32_MAX, 0};
     uint32_t compacted = 0;
     // Two-pass sparsest-first compaction: pack <=33%-live regions first so even
@@ -1286,6 +1682,109 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             }
         }
     }
+
+    // Pin-Aware Partial Evacuation: when freeRegionCount remains scarce after
+    // normal unpinned compaction (e.g. tight 4-16 MB heaps with hundreds of
+    // conservatively stack-pinned suspended virtual threads), identify exact
+    // conservatively-referenced object granules in `scannedBitmap` and evacuate
+    // unpinned live objects out of pinned regions so dead space & tails can be
+    // swept cleanly below.
+    uint32_t minFreeTarget = committed / 4U;
+    if (minFreeTarget < 4U) {
+        minFreeTarget = 4U;
+    }
+    uint32_t freeAfterUnpinned =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    if (freeAfterUnpinned < minFreeTarget) {
+        bool hasPinnedSparse = false;
+        for (uint32_t i = 0; i < committed; i++) {
+            HelixRegion *r = &heap->regions[i];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if ((st == HELIX_REGION_YOUNG ||
+                 st == HELIX_REGION_YOUNG_SURVIVOR || st == HELIX_REGION_OLD) &&
+                HelixRegion_IsPinned(r) &&
+                atomic_load_explicit(&r->liveBytes, memory_order_relaxed) >
+                    0U) {
+                hasPinnedSparse = true;
+                break;
+            }
+        }
+        if (hasPinnedSparse) {
+            markExactConservativePinnedObjectsSTW(heap);
+            for (uint32_t i = 0; i < committed; i++) {
+                if (heap->csetTable[i] == HELIX_CSET_OLD) {
+                    continue;
+                }
+                HelixRegion *r = &heap->regions[i];
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &r->state, memory_order_relaxed);
+                if ((st != HELIX_REGION_YOUNG &&
+                     st != HELIX_REGION_YOUNG_SURVIVOR &&
+                     st != HELIX_REGION_OLD) ||
+                    !HelixRegion_IsPinned(r)) {
+                    continue;
+                }
+                size_t live =
+                    atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
+                if (live == 0U) {
+                    continue;
+                }
+                uintptr_t base =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                uintptr_t top =
+                    atomic_load_explicit(&r->top, memory_order_relaxed);
+                size_t gCur = HelixHeap_GranuleIndex(heap, base);
+                size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+                size_t found = 0U;
+                size_t evacuatedBytes = 0U;
+                while (HelixBitmap_FindNextSet(&heap->liveBitmap, gCur, gEnd,
+                                               &found)) {
+                    if (!HelixBitmap_Test(&heap->pinBitmap, found) &&
+                        !HelixBitmap_Test(&heap->scannedBitmap, found)) {
+                        Object *obj =
+                            (Object *)HelixHeap_AddrForGranule(heap, found);
+                        uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+                        if (h != 0U && !HelixObject_IsForwardedWord(h) &&
+                            !HelixObject_IsIntrinsicPinned(
+                                HelixObject_RttiFromHeader(h))) {
+                            size_t sz = HelixObject_SizeFromHeader(obj, h);
+                            uint32_t freeNow = atomic_load_explicit(
+                                &heap->freeRegionCount, memory_order_relaxed);
+                            size_t plabRem =
+                                compactPlab.limit > compactPlab.cursor
+                                    ? (size_t)(compactPlab.limit -
+                                               compactPlab.cursor)
+                                    : 0U;
+                            size_t copyRem =
+                                HelixActivePool_TotalRemainingBytes(
+                                    heap, &heap->activeOldCopyPool);
+                            size_t availBytes =
+                                plabRem + copyRem +
+                                (size_t)freeNow * heap->regionSize;
+                            if (availBytes < sz) {
+                                break;
+                            }
+                            heap->csetTable[i] = HELIX_CSET_OLD;
+                            Object *evac = HelixCollector_EvacuateObject(
+                                heap, obj, NULL, &compactPlab);
+                            if (evac != obj) {
+                                evacuatedBytes +=
+                                    Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
+                            }
+                        }
+                    }
+                    gCur = found + 1U;
+                }
+                if (evacuatedBytes > 0U) {
+                    size_t newLive =
+                        live > evacuatedBytes ? (live - evacuatedBytes) : 0U;
+                    atomic_store_explicit(&r->liveBytes, newLive,
+                                          memory_order_relaxed);
+                }
+            }
+        }
+    }
     HelixHeap_RetirePlab(heap, &compactPlab);
 
     // Fix all precise references in every surviving region (including any
@@ -1313,9 +1812,12 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
                                            &found)) {
                 Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
-                // Only scan live objects or newly evacuated copies (above
-                // tams).
-                if (HelixCollector_IsObjectLiveAfterOldMark(heap, obj)) {
+                // Only scan live non-forwarded objects or newly evacuated
+                // copies (above tams); skip forwarded shells inside partially
+                // evacuated pinned regions.
+                if (HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
+                    !HelixObject_IsForwardedWord(
+                        HelixObject_LoadHeaderRelaxed(obj))) {
                     visitObjectPreciseSlots(heap, obj, true,
                                             fullUpdateSlotVisitor, NULL);
                     // Also fix Weak/Soft/Phantom referents.
@@ -1336,7 +1838,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
              dbgPinPerm = 0, dbgOther = 0;
     size_t dbgLiveBytes = 0;
 
-    // Free all compacted regions & clear cycle pins.
+    // Free all compacted regions and scrub forwarded shells in pinned regions.
     for (uint32_t i = 0; i < committedPostCompact; i++) {
         if (heap->csetTable[i] == HELIX_CSET_OLD) {
             heap->csetTable[i] = HELIX_CSET_NONE;
@@ -1347,6 +1849,38 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
             }
         }
+    }
+
+    // When freeRegionCount is still low after compaction (pin-fragmented tight
+    // heap), sweep dead space inside surviving pinned/sparse regions, trim
+    // r->top, and publish 512B-aligned zeroed gaps into heap->recycledGaps so
+    // mutators can keep allocating without OOM. Bound per-STW zeroing to
+    // `max(clamp(minFreeTarget * regionSize, 16 MB, 64 MB), regionSize)` and
+    // cap total swept regions to `max(sweepBudget / regionSize, 1)` so multi-GB
+    // heaps never incur O(heap) STW pauses even on tail-only zero-memset scans.
+    uint32_t recycledGapsAdded = 0U;
+    if (atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed) <
+        minFreeTarget) {
+        size_t sweepBudget = (size_t)minFreeTarget * heap->regionSize;
+        if (sweepBudget < (size_t)16U * 1024U * 1024U) {
+            sweepBudget = (size_t)16U * 1024U * 1024U;
+        }
+        if (sweepBudget > (size_t)64U * 1024U * 1024U) {
+            sweepBudget = (size_t)64U * 1024U * 1024U;
+        }
+        if (sweepBudget < heap->regionSize) {
+            sweepBudget = heap->regionSize;
+        }
+        uint32_t maxSweepRegions = (uint32_t)(sweepBudget / heap->regionSize);
+        if (maxSweepRegions < 1U) {
+            maxSweepRegions = 1U;
+        }
+        recycledGapsAdded = sweepAndRecyclePinnedRegionsSTW(
+            heap, committed, sweepBudget, maxSweepRegions, &reclaimed);
+    }
+
+    // Collect post-sweep debug telemetry and clear cycle pins.
+    for (uint32_t i = 0; i < committedPostCompact; i++) {
         if (UNLIKELY(dbgFull)) {
             HelixRegion *r = &heap->regions[i];
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
@@ -1414,7 +1948,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->clearSoftReferences, false,
                           memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
-    atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_release);
     HelixHeap_TryShrinkTail(heap);
     helix_updateOldTriggerAfterMajorGC(heap);
 
@@ -1422,6 +1956,12 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixHeap_RefillEmergencyReserve(heap);
     MemoryPools_afterCollection();
     jmx_stats_record_collection(startNs, endNs);
+
+    // Clear stale pre-Full-STW async GC requests before releasing STW so
+    // background coordinators never immediately wake up and wipe freshly swept
+    // recycledGaps (or run redundant Young/Old cycles) right after Full STW.
+    atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
+    atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
 
     HelixSynchronizer_Release(callerIsMutator);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);
@@ -1432,11 +1972,12 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
 
     GC_LOG_DEBUG(
-        "Helix Full STW GC #%llu: emptyReclaimed=%u compacted=%u in %.2fms "
-        "(free=%u y=%u o=%u h=%u oth=%u pinCyc=%u pinPerm=%u live=%.2fMB)",
+        "Helix Full STW GC #%llu: emptyReclaimed=%u compacted=%u gaps=%u "
+        "in %.2fms (free=%u y=%u o=%u h=%u oth=%u pinCyc=%u pinPerm=%u "
+        "live=%.2fMB)",
         (unsigned long long)atomic_load(&heap->fullGcCount), reclaimed,
-        compacted, (double)(endNs - startNs) / 1e6, dbgFree, dbgYoung, dbgOld,
-        dbgHum, dbgOther, dbgPinCyc, dbgPinPerm,
+        compacted, recycledGapsAdded, (double)(endNs - startNs) / 1e6, dbgFree,
+        dbgYoung, dbgOld, dbgHum, dbgOther, dbgPinCyc, dbgPinPerm,
         (double)dbgLiveBytes / (1024.0 * 1024.0));
     return true;
 }
@@ -1529,6 +2070,13 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     if (committed == 0)
         return;
+    // While freshly swept recycledGaps provide usable headroom after a
+    // pin-aware Full STW, let mutators consume those gaps before firing
+    // proactive Young or Old collections (which clear recycledGaps at
+    // Init-Young/Init-Old).
+    if (UNLIKELY(HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+        return;
+    }
 
     uint32_t youngR =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
@@ -1567,11 +2115,13 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     } else {
         // Single-threaded build (or coordinator thread_create fallback): run
         // synchronously when threshold is exceeded.
+        uint64_t seenFull =
+            atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
         if (needYoung) {
-            HelixCollector_CollectYoung(heap, true);
+            HelixCollector_CollectYoungIfNoFull(heap, true, seenFull);
         }
-        if (needOld) {
-            HelixCollector_CollectOld(heap, true);
+        if (needOld && !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+            HelixCollector_CollectOldIfNoFull(heap, true, seenFull);
         }
     }
 }
@@ -1670,11 +2220,15 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
         }
         if (p >= rangeEnd)
             break;
-        uintptr_t nextBoundary =
-            Helix_AlignUp(p + HELIX_ALLOC_ALIGNMENT, HELIX_CARD_SIZE);
-        if (nextBoundary >= rangeEnd)
+        // Advance by one granule (not to the next 512B card boundary): a
+        // pin-swept HELIX_BM_ANCHORS_ONLY region can have a zeroed dead gap
+        // followed by a surviving pinned object inside the same 512B card.
+        size_t nextG = HelixHeap_GranuleIndex(heap, p) + 1U;
+        if (nextG < curGranule) {
+            nextG = curGranule;
+        }
+        if (nextG >= endGranule)
             break;
-        size_t nextG = HelixHeap_GranuleIndex(heap, nextBoundary);
         haveAnchor = HelixBitmap_FindNextSet(&heap->allocBitmap, nextG,
                                              endGranule, &anchorGranule);
     }
