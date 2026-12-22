@@ -2659,13 +2659,28 @@ private[codegen] abstract class AbstractCodeGen(
       if (inDirectStatepointFn) {
         val liveIn = spLiveIn.getOrElse(block.id, Nil)
         val sortedLiveIn = liveIn.filter(spRelocatedIds.contains).toArray.sorted
+        val singlePredExitOpt =
+          if (block.inEdges.size == 1)
+            spBlockExitRef.get(predecessor(block.inEdges(0)).raw)
+          else None
         var li = 0
         while (li < sortedLiveIn.length) {
           val r = sortedLiveIn(li)
-          val phiLocal = freshLocal(gcPtrType)
-          functionBuilder.phi(gcPtrType, ir.Values.empty, new ir.BlockIds(Array.emptyIntArray), phiLocal)
-          spPhis += ((block, r, phiLocal))
-          spCurrentRef(r) = ir.Value.local(phiLocal)
+          var reused = false
+          if (singlePredExitOpt.isDefined) {
+            singlePredExitOpt.get.get(r) match {
+              case Some(predVal) if functionBuilder.typeOf(predVal) == gcPtrType =>
+                spCurrentRef(r) = predVal
+                reused = true
+              case _ => ()
+            }
+          }
+          if (!reused) {
+            val phiLocal = freshLocal(gcPtrType)
+            functionBuilder.phi(gcPtrType, ir.Values.empty, new ir.BlockIds(Array.emptyIntArray), phiLocal)
+            spPhis += ((block, r, phiLocal))
+            spCurrentRef(r) = ir.Value.local(phiLocal)
+          }
           li += 1
         }
       }
