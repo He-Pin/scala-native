@@ -897,6 +897,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngAllocRateBps, 0ULL);
     atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
+    atomic_init(&heap->lastYoungPinnedRegions, 0U);
+    atomic_init(&heap->youngFallbackPromoted, false);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
     HelixHeap_RefillEmergencyReserve(heap);
@@ -1046,6 +1048,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->youngFallbackPromoted, false,
+                          memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
 
@@ -1331,6 +1337,14 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions) {
                           memory_order_release);
     atomic_fetch_add_explicit(&heap->freeRegionCount, add,
                               memory_order_release);
+    // Clear stale retained-pin suppression after expanding committed regions
+    // outside an active Young GC so previously pinned Young regions that have
+    // since unpinned are re-probed rather than staying suppressed until 3/4
+    // max.
+    if (!atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
+        atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
+                              memory_order_release);
+    }
     GC_LOG_DEBUG("Helix GC: grew heap by %u regions (committed=%zuMB)", add,
                  nextBytes / (1024 * 1024));
     return true;

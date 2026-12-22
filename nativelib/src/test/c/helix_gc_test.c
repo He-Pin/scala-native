@@ -510,9 +510,48 @@ static NOINLINE void test_grouping(void) {
         // for 25% of committed (512) and exhausting To-Space.
         assert(!helix_shouldTriggerYoungGC(mock, 2048U, 100U, 374U));
         assert(helix_shouldTriggerYoungGC(mock, 2048U, 120U, 354U));
+
+        // Growing-heap warm-up pacing & pinned-Young anti-thrash regression:
+        // On a 32 MB -> 16 GB growing heap (minKeep=32, committed=32), low-
+        // survival ramp-up (<4*minKeep) paces at committed/2 (16) rather than
+        // shrinking into 8-region YGCs + premature Old GCs, and 12 pinned Young
+        // regions retained from the prior cycle suppress csetCount=0/1 triggers
+        // until fresh evacuable Young regions accumulate.
+        mock->minHeapSize = (size_t)32U << 20;
+        mock->regionSize = (size_t)1U << 20;
+        mock->regionShift = 20U;
+        mock->maxRegions = 16384U;
+        atomic_store(&mock->committedRegions, 32U);
+        atomic_store(&mock->youngGcCount, 2ULL);
+        atomic_store(&mock->youngSurvivalPermille, 200ULL);
+        atomic_store(&mock->lastYoungPinnedRegions, 0U);
+        assert(!helix_shouldTriggerYoungGC(mock, 32U, 12U, 10U));
+        assert(helix_shouldTriggerYoungGC(mock, 32U, 16U, 6U));
+        atomic_store(&mock->lastYoungPinnedRegions, 12U);
+        // Emergency-floor branch (free <= reserveR + 2 = 4):
+        // With growth headroom, evacuable==0 suppresses futile csetCount=0
+        // spin while evacuable>0 triggers immediately.
+        assert(!helix_shouldTriggerYoungGC(mock, 32U, 12U, 4U));
+        assert(helix_shouldTriggerYoungGC(mock, 32U, 13U, 4U));
+        // Warm-up nursery branch (well above emergency floor, free=10 > 4):
+        // committed=48 -> warmTarget=24, pinned=12 -> requires youngR >= 36.
+        assert(!helix_shouldTriggerYoungGC(mock, 32U, 13U, 7U));
+        assert(!helix_shouldTriggerYoungGC(mock, 48U, 35U, 10U));
+        assert(helix_shouldTriggerYoungGC(mock, 48U, 36U, 10U));
+        // Past growth headroom (committed >= 3/4 maxRegions) with evacuable==0:
+        // triggers outside Old GC (so pinned Young can unpin/tenure in-place),
+        // suppresses csetCount=0 spin while Old GC is active.
+        mock->maxRegions = 32U;
+        atomic_store(&mock->oldGcActive, false);
+        assert(helix_shouldTriggerYoungGC(mock, 32U, 12U, 4U));
+        atomic_store(&mock->oldGcActive, true);
+        assert(!helix_shouldTriggerYoungGC(mock, 32U, 12U, 4U));
+        atomic_store(&mock->oldGcActive, false);
+
         free(mock);
         printf("  PASS (groups=%u, g0Size=%u, totalSelected=%u, 16GB fixed-cap "
-               "oldTriggerFloor=%u < %u, Young#1 availR pacing verified)\n",
+               "oldTriggerFloor=%u < %u, Young#1 availR + warm-up/pin pacing "
+               "verified)\n",
                builtGroups, g0Size, 25U, floorR, 2048U - reserveR);
     }
 }
@@ -7400,6 +7439,29 @@ static NOINLINE void attachTest40Envelope(_Atomic(uintptr_t) *holderRoot,
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 }
 
+static NOINLINE void attachTest40StickyArrays(_Atomic(uintptr_t) *holderRoot,
+                                              size_t startIdx, size_t count,
+                                              size_t elemBytes) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (size_t i = 0; i < count; i++) {
+        ArrayHeader *a = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, elemBytes, 1);
+        ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+        _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(holder + 1);
+        helixStoreRef(&slots[startIdx + i], a);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void clearTest40HolderSlots(_Atomic(uintptr_t) *holderRoot,
+                                            size_t startIdx, size_t count) {
+    ArrayHeader *holder = (ArrayHeader *)helixLoadRef(holderRoot);
+    _Atomic(uintptr_t) *slots = (_Atomic(uintptr_t) *)(holder + 1);
+    for (size_t i = 0; i < count; i++) {
+        helixStoreRef(&slots[startIdx + i], NULL);
+    }
+}
+
 static void test_dynamic_tenuring_and_adaptive_tlab(void) {
     printf("[Test 40] Dynamic Tenuring Threshold (Age 1..8) & Thread-Adaptive "
            "TLAB Sizing...\n");
@@ -7499,6 +7561,47 @@ static void test_dynamic_tenuring_and_adaptive_tlab(void) {
         assert(envSt == HELIX_REGION_YOUNG_SURVIVOR);
         assert(envAge >= 3U);
     }
+
+    // Verify mortality-aware cohort retention: attach >= 1 full region (~320 KB
+    // on 256 KB regionSize, << 25% of 16 MB targetSurvBytes budget) to Old
+    // `mailboxHolderRoot` alongside dead Eden garbage so overall survival EWMA
+    // stays strictly < 350 permille, evacuate unpinned across 2 consecutive
+    // Young GCs (100% cohort retention, matching long-lived Old cache updates
+    // on 8-12 GB heaps), and verify tenuringThreshold snaps back down to
+    // HELIX_PROMOTION_AGE (2) strictly via cohort retention (non-vacuous).
+    quiesceBgGcBegin();
+    attachTest40StickyArrays(&mailboxHolderRoot, 1U, 4U, 81920U);
+    for (int d = 0; d < 6; d++) {
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(402100ULL + (uint64_t)d);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    // Allocate 6 dead unpinned Young regions so YGC #2 runs Finish-Young with
+    // cohortPrev (~320 KB >= 256 KB regionSize), 100% retention into age 2,
+    // and youngSurvivalPermille strictly < 350 permille.
+    quiesceBgGcBegin();
+    for (int d = 0; d < 6; d++) {
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(402500ULL + (uint64_t)d);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    uint64_t retentionSurvEwma = atomic_load_explicit(
+        &helixHeap.youngSurvivalPermille, memory_order_acquire);
+    assert(HelixHeap_CommittedRegions(&helixHeap) >= 64U);
+    assert(retentionSurvEwma < 350ULL);
+    uint8_t retentionSnappedThresh = atomic_load_explicit(
+        &helixHeap.tenuringThreshold, memory_order_acquire);
+    assert(retentionSnappedThresh == (uint8_t)HELIX_PROMOTION_AGE);
+    clearTest40HolderSlots(&mailboxHolderRoot, 1U, 4U);
+    // Re-climb once to exercise the >25% Survivor-budget burst drop path below.
+    atomic_store_explicit(&helixHeap.tenuringThreshold, 5U,
+                          memory_order_release);
 
     // Now test downward pressure adaptation: keep >25% of non-Old space as
     // age-1 Survivors (24 roots * 200KB = 4.8MB > 4MB budget on 16MB heap),

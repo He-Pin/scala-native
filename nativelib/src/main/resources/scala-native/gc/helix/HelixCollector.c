@@ -191,6 +191,8 @@ HELIX_INTERNAL Object *helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                                         targetAge, size, true);
     if (copyMem == NULL && targetState == HELIX_REGION_YOUNG_SURVIVOR) {
         // Fallback: promote directly to Old if survivor allocation failed.
+        atomic_store_explicit(&heap->youngFallbackPromoted, true,
+                              memory_order_relaxed);
         targetState = HELIX_REGION_OLD;
         targetAge = 0;
         chosenPlab = oldPlab;

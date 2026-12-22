@@ -867,6 +867,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
 
     atomic_store_explicit(&heap->clearSoftReferences, false,
                           memory_order_release);
+    atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngFallbackPromoted, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
     atomic_fetch_add_explicit(&heap->fullGcCount, 1, memory_order_release);
     HelixHeap_TryShrinkTail(heap);

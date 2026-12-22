@@ -373,6 +373,12 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;
+    // Count of pinned Young/Survivor regions retained across the previous
+    // Young GC (prevents csetCount=0/1 proactive spin loops; reset on heap
+    // growth outside Young GC so mid-cycle unpins re-probe promptly), plus
+    // whether Survivor AllocCopy fell back to Old during the active Young GC.
+    _Atomic(uint32_t) lastYoungPinnedRegions;
+    atomic_bool youngFallbackPromoted;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.

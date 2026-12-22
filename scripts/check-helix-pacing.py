@@ -134,6 +134,11 @@ class HelixHeapPacingSim:
     broken_fixed_reserve_cap: bool = False
     broken_no_gap_suppression: bool = False
     broken_init_young_committed_denom: bool = False
+    broken_no_cohort_retention: bool = False
+    # Optional override for Survivor age-to-age retention (used to model
+    # long-lived Old cache updates whose age-1+ retention is ~95% even when
+    # overall Young survival is < 5%).
+    survivor_retention_override: Optional[float] = None
 
     # Dynamic state (initialized in __post_init__)
     min_regions: int = 0
@@ -142,6 +147,9 @@ class HelixHeapPacingSim:
     young_eden_regions: int = 0
     young_eden_live_bytes: int = 0
     survivor_age_bytes: List[int] = field(default_factory=list)
+    last_young_pinned_regions: int = 0
+    in_young_gc: bool = False
+    total_young_copied_bytes: int = 0
     swept_pinned_young: List[OldRegionSim] = field(default_factory=list)
     old_regions: List[OldRegionSim] = field(default_factory=list)
     humongous_regions: int = 0
@@ -300,6 +308,8 @@ class HelixHeapPacingSim:
         self.free_regions += actual
         if self.committed > self.max_committed_regions:
             self.max_committed_regions = self.committed
+        if not self.in_young_gc:
+            self.last_young_pinned_regions = 0
         return actual
 
     def try_grow_alloc(self, min_additional: int = 1) -> int:
@@ -325,27 +335,33 @@ class HelixHeapPacingSim:
         if self.young_trigger_explicit:
             return (young_r / committed) >= self.young_trigger_ratio
         reserve_r = self.min_free_reserve_regions()
+        has_growth_headroom = committed < ((self.max_regions * 3) // 4)
+        pinned_young = self.last_young_pinned_regions
+        evacuable_young_r = max(young_r - pinned_young, 0)
         if free_r <= reserve_r + 2:
-            return True
+            if evacuable_young_r > 0:
+                return True
+            return (not has_growth_headroom) and (not self.old_gc_active)
 
         avail_r = young_r + free_r
-        has_growth_headroom = committed < ((self.max_regions * 3) // 4)
         if self.young_gc_count == 0:
+            if pinned_young > 0 and evacuable_young_r < 4:
+                return False
             init_ratio = 0.50 if has_growth_headroom else self.young_trigger_ratio
             denom = committed if self.broken_init_young_committed_denom else avail_r
             return denom > 0 and (young_r / denom) >= init_ratio
-        if young_r < 4:
+        if evacuable_young_r < 4:
             return False
 
         if has_growth_headroom:
             target_young_r = avail_r // 2
-            if self.young_survival_permille >= 350 and committed < self.min_regions * 4:
+            if committed < self.min_regions * 4:
                 warm_target = committed // 2
                 if warm_target > target_young_r:
                     target_young_r = warm_target
             if target_young_r < 8:
                 target_young_r = 8
-            return young_r >= target_young_r
+            return evacuable_young_r >= target_young_r
 
         min_young_r = max(avail_r // 4, 4)
         if young_r < min_young_r:
@@ -563,6 +579,8 @@ class HelixHeapPacingSim:
                 self.swept_pinned_young = kept_swept
                 self.recompute_free_regions()
 
+        self.last_young_pinned_regions = len(self.swept_pinned_young)
+
         # Exact replica of Init-Young maxYoungCSet cap (HelixYoungGC.c:1080-1126):
         # bounds Young CSet size against remaining To-Space headroom so a sudden
         # Old occupancy spike or survival jump evacuates cleanly in bounded steps
@@ -617,7 +635,8 @@ class HelixHeapPacingSim:
             return
         if not proactive:
             self.stall_young_gc_count += 1
-        if cset_count < total_eden + total_surv_r:
+        partial_young_cset = cset_count < total_eden + total_surv_r
+        if partial_young_cset:
             self.partial_young_cset_events += 1
 
         if self.old_gc_active:
@@ -630,7 +649,11 @@ class HelixHeapPacingSim:
         eden_surv_bytes = int(
             cset_eden * self.region_size * min(max(survival_ratio, 0.0), 1.0)
         )
-        surv_decay = min(0.92, max(0.25, survival_ratio + 0.15))
+        surv_decay = (
+            self.survivor_retention_override
+            if self.survivor_retention_override is not None
+            else min(0.92, max(0.25, survival_ratio + 0.15))
+        )
 
         new_surv_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
         promoted_bytes = 0
@@ -652,6 +675,7 @@ class HelixHeapPacingSim:
             new_surv_bytes[1] += eden_surv_bytes
 
         copied_bytes = sum(new_surv_bytes[1:]) + promoted_bytes
+        self.total_young_copied_bytes += copied_bytes
         # Account for both newly evacuated survivors and un-armed leftover survivors
         merged_surv_bytes = [
             new_surv_bytes[a] + leftover_surv_bytes[a]
@@ -676,7 +700,9 @@ class HelixHeapPacingSim:
         needed_to_space = needed_surv_r + needed_promo_r
 
         if needed_to_space > self.free_regions:
+            self.in_young_gc = True
             self.try_grow_alloc(needed_to_space - self.free_regions)
+            self.in_young_gc = False
         if needed_to_space > self.free_regions:
             self.emergency_pin_events += 1
             self.run_full_stw()
@@ -741,10 +767,29 @@ class HelixHeapPacingSim:
             decayed_peak = (self.young_survival_peak_permille * 85) // 100
             self.young_survival_peak_permille = max(inst_permille, decayed_peak)
 
-        # Dynamic Tenuring Threshold (HelixYoungGC.c:1482-1518)
+        # Dynamic Tenuring Threshold (HelixYoungGC.c:1550-1615):
+        # Single-cycle exact cohort retention compares armed YOUNG_SURVIVOR
+        # input (`sum(selected_surv_bytes[1:])`, matching C `csetSurvInputBytes`)
+        # against evacuated unpinned age-2+ survivors + promotions.
         min_age = max(min(self.max_promotion_age, HELIX_PROMOTION_AGE), HELIX_MIN_PROMOTION_AGE)
+        cohort_prev = sum(selected_surv_bytes[1:])
+        cohort_surv = sum(new_surv_bytes[2:]) + (
+            promoted_bytes if thresh >= 2 else 0
+        )
+        high_cohort_retention = (
+            (not self.broken_no_cohort_retention)
+            and (not partial_young_cset)
+            and cohort_prev >= self.region_size
+            and (cohort_surv * 100) >= (cohort_prev * 75)
+        )
+        self.last_young_pinned_regions = len(self.swept_pinned_young)
+
         eff_max_age = self.max_promotion_age
-        if (self.committed < 64 or self.young_survival_permille >= 350) and eff_max_age > min_age:
+        if (
+            self.committed < 64
+            or self.young_survival_permille >= 350
+            or high_cohort_retention
+        ) and eff_max_age > min_age:
             eff_max_age = min_age
         if eff_max_age < min_age:
             eff_max_age = min_age
@@ -955,6 +1000,7 @@ class HelixHeapPacingSim:
         self.young_eden_live_bytes = 0
         total_surv = sum(self.survivor_age_bytes)
         self.survivor_age_bytes = [0] * (HELIX_MAX_PROMOTION_AGE + 1)
+        self.last_young_pinned_regions = 0
 
         pinned_old = [r for r in self.old_regions if r.pinned] + [
             r for r in self.swept_pinned_young if r.pinned
@@ -1326,6 +1372,50 @@ def run_gate_a_self_test() -> None:
         f"vs fixed partial={fixed_init.partial_young_cset_events}/minFree={fixed_init.min_free_regions_seen})."
     )
 
+    # 6. Legacy dynamic tenuring without cohort-retention awareness blindly
+    # climbs to age 8 on 12 GB long-lived cache workloads (low 1% overall Eden
+    # survival, 95% age-1+ retention), causing ~4x Survivor copying
+    # amplification, whereas mortality-aware tenuring snaps back to age 2.
+    broken_ret = HelixHeapPacingSim(
+        min_heap_bytes=12 << 30,
+        max_heap_bytes=12 << 30,
+        region_size=8 << 20,
+        cores=16,
+        broken_no_cohort_retention=True,
+        survivor_retention_override=0.95,
+    )
+    fixed_ret = HelixHeapPacingSim(
+        min_heap_bytes=12 << 30,
+        max_heap_bytes=12 << 30,
+        region_size=8 << 20,
+        cores=16,
+        survivor_retention_override=0.95,
+    )
+    for _ in range(25):
+        broken_ret.allocate_small_burst(512, alloc_rate_bps=4e9, survival_ratio=0.01, old_death_ratio=0.30)
+        fixed_ret.allocate_small_burst(512, alloc_rate_bps=4e9, survival_ratio=0.01, old_death_ratio=0.30)
+    assert broken_ret.young_gc_count >= 5 and fixed_ret.young_gc_count >= 5, (
+        f"Self-test 6 vacuous: broken_ygc={broken_ret.young_gc_count}, fixed_ygc={fixed_ret.young_gc_count}"
+    )
+    assert fixed_ret.total_young_copied_bytes > 0, (
+        "Self-test 6 vacuous: fixed_ret copied 0 bytes!"
+    )
+    assert broken_ret.max_tenuring_seen == HELIX_MAX_PROMOTION_AGE, (
+        f"Self-test 6 failed: expected broken tenuring to climb to 8, got {broken_ret.max_tenuring_seen}"
+    )
+    assert fixed_ret.tenuring_threshold == HELIX_PROMOTION_AGE, (
+        f"Self-test 6 failed: expected cohort-retention check to hold tenuring at 2, got {fixed_ret.tenuring_threshold}"
+    )
+    assert broken_ret.total_young_copied_bytes >= fixed_ret.total_young_copied_bytes * 2, (
+        f"Self-test 6 failed: expected >=2x copying amplification without cohort retention "
+        f"(broken={broken_ret.total_young_copied_bytes}, fixed={fixed_ret.total_young_copied_bytes})"
+    )
+    print(
+        f"  [Self-Test 6 PASS] Caught 12G immortal-cache 4x Survivor copying amplification "
+        f"(broken maxTenure={broken_ret.max_tenuring_seen}, copied={broken_ret.total_young_copied_bytes // (1 << 20)}MB "
+        f"vs fixed tenure={fixed_ret.tenuring_threshold}, copied={fixed_ret.total_young_copied_bytes // (1 << 20)}MB)."
+    )
+
 
 # =============================================================================
 # Gate B: 7 Adversarial Multi-Cycle Production Scenarios (8M .. 128G)
@@ -1682,6 +1772,7 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
             s.drain_old_gc_sync()
         s.old_regions = [r for r in s.old_regions if r.region_id not in added_ids]
         s.swept_pinned_young = [r for r in s.swept_pinned_young if r.region_id not in added_ids]
+        s.last_young_pinned_regions = len(s.swept_pinned_young)
         s.recycled_gap_bytes = 0
         s.recycled_gap_misses = 0
         s.recompute_free_regions()
@@ -1711,6 +1802,7 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
         assert s.min_regions <= s.committed <= s.max_regions
         assert used + s.free_regions == s.committed
         assert s.free_regions >= 0
+        assert 0 <= s.last_young_pinned_regions <= s.young_region_count()
         assert s.oom_events == 0
         if s.old_gc_count > 0 and not self._seen_old_gc:
             self._seen_old_gc = True
