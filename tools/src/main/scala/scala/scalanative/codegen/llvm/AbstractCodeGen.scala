@@ -614,6 +614,55 @@ private[codegen] abstract class AbstractCodeGen(
     "_SM16java.lang.ObjectD8getClassL15java.lang.ClassEO"
   )
 
+  // Pure, terminating, non-freeing, non-synchronizing runtime/libc helpers.
+  private val helixPureNoSyncLeafCallees: Set[String] = Set(
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "strlen",
+    "strcmp",
+    "strncmp",
+    "scalanative_errno",
+    "scalanative_set_errno",
+    "scalanative_is_static_object",
+    "scalanative_currentThread",
+    "scalanative_currentThreadInfo",
+    "scalanative_currentNativeThread",
+    "scalanative_currentLockStack",
+    "scalanative_setCurrentLockStack",
+    "scalanative_currentOSThreadId",
+    "scalanative_assignCurrentThread",
+    "scalanative_take_current_exception",
+    "_SM17java.lang.String$D11narrowCharsLAc_iLAb_iiuEO"
+  )
+
+  private val helixWillReturnNoFreeCallees: Set[String] =
+    helixPureNoSyncLeafCallees ++ Set(
+      "scalanative_atomic_load_int",
+      "scalanative_atomic_load_llong",
+      "scalanative_atomic_load_intptr",
+      "scalanative_atomic_store_int",
+      "scalanative_atomic_store_llong",
+      "scalanative_atomic_store_intptr",
+      "scalanative_atomic_store_explicit_int",
+      "scalanative_atomic_store_explicit_llong",
+      "scalanative_atomic_store_explicit_intptr",
+      "scalanative_atomic_compare_exchange_strong_int",
+      "scalanative_atomic_compare_exchange_strong_byte",
+      "scalanative_atomic_compare_exchange_strong_llong",
+      "scalanative_atomic_compare_exchange_strong_explicit_llong",
+      "scalanative_atomic_fetch_add_int",
+      "scalanative_atomic_fetch_sub_int",
+      "scalanative_atomic_fetch_and_int",
+      "scalanative_atomic_fetch_or_int",
+      "scalanative_atomic_fetch_add_llong",
+      "scalanative_atomic_exchange_int",
+      "scalanative_atomic_exchange_llong",
+      "scalanative_atomic_exchange_intptr",
+      "_SM35scala.scalanative.runtime.LazyVals$D6objCASR_L16java.lang.ObjectL16java.lang.ObjectzEO"
+    )
+
   private val helixDeadAfterThrowCallees: Set[String] = Set(
     "scalanative_throw",
     "_SM34scala.scalanative.runtime.package$D16throwNullPointernEO",
@@ -1678,6 +1727,15 @@ private[codegen] abstract class AbstractCodeGen(
     }
     if (isDecl && helixDirectStatepointEnabled && helixGcLeafCallees.contains(mn)) {
       fn += ir.Attribute.Str("gc-leaf-function", "")
+    }
+    if (isDecl && helixDirectStatepointEnabled) {
+      if (helixWillReturnNoFreeCallees.contains(mn)) {
+        add(ir.AttributeKind.WillReturn)
+        add(ir.AttributeKind.NoFree)
+      }
+      if (helixPureNoSyncLeafCallees.contains(mn)) {
+        add(ir.AttributeKind.NoSync)
+      }
     }
     attrs.opt match {
       case nir.Attr.NoOpt =>
