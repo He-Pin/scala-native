@@ -359,12 +359,27 @@ private[ir] final class BitcodeEncoder(m: Module) {
 
   // The names of globals and comdats
   private val strtab = new ByteBuf(1 << 12)
+  private val strtabEntries = new java.util.HashMap[String, java.lang.Long]()
 
-  /** Adds the name to the string table, pushes its offset and length. */
+  /** Adds the name to the string table (deduplicating identical names), pushes its offset and length. */
   private def pushName(name: String): Unit = {
-    val offset = strtab.size
-    rec += offset
-    rec += strtab.utf8(name)
+    if (name.isEmpty) {
+      rec += 0L
+      rec += 0L
+      return
+    }
+    val cached = strtabEntries.get(name)
+    if (cached != null) {
+      val packed = cached.longValue()
+      rec += (packed >>> 32)
+      rec += (packed & 0xffffffffL)
+    } else {
+      val offset = strtab.size
+      val len = strtab.utf8(name)
+      strtabEntries.put(name, java.lang.Long.valueOf((offset.toLong << 32) | (len.toLong & 0xffffffffL)))
+      rec += offset
+      rec += len
+    }
   }
 
   /** Pushes the bytes of the string, returns whether they are all char6. */
@@ -1012,7 +1027,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
       m.globals(globalOrder(i)) match {
         case v: Global.Variable =>
           val a = v.attrs
-          pushName(v.name)
+          val stripName = !hasDebugLocs && a.linkage == Linkage.Private && a.comdat.isNone && v.name.startsWith("_SM")
+          pushName(if (stripName) "" else v.name)
           rec += ty(v.valueType)
           rec += a.addrSpace.number.toLong << Code.GlobalVar.AddressSpaceShift | Code.GlobalVar.ExplicitType |
             (if (v.isConstant) Code.GlobalVar.IsConstant else 0)

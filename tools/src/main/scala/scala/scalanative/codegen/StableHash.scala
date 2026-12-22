@@ -35,14 +35,10 @@ private[codegen] object StableHash {
       i += 1
     }
     val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-    val sb = new java.lang.StringBuilder("__sn_str.")
-    sb.append(content.length).append('.')
-    i = 0
-    while (i < 16) {
-      sb.append(Character.forDigit((hash(i) >> 4) & 0xf, 16))
-      sb.append(Character.forDigit(hash(i) & 0xf, 16))
-      i += 1
-    }
+    val digest128 = java.util.Arrays.copyOf(hash, 16)
+    val encoded = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(digest128)
+    val sb = new java.lang.StringBuilder(encoded.length + 14)
+    sb.append("_s.").append(content.length).append('.').append(encoded)
     sb.toString
   }
 
