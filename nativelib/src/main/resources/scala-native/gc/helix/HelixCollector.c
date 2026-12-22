@@ -2637,6 +2637,9 @@ static NOINLINE bool collectYoungImpl(HelixHeap *heap, bool callerIsMutator) {
     // -------------------------------------------------------------------------
     // Short STW Init-Young
     // -------------------------------------------------------------------------
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_InitStackMap();
+#endif
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     bool bdOn = helixYoungBreakdownEnabled();
     bool dbgTiming = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) || bdOn;
@@ -4692,6 +4695,9 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
     // Phase 1: Concurrent SATB Marking + CRDT Piggyback
     // =========================================================================
     bool dbgOld = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_InitStackMap();
+#endif
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     uint64_t imT0 = dbgOld ? Time_current_nanos() : 0ULL;
     MemoryPools_beforeCollection();
@@ -4999,6 +5005,9 @@ static NOINLINE bool collectOldImpl(HelixHeap *heap, bool callerIsMutator) {
             HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
 
             // 4.1 Short STW Init-Group-g
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            HelixRoots_InitStackMap();
+#endif
             HelixSynchronizer_AcquireBlocking(callerIsMutator);
             snapshotYoungTamsAndAlignTlabsSTW(heap);
             for (uint32_t i = 0; i < group->count; i++) {
@@ -5272,6 +5281,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->clearSoftReferences, clearSoftRefs,
                           memory_order_release);
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_InitStackMap();
+#endif
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_FULL_STW,
                           memory_order_release);

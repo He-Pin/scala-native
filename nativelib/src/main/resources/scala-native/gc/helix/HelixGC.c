@@ -38,9 +38,6 @@ NOINLINE void scalanative_GC_init(void) {
                    helixSettingsMaxHeapSize());
     HelixSynchronizer_Init();
     HelixMutatorThreads_Init();
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
-    HelixRoots_InitStackMap();
-#endif
 
     ThreadInfo threadStack;
     if (!scalanative_detectExternalThreadStack(&threadStack)) {

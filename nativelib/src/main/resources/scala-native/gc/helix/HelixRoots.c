@@ -11,7 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include "HelixStackMap.h"
-static atomic_bool g_smInitDone = false;
+static atomic_int g_smInitState = 0; // 0=uninit, 1=initing, 2=done
 static bool g_smAvailable = false;
 static int g_smLogMode = 0; // 0=off, 1=exit summary, 2=verbose per-cycle
 static _Atomic(uint64_t) g_spScans = 0;
@@ -1472,9 +1472,13 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
 }
 
 bool HelixRoots_InitStackMap(void) {
-    bool expected = false;
+    if (LIKELY(atomic_load_explicit(&g_smInitState, memory_order_acquire) ==
+               2)) {
+        return g_smAvailable;
+    }
+    int expected = 0;
     if (atomic_compare_exchange_strong_explicit(
-            &g_smInitDone, &expected, true, memory_order_acq_rel,
+            &g_smInitState, &expected, 1, memory_order_acq_rel,
             memory_order_acquire)) {
         g_smLogMode = parseStatepointLogEnv(getenv("GC_HELIX_STATEPOINT_LOG"));
         if (g_smLogMode >= 1) {
@@ -1500,6 +1504,11 @@ bool HelixRoots_InitStackMap(void) {
                     g_smAvailable ? 1 : 0, initMs, g_rootsStackMap.numFunctions,
                     g_rootsStackMap.numRecords, g_rootsStackMap.locationCount,
                     (unsigned long)g_rootsPieSlide);
+        }
+        atomic_store_explicit(&g_smInitState, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_smInitState, memory_order_acquire) != 2) {
+            thread_yield();
         }
     }
     return g_smAvailable;
