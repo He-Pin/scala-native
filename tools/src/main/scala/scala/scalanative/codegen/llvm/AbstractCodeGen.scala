@@ -920,6 +920,155 @@ private[codegen] abstract class AbstractCodeGen(
   private var spNonHeapIds = mutable.HashSet.empty[Long]
   private var spLocalDerivedElem = mutable.LongMap.empty[(Long, nir.Type, Seq[nir.Val])]
   private var spLocalDerivedVal = mutable.LongMap.empty[ir.Value]
+  private val spElemAs1 = mutable.LongMap.empty[ir.Value]
+  private val spElemNonMemOnly = mutable.LongMap.empty[Boolean]
+
+  private def spElemAs1OrValue(ptr: nir.Val): ir.Value = ptr match {
+    case nir.Val.Local(pid, nir.Type.Ptr) if inDirectStatepointFn =>
+      spElemAs1.getOrElse(pid.id, value(ptr))
+    case _ => value(ptr)
+  }
+
+  private def spComputeElemNonMemOnly(cfg: CFG): Unit = {
+    spElemNonMemOnly.clear()
+    val defBlock = mutable.LongMap.empty[Int]
+    val defIdx = mutable.LongMap.empty[Int]
+    var bIdx = 0
+    while (bIdx < cfg.all.size) {
+      val b = cfg.all(bIdx)
+      var i = 0
+      while (i < b.insts.size) {
+        b.insts(i) match {
+          case nir.Inst.Let(id, _: nir.Op.Elem, _) =>
+            defBlock(id.id) = bIdx
+            defIdx(id.id) = i
+          case _ => ()
+        }
+        i += 1
+      }
+      bIdx += 1
+    }
+    if (defBlock.isEmpty) return
+
+    def markNonMem(v: nir.Val): Unit = v match {
+      case nir.Val.Local(id, _) if defBlock.contains(id.id) =>
+        spElemNonMemOnly(id.id) = true
+      case nir.Val.StructValue(vs) => vs.foreach(markNonMem)
+      case nir.Val.ArrayValue(_, vs) => vs.foreach(markNonMem)
+      case _ => ()
+    }
+
+    def checkMemPtr(v: nir.Val, bIdx: Int, hasCallBetween: Boolean): Unit = v match {
+      case nir.Val.Local(id, _) =>
+        val db = defBlock.getOrElse(id.id, -1)
+        if (db >= 0 && (db != bIdx || hasCallBetween)) {
+          spElemNonMemOnly(id.id) = true
+        }
+      case _ => ()
+    }
+
+    def markNext(n: nir.Next): Unit = n match {
+      case nir.Next.Label(_, args) => args.foreach(markNonMem)
+      case nir.Next.Case(v, next) => markNonMem(v); markNext(next)
+      case nir.Next.Unwind(exc, next) => markNonMem(exc); markNext(next)
+      case _ => ()
+    }
+
+    bIdx = 0
+    while (bIdx < cfg.all.size) {
+      val b = cfg.all(bIdx)
+      var lastCallIdx = -1
+      var i = 0
+      while (i < b.insts.size) {
+        b.insts(i) match {
+          case nir.Inst.Let(_, op, unwind) =>
+            markNext(unwind)
+            op match {
+              case nir.Op.Load(_, ptr, _) =>
+                val dIdx = ptr match {
+                  case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
+                  case _ => -1
+                }
+                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx)
+              case nir.Op.Store(_, ptr, v, _) =>
+                val dIdx = ptr match {
+                  case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
+                  case _ => -1
+                }
+                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx)
+                markNonMem(v)
+              case nir.Op.Elem(_, ptr, indexes) =>
+                val dIdx = ptr match {
+                  case nir.Val.Local(pid, _) => defIdx.getOrElse(pid.id, -1)
+                  case _ => -1
+                }
+                checkMemPtr(ptr, bIdx, lastCallIdx > dIdx)
+                indexes.foreach(markNonMem)
+              case nir.Op.Call(_, ptr, args) =>
+                markNonMem(ptr)
+                args.foreach(markNonMem)
+                lastCallIdx = i
+              case nir.Op.Bin(_, _, l, r) =>
+                markNonMem(l); markNonMem(r)
+              case nir.Op.Comp(_, _, l, r) =>
+                markNonMem(l); markNonMem(r)
+              case nir.Op.Conv(_, _, v) =>
+                markNonMem(v)
+              case nir.Op.Extract(aggr, _) =>
+                markNonMem(aggr)
+              case nir.Op.Insert(aggr, v, _) =>
+                markNonMem(aggr); markNonMem(v)
+              case nir.Op.Copy(v) =>
+                markNonMem(v)
+              case nir.Op.Stackalloc(_, n) =>
+                markNonMem(n)
+              case nir.Op.Arrayload(_, arr, idx) =>
+                markNonMem(arr); markNonMem(idx)
+              case nir.Op.Arraystore(_, arr, idx, v) =>
+                markNonMem(arr); markNonMem(idx); markNonMem(v)
+              case nir.Op.Arraylength(arr) =>
+                markNonMem(arr)
+              case nir.Op.Fieldload(_, obj, _) =>
+                markNonMem(obj)
+              case nir.Op.Fieldstore(_, obj, _, v) =>
+                markNonMem(obj); markNonMem(v)
+              case nir.Op.Field(obj, _) =>
+                markNonMem(obj)
+              case nir.Op.Is(_, v) =>
+                markNonMem(v)
+              case nir.Op.As(_, v) =>
+                markNonMem(v)
+              case nir.Op.Box(_, v) =>
+                markNonMem(v)
+              case nir.Op.Unbox(_, v) =>
+                markNonMem(v)
+              case nir.Op.Varload(slot) =>
+                markNonMem(slot)
+              case nir.Op.Varstore(slot, v) =>
+                markNonMem(slot); markNonMem(v)
+              case nir.Op.Method(obj, _) =>
+                markNonMem(obj)
+              case nir.Op.Dynmethod(obj, _) =>
+                markNonMem(obj)
+              case nir.Op.SizeOf(_) | nir.Op.AlignmentOf(_) | nir.Op.Module(_) |
+                   nir.Op.Classalloc(_, _) | nir.Op.Var(_) |
+                   nir.Op.Fence(_) => ()
+              case _ => ()
+            }
+          case nir.Inst.Ret(v) => markNonMem(v)
+          case nir.Inst.Throw(v, unwind) => markNonMem(v); markNext(unwind)
+          case nir.Inst.Jump(next) => markNext(next)
+          case nir.Inst.If(cond, thenp, elsep) =>
+            markNonMem(cond); markNext(thenp); markNext(elsep)
+          case nir.Inst.Switch(scrut, default, cases) =>
+            markNonMem(scrut); markNext(default); cases.foreach(markNext)
+          case _ => ()
+        }
+        i += 1
+      }
+      bIdx += 1
+    }
+  }
   private var spCurrentRef = mutable.LongMap.empty[ir.Value]
   private var spBlockExitRef = mutable.HashMap.empty[Int, mutable.LongMap[ir.Value]]
   private var spExtraSplits = mutable.HashMap.empty[Long, Int]
@@ -2427,6 +2576,7 @@ private[codegen] abstract class AbstractCodeGen(
         if (inDirectStatepointFn) {
           ensureStatepointDecls()
           spComputeLiveness(cfg)
+          spComputeElemNonMemOnly(cfg)
         }
         try {
           cfg.all.foreach(genBlock)
@@ -2469,6 +2619,8 @@ private[codegen] abstract class AbstractCodeGen(
         spInvokeEntryRefs.clear()
         spPhis.clear()
         spNirRefPhis.clear()
+        spElemAs1.clear()
+        spElemNonMemOnly.clear()
         clearLocalVariables()
         cleanupPads = CleanupLandingPads.empty
         usesGCYieldTrap = false
@@ -2535,6 +2687,7 @@ private[codegen] abstract class AbstractCodeGen(
       spCurrentRef.clear()
       spLocalDerivedElem.clear()
       spLocalDerivedVal.clear()
+      spElemAs1.clear()
       if (block.isEntry) {
         block.params.foreach {
           case nir.Val.Local(id, ty) if isRefKindLocal(ty) =>
@@ -2906,7 +3059,7 @@ private[codegen] abstract class AbstractCodeGen(
         val atomicOrdering = this.atomicOrdering(memoryOrder)
         val isAtomic = atomicOrdering != ir.AtomicOrdering.NotAtomic
         val t = llvmType(ty)
-        val p = value(ptr)
+        val p = spElemAs1OrValue(ptr)
         val align = ty match {
           case nir.Type.Long | nir.Type.Double =>
             ir.Alignment(MemoryLayout.accessAlignmentOf(ty).toInt)
@@ -2938,7 +3091,7 @@ private[codegen] abstract class AbstractCodeGen(
       case nir.Op.Store(ty, ptr, v, memoryOrder) =>
         val rawSv = value(v)
         val sv = if (helixStatepointEnabled) castAddrSpaceIfNeeded(rawSv, llvmType(ty)) else rawSv
-        val p = value(ptr)
+        val p = spElemAs1OrValue(ptr)
         functionBuilder.store(
           sv,
           p,
@@ -2949,12 +3102,17 @@ private[codegen] abstract class AbstractCodeGen(
 
       case nir.Op.Elem(ty, ptr, indexes) =>
         val src = llvmType(ty)
-        val base = value(ptr)
+        val base = spElemAs1OrValue(ptr)
         val baseTy = functionBuilder.typeOf(base)
         if (helixStatepointEnabled && baseTy != types.ptr) {
           val tmp = freshLocal(baseTy)
           functionBuilder.gep(src, base, values(indexes), tmp)
-          functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(tmp), types.ptr, result())
+          if (inDirectStatepointFn) {
+            spElemAs1(id.id) = ir.Value.local(tmp)
+          }
+          if (!inDirectStatepointFn || spElemNonMemOnly.contains(id.id)) {
+            functionBuilder.cast(ir.CastOp.AddrSpaceCast, ir.Value.local(tmp), types.ptr, result())
+          }
           if (inDirectStatepointFn) {
             ptr match {
               case nir.Val.Local(ptrId, ptrTy)
@@ -3245,6 +3403,7 @@ private[codegen] abstract class AbstractCodeGen(
             s += 1
           }
           if (!updateMaps) return
+          spElemAs1.clear()
           var ri = 0
           while (ri < liveArr.length) {
             val slot = liveSlots(ri)
