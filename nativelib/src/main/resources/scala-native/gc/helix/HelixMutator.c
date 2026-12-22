@@ -71,9 +71,11 @@ void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
     HelixStackRootFrame *prev = self->stackRootFrames;
     bool frameInSeg =
         HelixMutator_InActiveStackSegment(self, (uintptr_t)frame);
-    while (prev != NULL && frameInSeg &&
-           HelixMutator_InActiveStackSegment(self, (uintptr_t)prev) &&
-           (uintptr_t)prev <= (uintptr_t)frame) {
+    while (prev != NULL &&
+           (prev == frame ||
+            (frameInSeg &&
+             HelixMutator_InActiveStackSegment(self, (uintptr_t)prev) &&
+             (uintptr_t)prev <= (uintptr_t)frame))) {
         prev = prev->prev;
     }
     frame->prev = prev;

@@ -5014,6 +5014,15 @@ static void test_stack_root_frame_relocation_and_unwind(void) {
     HelixStackRootFrame *low = &frames[0];
     assert((uintptr_t)high > (uintptr_t)low);
 
+    // Ensure the synthetic stack frames fall inside the active segment bounds
+    // regardless of sanitizer frame inflation (e.g. TSan).
+    word_t **savedBottom = self->stackBottom;
+    void *savedTop = self->threadInfo != NULL ? self->threadInfo->stackTop : NULL;
+    self->stackBottom = (word_t **)((uintptr_t)high + 4096);
+    if (self->threadInfo != NULL) {
+        self->threadInfo->stackTop = (void *)((uintptr_t)low - 4096);
+    }
+
     // Push outer (higher address), then inner (lower address).
     scalanative_helix_push_stack_roots(high, slotsHigh, 1);
     assert(self->stackRootFrames == high);
@@ -5046,6 +5055,10 @@ static void test_stack_root_frame_relocation_and_unwind(void) {
     assert(self->stackRootFrames == NULL);
 
     self->stackRootFrames = saved;
+    self->stackBottom = savedBottom;
+    if (self->threadInfo != NULL) {
+        self->threadInfo->stackTop = savedTop;
+    }
     printf("PASS\n");
 }
 
