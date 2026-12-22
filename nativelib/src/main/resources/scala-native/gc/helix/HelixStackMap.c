@@ -422,6 +422,7 @@ void HelixStackMap_Destroy(HelixStackMap *map) {
 
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr) {
+    returnAddr = HelixStackMap_StripReturnAddr(returnAddr);
     if (map == NULL || map->entryCount == 0 ||
         returnAddr < map->minReturnAddr || returnAddr > map->maxReturnAddr) {
         return NULL;

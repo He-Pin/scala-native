@@ -73,6 +73,25 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size);
 // Release memory allocated by HelixStackMap_Parse.
 void HelixStackMap_Destroy(HelixStackMap *map);
 
+// Strip AArch64 pointer authentication (PAC) and top-byte ignore (TBI) tag bits
+// from a return address before subtracting PIE slide or binary-searching the
+// stackmap table. No-op on other architectures.
+static inline uintptr_t HelixStackMap_StripReturnAddr(uintptr_t addr) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__APPLE__) && defined(__has_builtin) &&                            \
+    __has_builtin(__builtin_ptrauth_strip)
+    addr = (uintptr_t)__builtin_ptrauth_strip((void *)addr, 0);
+#elif defined(__ARM_FEATURE_PAC_DEFAULT) && defined(__GNUC__)
+    register uintptr_t x30 __asm__("x30") = addr;
+    __asm__ volatile("hint #7" /* xpaclri */ : "+r"(x30));
+    addr = x30;
+#endif
+    return addr & UINT64_C(0x00ffffffffffffff);
+#else
+    return addr;
+#endif
+}
+
 // Binary-search for the stackmap record matching an exact callsite return IP.
 const HelixStackMapEntry *HelixStackMap_FindRecord(const HelixStackMap *map,
                                                    uintptr_t returnAddr);

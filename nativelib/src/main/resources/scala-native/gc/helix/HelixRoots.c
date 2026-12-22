@@ -121,7 +121,7 @@ typedef struct PreciseSlotAdapterCtx {
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
 static bool helixRootsIsKnownRetAddr(uintptr_t retAddr, void *ctx) {
     (void)ctx;
-    return helixSmFindCached(retAddr - g_rootsPieSlide) != NULL;
+    return helixSmFindCached(HelixStackMap_StripReturnAddr(retAddr) - g_rootsPieSlide) != NULL;
 }
 #endif
 static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
@@ -611,7 +611,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                 const uintptr_t smMax =
                     g_rootsPieSlide + g_rootsStackMap.maxReturnAddr;
                 for (word_t **cur = from; cur < to; cur++) {
-                    uintptr_t retCand = (uintptr_t)*cur;
+                    uintptr_t retCand = HelixStackMap_StripReturnAddr((uintptr_t)*cur);
                     if (retCand < smMin || retCand > smMax) {
                         continue;
                     }
@@ -850,7 +850,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 if (retSlot + sizeof(void *) > stackEnd) {
                                     break;
                                 }
-                                curRet = *(uintptr_t *)retSlot;
+                                curRet = HelixStackMap_StripReturnAddr(*(uintptr_t *)retSlot);
                                 curSp = retSlot + sizeof(void *);
                                 if (curRet < smMin || curRet > smMax) {
                                     break;
@@ -1455,7 +1455,7 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
     // Walk contiguous statepoint-compiled frames using recorded stackSize.
     // On x86_64 SysV ABI, `callerRsp = frameBottom + sizeof(void *)` where
     // the saved return address lives at `curSp + frameSize`.
-    while (curRet >= g_rootsPieSlide) {
+    while ((curRet = HelixStackMap_StripReturnAddr(curRet)) >= g_rootsPieSlide) {
         uintptr_t staticRet = curRet - g_rootsPieSlide;
         const HelixStackMapEntry *rec =
             HelixStackMap_FindRecord(&g_rootsStackMap, staticRet);
