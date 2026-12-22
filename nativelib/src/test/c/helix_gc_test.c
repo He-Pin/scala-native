@@ -4996,6 +4996,110 @@ static void test_stackmap_register_loc_and_callee_saved_relocation(void) {
     printf("  PASS (locType=1 preserved, distinct from indirect, calleeSavedSlot relocated in-place)\n");
 }
 
+static void test_stackmap_fp_indirect_relocation_and_fallback(void) {
+    printf("[Regression] StackMap FP-indirect (RBP/x29) relocation & fallback...\n");
+#if defined(__x86_64__) || defined(_M_X64)
+    const uint16_t fpReg = 6u; // RBP
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const uint16_t fpReg = 29u; // x29
+#else
+    printf("  SKIP (unsupported arch)\n");
+    return;
+#endif
+    uint8_t buf[256];
+    memset(buf, 0, sizeof(buf));
+    size_t off = 0;
+
+    uint8_t ver = 3;
+    uint16_t pad16 = 0;
+    uint32_t nf = 1, nc = 0, nr = 1;
+    memcpy(buf + off, &ver, 1); off += 1;
+    off += 1; // r1
+    memcpy(buf + off, &pad16, 2); off += 2;
+    memcpy(buf + off, &nf, 4); off += 4;
+    memcpy(buf + off, &nc, 4); off += 4;
+    memcpy(buf + off, &nr, 4); off += 4;
+
+    uint64_t fnAddr = 0x500000ULL, fnStk = 64ULL, fnRecCnt = 1ULL;
+    memcpy(buf + off, &fnAddr, 8); off += 8;
+    memcpy(buf + off, &fnStk, 8); off += 8;
+    memcpy(buf + off, &fnRecCnt, 8); off += 8;
+
+    uint64_t pid = 1ULL;
+    uint32_t instOff = 0x10u;
+    uint16_t nLocs = 2u; // 1 base + 1 derived FP-indirect
+    memcpy(buf + off, &pid, 8); off += 8;
+    memcpy(buf + off, &instOff, 4); off += 4;
+    memcpy(buf + off, &pad16, 2); off += 2;
+    memcpy(buf + off, &nLocs, 2); off += 2;
+
+    // Loc 0: base at FP - 16
+    uint8_t ltype = HELIX_SM_LOC_INDIRECT, lres = 0;
+    uint16_t lsz = 8, lreg = fpReg, lres1 = 0;
+    int32_t loff = -16;
+    memcpy(buf + off, &ltype, 1); off += 1;
+    memcpy(buf + off, &lres, 1); off += 1;
+    memcpy(buf + off, &lsz, 2); off += 2;
+    memcpy(buf + off, &lreg, 2); off += 2;
+    memcpy(buf + off, &lres1, 2); off += 2;
+    memcpy(buf + off, &loff, 4); off += 4;
+
+    // Loc 1: derived at FP - 24 (paired with Loc 0)
+    loff = -24;
+    memcpy(buf + off, &ltype, 1); off += 1;
+    memcpy(buf + off, &lres, 1); off += 1;
+    memcpy(buf + off, &lsz, 2); off += 2;
+    memcpy(buf + off, &lreg, 2); off += 2;
+    memcpy(buf + off, &lres1, 2); off += 2;
+    memcpy(buf + off, &loff, 4); off += 4;
+
+    off = (off + 7u) & ~7u;
+    uint16_t nlo = 0;
+    memcpy(buf + off, &pad16, 2); off += 2;
+    memcpy(buf + off, &nlo, 2); off += 2;
+    off = (off + 7u) & ~7u;
+
+    HelixStackMap sm;
+    assert(HelixStackMap_Parse(&sm, buf, off));
+    const HelixStackMapEntry *rec = HelixStackMap_FindRecord(&sm, fnAddr + instOff);
+    assert(rec != NULL && rec->numLocations == 2);
+    assert((rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) == 0);
+
+    // Synthetic 64-byte frame + saved caller RBP slot at frame[64 - 8].
+    uint8_t fakeStack[128];
+    memset(fakeStack, 0, sizeof(fakeStack));
+    uintptr_t curSp = (uintptr_t)fakeStack;
+    uintptr_t effFp = curSp + (uintptr_t)rec->stackSize - sizeof(void *);
+    void **baseSlot = (void **)((intptr_t)effFp - 16);
+    void **drvSlot = (void **)((intptr_t)effFp - 24);
+    *baseSlot = (void *)0x600000ULL;
+    *drvSlot = (void *)0x600020ULL;
+
+    // 1. With framePtr == 0, FP-indirect locations are skipped (fallback safe).
+    DerivedVisitCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    size_t visited = HelixStackMap_VisitEntryRootsWithRegs(
+        &sm, rec, 0, curSp, NULL, captureDerivedVisit, &cap);
+    assert(visited == 0 && cap.count == 0);
+
+    // 2. With valid effFp, both base and derived FP-indirect slots resolve and relocate.
+    memset(&cap, 0, sizeof(cap));
+    visited = HelixStackMap_VisitEntryRootsWithRegs(
+        &sm, rec, effFp, curSp, NULL, captureDerivedVisit, &cap);
+    assert(visited == 2 && cap.count == 2);
+    assert(cap.slots[0] == baseSlot && cap.isDerived[0] == false);
+    assert(cap.slots[1] == drvSlot && cap.isDerived[1] == true &&
+           cap.baseSlots[1] == baseSlot);
+
+    *cap.slots[0] = (void *)0x800000ULL;
+    *cap.slots[1] = (void *)0x800020ULL;
+    assert(*baseSlot == (void *)0x800000ULL);
+    assert(*drvSlot == (void *)0x800020ULL);
+
+    HelixStackMap_Destroy(&sm);
+    printf("  PASS (FP-indirect resolved with effFp, skipped safely with framePtr=0)\n");
+}
+
 static void test_stack_root_frame_relocation_and_unwind(void) {
     printf("[Regression] HelixStackRootFrame push/pop/unwind/re-push... ");
     MutatorThread *self = currentMutatorThread;
@@ -5270,6 +5374,7 @@ int main(void) {
     test_old_weakref_to_pinned_young_keeps_card_dirty();
     test_derived_pointer_pairing_and_zero_pin_relocation();
     test_stackmap_register_loc_and_callee_saved_relocation();
+    test_stackmap_fp_indirect_relocation_and_fallback();
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
     test_parallel_root_scan_cursor_stealing();
 #endif

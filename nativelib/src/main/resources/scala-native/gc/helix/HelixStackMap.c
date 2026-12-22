@@ -105,7 +105,9 @@ typedef struct FuncInfo {
     uint64_t recordCount;
 } FuncInfo;
 
-bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
+static bool helixStackMapParseImpl(HelixStackMap *map, const uint8_t *base,
+                                   size_t size, const uint8_t *textData,
+                                   uintptr_t textVaddr, size_t textSize) {
     if (map == NULL) {
         return false;
     }
@@ -251,6 +253,7 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
             size_t recLocStart = locCount;
             uint32_t gcStartIdx = 0;
             bool headerAllConst = (numLocs >= 3);
+            bool hasFpIndirect = false;
             int32_t numDeopt = 0;
             uint16_t keptLocs = 0;
             (void)patchPointId;
@@ -348,6 +351,12 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
                                     ? lastBaseKeptIdx
                                     : HELIX_SM_NO_BASE;
                             locs[locCount].locType = locType;
+#if defined(__x86_64__) || defined(_M_X64)
+                            if (locType == HELIX_SM_LOC_INDIRECT &&
+                                dwarfReg == 6u) {
+                                hasFpIndirect = true;
+                            }
+#endif
                             if (!isDerived) {
                                 lastBaseKeptIdx = keptLocs;
                             }
@@ -364,6 +373,29 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
             e->locOffset = (uint32_t)recLocStart;
             e->numLocations = keptLocs;
             e->reserved = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (hasFpIndirect && textData != NULL && textSize >= 4u &&
+                fnStackSize >= sizeof(void *) && fnStackSize <= UINT32_MAX &&
+                (fnStackSize % sizeof(void *)) == 0 &&
+                (uintptr_t)fnAddr >= textVaddr &&
+                (uintptr_t)fnAddr - textVaddr + 4u <= textSize) {
+                const uint8_t *pro =
+                    textData + ((uintptr_t)fnAddr - textVaddr);
+                size_t avail = textSize - ((uintptr_t)fnAddr - textVaddr);
+                if ((pro[0] == 0x55 && pro[1] == 0x48 && pro[2] == 0x89 &&
+                     pro[3] == 0xe5) ||
+                    (avail >= 8u && pro[0] == 0xf3 && pro[1] == 0x0f &&
+                     pro[2] == 0x1e && pro[3] == 0xfa && pro[4] == 0x55 &&
+                     pro[5] == 0x48 && pro[6] == 0x89 && pro[7] == 0xe5)) {
+                    e->reserved |= HELIX_SM_ENTRY_FP_AT_TOP;
+                }
+            }
+#else
+            (void)hasFpIndirect;
+            (void)textData;
+            (void)textVaddr;
+            (void)textSize;
+#endif
 
             align8(&off);
             uint16_t pad = 0, numLiveOuts = 0;
@@ -409,6 +441,10 @@ bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
     map->locations = locs;
     map->locationCount = locCount;
     return true;
+}
+
+bool HelixStackMap_Parse(HelixStackMap *map, const uint8_t *base, size_t size) {
+    return helixStackMapParseImpl(map, base, size, NULL, 0, 0);
 }
 
 void HelixStackMap_Destroy(HelixStackMap *map) {
@@ -685,6 +721,9 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
 
     const uint8_t *secData = NULL;
     size_t secSize = 0;
+    const uint8_t *textData = NULL;
+    uintptr_t textVaddr = 0;
+    size_t textSize = 0;
     for (int i = 0; i < eh->e_shnum; i++) {
         const char *name = shstr + sh[i].sh_name;
         if (strcmp(name, ".llvm_stackmaps") == 0) {
@@ -693,7 +732,14 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
                 secSize <= fsize - (size_t)sh[i].sh_offset) {
                 secData = buf + sh[i].sh_offset;
             }
-            break;
+        } else if (strcmp(name, ".text") == 0) {
+            size_t tsz = (size_t)sh[i].sh_size;
+            if (tsz > 0 && sh[i].sh_offset <= fsize &&
+                tsz <= fsize - (size_t)sh[i].sh_offset) {
+                textData = buf + sh[i].sh_offset;
+                textVaddr = (uintptr_t)sh[i].sh_addr;
+                textSize = tsz;
+            }
         }
     }
     if (secData == NULL || secSize == 0) {
@@ -718,7 +764,8 @@ bool HelixStackMap_LoadFromSelfElf(HelixStackMap *map, uint8_t **outRawBuf,
         }
     }
 
-    bool ok = HelixStackMap_Parse(map, secData, secSize);
+    bool ok = helixStackMapParseImpl(map, secData, secSize, textData, textVaddr,
+                                     textSize);
     map->raw = NULL;
     map->rawSize = 0;
     munmap(mapped, fsize);

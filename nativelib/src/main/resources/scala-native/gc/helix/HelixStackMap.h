@@ -21,6 +21,11 @@ typedef enum HelixStackMapLocType {
 // Sentinel indicating no paired base location index (base or self-rooted slot).
 #define HELIX_SM_NO_BASE UINT16_MAX
 
+// Entry flag set in HelixStackMapEntry.reserved when the owning function's
+// machine-code prologue is verified to save the caller frame pointer at
+// `[curSp + stackSize - sizeof(void *)]` (x86_64: `push %rbp; mov %rsp, %rbp`).
+#define HELIX_SM_ENTRY_FP_AT_TOP 1u
+
 // Number of DWARF registers tracked by the callee-saved slot table during
 // exact frame unwind (covers x86_64 rbx/rbp/r12-r15 and AArch64 x19-x28).
 #define HELIX_SM_CALLEE_SAVED_REGS 32u

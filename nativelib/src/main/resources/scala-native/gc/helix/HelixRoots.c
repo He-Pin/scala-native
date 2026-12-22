@@ -76,10 +76,13 @@ static uintptr_t g_rootsPieSlide = 0;
 // Direct-mapped L1 cache (512 * 16B = 8 KB) for immutable stackmap lookups.
 #if defined(__x86_64__) || defined(_M_X64)
 #define HELIX_SM_SP_REG 7u
+#define HELIX_SM_FP_REG 6u
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define HELIX_SM_SP_REG 31u
+#define HELIX_SM_FP_REG 29u
 #else
 #define HELIX_SM_SP_REG 0xFFFFu
+#define HELIX_SM_FP_REG 0xFFFFu
 #endif
 
 #define HELIX_SM_CACHE_SIZE 512u
@@ -646,6 +649,7 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                             // when populated (otherwise falling back safely to
                             // conservative cycle-pinning).
                             void **calleeSavedSlot[HELIX_SM_CALLEE_SAVED_REGS] = {0};
+                            uintptr_t curFp = 0;
 #if defined(__x86_64__)
                             uintptr_t wmCandFloor[HELIX_WM_MAX_TIERS] = {0};
                             uint32_t wmCandFrames[HELIX_WM_MAX_TIERS] = {0};
@@ -682,24 +686,58 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 uint32_t frameYoungSlots = 0;
                                 bool frameAllSpReg = true;
 #endif
+                                uintptr_t effFp = curFp;
+#if defined(__x86_64__)
+                                if (effFp == 0 &&
+                                    (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) !=
+                                        0 &&
+                                    rec->stackSize >= sizeof(void *) &&
+                                    (rec->stackSize % sizeof(void *)) == 0 &&
+                                    rec->stackSize <= (stackEnd - curSp)) {
+                                    uintptr_t candFp = curSp +
+                                                       (uintptr_t)rec->stackSize -
+                                                       sizeof(void *);
+                                    if ((candFp & (sizeof(void *) - 1u)) == 0 &&
+                                        candFp >= curSp &&
+                                        candFp + sizeof(void *) <= stackEnd) {
+                                        effFp = candFp;
+                                    }
+                                }
+#endif
                                 uint32_t nLocs = rec->numLocations;
                                 if (nLocs > 0) {
                                     // Pre-check that every recorded root location
-                                    // in this frame is resolvable without framePtr
-                                    // or missing callee-saved register slots (e.g.
-                                    // RBP-indirect slots when framePtr == 0). If
-                                    // any location is unresolvable, break BEFORE
-                                    // advancing preciseSpanEnd so this frame and
-                                    // its callers fall back to conservative scan
-                                    // instead of silently dropping live roots.
+                                    // in this frame is resolvable with effFp /
+                                    // curSp / calleeSavedSlot. If any location is
+                                    // unresolvable, break BEFORE advancing
+                                    // preciseSpanEnd so this frame and its callers
+                                    // fall back to conservative scan instead of
+                                    // silently dropping live roots.
                                     const HelixStackMapLocation *checkLoc =
                                         &spLocs[rec->locOffset];
                                     bool hasUnresolvedLoc = false;
                                     for (uint32_t li = 0; li < nLocs; li++) {
                                         if (checkLoc[li].locType ==
                                             HELIX_SM_LOC_INDIRECT) {
-                                            if (checkLoc[li].dwarfRegNum !=
-                                                HELIX_SM_SP_REG) {
+                                            uint16_t reg =
+                                                checkLoc[li].dwarfRegNum;
+                                            if (reg == HELIX_SM_SP_REG) {
+                                                // SP-indirect slot
+                                            } else if (reg == HELIX_SM_FP_REG &&
+                                                       effFp != 0) {
+                                                uintptr_t sAddr = (uintptr_t)(
+                                                    (intptr_t)effFp +
+                                                    checkLoc[li].offset);
+                                                if ((sAddr &
+                                                     (sizeof(void *) - 1u)) !=
+                                                        0 ||
+                                                    sAddr < curSp ||
+                                                    sAddr + sizeof(void *) >
+                                                        stackEnd) {
+                                                    hasUnresolvedLoc = true;
+                                                    break;
+                                                }
+                                            } else {
                                                 hasUnresolvedLoc = true;
                                                 break;
                                             }
@@ -727,16 +765,27 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                             void **slot = NULL;
                                             if (baseLoc[li].locType ==
                                                 HELIX_SM_LOC_INDIRECT) {
-                                                if (baseLoc[li].dwarfRegNum !=
-                                                    HELIX_SM_SP_REG) {
+                                                uint16_t reg =
+                                                    baseLoc[li].dwarfRegNum;
+                                                if (reg == HELIX_SM_SP_REG) {
+                                                    slot = (void **)(
+                                                        (intptr_t)curSp +
+                                                        baseLoc[li].offset);
+                                                } else if (reg ==
+                                                               HELIX_SM_FP_REG &&
+                                                           effFp != 0) {
+#if defined(__x86_64__)
+                                                    frameAllSpReg = false;
+#endif
+                                                    slot = (void **)(
+                                                        (intptr_t)effFp +
+                                                        baseLoc[li].offset);
+                                                } else {
 #if defined(__x86_64__)
                                                     frameAllSpReg = false;
 #endif
                                                     continue;
                                                 }
-                                                slot = (void **)(
-                                                    (intptr_t)curSp +
-                                                    baseLoc[li].offset);
                                             } else if (baseLoc[li].locType ==
                                                        HELIX_SM_LOC_REGISTER) {
 #if defined(__x86_64__)
@@ -791,6 +840,15 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                                                 bLoc->offset);
                                                         } else if (
                                                             bLoc->locType ==
+                                                                HELIX_SM_LOC_INDIRECT &&
+                                                            bLoc->dwarfRegNum ==
+                                                                HELIX_SM_FP_REG &&
+                                                            effFp != 0) {
+                                                            bSlot = (void **)(
+                                                                (intptr_t)effFp +
+                                                                bLoc->offset);
+                                                        } else if (
+                                                            bLoc->locType ==
                                                                 HELIX_SM_LOC_REGISTER &&
                                                             bLoc->dwarfRegNum <
                                                                 HELIX_SM_CALLEE_SAVED_REGS) {
@@ -809,8 +867,8 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                     } else {
                                         spPreciseSlots +=
                                             HelixStackMap_VisitEntryRootsWithRegs(
-                                                &g_rootsStackMap, rec, 0, curSp,
-                                                calleeSavedSlot,
+                                                &g_rootsStackMap, rec, effFp,
+                                                curSp, calleeSavedSlot,
                                                 preciseSlotAdapter, &adapter);
                                     }
                                 }
@@ -850,8 +908,27 @@ NO_SANITIZE static void scanThreadStack(RootScanCtx *ctx,
                                 if (retSlot + sizeof(void *) > stackEnd) {
                                     break;
                                 }
+                                uintptr_t nextFp = 0;
+#if defined(__x86_64__)
+                                if ((rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) !=
+                                        0 &&
+                                    effFp != 0 &&
+                                    (effFp & (sizeof(void *) - 1u)) == 0 &&
+                                    effFp + sizeof(void *) <= stackEnd) {
+                                    uintptr_t savedFp = *(uintptr_t *)effFp;
+                                    uintptr_t nextSp = retSlot + sizeof(void *);
+                                    if (savedFp != 0 &&
+                                        (savedFp & (sizeof(void *) - 1u)) ==
+                                            0 &&
+                                        savedFp >= nextSp &&
+                                        savedFp + sizeof(void *) <= stackEnd) {
+                                        nextFp = savedFp;
+                                    }
+                                }
+#endif
                                 curRet = HelixStackMap_StripReturnAddr(*(uintptr_t *)retSlot);
                                 curSp = retSlot + sizeof(void *);
+                                curFp = nextFp;
                                 if (curRet < smMin || curRet > smMax) {
                                     break;
                                 }
@@ -1462,8 +1539,16 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
         if (rec == NULL) {
             break;
         }
+        uintptr_t effFp = curFp;
+#if defined(__x86_64__)
+        if (effFp == 0 && (rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0 &&
+            rec->stackSize >= sizeof(void *) &&
+            (rec->stackSize % sizeof(void *)) == 0) {
+            effFp = curSp + (uintptr_t)rec->stackSize - sizeof(void *);
+        }
+#endif
         totalSlots += HelixStackMap_VisitEntryRootsWithRegs(
-            &g_rootsStackMap, rec, curFp, curSp, calleeSavedSlot,
+            &g_rootsStackMap, rec, effFp, curSp, calleeSavedSlot,
             preciseSlotAdapter, &adapter);
         frames++;
         if (rec->stackSize == 0) {
@@ -1471,9 +1556,19 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
         }
 #if defined(__x86_64__)
         uintptr_t retSlot = curSp + (uintptr_t)rec->stackSize;
-        curRet = *(uintptr_t *)retSlot;
+        uintptr_t nextFp = 0;
+        if ((rec->reserved & HELIX_SM_ENTRY_FP_AT_TOP) != 0 && effFp != 0 &&
+            (effFp & (sizeof(void *) - 1u)) == 0) {
+            uintptr_t savedFp = *(uintptr_t *)effFp;
+            uintptr_t nextSp = retSlot + sizeof(void *);
+            if (savedFp != 0 && (savedFp & (sizeof(void *) - 1u)) == 0 &&
+                savedFp >= nextSp) {
+                nextFp = savedFp;
+            }
+        }
+        curRet = HelixStackMap_StripReturnAddr(*(uintptr_t *)retSlot);
         curSp = retSlot + sizeof(void *);
-        curFp = 0;
+        curFp = nextFp;
 #elif defined(__aarch64__)
         uintptr_t callerSp = curSp + (uintptr_t)rec->stackSize;
         if (curFp == 0 || (curFp & (sizeof(uintptr_t) - 1u)) != 0 ||
