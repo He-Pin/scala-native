@@ -12,6 +12,7 @@ red-line / baseline regression gates:
   2. http4s   (`suites/http4s_doubling.py`): 16M..12G doubling sweep
   3. stress   (`suites/stress.py`): HTTP/2 gRPC + scalafmt --test
   4. fuzz     (`suites/fuzz.py`): deterministic randomized GC param fuzzing
+  5. actor_vt (`suites/actor_vt.py`): Pekko-style 1M..12M actors + delimcc VTs
 
 All artifacts (JSON reports + raw logs + summary.json) are stored under
 `target/Release/helix_bench_results/<tag>/` (never in system temp directories).
@@ -32,7 +33,7 @@ SUITES_DIR = BENCH_ROOT / "suites"
 REPO_ROOT = BENCH_ROOT.parent.parent
 RESULTS_ROOT = REPO_ROOT / "target" / "Release" / "helix_bench_results"
 TMP_DIR = REPO_ROOT / "target" / "Debug"
-VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz")
+VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt")
 
 
 def git_short_rev() -> str:
@@ -240,6 +241,38 @@ def summarize_dir(out_dir: Path) -> dict:
                 default=0.0,
             ),
         }
+
+    av = out_dir / "actor_vt.json"
+    if av.exists():
+        d = json.loads(av.read_text())
+        a_rows = [r for r in d.get("actor", {}).get("helix", []) if not r.get("skipped_ram")]
+        v_rows = [r for r in d.get("vt", {}).get("helix", []) if not r.get("skipped_ram")]
+        ca_rows = [r for r in d.get("actor", {}).get("commix", []) if not r.get("skipped_ram")]
+        cv_rows = [r for r in d.get("vt", {}).get("commix", []) if not r.get("skipped_ram")]
+        all_h = a_rows + v_rows
+        all_c = ca_rows + cv_rows
+        failed = [
+            f"{r['workload']}:{r['tier']}" for r in all_h
+            if r.get("status") != "OK" or r.get("full_cnt", 0) > 0 or r.get("warn_count", 0) > 0
+        ]
+        commix_failed = [
+            f"{r['workload']}:{r['tier']}({r.get('status')})" for r in all_c
+            if r.get("status") != "OK"
+        ]
+        summary["actor_vt"] = {
+            "actor_tiers": len(a_rows),
+            "vt_tiers": len(v_rows),
+            "commix_actor_tiers": len(ca_rows),
+            "commix_vt_tiers": len(cv_rows),
+            "failed_tiers": failed,
+            "commix_failed_tiers": commix_failed,
+            "max_stw_ms": max((r.get("stw_max", 0.0) for r in all_h), default=0.0),
+            "max_work_ms": max((r.get("work_max", 0.0) for r in all_h), default=0.0),
+            "commix_max_stw_ms": max((r.get("stw_max", 0.0) for r in all_c), default=0.0),
+            "full_gc": sum(r.get("full_cnt", 0) for r in all_h),
+            "warnings": sum(r.get("warn_count", 0) for r in all_h),
+            "any_anomaly": bool(d.get("any_anomaly", False)),
+        }
     return summary
 
 
@@ -312,6 +345,37 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
         if c["trials"] == 0 or c["failed_trials"] > 0 or c["max_stw_ms"] > max_stw_ms:
             passed = False
 
+    if "actor_vt" in cur:
+        c = cur["actor_vt"]
+        p = prev.get("actor_vt", {})
+        h_total = c["actor_tiers"] + c["vt_tiers"]
+        c_total = c.get("commix_actor_tiers", 0) + c.get("commix_vt_tiers", 0)
+        c_failed = c.get("commix_failed_tiers", [])
+        if h_total > 0:
+            print(
+                f"  actor_vt | helix(actor={c['actor_tiers']} vt={c['vt_tiers']}) failed={c['failed_tiers']} | "
+                f"commix(actor={c.get('commix_actor_tiers', 0)} vt={c.get('commix_vt_tiers', 0)}) failed={c_failed} | "
+                f"STWmax={c['max_stw_ms']:.3f}ms (prev={p.get('max_stw_ms')}) | "
+                f"WrkMax={c['max_work_ms']:.3f}ms | full={c['full_gc']} | warns={c['warnings']}"
+            )
+        else:
+            print(
+                f"  actor_vt | commix-only(actor={c.get('commix_actor_tiers', 0)} vt={c.get('commix_vt_tiers', 0)}) "
+                f"failed={c_failed} | CommixSTWmax={c.get('commix_max_stw_ms', 0.0):.3f}ms"
+            )
+        if h_total + c_total == 0:
+            passed = False
+        if h_total > 0 and (
+            c["failed_tiers"]
+            or c["max_stw_ms"] > max_stw_ms
+            or c["full_gc"] > 0
+            or c["warnings"] > 0
+            or c["any_anomaly"]
+        ):
+            passed = False
+        if h_total == 0 and c_failed:
+            passed = False
+
     print(f"  GATE VERDICT (STW <= {max_stw_ms:g}ms, 0 Full GC, 0 errors): {'PASS' if passed else 'FAIL'}")
     print("========================================================")
     return passed
@@ -330,7 +394,7 @@ def main() -> int:
     ap.add_argument(
         "--suites",
         default="",
-        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz",
+        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt",
     )
     ap.add_argument("--tag", default=f"run_{git_short_rev()}_{int(time.time())}")
     ap.add_argument("--out-root", default=str(RESULTS_ROOT))
@@ -344,6 +408,9 @@ def main() -> int:
     ap.add_argument("--http4s-gc", choices=["helix", "commix", "both"], default="helix")
     ap.add_argument("--http4s-tiers", default="")
     ap.add_argument("--sjsonnet-tiers", default="")
+    ap.add_argument("--actor-vt-gc", choices=["helix", "commix", "both"], default="helix")
+    ap.add_argument("--actor-tiers", default="")
+    ap.add_argument("--vt-tiers", default="")
     ap.add_argument("--fuzz-trials", type=int, default=8)
     ap.add_argument("--fuzz-seed", type=int, default=42)
     args = ap.parse_args()
@@ -364,7 +431,7 @@ def main() -> int:
     elif args.preset == "quick":
         suites = ["sjsonnet", "http4s", "scalafmt"]
     elif args.preset == "full":
-        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "fuzz"]
+        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "fuzz"]
     else:
         suites = ["sjsonnet", "http4s", "grpc", "scalafmt"]
 
@@ -442,6 +509,27 @@ def main() -> int:
             "--out", str(out_dir / "fuzz.json"),
         ]
         rcs["fuzz"] = run_step("fuzz", cmd, out_dir / "fuzz.log", env, args.step_timeout_sec)
+
+    if "actor_vt" in suites:
+        cmd = [
+            sys.executable,
+            str(SUITES_DIR / "actor_vt.py"),
+            "--gc", args.actor_vt_gc,
+            "--max-stw-ms", str(args.max_stw_ms),
+            "--fail-on-anomaly",
+            "--out", str(out_dir / "actor_vt.json"),
+        ]
+        if args.actor_tiers:
+            cmd += ["--actor-tiers", args.actor_tiers]
+        elif args.preset == "quick":
+            cmd += ["--actor-tiers", "64M,256M_tight,1G"]
+        if args.vt_tiers:
+            cmd += ["--vt-tiers", args.vt_tiers]
+        elif args.preset == "quick":
+            cmd += ["--vt-tiers", "64M,256M,1G"]
+        if args.preset == "quick":
+            cmd += ["--duration", "4"]
+        rcs["actor_vt"] = run_step("actor_vt", cmd, out_dir / "actor_vt.log", env, args.step_timeout_sec)
 
     summary = summarize_dir(out_dir)
     summary["git_rev"] = git_short_rev()
