@@ -44,6 +44,9 @@ KERNELS=(
   "satb_young_corun_dpor.c"
   "forkjoin_split_dpor.c"
   "chase_lev_chunk_dpor.c"
+  "assist_gate_dpor.c"
+  "stw_two_cycle_wake_dpor.c"
+  "lvb_slot_selfheal_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -228,6 +231,28 @@ for model in $GENMC_MODELS; do
     echo "  [Self-Test PASS] satb_young_corun_dpor.c (${extra_macro}) -> rejected broken model ($satb_err)"
   done
 
+  # Under C11 RC11, also prove that weakening assist_gate_dpor.c from `seq_cst`
+  # to pure `release`/`acquire`/`acq_rel` violates Store Buffering (ARMv8
+  # hardware `stlr -> ldar` enforces RCsc, so RC11 is the canonical C11 proof).
+  if [[ "$model" == "rc11" ]]; then
+    set +e
+    acqrel_out="$(run_genmc "$model" "assist_gate_dpor.c" -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1 2>&1)"
+    acqrel_rc=$?
+    set -e
+    if [[ "$acqrel_rc" -eq 0 ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: assist_gate_dpor.c with BROKEN_ACQREL_MODEL unexpectedly PASSED!" >&2
+      echo "$acqrel_out" >&2
+      exit 1
+    fi
+    acqrel_err="$(printf '%s\n' "$acqrel_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Assertion violation:" || true)"
+    if [[ -z "$acqrel_err" ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: assist_gate_dpor.c (BROKEN_ACQREL_MODEL) failed without a recognized GenMC safety/race error (rc=$acqrel_rc)!" >&2
+      echo "$acqrel_out" >&2
+      exit 1
+    fi
+    echo "  [Self-Test PASS] assist_gate_dpor.c (RC11 release/acquire SB) -> rejected broken model ($acqrel_err)"
+  fi
+
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do
@@ -247,31 +272,41 @@ for model in $GENMC_MODELS; do
       exit 1
     fi
     if printf '%s\n' "$out" | grep -q "Warning: Unordered writes!"; then
-      # In `delta_demotion_dpor.c`, mutator's 2-instruction inline write barrier
-      # (`store atomic i8 1 ... monotonic`) intentionally races with
-      # `CAS(0 -> 2)` strictly on `activeCardTable[0]` (proven safe across all
-      # RC11/ARM8 executions). Parse EVERY `Warning: Unordered writes!` block
-      # and verify BOTH conflicting events in `Event (a, b) conflicts with event
-      # (c, d) in graph:` target strictly `activeCardTable[0]`, rejecting any
-      # warning on any other variable or kernel.
-      if [[ "$k" != "delta_demotion_dpor.c" ]] || ! printf '%s\n' "$out" | awk '
-        BEGIN { in_warn = 0; bad = 0; seen = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0 }
+      # Strictly allowlisted intentional concurrent write-vs-CAS races:
+      # 1. `delta_demotion_dpor.c` on `activeCardTable[0]` (2-inst write barrier
+      #    vs 3-state card `CAS(0 -> 2)`).
+      # 2. `lvb_slot_selfheal_dpor.c` on `heapSlot` (mutator field store vs
+      #    LVB/worker `CAS(OLD -> COPY)` self-heal).
+      # Parse EVERY `Warning: Unordered writes!` block and verify BOTH
+      # conflicting events target strictly the allowlisted variable, rejecting
+      # any warning on any other variable or kernel.
+      allow_var=""
+      allow_coh=""
+      if [[ "$k" == "delta_demotion_dpor.c" ]]; then
+        allow_var="(activeCardTable[0],"
+        allow_coh="activeCardTable[0]:"
+      elif [[ "$k" == "lvb_slot_selfheal_dpor.c" ]]; then
+        allow_var="(heapSlot[0],"
+        allow_coh="heapSlot[0]:"
+      fi
+      if [[ -z "$allow_var" ]] || ! printf '%s\n' "$out" | awk -v allow_var="$allow_var" -v allow_coh="$allow_coh" '
+        BEGIN { in_warn = 0; in_coh = 0; bad = 0; seen = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0 }
         function finish_block() {
           if (in_warn) {
             if (ev1 == "" || ev2 == "" || !ok1 || !ok2) bad = 1
-            in_warn = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0
+            in_warn = 0; in_coh = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0
           }
         }
         /Warning: Unordered writes!/ {
           finish_block()
-          in_warn = 1; seen++
+          in_warn = 1; in_coh = 0; seen++
           next
         }
         in_warn && /^Event \([0-9]+, [0-9]+\) conflicts with event \([0-9]+, [0-9]+\) in graph:/ {
           if (ev1 != "") {
             if (!ok1 || !ok2) bad = 1
           }
-          ok1 = 0; ok2 = 0
+          ok1 = 0; ok2 = 0; in_coh = 0
           line = $0
           sub(/^Event /, "", line)
           ev1 = line
@@ -282,12 +317,23 @@ for model in $GENMC_MODELS; do
           next
         }
         in_warn && /^Coherence:/ {
-          finish_block()
+          in_coh = 1
+          next
+        }
+        in_warn && in_coh {
+          if ($0 == "" || /^Unordered writes/ || /^\*\*\*/) {
+            finish_block()
+            next
+          }
+          if (index($0, allow_coh) == 1) {
+            if (index($0, ev1 ":") > 0) ok1 = 1
+            if (index($0, ev2 ":") > 0) ok2 = 1
+          }
           next
         }
         in_warn && ev1 != "" {
-          if (index($0, ev1 ": ") > 0 && index($0, "(activeCardTable[0],") > 0) ok1 = 1
-          if (index($0, ev2 ": ") > 0 && index($0, "(activeCardTable[0],") > 0) ok2 = 1
+          if (index($0, ev1 ": ") > 0 && index($0, allow_var) > 0) ok1 = 1
+          if (index($0, ev2 ": ") > 0 && index($0, allow_var) > 0) ok2 = 1
         }
         END {
           finish_block()

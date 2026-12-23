@@ -1,0 +1,20 @@
+AArch64 card_1b_offset_8b_swar_ok
+(* Helix GC Mixed-Size ARMv8 Litmus Test (Byte-Offset Mixed-Size):
+ * Mutator writes 1-byte dirty mark to byte offset +3 inside an 8-byte card
+ * word (card+3, STRB -> 0x01000000 in little-endian 64-bit SWAR word) after
+ * writing slot = 1, synchronized via STLR/LDAR (modeling STW card-table swap).
+ * GC Worker loads the full 8-byte SWAR word [card] via LDR X and verifies that
+ * observing the published swap flag guarantees seeing the byte-offset +3 dirty
+ * bit in the 64-bit SWAR load (`1:X2=0` is NEVER observable). *)
+{
+  uint64_t card=0;
+  uint64_t swapped=0;
+  0:X1=card; 0:X3=swapped;
+  1:X1=card; 1:X3=swapped;
+}
+ P0               | P1            ;
+ MOV W0,#1        | LDAR X4,[X3]  ;
+ STRB W0,[X1,#3]  | LDR X2,[X1]   ;
+ MOV X4,#1        |               ;
+ STLR X4,[X3]     |               ;
+exists (1:X4=1 /\ 1:X2=0)

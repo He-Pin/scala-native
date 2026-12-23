@@ -25,7 +25,10 @@ done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
-TMPWORK="$(mktemp -d "${TMPDIR:-/tmp}/helix_gc_test.XXXXXX")"
+BUILD_TMP_BASE="${HELIX_TEST_TMPDIR:-$ROOT/target/Debug}"
+mkdir -p "$BUILD_TMP_BASE"
+TMPWORK="$(mktemp -d "$BUILD_TMP_BASE/helix_gc_test.XXXXXX")"
+export TMPDIR="$TMPWORK"
 OUT="$TMPWORK/helix_gc_test"
 trap 'rm -rf "$TMPWORK"' EXIT
 
@@ -48,7 +51,7 @@ case "$MODE" in
 esac
 
 CFG_FLAGS=(
-  -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+  -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare
   -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED
   -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0
   -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05
@@ -62,6 +65,9 @@ CFG_FLAGS=(
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
 )
+if "$CC" --version 2>/dev/null | grep -qi clang; then
+  CFG_FLAGS+=(-Wthread-safety)
+fi
 if [[ "$COMPRESSED" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")
 fi

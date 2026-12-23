@@ -282,7 +282,11 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
         if c["tiers"] == 0 and c_tiers == 0:
             passed = False
         if c["tiers"] > 0 and (
-            c["failed_tiers"] or c["errors"] > 0 or c["max_stw_ms"] > max_stw_ms or c["full_gc"] > 0
+            c["failed_tiers"]
+            or c["errors"] > 0
+            or c["max_stw_ms"] > max_stw_ms
+            or c["full_gc"] > 0
+            or c["warnings"] > 0
         ):
             passed = False
         if c_tiers > 0 and (c_failed or c_errs > 0):
