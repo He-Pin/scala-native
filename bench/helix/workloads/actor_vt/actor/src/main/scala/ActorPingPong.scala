@@ -1,12 +1,12 @@
 package helixbench
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
 
 import scala.scalanative.annotation.alwaysinline
-import scala.scalanative.libc.stdatomic.{AtomicInt, AtomicRef}
 import scala.scalanative.libc.stdatomic.memory_order._
+import scala.scalanative.libc.stdatomic.{AtomicInt, AtomicRef}
 import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
 
 /** Clean-room Apache Pekko-style Million-Actor Ping-Pong benchmark.
@@ -14,8 +14,8 @@ import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
  *  Models Pekko's core GC pressure profile without external dependencies:
  *    - Compact ActorCell + lock-free Vyukov MPSC AbstractNodeQueue mailbox
  *      (exercising atomic_exchange_ref + compressed-ref pointers at scale)
- *    - 90% cold Old-gen actor fleet + 10% hot circulating ping-pong tokens
- *      with throughput=5 batching and periodic cold-pair rotation
+ *    - 90% cold Old-gen actor fleet + 10% hot circulating ping-pong tokens with
+ *      throughput=5 batching and periodic cold-pair rotation
  *    - Old->Young card mutations (ActorState.prevMsg) + OLD_LEAF byte[]
  *      payloads + occasional Old-gen ActorState replacement churn
  *    - Full actor-fleet integrity & message checksum verification on exit
@@ -53,7 +53,9 @@ object ActorPingPong {
 
     @alwaysinline
     private def tailAtomic: AtomicRef[MailboxNode] =
-      new AtomicRef[MailboxNode](fromRawPtr(Intrinsics.classFieldRawPtr(this, "tail")))
+      new AtomicRef[MailboxNode](
+        fromRawPtr(Intrinsics.classFieldRawPtr(this, "tail"))
+      )
 
     @alwaysinline
     private def schedAtomic: AtomicInt =
@@ -130,7 +132,8 @@ object ActorPingPong {
             val hops = msg.hops
             val nextHops = hops + 1L
             val st = this.state
-            st.checksum = st.checksum ^ (nextHops * 0x9e3779b97f4a7c15L) ^ id.toLong
+            st.checksum =
+              st.checksum ^ (nextHops * 0x9e3779b97f4a7c15L) ^ id.toLong
             st.prevMsg = msg
             localProcessed += 1L
             localChecksum += (id.toLong ^ nextHops)
@@ -158,7 +161,10 @@ object ActorPingPong {
                   peer.asInstanceOf[ActorCell]
                 }
               val nextPairIdx = target.id >>> 1
-              target.tell(new PingMsg(msg.tokenId, nextHops, nextPairIdx, pay), dispatcher)
+              target.tell(
+                new PingMsg(msg.tokenId, nextHops, nextPairIdx, pay),
+                dispatcher
+              )
             }
             batch += 1
             if (batch == throughput && (head.next != null || (head ne tail))) {
@@ -186,7 +192,8 @@ object ActorPingPong {
   final class Dispatcher(val numWorkers: Int) {
     private val queues: Array[ConcurrentLinkedQueue[ActorCell]] =
       Array.fill(numWorkers)(new ConcurrentLinkedQueue[ActorCell]())
-    private val workerThreads: Array[Thread | Null] = new Array[Thread | Null](numWorkers)
+    private val workerThreads: Array[Thread | Null] =
+      new Array[Thread | Null](numWorkers)
 
     def registerWorker(idx: Int, t: Thread): Unit = {
       workerThreads(idx) = t
@@ -310,7 +317,10 @@ object ActorPingPong {
 
     // Seed bounded in-flight ping-pong tokens across the hot subset (10% of pairs,
     // capped to 65,536 simultaneous in-flight tokens so tiny heaps never queue-OOM).
-    val hotPairs = Math.max(1, Math.min(65536, (totalPairs.toLong * hotPct.toLong / 100L).toInt))
+    val hotPairs = Math.max(
+      1,
+      Math.min(65536, (totalPairs.toLong * hotPct.toLong / 100L).toInt)
+    )
     val runStartNs = System.nanoTime()
     var tok = 0
     while (tok < hotPairs) {
@@ -362,9 +372,15 @@ object ActorPingPong {
       w += 1
     }
 
-    val msgsPerSec = if (elapsedMs > 0.0) (totalMsgs.toDouble * 1000.0) / elapsedMs else 0.0
+    val msgsPerSec =
+      if (elapsedMs > 0.0) (totalMsgs.toDouble * 1000.0) / elapsedMs else 0.0
     println(
-      s"""RESULT_JSON {"workload":"actor_pingpong","actors":$numActors,"hot_tokens":$hotPairs,"workers":$nWorkers,"spawn_ms":${"%.2f".format(spawnMs)},"elapsed_ms":${"%.2f".format(elapsedMs)},"total_msgs":$totalMsgs,"msgs_per_sec":${"%.1f".format(msgsPerSec)},"verified_actors":$verified,"corruptions":$corruptions,"checksum":$totalChecksum}"""
+      s"""RESULT_JSON {"workload":"actor_pingpong","actors":$numActors,"hot_tokens":$hotPairs,"workers":$nWorkers,"spawn_ms":${"%.2f"
+          .format(spawnMs)},"elapsed_ms":${"%.2f".format(
+          elapsedMs
+        )},"total_msgs":$totalMsgs,"msgs_per_sec":${"%.1f".format(
+          msgsPerSec
+        )},"verified_actors":$verified,"corruptions":$corruptions,"checksum":$totalChecksum}"""
     )
     if (corruptions != 0 || verified != numActors || totalMsgs <= 0L) {
       System.err.println(

@@ -1,7 +1,9 @@
 package helixbench
 
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{
+  AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference
+}
 import java.util.concurrent.locks.LockSupport
 
 /** Real `delimcc_oneshot` Parked Virtual-Thread Ping-Pong benchmark.
@@ -10,8 +12,8 @@ import java.util.concurrent.locks.LockSupport
  *  `delimcc_oneshot.c` SuspendedStacks:
  *    - 90%+ dormant virtual threads parked via `LockSupport.park()`, each
  *      holding a stack-exclusive `VtAnchor` object ONLY in its suspended stack
- *      frame (testing Init-Young O(1) youngCleanHandle skip, Init-Old-Mark
- *      SATB VT snapshots, and Final-Mark O(1) dormant VT skip).
+ *      frame (testing Init-Young O(1) youngCleanHandle skip, Init-Old-Mark SATB
+ *      VT snapshots, and Final-Mark O(1) dormant VT skip).
  *    - Periodic unpark/re-park storms waking 1% of dormant VTs every 50 ms so
  *      VTs unpark DURING concurrent Old Phase 1 marking, allocate/mutate their
  *      stack-exclusive anchor, and re-park.
@@ -39,7 +41,8 @@ object VtPingPong {
     @volatile var threadB: Thread | Null = null
   }
 
-  private def expectedMagic(id: Int): Long = 0x5a5a0000L ^ (id.toLong * 0x9e3779b9L)
+  private def expectedMagic(id: Int): Long =
+    0x5a5a0000L ^ (id.toLong * 0x9e3779b9L)
 
   def main(args: Array[String]): Unit = {
     val numVtsArg = if (args.length > 0) args(0).toInt else 4000
@@ -47,7 +50,8 @@ object VtPingPong {
     val activePairsArg = if (args.length > 2) args(2).toInt else 128
     val unparkBurstPct = if (args.length > 3) args(3).toInt else 1
 
-    val activePairs = Math.max(1, Math.min(activePairsArg, Math.max(1, numVtsArg / 4)))
+    val activePairs =
+      Math.max(1, Math.min(activePairsArg, Math.max(1, numVtsArg / 4)))
     val activeVts = activePairs * 2
     val dormantCount = Math.max(0, numVtsArg - activeVts)
     val totalVts = dormantCount + activeVts
@@ -87,14 +91,12 @@ object VtPingPong {
           }
         }
         val p = anchor.payload
-        if (
-          anchor.id != id ||
-          anchor.magic != expectedMagic(id) ||
-          p == null ||
-          p.length != 48 ||
-          p(0) != (id & 0xff).toByte ||
-          p(47) != ((id >>> 8) & 0xff).toByte
-        ) {
+        if (anchor.id != id ||
+            anchor.magic != expectedMagic(id) ||
+            p == null ||
+            p.length != 48 ||
+            p(0) != (id & 0xff).toByte ||
+            p(47) != ((id >>> 8) & 0xff).toByte) {
           corruptions.incrementAndGet()
         }
         doneLatch.countDown()
@@ -129,15 +131,16 @@ object VtPingPong {
           if (peer != null) LockSupport.unpark(peer)
 
           var reply: VtMsg | Null = null
-          while ({ reply = ch.slotBtoA.getAndSet(null); reply == null && !stopFlag.get() }) {
+          while ({
+            reply = ch.slotBtoA.getAndSet(null);
+            reply == null && !stopFlag.get()
+          }) {
             LockSupport.parkNanos(500000L)
           }
           if (reply != null) {
-            if (
-              reply.seq != seq ||
-              reply.payload(0) != (seq & 0xffL).toByte ||
-              reply.payload(63) != (pairId & 0xff).toByte
-            ) {
+            if (reply.seq != seq ||
+                reply.payload(0) != (seq & 0xffL).toByte ||
+                reply.payload(63) != (pairId & 0xff).toByte) {
               corruptions.incrementAndGet()
             }
             seq += 1L
@@ -155,7 +158,9 @@ object VtPingPong {
         var localMsgs = 0L
         while (!stopFlag.get()) {
           var req: VtMsg | Null = null
-          while ({ req = ch.slotAtoB.getAndSet(null); req == null && !stopFlag.get() }) {
+          while ({
+            req = ch.slotAtoB.getAndSet(null); req == null && !stopFlag.get()
+          }) {
             LockSupport.parkNanos(500000L)
           }
           if (req != null) {
@@ -184,7 +189,14 @@ object VtPingPong {
     val endNs = runStartNs + durationSec.toLong * 1_000_000_000L
     val burstSize =
       if (dormantCount == 0) 0
-      else Math.max(1, Math.min(512, (dormantCount.toLong * unparkBurstPct.toLong / 100L).toInt))
+      else
+        Math.max(
+          1,
+          Math.min(
+            512,
+            (dormantCount.toLong * unparkBurstPct.toLong / 100L).toInt
+          )
+        )
     var wakeCursor = 0
     while (System.nanoTime() < endNs) {
       Thread.sleep(50L)
@@ -218,12 +230,20 @@ object VtPingPong {
     val msgs = totalMsgs.get()
     val wakes = dormantWakes.get()
     val corr = corruptions.get()
-    val msgsPerSec = if (elapsedMs > 0.0) (msgs.toDouble * 1000.0) / elapsedMs else 0.0
+    val msgsPerSec =
+      if (elapsedMs > 0.0) (msgs.toDouble * 1000.0) / elapsedMs else 0.0
     println(
-      s"""RESULT_JSON {"workload":"vt_pingpong","vts":$totalVts,"dormant_vts":$dormantCount,"active_pairs":$activePairs,"spawn_ms":${"%.2f".format(spawnMs)},"elapsed_ms":${"%.2f".format(elapsedMs)},"total_msgs":$msgs,"msgs_per_sec":${"%.1f".format(msgsPerSec)},"dormant_wakes":$wakes,"corruptions":$corr}"""
+      s"""RESULT_JSON {"workload":"vt_pingpong","vts":$totalVts,"dormant_vts":$dormantCount,"active_pairs":$activePairs,"spawn_ms":${"%.2f"
+          .format(spawnMs)},"elapsed_ms":${"%.2f".format(
+          elapsedMs
+        )},"total_msgs":$msgs,"msgs_per_sec":${"%.1f".format(
+          msgsPerSec
+        )},"dormant_wakes":$wakes,"corruptions":$corr}"""
     )
     if (corr != 0 || msgs <= 0L) {
-      System.err.println(s"ERROR: vt integrity failure corruptions=$corr totalMsgs=$msgs")
+      System.err.println(
+        s"ERROR: vt integrity failure corruptions=$corr totalMsgs=$msgs"
+      )
       System.exit(2)
     }
   }
