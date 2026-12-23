@@ -967,4 +967,61 @@ void scalanative_helix_multishot_register_blob_resolver(
     HelixStackFrame_RegisterMultishotBlobResolver(fn);
 }
 
+typedef struct HelixSfRelocCtx {
+    HelixSfForwardFn forwardFn;
+    void *userCtx;
+    uint32_t slotsVisited;
+} HelixSfRelocCtx;
+
+static void helixSfRelocSlotAdapter(void *slotPtr, int32_t location,
+                                    bool isNarrow, bool isReg, void *rawCtx) {
+    (void)location;
+    (void)isReg;
+    if (isNarrow || slotPtr == NULL) {
+        return;
+    }
+    HelixSfRelocCtx *rctx = (HelixSfRelocCtx *)rawCtx;
+    void *oldObj = (void *)SFS_LoadPtrSlot((const void *)slotPtr);
+    if (oldObj != NULL) {
+        void *newObj = rctx->forwardFn(oldObj, rctx->userCtx);
+        if (newObj != oldObj) {
+            SFS_StorePtrSlot(slotPtr, (uintptr_t)newObj);
+        }
+    }
+    rctx->slotsVisited++;
+}
+
+bool HelixStackFrame_RelocateSliceSTW(
+    const HelixStackFrameState *st, StackFrameSlice *slice,
+    HelixSfForwardFn forwardFn, void *ctx, HelixSfv2WalkResult *outResult) {
+    if (outResult != NULL) {
+        memset(outResult, 0, sizeof(*outResult));
+    }
+    if (st == NULL || !st->smReady || slice == NULL || forwardFn == NULL) {
+        if (outResult != NULL) {
+            outResult->status = REFMAP_ERR_ARG;
+        }
+        return false;
+    }
+
+    HelixSfRelocCtx rctx;
+    rctx.forwardFn = forwardFn;
+    rctx.userCtx = ctx;
+    rctx.slotsVisited = 0U;
+
+    uint32_t framesWalked = 0U;
+    int rc = StackFrameSlice_RelocateChainSTW(
+        slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
+        (void *)&st->smIndex, NULL, NULL, helixSfRelocSlotAdapter, NULL,
+        &rctx, &framesWalked);
+
+    if (outResult != NULL) {
+        outResult->status = rc;
+        outResult->framesWalked = framesWalked;
+        outResult->slotsVisited = rctx.slotsVisited;
+        outResult->fellBack = (rc != REFMAP_OK);
+    }
+    return (rc == REFMAP_OK);
+}
+
 #endif /* SCALANATIVE_HELIX_STACKFRAME */

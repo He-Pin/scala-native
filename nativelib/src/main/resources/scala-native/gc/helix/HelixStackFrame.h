@@ -28,6 +28,11 @@ extern "C" {
 typedef void (*HelixSfv2SlotFn)(void **slot, bool isDerived, void **baseSlot,
                                 void *ctx);
 
+/* Forwarding callback used by REFMAP_WALK_RELOCATE: given the current managed
+ * object pointer stored in a direct slot, returns the forwarded address (or
+ * `obj` unchanged if pinned / not evacuated). */
+typedef void *(*HelixSfForwardFn)(void *obj, void *ctx);
+
 /* Callback used for conservative fallback on SFS_LOOKUP_C_TRANSITION frames
  * and SFS_LOOKUP_UNKNOWN tails. Must be read-only on active carrier stacks and
  * return 0 on success (non-zero aborts the walk and triggers fail-closed
@@ -160,6 +165,17 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
     const HelixStackFrameState *st, StackFrameSlice *slice, bool relocate,
     HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
     HelixSfv2WalkResult *outResult);
+
+/* Relocate all exact direct (and derived base+offset) slots in a parked Helix
+ * StackFrameSlice using REFMAP_WALK_RELOCATE with fail-closed auto-pinning.
+ * Validates the entire frame chain read-only before rewriting any slot; on any
+ * C-transition frame, unknown PC, narrow-only/invalid map, active resume-copy
+ * guard, or non-PUBLISHED slice, auto-pins the slice (SFS_FLAG_PINNED),
+ * rewrites zero slots, and returns false. Preserves HELIX_SFS_FLAG_DIRTY_YOUNG
+ * and HELIX_SFS_FLAG_DIRTY_OLD untouched. */
+bool HelixStackFrame_RelocateSliceSTW(
+    const HelixStackFrameState *st, StackFrameSlice *slice,
+    HelixSfForwardFn forwardFn, void *ctx, HelixSfv2WalkResult *outResult);
 
 /* Thin C hooks exported to delimcc_multishot.c (zero extra -I paths needed).
  * All CSR byte offsets match delimcc/setjmp.S for x86_64 SysV and AArch64

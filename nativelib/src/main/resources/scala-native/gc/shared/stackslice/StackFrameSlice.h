@@ -27,6 +27,7 @@ extern "C" {
 #define SFS_FLAG_IMMUTABLE      ((uint32_t)0x04U) /* Static/image slice: skip walk & dirty */
 #define SFS_FLAG_DIRTY          ((uint32_t)0x08U) /* Modified/thawed slice awaiting GC scan */
 #define SFS_FLAG_INLINE_PAYLOAD ((uint32_t)0x10U) /* Payload is self-relative to &slice */
+#define SFS_FLAG_PINNED         ((uint32_t)0x80U) /* Fail-closed: skip relocation */
 
 #define SFS_MAX_FRAMES_PER_SLICE     ((uint32_t)4096U)
 #define SFS_MAX_C_TRANSITION_DEPTH   ((uint32_t)64U)
@@ -34,6 +35,7 @@ extern "C" {
 /* Return codes specific to StackFrameSlice operations. */
 #define SFS_ERR_BUSY    (-11)
 #define SFS_ERR_LOOP    (-12)
+#define SFS_ERR_PINNED  (-13)
 
 typedef enum {
   SFS_LOOKUP_EXACT        = 0,
@@ -123,6 +125,24 @@ void StackFrameSlice_CommitModified(
 bool StackFrameSlice_ShouldWalk(const StackFrameSlice *slice);
 
 bool StackFrameSlice_ConsumeDirty(StackFrameSlice *slice);
+
+bool StackFrameSlice_IsPinned(const StackFrameSlice *slice);
+
+void StackFrameSlice_Pin(StackFrameSlice *slice);
+
+/* Read-only pre-flight relocatability gate over the entire parked slice chain.
+ * Returns REFMAP_OK only when the slice is PUBLISHED (not IMMUTABLE or PINNED),
+ * every frame resolves to SFS_LOOKUP_EXACT (zero C-transition frames, zero
+ * unknown PCs), and every non-empty ReferenceMap validates cleanly with zero
+ * narrow-only slots (and zero derived pointers when allowDerived is false). */
+int StackFrameSlice_ValidateChainRelocatableSTW(
+    const StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    bool allowDerived,
+    uint32_t *outFramesValidated);
 
 /* Visit GC header reference fields (parentSliceObj). Requires STW or
  * external exclusion against concurrent StackFrameSlice_Publish/Init. */

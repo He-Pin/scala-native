@@ -44,6 +44,12 @@ extern "C" {
  * object-start references (never unbased interior pointers). */
 typedef void (*ImmixPreciseMarkSlotFn)(void **slot, void *ctx);
 
+/* Forwarding callback for Immix defragmentation/evacuation
+ * (REFMAP_WALK_RELOCATE): given the current object pointer stored in a direct
+ * slot, returns the forwarded address (or `obj` unchanged if not evacuated /
+ * pinned). */
+typedef void *(*ImmixPreciseForwardFn)(void *obj, void *ctx);
+
 /* Conservative fallback callback invoked for C-transition frames and unknown
  * tails. Must return 0 on success; non-zero aborts the walk. */
 typedef int (*ImmixPreciseFallbackFn)(uintptr_t curSp,
@@ -136,6 +142,19 @@ bool ImmixPreciseStack_ScanMultishotSliceSTW(
     const StackFrameSlice *slice,
     ImmixPreciseMarkSlotFn markSlotFn,
     ImmixPreciseFallbackFn fallbackFn,
+    void *ctx,
+    ImmixPreciseWalkResult *outResult);
+
+/* Relocate all exact direct (and derived base+offset) slots in a parked Immix
+ * StackFrameSlice using REFMAP_WALK_RELOCATE with fail-closed auto-pinning.
+ * Validates every frame in the chain read-only before rewriting any slot; on
+ * any C-transition frame, unknown PC, narrow-only/invalid map, active
+ * resume-copy guard, or non-PUBLISHED slice, auto-pins the slice
+ * (SFS_FLAG_PINNED), rewrites zero slots, and returns false. */
+bool ImmixPreciseStack_RelocateSliceSTW(
+    const ImmixPreciseStackState *st,
+    StackFrameSlice *slice,
+    ImmixPreciseForwardFn forwardFn,
     void *ctx,
     ImmixPreciseWalkResult *outResult);
 

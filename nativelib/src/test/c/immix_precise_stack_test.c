@@ -607,13 +607,315 @@ static void test_narrow_slot_rejected(void) {
     printf("PASS: test_narrow_slot_rejected\n");
 }
 
+
+typedef struct ImmixStage13FwdCtx {
+    uintptr_t oldBase;
+    uintptr_t delta;
+    uint32_t fwdCalls;
+} ImmixStage13FwdCtx;
+
+static void *immixStage13ForwardFn(void *obj, void *rawCtx) {
+    ImmixStage13FwdCtx *fctx = (ImmixStage13FwdCtx *)rawCtx;
+    fctx->fwdCalls++;
+    uintptr_t p = (uintptr_t)obj;
+    if (p >= fctx->oldBase && p < fctx->oldBase + 0x10000ULL) {
+        return (void *)(p + fctx->delta);
+    }
+    return obj;
+}
+
+static void initImmixMockIndex(ImmixPreciseStackState *st, uint8_t *pool,
+                               uint32_t poolSize, uintptr_t *pcs,
+                               SafepointFrameInfo *frames, uint32_t count) {
+    memset(st, 0, sizeof(*st));
+    st->smIndex.pool = pool;
+    st->smIndex.poolSize = poolSize;
+    st->smIndex.pcs = pcs;
+    st->smIndex.frames = frames;
+    st->smIndex.count = count;
+    uint32_t mask = 1u;
+    while (mask < count * 2u) {
+        mask = (mask << 1u) | 1u;
+    }
+    st->smIndex.hashMask = mask;
+    st->smIndex.hashSlots = (uint32_t *)malloc((mask + 1u) * sizeof(uint32_t));
+    assert(st->smIndex.hashSlots != NULL);
+    for (uint32_t i = 0; i <= mask; ++i) {
+        st->smIndex.hashSlots[i] = UINT32_MAX;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t h = (uint64_t)pcs[i];
+        h ^= h >> 17U;
+        h *= UINT64_C(0xbf58476d1ce4e5b9);
+        h ^= h >> 31U;
+        uint32_t slot = (uint32_t)(h ^ (h >> 16U)) & mask;
+        while (st->smIndex.hashSlots[slot] != UINT32_MAX) {
+            slot = (slot + 1u) & mask;
+        }
+        st->smIndex.hashSlots[slot] = i;
+    }
+    st->smReady = true;
+    st->initialized = true;
+}
+
+static void test_stage13_relocate_exact_and_derived(void) {
+    uint8_t pool[128];
+    uint32_t poolLen = 0u;
+    int32_t directOffs[] = {0};
+    ReferenceMapRawDerived der;
+    memset(&der, 0, sizeof(der));
+    der.derivedIsReg = false;
+    der.slotOffsetBytes = 16;
+    der.baseIsReg = false;
+    der.baseOffsetBytes = 0;
+
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 1u;
+    raw.directStackOffsetsBytes = directOffs;
+    raw.derivedCount = 1u;
+    raw.derived = &der;
+
+    uint8_t scratch[512];
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolLen) == REFMAP_OK);
+
+    uintptr_t pcs[2] = {0xA0010ULL, 0xA0020ULL};
+    SafepointFrameInfo frames[2];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = 0u;
+    frames[0].frameSizeBytes = 32u;
+    frames[0].callerSpDeltaBytes = 40u;
+    frames[0].returnAddrOffset = 32;
+    frames[1].mapOffset = 0u;
+    frames[1].frameSizeBytes = 32u;
+    frames[1].callerSpDeltaBytes = 32u;
+
+    ImmixPreciseStackState st;
+    initImmixMockIndex(&st, pool, poolLen, pcs, frames, 2u);
+
+    _Alignas(16) uintptr_t payload[9];
+    memset(payload, 0, sizeof(payload));
+    const uintptr_t oldBase = 0x40000000ULL;
+    const uintptr_t delta = 0x00200000ULL;
+    payload[0] = oldBase;
+    payload[1] = 0x11223344ULL;
+    payload[2] = oldBase + 0x20ULL;
+    payload[4] = pcs[1];
+    payload[5] = oldBase + 0x100ULL;
+    payload[6] = 0x55667788ULL;
+    payload[7] = oldBase + 0x138ULL;
+
+    StackFrameSlice sfs;
+    StackFrameSlice_Init(&sfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0u, NULL);
+    StackFrameSlice_Publish(&sfs, pcs[0], false, NULL, NULL);
+
+    ImmixStage13FwdCtx fctx = {oldBase, delta, 0u};
+    ImmixPreciseWalkResult res;
+    assert(ImmixPreciseStack_RelocateSliceSTW(&st, &sfs,
+                                              immixStage13ForwardFn,
+                                              &fctx, &res));
+    assert(res.status == REFMAP_OK);
+    assert(res.framesWalked == 2u);
+    assert(res.slotsVisited == 2u);
+    assert(!res.fellBack);
+    assert(!StackFrameSlice_IsPinned(&sfs));
+
+    assert(payload[0] == oldBase + delta);
+    assert(payload[1] == 0x11223344ULL);
+    assert(payload[2] == oldBase + delta + 0x20ULL);
+    assert(payload[5] == oldBase + 0x100ULL + delta);
+    assert(payload[6] == 0x55667788ULL);
+    assert(payload[7] == oldBase + 0x138ULL + delta);
+
+    free(st.smIndex.hashSlots);
+    printf("PASS: test_stage13_relocate_exact_and_derived\n");
+}
+
+static void test_stage13_relocate_autopin_and_no_partial(void) {
+    uint8_t pool[128];
+    uint32_t poolLen = 0u;
+    int32_t directOffs[] = {0};
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 1u;
+    raw.directStackOffsetsBytes = directOffs;
+    uint8_t scratch[512];
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolLen) == REFMAP_OK);
+
+    uintptr_t pcs[1] = {0xA1000ULL};
+    SafepointFrameInfo frames[1];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = 0u;
+    frames[0].frameSizeBytes = 16u;
+    frames[0].callerSpDeltaBytes = 24u;
+    frames[0].returnAddrOffset = 16;
+
+    ImmixPreciseStackState st;
+    initImmixMockIndex(&st, pool, poolLen, pcs, frames, 1u);
+
+    _Alignas(16) uintptr_t payload[6];
+    memset(payload, 0, sizeof(payload));
+    const uintptr_t oldBase = 0x50000000ULL;
+    const uintptr_t delta = 0x00100000ULL;
+    payload[0] = oldBase + 0x40ULL;
+    payload[2] = 0xDEADBEEFULL; /* unknown caller PC */
+
+    /* Multi-frame chain: frame 0 exact, frame 1 unknown -> no partial reloc. */
+    StackFrameSlice sfs;
+    StackFrameSlice_Init(&sfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0u, NULL);
+    StackFrameSlice_Publish(&sfs, pcs[0], false, NULL, NULL);
+
+    ImmixStage13FwdCtx fctx = {oldBase, delta, 0u};
+    ImmixPreciseWalkResult res;
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&st, &sfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(res.fellBack);
+    assert(fctx.fwdCalls == 0u);
+    assert(payload[0] == oldBase + 0x40ULL);
+    assert(StackFrameSlice_IsPinned(&sfs));
+
+    /* Narrow-only map -> auto-pins, 0 slots rewritten. */
+    uint8_t narrowPool[64];
+    uint32_t narrowLen = 0u;
+    ReferenceMapRawDesc nraw;
+    memset(&nraw, 0, sizeof(nraw));
+    nraw.flags = REFMAP_FLAG_NARROW_SLOTS;
+    nraw.directStackCount = 1u;
+    nraw.directStackOffsetsBytes = directOffs;
+    assert(ReferenceMap_NormalizeAndEncode(&nraw, scratch, sizeof(scratch),
+                                           narrowPool, sizeof(narrowPool),
+                                           &narrowLen) == REFMAP_OK);
+    SafepointFrameInfo nframes[1];
+    memset(nframes, 0, sizeof(nframes));
+    nframes[0].mapOffset = 0u;
+    nframes[0].frameSizeBytes = 16u;
+    nframes[0].callerSpDeltaBytes = 16u;
+    ImmixPreciseStackState nst;
+    initImmixMockIndex(&nst, narrowPool, narrowLen, pcs, nframes, 1u);
+
+    StackFrameSlice nsfs;
+    StackFrameSlice_Init(&nsfs, (uintptr_t)payload, 16u, 0u, NULL);
+    StackFrameSlice_Publish(&nsfs, pcs[0], false, NULL, NULL);
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&nst, &nsfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(fctx.fwdCalls == 0u);
+    assert(StackFrameSlice_IsPinned(&nsfs));
+    free(nst.smIndex.hashSlots);
+
+    /* Unparked (UNPUBLISHED) slice -> transient SFS_ERR_BUSY, NOT pinned. */
+    StackFrameSlice usfs;
+    StackFrameSlice_Init(&usfs, (uintptr_t)payload, 16u, 0u, NULL);
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&st, &usfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_BUSY);
+    assert(fctx.fwdCalls == 0u);
+    assert(!StackFrameSlice_IsPinned(&usfs));
+
+    /* Active/modifying slice -> SFS_ERR_BUSY, NOT pinned; succeeds once idle. */
+    _Alignas(16) uintptr_t idlePay[2] = {oldBase + 0x80ULL, 0u};
+    StackFrameSlice msfs;
+    StackFrameSlice_Init(&msfs, (uintptr_t)idlePay, (uint32_t)sizeof(idlePay),
+                         0u, NULL);
+    StackFrameSlice_BeginModify(&msfs);
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&st, &msfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_BUSY);
+    assert(fctx.fwdCalls == 0u);
+    assert(!StackFrameSlice_IsPinned(&msfs));
+    StackFrameSlice_CommitModified(&msfs, pcs[0], false, NULL, NULL);
+    assert(ImmixPreciseStack_RelocateSliceSTW(&st, &msfs,
+                                              immixStage13ForwardFn,
+                                              &fctx, &res));
+    assert(res.status == REFMAP_OK);
+    assert(idlePay[0] == oldBase + 0x80ULL + delta);
+    fctx.fwdCalls = 0u;
+
+    /* SFS_FLAG_IMMUTABLE -> SFS_ERR_PINNED, NOT mutated/pinned. */
+    _Alignas(16) uintptr_t immPay[2] = {oldBase + 0xC0ULL, 0u};
+    StackFrameSlice isfs;
+    StackFrameSlice_Init(&isfs, (uintptr_t)immPay, (uint32_t)sizeof(immPay),
+                         SFS_FLAG_IMMUTABLE, NULL);
+    StackFrameSlice_Publish(&isfs, pcs[0], false, NULL, NULL);
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&st, &isfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(fctx.fwdCalls == 0u);
+    assert(immPay[0] == oldBase + 0xC0ULL);
+    assert(!StackFrameSlice_IsPinned(&isfs));
+
+    /* HELIX_MS_COPY_MASK busy guard on inline slice -> SFS_ERR_BUSY, NOT pinned. */
+    _Alignas(16) uint8_t inlineBuf[sizeof(StackFrameSlice) + 16u];
+    memset(inlineBuf, 0, sizeof(inlineBuf));
+    StackFrameSlice *gsfs = (StackFrameSlice *)inlineBuf;
+    gsfs->payloadRef = (intptr_t)sizeof(StackFrameSlice);
+    gsfs->payloadSizeBytes = 16u;
+    gsfs->ip = pcs[0];
+    gsfs->flags = SFS_STATE_PUBLISHED | SFS_FLAG_INLINE_PAYLOAD |
+                  (1U << HELIX_MS_COPY_SHIFT);
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&st, gsfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_BUSY);
+    assert(fctx.fwdCalls == 0u);
+    assert(!StackFrameSlice_IsPinned(gsfs));
+
+    /* Caller-arg error (NULL forwardFn) must NOT pin slice. */
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&st, &usfs, NULL, &fctx, &res));
+    assert(res.status == REFMAP_ERR_ARG);
+    assert(!StackFrameSlice_IsPinned(&usfs));
+
+    /* C-transition frame via .eh_frame pierce -> auto-pins, 0 slots rewritten. */
+    Buf smBuf = {0}, ehBuf = {0};
+    const uint64_t cPc = 0x30010ULL;
+    buildCTransitionEhFrame(&ehBuf, 0x30000ULL);
+    bufU8(&smBuf, 3); bufU8(&smBuf, 0); bufU16(&smBuf, 0);
+    bufU32(&smBuf, 0); bufU32(&smBuf, 0); bufU32(&smBuf, 0);
+    ImmixPreciseStackState cst;
+    assert(ImmixPreciseStack_InitFromBuffers(&cst, smBuf.data, smBuf.len,
+                                             ehBuf.data, ehBuf.len, 0u, 0u,
+                                             CFI_ARCH_HOST));
+    _Alignas(16) uint8_t cStack[128];
+    memset(cStack, 0, sizeof(cStack));
+    StackFrameSlice csfs;
+    StackFrameSlice_Init(&csfs, (uintptr_t)cStack, (uint32_t)sizeof(cStack),
+                         0u, NULL);
+    StackFrameSlice_Publish(&csfs, (uintptr_t)cPc, false, NULL, NULL);
+    assert(!ImmixPreciseStack_RelocateSliceSTW(&cst, &csfs,
+                                               immixStage13ForwardFn,
+                                               &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(fctx.fwdCalls == 0u);
+    assert(StackFrameSlice_IsPinned(&csfs));
+    ImmixPreciseStack_Destroy(&cst);
+    free(smBuf.data);
+    free(ehBuf.data);
+
+    free(st.smIndex.hashSlots);
+    printf("PASS: test_stage13_relocate_autopin_and_no_partial\n");
+}
+
 int main(void) {
     test_exact_chain_and_no_conservative_leaks();
     test_oneshot_slice_with_guard_page();
     test_multishot_inline_and_resolver();
     test_c_transition_unknown_fallback_and_abort();
     test_narrow_slot_rejected();
-    printf("ALL IMMIX PRECISE STACK TESTS PASSED (5/5)\n");
+    test_stage13_relocate_exact_and_derived();
+    test_stage13_relocate_autopin_and_no_partial();
+    printf("ALL IMMIX PRECISE STACK TESTS PASSED (7/7)\n");
     return 0;
 }
 

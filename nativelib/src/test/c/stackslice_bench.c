@@ -514,12 +514,15 @@ static void runBench1ForSliceSize(const char *label,
     HelixStackFrameState helixSt;
     CommixPreciseStackState commixSt;
     ImmixPreciseStackState immixSt;
-    assert(HelixStackFrame_InitFromBuffers(&helixSt, smBuf.data, smBuf.len,
-                                           NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
-    assert(CommixPreciseStack_InitFromBuffers(&commixSt, smBuf.data, smBuf.len,
-                                              NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
-    assert(ImmixPreciseStack_InitFromBuffers(&immixSt, smBuf.data, smBuf.len,
-                                             NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
+    if (!HelixStackFrame_InitFromBuffers(&helixSt, smBuf.data, smBuf.len,
+                                         NULL, 0u, 0u, 0u, CFI_ARCH_HOST) ||
+        !CommixPreciseStack_InitFromBuffers(&commixSt, smBuf.data, smBuf.len,
+                                            NULL, 0u, 0u, 0u, CFI_ARCH_HOST) ||
+        !ImmixPreciseStack_InitFromBuffers(&immixSt, smBuf.data, smBuf.len,
+                                           NULL, 0u, 0u, 0u, CFI_ARCH_HOST)) {
+        fprintf(stderr, "stackslice_bench: failed to init stackmap state\n");
+        abort();
+    }
 
     SlicePool pool;
     slicePoolCreate(&pool, &heap, BENCH_N_SLICES, numFrames, frameBytes,
@@ -657,12 +660,15 @@ static void runBench2FalseRetention(void) {
     HelixStackFrameState helixSt;
     CommixPreciseStackState commixSt;
     ImmixPreciseStackState immixSt;
-    assert(HelixStackFrame_InitFromBuffers(&helixSt, smBuf.data, smBuf.len,
-                                           NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
-    assert(CommixPreciseStack_InitFromBuffers(&commixSt, smBuf.data, smBuf.len,
-                                              NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
-    assert(ImmixPreciseStack_InitFromBuffers(&immixSt, smBuf.data, smBuf.len,
-                                             NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
+    if (!HelixStackFrame_InitFromBuffers(&helixSt, smBuf.data, smBuf.len,
+                                         NULL, 0u, 0u, 0u, CFI_ARCH_HOST) ||
+        !CommixPreciseStack_InitFromBuffers(&commixSt, smBuf.data, smBuf.len,
+                                            NULL, 0u, 0u, 0u, CFI_ARCH_HOST) ||
+        !ImmixPreciseStack_InitFromBuffers(&immixSt, smBuf.data, smBuf.len,
+                                           NULL, 0u, 0u, 0u, CFI_ARCH_HOST)) {
+        fprintf(stderr, "stackslice_bench: failed to init stackmap state\n");
+        abort();
+    }
 
     SlicePool pool;
     slicePoolCreate(&pool, &heap, B2_N_SLICES, numFrames, frameBytes,
@@ -693,9 +699,13 @@ static void runBench2FalseRetention(void) {
     fakeHeapClearMarks(&heap);
     for (uint32_t s = 0; s < pool.numSlices; ++s) {
         HelixSfv2WalkResult wr;
-        assert(HelixStackFrame_WalkOneshotSliceSTW(
+        bool ok = HelixStackFrame_WalkOneshotSliceSTW(
             &helixSt, pool.slices[s], 0u, 0u,
-            exactMarkSlotHelix, conservativeFallback, &heap, &wr));
+            exactMarkSlotHelix, conservativeFallback, &heap, &wr);
+        if (!ok) {
+            fprintf(stderr, "stackslice_bench: helix scan failed\n");
+            abort();
+        }
     }
     helixTotal = heap.uniqueMarked;
 
@@ -703,9 +713,13 @@ static void runBench2FalseRetention(void) {
     fakeHeapClearMarks(&heap);
     for (uint32_t s = 0; s < pool.numSlices; ++s) {
         CommixPreciseWalkResult wr;
-        assert(CommixPreciseStack_ScanOneshotSliceSTW(
+        bool ok = CommixPreciseStack_ScanOneshotSliceSTW(
             &commixSt, pool.slices[s], 0u, 0u,
-            exactMarkSlotCommix, conservativeFallback, &heap, &wr));
+            exactMarkSlotCommix, conservativeFallback, &heap, &wr);
+        if (!ok) {
+            fprintf(stderr, "stackslice_bench: commix scan failed\n");
+            abort();
+        }
     }
     commixTotal = heap.uniqueMarked;
 
@@ -713,9 +727,13 @@ static void runBench2FalseRetention(void) {
     fakeHeapClearMarks(&heap);
     for (uint32_t s = 0; s < pool.numSlices; ++s) {
         ImmixPreciseWalkResult wr;
-        assert(ImmixPreciseStack_ScanOneshotSliceSTW(
+        bool ok = ImmixPreciseStack_ScanOneshotSliceSTW(
             &immixSt, pool.slices[s], 0u, 0u,
-            exactMarkSlotImmix, conservativeFallback, &heap, &wr));
+            exactMarkSlotImmix, conservativeFallback, &heap, &wr);
+        if (!ok) {
+            fprintf(stderr, "stackslice_bench: immix scan failed\n");
+            abort();
+        }
     }
     immixTotal = heap.uniqueMarked;
 

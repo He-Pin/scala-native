@@ -254,6 +254,192 @@ bool StackFrameSlice_ConsumeDirty(StackFrameSlice *slice) {
   return (prev & SFS_FLAG_DIRTY) != 0U;
 }
 
+bool StackFrameSlice_IsPinned(const StackFrameSlice *slice) {
+  if (slice == NULL) {
+    return false;
+  }
+  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  return (cur & SFS_FLAG_PINNED) != 0U;
+}
+
+void StackFrameSlice_Pin(StackFrameSlice *slice) {
+  if (slice == NULL) {
+    return;
+  }
+  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+    return;
+  }
+  (void)SFS_FETCH_OR_ACQ_REL(&slice->flags, SFS_FLAG_PINNED);
+}
+
+int StackFrameSlice_ValidateChainRelocatableSTW(
+    const StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    bool allowDerived,
+    uint32_t *outFramesValidated) {
+  if (outFramesValidated != NULL) {
+    *outFramesValidated = 0U;
+  }
+  if (slice == NULL || lookupFn == NULL) {
+    return REFMAP_ERR_ARG;
+  }
+  uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((flags & (SFS_FLAG_IMMUTABLE | SFS_FLAG_PINNED)) != 0U) {
+    return SFS_ERR_PINNED;
+  }
+  /* Matches HELIX_MS_COPY_MASK (bits 16..31) for inline multi-shot slices. */
+  const uint32_t inlineCopyMask = (uint32_t)0xFFFF0000U;
+  if ((flags & SFS_FLAG_INLINE_PAYLOAD) != 0U &&
+      (flags & inlineCopyMask) != 0U) {
+    return SFS_ERR_BUSY;
+  }
+  uint32_t st = flags & SFS_STATE_MASK;
+  if (st == SFS_STATE_GC_BUSY || st == SFS_STATE_MODIFYING ||
+      st == SFS_STATE_UNPUBLISHED) {
+    return SFS_ERR_BUSY;
+  }
+  if (st != SFS_STATE_PUBLISHED) {
+    return SFS_ERR_PINNED;
+  }
+  uintptr_t curIP = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+  uintptr_t payloadBase = decode_payload_base(slice, flags);
+  uint32_t payloadSizeBytes = slice->payloadSizeBytes;
+  if (curIP == (uintptr_t)0U || payloadBase == (uintptr_t)0U ||
+      payloadSizeBytes == 0U || payloadSizeBytes > UINTPTR_MAX - payloadBase) {
+    return SFS_ERR_PINNED;
+  }
+
+  void *regAddrs[REFMAP_MAX_CSR_REGS];
+  bool haveRegAddrs = false;
+  if (slice->topCsrValidMask != 0U) {
+    const void *regAddrsConst[REFMAP_MAX_CSR_REGS];
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
+        regAddrsConst[r] = &slice->topRegSaveSlots[r];
+      } else {
+        regAddrsConst[r] = NULL;
+      }
+    }
+    memcpy(regAddrs, regAddrsConst, sizeof(regAddrs));
+    haveRegAddrs = true;
+  }
+
+  uintptr_t curSp = payloadBase;
+  uintptr_t sliceEnd = payloadBase + (uintptr_t)payloadSizeBytes;
+  uint32_t framesValidated = 0U;
+
+  while (curIP != (uintptr_t)0U) {
+    if (framesValidated >= SFS_MAX_FRAMES_PER_SLICE) {
+      return SFS_ERR_LOOP;
+    }
+    uintptr_t oldSp = curSp;
+    uintptr_t strippedIP = SFS_StripCodePtr(curIP);
+    SafepointFrameInfo info;
+    memset(&info, 0, sizeof(info));
+    StackFrameLookupStatus status = lookupFn(strippedIP, &info, lookupCtx);
+    /* Fail closed on any C-transition or unknown frame. */
+    if (status != SFS_LOOKUP_EXACT) {
+      return SFS_ERR_PINNED;
+    }
+
+    uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+    if (info.frameSizeBytes > remaining) {
+      return REFMAP_ERR_BOUNDS;
+    }
+    if (info.callerSpDeltaBytes == 0U ||
+        info.callerSpDeltaBytes < info.frameSizeBytes) {
+      return SFS_ERR_LOOP;
+    }
+    if (remaining > info.frameSizeBytes && remaining < info.callerSpDeltaBytes) {
+      return REFMAP_ERR_BOUNDS;
+    }
+
+    if (info.mapOffset != REFMAP_EMPTY_OFFSET) {
+      if (refMapTable == NULL || refMapTableSize > REFMAP_MAX_TABLE_SIZE ||
+          info.mapOffset >= refMapTableSize) {
+        return REFMAP_ERR_BOUNDS;
+      }
+      uint8_t entryFlags = refMapTable[info.mapOffset];
+      if ((entryFlags & (uint8_t)(~REFMAP_FLAG_MASK)) != 0U) {
+        return REFMAP_ERR_FORMAT;
+      }
+      if ((entryFlags & REFMAP_FLAG_NARROW_SLOTS) != 0U) {
+        return SFS_ERR_PINNED;
+      }
+      if (!allowDerived && (entryFlags & REFMAP_FLAG_HAS_DERIVED) != 0U) {
+        return SFS_ERR_PINNED;
+      }
+      int rc = ReferenceMap_WalkBounded(
+          refMapTable, refMapTableSize, info.mapOffset, oldSp,
+          info.frameSizeBytes, haveRegAddrs ? regAddrs : NULL,
+          haveRegAddrs ? REFMAP_MAX_CSR_REGS : 0U, REFMAP_WALK_SCAN_ONLY,
+          NULL, NULL, NULL);
+      if (rc != REFMAP_OK) {
+        return rc;
+      }
+    }
+    framesValidated++;
+
+    if (remaining == info.frameSizeBytes || remaining == info.callerSpDeltaBytes) {
+      break;
+    }
+
+    if (info.returnAddrOffset < 0 ||
+        (uint32_t)info.returnAddrOffset > info.callerSpDeltaBytes ||
+        (info.callerSpDeltaBytes - (uint32_t)info.returnAddrOffset) < sizeof(uintptr_t)) {
+      return REFMAP_ERR_BOUNDS;
+    }
+    if (((uint32_t)info.returnAddrOffset & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+      return REFMAP_ERR_ALIGNMENT;
+    }
+    uintptr_t nextIP =
+        SFS_LoadPtrSlot((const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
+
+    if (info.csrPresentMask != 0U) {
+      if ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
+        return REFMAP_ERR_LIMIT;
+      }
+      if (!haveRegAddrs) {
+        memset(regAddrs, 0, sizeof(regAddrs));
+        haveRegAddrs = true;
+      }
+      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+        if ((info.csrPresentMask & (1U << r)) != 0U) {
+          if ((info.csrSaveOffsets[r] & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+            return REFMAP_ERR_ALIGNMENT;
+          }
+          if (info.csrSaveOffsets[r] > info.callerSpDeltaBytes ||
+              (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
+            return REFMAP_ERR_BOUNDS;
+          }
+          if (info.csrSaveOffsets[r] == (uint32_t)info.returnAddrOffset) {
+            return REFMAP_ERR_DISJOINT;
+          }
+          for (uint32_t r2 = 0U; r2 < r; ++r2) {
+            if ((info.csrPresentMask & (1U << r2)) != 0U &&
+                info.csrSaveOffsets[r2] == info.csrSaveOffsets[r]) {
+              return REFMAP_ERR_DISJOINT;
+            }
+          }
+          regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
+        }
+      }
+    }
+
+    curSp = oldSp + (uintptr_t)info.callerSpDeltaBytes;
+    curIP = nextIP;
+  }
+
+  if (outFramesValidated != NULL) {
+    *outFramesValidated = framesValidated;
+  }
+  return REFMAP_OK;
+}
+
 void StackFrameSlice_VisitHeaderRefs(StackFrameSlice *slice,
                                      ReferenceMapSlotVisitor slotVisitor,
                                      void *ctx) {
@@ -481,6 +667,15 @@ static int walk_chain_frames(uintptr_t payloadBase,
               (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
             return REFMAP_ERR_BOUNDS;
           }
+          if (info.csrSaveOffsets[r] == (uint32_t)info.returnAddrOffset) {
+            return REFMAP_ERR_DISJOINT;
+          }
+          for (uint32_t r2 = 0U; r2 < r; ++r2) {
+            if ((info.csrPresentMask & (1U << r2)) != 0U &&
+                info.csrSaveOffsets[r2] == info.csrSaveOffsets[r]) {
+              return REFMAP_ERR_DISJOINT;
+            }
+          }
           regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
         }
       }
@@ -595,25 +790,62 @@ int StackFrameSlice_ScanChainSTWBatch(
                            visitorCtx, outFramesWalked);
 }
 
-int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
-                                     const uint8_t *refMapTable,
-                                     uint32_t refMapTableSize,
-                                     StackFrameSliceLookupFn lookupFn,
-                                     void *lookupCtx,
-                                     StackFrameConservativeFallbackFn fallbackFn,
-                                     void *fallbackCtx,
-                                     ReferenceMapSlotVisitor slotVisitor,
-                                     ReferenceMapDerivedObserver derivedObserver,
-                                     void *visitorCtx,
-                                     uint32_t *outFramesWalked) {
+static bool should_autopin_reloc_error(int rc) {
+  switch (rc) {
+    case SFS_ERR_PINNED:
+    case SFS_ERR_LOOP:
+    case REFMAP_ERR_BOUNDS:
+    case REFMAP_ERR_FORMAT:
+    case REFMAP_ERR_ALIGNMENT:
+    case REFMAP_ERR_LIMIT:
+    case REFMAP_ERR_DISJOINT:
+    case REFMAP_ERR_UNKNOWN_IP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int relocate_chain_validated_stw(
+    StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    StackFrameConservativeFallbackFn fallbackFn,
+    void *fallbackCtx,
+    ReferenceMapSlotVisitor slotVisitor,
+    ReferenceMapDerivedObserver derivedObserver,
+    void *visitorCtx,
+    uint32_t *outFramesWalked) {
   if (outFramesWalked != NULL) {
     *outFramesWalked = 0U;
+  }
+  if (slice == NULL || lookupFn == NULL) {
+    return REFMAP_ERR_ARG;
+  }
+  uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((flags & SFS_FLAG_IMMUTABLE) != 0U) {
+    return SFS_ERR_PINNED;
+  }
+  const uint32_t inlineCopyMask = (uint32_t)0xFFFF0000U;
+  if ((flags & SFS_FLAG_INLINE_PAYLOAD) != 0U &&
+      (flags & inlineCopyMask) != 0U) {
+    return SFS_ERR_BUSY;
+  }
+  int vrc = StackFrameSlice_ValidateChainRelocatableSTW(
+      slice, refMapTable, refMapTableSize, lookupFn, lookupCtx, true, NULL);
+  if (vrc != REFMAP_OK) {
+    if (should_autopin_reloc_error(vrc)) {
+      StackFrameSlice_Pin(slice);
+    }
+    return vrc;
   }
   uintptr_t payloadBase = (uintptr_t)0U;
   uint32_t payloadSize = 0U;
   uintptr_t ip = load_walkable_header(slice, &payloadBase, &payloadSize);
   if (ip == (uintptr_t)0U) {
-    return REFMAP_OK;
+    return SFS_ERR_BUSY;
   }
   void *regAddrs[REFMAP_MAX_CSR_REGS];
   void *const *initRegs = NULL;
@@ -626,6 +858,22 @@ int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
                            fallbackFn, fallbackCtx, REFMAP_WALK_RELOCATE,
                            NULL, slotVisitor, derivedObserver, visitorCtx,
                            outFramesWalked);
+}
+
+int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
+                                     const uint8_t *refMapTable,
+                                     uint32_t refMapTableSize,
+                                     StackFrameSliceLookupFn lookupFn,
+                                     void *lookupCtx,
+                                     StackFrameConservativeFallbackFn fallbackFn,
+                                     void *fallbackCtx,
+                                     ReferenceMapSlotVisitor slotVisitor,
+                                     ReferenceMapDerivedObserver derivedObserver,
+                                     void *visitorCtx,
+                                     uint32_t *outFramesWalked) {
+  return relocate_chain_validated_stw(
+      slice, refMapTable, refMapTableSize, lookupFn, lookupCtx, fallbackFn,
+      fallbackCtx, slotVisitor, derivedObserver, visitorCtx, outFramesWalked);
 }
 
 int StackFrameSlice_WalkChainConcurrent(

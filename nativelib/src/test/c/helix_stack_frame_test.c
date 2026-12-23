@@ -1452,6 +1452,438 @@ static void test_stage4_multishot_blob_resolver(void) {
     printf("[PASS] test_stage4_multishot_blob_resolver\n");
 }
 
+
+/* ============================================================================
+ * Stage 13: REFMAP_WALK_RELOCATE with fail-closed auto-pinning tests
+ * ============================================================================ */
+
+typedef struct Stage13FwdCtx {
+    uintptr_t oldBase;
+    uintptr_t delta;
+    uint32_t fwdCalls;
+} Stage13FwdCtx;
+
+static void *stage13ForwardFn(void *obj, void *rawCtx) {
+    Stage13FwdCtx *fctx = (Stage13FwdCtx *)rawCtx;
+    fctx->fwdCalls++;
+    uintptr_t p = (uintptr_t)obj;
+    if (p >= fctx->oldBase && p < fctx->oldBase + 0x10000ULL) {
+        return (void *)(p + fctx->delta);
+    }
+    return obj;
+}
+
+typedef struct Stage13DerivedFixture {
+    uint8_t pool[128];
+    uint32_t poolSize;
+    uintptr_t ip0;
+    uint32_t frameSize;
+} Stage13DerivedFixture;
+
+static StackFrameLookupStatus stage13DerivedLookup(uintptr_t strippedIP,
+                                                   SafepointFrameInfo *outInfo,
+                                                   void *rawCtx) {
+    Stage13DerivedFixture *fx = (Stage13DerivedFixture *)rawCtx;
+    if (strippedIP == fx->ip0) {
+        memset(outInfo, 0, sizeof(*outInfo));
+        outInfo->mapOffset = 0u;
+        outInfo->frameSizeBytes = fx->frameSize;
+        outInfo->callerSpDeltaBytes = fx->frameSize;
+        return SFS_LOOKUP_EXACT;
+    }
+    return SFS_LOOKUP_UNKNOWN;
+}
+
+static void initHelixMockIndex(HelixStackFrameState *st, uint8_t *pool,
+                               uint32_t poolSize, uintptr_t *pcs,
+                               SafepointFrameInfo *frames, uint32_t count) {
+    memset(st, 0, sizeof(*st));
+    st->smIndex.pool = pool;
+    st->smIndex.poolSize = poolSize;
+    st->smIndex.pcs = pcs;
+    st->smIndex.frames = frames;
+    st->smIndex.count = count;
+    uint32_t mask = 1u;
+    while (mask < count * 2u) {
+        mask = (mask << 1u) | 1u;
+    }
+    st->smIndex.hashMask = mask;
+    st->smIndex.hashSlots = (uint32_t *)malloc((mask + 1u) * sizeof(uint32_t));
+    assert(st->smIndex.hashSlots != NULL);
+    for (uint32_t i = 0; i <= mask; ++i) {
+        st->smIndex.hashSlots[i] = UINT32_MAX;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t h = (uint64_t)pcs[i];
+        h ^= h >> 17U;
+        h *= UINT64_C(0xbf58476d1ce4e5b9);
+        h ^= h >> 31U;
+        uint32_t slot = (uint32_t)(h ^ (h >> 16U)) & mask;
+        while (st->smIndex.hashSlots[slot] != UINT32_MAX) {
+            slot = (slot + 1u) & mask;
+        }
+        st->smIndex.hashSlots[slot] = i;
+    }
+    st->smReady = true;
+    st->initialized = true;
+}
+
+static void test_stage13_relocate_exact_and_dirty_invariants(void) {
+    uint8_t pool[128];
+    uint32_t poolLen = 0u;
+    int32_t directOffs[] = {0, 16};
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 2u;
+    raw.directStackOffsetsBytes = directOffs;
+    uint8_t scratch[512];
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolLen) == REFMAP_OK);
+
+    uintptr_t pcs[2] = {0x90010ULL, 0x90020ULL};
+    SafepointFrameInfo frames[2];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = 0u;
+    frames[0].frameSizeBytes = 32u;
+    frames[0].callerSpDeltaBytes = 40u;
+    frames[0].returnAddrOffset = 32;
+    frames[1].mapOffset = 0u;
+    frames[1].frameSizeBytes = 32u;
+    frames[1].callerSpDeltaBytes = 32u;
+
+    HelixStackFrameState st;
+    initHelixMockIndex(&st, pool, poolLen, pcs, frames, 2u);
+
+    _Alignas(16) uintptr_t payload[9];
+    memset(payload, 0, sizeof(payload));
+    const uintptr_t oldBase = 0x10000000ULL;
+    const uintptr_t delta = 0x00800000ULL;
+    payload[0] = oldBase + 0x100ULL;
+    payload[1] = 0xCAFEBABEULL; /* non-ref scalar */
+    payload[2] = oldBase + 0x200ULL;
+    payload[4] = pcs[1]; /* return IP to frame 1 */
+    payload[5] = oldBase + 0x300ULL;
+    payload[6] = 0xDEAD1234ULL; /* non-ref scalar */
+    payload[7] = oldBase + 0x400ULL;
+
+    StackFrameSlice sfs;
+    StackFrameSlice_Init(&sfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD,
+                         NULL);
+    StackFrameSlice_Publish(&sfs, pcs[0], true, NULL, NULL);
+
+    uint32_t flagsBefore = SFS_LOAD_ACQUIRE(&sfs.flags);
+    Stage13FwdCtx fctx = {oldBase, delta, 0u};
+    HelixSfv2WalkResult res;
+    assert(HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn,
+                                            &fctx, &res));
+    assert(res.status == REFMAP_OK);
+    assert(res.framesWalked == 2u);
+    assert(res.slotsVisited == 4u);
+    assert(!res.fellBack);
+    assert(fctx.fwdCalls == 4u);
+    assert(!StackFrameSlice_IsPinned(&sfs));
+
+    assert(payload[0] == oldBase + 0x100ULL + delta);
+    assert(payload[1] == 0xCAFEBABEULL);
+    assert(payload[2] == oldBase + 0x200ULL + delta);
+    assert(payload[5] == oldBase + 0x300ULL + delta);
+    assert(payload[6] == 0xDEAD1234ULL);
+    assert(payload[7] == oldBase + 0x400ULL + delta);
+
+    /* Dirty bits & cold-skip state strictly preserved. */
+    uint32_t flagsAfter = SFS_LOAD_ACQUIRE(&sfs.flags);
+    assert((flagsAfter & (HELIX_SFS_FLAG_DIRTY_YOUNG |
+                          HELIX_SFS_FLAG_DIRTY_OLD | SFS_FLAG_DIRTY)) ==
+           (flagsBefore & (HELIX_SFS_FLAG_DIRTY_YOUNG |
+                           HELIX_SFS_FLAG_DIRTY_OLD | SFS_FLAG_DIRTY)));
+
+    free(st.smIndex.hashSlots);
+    printf("[PASS] test_stage13_relocate_exact_and_dirty_invariants\n");
+}
+
+static void test_stage13_relocate_derived_base_plus_offset(void) {
+    Stage13DerivedFixture fx;
+    memset(&fx, 0, sizeof(fx));
+    fx.ip0 = 0x91000ULL;
+    fx.frameSize = 32u;
+
+    int32_t directOffs[] = {0};
+    ReferenceMapRawDerived der;
+    memset(&der, 0, sizeof(der));
+    der.derivedIsReg = false;
+    der.slotOffsetBytes = 16;
+    der.baseIsReg = false;
+    der.baseOffsetBytes = 0;
+
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 1u;
+    raw.directStackOffsetsBytes = directOffs;
+    raw.derivedCount = 1u;
+    raw.derived = &der;
+
+    uint8_t scratch[512];
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           fx.pool, sizeof(fx.pool),
+                                           &fx.poolSize) == REFMAP_OK);
+
+    uintptr_t pcs[1] = {fx.ip0};
+    SafepointFrameInfo frames[1];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = 0u;
+    frames[0].frameSizeBytes = fx.frameSize;
+    frames[0].callerSpDeltaBytes = fx.frameSize;
+
+    HelixStackFrameState st;
+    initHelixMockIndex(&st, fx.pool, fx.poolSize, pcs, frames, 1u);
+
+    _Alignas(16) uintptr_t payload[4];
+    memset(payload, 0, sizeof(payload));
+    const uintptr_t oldBase = 0x20000000ULL;
+    const uintptr_t innerOff = 0x28ULL;
+    const uintptr_t delta = 0x00400000ULL;
+    payload[0] = oldBase;
+    payload[2] = oldBase + innerOff;
+
+    StackFrameSlice sfs;
+    StackFrameSlice_Init(&sfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0u, NULL);
+    StackFrameSlice_Publish(&sfs, fx.ip0, false, NULL, NULL);
+
+    Stage13FwdCtx fctx = {oldBase, delta, 0u};
+    HelixSfv2WalkResult res;
+    assert(HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn,
+                                            &fctx, &res));
+    assert(res.status == REFMAP_OK);
+    assert(res.framesWalked == 1u);
+    assert(res.slotsVisited == 1u);
+    assert(payload[0] == oldBase + delta);
+    assert(payload[2] == oldBase + delta + innerOff);
+    assert(!StackFrameSlice_IsPinned(&sfs));
+
+    /* Clean slice stays clean after relocate walk (no spurious dirty bit). */
+    assert((SFS_LOAD_ACQUIRE(&sfs.flags) & SFS_FLAG_DIRTY) == 0U);
+
+    /* Direct validate gate rejecting derived pointers must fail closed. */
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &sfs, fx.pool, fx.poolSize, stage13DerivedLookup, &fx, false,
+               NULL) == SFS_ERR_PINNED);
+
+    free(st.smIndex.hashSlots);
+    printf("[PASS] test_stage13_relocate_derived_base_plus_offset\n");
+}
+
+static void test_stage13_relocate_autopin_hazards_and_multiframe(void) {
+    uint8_t pool[128];
+    uint32_t poolLen = 0u;
+    int32_t directOffs[] = {0};
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 1u;
+    raw.directStackOffsetsBytes = directOffs;
+    uint8_t scratch[512];
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolLen) == REFMAP_OK);
+
+    /* 1. Multi-frame chain: frame 0 exact, frame 1 unknown -> entire chain
+     *    auto-pins, zero slots rewritten in frame 0 (no partial relocation). */
+    uintptr_t pcs[1] = {0x92000ULL};
+    SafepointFrameInfo frames[1];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = 0u;
+    frames[0].frameSizeBytes = 16u;
+    frames[0].callerSpDeltaBytes = 24u;
+    frames[0].returnAddrOffset = 16;
+
+    HelixStackFrameState st;
+    initHelixMockIndex(&st, pool, poolLen, pcs, frames, 1u);
+
+    _Alignas(16) uintptr_t payload[6];
+    memset(payload, 0, sizeof(payload));
+    const uintptr_t oldBase = 0x30000000ULL;
+    const uintptr_t delta = 0x00100000ULL;
+    payload[0] = oldBase + 0x40ULL;
+    payload[2] = 0x99999ULL; /* unknown return IP */
+
+    StackFrameSlice sfs;
+    StackFrameSlice_Init(&sfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0u, NULL);
+    StackFrameSlice_Publish(&sfs, pcs[0], false, NULL, NULL);
+
+    Stage13FwdCtx fctx = {oldBase, delta, 0u};
+    HelixSfv2WalkResult res;
+    assert(!HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(res.fellBack);
+    assert(res.slotsVisited == 0u);
+    assert(fctx.fwdCalls == 0u);
+    assert(payload[0] == oldBase + 0x40ULL); /* NOT rewritten */
+    assert(StackFrameSlice_IsPinned(&sfs));
+
+    /* 2. Narrow-only map -> auto-pins, 0 slots rewritten. */
+    uint8_t narrowPool[64];
+    uint32_t narrowLen = 0u;
+    int32_t narrowOffs[] = {0};
+    ReferenceMapRawDesc nraw;
+    memset(&nraw, 0, sizeof(nraw));
+    nraw.flags = REFMAP_FLAG_NARROW_SLOTS;
+    nraw.directStackCount = 1u;
+    nraw.directStackOffsetsBytes = narrowOffs;
+    assert(ReferenceMap_NormalizeAndEncode(&nraw, scratch, sizeof(scratch),
+                                           narrowPool, sizeof(narrowPool),
+                                           &narrowLen) == REFMAP_OK);
+    SafepointFrameInfo nframes[1];
+    memset(nframes, 0, sizeof(nframes));
+    nframes[0].mapOffset = 0u;
+    nframes[0].frameSizeBytes = 16u;
+    nframes[0].callerSpDeltaBytes = 16u;
+    HelixStackFrameState nst;
+    initHelixMockIndex(&nst, narrowPool, narrowLen, pcs, nframes, 1u);
+
+    StackFrameSlice nsfs;
+    StackFrameSlice_Init(&nsfs, (uintptr_t)payload, 16u, 0u, NULL);
+    StackFrameSlice_Publish(&nsfs, pcs[0], false, NULL, NULL);
+    assert(!HelixStackFrame_RelocateSliceSTW(&nst, &nsfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(fctx.fwdCalls == 0u);
+    assert(payload[0] == oldBase + 0x40ULL);
+    assert(StackFrameSlice_IsPinned(&nsfs));
+    free(nst.smIndex.hashSlots);
+
+    /* 3. Unparked (UNPUBLISHED) slice -> transient SFS_ERR_BUSY, NOT pinned. */
+    StackFrameSlice usfs;
+    StackFrameSlice_Init(&usfs, (uintptr_t)payload, 16u, 0u, NULL);
+    assert(!HelixStackFrame_RelocateSliceSTW(&st, &usfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_BUSY);
+    assert(fctx.fwdCalls == 0u);
+    assert(!StackFrameSlice_IsPinned(&usfs));
+
+    /* 4. Active/modifying slice -> SFS_ERR_BUSY, NOT pinned; succeeds once idle. */
+    _Alignas(16) uintptr_t idlePay[2] = {oldBase + 0x80ULL, 0u};
+    StackFrameSlice msfs;
+    StackFrameSlice_Init(&msfs, (uintptr_t)idlePay, (uint32_t)sizeof(idlePay),
+                         0u, NULL);
+    StackFrameSlice_BeginModify(&msfs);
+    assert(!HelixStackFrame_RelocateSliceSTW(&st, &msfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_BUSY);
+    assert(fctx.fwdCalls == 0u);
+    assert(!StackFrameSlice_IsPinned(&msfs));
+    StackFrameSlice_CommitModified(&msfs, pcs[0], false, NULL, NULL);
+    assert(HelixStackFrame_RelocateSliceSTW(&st, &msfs, stage13ForwardFn,
+                                            &fctx, &res));
+    assert(res.status == REFMAP_OK);
+    assert(idlePay[0] == oldBase + 0x80ULL + delta);
+    fctx.fwdCalls = 0u;
+
+    /* 4b. SFS_FLAG_IMMUTABLE -> SFS_ERR_PINNED, NOT mutated/pinned. */
+    _Alignas(16) uintptr_t immPay[2] = {oldBase + 0xC0ULL, 0u};
+    StackFrameSlice isfs;
+    StackFrameSlice_Init(&isfs, (uintptr_t)immPay, (uint32_t)sizeof(immPay),
+                         SFS_FLAG_IMMUTABLE, NULL);
+    StackFrameSlice_Publish(&isfs, pcs[0], false, NULL, NULL);
+    assert(!HelixStackFrame_RelocateSliceSTW(&st, &isfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(fctx.fwdCalls == 0u);
+    assert(immPay[0] == oldBase + 0xC0ULL);
+    assert(!StackFrameSlice_IsPinned(&isfs));
+
+    /* 4c. HELIX_MS_COPY_MASK busy guard on inline slice -> SFS_ERR_BUSY, NOT pinned. */
+    _Alignas(16) uint8_t inlineBuf[sizeof(StackFrameSlice) + 16u];
+    memset(inlineBuf, 0, sizeof(inlineBuf));
+    StackFrameSlice *gsfs = (StackFrameSlice *)inlineBuf;
+    gsfs->payloadRef = (intptr_t)sizeof(StackFrameSlice);
+    gsfs->payloadSizeBytes = 16u;
+    gsfs->ip = pcs[0];
+    gsfs->flags = SFS_STATE_PUBLISHED | SFS_FLAG_INLINE_PAYLOAD |
+                  (1U << HELIX_MS_COPY_SHIFT);
+    assert(!HelixStackFrame_RelocateSliceSTW(&st, gsfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_BUSY);
+    assert(fctx.fwdCalls == 0u);
+    assert(!StackFrameSlice_IsPinned(gsfs));
+
+    /* 4d. Caller-arg error (NULL forwardFn) must NOT pin slice. */
+    assert(!HelixStackFrame_RelocateSliceSTW(&st, &usfs, NULL, &fctx, &res));
+    assert(res.status == REFMAP_ERR_ARG);
+    assert(!StackFrameSlice_IsPinned(&usfs));
+
+    /* 4e. Aliased & duplicate csrSaveOffsets rejected with REFMAP_ERR_DISJOINT. */
+    SafepointFrameInfo badCsrFrames[2];
+    memset(badCsrFrames, 0, sizeof(badCsrFrames));
+    badCsrFrames[0].mapOffset = 0u;
+    badCsrFrames[0].frameSizeBytes = 16u;
+    badCsrFrames[0].callerSpDeltaBytes = 32u;
+    badCsrFrames[0].returnAddrOffset = 16;
+    badCsrFrames[0].csrPresentMask = 1U;
+    badCsrFrames[0].csrSaveOffsets[0] = 16u; /* aliases returnAddrOffset */
+    badCsrFrames[1].mapOffset = 0u;
+    badCsrFrames[1].frameSizeBytes = 16u;
+    badCsrFrames[1].callerSpDeltaBytes = 16u;
+    uintptr_t badPcs[2] = {0x93010ULL, 0x93020ULL};
+    HelixStackFrameState bst;
+    initHelixMockIndex(&bst, pool, poolLen, badPcs, badCsrFrames, 2u);
+    _Alignas(16) uintptr_t csrPay[6] = {oldBase + 0x20ULL, 0u, badPcs[1], 0u, 0u, 0u};
+    StackFrameSlice bsfs;
+    StackFrameSlice_Init(&bsfs, (uintptr_t)csrPay, (uint32_t)sizeof(csrPay), 0u, NULL);
+    StackFrameSlice_Publish(&bsfs, badPcs[0], false, NULL, NULL);
+    assert(!HelixStackFrame_RelocateSliceSTW(&bst, &bsfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == REFMAP_ERR_DISJOINT);
+    assert(fctx.fwdCalls == 0u);
+    assert(StackFrameSlice_IsPinned(&bsfs));
+
+    badCsrFrames[0].csrPresentMask = 3U;
+    badCsrFrames[0].csrSaveOffsets[0] = 24u;
+    badCsrFrames[0].csrSaveOffsets[1] = 24u; /* duplicate CSR offset */
+    StackFrameSlice bsfs2;
+    StackFrameSlice_Init(&bsfs2, (uintptr_t)csrPay, (uint32_t)sizeof(csrPay), 0u, NULL);
+    StackFrameSlice_Publish(&bsfs2, badPcs[0], false, NULL, NULL);
+    assert(!HelixStackFrame_RelocateSliceSTW(&bst, &bsfs2, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == REFMAP_ERR_DISJOINT);
+    assert(fctx.fwdCalls == 0u);
+    assert(StackFrameSlice_IsPinned(&bsfs2));
+    free(bst.smIndex.hashSlots);
+
+    /* 5. C-transition frame via .eh_frame pierce -> auto-pins, 0 slots. */
+    Buf smBuf = {0}, ehBuf = {0};
+    const uint64_t cPc = 0x5010ULL;
+    buildCTransitionEhFrame(&ehBuf, 0x5000ULL, 0x80ULL);
+    /* Minimal valid stackmap v3 with 0 records so cPc resolves as
+     * SFS_LOOKUP_C_TRANSITION via CFI hook. */
+    bufU8(&smBuf, 3); bufU8(&smBuf, 0); bufU16(&smBuf, 0);
+    bufU32(&smBuf, 0); bufU32(&smBuf, 0); bufU32(&smBuf, 0);
+    HelixStackFrameState cst;
+    assert(HelixStackFrame_InitFromBuffers(&cst, smBuf.data, smBuf.len,
+                                           ehBuf.data, ehBuf.len, 0x5000ULL,
+                                           0u, CFI_ARCH_X86_64));
+    _Alignas(16) uint8_t cStack[128];
+    memset(cStack, 0, sizeof(cStack));
+    StackFrameSlice csfs;
+    StackFrameSlice_Init(&csfs, (uintptr_t)cStack, (uint32_t)sizeof(cStack),
+                         0u, NULL);
+    StackFrameSlice_Publish(&csfs, (uintptr_t)cPc, false, NULL, NULL);
+    assert(!HelixStackFrame_RelocateSliceSTW(&cst, &csfs, stage13ForwardFn,
+                                             &fctx, &res));
+    assert(res.status == SFS_ERR_PINNED);
+    assert(fctx.fwdCalls == 0u);
+    assert(StackFrameSlice_IsPinned(&csfs));
+
+    HelixStackFrame_Destroy(&cst);
+    free(smBuf.data);
+    free(ehBuf.data);
+    free(st.smIndex.hashSlots);
+    printf("[PASS] test_stage13_relocate_autopin_hazards_and_multiframe\n");
+}
+
 int main(void) {
     test_fail_closed_missing_inputs();
     test_missing_eh_frame_falls_back();
@@ -1472,6 +1904,9 @@ int main(void) {
     test_stage3_multishot_fail_closed();
 #endif
     test_stage4_multishot_blob_resolver();
-    printf("ALL HelixStackFrame Stage 1+2+3+4 tests PASSED\n");
+    test_stage13_relocate_exact_and_dirty_invariants();
+    test_stage13_relocate_derived_base_plus_offset();
+    test_stage13_relocate_autopin_hazards_and_multiframe();
+    printf("ALL HelixStackFrame Stage 1+2+3+4+13 tests PASSED\n");
     return 0;
 }
