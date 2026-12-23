@@ -110,169 +110,49 @@ void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
                                         uint32_t *outMaxYoungCSet,
                                         double *outEstSurv,
                                         uint32_t *outToSpaceBudgetCap) {
-    uint64_t totalFreeHeadroom64 = (uint64_t)freeNow + (uint64_t)growableR;
-    uint32_t totalFreeHeadroom = totalFreeHeadroom64 > (uint64_t)UINT32_MAX
-                                     ? UINT32_MAX
-                                     : (uint32_t)totalFreeHeadroom64;
-    if (totalFreeHeadroom == 0U) {
-        *outMaxYoungCSet = 0U;
-        *outEstSurv = 1.0;
-        *outToSpaceBudgetCap = 0U;
-        return;
-    }
-    if (totalFreeHeadroom >= committed) {
-        uint64_t yDoneFast =
-            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
-        double estFast =
-            (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                         memory_order_relaxed) /
-            1000.0;
-        double minFastFloor = (yDoneFast == 0ULL) ? 0.55 : 0.15;
-        if (estFast < minFastFloor)
-            estFast = minFastFloor;
-        if (estFast > 1.0)
-            estFast = 1.0;
-        *outMaxYoungCSet = UINT32_MAX;
-        *outEstSurv = estFast;
-        *outToSpaceBudgetCap = totalFreeHeadroom;
-        return;
-    }
-
-    double ewmaSurv = (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                                   memory_order_relaxed) /
-                      1000.0;
-    double peakSurv =
-        (double)atomic_load_explicit(&heap->youngSurvivalPeakPermille,
-                                     memory_order_relaxed) /
-        1000.0;
-    double estSurv = ewmaSurv * 1.5;
-    if (peakSurv > estSurv)
-        estSurv = peakSurv;
-
-    uint64_t yDone =
-        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
-    double floorSurv;
-    if (yDone == 0ULL) {
-        // Cold start before any survival sample: protect against 55% live
-        // startup bursts (AST parsing, JSON materialization, cache warmup).
-        floorSurv = 0.55;
-    } else if (growableR == 0U && committed <= 512U &&
-               heap->maxPromotionAge <= 2U && yDone >= 4ULL &&
-               peakSurv < 0.25 && ewmaSurv < 0.15) {
-        // Steady-state compact <= 32 MiB low-survival server heaps (single-age
-        // Survivor PLAB, < 15% EWMA / < 25% peak): keep ~2.5x headroom over
-        // actual survival without halving Young CSet or throttling throughput.
-        floorSurv = 0.20;
-    } else if (growableR == 0U && committed <= 512U &&
-               heap->maxPromotionAge <= 2U && yDone >= 4ULL &&
-               peakSurv < 0.35) {
-        floorSurv = 0.35;
-    } else if (growableR == 0U && committed <= 2048U) {
-        // Fixed-cap compact/medium heaps (16M..512M): guard against sudden
-        // survival phase jumps (15% -> 50% in sjsonnet/scalafmt/http4s/gRPC)
-        // so Young evacuation never runs out of To-Space and triggers multi-ms
-        // evacAbort emergency-pin rescues.
-        floorSurv = 0.50;
-    } else if (growableR == 0U) {
-        // Fixed-cap multi-GB heaps: protect against sharp spikes while letting
-        // low-survival server workloads evacuate 100% of Young in one pass.
-        floorSurv = 0.30;
-    } else {
-        // Growable heaps can expand on survival spikes without evacAbort.
-        floorSurv = 0.15;
-    }
-    if (estSurv < floorSurv)
-        estSurv = floorSurv;
-    if (estSurv > 1.0)
-        estSurv = 1.0;
-
-    uint32_t guaranteedToSpace =
-        totalFreeHeadroom < reserveR ? totalFreeHeadroom : reserveR;
-    uint32_t sharedHeadroom =
-        totalFreeHeadroom > reserveR ? (totalFreeHeadroom - reserveR) : 0U;
-    // On fixed-cap heaps (`growableR == 0`), `activeYoungToSpaceReserve`
-    // actively protects GC's To-Space slice from mutators, allowing GC to
-    // budget `reserveR + 2/3 * sharedHeadroom` while mutators retain `1/3 *
-    // sharedHeadroom` for concurrent allocation.
-    uint32_t gcShare = (growableR == 0U) ? ((sharedHeadroom * 2U) / 3U)
-                                         : (sharedHeadroom >> 1);
-    uint32_t toSpaceBudget = guaranteedToSpace + gcShare;
-
-    // Reserve slack for concurrent worker PLABs and multi-age Survivor target
-    // regions BEFORE sizing `maxCSet`, guaranteeing `ceil(csetCount * estSurv)
-    // + plabSlack <= toSpaceBudget <= freeNow` without silent clamp underflow.
-    uint32_t plabSlack = 0U;
-    if (growableR == 0U && toSpaceBudget >= 8U) {
-        uint32_t workers = assistNormalWorkers(heap);
-        uint64_t slack64 = (uint64_t)workers + 2ULL;
-        uint32_t maxSlack = toSpaceBudget >> 2;
-        plabSlack = slack64 > (uint64_t)maxSlack ? maxSlack : (uint32_t)slack64;
-    }
-    uint32_t usableToSpace =
-        toSpaceBudget > plabSlack ? (toSpaceBudget - plabSlack) : 0U;
-
-    double rawMaxCSet = (double)usableToSpace / estSurv;
-    uint32_t maxCSet =
-        rawMaxCSet >= (double)UINT32_MAX ? UINT32_MAX : (uint32_t)rawMaxCSet;
-    uint32_t minCSet = totalFreeHeadroom >= 4U ? 4U : totalFreeHeadroom;
-    if (maxCSet < minCSet)
-        maxCSet = minCSet;
-
-    *outMaxYoungCSet = maxCSet;
-    *outEstSurv = estSurv;
-    *outToSpaceBudgetCap = toSpaceBudget;
+    HelixYoungBudgetInput in = {
+        .committed = committed,
+        .freeNow = freeNow,
+        .growableR = growableR,
+        .reserveR = reserveR,
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .normalWorkers = assistNormalWorkers(heap),
+        .maxPromotionAge = heap->maxPromotionAge,
+    };
+    HelixYoungBudgetOutput out = {0};
+    HelixPolicy_ComputeYoungCSetBudget(&in, &out);
+    *outMaxYoungCSet = out.maxYoungCSet;
+    *outEstSurv = out.estSurv;
+    *outToSpaceBudgetCap = out.toSpaceBudgetCap;
 }
 
 uint32_t HelixAssist_ComputeYoungToSpaceReserve(
     const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
     uint32_t growableR, uint32_t reserveR, uint32_t csetCount, double estSurv,
     uint32_t toSpaceBudgetCap) {
-    if (growableR != 0U || toSpaceBudgetCap <= reserveR || csetCount == 0U) {
-        return 0U;
-    }
-    // Protect committed To-Space against survival phase transitions (40% on
-    // steady low-survival <= 32 MiB single-age heaps, 55% on compact/medium
-    // fixed-cap heaps <= 2048 regions, 35% on multi-GB heaps) plus
-    // active-worker PLAB slack, aligned with `toSpaceBudgetCap` so mutators
-    // always retain concurrent allocation headroom above the reserve.
-    uint64_t yDoneRes =
-        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
-    double ewmaSurvRes =
-        (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                     memory_order_relaxed) /
-        1000.0;
-    double peakSurvRes =
-        (double)atomic_load_explicit(&heap->youngSurvivalPeakPermille,
-                                     memory_order_relaxed) /
-        1000.0;
-    double spikeFloor;
-    if (committed <= 512U && heap->maxPromotionAge <= 2U && yDoneRes >= 4ULL &&
-        peakSurvRes < 0.25 && ewmaSurvRes < 0.15) {
-        spikeFloor = 0.24;
-    } else if (committed <= 512U && heap->maxPromotionAge <= 2U &&
-               yDoneRes >= 4ULL && peakSurvRes < 0.35) {
-        spikeFloor = 0.40;
-    } else if (committed <= 2048U) {
-        spikeFloor = 0.55;
-    } else {
-        spikeFloor = 0.35;
-    }
-    double resSurv = estSurv > spikeFloor ? estSurv : spikeFloor;
-    if (resSurv > 1.0)
-        resSurv = 1.0;
-    double exactNeed = (double)csetCount * resSurv;
-    uint64_t ceilNeed = exactNeed >= (double)UINT32_MAX ? (uint64_t)UINT32_MAX
-                                                        : (uint64_t)exactNeed;
-    if ((double)ceilNeed < exactNeed && ceilNeed < (uint64_t)UINT32_MAX)
-        ceilNeed++;
-    uint32_t workers = assistNormalWorkers(heap);
-    uint64_t neededReserve64 = ceilNeed + (uint64_t)workers + 2ULL;
-    if (neededReserve64 > (uint64_t)toSpaceBudgetCap)
-        neededReserve64 = (uint64_t)toSpaceBudgetCap;
-    if (neededReserve64 > (uint64_t)freeNow)
-        neededReserve64 = (uint64_t)freeNow;
-    uint32_t neededReserve = (uint32_t)neededReserve64;
-    return neededReserve > reserveR ? neededReserve : 0U;
+    HelixYoungToSpaceReserveInput in = {
+        .committed = committed,
+        .freeNow = freeNow,
+        .growableR = growableR,
+        .reserveR = reserveR,
+        .csetCount = csetCount,
+        .estSurv = estSurv,
+        .toSpaceBudgetCap = toSpaceBudgetCap,
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .normalWorkers = assistNormalWorkers(heap),
+        .maxPromotionAge = heap->maxPromotionAge,
+    };
+    return HelixPolicy_ComputeYoungToSpaceReserve(&in);
 }
 
 // =============================================================================
@@ -281,50 +161,22 @@ uint32_t HelixAssist_ComputeYoungToSpaceReserve(
 uint32_t HelixAssist_ComputeOldTriggerRegions(const HelixHeap *heap,
                                               uint32_t committed,
                                               uint64_t completedOld) {
-    uint32_t baseTrigger =
-        (uint32_t)((double)committed * heap->oldTriggerRatio);
-    if (baseTrigger < 1U)
-        baseTrigger = 1U;
-    // Before the first Old GC has measured real cycle latency, do not slash the
-    // trigger by an unmeasured 50ms lead time while the heap still has growth
-    // headroom (prevents premature Old GCs on 32-64MB ramp-up heaps).
-    if (completedOld == 0ULL && committed < ((heap->maxRegions * 3U) / 4U)) {
-        return baseTrigger;
-    }
-    double promoBps = (double)atomic_load_explicit(&heap->promotionRateBps,
-                                                   memory_order_relaxed);
-    // Factor instantaneous allocation velocity x survival as a predictive
-    // lower bound on upcoming promotion pressure ONLY during genuine
-    // elevated-survival bursts (`ewmaSurv >= 0.20`, e.g. gRPC / scalafmt
-    // phase shifts) so low-survival steady servers (16M/32M http4s with
-    // ~5-10% Young survival) never trigger premature back-to-back Old GCs.
-    double allocBps = (double)atomic_load_explicit(&heap->youngAllocRateBps,
-                                                   memory_order_relaxed);
-    double ewmaSurv = (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                                   memory_order_relaxed) /
-                      1000.0;
-    double predPromoBps =
-        (ewmaSurv >= 0.20) ? (allocBps * ewmaSurv * 0.35) : 0.0;
-    double effPromoBps = promoBps > predPromoBps ? promoBps : predPromoBps;
-
-    double estSec;
-    if (completedOld == 0ULL) {
-        double committedBytes = (double)committed * (double)heap->regionSize;
-        estSec = committedBytes / (4.0 * 1024.0 * 1024.0 * 1024.0);
-        if (estSec < 0.002)
-            estSec = 0.002;
-        if (estSec > 0.050)
-            estSec = 0.050;
-    } else {
-        estSec = (double)atomic_load_explicit(&heap->estimatedOldGcNs,
-                                              memory_order_relaxed) /
-                 1e9;
-    }
-    double leadBytes = effPromoBps * estSec * 1.5;
-    uint32_t leadRegions = (uint32_t)(leadBytes / (double)heap->regionSize);
-    if (leadRegions > baseTrigger / 3U)
-        leadRegions = baseTrigger / 3U;
-    return baseTrigger > leadRegions ? (baseTrigger - leadRegions) : 1U;
+    HelixOldTriggerInput in = {
+        .committed = committed,
+        .maxRegions = heap->maxRegions,
+        .regionSize = heap->regionSize,
+        .completedOld = completedOld,
+        .oldTriggerRatio = heap->oldTriggerRatio,
+        .promotionRateBps =
+            atomic_load_explicit(&heap->promotionRateBps, memory_order_relaxed),
+        .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                  memory_order_relaxed),
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .estimatedOldGcNs =
+            atomic_load_explicit(&heap->estimatedOldGcNs, memory_order_relaxed),
+    };
+    return HelixPolicy_ComputeOldTriggerRegions(&in);
 }
 
 // =============================================================================

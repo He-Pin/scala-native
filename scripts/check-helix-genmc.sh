@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 10 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 18 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -47,6 +47,9 @@ KERNELS=(
   "assist_gate_dpor.c"
   "stw_two_cycle_wake_dpor.c"
   "lvb_slot_selfheal_dpor.c"
+  "active_pool_tlab_dpor.c"
+  "vt_handle_dirty_dpor.c"
+  "worker_spin_park_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).

@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixBarrier.h"
+#include "HelixVerify.h"
 #include "HelixCollector.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
@@ -167,6 +168,7 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset, bool isWideSlot) {
     // Self-heal heap slot if it still points to the stale From-Space address.
     if (result != (Object *)ref && slot != NULL &&
         HelixHeap_ContainsPtr(heap, slot)) {
+        HELIX_RACE_POINT(heap);
         bool casWon = HelixSlot_CasStrong(
             slot, isWideSlot, (uintptr_t)ref, (uintptr_t)result,
             memory_order_release, memory_order_relaxed);

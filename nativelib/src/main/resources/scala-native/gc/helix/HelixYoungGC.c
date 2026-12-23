@@ -3,6 +3,7 @@
 
 #include "HelixCollectorInternal.h"
 #include "HelixAssist.h"
+#include "HelixVerify.h"
 
 void helix_workerYoungWeakProc(HelixHeap *heap) {
     helix_resetWorkerPlabs(heap);
@@ -2394,6 +2395,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         }
     }
 
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_YOUNG, HELIX_CSET_YOUNG,
+                         HELIX_CYCLE_PIN_YOUNG);
+
     // Reclaim every Young CSet region that was not pinned in place.
     // Defer bitmap/card/CRDT metadata zeroing outside STW (in parallel across
     // GC workers) across ALL phases so Finish-Young STW stays strictly <1 ms
@@ -2612,77 +2616,37 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     //   stays within 25% of non-Old capacity, dropping immediately back to
     //   HELIX_PROMOTION_AGE when Survivor pressure or retention rises.
     {
-        uint8_t minAge = (heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE)
-                             ? heap->maxPromotionAge
-                             : (uint8_t)HELIX_PROMOTION_AGE;
-        if (minAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
-            minAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
-        }
-        uint8_t curThresh = atomic_load_explicit(&heap->tenuringThreshold,
-                                                 memory_order_relaxed);
-        bool hadFallbackPromo = atomic_load_explicit(
-            &heap->youngFallbackPromoted, memory_order_relaxed);
-        size_t cohortSurv = 0U;
-        for (uint8_t a = 2U; a <= (uint8_t)HELIX_MAX_PROMOTION_AGE; a++) {
-            cohortSurv += unpinnedSurvAgeBytes[a];
-        }
-        if (curThresh >= 2U) {
-            cohortSurv += (size_t)promotedBytes;
-        }
-        // Single-cycle exact cohort retention: `csetSurvInputBytes` measures
-        // strictly the armed `YOUNG_SURVIVOR` (age >= 1) regions evacuated in
-        // THIS cycle, while `cohortSurv` sums strictly unpinned To-Space
-        // survivors (age >= 2) + non-fallback promotions, remaining exact
-        // under both persistent pinning (`remainingPinnedYoung > 0`) and
-        // mid-cycle pin/unpin transitions.
-        bool highCohortRetention =
-            !partialYoungCSet && emergencyPinnedYoung == 0U &&
-            !hadFallbackPromo && csetSurvInputBytes >= heap->regionSize &&
-            (uint64_t)cohortSurv * 100ULL >=
-                (uint64_t)csetSurvInputBytes * 75ULL;
-
-        uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
-                                                 memory_order_relaxed);
-        uint8_t effMaxAge = heap->maxPromotionAge;
-        if ((committedEnd < 64U || survEwma >= 350ULL || highCohortRetention) &&
-            effMaxAge > minAge) {
-            effMaxAge = minAge;
-        }
-        if (effMaxAge < minAge) {
-            effMaxAge = minAge;
-        }
-        uint32_t youngNow =
-            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-        uint32_t freeNowEnd =
+        HelixTenuringInput tIn = {0};
+        _Static_assert(sizeof(tIn.survAgeBytes) == sizeof(survAgeBytes) &&
+                           sizeof(tIn.unpinnedSurvAgeBytes) ==
+                               sizeof(unpinnedSurvAgeBytes) &&
+                           sizeof(tIn.survAgeRegions) == sizeof(survAgeRegions),
+                       "HelixTenuringInput age arrays must match HelixYoungGC");
+        tIn.committedEnd = committedEnd;
+        tIn.regionSize = heap->regionSize;
+        tIn.nonOldRegions =
+            atomic_load_explicit(&heap->youngRegionCount,
+                                 memory_order_relaxed) +
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-        uint32_t nonOldR = youngNow + freeNowEnd;
-        size_t targetSurvBytes = ((size_t)nonOldR * heap->regionSize) / 4U;
-        if (nonOldR >= 16U && targetSurvBytes < 2U * heap->regionSize) {
-            targetSurvBytes = 2U * heap->regionSize;
-        }
-        size_t cumSurv = 0U;
-        uint8_t nextThresh = effMaxAge;
-        for (uint8_t a = 1U; a < effMaxAge; a++) {
-            size_t ageFootprint = survAgeBytes[a];
-            if (committedEnd < 128U) {
-                size_t regFootprint =
-                    (size_t)survAgeRegions[a] * heap->regionSize;
-                if (regFootprint > ageFootprint) {
-                    ageFootprint = regFootprint;
-                }
-            }
-            cumSurv += ageFootprint;
-            if (cumSurv > targetSurvBytes) {
-                nextThresh = a;
-                break;
-            }
-        }
-        if (nextThresh < minAge) {
-            nextThresh = minAge;
-        }
-        if (nextThresh > (uint8_t)(curThresh + 1U)) {
-            nextThresh = (uint8_t)(curThresh + 1U);
-        }
+        tIn.maxPromotionAge = heap->maxPromotionAge;
+        tIn.curThreshold = atomic_load_explicit(&heap->tenuringThreshold,
+                                                memory_order_relaxed);
+        tIn.partialYoungCSet = partialYoungCSet ? 1U : 0U;
+        tIn.hadFallbackPromo =
+            atomic_load_explicit(&heap->youngFallbackPromoted,
+                                 memory_order_relaxed)
+                ? 1U
+                : 0U;
+        tIn.emergencyPinnedYoung = emergencyPinnedYoung;
+        tIn.csetSurvInputBytes = csetSurvInputBytes;
+        tIn.promotedBytes = (size_t)promotedBytes;
+        tIn.youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed);
+        memcpy(tIn.survAgeBytes, survAgeBytes, sizeof(tIn.survAgeBytes));
+        memcpy(tIn.unpinnedSurvAgeBytes, unpinnedSurvAgeBytes,
+               sizeof(tIn.unpinnedSurvAgeBytes));
+        memcpy(tIn.survAgeRegions, survAgeRegions, sizeof(tIn.survAgeRegions));
+        uint8_t nextThresh = HelixPolicy_ComputeNextTenuringThreshold(&tIn);
         atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
                               memory_order_release);
     }
@@ -2768,194 +2732,50 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
 bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                 uint32_t youngR, uint32_t freeR) {
-    if (committed == 0U || youngR == 0U)
-        return false;
-    if (UNLIKELY(HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
+    if (committed == 0U || youngR == 0U) {
         return false;
     }
-    if (heap->youngTriggerExplicit) {
-        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
-    }
-    uint32_t reserveR = HelixHeap_MinFreeReserveForCommitted(heap, committed);
-    bool hasGrowthHeadroom = committed < ((heap->maxRegions * 3U) / 4U);
-    uint32_t pinnedYoung = atomic_load_explicit(&heap->lastYoungPinnedRegions,
-                                                memory_order_relaxed);
-    uint32_t evacuableYoungR =
-        youngR > pinnedYoung ? (youngR - pinnedYoung) : 0U;
-    if (freeR <= reserveR + 2U) {
-        if (evacuableYoungR > 0U)
-            return true;
-        // When all known Young regions are pinned:
-        // - With growth headroom, let heap expansion add fresh regions (which
-        //   also resets `lastYoungPinnedRegions` so unpinned regions re-probe).
-        // - Past headroom and outside Old GC, allow at most one probe before
-        //   escalating to Old GC (eliminating csetCount=0 STW spin storms).
-        return atomic_load_explicit(&heap->consecutiveYoungSkips,
-                                    memory_order_relaxed) == 0U &&
-               !hasGrowthHeadroom &&
-               !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
-    }
-
-    // Before GC #1 (no survival history yet): measure against non-Old
-    // available space (`availR = youngR + freeR`, which equals
-    // `committed - reserved` on cold startup when Old/Humongous == 0, while
-    // preventing Young #1 from consuming >50% of remaining non-Old space and
-    // exhausting To-Space when Humongous/Old allocations precede GC #1).
-    uint32_t availR = youngR + freeR;
-    uint64_t yCount =
-        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
-    if (yCount == 0ULL) {
-        if (pinnedYoung > 0U && evacuableYoungR < 4U)
-            return false;
-        double initRatio =
-            hasGrowthHeadroom ? heap->maxYoungRatio : heap->youngTriggerRatio;
-        return availR > 0U && ((double)youngR / (double)availR) >= initRatio;
-    }
-    if (evacuableYoungR < 4U)
-        return false;
-
-    // While committed heap is well below maxRegions (growth headroom available,
-    // so mutators will not stall on To-Space exhaustion):
-    // - During initial working-set ramp (`committed < 4 * minKeep`), pace at
-    //   `committed * maxYoungRatio` (default 50%) across all survival profiles
-    //   so short-lived growing heaps scale smoothly instead of shrinking into
-    //   tiny 1-4 region YGC + premature Old GC spirals.
-    // - Once past `4 * minKeep`, pace at `availR * maxYoungRatio` so promoted
-    //   Old regions never starve free To-Space headroom into an unbounded +25%
-    //   expansion spiral on sustained virtual-thread bursts.
-    // Bounded default nursery byte ceiling (2 GiB for <= 16 GiB heaps, 4 GiB
-    // for <= 32 GiB, 8 GiB for > 32 GiB) when neither youngTriggerRatio nor
-    // maxYoungRatio was explicitly pinned by the user: prevents 12-128 GiB
-    // heaps from accumulating 6-48 GiB nurseries that induce multi-hundred-ms
-    // concurrent evacuation cycles and OS page-compressor fault stalls.
-    uint32_t nurseryCapR = UINT32_MAX;
-    if (!heap->maxYoungRatioExplicit) {
-        size_t capBytes = (heap->heapMaxBytes > ((size_t)32U << 30))
-                              ? ((size_t)8U << 30)
-                              : ((heap->heapMaxBytes > ((size_t)16U << 30))
-                                     ? ((size_t)4U << 30)
-                                     : ((size_t)2U << 30));
-        uint32_t capR = (uint32_t)(capBytes >> heap->regionShift);
-        if (capR >= 8U) {
-            nurseryCapR = capR;
-        }
-    }
-
-    if (hasGrowthHeadroom) {
-        uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
-        uint32_t targetYoungR =
-            (uint32_t)((double)availR * heap->maxYoungRatio);
-        if (committed < minKeep * 4U) {
-            uint32_t warmTarget =
-                (uint32_t)((double)committed * heap->maxYoungRatio);
-            if (warmTarget > targetYoungR) {
-                targetYoungR = warmTarget;
-            }
-        }
-        if (targetYoungR > nurseryCapR) {
-            targetYoungR = nurseryCapR;
-        }
-        if (targetYoungR < 8U)
-            targetYoungR = 8U;
-        return evacuableYoungR >= targetYoungR;
-    }
-
-    double ewmaSurv = (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                                   memory_order_relaxed) /
-                      1000.0;
-    double peakSurv =
-        (double)atomic_load_explicit(&heap->youngSurvivalPeakPermille,
-                                     memory_order_relaxed) /
-        1000.0;
-    double rawSurv = ewmaSurv > peakSurv ? ewmaSurv : peakSurv;
-
-    // G1-style adaptive Young generation bounds (`minYoungRatio..maxYoungRatio`
-    // of evacuable non-Old space, default 25%..50%, configurable via
-    // GC_HELIX_MIN_YOUNG_RATIO / GC_HELIX_MAX_YOUNG_RATIO). Measure against
-    // `evacuableYoungR` rather than raw `youngR` so cycle-pinned Young regions
-    // (which stay in place and require zero To-Space) do not cause 1-2 region
-    // YGC thrashing on tight 16-32 MB heaps.
-    // Respect `heap->maxYoungRatio` (50% default) directly so survival phase
-    // jumps stay strictly inside the single-cycle evacuation budget verified
-    // by `check-helix-pacing.py`.
-    uint32_t evacAvailR = evacuableYoungR + freeR;
-    uint32_t minYoungR = (uint32_t)((double)evacAvailR * heap->minYoungRatio);
-    uint32_t minCapR = nurseryCapR >> 1;
-    if (minCapR >= 4U && minYoungR > minCapR) {
-        minYoungR = minCapR;
-    }
-    if (minYoungR < 4U)
-        minYoungR = 4U;
-    if (evacuableYoungR < minYoungR)
-        return false;
-    bool ephemeralSteady = (ewmaSurv < 0.20 && peakSurv < 0.35);
-    double effMaxYoungRatio = heap->maxYoungRatio;
-    uint32_t maxYoungR = (uint32_t)((double)evacAvailR * effMaxYoungRatio);
-    if (maxYoungR > nurseryCapR) {
-        maxYoungR = nurseryCapR;
-    }
-    if (maxYoungR >= 8U && evacuableYoungR >= maxYoungR)
-        return true;
-
-    // Unified adaptive headroom formula across both ephemeral, moderate, and
-    // high-survival (>=35%) workloads: size To-Space reserve proportional to
-    // measured survival (with tighter spike factor when survival is already
-    // high so live-graph ramp-up uses ~48-55% of available space instead of
-    // thrashing at 25%).
-    double spikeFactor = rawSurv >= 0.35 ? 1.25 : 2.0;
-    double estSurv = rawSurv * spikeFactor;
-    if (!hasGrowthHeadroom && !heap->maxYoungRatioExplicit &&
-        committed <= 2048U && yCount <= 3ULL && rawSurv >= 0.05 &&
-        estSurv < 0.45) {
-        // Early fixed-cap cycles before survival stabilizes (e.g. startup
-        // phase jump from 15% parse -> 45% materialize in sjsonnet/scalafmt):
-        // fire Young GC before mutators race past 50% of the heap.
-        estSurv = 0.45;
-    }
-    if (estSurv < 0.05)
-        estSurv = 0.05;
-    if (estSurv > 1.0)
-        estSurv = 1.0;
-
-    double regSize = (double)heap->regionSize;
-    double youngBytes = (double)evacuableYoungR * regSize;
-    double availBytes = (double)evacAvailR * regSize;
-    double totalFreeBytes = (double)freeR * regSize;
-    double usableFreeBytes =
-        freeR > reserveR ? (double)(freeR - reserveR) * regSize : 0.0;
-
-    double estToSpace = youngBytes * estSurv;
-    if (estToSpace < regSize)
-        estToSpace = regSize;
-
-    uint64_t estGcNs =
-        atomic_load_explicit(&heap->estimatedYoungGcNs, memory_order_relaxed);
-    if (!ephemeralSteady) {
-        uint64_t maxGcNs = atomic_load_explicit(&heap->maxRecentYoungGcNs,
-                                                memory_order_relaxed);
-        if (maxGcNs > estGcNs)
-            estGcNs = maxGcNs;
-    }
-    double allocBps = (double)atomic_load_explicit(&heap->youngAllocRateBps,
-                                                   memory_order_relaxed);
-    double mutatorCapFrac = ephemeralSteady ? 0.25 : 0.40;
-    double estMutatorAlloc = allocBps * ((double)estGcNs / 1e9) * 1.5;
-    if (estMutatorAlloc > availBytes * mutatorCapFrac)
-        estMutatorAlloc = availBytes * mutatorCapFrac;
-
-    double minHeadroom = availBytes * 0.12;
-    if (minHeadroom < 2.0 * regSize)
-        minHeadroom = 2.0 * regSize;
-    double neededHeadroom =
-        estMutatorAlloc > minHeadroom ? estMutatorAlloc : minHeadroom;
-
-    // Physical free-space inequalities (without double-counting reserveR):
-    // 1. Mutators cannot dip into reserveR -> `neededHeadroom` must fit in
-    //    `usableFreeBytes = (freeR - reserveR) * regSize`.
-    // 2. GC To-Space (`allowReserve = true`) shares `totalFreeBytes = freeR *
-    //    regSize` with concurrent mutator allocations.
-    return (neededHeadroom >= usableFreeBytes) ||
-           ((estToSpace + neededHeadroom) >= totalFreeBytes);
+    HelixYoungTriggerInput in = {
+        .committed = committed,
+        .maxRegions = heap->maxRegions,
+        .minRegions = (uint32_t)(heap->minHeapSize >> heap->regionShift),
+        .regionShift = heap->regionShift,
+        .regionSize = heap->regionSize,
+        .heapMaxBytes = heap->heapMaxBytes,
+        .youngR = youngR,
+        .freeR = freeR,
+        .pinnedYoung = atomic_load_explicit(&heap->lastYoungPinnedRegions,
+                                            memory_order_relaxed),
+        .consecutiveYoungSkips = atomic_load_explicit(
+            &heap->consecutiveYoungSkips, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .estimatedYoungGcNs = atomic_load_explicit(&heap->estimatedYoungGcNs,
+                                                   memory_order_relaxed),
+        .maxRecentYoungGcNs = atomic_load_explicit(&heap->maxRecentYoungGcNs,
+                                                   memory_order_relaxed),
+        .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                  memory_order_relaxed),
+        .youngTriggerRatio = heap->youngTriggerRatio,
+        .minYoungRatio = heap->minYoungRatio,
+        .maxYoungRatio = heap->maxYoungRatio,
+        .youngTriggerExplicit = heap->youngTriggerExplicit ? 1U : 0U,
+        .maxYoungRatioExplicit = heap->maxYoungRatioExplicit ? 1U : 0U,
+        .oldGcActive =
+            atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ? 1U
+                                                                           : 0U,
+        .hasUsableRecycledGaps =
+            HelixHeap_HasUsableRecycledGapHeadroom(heap) ? 1U : 0U,
+        .stressEvacEnabled =
+            atomic_load_explicit(&heap->stressEvacEnabled, memory_order_relaxed)
+                ? 1U
+                : 0U,
+    };
+    return HelixPolicy_ShouldTriggerYoungGC(&in);
 }
 
 void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator) {

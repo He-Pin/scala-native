@@ -14,6 +14,7 @@
 #include "HelixCRDT.h"
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
+#include "HelixPolicy.h"
 #include "HelixWorkQueue.h"
 #include "HelixForkJoin.h"
 #include "HelixMutator.h"
@@ -178,6 +179,10 @@ _Static_assert(
     (sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U,
     "HelixActiveRegionPool must be cache-line padded to isolate mutator "
     "Eden refills from GC Survivor/Old PLAB refills");
+
+#define HELIX_QUARANTINE_MAX_CAP 16U
+_Static_assert(HELIX_QUARANTINE_MAX_CAP <= 32U,
+               "HelixHeap.quarantineProtMask is a 32-bit bitmask");
 
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
@@ -650,6 +655,22 @@ typedef struct HelixHeap {
     atomic_bool weakRefsCollectedPending;
     atomic_bool clearSoftReferences;
 
+    // Opt-in runtime verification, FIFO region quarantine ring, stress-evac
+    // pacing, and micro-chaos race jitter (`HelixVerify.{h,c}`; zero hot-path
+    // overhead when disabled).
+    atomic_bool verifyEnabled;
+    atomic_bool stressEvacEnabled;
+    atomic_bool raceJitterEnabled;
+    atomic_bool quarantineProtNone;
+    _Atomic(uint32_t) quarantineCap;
+    uint32_t quarantineHead;
+    uint32_t quarantineCount;
+    uint32_t quarantineProtMask;
+    uint32_t quarantineRing[HELIX_QUARANTINE_MAX_CAP];
+    atomic_uint_fast64_t verifyPasses;
+    atomic_uint_fast64_t quarantinePoisonedCount;
+    atomic_uint_fast64_t racePointsHit;
+
     bool initialized;
 } HelixHeap;
 
@@ -965,13 +986,7 @@ HelixActivePool_TotalRemainingBytes(const HelixHeap *heap,
 static inline uint32_t
 HelixHeap_MinFreeReserveForCommitted(const HelixHeap *heap,
                                      uint32_t committed) {
-    if (committed < heap->maxRegions) {
-        return HELIX_MIN_FREE_RESERVE_REGIONS;
-    }
-    uint32_t scaled = committed >> 4; // 6.25%
-    return scaled > HELIX_MIN_FREE_RESERVE_REGIONS
-               ? scaled
-               : HELIX_MIN_FREE_RESERVE_REGIONS;
+    return HelixPolicy_MinFreeReserveForCommitted(committed, heap->maxRegions);
 }
 
 static inline uint32_t HelixHeap_MinFreeReserveRegions(const HelixHeap *heap) {
@@ -1140,11 +1155,10 @@ bool HelixHeap_PushRecycledGapSTW(HelixHeap *heap, uint32_t regionId,
 // heap never grows unnecessarily or stalls waiting for OOM.
 static inline bool
 HelixHeap_HasUsableRecycledGapHeadroom(const HelixHeap *heap) {
-    return atomic_load_explicit(&heap->recycledGapBytes,
-                                memory_order_acquire) >=
-               heap->tlabMinRefillSize &&
-           atomic_load_explicit(&heap->recycledGapMisses,
-                                memory_order_acquire) < 4U;
+    return HelixPolicy_HasUsableRecycledGapHeadroom(
+        atomic_load_explicit(&heap->recycledGapBytes, memory_order_acquire),
+        heap->tlabMinRefillSize,
+        atomic_load_explicit(&heap->recycledGapMisses, memory_order_acquire));
 }
 
 // Exact object lookup via allocBitmap (supports interior pointers).

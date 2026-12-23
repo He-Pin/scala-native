@@ -63,7 +63,7 @@ Every wave MUST strictly uphold all 11 invariants — with **Invariant #0 as the
 
 ---
 
-## Wave 2A — Extreme Sub-1ms STW Engineering, Regression Reversal & Proportional Assist (IN PROGRESS — FINAL BENCHMARK GATE)
+## Wave 2A — Extreme Sub-1ms STW Engineering, Regression Reversal & Proportional Assist (COMPLETED — `a581355a4`, `4a7c21e74`, `59d831e69`)
 
 **Target**: Enforce **ALWAYS `STW < 1.0 ms` (both STW Work and TTSP)** across `16M .. 12G+`, reverse Wave 1's small-heap & `sjsonnet` spill regressions, eliminate all `evacAbort` / non-OOM Full-STW collapses, and beat Wave 1 decisively.
 
@@ -90,23 +90,23 @@ Every wave MUST strictly uphold all 11 invariants — with **Invariant #0 as the
 
 ## Wave 2B — Zero-Drift Hardening, Adaptive Memory Control, Go BSD-3-Clause Green Tea SOTA & Data-Gated Coalescing (USER-APPROVED, NEXT AFTER WAVE 2A)
 
-### 2B.0 Zero-Drift Verification Gates & High-Risk GenMC Blind-Spot Closure (PARTIALLY LANDED WITH WAVE 2A — REMAINING ITEMS FIRST BEFORE 2B.1)
-Close the remaining lock-free weak-memory blind spots and eliminate hand-mirrored model drift before adding new concurrent structures:
-- **5 Targeted GenMC RC11/ARMv8 Microkernels** (extending the 13 existing kernels -> 15 landed):
+### 2B.0 Zero-Drift Verification Gates & High-Risk GenMC Blind-Spot Closure (COMPLETED)
+Closed all remaining lock-free weak-memory blind spots and eliminated hand-mirrored model drift before adding new concurrent structures:
+- **5 Targeted GenMC RC11/ARMv8 Microkernels** (extending the 13 existing kernels → **18/18 landed**, all passing RC11 & ARMv8 Gate A + Gate B):
   1. *(P0 — COMPLETED)* `stw_two_cycle_wake_dpor.c` (upgrading `futex_sync_dpor.c`): 2 back-to-back STW cycles with wake-after-unlock (`FUTEX_WAKE_PRIVATE` / `os_sync_wake_by_address_all`) + `Admit` Dekker gate proving 0 lost wakeups and 0 premature Managed entries during STW #2;
   2. *(P0 — COMPLETED)* `lvb_slot_selfheal_dpor.c`: Mutator A LVB CAS self-heal (`slot: ref -> copy`) racing Mutator B concurrent store (`newRef`, both 32-bit compressed and 64-bit wide slots) + concurrent worker card scan + `oldLvbBuf -> oldLvbCopyQueue` To-Space field visibility before Finish-Group;
-  3. *(P1 — NEXT)* `active_pool_tlab_dpor.c`: concurrent `HelixActiveRegionPool` stripe CAS (`r->top` advance, exhausted region swap, `allocBitmap` + `youngRegionBitmap` set) racing STW `RetireBuffers`/`ResetSlots`;
-  4. *(P1 — NEXT)* `vt_handle_dirty_dpor.c`: `delimcc_oneshot` VT resume (`fields[0] = NULL`, no SATB barrier) + re-suspend racing Phase 1 `oldMarkScannedHandle` O(1) skip in Final-Mark;
-  5. *(P2 — NEXT)* `worker_spin_park_dpor.c` (and `span_ring_spmc_dpor.c` in 2B.2): `workerSignalEpoch`/`ttspActive` 50 µs spin-park-to-condvar transition + `remainingWorkers` completion barrier.
+  3. *(P1 — COMPLETED)* `active_pool_tlab_dpor.c`: concurrent `HelixActiveRegionPool` stripe strong-CAS (`r->top` advance, exhausted region swap, `allocBitmap` + `youngRegionBitmap` publication) vs observer;
+  4. *(P1 — COMPLETED)* `vt_handle_dirty_dpor.c`: `delimcc_oneshot` VT resume (`fields[0] = NULL` `release` store, no SATB barrier) + re-suspend racing Carrier 2 L1 compaction (`acquire` load) & Final-Mark `oldMarkScannedHandle` O(1) skip;
+  5. *(P2 — COMPLETED)* `worker_spin_park_dpor.c` (plus `span_ring_spmc_dpor.c` in 2B.2): `workerSignalEpoch`/`ttspActive` 50 µs spin-park-to-condvar transition + `runningWorkersHint` completion barrier.
 - **5 Zero-Drift Runtime & CI Gates**:
-  1. *(NEXT)* `GC_HELIX_VERIFY=1` full-phase STW invariant verifier (~150 LOC) checking cross-gen/cross-group card coverage, zero unforwarded-CSet dangling slots at Finish-Young / Finish-Group, and an opt-in FIFO `PROT_NONE`/`0xDD` Region Quarantine Ring (exempt from Invariant #0 `< 1.0 ms` STW gate when enabled);
-  2. *(NEXT)* `HelixPolicy.{h,c}` pure-function extraction + `ctypes` direct compiled C verification inside `scripts/check-helix-pacing.py` (deleting duplicate hand-copied Python grouping/sizing math);
-  3. *(NEXT)* `GC_HELIX_STRESS_EVAC=1` deterministic high-frequency evacuation mode executed over real compiled Scala Native suites (Collections, Regex, `arraycopy`, `delimcc`);
-  4. *(NEXT)* `HELIX_RACE_POINT()` opt-in micro-chaos jitter macro exercised under `--tsan` / `--asan`;
+  1. *(COMPLETED)* `GC_HELIX_VERIFY=1` full-phase STW invariant verifier (`HelixVerify.{h,c}`) checking cross-gen card coverage, `OLD_LEAF` purity, `specialOldPrefix`, copier quiescence, free-bitmap conservation, zero dangling/unupdated CSet refs, plus FIFO `0xDD`/`PROT_NONE` Region Quarantine Ring (`GC_HELIX_QUARANTINE=0..16`, `GC_HELIX_QUARANTINE_PROT=1`, exempt from Invariant #0 `< 1.0 ms` STW gate when enabled);
+  2. *(COMPLETED)* `HelixPolicy.{h,c}` pure-function extraction + `ctypes` direct compiled C verification inside `scripts/check-helix-pacing.py` (`target/Debug/formal-runs/policy/libhelix_policy.{dylib,so}`, deleting duplicate hand-copied Python grouping/sizing/tenuring math) + `cbmc_policy_harness.c` bit-precise proof;
+  3. *(COMPLETED)* `GC_HELIX_STRESS_EVAC=1` deterministic high-frequency evacuation mode (`[Test 56]` + real runtime verification);
+  4. *(COMPLETED)* `HELIX_RACE_POINT()` opt-in micro-chaos jitter macro (`GC_HELIX_RACE_JITTER=1`, exercised under `--tsan` / `--asan` / wide / compressed);
   5. *(COMPLETED)* Default `-Wall -Wextra -Werror -Wno-unused-parameter` + `-Wthread-safety` in `scripts/test-helix-c.sh` + automatic `< 1.0 ms` STW / `0 parallel skew` non-zero exit gating in `bench/helix/run.py`.
 - **Zero-Drift External Verification Toolchain (Direct C / LLVM IR / Hardware — No Hand-Copied Models)**:
-  1. **Clang `-Wthread-safety` (COMPLETED — `scripts/check-helix-thread-safety.sh`)**: `HELIX_CAPABILITY("mutex")` wrapper in `HelixSyncPrimitives.h`, `HELIX_GUARDED_BY`/`HELIX_REQUIRES`/`HELIX_EXCLUDES` across `HelixSynchronizer.c`/`HelixWorkers.c`/`HelixOldMark.c`, Gate A 5 negative self-tests + Gate B all 19 Helix C TUs (wide + compressed + `-Wunguarded-availability-new -mmacosx-version-min=10.13`).
-  2. **CBMC (COMPLETED for Grouping & Assist — `scripts/check-helix-cbmc.sh`)**: `cbmc 6.11.0` directly verifies production `HelixGrouping.c` & `HelixAssist.c` (Gate A + Gate B); extend in Wave 2B.0/3.2 to `HelixPolicy.c` and 32-bit header/granule bitmath.
+  1. **Clang `-Wthread-safety` (COMPLETED — `scripts/check-helix-thread-safety.sh`)**: `HELIX_CAPABILITY("mutex")` wrapper in `HelixSyncPrimitives.h`, `HELIX_GUARDED_BY`/`HELIX_REQUIRES`/`HELIX_EXCLUDES` across `HelixSynchronizer.c`/`HelixWorkers.c`/`HelixOldMark.c`, Gate A 5 negative self-tests + Gate B all 21 Helix C TUs (wide + compressed + `-Wunguarded-availability-new -mmacosx-version-min=10.13`).
+  2. **CBMC (COMPLETED for Grouping, Assist & Policy — `scripts/check-helix-cbmc.sh`)**: `cbmc 6.11.0` directly verifies production `HelixGrouping.c`, `HelixAssist.c`, & `HelixPolicy.c` (Gate A + Gate B); extend in Wave 3.2 to 32-bit header/granule bitmath.
   3. **`herd7` + `litmus7` (COMPLETED Base Mixed-Size Gate — `scripts/check-helix-herd7.sh`)**: `herd7 7.59 -variant mixed` proves 1B `STRB` (offset `+0` & `+3`) vs 8B SWAR `LDR X` (Gate A `Sometimes` / Gate B `Never`); extend in Wave 2B.2 for NEON 16B `FilterNil` + `litmus7` silicon runs.
   4. **`libFuzzer` (COMPLETED — `scripts/check-helix-libfuzzer.sh`)**: `helix_state_fuzzer.c` linked with real Helix GC under Homebrew LLVM `-fsanitize=fuzzer,address,undefined -DGC_ASSERTIONS` (wide + compressed); scale up in Wave 3.1 to deep multi-minute corpus runs.
   5. **`Alive2` (`alive-tv`, Helix 2.0 / Compiler Changes)**: verify LLVM IR translation equivalence (`poison`/`undef`/aliasing) on core `HelixCompressedLowering.scala` templates and `helix-directbc` `HelixOptimizer.cpp` passes under `-O2`.

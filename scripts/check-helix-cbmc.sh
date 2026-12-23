@@ -33,7 +33,7 @@ COMMON_FLAGS=(
   --signed-overflow-check
   --undefined-shift-check
   --unwind 7
-  --unwindset HelixGroupPlan_Reset.0:33,HelixGroupPlan_Destroy.0:33
+  --unwindset HelixGroupPlan_Reset.0:33,HelixGroupPlan_Destroy.0:33,HelixPolicy_ChooseRegionShift.0:14,HelixPolicy_ChooseRegionShift.1:14,HelixPolicy_ComputeNextTenuringThreshold.0:10,HelixPolicy_ComputeNextTenuringThreshold.1:10,main.0:10
   --unwinding-assertions
   -DHELIX_SIMD_TSAN=1
   -DSCALANATIVE_GC_HELIX
@@ -97,4 +97,5 @@ run_case() {
 echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) ==="
 run_case "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c"
 run_case "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c"
+run_case "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c"
 echo "ALL HELIX GC CBMC REAL-C PROOFS PASSED."

@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixCollectorInternal.h"
+#include "HelixVerify.h"
 
 // =============================================================================
 // Fallback Stop-The-World Full GC (uses all available CPU cores)
@@ -495,6 +496,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixHeap_ClearRecycledGaps(heap);
+    (void)HelixVerify_FlushQuarantine(heap);
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     size_t committedCards = HelixHeap_CommittedCards(heap);
@@ -1125,6 +1127,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // Keep heap->phase == HELIX_PHASE_FULL_STW across Release so STW pause
     // telemetry records `full_stw` accurately before resetting to IDLE under
     // gcCycleLock + youngGcBlocked.
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FULL_STW, HELIX_CSET_NONE, 0U);
     HelixSynchronizer_Release(callerIsMutator);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_release);

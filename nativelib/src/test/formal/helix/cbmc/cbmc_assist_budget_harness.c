@@ -27,7 +27,10 @@
 #include <stdint.h>
 #include <string.h>
 
-// Directly compile production `HelixAssist.c` (zero hand-copied mirror!)
+// Directly compile production `HelixPolicy.c` + `HelixAssist.c`
+// (zero hand-copied mirror!)
+#define HELIX_POLICY_NO_GROUPING 1
+#include "HelixPolicy.c"
 #include "HelixAssist.c"
 
 // Minimal link stubs strictly for uncalled runtime-assist functions in

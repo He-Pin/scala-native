@@ -6,6 +6,7 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixHeapInternal.h"
+#include "HelixVerify.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
 #include "HelixObject.h"
@@ -53,38 +54,8 @@ static size_t getMemoryLimit(void) {
 
 uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
                                      size_t configuredRegionSize) {
-    size_t targetBytes;
-    if (configuredRegionSize > 0) {
-        targetBytes = configuredRegionSize;
-    } else {
-        size_t avgHeapBytes = (minHeapBytes >> 1) + (maxHeapBytes >> 1);
-        targetBytes = avgHeapBytes >> HELIX_TARGET_REGION_COUNT_SHIFT;
-        size_t initialCap = minHeapBytes >> HELIX_MIN_INITIAL_REGIONS_SHIFT;
-        if (initialCap > 0 && targetBytes > initialCap) {
-            targetBytes = initialCap;
-        }
-        // Compact <= 16 MB heaps use 128 KB regions (128 regions at 16 MB,
-        // 32-64 regions at 4-8 MB) to halve pin & grouping quantization waste;
-        // >= 32 MB heaps keep >= 256 KB regions to minimize region-loop work.
-        if (maxHeapBytes > ((size_t)16U << 20) &&
-            targetBytes < ((size_t)256U << 10)) {
-            targetBytes = ((size_t)256U << 10);
-        }
-    }
-
-    uint32_t shift = HELIX_MIN_REGION_SHIFT;
-    while (shift < HELIX_MAX_REGION_SHIFT &&
-           ((size_t)1U << shift) < targetBytes) {
-        shift++;
-    }
-
-    // Ensure maxRegions fits within 16-bit CRDT region IDs (up to 8 TB at
-    // 128 MB regions; larger heaps gracefully overflow CRDT to -1).
-    while (shift < HELIX_MAX_REGION_SHIFT &&
-           (maxHeapBytes >> shift) > HELIX_CRDT_MAX_REGIONS) {
-        shift++;
-    }
-    return shift;
+    return HelixPolicy_ChooseRegionShift(minHeapBytes, maxHeapBytes,
+                                         configuredRegionSize);
 }
 
 bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
@@ -1111,6 +1082,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->assistSliceCount, 0ULL);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
+    HelixVerify_InitFromEnv(heap);
     HelixHeap_RefillEmergencyReserve(heap);
 
     // Publish barrier fast-path globals before any mutator code executes.
@@ -1224,6 +1196,9 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     for (int i = 0; i < toJoin; i++) {
         helix_thread_join(heap->workerThreads[i]);
     }
+    // Release quarantined regions (restoring PROT_READ|PROT_WRITE) before
+    // freeing region bitmaps or unmapping heap storage.
+    (void)HelixVerify_FlushQuarantine(heap);
     helix_cond_destroy(&heap->oldMarkPauseCond);
     helix_mutex_destroy(&heap->oldMarkPauseLock);
     HelixGroupPlan_Destroy(&heap->groupPlan);
@@ -1539,6 +1514,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
 
+    // Defensively release any quarantined regions (zero-malloc) before
+    // resuming the forked child so no PROT_NONE/RECLAIMING region is leaked.
+    (void)HelixVerify_FlushQuarantine(heap);
     // Complete any in-flight deferred region reclamation abandoned by parent GC
     // threads that do not survive fork(), and clear any active CSet entries
     // and cycle pin bits left behind by an interrupted concurrent cycle.
@@ -1570,6 +1548,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                      HELIX_REGION_FLAG_RESCUE_SCANNED);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
+            HelixVerify_EnsureRegionWritable(heap, i);
             HelixHeap_ClearRegionMetadata(heap, i, true);
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
                                   memory_order_release);
@@ -1755,6 +1734,17 @@ retry_alloc_region:
         helixReserveModeAllowedLocked(heap, reserveMode);
     uint32_t minFree =
         effectiveAllowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
+    if (freeCount <= minFree) {
+        if (UNLIKELY(heap->quarantineCount > 0U)) {
+            mutex_unlock(&heap->regionLock);
+            if (HelixVerify_FlushQuarantine(heap) > 0U) {
+                goto retry_alloc_region;
+            }
+            mutex_lock(&heap->regionLock);
+            freeCount = atomic_load_explicit(&heap->freeRegionCount,
+                                             memory_order_relaxed);
+        }
+    }
     if (freeCount <= minFree) {
         if (!allowGrow) {
             mutex_unlock(&heap->regionLock);
@@ -2019,6 +2009,7 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
         return NULL;
 
     // Up to 3 growth rounds plus a guaranteed final post-grow pop attempt.
+    bool flushedQuarantine = false;
     for (int attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&heap->regionLock);
         uint32_t committed =
@@ -2131,6 +2122,15 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                       memory_order_release);
             }
             return head;
+        }
+        if (UNLIKELY(!flushedQuarantine && heap->quarantineCount > 0U)) {
+            mutex_unlock(&heap->regionLock);
+            flushedQuarantine = true;
+            if (HelixVerify_FlushQuarantine(heap) > 0U) {
+                attempt--;
+                continue;
+            }
+            mutex_lock(&heap->regionLock);
         }
         if (attempt == 3 || committed >= heap->maxRegions) {
             mutex_unlock(&heap->regionLock);
@@ -2388,17 +2388,7 @@ void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
         }
     }
 
-    mutex_lock(&heap->regionLock);
-    for (uint32_t k = 0; k < count; k++) {
-        uint32_t rId = regionIds[k];
-        HelixRegion *r = &heap->regions[rId];
-        atomic_store_explicit(&r->state, HELIX_REGION_FREE,
-                              memory_order_release);
-        helixFreeBitmapAddLocked(heap, rId);
-    }
-    atomic_fetch_add_explicit(&heap->freeRegionCount, count,
-                              memory_order_release);
-    mutex_unlock(&heap->regionLock);
+    HelixVerify_ReleaseOrQuarantineBatch(heap, regionIds, count);
 }
 
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId) {
@@ -2406,13 +2396,7 @@ void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId) {
         heap, regionId,
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire));
     HelixHeap_DeferFreeRegionSTW(heap, regionId);
-
-    HelixRegion *r = &heap->regions[regionId];
-    mutex_lock(&heap->regionLock);
-    atomic_store_explicit(&r->state, HELIX_REGION_FREE, memory_order_release);
-    helixFreeBitmapAddLocked(heap, regionId);
-    atomic_fetch_add_explicit(&heap->freeRegionCount, 1, memory_order_release);
-    mutex_unlock(&heap->regionLock);
+    HelixVerify_ReleaseOrQuarantineBatch(heap, &regionId, 1U);
 }
 
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId) {

@@ -3,6 +3,7 @@
 
 #include "HelixCollectorInternal.h"
 #include "HelixAssist.h"
+#include "HelixVerify.h"
 
 void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
                                            uint8_t pinDomainMask) {
@@ -895,23 +896,8 @@ void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
         (forOldGcCompletion ? 1ULL : 0ULL);
     uint32_t baseDyn = HelixAssist_ComputeOldTriggerRegions(heap, postCommitted,
                                                             effectiveOldCount);
-    uint32_t hysteresisFloor = 0U;
-    if (survivingOldR >= baseDyn) {
-        uint32_t headroom = postCommitted > survivingOldR
-                                ? (postCommitted - survivingOldR)
-                                : 0U;
-        uint32_t step = headroom / 4U;
-        if (step < 2U)
-            step = 2U;
-        hysteresisFloor = survivingOldR + step;
-        uint32_t reserveR =
-            HelixHeap_MinFreeReserveForCommitted(heap, postCommitted);
-        uint32_t maxCap = postCommitted > (reserveR + 2U)
-                              ? (postCommitted - reserveR - 2U)
-                              : postCommitted;
-        if (hysteresisFloor > maxCap)
-            hysteresisFloor = maxCap;
-    }
+    uint32_t hysteresisFloor = HelixPolicy_ComputeOldHysteresisFloor(
+        postCommitted, heap->maxRegions, survivingOldR, baseDyn);
     atomic_store_explicit(&heap->oldTriggerMinRegions, hysteresisFloor,
                           memory_order_release);
 }
@@ -1855,6 +1841,8 @@ final_mark_in_stw:;
                                                   HELIX_CYCLE_PIN_OLD_GROUP);
             helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, true,
                                                   HELIX_CYCLE_PIN_OLD_GROUP);
+            HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_GROUP,
+                                 HELIX_CSET_OLD, HELIX_CYCLE_PIN_OLD_GROUP);
             uint64_t fgT2 = dbgFg ? Time_current_nanos() : 0ULL;
 
             uint32_t deferredGroupReclaim = 0;

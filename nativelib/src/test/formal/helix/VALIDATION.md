@@ -37,14 +37,14 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 - **SIMD / MCA Gate (`scripts/check-helix-mca.sh`)**: Compiles the 7 hottest SIMD/SWAR/write-barrier kernels under `target/Debug/formal-runs/mca/`, verifies single-open/single-close MCA regions, hardware SIMD emission (ARM64 NEON; x86_64 SSE2 + AVX2), instruction-count budgets, and optional `llvm-mca` IPC/`Block RThroughput` floors.
 
 ### Layer 5 — Multi-Cycle Pacing & Grouping DES + Hypothesis Phase-Transition Gate
-- **Script**: `scripts/check-helix-pacing.py` (pins `HYPOTHESIS_STORAGE_DIRECTORY` under `target/Debug/formal-runs/hypothesis`, `database=None`).
+- **Script**: `scripts/check-helix-pacing.py` (pins `HYPOTHESIS_STORAGE_DIRECTORY` under `target/Debug/formal-runs/hypothesis`, `database=None`; compiles and calls production `HelixPolicy.c` + `HelixGrouping.c` directly via `ctypes` at `target/Debug/formal-runs/policy/libhelix_policy.{dylib,so}`, eliminating Python/C mirror drift).
 - **Gate A (Self-Tests)**: Catches broken no-headroom pacing, missing `recycledGapMisses < 4` escape, fixed-reserve `hysteresisFloor` overshoot, missing recycled-gap suppression, legacy `yCount == 0` `committed` denominator, missing mortality-aware cohort retention, and legacy uncapped-final-group / fixed-`groupSize` bimodal grouping omissions.
 - **Gate B (7 DES Scenarios)**: `8 MB .. 128 GB` adversarial multi-cycle workloads (`32M` survival jump `5% -> 75%`, `4G` http4s + mid-Phase-4 16 MB Humongous, `128G/64C` Pekko dynamic tenuring `2..8`, `16G` high-promo HOH grouping, `8M` VT pin-rescue recycled gaps + 4-miss escape, `64G` oscillating sawtooth + 32 MB Humongous, `16G` 4..32-group HOH expansion).
 - **Gate C (Hypothesis Stateful Fuzzer)**: `RuleBasedStateMachine` across `32 MB .. 128 GB` (including fixed-cap & custom G1 `minYoungRatio`/`maxYoungRatio` bounds) asserting region conservation, tenuring bounds, grouping feasibility (including strict `<= 256 MiB` per-group live-byte cap across ALL groups on `>= 2 GiB` heaps), `oldTriggerMinRegions <= committed - reserveR - 2`, zero proactive gap thrashing, zero unjustified Full-STW collapse (`<= 55%` live, `<= 25%` pinned), and non-vacuous coverage telemetry.
 
 ### Layer 6 — GenMC RC11 & ARMv8 DPOR Lock-Free Weak-Memory Verification
 - **Runner**: `scripts/check-helix-genmc.sh` (`REQUIRE_GENMC=1` fails closed in CI; auto-detects native `genmc` or Docker `genmc/genmc:latest`; wired as `[4c/5]` of `check-helix-formal.sh`).
-- **15 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
+- **18 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
   1. `span_queue_dpor.c` (Green Tea `spanQueueState` + `liveBitmap` + Dekker re-check)
   2. `two_gear_cursor_dpor.c` (Two-Gear monotonic CAS card cursor)
   3. `bitmap_materialize_dpor.c` (`bitmapState` exclusive materialization)
@@ -60,13 +60,17 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
   13. `assist_gate_dpor.c` (Mutator assist `seq_cst` Dekker gate close/drain vs concurrent assist entry & `phaseTornDown` isolation, plus RC11 `release`/`acquire` SB self-test)
   14. `stw_two_cycle_wake_dpor.c` (Two back-to-back STW cycles with wake-after-unlock `FUTEX_WAKE_PRIVATE` / `os_sync_wake_by_address_all` + `Admit` Dekker gate proving 0 lost wakeups and 0 premature Managed entries during STW #2)
   15. `lvb_slot_selfheal_dpor.c` (LVB CAS self-heal `OLD -> COPY` racing concurrent mutator store `NEW` + GC worker card scan + `oldLvbCopyQueue` To-Space payload visibility)
+  16. `active_pool_tlab_dpor.c` (Concurrent `HelixActiveRegionPool` stripe `r->top` / exhausted-region replacement strong-CAS + `allocBitmap` & `youngRegionBitmap` publication order vs observer)
+  17. `vt_handle_dirty_dpor.c` (`delimcc_oneshot` VT resume `release` store + re-park handle `H2` racing Carrier 2 L1 `specialBuf` compaction `acquire` load & Final-Mark `oldMarkScannedHandle` O(1) skip)
+  18. `worker_spin_park_dpor.c` (OWST spin-park-to-condvar `workerSignalEpoch`/`ttspActive` transition + `runningWorkersHint` join & shutdown zero-lost-wakeup / zero use-after-finish)
 
-### Layer 7 — Zero-Drift Direct-C, Mixed-Size & Whitebox Coverage-Fuzz Gates
+### Layer 7 — Zero-Drift Direct-C, Mixed-Size, Runtime Verifier & Whitebox Coverage-Fuzz Gates
 Directly check real production C11 source files and compiled Helix binaries (zero hand-copied mirror models; wired into `[4d/5]` of `scripts/check-helix-formal.sh`):
-- **Clang `-Wthread-safety` & OS Availability Gate (`scripts/check-helix-thread-safety.sh`)**: Gate A rejects 5 injected locking defects (`helix_cond_wait` unlocked, mutex leak, `HELIX_REQUIRES`, `HELIX_EXCLUDES`, `HELIX_GUARDED_BY`); Gate B audits all `gc/helix/*.c` TUs (wide + compressed) with `-Wall -Wextra -Wthread-safety -Werror` (plus `-Wunguarded-availability-new -mmacosx-version-min=10.13` on macOS). Also enforced by default inside `scripts/test-helix-c.sh`.
-- **CBMC Real-C Bit-Precise Formal Gate (`scripts/check-helix-cbmc.sh`, `nativelib/src/test/formal/helix/cbmc/`)**: directly compiles production `HelixGrouping.c` and `HelixAssist.c` with `cbmc --bounds-check --pointer-check --signed-overflow-check --undefined-shift-check` (Gate A negative self-test + Gate B `VERIFICATION SUCCESSFUL` proving strict 256 MiB per-group cap, stale `groupId` clearing, and overflow-free Young CSet/Reserve/OldTrigger math).
+- **Clang `-Wthread-safety` & OS Availability Gate (`scripts/check-helix-thread-safety.sh`)**: Gate A rejects 5 injected locking defects (`helix_cond_wait` unlocked, mutex leak, `HELIX_REQUIRES`, `HELIX_EXCLUDES`, `HELIX_GUARDED_BY`); Gate B audits all 21 `gc/helix/*.c` TUs (wide + compressed) with `-Wall -Wextra -Wthread-safety -Werror` (plus `-Wunguarded-availability-new -mmacosx-version-min=10.13` on macOS). Also enforced by default inside `scripts/test-helix-c.sh`.
+- **CBMC Real-C Bit-Precise Formal Gate (`scripts/check-helix-cbmc.sh`, `nativelib/src/test/formal/helix/cbmc/`)**: directly compiles production `HelixGrouping.c`, `HelixAssist.c`, and `HelixPolicy.c` with `cbmc --bounds-check --pointer-check --signed-overflow-check --undefined-shift-check` (Gate A negative self-test + Gate B `VERIFICATION SUCCESSFUL` proving strict 256 MiB per-group cap, stale `groupId` clearing, overflow-free Young CSet/Reserve/OldTrigger math, region shift, recycled-gap escape, hysteresis reachability, and dynamic tenuring bounds).
 - **`herd7` Mixed-Size ARMv8 Weak-Memory Gate (`scripts/check-helix-herd7.sh`, `nativelib/src/test/formal/helix/herd7/`)**: complements GenMC by verifying 1B mutator `STRB` dirty card marks vs 8B SWAR `LDR X` wide card scans under `herd7 -variant mixed` (Gate A `*_broken.litmus` -> `Sometimes`; Gate B `*_ok.litmus` -> `Never`).
 - **`libFuzzer` In-Process Whitebox State Machine Fuzzer (`scripts/check-helix-libfuzzer.sh`, `nativelib/src/test/formal/helix/fuzz/helix_state_fuzzer.c`)**: links real Helix GC runtime with `-fsanitize=fuzzer,address,undefined -DGC_ASSERTIONS` (Homebrew LLVM on macOS, Clang on Linux) in both wide and `--compressed` modes strictly inside `target/Debug/formal-runs/libfuzzer/`.
+- **Opt-In Runtime Verifier, Quarantine Ring & Micro-Chaos (`HelixVerify.{h,c}`, `[Test 56]`)**: `GC_HELIX_VERIFY=1` full-phase STW graph/card/bitmap/copier/`OLD_LEAF`/`specialOldPrefix` invariant checker (exempt from `< 1.0 ms` STW gate when enabled), `GC_HELIX_QUARANTINE=0..16` + `GC_HELIX_QUARANTINE_PROT=1` FIFO `0xDD`/`PROT_NONE` region quarantine ring, `GC_HELIX_STRESS_EVAC=1` deterministic high-frequency evacuation, and `GC_HELIX_RACE_JITTER=1` (`HELIX_RACE_POINT`) micro-chaos yields for TSan/ASan.
 
 ---
 
@@ -81,7 +85,7 @@ REQUIRE_GENMC=1 ./scripts/check-helix-formal.sh --quick   # fast full-stack gate
 ./scripts/check-helix-pacing.py                           # Layer 5 full 150-trace DES + Hypothesis
 ./scripts/check-helix-roofline.py                         # Layer 4 Roofline + host offsetof isolation
 ./scripts/check-helix-mca.sh                              # Layer 4 SIMD / instruction budget + llvm-mca
-REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh            # Layer 6 all 15 RC11 + ARMv8 DPOR kernels
+REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh            # Layer 6 all 18 RC11 + ARMv8 DPOR kernels
 ./scripts/check-helix-thread-safety.sh                    # Layer 7 Clang -Wthread-safety + OS availability gate
 REQUIRE_CBMC=1 ./scripts/check-helix-cbmc.sh              # Layer 7 CBMC real-C bit-precise proofs
 REQUIRE_HERD7=1 ./scripts/check-helix-herd7.sh            # Layer 7 herd7 mixed-size ARMv8 card-table proofs

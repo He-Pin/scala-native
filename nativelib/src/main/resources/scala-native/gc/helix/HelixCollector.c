@@ -2,6 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixCollectorInternal.h"
+#include "HelixVerify.h"
 
 // Per-worker thread-local PLABs for GC worker evacuation (per-age Young
 // Survivor PLABs prevent age-0 <-> age-1+ eviction ping-pong).
@@ -1428,6 +1429,14 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     if (effectiveOldTrigger > committed)
         effectiveOldTrigger = committed;
     bool needOld = oldR >= effectiveOldTrigger;
+    if (UNLIKELY(
+            !needOld &&
+            atomic_load_explicit(&heap->stressEvacEnabled,
+                                 memory_order_relaxed) &&
+            oldR >= 4U &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
+        needOld = true;
+    }
     // If all Young regions are pinned (zero evacuable Young) and free space is
     // exhausted near max heap (`consecutiveYoungSkips > 0`), escalate to Old GC
     // at most once per completed Old cycle so promoted Old garbage is reclaimed
