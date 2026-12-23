@@ -94,6 +94,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
     "$ROOT/docs/stack_frame_slice/StackMapAdapter.c"
     "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
     "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccOneshot.c"
+    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccMultishot.c"
   )
 fi
 

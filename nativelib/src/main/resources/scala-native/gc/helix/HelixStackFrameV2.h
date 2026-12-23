@@ -18,6 +18,7 @@
 #include "StackMapAdapter.h"
 #include "CfiCsrExtractor.h"
 #include "HelixDelimccOneshot.h"
+#include "HelixDelimccMultishot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -149,6 +150,29 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
                                         void *stackBottom, void *returnIP,
                                         void *guardPage, size_t guardPageSize);
 void scalanative_helix_oneshot_sfs_resume(void *sfs);
+
+/* Walk an inline-payload multi-shot continuation StackFrameSlice in STW
+ * (read-only when relocate == false, relocating when relocate == true).
+ * Fails closed (returns false) on missing stackmap, unverified/non-inline
+ * layout, SFS_LOOKUP_UNKNOWN, REFMAP_ERR_FORMAT, unsupported narrow slots, or
+ * active resume-copy guard (SFS_ERR_BUSY). */
+bool HelixStackFrameV2_WalkMultishotSliceSTW(
+    const HelixStackFrameV2State *st, StackFrameSlice *slice, bool relocate,
+    HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
+    HelixSfv2WalkResult *outResult);
+
+/* Thin C hooks exported to delimcc_multishot.c (zero extra -I paths needed).
+ * All CSR byte offsets match delimcc/setjmp.S for x86_64 SysV and AArch64
+ * non-Windows. */
+size_t scalanative_helix_multishot_sfs_payload_offset(void);
+size_t scalanative_helix_multishot_sfs_buffer_size(size_t stackSize);
+bool scalanative_helix_multishot_sfs_capture(
+    void *sfs, const void *payload, size_t stackSize,
+    const void *jmpbuf, size_t jmpbufSize);
+bool scalanative_helix_multishot_sfs_begin_resume_copy(
+    void *sfs, const void **outPayload,
+    const void *origJmpbuf, void *outJmpbuf, size_t jmpbufSize);
+void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs);
 
 #ifdef __cplusplus
 }

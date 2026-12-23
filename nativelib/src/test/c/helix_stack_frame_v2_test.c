@@ -8,6 +8,8 @@
  */
 
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -987,6 +989,382 @@ static void test_stage2_oneshot_10k_parked_vts_stress(void) {
            NUM_VTS, elapsedMs);
 }
 
+/* ============================================================================
+ * Stage 3: Multi-shot continuation inline-payload & mutual exclusion tests
+ * ============================================================================ */
+
+#if !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+
+#if defined(__x86_64__)
+#define TEST_MS_JMPBUF_SIZE 72U
+#define TEST_MS_PC_OFF      0U
+#define TEST_MS_CSR0_OFF    8U   /* rbx */
+#define TEST_MS_CSR1_OFF    24U  /* rbp */
+#else
+#define TEST_MS_JMPBUF_SIZE 192U
+#define TEST_MS_PC_OFF      96U
+#define TEST_MS_CSR0_OFF    8U   /* x19 */
+#define TEST_MS_CSR1_OFF    16U  /* x20 */
+#endif
+
+static void test_stage3_multishot_inline_reloc_and_csr_writeback(void) {
+    /* Synthetic stackmap with a single managed frame at 0x401000 (frameSize=64,
+     * one direct heap slot at SP+16). */
+    Buf sm;
+    memset(&sm, 0, sizeof(sm));
+    bufU8(&sm, 3); bufU8(&sm, 0); bufU16(&sm, 0);
+    bufU32(&sm, 1); /* numFunctions */
+    bufU32(&sm, 0); /* numConstants */
+    bufU32(&sm, 1); /* numRecords */
+    bufU64(&sm, 0x400F00ULL);
+    bufU64(&sm, 64ULL);
+    bufU64(&sm, 1ULL);
+    bufU64(&sm, 100ULL);
+    bufU32(&sm, 0x100U); /* runtimeIP = 0x401000 */
+    bufU16(&sm, 0);
+    bufU16(&sm, 5); /* 3 CC + 1 base + 1 derived */
+    bufWriteLoc(&sm, SMV2_LOC_CONSTANT, 0, 0);
+    bufWriteLoc(&sm, SMV2_LOC_CONSTANT, 0, 0);
+    bufWriteLoc(&sm, SMV2_LOC_CONSTANT, 0, 0);
+    bufWriteLoc(&sm, SMV2_LOC_INDIRECT, 7, 16);
+    bufWriteLoc(&sm, SMV2_LOC_INDIRECT, 7, 16);
+    bufAlign8(&sm);
+    bufU16(&sm, 0); /* numLiveOuts */
+    bufAlign8(&sm);
+
+    HelixStackFrameV2State st;
+    assert(HelixStackFrameV2_InitFromBuffers(&st, sm.data, sm.len, NULL, 0, 0,
+                                             0, CFI_ARCH_HOST));
+    free(sm.data);
+
+    size_t payOff = scalanative_helix_multishot_sfs_payload_offset();
+    assert(payOff >= sizeof(StackFrameSlice) && (payOff % 16U) == 0U);
+    size_t bufSize = scalanative_helix_multishot_sfs_buffer_size(64U);
+    assert(bufSize == payOff + 64U);
+
+    uint8_t *blob1 = (uint8_t *)calloc(1, bufSize);
+    uint8_t *blob2 = (uint8_t *)calloc(1, bufSize);
+    assert(blob1 != NULL && blob2 != NULL);
+
+    uintptr_t origRoot = 0xCAFE00001000ULL;
+    uintptr_t relocatedRoot = 0xBEEF00002000ULL;
+    memcpy(blob1 + payOff + 16U, &origRoot, sizeof(origRoot));
+
+    uint8_t origJmpbuf[TEST_MS_JMPBUF_SIZE];
+    memset(origJmpbuf, 0, sizeof(origJmpbuf));
+    uintptr_t resumeIP = 0x401000ULL;
+    uintptr_t csr0Heap = 0xCAFE00003000ULL;
+    uintptr_t csr1Stack = 0x00007FFF00001111ULL;
+    memcpy(origJmpbuf + TEST_MS_PC_OFF, &resumeIP, sizeof(resumeIP));
+    memcpy(origJmpbuf + TEST_MS_CSR0_OFF, &csr0Heap, sizeof(csr0Heap));
+    memcpy(origJmpbuf + TEST_MS_CSR1_OFF, &csr1Stack, sizeof(csr1Stack));
+
+    assert(scalanative_helix_multishot_sfs_capture(
+        blob1, blob1 + payOff, 64U, origJmpbuf, sizeof(origJmpbuf)));
+
+    /* Simulate Helix moving the entire contiguous BlobArray to blob2 with
+     * zero internal pointer fixup. */
+    memcpy(blob2, blob1, bufSize);
+    memset(blob1, 0xDD, bufSize);
+    free(blob1);
+
+    StackFrameSlice *moved = (StackFrameSlice *)blob2;
+    assert((moved->flags & SFS_FLAG_INLINE_PAYLOAD) != 0U);
+    assert(StackFrameSlice_PayloadBase(moved) == (uintptr_t)(blob2 + payOff));
+
+    /* Walk relocated BlobArray via Stage 3 bridge. */
+    TestWalkCtx wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    HelixSfv2WalkResult res;
+    assert(HelixStackFrameV2_WalkMultishotSliceSTW(
+        &st, moved, true, testSlotFn, testFallbackFn, &wctx, &res));
+    assert(res.status == REFMAP_OK && res.framesWalked == 1U);
+    assert(wctx.directCount == 1 && wctx.fbCount == 0);
+    assert(wctx.directSlots[0] == (void **)(blob2 + payOff + 16U));
+
+    /* Update stack slot and topRegSaveSlots[0] (simulating GC relocation). */
+    memcpy(blob2 + payOff + 16U, &relocatedRoot, sizeof(relocatedRoot));
+    uintptr_t movedCsr0 = 0xBEEF00004000ULL;
+    moved->topRegSaveSlots[0] = movedCsr0;
+
+    /* Second walk on moved BlobArray must stay intact and observe relocatedRoot. */
+    memset(&wctx, 0, sizeof(wctx));
+    assert(HelixStackFrameV2_WalkMultishotSliceSTW(
+        &st, moved, false, testSlotFn, testFallbackFn, &wctx, &res));
+    assert(res.status == REFMAP_OK && res.framesWalked == 1U);
+    uintptr_t gotSlot = 0;
+    memcpy(&gotSlot, wctx.directSlots[0], sizeof(gotSlot));
+    assert(gotSlot == relocatedRoot);
+
+    /* BeginResumeCopy must write back relocated CSR0 while preserving the
+     * jmpbuf_fix()-rebased stack pointer in CSR1 (untouched by GC). */
+    uint8_t returnBuf[TEST_MS_JMPBUF_SIZE];
+    memcpy(returnBuf, origJmpbuf, sizeof(returnBuf));
+    uintptr_t rebasedCsr1 = 0x00007FFF00009999ULL;
+    memcpy(returnBuf + TEST_MS_CSR1_OFF, &rebasedCsr1, sizeof(rebasedCsr1));
+
+    const void *livePayload = NULL;
+    assert(scalanative_helix_multishot_sfs_begin_resume_copy(
+        moved, &livePayload, origJmpbuf, returnBuf, sizeof(returnBuf)));
+    assert(livePayload == (const void *)(blob2 + payOff));
+    uintptr_t gotCsr0 = 0, gotCsr1 = 0;
+    memcpy(&gotCsr0, returnBuf + TEST_MS_CSR0_OFF, sizeof(gotCsr0));
+    memcpy(&gotCsr1, returnBuf + TEST_MS_CSR1_OFF, sizeof(gotCsr1));
+    assert(gotCsr0 == movedCsr0);
+    assert(gotCsr1 == rebasedCsr1);
+    scalanative_helix_multishot_sfs_end_resume_copy(moved);
+    assert((moved->flags & HELIX_MS_COPY_MASK) == 0U);
+
+    free(blob2);
+    HelixStackFrameV2_Destroy(&st);
+    printf("[PASS] test_stage3_multishot_inline_reloc_and_csr_writeback\n");
+}
+
+typedef struct MsRaceCtx {
+    HelixStackFrameV2State *st;
+    StackFrameSlice *slice;
+    size_t payOff;
+    _Atomic(int) stop;
+    _Atomic(uint64_t) readerOk;
+    _Atomic(uint64_t) gcOk;
+    _Atomic(uint64_t) gcBusy;
+    _Atomic(uint64_t) tears;
+} MsRaceCtx;
+
+static void *msRaceReaderThread(void *arg) {
+    MsRaceCtx *rc = (MsRaceCtx *)arg;
+    uint8_t dst[64];
+    for (int i = 0; i < 4000; ++i) {
+        const void *livePayload = NULL;
+        if (scalanative_helix_multishot_sfs_begin_resume_copy(
+                rc->slice, &livePayload, NULL, NULL, 0U)) {
+            memcpy(dst, livePayload, sizeof(dst));
+            uint64_t w0 = 0, w1 = 0;
+            memcpy(&w0, dst + 16U, sizeof(w0));
+            memcpy(&w1, dst + 24U, sizeof(w1));
+            if (w0 != w1) {
+                atomic_fetch_add_explicit(&rc->tears, 1, memory_order_relaxed);
+            }
+            scalanative_helix_multishot_sfs_end_resume_copy(rc->slice);
+            atomic_fetch_add_explicit(&rc->readerOk, 1, memory_order_relaxed);
+        }
+    }
+    atomic_store_explicit(&rc->stop, 1, memory_order_release);
+    return NULL;
+}
+
+static void msRaceMutateSlot(void *slotPtr, int32_t location, bool isNarrow,
+                             bool isReg, void *rawCtx) {
+    (void)location; (void)isNarrow; (void)isReg; (void)rawCtx;
+    if (slotPtr != NULL) {
+        assert(!isReg);
+        uintptr_t v = 0;
+        memcpy(&v, slotPtr, sizeof(v));
+        v += 1U;
+        memcpy(slotPtr, &v, sizeof(v));
+        uintptr_t *nextWord = (uintptr_t *)((uint8_t *)slotPtr + 8U);
+        memcpy(nextWord, &v, sizeof(v));
+    }
+}
+
+static void *msRaceGcThread(void *arg) {
+    MsRaceCtx *rc = (MsRaceCtx *)arg;
+    while (!atomic_load_explicit(&rc->stop, memory_order_acquire)) {
+        uint32_t walked = 0U;
+        int status = HelixDelimccMultishot_WalkConcurrent(
+            rc->slice, rc->st->smIndex.pool, rc->st->smIndex.poolSize,
+            StackMapV2_Lookup, (void *)&rc->st->smIndex, NULL, NULL,
+            REFMAP_WALK_RELOCATE, msRaceMutateSlot, NULL, NULL, &walked);
+        if (status == REFMAP_OK) {
+            atomic_fetch_add_explicit(&rc->gcOk, 1, memory_order_relaxed);
+        } else if (status == SFS_ERR_BUSY) {
+            atomic_fetch_add_explicit(&rc->gcBusy, 1, memory_order_relaxed);
+        } else {
+            assert(0 && "unexpected status in WalkConcurrent");
+        }
+    }
+    return NULL;
+}
+
+static void test_stage3_multishot_concurrent_copy_guard(void) {
+    Buf sm;
+    memset(&sm, 0, sizeof(sm));
+    bufU8(&sm, 3); bufU8(&sm, 0); bufU16(&sm, 0);
+    bufU32(&sm, 1); bufU32(&sm, 0); bufU32(&sm, 1);
+    bufU64(&sm, 0x500F00ULL);
+    bufU64(&sm, 64ULL);
+    bufU64(&sm, 1ULL);
+    bufU64(&sm, 200ULL);
+    bufU32(&sm, 0x100U); /* 0x501000 */
+    bufU16(&sm, 0);
+    bufU16(&sm, 5); /* 3 CC + 1 base + 1 derived */
+    bufWriteLoc(&sm, SMV2_LOC_CONSTANT, 0, 0);
+    bufWriteLoc(&sm, SMV2_LOC_CONSTANT, 0, 0);
+    bufWriteLoc(&sm, SMV2_LOC_CONSTANT, 0, 0);
+    bufWriteLoc(&sm, SMV2_LOC_INDIRECT, 7, 16);
+    bufWriteLoc(&sm, SMV2_LOC_INDIRECT, 7, 16);
+    bufAlign8(&sm);
+    bufU16(&sm, 0); /* numLiveOuts */
+    bufAlign8(&sm);
+
+    HelixStackFrameV2State st;
+    assert(HelixStackFrameV2_InitFromBuffers(&st, sm.data, sm.len, NULL, 0, 0,
+                                             0, CFI_ARCH_HOST));
+    free(sm.data);
+
+    size_t payOff = scalanative_helix_multishot_sfs_payload_offset();
+    size_t bufSize = scalanative_helix_multishot_sfs_buffer_size(64U);
+    uint8_t *blob = (uint8_t *)calloc(1, bufSize);
+    assert(blob != NULL);
+
+    uint64_t initVal = 0x1000ULL;
+    memcpy(blob + payOff + 16U, &initVal, sizeof(initVal));
+    memcpy(blob + payOff + 24U, &initVal, sizeof(initVal));
+
+    uint8_t jb[TEST_MS_JMPBUF_SIZE];
+    memset(jb, 0, sizeof(jb));
+    uintptr_t ip = 0x501000ULL;
+    memcpy(jb + TEST_MS_PC_OFF, &ip, sizeof(ip));
+    assert(scalanative_helix_multishot_sfs_capture(
+        blob, blob + payOff, 64U, jb, sizeof(jb)));
+
+    StackFrameSlice *slice = (StackFrameSlice *)blob;
+
+    /* Deterministic check: active resume-copy guard blocks RelocateSTW and
+     * WalkConcurrent(REFMAP_WALK_RELOCATE) with SFS_ERR_BUSY. */
+    const void *lp = NULL;
+    assert(scalanative_helix_multishot_sfs_begin_resume_copy(
+        slice, &lp, NULL, NULL, 0U));
+    assert((slice->flags & HELIX_MS_COPY_MASK) == HELIX_MS_COPY_ONE);
+    uint32_t walked = 0U;
+    assert(HelixDelimccMultishot_RelocateSTW(
+               slice, st.smIndex.pool, st.smIndex.poolSize,
+               StackMapV2_Lookup, (void *)&st.smIndex, NULL, NULL,
+               msRaceMutateSlot, NULL, NULL, &walked) == SFS_ERR_BUSY);
+    assert(HelixDelimccMultishot_WalkConcurrent(
+               slice, st.smIndex.pool, st.smIndex.poolSize,
+               StackMapV2_Lookup, (void *)&st.smIndex, NULL, NULL,
+               REFMAP_WALK_RELOCATE, msRaceMutateSlot, NULL, NULL,
+               &walked) == SFS_ERR_BUSY);
+    scalanative_helix_multishot_sfs_end_resume_copy(slice);
+    assert((slice->flags & HELIX_MS_COPY_MASK) == 0U);
+
+    /* Concurrent pthread stress under ASan/UBSan. */
+    MsRaceCtx rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.st = &st;
+    rc.slice = slice;
+    rc.payOff = payOff;
+    pthread_t tReader, tGc;
+    assert(pthread_create(&tGc, NULL, msRaceGcThread, &rc) == 0);
+    assert(pthread_create(&tReader, NULL, msRaceReaderThread, &rc) == 0);
+    assert(pthread_join(tReader, NULL) == 0);
+    assert(pthread_join(tGc, NULL) == 0);
+
+    assert(atomic_load(&rc.tears) == 0U);
+    assert(atomic_load(&rc.readerOk) == 4000U);
+    assert(atomic_load(&rc.gcOk) > 0U || atomic_load(&rc.gcBusy) > 0U);
+
+    free(blob);
+    HelixStackFrameV2_Destroy(&st);
+    printf("[PASS] test_stage3_multishot_concurrent_copy_guard "
+           "(readers=%llu gcOk=%llu gcBusy=%llu tears=0)\n",
+           (unsigned long long)atomic_load(&rc.readerOk),
+           (unsigned long long)atomic_load(&rc.gcOk),
+           (unsigned long long)atomic_load(&rc.gcBusy));
+}
+
+static void test_stage3_multishot_fail_closed(void) {
+    /* Encode a ReferenceMap entry with REFMAP_FLAG_NARROW_SLOTS (1 slot at +16). */
+    int32_t slotOffs[1] = {16};
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.flags = REFMAP_FLAG_NARROW_SLOTS;
+    raw.directStackCount = 1;
+    raw.directStackOffsetsBytes = slotOffs;
+
+    uint8_t scratch[256];
+    uint8_t pool[64];
+    uint32_t poolBytes = 0;
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolBytes) == REFMAP_OK);
+
+    HelixStackFrameV2State st;
+    memset(&st, 0, sizeof(st));
+    st.initialized = true;
+    st.smReady = true;
+    st.smIndex.pool = (uint8_t *)malloc(poolBytes);
+    assert(st.smIndex.pool != NULL);
+    memcpy(st.smIndex.pool, pool, poolBytes);
+    st.smIndex.poolSize = poolBytes;
+    st.smIndex.count = 1;
+    st.smIndex.pcs = (uintptr_t *)malloc(sizeof(uintptr_t));
+    st.smIndex.frames = (SafepointFrameInfo *)calloc(1, sizeof(SafepointFrameInfo));
+    assert(st.smIndex.pcs != NULL && st.smIndex.frames != NULL);
+    st.smIndex.pcs[0] = 0x601000ULL;
+    st.smIndex.frames[0].mapOffset = 0U;
+    st.smIndex.frames[0].frameSizeBytes = 64U;
+    st.smIndex.frames[0].callerSpDeltaBytes = 72U;
+    st.smIndex.frames[0].returnAddrOffset = 64;
+
+    size_t payOff = scalanative_helix_multishot_sfs_payload_offset();
+    size_t bufSize = scalanative_helix_multishot_sfs_buffer_size(64U);
+    uint8_t *blob = (uint8_t *)calloc(1, bufSize);
+    assert(blob != NULL);
+
+    /* Unpublished slice fails closed. */
+    TestWalkCtx wctx;
+    HelixSfv2WalkResult res;
+    memset(&wctx, 0, sizeof(wctx));
+    assert(!HelixStackFrameV2_WalkMultishotSliceSTW(
+        &st, (StackFrameSlice *)blob, false, testSlotFn, testFallbackFn, &wctx,
+        &res));
+
+    /* Capture with narrow slot IP -> WalkMultishotSliceSTW fails closed with
+     * REFMAP_ERR_FORMAT. */
+    uint8_t jb[TEST_MS_JMPBUF_SIZE];
+    memset(jb, 0, sizeof(jb));
+    uintptr_t narrowIP = 0x601000ULL;
+    memcpy(jb + TEST_MS_PC_OFF, &narrowIP, sizeof(narrowIP));
+    assert(scalanative_helix_multishot_sfs_capture(
+        blob, blob + payOff, 64U, jb, sizeof(jb)));
+    memset(&wctx, 0, sizeof(wctx));
+    assert(!HelixStackFrameV2_WalkMultishotSliceSTW(
+        &st, (StackFrameSlice *)blob, false, testSlotFn, testFallbackFn, &wctx,
+        &res));
+    assert(res.status == REFMAP_ERR_FORMAT && res.fellBack);
+    assert(wctx.directCount == 0);
+
+    /* Non-inline slice header (flag cleared) fails closed. */
+    StackFrameSlice *slice = (StackFrameSlice *)blob;
+    slice->flags &= ~SFS_FLAG_INLINE_PAYLOAD;
+    memset(&wctx, 0, sizeof(wctx));
+    assert(!HelixStackFrameV2_WalkMultishotSliceSTW(
+        &st, slice, false, testSlotFn, testFallbackFn, &wctx, &res));
+    slice->flags |= SFS_FLAG_INLINE_PAYLOAD;
+
+    /* Missing stackmap IP (SFS_LOOKUP_UNKNOWN) fails closed. */
+    slice->ip = 0x77770000ULL;
+    memset(&wctx, 0, sizeof(wctx));
+    assert(!HelixStackFrameV2_WalkMultishotSliceSTW(
+        &st, slice, false, testSlotFn, testFallbackFn, &wctx, &res));
+    assert(res.status == REFMAP_ERR_UNKNOWN_IP && res.fellBack);
+
+    /* Missing / unready state fails closed. */
+    HelixStackFrameV2State emptySt;
+    memset(&emptySt, 0, sizeof(emptySt));
+    memset(&wctx, 0, sizeof(wctx));
+    assert(!HelixStackFrameV2_WalkMultishotSliceSTW(
+        &emptySt, slice, false, testSlotFn, testFallbackFn, &wctx, &res));
+
+    free(blob);
+    HelixStackFrameV2_Destroy(&st);
+    printf("[PASS] test_stage3_multishot_fail_closed\n");
+}
+#endif
+
 int main(void) {
     test_fail_closed_missing_inputs();
     test_missing_eh_frame_falls_back();
@@ -1000,6 +1378,12 @@ int main(void) {
     test_stage2_oneshot_guard_page_skip();
     test_stage2_oneshot_unpublished_and_narrow_fail_closed();
     test_stage2_oneshot_10k_parked_vts_stress();
-    printf("ALL HelixStackFrameV2 Stage 1+2 tests PASSED\n");
+#if !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+    test_stage3_multishot_inline_reloc_and_csr_writeback();
+    test_stage3_multishot_concurrent_copy_guard();
+    test_stage3_multishot_fail_closed();
+#endif
+    printf("ALL HelixStackFrameV2 Stage 1+2+3 tests PASSED\n");
     return 0;
 }

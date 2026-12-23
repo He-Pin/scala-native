@@ -601,6 +601,69 @@ bool scalanative_helix_oneshot_sfs_scan(
     }
     return false;
 }
+
+/* Rollback contract: on failure, snapshot rollback restores state only for
+ * non-relocating precise scans (`!relocate && scan == HelixRoots_DynamicRootScanAdapter`:
+ * `preciseOut->count`, `spPreciseDeferred`, `spPrecisePinned`) and
+ * `SpecialScanCtx` counters (`scannedAnyRange`, `hitYoungGen`, `scannedBytes`).
+ * Any custom or relocating walk must treat partial callbacks as
+ * monotonic/idempotent. */
+bool scalanative_helix_multishot_sfs_scan(
+    void *sfs, bool relocate,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx) {
+    if (sfs == NULL || scan == NULL || ctx == NULL || !g_sfv2Enabled ||
+        !g_sfv2Ready) {
+        return false;
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((flags & SFS_FLAG_INLINE_PAYLOAD) == 0U ||
+        !StackFrameSlice_ShouldWalk(slice)) {
+        return false;
+    }
+    if (!relocate && scan == HelixRoots_DynamicRootScanAdapter) {
+        HelixRootScanCtx *rootCtx = (HelixRootScanCtx *)ctx;
+        size_t snapPreciseCount =
+            (rootCtx->preciseOut != NULL) ? rootCtx->preciseOut->count : 0;
+        size_t snapDeferred = rootCtx->spPreciseDeferred;
+        size_t snapPinned = rootCtx->spPrecisePinned;
+        HelixSfv2WalkResult res;
+        if (HelixStackFrameV2_WalkMultishotSliceSTW(
+                &g_sfv2State, slice, false, helixSfv2SlotCb,
+                helixSfv2FallbackCb, rootCtx, &res)) {
+            return true;
+        }
+        if (rootCtx->preciseOut != NULL) {
+            rootCtx->preciseOut->count = snapPreciseCount;
+        }
+        rootCtx->spPreciseDeferred = snapDeferred;
+        rootCtx->spPrecisePinned = snapPinned;
+        return false;
+    }
+    HelixSfv2RangeScanCtx rctx;
+    rctx.scan = scan;
+    rctx.ctx = ctx;
+    rctx.isSpecialScan = (scan == helix_scanSpecialConservativeRange);
+    SpecialScanCtx *sctx = rctx.isSpecialScan ? (SpecialScanCtx *)ctx : NULL;
+    bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
+    bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
+    uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
+    HelixSfv2WalkResult res;
+    if (HelixStackFrameV2_WalkMultishotSliceSTW(
+            &g_sfv2State, slice, relocate, helixSfv2RangeSlotCb,
+            helixSfv2RangeFallbackCb, &rctx, &res)) {
+        if (sctx != NULL) {
+            sctx->scannedAnyRange = true;
+        }
+        return true;
+    }
+    if (sctx != NULL) {
+        sctx->scannedAnyRange = snapScannedAny;
+        sctx->hitYoungGen = snapHitYoung;
+        sctx->scannedBytes = snapScannedBytes;
+    }
+    return false;
+}
 #endif
 
 NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,

@@ -2,6 +2,20 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 extern void scalanative_helix_on_stack_switch(void);
 #endif
+#if defined(SCALANATIVE_GC_HELIX) && defined(SCALANATIVE_HELIX_STACKFRAME_V2) &&     !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&                             (defined(__x86_64__) || defined(__aarch64__))
+#define HELIX_MULTISHOT_SFV2 1
+#include <stddef.h>
+#include <stdbool.h>
+extern size_t scalanative_helix_multishot_sfs_payload_offset(void);
+extern size_t scalanative_helix_multishot_sfs_buffer_size(size_t stack_size);
+extern bool scalanative_helix_multishot_sfs_capture(
+    void *sfs, const void *payload, size_t stack_size,
+    const void *jmpbuf, size_t jmpbuf_size);
+extern bool scalanative_helix_multishot_sfs_begin_resume_copy(
+    void *sfs, const void **out_payload,
+    const void *orig_jmpbuf, void *out_jmpbuf, size_t jmpbuf_size);
+extern void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs);
+#endif
 // Multi-shot delimited continuations: captured stack fragments are copied
 // out on suspend and copied back, possibly to another address, on resume.
 #if defined(SCALANATIVE_COMPILE_ALWAYS) ||                                     \
@@ -389,8 +403,30 @@ struct Continuation {
      * heap_stack_fragment via continuation_alloc_fn (non-moving GC). */
     void *alloc_arg;
 
+#ifdef HELIX_MULTISHOT_SFV2
+    /* Byte offsets from `continuation` for inline SFS_FLAG_INLINE_PAYLOAD
+     * header and copied stack payload inside the movable BlobArray. Zero when
+     * inactive (falls back to `stack[]`). */
+    size_t helix_sfs_offset;
+    size_t helix_sfs_payload_offset;
+#endif
+
     char stack[];
 };
+
+#ifdef HELIX_MULTISHOT_SFV2
+static inline void *continuation_sfs_ptr(const Continuation *c) {
+    return (c->helix_sfs_offset != 0U)
+               ? (void *)((uintptr_t)c + c->helix_sfs_offset)
+               : NULL;
+}
+
+static inline char *continuation_payload_ptr(const Continuation *c) {
+    return (c->helix_sfs_payload_offset != 0U)
+               ? (char *)((uintptr_t)c + c->helix_sfs_payload_offset)
+               : (char *)c->stack;
+}
+#endif
 
 static inline int
 continuation_contains_stack_address(const Continuation *continuation,
@@ -559,15 +595,38 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     }
     ptrdiff_t stack_size = (ptrdiff_t)(stack_btm_addr - stack_top_addr);
     // set up the continuation
+#ifdef HELIX_MULTISHOT_SFV2
+    size_t sfs_hdr_offset = (offsetof(Continuation, stack) + 15U) & ~(size_t)15U;
+    size_t sfs_pay_rel = scalanative_helix_multishot_sfs_payload_offset();
+    size_t sfs_buf_size =
+        (stack_size > 0 && sfs_pay_rel != 0U)
+            ? scalanative_helix_multishot_sfs_buffer_size((size_t)stack_size)
+            : 0U;
+    size_t alloc_bytes = (sfs_buf_size != 0U)
+                             ? (sfs_hdr_offset + sfs_buf_size)
+                             : (sizeof(Continuation) + (size_t)stack_size);
+    Continuation *continuation =
+        continuation_alloc_fn((unsigned long)alloc_bytes,
+                              (void *)suspend_alloc_arg);
+    continuation->helix_sfs_offset = 0U;
+    continuation->helix_sfs_payload_offset =
+        (sfs_buf_size != 0U) ? (sfs_hdr_offset + sfs_pay_rel) : 0U;
+#else
     Continuation *continuation = continuation_alloc_fn(
         sizeof(Continuation) + stack_size, (void *)suspend_alloc_arg);
+#endif
     continuation->stack_top = stack_top;
     continuation->handlers = head;
     continuation->size = stack_size;
     continuation->heap_stack_fragment = NULL;
     continuation->heap_fragment_alloc_size = 0;
     continuation->alloc_arg = (void *)suspend_alloc_arg;
+#ifdef HELIX_MULTISHOT_SFV2
+    memcpy(continuation_payload_ptr(continuation), continuation->stack_top,
+           continuation->size);
+#else
     memcpy(continuation->stack, continuation->stack_top, continuation->size);
+#endif
 
     // set up return value slot
     volatile void *ret_val = NULL;
@@ -575,6 +634,17 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
 
     // we will be back...
     if (_lh_setjmp(continuation->buf) == 0) {
+#ifdef HELIX_MULTISHOT_SFV2
+        if (sfs_buf_size != 0U) {
+            void *ms_sfs = (void *)((uintptr_t)continuation + sfs_hdr_offset);
+            if (scalanative_helix_multishot_sfs_capture(
+                    ms_sfs, continuation_payload_ptr(continuation),
+                    (size_t)continuation->size, continuation->buf,
+                    ASM_JMPBUF_SIZE)) {
+                continuation->helix_sfs_offset = sfs_hdr_offset;
+            }
+        }
+#endif
         /*
          * Execute the suspend callback with the captured boundary chain
          * temporarily reinstalled. This allows nested suspend points in the
@@ -936,7 +1006,31 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
     // copy and fix the remaining information in the continuation
     new_return_slot = (void **)fixed_addr_clamped(continuation->return_slot);
     // install the memory
+#ifdef HELIX_MULTISHOT_SFV2
+    {
+        const void *src_payload = continuation_payload_ptr(continuation);
+        void *ms_sfs = continuation_sfs_ptr(continuation);
+        bool ms_copy_guarded = false;
+        if (ms_sfs != NULL) {
+            ms_copy_guarded = scalanative_helix_multishot_sfs_begin_resume_copy(
+                ms_sfs, &src_payload, continuation->buf, return_buf,
+                ASM_JMPBUF_SIZE);
+            if (!ms_copy_guarded) {
+                fprintf(stderr,
+                        "delimcc_multishot: failed to acquire resume-copy "
+                        "guard for active StackFrameSlice; aborting to avoid "
+                        "torn stack copy\n");
+                abort();
+            }
+        }
+        memcpy(target, src_payload, continuation->size);
+        if (ms_copy_guarded) {
+            scalanative_helix_multishot_sfs_end_resume_copy(ms_sfs);
+        }
+    }
+#else
     memcpy(target, continuation->stack, continuation->size);
+#endif
     /* Do not rewrite arbitrary stack words here.
      * Rewriting non-pointer values that happen to look like stack addresses can
      * corrupt frame data under heavy continuation churn. */

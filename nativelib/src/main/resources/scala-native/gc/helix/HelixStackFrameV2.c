@@ -16,6 +16,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sched.h>
+#endif
 
 static _Atomic(HelixSfv2VisitHandleChainFn) g_oneshotChainVisitor;
 
@@ -602,6 +605,254 @@ void scalanative_helix_oneshot_sfs_resume(void *sfs) {
             (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
                          HELIX_SFS_FLAG_DIRTY_OLD)));
     }
+}
+
+/* ============================================================================
+ * Stage 3: Multi-shot continuation inline-payload StackFrameSlice bridge
+ * Verified against nativelib/src/main/resources/scala-native/delimcc/setjmp.S
+ * ============================================================================ */
+
+#if !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&     (defined(__x86_64__) || defined(__aarch64__))
+#define HELIX_MS_HAVE_JMPBUF_LAYOUT 1
+#if defined(__x86_64__)
+/* x86_64 SysV lh_jmp_buf (72 bytes):
+ *   0: rip, 8: rbx, 16: rsp, 24: rbp, 32: r12, 40: r13, 48: r14, 56: r15. */
+#define HELIX_MS_JMPBUF_SIZE ((size_t)72U)
+#define HELIX_MS_JMPBUF_PC_OFFSET ((size_t)0U)
+#define HELIX_MS_CSR_COUNT 6U
+#define HELIX_MS_CSR_MASK ((uint16_t)0x003FU)
+static const size_t kHelixMsCsrOffsets[HELIX_MS_CSR_COUNT] = {
+    8U,  /* 0: rbx */
+    24U, /* 1: rbp */
+    32U, /* 2: r12 */
+    40U, /* 3: r13 */
+    48U, /* 4: r14 */
+    56U  /* 5: r15 */
+};
+#else
+/* AArch64 non-Windows lh_jmp_buf (192 bytes):
+ *   0: x18, 8..80: x19..x28, 88: x29(fp), 96: x30(lr), 104: sp.
+ * Exclude x30(lr) from topCsrValidMask so return address is never treated as a
+ * relocatable GC root. */
+#define HELIX_MS_JMPBUF_SIZE ((size_t)192U)
+#define HELIX_MS_JMPBUF_PC_OFFSET ((size_t)96U)
+#define HELIX_MS_CSR_COUNT 11U
+#define HELIX_MS_CSR_MASK ((uint16_t)0x07FFU)
+static const size_t kHelixMsCsrOffsets[HELIX_MS_CSR_COUNT] = {
+    8U,  /* 0: x19 */
+    16U, /* 1: x20 */
+    24U, /* 2: x21 */
+    32U, /* 3: x22 */
+    40U, /* 4: x23 */
+    48U, /* 5: x24 */
+    56U, /* 6: x25 */
+    64U, /* 7: x26 */
+    72U, /* 8: x27 */
+    80U, /* 9: x28 */
+    88U  /* 10: x29 (fp) */
+};
+#endif
+#else
+#define HELIX_MS_HAVE_JMPBUF_LAYOUT 0
+#endif
+
+typedef struct HelixMsLookupCtx {
+    const StackMapV2Index *smIndex;
+    bool sawUnknown;
+} HelixMsLookupCtx;
+
+static StackFrameLookupStatus helixMsStrictLookup(
+    uintptr_t strippedIP, SafepointFrameInfo *outInfo, void *rawCtx) {
+    HelixMsLookupCtx *lctx = (HelixMsLookupCtx *)rawCtx;
+    StackFrameLookupStatus status =
+        StackMapV2_Lookup(strippedIP, outInfo, (void *)lctx->smIndex);
+    if (status == SFS_LOOKUP_UNKNOWN) {
+        lctx->sawUnknown = true;
+    }
+    return status;
+}
+
+bool HelixStackFrameV2_WalkMultishotSliceSTW(
+    const HelixStackFrameV2State *st, StackFrameSlice *slice, bool relocate,
+    HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
+    HelixSfv2WalkResult *outResult) {
+    if (outResult != NULL) {
+        memset(outResult, 0, sizeof(*outResult));
+    }
+    if (st == NULL || !st->smReady || slice == NULL) {
+        return false;
+    }
+    uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((flags & SFS_FLAG_INLINE_PAYLOAD) == 0U ||
+        (flags & SFS_STATE_MASK) != SFS_STATE_PUBLISHED ||
+        !StackFrameSlice_ShouldWalk(slice)) {
+        return false;
+    }
+    uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+    uint32_t payloadSize = (uint32_t)SFS_LOAD_RELAXED(&slice->payloadSizeBytes);
+    uintptr_t payloadBase = StackFrameSlice_PayloadBase(slice);
+    if (ip == (uintptr_t)0U || payloadSize == 0U ||
+        payloadBase == (uintptr_t)0U) {
+        return false;
+    }
+
+    HelixSfv2WalkCtx wctx;
+    wctx.slotFn = slotFn;
+    wctx.fallbackFn = fallbackFn;
+    wctx.userCtx = ctx;
+    wctx.slotsVisited = 0;
+    wctx.fallbackFrames = 0;
+    wctx.fellBack = false;
+    wctx.sawUnsupportedNarrow = false;
+
+    HelixMsLookupCtx lctx;
+    lctx.smIndex = &st->smIndex;
+    lctx.sawUnknown = false;
+
+    uint32_t framesWalked = 0U;
+    int rc = relocate
+        ? HelixDelimccMultishot_RelocateSTW(
+              slice, st->smIndex.pool, st->smIndex.poolSize,
+              helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
+              helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx,
+              &framesWalked)
+        : HelixDelimccMultishot_ScanSTW(
+              slice, st->smIndex.pool, st->smIndex.poolSize,
+              helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
+              helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx,
+              &framesWalked);
+
+    if (wctx.sawUnsupportedNarrow) {
+        rc = REFMAP_ERR_FORMAT;
+        wctx.fellBack = true;
+    } else if (lctx.sawUnknown) {
+        rc = REFMAP_ERR_UNKNOWN_IP;
+        wctx.fellBack = true;
+    }
+    if (outResult != NULL) {
+        outResult->status = rc;
+        outResult->framesWalked = framesWalked;
+        outResult->slotsVisited = wctx.slotsVisited;
+        outResult->fallbackFrames = wctx.fallbackFrames;
+        outResult->fellBack = wctx.fellBack;
+    }
+    return (rc == REFMAP_OK);
+}
+
+size_t scalanative_helix_multishot_sfs_payload_offset(void) {
+    return HelixDelimccMultishot_PayloadOffset(0U);
+}
+
+size_t scalanative_helix_multishot_sfs_buffer_size(size_t stackSize) {
+    if (stackSize == 0U || stackSize > (size_t)UINT32_MAX) {
+        return 0U;
+    }
+    return HelixDelimccMultishot_CalcBufferSize((uint32_t)stackSize, 0U);
+}
+
+bool scalanative_helix_multishot_sfs_capture(
+    void *sfs, const void *payload, size_t stackSize,
+    const void *jmpbuf, size_t jmpbufSize) {
+#if HELIX_MS_HAVE_JMPBUF_LAYOUT
+    if (sfs == NULL || payload == NULL || jmpbuf == NULL ||
+        stackSize == 0U || stackSize > (size_t)UINT32_MAX ||
+        jmpbufSize < HELIX_MS_JMPBUF_SIZE) {
+        return false;
+    }
+    const uint8_t *jb = (const uint8_t *)jmpbuf;
+    uintptr_t resumeIP = 0U;
+    memcpy(&resumeIP, jb + HELIX_MS_JMPBUF_PC_OFFSET, sizeof(resumeIP));
+    if (SFS_StripCodePtr(resumeIP) == (uintptr_t)0U) {
+        return false;
+    }
+    uintptr_t csrSlots[REFMAP_MAX_CSR_REGS];
+    memset(csrSlots, 0, sizeof(csrSlots));
+    for (uint32_t r = 0U; r < HELIX_MS_CSR_COUNT; ++r) {
+        memcpy(&csrSlots[r], jb + kHelixMsCsrOffsets[r], sizeof(uintptr_t));
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    memset(slice, 0, sizeof(*slice));
+    int rc = HelixDelimccMultishot_CaptureAfterMemcpy(
+        slice, (uintptr_t)payload, (uint32_t)stackSize,
+        resumeIP, HELIX_MS_CSR_MASK, csrSlots, NULL, NULL, NULL);
+    return (rc == REFMAP_OK);
+#else
+    (void)sfs; (void)payload; (void)stackSize; (void)jmpbuf; (void)jmpbufSize;
+    return false;
+#endif
+}
+
+bool scalanative_helix_multishot_sfs_begin_resume_copy(
+    void *sfs, const void **outPayload,
+    const void *origJmpbuf, void *outJmpbuf, size_t jmpbufSize) {
+#if HELIX_MS_HAVE_JMPBUF_LAYOUT
+    if (sfs == NULL || outPayload == NULL) {
+        return false;
+    }
+    if (outJmpbuf != NULL && jmpbufSize < HELIX_MS_JMPBUF_SIZE) {
+        return false;
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((flags & SFS_FLAG_INLINE_PAYLOAD) == 0U) {
+        return false;
+    }
+    uintptr_t livePayload = (uintptr_t)0U;
+    uintptr_t relocatedCsr[REFMAP_MAX_CSR_REGS];
+    uint16_t relocatedMask = 0U;
+    memset(relocatedCsr, 0, sizeof(relocatedCsr));
+
+    int rc = SFS_ERR_BUSY;
+    for (uint32_t attempt = 0U; attempt < 100000U; ++attempt) {
+        rc = HelixDelimccMultishot_BeginResumeCopy(
+            slice, &livePayload, relocatedCsr, REFMAP_MAX_CSR_REGS,
+            &relocatedMask);
+        if (rc != SFS_ERR_BUSY) {
+            break;
+        }
+#if !defined(_WIN32)
+        sched_yield();
+#endif
+    }
+    if (rc != REFMAP_OK || livePayload == (uintptr_t)0U) {
+        return false;
+    }
+    if (outJmpbuf != NULL) {
+        const uint8_t *orig = (const uint8_t *)origJmpbuf;
+        uint8_t *dst = (uint8_t *)outJmpbuf;
+        for (uint32_t r = 0U; r < HELIX_MS_CSR_COUNT; ++r) {
+            if ((relocatedMask & (uint16_t)(1U << r)) != 0U) {
+                uintptr_t nextVal = relocatedCsr[r];
+                if (orig != NULL) {
+                    uintptr_t origVal = 0U;
+                    memcpy(&origVal, orig + kHelixMsCsrOffsets[r],
+                           sizeof(origVal));
+                    /* Preserve jmpbuf_fix() stack rebases (e.g., rbp/x29) for
+                     * CSRs untouched by GC relocation: valid stackmaps never
+                     * report frame pointers as GC roots, so only GC-relocated
+                     * CSR values differ from origVal and get written back. */
+                    if (nextVal == origVal) {
+                        continue;
+                    }
+                }
+                memcpy(dst + kHelixMsCsrOffsets[r], &nextVal, sizeof(nextVal));
+            }
+        }
+    }
+    *outPayload = (const void *)livePayload;
+    return true;
+#else
+    (void)sfs; (void)outPayload; (void)origJmpbuf; (void)outJmpbuf;
+    (void)jmpbufSize;
+    return false;
+#endif
+}
+
+void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs) {
+    if (sfs == NULL) {
+        return;
+    }
+    (void)HelixDelimccMultishot_EndResumeCopy((StackFrameSlice *)sfs);
 }
 
 #endif /* SCALANATIVE_HELIX_STACKFRAME_V2 */
