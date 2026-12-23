@@ -66,9 +66,9 @@ object Tag {
     @alwaysinline def size: Int = SizeOfPtr
     @alwaysinline def alignment: Int = SizeOfPtr
     @alwaysinline private[unsafe] override def load(rawptr: RawPtr): T =
-      loadObject(rawptr).asInstanceOf[T]
+      castRawPtrToObject(loadRawPtr(rawptr)).asInstanceOf[T]
     @alwaysinline private[unsafe] override def store(rawptr: RawPtr, value: T): Unit =
-      storeObject(rawptr, value.asInstanceOf[Object])
+      storeRawPtr(rawptr, castObjectToRawPtr(value.asInstanceOf[Object]))
   }
 
   % prims = [('Unit', 'scala.Unit', 'SizeOfPtr', 'SizeOfPtr'),
@@ -91,7 +91,7 @@ object Tag {
     @alwaysinline def alignment: Int = ${align}
     @alwaysinline private[unsafe] override def load(rawptr: RawPtr): ${T} =
       % if name == 'Unit':
-      loadObject(rawptr).asInstanceOf[Unit]
+      castRawPtrToObject(loadRawPtr(rawptr)).asInstanceOf[Unit]
       % elif name.startswith('U'):
       %   signed = name[1:]
       load${signed}(rawptr).to${name}
@@ -100,7 +100,7 @@ object Tag {
       % end
     @alwaysinline private[unsafe] override def store(rawptr: RawPtr, value: ${T}): Unit =
       % if name == 'Unit':
-      storeObject(rawptr, value.asInstanceOf[Object])
+      storeRawPtr(rawptr, castObjectToRawPtr(value.asInstanceOf[Object]))
       % elif name.startswith('U'):
       %   signed = name[1:]
       store${signed}(rawptr, value.to${signed})

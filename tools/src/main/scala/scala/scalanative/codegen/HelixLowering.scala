@@ -28,6 +28,9 @@ private[scalanative] final class HelixLowering(
   private lazy val programAnalysis: HelixLoweringAnalysis =
     programAnalysisProvider()
 
+  private val compressedLowering =
+    new HelixCompressedLowering(meta, () => programAnalysis)
+
   // Safepoint-free forward-CFG dataflow state for Helix AOT barrier elision
   // and coalescing:
   // - `freshYoungObjects`: small heap objects allocated since the last
@@ -611,6 +614,7 @@ private[scalanative] final class HelixLowering(
       slotPtr: nir.Val,
       memoryOrder: Option[nir.MemoryOrder],
       isHeapOrGlobal: Boolean,
+      isWideRefSlot: Boolean,
       currentDefnName: nir.Global,
       copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
       unwind: => nir.Next
@@ -620,9 +624,48 @@ private[scalanative] final class HelixLowering(
       scopeId: nir.ScopeId
   ): Unit = {
     val isModuleSlot = isModuleSlotPtr(origPtr, currentDefnName)
-    if (platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
+    val isCompressedSlot =
+      meta.usesCompressedRefs && isHeapOrGlobal && !isModuleSlot &&
+        !isWideRefSlot && CompressedReferences.isCompressedFieldType(ty)
+    val needsLvb =
+      platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
         isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty) &&
-        !nullCheckOnlyLocals.contains(n)) {
+        !nullCheckOnlyLocals.contains(n)
+
+    if (isCompressedSlot) {
+      val enc = buf.let(
+        nir.Op.Load(nir.Type.Int, slotPtr, memoryOrder),
+        unwind
+      )
+      if (nullCheckOnlyLocals.contains(n)) {
+        // enc == 0 <=> ptr == null: skip decode and LVB when only compared to null.
+        val enc64 = buf.conv(nir.Conv.Zext, nir.Type.Size, enc, unwind)
+        val fakePtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, enc64, unwind)
+        val typed =
+          if (ty == nir.Type.Ptr) fakePtr
+          else buf.conv(nir.Conv.Bitcast, ty, fakePtr, unwind)
+        buf.let(n, copyOrNamedValue(n, ty, typed), unwind)
+      } else {
+        val decoded =
+          compressedLowering.genDecodeCompressedRef(buf, enc, ty, unwind)
+        if (needsLvb) {
+          val nullGuardFirst =
+            nullComparedLocals.contains(n) && cachedIsEvac.isEmpty
+          val resolved = genLoadBarrier(
+            buf,
+            decoded,
+            slotPtr,
+            ty,
+            unwind,
+            nullGuardFirst = nullGuardFirst,
+            isWide = false
+          )
+          buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
+        } else {
+          buf.let(n, copyOrNamedValue(n, ty, decoded), unwind)
+        }
+      }
+    } else if (needsLvb) {
       val loaded = buf.let(
         nir.Op.Load(ty, slotPtr, memoryOrder),
         unwind
@@ -635,7 +678,8 @@ private[scalanative] final class HelixLowering(
         slotPtr,
         ty,
         unwind,
-        nullGuardFirst = nullGuardFirst
+        nullGuardFirst = nullGuardFirst,
+        isWide = true
       )
       buf.let(n, copyOrNamedValue(n, ty, resolved), unwind)
     } else {
@@ -657,6 +701,7 @@ private[scalanative] final class HelixLowering(
       storeVal: nir.Val,
       memoryOrder: Option[nir.MemoryOrder],
       isHeapOrGlobal: Boolean,
+      isWideRefSlot: Boolean,
       elideSatb: Boolean,
       elideCardMark: Boolean,
       guaranteedInHeap: Boolean,
@@ -676,6 +721,10 @@ private[scalanative] final class HelixLowering(
       return
     }
     val isModuleSlot = isModuleSlotPtr(origPtr, currentDefnName)
+    val isCompressedSlot =
+      meta.usesCompressedRefs && !isModuleSlot && !isWideRefSlot &&
+        CompressedReferences.isCompressedFieldType(ty)
+    val isWideBarrier = !isCompressedSlot
     val isNonHeapOrImmortalVal =
       isHelixConstantNonHeap(origValue) ||
         programAnalysis.isImmortalOrOffHeapType(origValue.ty)
@@ -685,13 +734,28 @@ private[scalanative] final class HelixLowering(
       !isModuleSlot && !isOffHeapSlotType &&
         (isHelixReferenceType(ty) || ty == nir.Type.Ptr)
     if (isRefSlot && !elideSatb) {
-      genSatbPreWrite(buf, slotPtr, unwind)
+      genSatbPreWrite(buf, slotPtr, unwind, isWide = isWideBarrier)
     }
-    buf.let(
-      n,
-      nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
-      unwind
-    )
+    if (isCompressedSlot) {
+      val encoded = compressedLowering.genEncodeCompressedRef(
+        buf,
+        origValue,
+        storeVal,
+        ty,
+        unwind
+      )
+      buf.let(
+        n,
+        nir.Op.Store(nir.Type.Int, slotPtr, encoded, memoryOrder),
+        unwind
+      )
+    } else {
+      buf.let(
+        n,
+        nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
+        unwind
+      )
+    }
     if (isRefSlot && !elideCardMark && !isNonHeapOrImmortalVal) {
       genCardPostWrite(
         buf,
@@ -703,8 +767,8 @@ private[scalanative] final class HelixLowering(
     }
   }
 
-  /** Attempts to lower Helix GC intrinsic calls (`scalanative_GC_pin`, atomic intptr load/store/exchange/CAS). Returns `true` if handled (including the
-   *  non-Helix no-op for `scalanative_GC_pin`).
+  /** Attempts to lower Helix GC intrinsic calls (`scalanative_GC_pin`, atomic intptr and managed-ref load/store/exchange/CAS). Returns `true` if handled
+   *  (including the non-Helix no-op for `scalanative_GC_pin`).
    */
   def tryGenIntrinsicCall(
       buf: nir.InstructionBuilder,
@@ -726,19 +790,7 @@ private[scalanative] final class HelixLowering(
       if (v.ty == nir.Type.Size) v
       else buf.conv(nir.Conv.Ptrtoint, nir.Type.Size, v, unwind)
 
-    if (extName.contains(GCPinName)) {
-      if (platform.useHelixGCBarriers) {
-        buf.call(
-          GCHelixPinSig,
-          GCHelixPin,
-          Seq(genVal(buf, args.head)),
-          nir.Next.None
-        )
-      }
-      true
-    } else if (!platform.useHelixGCBarriers) {
-      false
-    } else if (extName.exists(HelixAtomicLoadNames.contains)) {
+    def genWideAtomicLoad(): Unit = {
       val loweredArgs = args.map(genVal(buf, _))
       val slotArg = loweredArgs.head
       val rawRet = buf.let(
@@ -752,30 +804,32 @@ private[scalanative] final class HelixLowering(
       val retTy = ty.ret
       if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
         val resolved =
-          genLoadBarrier(buf, rawRet, slotArg, retTy, unwind, allowCachedFlag = false)
+          genLoadBarrier(buf, rawRet, slotArg, retTy, unwind, allowCachedFlag = false, isWide = true)
         buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
       } else if (retTy == nir.Type.Size) {
         val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
         val resolvedPtr =
-          genLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr, unwind, allowCachedFlag = false)
+          genLoadBarrier(buf, asPtr, slotArg, nir.Type.Ptr, unwind, allowCachedFlag = false, isWide = true)
         buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
       } else {
         buf.let(n, nir.Op.Copy(rawRet), unwind)
       }
-      true
-    } else if (extName.exists(HelixAtomicStoreNames.contains)) {
+    }
+
+    def genWideAtomicStore(): Unit = {
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = loweredArgs.head
       val storeVal = loweredArgs(1)
-      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false)
+      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
       buf.let(n, nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs), unwind)
       genCardPostWrite(buf, slotPtr, storeVal, unwind)
-      true
-    } else if (extName.exists(HelixAtomicExchangeNames.contains)) {
+    }
+
+    def genWideAtomicExchange(): Unit = {
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = loweredArgs.head
       val storeVal = loweredArgs(1)
-      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false)
+      genSatbPreWrite(buf, slotPtr, unwind, allowCachedFlag = false, isWide = true)
       val rawRet = buf.let(
         nir.Op.Call(ty = ty, ptr = genVal(buf, ptr), args = loweredArgs),
         unwind
@@ -784,19 +838,19 @@ private[scalanative] final class HelixLowering(
       val retTy = ty.ret
       if (retTy == nir.Type.Ptr || isHelixReferenceType(retTy)) {
         val resolved =
-          genLoadBarrier(buf, rawRet, nir.Val.Null, retTy, unwind, allowCachedFlag = false)
+          genLoadBarrier(buf, rawRet, nir.Val.Null, retTy, unwind, allowCachedFlag = false, isWide = true)
         buf.let(n, copyOrNamedValue(n, retTy, resolved), unwind)
       } else if (retTy == nir.Type.Size) {
         val asPtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, rawRet, unwind)
         val resolvedPtr =
-          genLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr, unwind, allowCachedFlag = false)
+          genLoadBarrier(buf, asPtr, nir.Val.Null, nir.Type.Ptr, unwind, allowCachedFlag = false, isWide = true)
         buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, resolvedPtr), unwind)
       } else {
         buf.let(n, nir.Op.Copy(rawRet), unwind)
       }
-      true
-    } else if (extName.exists(HelixAtomicCasNames.contains)) {
-      val name = extName.get
+    }
+
+    def genWideAtomicCas(name: String): Unit = {
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = loweredArgs(0)
       val expPtr = loweredArgs(1)
@@ -815,6 +869,56 @@ private[scalanative] final class HelixLowering(
         ),
         unwind
       )
+    }
+
+    if (extName.contains(GCPinName)) {
+      if (platform.useHelixGCBarriers) {
+        buf.call(
+          GCHelixPinSig,
+          GCHelixPin,
+          Seq(genVal(buf, args.head)),
+          nir.Next.None
+        )
+      }
+      true
+    } else if (!platform.useHelixGCBarriers) {
+      false
+    } else if (extName.exists(
+          compressedLowering.tryGenAtomicRefCall(
+            buf,
+            n,
+            _,
+            ty,
+            args,
+            genVal,
+            copyOrNamedValue,
+            unwind
+          )
+        )) {
+      true
+    } else if (extName.exists(HelixAtomicRefLoadNames.contains)) {
+      genWideAtomicLoad()
+      true
+    } else if (extName.exists(HelixAtomicRefStoreNames.contains)) {
+      genWideAtomicStore()
+      true
+    } else if (extName.exists(HelixAtomicRefExchangeNames.contains)) {
+      genWideAtomicExchange()
+      true
+    } else if (extName.exists(HelixAtomicRefCasNames.contains)) {
+      genWideAtomicCas(extName.get)
+      true
+    } else if (extName.exists(HelixAtomicLoadNames.contains)) {
+      genWideAtomicLoad()
+      true
+    } else if (extName.exists(HelixAtomicStoreNames.contains)) {
+      genWideAtomicStore()
+      true
+    } else if (extName.exists(HelixAtomicExchangeNames.contains)) {
+      genWideAtomicExchange()
+      true
+    } else if (extName.exists(HelixAtomicCasNames.contains)) {
+      genWideAtomicCas(extName.get)
       true
     } else {
       false
@@ -831,20 +935,26 @@ private[scalanative] final class HelixLowering(
       resultTy: nir.Type,
       unwind: => nir.Next,
       allowCachedFlag: Boolean = true,
-      nullGuardFirst: Boolean = false
+      nullGuardFirst: Boolean = false,
+      isWide: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
       scopeId: nir.ScopeId
   ): nir.Val = {
     import buf._
+    val useWideEntry = isWide && meta.usesCompressedRefs
+    val barrierSlow =
+      if (useWideEntry) GCHelixLoadBarrierWide else GCHelixLoadBarrier
+    val barrierFast =
+      if (useWideEntry) GCHelixLoadBarrierWideFast else GCHelixLoadBarrierFast
     val rawPtr =
       if (loadedVal.ty == nir.Type.Ptr) loadedVal
       else conv(nir.Conv.Bitcast, nir.Type.Ptr, loadedVal, unwind)
     if (buf.size > HelixInlineBarrierMaxInsts) {
       val fastPtr = call(
         GCHelixLoadBarrierSig,
-        GCHelixLoadBarrierFast,
+        barrierFast,
         Seq(rawPtr, slotPtr),
         nir.Next.None
       )
@@ -879,7 +989,7 @@ private[scalanative] final class HelixLowering(
       label(slowL)
       val forwardedPtr = call(
         GCHelixLoadBarrierSig,
-        GCHelixLoadBarrier,
+        barrierSlow,
         Seq(rawPtr, slotPtr),
         nir.Next.None
       )
@@ -921,7 +1031,7 @@ private[scalanative] final class HelixLowering(
     label(slowL)
     val forwardedPtr = call(
       GCHelixLoadBarrierSig,
-      GCHelixLoadBarrier,
+      barrierSlow,
       Seq(rawPtr, slotPtr),
       nir.Next.None
     )
@@ -940,15 +1050,21 @@ private[scalanative] final class HelixLowering(
       buf: nir.InstructionBuilder,
       slotPtr: nir.Val,
       unwind: => nir.Next,
-      allowCachedFlag: Boolean = true
+      allowCachedFlag: Boolean = true,
+      isWide: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
       scopeId: nir.ScopeId
   ): Unit = {
     import buf._
+    val useWideEntry = isWide && meta.usesCompressedRefs
+    val satbSlow =
+      if (useWideEntry) GCHelixSatbBarrierWide else GCHelixSatbBarrier
+    val satbFast =
+      if (useWideEntry) GCHelixSatbWideFast else GCHelixSatbFast
     if (buf.size > HelixInlineBarrierMaxInsts) {
-      call(GCHelixSatbBarrierSig, GCHelixSatbFast, Seq(slotPtr), nir.Next.None)
+      call(GCHelixSatbBarrierSig, satbFast, Seq(slotPtr), nir.Next.None)
       return
     }
     val isMarking =
@@ -969,7 +1085,7 @@ private[scalanative] final class HelixLowering(
     val doneL = fresh()
     branch(isMarking, nir.Next(slowL), nir.Next(doneL))
     label(slowL)
-    call(GCHelixSatbBarrierSig, GCHelixSatbBarrier, Seq(slotPtr), nir.Next.None)
+    call(GCHelixSatbBarrierSig, satbSlow, Seq(slotPtr), nir.Next.None)
     jump(nir.Next(doneL))
     label(doneL)
   }

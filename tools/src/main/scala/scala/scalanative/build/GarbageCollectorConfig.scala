@@ -5,6 +5,8 @@ import java.nio.file.{Path, Paths}
 
 import scala.concurrent.duration._
 
+import scala.scalanative.codegen.CompressedReferences
+
 /** Settings of the garbage collector selected with [[NativeConfig.withGC]].
  *
  *  Every setting is optional. A setting that is not defined here is taken from
@@ -50,6 +52,34 @@ sealed trait GarbageCollectorConfig {
    *  Default: chosen adaptively by Helix GC based on max heap size
    */
   def regionSize: Option[MemorySize]
+
+  /** Enables or disables 32-bit compressed object references on 64-bit targets.
+   *  When unset, Helix GC adaptively selects compressed references with shift 3
+   *  (8B alignment) for `maxHeapSize <= ~31 GiB`, shift 4 (16B alignment) for
+   *  `maxHeapSize <= ~62 GiB`, and wide 64-bit pointers for larger heaps.
+   *
+   *  Environment variable: `GC_HELIX_COMPRESSED_REFS` (`1`/`0`/`true`/`false`),
+   *  read only when building
+   *
+   *  Supported by: Helix on 64-bit targets
+   *
+   *  Default: adaptive based on `maxHeapSize`
+   */
+  def compressedReferences: Option[Boolean]
+
+  /** Alignment shift for 32-bit compressed object references (`3` for 8-byte
+   *  alignment up to ~31 GiB, or `4` for 16-byte alignment up to ~62 GiB).
+   *  Setting `4` explicitly allows a binary built without a fixed `maxHeapSize`
+   *  to scale up to ~62 GiB at runtime while keeping 32-bit references.
+   *
+   *  Environment variable: `GC_HELIX_COMPRESSED_SHIFT` (`3` or `4`), read only
+   *  when building
+   *
+   *  Supported by: Helix on 64-bit targets
+   *
+   *  Default: chosen adaptively (`3` for `<= ~31 GiB`, `4` for `<= ~62 GiB`)
+   */
+  def compressedReferencesShift: Option[Int]
 
   /** Size of the memory blocks each thread allocates from. A thread maps a new
    *  block when the current one is full, so the size has to be greater than the
@@ -202,6 +232,8 @@ sealed trait GarbageCollectorConfig {
   def withInitialHeapSize(value: MemorySize): GarbageCollectorConfig
   def withMaxHeapSize(value: MemorySize): GarbageCollectorConfig
   def withRegionSize(value: MemorySize): GarbageCollectorConfig
+  def withCompressedReferences(value: Boolean): GarbageCollectorConfig
+  def withCompressedReferencesShift(value: Int): GarbageCollectorConfig
   def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig
   def withThreads(value: Int): GarbageCollectorConfig
   def withTimeRatio(value: Double): GarbageCollectorConfig
@@ -258,6 +290,8 @@ object GarbageCollectorConfig {
       initialHeapSize: Option[MemorySize] = None,
       maxHeapSize: Option[MemorySize] = None,
       regionSize: Option[MemorySize] = None,
+      compressedReferences: Option[Boolean] = None,
+      compressedReferencesShift: Option[Int] = None,
       threadHeapBlockSize: Option[MemorySize] = None,
       threads: Option[Int] = None,
       timeRatio: Option[Double] = None,
@@ -276,6 +310,8 @@ object GarbageCollectorConfig {
     def withInitialHeapSize(value: MemorySize): GarbageCollectorConfig = copy(initialHeapSize = Some(value))
     def withMaxHeapSize(value: MemorySize): GarbageCollectorConfig = copy(maxHeapSize = Some(value))
     def withRegionSize(value: MemorySize): GarbageCollectorConfig = copy(regionSize = Some(value))
+    def withCompressedReferences(value: Boolean): GarbageCollectorConfig = copy(compressedReferences = Some(value))
+    def withCompressedReferencesShift(value: Int): GarbageCollectorConfig = copy(compressedReferencesShift = Some(value))
     def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig = copy(threadHeapBlockSize = Some(value))
     def withThreads(value: Int): GarbageCollectorConfig = copy(threads = Some(value))
     def withTimeRatio(value: Double): GarbageCollectorConfig = copy(timeRatio = Some(value))
@@ -708,6 +744,73 @@ object GarbageCollectorConfig {
       }
     )
 
+    val compressedReferences = new Setting[Boolean](
+      name = "compressedReferences",
+      envVar = Some("GC_HELIX_COMPRESSED_REFS"),
+      // Passed to C via codegen.CompressedReferences.compileOptions
+      define = None,
+      supportedBy = Set(GC.helix),
+      default = None,
+      get = _.compressedReferences,
+      set = (c, v) => edit(c)(_.copy(compressedReferences = v)),
+      parse = BooleanOption.tryParse,
+      encode = encodeFlag,
+      validate = (enabled, ctx) =>
+        if (!enabled) Nil
+        else if (ctx.is32BitPlatform)
+          Seq("is only supported on 64-bit targets")
+        else if (ctx.values.compressedReferencesShift.isEmpty) {
+          val maxLimit = CompressedReferences.MaxHeapBytesShift4
+          ctx.values.maxHeapSize
+            .filter(_.bytes > maxLimit)
+            .map(max =>
+              s"cannot address maxHeapSize of $max (limit is ${maxLimit >> 20} MiB with shift 4; disable compressedReferences for larger heaps)"
+            )
+            .toSeq
+        } else Nil
+    )
+
+    val compressedReferencesShift = new Setting[Int](
+      name = "compressedReferencesShift",
+      envVar = Some("GC_HELIX_COMPRESSED_SHIFT"),
+      // Passed to C via codegen.CompressedReferences.compileOptions
+      define = None,
+      supportedBy = Set(GC.helix),
+      default = None,
+      get = _.compressedReferencesShift,
+      set = (c, v) => edit(c)(_.copy(compressedReferencesShift = v)),
+      parse = parseInt,
+      encode = _.toString,
+      validate = (shift, ctx) => {
+        val archCheck =
+          if (ctx.is32BitPlatform) Seq("is only supported on 64-bit targets")
+          else Nil
+        val rangeCheck =
+          if (shift != CompressedReferences.DefaultShift &&
+              shift != CompressedReferences.LargeHeapShift)
+            Seq(
+              s"must be ${CompressedReferences.DefaultShift} (8B alignment, <= ~31 GiB) or ${CompressedReferences.LargeHeapShift} (16B alignment, <= ~62 GiB), not $shift"
+            )
+          else Nil
+        val enabledCheck =
+          if (ctx.values.compressedReferences.contains(false))
+            Seq("cannot be set when compressedReferences is false")
+          else Nil
+        val heapCheck =
+          if (rangeCheck.isEmpty) {
+            val maxLimit =
+              CompressedReferences.maxHeapBytesForShift(shift)
+            ctx.values.maxHeapSize
+              .filter(_.bytes > maxLimit)
+              .map(max =>
+                s"of $shift cannot address maxHeapSize of $max (limit is ${maxLimit >> 20} MiB)"
+              )
+              .toSeq
+          } else Nil
+        archCheck ++ rangeCheck ++ enabledCheck ++ heapCheck
+      }
+    )
+
     val threadHeapBlockSize = new Setting[MemorySize](
       name = "threadHeapBlockSize",
       envVar = Some("GC_THREAD_HEAP_BLOCK_SIZE"),
@@ -893,6 +996,8 @@ object GarbageCollectorConfig {
       initialHeapSize,
       maxHeapSize,
       regionSize,
+      compressedReferences,
+      compressedReferencesShift,
       threadHeapBlockSize,
       threads,
       timeRatio,

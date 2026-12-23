@@ -697,4 +697,208 @@ class GarbageCollectorConfigTest {
       "requires at least 4 regions"
     )
   }
+
+  @Test def helixCompressedReferencesAndAdaptiveShift(): Unit = {
+    import scala.scalanative.codegen.CompressedReferences
+
+    def helixCfg(
+        triple: String = "x86_64-unknown-linux-gnu"
+    )(update: GarbageCollectorConfig => GarbageCollectorConfig): NativeConfig =
+      NativeConfig.empty
+        .withTargetTriple(triple)
+        .withGC(GC.helix)
+        .withGarbageCollectorConfig(update)
+
+    // 1. 3-tier build-time adaptive selection (Shift=3 -> Shift=4 -> Wide).
+    assertEquals(
+      Some(3),
+      CompressedReferences.shiftFor(helixCfg()(identity), _ => None)
+    )
+    assertEquals(
+      Some(3),
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withMaxHeapSize(30.gb)),
+        _ => None
+      )
+    )
+    assertEquals(
+      Some(4),
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withMaxHeapSize(31.gb)),
+        _ => None
+      )
+    )
+    assertEquals(
+      Some(4),
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withMaxHeapSize(48.gb)),
+        _ => None
+      )
+    )
+    assertEquals(
+      Some(4),
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withMaxHeapSize(61.gb)),
+        _ => None
+      )
+    )
+    assertEquals(
+      None,
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withMaxHeapSize(62.gb)),
+        _ => None
+      )
+    )
+    assertEquals(
+      None,
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withMaxHeapSize(1024.gb)),
+        _ => None
+      )
+    )
+
+    // 2. Explicit config overrides and compile options.
+    val explicitWide = helixCfg()(_.withCompressedReferences(false))
+    assertEquals(None, CompressedReferences.shiftFor(explicitWide, _ => None))
+    assertEquals(Nil, CompressedReferences.compileOptions(explicitWide))
+
+    val explicitShift4 = helixCfg()(_.withCompressedReferencesShift(4))
+    assertEquals(
+      Some(4),
+      CompressedReferences.shiftFor(explicitShift4, _ => None)
+    )
+    assertEquals(
+      Seq(
+        "-DSCALANATIVE_HELIX_COMPRESSED_REFS=1",
+        "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4"
+      ),
+      CompressedReferences.compileOptions(explicitShift4)
+    )
+
+    // Non-Helix GCs and 32-bit targets never enable compressed references.
+    assertEquals(
+      None,
+      CompressedReferences.shiftFor(
+        NativeConfig.empty
+          .withTargetTriple("x86_64-unknown-linux-gnu")
+          .withGC(GC.commix),
+        _ => None
+      )
+    )
+    assertEquals(
+      None,
+      CompressedReferences.shiftFor(
+        helixCfg("armv7-unknown-linux-gnueabihf")(identity),
+        _ => None
+      )
+    )
+
+    // 3. Environment variable resolution + explicit precedence.
+    assertEquals(
+      None,
+      CompressedReferences.shiftFor(
+        helixCfg()(identity),
+        Map("GC_HELIX_COMPRESSED_REFS" -> "0").get
+      )
+    )
+    assertEquals(
+      Some(4),
+      CompressedReferences.shiftFor(
+        helixCfg()(identity),
+        Map("GC_HELIX_COMPRESSED_SHIFT" -> "4").get
+      )
+    )
+    assertEquals(
+      Some(3),
+      CompressedReferences.shiftFor(
+        helixCfg()(_.withCompressedReferences(true)),
+        Map("GC_HELIX_COMPRESSED_REFS" -> "0").get
+      )
+    )
+
+    // 4. Settings validation: valid & invalid combinations.
+    assertValid(
+      resolve(GC.helix)(
+        _.withCompressedReferences(true).withMaxHeapSize(48.gb)
+      )
+    )
+    assertValid(
+      resolve(GC.helix)(
+        _.withCompressedReferencesShift(4).withMaxHeapSize(48.gb)
+      )
+    )
+    assertValid(
+      resolve(GC.helix)(
+        _.withCompressedReferences(false).withMaxHeapSize(128.gb)
+      )
+    )
+    assertValid(
+      resolve(GC.experimental)(
+        _.withCompressedReferences(true).withCompressedReferencesShift(4)
+      )
+    )
+    // Not emitted as SCALANATIVE_GC_CONFIG_* defines (handled by compileOptions).
+    assertFalse(
+      resolve(GC.helix)(_.withCompressedReferencesShift(4)).defines
+        .exists(_.contains("COMPRESSED"))
+    )
+
+    for (gc <- Seq(GC.immix, GC.commix, GC.boehm, GC.none)) {
+      assertIssue(
+        resolve(gc)(_.withCompressedReferences(true)),
+        s"compressedReferences is not supported by $gc GC"
+      )
+      assertIssue(
+        resolve(gc)(_.withCompressedReferencesShift(4)),
+        s"compressedReferencesShift is not supported by $gc GC"
+      )
+    }
+
+    assertIssue(
+      Settings.resolve(
+        helixCfg("armv7-unknown-linux-gnueabihf")(
+          _.withCompressedReferences(true)
+        ),
+        _ => None
+      ),
+      "compressedReferences is only supported on 64-bit targets"
+    )
+    assertIssue(
+      Settings.resolve(
+        helixCfg("armv7-unknown-linux-gnueabihf")(
+          _.withCompressedReferencesShift(3)
+        ),
+        _ => None
+      ),
+      "compressedReferencesShift is only supported on 64-bit targets"
+    )
+    assertIssue(
+      resolve(GC.helix)(_.withCompressedReferencesShift(5)),
+      "compressedReferencesShift must be 3"
+    )
+    assertIssue(
+      resolve(GC.helix)(
+        _.withCompressedReferences(false).withCompressedReferencesShift(4)
+      ),
+      "cannot be set when compressedReferences is false"
+    )
+    assertIssue(
+      resolve(GC.helix)(
+        _.withCompressedReferencesShift(3).withMaxHeapSize(48.gb)
+      ),
+      "compressedReferencesShift of 3 cannot address maxHeapSize of 48g"
+    )
+    assertIssue(
+      resolve(GC.helix)(
+        _.withCompressedReferencesShift(4).withMaxHeapSize(64.gb)
+      ),
+      "compressedReferencesShift of 4 cannot address maxHeapSize of 64g"
+    )
+    assertIssue(
+      resolve(GC.helix)(
+        _.withCompressedReferences(true).withMaxHeapSize(64.gb)
+      ),
+      "compressedReferences cannot address maxHeapSize of 64g"
+    )
+  }
 }

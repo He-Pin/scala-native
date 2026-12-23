@@ -475,6 +475,9 @@ private[codegen] object Generate {
           val fields = layout.entries.map { fld =>
             if (fld.name == desc.implField)
               nir.Val.Global(impl, nir.Type.Ptr)
+            else if (layout.usesCompressedRefs &&
+                CompressedReferences.isCompressedFieldType(fld.ty))
+              nir.Val.Zero(nir.Type.Int)
             else nir.Val.Zero(fld.ty)
           }
           buf += genStaticInstance(

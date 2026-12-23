@@ -27,10 +27,18 @@ HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier(void *ref, void *slot);
 HELIX_LVB_SLOW_PATH NOINLINE void *
 scalanative_GC_helix_load_barrier_fast(void *ref, void *slot);
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_barrier_wide(void *ref, void *slot);
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_satb_barrier(void *slot);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_satb_fast(void *slot);
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_barrier_wide(void *slot);
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_wide_fast(void *slot);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_card_fast(void *slot);
 NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref);
@@ -60,6 +68,24 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
                                                      intptr_t desired,
                                                      int succOrder,
                                                      int failOrder, bool weak);
+// Internal barrier helpers shared with HelixCompressedRefs.c.
+void HelixBarrier_RecordSatbUnverifiedVal(HelixHeap *heap, void *oldVal);
+memory_order HelixBarrier_DecodeMemoryOrder(int order);
+memory_order HelixBarrier_SanitizeFailOrder(memory_order order);
+
+// Managed-reference atomic entrypoints (implemented in HelixCompressedRefs.c;
+// handle both 32-bit compressed slots and 64-bit wide slots transparently
+// while keeping `expectedPtr` as a full-width unpacked pointer on the caller's
+// stack).
+NOINLINE void *scalanative_GC_helix_atomic_load_ref(void *slot, int order);
+NOINLINE void scalanative_GC_helix_atomic_store_ref(void *slot, void *val,
+                                                    int order);
+NOINLINE void *scalanative_GC_helix_atomic_exchange_ref(void *slot, void *val,
+                                                        int order);
+NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
+                                                  void **expectedPtr,
+                                                  void *desired, int succOrder,
+                                                  int failOrder, bool weak);
 
 // Mark cards covering [addr, addr + size) dirty in cardTable (and oldDeltaCards
 // if an old GC cycle is active). Young regions never require Old-to-Young card

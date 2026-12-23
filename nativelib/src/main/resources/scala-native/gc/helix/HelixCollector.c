@@ -558,12 +558,12 @@ typedef struct RescuePinnedCSetCtx {
     bool keepCardDirty;
 } RescuePinnedCSetCtx;
 
-static void rescuePinnedCSetSlotVisitor(HelixHeap *heap,
-                                        _Atomic(uintptr_t) *slot, Object *owner,
+static void rescuePinnedCSetSlotVisitor(HelixHeap *heap, void *slot,
+                                        bool isWide, Object *owner,
                                         void *rawCtx) {
     (void)owner;
     RescuePinnedCSetCtx *ctx = (RescuePinnedCSetCtx *)rawCtx;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_relaxed);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
     if ((val & (HELIX_ALLOC_ALIGNMENT - 1)) != 0)
@@ -586,7 +586,7 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap,
         uintptr_t h = HelixObject_LoadHeaderRelaxed((Object *)val);
         if (HelixObject_IsForwardedWord(h)) {
             Object *fwd = HelixObject_ForwardedAddr(h);
-            atomic_store_explicit(slot, (uintptr_t)fwd, memory_order_relaxed);
+            HelixSlot_Store(slot, isWide, (uintptr_t)fwd, memory_order_relaxed);
             val = (uintptr_t)fwd;
             if (!HelixHeap_ContainsAddr(heap, val))
                 return;
@@ -724,11 +724,11 @@ void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
     free(scanned);
 }
 
-static void forkChildHealSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+static void forkChildHealSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
                                      Object *owner, void *ctx) {
     (void)owner;
     (void)ctx;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_relaxed);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
@@ -741,7 +741,8 @@ static void forkChildHealSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     }
     Object *resolved = HelixObject_ResolveForwarded((Object *)val);
     if (resolved != (Object *)val) {
-        atomic_store_explicit(slot, (uintptr_t)resolved, memory_order_relaxed);
+        HelixSlot_Store(slot, isWide, (uintptr_t)resolved,
+                        memory_order_relaxed);
     }
 }
 
@@ -799,9 +800,8 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
         // Heal remaining root tables referencing forwarded objects before
         // scrubbing 0b11 shells in former CSet regions.
         for (size_t i = 0; i < heap->specialObjectCount; i++) {
-            forkChildHealSlotVisitor(
-                heap, (_Atomic(uintptr_t) *)&heap->specialObjects[i].obj, NULL,
-                NULL);
+            forkChildHealSlotVisitor(heap, (void *)&heap->specialObjects[i].obj,
+                                     true, NULL, NULL);
             heap->specialObjects[i].youngCleanHandle = NULL;
             heap->specialObjects[i].oldMarkScannedHandle = NULL;
         }
@@ -809,15 +809,15 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
             void **slots = heap->weakSlotRegions[r].slots;
             size_t count = heap->weakSlotRegions[r].count;
             for (size_t i = 0; i < count; i++) {
-                forkChildHealSlotVisitor(heap, (_Atomic(uintptr_t) *)&slots[i],
-                                         NULL, NULL);
+                forkChildHealSlotVisitor(heap, (void *)&slots[i], true, NULL,
+                                         NULL);
             }
         }
         HelixMutatorThreads_ForEach(t) {
             for (int i = 0; i < 3; i++) {
                 if (t->tlsSlots[i] != NULL) {
-                    forkChildHealSlotVisitor(
-                        heap, (_Atomic(uintptr_t) *)t->tlsSlots[i], NULL, NULL);
+                    forkChildHealSlotVisitor(heap, (void *)t->tlsSlots[i], true,
+                                             NULL, NULL);
                 }
             }
         }

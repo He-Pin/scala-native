@@ -69,22 +69,26 @@ private[scalanative] object HelixBarriers {
       nir.Type.Byte, // 0: evacActive
       nir.Type.Byte, // 1: markingActive
       nir.Type.Byte, // 2: weakProcFlags
-      nir.Type.Size, // 3: heapBase
-      nir.Type.Size, // 4: heapSize
-      nir.Type.Size, // 5: regionShift
-      nir.Type.Ptr, // 6: csetTable
-      nir.Type.Ptr, // 7: cardTable
-      nir.Type.Ptr // 8: cardTableBias (cardTable - (heapBase >> 9))
+      nir.Type.Byte, // 3: regionShift
+      nir.Type.Size, // 4: heapBase
+      nir.Type.Size, // 5: heapSize
+      nir.Type.Size, // 6: heapDecodeBase (heapBase - (HEAP_MIN_ENC << shift))
+      nir.Type.Size, // 7: staticDecodeBase (staticBase - (STATIC_TAG << shift))
+      nir.Type.Ptr, // 8: csetTable
+      nir.Type.Ptr, // 9: cardTable
+      nir.Type.Ptr // 10: cardTableBias (cardTable - (heapBase >> 9))
     )
   )
   val GCHelixStateEvacIdx = nir.Val.Int(0)
   val GCHelixStateMarkingIdx = nir.Val.Int(1)
-  val GCHelixStateHeapBaseIdx = nir.Val.Int(3)
-  val GCHelixStateHeapSizeIdx = nir.Val.Int(4)
-  val GCHelixStateRegionShiftIdx = nir.Val.Int(5)
-  val GCHelixStateCSetTableIdx = nir.Val.Int(6)
-  val GCHelixStateCardTableIdx = nir.Val.Int(7)
-  val GCHelixStateCardTableBiasIdx = nir.Val.Int(8)
+  val GCHelixStateRegionShiftIdx = nir.Val.Int(3)
+  val GCHelixStateHeapBaseIdx = nir.Val.Int(4)
+  val GCHelixStateHeapSizeIdx = nir.Val.Int(5)
+  val GCHelixStateHeapDecodeBaseIdx = nir.Val.Int(6)
+  val GCHelixStateStaticDecodeBaseIdx = nir.Val.Int(7)
+  val GCHelixStateCSetTableIdx = nir.Val.Int(8)
+  val GCHelixStateCardTableIdx = nir.Val.Int(9)
+  val GCHelixStateCardTableBiasIdx = nir.Val.Int(10)
 
   val GCHelixLoadBarrierName = Extern("scalanative_GC_helix_load_barrier")
   val GCHelixLoadBarrierSig =
@@ -93,6 +97,13 @@ private[scalanative] object HelixBarriers {
   val GCHelixLoadBarrierFastName = Extern("scalanative_GC_helix_load_barrier_fast")
   val GCHelixLoadBarrierFast =
     nir.Val.Global(GCHelixLoadBarrierFastName, nir.Type.Ptr)
+  val GCHelixLoadBarrierWideName = Extern("scalanative_GC_helix_load_barrier_wide")
+  val GCHelixLoadBarrierWide =
+    nir.Val.Global(GCHelixLoadBarrierWideName, nir.Type.Ptr)
+  val GCHelixLoadBarrierWideFastName =
+    Extern("scalanative_GC_helix_load_barrier_wide_fast")
+  val GCHelixLoadBarrierWideFast =
+    nir.Val.Global(GCHelixLoadBarrierWideFastName, nir.Type.Ptr)
 
   val GCHelixSatbBarrierName = Extern("scalanative_GC_helix_satb_barrier")
   val GCHelixSatbBarrierSig =
@@ -100,8 +111,37 @@ private[scalanative] object HelixBarriers {
   val GCHelixSatbBarrier = nir.Val.Global(GCHelixSatbBarrierName, nir.Type.Ptr)
   val GCHelixSatbFastName = Extern("scalanative_GC_helix_satb_fast")
   val GCHelixSatbFast = nir.Val.Global(GCHelixSatbFastName, nir.Type.Ptr)
+  val GCHelixSatbBarrierWideName = Extern("scalanative_GC_helix_satb_barrier_wide")
+  val GCHelixSatbBarrierWide =
+    nir.Val.Global(GCHelixSatbBarrierWideName, nir.Type.Ptr)
+  val GCHelixSatbWideFastName = Extern("scalanative_GC_helix_satb_wide_fast")
+  val GCHelixSatbWideFast =
+    nir.Val.Global(GCHelixSatbWideFastName, nir.Type.Ptr)
   val GCHelixCardFastName = Extern("scalanative_GC_helix_card_fast")
   val GCHelixCardFast = nir.Val.Global(GCHelixCardFastName, nir.Type.Ptr)
+
+  val GCHelixCompressOffheapName = Extern("scalanative_GC_helix_compress_offheap")
+  val GCHelixCompressOffheapSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Int)
+  val GCHelixCompressOffheap =
+    nir.Val.Global(GCHelixCompressOffheapName, nir.Type.Ptr)
+  val GCHelixDecompressOffheapName =
+    Extern("scalanative_GC_helix_decompress_offheap")
+  val GCHelixDecompressOffheapSig =
+    nir.Type.Function(Seq(nir.Type.Int), nir.Type.Ptr)
+  val GCHelixDecompressOffheap =
+    nir.Val.Global(GCHelixDecompressOffheapName, nir.Type.Ptr)
+
+  // Compiler-only intrinsic intercepted by AbstractCodeGen -> HelixLLVMCodeGen
+  // (emits zero-instruction `asm sideeffect "", "=r,0"` with
+  // `InaccessibleMemOnly` + `NoUnwind` so LLVM never sinks compressed decode
+  // past a call/safepoint or hoists/CSEs compressed encode across a safepoint
+  // while killing the 64-bit pointer register). Never added to `injects`.
+  val GCHelixPinRefRegName = Extern("scalanative_GC_helix_pin_ref_reg")
+  val GCHelixPinRefRegSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+  val GCHelixPinRefReg =
+    nir.Val.Global(GCHelixPinRefRegName, nir.Type.Ptr)
 
   val GCHelixPinName = Extern("scalanative_GC_helix_pin")
   val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
@@ -120,6 +160,33 @@ private[scalanative] object HelixBarriers {
   )
   val GCHelixAtomicCasIntptr =
     nir.Val.Global(GCHelixAtomicCasIntptrName, nir.Type.Ptr)
+
+  val GCHelixAtomicLoadRefName = Extern("scalanative_GC_helix_atomic_load_ref")
+  val GCHelixAtomicLoadRefSig =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Int), nir.Type.Ptr)
+  val GCHelixAtomicLoadRef =
+    nir.Val.Global(GCHelixAtomicLoadRefName, nir.Type.Ptr)
+
+  val GCHelixAtomicStoreRefName = Extern("scalanative_GC_helix_atomic_store_ref")
+  val GCHelixAtomicStoreRefSig =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Int), nir.Type.Unit)
+  val GCHelixAtomicStoreRef =
+    nir.Val.Global(GCHelixAtomicStoreRefName, nir.Type.Ptr)
+
+  val GCHelixAtomicExchangeRefName =
+    Extern("scalanative_GC_helix_atomic_exchange_ref")
+  val GCHelixAtomicExchangeRefSig =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Int), nir.Type.Ptr)
+  val GCHelixAtomicExchangeRef =
+    nir.Val.Global(GCHelixAtomicExchangeRefName, nir.Type.Ptr)
+
+  val GCHelixAtomicCasRefName = Extern("scalanative_GC_helix_atomic_cas_ref")
+  val GCHelixAtomicCasRefSig = nir.Type.Function(
+    Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Ptr, nir.Type.Int, nir.Type.Int, nir.Type.Bool),
+    nir.Type.Bool
+  )
+  val GCHelixAtomicCasRef =
+    nir.Val.Global(GCHelixAtomicCasRefName, nir.Type.Ptr)
 
   val HelixAtomicLoadNames: Set[String] = Set(
     "scalanative_atomic_load_intptr",
@@ -141,6 +208,26 @@ private[scalanative] object HelixBarriers {
     "scalanative_atomic_compare_exchange_weak_explicit_intptr"
   )
 
+  val HelixAtomicRefLoadNames: Set[String] = Set(
+    "scalanative_atomic_load_ref",
+    "scalanative_atomic_load_explicit_ref"
+  )
+  val HelixAtomicRefStoreNames: Set[String] = Set(
+    "scalanative_atomic_init_ref",
+    "scalanative_atomic_store_ref",
+    "scalanative_atomic_store_explicit_ref"
+  )
+  val HelixAtomicRefExchangeNames: Set[String] = Set(
+    "scalanative_atomic_exchange_ref",
+    "scalanative_atomic_exchange_explicit_ref"
+  )
+  val HelixAtomicRefCasNames: Set[String] = Set(
+    "scalanative_atomic_compare_exchange_strong_ref",
+    "scalanative_atomic_compare_exchange_strong_explicit_ref",
+    "scalanative_atomic_compare_exchange_weak_ref",
+    "scalanative_atomic_compare_exchange_weak_explicit_ref"
+  )
+
   val injects: Seq[nir.Defn] = {
     implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
     def noInlineExternDecl(
@@ -160,15 +247,31 @@ private[scalanative] object HelixBarriers {
       ),
       noInlineExternDecl(GCHelixLoadBarrierName, GCHelixLoadBarrierSig),
       noInlineExternDecl(GCHelixLoadBarrierFastName, GCHelixLoadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierWideName, GCHelixLoadBarrierSig),
+      noInlineExternDecl(GCHelixLoadBarrierWideFastName, GCHelixLoadBarrierSig),
       noInlineExternDecl(GCHelixSatbBarrierName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixSatbFastName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(GCHelixSatbBarrierWideName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(GCHelixSatbWideFastName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixCardFastName, GCHelixSatbBarrierSig),
+      noInlineExternDecl(GCHelixCompressOffheapName, GCHelixCompressOffheapSig),
+      noInlineExternDecl(
+        GCHelixDecompressOffheapName,
+        GCHelixDecompressOffheapSig
+      ),
       noInlineExternDecl(GCHelixPinName, GCHelixPinSig),
       noInlineExternDecl(GCHelixAllocImmortalName, GCHelixAllocImmortalSig),
       noInlineExternDecl(
         GCHelixAtomicCasIntptrName,
         GCHelixAtomicCasIntptrSig
-      )
+      ),
+      noInlineExternDecl(GCHelixAtomicLoadRefName, GCHelixAtomicLoadRefSig),
+      noInlineExternDecl(GCHelixAtomicStoreRefName, GCHelixAtomicStoreRefSig),
+      noInlineExternDecl(
+        GCHelixAtomicExchangeRefName,
+        GCHelixAtomicExchangeRefSig
+      ),
+      noInlineExternDecl(GCHelixAtomicCasRefName, GCHelixAtomicCasRefSig)
     )
   }
 }

@@ -66,9 +66,9 @@ object Tag {
     @alwaysinline def size: Int = SizeOfPtr
     @alwaysinline def alignment: Int = SizeOfPtr
     @alwaysinline private[unsafe] override def load(rawptr: RawPtr): T =
-      loadObject(rawptr).asInstanceOf[T]
+      castRawPtrToObject(loadRawPtr(rawptr)).asInstanceOf[T]
     @alwaysinline private[unsafe] override def store(rawptr: RawPtr, value: T): Unit =
-      storeObject(rawptr, value.asInstanceOf[Object])
+      storeRawPtr(rawptr, castObjectToRawPtr(value.asInstanceOf[Object]))
   }
 
 
@@ -76,9 +76,9 @@ object Tag {
     @alwaysinline def size: Int = SizeOfPtr
     @alwaysinline def alignment: Int = SizeOfPtr
     @alwaysinline private[unsafe] override def load(rawptr: RawPtr): scala.Unit =
-      loadObject(rawptr).asInstanceOf[Unit]
+      castRawPtrToObject(loadRawPtr(rawptr)).asInstanceOf[Unit]
     @alwaysinline private[unsafe] override def store(rawptr: RawPtr, value: scala.Unit): Unit =
-      storeObject(rawptr, value.asInstanceOf[Object])
+      storeRawPtr(rawptr, castObjectToRawPtr(value.asInstanceOf[Object]))
   }
 
 

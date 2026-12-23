@@ -288,4 +288,35 @@ intptr_t scalanative_atomic_fetch_or_intptr(_Atomic(intptr_t)* atm, intptr_t val
 intptr_t scalanative_atomic_fetch_or_explicit_intptr(_Atomic(intptr_t)* atm, intptr_t val, memory_order memoryOrder) { return atomic_fetch_or_explicit(atm, val, memoryOrder);}
 intptr_t scalanative_atomic_fetch_xor_intptr(_Atomic(intptr_t)* atm, intptr_t val) { return atomic_fetch_xor(atm, val);}
 intptr_t scalanative_atomic_fetch_xor_explicit_intptr(_Atomic(intptr_t)* atm, intptr_t val, memory_order memoryOrder) { return atomic_fetch_xor_explicit(atm, val, memoryOrder);}
+
+#if defined(SCALANATIVE_HELIX_COMPRESSED_REFS)
+extern void *scalanative_GC_helix_atomic_load_ref(void *slot, int order);
+extern void scalanative_GC_helix_atomic_store_ref(void *slot, void *val, int order);
+extern void *scalanative_GC_helix_atomic_exchange_ref(void *slot, void *val, int order);
+extern bool scalanative_GC_helix_atomic_cas_ref(void *slot, void **expectedPtr, void *desired, int succOrder, int failOrder, bool weak);
+
+void scalanative_atomic_init_ref(void *atm, void *init_value) { scalanative_GC_helix_atomic_store_ref(atm, init_value, memory_order_relaxed); }
+void *scalanative_atomic_load_ref(void *atm) { return scalanative_GC_helix_atomic_load_ref(atm, -1); }
+void *scalanative_atomic_load_explicit_ref(void *atm, memory_order memoryOrder) { return scalanative_GC_helix_atomic_load_ref(atm, (int)memoryOrder); }
+void scalanative_atomic_store_ref(void *atm, void *val) { scalanative_GC_helix_atomic_store_ref(atm, val, -1); }
+void scalanative_atomic_store_explicit_ref(void *atm, void *val, memory_order memoryOrder) { scalanative_GC_helix_atomic_store_ref(atm, val, (int)memoryOrder); }
+void *scalanative_atomic_exchange_ref(void *atm, void *val) { return scalanative_GC_helix_atomic_exchange_ref(atm, val, -1); }
+void *scalanative_atomic_exchange_explicit_ref(void *atm, void *val, memory_order memoryOrder) { return scalanative_GC_helix_atomic_exchange_ref(atm, val, (int)memoryOrder); }
+bool scalanative_atomic_compare_exchange_strong_ref(void *atm, void **expected, void *desired) { return scalanative_GC_helix_atomic_cas_ref(atm, expected, desired, -1, -1, false); }
+bool scalanative_atomic_compare_exchange_strong_explicit_ref(void *atm, void **expected, void *desired, memory_order onSucc, memory_order onFail) { return scalanative_GC_helix_atomic_cas_ref(atm, expected, desired, (int)onSucc, (int)onFail, false); }
+bool scalanative_atomic_compare_exchange_weak_ref(void *atm, void **expected, void *desired) { return scalanative_GC_helix_atomic_cas_ref(atm, expected, desired, -1, -1, true); }
+bool scalanative_atomic_compare_exchange_weak_explicit_ref(void *atm, void **expected, void *desired, memory_order onSucc, memory_order onFail) { return scalanative_GC_helix_atomic_cas_ref(atm, expected, desired, (int)onSucc, (int)onFail, true); }
+#else
+void scalanative_atomic_init_ref(_Atomic(intptr_t)* atm, intptr_t init_value) { atomic_init(atm, init_value); }
+intptr_t scalanative_atomic_load_ref(_Atomic(intptr_t)* atm) { return atomic_load(atm); }
+intptr_t scalanative_atomic_load_explicit_ref(_Atomic(intptr_t)* atm, memory_order memoryOrder) { return atomic_load_explicit(atm, memoryOrder); }
+void scalanative_atomic_store_ref(_Atomic(intptr_t)* atm, intptr_t val) { atomic_store(atm, val); }
+void scalanative_atomic_store_explicit_ref(_Atomic(intptr_t)* atm, intptr_t val, memory_order memoryOrder) { atomic_store_explicit(atm, val, memoryOrder); }
+intptr_t scalanative_atomic_exchange_ref(_Atomic(intptr_t)* atm, intptr_t val) { return atomic_exchange(atm, val); }
+intptr_t scalanative_atomic_exchange_explicit_ref(_Atomic(intptr_t)* atm, intptr_t val, memory_order memoryOrder) { return atomic_exchange_explicit(atm, val, memoryOrder); }
+bool scalanative_atomic_compare_exchange_strong_ref(_Atomic(intptr_t)* atm, intptr_t* expected, intptr_t desired) { return atomic_compare_exchange_strong(atm, expected, desired); }
+bool scalanative_atomic_compare_exchange_strong_explicit_ref(_Atomic(intptr_t)* atm, intptr_t* expected, intptr_t desired, memory_order onSucc, memory_order onFail) { return atomic_compare_exchange_strong_explicit(atm, expected, desired, onSucc, scalanative_atomic_cas_failure_order(onFail)); }
+bool scalanative_atomic_compare_exchange_weak_ref(_Atomic(intptr_t)* atm, intptr_t* expected, intptr_t desired) { return atomic_compare_exchange_weak(atm, expected, desired); }
+bool scalanative_atomic_compare_exchange_weak_explicit_ref(_Atomic(intptr_t)* atm, intptr_t* expected, intptr_t desired, memory_order onSucc, memory_order onFail) { return atomic_compare_exchange_weak_explicit(atm, expected, desired, onSucc, scalanative_atomic_cas_failure_order(onFail)); }
+#endif
 #endif // defined(SCALANATIVE_COMPILE_ALWAYS) || defined(__SCALANATIVE_C_STDATOMIC)

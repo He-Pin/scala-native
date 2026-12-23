@@ -190,7 +190,8 @@ class IntrinsicsTest {
     case class FieldKind(size: Int, align: Int)
     val I = FieldKind(4, 4)
     val L = FieldKind(8, AlignOfLong)
-    val R = FieldKind(SizeOfPtr, SizeOfPtr)
+    val RefSize = if (isCompressedRefsEnabled) 4 else SizeOfPtr
+    val R = FieldKind(RefSize, RefSize)
     def alignTo(offset: Int, align: Int) = (offset + align - 1) / align * align
     def expectedSize(fields: FieldKind*): Int = {
       val (end, maxAlign) = fields.foldLeft((ClassHeaderSize, SizeOfPtr)) {

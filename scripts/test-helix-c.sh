@@ -2,21 +2,26 @@
 set -euo pipefail
 
 MODE="default"
-case "${1:-}" in
-  "")       MODE="default" ;;
-  --asan)   MODE="asan" ;;
-  --tsan)   MODE="tsan" ;;
-  --ubsan)  MODE="ubsan" ;;
-  -h|--help)
-    echo "Usage: $0 [--asan | --tsan | --ubsan]"
-    exit 0
-    ;;
-  *)
-    echo "Unknown option: $1" >&2
-    echo "Usage: $0 [--asan | --tsan | --ubsan]" >&2
-    exit 2
-    ;;
-esac
+COMPRESSED=0
+COMPRESSED_SHIFT=3
+for arg in "$@"; do
+  case "$arg" in
+    --asan)              MODE="asan" ;;
+    --tsan)              MODE="tsan" ;;
+    --ubsan)             MODE="ubsan" ;;
+    --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3 ;;
+    --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4 ;;
+    -h|--help)
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
@@ -57,23 +62,31 @@ CFG_FLAGS=(
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
 )
+if [[ "$COMPRESSED" -eq 1 ]]; then
+  CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")
+fi
 
 SRCS=()
 while IFS= read -r src; do
   SRCS+=("$src")
 done < <(
   echo "$ROOT/nativelib/src/test/c/helix_gc_test.c"
+  echo "$ROOT/nativelib/src/main/resources/scala-native/staticSections.c"
   find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
 
-echo "Building helix_gc_test ($MODE) with $CC..."
+LABEL="$MODE"
+if [[ "$COMPRESSED" -eq 1 ]]; then
+  LABEL="${MODE}+compressed(shift=${COMPRESSED_SHIFT})"
+fi
+echo "Building helix_gc_test ($LABEL) with $CC..."
 "$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" "${SRCS[@]}" -lpthread -lm -o "$OUT"
 if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "$OUT" >/dev/null 2>&1
 fi
-echo "Running helix_gc_test ($MODE)..."
+echo "Running helix_gc_test ($LABEL)..."
 if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
   "${RUN_PREFIX[@]}" "$OUT"
 else

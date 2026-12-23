@@ -2074,6 +2074,9 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
+  private def staticObjectAlign: Int =
+    math.max(platform.sizeOfPtr.toInt, meta.compressedRefAlignBytes)
+
   private def privateConst(
       value: nir.Val,
       section: Option[GlobalSections.Section]
@@ -2091,7 +2094,10 @@ private[codegen] abstract class AbstractCodeGen(
         ir.GlobalAttrs(
           linkage = ir.Linkage.Private,
           section = section.llvmName(meta.buildConfig),
-          align = ir.Alignment(platform.sizeOfPtr)
+          align = ir.Alignment(
+            if (section.holdsStaticObjects) staticObjectAlign
+            else platform.sizeOfPtr
+          )
         )
       case None =>
         ir.GlobalAttrs(
@@ -2122,7 +2128,7 @@ private[codegen] abstract class AbstractCodeGen(
         linkage = ir.Linkage.LinkOnceODR,
         visibility = ir.Visibility.Hidden,
         section = GlobalSections.Strings.llvmName(meta.buildConfig),
-        align = ir.Alignment(platform.sizeOfPtr),
+        align = ir.Alignment(staticObjectAlign),
         comdat = comdat
       )
     )
@@ -2492,7 +2498,10 @@ private[codegen] abstract class AbstractCodeGen(
           val section = meta.globalSections.forGlobal(name)
           // Of the type of the value, which may not be the declared one
           val init = value(rhs)
-          val sectionAlign = ir.Alignment(platform.sizeOfPtr)
+          val sectionAlign = ir.Alignment(
+            if (section.exists(_.holdsStaticObjects)) staticObjectAlign
+            else platform.sizeOfPtr
+          )
           val globalAttrs = section match {
             case Some(section) if section.anonymous =>
               ir.GlobalAttrs(
@@ -3981,6 +3990,13 @@ private[codegen] abstract class AbstractCodeGen(
           )
           helix.emitYieldPointCompilerFence(functionBuilder, inDirectStatepointFn)
         }
+
+      case HelixBarriers.GCHelixPinRefReg =>
+        require(
+          args.size == 1,
+          s"scalanative_GC_helix_pin_ref_reg expects 1 argument, got ${args.size}"
+        )
+        helix.emitPinRefReg(functionBuilder, value(args.head), result())
 
       case nir.Val.Global(pointee: nir.Global.Member, _)
           if lookup(pointee) == ty =>

@@ -682,7 +682,9 @@ private[codegen] trait MetadataCodeGen { self: AbstractCodeGen =>
                       line = toDILine(field.position.line),
                       offset = sizeInBits(offset),
                       baseType = baseType,
-                      size = sizeInBits(MemoryLayout.sizeOf(ty)),
+                      size = sizeInBits(
+                        MemoryLayout.sizeOf(ty, layout.usesCompressedRefs)
+                      ),
                       flags = flags
                     )
                   }

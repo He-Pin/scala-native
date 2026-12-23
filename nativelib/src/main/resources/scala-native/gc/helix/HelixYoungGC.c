@@ -15,8 +15,9 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
             refObj = HelixObject_ResolveForwarded(refObj);
             if (!HelixHeap_ContainsPtr(heap, refObj))
                 continue;
-            _Atomic(uintptr_t) *refSlot = HelixObject_ReferentSlot(refObj);
-            uintptr_t val = atomic_load_explicit(refSlot, memory_order_acquire);
+            void *refSlot = HelixObject_ReferentSlot(refObj);
+            uintptr_t val =
+                HelixSlot_Load(refSlot, false, memory_order_acquire);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
             uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
@@ -30,21 +31,19 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
                     // slot so a concurrent mutator clear() is never
                     // overwritten.
                     Object *newRef = HelixObject_ForwardedAddr(h);
-                    uintptr_t expected = val;
-                    if (atomic_compare_exchange_strong_explicit(
-                            refSlot, &expected, (uintptr_t)newRef,
+                    if (HelixSlot_CasStrong(
+                            refSlot, false, val, (uintptr_t)newRef,
                             memory_order_release, memory_order_relaxed)) {
                         HelixBarrier_MarkCardsRange(heap, (uintptr_t)refSlot,
-                                                    sizeof(uintptr_t));
+                                                    sizeof(HelixRef_t));
                     }
                 } else if (!HelixRegion_IsPinnedForDomain(
                                &heap->regions[rIdx], HELIX_CYCLE_PIN_YOUNG)) {
                     // Referent not reached strongly and not in a rescued
                     // pinned region -> clear weak reference atomically.
-                    uintptr_t expected = val;
-                    if (atomic_compare_exchange_strong_explicit(
-                            refSlot, &expected, 0, memory_order_release,
-                            memory_order_relaxed)) {
+                    if (HelixSlot_CasStrong(refSlot, false, val, 0,
+                                            memory_order_release,
+                                            memory_order_relaxed)) {
                         atomic_store_explicit(&heap->weakRefsCollectedPending,
                                               true, memory_order_release);
                     }
@@ -52,7 +51,7 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
                     // Emergency-pinned Young region stays in place; keep card
                     // dirty in case refObj resides in Old.
                     HelixBarrier_MarkCardsRange(heap, (uintptr_t)refSlot,
-                                                sizeof(uintptr_t));
+                                                sizeof(HelixRef_t));
                 }
             } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
                 // Preemptive Young GC during active Old Group Phase 4:
@@ -62,10 +61,9 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
                 // referent (or clear if dead after Old Mark) right here.
                 if (!HelixCollector_IsObjectLiveAfterOldMark(heap,
                                                              (Object *)val)) {
-                    uintptr_t expected = val;
-                    if (atomic_compare_exchange_strong_explicit(
-                            refSlot, &expected, 0, memory_order_release,
-                            memory_order_relaxed)) {
+                    if (HelixSlot_CasStrong(refSlot, false, val, 0,
+                                            memory_order_release,
+                                            memory_order_relaxed)) {
                         atomic_store_explicit(&heap->weakRefsCollectedPending,
                                               true, memory_order_release);
                     }
@@ -74,12 +72,11 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
                         heap, (Object *)val, NULL, &(*helixWorkerOldPlab()),
                         NULL, false, false, NULL);
                     if (newRef != (Object *)val) {
-                        uintptr_t expected = val;
-                        if (atomic_compare_exchange_strong_explicit(
-                                refSlot, &expected, (uintptr_t)newRef,
+                        if (HelixSlot_CasStrong(
+                                refSlot, false, val, (uintptr_t)newRef,
                                 memory_order_release, memory_order_relaxed)) {
                             HelixBarrier_MarkCardsRange(
-                                heap, (uintptr_t)refSlot, sizeof(uintptr_t));
+                                heap, (uintptr_t)refSlot, sizeof(HelixRef_t));
                         }
                     }
                 }
@@ -124,11 +121,11 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
-static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
                                   Object *owner, void *rawCtx) {
     (void)owner;
     YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
 
@@ -145,10 +142,9 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                                             ctx->oldPlab, ctx, false,
                                             ctx->verifiedObjectStart, NULL);
         if (resolved != (Object *)val) {
-            uintptr_t expected = val;
-            youngCasWon = atomic_compare_exchange_strong_explicit(
-                slot, &expected, (uintptr_t)resolved, memory_order_release,
-                memory_order_relaxed);
+            youngCasWon =
+                HelixSlot_CasStrong(slot, isWide, val, (uintptr_t)resolved,
+                                    memory_order_release, memory_order_relaxed);
         } else if (UNLIKELY(ctx->oldMarkingActive && ctx->fromEvacuatedCopy)) {
             // Pre-TAMS Young object evacuated to a post-TAMS To-Space copy
             // (which OldMark skips as allocate-black) hit an unforwarded
@@ -187,10 +183,8 @@ static INLINE void youngVisitSlot(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                 helix_evacuateObjectImpl(heap, (Object *)val, NULL,
                                          ctx->oldPlab, ctx, false, false, NULL);
             if (resolved != (Object *)val) {
-                uintptr_t expected = val;
-                atomic_compare_exchange_strong_explicit(
-                    slot, &expected, (uintptr_t)resolved, memory_order_release,
-                    memory_order_relaxed);
+                HelixSlot_CasStrong(slot, isWide, val, (uintptr_t)resolved,
+                                    memory_order_release, memory_order_relaxed);
             }
         }
     } else {
@@ -1050,10 +1044,10 @@ static void satbBridgeProcessTarget(HelixHeap *heap, Object *target,
     }
 }
 
-static void satbBridgeSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+static void satbBridgeSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
                                   Object *owner, void *rawCtx) {
     (void)owner;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
     // Dying pre-TAMS objects in emergency-rescued regions can retain stale

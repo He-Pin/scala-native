@@ -128,6 +128,14 @@ object LinktimeInfo {
   )
   private[scalanative] def isCompactObjectHeadersEnabled: Boolean = resolved
 
+  /** Whether managed reference fields and `ObjectArray` elements use 32-bit
+   *  compressed object references (64-bit Helix GC heaps <= 31 GiB).
+   */
+  @resolvedAtLinktime(
+    "scala.scalanative.meta.linktimeinfo.isCompressedRefsEnabled"
+  )
+  private[scalanative] def isCompressedRefsEnabled: Boolean = resolved
+
   // Referenced in nscplugin and codegen
   @resolvedAtLinktime(
     "scala.scalanative.meta.linktimeinfo.contendedPaddingWidth"

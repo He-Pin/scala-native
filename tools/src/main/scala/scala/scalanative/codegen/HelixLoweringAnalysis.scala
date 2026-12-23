@@ -25,8 +25,10 @@ import scalanative.nir.ControlFlow.{Block, Graph}
  */
 private[scalanative] final class HelixLoweringAnalysis(
     val nonHeapClasses: Set[nir.Global],
+    val mayBeNonHeapTypes: Set[nir.Global],
     val hasZoneAllocatedRefArray: Boolean,
     val hasCustomOffHeapObjects: Boolean,
+    val hasOffHeapDynamicObjects: Boolean,
     val offHeapOnlyTypes: Set[nir.Global],
     val immortalOrOffHeapTypes: Set[nir.Global],
     val nonLoadAllocatedClasses: Set[nir.Global],
@@ -46,6 +48,24 @@ private[scalanative] final class HelixLoweringAnalysis(
 
   def isGuaranteedInHeapClass(cls: Class): Boolean =
     !hasCustomOffHeapObjects && !nonHeapClasses.contains(cls.name)
+
+  /** True when every non-null runtime value of type `ty` is proven to reside strictly inside the GC heap `[heapBase, heapBase + heapSize)` (never in static
+   *  sections, stack-allocated lambdas, SafeZone, or custom off-heap memory). Enables branchless 3-instruction compressed-ref encode/decode.
+   */
+  def isGuaranteedHeapOnlyType(ty: nir.Type): Boolean =
+    if (hasCustomOffHeapObjects) false
+    else
+      ty match {
+        case nir.Type.Ref(name, _, _) =>
+          !mayBeNonHeapTypes.contains(name)
+        case nir.Type.Array(elemTy, _) =>
+          val arrCls = nir.Type.typeToArray.getOrElse(
+            elemTy,
+            nir.Type.typeToArray(nir.Rt.Object)
+          )
+          !mayBeNonHeapTypes.contains(arrCls)
+        case _ => false
+      }
 
   def isOffHeapOnlyType(ty: nir.Type)(implicit meta: Metadata): Boolean =
     if (!meta.platform.useHelixGCBarriers) false
@@ -112,8 +132,10 @@ private[scalanative] object HelixLoweringAnalysis {
 
   val Empty: HelixLoweringAnalysis = new HelixLoweringAnalysis(
     nonHeapClasses = Set.empty,
+    mayBeNonHeapTypes = Set.empty,
     hasZoneAllocatedRefArray = true,
     hasCustomOffHeapObjects = true,
+    hasOffHeapDynamicObjects = true,
     offHeapOnlyTypes = Set.empty,
     immortalOrOffHeapTypes = Set.empty,
     nonLoadAllocatedClasses = Set.empty,
@@ -287,7 +309,11 @@ private[scalanative] object HelixLoweringAnalysis {
     implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
 
     val nonHeap = mutable.Set.empty[nir.Global]
+    val mayBeNonHeap = mutable.Set.empty[nir.Global]
+    def markMayBeNonHeap(cls: Class): Unit =
+      cls.linearized.foreach(info => mayBeNonHeap += info.name)
     def markNonHeapWithAncestors(cls: Class): Unit = {
+      markMayBeNonHeap(cls)
       var cur: Option[Class] = Some(cls)
       while (cur.isDefined) {
         val c = cur.get
@@ -299,8 +325,11 @@ private[scalanative] object HelixLoweringAnalysis {
       }
     }
     // Static constant modules, java.lang.Class RTTIs, and static string
-    // literals reside outside the GC heap. Runtime-initialized modules
-    // (`!cls.isConstantModule`) are allocated in the GC heap via
+    // literals reside outside the GC heap. Static ByteArray/CharArray backing
+    // arrays of string literals also live in `__sn_strings`, so mark them in
+    // `mayBeNonHeap` (for compressed-ref decode/encode) without polluting
+    // `nonHeap` (they have no mutable reference fields). Runtime-initialized
+    // modules (`!cls.isConstantModule`) are allocated in the GC heap via
     // `scalanative_GC_helix_alloc_immortal` (unless explicitly zone-allocated
     // below), so writes to their own `var` fields safely use the branchless
     // 2-instruction `cardTableBias` fast path.
@@ -310,6 +339,8 @@ private[scalanative] object HelixLoweringAnalysis {
             cls.name == nir.Rt.ClassName ||
             cls.name == nir.Rt.StringName =>
         markNonHeapWithAncestors(cls)
+      case cls: Class if cls.name == Lower.ByteArrayName || cls.name == Lower.CharArrayName =>
+        markMayBeNonHeap(cls)
       case _ => ()
     }
     // Stack-allocated lambdas (LambdaEscapeAnalysis) and statically allocated
@@ -324,7 +355,21 @@ private[scalanative] object HelixLoweringAnalysis {
       case (_, _, cls) => markNonHeapWithAncestors(cls)
     }
     val objArrayZoneAllocName = Lower.arrayZoneAlloc(nir.Rt.Object)
+    val zoneArrayAllocByMethod: Map[nir.Global, nir.Global.Top] =
+      nir.Type.typeToArray.map {
+        case (ty, arrCls) => (Lower.arrayZoneAlloc(ty): nir.Global) -> arrCls
+      }.toMap + ((Lower.arrayZoneAllocOf(nir.Type.Byte, nir.Rt.BlobArray.name): nir.Global) -> nir.Rt.BlobArray.name)
+    val zoneArrayAllocByOwnerSig: Map[(nir.Global, nir.Sig), (nir.Global.Member, nir.Global.Top)] =
+      zoneArrayAllocByMethod.collect {
+        case (m: nir.Global.Member, arrCls) => (m.owner, m.sig) -> (m, arrCls)
+      }
+    def markZoneArrayClass(arrClsName: nir.Global): Unit =
+      meta.analysis.infos.get(arrClsName) match {
+        case Some(cls: Class) => markMayBeNonHeap(cls)
+        case _                => mayBeNonHeap += arrClsName
+      }
     var zoneRefArr = false
+    var hasZoneAllocatedObj = false
     var hasCustomOffHeapObj = false
     val nonLoadAllocated = mutable.Set.empty[nir.Global]
     val freshReturnCandidates = mutable.ArrayBuffer.empty[nir.Defn.Define]
@@ -338,9 +383,12 @@ private[scalanative] object HelixLoweringAnalysis {
               nonLoadAllocated += clsName
             }
             if (zoneOpt.isDefined) {
+              hasZoneAllocatedObj = true
               meta.analysis.infos.get(clsName).foreach {
                 case cls: Class => markNonHeapWithAncestors(cls)
-                case _          => nonHeap += clsName
+                case _          =>
+                  nonHeap += clsName
+                  mayBeNonHeap += clsName
               }
             } else if (isRefRet) {
               mayReturnFresh = true
@@ -349,9 +397,17 @@ private[scalanative] object HelixLoweringAnalysis {
             val cls = meta.lambdaClass(desc, impl.name)
             nonLoadAllocated += cls.name
           case nir.Inst.Let(_, nir.Op.Arrayalloc(ty, _, zoneOpt), _) =>
-            if (zoneOpt.isDefined && isHelixReferenceType(ty)) {
-              zoneRefArr = true
-            } else if (zoneOpt.isEmpty && isRefRet) {
+            if (zoneOpt.isDefined) {
+              hasZoneAllocatedObj = true
+              val arrClsName = nir.Type.typeToArray.getOrElse(
+                ty,
+                nir.Type.typeToArray(nir.Rt.Object)
+              )
+              markZoneArrayClass(arrClsName)
+              if (isHelixReferenceType(ty)) {
+                zoneRefArr = true
+              }
+            } else if (isRefRet) {
               mayReturnFresh = true
             }
           case nir.Inst.Let(
@@ -359,6 +415,10 @@ private[scalanative] object HelixLoweringAnalysis {
                 nir.Op.Call(_, nir.Val.Global(callee, _), _),
                 _
               ) =>
+            zoneArrayAllocByMethod.get(callee).foreach { arrClsName =>
+              hasZoneAllocatedObj = true
+              markZoneArrayClass(arrClsName)
+            }
             if (callee == objArrayZoneAllocName) {
               zoneRefArr = true
             }
@@ -369,10 +429,19 @@ private[scalanative] object HelixLoweringAnalysis {
             if (isRefRet) {
               mayReturnFresh = true
             }
-          case nir.Inst.Let(_, nir.Op.Method(obj, sig), _)
-              if sig == objArrayZoneAllocName.sig &&
-                obj.ty == nir.Type.Ref(objArrayZoneAllocName.owner) =>
-            zoneRefArr = true
+          case nir.Inst.Let(_, nir.Op.Method(obj, sig), _) =>
+            obj.ty match {
+              case nir.Type.Ref(owner, _, _) =>
+                zoneArrayAllocByOwnerSig.get((owner, sig)).foreach {
+                  case (zoneAllocMeth, arrClsName) =>
+                    hasZoneAllocatedObj = true
+                    markZoneArrayClass(arrClsName)
+                    if (zoneAllocMeth == objArrayZoneAllocName) {
+                      zoneRefArr = true
+                    }
+                }
+              case _ => ()
+            }
           case _ => ()
         }
         if (mayReturnFresh && d.insts.length <= 256) {
@@ -671,8 +740,10 @@ private[scalanative] object HelixLoweringAnalysis {
 
     new HelixLoweringAnalysis(
       nonHeapClasses = nonHeap.toSet,
+      mayBeNonHeapTypes = mayBeNonHeap.toSet,
       hasZoneAllocatedRefArray = zoneRefArr,
       hasCustomOffHeapObjects = hasCustomOffHeapObj,
+      hasOffHeapDynamicObjects = hasCustomOffHeapObj || hasZoneAllocatedObj || zoneRefArr,
       offHeapOnlyTypes = offHeapOnly.toSet,
       immortalOrOffHeapTypes = immortalOrOffHeap.toSet,
       nonLoadAllocatedClasses = nonLoadAllocated.toSet,

@@ -1,0 +1,371 @@
+// scalafmt: {maxColumn = 160}
+package scala.scalanative
+package codegen
+
+/** Dedicated NIR lowering for Helix GC 32-bit compressed object references (adaptive Shift=3 / Shift=4 decode/encode and compressed managed-reference atomic
+ *  intrinsics), extracted from [[HelixLowering]] for modularity.
+ */
+private[scalanative] final class HelixCompressedLowering(
+    meta: Metadata,
+    programAnalysis: () => HelixLoweringAnalysis
+) {
+  import HelixBarriers._
+
+  /** Lowers managed-reference atomic intrinsics (`atomic_{load,store,exchange,compare_exchange}_*_ref`) directly to the compressed-slot runtime entrypoints
+   *  when compressed references are enabled. Returns `true` if handled.
+   */
+  def tryGenAtomicRefCall(
+      buf: nir.InstructionBuilder,
+      n: nir.Local,
+      extName: String,
+      ty: nir.Type.Function,
+      args: Seq[nir.Val],
+      genVal: (nir.InstructionBuilder, nir.Val) => nir.Val,
+      copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Boolean = {
+    if (!meta.usesCompressedRefs) return false
+
+    def toPtrArg(v: nir.Val): nir.Val =
+      if (v.ty == nir.Type.Ptr) v
+      else if (v.ty.isInstanceOf[nir.Type.RefKind])
+        buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, v, unwind)
+      else buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, v, unwind)
+
+    def fromPtrRet(v: nir.Val, retTy: nir.Type): Unit =
+      if (retTy == nir.Type.Ptr)
+        buf.let(n, copyOrNamedValue(n, retTy, v), unwind)
+      else if (retTy.isInstanceOf[nir.Type.RefKind]) {
+        val cast = buf.conv(nir.Conv.Bitcast, retTy, v, unwind)
+        buf.let(n, copyOrNamedValue(n, retTy, cast), unwind)
+      } else if (retTy == nir.Type.Size) {
+        buf.let(n, nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Size, v), unwind)
+      } else {
+        buf.let(n, copyOrNamedValue(n, retTy, v), unwind)
+      }
+
+    if (HelixAtomicRefLoadNames.contains(extName)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = toPtrArg(loweredArgs(0))
+      val order =
+        if (extName.contains("_explicit_")) loweredArgs(1) else nir.Val.Int(-1)
+      val resPtr = buf.call(
+        GCHelixAtomicLoadRefSig,
+        GCHelixAtomicLoadRef,
+        Seq(slotPtr, order),
+        unwind
+      )
+      fromPtrRet(resPtr, ty.ret)
+      true
+    } else if (HelixAtomicRefStoreNames.contains(extName)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = toPtrArg(loweredArgs(0))
+      val valPtr = toPtrArg(loweredArgs(1))
+      val order =
+        if (extName.contains("_explicit_")) loweredArgs(2) else nir.Val.Int(-1)
+      buf.let(
+        n,
+        nir.Op.Call(
+          GCHelixAtomicStoreRefSig,
+          GCHelixAtomicStoreRef,
+          Seq(slotPtr, valPtr, order)
+        ),
+        unwind
+      )
+      true
+    } else if (HelixAtomicRefExchangeNames.contains(extName)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = toPtrArg(loweredArgs(0))
+      val valPtr = toPtrArg(loweredArgs(1))
+      val order =
+        if (extName.contains("_explicit_")) loweredArgs(2) else nir.Val.Int(-1)
+      val resPtr = buf.call(
+        GCHelixAtomicExchangeRefSig,
+        GCHelixAtomicExchangeRef,
+        Seq(slotPtr, valPtr, order),
+        unwind
+      )
+      fromPtrRet(resPtr, ty.ret)
+      true
+    } else if (HelixAtomicRefCasNames.contains(extName)) {
+      val loweredArgs = args.map(genVal(buf, _))
+      val slotPtr = toPtrArg(loweredArgs(0))
+      val expPtr = toPtrArg(loweredArgs(1))
+      val desiredPtr = toPtrArg(loweredArgs(2))
+      val isExplicit = extName.contains("_explicit_")
+      val isWeak = extName.contains("_weak_")
+      val succOrder = if (isExplicit) loweredArgs(3) else nir.Val.Int(-1)
+      val failOrder = if (isExplicit) loweredArgs(4) else nir.Val.Int(-1)
+      val weakFlag = if (isWeak) nir.Val.True else nir.Val.False
+      buf.let(
+        n,
+        nir.Op.Call(
+          GCHelixAtomicCasRefSig,
+          GCHelixAtomicCasRef,
+          Seq(slotPtr, expPtr, desiredPtr, succOrder, failOrder, weakFlag)
+        ),
+        unwind
+      )
+      true
+    } else {
+      false
+    }
+  }
+
+  /** Branchless 32-bit compressed reference decode (`uint32_t -> Ptr/Ref`). Uses closed-world `isGuaranteedHeapOnlyType` to emit a 3-instruction zero-branch
+   *  heap decode for ~90%+ of managed pointer loads, and falls back to cold `scalanative_GC_helix_decompress_offheap` only when the program uses dynamic
+   *  off-heap objects (`SafeZone` / `scalanative_object_set_rtti`).
+   */
+  def genDecodeCompressedRef(
+      buf: nir.InstructionBuilder,
+      enc: nir.Val,
+      resultTy: nir.Type,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    import buf._
+    val analysis = programAnalysis()
+    val sizeTy = nir.Type.Size
+    val shiftVal = nir.Val.Size(meta.compressedRefShift)
+
+    def decodeHeapOnly(): nir.Val = {
+      val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
+      val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
+      val heapDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+        unwind
+      )
+      val decodedAddr = bin(nir.Bin.Iadd, sizeTy, heapDecBase, shifted, unwind)
+      val nonZero = comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+      val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
+      val finalAddr = bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+      conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
+    }
+
+    def decodeHeapOrStatic(): nir.Val = {
+      val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
+      val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
+      val heapDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+        unwind
+      )
+      val staticDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
+        unwind
+      )
+      val isStatic = comp(
+        nir.Comp.Uge,
+        nir.Type.Int,
+        enc,
+        nir.Val.Int(CompressedReferences.StaticTag),
+        unwind
+      )
+      val staticMask = conv(nir.Conv.Sext, sizeTy, isStatic, unwind)
+      val baseDiff = bin(nir.Bin.Xor, sizeTy, heapDecBase, staticDecBase, unwind)
+      val maskedDiff = bin(nir.Bin.And, sizeTy, baseDiff, staticMask, unwind)
+      val base = bin(nir.Bin.Xor, sizeTy, heapDecBase, maskedDiff, unwind)
+      val decodedAddr = bin(nir.Bin.Iadd, sizeTy, base, shifted, unwind)
+      val nonZero = comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+      val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
+      val finalAddr = bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+      conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
+    }
+
+    val rawPtr =
+      if (analysis.isGuaranteedHeapOnlyType(resultTy)) {
+        decodeHeapOnly()
+      } else if (!analysis.hasOffHeapDynamicObjects) {
+        decodeHeapOrStatic()
+      } else {
+        val isOffheap = comp(
+          nir.Comp.Uge,
+          nir.Type.Int,
+          enc,
+          nir.Val.Int(CompressedReferences.OffheapTag),
+          unwind
+        )
+        val slowL = fresh()
+        val fastL = fresh()
+        val doneL = fresh()
+        val merged = nir.Val.Local(fresh(), nir.Type.Ptr)
+        branch(isOffheap, nir.Next(slowL), nir.Next(fastL))
+
+        label(fastL)
+        val fastPtr = decodeHeapOrStatic()
+        jump(nir.Next.Label(doneL, Seq(fastPtr)))
+
+        label(slowL)
+        val slowPtr = call(
+          GCHelixDecompressOffheapSig,
+          GCHelixDecompressOffheap,
+          Seq(enc),
+          nir.Next.None
+        )
+        jump(nir.Next.Label(doneL, Seq(slowPtr)))
+
+        label(doneL, Seq(merged))
+        merged
+      }
+
+    // Pin the decoded 64-bit pointer at the decode boundary so LLVM cannot sink
+    // decode past a subsequent call/safepoint (leaving only an unscannable
+    // 32-bit compressed index in a callee-saved register or stack slot) or fold
+    // `encode(decode(enc)) -> enc` across a GC safepoint.
+    val pinnedPtr = call(
+      GCHelixPinRefRegSig,
+      GCHelixPinRefReg,
+      Seq(rawPtr),
+      nir.Next.None
+    )
+
+    if (resultTy == nir.Type.Ptr) pinnedPtr
+    else conv(nir.Conv.Bitcast, resultTy, pinnedPtr, unwind)
+  }
+
+  /** Branchless 32-bit compressed reference encode (`Ptr/Ref -> uint32_t`). */
+  def genEncodeCompressedRef(
+      buf: nir.InstructionBuilder,
+      origVal: nir.Val,
+      storeVal: nir.Val,
+      slotTy: nir.Type,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    origVal match {
+      case nir.Val.Null | _: nir.Val.Zero =>
+        return nir.Val.Int(0)
+      case _ => ()
+    }
+    import buf._
+    val analysis = programAnalysis()
+    val sizeTy = nir.Type.Size
+    val shiftVal = nir.Val.Size(meta.compressedRefShift)
+    val rawPtr0 =
+      if (storeVal.ty == nir.Type.Ptr) storeVal
+      else conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
+    // Pin non-constant 64-bit references right before encoding (immediately
+    // preceding the compressed `i32` store) so LLVM cannot hoist/CSE a 32-bit
+    // encoded value across an intervening allocation/call while killing the
+    // 64-bit pointer register needed by conservative stack scanning.
+    val rawPtr =
+      if (isHelixConstantNonHeap(origVal)) rawPtr0
+      else
+        call(
+          GCHelixPinRefRegSig,
+          GCHelixPinRefReg,
+          Seq(rawPtr0),
+          nir.Next.None
+        )
+    val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
+
+    val heapOnly =
+      analysis.isGuaranteedHeapOnlyType(slotTy) ||
+        analysis.isGuaranteedHeapOnlyType(origVal.ty)
+
+    if (heapOnly) {
+      val heapDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+        unwind
+      )
+      val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
+      val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
+      val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+      val nonZero = comp(nir.Comp.Ine, sizeTy, addr, nir.Val.Size(0), unwind)
+      val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
+      bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
+    } else if (!analysis.hasOffHeapDynamicObjects) {
+      val heapBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapBaseIdx, unwind),
+        unwind
+      )
+      val heapSize = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapSizeIdx, unwind),
+        unwind
+      )
+      val heapOff = bin(nir.Bin.Isub, sizeTy, addr, heapBase, unwind)
+      val isStatic = comp(nir.Comp.Uge, sizeTy, heapOff, heapSize, unwind)
+      val staticMask = conv(nir.Conv.Sext, sizeTy, isStatic, unwind)
+      val heapDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+        unwind
+      )
+      val staticDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
+        unwind
+      )
+      val baseDiff = bin(nir.Bin.Xor, sizeTy, heapDecBase, staticDecBase, unwind)
+      val maskedDiff = bin(nir.Bin.And, sizeTy, baseDiff, staticMask, unwind)
+      val base = bin(nir.Bin.Xor, sizeTy, heapDecBase, maskedDiff, unwind)
+      val diff = bin(nir.Bin.Isub, sizeTy, addr, base, unwind)
+      val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
+      val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+      val nonZero = comp(nir.Comp.Ine, sizeTy, addr, nir.Val.Size(0), unwind)
+      val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
+      bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
+    } else {
+      val heapBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapBaseIdx, unwind),
+        unwind
+      )
+      val heapSize = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapSizeIdx, unwind),
+        unwind
+      )
+      val heapOff = bin(nir.Bin.Isub, sizeTy, addr, heapBase, unwind)
+      val inHeap = comp(nir.Comp.Ult, sizeTy, heapOff, heapSize, unwind)
+      val fastL = fresh()
+      val nonHeapL = fresh()
+      val slowL = fresh()
+      val doneL = fresh()
+      val merged = nir.Val.Local(fresh(), nir.Type.Int)
+      branch(inHeap, nir.Next(fastL), nir.Next(nonHeapL))
+
+      label(fastL)
+      val heapDecBase = load(
+        sizeTy,
+        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+        unwind
+      )
+      val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
+      val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
+      val fastEnc = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
+      jump(nir.Next.Label(doneL, Seq(fastEnc)))
+
+      label(nonHeapL)
+      val isNull = comp(nir.Comp.Ieq, sizeTy, addr, nir.Val.Size(0), unwind)
+      branch(isNull, nir.Next.Label(doneL, Seq(nir.Val.Int(0))), nir.Next(slowL))
+
+      label(slowL)
+      val slowEnc = call(
+        GCHelixCompressOffheapSig,
+        GCHelixCompressOffheap,
+        Seq(rawPtr),
+        nir.Next.None
+      )
+      jump(nir.Next.Label(doneL, Seq(slowEnc)))
+
+      label(doneL, Seq(merged))
+      merged
+    }
+  }
+}

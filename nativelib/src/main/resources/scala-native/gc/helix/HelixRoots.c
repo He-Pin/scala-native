@@ -3,6 +3,7 @@
 
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
+#include "staticSections.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
@@ -1271,16 +1272,114 @@ void HelixRoots_ScanThreadsStealing(HelixHeap *heap, uint32_t committed,
 #endif
 }
 
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+static INLINE void scanCustomCompressed32(HelixRootScanCtx *ctx, uint32_t enc,
+                                          size_t maxEnc, uintptr_t decodeBase) {
+    if (enc < HELIX_COMPRESSED_HEAP_MIN_ENC || (size_t)enc >= maxEnc) {
+        return;
+    }
+    HelixHeap *const heap = ctx->heap;
+    uintptr_t addr = decodeBase + ((uintptr_t)enc << HELIX_COMPRESSED_SHIFT);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+    if (rIdx >= ctx->committed) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (HelixRegion_IsInactiveState(st)) {
+        return;
+    }
+    uintptr_t rTop = atomic_load_explicit(&r->top, memory_order_acquire);
+    if (addr >= rTop) {
+        return;
+    }
+    // Compressed references always target an exact managed object base address
+    // (never interior bytes). When the region's allocBitmap is FULL, reject
+    // non-object-start words immediately to prevent false pinning.
+    if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
+            HELIX_BM_FULL &&
+        !HelixBitmap_Test(&heap->allocBitmap,
+                          HelixHeap_GranuleIndex(heap, addr))) {
+        return;
+    }
+    scanConservativeWord(ctx, addr);
+}
+#endif
+
+NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
+                                                void *low, void *high) {
+    if (high <= low) {
+        return;
+    }
+    size_t bytes = (uintptr_t)high - (uintptr_t)low;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    // Static `__sn_globals` holds only 64-bit module slots; scan via the fast
+    // 64-bit SIMD range scanner without 32-bit splitting.
+    const SNStaticSection *globalsSec = scalanative_static_globals_section();
+    if (globalsSec != NULL && low == (void *)globalsSec->start &&
+        high == (void *)globalsSec->end) {
+        size_t words = bytes / sizeof(word_t);
+        HelixRoots_ScanConservativeRange(ctx, (word_t **)low, words,
+                                         sizeof(word_t));
+        return;
+    }
+    HelixHeap *const heap = ctx->heap;
+    size_t committedEnc =
+        ((size_t)ctx->committed << heap->regionShift) >> HELIX_COMPRESSED_SHIFT;
+    size_t maxEnc = (size_t)HELIX_COMPRESSED_HEAP_MIN_ENC + committedEnc;
+    if (maxEnc > (size_t)HELIX_COMPRESSED_STATIC_TAG) {
+        maxEnc = (size_t)HELIX_COMPRESSED_STATIC_TAG;
+    }
+    const uintptr_t decodeBase = scalanative_GC_helix_heap_decode_base;
+    uintptr_t cur = ((uintptr_t)low + 3U) & ~(uintptr_t)3U;
+    uintptr_t end = (uintptr_t)high & ~(uintptr_t)3U;
+    if (end > cur) {
+        ctx->scannedBytes += (uint64_t)(end - cur);
+    }
+    if ((cur & (sizeof(word_t) - 1U)) != 0U && cur + sizeof(uint32_t) <= end) {
+        uint32_t enc = 0U;
+        HELIX_SWAR_MEMCPY(&enc, (const void *)cur, sizeof(uint32_t));
+        scanCustomCompressed32(ctx, enc, maxEnc, decodeBase);
+        cur += sizeof(uint32_t);
+    }
+    while (cur + sizeof(word_t) <= end) {
+        word_t w = 0;
+        HELIX_SWAR_MEMCPY(&w, (const void *)cur, sizeof(word_t));
+        if (HelixHeap_ContainsAddr(heap, w)) {
+            scanConservativeWord(ctx, w);
+        }
+        // Always also scan both 32-bit halves: a custom-root / SafeZone object
+        // may pack a 32-bit compressed ref adjacent to a small 32-bit scalar
+        // (e.g. `1` or `2` matching `heapBase >> 32`) whose combined 64-bit
+        // pattern happens to fall in `[heapBase, heapBase + heapMaxBytes)`.
+        // The `0x00100000` guard band + `allocBitmap` check reject false pins.
+        scanCustomCompressed32(ctx, (uint32_t)w, maxEnc, decodeBase);
+        scanCustomCompressed32(ctx, (uint32_t)(w >> 32), maxEnc, decodeBase);
+        cur += sizeof(word_t);
+    }
+    if (cur + sizeof(uint32_t) <= end) {
+        uint32_t enc = 0U;
+        HELIX_SWAR_MEMCPY(&enc, (const void *)cur, sizeof(uint32_t));
+        scanCustomCompressed32(ctx, enc, maxEnc, decodeBase);
+    }
+#else
+    size_t words = bytes / sizeof(word_t);
+    HelixRoots_ScanConservativeRange(ctx, (word_t **)low, words,
+                                     sizeof(word_t));
+#endif
+}
+
 static void scanCustomRoots(HelixRootScanCtx *ctx) {
     HelixCustomRoots *roots = &ctx->heap->customRoots;
     mutex_lock(&roots->lock);
     for (HelixRootNode *it = roots->head; it != NULL; it = it->next) {
         if (it->high > it->low) {
-            size_t words =
-                ((uintptr_t)it->high - (uintptr_t)it->low) / sizeof(word_t);
-            if (ctx->bdYoung) g_rootsBD.customWords += words;
-            HelixRoots_ScanConservativeRange(ctx, (word_t **)it->low, words,
-                                  sizeof(word_t));
+            if (ctx->bdYoung) {
+                g_rootsBD.customWords +=
+                    ((uintptr_t)it->high - (uintptr_t)it->low) / sizeof(word_t);
+            }
+            HelixRoots_ScanCustomRootRange(ctx, it->low, it->high);
         }
     }
     mutex_unlock(&roots->lock);

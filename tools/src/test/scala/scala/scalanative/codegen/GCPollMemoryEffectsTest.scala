@@ -91,4 +91,60 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
     assertTrue("no poll found", attrs.nonEmpty)
     attrs.foreach(a => assertEquals("", a))
   }
+
+  @Test def helixCompressedPinRefRegEmitsOpaqueAsmWithoutDecl(): Unit = {
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val refSources = Map(
+      "Main.scala" ->
+        """|final class Box(var v: AnyRef)
+           |object Main {
+           |  @noinline def copyTwice(src: Box): Box = {
+           |    val x = src.v
+           |    val a = new Box(x)
+           |    val b = new Box(x)
+           |    if (a.v eq b.v) a else b
+           |  }
+           |  def main(args: Array[String]): Unit = println(copyTwice(new Box(args)))
+           |}""".stripMargin
+    )
+    codegen(
+      entry = "Main",
+      sources = refSources,
+      setupConfig = _.withTargetTriple("arm64-apple-macosx11.0.0")
+        .withGC(scala.scalanative.build.GC.helix)
+        .withMultithreading(true)
+        .withEmitTextualIR(false)
+    ) {
+      case (_, _, outfiles) =>
+        val modules =
+          outfiles.filter(_.toString.endsWith(".bc")).map(disassemble)
+        val GroupId = """#\d+""".r
+        val pinLines = modules.flatMap { module =>
+          assertFalse(
+            "Compiler-only pin_ref_reg must never emit an extern declaration",
+            module.contains("scalanative_GC_helix_pin_ref_reg")
+          )
+          val lines = module.linesIterator.toVector
+          lines.filter(_.contains("asm sideeffect \"\", \"=r,0\"")).map { ln =>
+            val attrs = ln.substring(ln.lastIndexOf(')') + 1).trim
+            GroupId
+              .findFirstIn(attrs)
+              .flatMap(id => lines.find(_.startsWith(s"attributes $id =")))
+              .getOrElse(attrs)
+          }
+        }
+        assertTrue(
+          "Compressed Helix refs must emit opaque pin_ref_reg inline asm",
+          pinLines.nonEmpty
+        )
+        for (a <- pinLines) {
+          assertTrue(
+            a,
+            a.contains("memory(inaccessiblemem: readwrite)") ||
+              a.contains("inaccessiblememonly")
+          )
+          assertTrue(a, a.contains("nounwind"))
+        }
+    }
+  }
 }

@@ -275,8 +275,8 @@ void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj, void *ctx) {
                          rctx->spans, true);
 }
 
-static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
-                                     uintptr_t val, HelixLocalStack *stack,
+static INLINE void oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
+                                     HelixLocalStack *stack,
                                      HelixLocalStack *youngStack,
                                      HelixLocalStack *weakStack,
                                      HelixLocalSpanQueue *localSpans,
@@ -364,6 +364,58 @@ static INLINE void oldMarkVisitObjectPrecise(
         if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
             ArrayHeader *ah = (ArrayHeader *)obj;
             size_t len = (size_t)ah->length;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+            _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
+            size_t i = 0;
+            for (; i + 4 <= len; i += 4) {
+                uint32_t encs[4];
+#if defined(HELIX_SIMD_TSAN)
+                encs[0] = atomic_load_explicit(&elems[i], memory_order_acquire);
+                encs[1] =
+                    atomic_load_explicit(&elems[i + 1], memory_order_acquire);
+                encs[2] =
+                    atomic_load_explicit(&elems[i + 2], memory_order_acquire);
+                encs[3] =
+                    atomic_load_explicit(&elems[i + 3], memory_order_acquire);
+#else
+                encs[0] = atomic_load_explicit(&elems[i], memory_order_relaxed);
+                encs[1] =
+                    atomic_load_explicit(&elems[i + 1], memory_order_relaxed);
+                encs[2] =
+                    atomic_load_explicit(&elems[i + 2], memory_order_relaxed);
+                encs[3] =
+                    atomic_load_explicit(&elems[i + 3], memory_order_relaxed);
+#endif
+                uint32_t mask = HelixSimd_InHeapMask4Compressed(encs);
+                while (mask != 0U) {
+                    unsigned k = HelixSwar_Ctz32(mask);
+                    mask = HelixSwar_ClearLowestBit32(mask);
+                    uintptr_t val = HelixCompressed_DecodeHeap(encs[k]);
+                    oldMarkProcessRef(heap, (void *)&elems[i + k], val, stack,
+                                      youngStack, weakStack, localSpans,
+                                      recordCRDT, srcRegion);
+                }
+                if (isParallel && UNLIKELY((i & 252U) == 252U)) {
+                    if (localSpans->pushChunk != NULL &&
+                        localSpans->pushChunk->count >= 8U &&
+                        HelixSpanQueue_ChunkCount(localSpans->shared) == 0U) {
+                        HelixLocalSpanQueue_Publish(localSpans);
+                    }
+                    HelixLocalStack_ShareHalf(youngStack);
+                    HelixLocalStack_ShareHalf(stack);
+                }
+            }
+            for (; i < len; i++) {
+                uint32_t enc =
+                    atomic_load_explicit(&elems[i], memory_order_acquire);
+                if (HelixCompressed_IsHeapEnc(enc)) {
+                    oldMarkProcessRef(heap, (void *)&elems[i],
+                                      HelixCompressed_DecodeHeap(enc), stack,
+                                      youngStack, weakStack, localSpans,
+                                      recordCRDT, srcRegion);
+                }
+            }
+#else
             _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(ah + 1);
             uintptr_t heapBase = heap->heapBase;
             size_t heapSize = heap->heapMaxBytes;
@@ -391,8 +443,8 @@ static INLINE void oldMarkVisitObjectPrecise(
                 while (mask != 0U) {
                     unsigned k = (unsigned)__builtin_ctz(mask);
                     mask &= mask - 1U;
-                    oldMarkProcessRef(heap, &elems[i + k], vals[k], stack,
-                                      youngStack, weakStack, localSpans,
+                    oldMarkProcessRef(heap, (void *)&elems[i + k], vals[k],
+                                      stack, youngStack, weakStack, localSpans,
                                       recordCRDT, srcRegion);
                 }
                 // Mid-array work-stealing pulse every 256 slots: expose
@@ -412,20 +464,23 @@ static INLINE void oldMarkVisitObjectPrecise(
                 uintptr_t val =
                     atomic_load_explicit(&elems[i], memory_order_acquire);
                 if (val != 0) {
-                    oldMarkProcessRef(heap, &elems[i], val, stack, youngStack,
-                                      weakStack, localSpans, recordCRDT,
-                                      srcRegion);
+                    oldMarkProcessRef(heap, (void *)&elems[i], val, stack,
+                                      youngStack, weakStack, localSpans,
+                                      recordCRDT, srcRegion);
                 }
             }
+#endif
         }
         return;
     }
 
     int32_t *offsets = rtti->refFieldOffsets;
     for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        _Atomic(uintptr_t) *slot =
-            (_Atomic(uintptr_t) *)((uintptr_t)obj + (size_t)offsets[i]);
-        uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+        int32_t rawOff = offsets[i];
+        bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+        size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+        void *slot = (void *)((uintptr_t)obj + byteOff);
+        uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
         if (val != 0) {
             oldMarkProcessRef(heap, slot, val, stack, youngStack, weakStack,
                               localSpans, recordCRDT, srcRegion);
@@ -434,8 +489,8 @@ static INLINE void oldMarkVisitObjectPrecise(
 
     int32_t refKind = Rtti_ReferenceKind(rtti);
     if (UNLIKELY(refKind == RTTI_REFERENCE_KIND_SOFT && includeSoftReferent)) {
-        _Atomic(uintptr_t) *slot = HelixObject_ReferentSlot(obj);
-        uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+        void *slot = HelixObject_ReferentSlot(obj);
+        uintptr_t val = HelixSlot_Load(slot, false, memory_order_acquire);
         if (val != 0) {
             oldMarkProcessRef(heap, slot, val, stack, youngStack, weakStack,
                               localSpans, recordCRDT, srcRegion);
@@ -1043,12 +1098,12 @@ typedef struct BuildRSetCardCtx {
     uint32_t srcRegion;
 } BuildRSetCardCtx;
 
-static void buildRSetOverflowSlotVisitor(HelixHeap *heap,
-                                         _Atomic(uintptr_t) *slot,
-                                         Object *owner, void *rawCtx) {
+static void buildRSetOverflowSlotVisitor(HelixHeap *heap, void *slot,
+                                         bool isWide, Object *owner,
+                                         void *rawCtx) {
     (void)owner;
     BuildRSetCardCtx *ctx = (BuildRSetCardCtx *)rawCtx;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
     Object *target = HelixObject_ResolveForwarded((Object *)val);

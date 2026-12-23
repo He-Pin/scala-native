@@ -158,7 +158,7 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
     // never humongous, never BlobArray, zeroed >= TAMS).
     if (LIKELY(newLen <= 1024)) {
         size_t size =
-            Helix_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(uintptr_t),
+            Helix_AlignUp(sizeof(ArrayHeader) + newLen * sizeof(HelixRef_t),
                           HELIX_ALLOC_ALIGNMENT);
         MutatorThread *self = currentMutatorThread;
         if (LIKELY(self != NULL)) {
@@ -170,16 +170,16 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
                 __builtin_prefetch((void *)(cur + 288), 0, 3);
                 ArrayHeader *arr = (ArrayHeader *)cur;
                 arr->length = (int32_t)newLen;
-                arr->stride = (int32_t)sizeof(uintptr_t);
+                arr->stride = (int32_t)sizeof(HelixRef_t);
                 Object_SetRtti((Object *)arr, arrcls);
                 if (LIKELY(copyLen > 0)) {
                     const HelixBarrierState *st = &scalanative_GC_helix_state;
                     uint8_t evacActive = atomic_load_explicit(
                         (_Atomic(uint8_t) *)&st->evacActive,
                         memory_order_relaxed);
-                    uintptr_t *dstSlots = (uintptr_t *)(arr + 1);
-                    const uintptr_t *srcSlots =
-                        (const uintptr_t *)((const ArrayHeader *)srcObj + 1) +
+                    HelixRef_t *dstSlots = (HelixRef_t *)(arr + 1);
+                    const HelixRef_t *srcSlots =
+                        (const HelixRef_t *)((const ArrayHeader *)srcObj + 1) +
                         srcPos;
                     if (LIKELY(evacActive == 0 && copyLen <= 8)) {
                         size_t i = 0;

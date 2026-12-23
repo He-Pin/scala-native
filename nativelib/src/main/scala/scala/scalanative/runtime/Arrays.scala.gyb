@@ -191,7 +191,7 @@ object Array {
 %{
    types = {'Boolean': 1, 'Char': 2, 'Byte': 1, 'Short': 2,
             'Int': 4, 'Long': 8, 'Float': 4, 'Double': 8, 
-            'Object': 'castRawSizeToInt(Intrinsics.sizeOf[RawPtr])',
+            'Object': '(if (LinktimeInfo.isCompressedRefsEnabled) 4 else castRawSizeToInt(Intrinsics.sizeOf[RawPtr]))',
             'Blob': 1 # Array[Byte] but scanned
           }
 }%
@@ -245,7 +245,11 @@ final class ${T}Array private () extends Array[${Repr}] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
+% if T == 'Object':
+    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + stride * i)
+% else:
     elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + ${sizeT} * i)
+% end
   }
 
   @inline def apply(i: Int): ${Repr} = load${Repr}(atRaw(i))
@@ -254,7 +258,11 @@ final class ${T}Array private () extends Array[${Repr}] {
 
   @inline override def clone(): ${T}Array = {
     val arrcls  = classOf[${T}Array]
+% if T == 'Object':
+    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(stride))
+% else:
     val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(${sizeT}))
+% end
     val src     = castObjectToRawPtr(this)
   % if T == 'Object':
     if (LinktimeInfo.gc.isHelix) {
@@ -267,7 +275,7 @@ final class ${T}Array private () extends Array[${Repr}] {
       ffi.memcpy(
         elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
         elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castIntToRawSizeUnsigned(${sizeT} * length)
+        castIntToRawSizeUnsigned(stride * length)
       ): Unit
     }
   % else:
@@ -287,12 +295,22 @@ final class ${T}Array private () extends Array[${Repr}] {
 
 object ${T}Array {
 
+% if T == 'Object':
+  @inline private def elementStride: Int =
+    if (LinktimeInfo.isCompressedRefsEnabled) 4
+    else castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
+
+% end
   @inline def alloc(length: Int): ${T}Array = {
     if (length < 0) {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[${T}Array]
+% if T == 'Object':
+    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(elementStride))
+% else:
     val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(${sizeT})) 
+% end
     val array = castRawPtrToObject(arr).asInstanceOf[${T}Array]
   % if T == 'Blob':
     array.setScannableLimitUnsafe(length)
@@ -305,12 +323,18 @@ object ${T}Array {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[${T}Array]
+% if T == 'Object':
+    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + elementStride * length)
+% else:
     val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + ${sizeT} * length)
+% end
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[${T}Array]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
   % if T == 'Blob':
     array.setScannableLimitUnsafe(length)
+  % elif T == 'Object':
+    storeInt(elemRawPtr(arr, MemoryLayout.Array.StrideOffset), elementStride)
   % else:
     storeInt(elemRawPtr(arr, MemoryLayout.Array.StrideOffset), ${sizeT})
   % end
@@ -320,10 +344,33 @@ object ${T}Array {
   @inline def snapshot(length: Int, data: RawPtr): ${T}Array = {
     val arr  = alloc(length)
     if(length > 0) {
+  % if T == 'Object':
+      if (LinktimeInfo.isCompressedRefsEnabled) {
+        val ptrSize = castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
+        var i = 0
+        while (i < length) {
+          val elem = castRawPtrToObject(
+            loadRawPtr(elemRawPtr(data, castIntToRawSizeUnsigned(ptrSize * i)))
+          )
+          storeObject(arr.atRawUnsafe(i), elem)
+          i += 1
+        }
+      } else {
+        val dst  = arr.atRawUnsafe(0)
+        val src  = data
+        if (LinktimeInfo.gc.isHelix) {
+          GC.arraycopyRefs(dst, src, castIntToRawSizeUnsigned(length))
+        } else {
+          val size = castIntToRawSizeUnsigned(elementStride * length)
+          ffi.memcpy(dst, src, size): Unit
+        }
+      }
+  % else:
       val dst  = arr.atRawUnsafe(0)
       val src  = data
       val size = castIntToRawSizeUnsigned(${sizeT} * length)
       ffi.memcpy(dst, src, size)
+  % end
     }
     arr
   }

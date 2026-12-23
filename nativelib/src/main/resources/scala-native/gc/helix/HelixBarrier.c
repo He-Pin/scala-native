@@ -13,12 +13,18 @@ _Alignas(HELIX_CACHE_LINE_SIZE) HelixBarrierState scalanative_GC_helix_state = {
 void HelixBarrier_Init(HelixHeap *heap) {
     scalanative_GC_helix_heap_base = heap->heapBase;
     scalanative_GC_helix_heap_size = heap->heapMaxBytes;
+    scalanative_GC_helix_heap_decode_base =
+        heap->heapBase -
+        ((uintptr_t)HELIX_COMPRESSED_HEAP_MIN_ENC << HELIX_COMPRESSED_SHIFT);
+    scalanative_GC_helix_static_decode_base =
+        heap->staticBase -
+        ((uintptr_t)HELIX_COMPRESSED_STATIC_TAG << HELIX_COMPRESSED_SHIFT);
     scalanative_GC_helix_cset_table = heap->csetTable;
     scalanative_GC_helix_card_table = heap->cardTable;
     scalanative_GC_helix_card_table_bias =
         (uint8_t *)((uintptr_t)heap->cardTable -
                     (heap->heapBase >> HELIX_CARD_SHIFT));
-    scalanative_GC_helix_region_shift = (size_t)heap->regionShift;
+    scalanative_GC_helix_region_shift = (uint8_t)heap->regionShift;
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0,
         memory_order_release);
@@ -120,7 +126,7 @@ static inline void HelixBarrier_EnqueueSatbRef(HelixHeap *heap, void *ref) {
 // Loaded Value Barrier (LVB) middle-path stub & evacuation slow path
 // =============================================================================
 static HELIX_LVB_SLOW_PATH NOINLINE void *
-helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
+helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset, bool isWideSlot) {
     HelixHeap *heap = &helixHeap;
     Object *result = (Object *)ref;
     if (cset == HELIX_CSET_YOUNG &&
@@ -145,9 +151,8 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
     // Self-heal heap slot if it still points to the stale From-Space address.
     if (result != (Object *)ref && slot != NULL &&
         HelixHeap_ContainsPtr(heap, slot)) {
-        uintptr_t expected = (uintptr_t)ref;
-        bool casWon = atomic_compare_exchange_strong_explicit(
-            (_Atomic(uintptr_t) *)slot, &expected, (uintptr_t)result,
+        bool casWon = HelixSlot_CasStrong(
+            slot, isWideSlot, (uintptr_t)ref, (uintptr_t)result,
             memory_order_release, memory_order_relaxed);
         // If a mutator LVB self-healed a non-Young slot by promoting a
         // HELIX_CSET_YOUNG target into HELIX_REGION_OLD during an active Old
@@ -195,7 +200,7 @@ scalanative_GC_helix_load_barrier(void *ref, void *slot) {
     if (LIKELY(cset == HELIX_CSET_NONE)) {
         return ref;
     }
-    return helixLoadBarrierEvacSlow(ref, slot, cset);
+    return helixLoadBarrierEvacSlow(ref, slot, cset, false);
 }
 
 HELIX_LVB_SLOW_PATH NOINLINE void *
@@ -206,8 +211,44 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
         uintptr_t off = (uintptr_t)ref - st->heapBase;
         if (UNLIKELY(off < st->heapSize)) {
             size_t rIdx = off >> st->regionShift;
-            if (UNLIKELY(st->csetTable[rIdx] != 0)) {
+            if (UNLIKELY(atomic_load_explicit(
+                             (_Atomic(uint8_t) *)&st->csetTable[rIdx],
+                             memory_order_relaxed) != 0)) {
                 return scalanative_GC_helix_load_barrier(ref, slot);
+            }
+        }
+    }
+    return ref;
+}
+
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_barrier_wide(void *ref, void *slot) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    uintptr_t off = (uintptr_t)ref - st->heapBase;
+    if (LIKELY(off >= st->heapSize)) {
+        return ref;
+    }
+    size_t regionIdx = off >> st->regionShift;
+    uint8_t cset = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&st->csetTable[regionIdx], memory_order_relaxed);
+    if (LIKELY(cset == HELIX_CSET_NONE)) {
+        return ref;
+    }
+    return helixLoadBarrierEvacSlow(ref, slot, cset, true);
+}
+
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_load_barrier_wide_fast(void *ref, void *slot) {
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    if (UNLIKELY(atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
+                                      memory_order_relaxed) != 0)) {
+        uintptr_t off = (uintptr_t)ref - st->heapBase;
+        if (UNLIKELY(off < st->heapSize)) {
+            size_t rIdx = off >> st->regionShift;
+            if (UNLIKELY(atomic_load_explicit(
+                             (_Atomic(uint8_t) *)&st->csetTable[rIdx],
+                             memory_order_relaxed) != 0)) {
+                return scalanative_GC_helix_load_barrier_wide(ref, slot);
             }
         }
     }
@@ -217,7 +258,7 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
 // =============================================================================
 // SATB Pre-Write Barrier & WeakReference.get() Keep-Alive
 // =============================================================================
-static inline void helixSatbRecordUnverifiedVal(HelixHeap *heap, void *oldVal) {
+void HelixBarrier_RecordSatbUnverifiedVal(HelixHeap *heap, void *oldVal) {
     if (oldVal != NULL && HelixHeap_ContainsPtr(heap, oldVal)) {
         uintptr_t addr = (uintptr_t)oldVal;
         uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
@@ -246,9 +287,8 @@ scalanative_GC_helix_satb_barrier(void *slot) {
             memory_order_acquire) == 0) {
         return;
     }
-    void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
-                                                memory_order_relaxed);
-    helixSatbRecordUnverifiedVal(heap, oldVal);
+    void *oldVal = (void *)HelixSlot_Load(slot, false, memory_order_relaxed);
+    HelixBarrier_RecordSatbUnverifiedVal(heap, oldVal);
 }
 
 HELIX_BARRIER_SLOW_PATH NOINLINE void
@@ -257,6 +297,30 @@ scalanative_GC_helix_satb_fast(void *slot) {
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
                      memory_order_relaxed) != 0)) {
         scalanative_GC_helix_satb_barrier(slot);
+    }
+}
+
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_barrier_wide(void *slot) {
+    HelixHeap *heap = &helixHeap;
+    if (slot == NULL)
+        return;
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+            memory_order_acquire) == 0) {
+        return;
+    }
+    void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
+                                                memory_order_relaxed);
+    HelixBarrier_RecordSatbUnverifiedVal(heap, oldVal);
+}
+
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_wide_fast(void *slot) {
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+                     memory_order_relaxed) != 0)) {
+        scalanative_GC_helix_satb_barrier_wide(slot);
     }
 }
 
@@ -291,8 +355,7 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     if (referentSlot == NULL)
         return NULL;
     HelixHeap *heap = &helixHeap;
-    _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)referentSlot;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t val = HelixSlot_Load(referentSlot, false, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val)) {
         return (void *)val;
     }
@@ -308,12 +371,11 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
             uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
             if (HelixObject_IsForwardedWord(h)) {
                 Object *fwd = HelixObject_ForwardedAddr(h);
-                uintptr_t expected = val;
-                if (atomic_compare_exchange_strong_explicit(
-                        slot, &expected, (uintptr_t)fwd, memory_order_release,
-                        memory_order_relaxed)) {
+                if (HelixSlot_CasStrong(referentSlot, false, val,
+                                        (uintptr_t)fwd, memory_order_release,
+                                        memory_order_relaxed)) {
                     HelixBarrier_MarkCardsRange(heap, (uintptr_t)referentSlot,
-                                                sizeof(uintptr_t));
+                                                sizeof(HelixRef_t));
                 }
                 val = (uintptr_t)fwd;
                 if (!HelixHeap_ContainsAddr(heap, val))
@@ -322,10 +384,9 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
             } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 // Dying Young referent: clear atomically and refuse
                 // resurrection.
-                uintptr_t expected = val;
-                if (atomic_compare_exchange_strong_explicit(
-                        slot, &expected, 0, memory_order_release,
-                        memory_order_relaxed)) {
+                if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
                 }
@@ -338,22 +399,20 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
         Object *resolved = HelixObject_ResolveForwarded((Object *)val);
         if (!HelixCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
             // Dying Old referent: clear atomically and refuse resurrection.
-            uintptr_t expected = val;
-            if (atomic_compare_exchange_strong_explicit(slot, &expected, 0,
-                                                        memory_order_release,
-                                                        memory_order_relaxed)) {
+            if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                    memory_order_release,
+                                    memory_order_relaxed)) {
                 atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                       memory_order_release);
             }
             return NULL;
         }
         if (resolved != (Object *)val) {
-            uintptr_t expected = val;
-            if (atomic_compare_exchange_strong_explicit(
-                    slot, &expected, (uintptr_t)resolved, memory_order_release,
-                    memory_order_relaxed)) {
+            if (HelixSlot_CasStrong(referentSlot, false, val,
+                                    (uintptr_t)resolved, memory_order_release,
+                                    memory_order_relaxed)) {
                 HelixBarrier_MarkCardsRange(heap, (uintptr_t)referentSlot,
-                                            sizeof(uintptr_t));
+                                            sizeof(HelixRef_t));
             }
             val = (uintptr_t)resolved;
             if (!HelixHeap_ContainsAddr(heap, val))
@@ -365,7 +424,8 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     if (UNLIKELY(
             atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                  memory_order_acquire) != HELIX_CSET_NONE)) {
-        void *resolved = scalanative_GC_helix_load_barrier((void *)val, slot);
+        void *resolved =
+            scalanative_GC_helix_load_barrier((void *)val, referentSlot);
         val = (uintptr_t)resolved;
     }
 
@@ -383,8 +443,7 @@ NOINLINE bool scalanative_GC_helix_weak_ref_refers_to(void *referentSlot,
     if (referentSlot == NULL)
         return expectedObj == NULL;
     HelixHeap *heap = &helixHeap;
-    _Atomic(uintptr_t) *slot = (_Atomic(uintptr_t) *)referentSlot;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t val = HelixSlot_Load(referentSlot, false, memory_order_acquire);
     if (val == 0)
         return expectedObj == NULL;
     if (!HelixHeap_ContainsAddr(heap, val))
@@ -405,10 +464,9 @@ NOINLINE bool scalanative_GC_helix_weak_ref_refers_to(void *referentSlot,
                     return (void *)val == expectedObj;
                 rIdx = HelixHeap_RegionIndex(heap, val);
             } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
-                uintptr_t expected = val;
-                if (atomic_compare_exchange_strong_explicit(
-                        slot, &expected, 0, memory_order_release,
-                        memory_order_relaxed)) {
+                if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
                 }
@@ -420,10 +478,9 @@ NOINLINE bool scalanative_GC_helix_weak_ref_refers_to(void *referentSlot,
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_OLD) != 0)) {
         Object *resolved = HelixObject_ResolveForwarded((Object *)val);
         if (!HelixCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
-            uintptr_t expected = val;
-            if (atomic_compare_exchange_strong_explicit(slot, &expected, 0,
-                                                        memory_order_release,
-                                                        memory_order_relaxed)) {
+            if (HelixSlot_CasStrong(referentSlot, false, val, 0,
+                                    memory_order_release,
+                                    memory_order_relaxed)) {
                 atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                       memory_order_release);
             }
@@ -579,14 +636,14 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
 static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
                                             void *src, size_t count,
                                             bool evacActive, bool marking) {
-    _Atomic(uintptr_t) *dstSlots = (_Atomic(uintptr_t) *)dst;
-    _Atomic(uintptr_t) *srcSlots = (_Atomic(uintptr_t) *)src;
+    HelixAtomicRef_t *dstSlots = (HelixAtomicRef_t *)dst;
+    HelixAtomicRef_t *srcSlots = (HelixAtomicRef_t *)src;
 
     // Handle overlapping ranges identically to memmove.
     if ((uintptr_t)dst < (uintptr_t)src) {
         for (size_t i = 0; i < count; i++) {
-            void *val = (void *)atomic_load_explicit(&srcSlots[i],
-                                                     memory_order_relaxed);
+            void *val = (void *)HelixSlot_Load((void *)&srcSlots[i], false,
+                                               memory_order_relaxed);
             if (evacActive && val != NULL && HelixHeap_ContainsPtr(heap, val)) {
                 val = scalanative_GC_helix_load_barrier(val,
                                                         (void *)&srcSlots[i]);
@@ -594,14 +651,14 @@ static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
             if (marking) {
                 scalanative_GC_helix_satb_barrier((void *)&dstSlots[i]);
             }
-            atomic_store_explicit(&dstSlots[i], (uintptr_t)val,
-                                  memory_order_relaxed);
+            HelixSlot_Store((void *)&dstSlots[i], false, (uintptr_t)val,
+                            memory_order_relaxed);
         }
     } else {
         for (size_t i = count; i > 0; i--) {
             size_t idx = i - 1;
-            void *val = (void *)atomic_load_explicit(&srcSlots[idx],
-                                                     memory_order_relaxed);
+            void *val = (void *)HelixSlot_Load((void *)&srcSlots[idx], false,
+                                               memory_order_relaxed);
             if (evacActive && val != NULL && HelixHeap_ContainsPtr(heap, val)) {
                 val = scalanative_GC_helix_load_barrier(val,
                                                         (void *)&srcSlots[idx]);
@@ -609,20 +666,20 @@ static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
             if (marking) {
                 scalanative_GC_helix_satb_barrier((void *)&dstSlots[idx]);
             }
-            atomic_store_explicit(&dstSlots[idx], (uintptr_t)val,
-                                  memory_order_relaxed);
+            HelixSlot_Store((void *)&dstSlots[idx], false, (uintptr_t)val,
+                            memory_order_relaxed);
         }
     }
 
     HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst,
-                                count * sizeof(uintptr_t));
+                                count * sizeof(HelixRef_t));
 }
 
 static HELIX_BARRIER_SLOW_PATH NOINLINE void
 helixArraycopyRefsLarge(void *dst, void *src, size_t count) {
-    memmove(dst, src, count * sizeof(uintptr_t));
+    memmove(dst, src, count * sizeof(HelixRef_t));
     HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
-                                count * sizeof(uintptr_t));
+                                count * sizeof(HelixRef_t));
 }
 
 HELIX_BARRIER_SLOW_PATH NOINLINE void
@@ -634,9 +691,9 @@ HelixBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
         helixArraycopyRefsSlow(&helixHeap, dst, src, count, true, false);
         return;
     }
-    memcpy(dst, src, count * sizeof(uintptr_t));
+    memcpy(dst, src, count * sizeof(HelixRef_t));
     HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
-                                count * sizeof(uintptr_t));
+                                count * sizeof(HelixRef_t));
 }
 
 void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
@@ -656,8 +713,8 @@ void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
     // cold preserve_most SIMD memmove helper.
     if (LIKELY((evacActive | marking) == 0)) {
         if (LIKELY(count <= 8)) {
-            uintptr_t *d = (uintptr_t *)dst;
-            const uintptr_t *s = (const uintptr_t *)src;
+            HelixRef_t *d = (HelixRef_t *)dst;
+            const HelixRef_t *s = (const HelixRef_t *)src;
             if (LIKELY(d < s || d >= s + count)) {
                 size_t i = 0;
 #if defined(__clang__)
@@ -682,7 +739,7 @@ void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
             if (LIKELY(off < st->heapSize)) {
                 uint8_t *bias = st->cardTableBias;
                 size_t startCard = startAddr >> HELIX_CARD_SHIFT;
-                uintptr_t endAddr = startAddr + count * sizeof(uintptr_t) - 1;
+                uintptr_t endAddr = startAddr + count * sizeof(HelixRef_t) - 1;
                 size_t endCard = endAddr >> HELIX_CARD_SHIFT;
                 atomic_store_explicit((_Atomic(uint8_t) *)&bias[startCard], 1,
                                       memory_order_relaxed);
@@ -733,16 +790,17 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
         if (evacActive != 0 &&
             Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
             ArrayHeader *ah = (ArrayHeader *)obj;
-            _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(ah + 1);
+            HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
             for (int32_t i = 0; i < ah->length; i++) {
-                void *val = (void *)atomic_load_explicit(&elems[i],
-                                                         memory_order_relaxed);
+                void *val = (void *)HelixSlot_Load((void *)&elems[i], false,
+                                                   memory_order_relaxed);
                 if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
                     void *resolved = scalanative_GC_helix_load_barrier(
                         val, (void *)&elems[i]);
                     if (resolved != val) {
-                        atomic_store_explicit(&elems[i], (uintptr_t)resolved,
-                                              memory_order_relaxed);
+                        HelixSlot_Store((void *)&elems[i], false,
+                                        (uintptr_t)resolved,
+                                        memory_order_relaxed);
                     }
                 }
             }
@@ -751,16 +809,20 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
         if (evacActive != 0) {
             int32_t *offsets = rtti->refFieldOffsets;
             for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-                _Atomic(uintptr_t) *field =
-                    (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]);
+                int32_t rawOff = offsets[i];
+                bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+                size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+                void *field = (void *)((uint8_t *)obj + byteOff);
                 void *val =
-                    (void *)atomic_load_explicit(field, memory_order_relaxed);
+                    (void *)HelixSlot_Load(field, isWide, memory_order_relaxed);
                 if (val != NULL && HelixHeap_ContainsPtr(heap, val)) {
                     void *resolved =
-                        scalanative_GC_helix_load_barrier(val, (void *)field);
+                        isWide
+                            ? scalanative_GC_helix_load_barrier_wide(val, field)
+                            : scalanative_GC_helix_load_barrier(val, field);
                     if (resolved != val) {
-                        atomic_store_explicit(field, (uintptr_t)resolved,
-                                              memory_order_relaxed);
+                        HelixSlot_Store(field, isWide, (uintptr_t)resolved,
+                                        memory_order_relaxed);
                     }
                 }
             }
@@ -768,13 +830,12 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
         // Handle Reference.referent via weak_ref_get so dead-clearing, LVB
         // forwarding, and SATB keep-alive are honored when cloning a Reference.
         if (Rtti_ReferenceKind(rtti) != 0) {
-            _Atomic(uintptr_t) *srcSlot =
-                (src != NULL && HelixHeap_ContainsPtr(heap, src))
-                    ? HelixObject_ReferentSlot((Object *)src)
-                    : HelixObject_ReferentSlot(obj);
+            void *srcSlot = (src != NULL && HelixHeap_ContainsPtr(heap, src))
+                                ? HelixObject_ReferentSlot((Object *)src)
+                                : HelixObject_ReferentSlot(obj);
             void *resolved = scalanative_GC_helix_weak_ref_get(srcSlot);
-            atomic_store_explicit(HelixObject_ReferentSlot(obj),
-                                  (uintptr_t)resolved, memory_order_release);
+            HelixSlot_Store(HelixObject_ReferentSlot(obj), false,
+                            (uintptr_t)resolved, memory_order_release);
         }
     }
 
@@ -784,13 +845,13 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
 // =============================================================================
 // Atomic CAS Wrapper (prevents spurious CAS failures against stale CSet refs)
 // =============================================================================
-static memory_order decodeMemoryOrder(int order) {
+memory_order HelixBarrier_DecodeMemoryOrder(int order) {
     if (order < 0)
         return memory_order_seq_cst;
     return (memory_order)order;
 }
 
-static memory_order sanitizeFailOrder(memory_order order) {
+memory_order HelixBarrier_SanitizeFailOrder(memory_order order) {
     if (order == memory_order_release)
         return memory_order_relaxed;
     if (order == memory_order_acq_rel)
@@ -805,8 +866,9 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
                                                      int failOrder, bool weak) {
     HelixHeap *heap = &helixHeap;
     _Atomic(intptr_t) *atm = (_Atomic(intptr_t) *)slot;
-    memory_order onSucc = decodeMemoryOrder(succOrder);
-    memory_order onFail = sanitizeFailOrder(decodeMemoryOrder(failOrder));
+    memory_order onSucc = HelixBarrier_DecodeMemoryOrder(succOrder);
+    memory_order onFail = HelixBarrier_SanitizeFailOrder(
+        HelixBarrier_DecodeMemoryOrder(failOrder));
 
     intptr_t origExpected = *expectedPtr;
     // SATB pre-write: preserve BOTH the currently stored value and
@@ -819,9 +881,10 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
                      (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
                      memory_order_acquire) != 0)) {
         void *oldVal = (void *)atomic_load_explicit(atm, memory_order_relaxed);
-        helixSatbRecordUnverifiedVal(heap, oldVal);
+        HelixBarrier_RecordSatbUnverifiedVal(heap, oldVal);
         if (origExpected != 0 && origExpected != (intptr_t)(uintptr_t)oldVal) {
-            helixSatbRecordUnverifiedVal(heap, (void *)(uintptr_t)origExpected);
+            HelixBarrier_RecordSatbUnverifiedVal(
+                heap, (void *)(uintptr_t)origExpected);
         }
     }
 
@@ -850,7 +913,7 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
             if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                      memory_order_acquire) != HELIX_CSET_NONE) {
                 void *resolved =
-                    scalanative_GC_helix_load_barrier(witness, slot);
+                    scalanative_GC_helix_load_barrier_wide(witness, slot);
                 if ((intptr_t)(uintptr_t)resolved == origExpected) {
                     // Self-heal succeeded or resolved to origExpected: retry
                     // CAS!

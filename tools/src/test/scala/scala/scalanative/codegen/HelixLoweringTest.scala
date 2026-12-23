@@ -3,7 +3,7 @@ package scala.scalanative.codegen
 import org.junit.Assert._
 import org.junit.Test
 
-import scala.scalanative.{build, nir}
+import scala.scalanative.{build, linker, nir}
 
 class HelixLoweringTest extends CodeGenSpec {
 
@@ -220,6 +220,11 @@ class HelixLoweringTest extends CodeGenSpec {
         case _ => false
       }
 
+    val EvacIdx = HelixBarriers.GCHelixStateEvacIdx.value
+    val MarkingIdx = HelixBarriers.GCHelixStateMarkingIdx.value
+    val CardTableIdx = HelixBarriers.GCHelixStateCardTableIdx.value
+    val CardTableBiasIdx = HelixBarriers.GCHelixStateCardTableBiasIdx.value
+
     lowered(
       entry = "Main",
       sources = sources,
@@ -230,7 +235,7 @@ class HelixLoweringTest extends CodeGenSpec {
     ) { defns =>
       assertTrue(
         "Helix GC must gate LVB on scalanative_GC_helix_state.evacActive fast path",
-        hasHelixStateFieldLoad(defns, 0)
+        hasHelixStateFieldLoad(defns, EvacIdx)
       )
       assertTrue(
         "Helix GC must emit LVB slow-path call",
@@ -290,7 +295,7 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Dynamic-length Arrayalloc (may be humongous) must still emit branchless card mark",
         1,
-        countHelixStateFieldLoadsIn(allocFreshDynArrInsts, 8)
+        countHelixStateFieldLoadsIn(allocFreshDynArrInsts, CardTableBiasIdx)
       )
       val isBoxEmptyInsts = mainMethod(
         defns,
@@ -362,7 +367,7 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Store into dynamic-length array returned by Arrays.copyOf must keep branchless card mark",
         1,
-        countHelixStateFieldLoadsIn(extendArrayInsts, 8)
+        countHelixStateFieldLoadsIn(extendArrayInsts, CardTableBiasIdx)
       )
       val initFromFactoryInsts = mainMethod(
         defns,
@@ -379,8 +384,8 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Store into fresh small young object returned by factory must elide card mark",
         0,
-        countHelixStateFieldLoadsIn(initFromFactoryInsts, 8) +
-          countHelixStateFieldLoadsIn(initFromFactoryInsts, 7)
+        countHelixStateFieldLoadsIn(initFromFactoryInsts, CardTableBiasIdx) +
+          countHelixStateFieldLoadsIn(initFromFactoryInsts, CardTableIdx)
       )
       val initFromMaybeReuseInsts = mainMethod(
         defns,
@@ -402,7 +407,7 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Store into conditionally reused object must keep branchless card mark",
         1,
-        countHelixStateFieldLoadsIn(initFromMaybeReuseInsts, 8)
+        countHelixStateFieldLoadsIn(initFromMaybeReuseInsts, CardTableBiasIdx)
       )
       val readOffHeapTagInsts = mainMethod(
         defns,
@@ -435,8 +440,8 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Closed-world off-heap-only field store must elide card mark",
         0,
-        countHelixStateFieldLoadsIn(writeOffHeapTagInsts, 8) +
-          countHelixStateFieldLoadsIn(writeOffHeapTagInsts, 7)
+        countHelixStateFieldLoadsIn(writeOffHeapTagInsts, CardTableBiasIdx) +
+          countHelixStateFieldLoadsIn(writeOffHeapTagInsts, CardTableIdx)
       )
       val writeOffHeapToAnyRefInsts = mainMethod(
         defns,
@@ -457,8 +462,11 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Storing closed-world off-heap value into AnyRef slot must elide card mark",
         0,
-        countHelixStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 8) +
-          countHelixStateFieldLoadsIn(writeOffHeapToAnyRefInsts, 7)
+        countHelixStateFieldLoadsIn(
+          writeOffHeapToAnyRefInsts,
+          CardTableBiasIdx
+        ) +
+          countHelixStateFieldLoadsIn(writeOffHeapToAnyRefInsts, CardTableIdx)
       )
       val moduleHolderLoadDefn = defns
         .collectFirst {
@@ -479,7 +487,7 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Module$.load reading pinned static root slot must not load evacActive",
         0,
-        countHelixStateFieldLoadsIn(moduleHolderLoadDefn, 0)
+        countHelixStateFieldLoadsIn(moduleHolderLoadDefn, EvacIdx)
       )
       val swapInsts = mainMethod(
         defns,
@@ -487,9 +495,9 @@ class HelixLoweringTest extends CodeGenSpec {
         Seq(nir.Type.Ref(nir.Global.Top("Box")), nir.Rt.Object, nir.Rt.Object)
       )
       assertEquals(
-        "Heap-guaranteed class field store must use branchless cardTableBias (field 8)",
+        "Heap-guaranteed class field store must use branchless cardTableBias",
         1,
-        countHelixStateFieldLoadsIn(swapInsts, 8)
+        countHelixStateFieldLoadsIn(swapInsts, CardTableBiasIdx)
       )
       assertTrue(
         "Helix biased card-mark store must use Monotonic (relaxed) atomicity for CAS(0->2) race freedom",
@@ -509,9 +517,9 @@ class HelixLoweringTest extends CodeGenSpec {
         }
       )
       assertEquals(
-        "Heap-guaranteed class field store must not emit guarded cardTable (field 7) path",
+        "Heap-guaranteed class field store must not emit guarded cardTable path",
         0,
-        countHelixStateFieldLoadsIn(swapInsts, 7)
+        countHelixStateFieldLoadsIn(swapInsts, CardTableIdx)
       )
       val setBaseHolderInsts = mainMethod(
         defns,
@@ -523,14 +531,14 @@ class HelixLoweringTest extends CodeGenSpec {
         )
       )
       assertEquals(
-        "Superclass of an AllocImmortal non-constant module should use branchless cardTableBias (field 8)",
+        "Superclass of an AllocImmortal non-constant module should use branchless cardTableBias",
         1,
-        countHelixStateFieldLoadsIn(setBaseHolderInsts, 8)
+        countHelixStateFieldLoadsIn(setBaseHolderInsts, CardTableBiasIdx)
       )
       assertEquals(
-        "Superclass of an AllocImmortal non-constant module must not fall back to guarded cardTable (field 7)",
+        "Superclass of an AllocImmortal non-constant module must not fall back to guarded cardTable",
         0,
-        countHelixStateFieldLoadsIn(setBaseHolderInsts, 7)
+        countHelixStateFieldLoadsIn(setBaseHolderInsts, CardTableIdx)
       )
       assertTrue(
         "Helix card-mark store on runtime module superclass must use Monotonic (relaxed) atomicity",
@@ -555,9 +563,9 @@ class HelixLoweringTest extends CodeGenSpec {
         Seq(nir.Type.Array(nir.Rt.Object), nir.Rt.Object, nir.Type.Unit)
       )
       assertEquals(
-        "Heap-guaranteed reference array store must use branchless cardTableBias (field 8)",
+        "Heap-guaranteed reference array store must use branchless cardTableBias",
         1,
-        countHelixStateFieldLoadsIn(setArrayElemInsts, 8)
+        countHelixStateFieldLoadsIn(setArrayElemInsts, CardTableBiasIdx)
       )
       val readFinalTwiceInsts = mainMethod(
         defns,
@@ -638,8 +646,8 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Safepoint-free leaf call must preserve fresh young card-mark elision",
         0,
-        countHelixStateFieldLoadsIn(initAcrossPureLeafInsts, 8) +
-          countHelixStateFieldLoadsIn(initAcrossPureLeafInsts, 7)
+        countHelixStateFieldLoadsIn(initAcrossPureLeafInsts, CardTableBiasIdx) +
+          countHelixStateFieldLoadsIn(initAcrossPureLeafInsts, CardTableIdx)
       )
       val readAcrossMutLeafInsts = mainMethod(
         defns,
@@ -736,14 +744,14 @@ class HelixLoweringTest extends CodeGenSpec {
         Seq(nir.Type.Ref(nir.Global.Top("Node")), nir.Rt.Object, nir.Type.Unit)
       )
       assertEquals(
-        "Custom off-heap object forging must disable branchless cardTableBias (field 8)",
+        "Custom off-heap object forging must disable branchless cardTableBias",
         0,
-        countHelixStateFieldLoadsIn(setNextInsts, 8)
+        countHelixStateFieldLoadsIn(setNextInsts, CardTableBiasIdx)
       )
       assertEquals(
-        "Custom off-heap object forging must fall back to guarded cardTable (field 7)",
+        "Custom off-heap object forging must fall back to guarded cardTable",
         1,
-        countHelixStateFieldLoadsIn(setNextInsts, 7)
+        countHelixStateFieldLoadsIn(setNextInsts, CardTableIdx)
       )
       assertTrue(
         "Helix guarded card-mark store must use Monotonic (relaxed) atomicity for CAS(0->2) race freedom",
@@ -804,7 +812,7 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Safepoint-free consecutive stores must cache cardTableBias (1 load)",
         1,
-        countHelixStateFieldLoadsIn(noSpInsts, 8)
+        countHelixStateFieldLoadsIn(noSpInsts, CardTableBiasIdx)
       )
       val acrossSpInsts = mainMethod(
         defns,
@@ -814,7 +822,7 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Stores separated by a safepoint-capable call must reload cardTableBias (2 loads)",
         2,
-        countHelixStateFieldLoadsIn(acrossSpInsts, 8)
+        countHelixStateFieldLoadsIn(acrossSpInsts, CardTableBiasIdx)
       )
     }
 
@@ -936,22 +944,27 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Stack-allocated capturing lambda must NEVER emit unchecked cardTableBias stores",
         0,
-        countHelixStateFieldLoadsIn(stackInsts, 8)
+        countHelixStateFieldLoadsIn(stackInsts, CardTableBiasIdx)
       )
       assertEquals(
         "Stack-allocated capturing lambda must elide cardTable writes on capture init",
         0,
-        countHelixStateFieldLoadsIn(stackInsts, 7)
+        countHelixStateFieldLoadsIn(stackInsts, CardTableIdx)
       )
       assertEquals(
         "Stack-allocated capturing lambda must elide SATB pre-write barriers on capture init",
         0,
-        countHelixStateFieldLoadsIn(stackInsts, 1)
+        countHelixStateFieldLoadsIn(stackInsts, MarkingIdx)
       )
       assertFalse(
         "Stack-allocated capturing lambda must not call SATB slow path",
         hasHelixCallIn(stackInsts, "scalanative_GC_helix_satb_barrier") ||
-          hasHelixCallIn(stackInsts, "scalanative_GC_helix_satb_fast")
+          hasHelixCallIn(
+            stackInsts,
+            "scalanative_GC_helix_satb_barrier_wide"
+          ) ||
+          hasHelixCallIn(stackInsts, "scalanative_GC_helix_satb_fast") ||
+          hasHelixCallIn(stackInsts, "scalanative_GC_helix_satb_wide_fast")
       )
       assertFalse(
         "Stack-allocated capturing lambda must not call card slow path",
@@ -967,17 +980,19 @@ class HelixLoweringTest extends CodeGenSpec {
       assertEquals(
         "Fresh heap-allocated capturing lambda must elide cardTableBias on capture init",
         0,
-        countHelixStateFieldLoadsIn(heapInsts, 8)
+        countHelixStateFieldLoadsIn(heapInsts, CardTableBiasIdx)
       )
       assertEquals(
         "Fresh heap-allocated capturing lambda must elide SATB on capture init",
         0,
-        countHelixStateFieldLoadsIn(heapInsts, 1)
+        countHelixStateFieldLoadsIn(heapInsts, MarkingIdx)
       )
       assertFalse(
         "Fresh heap-allocated capturing lambda must not call SATB or card slow paths on capture init",
         hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_barrier") ||
+          hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_barrier_wide") ||
           hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_fast") ||
+          hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_wide_fast") ||
           hasHelixCallIn(heapInsts, "scalanative_GC_helix_card_fast")
       )
     }
@@ -1087,25 +1102,25 @@ class HelixLoweringTest extends CodeGenSpec {
       )
       assertTrue(
         "Storing a Cloneable module into AnyRef must retain post-write card mark",
-        countHelixStateFieldLoadsIn(storeCloneableInsts, 8) >= 1
+        countHelixStateFieldLoadsIn(storeCloneableInsts, CardTableBiasIdx) >= 1
       )
 
       val storeModInsts =
         mainMethod(defns, "storeModIntoAny", Seq(boxTy, modTy, nir.Type.Unit))
       assertTrue(
         "Storing an AllocImmortal runtime module into an AnyRef field must retain SATB gate + slow path for overwritten slot",
-        countHelixStateFieldLoadsIn(storeModInsts, 1) >= 1 &&
+        countHelixStateFieldLoadsIn(storeModInsts, MarkingIdx) >= 1 &&
           hasHelixCallIn(storeModInsts, "scalanative_GC_helix_satb_barrier")
       )
       assertEquals(
         "Storing an AllocImmortal runtime module into an AnyRef field must elide unchecked cardTableBias",
         0,
-        countHelixStateFieldLoadsIn(storeModInsts, 8)
+        countHelixStateFieldLoadsIn(storeModInsts, CardTableBiasIdx)
       )
       assertEquals(
         "Storing an AllocImmortal runtime module into an AnyRef field must elide checked cardTable",
         0,
-        countHelixStateFieldLoadsIn(storeModInsts, 7)
+        countHelixStateFieldLoadsIn(storeModInsts, CardTableIdx)
       )
       assertFalse(
         "Storing an AllocImmortal runtime module must not call card slow path",
@@ -1116,17 +1131,17 @@ class HelixLoweringTest extends CodeGenSpec {
         mainMethod(defns, "writeModVar", Seq(nir.Rt.Object, nir.Type.Unit))
       assertTrue(
         "Writing a heap ref into a runtime module's own var field must retain SATB for overwritten slot",
-        countHelixStateFieldLoadsIn(writeModVarInsts, 1) >= 1 &&
+        countHelixStateFieldLoadsIn(writeModVarInsts, MarkingIdx) >= 1 &&
           hasHelixCallIn(writeModVarInsts, "scalanative_GC_helix_satb_barrier")
       )
       assertTrue(
         "Writing a heap ref into a runtime module's own var field should use unchecked 2-inst cardTableBias",
-        countHelixStateFieldLoadsIn(writeModVarInsts, 8) >= 1
+        countHelixStateFieldLoadsIn(writeModVarInsts, CardTableBiasIdx) >= 1
       )
       assertEquals(
         "Writing a heap ref into a runtime module's own var field should not fall back to checked cardTable",
         0,
-        countHelixStateFieldLoadsIn(writeModVarInsts, 7)
+        countHelixStateFieldLoadsIn(writeModVarInsts, CardTableIdx)
       )
 
       // MT build: RuntimeMod$.load delegates to `__scalanative_loadModule` (which
@@ -1173,5 +1188,570 @@ class HelixLoweringTest extends CodeGenSpec {
         )
       )
     }
+  }
+
+  @Test def helixCompressedReferencesLayoutAndLowering(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import java.util.concurrent.atomic.AtomicReference
+           |final class Pair(var a: AnyRef, var b: AnyRef)
+           |final class HashNode(
+           |    val hash: Int,
+           |    var key: AnyRef,
+           |    var value: AnyRef,
+           |    var next: HashNode
+           |)
+           |object Main {
+           |  var sink: AnyRef = null
+           |  @noinline def readNext(n: HashNode): HashNode = n.next
+           |  @noinline def writeNext(n: HashNode, nxt: HashNode): Unit = n.next = nxt
+           |  @noinline def clearNext(n: HashNode): Unit = n.next = null
+           |  @noinline def readKey(n: HashNode): AnyRef = n.key
+           |  @noinline def readArr(arr: Array[AnyRef], i: Int): AnyRef = arr(i)
+           |  @noinline def writeArr(arr: Array[AnyRef], i: Int, v: AnyRef): Unit =
+           |    arr(i) = v
+           |  @noinline def readStringChar(s: String, i: Int): Char = s.charAt(i)
+           |  @noinline def atomicSwap(
+           |      ref: AtomicReference[AnyRef],
+           |      expect: AnyRef,
+           |      update: AnyRef
+           |  ): AnyRef = {
+           |    val cur = ref.getAcquire()
+           |    if (cur eq expect) {
+           |      if (ref.compareAndSet(expect, update)) ref.getAndSet(cur)
+           |      else { ref.lazySet(update); cur }
+           |    } else {
+           |      ref.lazySet(update)
+           |      cur
+           |    }
+           |  }
+           |  @noinline def runLambda(f: AnyRef => Int, x: AnyRef): Int = f(x)
+           |  @noinline def stackLambda(cap: AnyRef, x: AnyRef): Int =
+           |    runLambda(y => if (y eq cap) 1 else 0, x)
+           |  def main(args: Array[String]): Unit = {
+           |    val p = new Pair(args, "lit")
+           |    val n = new HashNode(1, p, "v", null)
+           |    writeNext(n, n)
+           |    clearNext(n)
+           |    val arr = new Array[AnyRef](4)
+           |    writeArr(arr, 0, readNext(n))
+           |    sink = readArr(arr, 0)
+           |    val ar = new AtomicReference[AnyRef](p)
+           |    println(atomicSwap(ar, p, readKey(n)))
+           |    println(readStringChar("hello", args.length))
+           |    println(stackLambda(p, args))
+           |  }
+           |}""".stripMargin
+    )
+
+    def hasHelixCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    val HeapDecodeBaseIdx = HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value
+    val StaticDecodeBaseIdx =
+      HelixBarriers.GCHelixStateStaticDecodeBaseIdx.value
+
+    // 1. Default 64-bit Helix (< 31 GiB) enables 32-bit compressed references.
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+
+        assertTrue(
+          "Helix 64-bit default heap must enable compressed references",
+          meta.usesCompressedRefs
+        )
+
+        val pairCls =
+          optimized.infos(nir.Global.Top("Pair")).asInstanceOf[linker.Class]
+        val nodeCls =
+          optimized.infos(nir.Global.Top("HashNode")).asInstanceOf[linker.Class]
+        val strCls =
+          optimized.infos(nir.Rt.StringName).asInstanceOf[linker.Class]
+
+        // 8B header + 4B + 4B = 16B (vs 24B wide)
+        assertEquals("Compressed Pair size", 16L, meta.layout(pairCls).size)
+        // 8B header + 4B Int + 4B + 4B + 4B = 24B (vs 40B wide)
+        assertEquals("Compressed HashNode size", 24L, meta.layout(nodeCls).size)
+        // String stays 32B with wide `value` marked by WideRefOffsetBit
+        assertEquals("String size unchanged", 32L, meta.layout(strCls).size)
+        assertTrue(
+          "String must stay in wideRefClasses",
+          meta.usesWideRefFields(nir.Rt.StringName)
+        )
+        val strOffsets = meta.layout(strCls).referenceOffsetsValue match {
+          case nir.Val.Const(nir.Val.ArrayValue(_, vals)) =>
+            vals.collect { case nir.Val.Int(v) => v }
+          case other =>
+            fail(s"Unexpected String reference offsets: $other"); Nil
+        }
+        val strStrong = strOffsets.takeWhile(_ != -1)
+        assertTrue(
+          "String strong ref offsets must carry WideRefOffsetBit (0x40000000)",
+          strStrong.nonEmpty &&
+            strStrong.forall(o =>
+              (o & CompressedReferences.WideRefOffsetBit) != 0
+            )
+        )
+
+        // Stack-allocated capturing lambda shape must stay wide 64-bit so
+        // conservative stack scanning sees wide pointers.
+        val stackLambdaClasses = meta.stackAllocatedLambdas.valuesIterator
+          .filter(_.isAllocated)
+          .flatMap { lm =>
+            val buf = scala.collection.mutable.ArrayBuffer.empty[linker.Class]
+            lm.foreachValue(buf += _)
+            buf
+          }
+          .toSeq
+        assertTrue(
+          "Expected stack-allocated capturing lambda",
+          stackLambdaClasses.nonEmpty
+        )
+        stackLambdaClasses.foreach { lcls =>
+          assertTrue(
+            s"Stack-allocated lambda ${lcls.name.id} must use wide reference fields",
+            meta.usesWideRefFields(lcls.name)
+          )
+          lcls.parent.foreach { shape =>
+            if (shape.name != nir.Rt.Object.name) {
+              assertTrue(
+                s"Stack-allocated lambda shape ${shape.name.id} must use wide reference fields",
+                meta.usesWideRefFields(shape.name)
+              )
+            }
+          }
+        }
+    }
+
+    // 2. Verify lowered IR: branchless heap-only vs general decode/encode,
+    //    4B ObjectArray access, constant 0 null store, wide String barrier,
+    //    and compressed AtomicRef lowering.
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val nodeTy = nir.Type.Ref(nir.Global.Top("HashNode"))
+      val arrTy = nir.Type.Array(nir.Rt.Object)
+
+      val readNextInsts = mainMethod(defns, "readNext", Seq(nodeTy, nodeTy))
+      assertTrue(
+        "Compressed HashNode.next load must load 32-bit Int slot",
+        readNextInsts.exists {
+          case nir.Inst.Let(_, nir.Op.Load(nir.Type.Int, _, _), _) => true
+          case _                                                   => false
+        }
+      )
+      assertTrue(
+        "Heap-only HashNode.next decode must load heapDecodeBase",
+        countStateFieldLoads(readNextInsts, HeapDecodeBaseIdx) >= 1
+      )
+      assertEquals(
+        "Heap-only HashNode.next decode must elide staticDecodeBase",
+        0,
+        countStateFieldLoads(readNextInsts, StaticDecodeBaseIdx)
+      )
+      assertFalse(
+        "Program without off-heap dynamic objects must elide decompress_offheap",
+        hasHelixCallIn(readNextInsts, "scalanative_GC_helix_decompress_offheap")
+      )
+
+      val readKeyInsts =
+        mainMethod(defns, "readKey", Seq(nodeTy, nir.Rt.Object))
+      assertTrue(
+        "General AnyRef decode must load both heapDecodeBase and staticDecodeBase",
+        countStateFieldLoads(readKeyInsts, HeapDecodeBaseIdx) >= 1 &&
+          countStateFieldLoads(readKeyInsts, StaticDecodeBaseIdx) >= 1
+      )
+      assertFalse(
+        "General AnyRef decode without SafeZone/set_rtti must stay branchless (no decompress_offheap)",
+        hasHelixCallIn(readKeyInsts, "scalanative_GC_helix_decompress_offheap")
+      )
+
+      val clearNextInsts =
+        mainMethod(defns, "clearNext", Seq(nodeTy, nir.Type.Unit))
+      assertTrue(
+        "Storing null into compressed field must emit constant Int(0)",
+        clearNextInsts.exists {
+          case nir.Inst
+                .Let(_, nir.Op.Store(nir.Type.Int, _, nir.Val.Int(0), _), _) =>
+            true
+          case _ => false
+        }
+      )
+      assertEquals(
+        "Storing null into compressed field must not load heapDecodeBase",
+        0,
+        countStateFieldLoads(clearNextInsts, HeapDecodeBaseIdx)
+      )
+      val writeNextInsts =
+        mainMethod(defns, "writeNext", Seq(nodeTy, nodeTy, nir.Type.Unit))
+      assertTrue(
+        "Compressed readNext must emit pin_ref_reg at decode boundary",
+        hasHelixCallIn(readNextInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+      assertTrue(
+        "Compressed writeNext must emit pin_ref_reg at encode boundary",
+        hasHelixCallIn(writeNextInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+      assertFalse(
+        "Compressed clearNext (null literal store) must not emit pin_ref_reg",
+        hasHelixCallIn(clearNextInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+
+      val readArrInsts =
+        mainMethod(defns, "readArr", Seq(arrTy, nir.Type.Int, nir.Rt.Object))
+      assertTrue(
+        "Compressed ObjectArray load must index 4-byte Int elements",
+        readArrInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Elem(
+                  nir.Type
+                    .StructValue(Seq(_, nir.Type.ArrayValue(nir.Type.Int, _))),
+                  _,
+                  _
+                ),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
+
+      val strCharInsts = mainMethod(
+        defns,
+        "readStringChar",
+        Seq(nir.Rt.String, nir.Type.Int, nir.Type.Char)
+      )
+      assertTrue(
+        "Loading wide String.value under compressed refs must call load_barrier_wide",
+        hasHelixCallIn(
+          strCharInsts,
+          "scalanative_GC_helix_load_barrier_wide"
+        ) ||
+          hasHelixCallIn(
+            strCharInsts,
+            "scalanative_GC_helix_load_barrier_wide_fast"
+          )
+      )
+
+      val atomicRefTy =
+        nir.Type.Ref(
+          nir.Global.Top("java.util.concurrent.atomic.AtomicReference")
+        )
+      val atomicSwapInsts = mainMethod(
+        defns,
+        "atomicSwap",
+        Seq(atomicRefTy, nir.Rt.Object, nir.Rt.Object, nir.Rt.Object)
+      )
+      assertTrue(
+        "AtomicReference.getAcquire under compressed Helix must call scalanative_GC_helix_atomic_load_ref",
+        hasHelixCallIn(atomicSwapInsts, "scalanative_GC_helix_atomic_load_ref")
+      )
+      assertTrue(
+        "AtomicReference.lazySet under compressed Helix must call scalanative_GC_helix_atomic_store_ref",
+        hasHelixCallIn(atomicSwapInsts, "scalanative_GC_helix_atomic_store_ref")
+      )
+      assertTrue(
+        "AtomicReference.getAndSet under compressed Helix must call scalanative_GC_helix_atomic_exchange_ref",
+        hasHelixCallIn(
+          atomicSwapInsts,
+          "scalanative_GC_helix_atomic_exchange_ref"
+        )
+      )
+      assertTrue(
+        "AtomicReference.compareAndSet under compressed Helix must call scalanative_GC_helix_atomic_cas_ref",
+        hasHelixCallIn(atomicSwapInsts, "scalanative_GC_helix_atomic_cas_ref")
+      )
+    }
+
+    // 2b. When scalanative_object_set_rtti is reachable, general AnyRef loads/stores
+    //     emit cold off-heap compress/decompress fallbacks.
+    val offHeapCompressedSources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.unsafe._
+           |@extern object CustomHeader {
+           |  @name("scalanative_object_set_rtti")
+           |  def setRtti(obj: Ptr[Byte], cls: Ptr[Byte]): Unit = extern
+           |}
+           |final class Holder(var value: AnyRef)
+           |object Main {
+           |  @noinline def loadVal(h: Holder): AnyRef = h.value
+           |  @noinline def storeVal(h: Holder, v: AnyRef): Unit = h.value = v
+           |  def main(args: Array[String]): Unit = {
+           |    val buf = stackalloc[Byte](64)
+           |    if (args.length < 0) CustomHeader.setRtti(buf, buf)
+           |    val h = new Holder(null)
+           |    storeVal(h, args)
+           |    println(loadVal(h))
+           |  }
+           |}""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = offHeapCompressedSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val holderTy = nir.Type.Ref(nir.Global.Top("Holder"))
+      val loadValInsts =
+        mainMethod(defns, "loadVal", Seq(holderTy, nir.Rt.Object))
+      val storeValInsts =
+        mainMethod(
+          defns,
+          "storeVal",
+          Seq(holderTy, nir.Rt.Object, nir.Type.Unit)
+        )
+      assertTrue(
+        "Off-heap dynamic objects must enable cold decompress_offheap fallback",
+        hasHelixCallIn(loadValInsts, "scalanative_GC_helix_decompress_offheap")
+      )
+      assertTrue(
+        "Off-heap dynamic objects must enable cold compress_offheap fallback",
+        hasHelixCallIn(storeValInsts, "scalanative_GC_helix_compress_offheap")
+      )
+    }
+
+    // 3. Adaptive Shift=4 (`maxHeapSize = 48 GiB`): keeps 32-bit compressed
+    //    references, bumps alignment to 16B (including every ClassBase RTTI
+    //    offset), and emits shift-by-4 decode/encode IR.
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withGarbageCollectorConfig(_.withMaxHeapSize(build.MemorySize.gb(48)))
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+
+        assertTrue(
+          "48 GiB Helix heap must adaptively enable compressed references",
+          meta.usesCompressedRefs
+        )
+        assertEquals(
+          "48 GiB Helix heap must adaptively select Shift=4",
+          4,
+          meta.compressedRefShift
+        )
+        assertEquals(
+          "Shift=4 compressed refs require 16-byte static/object alignment",
+          16,
+          meta.compressedRefAlignBytes
+        )
+        assertTrue(
+          "Shift=4 compileOptions must pass -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4",
+          CompressedReferences
+            .compileOptions(config.compilerConfig)
+            .contains("-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4")
+        )
+        meta.classBase.members.foreach { cls =>
+          val rttiName = meta.rtti(cls).name
+          val off = meta.classBase.offsetOf(rttiName).getOrElse {
+            fail(s"Missing ClassBase offset for ${cls.name.id}"); -1L
+          }
+          assertEquals(
+            s"ClassBase RTTI ${cls.name.id} offset ($off) must be 16-byte aligned under Shift=4",
+            0L,
+            off % 16L
+          )
+        }
+    }
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withGarbageCollectorConfig(_.withMaxHeapSize(build.MemorySize.gb(48)))
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val nodeTy = nir.Type.Ref(nir.Global.Top("HashNode"))
+      val readNextInsts = mainMethod(defns, "readNext", Seq(nodeTy, nodeTy))
+      assertTrue(
+        "Shift=4 compressed decode must shift left by 4",
+        readNextInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Bin(nir.Bin.Shl, nir.Type.Size, _, nir.Val.Size(4)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
+      val writeNextInsts =
+        mainMethod(defns, "writeNext", Seq(nodeTy, nodeTy, nir.Type.Unit))
+      assertTrue(
+        "Shift=4 compressed encode must shift right by 4",
+        writeNextInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Bin(nir.Bin.Lshr, nir.Type.Size, _, nir.Val.Size(4)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
+    }
+
+    // 4. Explicit maxHeapSize > ~62 GiB (e.g. 64 GiB) AND explicit
+    //    `withCompressedReferences(false)` both revert to wide 64-bit layouts.
+    for (cfgUpdate <- Seq[build.NativeConfig => build.NativeConfig](
+          _.withGarbageCollectorConfig(
+            _.withMaxHeapSize(build.MemorySize.gb(64))
+          ),
+          _.withGarbageCollectorConfig(_.withCompressedReferences(false))
+        )) {
+      optimize(
+        entry = "Main",
+        sources = sources,
+        setupConfig = cfg =>
+          cfgUpdate(
+            cfg
+              .withGC(build.GC.helix)
+              .withMode(build.Mode.releaseFast)
+              .withMultithreading(true)
+              .withOptimize(true)
+          )
+      ) {
+        case (config, optimized) =>
+          implicit val platform: PlatformInfo = PlatformInfo(config)
+          val proxies =
+            GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+          implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+
+          assertFalse(
+            "Wide config must disable compressed references",
+            meta.usesCompressedRefs
+          )
+          val pairCls =
+            optimized.infos(nir.Global.Top("Pair")).asInstanceOf[linker.Class]
+          val nodeCls =
+            optimized
+              .infos(nir.Global.Top("HashNode"))
+              .asInstanceOf[linker.Class]
+          assertEquals("Wide Pair size", 24L, meta.layout(pairCls).size)
+          assertEquals("Wide HashNode size", 40L, meta.layout(nodeCls).size)
+      }
+    }
+  }
+
+  @Test def helixCompressedConstantsMatchCHeader(): Unit = {
+    import java.nio.file.{Files, Paths}
+    val relHeader =
+      "nativelib/src/main/resources/scala-native/gc/helix/HelixConstants.h"
+    val headerPath = Iterator
+      .iterate(Paths.get("").toAbsolutePath)(_.getParent)
+      .takeWhile(_ != null)
+      .map(_.resolve(relHeader))
+      .find(Files.exists(_))
+      .getOrElse {
+        fail(
+          s"Could not locate $relHeader from ${Paths.get("").toAbsolutePath}"
+        )
+        throw new AssertionError()
+      }
+    val text = new String(Files.readAllBytes(headerPath), "UTF-8")
+
+    def parseHexDefine(macroName: String): Int = {
+      val rx =
+        s"""(?m)^#define\\s+$macroName\\s+\\(\\((?:u?int32_t)\\)0x([0-9A-Fa-f]+)U?\\)""".r
+      rx.findFirstMatchIn(text) match {
+        case Some(m) => java.lang.Integer.parseUnsignedInt(m.group(1), 16)
+        case None    =>
+          fail(s"Macro $macroName not found in $headerPath")
+          0
+      }
+    }
+
+    assertEquals(
+      "HELIX_COMPRESSED_HEAP_MIN_ENC mismatch between Scala and HelixConstants.h",
+      CompressedReferences.HeapMinEnc,
+      parseHexDefine("HELIX_COMPRESSED_HEAP_MIN_ENC")
+    )
+    assertEquals(
+      "HELIX_COMPRESSED_STATIC_TAG mismatch between Scala and HelixConstants.h",
+      CompressedReferences.StaticTag,
+      parseHexDefine("HELIX_COMPRESSED_STATIC_TAG")
+    )
+    assertEquals(
+      "HELIX_COMPRESSED_OFFHEAP_TAG mismatch between Scala and HelixConstants.h",
+      CompressedReferences.OffheapTag,
+      parseHexDefine("HELIX_COMPRESSED_OFFHEAP_TAG")
+    )
+    assertEquals(
+      "HELIX_REF_OFFSET_WIDE_BIT mismatch between Scala and HelixConstants.h",
+      CompressedReferences.WideRefOffsetBit,
+      parseHexDefine("HELIX_REF_OFFSET_WIDE_BIT")
+    )
+    val defaultShiftRx =
+      """(?m)^#define\s+SCALANATIVE_HELIX_COMPRESSED_SHIFT\s+(\d+)U?""".r
+    val cDefaultShift = defaultShiftRx
+      .findFirstMatchIn(text)
+      .map(_.group(1).toInt)
+      .getOrElse {
+        fail(s"SCALANATIVE_HELIX_COMPRESSED_SHIFT not found in $headerPath")
+        -1
+      }
+    assertEquals(
+      "Default shift mismatch between Scala and HelixConstants.h",
+      CompressedReferences.DefaultShift,
+      cDefaultShift
+    )
   }
 }

@@ -81,10 +81,63 @@
 #define HELIX_LVB_SLOW_PATH __attribute__((cold))
 #endif
 
-// Object alignment (must be >= 8 so forwarding tag 0x3 never collides).
-#define HELIX_ALLOC_ALIGNMENT ((size_t)8)
-#define HELIX_ALLOC_ALIGNMENT_SHIFT 3
+// 32-bit Compressed Object References (`SCALANATIVE_HELIX_COMPRESSED_REFS`,
+// 64-bit adaptive Shift=3 (<= ~31 GiB, 8B align) or Shift=4 (<= ~62 GiB, 16B
+// align); keep in sync with codegen.CompressedReferences):
+//   - 0x00000000             : NULL
+//   - 0x00000001..0x000FFFFF : uninhabited low guard band (rejects small 32-bit
+//                              integers & 48/52-bit upper pointer halves during
+//                              conservative custom-root scans; zero RAM cost)
+//   - 0x00100000..0xF7FFFFFF : GC heap (`heapDecodeBase + (enc << shift)`)
+//   - 0xF8000000..0xFFEFFFFF : static binary sections (`__sn_strings`,
+//                              `__sn_classinfo`, `__sn_globals`)
+//   - 0xFFF00000..0xFFFFFFFF : cold off-heap dynamic table (`SafeZone`,
+//                              `scalanative_object_set_rtti`, 1M slots)
+// Bit 30 in `Rtti.refFieldOffsets` marks wide 64-bit reference fields
+// (`java.lang.String.value`, `java.lang.Class`, stack-allocated lambdas),
+// keeping static string literals & C StringObject layout unchanged.
+#ifndef SCALANATIVE_HELIX_COMPRESSED_SHIFT
+#define SCALANATIVE_HELIX_COMPRESSED_SHIFT 3U
+#endif
+#define HELIX_COMPRESSED_SHIFT ((uint32_t)SCALANATIVE_HELIX_COMPRESSED_SHIFT)
+#define HELIX_COMPRESSED_HEAP_MIN_ENC ((uint32_t)0x00100000U)
+#define HELIX_COMPRESSED_STATIC_TAG ((uint32_t)0xF8000000U)
+#define HELIX_COMPRESSED_OFFHEAP_TAG ((uint32_t)0xFFF00000U)
+#define HELIX_COMPRESSED_MAX_HEAP_BYTES                                        \
+    ((size_t)(HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC)     \
+     << HELIX_COMPRESSED_SHIFT)
+#define HELIX_COMPRESSED_MAX_STATIC_BYTES                                      \
+    ((size_t)(HELIX_COMPRESSED_OFFHEAP_TAG - HELIX_COMPRESSED_STATIC_TAG)      \
+     << HELIX_COMPRESSED_SHIFT)
+#define HELIX_COMPRESSED_OFFHEAP_MAX_SLOTS                                     \
+    ((size_t)(0x100000000ULL - (uint64_t)HELIX_COMPRESSED_OFFHEAP_TAG))
+#define HELIX_REF_OFFSET_WIDE_BIT ((int32_t)0x40000000)
+
+_Static_assert(HELIX_COMPRESSED_SHIFT == 3U || HELIX_COMPRESSED_SHIFT == 4U,
+               "SCALANATIVE_HELIX_COMPRESSED_SHIFT must be 3 (8B) or 4 (16B)");
+_Static_assert(HELIX_COMPRESSED_HEAP_MIN_ENC > 0U &&
+                   HELIX_COMPRESSED_HEAP_MIN_ENC < HELIX_COMPRESSED_STATIC_TAG,
+               "Compressed heap tag range must be non-empty and non-zero");
+_Static_assert(HELIX_COMPRESSED_STATIC_TAG < HELIX_COMPRESSED_OFFHEAP_TAG,
+               "Compressed static tag range must precede off-heap tag range");
+
+// Object alignment (8B for wide/Shift=3, 16B for Shift=4 so forwarding tag 0x3
+// never collides and compressed references address up to ~31 GiB / ~62 GiB).
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+#define HELIX_ALLOC_ALIGNMENT_SHIFT HELIX_COMPRESSED_SHIFT
+#else
+#define HELIX_ALLOC_ALIGNMENT_SHIFT 3U
+#endif
+#define HELIX_ALLOC_ALIGNMENT ((size_t)1U << HELIX_ALLOC_ALIGNMENT_SHIFT)
 #define HELIX_ALLOC_ALIGNMENT_MASK (~(HELIX_ALLOC_ALIGNMENT - 1))
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+typedef uint32_t HelixRef_t;
+typedef _Atomic(uint32_t) HelixAtomicRef_t;
+#else
+typedef uintptr_t HelixRef_t;
+typedef _Atomic(uintptr_t) HelixAtomicRef_t;
+#endif
 
 // Hardware coherence / spatial-prefetcher cache-line isolation size (PR #5792):
 // 128B on Apple Silicon arm64, 64B elsewhere.
@@ -185,15 +238,15 @@ _Static_assert(
     (HELIX_CARD_CSET_CLEAR_BATCH % HELIX_CACHE_LINE_SIZE) == 0U,
     "HELIX_CARD_CSET_CLEAR_BATCH must be a hardware cache-line multiple");
 
-// Live/Alloc bitmap granularity: 1 bit per 8 bytes = 1.56% of heap (Paper
-// Section 3.1).
-#define HELIX_BITMAP_GRANULARITY_SHIFT 3
-#define HELIX_BITMAP_GRANULARITY ((size_t)1 << HELIX_BITMAP_GRANULARITY_SHIFT)
+// Live/Alloc bitmap granularity: 1 bit per alignment granule (1.56% at 8B,
+// 0.78% at 16B Shift=4).
+#define HELIX_BITMAP_GRANULARITY_SHIFT HELIX_ALLOC_ALIGNMENT_SHIFT
+#define HELIX_BITMAP_GRANULARITY ((size_t)1U << HELIX_BITMAP_GRANULARITY_SHIFT)
 
-// Page-centric Old marking span geometry: 8 KiB spans (1024 granules = 16
-// uint64_t bitmap words = 128 bytes = 1 Apple Silicon / 2 x86 cache lines).
-#define HELIX_SPAN_SHIFT 13U
-#define HELIX_SPAN_SIZE ((size_t)1 << HELIX_SPAN_SHIFT)
+// Page-centric Old marking span geometry: 1024 granules = 16 uint64_t bitmap
+// words (8 KiB spans at 8B align; 16 KiB spans at 16B Shift=4 align).
+#define HELIX_SPAN_SHIFT (10U + HELIX_BITMAP_GRANULARITY_SHIFT)
+#define HELIX_SPAN_SIZE ((size_t)1U << HELIX_SPAN_SHIFT)
 #define HELIX_SPAN_GRANULES (HELIX_SPAN_SIZE >> HELIX_BITMAP_GRANULARITY_SHIFT)
 #define HELIX_SPAN_WORDS (HELIX_SPAN_GRANULES >> 6)
 

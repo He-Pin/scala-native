@@ -30,6 +30,7 @@ private[scalanative] class Metadata(
       keepFramePointers,
       usesCompactClassRefs,
       usesCompactHeaders,
+      compressedRefShiftOpt,
       listsStringLiterals
     )
 
@@ -49,6 +50,47 @@ private[scalanative] class Metadata(
 
   /** See ClassReference */
   final val usesCompactClassRefs = ClassReference.isUsed(config)
+
+  /** See CompressedReferences */
+  final val compressedRefShiftOpt: Option[Int] =
+    CompressedReferences.shiftFor(config)
+  final val usesCompressedRefs: Boolean = compressedRefShiftOpt.isDefined
+  final val compressedRefShift: Int =
+    compressedRefShiftOpt.getOrElse(CompressedReferences.DefaultShift)
+  final val compressedRefAlignBytes: Int =
+    if (usesCompressedRefs) 1 << compressedRefShift
+    else platform.sizeOfPtr.toInt
+
+  /** Classes whose reference fields stay wide 64-bit pointers even when
+   *  compressed references are enabled: static `java.lang.Class` /
+   *  `java.lang.String` literals and any lambda shape/subclass eligible for
+   *  stack allocation (`LambdaEscapeAnalysis`), so conservative OS and
+   *  virtual-thread stack scanning always sees wide pointers.
+   */
+  private lazy val wideRefClasses: Set[nir.Global] =
+    if (!usesCompressedRefs) Set.empty
+    else {
+      val set = mutable.Set[nir.Global](nir.Rt.ClassName, nir.Rt.StringName)
+      def markNonObjectHierarchy(cls: Class): Unit = {
+        set += cls.name
+        // Close over the entire non-Object ancestor & descendant hierarchy so
+        // inherited field offsets always agree between every ancestor and
+        // subclass.
+        lineage(cls).lift(1).foreach { root =>
+          set += root.name
+          root.subclasses.foreach(sub => set += sub.name)
+        }
+      }
+      stackAllocatedLambdas.valuesIterator.foreach { localMap =>
+        if (localMap.isAllocated) {
+          localMap.foreachValue(markNonObjectHierarchy)
+        }
+      }
+      set.toSet
+    }
+
+  def usesWideRefFields(clsName: nir.Global): Boolean =
+    !usesCompressedRefs || wideRefClasses.contains(clsName)
   val headerWordType: nir.Type =
     if (usesCompactClassRefs) nir.Type.Long else nir.Type.Ptr
 

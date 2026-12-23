@@ -53,18 +53,54 @@ private[llvm] final class HelixLLVMCodeGen(
       )
     )
 
+  // Zero-instruction opaque register pin for 64-bit references at compressed
+  // encode/decode boundaries: prevents LLVM LICM/CSE/Sink from holding an
+  // unscannable 32-bit compressed index across a GC safepoint while killing
+  // the 64-bit pointer register. `InaccessibleMemOnly` avoids aliasing visible
+  // heap/state memory (preserving cached `heapDecodeBase`, `evacActive`, and
+  // `cardTableBias` in registers) while strictly ordering against every GC
+  // safepoint poll and call.
+  private lazy val pinRefRegType =
+    types.function(types.ptr, ir.TypeIds(types.ptr), varargs = false)
+  private lazy val pinRefRegAsm: ir.Value =
+    ir.Value.const(
+      constants.inlineAsm(
+        pinRefRegType,
+        "",
+        "=r,0",
+        sideEffect = true
+      )
+    )
+  private lazy val pinRefRegAttrs: ir.AttributeListId =
+    if (meta.config.emitTextualIR) ir.AttributeListId.Empty
+    else {
+      val attrs = moduleBuilder.attributes
+      attrs.list(fn =
+        attrs.set(
+          ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
+          ir.Attribute.Enum(ir.AttributeKind.NoUnwind)
+        )
+      )
+    }
+
   private def isVoidSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_satb_barrier" ||
       mn == "scalanative_GC_helix_satb_fast" ||
+      mn == "scalanative_GC_helix_satb_barrier_wide" ||
+      mn == "scalanative_GC_helix_satb_wide_fast" ||
       mn == "scalanative_GC_helix_card_fast" ||
       mn == "scalanative_GC_helix_pin"
 
   private def isLvbSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
-      mn == "scalanative_GC_helix_load_barrier_fast"
+      mn == "scalanative_GC_helix_load_barrier_fast" ||
+      mn == "scalanative_GC_helix_load_barrier_wide" ||
+      mn == "scalanative_GC_helix_load_barrier_wide_fast"
 
   def isColdSlowPathSymbol(mn: String): Boolean =
-    isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn)
+    isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn) ||
+      mn == "scalanative_GC_helix_compress_offheap" ||
+      mn == "scalanative_GC_helix_decompress_offheap"
 
   def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
@@ -88,11 +124,11 @@ private[llvm] final class HelixLLVMCodeGen(
             _
           ) if g == Lower.GCHelixStateName =>
         if (fieldIdx == 0 || fieldIdx == 1) flagPtrIds(n.id) = 1
-        // Fields 3..6 (heapBase, heapSize, regionShift, csetTable) are
-        // startup-immutable. Fields 7..8 (cardTable, cardTableBias) are
-        // STW-swapped by the double card table and MUST NOT be marked
-        // `!invariant.load` across safepoints.
-        else if (fieldIdx >= 3 && fieldIdx <= 6)
+        // Fields 3..8 (regionShift, heapBase, heapSize, heapDecodeBase,
+        // staticDecodeBase, csetTable) are startup-immutable. Fields 9..10
+        // (cardTable, cardTableBias) are STW-swapped by the double card table
+        // and MUST NOT be marked `!invariant.load` across safepoints.
+        else if (fieldIdx >= 3 && fieldIdx <= 8)
           invariantPtrIds(n.id) = 1
       case nir.Inst.Let(
             n,
@@ -174,5 +210,19 @@ private[llvm] final class HelixLLVMCodeGen(
         attrs = fenceAttrs
       )
     }
+  }
+
+  def emitPinRefReg(
+      fb: ir.FunctionBuilder,
+      ptr: ir.Value,
+      res: ir.LocalId
+  ): Unit = {
+    fb.call(
+      pinRefRegType,
+      pinRefRegAsm,
+      ir.Values(ptr),
+      res,
+      attrs = pinRefRegAttrs
+    )
   }
 }

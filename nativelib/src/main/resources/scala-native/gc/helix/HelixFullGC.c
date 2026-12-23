@@ -6,17 +6,17 @@
 // =============================================================================
 // Fallback Stop-The-World Full GC (uses all available CPU cores)
 // =============================================================================
-static void fullUpdateSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+static void fullUpdateSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
                                   Object *owner, void *rawCtx) {
     (void)owner;
     (void)rawCtx;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_relaxed);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_relaxed);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
     uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
     if (HelixObject_IsForwardedWord(h)) {
         Object *fwd = HelixObject_ForwardedAddr(h);
-        atomic_store_explicit(slot, (uintptr_t)fwd, memory_order_relaxed);
+        HelixSlot_Store(slot, isWide, (uintptr_t)fwd, memory_order_relaxed);
     }
 }
 
@@ -432,8 +432,9 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
                     visitObjectPreciseSlots(heap, obj, true,
                                             fullUpdateSlotVisitor, NULL);
                     if (HelixObject_SafeReferenceKind(obj) != 0) {
-                        fullUpdateSlotVisitor(
-                            heap, HelixObject_ReferentSlot(obj), obj, NULL);
+                        fullUpdateSlotVisitor(heap,
+                                              HelixObject_ReferentSlot(obj),
+                                              false, obj, NULL);
                     }
                 }
                 gCur = found + 1;
