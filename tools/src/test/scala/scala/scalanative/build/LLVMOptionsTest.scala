@@ -218,4 +218,82 @@ class LLVMOptionsTest {
     val ex = expectBuildException(LLVM.explicitStackFrameV2Dir(c, env))
     assertTrue(ex.getMessage.contains("missing required source file"))
   }
+
+  @Test def preciseStackDisabledByDefault(): Unit = {
+    for (gc <- Seq(GC.commix, GC.immix)) {
+      val c = config(_.withGC(gc).withTargetTriple("x86_64-unknown-linux-gnu"))
+      for (env <- Seq(envOf(), envOf("SCALANATIVE_PRECISE_STACK" -> "0"), envOf("SCALANATIVE_PRECISE_STACK" -> "false"))) {
+        assertFalse(LLVM.isPreciseStackEnabled(c, env))
+        assertEquals(Nil, LLVM.preciseStackCompileFlags(c, env))
+        assertFalse(LLVM.preciseStackCompileCacheKey(c, env))
+      }
+    }
+  }
+
+  @Test def preciseStackEnabledFlagsAndCacheKey(): Unit = {
+    val offEnv = envOf()
+    val onEnv = envOf("SCALANATIVE_PRECISE_STACK" -> "1")
+    for (gc <- Seq(GC.commix, GC.immix); triple <- Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")) {
+      implicit val c: Config = config(_.withGC(gc).withTargetTriple(triple))
+      implicit val nullAnalysis: ReachabilityAnalysis.Result = null
+      assertTrue(LLVM.isPreciseStackEnabled(c, onEnv))
+      assertEquals(Seq("-DSCALANATIVE_PRECISE_STACK"), LLVM.preciseStackCompileFlags(c, onEnv))
+      assertNotEquals(
+        LLVM.preciseStackCompileCacheKey(c, offEnv),
+        LLVM.preciseStackCompileCacheKey(c, onEnv)
+      )
+      val offFlags = LLVM.compileFlags("/src/Marker.c", Nil, offEnv)
+      val onFlags = LLVM.compileFlags("/src/Marker.c", Nil, onEnv)
+      assertFalse(offFlags.contains("-DSCALANATIVE_PRECISE_STACK"))
+      assertEquals(1, onFlags.count(_ == "-DSCALANATIVE_PRECISE_STACK"))
+    }
+  }
+
+  @Test def preciseStackFailsClosedOnInvalidConfig(): Unit = {
+    val onEnv = envOf("SCALANATIVE_PRECISE_STACK" -> "1")
+    val noneEx = expectBuildException(
+      LLVM.isPreciseStackEnabled(
+        config(_.withGC(GC.none).withTargetTriple("x86_64-unknown-linux-gnu")),
+        onEnv
+      )
+    )
+    assertTrue(noneEx.getMessage.contains("GC.commix or GC.immix"))
+
+    val boehmEx = expectBuildException(
+      LLVM.isPreciseStackEnabled(
+        config(_.withGC(GC.boehm).withTargetTriple("x86_64-unknown-linux-gnu")),
+        onEnv
+      )
+    )
+    assertTrue(boehmEx.getMessage.contains("GC.commix or GC.immix"))
+
+    val helixEx = expectBuildException(
+      LLVM.isPreciseStackEnabled(helixLinux64(), onEnv)
+    )
+    assertTrue(helixEx.getMessage.contains("GC.commix or GC.immix"))
+
+    val winEx = expectBuildException(
+      LLVM.isPreciseStackEnabled(
+        config(_.withGC(GC.commix).withTargetTriple("x86_64-pc-windows-msvc")),
+        onEnv
+      )
+    )
+    assertTrue(winEx.getMessage.contains("64-bit Unix"))
+
+    val x86Ex = expectBuildException(
+      LLVM.isPreciseStackEnabled(
+        config(_.withGC(GC.immix).withTargetTriple("i686-unknown-linux-gnu")),
+        onEnv
+      )
+    )
+    assertTrue(x86Ex.getMessage.contains("64-bit Unix"))
+
+    val riscvEx = expectBuildException(
+      LLVM.isPreciseStackEnabled(
+        config(_.withGC(GC.commix).withTargetTriple("riscv64-unknown-linux-gnu")),
+        onEnv
+      )
+    )
+    assertTrue(riscvEx.getMessage.contains("64-bit Unix"))
+  }
 }

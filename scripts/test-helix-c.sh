@@ -5,6 +5,7 @@ MODE="default"
 COMPRESSED=0
 COMPRESSED_SHIFT=3
 STACKFRAME_V2=0
+PRECISE_STACK=0
 for arg in "$@"; do
   case "$arg" in
     --asan)              MODE="asan" ;;
@@ -13,13 +14,14 @@ for arg in "$@"; do
     --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3 ;;
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4 ;;
     --stackframe-v2)     STACKFRAME_V2=1 ;;
+    --precise-stack)     PRECISE_STACK=1 ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2]"
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2] [--precise-stack]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2]" >&2
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2] [--precise-stack]" >&2
       exit 2
       ;;
   esac
@@ -135,4 +137,42 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
   else
     "$SFV2_OUT"
   fi
+fi
+
+if [[ "$PRECISE_STACK" -eq 1 ]]; then
+  SHARED_STACKSLICE_SRCS=(
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackFrameSlice.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackMapAdapter.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/CfiCsrExtractor.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccOneshot.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccMultishot.c"
+  )
+
+  for GC_PAIR in \
+    "commix:SCALANATIVE_GC_COMMIX:CommixPreciseStack.c:commix_precise_stack_test.c" \
+    "immix:SCALANATIVE_GC_IMMIX:ImmixPreciseStack.c:immix_precise_stack_test.c"; do
+    IFS=':' read -r GC_DIR GC_MACRO GC_BRIDGE_C GC_TEST_C <<< "$GC_PAIR"
+    PS_OUT="$TMPWORK/${GC_DIR}_precise_stack_test"
+    echo "Building ${GC_DIR}_precise_stack_test ($MODE+precise-stack) with $CC..."
+    "$CC" "${SAN_FLAGS[@]}" \
+      -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+      "-D${GC_MACRO}" -DSCALANATIVE_PRECISE_STACK \
+      "-I$ROOT/nativelib/src/main/resources/scala-native" \
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc/${GC_DIR}" \
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice" \
+      "$ROOT/nativelib/src/test/c/${GC_TEST_C}" \
+      "$ROOT/nativelib/src/main/resources/scala-native/gc/${GC_DIR}/${GC_BRIDGE_C}" \
+      "${SHARED_STACKSLICE_SRCS[@]}" -lpthread -o "$PS_OUT"
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+      codesign --force --sign - "$PS_OUT" >/dev/null 2>&1
+    fi
+    echo "Running ${GC_DIR}_precise_stack_test ($MODE+precise-stack)..."
+    if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
+      "${RUN_PREFIX[@]}" "$PS_OUT"
+    else
+      "$PS_OUT"
+    fi
+  done
 fi

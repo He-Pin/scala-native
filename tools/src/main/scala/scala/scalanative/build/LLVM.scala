@@ -241,6 +241,49 @@ private[scalanative] object LLVM {
     (postOpt, direct, sp, sfv2, sfsDir)
   }
 
+  /** Opt-in precise stack scanning toggle for Commix and Immix. */
+  private[build] def isPreciseStackEnabled(
+      config: Config,
+      env: String => Option[String]
+  ): Boolean = {
+    if (!env("SCALANATIVE_PRECISE_STACK").exists(isTruthyEnv)) false
+    else {
+      if (config.gc != GC.commix && config.gc != GC.immix) {
+        throw new BuildException(
+          s"SCALANATIVE_PRECISE_STACK=1 requires GC.commix or GC.immix (got ${config.gc})"
+        )
+      }
+      val supportedTarget =
+        !config.targetsWindows &&
+          !config.compilerConfig.is32BitPlatform &&
+          (config.targetsX86_64 || config.targetsAarch64)
+      if (!supportedTarget) {
+        throw new BuildException(
+          "SCALANATIVE_PRECISE_STACK=1 is only supported on 64-bit Unix x86_64/AArch64 targets"
+        )
+      }
+      true
+    }
+  }
+
+  private[build] def isPreciseStackEnabled(implicit config: Config): Boolean =
+    isPreciseStackEnabled(config, sys.env.get)
+
+  private[build] def preciseStackCompileFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] = {
+    if (isPreciseStackEnabled(config, env)) Seq("-DSCALANATIVE_PRECISE_STACK")
+    else Nil
+  }
+
+  /** Cache key capturing the SCALANATIVE_PRECISE_STACK env toggle. */
+  private[build] def preciseStackCompileCacheKey(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Boolean =
+    isPreciseStackEnabled(config, env)
+
   private def compileFile(
       srcPath: Path,
       objPath: Path,
@@ -468,7 +511,7 @@ private[scalanative] object LLVM {
           else if (helixStatepointEnabled)
             Seq("-DSCALANATIVE_HELIX_STATEPOINT")
           else Nil
-        cOptions ++ spFlags ++ sfv2Define
+        cOptions ++ spFlags ++ sfv2Define ++ preciseStackCompileFlags(config, env)
       }
     }
     val platformFlags = {

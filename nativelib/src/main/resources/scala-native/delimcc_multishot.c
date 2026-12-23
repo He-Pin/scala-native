@@ -21,6 +21,39 @@ extern void scalanative_helix_multishot_register_blob_resolver(
     void *(*fn)(const void *blob_payload, size_t byte_length));
 #define HELIX_MS_SFS_MAGIC ((uint64_t)0x484C585346535632ULL) /* "HLXSFSV2" */
 #endif
+#if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
+    defined(SCALANATIVE_PRECISE_STACK) && !defined(_WIN32) && \
+    (UINTPTR_MAX == UINT64_MAX) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#define PRECISE_STACK_MULTISHOT 1
+#include <stddef.h>
+#include <stdbool.h>
+#include "gc/shared/stackslice/StackSliceDelimccMultishot.h"
+#if defined(SCALANATIVE_GC_COMMIX)
+#include "gc/commix/CommixPreciseStack.h"
+#else
+#include "gc/immix/ImmixPreciseStack.h"
+#endif
+/* Shares the gc/shared/stackslice inline-header magic with HELIX_MULTISHOT_SFV2. */
+#define SN_MS_SFS_MAGIC ((uint64_t)0x484C585346535632ULL) /* "HLXSFSV2" */
+#if defined(__x86_64__)
+#define PS_MS_JMPBUF_SIZE ((size_t)72U)
+#define PS_MS_JMPBUF_PC_OFFSET ((size_t)0U)
+#define PS_MS_CSR_COUNT 6U
+#define PS_MS_CSR_MASK ((uint16_t)0x003FU)
+static const size_t kPsMsCsrOffsets[PS_MS_CSR_COUNT] = {
+    8U, 24U, 32U, 40U, 48U, 56U
+};
+#else
+#define PS_MS_JMPBUF_SIZE ((size_t)192U)
+#define PS_MS_JMPBUF_PC_OFFSET ((size_t)96U)
+#define PS_MS_CSR_COUNT 11U
+#define PS_MS_CSR_MASK ((uint16_t)0x07FFU)
+static const size_t kPsMsCsrOffsets[PS_MS_CSR_COUNT] = {
+    8U, 16U, 24U, 32U, 40U, 48U, 56U, 64U, 72U, 80U, 88U
+};
+#endif
+#endif
 // Multi-shot delimited continuations: captured stack fragments are copied
 // out on suspend and copied back, possibly to another address, on resume.
 #if defined(SCALANATIVE_COMPILE_ALWAYS) ||                                     \
@@ -339,6 +372,9 @@ int scalanative_continuation_in_boundary(void) {
 #ifdef HELIX_MULTISHOT_SFV2
 static void *helix_multishot_resolve_blob(const void *blob_payload,
                                           size_t byte_length);
+#elif defined(PRECISE_STACK_MULTISHOT)
+static void *ps_multishot_resolve_blob(const void *blob_payload,
+                                       size_t byte_length);
 #endif
 
 void scalanative_continuation_multishot_init(ContinuationAllocFn *alloc_f) {
@@ -351,6 +387,12 @@ void scalanative_continuation_multishot_init(ContinuationAllocFn *alloc_f) {
 #ifdef HELIX_MULTISHOT_SFV2
     scalanative_helix_multishot_register_blob_resolver(
         helix_multishot_resolve_blob);
+#elif defined(PRECISE_STACK_MULTISHOT)
+#if defined(SCALANATIVE_GC_COMMIX)
+    CommixPreciseStack_RegisterMultishotBlobResolver(ps_multishot_resolve_blob);
+#else
+    ImmixPreciseStack_RegisterMultishotBlobResolver(ps_multishot_resolve_blob);
+#endif
 #endif
 }
 
@@ -417,7 +459,7 @@ struct Continuation {
      * heap_stack_fragment via continuation_alloc_fn (non-moving GC). */
     void *alloc_arg;
 
-#ifdef HELIX_MULTISHOT_SFV2
+#if defined(HELIX_MULTISHOT_SFV2) || defined(PRECISE_STACK_MULTISHOT)
     /* Magic tag plus byte offsets from `continuation` for inline
      * SFS_FLAG_INLINE_PAYLOAD header and copied stack payload inside the
      * movable BlobArray. Zero when inactive (falls back to `stack[]`). */
@@ -473,6 +515,99 @@ static void *helix_multishot_resolve_blob(const void *blob_payload,
     void *sfs = (void *)((uintptr_t)c + c->helix_sfs_offset);
     if (!scalanative_helix_multishot_sfs_validate_inline(
             sfs, sfs_pay_rel, (uint32_t)c->size)) {
+        return NULL;
+    }
+    return sfs;
+}
+#elif defined(PRECISE_STACK_MULTISHOT)
+static inline void *continuation_sfs_ptr(const Continuation *c) {
+    return (c->helix_sfs_offset != 0U)
+               ? (void *)((uintptr_t)c + c->helix_sfs_offset)
+               : NULL;
+}
+
+static inline char *continuation_payload_ptr(const Continuation *c) {
+    return (c->helix_sfs_payload_offset != 0U)
+               ? (char *)((uintptr_t)c + c->helix_sfs_payload_offset)
+               : (char *)c->stack;
+}
+
+static bool ps_multishot_sfs_validate_inline(const void *sfs,
+                                             size_t expected_pay_rel,
+                                             uint32_t expected_payload_size) {
+    if (sfs == NULL || expected_pay_rel == 0U ||
+        expected_payload_size == 0U ||
+        expected_pay_rel > (size_t)INTPTR_MAX) {
+        return false;
+    }
+    const StackFrameSlice *slice = (const StackFrameSlice *)sfs;
+    uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((flags & SFS_FLAG_INLINE_PAYLOAD) == 0U ||
+        (flags & SFS_STATE_MASK) != SFS_STATE_PUBLISHED ||
+        (flags & SFS_FLAG_IMMUTABLE) != 0U) {
+        return false;
+    }
+    if (slice->payloadRef != (intptr_t)expected_pay_rel ||
+        slice->payloadSizeBytes != expected_payload_size) {
+        return false;
+    }
+    return true;
+}
+
+static bool ps_multishot_sfs_capture(void *sfs, const void *payload,
+                                     size_t stack_size, const void *jmpbuf,
+                                     size_t jmpbuf_size) {
+    if (sfs == NULL || payload == NULL || jmpbuf == NULL ||
+        stack_size == 0U || stack_size > (size_t)UINT32_MAX ||
+        jmpbuf_size < PS_MS_JMPBUF_SIZE) {
+        return false;
+    }
+    const uint8_t *jb = (const uint8_t *)jmpbuf;
+    uintptr_t resumeIP = 0U;
+    memcpy(&resumeIP, jb + PS_MS_JMPBUF_PC_OFFSET, sizeof(resumeIP));
+    if (SFS_StripCodePtr(resumeIP) == (uintptr_t)0U) {
+        return false;
+    }
+    uintptr_t csrSlots[REFMAP_MAX_CSR_REGS];
+    memset(csrSlots, 0, sizeof(csrSlots));
+    for (uint32_t r = 0U; r < PS_MS_CSR_COUNT; ++r) {
+        memcpy(&csrSlots[r], jb + kPsMsCsrOffsets[r], sizeof(uintptr_t));
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    memset(slice, 0, sizeof(*slice));
+    int rc = StackSliceDelimccMultishot_CaptureAfterMemcpy(
+        slice, (uintptr_t)payload, (uint32_t)stack_size,
+        resumeIP, PS_MS_CSR_MASK, csrSlots, NULL, NULL, NULL);
+    return (rc == REFMAP_OK);
+}
+
+static void *ps_multishot_resolve_blob(const void *blob_payload,
+                                       size_t byte_length) {
+    if (blob_payload == NULL || byte_length < sizeof(Continuation)) {
+        return NULL;
+    }
+    if (((uintptr_t)blob_payload % _Alignof(Continuation)) != 0U) {
+        return NULL;
+    }
+    const Continuation *c = (const Continuation *)blob_payload;
+    if (c->helix_sfs_magic != SN_MS_SFS_MAGIC ||
+        c->helix_sfs_offset == 0U || c->helix_sfs_payload_offset == 0U ||
+        c->size <= 0 || (size_t)c->size > (size_t)UINT32_MAX) {
+        return NULL;
+    }
+    size_t expected_hdr = (offsetof(Continuation, stack) + 15U) & ~(size_t)15U;
+    size_t sfs_pay_rel = StackSliceDelimccMultishot_PayloadOffset(0U);
+    if (sfs_pay_rel == 0U || c->helix_sfs_offset != expected_hdr ||
+        sfs_pay_rel > SIZE_MAX - c->helix_sfs_offset ||
+        c->helix_sfs_payload_offset != c->helix_sfs_offset + sfs_pay_rel) {
+        return NULL;
+    }
+    if (c->helix_sfs_payload_offset > byte_length ||
+        (size_t)c->size != byte_length - c->helix_sfs_payload_offset) {
+        return NULL;
+    }
+    void *sfs = (void *)((uintptr_t)c + c->helix_sfs_offset);
+    if (!ps_multishot_sfs_validate_inline(sfs, sfs_pay_rel, (uint32_t)c->size)) {
         return NULL;
     }
     return sfs;
@@ -663,6 +798,24 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     continuation->helix_sfs_offset = 0U;
     continuation->helix_sfs_payload_offset =
         (sfs_buf_size != 0U) ? (sfs_hdr_offset + sfs_pay_rel) : 0U;
+#elif defined(PRECISE_STACK_MULTISHOT)
+    size_t sfs_hdr_offset = (offsetof(Continuation, stack) + 15U) & ~(size_t)15U;
+    size_t sfs_pay_rel = StackSliceDelimccMultishot_PayloadOffset(0U);
+    size_t sfs_buf_size =
+        (stack_size > 0 && (size_t)stack_size <= (size_t)UINT32_MAX &&
+         sfs_pay_rel != 0U)
+            ? StackSliceDelimccMultishot_CalcBufferSize((uint32_t)stack_size, 0U)
+            : 0U;
+    size_t alloc_bytes = (sfs_buf_size != 0U)
+                             ? (sfs_hdr_offset + sfs_buf_size)
+                             : (sizeof(Continuation) + (size_t)stack_size);
+    Continuation *continuation =
+        continuation_alloc_fn((unsigned long)alloc_bytes,
+                              (void *)suspend_alloc_arg);
+    continuation->helix_sfs_magic = 0ULL;
+    continuation->helix_sfs_offset = 0U;
+    continuation->helix_sfs_payload_offset =
+        (sfs_buf_size != 0U) ? (sfs_hdr_offset + sfs_pay_rel) : 0U;
 #else
     Continuation *continuation = continuation_alloc_fn(
         sizeof(Continuation) + stack_size, (void *)suspend_alloc_arg);
@@ -673,7 +826,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     continuation->heap_stack_fragment = NULL;
     continuation->heap_fragment_alloc_size = 0;
     continuation->alloc_arg = (void *)suspend_alloc_arg;
-#ifdef HELIX_MULTISHOT_SFV2
+#if defined(HELIX_MULTISHOT_SFV2) || defined(PRECISE_STACK_MULTISHOT)
     memcpy(continuation_payload_ptr(continuation), continuation->stack_top,
            continuation->size);
 #else
@@ -695,6 +848,17 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
                     ASM_JMPBUF_SIZE)) {
                 continuation->helix_sfs_offset = sfs_hdr_offset;
                 continuation->helix_sfs_magic = HELIX_MS_SFS_MAGIC;
+            }
+        }
+#elif defined(PRECISE_STACK_MULTISHOT)
+        if (sfs_buf_size != 0U) {
+            void *ms_sfs = (void *)((uintptr_t)continuation + sfs_hdr_offset);
+            if (ps_multishot_sfs_capture(
+                    ms_sfs, continuation_payload_ptr(continuation),
+                    (size_t)continuation->size, continuation->buf,
+                    ASM_JMPBUF_SIZE)) {
+                continuation->helix_sfs_offset = sfs_hdr_offset;
+                continuation->helix_sfs_magic = SN_MS_SFS_MAGIC;
             }
         }
 #endif
@@ -1079,6 +1243,52 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
         memcpy(target, src_payload, continuation->size);
         if (ms_copy_guarded) {
             scalanative_helix_multishot_sfs_end_resume_copy(ms_sfs);
+        }
+    }
+#elif defined(PRECISE_STACK_MULTISHOT)
+    {
+        const void *src_payload = continuation_payload_ptr(continuation);
+        void *ms_sfs = continuation_sfs_ptr(continuation);
+        bool ms_copy_guarded = false;
+        if (ms_sfs != NULL) {
+            uintptr_t livePayload = 0U;
+            uintptr_t relocatedRegs[REFMAP_MAX_CSR_REGS];
+            uint16_t csrMask = 0U;
+            memset(relocatedRegs, 0, sizeof(relocatedRegs));
+            if (StackSliceDelimccMultishot_BeginResumeCopy(
+                    (StackFrameSlice *)ms_sfs, &livePayload, relocatedRegs,
+                    REFMAP_MAX_CSR_REGS, &csrMask) == REFMAP_OK) {
+                if (livePayload != 0U) {
+                    src_payload = (const void *)livePayload;
+                }
+                const uint8_t *origJb = (const uint8_t *)continuation->buf;
+                uint8_t *outJb = (uint8_t *)return_buf;
+                for (uint32_t r = 0U; r < PS_MS_CSR_COUNT; ++r) {
+                    if ((csrMask & (uint16_t)(1U << r)) != 0U &&
+                        kPsMsCsrOffsets[r] + sizeof(uintptr_t) <=
+                            ASM_JMPBUF_SIZE) {
+                        uintptr_t origVal = 0U;
+                        memcpy(&origVal, origJb + kPsMsCsrOffsets[r],
+                               sizeof(uintptr_t));
+                        if (relocatedRegs[r] != origVal) {
+                            memcpy(outJb + kPsMsCsrOffsets[r],
+                                   &relocatedRegs[r], sizeof(uintptr_t));
+                        }
+                    }
+                }
+                ms_copy_guarded = true;
+            } else {
+                fprintf(stderr,
+                        "delimcc_multishot: failed to acquire resume-copy "
+                        "guard for active StackFrameSlice; aborting to avoid "
+                        "torn stack copy\n");
+                abort();
+            }
+        }
+        memcpy(target, src_payload, continuation->size);
+        if (ms_copy_guarded) {
+            (void)StackSliceDelimccMultishot_EndResumeCopy(
+                (StackFrameSlice *)ms_sfs);
         }
     }
 #else

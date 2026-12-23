@@ -283,6 +283,7 @@ object Build {
       config,
       GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
       LLVM.helixCompileCacheKey(config),
+      LLVM.preciseStackCompileCacheKey(config),
       Discover.compactUnwindOptOut,
       scalanative.codegen.ClassReference.switches,
       scalanative.codegen.CompressedReferences.switches,
@@ -354,6 +355,7 @@ object Build {
     config.compilerConfig,
     GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
     LLVM.helixCompileCacheKey(config),
+    LLVM.preciseStackCompileCacheKey(config),
     Discover.compactUnwindOptOut,
     scalanative.codegen.ClassReference.switches,
     scalanative.codegen.CompressedReferences.switches

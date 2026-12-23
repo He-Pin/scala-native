@@ -200,6 +200,7 @@ typedef struct TestMarkCtx {
     uintptr_t fallbackRanges[16][2];
     size_t fallbackCount;
     bool sawFallbackWord;
+    bool sawFallbackWordInRange[16];
     uintptr_t targetFakeHeapAddr;
     uintptr_t guardPageAddr;
     size_t guardPageSize;
@@ -226,9 +227,11 @@ static int testFallback(uintptr_t curSp, uint32_t remainingBytes,
             return -1;
         }
     }
-    if (ctx->fallbackCount < 16) {
-        ctx->fallbackRanges[ctx->fallbackCount][0] = curSp;
-        ctx->fallbackRanges[ctx->fallbackCount][1] = end;
+    size_t rangeIdx = ctx->fallbackCount;
+    if (rangeIdx < 16) {
+        ctx->fallbackRanges[rangeIdx][0] = curSp;
+        ctx->fallbackRanges[rangeIdx][1] = end;
+        ctx->sawFallbackWordInRange[rangeIdx] = false;
         ctx->fallbackCount++;
     }
     if (ctx->fallbackReturnCode != 0) {
@@ -239,6 +242,9 @@ static int testFallback(uintptr_t curSp, uint32_t remainingBytes,
     for (size_t i = 0; i < count; i++) {
         if (words[i] == ctx->targetFakeHeapAddr) {
             ctx->sawFallbackWord = true;
+            if (rangeIdx < 16) {
+                ctx->sawFallbackWordInRange[rangeIdx] = true;
+            }
         }
     }
     return 0;
@@ -382,6 +388,7 @@ static void test_oneshot_slice_with_guard_page(void) {
     assert(ctx.fallbackRanges[1][0] == guardAddr + pageSize);
     assert(ctx.fallbackRanges[1][1] == (uintptr_t)(region + pageSize * 3));
     assert(ctx.sawFallbackWord);
+    assert(ctx.sawFallbackWordInRange[0] && ctx.sawFallbackWordInRange[1]);
 
     assert(StackSliceDelimccOneshot_Resume(slice, NULL, 0, NULL) == REFMAP_OK);
     StackSliceDelimccOneshot_Destroy(slice);
