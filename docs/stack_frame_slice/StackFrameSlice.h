@@ -1,10 +1,10 @@
 /*
- * StackFrameSlice.h - GC-agnostic continuation / copied stack-frame slice.
+ * StackFrameSlice.h - GC-agnostic continuation / copied stack-frame slice (v2).
  *
  * License: Apache-2.0
- * Clean-room design intended to work identically across Commix, Immix, and
- * Helix collectors via visitor callbacks (read-only scanning or in-place
- * pointer relocation).
+ * Clean-room design working uniformly across Commix, Immix, and Helix via
+ * ReferenceMap v2 visitor callbacks. Public headers contain no bare _Atomic
+ * or <stdatomic.h>.
  */
 
 #ifndef SCALANATIVE_STACK_FRAME_SLICE_H
@@ -12,136 +12,158 @@
 
 #include "ReferenceMap.h"
 
-#include <stdbool.h>
-#include <stdint.h>
-
-/* Portable atomic helpers across C11, C++17, C99 (GCC/Clang), and MSVC. */
-#if defined(__cplusplus)
-#include <atomic>
-#define SFS_ATOMIC(T) std::atomic<T>
-#define SFS_ATOMIC_LOAD_ACQ(ptr) \
-  ((ptr)->load(std::memory_order_acquire))
-#define SFS_ATOMIC_STORE_REL(ptr, val) \
-  ((ptr)->store((val), std::memory_order_release))
-#define SFS_ATOMIC_FETCH_OR_REL(ptr, mask) \
-  ((ptr)->fetch_or((mask), std::memory_order_release))
-#define SFS_ATOMIC_FETCH_AND_ACQ_REL(ptr, mask) \
-  ((ptr)->fetch_and((mask), std::memory_order_acq_rel))
-#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) && \
-    !defined(__STDC_NO_ATOMICS__)
-#include <stdatomic.h>
-#define SFS_ATOMIC(T) _Atomic T
-#define SFS_ATOMIC_LOAD_ACQ(ptr) \
-  atomic_load_explicit((ptr), memory_order_acquire)
-#define SFS_ATOMIC_STORE_REL(ptr, val) \
-  atomic_store_explicit((ptr), (val), memory_order_release)
-#define SFS_ATOMIC_FETCH_OR_REL(ptr, mask) \
-  atomic_fetch_or_explicit((ptr), (mask), memory_order_release)
-#define SFS_ATOMIC_FETCH_AND_ACQ_REL(ptr, mask) \
-  atomic_fetch_and_explicit((ptr), (mask), memory_order_acq_rel)
-#elif defined(__GNUC__) || defined(__clang__)
-#define SFS_ATOMIC(T) T
-#define SFS_ATOMIC_LOAD_ACQ(ptr) \
-  __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
-#define SFS_ATOMIC_STORE_REL(ptr, val) \
-  __atomic_store_n((ptr), (val), __ATOMIC_RELEASE)
-#define SFS_ATOMIC_FETCH_OR_REL(ptr, mask) \
-  __atomic_fetch_or((ptr), (mask), __ATOMIC_RELEASE)
-#define SFS_ATOMIC_FETCH_AND_ACQ_REL(ptr, mask) \
-  __atomic_fetch_and((ptr), (mask), __ATOMIC_ACQ_REL)
-#elif defined(_MSC_VER)
-#include <intrin.h>
-#define SFS_ATOMIC(T) volatile T
-#define SFS_ATOMIC_LOAD_ACQ(ptr) (*(ptr))
-#define SFS_ATOMIC_STORE_REL(ptr, val) \
-  do { _WriteBarrier(); *(ptr) = (val); } while (0)
-#define SFS_ATOMIC_FETCH_OR_REL(ptr, mask) \
-  ((uint32_t)_InterlockedOr((volatile long *)(ptr), (long)(mask)))
-#define SFS_ATOMIC_FETCH_AND_ACQ_REL(ptr, mask) \
-  ((uint32_t)_InterlockedAnd((volatile long *)(ptr), (long)(mask)))
-#else
-#error "Unsupported compiler: atomics required for StackFrameSlice.h"
-#endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Slice header flags. */
-#define STACK_FRAME_SLICE_FLAG_NONE      ((uint32_t)0x00U)
-#define STACK_FRAME_SLICE_FLAG_IMMUTABLE ((uint32_t)0x01U) /* Image/static slice: skip walk & dirty */
-#define STACK_FRAME_SLICE_FLAG_DIRTY     ((uint32_t)0x02U) /* Filled/thawed slice awaiting GC scan */
+/* Lower 2 bits of `flags` encode the atomic state machine. */
+#define SFS_STATE_MASK         ((uint32_t)0x03U)
+#define SFS_STATE_UNPUBLISHED  ((uint32_t)0x00U)
+#define SFS_STATE_PUBLISHED    ((uint32_t)0x01U)
+#define SFS_STATE_GC_BUSY      ((uint32_t)0x02U)
+#define SFS_STATE_MODIFYING    ((uint32_t)0x03U)
+
+/* Upper flag bits. */
+#define SFS_FLAG_IMMUTABLE      ((uint32_t)0x04U) /* Static/image slice: skip walk & dirty */
+#define SFS_FLAG_DIRTY          ((uint32_t)0x08U) /* Modified/thawed slice awaiting GC scan */
+#define SFS_FLAG_INLINE_PAYLOAD ((uint32_t)0x10U) /* Payload stored inline/self-relative */
+
+#define SFS_MAX_FRAMES_PER_SLICE ((uint32_t)4096U)
+
+/* Return codes specific to StackFrameSlice operations. */
+#define SFS_ERR_BUSY    (-10)
+#define SFS_ERR_LOOP    (-11)
+
+typedef enum {
+  SFS_LOOKUP_EXACT   = 0,
+  SFS_LOOKUP_UNKNOWN = 1
+} StackFrameLookupStatus;
+
+typedef struct {
+  uint32_t mapOffset;          /* REFMAP_EMPTY_OFFSET or pool byte offset */
+  uint32_t frameSizeBytes;     /* Current frame payload size in bytes */
+  uint32_t callerSpDeltaBytes; /* Byte distance from curSp to caller Sp */
+  uintptr_t callerReturnIP;    /* Saved return PC of caller (0 if slice end) */
+  uint32_t csrSaveOffsets[REFMAP_MAX_CSR_REGS]; /* Byte offsets in caller frame */
+  uint32_t csrPresentMask;     /* Bits indicating valid csrSaveOffsets[] */
+} SafepointFrameInfo;
+
+/* Optional write-barrier hook invoked after publishing/updating parent link. */
+typedef void (*StackFrameSliceWriteBarrierFn)(void *sliceObj,
+                                              void *parentSliceObj,
+                                              void *ctx);
+
+/*
+ * Lookup mapping stripped return PC (`ip`) to frame metadata.
+ */
+typedef StackFrameLookupStatus (*StackFrameSliceLookupFn)(
+    uintptr_t strippedIP,
+    SafepointFrameInfo *outInfo,
+    void *lookupCtx);
+
+/*
+ * Optional conservative fallback hook invoked for SFS_LOOKUP_UNKNOWN frames
+ * (e.g., native C/FFI frames).
+ */
+typedef int (*StackFrameConservativeFallbackFn)(uintptr_t curSp,
+                                                uint32_t remainingBytes,
+                                                uintptr_t curIP,
+                                                void *fallbackCtx);
 
 typedef struct StackFrameSlice {
-  SFS_ATOMIC(uintptr_t) ip;       /* Resume/return PC; 0 means unpublished */
-  uintptr_t frameBase;            /* Base address of the stack frame payload */
-  uint32_t frameSizeBytes;        /* Payload size in bytes */
-  SFS_ATOMIC(uint32_t) flags;     /* STACK_FRAME_SLICE_FLAG_* */
-  struct StackFrameSlice *parent; /* Optional chained parent slice */
+  uintptr_t ip;                    /* Published top resume/return PC; 0 = unpublished */
+  intptr_t payloadRef;             /* Self-relative byte offset from &slice to payload */
+  uint32_t payloadSizeBytes;       /* Total slice payload size in bytes */
+  uint32_t flags;                  /* SFS_STATE_* | SFS_FLAG_* */
+  void *parentSliceObj;            /* Optional chained parent slice (heap object) */
+  uintptr_t topRegSaveSlots[REFMAP_MAX_CSR_REGS]; /* Top-frame CSR save area */
 } StackFrameSlice;
 
 /*
- * Lookup callback mapping a return/resume PC (`ip`) to a byte offset inside
- * the compact ReferenceMap table. Returns:
- *   - valid pool byte offset (including 0) when live refs exist
- *   - REFMAP_EMPTY_OFFSET when `ip` is a precise safepoint with zero live refs
- *   - REFMAP_LOOKUP_UNKNOWN when `ip` is unknown (e.g. C/FFI frame)
- */
-typedef uint32_t (*StackFrameSliceLookupFn)(uintptr_t ip, void *lookupCtx);
-
-/*
- * Initialize a slice header with `ip = 0` using explicit atomic stores.
- * Contract: does NOT zero the frame payload before `ip` is published.
+ * Initialize slice header without zeroing the frame payload.
+ * Computes self-relative payloadRef = (intptr_t)(payloadAddr - (uintptr_t)slice).
  */
 void StackFrameSlice_Init(StackFrameSlice *slice,
-                          uintptr_t frameBase,
-                          uint32_t frameSizeBytes,
-                          uint32_t flags);
+                          uintptr_t payloadAddr,
+                          uint32_t payloadSizeBytes,
+                          uint32_t flags,
+                          void *parentSliceObj);
 
 /*
- * Unpublish `ip = 0` with release ordering before overwriting the payload.
+ * Unpublish slice before overwriting payload: spins on SFS_STATE_GC_BUSY with
+ * SFS_CPU_PAUSE(), CAS transitions state to SFS_STATE_MODIFYING, and release-
+ * stores ip = 0.
  */
-void StackFrameSlice_BeginFill(StackFrameSlice *slice);
+void StackFrameSlice_BeginModify(StackFrameSlice *slice);
 
 /*
- * Publish the return/resume PC `ip` after the frame payload has been written.
- * A single release store ensures prior payload writes are visible to any
- * collector thread that acquire-loads a non-zero `ip`.
+ * Publish slice after payload and topRegSaveSlots[] writes complete:
+ * stores flags (relaxed) with SFS_STATE_PUBLISHED | optional DIRTY, then
+ * executes a single release store of `ip`, and invokes optional writeBarrierFn.
  */
-void StackFrameSlice_PublishIP(StackFrameSlice *slice, uintptr_t ip);
+void StackFrameSlice_Publish(StackFrameSlice *slice,
+                             uintptr_t ip,
+                             bool markDirty,
+                             StackFrameSliceWriteBarrierFn writeBarrierFn,
+                             void *wbCtx);
 
 /*
- * Mark a mutable slice dirty after filling/copying frames into it.
- * Immutable slices are left untouched.
- */
-void StackFrameSlice_AfterFill(StackFrameSlice *slice);
-
-/*
- * Atomically clear STACK_FRAME_SLICE_FLAG_DIRTY (acq_rel ordering).
- * Returns true if DIRTY was set before clearing; false for NULL, immutable,
- * or already-clean slices.
- */
-bool StackFrameSlice_ConsumeDirty(StackFrameSlice *slice);
-
-/*
- * Return true if the slice must be walked by GC (non-null, published
- * `ip != 0`, and not marked IMMUTABLE).
+ * Return true if slice is non-null, published (ip != 0), and not IMMUTABLE.
  */
 bool StackFrameSlice_ShouldWalk(const StackFrameSlice *slice);
 
 /*
- * Zero-allocation walker for both read-only scanning (Commix/Immix) and
- * in-place pointer updating/relocation (Helix) via `slotVisitor` and optional
- * `derivedVisitor`.
+ * Atomically clear SFS_FLAG_DIRTY (acq_rel ordering).
+ * Returns true if DIRTY was previously set; false for NULL, IMMUTABLE, or clean.
  */
-int StackFrameSlice_WalkRefs(const StackFrameSlice *slice,
-                             const uint8_t *refMapTable,
-                             uint32_t refMapTableSize,
-                             StackFrameSliceLookupFn ipToRefMapFn,
-                             void *lookupCtx,
-                             ReferenceMapSlotVisitor slotVisitor,
-                             ReferenceMapDerivedVisitor derivedVisitor,
-                             void *visitorCtx);
+bool StackFrameSlice_ConsumeDirty(StackFrameSlice *slice);
+
+/*
+ * Visit GC header reference fields inside the slice (currently parentSliceObj).
+ */
+void StackFrameSlice_VisitHeaderRefs(StackFrameSlice *slice,
+                                     ReferenceMapSlotVisitor slotVisitor,
+                                     void *ctx);
+
+/*
+ * Resolve absolute payload base from self-relative payloadRef.
+ */
+uintptr_t StackFrameSlice_PayloadBase(const StackFrameSlice *slice);
+
+/*
+ * STW multi-frame chain walker (assumes mutator is stopped; does not CAS).
+ */
+int StackFrameSlice_WalkChainSTW(const StackFrameSlice *slice,
+                                 const uint8_t *refMapTable,
+                                 uint32_t refMapTableSize,
+                                 StackFrameSliceLookupFn lookupFn,
+                                 void *lookupCtx,
+                                 StackFrameConservativeFallbackFn fallbackFn,
+                                 void *fallbackCtx,
+                                 ReferenceMapWalkMode mode,
+                                 ReferenceMapSlotVisitor slotVisitor,
+                                 ReferenceMapDerivedObserver derivedObserver,
+                                 void *visitorCtx,
+                                 uint32_t *outFramesWalked);
+
+/*
+ * Concurrent multi-frame chain walker: acquires PUBLISHED -> GC_BUSY via CAS
+ * before walking and restores PUBLISHED on exit. Returns SFS_ERR_BUSY if
+ * slice is currently being modified or walked concurrently.
+ */
+int StackFrameSlice_WalkChainConcurrent(
+    StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    StackFrameConservativeFallbackFn fallbackFn,
+    void *fallbackCtx,
+    ReferenceMapWalkMode mode,
+    ReferenceMapSlotVisitor slotVisitor,
+    ReferenceMapDerivedObserver derivedObserver,
+    void *visitorCtx,
+    uint32_t *outFramesWalked);
 
 #ifdef __cplusplus
 }

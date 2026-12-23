@@ -1,141 +1,162 @@
 /*
- * ReferenceMap.h - Compact, zero-allocation GC reference-map codec.
+ * ReferenceMap.h - Compact, zero-allocation GC reference-map codec (v2).
  *
  * License: Apache-2.0
- * Clean-room implementation using ZigZag varint (gap, refsCount) run-length
- * encoding for direct stack slots, compressed/narrow reference flags, and
- * derived pointer pairs.
+ * Clean-room implementation using shortest canonical LEB128 varints, ZigZag
+ * signed starting slots, gap-minus-1 / count-minus-1 run-length encoding,
+ * callee-saved register (CSR) root masks, and transactional 4-phase in-place
+ * derived-pointer relativization.
  *
  * Sentinels:
- *   REFMAP_EMPTY_OFFSET   (UINT32_MAX)     - Valid safepoint with zero live refs.
- *   REFMAP_LOOKUP_UNKNOWN (UINT32_MAX - 1) - Unknown PC (e.g. C/FFI frame).
- * Offset 0 is a normal, valid entry offset inside the encoded pool table.
+ *   REFMAP_EMPTY_OFFSET   (0xFFFFFFFFU) - Valid safepoint with zero live refs.
+ *   REFMAP_UNKNOWN_OFFSET (0xFFFFFFFEU) - Unknown PC (e.g. C/FFI frame).
+ * Offset 0 is a valid pool entry offset. tableSize <= REFMAP_MAX_TABLE_SIZE.
  *
- * Binary format (byte-aligned stream; no unaligned multi-byte loads):
- *   flags:        uint8  (bit 0: COMPRESSED, bit 1: HAS_DERIVED; bits 2..7 MUST be 0)
- *   runCount:     uvarint32
- *   runs[]:       runCount pairs of (zigzag_i32(gap), uvarint32(refsCount))
- *                 where gap is a signed slot delta from the prior cursor position
- *                 and slot byte offset = slotIndex * (compressed ? 4 : sizeof(void*)).
- *                 After run 0, gap MUST be >= 0 so direct slots are strictly
- *                 monotonic and non-overlapping. Every refsCount MUST be in
- *                 [1, REFMAP_MAX_SLOTS], and total slots <= REFMAP_MAX_SLOTS.
- *   derivedCount: uvarint32 (present iff HAS_DERIVED is set; MUST be > 0)
- *   derived[]:    derivedCount pairs of (zigzag_i32(baseOffset), zigzag_i32(derivedDelta))
- *                 with baseOffset strictly encoded BEFORE derivedDelta, and
- *                 derivedOffset = baseOffset + derivedDelta (bytes from frameBase).
- *
- * Ordering, alignment, overflow & DoS invariants:
- *   - REFMAP_FLAG_COMPRESSED | REFMAP_FLAG_HAS_DERIVED is explicitly rejected
- *     with REFMAP_ERR_FORMAT because narrow 4-byte base slots cannot be
- *     relativized against pointer-width derived slots without heap-base context.
- *   - Direct slot offsets and frameBase MUST be aligned to slot stride
- *     (4 bytes if COMPRESSED, sizeof(void *) otherwise).
- *   - Derived baseOffset, derivedOffset, and frameBase MUST be aligned to
- *     sizeof(void *). derivedDelta MUST be non-zero.
- *   - Every derived[i].baseOffset MUST appear in direct runs[].
- *   - Derived slots MUST NOT overlap each other or any direct slot.
- *   - In relocate mode (derivedVisitor != NULL), walk performs zero-alloc
- *     3-step in-place relativization:
- *       1. Rewrite each *derivedSlot to deltaHeap = oldDerived - oldBase.
- *       2. Run slotVisitor on all direct runs[] (updates *baseSlot per-object).
- *       3. Rewrite each *derivedSlot to newBase + deltaHeap, then invoke
- *          derivedVisitor as a post-relocation observer (it must NOT add a
- *          relocation delta a second time).
- *   - In read-only scan mode (derivedVisitor == NULL), frame memory is never
- *     mutated; every baseOffset is already visited via direct runs[].
- *   - All varints are canonical (no overlong trailing 0x00 byte), <= 5 bytes,
- *     and reject 32-bit overflow.
- *   - Encoder and decoder perform zero heap allocation.
+ * Canonical wire format (byte-aligned LEB128 stream):
+ *   flags:            uint8
+ *                       bit 0: REFMAP_FLAG_NARROW_SLOTS   (0x01)
+ *                       bit 1: REFMAP_FLAG_HAS_REG_ROOTS  (0x02)
+ *                       bit 2: REFMAP_FLAG_HAS_DERIVED    (0x04)
+ *                       bits 3..7 MUST be 0.
+ *                       NARROW_SLOTS cannot coexist with HAS_REG_ROOTS or
+ *                       HAS_DERIVED.
+ *   directRunCount:   uvarint32 (0 allowed iff HAS_REG_ROOTS is set)
+ *   directRuns[]:     for i == 0:
+ *                       (zigzag_i32(startSlot), uvarint32(countMinus1))
+ *                     for i > 0:
+ *                       (uvarint32(gapMinus1), uvarint32(countMinus1))
+ *                     where slot byte offset = slotIndex * slotStride.
+ *                     Enforces strictly monotonic, non-overlapping, non-empty
+ *                     runs with minimal representation (no adjacent runs).
+ *   directRegMask:    uvarint32 (present iff HAS_REG_ROOTS; bits >= MAX_CSR_REGS
+ *                     must be 0; must be non-zero).
+ *   If HAS_DERIVED is set:
+ *     derivedStackCount: uvarint32
+ *     derivedRegMask:    uvarint32 (bits >= MAX_CSR_REGS must be 0;
+ *                        (directRegMask & derivedRegMask) == 0;
+ *                        derivedStackCount + popcount(derivedRegMask) > 0)
+ *     derivedStack[]:    for i == 0:
+ *                          (zigzag_i32(firstSlot), uvarint32(baseDirectIdx))
+ *                        for i > 0:
+ *                          (uvarint32(slotGapMinus1), uvarint32(baseDirectIdx))
+ *                        where baseDirectIdx < |D| (|D| = directStack + popcount(directRegMask)).
+ *     derivedRegs[]:     for each set bit in derivedRegMask (ascending):
+ *                          uvarint32(baseDirectIdx) where baseDirectIdx < |D|.
  */
 
 #ifndef SCALANATIVE_REFERENCE_MAP_H
 #define SCALANATIVE_REFERENCE_MAP_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "SlicePortability.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Special lookup sentinels (offset 0 is a valid pool entry). */
-#define REFMAP_EMPTY_OFFSET   ((uint32_t)0xFFFFFFFFU)
-#define REFMAP_LOOKUP_UNKNOWN ((uint32_t)0xFFFFFFFEU)
+/* Hard limits and lookup sentinels. */
+#define REFMAP_MAX_TABLE_SIZE  ((uint32_t)0x7FFFFFFFU)
+#define REFMAP_UNKNOWN_OFFSET  ((uint32_t)0xFFFFFFFEU)
+#define REFMAP_EMPTY_OFFSET    ((uint32_t)0xFFFFFFFFU)
+#define REFMAP_MAX_SLOTS       ((uint32_t)65536U)
+#define REFMAP_MAX_DERIVED     ((uint32_t)4096U)
+#define REFMAP_MAX_CSR_REGS    ((uint32_t)16U)
 
-/* Hard bound on per-run and cumulative direct/derived slots per entry. */
-#define REFMAP_MAX_SLOTS ((uint32_t)65536U)
+/* Entry header flags (bits 3..7 reserved and MUST be 0). */
+#define REFMAP_FLAG_NARROW_SLOTS   ((uint8_t)0x01U)
+#define REFMAP_FLAG_HAS_REG_ROOTS  ((uint8_t)0x02U)
+#define REFMAP_FLAG_HAS_DERIVED    ((uint8_t)0x04U)
+#define REFMAP_FLAG_MASK           ((uint8_t)(REFMAP_FLAG_NARROW_SLOTS | \
+                                              REFMAP_FLAG_HAS_REG_ROOTS | \
+                                              REFMAP_FLAG_HAS_DERIVED))
 
-/* Entry header flags (1 byte per non-empty map entry). */
-#define REFMAP_FLAG_COMPRESSED  ((uint8_t)0x01U) /* 4-byte narrow ref slots */
-#define REFMAP_FLAG_HAS_DERIVED ((uint8_t)0x02U) /* Derived pointer pairs follow */
-#define REFMAP_FLAG_MASK        ((uint8_t)(REFMAP_FLAG_COMPRESSED | REFMAP_FLAG_HAS_DERIVED))
+/* Return codes. */
+#define REFMAP_OK               (0)
+#define REFMAP_ERR_ARG          (-1)
+#define REFMAP_ERR_TRUNCATED    (-2)
+#define REFMAP_ERR_OVERFLOW     (-3)
+#define REFMAP_ERR_BOUNDS       (-4)
+#define REFMAP_ERR_FORMAT       (-5)
+#define REFMAP_ERR_LIMIT        (-6)
+#define REFMAP_ERR_ALIGNMENT    (-7)
+#define REFMAP_ERR_DISJOINT     (-8)
+#define REFMAP_ERR_UNKNOWN_IP   (-9)
 
-/* Return codes for ReferenceMap_Encode / ReferenceMap_Walk*. */
-#define REFMAP_OK            (0)
-#define REFMAP_ERR_ARG       (-1)
-#define REFMAP_ERR_TRUNCATED (-2)
-#define REFMAP_ERR_OVERFLOW  (-3)
-#define REFMAP_ERR_BOUNDS    (-4)
-#define REFMAP_ERR_FORMAT    (-5)
-#define REFMAP_ERR_NOT_FOUND (-6)
+typedef enum {
+  REFMAP_WALK_SCAN_ONLY = 0,
+  REFMAP_WALK_RELOCATE  = 1
+} ReferenceMapWalkMode;
 
 typedef struct {
-  int32_t gap;        /* Signed slot delta from previous cursor position */
-  uint32_t refsCount; /* Consecutive live reference slots starting at cursor */
+  int32_t startSlot;  /* Slot index for i==0; ignored for i>0 when gap used */
+  uint32_t gapMinus1; /* Strictly positive gap - 1 after previous run end (i>0) */
+  uint32_t count;     /* Number of consecutive slots (>= 1) */
 } ReferenceMapRun;
 
 typedef struct {
-  int32_t baseOffset;   /* Byte offset of base GC pointer relative to frameBase */
-  int32_t derivedDelta; /* Non-zero byte delta: derivedOffset = baseOffset + derivedDelta */
-} ReferenceMapDerived;
+  int32_t derivedSlot;   /* Pointer-width slot index of derived pointer */
+  uint32_t baseDirectIdx;/* Index into D = [directStack..., directRegs...] */
+} ReferenceMapDerivedStack;
 
 typedef struct {
   uint8_t flags;
-  uint32_t runCount;
-  const ReferenceMapRun *runs;
-  uint32_t derivedCount;
-  const ReferenceMapDerived *derived;
+  uint32_t directRunCount;
+  const ReferenceMapRun *directRuns;
+  uint32_t directRegMask;
+  uint32_t derivedStackCount;
+  const ReferenceMapDerivedStack *derivedStack;
+  uint32_t derivedRegMask;
+  const uint32_t *derivedRegBaseIdx; /* Length = popcount(derivedRegMask) */
 } ReferenceMapDesc;
 
+/* Normalized raw input descriptor for ReferenceMap_NormalizeAndEncode. */
+typedef struct {
+  int32_t slotOffsetBytes; /* Byte offset of derived pointer slot */
+  int32_t baseOffsetBytes; /* Byte offset of base pointer slot */
+  bool baseIsReg;          /* True if base resides in CSR register */
+  uint32_t baseRegIdx;     /* CSR register index when baseIsReg */
+} ReferenceMapRawDerived;
+
+typedef struct {
+  uint8_t flags; /* REFMAP_FLAG_NARROW_SLOTS or 0 */
+  uint32_t directStackCount;
+  const int32_t *directStackOffsetsBytes;
+  uint32_t directRegMask;
+  uint32_t derivedCount;
+  const ReferenceMapRawDerived *derived;
+  uint32_t derivedRegMask;
+  const uint32_t *derivedRegBaseIdx;
+} ReferenceMapRawDesc;
+
 /*
- * Slot visitor callback.
- *   slotPtr:      Address of the reference slot inside the frame payload.
- *                 Use memcpy (or uintptr_t / uint32_t) according to isCompressed.
- *                 Read-only scanners ignore writes; relocating collectors
- *                 update the slot in place.
- *   byteOffset:   Byte offset of this slot from frameBase.
- *   isCompressed: True if the slot holds a 4-byte narrow reference.
- *   ctx:          Caller-supplied opaque context pointer.
+ * Direct-root visitor callback.
+ *   slotPtr:    Address of slot inside frame payload or regSaveAddrs[regIdx].
+ *   location:   Byte offset from frameBase (stack) or regIdx (when isReg).
+ *   isNarrow:   True if 4-byte narrow reference slot.
+ *   isReg:      True if slot lives in a callee-saved register save slot.
+ *   ctx:        Caller-supplied opaque context pointer.
  */
 typedef void (*ReferenceMapSlotVisitor)(void *slotPtr,
-                                        int32_t byteOffset,
-                                        bool isCompressed,
+                                        int32_t location,
+                                        bool isNarrow,
+                                        bool isReg,
                                         void *ctx);
 
 /*
- * Derived-pointer post-relocation observer callback.
- *   derivedSlotPtr: Address of the derived-pointer slot (pointer-width).
- *                   Already updated to (newBase + (oldDerived - oldBase))
- *                   before this callback is invoked. Do NOT add delta again.
- *   baseSlotPtr:    Address of its corresponding base-pointer slot.
- *   derivedOffset:  Byte offset of derived slot from frameBase.
- *   baseOffset:     Byte offset of base slot from frameBase.
- *   ctx:            Caller-supplied opaque context pointer.
+ * Optional post-relocation observer for derived pointers.
+ * In REFMAP_WALK_RELOCATE mode, *derivedSlotPtr has ALREADY been rewritten to
+ * newBase + (oldDerived - oldBase) before this observer is invoked.
  */
-typedef void (*ReferenceMapDerivedVisitor)(void *derivedSlotPtr,
-                                           void *baseSlotPtr,
-                                           int32_t derivedOffset,
-                                           int32_t baseOffset,
-                                           void *ctx);
+typedef void (*ReferenceMapDerivedObserver)(void *derivedSlotPtr,
+                                            void *baseSlotPtr,
+                                            int32_t derivedLocation,
+                                            bool derivedIsReg,
+                                            int32_t baseLocation,
+                                            bool baseIsReg,
+                                            void *ctx);
 
 /*
- * Encode a ReferenceMapDesc into outBuf (zero heap allocation).
- * On success, writes byte count into *outBytesWritten and returns REFMAP_OK.
- * If desc has 0 runs and 0 derived pointers, sets *outBytesWritten = 0 and
- * returns REFMAP_OK (callers should store REFMAP_EMPTY_OFFSET).
- * On ANY error, sets *outBytesWritten = 0 (when non-NULL).
+ * Encode a pre-validated canonical ReferenceMapDesc into outBuf.
+ * Zero heap allocation. On ANY error, sets *outBytesWritten = 0U.
  */
 int ReferenceMap_Encode(const ReferenceMapDesc *desc,
                         uint8_t *outBuf,
@@ -143,28 +164,47 @@ int ReferenceMap_Encode(const ReferenceMapDesc *desc,
                         uint32_t *outBytesWritten);
 
 /*
- * Walk a compact reference map at `offset` within `table[0..tableSize)`.
- * Zero heap allocation. Allows signed (including negative) frame offsets.
+ * Zero-malloc normalizer + encoder: sorts/dedups direct stack slots,
+ * auto-inserts any missing derived base slot into direct roots D, builds
+ * canonical ReferenceMapRuns and derived entries inside caller-supplied
+ * scratchBuf, and writes canonical bytes into outBuf.
+ * On ANY error, sets *outBytesWritten = 0U.
+ */
+int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
+                                    uint8_t *scratchBuf,
+                                    uint32_t scratchCap,
+                                    uint8_t *outBuf,
+                                    uint32_t outCap,
+                                    uint32_t *outBytesWritten);
+
+/*
+ * Unbounded walk (allows signed/negative frame offsets for downward stacks).
  */
 int ReferenceMap_Walk(const uint8_t *table,
                       uint32_t tableSize,
                       uint32_t offset,
                       uintptr_t frameBase,
+                      void *const *regSaveAddrs,
+                      uint32_t regSaveCount,
+                      ReferenceMapWalkMode mode,
                       ReferenceMapSlotVisitor slotVisitor,
-                      ReferenceMapDerivedVisitor derivedVisitor,
+                      ReferenceMapDerivedObserver derivedObserver,
                       void *ctx);
 
 /*
- * Bounded variant verifying every visited direct and derived slot lies
- * completely inside [frameBase, frameBase + frameSizeBytes) without wraparound.
+ * Bounded walk verifying every visited stack slot lies completely inside
+ * [frameBase, frameBase + frameSizeBytes) without uintptr_t wraparound.
  */
 int ReferenceMap_WalkBounded(const uint8_t *table,
                              uint32_t tableSize,
                              uint32_t offset,
                              uintptr_t frameBase,
                              uint32_t frameSizeBytes,
+                             void *const *regSaveAddrs,
+                             uint32_t regSaveCount,
+                             ReferenceMapWalkMode mode,
                              ReferenceMapSlotVisitor slotVisitor,
-                             ReferenceMapDerivedVisitor derivedVisitor,
+                             ReferenceMapDerivedObserver derivedObserver,
                              void *ctx);
 
 #ifdef __cplusplus
