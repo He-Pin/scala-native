@@ -2194,17 +2194,18 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
+    helix_processYoungWeakSlotsSTW(heap);
+    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
+    uint64_t fyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
+
     // If any armed Young CSet region became emergency-pinned (OOM) or
-    // permanently pinned during concurrent evacuation, run the allocation-free
-    // fixpoint to update forwarded peer refs / pin un-forwarded peers before
-    // freeing the remaining CSet regions.
+    // permanently pinned during concurrent evacuation (or by a fail-closed
+    // StackFrameSlice fallback above), run the allocation-free fixpoint to
+    // update forwarded peer refs / pin un-forwarded peers before freeing the
+    // remaining CSet regions.
     uint32_t committedEnd = HelixHeap_CommittedRegions(heap);
     helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL,
                                      committedEnd);
-    uint64_t fyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
-
-    helix_processYoungWeakSlotsSTW(heap);
-    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
     uint64_t fyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     if (coRunningOldMark) {

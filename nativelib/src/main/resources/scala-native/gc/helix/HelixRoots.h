@@ -157,6 +157,41 @@ size_t HelixRoots_RelocatePreciseRootSlotsSTW(HelixHeap *heap,
                                               HelixPreciseRootList *roots,
                                               bool inOldPhase4EvacWorker);
 #endif
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+struct HelixStackFrameState;
+struct StackFrameSlice;
+struct HelixSfv2WalkResult;
+
+/* Relocate exact direct (and derived base+offset) slots in a parked
+ * StackFrameSlice at STW using HelixStackFrame_RelocateSliceSTW and Helix's
+ * forwarding header lookup for regions tagged with `csetTag` (or any CSet
+ * region when `csetTag == HELIX_CSET_NONE`).
+ *
+ * Fail-closed contract:
+ * - On SFS_ERR_BUSY: does NOT pin any region and does NOT mutate the slice.
+ * - On SFS_ERR_PINNED or any permanent error: leaves the slice unmutated
+ *   (SFS_FLAG_IMMUTABLE slices are never modified) and runs a read-only
+ *   conservative fallback scan pinning referenced regions. */
+bool HelixRoots_RelocateStackFrameSliceWithStateSTW(
+    HelixHeap *heap, const struct HelixStackFrameState *st,
+    struct StackFrameSlice *slice, uint8_t csetTag,
+    struct HelixSfv2WalkResult *outResult, size_t *outForwarded);
+
+bool HelixRoots_RelocateStackFrameSliceSTW(
+    HelixHeap *heap, struct StackFrameSlice *slice, uint8_t csetTag,
+    struct HelixSfv2WalkResult *outResult, size_t *outForwarded);
+
+/* Relocate all slices in a oneshot `suspendedStackHandle` chain at STW. */
+void HelixRoots_RelocateOneshotChainSTW(HelixHeap *heap,
+                                        void *suspendedStackHandle,
+                                        uint8_t csetTag);
+
+void HelixRoots_SwapStackFrameStateSTW(const struct HelixStackFrameState *next,
+                                       bool nextEnabled, bool nextReady,
+                                       struct HelixStackFrameState *outPrev,
+                                       bool *outPrevEnabled,
+                                       bool *outPrevReady);
+#endif
 
 // Parallel STW root scan for `Init-Old-Mark STW` and `Full STW`: steals
 // mutator stacks, custom roots, and (when `scanSpecials` is true, e.g.

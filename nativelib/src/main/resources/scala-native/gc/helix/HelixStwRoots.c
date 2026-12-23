@@ -445,6 +445,50 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             resolved = obj;
         }
         if (resolved != NULL && !helixIsResumedObjectTracerOwner(resolved)) {
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+            uintptr_t rh = HelixObject_LoadHeaderAcquire(resolved);
+            if (LIKELY(rh != 0 && !HelixObject_IsForwardedWord(rh))) {
+                Rtti *rr = HelixObject_RttiFromHeader(rh);
+                if (Rtti_HasFlag(rr, RTTI_FLAG_IS_ARRAY) &&
+                    Rtti_ArrayScan(rr) == RTTI_ARRAY_SCAN_CONSERVATIVE) {
+                    ArrayHeader *ah = (ArrayHeader *)resolved;
+                    size_t limit = BlobArray_ScannableLimit(ah);
+                    uint8_t *start = (uint8_t *)(ah + 1);
+                    void *msSfs =
+                        HelixStackFrame_ResolveMultishotSliceForBlob(start,
+                                                                     limit);
+                    if (msSfs != NULL) {
+                        (void)HelixRoots_RelocateStackFrameSliceSTW(
+                            heap, (struct StackFrameSlice *)msSfs, csetTag,
+                            NULL, NULL);
+                    }
+                } else if (helixIsCacheableObjectTracerOwner(rr)) {
+                    void *curHandle = (void *)atomic_load_explicit(
+                        (_Atomic(uintptr_t) *)&resolved->fields[0],
+                        memory_order_acquire);
+                    if (curHandle != NULL) {
+                        /* Dirty-bit soundness:
+                         * - Young CSet: clean slices hold zero Young/Survivor
+                         *   pointers, so O(1) skip is sound.
+                         * - Old CSet: clean slices may still reference Old
+                         *   objects evacuated in this cycle, so always visit. */
+                        bool skipCleanYoung = false;
+                        if (csetTag == HELIX_CSET_YOUNG) {
+                            bool sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
+                                curHandle, HELIX_SFV2_DIRTY_YOUNG);
+                            if (entry.youngCleanHandle == curHandle &&
+                                !sfsDirty) {
+                                skipCleanYoung = true;
+                            }
+                        }
+                        if (!skipCleanYoung) {
+                            HelixRoots_RelocateOneshotChainSTW(
+                                heap, curHandle, csetTag);
+                        }
+                    }
+                }
+            }
+#endif
             entry.obj = resolved;
             heap->specialObjects[writeIdx++] = entry;
         }

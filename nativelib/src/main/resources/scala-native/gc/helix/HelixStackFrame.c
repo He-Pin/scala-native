@@ -538,6 +538,20 @@ bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
     return visitor(suspendedStackHandle, consumeSlicePhaseDirty, &phaseBit);
 }
 
+bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
+                                       HelixSfv2VisitSliceFn visitFn,
+                                       void *ctx) {
+    if (suspendedStackHandle == NULL || visitFn == NULL) {
+        return false;
+    }
+    HelixSfv2VisitHandleChainFn visitor =
+        atomic_load_explicit(&g_oneshotChainVisitor, memory_order_acquire);
+    if (visitor == NULL) {
+        return false;
+    }
+    return visitor(suspendedStackHandle, visitFn, ctx);
+}
+
 bool HelixStackFrame_WalkOneshotSliceSTW(
     const HelixStackFrameState *st, const StackFrameSlice *slice,
     uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,

@@ -132,6 +132,13 @@ void HelixStackFrame_RegisterOneshotChainVisitor(
 bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
                                              HelixSfv2DirtyPhase phase);
 
+/* Invoke `visitFn(sfs, ctx)` across every node in `suspendedStackHandle` via
+ * the registered oneshot chain visitor. Returns false when no visitor is
+ * registered or `suspendedStackHandle` is NULL. */
+bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
+                                       HelixSfv2VisitSliceFn visitFn,
+                                       void *ctx);
+
 /* Walk a parked one-shot coroutine StackFrameSlice in STW (read-only) with
  * optional PROT_NONE guard-page skipping in the conservative fallback path.
  * Fails closed (returns false) if the slice is unpublished, missing stackmap,

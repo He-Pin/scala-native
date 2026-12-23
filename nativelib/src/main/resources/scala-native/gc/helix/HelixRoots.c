@@ -664,6 +664,206 @@ bool scalanative_helix_multishot_sfs_scan(
     }
     return false;
 }
+
+typedef struct HelixSfsHeapForwardCtx {
+    HelixHeap *heap;
+    uint32_t committed;
+    uint8_t csetTag;
+    size_t forwarded;
+} HelixSfsHeapForwardCtx;
+
+static void *helixSfsHeapForwardObj(void *oldObj, void *rawCtx) {
+    HelixSfsHeapForwardCtx *fctx = (HelixSfsHeapForwardCtx *)rawCtx;
+    if (fctx == NULL || fctx->heap == NULL || oldObj == NULL) {
+        return oldObj;
+    }
+    HelixHeap *heap = fctx->heap;
+    uintptr_t addr = (uintptr_t)oldObj;
+    if (!HelixHeap_ContainsAddr(heap, addr) ||
+        (addr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        return oldObj;
+    }
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+    if (rIdx >= fctx->committed) {
+        return oldObj;
+    }
+    uint8_t tag = atomic_load_explicit(
+        (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_relaxed);
+    if (tag == HELIX_CSET_NONE ||
+        (fctx->csetTag != HELIX_CSET_NONE && tag != fctx->csetTag)) {
+        return oldObj;
+    }
+    /* Fail closed on interior/derived pointers across all bitmap states
+     * (HELIX_BM_FULL uses O(1) allocBitmap lookup; HELIX_BM_ANCHORS_ONLY /
+     * HELIX_BM_MATERIALIZING verify and materialize the local TLAB slice). */
+    if (!HelixHeap_IsValidRetiredObjectStart(heap, rIdx,
+                                             (const Object *)oldObj)) {
+        return oldObj;
+    }
+    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)oldObj);
+    if (HelixObject_IsForwardedWord(h)) {
+        Object *fwd = HelixObject_ForwardedAddr(h);
+        if (fwd != NULL && fwd != (Object *)oldObj) {
+            fctx->forwarded++;
+            return (void *)fwd;
+        }
+    }
+    return oldObj;
+}
+
+static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
+                                     const StackFrameSlice *slice,
+                                     uint8_t csetTag) {
+    if (heap == NULL || slice == NULL) {
+        return;
+    }
+    HelixRootFilter filter = (csetTag == HELIX_CSET_YOUNG)
+                                 ? HELIX_ROOT_FILTER_YOUNG_ONLY
+                                 : HELIX_ROOT_FILTER_ALL;
+    SpecialScanCtx sctx = {
+        .heap = heap,
+        .committed = committed,
+        .pinRegions = true,
+        .skipAboveTams = false,
+        .filter = filter,
+        .filterGroupId = -1,
+        .onObj = NULL,
+        .userCtx = NULL,
+        .rawYoungStack = NULL,
+        .scannedAnyRange = false,
+        .hitYoungGen = false,
+        .scannedBytes = 0ULL,
+    };
+    /* StackFrameSlice [payloadBase, payloadBase + payloadSizeBytes) covers only
+     * the usable stack payload and excludes any PROT_NONE guard page below
+     * topSp. The SuspendedStack chain visitor does not carry guard-page bounds,
+     * so scan the payload range directly without a no-op guard wrapper. */
+    uintptr_t payloadBase = StackFrameSlice_PayloadBase(slice);
+    if (payloadBase != 0U && slice->payloadSizeBytes > 0U) {
+        assert(payloadBase <= UINTPTR_MAX - (uintptr_t)slice->payloadSizeBytes);
+        helix_scanSpecialConservativeRange(
+            &sctx, (void *)payloadBase,
+            (void *)(payloadBase + (uintptr_t)slice->payloadSizeBytes));
+    }
+    uint16_t csrMask = slice->topCsrValidMask;
+    for (uint32_t i = 0; i < REFMAP_MAX_CSR_REGS; i++) {
+        if ((csrMask & (uint16_t)(1U << i)) != 0U) {
+            helix_scanSpecialConservativeRange(
+                &sctx, (void *)&slice->topRegSaveSlots[i],
+                (void *)(&slice->topRegSaveSlots[i] + 1));
+        }
+    }
+}
+
+bool HelixRoots_RelocateStackFrameSliceWithStateSTW(
+    HelixHeap *heap, const HelixStackFrameState *st, StackFrameSlice *slice,
+    uint8_t csetTag, HelixSfv2WalkResult *outResult, size_t *outForwarded) {
+    if (outForwarded != NULL) {
+        *outForwarded = 0;
+    }
+    if (heap == NULL || st == NULL || !st->smReady || slice == NULL) {
+        if (outResult != NULL) {
+            memset(outResult, 0, sizeof(*outResult));
+            outResult->status = REFMAP_ERR_ARG;
+        }
+        return false;
+    }
+    HelixSfsHeapForwardCtx fctx;
+    fctx.heap = heap;
+    fctx.committed = HelixHeap_CommittedRegions(heap);
+    fctx.csetTag = csetTag;
+    fctx.forwarded = 0;
+
+    HelixSfv2WalkResult res;
+    bool ok = HelixStackFrame_RelocateSliceSTW(
+        st, slice, helixSfsHeapForwardObj, &fctx, &res);
+    if (outResult != NULL) {
+        *outResult = res;
+    }
+    if (outForwarded != NULL) {
+        *outForwarded = fctx.forwarded;
+    }
+    if (ok) {
+        return true;
+    }
+    /* Transient busy state: do NOT pin any region and do NOT mutate slice. */
+    if (res.status == SFS_ERR_BUSY) {
+        return false;
+    }
+    /* Permanent error or SFS_ERR_PINNED (including SFS_FLAG_IMMUTABLE):
+     * fail closed by pinning all conservatively referenced regions. */
+    helixSfsFallbackPinSlice(heap, fctx.committed, slice, csetTag);
+    return false;
+}
+
+bool HelixRoots_RelocateStackFrameSliceSTW(HelixHeap *heap,
+                                           StackFrameSlice *slice,
+                                           uint8_t csetTag,
+                                           HelixSfv2WalkResult *outResult,
+                                           size_t *outForwarded) {
+    if (!g_sfv2Enabled || !g_sfv2Ready) {
+        if (outResult != NULL) {
+            memset(outResult, 0, sizeof(*outResult));
+        }
+        if (outForwarded != NULL) {
+            *outForwarded = 0;
+        }
+        return false;
+    }
+    return HelixRoots_RelocateStackFrameSliceWithStateSTW(
+        heap, &g_sfv2State, slice, csetTag, outResult, outForwarded);
+}
+
+typedef struct HelixSfsOneshotRelocCtx {
+    HelixHeap *heap;
+    uint8_t csetTag;
+} HelixSfsOneshotRelocCtx;
+
+static bool helixSfsOneshotRelocVisitor(void *sfs, void *rawCtx) {
+    HelixSfsOneshotRelocCtx *ctx = (HelixSfsOneshotRelocCtx *)rawCtx;
+    if (sfs != NULL && ctx != NULL) {
+        (void)HelixRoots_RelocateStackFrameSliceSTW(
+            ctx->heap, (StackFrameSlice *)sfs, ctx->csetTag, NULL, NULL);
+    }
+    /* Always return false so the chain visitor walks every node in the chain. */
+    return false;
+}
+
+void HelixRoots_RelocateOneshotChainSTW(HelixHeap *heap,
+                                        void *suspendedStackHandle,
+                                        uint8_t csetTag) {
+    if (heap == NULL || suspendedStackHandle == NULL || !g_sfv2Enabled ||
+        !g_sfv2Ready) {
+        return;
+    }
+    HelixSfsOneshotRelocCtx rctx = {
+        .heap = heap,
+        .csetTag = csetTag,
+    };
+    (void)HelixStackFrame_VisitOneshotChain(
+        suspendedStackHandle, helixSfsOneshotRelocVisitor, &rctx);
+}
+
+void HelixRoots_SwapStackFrameStateSTW(const HelixStackFrameState *next,
+                                       bool nextEnabled, bool nextReady,
+                                       HelixStackFrameState *outPrev,
+                                       bool *outPrevEnabled,
+                                       bool *outPrevReady) {
+    if (outPrev != NULL) {
+        *outPrev = g_sfv2State;
+    }
+    if (outPrevEnabled != NULL) {
+        *outPrevEnabled = g_sfv2Enabled;
+    }
+    if (outPrevReady != NULL) {
+        *outPrevReady = g_sfv2Ready;
+    }
+    if (next != NULL) {
+        g_sfv2State = *next;
+    }
+    g_sfv2Enabled = nextEnabled;
+    g_sfv2Ready = nextReady;
+}
 #endif
 
 NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
