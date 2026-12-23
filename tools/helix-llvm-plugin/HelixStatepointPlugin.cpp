@@ -1,0 +1,1204 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Copyright 2026 Scala Native Contributors
+//
+// Post-optimization statepoint lowering LLVM pass plugin for Helix GC
+// (`GC_HELIX_POST_OPT_SP=1`). Kept strictly separate from `HelixOptimizer.cpp`
+// so correctness invariants remain isolated from optional optimizations.
+
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/IR/Attributes.h"
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/IR/Statepoint.h"
+#include "llvm/IR/Value.h"
+#include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/PassPlugin.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/SSAUpdater.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+using namespace llvm;
+
+namespace {
+
+// 32-bit safe statepoint ID ("SNGC" = 1397638979 < INT32_MAX).
+// See upstream LLVM fix: https://github.com/llvm/llvm-project/pull/85908
+// (Avoids signed 32-bit overflow/truncation of statepoint IDs in backends and
+// stackmap consumers when IDs exceed INT32_MAX, e.g. 2882400000.)
+static constexpr uint64_t kStatepointID = 0x534E4743ULL;
+
+// High register pressure note (future tuning knob for LLVM codegen):
+// See upstream LLVM PR: https://github.com/llvm/llvm-project/pull/235107
+// (restrict-statepoint-remat: limits statepoint rematerialization under high
+// register pressure to avoid excessive spilling or regalloc regressions.)
+
+// Future SIMD / vector GC pointer note:
+// When extending this pass from scalar ptr addrspace(1) to vector GC pointers,
+// carefully handle shufflevector poison masks and operand-index mapping per:
+//   - https://github.com/llvm/llvm-project/pull/255413
+//   - https://github.com/llvm/llvm-project/pull/254433
+//   - https://github.com/llvm/llvm-project/pull/254277
+//   - https://github.com/llvm/llvm-project/pull/254279
+
+static Function *getIntrinsicDecl(Module *M, Intrinsic::ID ID,
+                                 ArrayRef<Type *> Tys = {}) {
+#if LLVM_VERSION_MAJOR >= 20
+  return Intrinsic::getOrInsertDeclaration(M, ID, Tys);
+#else
+  return Intrinsic::getDeclaration(M, ID, Tys);
+#endif
+}
+
+static bool statsEnabled() {
+  static bool Enabled = []() {
+    const char *Env = std::getenv("HELIX_SP_PLUGIN_STATS");
+    return Env && (std::strcmp(Env, "1") == 0 || std::strcmp(Env, "true") == 0);
+  }();
+  return Enabled;
+}
+
+static bool debugNonDomEnabled() {
+  static bool Enabled = []() {
+    const char *Env = std::getenv("HELIX_SP_PLUGIN_DEBUG_DOM");
+    return Env && (std::strcmp(Env, "1") == 0 || std::strcmp(Env, "true") == 0);
+  }();
+  return Enabled;
+}
+
+static bool isGCPtrType(Type *Ty) {
+  auto *PT = dyn_cast<PointerType>(Ty);
+  return PT && PT->getAddressSpace() == 1;
+}
+
+static bool isKnownSafepointFreeName(StringRef Name) {
+  if (Name.starts_with("llvm.")) return true;
+  if (Name.starts_with("scalanative_GC_helix_load_barrier")) return true;
+  if (Name.starts_with("scalanative_GC_helix_satb_")) return true;
+  if (Name.starts_with("scalanative_GC_helix_card_")) return true;
+  if (Name.starts_with("scalanative_GC_helix_weak_ref_")) return true;
+  if (Name.starts_with("scalanative_atomic_")) return true;
+  if (Name == "scalanative_GC_helix_pin" ||
+      Name == "scalanative_GC_helix_identity_hash_code" ||
+      Name == "scalanative_GC_helix_atomic_cas_intptr" ||
+      Name == "scalanative_GC_helix_arraycopy_refs" ||
+      Name == "scalanative_GC_helix_clone_barrier" ||
+      Name == "scalanative_currentThread" ||
+      Name == "scalanative_currentThreadInfo" ||
+      Name == "scalanative_currentNativeThread" ||
+      Name == "scalanative_currentLockStack" ||
+      Name == "scalanative_setCurrentLockStack" ||
+      Name == "scalanative_currentOSThreadId" ||
+      Name == "scalanative_assignCurrentThread" ||
+      Name == "scalanative_is_static_object" ||
+      Name == "scalanative_errno" ||
+      Name == "scalanative_set_errno" ||
+      Name == "scalanative_StackOverflowGuards_check" ||
+      Name == "scalanative_take_current_exception" ||
+      Name == "scalanative_helix_push_stack_roots" ||
+      Name == "scalanative_helix_pop_stack_roots" ||
+      Name == "memcpy" || Name == "memmove" || Name == "memset" ||
+      Name == "memcmp" || Name == "strlen" || Name == "strcmp" ||
+      Name == "strncmp" || Name == "snprintf" || Name == "sscanf" ||
+      Name == "sprintf") {
+    return true;
+  }
+  return false;
+}
+
+static bool isSafepointCall(const CallBase &CB) {
+  if (CB.isInlineAsm()) return false;
+  if (CB.hasFnAttr("gc-leaf-function")) return false;
+  if (const Function *Callee = CB.getCalledFunction()) {
+    if (Callee->isIntrinsic()) return false;
+    if (Callee->hasFnAttribute("gc-leaf-function")) return false;
+    if (isKnownSafepointFreeName(Callee->getName())) return false;
+  }
+  if (isa<GCStatepointInst>(&CB)) return false;
+  if (isa<IntrinsicInst>(&CB)) return false;
+  return true;
+}
+
+// Filter truly non-GC / non-relocatable pointer origins from gc-live and
+// gc.relocate (constants, null, undef, poison, global values, static allocas,
+// constant inttoptr).
+// See upstream LLVM PRs:
+//   - https://github.com/llvm/llvm-project/pull/222894
+//   - https://github.com/llvm/llvm-project/pull/119682
+static bool isNonGCValue(const Value *V) {
+  if (!V || !isGCPtrType(V->getType())) return true;
+  if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
+      isa<PoisonValue>(V) || isa<GlobalValue>(V)) {
+    return true;
+  }
+  if (const auto *CE = dyn_cast<ConstantExpr>(V)) {
+    unsigned Op = CE->getOpcode();
+    if (Op == Instruction::AddrSpaceCast || Op == Instruction::BitCast ||
+        Op == Instruction::GetElementPtr) {
+      return isNonGCValue(CE->getOperand(0));
+    }
+    if (Op == Instruction::IntToPtr) return true;
+    return true;
+  }
+  if (const auto *I2P = dyn_cast<IntToPtrInst>(V)) {
+    if (isa<Constant>(I2P->getOperand(0))) return true;
+  }
+  if (const auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
+    const Value *Src = ASC->getPointerOperand()->stripPointerCasts();
+    if (isa<AllocaInst>(Src) || isa<GlobalValue>(Src) || isa<Constant>(Src)) {
+      return true;
+    }
+    if (const auto *I2P = dyn_cast<IntToPtrInst>(Src)) {
+      if (isa<Constant>(I2P->getOperand(0))) return true;
+    }
+    if (const auto *CE = dyn_cast<ConstantExpr>(Src)) {
+      if (CE->getOpcode() == Instruction::IntToPtr) return true;
+    }
+  }
+  if (const auto *BC = dyn_cast<BitCastInst>(V)) {
+    return isNonGCValue(BC->getOperand(0));
+  }
+  if (const auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+    return isNonGCValue(GEP->getPointerOperand());
+  }
+  return false;
+}
+
+struct HelixStatepointStats {
+  unsigned FunctionsProcessed = 0;
+  unsigned FunctionsSkippedNoGC = 0;
+  unsigned FunctionsSkippedSharedLP = 0;
+  unsigned FunctionsNoSafepoints = 0;
+  unsigned SharedLPsSplit = 0;
+  unsigned StatepointsEmitted = 0;
+  unsigned RelocatesEmitted = 0;
+  unsigned UnwindRelocsEmitted = 0;
+  unsigned UnwindLPSkippedUsed = 0;
+  unsigned DeadRelocsPruned = 0;
+  unsigned LeafCallsSkipped = 0;
+  unsigned NonDomLiveFiltered = 0;
+  unsigned NonDomBaseFallback = 0;
+};
+
+// Base pointer derivation with conflict propagation across PHI/Select cycles
+// and atomicrmw xchg awareness.
+// See upstream LLVM PRs:
+//   - https://github.com/llvm/llvm-project/pull/97280 (atomicrmw xchg handling)
+//   - https://github.com/llvm/llvm-project/pull/75826 (base-pointer conflict propagation)
+//   - https://github.com/llvm/llvm-project/pull/69795 (conflict fixpoint correctness)
+//   - https://github.com/llvm/llvm-project/pull/71201 (pointer/vector width assert guard)
+static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
+                                 DenseSet<Value *> &Visiting) {
+  if (!V || isNonGCValue(V)) return nullptr;
+  auto It = Cache.find(V);
+  if (It != Cache.end()) return It->second;
+  if (!Visiting.insert(V).second) {
+    // Cycle on PHI/Select: treat the PHI/Select itself as a potential base so
+    // the conflict propagates cleanly out of the cycle (PR #75826 / #69795).
+    return V;
+  }
+
+  Value *Base = V;
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+    Value *B = resolveBasePointer(GEP->getPointerOperand(), Cache, Visiting);
+    Base = B ? B : nullptr;
+  } else if (auto *BC = dyn_cast<BitCastInst>(V)) {
+    Base = resolveBasePointer(BC->getOperand(0), Cache, Visiting);
+  } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
+    Value *Src = ASC->getPointerOperand();
+    if (isGCPtrType(Src->getType())) {
+      Base = resolveBasePointer(Src, Cache, Visiting);
+    } else {
+      // C extern returning ptr (addrspace 0) cast to ptr addrspace(1):
+      // treat the cast itself as a valid base pointer rather than fabricating
+      // a bogus statepoint base operand.
+      Base = ASC;
+    }
+  } else if (auto *RMW = dyn_cast<AtomicRMWInst>(V)) {
+    // PR #97280: atomicrmw xchg returns the previously stored pointer value
+    // (a fresh loaded heap object base, NOT the address operand).
+    (void)RMW;
+    Base = V;
+  } else if (auto *PN = dyn_cast<PHINode>(V)) {
+    Value *Common = nullptr;
+    bool Conflict = false;
+    bool SawGC = false;
+    for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i) {
+      Value *Inc = PN->getIncomingValue(i);
+      if (isNonGCValue(Inc)) continue;
+      SawGC = true;
+      Value *B = resolveBasePointer(Inc, Cache, Visiting);
+      if (!B) continue;
+      if (B == PN) continue; // Self-cycle edge
+      if (!Common) {
+        Common = B;
+      } else if (Common != B) {
+        Conflict = true;
+        break;
+      }
+    }
+    if (!SawGC) {
+      Base = nullptr;
+    } else if (!Conflict && Common) {
+      Base = Common;
+    } else {
+      // Distinct base pointers merge here: keep the PHI itself as base pointer.
+      Base = PN;
+    }
+  } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+    Value *TB = resolveBasePointer(SI->getTrueValue(), Cache, Visiting);
+    Value *FB = resolveBasePointer(SI->getFalseValue(), Cache, Visiting);
+    if (!TB && !FB) {
+      Base = nullptr;
+    } else if (TB && !FB) {
+      Base = TB;
+    } else if (!TB && FB) {
+      Base = FB;
+    } else if (TB == FB) {
+      Base = TB;
+    } else {
+      Base = SI;
+    }
+  } else {
+    // Argument, Load, CallBase, ExtractValue, etc.
+    Base = V;
+  }
+
+  Visiting.erase(V);
+  // Do not cache provisional self-base results while a parent PHI/Select cycle
+  // is still active; otherwise a sibling PHI can be cached as the base of an
+  // outer PHI that does not dominate it.
+  if (Visiting.empty()) {
+    Cache[V] = Base;
+  }
+  return Base;
+}
+
+// Copy relevant call/return/param attributes onto the lowered statepoint call,
+// stripping Attribute::Returned so LLVM's verifier & backend do not treat the
+// token-returning statepoint as returning a callee parameter.
+// See upstream LLVM PRs:
+//   - https://github.com/llvm/llvm-project/pull/68475
+//   - https://github.com/llvm/llvm-project/pull/237129
+static void copyStatepointAttrs(CallBase *StatepointCB, CallBase *OrigCB,
+                                FunctionType *CalleeFTy, LLVMContext &Ctx) {
+  StatepointCB->setCallingConv(OrigCB->getCallingConv());
+  StatepointCB->addParamAttr(
+      2, Attribute::get(Ctx, Attribute::ElementType, CalleeFTy));
+
+  // Copy ONLY ABI-required argument attributes shifted by +5 (id,
+  // numPatchBytes, callee, numCallArgs, flags precede the original call args),
+  // stripping Attribute::Returned, NoAlias, Dereferenceable*, ReadOnly,
+  // ReadNone, WriteOnly, NoFree, NoSync, and non-ABI optimization attrs so
+  // LLVM's verifier & statepoint lowering do not miscompile the lowered call.
+  AttributeList OrigAttrs = OrigCB->getAttributes();
+  for (unsigned i = 0, e = OrigCB->arg_size(); i < e; ++i) {
+    AttributeSet ParamAttrs = OrigAttrs.getParamAttrs(i);
+    if (ParamAttrs.hasAttributes()) {
+      for (Attribute A : ParamAttrs) {
+        if (A.isEnumAttribute()) {
+          Attribute::AttrKind K = A.getKindAsEnum();
+          if (K == Attribute::Returned || K == Attribute::NoAlias ||
+              K == Attribute::ReadOnly || K == Attribute::ReadNone ||
+              K == Attribute::WriteOnly || K == Attribute::NoFree ||
+              K == Attribute::NoSync || K == Attribute::Dereferenceable ||
+              K == Attribute::DereferenceableOrNull) {
+            continue;
+          }
+          if (K == Attribute::ZExt || K == Attribute::SExt ||
+              K == Attribute::InReg) {
+            StatepointCB->addParamAttr(5 + i, A);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Split any landingpad basic block that has more than one predecessor so that
+// every invoke safepoint owns a dedicated single-predecessor landingpad block.
+// This eliminates skipped_shared_lp (F.clearGC()) completely.
+static unsigned splitSharedLandingPads(Function &F) {
+  LLVMContext &Ctx = F.getContext();
+  SmallVector<BasicBlock *, 8> SharedLPs;
+  for (BasicBlock &BB : F) {
+    if (!BB.isLandingPad()) continue;
+    if (pred_empty(&BB)) continue;
+    // Note: getUniquePredecessor() returns nullptr when there are 2+ distinct
+    // predecessors. Even if a single pred had duplicate edges, invoke cannot
+    // target the same landingpad on both normal and unwind edges.
+    if (!BB.getSinglePredecessor()) {
+      SharedLPs.push_back(&BB);
+    }
+  }
+
+  unsigned SplitCount = 0;
+  for (BasicBlock *LP : SharedLPs) {
+    LandingPadInst *LPI = LP->getLandingPadInst();
+    if (!LPI) continue;
+
+    SmallVector<BasicBlock *, 8> Preds;
+    DenseSet<BasicBlock *> SeenPreds;
+    for (BasicBlock *P : predecessors(LP)) {
+      if (SeenPreds.insert(P).second) Preds.push_back(P);
+    }
+    if (Preds.size() <= 1) continue;
+
+    // Split LP right after the landingpad instruction so LPBody contains the
+    // exception handler body and receives the merged landingpad result.
+    BasicBlock::iterator FirstNonLP = LP->getFirstInsertionPt();
+    BasicBlock *LPBody =
+        LP->splitBasicBlock(FirstNonLP, LP->getName() + ".lpbody");
+
+    // Move any existing PHINodes from LP into LPBody (before LPI's merge PHI).
+    SmallVector<PHINode *, 4> OrigPhis;
+    for (PHINode &PN : LP->phis()) {
+      OrigPhis.push_back(&PN);
+    }
+    Instruction *BodyFirst = &LPBody->front();
+    for (PHINode *PN : OrigPhis) {
+      PN->moveBefore(BodyFirst);
+    }
+
+    // Create a merge PHI in LPBody only when LPI is used and not a token
+    // (LLVM IR forbids PHINodes of type `token`).
+    PHINode *LPPhi = nullptr;
+    if (!LPI->getType()->isTokenTy() && !LPI->use_empty()) {
+      LPPhi = PHINode::Create(LPI->getType(), Preds.size(),
+                              LPI->getName() + ".merge", BodyFirst);
+      LPI->replaceAllUsesWith(LPPhi);
+    }
+
+    // Clone the landingpad into a dedicated block for each predecessor invoke.
+    for (BasicBlock *Pred : Preds) {
+      BasicBlock *NewLP =
+          BasicBlock::Create(Ctx, LP->getName() + ".split", &F, LPBody);
+      LandingPadInst *NewLPI = cast<LandingPadInst>(LPI->clone());
+      IRBuilder<> LPB(NewLP);
+      LPB.Insert(NewLPI);
+      LPB.CreateBr(LPBody);
+      if (LPPhi) LPPhi->addIncoming(NewLPI, NewLP);
+
+      // Update moved PHINodes to reference NewLP instead of Pred.
+      for (PHINode *PN : OrigPhis) {
+        int Idx = PN->getBasicBlockIndex(Pred);
+        while (Idx >= 0) {
+          PN->setIncomingBlock(static_cast<unsigned>(Idx), NewLP);
+          Idx = PN->getBasicBlockIndex(Pred);
+        }
+      }
+
+      Pred->getTerminator()->replaceSuccessorWith(LP, NewLP);
+    }
+
+    // Note: if any PHI in LP still references LP itself, fix it cleanly.
+    // (Should never happen since LP is erased right after this.)
+    if (std::getenv("HELIX_SP_DEBUG_SPLIT")) {
+      errs() << "[HelixSP SplitLP] fn=" << F.getName()
+             << " preds=" << Preds.size() << " origPhis=" << OrigPhis.size()
+             << "\n";
+    }
+
+    // Original shared LP block is now dead.
+    LP->eraseFromParent();
+    SplitCount++;
+  }
+  return SplitCount;
+}
+
+
+// Rematerialize `addrspacecast ptr addrspace(1) %src to ptr` (and any GEP
+// chain feeding it) right before each use so LLVM -O2 LICM/CSE cannot leave
+// stale addrspace-0 derived pointers live across GC safepoints (which are
+// invisible to `isGCPtrType` since their type is `ptr`, not `ptr addrspace(1)`).
+// By cloning the cast right before each use, its source stays `ptr addrspace(1)`
+// so backward liveness and SSAUpdater automatically relocate it across every
+// safepoint (e.g. PrintStream.encoder$lzyINIT1's hoisted %8 field pointer).
+
+// Promote `phi ptr` (addrspace 0) nodes whose incoming values are GC pointers
+// cast via `addrspacecast ptr addrspace(1) %x to ptr` (plus null/undef/poison/
+// globals/self-cycles) back into `phi ptr addrspace(1)`. Otherwise LLVM -O2
+// leaves raw addrspace-0 derived pointers (e.g. Throwable$.exceptionWrapper,
+// StackTrace$.currentRawStackTrace, enterMonitor/exitMonitor, ByteBuffer,
+// String) invisible to liveness and GC relocation across safepoints.
+static unsigned promoteRawAddrSpacePhis(Function &F) {
+  Type *PtrAS1 = PointerType::get(F.getContext(), 1);
+  unsigned Promoted = 0;
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    SmallVector<PHINode *, 8> ToPromote;
+    for (BasicBlock &BB : F) {
+      for (PHINode &PN : BB.phis()) {
+        if (!PN.getType()->isPointerTy() ||
+            PN.getType()->getPointerAddressSpace() != 0) {
+          continue;
+        }
+        bool HasGCASC = false;
+        bool AllOk = true;
+        for (unsigned i = 0, e = PN.getNumIncomingValues(); i < e; ++i) {
+          Value *Inc = PN.getIncomingValue(i);
+          if (Inc == &PN) continue;
+          if (auto *ASC = dyn_cast<AddrSpaceCastInst>(Inc)) {
+            if (isGCPtrType(ASC->getSrcTy()) &&
+                !isNonGCValue(ASC->getPointerOperand())) {
+              HasGCASC = true;
+              continue;
+            }
+          }
+          if (isa<ConstantPointerNull>(Inc) || isa<UndefValue>(Inc) ||
+              isa<PoisonValue>(Inc) || isa<GlobalValue>(Inc)) {
+            continue;
+          }
+          AllOk = false;
+          break;
+        }
+        if (HasGCASC && AllOk) {
+          ToPromote.push_back(&PN);
+        }
+      }
+    }
+    for (PHINode *PN : ToPromote) {
+      PHINode *AS1PN = PHINode::Create(PtrAS1, PN->getNumIncomingValues(),
+                                       PN->getName() + ".as1", PN);
+      for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i) {
+        Value *Inc = PN->getIncomingValue(i);
+        BasicBlock *IncBB = PN->getIncomingBlock(i);
+        if (Inc == PN) {
+          AS1PN->addIncoming(AS1PN, IncBB);
+        } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(Inc)) {
+          AS1PN->addIncoming(ASC->getPointerOperand(), IncBB);
+        } else {
+          AS1PN->addIncoming(
+              ConstantExpr::getAddrSpaceCast(cast<Constant>(Inc), PtrAS1),
+              IncBB);
+        }
+      }
+      Instruction *InsPt = &*PN->getParent()->getFirstInsertionPt();
+      auto *BackCast = new AddrSpaceCastInst(AS1PN, PN->getType(),
+                                             PN->getName() + ".raw", InsPt);
+      PN->replaceAllUsesWith(BackCast);
+      PN->eraseFromParent();
+      Promoted++;
+      Changed = true;
+    }
+  }
+  return Promoted;
+}
+
+static void rematDerivedRawPtrs(Function &F) {
+  SmallVector<AddrSpaceCastInst *, 16> Casts;
+  // Single linear pass to collect candidate casts and per-BB safepoint prefix
+  // counts (replaces the O(N^2) intra-block scan).
+  DenseMap<const Instruction *, unsigned> SPCountBefore;
+  for (BasicBlock &BB : F) {
+    unsigned SPCount = 0;
+    for (Instruction &I : BB) {
+      SPCountBefore[&I] = SPCount;
+      if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&I)) {
+        if (isGCPtrType(ASC->getSrcTy()) &&
+            ASC->getDestTy()->isPointerTy() &&
+            ASC->getDestTy()->getPointerAddressSpace() == 0 &&
+            !isNonGCValue(ASC->getPointerOperand())) {
+          Casts.push_back(ASC);
+        }
+      } else if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isSafepointCall(*CB)) {
+          SPCount++;
+        }
+      }
+    }
+  }
+
+  for (AddrSpaceCastInst *ASC : Casts) {
+    SmallVector<Use *, 8> Uses;
+    for (Use &U : ASC->uses()) {
+      Uses.push_back(&U);
+    }
+    if (Uses.empty()) continue;
+
+    unsigned ASCSPCount = SPCountBefore.lookup(ASC);
+    bool NeedsRemat = false;
+    for (Use *U : Uses) {
+      auto *User = dyn_cast<Instruction>(U->getUser());
+      if (!User || isa<PHINode>(User) || isa<LandingPadInst>(User)) continue;
+      if (User->getParent() != ASC->getParent()) {
+        NeedsRemat = true;
+        break;
+      }
+      if (SPCountBefore.lookup(User) > ASCSPCount) {
+        NeedsRemat = true;
+        break;
+      }
+    }
+    if (!NeedsRemat) continue;
+
+    // Collect GEP feeding ASC (pure GEP of ptr addrspace(1)).
+    GetElementPtrInst *SrcGEP =
+        dyn_cast<GetElementPtrInst>(ASC->getPointerOperand());
+    for (Use *U : Uses) {
+      auto *User = dyn_cast<Instruction>(U->getUser());
+      if (!User || isa<PHINode>(User) || isa<LandingPadInst>(User)) continue;
+      // Skip if same BB with no safepoint between ASC and User.
+      if (User->getParent() == ASC->getParent() &&
+          SPCountBefore.lookup(User) <= ASCSPCount) {
+        continue;
+      }
+      Value *SrcForClone = ASC->getPointerOperand();
+      if (SrcGEP) {
+        Instruction *ClonedGEP = SrcGEP->clone();
+        ClonedGEP->insertBefore(User);
+        SrcForClone = ClonedGEP;
+      }
+      auto *ClonedASC = new AddrSpaceCastInst(
+          SrcForClone, ASC->getDestTy(), ASC->getName() + ".rm", User);
+      U->set(ClonedASC);
+    }
+    if (ASC->use_empty()) {
+      ASC->eraseFromParent();
+    }
+  }
+}
+
+// Strip IR metadata/intrinsics invalidated by object relocation across
+// safepoints, matching upstream RewriteStatepointsForGC.cpp
+// stripNonValidDataFromBody (L2843-L2945):
+//   - Drop invariant.load / invariant.group metadata on instructions.
+//   - Replace llvm.invariant.start.* calls with poison and erase them.
+static void stripNonValidDataFromBody(Function &F) {
+  SmallVector<CallInst *, 8> InvStarts;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (I.hasMetadataOtherThanDebugLoc()) {
+        if (I.getMetadata(LLVMContext::MD_invariant_load)) {
+          I.setMetadata(LLVMContext::MD_invariant_load, nullptr);
+        }
+        if (I.getMetadata(LLVMContext::MD_invariant_group)) {
+          I.setMetadata(LLVMContext::MD_invariant_group, nullptr);
+        }
+      }
+      if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+        if (II->getIntrinsicID() == Intrinsic::invariant_start) {
+          InvStarts.push_back(II);
+        }
+      }
+    }
+  }
+  for (CallInst *II : InvStarts) {
+    if (!II->use_empty()) {
+      II->replaceAllUsesWith(PoisonValue::get(II->getType()));
+    }
+    II->eraseFromParent();
+  }
+}
+
+static void runOnFunction(Function &F, Module &M,
+                          HelixStatepointStats &Stats) {
+  if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
+    Stats.FunctionsSkippedNoGC++;
+    return;
+  }
+
+  // Split shared landingpads before building DominatorTree / collecting SPs.
+  Stats.SharedLPsSplit += splitSharedLandingPads(F);
+
+  // Double-check no shared landingpads remain.
+  for (BasicBlock &BB : F) {
+    if (BB.isLandingPad() && !BB.getSinglePredecessor() && !pred_empty(&BB)) {
+      Stats.FunctionsSkippedSharedLP++;
+      F.clearGC();
+      return;
+    }
+  }
+
+  stripNonValidDataFromBody(F);
+  promoteRawAddrSpacePhis(F);
+  rematDerivedRawPtrs(F);
+
+  // Normalize invoke normal destinations BEFORE DominatorTree & liveness
+  // (upstream RewriteStatepointsForGC.cpp normalizeForInvokeSafepoint L1399-L1410):
+  // split multi-predecessor normal edges and fold single-entry PHINodes so
+  // gc.result / gc.relocate execute before any use in NormalDest.
+  {
+    SmallVector<InvokeInst *, 16> InvokesToNorm;
+    for (BasicBlock &BB : F) {
+      if (auto *II = dyn_cast<InvokeInst>(BB.getTerminator())) {
+        if (isSafepointCall(*II)) {
+          InvokesToNorm.push_back(II);
+        }
+      }
+    }
+    for (InvokeInst *II : InvokesToNorm) {
+      BasicBlock *OrigBB = II->getParent();
+      BasicBlock *NormDest = II->getNormalDest();
+      if (!NormDest->getSinglePredecessor()) {
+        NormDest = SplitEdge(OrigBB, NormDest);
+      }
+      FoldSingleEntryPHINodes(NormDest);
+    }
+  }
+
+  DominatorTree DT(F);
+
+  SmallVector<CallBase *, 16> Safepoints;
+  for (BasicBlock &BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) continue;
+    for (Instruction &I : BB) {
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isSafepointCall(*CB)) {
+          Safepoints.push_back(CB);
+        } else if (!CB->isInlineAsm() && !isa<IntrinsicInst>(CB) &&
+                   !isa<GCStatepointInst>(CB)) {
+          Stats.LeafCallsSkipped++;
+        }
+      }
+    }
+  }
+
+  if (Safepoints.empty()) {
+    Stats.FunctionsNoSafepoints++;
+    return;
+  }
+
+  Stats.FunctionsProcessed++;
+
+  // 1. Gather all candidate GC pointer values in reachable blocks.
+  SmallVector<Value *, 32> Candidates;
+  DenseMap<Value *, unsigned> CandIndex;
+  auto addCand = [&](Value *V) {
+    if (isNonGCValue(V)) return;
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      if (!DT.isReachableFromEntry(I->getParent())) return;
+    }
+    if (CandIndex.count(V)) return;
+    unsigned Idx = Candidates.size();
+    Candidates.push_back(V);
+    CandIndex[V] = Idx;
+  };
+
+  for (Argument &Arg : F.args()) addCand(&Arg);
+  for (BasicBlock &BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) continue;
+    for (Instruction &I : BB) {
+      addCand(&I);
+    }
+  }
+
+  // Ensure every candidate's resolved base pointer is also a candidate.
+  DenseMap<Value *, Value *> BaseCache;
+  for (size_t i = 0; i < Candidates.size(); ++i) {
+    DenseSet<Value *> Visiting;
+    Value *B = resolveBasePointer(Candidates[i], BaseCache, Visiting);
+    if (B && B != Candidates[i]) addCand(B);
+  }
+
+  const unsigned NumCands = Candidates.size();
+
+  // 2. Compute backward CFG liveness (with proper PHI edge handling).
+  DenseMap<BasicBlock *, BitVector> LiveIn, LiveOut, UseSet, DefSet;
+  for (BasicBlock &BB : F) {
+    BitVector U(NumCands), D(NumCands);
+    if (DT.isReachableFromEntry(&BB)) {
+      for (Instruction &I : BB) {
+        if (!isa<PHINode>(&I)) {
+          for (Use &Op : I.operands()) {
+            auto It = CandIndex.find(Op.get());
+            if (It != CandIndex.end() && !D.test(It->second)) {
+              U.set(It->second);
+            }
+          }
+        }
+        auto ItDef = CandIndex.find(&I);
+        if (ItDef != CandIndex.end()) {
+          D.set(ItDef->second);
+        }
+      }
+    }
+    UseSet[&BB] = std::move(U);
+    DefSet[&BB] = std::move(D);
+    LiveIn[&BB] = BitVector(NumCands);
+    LiveOut[&BB] = BitVector(NumCands);
+  }
+
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  SmallVector<BasicBlock *, 32> POBlocks(RPOT.begin(), RPOT.end());
+  std::reverse(POBlocks.begin(), POBlocks.end());
+
+  bool Changed = true;
+  while (Changed) {
+    Changed = false;
+    for (BasicBlock *BB : POBlocks) {
+      BitVector NewOut(NumCands);
+      for (BasicBlock *Succ : successors(BB)) {
+        if (!DT.isReachableFromEntry(Succ)) continue;
+        NewOut |= LiveIn[Succ];
+        for (PHINode &PN : Succ->phis()) {
+          Value *Inc = PN.getIncomingValueForBlock(BB);
+          auto It = CandIndex.find(Inc);
+          if (It != CandIndex.end()) NewOut.set(It->second);
+        }
+      }
+      BitVector NewIn = NewOut;
+      NewIn.reset(DefSet[BB]);
+      NewIn |= UseSet[BB];
+      if (NewOut != LiveOut[BB] || NewIn != LiveIn[BB]) {
+        LiveOut[BB] = std::move(NewOut);
+        LiveIn[BB] = std::move(NewIn);
+        Changed = true;
+      }
+    }
+  }
+
+  // 3. Collect exact live sets at each safepoint (distinguishing normal/unwind
+  //    for InvokeInst).
+  struct SPInfo {
+    CallBase *CB;
+    SmallVector<Value *, 8> NormalLive;
+    SmallVector<Value *, 8> UnwindLive;
+    SmallVector<Value *, 8> AllLive; // Deduplicated union + bases
+    DenseMap<Value *, unsigned> LiveIdx;
+  };
+  SmallVector<SPInfo, 16> SPInfos;
+  DenseSet<CallBase *> SPSet(Safepoints.begin(), Safepoints.end());
+
+  auto dominatesSP = [&](Value *V, Instruction *SP) -> bool {
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      if (!DT.isReachableFromEntry(I->getParent())) return false;
+      return DT.dominates(I, SP);
+    }
+    return true;
+  };
+
+  auto fillLiveVec = [&](const BitVector &BV, Instruction *SP,
+                         SmallVector<Value *, 8> &Out) {
+    for (int Idx = BV.find_first(); Idx != -1; Idx = BV.find_next(Idx)) {
+      Value *V = Candidates[Idx];
+      if (!dominatesSP(V, SP)) {
+        Stats.NonDomLiveFiltered++;
+        if (debugNonDomEnabled() && Stats.NonDomLiveFiltered <= 20) {
+          errs() << "[HelixSP NonDom] fn=" << F.getName()
+                 << " val=" << *V << " sp=" << *SP << "\n";
+        }
+        continue;
+      }
+      Out.push_back(V);
+    }
+  };
+
+  for (BasicBlock &BB : F) {
+    if (!DT.isReachableFromEntry(&BB)) continue;
+    BitVector Cur = LiveOut[&BB];
+    for (auto It = BB.rbegin(), E = BB.rend(); It != E; ++It) {
+      Instruction &I = *It;
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (SPSet.count(CB)) {
+          SPInfo Info;
+          Info.CB = CB;
+          auto DefIt = CandIndex.find(CB);
+          if (auto *II = dyn_cast<InvokeInst>(CB)) {
+            BasicBlock *Norm = II->getNormalDest();
+            BasicBlock *Unw = II->getUnwindDest();
+            BitVector NormBV = LiveIn[Norm];
+            for (PHINode &PN : Norm->phis()) {
+              auto PIt = CandIndex.find(PN.getIncomingValueForBlock(&BB));
+              if (PIt != CandIndex.end()) NormBV.set(PIt->second);
+            }
+            BitVector UnwBV = LiveIn[Unw];
+            for (PHINode &PN : Unw->phis()) {
+              auto PIt = CandIndex.find(PN.getIncomingValueForBlock(&BB));
+              if (PIt != CandIndex.end()) UnwBV.set(PIt->second);
+            }
+            if (DefIt != CandIndex.end()) {
+              NormBV.reset(DefIt->second);
+              UnwBV.reset(DefIt->second);
+            }
+            fillLiveVec(NormBV, CB, Info.NormalLive);
+            fillLiveVec(UnwBV, CB, Info.UnwindLive);
+            BitVector UnionBV = NormBV;
+            UnionBV |= UnwBV;
+            fillLiveVec(UnionBV, CB, Info.AllLive);
+          } else {
+            BitVector CallBV = Cur;
+            if (DefIt != CandIndex.end()) CallBV.reset(DefIt->second);
+            fillLiveVec(CallBV, CB, Info.NormalLive);
+            Info.AllLive = Info.NormalLive;
+          }
+          // Populate LiveIdx for deduplicated AllLive entries.
+          for (size_t i = 0; i < Info.AllLive.size(); ++i) {
+            Info.LiveIdx.try_emplace(Info.AllLive[i], static_cast<unsigned>(i));
+          }
+          // Append any resolved base pointers missing from AllLive.
+          for (size_t i = 0; i < Info.AllLive.size(); ++i) {
+            Value *V = Info.AllLive[i];
+            DenseSet<Value *> Visiting;
+            Value *B = resolveBasePointer(V, BaseCache, Visiting);
+            if (!B || isa<Constant>(B) || !dominatesSP(B, CB)) {
+              if (B && !isa<Constant>(B) && !dominatesSP(B, CB)) {
+                Stats.NonDomBaseFallback++;
+                if (debugNonDomEnabled() && Stats.NonDomBaseFallback <= 25) {
+                  errs() << "[HelixSP NonDomBase] fn=" << F.getName()
+                         << "\n  val=" << *V
+                         << "\n  base=" << *B
+                         << "\n  sp=" << *CB << "\n";
+                }
+              }
+              B = V;
+            }
+            if (!Info.LiveIdx.count(B)) {
+              unsigned NewIdx = Info.AllLive.size();
+              Info.AllLive.push_back(B);
+              Info.LiveIdx[B] = NewIdx;
+            }
+          }
+          SPInfos.push_back(std::move(Info));
+        }
+      }
+      if (!isa<PHINode>(&I)) {
+        auto DefIt = CandIndex.find(&I);
+        if (DefIt != CandIndex.end()) Cur.reset(DefIt->second);
+        for (Use &Op : I.operands()) {
+          auto OpIt = CandIndex.find(Op.get());
+          if (OpIt != CandIndex.end()) Cur.set(OpIt->second);
+        }
+      }
+    }
+  }
+
+  // Track all replacement definitions per original GC value for SSAUpdater.
+  DenseMap<Value *, SmallVector<std::pair<BasicBlock *, Value *>, 4>> ReplDefs;
+  SmallVector<CallInst *, 32> EmittedRelocs;
+
+  LLVMContext &Ctx = M.getContext();
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
+  PointerType *PtrAS0 = PointerType::get(Ctx, 0);
+  PointerType *PtrAS1 = PointerType::get(Ctx, 1);
+
+  Function *SPDecl = getIntrinsicDecl(
+      &M, Intrinsic::experimental_gc_statepoint, {PtrAS0});
+  Function *RelocDecl = getIntrinsicDecl(
+      &M, Intrinsic::experimental_gc_relocate, {PtrAS1});
+
+  // Defer erasing original calls until after SSAUpdater finishes so no
+  // Value* keys in ReplDefs ever dangle.
+  SmallVector<CallBase *, 16> ToErase;
+  DenseMap<Value *, Value *> ReplacedCalls;
+
+  for (SPInfo &Info : SPInfos) {
+    auto mapReplaced = [&](Value *V) -> Value * {
+      if (auto RIt = ReplacedCalls.find(V); RIt != ReplacedCalls.end()) {
+        return RIt->second;
+      }
+      return V;
+    };
+
+    CallBase *CB = Info.CB;
+    FunctionType *CalleeFTy = CB->getFunctionType();
+    Value *CalleeOp = mapReplaced(CB->getCalledOperand());
+
+    SmallVector<Value *, 16> SPArgs;
+    SPArgs.push_back(ConstantInt::get(I64, kStatepointID));
+    SPArgs.push_back(ConstantInt::get(I32, 0)); // numPatchBytes
+    SPArgs.push_back(CalleeOp);
+    SPArgs.push_back(ConstantInt::get(I32, CB->arg_size()));
+    SPArgs.push_back(ConstantInt::get(I32, 0)); // flags
+    for (Value *A : CB->args()) SPArgs.push_back(mapReplaced(A));
+    SPArgs.push_back(ConstantInt::get(I32, 0)); // numTransitionArgs
+    SPArgs.push_back(ConstantInt::get(I32, 0)); // numDeoptArgs
+
+    SmallVector<OperandBundleDef, 1> Bundles;
+    if (!Info.AllLive.empty()) {
+      SmallVector<Value *, 8> LiveMapped;
+      LiveMapped.reserve(Info.AllLive.size());
+      for (Value *V : Info.AllLive) LiveMapped.push_back(mapReplaced(V));
+      Bundles.emplace_back("gc-live", LiveMapped);
+    }
+
+    CallBase *StatepointInst = nullptr;
+    Instruction *ResultInsertPt = nullptr;
+    BasicBlock *NormalRelocBB = nullptr;
+    Instruction *NormalRelocPt = nullptr;
+    BasicBlock *UnwindRelocBB = nullptr;
+    Instruction *UnwindRelocPt = nullptr;
+
+    if (auto *II = dyn_cast<InvokeInst>(CB)) {
+      BasicBlock *OrigBB = II->getParent();
+      BasicBlock *NormDest = II->getNormalDest();
+      BasicBlock *UnwDest = II->getUnwindDest();
+      // If NormDest has multiple predecessors, split the normal edge so
+      // gc.result and gc.relocate stay in a single-pred block.
+      // Match upstream RewriteStatepointsForGC.cpp normalizeForInvokeSafepoint:
+      // split multi-predecessor normal dest AND fold single-entry PHINodes so
+      // gc.result / gc.relocate run before any use in NormDest.
+      if (!NormDest->getSinglePredecessor()) {
+        NormDest = SplitEdge(OrigBB, NormDest);
+      }
+      FoldSingleEntryPHINodes(NormDest);
+      IRBuilder<> B(II);
+      auto *InvSP = B.CreateInvoke(SPDecl, NormDest, UnwDest, SPArgs, Bundles,
+                                   "statepoint_token");
+      copyStatepointAttrs(InvSP, CB, CalleeFTy, Ctx);
+      StatepointInst = InvSP;
+      NormalRelocBB = NormDest;
+      NormalRelocPt = &*NormDest->getFirstInsertionPt();
+      ResultInsertPt = NormalRelocPt;
+      UnwindRelocBB = UnwDest;
+      UnwindRelocPt = &*UnwDest->getFirstInsertionPt();
+    } else {
+      IRBuilder<> B(CB);
+      auto *CallSP =
+          B.CreateCall(SPDecl, SPArgs, Bundles, "statepoint_token");
+      copyStatepointAttrs(CallSP, CB, CalleeFTy, Ctx);
+      StatepointInst = CallSP;
+      NormalRelocBB = CB->getParent();
+      ResultInsertPt = CB->getNextNode();
+      NormalRelocPt = ResultInsertPt;
+    }
+
+    Stats.StatepointsEmitted++;
+
+    // Rewrite return value via llvm.experimental.gc.result.* if non-void.
+    if (!CB->getType()->isVoidTy()) {
+      Function *ResDecl = getIntrinsicDecl(
+          &M, Intrinsic::experimental_gc_result, {CB->getType()});
+      IRBuilder<> RB(ResultInsertPt);
+      CallInst *ResVal =
+          RB.CreateCall(ResDecl, {StatepointInst}, CB->getName());
+      ReplacedCalls[CB] = ResVal;
+      CB->replaceAllUsesWith(ResVal);
+    }
+
+    auto emitRelocsAt = [&](BasicBlock *BB, Instruction *InsertPt,
+                            Value *Token,
+                            const SmallVector<Value *, 8> &LiveVals,
+                            bool IsUnwind) {
+      if (LiveVals.empty()) return;
+      IRBuilder<> RB(InsertPt);
+      for (Value *V : LiveVals) {
+        DenseSet<Value *> Visiting;
+        Value *Base = resolveBasePointer(V, BaseCache, Visiting);
+        if (!Base || !Info.LiveIdx.count(Base)) Base = V;
+        unsigned BaseIdx = Info.LiveIdx[Base];
+        unsigned DerIdx = Info.LiveIdx[V];
+        CallInst *Reloc = RB.CreateCall(
+            RelocDecl,
+            {Token, ConstantInt::get(I32, BaseIdx),
+             ConstantInt::get(I32, DerIdx)},
+            V->getName() + (IsUnwind ? ".ureloc" : ".reloc"));
+        Reloc->setCallingConv(CallingConv::Cold);
+        ReplDefs[V].push_back({BB, Reloc});
+        EmittedRelocs.push_back(Reloc);
+        Stats.RelocatesEmitted++;
+        if (IsUnwind) Stats.UnwindRelocsEmitted++;
+      }
+    };
+
+    emitRelocsAt(NormalRelocBB, NormalRelocPt, StatepointInst, Info.NormalLive,
+                 false);
+    // Emit gc.relocate on invoke unwind edges by converting unused
+    // `landingpad { ptr, i32 }` to `landingpad token`, matching LLVM's
+    // RewriteStatepointsForGC.cpp (makeStatepointExplicitImpl) and Scala Native
+    // DIRECT_SP's UnixCompat.scala. Previously skipping unwind relocations left
+    // GC pointers stale in catch handlers after STW GC during throwing invokes.
+    if (UnwindRelocBB && !Info.UnwindLive.empty()) {
+      LandingPadInst *LPI = UnwindRelocBB->getLandingPadInst();
+      if (LPI && !LPI->getType()->isTokenTy() && LPI->use_empty()) {
+        LandingPadInst *TokLP = LandingPadInst::Create(
+            Type::getTokenTy(Ctx), LPI->getNumClauses(),
+            LPI->getName() + ".tok", LPI);
+        TokLP->setCleanup(LPI->isCleanup());
+        for (unsigned ci = 0, ce = LPI->getNumClauses(); ci < ce; ++ci) {
+          TokLP->addClause(LPI->getClause(ci));
+        }
+        LPI->eraseFromParent();
+        LPI = TokLP;
+        UnwindRelocPt = &*UnwindRelocBB->getFirstInsertionPt();
+      }
+      if (LPI && LPI->getType()->isTokenTy()) {
+        emitRelocsAt(UnwindRelocBB, UnwindRelocPt, LPI, Info.UnwindLive, true);
+      } else {
+        Stats.UnwindLPSkippedUsed++;
+      }
+    }
+
+    ToErase.push_back(CB);
+  }
+
+  // 4. Rewrite uses of relocated values cleanly via SSAUpdater.
+  for (auto &Entry : ReplDefs) {
+    Value *Orig = Entry.first;
+    if (auto RIt = ReplacedCalls.find(Orig); RIt != ReplacedCalls.end()) {
+      Orig = RIt->second;
+    }
+    auto &Defs = Entry.second;
+    if (Defs.empty()) continue;
+
+    SmallVector<Use *, 16> UsesToRewrite;
+    for (Use &U : Orig->uses()) {
+      Instruction *User = dyn_cast<Instruction>(U.getUser());
+      if (!User) continue;
+      if (isa<GCRelocateInst>(User)) continue;
+      UsesToRewrite.push_back(&U);
+    }
+    if (UsesToRewrite.empty()) continue;
+
+    // Compute the exact last gc.relocate in each BB via comesBefore().
+    // Note: an invoke's gc.relocate is inserted at the top of its NormalDest
+    // (a different BB from the invoke itself), so Defs arrival order does NOT
+    // match intra-block instruction order when NormalDest also has safepoints.
+    SmallDenseMap<BasicBlock *, Value *, 8> LastRelocInBB;
+    SmallDenseMap<BasicBlock *, SmallVector<Instruction *, 4>, 8> AllRelocsInBB;
+    for (auto &Pair : Defs) {
+      if (auto *RI = dyn_cast<Instruction>(Pair.second)) {
+        AllRelocsInBB[Pair.first].push_back(RI);
+        auto It = LastRelocInBB.find(Pair.first);
+        if (It == LastRelocInBB.end()) {
+          LastRelocInBB[Pair.first] = RI;
+        } else if (auto *PrevRI = dyn_cast<Instruction>(It->second)) {
+          if (PrevRI->comesBefore(RI)) {
+            It->second = RI;
+          }
+        }
+      } else {
+        LastRelocInBB.try_emplace(Pair.first, Pair.second);
+      }
+    }
+
+    BasicBlock *DefBB = nullptr;
+    if (auto *OrigI = dyn_cast<Instruction>(Orig)) {
+      DefBB = OrigI->getParent();
+    } else {
+      DefBB = &F.getEntryBlock();
+    }
+
+    SSAUpdater Updater;
+    Updater.Initialize(Orig->getType(), Orig->getName());
+    Updater.AddAvailableValue(DefBB, Orig);
+    for (auto &KV : LastRelocInBB) {
+      Updater.AddAvailableValue(KV.first, KV.second);
+    }
+
+    for (Use *U : UsesToRewrite) {
+      auto *User = dyn_cast<Instruction>(U->getUser());
+      if (!User || !User->getParent()) continue;
+      if (isa<GCRelocateInst>(User)) continue;
+      BasicBlock *UseBB = User->getParent();
+      if (isa<PHINode>(User)) {
+        auto *PN = cast<PHINode>(User);
+        BasicBlock *IncBB = PN->getIncomingBlock(*U);
+        if (IncBB && IncBB != &F.getEntryBlock() && pred_empty(IncBB)) continue;
+        auto It = LastRelocInBB.find(IncBB);
+        if (It != LastRelocInBB.end()) {
+          U->set(It->second);
+        } else if (IncBB != DefBB) {
+          Updater.RewriteUse(*U);
+        }
+        continue;
+      }
+      auto BBIt = AllRelocsInBB.find(UseBB);
+      if (BBIt != AllRelocsInBB.end()) {
+        Instruction *Best = nullptr;
+        for (Instruction *RI : BBIt->second) {
+          if (RI->comesBefore(User)) {
+            if (!Best || Best->comesBefore(RI)) Best = RI;
+          }
+        }
+        if (Best) {
+          U->set(Best);
+          continue;
+        }
+      }
+      if (UseBB == DefBB || UseBB == &F.getEntryBlock() || pred_empty(UseBB)) {
+        continue;
+      }
+      Updater.RewriteUse(*U);
+    }
+  }
+
+  // 5. Prune dead gc.relocate instructions (zero uses after SSAUpdater).
+  for (CallInst *RI : EmittedRelocs) {
+    if (RI->use_empty()) {
+      RI->eraseFromParent();
+      Stats.DeadRelocsPruned++;
+    }
+  }
+
+  // 6. Erase replaced original calls now that all rewriting is complete.
+  for (CallBase *CB : ToErase) {
+    if (!CB->use_empty()) {
+      errs() << "[HelixSP BUG] Non-empty uses before erase in " << F.getName()
+             << ": " << *CB << "\n";
+    }
+    CB->eraseFromParent();
+  }
+  if (std::getenv("HELIX_SP_VERIFY")) {
+    if (verifyFunction(F, &errs())) {
+      errs() << "[HelixSP VERIFY FAIL] fn=" << F.getName() << "\n";
+    }
+  }
+}
+
+struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    HelixStatepointStats Stats;
+    for (Function &F : M) {
+      runOnFunction(F, M, Stats);
+    }
+    if (statsEnabled()) {
+      errs() << "[HelixStatepointPlugin] module=" << M.getModuleIdentifier()
+             << " processed=" << Stats.FunctionsProcessed
+             << " skipped_no_gc=" << Stats.FunctionsSkippedNoGC
+             << " skipped_shared_lp=" << Stats.FunctionsSkippedSharedLP
+             << " split_shared_lp=" << Stats.SharedLPsSplit
+             << " no_sp=" << Stats.FunctionsNoSafepoints
+             << " leaf_skipped=" << Stats.LeafCallsSkipped
+             << " statepoints=" << Stats.StatepointsEmitted
+             << " relocates=" << Stats.RelocatesEmitted
+             << " unwind_relocs=" << Stats.UnwindRelocsEmitted
+             << " unwind_lp_used_skipped=" << Stats.UnwindLPSkippedUsed
+             << " dead_relocs_pruned=" << Stats.DeadRelocsPruned
+             << " non_dom_live=" << Stats.NonDomLiveFiltered
+             << " non_dom_base=" << Stats.NonDomBaseFallback << "\n";
+    }
+    return Stats.StatepointsEmitted > 0 ? PreservedAnalyses::none()
+                                        : PreservedAnalyses::all();
+  }
+};
+
+} // namespace
+
+extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo
+llvmGetPassPluginInfo() {
+  return {LLVM_PLUGIN_API_VERSION, "HelixStatepointPlugin", LLVM_VERSION_STRING,
+          [](PassBuilder &PB) {
+            PB.registerOptimizerLastEPCallback(
+#if LLVM_VERSION_MAJOR >= 20
+                [](ModulePassManager &MPM, OptimizationLevel,
+                   ThinOrFullLTOPhase) {
+#else
+                [](ModulePassManager &MPM, OptimizationLevel) {
+#endif
+                  MPM.addPass(HelixStatepointPass());
+                });
+          }};
+}

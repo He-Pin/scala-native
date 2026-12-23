@@ -303,13 +303,9 @@ private[scalanative] object LLVM {
 
     val langOptions = {
       if (isIR) {
-        if (isHelixPostOptStatepointEnabled) {
-          val pluginPath = sys.env.getOrElse(
-            "GC_HELIX_SP_PLUGIN",
-            "/working_dir/helix_work/llvm_plugin/libHelixStatepointPlugin.so"
-          )
-          Seq(s"-fpass-plugin=$pluginPath")
-        } else Nil
+        if (isHelixPostOptStatepointEnabled)
+          HelixLlvmPlugin.passPluginFlags(config)
+        else Nil
       }
       else if (isCpp) cppOptions(analysis)
       else if (isHelixPostOptStatepointEnabled) cOptions ++ Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP", "-DSCALANATIVE_HELIX_POST_OPT_SP")
