@@ -8,10 +8,18 @@
 #include "shared/ScalaNativeGC.h"
 #include "shared/GCTypes.h"
 #include "shared/ThreadUtil.h"
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
 #include "immix_commix/RegistersCapture.h"
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 #include "nativeThreadTLS.h"
 #include "HelixConstants.h"
 #include "HelixRegion.h"
+#include "HelixSyncPrimitives.h"
 
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && !defined(_WIN32)
 #define HELIX_WAKEUP_CONDVAR
@@ -32,6 +40,14 @@ typedef struct HelixAllocBuffer {
     uint32_t
         nextPlabSize; // adaptive PLAB chunk size (0 => HELIX_PLAB_MIN_SIZE)
 } HelixAllocBuffer;
+
+// Per-age Young Survivor PLAB set (indexed by
+// targetAge 1..HELIX_MAX_PROMOTION_AGE-1; slot 0 reserved as fallback).
+// Eliminates cross-age PLAB eviction ping-pong when evacuating graphs that mix
+// age-0 Eden and age-1+ Survivor edges.
+typedef struct HelixYoungPlabSet {
+    HelixAllocBuffer byAge[HELIX_MAX_PROMOTION_AGE];
+} HelixYoungPlabSet;
 
 // Thread-local SATB pre-write buffer flushed into global Old mark queue.
 typedef struct HelixSatbBuffer {
@@ -71,9 +87,8 @@ typedef struct HelixMutatorThread {
     atomic_intptr_t gcEntryStackTop;
     RegistersBuffer gcEntryRegisters;
 
-    // Copy PLABs for mutator LVB slow-path evacuation (young survivor & old
-    // copy).
-    HelixAllocBuffer youngCopyPlab;
+    // Copy PLAB for mutator LVB slow-path Old evacuation (per-age Young
+    // Survivor PLABs and Old-Leaf PLAB live at the cold tail below).
     HelixAllocBuffer oldCopyPlab;
 
     // Thread-local SATB buffer for concurrent old marking.
@@ -107,6 +122,7 @@ typedef struct HelixMutatorThread {
     // Cold-tail per-mutator buffers (placed strictly beyond hot cache line
     // 0..63 to avoid TLS displacement inflation per MPLR '26 §4.5):
     HelixAllocBuffer oldLeafCopyPlab;
+    HelixYoungPlabSet youngCopyPlabs;
     HelixOldLvbBuffer oldLvbBuf;
 } HelixMutatorThread;
 
@@ -154,6 +170,25 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesExact(const MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread);
 uint64_t HelixMutatorThreads_TotalAllocatedBytes(void);
+
+// Never gate the Managed -> Unmanaged safepoint transition on
+// `currentThreadInfo.isInitialized`: any thread with `currentMutatorThread !=
+// NULL` is already registered in `helixMutatorThreads`, so STW handshakes wait
+// for it regardless of whether higher-level Scala ThreadInfo finished init.
+static inline void HelixMutator_SafeYieldBackoff(bool callerIsMutator) {
+    MutatorThread *self = callerIsMutator ? currentMutatorThread : NULL;
+    bool switched = false;
+    if (self != NULL &&
+        atomic_load_explicit(&self->state, memory_order_relaxed) ==
+            GC_MutatorThreadState_Managed) {
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+        switched = true;
+    }
+    Helix_MicroYield();
+    if (switched) {
+        HelixMutatorThread_Admit(self);
+    }
+}
 
 #define HelixMutatorThreads_ForEach(node)                                      \
     for (MutatorThread *node = helixMutatorThreads; node != NULL;              \

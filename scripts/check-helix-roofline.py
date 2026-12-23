@@ -395,6 +395,8 @@ int main(void) {
     PROBE_FIELD(gcCycleLock);
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
+    PROBE_FIELD(youngAssistInFlight);
+    PROBE_FIELD(specialObjectsLock);
     PROBE_FIELD(oldMarkWorkingWorkers);
     PROBE_FIELD(youngEvacWorkingWorkers);
     PROBE_FIELD(taskCursor);

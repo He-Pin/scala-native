@@ -380,7 +380,9 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
                 except ValueError:
                     out["malformed_rows"] += 1
                     continue
-                if t_ns < 0:
+                if t_ns < 0 or t_ns > 3_600_000_000_000:
+                    # Commix Stats.c can emit raw monotonic_ns (~1.4e14) on
+                    # unclosed crash/exit rows when start_ns was zeroed.
                     out["malformed_rows"] += 1
                     continue
                 t_ms = t_ns / 1e6

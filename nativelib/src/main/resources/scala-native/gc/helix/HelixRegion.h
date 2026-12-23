@@ -46,11 +46,20 @@ typedef enum HelixRegionBitmapState {
 //                    object in an `OLD_LEAF` region is marked live, guarding
 //                    Final-Mark empty reclamation until parallel
 //                    `HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES` fills `r->liveBytes`.
+// - HAS_FORWARDED:   sticky bit set whenever any object in this CSet region
+//                    wins `TryInstallForwarding`, letting Finish-Young /
+//                    Finish-Group scrub skip unforwarded pinned regions in
+//                    O(1).
+// - RESCUE_SCANNED:  ephemeral STW-only bit set and cleared strictly inside
+//                    `helix_rescuePinnedCSetRegionsSTW` for allocation-free
+//                    fixpoint convergence even under native malloc OOM.
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
 #define HELIX_REGION_FLAG_PURE ((uint32_t)(1U << 2))
 #define HELIX_REGION_FLAG_LEAF_HIT ((uint32_t)(1U << 3))
+#define HELIX_REGION_FLAG_HAS_FORWARDED ((uint32_t)(1U << 4))
+#define HELIX_REGION_FLAG_RESCUE_SCANNED ((uint32_t)(1U << 5))
 
 // 64-byte aligned region descriptor: enables shift-based indexing and prevents
 // cross-region false sharing on hot atomic `top` and `liveBytes` fields.

@@ -241,21 +241,31 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     if (oldRegionId != UINT32_MAX) {
         HelixActivePool_ClearRegion(&helixHeap.activeYoungPool, oldRegionId);
     }
-    thread->youngCopyPlab.cursor = 0;
-    thread->youngCopyPlab.limit = 0;
-    thread->youngCopyPlab.spanStart = 0;
-    thread->youngCopyPlab.regionId = UINT32_MAX;
-    thread->youngCopyPlab.nextPlabSize = 0;
-    thread->oldCopyPlab.cursor = 0;
-    thread->oldCopyPlab.limit = 0;
-    thread->oldCopyPlab.spanStart = 0;
-    thread->oldCopyPlab.regionId = UINT32_MAX;
-    thread->oldCopyPlab.nextPlabSize = 0;
-    thread->oldLeafCopyPlab.cursor = 0;
-    thread->oldLeafCopyPlab.limit = 0;
-    thread->oldLeafCopyPlab.spanStart = 0;
-    thread->oldLeafCopyPlab.regionId = UINT32_MAX;
-    thread->oldLeafCopyPlab.nextPlabSize = 0;
+    if (helixHeap.initialized) {
+        for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+            HelixHeap_RetirePlab(&helixHeap, &thread->youngCopyPlabs.byAge[a]);
+        }
+        HelixHeap_RetirePlab(&helixHeap, &thread->oldCopyPlab);
+        HelixHeap_RetirePlab(&helixHeap, &thread->oldLeafCopyPlab);
+    } else {
+        for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+            thread->youngCopyPlabs.byAge[a].cursor = 0;
+            thread->youngCopyPlabs.byAge[a].limit = 0;
+            thread->youngCopyPlabs.byAge[a].spanStart = 0;
+            thread->youngCopyPlabs.byAge[a].regionId = UINT32_MAX;
+            thread->youngCopyPlabs.byAge[a].nextPlabSize = 0;
+        }
+        thread->oldCopyPlab.cursor = 0;
+        thread->oldCopyPlab.limit = 0;
+        thread->oldCopyPlab.spanStart = 0;
+        thread->oldCopyPlab.regionId = UINT32_MAX;
+        thread->oldCopyPlab.nextPlabSize = 0;
+        thread->oldLeafCopyPlab.cursor = 0;
+        thread->oldLeafCopyPlab.limit = 0;
+        thread->oldLeafCopyPlab.spanStart = 0;
+        thread->oldLeafCopyPlab.regionId = UINT32_MAX;
+        thread->oldLeafCopyPlab.nextPlabSize = 0;
+    }
 }
 
 static void HelixMutatorThread_AddToList(MutatorThread *self) {
@@ -462,7 +472,7 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
     while (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                 memory_order_acquire)) {
         HelixMutatorThreads_UnlockWrite();
-        thread_yield();
+        Helix_MicroYield();
         HelixMutatorThreads_LockWrite();
     }
     atomic_store_explicit(&self->inHost, false, memory_order_release);

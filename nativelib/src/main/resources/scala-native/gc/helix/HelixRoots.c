@@ -203,11 +203,13 @@ void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low, void *high) {
                                      sizeof(word_t));
 }
 
-NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
-                                            MutatorThread *thread) {
-    if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
-        return;
-    }
+static int extractThreadStackRanges(MutatorThread *thread,
+                                    StackScanRange outRanges[2],
+                                    const RegistersBuffer **outRegs,
+                                    void **outAltStack,
+                                    size_t *outAltStackSize) {
+    *outAltStack = NULL;
+    *outAltStackSize = 0U;
     word_t **stackBottom = thread->stackBottom;
     intptr_t gcEntryTop =
         atomic_load_explicit(&thread->gcEntryStackTop, memory_order_acquire);
@@ -221,6 +223,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             stackTop = HelixMutatorThread_GetStackTop(thread, false);
         } while (stackTop == NULL);
     }
+    *outRegs = regsToScan;
 
     stackBottom = (word_t **)threadStackScanBottom(thread->threadInfo, stackTop,
                                                    stackBottom);
@@ -234,26 +237,108 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             (word_t **)(stackScanLimit != NULL ? stackScanLimit
                                                : thread->threadInfo->stackTop);
         if (thread->threadInfo->signalHandlerStack != NULL) {
-            HelixRoots_ScanConservativeRange(
-                ctx, (word_t **)thread->threadInfo->signalHandlerStack,
-                thread->threadInfo->signalHandlerStackSize / sizeof(word_t),
-                sizeof(word_t));
+            *outAltStack = thread->threadInfo->signalHandlerStack;
+            *outAltStackSize = thread->threadInfo->signalHandlerStackSize;
         }
     }
 #endif
 
     word_t **rangeStart = stackTop < stackBottom ? stackTop : stackBottom;
     word_t **rangeEnd = stackTop < stackBottom ? stackBottom : stackTop;
+    return threadStackScanableRanges(rangeStart, rangeEnd, thread->threadInfo,
+                                     outRanges);
+}
+
+static inline bool helixAlignStackScanRange(StackScanRange r, uintptr_t *outLo,
+                                            uintptr_t *outHi) {
+    const uintptr_t alignMask = ~(sizeof(word_t) - 1U);
+    uintptr_t lo = (uintptr_t)r.from & alignMask;
+    uintptr_t hi = (uintptr_t)r.to & alignMask;
+    if (hi <= lo) {
+        return false;
+    }
+    *outLo = lo;
+    *outHi = hi;
+    return true;
+}
+
+size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
+                                                HelixStwRangeChunk *outChunks,
+                                                size_t maxChunks,
+                                                size_t *outAddedBytes) {
+    if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+        return 0U;
+    }
     StackScanRange ranges[2];
-    int nRanges = threadStackScanableRanges(rangeStart, rangeEnd,
-                                            thread->threadInfo, ranges);
+    const RegistersBuffer *regsToScan = NULL;
+    void *altStack = NULL;
+    size_t altStackSize = 0U;
+    int nRanges = extractThreadStackRanges(thread, ranges, &regsToScan,
+                                           &altStack, &altStackSize);
+    size_t produced = 0U;
+    size_t addedBytes = 0U;
     for (int i = 0; i < nRanges; i++) {
-        word_t **from = (word_t **)ranges[i].from;
-        word_t **to = (word_t **)ranges[i].to;
-        if (to > from) {
-            HelixRoots_ScanConservativeRange(ctx, from, (size_t)(to - from),
-                                             sizeof(word_t));
+        uintptr_t lo = 0U;
+        uintptr_t hi = 0U;
+        if (!helixAlignStackScanRange(ranges[i], &lo, &hi)) {
+            continue;
         }
+        size_t span = (size_t)(hi - lo);
+        if (span <= HELIX_STW_RANGE_CHUNK_BYTES) {
+            continue;
+        }
+        size_t need = (span + HELIX_STW_RANGE_CHUNK_BYTES - 1U) /
+                      HELIX_STW_RANGE_CHUNK_BYTES;
+        if (produced + need > maxChunks) {
+            return SIZE_MAX; // Overflow signal: caller falls back cleanly
+        }
+        for (uintptr_t p = lo; p < hi; p += HELIX_STW_RANGE_CHUNK_BYTES) {
+            uintptr_t chunkEnd = p + HELIX_STW_RANGE_CHUNK_BYTES;
+            if (chunkEnd > hi) {
+                chunkEnd = hi;
+            }
+            outChunks[produced].low = (void *)p;
+            outChunks[produced].high = (void *)chunkEnd;
+            outChunks[produced].isCustomRoot = false;
+            produced++;
+        }
+        addedBytes += span;
+    }
+    if (outAddedBytes != NULL) {
+        *outAddedBytes += addedBytes;
+    }
+    return produced;
+}
+
+NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
+                                                        MutatorThread *thread,
+                                                        bool skipLargeRanges) {
+    if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+        return;
+    }
+    StackScanRange ranges[2];
+    const RegistersBuffer *regsToScan = NULL;
+    void *altStack = NULL;
+    size_t altStackSize = 0U;
+    int nRanges = extractThreadStackRanges(thread, ranges, &regsToScan,
+                                           &altStack, &altStackSize);
+    if (altStack != NULL && altStackSize > 0U) {
+        HelixRoots_ScanConservativeRange(ctx, (word_t **)altStack,
+                                         altStackSize / sizeof(word_t),
+                                         sizeof(word_t));
+    }
+    for (int i = 0; i < nRanges; i++) {
+        uintptr_t lo = 0U;
+        uintptr_t hi = 0U;
+        if (!helixAlignStackScanRange(ranges[i], &lo, &hi)) {
+            continue;
+        }
+        size_t spanBytes = (size_t)(hi - lo);
+        if (skipLargeRanges && spanBytes > HELIX_STW_RANGE_CHUNK_BYTES) {
+            continue;
+        }
+        HelixRoots_ScanConservativeRange(
+            ctx, (word_t **)lo, spanBytes / sizeof(word_t), sizeof(word_t));
     }
 
     size_t regBytes = sizeof(thread->registersBuffer);
@@ -277,6 +362,11 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             }
         }
     }
+}
+
+NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
+                                            MutatorThread *thread) {
+    HelixRoots_ScanThreadStackWithChunking(ctx, thread, false);
 }
 
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
@@ -321,11 +411,13 @@ NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
     }
     size_t bytes = (uintptr_t)high - (uintptr_t)low;
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
-    // Static `__sn_globals` holds only 64-bit module slots; scan via the fast
-    // 64-bit SIMD range scanner without 32-bit splitting.
+    // Static `__sn_globals` (including 32 KiB word-aligned STW sub-chunks)
+    // holds only 64-bit module slots; scan via the fast 64-bit SIMD range
+    // scanner without 32-bit splitting.
     const SNStaticSection *globalsSec = scalanative_static_globals_section();
-    if (globalsSec != NULL && low == (void *)globalsSec->start &&
-        high == (void *)globalsSec->end) {
+    if (globalsSec != NULL && (uintptr_t)low >= (uintptr_t)globalsSec->start &&
+        (uintptr_t)high <= (uintptr_t)globalsSec->end &&
+        (((uintptr_t)low & (sizeof(word_t) - 1U)) == 0U)) {
         size_t words = bytes / sizeof(word_t);
         HelixRoots_ScanConservativeRange(ctx, (word_t **)low, words,
                                          sizeof(word_t));

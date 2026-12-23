@@ -379,7 +379,8 @@ void helix_scanSpecialEntrySTW(
 // out of CSet) and prune dead unforwarded Young CSet entries BEFORE freeing
 // CSet regions at STW.
 void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
-                                           bool pruneUnforwarded) {
+                                           bool pruneUnforwarded,
+                                           uint8_t pinDomainMask) {
     mutex_lock(&heap->specialObjectsLock);
     size_t writeIdx = 0;
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
@@ -394,7 +395,8 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
             if (HelixObject_IsForwardedWord(h)) {
                 resolved = HelixObject_ForwardedAddr(h);
             } else if (!pruneUnforwarded ||
-                       HelixRegion_IsPinned(&heap->regions[rIdx])) {
+                       HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
+                                                     pinDomainMask)) {
                 resolved = obj;
             }
             // Else: unforwarded in unpinned CSet region being freed -> dead!
@@ -483,10 +485,37 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                             0ULL};
 
     uint64_t localWorkUnits = 0ULL;
+    const bool hasChunkedRanges = (st->rangeChunkCount > 0U);
+
+    // 0. Steal 32 KiB chunks split from deep mutator stacks & large custom root
+    //    ranges first so even a single 256 KiB recursive stack fans out across
+    //    all warm GC workers at t = 0.
+    if (hasChunkedRanges) {
+        for (;;) {
+            size_t idx = atomic_fetch_add_explicit(&st->rangeChunkCursor, 1U,
+                                                   memory_order_relaxed);
+            if (idx >= st->rangeChunkCount) {
+                break;
+            }
+            HelixStwRangeChunk ch = st->rangeChunks[idx];
+            if (ch.high > ch.low) {
+                if (ch.isCustomRoot) {
+                    HelixRoots_ScanCustomRootRange(&ctx, ch.low, ch.high);
+                } else {
+                    size_t words = ((uintptr_t)ch.high - (uintptr_t)ch.low) /
+                                   sizeof(word_t);
+                    HelixRoots_ScanConservativeRange(&ctx, (word_t **)ch.low,
+                                                     words, sizeof(word_t));
+                }
+                localWorkUnits += 4U; // 32 KiB chunk = 4 x 8 KiB units
+            }
+        }
+    }
+
     // 1. Steal mutator thread stacks & registers lock-free (zero malloc).
     MutatorThread *thread;
     while ((thread = stealNextMutator(&st->mutatorCursor)) != NULL) {
-        HelixRoots_ScanThreadStack(&ctx, thread);
+        HelixRoots_ScanThreadStackWithChunking(&ctx, thread, hasChunkedRanges);
         localWorkUnits++;
     }
 
@@ -499,6 +528,11 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     while ((rootNode = stealNextCustomRoot(&st->customRootCursor)) != NULL) {
         if (rootNode->high > rootNode->low) {
             size_t bytes = (uintptr_t)rootNode->high - (uintptr_t)rootNode->low;
+            if (hasChunkedRanges && bytes > HELIX_STW_RANGE_CHUNK_BYTES &&
+                (((uintptr_t)rootNode->low &
+                  (uintptr_t)(sizeof(word_t) - 1U)) == 0U)) {
+                continue;
+            }
             HelixRoots_ScanCustomRootRange(&ctx, rootNode->low, rootNode->high);
             localCustomBytes += bytes;
         }
@@ -629,9 +663,73 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     atomic_init(&st.customRootCursor, (uintptr_t)heap->customRoots.head);
     atomic_init(&st.specialCursor, 0U);
     st.specialCount = specialCount;
+    atomic_init(&st.rangeChunkCursor, 0U);
+    st.rangeChunkCount = 0U;
     atomic_init(&st.specialYoungSkipped, 0ULL);
     atomic_init(&st.totalScannedBytes, 0ULL);
     atomic_init(&st.dynamicTracerCount, 0ULL);
+
+    // Split any deep mutator stack or custom root range (> 32 KiB) into
+    // 32 KiB stealable chunks when warm helper workers exist (zero malloc).
+    size_t chunkedStackBytes = 0U;
+    if (atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire) >
+        0) {
+        bool overflow = false;
+        HelixMutatorThreads_ForEach(t) {
+            size_t avail = HELIX_STW_MAX_RANGE_CHUNKS - st.rangeChunkCount;
+            size_t added = HelixRoots_CollectLargeThreadStackChunks(
+                t, &st.rangeChunks[st.rangeChunkCount], avail,
+                &chunkedStackBytes);
+            if (added == SIZE_MAX) {
+                overflow = true;
+                break;
+            }
+            st.rangeChunkCount += added;
+        }
+        if (!overflow) {
+            for (HelixRootNode *it = heap->customRoots.head; it != NULL;
+                 it = it->next) {
+                if (it->high <= it->low)
+                    continue;
+                uintptr_t lo = (uintptr_t)it->low;
+                uintptr_t hi = (uintptr_t)it->high;
+                if ((lo & (uintptr_t)(sizeof(word_t) - 1U)) != 0U) {
+                    continue;
+                }
+                size_t bytes = hi - lo;
+                if (bytes <= HELIX_STW_RANGE_CHUNK_BYTES)
+                    continue;
+                size_t need = (bytes + HELIX_STW_RANGE_CHUNK_BYTES - 1U) /
+                                  HELIX_STW_RANGE_CHUNK_BYTES +
+                              1U;
+                if (st.rangeChunkCount + need > HELIX_STW_MAX_RANGE_CHUNKS) {
+                    overflow = true;
+                    break;
+                }
+                const uintptr_t wordMask = ~(uintptr_t)(sizeof(word_t) - 1U);
+                for (uintptr_t p = lo; p < hi;) {
+                    uintptr_t cEnd;
+                    if (hi - p <= HELIX_STW_RANGE_CHUNK_BYTES) {
+                        cEnd = hi;
+                    } else {
+                        cEnd = (p + HELIX_STW_RANGE_CHUNK_BYTES) & wordMask;
+                        if (cEnd <= p) {
+                            cEnd = hi;
+                        }
+                    }
+                    st.rangeChunks[st.rangeChunkCount].low = (void *)p;
+                    st.rangeChunks[st.rangeChunkCount].high = (void *)cEnd;
+                    st.rangeChunks[st.rangeChunkCount].isCustomRoot = true;
+                    st.rangeChunkCount++;
+                    p = cEnd;
+                }
+            }
+        }
+        if (overflow) {
+            st.rangeChunkCount = 0U;
+            chunkedStackBytes = 0U;
+        }
+    }
 
     size_t specialBatches =
         scanSpecials ? ((specialCount + HELIX_STW_SPECIAL_BATCH - 1U) /
@@ -646,7 +744,8 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     //   stay single-threaded.
     // - Otherwise fall back immediately to the conservative 4 KiB/special
     //   estimate for immediate multi-core fanout with zero 1-cycle lag.
-    size_t baseBytes = mutatorCount * HELIX_STW_MUTATOR_EST_BYTES + customBytes;
+    size_t baseBytes = mutatorCount * HELIX_STW_MUTATOR_EST_BYTES +
+                       chunkedStackBytes + customBytes;
     size_t prevScanBytes =
         atomic_load_explicit(&heap->lastStwRootScanBytes, memory_order_relaxed);
     size_t prevSpecialCount =
@@ -663,7 +762,8 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
     }
     size_t workUnits = (estScanBytes + HELIX_STW_ROOT_WAKEUP_BYTES - 1U) /
                        HELIX_STW_ROOT_WAKEUP_BYTES;
-    size_t maxStealable = mutatorCount + specialBatches + customCount;
+    size_t maxStealable =
+        mutatorCount + specialBatches + customCount + st.rangeChunkCount;
     if (workUnits > maxStealable) {
         workUnits = maxStealable;
     }

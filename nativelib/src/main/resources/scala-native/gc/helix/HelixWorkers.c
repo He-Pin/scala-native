@@ -146,6 +146,17 @@ static void ensureThreadCountsResolved(HelixHeap *heap) {
     mutex_unlock(&heap->workerSpawnLock);
 }
 
+// OWST/Rayon bounded spin-park window for normal GC workers between
+// consecutive parallel GC phases (~50 us max, disabled on <= 2-core hosts so
+// tiny containers never burn CPU spinning; falls back cleanly to 0% CPU
+// `helix_cond_wait` on idle). Keep iteration caps large enough (`65536`) that
+// 1-cycle ARM64 `yield` NOPs are governed by the nanosecond wall-clock caps
+// rather than terminating prematurely after ~0.5 us.
+#define HELIX_WORKER_SPIN_PARK_NS 50000ULL
+#define HELIX_WORKER_SPIN_PARK_MAX_ITERS 65536U
+#define HELIX_STW_JOIN_SPIN_NS 30000ULL
+#define HELIX_STW_JOIN_SPIN_MAX_ITERS 65536U
+
 static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
     HelixWorkerSlot *slot = (HelixWorkerSlot *)rawArg;
     HelixHeap *heap = slot->heap;
@@ -154,6 +165,27 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
 
     uint64_t seenEpoch = 0;
     for (;;) {
+        if (seenEpoch > 0ULL && id < heap->normalGcThreads - 1 &&
+            heap->chasingGcThreads > 2) {
+            uint64_t spinStartNs = Time_current_nanos();
+            for (uint32_t iter = 0U; iter < HELIX_WORKER_SPIN_PARK_MAX_ITERS;
+                 iter++) {
+                if (atomic_load_explicit(&heap->workerSignalEpoch,
+                                         memory_order_acquire) != seenEpoch ||
+                    atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                         memory_order_relaxed) ||
+                    atomic_load_explicit(&heap->workersShutdown,
+                                         memory_order_acquire)) {
+                    break;
+                }
+                if ((iter & 63U) == 63U &&
+                    (Time_current_nanos() - spinStartNs) >=
+                        HELIX_WORKER_SPIN_PARK_NS) {
+                    break;
+                }
+                Helix_CpuPause();
+            }
+        }
         helix_mutex_lock(&heap->workerLock);
         while (!atomic_load_explicit(&heap->workersShutdown,
                                      memory_order_acquire) &&
@@ -170,6 +202,9 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
         seenEpoch = heap->taskEpoch;
         HelixWorkerTask task = (HelixWorkerTask)heap->activeTask;
         heap->runningWorkersForTask++;
+        atomic_store_explicit(&heap->runningWorkersHint,
+                              heap->runningWorkersForTask,
+                              memory_order_release);
         helix_mutex_unlock(&heap->workerLock);
 
         HelixCollector_ExecuteWorkerTask(heap, id, task);
@@ -177,6 +212,9 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
         helix_mutex_lock(&heap->workerLock);
         heap->runningWorkersForTask--;
         heap->completedWorkersForTask++;
+        atomic_store_explicit(&heap->runningWorkersHint,
+                              heap->runningWorkersForTask,
+                              memory_order_release);
         if (heap->runningWorkersForTask == 0) {
             helix_cond_signal(&heap->workerDoneCond);
         }
@@ -644,7 +682,8 @@ void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
     }
 }
 
-void HelixHeap_EnterChasingMode(HelixHeap *heap) {
+void HelixHeap_EnterChasingMode(HelixHeap *heap)
+    HELIX_EXCLUDES(heap->workerLock) {
     // On-demand burst: ensure all chasing worker threads exist outside STW.
     HelixHeap_EnsureWorkersForTask(heap, true);
     int availHelpers =
@@ -686,7 +725,8 @@ void HelixHeap_EnterChasingMode(HelixHeap *heap) {
     }
 }
 
-void HelixHeap_LeaveChasingMode(HelixHeap *heap) {
+void HelixHeap_LeaveChasingMode(HelixHeap *heap)
+    HELIX_EXCLUDES(heap->workerLock) {
     helix_mutex_lock(&heap->workerLock);
     if (atomic_load_explicit(&heap->stalledMutators, memory_order_acquire) ==
         0U) {
@@ -706,11 +746,11 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
                                    size_t workUnits) {
     switch (task) {
     case HELIX_TASK_OLD_EVAC_GROUP: {
-        // Each work unit is a 64 KiB chunk: require >= 4 chunks (256 KiB) and
-        // >= 256 KiB of live copy bytes per worker so sparse groups with < 256
-        // KiB of live data run on 1 thread with zero OS wakeup latency, and cap
-        // compact (<= 64 MiB) heaps to 4 homogeneous P-cores.
-        size_t chunkUnits = workUnits > 0U ? ((workUnits + 3U) / 4U) : 1U;
+        // Each work unit is a 64 KiB chunk: require >= 8 chunks (512 KiB) and
+        // >= 512 KiB of live copy bytes per worker so sparse compact groups run
+        // on 1-2 threads with zero condvar wakeup latency, and cap compact
+        // (<= 64 MiB) heaps to 4 homogeneous P-cores.
+        size_t chunkUnits = workUnits > 0U ? ((workUnits + 7U) / 8U) : 1U;
         size_t units = chunkUnits;
         int gIdx =
             atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
@@ -718,7 +758,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
             size_t liveBytes = heap->groupPlan.groups[gIdx].totalLiveBytes;
             size_t liveUnits =
                 liveBytes > 0U
-                    ? ((liveBytes + (256U * 1024U) - 1U) / (256U * 1024U))
+                    ? ((liveBytes + (512U * 1024U) - 1U) / (512U * 1024U))
                     : 1U;
             if (liveUnits < units) {
                 units = liveUnits;
@@ -727,8 +767,9 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         int t = clampUsefulThreads(units);
         size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
                            << heap->regionShift;
-        if (commBytes <= ((size_t)64U << 20) && t > 4) {
-            t = 4;
+        int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
+        if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
+            t = compactCap;
         }
         return t;
     }
@@ -830,10 +871,13 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         int t = clampUsefulThreads(units);
         size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
                            << heap->regionShift;
-        bool chasingNow =
-            atomic_load_explicit(&heap->chasingMode, memory_order_relaxed);
-        int compactCap =
-            (commBytes <= ((size_t)32U << 20) && !chasingNow) ? 2 : 4;
+        int compactCap = 4;
+        if (commBytes <= ((size_t)32U << 20)) {
+            compactCap = atomic_load_explicit(&heap->humongousRegionCount,
+                                              memory_order_relaxed) == 0U
+                             ? 2
+                             : 3;
+        }
         if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
             t = compactCap;
         }
@@ -860,10 +904,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         size_t markUnits =
             (commBytes + (4U * 1024U * 1024U) - 1U) / (4U * 1024U * 1024U);
         int t = clampUsefulThreads(markUnits);
-        bool chasingNow =
-            atomic_load_explicit(&heap->chasingMode, memory_order_relaxed);
-        int compactCap =
-            (commBytes <= ((size_t)32U << 20) && !chasingNow) ? 2 : 4;
+        int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
         if (task == HELIX_TASK_OLD_MARK && commBytes <= ((size_t)64U << 20) &&
             t > compactCap) {
             t = compactCap;
@@ -880,6 +921,9 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     }
     case HELIX_TASK_STW_SCAN_ROOTS:
     case HELIX_TASK_STW_TRACE_VT_STACKS:
+    case HELIX_TASK_STW_FINAL_MARK:
+    case HELIX_TASK_STW_RESCUE_PINNED:
+    case HELIX_TASK_STW_SCRUB_PINNED:
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Sequential liveBitmap + header-size sweep over OLD_LEAF regions with
@@ -917,6 +961,12 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwTraceVtStacks";
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
         return "OldAccountLeafBytes";
+    case HELIX_TASK_STW_FINAL_MARK:
+        return "StwFinalMark";
+    case HELIX_TASK_STW_RESCUE_PINNED:
+        return "StwRescuePinned";
+    case HELIX_TASK_STW_SCRUB_PINNED:
+        return "StwScrubPinned";
     default:
         return "Other";
     }
@@ -940,8 +990,9 @@ static uint64_t helix_minWorkForSkewCheck(HelixWorkerTask task, int workers) {
     case HELIX_TASK_RECLAIM_REGIONS:
         return p * 8ULL;
     case HELIX_TASK_STW_SCAN_ROOTS:
-    case HELIX_TASK_STW_TRACE_VT_STACKS:
         return p * 32ULL;
+    case HELIX_TASK_STW_TRACE_VT_STACKS:
+        return p * 128ULL;
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
         return p * 8ULL;
     default:
@@ -1052,11 +1103,11 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
         return;
     }
 
+    uint64_t minBytes = helix_minBytesForSkewCheck(heap, task, workers);
     uint32_t workIF = helix_computeImbalancePermille(
         workers, maxWork, totalWork, helix_minWorkForSkewCheck(task, workers));
-    uint32_t bytesIF = helix_computeImbalancePermille(
-        workers, maxBytes, totalBytes,
-        helix_minBytesForSkewCheck(heap, task, workers));
+    uint32_t bytesIF =
+        helix_computeImbalancePermille(workers, maxBytes, totalBytes, minBytes);
 
     atomic_store_explicit(&rep->lastWorkTotal, totalWork, memory_order_release);
     atomic_store_explicit(&rep->lastBytesTotal, totalBytes,
@@ -1070,9 +1121,23 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
     atomic_store_explicit(&rep->lastWorkImbalancePermille, workIF,
                           memory_order_release);
 
+    // For mark tasks (`OLD_MARK` / `FULL_MARK`), require `totalBytes >=
+    // minBytes` before firing on `workIF` so a single tiny root chunk (~24 KiB)
+    // never emits a spurious 1-worker skew alarm while genuine >= 1 MiB mark
+    // skews still warn on both `workIF` and `bytesIF`.
+    // Similarly, for `STW_SCAN_ROOTS` / `STW_TRACE_VT_STACKS`, O(1) zero-byte
+    // dormant-VT skipping finishes 500+ entries in ~1-8 us before OS helper
+    // wakeup; only warn on `workIF` when substantial root/stack bytes
+    // (>= 64 KiB/worker) were actually scanned.
+    bool warnWorkIF =
+        (workIF > 2500U && task != HELIX_TASK_YOUNG_EVAC &&
+         ((task != HELIX_TASK_OLD_MARK && task != HELIX_TASK_FULL_MARK) ||
+          totalBytes >= minBytes) &&
+         ((task != HELIX_TASK_STW_SCAN_ROOTS &&
+           task != HELIX_TASK_STW_TRACE_VT_STACKS) ||
+          totalBytes >= ((uint64_t)workers * 64ULL * 1024ULL)));
     if (UNLIKELY(!wasPreempted && !midTaskChasingBoost &&
-                 (bytesIF > 2500U ||
-                  (task != HELIX_TASK_YOUNG_EVAC && workIF > 2500U)))) {
+                 (bytesIF > 2500U || warnWorkIF))) {
         if (outWarn != NULL) {
             outWarn->pending = true;
             outWarn->task = task;
@@ -1184,7 +1249,10 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     heap->maxTargetWorkersForTask = maxBgForTask;
     heap->runningWorkersForTask = 0;
     heap->completedWorkersForTask = 0;
+    atomic_store_explicit(&heap->runningWorkersHint, 0, memory_order_relaxed);
     heap->taskEpoch++;
+    atomic_store_explicit(&heap->workerSignalEpoch, heap->taskEpoch,
+                          memory_order_release);
     helix_cond_broadcast(&heap->workerWakeCond);
     helix_mutex_unlock(&heap->workerLock);
 
@@ -1281,11 +1349,32 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
     heap->maxTargetWorkersForTask = bgWorkers;
     heap->runningWorkersForTask = 0;
     heap->completedWorkersForTask = 0;
+    atomic_store_explicit(&heap->runningWorkersHint, 0, memory_order_relaxed);
     heap->taskEpoch++;
+    atomic_store_explicit(&heap->workerSignalEpoch, heap->taskEpoch,
+                          memory_order_release);
     helix_cond_broadcast(&heap->workerWakeCond);
     helix_mutex_unlock(&heap->workerLock);
 
     HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR, task);
+
+    // Bounded spin-join outside workerLock so sub-30us STW helper completions
+    // join immediately without kernel condvar wakeup latency.
+    if (atomic_load_explicit(&heap->runningWorkersHint, memory_order_acquire) >
+        0) {
+        uint64_t joinStartNs = Time_current_nanos();
+        for (uint32_t iter = 0U; iter < HELIX_STW_JOIN_SPIN_MAX_ITERS; iter++) {
+            if (atomic_load_explicit(&heap->runningWorkersHint,
+                                     memory_order_acquire) == 0) {
+                break;
+            }
+            if ((iter & 63U) == 63U && (Time_current_nanos() - joinStartNs) >=
+                                           HELIX_STW_JOIN_SPIN_NS) {
+                break;
+            }
+            Helix_CpuPause();
+        }
+    }
 
     helix_mutex_lock(&heap->workerLock);
     while (heap->runningWorkersForTask > 0) {
@@ -1370,14 +1459,8 @@ static bool tryLockDispatchForYoung(HelixHeap *heap) {
                 return false;
             }
             // Safepoint-friendly wait outside all locks so a Managed mutator
-            // never inflates TTSP for a concurrent STW handshake.
-            MutatorThread *self = currentMutatorThread;
-            if (self != NULL && currentThreadInfo.isInitialized &&
-                atomic_load_explicit(&self->state, memory_order_relaxed) ==
-                    GC_MutatorThreadState_Managed) {
-                scalanative_GC_yield();
-            }
-            thread_yield();
+            // never inflates TTSP while waiting for a concurrent STW handshake.
+            HelixMutator_SafeYieldBackoff(currentMutatorThread != NULL);
         } else {
             Helix_CpuPause();
         }

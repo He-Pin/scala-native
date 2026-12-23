@@ -415,6 +415,9 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
         if (st == HELIX_REGION_HUMONGOUS_START) {
             uintptr_t base =
                 HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            if (atomic_load_explicit(&r->top, memory_order_acquire) <= base) {
+                continue;
+            }
             visitObjectPreciseSlots(heap, (Object *)base, true,
                                     fullUpdateSlotVisitor, NULL);
         } else if (st != HELIX_REGION_HUMONGOUS_CONT) {
@@ -445,8 +448,11 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
             }
         }
     }
-    helix_updateWeakRefsAfterGroupEvacSTW(heap);
-    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, false);
+    const uint8_t fullPinMask =
+        (uint8_t)(HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+    helix_updateWeakRefsAfterGroupEvacSTW(heap, fullPinMask);
+    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, true,
+                                          fullPinMask);
 }
 
 static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
@@ -520,10 +526,20 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
         atomic_store_explicit(&r->tams, top, memory_order_relaxed);
         atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
-        HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT);
+        HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT |
+                                     HELIX_REGION_FLAG_HAS_FORWARDED);
         HelixRegion_SetCyclePinned(r, false);
         heap->csetTable[i] = HELIX_CSET_NONE;
     }
+    atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->activeOldGroupToSpaceReserve, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngAssistOpen, false, memory_order_release);
+    atomic_store_explicit(&heap->oldMarkAssistOpen, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->oldEvacAssistOpen, false,
+                          memory_order_release);
     atomic_store_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
                           HELIX_EVAC_NORMAL, memory_order_release);
     atomic_store_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_OLD],
@@ -582,6 +598,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         if (st == HELIX_REGION_HUMONGOUS_START) {
             uintptr_t base =
                 HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            if (atomic_load_explicit(&r->top, memory_order_acquire) <= base) {
+                continue;
+            }
             if (!HelixBitmap_Test(&heap->liveBitmap,
                                   HelixHeap_GranuleIndex(heap, base))) {
                 HelixHeap_FreeHumongous(heap, i);

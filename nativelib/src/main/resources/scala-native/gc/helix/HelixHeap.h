@@ -84,7 +84,10 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_STW_SCAN_ROOTS = 13,
     HELIX_TASK_STW_TRACE_VT_STACKS = 14,
     HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES = 15,
-    HELIX_TASK_COUNT = 16
+    HELIX_TASK_STW_FINAL_MARK = 16,
+    HELIX_TASK_STW_RESCUE_PINNED = 17,
+    HELIX_TASK_STW_SCRUB_PINNED = 18,
+    HELIX_TASK_COUNT = 19
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -152,18 +155,23 @@ typedef struct HelixEvacCopierStripe {
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int_fast32_t count;
 } HelixEvacCopierStripe;
 
+#define HELIX_POOL_CLASS_MUTATOR_YOUNG 0U
+#define HELIX_POOL_CLASS_GC_COPY 1U
+
 // Contention-adaptive striped active region pool (Netty MagazineGroup +
 // jemalloc shard-selection hybrid):
 // - Starts at stripeCount = 1 (zero fragmentation on ultra-small embedded
 //   heaps, single-core targets, or low-concurrency workloads).
-// - On multi-core heaps with >= 64 committed regions, accumulated CAS retries
-//   on r->top automatically expand stripes 1 -> 2 -> 4 (power of 2) so
-//   carrier threads and GC workers stop contending on one cache line.
+// - Mutator Young pool scales 1 -> 2 -> 4 -> 8 -> 16 with heap size under CAS
+//   contention; GC Copy pools stay compact (1 stripe < 512 MiB, 2 < 4 GiB,
+//   4 < 16 GiB, 8 >= 16 GiB) so small heaps never fragment across half-empty
+//   Survivor/Old/Old-Leaf regions.
 typedef struct HelixActiveRegionPool {
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t)
         slots[HELIX_ACTIVE_REGION_STRIPES];
     _Atomic(uint32_t) stripeCount;
     _Atomic(uint32_t) contentionCounter;
+    uint32_t poolClass;
 } HelixActiveRegionPool;
 
 _Static_assert(
@@ -446,22 +454,44 @@ typedef struct HelixHeap {
     // growth outside Young GC so mid-cycle unpins re-probe promptly), plus
     // whether Survivor AllocCopy fell back to Old during the active Young GC.
     _Atomic(uint32_t) lastYoungPinnedRegions;
-    // Dynamic To-Space region reserve published inside Init-Young STW (on
-    // fixed-cap / at-max heaps) and cleared at Finish-Young / Full STW so
-    // concurrent mutators cannot steal the To-Space headroom already committed
-    // to an in-flight Young CSet and trigger evacuation aborts / rescue STWs.
+    // Dynamic To-Space region reserves published inside Init-Young / Init-Group
+    // STWs (on fixed-cap / at-max heaps) and cleared at Finish-Young /
+    // Finish-Group / Full STW so concurrent mutators cannot steal committed
+    // To-Space headroom and trigger evacuation aborts / rescue STWs.
     _Atomic(uint32_t) activeYoungToSpaceReserve;
+    _Atomic(uint32_t) activeOldGroupToSpaceReserve;
     atomic_bool youngFallbackPromoted;
+    // Bounded microsecond mutator assist phase gates, in-flight counters, &
+    // CPU leaky bucket (implemented in HelixAssist.c; closed & drained
+    // strictly before STW / cursor-reset transitions).
+    atomic_bool youngAssistOpen;
+    atomic_bool oldMarkAssistOpen;
+    atomic_bool oldEvacAssistOpen;
+    // Cache-line isolated mutable concurrent assist atomics (prevent false
+    // sharing with read-mostly reserves / `*AssistOpen` gates above and
+    // `specialObjectsLock` below).
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int youngAssistInFlight;
+    atomic_int oldMarkAssistInFlight;
+    atomic_int oldEvacAssistInFlight;
+    // Packed 10 ms sliding-window CPU leaky-bucket state:
+    // high 32 bits = window epoch (`nowNs / 10_000_000`),
+    // low 32 bits  = accumulated assist time in 100 ns ticks (single-CAS
+    // rollover eliminates cross-window clobber races).
+    atomic_uint_fast64_t assistWindowState;
+    atomic_uint_fast64_t assistSliceCount;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
     // tracked so minor cycles always scan old blob arrays / tracers.
-    mutex_t specialObjectsLock;
+    _Alignas(HELIX_CACHE_LINE_SIZE) mutex_t specialObjectsLock;
     HelixSpecialEntry *specialObjects;
     size_t specialObjectCount;
     size_t specialObjectCap;
-    // Ephemeral STW parallel root-stealing / VT-tracing state pointer (set
-    // strictly inside STW around `HelixHeap_RunStwParallelTask`, NULL idle).
+    // Ephemeral STW parallel root-stealing / VT-tracing / rescue state pointers
+    // (set strictly inside STW around `HelixHeap_RunStwParallelTask`, NULL
+    // idle).
     _Atomic(void *) stwRootScanState;
+    _Atomic(void *) stwRescueState;
+    bool stwFinalMarkAllowTracer;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
     atomic_uint_fast64_t lastOldFinalMarkVtSkipped;
     atomic_uint_fast32_t lastStwRootWorkers;
@@ -497,6 +527,12 @@ typedef struct HelixHeap {
     int runningWorkersForTask;
     int completedWorkersForTask;
     atomic_bool taskHasHelpers;
+    // Cache-line isolated OWST spin-park wake signal & active-worker hint:
+    // workers briefly spin on `workerSignalEpoch` between consecutive GC phases
+    // (~50 us) to wake in ~0.5 us instead of ~200 us OS condvar latency, while
+    // dropping to 0% CPU on idle via `workerWakeCond`.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t workerSignalEpoch;
+    atomic_int runningWorkersHint;
     HelixWorkerSlot workerSlots[HELIX_MAX_GC_THREADS];
     thread_t workerThreads[HELIX_MAX_GC_THREADS];
     // Dual-domain cache-line-striped TryInstallForwarding presence counters
@@ -710,6 +746,12 @@ static inline void HelixActivePool_Init(HelixActiveRegionPool *pool) {
     }
     atomic_init(&pool->stripeCount, 1U);
     atomic_init(&pool->contentionCounter, 0U);
+    pool->poolClass = HELIX_POOL_CLASS_MUTATOR_YOUNG;
+}
+
+static inline void HelixActivePool_InitCopy(HelixActiveRegionPool *pool) {
+    HelixActivePool_Init(pool);
+    pool->poolClass = HELIX_POOL_CLASS_GC_COPY;
 }
 
 static inline void HelixActivePool_ResetSlots(HelixActiveRegionPool *pool) {
@@ -818,20 +860,28 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint64_t commBytes = (uint64_t)committed << heap->regionShift;
     // Adaptive multi-tier busy-region stripe ceiling:
-    // - <= 32 MiB: 1 stripe (zero small-heap fragmentation / reserve waste)
-    // - 64 MiB (>= 64 regions): 2 stripes
-    // - 128..512 MiB (>= 128 regions): 4 stripes
-    // - 1..2 GiB (>= 256 regions): 8 stripes
-    // - >= 4 GiB (>= 512 regions): 16 stripes
+    // Mutator Young pool scales up to 16 stripes for high-core-count carriers;
+    // GC Copy pools (Survivor / Old / Old-Leaf) stay compact on < 512 MiB heaps
+    // (1 stripe) to eliminate small-heap fragmentation across copy pools.
     uint32_t maxAllowed = 1U;
-    if (commBytes >= (4ULL << 30) && committed >= 512U) {
-        maxAllowed = 16U;
-    } else if (commBytes >= (1ULL << 30) && committed >= 256U) {
-        maxAllowed = 8U;
-    } else if (commBytes >= (128ULL << 20) && committed >= 128U) {
-        maxAllowed = 4U;
-    } else if (commBytes > (32ULL << 20) && committed >= 64U) {
-        maxAllowed = 2U;
+    if (pool->poolClass == HELIX_POOL_CLASS_GC_COPY) {
+        if (commBytes >= (16ULL << 30) && committed >= 1024U) {
+            maxAllowed = 8U;
+        } else if (commBytes >= (4ULL << 30) && committed >= 512U) {
+            maxAllowed = 4U;
+        } else if (commBytes >= (512ULL << 20) && committed >= 256U) {
+            maxAllowed = 2U;
+        }
+    } else {
+        if (commBytes >= (4ULL << 30) && committed >= 512U) {
+            maxAllowed = 16U;
+        } else if (commBytes >= (1ULL << 30) && committed >= 256U) {
+            maxAllowed = 8U;
+        } else if (commBytes >= (128ULL << 20) && committed >= 128U) {
+            maxAllowed = 4U;
+        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+            maxAllowed = 2U;
+        }
     }
     if (maxAllowed > HELIX_ACTIVE_REGION_STRIPES) {
         maxAllowed = HELIX_ACTIVE_REGION_STRIPES;
@@ -918,7 +968,10 @@ HelixHeap_EffectiveMutatorMinFree(const HelixHeap *heap) {
     uint32_t base = HelixHeap_MinFreeReserveRegions(heap);
     uint32_t youngRes = atomic_load_explicit(&heap->activeYoungToSpaceReserve,
                                              memory_order_acquire);
-    return youngRes > base ? youngRes : base;
+    uint32_t oldRes = atomic_load_explicit(&heap->activeOldGroupToSpaceReserve,
+                                           memory_order_acquire);
+    uint32_t activeRes = youngRes + oldRes;
+    return activeRes > base ? activeRes : base;
 }
 
 static inline size_t HelixHeap_CommittedCards(const HelixHeap *heap) {

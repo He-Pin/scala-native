@@ -183,11 +183,24 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         return;
     }
 
+    // Per-group live-byte cap on >= 2 GiB heaps (HELIX_OLD_GROUP_MAX_LIVE_BYTES
+    // = 256 MiB): strictly enforced on EVERY group (0..maxGroups-1) so no final
+    // group can ever absorb multi-GiB live tails and breach < 1 ms STW; if
+    // total fragmented live data exceeds maxGroups * 256 MiB (8 GiB), the
+    // sparsest, highest-reclaim-yield regions are compacted in this cycle and
+    // remaining denser regions wait cleanly for the next Old GC cycle.
+    // Forward progress is always guaranteed when `group->count == 0` even if a
+    // single region exceeds `groupLiveCap`.
+    const size_t totalHeapBytes = (size_t)regionCount * regionSize;
+    const size_t groupLiveCap =
+        (totalHeapBytes >= ((size_t)2U << 30) && maxGroups >= 4U)
+            ? HELIX_OLD_GROUP_MAX_LIVE_BYTES
+            : SIZE_MAX;
+
     // Lines 10-37: Partition tracked regions into collection groups.
     uint32_t cursor = 0;
     uint32_t groupSize = 0;
     int64_t simulatedFreeBytes = (int64_t)estimatedFreeBytes;
-    bool needHandOverHandScale = false;
 
     while (cursor < trackedCount && plan->groupCount < maxGroups) {
         HelixGroup *group = &plan->groups[plan->groupCount];
@@ -199,6 +212,10 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             int64_t remainingFree = (int64_t)estimatedFreeBytes;
             while (cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor];
+                if (group->count > 0 &&
+                    group->totalLiveBytes + entry.liveBytes > groupLiveCap) {
+                    break;
+                }
                 int64_t nextFree = remainingFree - (int64_t)entry.liveBytes;
                 if (nextFree < 0) {
                     // If even the lightest region exceeds remainingFree and
@@ -224,24 +241,15 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             if (groupSize == 0) {
                 break;
             }
-            needHandOverHandScale =
-                ((uint64_t)groupSize * (uint64_t)maxGroups < trackedCount);
             simulatedFreeBytes =
                 remainingFree + (int64_t)group->count * (int64_t)regionSize;
-        } else if (!needHandOverHandScale) {
-            // Lines 25-31: Fixed group_size covers all tracked regions within
-            // maxGroups.
-            while (group->count < groupSize && cursor < trackedCount) {
-                TrackedRegionEntry entry = tracked[cursor++];
-                HelixGroup_Add(group, entry.id, entry.liveBytes);
-                atomic_store_explicit(&input->regions[entry.id].groupId,
-                                      (int8_t)plan->groupCount,
-                                      memory_order_release);
-            }
         } else {
-            // Hand-over-hand expansion when initial free regions were tight:
-            // each finished group replenishes simulatedFreeBytes so subsequent
-            // groups scale up and compact all fragmented regions in 1 cycle.
+            // Unified hand-over-hand group construction: dynamically recompute
+            // `targetCount` from remaining tracked regions and `groupsLeft`
+            // while respecting BOTH `simulatedFreeBytes` and `groupLiveCap`.
+            // Avoids fixed-`groupSize` under-selection on bimodal sparse+dense
+            // heaps and enforces `groupLiveCap` on every group through the
+            // final group.
             uint32_t groupsLeft = maxGroups - plan->groupCount;
             uint32_t remRegions = trackedCount - cursor;
             uint32_t targetCount = (remRegions + groupsLeft - 1U) / groupsLeft;
@@ -251,7 +259,8 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             while (group->count < targetCount && cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor];
                 if (group->count > 0 &&
-                    remainingFree < (int64_t)entry.liveBytes) {
+                    (remainingFree < (int64_t)entry.liveBytes ||
+                     group->totalLiveBytes + entry.liveBytes > groupLiveCap)) {
                     break;
                 }
                 remainingFree -= (int64_t)entry.liveBytes;

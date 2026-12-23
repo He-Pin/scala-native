@@ -44,17 +44,31 @@ static void parkOldMarkWorker(HelixHeap *heap, HelixLocalStack *stack,
     helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
-void helix_pauseOldMarkWorkers(HelixHeap *heap) {
+void helix_pauseOldMarkWorkers(HelixHeap *heap)
+    HELIX_EXCLUDES(heap->oldMarkPauseLock) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, true,
-                          memory_order_release);
+                          memory_order_seq_cst);
     while (heap->oldMarkPausedWorkers < heap->oldMarkActiveWorkers) {
         helix_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
     }
     helix_mutex_unlock(&heap->oldMarkPauseLock);
+    // Drain any in-flight bounded mutator OldMark assist slice (~15 us max)
+    // before preRewriteOldQueueOutsideSTW inspects Old Mark queues.
+    uint32_t spins = 0U;
+    while (atomic_load_explicit(&heap->oldMarkAssistInFlight,
+                                memory_order_seq_cst) > 0) {
+        if (spins < 256U) {
+            spins++;
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
+    }
 }
 
-void helix_resumeOldMarkWorkers(HelixHeap *heap) {
+void helix_resumeOldMarkWorkers(HelixHeap *heap)
+    HELIX_EXCLUDES(heap->oldMarkPauseLock) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
                           memory_order_release);
@@ -799,6 +813,9 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     uint32_t localSpansSwept = 0U;
 
     for (;;) {
+        if (isConcurrent) {
+            HelixSynchronizer_YieldIfStopPending();
+        }
         if (isConcurrent &&
             UNLIKELY(atomic_load_explicit(&heap->oldMarkPauseRequested,
                                           memory_order_acquire))) {
@@ -1021,7 +1038,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
             }
             localStallSpins++;
             if (isConcurrent && (localStallSpins & 255U) == 255U) {
-                thread_yield();
+                Helix_MicroYield();
             } else {
                 Helix_CpuPause();
             }
@@ -1196,7 +1213,7 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             st.specialCount = count;
             atomic_init(&st.specialCursor, 0U);
             atomic_init(&st.vtSkipped, 0ULL);
-            size_t workUnits = (count + 15U) / 16U;
+            size_t workUnits = (count + 127U) / 128U;
             atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
                                   memory_order_release);
             HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_TRACE_VT_STACKS,
@@ -1214,11 +1231,34 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
             !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue)) {
             progress = true;
-            helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, recordCRDT,
-                                /*allowObjectTracer=*/true,
-                                /*pinConservative=*/false,
-                                /*isConcurrent=*/false,
-                                /*isParallel=*/false);
+            if (recordCRDT) {
+                size_t qUnits =
+                    HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
+                    HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) +
+                    HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) +
+                    HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
+                if (qUnits >= 8U &&
+                    atomic_load_explicit(&heap->totalWorkerCount,
+                                         memory_order_acquire) > 0) {
+                    atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                                          memory_order_release);
+                    HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+                    HelixHeap_RunStwParallelTask(
+                        heap, HELIX_TASK_STW_FINAL_MARK, qUnits, false);
+                } else {
+                    helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, true,
+                                        /*allowObjectTracer=*/true,
+                                        /*pinConservative=*/false,
+                                        /*isConcurrent=*/false,
+                                        /*isParallel=*/false);
+                }
+            } else {
+                helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, false,
+                                    /*allowObjectTracer=*/true,
+                                    /*pinConservative=*/false,
+                                    /*isConcurrent=*/false,
+                                    /*isParallel=*/false);
+            }
         }
     }
     atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, firstPassSkipped,
@@ -1267,7 +1307,13 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
     uint64_t localRegions = 0ULL;
     uint64_t localBytes = 0ULL;
 
+    bool isConcurrentPhase =
+        (atomic_load_explicit(&heap->phase, memory_order_relaxed) !=
+         HELIX_PHASE_FULL_STW);
     for (;;) {
+        if (isConcurrentPhase) {
+            HelixSynchronizer_YieldIfStopPending();
+        }
         size_t rIdx = atomic_fetch_add_explicit(&heap->taskCursor, 1U,
                                                 memory_order_relaxed);
         if (rIdx >= (size_t)committed) {
@@ -1490,6 +1536,7 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
     // progression + lock-free `HelixFj_TryStealHalf` bisection of dense
     // Old / Humongous regions across idle sibling cores).
     for (;;) {
+        HelixSynchronizer_YieldIfStopPending();
         uint32_t qUnit = 0U;
         if (useForkJoin && HelixFj_ClaimOwn(&heap->fjPool, workerId, &qUnit)) {
             processBuildRSetQuantum(heap, qUnit, cardsPerRegionShift,
@@ -1585,11 +1632,24 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
             continue;
         }
 
-        // Claim up to 8 Fine-Gear quanta (512 cards = 256 KiB) in 1 coarse CAS
-        // when ForkJoin is enabled: fans out immediately across all cores at
-        // t = 0 on multi-MB regions while cutting cursor CASes 8x and letting
-        // idle peers halve any busy slice down to 64-card (32 KiB) quanta.
-        size_t maxClaim = useForkJoin ? (size_t)512U : HELIX_CARD_FINE_BATCH;
+        // Adaptive ForkJoin Claim: scale with committed card span and cap at
+        // half a region on small/medium heaps to avoid single-worker region
+        // hoarding while cutting cursor CASes up to 4x on multi-GB heaps.
+        size_t maxClaim = HELIX_CARD_FINE_BATCH;
+        if (useForkJoin) {
+            if (heap->regionSize >= ((size_t)4U << 20)) {
+                maxClaim = (size_t)256U;
+            } else if (heap->regionSize >= ((size_t)1U << 20)) {
+                maxClaim = (size_t)128U;
+            }
+            if (cardsPerRegion >= 2U * HELIX_CARD_FINE_BATCH &&
+                maxClaim > (cardsPerRegion >> 1)) {
+                maxClaim = cardsPerRegion >> 1;
+            }
+            if (maxClaim < HELIX_CARD_FINE_BATCH) {
+                maxClaim = HELIX_CARD_FINE_BATCH;
+            }
+        }
         size_t claimEnd = cur + maxClaim;
         if (claimEnd > activeEnd)
             claimEnd = activeEnd;

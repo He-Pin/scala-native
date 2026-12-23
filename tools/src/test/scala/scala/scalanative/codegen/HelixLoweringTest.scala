@@ -1582,15 +1582,15 @@ class HelixLoweringTest extends CodeGenSpec {
           case _ => false
         }
         assertTrue(
-          "Compressed nullable load must test `enc == 0` BEFORE loading heapDecodeBase",
+          "Compressed nullable load compared against null must test `enc == 0` BEFORE loading heapDecodeBase",
           encZeroCmpIdx >= 0 && firstHeapBaseElemIdx > encZeroCmpIdx
         )
 
         val twoFieldsInsts =
           mainMethod(optDefns, "readTwoFieldsTagSum", Seq(leafTy, nir.Type.Int))
         assertEquals(
-          "Two safepoint-free compressed heap loads must share 1 cached heapDecodeBase load",
-          1,
+          "Compressed heap loads must reload heapDecodeBase from L1-hot HelixBarrierState instead of pinning a callee-saved spill register across ops",
+          2,
           countStateFieldLoads(twoFieldsInsts, HeapDecodeBaseIdx)
         )
         assertFalse(
@@ -1603,6 +1603,18 @@ class HelixLoweringTest extends CodeGenSpec {
         assertFalse(
           "Encoding a freshly allocated object before any safepoint must elide pin_ref_reg",
           hasHelixCallIn(storeFreshInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+        assertFalse(
+          "Encoding a provably non-null fresh allocation must elide the `addr != 0` null mask",
+          storeFreshInsts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(nir.Comp.Ine, nir.Type.Size, _, nir.Val.Size(0)),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
         )
 
         val copyChildInsts = mainMethod(

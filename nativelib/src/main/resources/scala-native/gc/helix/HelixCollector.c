@@ -3,10 +3,22 @@
 
 #include "HelixCollectorInternal.h"
 
-// Per-worker thread-local PLABs for GC worker evacuation.
-SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer,
-                       workerYoungPlab, {0, 0, 0, UINT32_MAX, 0});
-#define workerYoungPlab SN_THREAD_LOCAL(workerYoungPlab)
+// Per-worker thread-local PLABs for GC worker evacuation (per-age Young
+// Survivor PLABs prevent age-0 <-> age-1+ eviction ping-pong).
+_Static_assert(HELIX_MAX_PROMOTION_AGE == 8U,
+               "Update workerYoungPlabs static initializer if "
+               "HELIX_MAX_PROMOTION_AGE changes");
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixYoungPlabSet,
+                       workerYoungPlabs,
+                       {.byAge = {{0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0},
+                                  {0, 0, 0, UINT32_MAX, 0}}});
+#define workerYoungPlabs SN_THREAD_LOCAL(workerYoungPlabs)
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer, workerOldPlab,
                        {0, 0, 0, UINT32_MAX, 0});
 #define workerOldPlab SN_THREAD_LOCAL(workerOldPlab)
@@ -14,8 +26,8 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer,
                        workerOldLeafPlab, {0, 0, 0, UINT32_MAX, 0});
 #define workerOldLeafPlab SN_THREAD_LOCAL(workerOldLeafPlab)
 
-HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void) {
-    return &workerYoungPlab;
+HELIX_INTERNAL HelixYoungPlabSet *helixWorkerYoungPlabs(void) {
+    return &workerYoungPlabs;
 }
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldPlab(void) {
     return &workerOldPlab;
@@ -25,7 +37,9 @@ HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldLeafPlab(void) {
 }
 
 void helix_resetWorkerPlabs(HelixHeap *heap) {
-    HelixHeap_RetirePlab(heap, &workerYoungPlab);
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        HelixHeap_RetirePlab(heap, &workerYoungPlabs.byAge[a]);
+    }
     HelixHeap_RetirePlab(heap, &workerOldPlab);
     HelixHeap_RetirePlab(heap, &workerOldLeafPlab);
 }
@@ -40,8 +54,9 @@ bool helix_shouldDeferReferenceKind(HelixHeap *heap, int32_t refKind) {
     return true; // Weak or Phantom
 }
 
-static INLINE atomic_int_fast32_t *helixCurrentEvacStripe(HelixHeap *heap,
-                                                          uint32_t evacDomain) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static inline INLINE atomic_int_fast32_t *
+helixCurrentEvacStripe(HelixHeap *heap, uint32_t evacDomain) {
     // Hash stack address onto one of 64 cache-line-isolated stripes per
     // evacuation domain (works identically for mutator threads, GC workers,
     // and STW with zero TLS, vDSO, or rwlock overhead per copied object).
@@ -49,6 +64,7 @@ static INLINE atomic_int_fast32_t *helixCurrentEvacStripe(HelixHeap *heap,
     size_t idx = (size_t)HelixHeap_SelectEvacStripe(sp);
     return &heap->evacCopierStripes[evacDomain][idx].count;
 }
+#endif
 
 static NOINLINE void triggerEvacAbortQuiesce(HelixHeap *heap,
                                              uint32_t evacDomain) {
@@ -65,10 +81,15 @@ static NOINLINE void triggerEvacAbortQuiesce(HelixHeap *heap,
         // 3-instruction TryInstallForwarding critical section to finish
         // (~10ns).
         for (uint32_t i = 0; i < HELIX_EVAC_COPIER_STRIPES; i++) {
+            uint32_t spins = 0U;
             while (atomic_load_explicit(
                        &heap->evacCopierStripes[evacDomain][i].count,
                        memory_order_seq_cst) != 0) {
-                thread_yield();
+                if (++spins < 256U) {
+                    Helix_CpuPause();
+                } else {
+                    Helix_MicroYield();
+                }
             }
         }
         atomic_store_explicit(&heap->evacAbortState[evacDomain],
@@ -85,9 +106,14 @@ static NOINLINE Object *handleEvacAbortReturn(HelixHeap *heap,
     // quiesced so if any sibling thread forwarded `obj` just before abort, we
     // observe and return `fwd` instead of exposing a forwarded shell whose
     // header helix_scrubForwardedShellsInPinnedRegionSTW will zero at STW.
+    uint32_t abortSpins = 0U;
     while (atomic_load_explicit(&heap->evacAbortState[evacDomain],
                                 memory_order_acquire) == HELIX_EVAC_ABORTING) {
-        thread_yield();
+        if (++abortSpins < 256U) {
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
     }
     uintptr_t finalH = HelixObject_LoadHeaderAcquire(obj);
     if (HelixObject_IsForwardedWord(finalH)) {
@@ -100,12 +126,12 @@ static NOINLINE Object *handleEvacAbortReturn(HelixHeap *heap,
     return obj;
 }
 
-HELIX_INTERNAL Object *
-helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
-                         HelixAllocBuffer *youngPlab, HelixAllocBuffer *oldPlab,
-                         HelixAllocBuffer *oldLeafPlab, YoungSlotCtx *youngCtx,
-                         bool inOldPhase4EvacWorker, bool verifiedObjectStart,
-                         bool *outWonCopy) {
+static Object *
+evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
+                   HelixAllocBuffer *singleYoungPlab, HelixAllocBuffer *oldPlab,
+                   HelixAllocBuffer *oldLeafPlab, YoungSlotCtx *youngCtx,
+                   bool inOldPhase4EvacWorker, bool verifiedObjectStart,
+                   bool *outWonCopy) {
     if (outWonCopy != NULL)
         *outWonCopy = false;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
@@ -181,6 +207,15 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
     HelixAllocBuffer *chosenPlab = NULL;
     bool useLeafTarget = false;
 
+    const bool canRouteLeaf =
+        pointerFree && (oldLeafPlab != NULL || oldPlab == NULL) &&
+        ((oldLeafPlab != NULL && oldLeafPlab->regionId != UINT32_MAX) ||
+         atomic_load_explicit(&heap->activeOldLeafCopyPool.slots[0],
+                              memory_order_relaxed) != UINT32_MAX ||
+         HelixHeap_CommittedRegions(heap) < heap->maxRegions ||
+         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed) >
+             HelixHeap_MinFreeReserveRegions(heap) + 4U);
+
     if (csetTag == HELIX_CSET_YOUNG) {
         uint8_t promoAge = atomic_load_explicit(&heap->tenuringThreshold,
                                                 memory_order_relaxed);
@@ -189,17 +224,22 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                                     1U);
         if (nextAge >= promoAge) {
             targetState = HELIX_REGION_OLD;
-            useLeafTarget =
-                pointerFree && (oldLeafPlab != NULL || oldPlab == NULL);
+            useLeafTarget = canRouteLeaf;
             chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
         } else {
             targetState = HELIX_REGION_YOUNG_SURVIVOR;
             targetAge = nextAge;
-            chosenPlab = youngPlab;
+            if (youngPlabs != NULL && targetAge < HELIX_MAX_PROMOTION_AGE) {
+                chosenPlab = &youngPlabs->byAge[targetAge];
+            } else if (youngPlabs != NULL) {
+                chosenPlab = &youngPlabs->byAge[0];
+            } else {
+                chosenPlab = singleYoungPlab;
+            }
         }
     } else {
         targetState = HELIX_REGION_OLD;
-        useLeafTarget = pointerFree && (oldLeafPlab != NULL || oldPlab == NULL);
+        useLeafTarget = canRouteLeaf;
         chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
     }
 
@@ -212,7 +252,7 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                               memory_order_relaxed);
         targetState = HELIX_REGION_OLD;
         targetAge = 0;
-        useLeafTarget = pointerFree && (oldLeafPlab != NULL || oldPlab == NULL);
+        useLeafTarget = canRouteLeaf;
         chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
         copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0, size,
                                         true, useLeafTarget);
@@ -249,6 +289,11 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
     // Note: `HelixObject_TryInstallForwarding` uses `memory_order_acq_rel` CAS
     // (and under MT is preceded by `seq_cst` `evacStripe` RMW), providing full
     // release publication for the copied body without a redundant `dmb ish`.
+
+    // Stamp `HELIX_REGION_FLAG_HAS_FORWARDED` conservatively BEFORE
+    // `TryInstallForwarding` so `(obj->header & 0x3) == 0x3 => HAS_FORWARDED`
+    // holds at every CPU cycle with zero window (even across async fork()).
+    HelixRegion_SetFlag(srcRegion, HELIX_REGION_FLAG_HAS_FORWARDED);
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_int_fast32_t *evacStripe = helixCurrentEvacStripe(heap, evacDomain);
@@ -487,26 +532,36 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
     }
 }
 
+HELIX_INTERNAL Object *helix_evacuateObjectImpl(
+    HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
+    HelixAllocBuffer *oldPlab, HelixAllocBuffer *oldLeafPlab,
+    YoungSlotCtx *youngCtx, bool inOldPhase4EvacWorker,
+    bool verifiedObjectStart, bool *outWonCopy) {
+    return evacuateObjectCore(heap, obj, youngPlabs, NULL, oldPlab, oldLeafPlab,
+                              youngCtx, inOldPhase4EvacWorker,
+                              verifiedObjectStart, outWonCopy);
+}
+
 Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab) {
-    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, NULL,
-                                    false, false, NULL);
+    return evacuateObjectCore(heap, obj, NULL, youngPlab, oldPlab, NULL, NULL,
+                              false, false, NULL);
 }
 
 Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
                                               HelixAllocBuffer *youngPlab,
                                               HelixAllocBuffer *oldPlab) {
-    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, NULL,
-                                    false, true, NULL);
+    return evacuateObjectCore(heap, obj, NULL, youngPlab, oldPlab, NULL, NULL,
+                              false, true, NULL);
 }
 
 Object *HelixCollector_EvacuateObjectVerifiedEx(HelixHeap *heap, Object *obj,
-                                                HelixAllocBuffer *youngPlab,
+                                                HelixYoungPlabSet *youngPlabs,
                                                 HelixAllocBuffer *oldPlab,
                                                 HelixAllocBuffer *oldLeafPlab) {
-    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, oldLeafPlab,
-                                    NULL, false, true, NULL);
+    return evacuateObjectCore(heap, obj, youngPlabs, NULL, oldPlab, oldLeafPlab,
+                              NULL, false, true, NULL);
 }
 
 void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator) {
@@ -515,17 +570,13 @@ void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator) {
         return;
     }
     while (!mutex_tryLock(&heap->gcCycleLock)) {
-        scalanative_GC_yield();
-        thread_yield();
+        HelixMutator_SafeYieldBackoff(true);
     }
 }
 
 void helix_waitYoungGcIdle(HelixHeap *heap, bool callerIsMutator) {
     while (atomic_load_explicit(&heap->youngGcActive, memory_order_seq_cst)) {
-        if (callerIsMutator) {
-            scalanative_GC_yield();
-        }
-        thread_yield();
+        HelixMutator_SafeYieldBackoff(callerIsMutator);
     }
 }
 
@@ -691,86 +742,219 @@ static bool rescueScanGranuleRange(HelixHeap *heap, const HelixBitmap *bm,
     return pinnedAny;
 }
 
-// Allocation-free, lock-free STW fixpoint for armed CSet regions that became
-// emergency-pinned (OOM) or permanently pinned during concurrent evacuation.
-// Updates references to already-forwarded peers in place and cycle-pins any
-// un-forwarded peer regions so no surviving object ever points to a freed
-// region — without attempting any failing AllocCopy/TryGrow calls inside STW.
+static void rescueSinglePinnedRegionSTW(HelixHeap *heap, uint32_t rIdx,
+                                        uint8_t csetTag, bool *outPinnedNew) {
+    HelixRegion *r = &heap->regions[rIdx];
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+    size_t gBase = HelixHeap_GranuleIndex(heap, base);
+    size_t gTop = HelixHeap_GranuleIndex(heap, top);
+    if (csetTag == HELIX_CSET_OLD) {
+        // Only visit marked live objects in [base, tams) and allocate-black
+        // objects in [tams, top) — never dead objects whose stale fields may
+        // reference previously freed regions.
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        if (tams < base)
+            tams = base;
+        if (tams > top)
+            tams = top;
+        size_t gTams = HelixHeap_GranuleIndex(heap, tams);
+        if (rescueScanGranuleRange(heap, &heap->liveBitmap, gBase, gTams,
+                                   csetTag)) {
+            *outPinnedNew = true;
+        }
+        if (rescueScanGranuleRange(heap, &heap->allocBitmap, gTams, gTop,
+                                   csetTag)) {
+            *outPinnedNew = true;
+        }
+    } else {
+        HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
+        if (rescueScanGranuleRange(heap, &heap->allocBitmap, gBase, gTop,
+                                   csetTag)) {
+            *outPinnedNew = true;
+        }
+    }
+}
+
+void helix_workerStwRescuePinned(HelixHeap *heap, int workerId) {
+    HelixStwRescueState *st = (HelixStwRescueState *)atomic_load_explicit(
+        &heap->stwRescueState, memory_order_acquire);
+    if (st == NULL) {
+        return;
+    }
+    uint64_t localRegions = 0ULL;
+    bool localPinnedNew = false;
+    for (;;) {
+        size_t idx =
+            atomic_fetch_add_explicit(&st->cursor, 1U, memory_order_relaxed);
+        if (idx >= (size_t)st->regionCount) {
+            break;
+        }
+        rescueSinglePinnedRegionSTW(heap, st->regionIds[idx], st->csetTag,
+                                    &localPinnedNew);
+        localRegions++;
+    }
+    if (localPinnedNew) {
+        atomic_store_explicit(&st->pinnedNewRegion, true, memory_order_release);
+    }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions,
+                                  localRegions * (uint64_t)heap->regionSize,
+                                  0ULL);
+}
+
+// 100% allocation-free, parallel STW fixpoint for armed CSet regions that
+// became emergency-pinned (OOM) or permanently pinned during concurrent
+// evacuation. Uses stack-backed 64-region waves plus the ephemeral STW-only
+// `HELIX_REGION_FLAG_RESCUE_SCANNED` bit (zero heap malloc/calloc inside STW,
+// immune to native OOM) to update forwarded peer pointers in place and
+// transitively cycle-pin un-forwarded peer CSet regions across all warm GC
+// workers so no surviving object ever points to a freed region.
 void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap, uint8_t csetTag,
                                       const uint32_t *regionIds,
                                       uint32_t regionCount) {
     uint8_t pinMask = (csetTag == HELIX_CSET_YOUNG) ? HELIX_CYCLE_PIN_YOUNG
                                                     : HELIX_CYCLE_PIN_OLD_GROUP;
-    uint32_t pinnedCount = 0;
-    for (uint32_t k = 0; k < regionCount; k++) {
-        uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
-        if (heap->csetTable[rIdx] != csetTag)
-            continue;
-        if (HelixRegion_IsPinnedForDomain(&heap->regions[rIdx], pinMask)) {
-            pinnedCount++;
+    const bool useYoungBitmap =
+        (csetTag == HELIX_CSET_YOUNG && regionIds == NULL &&
+         heap->youngRegionBitmap != NULL);
+    const uint32_t wordLimit = (regionCount + 63U) >> 6;
+
+    uint32_t pinnedCount = 0U;
+    if (useYoungBitmap) {
+        for (uint32_t w = 0U; w < wordLimit; w++) {
+            uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                                 memory_order_relaxed);
+            while (bits != 0ULL) {
+                uint32_t rIdx = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                if (rIdx >= regionCount)
+                    break;
+                if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG &&
+                    HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
+                                                  pinMask)) {
+                    pinnedCount++;
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = 0U; k < regionCount; k++) {
+            uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
+            if (heap->csetTable[rIdx] != csetTag)
+                continue;
+            if (HelixRegion_IsPinnedForDomain(&heap->regions[rIdx], pinMask)) {
+                pinnedCount++;
+            }
         }
     }
-    if (pinnedCount == 0) {
+    if (pinnedCount == 0U) {
         return;
     }
 
-    // Track which pinned CSet regions have already been scanned so each newly
-    // pinned region is visited at most once during fixpoint convergence.
-    // Even if every CSet region is pinned, surviving un-forwarded objects in
-    // those regions may point to already-forwarded peers whose headers now hold
-    // forwarding words; rewriting those slots before clearing csetTable keeps
-    // the NoExposedForwardingPointer invariant 100% intact.
-    bool *scanned = (bool *)calloc(regionCount, sizeof(bool));
-    if (scanned == NULL)
-        return;
-
+    enum { HELIX_RESCUE_WAVE_CAP = 64U };
+    uint32_t waveIds[HELIX_RESCUE_WAVE_CAP];
+    bool scannedAny = false;
     bool progress = true;
     while (progress) {
         progress = false;
-        for (uint32_t k = 0; k < regionCount; k++) {
-            if (scanned[k])
-                continue;
-            uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
-            if (heap->csetTable[rIdx] != csetTag ||
-                !HelixRegion_IsPinnedForDomain(&heap->regions[rIdx], pinMask)) {
-                continue;
+        uint32_t waveCount = 0U;
+        bool morePending = false;
+        if (useYoungBitmap) {
+            for (uint32_t w = 0U; w < wordLimit && !morePending; w++) {
+                uint64_t bits = atomic_load_explicit(
+                    &heap->youngRegionBitmap[w], memory_order_relaxed);
+                while (bits != 0ULL) {
+                    uint32_t rIdx = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+                    bits &= bits - 1ULL;
+                    if (rIdx >= regionCount)
+                        break;
+                    HelixRegion *r = &heap->regions[rIdx];
+                    if (heap->csetTable[rIdx] != HELIX_CSET_YOUNG ||
+                        HelixRegion_HasFlagRelaxed(
+                            r, HELIX_REGION_FLAG_RESCUE_SCANNED) ||
+                        !HelixRegion_IsPinnedForDomain(r, pinMask)) {
+                        continue;
+                    }
+                    if (waveCount == HELIX_RESCUE_WAVE_CAP) {
+                        morePending = true;
+                        break;
+                    }
+                    HelixRegion_SetFlag(r, HELIX_REGION_FLAG_RESCUE_SCANNED);
+                    waveIds[waveCount++] = rIdx;
+                }
             }
-            scanned[k] = true;
-            HelixRegion *r = &heap->regions[rIdx];
-            uintptr_t base =
-                HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
-            uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
-            size_t gBase = HelixHeap_GranuleIndex(heap, base);
-            size_t gTop = HelixHeap_GranuleIndex(heap, top);
-            if (csetTag == HELIX_CSET_OLD) {
-                // Only visit marked live objects in [base, tams) and
-                // allocate-black objects in [tams, top) — never dead objects
-                // whose stale fields may reference previously freed regions.
-                uintptr_t tams =
-                    atomic_load_explicit(&r->tams, memory_order_relaxed);
-                if (tams < base)
-                    tams = base;
-                if (tams > top)
-                    tams = top;
-                size_t gTams = HelixHeap_GranuleIndex(heap, tams);
-                if (rescueScanGranuleRange(heap, &heap->liveBitmap, gBase,
-                                           gTams, csetTag)) {
-                    progress = true;
+        } else {
+            for (uint32_t k = 0U; k < regionCount; k++) {
+                uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
+                HelixRegion *r = &heap->regions[rIdx];
+                if (heap->csetTable[rIdx] != csetTag ||
+                    HelixRegion_HasFlagRelaxed(
+                        r, HELIX_REGION_FLAG_RESCUE_SCANNED) ||
+                    !HelixRegion_IsPinnedForDomain(r, pinMask)) {
+                    continue;
                 }
-                if (rescueScanGranuleRange(heap, &heap->allocBitmap, gTams,
-                                           gTop, csetTag)) {
-                    progress = true;
+                if (waveCount == HELIX_RESCUE_WAVE_CAP) {
+                    morePending = true;
+                    break;
                 }
-            } else {
-                HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
-                if (rescueScanGranuleRange(heap, &heap->allocBitmap, gBase,
-                                           gTop, csetTag)) {
-                    progress = true;
-                }
+                HelixRegion_SetFlag(r, HELIX_REGION_FLAG_RESCUE_SCANNED);
+                waveIds[waveCount++] = rIdx;
+            }
+        }
+        if (waveCount == 0U) {
+            break;
+        }
+        scannedAny = true;
+        if (morePending) {
+            progress = true;
+        }
+        if (waveCount >= 2U && atomic_load_explicit(&heap->totalWorkerCount,
+                                                    memory_order_acquire) > 0) {
+            HelixStwRescueState st;
+            st.csetTag = csetTag;
+            st.regionIds = waveIds;
+            st.regionCount = waveCount;
+            atomic_init(&st.cursor, 0U);
+            atomic_init(&st.pinnedNewRegion, false);
+            atomic_store_explicit(&heap->stwRescueState, (void *)&st,
+                                  memory_order_release);
+            HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_RESCUE_PINNED,
+                                         waveCount, true);
+            atomic_store_explicit(&heap->stwRescueState, NULL,
+                                  memory_order_release);
+            if (atomic_load_explicit(&st.pinnedNewRegion,
+                                     memory_order_acquire)) {
+                progress = true;
+            }
+        } else {
+            for (uint32_t i = 0U; i < waveCount; i++) {
+                rescueSinglePinnedRegionSTW(heap, waveIds[i], csetTag,
+                                            &progress);
             }
         }
     }
-    free(scanned);
+
+    if (scannedAny) {
+        if (useYoungBitmap) {
+            for (uint32_t w = 0U; w < wordLimit; w++) {
+                uint64_t bits = atomic_load_explicit(
+                    &heap->youngRegionBitmap[w], memory_order_relaxed);
+                while (bits != 0ULL) {
+                    uint32_t rIdx = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+                    bits &= bits - 1ULL;
+                    if (rIdx >= regionCount)
+                        break;
+                    HelixRegion_ClearFlag(&heap->regions[rIdx],
+                                          HELIX_REGION_FLAG_RESCUE_SCANNED);
+                }
+            }
+        } else {
+            for (uint32_t k = 0U; k < regionCount; k++) {
+                uint32_t rIdx = regionIds != NULL ? regionIds[k] : k;
+                HelixRegion_ClearFlag(&heap->regions[rIdx],
+                                      HELIX_REGION_FLAG_RESCUE_SCANNED);
+            }
+        }
+    }
 }
 
 static void forkChildHealSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
@@ -871,11 +1055,13 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
             }
         }
         // Scrub forwarded 0b11 shells in every former CSet region before
-        // clearing csetTable entries.
+        // clearing csetTable entries (force full scan in post-fork recovery).
         for (uint32_t rIdx = 0; rIdx < committed; rIdx++) {
             if (heap->csetTable != NULL &&
                 atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                      memory_order_relaxed) != HELIX_CSET_NONE) {
+                HelixRegion_SetFlag(&heap->regions[rIdx],
+                                    HELIX_REGION_FLAG_HAS_FORWARDED);
                 helix_scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
             }
         }
@@ -887,10 +1073,6 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
-    if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
-        HELIX_BM_FULL) {
-        HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
-    }
     if (st == HELIX_REGION_YOUNG) {
         uint8_t curAge = atomic_load_explicit(&r->age, memory_order_relaxed);
         if (curAge == 0) {
@@ -900,6 +1082,16 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                               memory_order_release);
         HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_YOUNG,
                                            HELIX_REGION_YOUNG_SURVIVOR);
+    }
+    // O(1) fast skip when zero objects in this pinned region were ever
+    // forwarded before evacAbort/pinning (avoids materializing & walking
+    // allocBitmap inside STW).
+    if (!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_HAS_FORWARDED)) {
+        return;
+    }
+    if (atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+        HELIX_BM_FULL) {
+        HelixHeap_EnsureRegionBitmapMaterialized(heap, rIdx);
     }
     // Clear allocBitmap bits and zero headers of dead forwarded shells so
     // future cycles never dereference stale forwarding pointers after To-Space
@@ -922,6 +1114,52 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
                                   memory_order_relaxed);
         }
         gCur = found + 1;
+    }
+    HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_HAS_FORWARDED);
+}
+
+void helix_workerStwScrubPinned(HelixHeap *heap, int workerId) {
+    HelixStwScrubState *st = (HelixStwScrubState *)atomic_load_explicit(
+        &heap->stwRescueState, memory_order_acquire);
+    if (st == NULL) {
+        return;
+    }
+    uint64_t localRegions = 0ULL;
+    for (;;) {
+        size_t idx =
+            atomic_fetch_add_explicit(&st->cursor, 1U, memory_order_relaxed);
+        if (idx >= (size_t)st->regionCount) {
+            break;
+        }
+        helix_scrubForwardedShellsInPinnedRegionSTW(heap, st->regionIds[idx]);
+        localRegions++;
+    }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions,
+                                  localRegions * (uint64_t)heap->regionSize,
+                                  0ULL);
+}
+
+void helix_scrubPinnedCSetRegionsSTW(HelixHeap *heap, const uint32_t *regionIds,
+                                     uint32_t regionCount) {
+    if (regionIds == NULL || regionCount == 0U) {
+        return;
+    }
+    if (regionCount >= 2U && atomic_load_explicit(&heap->totalWorkerCount,
+                                                  memory_order_acquire) > 0) {
+        HelixStwScrubState st;
+        st.regionIds = regionIds;
+        st.regionCount = regionCount;
+        atomic_init(&st.cursor, 0U);
+        atomic_store_explicit(&heap->stwRescueState, (void *)&st,
+                              memory_order_release);
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_SCRUB_PINNED,
+                                     regionCount, true);
+        atomic_store_explicit(&heap->stwRescueState, NULL,
+                              memory_order_release);
+        return;
+    }
+    for (uint32_t i = 0U; i < regionCount; i++) {
+        helix_scrubForwardedShellsInPinnedRegionSTW(heap, regionIds[i]);
     }
 }
 
@@ -1069,7 +1307,7 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         helix_workerOldUpdateRefs(heap, workerId);
         break;
     case HELIX_TASK_OLD_DRAIN_LVB_COPIES:
-        helix_workerOldDrainLvbCopies(heap);
+        helix_workerOldDrainLvbCopies(heap, true);
         break;
     case HELIX_TASK_OLD_MERGE_CARDS:
         helix_workerOldMergeCards(heap, workerId);
@@ -1099,6 +1337,18 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
         helix_workerOldAccountLeafBytes(heap, workerId);
+        break;
+    case HELIX_TASK_STW_FINAL_MARK:
+        helix_workerOldMark(heap, workerId, true,
+                            /*allowObjectTracer=*/heap->stwFinalMarkAllowTracer,
+                            /*pinConservative=*/false, /*isConcurrent=*/false,
+                            /*isParallel=*/true);
+        break;
+    case HELIX_TASK_STW_RESCUE_PINNED:
+        helix_workerStwRescuePinned(heap, workerId);
+        break;
+    case HELIX_TASK_STW_SCRUB_PINNED:
+        helix_workerStwScrubPinned(heap, workerId);
         break;
     default:
         break;

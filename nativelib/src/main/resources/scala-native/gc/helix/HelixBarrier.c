@@ -4,6 +4,7 @@
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
 #include "HelixObject.h"
+#include "HelixSynchronizer.h"
 #include <string.h>
 
 // Single cache-line barrier state read by LLVM-generated fast paths.
@@ -156,11 +157,11 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset, bool isWideSlot) {
         }
     } else {
         MutatorThread *self = currentMutatorThread;
-        HelixAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
+        HelixYoungPlabSet *youngPlabs = self ? &self->youngCopyPlabs : NULL;
         HelixAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
         HelixAllocBuffer *oldLeafPlab = self ? &self->oldLeafCopyPlab : NULL;
         result = HelixCollector_EvacuateObjectVerifiedEx(
-            heap, (Object *)ref, youngPlab, oldPlab, oldLeafPlab);
+            heap, (Object *)ref, youngPlabs, oldPlab, oldLeafPlab);
     }
 
     // Self-heal heap slot if it still points to the stale From-Space address.
@@ -660,10 +661,32 @@ static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
                                             bool evacActive, bool marking) {
     HelixAtomicRef_t *dstSlots = (HelixAtomicRef_t *)dst;
     HelixAtomicRef_t *srcSlots = (HelixAtomicRef_t *)src;
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
 
-    // Handle overlapping ranges identically to memmove.
+    // Handle overlapping ranges identically to memmove, polling stopThreads
+    // every 1024 elements so multi-million-element Object[] copies never
+    // inflate STW TTSP past 1 ms. Both `dst` and `src` stay live on our stack
+    // (conservative stack scan pins their regions across any safepoint yield).
     if ((uintptr_t)dst < (uintptr_t)src) {
+        size_t chunkStart = 0U;
         for (size_t i = 0; i < count; i++) {
+            if (UNLIKELY((i & 1023U) == 1023U &&
+                         atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_relaxed))) {
+                if (i > chunkStart) {
+                    HelixBarrier_MarkCardsRange(
+                        heap, (uintptr_t)&dstSlots[chunkStart],
+                        (i - chunkStart) * sizeof(HelixRef_t));
+                    chunkStart = i;
+                }
+                scalanative_GC_yield();
+                evacActive =
+                    atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
+                                         memory_order_acquire) != 0;
+                marking =
+                    atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
+                                         memory_order_acquire) != 0;
+            }
             void *val = (void *)HelixSlot_Load((void *)&srcSlots[i], false,
                                                memory_order_relaxed);
             if (evacActive && val != NULL && HelixHeap_ContainsPtr(heap, val)) {
@@ -676,8 +699,31 @@ static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
             HelixSlot_Store((void *)&dstSlots[i], false, (uintptr_t)val,
                             memory_order_relaxed);
         }
+        if (count > chunkStart) {
+            HelixBarrier_MarkCardsRange(heap, (uintptr_t)&dstSlots[chunkStart],
+                                        (count - chunkStart) *
+                                            sizeof(HelixRef_t));
+        }
     } else {
+        size_t chunkEnd = count;
         for (size_t i = count; i > 0; i--) {
+            if (UNLIKELY((i & 1023U) == 0U && i < count &&
+                         atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_relaxed))) {
+                if (chunkEnd > i) {
+                    HelixBarrier_MarkCardsRange(heap, (uintptr_t)&dstSlots[i],
+                                                (chunkEnd - i) *
+                                                    sizeof(HelixRef_t));
+                    chunkEnd = i;
+                }
+                scalanative_GC_yield();
+                evacActive =
+                    atomic_load_explicit((_Atomic(uint8_t) *)&st->evacActive,
+                                         memory_order_acquire) != 0;
+                marking =
+                    atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
+                                         memory_order_acquire) != 0;
+            }
             size_t idx = i - 1;
             void *val = (void *)HelixSlot_Load((void *)&srcSlots[idx], false,
                                                memory_order_relaxed);
@@ -691,17 +737,76 @@ static NOINLINE void helixArraycopyRefsSlow(HelixHeap *heap, void *dst,
             HelixSlot_Store((void *)&dstSlots[idx], false, (uintptr_t)val,
                             memory_order_relaxed);
         }
+        if (chunkEnd > 0U) {
+            HelixBarrier_MarkCardsRange(heap, (uintptr_t)&dstSlots[0],
+                                        chunkEnd * sizeof(HelixRef_t));
+        }
     }
-
-    HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst,
-                                count * sizeof(HelixRef_t));
 }
 
 static HELIX_BARRIER_SLOW_PATH NOINLINE void
 helixArraycopyRefsLarge(void *dst, void *src, size_t count) {
-    memmove(dst, src, count * sizeof(HelixRef_t));
-    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
-                                count * sizeof(HelixRef_t));
+    if (LIKELY(count <= 4096U)) {
+        memmove(dst, src, count * sizeof(HelixRef_t));
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
+                                    count * sizeof(HelixRef_t));
+        return;
+    }
+    const HelixBarrierState *st = &scalanative_GC_helix_state;
+    HelixRef_t *d = (HelixRef_t *)dst;
+    const HelixRef_t *s = (const HelixRef_t *)src;
+    if ((uintptr_t)dst < (uintptr_t)src) {
+        size_t pos = 0U;
+        while (pos < count) {
+            size_t n = count - pos;
+            if (n > 4096U)
+                n = 4096U;
+            memmove(&d[pos], &s[pos], n * sizeof(HelixRef_t));
+            HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&d[pos],
+                                        n * sizeof(HelixRef_t));
+            pos += n;
+            if (pos < count &&
+                UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_relaxed))) {
+                scalanative_GC_yield();
+                uint8_t ev = atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&st->evacActive, memory_order_acquire);
+                uint8_t mk =
+                    atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
+                                         memory_order_acquire);
+                if (UNLIKELY((ev | mk) != 0U)) {
+                    helixArraycopyRefsSlow(&helixHeap, &d[pos], (void *)&s[pos],
+                                           count - pos, ev != 0U, mk != 0U);
+                    return;
+                }
+            }
+        }
+    } else {
+        size_t rem = count;
+        while (rem > 0U) {
+            size_t n = rem > 4096U ? 4096U : rem;
+            size_t pos = rem - n;
+            memmove(&d[pos], &s[pos], n * sizeof(HelixRef_t));
+            HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&d[pos],
+                                        n * sizeof(HelixRef_t));
+            rem = pos;
+            if (rem > 0U &&
+                UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_relaxed))) {
+                scalanative_GC_yield();
+                uint8_t ev = atomic_load_explicit(
+                    (_Atomic(uint8_t) *)&st->evacActive, memory_order_acquire);
+                uint8_t mk =
+                    atomic_load_explicit((_Atomic(uint8_t) *)&st->markingActive,
+                                         memory_order_acquire);
+                if (UNLIKELY((ev | mk) != 0U)) {
+                    helixArraycopyRefsSlow(&helixHeap, &d[0], (void *)&s[0],
+                                           rem, ev != 0U, mk != 0U);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 HELIX_BARRIER_SLOW_PATH NOINLINE void
@@ -713,9 +818,7 @@ HelixBarrier_CopyRefsFreshSlow(void *dst, void *src, size_t count,
         helixArraycopyRefsSlow(&helixHeap, dst, src, count, true, false);
         return;
     }
-    memcpy(dst, src, count * sizeof(HelixRef_t));
-    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)dst,
-                                count * sizeof(HelixRef_t));
+    helixArraycopyRefsLarge(dst, src, count);
 }
 
 void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
@@ -813,6 +916,11 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
             Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_REFERENCES) {
             ArrayHeader *ah = (ArrayHeader *)obj;
             HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
+            // Must NOT yield to a safepoint mid-loop while `evacActive != 0`:
+            // raw `memcpy` already populated `elems[i..len)` with un-healed
+            // CSet pointers, so letting Finish-Young / Finish-Group STW run
+            // mid-loop would reclaim those CSet regions before `elems` is
+            // fixed.
             for (int32_t i = 0; i < ah->length; i++) {
                 void *val = (void *)HelixSlot_Load((void *)&elems[i], false,
                                                    memory_order_relaxed);

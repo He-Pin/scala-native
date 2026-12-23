@@ -7,6 +7,7 @@
 #include "HelixConstants.h"
 
 extern atomic_bool HelixSynchronizer_stopThreads;
+extern atomic_bool HelixSynchronizer_ttspActive;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 extern atomic_int HelixSynchronizer_lifecycleWaiters;
 #if defined(__linux__)
@@ -77,8 +78,23 @@ bool HelixSynchronizer_OpenStatsFile(const char *path);
 // draining up to HELIX_STW_STATS_BATCH - 1 buffered tail records rather than
 // deadlocking process exit.
 void HelixSynchronizer_FlushStatsOnExit(void);
+uint64_t HelixSynchronizer_DiagSlowStwNs(void);
 
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
+
+// Called from concurrent GC worker loops (never inside STW tasks) when an STW
+// safepoint handshake is armed so chasing background workers immediately step
+// off CPU cores instead of starving Managed mutators trying to reach TTSP.
+void HelixSynchronizer_YieldForPendingStw(void);
+
+static inline void HelixSynchronizer_YieldIfStopPending(void) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_YieldForPendingStw();
+    }
+#endif
+}
 
 #endif // HELIX_SYNCHRONIZER_H

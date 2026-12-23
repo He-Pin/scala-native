@@ -17,13 +17,15 @@ Models Helix GC's multi-cycle adaptive feedback loops 1-to-1 with C source:
   - Pin-aware Full STW sweep budget & gaps       (HelixCollector.c:1861)
 
 Three verification gates:
-  Gate A — Self-Test (5 Broken-Policy Regression Proofs):
-    Confirms the simulator + assertions catch broken pacing policies:
+  Gate A — Self-Test (7 Broken-Policy Regression Proofs):
+    Confirms the simulator + assertions catch broken pacing/grouping policies:
       1. Disabled proactive headroom / lead-time pacing -> Full STW / emergency pin collapse
       2. Disabled recycledGapMisses < 4 escape -> permanent proactive suppression livelock
       3. Legacy hardcoded HELIX_MIN_FREE_RESERVE_REGIONS cap -> hysteresisFloor overshoot
       4. Disabled recycled-gap proactive suppression -> proactive_gc_wasted_gaps > 0 thrashing
       5. Legacy yCount == 0 committed denominator -> emergency-floor & partial-CSet truncation
+      6. Disabled mortality-aware cohort retention -> 4x Survivor copying amplification on 12G cache
+      7. Legacy uncapped-final-group + fixed-groupSize bimodal grouping -> Group 31 > 256 MiB blowout & under-selection
 
   Gate B — 7 Adversarial Production Multi-Cycle DES Scenarios (8M .. 128G):
     Simulates concurrent Young + Old GC cycles with real per-phase/per-group DES
@@ -32,7 +34,7 @@ Three verification gates:
     64-core Pekko Actor tenuring (2 -> 8 -> 2), 16 GB high-promotion Old
     fragmentation, 8 MB tight VT pin-rescue recycled gaps + real 4-miss Humongous
     escape, 64 GB oscillating sawtooth phase shifts, and 16 GB tight multi-group
-    Hand-Over-Hand expansion (4..16 groups).
+    Hand-Over-Hand expansion (4..32 groups).
 
   Gate C — Hypothesis RuleBasedStateMachine Adversarial Phase-Transition Fuzzer:
     Explores randomized multi-step allocation bursts (scaled to heap size),
@@ -86,7 +88,8 @@ except ImportError:
 # =============================================================================
 # Exact C Constants (HelixConstants.h; miss threshold is literal 4U in HelixHeap.h:768)
 # =============================================================================
-HELIX_MAX_GROUPS = 16
+HELIX_MAX_GROUPS = 32
+HELIX_OLD_GROUP_MAX_LIVE_BYTES = 256 << 20
 HELIX_DEFAULT_LIVE_THRESHOLD = 0.85
 HELIX_DEFAULT_YOUNG_RATIO = 0.85
 HELIX_DEFAULT_OLD_TRIGGER_RATIO = 0.65
@@ -140,6 +143,7 @@ class HelixHeapPacingSim:
     broken_no_gap_suppression: bool = False
     broken_init_young_committed_denom: bool = False
     broken_no_cohort_retention: bool = False
+    broken_uncapped_last_group: bool = False
     # Optional override for Survivor age-to-age retention (used to model
     # long-lived Old cache updates whose age-1+ retention is ~95% even when
     # overall Young survival is < 5%).
@@ -360,12 +364,26 @@ class HelixHeapPacingSim:
         if evacuable_young_r < 4:
             return False
 
+        nursery_cap_r = 1 << 30
+        if not self.max_young_ratio_explicit:
+            if self.max_heap_bytes > (32 << 30):
+                cap_bytes = 8 << 30
+            elif self.max_heap_bytes > (16 << 30):
+                cap_bytes = 4 << 30
+            else:
+                cap_bytes = 2 << 30
+            cap_r = cap_bytes // self.region_size
+            if cap_r >= 8:
+                nursery_cap_r = cap_r
+
         if has_growth_headroom:
             target_young_r = int(avail_r * self.max_young_ratio)
             if committed < self.min_regions * 4:
                 warm_target = int(committed * self.max_young_ratio)
                 if warm_target > target_young_r:
                     target_young_r = warm_target
+            if target_young_r > nursery_cap_r:
+                target_young_r = nursery_cap_r
             if target_young_r < 8:
                 target_young_r = 8
             return evacuable_young_r >= target_young_r
@@ -375,23 +393,31 @@ class HelixHeapPacingSim:
         raw_surv = max(ewma_surv, peak_surv)
 
         evac_avail_r = evacuable_young_r + free_r
-        min_young_r = max(int(evac_avail_r * self.min_young_ratio), 4)
+        min_young_r = int(evac_avail_r * self.min_young_ratio)
+        min_cap_r = nursery_cap_r >> 1
+        if min_cap_r >= 4 and min_young_r > min_cap_r:
+            min_young_r = min_cap_r
+        min_young_r = max(min_young_r, 4)
         if evacuable_young_r < min_young_r:
             return False
         ephemeral_steady = (ewma_surv < 0.20) and (peak_surv < 0.35)
         eff_max_young_ratio = self.max_young_ratio
-        if (
-            not self.max_young_ratio_explicit
-            and ephemeral_steady
-            and eff_max_young_ratio == HELIX_DEFAULT_MAX_YOUNG_RATIO
-        ):
-            eff_max_young_ratio = 0.55
-        max_young_r = int(evac_avail_r * eff_max_young_ratio)
+        max_young_r = min(int(evac_avail_r * eff_max_young_ratio), nursery_cap_r)
         if max_young_r >= 8 and evacuable_young_r >= max_young_r:
             return True
 
         spike_factor = 1.25 if raw_surv >= 0.35 else 2.0
-        est_surv = min(max(raw_surv * spike_factor, 0.05), 1.0)
+        est_surv = raw_surv * spike_factor
+        if (
+            (not has_growth_headroom)
+            and (not self.max_young_ratio_explicit)
+            and committed <= 2048
+            and self.young_gc_count <= 3
+            and raw_surv >= 0.05
+            and est_surv < 0.45
+        ):
+            est_surv = 0.45
+        est_surv = min(max(est_surv, 0.05), 1.0)
 
         reg_size = float(self.region_size)
         young_bytes = evacuable_young_r * reg_size
@@ -417,21 +443,28 @@ class HelixHeapPacingSim:
         )
 
     def compute_base_old_trigger_regions(self) -> int:
-        """Exact replica of HelixCollector_ComputeBaseOldTriggerRegions (HelixOldEvac.c:645)."""
+        """Exact replica of HelixAssist_ComputeOldTriggerRegions (HelixAssist.c)."""
         committed = self.committed
         base_trigger = max(int(committed * self.old_trigger_ratio), 1)
         if self.broken_no_pacing_headroom:
             return max(committed - 1, 1)
         if self.old_gc_count == 0 and committed < ((self.max_regions * 3) // 4):
             return base_trigger
+        ewma_surv = self.young_survival_permille / 1000.0
+        pred_promo_bps = (
+            (float(self.young_alloc_rate_bps) * ewma_surv * 0.35)
+            if ewma_surv >= 0.20
+            else 0.0
+        )
+        eff_promo_bps = max(float(self.promotion_rate_bps), pred_promo_bps)
         if self.old_gc_count == 0:
             committed_bytes = float(committed) * float(self.region_size)
             est_sec = min(max(committed_bytes / (4.0 * (1 << 30)), 0.002), 0.050)
         else:
             est_sec = self.estimated_old_gc_ns / 1e9
-        lead_bytes = float(self.promotion_rate_bps) * est_sec * 1.5
+        lead_bytes = eff_promo_bps * est_sec * 1.5
         lead_regions = min(int(lead_bytes / float(self.region_size)), base_trigger // 3)
-        return (base_trigger - lead_regions) if base_trigger > lead_regions else base_trigger
+        return (base_trigger - lead_regions) if base_trigger > lead_regions else 1
 
     def should_trigger_old_gc(self) -> bool:
         if self.old_gc_active or self.committed == 0:
@@ -514,13 +547,27 @@ class HelixHeapPacingSim:
         max_g = self.max_groups
         if max_g <= 0 or max_g > HELIX_MAX_GROUPS:
             max_g = HELIX_MAX_GROUPS
+        total_heap_bytes = self.committed * self.region_size
+        group_live_cap = (
+            HELIX_OLD_GROUP_MAX_LIVE_BYTES
+            if total_heap_bytes >= (2 << 30) and max_g >= 4
+            else (1 << 62)
+        )
 
         while cursor < len(tracked) and len(plan.groups) < max_g:
             grp: List[OldRegionSim] = []
+            grp_live = 0
+            cur_live_cap = (
+                (1 << 62)
+                if (self.broken_uncapped_last_group and len(plan.groups) + 1 == max_g)
+                else group_live_cap
+            )
             if len(plan.groups) == 0:
                 rem_free = est_free
                 while cursor < len(tracked):
                     entry = tracked[cursor]
+                    if len(grp) > 0 and grp_live + entry.live_bytes > cur_live_cap:
+                        break
                     next_free = rem_free - entry.live_bytes
                     if next_free < 0:
                         if (
@@ -529,20 +576,26 @@ class HelixHeapPacingSim:
                             and self.free_regions > 0
                         ):
                             grp.append(entry)
+                            grp_live += entry.live_bytes
                             cursor += 1
                             rem_free = 0
                         break
                     rem_free = next_free
                     grp.append(entry)
+                    grp_live += entry.live_bytes
                     cursor += 1
                 group_size = len(grp)
                 if group_size == 0:
                     break
                 need_hoh_scale = (group_size * max_g) < len(tracked)
                 sim_free = rem_free + len(grp) * self.region_size
-            elif not need_hoh_scale:
+            elif self.broken_uncapped_last_group and not need_hoh_scale:
                 while len(grp) < group_size and cursor < len(tracked):
-                    grp.append(tracked[cursor])
+                    entry = tracked[cursor]
+                    if len(grp) > 0 and grp_live + entry.live_bytes > cur_live_cap:
+                        break
+                    grp.append(entry)
+                    grp_live += entry.live_bytes
                     cursor += 1
             else:
                 groups_left = max_g - len(plan.groups)
@@ -553,10 +606,14 @@ class HelixHeapPacingSim:
                 rem_free = sim_free
                 while len(grp) < target_count and cursor < len(tracked):
                     entry = tracked[cursor]
-                    if len(grp) > 0 and rem_free < entry.live_bytes:
+                    if len(grp) > 0 and (
+                        rem_free < entry.live_bytes
+                        or grp_live + entry.live_bytes > cur_live_cap
+                    ):
                         break
                     rem_free = max(rem_free - entry.live_bytes, 0)
                     grp.append(entry)
+                    grp_live += entry.live_bytes
                     cursor += 1
                 sim_free = rem_free + len(grp) * self.region_size
 
@@ -627,14 +684,44 @@ class HelixHeapPacingSim:
                 ewma_s = self.young_survival_permille / 1000.0
                 peak_s = self.young_survival_peak_permille / 1000.0
                 est_s = max(ewma_s * 1.5, peak_s)
-                floor_s = 0.40 if self.young_gc_count == 0 else 0.15
+                if self.young_gc_count == 0:
+                    floor_s = 0.55
+                elif (
+                    growable_r == 0
+                    and self.committed <= 512
+                    and self.max_promotion_age <= 2
+                    and self.young_gc_count >= 4
+                    and peak_s < 0.25
+                    and ewma_s < 0.15
+                ):
+                    floor_s = 0.20
+                elif (
+                    growable_r == 0
+                    and self.committed <= 512
+                    and self.max_promotion_age <= 2
+                    and self.young_gc_count >= 4
+                    and peak_s < 0.35
+                ):
+                    floor_s = 0.35
+                elif growable_r == 0 and self.committed <= 2048:
+                    floor_s = 0.50
+                elif growable_r == 0:
+                    floor_s = 0.30
+                else:
+                    floor_s = 0.15
                 est_s = min(max(est_s, floor_s), 1.0)
                 reserve_r = self.min_free_reserve_regions()
                 guaranteed = min(total_free_headroom, reserve_r)
                 shared = max(total_free_headroom - reserve_r, 0)
-                to_space_budget = guaranteed + (shared >> 1)
+                gc_share = ((shared * 2) // 3) if growable_r == 0 else (shared >> 1)
+                to_space_budget = guaranteed + gc_share
+                plab_slack = 0
+                if growable_r == 0 and to_space_budget >= 8:
+                    workers = max(self.cores // 4, 1)
+                    plab_slack = min(workers + 2, to_space_budget >> 2)
+                usable_to_space = max(to_space_budget - plab_slack, 0)
                 min_cset = 4 if total_free_headroom >= 4 else total_free_headroom
-                max_young_cset = max(int(to_space_budget / est_s), min_cset)
+                max_young_cset = max(int(usable_to_space / est_s), min_cset)
 
         cset_eden = min(total_eden, max_young_cset)
         rem_cset = max(max_young_cset - cset_eden, 0)
@@ -1227,7 +1314,7 @@ class HelixHeapPacingSim:
 
 
 # =============================================================================
-# Gate A: Self-Test (5 Broken-Policy Regression Proofs)
+# Gate A: Self-Test (7 Broken-Policy Regression Proofs)
 # =============================================================================
 def run_gate_a_self_test() -> None:
     print("=== [Pacing Gate A] Self-Test (Broken Policy Regression Detection) ===")
@@ -1448,6 +1535,54 @@ def run_gate_a_self_test() -> None:
         f"vs fixed tenure={fixed_ret.tenuring_threshold}, copied={fixed_ret.total_young_copied_bytes // (1 << 20)}MB)."
     )
 
+    # 7. Adversarial bimodal distribution (400 x 64 KiB sparse + 8,600 x 1.6 MiB
+    # denser regions on >= 2 GiB heap): legacy uncapped-final-group + fixed
+    # groupSize blows past 256 MiB on Group 31 (~870 MiB), whereas unified
+    # strict-cap HOH enforces <= 256 MiB on ALL 32 groups while maximizing
+    # sparse-first compaction yield.
+    def _build_bimodal_sim(broken_flag: bool) -> HelixHeapPacingSim:
+        sim = HelixHeapPacingSim(
+            min_heap_bytes=9512 * (2 << 20),
+            max_heap_bytes=9512 * (2 << 20),
+            region_size=2 << 20,
+            cores=16,
+            broken_uncapped_last_group=broken_flag,
+        )
+        sim.old_regions = [
+            OldRegionSim(
+                region_id=i + 1,
+                live_bytes=(64 << 10) if i < 400 else (1638 << 10),
+                pinned=False,
+            )
+            for i in range(9000)
+        ]
+        sim.recompute_free_regions()
+        return sim
+
+    broken_bm = _build_bimodal_sim(True)
+    fixed_bm = _build_bimodal_sim(False)
+    broken_plan = broken_bm.grouping_construct_groups()
+    fixed_plan = fixed_bm.grouping_construct_groups()
+    broken_max_grp = max(sum(r.live_bytes for r in g) for g in broken_plan.groups)
+    fixed_max_grp = max(sum(r.live_bytes for r in g) for g in fixed_plan.groups)
+    assert broken_max_grp > HELIX_OLD_GROUP_MAX_LIVE_BYTES * 2, (
+        f"Self-test 7 failed: expected broken bimodal Group 31 > 512 MiB, got {broken_max_grp // (1 << 20)} MiB"
+    )
+    assert len(fixed_plan.groups) == HELIX_MAX_GROUPS, (
+        f"Self-test 7 failed: expected 32 groups, got {len(fixed_plan.groups)}"
+    )
+    assert fixed_max_grp <= HELIX_OLD_GROUP_MAX_LIVE_BYTES, (
+        f"Self-test 7 failed: fixed bimodal max group {fixed_max_grp // (1 << 20)} MiB > 256 MiB!"
+    )
+    assert fixed_plan.total_selected_regions >= 5400, (
+        f"Self-test 7 failed: fixed bimodal selected only {fixed_plan.total_selected_regions} regions"
+    )
+    print(
+        f"  [Self-Test 7 PASS] Caught bimodal Group-31 cap blowout "
+        f"(broken maxGrp={broken_max_grp // (1 << 20)}MB vs fixed maxGrp={fixed_max_grp // (1 << 20)}MB, "
+        f"groups={len(fixed_plan.groups)}, selected={fixed_plan.total_selected_regions})."
+    )
+
 
 # =============================================================================
 # Gate B: 7 Adversarial Multi-Cycle Production Scenarios (8M .. 128G)
@@ -1614,7 +1749,7 @@ def run_gate_b_scenarios() -> None:
     s7.recompute_free_regions()
     plan7 = s7.grouping_construct_groups()
     assert 4 <= len(plan7.groups) <= HELIX_MAX_GROUPS, (
-        f"S7 expected multi-group HOH expansion (4..16 groups), got {len(plan7.groups)}"
+        f"S7 expected multi-group HOH expansion (4..32 groups), got {len(plan7.groups)}"
     )
     assert plan7.total_selected_regions >= 1200, (
         f"S7 HOH grouping selected too few fragmented regions: {plan7.total_selected_regions}"
@@ -1839,6 +1974,18 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
     def check_grouping_feasibility(self) -> None:
         plan = self.sim.grouping_construct_groups()
         assert len(plan.groups) <= self.sim.max_groups
+        total_heap_bytes = self.sim.committed * self.sim.region_size
+        group_live_cap = (
+            HELIX_OLD_GROUP_MAX_LIVE_BYTES
+            if total_heap_bytes >= (2 << 30) and self.sim.max_groups >= 4
+            else (1 << 62)
+        )
+        for idx, g in enumerate(plan.groups):
+            grp_live = sum(r.live_bytes for r in g)
+            max_single = max(r.live_bytes for r in g)
+            assert grp_live <= max(group_live_cap, max_single), (
+                f"Group {idx} live bytes ({grp_live}) breached cap ({group_live_cap})!"
+            )
         eligible = [
             r
             for r in self.sim.old_regions
