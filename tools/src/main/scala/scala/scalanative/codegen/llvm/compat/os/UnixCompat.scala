@@ -26,7 +26,8 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
   private var typeidFor, beginCatch, endCatch, exceptionWrapper: ir.GlobalId = _
   // Scala Native exceptions
   private var scalanativeCatch, scalanativeEnterCleanup,
-      scalanativeRethrow, scalanativeTakeCurrentException: ir.GlobalId = _
+      scalanativeRethrow: ir.GlobalId = _
+  private val helixEh = new HelixEhCompat(codegen)
 
   def personality: ir.Value = ir.Value.global(personalityFn)
   def cleanupRethrow: ir.GlobalId = scalanativeRethrow
@@ -47,19 +48,9 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
       exceptionWrapper = declareExceptionWrapper()
     } else {
       scalanativeCatch = declare("scalanative_catch", ptr, Seq(ptr))
-      if (codegen.helixDirectStatepointEnabled) {
-        val leafAttr = moduleBuilder.attributes.list(
-          fn = moduleBuilder.attributes.set(
-            ir.Attribute.Str("gc-leaf-function", "")
-          )
-        )
-        scalanativeTakeCurrentException = declare(
-          "scalanative_take_current_exception",
-          codegen.gcPtrType,
-          Nil,
-          attributeList = leafAttr
-        )
-      }
+      helixEh.declareTakeCurrentException((name, ret, args, attrs) =>
+        declare(name, ret, args, attributeList = attrs)
+      )
       scalanativeEnterCleanup =
         declare("scalanative_enter_cleanup", ptr, Seq(ptr, ptr))
       scalanativeRethrow = declare(
@@ -96,7 +87,7 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
       genUnixLandingPad(
         unwind,
         cleanup = false,
-        if (codegen.helixDirectStatepointEnabled) ir.LocalId.None else codegen.freshLocal(types.ptr),
+        if (helixEh.useTokenLandingPads) ir.LocalId.None else codegen.freshLocal(types.ptr),
         scalanativeCatch,
         Nil
       )(pos, scopeId)
@@ -126,39 +117,8 @@ private[codegen] class UnixCompat(codegen: AbstractCodeGen)
   )(pos: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
     val nir.Next.Unwind(nir.Val.Local(excname, _), next) = unwind: @unchecked
     val ptr = types.ptr
-    if (codegen.helixDirectStatepointEnabled) {
-      val excpad = codegen.landingPadOf(excname)
-      val excsucc = codegen.landingPadSuccOf(excname)
-      val exc = codegen.localOf(excname, codegen.gcPtrType)
-      val lpToken = codegen.freshLocal(types.token)
-
-      functionBuilder.startBlock(excpad)
-      if (cleanup)
-        functionBuilder.landingPad(
-          types.token,
-          cleanup = true,
-          ir.Values.empty,
-          Array.empty,
-          lpToken
-        )
-      else {
-        val catchAll = ir.Value.const(moduleBuilder.constants.nullOf(ptr))
-        functionBuilder.landingPad(
-          types.token,
-          cleanup = false,
-          ir.Values(catchAll),
-          Array(false),
-          lpToken
-        )
-      }
-      codegen.emitLandingPadRelocates(excname, ir.Value.local(lpToken))
-      functionBuilder.br(excsucc)
-
-      functionBuilder.startBlock(excsucc)
-      functionBuilder.call(scalanativeTakeCurrentException, ir.Values.empty, exc)
-      codegen.dbgLocation(pos, scopeId)
-      codegen.recordLandingPadExit(excname, excsucc, exc)
-      functionBuilder.br(codegen.target(next))
+    if (helixEh.useTokenLandingPads) {
+      helixEh.genTokenLandingPad(unwind, cleanup, pos, scopeId)
       return
     }
     val recTy = landingPadType

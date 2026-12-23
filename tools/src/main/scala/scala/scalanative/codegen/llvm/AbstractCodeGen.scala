@@ -339,7 +339,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   /** Writes the module as `name.ll` or `name.bc`. */
   protected def write(dir: VirtualDirectory, name: String): Path = {
-    val writer: ir.ModuleWriter = if (helixStatepointEnabled && !helixDirectStatepointEnabled) ir.TextWriter else moduleWriter
+    val writer: ir.ModuleWriter = if (helixStatepointEnabled && !helixDirectStatepointEnabled && !helixPostOptStatepointEnabled) ir.TextWriter else moduleWriter
     val path = Paths.get(s"$name.${writer.fileExtension}")
     dir.write(path, writer.encode(moduleBuilder.finish()))
     dir.path.resolve(path)
@@ -515,6 +515,11 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
+  // Opt-in post-opt custom clang-16 statepoint pass plugin mode.
+  protected[llvm] lazy val helixPostOptStatepointEnabled: Boolean =
+    meta.config.gc == scala.scalanative.build.GC.helix &&
+      sys.env.get("GC_HELIX_POST_OPT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true"))
+
   // Opt-in Helix GC direct explicit gc.statepoint mode (zero opt-16!).
   protected[llvm] lazy val helixDirectStatepointEnabled: Boolean =
     meta.config.gc == scala.scalanative.build.GC.helix &&
@@ -524,7 +529,7 @@ private[codegen] abstract class AbstractCodeGen(
   // Opt-in Helix GC statepoint mode (strictly gated on GC.helix + env flag).
   private lazy val helixStatepointEnabled: Boolean =
     meta.config.gc == scala.scalanative.build.GC.helix &&
-      (helixDirectStatepointEnabled ||
+      (helixDirectStatepointEnabled || helixPostOptStatepointEnabled ||
         sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true")))
 
   protected[llvm] lazy val gcPtrType: ir.TypeId =
@@ -2754,7 +2759,7 @@ private[codegen] abstract class AbstractCodeGen(
         gcStrategy =
           defn match {
             case d: nir.Defn.Define
-                if helixDirectStatepointEnabled && !isDecl && !attrs.isExtern =>
+                if (helixDirectStatepointEnabled || helixPostOptStatepointEnabled) && !isDecl && !attrs.isExtern =>
               "statepoint-example"
             case d: nir.Defn.Define
                 if helixStatepointEnabled && !isDecl && !attrs.isExtern && !d.hasUnwind =>
@@ -2787,7 +2792,7 @@ private[codegen] abstract class AbstractCodeGen(
         }
         collectLocalVariables(insts, debugInfo)
         usesGCYieldTrap = useGCYieldPointTraps && hasGCYieldPoint(insts)
-        inDirectStatepointFn = helixDirectStatepointEnabled && !attrs.isExtern
+        inDirectStatepointFn = helixDirectStatepointEnabled && !helixPostOptStatepointEnabled && !attrs.isExtern
         val rawCfg = CFG(insts)
         implicit val cfg: CFG =
           if (inDirectStatepointFn) {
@@ -2798,7 +2803,7 @@ private[codegen] abstract class AbstractCodeGen(
               case None         => cfg1
             }
           } else rawCfg
-        if (os.supportsCleanupLandingPads && !helixDirectStatepointEnabled) cleanupPads = CleanupLandingPads(cfg)
+        if (os.supportsCleanupLandingPads && !helixDirectStatepointEnabled && !helixPostOptStatepointEnabled) cleanupPads = CleanupLandingPads(cfg)
         val subprogram =
           if (generateLocalVariables && generateDebugMetadata)
             defnScopes.reserveSubprogram()

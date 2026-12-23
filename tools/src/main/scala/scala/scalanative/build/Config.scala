@@ -274,11 +274,18 @@ sealed trait Config {
   private[scalanative] lazy val useHelixGCBarriers: Boolean =
     compilerConfig.gc == GC.Helix
 
-  private[scalanative] lazy val helixDirectStatepointEnabled: Boolean =
+  private[scalanative] lazy val helixPostOptStatepointEnabled: Boolean =
     useHelixGCBarriers &&
       sys.env
-        .get("SCALANATIVE_HELIX_DIRECT_SP")
+        .get("GC_HELIX_POST_OPT_SP")
         .exists(v => v == "1" || v.equalsIgnoreCase("true"))
+
+  private[scalanative] lazy val helixDirectStatepointEnabled: Boolean =
+    useHelixGCBarriers &&
+      (helixPostOptStatepointEnabled ||
+        sys.env
+          .get("SCALANATIVE_HELIX_DIRECT_SP")
+          .exists(v => v == "1" || v.equalsIgnoreCase("true")))
 
   /** Single build-layer source of truth for Helix `preserve_mostcc` support
    *  shared by LLVM IR codegen and nativelib C compilation (guards against

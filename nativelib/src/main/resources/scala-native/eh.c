@@ -322,7 +322,11 @@ void *scalanative_current_exception(void) {
                : NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+#if defined(SCALANATIVE_HELIX_DIRECT_SP) || defined(SCALANATIVE_HELIX_POST_OPT_SP)
+#define SCALANATIVE_HELIX_TOKEN_LP 1
+#endif
+
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
 // Store the in-flight exception in HelixMutatorThread so it is scanned with
 // living mutator threads and never leaks a dangling TLS custom root on exit.
 extern void HelixMutator_SetCurrentException(void *obj);
@@ -858,7 +862,7 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
     atomic_store_explicit(&exceptionWrapper->obj, obj, memory_order_release);
-#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
     scalanative_helix_set_current_exception(obj);
 #endif
     _Unwind_Exception *unwindException = &exceptionWrapper->unwindException;
