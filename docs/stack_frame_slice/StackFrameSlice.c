@@ -6,15 +6,18 @@
 
 #include "StackFrameSlice.h"
 
-static intptr_t compute_self_rel(const StackFrameSlice *slice,
-                                 uintptr_t payloadAddr) {
+static intptr_t encode_payload_ref(const StackFrameSlice *slice,
+                                   uintptr_t payloadAddr,
+                                   uint32_t flags) {
   if (payloadAddr == (uintptr_t)0U) {
     return 0;
   }
-  uintptr_t selfAddr = (uintptr_t)slice;
-  uintptr_t diff = payloadAddr - selfAddr;
+  uintptr_t stored = payloadAddr;
+  if ((flags & SFS_FLAG_INLINE_PAYLOAD) != 0U) {
+    stored = payloadAddr - (uintptr_t)slice;
+  }
   intptr_t rel = 0;
-  memcpy(&rel, &diff, sizeof(rel));
+  memcpy(&rel, &stored, sizeof(rel));
   return rel;
 }
 
@@ -22,10 +25,13 @@ uintptr_t StackFrameSlice_PayloadBase(const StackFrameSlice *slice) {
   if (slice == NULL || slice->payloadRef == 0) {
     return (uintptr_t)0U;
   }
-  uintptr_t selfAddr = (uintptr_t)slice;
-  uintptr_t urel = 0U;
-  memcpy(&urel, &slice->payloadRef, sizeof(urel));
-  return selfAddr + urel;
+  uintptr_t uval = 0U;
+  memcpy(&uval, &slice->payloadRef, sizeof(uval));
+  uint32_t flags = (uint32_t)SFS_LOAD_RELAXED(&slice->flags);
+  if ((flags & SFS_FLAG_INLINE_PAYLOAD) != 0U) {
+    return (uintptr_t)slice + uval;
+  }
+  return uval;
 }
 
 void StackFrameSlice_Init(StackFrameSlice *slice,
@@ -37,8 +43,9 @@ void StackFrameSlice_Init(StackFrameSlice *slice,
     return;
   }
   /* Intentionally do NOT zero frame payload before `ip` is published. */
-  slice->payloadRef = compute_self_rel(slice, payloadAddr);
+  slice->payloadRef = encode_payload_ref(slice, payloadAddr, flags);
   slice->payloadSizeBytes = payloadSizeBytes;
+  slice->topCsrValidMask = 0U;
   slice->parentSliceObj = parentSliceObj;
   memset(slice->topRegSaveSlots, 0, sizeof(slice->topRegSaveSlots));
   uint32_t initFlags = (flags & ~SFS_STATE_MASK) | SFS_STATE_UNPUBLISHED;
@@ -51,7 +58,7 @@ void StackFrameSlice_BeginModify(StackFrameSlice *slice) {
     return;
   }
   for (;;) {
-    uint32_t cur = SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
     if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
       return;
     }
@@ -76,20 +83,42 @@ void StackFrameSlice_Publish(StackFrameSlice *slice,
   if (slice == NULL) {
     return;
   }
+  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+    return;
+  }
+  /* Require MODIFYING or UNPUBLISHED; spin briefly if GC_BUSY. */
   for (;;) {
-    uint32_t cur = SFS_LOAD_ACQUIRE(&slice->flags);
-    uint32_t next = (cur & ~SFS_STATE_MASK) | SFS_STATE_PUBLISHED;
-    if (markDirty && (cur & SFS_FLAG_IMMUTABLE) == 0U) {
-      next |= SFS_FLAG_DIRTY;
+    uint32_t st = cur & SFS_STATE_MASK;
+    if (st == SFS_STATE_GC_BUSY) {
+      SFS_CPU_PAUSE();
+      cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+      continue;
     }
-    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, next)) {
+    if (st != SFS_STATE_MODIFYING && st != SFS_STATE_UNPUBLISHED) {
+      return;
+    }
+    break;
+  }
+
+  /* Step 1: release-store `ip` BEFORE flipping state to PUBLISHED. */
+  SFS_STORE_RELEASE(&slice->ip, ip);
+  void *parentSnap = slice->parentSliceObj;
+
+  /* Step 2: CAS flags to PUBLISHED (with optional DIRTY). */
+  uint32_t nextFlags = 0U;
+  for (;;) {
+    nextFlags = (cur & ~SFS_STATE_MASK) | SFS_STATE_PUBLISHED;
+    if (markDirty) {
+      nextFlags |= SFS_FLAG_DIRTY;
+    }
+    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, nextFlags)) {
       break;
     }
   }
-  /* Single release store orders payload + flags writes before `ip` publish. */
-  SFS_STORE_RELEASE(&slice->ip, ip);
-  if (writeBarrierFn != NULL && slice->parentSliceObj != NULL) {
-    writeBarrierFn(slice, slice->parentSliceObj, wbCtx);
+
+  if (writeBarrierFn != NULL && (nextFlags & SFS_FLAG_IMMUTABLE) == 0U) {
+    writeBarrierFn(slice, parentSnap, wbCtx);
   }
 }
 
@@ -97,17 +126,17 @@ static uintptr_t load_walkable_ip(const StackFrameSlice *slice) {
   if (slice == NULL) {
     return (uintptr_t)0U;
   }
-  /* Acquire-load `ip` FIRST to synchronize-with Publish's release store,
-   * THEN acquire-load `flags`. */
-  uintptr_t ip = SFS_LOAD_ACQUIRE(&slice->ip);
-  if (ip == (uintptr_t)0U) {
-    return (uintptr_t)0U;
-  }
-  uint32_t flags = SFS_LOAD_ACQUIRE(&slice->flags);
+  /* Step 1: acquire-load `flags` FIRST; onlyPUBLISHED non-IMMUTABLE slices
+   * expose a valid `ip` (eliminating any [PUBLISHED, ip==0] window). */
+  uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
   if ((flags & SFS_FLAG_IMMUTABLE) != 0U) {
     return (uintptr_t)0U;
   }
-  return ip;
+  if ((flags & SFS_STATE_MASK) != SFS_STATE_PUBLISHED) {
+    return (uintptr_t)0U;
+  }
+  /* Step 2: acquire-load `ip`. */
+  return (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
 }
 
 bool StackFrameSlice_ShouldWalk(const StackFrameSlice *slice) {
@@ -118,11 +147,12 @@ bool StackFrameSlice_ConsumeDirty(StackFrameSlice *slice) {
   if (slice == NULL) {
     return false;
   }
-  uint32_t cur = SFS_LOAD_ACQUIRE(&slice->flags);
+  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
   if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
     return false;
   }
-  uint32_t prev = SFS_FETCH_AND_ACQ_REL(&slice->flags, (uint32_t)(~SFS_FLAG_DIRTY));
+  uint32_t prev = (uint32_t)SFS_FETCH_AND_ACQ_REL(
+      &slice->flags, (uint32_t)(~SFS_FLAG_DIRTY));
   return (prev & SFS_FLAG_DIRTY) != 0U;
 }
 
@@ -139,8 +169,10 @@ void StackFrameSlice_VisitHeaderRefs(StackFrameSlice *slice,
   }
 }
 
-static int walk_chain_frames(StackFrameSlice *slice,
+static int walk_chain_frames(uintptr_t payloadBase,
+                             uint32_t payloadSizeBytes,
                              uintptr_t initialIP,
+                             void *const *initialRegAddrs,
                              const uint8_t *refMapTable,
                              uint32_t refMapTableSize,
                              StackFrameSliceLookupFn lookupFn,
@@ -158,18 +190,18 @@ static int walk_chain_frames(StackFrameSlice *slice,
   if (lookupFn == NULL) {
     return REFMAP_ERR_ARG;
   }
-
-  uintptr_t curSp = StackFrameSlice_PayloadBase(slice);
-  if (curSp == (uintptr_t)0U ||
-      slice->payloadSizeBytes > UINTPTR_MAX - curSp) {
+  if (payloadBase == (uintptr_t)0U ||
+      payloadSizeBytes > UINTPTR_MAX - payloadBase) {
     return REFMAP_ERR_BOUNDS;
   }
-  uintptr_t sliceEnd = curSp + (uintptr_t)slice->payloadSizeBytes;
+
+  uintptr_t curSp = payloadBase;
+  uintptr_t sliceEnd = payloadBase + (uintptr_t)payloadSizeBytes;
   uintptr_t curIP = initialIP;
 
   void *regAddrs[REFMAP_MAX_CSR_REGS];
   for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
-    regAddrs[r] = &slice->topRegSaveSlots[r];
+    regAddrs[r] = initialRegAddrs[r];
   }
 
   uint32_t framesWalked = 0U;
@@ -177,6 +209,7 @@ static int walk_chain_frames(StackFrameSlice *slice,
     if (framesWalked >= SFS_MAX_FRAMES_PER_SLICE) {
       return SFS_ERR_LOOP;
     }
+    uintptr_t oldSp = curSp;
     uintptr_t strippedIP = SFS_StripCodePtr(curIP);
     SafepointFrameInfo info;
     memset(&info, 0, sizeof(info));
@@ -186,8 +219,8 @@ static int walk_chain_frames(StackFrameSlice *slice,
       if (fallbackFn == NULL) {
         return REFMAP_ERR_UNKNOWN_IP;
       }
-      uint32_t remaining = (uint32_t)(sliceEnd - curSp);
-      int frc = fallbackFn(curSp, remaining, strippedIP, fallbackCtx);
+      uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+      int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
       if (frc != REFMAP_OK) {
         return frc;
       }
@@ -195,20 +228,20 @@ static int walk_chain_frames(StackFrameSlice *slice,
       break;
     }
 
-    /* Strict forward-progress & bounds guard. */
-    if (info.frameSizeBytes > (uint32_t)(sliceEnd - curSp)) {
+    uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+    if (info.frameSizeBytes > remaining) {
       return REFMAP_ERR_BOUNDS;
     }
-    if (info.callerReturnIP != (uintptr_t)0U) {
-      if (info.callerSpDeltaBytes == 0U ||
-          info.callerSpDeltaBytes < info.frameSizeBytes ||
-          info.callerSpDeltaBytes > (uint32_t)(sliceEnd - curSp)) {
-        return SFS_ERR_LOOP;
-      }
+    if (info.callerSpDeltaBytes == 0U ||
+        info.callerSpDeltaBytes < info.frameSizeBytes) {
+      return SFS_ERR_LOOP;
+    }
+    if (info.callerSpDeltaBytes > remaining) {
+      return REFMAP_ERR_BOUNDS;
     }
 
     int rc = ReferenceMap_WalkBounded(
-        refMapTable, refMapTableSize, info.mapOffset, curSp,
+        refMapTable, refMapTableSize, info.mapOffset, oldSp,
         info.frameSizeBytes, regAddrs, REFMAP_MAX_CSR_REGS, mode,
         slotVisitor, derivedObserver, visitorCtx);
     if (rc != REFMAP_OK) {
@@ -216,23 +249,37 @@ static int walk_chain_frames(StackFrameSlice *slice,
     }
     framesWalked++;
 
-    if (info.callerReturnIP == (uintptr_t)0U) {
+    /* Step 2: stop cleanly when reaching bottom of slice. */
+    if (info.callerSpDeltaBytes == remaining) {
       break;
     }
 
-    /* Advance to caller frame and redirect CSR save addresses if provided. */
-    curSp += (uintptr_t)info.callerSpDeltaBytes;
-    curIP = info.callerReturnIP;
-    uint32_t callerRemaining = (uint32_t)(sliceEnd - curSp);
+    /* Step 3: BEFORE advancing curSp, read next return IP and CSR save
+     * locations relative to oldSp. */
+    if (info.returnAddrOffset < 0 ||
+        ((uint32_t)info.returnAddrOffset & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U ||
+        (uint32_t)info.returnAddrOffset > info.callerSpDeltaBytes ||
+        (info.callerSpDeltaBytes - (uint32_t)info.returnAddrOffset) < sizeof(uintptr_t)) {
+      return REFMAP_ERR_BOUNDS;
+    }
+    uintptr_t nextIP =
+        SFS_LoadPtrSlot((const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
+
     for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
       if ((info.csrPresentMask & (1U << r)) != 0U) {
-        if (info.csrSaveOffsets[r] > callerRemaining ||
-            (callerRemaining - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
+        if ((info.csrSaveOffsets[r] & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+          return REFMAP_ERR_ALIGNMENT;
+        }
+        if (info.csrSaveOffsets[r] > info.callerSpDeltaBytes ||
+            (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
           return REFMAP_ERR_BOUNDS;
         }
-        regAddrs[r] = (void *)(curSp + (uintptr_t)info.csrSaveOffsets[r]);
+        regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
       }
     }
+
+    curSp = oldSp + (uintptr_t)info.callerSpDeltaBytes;
+    curIP = nextIP;
   }
 
   if (outFramesWalked != NULL) {
@@ -241,14 +288,24 @@ static int walk_chain_frames(StackFrameSlice *slice,
   return REFMAP_OK;
 }
 
-int StackFrameSlice_WalkChainSTW(const StackFrameSlice *slice,
+static void populate_top_reg_addrs(StackFrameSlice *slice,
+                                   void *outAddrs[REFMAP_MAX_CSR_REGS]) {
+  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
+      outAddrs[r] = &slice->topRegSaveSlots[r];
+    } else {
+      outAddrs[r] = NULL;
+    }
+  }
+}
+
+int StackFrameSlice_ScanChainSTW(const StackFrameSlice *slice,
                                  const uint8_t *refMapTable,
                                  uint32_t refMapTableSize,
                                  StackFrameSliceLookupFn lookupFn,
                                  void *lookupCtx,
                                  StackFrameConservativeFallbackFn fallbackFn,
                                  void *fallbackCtx,
-                                 ReferenceMapWalkMode mode,
                                  ReferenceMapSlotVisitor slotVisitor,
                                  ReferenceMapDerivedObserver derivedObserver,
                                  void *visitorCtx,
@@ -260,10 +317,53 @@ int StackFrameSlice_WalkChainSTW(const StackFrameSlice *slice,
   if (ip == (uintptr_t)0U) {
     return REFMAP_OK;
   }
-  return walk_chain_frames((StackFrameSlice *)slice, ip, refMapTable,
-                           refMapTableSize, lookupFn, lookupCtx, fallbackFn,
-                           fallbackCtx, mode, slotVisitor, derivedObserver,
-                           visitorCtx, outFramesWalked);
+  const void *regAddrsConst[REFMAP_MAX_CSR_REGS];
+  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
+      regAddrsConst[r] = &slice->topRegSaveSlots[r];
+    } else {
+      regAddrsConst[r] = NULL;
+    }
+  }
+  /* Use memcpy into pointer array of void* only for uniform visitor signature
+   * in SCAN_ONLY mode (WalkBounded guarantees zero writes). */
+  void *regAddrs[REFMAP_MAX_CSR_REGS];
+  memcpy(regAddrs, regAddrsConst, sizeof(regAddrs));
+
+  return walk_chain_frames(StackFrameSlice_PayloadBase(slice),
+                           slice->payloadSizeBytes, ip, regAddrs,
+                           refMapTable, refMapTableSize, lookupFn, lookupCtx,
+                           fallbackFn, fallbackCtx, REFMAP_WALK_SCAN_ONLY,
+                           slotVisitor, derivedObserver, visitorCtx,
+                           outFramesWalked);
+}
+
+int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
+                                     const uint8_t *refMapTable,
+                                     uint32_t refMapTableSize,
+                                     StackFrameSliceLookupFn lookupFn,
+                                     void *lookupCtx,
+                                     StackFrameConservativeFallbackFn fallbackFn,
+                                     void *fallbackCtx,
+                                     ReferenceMapSlotVisitor slotVisitor,
+                                     ReferenceMapDerivedObserver derivedObserver,
+                                     void *visitorCtx,
+                                     uint32_t *outFramesWalked) {
+  if (outFramesWalked != NULL) {
+    *outFramesWalked = 0U;
+  }
+  uintptr_t ip = load_walkable_ip(slice);
+  if (ip == (uintptr_t)0U) {
+    return REFMAP_OK;
+  }
+  void *regAddrs[REFMAP_MAX_CSR_REGS];
+  populate_top_reg_addrs(slice, regAddrs);
+  return walk_chain_frames(StackFrameSlice_PayloadBase(slice),
+                           slice->payloadSizeBytes, ip, regAddrs,
+                           refMapTable, refMapTableSize, lookupFn, lookupCtx,
+                           fallbackFn, fallbackCtx, REFMAP_WALK_RELOCATE,
+                           slotVisitor, derivedObserver, visitorCtx,
+                           outFramesWalked);
 }
 
 int StackFrameSlice_WalkChainConcurrent(
@@ -282,13 +382,14 @@ int StackFrameSlice_WalkChainConcurrent(
   if (outFramesWalked != NULL) {
     *outFramesWalked = 0U;
   }
-  uintptr_t ip = load_walkable_ip(slice);
-  if (ip == (uintptr_t)0U) {
+  if (slice == NULL) {
     return REFMAP_OK;
   }
 
-  /* Atomically transition PUBLISHED -> GC_BUSY. */
-  uint32_t cur = SFS_LOAD_ACQUIRE(&slice->flags);
+  /* Atomically claim PUBLISHED -> GC_BUSY. Because Publish stores `ip`
+   * BEFORE flipping state to PUBLISHED, claiming PUBLISHED guarantees `ip`
+   * and payload are completely published. */
+  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
   if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
     return REFMAP_OK;
   }
@@ -300,19 +401,18 @@ int StackFrameSlice_WalkChainConcurrent(
     return SFS_ERR_BUSY;
   }
 
-  /* Re-verify `ip` after acquiring GC_BUSY. */
-  ip = SFS_LOAD_ACQUIRE(&slice->ip);
-  int rc = REFMAP_OK;
-  if (ip != (uintptr_t)0U) {
-    rc = walk_chain_frames(slice, ip, refMapTable, refMapTableSize, lookupFn,
-                           lookupCtx, fallbackFn, fallbackCtx, mode,
-                           slotVisitor, derivedObserver, visitorCtx,
-                           outFramesWalked);
-  }
+  uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+  void *regAddrs[REFMAP_MAX_CSR_REGS];
+  populate_top_reg_addrs(slice, regAddrs);
+  int rc = walk_chain_frames(StackFrameSlice_PayloadBase(slice),
+                             slice->payloadSizeBytes, ip, regAddrs,
+                             refMapTable, refMapTableSize, lookupFn, lookupCtx,
+                             fallbackFn, fallbackCtx, mode, slotVisitor,
+                             derivedObserver, visitorCtx, outFramesWalked);
 
   /* Restore GC_BUSY -> PUBLISHED preserving any concurrent DIRTY bit. */
   for (;;) {
-    uint32_t f = SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
     uint32_t restored = (f & ~SFS_STATE_MASK) | SFS_STATE_PUBLISHED;
     if (SFS_CAS_ACQ_REL(&slice->flags, &f, restored)) {
       break;

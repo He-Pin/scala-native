@@ -8,7 +8,6 @@
 
 #include <limits.h>
 
-
 #define REFMAP_DIRECT_CACHE_CAP (64U)
 
 /* Pure unsigned ZigZag encoding/decoding — zero signed-shift UB. */
@@ -137,7 +136,7 @@ static int validate_reg_addrs(uint32_t mask, void *const *regSaveAddrs,
       continue;
     }
     if (regSaveAddrs == NULL || r >= regSaveCount || regSaveAddrs[r] == NULL) {
-      return REFMAP_ERR_BOUNDS;
+      return REFMAP_ERR_UNRESOLVED_REG;
     }
     if ((((uintptr_t)regSaveAddrs[r]) & (uintptr_t)(ptrAlign - 1U)) != 0U) {
       return REFMAP_ERR_ALIGNMENT;
@@ -350,32 +349,47 @@ int ReferenceMap_Encode(const ReferenceMapDesc *desc,
   return REFMAP_OK;
 }
 
-static uintptr_t align_up_uptr(uintptr_t v, size_t align) {
+static bool align_up_checked(uintptr_t v, size_t align, uintptr_t *out) {
   uintptr_t mask = (uintptr_t)(align - 1U);
-  return (v + mask) & ~mask;
+  if (v > UINTPTR_MAX - mask) {
+    return false;
+  }
+  *out = (v + mask) & ~mask;
+  return true;
 }
 
-static void sort_i32_insertion(int32_t *arr, uint32_t n) {
-  for (uint32_t i = 1U; i < n; ++i) {
-    int32_t key = arr[i];
-    uint32_t j = i;
-    while (j > 0U && arr[j - 1U] > key) {
-      arr[j] = arr[j - 1U];
-      j--;
+/* Zero-allocation Shellsort (Ciura-extended gap sequence). */
+static void sort_i32_shell(int32_t *arr, uint32_t n) {
+  static const uint32_t gaps[] = {1750U, 701U, 301U, 132U, 57U, 23U, 10U, 4U, 1U};
+  for (uint32_t g = 0U; g < (uint32_t)(sizeof(gaps) / sizeof(gaps[0])); ++g) {
+    uint32_t gap = gaps[g];
+    if (gap >= n) continue;
+    for (uint32_t i = gap; i < n; ++i) {
+      int32_t tmp = arr[i];
+      uint32_t j = i;
+      while (j >= gap && arr[j - gap] > tmp) {
+        arr[j] = arr[j - gap];
+        j -= gap;
+      }
+      arr[j] = tmp;
     }
-    arr[j] = key;
   }
 }
 
-static void sort_derived_stack(ReferenceMapDerivedStack *arr, uint32_t n) {
-  for (uint32_t i = 1U; i < n; ++i) {
-    ReferenceMapDerivedStack key = arr[i];
-    uint32_t j = i;
-    while (j > 0U && arr[j - 1U].derivedSlot > key.derivedSlot) {
-      arr[j] = arr[j - 1U];
-      j--;
+static void sort_derived_stack_shell(ReferenceMapDerivedStack *arr, uint32_t n) {
+  static const uint32_t gaps[] = {701U, 301U, 132U, 57U, 23U, 10U, 4U, 1U};
+  for (uint32_t g = 0U; g < (uint32_t)(sizeof(gaps) / sizeof(gaps[0])); ++g) {
+    uint32_t gap = gaps[g];
+    if (gap >= n) continue;
+    for (uint32_t i = gap; i < n; ++i) {
+      ReferenceMapDerivedStack tmp = arr[i];
+      uint32_t j = i;
+      while (j >= gap && arr[j - gap].derivedSlot > tmp.derivedSlot) {
+        arr[j] = arr[j - gap];
+        j -= gap;
+      }
+      arr[j] = tmp;
     }
-    arr[j] = key;
   }
 }
 
@@ -429,12 +443,10 @@ int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
   }
   bool isNarrow = (raw->flags & REFMAP_FLAG_NARROW_SLOTS) != 0U;
   int32_t slotStride = isNarrow ? 4 : (int32_t)sizeof(void *);
-  if (isNarrow && (raw->directRegMask != 0U || raw->derivedCount != 0U ||
-                   raw->derivedRegMask != 0U)) {
+  if (isNarrow && (raw->directRegMask != 0U || raw->derivedCount != 0U)) {
     return REFMAP_ERR_FORMAT;
   }
-  if (raw->directStackCount > REFMAP_MAX_SLOTS ||
-      raw->derivedCount > REFMAP_MAX_DERIVED) {
+  if (raw->derivedCount > REFMAP_MAX_DERIVED) {
     return REFMAP_ERR_LIMIT;
   }
   if (raw->directStackCount > 0U && raw->directStackOffsetsBytes == NULL) {
@@ -447,52 +459,91 @@ int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
   uint32_t directRegMask = raw->directRegMask;
   int rc = validate_reg_mask(directRegMask);
   if (rc != REFMAP_OK) return rc;
-  rc = validate_reg_mask(raw->derivedRegMask);
-  if (rc != REFMAP_OK) return rc;
 
-  /* Auto-insert any missing stack or register base slot into direct roots. */
-  uint32_t maxDirect = raw->directStackCount + raw->derivedCount;
-  if (maxDirect > REFMAP_MAX_SLOTS) {
+  /* Fast zero-scratch path for reg-only or empty records. */
+  if (raw->directStackCount == 0U && raw->derivedCount == 0U) {
+    ReferenceMapDesc desc;
+    desc.flags = (uint8_t)((isNarrow ? REFMAP_FLAG_NARROW_SLOTS : 0U) |
+                           ((directRegMask != 0U) ? REFMAP_FLAG_HAS_REG_ROOTS : 0U));
+    desc.directRunCount = 0U;
+    desc.directRuns = NULL;
+    desc.directRegMask = directRegMask;
+    desc.derivedStackCount = 0U;
+    desc.derivedStack = NULL;
+    desc.derivedRegMask = 0U;
+    desc.derivedRegBaseIdx = NULL;
+    return ReferenceMap_Encode(&desc, outBuf, outCap, outBytesWritten);
+  }
+
+  uint64_t maxDirect64 =
+      (uint64_t)raw->directStackCount + (uint64_t)raw->derivedCount;
+  if (maxDirect64 > (uint64_t)UINT32_MAX) {
     return REFMAP_ERR_LIMIT;
   }
+  uint32_t maxDirect = (uint32_t)maxDirect64;
+
+  /* Validate derived register indices and auto-insert missing base regs /
+   * self-root regs into directRegMask. */
+  uint32_t derivedRegMask = 0U;
   for (uint32_t i = 0U; i < raw->derivedCount; ++i) {
-    if (raw->derived[i].baseIsReg) {
-      if (raw->derived[i].baseRegIdx >= REFMAP_MAX_CSR_REGS) {
-        return REFMAP_ERR_LIMIT;
-      }
-      directRegMask |= (1U << raw->derived[i].baseRegIdx);
+    const ReferenceMapRawDerived *e = &raw->derived[i];
+    if (e->baseIsReg && e->baseRegIdx >= REFMAP_MAX_CSR_REGS) {
+      return REFMAP_ERR_LIMIT;
+    }
+    if (e->derivedIsReg && e->derivedRegIdx >= REFMAP_MAX_CSR_REGS) {
+      return REFMAP_ERR_LIMIT;
+    }
+    if (e->derivedIsReg && e->baseIsReg && e->derivedRegIdx == e->baseRegIdx) {
+      /* Self-root register pair folds into directRegMask. */
+      directRegMask |= (1U << e->baseRegIdx);
+      continue;
+    }
+    if (e->baseIsReg) {
+      directRegMask |= (1U << e->baseRegIdx);
+    }
+    if (e->derivedIsReg) {
+      derivedRegMask |= (1U << e->derivedRegIdx);
     }
   }
+  if ((directRegMask & derivedRegMask) != 0U) {
+    return REFMAP_ERR_DISJOINT;
+  }
 
-  /* Carve caller-provided scratchBuf for sorted slots, runs, derivedStack. */
+  if (scratchBuf == NULL ||
+      scratchCap > UINTPTR_MAX - (uintptr_t)scratchBuf) {
+    return REFMAP_ERR_ARG;
+  }
   uintptr_t cur = (uintptr_t)scratchBuf;
   uintptr_t end = cur + (uintptr_t)scratchCap;
-  if (maxDirect > 0U || raw->derivedCount > 0U) {
-    if (scratchBuf == NULL || scratchCap > UINTPTR_MAX - cur) {
-      return REFMAP_ERR_ARG;
-    }
-  }
 
-  cur = align_up_uptr(cur, sizeof(int32_t));
-  if (cur > end || (end - cur) < (size_t)maxDirect * sizeof(int32_t)) {
+  if (!align_up_checked(cur, sizeof(int32_t), &cur) ||
+      cur > end || (end - cur) < (size_t)maxDirect * sizeof(int32_t)) {
     return REFMAP_ERR_OVERFLOW;
   }
   int32_t *slots = (int32_t *)cur;
   cur += (size_t)maxDirect * sizeof(int32_t);
 
-  cur = align_up_uptr(cur, sizeof(int32_t));
-  if (cur > end || (end - cur) < (size_t)maxDirect * sizeof(ReferenceMapRun)) {
+  if (!align_up_checked(cur, sizeof(int32_t), &cur) ||
+      cur > end || (end - cur) < (size_t)maxDirect * sizeof(ReferenceMapRun)) {
     return REFMAP_ERR_OVERFLOW;
   }
   ReferenceMapRun *runs = (ReferenceMapRun *)cur;
   cur += (size_t)maxDirect * sizeof(ReferenceMapRun);
 
-  cur = align_up_uptr(cur, sizeof(int32_t));
-  if (cur > end ||
+  if (!align_up_checked(cur, sizeof(int32_t), &cur) ||
+      cur > end ||
       (end - cur) < (size_t)raw->derivedCount * sizeof(ReferenceMapDerivedStack)) {
     return REFMAP_ERR_OVERFLOW;
   }
   ReferenceMapDerivedStack *dStack = (ReferenceMapDerivedStack *)cur;
+  cur += (size_t)raw->derivedCount * sizeof(ReferenceMapDerivedStack);
+
+  uint32_t derivedRegCount = popcount_u32(derivedRegMask);
+  if (!align_up_checked(cur, sizeof(uint32_t), &cur) ||
+      cur > end || (end - cur) < (size_t)derivedRegCount * sizeof(uint32_t)) {
+    return REFMAP_ERR_OVERFLOW;
+  }
+  uint32_t *dRegBaseIdx = (uint32_t *)cur;
 
   uint32_t nSlots = 0U;
   for (uint32_t i = 0U; i < raw->directStackCount; ++i) {
@@ -503,22 +554,30 @@ int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
     slots[nSlots++] = off / slotStride;
   }
   for (uint32_t i = 0U; i < raw->derivedCount; ++i) {
-    if (!raw->derived[i].baseIsReg) {
-      int32_t baseOff = raw->derived[i].baseOffsetBytes;
-      if ((baseOff % slotStride) != 0) {
+    const ReferenceMapRawDerived *e = &raw->derived[i];
+    if (!e->baseIsReg) {
+      if ((e->baseOffsetBytes % slotStride) != 0) {
         return REFMAP_ERR_ALIGNMENT;
       }
-      slots[nSlots++] = baseOff / slotStride;
+      slots[nSlots++] = e->baseOffsetBytes / slotStride;
+    }
+    /* Self-root stack pair (derived == base) is folded directly into D. */
+    if (!e->derivedIsReg && !e->baseIsReg &&
+        e->slotOffsetBytes == e->baseOffsetBytes) {
+      slots[nSlots++] = e->slotOffsetBytes / slotStride;
     }
   }
 
-  sort_i32_insertion(slots, nSlots);
-  /* Deduplicate sorted slots in place. */
+  sort_i32_shell(slots, nSlots);
   uint32_t uniqueSlots = 0U;
   for (uint32_t i = 0U; i < nSlots; ++i) {
     if (uniqueSlots == 0U || slots[i] != slots[uniqueSlots - 1U]) {
       slots[uniqueSlots++] = slots[i];
     }
+  }
+  /* Check REFMAP_MAX_SLOTS AFTER deduplication. */
+  if (uniqueSlots > REFMAP_MAX_SLOTS) {
+    return REFMAP_ERR_LIMIT;
   }
 
   /* Build canonical runs from unique sorted slots. */
@@ -547,31 +606,79 @@ int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
     idx = j;
   }
 
-  /* Build derivedStack[] with resolved baseDirectIdx. */
+  /* Resolve derived stack & register entries, skipping self-roots & deduping
+   * identical (derived, base) pairs. */
+  uint32_t dStackCount = 0U;
+  bool dRegFilled[REFMAP_MAX_CSR_REGS];
+  uint32_t dRegSaved[REFMAP_MAX_CSR_REGS];
+  memset(dRegFilled, 0, sizeof(dRegFilled));
+  memset(dRegSaved, 0, sizeof(dRegSaved));
+
   for (uint32_t i = 0U; i < raw->derivedCount; ++i) {
-    int32_t dOff = raw->derived[i].slotOffsetBytes;
-    if ((dOff % slotStride) != 0) {
-      return REFMAP_ERR_ALIGNMENT;
+    const ReferenceMapRawDerived *e = &raw->derived[i];
+    if ((!e->derivedIsReg && !e->baseIsReg &&
+         e->slotOffsetBytes == e->baseOffsetBytes) ||
+        (e->derivedIsReg && e->baseIsReg &&
+         e->derivedRegIdx == e->baseRegIdx)) {
+      continue; /* Already folded into D as a self-root. */
     }
-    dStack[i].derivedSlot = dOff / slotStride;
-    if (raw->derived[i].baseIsReg) {
+
+    uint32_t baseIdx = 0U;
+    if (e->baseIsReg) {
       uint32_t regLocal = 0U;
-      rc = reg_bit_index(directRegMask, raw->derived[i].baseRegIdx, &regLocal);
+      rc = reg_bit_index(directRegMask, e->baseRegIdx, &regLocal);
       if (rc != REFMAP_OK) return rc;
-      dStack[i].baseDirectIdx = uniqueSlots + regLocal;
+      baseIdx = uniqueSlots + regLocal;
     } else {
-      int32_t bSlot = raw->derived[i].baseOffsetBytes / slotStride;
-      uint32_t sIdx = 0U;
-      rc = find_slot_index(slots, uniqueSlots, bSlot, &sIdx);
+      int32_t bSlot = e->baseOffsetBytes / slotStride;
+      rc = find_slot_index(slots, uniqueSlots, bSlot, &baseIdx);
       if (rc != REFMAP_OK) return rc;
-      dStack[i].baseDirectIdx = sIdx;
+    }
+
+    if (e->derivedIsReg) {
+      if (dRegFilled[e->derivedRegIdx]) {
+        if (dRegSaved[e->derivedRegIdx] != baseIdx) {
+          return REFMAP_ERR_DISJOINT;
+        }
+        continue; /* Duplicate identical pair. */
+      }
+      dRegFilled[e->derivedRegIdx] = true;
+      dRegSaved[e->derivedRegIdx] = baseIdx;
+    } else {
+      if ((e->slotOffsetBytes % slotStride) != 0) {
+        return REFMAP_ERR_ALIGNMENT;
+      }
+      dStack[dStackCount].derivedSlot = e->slotOffsetBytes / slotStride;
+      dStack[dStackCount].baseDirectIdx = baseIdx;
+      dStackCount++;
     }
   }
-  sort_derived_stack(dStack, raw->derivedCount);
+
+  /* Sort and deduplicate identical (derivedSlot, baseDirectIdx) pairs. */
+  sort_derived_stack_shell(dStack, dStackCount);
+  uint32_t uniqueDerivedStack = 0U;
+  for (uint32_t i = 0U; i < dStackCount; ++i) {
+    if (uniqueDerivedStack > 0U &&
+        dStack[i].derivedSlot == dStack[uniqueDerivedStack - 1U].derivedSlot) {
+      if (dStack[i].baseDirectIdx ==
+          dStack[uniqueDerivedStack - 1U].baseDirectIdx) {
+        continue; /* Identical duplicate pair. */
+      }
+      return REFMAP_ERR_DISJOINT;
+    }
+    dStack[uniqueDerivedStack++] = dStack[i];
+  }
+
+  uint32_t drOut = 0U;
+  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    if ((derivedRegMask & (1U << r)) != 0U) {
+      dRegBaseIdx[drOut++] = dRegSaved[r];
+    }
+  }
 
   uint8_t flags = isNarrow ? REFMAP_FLAG_NARROW_SLOTS : 0U;
   if (directRegMask != 0U) flags |= REFMAP_FLAG_HAS_REG_ROOTS;
-  if (raw->derivedCount > 0U || raw->derivedRegMask != 0U) {
+  if (uniqueDerivedStack > 0U || derivedRegCount > 0U) {
     flags |= REFMAP_FLAG_HAS_DERIVED;
   }
 
@@ -580,10 +687,10 @@ int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
   desc.directRunCount = runCount;
   desc.directRuns = (runCount > 0U) ? runs : NULL;
   desc.directRegMask = directRegMask;
-  desc.derivedStackCount = raw->derivedCount;
-  desc.derivedStack = (raw->derivedCount > 0U) ? dStack : NULL;
-  desc.derivedRegMask = raw->derivedRegMask;
-  desc.derivedRegBaseIdx = raw->derivedRegBaseIdx;
+  desc.derivedStackCount = uniqueDerivedStack;
+  desc.derivedStack = (uniqueDerivedStack > 0U) ? dStack : NULL;
+  desc.derivedRegMask = derivedRegMask;
+  desc.derivedRegBaseIdx = (derivedRegCount > 0U) ? dRegBaseIdx : NULL;
 
   return ReferenceMap_Encode(&desc, outBuf, outCap, outBytesWritten);
 }
@@ -610,11 +717,8 @@ static int resolve_direct_addr_streaming(const uint8_t *table,
       uint32_t rawGap = 0U, cntMinus1 = 0U;
       (void)read_uvarint_canonical(table, tableSize, &rpos, &rawGap);
       (void)read_uvarint_canonical(table, tableSize, &rpos, &cntMinus1);
-      if (i == 0U) {
-        cursor = (int64_t)zigzag_decode_i32(rawGap);
-      } else {
-        cursor += (int64_t)rawGap + 1;
-      }
+      cursor = (i == 0U) ? (int64_t)zigzag_decode_i32(rawGap)
+                         : (cursor + (int64_t)rawGap + 1);
       uint32_t cnt = cntMinus1 + 1U;
       if (targetIdx < seen + cnt) {
         uint32_t inRun = targetIdx - seen;
@@ -714,7 +818,6 @@ static int walk_internal(const uint8_t *table,
   int32_t cachedLocs[REFMAP_DIRECT_CACHE_CAP];
   bool cachedIsReg[REFMAP_DIRECT_CACHE_CAP];
   uint32_t cacheCount = 0U;
-  bool cacheFull = false;
 
   for (uint32_t i = 0U; i < runCount; ++i) {
     uint32_t rawGap = 0U;
@@ -759,20 +862,15 @@ static int walk_internal(const uint8_t *table,
       if (rc != REFMAP_OK) return rc;
     }
 
-    if (hasDerived && !cacheFull) {
-      for (uint32_t k = 0U; k < cnt; ++k) {
-        if (cacheCount < REFMAP_DIRECT_CACHE_CAP) {
-          int32_t off = (int32_t)((cursor + (int64_t)k) * slotStride);
-          uintptr_t addr = 0U;
-          (void)offset_ptr_bytes_checked(frameBase, off, slotWidth, &addr);
-          cachedAddrs[cacheCount] = addr;
-          cachedLocs[cacheCount] = off;
-          cachedIsReg[cacheCount] = false;
-          cacheCount++;
-        } else {
-          cacheFull = true;
-          break;
-        }
+    if (hasDerived && cacheCount < REFMAP_DIRECT_CACHE_CAP) {
+      for (uint32_t k = 0U; k < cnt && cacheCount < REFMAP_DIRECT_CACHE_CAP; ++k) {
+        int32_t off = (int32_t)((cursor + (int64_t)k) * slotStride);
+        uintptr_t addr = 0U;
+        (void)offset_ptr_bytes_checked(frameBase, off, slotWidth, &addr);
+        cachedAddrs[cacheCount] = addr;
+        cachedLocs[cacheCount] = off;
+        cachedIsReg[cacheCount] = false;
+        cacheCount++;
       }
     }
     cursor = nextCursor;
@@ -790,18 +888,13 @@ static int walk_internal(const uint8_t *table,
     }
     rc = validate_reg_addrs(directRegMask, regSaveAddrs, regSaveCount);
     if (rc != REFMAP_OK) return rc;
-    if (hasDerived && !cacheFull) {
-      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    if (hasDerived && cacheCount < REFMAP_DIRECT_CACHE_CAP) {
+      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS && cacheCount < REFMAP_DIRECT_CACHE_CAP; ++r) {
         if ((directRegMask & (1U << r)) == 0U) continue;
-        if (cacheCount < REFMAP_DIRECT_CACHE_CAP) {
-          cachedAddrs[cacheCount] = (uintptr_t)regSaveAddrs[r];
-          cachedLocs[cacheCount] = (int32_t)r;
-          cachedIsReg[cacheCount] = true;
-          cacheCount++;
-        } else {
-          cacheFull = true;
-          break;
-        }
+        cachedAddrs[cacheCount] = (uintptr_t)regSaveAddrs[r];
+        cachedLocs[cacheCount] = (int32_t)r;
+        cachedIsReg[cacheCount] = true;
+        cacheCount++;
       }
     }
   }
@@ -844,7 +937,6 @@ static int walk_internal(const uint8_t *table,
     derivedStackPos = pos;
     int64_t dCursor = 0;
 
-    /* Two-pointer streaming D ∩ V == ∅ state. */
     uint32_t runIdx = 0U;
     uint32_t rScanPos = runsStartPos;
     int64_t rStart = 0;
@@ -858,8 +950,7 @@ static int walk_internal(const uint8_t *table,
     }
 
     for (uint32_t i = 0U; i < derivedStackCount; ++i) {
-      uint32_t rawSlot = 0U;
-      uint32_t baseIdx = 0U;
+      uint32_t rawSlot = 0U, baseIdx = 0U;
       rc = read_uvarint_canonical(table, tableSize, &pos, &rawSlot);
       if (rc != REFMAP_OK) return rc;
       rc = read_uvarint_canonical(table, tableSize, &pos, &baseIdx);
@@ -886,7 +977,6 @@ static int walk_internal(const uint8_t *table,
         if (rc != REFMAP_OK) return rc;
       }
 
-      /* Advance direct run pointer while rEnd <= dCursor (O(1) extra space). */
       while (runIdx < runCount && rEnd <= dCursor) {
         runIdx++;
         if (runIdx < runCount) {
@@ -929,7 +1019,7 @@ static int walk_internal(const uint8_t *table,
       int32_t bLoc = 0;
       bool bIsReg = false;
       (void)offset_ptr_bytes_checked(frameBase, dOff, slotWidth, &dAddr);
-      if (!cacheFull && baseIdx < cacheCount) {
+      if (baseIdx < cacheCount) {
         bAddr = cachedAddrs[baseIdx];
       } else {
         (void)resolve_direct_addr_streaming(
@@ -951,7 +1041,7 @@ static int walk_internal(const uint8_t *table,
       uintptr_t bAddr = 0U;
       int32_t bLoc = 0;
       bool bIsReg = false;
-      if (!cacheFull && baseIdx < cacheCount) {
+      if (baseIdx < cacheCount) {
         bAddr = cachedAddrs[baseIdx];
       } else {
         (void)resolve_direct_addr_streaming(
@@ -1005,7 +1095,7 @@ static int walk_internal(const uint8_t *table,
       int32_t bLoc = 0;
       bool bIsReg = false;
       (void)offset_ptr_bytes_checked(frameBase, dOff, slotWidth, &dAddr);
-      if (!cacheFull && baseIdx < cacheCount) {
+      if (baseIdx < cacheCount) {
         bAddr = cachedAddrs[baseIdx];
         bLoc = cachedLocs[baseIdx];
         bIsReg = cachedIsReg[baseIdx];
@@ -1035,7 +1125,7 @@ static int walk_internal(const uint8_t *table,
       uintptr_t bAddr = 0U;
       int32_t bLoc = 0;
       bool bIsReg = false;
-      if (!cacheFull && baseIdx < cacheCount) {
+      if (baseIdx < cacheCount) {
         bAddr = cachedAddrs[baseIdx];
         bLoc = cachedLocs[baseIdx];
         bIsReg = cachedIsReg[baseIdx];

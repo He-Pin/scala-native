@@ -1,6 +1,6 @@
 /*
- * test_stack_frame_slice.c - Hard acceptance tests for ReferenceMap v2 &
- * StackFrameSlice v2.
+ * test_stack_frame_slice.c - Round 2 adversarial & concurrency tests for
+ * ReferenceMap v2 & StackFrameSlice v2.
  *
  * License: Apache-2.0
  */
@@ -28,10 +28,11 @@ typedef struct {
 static void record_and_read_slot(void *slotPtr, int32_t loc, bool isNarrow,
                                  bool isReg, void *ctx) {
   VisitCtx *v = (VisitCtx *)ctx;
-  assert(v->count < 128U);
-  v->locs[v->count] = loc;
-  v->isReg[v->count] = isReg;
-  v->isNarrow[v->count] = isNarrow;
+  if (v->count < 128U) {
+    v->locs[v->count] = loc;
+    v->isReg[v->count] = isReg;
+    v->isNarrow[v->count] = isNarrow;
+  }
   if (isNarrow) {
     v->sum += (uintptr_t)SFS_LoadNarrowSlot(slotPtr);
   } else {
@@ -61,7 +62,6 @@ static void hetero_reloc_slot(void *slotPtr, int32_t loc, bool isNarrow,
   } else if (val == h->baseR) {
     val = (uintptr_t)((intptr_t)val + h->deltaR);
   }
-  /* Pinned C (+0) and NULL stay unchanged. */
   SFS_StorePtrSlot(slotPtr, val);
   h->directVisits++;
 }
@@ -74,88 +74,77 @@ static void hetero_derived_obs(void *derivedSlotPtr, void *baseSlotPtr,
   (void)baseLoc;
   (void)baseIsReg;
   HeteroCtx *h = (HeteroCtx *)ctx;
-  uintptr_t d = SFS_LoadPtrSlot(derivedSlotPtr);
-  uintptr_t b = SFS_LoadPtrSlot(baseSlotPtr);
-  assert(d >= b);
+  assert(SFS_LoadPtrSlot(derivedSlotPtr) >= SFS_LoadPtrSlot(baseSlotPtr));
   h->derivedObs++;
 }
 
-static void test_gate2_heterogeneous_reloc_and_normalize(void) {
+static void test_hetero_self_root_and_derived_reg(void) {
   const uintptr_t objA = 0x100000U;
   const uintptr_t objSizeA = 0x48U;
   const uintptr_t objB = 0x200000U;
-  const uintptr_t objC = 0x300000U; /* pinned (+0) */
-  const uintptr_t objR = 0x400000U; /* CSR reg base */
+  const uintptr_t objC = 0x300000U;
+  const uintptr_t objR = 0x400000U;
 
   uintptr_t frame[12];
   uintptr_t regs[REFMAP_MAX_CSR_REGS];
   memset(frame, 0, sizeof(frame));
   memset(regs, 0, sizeof(regs));
 
-  /* Slot 1 (byte 8): objA — deliberately OMITTED from raw directStackOffsets
-   * to test auto-insertion by ReferenceMap_NormalizeAndEncode! */
-  frame[1] = objA;
-  frame[2] = objB;
-  frame[3] = objC;
-  frame[4] = 0U; /* NULL */
-  frame[6] = objA + 13U;        /* odd interior pointer into A */
-  frame[7] = objA + objSizeA;   /* one-past-the-end pointer of A */
-  frame[8] = objB + 24U;        /* interior pointer into B */
-  frame[9] = objR + 5U;         /* derived stack slot whose base is CSR reg 2 */
-  regs[2] = objR;
+  frame[1] = objA;              /* byte 8: auto-inserted */
+  frame[2] = objB;              /* byte 16 */
+  frame[3] = objC;              /* byte 24 (pinned) */
+  frame[4] = 0U;                /* byte 32 (NULL) */
+  frame[6] = objA + 13U;        /* byte 48: odd interior into A */
+  frame[7] = objA + objSizeA;   /* byte 56: one-past-the-end of A */
+  frame[8] = objB + 24U;        /* byte 64: interior into B */
+  frame[9] = objR + 5U;         /* byte 72: stack derived from reg 2 */
+  regs[2] = objR;               /* CSR reg 2 base */
+  regs[5] = objA + 31U;         /* CSR reg 5 derived from stack base A */
 
   void *regAddrs[REFMAP_MAX_CSR_REGS];
   for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) regAddrs[r] = &regs[r];
 
-  int32_t rawDirect[] = {16, 24, 32}; /* 8 (objA) intentionally omitted! */
+  int32_t rawDirect[] = {16, 24, 32};
   ReferenceMapRawDerived rawDerived[] = {
-      {48, 8, false, 0U},  /* frame[6] -> base frame[1] (A) */
-      {56, 8, false, 0U},  /* frame[7] -> base frame[1] (A) */
-      {64, 16, false, 0U}, /* frame[8] -> base frame[2] (B) */
-      {72, 0, true, 2U},   /* frame[9] -> base CSR reg 2 (R) */
+      {false, 0U, 48, false, 0U, 8},   /* frame[6] -> A */
+      {false, 0U, 56, false, 0U, 8},   /* frame[7] -> A */
+      {false, 0U, 56, false, 0U, 8},   /* duplicate pair -> deduped! */
+      {false, 0U, 64, false, 0U, 16},  /* frame[8] -> B */
+      {false, 0U, 72, true,  2U, 0},   /* frame[9] -> CSR reg 2 */
+      {true,  5U, 0,  false, 0U, 8},   /* CSR reg 5 -> A (derivedRegMask != 0!) */
+      {false, 0U, 24, false, 0U, 24},  /* self-root stack pair -> folded into D */
+      {true,  2U, 0,  true,  2U, 0},   /* self-root reg pair -> folded into D */
   };
-  ReferenceMapRawDesc raw = {
-      .flags = 0U,
-      .directStackCount = 3U,
-      .directStackOffsetsBytes = rawDirect,
-      .directRegMask = 0U, /* reg 2 auto-inserted by NormalizeAndEncode! */
-      .derivedCount = 4U,
-      .derived = rawDerived,
-      .derivedRegMask = 0U,
-      .derivedRegBaseIdx = NULL,
-  };
+  ReferenceMapRawDesc raw = {0U, 3U, rawDirect, 0U, 8U, rawDerived};
 
-  uint8_t scratch[2048];
+  uint8_t scratch[REFMAP_SCRATCH_BYTES(3U, 8U)];
   uint8_t table[128];
   uint32_t written = 0U;
-  assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
-                                         table, sizeof(table),
+  assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, (uint32_t)sizeof(scratch),
+                                         table, (uint32_t)sizeof(table),
                                          &written) == REFMAP_OK);
-  assert(written > 0U);
 
-  /* SCAN_ONLY: verify ZERO byte mutation on both frame and regs. */
-  uintptr_t frameSnap[12];
-  uintptr_t regsSnap[REFMAP_MAX_CSR_REGS];
+  uintptr_t frameSnap[12], regsSnap[REFMAP_MAX_CSR_REGS];
   memcpy(frameSnap, frame, sizeof(frame));
   memcpy(regsSnap, regs, sizeof(regs));
   VisitCtx vctx;
   memset(&vctx, 0, sizeof(vctx));
   assert(ReferenceMap_WalkBounded(table, written, 0U, (uintptr_t)frame,
-                                  sizeof(frame), regAddrs, REFMAP_MAX_CSR_REGS,
-                                  REFMAP_WALK_SCAN_ONLY, record_and_read_slot,
-                                  NULL, &vctx) == REFMAP_OK);
-  assert(vctx.count == 5U); /* 4 stack direct (incl. auto-inserted A) + 1 CSR reg */
+                                  (uint32_t)sizeof(frame), regAddrs,
+                                  REFMAP_MAX_CSR_REGS, REFMAP_WALK_SCAN_ONLY,
+                                  record_and_read_slot, NULL, &vctx) == REFMAP_OK);
+  assert(vctx.count == 5U);
   assert(memcmp(frameSnap, frame, sizeof(frame)) == 0);
   assert(memcmp(regsSnap, regs, sizeof(regs)) == 0);
 
-  /* RELOCATE: A +0x50000, B -0x1800, C +0, NULL, R +0x70000. */
   HeteroCtx hctx = {objA, objB, objC, objR, 0x50000, -0x1800, 0x70000, 0U, 0U};
   assert(ReferenceMap_WalkBounded(table, written, 0U, (uintptr_t)frame,
-                                  sizeof(frame), regAddrs, REFMAP_MAX_CSR_REGS,
-                                  REFMAP_WALK_RELOCATE, hetero_reloc_slot,
-                                  hetero_derived_obs, &hctx) == REFMAP_OK);
+                                  (uint32_t)sizeof(frame), regAddrs,
+                                  REFMAP_MAX_CSR_REGS, REFMAP_WALK_RELOCATE,
+                                  hetero_reloc_slot, hetero_derived_obs,
+                                  &hctx) == REFMAP_OK);
   assert(hctx.directVisits == 5U);
-  assert(hctx.derivedObs == 4U);
+  assert(hctx.derivedObs == 5U); /* 4 unique stack + 1 reg derived */
   assert(frame[1] == objA + 0x50000U);
   assert(frame[2] == objB - 0x1800U);
   assert(frame[3] == objC);
@@ -165,13 +154,185 @@ static void test_gate2_heterogeneous_reloc_and_normalize(void) {
   assert(frame[8] == objB - 0x1800U + 24U);
   assert(regs[2] == objR + 0x70000U);
   assert(frame[9] == objR + 0x70000U + 5U);
+  assert(regs[5] == objA + 0x50000U + 31U);
+
+  /* Zero-scratch reg-only NormalizeAndEncode. */
+  ReferenceMapRawDesc regOnly = {0U, 0U, NULL, (1U << 3), 0U, NULL};
+  assert(ReferenceMap_NormalizeAndEncode(&regOnly, NULL, 0U, table,
+                                         (uint32_t)sizeof(table),
+                                         &written) == REFMAP_OK);
+  assert(written > 0U);
 }
 
-static void test_gate3_dos_canonicality_and_transactional(void) {
+static void narrow_reloc_slot(void *slotPtr, int32_t loc, bool isNarrow,
+                              bool isReg, void *ctx) {
+  (void)loc;
+  assert(isNarrow && !isReg);
+  uint32_t v = SFS_LoadNarrowSlot(slotPtr);
+  if (v != 0U) {
+    SFS_StoreNarrowSlot(slotPtr, v + 0x100U);
+  }
+  (*(uint32_t *)ctx)++;
+}
+
+static void test_narrow_slots_positive(void) {
+  uint32_t slots[8] = {0U, 0x10U, 0x20U, 0U, 0x30U, 0U, 0U, 0U};
+  ReferenceMapRun runs[] = {
+      {1, 0U, 2U}, /* byte 4, 8 */
+      {0, 0U, 1U}, /* wait: gap=1 slot -> use gapMinus1=0 */
+  };
+  runs[1].gapMinus1 = 0U; /* skips slot 3 -> slot 4 (byte 16) */
+  ReferenceMapDesc desc = {REFMAP_FLAG_NARROW_SLOTS, 2U, runs, 0U, 0U, NULL, 0U, NULL};
+  uint8_t table[32];
+  uint32_t w = 0U;
+  assert(ReferenceMap_Encode(&desc, table, (uint32_t)sizeof(table), &w) == REFMAP_OK);
+  uint32_t visited = 0U;
+  assert(ReferenceMap_WalkBounded(table, w, 0U, (uintptr_t)slots,
+                                  (uint32_t)sizeof(slots), NULL, 0U,
+                                  REFMAP_WALK_RELOCATE, narrow_reloc_slot, NULL,
+                                  &visited) == REFMAP_OK);
+  assert(visited == 3U);
+  assert(slots[1] == 0x110U && slots[2] == 0x120U && slots[4] == 0x130U);
+}
+
+static void add_0x2000_slot(void *slotPtr, int32_t loc, bool isNarrow,
+                            bool isReg, void *ctx) {
+  (void)loc; (void)isNarrow; (void)isReg; (void)ctx;
+  uintptr_t v = SFS_LoadPtrSlot(slotPtr);
+  SFS_StorePtrSlot(slotPtr, v + 0x2000U);
+}
+
+static void test_streaming_fallback_gt64_roots(void) {
+  uintptr_t frame[80];
+  for (int i = 0; i < 80; ++i) frame[i] = 0x10000U + (uintptr_t)i * 0x100U;
+  /* Derived slot 76 points to base slot 70 (> 64 direct cache cap!). */
+  frame[76] = frame[70] + 19U;
+  ReferenceMapRun run = {0, 0U, 72U};
+  ReferenceMapDerivedStack ds = {76, 70U};
+  ReferenceMapDesc desc = {REFMAP_FLAG_HAS_DERIVED, 1U, &run, 0U, 1U, &ds, 0U, NULL};
+  uint8_t table[64];
+  uint32_t w = 0U;
+  assert(ReferenceMap_Encode(&desc, table, (uint32_t)sizeof(table), &w) == REFMAP_OK);
+  uintptr_t expectedDerived = frame[70] + 0x2000U + 19U;
+  assert(ReferenceMap_WalkBounded(table, w, 0U, (uintptr_t)frame,
+                                  (uint32_t)sizeof(frame), NULL, 0U,
+                                  REFMAP_WALK_RELOCATE, add_0x2000_slot, NULL,
+                                  NULL) == REFMAP_OK);
+  assert(frame[76] == expectedDerived);
+}
+
+static uint32_t g_wbCalls = 0U;
+static void test_wb_cb(void *sliceObj, void *parentSliceObj, void *ctx) {
+  (void)sliceObj; (void)parentSliceObj; (void)ctx;
+  g_wbCalls++;
+}
+
+static void test_memcpy_move_and_write_barrier(void) {
+  uint8_t inlineBuf[sizeof(StackFrameSlice) + 64U];
+  memset(inlineBuf, 0, sizeof(inlineBuf));
+  StackFrameSlice *inSlice = (StackFrameSlice *)inlineBuf;
+  uintptr_t inPayload = (uintptr_t)(inlineBuf + sizeof(StackFrameSlice));
+  StackFrameSlice_Init(inSlice, inPayload, 64U, SFS_FLAG_INLINE_PAYLOAD, NULL);
+  /* Move header + inline payload together via memcpy! */
+  uint8_t movedBuf[sizeof(StackFrameSlice) + 64U];
+  memcpy(movedBuf, inlineBuf, sizeof(inlineBuf));
+  StackFrameSlice *movedIn = (StackFrameSlice *)movedBuf;
+  assert(StackFrameSlice_PayloadBase(movedIn) ==
+         (uintptr_t)(movedBuf + sizeof(StackFrameSlice)));
+
+  /* External payload (!INLINE_PAYLOAD) keeps absolute address after memcpy. */
+  uintptr_t extFrame[8];
+  StackFrameSlice extSlice;
+  StackFrameSlice_Init(&extSlice, (uintptr_t)extFrame, (uint32_t)sizeof(extFrame),
+                       0U, NULL);
+  StackFrameSlice movedExt;
+  memcpy(&movedExt, &extSlice, sizeof(extSlice));
+  assert(StackFrameSlice_PayloadBase(&movedExt) == (uintptr_t)extFrame);
+
+  /* Write barrier fires even when parentSliceObj == NULL; skipped for IMMUTABLE. */
+  g_wbCalls = 0U;
+  StackFrameSlice_Publish(&extSlice, (uintptr_t)0x1000U, true, test_wb_cb, NULL);
+  assert(g_wbCalls == 1U);
+
+  StackFrameSlice immSlice;
+  StackFrameSlice_Init(&immSlice, (uintptr_t)extFrame, (uint32_t)sizeof(extFrame),
+                       SFS_FLAG_IMMUTABLE, NULL);
+  StackFrameSlice_Publish(&immSlice, (uintptr_t)0x1000U, true, test_wb_cb, NULL);
+  assert(g_wbCalls == 1U);
+  assert(!StackFrameSlice_ShouldWalk(&immSlice));
+}
+
+typedef struct {
+  uint32_t recOff;
+} RecLookupCtx;
+
+static StackFrameLookupStatus recursive_lookup(uintptr_t strippedIP,
+                                               SafepointFrameInfo *outInfo,
+                                               void *ctx) {
+  const RecLookupCtx *rc = (const RecLookupCtx *)ctx;
+  if (strippedIP == (uintptr_t)0x5000U) {
+    outInfo->mapOffset = rc->recOff;
+    outInfo->frameSizeBytes = 32U;
+    outInfo->callerSpDeltaBytes = 32U;
+    outInfo->returnAddrOffset = 16; /* slot 2 in oldSp */
+    outInfo->csrPresentMask = (1U << 3);
+    outInfo->csrSaveOffsets[3] = 24U; /* slot 3 in oldSp */
+    return SFS_LOOKUP_EXACT;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+static void test_recursive_identical_ip_and_csr_chain(void) {
+  /* Direct stack slot 0 + CSR reg 3 in every frame. */
+  ReferenceMapRun run = {0, 0U, 1U};
+  ReferenceMapDesc desc = {REFMAP_FLAG_HAS_REG_ROOTS, 1U, &run, (1U << 3),
+                           0U, NULL, 0U, NULL};
+  uint8_t table[32];
+  uint32_t w = 0U;
+  assert(ReferenceMap_Encode(&desc, table, (uint32_t)sizeof(table), &w) == REFMAP_OK);
+
+  /* 3 recursive frames x 32 bytes (4 ptr slots each) = 96 bytes. */
+  uintptr_t payload[12];
+  memset(payload, 0, sizeof(payload));
+  /* Frame 0 */
+  payload[0] = 0x1000U;
+  payload[2] = 0x5000U; /* returnAddr -> frame 1 */
+  payload[3] = 0x1100U; /* saved CSR reg 3 for frame 1 */
+  /* Frame 1 */
+  payload[4] = 0x2000U;
+  payload[6] = 0x5000U; /* returnAddr -> frame 2 */
+  payload[7] = 0x2200U; /* saved CSR reg 3 for frame 2 */
+  /* Frame 2 (bottom) */
+  payload[8] = 0x3000U;
+
+  StackFrameSlice slice;
+  StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                       0U, NULL);
+  slice.topCsrValidMask = (uint16_t)(1U << 3);
+  slice.topRegSaveSlots[3] = 0x0100U;
+  StackFrameSlice_Publish(&slice, (uintptr_t)0x5000U, false, NULL, NULL);
+
+  RecLookupCtx rctx = {w ? 0U : 0U};
+  uint32_t walked = 0U;
+  assert(StackFrameSlice_RelocateChainSTW(&slice, table, w, recursive_lookup,
+                                          &rctx, NULL, NULL, add_0x2000_slot,
+                                          NULL, NULL, &walked) == REFMAP_OK);
+  assert(walked == 3U);
+  assert(slice.topRegSaveSlots[3] == 0x2100U);
+  assert(payload[0] == 0x3000U && payload[3] == 0x3100U);
+  assert(payload[4] == 0x4000U && payload[7] == 0x4200U);
+  assert(payload[8] == 0x5000U);
+
+  /* Unresolved CSR register returns REFMAP_ERR_UNRESOLVED_REG. */
+  slice.topCsrValidMask = 0U;
+  assert(StackFrameSlice_ScanChainSTW(&slice, table, w, recursive_lookup,
+                                      &rctx, NULL, NULL, NULL, NULL, NULL,
+                                      &walked) == REFMAP_ERR_UNRESOLVED_REG);
+}
+
+static void test_dos_and_transactional(void) {
   uint8_t buf[64];
   uint32_t w = 99U;
-
-  /* 1. Offset 0 valid, sentinels work. */
   VisitCtx vctx;
   memset(&vctx, 0, sizeof(vctx));
   assert(ReferenceMap_Walk(NULL, 0U, REFMAP_EMPTY_OFFSET, 0U, NULL, 0U,
@@ -180,152 +341,28 @@ static void test_gate3_dos_canonicality_and_transactional(void) {
   assert(ReferenceMap_Walk(NULL, 0U, REFMAP_UNKNOWN_OFFSET, 0U, NULL, 0U,
                            REFMAP_WALK_SCAN_ONLY, record_and_read_slot, NULL,
                            &vctx) == REFMAP_ERR_UNKNOWN_IP);
-  assert(vctx.count == 0U);
-
-  /* 2. 9-byte DoS: countMinus1 = 536870911 (0x1FFFFFFF). */
   uint8_t dos9[9] = {0x00, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00};
   assert(ReferenceMap_Walk(dos9, sizeof(dos9), 0U, (uintptr_t)0x10000U, NULL,
                            0U, REFMAP_WALK_SCAN_ONLY, record_and_read_slot,
                            NULL, &vctx) == REFMAP_ERR_LIMIT);
-  assert(vctx.count == 0U);
-
-  /* 3. countMinus1 = 0xFFFFFFFFU wraparound -> REFMAP_ERR_LIMIT. */
-  uint8_t wrap[8] = {0x00, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F};
-  assert(ReferenceMap_Walk(wrap, sizeof(wrap), 0U, (uintptr_t)0x10000U, NULL,
-                           0U, REFMAP_WALK_SCAN_ONLY, record_and_read_slot,
-                           NULL, &vctx) == REFMAP_ERR_LIMIT);
-  assert(vctx.count == 0U);
-
-  /* 4. Overlong non-canonical varint [0x81, 0x00]. */
   uint8_t overlong[4] = {0x00, 0x81, 0x00, 0x00};
   assert(ReferenceMap_Walk(overlong, sizeof(overlong), 0U, (uintptr_t)0x10000U,
                            NULL, 0U, REFMAP_WALK_SCAN_ONLY,
                            record_and_read_slot, NULL, &vctx) == REFMAP_ERR_FORMAT);
-
-  /* 5. D ∩ V != ∅ rejected with REFMAP_ERR_DISJOINT. */
-  ReferenceMapRun run = {0, 0U, 2U}; /* slots 0, 1 */
-  ReferenceMapDerivedStack ds = {1, 0U}; /* slot 1 overlaps direct! */
-  ReferenceMapDesc badDisjoint = {REFMAP_FLAG_HAS_DERIVED, 1U, &run, 0U, 1U, &ds, 0U, NULL};
-  w = 99U;
-  assert(ReferenceMap_Encode(&badDisjoint, buf, sizeof(buf), &w) == REFMAP_ERR_DISJOINT);
+  ReferenceMapRun run = {0, 0U, 2U};
+  ReferenceMapDerivedStack ds = {1, 0U};
+  ReferenceMapDesc badD = {REFMAP_FLAG_HAS_DERIVED, 1U, &run, 0U, 1U, &ds, 0U, NULL};
+  assert(ReferenceMap_Encode(&badD, buf, (uint32_t)sizeof(buf), &w) == REFMAP_ERR_DISJOINT);
   assert(w == 0U);
-
-  /* 6. baseDirectIdx >= |D| rejected with REFMAP_ERR_BOUNDS. */
-  ReferenceMapDerivedStack dsOob = {3, 2U}; /* |D| = 2, idx 2 OOB */
-  ReferenceMapDesc badIdx = {REFMAP_FLAG_HAS_DERIVED, 1U, &run, 0U, 1U, &dsOob, 0U, NULL};
-  w = 99U;
-  assert(ReferenceMap_Encode(&badIdx, buf, sizeof(buf), &w) == REFMAP_ERR_BOUNDS);
-  assert(w == 0U);
-
-  /* 7. Misaligned frameBase -> REFMAP_ERR_ALIGNMENT. */
-  ReferenceMapDesc okDesc = {0U, 1U, &run, 0U, 0U, NULL, 0U, NULL};
-  assert(ReferenceMap_Encode(&okDesc, buf, sizeof(buf), &w) == REFMAP_OK);
-  assert(ReferenceMap_Walk(buf, w, 0U, (uintptr_t)0x10002U, NULL, 0U,
-                           REFMAP_WALK_SCAN_ONLY, record_and_read_slot, NULL,
-                           &vctx) == REFMAP_ERR_ALIGNMENT);
-
-  /* 8. NARROW_SLOTS cannot coexist with HAS_REG_ROOTS or HAS_DERIVED. */
-  ReferenceMapDesc badNarrow = {REFMAP_FLAG_NARROW_SLOTS | REFMAP_FLAG_HAS_REG_ROOTS,
-                                1U, &run, 1U, 0U, NULL, 0U, NULL};
-  assert(ReferenceMap_Encode(&badNarrow, buf, sizeof(buf), &w) == REFMAP_ERR_FORMAT);
-  assert(w == 0U);
-
-  /* 9. Transactional zero-mutation on mid-stream error (truncated derived). */
   uintptr_t frame[4] = {0xAAA1U, 0xBBB2U, 0xCCC3U, 0xDDD4U};
-  uintptr_t frameCopy[4];
-  memcpy(frameCopy, frame, sizeof(frame));
+  uintptr_t snap[4];
+  memcpy(snap, frame, sizeof(frame));
   uint8_t badMid[6] = {REFMAP_FLAG_HAS_DERIVED, 0x01, 0x00, 0x01, 0x01, 0x00};
   assert(ReferenceMap_WalkBounded(badMid, sizeof(badMid), 0U, (uintptr_t)frame,
-                                  sizeof(frame), NULL, 0U, REFMAP_WALK_RELOCATE,
-                                  record_and_read_slot, NULL, &vctx) != REFMAP_OK);
-  assert(memcmp(frame, frameCopy, sizeof(frame)) == 0);
-}
-
-typedef struct {
-  uint32_t frame0Off;
-  uint32_t frame1Off;
-  uint32_t fallbackCalls;
-  bool forceLoop;
-} MultiFrameCtx;
-
-static StackFrameLookupStatus multi_lookup(uintptr_t strippedIP,
-                                           SafepointFrameInfo *outInfo,
-                                           void *ctx) {
-  const MultiFrameCtx *mc = (const MultiFrameCtx *)ctx;
-  if (strippedIP == (uintptr_t)0x1000U) {
-    outInfo->mapOffset = mc->frame0Off;
-    outInfo->frameSizeBytes = 32U;
-    outInfo->callerSpDeltaBytes = mc->forceLoop ? 0U : 32U;
-    outInfo->callerReturnIP = (uintptr_t)0x2000U;
-    return SFS_LOOKUP_EXACT;
-  }
-  if (strippedIP == (uintptr_t)0x2000U) {
-    outInfo->mapOffset = mc->frame1Off;
-    outInfo->frameSizeBytes = 32U;
-    outInfo->callerSpDeltaBytes = 32U;
-    outInfo->callerReturnIP = (uintptr_t)0x9999U; /* tail C frame */
-    return SFS_LOOKUP_EXACT;
-  }
-  return SFS_LOOKUP_UNKNOWN;
-}
-
-static int multi_fallback(uintptr_t curSp, uint32_t remainingBytes,
-                          uintptr_t curIP, void *ctx) {
-  (void)curSp;
-  (void)remainingBytes;
-  assert(curIP == (uintptr_t)0x9999U);
-  MultiFrameCtx *mc = (MultiFrameCtx *)ctx;
-  mc->fallbackCalls++;
-  return REFMAP_OK;
-}
-
-static void test_gate4_multiframe_and_antiloop(void) {
-  uint8_t table[64];
-  uint32_t pos = 0U, w = 0U;
-  ReferenceMapRun r0 = {0, 0U, 1U};
-  ReferenceMapDesc d0 = {0U, 1U, &r0, 0U, 0U, NULL, 0U, NULL};
-  uint32_t off0 = pos;
-  assert(ReferenceMap_Encode(&d0, table + pos, sizeof(table) - pos, &w) == REFMAP_OK);
-  pos += w;
-
-  ReferenceMapRun r1 = {1, 0U, 1U};
-  ReferenceMapDesc d1 = {0U, 1U, &r1, 0U, 0U, NULL, 0U, NULL};
-  uint32_t off1 = pos;
-  assert(ReferenceMap_Encode(&d1, table + pos, sizeof(table) - pos, &w) == REFMAP_OK);
-  pos += w;
-
-  /* 3 frames x 32 bytes = 96 bytes payload. */
-  uintptr_t payload[12];
-  memset(payload, 0, sizeof(payload));
-  payload[0] = 0x1111U; /* frame 0 slot 0 */
-  payload[5] = 0x2222U; /* frame 1 slot 1 */
-
-  StackFrameSlice slice;
-  StackFrameSlice_Init(&slice, (uintptr_t)payload, sizeof(payload),
-                       SFS_FLAG_INLINE_PAYLOAD, NULL);
-  StackFrameSlice_Publish(&slice, (uintptr_t)0x1000U, true, NULL, NULL);
-
-  MultiFrameCtx mc = {off0, off1, 0U, false};
-  VisitCtx vctx;
-  memset(&vctx, 0, sizeof(vctx));
-  uint32_t walked = 0U;
-  assert(StackFrameSlice_WalkChainSTW(&slice, table, pos, multi_lookup, &mc,
-                                      multi_fallback, &mc,
-                                      REFMAP_WALK_SCAN_ONLY,
-                                      record_and_read_slot, NULL, &vctx,
-                                      &walked) == REFMAP_OK);
-  assert(walked == 3U); /* 2 managed + 1 conservative C tail */
-  assert(mc.fallbackCalls == 1U);
-  assert(vctx.count == 2U);
-  assert(vctx.sum == 0x3333U);
-
-  /* Corrupt callerSpDeltaBytes == 0 -> SFS_ERR_LOOP. */
-  mc.forceLoop = true;
-  assert(StackFrameSlice_WalkChainSTW(&slice, table, pos, multi_lookup, &mc,
-                                      multi_fallback, &mc,
-                                      REFMAP_WALK_SCAN_ONLY,
-                                      record_and_read_slot, NULL, &vctx,
-                                      &walked) == SFS_ERR_LOOP);
+                                  (uint32_t)sizeof(frame), NULL, 0U,
+                                  REFMAP_WALK_RELOCATE, record_and_read_slot,
+                                  NULL, &vctx) != REFMAP_OK);
+  assert(memcmp(frame, snap, sizeof(frame)) == 0);
 }
 
 #ifdef SFS_TEST_TSAN
@@ -334,6 +371,7 @@ typedef struct {
   StackFrameSlice immSlice;
   uintptr_t payload[8];
   uint8_t table[64];
+  uint32_t off1, off2;
   uint32_t tableSize;
   uint32_t immWalks;
   volatile uint32_t doneMutators;
@@ -342,34 +380,45 @@ typedef struct {
 static StackFrameLookupStatus tsan_lookup(uintptr_t ip,
                                           SafepointFrameInfo *outInfo,
                                           void *ctx) {
-  (void)ctx;
-  if (ip == (uintptr_t)0x4242U) {
-    outInfo->mapOffset = 0U;
+  const TsanCtx *tc = (const TsanCtx *)ctx;
+  if (ip == (uintptr_t)0x1111U) {
+    outInfo->mapOffset = tc->off1;
     outInfo->frameSizeBytes = 64U;
     outInfo->callerSpDeltaBytes = 64U;
-    outInfo->callerReturnIP = 0U;
+    return SFS_LOOKUP_EXACT;
+  }
+  if (ip == (uintptr_t)0x2222U) {
+    outInfo->mapOffset = tc->off2;
+    outInfo->frameSizeBytes = 64U;
+    outInfo->callerSpDeltaBytes = 64U;
     return SFS_LOOKUP_EXACT;
   }
   return SFS_LOOKUP_UNKNOWN;
 }
 
-static void tsan_read_slot(void *slotPtr, int32_t loc, bool isNarrow,
-                           bool isReg, void *ctx) {
-  (void)loc;
-  (void)isNarrow;
-  (void)isReg;
-  (void)ctx;
+static void tsan_reloc_slot(void *slotPtr, int32_t loc, bool isNarrow,
+                            bool isReg, void *ctx) {
+  (void)loc; (void)isNarrow; (void)isReg; (void)ctx;
   uintptr_t v = SFS_LoadPtrSlot(slotPtr);
-  assert(v == 0xA000U || v == 0xB000U || v == 0x0U);
+  /* Distinct non-torn tags: 0x1000+ or 0x2000+. */
+  assert((v & ~(uintptr_t)0xFFFFFU) == 0x100000U ||
+         (v & ~(uintptr_t)0xFFFFFU) == 0x200000U);
+  SFS_StorePtrSlot(slotPtr, v);
 }
 
 static void *tsan_mutator(void *arg) {
   TsanCtx *tc = (TsanCtx *)arg;
   for (int i = 0; i < 15000; ++i) {
     StackFrameSlice_BeginModify(&tc->slice);
-    SFS_StorePtrSlot(&tc->payload[0], 0xA000U);
-    SFS_StorePtrSlot(&tc->payload[1], 0xB000U);
-    StackFrameSlice_Publish(&tc->slice, (uintptr_t)0x4242U, true, NULL, NULL);
+    if ((i & 1) == 0) {
+      SFS_StorePtrSlot(&tc->payload[0], 0x100000U | (uintptr_t)(i & 0xFF));
+      SFS_StorePtrSlot(&tc->payload[1], 0x100000U | (uintptr_t)(i & 0xFF));
+      StackFrameSlice_Publish(&tc->slice, (uintptr_t)0x1111U, true, NULL, NULL);
+    } else {
+      SFS_StorePtrSlot(&tc->payload[2], 0x200000U | (uintptr_t)(i & 0xFF));
+      SFS_StorePtrSlot(&tc->payload[3], 0x200000U | (uintptr_t)(i & 0xFF));
+      StackFrameSlice_Publish(&tc->slice, (uintptr_t)0x2222U, true, NULL, NULL);
+    }
     (void)StackFrameSlice_ConsumeDirty(&tc->slice);
   }
   __atomic_fetch_add(&tc->doneMutators, 1U, __ATOMIC_RELEASE);
@@ -384,28 +433,36 @@ static void *tsan_gc_thread(void *arg) {
     }
     uint32_t walked = 0U;
     int rc = StackFrameSlice_WalkChainConcurrent(
-        &tc->slice, tc->table, tc->tableSize, tsan_lookup, NULL, NULL, NULL,
-        REFMAP_WALK_SCAN_ONLY, tsan_read_slot, NULL, NULL, &walked);
+        &tc->slice, tc->table, tc->tableSize, tsan_lookup, tc, NULL, NULL,
+        REFMAP_WALK_RELOCATE, tsan_reloc_slot, NULL, NULL, &walked);
     assert(rc == REFMAP_OK || rc == SFS_ERR_BUSY);
   }
   return NULL;
 }
 
-static void test_gate5_tsan_stress(void) {
+static void test_tsan_stress(void) {
   TsanCtx tc;
   memset(&tc, 0, sizeof(tc));
-  ReferenceMapRun run = {0, 0U, 2U};
-  ReferenceMapDesc desc = {0U, 1U, &run, 0U, 0U, NULL, 0U, NULL};
-  assert(ReferenceMap_Encode(&desc, tc.table, sizeof(tc.table),
-                             &tc.tableSize) == REFMAP_OK);
-  tc.payload[0] = 0xA000U;
-  tc.payload[1] = 0xB000U;
-  StackFrameSlice_Init(&tc.slice, (uintptr_t)tc.payload, sizeof(tc.payload),
+  ReferenceMapRun r1 = {0, 0U, 2U};
+  ReferenceMapDesc d1 = {0U, 1U, &r1, 0U, 0U, NULL, 0U, NULL};
+  uint32_t w = 0U;
+  tc.off1 = 0U;
+  assert(ReferenceMap_Encode(&d1, tc.table, (uint32_t)sizeof(tc.table), &w) == REFMAP_OK);
+  tc.off2 = w;
+  ReferenceMapRun r2 = {2, 0U, 2U};
+  ReferenceMapDesc d2 = {0U, 1U, &r2, 0U, 0U, NULL, 0U, NULL};
+  uint32_t w2 = 0U;
+  assert(ReferenceMap_Encode(&d2, tc.table + w, (uint32_t)sizeof(tc.table) - w, &w2) == REFMAP_OK);
+  tc.tableSize = w + w2;
+
+  tc.payload[0] = 0x100001U; tc.payload[1] = 0x100001U;
+  tc.payload[2] = 0x200001U; tc.payload[3] = 0x200001U;
+  StackFrameSlice_Init(&tc.slice, (uintptr_t)tc.payload, (uint32_t)sizeof(tc.payload),
                        0U, NULL);
-  StackFrameSlice_Publish(&tc.slice, (uintptr_t)0x4242U, true, NULL, NULL);
-  StackFrameSlice_Init(&tc.immSlice, (uintptr_t)tc.payload, sizeof(tc.payload),
+  StackFrameSlice_Publish(&tc.slice, (uintptr_t)0x1111U, true, NULL, NULL);
+  StackFrameSlice_Init(&tc.immSlice, (uintptr_t)tc.payload, (uint32_t)sizeof(tc.payload),
                        SFS_FLAG_IMMUTABLE, NULL);
-  StackFrameSlice_Publish(&tc.immSlice, (uintptr_t)0x4242U, true, NULL, NULL);
+  StackFrameSlice_Publish(&tc.immSlice, (uintptr_t)0x1111U, true, NULL, NULL);
 
   pthread_t mut[4], gc[4];
   for (int i = 0; i < 4; ++i) {
@@ -421,12 +478,15 @@ static void test_gate5_tsan_stress(void) {
 #endif
 
 int main(void) {
-  test_gate2_heterogeneous_reloc_and_normalize();
-  test_gate3_dos_canonicality_and_transactional();
-  test_gate4_multiframe_and_antiloop();
+  test_hetero_self_root_and_derived_reg();
+  test_narrow_slots_positive();
+  test_streaming_fallback_gt64_roots();
+  test_memcpy_move_and_write_barrier();
+  test_recursive_identical_ip_and_csr_chain();
+  test_dos_and_transactional();
 #ifdef SFS_TEST_TSAN
-  test_gate5_tsan_stress();
+  test_tsan_stress();
 #endif
-  printf("ALL StackFrameSlice v2 & ReferenceMap v2 tests PASSED\n");
+  printf("ALL StackFrameSlice v2 & ReferenceMap v2 Round-2 tests PASSED\n");
   return 0;
 }

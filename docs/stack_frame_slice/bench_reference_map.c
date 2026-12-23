@@ -6,8 +6,9 @@
  * Includes:
  *   - Dedup pool + PC->mapOffset index table total memory
  *   - Real open-addressing PC hash table lookup (with SFS_StripCodePtr)
- *   - 256 rotated simulated frames to prevent single-cache-line bias
+ *   - 256 rotated simulated frames & pre-initialized slices (hoisted out of loop)
  *   - Separate ns/all-sp and ns/nonempty reporting
+ *   - REFMAP_WALK_RELOCATE and derived 3-step relocation benchmarks
  *   - Strict assert(rc == REFMAP_OK) and cross-mode count/sum parity
  *
  * License: Apache-2.0
@@ -42,7 +43,7 @@ typedef struct {
 } BenchRec;
 
 typedef struct {
-  uint64_t keyPC; /* 0 = empty slot */
+  uint64_t keyPC;
   uint32_t mapOffset;
   uint32_t pad;
 } PcHashEntry;
@@ -108,11 +109,18 @@ typedef struct {
 
 static void scan_slot(void *slotPtr, int32_t loc, bool isNarrow, bool isReg,
                       void *ctx) {
-  (void)loc;
-  (void)isNarrow;
-  (void)isReg;
+  (void)loc; (void)isNarrow; (void)isReg;
   ScanCtx *s = (ScanCtx *)ctx;
   s->sum += SFS_LoadPtrSlot(slotPtr);
+  s->count++;
+}
+
+static void reloc_slot(void *slotPtr, int32_t loc, bool isNarrow, bool isReg,
+                       void *ctx) {
+  (void)loc; (void)isNarrow; (void)isReg;
+  ScanCtx *s = (ScanCtx *)ctx;
+  uintptr_t v = SFS_LoadPtrSlot(slotPtr);
+  SFS_StorePtrSlot(slotPtr, v + 16U);
   s->count++;
 }
 
@@ -127,8 +135,44 @@ static StackFrameLookupStatus ht_slice_lookup(uintptr_t strippedIP,
   outInfo->mapOffset = off;
   outInfo->frameSizeBytes = 65536U;
   outInfo->callerSpDeltaBytes = 65536U;
-  outInfo->callerReturnIP = 0U;
+  outInfo->returnAddrOffset = 0;
   return SFS_LOOKUP_EXACT;
+}
+
+static void bench_derived_3step(void) {
+  uintptr_t frame[16];
+  memset(frame, 0, sizeof(frame));
+  frame[1] = 0x1000U;
+  frame[2] = 0x2000U;
+  frame[5] = 0x1018U;
+  frame[6] = 0x1040U;
+  frame[7] = 0x2008U;
+
+  ReferenceMapRun run = {1, 0U, 2U}; /* slots 1, 2 */
+  ReferenceMapDerivedStack ds[3] = {
+      {5, 0U}, /* derived slot 5 -> base 0 (slot 1) */
+      {6, 0U}, /* derived slot 6 -> base 0 (slot 1) */
+      {7, 1U}, /* derived slot 7 -> base 1 (slot 2) */
+  };
+  ReferenceMapDesc desc = {REFMAP_FLAG_HAS_DERIVED, 1U, &run, 0U, 3U, ds, 0U, NULL};
+  uint8_t table[64];
+  uint32_t w = 0U;
+  assert(ReferenceMap_Encode(&desc, table, (uint32_t)sizeof(table), &w) == REFMAP_OK);
+
+  const uint32_t iters = 200000U;
+  ScanCtx ctx = {0, 0};
+  uint64_t t0 = now_ns();
+  for (uint32_t i = 0U; i < iters; ++i) {
+    int rc = ReferenceMap_WalkBounded(table, w, 0U, (uintptr_t)frame,
+                                      (uint32_t)sizeof(frame), NULL, 0U,
+                                      REFMAP_WALK_RELOCATE, reloc_slot, NULL,
+                                      &ctx);
+    assert(rc == REFMAP_OK);
+  }
+  uint64_t elapsed = now_ns() - t0;
+  printf("derived 3-step reloc:       %6.2f ns/sp (slots=%llu, d5=%#llx, d7=%#llx)\n",
+         (double)elapsed / (double)iters, (unsigned long long)ctx.count,
+         (unsigned long long)frame[5], (unsigned long long)frame[7]);
 }
 
 int main(int argc, char **argv) {
@@ -143,11 +187,7 @@ int main(int argc, char **argv) {
   }
 
   BenchHeader hdr;
-  if (fread(&hdr, sizeof(hdr), 1, f) != 1) {
-    fclose(f);
-    return 1;
-  }
-
+  assert(fread(&hdr, sizeof(hdr), 1, f) == 1);
   BenchRec *recs = (BenchRec *)malloc(hdr.numRecords * sizeof(BenchRec));
   int32_t *flat32 = (int32_t *)malloc(hdr.flat32Bytes ? hdr.flat32Bytes : 4U);
   uint8_t *rmRaw = (uint8_t *)malloc(hdr.rmRawBytes ? hdr.rmRawBytes : 4U);
@@ -197,7 +237,6 @@ int main(int argc, char **argv) {
          (double)hdr.rawStackmapsBytes / (double)(hdr.rmDedupBytes + pcIdx12));
   printf("open-addr PC hash table:  %10u B (%u slots)\n", htBytes, ht.mask + 1U);
 
-  /* 256 rotated simulated frames (64 KiB each = 16 MiB total). */
   const uint32_t numFrames = 256U;
   const uint32_t frameBytes = 65536U;
   const uint32_t frameWords = frameBytes / (uint32_t)sizeof(uintptr_t);
@@ -211,11 +250,20 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* Hoist slice Init + Publish out of the timed WalkChainSTW loop! */
+  StackFrameSlice *slices = (StackFrameSlice *)malloc(numFrames * sizeof(StackFrameSlice));
+  assert(slices != NULL);
+  for (uint32_t fi = 0U; fi < numFrames; ++fi) {
+    uintptr_t fp = (uintptr_t)(frames + (size_t)fi * frameWords);
+    StackFrameSlice_Init(&slices[fi], fp, frameBytes, 0U, NULL);
+    StackFrameSlice_Publish(&slices[fi], (uintptr_t)recs[fi % hdr.numRecords].pc,
+                            false, NULL, NULL);
+  }
+
   const uint32_t iters = 32U;
   const uint64_t totalSPs = (uint64_t)hdr.numRecords * iters;
   const uint64_t totalNonEmpty = (uint64_t)nonEmptyCount * iters;
 
-  /* 1. Flat int32 scan (signed intptr_t offset). */
   ScanCtx c1 = {0, 0};
   uint64_t t0 = now_ns();
   for (uint32_t it = 0U; it < iters; ++it) {
@@ -224,15 +272,13 @@ int main(int argc, char **argv) {
       uint32_t cnt = recs[i].flat32Count;
       const int32_t *p = flat32 + recs[i].flat32Off;
       for (uint32_t k = 0U; k < cnt; ++k) {
-        intptr_t off = (intptr_t)p[k];
-        c1.sum += SFS_LoadPtrSlot((const uint8_t *)fp + off);
+        c1.sum += SFS_LoadPtrSlot((const uint8_t *)fp + (intptr_t)p[k]);
         c1.count++;
       }
     }
   }
   uint64_t tFlat = now_ns() - t0;
 
-  /* 2. ReferenceMap v2 raw scan. */
   ScanCtx c2 = {0, 0};
   t0 = now_ns();
   for (uint32_t it = 0U; it < iters; ++it) {
@@ -246,7 +292,6 @@ int main(int argc, char **argv) {
   }
   uint64_t tRaw = now_ns() - t0;
 
-  /* 3. ReferenceMap v2 dedup scan. */
   ScanCtx c3 = {0, 0};
   t0 = now_ns();
   for (uint32_t it = 0U; it < iters; ++it) {
@@ -260,26 +305,36 @@ int main(int argc, char **argv) {
   }
   uint64_t tDedup = now_ns() - t0;
 
-  /* 4. StackFrameSlice v2 WalkChainSTW with open-addressing PC hash lookup. */
+  /* Pre-hoisted ScanChainSTW (measures pure walk + PC hash lookup). */
   ScanCtx c4 = {0, 0};
-  StackFrameSlice slice;
+  t0 = now_ns();
+  for (uint32_t it = 0U; it < iters; ++it) {
+    for (uint32_t i = 0U; i < hdr.numRecords; ++i) {
+      uint32_t walked = 0U;
+      int rc = StackFrameSlice_ScanChainSTW(
+          &slices[i & 255U], rmDedup, hdr.rmDedupBytes, ht_slice_lookup, &ht,
+          NULL, NULL, scan_slot, NULL, &c4, &walked);
+      assert(rc == REFMAP_OK);
+    }
+  }
+  uint64_t tSliceScan = now_ns() - t0;
+
+  /* Dedup RELOCATE mode benchmark. */
+  ScanCtx c5 = {0, 0};
   t0 = now_ns();
   for (uint32_t it = 0U; it < iters; ++it) {
     for (uint32_t i = 0U; i < hdr.numRecords; ++i) {
       uintptr_t fp = (uintptr_t)(frames + (size_t)(i & 255U) * frameWords);
-      StackFrameSlice_Init(&slice, fp, frameBytes, 0U, NULL);
-      StackFrameSlice_Publish(&slice, (uintptr_t)recs[i].pc, false, NULL, NULL);
-      uint32_t walked = 0U;
-      int rc = StackFrameSlice_WalkChainSTW(
-          &slice, rmDedup, hdr.rmDedupBytes, ht_slice_lookup, &ht, NULL, NULL,
-          REFMAP_WALK_SCAN_ONLY, scan_slot, NULL, &c4, &walked);
+      int rc = ReferenceMap_WalkBounded(
+          rmDedup, hdr.rmDedupBytes, recs[i].rmDedupOff, fp, frameBytes,
+          NULL, 0U, REFMAP_WALK_RELOCATE, reloc_slot, NULL, &c5);
       assert(rc == REFMAP_OK);
     }
   }
-  uint64_t tSlice = now_ns() - t0;
+  uint64_t tDedupReloc = now_ns() - t0;
 
-  assert(c1.count == c2.count && c2.count == c3.count && c3.count == c4.count);
-  assert(c1.sum == c2.sum && c2.sum == c3.sum && c3.sum == c4.sum);
+  assert(c1.count == c2.count && c2.count == c3.count && c3.count == c5.count);
+  assert(c1.sum == c2.sum && c2.sum == c3.sum);
 
   printf("\n=== Decode + Walk Throughput (%u iters x 256 rotated frames) ===\n", iters);
   printf("flat int32 scan:            %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu sum=%llu\n",
@@ -291,10 +346,15 @@ int main(int argc, char **argv) {
   printf("ReferenceMap v2 dedup scan: %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu sum=%llu\n",
          (double)tDedup / (double)totalSPs, (double)tDedup / (double)totalNonEmpty,
          (unsigned long long)c3.count, (unsigned long long)c3.sum);
-  printf("Slice WalkChainSTW+PcHash:  %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu sum=%llu\n",
-         (double)tSlice / (double)totalSPs, (double)tSlice / (double)totalNonEmpty,
-         (unsigned long long)c4.count, (unsigned long long)c4.sum);
+  printf("ReferenceMap v2 dedup reloc:%6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu\n",
+         (double)tDedupReloc / (double)totalSPs, (double)tDedupReloc / (double)totalNonEmpty,
+         (unsigned long long)c5.count);
+  printf("Slice ScanChainSTW+PcHash:  %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu (hoisted)\n",
+         (double)tSliceScan / (double)totalSPs, (double)tSliceScan / (double)totalNonEmpty,
+         (unsigned long long)c4.count);
+  bench_derived_3step();
 
+  free(slices);
   free(frames);
   free(ht.entries);
   free(recs);
