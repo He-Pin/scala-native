@@ -336,6 +336,15 @@ private[scalanative] object HelixLoweringAnalysis {
     meta.constantLambdas.foreach {
       case (_, _, cls) => markNonHeapWithAncestors(cls)
     }
+    // Statically allocated cached Java primitive boxes live in
+    // GlobalSections.GlobalObjects (outside the GC heap). Mark them and their
+    // supertypes in `mayBeNonHeap` (without polluting `nonHeap` for mutable
+    // `java.lang.Number` subclasses — box classes themselves have only final
+    // primitive fields) so Helix compressed-ref encode and decode never take
+    // the heap-only branch for cached boxed primitives.
+    meta.boxCaches.foreach {
+      case (cls, _) => markMayBeNonHeap(cls)
+    }
     val objArrayZoneAllocName = Lower.arrayZoneAlloc(nir.Rt.Object)
     val zoneArrayAllocByMethod: Map[nir.Global, nir.Global.Top] =
       nir.Type.typeToArray.map {

@@ -1253,6 +1253,10 @@ class HelixLoweringTest extends CodeGenSpec {
            |    println(atomicSwap(ar, p, readKey(n)))
            |    println(readStringChar("hello", args.length))
            |    println(stackLambda(p, args))
+           |    val boxedI: AnyRef = java.lang.Integer.valueOf(args.length)
+           |    val boxedL: AnyRef = java.lang.Long.valueOf(args.length.toLong)
+           |    sink = boxedI
+           |    sink = boxedL
            |  }
            |}""".stripMargin
     )
@@ -1838,6 +1842,34 @@ class HelixLoweringTest extends CodeGenSpec {
             0L,
             off % 16L
           )
+        }
+        // Static cached primitive boxes (#5836) live in GlobalObjects (off-heap):
+        // must be 16-byte aligned per element under Shift=4 and NEVER treated
+        // as guaranteed heap-only by Helix compressed-ref analysis.
+        assertTrue(
+          "Expected Integer and Long in meta.boxCaches",
+          meta.boxCaches.exists(
+            _._1.name == nir.Global.Top("java.lang.Integer")
+          ) &&
+            meta.boxCaches.exists(_._1.name == nir.Global.Top("java.lang.Long"))
+        )
+        val shift4Analysis = meta.helixLoweringAnalysis
+        meta.boxCaches.foreach {
+          case (cls, _) =>
+            val stride = MemoryLayout.sizeOf(Lower.cachedBox(cls, 0).ty)
+            assertEquals(
+              s"Cached box ${cls.name.id} stride ($stride) must be 16-byte aligned under Shift=4",
+              0L,
+              stride % 16L
+            )
+            assertFalse(
+              s"Static cached box ${cls.name.id} must NOT be marked guaranteed heap-only",
+              shift4Analysis.isGuaranteedHeapOnlyType(cls.ty)
+            )
+            assertFalse(
+              s"Box class ${cls.name.id} (can be heap-allocated outside cache) must NOT be off-heap-only",
+              shift4Analysis.isOffHeapOnlyType(cls.ty)
+            )
         }
     }
 
