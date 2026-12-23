@@ -48,12 +48,13 @@ object Proxy {
       copyLength: Int,
       newLength: Int
   ): scala.Array[AnyRef] = {
-    val arrcls = classOf[ObjectArray]
+    val origPtr = Intrinsics.castObjectToRawPtr(original)
+    val arrcls = ObjectHeader.rtti(origPtr)
     Intrinsics
       .castRawPtrToObject(
         GC.copyOfRefs(
           arrcls,
-          Intrinsics.castObjectToRawPtr(original),
+          origPtr,
           Intrinsics.castIntToRawSizeUnsigned(srcPos),
           Intrinsics.castIntToRawSizeUnsigned(copyLength),
           Intrinsics.castIntToRawSizeUnsigned(newLength)

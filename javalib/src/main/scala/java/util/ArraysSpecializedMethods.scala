@@ -4191,7 +4191,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (LinktimeInfo.gc.isHelix) {
       Proxy.GC_Helix_copyOfObjectArray(original, 0, copyLength, newLength)
     } else {
-      val ret = new Array[scala.AnyRef](newLength)
+      val ret = allocLike(original, newLength)
       System.arraycopy(original, 0, ret, 0, copyLength)
       ret
     }
@@ -4212,7 +4212,7 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
         throw new ArrayIndexOutOfBoundsException(start)
       Proxy.GC_Helix_copyOfObjectArray(original, start, copyLength, retLength)
     } else {
-      val ret = new Array[scala.AnyRef](retLength)
+      val ret = allocLike(original, retLength)
       System.arraycopy(original, start, ret, 0, copyLength)
       ret
     }
