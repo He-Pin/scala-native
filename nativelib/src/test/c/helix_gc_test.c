@@ -1334,8 +1334,8 @@ typedef struct MockSuspendedStacks {
     uint64_t markedInCycle;
 } MockSuspendedStacks;
 
-static int32_t suspendedStacksRefOffsets[] = {LAST_FIELD_OFFSET,
-                                              LAST_FIELD_OFFSET};
+static int32_t suspendedStacksRefOffsets[] = {
+    LAST_FIELD_OFFSET, (int32_t)offsetof(Object, fields), LAST_FIELD_OFFSET};
 static Rtti *suspendedStacksRtti = NULL;
 
 typedef struct MockCapturedStack {
@@ -8564,6 +8564,11 @@ test42_buildSingleRootYoungTree(_Atomic(uintptr_t) *singleRootHolder) {
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 }
 
+static NOINLINE void test42_allocDummyYoung(uint64_t id) {
+    (void)allocNode(id);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
 static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     printf("[Test 42] Full-Phase HelixWorkerMetrics Skew Oracle & Cache-Line "
            "Isolation Audit...\n");
@@ -8831,8 +8836,7 @@ static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
         for (int p = 0; p < HELIX_PROMOTION_AGE + 1; p++) {
             HelixCollector_CollectYoung(&helixHeap, true);
         }
-        (void)allocNode(428888ULL);
-        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        test42_allocDummyYoung(428888ULL);
         scrubStackFrame();
         assert(HelixCollector_CollectYoung(&helixHeap, true));
         {
@@ -14135,9 +14139,187 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         HelixHeap_FreeRegion(&helixHeap, age2R->id);
     }
 
+    // 8. O(1) VT specialBuf local resumed-owner compaction, generational
+    //    specialOldPrefix partition (across Old Final-Mark pruning + Young
+    //    evacuation), and concurrent coalesced explicit GC with full WeakRef
+    //    clearing.
+    {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        size_t baseSpecCount = helixHeap.specialObjectCount;
+
+        // 8a. 200 short-lived VT suspend/resume cycles must compact locally in
+        //     `currentMutatorThread->specialBuf` without inflating
+        //     `helixHeap.specialObjectCount`, and a zero-field tracer RTTI must
+        //     be rejected by `HelixObject_IsCacheableTracerOwner`.
+        {
+            static int32_t emptyTracerOffsets[] = {LAST_FIELD_OFFSET,
+                                                   LAST_FIELD_OFFSET};
+            Rtti emptyTracerRtti;
+            memset(&emptyTracerRtti, 0, sizeof(emptyTracerRtti));
+            emptyTracerRtti.rt.flags = RTTI_FLAG_HAS_OBJECT_TRACER;
+            emptyTracerRtti.size = (int32_t)sizeof(ObjectHeader);
+            emptyTracerRtti.refFieldOffsets = emptyTracerOffsets;
+            assert(!HelixObject_IsCacheableTracerOwner(&emptyTracerRtti));
+            assert(HelixObject_IsCacheableTracerOwner(suspendedStacksRtti));
+        }
+        static MockCapturedStack transientStack;
+        memset(&transientStack, 0, sizeof(transientStack));
+        transientStack.capturedIn = scalanative_GC_completed_mark_cycle();
+        for (int i = 0; i < 200; i++) {
+            MockSuspendedStacks *vt =
+                (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                    suspendedStacksRtti, sizeof(MockSuspendedStacks));
+            vt->capturedStackBuf = (void *)&transientStack;
+            scalanative_GC_trace_owned(vt, mockVThreadStackTracer,
+                                       mockVThreadStackTracer);
+            // Simulate immediate resume before next park.
+            atomic_store_explicit((_Atomic(uintptr_t) *)&vt->capturedStackBuf,
+                                  0U, memory_order_release);
+        }
+        assert(helixHeap.specialObjectCount == baseSpecCount);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        assert(helixHeap.specialObjectCount == baseSpecCount);
+
+        // 8b. Concurrent coalesced scalanative_GC_collect() must complete a
+        //     full Old GC (clearing dead WeakReferences and advancing
+        //     `scalanative_GC_completed_mark_cycle()` + `oldGcCount`) with
+        //     ZERO Full STW GCs!
+        static _Atomic(uintptr_t) explicitWrRoot = 0;
+        scalanative_GC_add_roots(&explicitWrRoot, &explicitWrRoot + 1);
+        {
+            TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+                weakRefRtti, sizeof(TestWeakRef));
+            TestNode *deadTarget = allocNode(558801ULL);
+            helixRawStoreField(&wr->referent, deadTarget);
+            deadTarget = NULL;
+            helixStoreRef(&explicitWrRoot, wr);
+        }
+        scrubStackFrame();
+        uint64_t fullBefore =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        uint64_t oldBefore =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        uint_fast64_t markBefore = scalanative_GC_completed_mark_cycle();
+        scalanative_GC_collect();
+        uint64_t fullAfter =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        uint64_t oldAfter =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        uint_fast64_t markAfter = scalanative_GC_completed_mark_cycle();
+        assert(markAfter > markBefore);
+        assert(oldAfter > oldBefore);
+        assert(fullAfter == fullBefore);
+        assert(!atomic_load_explicit(&helixHeap.oldGcActive,
+                                     memory_order_acquire));
+        {
+            TestWeakRef *wrCheck = (TestWeakRef *)helixLoadRef(&explicitWrRoot);
+            assert(wrCheck != NULL);
+            assert(helixRawLoadField(&wrCheck->referent) == NULL);
+        }
+        helixStoreRef(&explicitWrRoot, NULL);
+        scalanative_GC_remove_roots(&explicitWrRoot, &explicitWrRoot + 1);
+
+        // 8c. Regression for Old Final-Mark pruning shifting Young
+        //     specialObjects into stale `specialOldPrefix`:
+        //     Promote 8 Old VTs (4 kept, 4 later dropped), then register 4 live
+        //     Young VTs; run Old GC (pruning the 4 dead Old VTs) and verify
+        //     `specialOldPrefix` strictly covers ONLY non-Young regions, then
+        //     run Young GC and verify all 4 live Young VTs evacuate cleanly
+        //     with zero stale/freed specialObjects pointers.
+        static MockCapturedStack oldStacks[8];
+        static MockCapturedStack youngStacks[4];
+        static _Atomic(uintptr_t) vtKeepRoots[8];
+        memset(oldStacks, 0, sizeof(oldStacks));
+        memset(youngStacks, 0, sizeof(youngStacks));
+        memset((void *)vtKeepRoots, 0, sizeof(vtKeepRoots));
+        scalanative_GC_add_roots(vtKeepRoots, vtKeepRoots + 8);
+        for (int i = 0; i < 8; i++) {
+            MockSuspendedStacks *vt =
+                (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                    suspendedStacksRtti, sizeof(MockSuspendedStacks));
+            vt->capturedStackBuf = (void *)&oldStacks[i];
+            scalanative_GC_trace_owned(vt, mockVThreadStackTracer,
+                                       mockVThreadStackTracer);
+            if (i < 4) {
+                helixStoreRef(&vtKeepRoots[i], vt);
+            }
+        }
+        // Promote all 4 rooted Old VTs into Old space (and let the other 4
+        // die or promote then drop before Old GC).
+        scrubStackFrame();
+        for (int g = 0; g < 6; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        // Drop 2 of the promoted Old VTs so Old Final-Mark MUST prune Old
+        // entries and compact the array!
+        for (int i = 2; i < 4; i++) {
+            MockSuspendedStacks *oldVt =
+                (MockSuspendedStacks *)helixLoadRef(&vtKeepRoots[i]);
+            if (oldVt != NULL) {
+                atomic_store_explicit(
+                    (_Atomic(uintptr_t) *)&oldVt->capturedStackBuf, 0U,
+                    memory_order_release);
+            }
+            helixStoreRef(&vtKeepRoots[i], NULL);
+        }
+        // Now allocate 4 brand-new live Young VTs in a fresh unpinned region.
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        for (int i = 0; i < 4; i++) {
+            MockSuspendedStacks *yvt =
+                (MockSuspendedStacks *)scalanative_GC_alloc_small(
+                    suspendedStacksRtti, sizeof(MockSuspendedStacks));
+            yvt->capturedStackBuf = (void *)&youngStacks[i];
+            scalanative_GC_trace_owned(yvt, mockVThreadStackTracer,
+                                       mockVThreadStackTracer);
+            helixStoreRef(&vtKeepRoots[4 + i], yvt);
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        scrubStackFrame();
+        assert(HelixCollector_CollectOld(&helixHeap, true));
+        // Every entry inside [0..specialOldPrefix) MUST be strictly non-Young!
+        assert(helixHeap.specialOldPrefix <= helixHeap.specialObjectCount);
+        for (size_t idx = 0U; idx < helixHeap.specialOldPrefix; idx++) {
+            Object *spObj = helixHeap.specialObjects[idx].obj;
+            assert(spObj != NULL && HelixHeap_ContainsPtr(&helixHeap, spObj));
+            uint32_t spR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)spObj);
+            HelixRegionState spSt = (HelixRegionState)atomic_load_explicit(
+                &helixHeap.regions[spR].state, memory_order_acquire);
+            assert(spSt != HELIX_REGION_YOUNG &&
+                   spSt != HELIX_REGION_YOUNG_SURVIVOR);
+        }
+        // Trigger Young GC so the 4 Young VTs evacuate; verify zero dangling
+        // or forwarded pointers remain in `helixHeap.specialObjects`.
+        HelixCollector_CollectYoung(&helixHeap, true);
+        for (size_t idx = 0U; idx < helixHeap.specialObjectCount; idx++) {
+            Object *spObj = helixHeap.specialObjects[idx].obj;
+            assert(spObj != NULL && HelixHeap_ContainsPtr(&helixHeap, spObj));
+            uint32_t spR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)spObj);
+            HelixRegionState spSt = (HelixRegionState)atomic_load_explicit(
+                &helixHeap.regions[spR].state, memory_order_acquire);
+            assert(!HelixRegion_IsInactiveState(spSt));
+            assert(!HelixObject_IsForwardedWord(
+                HelixObject_LoadHeaderAcquire(spObj)));
+        }
+        // Clean up test VTs.
+        for (int i = 0; i < 8; i++) {
+            MockSuspendedStacks *vt =
+                (MockSuspendedStacks *)helixLoadRef(&vtKeepRoots[i]);
+            if (vt != NULL) {
+                atomic_store_explicit(
+                    (_Atomic(uintptr_t) *)&vt->capturedStackBuf, 0U,
+                    memory_order_release);
+            }
+            helixStoreRef(&vtKeepRoots[i], NULL);
+        }
+        scalanative_GC_remove_roots(vtKeepRoots, vtKeepRoots + 8);
+        quiesceBgGcEnd();
+    }
+
     printf("[Test 55] PASS (copy-pool caps, zero-evacAbort budgets, 32 groups "
            "+ 256MiB cap, >32KiB STW root chunking, HAS_FORWARDED scrub, "
-           "assist & per-age PLAB)\n");
+           "assist, per-age PLAB, O(1) VT specialBuf & concurrent explicit "
+           "GC)\n");
 }
 
 int main(void) {

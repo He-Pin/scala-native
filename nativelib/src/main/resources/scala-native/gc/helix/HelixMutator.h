@@ -63,6 +63,8 @@ typedef struct HelixOldLvbBuffer {
     size_t count;
 } HelixOldLvbBuffer;
 
+#define HELIX_MUTATOR_SPECIAL_BUF_CAP 128U
+
 typedef struct HelixMutatorThread {
     // Hot allocation cache line (bytes 0..63):
     // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
@@ -124,6 +126,11 @@ typedef struct HelixMutatorThread {
     HelixAllocBuffer oldLeafCopyPlab;
     HelixYoungPlabSet youngCopyPlabs;
     HelixOldLvbBuffer oldLvbBuf;
+    // Thread-local staging buffer for virtual-thread SuspendedStacks owners
+    // registered via `scalanative_GC_trace_owned`: active ping-pong VTs resume
+    // and compact out locally in L1 with zero global mutex contention.
+    Object *specialBuf[HELIX_MUTATOR_SPECIAL_BUF_CAP];
+    uint32_t specialBufCount;
 } HelixMutatorThread;
 
 // Alias expected by shared/SafepointPollTrampoline.c

@@ -1030,13 +1030,37 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                 gCur = found + 1;
             }
         }
-        // Heal remaining root tables referencing forwarded objects before
-        // scrubbing 0b11 shells in former CSet regions.
+        // Heal remaining root tables and buffered mutator specialBufs (both
+        // surviving and vanished post-fork siblings) IN PLACE with zero malloc
+        // BEFORE scrubbing 0b11 shells in former CSet regions.
         for (size_t i = 0; i < heap->specialObjectCount; i++) {
             forkChildHealSlotVisitor(heap, (void *)&heap->specialObjects[i].obj,
                                      true, NULL, NULL);
             heap->specialObjects[i].youngCleanHandle = NULL;
             heap->specialObjects[i].oldMarkScannedHandle = NULL;
+        }
+        heap->specialOldPrefix = 0U;
+        heap->specialObjectHashSynced = SIZE_MAX;
+        HelixMutatorThreads_ForEach(t) {
+            uint32_t cnt = t->specialBufCount;
+            if (cnt > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
+                cnt = HELIX_MUTATOR_SPECIAL_BUF_CAP;
+            }
+            for (uint32_t i = 0U; i < cnt; i++) {
+                forkChildHealSlotVisitor(heap, (void *)&t->specialBuf[i], true,
+                                         NULL, NULL);
+            }
+        }
+        for (MutatorThread *t = heap->forkPendingSpecialThreads; t != NULL;
+             t = t->next) {
+            uint32_t cnt = t->specialBufCount;
+            if (cnt > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
+                cnt = HELIX_MUTATOR_SPECIAL_BUF_CAP;
+            }
+            for (uint32_t i = 0U; i < cnt; i++) {
+                forkChildHealSlotVisitor(heap, (void *)&t->specialBuf[i], true,
+                                         NULL, NULL);
+            }
         }
         for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
             void **slots = heap->weakSlotRegions[r].slots;
@@ -1446,8 +1470,123 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     }
 }
 
+static inline bool helix_explicitGcCycleCompleted(HelixHeap *heap,
+                                                  uint_fast64_t startMarkCycle,
+                                                  uint64_t startOldGcCount,
+                                                  uint64_t startFullGcCount) {
+    if (atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) >
+        startFullGcCount) {
+        return true;
+    }
+    return atomic_load_explicit(&heap->oldGcCount, memory_order_acquire) >
+               startOldGcCount &&
+           scalanative_GC_completed_mark_cycle() > startMarkCycle &&
+           !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+}
+
+static void helix_waitExplicitGcProgress(HelixHeap *heap,
+                                         uint_fast64_t startMarkCycle,
+                                         uint64_t startOldGcCount,
+                                         uint64_t startFullGcCount,
+                                         bool isMutator) {
+    bool sw = helix_enterUnmanagedForGcWork(isMutator);
+    helix_mutex_lock(&heap->bgLock);
+    if (!helix_explicitGcCycleCompleted(heap, startMarkCycle, startOldGcCount,
+                                        startFullGcCount) &&
+        (atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+         atomic_load_explicit(&heap->explicitGcActive, memory_order_acquire))) {
+        helix_cond_timedwait_ns(&heap->bgDoneCond, &heap->bgLock, 2000000ULL);
+    }
+    helix_mutex_unlock(&heap->bgLock);
+    helix_leaveUnmanagedForGcWork(sw);
+}
+
 void HelixCollector_CollectExplicit(HelixHeap *heap) {
-    HelixCollector_CollectFullSTW(heap, true, false);
+    bool isMutator = (currentMutatorThread != NULL);
+    // Opt-in blocking Full-STW compaction (`GC_HELIX_EXPLICIT_GC_STW=1`) or
+    // emergency OOM/zero-headroom recovery (ensuring emergency reserve refill).
+    if (heap->explicitGcStw || !heap->initialized ||
+        atomic_load_explicit(&heap->emergencyClaimed, memory_order_acquire) ||
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire) <=
+            1U) {
+        HelixCollector_CollectFullSTW(heap, isMutator, false);
+        return;
+    }
+
+    // ZGC/Shenandoah-style concurrent coalesced explicit GC:
+    // Waits for a full Old GC cycle (including Final-Mark, WeakRef clearing,
+    // empty/Humongous reclamation, and Phase 4 group evacuation) or Full STW
+    // to complete, coalescing racing callers (e.g. `delimcc_oneshot.c`) onto a
+    // single concurrent cycle instead of queuing serial Full-STW pauses.
+    uint_fast64_t startMarkCycle = scalanative_GC_completed_mark_cycle();
+    uint64_t startOldGcCount =
+        atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+    uint64_t startFullGcCount =
+        atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+    uint32_t runAttempts = 0U;
+
+    while (!helix_explicitGcCycleCompleted(heap, startMarkCycle,
+                                           startOldGcCount, startFullGcCount) &&
+           !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
+        if (atomic_load_explicit(&heap->emergencyClaimed,
+                                 memory_order_acquire) ||
+            atomic_load_explicit(&heap->freeRegionCount,
+                                 memory_order_acquire) <= 1U) {
+            HelixCollector_CollectFullSTW(heap, isMutator, false);
+            return;
+        }
+        if (atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+            helix_waitExplicitGcProgress(heap, startMarkCycle, startOldGcCount,
+                                         startFullGcCount, isMutator);
+            continue;
+        }
+        bool expected = false;
+        if (atomic_compare_exchange_strong_explicit(
+                &heap->explicitGcActive, &expected, true, memory_order_acq_rel,
+                memory_order_acquire)) {
+            bool needWaitForBgOld = false;
+            if (!helix_explicitGcCycleCompleted(
+                    heap, startMarkCycle, startOldGcCount, startFullGcCount)) {
+                if (atomic_load_explicit(&heap->oldGcActive,
+                                         memory_order_acquire)) {
+                    needWaitForBgOld = true;
+                } else {
+                    if (atomic_load_explicit(&heap->youngRegionCount,
+                                             memory_order_acquire) > 0U &&
+                        !atomic_load_explicit(&heap->youngGcBlocked,
+                                              memory_order_acquire)) {
+                        (void)HelixCollector_CollectYoung(heap, isMutator);
+                    }
+                    bool ok = HelixCollector_CollectOld(heap, isMutator);
+                    runAttempts++;
+                    if (!helix_explicitGcCycleCompleted(heap, startMarkCycle,
+                                                        startOldGcCount,
+                                                        startFullGcCount) &&
+                        !atomic_load_explicit(&heap->bgShutdown,
+                                              memory_order_acquire)) {
+                        if (atomic_load_explicit(&heap->oldGcActive,
+                                                 memory_order_acquire)) {
+                            needWaitForBgOld = true;
+                        } else if (!ok || runAttempts >= 2U) {
+                            HelixCollector_CollectFullSTW(heap, isMutator,
+                                                          false);
+                        }
+                    }
+                }
+            }
+            atomic_store_explicit(&heap->explicitGcActive, false,
+                                  memory_order_release);
+            HelixHeap_NotifyGcProgress(heap);
+            if (needWaitForBgOld) {
+                helix_waitExplicitGcProgress(heap, startMarkCycle,
+                                             startOldGcCount, startFullGcCount,
+                                             isMutator);
+            }
+        } else {
+            helix_waitExplicitGcProgress(heap, startMarkCycle, startOldGcCount,
+                                         startFullGcCount, isMutator);
+        }
+    }
 }
 
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixInWeakRefCallback,

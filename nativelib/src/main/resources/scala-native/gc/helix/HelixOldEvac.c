@@ -107,10 +107,15 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
     }
 
     // Prune dead specialObjects (BlobArrays / ObjectTracer owners) and resumed
-    // one-shot virtual-thread SuspendedStacks whose `stacks` field is NULL.
+    // one-shot virtual-thread SuspendedStacks whose `stacks` field is NULL,
+    // preserving the non-Young `[0..specialOldPrefix)` partition invariant.
+    HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
     mutex_lock(&heap->specialObjectsLock);
-    size_t writeIdx = 0;
-    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+    size_t oldCount = heap->specialObjectCount;
+    size_t writeIdx = 0U;
+    size_t newOldPrefix = 0U;
+    bool mutated = false;
+    for (size_t i = 0; i < oldCount; i++) {
         HelixSpecialEntry entry = heap->specialObjects[i];
         Object *obj = entry.obj;
         if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
@@ -119,11 +124,44 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
             // Scope `oldMarkScannedHandle` strictly to a single Old Mark
             // cycle so no stale handle ever carries into the next Old GC.
             entry.oldMarkScannedHandle = NULL;
-            heap->specialObjects[writeIdx++] = entry;
+            uint32_t dstR = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[dstR].state, memory_order_relaxed);
+            bool isNonYoung = !isYoungRegionState(dstSt);
+            if (isNonYoung) {
+                if (writeIdx > newOldPrefix) {
+                    heap->specialObjects[writeIdx] =
+                        heap->specialObjects[newOldPrefix];
+                    heap->specialObjects[newOldPrefix] = entry;
+                    mutated = true;
+                } else {
+                    if (writeIdx != i) {
+                        mutated = true;
+                    }
+                    heap->specialObjects[writeIdx] = entry;
+                }
+                newOldPrefix++;
+                writeIdx++;
+            } else {
+                if (writeIdx != i) {
+                    mutated = true;
+                }
+                heap->specialObjects[writeIdx++] = entry;
+            }
+        } else {
+            mutated = true;
         }
     }
+    heap->specialOldPrefix = newOldPrefix;
     heap->specialObjectCount = writeIdx;
+    atomic_store_explicit(&heap->specialObjectCountHint, writeIdx,
+                          memory_order_relaxed);
     HelixHeap_ShrinkSpecialObjectsLocked(heap);
+    if (mutated) {
+        // O(1) inside Final-Mark STW: lazily rebuilt outside STW on next
+        // registration or at next Finish-Young STW.
+        heap->specialObjectHashSynced = SIZE_MAX;
+    }
     mutex_unlock(&heap->specialObjectsLock);
 }
 
@@ -986,7 +1024,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // CRDT, and normal helper workers are ready BEFORE entering STW.
     HelixHeap_EnsureYoungMetadata(heap);
     HelixHeap_EnsureOldMetadata(heap);
-    HelixHeap_EnsureWorkersForTask(heap, false);
+    bool needVtStwBurst = atomic_load_explicit(&heap->specialObjectCountHint,
+                                               memory_order_relaxed) >= 1024U;
+    HelixHeap_EnsureWorkersForTask(heap, needVtStwBurst);
 
     // Block new Young GCs and wait for any active Young GC to finish so no
     // Young worker holds a pre-TAMS PLAB before snapshotting TAMS.

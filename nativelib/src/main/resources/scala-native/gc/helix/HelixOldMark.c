@@ -1195,8 +1195,10 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
     }
 
     // Prime stackOverflowGuards.h / scalanative_page_size() lazy static caches
-    // once on the coordinator before waking parallel STW VT-tracing helpers.
+    // once on the coordinator before waking parallel STW VT-tracing helpers,
+    // and flush any thread-local mutator special-object staging buffers.
     (void)stackGuardPages();
+    HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
 
     // Fixpoint loop handles suspended virtual threads referencing other
     // suspended virtual threads.
@@ -1217,7 +1219,7 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
                                   memory_order_release);
             HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_TRACE_VT_STACKS,
-                                         workUnits, false);
+                                         workUnits, count >= 1024U);
             atomic_store_explicit(&heap->stwRootScanState, NULL,
                                   memory_order_release);
             if (firstPass) {

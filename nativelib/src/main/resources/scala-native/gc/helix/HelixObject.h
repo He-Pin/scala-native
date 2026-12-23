@@ -225,4 +225,49 @@ static inline bool HelixObject_IsSpecialTracked(const Rtti *rtti) {
            HelixObject_IsIntrinsicPinned(rtti);
 }
 
+// True iff `rtti` is a single-handle cacheable ObjectTracer owner (such as
+// `scala.scalanative.runtime.Continuations.SuspendedStacks`), whose sole raw
+// Ptr field is `fields[0]`.
+static inline bool HelixObject_IsCacheableTracerOwner(const Rtti *rtti) {
+    if (!Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
+        Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY) ||
+        HelixObject_IsIntrinsicPinned(rtti) ||
+        rtti->size < (int32_t)(offsetof(Object, fields) + sizeof(void *))) {
+        return false;
+    }
+    const int32_t *offsets = rtti->refFieldOffsets;
+    if (offsets == NULL) {
+        return false;
+    }
+    int i = 0;
+    while (offsets[i] != LAST_FIELD_OFFSET) {
+        i++;
+    }
+    bool hasField0 = false;
+    for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+        if (offsets[i] != (int32_t)offsetof(Object, fields)) {
+            return false;
+        }
+        hasField0 = true;
+    }
+    return hasField0;
+}
+
+// One-shot virtual-thread SuspendedStacks initializes `fields[0]` to non-NULL
+// before `scalanative_GC_trace_owned`, and
+// `scalanative_continuation_oneshot_resume` clears `fields[0] = NULL` upon
+// resume. Once cleared it owns no suspended stacks and can be compacted/pruned
+// immediately.
+static inline bool HelixObject_IsResumedTracerOwner(const Object *obj) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+        return false;
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (!HelixObject_IsCacheableTracerOwner(rtti)) {
+        return false;
+    }
+    return atomic_load_explicit((_Atomic(uintptr_t) *)&obj->fields[0],
+                                memory_order_acquire) == 0U;
+}
+
 #endif // HELIX_OBJECT_H

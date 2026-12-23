@@ -346,6 +346,8 @@ typedef struct HelixHeap {
     // True while an Old Group-g CSet is armed or merging cards after
     // Finish-Group-g (oldGroupCardSnapshot is live).
     atomic_bool oldGroupEvacActive;
+    atomic_bool explicitGcActive;
+    bool explicitGcStw;
     // Admission gate blocking new Young GCs during STW transition boundaries
     // and active Phase 4 worker slices (opened between slices on preemption).
     atomic_bool youngGcBlocked;
@@ -486,6 +488,20 @@ typedef struct HelixHeap {
     HelixSpecialEntry *specialObjects;
     size_t specialObjectCount;
     size_t specialObjectCap;
+    // Open-addressed (idx + 1) hash index for O(1) special-object dedup
+    // (0 = empty, UINT32_MAX = tombstone), plus generational Old prefix
+    // `[0..specialOldPrefix)` guaranteed non-Young for O(Young) Finish-Young.
+    uint32_t *specialObjectHash;
+    size_t specialObjectHashCap;
+    size_t specialObjectHashTombstones;
+    size_t specialObjectHashSynced;
+    size_t specialOldPrefix;
+    atomic_size_t specialObjectCountHint;
+    atomic_size_t stwResumedSpecials;
+    // Zero-allocation post-fork chain of vanished parent MutatorThreads that
+    // still held buffered `specialBuf` entries at fork(); drained outside
+    // `afterForkChild()` by `HelixHeap_FlushAllMutatorSpecialBufsSTW`.
+    struct HelixMutatorThread *forkPendingSpecialThreads;
     // Ephemeral STW parallel root-stealing / VT-tracing / rescue state pointers
     // (set strictly inside STW around `HelixHeap_RunStwParallelTask`, NULL
     // idle).
@@ -1157,6 +1173,16 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
                                                       const Object *obj);
 bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj);
 bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj);
+bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
+                                          size_t count, bool dropResumed);
+void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
+                                         struct HelixMutatorThread *self,
+                                         Object *obj);
+size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap);
+void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap);
+void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj);
+bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
+                                                       Object *obj, size_t idx);
 
 // Returns true if `obj` is a valid published object start.
 // Old, Survivor, and Humongous regions maintain full per-object allocBitmap

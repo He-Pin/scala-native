@@ -651,44 +651,11 @@ static inline INLINE bool isYoungRegionState(HelixRegionState st) {
 // SuspendedStacks), is not an array / intrinsically pinned BlobArray, and has
 // no mutable raw pointer fields outside `fields[0]`.
 static inline bool helixIsCacheableObjectTracerOwner(const Rtti *rtti) {
-    if (!Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
-        Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY) ||
-        HelixObject_IsIntrinsicPinned(rtti)) {
-        return false;
-    }
-    const int32_t *offsets = rtti->refFieldOffsets;
-    if (offsets == NULL) {
-        return false;
-    }
-    int i = 0;
-    while (offsets[i] != LAST_FIELD_OFFSET) {
-        i++;
-    }
-    for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        if (offsets[i] != (int32_t)offsetof(Object, fields)) {
-            return false;
-        }
-    }
-    return true;
+    return HelixObject_IsCacheableTracerOwner(rtti);
 }
 
-// One-shot virtual-thread SuspendedStacks (`RTTI_FLAG_HAS_OBJECT_TRACER`)
-// initializes its sole field `stacks` (`fields[0]`) to non-NULL before calling
-// `scalanative_GC_trace_owned`, and `scalanative_continuation_oneshot_resume`
-// clears `*stacks = NULL` upon resume. Once cleared it owns no suspended
-// stacks (and no other mutable raw Ptr fields) and can be pruned immediately
-// from `specialObjects` even if tenured to Old or residing in a pinned Young
-// region.
 static inline bool helixIsResumedObjectTracerOwner(const Object *obj) {
-    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
-        return false;
-    Rtti *rtti = HelixObject_RttiFromHeader(h);
-    if (!helixIsCacheableObjectTracerOwner(rtti)) {
-        return false;
-    }
-    return atomic_load_explicit((_Atomic(uintptr_t) *)&obj->fields[0],
-                                memory_order_acquire) == 0U;
+    return HelixObject_IsResumedTracerOwner(obj);
 }
 
 typedef enum HelixMutatorGcOp {

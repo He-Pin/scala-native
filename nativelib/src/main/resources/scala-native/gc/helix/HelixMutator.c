@@ -71,11 +71,42 @@ void HelixMutatorThreads_UnlockWrite(void) {
 void HelixMutatorThreads_AfterForkChild(void) {
     rwlock_init(&mutatorThreadsLock);
     MutatorThread *self = currentMutatorThread;
+    // Keep `afterForkChild()` strictly malloc/free-free (async-signal-safe
+    // even if a vanished parent thread held libc's allocator lock at fork()):
+    // chain any vanished siblings that still hold buffered `specialBuf` entries
+    // onto `helixHeap.forkPendingSpecialThreads` (reusing `t->next`), and keep
+    // `self->specialBuf` intact for in-place fork healing + first-STW flush.
+    if (helixHeap.initialized) {
+        MutatorThread *pendingHead = helixHeap.forkPendingSpecialThreads;
+        MutatorThread *cur = helixMutatorThreads;
+        while (cur != NULL) {
+            MutatorThread *next = cur->next;
+            if (cur != self) {
+                uint32_t cnt = cur->specialBufCount;
+                if (cnt > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
+                    cnt = HELIX_MUTATOR_SPECIAL_BUF_CAP;
+                    cur->specialBufCount = cnt;
+                }
+                if (cnt > 0U) {
+                    cur->next = pendingHead;
+                    pendingHead = cur;
+                }
+            }
+            cur = next;
+        }
+        helixHeap.forkPendingSpecialThreads = pendingHead;
+    }
     if (self != NULL) {
         self->next = NULL;
         self->satb.count = 0;
         self->oldLvbBuf.count = 0;
+        uint32_t savedSpecCount = self->specialBufCount;
+        if (savedSpecCount > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
+            savedSpecCount = HELIX_MUTATOR_SPECIAL_BUF_CAP;
+        }
+        self->specialBufCount = 0U;
         HelixMutatorThread_RetireBuffers(self);
+        self->specialBufCount = savedSpecCount;
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #ifdef HELIX_WAKEUP_CONDVAR
         self->wakeupPending = false;
@@ -247,7 +278,20 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
         }
         HelixHeap_RetirePlab(&helixHeap, &thread->oldCopyPlab);
         HelixHeap_RetirePlab(&helixHeap, &thread->oldLeafCopyPlab);
+        if (thread->specialBufCount > 0U) {
+            if (!HelixHeap_RegisterSpecialObjectBatch(
+                    &helixHeap, thread->specialBuf, thread->specialBufCount,
+                    true)) {
+                GC_LOG_ERROR(
+                    "Helix GC: fatal OOM flushing specialBuf on retire");
+                abort();
+            }
+            thread->specialBufCount = 0U;
+        }
     } else {
+        // !helixHeap.initialized: heap not yet initialized or already shut
+        // down.
+        thread->specialBufCount = 0U;
         for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
             thread->youngCopyPlabs.byAge[a].cursor = 0;
             thread->youngCopyPlabs.byAge[a].limit = 0;
@@ -649,6 +693,18 @@ void HelixMutatorThread_Reap(MutatorThread *thread) {
     HelixMutatorThread_FlushTlabMetrics(thread);
     HelixBarrier_FlushMutatorSatb(&helixHeap, thread);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, thread);
+    if (helixHeap.initialized && thread->specialBufCount > 0U) {
+        // Reaping may run before all live mutators pause at safepoints, so
+        // keep `dropResumed = false` and let STW prune resumed entries safely.
+        if (!HelixHeap_RegisterSpecialObjectBatch(
+                &helixHeap, thread->specialBuf, thread->specialBufCount,
+                false)) {
+            GC_LOG_ERROR("Helix GC: fatal OOM flushing reaped thread "
+                         "specialBuf");
+            abort();
+        }
+        thread->specialBufCount = 0U;
+    }
     HelixMutatorThread_RemoveFromList(thread);
     HelixMutatorThread_Dispose(thread);
 }

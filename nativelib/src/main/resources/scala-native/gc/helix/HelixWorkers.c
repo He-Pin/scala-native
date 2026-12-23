@@ -595,11 +595,11 @@ static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap) {
 }
 
 void HelixHeap_NotifyGcProgress(HelixHeap *heap) {
-    if (heap->bgThreadStarted) {
-        helix_mutex_lock(&heap->bgLock);
-        helix_cond_broadcast(&heap->bgDoneCond);
-        helix_mutex_unlock(&heap->bgLock);
-    }
+    if (!heap->initialized)
+        return;
+    helix_mutex_lock(&heap->bgLock);
+    helix_cond_broadcast(&heap->bgDoneCond);
+    helix_mutex_unlock(&heap->bgLock);
 }
 
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap) {

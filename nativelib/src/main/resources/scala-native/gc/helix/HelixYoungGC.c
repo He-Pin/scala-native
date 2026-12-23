@@ -1996,10 +1996,13 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
                           memory_order_relaxed);
 
-    // Ensure cardSnapshot is mapped and normal GC helper workers are spawned
-    // BEFORE entering STW (never pthread_create inside STW).
+    // Ensure cardSnapshot is mapped and helper workers are spawned BEFORE
+    // entering STW (bursting to chasing threads when >= 1024 parked VTs exist
+    // so parallel Init-Young / Final-Mark STW root scanning stays < 1 ms).
     HelixHeap_EnsureYoungMetadata(heap);
-    HelixHeap_EnsureWorkersForTask(heap, false);
+    bool needVtStwBurst = atomic_load_explicit(&heap->specialObjectCountHint,
+                                               memory_order_relaxed) >= 1024U;
+    HelixHeap_EnsureWorkersForTask(heap, needVtStwBurst);
 
     // -------------------------------------------------------------------------
     // Short STW Init-Young

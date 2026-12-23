@@ -165,6 +165,7 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
     uint32_t gapsPushed = 0U;
     uint32_t sweptRegions = 0U;
     size_t sweptZeroBytes = 0U;
+    bool convertedNonYoungToYoung = false;
     size_t minGap = heap->tlabMinRefillSize;
     for (uint32_t i = 0; i < committed; i++) {
         if (sweptZeroBytes >= sweepBudgetBytes ||
@@ -360,6 +361,9 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         helixUpdateRegionBitmaps(heap, i, HELIX_REGION_YOUNG,
                                  HELIX_REGION_FLAG_NONE);
         if (st != HELIX_REGION_YOUNG) {
+            if (st != HELIX_REGION_YOUNG_SURVIVOR) {
+                convertedNonYoungToYoung = true;
+            }
             HelixHeap_AccountRegionStateChange(heap, st, HELIX_REGION_YOUNG);
             atomic_store_explicit(&r->state, HELIX_REGION_YOUNG,
                                   memory_order_release);
@@ -399,6 +403,13 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
                 gapsPushed++;
             }
         }
+    }
+    if (convertedNonYoungToYoung) {
+        // Any specialObject residing in an OLD region converted back to YOUNG
+        // must no longer be skipped by Finish-Young's `specialOldPrefix`.
+        mutex_lock(&heap->specialObjectsLock);
+        heap->specialOldPrefix = 0U;
+        mutex_unlock(&heap->specialObjectsLock);
     }
     return gapsPushed;
 }

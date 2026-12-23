@@ -1482,7 +1482,8 @@ void *scalanative_continuation_oneshot_resume(void **stacks, void *arg) {
         addRoots(it);
         it->captured = (SuspendedStack){0};
     }
-    *stacks = NULL;
+    atomic_store_explicit((_Atomic(uintptr_t) *)stacks, (uintptr_t)0,
+                          memory_order_release);
     top->label->returnTo = self;
     top->resumeArg = arg;
     thread = switchTo(thread, self, top);

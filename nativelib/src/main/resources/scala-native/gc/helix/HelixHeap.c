@@ -968,6 +968,14 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjects = NULL;
     heap->specialObjectCount = 0;
     heap->specialObjectCap = 0;
+    heap->specialObjectHash = NULL;
+    heap->specialObjectHashCap = 0;
+    heap->specialObjectHashTombstones = 0;
+    heap->specialObjectHashSynced = 0;
+    heap->specialOldPrefix = 0;
+    atomic_init(&heap->specialObjectCountHint, 0U);
+    atomic_init(&heap->stwResumedSpecials, 0U);
+    heap->forkPendingSpecialThreads = NULL;
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->stwRescueState, NULL);
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
@@ -1028,6 +1036,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->oldGcActive, false);
     atomic_init(&heap->oldMarkingActive, false);
     atomic_init(&heap->oldGroupEvacActive, false);
+    atomic_init(&heap->explicitGcActive, false);
+    heap->explicitGcStw = false;
+    {
+        const char *stwEnv = getenv("GC_HELIX_EXPLICIT_GC_STW");
+        if (stwEnv != NULL &&
+            (strcmp(stwEnv, "1") == 0 || strcmp(stwEnv, "true") == 0 ||
+             strcmp(stwEnv, "TRUE") == 0)) {
+            heap->explicitGcStw = true;
+        }
+    }
     atomic_init(&heap->youngGcBlocked, false);
     atomic_init(&heap->oldMarkPreemptible, false);
     atomic_init(&heap->oldMarkPreemptRequested, false);
@@ -1223,6 +1241,12 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->freeColdBitmap = NULL;
     heap->scannableRegionBitmap = NULL;
     heap->youngRegionBitmap = NULL;
+    free(heap->specialObjectHash);
+    heap->specialObjectHash = NULL;
+    heap->specialObjectHashCap = 0U;
+    heap->specialObjectHashTombstones = 0U;
+    heap->specialObjectHashSynced = 0U;
+    heap->specialOldPrefix = 0U;
     free(heap->recycledGaps);
     heap->recycledGaps = NULL;
     heap->recycledGapCount = 0U;
@@ -1253,6 +1277,11 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     }
     mutex_init(&heap->specialObjectsLock);
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
+    heap->specialOldPrefix = 0;
+    atomic_store_explicit(&heap->specialObjectCountHint,
+                          heap->specialObjectCount, memory_order_relaxed);
+    heap->specialObjectHashSynced = SIZE_MAX;
+    atomic_store_explicit(&heap->stwResumedSpecials, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->stwRescueState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
@@ -1357,6 +1386,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldMarkingActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldGroupEvacActive, false,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->explicitGcActive, false, memory_order_relaxed);
     atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_relaxed);
     atomic_store_explicit(&heap->oldMarkPreemptible, false,
                           memory_order_relaxed);
@@ -2720,49 +2750,235 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
     return (addr < objAddr + size) ? obj : NULL;
 }
 
-bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
-    mutex_lock(&heap->specialObjectsLock);
-    if (heap->specialObjectCount == heap->specialObjectCap) {
-        size_t newCap =
-            heap->specialObjectCap == 0 ? 32 : heap->specialObjectCap * 2;
-        HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
-            heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
-        if (items == NULL) {
-            mutex_unlock(&heap->specialObjectsLock);
-            GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
-                         newCap);
-            return false;
-        }
-        heap->specialObjects = items;
-        heap->specialObjectCap = newCap;
+#define HELIX_SPECIAL_HASH_TOMBSTONE UINT32_MAX
+
+static inline size_t helixSpecialPtrHash(const Object *obj, size_t mask) {
+    uint64_t x = ((uint64_t)(uintptr_t)obj >> 3) * 0x9E3779B97F4A7C15ULL;
+    x ^= (x >> 32);
+    return (size_t)x & mask;
+}
+
+void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap) {
+    size_t count = heap->specialObjectCount;
+    size_t targetCap = 64U;
+    while (targetCap < count * 4U) {
+        targetCap <<= 1;
     }
-    heap->specialObjects[heap->specialObjectCount].obj = obj;
-    heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
-    heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
-    heap->specialObjectCount++;
-    // Eagerly invalidate STW root-scan byte calibration so the very next STW
-    // uses the conservative multi-core estimate if a large BlobArray or VT
-    // SuspendedStacks was just registered.
-    atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+    if (heap->specialObjectHash == NULL ||
+        heap->specialObjectHashCap < targetCap ||
+        (heap->specialObjectHashCap > 1024U &&
+         targetCap * 4U <= heap->specialObjectHashCap)) {
+        uint32_t *newTbl = (uint32_t *)calloc(targetCap, sizeof(uint32_t));
+        if (newTbl == NULL) {
+            // OOM fallback: disable hash index gracefully (linear fallback).
+            free(heap->specialObjectHash);
+            heap->specialObjectHash = NULL;
+            heap->specialObjectHashCap = 0U;
+            heap->specialObjectHashTombstones = 0U;
+            heap->specialObjectHashSynced = SIZE_MAX;
+            return;
+        }
+        free(heap->specialObjectHash);
+        heap->specialObjectHash = newTbl;
+        heap->specialObjectHashCap = targetCap;
+    } else {
+        memset(heap->specialObjectHash, 0,
+               heap->specialObjectHashCap * sizeof(uint32_t));
+    }
+    heap->specialObjectHashTombstones = 0;
+    size_t mask = heap->specialObjectHashCap - 1U;
+    size_t oldPrefix = heap->specialOldPrefix;
+    if (oldPrefix > count) {
+        oldPrefix = count;
+    }
+    size_t outIdx = 0U;
+    size_t newOldPrefix = 0U;
+    for (size_t i = 0U; i < count; i++) {
+        HelixSpecialEntry entry = heap->specialObjects[i];
+        Object *obj = entry.obj;
+        if (obj == NULL)
+            continue;
+        size_t pos = helixSpecialPtrHash(obj, mask);
+        bool dup = false;
+        while (heap->specialObjectHash[pos] != 0U) {
+            size_t existingIdx = (size_t)(heap->specialObjectHash[pos] - 1U);
+            if (existingIdx < outIdx &&
+                heap->specialObjects[existingIdx].obj == obj) {
+                // Conservative dedup merge: force fresh scan on next STW.
+                heap->specialObjects[existingIdx].youngCleanHandle = NULL;
+                heap->specialObjects[existingIdx].oldMarkScannedHandle = NULL;
+                dup = true;
+                break;
+            }
+            pos = (pos + 1U) & mask;
+        }
+        if (dup)
+            continue;
+        if (outIdx != i) {
+            heap->specialObjects[outIdx] = entry;
+        }
+        heap->specialObjectHash[pos] = (uint32_t)(outIdx + 1U);
+        outIdx++;
+        if (i < oldPrefix) {
+            newOldPrefix = outIdx;
+        }
+    }
+    heap->specialOldPrefix = newOldPrefix;
+    heap->specialObjectCount = outIdx;
+    atomic_store_explicit(&heap->specialObjectCountHint, outIdx,
                           memory_order_relaxed);
-    mutex_unlock(&heap->specialObjectsLock);
+    heap->specialObjectHashSynced = outIdx;
+}
+
+void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj) {
+    if (obj == NULL || heap->specialObjectHash == NULL ||
+        heap->specialObjectHashCap == 0U ||
+        heap->specialObjectHashSynced != heap->specialObjectCount) {
+        return;
+    }
+    size_t mask = heap->specialObjectHashCap - 1U;
+    size_t pos = helixSpecialPtrHash(obj, mask);
+    for (size_t probes = 0U; probes < heap->specialObjectHashCap; probes++) {
+        uint32_t slot = heap->specialObjectHash[pos];
+        if (slot == 0U) {
+            return;
+        }
+        if (slot != HELIX_SPECIAL_HASH_TOMBSTONE) {
+            size_t idx = (size_t)(slot - 1U);
+            if (idx < heap->specialObjectCount &&
+                heap->specialObjects[idx].obj == obj) {
+                heap->specialObjectHash[pos] = HELIX_SPECIAL_HASH_TOMBSTONE;
+                heap->specialObjectHashTombstones++;
+                return;
+            }
+        }
+        pos = (pos + 1U) & mask;
+    }
+}
+
+// Caller must hold `specialObjectsLock` and have pre-verified load factor
+// `(maxCount + tombstones + 1) * 2 <= specialObjectHashCap` so no rehash can
+// ever occur mid-loop. Returns true if inserted, false if duplicate.
+bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
+                                                       Object *obj,
+                                                       size_t idx) {
+    if (obj == NULL || heap->specialObjectHash == NULL ||
+        heap->specialObjectHashCap == 0U) {
+        return true;
+    }
+    size_t mask = heap->specialObjectHashCap - 1U;
+    size_t pos = helixSpecialPtrHash(obj, mask);
+    size_t firstTomb = SIZE_MAX;
+    for (size_t probes = 0U; probes < heap->specialObjectHashCap; probes++) {
+        uint32_t slot = heap->specialObjectHash[pos];
+        if (slot == 0U) {
+            size_t dst = (firstTomb != SIZE_MAX) ? firstTomb : pos;
+            if (firstTomb != SIZE_MAX &&
+                heap->specialObjectHashTombstones > 0U) {
+                heap->specialObjectHashTombstones--;
+            }
+            heap->specialObjectHash[dst] = (uint32_t)(idx + 1U);
+            return true;
+        }
+        if (slot == HELIX_SPECIAL_HASH_TOMBSTONE) {
+            if (firstTomb == SIZE_MAX)
+                firstTomb = pos;
+        } else {
+            size_t curIdx = (size_t)(slot - 1U);
+            if (curIdx < heap->specialObjectCount &&
+                heap->specialObjects[curIdx].obj == obj) {
+                heap->specialObjects[curIdx].youngCleanHandle = NULL;
+                heap->specialObjects[curIdx].oldMarkScannedHandle = NULL;
+                atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                      memory_order_relaxed);
+                return false;
+            }
+        }
+        pos = (pos + 1U) & mask;
+    }
     return true;
 }
 
-bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
-    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
-        return false;
-    mutex_lock(&heap->specialObjectsLock);
+static bool helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap,
+                                                   Object *obj) {
+    if (heap->specialObjectHash == NULL ||
+        heap->specialObjectHashSynced != heap->specialObjectCount ||
+        (heap->specialObjectCount + heap->specialObjectHashTombstones + 1U) *
+                2U >
+            heap->specialObjectHashCap) {
+        HelixHeap_RebuildSpecialHashLocked(heap);
+    }
+
+    if (LIKELY(heap->specialObjectHash != NULL &&
+               heap->specialObjectHashCap > 0U)) {
+        size_t mask = heap->specialObjectHashCap - 1U;
+        size_t pos = helixSpecialPtrHash(obj, mask);
+        size_t firstTomb = SIZE_MAX;
+        for (size_t probes = 0U; probes < heap->specialObjectHashCap;
+             probes++) {
+            uint32_t slot = heap->specialObjectHash[pos];
+            if (slot == 0U) {
+                if (heap->specialObjectCount == heap->specialObjectCap) {
+                    size_t newCap = heap->specialObjectCap == 0
+                                        ? 32
+                                        : heap->specialObjectCap * 2;
+                    HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
+                        heap->specialObjects,
+                        newCap * sizeof(HelixSpecialEntry));
+                    if (items == NULL) {
+                        GC_LOG_ERROR(
+                            "Helix GC: OOM growing specialObjects to %zu "
+                            "entries",
+                            newCap);
+                        return false;
+                    }
+                    heap->specialObjects = items;
+                    heap->specialObjectCap = newCap;
+                }
+                size_t newIdx = heap->specialObjectCount;
+                heap->specialObjects[newIdx].obj = obj;
+                heap->specialObjects[newIdx].youngCleanHandle = NULL;
+                heap->specialObjects[newIdx].oldMarkScannedHandle = NULL;
+                heap->specialObjectCount = newIdx + 1U;
+                atomic_store_explicit(&heap->specialObjectCountHint,
+                                      heap->specialObjectCount,
+                                      memory_order_relaxed);
+                size_t dst = (firstTomb != SIZE_MAX) ? firstTomb : pos;
+                if (firstTomb != SIZE_MAX &&
+                    heap->specialObjectHashTombstones > 0U) {
+                    heap->specialObjectHashTombstones--;
+                }
+                heap->specialObjectHash[dst] = (uint32_t)(newIdx + 1U);
+                heap->specialObjectHashSynced = heap->specialObjectCount;
+                atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                      memory_order_relaxed);
+                return true;
+            }
+            if (slot == HELIX_SPECIAL_HASH_TOMBSTONE) {
+                if (firstTomb == SIZE_MAX)
+                    firstTomb = pos;
+            } else {
+                size_t idx = (size_t)(slot - 1U);
+                if (idx < heap->specialObjectCount &&
+                    heap->specialObjects[idx].obj == obj) {
+                    heap->specialObjects[idx].youngCleanHandle = NULL;
+                    heap->specialObjects[idx].oldMarkScannedHandle = NULL;
+                    atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                          memory_order_relaxed);
+                    return true;
+                }
+            }
+            pos = (pos + 1U) & mask;
+        }
+    }
+
+    // OOM fallback linear scan (only reached if hash calloc failed).
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i].obj == obj) {
-            // Invalidate any cached Young-clean and Old-mark handles on
-            // explicit re-registration so reused owner/handle pairs are always
-            // rescanned.
             heap->specialObjects[i].youngCleanHandle = NULL;
             heap->specialObjects[i].oldMarkScannedHandle = NULL;
             atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                   memory_order_relaxed);
-            mutex_unlock(&heap->specialObjectsLock);
             return true;
         }
     }
@@ -2772,7 +2988,6 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
         HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
             heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
         if (items == NULL) {
-            mutex_unlock(&heap->specialObjectsLock);
             GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
                          newCap);
             return false;
@@ -2784,13 +2999,148 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
     heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
-    // Eagerly invalidate STW root-scan byte calibration so the very next STW
-    // uses the conservative multi-core estimate if a large BlobArray or VT
-    // SuspendedStacks was just registered.
+    atomic_store_explicit(&heap->specialObjectCountHint,
+                          heap->specialObjectCount, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                           memory_order_relaxed);
-    mutex_unlock(&heap->specialObjectsLock);
     return true;
+}
+
+bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+        return false;
+    mutex_lock(&heap->specialObjectsLock);
+    bool ok = helixRegisterSpecialObjectUniqueLocked(heap, obj);
+    mutex_unlock(&heap->specialObjectsLock);
+    return ok;
+}
+
+bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+        return false;
+    mutex_lock(&heap->specialObjectsLock);
+    bool ok = helixRegisterSpecialObjectUniqueLocked(heap, obj);
+    mutex_unlock(&heap->specialObjectsLock);
+    return ok;
+}
+
+bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
+                                          size_t count, bool dropResumed) {
+    if (objs == NULL || count == 0U)
+        return true;
+    mutex_lock(&heap->specialObjectsLock);
+    bool ok = true;
+    for (size_t i = 0U; i < count; i++) {
+        Object *obj = objs[i];
+        if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+            continue;
+        obj = HelixObject_ResolveForwarded(obj);
+        if (dropResumed && HelixObject_IsResumedTracerOwner(obj))
+            continue;
+        if (!helixRegisterSpecialObjectUniqueLocked(heap, obj)) {
+            ok = false;
+            break;
+        }
+    }
+    mutex_unlock(&heap->specialObjectsLock);
+    return ok;
+}
+
+void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
+                                         struct HelixMutatorThread *self,
+                                         Object *obj) {
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+        return;
+    if (UNLIKELY(self == NULL)) {
+        if (!HelixHeap_RegisterSpecialObjectUnique(heap, obj)) {
+            GC_LOG_ERROR("Helix GC: fatal OOM registering special object");
+            abort();
+        }
+        return;
+    }
+    if (self->specialBufCount > 0U &&
+        self->specialBuf[self->specialBufCount - 1U] == obj) {
+        return;
+    }
+    if (UNLIKELY(self->specialBufCount >= HELIX_MUTATOR_SPECIAL_BUF_CAP)) {
+        // Lock-free L1 compaction: active ping-pong virtual threads resume
+        // within microseconds and clear `fields[0] = NULL`; drop already-
+        // resumed entries and deduplicate `obj` locally without touching
+        // `specialObjectsLock`.
+        uint32_t w = 0U;
+        bool alreadyPresent = false;
+        for (uint32_t i = 0U; i < self->specialBufCount; i++) {
+            Object *e = self->specialBuf[i];
+            if (e == NULL || !HelixHeap_ContainsPtr(heap, e))
+                continue;
+            e = HelixObject_ResolveForwarded(e);
+            if (e == obj) {
+                if (alreadyPresent)
+                    continue;
+                alreadyPresent = true;
+                self->specialBuf[w++] = e;
+                continue;
+            }
+            if (HelixObject_IsResumedTracerOwner(e))
+                continue;
+            self->specialBuf[w++] = e;
+        }
+        self->specialBufCount = w;
+        if (self->specialBufCount >= (HELIX_MUTATOR_SPECIAL_BUF_CAP / 2U)) {
+            if (!HelixHeap_RegisterSpecialObjectBatch(
+                    heap, self->specialBuf, self->specialBufCount, false)) {
+                GC_LOG_ERROR("Helix GC: fatal OOM flushing mutator specialBuf");
+                abort();
+            }
+            self->specialBufCount = 0U;
+            alreadyPresent = false;
+        }
+        if (alreadyPresent) {
+            return;
+        }
+    }
+    self->specialBuf[self->specialBufCount++] = obj;
+}
+
+size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap) {
+    // Runs strictly inside STW while all mutators are parked at safepoints.
+    size_t flushed = 0U;
+    if (UNLIKELY(heap->forkPendingSpecialThreads != NULL)) {
+        MutatorThread *t = heap->forkPendingSpecialThreads;
+        heap->forkPendingSpecialThreads = NULL;
+        while (t != NULL) {
+            MutatorThread *next = t->next;
+            uint32_t cnt = t->specialBufCount;
+            if (cnt > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
+                cnt = HELIX_MUTATOR_SPECIAL_BUF_CAP;
+            }
+            if (cnt > 0U) {
+                if (!HelixHeap_RegisterSpecialObjectBatch(heap, t->specialBuf,
+                                                          cnt, false)) {
+                    GC_LOG_ERROR("Helix GC: fatal OOM flushing post-fork "
+                                 "specialBuf during STW");
+                    abort();
+                }
+                flushed += cnt;
+                t->specialBufCount = 0U;
+            }
+            t = next;
+        }
+    }
+    HelixMutatorThreads_ForEach(t) {
+        if (t->specialBufCount > 0U) {
+            uint32_t cnt = t->specialBufCount;
+            if (!HelixHeap_RegisterSpecialObjectBatch(heap, t->specialBuf, cnt,
+                                                      true)) {
+                GC_LOG_ERROR(
+                    "Helix GC: fatal OOM flushing specialBuf during STW");
+                abort();
+            }
+            flushed += cnt;
+            t->specialBufCount = 0U;
+        }
+    }
+    return flushed;
 }
 
 void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap) {
@@ -2917,14 +3267,18 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
         fprintf(stderr, "Helix GC: class of owner is not flagged for tracer\n");
         abort();
     }
-    GC_ObjectTracerFn *cur = NULL;
-    if (!atomic_compare_exchange_strong(&helixHeap.objectTracer, &cur,
-                                        ownerTracer) &&
-        cur != ownerTracer) {
-        fprintf(stderr, "Helix GC: only one object tracer is supported\n");
-        abort();
+    if (UNLIKELY(atomic_load_explicit(&helixHeap.objectTracer,
+                                      memory_order_acquire) != ownerTracer)) {
+        GC_ObjectTracerFn *cur = NULL;
+        if (!atomic_compare_exchange_strong(&helixHeap.objectTracer, &cur,
+                                            ownerTracer) &&
+            cur != ownerTracer) {
+            fprintf(stderr, "Helix GC: only one object tracer is supported\n");
+            abort();
+        }
     }
-    HelixHeap_RegisterSpecialObjectUnique(&helixHeap, (Object *)owner);
+    HelixHeap_RegisterSpecialObjectFast(&helixHeap, currentMutatorThread,
+                                        (Object *)owner);
     return NULL;
 }
 

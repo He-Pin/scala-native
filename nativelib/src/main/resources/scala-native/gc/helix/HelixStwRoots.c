@@ -47,6 +47,14 @@ static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
                                          ctx->pinRegions, ctx->onObj != NULL)) {
         return;
     }
+    if (ctx->pinRegions && ctx->onObj == NULL &&
+        ctx->filter == HELIX_ROOT_FILTER_OLD_GROUP) {
+        uintptr_t rTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+        if (w < rTop) {
+            HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_OLD_GROUP);
+        }
+        return;
+    }
     Object *obj = HelixHeap_FindObjectContaining(heap, w);
     if (obj != NULL) {
         if (ctx->pinRegions) {
@@ -223,6 +231,16 @@ static void helix_scanObjectConservativeFieldsEx(
                                                      onObj != NULL)) {
                     continue;
                 }
+                if (pinRegions && onObj == NULL &&
+                    filter == HELIX_ROOT_FILTER_OLD_GROUP) {
+                    uintptr_t rTop =
+                        atomic_load_explicit(&wr->top, memory_order_relaxed);
+                    if (w < rTop) {
+                        HelixRegion_SetCyclePinMask(wr,
+                                                    HELIX_CYCLE_PIN_OLD_GROUP);
+                    }
+                    continue;
+                }
                 Object *target = HelixHeap_FindObjectContaining(heap, w);
                 if (target != NULL) {
                     if (pinRegions) {
@@ -330,6 +348,8 @@ void helix_scanSpecialEntrySTW(
             // `helixIsCacheableObjectTracerOwner`).
             entry->youngCleanHandle = NULL;
             entry->oldMarkScannedHandle = NULL;
+            atomic_fetch_add_explicit(&heap->stwResumedSpecials, 1U,
+                                      memory_order_relaxed);
             return;
         }
         // O(1) Young-clean skip for sleeping one-shot virtual threads: an
@@ -381,9 +401,29 @@ void helix_scanSpecialEntrySTW(
 void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                                            bool pruneUnforwarded,
                                            uint8_t pinDomainMask) {
+    size_t flushed = HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
     mutex_lock(&heap->specialObjectsLock);
-    size_t writeIdx = 0;
-    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+    size_t oldCount = heap->specialObjectCount;
+    bool hashValid =
+        (heap->specialObjectHash != NULL && heap->specialObjectHashCap > 0U &&
+         heap->specialObjectHashSynced == oldCount);
+    bool skipOldPrefix =
+        (csetTag == HELIX_CSET_YOUNG && heap->specialOldPrefix > 0U &&
+         heap->specialOldPrefix <= oldCount &&
+         atomic_load_explicit(&heap->stwResumedSpecials,
+                              memory_order_relaxed) == 0U);
+    size_t startIdx = skipOldPrefix ? heap->specialOldPrefix : 0U;
+    size_t writeIdx = startIdx;
+    size_t newOldPrefix = startIdx;
+
+    if (skipOldPrefix && startIdx < oldCount && hashValid) {
+        for (size_t i = startIdx; i < oldCount; i++) {
+            HelixHeap_SpecialHashDeleteLocked(heap,
+                                              heap->specialObjects[i].obj);
+        }
+    }
+
+    for (size_t i = startIdx; i < oldCount; i++) {
         HelixSpecialEntry entry = heap->specialObjects[i];
         Object *obj = entry.obj;
         if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
@@ -405,11 +445,75 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
         }
         if (resolved != NULL && !helixIsResumedObjectTracerOwner(resolved)) {
             entry.obj = resolved;
-            heap->specialObjects[writeIdx++] = entry;
+            uint32_t dstR = HelixHeap_RegionIndex(heap, (uintptr_t)resolved);
+            HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[dstR].state, memory_order_relaxed);
+            bool isNonYoung = !isYoungRegionState(dstSt);
+            if (isNonYoung) {
+                if (writeIdx > newOldPrefix) {
+                    heap->specialObjects[writeIdx] =
+                        heap->specialObjects[newOldPrefix];
+                    heap->specialObjects[newOldPrefix] = entry;
+                } else {
+                    heap->specialObjects[writeIdx] = entry;
+                }
+                newOldPrefix++;
+                writeIdx++;
+            } else {
+                heap->specialObjects[writeIdx++] = entry;
+            }
         }
     }
+    heap->specialOldPrefix = newOldPrefix;
     heap->specialObjectCount = writeIdx;
+
+    if (skipOldPrefix && hashValid) {
+        if (startIdx < oldCount) {
+            size_t suffixLen = writeIdx - startIdx;
+            if ((writeIdx + heap->specialObjectHashTombstones + suffixLen +
+                 1U) *
+                    2U <=
+                heap->specialObjectHashCap) {
+                // Re-insert [startIdx..writeIdx) BEFORE shrinking
+                // specialObjects, deduplicating any forwarded entry also
+                // buffered in specialBuf during concurrent Young GC.
+                size_t outIdx = startIdx;
+                for (size_t i = startIdx; i < newOldPrefix; i++) {
+                    HelixSpecialEntry e = heap->specialObjects[i];
+                    if (HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(
+                            heap, e.obj, outIdx)) {
+                        if (outIdx != i) {
+                            heap->specialObjects[outIdx] = e;
+                        }
+                        outIdx++;
+                    }
+                }
+                size_t finalOldPrefix = outIdx;
+                for (size_t i = newOldPrefix; i < writeIdx; i++) {
+                    HelixSpecialEntry e = heap->specialObjects[i];
+                    if (HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(
+                            heap, e.obj, outIdx)) {
+                        if (outIdx != i) {
+                            heap->specialObjects[outIdx] = e;
+                        }
+                        outIdx++;
+                    }
+                }
+                heap->specialOldPrefix = finalOldPrefix;
+                heap->specialObjectCount = outIdx;
+                heap->specialObjectHashSynced = outIdx;
+            } else {
+                HelixHeap_RebuildSpecialHashLocked(heap);
+            }
+        }
+    } else if (!skipOldPrefix || flushed > 0U) {
+        HelixHeap_RebuildSpecialHashLocked(heap);
+    } else {
+        heap->specialObjectHashSynced = SIZE_MAX;
+    }
     HelixHeap_ShrinkSpecialObjectsLocked(heap);
+    atomic_store_explicit(&heap->specialObjectCountHint,
+                          heap->specialObjectCount, memory_order_relaxed);
     mutex_unlock(&heap->specialObjectsLock);
 }
 
@@ -545,6 +649,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     //    disjoint batches of 16 (coordinator holds specialObjectsLock).
     uint64_t localYoungSkipped = 0ULL;
     uint64_t localDynamicTracers = 0ULL;
+    uint64_t localZeroSpecialBatches = 0ULL;
     if (st->scanSpecials) {
         for (;;) {
             size_t start = atomic_fetch_add_explicit(&st->specialCursor,
@@ -572,12 +677,19 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
             }
             uint64_t batchBytes = ctx.scannedBytes - bytesBefore;
             // Weight specialObjects batches by actual scanned bytes (4
-            // KiB/unit, floor 1/batch) so ~600 tiny BlobArrays (~4 KiB total)
-            // do not inflate workIF while 4+ KiB VT stacks still credit >= 1
-            // unit each.
-            uint64_t byteUnits = batchBytes / HELIX_STW_SPECIAL_EST_BYTES;
-            localWorkUnits += byteUnits > 0ULL ? byteUnits : 1ULL;
+            // KiB/unit), charging O(1)-skipped 0-byte batches at 1/16 unit
+            // (256 pointer checks ~= 1 x 4 KiB scan) so thousands of fast
+            // `youngCleanHandle` skips do not distort workIF against real
+            // stack scans.
+            if (batchBytes > 0ULL) {
+                localWorkUnits +=
+                    (batchBytes + HELIX_STW_SPECIAL_EST_BYTES - 1ULL) /
+                    HELIX_STW_SPECIAL_EST_BYTES;
+            } else {
+                localZeroSpecialBatches++;
+            }
         }
+        localWorkUnits += localZeroSpecialBatches / 16ULL;
     }
 
     // 4. Coordinator-only GCHooks dynamic root scan (waiting coroutine stacks).
@@ -635,6 +747,11 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
         mutatorCount++;
     }
 
+    if (scanSpecials) {
+        HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+        atomic_store_explicit(&heap->stwResumedSpecials, 0U,
+                              memory_order_relaxed);
+    }
     mutex_lock(&heap->customRoots.lock);
     size_t customCount = 0U;
     size_t customBytes = 0U;
@@ -771,10 +888,15 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
         workUnits = 1U;
     }
 
+    // Inside STW all mutators are parked (zero mutator contention): burst to
+    // all hardware cores whenever scanning >= 1024 specialObjects (thousands
+    // of parked virtual threads) to slash STW root-scan latency.
+    bool stwBurst =
+        useChasingThreads || (scanSpecials && specialCount >= 1024U);
     atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
                           memory_order_release);
     HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_SCAN_ROOTS, workUnits,
-                                 useChasingThreads);
+                                 stwBurst);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_release);
 
     if (scanSpecials) {
