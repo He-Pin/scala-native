@@ -75,39 +75,44 @@ void StackFrameSlice_BeginModify(StackFrameSlice *slice) {
   }
 }
 
-void StackFrameSlice_Publish(StackFrameSlice *slice,
-                             uintptr_t ip,
-                             bool markDirty,
-                             StackFrameSliceWriteBarrierFn writeBarrierFn,
-                             void *wbCtx) {
-  if (slice == NULL) {
-    return;
-  }
-  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
-  if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
-    return;
-  }
-  /* Require MODIFYING or UNPUBLISHED; spin briefly if GC_BUSY. */
-  for (;;) {
-    uint32_t st = cur & SFS_STATE_MASK;
-    if (st == SFS_STATE_GC_BUSY) {
-      SFS_CPU_PAUSE();
-      cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
-      continue;
+static void sfs_publish_owned(StackFrameSlice *slice,
+                              uint32_t cur,
+                              uintptr_t ip,
+                              bool markDirty,
+                              StackFrameSliceWriteBarrierFn writeBarrierFn,
+                              void *wbCtx) {
+  /* Reject ip == 0: transition MODIFYING -> UNPUBLISHED without write barrier. */
+  if (ip == (uintptr_t)0U) {
+    SFS_STORE_RELEASE(&slice->ip, (uintptr_t)0U);
+    for (;;) {
+      if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+        return;
+      }
+      uint32_t st = cur & SFS_STATE_MASK;
+      if (st != SFS_STATE_MODIFYING) {
+        return;
+      }
+      uint32_t unpub = (cur & ~SFS_STATE_MASK) | SFS_STATE_UNPUBLISHED;
+      if (SFS_CAS_ACQ_REL(&slice->flags, &cur, unpub)) {
+        return;
+      }
     }
-    if (st != SFS_STATE_MODIFYING && st != SFS_STATE_UNPUBLISHED) {
-      return;
-    }
-    break;
   }
 
-  /* Step 1: release-store `ip` BEFORE flipping state to PUBLISHED. */
+  /* Step 1: release-store `ip` while holding exclusive MODIFYING ownership. */
   SFS_STORE_RELEASE(&slice->ip, ip);
-  void *parentSnap = slice->parentSliceObj;
+  void *parentSnap = (void *)SFS_LOAD_ACQUIRE(&slice->parentSliceObj);
 
-  /* Step 2: CAS flags to PUBLISHED (with optional DIRTY). */
+  /* Step 2: transition MODIFYING -> PUBLISHED (with optional DIRTY). */
   uint32_t nextFlags = 0U;
   for (;;) {
+    if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+      return;
+    }
+    uint32_t st = cur & SFS_STATE_MASK;
+    if (st != SFS_STATE_MODIFYING) {
+      return;
+    }
     nextFlags = (cur & ~SFS_STATE_MASK) | SFS_STATE_PUBLISHED;
     if (markDirty) {
       nextFlags |= SFS_FLAG_DIRTY;
@@ -122,11 +127,64 @@ void StackFrameSlice_Publish(StackFrameSlice *slice,
   }
 }
 
+void StackFrameSlice_Publish(StackFrameSlice *slice,
+                             uintptr_t ip,
+                             bool markDirty,
+                             StackFrameSliceWriteBarrierFn writeBarrierFn,
+                             void *wbCtx) {
+  if (slice == NULL) {
+    return;
+  }
+  /* Only UNPUBLISHED -> CAS(UNPUBLISHED -> MODIFYING) acquires ownership.
+   * Callers observing MODIFYING or PUBLISHED must return immediately without
+   * touching `slice->ip` or invoking `writeBarrierFn`. */
+  for (;;) {
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+      return;
+    }
+    uint32_t st = cur & SFS_STATE_MASK;
+    if (st == SFS_STATE_GC_BUSY) {
+      SFS_CPU_PAUSE();
+      continue;
+    }
+    if (st != SFS_STATE_UNPUBLISHED) {
+      return;
+    }
+    uint32_t mod = (cur & ~SFS_STATE_MASK) | SFS_STATE_MODIFYING;
+    if (!SFS_CAS_ACQ_REL(&slice->flags, &cur, mod)) {
+      /* Lost race to another thread; never touch slice->ip. */
+      return;
+    }
+    sfs_publish_owned(slice, mod, ip, markDirty, writeBarrierFn, wbCtx);
+    return;
+  }
+}
+
+void StackFrameSlice_CommitModified(
+    StackFrameSlice *slice,
+    uintptr_t ip,
+    bool markDirty,
+    StackFrameSliceWriteBarrierFn writeBarrierFn,
+    void *wbCtx) {
+  if (slice == NULL) {
+    return;
+  }
+  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+    return;
+  }
+  if ((cur & SFS_STATE_MASK) != SFS_STATE_MODIFYING) {
+    return;
+  }
+  sfs_publish_owned(slice, cur, ip, markDirty, writeBarrierFn, wbCtx);
+}
+
 static uintptr_t load_walkable_ip(const StackFrameSlice *slice) {
   if (slice == NULL) {
     return (uintptr_t)0U;
   }
-  /* Step 1: acquire-load `flags` FIRST; onlyPUBLISHED non-IMMUTABLE slices
+  /* Step 1: acquire-load `flags` FIRST; only PUBLISHED non-IMMUTABLE slices
    * expose a valid `ip` (eliminating any [PUBLISHED, ip==0] window). */
   uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
   if ((flags & SFS_FLAG_IMMUTABLE) != 0U) {
@@ -162,7 +220,12 @@ void StackFrameSlice_VisitHeaderRefs(StackFrameSlice *slice,
   if (slice == NULL || slotVisitor == NULL) {
     return;
   }
-  if (slice->parentSliceObj != NULL) {
+  uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((flags & SFS_FLAG_IMMUTABLE) != 0U) {
+    return;
+  }
+  void *parent = (void *)SFS_LOAD_ACQUIRE(&slice->parentSliceObj);
+  if (parent != NULL) {
     slotVisitor(&slice->parentSliceObj,
                 (int32_t)offsetof(StackFrameSlice, parentSliceObj),
                 false, false, ctx);
@@ -257,10 +320,12 @@ static int walk_chain_frames(uintptr_t payloadBase,
     /* Step 3: BEFORE advancing curSp, read next return IP and CSR save
      * locations relative to oldSp. */
     if (info.returnAddrOffset < 0 ||
-        ((uint32_t)info.returnAddrOffset & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U ||
         (uint32_t)info.returnAddrOffset > info.callerSpDeltaBytes ||
         (info.callerSpDeltaBytes - (uint32_t)info.returnAddrOffset) < sizeof(uintptr_t)) {
       return REFMAP_ERR_BOUNDS;
+    }
+    if (((uint32_t)info.returnAddrOffset & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+      return REFMAP_ERR_ALIGNMENT;
     }
     uintptr_t nextIP =
         SFS_LoadPtrSlot((const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));

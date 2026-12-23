@@ -97,7 +97,9 @@ typedef struct {
   const ReferenceMapRawDerived *derived;
 } ReferenceMapRawDesc;
 
-/* Conservative upper-bound scratch buffer size for NormalizeAndEncode. */
+/* Conservative upper-bound scratch buffer size for NormalizeAndEncode.
+ * Callers must validate counts <= REFMAP_MAX_SLOTS / REFMAP_MAX_DERIVED on
+ * 32-bit platforms before casting the result to uint32_t scratchCap. */
 #define REFMAP_SCRATCH_BYTES(directStackCount, derivedCount) \
   ((size_t)((size_t)(directStackCount) + (size_t)(derivedCount)) * \
        (sizeof(int32_t) + sizeof(ReferenceMapRun)) + \

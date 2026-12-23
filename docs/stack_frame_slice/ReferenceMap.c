@@ -561,11 +561,10 @@ int ReferenceMap_NormalizeAndEncode(const ReferenceMapRawDesc *raw,
       }
       slots[nSlots++] = e->baseOffsetBytes / slotStride;
     }
-    /* Self-root stack pair (derived == base) is folded directly into D. */
-    if (!e->derivedIsReg && !e->baseIsReg &&
-        e->slotOffsetBytes == e->baseOffsetBytes) {
-      slots[nSlots++] = e->slotOffsetBytes / slotStride;
-    }
+    /* Self-root stack pair (derived == base) is already pushed above. */
+  }
+  if (nSlots > maxDirect) {
+    return REFMAP_ERR_LIMIT;
   }
 
   sort_i32_shell(slots, nSlots);

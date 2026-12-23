@@ -157,7 +157,13 @@ static __forceinline bool sfs_msvc_cas_u32(uint32_t *p, uint32_t *exp,
 
 /* CPU spin-wait hint. */
 #if defined(_MSC_VER)
-#define SFS_CPU_PAUSE() YieldProcessor()
+#if defined(_M_X64) || defined(_M_IX86)
+#define SFS_CPU_PAUSE() _mm_pause()
+#elif defined(_M_ARM64)
+#define SFS_CPU_PAUSE() __yield()
+#else
+#define SFS_CPU_PAUSE() ((void)0)
+#endif
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define SFS_CPU_PAUSE() __asm__ __volatile__("pause" ::: "memory")
 #elif defined(__aarch64__) || defined(_M_ARM64)

@@ -81,16 +81,36 @@ void StackFrameSlice_Init(StackFrameSlice *slice,
 
 void StackFrameSlice_BeginModify(StackFrameSlice *slice);
 
+/* Publish an UNPUBLISHED slice. Callers contend via CAS
+ * UNPUBLISHED -> MODIFYING; losers (and callers observing MODIFYING or
+ * PUBLISHED) return immediately without touching `ip` or calling
+ * `writeBarrierFn`. After StackFrameSlice_BeginModify, use
+ * StackFrameSlice_CommitModified instead. Passing `ip == 0` transitions back
+ * to UNPUBLISHED without invoking `writeBarrierFn`. */
 void StackFrameSlice_Publish(StackFrameSlice *slice,
                              uintptr_t ip,
                              bool markDirty,
                              StackFrameSliceWriteBarrierFn writeBarrierFn,
                              void *wbCtx);
 
+/* Commit and publish a slice for which the caller already holds exclusive
+ * SFS_STATE_MODIFYING ownership from StackFrameSlice_BeginModify. Returns
+ * immediately without side effects if IMMUTABLE or not in SFS_STATE_MODIFYING.
+ * Passing `ip == 0` transitions back to UNPUBLISHED without invoking
+ * `writeBarrierFn`. */
+void StackFrameSlice_CommitModified(
+    StackFrameSlice *slice,
+    uintptr_t ip,
+    bool markDirty,
+    StackFrameSliceWriteBarrierFn writeBarrierFn,
+    void *wbCtx);
+
 bool StackFrameSlice_ShouldWalk(const StackFrameSlice *slice);
 
 bool StackFrameSlice_ConsumeDirty(StackFrameSlice *slice);
 
+/* Visit GC header reference fields (parentSliceObj). Requires STW or
+ * external exclusion against concurrent StackFrameSlice_Publish/Init. */
 void StackFrameSlice_VisitHeaderRefs(StackFrameSlice *slice,
                                      ReferenceMapSlotVisitor slotVisitor,
                                      void *ctx);

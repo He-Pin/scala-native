@@ -250,13 +250,13 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* Hoist slice Init + Publish out of the timed WalkChainSTW loop! */
-  StackFrameSlice *slices = (StackFrameSlice *)malloc(numFrames * sizeof(StackFrameSlice));
+  /* Allocate one pre-published slice per PC pointing into the 256 rotated frames. */
+  StackFrameSlice *slices = (StackFrameSlice *)malloc(hdr.numRecords * sizeof(StackFrameSlice));
   assert(slices != NULL);
-  for (uint32_t fi = 0U; fi < numFrames; ++fi) {
-    uintptr_t fp = (uintptr_t)(frames + (size_t)fi * frameWords);
-    StackFrameSlice_Init(&slices[fi], fp, frameBytes, 0U, NULL);
-    StackFrameSlice_Publish(&slices[fi], (uintptr_t)recs[fi % hdr.numRecords].pc,
+  for (uint32_t i = 0U; i < hdr.numRecords; ++i) {
+    uintptr_t fp = (uintptr_t)(frames + (size_t)(i & 255U) * frameWords);
+    StackFrameSlice_Init(&slices[i], fp, frameBytes, 0U, NULL);
+    StackFrameSlice_Publish(&slices[i], (uintptr_t)recs[i].pc,
                             false, NULL, NULL);
   }
 
@@ -312,7 +312,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0U; i < hdr.numRecords; ++i) {
       uint32_t walked = 0U;
       int rc = StackFrameSlice_ScanChainSTW(
-          &slices[i & 255U], rmDedup, hdr.rmDedupBytes, ht_slice_lookup, &ht,
+          &slices[i], rmDedup, hdr.rmDedupBytes, ht_slice_lookup, &ht,
           NULL, NULL, scan_slot, NULL, &c4, &walked);
       assert(rc == REFMAP_OK);
     }
@@ -333,8 +333,8 @@ int main(int argc, char **argv) {
   }
   uint64_t tDedupReloc = now_ns() - t0;
 
-  assert(c1.count == c2.count && c2.count == c3.count && c3.count == c5.count);
-  assert(c1.sum == c2.sum && c2.sum == c3.sum);
+  assert(c1.count == c2.count && c2.count == c3.count && c3.count == c4.count && c3.count == c5.count);
+  assert(c1.sum == c2.sum && c2.sum == c3.sum && c3.sum == c4.sum);
 
   printf("\n=== Decode + Walk Throughput (%u iters x 256 rotated frames) ===\n", iters);
   printf("flat int32 scan:            %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu sum=%llu\n",
@@ -349,9 +349,9 @@ int main(int argc, char **argv) {
   printf("ReferenceMap v2 dedup reloc:%6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu\n",
          (double)tDedupReloc / (double)totalSPs, (double)tDedupReloc / (double)totalNonEmpty,
          (unsigned long long)c5.count);
-  printf("Slice ScanChainSTW+PcHash:  %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu (hoisted)\n",
+  printf("Slice ScanChainSTW+PcHash:  %6.2f ns/all-sp (%6.2f ns/nonempty) slots=%llu sum=%llu\n",
          (double)tSliceScan / (double)totalSPs, (double)tSliceScan / (double)totalNonEmpty,
-         (unsigned long long)c4.count);
+         (unsigned long long)c4.count, (unsigned long long)c4.sum);
   bench_derived_3step();
 
   free(slices);

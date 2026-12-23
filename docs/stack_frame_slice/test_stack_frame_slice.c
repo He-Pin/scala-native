@@ -312,7 +312,7 @@ static void test_recursive_identical_ip_and_csr_chain(void) {
   slice.topRegSaveSlots[3] = 0x0100U;
   StackFrameSlice_Publish(&slice, (uintptr_t)0x5000U, false, NULL, NULL);
 
-  RecLookupCtx rctx = {w ? 0U : 0U};
+  RecLookupCtx rctx = {0U};
   uint32_t walked = 0U;
   assert(StackFrameSlice_RelocateChainSTW(&slice, table, w, recursive_lookup,
                                           &rctx, NULL, NULL, add_0x2000_slot,
@@ -374,6 +374,7 @@ typedef struct {
   uint32_t off1, off2;
   uint32_t tableSize;
   uint32_t immWalks;
+  volatile uint32_t activeWalkers;
   volatile uint32_t doneMutators;
 } TsanCtx;
 
@@ -398,12 +399,16 @@ static StackFrameLookupStatus tsan_lookup(uintptr_t ip,
 
 static void tsan_reloc_slot(void *slotPtr, int32_t loc, bool isNarrow,
                             bool isReg, void *ctx) {
-  (void)loc; (void)isNarrow; (void)isReg; (void)ctx;
+  (void)loc; (void)isNarrow; (void)isReg;
+  TsanCtx *tc = (TsanCtx *)ctx;
+  uint32_t active = __atomic_fetch_add(&tc->activeWalkers, 1U, __ATOMIC_ACQ_REL);
+  assert(active == 0U);
   uintptr_t v = SFS_LoadPtrSlot(slotPtr);
   /* Distinct non-torn tags: 0x1000+ or 0x2000+. */
   assert((v & ~(uintptr_t)0xFFFFFU) == 0x100000U ||
          (v & ~(uintptr_t)0xFFFFFU) == 0x200000U);
   SFS_StorePtrSlot(slotPtr, v);
+  __atomic_fetch_sub(&tc->activeWalkers, 1U, __ATOMIC_ACQ_REL);
 }
 
 static void *tsan_mutator(void *arg) {
@@ -413,11 +418,11 @@ static void *tsan_mutator(void *arg) {
     if ((i & 1) == 0) {
       SFS_StorePtrSlot(&tc->payload[0], 0x100000U | (uintptr_t)(i & 0xFF));
       SFS_StorePtrSlot(&tc->payload[1], 0x100000U | (uintptr_t)(i & 0xFF));
-      StackFrameSlice_Publish(&tc->slice, (uintptr_t)0x1111U, true, NULL, NULL);
+      StackFrameSlice_CommitModified(&tc->slice, (uintptr_t)0x1111U, true, NULL, NULL);
     } else {
       SFS_StorePtrSlot(&tc->payload[2], 0x200000U | (uintptr_t)(i & 0xFF));
       SFS_StorePtrSlot(&tc->payload[3], 0x200000U | (uintptr_t)(i & 0xFF));
-      StackFrameSlice_Publish(&tc->slice, (uintptr_t)0x2222U, true, NULL, NULL);
+      StackFrameSlice_CommitModified(&tc->slice, (uintptr_t)0x2222U, true, NULL, NULL);
     }
     (void)StackFrameSlice_ConsumeDirty(&tc->slice);
   }
@@ -434,10 +439,113 @@ static void *tsan_gc_thread(void *arg) {
     uint32_t walked = 0U;
     int rc = StackFrameSlice_WalkChainConcurrent(
         &tc->slice, tc->table, tc->tableSize, tsan_lookup, tc, NULL, NULL,
-        REFMAP_WALK_RELOCATE, tsan_reloc_slot, NULL, NULL, &walked);
+        REFMAP_WALK_RELOCATE, tsan_reloc_slot, NULL, tc, &walked);
     assert(rc == REFMAP_OK || rc == SFS_ERR_BUSY);
   }
   return NULL;
+}
+
+
+typedef struct {
+  StackFrameSlice slice;
+  volatile uint32_t go;
+  volatile uint32_t stop;
+  uintptr_t winnerIP;
+  uintptr_t loserIP;
+} PubRaceCtx;
+
+static void *pub_race_thread_a(void *arg) {
+  PubRaceCtx *pc = (PubRaceCtx *)arg;
+  while (!SFS_LOAD_ACQUIRE(&pc->go)) {}
+  StackFrameSlice_Publish(&pc->slice, pc->loserIP, true, NULL, NULL);
+  return NULL;
+}
+
+static void *pub_race_thread_b(void *arg) {
+  PubRaceCtx *pc = (PubRaceCtx *)arg;
+  while (!SFS_LOAD_ACQUIRE(&pc->go)) {}
+  StackFrameSlice_Publish(&pc->slice, pc->winnerIP, true, NULL, NULL);
+  return NULL;
+}
+
+static void *pub_race_observer(void *arg) {
+  PubRaceCtx *pc = (PubRaceCtx *)arg;
+  while (!SFS_LOAD_ACQUIRE(&pc->stop)) {
+    uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&pc->slice.flags);
+    if ((f & SFS_STATE_MASK) == SFS_STATE_PUBLISHED) {
+      uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&pc->slice.ip);
+      assert(ip != (uintptr_t)0U);
+      assert(ip == pc->winnerIP || ip == pc->loserIP);
+    }
+  }
+  return NULL;
+}
+
+static void *pub_race_commit_owner(void *arg) {
+  PubRaceCtx *pc = (PubRaceCtx *)arg;
+  while (!SFS_LOAD_ACQUIRE(&pc->go)) {}
+  StackFrameSlice_CommitModified(&pc->slice, pc->winnerIP, true, NULL, NULL);
+  return NULL;
+}
+
+static void test_racing_publish_never_corrupts_ip(void) {
+  uintptr_t payload[4] = {0U, 0U, 0U, 0U};
+  /* Test both Publish(0xAAAA) vs Publish(0xBBBB) and Publish(0) vs Publish(0xBBBB). */
+  uintptr_t loserIPs[2] = {(uintptr_t)0xAAAAU, (uintptr_t)0U};
+  for (int mode = 0; mode < 2; ++mode) {
+    for (int it = 0; it < 2000; ++it) {
+      PubRaceCtx pc;
+      memset(&pc, 0, sizeof(pc));
+      pc.loserIP = loserIPs[mode];
+      pc.winnerIP = (uintptr_t)0xBBBBU;
+      StackFrameSlice_Init(&pc.slice, (uintptr_t)payload,
+                           (uint32_t)sizeof(payload), 0U, NULL);
+      pthread_t ta, tb, to;
+      assert(pthread_create(&to, NULL, pub_race_observer, &pc) == 0);
+      assert(pthread_create(&ta, NULL, pub_race_thread_a, &pc) == 0);
+      assert(pthread_create(&tb, NULL, pub_race_thread_b, &pc) == 0);
+      SFS_STORE_RELEASE(&pc.go, 1U);
+      pthread_join(ta, NULL);
+      pthread_join(tb, NULL);
+      SFS_STORE_RELEASE(&pc.stop, 1U);
+      pthread_join(to, NULL);
+      uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&pc.slice.flags);
+      uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&pc.slice.ip);
+      if ((f & SFS_STATE_MASK) == SFS_STATE_PUBLISHED) {
+        assert(ip != (uintptr_t)0U);
+        assert(ip == pc.winnerIP || ip == pc.loserIP);
+      } else {
+        assert((f & SFS_STATE_MASK) == SFS_STATE_UNPUBLISHED);
+        assert(ip == (uintptr_t)0U);
+      }
+    }
+  }
+
+  /* Verify BeginModify + CommitModified never collides with racing Publish. */
+  for (int mode = 0; mode < 2; ++mode) {
+    for (int it = 0; it < 2000; ++it) {
+      PubRaceCtx pc;
+      memset(&pc, 0, sizeof(pc));
+      pc.loserIP = loserIPs[mode];
+      pc.winnerIP = (uintptr_t)0xCCCCU;
+      StackFrameSlice_Init(&pc.slice, (uintptr_t)payload,
+                           (uint32_t)sizeof(payload), 0U, NULL);
+      StackFrameSlice_BeginModify(&pc.slice);
+      pthread_t ta, tb, to;
+      assert(pthread_create(&to, NULL, pub_race_observer, &pc) == 0);
+      assert(pthread_create(&ta, NULL, pub_race_thread_a, &pc) == 0);
+      assert(pthread_create(&tb, NULL, pub_race_commit_owner, &pc) == 0);
+      SFS_STORE_RELEASE(&pc.go, 1U);
+      pthread_join(ta, NULL);
+      pthread_join(tb, NULL);
+      SFS_STORE_RELEASE(&pc.stop, 1U);
+      pthread_join(to, NULL);
+      uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&pc.slice.flags);
+      uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&pc.slice.ip);
+      assert((f & SFS_STATE_MASK) == SFS_STATE_PUBLISHED);
+      assert(ip == pc.winnerIP);
+    }
+  }
 }
 
 static void test_tsan_stress(void) {
@@ -477,7 +585,70 @@ static void test_tsan_stress(void) {
 }
 #endif
 
+
+static void test_self_roots_only_no_overrun(void) {
+  uintptr_t frame[8] = {0U, 0x1000U, 0x2000U, 0x3000U, 0U, 0U, 0U, 0U};
+  ReferenceMapRawDerived selfPairs[3] = {
+      {false, 0U, 8,  false, 0U, 8},
+      {false, 0U, 16, false, 0U, 16},
+      {false, 0U, 24, false, 0U, 24},
+  };
+  ReferenceMapRawDesc raw = {0U, 0U, NULL, 0U, 3U, selfPairs};
+  uint8_t scratch[REFMAP_SCRATCH_BYTES(0U, 3U)];
+  uint8_t table[64];
+  uint32_t w = 0U;
+  assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, (uint32_t)sizeof(scratch),
+                                         table, (uint32_t)sizeof(table),
+                                         &w) == REFMAP_OK);
+  VisitCtx vctx;
+  memset(&vctx, 0, sizeof(vctx));
+  assert(ReferenceMap_WalkBounded(table, w, 0U, (uintptr_t)frame,
+                                  (uint32_t)sizeof(frame), NULL, 0U,
+                                  REFMAP_WALK_SCAN_ONLY, record_and_read_slot,
+                                  NULL, &vctx) == REFMAP_OK);
+  assert(vctx.count == 3U && vctx.sum == 0x6000U);
+  assert(ReferenceMap_WalkBounded(table, w, 0U, (uintptr_t)frame,
+                                  (uint32_t)sizeof(frame), NULL, 0U,
+                                  REFMAP_WALK_RELOCATE, add_0x2000_slot,
+                                  NULL, NULL) == REFMAP_OK);
+  assert(frame[1] == 0x3000U && frame[2] == 0x4000U && frame[3] == 0x5000U);
+}
+
+static StackFrameLookupStatus misaligned_ret_lookup(uintptr_t strippedIP,
+                                                    SafepointFrameInfo *outInfo,
+                                                    void *ctx) {
+  (void)ctx;
+  if (strippedIP == (uintptr_t)0x7000U) {
+    outInfo->mapOffset = REFMAP_EMPTY_OFFSET;
+    outInfo->frameSizeBytes = 32U;
+    outInfo->callerSpDeltaBytes = 32U;
+    outInfo->returnAddrOffset = 18; /* misaligned! */
+    return SFS_LOOKUP_EXACT;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+static void test_publish_zero_and_misaligned_return(void) {
+  uintptr_t frame[16];
+  memset(frame, 0, sizeof(frame));
+  StackFrameSlice s;
+  StackFrameSlice_Init(&s, (uintptr_t)frame, (uint32_t)sizeof(frame), 0U, NULL);
+  g_wbCalls = 0U;
+  StackFrameSlice_Publish(&s, (uintptr_t)0U, true, test_wb_cb, NULL);
+  assert(!StackFrameSlice_ShouldWalk(&s));
+  assert((SFS_LOAD_ACQUIRE(&s.flags) & SFS_STATE_MASK) == SFS_STATE_UNPUBLISHED);
+  assert(g_wbCalls == 0U);
+
+  StackFrameSlice_Publish(&s, (uintptr_t)0x7000U, false, NULL, NULL);
+  uint32_t walked = 0U;
+  assert(StackFrameSlice_ScanChainSTW(&s, NULL, 0U, misaligned_ret_lookup, NULL,
+                                      NULL, NULL, NULL, NULL, NULL,
+                                      &walked) == REFMAP_ERR_ALIGNMENT);
+}
+
 int main(void) {
+  test_self_roots_only_no_overrun();
+  test_publish_zero_and_misaligned_return();
   test_hetero_self_root_and_derived_reg();
   test_narrow_slots_positive();
   test_streaming_fallback_gt64_roots();
@@ -486,6 +657,7 @@ int main(void) {
   test_dos_and_transactional();
 #ifdef SFS_TEST_TSAN
   test_tsan_stress();
+  test_racing_publish_never_corrupts_ip();
 #endif
   printf("ALL StackFrameSlice v2 & ReferenceMap v2 Round-2 tests PASSED\n");
   return 0;

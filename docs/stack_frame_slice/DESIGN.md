@@ -38,17 +38,17 @@ No copyleft (GPL/LGPL/GPLv2+CE) code or line-level mappings are used or cited.
 ## 3. StackFrameSlice v2 (`StackFrameSlice.{h,c}`)
 - **Atomic state machine** (low 2 bits of `flags`): `SFS_STATE_UNPUBLISHED (0)`, `SFS_STATE_PUBLISHED (1)`, `SFS_STATE_GC_BUSY (2)`, `SFS_STATE_MODIFYING (3)`, paired with `SFS_FLAG_IMMUTABLE (0x04)`, `SFS_FLAG_DIRTY (0x08)`, `SFS_FLAG_INLINE_PAYLOAD (0x10)`.
 - **Self-relative payload**: `intptr_t payloadRef` allows relocating a heap-allocated slice header together with its payload without fixing up an internal base pointer; `void *parentSliceObj` is visited via `StackFrameSlice_VisitHeaderRefs`.
-- **Acquire ordering**: `load_walkable_ip` acquire-loads `ip` **first**, then acquire-loads `flags`.
-- **Multi-frame unwinding**: `StackFrameSlice_WalkChainSTW` and `StackFrameSlice_WalkChainConcurrent` strip return PCs via `SFS_StripCodePtr`, advance `curSp` by `callerSpDeltaBytes`, redirect CSR save addresses per caller frame, invoke `fallbackFn` on `SFS_LOOKUP_UNKNOWN`, and enforce strict forward-progress (`callerSpDeltaBytes == 0 || < frameSizeBytes || > sliceEnd - curSp`, `framesWalked < SFS_MAX_FRAMES_PER_SLICE`).
+- **Acquire ordering**: `load_walkable_ip` acquire-loads `flags` **first**, then acquire-loads `ip`.
+- **Multi-frame unwinding**: `StackFrameSlice_ScanChainSTW`, `StackFrameSlice_RelocateChainSTW`, and `StackFrameSlice_WalkChainConcurrent` strip return PCs via `SFS_StripCodePtr`, advance `curSp` by `callerSpDeltaBytes`, redirect CSR save addresses per caller frame, invoke `fallbackFn` on `SFS_LOOKUP_UNKNOWN`, and enforce strict forward-progress (`callerSpDeltaBytes == 0 || < frameSizeBytes || > sliceEnd - curSp`, `framesWalked < SFS_MAX_FRAMES_PER_SLICE`).
 
 ## 4. Three-GC & Dual-Continuation Integration Contract
 
 | Component | Commix (Mark-Region, Non-Moving) | Immix (Mark-Region, Optional Defrag) | Helix (Concurrent Copying) |
 | --- | --- | --- | --- |
 | Walk Mode | `REFMAP_WALK_SCAN_ONLY` | `SCAN_ONLY` (mark) / `RELOCATE` (defrag) | `REFMAP_WALK_RELOCATE` |
-| Entrypoint | `WalkChainSTW` | `WalkChainSTW` | `WalkChainSTW` (root phase) / `WalkChainConcurrent` |
+| Entrypoint | `ScanChainSTW` | `ScanChainSTW` / `RelocateChainSTW` | `ScanChainSTW` / `RelocateChainSTW` (root phase) / `WalkChainConcurrent` |
 | `writeBarrierFn` | Optional / none | Card mark if `parentSliceObj` old→young | SATB / card barrier on `parentSliceObj` |
 | `parentSliceObj` | Visited via `VisitHeaderRefs` | Visited via `VisitHeaderRefs` | Visited & relocated via `VisitHeaderRefs` |
 | Derived Pointers | Never mutated; base always in `D` | 3-step relativization during defrag | 3-step relativization on evac/reloc |
-| Delimited / Virtual-Thread Continuations | Same slice header + `SFS_FLAG_DIRTY` | Same slice header + `SFS_FLAG_DIRTY` | Same slice header + `BeginModify`/`Publish` protocol |
+| Delimited / Virtual-Thread Continuations | Same slice header + `SFS_FLAG_DIRTY` | Same slice header + `SFS_FLAG_DIRTY` | Same slice header + `BeginModify`/`CommitModified` (and racing-safe `Publish`) |
 | Unknown C/FFI Tail Frame | `fallbackFn` conservative scan | `fallbackFn` conservative scan (pin) | `fallbackFn` conservative pin or reject |
