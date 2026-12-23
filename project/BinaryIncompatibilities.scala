@@ -43,6 +43,7 @@ object BinaryIncompatibilities {
     ),
     exclude[ReversedMissingMethodProblem]("scala.scalanative.build.Config*"),
     exclude[Problem]("scala.scalanative.build.Config*Impl*"),
+    // Sealed trait, Helix GC options added
     exclude[ReversedMissingMethodProblem](
       "scala.scalanative.build.GarbageCollectorConfig*"
     ),

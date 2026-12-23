@@ -542,6 +542,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // reachable objects with pinConservative=true, so dead virtual threads are
     // reclaimable by delimcc_oneshot.c while live VT stack targets stay pinned.
     HelixRoots_ScanOldMarkRootsSTW(heap, /*pinRegions=*/true,
+                                   /*scanSpecials=*/false,
                                    HELIX_ROOT_FILTER_ALL,
                                    /*useChasingThreads=*/true);
 
@@ -1081,7 +1082,8 @@ bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
             mutex_unlock(&heap->gcCycleLock);
             return false;
         }
-    } else if (HelixHeap_HasContiguousFreeRun(heap, minRegionsNeeded) ||
+    } else if (HelixHeap_HasContiguousFreeRunEx(heap, minRegionsNeeded,
+                                                false) ||
                atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
                    expectedFullGcCount) {
         mutex_unlock(&heap->gcCycleLock);

@@ -217,18 +217,7 @@ scalanative_GC_helix_load_barrier_fast(void *ref, void *slot) {
 // =============================================================================
 // SATB Pre-Write Barrier & WeakReference.get() Keep-Alive
 // =============================================================================
-HELIX_BARRIER_SLOW_PATH NOINLINE void
-scalanative_GC_helix_satb_barrier(void *slot) {
-    HelixHeap *heap = &helixHeap;
-    if (slot == NULL)
-        return;
-    if (atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
-            memory_order_acquire) == 0) {
-        return;
-    }
-    void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
-                                                memory_order_relaxed);
+static inline void helixSatbRecordUnverifiedVal(HelixHeap *heap, void *oldVal) {
     if (oldVal != NULL && HelixHeap_ContainsPtr(heap, oldVal)) {
         uintptr_t addr = (uintptr_t)oldVal;
         uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
@@ -245,6 +234,21 @@ scalanative_GC_helix_satb_barrier(void *slot) {
             HelixBarrier_EnqueueSatbValidated(heap, oldVal, addr, rIdx);
         }
     }
+}
+
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_satb_barrier(void *slot) {
+    HelixHeap *heap = &helixHeap;
+    if (slot == NULL)
+        return;
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+            memory_order_acquire) == 0) {
+        return;
+    }
+    void *oldVal = (void *)atomic_load_explicit((_Atomic(uintptr_t) *)slot,
+                                                memory_order_relaxed);
+    helixSatbRecordUnverifiedVal(heap, oldVal);
 }
 
 HELIX_BARRIER_SLOW_PATH NOINLINE void
@@ -804,14 +808,23 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_intptr(void *slot,
     memory_order onSucc = decodeMemoryOrder(succOrder);
     memory_order onFail = sanitizeFailOrder(decodeMemoryOrder(failOrder));
 
-    // SATB pre-write: preserve whatever was previously stored in slot.
-    if (atomic_load_explicit(
-            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
-            memory_order_acquire) != 0) {
-        scalanative_GC_helix_satb_barrier(slot);
+    intptr_t origExpected = *expectedPtr;
+    // SATB pre-write: preserve BOTH the currently stored value and
+    // `origExpected` (the only value our CAS can overwrite) BEFORE the CAS
+    // executes, preventing Final-Mark STW from flipping `marking_active` off
+    // between CAS completion and a post-CAS probe. Deduplicate in the common
+    // case where `*slot == origExpected`; validate object-start boundaries
+    // because `atomic_cas_intptr` also serves raw `AtomicPtr` / `CSSize` slots.
+    if (UNLIKELY(atomic_load_explicit(
+                     (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+                     memory_order_acquire) != 0)) {
+        void *oldVal = (void *)atomic_load_explicit(atm, memory_order_relaxed);
+        helixSatbRecordUnverifiedVal(heap, oldVal);
+        if (origExpected != 0 && origExpected != (intptr_t)(uintptr_t)oldVal) {
+            helixSatbRecordUnverifiedVal(heap, (void *)(uintptr_t)origExpected);
+        }
     }
 
-    intptr_t origExpected = *expectedPtr;
     for (;;) {
         intptr_t curExpected = origExpected;
         bool ok = weak ? atomic_compare_exchange_weak_explicit(

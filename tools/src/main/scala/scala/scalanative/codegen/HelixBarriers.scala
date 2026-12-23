@@ -107,6 +107,12 @@ private[scalanative] object HelixBarriers {
   val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
   val GCHelixPin = nir.Val.Global(GCHelixPinName, nir.Type.Ptr)
 
+  val GCHelixAllocImmortalName = Extern("scalanative_GC_helix_alloc_immortal")
+  val GCHelixAllocImmortalSig =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Size), nir.Type.Ptr)
+  val GCHelixAllocImmortal =
+    nir.Val.Global(GCHelixAllocImmortalName, nir.Type.Ptr)
+
   val GCHelixAtomicCasIntptrName = Extern("scalanative_GC_helix_atomic_cas_intptr")
   val GCHelixAtomicCasIntptrSig = nir.Type.Function(
     Seq(nir.Type.Ptr, nir.Type.Ptr, nir.Type.Size, nir.Type.Int, nir.Type.Int, nir.Type.Bool),
@@ -158,6 +164,7 @@ private[scalanative] object HelixBarriers {
       noInlineExternDecl(GCHelixSatbFastName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixCardFastName, GCHelixSatbBarrierSig),
       noInlineExternDecl(GCHelixPinName, GCHelixPinSig),
+      noInlineExternDecl(GCHelixAllocImmortalName, GCHelixAllocImmortalSig),
       noInlineExternDecl(
         GCHelixAtomicCasIntptrName,
         GCHelixAtomicCasIntptrSig

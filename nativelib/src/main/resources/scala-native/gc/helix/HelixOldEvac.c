@@ -110,6 +110,9 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
         if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
             HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
             !helixIsResumedObjectTracerOwner(obj)) {
+            // Scope `oldMarkScannedHandle` strictly to a single Old Mark
+            // cycle so no stale handle ever carries into the next Old GC.
+            entry.oldMarkScannedHandle = NULL;
             heap->specialObjects[writeIdx++] = entry;
         }
     }
@@ -470,9 +473,8 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
             Helix_CpuPause();
             continue;
         }
-        localCardsScanned += (uint64_t)(sliceEnd - cur);
-
         if (isYoung) {
+            localCardsScanned += (uint64_t)(sliceEnd - cur);
             if (atomic_load_explicit(&reg->bitmapState, memory_order_acquire) !=
                 HELIX_BM_FULL) {
                 uintptr_t startAddr = HelixHeap_AddrForCard(heap, cur);
@@ -523,6 +525,7 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                         }
                         for (uint32_t k = 0; k < 64U; k++) {
                             if (dirtyMask[k] != 0U) {
+                                localCardsScanned++;
                                 localDeltaCardsScanned++;
                                 scanCardPreciseSlots(
                                     heap, c + k, 0, true,
@@ -542,11 +545,13 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                 bool isDeltaDirty = (snapVal == HELIX_CARD_DIRTY) ||
                                     (deltaVal != HELIX_CARD_CLEAN);
                 if (isDeltaDirty) {
+                    localCardsScanned++;
                     localDeltaCardsScanned++;
                     scanCardPreciseSlots(heap, c, 0, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                          updateOldGroupSlotVisitor, &deltaCtx);
                 } else if (HelixBitmap_TestRelaxed(rset, c)) {
+                    localCardsScanned++;
                     scanCardPreciseSlots(heap, c, 0, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                          updateOldGroupSlotVisitor, &rsetCtx);
@@ -1081,9 +1086,15 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t imT2 = dbgOld ? Time_current_nanos() : 0ULL;
 
-    HelixRoots_ScanOldMarkRootsSTW(heap, /*pinRegions=*/false,
-                                   HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG,
-                                   false);
+    // Capture specialObjects (including suspended virtual-thread
+    // SuspendedStacks & BlobArrays) in the t=0 Yuasa SATB snapshot so a
+    // dormant virtual thread unparked during Old Phase 1 Mark cannot hide
+    // pre-TAMS Old references when `delimcc_oneshot` clears `fields[0] = NULL`
+    // without a SATB barrier. Unchanged dormant VT stacks are then O(1)
+    // zero-byte stamped in Final-Mark STW.
+    HelixRoots_ScanOldMarkRootsSTW(
+        heap, /*pinRegions=*/false,
+        /*scanSpecials=*/true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
 
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);
@@ -1443,9 +1454,17 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
             // Fused parallel conservative roots & special objects scan: pin hit
             // regions out of Group g (using HELIX_CYCLE_PIN_OLD_GROUP bit
             // only).
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            HelixPreciseRootList preciseOldRoots;
+            HelixPreciseRootList_Init(&preciseOldRoots);
+            HelixRoots_ScanAllAndSpecialsSTWCollectPrecise(
+                heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_OLD_GROUP,
+                (int32_t)g, &preciseOldRoots);
+#else
             HelixRoots_ScanAllAndSpecialsSTW(heap, /*pinRegions=*/true,
                                              HELIX_ROOT_FILTER_OLD_GROUP,
                                              (int32_t)g);
+#endif
 
             uint32_t armedInGroup = 0;
             for (uint32_t i = 0; i < group->count; i++) {
@@ -1465,6 +1484,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
             if (armedInGroup == 0) {
                 // No evacuable regions in this group: skip card table swap and
                 // release STW directly with zero extra safepoint round-trip.
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                HelixPreciseRootList_Destroy(&preciseOldRoots);
+#endif
                 HelixSynchronizer_Release(callerIsMutator);
                 atomic_store_explicit(&heap->youngGcBlocked, false,
                                       memory_order_release);
@@ -1488,6 +1510,11 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                   HELIX_EVAC_NORMAL, memory_order_release);
             atomic_store_explicit(&heap->currentOldGroup, (int)g,
                                   memory_order_release);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+            HelixRoots_RelocatePreciseRootSlotsSTW(heap, &preciseOldRoots,
+                                                   true);
+            HelixPreciseRootList_Destroy(&preciseOldRoots);
+#endif
             atomic_fetch_or_explicit(
                 (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                 HELIX_EVAC_ACTIVE_OLD, memory_order_release);
@@ -1688,10 +1715,12 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
                               memory_order_relaxed);
     } else if (atomic_load_explicit(&heap->consecutiveYoungSkips,
-                                    memory_order_relaxed) > 0U) {
-        // Old GC reclaimed 0 regions while all Young regions were pinned:
-        // suppress immediate repeat escalation until free space / Young
-        // changes.
+                                    memory_order_relaxed) > 0U ||
+               atomic_load_explicit(&heap->freeRegionCount,
+                                    memory_order_acquire) == 0U) {
+        // Old GC reclaimed 0 regions while all Young regions were pinned or
+        // free headroom was completely exhausted: suppress immediate repeat
+        // zero-progress Old GC spins until free space / Young changes.
         atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, nextOldCount,
                               memory_order_relaxed);
     }

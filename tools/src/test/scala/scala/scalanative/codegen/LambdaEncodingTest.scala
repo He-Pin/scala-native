@@ -9,6 +9,28 @@ import scala.scalanative.buildinfo.ScalaNativeBuildInfo
 
 class LambdaEncodingTest extends CodeGenSpec {
 
+  /** Stack slots for structs matching `fields` in the lowered `Test$` */
+  private def testStackSlots(defns: Seq[nir.Defn])(
+      fields: Seq[nir.Type] => Boolean
+  ): Int = {
+    val defines = defns.flatMap {
+      case defn: nir.Defn.Define if defn.name.top.id == "Test$" => Some(defn)
+      case _                                                    => None
+    }
+    assertTrue(
+      "Test$.main was not lowered",
+      defines.exists(_.name.sig.toString.contains("main"))
+    )
+    defines
+      .map(_.insts.count {
+        case nir.Inst
+              .Let(_, nir.Op.Stackalloc(nir.Type.StructValue(tys), _), _) =>
+          fields(tys)
+        case _ => false
+      })
+      .sum
+  }
+
   private def isLambdaClass(name: nir.Global): Boolean =
     name.top.id.contains(nir.LambdaDescriptor.ClassNameInfix)
 
@@ -319,6 +341,179 @@ class LambdaEncodingTest extends CodeGenSpec {
     )
   }
 
+  @Test def multiShotContinuationsGuardStackAllocation(): Unit = lowered(
+    entry = "Test",
+    sources = Map(
+      "Test.scala" ->
+        """
+          |import scala.scalanative.unsafe._
+          |// Stands for Continuations.multi, which is linked with this define
+          |@extern @define("__SCALANATIVE_DELIMCC_MULTISHOT")
+          |object MultiShot {
+          |  def handlersReset(): Unit = extern
+          |}
+          |object Test {
+          |  @noinline def run(f: Int => Int): Int = f(42)
+          |  def main(args: Array[String]): Unit = {
+          |    MultiShot.handlersReset()
+          |    val k = args.length
+          |    println(run(x => x + k))
+          |  }
+          |}
+          |""".stripMargin
+    ),
+    setupConfig = _.withMode(Mode.releaseFast)
+      .withOptimizerConfig(_.withStackAllocateLambdas(true))
+  ) { defns =>
+    val main = defns.collectFirst {
+      case defn: nir.Defn.Define
+          if defn.name.top.id == "Test$" && defn.name.sig.toString.contains(
+            "main"
+          ) =>
+        defn
+    }.get
+    val insts = main.insts
+    def locals(inst: nir.Inst): Set[nir.Local] = {
+      val out = Set.newBuilder[nir.Local]
+      new nir.Traverse {
+        override def onVal(value: nir.Val): Unit = value match {
+          case nir.Val.Local(id, _) => out += id
+          case other                => super.onVal(other)
+        }
+      }.onInst(inst)
+      out.result()
+    }
+    def block(label: nir.Local): Seq[nir.Inst] =
+      insts
+        .dropWhile {
+          case nir.Inst.Label(`label`, _) => false
+          case _                          => true
+        }
+        .drop(1)
+        .takeWhile(!_.isInstanceOf[nir.Inst.Label])
+    val slot = insts.collectFirst {
+      case nir.Inst.Let(n, nir.Op.Stackalloc(nir.Type.StructValue(_), _), _) =>
+        n
+    }
+    assertTrue(s"Expected a stack slot:\n${main.show}", slot.isDefined)
+    val guard = insts.collectFirst {
+      case nir.Inst.Let(n, nir.Op.Call(_, nir.Val.Global(name, _), _), _)
+          if name == Lower.ContinuationInBoundaryName =>
+        n
+    }
+    assertTrue(s"Expected the guard:\n${main.show}", guard.isDefined)
+    // Nonzero when called inside of a continuation boundary
+    val inBoundary = insts.collectFirst {
+      case nir.Inst.Let(
+            n,
+            nir.Op.Comp(nir.Comp.Ine, _, nir.Val.Local(g, _), nir.Val.Int(0)),
+            _
+          ) if guard.contains(g) =>
+        n
+    }
+    val targets = insts.collectFirst {
+      case nir.Inst.If(
+            nir.Val.Local(c, _),
+            nir.Next.Label(thenp, _),
+            nir.Next.Label(elsep, _)
+          ) if inBoundary.contains(c) =>
+        (thenp, elsep)
+    }
+    assertTrue(
+      s"Expected a branch on the guard:\n${main.show}",
+      targets.isDefined
+    )
+    val (heapL, stackL) = targets.get
+    // Inside of a continuation boundary the lambda is allocated on the heap
+    assertFalse(
+      s"Heap path uses the stack slot:\n${main.show}",
+      block(heapL).exists(locals(_).contains(slot.get))
+    )
+    assertTrue(
+      s"Heap path does not allocate:\n${main.show}",
+      block(heapL).exists {
+        case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(name, _), _), _) =>
+          name == Lower.allocSmallName || name == Lower.largeAllocName
+        case _ => false
+      }
+    )
+    assertTrue(
+      s"Stack path does not use the stack slot:\n${main.show}",
+      block(stackL).headOption.exists(locals(_).contains(slot.get))
+    )
+  }
+
+  private def assertSynthesizedNameConflict(main: String): Unit = {
+    val error =
+      try
+        link(
+          entry = "Test",
+          sources = Map(
+            "Test.scala" ->
+              s"""
+                 |class `Test$$$$$$Lambda$$$$1`
+                 |object Test {
+                 |  @noinline def run(f: Int => Int): Int = f(42)
+                 |  def main(args: Array[String]): Unit = {
+                 |    $main
+                 |  }
+                 |}
+                 |""".stripMargin
+          ),
+          setupConfig = _.withMode(Mode.releaseFast)
+        ) {
+          case (_, result) =>
+            val names = result.defns.collect {
+              case defn: nir.Defn.Class => defn.name.show
+            }
+            names.filter(_.contains("Lambda")).mkString(", ")
+        }
+      catch { case ex: linker.LinkingException => ex.getMessage }
+    assertTrue(
+      error,
+      error.contains("conflicts with a class synthesized for lambdas")
+    )
+  }
+
+  @Test def classpathClassTakingSynthesizedNameIsRejected(): Unit =
+    assertSynthesizedNameConflict(
+      "val k = args.length; println(run(x => x + k))"
+    )
+
+  @Test def reachedClassTakingSynthesizedNameIsRejected(): Unit =
+    assertSynthesizedNameConflict(
+      "println(new `Test$$$Lambda$$1`); val k = args.length; println(run(x => x + k))"
+    )
+
+  @Test def lambdaInDirectEntryLinks(): Unit = {
+    val make = nir.Global
+      .Top("Test$")
+      .member(
+        nir.Sig
+          .Method("make", Seq(nir.Type.Ref(nir.Global.Top("scala.Function1"))))
+      )
+    link(
+      entry = "Test",
+      sources = Map(
+        "Test.scala" ->
+          """
+            |object Test {
+            |  def make(): Int => Int = x => x + 1
+            |  def main(args: Array[String]): Unit = ()
+            |}
+            |""".stripMargin
+      ),
+      extraEntries = Seq(make)
+    ) {
+      case (_, result) =>
+        val defn = result.defns.collectFirst {
+          case defn: nir.Defn.Define if defn.name == make => defn
+        }
+        assertTrue("make was not linked", defn.isDefined)
+        assertTrue(defn.get.show, lambdaOps(defn.get).nonEmpty)
+    }
+  }
+
   @Test def escapingLambdaUsesSpecializedClassWithDirectCall(): Unit = optimize(
     entry = "Test",
     sources = Map(
@@ -412,18 +607,7 @@ class LambdaEncodingTest extends CodeGenSpec {
     setupConfig = _.withMode(Mode.releaseFast)
       .withOptimizerConfig(_.withStackAllocateLambdas(true))
   ) { defns =>
-    val stackSlots = defns.collect {
-      case defn: nir.Defn.Define if defn.name.top.id == "Test$" =>
-        defn.insts.count {
-          case nir.Inst.Let(
-                _,
-                nir.Op.Stackalloc(nir.Type.StructValue(_), _),
-                _
-              ) =>
-            true
-          case _ => false
-        }
-    }.sum
+    val stackSlots = testStackSlots(defns)(_ => true)
     assertEquals("The lambda is stored by its SAM", 0, stackSlots)
   }
 
@@ -451,18 +635,7 @@ class LambdaEncodingTest extends CodeGenSpec {
     setupConfig = _.withMode(Mode.releaseFast)
       .withOptimizerConfig(_.withStackAllocateLambdas(true))
   ) { defns =>
-    val intSlots = defns.collect {
-      case defn: nir.Defn.Define if defn.name.top.id == "Test$" =>
-        defn.insts.count {
-          case nir.Inst.Let(
-                _,
-                nir.Op.Stackalloc(nir.Type.StructValue(tys), _),
-                _
-              ) =>
-            tys.contains(nir.Type.Int)
-          case _ => false
-        }
-    }.sum
+    val intSlots = testStackSlots(defns)(_.contains(nir.Type.Int))
     assertEquals("The lambda is stored through the other receiver", 0, intSlots)
   }
 
@@ -492,18 +665,7 @@ class LambdaEncodingTest extends CodeGenSpec {
     setupConfig = _.withMode(Mode.releaseFast)
       .withOptimizerConfig(_.withStackAllocateLambdas(true))
   ) { defns =>
-    val intSlots = defns.collect {
-      case defn: nir.Defn.Define if defn.name.top.id == "Test$" =>
-        defn.insts.count {
-          case nir.Inst.Let(
-                _,
-                nir.Op.Stackalloc(nir.Type.StructValue(tys), _),
-                _
-              ) =>
-            tys.contains(nir.Type.Int)
-          case _ => false
-        }
-    }.sum
+    val intSlots = testStackSlots(defns)(_.contains(nir.Type.Int))
     assertEquals("The lambda is stored through the other receiver", 0, intSlots)
   }
 }

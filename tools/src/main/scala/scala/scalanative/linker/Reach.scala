@@ -41,6 +41,7 @@ private[linker] class Reach(
   private val delayedMethods = mutable.Set.empty[DelayedMethod]
   private val lambdaDescriptors =
     mutable.Map.empty[nir.Global.Top, nir.LambdaDescriptor]
+  private val synthesizedNames = mutable.Set.empty[nir.Global.Top]
 
   // See LinkedEnums
   private val enumClasses = mutable.Set.empty[nir.Global.Top]
@@ -979,37 +980,60 @@ private[linker] class Reach(
             embed = LambdaClasses.embedsImplementation(config)
           )(implDefn.fold(srcPosition)(_.pos))
         }
-        classInfo(name).foreach { cls =>
-          cls.lambdaDescriptor = Some(desc)
-          cls.lambdaImpl = Some(implName)
-          reachAllocation(cls)
+        classInfo(name) match {
+          // The name depends only on `impl`, another descriptor may own it
+          case Some(cls) if !cls.parent.exists(_.name == desc.className) =>
+            reachGenericLambda(desc)
+          case info =>
+            info.foreach { cls =>
+              cls.lambdaDescriptor = Some(desc)
+              cls.lambdaImpl = Some(implName)
+              reachAllocation(cls)
+            }
+            true
         }
-        true
-      case _ =>
-        val name = desc.genericClassName
-        loadSynthesized(name)(LambdaClasses.synthesizeGeneric(desc))
-        classInfo(name).foreach { cls =>
-          cls.lambdaDescriptor = Some(desc)
-          reachGlobal(desc.implField)
-          reachAllocation(cls)
-        }
-        false
+      case _ => reachGenericLambda(desc)
     }
   }
 
-  /** When re-linking after optimization the (optimized) definitions of a
-   *  synthesized class are already available
+  private def reachGenericLambda(
+      desc: nir.LambdaDescriptor
+  )(implicit srcPosition: nir.SourcePosition): Boolean = {
+    val name = desc.genericClassName
+    loadSynthesized(name)(LambdaClasses.synthesizeGeneric(desc))
+    classInfo(name).foreach { cls =>
+      cls.lambdaDescriptor = Some(desc)
+      reachGlobal(desc.implField)
+      reachAllocation(cls)
+    }
+    false
+  }
+
+  /** Re-linking after optimization reuses the (optimized) definitions of a
+   *  synthesized class, a classpath class must not take its name
    */
   private def loadSynthesized(
       name: nir.Global.Top
-  )(synthesize: => Seq[nir.Defn]): Unit =
-    if (!loaded.contains(name)) {
-      val scope = mutable.Map.empty[nir.Global, nir.Defn]
-      loader.load(name).getOrElse(synthesize).foreach { defn =>
-        scope(defn.name) = defn
+  )(synthesize: => Seq[nir.Defn]): Unit = loader match {
+    case _: ClassLoader.FromMemory =>
+      if (!loaded.contains(name))
+        storeSynthesized(name, loader.load(name).getOrElse(synthesize))
+    case _ =>
+      if (synthesizedNames.add(name)) {
+        // Also a class already reached through the classpath
+        if (loaded.contains(name) || loader.load(name).isDefined)
+          fail(s"${name.show} conflicts with a class synthesized for lambdas")
+        storeSynthesized(name, synthesize)
       }
-      loaded(name) = scope
-    }
+  }
+  private def storeSynthesized(
+      name: nir.Global.Top,
+      defns: Seq[nir.Defn]
+  ): Unit = {
+    val scope = mutable.Map.empty[nir.Global, nir.Defn]
+    defns.foreach(defn => scope(defn.name) = defn)
+    loaded(name) = scope
+  }
 
   private def reachLambdaShape(
       desc: nir.LambdaDescriptor

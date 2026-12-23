@@ -4,11 +4,14 @@
 // =============================================================================
 // Mirrors exact C11 atomic memory orders from:
 //   nativelib/src/main/resources/scala-native/gc/helix/HelixMutator.c
-//     - HelixMutatorThread_Admit()       (fast-path tag -> asymmetric fast
-//                                         barrier -> stopThreads acquire ->
-//                                         relaxed CAS(tagged -> 0) -> Managed;
-//                                         rollback CAS(tagged -> top, release)
-//                                         + mutatorThreadsLock slow path)
+//     - HelixMutatorThread_Admit()       (signal-reentrant #5834 fast-path:
+//                                         CAS(seen -> tagged) -> asymmetric
+//                                         fast barrier -> stopThreads acquire
+//                                         -> state=Managed release ->
+//                                         CAS(tagged -> 0) || expected==0;
+//                                         rollback state=Unmanaged or
+//                                         CAS(tagged -> top, release) +
+//                                         mutatorThreadsLock slow path)
 //     - HelixMutatorThread_SwitchState() (Unmanaged: registers + stackTop
 //                                         release + state release)
 //     - HelixMutatorThread_IsAtSafepoint()
@@ -140,25 +143,55 @@ static void returnToHost(MutatorSlot *m, uint64_t regSnapshot) {
 static void admitMutator(MutatorSlot *m) {
     bool inHost = atomic_load_explicit(&m->inHost, memory_order_acquire);
     if (!inHost) {
-        intptr_t top =
-            atomic_load_explicit(&m->stackTop, memory_order_relaxed) &
-            ~ADMITTING_TAG;
+        intptr_t seen =
+            atomic_load_explicit(&m->stackTop, memory_order_relaxed);
+        intptr_t top = seen & ~ADMITTING_TAG;
         intptr_t tagged = top | ADMITTING_TAG;
-        atomic_store_explicit(&m->stackTop, tagged, memory_order_relaxed);
-        asymmetricFastBarrier();
-        if (!atomic_load_explicit(&stopThreads, memory_order_acquire) &&
-            atomic_compare_exchange_strong_explicit(&m->stackTop, &tagged, 0,
-                                                    memory_order_relaxed,
-                                                    memory_order_relaxed)) {
-            atomic_store_explicit(&m->stackTop, 0, memory_order_relaxed);
-            atomic_store_explicit(&m->state, STATE_MANAGED,
-                                  memory_order_release);
+        if (top != 0 && atomic_compare_exchange_strong_explicit(
+                            &m->stackTop, &seen, tagged, memory_order_relaxed,
+                            memory_order_relaxed)) {
+            asymmetricFastBarrier();
+            if (!atomic_load_explicit(&stopThreads, memory_order_acquire)) {
+                atomic_store_explicit(&m->state, STATE_MANAGED,
+                                      memory_order_release);
+                intptr_t expected = tagged;
+                if (atomic_compare_exchange_strong_explicit(
+                        &m->stackTop, &expected, 0, memory_order_relaxed,
+                        memory_order_relaxed) ||
+                    expected == 0) {
+                    return;
+                }
+                if (atomic_load_explicit(&m->stackTop, memory_order_acquire) ==
+                        0 &&
+                    atomic_load_explicit(&m->state, memory_order_acquire) ==
+                        STATE_MANAGED) {
+                    return;
+                }
+                int managedState = STATE_MANAGED;
+                (void)atomic_compare_exchange_strong_explicit(
+                    &m->state, &managedState, STATE_UNMANAGED,
+                    memory_order_release, memory_order_acquire);
+            } else {
+                intptr_t rollbackExpected = tagged;
+                if (!atomic_compare_exchange_strong_explicit(
+                        &m->stackTop, &rollbackExpected, top,
+                        memory_order_release, memory_order_acquire)) {
+                    if (rollbackExpected == 0 &&
+                        atomic_load_explicit(&m->state, memory_order_acquire) ==
+                            STATE_MANAGED) {
+                        return;
+                    }
+                }
+            }
+        }
+        if (atomic_load_explicit(&m->stackTop, memory_order_acquire) == 0 &&
+            atomic_load_explicit(&m->state, memory_order_acquire) ==
+                STATE_MANAGED) {
             return;
         }
-        intptr_t rollbackExpected = top | ADMITTING_TAG;
-        (void)atomic_compare_exchange_strong_explicit(
-            &m->stackTop, &rollbackExpected, top, memory_order_release,
-            memory_order_relaxed);
+        if (!isAtSafepoint(m)) {
+            switchToUnmanaged(m, m->registersCaptured);
+        }
     }
 
     // Slow path (and unconditional path when `inHost == true`): synchronize on

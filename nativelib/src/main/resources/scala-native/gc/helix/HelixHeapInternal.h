@@ -93,15 +93,51 @@ static inline bool helixIsRegionEligibleForPool(const HelixHeap *heap,
            atomic_load_explicit(&r->tams, memory_order_acquire) == base;
 }
 
-// Region pool allocation helpers (HelixHeap.c).
+// Reserve access policy for region allocation under `regionLock`:
+// - HELIX_RESERVE_NONE: normal mutator allocation; enforce
+//   `HelixHeap_EffectiveMutatorMinFree(heap)`.
+// - HELIX_RESERVE_MUTATOR_DIP: post-2x-Full-STW mutator last-resort dip;
+//   re-checks `!youngGcActive && !oldGroupEvacActive` under `regionLock`.
+//   Because Init-Young and Init-Group STW pause all managed mutators before
+//   reading `freeRegionCount` and building the CSet (and publish active flags
+//   before resuming mutators), any dip either observes the active flag and
+//   refuses or finishes strictly before STW snapshots `freeRegionCount`.
+// - HELIX_RESERVE_GC: GC evacuation copy / direct test allocation; allowed to
+//   consume evacuation reserve regions unconditionally.
+typedef enum {
+    HELIX_RESERVE_NONE = 0,
+    HELIX_RESERVE_MUTATOR_DIP = 1,
+    HELIX_RESERVE_GC = 2
+} HelixReserveMode;
+
+static inline bool helixReserveModeAllowedLocked(const HelixHeap *heap,
+                                                 HelixReserveMode mode) {
+    if (mode == HELIX_RESERVE_GC) {
+        return true;
+    }
+    if (mode == HELIX_RESERVE_MUTATOR_DIP) {
+        return !atomic_load_explicit(&heap->youngGcActive,
+                                     memory_order_acquire) &&
+               !atomic_load_explicit(&heap->oldGroupEvacActive,
+                                     memory_order_acquire);
+    }
+    return false;
+}
+
+// Region pool allocation helpers (HelixHeap.c). Renamed with `*Mode` suffix so
+// legacy `bool allowReserve` call sites cannot silently convert `true` to
+// `HELIX_RESERVE_MUTATOR_DIP`.
 HELIX_INTERNAL HelixRegion *
-helix_allocRegionForPoolImpl(HelixHeap *heap, HelixActiveRegionPool *pool,
+helix_allocRegionForPoolMode(HelixHeap *heap, HelixActiveRegionPool *pool,
                              uint32_t stripeIdx, HelixRegionState newState,
                              uint8_t age, size_t minAvailBytes,
-                             bool allowReserve, bool allowGrow);
+                             HelixReserveMode reserveMode, bool allowGrow);
 HELIX_INTERNAL HelixRegion *
-helix_allocRegionImpl(HelixHeap *heap, HelixRegionState newState, uint8_t age,
-                      bool allowReserve, bool allowGrow);
+helix_allocRegionMode(HelixHeap *heap, HelixRegionState newState, uint8_t age,
+                      HelixReserveMode reserveMode, bool allowGrow);
+HELIX_INTERNAL HelixRegion *
+helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
+                                HelixReserveMode reserveMode);
 
 // Allocation stall backoff helper (HelixAlloc.c).
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);

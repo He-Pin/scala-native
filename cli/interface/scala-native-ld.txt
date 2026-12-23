@@ -17,7 +17,7 @@
 --mode : choice debug release-fast release-size release-full
 --build-target : choice application app default library-dynamic library-shared library-static
 --lto : choice none thin full
---gc : choice immix commix boehm none
+--gc : choice immix commix helix boehm none
 --link-stubs : flag
 --check : flag
 --check-fatal-warnings : flag

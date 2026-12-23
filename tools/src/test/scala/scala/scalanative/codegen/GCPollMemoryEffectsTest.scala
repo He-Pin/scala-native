@@ -27,11 +27,15 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
   )
 
   /** Attributes of the poll calls, as LLVM reads them. */
-  private def pollAttributes(textual: Boolean): Seq[String] =
+  private def pollAttributes(
+      textual: Boolean,
+      gc: scala.scalanative.build.GC = scala.scalanative.build.GC.immix
+  ): Seq[String] =
     codegen(
       entry = "Main",
       sources = source,
       setupConfig = _.withTargetTriple("arm64-apple-macosx11.0.0")
+        .withGC(gc)
         .withMultithreading(true)
         .withGarbageCollectorConfig(_.withTrapBasedYieldPoints(true))
         .withEmitTextualIR(textual)
@@ -66,6 +70,18 @@ class GCPollMemoryEffectsTest extends CodeGenSpec {
         a.contains("memory(inaccessiblemem: readwrite)") ||
           a.contains("inaccessiblememonly")
       )
+      assertTrue(a, a.contains("nounwind"))
+    }
+  }
+
+  @Test def helixPollDoesNotMarkInaccessibleMemOnly(): Unit = {
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val attrs =
+      pollAttributes(textual = false, gc = scala.scalanative.build.GC.helix)
+    assertTrue("no poll found", attrs.nonEmpty)
+    for (a <- attrs) {
+      assertFalse(a, a.contains("memory(inaccessiblemem: readwrite)"))
+      assertFalse(a, a.contains("inaccessiblememonly"))
       assertTrue(a, a.contains("nounwind"))
     }
   }

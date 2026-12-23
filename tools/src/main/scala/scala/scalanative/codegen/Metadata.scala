@@ -99,21 +99,12 @@ private[scalanative] class Metadata(
   lazy val linkedEnums: Seq[(nir.Global.Top, nir.Global.Member)] =
     linker.LinkedEnums.linked(analysis)
 
-  // Lazy: the class base asks for lambda classes while Metadata initializes
-  private lazy val lambdaClasses =
-    scala.collection.concurrent.TrieMap
-      .empty[(nir.Global, nir.Global.Top), Class]
-
   /** Class instantiated by given nir.Op.Lambda */
   def lambdaClass(desc: nir.LambdaDescriptor, impl: nir.Global): Class =
-    lambdaClasses.getOrElseUpdate(
-      (impl, desc.className),
-      linker.LambdaClasses.classOf(analysis, desc, impl)
-    )
+    linker.LambdaClasses.classOf(analysis, desc, impl)
 
-  /** Non-capturing lambdas, each has a static instance */
-  lazy val constantLambdas
-      : Seq[(nir.Global.Member, nir.LambdaDescriptor, Class)] = {
+  // Descriptor of the static instance of each non-capturing implementation
+  private lazy val constantLambdaDescriptors = {
     val instances =
       mutable.LinkedHashMap.empty[nir.Global.Member, nir.LambdaDescriptor]
     analysis.defns.foreach {
@@ -133,18 +124,29 @@ private[scalanative] class Metadata(
         }
       case _ => ()
     }
-    instances.iterator.map {
+    instances
+  }
+
+  /** Non-capturing lambdas, each has a static instance */
+  lazy val constantLambdas
+      : Seq[(nir.Global.Member, nir.LambdaDescriptor, Class)] =
+    constantLambdaDescriptors.iterator.map {
       case (impl, desc) => (impl, desc, lambdaClass(desc, impl))
     }.toSeq
+
+  /** An implementation shared by descriptors has an instance for the first */
+  def hasConstantInstance(
+      impl: nir.Global.Member,
+      desc: nir.LambdaDescriptor
+  ): Boolean = {
+    val instanceDesc = constantLambdaDescriptors.getOrElse(impl, null)
+    instanceDesc != null && instanceDesc == desc
   }
 
   /** Lambda allocations (per method) that can be placed on the stack */
-  lazy val stackAllocatedLambdas: Map[nir.Global, Map[nir.Local, Class]] =
+  lazy val stackAllocatedLambdas: Map[nir.Global, nir.LocalMap[Class]] =
     if (config.optimizerConfig.stackAllocateLambdas && config.mode != build.Mode.Debug && config.optimize)
-      LambdaEscapeAnalysis(
-        analysis,
-        forbidRefCaptures = platform.useHelixGCBarriers || config.gc == build.GC.Helix
-      )
+      LambdaEscapeAnalysis(analysis)
     else Map.empty
 
   /** Multi-shot continuations relocate frames, see docs/contrib/nir.md */

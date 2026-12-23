@@ -991,14 +991,6 @@ static void satbBridgeProcessTarget(HelixHeap *heap, Object *target,
     if (HelixRegion_IsInactiveState(st))
         return;
     if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
-        uintptr_t h = HelixObject_LoadHeaderAcquire(target);
-        if (HelixObject_IsForwardedWord(h)) {
-            satbBridgeRouteForwarded(heap, bctx, h);
-            return;
-        }
-        if (UNLIKELY(h == 0U)) {
-            return;
-        }
         if (addr >= atomic_load_explicit(&r->tams, memory_order_acquire)) {
             return;
         }
@@ -1010,6 +1002,14 @@ static void satbBridgeProcessTarget(HelixHeap *heap, Object *target,
                 return;
             }
         } else if (!satbBridgeIsValidObjectStart(heap, rIdx, target)) {
+            return;
+        }
+        uintptr_t h = HelixObject_LoadHeaderAcquire(target);
+        if (HelixObject_IsForwardedWord(h)) {
+            satbBridgeRouteForwarded(heap, bctx, h);
+            return;
+        }
+        if (UNLIKELY(h == 0U)) {
             return;
         }
         if (HelixRegion_IsPinned(r)) {
@@ -1056,8 +1056,12 @@ static void satbBridgeSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
     uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
+    // Dying pre-TAMS objects in emergency-rescued regions can retain stale
+    // precise slots pointing into later-recycled regions whose layout changed
+    // (e.g. ByteArray payload bytes). Always validate object-start boundaries
+    // before reading target headers or RTTI.
     satbBridgeProcessTarget(heap, (Object *)val,
-                            (SatbDyingCSetBridgeCtx *)rawCtx, true);
+                            (SatbDyingCSetBridgeCtx *)rawCtx, false);
 }
 
 static void satbBridgeRootCb(HelixHeap *heap, Object *obj, void *rawCtx) {
@@ -1168,6 +1172,10 @@ static void rewriteOldQueueForYoungCSetSTW(
             if (rIdx >= committed)
                 continue;
             if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
+                if (!srcAlreadyMarked &&
+                    !satbBridgeIsValidObjectStart(heap, rIdx, obj)) {
+                    continue;
+                }
                 uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
                 if (HelixObject_IsForwardedWord(h)) {
                     Object *fwd = HelixObject_ResolveForwarded(
@@ -1220,8 +1228,7 @@ static void rewriteOldQueueForYoungCSetSTW(
                                     HelixObject_RttiFromHeader(h))) {
                                 satbBridgePush(&bctx, obj);
                             }
-                        } else if (satbBridgeIsValidObjectStart(heap, rIdx,
-                                                                obj)) {
+                        } else {
                             size_t g = HelixHeap_GranuleIndex(heap, addr);
                             if (HelixBitmap_SetAtomic(&heap->liveBitmap, g)) {
                                 atomic_fetch_add_explicit(
@@ -1321,6 +1328,10 @@ static void preRewriteOldQueueOutsideSTW(
             if (rIdx >= committed)
                 continue;
             if (heap->csetTable[rIdx] == HELIX_CSET_YOUNG) {
+                if (!srcAlreadyMarked &&
+                    !satbBridgeIsValidObjectStart(heap, rIdx, obj)) {
+                    continue;
+                }
                 uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
                 if (HelixObject_IsForwardedWord(h)) {
                     Object *fwd = HelixObject_ResolveForwarded(
@@ -1359,8 +1370,7 @@ static void preRewriteOldQueueOutsideSTW(
                             } else if (!HelixObject_IsPointerFree(rtti)) {
                                 satbBridgePush(&bctx, obj);
                             }
-                        } else if (satbBridgeIsValidObjectStart(heap, rIdx,
-                                                                obj)) {
+                        } else {
                             Rtti *rtti = HelixObject_RttiFromHeader(h);
                             if (UNLIKELY(Rtti_HasFlag(
                                     rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
@@ -1607,8 +1617,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // stacks, custom roots, and specialObjects (BlobArrays & SuspendedStacks
     // with O(1) youngCleanHandle skipping) across already-spawned GC workers
     // using 8-wide 64B SIMD in-heap filtering + O(1) word < r->top pinning.
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixPreciseRootList preciseYoungRoots;
+    HelixPreciseRootList_Init(&preciseYoungRoots);
+    HelixRoots_ScanAllAndSpecialsSTWCollectPrecise(
+        heap, /*pinRegions=*/true, HELIX_ROOT_FILTER_YOUNG_ONLY, -1,
+        &preciseYoungRoots);
+#else
     HelixRoots_ScanAllAndSpecialsSTW(heap, /*pinRegions=*/true,
                                      HELIX_ROOT_FILTER_YOUNG_ONLY, -1);
+#endif
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     uint64_t iyT3 = iyT2;
 
@@ -1768,6 +1786,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
 
     if (csetCount == 0) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        HelixPreciseRootList_Destroy(&preciseYoungRoots);
+#endif
         // Nothing eligible to evacuate in Young.
         atomic_fetch_add_explicit(&heap->consecutiveYoungSkips, 1U,
                                   memory_order_relaxed);
@@ -1855,6 +1876,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     atomic_store_explicit(&heap->evacAbortState[HELIX_EVAC_DOMAIN_YOUNG],
                           HELIX_EVAC_NORMAL, memory_order_release);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_RelocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
+    HelixPreciseRootList_Destroy(&preciseYoungRoots);
+#endif
     atomic_fetch_or_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
         HELIX_EVAC_ACTIVE_YOUNG, memory_order_release);

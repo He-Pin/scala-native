@@ -868,6 +868,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjectCap = 0;
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
+    atomic_init(&heap->lastOldFinalMarkVtSkipped, 0ULL);
     atomic_init(&heap->lastStwRootWorkers, 0U);
     atomic_init(&heap->lastStwRootScanBytes, 0U);
     atomic_init(&heap->lastStwSpecialCount, 0U);
@@ -1114,6 +1115,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
@@ -1508,12 +1511,11 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                   memory_order_relaxed);
 }
 
-HelixRegion *helix_allocRegionForPoolImpl(HelixHeap *heap,
-                                          HelixActiveRegionPool *pool,
-                                          uint32_t stripeIdx,
-                                          HelixRegionState newState,
-                                          uint8_t age, size_t minAvailBytes,
-                                          bool allowReserve, bool allowGrow) {
+HelixRegion *
+helix_allocRegionForPoolMode(HelixHeap *heap, HelixActiveRegionPool *pool,
+                             uint32_t stripeIdx, HelixRegionState newState,
+                             uint8_t age, size_t minAvailBytes,
+                             HelixReserveMode reserveMode, bool allowGrow) {
     bool kickOldAfterUnlock = false;
     uint32_t grownAdded = 0U;
     size_t grownNextBytes = 0U;
@@ -1543,8 +1545,10 @@ retry_alloc_region:
     }
     uint32_t freeCount =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    bool effectiveAllowReserve =
+        helixReserveModeAllowedLocked(heap, reserveMode);
     uint32_t minFree =
-        allowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
+        effectiveAllowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
     if (freeCount <= minFree) {
         if (!allowGrow) {
             mutex_unlock(&heap->regionLock);
@@ -1565,8 +1569,8 @@ retry_alloc_region:
         bool shouldWaitForYoung =
             (curCommitted >= minKeep * 2U && survEwma < 350ULL) ||
             (curCommitted >= minKeep * 4U && survEwma < 650ULL);
-        if (!waitedForYoung && !allowReserve && currentMutatorThread != NULL &&
-            shouldWaitForYoung &&
+        if (!waitedForYoung && reserveMode == HELIX_RESERVE_NONE &&
+            currentMutatorThread != NULL && shouldWaitForYoung &&
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
             waitedForYoung = true;
             mutex_unlock(&heap->regionLock);
@@ -1597,6 +1601,11 @@ retry_alloc_region:
         }
         freeCount =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        effectiveAllowReserve =
+            helixReserveModeAllowedLocked(heap, reserveMode);
+        minFree = effectiveAllowReserve
+                      ? 0U
+                      : HelixHeap_EffectiveMutatorMinFree(heap);
         if (freeCount <= minFree) {
             mutex_unlock(&heap->regionLock);
             if (grownAdded > 0U) {
@@ -1672,49 +1681,140 @@ retry_alloc_region:
     return r;
 }
 
-HelixRegion *helix_allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
-                                   uint8_t age, bool allowReserve,
+HelixRegion *helix_allocRegionMode(HelixHeap *heap, HelixRegionState newState,
+                                   uint8_t age, HelixReserveMode reserveMode,
                                    bool allowGrow) {
-    return helix_allocRegionForPoolImpl(heap, NULL, 0U, newState, age, 0U,
-                                        allowReserve, allowGrow);
+    return helix_allocRegionForPoolMode(heap, NULL, 0U, newState, age, 0U,
+                                        reserveMode, allowGrow);
 }
 
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
                                    uint8_t age, bool allowReserve) {
-    return helix_allocRegionImpl(heap, newState, age, allowReserve, true);
+    return helix_allocRegionMode(
+        heap, newState, age,
+        allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, true);
 }
 
-bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span) {
+// Compute the minimal region growth and post-growth feasibility required to
+// satisfy a contiguous `span` Humongous allocation plus reserve headroom,
+// iterating reserve projection monotonically to exact fixed point as
+// `committedRegions` scales up (clamped strictly to `growable`). Shared by
+// `HelixHeap_HasContiguousFreeRunEx` and `helix_allocHumongousRegionsMode` for
+// a given effective reserve policy (`effectiveAllowReserve`).
+static uint32_t helixComputeHumongousGrowByLocked(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeCount,
+    uint32_t span, uint32_t curMinFree, bool hasCommittedRun,
+    uint32_t trailingFree, bool effectiveAllowReserve, bool *outFeasible) {
+    uint32_t growable =
+        heap->maxRegions > committed ? (heap->maxRegions - committed) : 0U;
+    uint32_t postMinFree = curMinFree;
+    uint32_t contigDeficit =
+        hasCommittedRun ? 0U
+                        : (span > trailingFree ? (span - trailingFree) : 0U);
+    uint32_t growBy = span > 4U ? span : 4U;
+    if (contigDeficit > growBy) {
+        growBy = contigDeficit;
+    }
+    if (growBy > growable) {
+        growBy = growable;
+    }
+    // `postMinFree` increases strictly on each non-terminating iteration and is
+    // bounded above by `MinFreeReserveForCommitted(heap, heap->maxRegions)`, so
+    // the loop always terminates at an exact fixed point where `growBy` matches
+    // the final `postMinFree`.
+    for (;;) {
+        uint64_t needTotal = (uint64_t)span + (uint64_t)postMinFree;
+        if (needTotal > (uint64_t)freeCount) {
+            uint64_t headroomDeficit = needTotal - (uint64_t)freeCount;
+            if (headroomDeficit > (uint64_t)growBy) {
+                growBy = (headroomDeficit >= (uint64_t)growable)
+                             ? growable
+                             : (uint32_t)headroomDeficit;
+            }
+        }
+        if (effectiveAllowReserve || growable == 0U) {
+            break;
+        }
+        uint32_t projectedCommitted = committed + growBy;
+        uint32_t scaledRes =
+            HelixHeap_MinFreeReserveForCommitted(heap, projectedCommitted);
+        if (scaledRes <= postMinFree) {
+            break;
+        }
+        postMinFree = scaledRes;
+    }
+    if (outFeasible != NULL) {
+        uint32_t totalFreeAfterGrow = freeCount + growBy;
+        bool hasContigAfterGrow =
+            hasCommittedRun || (trailingFree + growBy >= span);
+        *outFeasible = growBy > 0U && hasContigAfterGrow &&
+                       totalFreeAfterGrow >= span &&
+                       (totalFreeAfterGrow - span) >= postMinFree;
+    }
+    return growBy;
+}
+
+bool HelixHeap_HasContiguousFreeRunEx(HelixHeap *heap, uint32_t span,
+                                      bool allowReserve) {
     if (span == 0U || span > heap->maxRegions) {
         return false;
     }
     mutex_lock(&heap->regionLock);
     uint32_t committed =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
-    bool found = (freeBitmapFindRunLocked(heap, committed, span) != UINT32_MAX);
+    uint32_t freeCount =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    uint32_t minFree =
+        allowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
+    bool hasHeadroom = (freeCount >= span && (freeCount - span) >= minFree);
+    uint32_t committedRun = freeBitmapFindRunLocked(heap, committed, span);
+    bool found = hasHeadroom && (committedRun != UINT32_MAX);
     if (!found && committed < heap->maxRegions) {
         uint32_t trailingFree = 0U;
-        while (trailingFree < committed &&
-               atomic_load_explicit(
-                   &heap->regions[committed - 1U - trailingFree].state,
-                   memory_order_relaxed) == HELIX_REGION_FREE) {
-            trailingFree++;
+        if (committedRun == UINT32_MAX) {
+            while (trailingFree < committed &&
+                   atomic_load_explicit(
+                       &heap->regions[committed - 1U - trailingFree].state,
+                       memory_order_relaxed) == HELIX_REGION_FREE) {
+                trailingFree++;
+            }
         }
-        found = (trailingFree + (heap->maxRegions - committed) >= span);
+        bool feasible = false;
+        (void)helixComputeHumongousGrowByLocked(
+            heap, committed, freeCount, span, minFree,
+            committedRun != UINT32_MAX, trailingFree, allowReserve, &feasible);
+        found = feasible;
     }
     mutex_unlock(&heap->regionLock);
     return found;
 }
 
-HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
+bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span) {
+    return HelixHeap_HasContiguousFreeRunEx(heap, span, true);
+}
+
+HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
+                                             HelixReserveMode reserveMode) {
     if (span == 0 || span > heap->maxRegions)
         return NULL;
 
-    for (int attempt = 0; attempt < 2; attempt++) {
+    // Up to 3 growth rounds plus a guaranteed final post-grow pop attempt.
+    for (int attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&heap->regionLock);
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
-        uint32_t runStart = freeBitmapFindRunLocked(heap, committed, span);
+        uint32_t freeCount =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        bool effectiveAllowReserve =
+            helixReserveModeAllowedLocked(heap, reserveMode);
+        uint32_t minFree = effectiveAllowReserve
+                               ? 0U
+                               : HelixHeap_EffectiveMutatorMinFree(heap);
+        bool hasReserveHeadroom =
+            (freeCount >= span && (freeCount - span) >= minFree);
+        uint32_t runStart = hasReserveHeadroom
+                                ? freeBitmapFindRunLocked(heap, committed, span)
+                                : UINT32_MAX;
         if (runStart != UINT32_MAX) {
             helixFreeBitmapRemoveRangeLocked(heap, runStart, span);
             bool anyMuzzy = false;
@@ -1768,14 +1868,44 @@ HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
             }
             return head;
         }
+        if (attempt == 3 || committed >= heap->maxRegions) {
+            mutex_unlock(&heap->regionLock);
+            return NULL;
+        }
+        uint32_t committedRun =
+            hasReserveHeadroom ? UINT32_MAX
+                               : freeBitmapFindRunLocked(heap, committed, span);
+        uint32_t trailingFree = 0U;
+        if (committedRun == UINT32_MAX) {
+            while (trailingFree < committed &&
+                   atomic_load_explicit(
+                       &heap->regions[committed - 1U - trailingFree].state,
+                       memory_order_relaxed) == HELIX_REGION_FREE) {
+                trailingFree++;
+            }
+        }
+        bool feasible = false;
+        uint32_t growBy = helixComputeHumongousGrowByLocked(
+            heap, committed, freeCount, span, minFree,
+            committedRun != UINT32_MAX, trailingFree, effectiveAllowReserve,
+            &feasible);
         mutex_unlock(&heap->regionLock);
 
-        uint32_t growBy = span > 4 ? span : 4;
-        if (!HelixHeap_TryGrow(heap, growBy)) {
+        if (!feasible || !HelixHeap_TryGrow(heap, growBy)) {
             return NULL;
         }
     }
     return NULL;
+}
+
+HelixRegion *HelixHeap_AllocHumongousRegionsEx(HelixHeap *heap, uint32_t span,
+                                               bool allowReserve) {
+    return helix_allocHumongousRegionsMode(
+        heap, span, allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE);
+}
+
+HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {
+    return HelixHeap_AllocHumongousRegionsEx(heap, span, true);
 }
 
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
@@ -2329,6 +2459,7 @@ bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
     }
     heap->specialObjects[heap->specialObjectCount].obj = obj;
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
     // Eagerly invalidate STW root-scan byte calibration so the very next STW
     // uses the conservative multi-core estimate if a large BlobArray or VT
@@ -2345,10 +2476,11 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     mutex_lock(&heap->specialObjectsLock);
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i].obj == obj) {
-            // Invalidate any cached Young-clean handle on explicit
-            // re-registration so reused owner/handle pairs are always
+            // Invalidate any cached Young-clean and Old-mark handles on
+            // explicit re-registration so reused owner/handle pairs are always
             // rescanned.
             heap->specialObjects[i].youngCleanHandle = NULL;
+            heap->specialObjects[i].oldMarkScannedHandle = NULL;
             atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                   memory_order_relaxed);
             mutex_unlock(&heap->specialObjectsLock);
@@ -2371,6 +2503,7 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     }
     heap->specialObjects[heap->specialObjectCount].obj = obj;
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
     // Eagerly invalidate STW root-scan byte calibration so the very next STW
     // uses the conservative multi-core estimate if a large BlobArray or VT

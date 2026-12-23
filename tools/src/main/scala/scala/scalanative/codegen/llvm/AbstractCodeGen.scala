@@ -3403,17 +3403,22 @@ private[codegen] abstract class AbstractCodeGen(
     )
 
   // Lets LLVM hoist loads past the poll, which reads only the trap page.
-  // Safe as the collectors don't move objects. See InaccessibleMemOnly.
+  // Safe only for non-moving collectors; Helix GC moves objects and modifies
+  // barrier flags / double card table / TLAB pointers during STW, so keep
+  // NoUnwind while omitting InaccessibleMemOnly (retaining `~{memory}`).
   private lazy val gcPollAttrs: ir.AttributeListId =
     if (meta.config.emitTextualIR) ir.AttributeListId.Empty
     else {
       val attrs = moduleBuilder.attributes
-      attrs.list(fn =
-        attrs.set(
-          ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
-          ir.Attribute.Enum(ir.AttributeKind.NoUnwind)
+      if (meta.config.gc == scala.scalanative.build.GC.Helix)
+        attrs.list(fn = attrs.set(ir.Attribute.Enum(ir.AttributeKind.NoUnwind)))
+      else
+        attrs.list(fn =
+          attrs.set(
+            ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
+            ir.Attribute.Enum(ir.AttributeKind.NoUnwind)
+          )
         )
-      )
     }
 
   private def genCall(

@@ -32,6 +32,7 @@ object NativeConfigOptions extends Options[NativeConfig]("Native Config options:
     Read.choice(
       "immix" -> GC.immix,
       "commix" -> GC.commix,
+      "helix" -> GC.helix,
       "boehm" -> GC.boehm,
       "none" -> GC.none
     )
@@ -54,7 +55,8 @@ object NativeConfigOptions extends Options[NativeConfig]("Native Config options:
 
   val lto = value[LTO]("--lto")("<mode> (none, thin or full)", "Link-time optimisation mode. [none]")(_.withLTO(_))
 
-  val gc = value[GC]("--gc")("<gc> (immix. commix, boehm, or none)", "Used garbage collector. [immix]")(_.withGC(_))
+  val gc =
+    value[GC]("--gc")("<gc> (immix, commix, helix, boehm, or none)", "Used garbage collector. [immix]")(_.withGC(_))
 
   val linkStubs = flag("--link-stubs")("Should stubs be linked? [false]")(_.withLinkStubs(true))
 

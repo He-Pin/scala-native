@@ -426,54 +426,58 @@ private[scalanative] object Lower {
       }
 
       // Stack slots for lambdas which do not escape this method, see LambdaEscapeAnalysis
-      lambdaStackSlots.clear()
+      lambdaStackSlots = nir.LocalMap.unallocated
       helixLambdaRootFrames.clear()
       helixLambdaRootFrameInfo.clear()
       meta.stackAllocatedLambdas.get(defn.name).foreach { stackAllocated =>
+        lambdaStackSlots = nir.LocalMap.empty
         insts.foreach {
-          case inst @ nir.Inst.Let(n, lam: nir.Op.Lambda, _) if stackAllocated.contains(n) =>
-            val pos = inst.pos
-            val topScope = nir.ScopeId.TopLevel
-            val struct = meta.layout(stackAllocated(n)).struct
-            val slot = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(pos, topScope)
-            helixLowering.recordStackallocAlias(slot.id)
-            lambdaStackSlots(n) = slot
-            if (platform.useHelixGCBarriers) {
-              val refFields = lam.desc.captureTypes.zip(lam.desc.captureFields).collect {
-                case (_: nir.Type.RefKind, fld) => fld
-              }
-              if (refFields.nonEmpty) {
-                val frameTy = nir.Type.StructValue(Seq(nir.Type.Ptr, nir.Type.Long, nir.Type.Ptr))
-                val slotsTy = nir.Type.ArrayValue(nir.Type.Ptr, refFields.size)
-                val frame = buf.let(fresh(), nir.Op.Stackalloc(frameTy, one), nir.Next.None)(pos, topScope)
-                val slots = buf.let(fresh(), nir.Op.Stackalloc(slotsTy, one), nir.Next.None)(pos, topScope)
-                refFields.zipWithIndex.foreach { case (fld, idx) =>
-                  val FieldRef(fldCls: Class, fldInfo) = fld: @unchecked
-                  val fldLayout = meta.layout(fldCls)
-                  val fldPtr = buf.let(
-                    nir.Op.Elem(
-                      fldLayout.struct,
-                      slot,
-                      Seq(zero, nir.Val.Int(fldLayout.index(fldInfo)))
-                    ),
-                    nir.Next.None
-                  )(pos, topScope)
-                  buf.let(nir.Op.Store(nir.Type.Ptr, fldPtr, nir.Val.Null), nir.Next.None)(pos, topScope)
-                  val elemPtr = buf.let(
-                    nir.Op.Elem(slotsTy, slots, Seq(zero, nir.Val.Int(idx))),
-                    nir.Next.None
-                  )(pos, topScope)
-                  buf.let(nir.Op.Store(nir.Type.Ptr, elemPtr, fldPtr), nir.Next.None)(pos, topScope)
+          case inst @ nir.Inst.Let(n, lam: nir.Op.Lambda, _) =>
+            val cls = stackAllocated.getOrNull(n)
+            if (cls != null) {
+              val pos = inst.pos
+              val topScope = nir.ScopeId.TopLevel
+              val struct = meta.layout(cls).struct
+              val slot = buf.let(fresh(), nir.Op.Stackalloc(struct, one), nir.Next.None)(pos, topScope)
+              lambdaStackSlots(n) = slot
+              helixLowering.registerStackallocAlias(slot.id)
+              if (platform.useHelixGCBarriers) {
+                val refFields = lam.desc.captureTypes.zip(lam.desc.captureFields).collect {
+                  case (_: nir.Type.RefKind, fld) => fld
                 }
-                helixLambdaRootFrames += frame
-                helixLambdaRootFrameInfo(n) = (frame, slots, refFields.size)
-                if (!meta.usesMultiShotContinuations && !meta.usesOneShotContinuations) {
-                  buf.call(
-                    HelixPushStackRootsSig,
-                    HelixPushStackRoots,
-                    Seq(frame, slots, nir.Val.Long(refFields.size.toLong)),
-                    nir.Next.None
-                  )(pos, topScope)
+                if (refFields.nonEmpty) {
+                  val frameTy = nir.Type.StructValue(Seq(nir.Type.Ptr, nir.Type.Long, nir.Type.Ptr))
+                  val slotsTy = nir.Type.ArrayValue(nir.Type.Ptr, refFields.size)
+                  val frame = buf.let(fresh(), nir.Op.Stackalloc(frameTy, one), nir.Next.None)(pos, topScope)
+                  val slots = buf.let(fresh(), nir.Op.Stackalloc(slotsTy, one), nir.Next.None)(pos, topScope)
+                  refFields.zipWithIndex.foreach { case (fld, idx) =>
+                    val FieldRef(fldCls: Class, fldInfo) = fld: @unchecked
+                    val fldLayout = meta.layout(fldCls)
+                    val fldPtr = buf.let(
+                      nir.Op.Elem(
+                        fldLayout.struct,
+                        slot,
+                        Seq(zero, nir.Val.Int(fldLayout.index(fldInfo)))
+                      ),
+                      nir.Next.None
+                    )(pos, topScope)
+                    buf.let(nir.Op.Store(nir.Type.Ptr, fldPtr, nir.Val.Null), nir.Next.None)(pos, topScope)
+                    val elemPtr = buf.let(
+                      nir.Op.Elem(slotsTy, slots, Seq(zero, nir.Val.Int(idx))),
+                      nir.Next.None
+                    )(pos, topScope)
+                    buf.let(nir.Op.Store(nir.Type.Ptr, elemPtr, fldPtr), nir.Next.None)(pos, topScope)
+                  }
+                  helixLambdaRootFrames += frame
+                  helixLambdaRootFrameInfo(n) = (frame, slots, refFields.size)
+                  if (!meta.usesMultiShotContinuations && !meta.usesOneShotContinuations) {
+                    buf.call(
+                      HelixPushStackRootsSig,
+                      HelixPushStackRoots,
+                      Seq(frame, slots, nir.Val.Long(refFields.size.toLong)),
+                      nir.Next.None
+                    )(pos, topScope)
+                  }
                 }
               }
             }
@@ -511,7 +515,7 @@ private[scalanative] object Lower {
             lastScopeId = inst.scopeId
             genLet(buf, n, op)(inst.pos, lastScopeId)
             if (platform.useHelixGCBarriers) {
-              helixLowering.trackStateAfterOp(n, op)
+              helixLowering.trackStateAfterOp(n, op, currentDefn.get.name)
             }
           }
 
@@ -1959,7 +1963,11 @@ private[scalanative] object Lower {
           )
         case None =>
           val allocMethod =
-            if (size < LARGE_OBJECT_MIN_SIZE) alloc else largeAlloc
+            if (platform.useHelixGCBarriers &&
+                HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefn.get.name))
+              HelixBarriers.GCHelixAllocImmortal
+            else if (size < LARGE_OBJECT_MIN_SIZE) alloc
+            else largeAlloc
           buf.let(
             n,
             nir.Op.Call(
@@ -1972,7 +1980,7 @@ private[scalanative] object Lower {
       }
     }
 
-    private val lambdaStackSlots = mutable.Map.empty[nir.Local, nir.Val.Local]
+    private var lambdaStackSlots = nir.LocalMap.unallocated[nir.Val.Local]
     private val helixLambdaRootFrames = mutable.ArrayBuffer.empty[nir.Val.Local]
     private val helixLambdaRootFrameInfo =
       mutable.Map.empty[nir.Local, (nir.Val.Local, nir.Val.Local, Int)]
@@ -1992,18 +2000,23 @@ private[scalanative] object Lower {
             nir.Op.Fieldstore(nir.Type.Ptr, obj, desc.implField, impl),
             forceStackAlloc = isStackAlloc
           )
-        desc.captureTypes.zip(desc.captureFields).zip(captures).foreach {
-          case ((ty, fld), value) =>
-            genFieldstoreOp(
-              buf,
-              fresh(),
-              nir.Op.Fieldstore(ty, obj, fld, value),
-              forceStackAlloc = isStackAlloc
-            )
-        }
+        val tys = desc.captureTypes.iterator
+        val flds = desc.captureFields.iterator
+        val values = captures.iterator
+        while (values.hasNext)
+          genFieldstoreOp(
+            buf,
+            fresh(),
+            nir.Op.Fieldstore(tys.next(), obj, flds.next(), values.next()),
+            forceStackAlloc = isStackAlloc
+          )
       }
       def heapAlloc(result: nir.Local): Unit = {
-        genClassallocOp(buf, result, nir.Op.Classalloc(cls.name, None))
+        val allocOp = nir.Op.Classalloc(cls.name, None)
+        genClassallocOp(buf, result, allocOp)
+        if (platform.useHelixGCBarriers) {
+          helixLowering.trackStateAfterOp(result, allocOp, currentDefn.get.name)
+        }
         initFields(nir.Val.Local(result, cls.ty), isStackAlloc = false)
         // Publish the implementation pointer, captures follow final fields semantics
         if (meta.platform.isMultithreadingEnabled &&
@@ -2019,7 +2032,7 @@ private[scalanative] object Lower {
           buf.let(nir.Op.Store(nir.Type.Ptr, lockWord, nir.Val.Null), unwind)
         }
         genConvOp(buf, result, nir.Op.Conv(nir.Conv.Bitcast, cls.ty, slot))
-        helixLowering.recordStackallocAlias(result)
+        helixLowering.registerStackallocAlias(result)
         initFields(nir.Val.Local(result, cls.ty), isStackAlloc = true)
         if (meta.usesMultiShotContinuations) {
           helixLambdaRootFrameInfo.get(n).foreach { case (frame, slots, count) =>
@@ -2032,18 +2045,16 @@ private[scalanative] object Lower {
           }
         }
       }
-      (lambdaStackSlots.get(n), impl.name) match {
-        case (Some(slot), _)
-            if !meta.usesMultiShotContinuations && !meta.usesOneShotContinuations =>
-          stackAlloc(slot, n)
-        case (Some(_), _)
-            if meta.usesOneShotContinuations && !meta.usesMultiShotContinuations =>
+      val slot = if (lambdaStackSlots.isAllocated) lambdaStackSlots.getOrNull(n) else null
+      if (slot != null) {
+        if (meta.usesOneShotContinuations && !meta.usesMultiShotContinuations) {
           // One-shot continuations / virtual threads may suspend and migrate
           // between carrier OS threads; keep lambdas on the heap when only
           // delimcc_oneshot is linked (scalanative_continuation_in_boundary is
           // only defined by delimcc_multishot).
           heapAlloc(n)
-        case (Some(slot), _) =>
+        } else if (!meta.usesMultiShotContinuations) stackAlloc(slot, n)
+        else {
           // Multi-shot continuations relocate frames, allocate on the heap there
           val inBoundary = buf.call(ContinuationInBoundarySig, ContinuationInBoundary, Nil, unwind)
           val isInBoundary = buf.comp(nir.Comp.Ine, nir.Type.Int, inBoundary, zero, unwind)
@@ -2053,16 +2064,25 @@ private[scalanative] object Lower {
           heapAlloc(heapObj)
           buf.jump(nir.Next.Label(mergeL, Seq(nir.Val.Local(heapObj, cls.ty))))
           buf.label(stackL)
+          if (platform.useHelixGCBarriers) {
+            helixLowering.clearSafepointState()
+          }
           stackAlloc(slot, stackObj)
           buf.jump(nir.Next.Label(mergeL, Seq(nir.Val.Local(stackObj, cls.ty))))
           buf.label(mergeL, Seq(nir.Val.Local(n, cls.ty)))
-        case (None, implName: nir.Global.Member) if captures.isEmpty =>
-          // Statically allocated instance, see Generate.genLambdaInstances
-          val instance = nir.LambdaDescriptor.constantInstance(implName)
-          val value = nir.Val.Global(instance, nir.Type.Ptr)
-          buf.let(n, copyOrNamedValue(n, cls.ty, value), unwind)
-        case _ => heapAlloc(n)
-      }
+          if (platform.useHelixGCBarriers) {
+            helixLowering.clearSafepointState()
+          }
+        }
+      } else
+        impl.name match {
+          case implName: nir.Global.Member if captures.isEmpty && meta.hasConstantInstance(implName, desc) =>
+            // Statically allocated instance, see Generate.genLambdaInstances
+            val instance = nir.LambdaDescriptor.constantInstance(implName)
+            val value = nir.Val.Global(instance, nir.Type.Ptr)
+            buf.let(n, copyOrNamedValue(n, cls.ty, value), unwind)
+          case _ => heapAlloc(n)
+        }
     }
 
     def genConvOp(
@@ -2858,6 +2878,7 @@ private[scalanative] object Lower {
   val HelixPopStackRootsName = Extern("scalanative_helix_pop_stack_roots")
   val HelixPopStackRootsSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
   val HelixPopStackRoots = nir.Val.Global(HelixPopStackRootsName, nir.Type.Ptr)
+
 
   val largeAllocName = Extern("scalanative_GC_alloc_large")
   val largeAlloc = nir.Val.Global(largeAllocName, allocSig)

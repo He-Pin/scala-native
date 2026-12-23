@@ -53,7 +53,9 @@ void HelixMutatorThreads_LockWrite(void) {
     atomic_fetch_add_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_relaxed);
 #endif
-    rwlock_lockWrite(&mutatorThreadsLock);
+    bool locked = rwlock_lockWrite(&mutatorThreadsLock);
+    (void)locked;
+    assert(locked);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_fetch_sub_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_release);
@@ -61,7 +63,9 @@ void HelixMutatorThreads_LockWrite(void) {
 }
 
 void HelixMutatorThreads_UnlockWrite(void) {
-    rwlock_unlockWrite(&mutatorThreadsLock);
+    bool unlocked = rwlock_unlockWrite(&mutatorThreadsLock);
+    (void)unlocked;
+    assert(unlocked);
 }
 
 void scalanative_helix_push_stack_roots(HelixStackRootFrame *frame,
@@ -449,37 +453,91 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
     // write lock while keeping our published `stackTop` intact. Threads with
     // `inHost == true` bypass this fast path and always take LockWrite().
     if (!inHost) {
-        intptr_t top =
-            atomic_load_explicit(&self->stackTop, memory_order_relaxed) &
-            ~HELIX_MUTATOR_ADMITTING_TAG;
-        if (top == 0) {
-            // A signal handler interrupted an admission that already committed
-            // stackTop = 0 right before setting state = Managed.
-            HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
-            return;
-        }
+        // Signal-reentrant lock-free Admit (#5834) paired with Helix's
+        // AsymmetricFastBarrier (Linux membarrier):
+        // - CAS(seen -> tagged) avoids clobbering a deeper stack snapshot left
+        //   by an async signal handler that arrived before we wrote the tag.
+        // - Publishing `state = Managed` BEFORE CAS(tagged -> 0) guarantees
+        //   that a signal handler arriving in between runs as Managed code and
+        //   replaces `tagged` with its own snapshot at a safepoint; if that
+        //   happens, CAS(tagged -> 0) fails with `expected != 0`, we restore
+        //   `state = Unmanaged` ONLY if `stackTop` is still non-zero (never
+        //   clobbering a second signal's Managed/stackTop==0 commit), and fall
+        //   back to mutatorThreadsLock.
+        // - CRITICAL AB-BA DEADLOCK INVARIANT: never enter LockWrite() while
+        //   `!IsAtSafepoint(self)` (a coordinator holding LockRead() would wait
+        //   forever for IsAtSafepoint(self)). If a nested signal handler
+        //   already committed `state == Managed && stackTop == 0`, return
+        //   immediately without locking; if `!IsAtSafepoint(self)` while still
+        //   Unmanaged, publish an untagged safepoint snapshot BEFORE locking.
+        intptr_t seen =
+            atomic_load_explicit(&self->stackTop, memory_order_relaxed);
+        intptr_t top = seen & ~HELIX_MUTATOR_ADMITTING_TAG;
         intptr_t tagged = top | HELIX_MUTATOR_ADMITTING_TAG;
-        atomic_store_explicit(&self->stackTop, tagged, memory_order_relaxed);
-        HelixSynchronizer_AsymmetricFastBarrier();
-        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                  memory_order_acquire) &&
-            atomic_compare_exchange_strong_explicit(&self->stackTop, &tagged, 0,
-                                                    memory_order_relaxed,
-                                                    memory_order_relaxed)) {
-            HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
-            return;
+        if (top != 0 && atomic_compare_exchange_strong_explicit(
+                            &self->stackTop, &seen, tagged,
+                            memory_order_relaxed, memory_order_relaxed)) {
+            HelixSynchronizer_AsymmetricFastBarrier();
+            if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire)) {
+                atomic_store_explicit(&self->state,
+                                      GC_MutatorThreadState_Managed,
+                                      memory_order_release);
+                intptr_t expected = tagged;
+                // expected == 0: a signal handler passed a safepoint and
+                // re-admitted cleanly to Managed.
+                if (atomic_compare_exchange_strong_explicit(
+                        &self->stackTop, &expected, 0, memory_order_relaxed,
+                        memory_order_relaxed) ||
+                    expected == 0) {
+                    return;
+                }
+                // A signal handler replaced `tagged` with its own untagged
+                // Unmanaged snapshot (`expected != 0`): only restore
+                // `state = Unmanaged` if a subsequent signal has not already
+                // committed `stackTop == 0` (Managed).
+                if (atomic_load_explicit(&self->stackTop,
+                                         memory_order_acquire) == 0 &&
+                    atomic_load_explicit(&self->state, memory_order_acquire) ==
+                        GC_MutatorThreadState_Managed) {
+                    return;
+                }
+                GC_MutatorThreadState managedState =
+                    GC_MutatorThreadState_Managed;
+                (void)atomic_compare_exchange_strong_explicit(
+                    &self->state, &managedState,
+                    GC_MutatorThreadState_Unmanaged, memory_order_release,
+                    memory_order_acquire);
+            } else {
+                intptr_t rollbackExpected = tagged;
+                if (!atomic_compare_exchange_strong_explicit(
+                        &self->stackTop, &rollbackExpected, top,
+                        memory_order_release, memory_order_acquire)) {
+                    // Rollback CAS failed: if a signal handler already
+                    // committed `stackTop == 0 && state == Managed`, return
+                    // immediately (must NEVER enter LockWrite() while
+                    // !IsAtSafepoint!).
+                    if (rollbackExpected == 0 &&
+                        atomic_load_explicit(&self->state,
+                                             memory_order_acquire) ==
+                            GC_MutatorThreadState_Managed) {
+                        return;
+                    }
+                }
+            }
         }
-        // Use a fresh expected value: a failed CAS above overwrites `tagged`
-        // with the observed `stackTop` (e.g. 0 if a nested signal handler
-        // already committed admission), so reusing `tagged` would clobber 0
-        // back to `top` while `state == Managed`.
-        intptr_t rollbackExpected = top | HELIX_MUTATOR_ADMITTING_TAG;
-        if (!atomic_compare_exchange_strong_explicit(
-                &self->stackTop, &rollbackExpected, top, memory_order_release,
-                memory_order_relaxed) &&
+        // Final pre-lock deadlock guard: if a nested signal handler admitted
+        // this thread (`state == Managed && stackTop == 0`), return without
+        // taking LockWrite(); otherwise ensure a valid untagged safepoint
+        // snapshot is published before blocking on mutatorThreadsLock.
+        if (atomic_load_explicit(&self->stackTop, memory_order_acquire) == 0 &&
             atomic_load_explicit(&self->state, memory_order_acquire) ==
                 GC_MutatorThreadState_Managed) {
             return;
+        }
+        if (!HelixMutatorThread_IsAtSafepoint(self)) {
+            HelixMutatorThread_SwitchState(self,
+                                           GC_MutatorThreadState_Unmanaged);
         }
     }
 
