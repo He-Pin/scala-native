@@ -675,7 +675,7 @@ object GarbageCollectorConfig {
         }
     )
 
-    private val minHelixRegionSize = MemorySize.kb(256)
+    private val minHelixRegionSize = MemorySize.kb(128)
     private val maxHelixRegionSize = MemorySize.mb(128)
 
     val regionSize = new Setting[MemorySize](

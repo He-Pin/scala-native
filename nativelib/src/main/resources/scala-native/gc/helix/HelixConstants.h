@@ -164,9 +164,16 @@
 // in HelixWorkSpan.lean & Z3 SMT in scripts/check-helix-workspan.py):
 // - Fine Gear: 64 cards (32 KiB) bounds single-claim span S regardless of
 //   regionSize (256 KB .. 128 MB) or Humongous array span.
-// - Young CSet clear slice: 1024 cards (1 KiB memset) for fast zeroing.
+// - Young CSet clear slice: 8192 cards (8 KiB memset = 4 MiB Young CSet slice)
+//   to eliminate youngCardCursor CAS contention on multi-GB Young CSets.
 #define HELIX_CARD_FINE_BATCH ((size_t)64U)
-#define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)1024U)
+#define HELIX_CARD_CSET_CLEAR_BATCH ((size_t)8192U)
+
+// Roofline STW root-scan wakeup gate constants (128 KiB per worker matches
+// ~30-40 us OS condvar wakeup latency so tiny root sets stay single-threaded).
+#define HELIX_STW_ROOT_WAKEUP_BYTES ((size_t)131072U)
+#define HELIX_STW_MUTATOR_EST_BYTES ((size_t)8192U)
+#define HELIX_STW_SPECIAL_EST_BYTES ((size_t)4096U)
 // Microarchitectural cache-line false-sharing invariants:
 // Card tables are 1 byte/card, so claiming fine batches in multiples of 64
 // cards aligns concurrent worker card-table writes to 64B cache-line
@@ -205,6 +212,16 @@ _Static_assert(
 #define HELIX_DEFAULT_YOUNG_RATIO 0.85
 #define HELIX_DEFAULT_OLD_TRIGGER_RATIO 0.65
 #define HELIX_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
+// G1-style adaptive Young generation ratio bounds (fraction of non-Old space,
+// configurable via GC_HELIX_MIN_YOUNG_RATIO / GC_HELIX_MAX_YOUNG_RATIO).
+#define HELIX_DEFAULT_MIN_YOUNG_RATIO 0.25
+#define HELIX_DEFAULT_MAX_YOUNG_RATIO 0.50
+
+// Idle physical-page decay cadence (1.5s) and optional periodic GC interval
+// clamps (10ms floor .. 24h cap, shared by env parser and runtime setter).
+#define HELIX_IDLE_DECAY_INTERVAL_NS ((uint64_t)1500000000ULL)
+#define HELIX_PERIODIC_GC_MIN_NS ((uint64_t)10000000ULL)
+#define HELIX_PERIODIC_GC_MAX_NS ((uint64_t)86400000000000ULL)
 
 // CRDT encoding: 4 bytes per 512B card = 0.78% of heap.
 // Each uint32_t packs two 16-bit lanes holding (regionId + 1) so zero-filled
@@ -216,15 +233,17 @@ _Static_assert(
 #define HELIX_CRDT_MAX_REGIONS 65534U
 
 // Region sizing: adaptive power-of-2 default targeting ~2,048 regions across
-// `(minHeap + maxHeap) / 2` (bounded so `minHeap` retains >= 32 regions),
+// `(minHeap + maxHeap) / 2` (bounded so `minHeap >= 8 MB` retains >= 64
+// regions, floored at 128 KB so 4 MB embedded heaps get 32 regions),
 // configurable via GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE
-// (256 KB .. 128 MB). 256 KB minimum keeps metadata small on compact heaps;
+// (128 KB .. 128 MB). Compact <= 16 MB heaps default to 128 KB (128 regions at
+// 16 MB), >= 32 MB heaps keep >= 256 KB via `HelixHeap_ChooseRegionShift`, and
 // 128 MB maximum supports multi-terabyte heaps (exact 16-bit CRDT up to 8 TB
-// and graceful overflow beyond) while bounding STW region loops to O(1).
-#define HELIX_MIN_REGION_SHIFT 18U          // 256 KB
+// and graceful overflow beyond) while keeping region loops bounded.
+#define HELIX_MIN_REGION_SHIFT 17U          // 128 KB
 #define HELIX_MAX_REGION_SHIFT 27U          // 128 MB
 #define HELIX_TARGET_REGION_COUNT_SHIFT 11U // 2,048 target regions
-#define HELIX_MIN_INITIAL_REGIONS_SHIFT 5U  // >= 32 initial regions
+#define HELIX_MIN_INITIAL_REGIONS_SHIFT 6U  // >= 64 initial regions (>= 8 MB)
 #define HELIX_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
 #define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 

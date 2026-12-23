@@ -138,17 +138,43 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset) {
         MutatorThread *self = currentMutatorThread;
         HelixAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
         HelixAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-        result = HelixCollector_EvacuateObject(heap, (Object *)ref, youngPlab,
-                                               oldPlab);
+        result = HelixCollector_EvacuateObjectVerified(heap, (Object *)ref,
+                                                       youngPlab, oldPlab);
     }
 
     // Self-heal heap slot if it still points to the stale From-Space address.
     if (result != (Object *)ref && slot != NULL &&
         HelixHeap_ContainsPtr(heap, slot)) {
         uintptr_t expected = (uintptr_t)ref;
-        atomic_compare_exchange_strong_explicit(
+        bool casWon = atomic_compare_exchange_strong_explicit(
             (_Atomic(uintptr_t) *)slot, &expected, (uintptr_t)result,
             memory_order_release, memory_order_relaxed);
+        // If a mutator LVB self-healed a non-Young slot by promoting a
+        // HELIX_CSET_YOUNG target into HELIX_REGION_OLD during an active Old
+        // GC, mark `oldDeltaCards` so Phase 4.3 visits the new Old->Old edge
+        // even if the card was carried over as `HELIX_CARD_YOUNG_ONLY (2)`.
+        if (UNLIKELY(casWon && cset == HELIX_CSET_YOUNG &&
+                     atomic_load_explicit(&heap->oldGcActive,
+                                          memory_order_acquire) &&
+                     HelixHeap_ContainsPtr(heap, result))) {
+            uint32_t resRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)result);
+            if (atomic_load_explicit(&heap->regions[resRIdx].state,
+                                     memory_order_relaxed) ==
+                HELIX_REGION_OLD) {
+                uint32_t slotRIdx =
+                    HelixHeap_RegionIndex(heap, (uintptr_t)slot);
+                HelixRegionState slotSt =
+                    (HelixRegionState)atomic_load_explicit(
+                        &heap->regions[slotRIdx].state, memory_order_relaxed);
+                if (slotSt != HELIX_REGION_YOUNG &&
+                    slotSt != HELIX_REGION_YOUNG_SURVIVOR) {
+                    size_t sc = HelixHeap_CardIndex(heap, (uintptr_t)slot);
+                    atomic_store_explicit(
+                        (_Atomic(uint8_t) *)&heap->oldDeltaCards[sc],
+                        HELIX_CARD_DIRTY, memory_order_release);
+                }
+            }
+        }
     }
 
     return (void *)result;
@@ -214,7 +240,8 @@ scalanative_GC_helix_satb_barrier(void *slot) {
         if (helixSatbOldAlreadyMarked(heap, addr, rIdx)) {
             return;
         }
-        if (HelixHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
+        if (HelixHeap_IsValidRetiredObjectStart(heap, rIdx,
+                                                (const Object *)oldVal)) {
             HelixBarrier_EnqueueSatbValidated(heap, oldVal, addr, rIdx);
         }
     }
@@ -318,9 +345,12 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
         }
         if (resolved != (Object *)val) {
             uintptr_t expected = val;
-            atomic_compare_exchange_strong_explicit(
-                slot, &expected, (uintptr_t)resolved, memory_order_release,
-                memory_order_relaxed);
+            if (atomic_compare_exchange_strong_explicit(
+                    slot, &expected, (uintptr_t)resolved, memory_order_release,
+                    memory_order_relaxed)) {
+                HelixBarrier_MarkCardsRange(heap, (uintptr_t)referentSlot,
+                                            sizeof(uintptr_t));
+            }
             val = (uintptr_t)resolved;
             if (!HelixHeap_ContainsAddr(heap, val))
                 return (void *)val;

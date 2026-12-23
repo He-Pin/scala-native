@@ -1,8 +1,8 @@
 #include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
@@ -105,6 +105,18 @@ HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
                                                             size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     return HelixHeap_AllocLarge(&helixHeap, info, size);
+}
+
+HELIX_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_helix_alloc_immortal(void *info, size_t size) {
+    if (UNLIKELY(size > SIZE_MAX - (HELIX_ALLOC_ALIGNMENT - 1U))) {
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+    }
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    if (UNLIKELY(size < HELIX_ALLOC_ALIGNMENT)) {
+        size = HELIX_ALLOC_ALIGNMENT;
+    }
+    return HelixHeap_AllocImmortal(&helixHeap, (Rtti *)info, size);
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *

@@ -38,10 +38,23 @@
 //      data races) and routes bit 0 into `groupRSetNext`; if Phase 4.3 ran
 //      before the late-copy mark, `Finish-Group-g STW` drains `oldLvbCopyQueue`
 //      and routes the edge.
-//   4. Self-test (`-DHELIX_GENMC_BROKEN_MODEL=1`) replaces `CAS(0 -> 2)` in
-//      `workerOldMergeCards` with a plain `atomic_store(..., YOUNG_ONLY)`;
-//      GenMC MUST catch the lost-mutator-write downgrade (`card == 2` instead
-//      of `1`) under both RC11 and ARMv8!
+//   4. Co-running Young->Old promotion on a `YOUNG_ONLY (2)` card (`promoSlot`
+//      + `oldDeltaCardsPromo`): models `workerYoungEvac` (`youngVisitSlot`)
+//      racing with a mutator LVB (`helixLoadBarrierEvacSlow`) to promote a
+//      `HELIX_CSET_YOUNG` target into `HELIX_REGION_OLD`. Because
+//      `cardSnapshot` is `HELIX_CARD_YOUNG_ONLY (2)`, BOTH paths MUST mark
+//      `oldDeltaCardsPromo = HELIX_CARD_DIRTY (1)` (release) so even if the
+//      mutator LVB wins the slot CAS before `workerYoungEvac` reads
+//      `promoSlot`, `oldDeltaCardsPromo == 1` is strictly visible at
+//      `Init-Group-0 STW` (`pthread_join`).
+//   5. Independent Gate A self-tests:
+//      - `-DHELIX_GENMC_BROKEN_MODEL=1` replaces `CAS(0 -> 2)` in
+//        `workerOldMergeCards` with a plain `atomic_store(..., YOUNG_ONLY)`;
+//        GenMC MUST catch the lost mutator `DIRTY` card under RC11 & ARMv8.
+//      - `-DHELIX_GENMC_BROKEN_PROMO_MODEL=1` keeps `CAS(0 -> 2)` and
+//        `youngVisitSlot` intact and omits ONLY `oldDeltaCardsPromo = DIRTY`
+//        in `helixLoadBarrierEvacSlow`; GenMC MUST independently catch the
+//        LVB-win race leaving `oldDeltaCardsPromo == CLEAN` under RC11 & ARMv8!
 // =============================================================================
 
 #include <assert.h>
@@ -54,6 +67,8 @@ enum { HELIX_CARD_CLEAN = 0, HELIX_CARD_DIRTY = 1, HELIX_CARD_YOUNG_ONLY = 2 };
 
 #define REF_NONE 0U
 #define REF_FUTURE_GROUP 0xA5A5U
+#define REF_YOUNG_CSET 0x1111U
+#define REF_PROMOTED_OLD 0x2222U
 
 // Card 0: contended card where mutator writes a future-group reference while
 // workerOldMergeCards & Young GC re-dirty carried-over Old->Young state.
@@ -61,6 +76,14 @@ enum { HELIX_CARD_CLEAN = 0, HELIX_CARD_DIRTY = 1, HELIX_CARD_YOUNG_ONLY = 2 };
 static _Atomic(uint8_t) activeCardTable[2] = {HELIX_CARD_CLEAN,
                                               HELIX_CARD_CLEAN};
 static _Atomic(uint32_t) holderSlot = REF_NONE;
+
+// Card 2 (`cPromo`): Old slot holding a `HELIX_CSET_YOUNG` reference whose
+// snapshot byte is `HELIX_CARD_YOUNG_ONLY (2)` during a co-running Young GC
+// while `oldGcActive == true`. Mutator LVB (`helixLoadBarrierEvacSlow`) and
+// Young worker (`youngVisitSlot`) race to promote & self-heal `promoSlot` and
+// mark `oldDeltaCardsPromo = HELIX_CARD_DIRTY`.
+static _Atomic(uint32_t) promoSlot = REF_YOUNG_CSET;
+static _Atomic(uint8_t) oldDeltaCardsPromo = HELIX_CARD_CLEAN;
 
 // Phase 4.3 concurrent late-copy demotion handoff (starts CLEAN / REF_NONE):
 // late-copy worker publishes `demotedSlot = REF_FUTURE_GROUP` then stores
@@ -93,6 +116,22 @@ static void *mutatorThread(void *arg) {
     atomic_store_explicit(&holderSlot, REF_FUTURE_GROUP, memory_order_relaxed);
     atomic_store_explicit(&activeCardTable[0], HELIX_CARD_DIRTY,
                           memory_order_relaxed);
+
+    // Mutator LVB (`helixLoadBarrierEvacSlow`) reads `promoSlot`, sees
+    // `REF_YOUNG_CSET`, promotes it to `REF_PROMOTED_OLD` (`HELIX_REGION_OLD`),
+    // CAS self-heals `promoSlot`, and marks `oldDeltaCardsPromo = DIRTY`.
+    uint32_t lv = atomic_load_explicit(&promoSlot, memory_order_acquire);
+    if (lv == REF_YOUNG_CSET) {
+        uint32_t exp = REF_YOUNG_CSET;
+        if (atomic_compare_exchange_strong_explicit(
+                &promoSlot, &exp, REF_PROMOTED_OLD, memory_order_release,
+                memory_order_relaxed)) {
+#ifndef HELIX_GENMC_BROKEN_PROMO_MODEL
+            atomic_store_explicit(&oldDeltaCardsPromo, HELIX_CARD_DIRTY,
+                                  memory_order_release);
+#endif
+        }
+    }
     return NULL;
 }
 
@@ -123,6 +162,24 @@ static void *youngReDirtyAndLateCopyWorker(void *arg) {
     // its To-Space payload `demotedSlot` before release-marking
     // `oldGroupCardSnap = HELIX_CARD_DIRTY`.
     demoteActiveCardYoungOnly(&activeCardTable[0]);
+    // Models `workerYoungEvac` (`youngVisitSlot`) scanning a carried-over
+    // `HELIX_CARD_YOUNG_ONLY (2)` snapshot card (which does NOT propagate to
+    // `oldDeltaCards` on its own): when `youngVisitSlot` sees `REF_YOUNG_CSET`
+    // and wins `CAS(REF_YOUNG_CSET -> REF_PROMOTED_OLD)`, it explicitly marks
+    // `oldDeltaCardsPromo = HELIX_CARD_DIRTY`. If the mutator LVB already
+    // self-healed `promoSlot == REF_PROMOTED_OLD` first, this worker skips the
+    // `HELIX_CSET_YOUNG` branch and relies on LVB having marked
+    // `oldDeltaCardsPromo`.
+    uint32_t sv = atomic_load_explicit(&promoSlot, memory_order_acquire);
+    if (sv == REF_YOUNG_CSET) {
+        uint32_t exp = REF_YOUNG_CSET;
+        if (atomic_compare_exchange_strong_explicit(
+                &promoSlot, &exp, REF_PROMOTED_OLD, memory_order_release,
+                memory_order_relaxed)) {
+            atomic_store_explicit(&oldDeltaCardsPromo, HELIX_CARD_DIRTY,
+                                  memory_order_release);
+        }
+    }
     demotedSlot = REF_FUTURE_GROUP;
     atomic_store_explicit(&oldGroupCardSnap, HELIX_CARD_DIRTY,
                           memory_order_release);
@@ -169,6 +226,15 @@ int main(void) {
     // 3. Future-group RSet demotion bit is strictly visible at Group g+1.
     assert((atomic_load_explicit(&groupRSetNext, memory_order_acquire) &
             1ULL) == 1ULL);
+
+    // 4. Co-running Young->Old promotion from a `YOUNG_ONLY (2)` snapshot card
+    //    MUST leave BOTH `promoSlot == REF_PROMOTED_OLD` AND
+    //    `oldDeltaCardsPromo == HELIX_CARD_DIRTY` regardless of whether
+    //    `youngVisitSlot` or mutator LVB (`helixLoadBarrierEvacSlow`) won CAS.
+    assert(atomic_load_explicit(&promoSlot, memory_order_acquire) ==
+           REF_PROMOTED_OLD);
+    assert(atomic_load_explicit(&oldDeltaCardsPromo, memory_order_acquire) ==
+           HELIX_CARD_DIRTY);
 
     return 0;
 }

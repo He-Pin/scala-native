@@ -4,11 +4,48 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "shared/GCTypes.h"
+#include "HelixConstants.h"
 
 extern atomic_bool HelixSynchronizer_stopThreads;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 extern atomic_int HelixSynchronizer_lifecycleWaiters;
+#if defined(__linux__)
+// Full cache-line padded container so linkers cannot pack mutable .bss scalars
+// (e.g. STW telemetry or futex epoch counters) into bytes [+1..+lineSize-1] of
+// this read-mostly flag's cache line.
+typedef struct HelixMembarrierFlag {
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_bool enabled;
+    uint8_t pad[HELIX_CACHE_LINE_SIZE - sizeof(atomic_bool)];
+} HelixMembarrierFlag;
+_Static_assert(sizeof(HelixMembarrierFlag) == HELIX_CACHE_LINE_SIZE,
+               "HelixMembarrierFlag must occupy a full isolated cache line");
+extern HelixMembarrierFlag HelixSynchronizer_membarrier;
 #endif
+#endif
+
+// Asymmetric safepoint handshake barrier pair (Linux
+// membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)):
+// - Fast side (HelixMutatorThread_Admit): compiles to a compiler-only
+//   atomic_signal_fence(memory_order_seq_cst) when Linux membarrier is
+//   registered, eliminating hardware mfence/dmb on every @blocking return.
+// - Heavy side (acquireCommonLocked STW entry): issues
+//   syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) once per STW
+//   after suspendThreads(), falling back to symmetric seq_cst fences when
+//   unavailable or disabled via GC_HELIX_MEMBARRIER=0.
+static inline void HelixSynchronizer_AsymmetricFastBarrier(void) {
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    if (LIKELY(atomic_load_explicit(&HelixSynchronizer_membarrier.enabled,
+                                    memory_order_relaxed))) {
+        atomic_signal_fence(memory_order_seq_cst);
+        return;
+    }
+#endif
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
+void HelixSynchronizer_AsymmetricHeavyBarrier(void);
+bool HelixSynchronizer_IsMembarrierEnabled(void);
 
 #if !defined(_WIN32)
 // Exposed for signal-classification regression tests (PR #5082).

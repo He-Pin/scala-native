@@ -10,21 +10,14 @@ import scalanative.nir.ControlFlow.{Block, Graph}
 /** Whole-program closed-world Helix GC barrier analysis extracted from [[Lower]].
  *
  *  Computes four immutable closed-world facts once per lowering pass:
- *  1. `nonHeapClasses` / `hasZoneAllocatedRefArray` / `hasCustomOffHeapObjects`:
- *     identifies classes and reference arrays that may reside outside the GC
- *     heap; the complement enables branchless 2-instruction card marks via
- *     `cardTableBias[slot >> 9] = 1`.
- *  2. `offHeapOnlyTypes` / `nonLoadAllocatedClasses`: reference types whose
- *     allocated concrete subtypes consist strictly of static off-heap objects
- *     (`isConstantModule` or `java.lang.Class`) or no allocated classes ->
- *     0 LVB on loads, 0 SATB/Card on stores.
- *  3. `safepointFreeMethods` / `readOnlySafepointFreeMethods`: acyclic
- *     direct-call methods proven 100% safepoint-free (zero yieldpoints,
- *     allocations, or catch-and-resume handlers) so callers preserve fresh
- *     allocation barrier elision across helper calls.
- *  4. `freshSatbFreeReturnMethods` / `freshYoungReturnMethods`: direct-call
- *     methods proven to return a freshly allocated (`>= TAMS`) heap object or
- *     array with no intervening safepoint before `Ret`.
+ *    1. `nonHeapClasses` / `hasZoneAllocatedRefArray` / `hasCustomOffHeapObjects`: identifies classes and reference arrays that may reside outside the GC heap;
+ *       the complement enables branchless 2-instruction card marks via `cardTableBias[slot >> 9] = 1`.
+ *    2. `offHeapOnlyTypes` / `nonLoadAllocatedClasses`: reference types whose allocated concrete subtypes consist strictly of static off-heap objects
+ *       (`isConstantModule` or `java.lang.Class`) or no allocated classes -> 0 LVB on loads, 0 SATB/Card on stores.
+ *    3. `safepointFreeMethods` / `readOnlySafepointFreeMethods`: acyclic direct-call methods proven 100% safepoint-free (zero yieldpoints, allocations, or
+ *       catch-and-resume handlers) so callers preserve fresh allocation barrier elision across helper calls.
+ *    4. `freshSatbFreeReturnMethods` / `freshYoungReturnMethods`: direct-call methods proven to return a freshly allocated (`>= TAMS`) heap object or array
+ *       with no intervening safepoint before `Ret`.
  */
 private[scalanative] final class HelixLoweringAnalysis(
     val nonHeapClasses: Set[nir.Global],
@@ -164,9 +157,9 @@ private[scalanative] object HelixLoweringAnalysis {
           case _          => false
         }
       case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence | _: nir.Op.Elem |
-          _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload |
-          _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.As | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var |
-          _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Method =>
+          _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload | _: nir.Op.Arraystore |
+          _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.As | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload |
+          _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Method =>
         true
       case _ => false
     }

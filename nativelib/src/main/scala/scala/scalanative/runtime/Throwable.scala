@@ -16,16 +16,7 @@ abstract class Throwable @noinline protected (
   @volatile protected var stackTrace: scala.Array[StackTraceElement] = _
   private var rawStackTrace: scala.Array[Long] = _
   private[runtime] var onCatchHandler: CFuncPtr1[Throwable, Unit] = null
-  private val exceptionWrapper: BlobArray =
-    Throwable.exceptionWrapperFfi.sizeOfExceptionWrapper match {
-      case 0    => null // unused
-      case size =>
-        // Not null only when we use custom exception handling without C++
-        // struct ExceptionWrapper { Throwable, _UnwindException }
-        val blob = BlobArray.alloc(size)
-        Intrinsics.storeObject(blob.atRawUnsafe(0), this)
-        blob
-    }
+  @volatile private var exceptionWrapper: BlobArray = null
 
   if (writableStackTrace)
     fillInStackTrace()
@@ -190,9 +181,41 @@ private object Throwable {
   }
 
   @exported("scalanative_Throwable_exceptionWrapper")
-  def exceptionWrapper(self: Throwable): RawPtr =
-    if (OutOfMemory.isFallback(self)) null
-    else self.exceptionWrapper.atRawUnsafe(0)
+  def exceptionWrapper(self: Throwable): RawPtr = {
+    val ref: AnyRef = self
+    if (OutOfMemory.isFallback(self) ||
+        ref.isInstanceOf[OutOfMemoryError] ||
+        ref.isInstanceOf[StackOverflowError]) null
+    else {
+      val existing = self.exceptionWrapper
+      if (existing != null) existing.atRawUnsafe(0)
+      else {
+        val size = Throwable.exceptionWrapperFfi.sizeOfExceptionWrapper
+        if (size == 0) null
+        else {
+          // Lazily allocate ExceptionWrapper on actual throw so unthrown
+          // Throwables (e.g. parser/protocol error values) never allocate
+          // pinned BlobArrays. Synchronize on `self` (matching `getStackTrace`)
+          // to guarantee single-winner identity across concurrent throws of a
+          // shared Throwable, and fall back to null on OOM so `eh.c` uses its
+          // thread-local fallback wrapper without masking `self`.
+          try {
+            self.synchronized {
+              val published = self.exceptionWrapper
+              if (published != null) published.atRawUnsafe(0)
+              else {
+                val blob = BlobArray.alloc(size)
+                self.exceptionWrapper = blob
+                blob.atRawUnsafe(0)
+              }
+            }
+          } catch {
+            case _: OutOfMemoryError => null
+          }
+        }
+      }
+    }
+  }
 
   @exported("scalanative_Throwable_onCatchHandler")
   def onCatchHandler(self: Throwable): CFuncPtr1[Throwable, Unit] /* | Null*/ =

@@ -4,6 +4,9 @@
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/ThreadUtil.h"
 #include "objectHeader.h"
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+extern void *scalanative_GC_helix_alloc_immortal(void *info, size_t size);
+#endif
 
 #ifdef WIN32
 #include <windows.h>
@@ -151,7 +154,11 @@ NOINLINE static ModuleRef __scalanative_startAndWaitForModuleInitialization(
     // Other threads use the tag only and wait on the class monitor; the owner
     // recognizes its live contexts by pointer equality through thread-local
     // storage, so it never dereferences another thread's stack.
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+    ModuleRef instance = scalanative_GC_helix_alloc_immortal(classInfo, size);
+#else
     ModuleRef instance = scalanative_GC_alloc(classInfo, size);
+#endif
     ctx.instance = instance;
     ctx.previous = currentInitializationContext;
     void **expected = NULL;

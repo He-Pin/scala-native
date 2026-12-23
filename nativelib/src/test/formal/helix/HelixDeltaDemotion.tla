@@ -26,16 +26,20 @@
  *)
 EXTENDS Integers, FiniteSets
 
-\* 4 Representative Cards:
+\* 5 Representative Cards:
 \*   1 = C_YOUNG (non-Group Old card with persistent Old->Young ref; quiet after Init-G0)
 \*   2 = C_MUT   (non-Group Old card receiving mutator writes targeting Group 1)
 \*   3 = C_G0    (card inside Group 0 region; skipped by G0 Phase 4.3; rescued if pinned)
 \*   4 = C_G0_TO (card inside Group 0 To-Space copy created in Phase 4.2; routed in G0 Phase 4.3)
+\*   5 = C_PROMO (non-Group Old card starting as YOUNG_ONLY (2) whose Young target is
+\*                promoted into Group 1 during a co-running pre-G0 Young GC via either
+\*                workerYoungEvac youngVisitSlot or mutator LVB helixLoadBarrierEvacSlow)
 C_YOUNG == 1
 C_MUT   == 2
 C_G0    == 3
 C_G0_TO == 4
-Cards == {1, 2, 3, 4}
+C_PROMO == 5
+Cards == {1, 2, 3, 4, 5}
 
 VARIABLES
     \* @type: Str;
@@ -109,7 +113,10 @@ Init ==
     /\ g0Scanned = FALSE
     /\ g1Scanned = FALSE
     /\ slotRef = [c \in Cards |-> IF c = C_G0 THEN "TO_G1_OLD" ELSE "NONE"]
-    /\ cardTable = [c \in Cards |-> IF c = C_YOUNG THEN "DIRTY" ELSE "CLEAN"]
+    /\ cardTable = [c \in Cards |->
+        IF c = C_YOUNG THEN "DIRTY"
+        ELSE IF c = C_PROMO THEN "YOUNG_ONLY"
+        ELSE "CLEAN"]
     /\ cardSnapshot = [c \in Cards |-> "CLEAN"]
     /\ oldGroupCardSnapshot = [c \in Cards |-> "CLEAN"]
     /\ oldGroupDrainCards = [c \in Cards |-> "CLEAN"]
@@ -181,7 +188,7 @@ PinGroup0MidEvac ==
 
 \* Phase 4.3 (`workerOldUpdateRefs`): runs after Phase 4.2 completed (so either
 \* C_G0 was evacuated into C_G0_TO or Group 0 was pinned), demoting future-group
-\* edges from BOTH C_MUT and C_G0_TO into groupRSet1.
+\* edges from C_MUT, C_G0_TO, and C_PROMO into groupRSet1.
 Group0UpdateAndDemote ==
     /\ phase = "G0_ACTIVE"
     /\ ~ygcActive
@@ -189,7 +196,7 @@ Group0UpdateAndDemote ==
     /\ (g0Pinned \/ g0ToCreated)
     /\ g0Scanned' = TRUE
     /\ groupRSet1' = [c \in Cards |->
-        IF (c = C_MUT \/ c = C_G0_TO) /\
+        IF (c = C_MUT \/ c = C_G0_TO \/ c = C_PROMO) /\
            (oldGroupCardSnapshot[c] = "DIRTY" \/ oldGroupDeltaSnap[c]) /\
            slotRef[c] = "TO_G1_OLD"
         THEN TRUE
@@ -240,6 +247,26 @@ YoungInitSTW ==
     /\ UNCHANGED <<phase, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
                    g0Scanned, g1Scanned, slotRef, oldGroupCardSnapshot,
                    oldGroupDrainCards, oldDeltaCards, oldGroupDeltaSnap,
+                   groupRSet1, g1ScannedCYoung>>
+
+\* Co-running Young GC in PRE_G0 (`workerYoungEvac` `youngVisitSlot` or mutator
+\* LVB `helixLoadBarrierEvacSlow`) promotes a Young CSet target referenced by
+\* `C_PROMO` (whose cardSnapshot was carried over as `YOUNG_ONLY (2)`, NOT
+\* `DIRTY`) into a fresh Old region later grouped into Group 1. Both paths MUST
+\* mark `oldDeltaCards[C_PROMO] := TRUE` so Init-Group-0 -> Group 0 Phase 4.3
+\* demotes the new Old->Old edge into `groupRSet1[C_PROMO]`. Restricted to
+\* `PRE_G0` because `HelixOldEvac.c` resets `activeOldCopyPool` strictly before
+\* Phase 2 `HelixGrouping_ConstructGroups` freezes Group 1 membership, so any
+\* post-`Init-Group-0` promotion lands in an ungrouped Old region (`groupId = -1`).
+YoungPromoteToG1InPreG0 ==
+    /\ phase = "PRE_G0"
+    /\ ygcActive
+    /\ slotRef[C_PROMO] = "NONE"
+    /\ slotRef' = [slotRef EXCEPT ![C_PROMO] = "TO_G1_OLD"]
+    /\ oldDeltaCards' = [oldDeltaCards EXCEPT ![C_PROMO] = TRUE]
+    /\ UNCHANGED <<phase, ygcActive, g0Pinned, g0Exists, g0ToCreated, g1Reclaimed,
+                   g0Scanned, g1Scanned, cardTable, cardSnapshot,
+                   oldGroupCardSnapshot, oldGroupDrainCards, oldGroupDeltaSnap,
                    groupRSet1, g1ScannedCYoung>>
 
 YoungEvacAndFinish ==
@@ -326,6 +353,7 @@ Next ==
     \/ FinishGroup0STW
     \/ MergeCardsAfterG0
     \/ YoungInitSTW
+    \/ YoungPromoteToG1InPreG0
     \/ YoungEvacAndFinish
     \/ InitGroup1STW
     \/ Group1UpdateRefs
@@ -338,12 +366,17 @@ Next ==
 Inv1_NoDanglingFutureGroup ==
     /\ (g1Reclaimed =>
         /\ slotRef[C_MUT] /= "TO_G1_OLD"
+        /\ slotRef[C_PROMO] /= "TO_G1_OLD"
         /\ (g0Exists => slotRef[C_G0] /= "TO_G1_OLD")
         /\ (g0ToCreated => slotRef[C_G0_TO] /= "TO_G1_OLD"))
     /\ (slotRef[C_MUT] = "TO_G1_OLD" =>
         /\ ~(phase = "G1_ACTIVE" /\ g1Scanned)
         /\ phase /= "G1_MERGE" /\ phase /= "DONE"
         /\ IsCoveredForG1(C_MUT))
+    /\ (slotRef[C_PROMO] = "TO_G1_OLD" =>
+        /\ ~(phase = "G1_ACTIVE" /\ g1Scanned)
+        /\ phase /= "G1_MERGE" /\ phase /= "DONE"
+        /\ IsCoveredForG1(C_PROMO))
     /\ ((g0Exists /\ slotRef[C_G0] = "TO_G1_OLD") =>
         /\ ~(phase = "G1_ACTIVE" /\ g1Scanned)
         /\ phase /= "G1_MERGE" /\ phase /= "DONE"

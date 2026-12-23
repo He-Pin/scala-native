@@ -1,0 +1,647 @@
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+
+#include "HelixRoots.h"
+#include "HelixCollectorInternal.h"
+#include <stdatomic.h>
+
+#define HELIX_STW_SPECIAL_BATCH 16U
+
+// =============================================================================
+// Special Objects (BlobArrays & Suspended Virtual-Thread Stacks) Scanning
+// =============================================================================
+static inline void scanSpecialWordGeneral(SpecialScanCtx *ctx, uintptr_t w) {
+    HelixHeap *heap = ctx->heap;
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, w);
+    if (rIdx >= ctx->committed)
+        return;
+    HelixRegion *r = &heap->regions[rIdx];
+    if (ctx->skipAboveTams &&
+        w >= atomic_load_explicit(&r->tams, memory_order_acquire)) {
+        return;
+    }
+    if (helixRootFilterSkipRegion(r, ctx->filter, ctx->filterGroupId,
+                                  ctx->pinRegions, ctx->onObj != NULL)) {
+        return;
+    }
+    Object *obj = HelixHeap_FindObjectContaining(heap, w);
+    if (obj != NULL) {
+        if (ctx->pinRegions) {
+            uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            HelixRegion_SetCyclePinMask(
+                &heap->regions[objRIdx],
+                HelixRoots_CyclePinMaskForFilter(ctx->filter));
+        }
+        if (ctx->onObj != NULL) {
+            ctx->onObj(heap, obj, ctx->userCtx);
+        }
+    }
+}
+
+NO_SANITIZE void helix_scanSpecialConservativeRange(void *rawCtx, void *low,
+                                                    void *high) {
+    SpecialScanCtx *ctx = (SpecialScanCtx *)rawCtx;
+    if (high <= low)
+        return;
+    const uintptr_t mask = ~(sizeof(word_t) - 1);
+    uint8_t *cur = (uint8_t *)((uintptr_t)low & mask);
+    uint8_t *end = (uint8_t *)((uintptr_t)high & mask);
+    if (end <= cur)
+        return;
+    ctx->scannedAnyRange = true;
+    ctx->scannedBytes += (uint64_t)(end - cur);
+
+    HelixHeap *const heap = ctx->heap;
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSpan = heap->heapMaxBytes;
+    const uint32_t committed = ctx->committed;
+    const uint32_t regionShift = heap->regionShift;
+    HelixRegion *const regions = heap->regions;
+
+    // Fast path for Init-Young STW (`YOUNG_ONLY + pinRegions + onObj == NULL`):
+    // 8-wide 64B cache-line SIMD in-heap filtering + streaming prefetch + O(1)
+    // `w < r->top` direct-pinning (avoids 64 KiB Young TLAB walks). CRITICAL
+    // SOUNDNESS RULE: record `hitYoungGen` BEFORE checking
+    // `HelixRegion_IsPinned(r)` so Coroutine B sharing a pinned Young region
+    // with Coroutine A NEVER caches `youngCleanHandle`!
+    if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY && ctx->pinRegions &&
+        ctx->onObj == NULL && !ctx->skipAboveTams) {
+        HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w, {
+            uint32_t rIdx = (uint32_t)((w - heapBase) >> regionShift);
+            if (rIdx >= committed)
+                continue;
+            HelixRegion *r = &regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
+                continue;
+            }
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_relaxed);
+            if (w >= rTop)
+                continue;
+            ctx->hitYoungGen = true;
+            if (!HelixRegion_IsPinned(r)) {
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+            }
+        });
+        return;
+    }
+
+    // General 8-wide 64B cache-line SIMD conservative scan (Old Group, Final
+    // Mark, Full STW).
+    HELIX_SIMD_FOR_EACH_HEAP_WORD(cur, end, heapBase, heapSpan, w,
+                                  { scanSpecialWordGeneral(ctx, w); });
+}
+
+static void helix_scanObjectConservativeFieldsEx(
+    HelixHeap *heap, Object *obj, uint32_t committed, bool pinRegions,
+    bool allowObjectTracer, bool skipAboveTams, HelixRootFilter filter,
+    int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
+    bool *outScannedAnyRange, bool *outHitYoungGen, uint64_t *outScannedBytes) {
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+        return;
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    SpecialScanCtx sctx = {heap,   committed,     pinRegions, skipAboveTams,
+                           filter, filterGroupId, onObj,      userCtx,
+                           false,  false,         0ULL};
+
+    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
+        if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_CONSERVATIVE) {
+            ArrayHeader *ah = (ArrayHeader *)obj;
+            size_t limit = BlobArray_ScannableLimit(ah);
+            uint8_t *start = (uint8_t *)(ah + 1);
+            helix_scanSpecialConservativeRange(&sctx, start, start + limit);
+        }
+        if (outScannedAnyRange != NULL)
+            *outScannedAnyRange = sctx.scannedAnyRange;
+        if (outHitYoungGen != NULL)
+            *outHitYoungGen = sctx.hitYoungGen;
+        if (outScannedBytes != NULL)
+            *outScannedBytes += sctx.scannedBytes;
+        return;
+    }
+
+    // Raw pointer fields in refFieldOffsets second section.
+    int32_t *offsets = rtti->refFieldOffsets;
+    if (offsets != NULL) {
+        int i = 0;
+        while (offsets[i] != LAST_FIELD_OFFSET)
+            i++;
+        for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+            uintptr_t w = atomic_load_explicit(
+                (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]),
+                memory_order_relaxed);
+            if (HelixHeap_ContainsAddr(heap, w)) {
+                uint32_t wRIdx = HelixHeap_RegionIndex(heap, w);
+                if (wRIdx >= committed) {
+                    continue;
+                }
+                HelixRegion *wr = &heap->regions[wRIdx];
+                if (skipAboveTams &&
+                    w >=
+                        atomic_load_explicit(&wr->tams, memory_order_acquire)) {
+                    continue;
+                }
+                if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions &&
+                    onObj == NULL && !skipAboveTams) {
+                    HelixRegionState wst =
+                        (HelixRegionState)atomic_load_explicit(
+                            &wr->state, memory_order_relaxed);
+                    if (wst == HELIX_REGION_YOUNG ||
+                        wst == HELIX_REGION_YOUNG_SURVIVOR) {
+                        uintptr_t rTop = atomic_load_explicit(
+                            &wr->top, memory_order_relaxed);
+                        if (w < rTop) {
+                            sctx.hitYoungGen = true;
+                            if (!HelixRegion_IsPinned(wr)) {
+                                HelixRegion_SetCyclePinMask(
+                                    wr, HELIX_CYCLE_PIN_YOUNG);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (helixRootFilterSkipRegion(wr, filter, filterGroupId,
+                                              pinRegions, onObj != NULL)) {
+                    continue;
+                }
+                Object *target = HelixHeap_FindObjectContaining(heap, w);
+                if (target != NULL) {
+                    if (pinRegions) {
+                        uint32_t rIdx =
+                            HelixHeap_RegionIndex(heap, (uintptr_t)target);
+                        HelixRegion_SetCyclePinMask(
+                            &heap->regions[rIdx],
+                            HelixRoots_CyclePinMaskForFilter(filter));
+                    }
+                    if (onObj != NULL) {
+                        onObj(heap, target, userCtx);
+                    }
+                }
+            }
+        }
+    }
+
+    if (allowObjectTracer &&
+        UNLIKELY(Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
+        GC_ObjectTracerFn *trace =
+            atomic_load_explicit(&heap->objectTracer, memory_order_acquire);
+        if (trace != NULL) {
+            trace((void **)obj->fields, helix_scanSpecialConservativeRange,
+                  &sctx);
+        }
+    }
+
+    if (outScannedAnyRange != NULL)
+        *outScannedAnyRange = sctx.scannedAnyRange;
+    if (outHitYoungGen != NULL)
+        *outHitYoungGen = sctx.hitYoungGen;
+    if (outScannedBytes != NULL)
+        *outScannedBytes += sctx.scannedBytes;
+}
+
+void helix_scanObjectConservativeFields(
+    HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
+    bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,
+    HelixRootObjectCallback onObj, void *userCtx) {
+    helix_scanObjectConservativeFieldsEx(
+        heap, obj, HelixHeap_CommittedRegions(heap), pinRegions,
+        allowObjectTracer, skipAboveTams, filter, filterGroupId, onObj, userCtx,
+        NULL, NULL, NULL);
+}
+
+void helix_scanSpecialEntrySTW(HelixHeap *heap, HelixSpecialEntry *entry,
+                               uint32_t committed, bool pinRegions,
+                               HelixRootFilter filter, int32_t filterGroupId,
+                               HelixRootObjectCallback onObj, void *userCtx,
+                               uint64_t *outYoungSkipped,
+                               uint64_t *outScannedBytes,
+                               uint64_t *outDynamicTracers) {
+    Object *obj = entry->obj;
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+        return;
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+    if (rIdx >= committed)
+        return;
+    HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+        &heap->regions[rIdx].state, memory_order_relaxed);
+    if (HelixRegion_IsInactiveState(st))
+        return;
+    // All registered specialObjects (BlobArrays & ObjectTracer owners)
+    // publish their allocBitmap bit on registration/evacuation, enabling
+    // O(1) liveness validation without walking Young TLAB slices in STW.
+    if (!HelixBitmap_Test(&heap->allocBitmap,
+                          HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+        return;
+    }
+
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
+        return;
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    // BlobArrays use RTTI_ARRAY_SCAN_CONSERVATIVE (fixed size); only
+    // variable-depth ObjectTracer owners (e.g. VT SuspendedStacks, including
+    // cacheable-handle owners whose stack depth can grow on resume/suspend)
+    // carry RTTI_FLAG_HAS_OBJECT_TRACER.
+    if (outDynamicTracers != NULL &&
+        Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER)) {
+        (*outDynamicTracers)++;
+    }
+
+    if (helixIsCacheableObjectTracerOwner(rtti)) {
+        void *curHandle = (void *)atomic_load_explicit(
+            (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_acquire);
+        if (curHandle == NULL) {
+            // Resumed one-shot virtual thread: owns no suspended stacks and
+            // has no other mutable raw Ptr fields (verified by
+            // `helixIsCacheableObjectTracerOwner`).
+            entry->youngCleanHandle = NULL;
+            return;
+        }
+        // O(1) Young-clean skip for sleeping one-shot virtual threads: an
+        // immutable suspended stack confirmed free of ANY Young/Survivor
+        // pointers (pinned or unpinned) on a prior Init-Young STW cannot gain
+        // new Young/Survivor pointers while `fields[0] == curHandle`.
+        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions &&
+            onObj == NULL) {
+            if (entry->youngCleanHandle == curHandle) {
+                if (outYoungSkipped != NULL) {
+                    (*outYoungSkipped)++;
+                }
+                return;
+            }
+            bool scannedAny = false;
+            bool hitYoung = false;
+            helix_scanObjectConservativeFieldsEx(
+                heap, obj, committed, true, true, false, filter, filterGroupId,
+                NULL, NULL, &scannedAny, &hitYoung, outScannedBytes);
+            entry->youngCleanHandle =
+                (scannedAny && !hitYoung) ? curHandle : NULL;
+            return;
+        }
+    }
+
+    helix_scanObjectConservativeFieldsEx(heap, obj, committed, pinRegions, true,
+                                         false, filter, filterGroupId, onObj,
+                                         userCtx, NULL, NULL, outScannedBytes);
+}
+
+// Update moved specialObjects (e.g. virtual-thread SuspendedStacks evacuated
+// out of CSet) and prune dead unforwarded Young CSet entries BEFORE freeing
+// CSet regions at STW.
+void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
+                                           bool pruneUnforwarded) {
+    mutex_lock(&heap->specialObjectsLock);
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < heap->specialObjectCount; i++) {
+        HelixSpecialEntry entry = heap->specialObjects[i];
+        Object *obj = entry.obj;
+        if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+            continue;
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+        Object *resolved = NULL;
+        if (heap->csetTable[rIdx] == csetTag) {
+            uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+            if (HelixObject_IsForwardedWord(h)) {
+                resolved = HelixObject_ForwardedAddr(h);
+            } else if (!pruneUnforwarded ||
+                       HelixRegion_IsPinned(&heap->regions[rIdx])) {
+                resolved = obj;
+            }
+            // Else: unforwarded in unpinned CSet region being freed -> dead!
+        } else {
+            resolved = obj;
+        }
+        if (resolved != NULL && !helixIsResumedObjectTracerOwner(resolved)) {
+            entry.obj = resolved;
+            heap->specialObjects[writeIdx++] = entry;
+        }
+    }
+    heap->specialObjectCount = writeIdx;
+    HelixHeap_ShrinkSpecialObjectsLocked(heap);
+    mutex_unlock(&heap->specialObjectsLock);
+}
+
+// =============================================================================
+// Parallel STW Work-Stealing Root & Special-Object Scan
+// =============================================================================
+static inline MutatorThread *stealNextMutator(atomic_uintptr_t *cursor) {
+    uintptr_t cur = atomic_load_explicit(cursor, memory_order_relaxed);
+    while (cur != 0U) {
+        MutatorThread *t = (MutatorThread *)cur;
+        uintptr_t next = (uintptr_t)t->next;
+        if (atomic_compare_exchange_weak_explicit(cursor, &cur, next,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+            return t;
+        }
+    }
+    return NULL;
+}
+
+static inline HelixRootNode *stealNextCustomRoot(atomic_uintptr_t *cursor) {
+    uintptr_t cur = atomic_load_explicit(cursor, memory_order_relaxed);
+    while (cur != 0U) {
+        HelixRootNode *node = (HelixRootNode *)cur;
+        uintptr_t next = (uintptr_t)node->next;
+        if (atomic_compare_exchange_weak_explicit(cursor, &cur, next,
+                                                  memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+            return node;
+        }
+    }
+    return NULL;
+}
+
+void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
+    HelixStwRootScanState *st = (HelixStwRootScanState *)atomic_load_explicit(
+        &heap->stwRootScanState, memory_order_acquire);
+    if (st == NULL) {
+        return;
+    }
+
+    HelixLocalStack markStack;
+    HelixLocalStack markYoungStack;
+    HelixLocalSpanQueue markSpans;
+    OldMarkRootCtx markRootCtx = {&markStack, &markYoungStack, &markSpans};
+    HelixLocalStack rawYoungStack;
+    HelixLocalStack *rawYoungPtr = NULL;
+    HelixRootObjectCallback onRoot = NULL;
+    void *userCtx = NULL;
+
+    if (st->isOldMarkMode) {
+        HelixLocalStack_Init(&markStack, &heap->oldMarkQueue);
+        HelixLocalStack_Init(&markYoungStack, &heap->oldMarkYoungQueue);
+        HelixLocalSpanQueue_Init(&markSpans, &heap->oldSpanQueue);
+        onRoot = helix_oldMarkRootCallback;
+        userCtx = &markRootCtx;
+        if (st->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
+            HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
+            rawYoungPtr = &rawYoungStack;
+        }
+    }
+
+    HelixRootScanCtx ctx = {heap,
+                            st->committed,
+                            st->pinRegions,
+                            st->filter,
+                            st->filterGroupId,
+                            onRoot,
+                            userCtx,
+                            rawYoungPtr,
+                            st->useYoungBits,
+                            st->youngBits,
+                            0ULL};
+
+    uint64_t localWorkUnits = 0ULL;
+    // 1. Steal mutator thread stacks & registers lock-free (zero malloc).
+    MutatorThread *thread;
+    while ((thread = stealNextMutator(&st->mutatorCursor)) != NULL) {
+        HelixRoots_ScanThreadStack(&ctx, thread);
+        localWorkUnits++;
+    }
+
+    // 2. Steal custom root ranges lock-free (coordinator holds
+    // customRoots.lock). Weight custom roots by scanned byte span (8 KiB/unit,
+    // matching mutator stack scale) so hundreds of tiny 8-byte global
+    // singletons do not distort workIF.
+    size_t localCustomBytes = 0U;
+    HelixRootNode *rootNode;
+    while ((rootNode = stealNextCustomRoot(&st->customRootCursor)) != NULL) {
+        if (rootNode->high > rootNode->low) {
+            size_t bytes = (uintptr_t)rootNode->high - (uintptr_t)rootNode->low;
+            size_t words = bytes / sizeof(word_t);
+            HelixRoots_ScanConservativeRange(&ctx, (word_t **)rootNode->low,
+                                             words, sizeof(word_t));
+            localCustomBytes += bytes;
+        }
+    }
+    if (localCustomBytes > 0U) {
+        localWorkUnits += (uint64_t)((localCustomBytes + 8191U) / 8192U);
+    }
+
+    // 3. Steal specialObjects (BlobArrays & SuspendedStacks VT stacks) in
+    //    disjoint batches of 16 (coordinator holds specialObjectsLock).
+    uint64_t localYoungSkipped = 0ULL;
+    uint64_t localDynamicTracers = 0ULL;
+    if (st->scanSpecials) {
+        for (;;) {
+            size_t start = atomic_fetch_add_explicit(&st->specialCursor,
+                                                     HELIX_STW_SPECIAL_BATCH,
+                                                     memory_order_relaxed);
+            if (start >= st->specialCount) {
+                break;
+            }
+            size_t end = start + HELIX_STW_SPECIAL_BATCH;
+            if (end > st->specialCount) {
+                end = st->specialCount;
+            }
+            uint64_t bytesBefore = ctx.scannedBytes;
+            for (size_t i = start; i < end; i++) {
+                if (i + 4U < end && heap->specialObjects[i + 4U].obj != NULL) {
+                    HelixSwar_PrefetchReadNT(heap->specialObjects[i + 4U].obj);
+                }
+                helix_scanSpecialEntrySTW(
+                    heap, &heap->specialObjects[i], st->committed,
+                    st->pinRegions, st->filter, st->filterGroupId, NULL, NULL,
+                    &localYoungSkipped, &ctx.scannedBytes,
+                    &localDynamicTracers);
+            }
+            uint64_t batchBytes = ctx.scannedBytes - bytesBefore;
+            // Weight specialObjects batches by actual scanned bytes (4
+            // KiB/unit, floor 1/batch) so ~600 tiny BlobArrays (~4 KiB total)
+            // do not inflate workIF while 4+ KiB VT stacks still credit >= 1
+            // unit each.
+            uint64_t byteUnits = batchBytes / HELIX_STW_SPECIAL_EST_BYTES;
+            localWorkUnits += byteUnits > 0ULL ? byteUnits : 1ULL;
+        }
+    }
+
+    // 4. Coordinator-only GCHooks dynamic root scan (waiting coroutine stacks).
+    if (workerId == HELIX_WORKER_ID_COORDINATOR ||
+        workerId == HELIX_WORKER_ID_FALLBACK) {
+        GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
+    }
+
+    if (localYoungSkipped > 0ULL) {
+        atomic_fetch_add_explicit(&st->specialYoungSkipped, localYoungSkipped,
+                                  memory_order_relaxed);
+    }
+    if (localDynamicTracers > 0ULL) {
+        atomic_fetch_add_explicit(&st->dynamicTracerCount, localDynamicTracers,
+                                  memory_order_relaxed);
+    }
+    if (ctx.scannedBytes > 0ULL) {
+        atomic_fetch_add_explicit(&st->totalScannedBytes, ctx.scannedBytes,
+                                  memory_order_relaxed);
+    }
+    if (st->isOldMarkMode) {
+        HelixLocalStack_Flush(&markStack);
+        HelixLocalStack_Flush(&markYoungStack);
+        HelixLocalSpanQueue_Flush(&markSpans);
+        if (rawYoungPtr != NULL) {
+            HelixLocalStack_Flush(rawYoungPtr);
+        }
+    }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localWorkUnits,
+                                  ctx.scannedBytes, 0ULL);
+}
+
+static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
+                                   bool scanSpecials, bool isOldMarkMode,
+                                   HelixRootFilter filter,
+                                   int32_t filterGroupId,
+                                   bool useChasingThreads) {
+    atomic_thread_fence(memory_order_seq_cst);
+    // Prime stackOverflowGuards.h's TU-local non-atomic `stackGuardPages()`
+    // static cache inside HelixRoots.c (where HelixRoots_ScanThreadStack runs)
+    // once on the coordinator before waking parallel STW workers.
+    HelixRoots_PrimeStackGuardCache();
+
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
+    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
+                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
+    if (useYoungBits) {
+        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBits);
+    }
+
+    size_t mutatorCount = 0U;
+    HelixMutatorThreads_ForEach(t) {
+        (void)t;
+        mutatorCount++;
+    }
+
+    mutex_lock(&heap->customRoots.lock);
+    size_t customCount = 0U;
+    size_t customBytes = 0U;
+    for (HelixRootNode *it = heap->customRoots.head; it != NULL;
+         it = it->next) {
+        customCount++;
+        if (it->high > it->low) {
+            customBytes += (uintptr_t)it->high - (uintptr_t)it->low;
+        }
+    }
+    if (scanSpecials) {
+        mutex_lock(&heap->specialObjectsLock);
+    }
+    size_t specialCount = scanSpecials ? heap->specialObjectCount : 0U;
+
+    HelixStwRootScanState st;
+    st.committed = committed;
+    st.pinRegions = pinRegions;
+    st.scanSpecials = scanSpecials;
+    st.isOldMarkMode = isOldMarkMode;
+    st.filter = filter;
+    st.filterGroupId = filterGroupId;
+    st.useYoungBits = useYoungBits;
+    st.youngBits = useYoungBits ? youngBits : NULL;
+    atomic_init(&st.mutatorCursor, (uintptr_t)helixMutatorThreads);
+    atomic_init(&st.customRootCursor, (uintptr_t)heap->customRoots.head);
+    atomic_init(&st.specialCursor, 0U);
+    st.specialCount = specialCount;
+    atomic_init(&st.specialYoungSkipped, 0ULL);
+    atomic_init(&st.totalScannedBytes, 0ULL);
+    atomic_init(&st.dynamicTracerCount, 0ULL);
+
+    size_t specialBatches =
+        scanSpecials ? ((specialCount + HELIX_STW_SPECIAL_BATCH - 1U) /
+                        HELIX_STW_SPECIAL_BATCH)
+                     : 0U;
+    // Self-calibrating Roofline STW wakeup gate: 1 worker scans ~128 KiB of
+    // root slots in ~30-40 us (matching OS condvar wakeup latency).
+    // - When `specialObjects` has not changed since the last calibrated scan
+    //   (`lastStwRootScanBytes > 0` — eagerly reset to 0 on any registration/
+    //   re-registration, on any dynamic ObjectTracer owner, and on Full STW),
+    //   use measured scanned bytes so hundreds of tiny fixed-size BlobArrays
+    //   stay single-threaded.
+    // - Otherwise fall back immediately to the conservative 4 KiB/special
+    //   estimate for immediate multi-core fanout with zero 1-cycle lag.
+    size_t baseBytes = mutatorCount * HELIX_STW_MUTATOR_EST_BYTES + customBytes;
+    size_t prevScanBytes =
+        atomic_load_explicit(&heap->lastStwRootScanBytes, memory_order_relaxed);
+    size_t prevSpecialCount =
+        atomic_load_explicit(&heap->lastStwSpecialCount, memory_order_relaxed);
+    size_t prevMutatorCount =
+        atomic_load_explicit(&heap->lastStwMutatorCount, memory_order_relaxed);
+    size_t estScanBytes;
+    if (scanSpecials && prevScanBytes > 0U &&
+        specialCount <= prevSpecialCount &&
+        mutatorCount <= prevMutatorCount + 4U) {
+        estScanBytes = baseBytes > prevScanBytes ? baseBytes : prevScanBytes;
+    } else {
+        estScanBytes = baseBytes + specialCount * HELIX_STW_SPECIAL_EST_BYTES;
+    }
+    size_t workUnits = (estScanBytes + HELIX_STW_ROOT_WAKEUP_BYTES - 1U) /
+                       HELIX_STW_ROOT_WAKEUP_BYTES;
+    size_t maxStealable = mutatorCount + specialBatches + customCount;
+    if (workUnits > maxStealable) {
+        workUnits = maxStealable;
+    }
+    if (workUnits == 0U && maxStealable > 0U) {
+        workUnits = 1U;
+    }
+
+    atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
+                          memory_order_release);
+    HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_SCAN_ROOTS, workUnits,
+                                 useChasingThreads);
+    atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_release);
+
+    if (scanSpecials) {
+        uint64_t skippedNow =
+            atomic_load_explicit(&st.specialYoungSkipped, memory_order_relaxed);
+        uint64_t dynamicTracersNow =
+            atomic_load_explicit(&st.dynamicTracerCount, memory_order_relaxed);
+        uint64_t measuredBytes =
+            atomic_load_explicit(&st.totalScannedBytes, memory_order_relaxed);
+        // Only calibrate from unskipped scans containing fixed-size specials
+        // (no variable-depth ObjectTracer / VT stacks) on full/young-only
+        // filters so neither VT Epoch Young-clean-skip nor mid-cycle VT stack
+        // depth growth can under-provision a subsequent STW root scan.
+        if (dynamicTracersNow > 0ULL) {
+            atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwSpecialCount, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwMutatorCount, 0U,
+                                  memory_order_relaxed);
+        } else if (skippedNow == 0ULL && measuredBytes > 0ULL &&
+                   filterGroupId < 0 &&
+                   (filter == HELIX_ROOT_FILTER_ALL ||
+                    filter == HELIX_ROOT_FILTER_YOUNG_ONLY)) {
+            atomic_store_explicit(&heap->lastStwRootScanBytes,
+                                  (size_t)measuredBytes, memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwSpecialCount, specialCount,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwMutatorCount, mutatorCount,
+                                  memory_order_relaxed);
+        }
+        if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+            atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, skippedNow,
+                                  memory_order_release);
+        }
+        mutex_unlock(&heap->specialObjectsLock);
+    }
+    mutex_unlock(&heap->customRoots.lock);
+}
+
+void HelixRoots_ScanAllAndSpecialsSTW(HelixHeap *heap, bool pinRegions,
+                                      HelixRootFilter filter,
+                                      int32_t filterGroupId) {
+    runStwRootScanParallel(heap, pinRegions, /*scanSpecials=*/true,
+                           /*isOldMarkMode=*/false, filter, filterGroupId,
+                           false);
+}
+
+void HelixRoots_ScanOldMarkRootsSTW(HelixHeap *heap, bool pinRegions,
+                                    HelixRootFilter filter,
+                                    bool useChasingThreads) {
+    runStwRootScanParallel(heap, pinRegions, /*scanSpecials=*/false,
+                           /*isOldMarkMode=*/true, filter, -1,
+                           useChasingThreads);
+}
+
+#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

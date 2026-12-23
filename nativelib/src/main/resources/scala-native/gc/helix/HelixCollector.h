@@ -37,6 +37,12 @@
 Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab);
+// Fast path for callers that already hold a verified live object start (e.g.
+// mutator LVB slow paths loading from live objects), bypassing slice-walk
+// allocBitmap verification on HELIX_BM_ANCHORS_ONLY Young CSet regions.
+Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
+                                              HelixAllocBuffer *youngPlab,
+                                              HelixAllocBuffer *oldPlab);
 
 // Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.
@@ -61,9 +67,13 @@ bool HelixCollector_CollectFullSTW(HelixHeap *heap, bool callerIsMutator,
                                    bool clearSoftRefs);
 
 // Deduplicated OOM fallback Full STW GC: skips redundant back-to-back STW Full
-// GCs when a sibling stalled mutator already ran one and freed regions.
+// GCs when a sibling stalled mutator or concurrent Young/Old GC already freed
+// enough regions (or published usable recycled gaps) for `minRegionsNeeded`.
 bool HelixCollector_CollectFullSTWOnOOM(HelixHeap *heap,
                                         uint64_t expectedFullGcCount);
+bool HelixCollector_CollectFullSTWOnOOMForSpan(HelixHeap *heap,
+                                               uint64_t expectedFullGcCount,
+                                               uint32_t minRegionsNeeded);
 
 // Unified collection entry point (e.g. System.gc() or allocation pressure).
 void HelixCollector_CollectExplicit(HelixHeap *heap);

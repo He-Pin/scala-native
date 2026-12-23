@@ -3,19 +3,23 @@
 // =============================================================================
 // Mirrors exact C11 atomic memory orders from:
 //   nativelib/src/main/resources/scala-native/gc/helix/HelixSynchronizer.c
-//     - waitForResumption()       (:578-592)
-//     - HelixSynchronizer_Release (:914-968)
+//     - Synchronizer_yield()      (bounded acquire spin bypass before sleep)
+//     - waitForResumption()       (Linux FUTEX_WAIT_PRIVATE epoch handshake)
+//     - HelixSynchronizer_Release (STW publish + FUTEX_WAKE_PRIVATE)
 //
 // Models Linux kernel `FUTEX_WAIT_PRIVATE(&g_helixResumeEpoch, epoch)` and
 // `FUTEX_WAKE_PRIVATE(&g_helixResumeEpoch, INT_MAX)` using a faithful kernel
 // hash-bucket mutex (`futexBucketLock`).
 //
-// Proves under exhaustive RC11 weak-memory DPOR across 2 mutators + 1 GC
-// coordinator:
+// Proves under exhaustive RC11 & ARMv8 weak-memory DPOR across 2 mutators +
+// 1 GC coordinator:
 //   1. Zero lost wakeups: no mutator ever remains parked after STW release.
-//   2. Self-test (`-DHELIX_GENMC_BROKEN_MODEL=1`) drops `seq_cst` on
-//      `g_helixResumeWaiters` / `g_helixResumeEpoch`; GenMC RC11 MUST catch
-//      the lost wakeup!
+//   2. STW publication visibility (`stwPayload == 0xDEADBEEFULL`, non-atomic)
+//      with ZERO data races on BOTH the pre-futex bounded spin bypass path AND
+//      the futex sleep/EAGAIN path.
+//   3. Self-test (`-DHELIX_GENMC_BROKEN_MODEL=1`) drops `seq_cst` on
+//      `g_helixResumeWaiters` / `g_helixResumeEpoch`; GenMC RC11/ARMv8 MUST
+//      catch the lost wakeup!
 // =============================================================================
 
 #include <assert.h>
@@ -37,6 +41,9 @@
 static _Atomic(bool) stopThreads = true;
 static _Atomic(uint32_t) g_helixResumeEpoch = 0U;
 static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
+// Non-atomic metadata published inside STW before releasing mutators (e.g.,
+// armed csetTable / swapped cardTable).
+static uint64_t stwPayload = 0ULL;
 
 // Faithful model of Linux kernel futex hash-bucket lock + wait queue state.
 static pthread_mutex_t futexBucketLock = PTHREAD_MUTEX_INITIALIZER;
@@ -66,8 +73,16 @@ static void kernelFutexWakeAll(void) {
 
 static void *mutatorWaiter(void *arg) {
     int tid = *(int *)arg;
-    // Exact mirror of `waitForResumption()` one-shot check
-    // (`HelixSynchronizer.c:579-592`):
+    // Bounded pre-sleep spin in `Synchronizer_yield()`: if STW releases during
+    // spin, bypass `g_helixResumeWaiters` and futex entirely; acquire load of
+    // `stopThreads == false` must still observe non-atomic `stwPayload`.
+    for (int spin = 0; spin < 2; spin++) {
+        if (!atomic_load_explicit(&stopThreads, memory_order_acquire)) {
+            assert(stwPayload == 0xDEADBEEFULL);
+            return NULL;
+        }
+    }
+    // Exact mirror of `waitForResumption()` one-shot check:
     if (atomic_load_explicit(&stopThreads, memory_order_acquire)) {
         uint32_t epoch = atomic_load_explicit(&g_helixResumeEpoch, EPOCH_ORDER);
         atomic_fetch_add_explicit(&g_helixResumeWaiters, 1U, WAITER_ORDER);
@@ -90,15 +105,18 @@ static void *mutatorWaiter(void *arg) {
                 assert(
                     !atomic_load_explicit(&stopThreads, memory_order_acquire));
             }
+            assert(stwPayload == 0xDEADBEEFULL);
         }
+    } else {
+        assert(stwPayload == 0xDEADBEEFULL);
     }
     return NULL;
 }
 
 static void *gcReleaser(void *arg) {
     (void)arg;
-    // Exact mirror of `HelixSynchronizer_Release()`
-    // (`HelixSynchronizer.c:914-968`):
+    // Exact mirror of STW metadata publication + `HelixSynchronizer_Release()`:
+    stwPayload = 0xDEADBEEFULL;
     atomic_store_explicit(&stopThreads, false, memory_order_release);
     atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, EPOCH_ORDER);
     uint32_t deferredFutexWaiters =

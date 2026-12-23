@@ -170,6 +170,8 @@ DELTA_AXIOM_OUT="$(
 #print axioms HelixDeltaDemotion.delta_demotion_reachable_safe
 #print axioms HelixDeltaDemotion.delta_demotion_full_witness
 #print axioms HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness
+#print axioms HelixDeltaDemotion.delta_demotion_young_promo_witness
+#print axioms HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1
 EOF
 )"
 echo "$DELTA_AXIOM_OUT"
