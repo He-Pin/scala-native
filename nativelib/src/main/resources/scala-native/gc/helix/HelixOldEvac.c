@@ -40,25 +40,24 @@ void helix_workerOldWeakProc(HelixHeap *heap) {
                 continue;
             if (!HelixCollector_IsObjectLiveAfterOldMark(heap, refObj))
                 continue;
-            _Atomic(uintptr_t) *refSlot = HelixObject_ReferentSlot(refObj);
-            uintptr_t val = atomic_load_explicit(refSlot, memory_order_acquire);
+            void *refSlot = HelixObject_ReferentSlot(refObj);
+            uintptr_t val =
+                HelixSlot_Load(refSlot, false, memory_order_acquire);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
             Object *target = HelixObject_ResolveForwarded((Object *)val);
             if (!HelixCollector_IsObjectLiveAfterOldMark(heap, target)) {
-                uintptr_t expected = val;
-                if (atomic_compare_exchange_strong_explicit(
-                        refSlot, &expected, 0, memory_order_release,
-                        memory_order_relaxed)) {
+                if (HelixSlot_CasStrong(refSlot, false, val, 0,
+                                        memory_order_release,
+                                        memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
                 }
             } else {
                 if (target != (Object *)val) {
-                    uintptr_t expected = val;
-                    atomic_compare_exchange_strong_explicit(
-                        refSlot, &expected, (uintptr_t)target,
-                        memory_order_release, memory_order_relaxed);
+                    HelixSlot_CasStrong(refSlot, false, val, (uintptr_t)target,
+                                        memory_order_release,
+                                        memory_order_relaxed);
                 }
                 // Record cross-region Weak/Soft/Phantom referent in CRDT so
                 // Phase 3 Group RSet includes it for Phase 4 reference
@@ -279,10 +278,10 @@ static inline void oldGroupLateCtxDestroy(OldGroupLateCopyCtx *ctx) {
     ctx->cap = 256;
 }
 
-static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+static void updateOldGroupSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
                                       Object *owner, void *rawCtx) {
     (void)owner;
-    uintptr_t val = atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
     OldGroupUpdateCtx *uctx = (OldGroupUpdateCtx *)rawCtx;
@@ -315,10 +314,8 @@ static void updateOldGroupSlotVisitor(HelixHeap *heap, _Atomic(uintptr_t) *slot,
         oldGroupLateCtxPush(uctx->lateCtx, resolved);
     }
     if (resolved != (Object *)val) {
-        uintptr_t expected = val;
-        atomic_compare_exchange_strong_explicit(
-            slot, &expected, (uintptr_t)resolved, memory_order_release,
-            memory_order_relaxed);
+        HelixSlot_CasStrong(slot, isWide, val, (uintptr_t)resolved,
+                            memory_order_release, memory_order_relaxed);
     }
 }
 

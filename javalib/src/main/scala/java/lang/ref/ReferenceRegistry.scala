@@ -9,7 +9,8 @@ import scala.scalanative.annotation.alwaysinline
 import scala.scalanative.libc.stdatomic._
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics.{
-  classFieldRawPtr, loadObject, stackalloc => rawStackalloc, storeObject
+  castObjectToRawPtr, castRawPtrToObject, classFieldRawPtr, loadRawPtr,
+  stackalloc => rawStackalloc, storeRawPtr
 }
 import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.runtime.{RawPtr, fromRawPtr}
@@ -38,7 +39,7 @@ private[java] object ReferenceRegistry {
 
   // Raw memory, a Tag would call ClassTag.apply, which creates a WeakReference
   @alwaysinline private def loadHead(slot: RawPtr): Reference[_] =
-    loadObject(slot).asInstanceOf[Reference[_]]
+    castRawPtrToObject(loadRawPtr(slot)).asInstanceOf[Reference[_]]
 
   // Last reference kept by the scan, written by the single scanning thread
   private var scanLast: Reference[_] = _
@@ -102,8 +103,12 @@ private[java] object ReferenceRegistry {
     val headPtr = refsHeadPtr
 
     // Detach current refs linked-list to allow for unsynchronized updated
-    storeObject(detachedHeadSlot, refsHead)
-    while (!atomic_compare_exchange_strong(headPtr, detachedHeadPtr, null)) {}
+    storeRawPtr(detachedHeadSlot, castObjectToRawPtr(refsHead))
+    while (!atomic_compare_exchange_strong_ref(
+          headPtr,
+          detachedHeadPtr,
+          null
+        )) {}
 
     val detachedHead = loadHead(detachedHeadSlot)
     val newHead = enqueueCollectedReferences(detachedHead, detachedHead, null)
@@ -113,10 +118,10 @@ private[java] object ReferenceRegistry {
     // Reattach the refs list to the possibly updated head
     if (newHead ne null) {
       assert(newLast ne null)
-      storeObject(detachedHeadSlot, refsHead)
+      storeRawPtr(detachedHeadSlot, castObjectToRawPtr(refsHead))
       while ({
         newLast.nextReference = loadHead(detachedHeadSlot)
-        !atomic_compare_exchange_strong(headPtr, detachedHeadPtr, newHead)
+        !atomic_compare_exchange_strong_ref(headPtr, detachedHeadPtr, newHead)
       }) {}
     }
   }
@@ -180,8 +185,8 @@ private[java] object ReferenceRegistry {
     if (LinktimeInfo.isWeakReferenceSupported) {
       assert(ref.nextReference == null)
       val prevHeadSlot = rawStackalloc[RawPtr]()
-      storeObject(prevHeadSlot, null)
-      while (!atomic_compare_exchange_weak(
+      storeRawPtr(prevHeadSlot, null)
+      while (!atomic_compare_exchange_weak_ref(
             refsHeadPtr,
             fromRawPtr[Reference[_]](prevHeadSlot),
             ref

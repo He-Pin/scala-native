@@ -207,6 +207,48 @@ static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
 #endif
 }
 
+// 4-wide 32-bit compressed reference filter: returns a 4-bit mask where bit `k`
+// is 1 iff `HELIX_COMPRESSED_HEAP_MIN_ENC <= vals[k] <
+// HELIX_COMPRESSED_STATIC_TAG` (i.e. non-null GC heap reference). Runs in a
+// single 128-bit NEON / SSE2 register with zero base/size loads (2x fewer DRAM
+// cache lines than wide 64-bit Object[] marking).
+static inline uint32_t HelixSimd_InHeapMask4Compressed(const uint32_t vals[4]) {
+    const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+    const uint32_t limit =
+        HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+#if defined(HELIX_SIMD_NEON)
+    uint32x4_t v = vld1q_u32(vals);
+    uint32x4_t base = vdupq_n_u32(minEnc);
+    uint32x4_t lim = vdupq_n_u32(limit);
+    uint32x4_t m = vcltq_u32(vsubq_u32(v, base), lim);
+    if (vmaxvq_u32(m) == 0U) {
+        return 0U;
+    }
+    static const uint32_t kLaneBits[4] = {1U, 2U, 4U, 8U};
+    return vaddvq_u32(vandq_u32(m, vld1q_u32(kLaneBits)));
+#elif defined(HELIX_SIMD_AVX2) || defined(HELIX_SIMD_SSE2)
+    __m128i v = _mm_loadu_si128((const __m128i *)vals);
+    const uint32_t signBit = 0x80000000U;
+    __m128i base = _mm_set1_epi32((int)minEnc);
+    __m128i signV = _mm_set1_epi32((int)signBit);
+    __m128i limV = _mm_set1_epi32((int)(limit ^ signBit));
+    __m128i diff = _mm_xor_si128(_mm_sub_epi32(v, base), signV);
+    __m128i cmp = _mm_cmpgt_epi32(limV, diff);
+    return (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(cmp));
+#else
+    uint32_t mask = 0U;
+    if ((vals[0] - minEnc) < limit)
+        mask |= 1U;
+    if ((vals[1] - minEnc) < limit)
+        mask |= 2U;
+    if ((vals[2] - minEnc) < limit)
+        mask |= 4U;
+    if ((vals[3] - minEnc) < limit)
+        mask |= 8U;
+    return mask;
+#endif
+}
+
 // 8-wide full cache-line (64-byte) conservative stack/slot filter: returns an
 // 8-bit mask where bit `k` is 1 iff `(vals[k] - heapBase) < heapSize`.
 // Rejects clean stack cache lines (the 90%+ common case of return addresses,

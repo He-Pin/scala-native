@@ -1807,13 +1807,13 @@ HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
     // region, and resolve any prior forwarding word afterward.
     volatile Object *pinnedSrc = (Object *)srcObj;
     ArrayHeader *arr = (ArrayHeader *)HelixHeap_AllocArraySlow(
-        arrcls, newLen, sizeof(uintptr_t));
+        arrcls, newLen, sizeof(HelixRef_t));
     if (copyLen > 0) {
         Object *resolvedSrc =
             HelixObject_ResolveForwarded((Object *)(uintptr_t)pinnedSrc);
-        uintptr_t *dstSlots = (uintptr_t *)(arr + 1);
-        const uintptr_t *srcSlots =
-            (const uintptr_t *)((const ArrayHeader *)resolvedSrc + 1) + srcPos;
+        HelixRef_t *dstSlots = (HelixRef_t *)(arr + 1);
+        const HelixRef_t *srcSlots =
+            (const HelixRef_t *)((const ArrayHeader *)resolvedSrc + 1) + srcPos;
         uint8_t evacActive = atomic_load_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_state.evacActive,
             memory_order_relaxed);

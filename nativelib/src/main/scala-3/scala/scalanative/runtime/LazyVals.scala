@@ -60,8 +60,8 @@ private object LazyVals {
     if (isMultithreadingEnabled) {
       // multi-threaded
       val expected = stackalloc[RawPtr]()
-      storeObject(expected, exp)
-      atomic_compare_exchange_intptr(objPtr, expected, castObjectToRawPtr(n))
+      storeRawPtr(expected, castObjectToRawPtr(exp))
+      atomic_compare_exchange_ref(objPtr, expected, castObjectToRawPtr(n))
     } else {
       if (loadObject(objPtr) ne exp) false
       else {

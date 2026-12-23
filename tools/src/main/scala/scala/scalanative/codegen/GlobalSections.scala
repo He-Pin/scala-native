@@ -17,7 +17,12 @@ private[codegen] object GlobalSections {
       used: Boolean = false,
       // Entries are only reached through the section, never by name: keeps
       // them out of the symbol table
-      anonymous: Boolean = false
+      anonymous: Boolean = false,
+      // True for sections holding statically allocated managed objects
+      // (strings, RTTIs, constant modules/lambdas) that must obey compressed
+      // reference alignment (e.g. 16B under Shift=4). Pointer-list sections
+      // (ClassList, StringList) stay pointer-aligned.
+      holdsStaticObjects: Boolean = false
   ) {
     require(
       machOName.length <= 16,
@@ -33,12 +38,14 @@ private[codegen] object GlobalSections {
   val Strings = Section(
     name = "sn_strings",
     machOName = "__sn_strings",
-    coffName = ".snstr"
+    coffName = ".snstr",
+    holdsStaticObjects = true
   )
   val ClassInfo = Section(
     name = "sn_classinfo",
     machOName = "__sn_classinfo",
-    coffName = ".sncls"
+    coffName = ".sncls",
+    holdsStaticObjects = true
   )
   // A pointer to the RTTI of every class and trait
   val ClassList = Section(
@@ -59,7 +66,8 @@ private[codegen] object GlobalSections {
   val GlobalObjects = Section(
     name = "sn_global_objects",
     machOName = "__sn_globals",
-    coffName = ".snglob"
+    coffName = ".snglob",
+    holdsStaticObjects = true
   )
 }
 

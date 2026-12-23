@@ -499,9 +499,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     while ((rootNode = stealNextCustomRoot(&st->customRootCursor)) != NULL) {
         if (rootNode->high > rootNode->low) {
             size_t bytes = (uintptr_t)rootNode->high - (uintptr_t)rootNode->low;
-            size_t words = bytes / sizeof(word_t);
-            HelixRoots_ScanConservativeRange(&ctx, (word_t **)rootNode->low,
-                                             words, sizeof(word_t));
+            HelixRoots_ScanCustomRootRange(&ctx, rootNode->low, rootNode->high);
             localCustomBytes += bytes;
         }
     }

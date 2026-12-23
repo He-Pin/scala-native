@@ -1003,9 +1003,9 @@ private[scalanative] object Lower {
         allowHelixFinalCache: Boolean = true
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       val nir.Op.Fieldload(ty, obj, name) = op
-      val field = name match {
-        case FieldRef(_, field) => field
-        case _                  =>
+      val (ownerCls, field) = name match {
+        case FieldRef(cls: Class, field) => (cls, field)
+        case _                           =>
           throw new LinkingException(s"Metadata for field '$name' not found")
       }
 
@@ -1034,7 +1034,12 @@ private[scalanative] object Lower {
           }) buf.fence(nir.MemoryOrder.Acquire)
 
       val elem = genFieldElemOp(buf, genVal(buf, obj), name)
-      genLoadOp(buf, n, nir.Op.Load(ty, elem, Some(memoryOrder)))
+      genLoadOp(
+        buf,
+        n,
+        nir.Op.Load(ty, elem, Some(memoryOrder)),
+        isWideRefSlot = meta.usesWideRefFields(ownerCls.name)
+      )
       helixLowering.recordFinalFieldLoad(objCanon, name, n, ty)
     }
 
@@ -1044,9 +1049,9 @@ private[scalanative] object Lower {
         op: nir.Op.Fieldstore
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId) = {
       val nir.Op.Fieldstore(ty, obj, name, value) = op
-      val field = name match {
-        case FieldRef(_, field) => field
-        case _                  =>
+      val (ownerCls, field) = name match {
+        case FieldRef(cls: Class, field) => (cls, field)
+        case _                           =>
           throw new LinkingException(s"Metadata for field '$name' not found")
       }
 
@@ -1061,6 +1066,7 @@ private[scalanative] object Lower {
         buf,
         n,
         nir.Op.Store(ty, elem, value, Some(memoryOrder)),
+        isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
         helixGuaranteedInHeap = hints.guaranteedInHeap
@@ -1082,7 +1088,8 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Load,
-        isHeapOrGlobal: Boolean = true
+        isHeapOrGlobal: Boolean = true,
+        isWideRefSlot: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized load(bool) into load(byte)
@@ -1093,7 +1100,8 @@ private[scalanative] object Lower {
             buf,
             valueAsByte,
             nir.Op.Load(nir.Type.Byte, ptr, memoryOrder),
-            isHeapOrGlobal = isHeapOrGlobal
+            isHeapOrGlobal = isHeapOrGlobal,
+            isWideRefSlot = isWideRefSlot
           )
           genConvOp(
             buf,
@@ -1122,6 +1130,7 @@ private[scalanative] object Lower {
               slotPtr,
               memoryOrder,
               isHeapOrGlobal,
+              isWideRefSlot,
               currentDefn.get.name,
               copyOrNamedValue,
               unwind
@@ -1135,6 +1144,7 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Store,
         isHeapOrGlobal: Boolean = true,
+        isWideRefSlot: Boolean = false,
         elideHelixSatb: Boolean = false,
         elideHelixCardMark: Boolean = false,
         helixGuaranteedInHeap: Boolean = false
@@ -1159,6 +1169,7 @@ private[scalanative] object Lower {
               memoryOrder
             ),
             isHeapOrGlobal = isHeapOrGlobal,
+            isWideRefSlot = isWideRefSlot,
             elideHelixSatb = elideHelixSatb,
             elideHelixCardMark = elideHelixCardMark,
             helixGuaranteedInHeap = helixGuaranteedInHeap
@@ -1184,6 +1195,7 @@ private[scalanative] object Lower {
               storeVal,
               memoryOrder,
               isHeapOrGlobal,
+              isWideRefSlot,
               elideHelixSatb,
               elideHelixCardMark,
               helixGuaranteedInHeap,
@@ -2413,9 +2425,15 @@ private[scalanative] object Lower {
     private def arrayMemoryLayout(
         ty: nir.Type,
         length: Int = 0
-    ): nir.Type.StructValue = nir.Type.StructValue(
-      Seq(ArrayHeader.layout, nir.Type.ArrayValue(ty, length))
-    )
+    ): nir.Type.StructValue = {
+      val elemTy =
+        if (meta.usesCompressedRefs && CompressedReferences.isCompressedFieldType(ty))
+          nir.Type.Int
+        else ty
+      nir.Type.StructValue(
+        Seq(ArrayHeader.layout, nir.Type.ArrayValue(elemTy, length))
+      )
+    }
     private def arrayValuePath(idx: nir.Val) = Seq(zero, one, idx)
 
     def genArrayloadOp(

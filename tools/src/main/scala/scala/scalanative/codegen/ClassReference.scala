@@ -136,17 +136,82 @@ private[codegen] final class ClassBase(implicit meta: Metadata) {
       wellKnown ++ constantModules ++ lambdas
     }
 
-  lazy val layout: nir.Type.StructValue =
-    nir.Type.StructValue(nir.Type.Long +: members.map(meta.rtti(_).struct))
+  private val memberAlign: Int = math.max(8, meta.compressedRefAlignBytes)
 
-  lazy val value: nir.Val.StructValue =
-    nir.Val.StructValue(nir.Val.Long(0L) +: members.map(meta.rtti(_).value))
+  // Must depend ONLY on `rtti.struct` (never `rtti.value`): `rtti.value`
+  // calls `classBase.headerWord` -> `offsets` -> `layout`, so forcing
+  // `rtti.value` while initializing `layout`/`offsets` would deadlock on
+  // Scala 3's `lazy val` monitor.
+  private lazy val memberPadding: Seq[Int] =
+    if (memberAlign <= 8) Seq.fill(members.size)(0)
+    else
+      members.map { cls =>
+        val rem =
+          (MemoryLayout.sizeOf(meta.rtti(cls).struct) % memberAlign).toInt
+        if (rem == 0) 0 else memberAlign - rem
+      }
+
+  private lazy val (layoutTys, memberFieldIndices) = {
+    val tysBuf = Seq.newBuilder[nir.Type]
+    val idxBuf = Seq.newBuilder[Int]
+    // Leading zero sentinel: 8 bytes normally, 16 bytes under Shift=4 so the
+    // first member RTTI starts at a 16-byte-aligned offset.
+    if (memberAlign > 8) {
+      tysBuf += nir.Type.ArrayValue(nir.Type.Long, memberAlign / 8)
+    } else {
+      tysBuf += nir.Type.Long
+    }
+    var fieldIdx = 1
+    members.zip(memberPadding).foreach {
+      case (cls, pad) =>
+        tysBuf += meta.rtti(cls).struct
+        idxBuf += fieldIdx
+        fieldIdx += 1
+        if (pad > 0) {
+          tysBuf += nir.Type.ArrayValue(nir.Type.Byte, pad)
+          fieldIdx += 1
+        }
+    }
+    (tysBuf.result(), idxBuf.result())
+  }
+
+  lazy val layout: nir.Type.StructValue =
+    nir.Type.StructValue(layoutTys)
+
+  lazy val value: nir.Val.StructValue = {
+    val valsBuf = Seq.newBuilder[nir.Val]
+    if (memberAlign > 8) {
+      val words = memberAlign / 8
+      valsBuf += nir.Val.ArrayValue(
+        nir.Type.Long,
+        Seq.fill(words)(nir.Val.Long(0L))
+      )
+    } else {
+      valsBuf += nir.Val.Long(0L)
+    }
+    members.zip(memberPadding).foreach {
+      case (cls, pad) =>
+        valsBuf += meta.rtti(cls).value
+        if (pad > 0) {
+          valsBuf += nir.Val.Zero(nir.Type.ArrayValue(nir.Type.Byte, pad))
+        }
+    }
+    nir.Val.StructValue(valsBuf.result())
+  }
 
   private lazy val offsets: Map[nir.Global, Long] = {
-    val positions = MemoryLayout(layout.tys).tys.tail.map(_.offset)
+    val positioned = MemoryLayout(layout.tys).tys
     members
-      .map(cls => meta.rtti(cls).name: nir.Global)
-      .zip(positions)
+      .zip(memberFieldIndices)
+      .map {
+        case (cls, idx) =>
+          val offset = positioned(idx).offset
+          assert(
+            (offset % memberAlign) == 0L,
+            s"ClassBase RTTI ${cls.name.id} offset $offset is not $memberAlign-byte aligned"
+          )
+          (meta.rtti(cls).name: nir.Global) -> offset
+      }
       .toMap
   }
 

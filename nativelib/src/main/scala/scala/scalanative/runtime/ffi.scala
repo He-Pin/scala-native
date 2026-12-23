@@ -96,6 +96,20 @@ object ffi {
         memoryOrder: memory_order
     ): Unit = extern
 
+    @name("scalanative_atomic_compare_exchange_strong_ref")
+    private[runtime] def atomic_compare_exchange_ref(
+        ptr: RawPtr,
+        expected: RawPtr,
+        desired: RawPtr
+    ): CBool = extern
+
+    @name("scalanative_atomic_store_explicit_ref")
+    private[runtime] def atomic_store_ref(
+        ptr: RawPtr,
+        v: RawPtr,
+        memoryOrder: memory_order
+    ): Unit = extern
+
     @name("scalanative_atomic_thread_fence")
     private[runtime] final def atomic_thread_fence(order: memory_order): Unit =
       extern

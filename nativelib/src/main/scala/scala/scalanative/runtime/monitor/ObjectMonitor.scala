@@ -204,7 +204,7 @@ private[monitor] class ObjectMonitor(obj: Object)
    *  initialization would use a monitor.
    */
   @alwaysinline private[monitor] def markDeflated(): Unit = {
-    atomic_store_intptr(
+    atomic_store_ref(
       ownerThreadPtr,
       castObjectToRawPtr(this),
       memory_order_release
@@ -380,7 +380,7 @@ private[monitor] class ObjectMonitor(obj: Object)
 
   private def exitMonitor(currentThread: Thread): Unit = {
     @alwaysinline def releaseOwnerThread() = {
-      atomic_store_intptr(ownerThreadPtr, null, memory_order_release)
+      atomic_store_ref(ownerThreadPtr, null, memory_order_release)
       atomic_thread_fence(memory_order_seq_cst)
     }
 
@@ -466,7 +466,7 @@ private[monitor] class ObjectMonitor(obj: Object)
       starving != null && {
         starvingThread = null
         successorThread = starving
-        atomic_store_intptr(
+        atomic_store_ref(
           ownerThreadPtr,
           castObjectToRawPtr(starving),
           memory_order_release
@@ -747,8 +747,8 @@ private[monitor] class ObjectMonitor(obj: Object)
       value: Thread
   ): Boolean = {
     val expectedPtr = stackalloc[CVoidPtr]()
-    storeObject(expectedPtr, expected)
-    atomic_compare_exchange_intptr(
+    storeRawPtr(expectedPtr, castObjectToRawPtr(expected))
+    atomic_compare_exchange_ref(
       ownerThreadPtr,
       expectedPtr,
       castObjectToRawPtr(value)
@@ -760,8 +760,8 @@ private[monitor] class ObjectMonitor(obj: Object)
       value: Thread
   ): Boolean = {
     val expectedPtr = stackalloc[CVoidPtr]()
-    storeObject(expectedPtr, expected)
-    atomic_compare_exchange_intptr(
+    storeRawPtr(expectedPtr, castObjectToRawPtr(expected))
+    atomic_compare_exchange_ref(
       activeWaiterThreadPtr,
       expectedPtr,
       castObjectToRawPtr(value)
@@ -773,8 +773,8 @@ private[monitor] class ObjectMonitor(obj: Object)
       value: Thread
   ): Boolean = {
     val expectedPtr = stackalloc[CVoidPtr]()
-    storeObject(expectedPtr, expected)
-    atomic_compare_exchange_intptr(
+    storeRawPtr(expectedPtr, castObjectToRawPtr(expected))
+    atomic_compare_exchange_ref(
       classFieldRawPtr(this, "starvingThread"),
       expectedPtr,
       castObjectToRawPtr(value)
@@ -787,8 +787,8 @@ private[monitor] class ObjectMonitor(obj: Object)
       value: WaiterNode
   ): Boolean = {
     val expectedPtr = stackalloc[CVoidPtr]()
-    storeObject(expectedPtr, expected)
-    atomic_compare_exchange_intptr(ref, expectedPtr, castObjectToRawPtr(value))
+    storeRawPtr(expectedPtr, castObjectToRawPtr(expected))
+    atomic_compare_exchange_ref(ref, expectedPtr, castObjectToRawPtr(value))
   }
 
   private def acquireWaitList(): Unit = {

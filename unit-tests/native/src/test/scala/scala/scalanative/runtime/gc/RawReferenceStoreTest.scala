@@ -23,6 +23,19 @@ object RawReferenceStoreTest {
       Intrinsics.castObjectToRawPtr(new Payload(v, ~v.toLong))
     )
 
+  @noinline @nooptimize def putObj(slot: RawPtr, value: Object): Unit =
+    Intrinsics.storeObject(slot, value)
+
+  @noinline @nooptimize def fillObj(
+      array: Array[AnyRef],
+      i: Int,
+      v: Int
+  ): Unit =
+    putObj(
+      array.asInstanceOf[ObjectArray].atRaw(i),
+      new Payload(v, ~v.toLong)
+    )
+
   @noinline @nooptimize def churn(count: Int): Long = {
     var sum = 0L
     var i = 0
@@ -53,13 +66,28 @@ class RawReferenceStoreTest {
    */
   @Test def referencesStoredThroughRawPointersSurvive(): Unit = {
     assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
+    assumeFalse(
+      "raw 64-bit pointer stores into ObjectArray require uncompressed references",
+      LinktimeInfo.isCompressedRefsEnabled
+    )
+    verifyStoreSurvives(fill)
+  }
+
+  @Test def referencesStoredThroughStoreObjectSurvive(): Unit = {
+    assumeFalse("requires a collecting GC", LinktimeInfo.gc.isNone)
+    verifyStoreSurvives(fillObj)
+  }
+
+  private def verifyStoreSurvives(
+      store: (Array[AnyRef], Int, Int) => Unit
+  ): Unit = {
     val array = new Array[AnyRef](512)
     System.gc()
     System.gc()
     var round = 0
     while (round < 4) {
       var i = 0
-      while (i < array.length) { fill(array, i, i + round); i += 1 }
+      while (i < array.length) { store(array, i, i + round); i += 1 }
       if (!churnUntilCollected()) {
         // Trigger collections explicitly when default max heap is large.
         GC.collect()

@@ -389,6 +389,9 @@ object NativeConfigJsonFormats {
     private object Field {
       final val InitialHeapSize = "initialHeapSize"
       final val MaxHeapSize = "maxHeapSize"
+      final val RegionSize = "regionSize"
+      final val CompressedReferences = "compressedReferences"
+      final val CompressedReferencesShift = "compressedReferencesShift"
       final val ThreadHeapBlockSize = "threadHeapBlockSize"
       final val Threads = "threads"
       final val TimeRatio = "timeRatio"
@@ -408,6 +411,9 @@ object NativeConfigJsonFormats {
       builder.beginObject()
       builder.addField(Field.InitialHeapSize, obj.initialHeapSize.map(_.bytes))
       builder.addField(Field.MaxHeapSize, obj.maxHeapSize.map(_.bytes))
+      builder.addField(Field.RegionSize, obj.regionSize.map(_.bytes))
+      builder.addField(Field.CompressedReferences, obj.compressedReferences)
+      builder.addField(Field.CompressedReferencesShift, obj.compressedReferencesShift)
       builder.addField(Field.ThreadHeapBlockSize, obj.threadHeapBlockSize.map(_.bytes))
       builder.addField(Field.Threads, obj.threads)
       builder.addField(Field.TimeRatio, obj.timeRatio)
@@ -434,6 +440,9 @@ object NativeConfigJsonFormats {
         Seq[Update](
           field[Long](Field.InitialHeapSize)((c, v) => c.withInitialHeapSize(MemorySize.bytes(v))),
           field[Long](Field.MaxHeapSize)((c, v) => c.withMaxHeapSize(MemorySize.bytes(v))),
+          field[Long](Field.RegionSize)((c, v) => c.withRegionSize(MemorySize.bytes(v))),
+          field[Boolean](Field.CompressedReferences)(_.withCompressedReferences(_)),
+          field[Int](Field.CompressedReferencesShift)(_.withCompressedReferencesShift(_)),
           field[Long](Field.ThreadHeapBlockSize)((c, v) => c.withThreadHeapBlockSize(MemorySize.bytes(v))),
           field[Int](Field.Threads)(_.withThreads(_)),
           field[Double](Field.TimeRatio)(_.withTimeRatio(_)),

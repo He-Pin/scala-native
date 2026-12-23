@@ -110,11 +110,16 @@ private[scalanative] object NativeLib {
       val preprocessorFlags = analysis.preprocessorDefinitions.map {
         case Attr.Define(name) => s"-D$name"
       }
-      // The C runtime and generated code must use the same object header
+      // The C runtime and generated code must use the same object header and
+      // reference encoding.
       val classReference =
         codegen.ClassReference.compileOptions(config.compilerConfig)
+      val compressedRefs =
+        codegen.CompressedReferences.compileOptions(config.compilerConfig)
       config.withCompilerConfig(
-        _.withCompileOptions(_ ++ preprocessorFlags ++ classReference)
+        _.withCompileOptions(
+          _ ++ preprocessorFlags ++ classReference ++ compressedRefs
+        )
       )
     }
 

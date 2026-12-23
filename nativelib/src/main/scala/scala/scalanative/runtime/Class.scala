@@ -313,7 +313,9 @@ private[runtime] object _Class {
       index -= LineageSize
     }
     Intrinsics
-      .loadObject(Intrinsics.elemRawPtr(chunk, PtrSize * index))
+      .castRawPtrToObject(
+        Intrinsics.loadRawPtr(Intrinsics.elemRawPtr(chunk, PtrSize * index))
+      )
       .asInstanceOf[_Class[_]]
   }
 
@@ -333,8 +335,10 @@ private[runtime] object _Class {
     var probes = 0
     while (probes < mask) {
       pos = (pos + 1) & mask
-      val entry = Intrinsics.loadObject(
-        Intrinsics.elemRawPtr(left.itables, entrySize * pos)
+      val entry = Intrinsics.castRawPtrToObject(
+        Intrinsics.loadRawPtr(
+          Intrinsics.elemRawPtr(left.itables, entrySize * pos)
+        )
       )
       if (entry eq trt) return true
       if (entry eq null) return false
@@ -349,7 +353,10 @@ private[runtime] object _Class {
     var idx = 0
     while (idx < left.interfacesCount) {
       val interfacePtr = Intrinsics.elemRawPtr(interfaces, PtrSize * idx)
-      if (Intrinsics.loadObject(interfacePtr) eq right) return true
+      if (Intrinsics.castRawPtrToObject(
+            Intrinsics.loadRawPtr(interfacePtr)
+          ) eq right)
+        return true
       idx += 1
     }
     false

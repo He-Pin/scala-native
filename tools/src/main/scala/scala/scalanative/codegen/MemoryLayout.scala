@@ -56,8 +56,12 @@ private[scalanative] object MemoryLayout {
 
   final case class PositionedType(ty: nir.Type, offset: Long)
 
-  def sizeOf(ty: nir.Type)(implicit platform: PlatformInfo): Long =
+  def sizeOf(ty: nir.Type, compressedRefs: Boolean = false)(implicit
+      platform: PlatformInfo
+  ): Long =
     ty match {
+      case _: nir.Type.RefKind if compressedRefs =>
+        CompressedReferences.SizeInBytes
       case _: nir.Type.RefKind | nir.Type.Nothing | nir.Type.Ptr =>
         platform.sizeOfPtr
       case nir.Type.Size =>
@@ -65,29 +69,33 @@ private[scalanative] object MemoryLayout {
       case t: nir.Type.PrimitiveKind =>
         math.max(t.width / BITS_IN_BYTE, 1)
       case nir.Type.ArrayValue(ty, n) =>
-        sizeOf(ty) * n
+        sizeOf(ty, compressedRefs) * n
       case nir.Type.StructValue(tys) =>
-        MemoryLayout(tys).size
+        MemoryLayout(tys, compressedRefs).size
       case _ =>
         unsupported(s"sizeof $ty")
     }
 
-  def alignmentOf(ty: nir.Type)(implicit platform: PlatformInfo): Long =
+  def alignmentOf(ty: nir.Type, compressedRefs: Boolean = false)(implicit
+      platform: PlatformInfo
+  ): Long =
     ty match {
       case nir.Type.Long | nir.Type.Double =>
         platform.alignmentOf64BitPrimitives
       case nir.Type.Size =>
         platform.sizeOfPtr
+      case _: nir.Type.RefKind if compressedRefs =>
+        CompressedReferences.AlignmentInBytes
       case nir.Type.Nothing | nir.Type.Ptr | _: nir.Type.RefKind =>
         platform.sizeOfPtr
       case t: nir.Type.PrimitiveKind =>
         math.max(t.width / BITS_IN_BYTE, 1)
       case nir.Type.ArrayValue(ty, n) =>
-        alignmentOf(ty)
+        alignmentOf(ty, compressedRefs)
       case nir.Type.StructValue(Seq()) =>
         1
       case nir.Type.StructValue(tys) =>
-        tys.map(alignmentOf).max
+        tys.map(alignmentOf(_, compressedRefs)).max
       case _ =>
         unsupported(s"alignment $ty")
     }
@@ -107,18 +115,19 @@ private[scalanative] object MemoryLayout {
   }
 
   def apply(
-      tys: Seq[nir.Type]
+      tys: Seq[nir.Type],
+      compressedRefs: Boolean = false
   )(implicit platform: PlatformInfo): MemoryLayout = {
     val pos = mutable.UnrolledBuffer.empty[PositionedType]
     var offset = 0L
 
     val maxAlign = tys.foldLeft(1L) {
       case (maxAlign, ty) =>
-        val align = alignmentOf(ty)
+        val align = alignmentOf(ty, compressedRefs)
 
         offset = this.align(offset, align)
         pos += PositionedType(ty, offset)
-        offset += sizeOf(ty)
+        offset += sizeOf(ty, compressedRefs)
 
         align.max(maxAlign)
     }
@@ -127,7 +136,8 @@ private[scalanative] object MemoryLayout {
   }
 
   def ofAlignedFields(
-      fields: Seq[Field]
+      fields: Seq[Field],
+      compressedRefs: Boolean = false
   )(implicit platform: PlatformInfo, meta: Metadata): MemoryLayout = {
     import meta.layouts.ObjectHeader
 
@@ -156,12 +166,14 @@ private[scalanative] object MemoryLayout {
     }
 
     def addField(ty: nir.Type, fieldAlignment: Option[Int] = None): Unit = {
-      val alignment = fieldAlignment.map(_.toLong).getOrElse(alignmentOf(ty))
+      val alignment = fieldAlignment
+        .map(_.toLong)
+        .getOrElse(alignmentOf(ty, compressedRefs))
       maxAlign = maxAlign.max(alignment)
 
       offset = align(offset, alignment)
       pos += PositionedType(ty, offset)
-      offset += sizeOf(ty)
+      offset += sizeOf(ty, compressedRefs)
     }
 
     lazy val dynamicAlignmentWidth = {

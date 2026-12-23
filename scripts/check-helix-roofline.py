@@ -268,8 +268,6 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
     workers_c = _read_text(os.path.join(HELIX_DIR, "HelixWorkers.c"))
 
     card_shift = _extract_c_uint_macro(const_h, "HELIX_CARD_SHIFT")
-    granule_shift = _extract_c_uint_macro(const_h, "HELIX_BITMAP_GRANULARITY_SHIFT")
-    span_shift = _extract_c_uint_macro(const_h, "HELIX_SPAN_SHIFT")
     max_gc_threads = _extract_c_uint_macro(const_h, "HELIX_MAX_GC_THREADS")
     fine_batch = _extract_c_uint_macro(const_h, "HELIX_CARD_FINE_BATCH")
     clear_batch = _extract_c_uint_macro(const_h, "HELIX_CARD_CSET_CLEAR_BATCH")
@@ -381,6 +379,9 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
 
 int main(void) {
     printf("CACHE_LINE=%zu\n", (size_t)HELIX_CACHE_LINE_SIZE);
+    printf("GRANULE_SHIFT=%zu\n", (size_t)HELIX_BITMAP_GRANULARITY_SHIFT);
+    printf("SPAN_SHIFT=%zu\n", (size_t)HELIX_SPAN_SHIFT);
+    printf("SIZE_BARRIER_STATE=%zu\n", sizeof(HelixBarrierState));
     printf("SIZE_REGION=%zu\n", sizeof(HelixRegion));
     printf("SIZE_WORKER_METRICS=%zu\n", sizeof(HelixWorkerMetrics));
     printf("SIZE_ACTIVE_POOL=%zu\n", sizeof(HelixActiveRegionPool));
@@ -448,7 +449,14 @@ int main(void) {
             vals[k] = int(v)
 
     cl = vals["CACHE_LINE"]
+    granule_shift = vals["GRANULE_SHIFT"]
+    span_shift = vals["SPAN_SHIFT"]
     assert cl in (64, 128), f"Unexpected HELIX_CACHE_LINE_SIZE={cl}"
+    assert granule_shift in (3, 4), f"Unexpected HELIX_BITMAP_GRANULARITY_SHIFT={granule_shift}"
+    assert span_shift == 10 + granule_shift, (
+        f"Unexpected HELIX_SPAN_SHIFT={span_shift} for granule_shift={granule_shift}"
+    )
+    assert vals["SIZE_BARRIER_STATE"] <= 64
     assert vals["SIZE_REGION"] == 64
     assert (vals["SIZE_WORKER_METRICS"] % cl) == 0
     assert (vals["SIZE_ACTIVE_POOL"] % cl) == 0

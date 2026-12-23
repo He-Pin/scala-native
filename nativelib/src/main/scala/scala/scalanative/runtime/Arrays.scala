@@ -766,7 +766,9 @@ object DoubleArray {
 
 final class ObjectArray private () extends Array[Object] {
 
-  @inline def stride: Int = castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
+  @inline def stride: Int =
+    if (LinktimeInfo.isCompressedRefsEnabled) 4
+    else castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
 
   @inline def atRaw(i: Int): RawPtr =
     if (i < 0 || i >= length) {
@@ -777,7 +779,7 @@ final class ObjectArray private () extends Array[Object] {
 
   @inline def atRawUnsafe(i: Int): RawPtr = {
     val rawptr = castObjectToRawPtr(this)
-    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * i)
+    elemRawPtr(rawptr, MemoryLayout.Array.ValuesOffset + stride * i)
   }
 
   @inline def apply(i: Int): Object = loadObject(atRaw(i))
@@ -786,7 +788,7 @@ final class ObjectArray private () extends Array[Object] {
 
   @inline override def clone(): ObjectArray = {
     val arrcls  = classOf[ObjectArray]
-    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(castRawSizeToInt(Intrinsics.sizeOf[RawPtr])))
+    val arr     = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(stride))
     val src     = castObjectToRawPtr(this)
     if (LinktimeInfo.gc.isHelix) {
       GC.arraycopyRefs(
@@ -798,7 +800,7 @@ final class ObjectArray private () extends Array[Object] {
       ffi.memcpy(
         elemRawPtr(arr, MemoryLayout.Array.ValuesOffset),
         elemRawPtr(src, MemoryLayout.Array.ValuesOffset),
-        castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
+        castIntToRawSizeUnsigned(stride * length)
       ): Unit
     }
     val array = castRawPtrToObject(arr).asInstanceOf[ObjectArray]
@@ -808,12 +810,16 @@ final class ObjectArray private () extends Array[Object] {
 
 object ObjectArray {
 
+  @inline private def elementStride: Int =
+    if (LinktimeInfo.isCompressedRefsEnabled) 4
+    else castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
+
   @inline def alloc(length: Int): ObjectArray = {
     if (length < 0) {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[ObjectArray]
-    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(castRawSizeToInt(Intrinsics.sizeOf[RawPtr])))
+    val arr = GC.alloc_array(arrcls, castIntToRawSizeUnsigned(length), castIntToRawSize(elementStride))
     val array = castRawPtrToObject(arr).asInstanceOf[ObjectArray]
     array
   }
@@ -823,24 +829,36 @@ object ObjectArray {
       throw new NegativeArraySizeException
     }
     val arrcls  = classOf[ObjectArray]
-    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
+    val arrsize = castIntToRawSizeUnsigned(MemoryLayout.Array.ValuesOffset + elementStride * length)
     val arr = zone.allocImpl(castObjectToRawPtr(arrcls), arrsize)
     val array = castRawPtrToObject(arr).asInstanceOf[ObjectArray]
     storeInt(elemRawPtr(arr, MemoryLayout.Array.LengthOffset), length)
-    storeInt(elemRawPtr(arr, MemoryLayout.Array.StrideOffset), castRawSizeToInt(Intrinsics.sizeOf[RawPtr]))
+    storeInt(elemRawPtr(arr, MemoryLayout.Array.StrideOffset), elementStride)
     array
   }
 
   @inline def snapshot(length: Int, data: RawPtr): ObjectArray = {
     val arr  = alloc(length)
     if(length > 0) {
-      val dst  = arr.atRawUnsafe(0)
-      val src  = data
-      if (LinktimeInfo.gc.isHelix) {
-        GC.arraycopyRefs(dst, src, castIntToRawSizeUnsigned(length))
+      if (LinktimeInfo.isCompressedRefsEnabled) {
+        val ptrSize = castRawSizeToInt(Intrinsics.sizeOf[RawPtr])
+        var i = 0
+        while (i < length) {
+          val elem = castRawPtrToObject(
+            loadRawPtr(elemRawPtr(data, castIntToRawSizeUnsigned(ptrSize * i)))
+          )
+          storeObject(arr.atRawUnsafe(i), elem)
+          i += 1
+        }
       } else {
-        val size = castIntToRawSizeUnsigned(castRawSizeToInt(Intrinsics.sizeOf[RawPtr]) * length)
-        ffi.memcpy(dst, src, size): Unit
+        val dst  = arr.atRawUnsafe(0)
+        val src  = data
+        if (LinktimeInfo.gc.isHelix) {
+          GC.arraycopyRefs(dst, src, castIntToRawSizeUnsigned(length))
+        } else {
+          val size = castIntToRawSizeUnsigned(elementStride * length)
+          ffi.memcpy(dst, src, size): Unit
+        }
       }
     }
     arr

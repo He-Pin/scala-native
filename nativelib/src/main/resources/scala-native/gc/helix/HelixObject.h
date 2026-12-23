@@ -149,9 +149,10 @@ static inline int32_t HelixObject_SafeReferenceKind(const Object *obj) {
 
 // Direct referent slot pointer without invoking non-atomic Object_Rtti()
 // assert. Respects sizeof(ObjectHeader) automatically across Compact (8B) and
-// 16B headers.
-static inline _Atomic(uintptr_t) *HelixObject_ReferentSlot(Object *obj) {
-    return (_Atomic(uintptr_t) *)&((ReferenceObject *)obj)->referent;
+// 16B headers, and holds `HelixAtomicRef_t` (32-bit compressed ref when
+// SCALANATIVE_HELIX_COMPRESSED_REFS is enabled, 64-bit pointer otherwise).
+static inline void *HelixObject_ReferentSlot(Object *obj) {
+    return (void *)&((ReferenceObject *)obj)->referent;
 }
 
 // Check if object must never be evacuated based on its RTTI alone.

@@ -619,10 +619,41 @@ static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     memset(heap, 0, sizeof(HelixHeap));
 
+    // Distinguish explicit over-limit heap requests from auto-sizing
+    // (`maxHeapSize == 0` or default `getMemorySize()`).
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    const bool explicitOverCompressedLimit =
+        (maxHeapSize > HELIX_COMPRESSED_MAX_HEAP_BYTES) &&
+        ((Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE", 0) >
+          HELIX_COMPRESSED_MAX_HEAP_BYTES)
+#ifdef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
+         || ((size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE >
+             HELIX_COMPRESSED_MAX_HEAP_BYTES)
+#endif
+        );
+#endif
     size_t memLimit = getMemoryLimit();
     if (maxHeapSize == 0 || maxHeapSize > memLimit) {
         maxHeapSize = memLimit;
     }
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    if (maxHeapSize > HELIX_COMPRESSED_MAX_HEAP_BYTES) {
+        if (explicitOverCompressedLimit) {
+            GC_LOG_ERROR(
+                "Helix GC: maxHeapSize (%zu MiB) exceeds %zu MiB compressed-"
+                "reference limit (shift=%u); rebuild with %s"
+                "withCompressedReferences(false) / GC_HELIX_COMPRESSED_REFS=0",
+                maxHeapSize >> 20,
+                (size_t)(HELIX_COMPRESSED_MAX_HEAP_BYTES >> 20),
+                (unsigned)HELIX_COMPRESSED_SHIFT,
+                (HELIX_COMPRESSED_SHIFT == 3U)
+                    ? "withCompressedReferencesShift(4) or "
+                    : "");
+            _Exit(1);
+        }
+        maxHeapSize = HELIX_COMPRESSED_MAX_HEAP_BYTES;
+    }
+#endif
     if (maxHeapSize < HELIX_MIN_HEAP_SIZE) {
         maxHeapSize = HELIX_MIN_HEAP_SIZE;
     }
@@ -875,6 +906,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastStwMutatorCount, 0U);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
+    HelixCompressedRefs_InitStaticSpan(heap);
 
     heap->freeBitmapWords = (maxRegions + 63U) >> 6;
     heap->freeHotBitmap =
@@ -1091,6 +1123,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
+    HelixCompressedRefs_Shutdown(heap);
 }
 
 void HelixHeap_AfterForkChild(HelixHeap *heap) {
@@ -1133,6 +1166,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
+    HelixCompressedRefs_AfterForkChild(heap);
 
     mutex_init(&heap->youngWorkQueue.lock);
     mutex_init(&heap->oldMarkQueue.lock);

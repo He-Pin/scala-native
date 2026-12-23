@@ -13,6 +13,14 @@ private[codegen] class FieldLayout(cls: Class)(implicit meta: Metadata) {
   def entries: Seq[Field] = entries0
   def layout: MemoryLayout = layout0
 
+  val usesCompressedRefs: Boolean = !meta.usesWideRefFields(cls.name)
+  assert(
+    !usesCompressedRefs || cls.parent.forall(p =>
+      p.name == nir.Rt.Object.name || !meta.usesWideRefFields(p.name)
+    ),
+    s"Compressed class ${cls.name.id} cannot inherit from wide-ref parent ${cls.parent.map(_.name.id)}"
+  )
+
   private lazy val (entries0, layout0) = {
     val entries: Seq[Field] = {
       val base = cls.parent.fold {
@@ -25,16 +33,29 @@ private[codegen] class FieldLayout(cls: Class)(implicit meta: Metadata) {
     if (usesCustomAlignment) {
       assert(!isArray) // Only regular object can have custom alignmet
       val fields = entries.sortBy(_.attrs.align.flatMap(_.group))
-      val layout = MemoryLayout.ofAlignedFields(fields)
+      val layout = MemoryLayout.ofAlignedFields(fields, usesCompressedRefs)
       (fields, layout)
     } else {
       val rttiHeader = if (isArray) ArrayHeader else ObjectHeader
-      val layout = MemoryLayout(rttiHeader.layout +: entries.map(_.ty))
+      val layout = MemoryLayout(
+        rttiHeader.layout +: entries.map(_.ty),
+        usesCompressedRefs
+      )
       (entries, layout)
     }
   }
 
-  val struct = nir.Type.StructValue(layout.tys.map(_.ty))
+  private def compressFieldType(ty: nir.Type): nir.Type = ty match {
+    case _: nir.Type.RefKind       => nir.Type.Int
+    case nir.Type.StructValue(tys) =>
+      nir.Type.StructValue(tys.map(compressFieldType))
+    case other => other
+  }
+
+  val struct = nir.Type.StructValue(
+    if (!usesCompressedRefs) layout.tys.map(_.ty)
+    else layout.tys.map(pt => compressFieldType(pt.ty))
+  )
   val size = layout.size
   /* Reference map used by the GC: offsets of reference fields, -1, then
    * offsets of raw pointer fields to scan conservatively, -1. Only boxed
@@ -47,7 +68,11 @@ private[codegen] class FieldLayout(cls: Class)(implicit meta: Metadata) {
       if (cls.name == nir.Rt.BoxedPtr.name) layout.rawPointerFieldsOffsets
       else Nil
     val referent = referentOffset
-    val strong = layout.referenceFieldsOffsets.filterNot(referent.contains)
+    val rawStrong = layout.referenceFieldsOffsets.filterNot(referent.contains)
+    val strong =
+      if (meta.usesCompressedRefs && !usesCompressedRefs)
+        rawStrong.map(_ | CompressedReferences.WideRefOffsetBit)
+      else rawStrong
     val offsets = (strong :+ -1) ++ (conservative :+ -1)
     nir.Val.Const(nir.Val.ArrayValue(nir.Type.Int, offsets.map(nir.Val.Int(_))))
   }

@@ -56,15 +56,21 @@ private[llvm] final class HelixLLVMCodeGen(
   private def isVoidSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_satb_barrier" ||
       mn == "scalanative_GC_helix_satb_fast" ||
+      mn == "scalanative_GC_helix_satb_barrier_wide" ||
+      mn == "scalanative_GC_helix_satb_wide_fast" ||
       mn == "scalanative_GC_helix_card_fast" ||
       mn == "scalanative_GC_helix_pin"
 
   private def isLvbSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
-      mn == "scalanative_GC_helix_load_barrier_fast"
+      mn == "scalanative_GC_helix_load_barrier_fast" ||
+      mn == "scalanative_GC_helix_load_barrier_wide" ||
+      mn == "scalanative_GC_helix_load_barrier_wide_fast"
 
   def isColdSlowPathSymbol(mn: String): Boolean =
-    isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn)
+    isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn) ||
+      mn == "scalanative_GC_helix_compress_offheap" ||
+      mn == "scalanative_GC_helix_decompress_offheap"
 
   def callingConvForSymbol(mn: String): ir.CallingConv =
     if ((isVoidSlowPathSymbol(mn) && voidBarrierPreservesMost) ||
@@ -88,11 +94,11 @@ private[llvm] final class HelixLLVMCodeGen(
             _
           ) if g == Lower.GCHelixStateName =>
         if (fieldIdx == 0 || fieldIdx == 1) flagPtrIds(n.id) = 1
-        // Fields 3..6 (heapBase, heapSize, regionShift, csetTable) are
-        // startup-immutable. Fields 7..8 (cardTable, cardTableBias) are
-        // STW-swapped by the double card table and MUST NOT be marked
-        // `!invariant.load` across safepoints.
-        else if (fieldIdx >= 3 && fieldIdx <= 6)
+        // Fields 3..8 (regionShift, heapBase, heapSize, heapDecodeBase,
+        // staticDecodeBase, csetTable) are startup-immutable. Fields 9..10
+        // (cardTable, cardTableBias) are STW-swapped by the double card table
+        // and MUST NOT be marked `!invariant.load` across safepoints.
+        else if (fieldIdx >= 3 && fieldIdx <= 8)
           invariantPtrIds(n.id) = 1
       case nir.Inst.Let(
             n,

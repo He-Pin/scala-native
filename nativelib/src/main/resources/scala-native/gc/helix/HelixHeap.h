@@ -175,6 +175,8 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     uintptr_t heapBase;
     size_t heapMaxBytes;
+    uintptr_t staticBase;
+    size_t staticSize;
     uint32_t regionShift;
     size_t regionSize;
     size_t tlabRefillSize;
@@ -558,6 +560,16 @@ typedef struct HelixHeap {
     size_t weakSlotRegionCap;
     _Atomic(GC_ObjectTracerFn *) objectTracer;
 
+    // Cold off-heap compressed-reference 2-level radix intern table (1024
+    // chunks x 1024 entries = 1M slots; lazily allocated on first off-heap ref
+    // so normal programs pay zero memory, and lock-free O(1) on decode).
+    mutex_t offheapRefLock;
+    _Atomic(_Atomic(uintptr_t *) *) offheapRefChunks;
+    _Atomic(uint32_t) offheapRefCount;
+    uintptr_t *offheapHashKeys;
+    uint32_t *offheapHashVals;
+    uint32_t offheapHashCap;
+
     // Weak reference collected callback.
     _Atomic(WeakReferencesCollectedCallback) weakRefCallback;
     atomic_bool weakRefsCollectedPending;
@@ -572,19 +584,19 @@ extern HelixHeap helixHeap;
 // (defined in HelixBarrier.c). Packing all barrier globals into one struct
 // reduces per-function ARM64/x86_64 global address materialization from 7
 // adrp/LEA instructions to 1 base pointer.
-// Field layout MUST match `Lower.GCHelixStateStructTy` in Lower.scala.
+// Field layout MUST match `HelixBarriers.GCHelixStateStructTy`.
 typedef struct HelixBarrierState {
-    uint8_t evacActive;    // field 0: 1 while Young/Old evacuation CSet armed
-    uint8_t markingActive; // field 1: 1 while concurrent Old SATB mark active
-    uint8_t weakProcFlags; // field 2: HELIX_WEAK_PROC_{YOUNG,OLD} bitmask
-    uintptr_t heapBase;    // field 3: startup-immutable heap base
-    size_t heapSize;       // field 4: startup-immutable heap reservation bytes
-    size_t regionShift;    // field 5: startup-immutable log2(regionSize)
-    uint8_t *csetTable;    // field 6: startup-immutable per-region CSet table
-    uint8_t *cardTable;    // field 7: STW-swappable 512B dirty card table
-    uint8_t
-        *cardTableBias; // field 8: STW-swappable cardTable - (heapBase >> 9)
-                        //          for 2-insn branchless in-heap card marks
+    uint8_t evacActive;         // field 0: 1 while Young/Old evac CSet armed
+    uint8_t markingActive;      // field 1: 1 while concurrent Old SATB active
+    uint8_t weakProcFlags;      // field 2: HELIX_WEAK_PROC_{YOUNG,OLD} bitmask
+    uint8_t regionShift;        // field 3: startup-immutable log2(regionSize)
+    uintptr_t heapBase;         // field 4: startup-immutable heap base
+    size_t heapSize;            // field 5: startup-immutable heap bytes
+    uintptr_t heapDecodeBase;   // field 6: heapBase - (HEAP_MIN_ENC << shift)
+    uintptr_t staticDecodeBase; // field 7: staticBase - (STATIC_TAG << shift)
+    uint8_t *csetTable;         // field 8: startup-immutable CSet byte table
+    uint8_t *cardTable;         // field 9: STW-swappable 512B dirty card table
+    uint8_t *cardTableBias;     // field 10: cardTable - (heapBase >> 9)
 } HelixBarrierState;
 
 _Static_assert(sizeof(HelixBarrierState) <= 64,
@@ -599,14 +611,20 @@ extern HelixBarrierState scalanative_GC_helix_state;
     (scalanative_GC_helix_state.markingActive)
 #define scalanative_GC_helix_weak_proc_flags                                   \
     (scalanative_GC_helix_state.weakProcFlags)
-#define scalanative_GC_helix_heap_base (scalanative_GC_helix_state.heapBase)
-#define scalanative_GC_helix_heap_size (scalanative_GC_helix_state.heapSize)
 #define scalanative_GC_helix_region_shift                                      \
     (scalanative_GC_helix_state.regionShift)
+#define scalanative_GC_helix_heap_base (scalanative_GC_helix_state.heapBase)
+#define scalanative_GC_helix_heap_size (scalanative_GC_helix_state.heapSize)
+#define scalanative_GC_helix_heap_decode_base                                  \
+    (scalanative_GC_helix_state.heapDecodeBase)
+#define scalanative_GC_helix_static_decode_base                                \
+    (scalanative_GC_helix_state.staticDecodeBase)
 #define scalanative_GC_helix_cset_table (scalanative_GC_helix_state.csetTable)
 #define scalanative_GC_helix_card_table (scalanative_GC_helix_state.cardTable)
 #define scalanative_GC_helix_card_table_bias                                   \
     (scalanative_GC_helix_state.cardTableBias)
+
+#include "HelixCompressedRefs.h"
 
 // Inline address helpers.
 static inline bool HelixHeap_ContainsAddr(const HelixHeap *heap,

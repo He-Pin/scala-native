@@ -185,7 +185,7 @@ static inline void markCardsInByteTable(HelixHeap *heap, uint8_t *table,
 // =============================================================================
 // Precise Field Iteration Helpers (for whole object or 512B card slice)
 // =============================================================================
-typedef void (*HelixSlotVisitor)(HelixHeap *heap, _Atomic(uintptr_t) *slot,
+typedef void (*HelixSlotVisitor)(HelixHeap *heap, void *slot, bool isWide,
                                  Object *owner, void *ctx);
 
 typedef enum HelixSlotVisitMode {
@@ -209,18 +209,18 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
             ArrayHeader *ah = (ArrayHeader *)obj;
             uintptr_t elemsStart = (uintptr_t)(ah + 1);
             uintptr_t elemsEnd =
-                elemsStart + (size_t)ah->length * sizeof(uintptr_t);
+                elemsStart + (size_t)ah->length * sizeof(HelixRef_t);
             uintptr_t lo = elemsStart > rangeStart ? elemsStart : rangeStart;
             uintptr_t hi = elemsEnd < rangeEnd ? elemsEnd : rangeEnd;
             if (lo < hi) {
-                size_t firstIdx = (lo - elemsStart) / sizeof(uintptr_t);
-                size_t lastIdx = (hi - elemsStart + sizeof(uintptr_t) - 1) /
-                                 sizeof(uintptr_t);
+                size_t firstIdx = (lo - elemsStart) / sizeof(HelixRef_t);
+                size_t lastIdx = (hi - elemsStart + sizeof(HelixRef_t) - 1) /
+                                 sizeof(HelixRef_t);
                 if (lastIdx > (size_t)ah->length)
                     lastIdx = (size_t)ah->length;
-                _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)elemsStart;
+                HelixAtomicRef_t *elems = (HelixAtomicRef_t *)elemsStart;
                 for (size_t i = firstIdx; i < lastIdx; i++) {
-                    visitor(heap, &elems[i], obj, ctx);
+                    visitor(heap, (void *)&elems[i], false, obj, ctx);
                 }
             }
         }
@@ -229,9 +229,12 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
 
     int32_t *offsets = rtti->refFieldOffsets;
     for (int i = 0; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        uintptr_t slotAddr = (uintptr_t)obj + (size_t)offsets[i];
+        int32_t rawOff = offsets[i];
+        bool isWide = (rawOff & HELIX_REF_OFFSET_WIDE_BIT) != 0;
+        size_t byteOff = (size_t)(rawOff & ~HELIX_REF_OFFSET_WIDE_BIT);
+        uintptr_t slotAddr = (uintptr_t)obj + byteOff;
         if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
-            visitor(heap, (_Atomic(uintptr_t) *)slotAddr, obj, ctx);
+            visitor(heap, (void *)slotAddr, isWide, obj, ctx);
         }
     }
 
@@ -241,12 +244,12 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
         if (slotAddr >= rangeStart && slotAddr < rangeEnd) {
             if (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE ||
                 (refKind == RTTI_REFERENCE_KIND_SOFT && includeSoftReferent)) {
-                visitor(heap, (_Atomic(uintptr_t) *)slotAddr, obj, ctx);
+                visitor(heap, (void *)slotAddr, false, obj, ctx);
             } else if (mode == HELIX_VISIT_YOUNG_CARD) {
                 // Old/pinned Reference pointing into Young CSet must be
                 // updated (if referent survives) or cleared (if dead) at STW.
-                uintptr_t val = atomic_load_explicit(
-                    (_Atomic(uintptr_t) *)slotAddr, memory_order_acquire);
+                uintptr_t val = HelixSlot_Load((void *)slotAddr, false,
+                                               memory_order_acquire);
                 if (val != 0 && HelixHeap_ContainsAddr(heap, val)) {
                     uint32_t targetR = HelixHeap_RegionIndex(heap, val);
                     if (atomic_load_explicit(
@@ -694,6 +697,8 @@ HELIX_INTERNAL void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
 HELIX_INTERNAL NO_SANITIZE void
 HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx, word_t **from,
                                  size_t wordsLength, size_t stride);
+HELIX_INTERNAL NO_SANITIZE void
+HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx, void *low, void *high);
 HELIX_INTERNAL void HelixRoots_DynamicRootScanAdapter(void *rawCtx, void *low,
                                                       void *high);
 HELIX_INTERNAL NO_SANITIZE void

@@ -225,11 +225,15 @@ package object runtime {
   /** Called by the generated code in case of incorrect class cast. */
   @noinline
   private[scalanative] def throwClassCast(from: RawPtr, to: RawPtr): Nothing = {
-    val fromName = loadObject(
-      elemRawPtr(from, castIntToRawSizeUnsigned(MemoryLayout.Rtti.NameOffset))
+    val fromName = castRawPtrToObject(
+      loadRawPtr(
+        elemRawPtr(from, castIntToRawSizeUnsigned(MemoryLayout.Rtti.NameOffset))
+      )
     )
-    val toName = loadObject(
-      elemRawPtr(to, castIntToRawSizeUnsigned(MemoryLayout.Rtti.NameOffset))
+    val toName = castRawPtrToObject(
+      loadRawPtr(
+        elemRawPtr(to, castIntToRawSizeUnsigned(MemoryLayout.Rtti.NameOffset))
+      )
     )
     throw new java.lang.ClassCastException(
       s"$fromName cannot be cast to $toName"

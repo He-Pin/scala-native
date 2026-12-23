@@ -155,6 +155,37 @@ import scala.language.implicitConversions
   def atomic_fetch_${op}_explicit[T](ptr: atomic_ptr[T], value: T, memoryOrder: memory_order): T = extern
   % end
 
+  // Managed reference atomic API (separate from raw intptr so Helix GC
+  // 32-bit compressed reference slots stay transparent while expected stays
+  // a full-width pointer on the caller's stack: 64-bit on hosts with compressed refs).
+  @name("scalanative_atomic_init_ref")
+  def atomic_init_ref[T <: AnyRef](atm: Ptr[T], initValue: T): Unit = extern
+
+  @name("scalanative_atomic_load_ref")
+  def atomic_load_ref[T <: AnyRef](ptr: Ptr[T]): T = extern
+  @name("scalanative_atomic_load_explicit_ref")
+  def atomic_load_explicit_ref[T <: AnyRef](ptr: Ptr[T], memoryOrder: memory_order): T = extern
+
+  @name("scalanative_atomic_store_ref")
+  def atomic_store_ref[T <: AnyRef](ptr: Ptr[T], v: T): Unit = extern
+  @name("scalanative_atomic_store_explicit_ref")
+  def atomic_store_explicit_ref[T <: AnyRef](ptr: Ptr[T], v: T, memoryOrder: memory_order): Unit = extern
+
+  @name("scalanative_atomic_exchange_ref")
+  def atomic_exchange_ref[T <: AnyRef](ptr: Ptr[T], v: T): T = extern
+  @name("scalanative_atomic_exchange_explicit_ref")
+  def atomic_exchange_explicit_ref[T <: AnyRef](ptr: Ptr[T], v: T, memoryOrder: memory_order): T = extern
+
+  @name("scalanative_atomic_compare_exchange_strong_ref")
+  def atomic_compare_exchange_strong_ref[T <: AnyRef](ptr: Ptr[T], expected: Ptr[T], desired: T): CBool = extern
+  @name("scalanative_atomic_compare_exchange_strong_explicit_ref")
+  def atomic_compare_exchange_strong_explicit_ref[T <: AnyRef](ptr: Ptr[T], expected: Ptr[T], desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order): CBool = extern
+
+  @name("scalanative_atomic_compare_exchange_weak_ref")
+  def atomic_compare_exchange_weak_ref[T <: AnyRef](ptr: Ptr[T], expected: Ptr[T], desired: T): CBool = extern
+  @name("scalanative_atomic_compare_exchange_weak_explicit_ref")
+  def atomic_compare_exchange_weak_explicit_ref[T <: AnyRef](ptr: Ptr[T], expected: Ptr[T], desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order): CBool = extern
+
 
   // Helper wrappers
   %{
@@ -331,24 +362,24 @@ import scala.language.implicitConversions
     def atomic: AtomicRef[T] = new AtomicRef[T](ptr)
   }
   final class AtomicRef[T <: AnyRef](private val underlying: Ptr[T]) extends AnyVal {
-    def init(value: T): Unit = atomic_init(underlying, value)
+    def init(value: T): Unit = atomic_init_ref(underlying, value)
 
-    def load(): T = atomic_load(underlying)
-    def load(memoryOrder: memory_order): T =  atomic_load_explicit(underlying, memoryOrder)
+    def load(): T = atomic_load_ref(underlying)
+    def load(memoryOrder: memory_order): T =  atomic_load_explicit_ref(underlying, memoryOrder)
 
-    def store(value: T): Unit = atomic_store(underlying, value)
-    def store(value: T, memoryOrder: memory_order): Unit = atomic_store_explicit(underlying, value, memoryOrder)
+    def store(value: T): Unit = atomic_store_ref(underlying, value)
+    def store(value: T, memoryOrder: memory_order): Unit = atomic_store_explicit_ref(underlying, value, memoryOrder)
 
-    def exchange(value: T): T = atomic_exchange(underlying, value)
-    def exchange(value: T, memoryOrder: memory_order): T = atomic_exchange_explicit(underlying, value, memoryOrder)
+    def exchange(value: T): T = atomic_exchange_ref(underlying, value)
+    def exchange(value: T, memoryOrder: memory_order): T = atomic_exchange_explicit_ref(underlying, value, memoryOrder)
     
-    def compareExchangeStrong(expected: Ptr[T], desired: T): Boolean = atomic_compare_exchange_strong(underlying, expected, desired)
-    def compareExchangeStrong(expected: Ptr[T], desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order): Boolean = atomic_compare_exchange_strong_explicit(underlying, expected, desired, memoryOrderOnSuccess, memoryOrderOnFailure)
-    def compareExchangeStrong(expected: Ptr[T], desired: T, memoryOrder: memory_order): Boolean = atomic_compare_exchange_strong_explicit(underlying, expected, desired, memoryOrder, memoryOrder)
+    def compareExchangeStrong(expected: Ptr[T], desired: T): Boolean = atomic_compare_exchange_strong_ref(underlying, expected, desired)
+    def compareExchangeStrong(expected: Ptr[T], desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order): Boolean = atomic_compare_exchange_strong_explicit_ref(underlying, expected, desired, memoryOrderOnSuccess, memoryOrderOnFailure)
+    def compareExchangeStrong(expected: Ptr[T], desired: T, memoryOrder: memory_order): Boolean = atomic_compare_exchange_strong_explicit_ref(underlying, expected, desired, memoryOrder, memoryOrder)
 
-    def compareExchangeWeak(expected: Ptr[T], desired: T): Boolean = atomic_compare_exchange_weak(underlying, expected, desired)
-    def compareExchangeWeak(expected: Ptr[T], desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order): Boolean = atomic_compare_exchange_weak_explicit(underlying, expected, desired, memoryOrderOnSuccess, memoryOrderOnFailure)
-    def compareExchangeWeak(expected: Ptr[T], desired: T, memoryOrder: memory_order): Boolean = atomic_compare_exchange_weak_explicit(underlying, expected, desired, memoryOrder, memoryOrder)
+    def compareExchangeWeak(expected: Ptr[T], desired: T): Boolean = atomic_compare_exchange_weak_ref(underlying, expected, desired)
+    def compareExchangeWeak(expected: Ptr[T], desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order): Boolean = atomic_compare_exchange_weak_explicit_ref(underlying, expected, desired, memoryOrderOnSuccess, memoryOrderOnFailure)
+    def compareExchangeWeak(expected: Ptr[T], desired: T, memoryOrder: memory_order): Boolean = atomic_compare_exchange_weak_explicit_ref(underlying, expected, desired, memoryOrder, memoryOrder)
 
     def fetchAdd(value: T): T = atomic_fetch_add(underlying, value)
     def fetchAdd(value: T, memoryOrder: memory_order): T = atomic_fetch_add_explicit(underlying, value, memoryOrder)
@@ -368,34 +399,34 @@ import scala.language.implicitConversions
     // A raw slot, a Tag[AnyRef] would need a ClassTag
     def compareExchangeStrong(expectedValue: T, desired: T)(implicit dummy: DummyImplicit): Boolean = {
       val expectedSlot = Intrinsics.stackalloc[RawPtr]()
-      Intrinsics.storeObject(expectedSlot, expectedValue)
-      atomic_compare_exchange_strong(underlying, fromRawPtr[T](expectedSlot), desired)
+      Intrinsics.storeRawPtr(expectedSlot, Intrinsics.castObjectToRawPtr(expectedValue))
+      atomic_compare_exchange_strong_ref(underlying, fromRawPtr[T](expectedSlot), desired)
     }
     def compareExchangeStrong(expectedValue: T, desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order)(implicit dummy: DummyImplicit): Boolean = {
       val expectedSlot = Intrinsics.stackalloc[RawPtr]()
-      Intrinsics.storeObject(expectedSlot, expectedValue)
-      atomic_compare_exchange_strong_explicit(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrderOnSuccess, memoryOrderOnFailure)
+      Intrinsics.storeRawPtr(expectedSlot, Intrinsics.castObjectToRawPtr(expectedValue))
+      atomic_compare_exchange_strong_explicit_ref(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrderOnSuccess, memoryOrderOnFailure)
     }
     def compareExchangeStrong(expectedValue: T, desired: T, memoryOrder: memory_order)(implicit dummy: DummyImplicit): Boolean = {
       val expectedSlot = Intrinsics.stackalloc[RawPtr]()
-      Intrinsics.storeObject(expectedSlot, expectedValue)
-      atomic_compare_exchange_strong_explicit(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrder, memoryOrder)
+      Intrinsics.storeRawPtr(expectedSlot, Intrinsics.castObjectToRawPtr(expectedValue))
+      atomic_compare_exchange_strong_explicit_ref(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrder, memoryOrder)
     }
 
     def compareExchangeWeak(expectedValue: T, desired: T): Boolean = {
       val expectedSlot = Intrinsics.stackalloc[RawPtr]()
-      Intrinsics.storeObject(expectedSlot, expectedValue)
-      atomic_compare_exchange_weak(underlying, fromRawPtr[T](expectedSlot), desired)
+      Intrinsics.storeRawPtr(expectedSlot, Intrinsics.castObjectToRawPtr(expectedValue))
+      atomic_compare_exchange_weak_ref(underlying, fromRawPtr[T](expectedSlot), desired)
     }
     def compareExchangeWeak(expectedValue: T, desired: T, memoryOrderOnSuccess: memory_order, memoryOrderOnFailure: memory_order)(implicit dummy: DummyImplicit): Boolean = {
       val expectedSlot = Intrinsics.stackalloc[RawPtr]()
-      Intrinsics.storeObject(expectedSlot, expectedValue)
-      atomic_compare_exchange_weak_explicit(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrderOnSuccess, memoryOrderOnFailure)
+      Intrinsics.storeRawPtr(expectedSlot, Intrinsics.castObjectToRawPtr(expectedValue))
+      atomic_compare_exchange_weak_explicit_ref(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrderOnSuccess, memoryOrderOnFailure)
     }
     def compareExchangeWeak(expectedValue: T, desired: T, memoryOrder: memory_order)(implicit dummy: DummyImplicit): Boolean = {
       val expectedSlot = Intrinsics.stackalloc[RawPtr]()
-      Intrinsics.storeObject(expectedSlot, expectedValue)
-      atomic_compare_exchange_weak_explicit(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrder, memoryOrder)
+      Intrinsics.storeRawPtr(expectedSlot, Intrinsics.castObjectToRawPtr(expectedValue))
+      atomic_compare_exchange_weak_explicit_ref(underlying, fromRawPtr[T](expectedSlot), desired, memoryOrder, memoryOrder)
     }
   }
 }
