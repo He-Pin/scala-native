@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../stack_frame_slice/StackMapV2Adapter.h"
+#include "../StackMapV2Adapter.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -174,16 +174,30 @@ CfiFrameStatus CfiCsrIndex_QueryFde(const CfiCsrIndex *idx,
 
 /*
  * StackMapV2CsrSaveHook-compatible callback (ctx = const CfiCsrIndex *).
+ * Queries CFI state at (strippedPC - 1) when strippedPC > funcAddr (handling
+ * noreturn tail calls where RA == fde->pcEnd and shrink-wrap epilogues) and
+ * verifies fde->pcBegin <= funcAddr. Writes back callerSpDeltaBytes,
+ * returnAddrOffset (when saved in CFI), csrSaveOffsets[], and csrPresentMask.
  * Returns true for CFI_STATUS_OK_SP_BASED, or for CFI_STATUS_OK_FP_BASED only
  * when both allowFpFrameSizeFallback and attestNoDynamicStack are enabled.
- * Otherwise returns false so StackMapV2Adapter falls back to csrPresentMask = 0.
  */
 bool CfiCsrExtractor_Hook(uintptr_t funcAddr,
                           uintptr_t strippedPC,
-                          uint32_t frameSizeBytes,
-                          uint32_t csrSaveOffsets[REFMAP_MAX_CSR_REGS],
-                          uint32_t *outCsrPresentMask,
+                          uint64_t rawStackSize,
+                          SafepointFrameInfo *inoutFrame,
                           void *ctx);
+
+/*
+ * StackMapV2FpDeltaHook-compatible callback (ctx = const CfiCsrIndex *).
+ * Returns true and sets *outFpToSpDelta = (spToCfa - cfaOffset) only for
+ * verified fixed FP-based frames when allowFpFrameSizeFallback and
+ * attestNoDynamicStack are both enabled.
+ */
+bool CfiCsrExtractor_FpDeltaHook(uintptr_t funcAddr,
+                                 uintptr_t strippedPC,
+                                 uint64_t rawStackSize,
+                                 int64_t *outFpToSpDelta,
+                                 void *ctx);
 
 /*
  * Map a DWARF register number to its canonical CSR index in

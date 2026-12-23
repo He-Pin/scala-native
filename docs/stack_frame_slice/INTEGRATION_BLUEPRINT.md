@@ -78,7 +78,7 @@ def canStackAllocOneShotLambda(
 ```
 Re-enable `stackAlloc(slot, n)` under `delimcc_oneshot` **only when all 3 hold**:
 1. `meta.usesOneShotContinuations` is active **and** `StackFrameSlice v2` is enabled for the Helix runtime build.
-2. The lambda's `captureFields` are precisely described in the frame's `ReferenceMap v2` (no opaque/untracked interior pointers, and no reliance on the removed `HelixPushStackRoots` linked list).
+2. **`forbidRefCaptures = true` (zero GC-ref / `Ptr` captures inside the stack-allocated lambda)**: LLVM statepoints and `HelixStatepointPlugin.cpp` treat `AllocaInst` as non-GC values, so captured heap references stored inside a stack `alloca` are NOT tracked or relocated by `ReferenceMap v2` unless captures are scalarized into SSA GC values or explicitly rooted outside the `alloca`.
 3. Intra-procedural escape check proves the lambda reference does **not** escape the enclosing frame across a `suspend` / `continuation_oneshot_suspend` call (e.g., passed as argument to a suspend callback, stored into a heap field/array/global, or returned from the method).
 
 Then `Lower.scala` stays a 1-line guard:

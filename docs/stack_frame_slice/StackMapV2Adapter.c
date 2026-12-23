@@ -2,7 +2,7 @@
  * StackMapV2Adapter.c - Clean-room LLVM .llvm_stackmaps v3 -> ReferenceMap v2
  * & SafepointFrameInfo adapter.
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "StackMapV2Adapter.h"
@@ -11,13 +11,16 @@
 
 #define SMV2_HASH_EMPTY ((uint32_t)0xFFFFFFFFU)
 
-/* Target architecture SP DWARF register number for INDIRECT stack slots. */
+/* Target architecture SP/FP DWARF register numbers for INDIRECT stack slots. */
 #if defined(__x86_64__) || defined(_M_X64)
 #define SMV2_ARCH_SP_DWARF_REG ((uint16_t)7U)  /* RSP */
+#define SMV2_ARCH_FP_DWARF_REG ((uint16_t)6U)  /* RBP */
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define SMV2_ARCH_SP_DWARF_REG ((uint16_t)31U) /* SP */
+#define SMV2_ARCH_FP_DWARF_REG ((uint16_t)29U) /* X29 */
 #else
 #define SMV2_ARCH_SP_DWARF_REG ((uint16_t)0xFFFFU)
+#define SMV2_ARCH_FP_DWARF_REG ((uint16_t)0xFFFFU)
 #endif
 
 /* ---------- Architecture helpers ---------- */
@@ -459,18 +462,40 @@ static void decode_llvm_loc(const uint8_t *p, LlvmLoc *out) {
   memcpy(&out->offset, p + 8U, 4U);
 }
 
-/* Accept only SP-relative, pointer-sized, pointer-aligned INDIRECT slots. */
-static bool is_aligned_ptr_slot(const LlvmLoc *loc) {
-  if (loc->type != SMV2_LOC_INDIRECT) {
+/* Accept SP-relative pointer-sized aligned INDIRECT slots, or fixed-frame
+ * FP-indirect slots converted to SP-relative offsets when a verified FP-SP
+ * delta is supplied by CFI metadata. */
+static bool try_resolve_ptr_slot(const LlvmLoc *loc,
+                                 bool hasFpToSpDelta,
+                                 int64_t fpToSpDelta,
+                                 int32_t *outSpOffset) {
+  if (loc->type != SMV2_LOC_INDIRECT ||
+      loc->size != (uint16_t)sizeof(void *)) {
     return false;
   }
-  if (loc->dwarfReg != SMV2_ARCH_SP_DWARF_REG) {
+  int64_t spOff = 0;
+  if (loc->dwarfReg == SMV2_ARCH_SP_DWARF_REG) {
+    spOff = (int64_t)loc->offset;
+  } else if (loc->dwarfReg == SMV2_ARCH_FP_DWARF_REG && hasFpToSpDelta) {
+    if ((loc->offset > 0 && fpToSpDelta > INT64_MAX - (int64_t)loc->offset) ||
+        (loc->offset < 0 && fpToSpDelta < INT64_MIN - (int64_t)loc->offset)) {
+      return false;
+    }
+    spOff = fpToSpDelta + (int64_t)loc->offset;
+    if (spOff < 0 || spOff > (int64_t)INT32_MAX) {
+      return false;
+    }
+  } else {
     return false;
   }
-  if (loc->size != (uint16_t)sizeof(void *)) {
+  if (spOff < (int64_t)INT32_MIN || spOff > (int64_t)INT32_MAX) {
     return false;
   }
-  return (((uint32_t)loc->offset) & (uint32_t)(sizeof(void *) - 1U)) == 0U;
+  if (((uint64_t)spOff & (uint64_t)(sizeof(void *) - 1U)) != 0U) {
+    return false;
+  }
+  *outSpOffset = (int32_t)spOff;
+  return true;
 }
 
 static bool is_tracked_csr_ptr_reg(const LlvmLoc *loc, uint32_t *outCsrIdx) {
@@ -522,6 +547,7 @@ int StackMapV2_Parse(StackMapV2Index *idx,
   if (opts == NULL) {
     opts = &defaultOpts;
   }
+  idx->pieSlide = opts->pieSlide;
 
   PoolBuilder pool;
   memset(&pool, 0, sizeof(pool));
@@ -720,6 +746,12 @@ int StackMapV2_Parse(StackMapV2Index *idx,
         }
       }
 
+      /* Skip linker-GC'd stub records (fnAddr == 0) cleanly. */
+      if (fnAddr == 0U) {
+        idx->stats.zeroAddrStubsSkipped++;
+        continue;
+      }
+
       /* Guard fnAddr + instrOffset against 64-bit wraparound. */
       if ((uint64_t)instrOffset > UINT64_MAX - fnAddr) {
         free(funcs);
@@ -727,8 +759,45 @@ int StackMapV2_Parse(StackMapV2Index *idx,
         goto fail;
       }
 
+      uintptr_t rawPC = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+      uintptr_t strippedPC = SFS_StripCodePtr(rawPC);
+      bool isDynamicFrame = (fnStackSize == UINT64_MAX);
+      uint32_t frameSize = (fnStackSize <= (uint64_t)UINT32_MAX)
+                               ? (uint32_t)fnStackSize
+                               : 0U;
+
+      SafepointFrameInfo frameInfo;
+      memset(&frameInfo, 0, sizeof(frameInfo));
+      frameInfo.frameSizeBytes = frameSize;
+      if (!isDynamicFrame && fnStackSize <= (uint64_t)UINT32_MAX) {
+        frameInfo.callerSpDeltaBytes = StackMapV2_ArchCallerSpDelta(frameSize);
+        frameInfo.returnAddrOffset = StackMapV2_ArchReturnAddrOffset(frameSize);
+      }
+
+      bool csrHit = false;
+      if (opts->csrHook != NULL) {
+        if (opts->csrHook((uintptr_t)fnAddr, strippedPC, fnStackSize,
+                          &frameInfo, opts->csrHookCtx)) {
+          csrHit = true;
+          idx->stats.csrHookHits++;
+        } else {
+          frameInfo.csrPresentMask = 0U;
+          idx->stats.csrHookMisses++;
+        }
+      }
+
+      bool hasFpToSpDelta = false;
+      int64_t fpToSpDelta = 0;
+      if (opts->fpDeltaHook != NULL) {
+        hasFpToSpDelta = opts->fpDeltaHook((uintptr_t)fnAddr, strippedPC,
+                                           fnStackSize, &fpToSpDelta,
+                                           opts->fpDeltaHookCtx);
+      }
+
       /* Parse statepoint header: 3 CONSTANT locs -> callConv, patchBytes, numDeopt.
-       * Overflow-safe bounds check against l2.offset = INT32_MAX. */
+       * Never silently fall back to gcStartIdx = 0 on malformed headers. */
+      bool forceUnknown = false;
+      bool headerValid = false;
       uint32_t gcStartIdx = 0U;
       if (numLocs >= 3U) {
         LlvmLoc l0, l1, l2;
@@ -739,18 +808,38 @@ int StackMapV2_Parse(StackMapV2Index *idx,
             l2.type == SMV2_LOC_CONSTANT && l2.offset >= 0 &&
             (uint32_t)l2.offset <= (uint32_t)numLocs - 3U) {
           gcStartIdx = 3U + (uint32_t)l2.offset;
+          headerValid = true;
         }
       }
 
-      uint32_t gcLocCount = (uint32_t)numLocs - gcStartIdx;
+      if (!headerValid) {
+        if (opts->fallbackOnUnsupportedDerived) {
+          forceUnknown = true;
+          idx->stats.derivedFallbacks++;
+        } else {
+          free(funcs);
+          rc = SMV2_ERR_FORMAT;
+          goto fail;
+        }
+      }
+
+      /* Dynamic frame sentinel (UINT64_MAX) with no SP-based CFI metadata
+       * must degrade conservatively to REFMAP_UNKNOWN_OFFSET. */
+      if (!forceUnknown && (isDynamicFrame || fnStackSize > (uint64_t)UINT32_MAX) && !csrHit) {
+        forceUnknown = true;
+        frameInfo.callerSpDeltaBytes = 0U;
+        frameInfo.returnAddrOffset = 0;
+        frameInfo.csrPresentMask = 0U;
+      }
+
+      uint32_t gcLocCount = headerValid ? ((uint32_t)numLocs - gcStartIdx) : 0U;
       uint32_t directStackCount = 0U;
       uint32_t directRegMask = 0U;
       uint32_t derivedCount = 0U;
       uint32_t derivedRegMaskUsed = 0U;
-      bool forceUnknown = false;
 
       /* Odd trailing location cannot form a complete (base, derived) pair. */
-      if ((gcLocCount & 1U) != 0U) {
+      if (!forceUnknown && (gcLocCount & 1U) != 0U) {
         if (opts->fallbackOnUnsupportedDerived) {
           forceUnknown = true;
           idx->stats.derivedFallbacks++;
@@ -781,7 +870,9 @@ int StackMapV2_Parse(StackMapV2Index *idx,
 
           /* Validate base location. */
           uint32_t baseCsrIdx = UINT32_MAX;
-          bool baseIsStack = is_aligned_ptr_slot(&baseLoc);
+          int32_t baseSpOff = 0;
+          bool baseIsStack = try_resolve_ptr_slot(&baseLoc, hasFpToSpDelta,
+                                                  fpToSpDelta, &baseSpOff);
           bool baseIsReg = !baseIsStack &&
                            is_tracked_csr_ptr_reg(&baseLoc, &baseCsrIdx);
           if (!baseIsStack && !baseIsReg) {
@@ -809,7 +900,7 @@ int StackMapV2_Parse(StackMapV2Index *idx,
               free(funcs);
               goto fail;
             }
-            wb.directStack[directStackCount++] = baseLoc.offset;
+            wb.directStack[directStackCount++] = baseSpOff;
           } else {
             directRegMask |= (1U << baseCsrIdx);
           }
@@ -821,7 +912,9 @@ int StackMapV2_Parse(StackMapV2Index *idx,
 
           /* Validate derived location. */
           uint32_t derCsrIdx = UINT32_MAX;
-          bool derIsStack = is_aligned_ptr_slot(&derLoc);
+          int32_t derSpOff = 0;
+          bool derIsStack = try_resolve_ptr_slot(&derLoc, hasFpToSpDelta,
+                                                 fpToSpDelta, &derSpOff);
           bool derIsReg = !derIsStack &&
                           is_tracked_csr_ptr_reg(&derLoc, &derCsrIdx);
           if (!derIsStack && !derIsReg) {
@@ -853,10 +946,10 @@ int StackMapV2_Parse(StackMapV2Index *idx,
           ReferenceMapRawDerived *d = &wb.derived[derivedCount++];
           d->derivedIsReg = derIsReg;
           d->derivedRegIdx = derIsReg ? derCsrIdx : 0U;
-          d->slotOffsetBytes = derIsStack ? derLoc.offset : 0;
+          d->slotOffsetBytes = derIsStack ? derSpOff : 0;
           d->baseIsReg = baseIsReg;
           d->baseRegIdx = baseIsReg ? baseCsrIdx : 0U;
-          d->baseOffsetBytes = baseIsStack ? baseLoc.offset : 0;
+          d->baseOffsetBytes = baseIsStack ? baseSpOff : 0;
           if (derIsReg) {
             if ((derivedRegMaskUsed & (1U << derCsrIdx)) != 0U) {
               if (opts->fallbackOnUnsupportedDerived) {
@@ -966,32 +1059,10 @@ int StackMapV2_Parse(StackMapV2Index *idx,
         }
       }
 
-      uintptr_t rawPC = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
-      uintptr_t strippedPC = SFS_StripCodePtr(rawPC);
-      uint32_t frameSize = (fnStackSize <= (uint64_t)UINT32_MAX)
-                               ? (uint32_t)fnStackSize
-                               : 0U;
-
       RecordTemp *rt = &recs[recCount++];
       rt->pc = strippedPC;
-      memset(&rt->frame, 0, sizeof(rt->frame));
+      rt->frame = frameInfo;
       rt->frame.mapOffset = mapOffset;
-      rt->frame.frameSizeBytes = frameSize;
-      rt->frame.callerSpDeltaBytes = StackMapV2_ArchCallerSpDelta(frameSize);
-      rt->frame.returnAddrOffset = StackMapV2_ArchReturnAddrOffset(frameSize);
-
-      if (opts->csrHook != NULL) {
-        uint32_t csrMask = 0U;
-        if (opts->csrHook((uintptr_t)fnAddr, strippedPC, frameSize,
-                          rt->frame.csrSaveOffsets, &csrMask,
-                          opts->csrHookCtx)) {
-          rt->frame.csrPresentMask = csrMask;
-          idx->stats.csrHookHits++;
-        } else {
-          rt->frame.csrPresentMask = 0U;
-          idx->stats.csrHookMisses++;
-        }
-      }
     }
 
     free(funcs);
@@ -1014,7 +1085,9 @@ int StackMapV2_Parse(StackMapV2Index *idx,
     qsort(recs, (size_t)recCount, sizeof(RecordTemp), cmp_record_temp_by_pc);
   }
 
-  /* Deduplicate or reject duplicate stripped PCs. */
+  /* Deduplicate or reject duplicate stripped PCs. Conflicting metadata
+   * degrades deterministically to REFMAP_UNKNOWN_OFFSET instead of relying on
+   * unstable qsort ordering. */
   {
     uint32_t i;
     for (i = 0U; i < recCount; i++) {
@@ -1022,6 +1095,14 @@ int StackMapV2_Parse(StackMapV2Index *idx,
         if (opts->rejectDuplicatePcs) {
           rc = SMV2_ERR_DUPLICATE_PC;
           goto fail;
+        }
+        if (memcmp(&recs[i].frame, &recs[uniqueCount - 1U].frame,
+                   sizeof(SafepointFrameInfo)) != 0) {
+          if (recs[uniqueCount - 1U].frame.mapOffset != REFMAP_UNKNOWN_OFFSET) {
+            idx->stats.unknownMapRecords++;
+          }
+          memset(&recs[uniqueCount - 1U].frame, 0, sizeof(SafepointFrameInfo));
+          recs[uniqueCount - 1U].frame.mapOffset = REFMAP_UNKNOWN_OFFSET;
         }
         idx->stats.duplicatePcsSkipped++;
         continue;
@@ -1078,14 +1159,18 @@ void StackMapV2_Destroy(StackMapV2Index *idx) {
   memset(idx, 0, sizeof(*idx));
 }
 
-StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
-                                         SafepointFrameInfo *outInfo,
-                                         void *lookupCtx) {
-  const StackMapV2Index *idx = (const StackMapV2Index *)lookupCtx;
+void StackMapV2_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide) {
+  if (idx != NULL) {
+    idx->pieSlide = pieSlide;
+  }
+}
+
+static StackFrameLookupStatus lookup_stripped_key(const StackMapV2Index *idx,
+                                                  uintptr_t key,
+                                                  SafepointFrameInfo *outInfo) {
   if (idx == NULL || outInfo == NULL || idx->count == 0U) {
     return SFS_LOOKUP_UNKNOWN;
   }
-  uintptr_t key = SFS_StripCodePtr(strippedIP);
 
   if (idx->hashSlots != NULL) {
     uint32_t slot = hash_pc(key) & idx->hashMask;
@@ -1119,6 +1204,23 @@ StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
   return SFS_LOOKUP_UNKNOWN;
 }
 
+StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
+                                         SafepointFrameInfo *outInfo,
+                                         void *lookupCtx) {
+  const StackMapV2Index *idx = (const StackMapV2Index *)lookupCtx;
+  if (idx == NULL || outInfo == NULL || idx->count == 0U) {
+    return SFS_LOOKUP_UNKNOWN;
+  }
+  uintptr_t key = SFS_StripCodePtr(strippedIP);
+  if (idx->pieSlide != 0U) {
+    if (key < idx->pieSlide) {
+      return SFS_LOOKUP_UNKNOWN;
+    }
+    key -= idx->pieSlide;
+  }
+  return lookup_stripped_key(idx, key, outInfo);
+}
+
 StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
                                                   uintptr_t runtimeIP,
                                                   uintptr_t pieSlide,
@@ -1127,5 +1229,5 @@ StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
   if (stripped < pieSlide) {
     return SFS_LOOKUP_UNKNOWN;
   }
-  return StackMapV2_Lookup(stripped - pieSlide, outInfo, (void *)idx);
+  return lookup_stripped_key(idx, stripped - pieSlide, outInfo);
 }

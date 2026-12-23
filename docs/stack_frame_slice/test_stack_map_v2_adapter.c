@@ -1,7 +1,7 @@
 /*
  * test_stack_map_v2_adapter.c - Unit & real-data tests for StackMapV2Adapter.
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "StackMapV2Adapter.h"
@@ -137,15 +137,50 @@ static int record_fallback(uintptr_t curSp, uint32_t remainingBytes,
 }
 
 static bool sample_csr_hook(uintptr_t funcAddr, uintptr_t strippedPC,
-                            uint32_t frameSizeBytes,
-                            uint32_t csrSaveOffsets[REFMAP_MAX_CSR_REGS],
-                            uint32_t *outCsrPresentMask, void *ctx) {
+                            uint64_t rawStackSize,
+                            SafepointFrameInfo *inoutFrame, void *ctx) {
   (void)funcAddr;
   (void)strippedPC;
-  (void)frameSizeBytes;
+  (void)rawStackSize;
   (void)ctx;
-  csrSaveOffsets[0] = 32U; /* e.g. rbx saved at sp+32 */
-  *outCsrPresentMask = 1U;
+  inoutFrame->csrSaveOffsets[0] = 32U; /* e.g. rbx saved at sp+32 */
+  inoutFrame->csrPresentMask = 1U;
+  return true;
+}
+
+static bool aarch64_writeback_csr_hook(uintptr_t funcAddr,
+                                       uintptr_t strippedPC,
+                                       uint64_t rawStackSize,
+                                       SafepointFrameInfo *inoutFrame,
+                                       void *ctx) {
+  (void)funcAddr;
+  (void)strippedPC;
+  (void)ctx;
+  if (rawStackSize == UINT64_MAX) {
+    /* Simulate SP-based CFI resolving dynamic frame to 96B with LR at SP+8. */
+    inoutFrame->callerSpDeltaBytes = 96U;
+    inoutFrame->returnAddrOffset = 8;
+    inoutFrame->csrSaveOffsets[0] = 88U; /* x19 at SP+88 */
+    inoutFrame->csrPresentMask = 1U;
+    return true;
+  }
+  inoutFrame->callerSpDeltaBytes = 96U;
+  inoutFrame->returnAddrOffset = 8; /* overrides x86 heuristic 88 */
+  inoutFrame->csrSaveOffsets[0] = 88U;
+  inoutFrame->csrPresentMask = 1U;
+  return true;
+}
+
+static bool fixed_fp_delta_hook(uintptr_t funcAddr,
+                                uintptr_t strippedPC,
+                                uint64_t rawStackSize,
+                                int64_t *outFpToSpDelta,
+                                void *ctx) {
+  (void)funcAddr;
+  (void)strippedPC;
+  (void)rawStackSize;
+  (void)ctx;
+  *outFpToSpDelta = 48; /* FP = SP + 48 */
   return true;
 }
 
@@ -521,7 +556,7 @@ static void test_adversarial_regressions(void) {
     free(b.data);
   }
 
-  /* 4. [P1-1] l2.offset = INT32_MAX must not trigger signed overflow. */
+  /* 4. [P1-1 / P1-2] l2.offset = INT32_MAX must fail or mark unknown (never empty). */
   {
     Buf b = {NULL, 0U, 0U};
     emit_header(&b, 3U, 1U, 0U, 1U);
@@ -534,10 +569,13 @@ static void test_adversarial_regressions(void) {
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
+    opts.fallbackOnUnsupportedDerived = false;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+
     opts.fallbackOnUnsupportedDerived = true;
     assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    /* gcStartIdx stays 0 -> odd 3 locs -> safely marked unknown. */
     assert(idx.stats.unknownMapRecords == 1U);
+    assert(idx.stats.emptyMapRecords == 0U);
     StackMapV2_Destroy(&idx);
     free(b.data);
   }
@@ -652,11 +690,226 @@ static void test_adversarial_regressions(void) {
   printf("[PASS] test_adversarial_regressions\n");
 }
 
+static void test_p0_p1_review_fixes(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+  uint16_t spReg = 7U;
+  uint16_t fpReg = 6U;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  uint16_t spReg = 31U;
+  uint16_t fpReg = 29U;
+#else
+  uint16_t spReg = 0U;
+  uint16_t fpReg = 0U;
+#endif
+  StackMapV2Index idx;
+  StackMapV2Options opts;
+  SafepointFrameInfo fi;
+
+  /* A. [P0-4a] AArch64-style returnAddrOffset + callerSpDeltaBytes writeback. */
+  {
+    Buf b = {NULL, 0U, 0U};
+    emit_header(&b, 3U, 1U, 0U, 1U);
+    emit_func(&b, 0x10000U, 96U, 1U);
+    emit_sp_header(&b, 1U, 0x10U, 3U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    opts.csrHook = aarch64_writeback_csr_hook;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMapV2_Lookup(0x10010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(fi.callerSpDeltaBytes == 96U);
+    assert(fi.returnAddrOffset == 8);
+    assert(fi.csrPresentMask == 1U);
+    assert(fi.csrSaveOffsets[0] == 88U);
+    StackMapV2_Destroy(&idx);
+    free(b.data);
+  }
+
+  /* B. [P0-4a] UINT64_MAX dynamic frame sentinel: no CFI -> UNKNOWN, SP CFI -> OK. */
+  {
+    Buf b = {NULL, 0U, 0U};
+    emit_header(&b, 3U, 1U, 0U, 1U);
+    emit_func(&b, 0x20000U, UINT64_MAX, 1U);
+    emit_sp_header(&b, 2U, 0x20U, 3U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMapV2_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
+    assert(idx.stats.unknownMapRecords == 1U);
+    StackMapV2_Destroy(&idx);
+
+    opts.csrHook = aarch64_writeback_csr_hook;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMapV2_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(fi.mapOffset == REFMAP_EMPTY_OFFSET);
+    assert(fi.callerSpDeltaBytes == 96U);
+    assert(fi.returnAddrOffset == 8);
+    StackMapV2_Destroy(&idx);
+    free(b.data);
+  }
+
+  /* C. [P1-2] PIE slide stored in index and subtracted in StackMapV2_Lookup. */
+  {
+    const uintptr_t slide = (uintptr_t)0x555500000000ULL;
+    Buf b = {NULL, 0U, 0U};
+    emit_header(&b, 3U, 2U, 0U, 2U);
+    emit_func(&b, 0x30000U, 64U, 1U);
+    emit_func(&b, 0x31000U, 64U, 1U);
+    emit_sp_header(&b, 3U, 0x10U, 3U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+    emit_sp_header(&b, 4U, 0x20U, 3U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    opts.pieSlide = slide;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMapV2_Lookup(slide + 0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMapV2_Lookup(slide + 0x31020U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMapV2_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+    /* LookupWithSlide must NOT double-subtract idx->pieSlide. */
+    assert(StackMapV2_LookupWithSlide(&idx, slide + 0x30010U, slide, &fi) ==
+           SFS_LOOKUP_EXACT);
+    StackMapV2_SetPieSlide(&idx, 0U);
+    assert(StackMapV2_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    StackMapV2_Destroy(&idx);
+    free(b.data);
+  }
+
+  /* D. [P1-2] Fixed-frame FP-indirect -> SP-relative conversion via fpDeltaHook. */
+  {
+    Buf b = {NULL, 0U, 0U};
+    emit_header(&b, 3U, 1U, 0U, 1U);
+    emit_func(&b, 0x40000U, 64U, 1U);
+    emit_sp_header(&b, 5U, 0x08U, 5U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    /* [FP - 16] with fpToSpDelta=48 -> [SP + 32] */
+    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, fpReg, -16);
+    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, fpReg, -16);
+    emit_sp_trailer(&b);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    opts.fpDeltaHook = fixed_fp_delta_hook;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMapV2_Lookup(0x40008U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(fi.mapOffset != REFMAP_UNKNOWN_OFFSET);
+    assert(fi.mapOffset != REFMAP_EMPTY_OFFSET);
+    /* Verify decoded slot offset is SP + 32. */
+    uintptr_t fakeFrame[8];
+    memset(fakeFrame, 0, sizeof(fakeFrame));
+    fakeFrame[4] = (uintptr_t)0xCAFEBABEULL; /* offset 32 = 4 * 8 */
+    VisitLog log;
+    memset(&log, 0, sizeof(log));
+    assert(ReferenceMap_Walk(idx.pool, idx.poolSize, fi.mapOffset,
+                             (uintptr_t)fakeFrame, NULL, 0U,
+                             REFMAP_WALK_SCAN_ONLY, record_slot, record_derived,
+                             &log) == REFMAP_OK);
+    assert(log.directStackHits == 1U);
+    assert(log.lastSeenVals[0] == (uintptr_t)0xCAFEBABEULL);
+    StackMapV2_Destroy(&idx);
+    free(b.data);
+  }
+
+  /* E. [P1-2] numLocs < 3 rejected or marked REFMAP_UNKNOWN_OFFSET (not empty). */
+  {
+    Buf b = {NULL, 0U, 0U};
+    emit_header(&b, 3U, 1U, 0U, 1U);
+    emit_func(&b, 0x50000U, 32U, 1U);
+    emit_sp_header(&b, 6U, 0x04U, 2U); /* < 3 header locs */
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    opts.fallbackOnUnsupportedDerived = false;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+
+    opts.fallbackOnUnsupportedDerived = true;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMapV2_Lookup(0x50004U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
+    assert(idx.stats.emptyMapRecords == 0U);
+    StackMapV2_Destroy(&idx);
+    free(b.data);
+  }
+
+  /* F. [P1-2] Conflicting duplicate PCs degrade to REFMAP_UNKNOWN_OFFSET;
+   *    fnAddr == 0 linker-GC'd stub is skipped cleanly. */
+  {
+    Buf b = {NULL, 0U, 0U};
+    emit_header(&b, 3U, 2U, 0U, 3U);
+    emit_func(&b, 0U, 32U, 1U);       /* linker-GC'd stub */
+    emit_func(&b, 0x60000U, 64U, 2U); /* conflicting duplicate PC */
+    /* Stub record */
+    emit_sp_header(&b, 7U, 0x04U, 3U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+    /* Duplicate PC record 0: empty map */
+    emit_sp_header(&b, 8U, 0x10U, 3U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_sp_trailer(&b);
+    /* Duplicate PC record 1: SP+8 root (conflicts with empty map!) */
+    emit_sp_header(&b, 9U, 0x10U, 5U);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
+    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
+    emit_sp_trailer(&b);
+
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(idx.count == 1U);
+    assert(idx.stats.zeroAddrStubsSkipped == 1U);
+    assert(idx.stats.duplicatePcsSkipped == 1U);
+    assert(StackMapV2_Lookup(0x04U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+    assert(StackMapV2_Lookup(0x60010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
+    assert(fi.callerSpDeltaBytes == 0U);
+    assert(fi.returnAddrOffset == 0);
+    assert(fi.csrPresentMask == 0U);
+    StackMapV2_Destroy(&idx);
+
+    opts.rejectDuplicatePcs = true;
+    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_DUPLICATE_PC);
+    free(b.data);
+  }
+
+  printf("[PASS] test_p0_p1_review_fixes\n");
+}
+
+
 int main(int argc, char **argv) {
   test_reject_bad_inputs();
   test_empty_direct_csr_derived_and_dedup();
   test_duplicate_pcs_and_unsupported_derived();
   test_adversarial_regressions();
+  test_p0_p1_review_fixes();
   if (argc > 1) {
     test_real_section_file(argv[1]);
   }

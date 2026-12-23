@@ -1068,6 +1068,10 @@ int CfiCsrIndex_Parse(CfiCsrIndex *idx,
         break;
       }
       aug[augLen] = '\0';
+      if (augLen > 0U && aug[0] != 'z') {
+        rc = CFI_ERR_UNSUPPORTED;
+        break;
+      }
       cie.hasAugmentationZ = (augLen > 0U && aug[0] == 'z');
 
       if (cie.version == 4U) {
@@ -1119,7 +1123,7 @@ int CfiCsrIndex_Parse(CfiCsrIndex *idx,
           break;
         }
         size_t augEnd = pos + (size_t)augDataLen;
-        for (size_t i = 1U; i < augLen && pos < augEnd; i++) {
+        for (size_t i = 1U; i < augLen; i++) {
           char c = aug[i];
           if (c == 'L') {
             if (!read_u8(ehFrame, augEnd, &pos, &cie.lsdaEncoding)) {
@@ -1141,8 +1145,12 @@ int CfiCsrIndex_Parse(CfiCsrIndex *idx,
               rc = CFI_ERR_TRUNCATED;
               break;
             }
+          } else if (c == 'S' || c == 'B' || c == 'G') {
+            /* Consume 0 bytes in augmentation data. */
+          } else {
+            rc = CFI_ERR_UNSUPPORTED;
+            break;
           }
-          /* 'S', 'B', 'G', etc. consume 0 bytes in augmentation data. */
         }
         if (rc != CFI_OK) {
           break;
@@ -1382,8 +1390,8 @@ static CfiFrameStatus query_fde_ptr(const CfiCsrIndex *idx,
   if (outFrame->raSaved) {
     int64_t raSpOff = 0;
     if (!checked_add_i64(spToCfa, outFrame->raOffsetFromCfa, &raSpOff) ||
-        raSpOff < 0 || raSpOff >= spToCfa || (raSpOff & 7) != 0 ||
-        raSpOff > (int64_t)INT32_MAX) {
+        raSpOff < 0 || raSpOff >= spToCfa || (spToCfa - raSpOff) < 8 ||
+        (raSpOff & 7) != 0 || raSpOff > (int64_t)INT32_MAX) {
       outFrame->status = CFI_STATUS_INVALID_OFFSET;
       return CFI_STATUS_INVALID_OFFSET;
     }
@@ -1401,8 +1409,8 @@ static CfiFrameStatus query_fde_ptr(const CfiCsrIndex *idx,
     }
     int64_t spOff = 0;
     if (!checked_add_i64(spToCfa, curState.csrOffset[r], &spOff) ||
-        spOff < 0 || spOff >= spToCfa || (spOff & 7) != 0 ||
-        spOff > (int64_t)UINT32_MAX) {
+        spOff < 0 || spOff >= spToCfa || (spToCfa - spOff) < 8 ||
+        (spOff & 7) != 0 || spOff > (int64_t)UINT32_MAX) {
       outFrame->status = CFI_STATUS_INVALID_OFFSET;
       return CFI_STATUS_INVALID_OFFSET;
     }
@@ -1447,31 +1455,81 @@ CfiFrameStatus CfiCsrIndex_Query(const CfiCsrIndex *idx,
   return query_fde_ptr(idx, fde, pc, knownFrameSizeBytes, outFrame);
 }
 
+static CfiFrameStatus query_for_safepoint_hook(const CfiCsrIndex *idx,
+                                               uintptr_t funcAddr,
+                                               uintptr_t strippedPC,
+                                               uint64_t rawStackSize,
+                                               CfiResolvedFrame *outFrame) {
+  uint64_t queryPC = (strippedPC > funcAddr && (uint64_t)strippedPC > 0U)
+                         ? ((uint64_t)strippedPC - 1U)
+                         : (uint64_t)strippedPC;
+  uint32_t knownFrameSize = (rawStackSize <= (uint64_t)UINT32_MAX)
+                                ? (uint32_t)rawStackSize
+                                : UINT32_MAX;
+  CfiFrameStatus st = CfiCsrIndex_Query(idx, queryPC, knownFrameSize, outFrame);
+  if (funcAddr != 0U &&
+      (st == CFI_STATUS_OK_SP_BASED || st == CFI_STATUS_OK_FP_BASED) &&
+      (outFrame->fdePcBegin > (uint64_t)funcAddr ||
+       outFrame->fdePcEnd <= (uint64_t)funcAddr)) {
+    outFrame->status = CFI_STATUS_NOT_FOUND;
+    return CFI_STATUS_NOT_FOUND;
+  }
+  return st;
+}
+
 bool CfiCsrExtractor_Hook(uintptr_t funcAddr,
                           uintptr_t strippedPC,
-                          uint32_t frameSizeBytes,
-                          uint32_t csrSaveOffsets[REFMAP_MAX_CSR_REGS],
-                          uint32_t *outCsrPresentMask,
+                          uint64_t rawStackSize,
+                          SafepointFrameInfo *inoutFrame,
                           void *ctx) {
-  (void)funcAddr;
-  if (ctx == NULL || csrSaveOffsets == NULL || outCsrPresentMask == NULL) {
+  if (ctx == NULL || inoutFrame == NULL) {
     return false;
   }
   const CfiCsrIndex *idx = (const CfiCsrIndex *)ctx;
   CfiResolvedFrame frame;
-  CfiFrameStatus st =
-      CfiCsrIndex_Query(idx, (uint64_t)strippedPC, frameSizeBytes, &frame);
+  CfiFrameStatus st = query_for_safepoint_hook(idx, funcAddr, strippedPC,
+                                               rawStackSize, &frame);
   if (st == CFI_STATUS_OK_FP_BASED &&
       !(idx->allowFpFrameSizeFallback && idx->attestNoDynamicStack)) {
-    *outCsrPresentMask = 0U;
+    inoutFrame->csrPresentMask = 0U;
     return false;
   }
   if (st != CFI_STATUS_OK_SP_BASED && st != CFI_STATUS_OK_FP_BASED) {
-    *outCsrPresentMask = 0U;
+    inoutFrame->csrPresentMask = 0U;
     return false;
   }
-  memcpy(csrSaveOffsets, frame.csrSaveOffsets,
+  inoutFrame->callerSpDeltaBytes = frame.callerSpDeltaBytes;
+  if (frame.hasReturnAddrOffset) {
+    inoutFrame->returnAddrOffset = frame.returnAddrOffset;
+  }
+  memcpy(inoutFrame->csrSaveOffsets, frame.csrSaveOffsets,
          sizeof(uint32_t) * REFMAP_MAX_CSR_REGS);
-  *outCsrPresentMask = frame.csrPresentMask;
+  inoutFrame->csrPresentMask = frame.csrPresentMask;
+  return true;
+}
+
+bool CfiCsrExtractor_FpDeltaHook(uintptr_t funcAddr,
+                                 uintptr_t strippedPC,
+                                 uint64_t rawStackSize,
+                                 int64_t *outFpToSpDelta,
+                                 void *ctx) {
+  if (ctx == NULL || outFpToSpDelta == NULL) {
+    return false;
+  }
+  const CfiCsrIndex *idx = (const CfiCsrIndex *)ctx;
+  if (!(idx->allowFpFrameSizeFallback && idx->attestNoDynamicStack)) {
+    return false;
+  }
+  CfiResolvedFrame frame;
+  CfiFrameStatus st = query_for_safepoint_hook(idx, funcAddr, strippedPC,
+                                               rawStackSize, &frame);
+  if (st != CFI_STATUS_OK_FP_BASED) {
+    return false;
+  }
+  int64_t fpToSpDelta = (int64_t)frame.callerSpDeltaBytes - frame.cfaOffset;
+  if (fpToSpDelta < 0) {
+    return false;
+  }
+  *outFpToSpDelta = fpToSpDelta;
   return true;
 }

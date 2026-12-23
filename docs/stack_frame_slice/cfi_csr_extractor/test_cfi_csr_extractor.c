@@ -278,14 +278,15 @@ static void test_x86_64_synthetic(void) {
 
   /* Verify StackMapV2CsrSaveHook compatibility directly */
   StackMapV2CsrSaveHook hook = CfiCsrExtractor_Hook;
-  uint32_t offs[REFMAP_MAX_CSR_REGS];
-  uint32_t mask = 0U;
-  memset(offs, 0, sizeof(offs));
-  assert(hook(0x1000U, 0x1010U, 112U, offs, &mask, &idx) == true);
-  assert(mask == 0x3FU);
-  assert(offs[0] == 64U && offs[1] == 104U && offs[5] == 72U);
-  assert(hook(0x3000U, 0x3010U, 0U, offs, &mask, &idx) == false);
-  assert(mask == 0U);
+  SafepointFrameInfo sfi;
+  memset(&sfi, 0, sizeof(sfi));
+  assert(hook(0x1000U, 0x1010U, 112U, &sfi, &idx) == true);
+  assert(sfi.csrPresentMask == 0x3FU);
+  assert(sfi.csrSaveOffsets[0] == 64U && sfi.csrSaveOffsets[1] == 104U && sfi.csrSaveOffsets[5] == 72U);
+  assert(sfi.callerSpDeltaBytes == 120U);
+  assert(sfi.returnAddrOffset == 112);
+  assert(hook(0x3000U, 0x3010U, 0U, &sfi, &idx) == false);
+  assert(sfi.csrPresentMask == 0U);
 
   /* Re-parse with FP fallback enabled */
   CfiCsrIndex_Destroy(&idx);
@@ -466,18 +467,24 @@ static void test_review_regressions(void) {
   opts.attestNoDynamicStack = false;
   assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_OK);
   assert(CfiCsrIndex_Query(&idx, 0x2010U, 56U, &rf) == CFI_STATUS_OK_FP_BASED);
-  uint32_t offs[REFMAP_MAX_CSR_REGS];
-  uint32_t mask = 0xDEADBEEFU;
-  memset(offs, 0, sizeof(offs));
-  assert(CfiCsrExtractor_Hook(0x2000U, 0x2010U, 56U, offs, &mask, &idx) == false);
-  assert(mask == 0U);
+  SafepointFrameInfo sfi;
+  memset(&sfi, 0, sizeof(sfi));
+  sfi.csrPresentMask = 0xDEADBEEFU;
+  assert(CfiCsrExtractor_Hook(0x2000U, 0x2010U, 56U, &sfi, &idx) == false);
+  assert(sfi.csrPresentMask == 0U);
   CfiCsrIndex_Destroy(&idx);
 
   opts.attestNoDynamicStack = true;
   assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_OK);
-  assert(CfiCsrExtractor_Hook(0x2000U, 0x2010U, 56U, offs, &mask, &idx) == true);
-  assert(mask == (1U << 1));
-  assert(offs[1] == 48U);
+  memset(&sfi, 0, sizeof(sfi));
+  assert(CfiCsrExtractor_Hook(0x2000U, 0x2010U, 56U, &sfi, &idx) == true);
+  assert(sfi.csrPresentMask == (1U << 1));
+  assert(sfi.csrSaveOffsets[1] == 48U);
+  assert(sfi.callerSpDeltaBytes == 64U);
+  assert(sfi.returnAddrOffset == 56);
+  /* FP-based frame with UINT64_MAX rawStackSize must return false. */
+  assert(CfiCsrExtractor_Hook(0x2000U, 0x2010U, UINT64_MAX, &sfi, &idx) == false);
+  assert(sfi.csrPresentMask == 0U);
   CfiCsrIndex_Destroy(&idx);
   bb_free(&b);
 
@@ -812,11 +819,166 @@ static int verify_elf_eh_frame(const char *path) {
   return (errs == 0U) ? 0 : 1;
 }
 
+static void test_p0_p2_review_fixes(void) {
+  /* 1. [P0-4a / P0-4b] AArch64 stp x29, x30, [sp, #-96]!:
+   *    - writeback callerSpDeltaBytes=96, returnAddrOffset=8, x19 @ SP+88
+   *    - RA == fde->pcEnd (RA - 1 lookup) succeeds
+   *    - fde->pcBegin > funcAddr guard rejects adjacent FDE
+   *    - UINT64_MAX dynamic frame sentinel still succeeds on SP-based CFI */
+  {
+    ByteBuf b;
+    bb_init(&b);
+    size_t cie = bb_begin_record(&b);
+    bb_u32(&b, 0U);
+    bb_u8(&b, 1U);
+    bb_bytes(&b, "zR", 3U);
+    bb_uleb(&b, 4U);    /* code_align = 4 */
+    bb_sleb(&b, -8);    /* data_align = -8 */
+    bb_u8(&b, 30U);     /* ra_reg = x30 (30) */
+    bb_uleb(&b, 1U);    /* aug len */
+    bb_u8(&b, 0x04U);   /* DW_EH_PE_udata8 */
+    bb_u8(&b, 0x0CU); bb_uleb(&b, 31U); bb_uleb(&b, 0U); /* CFA = SP + 0 */
+    bb_end_record(&b, cie);
+
+    size_t f = 0U;
+    emit_fde_header(&b, &f, cie, 0x4000U, 0x40U);
+    bb_u8(&b, 0x41U); /* advance_loc 1 * 4 = 4 -> 0x4004 */
+    bb_u8(&b, 0x0EU); bb_uleb(&b, 96U); /* CFA = SP + 96 */
+    bb_u8(&b, 0x9DU); bb_uleb(&b, 12U); /* x29 @ CFA-96 -> SP+0 */
+    bb_u8(&b, 0x9EU); bb_uleb(&b, 11U); /* x30 @ CFA-88 -> SP+8 */
+    bb_u8(&b, 0x93U); bb_uleb(&b, 1U);  /* x19 @ CFA-8  -> SP+88 */
+    bb_end_record(&b, f);
+    bb_u32(&b, 0U);
+
+    CfiCsrOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.arch = CFI_ARCH_AARCH64;
+    CfiCsrIndex idx;
+    assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_OK);
+
+    SafepointFrameInfo sfi;
+    memset(&sfi, 0, sizeof(sfi));
+    sfi.callerSpDeltaBytes = 96U;
+    sfi.returnAddrOffset = 88; /* intentionally wrong heuristic */
+    /* Query at RA == fde->pcEnd (0x4040) -> queries 0x403F */
+    assert(CfiCsrExtractor_Hook(0x4000U, 0x4040U, UINT64_MAX, &sfi, &idx) == true);
+    assert(sfi.callerSpDeltaBytes == 96U);
+    assert(sfi.returnAddrOffset == 8);
+    assert((sfi.csrPresentMask & 1U) != 0U);
+    assert(sfi.csrSaveOffsets[0] == 88U); /* x19 */
+
+    /* Adjacent FDE guard: funcAddr < fde->pcBegin must be rejected. */
+    memset(&sfi, 0, sizeof(sfi));
+    assert(CfiCsrExtractor_Hook(0x3F00U, 0x4020U, 96U, &sfi, &idx) == false);
+    assert(sfi.csrPresentMask == 0U);
+
+    CfiCsrIndex_Destroy(&idx);
+    bb_free(&b);
+  }
+
+  /* 2. [P1-2] CfiCsrExtractor_FpDeltaHook returns exact (spToCfa - cfaOffset)
+   *    only when allowFpFrameSizeFallback && attestNoDynamicStack are enabled. */
+  {
+    ByteBuf b;
+    bb_init(&b);
+    size_t cie = emit_x86_64_cie(&b);
+    size_t f = 0U;
+    emit_fde_header(&b, &f, cie, 0x2000U, 0x40U);
+    bb_u8(&b, 0x41U);
+    bb_u8(&b, 0x0EU); bb_uleb(&b, 16U);
+    bb_u8(&b, 0x86U); bb_uleb(&b, 2U);
+    bb_u8(&b, 0x43U);
+    bb_u8(&b, 0x0DU); bb_uleb(&b, 6U); /* CFA = RBP + 16 */
+    bb_end_record(&b, f);
+    bb_u32(&b, 0U);
+
+    CfiCsrOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.arch = CFI_ARCH_X86_64;
+    opts.allowFpFrameSizeFallback = true;
+    opts.attestNoDynamicStack = true;
+    CfiCsrIndex idx;
+    assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_OK);
+    int64_t fpToSp = -1;
+    /* knownFrameSize=56 => spToCfa=64, cfaOffset=16 => fpToSp=48 */
+    assert(CfiCsrExtractor_FpDeltaHook(0x2000U, 0x2010U, 56U, &fpToSp, &idx) == true);
+    assert(fpToSp == 48);
+    assert(CfiCsrExtractor_FpDeltaHook(0x2000U, 0x2010U, UINT64_MAX, &fpToSp, &idx) == false);
+    CfiCsrIndex_Destroy(&idx);
+    bb_free(&b);
+  }
+
+  /* 3. [P2-2] Unknown CIE augmentation character returns CFI_ERR_UNSUPPORTED. */
+  {
+    ByteBuf b;
+    bb_init(&b);
+    size_t cie = bb_begin_record(&b);
+    bb_u32(&b, 0U);
+    bb_u8(&b, 1U);
+    bb_bytes(&b, "zQR", 4U); /* 'Q' is unknown */
+    bb_uleb(&b, 1U);
+    bb_sleb(&b, -8);
+    bb_u8(&b, 16U);
+    bb_uleb(&b, 1U);
+    bb_u8(&b, 0x04U);
+    bb_end_record(&b, cie);
+    bb_u32(&b, 0U);
+
+    CfiCsrOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.arch = CFI_ARCH_X86_64;
+    CfiCsrIndex idx;
+    assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_ERR_UNSUPPORTED);
+    bb_free(&b);
+  }
+
+  /* 4. Valid 'B' and 'G' augmentation flags are accepted; non-'z' rejected. */
+  {
+    ByteBuf b;
+    bb_init(&b);
+    size_t cie = bb_begin_record(&b);
+    bb_u32(&b, 0U);
+    bb_u8(&b, 1U);
+    bb_bytes(&b, "zBGR", 5U);
+    bb_uleb(&b, 1U);
+    bb_sleb(&b, -8);
+    bb_u8(&b, 16U);
+    bb_uleb(&b, 1U);
+    bb_u8(&b, 0x04U);
+    bb_end_record(&b, cie);
+    bb_u32(&b, 0U);
+
+    CfiCsrOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.arch = CFI_ARCH_X86_64;
+    CfiCsrIndex idx;
+    assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_OK);
+    CfiCsrIndex_Destroy(&idx);
+    bb_free(&b);
+
+    bb_init(&b);
+    cie = bb_begin_record(&b);
+    bb_u32(&b, 0U);
+    bb_u8(&b, 1U);
+    bb_bytes(&b, "eh", 3U); /* non-empty, does not start with 'z' */
+    bb_uleb(&b, 1U);
+    bb_sleb(&b, -8);
+    bb_u8(&b, 16U);
+    bb_end_record(&b, cie);
+    bb_u32(&b, 0U);
+    assert(CfiCsrIndex_Parse(&idx, b.data, b.len, &opts) == CFI_ERR_UNSUPPORTED);
+    bb_free(&b);
+  }
+
+  printf("[PASS] test_p0_p2_review_fixes\n");
+}
+
 int main(int argc, char **argv) {
   test_x86_64_synthetic();
   test_aarch64_synthetic();
   test_malformed_and_dos();
   test_review_regressions();
+  test_p0_p2_review_fixes();
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--elf") == 0 && i + 1 < argc) {
