@@ -164,7 +164,8 @@ private[scalanative] final class HelixLowering(
     insts.foreach(collector.onInst)
     candidates.foreach { id =>
       if (nullChecked.contains(id)) {
-        if (!generateLocalVariables && !disqualified.contains(id)) {
+        if (!generateLocalVariables && !disqualified.contains(id) &&
+            !HelixStatepointGate.isPreciseStatepointMode(meta)) {
           nullCheckOnlyLocals += id
         } else {
           nullComparedLocals += id
@@ -1010,7 +1011,8 @@ private[scalanative] final class HelixLowering(
         nir.Op.Load(nir.Type.Int, slotPtr, memoryOrder),
         unwind
       )
-      if (nullCheckOnlyLocals.contains(n)) {
+      if (nullCheckOnlyLocals.contains(n) &&
+          !HelixStatepointGate.isPreciseStatepointMode(meta)) {
         // enc == 0 <=> ptr == null: skip decode and LVB when only compared to null.
         val enc64 = buf.conv(nir.Conv.Zext, nir.Type.Size, enc, unwind)
         val fakePtr = buf.conv(nir.Conv.Inttoptr, nir.Type.Ptr, enc64, unwind)

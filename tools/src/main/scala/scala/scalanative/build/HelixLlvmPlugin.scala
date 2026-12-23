@@ -65,8 +65,19 @@ private[build] object HelixLlvmPlugin {
         val llvmMajor = Discover.clangMajorVersion(config.compilerConfig)
         val script = locateBuildScript(config)
         val siblingLlvmConfig = findSiblingLlvmConfig(config.clang, llvmMajor)
+        val srcFile = script.getParent.resolve(
+          if (target == "optimizer") "HelixOptimizer.cpp"
+          else "HelixStatepointPlugin.cpp"
+        )
+        val scriptMtime =
+          if (Files.isRegularFile(script)) Files.getLastModifiedTime(script).toMillis
+          else 0L
+        val srcMtime =
+          if (Files.isRegularFile(srcFile)) Files.getLastModifiedTime(srcFile).toMillis
+          else 0L
+        val envLlvmConfig = sys.env.getOrElse("LLVM_CONFIG", "")
         val cacheKey =
-          s"$target|$llvmMajor|${script.toAbsolutePath}|${siblingLlvmConfig.getOrElse("")}"
+          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
 
         val existing = resolvedCache.get(cacheKey)
         if (existing != null && Files.isRegularFile(existing)) existing

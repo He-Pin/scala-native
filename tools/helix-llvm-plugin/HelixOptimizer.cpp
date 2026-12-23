@@ -38,12 +38,14 @@
 //   - Null-store post-write card-table mark elision (when storing `null` to a
 //     ref slot; NEVER elides SATB pre-write barrier on null store).
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -217,32 +219,77 @@ static bool sameBaseObject(const Value *A, const Value *B) {
   return stripToBaseObject(A) == stripToBaseObject(B);
 }
 
-// Extract (fieldIndex) if Ptr addresses a field of `@scalanative_GC_helix_state`.
-// Returns -1 if Ptr does not address that global.
-static int getHelixStateField(const Value *Ptr) {
-  if (!Ptr) return -1;
-  if (const auto *GV = dyn_cast<GlobalVariable>(Ptr)) {
-    return GV->getName() == "scalanative_GC_helix_state" ? 0 : -1;
-  }
-  if (const auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
-    const auto *GV = dyn_cast<GlobalVariable>(
-        GEP->getPointerOperand()->stripPointerCasts());
-    if (!GV || GV->getName() != "scalanative_GC_helix_state") return -1;
-    if (GEP->getNumIndices() == 2) {
-      auto It = GEP->idx_begin();
-      auto *C0 = dyn_cast<ConstantInt>(It->get());
-      ++It;
-      auto *C1 = dyn_cast<ConstantInt>(It->get());
-      if (C0 && C0->isZero() && C1 && C1->getBitWidth() <= 64) {
-        int64_t Idx = C1->getSExtValue();
-        if (Idx >= 0 && Idx < 16) return static_cast<int>(Idx);
+static bool isAtomicHelperName(StringRef Name) {
+  return Name.starts_with("scalanative_atomic_") ||
+         Name.starts_with("scalanative_GC_helix_atomic_");
+}
+
+static bool isSatbBarrierName(StringRef Name) {
+  return Name == "scalanative_GC_helix_satb_barrier" ||
+         Name == "scalanative_GC_helix_satb_barrier_wide";
+}
+
+static bool isLoadBarrierName(StringRef Name) {
+  return Name == "scalanative_GC_helix_load_barrier" ||
+         Name == "scalanative_GC_helix_load_barrier_wide";
+}
+
+// HelixBarrierState field layout (matches HelixBarriers.scala):
+//   0: evacActive       (i8,  offset 0)
+//   1: markingActive    (i8,  offset 1)
+//   2: weakProcFlags    (i8,  offset 2)
+//   3: regionShift      (i8,  offset 3)
+//   4: heapBase         (i64, offset 8)
+//   5: heapSize         (i64, offset 16)
+//   6: heapDecodeBase   (i64, offset 24)
+//   7: staticDecodeBase (i64, offset 32)
+//   8: csetTable        (ptr, offset 40)
+//   9: cardTable        (ptr, offset 48)
+//  10: cardTableBias    (ptr, offset 56)
+static constexpr int kHelixStateCardTableBiasIdx = 10;
+
+// Extract field index if Ptr addresses a field of `@scalanative_GC_helix_state`.
+// Handles LLVM 16-20 -O2 opaque-pointer constant byte-offset GEPs via
+// stripAndAccumulateConstantOffsets. Returns -1 if Ptr does not match.
+static int getHelixStateField(const Value *Ptr, const DataLayout &DL) {
+  if (!Ptr || !Ptr->getType()->isPointerTy()) return -1;
+  APInt Offset(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+  const Value *Base =
+      Ptr->stripAndAccumulateConstantOffsets(DL, Offset, /*AllowNonInbounds=*/true);
+  const auto *GV = dyn_cast<GlobalVariable>(Base);
+  if (!GV || GV->getName() != "scalanative_GC_helix_state") return -1;
+  if (Offset.isNegative()) return -1;
+  if (Offset.isZero()) return 0;
+
+  uint64_t ByteOff = Offset.getZExtValue();
+  if (auto *ST = dyn_cast<StructType>(GV->getValueType())) {
+    const StructLayout *SL = DL.getStructLayout(ST);
+    for (unsigned i = 0, e = ST->getNumElements(); i < e; ++i) {
+      if (SL->getElementOffset(i) == ByteOff) {
+        return static_cast<int>(i);
       }
     }
+    return -1;
   }
-  return -1;
+
+  switch (ByteOff) {
+    case 0: return 0;
+    case 1: return 1;
+    case 2: return 2;
+    case 3: return 3;
+    case 8: return 4;
+    case 16: return 5;
+    case 24: return 6;
+    case 32: return 7;
+    case 40: return 8;
+    case 48: return 9;
+    case 56: return 10;
+    default: return -1;
+  }
 }
 
 static unsigned cseHelixStateLoads(Function &F, OptStats &Stats) {
+  const DataLayout &DL = F.getParent()->getDataLayout();
   unsigned Removed = 0;
   for (BasicBlock &BB : F) {
     SmallDenseMap<std::pair<int, Type *>, LoadInst *, 8> Cached;
@@ -255,7 +302,7 @@ static unsigned cseHelixStateLoads(Function &F, OptStats &Stats) {
       }
       if (auto *SI = dyn_cast<StoreInst>(&I)) {
         const Value *Base = SI->getPointerOperand()->stripPointerCasts();
-        if (getHelixStateField(Base) >= 0 ||
+        if (getHelixStateField(Base, DL) >= 0 ||
             !isa<GetElementPtrInst>(SI->getPointerOperand()) ||
             !isa<PointerType>(Base->getType()) ||
             Base->getType()->getPointerAddressSpace() == 0) {
@@ -264,7 +311,7 @@ static unsigned cseHelixStateLoads(Function &F, OptStats &Stats) {
         continue;
       }
       if (auto *LI = dyn_cast<LoadInst>(&I)) {
-        int Field = getHelixStateField(LI->getPointerOperand());
+        int Field = getHelixStateField(LI->getPointerOperand(), DL);
         if (Field < 0) continue;
         Stats.StateLoadsSeen++;
         if (LI->isVolatile()) continue;
@@ -424,6 +471,15 @@ static bool mergeBlockHasAtomicOnSlot(const BasicBlock *MergeBB,
           sameBaseObject(RMW->getPointerOperand(), Slot)) {
         return true;
       }
+    } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (const Function *Callee = CB->getCalledFunction()) {
+        if (isAtomicHelperName(Callee->getName())) {
+          return true;
+        }
+      }
+      if (isSafepointOrBarrier(I)) {
+        break;
+      }
     } else if (isSafepointOrBarrier(I)) {
       break;
     }
@@ -442,6 +498,7 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
                               const Value *Slot,
                               const BasicBlock *PredBB,
                               OptStats &Stats) {
+  const DataLayout &DL = AllocInst->getModule()->getDataLayout();
   const BasicBlock *AllocBB = AllocInst->getParent();
   const BasicBlock *CurBB = PredBB;
 
@@ -460,6 +517,14 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
         Stats.SatbSkippedAtomic++;
         return false;
       }
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (const Function *Callee = CB->getCalledFunction()) {
+          if (isAtomicHelperName(Callee->getName())) {
+            Stats.SatbSkippedAtomic++;
+            return false;
+          }
+        }
+      }
       if (isSafepointOrBarrier(I)) {
         Stats.SatbSkippedSafepoint++;
         return false;
@@ -469,33 +534,32 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
           Stats.SatbSkippedPriorStore++;
           return false;
         }
-        // Conservative: if a store touches the same BaseObj, skip only if it
-        // might alias Slot (same pointer after stripping casts, or unknown GEP).
+        if (stripToBaseObject(SI->getValueOperand()) == BaseObj) {
+          Stats.SatbSkippedPriorStore++;
+          return false;
+        }
+        // Conservative: if a store touches the same BaseObj, allow only if
+        // both resolve to non-overlapping constant byte offsets from BaseObj.
         const Value *SPtr = SI->getPointerOperand();
         if (stripToBaseObject(SPtr) == BaseObj) {
-          // If both are direct constant-index GEPs on BaseObj with distinct
-          // field indices, they cannot alias.
-          const auto *SGEP = dyn_cast<GEPOperator>(
-              isa<AddrSpaceCastOperator>(SPtr)
-                  ? cast<AddrSpaceCastOperator>(SPtr)->getPointerOperand()
-                  : SPtr);
-          const auto *TGEP = dyn_cast<GEPOperator>(
-              isa<AddrSpaceCastOperator>(Slot)
-                  ? cast<AddrSpaceCastOperator>(Slot)->getPointerOperand()
-                  : Slot);
           bool Disjoint = false;
-          if (SGEP && TGEP &&
-              SGEP->getPointerOperand() == TGEP->getPointerOperand() &&
-              SGEP->getNumIndices() == TGEP->getNumIndices() &&
-              SGEP->hasAllConstantIndices() &&
-              TGEP->hasAllConstantIndices()) {
-            Disjoint = false;
-            auto SI2 = SGEP->idx_begin();
-            auto TI2 = TGEP->idx_begin();
-            for (; SI2 != SGEP->idx_end(); ++SI2, ++TI2) {
-              if (SI2->get() != TI2->get()) {
+          if (SPtr->getType()->isPointerTy() &&
+              Slot->getType()->isPointerTy()) {
+            APInt SOff(DL.getIndexTypeSizeInBits(SPtr->getType()), 0);
+            APInt TOff(DL.getIndexTypeSizeInBits(Slot->getType()), 0);
+            const Value *SBase = SPtr->stripAndAccumulateConstantOffsets(
+                DL, SOff, /*AllowNonInbounds=*/true);
+            const Value *TBase = Slot->stripAndAccumulateConstantOffsets(
+                DL, TOff, /*AllowNonInbounds=*/true);
+            if (SBase == TBase && !SOff.isNegative() && !TOff.isNegative()) {
+              uint64_t SStart = SOff.getZExtValue();
+              uint64_t SSize =
+                  DL.getTypeStoreSize(SI->getValueOperand()->getType());
+              uint64_t TStart = TOff.getZExtValue();
+              uint64_t TSize = DL.getPointerSize();
+              if ((SStart <= TStart && SSize <= TStart - SStart) ||
+                  (TStart <= SStart && TSize <= SStart - TStart)) {
                 Disjoint = true;
-                break;
               }
             }
           }
@@ -504,6 +568,14 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
             return false;
           }
         }
+        continue;
+      }
+      // Conservatively block all other memory-writing instructions (including
+      // llvm.memcpy/memmove/memset, scalanative_GC_helix_arraycopy_refs, and
+      // any helper that may write to BaseObj).
+      if (I.mayWriteToMemory()) {
+        Stats.SatbSkippedPriorStore++;
+        return false;
       }
     }
     if (ReachedAlloc) {
@@ -527,7 +599,7 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
         const auto *CI = dyn_cast<CallInst>(&Mid->front());
         if (!CI) return false;
         const Function *Callee = CI->getCalledFunction();
-        if (!Callee || Callee->getName() != "scalanative_GC_helix_satb_barrier") {
+        if (!Callee || !isSatbBarrierName(Callee->getName())) {
           return false;
         }
         const auto *BI = dyn_cast<BranchInst>(Mid->getTerminator());
@@ -575,6 +647,7 @@ static void eraseIfTriviallyDead(Instruction *I) {
 }
 
 static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
+  const DataLayout &DL = F.getParent()->getDataLayout();
   unsigned Changed = 0;
 
   // 1. SATB pre-write barrier elision (fresh-alloc & non-heap only; NEVER on null store).
@@ -583,7 +656,7 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
     for (Instruction &I : BB) {
       if (auto *CI = dyn_cast<CallInst>(&I)) {
         if (const Function *Callee = CI->getCalledFunction()) {
-          if (Callee->getName() == "scalanative_GC_helix_satb_barrier") {
+          if (isSatbBarrierName(Callee->getName())) {
             SatbCalls.push_back(CI);
           }
         }
@@ -667,7 +740,7 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
   // 2. Clean-room post-write card-table mark elision on null stores:
   //    `store atomic ptr addrspace(1) null, ptr %Slot` immediately followed by
   //    the card-table dirtying pattern (`ptrtoint %Slot` -> `lshr 9` ->
-  //    load `@scalanative_GC_helix_state[8]` -> `gep` -> `store atomic i8 1`).
+  //    load `@scalanative_GC_helix_state[10]` (cardTableBias) -> `gep` -> `store atomic i8 1`).
   SmallVector<StoreInst *, 16> DeadCardStores;
   for (BasicBlock &BB : F) {
     StoreInst *LastNullStore = nullptr;
@@ -686,10 +759,10 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
         if (LastNullStore) {
           if (auto *CI = dyn_cast<ConstantInt>(SI->getValueOperand())) {
             if (CI->getBitWidth() == 8 && CI->equalsInt(1)) {
-              // Verify this store writes to `helix_state[8][ptrtoint(slot) >> 9]`.
+              // Verify this store writes to `helix_state[10][ptrtoint(slot) >> 9]`.
               if (auto *CardGEP = dyn_cast<GEPOperator>(SI->getPointerOperand())) {
                 if (auto *BaseLoad = dyn_cast<LoadInst>(CardGEP->getPointerOperand())) {
-                  if (getHelixStateField(BaseLoad->getPointerOperand()) == 8 &&
+                  if (getHelixStateField(BaseLoad->getPointerOperand(), DL) == kHelixStateCardTableBiasIdx &&
                       CardGEP->getNumIndices() == 1) {
                     if (auto *Shift = dyn_cast<BinaryOperator>(CardGEP->idx_begin()->get())) {
                       if (Shift->getOpcode() == Instruction::LShr) {
@@ -887,7 +960,7 @@ static unsigned elideLoadBarriers(Function &F, OptStats &Stats) {
     for (Instruction &I : BB) {
       if (auto *CI = dyn_cast<CallInst>(&I)) {
         if (const Function *Callee = CI->getCalledFunction()) {
-          if (Callee->getName() == "scalanative_GC_helix_load_barrier") {
+          if (isLoadBarrierName(Callee->getName())) {
             LBCalls.push_back(CI);
           }
         }

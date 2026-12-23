@@ -207,27 +207,41 @@ struct HelixStatepointStats {
 //   - https://github.com/llvm/llvm-project/pull/75826 (base-pointer conflict propagation)
 //   - https://github.com/llvm/llvm-project/pull/69795 (conflict fixpoint correctness)
 //   - https://github.com/llvm/llvm-project/pull/71201 (pointer/vector width assert guard)
-static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
-                                 DenseSet<Value *> &Visiting) {
-  if (!V || isNonGCValue(V)) return nullptr;
+static Value *resolveBasePointerImpl(Value *V,
+                                     DenseMap<Value *, Value *> &Cache,
+                                     DenseSet<Value *> &Visiting,
+                                     DenseMap<PHINode *, PHINode *> &Placeholders,
+                                     SmallPtrSetImpl<PHINode *> &OpenDeps,
+                                     bool KeepNonGC) {
+  if (!V) return nullptr;
+  if (isNonGCValue(V)) return KeepNonGC ? V : nullptr;
   auto It = Cache.find(V);
   if (It != Cache.end()) return It->second;
+  if (auto *PN = dyn_cast<PHINode>(V)) {
+    auto PIt = Placeholders.find(PN);
+    if (PIt != Placeholders.end()) {
+      OpenDeps.insert(PN);
+      return PIt->second;
+    }
+  }
   if (!Visiting.insert(V).second) {
-    // Cycle on PHI/Select: treat the PHI/Select itself as a potential base so
-    // the conflict propagates cleanly out of the cycle (PR #75826 / #69795).
+    // Cycle on PHI/Select without a placeholder: treat V itself as its base.
     return V;
   }
 
+  SmallPtrSet<PHINode *, 4> LocalDeps;
   Value *Base = V;
   if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
-    Value *B = resolveBasePointer(GEP->getPointerOperand(), Cache, Visiting);
-    Base = B ? B : nullptr;
+    Base = resolveBasePointerImpl(GEP->getPointerOperand(), Cache, Visiting,
+                                  Placeholders, LocalDeps, KeepNonGC);
   } else if (auto *BC = dyn_cast<BitCastInst>(V)) {
-    Base = resolveBasePointer(BC->getOperand(0), Cache, Visiting);
+    Base = resolveBasePointerImpl(BC->getOperand(0), Cache, Visiting,
+                                  Placeholders, LocalDeps, KeepNonGC);
   } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
     Value *Src = ASC->getPointerOperand();
     if (isGCPtrType(Src->getType())) {
-      Base = resolveBasePointer(Src, Cache, Visiting);
+      Base = resolveBasePointerImpl(Src, Cache, Visiting, Placeholders,
+                                    LocalDeps, KeepNonGC);
     } else {
       // C extern returning ptr (addrspace 0) cast to ptr addrspace(1):
       // treat the cast itself as a valid base pointer rather than fabricating
@@ -240,44 +254,76 @@ static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
     (void)RMW;
     Base = V;
   } else if (auto *PN = dyn_cast<PHINode>(V)) {
-    Value *Common = nullptr;
-    bool Conflict = false;
-    bool SawGC = false;
-    for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i) {
+    // Follow upstream RewriteStatepointsForGC.cpp::findBasePointer semantics:
+    // never skip null, constant, or global-object branches. If every incoming
+    // value is already a base (including null/@Global), return PN itself as
+    // its own base. If any incoming value is derived (including derived
+    // self-cycles like gep(%P, 8)), synthesize a shadow base PHINode carrying
+    // each incoming value's true base.
+    const unsigned N = PN->getNumIncomingValues();
+    PHINode *ShadowPN = PHINode::Create(PN->getType(), N,
+                                        PN->getName() + ".base", PN);
+    Placeholders[PN] = ShadowPN;
+    SmallVector<Value *, 8> IncBases;
+    IncBases.reserve(N);
+    bool AnyDerived = false;
+    for (unsigned i = 0; i < N; ++i) {
       Value *Inc = PN->getIncomingValue(i);
-      if (isNonGCValue(Inc)) continue;
-      SawGC = true;
-      Value *B = resolveBasePointer(Inc, Cache, Visiting);
-      if (!B) continue;
-      if (B == PN) continue; // Self-cycle edge
-      if (!Common) {
-        Common = B;
-      } else if (Common != B) {
-        Conflict = true;
-        break;
+      Value *IncBase = nullptr;
+      if (isNonGCValue(Inc)) {
+        IncBase = Inc;
+      } else {
+        IncBase = resolveBasePointerImpl(Inc, Cache, Visiting, Placeholders,
+                                         LocalDeps, /*KeepNonGC=*/true);
+        if (!IncBase) IncBase = Inc;
       }
+      // Only suppress direct self-edges (Inc == PN). Derived self-cycles such
+      // as gep(%P, 8) resolve to ShadowPN != Inc and MUST set AnyDerived so
+      // the interior pointer is never treated as its own GC base.
+      if (Inc != PN && IncBase != Inc) {
+        AnyDerived = true;
+      }
+      IncBases.push_back(IncBase);
     }
-    if (!SawGC) {
-      Base = nullptr;
-    } else if (!Conflict && Common) {
-      Base = Common;
-    } else {
-      // Distinct base pointers merge here: keep the PHI itself as base pointer.
+    Placeholders.erase(PN);
+    LocalDeps.erase(PN);
+    if (!AnyDerived) {
+      if (!ShadowPN->use_empty()) {
+        ShadowPN->replaceAllUsesWith(PN);
+      }
+      ShadowPN->eraseFromParent();
       Base = PN;
+    } else {
+      for (unsigned i = 0; i < N; ++i) {
+        Value *BVal = IncBases[i];
+        if (PN->getIncomingValue(i) == PN) BVal = ShadowPN;
+        ShadowPN->addIncoming(BVal, PN->getIncomingBlock(i));
+      }
+      Base = ShadowPN;
     }
   } else if (auto *SI = dyn_cast<SelectInst>(V)) {
-    Value *TB = resolveBasePointer(SI->getTrueValue(), Cache, Visiting);
-    Value *FB = resolveBasePointer(SI->getFalseValue(), Cache, Visiting);
-    if (!TB && !FB) {
-      Base = nullptr;
-    } else if (TB && !FB) {
-      Base = TB;
-    } else if (!TB && FB) {
-      Base = FB;
-    } else if (TB == FB) {
-      Base = TB;
-    } else {
+    // Follow upstream RewriteStatepointsForGC.cpp::findBasePointer semantics:
+    // preserve null/constant/global branches. If both arms are already bases,
+    // return SI itself; if either arm is derived, synthesize a shadow select
+    // carrying each arm's true base.
+    Value *TV = SI->getTrueValue();
+    Value *FV = SI->getFalseValue();
+    Value *TB = isNonGCValue(TV)
+                    ? TV
+                    : resolveBasePointerImpl(TV, Cache, Visiting, Placeholders,
+                                             LocalDeps, /*KeepNonGC=*/true);
+    Value *FB = isNonGCValue(FV)
+                    ? FV
+                    : resolveBasePointerImpl(FV, Cache, Visiting, Placeholders,
+                                             LocalDeps, /*KeepNonGC=*/true);
+    if (!TB) TB = TV;
+    if (!FB) FB = FV;
+    bool AnyDerived = (TB != TV) || (FB != FV);
+    if (!AnyDerived) {
       Base = SI;
+    } else {
+      Base = SelectInst::Create(SI->getCondition(), TB, FB,
+                                SI->getName() + ".base", SI);
     }
   } else {
     // Argument, Load, CallBase, ExtractValue, etc.
@@ -285,13 +331,22 @@ static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
   }
 
   Visiting.erase(V);
-  // Do not cache provisional self-base results while a parent PHI/Select cycle
-  // is still active; otherwise a sibling PHI can be cached as the base of an
-  // outer PHI that does not dominate it.
-  if (Visiting.empty()) {
+  // Cache immediately whenever the result does not depend on any still-open
+  // outer PHI placeholder so nested Select/PHI nodes share one shadow base.
+  if (LocalDeps.empty()) {
     Cache[V] = Base;
+  } else {
+    OpenDeps.insert(LocalDeps.begin(), LocalDeps.end());
   }
   return Base;
+}
+
+static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
+                                 DenseSet<Value *> &Visiting) {
+  DenseMap<PHINode *, PHINode *> Placeholders;
+  SmallPtrSet<PHINode *, 4> OpenDeps;
+  return resolveBasePointerImpl(V, Cache, Visiting, Placeholders, OpenDeps,
+                                /*KeepNonGC=*/false);
 }
 
 // Copy relevant call/return/param attributes onto the lowered statepoint call,
@@ -506,6 +561,48 @@ static unsigned promoteRawAddrSpacePhis(Function &F) {
   return Promoted;
 }
 
+static bool isRawDerivedChainOp(const Instruction *I) {
+  if (!I->getType()->isPointerTy() ||
+      I->getType()->getPointerAddressSpace() != 0) {
+    return false;
+  }
+  return isa<GetElementPtrInst>(I) || isa<BitCastInst>(I);
+}
+
+static Value *cloneRawChainBefore(AddrSpaceCastInst *ASC,
+                                  Instruction *Leaf,
+                                  Instruction *InsertPt,
+                                  const DenseMap<Instruction *, Instruction *> &ParentOf) {
+  // Build path from Leaf back to ASC.
+  SmallVector<Instruction *, 8> Path;
+  Instruction *Cur = Leaf;
+  while (Cur && Cur != ASC) {
+    Path.push_back(Cur);
+    auto It = ParentOf.find(Cur);
+    Cur = (It != ParentOf.end()) ? It->second : nullptr;
+  }
+  std::reverse(Path.begin(), Path.end());
+
+  Value *SrcForClone = ASC->getPointerOperand();
+  if (auto *SrcGEP = dyn_cast<GetElementPtrInst>(SrcForClone)) {
+    Instruction *ClonedSrcGEP = SrcGEP->clone();
+    ClonedSrcGEP->insertBefore(InsertPt);
+    SrcForClone = ClonedSrcGEP;
+  }
+  Value *ClonedVal = new AddrSpaceCastInst(
+      SrcForClone, ASC->getDestTy(), ASC->getName() + ".rm", InsertPt);
+  for (Instruction *Step : Path) {
+    Instruction *ClonedStep = Step->clone();
+    ClonedStep->setOperand(0, ClonedVal);
+    if (!Step->getName().empty()) {
+      ClonedStep->setName(Step->getName() + ".rm");
+    }
+    ClonedStep->insertBefore(InsertPt);
+    ClonedVal = ClonedStep;
+  }
+  return ClonedVal;
+}
+
 static void rematDerivedRawPtrs(Function &F) {
   SmallVector<AddrSpaceCastInst *, 16> Casts;
   // Single linear pass to collect candidate casts and per-BB safepoint prefix
@@ -531,51 +628,98 @@ static void rematDerivedRawPtrs(Function &F) {
   }
 
   for (AddrSpaceCastInst *ASC : Casts) {
-    SmallVector<Use *, 8> Uses;
-    for (Use &U : ASC->uses()) {
-      Uses.push_back(&U);
-    }
-    if (Uses.empty()) continue;
-
     unsigned ASCSPCount = SPCountBefore.lookup(ASC);
-    bool NeedsRemat = false;
-    for (Use *U : Uses) {
-      auto *User = dyn_cast<Instruction>(U->getUser());
-      if (!User || isa<PHINode>(User) || isa<LandingPadInst>(User)) continue;
-      if (User->getParent() != ASC->getParent()) {
-        NeedsRemat = true;
-        break;
-      }
-      if (SPCountBefore.lookup(User) > ASCSPCount) {
-        NeedsRemat = true;
-        break;
-      }
-    }
-    if (!NeedsRemat) continue;
 
-    // Collect GEP feeding ASC (pure GEP of ptr addrspace(1)).
-    GetElementPtrInst *SrcGEP =
-        dyn_cast<GetElementPtrInst>(ASC->getPointerOperand());
-    for (Use *U : Uses) {
-      auto *User = dyn_cast<Instruction>(U->getUser());
-      if (!User || isa<PHINode>(User) || isa<LandingPadInst>(User)) continue;
-      // Skip if same BB with no safepoint between ASC and User.
-      if (User->getParent() == ASC->getParent() &&
-          SPCountBefore.lookup(User) <= ASCSPCount) {
-        continue;
+    // Walk transitive closure of addrspace(0) GEP / BitCast users with visited
+    // set down to terminal memory/value uses (including unhoisted PHINodes).
+    SmallVector<Instruction *, 16> Closure;
+    SmallPtrSet<Instruction *, 16> Visited;
+    DenseMap<Instruction *, Instruction *> ParentOf;
+    Closure.push_back(ASC);
+    Visited.insert(ASC);
+    for (size_t i = 0; i < Closure.size(); ++i) {
+      Instruction *Node = Closure[i];
+      for (User *Usr : Node->users()) {
+        auto *UI = dyn_cast<Instruction>(Usr);
+        if (!UI || !isRawDerivedChainOp(UI)) continue;
+        if (UI->getOperand(0) != Node) continue;
+        if (Visited.insert(UI).second) {
+          ParentOf[UI] = Node;
+          Closure.push_back(UI);
+        }
       }
-      Value *SrcForClone = ASC->getPointerOperand();
-      if (SrcGEP) {
-        Instruction *ClonedGEP = SrcGEP->clone();
-        ClonedGEP->insertBefore(User);
-        SrcForClone = ClonedGEP;
-      }
-      auto *ClonedASC = new AddrSpaceCastInst(
-          SrcForClone, ASC->getDestTy(), ASC->getName() + ".rm", User);
-      U->set(ClonedASC);
     }
-    if (ASC->use_empty()) {
-      ASC->eraseFromParent();
+
+    // Collect terminal uses across the closure and rematerialize any use that
+    // crosses a basic block boundary or safepoint (and per incoming edge for
+    // unhoisted mixed addrspace(0) PHINode users).
+    struct RematTarget {
+      Instruction *Leaf;
+      Use *U;
+      Instruction *InsertPt;
+      bool IsInvokeNormalEdge = false;
+      BasicBlock *IncBB = nullptr;
+      BasicBlock *DestBB = nullptr;
+    };
+    SmallVector<RematTarget, 16> Targets;
+    for (Instruction *Node : Closure) {
+      for (Use &U : Node->uses()) {
+        auto *User = dyn_cast<Instruction>(U.getUser());
+        if (!User || isa<LandingPadInst>(User)) continue;
+        if (Visited.count(User)) continue; // Internal edge in closure.
+        if (auto *PN = dyn_cast<PHINode>(User)) {
+          BasicBlock *IncBB = PN->getIncomingBlock(U);
+          if (!IncBB) continue;
+          Instruction *Term = IncBB->getTerminator();
+          if (auto *II = dyn_cast<InvokeInst>(Term)) {
+            // Never insert a raw addrspace(0) chain before an invoke safepoint.
+            // On the normal edge, split the edge and insert after the invoke;
+            // on an unwind/landingpad edge, skip safely.
+            BasicBlock *DestBB = PN->getParent();
+            if (DestBB == II->getNormalDest() && !DestBB->isLandingPad()) {
+              Targets.push_back({Node, &U, nullptr, true, IncBB, DestBB});
+            }
+            continue;
+          }
+          if (IncBB != ASC->getParent() ||
+              SPCountBefore.lookup(Term) > ASCSPCount) {
+            Targets.push_back({Node, &U, Term, false, nullptr, nullptr});
+          }
+          continue;
+        }
+        if (User->getParent() == ASC->getParent() &&
+            SPCountBefore.lookup(User) <= ASCSPCount) {
+          continue;
+        }
+        Targets.push_back({Node, &U, User, false, nullptr, nullptr});
+      }
+    }
+
+    DenseMap<std::pair<BasicBlock *, BasicBlock *>, BasicBlock *> SplitEdges;
+    for (const RematTarget &T : Targets) {
+      Instruction *InsertPt = T.InsertPt;
+      if (T.IsInvokeNormalEdge) {
+        auto Key = std::make_pair(T.IncBB, T.DestBB);
+        auto SIt = SplitEdges.find(Key);
+        BasicBlock *EdgeBB = nullptr;
+        if (SIt != SplitEdges.end()) {
+          EdgeBB = SIt->second;
+        } else {
+          EdgeBB = SplitEdge(T.IncBB, T.DestBB);
+          if (EdgeBB) SplitEdges[Key] = EdgeBB;
+        }
+        if (!EdgeBB) continue;
+        InsertPt = EdgeBB->getTerminator();
+      }
+      Value *Cloned = cloneRawChainBefore(ASC, T.Leaf, InsertPt, ParentOf);
+      T.U->set(Cloned);
+    }
+
+    // Erase dead instructions in reverse BFS order.
+    for (auto It = Closure.rbegin(), End = Closure.rend(); It != End; ++It) {
+      if ((*It)->use_empty()) {
+        (*It)->eraseFromParent();
+      }
     }
   }
 }
@@ -1194,11 +1338,17 @@ llvmGetPassPluginInfo() {
             PB.registerOptimizerLastEPCallback(
 #if LLVM_VERSION_MAJOR >= 20
                 [](ModulePassManager &MPM, OptimizationLevel,
-                   ThinOrFullLTOPhase) {
-#else
-                [](ModulePassManager &MPM, OptimizationLevel) {
-#endif
+                   ThinOrFullLTOPhase Phase) {
+                  if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink ||
+                      Phase == ThinOrFullLTOPhase::FullLTOPreLink) {
+                    return;
+                  }
                   MPM.addPass(HelixStatepointPass());
                 });
+#else
+                [](ModulePassManager &MPM, OptimizationLevel) {
+                  MPM.addPass(HelixStatepointPass());
+                });
+#endif
           }};
 }
