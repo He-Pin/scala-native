@@ -11,6 +11,8 @@ private[scalanative] final class HelixCompressedLowering(
 ) {
   import HelixBarriers._
 
+  private val elidePinRefReg: Boolean = HelixStatepointGate.shouldElidePinRefReg(meta)
+
   /** Lowers managed-reference atomic intrinsics (`atomic_{load,store,exchange,compare_exchange}_*_ref`) directly to the compressed-slot runtime entrypoints
    *  when compressed references are enabled. Returns `true` if handled.
    */
@@ -242,7 +244,7 @@ private[scalanative] final class HelixCompressedLowering(
     // cannot sink decode past a subsequent safepoint (leaving only an
     // unscannable 32-bit compressed index in a callee-saved register/spill).
     val pinnedPtr =
-      if (needsPin)
+      if (needsPin && !elidePinRefReg)
         call(
           GCHelixPinRefRegSig,
           GCHelixPinRefReg,
@@ -306,7 +308,7 @@ private[scalanative] final class HelixCompressedLowering(
     // 32-bit encoded index across an intervening allocation/call while killing
     // the 64-bit pointer register needed by conservative stack scanning.
     val rawPtr =
-      if (!needsPin || isHelixConstantNonHeap(origVal)) rawPtr0
+      if (!needsPin || elidePinRefReg || isHelixConstantNonHeap(origVal)) rawPtr0
       else
         call(
           GCHelixPinRefRegSig,

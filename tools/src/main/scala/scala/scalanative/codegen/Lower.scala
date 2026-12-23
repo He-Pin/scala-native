@@ -2059,7 +2059,7 @@ private[scalanative] object Lower {
       }
       val slot = if (lambdaStackSlots.isAllocated) lambdaStackSlots.getOrNull(n) else null
       if (slot != null) {
-        if (meta.usesOneShotContinuations && !meta.usesMultiShotContinuations) {
+        if (meta.usesOneShotContinuations && !meta.usesMultiShotContinuations && !HelixLambdaEscape.canStackAllocOneShot(meta, currentDefn.get, n, op)) {
           // One-shot continuations / virtual threads may suspend and migrate
           // between carrier OS threads; keep lambdas on the heap when only
           // delimcc_oneshot is linked (scalanative_continuation_in_boundary is

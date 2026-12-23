@@ -88,9 +88,7 @@ object CodeGen {
       ec: ExecutionContext
   ): IRGenerators =
     Scope { implicit in =>
-      val directSp =
-        sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").contains("1") ||
-          sys.env.get("GC_HELIX_DIRECT_SP").contains("1")
+      val directSp = HelixStatepointGate.isPreciseStatepointMode(meta)
       if (directSp) {
         AbstractCodeGen.computeHelixLeafCallees(assembly)
       }

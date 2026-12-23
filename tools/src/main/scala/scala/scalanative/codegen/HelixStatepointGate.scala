@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// Licensed to the Apache Software Foundation (ASF) under one or more
+// contributor license agreements.  See the NOTICE file distributed with
+// this work for additional information regarding copyright ownership.
+// The ASF licenses this file to You under the Apache License, Version 2.0
+// (the "License"); you may not use this file except in compliance with
+// the License.  You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// scalafmt: {maxColumn = 160}
+package scala.scalanative
+package codegen
+
+/** Isolated gating helper for Helix GC precise-statepoint optimizations.
+ *
+ *  == Mode-selector semantics ==
+ *  `isDirectStatepointEnv` / `isPreciseStatepointMode` evaluate with logical
+ *  OR (`||`) across `GC_HELIX_POST_OPT_SP`, `SCALANATIVE_HELIX_DIRECT_SP`, and
+ *  `GC_HELIX_DIRECT_SP`. Any single truthy value (`"1"` or case-insensitive
+ *  `"true"`, after `.trim`) enables precise-statepoint mode when Helix GC
+ *  barriers are active.
+ *
+ *  == `GCHelixPinRefReg` elision safety invariant ==
+ *  In default conservative stack-scanning mode, Helix inspects 64-bit pointer
+ *  words in stack slots and callee-saved registers. For 32-bit compressed
+ *  references, `GCHelixPinRefReg` prevents LLVM from:
+ *    - sinking a decode (`uint32_t -> ptr`) past a GC safepoint, or
+ *    - hoisting/CSE-ing an encode (`ptr -> uint32_t`) across a GC safepoint
+ *      while killing the 64-bit base pointer register.
+ *
+ *  In precise-statepoint mode, live GC base pointers are tracked explicitly
+ *  via `gc.statepoint` / `gc.relocate` in `addrspace(1)` and recorded in
+ *  `ReferenceMap`.
+ *
+ *  **Critical `REFMAP_FLAG_NARROW_SLOTS` prerequisite**:
+ *  Removing `GCHelixPinRefReg` allows LLVM to keep only a 32-bit compressed
+ *  index (`i32`) live across a safepoint and recompute
+ *  `heapDecodeBase + (zext(enc) << shift)` afterwards. That is sound ONLY if:
+ *    1. Every compressed value live across a safepoint is derived from a live
+ *       64-bit `addrspace(1)` base pointer already present in the statepoint's
+ *       GC bundle (e.g., reloaded from its owning object field after relocation),
+ *       OR
+ *    2. The stack map emitter/walker records narrow 32-bit slots using
+ *       `REFMAP_FLAG_NARROW_SLOTS (0x01)`. Note that in `ReferenceMap.h`,
+ *       `REFMAP_FLAG_NARROW_SLOTS` is mutually exclusive with
+ *       `REFMAP_FLAG_HAS_REG_ROOTS (0x02)` and `REFMAP_FLAG_HAS_DERIVED (0x04)`,
+ *       so a single `ReferenceMap` entry cannot mix narrow slots with register
+ *       roots or derived-pointer entries.
+ *
+ *  Because `REFMAP_FLAG_NARROW_SLOTS` is NOT yet emitted/enforced by the LLVM
+ *  statepoint plugin or GC runtime, `narrowSlotsSupported` defaults to `false`
+ *  (strictly fail-closed). Even when `GC_HELIX_ELIDE_PIN_REF_REG=1` is set in
+ *  precise-statepoint mode, `shouldElidePinRefReg` returns `false` until a
+ *  caller explicitly supplies `narrowSlotsSupported = true`.
+ */
+private[scalanative] object HelixStatepointGate {
+
+  /** Shared truthy parser for Helix env flags (`"1"` or case-insensitive
+   *  `"true"`, after `.trim`).
+   */
+  private[codegen] def isTruthy(raw: Option[String]): Boolean =
+    raw.exists { s =>
+      val v = s.trim
+      v == "1" || v.equalsIgnoreCase("true")
+    }
+
+  /** Returns `true` when any Helix direct/post-opt statepoint env flag is
+   *  truthy (`GC_HELIX_POST_OPT_SP || SCALANATIVE_HELIX_DIRECT_SP ||
+   *  GC_HELIX_DIRECT_SP`).
+   */
+  def isDirectStatepointEnv(
+      env: String => Option[String] = sys.env.get
+  ): Boolean =
+    isTruthy(env("GC_HELIX_POST_OPT_SP")) ||
+      isTruthy(env("SCALANATIVE_HELIX_DIRECT_SP")) ||
+      isTruthy(env("GC_HELIX_DIRECT_SP"))
+
+  /** Returns `true` when Helix GC is running in precise statepoint mode
+   *  (`useHelixGCBarriers && (GC_HELIX_POST_OPT_SP ||
+   *  SCALANATIVE_HELIX_DIRECT_SP || GC_HELIX_DIRECT_SP)`).
+   */
+  def isPreciseStatepointMode(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String] = sys.env.get
+  ): Boolean =
+    useHelixGCBarriers && isDirectStatepointEnv(env)
+
+  def isPreciseStatepointMode(meta: Metadata): Boolean =
+    isPreciseStatepointMode(meta.platform.useHelixGCBarriers, sys.env.get)
+
+  /** Returns `true` iff `GCHelixPinRefReg` should be skipped at compressed-ref
+   *  decode/encode boundaries to free 64-bit registers and unlock cross-block
+   *  LLVM optimizations.
+   *
+   *  Strictly fail-closed: returns `false` unless ALL four hold:
+   *  `narrowSlotsSupported == true`, `useHelixGCBarriers == true`,
+   *  precise-statepoint mode is active, and `GC_HELIX_ELIDE_PIN_REF_REG` is
+   *  truthy.
+   */
+  def shouldElidePinRefReg(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String] = sys.env.get,
+      narrowSlotsSupported: Boolean = false
+  ): Boolean =
+    narrowSlotsSupported &&
+      isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      isTruthy(env("GC_HELIX_ELIDE_PIN_REF_REG"))
+
+  def shouldElidePinRefReg(meta: Metadata): Boolean =
+    shouldElidePinRefReg(
+      meta.platform.useHelixGCBarriers,
+      sys.env.get,
+      narrowSlotsSupported = false
+    )
+}
