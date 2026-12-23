@@ -187,6 +187,19 @@ void StackFrameSlice_CommitModified(
   sfs_publish_owned(slice, cur, ip, markDirty, writeBarrierFn, wbCtx);
 }
 
+static uintptr_t decode_payload_base(const StackFrameSlice *slice,
+                                     uint32_t flags) {
+  if (slice->payloadRef == 0) {
+    return (uintptr_t)0U;
+  }
+  uintptr_t uval = 0U;
+  memcpy(&uval, &slice->payloadRef, sizeof(uval));
+  if ((flags & SFS_FLAG_INLINE_PAYLOAD) != 0U) {
+    return (uintptr_t)slice + uval;
+  }
+  return uval;
+}
+
 static uintptr_t load_walkable_ip(const StackFrameSlice *slice) {
   if (slice == NULL) {
     return (uintptr_t)0U;
@@ -202,6 +215,26 @@ static uintptr_t load_walkable_ip(const StackFrameSlice *slice) {
   }
   /* Step 2: acquire-load `ip`. */
   return (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+}
+
+static uintptr_t load_walkable_header(const StackFrameSlice *slice,
+                                      uintptr_t *outPayloadBase,
+                                      uint32_t *outPayloadSize) {
+  if (slice == NULL) {
+    return (uintptr_t)0U;
+  }
+  uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((flags & SFS_FLAG_IMMUTABLE) != 0U ||
+      (flags & SFS_STATE_MASK) != SFS_STATE_PUBLISHED) {
+    return (uintptr_t)0U;
+  }
+  uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+  if (ip == (uintptr_t)0U) {
+    return (uintptr_t)0U;
+  }
+  *outPayloadBase = decode_payload_base(slice, flags);
+  *outPayloadSize = slice->payloadSizeBytes;
+  return ip;
 }
 
 bool StackFrameSlice_ShouldWalk(const StackFrameSlice *slice) {
@@ -270,8 +303,9 @@ static int walk_chain_frames(uintptr_t payloadBase,
   uintptr_t curIP = initialIP;
 
   void *regAddrs[REFMAP_MAX_CSR_REGS];
-  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
-    regAddrs[r] = initialRegAddrs[r];
+  bool haveRegAddrs = (initialRegAddrs != NULL);
+  if (haveRegAddrs) {
+    memcpy(regAddrs, initialRegAddrs, sizeof(regAddrs));
   }
 
   uint32_t framesWalked = 0U;
@@ -355,9 +389,15 @@ static int walk_chain_frames(uintptr_t payloadBase,
 
       uintptr_t nextIP = SFS_LoadPtrSlot(
           (const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
-      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
-        if ((info.csrPresentMask & (1U << r)) != 0U) {
-          regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
+      if (info.csrPresentMask != 0U) {
+        if (!haveRegAddrs) {
+          memset(regAddrs, 0, sizeof(regAddrs));
+          haveRegAddrs = true;
+        }
+        for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+          if ((info.csrPresentMask & (1U << r)) != 0U) {
+            regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
+          }
         }
       }
       curSp = oldSp + (uintptr_t)info.callerSpDeltaBytes;
@@ -392,12 +432,15 @@ static int walk_chain_frames(uintptr_t payloadBase,
       return REFMAP_ERR_BOUNDS;
     }
 
-    int rc = ReferenceMap_WalkBounded(
-        refMapTable, refMapTableSize, info.mapOffset, oldSp,
-        info.frameSizeBytes, regAddrs, REFMAP_MAX_CSR_REGS, mode,
-        slotVisitor, derivedObserver, visitorCtx);
-    if (rc != REFMAP_OK) {
-      return rc;
+    if (info.mapOffset != REFMAP_EMPTY_OFFSET) {
+      int rc = ReferenceMap_WalkBounded(
+          refMapTable, refMapTableSize, info.mapOffset, oldSp,
+          info.frameSizeBytes, haveRegAddrs ? regAddrs : NULL,
+          haveRegAddrs ? REFMAP_MAX_CSR_REGS : 0U, mode,
+          slotVisitor, derivedObserver, visitorCtx);
+      if (rc != REFMAP_OK) {
+        return rc;
+      }
     }
     framesWalked++;
 
@@ -420,19 +463,25 @@ static int walk_chain_frames(uintptr_t payloadBase,
     uintptr_t nextIP =
         SFS_LoadPtrSlot((const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
 
-    if ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
-      return REFMAP_ERR_LIMIT;
-    }
-    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
-      if ((info.csrPresentMask & (1U << r)) != 0U) {
-        if ((info.csrSaveOffsets[r] & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
-          return REFMAP_ERR_ALIGNMENT;
+    if (info.csrPresentMask != 0U) {
+      if ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
+        return REFMAP_ERR_LIMIT;
+      }
+      if (!haveRegAddrs) {
+        memset(regAddrs, 0, sizeof(regAddrs));
+        haveRegAddrs = true;
+      }
+      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+        if ((info.csrPresentMask & (1U << r)) != 0U) {
+          if ((info.csrSaveOffsets[r] & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+            return REFMAP_ERR_ALIGNMENT;
+          }
+          if (info.csrSaveOffsets[r] > info.callerSpDeltaBytes ||
+              (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
+            return REFMAP_ERR_BOUNDS;
+          }
+          regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
         }
-        if (info.csrSaveOffsets[r] > info.callerSpDeltaBytes ||
-            (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
-          return REFMAP_ERR_BOUNDS;
-        }
-        regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
       }
     }
 
@@ -471,25 +520,30 @@ int StackFrameSlice_ScanChainSTW(const StackFrameSlice *slice,
   if (outFramesWalked != NULL) {
     *outFramesWalked = 0U;
   }
-  uintptr_t ip = load_walkable_ip(slice);
+  uintptr_t payloadBase = (uintptr_t)0U;
+  uint32_t payloadSize = 0U;
+  uintptr_t ip = load_walkable_header(slice, &payloadBase, &payloadSize);
   if (ip == (uintptr_t)0U) {
     return REFMAP_OK;
   }
-  const void *regAddrsConst[REFMAP_MAX_CSR_REGS];
-  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
-    if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
-      regAddrsConst[r] = &slice->topRegSaveSlots[r];
-    } else {
-      regAddrsConst[r] = NULL;
-    }
-  }
-  /* Use memcpy into pointer array of void* only for uniform visitor signature
-   * in SCAN_ONLY mode (WalkBounded guarantees zero writes). */
   void *regAddrs[REFMAP_MAX_CSR_REGS];
-  memcpy(regAddrs, regAddrsConst, sizeof(regAddrs));
+  void *const *initRegs = NULL;
+  if (slice->topCsrValidMask != 0U) {
+    const void *regAddrsConst[REFMAP_MAX_CSR_REGS];
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
+        regAddrsConst[r] = &slice->topRegSaveSlots[r];
+      } else {
+        regAddrsConst[r] = NULL;
+      }
+    }
+    /* Use memcpy into pointer array of void* only for uniform visitor signature
+     * in SCAN_ONLY mode (WalkBounded guarantees zero writes). */
+    memcpy(regAddrs, regAddrsConst, sizeof(regAddrs));
+    initRegs = regAddrs;
+  }
 
-  return walk_chain_frames(StackFrameSlice_PayloadBase(slice),
-                           slice->payloadSizeBytes, ip, regAddrs,
+  return walk_chain_frames(payloadBase, payloadSize, ip, initRegs,
                            refMapTable, refMapTableSize, lookupFn, lookupCtx,
                            fallbackFn, fallbackCtx, REFMAP_WALK_SCAN_ONLY,
                            slotVisitor, derivedObserver, visitorCtx,
@@ -510,14 +564,19 @@ int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
   if (outFramesWalked != NULL) {
     *outFramesWalked = 0U;
   }
-  uintptr_t ip = load_walkable_ip(slice);
+  uintptr_t payloadBase = (uintptr_t)0U;
+  uint32_t payloadSize = 0U;
+  uintptr_t ip = load_walkable_header(slice, &payloadBase, &payloadSize);
   if (ip == (uintptr_t)0U) {
     return REFMAP_OK;
   }
   void *regAddrs[REFMAP_MAX_CSR_REGS];
-  populate_top_reg_addrs(slice, regAddrs);
-  return walk_chain_frames(StackFrameSlice_PayloadBase(slice),
-                           slice->payloadSizeBytes, ip, regAddrs,
+  void *const *initRegs = NULL;
+  if (slice->topCsrValidMask != 0U) {
+    populate_top_reg_addrs(slice, regAddrs);
+    initRegs = regAddrs;
+  }
+  return walk_chain_frames(payloadBase, payloadSize, ip, initRegs,
                            refMapTable, refMapTableSize, lookupFn, lookupCtx,
                            fallbackFn, fallbackCtx, REFMAP_WALK_RELOCATE,
                            slotVisitor, derivedObserver, visitorCtx,

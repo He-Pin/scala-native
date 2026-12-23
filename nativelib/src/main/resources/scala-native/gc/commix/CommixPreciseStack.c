@@ -353,9 +353,23 @@ static void commixSlotAdapter(void *slotPtr,
         wctx->sawUnsupportedNarrow = true;
         return;
     }
-    if (wctx->markSlotFn != NULL && slotPtr != NULL) {
+    if (slotPtr != NULL) {
         wctx->markSlotFn((void **)slotPtr, wctx->userCtx);
         wctx->slotsVisited++;
+    }
+}
+
+static void commixRejectNarrowOnlyAdapter(void *slotPtr,
+                                          int32_t location,
+                                          bool isNarrow,
+                                          bool isReg,
+                                          void *rawCtx) {
+    (void)slotPtr;
+    (void)location;
+    (void)isReg;
+    if (isNarrow) {
+        CommixPreciseWalkCtx *wctx = (CommixPreciseWalkCtx *)rawCtx;
+        wctx->sawUnsupportedNarrow = true;
     }
 }
 
@@ -409,7 +423,7 @@ bool CommixPreciseStack_ScanChainSTW(const CommixPreciseStackState *st,
     /* Commix is non-relocating: always scan-only with derivedObserver = NULL. */
     int rc = StackFrameSlice_ScanChainSTW(
         &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
-        (void *)&st->smIndex, commixFallbackAdapter, &wctx, commixSlotAdapter,
+        (void *)&st->smIndex, commixFallbackAdapter, &wctx, (markSlotFn != NULL) ? commixSlotAdapter : commixRejectNarrowOnlyAdapter,
         NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
@@ -462,7 +476,7 @@ bool CommixPreciseStack_ScanOneshotSliceSTW(
     int rc = StackSliceDelimccOneshot_ScanSTW(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
-        &guardCtx, commixSlotAdapter, NULL, &wctx, &framesWalked);
+        &guardCtx, (markSlotFn != NULL) ? commixSlotAdapter : commixRejectNarrowOnlyAdapter, NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -521,7 +535,7 @@ bool CommixPreciseStack_ScanMultishotSliceSTW(
     int rc = StackSliceDelimccMultishot_ScanSTW(
         slice, st->smIndex.pool, st->smIndex.poolSize,
         commixMultishotStrictLookup, (void *)&st->smIndex,
-        commixFallbackAdapter, &wctx, commixSlotAdapter, NULL, &wctx,
+        commixFallbackAdapter, &wctx, (markSlotFn != NULL) ? commixSlotAdapter : commixRejectNarrowOnlyAdapter, NULL, &wctx,
         &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {

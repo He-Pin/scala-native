@@ -353,9 +353,23 @@ static void immixSlotAdapter(void *slotPtr,
         wctx->sawUnsupportedNarrow = true;
         return;
     }
-    if (wctx->markSlotFn != NULL && slotPtr != NULL) {
+    if (slotPtr != NULL) {
         wctx->markSlotFn((void **)slotPtr, wctx->userCtx);
         wctx->slotsVisited++;
+    }
+}
+
+static void immixRejectNarrowOnlyAdapter(void *slotPtr,
+                                         int32_t location,
+                                         bool isNarrow,
+                                         bool isReg,
+                                         void *rawCtx) {
+    (void)slotPtr;
+    (void)location;
+    (void)isReg;
+    if (isNarrow) {
+        ImmixPreciseWalkCtx *wctx = (ImmixPreciseWalkCtx *)rawCtx;
+        wctx->sawUnsupportedNarrow = true;
     }
 }
 
@@ -409,7 +423,7 @@ bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
     /* Immix is non-relocating: always scan-only with derivedObserver = NULL. */
     int rc = StackFrameSlice_ScanChainSTW(
         &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
-        (void *)&st->smIndex, immixFallbackAdapter, &wctx, immixSlotAdapter,
+        (void *)&st->smIndex, immixFallbackAdapter, &wctx, (markSlotFn != NULL) ? immixSlotAdapter : immixRejectNarrowOnlyAdapter,
         NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
@@ -462,7 +476,7 @@ bool ImmixPreciseStack_ScanOneshotSliceSTW(
     int rc = StackSliceDelimccOneshot_ScanSTW(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
-        &guardCtx, immixSlotAdapter, NULL, &wctx, &framesWalked);
+        &guardCtx, (markSlotFn != NULL) ? immixSlotAdapter : immixRejectNarrowOnlyAdapter, NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -521,7 +535,7 @@ bool ImmixPreciseStack_ScanMultishotSliceSTW(
     int rc = StackSliceDelimccMultishot_ScanSTW(
         slice, st->smIndex.pool, st->smIndex.poolSize,
         immixMultishotStrictLookup, (void *)&st->smIndex,
-        immixFallbackAdapter, &wctx, immixSlotAdapter, NULL, &wctx,
+        immixFallbackAdapter, &wctx, (markSlotFn != NULL) ? immixSlotAdapter : immixRejectNarrowOnlyAdapter, NULL, &wctx,
         &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
