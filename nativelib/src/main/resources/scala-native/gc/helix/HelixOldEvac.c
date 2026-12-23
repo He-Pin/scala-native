@@ -470,9 +470,8 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
             Helix_CpuPause();
             continue;
         }
-        localCardsScanned += (uint64_t)(sliceEnd - cur);
-
         if (isYoung) {
+            localCardsScanned += (uint64_t)(sliceEnd - cur);
             if (atomic_load_explicit(&reg->bitmapState, memory_order_acquire) !=
                 HELIX_BM_FULL) {
                 uintptr_t startAddr = HelixHeap_AddrForCard(heap, cur);
@@ -523,6 +522,7 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                         }
                         for (uint32_t k = 0; k < 64U; k++) {
                             if (dirtyMask[k] != 0U) {
+                                localCardsScanned++;
                                 localDeltaCardsScanned++;
                                 scanCardPreciseSlots(
                                     heap, c + k, 0, true,
@@ -542,11 +542,13 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                 bool isDeltaDirty = (snapVal == HELIX_CARD_DIRTY) ||
                                     (deltaVal != HELIX_CARD_CLEAN);
                 if (isDeltaDirty) {
+                    localCardsScanned++;
                     localDeltaCardsScanned++;
                     scanCardPreciseSlots(heap, c, 0, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                          updateOldGroupSlotVisitor, &deltaCtx);
                 } else if (HelixBitmap_TestRelaxed(rset, c)) {
+                    localCardsScanned++;
                     scanCardPreciseSlots(heap, c, 0, true,
                                          HELIX_VISIT_ALL_REFS_FOR_UPDATE,
                                          updateOldGroupSlotVisitor, &rsetCtx);
@@ -1688,10 +1690,12 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
                               memory_order_relaxed);
     } else if (atomic_load_explicit(&heap->consecutiveYoungSkips,
-                                    memory_order_relaxed) > 0U) {
-        // Old GC reclaimed 0 regions while all Young regions were pinned:
-        // suppress immediate repeat escalation until free space / Young
-        // changes.
+                                    memory_order_relaxed) > 0U ||
+               atomic_load_explicit(&heap->freeRegionCount,
+                                    memory_order_acquire) == 0U) {
+        // Old GC reclaimed 0 regions while all Young regions were pinned or
+        // free headroom was completely exhausted: suppress immediate repeat
+        // zero-progress Old GC spins until free space / Young changes.
         atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, nextOldCount,
                               memory_order_relaxed);
     }

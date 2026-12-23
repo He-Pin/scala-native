@@ -1081,7 +1081,8 @@ bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
             mutex_unlock(&heap->gcCycleLock);
             return false;
         }
-    } else if (HelixHeap_HasContiguousFreeRun(heap, minRegionsNeeded) ||
+    } else if (HelixHeap_HasContiguousFreeRunEx(heap, minRegionsNeeded,
+                                                false) ||
                atomic_load_explicit(&heap->fullGcCount, memory_order_acquire) !=
                    expectedFullGcCount) {
         mutex_unlock(&heap->gcCycleLock);

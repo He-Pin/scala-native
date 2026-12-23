@@ -982,10 +982,11 @@ static uint32_t helix_computeImbalancePermille(int workers, uint64_t maxVal,
 
 static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
                                           int workers, int bgWorkers,
-                                          int coordId,
+                                          int coordId, bool midTaskChasingBoost,
                                           HelixTaskSkewWarn *outWarn) {
     if (outWarn != NULL) {
         outWarn->pending = false;
+        outWarn->midTaskChasingBoost = midTaskChasingBoost;
     }
     if ((int)task <= (int)HELIX_TASK_NONE ||
         (int)task >= (int)HELIX_TASK_COUNT) {
@@ -1051,7 +1052,7 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
     atomic_store_explicit(&rep->lastWorkImbalancePermille, workIF,
                           memory_order_release);
 
-    if (UNLIKELY(!wasPreempted &&
+    if (UNLIKELY(!wasPreempted && !midTaskChasingBoost &&
                  (bytesIF > 2500U ||
                   (task != HELIX_TASK_YOUNG_EVAC && workIF > 2500U)))) {
         if (outWarn != NULL) {
@@ -1100,6 +1101,7 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                                              HelixTaskSkewWarn *outWarn) {
     if (outWarn != NULL) {
         outWarn->pending = false;
+        outWarn->midTaskChasingBoost = false;
     }
     atomic_store_explicit(&heap->taskSlicePreempted, false,
                           memory_order_release);
@@ -1121,8 +1123,8 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                sizeof(HelixWorkerMetrics));
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
-        helix_aggregateTaskSkewReport(heap, task, 1, 0,
-                                      HELIX_WORKER_ID_COORDINATOR, outWarn);
+        helix_aggregateTaskSkewReport(
+            heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, outWarn);
         return;
     }
 
@@ -1141,8 +1143,8 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                sizeof(HelixWorkerMetrics));
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
-        helix_aggregateTaskSkewReport(heap, task, 1, 0,
-                                      HELIX_WORKER_ID_COORDINATOR, outWarn);
+        helix_aggregateTaskSkewReport(
+            heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, outWarn);
         return;
     }
 
@@ -1183,6 +1185,7 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     }
     int scanBgWorkers = heap->targetWorkersForTask;
     int actualWorkers = heap->completedWorkersForTask + 1;
+    bool midTaskChasingBoost = (scanBgWorkers > bgWorkers);
     heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
     heap->maxTargetWorkersForTask = 0;
@@ -1191,7 +1194,8 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
 
     heap->lastTaskWorkerCount = actualWorkers;
     helix_aggregateTaskSkewReport(heap, task, actualWorkers, scanBgWorkers,
-                                  HELIX_WORKER_ID_COORDINATOR, outWarn);
+                                  HELIX_WORKER_ID_COORDINATOR,
+                                  midTaskChasingBoost, outWarn);
 }
 
 void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
@@ -1239,8 +1243,8 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
                sizeof(HelixWorkerMetrics));
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
-        helix_aggregateTaskSkewReport(heap, task, 1, 0,
-                                      HELIX_WORKER_ID_COORDINATOR, &skewWarn);
+        helix_aggregateTaskSkewReport(
+            heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, &skewWarn);
         atomic_store_explicit(&heap->lastStwRootWorkers, 1U,
                               memory_order_release);
         mutex_unlock(&heap->taskDispatchLock);
@@ -1277,7 +1281,8 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
     helix_mutex_unlock(&heap->workerLock);
 
     helix_aggregateTaskSkewReport(heap, task, actualWorkers, bgWorkers,
-                                  HELIX_WORKER_ID_COORDINATOR, &skewWarn);
+                                  HELIX_WORKER_ID_COORDINATOR, false,
+                                  &skewWarn);
     atomic_store_explicit(&heap->lastStwRootWorkers, (uint32_t)actualWorkers,
                           memory_order_release);
     mutex_unlock(&heap->taskDispatchLock);
@@ -1398,7 +1403,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
                               imbalancePermille, memory_order_release);
         mutex_unlock(&heap->taskDispatchLock);
         helix_emitTaskSkewWarnSafe(&skewWarn);
-        if (UNLIKELY(imbalancePermille > 2500U &&
+        if (UNLIKELY(!skewWarn.midTaskChasingBoost &&
+                     imbalancePermille > 2500U &&
                      GC_Log_GetLevel() <= GC_LOG_LEVEL_WARN)) {
             MutatorThread *self = currentMutatorThread;
             bool wasManaged =

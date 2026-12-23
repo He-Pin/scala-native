@@ -928,7 +928,11 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap);
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
                                    uint8_t age, bool allowReserve);
 HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span);
+HelixRegion *HelixHeap_AllocHumongousRegionsEx(HelixHeap *heap, uint32_t span,
+                                               bool allowReserve);
 bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span);
+bool HelixHeap_HasContiguousFreeRunEx(HelixHeap *heap, uint32_t span,
+                                      bool allowReserve);
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
 void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
@@ -1134,6 +1138,7 @@ HELIX_INTERNAL void helix_saveStartupAffinity(void);
 
 typedef struct HelixTaskSkewWarn {
     bool pending;
+    bool midTaskChasingBoost;
     HelixWorkerTask task;
     uint32_t workIF;
     uint32_t bytesIF;
