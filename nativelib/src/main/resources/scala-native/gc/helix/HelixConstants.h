@@ -197,6 +197,16 @@ typedef _Atomic(uintptr_t) HelixAtomicRef_t;
 #define HELIX_CARD_SHIFT 9
 #define HELIX_CARD_SIZE ((size_t)1 << HELIX_CARD_SHIFT)
 
+// Card-aligned binary strip-mining parameters for huge Object[] arrays:
+// threshold = 4096 elements; alignment = 128 elems under 32-bit compressed
+// refs (4B) or 64 elems under 64-bit wide refs (8B), guaranteeing disjoint
+// 512B cards across parallel workers (zero CRDT CAS false sharing).
+#define HELIX_ARRAY_SLICE_THRESHOLD 4096U
+#define HELIX_CARD_REF_ELEMS (HELIX_CARD_SIZE / sizeof(HelixRef_t))
+_Static_assert((HELIX_CARD_REF_ELEMS & (HELIX_CARD_REF_ELEMS - 1U)) == 0U &&
+                   HELIX_CARD_REF_ELEMS > 0U,
+               "HELIX_CARD_REF_ELEMS must be a power of 2");
+
 // Three-state card byte encoding (formally verified in
 // HelixDeltaDemotion.lean/.tla and genmc/delta_demotion_dpor.c):
 // - CLEAN (0): clean card.
@@ -308,6 +318,7 @@ _Static_assert(
 #define HELIX_PLAB_MIN_SIZE ((size_t)4 * 1024)
 #define HELIX_PLAB_SIZE ((size_t)32 * 1024)
 #define HELIX_SATB_BUFFER_CAPACITY 256
+#define HELIX_OLD_LVB_BUF_CAPACITY 32U
 
 // Generational promotion policy: baseline promotion age (and compact-heap cap),
 // plus dynamic tenuring bounds [1..8] for server heaps (> 32 MB, >= 64 regions)
@@ -324,8 +335,8 @@ _Static_assert(
 
 // Maximum contention-adaptive stripes per shared active region pool
 // (power of 2; starts at 1 for ultra-small/embedded heaps and auto-fissions
-// 1 -> 2 -> 4 under multi-core CAS contention on >=64-region heaps).
-#define HELIX_ACTIVE_REGION_STRIPES 4U
+// 1 -> 2 -> 4 -> 8 -> 16 under multi-core CAS contention as heap scales).
+#define HELIX_ACTIVE_REGION_STRIPES 16U
 
 static inline size_t Helix_AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);

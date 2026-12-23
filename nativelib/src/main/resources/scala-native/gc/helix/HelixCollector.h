@@ -43,6 +43,10 @@ Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
 Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
                                               HelixAllocBuffer *youngPlab,
                                               HelixAllocBuffer *oldPlab);
+Object *HelixCollector_EvacuateObjectVerifiedEx(HelixHeap *heap, Object *obj,
+                                                HelixAllocBuffer *youngPlab,
+                                                HelixAllocBuffer *oldPlab,
+                                                HelixAllocBuffer *oldLeafPlab);
 
 // Trigger a single-phase concurrent Young GC.
 // Returns true if a cycle ran.

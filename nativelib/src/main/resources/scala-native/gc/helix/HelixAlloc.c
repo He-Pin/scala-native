@@ -74,10 +74,10 @@ static bool refillBufferFromRegion(HelixHeap *heap, HelixAllocBuffer *buf,
     }
 }
 
-static bool tryRefillFromActivePool(
+static bool tryRefillFromActivePoolEx(
     HelixHeap *heap, HelixActiveRegionPool *pool, HelixAllocBuffer *buf,
     HelixRegionState targetState, uint8_t targetAge, size_t alignedSize,
-    size_t refillSize, bool zeroSlice, uintptr_t threadSalt) {
+    size_t refillSize, bool zeroSlice, uintptr_t threadSalt, bool requireLeaf) {
     if (pool == NULL || buf == NULL)
         return false;
     uint32_t stripes =
@@ -92,8 +92,8 @@ static bool tryRefillFromActivePool(
         uint32_t idx = (start + s) & mask;
         uint32_t activeId =
             atomic_load_explicit(&pool->slots[idx], memory_order_acquire);
-        if (!helixIsRegionEligibleForPool(heap, activeId, targetState,
-                                          targetAge))
+        if (!helixIsRegionEligibleForPoolEx(heap, activeId, targetState,
+                                            targetAge, requireLeaf))
             continue;
         uint32_t retries = 0U;
         bool ok = refillBufferFromRegion(heap, buf, &heap->regions[activeId],
@@ -109,11 +109,20 @@ static bool tryRefillFromActivePool(
     return false;
 }
 
-static void *allocFromBufferOrNewRegion(
+static bool tryRefillFromActivePool(
+    HelixHeap *heap, HelixActiveRegionPool *pool, HelixAllocBuffer *buf,
+    HelixRegionState targetState, uint8_t targetAge, size_t alignedSize,
+    size_t refillSize, bool zeroSlice, uintptr_t threadSalt) {
+    return tryRefillFromActivePoolEx(heap, pool, buf, targetState, targetAge,
+                                     alignedSize, refillSize, zeroSlice,
+                                     threadSalt, false);
+}
+
+static void *allocFromBufferOrNewRegionEx(
     HelixHeap *heap, HelixAllocBuffer *buf, HelixActiveRegionPool *pool,
     uintptr_t threadSalt, HelixRegionState targetState, uint8_t targetAge,
     size_t alignedSize, size_t refillSize, HelixReserveMode reserveMode,
-    bool zeroMemory, bool allowGrow) {
+    bool zeroMemory, bool allowGrow, bool isLeaf) {
     if (buf != NULL && buf->cursor + alignedSize <= buf->limit) {
         uintptr_t ptr = buf->cursor;
         __atomic_store_n(&buf->cursor, ptr + alignedSize, __ATOMIC_RELAXED);
@@ -131,9 +140,9 @@ static void *allocFromBufferOrNewRegion(
             stripeIdx = (pool != NULL)
                             ? HelixActivePool_PreferredStripe(pool, threadSalt)
                             : 0U;
-            HelixRegion *r = helix_allocRegionForPoolMode(
+            HelixRegion *r = helix_allocRegionForPoolModeEx(
                 heap, pool, stripeIdx, targetState, targetAge, alignedSize,
-                reserveMode, allowGrow);
+                reserveMode, allowGrow, isLeaf);
             if (r == NULL) {
                 return NULL;
             }
@@ -158,8 +167,8 @@ static void *allocFromBufferOrNewRegion(
         // first to eliminate shared-pool CAS loss as a cause of false OOM /
         // evacuation abort under contention, then publish any remainder into
         // `pool->slots[stripeIdx]`.
-        HelixRegion *privR = helix_allocRegionMode(heap, targetState, targetAge,
-                                                   reserveMode, allowGrow);
+        HelixRegion *privR = helix_allocRegionModeEx(
+            heap, targetState, targetAge, reserveMode, allowGrow, isLeaf);
         if (privR == NULL) {
             return NULL;
         }
@@ -178,8 +187,8 @@ static void *allocFromBufferOrNewRegion(
                 for (int pub = 0; pub < 2; pub++) {
                     uint32_t curSlot = atomic_load_explicit(
                         &pool->slots[stripeIdx], memory_order_acquire);
-                    bool shouldPublish = !helixIsRegionEligibleForPool(
-                        heap, curSlot, targetState, targetAge);
+                    bool shouldPublish = !helixIsRegionEligibleForPoolEx(
+                        heap, curSlot, targetState, targetAge, isLeaf);
                     if (!shouldPublish) {
                         uintptr_t curEnd = HelixRegion_End(
                             heap->heapBase, heap->regionShift, curSlot);
@@ -205,8 +214,8 @@ static void *allocFromBufferOrNewRegion(
         return (void *)ptr;
     }
 
-    HelixRegion *r = helix_allocRegionMode(heap, targetState, targetAge,
-                                           reserveMode, allowGrow);
+    HelixRegion *r = helix_allocRegionModeEx(heap, targetState, targetAge,
+                                             reserveMode, allowGrow, isLeaf);
     if (r == NULL) {
         return NULL;
     }
@@ -220,6 +229,16 @@ static void *allocFromBufferOrNewRegion(
                                         HelixHeap_GranuleIndex(heap, base));
     }
     return (void *)base;
+}
+
+static void *allocFromBufferOrNewRegion(
+    HelixHeap *heap, HelixAllocBuffer *buf, HelixActiveRegionPool *pool,
+    uintptr_t threadSalt, HelixRegionState targetState, uint8_t targetAge,
+    size_t alignedSize, size_t refillSize, HelixReserveMode reserveMode,
+    bool zeroMemory, bool allowGrow) {
+    return allocFromBufferOrNewRegionEx(
+        heap, buf, pool, threadSalt, targetState, targetAge, alignedSize,
+        refillSize, reserveMode, zeroMemory, allowGrow, false);
 }
 
 static inline size_t helixTlabTargetSize(const HelixHeap *heap,
@@ -283,18 +302,22 @@ static inline void helixPlabAdvanceSize(const HelixHeap *heap,
     plab->nextPlabSize = (uint32_t)next;
 }
 
-void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
-                          HelixRegionState targetState, uint8_t targetAge,
-                          size_t alignedSize, bool allowReserve) {
+void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
+                            HelixRegionState targetState, uint8_t targetAge,
+                            size_t alignedSize, bool allowReserve,
+                            bool isLeaf) {
+    bool useLeaf = (isLeaf && targetState == HELIX_REGION_OLD);
     size_t plabTarget = helixPlabTargetSize(plab, alignedSize);
     if (plab != NULL && plab->regionId != UINT32_MAX) {
         // Verify PLAB still belongs to a compatible non-CSet region of
-        // targetState & age.
+        // targetState, age, and leaf segregation class.
         HelixRegion *curR = &heap->regions[plab->regionId];
         if (atomic_load_explicit(&curR->state, memory_order_acquire) !=
                 (int)targetState ||
             atomic_load_explicit(&curR->age, memory_order_relaxed) !=
                 targetAge ||
+            (targetState == HELIX_REGION_OLD &&
+             HelixRegion_HasFlag(curR, HELIX_REGION_FLAG_LEAF) != useLeaf) ||
             atomic_load_explicit(
                 (_Atomic(uint8_t) *)&heap->csetTable[plab->regionId],
                 memory_order_acquire) != HELIX_CSET_NONE) {
@@ -320,14 +343,15 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
     }
 
     size_t want = plabTarget;
-    // Reuse shared active Old / Survivor To-Space regions before allocating a
-    // brand-new region so small promotions and multi-age survivors pack densely
-    // across GC cycles and parallel workers.
+    // Reuse shared active Old / Old-Leaf / Survivor To-Space regions before
+    // allocating a brand-new region so small promotions and multi-age survivors
+    // pack densely across GC cycles and parallel workers.
     HelixActiveRegionPool *activePool = NULL;
     _Atomic(uint32_t) *ageSlot = NULL;
     if (plab != NULL) {
         if (targetState == HELIX_REGION_OLD) {
-            activePool = &heap->activeOldCopyPool;
+            activePool = useLeaf ? &heap->activeOldLeafCopyPool
+                                 : &heap->activeOldCopyPool;
         } else if (targetState == HELIX_REGION_YOUNG_SURVIVOR) {
             if (targetAge == 1U) {
                 activePool = &heap->activeSurvivorCopyPool;
@@ -339,8 +363,9 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
     uintptr_t threadSalt =
         (plab != NULL) ? (uintptr_t)plab : (uintptr_t)&threadSalt;
     if (activePool != NULL && want <= heap->regionSize &&
-        tryRefillFromActivePool(heap, activePool, plab, targetState, targetAge,
-                                alignedSize, want, false, threadSalt)) {
+        tryRefillFromActivePoolEx(heap, activePool, plab, targetState,
+                                  targetAge, alignedSize, want, false,
+                                  threadSalt, useLeaf)) {
         helixPlabAdvanceSize(heap, plab, want);
         if (plab->cursor + alignedSize <= plab->limit) {
             uintptr_t ptr = plab->cursor;
@@ -364,10 +389,10 @@ void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
         }
     }
 
-    void *res = allocFromBufferOrNewRegion(
+    void *res = allocFromBufferOrNewRegionEx(
         heap, plab, activePool, threadSalt, targetState, targetAge, alignedSize,
-        want, allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, false,
-        true);
+        want, allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, false, true,
+        useLeaf);
     if (res != NULL && plab != NULL) {
         helixPlabAdvanceSize(heap, plab, want);
         if (ageSlot != NULL && plab->regionId != UINT32_MAX) {
@@ -435,6 +460,14 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
     if (UNLIKELY(!usedTlab || self == NULL)) {
         atomic_thread_fence(memory_order_release);
         HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+        // Pre-dirty cards for non-TLAB (Humongous / pinned Old) reference-
+        // bearing fresh allocations so AOT-compiled initializing stores
+        // (dynamic-length Arrayalloc, Arrays.copyOf, large Classalloc) safely
+        // elide post-write card marks; direct Young allocations return early
+        // inside HelixBarrier_MarkCardsRange.
+        if (!HelixObject_IsPointerFree(rtti)) {
+            HelixBarrier_MarkCardsRange(heap, (uintptr_t)obj, alignedSize);
+        }
 #if GC_METRICS_ENABLED
         if (self != NULL) {
             uint64_t prev = atomic_load_explicit(&self->allocatedBytes,
@@ -451,11 +484,16 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
     // scalanative_GC_trace_owned before their captured stacks leave global
     // roots; only intrinsically pinned BlobArrays need allocation-time pinning
     // and specialObjects tracking.
-    if (UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))) {
+    if (HelixObject_IsIntrinsicPinned(rtti)) {
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
         // Ensure allocBitmap bit is set for specialObjects so Init-Young STW
         // verifies liveness in O(1) instead of walking Young TLAB slices.
         HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+        // Set PIN_BITMAP_DIRTY conservatively BEFORE publishing the pinBitmap
+        // granule bit so `pinBitmap[g] == 1 => PIN_BITMAP_DIRTY == 1` holds
+        // with zero window.
+        HelixRegion_SetFlag(&heap->regions[rIdx],
+                            HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
             HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
         }
@@ -709,7 +747,11 @@ static void returnUntouchedFreshRegion(HelixHeap *heap, HelixRegion *r,
         atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
     r->decayState =
         (curDirty > base) ? HELIX_REGION_DECAY_DIRTY : HELIX_REGION_DECAY_CLEAN;
+    atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
+                          memory_order_relaxed);
     atomic_store_explicit(&r->state, HELIX_REGION_FREE, memory_order_release);
+    helixUpdateRegionBitmaps(heap, r->id, HELIX_REGION_FREE,
+                             HELIX_REGION_FLAG_NONE);
     HelixHeap_AccountRegionStateChange(heap, oldState, HELIX_REGION_FREE);
     helixFreeBitmapAddLocked(heap, r->id);
     atomic_fetch_add_explicit(&heap->freeRegionCount, 1, memory_order_release);
@@ -770,8 +812,14 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
+    atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
+                          memory_order_relaxed);
     atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
                           memory_order_relaxed);
+    // Publish bitmap BEFORE state transition (Inactive -> Active) so Fast Gear
+    // scanners never leap over a freshly activated region.
+    helixUpdateRegionBitmaps(heap, rId, HELIX_REGION_YOUNG,
+                             HELIX_REGION_FLAG_NONE);
     atomic_store_explicit(&r->state, HELIX_REGION_YOUNG, memory_order_release);
     atomic_fetch_add_explicit(&heap->youngRegionCount, 1, memory_order_relaxed);
     helixZeroClaimedRange(
@@ -1764,6 +1812,8 @@ NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
                !HelixObject_IsIntrinsicPinned(rtti))) {
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
         size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
+        HelixRegion_SetFlag(&heap->regions[rIdx],
+                            HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
             HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
         }

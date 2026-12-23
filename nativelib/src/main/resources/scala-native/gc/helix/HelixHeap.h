@@ -15,6 +15,7 @@
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
 #include "HelixWorkQueue.h"
+#include "HelixForkJoin.h"
 #include "HelixMutator.h"
 
 // Custom roots (compatible with scalanative_GC_add_roots / remove_roots).
@@ -82,7 +83,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_OLD_RESOLVE_YOUNG_ROOTS = 12,
     HELIX_TASK_STW_SCAN_ROOTS = 13,
     HELIX_TASK_STW_TRACE_VT_STACKS = 14,
-    HELIX_TASK_COUNT = 15
+    HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES = 15,
+    HELIX_TASK_COUNT = 16
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -274,6 +276,13 @@ typedef struct HelixHeap {
     //                   empty, keeping high-address tails clear for shrink).
     uint64_t *freeHotBitmap;
     uint64_t *freeColdBitmap;
+    // Compact 1-bit-per-region Fast Gear bitmaps over [0..maxRegions)
+    // (256 B @ 16 GiB, 2 KiB @ 128 GiB; zero mutator write-barrier tax):
+    // - scannableRegionBitmap: 1 for YOUNG, SURVIVOR, non-leaf OLD, HUMONGOUS;
+    //                          0 for FREE, RESERVED, RECLAIMING, OLD_LEAF.
+    // - youngRegionBitmap:     1 for YOUNG and SURVIVOR; 0 otherwise.
+    _Atomic(uint64_t) *scannableRegionBitmap;
+    _Atomic(uint64_t) *youngRegionBitmap;
     uint32_t freeBitmapWords;
     _Atomic(uint32_t) freeRegionCount;
     _Atomic(uint32_t) youngRegionCount;
@@ -290,6 +299,10 @@ typedef struct HelixHeap {
     // Shared active To-Space copy region pools reused across GC cycles &
     // workers so small promotions pack densely without multi-core CAS hotspots.
     HelixActiveRegionPool activeOldCopyPool;
+    // Chez-style `space-data` Old copy pool exclusively for pointer-free leaf
+    // objects (`HelixObject_IsPointerFree`: byte[]/primitive arrays/value
+    // classes), stamped with `HELIX_REGION_FLAG_LEAF` before publication.
+    HelixActiveRegionPool activeOldLeafCopyPool;
     HelixActiveRegionPool activeSurvivorCopyPool;
     // Shared To-Space Survivor regions for ages 2..HELIX_MAX_PROMOTION_AGE-1
     // when dynamic tenuring raises tenuringThreshold above HELIX_PROMOTION_AGE.
@@ -390,6 +403,16 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue youngWeakRefQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldWeakRefQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldLvbCopyQueue;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixArraySliceQueue oldMarkArraySliceQueue;
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        HelixArraySliceQueue youngEvacArraySliceQueue;
+    // Dynamic busy-region ForkJoin splitter pool for non-preemptible parallel
+    // card/CRDT sweep phases (`workerYoungEvac` Step 1 & `workerOldBuildRSet`).
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixFjPool fjPool;
+    // Lazily allocated NUMA-aware chunk-level Chase-Lev lock-free work-stealing
+    // deque pools (0 bytes for 0-GC CLIs; created on first Young/Old GC).
+    HelixChunkDequePool *youngWorkDeque;
+    HelixChunkDequePool *oldMarkDeque;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated evacuation byte counters & free-space estimate
@@ -793,15 +816,26 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
     if (stripes >= HELIX_ACTIVE_REGION_STRIPES)
         return;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
-    size_t commBytes = (size_t)committed << heap->regionShift;
-    // Keep compact <= 32 MiB heaps strictly single-striped so active Young,
-    // Survivor, and Old copy pools never scatter 4-way partially-filled regions
-    // across small reserve budgets (eliminating To-Space evacAborts on 16-32M);
-    // allow 2 stripes on 64 MiB heaps and full 4-way striping on >= 128 MiB.
-    uint32_t maxAllowed =
-        (commBytes >= ((size_t)128U << 20) && committed >= 128U)
-            ? HELIX_ACTIVE_REGION_STRIPES
-            : ((commBytes > ((size_t)32U << 20) && committed >= 64U) ? 2U : 1U);
+    uint64_t commBytes = (uint64_t)committed << heap->regionShift;
+    // Adaptive multi-tier busy-region stripe ceiling:
+    // - <= 32 MiB: 1 stripe (zero small-heap fragmentation / reserve waste)
+    // - 64 MiB (>= 64 regions): 2 stripes
+    // - 128..512 MiB (>= 128 regions): 4 stripes
+    // - 1..2 GiB (>= 256 regions): 8 stripes
+    // - >= 4 GiB (>= 512 regions): 16 stripes
+    uint32_t maxAllowed = 1U;
+    if (commBytes >= (4ULL << 30) && committed >= 512U) {
+        maxAllowed = 16U;
+    } else if (commBytes >= (1ULL << 30) && committed >= 256U) {
+        maxAllowed = 8U;
+    } else if (commBytes >= (128ULL << 20) && committed >= 128U) {
+        maxAllowed = 4U;
+    } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+        maxAllowed = 2U;
+    }
+    if (maxAllowed > HELIX_ACTIVE_REGION_STRIPES) {
+        maxAllowed = HELIX_ACTIVE_REGION_STRIPES;
+    }
     if (stripes >= maxAllowed)
         return;
     uint32_t total = atomic_fetch_add_explicit(&pool->contentionCounter,
@@ -1007,9 +1041,16 @@ void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
                            size_t stride, size_t alignedSize);
-void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
-                          HelixRegionState targetState, uint8_t targetAge,
-                          size_t alignedSize, bool allowReserve);
+void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
+                            HelixRegionState targetState, uint8_t targetAge,
+                            size_t alignedSize, bool allowReserve, bool isLeaf);
+static inline void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
+                                        HelixRegionState targetState,
+                                        uint8_t targetAge, size_t alignedSize,
+                                        bool allowReserve) {
+    return HelixHeap_AllocCopyEx(heap, plab, targetState, targetAge,
+                                 alignedSize, allowReserve, false);
+}
 void HelixHeap_UndoCopy(HelixHeap *heap, HelixAllocBuffer *plab, void *copy,
                         size_t alignedSize);
 void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab);

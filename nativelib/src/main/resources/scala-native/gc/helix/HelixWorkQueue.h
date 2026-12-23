@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "HelixConstants.h"
 #include "shared/ThreadUtil.h"
 
 // Chunked thread-safe work queue for concurrent marking, young mark-and-copy,
@@ -217,105 +218,9 @@ static inline void HelixWorkQueue_Clear(HelixWorkQueue *q) {
     }
 }
 
-// Local thread-private work stack backed by a shared HelixWorkQueue.
-// Uses a 1-chunk empty cache and half-chunk (127-item) overflow splitting
-// so workers avoid boundary lock thrashing while eagerly exposing work to
-// parallel sibling workers.
-typedef struct HelixLocalStack {
-    HelixWorkQueue *shared;
-    HelixWorkChunk *cur;
-    HelixWorkChunk *emptyCache;
-} HelixLocalStack;
-
-static inline void HelixLocalStack_Init(HelixLocalStack *ls,
-                                        HelixWorkQueue *shared) {
-    ls->shared = shared;
-    ls->cur = NULL;
-    ls->emptyCache = NULL;
-}
-
-static inline HelixWorkChunk *
-HelixLocalStack_TakeEmptyChunk(HelixLocalStack *ls) {
-    if (ls->emptyCache != NULL) {
-        HelixWorkChunk *chunk = ls->emptyCache;
-        ls->emptyCache = NULL;
-        chunk->count = 0;
-        chunk->next = NULL;
-        return chunk;
-    }
-    return HelixWorkQueue_AllocChunk(ls->shared);
-}
-
-static inline void HelixLocalStack_Push(HelixLocalStack *ls, void *item) {
-    if (UNLIKELY(ls->cur == NULL)) {
-        ls->cur = HelixLocalStack_TakeEmptyChunk(ls);
-    }
-    ls->cur->items[ls->cur->count++] = item;
-    if (UNLIKELY(ls->cur->count == HELIX_WORK_CHUNK_SIZE)) {
-        HelixWorkChunk *half = HelixLocalStack_TakeEmptyChunk(ls);
-        const size_t split = HELIX_WORK_CHUNK_SIZE / 2;
-        memcpy(half->items, ls->cur->items + split, split * sizeof(void *));
-        half->count = split;
-        ls->cur->count = split;
-        HelixWorkQueue_PushChunk(ls->shared, half);
-    }
-}
-
-static inline void *HelixLocalStack_Pop(HelixLocalStack *ls) {
-    if (LIKELY(ls->cur != NULL && ls->cur->count > 0)) {
-        return ls->cur->items[--ls->cur->count];
-    }
-    if (ls->cur != NULL) {
-        if (ls->emptyCache == NULL) {
-            ls->cur->next = NULL;
-            ls->emptyCache = ls->cur;
-        } else {
-            HelixWorkQueue_RecycleChunk(ls->shared, ls->cur);
-        }
-        ls->cur = NULL;
-    }
-    ls->cur = HelixWorkQueue_PopChunk(ls->shared);
-    if (ls->cur == NULL) {
-        return NULL;
-    }
-    return ls->cur->items[--ls->cur->count];
-}
-
-static inline void HelixLocalStack_Flush(HelixLocalStack *ls) {
-    if (ls->cur != NULL) {
-        if (ls->cur->count > 0) {
-            HelixWorkQueue_PushChunk(ls->shared, ls->cur);
-        } else {
-            HelixWorkQueue_RecycleChunk(ls->shared, ls->cur);
-        }
-        ls->cur = NULL;
-    }
-    if (ls->emptyCache != NULL) {
-        HelixWorkQueue_RecycleChunk(ls->shared, ls->emptyCache);
-        ls->emptyCache = NULL;
-    }
-}
-
-// Work-stealing half-split for multi-core object-stack tracing:
-// Checks thread-local shareability first (zero shared cache-line traffic in
-// the common <8-item case), then checks if the shared work queue is empty and
-// splits the upper half into a shared chunk so idle sibling workers steal work
-// in O(log P) rounds while the caller continues on its lower half.
-static inline void HelixLocalStack_ShareHalf(HelixLocalStack *ls) {
-    if (ls->cur == NULL || ls->cur->count < 8U) {
-        return;
-    }
-    if (HelixWorkQueue_ChunkCount(ls->shared) != 0U) {
-        return;
-    }
-    size_t share = ls->cur->count / 2U;
-    size_t keep = ls->cur->count - share;
-    HelixWorkChunk *half = HelixLocalStack_TakeEmptyChunk(ls);
-    memcpy(half->items, ls->cur->items + keep, share * sizeof(void *));
-    half->count = share;
-    ls->cur->count = keep;
-    HelixWorkQueue_PushChunk(ls->shared, half);
-}
+// Local thread-private work stack (`HelixLocalStack`) with optional NUMA-aware
+// chunk-level Chase-Lev lock-free work-stealing deque backing is defined in
+// `HelixChunkDeque.h` (included at the bottom of this header).
 
 // =============================================================================
 // FIFO Chunked Span Queue for Page-Centric Old Marking (8 KiB spans)
@@ -614,5 +519,170 @@ static inline void HelixLocalSpanQueue_Flush(HelixLocalSpanQueue *lq) {
         lq->emptyCache = NULL;
     }
 }
+
+// =============================================================================
+// Card-Aligned Huge Reference Array Slice Queue (Binary ForkJoin Strip-Mining)
+// =============================================================================
+// Splits huge `Object[]` arrays (> HELIX_ARRAY_SLICE_THRESHOLD elements) into
+// card-aligned `[startIdx, endIdx)` slices so a single 2..512 MB array fans
+// out across all GC workers in O(log N) halving steps with zero 512B card
+// overlap between workers (zero CRDT CAS false sharing).
+
+#define HELIX_ARRAY_SLICE_FLAG_VERIFIED ((uint8_t)(1U << 0))
+#define HELIX_ARRAY_SLICE_FLAG_CRDT ((uint8_t)(1U << 1))
+
+typedef struct HelixArraySlice {
+    void *array;
+    uint32_t startIdx;
+    uint32_t endIdx;
+    uint32_t srcRegion;
+    uint8_t flags;
+} HelixArraySlice;
+
+#define HELIX_ARRAY_SLICE_CHUNK_SIZE 64U
+#define HELIX_ARRAY_SLICE_FREE_CHUNK_CAP 64U
+
+typedef struct HelixArraySliceChunk {
+    HelixArraySlice items[HELIX_ARRAY_SLICE_CHUNK_SIZE];
+    size_t count;
+    struct HelixArraySliceChunk *next;
+} HelixArraySliceChunk;
+
+typedef struct HelixArraySliceQueue {
+    mutex_t lock;
+    HelixArraySliceChunk *head;
+    HelixArraySliceChunk *freeList;
+    atomic_size_t sliceCount;
+    size_t freeChunkCount;
+} HelixArraySliceQueue;
+
+static inline void HelixArraySliceQueue_Init(HelixArraySliceQueue *q) {
+    mutex_init(&q->lock);
+    q->head = NULL;
+    q->freeList = NULL;
+    atomic_init(&q->sliceCount, 0U);
+    q->freeChunkCount = 0U;
+}
+
+static inline size_t HelixArraySliceQueue_Count(const HelixArraySliceQueue *q) {
+    return atomic_load_explicit(&q->sliceCount, memory_order_acquire);
+}
+
+static inline bool HelixArraySliceQueue_IsEmpty(const HelixArraySliceQueue *q) {
+    return HelixArraySliceQueue_Count(q) == 0U;
+}
+
+static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
+                                             HelixArraySlice slice) {
+    if (slice.array == NULL || slice.startIdx >= slice.endIdx) {
+        return;
+    }
+    HelixArraySliceChunk *discard = NULL;
+    mutex_lock(&q->lock);
+    HelixArraySliceChunk *c = q->head;
+    if (c == NULL || c->count == HELIX_ARRAY_SLICE_CHUNK_SIZE) {
+        if (q->freeList != NULL) {
+            c = q->freeList;
+            q->freeList = c->next;
+            q->freeChunkCount--;
+            c->count = 0U;
+            c->next = q->head;
+            q->head = c;
+        } else {
+            mutex_unlock(&q->lock);
+            HelixArraySliceChunk *fresh =
+                (HelixArraySliceChunk *)malloc(sizeof(HelixArraySliceChunk));
+            if (fresh == NULL) {
+                abort();
+            }
+            mutex_lock(&q->lock);
+            c = q->head;
+            if (c == NULL || c->count == HELIX_ARRAY_SLICE_CHUNK_SIZE) {
+                fresh->count = 0U;
+                fresh->next = q->head;
+                q->head = fresh;
+                c = fresh;
+            } else {
+                discard = fresh;
+            }
+        }
+    }
+    c->items[c->count++] = slice;
+    atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_release);
+    mutex_unlock(&q->lock);
+    if (discard != NULL) {
+        free(discard);
+    }
+}
+
+static inline bool HelixArraySliceQueue_Pop(HelixArraySliceQueue *q,
+                                            HelixArraySlice *outSlice) {
+    if (HelixArraySliceQueue_Count(q) == 0U) {
+        return false;
+    }
+    HelixArraySliceChunk *toFree = NULL;
+    bool got = false;
+    mutex_lock(&q->lock);
+    HelixArraySliceChunk *c = q->head;
+    if (c != NULL && c->count > 0U) {
+        *outSlice = c->items[--c->count];
+        got = true;
+        atomic_fetch_sub_explicit(&q->sliceCount, 1U, memory_order_release);
+        if (c->count == 0U) {
+            q->head = c->next;
+            c->next = NULL;
+            if (q->freeChunkCount < HELIX_ARRAY_SLICE_FREE_CHUNK_CAP) {
+                c->next = q->freeList;
+                q->freeList = c;
+                q->freeChunkCount++;
+            } else {
+                toFree = c;
+            }
+        }
+    }
+    mutex_unlock(&q->lock);
+    if (toFree != NULL) {
+        free(toFree);
+    }
+    return got;
+}
+
+static inline void HelixArraySliceQueue_Clear(HelixArraySliceQueue *q) {
+    HelixArraySlice dummy;
+    while (HelixArraySliceQueue_Pop(q, &dummy)) {
+    }
+}
+
+// Async-signal-safe post-fork reset: discards parent-owned heap chunks without
+// invoking `free()` after multi-threaded `fork()`.
+static inline void
+HelixArraySliceQueue_ResetAfterFork(HelixArraySliceQueue *q) {
+    mutex_init(&q->lock);
+    q->head = NULL;
+    q->freeList = NULL;
+    atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
+    q->freeChunkCount = 0U;
+}
+
+static inline void HelixArraySliceQueue_Destroy(HelixArraySliceQueue *q) {
+    HelixArraySliceChunk *c = q->head;
+    while (c != NULL) {
+        HelixArraySliceChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    c = q->freeList;
+    while (c != NULL) {
+        HelixArraySliceChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    q->head = NULL;
+    q->freeList = NULL;
+    atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
+    q->freeChunkCount = 0U;
+}
+
+#include "HelixChunkDeque.h"
 
 #endif // HELIX_WORK_QUEUE_H

@@ -191,8 +191,8 @@ static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
     int maxHelpers = heap->chasingGcThreads - 1;
     if (maxHelpers < 0)
         maxHelpers = 0;
-    if (maxHelpers > HELIX_MAX_GC_THREADS)
-        maxHelpers = HELIX_MAX_GC_THREADS;
+    if (maxHelpers > HELIX_MAX_GC_THREADS - 1)
+        maxHelpers = HELIX_MAX_GC_THREADS - 1;
     if (targetBgHelpers > maxHelpers)
         targetBgHelpers = maxHelpers;
     if (targetBgHelpers <= 0)
@@ -804,7 +804,10 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         // and capping compact (<= 64 MiB) heaps to 4 homogeneous P-core workers
         // so chasing mode never wakes slow E-cores on tiny card sets.
         size_t regionUnits = (size_t)heap->youngEvacWorkUnits;
-        size_t qChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
+        size_t qChunks =
+            HelixWorkQueue_ChunkCount(&heap->youngWorkQueue) +
+            HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) +
+            (HelixChunkDequePool_HasWork(heap->youngWorkDeque) ? 1U : 0U);
         size_t cardUnits = workUnits > 0U ? ((workUnits + 4095U) / 4096U) : 0U;
         uint64_t yDone =
             atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
@@ -817,7 +820,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
             atomic_load_explicit(&heap->lastYoungPinnedRegions,
                                  memory_order_relaxed);
         if (yDone > 0ULL && ySurv == 0ULL && qChunks == 0U &&
-            nonYoungScanR <= 2U &&
+            regionUnits <= 4U && nonYoungScanR <= 2U &&
             !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed)) {
             return 1;
         }
@@ -841,6 +844,8 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
             HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) == 0U &&
             HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) == 0U &&
+            HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) == 0U &&
+            !HelixChunkDequePool_HasWork(heap->oldMarkDeque) &&
             HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
             return 1;
         // Scale marking threads by committed footprint (~4 MiB/thread): avoids
@@ -876,6 +881,13 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_SCAN_ROOTS:
     case HELIX_TASK_STW_TRACE_VT_STACKS:
         return clampUsefulThreads(workUnits);
+    case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
+        // Sequential liveBitmap + header-size sweep over OLD_LEAF regions with
+        // LEAF_HIT: 4 regions per worker, capped at 16 DRAM-BW threads.
+        int t =
+            clampUsefulThreads(workUnits > 0U ? ((workUnits + 3U) / 4U) : 1U);
+        return t > 16 ? 16 : t;
+    }
     default:
         return HELIX_MAX_GC_THREADS;
     }
@@ -903,6 +915,8 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwScanRoots";
     case HELIX_TASK_STW_TRACE_VT_STACKS:
         return "StwTraceVtStacks";
+    case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
+        return "OldAccountLeafBytes";
     default:
         return "Other";
     }
@@ -928,6 +942,8 @@ static uint64_t helix_minWorkForSkewCheck(HelixWorkerTask task, int workers) {
     case HELIX_TASK_STW_SCAN_ROOTS:
     case HELIX_TASK_STW_TRACE_VT_STACKS:
         return p * 32ULL;
+    case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
+        return p * 8ULL;
     default:
         return UINT64_MAX;
     }
@@ -955,6 +971,8 @@ static uint64_t helix_minBytesForSkewCheck(const HelixHeap *heap,
     case HELIX_TASK_OLD_MERGE_CARDS:
         return p * 16384ULL * (uint64_t)HELIX_CARD_SIZE;
     case HELIX_TASK_RECLAIM_REGIONS:
+        return p * 8ULL * (uint64_t)heap->regionSize;
+    case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
         return p * 8ULL * (uint64_t)heap->regionSize;
     default:
         return UINT64_MAX;
@@ -1149,8 +1167,8 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
     }
 
     int maxBgForTask = maxUseful > 1 ? (maxUseful - 1) : 0;
-    if (maxBgForTask > HELIX_MAX_GC_THREADS) {
-        maxBgForTask = HELIX_MAX_GC_THREADS;
+    if (maxBgForTask > HELIX_MAX_GC_THREADS - 1) {
+        maxBgForTask = HELIX_MAX_GC_THREADS - 1;
     }
 
     // Clear all worker metric slots BEFORE arming `activeTask` so any helper
@@ -1297,6 +1315,10 @@ void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
     if (task == HELIX_TASK_OLD_MARK || task == HELIX_TASK_FULL_MARK) {
         atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                               memory_order_release);
+        HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+    }
+    if (task == HELIX_TASK_OLD_BUILD_RSET) {
+        HelixFjPool_Reset(&heap->fjPool);
     }
     heap->taskLimit = workUnits;
     helix_dispatchTaskLocked(heap, task, workUnits, useChasingThreads,
@@ -1371,6 +1393,8 @@ void HelixHeap_RunYoungEvacTask(HelixHeap *heap, size_t snapshotCards,
         HelixTaskSkewWarn skewWarn = {0};
         atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
                               memory_order_release);
+        HelixFjPool_Reset(&heap->fjPool);
+        HelixChunkDequePool_ResetMetadata(heap->youngWorkDeque);
         for (int w = 0; w <= HELIX_MAX_GC_THREADS; w++) {
             atomic_store_explicit(&heap->youngWorkerCardsScanned[w], 0U,
                                   memory_order_relaxed);

@@ -1017,6 +1017,7 @@ private[scalanative] object Lower {
       helixLowering.lookupCachedFinalField(objCanon, name, ty) match {
         case Some(cachedVal) =>
           buf.let(n, copyOrNamedValue(n, ty, cachedVal), unwind)
+          helixLowering.onCachedFinalFieldHit(n, cachedVal)
           return
         case None => ()
       }
@@ -1038,7 +1039,8 @@ private[scalanative] object Lower {
         buf,
         n,
         nir.Op.Load(ty, elem, Some(memoryOrder)),
-        isWideRefSlot = meta.usesWideRefFields(ownerCls.name)
+        isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
+        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj)
       )
       helixLowering.recordFinalFieldLoad(objCanon, name, n, ty)
     }
@@ -1089,7 +1091,8 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Load,
         isHeapOrGlobal: Boolean = true,
-        isWideRefSlot: Boolean = false
+        isWideRefSlot: Boolean = false,
+        recordSafeHeapLoad: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized load(bool) into load(byte)
@@ -1101,7 +1104,8 @@ private[scalanative] object Lower {
             valueAsByte,
             nir.Op.Load(nir.Type.Byte, ptr, memoryOrder),
             isHeapOrGlobal = isHeapOrGlobal,
-            isWideRefSlot = isWideRefSlot
+            isWideRefSlot = isWideRefSlot,
+            recordSafeHeapLoad = false
           )
           genConvOp(
             buf,
@@ -1131,6 +1135,7 @@ private[scalanative] object Lower {
               memoryOrder,
               isHeapOrGlobal,
               isWideRefSlot,
+              recordSafeHeapLoad,
               currentDefn.get.name,
               copyOrNamedValue,
               unwind
@@ -2451,7 +2456,12 @@ private[scalanative] object Lower {
 
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
-      genLoadOp(buf, n, nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)))
+      genLoadOp(
+        buf,
+        n,
+        nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)),
+        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(v)
+      )
     }
 
     def genArraystoreOp(

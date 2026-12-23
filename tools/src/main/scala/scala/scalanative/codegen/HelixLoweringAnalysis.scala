@@ -149,37 +149,19 @@ private[scalanative] object HelixLoweringAnalysis {
   def allocCallFreshness(
       callee: nir.Global,
       args: Seq[nir.Val]
-  ): (Boolean, Boolean) = externName(callee) match {
-    case Some("scalanative_GC_alloc_small") =>
-      (true, true)
-    case Some("scalanative_GC_alloc") =>
-      val isSmallYoung = args.lift(1).exists {
-        case nir.Val.Size(s) => s >= 0L && s <= 16384L
-        case nir.Val.Long(s) => s >= 0L && s <= 16384L
-        case nir.Val.Int(s)  => s >= 0 && s <= 16384
-        case _               => false
-      }
-      (true, isSmallYoung)
-    case Some("scalanative_GC_alloc_array") =>
-      val isSmallYoung = (args.lift(1), args.lift(2)) match {
-        case (Some(nir.Val.Size(len)), Some(nir.Val.Size(stride))) =>
-          len >= 0L && stride >= 0L && len <= 1024L && len * stride <= 16384L
-        case (Some(nir.Val.Int(len)), Some(nir.Val.Int(stride))) =>
-          len >= 0 && stride >= 0 && len <= 1024 && len.toLong * stride.toLong <= 16384L
-        case _ => false
-      }
-      (true, isSmallYoung)
-    case Some("scalanative_GC_alloc_large") =>
-      (true, false)
-    case Some("scalanative_GC_helix_copy_of_refs") =>
-      val isSmallYoung = args.lift(4).exists {
-        case nir.Val.Size(len) => len >= 0L && len <= 1024L
-        case nir.Val.Int(len)  => len >= 0 && len <= 1024
-        case _                 => false
-      }
-      (true, isSmallYoung)
-    case _ =>
-      (false, false)
+  ): (Boolean, Boolean) = {
+    val _ = args
+    externName(callee) match {
+      case Some("scalanative_GC_alloc_small") | Some("scalanative_GC_alloc") | Some("scalanative_GC_alloc_array") | Some("scalanative_GC_alloc_large") | Some(
+            "scalanative_GC_helix_copy_of_refs"
+          ) =>
+        // All non-TLAB/Humongous reference allocations pre-dirty cards inside
+        // `recordAllocationPublish` before returning, so initializing stores
+        // prior to the next safepoint elide both SATB and Card barriers.
+        (true, true)
+      case _ =>
+        (false, false)
+    }
   }
 
   def isReadOnlySafepointFreeIntrinsic(callee: nir.Global): Boolean =
@@ -646,18 +628,13 @@ private[scalanative] object HelixLoweringAnalysis {
                   curSatb.clear()
                   curYoung.clear()
                   curSatb += n
-                  if (meta.layout(cls).size <= 16384 &&
-                      !isModuleLoadClassAlloc(cls, d.name))
+                  if (!isModuleLoadClassAlloc(cls, d.name))
                     curYoung += n
-                case nir.Op.Arrayalloc(_, lenVal, None) =>
+                case nir.Op.Arrayalloc(_, _, None) =>
                   curSatb.clear()
                   curYoung.clear()
                   curSatb += n
-                  lenVal match {
-                    case nir.Val.Int(len) if len >= 0 && len <= 1024 =>
-                      curYoung += n
-                    case _ => ()
-                  }
+                  curYoung += n
                 case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
                   val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
                   if (allocSatb) {

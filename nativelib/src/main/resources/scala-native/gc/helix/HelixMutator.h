@@ -39,6 +39,14 @@ typedef struct HelixSatbBuffer {
     size_t count;
 } HelixSatbBuffer;
 
+// Cold-tail thread-local batch buffer for late Old Phase 4 LVB To-Space copies
+// (cuts oldLvbCopyQueue mutex & chunk overhead 32x while keeping bytes 0..63
+// hot allocation TLS cache line completely untouched).
+typedef struct HelixOldLvbBuffer {
+    void *items[HELIX_OLD_LVB_BUF_CAPACITY];
+    size_t count;
+} HelixOldLvbBuffer;
+
 typedef struct HelixMutatorThread {
     // Hot allocation cache line (bytes 0..63):
     // Young generation TLAB at offset 0 (cursor/limit load in one ldp).
@@ -95,6 +103,11 @@ typedef struct HelixMutatorThread {
     uintptr_t safepointResumePc;
 #endif
     struct HelixMutatorThread *next;
+
+    // Cold-tail per-mutator buffers (placed strictly beyond hot cache line
+    // 0..63 to avoid TLS displacement inflation per MPLR '26 §4.5):
+    HelixAllocBuffer oldLeafCopyPlab;
+    HelixOldLvbBuffer oldLvbBuf;
 } HelixMutatorThread;
 
 // Alias expected by shared/SafepointPollTrampoline.c

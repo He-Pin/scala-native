@@ -49,6 +49,20 @@ void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap) {
     }
 }
 
+void HelixBarrier_FlushMutatorOldLvb(HelixHeap *heap, MutatorThread *mutator) {
+    if (mutator == NULL || mutator->oldLvbBuf.count == 0U)
+        return;
+    HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, mutator->oldLvbBuf.items,
+                             mutator->oldLvbBuf.count);
+    mutator->oldLvbBuf.count = 0U;
+}
+
+void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap) {
+    HelixMutatorThreads_ForEach(thread) {
+        HelixBarrier_FlushMutatorOldLvb(heap, thread);
+    }
+}
+
 static inline bool helixSatbOldAlreadyMarked(HelixHeap *heap, uintptr_t addr,
                                              uint32_t rIdx) {
     // Only pre-TAMS OLD regions outside any active CSet can short-circuit:
@@ -144,8 +158,9 @@ helixLoadBarrierEvacSlow(void *ref, void *slot, uint8_t cset, bool isWideSlot) {
         MutatorThread *self = currentMutatorThread;
         HelixAllocBuffer *youngPlab = self ? &self->youngCopyPlab : NULL;
         HelixAllocBuffer *oldPlab = self ? &self->oldCopyPlab : NULL;
-        result = HelixCollector_EvacuateObjectVerified(heap, (Object *)ref,
-                                                       youngPlab, oldPlab);
+        HelixAllocBuffer *oldLeafPlab = self ? &self->oldLeafCopyPlab : NULL;
+        result = HelixCollector_EvacuateObjectVerifiedEx(
+            heap, (Object *)ref, youngPlab, oldPlab, oldLeafPlab);
     }
 
     // Self-heal heap slot if it still points to the stale From-Space address.
@@ -613,6 +628,11 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
         rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)target);
     }
     size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)target);
+    // Conservative superset order: stamp PIN_BITMAP_DIRTY BEFORE setting
+    // `pinBitmap` so ClearRegionMetadata never observes a set pin bit with
+    // PIN_BITMAP_DIRTY clear.
+    HelixRegion_SetFlag(&heap->regions[rIdx],
+                        HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
     if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
         HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
     }
@@ -623,6 +643,8 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
         if (fwd != target && HelixHeap_ContainsPtr(heap, fwd)) {
             uint32_t fwdIdx = HelixHeap_RegionIndex(heap, (uintptr_t)fwd);
             size_t fwdGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)fwd);
+            HelixRegion_SetFlag(&heap->regions[fwdIdx],
+                                HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
             if (HelixBitmap_SetAtomic(&heap->pinBitmap, fwdGranule)) {
                 HelixRegion_AddPermanentPin(&heap->regions[fwdIdx]);
             }

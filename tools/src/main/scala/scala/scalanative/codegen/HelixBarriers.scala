@@ -13,14 +13,27 @@ private[scalanative] object HelixBarriers {
   final case class HelixBlockState(
       freshYoung: Set[nir.Local],
       freshSatbFree: Set[nir.Local],
+      safepointFreeLoadedRefs: Set[nir.Local],
       cachedIsEvac: Option[nir.Val],
       cachedIsMarking: Option[nir.Val],
       cachedCardTableBias: Option[nir.Val],
+      cachedHeapDecodeBase: Option[nir.Val],
+      cachedStaticDecodeBase: Option[nir.Val],
       knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
   )
   object HelixBlockState {
     val Empty: HelixBlockState =
-      HelixBlockState(Set.empty, Set.empty, None, None, None, Map.empty)
+      HelixBlockState(
+        Set.empty,
+        Set.empty,
+        Set.empty,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Map.empty
+      )
   }
 
   // Above this lowered NIR instruction count (e.g. massive static table
