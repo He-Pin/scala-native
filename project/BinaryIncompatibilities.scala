@@ -43,10 +43,14 @@ object BinaryIncompatibilities {
     ),
     exclude[ReversedMissingMethodProblem]("scala.scalanative.build.Config*"),
     exclude[Problem]("scala.scalanative.build.Config*Impl*"),
+    // Sealed trait, Helix GC options added
     exclude[ReversedMissingMethodProblem](
       "scala.scalanative.build.GarbageCollectorConfig*"
     ),
     exclude[Problem]("scala.scalanative.build.GarbageCollectorConfig*Impl*"),
+    // Sealed trait, stackAllocateLambdas added
+    exclude[ReversedMissingMethodProblem]("scala.scalanative.build.OptimizerConfig.*"),
+    exclude[Problem]("scala.scalanative.build.OptimizerConfig*Impl*"),
     // Should have never been public in the first place - contains local classpaths
     exclude[MissingClassProblem]("scala.scalanative.buildinfo.ScalaNativeBuildInfo*"),
     // Package private

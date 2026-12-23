@@ -261,6 +261,17 @@ private[scalanative] object HelixLoweringAnalysis {
         markNonHeapWithAncestors(cls)
       case _ => ()
     }
+    // Stack-allocated lambdas (LambdaEscapeAnalysis) and statically allocated
+    // non-capturing constant lambdas reside outside the GC heap; never emit
+    // unchecked biased card marks for their classes or shape superclasses.
+    meta.stackAllocatedLambdas.values.foreach { localMap =>
+      if (localMap.isAllocated) {
+        localMap.foreachValue(markNonHeapWithAncestors)
+      }
+    }
+    meta.constantLambdas.foreach {
+      case (_, _, cls) => markNonHeapWithAncestors(cls)
+    }
     val objArrayZoneAllocName = Lower.arrayZoneAlloc(nir.Rt.Object)
     var zoneRefArr = false
     var hasCustomOffHeapObj = false
@@ -283,6 +294,9 @@ private[scalanative] object HelixLoweringAnalysis {
             } else if (isRefRet) {
               mayReturnFresh = true
             }
+          case nir.Inst.Let(_, nir.Op.Lambda(desc, impl, _), _) =>
+            val cls = meta.lambdaClass(desc, impl.name)
+            nonLoadAllocated += cls.name
           case nir.Inst.Let(_, nir.Op.Arrayalloc(ty, _, zoneOpt), _) =>
             if (zoneOpt.isDefined && isHelixReferenceType(ty)) {
               zoneRefArr = true

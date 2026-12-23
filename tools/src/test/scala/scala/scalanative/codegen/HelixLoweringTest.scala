@@ -871,5 +871,98 @@ class HelixLoweringTest extends CodeGenSpec {
         countHelixStateFieldLoadsIn(allocLoopInsts, 0)
       )
     }
+
+    // #5823 nir.Op.Lambda stack-allocated & heap-allocated capture barriers:
+    // non-escaping capturing lambdas allocated on the stack via
+    // LambdaEscapeAnalysis must NEVER emit unchecked cardTableBias stores
+    // (field 8), and fresh heap-allocated lambdas must elide SATB/card init
+    // barriers.
+    val lambdaBarrierSources = Map(
+      "Main.scala" ->
+        """|object Main {
+           |  var sink: AnyRef => Int = null
+           |  @noinline def run(f: AnyRef => Int, x: AnyRef): Int = f(x)
+           |  @noinline def useStackLambda(cap: AnyRef, x: AnyRef): Int =
+           |    run(y => if (y eq cap) 1 else 0, x)
+           |  @noinline def makeHeapLambda(cap: AnyRef): AnyRef => Int =
+           |    y => if (y eq cap) 1 else 0
+           |  def main(args: Array[String]): Unit = {
+           |    val a: AnyRef = new Object()
+           |    val b: AnyRef = new Object()
+           |    println(useStackLambda(a, b))
+           |    sink = makeHeapLambda(a)
+           |    println(sink(b))
+           |  }
+           |}""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = lambdaBarrierSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withOptimize(true)
+        .withMultithreading(true)
+    ) { defns =>
+      val stackInsts = mainMethod(
+        defns,
+        "useStackLambda",
+        Seq(nir.Rt.Object, nir.Rt.Object, nir.Type.Int)
+      )
+      val hasStackSlot = stackInsts.exists {
+        case nir.Inst.Let(_, _: nir.Op.Stackalloc, _) => true
+        case _                                        => false
+      }
+      assertTrue(
+        "Expected LambdaEscapeAnalysis to stack-allocate non-escaping capturing lambda",
+        hasStackSlot
+      )
+      assertEquals(
+        "Stack-allocated capturing lambda must NEVER emit unchecked cardTableBias stores",
+        0,
+        countHelixStateFieldLoadsIn(stackInsts, 8)
+      )
+      assertEquals(
+        "Stack-allocated capturing lambda must elide cardTable writes on capture init",
+        0,
+        countHelixStateFieldLoadsIn(stackInsts, 7)
+      )
+      assertEquals(
+        "Stack-allocated capturing lambda must elide SATB pre-write barriers on capture init",
+        0,
+        countHelixStateFieldLoadsIn(stackInsts, 1)
+      )
+      assertFalse(
+        "Stack-allocated capturing lambda must not call SATB slow path",
+        hasHelixCallIn(stackInsts, "scalanative_GC_helix_satb_barrier") ||
+          hasHelixCallIn(stackInsts, "scalanative_GC_helix_satb_fast")
+      )
+      assertFalse(
+        "Stack-allocated capturing lambda must not call card slow path",
+        hasHelixCallIn(stackInsts, "scalanative_GC_helix_card_fast")
+      )
+
+      val fn1Ty = nir.Type.Ref(nir.Global.Top("scala.Function1"))
+      val heapInsts = mainMethod(
+        defns,
+        "makeHeapLambda",
+        Seq(nir.Rt.Object, fn1Ty)
+      )
+      assertEquals(
+        "Fresh heap-allocated capturing lambda must elide cardTableBias on capture init",
+        0,
+        countHelixStateFieldLoadsIn(heapInsts, 8)
+      )
+      assertEquals(
+        "Fresh heap-allocated capturing lambda must elide SATB on capture init",
+        0,
+        countHelixStateFieldLoadsIn(heapInsts, 1)
+      )
+      assertFalse(
+        "Fresh heap-allocated capturing lambda must not call SATB or card slow paths on capture init",
+        hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_barrier") ||
+          hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_fast") ||
+          hasHelixCallIn(heapInsts, "scalanative_GC_helix_card_fast")
+      )
+    }
   }
 }

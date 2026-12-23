@@ -82,6 +82,11 @@ private[scalanative] final class HelixLowering(
   def markCurrentBlockReachable(reachable: Boolean): Unit =
     currentBlockReachable = reachable
 
+  def registerStackallocAlias(id: nir.Local): Unit =
+    if (platform.useHelixGCBarriers) {
+      stackallocAliases += id
+    }
+
   def initMethodAnalysis(
       defn: nir.Defn.Define,
       insts: Seq[nir.Inst],
@@ -463,6 +468,11 @@ private[scalanative] final class HelixLowering(
             case cls: Class => cls.isConstantModule
             case _          => false
           } =>
+        ()
+      case _: nir.Op.Lambda =>
+        // Tracked directly inside Lower.genLambdaOp (distinguishes
+        // stack-allocated, constant static, fresh heap, and multi-shot merged
+        // lambdas).
         ()
       case _: nir.Op.Store =>
         // Raw pointer store may alias any field; keep flags/freshYoung intact

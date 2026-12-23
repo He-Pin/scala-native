@@ -136,6 +136,7 @@ object Commands {
         junitPlugin,
         nirJVM,
         toolsJVM,
+        cliJVM,
         testRunner,
         testInterface,
         nir,
