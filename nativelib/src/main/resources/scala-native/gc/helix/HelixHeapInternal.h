@@ -69,10 +69,78 @@ static inline void helixZeroClaimedRange(uintptr_t start, uintptr_t end,
     }
 }
 
-static inline bool helixIsRegionEligibleForPool(const HelixHeap *heap,
-                                                uint32_t regionId,
-                                                HelixRegionState targetState,
-                                                uint8_t targetAge) {
+static inline void helixUpdateRegionBitmaps(HelixHeap *heap, uint32_t id,
+                                            HelixRegionState st,
+                                            uint32_t regionFlags) {
+    if (UNLIKELY(heap->scannableRegionBitmap == NULL ||
+                 heap->youngRegionBitmap == NULL)) {
+        return;
+    }
+    uint32_t w = id >> 6;
+    uint64_t bit = 1ULL << (id & 63U);
+    bool isYoung =
+        (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR);
+    bool isScannable = isYoung ||
+                       (st == HELIX_REGION_OLD &&
+                        (regionFlags & HELIX_REGION_FLAG_LEAF) == 0U) ||
+                       st == HELIX_REGION_HUMONGOUS_START ||
+                       st == HELIX_REGION_HUMONGOUS_CONT;
+    if (isScannable) {
+        atomic_fetch_or_explicit(&heap->scannableRegionBitmap[w], bit,
+                                 memory_order_acq_rel);
+    } else {
+        atomic_fetch_and_explicit(&heap->scannableRegionBitmap[w], ~bit,
+                                  memory_order_acq_rel);
+    }
+    if (isYoung) {
+        atomic_fetch_or_explicit(&heap->youngRegionBitmap[w], bit,
+                                 memory_order_acq_rel);
+    } else {
+        atomic_fetch_and_explicit(&heap->youngRegionBitmap[w], ~bit,
+                                  memory_order_acq_rel);
+    }
+}
+
+// 1-cycle 64-region Fast Gear leap over non-scannable (FREE / RECLAIMING /
+// OLD_LEAF) regions using `scannableRegionBitmap` (and optionally masking out
+// Young/Survivor regions via `youngRegionBitmap` for Old Phase 3 RSet build).
+static inline uint32_t helixFindNextScannableRegion(const HelixHeap *heap,
+                                                    uint32_t startR,
+                                                    uint32_t committed,
+                                                    bool excludeYoung) {
+    if (startR >= committed) {
+        return committed;
+    }
+    if (UNLIKELY(heap->scannableRegionBitmap == NULL ||
+                 (excludeYoung && heap->youngRegionBitmap == NULL))) {
+        return startR;
+    }
+    uint32_t w = startR >> 6;
+    uint32_t bitOff = startR & 63U;
+    uint32_t wordLimit = (committed + 63U) >> 6;
+    uint64_t mask = ~0ULL << bitOff;
+    for (; w < wordLimit; w++) {
+        uint64_t bits = atomic_load_explicit(&heap->scannableRegionBitmap[w],
+                                             memory_order_acquire);
+        if (excludeYoung) {
+            bits &= ~atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                          memory_order_acquire);
+        }
+        bits &= mask;
+        if (bits != 0ULL) {
+            uint32_t found = (w << 6) + (uint32_t)HelixSwar_Ctz64(bits);
+            return found < committed ? found : committed;
+        }
+        mask = ~0ULL;
+    }
+    return committed;
+}
+
+static inline bool helixIsRegionEligibleForPoolEx(const HelixHeap *heap,
+                                                  uint32_t regionId,
+                                                  HelixRegionState targetState,
+                                                  uint8_t targetAge,
+                                                  bool requireLeaf) {
     if (regionId == UINT32_MAX || regionId >= HelixHeap_CommittedRegions(heap))
         return false;
     const HelixRegion *r = &heap->regions[regionId];
@@ -87,10 +155,22 @@ static inline bool helixIsRegionEligibleForPool(const HelixHeap *heap,
         return atomic_load_explicit(&r->bitmapState, memory_order_acquire) ==
                HELIX_BM_ANCHORS_ONLY;
     }
+    if (targetState == HELIX_REGION_OLD &&
+        HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) != requireLeaf) {
+        return false;
+    }
     uintptr_t base =
         HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
     return atomic_load_explicit(&r->groupId, memory_order_acquire) < 0 &&
            atomic_load_explicit(&r->tams, memory_order_acquire) == base;
+}
+
+static inline bool helixIsRegionEligibleForPool(const HelixHeap *heap,
+                                                uint32_t regionId,
+                                                HelixRegionState targetState,
+                                                uint8_t targetAge) {
+    return helixIsRegionEligibleForPoolEx(heap, regionId, targetState,
+                                          targetAge, false);
 }
 
 // Reserve access policy for region allocation under `regionLock`:
@@ -127,11 +207,23 @@ static inline bool helixReserveModeAllowedLocked(const HelixHeap *heap,
 // Region pool allocation helpers (HelixHeap.c). Renamed with `*Mode` suffix so
 // legacy `bool allowReserve` call sites cannot silently convert `true` to
 // `HELIX_RESERVE_MUTATOR_DIP`.
-HELIX_INTERNAL HelixRegion *
+HELIX_INTERNAL HelixRegion *helix_allocRegionForPoolModeEx(
+    HelixHeap *heap, HelixActiveRegionPool *pool, uint32_t stripeIdx,
+    HelixRegionState newState, uint8_t age, size_t minAvailBytes,
+    HelixReserveMode reserveMode, bool allowGrow, bool isLeaf);
+static inline HelixRegion *
 helix_allocRegionForPoolMode(HelixHeap *heap, HelixActiveRegionPool *pool,
                              uint32_t stripeIdx, HelixRegionState newState,
                              uint8_t age, size_t minAvailBytes,
-                             HelixReserveMode reserveMode, bool allowGrow);
+                             HelixReserveMode reserveMode, bool allowGrow) {
+    return helix_allocRegionForPoolModeEx(heap, pool, stripeIdx, newState, age,
+                                          minAvailBytes, reserveMode, allowGrow,
+                                          false);
+}
+HELIX_INTERNAL HelixRegion *
+helix_allocRegionModeEx(HelixHeap *heap, HelixRegionState newState, uint8_t age,
+                        HelixReserveMode reserveMode, bool allowGrow,
+                        bool isLeaf);
 HELIX_INTERNAL HelixRegion *
 helix_allocRegionMode(HelixHeap *heap, HelixRegionState newState, uint8_t age,
                       HelixReserveMode reserveMode, bool allowGrow);

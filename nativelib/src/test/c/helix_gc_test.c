@@ -2135,7 +2135,7 @@ static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
         assert(HelixHeap_SelectStripe(5, 0x123400ULL, 3U) == 2U);
 
         uint32_t seenMask = 0U;
-        for (uintptr_t k = 0; k < 16U; k++) {
+        for (uintptr_t k = 0; k < 256U; k++) {
             uint32_t s = HelixHeap_SelectStripe(
                 -1, 0x600000100000ULL + k * 256U, HELIX_ACTIVE_REGION_STRIPES);
             assert(s < HELIX_ACTIVE_REGION_STRIPES);
@@ -4602,6 +4602,7 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
         HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
                               g0 + granulesPerRegion - 1U);
         HelixBitmap_SetAtomic(&helixHeap.pinBitmap, g0 + 7U);
+        HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
         HelixBitmap_SetAtomic(&helixHeap.liveBitmap, g0 + 13U);
         HelixBitmap_SetAtomic(&helixHeap.scannedBitmap, g0 + 13U);
         helixHeap.cardTable[c0] = 1;
@@ -6070,11 +6071,13 @@ static NOINLINE void test_pointer_free_leaf_bypass(void) {
                           HELIX_CSET_OLD, memory_order_release);
     atomic_store_explicit(&helixHeap.phase, HELIX_PHASE_OLD_EVAC_GROUP,
                           memory_order_release);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
     HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
 
     Object *leafCopy2 =
         HelixCollector_EvacuateObject(&helixHeap, leafCopy, NULL, NULL);
     assert(leafCopy2 != leafCopy);
+    assert(currentMutatorThread->oldLvbBuf.count == 0U);
     assert(HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
     const uint8_t *copiedPayload2 =
         (const uint8_t *)(((ArrayHeader *)leafCopy2) + 1);
@@ -6085,17 +6088,20 @@ static NOINLINE void test_pointer_free_leaf_bypass(void) {
     Object *leafValCopy2 =
         HelixCollector_EvacuateObject(&helixHeap, leafValCopy, NULL, NULL);
     assert(leafValCopy2 != leafValCopy);
+    assert(currentMutatorThread->oldLvbBuf.count == 0U);
     assert(HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
 
     Object *rawCopy2 =
         HelixCollector_EvacuateObject(&helixHeap, rawCopy, NULL, NULL);
     assert(rawCopy2 != rawCopy);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
     HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
 
     Object *nodeCopy2 =
         HelixCollector_EvacuateObject(&helixHeap, nodeCopy, NULL, NULL);
     assert(nodeCopy2 != nodeCopy);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
 
     // Clean up synthetic state before resuming normal GCs.
@@ -6465,10 +6471,12 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     // youngWorkQueue (plus youngWeakRefQueue for oldWeak) and dirty cardTable!
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
     HelixWorkQueue_Clear(&helixHeap.youngWeakRefQueue);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
     HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
     Object *oldWeakCopy = HelixCollector_EvacuateObject(
         &helixHeap, (Object *)oldWeak, NULL, NULL);
     assert(oldWeakCopy != (Object *)oldWeak);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldLvbCopyQueue));
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWorkQueue));
     assert(!HelixWorkQueue_IsEmpty(&helixHeap.youngWeakRefQueue));
@@ -6482,6 +6490,8 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
     // oldGroupCardSnapshot (cardSnapshot = 0)!
     ArrayHeader *copyBigArr = (ArrayHeader *)HelixCollector_EvacuateObject(
         &helixHeap, (Object *)oldBigArr, NULL, NULL);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, currentMutatorThread);
+    HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
     assert(copyBigArr != oldBigArr);
     size_t srcCard17 =
         HelixHeap_CardIndex(&helixHeap, (uintptr_t)&bigElems[1100]);
@@ -7319,10 +7329,12 @@ static void test_striped_active_region_pool_and_anti_orphan_race(void) {
     }
     assert(atomic_load(&probePool.stripeCount) == 1U);
 
-    // Probe 64 MiB (256 x 256 KB) -> 2 stripes, and 128 MiB (512 x 256 KB) ->
-    // 4 stripes without allocating 128 MiB of virtual memory in this 32 MiB
-    // unit-test harness. Reset `probePool` first so prior compact contention
-    // counts cannot bleed across sizes.
+    // Probe adaptive 16-stripe ladder without allocating 4 GiB of virtual
+    // memory in this 32 MiB unit-test harness:
+    //   64 MiB (256 x 256 KB)   -> 2 stripes
+    //   128 MiB (512 x 256 KB)  -> 4 stripes
+    //   1 GiB (4096 x 256 KB)   -> 8 stripes
+    //   4 GiB (16384 x 256 KB)  -> 16 stripes (HELIX_ACTIVE_REGION_STRIPES)
     HelixActivePool_Init(&probePool);
     HelixHeap *sizedHeap = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
     assert(sizedHeap != NULL);
@@ -7338,11 +7350,25 @@ static void test_striped_active_region_pool_and_anti_orphan_race(void) {
     for (int i = 0; i < 8; i++) {
         HelixActivePool_NoteContention(sizedHeap, &probePool, 4U);
     }
+    assert(atomic_load(&probePool.stripeCount) == 4U);
+
+    atomic_store_explicit(&sizedHeap->committedRegions, 4096U,
+                          memory_order_release); // 1 GiB
+    for (int i = 0; i < 8; i++) {
+        HelixActivePool_NoteContention(sizedHeap, &probePool, 4U);
+    }
+    assert(atomic_load(&probePool.stripeCount) == 8U);
+
+    atomic_store_explicit(&sizedHeap->committedRegions, 16384U,
+                          memory_order_release); // 4 GiB
+    for (int i = 0; i < 8; i++) {
+        HelixActivePool_NoteContention(sizedHeap, &probePool, 4U);
+    }
     assert(atomic_load(&probePool.stripeCount) == HELIX_ACTIVE_REGION_STRIPES);
     free(sizedHeap);
     if (HelixHeap_CurrentCpuId() < 0) {
         uint32_t seenMask = 0U;
-        for (uintptr_t salt = 0x10000U; salt < 0x10000U + 64U * 256U;
+        for (uintptr_t salt = 0x10000U; salt < 0x10000U + 256U * 256U;
              salt += 256U) {
             uint32_t st = HelixActivePool_PreferredStripe(&probePool, salt);
             assert(st < HELIX_ACTIVE_REGION_STRIPES);
@@ -13681,6 +13707,474 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
            sizeof(HelixRef_t));
 }
 
+// =============================================================================
+// Test 54: Wave 1 — Chez OLD_LEAF, PIN_BITMAP_DIRTY, NUMA ForkJoin P2C,
+// Chase-Lev Chunk Deque, Huge Object[] Strip-Mining & Cold-Tail oldLvbBuf
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test54FjArgs {
+    HelixFjPool *pool;
+    int workerId;
+    atomic_int *ready;
+    atomic_bool *go;
+    _Atomic(uint32_t) *unitCounts;
+    uint32_t totalUnits;
+    uint32_t claimedByMe;
+} Test54FjArgs;
+
+static void *test54FjWorker(void *raw) {
+    Test54FjArgs *a = (Test54FjArgs *)raw;
+    uint8_t dom = HelixFj_RegisterWorkerDomain(a->pool, a->workerId);
+    atomic_fetch_add_explicit(a->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(a->go, memory_order_acquire)) {
+        Helix_CpuPause();
+    }
+    uint32_t mine = 0U;
+    for (;;) {
+        uint32_t u = 0U;
+        if (HelixFj_ClaimOwn(a->pool, a->workerId, &u)) {
+            assert(u < a->totalUnits);
+            atomic_fetch_add_explicit(&a->unitCounts[u], 1U,
+                                      memory_order_relaxed);
+            mine++;
+            // Slight pause on slot 0 so sibling thieves deterministically
+            // bisect its range in parallel.
+            if (a->workerId == HELIX_WORKER_ID_COORDINATOR && (mine & 3U) == 0U)
+                Helix_CpuPause();
+            continue;
+        }
+        if (HelixFj_TryStealHalfNuma(a->pool, a->workerId, dom)) {
+            continue;
+        }
+        break;
+    }
+    HelixFj_Clear(a->pool, a->workerId);
+    a->claimedByMe = mine;
+    return NULL;
+}
+
+typedef struct Test54ClArgs {
+    HelixChunkDequePool *pool;
+    HelixWorkQueue *shared;
+    int workerId;
+    uint32_t baseTag;
+    uint32_t pushCount;
+    atomic_int *ready;
+    atomic_bool *go;
+    atomic_int *working;
+    _Atomic(uint32_t) *seen;
+    uint32_t totalItems;
+    uint32_t poppedByMe;
+} Test54ClArgs;
+
+static void *test54ClWorker(void *raw) {
+    Test54ClArgs *a = (Test54ClArgs *)raw;
+    HelixLocalStack st;
+    HelixLocalStack_Init(&st, a->shared);
+    HelixLocalStack_AttachDeque(&st, a->pool, a->workerId);
+    atomic_fetch_add_explicit(a->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(a->go, memory_order_acquire)) {
+        Helix_CpuPause();
+    }
+    // Seed this worker's Chase-Lev deque with chunks (exercising Push overflow
+    // and ShareHalf) while concurrently popping & stealing from siblings.
+    uint32_t pushed = 0U;
+    uint32_t popped = 0U;
+    while (pushed < a->pushCount) {
+        uintptr_t tag = (uintptr_t)(a->baseTag + pushed + 1U);
+        HelixLocalStack_Push(&st, (void *)tag);
+        pushed++;
+        if ((pushed & 15U) == 0U) {
+            HelixLocalStack_ShareHalf(&st);
+            void *it = HelixLocalStack_Pop(&st);
+            if (it != NULL) {
+                uint32_t idx = (uint32_t)((uintptr_t)it - 1U);
+                assert(idx < a->totalItems);
+                atomic_fetch_add_explicit(&a->seen[idx], 1U,
+                                          memory_order_relaxed);
+                popped++;
+            }
+        }
+    }
+    for (;;) {
+        void *it = HelixLocalStack_Pop(&st);
+        if (it != NULL) {
+            uint32_t idx = (uint32_t)((uintptr_t)it - 1U);
+            assert(idx < a->totalItems);
+            atomic_fetch_add_explicit(&a->seen[idx], 1U, memory_order_relaxed);
+            popped++;
+            continue;
+        }
+        HelixLocalStack_Flush(&st);
+        if (HelixWorkQueue_ChunkCount(a->shared) > 0U ||
+            HelixChunkDequePool_HasWork(a->pool)) {
+            continue;
+        }
+        atomic_fetch_sub_explicit(a->working, 1, memory_order_acq_rel);
+        bool resumed = false;
+        for (;;) {
+            if (HelixWorkQueue_ChunkCount(a->shared) > 0U ||
+                HelixChunkDequePool_HasWork(a->pool)) {
+                atomic_fetch_add_explicit(a->working, 1, memory_order_acq_rel);
+                resumed = true;
+                break;
+            }
+            if (atomic_load_explicit(a->working, memory_order_acquire) == 0) {
+                if (HelixWorkQueue_ChunkCount(a->shared) == 0U &&
+                    !HelixChunkDequePool_HasWork(a->pool)) {
+                    break;
+                }
+                atomic_fetch_add_explicit(a->working, 1, memory_order_acq_rel);
+                resumed = true;
+                break;
+            }
+            Helix_CpuPause();
+        }
+        if (!resumed) {
+            break;
+        }
+    }
+    HelixLocalStack_Flush(&st);
+    a->poppedByMe = popped;
+    return NULL;
+}
+#endif
+
+static NOINLINE void
+test54_allocHolderArrays(_Atomic(uintptr_t) *leafHolderRoot,
+                         _Atomic(uintptr_t) *nodeHolderRoot, size_t count) {
+    ArrayHeader *leafArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count, sizeof(HelixRef_t));
+    ArrayHeader *nodeArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, count, sizeof(HelixRef_t));
+    assert(leafArr != NULL && nodeArr != NULL);
+    helixStoreRef(leafHolderRoot, leafArr);
+    helixStoreRef(nodeHolderRoot, nodeArr);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void
+test54_allocMixedLeafAndNodes(_Atomic(uintptr_t) *leafHolderRoot,
+                              _Atomic(uintptr_t) *nodeHolderRoot,
+                              size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        ArrayHeader *ba = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 512U, sizeof(uint8_t));
+        assert(ba != NULL);
+        uint8_t *bytes = (uint8_t *)(ba + 1);
+        bytes[0] = (uint8_t)(i & 0xFFU);
+        bytes[511] = (uint8_t)((i * 7U) & 0xFFU);
+        ArrayHeader *lh = (ArrayHeader *)helixLoadRef(leafHolderRoot);
+        HelixAtomicRef_t *lSlots = (HelixAtomicRef_t *)(lh + 1);
+        helixStoreRef(&lSlots[i], ba);
+
+        TestNode *nd = allocNode(540000ULL + i);
+        ArrayHeader *nh = (ArrayHeader *)helixLoadRef(nodeHolderRoot);
+        HelixAtomicRef_t *nSlots = (HelixAtomicRef_t *)(nh + 1);
+        helixStoreRef(&nSlots[i], nd);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test54_allocHugeSliceArray(_Atomic(uintptr_t) *hugeRoot,
+                                                size_t len, size_t stride) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, len, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    helixStoreRef(hugeRoot, arr);
+    for (size_t i = 0; i < len; i += stride) {
+        TestNode *nd = allocNode(545000ULL + i);
+        ArrayHeader *cur = (ArrayHeader *)helixLoadRef(hugeRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(cur + 1);
+        helixStoreRef(&slots[i], nd);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void
+test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices(void) {
+    printf("[Test 54] Wave 1: OLD_LEAF, PIN_BITMAP_DIRTY, NUMA ForkJoin P2C, "
+           "Chase-Lev Deque, Array Slices & oldLvbBuf...\n");
+
+    // 1. Hot TLS cache-line invariant & cold-tail oldLvbBuf[32] batch flush.
+    assert(sizeof(HelixRegion) == 64U);
+    assert(offsetof(MutatorThread, allocatedBytes) < 64U);
+    assert(offsetof(MutatorThread, oldLvbBuf) >= 64U);
+    {
+        MutatorThread *self = currentMutatorThread;
+        assert(self != NULL && self->oldLvbBuf.count == 0U);
+        self->oldLvbBuf.items[self->oldLvbBuf.count++] =
+            (void *)(uintptr_t)0x1110U;
+        self->oldLvbBuf.items[self->oldLvbBuf.count++] =
+            (void *)(uintptr_t)0x2220U;
+        HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+        assert(self->oldLvbBuf.count == 0U);
+        assert(HelixWorkQueue_ChunkCount(&helixHeap.oldLvbCopyQueue) >= 1U);
+        HelixWorkQueue_Clear(&helixHeap.oldLvbCopyQueue);
+    }
+
+    // 2. Chez OLD_LEAF segregation, scannableRegionBitmap exclusion,
+    //    PIN_BITMAP_DIRTY tracking, and HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES.
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    static _Atomic(uintptr_t) leafHolder = 0;
+    static _Atomic(uintptr_t) nodeHolder = 0;
+    static _Atomic(uintptr_t) hugeArrRoot = 0;
+    scalanative_GC_add_roots(&leafHolder, &leafHolder + 1);
+    scalanative_GC_add_roots(&nodeHolder, &nodeHolder + 1);
+    scalanative_GC_add_roots(&hugeArrRoot, &hugeArrRoot + 1);
+
+    const size_t mixCount = 2048U;
+    // Allocate and promote the two holder arrays into Old first so custom
+    // roots never pin the Young regions holding the mixed leaf/node payload.
+    test54_allocHolderArrays(&leafHolder, &nodeHolder, mixCount);
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 2; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    quiesceBgGcBegin();
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    test54_allocMixedLeafAndNodes(&leafHolder, &nodeHolder, mixCount);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 3; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    // Verify promoted byte[] leaves from evacuated Young regions segregate into
+    // OLD_LEAF regions (`LEAF == 1`, `scannableRegionBitmap == 0`), while ALL
+    // promoted TestNodes reside in scannable non-leaf OLD regions (`LEAF == 0`,
+    // `scannableRegionBitmap == 1`) — even if 1 Young region was stack-pinned
+    // and tenured in-place.
+    uint32_t leafRegionsSeen = 0U;
+    uint32_t nonLeafOldRegionsSeen = 0U;
+    {
+        ArrayHeader *lh = (ArrayHeader *)helixLoadRef(&leafHolder);
+        HelixAtomicRef_t *lSlots = (HelixAtomicRef_t *)(lh + 1);
+        for (size_t i = 0; i < mixCount; i++) {
+            Object *ba = helixLoadRef(&lSlots[i]);
+            assert(ba != NULL);
+            uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)ba);
+            HelixRegion *r = &helixHeap.regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_acquire);
+            assert(st == HELIX_REGION_OLD);
+            if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+                leafRegionsSeen++;
+                uint64_t bmWord = atomic_load_explicit(
+                    &helixHeap.scannableRegionBitmap[rIdx >> 6],
+                    memory_order_acquire);
+                assert((bmWord & (1ULL << (rIdx & 63U))) == 0ULL);
+            }
+        }
+        ArrayHeader *nh = (ArrayHeader *)helixLoadRef(&nodeHolder);
+        HelixAtomicRef_t *nSlots = (HelixAtomicRef_t *)(nh + 1);
+        for (size_t i = 0; i < mixCount; i++) {
+            TestNode *nd = (TestNode *)helixLoadRef(&nSlots[i]);
+            verifyNode(nd, 540000ULL + i);
+            uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)nd);
+            HelixRegion *r = &helixHeap.regions[rIdx];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_acquire);
+            assert(st == HELIX_REGION_OLD);
+            assert(!HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF));
+            uint64_t bmWord = atomic_load_explicit(
+                &helixHeap.scannableRegionBitmap[rIdx >> 6],
+                memory_order_acquire);
+            assert((bmWord & (1ULL << (rIdx & 63U))) != 0ULL);
+            nonLeafOldRegionsSeen++;
+        }
+    }
+    assert(leafRegionsSeen >= mixCount / 2U);
+    assert(nonLeafOldRegionsSeen == mixCount);
+
+    // Verify PIN_BITMAP_DIRTY flag is set on scalanative_GC_helix_pin and
+    // stays 0 on unpinned regions.
+    {
+        ArrayHeader *nh = (ArrayHeader *)helixLoadRef(&nodeHolder);
+        HelixAtomicRef_t *nSlots = (HelixAtomicRef_t *)(nh + 1);
+        TestNode *pinTarget = (TestNode *)helixLoadRef(&nSlots[0]);
+        uint32_t pinR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinTarget);
+        scalanative_GC_helix_pin(pinTarget);
+        assert(HelixRegion_HasFlag(&helixHeap.regions[pinR],
+                                   HELIX_REGION_FLAG_PIN_BITMAP_DIRTY));
+    }
+
+    // 3. Huge Object[] (> HELIX_ARRAY_SLICE_THRESHOLD = 4096) exercises BOTH
+    //    `youngEvacArraySliceQueue` (during Young GC) and
+    //    `oldMarkArraySliceQueue` (during Old GC after promotion).
+    const size_t hugeLen = 12288U;
+    const size_t hugeStride = 128U;
+    test54_allocHugeSliceArray(&hugeArrRoot, hugeLen, hugeStride);
+    scrubStackFrame();
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 3; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+
+    // Verify all byte[] leaves, TestNodes, and huge Object[] entries survived
+    // Old GC + HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES intact and LEAF_HIT cleared.
+    {
+        ArrayHeader *lh = (ArrayHeader *)helixLoadRef(&leafHolder);
+        HelixAtomicRef_t *lSlots = (HelixAtomicRef_t *)(lh + 1);
+        for (size_t i = 0; i < mixCount; i++) {
+            ArrayHeader *ba = (ArrayHeader *)helixLoadRef(&lSlots[i]);
+            assert(ba != NULL && ba->length == 512);
+            const uint8_t *bytes = (const uint8_t *)(ba + 1);
+            assert(bytes[0] == (uint8_t)(i & 0xFFU));
+            assert(bytes[511] == (uint8_t)((i * 7U) & 0xFFU));
+            uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)ba);
+            assert(!HelixRegion_HasFlag(&helixHeap.regions[rIdx],
+                                        HELIX_REGION_FLAG_LEAF_HIT));
+        }
+        ArrayHeader *curHuge = (ArrayHeader *)helixLoadRef(&hugeArrRoot);
+        assert(curHuge != NULL && curHuge->length == (int32_t)hugeLen);
+        HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(curHuge + 1);
+        for (size_t i = 0; i < hugeLen; i += hugeStride) {
+            TestNode *nd = (TestNode *)helixLoadRef(&hSlots[i]);
+            verifyNode(nd, 545000ULL + i);
+        }
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 4. Multi-threaded NUMA ForkJoin P2C exact-once partitioning stress.
+    uint32_t fjWorkersWithWork = 0U;
+    {
+        const uint32_t totalUnits = 4096U;
+        HelixFjPool pool;
+        HelixFjPool_Init(&pool);
+        HelixFj_Publish(&pool, HELIX_WORKER_ID_COORDINATOR, 0U, totalUnits);
+        _Atomic(uint32_t) *counts =
+            (_Atomic(uint32_t) *)calloc(totalUnits, sizeof(_Atomic(uint32_t)));
+        assert(counts != NULL);
+        atomic_int ready = 0;
+        atomic_bool go = false;
+        Test54FjArgs args[4];
+        pthread_t ths[3];
+        int wids[4] = {HELIX_WORKER_ID_COORDINATOR, 0, 1, 2};
+        for (int i = 0; i < 4; i++) {
+            args[i].pool = &pool;
+            args[i].workerId = wids[i];
+            args[i].ready = &ready;
+            args[i].go = &go;
+            args[i].unitCounts = counts;
+            args[i].totalUnits = totalUnits;
+            args[i].claimedByMe = 0U;
+        }
+        for (int i = 1; i < 4; i++) {
+            assert(pthread_create(&ths[i - 1], NULL, test54FjWorker,
+                                  &args[i]) == 0);
+        }
+        while (atomic_load_explicit(&ready, memory_order_acquire) < 3) {
+            thread_yield();
+        }
+        atomic_store_explicit(&go, true, memory_order_release);
+        test54FjWorker(&args[0]);
+        for (int i = 1; i < 4; i++) {
+            assert(pthread_join(ths[i - 1], NULL) == 0);
+        }
+        uint32_t sumClaimed = 0U;
+        for (int i = 0; i < 4; i++) {
+            sumClaimed += args[i].claimedByMe;
+            if (args[i].claimedByMe > 0U)
+                fjWorkersWithWork++;
+        }
+        assert(sumClaimed == totalUnits);
+        for (uint32_t u = 0; u < totalUnits; u++) {
+            assert(atomic_load_explicit(&counts[u], memory_order_relaxed) ==
+                   1U);
+        }
+        assert(atomic_load_explicit(&pool.activeMask, memory_order_acquire) ==
+               0ULL);
+        free(counts);
+    }
+
+    // 5. Multi-threaded NUMA-aware Chase-Lev chunk deque exact-once stress.
+    uint32_t clTotalPopped = 0U;
+    {
+        const uint32_t perWorker = 1000U;
+        const uint32_t totalItems = 4U * perWorker;
+        HelixChunkDequePool *clPool = HelixChunkDequePool_Create();
+        HelixWorkQueue shared;
+        HelixWorkQueue_Init(&shared);
+        _Atomic(uint32_t) *seen =
+            (_Atomic(uint32_t) *)calloc(totalItems, sizeof(_Atomic(uint32_t)));
+        assert(seen != NULL);
+        atomic_int ready = 0;
+        atomic_bool go = false;
+        atomic_int working = 4;
+        Test54ClArgs args[4];
+        pthread_t ths[3];
+        int wids[4] = {HELIX_WORKER_ID_COORDINATOR, 0, 1, 2};
+        for (int i = 0; i < 4; i++) {
+            args[i].pool = clPool;
+            args[i].shared = &shared;
+            args[i].workerId = wids[i];
+            args[i].baseTag = (uint32_t)i * perWorker;
+            args[i].pushCount = perWorker;
+            args[i].ready = &ready;
+            args[i].go = &go;
+            args[i].working = &working;
+            args[i].seen = seen;
+            args[i].totalItems = totalItems;
+            args[i].poppedByMe = 0U;
+        }
+        for (int i = 1; i < 4; i++) {
+            assert(pthread_create(&ths[i - 1], NULL, test54ClWorker,
+                                  &args[i]) == 0);
+        }
+        while (atomic_load_explicit(&ready, memory_order_acquire) < 3) {
+            thread_yield();
+        }
+        atomic_store_explicit(&go, true, memory_order_release);
+        test54ClWorker(&args[0]);
+        for (int i = 1; i < 4; i++) {
+            assert(pthread_join(ths[i - 1], NULL) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            clTotalPopped += args[i].poppedByMe;
+        }
+        assert(clTotalPopped == totalItems);
+        for (uint32_t k = 0; k < totalItems; k++) {
+            assert(atomic_load_explicit(&seen[k], memory_order_relaxed) == 1U);
+        }
+        assert(!HelixChunkDequePool_HasWork(clPool));
+        assert(HelixWorkQueue_IsEmpty(&shared));
+        HelixChunkDequePool_ResetAll(clPool, &shared);
+        HelixWorkQueue_Clear(&shared);
+        while (shared.freeList != NULL) {
+            HelixWorkChunk *c = shared.freeList;
+            shared.freeList = c->next;
+            free(c);
+        }
+        HelixChunkDequePool_Destroy(clPool);
+        free(seen);
+    }
+#endif
+
+    atomic_store_explicit(&leafHolder, 0U, memory_order_release);
+    atomic_store_explicit(&nodeHolder, 0U, memory_order_release);
+    atomic_store_explicit(&hugeArrRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&hugeArrRoot, &hugeArrRoot + 1);
+    scalanative_GC_remove_roots(&nodeHolder, &nodeHolder + 1);
+    scalanative_GC_remove_roots(&leafHolder, &leafHolder + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  PASS (OLD_LEAF=%u nonLeaf=%u hugeArr=%zu"
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+           " fjActive=%u clPopped=%u"
+#endif
+           ")\n",
+           leafRegionsSeen, nonLeafOldRegionsSeen, hugeLen
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+           ,
+           fjWorkersWithWork, clTotalPopped
+#endif
+    );
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128 regions)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -13780,6 +14274,7 @@ int main(void) {
     test_satb_stale_slot_safety_and_humongous_reserve_protection();
     test_vt_unpark_old_satb_snapshot_and_signal_reentrant_admit();
     test_compressed_references_end_to_end();
+    test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

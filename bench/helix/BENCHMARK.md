@@ -1,0 +1,108 @@
+# Helix GC Repeatable Benchmark, Stress & Fuzz Suite
+
+A self-contained, repeatable benchmark and stress harness for **Scala Native Helix GC** (with head-to-head **Commix** comparison) covering real-world CLI throughput, `16M -> 12G` 2× heap-doubling ladders, concurrent HTTP/2 gRPC streams, multi-threaded AST formatting, and memory-safe randomized GC parameter fuzzing.
+
+---
+
+## Directory Layout
+
+```text
+bench/helix/
+├── BENCHMARK.md                 # This guide
+├── run.py                       # Unified single-command entrypoint & regression gate
+├── lib/
+│   └── common.py                # Raw Helix + Commix CSV parser, os.wait4 RSS, cgroup RAM, ports
+└── suites/
+    ├── sjsonnet.py              # 12-case flagship suite + 16M..12G doubling ladder
+    ├── http4s_doubling.py       # http4s 16M..12G doubling ladder + Top-5 STW/TTSP forensics
+    ├── stress.py                # HTTP/2 gRPC (echo/nested/server_stream/bidi) + scalafmt --test
+    └── fuzz.py                  # Deterministic randomized GC parameter fuzzer (RAM-capped)
+```
+
+---
+
+## Quick Start (for AI Agents & Developers)
+
+Always run benchmarks on a **quiet host** (stop background `sbt` servers first via `sbt shutdown`, and run zero competing builds/tests). All temporary files and reports stay inside `target/Debug/` and `target/Release/helix_bench_results/` (never `/tmp` or `/var/folders`).
+
+```bash
+# 1. Fast smoke / iteration check (sjsonnet + http4s subset + scalafmt, Helix-only stress)
+./bench/helix/run.py --preset quick --tag iter_1
+
+# 2. Full Wave-gate comparison against a previous saved baseline directory
+./bench/helix/run.py --preset standard --tag wave2a \
+  --compare target/Release/helix_bench_results/wave1
+
+# 3. Full suite + deterministic randomized GC parameter fuzzing
+./bench/helix/run.py --preset full --tag wave2a_full --fuzz-seed 42 --fuzz-trials 12
+
+# 4. Run individual suites directly or via --suites
+./bench/helix/run.py --suites sjsonnet,http4s --tag my_run
+./bench/helix/suites/sjsonnet.py --tiers 32M,64M,128M,512M,4G --reps 7
+./bench/helix/suites/http4s_doubling.py --gc both --tiers 16M,32M,64M,128M,1G,4G,8G,12G
+./bench/helix/suites/stress.py --scenes echo,nested,server_stream,bidi_stream,scalafmt --rounds 3 --max-stw-ms 1.0
+./bench/helix/suites/fuzz.py --seed 20261223 --trials 12 --max-stw-ms 1.0
+```
+
+---
+
+## Presets & Suites
+
+| Suite / Flag | Script | What It Measures |
+|---|---|---|
+| `sjsonnet` | `suites/sjsonnet.py` | 12-case default-heap suite (`startup/-e1`, `rw/*`, `perf/*`, `go/*`, `Fib(32)`) with SHA-256 verification + `16M -> 12G` 11-tier ladder on `rw/kube-prometheus` & `rw/graalvm` |
+| `http4s` | `suites/http4s_doubling.py` | `16M -> 12G` 11-tier 2× doubling ladder (`/json` c=32, `/service` c=32 & c=64), peak RSS, raw Helix/Commix STW breakdown (`STWp99`, `STWmax`, `WrkMax`, `TTSPmx`), Top-5 pauses & skew warning count |
+| `grpc` | `suites/stress.py` | HTTP/2 + Protobuf Unary (`echo`, `nested`), Server Streaming (`server_stream`), Bidi Streaming (`bidi_stream`) at c=8/16/32 across `64M,256M,1G` (warmup 5s + 15s × 3 rounds median) |
+| `scalafmt` | `suites/stress.py` | Multi-threaded `scalafmt --test` over 120 repository `.scala` files at `128M` & `512M`, verifying rc & normalized SHA-256 match |
+| `fuzz` | `suites/fuzz.py` | Randomly samples valid `GC_INITIAL_HEAP_SIZE`, `GC_MAXIMUM_HEAP_SIZE`, `GC_HELIX_REGION_SIZE`, `GC_NPROCS`, young ratios, old trigger, tenuring age, groups, periodic GC, and THP under strict RAM caps (`min(ram_fraction * effective_ram, max_heap_cap_gb)`) |
+
+Presets in `./bench/helix/run.py`:
+- `--preset quick`: `sjsonnet` (5 reps, 5 tiers), `http4s` (`16M,32M,64M,128M,4G,12G`), `scalafmt` (1 round, Helix only).
+- `--preset standard` *(default)*: `sjsonnet` (full 11-tier) + `http4s` (full 11-tier) + `grpc` + `scalafmt`.
+- `--preset full`: `standard` + `fuzz`.
+
+---
+
+## Binary & Fixture Discovery (Env Vars & CLI Overrides)
+
+Every runner auto-discovers binaries under `target/Release/` and can be overridden via CLI flags or environment variables (relative paths are resolved automatically):
+
+| Target | CLI Flag (`run.py` / suite) | Environment Variable | Default Auto-Discovery |
+|---|---|---|---|
+| sjsonnet Helix | `--sjsonnet-helix-bin` / `--helix-bin` | `HELIX_SJSONNET_BIN` | `target/Release/bench_head_vs_commix/sjsonnetHelix/...` |
+| sjsonnet Commix | `--sjsonnet-commix-bin` / `--commix-bin` | `COMMIX_SJSONNET_BIN` | `target/Release/bench_head_vs_commix/sjsonnetCommix/...` |
+| sjsonnet realworld fixtures | `--realworld-dir` | `HELIX_SJSONNET_REALWORLD_DIR` | `target/Release/sjsonnet_realworld_bench` (optional; falls back cleanly to built-in cases if absent) |
+| sjsonnet bench/resources | `--bench-dir` | `HELIX_SJSONNET_BENCH_DIR` | `target/Release/sjsonnet_bench_resources`, `~/sjsonnet/bench/resources` |
+| jrsonnet reference *(optional)* | `--jrsonnet-bin` | `HELIX_JRSONNET_BIN` | `~/jrsonnet/target/release/jrsonnet` |
+| http4s Helix server | `--http4s-helix-bin` / `--helix-bin` | `HELIX_SRV` | `target/Release/bench_head_vs_commix/httpHelix/...` |
+| http4s Commix server | `--http4s-commix-bin` / `--commix-bin` | `COMMIX_SRV` | `target/Release/bench_head_vs_commix/httpCommix/...` |
+| http4s load generator | `--load-bin` | `HTTP_LOAD_BIN` | `target/Release/http_load_bench` |
+| gRPC / scalafmt binaries | auto-discovered | — | `target/Release/helix_stress_suite/{grpcHelix,grpcCommix,scalafmtHelix,scalafmtCommix}` & `h2_grpc_loadgen` |
+
+---
+
+## Outputs & Red-Line Verdict Gate
+
+Each invocation of `./bench/helix/run.py --tag <TAG>` writes to `target/Release/helix_bench_results/<TAG>/`:
+
+- `sjsonnet.json` + `sjsonnet.log`
+- `http4s.json` + `http4s.log`
+- `stress.json` + `stress.log`
+- `fuzz.json` + `fuzz.log`
+- `summary.json` — machine-readable aggregate consumed by `--compare <PREV_DIR>`
+
+### Pass / Fail Red Lines (Default `--max-stw-ms 1.0`)
+
+1. **STW Red Line**: Every non-OOM Helix tier across all suites must satisfy `STWmax <= 1.0 ms` (measuring both `STW Work` and `TTSP` from raw `GC_STATS_FILE` CSV — never approximated).
+2. **Zero Non-OOM Full-STW Collapses**: `full_stw_count == 0` on every tier where the heap fits the live set.
+3. **Zero Errors & Exact Output**: `0` crashes, `0` timeouts, `0` HTTP/gRPC errors or payload mismatches, and identical `SHA-256` output between Helix and Commix.
+4. **Physical RAM Safety**: On hosts or containers with smaller effective RAM (macOS `sysctl hw.memsize`, Linux `/proc/meminfo` clamped by cgroup v1/v2 limits), doubling tiers above `85%` of effective RAM are marked `SKIP_RAM` (override with `--allow-oversubscribe`), and `fuzz.py` strictly caps every trial to `min(ram_fraction * RAM, max_heap_cap_gb)`.
+5. **Baseline Gate (`--compare`)**: When `--compare <prev_dir>` is provided, `run.py` prints side-by-side deltas and exits non-zero if any red line fails or `sjsonnet` geomean regresses by `> 0.01x` vs the previous baseline.
+
+---
+
+## Interpreting Raw GC CSV Diagnostics
+
+- **High `WrkMax` + Low `TTSPmx`**: Work inside STW (root scan, SATB final-mark drain, inline reclaim, or `evacAbort` rescue). Check `top_pauses` in `http4s.json` / `stress.json` to identify the exact phase (`young_stw`, `old_mark_stw`, `old_group_stw`, `full_stw`).
+- **Low `WrkMax` + High `TTSPmx`**: A mutator took too long to reach a safepoint (e.g., CPU starvation by chasing concurrent GC workers, long un-polled loop/assist, or OS VM lock contention).
+- **Commix CSV**: Parsed accurately per STW cycle (`gc_thread == -1`: `stop_mutators + wait_sweep + mark + nullify`), excluding concurrent background `concmark`/`concsweep` batches.

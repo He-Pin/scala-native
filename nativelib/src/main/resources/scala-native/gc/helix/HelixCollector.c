@@ -10,6 +10,9 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer,
 SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer, workerOldPlab,
                        {0, 0, 0, UINT32_MAX, 0});
 #define workerOldPlab SN_THREAD_LOCAL(workerOldPlab)
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, HelixAllocBuffer,
+                       workerOldLeafPlab, {0, 0, 0, UINT32_MAX, 0});
+#define workerOldLeafPlab SN_THREAD_LOCAL(workerOldLeafPlab)
 
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void) {
     return &workerYoungPlab;
@@ -17,10 +20,14 @@ HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void) {
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldPlab(void) {
     return &workerOldPlab;
 }
+HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldLeafPlab(void) {
+    return &workerOldLeafPlab;
+}
 
 void helix_resetWorkerPlabs(HelixHeap *heap) {
     HelixHeap_RetirePlab(heap, &workerYoungPlab);
     HelixHeap_RetirePlab(heap, &workerOldPlab);
+    HelixHeap_RetirePlab(heap, &workerOldLeafPlab);
 }
 
 bool helix_shouldDeferReferenceKind(HelixHeap *heap, int32_t refKind) {
@@ -96,8 +103,9 @@ static NOINLINE Object *handleEvacAbortReturn(HelixHeap *heap,
 HELIX_INTERNAL Object *
 helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                          HelixAllocBuffer *youngPlab, HelixAllocBuffer *oldPlab,
-                         YoungSlotCtx *youngCtx, bool inOldPhase4EvacWorker,
-                         bool verifiedObjectStart, bool *outWonCopy) {
+                         HelixAllocBuffer *oldLeafPlab, YoungSlotCtx *youngCtx,
+                         bool inOldPhase4EvacWorker, bool verifiedObjectStart,
+                         bool *outWonCopy) {
     if (outWonCopy != NULL)
         *outWonCopy = false;
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
@@ -166,10 +174,12 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
     }
 
     size_t size = HelixObject_SizeFromHeader(obj, origHeader);
+    const bool pointerFree = HelixObject_IsPointerFree(rtti);
 
     HelixRegionState targetState;
     uint8_t targetAge = 0;
     HelixAllocBuffer *chosenPlab = NULL;
+    bool useLeafTarget = false;
 
     if (csetTag == HELIX_CSET_YOUNG) {
         uint8_t promoAge = atomic_load_explicit(&heap->tenuringThreshold,
@@ -179,7 +189,9 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                                     1U);
         if (nextAge >= promoAge) {
             targetState = HELIX_REGION_OLD;
-            chosenPlab = oldPlab;
+            useLeafTarget =
+                pointerFree && (oldLeafPlab != NULL || oldPlab == NULL);
+            chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
         } else {
             targetState = HELIX_REGION_YOUNG_SURVIVOR;
             targetAge = nextAge;
@@ -187,20 +199,23 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
         }
     } else {
         targetState = HELIX_REGION_OLD;
-        chosenPlab = oldPlab;
+        useLeafTarget = pointerFree && (oldLeafPlab != NULL || oldPlab == NULL);
+        chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
     }
 
-    void *copyMem = HelixHeap_AllocCopy(heap, chosenPlab, targetState,
-                                        targetAge, size, true);
+    void *copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState,
+                                          targetAge, size, true, useLeafTarget);
     if (copyMem == NULL && targetState == HELIX_REGION_YOUNG_SURVIVOR) {
-        // Fallback: promote directly to Old if survivor allocation failed.
+        // Fallback: promote directly to Old (or OLD_LEAF) if survivor
+        // allocation failed.
         atomic_store_explicit(&heap->youngFallbackPromoted, true,
                               memory_order_relaxed);
         targetState = HELIX_REGION_OLD;
         targetAge = 0;
-        chosenPlab = oldPlab;
-        copyMem =
-            HelixHeap_AllocCopy(heap, chosenPlab, targetState, 0, size, true);
+        useLeafTarget = pointerFree && (oldLeafPlab != NULL || oldPlab == NULL);
+        chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
+        copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0, size,
+                                        true, useLeafTarget);
     }
 
     if (UNLIKELY(copyMem == NULL)) {
@@ -213,14 +228,27 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
 
     Object *copy = (Object *)copyMem;
     HelixObject_StoreHeaderRelaxed(copy, origHeader);
+    _Static_assert((HELIX_ALLOC_ALIGNMENT & 7U) == 0U,
+                   "Helix object sizes must be multiples of 8 bytes");
     if (size > sizeof(uintptr_t)) {
-        memcpy((uint8_t *)copy + sizeof(uintptr_t),
-               (const uint8_t *)obj + sizeof(uintptr_t),
-               size - sizeof(uintptr_t));
+        if (LIKELY(size <= 64U && (size & 7U) == 0U)) {
+            // Strict-aliasing-safe inline 8-byte copy loop for small objects
+            // (<= 64B, >90% of Scala objects) avoids memcpy PLT/branch
+            // overhead.
+            for (size_t off = sizeof(uintptr_t); off < size; off += 8U) {
+                uint64_t w;
+                HELIX_SWAR_MEMCPY(&w, (const uint8_t *)obj + off, sizeof(w));
+                HELIX_SWAR_MEMCPY((uint8_t *)copy + off, &w, sizeof(w));
+            }
+        } else {
+            memcpy((uint8_t *)copy + sizeof(uintptr_t),
+                   (const uint8_t *)obj + sizeof(uintptr_t),
+                   size - sizeof(uintptr_t));
+        }
     }
-    // Release fence ensures the full copied body is visible before any thread
-    // observes the forwarding pointer in obj->header.
-    atomic_thread_fence(memory_order_release);
+    // Note: `HelixObject_TryInstallForwarding` uses `memory_order_acq_rel` CAS
+    // (and under MT is preceded by `seq_cst` `evacStripe` RMW), providing full
+    // release publication for the copied body without a redundant `dmb ish`.
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     atomic_int_fast32_t *evacStripe = helixCurrentEvacStripe(heap, evacDomain);
@@ -253,9 +281,9 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
         }
         // A mutator concurrently installed an identity hash or updated
         // lockWord in bits 0..31 without forwarding `obj`; mirror the updated
-        // header into `copy` and retry forwarding installation.
+        // header into `copy` and retry forwarding installation (`acq_rel` CAS
+        // publishes the mirrored header cleanly).
         HelixObject_StoreHeaderRelaxed(copy, origHeader);
-        atomic_thread_fence(memory_order_release);
     }
 
     if (UNLIKELY(aborted)) {
@@ -274,7 +302,6 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
-        const bool pointerFree = HelixObject_IsPointerFree(rtti);
 
         if (csetTag == HELIX_CSET_YOUNG) {
             if (youngCtx != NULL && youngCtx->stats != NULL) {
@@ -403,8 +430,22 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                 //    youngWeakRefQueue if deferred Reference) so Finish-Young
                 //    STW drains any Young CSet pointers inside `copy` before
                 //    reclaiming Young CSet regions.
-                void *item = (void *)copy;
-                HelixWorkQueue_PushItems(&heap->oldLvbCopyQueue, &item, 1);
+                MutatorThread *self = currentMutatorThread;
+                if (self != NULL) {
+                    if (UNLIKELY(self->oldLvbBuf.count >=
+                                 HELIX_OLD_LVB_BUF_CAPACITY)) {
+                        HelixBarrier_FlushMutatorOldLvb(heap, self);
+                    }
+                    self->oldLvbBuf.items[self->oldLvbBuf.count++] =
+                        (void *)copy;
+                    if (UNLIKELY(self->oldLvbBuf.count >=
+                                 HELIX_OLD_LVB_BUF_CAPACITY)) {
+                        HelixBarrier_FlushMutatorOldLvb(heap, self);
+                    }
+                } else {
+                    HelixWorkQueue_PushItem(&heap->oldLvbCopyQueue,
+                                            (void *)copy);
+                }
                 HelixBarrier_MarkCardsRange(heap, (uintptr_t)copy, size);
                 if (UNLIKELY((atomic_load_explicit(
                                   (_Atomic(uint8_t)
@@ -449,15 +490,23 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
 Object *HelixCollector_EvacuateObject(HelixHeap *heap, Object *obj,
                                       HelixAllocBuffer *youngPlab,
                                       HelixAllocBuffer *oldPlab) {
-    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, false,
-                                    false, NULL);
+    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, NULL,
+                                    false, false, NULL);
 }
 
 Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
                                               HelixAllocBuffer *youngPlab,
                                               HelixAllocBuffer *oldPlab) {
-    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, false,
-                                    true, NULL);
+    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, NULL, NULL,
+                                    false, true, NULL);
+}
+
+Object *HelixCollector_EvacuateObjectVerifiedEx(HelixHeap *heap, Object *obj,
+                                                HelixAllocBuffer *youngPlab,
+                                                HelixAllocBuffer *oldPlab,
+                                                HelixAllocBuffer *oldLeafPlab) {
+    return helix_evacuateObjectImpl(heap, obj, youngPlab, oldPlab, oldLeafPlab,
+                                    NULL, false, true, NULL);
 }
 
 void helix_acquireGcCycleLock(HelixHeap *heap, bool callerIsMutator) {
@@ -1047,6 +1096,9 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_STW_TRACE_VT_STACKS:
         helix_workerStwTraceVtStacks(heap, workerId);
+        break;
+    case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES:
+        helix_workerOldAccountLeafBytes(heap, workerId);
         break;
     default:
         break;

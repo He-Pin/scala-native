@@ -32,6 +32,26 @@ typedef enum HelixRegionBitmapState {
     HELIX_BM_FULL = 2
 } HelixRegionBitmapState;
 
+// Per-region atomic bitmask flags packed inside the existing 32-bit slot of
+// `HelixRegion` (preserves exact 64-byte single-cache-line ABI):
+// - LEAF:            Chez-style `space-data` OLD region holding exclusively
+//                    pointer-free leaf objects (`HelixObject_IsPointerFree`).
+//                    Zero outgoing pointers => skipped in all 4 card/CRDT scan
+//                    phases and zero-deref marked in Phase 1 Old/Full Mark.
+// - PIN_BITMAP_DIRTY: sticky bit set whenever any `pinBitmap` granule bit is
+//                    set in this region; `HelixHeap_ClearRegionMetadata` skips
+//                    clearing `pinBitmap` unless set (0 zero-page RSS faults).
+// - PURE:            reserved for future immutable pointer-bearing Old space.
+// - LEAF_HIT:        sticky bit set during Old/Full Mark when any pre-TAMS
+//                    object in an `OLD_LEAF` region is marked live, guarding
+//                    Final-Mark empty reclamation until parallel
+//                    `HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES` fills `r->liveBytes`.
+#define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
+#define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
+#define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
+#define HELIX_REGION_FLAG_PURE ((uint32_t)(1U << 2))
+#define HELIX_REGION_FLAG_LEAF_HIT ((uint32_t)(1U << 3))
+
 // 64-byte aligned region descriptor: enables shift-based indexing and prevents
 // cross-region false sharing on hot atomic `top` and `liveBytes` fields.
 typedef struct HelixRegion {
@@ -68,9 +88,9 @@ typedef struct HelixRegion {
     // start).
     uint32_t humongousSpan;
 
-    // Reserved 32-bit slot (preserves exact 64-byte HelixRegion layout now that
-    // free regions are tracked via flat lowest-address bitmaps in HelixHeap).
-    uint32_t reserved0;
+    // Atomic per-region property/tracking flags (`HELIX_REGION_FLAG_*`;
+    // preserves exact 64-byte HelixRegion single-cache-line layout).
+    _Atomic(uint32_t) regionFlags;
 
     // High-water mark of potentially dirty bytes [base, dirtyLimit) from prior
     // lifecycles. Bytes in [dirtyLimit, end) are guaranteed OS-zeroed; mutator
@@ -98,6 +118,31 @@ static inline bool HelixRegion_IsPinned(const HelixRegion *r) {
                0 ||
            atomic_load_explicit(&r->cyclePinned, memory_order_acquire) !=
                HELIX_CYCLE_PIN_NONE;
+}
+
+static inline bool HelixRegion_HasFlag(const HelixRegion *r, uint32_t flag) {
+    return (atomic_load_explicit(&r->regionFlags, memory_order_acquire) &
+            flag) != 0U;
+}
+
+static inline bool HelixRegion_HasFlagRelaxed(const HelixRegion *r,
+                                              uint32_t flag) {
+    return (atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
+            flag) != 0U;
+}
+
+static inline void HelixRegion_SetFlag(HelixRegion *r, uint32_t flag) {
+    if (UNLIKELY((atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
+                  flag) == 0U)) {
+        atomic_fetch_or_explicit(&r->regionFlags, flag, memory_order_release);
+    }
+}
+
+static inline void HelixRegion_ClearFlag(HelixRegion *r, uint32_t flag) {
+    if (UNLIKELY((atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
+                  flag) != 0U)) {
+        atomic_fetch_and_explicit(&r->regionFlags, ~flag, memory_order_release);
+    }
 }
 
 static inline bool HelixRegion_IsPinnedForDomain(const HelixRegion *r,

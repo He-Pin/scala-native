@@ -293,9 +293,10 @@ class HelixLoweringTest extends CodeGenSpec {
         )
       )
       assertEquals(
-        "Dynamic-length Arrayalloc (may be humongous) must still emit branchless card mark",
-        1,
-        countHelixStateFieldLoadsIn(allocFreshDynArrInsts, CardTableBiasIdx)
+        "Dynamic-length Arrayalloc (pre-dirtied on non-TLAB alloc) must elide post-write card mark",
+        0,
+        countHelixStateFieldLoadsIn(allocFreshDynArrInsts, CardTableBiasIdx) +
+          countHelixStateFieldLoadsIn(allocFreshDynArrInsts, CardTableIdx)
       )
       val isBoxEmptyInsts = mainMethod(
         defns,
@@ -326,6 +327,17 @@ class HelixLoweringTest extends CodeGenSpec {
         case nir.Inst.Let(
               _,
               nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, nir.Val.Null, _),
+              _
+            ) =>
+          true
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(
+                nir.Comp.Ieq | nir.Comp.Ine,
+                nir.Type.Int,
+                _,
+                nir.Val.Int(0)
+              ),
               _
             ) =>
           true
@@ -365,9 +377,10 @@ class HelixLoweringTest extends CodeGenSpec {
         hasHelixCallIn(extendArrayInsts, "scalanative_GC_helix_satb_barrier")
       )
       assertEquals(
-        "Store into dynamic-length array returned by Arrays.copyOf must keep branchless card mark",
-        1,
-        countHelixStateFieldLoadsIn(extendArrayInsts, CardTableBiasIdx)
+        "Store into dynamic-length array returned by Arrays.copyOf (pre-dirtied on non-TLAB alloc) must elide card mark",
+        0,
+        countHelixStateFieldLoadsIn(extendArrayInsts, CardTableBiasIdx) +
+          countHelixStateFieldLoadsIn(extendArrayInsts, CardTableIdx)
       )
       val initFromFactoryInsts = mainMethod(
         defns,
@@ -1240,6 +1253,10 @@ class HelixLoweringTest extends CodeGenSpec {
            |    println(atomicSwap(ar, p, readKey(n)))
            |    println(readStringChar("hello", args.length))
            |    println(stackLambda(p, args))
+           |    val boxedI: AnyRef = java.lang.Integer.valueOf(args.length)
+           |    val boxedL: AnyRef = java.lang.Long.valueOf(args.length.toLong)
+           |    sink = boxedI
+           |    sink = boxedL
            |  }
            |}""".stripMargin
     )
@@ -1443,6 +1460,224 @@ class HelixLoweringTest extends CodeGenSpec {
         hasHelixCallIn(clearNextInsts, "scalanative_GC_helix_pin_ref_reg")
       )
 
+      // 2a. Verify Wave 1.4 compressed-ref fast paths:
+      //   - pre-decode `enc == 0` check before heapDecodeBase on nullable loads
+      //   - single cached heapDecodeBase across multi-field safepoint-free reads
+      //   - ThinLTO-safe pin_ref_reg elision for intra-block safepoint-free
+      //     dereferences and fresh/loaded encodes, while preserving pin_ref_reg
+      //     across safepoint calls and escaping returns.
+      val optSources = Map(
+        "Main.scala" ->
+          """|import scala.scalanative.runtime.{Intrinsics, toRawPtr}
+             |import scala.scalanative.unsafe.stackalloc
+             |final class Leaf(var tag: Int, var a: Leaf, var b: Leaf)
+             |final class FinalHolder(val item: Leaf)
+             |object Main {
+             |  var sink: Leaf = null
+             |  @noinline def sideEffect(): Unit = { sink = new Leaf(0, null, null) }
+             |  @noinline def checkNullableThenUse(x: Leaf): Int = {
+             |    val a = x.a
+             |    if (a != null) a.tag else -1
+             |  }
+             |  @noinline def readTwoFieldsTagSum(x: Leaf): Int = {
+             |    x.a.tag + x.b.tag
+             |  }
+             |  @noinline def storeFreshChild(x: Leaf): Unit = {
+             |    val freshChild = new Leaf(7, null, null)
+             |    x.a = freshChild
+             |  }
+             |  @noinline def copyChildSameBlock(x: Leaf, y: Leaf): Unit = {
+             |    val c = x.a
+             |    y.b = c
+             |  }
+             |  @noinline def keepPinAcrossCall(x: Leaf, y: Leaf): Unit = {
+             |    val c = x.a
+             |    sideEffect()
+             |    y.b = c
+             |  }
+             |  @noinline def keepPinForEscapingRawFieldPtr(x: Leaf): Int = {
+             |    val r = x.a
+             |    val p = Intrinsics.classFieldRawPtr(r, "tag")
+             |    sideEffect()
+             |    Intrinsics.loadInt(p)
+             |  }
+             |  @noinline def keepPinForCachedFinalFieldAcrossCall(h: FinalHolder): Int = {
+             |    val a = h.item
+             |    val t1 = a.tag
+             |    val b = h.item
+             |    sideEffect()
+             |    t1 + b.tag
+             |  }
+             |  @noinline def keepEncodePinForStackReload(p: Leaf, dst: Leaf): Unit = {
+             |    val slot = stackalloc[Leaf]()
+             |    !slot = p
+             |    sideEffect()
+             |    val reloaded = !slot
+             |    dst.a = reloaded
+             |  }
+             |  @noinline def keepPinForLaunderedInttoptrStore(x: Leaf): Int = {
+             |    val slot = stackalloc[Byte](64)
+             |    val addr = Intrinsics.castRawPtrToLong(toRawPtr(slot))
+             |    val laundered = Intrinsics
+             |      .castRawPtrToObject(Intrinsics.castLongToRawPtr(addr))
+             |      .asInstanceOf[Leaf]
+             |    val c = x.a
+             |    laundered.b = c
+             |    sideEffect()
+             |    laundered.b.tag
+             |  }
+             |  def main(args: Array[String]): Unit = {
+             |    val leaf = new Leaf(1, new Leaf(2, null, null), new Leaf(3, null, null))
+             |    val holder = new FinalHolder(leaf)
+             |    println(checkNullableThenUse(leaf))
+             |    println(readTwoFieldsTagSum(leaf))
+             |    storeFreshChild(leaf)
+             |    copyChildSameBlock(leaf, leaf)
+             |    keepPinAcrossCall(leaf, leaf)
+             |    println(keepPinForEscapingRawFieldPtr(leaf))
+             |    println(keepPinForCachedFinalFieldAcrossCall(holder))
+             |    keepEncodePinForStackReload(leaf, leaf)
+             |    println(keepPinForLaunderedInttoptrStore(leaf))
+             |  }
+             |}""".stripMargin
+      )
+      lowered(
+        entry = "Main",
+        sources = optSources,
+        setupConfig = _.withGC(build.GC.helix)
+          .withMode(build.Mode.releaseFast)
+          .withMultithreading(true)
+          .withOptimize(true)
+      ) { optDefns =>
+        val leafTy = nir.Type.Ref(nir.Global.Top("Leaf"))
+        val checkNullInsts =
+          mainMethod(
+            optDefns,
+            "checkNullableThenUse",
+            Seq(leafTy, nir.Type.Int)
+          )
+        val encZeroCmpIdx = checkNullInsts.indexWhere {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, _, nir.Val.Int(0)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+        val firstHeapBaseElemIdx = checkNullInsts.indexWhere {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              )
+              if g.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_state"
+              ) && idx == HeapDecodeBaseIdx =>
+            true
+          case _ => false
+        }
+        assertTrue(
+          "Compressed nullable load must test `enc == 0` BEFORE loading heapDecodeBase",
+          encZeroCmpIdx >= 0 && firstHeapBaseElemIdx > encZeroCmpIdx
+        )
+
+        val twoFieldsInsts =
+          mainMethod(optDefns, "readTwoFieldsTagSum", Seq(leafTy, nir.Type.Int))
+        assertEquals(
+          "Two safepoint-free compressed heap loads must share 1 cached heapDecodeBase load",
+          1,
+          countStateFieldLoads(twoFieldsInsts, HeapDecodeBaseIdx)
+        )
+        assertFalse(
+          "Intra-block safepoint-free compressed dereferences must elide pin_ref_reg",
+          hasHelixCallIn(twoFieldsInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+
+        val storeFreshInsts =
+          mainMethod(optDefns, "storeFreshChild", Seq(leafTy, nir.Type.Unit))
+        assertFalse(
+          "Encoding a freshly allocated object before any safepoint must elide pin_ref_reg",
+          hasHelixCallIn(storeFreshInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+
+        val copyChildInsts = mainMethod(
+          optDefns,
+          "copyChildSameBlock",
+          Seq(leafTy, leafTy, nir.Type.Unit)
+        )
+        assertFalse(
+          "Copying a compressed field in one safepoint-free block must elide both decode & encode pin_ref_reg",
+          hasHelixCallIn(copyChildInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+
+        val keepPinInsts = mainMethod(
+          optDefns,
+          "keepPinAcrossCall",
+          Seq(leafTy, leafTy, nir.Type.Unit)
+        )
+        val keepPinCount = keepPinInsts.count {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_pin_ref_reg"
+            )
+          case _ => false
+        }
+        assertTrue(
+          "Compressed reference live across a safepoint call MUST keep pin_ref_reg",
+          keepPinCount >= 2
+        )
+
+        val rawFieldPtrInsts = mainMethod(
+          optDefns,
+          "keepPinForEscapingRawFieldPtr",
+          Seq(leafTy, nir.Type.Int)
+        )
+        assertTrue(
+          "Compressed ref whose derived Op.Field raw pointer crosses a safepoint MUST keep decode pin_ref_reg",
+          hasHelixCallIn(rawFieldPtrInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+
+        val finalHolderTy = nir.Type.Ref(nir.Global.Top("FinalHolder"))
+        val cachedFinalInsts = mainMethod(
+          optDefns,
+          "keepPinForCachedFinalFieldAcrossCall",
+          Seq(finalHolderTy, nir.Type.Int)
+        )
+        assertTrue(
+          "Second final-field read crossing a safepoint MUST NOT reuse an unpinned earlier intra-block load",
+          hasHelixCallIn(cachedFinalInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+
+        val stackReloadInsts = mainMethod(
+          optDefns,
+          "keepEncodePinForStackReload",
+          Seq(leafTy, leafTy, nir.Type.Unit)
+        )
+        assertTrue(
+          "Encoding a ref reloaded from stackalloc after a safepoint MUST keep encode pin_ref_reg",
+          hasHelixCallIn(stackReloadInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+
+        val launderedInsts = mainMethod(
+          optDefns,
+          "keepPinForLaunderedInttoptrStore",
+          Seq(leafTy, nir.Type.Int)
+        )
+        assertTrue(
+          "Storing a decoded ref into an Inttoptr-laundered receiver MUST keep decode pin_ref_reg",
+          hasHelixCallIn(launderedInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+      }
+
       val readArrInsts =
         mainMethod(defns, "readArr", Seq(arrTy, nir.Type.Int, nir.Rt.Object))
       assertTrue(
@@ -1607,6 +1842,34 @@ class HelixLoweringTest extends CodeGenSpec {
             0L,
             off % 16L
           )
+        }
+        // Static cached primitive boxes (#5836) live in GlobalObjects (off-heap):
+        // must be 16-byte aligned per element under Shift=4 and NEVER treated
+        // as guaranteed heap-only by Helix compressed-ref analysis.
+        assertTrue(
+          "Expected Integer and Long in meta.boxCaches",
+          meta.boxCaches.exists(
+            _._1.name == nir.Global.Top("java.lang.Integer")
+          ) &&
+            meta.boxCaches.exists(_._1.name == nir.Global.Top("java.lang.Long"))
+        )
+        val shift4Analysis = meta.helixLoweringAnalysis
+        meta.boxCaches.foreach {
+          case (cls, _) =>
+            val stride = MemoryLayout.sizeOf(Lower.cachedBox(cls, 0).ty)
+            assertEquals(
+              s"Cached box ${cls.name.id} stride ($stride) must be 16-byte aligned under Shift=4",
+              0L,
+              stride % 16L
+            )
+            assertFalse(
+              s"Static cached box ${cls.name.id} must NOT be marked guaranteed heap-only",
+              shift4Analysis.isGuaranteedHeapOnlyType(cls.ty)
+            )
+            assertFalse(
+              s"Box class ${cls.name.id} (can be heap-allocated outside cache) must NOT be off-heap-only",
+              shift4Analysis.isOffHeapOnlyType(cls.ty)
+            )
         }
     }
 

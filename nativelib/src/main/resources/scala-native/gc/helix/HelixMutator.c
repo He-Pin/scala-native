@@ -141,6 +141,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         self->next = NULL;
         self->satb.count = 0;
         self->stackRootFrames = NULL;
+        self->oldLvbBuf.count = 0;
         HelixMutatorThread_RetireBuffers(self);
         atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_relaxed);
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
@@ -328,6 +329,11 @@ void HelixMutatorThread_RetireBuffers(MutatorThread *thread) {
     thread->oldCopyPlab.spanStart = 0;
     thread->oldCopyPlab.regionId = UINT32_MAX;
     thread->oldCopyPlab.nextPlabSize = 0;
+    thread->oldLeafCopyPlab.cursor = 0;
+    thread->oldLeafCopyPlab.limit = 0;
+    thread->oldLeafCopyPlab.spanStart = 0;
+    thread->oldLeafCopyPlab.regionId = UINT32_MAX;
+    thread->oldLeafCopyPlab.nextPlabSize = 0;
 }
 
 static void HelixMutatorThread_AddToList(MutatorThread *self) {
@@ -594,6 +600,7 @@ void HelixMutatorThread_Delete(MutatorThread *self) {
         return;
     HelixMutatorThread_FlushTlabMetrics(self);
     HelixBarrier_FlushMutatorSatb(&helixHeap, self);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
     HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     HelixMutatorThread_RemoveFromList(self);
     if (currentMutatorThread == self) {
@@ -663,6 +670,7 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
     if (self == NULL)
         return;
     HelixBarrier_FlushMutatorSatb(&helixHeap, self);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
     atomic_store_explicit(&self->inHost, true, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
@@ -732,6 +740,7 @@ void HelixMutatorThread_Reap(MutatorThread *thread) {
         return;
     HelixMutatorThread_FlushTlabMetrics(thread);
     HelixBarrier_FlushMutatorSatb(&helixHeap, thread);
+    HelixBarrier_FlushMutatorOldLvb(&helixHeap, thread);
     HelixMutatorThread_RemoveFromList(thread);
     HelixMutatorThread_Dispose(thread);
 }

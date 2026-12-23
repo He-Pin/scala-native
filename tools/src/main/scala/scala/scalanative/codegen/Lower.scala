@@ -1073,6 +1073,7 @@ private[scalanative] object Lower {
       helixLowering.lookupCachedFinalField(objCanon, name, ty) match {
         case Some(cachedVal) =>
           buf.let(n, copyOrNamedValue(n, ty, cachedVal), unwind)
+          helixLowering.onCachedFinalFieldHit(n, cachedVal)
           return
         case None => ()
       }
@@ -1094,7 +1095,8 @@ private[scalanative] object Lower {
         buf,
         n,
         nir.Op.Load(ty, elem, Some(memoryOrder)),
-        isWideRefSlot = meta.usesWideRefFields(ownerCls.name)
+        isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
+        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj)
       )
       helixLowering.recordFinalFieldLoad(objCanon, name, n, ty)
     }
@@ -1146,7 +1148,8 @@ private[scalanative] object Lower {
         n: nir.Local,
         op: nir.Op.Load,
         isHeapOrGlobal: Boolean = true,
-        isWideRefSlot: Boolean = false
+        isWideRefSlot: Boolean = false,
+        recordSafeHeapLoad: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized load(bool) into load(byte)
@@ -1158,7 +1161,8 @@ private[scalanative] object Lower {
             valueAsByte,
             nir.Op.Load(nir.Type.Byte, ptr, memoryOrder),
             isHeapOrGlobal = isHeapOrGlobal,
-            isWideRefSlot = isWideRefSlot
+            isWideRefSlot = isWideRefSlot,
+            recordSafeHeapLoad = false
           )
           genConvOp(
             buf,
@@ -1188,6 +1192,7 @@ private[scalanative] object Lower {
               memoryOrder,
               isHeapOrGlobal,
               isWideRefSlot,
+              recordSafeHeapLoad,
               currentDefn.get.name,
               copyOrNamedValue,
               unwind
@@ -2650,7 +2655,12 @@ private[scalanative] object Lower {
 
       val arrTy = arrayMemoryLayout(ty)
       val elemPtr = buf.elem(arrTy, arr, arrayValuePath(idx), unwind)
-      genLoadOp(buf, n, nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)))
+      genLoadOp(
+        buf,
+        n,
+        nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)),
+        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(v)
+      )
     }
 
     def genArraystoreOp(
@@ -3023,7 +3033,9 @@ private[scalanative] object Lower {
       cls -> BoxCache(cls.member(nir.Sig.Generated("cache")), min, size, complete)
   }.toMap
 
-  /** The statically allocated box of `value` */
+  /** The statically allocated box of `value`. Under Helix 32-bit compressed references, tail-pad the struct when its stride is not a multiple of
+   *  `meta.compressedRefAlignBytes` (e.g. 16B under shift-4) so every element in `Generate.genBoxCaches` satisfies `(addr & (align - 1)) == 0`.
+   */
   private[codegen] def cachedBox(cls: Class, value: Long)(implicit meta: Metadata): nir.Val.StructValue = {
     val boxed = nir.Type.unbox(cls.ty) match {
       case nir.Type.Bool  => nir.Val.Bool(value != 0)
@@ -3034,7 +3046,24 @@ private[scalanative] object Lower {
       case nir.Type.Long  => nir.Val.Long(value)
       case ty             => util.unsupported(ty)
     }
-    nir.Val.StructValue(meta.staticHeaderWord(cls) :: meta.lockWordVals ::: boxed :: Nil)
+    val baseVals = meta.staticHeaderWord(cls) :: meta.lockWordVals ::: boxed :: Nil
+    if (!meta.usesCompressedRefs) nir.Val.StructValue(baseVals)
+    else {
+      implicit val platform: PlatformInfo = meta.platform
+      val align = meta.compressedRefAlignBytes.toLong
+      val layout = MemoryLayout(baseVals.map(_.ty))
+      val rem = layout.size % align
+      if (rem == 0L) nir.Val.StructValue(baseVals)
+      else {
+        val last = layout.tys.last
+        val rawEnd = last.offset + MemoryLayout.sizeOf(last.ty)
+        val targetSize = layout.size + (align - rem)
+        val padBytes = (targetSize - rawEnd).toInt
+        nir.Val.StructValue(
+          baseVals :+ nir.Val.Zero(nir.Type.ArrayValue(nir.Type.Byte, padBytes))
+        )
+      }
+    }
   }
 
   val UnboxTo: Map[nir.Type, nir.Global] = nir.Type.boxClasses.map { cls =>

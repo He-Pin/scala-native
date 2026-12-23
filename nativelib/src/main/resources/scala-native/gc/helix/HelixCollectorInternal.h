@@ -6,6 +6,7 @@
 
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
+#include "HelixHeapInternal.h"
 #include "HelixObject.h"
 #include "HelixRoots.h"
 #include "HelixSimd.h"
@@ -114,6 +115,7 @@ typedef struct YoungSlotCtx {
     HelixLocalSpanQueue *oldSpanQueue;
     HelixAllocBuffer *youngPlab;
     HelixAllocBuffer *oldPlab;
+    HelixAllocBuffer *oldLeafPlab;
 } YoungSlotCtx;
 
 // O(1) Double Card Table swap strictly inside STW (inspired by JEP 522):
@@ -679,6 +681,7 @@ typedef enum HelixMutatorGcOp {
 // Shared per-worker PLAB helpers (TLS owned by HelixCollector.c).
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerYoungPlab(void);
 HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldPlab(void);
+HELIX_INTERNAL HelixAllocBuffer *helixWorkerOldLeafPlab(void);
 HELIX_INTERNAL void helix_resetWorkerPlabs(HelixHeap *heap);
 HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap,
                                                    int32_t refKind);
@@ -687,8 +690,9 @@ HELIX_INTERNAL bool helix_shouldDeferReferenceKind(HelixHeap *heap,
 HELIX_INTERNAL Object *
 helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                          HelixAllocBuffer *youngPlab, HelixAllocBuffer *oldPlab,
-                         YoungSlotCtx *youngCtx, bool inOldPhase4EvacWorker,
-                         bool verifiedObjectStart, bool *outWonCopy);
+                         HelixAllocBuffer *oldLeafPlab, YoungSlotCtx *youngCtx,
+                         bool inOldPhase4EvacWorker, bool verifiedObjectStart,
+                         bool *outWonCopy);
 HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
                                              bool callerIsMutator);
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,
@@ -782,6 +786,8 @@ HELIX_INTERNAL void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap,
                                                           bool recordCRDT);
 HELIX_INTERNAL void helix_workerOldBuildRSet(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerOldAccountLeafBytes(HelixHeap *heap,
+                                                    int workerId);
 
 // Old Group Evac & Ref-Update domain (HelixOldEvac.c).
 HELIX_INTERNAL void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap);

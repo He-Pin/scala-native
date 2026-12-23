@@ -350,16 +350,20 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         atomic_compare_exchange_strong_explicit(
             &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
             memory_order_acq_rel, memory_order_relaxed);
-        if (st != HELIX_REGION_YOUNG) {
-            HelixHeap_AccountRegionStateChange(heap, st, HELIX_REGION_YOUNG);
-            atomic_store_explicit(&r->state, HELIX_REGION_YOUNG,
-                                  memory_order_release);
-        }
+        HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF |
+                                     HELIX_REGION_FLAG_LEAF_HIT);
         atomic_store_explicit(&r->age, 0U, memory_order_relaxed);
         atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
         atomic_store_explicit(&r->tams, base, memory_order_release);
         atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
                               memory_order_release);
+        helixUpdateRegionBitmaps(heap, i, HELIX_REGION_YOUNG,
+                                 HELIX_REGION_FLAG_NONE);
+        if (st != HELIX_REGION_YOUNG) {
+            HelixHeap_AccountRegionStateChange(heap, st, HELIX_REGION_YOUNG);
+            atomic_store_explicit(&r->state, HELIX_REGION_YOUNG,
+                                  memory_order_release);
+        }
         atomic_store_explicit(&heap->hasRecycledRegions, true,
                               memory_order_release);
         atomic_store_explicit(&heap->oldReclaimedEver, true,
@@ -470,6 +474,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixMutatorThreads_ForEach(t) {
         HelixMutatorThread_RetireBuffers(t);
         HelixBarrier_FlushMutatorSatb(heap, t);
+        t->oldLvbBuf.count = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixHeap_ClearRecycledGaps(heap);
@@ -488,6 +493,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixWorkQueue_Clear(&heap->oldMarkQueue);
     HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
     HelixWorkQueue_Clear(&heap->oldMarkRawYoungRoots);
+    HelixArraySliceQueue_Clear(&heap->oldMarkArraySliceQueue);
+    HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
     HelixSpanQueue_Clear(&heap->oldSpanQueue);
     HelixWorkQueue_Clear(&heap->satbQueue);
     HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
@@ -513,6 +520,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
         atomic_store_explicit(&r->tams, top, memory_order_relaxed);
         atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+        HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT);
         HelixRegion_SetCyclePinned(r, false);
         heap->csetTable[i] = HELIX_CSET_NONE;
     }
@@ -554,6 +562,13 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     helix_processOldWeakSlotsAndSpecialsSTW(heap);
     GCHooks_markCompleted();
 
+    // Populate exact `r->liveBytes` for zero-deref marked `OLD_LEAF` regions
+    // AFTER weak/special processing completes (so any soft/special referent in
+    // an `OLD_LEAF` region marked during weak processing is accounted before
+    // empty-region reclamation and compaction inspect `r->liveBytes`).
+    HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES,
+                              committed, /*useChasingThreads=*/true);
+
     // Reclaim dead humongous & completely empty regions immediately.
     uint32_t reclaimed = 0;
     for (uint32_t i = 0; i < committed; i++) {
@@ -590,6 +605,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // liveBytes > 0) that a later iteration of this loop would mark CSet!
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
+    HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     {
@@ -604,6 +620,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         }
     }
     HelixAllocBuffer compactPlab = {0, 0, 0, UINT32_MAX, 0};
+    HelixAllocBuffer compactLeafPlab = {0, 0, 0, UINT32_MAX, 0};
     uint32_t compacted = 0;
     uint32_t minFreeTarget = committed / 4U;
     if (minFreeTarget < 4U) {
@@ -673,18 +690,44 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 if (live == 0 || live > passLimit) {
                     continue;
                 }
-                // Compute actual available To-Space bytes across compactPlab,
-                // activeOldCopyPool, and remaining free regions.
+                bool isLeafSrc = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF);
                 uint32_t freeNow = atomic_load_explicit(&heap->freeRegionCount,
                                                         memory_order_relaxed);
-                size_t plabRem =
+                size_t normPlabRem =
                     compactPlab.limit > compactPlab.cursor
                         ? (size_t)(compactPlab.limit - compactPlab.cursor)
                         : 0U;
-                size_t copyRem = HelixActivePool_TotalRemainingBytes(
+                size_t leafPlabRem =
+                    compactLeafPlab.limit > compactLeafPlab.cursor
+                        ? (size_t)(compactLeafPlab.limit -
+                                   compactLeafPlab.cursor)
+                        : 0U;
+                size_t normPoolRem = HelixActivePool_TotalRemainingBytes(
                     heap, &heap->activeOldCopyPool);
-                size_t availBytes =
-                    plabRem + copyRem + (size_t)freeNow * heap->regionSize;
+                size_t leafPoolRem = HelixActivePool_TotalRemainingBytes(
+                    heap, &heap->activeOldLeafCopyPool);
+                size_t normOpen = normPlabRem + normPoolRem;
+                size_t leafOpen = leafPlabRem + leafPoolRem;
+                size_t freeBytes = (size_t)freeNow * heap->regionSize;
+                // Only split a mixed non-leaf region across BOTH normal and
+                // OLD_LEAF copy pools when there is headroom for both pools;
+                // under 1-free-region OOM pressure, pack into `compactPlab`
+                // directly so compaction always frees regions without aborting.
+                bool useLeafPlab =
+                    isLeafSrc || leafOpen >= live || freeNow >= 2U;
+                size_t availBytes;
+                if (isLeafSrc) {
+                    availBytes = leafOpen + freeBytes;
+                } else if (useLeafPlab) {
+                    size_t minOpen = normOpen < leafOpen ? normOpen : leafOpen;
+                    size_t worstFree =
+                        (normOpen < live && leafOpen < live && freeNow > 0U)
+                            ? ((size_t)(freeNow - 1U) * heap->regionSize)
+                            : freeBytes;
+                    availBytes = minOpen + worstFree;
+                } else {
+                    availBytes = normOpen + freeBytes;
+                }
                 if (availBytes < live) {
                     continue;
                 }
@@ -701,8 +744,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                                                &found)) {
                     Object *obj =
                         (Object *)HelixHeap_AddrForGranule(heap, found);
-                    HelixCollector_EvacuateObject(heap, obj, NULL,
-                                                  &compactPlab);
+                    helix_evacuateObjectImpl(heap, obj, NULL, &compactPlab,
+                                             useLeafPlab ? &compactLeafPlab
+                                                         : NULL,
+                                             NULL, false, true, NULL);
                     if (UNLIKELY(
                             atomic_load_explicit(
                                 &heap->evacAbortState[HELIX_EVAC_DOMAIN_OLD],
@@ -721,6 +766,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             break;
         }
         HelixHeap_RetirePlab(heap, &compactPlab);
+        HelixHeap_RetirePlab(heap, &compactLeafPlab);
 
         // Fix all precise references in every surviving region (including
         // freshly allocated copy regions where addr >= tams) and weak/special
@@ -812,17 +858,22 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                         if (h != 0U && !HelixObject_IsForwardedWord(h) &&
                             !HelixObject_IsIntrinsicPinned(
                                 HelixObject_RttiFromHeader(h))) {
+                            Rtti *oRtti = HelixObject_RttiFromHeader(h);
+                            bool objLeaf = HelixObject_IsPointerFree(oRtti);
                             size_t sz = HelixObject_SizeFromHeader(obj, h);
                             uint32_t freeNow = atomic_load_explicit(
                                 &heap->freeRegionCount, memory_order_relaxed);
+                            HelixAllocBuffer *checkPlab =
+                                objLeaf ? &compactLeafPlab : &compactPlab;
                             size_t plabRem =
-                                compactPlab.limit > compactPlab.cursor
-                                    ? (size_t)(compactPlab.limit -
-                                               compactPlab.cursor)
+                                checkPlab->limit > checkPlab->cursor
+                                    ? (size_t)(checkPlab->limit -
+                                               checkPlab->cursor)
                                     : 0U;
                             size_t copyRem =
                                 HelixActivePool_TotalRemainingBytes(
-                                    heap, &heap->activeOldCopyPool);
+                                    heap, objLeaf ? &heap->activeOldLeafCopyPool
+                                                  : &heap->activeOldCopyPool);
                             size_t availBytes =
                                 plabRem + copyRem +
                                 (size_t)freeNow * heap->regionSize;
@@ -830,8 +881,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                                 break;
                             }
                             heap->csetTable[i] = HELIX_CSET_OLD;
-                            Object *evac = HelixCollector_EvacuateObject(
-                                heap, obj, NULL, &compactPlab);
+                            Object *evac = helix_evacuateObjectImpl(
+                                heap, obj, NULL, &compactPlab, &compactLeafPlab,
+                                NULL, false, true, NULL);
                             if (evac != obj) {
                                 evacuatedBytes +=
                                     Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
@@ -859,6 +911,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         }
     }
     HelixHeap_RetirePlab(heap, &compactPlab);
+    HelixHeap_RetirePlab(heap, &compactLeafPlab);
 
     uint32_t committedPostCompact = HelixHeap_CommittedRegions(heap);
     if (didPartialPinnedEvac) {
@@ -965,7 +1018,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             HelixRegion *r = &heap->regions[i];
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                 &r->state, memory_order_relaxed);
-            if (st == HELIX_REGION_OLD) {
+            if (st == HELIX_REGION_OLD &&
+                !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
                 size_t usedBytes =
                     HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
                 size_t usedCards =

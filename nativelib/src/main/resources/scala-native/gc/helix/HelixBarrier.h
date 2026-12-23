@@ -15,6 +15,14 @@ void HelixBarrier_FlushMutatorSatb(HelixHeap *heap, MutatorThread *mutator);
 // Flush all mutators' local SATB buffers (called during STW final mark).
 void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap);
 
+// Drain a mutator's cold-tail Old Phase 4 LVB copy batch buffer into global
+// `heap->oldLvbCopyQueue`.
+void HelixBarrier_FlushMutatorOldLvb(HelixHeap *heap, MutatorThread *mutator);
+
+// Flush all mutators' Old Phase 4 LVB copy batch buffers (called inside
+// Finish-Group-g STW before draining `oldLvbCopyQueue`).
+void HelixBarrier_FlushAllMutatorOldLvb(HelixHeap *heap);
+
 // LLVM fast-path slow entrypoints (extern C symbols declared in Lower.injects).
 // Marked NOINLINE so LTO never inlines thread-local accesses into suspending
 // virtual-thread / continuation frames (see PR #5799 / #5149).

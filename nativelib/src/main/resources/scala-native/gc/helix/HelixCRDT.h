@@ -100,4 +100,9 @@ static inline uint32_t HelixCRDT_Load(const HelixCRDT *crdt, size_t cardIdx) {
     return atomic_load_explicit(&crdt->entries[cardIdx], memory_order_acquire);
 }
 
+static inline uint32_t HelixCRDT_LoadRelaxed(const HelixCRDT *crdt,
+                                             size_t cardIdx) {
+    return atomic_load_explicit(&crdt->entries[cardIdx], memory_order_relaxed);
+}
+
 #endif // HELIX_CRDT_H

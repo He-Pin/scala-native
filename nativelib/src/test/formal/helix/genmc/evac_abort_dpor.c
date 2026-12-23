@@ -59,9 +59,9 @@ static _Atomic(bool) readerSawUnforwarded = false;
 
 static void *copierThread(void *arg) {
     (void)arg;
-    // Copy object body into To-Space, then publish via release fence.
+    // Copy object body into To-Space; release publication is guaranteed by the
+    // `seq_cst` evacStripe RMW + `acq_rel` forwarding CAS (no redundant fence).
     copyPayload = EXPECTED_PAYLOAD;
-    atomic_thread_fence(memory_order_release);
 
     atomic_fetch_add_explicit(&evacStripe, 1, COPIER_ENTER_ORDER);
     if (atomic_load_explicit(&evacAbortState, COPIER_CHECK_ORDER) !=

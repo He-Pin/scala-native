@@ -23,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <malloc.h>
+#else
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -123,6 +125,72 @@ int HelixHeap_CurrentCpuId(void) {
     return cpu;
 #else
     return -1;
+#endif
+}
+
+uint8_t HelixNuma_CurrentDomain(int slotIdx) {
+#if defined(__linux__) && defined(__GLIBC__) &&                                \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
+    unsigned cpu = 0U;
+    unsigned node = 0U;
+    if (getcpu(&cpu, &node) == 0) {
+        // Combine socket NUMA node (4 sockets) with 8-core L3 CCX group (4
+        // CCXs per socket = 16 disjoint domains) so multi-socket nodes never
+        // alias Socket 0 CCXs.
+        return (uint8_t)(((node << 2) | ((cpu >> 3) & 3U)) &
+                         HELIX_NUMA_DOMAIN_MASK);
+    }
+#elif defined(__linux__)
+    int cpu = sched_getcpu();
+    if (cpu >= 0) {
+        return (uint8_t)(((unsigned)cpu >> 3) & HELIX_NUMA_DOMAIN_MASK);
+    }
+#endif
+    uint32_t s = (slotIdx >= 0) ? (uint32_t)slotIdx : 0U;
+    return (uint8_t)((s >> 2) & HELIX_NUMA_DOMAIN_MASK);
+}
+
+HelixChunkDequePool *HelixChunkDequePool_Create(void) {
+    HelixChunkDequePool *pool = NULL;
+#if defined(_WIN32)
+    pool = (HelixChunkDequePool *)_aligned_malloc(sizeof(HelixChunkDequePool),
+                                                  HELIX_CACHE_LINE_SIZE);
+#else
+    if (posix_memalign((void **)&pool, HELIX_CACHE_LINE_SIZE,
+                       sizeof(HelixChunkDequePool)) != 0) {
+        pool = NULL;
+    }
+#endif
+    if (pool == NULL) {
+        fprintf(stderr,
+                "Helix GC: failed to allocate Chase-Lev deque pool "
+                "(%zu bytes)\n",
+                sizeof(HelixChunkDequePool));
+        _Exit(1);
+    }
+    atomic_init(&pool->activeMask, 0ULL);
+    for (uint32_t d = 0U; d < HELIX_NUMA_MAX_DOMAINS; d++) {
+        atomic_init(&pool->domainMasks[d], 0ULL);
+    }
+    for (int i = 0; i < HELIX_FJ_MAX_SLOTS; i++) {
+        atomic_init(&pool->slots[i].top, 0);
+        atomic_init(&pool->slots[i].bottom, 0);
+        pool->slots[i].p2cRng = 0ULL;
+        for (uint32_t j = 0U; j < HELIX_CL_CAP; j++) {
+            atomic_init(&pool->slots[i].buf[j], NULL);
+        }
+    }
+    return pool;
+}
+
+void HelixChunkDequePool_Destroy(HelixChunkDequePool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+#if defined(_WIN32)
+    _aligned_free(pool);
+#else
+    free(pool);
 #endif
 }
 
@@ -389,6 +457,7 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
                               memory_order_relaxed)) {
         heap->cardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-card-snapshot", true);
+        heap->youngWorkDeque = HelixChunkDequePool_Create();
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
         commitYoungMetadataRange(heap, 0, committed);
@@ -432,6 +501,7 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         void *crdtMem =
             reserveMetadataOrExit(heap, crdtBytes, "helix-crdt", true);
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
+        heap->oldMarkDeque = HelixChunkDequePool_Create();
 
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
@@ -498,7 +568,7 @@ static void initRegionDescriptor(HelixHeap *heap, uint32_t i) {
     atomic_init(&r->groupId, -1);
     r->idleCycles = 0;
     r->humongousSpan = 1;
-    r->reserved0 = 0;
+    atomic_init(&r->regionFlags, HELIX_REGION_FLAG_NONE);
     atomic_init(&r->dirtyLimit, base);
     atomic_init(&r->bitmapState, HELIX_BM_FULL);
     r->decayState = HELIX_REGION_DECAY_CLEAN;
@@ -518,7 +588,8 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
-    r->reserved0 = 0;
+    atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
+                          memory_order_relaxed);
     // Preserve r->dirtyLimit and r->decayState across tail-shrink + re-grow so
     // macOS/Windows MADV_FREE_REUSABLE/MEM_RESET pages still zero dirty bytes
     // and restore footprint accounting on reuse.
@@ -913,8 +984,14 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
     heap->freeColdBitmap =
         (uint64_t *)calloc(heap->freeBitmapWords, sizeof(uint64_t));
-    if (heap->freeHotBitmap == NULL || heap->freeColdBitmap == NULL) {
-        GC_LOG_ERROR("Helix GC: failed to allocate free region bitmaps");
+    heap->scannableRegionBitmap = (_Atomic(uint64_t) *)calloc(
+        heap->freeBitmapWords, sizeof(_Atomic(uint64_t)));
+    heap->youngRegionBitmap = (_Atomic(uint64_t) *)calloc(
+        heap->freeBitmapWords, sizeof(_Atomic(uint64_t)));
+    if (heap->freeHotBitmap == NULL || heap->freeColdBitmap == NULL ||
+        heap->scannableRegionBitmap == NULL ||
+        heap->youngRegionBitmap == NULL) {
+        GC_LOG_ERROR("Helix GC: failed to allocate region bitmaps");
         _Exit(1);
     }
     for (uint32_t i = 0; i < initRegions; i++) {
@@ -932,6 +1009,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->emergencyClaimed, true);
     HelixActivePool_Init(&heap->activeYoungPool);
     HelixActivePool_Init(&heap->activeOldCopyPool);
+    HelixActivePool_Init(&heap->activeOldLeafCopyPool);
     HelixActivePool_Init(&heap->activeSurvivorCopyPool);
     for (uint32_t a = 0; a < HELIX_MAX_PROMOTION_AGE; a++) {
         atomic_init(&heap->activeSurvivorByAge[a], UINT32_MAX);
@@ -982,6 +1060,11 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixWorkQueue_Init(&heap->youngWeakRefQueue);
     HelixWorkQueue_Init(&heap->oldWeakRefQueue);
     HelixWorkQueue_Init(&heap->oldLvbCopyQueue);
+    HelixArraySliceQueue_Init(&heap->oldMarkArraySliceQueue);
+    HelixArraySliceQueue_Init(&heap->youngEvacArraySliceQueue);
+    HelixFjPool_Init(&heap->fjPool);
+    heap->youngWorkDeque = NULL;
+    heap->oldMarkDeque = NULL;
     HelixGroupPlan_Init(&heap->groupPlan);
 
     atomic_init(&heap->promotionRateBps, 0);
@@ -1112,10 +1195,20 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     helix_cond_destroy(&heap->oldMarkPauseCond);
     helix_mutex_destroy(&heap->oldMarkPauseLock);
     HelixGroupPlan_Destroy(&heap->groupPlan);
+    HelixArraySliceQueue_Destroy(&heap->oldMarkArraySliceQueue);
+    HelixArraySliceQueue_Destroy(&heap->youngEvacArraySliceQueue);
+    HelixChunkDequePool_Destroy(heap->youngWorkDeque);
+    HelixChunkDequePool_Destroy(heap->oldMarkDeque);
+    heap->youngWorkDeque = NULL;
+    heap->oldMarkDeque = NULL;
     free(heap->freeHotBitmap);
     free(heap->freeColdBitmap);
+    free(heap->scannableRegionBitmap);
+    free(heap->youngRegionBitmap);
     heap->freeHotBitmap = NULL;
     heap->freeColdBitmap = NULL;
+    heap->scannableRegionBitmap = NULL;
+    heap->youngRegionBitmap = NULL;
     free(heap->recycledGaps);
     heap->recycledGaps = NULL;
     heap->recycledGapCount = 0U;
@@ -1177,6 +1270,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     mutex_init(&heap->youngWeakRefQueue.lock);
     mutex_init(&heap->oldWeakRefQueue.lock);
     mutex_init(&heap->oldLvbCopyQueue.lock);
+    mutex_init(&heap->oldMarkArraySliceQueue.lock);
+    mutex_init(&heap->youngEvacArraySliceQueue.lock);
+    HelixFjPool_Reset(&heap->fjPool);
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngEvacWorkingWorkers, 0,
@@ -1276,6 +1372,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags, 0,
         memory_order_relaxed);
     if (hadActiveGc) {
+        HelixChunkDequePool_ResetAll(heap->youngWorkDeque,
+                                     &heap->youngWorkQueue);
+        HelixChunkDequePool_ResetAll(heap->oldMarkDeque, &heap->oldMarkQueue);
         HelixWorkQueue_Clear(&heap->youngWorkQueue);
         HelixWorkQueue_Clear(&heap->oldMarkQueue);
         HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
@@ -1284,6 +1383,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixWorkQueue_Clear(&heap->youngWeakRefQueue);
         HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
         HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
+        HelixArraySliceQueue_ResetAfterFork(&heap->oldMarkArraySliceQueue);
+        HelixArraySliceQueue_ResetAfterFork(&heap->youngEvacArraySliceQueue);
         HelixSpanQueue_Clear(&heap->oldSpanQueue);
         size_t committedSpans = HelixHeap_CommittedSpans(heap);
         if (heap->spanQueueState != NULL && committedSpans > 0) {
@@ -1363,6 +1464,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     // Reset shared allocation region pools before resuming child mutators.
     HelixActivePool_ResetAll(&heap->activeYoungPool);
     HelixActivePool_ResetAll(&heap->activeOldCopyPool);
+    HelixActivePool_ResetAll(&heap->activeOldLeafCopyPool);
     HelixActivePool_ResetAll(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
@@ -1402,6 +1504,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   HELIX_CSET_NONE, memory_order_relaxed);
         }
         atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+        HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF_HIT);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
             HelixHeap_ClearRegionMetadata(heap, i, true);
@@ -1411,6 +1514,11 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             atomic_fetch_add_explicit(&heap->freeRegionCount, 1,
                                       memory_order_release);
         }
+        HelixRegionState postSt = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        uint32_t postFlags =
+            atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+        helixUpdateRegionBitmaps(heap, i, postSt, postFlags);
     }
 }
 
@@ -1545,11 +1653,11 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                   memory_order_relaxed);
 }
 
-HelixRegion *
-helix_allocRegionForPoolMode(HelixHeap *heap, HelixActiveRegionPool *pool,
-                             uint32_t stripeIdx, HelixRegionState newState,
-                             uint8_t age, size_t minAvailBytes,
-                             HelixReserveMode reserveMode, bool allowGrow) {
+HelixRegion *helix_allocRegionForPoolModeEx(
+    HelixHeap *heap, HelixActiveRegionPool *pool, uint32_t stripeIdx,
+    HelixRegionState newState, uint8_t age, size_t minAvailBytes,
+    HelixReserveMode reserveMode, bool allowGrow, bool isLeaf) {
+    bool useLeaf = (isLeaf && newState == HELIX_REGION_OLD);
     bool kickOldAfterUnlock = false;
     uint32_t grownAdded = 0U;
     size_t grownNextBytes = 0U;
@@ -1565,7 +1673,8 @@ retry_alloc_region:
     if (pool != NULL) {
         uint32_t curId =
             atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
-        if (helixIsRegionEligibleForPool(heap, curId, newState, age)) {
+        if (helixIsRegionEligibleForPoolEx(heap, curId, newState, age,
+                                           useLeaf)) {
             HelixRegion *existing = &heap->regions[curId];
             uintptr_t curTop =
                 atomic_load_explicit(&existing->top, memory_order_relaxed);
@@ -1682,11 +1791,18 @@ retry_alloc_region:
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
+    uint32_t initFlags =
+        useLeaf ? HELIX_REGION_FLAG_LEAF : HELIX_REGION_FLAG_NONE;
+    atomic_store_explicit(&r->regionFlags, initFlags, memory_order_release);
     atomic_store_explicit(&r->bitmapState,
                           (newState == HELIX_REGION_YOUNG)
                               ? HELIX_BM_ANCHORS_ONLY
                               : HELIX_BM_FULL,
                           memory_order_relaxed);
+    // Conservative superset order (Inactive -> Active): set summary bitmap bits
+    // BEFORE publishing active `r->state` so concurrent Fast Gear scanners
+    // never leap over a freshly activated region.
+    helixUpdateRegionBitmaps(heap, id, newState, initFlags);
     atomic_store_explicit(&r->state, (int)newState, memory_order_release);
     HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE, newState);
     if (newState == HELIX_REGION_YOUNG) {
@@ -1715,11 +1831,18 @@ retry_alloc_region:
     return r;
 }
 
+HelixRegion *helix_allocRegionModeEx(HelixHeap *heap, HelixRegionState newState,
+                                     uint8_t age, HelixReserveMode reserveMode,
+                                     bool allowGrow, bool isLeaf) {
+    return helix_allocRegionForPoolModeEx(heap, NULL, 0U, newState, age, 0U,
+                                          reserveMode, allowGrow, isLeaf);
+}
+
 HelixRegion *helix_allocRegionMode(HelixHeap *heap, HelixRegionState newState,
                                    uint8_t age, HelixReserveMode reserveMode,
                                    bool allowGrow) {
-    return helix_allocRegionForPoolMode(heap, NULL, 0U, newState, age, 0U,
-                                        reserveMode, allowGrow);
+    return helix_allocRegionForPoolModeEx(heap, NULL, 0U, newState, age, 0U,
+                                          reserveMode, allowGrow, false);
 }
 
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
@@ -1873,8 +1996,12 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                 atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
                 r->idleCycles = 0;
                 r->humongousSpan = (k == 0) ? span : 0;
+                atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
+                                      memory_order_release);
                 atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                                       memory_order_relaxed);
+                helixUpdateRegionBitmaps(heap, r->id, st,
+                                         HELIX_REGION_FLAG_NONE);
                 atomic_store_explicit(&r->state, (int)st, memory_order_release);
                 HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE, st);
             }
@@ -1954,8 +2081,13 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
 
     HelixBitmap_ClearAlignedRange(&heap->allocBitmap, startGranule,
                                   startGranule + granulesPerRegion);
-    HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
-                                  startGranule + granulesPerRegion);
+    if (UNLIKELY(HelixRegion_HasFlag(&heap->regions[regionId],
+                                     HELIX_REGION_FLAG_PIN_BITMAP_DIRTY))) {
+        HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
+                                      startGranule + granulesPerRegion);
+    }
+    atomic_store_explicit(&heap->regions[regionId].regionFlags,
+                          HELIX_REGION_FLAG_NONE, memory_order_release);
     memset(&heap->cardTable[startCard], 0, cardsPerRegion);
     // Every auxiliary card-table buffer must remain zero-invariant for a
     // reclaimed region: O(1) table swaps rotate these buffers into the active
@@ -2007,6 +2139,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
                           HELIX_CSET_NONE, memory_order_release);
 
     HelixActivePool_ClearRegion(&heap->activeOldCopyPool, regionId);
+    HelixActivePool_ClearRegion(&heap->activeOldLeafCopyPool, regionId);
     HelixActivePool_ClearRegion(&heap->activeSurvivorCopyPool, regionId);
     HelixHeap_ClearSurvivorAgeRegion(heap, regionId);
     uint32_t expectedPin = regionId;
@@ -2038,6 +2171,11 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
+    // Clear active property/marking flags immediately while strictly preserving
+    // `HELIX_REGION_FLAG_PIN_BITMAP_DIRTY` until
+    // `HelixHeap_ClearRegionMetadata` clears `pinBitmap` outside STW.
+    HelixRegion_ClearFlag(r,
+                          HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT);
     atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_relaxed);
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
@@ -2049,6 +2187,8 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     }
     atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
                           memory_order_release);
+    helixUpdateRegionBitmaps(heap, regionId, HELIX_REGION_RECLAIMING,
+                             HELIX_REGION_FLAG_NONE);
     HelixHeap_AccountRegionStateChange(heap, prevState, HELIX_REGION_FREE);
     mutex_unlock(&heap->regionLock);
 }

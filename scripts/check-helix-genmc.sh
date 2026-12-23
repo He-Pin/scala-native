@@ -42,6 +42,8 @@ KERNELS=(
   "emergency_reserve_dpor.c"
   "membarrier_handshake_dpor.c"
   "satb_young_corun_dpor.c"
+  "forkjoin_split_dpor.c"
+  "chase_lev_chunk_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).

@@ -124,7 +124,11 @@ private[scalanative] final class HelixCompressedLowering(
       buf: nir.InstructionBuilder,
       enc: nir.Val,
       resultTy: nir.Type,
-      unwind: => nir.Next
+      unwind: => nir.Next,
+      knownNonNull: Boolean = false,
+      needsPin: Boolean = true,
+      getHeapDecodeBase: Boolean => nir.Val = null,
+      getStaticDecodeBase: Boolean => nir.Val = null
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -135,34 +139,45 @@ private[scalanative] final class HelixCompressedLowering(
     val sizeTy = nir.Type.Size
     val shiftVal = nir.Val.Size(meta.compressedRefShift)
 
-    def decodeHeapOnly(): nir.Val = {
+    def loadHeapDecBase(allowCache: Boolean): nir.Val =
+      if (getHeapDecodeBase != null) getHeapDecodeBase(allowCache)
+      else
+        load(
+          sizeTy,
+          genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+          unwind
+        )
+
+    def loadStaticDecBase(allowCache: Boolean): nir.Val =
+      if (getStaticDecodeBase != null) getStaticDecodeBase(allowCache)
+      else
+        load(
+          sizeTy,
+          genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
+          unwind
+        )
+
+    def decodeHeapOnly(allowCache: Boolean): nir.Val = {
       val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
       val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
-      val heapDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
-        unwind
-      )
+      val heapDecBase = loadHeapDecBase(allowCache)
       val decodedAddr = bin(nir.Bin.Iadd, sizeTy, heapDecBase, shifted, unwind)
-      val nonZero = comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
-      val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
-      val finalAddr = bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+      val finalAddr =
+        if (knownNonNull) decodedAddr
+        else {
+          val nonZero =
+            comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+          val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
+          bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+        }
       conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
     }
 
-    def decodeHeapOrStatic(): nir.Val = {
+    def decodeHeapOrStatic(allowCache: Boolean): nir.Val = {
       val enc64 = conv(nir.Conv.Zext, sizeTy, enc, unwind)
       val shifted = bin(nir.Bin.Shl, sizeTy, enc64, shiftVal, unwind)
-      val heapDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
-        unwind
-      )
-      val staticDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
-        unwind
-      )
+      val heapDecBase = loadHeapDecBase(allowCache)
+      val staticDecBase = loadStaticDecBase(allowCache)
       val isStatic = comp(
         nir.Comp.Uge,
         nir.Type.Int,
@@ -175,17 +190,22 @@ private[scalanative] final class HelixCompressedLowering(
       val maskedDiff = bin(nir.Bin.And, sizeTy, baseDiff, staticMask, unwind)
       val base = bin(nir.Bin.Xor, sizeTy, heapDecBase, maskedDiff, unwind)
       val decodedAddr = bin(nir.Bin.Iadd, sizeTy, base, shifted, unwind)
-      val nonZero = comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
-      val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
-      val finalAddr = bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+      val finalAddr =
+        if (knownNonNull) decodedAddr
+        else {
+          val nonZero =
+            comp(nir.Comp.Ine, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+          val nullMask = conv(nir.Conv.Sext, sizeTy, nonZero, unwind)
+          bin(nir.Bin.And, sizeTy, decodedAddr, nullMask, unwind)
+        }
       conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
     }
 
     val rawPtr =
       if (analysis.isGuaranteedHeapOnlyType(resultTy)) {
-        decodeHeapOnly()
+        decodeHeapOnly(allowCache = true)
       } else if (!analysis.hasOffHeapDynamicObjects) {
-        decodeHeapOrStatic()
+        decodeHeapOrStatic(allowCache = true)
       } else {
         val isOffheap = comp(
           nir.Comp.Uge,
@@ -201,7 +221,7 @@ private[scalanative] final class HelixCompressedLowering(
         branch(isOffheap, nir.Next(slowL), nir.Next(fastL))
 
         label(fastL)
-        val fastPtr = decodeHeapOrStatic()
+        val fastPtr = decodeHeapOrStatic(allowCache = false)
         jump(nir.Next.Label(doneL, Seq(fastPtr)))
 
         label(slowL)
@@ -217,16 +237,19 @@ private[scalanative] final class HelixCompressedLowering(
         merged
       }
 
-    // Pin the decoded 64-bit pointer at the decode boundary so LLVM cannot sink
-    // decode past a subsequent call/safepoint (leaving only an unscannable
-    // 32-bit compressed index in a callee-saved register or stack slot) or fold
-    // `encode(decode(enc)) -> enc` across a GC safepoint.
-    val pinnedPtr = call(
-      GCHelixPinRefRegSig,
-      GCHelixPinRefReg,
-      Seq(rawPtr),
-      nir.Next.None
-    )
+    // Pin the decoded 64-bit pointer at the decode boundary whenever its
+    // lifetime may cross a block edge, return, call, or safepoint so LLVM
+    // cannot sink decode past a subsequent safepoint (leaving only an
+    // unscannable 32-bit compressed index in a callee-saved register/spill).
+    val pinnedPtr =
+      if (needsPin)
+        call(
+          GCHelixPinRefRegSig,
+          GCHelixPinRefReg,
+          Seq(rawPtr),
+          nir.Next.None
+        )
+      else rawPtr
 
     if (resultTy == nir.Type.Ptr) pinnedPtr
     else conv(nir.Conv.Bitcast, resultTy, pinnedPtr, unwind)
@@ -238,7 +261,10 @@ private[scalanative] final class HelixCompressedLowering(
       origVal: nir.Val,
       storeVal: nir.Val,
       slotTy: nir.Type,
-      unwind: => nir.Next
+      unwind: => nir.Next,
+      needsPin: Boolean = true,
+      getHeapDecodeBase: Boolean => nir.Val = null,
+      getStaticDecodeBase: Boolean => nir.Val = null
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -253,15 +279,34 @@ private[scalanative] final class HelixCompressedLowering(
     val analysis = programAnalysis()
     val sizeTy = nir.Type.Size
     val shiftVal = nir.Val.Size(meta.compressedRefShift)
+
+    def loadHeapDecBase(allowCache: Boolean): nir.Val =
+      if (getHeapDecodeBase != null) getHeapDecodeBase(allowCache)
+      else
+        load(
+          sizeTy,
+          genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
+          unwind
+        )
+
+    def loadStaticDecBase(allowCache: Boolean): nir.Val =
+      if (getStaticDecodeBase != null) getStaticDecodeBase(allowCache)
+      else
+        load(
+          sizeTy,
+          genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
+          unwind
+        )
+
     val rawPtr0 =
       if (storeVal.ty == nir.Type.Ptr) storeVal
       else conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
-    // Pin non-constant 64-bit references right before encoding (immediately
-    // preceding the compressed `i32` store) so LLVM cannot hoist/CSE a 32-bit
-    // encoded value across an intervening allocation/call while killing the
-    // 64-bit pointer register needed by conservative stack scanning.
+    // Pin non-constant 64-bit references right before encoding whenever the
+    // value may have crossed an earlier safepoint, so LLVM cannot hoist/CSE a
+    // 32-bit encoded index across an intervening allocation/call while killing
+    // the 64-bit pointer register needed by conservative stack scanning.
     val rawPtr =
-      if (isHelixConstantNonHeap(origVal)) rawPtr0
+      if (!needsPin || isHelixConstantNonHeap(origVal)) rawPtr0
       else
         call(
           GCHelixPinRefRegSig,
@@ -276,11 +321,7 @@ private[scalanative] final class HelixCompressedLowering(
         analysis.isGuaranteedHeapOnlyType(origVal.ty)
 
     if (heapOnly) {
-      val heapDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
-        unwind
-      )
+      val heapDecBase = loadHeapDecBase(allowCache = true)
       val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
       val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
       val raw = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
@@ -301,16 +342,8 @@ private[scalanative] final class HelixCompressedLowering(
       val heapOff = bin(nir.Bin.Isub, sizeTy, addr, heapBase, unwind)
       val isStatic = comp(nir.Comp.Uge, sizeTy, heapOff, heapSize, unwind)
       val staticMask = conv(nir.Conv.Sext, sizeTy, isStatic, unwind)
-      val heapDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
-        unwind
-      )
-      val staticDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
-        unwind
-      )
+      val heapDecBase = loadHeapDecBase(allowCache = true)
+      val staticDecBase = loadStaticDecBase(allowCache = true)
       val baseDiff = bin(nir.Bin.Xor, sizeTy, heapDecBase, staticDecBase, unwind)
       val maskedDiff = bin(nir.Bin.And, sizeTy, baseDiff, staticMask, unwind)
       val base = bin(nir.Bin.Xor, sizeTy, heapDecBase, maskedDiff, unwind)
@@ -341,11 +374,7 @@ private[scalanative] final class HelixCompressedLowering(
       branch(inHeap, nir.Next(fastL), nir.Next(nonHeapL))
 
       label(fastL)
-      val heapDecBase = load(
-        sizeTy,
-        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
-        unwind
-      )
+      val heapDecBase = loadHeapDecBase(allowCache = false)
       val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
       val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
       val fastEnc = conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)

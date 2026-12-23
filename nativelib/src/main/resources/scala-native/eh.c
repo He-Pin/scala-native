@@ -15,7 +15,6 @@ extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #include "gc/shared/ScalaNativeGC.h"
 #define SCALANATIVE_EXCEPTIONS_EXPORT
 #include "exceptions.h"
-#include "gc/shared/GCHooks.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -64,7 +63,8 @@ typedef void (*OnCatchHandler)(Exception);
  */
 typedef struct ExceptionWrapper {
     _Atomic(Exception) obj;
-    // Not embedded in the Throwable: pooled or a HostException
+    // Not embedded in the Throwable: pooled, fallback overflow, or
+    // HostException
     bool nativeAllocated;
     // Allocated as a HostException
     bool hostException;
@@ -120,6 +120,15 @@ static inline void fallbackSpinPause(void) {
 #endif
 }
 
+/* Takes a wrapper whose inFlight flag is clear. Reads the flag first: an
+ * exchange on a wrapper in flight would only make the threads throwing it take
+ * its cache line from each other. */
+static inline bool tryClaimWrapper(ExceptionWrapper *wrapper) {
+    return !atomic_load_explicit(&wrapper->inFlight, memory_order_relaxed) &&
+           !atomic_exchange_explicit(&wrapper->inFlight, true,
+                                     memory_order_acquire);
+}
+
 static void scanFallbackExceptionRoots(void *data, GC_ScanRangeFn *scan,
                                        void *ctx) {
     (void)data;
@@ -151,6 +160,7 @@ static void ensureFallbackRootsRegistered(void) {
     }
     while (atomic_load_explicit(&fallbackRootsState, memory_order_acquire) !=
            2) {
+        scalanative_GC_yield();
         fallbackSpinPause();
     }
 }
@@ -158,19 +168,14 @@ static void ensureFallbackRootsRegistered(void) {
 static ExceptionWrapper *acquireFallbackWrapper(Exception obj) {
     ensureFallbackRootsRegistered();
     ExceptionWrapper *hint = threadFallbackWrapper;
-    if (hint != NULL &&
-        !atomic_load_explicit(&hint->inFlight, memory_order_relaxed) &&
-        !atomic_exchange_explicit(&hint->inFlight, true,
-                                  memory_order_acquire)) {
+    if (hint != NULL && tryClaimWrapper(hint)) {
         atomic_store_explicit(&hint->cleanupFrame, NULL, memory_order_relaxed);
         atomic_store_explicit(&hint->obj, obj, memory_order_release);
         return hint;
     }
     for (size_t i = 0; i < FALLBACK_EXCEPTION_POOL_SIZE; i++) {
         ExceptionWrapper *slot = &fallbackExceptionPool[i].wrapper;
-        if (!atomic_load_explicit(&slot->inFlight, memory_order_relaxed) &&
-            !atomic_exchange_explicit(&slot->inFlight, true,
-                                      memory_order_acquire)) {
+        if (tryClaimWrapper(slot)) {
             atomic_store_explicit(&slot->cleanupFrame, NULL,
                                   memory_order_relaxed);
             atomic_store_explicit(&slot->obj, obj, memory_order_release);
@@ -205,22 +210,18 @@ static atomic_uint nextPooledWrapper = 0;
 // chosen yet
 static _Thread_local unsigned pooledWrapperHint = POOLED_WRAPPERS;
 
-/* Takes a wrapper whose inFlight flag is clear. Reads the flag first: an
- * exchange on a wrapper in flight would only make the threads throwing it take
- * its cache line from each other. */
-static inline bool tryClaimWrapper(ExceptionWrapper *wrapper) {
-    return !atomic_load_explicit(&wrapper->inFlight, memory_order_relaxed) &&
-           !atomic_exchange_explicit(&wrapper->inFlight, true,
-                                     memory_order_acquire);
-}
-
 static void scanPooledWrappers(void *data, GC_ScanRangeFn *scan, void *ctx) {
     (void)data;
-    for (WrapperBlock *block = atomic_load(&firstWrapperBlock); block != NULL;
-         block = atomic_load(&block->next))
+    for (WrapperBlock *block =
+             atomic_load_explicit(&firstWrapperBlock, memory_order_acquire);
+         block != NULL;
+         block = atomic_load_explicit(&block->next, memory_order_acquire))
         for (unsigned i = 0; i < POOLED_WRAPPERS; i++) {
-            Exception *obj = &block->slots[i].wrapper.obj;
-            scan(ctx, obj, obj + 1);
+            if (atomic_load_explicit(&block->slots[i].wrapper.obj,
+                                     memory_order_acquire) != NULL) {
+                scan(ctx, (void *)&block->slots[i].wrapper.obj,
+                     (void *)(&block->slots[i].wrapper.obj + 1));
+            }
         }
 }
 
@@ -367,11 +368,18 @@ static void Exception_cleanup(Exception *self) {
 static void releaseExceptionWrapper(ExceptionWrapper *wrapper) {
     if (wrapper->pooled) {
         // Scanned for good: do not keep the exception reachable
-        atomic_store_explicit(&wrapper->obj, NULL, memory_order_relaxed);
+        atomic_store_explicit(&wrapper->obj, NULL, memory_order_release);
+        atomic_store_explicit(&wrapper->cleanupFrame, NULL,
+                              memory_order_relaxed);
         atomic_store_explicit(&wrapper->inFlight, false, memory_order_release);
+    } else if (wrapper->hostException) {
+        unlinkHostException((HostException *)wrapper);
+        scalanative_GC_remove_roots((void *)&wrapper->obj,
+                                    (void *)(&wrapper->obj + 1));
+        free(wrapper);
     } else if (wrapper->nativeAllocated) {
-        if (wrapper->hostException)
-            unlinkHostException((HostException *)wrapper);
+        // Overflow native wrapper allocated when static fallbackExceptionPool
+        // was full under wrapper == NULL (OOM/SOE): unroot and free.
         scalanative_GC_remove_roots((void *)&wrapper->obj,
                                     (void *)(&wrapper->obj + 1));
         free(wrapper);
@@ -651,12 +659,13 @@ static ExceptionWrapper *acquireExceptionWrapper(Exception obj) {
         }
     }
     if (tryClaimWrapper(wrapper)) {
-        wrapper->nativeAllocated = false;
         atomic_store_explicit(&wrapper->cleanupFrame, NULL,
                               memory_order_relaxed);
         return wrapper;
     }
-    return acquirePooledWrapper();
+    ExceptionWrapper *pooled = acquirePooledWrapper();
+    atomic_store_explicit(&pooled->cleanupFrame, NULL, memory_order_relaxed);
+    return pooled;
 }
 
 /* Releases the wrapper only if the raise ends here. */
@@ -756,9 +765,10 @@ static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
         SN_CONTINUATION_LONGJMP(*env, 1);
         __builtin_unreachable();
     }
-    // The escape does not return. A host exception keeps its wrapper.
-    bool release =
-        !exceptionWrapper->nativeAllocated || exceptionWrapper->pooled;
+    // The escape does not return. A host exception keeps its wrapper;
+    // embedded, fallback-pool, overflow native, and pooled wrappers are all
+    // released so neither slots nor fallback-overflow roots leak.
+    bool release = !exceptionWrapper->hostException;
     if (release) {
         releaseExceptionWrapper(exceptionWrapper);
     }
@@ -774,15 +784,16 @@ __attribute__((noreturn)) static void
 unhandledException(ExceptionWrapper *exceptionWrapper) {
     Exception obj =
         atomic_load_explicit(&exceptionWrapper->obj, memory_order_relaxed);
+    bool nativeAllocated = exceptionWrapper->nativeAllocated;
     bool released = false;
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
     released = escapeToContinuation(exceptionWrapper);
 #endif
-    // A released wrapper may already be another throw's
+    // A released wrapper may already belong to another throw or be freed.
     if (!released)
         generic_exception_cleanup(_URC_END_OF_STACK,
                                   &exceptionWrapper->unwindException);
-    else if (!exceptionWrapper->nativeAllocated)
+    else if (!nativeAllocated)
         Exception_cleanup(obj);
     // Thrown from Scala code, still in managed state
     reportUnhandledException(obj, false, _URC_END_OF_STACK);
