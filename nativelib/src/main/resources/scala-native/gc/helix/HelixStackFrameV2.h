@@ -1,6 +1,6 @@
 /*
  * HelixStackFrameV2.h - Stage 1 bridge wiring StackFrameSlice v2,
- * StackMapV2Adapter, and CfiCsrExtractor into Helix root scanning.
+ * StackMapAdapter, and CfiCsrExtractor into Helix root scanning.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -15,7 +15,7 @@
 #if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
 
 #include "StackFrameSlice.h"
-#include "StackMapV2Adapter.h"
+#include "StackMapAdapter.h"
 #include "CfiCsrExtractor.h"
 
 #ifdef __cplusplus

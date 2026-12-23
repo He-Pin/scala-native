@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../StackMapV2Adapter.h"
+#include "../StackMapAdapter.h"
 
 #ifdef __cplusplus
 extern "C" {

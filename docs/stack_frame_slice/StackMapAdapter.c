@@ -1,11 +1,11 @@
 /*
- * StackMapV2Adapter.c - Clean-room LLVM .llvm_stackmaps v3 -> ReferenceMap v2
+ * StackMapAdapter.c - Clean-room LLVM .llvm_stackmaps v3 -> ReferenceMap v2
  * & SafepointFrameInfo adapter.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "StackMapV2Adapter.h"
+#include "StackMapAdapter.h"
 
 #include <stdlib.h>
 

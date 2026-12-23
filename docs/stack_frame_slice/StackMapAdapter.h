@@ -1,5 +1,5 @@
 /*
- * StackMapV2Adapter.h - LLVM .llvm_stackmaps v3 -> ReferenceMap v2 &
+ * StackMapAdapter.h - LLVM .llvm_stackmaps v3 -> ReferenceMap v2 &
  * SafepointFrameInfo adapter.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -8,8 +8,8 @@
  * StackFrameSlice.h directly.
  */
 
-#ifndef SCALANATIVE_STACKMAP_V2_ADAPTER_H
-#define SCALANATIVE_STACKMAP_V2_ADAPTER_H
+#ifndef SCALANATIVE_STACKMAP_ADAPTER_H
+#define SCALANATIVE_STACKMAP_ADAPTER_H
 
 #include "StackFrameSlice.h"
 
@@ -188,4 +188,4 @@ int32_t StackMapV2_ArchReturnAddrOffset(uint32_t frameSizeBytes);
 }
 #endif
 
-#endif /* SCALANATIVE_STACKMAP_V2_ADAPTER_H */
+#endif /* SCALANATIVE_STACKMAP_ADAPTER_H */

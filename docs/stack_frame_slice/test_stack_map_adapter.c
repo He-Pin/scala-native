@@ -1,10 +1,10 @@
 /*
- * test_stack_map_v2_adapter.c - Unit & real-data tests for StackMapV2Adapter.
+ * test_stack_map_adapter.c - Unit & real-data tests for StackMapAdapter.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "StackMapV2Adapter.h"
+#include "StackMapAdapter.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1014,6 +1014,6 @@ int main(int argc, char **argv) {
   if (argc > 1) {
     test_real_section_file(argv[1]);
   }
-  printf("ALL StackMapV2Adapter TESTS PASSED\n");
+  printf("ALL StackMapAdapter TESTS PASSED\n");
   return 0;
 }

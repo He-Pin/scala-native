@@ -90,7 +90,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
   SRCS+=(
     "$ROOT/docs/stack_frame_slice/ReferenceMap.c"
     "$ROOT/docs/stack_frame_slice/StackFrameSlice.c"
-    "$ROOT/docs/stack_frame_slice/StackMapV2Adapter.c"
+    "$ROOT/docs/stack_frame_slice/StackMapAdapter.c"
     "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
   )
 fi

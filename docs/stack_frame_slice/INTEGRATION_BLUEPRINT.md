@@ -9,7 +9,7 @@ To keep PRs/CRs small and future upstream merges painless, **do not inline large
 
 | New Standalone File | Layer | Responsibility |
 | --- | --- | --- |
-| `StackMapV2Adapter.{h,c}` *(done locally)* | GC-agnostic | Parse `.llvm_stackmaps` v3 → deduplicated `ReferenceMap v2` pool + `SafepointFrameInfo` PC index |
+| `StackMapAdapter.{h,c}` *(done locally)* | GC-agnostic | Parse `.llvm_stackmaps` v3 → deduplicated `ReferenceMap v2` pool + `SafepointFrameInfo` PC index |
 | `HelixDelimccOneshot.{h,c}` *(planned)* | Helix runtime | External dedicated-stack `StackFrameSlice` lifecycle (`park` / `capture` / `resume` / `scan`) + `StackMapV2_LookupWithSlide` bridge |
 | `HelixDelimccMultishot.{h,c}` *(planned)* | Helix runtime | `BlobArray`-backed `SFS_FLAG_INLINE_PAYLOAD` `StackFrameSlice` lifecycle so Helix may move the header + copied payload as one object |
 | `HelixLambdaEscape.scala` *(planned)* | Compiler | Escape check ensuring no stack-allocated `Op.Lambda` escapes across a `suspend` or `boundary` call under `delimcc_oneshot` |
