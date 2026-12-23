@@ -458,6 +458,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 &heap->youngCardCursor, &cur, scanEnd, memory_order_relaxed,
                 memory_order_relaxed)) {
             localStallSpins++;
+            Helix_CpuPause();
             continue;
         }
 
@@ -1768,6 +1769,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     if (csetCount == 0) {
         // Nothing eligible to evacuate in Young.
+        atomic_fetch_add_explicit(&heap->consecutiveYoungSkips, 1U,
+                                  memory_order_relaxed);
         atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
                               memory_order_release);
         HelixWorkQueue_Clear(&heap->youngWorkQueue);
@@ -1801,17 +1804,27 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         return false;
     }
 
-    if (growableR == 0U && toSpaceBudgetCap > reserveR &&
-        ewmaSurvForReserve >= 0.15) {
-        // Derive active To-Space protection from current EWMA survival (not
-        // sticky startup peakSurv) so low-survival steady-state workloads on
-        // 8-12 GB heaps experience zero mutator throttling while high-survival
-        // bursts protect committed To-Space from concurrent exhaustion.
-        double exactNeed = (double)csetCount * ewmaSurvForReserve * 1.25;
+    atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
+                          memory_order_relaxed);
+
+    if (growableR == 0U && toSpaceBudgetCap > reserveR) {
+        // Protect committed To-Space across ALL survival regimes on fixed-cap
+        // heaps (not only >= 15%): low-survival cycles with large csetCount
+        // (e.g. 227 regions at 11% EWMA) still exceed `reserveR` on modest
+        // spikes, while 8-12 GB heaps stay below `reserveR` (zero throttling).
+        double minResSurv = atomic_load_explicit(&heap->youngGcCount,
+                                                 memory_order_relaxed) == 0ULL
+                                ? 0.25
+                                : 0.10;
+        double resSurv =
+            ewmaSurvForReserve > minResSurv ? ewmaSurvForReserve : minResSurv;
+        double exactNeed = (double)csetCount * resSurv * 1.35;
         uint32_t ceilNeed = (uint32_t)exactNeed;
         if ((double)ceilNeed < exactNeed)
             ceilNeed++;
-        uint32_t neededReserve = ceilNeed + 4U;
+        uint32_t neededReserve = ceilNeed + 5U;
         if (neededReserve > toSpaceBudgetCap)
             neededReserve = toSpaceBudgetCap;
         if (neededReserve > freeNow)
@@ -2294,11 +2307,11 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
         // When all known Young regions are pinned:
         // - With growth headroom, let heap expansion add fresh regions (which
         //   also resets `lastYoungPinnedRegions` so unpinned regions re-probe).
-        // - Past headroom and outside Old GC, allow Young GC to either reclaim
-        //   unpinned regions or tenure persistently pinned Young in-place.
-        // - Past headroom during Old GC (in-place tenuring disabled), avoid
-        //   spinning csetCount=0 STWs on every allocation.
-        return !hasGrowthHeadroom &&
+        // - Past headroom and outside Old GC, allow at most one probe before
+        //   escalating to Old GC (eliminating csetCount=0 STW spin storms).
+        return atomic_load_explicit(&heap->consecutiveYoungSkips,
+                                    memory_order_relaxed) == 0U &&
+               !hasGrowthHeadroom &&
                !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
     }
 

@@ -572,6 +572,14 @@ static void rescuePinnedCSetSlotVisitor(HelixHeap *heap,
     if (targetR >= HelixHeap_CommittedRegions(heap))
         return;
     if (heap->csetTable[targetR] == ctx->csetTag) {
+        // Materialize target Young CSet region bitmap once (O(1) amortized) so
+        // `HelixHeap_IsValidObjectStart` becomes a single bit lookup instead of
+        // an O(TLAB_SIZE) linear walk across emergency-pinned CSet regions.
+        if (UNLIKELY(atomic_load_explicit(&heap->regions[targetR].bitmapState,
+                                          memory_order_acquire) !=
+                     HELIX_BM_FULL)) {
+            HelixHeap_EnsureRegionBitmapMaterialized(heap, targetR);
+        }
         if (!HelixHeap_IsValidObjectStart(heap, (const Object *)val)) {
             return;
         }
@@ -1093,6 +1101,28 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     if (effectiveOldTrigger > committed)
         effectiveOldTrigger = committed;
     bool needOld = oldR >= effectiveOldTrigger;
+    // If all Young regions are pinned (zero evacuable Young) and free space is
+    // exhausted near max heap (`consecutiveYoungSkips > 0`), escalate to Old GC
+    // at most once per completed Old cycle so promoted Old garbage is reclaimed
+    // without spinning Young STWs or thrashing Old GC on all-live pinned heaps.
+    if (!needOld && !needYoung &&
+        freeR <= HelixHeap_MinFreeReserveForCommitted(heap, committed) + 2U &&
+        committed >= ((heap->maxRegions * 3U) / 4U) &&
+        atomic_load_explicit(&heap->consecutiveYoungSkips,
+                             memory_order_relaxed) > 0U &&
+        oldR > 0U &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+        uint64_t curOldCnt =
+            atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+        uint64_t prevEscalated = atomic_load_explicit(
+            &heap->lastOldGcCountOnYoungSkip, memory_order_relaxed);
+        if (prevEscalated != curOldCnt &&
+            atomic_compare_exchange_strong_explicit(
+                &heap->lastOldGcCountOnYoungSkip, &prevEscalated, curOldCnt,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            needOld = true;
+        }
+    }
 
     if (!needYoung && !needOld)
         return;

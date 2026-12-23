@@ -11475,6 +11475,284 @@ test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
            "totalFreeHeadroom==0 guard, <=32M 1-stripe OK)\n");
 }
 
+// =============================================================================
+// Test 50: Zeroed BlobArray Non-Pinning, Non-Vacuous Raw-Ptr Conservative Pin,
+//          Rescue Bitmap Materialization, Low-Survival Reserve & Skip
+//          Escalation
+// =============================================================================
+static _Atomic(uintptr_t) test50OldBlobRoot = 0;
+
+static NOINLINE uintptr_t
+test50CreateYoungNodeAndPinnedBlob(uintptr_t xorMask, ArrayHeader **outBlob) {
+    TestNode *target = allocNode(500101ULL);
+    uintptr_t origAddr = (uintptr_t)target;
+    ArrayHeader *blob =
+        (ArrayHeader *)scalanative_GC_alloc_array(blobArrayRtti, 64, 1);
+    ((uintptr_t *)(blob + 1))[0] = origAddr;
+    *outBlob = blob;
+    return origAddr ^ xorMask;
+}
+
+static NOINLINE void test50AllocZeroedBlobsAndEden(int count) {
+    for (int i = 0; i < count; i++) {
+        (void)allocNode(500200ULL + (uint64_t)i);
+        // Zero-initialized BlobArray (no back-pointer into Eden): must NOT pin
+        // Eden regions during Young GC.
+        (void)scalanative_GC_alloc_array(blobArrayRtti, 64, 1);
+        (void)scalanative_GC_alloc_array(byteArrayRtti, 2048, 1);
+    }
+}
+
+static NOINLINE void
+test_zeroed_blob_rescue_materialize_reserve_and_skip_escalation(void) {
+    printf("[Test 50] Zeroed BlobArray Non-Pinning, Rescue Materialize, "
+           "Low-Surv Reserve & Skip Escalation...\n");
+    scalanative_GC_add_roots(&test50OldBlobRoot, &test50OldBlobRoot + 1);
+    (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    // 1. Non-vacuous zeroed-BlobArray non-pinning: quiesce background GC during
+    //    the allocation burst so all ~21 Young regions (~5.3 MB at 256 KB
+    //    region size) accumulate in Eden, then run a single synchronous Young
+    //    GC. If zeroed BlobArrays wrongly pinned Eden, ~20+ Eden regions would
+    //    be tenured to Old; verify Old grows by <= 1 region (for the pinned
+    //    BlobArray pool itself) and Young regions are actually reclaimed.
+    quiesceBgGcBegin();
+    uint32_t baseOldR =
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_acquire);
+    test50AllocZeroedBlobsAndEden(2048);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uint32_t youngBeforeZeroed =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    assert(youngBeforeZeroed >= 10U);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    bool ranZeroedYgc = HelixCollector_CollectYoung(&helixHeap, true);
+    assert(ranZeroedYgc);
+    quiesceBgGcBegin();
+    uint32_t youngAfterZeroed =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    uint32_t oldAfterZeroed =
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_acquire);
+    quiesceBgGcEnd();
+    assert(youngAfterZeroed < youngBeforeZeroed);
+    assert(oldAfterZeroed <= baseOldR + 1U);
+
+    // 2. Non-vacuous conservative-pin soundness: store original Young address
+    //    XOR-masked in an off-stack heap buffer so conservative stack scanning
+    //    cannot pin `target`'s region; ONLY `pinBlob` (in Old specialObjects)
+    //    pins it. Also allocate unpinned dead Eden so Young GC must execute
+    //    (csetCount >= 1). Verify (a) Young GC actually ran, (b) target's
+    //    region was NOT reclaimed and target header was NOT forwarded, and (c)
+    //    after allocating 1 MB of post-GC Eden churn to overwrite any freed
+    //    regions, `target` is still intact at the exact original address!
+    quiesceBgGcBegin();
+    const uintptr_t xorMask = (uintptr_t)0xA5A55A5AF0F00F0FULL;
+    uintptr_t *maskedBox = (uintptr_t *)calloc(1, sizeof(uintptr_t));
+    assert(maskedBox != NULL);
+    ArrayHeader *pinBlob = NULL;
+    maskedBox[0] = test50CreateYoungNodeAndPinnedBlob(xorMask, &pinBlob);
+    helixStoreRef(&test50OldBlobRoot, pinBlob);
+    pinBlob = NULL;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    // Unpinned Eden churn ensures Young GC has evacuable CSet regions.
+    test50AllocZeroedBlobsAndEden(128);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    quiesceBgGcEnd();
+    scrubStackFrame();
+    bool ranPinYgc = HelixCollector_CollectYoung(&helixHeap, true);
+    assert(ranPinYgc);
+
+    ArrayHeader *survBlob = (ArrayHeader *)helixLoadRef(&test50OldBlobRoot);
+    assert(survBlob != NULL);
+    uintptr_t expectedAddr = maskedBox[0] ^ xorMask;
+    uintptr_t storedAddr = ((uintptr_t *)(survBlob + 1))[0];
+    assert(storedAddr == expectedAddr);
+    uint32_t targetRIdx = HelixHeap_RegionIndex(&helixHeap, storedAddr);
+    HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[targetRIdx].state, memory_order_acquire);
+    assert(!HelixRegion_IsInactiveState(targetSt));
+    uintptr_t targetHdr = *(uintptr_t *)storedAddr;
+    assert((targetHdr & 3U) != 3U);
+    // Overwrite any reclaimed regions with fresh Young churn before verifying.
+    test50AllocZeroedBlobsAndEden(512);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    verifyNode((TestNode *)storedAddr, 500101ULL);
+    // Clearing wrapper->obj = NULL releases the conservative back-pointer so
+    // subsequent Young GCs can reclaim the Young region.
+    ((uintptr_t *)(survBlob + 1))[0] = 0U;
+    free(maskedBox);
+    atomic_store_explicit(&test50OldBlobRoot, 0U, memory_order_release);
+
+    // 3. Rescue bitmap materialization (`rescuePinnedCSetSlotVisitor`) with
+    //    negative control: pin region A (holding pointer into unmaterialized
+    //    Young CSet region B) alongside unreferenced unmaterialized Young CSet
+    //    region C; verify region B is materialized to HELIX_BM_FULL and pinned
+    //    while unreferenced region C stays unmaterialized and unpinned.
+    quiesceBgGcBegin();
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *regCObj = allocNode(500300ULL);
+    uint32_t regCId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regCObj);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *regBObj = allocNode(500301ULL);
+    uint32_t regBId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regBObj);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *regAObj = allocNode(500302ULL);
+    uint32_t regAId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)regAObj);
+    assert(regAId != regBId && regAId != regCId && regBId != regCId);
+    helixStoreRef((_Atomic(uintptr_t) *)&regAObj->next, regBObj);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    assert(atomic_load_explicit(&helixHeap.regions[regBId].bitmapState,
+                                memory_order_acquire) != HELIX_BM_FULL);
+    assert(atomic_load_explicit(&helixHeap.regions[regCId].bitmapState,
+                                memory_order_acquire) != HELIX_BM_FULL);
+
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regAId],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regBId],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regCId],
+                          HELIX_CSET_YOUNG, memory_order_release);
+    HelixRegion_SetCyclePinMask(&helixHeap.regions[regAId],
+                                HELIX_CYCLE_PIN_YOUNG);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[regBId],
+                                  HELIX_CYCLE_PIN_YOUNG);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[regCId],
+                                  HELIX_CYCLE_PIN_YOUNG);
+    uint32_t rescueIds[3] = {regAId, regBId, regCId};
+    helix_rescuePinnedCSetRegionsSTW(&helixHeap, HELIX_CSET_YOUNG, rescueIds,
+                                     3U);
+    assert(atomic_load_explicit(&helixHeap.regions[regBId].bitmapState,
+                                memory_order_acquire) == HELIX_BM_FULL);
+    assert(HelixRegion_IsPinnedForDomain(&helixHeap.regions[regBId],
+                                         HELIX_CYCLE_PIN_YOUNG));
+    assert(atomic_load_explicit(&helixHeap.regions[regCId].bitmapState,
+                                memory_order_acquire) != HELIX_BM_FULL);
+    assert(!HelixRegion_IsPinnedForDomain(&helixHeap.regions[regCId],
+                                          HELIX_CYCLE_PIN_YOUNG));
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regAId],
+                          HELIX_CSET_NONE, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regBId],
+                          HELIX_CSET_NONE, memory_order_release);
+    atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[regCId],
+                          HELIX_CSET_NONE, memory_order_release);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[regAId],
+                                  HELIX_CYCLE_PIN_YOUNG);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[regBId],
+                                  HELIX_CYCLE_PIN_YOUNG);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[regCId],
+                                  HELIX_CYCLE_PIN_YOUNG);
+
+    // 4. `consecutiveYoungSkips` spin-storm suppression AND recovery/escalation
+    //    boundaries:
+    //    (a) skips==0 with all Young pinned & tight headroom -> probes once.
+    //    (b) skips==1 with all Young pinned & tight headroom -> suppresses.
+    //    (c) skips==1 once an unpinned Young region appears (youngR > pinned)
+    //        -> immediately re-triggers Young GC without waiting for Old GC.
+    //    (d) `HelixCollector_CheckTriggers` escalates to Old GC at most once
+    //        per `oldGcCount` epoch when skips > 0 & committed >= 3/4 max, and
+    //        re-arms once `oldGcCount` advances.
+    uint32_t resAtMax =
+        HelixHeap_MinFreeReserveForCommitted(&helixHeap, helixHeap.maxRegions);
+    atomic_store_explicit(&helixHeap.lastYoungPinnedRegions, 4U,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.consecutiveYoungSkips, 0U,
+                          memory_order_release);
+    bool firstProbe = helix_shouldTriggerYoungGC(
+        &helixHeap, helixHeap.maxRegions, 4U, resAtMax + 1U);
+    assert(firstProbe);
+    atomic_store_explicit(&helixHeap.consecutiveYoungSkips, 1U,
+                          memory_order_release);
+    bool suppressedSpin = helix_shouldTriggerYoungGC(
+        &helixHeap, helixHeap.maxRegions, 4U, resAtMax + 1U);
+    assert(!suppressedSpin);
+    // Once a new unpinned Young region is allocated (`evacuableYoungR == 1`),
+    // Young GC triggers immediately even while `consecutiveYoungSkips > 0`.
+    bool unpinnedResume = helix_shouldTriggerYoungGC(
+        &helixHeap, helixHeap.maxRegions, 5U, resAtMax + 1U);
+    assert(unpinnedResume);
+
+    // Verify once-per-epoch Old GC escalation via
+    // `HelixCollector_CheckTriggers` while `gcCycleLock` is held by
+    // `quiesceBgGcBegin()` (preventing real Old GC execution during the probe).
+    uint32_t savedComm = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t savedFree =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+    uint32_t savedYoung =
+        atomic_load_explicit(&helixHeap.youngRegionCount, memory_order_acquire);
+    uint32_t savedOld =
+        atomic_load_explicit(&helixHeap.oldRegionCount, memory_order_acquire);
+    uint64_t curOldEpoch =
+        atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.committedRegions, helixHeap.maxRegions,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.freeRegionCount, resAtMax + 1U,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.youngRegionCount, 4U,
+                          memory_order_release);
+    // Keep oldR == 1 (well below normal Old trigger) so only skip-escalation
+    // can fire.
+    atomic_store_explicit(&helixHeap.oldRegionCount, 1U, memory_order_release);
+    atomic_store_explicit(&helixHeap.lastOldGcCountOnYoungSkip, UINT64_MAX,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    HelixCollector_CheckTriggers(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.lastOldGcCountOnYoungSkip,
+                                memory_order_acquire) == curOldEpoch);
+    // Second trigger check in the same `oldGcCount` epoch must NOT re-escalate.
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    HelixCollector_CheckTriggers(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.bgRequestOld,
+                                memory_order_acquire) == false);
+    assert(atomic_load_explicit(&helixHeap.lastOldGcCountOnYoungSkip,
+                                memory_order_acquire) == curOldEpoch);
+    // Advancing `oldGcCount` re-arms escalation for the next Old epoch.
+    atomic_store_explicit(&helixHeap.oldGcCount, curOldEpoch + 1ULL,
+                          memory_order_release);
+    HelixCollector_CheckTriggers(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.lastOldGcCountOnYoungSkip,
+                                memory_order_acquire) == curOldEpoch + 1ULL);
+    // Restore heap counters cleanly before unquiescing.
+    atomic_store_explicit(&helixHeap.oldGcCount, curOldEpoch,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.committedRegions, savedComm,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.freeRegionCount, savedFree,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.youngRegionCount, savedYoung,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldRegionCount, savedOld,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.consecutiveYoungSkips, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.lastOldGcCountOnYoungSkip, UINT64_MAX,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.lastYoungPinnedRegions, 0U,
+                          memory_order_release);
+    quiesceBgGcEnd();
+
+    scalanative_GC_remove_roots(&test50OldBlobRoot, &test50OldBlobRoot + 1);
+    scrubStackFrame();
+    (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (zeroed BlobArray non-pinning, XOR-masked raw-ptr pin "
+           "soundness, rescue bitmap materialization + neg-control, skip spin "
+           "suppression & once-per-epoch escalation OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128 regions)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -11562,6 +11840,7 @@ int main(void) {
     test_asymmetric_membarrier_safepoint_handshake();
     test_verified_evac_live_old_filter_and_fixed_cap_decay();
     test_round2_satb_corun_bridge_full_oom_and_compact_pacing();
+    test_zeroed_blob_rescue_materialize_reserve_and_skip_escalation();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

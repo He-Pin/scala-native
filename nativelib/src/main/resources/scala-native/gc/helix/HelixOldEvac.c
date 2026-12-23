@@ -467,6 +467,7 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
                 &heap->oldPhase4Cursor, &cur, sliceEnd, memory_order_relaxed,
                 memory_order_relaxed)) {
             localCasRetries++;
+            Helix_CpuPause();
             continue;
         }
         localCardsScanned += (uint64_t)(sliceEnd - cur);
@@ -684,7 +685,7 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap) {
 // `youngGcBlocked` holds Young GC until the merge finishes.
 void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     size_t totalCards = heap->taskLimit;
-    const size_t batch = totalCards >= 65536U ? 8192U : 1024U;
+    const size_t batch = totalCards >= 262144U ? 4096U : 1024U;
     uint8_t *drainCards = heap->oldGroupDrainCards;
     uint8_t *snapCards = heap->oldGroupCardSnapshot;
     uint8_t *deltaSnapCards = heap->oldGroupDeltaSnap;
@@ -1673,7 +1674,28 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     helix_waitYoungGcIdle(heap, callerIsMutator);
     HelixHeap_TryShrinkTail(heap);
     helix_updateOldTriggerAfterMajorGC(heap, true);
-    atomic_fetch_add_explicit(&heap->oldGcCount, 1, memory_order_release);
+    uint64_t nextOldCount = atomic_fetch_add_explicit(&heap->oldGcCount, 1ULL,
+                                                      memory_order_release) +
+                            1ULL;
+    // Serialize escalation-bookkeeping updates under `regionLock` against
+    // concurrent `tryGrowLocked` resets (Young GC is already excluded by
+    // `youngGcBlocked == true` + `helix_waitYoungGcIdle`, and `CheckTriggers`
+    // escalation is gated on `!oldGcActive (acquire)` published below).
+    mutex_lock(&heap->regionLock);
+    if (emptyReclaimed + groupReclaimedTotal > 0U) {
+        atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
+                              memory_order_relaxed);
+    } else if (atomic_load_explicit(&heap->consecutiveYoungSkips,
+                                    memory_order_relaxed) > 0U) {
+        // Old GC reclaimed 0 regions while all Young regions were pinned:
+        // suppress immediate repeat escalation until free space / Young
+        // changes.
+        atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, nextOldCount,
+                              memory_order_relaxed);
+    }
+    mutex_unlock(&heap->regionLock);
 
     atomic_store_explicit(&heap->lastAnyGcEndNs, endNs, memory_order_release);
     atomic_store_explicit(&heap->phase, HELIX_PHASE_IDLE, memory_order_release);

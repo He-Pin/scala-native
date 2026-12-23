@@ -103,6 +103,15 @@ private[scalanative] class Metadata(
   lazy val reflectiveProxies: nir.Defn.Const =
     ReflectiveProxyTable.defn(proxies)
 
+  /** Whole-program closed-world Helix GC barrier analysis, computed at most
+   *  once per build and shared read-only across all parallel codegen units.
+   */
+  lazy val helixLoweringAnalysis: HelixLoweringAnalysis =
+    HelixLoweringAnalysis.analyze(
+      Lower.shouldGenerateStackOverflowChecks(_)(this),
+      Lower.shouldGenerateGCYieldPoints(_)(this)
+    )(this)
+
   /** Superclasses of the class from the root, then the class itself */
   def lineage(cls: Class): Vector[Class] = lineages(cls)
 

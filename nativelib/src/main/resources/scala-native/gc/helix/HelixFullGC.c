@@ -1029,6 +1029,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->oldReclaimedEver, true, memory_order_release);
     atomic_store_explicit(&heap->oldLiveBitmapValid, true,
                           memory_order_release);
+    atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->bgRequestOld, false, memory_order_release);
 

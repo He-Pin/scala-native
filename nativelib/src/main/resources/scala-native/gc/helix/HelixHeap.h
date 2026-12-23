@@ -337,6 +337,12 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngGcCount;
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
+    // Consecutive `csetCount == 0` Young GC skips (prevents spin storms when
+    // all Young regions are pinned and free headroom is tight) plus the Old GC
+    // count at which Old escalation last fired (bounds escalation to at most
+    // one unproductive Old cycle on all-live pinned heaps).
+    _Atomic(uint32_t) consecutiveYoungSkips;
+    atomic_uint_fast64_t lastOldGcCountOnYoungSkip;
     atomic_uint_fast64_t coRunYoungDuringOldMarkCount;
     atomic_uint_fast64_t preemptYoungDuringOldPhase4Count;
     // Telemetry for Phase 4 Delta-to-RSet Demotion: delta-dirty cards scanned

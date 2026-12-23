@@ -927,6 +927,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngGcCount, 0);
     atomic_init(&heap->oldGcCount, 0);
     atomic_init(&heap->fullGcCount, 0);
+    atomic_init(&heap->consecutiveYoungSkips, 0U);
+    atomic_init(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX);
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
     atomic_init(&heap->stalledMutators, 0);
@@ -1328,6 +1330,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixHeap_ResetSurvivorAgeSlots(heap);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
+                          memory_order_relaxed);
     heap->recycledGapCount = 0U;
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
@@ -1450,6 +1456,10 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
     if (!atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
         atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                               memory_order_release);
+        atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
+                              memory_order_relaxed);
     }
     if (outAdded != NULL)
         *outAdded = add;

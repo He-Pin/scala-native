@@ -763,15 +763,16 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     }
     case HELIX_TASK_OLD_MERGE_CARDS: {
         // Roofline-calibrated pure DRAM-bandwidth phase (3B/card SIMD scan):
-        // 32,768 cards (16 MiB heap) per worker, capped at 16 threads where
-        // DRAM bandwidth saturates on server hardware. On <= 64 MiB heaps
-        // (<= 131,072 cards = 384 KiB sequential read = ~13 us on 1 core),
-        // stay single-threaded to avoid 25 us condvar wakeup overhead & skew.
-        if (workUnits <= 131072U) {
+        // 131,072 cards (64 MiB heap = 384 KiB read) per worker, capped at 16
+        // threads where DRAM bandwidth saturates on server hardware. On <= 128
+        // MiB heaps (<= 262,144 cards = 768 KiB sequential SIMD = ~25 us on 1
+        // core), stay single-threaded to avoid OS condvar wakeup overhead &
+        // heterogeneous P/E-core skew.
+        if (workUnits <= 262144U) {
             return 1;
         }
         int t = clampUsefulThreads(
-            workUnits > 0U ? ((workUnits + 32767U) / 32768U) : 1U);
+            workUnits > 0U ? ((workUnits + 131071U) / 131072U) : 1U);
         return t > 16 ? 16 : t;
     }
     case HELIX_TASK_OLD_DRAIN_LVB_COPIES: {

@@ -33,6 +33,58 @@ private[scalanative] object Lower {
     defn => impl.onDefn(defn).asInstanceOf[nir.Defn.Define]
   }
 
+  private[codegen] def shouldGenerateStackOverflowChecks(
+      defn: nir.Defn.Define
+  )(implicit meta: Metadata): Boolean = {
+    if (!defn.name.sig.isMethod) false
+    else {
+      val owner = defn.name.top
+      val ownerName = defn.name.top.id
+      // Ignore list for methods that are performance critical
+      val shouldSkip =
+        owner == nir.Rt.Object.name ||
+          owner == nir.Rt.String.name ||
+          ownerName.startsWith("scala.scalanative.runtime.package") ||
+          ownerName.startsWith("scala.scalanative.runtime.monitor.") ||
+          ownerName.startsWith("scala.scalanative.unsafe.") ||
+          ownerName.startsWith("java.lang.") && {
+            ownerName == "java.lang.StringBuilder" ||
+            ownerName == "java.lang.AbstractStringBuilder" ||
+            ownerName == "java.lang.System$"
+          }
+      !shouldSkip && meta.analysis.references.isSelfRecursive(defn.name)
+    }
+  }
+
+  private[codegen] def shouldGenerateGCYieldPoints(
+      defn: nir.Defn.Define
+  )(implicit meta: Metadata): Boolean = {
+    import scalanative.build.GC._
+    val supportedGC = meta.config.gc match {
+      case Immix | Commix | Helix => true
+      case _                      => false
+    }
+    if (!meta.platform.isMultithreadingEnabled || !supportedGC) false
+    else {
+      defn.name match {
+        case Extern("ScalaNativeInit" | "main") => false
+        case _                                  =>
+          val sig = defn.name.sig
+          def mayContainLoops =
+            defn.insts.exists {
+              case nir.Inst.Jump(_: nir.Next.Label) => true
+              case _                                => false
+            }
+          !sig.isGenerated && (defn.insts.size > 4 || mayContainLoops) &&
+            !(meta.config.gc == Helix &&
+              HelixLoweringAnalysis.isStraightLineLeaf(
+                defn,
+                shouldGenerateStackOverflowChecks(defn)
+              ))
+      }
+    }
+  }
+
   private final class Impl(implicit meta: Metadata, logger: build.Logger) extends nir.Transform {
     import meta._
     import meta.layouts.{ArrayHeader, ClassRtti, ITable, Rtti}
@@ -72,13 +124,8 @@ private[scalanative] object Lower {
     private implicit val intrinsicMethods: util.ScopedVar[mutable.Map[nir.Local, IntrinsicCall]] = new util.ScopedVar()
     private val generateLocalVariables =
       meta.config.sourceLevelDebuggingConfig.generateLocalVariables
-    private lazy val helixProgramAnalysis: HelixLoweringAnalysis =
-      HelixLoweringAnalysis.analyze(
-        shouldGenerateStackOverflowChecks,
-        shouldGenerateGCYieldPoints(_)
-      )
     private val helixLowering =
-      new HelixLowering(meta, () => helixProgramAnalysis, generateLocalVariables)
+      new HelixLowering(meta, () => meta.helixLoweringAnalysis, generateLocalVariables)
 
     /* A copy has the type of the value it copies, which lowering can make less
      * precise than the type the value had in the sources: a string constant
@@ -352,7 +399,7 @@ private[scalanative] object Lower {
       // a global count of the threads that have a pending overflow or a guard
       // to protect again, and call into C only when it is non-zero. Emitted
       // after the stack slots so that their allocas stay in the entry block.
-      if (shouldGenerateStackOverflowChecks(defn)) {
+      if (Lower.shouldGenerateStackOverflowChecks(defn)) {
         // Explicit position and scope: an implicit ScopeId here would be
         // ambiguous with `lastScopeId` below on Scala 2.
         val pos = defn.pos
@@ -1131,39 +1178,20 @@ private[scalanative] object Lower {
       buf.let(n, nir.Op.Comp(comp, ty, left, right), unwind)
     }
 
-    private def shouldGenerateStackOverflowChecks(defn: nir.Defn.Define): Boolean = {
-      if (!defn.name.sig.isMethod) false
-      else {
-        val owner = defn.name.top
-        val ownerName = defn.name.top.id
-        // Ignore list for methods that are performance critical
-        val shouldSkip =
-          owner == nir.Rt.Object.name ||
-            owner == nir.Rt.String.name ||
-            ownerName.startsWith("scala.scalanative.runtime.package") ||
-            ownerName.startsWith("scala.scalanative.runtime.monitor.") ||
-            ownerName.startsWith("scala.scalanative.unsafe.") ||
-            ownerName.startsWith("java.lang.") && {
-              ownerName == "java.lang.StringBuilder" ||
-              ownerName == "java.lang.AbstractStringBuilder" ||
-              ownerName == "java.lang.System$"
-            }
-        !shouldSkip && meta.analysis.references.isSelfRecursive(defn.name)
-      }
-    }
-
-    // Cached function
+    // Per-Impl 1-entry cache (each Lower.Impl is single-threaded per codegen
+    // unit); short-circuits before touching cache state when yield points are
+    // disabled for this GC/threading mode.
     private object shouldGenerateGCYieldPoints {
-      import scalanative.build.GC._
+      private val usesGCYieldPoints: Boolean = {
+        import scalanative.build.GC._
+        val supportedGC = meta.config.gc match {
+          case Immix | Commix | Helix => true
+          case _                      => false
+        }
+        platform.isMultithreadingEnabled && supportedGC
+      }
       private var lastDefn: nir.Defn.Define = _
       private var lastResult: Boolean = false
-
-      private val supportedGC = meta.config.gc match {
-        case Immix | Commix | Helix => true
-        case _                      => false
-      }
-      private val multithreadingEnabled = meta.platform.isMultithreadingEnabled
-      private val usesGCYieldPoints = multithreadingEnabled && supportedGC
 
       def apply(defn: nir.Defn.Define): Boolean = {
         // Bootstrap can reject entry on an OS thread with no mutator or trap
@@ -1173,23 +1201,7 @@ private[scalanative] object Lower {
         else if (defn eq lastDefn) lastResult
         else {
           lastDefn = defn
-          val nir.Global.Member(_, sig) = defn.name
-          lastResult = defn.name match {
-            case Extern("ScalaNativeInit" | "main") => false
-            case _                                  =>
-              // Exclude accessors and generated methods
-              def mayContainLoops =
-                defn.insts.exists {
-                  case nir.Inst.Jump(_: nir.Next.Label) => true
-                  case _                                => false
-                }
-              !sig.isGenerated && (defn.insts.size > 4 || mayContainLoops) &&
-                !(meta.config.gc == Helix &&
-                  HelixLoweringAnalysis.isStraightLineLeaf(
-                    defn,
-                    shouldGenerateStackOverflowChecks(defn)
-                  ))
-          }
+          lastResult = Lower.shouldGenerateGCYieldPoints(defn)
           lastResult
         }
       }
