@@ -116,6 +116,16 @@ typedef void (*ReferenceMapSlotVisitor)(void *slotPtr,
                                         void *ctx);
 
 /*
+ * Optional batched direct-root visitor callback.
+ * Receives validated slot pointers in contiguous order without a per-slot
+ * indirect trampoline.
+ */
+typedef void (*ReferenceMapSlotBatchVisitor)(void **const *slotPtrs,
+                                             size_t count,
+                                             bool isNarrow,
+                                             void *ctx);
+
+/*
  * Optional post-relocation observer for derived pointers.
  * In REFMAP_WALK_RELOCATE mode, *derivedSlotPtr has ALREADY been rewritten to
  * newBase + (oldDerived - oldBase) before this observer is invoked.
@@ -162,6 +172,19 @@ int ReferenceMap_WalkBounded(const uint8_t *table,
                              ReferenceMapSlotVisitor slotVisitor,
                              ReferenceMapDerivedObserver derivedObserver,
                              void *ctx);
+
+int ReferenceMap_WalkBoundedBatch(const uint8_t *table,
+                                  uint32_t tableSize,
+                                  uint32_t offset,
+                                  uintptr_t frameBase,
+                                  uint32_t frameSizeBytes,
+                                  void *const *regSaveAddrs,
+                                  uint32_t regSaveCount,
+                                  ReferenceMapWalkMode mode,
+                                  ReferenceMapSlotBatchVisitor batchVisitor,
+                                  ReferenceMapSlotVisitor slotVisitor,
+                                  ReferenceMapDerivedObserver derivedObserver,
+                                  void *ctx);
 
 #ifdef __cplusplus
 }

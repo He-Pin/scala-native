@@ -13,6 +13,7 @@
 
 #define REFMAP_DIRECT_CACHE_CAP (64U)
 #define REFMAP_FAST_RUN_CAP (16U)
+#define REFMAP_BATCH_CAP (32U)
 
 /* Pure unsigned ZigZag encoding/decoding — zero signed-shift UB. */
 static uint32_t zigzag_encode_i32(int32_t v) {
@@ -93,6 +94,13 @@ static inline int read_uvarint_canonical_fast(const uint8_t *buf,
     }
   }
   return read_uvarint_canonical(buf, size, pos, outVal);
+}
+
+/* Pure C11 SWAR check: true iff all 8 bytes at p are canonical 1-byte varints (0..127). */
+static inline bool refmap_swar_8_single_byte(const uint8_t *p) {
+  uint64_t word = 0ULL;
+  memcpy(&word, p, sizeof(word));
+  return (word & 0x8080808080808080ULL) == 0ULL;
 }
 
 static int add_i64_checked(int64_t a, int64_t b, int64_t *out) {
@@ -785,6 +793,7 @@ static int walk_internal_no_derived(const uint8_t *table,
                                     uint32_t frameSizeBytes,
                                     void *const *regSaveAddrs,
                                     uint32_t regSaveCount,
+                                    ReferenceMapSlotBatchVisitor batchVisitor,
                                     ReferenceMapSlotVisitor slotVisitor,
                                     void *ctx) {
   int64_t minSlot = INT32_MIN / slotStride;
@@ -797,15 +806,74 @@ static int walk_internal_no_derived(const uint8_t *table,
   int32_t fastStartOff[REFMAP_FAST_RUN_CAP];
   uint32_t fastCount[REFMAP_FAST_RUN_CAP];
 
-  for (uint32_t i = 0U; i < runCount; ++i) {
+  uint32_t i = 0U;
+  /* SWAR fast path: validate 4 runs (8 single-byte canonical varints) at once. */
+  while (i + 4U <= runCount && (tableSize - pos) >= 8U &&
+         refmap_swar_8_single_byte(table + pos)) {
+    const uint8_t *p8 = table + pos;
+    pos += 8U;
+    for (uint32_t u = 0U; u < 4U; ++u) {
+      uint32_t rawGap = (uint32_t)p8[u * 2U];
+      uint32_t cntMinus1 = (uint32_t)p8[u * 2U + 1U];
+      uint32_t cnt = cntMinus1 + 1U;
+      directStackCount64 += (uint64_t)cnt;
+      if (directStackCount64 > (uint64_t)REFMAP_MAX_SLOTS) {
+        return REFMAP_ERR_LIMIT;
+      }
+      uint32_t runIdx = i + u;
+      if (runIdx == 0U) {
+        cursor = (int64_t)zigzag_decode_i32(rawGap);
+      } else {
+        int rc = add_i64_checked(cursor, (int64_t)rawGap + 1, &cursor);
+        if (rc != REFMAP_OK) return rc;
+      }
+      int64_t nextCursor = 0;
+      int rc = add_i64_checked(cursor, (int64_t)cnt, &nextCursor);
+      if (rc != REFMAP_OK) return rc;
+      int64_t lastSlot = nextCursor - 1;
+      if (cursor < minSlot || lastSlot > maxSlot) {
+        return REFMAP_ERR_OVERFLOW;
+      }
+      int32_t startOff = (int32_t)(cursor * slotStride);
+      int32_t lastOff = (int32_t)(lastSlot * slotStride);
+      if (hasFrameBound) {
+        rc = check_frame_bounds(startOff, slotWidth, frameSizeBytes);
+        if (rc != REFMAP_OK) return rc;
+        rc = check_frame_bounds(lastOff, slotWidth, frameSizeBytes);
+        if (rc != REFMAP_OK) return rc;
+      } else {
+        uintptr_t tmpAddr = 0U;
+        rc = offset_ptr_bytes_checked(frameBase, startOff, slotWidth, &tmpAddr);
+        if (rc != REFMAP_OK) return rc;
+        rc = offset_ptr_bytes_checked(frameBase, lastOff, slotWidth, &tmpAddr);
+        if (rc != REFMAP_OK) return rc;
+      }
+      if (useFastRuns) {
+        fastStartOff[runIdx] = startOff;
+        fastCount[runIdx] = cnt;
+      }
+      cursor = nextCursor;
+    }
+    i += 4U;
+  }
+
+  for (; i < runCount; ++i) {
     uint32_t rawGap = 0U;
     uint32_t cntMinus1 = 0U;
-    int rc = read_uvarint_canonical_fast(table, tableSize, &pos, &rawGap);
-    if (rc != REFMAP_OK) return rc;
-    rc = read_uvarint_canonical_fast(table, tableSize, &pos, &cntMinus1);
-    if (rc != REFMAP_OK) return rc;
-    if (cntMinus1 >= REFMAP_MAX_SLOTS) {
-      return REFMAP_ERR_LIMIT;
+    int rc = REFMAP_OK;
+    if ((tableSize - pos) >= 2U &&
+        ((table[pos] | table[pos + 1U]) & 0x80U) == 0U) {
+      rawGap = (uint32_t)table[pos];
+      cntMinus1 = (uint32_t)table[pos + 1U];
+      pos += 2U;
+    } else {
+      rc = read_uvarint_canonical_fast(table, tableSize, &pos, &rawGap);
+      if (rc != REFMAP_OK) return rc;
+      rc = read_uvarint_canonical_fast(table, tableSize, &pos, &cntMinus1);
+      if (rc != REFMAP_OK) return rc;
+      if (cntMinus1 >= REFMAP_MAX_SLOTS) {
+        return REFMAP_ERR_LIMIT;
+      }
     }
     uint32_t cnt = cntMinus1 + 1U;
     directStackCount64 += (uint64_t)cnt;
@@ -859,11 +927,76 @@ static int walk_internal_no_derived(const uint8_t *table,
     if (rc != REFMAP_OK) return rc;
   }
 
-  if (slotVisitor != NULL) {
+  if (batchVisitor != NULL) {
+    void **batch[REFMAP_BATCH_CAP];
+    size_t batchLen = 0U;
     if (useFastRuns) {
-      for (uint32_t i = 0U; i < runCount; ++i) {
-        int32_t byteOff = fastStartOff[i];
-        uint32_t cnt = fastCount[i];
+      for (uint32_t r = 0U; r < runCount; ++r) {
+        uint32_t cnt = fastCount[r];
+        uintptr_t addr = offset_ptr_unchecked(frameBase, fastStartOff[r]);
+        if (cnt == 1U) {
+          batch[batchLen++] = (void **)addr;
+          if (batchLen == REFMAP_BATCH_CAP) {
+            batchVisitor(batch, batchLen, isNarrow, ctx);
+            batchLen = 0U;
+          }
+        } else {
+          for (uint32_t k = 0U; k < cnt; ++k) {
+            batch[batchLen++] = (void **)addr;
+            if (batchLen == REFMAP_BATCH_CAP) {
+              batchVisitor(batch, batchLen, isNarrow, ctx);
+              batchLen = 0U;
+            }
+            if (k + 1U < cnt) {
+              addr += (uintptr_t)slotWidth;
+            }
+          }
+        }
+      }
+    } else {
+      uint32_t rpos = runsStartPos;
+      cursor = 0;
+      for (uint32_t r = 0U; r < runCount; ++r) {
+        uint32_t rawGap = 0U, cntMinus1 = 0U;
+        (void)read_uvarint_canonical_fast(table, tableSize, &rpos, &rawGap);
+        (void)read_uvarint_canonical_fast(table, tableSize, &rpos, &cntMinus1);
+        cursor = (r == 0U) ? (int64_t)zigzag_decode_i32(rawGap)
+                           : (cursor + (int64_t)rawGap + 1);
+        uint32_t cnt = cntMinus1 + 1U;
+        int32_t byteOff = (int32_t)(cursor * slotStride);
+        uintptr_t addr = offset_ptr_unchecked(frameBase, byteOff);
+        for (uint32_t k = 0U; k < cnt; ++k) {
+          batch[batchLen++] = (void **)addr;
+          if (batchLen == REFMAP_BATCH_CAP) {
+            batchVisitor(batch, batchLen, isNarrow, ctx);
+            batchLen = 0U;
+          }
+          if (k + 1U < cnt) {
+            addr += (uintptr_t)slotWidth;
+          }
+        }
+        cursor += (int64_t)cnt;
+      }
+    }
+    if (hasRegs) {
+      /* Format invariant: hasRegs implies !isNarrow. */
+      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+        if ((directRegMask & (1U << r)) == 0U) continue;
+        batch[batchLen++] = (void **)regSaveAddrs[r];
+        if (batchLen == REFMAP_BATCH_CAP) {
+          batchVisitor(batch, batchLen, false, ctx);
+          batchLen = 0U;
+        }
+      }
+    }
+    if (batchLen > 0U) {
+      batchVisitor(batch, batchLen, isNarrow, ctx);
+    }
+  } else if (slotVisitor != NULL) {
+    if (useFastRuns) {
+      for (uint32_t r = 0U; r < runCount; ++r) {
+        int32_t byteOff = fastStartOff[r];
+        uint32_t cnt = fastCount[r];
         uintptr_t addr = offset_ptr_unchecked(frameBase, byteOff);
         if (cnt == 1U) {
           slotVisitor((void *)addr, byteOff, isNarrow, false, ctx);
@@ -880,11 +1013,11 @@ static int walk_internal_no_derived(const uint8_t *table,
     } else {
       uint32_t rpos = runsStartPos;
       cursor = 0;
-      for (uint32_t i = 0U; i < runCount; ++i) {
+      for (uint32_t r = 0U; r < runCount; ++r) {
         uint32_t rawGap = 0U, cntMinus1 = 0U;
         (void)read_uvarint_canonical_fast(table, tableSize, &rpos, &rawGap);
         (void)read_uvarint_canonical_fast(table, tableSize, &rpos, &cntMinus1);
-        cursor = (i == 0U) ? (int64_t)zigzag_decode_i32(rawGap)
+        cursor = (r == 0U) ? (int64_t)zigzag_decode_i32(rawGap)
                            : (cursor + (int64_t)rawGap + 1);
         uint32_t cnt = cntMinus1 + 1U;
         int32_t byteOff = (int32_t)(cursor * slotStride);
@@ -919,6 +1052,7 @@ static int walk_internal(const uint8_t *table,
                          void *const *regSaveAddrs,
                          uint32_t regSaveCount,
                          ReferenceMapWalkMode mode,
+                         ReferenceMapSlotBatchVisitor batchVisitor,
                          ReferenceMapSlotVisitor slotVisitor,
                          ReferenceMapDerivedObserver derivedObserver,
                          void *ctx) {
@@ -966,7 +1100,7 @@ static int walk_internal(const uint8_t *table,
 
   /* === Phase 0: zero-side-effect full validation === */
   uint32_t runCount = 0U;
-  int rc = read_uvarint_canonical(table, tableSize, &pos, &runCount);
+  int rc = read_uvarint_canonical_fast(table, tableSize, &pos, &runCount);
   if (rc != REFMAP_OK) return rc;
   if (runCount == 0U && !hasRegs) {
     return REFMAP_ERR_FORMAT;
@@ -979,7 +1113,7 @@ static int walk_internal(const uint8_t *table,
     return walk_internal_no_derived(
         table, tableSize, pos, runCount, isNarrow, hasRegs, slotStride,
         slotWidth, frameBase, hasFrameBound, frameSizeBytes, regSaveAddrs,
-        regSaveCount, slotVisitor, ctx);
+        regSaveCount, batchVisitor, slotVisitor, ctx);
   }
 
   uint32_t runsStartPos = pos;
@@ -1228,7 +1362,44 @@ static int walk_internal(const uint8_t *table,
   }
 
   /* === Phase 2: visit all direct roots D (stack + CSR regs) === */
-  if (slotVisitor != NULL) {
+  if (batchVisitor != NULL) {
+    void **batch[REFMAP_BATCH_CAP];
+    size_t batchLen = 0U;
+    uint32_t rpos = runsStartPos;
+    cursor = 0;
+    for (uint32_t i = 0U; i < runCount; ++i) {
+      uint32_t rawGap = 0U, cntMinus1 = 0U;
+      (void)read_uvarint_canonical_fast(table, tableSize, &rpos, &rawGap);
+      (void)read_uvarint_canonical_fast(table, tableSize, &rpos, &cntMinus1);
+      cursor = (i == 0U) ? (int64_t)zigzag_decode_i32(rawGap)
+                         : (cursor + (int64_t)rawGap + 1);
+      uint32_t cnt = cntMinus1 + 1U;
+      int32_t byteOff = (int32_t)(cursor * slotStride);
+      uintptr_t addr = offset_ptr_unchecked(frameBase, byteOff);
+      for (uint32_t k = 0U; k < cnt; ++k) {
+        batch[batchLen++] = (void **)addr;
+        if (batchLen == REFMAP_BATCH_CAP) {
+          batchVisitor(batch, batchLen, isNarrow, ctx);
+          batchLen = 0U;
+        }
+        if (k + 1U < cnt) {
+          addr += (uintptr_t)slotWidth;
+        }
+      }
+      cursor += (int64_t)cnt;
+    }
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      if ((directRegMask & (1U << r)) == 0U) continue;
+      batch[batchLen++] = (void **)regSaveAddrs[r];
+      if (batchLen == REFMAP_BATCH_CAP) {
+        batchVisitor(batch, batchLen, false, ctx);
+        batchLen = 0U;
+      }
+    }
+    if (batchLen > 0U) {
+      batchVisitor(batch, batchLen, isNarrow, ctx);
+    }
+  } else if (slotVisitor != NULL) {
     uint32_t rpos = runsStartPos;
     cursor = 0;
     for (uint32_t i = 0U; i < runCount; ++i) {
@@ -1333,7 +1504,7 @@ int ReferenceMap_Walk(const uint8_t *table,
                       ReferenceMapDerivedObserver derivedObserver,
                       void *ctx) {
   return walk_internal(table, tableSize, offset, frameBase, false, 0U,
-                       regSaveAddrs, regSaveCount, mode, slotVisitor,
+                       regSaveAddrs, regSaveCount, mode, NULL, slotVisitor,
                        derivedObserver, ctx);
 }
 
@@ -1349,8 +1520,25 @@ int ReferenceMap_WalkBounded(const uint8_t *table,
                              ReferenceMapDerivedObserver derivedObserver,
                              void *ctx) {
   return walk_internal(table, tableSize, offset, frameBase, true,
-                       frameSizeBytes, regSaveAddrs, regSaveCount, mode,
+                       frameSizeBytes, regSaveAddrs, regSaveCount, mode, NULL,
                        slotVisitor, derivedObserver, ctx);
+}
+
+int ReferenceMap_WalkBoundedBatch(const uint8_t *table,
+                                  uint32_t tableSize,
+                                  uint32_t offset,
+                                  uintptr_t frameBase,
+                                  uint32_t frameSizeBytes,
+                                  void *const *regSaveAddrs,
+                                  uint32_t regSaveCount,
+                                  ReferenceMapWalkMode mode,
+                                  ReferenceMapSlotBatchVisitor batchVisitor,
+                                  ReferenceMapSlotVisitor slotVisitor,
+                                  ReferenceMapDerivedObserver derivedObserver,
+                                  void *ctx) {
+  return walk_internal(table, tableSize, offset, frameBase, true,
+                       frameSizeBytes, regSaveAddrs, regSaveCount, mode,
+                       batchVisitor, slotVisitor, derivedObserver, ctx);
 }
 
 #else

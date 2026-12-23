@@ -283,6 +283,7 @@ static int walk_chain_frames(uintptr_t payloadBase,
                              StackFrameConservativeFallbackFn fallbackFn,
                              void *fallbackCtx,
                              ReferenceMapWalkMode mode,
+                             ReferenceMapSlotBatchVisitor batchVisitor,
                              ReferenceMapSlotVisitor slotVisitor,
                              ReferenceMapDerivedObserver derivedObserver,
                              void *visitorCtx,
@@ -433,11 +434,11 @@ static int walk_chain_frames(uintptr_t payloadBase,
     }
 
     if (info.mapOffset != REFMAP_EMPTY_OFFSET) {
-      int rc = ReferenceMap_WalkBounded(
+      int rc = ReferenceMap_WalkBoundedBatch(
           refMapTable, refMapTableSize, info.mapOffset, oldSp,
           info.frameSizeBytes, haveRegAddrs ? regAddrs : NULL,
           haveRegAddrs ? REFMAP_MAX_CSR_REGS : 0U, mode,
-          slotVisitor, derivedObserver, visitorCtx);
+          batchVisitor, slotVisitor, derivedObserver, visitorCtx);
       if (rc != REFMAP_OK) {
         return rc;
       }
@@ -546,8 +547,52 @@ int StackFrameSlice_ScanChainSTW(const StackFrameSlice *slice,
   return walk_chain_frames(payloadBase, payloadSize, ip, initRegs,
                            refMapTable, refMapTableSize, lookupFn, lookupCtx,
                            fallbackFn, fallbackCtx, REFMAP_WALK_SCAN_ONLY,
-                           slotVisitor, derivedObserver, visitorCtx,
+                           NULL, slotVisitor, derivedObserver, visitorCtx,
                            outFramesWalked);
+}
+
+int StackFrameSlice_ScanChainSTWBatch(
+    const StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    StackFrameConservativeFallbackFn fallbackFn,
+    void *fallbackCtx,
+    ReferenceMapSlotBatchVisitor batchVisitor,
+    ReferenceMapSlotVisitor slotVisitor,
+    ReferenceMapDerivedObserver derivedObserver,
+    void *visitorCtx,
+    uint32_t *outFramesWalked) {
+  if (outFramesWalked != NULL) {
+    *outFramesWalked = 0U;
+  }
+  uintptr_t payloadBase = (uintptr_t)0U;
+  uint32_t payloadSize = 0U;
+  uintptr_t ip = load_walkable_header(slice, &payloadBase, &payloadSize);
+  if (ip == (uintptr_t)0U) {
+    return REFMAP_OK;
+  }
+  void *regAddrs[REFMAP_MAX_CSR_REGS];
+  void *const *initRegs = NULL;
+  if (slice->topCsrValidMask != 0U) {
+    const void *regAddrsConst[REFMAP_MAX_CSR_REGS];
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
+        regAddrsConst[r] = &slice->topRegSaveSlots[r];
+      } else {
+        regAddrsConst[r] = NULL;
+      }
+    }
+    memcpy(regAddrs, regAddrsConst, sizeof(regAddrs));
+    initRegs = regAddrs;
+  }
+
+  return walk_chain_frames(payloadBase, payloadSize, ip, initRegs,
+                           refMapTable, refMapTableSize, lookupFn, lookupCtx,
+                           fallbackFn, fallbackCtx, REFMAP_WALK_SCAN_ONLY,
+                           batchVisitor, slotVisitor, derivedObserver,
+                           visitorCtx, outFramesWalked);
 }
 
 int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
@@ -579,7 +624,7 @@ int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
   return walk_chain_frames(payloadBase, payloadSize, ip, initRegs,
                            refMapTable, refMapTableSize, lookupFn, lookupCtx,
                            fallbackFn, fallbackCtx, REFMAP_WALK_RELOCATE,
-                           slotVisitor, derivedObserver, visitorCtx,
+                           NULL, slotVisitor, derivedObserver, visitorCtx,
                            outFramesWalked);
 }
 
@@ -627,7 +672,7 @@ int StackFrameSlice_WalkChainConcurrent(
   int rc = walk_chain_frames(StackFrameSlice_PayloadBase(slice),
                              slice->payloadSizeBytes, ip, regAddrs,
                              refMapTable, refMapTableSize, lookupFn, lookupCtx,
-                             fallbackFn, fallbackCtx, mode, slotVisitor,
+                             fallbackFn, fallbackCtx, mode, NULL, slotVisitor,
                              derivedObserver, visitorCtx, outFramesWalked);
 
   /* Restore GC_BUSY -> PUBLISHED preserving any concurrent DIRTY bit. */

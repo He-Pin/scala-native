@@ -379,6 +379,39 @@ static void helixSfv2RejectNarrowOnlyAdapter(void *slotPtr, int32_t location,
     }
 }
 
+static void helixSfv2BatchAdapter(void **const *slotPtrs, size_t count,
+                                  bool isNarrow, void *rawCtx) {
+    HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+    if (isNarrow) {
+        /* Fail closed: HelixStatepoint expects full-width 64-bit slots. */
+        wctx->sawUnsupportedNarrow = true;
+        return;
+    }
+    HelixSfv2SlotFn slotFn = wctx->slotFn;
+    void *userCtx = wctx->userCtx;
+    uint32_t visited = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        void **sp = slotPtrs[i];
+        if (sp != NULL) {
+            slotFn(sp, false, NULL, userCtx);
+            visited++;
+        }
+    }
+    wctx->slotsVisited += visited;
+}
+
+static void helixSfv2RejectNarrowOnlyBatchAdapter(void **const *slotPtrs,
+                                                    size_t count,
+                                                    bool isNarrow,
+                                                    void *rawCtx) {
+    (void)slotPtrs;
+    (void)count;
+    if (isNarrow) {
+        HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+        wctx->sawUnsupportedNarrow = true;
+    }
+}
+
 static void helixSfv2DerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
                                     int32_t derivedLocation, bool derivedIsReg,
                                     int32_t baseLocation, bool baseIsReg,
@@ -442,15 +475,15 @@ bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
     /* Use const-safe ScanChainSTW on active carrier stacks: zero writes to
      * live frames. Helix STW relocation runs in a separate Phase 2 after all
      * threads and C-transition fallbackFn scans have finalized cycle pins. */
-    ReferenceMapSlotVisitor slotVis =
-        (slotFn != NULL) ? helixSfv2SlotAdapter
-                         : helixSfv2RejectNarrowOnlyAdapter;
+    ReferenceMapSlotBatchVisitor batchVis =
+        (slotFn != NULL) ? helixSfv2BatchAdapter
+                         : helixSfv2RejectNarrowOnlyBatchAdapter;
     ReferenceMapDerivedObserver derVis =
         (slotFn != NULL) ? helixSfv2DerivedAdapter : NULL;
-    int rc = StackFrameSlice_ScanChainSTW(
+    int rc = StackFrameSlice_ScanChainSTWBatch(
         &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, helixSfv2FallbackAdapter, &wctx,
-        slotVis, derVis, &wctx, &framesWalked);
+        batchVis, NULL, derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -533,15 +566,15 @@ bool HelixStackFrame_WalkOneshotSliceSTW(
     guardCtx.innerFallbackCtx = &wctx;
 
     uint32_t framesWalked = 0;
-    ReferenceMapSlotVisitor slotVis =
-        (slotFn != NULL) ? helixSfv2SlotAdapter
-                         : helixSfv2RejectNarrowOnlyAdapter;
+    ReferenceMapSlotBatchVisitor batchVis =
+        (slotFn != NULL) ? helixSfv2BatchAdapter
+                         : helixSfv2RejectNarrowOnlyBatchAdapter;
     ReferenceMapDerivedObserver derVis =
         (slotFn != NULL) ? helixSfv2DerivedAdapter : NULL;
-    int rc = StackSliceDelimccOneshot_ScanSTW(
+    int rc = StackFrameSlice_ScanChainSTWBatch(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
-        &guardCtx, slotVis, derVis, &wctx,
+        &guardCtx, batchVis, NULL, derVis, &wctx,
         &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
@@ -733,6 +766,9 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
     lctx.sawUnknown = false;
 
     uint32_t framesWalked = 0U;
+    ReferenceMapSlotBatchVisitor batchVis =
+        (slotFn != NULL) ? helixSfv2BatchAdapter
+                         : helixSfv2RejectNarrowOnlyBatchAdapter;
     ReferenceMapSlotVisitor slotVis =
         (slotFn != NULL) ? helixSfv2SlotAdapter
                          : helixSfv2RejectNarrowOnlyAdapter;
@@ -743,10 +779,10 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
               slice, st->smIndex.pool, st->smIndex.poolSize,
               helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
               slotVis, derVis, &wctx, &framesWalked)
-        : StackSliceDelimccMultishot_ScanSTW(
+        : StackFrameSlice_ScanChainSTWBatch(
               slice, st->smIndex.pool, st->smIndex.poolSize,
               helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
-              slotVis, derVis, &wctx, &framesWalked);
+              batchVis, NULL, derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
