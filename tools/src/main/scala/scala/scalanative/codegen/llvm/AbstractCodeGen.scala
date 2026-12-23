@@ -1592,6 +1592,13 @@ private[codegen] abstract class AbstractCodeGen(
           helix.emitYieldPointCompilerFence(functionBuilder)
         }
 
+      case HelixBarriers.GCHelixPinRefReg =>
+        require(
+          args.size == 1,
+          s"scalanative_GC_helix_pin_ref_reg expects 1 argument, got ${args.size}"
+        )
+        helix.emitPinRefReg(functionBuilder, value(args.head), result())
+
       case nir.Val.Global(pointee: nir.Global.Member, _)
           if lookup(pointee) == ty =>
         touch(pointee)

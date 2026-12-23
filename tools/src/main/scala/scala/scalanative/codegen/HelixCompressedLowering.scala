@@ -217,8 +217,19 @@ private[scalanative] final class HelixCompressedLowering(
         merged
       }
 
-    if (resultTy == nir.Type.Ptr) rawPtr
-    else conv(nir.Conv.Bitcast, resultTy, rawPtr, unwind)
+    // Pin the decoded 64-bit pointer at the decode boundary so LLVM cannot sink
+    // decode past a subsequent call/safepoint (leaving only an unscannable
+    // 32-bit compressed index in a callee-saved register or stack slot) or fold
+    // `encode(decode(enc)) -> enc` across a GC safepoint.
+    val pinnedPtr = call(
+      GCHelixPinRefRegSig,
+      GCHelixPinRefReg,
+      Seq(rawPtr),
+      nir.Next.None
+    )
+
+    if (resultTy == nir.Type.Ptr) pinnedPtr
+    else conv(nir.Conv.Bitcast, resultTy, pinnedPtr, unwind)
   }
 
   /** Branchless 32-bit compressed reference encode (`Ptr/Ref -> uint32_t`). */
@@ -242,9 +253,22 @@ private[scalanative] final class HelixCompressedLowering(
     val analysis = programAnalysis()
     val sizeTy = nir.Type.Size
     val shiftVal = nir.Val.Size(meta.compressedRefShift)
-    val rawPtr =
+    val rawPtr0 =
       if (storeVal.ty == nir.Type.Ptr) storeVal
       else conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
+    // Pin non-constant 64-bit references right before encoding (immediately
+    // preceding the compressed `i32` store) so LLVM cannot hoist/CSE a 32-bit
+    // encoded value across an intervening allocation/call while killing the
+    // 64-bit pointer register needed by conservative stack scanning.
+    val rawPtr =
+      if (isHelixConstantNonHeap(origVal)) rawPtr0
+      else
+        call(
+          GCHelixPinRefRegSig,
+          GCHelixPinRefReg,
+          Seq(rawPtr0),
+          nir.Next.None
+        )
     val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
 
     val heapOnly =

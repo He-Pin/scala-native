@@ -53,6 +53,36 @@ private[llvm] final class HelixLLVMCodeGen(
       )
     )
 
+  // Zero-instruction opaque register pin for 64-bit references at compressed
+  // encode/decode boundaries: prevents LLVM LICM/CSE/Sink from holding an
+  // unscannable 32-bit compressed index across a GC safepoint while killing
+  // the 64-bit pointer register. `InaccessibleMemOnly` avoids aliasing visible
+  // heap/state memory (preserving cached `heapDecodeBase`, `evacActive`, and
+  // `cardTableBias` in registers) while strictly ordering against every GC
+  // safepoint poll and call.
+  private lazy val pinRefRegType =
+    types.function(types.ptr, ir.TypeIds(types.ptr), varargs = false)
+  private lazy val pinRefRegAsm: ir.Value =
+    ir.Value.const(
+      constants.inlineAsm(
+        pinRefRegType,
+        "",
+        "=r,0",
+        sideEffect = true
+      )
+    )
+  private lazy val pinRefRegAttrs: ir.AttributeListId =
+    if (meta.config.emitTextualIR) ir.AttributeListId.Empty
+    else {
+      val attrs = moduleBuilder.attributes
+      attrs.list(fn =
+        attrs.set(
+          ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
+          ir.Attribute.Enum(ir.AttributeKind.NoUnwind)
+        )
+      )
+    }
+
   private def isVoidSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_satb_barrier" ||
       mn == "scalanative_GC_helix_satb_fast" ||
@@ -166,5 +196,19 @@ private[llvm] final class HelixLLVMCodeGen(
     if (useBarriers) {
       fb.call(gcCompilerFenceType, gcCompilerFenceAsm, ir.Values.empty)
     }
+  }
+
+  def emitPinRefReg(
+      fb: ir.FunctionBuilder,
+      ptr: ir.Value,
+      res: ir.LocalId
+  ): Unit = {
+    fb.call(
+      pinRefRegType,
+      pinRefRegAsm,
+      ir.Values(ptr),
+      res,
+      attrs = pinRefRegAttrs
+    )
   }
 }

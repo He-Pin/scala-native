@@ -1428,6 +1428,20 @@ class HelixLoweringTest extends CodeGenSpec {
         0,
         countStateFieldLoads(clearNextInsts, HeapDecodeBaseIdx)
       )
+      val writeNextInsts =
+        mainMethod(defns, "writeNext", Seq(nodeTy, nodeTy, nir.Type.Unit))
+      assertTrue(
+        "Compressed readNext must emit pin_ref_reg at decode boundary",
+        hasHelixCallIn(readNextInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+      assertTrue(
+        "Compressed writeNext must emit pin_ref_reg at encode boundary",
+        hasHelixCallIn(writeNextInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+      assertFalse(
+        "Compressed clearNext (null literal store) must not emit pin_ref_reg",
+        hasHelixCallIn(clearNextInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
 
       val readArrInsts =
         mainMethod(defns, "readArr", Seq(arrTy, nir.Type.Int, nir.Rt.Object))

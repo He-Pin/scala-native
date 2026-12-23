@@ -132,6 +132,17 @@ private[scalanative] object HelixBarriers {
   val GCHelixDecompressOffheap =
     nir.Val.Global(GCHelixDecompressOffheapName, nir.Type.Ptr)
 
+  // Compiler-only intrinsic intercepted by AbstractCodeGen -> HelixLLVMCodeGen
+  // (emits zero-instruction `asm sideeffect "", "=r,0"` with
+  // `InaccessibleMemOnly` + `NoUnwind` so LLVM never sinks compressed decode
+  // past a call/safepoint or hoists/CSEs compressed encode across a safepoint
+  // while killing the 64-bit pointer register). Never added to `injects`.
+  val GCHelixPinRefRegName = Extern("scalanative_GC_helix_pin_ref_reg")
+  val GCHelixPinRefRegSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
+  val GCHelixPinRefReg =
+    nir.Val.Global(GCHelixPinRefRegName, nir.Type.Ptr)
+
   val GCHelixPinName = Extern("scalanative_GC_helix_pin")
   val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
   val GCHelixPin = nir.Val.Global(GCHelixPinName, nir.Type.Ptr)
