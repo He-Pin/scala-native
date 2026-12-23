@@ -349,7 +349,9 @@ private[scalanative] object HelixLoweringAnalysis {
     val zoneArrayAllocByMethod: Map[nir.Global, nir.Global.Top] =
       nir.Type.typeToArray.map {
         case (ty, arrCls) => (Lower.arrayZoneAlloc(ty): nir.Global) -> arrCls
-      }.toMap + ((Lower.arrayZoneAllocOf(nir.Type.Byte, nir.Rt.BlobArray.name): nir.Global) -> nir.Rt.BlobArray.name)
+      }.toMap +
+        ((Lower.arrayZoneAllocOf(nir.Type.Byte, nir.Rt.BlobArray.name): nir.Global) -> nir.Rt.BlobArray.name) +
+        ((Lower.typedArrayZoneAlloc: nir.Global) -> nir.Rt.ObjectArray.name)
     val zoneArrayAllocByOwnerSig: Map[(nir.Global, nir.Sig), (nir.Global.Member, nir.Global.Top)] =
       zoneArrayAllocByMethod.collect {
         case (m: nir.Global.Member, arrCls) => (m.owner, m.sig) -> (m, arrCls)
@@ -410,7 +412,7 @@ private[scalanative] object HelixLoweringAnalysis {
               hasZoneAllocatedObj = true
               markZoneArrayClass(arrClsName)
             }
-            if (callee == objArrayZoneAllocName) {
+            if (callee == objArrayZoneAllocName || callee == Lower.typedArrayZoneAlloc) {
               zoneRefArr = true
             }
             if (externName(callee).contains("scalanative_object_set_rtti")) {
@@ -427,7 +429,7 @@ private[scalanative] object HelixLoweringAnalysis {
                   case (zoneAllocMeth, arrClsName) =>
                     hasZoneAllocatedObj = true
                     markZoneArrayClass(arrClsName)
-                    if (zoneAllocMeth == objArrayZoneAllocName) {
+                    if (zoneAllocMeth == objArrayZoneAllocName || zoneAllocMeth == Lower.typedArrayZoneAlloc) {
                       zoneRefArr = true
                     }
                 }

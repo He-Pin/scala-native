@@ -82,6 +82,7 @@ while IFS= read -r src; do
   SRCS+=("$src")
 done < <(
   echo "$ROOT/nativelib/src/test/c/helix_gc_test.c"
+  echo "$ROOT/nativelib/src/main/resources/scala-native/staticRoots.c"
   echo "$ROOT/nativelib/src/main/resources/scala-native/staticSections.c"
   find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \

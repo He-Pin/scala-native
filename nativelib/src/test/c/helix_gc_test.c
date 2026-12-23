@@ -50,6 +50,7 @@
 #include "objectHeader.h"
 #include "nativeThreadTLS.h"
 #include "stackOverflowGuards.h"
+#include "staticRoots.h"
 #include "gc/shared/GCConfig.h"
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
@@ -7336,8 +7337,14 @@ static void test_striped_active_region_pool_and_anti_orphan_race(void) {
     //   1 GiB (4096 x 256 KB)   -> 8 stripes
     //   4 GiB (16384 x 256 KB)  -> 16 stripes (HELIX_ACTIVE_REGION_STRIPES)
     HelixActivePool_Init(&probePool);
-    HelixHeap *sizedHeap = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+    size_t sizedHeapAlign = _Alignof(HelixHeap);
+    size_t sizedHeapBytes =
+        ((sizeof(HelixHeap) + sizedHeapAlign - 1U) / sizedHeapAlign) *
+        sizedHeapAlign;
+    HelixHeap *sizedHeap =
+        (HelixHeap *)aligned_alloc(sizedHeapAlign, sizedHeapBytes);
     assert(sizedHeap != NULL);
+    memset(sizedHeap, 0, sizeof(HelixHeap));
     sizedHeap->regionShift = 18U;                    // 256 KB
     atomic_init(&sizedHeap->committedRegions, 256U); // 64 MiB
     for (int i = 0; i < 8; i++) {
@@ -13379,6 +13386,33 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
         assert(staticEnc >= HELIX_COMPRESSED_STATIC_TAG &&
                staticEnc < HELIX_COMPRESSED_OFFHEAP_TAG);
         assert(HelixCompressed_Decode(staticEnc) == staticAddr);
+    }
+
+    // runtimeClassPool must sit inside the compressed static span so runtime-
+    // allocated array classes encode/decode as static refs (not heap, not
+    // off-heap radix table).
+    {
+        void *poolPtr = scalanative_runtime_class_pool();
+        assert(poolPtr != NULL);
+        uintptr_t poolStart = (uintptr_t)poolPtr;
+        uintptr_t poolEnd = poolStart + RUNTIME_CLASS_POOL_MAX;
+        assert(poolStart >= helixHeap.staticBase);
+        assert(poolEnd <= helixHeap.staticBase + helixHeap.staticSize);
+
+        uint32_t offheapCountBefore =
+            atomic_load_explicit(&helixHeap.offheapRefCount,
+                                 memory_order_acquire);
+        uintptr_t probes[2] = {poolStart, poolEnd - HELIX_ALLOC_ALIGNMENT};
+        for (int p = 0; p < 2; p++) {
+            uint32_t enc = HelixCompressed_Encode(probes[p]);
+            assert(!HelixCompressed_IsHeapEnc(enc));
+            assert(enc >= HELIX_COMPRESSED_STATIC_TAG &&
+                   enc < HELIX_COMPRESSED_OFFHEAP_TAG);
+            assert(HelixCompressed_Decode(enc) == probes[p]);
+        }
+        assert(atomic_load_explicit(&helixHeap.offheapRefCount,
+                                    memory_order_acquire) ==
+               offheapCountBefore);
     }
 
     // Concurrent off-heap interning + deduplication + lock-free decode.

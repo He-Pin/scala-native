@@ -28,7 +28,6 @@ SN_SECTION_LOCAL void **scalanative_array_class_cache = arrayClassCache;
  * because the names of the classes are on the heap.
  */
 #define RUNTIME_CLASS_POOL_MIN 4096
-#define RUNTIME_CLASS_POOL_MAX 65536
 #define RUNTIME_CLASS_POOL_BYTES_PER_CLASS 8
 #define RUNTIME_CLASS_ALIGNMENT 16
 

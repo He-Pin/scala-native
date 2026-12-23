@@ -4,6 +4,7 @@
 #include "HelixBarrier.h"
 #include "HelixHeap.h"
 #include "shared/Log.h"
+#include "staticRoots.h"
 #include "staticSections.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,15 +30,23 @@ void HelixCompressedRefs_InitStaticSpan(HelixHeap *heap) {
     heap->offheapHashCap = 0U;
 
     // Compute the bounding span of Scala Native's static object sections
-    // (`__sn_strings`, `__sn_classinfo`, `__sn_globals`) for O(1) branchless
-    // 32-bit compressed reference encoding of static literals, RTTIs, and
-    // constant modules/lambdas.
-    const SNStaticSection *secs[3] = {scalanative_static_strings_section(),
+    // (`__sn_strings`, `__sn_classinfo`, `__sn_globals`, and
+    // `runtimeClassPool`) for O(1) branchless 32-bit compressed reference
+    // encoding of static literals, RTTIs, runtime-allocated array classes,
+    // and constant modules/lambdas.
+    void *runtimeClassPool = scalanative_runtime_class_pool();
+    const SNStaticSection runtimeClassPoolSection = {
+        runtimeClassPool,
+        runtimeClassPool != NULL
+            ? (char *)runtimeClassPool + RUNTIME_CLASS_POOL_MAX
+            : NULL};
+    const SNStaticSection *secs[4] = {scalanative_static_strings_section(),
                                       scalanative_static_classinfo_section(),
-                                      scalanative_static_globals_section()};
+                                      scalanative_static_globals_section(),
+                                      &runtimeClassPoolSection};
     uintptr_t sMin = UINTPTR_MAX;
     uintptr_t sMax = 0U;
-    for (int s = 0; s < 3; s++) {
+    for (int s = 0; s < 4; s++) {
         if (secs[s] != NULL && secs[s]->start != NULL &&
             secs[s]->end > secs[s]->start) {
             uintptr_t lo = (uintptr_t)secs[s]->start;

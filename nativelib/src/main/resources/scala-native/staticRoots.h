@@ -27,6 +27,9 @@ SN_SECTION_LOCAL extern void **scalanative_array_class_cache;
  */
 SN_SECTION_LOCAL void *scalanative_alloc_runtime_class(size_t size);
 
+/* Maximum capacity of the static runtime class pool in bytes. */
+#define RUNTIME_CLASS_POOL_MAX 65536
+
 /* Usable size of the pool in bytes. It grows with the number of classes in the
  * program. */
 SN_SECTION_LOCAL size_t scalanative_runtime_class_pool_size(void);
