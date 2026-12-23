@@ -1365,6 +1365,93 @@ static void test_stage3_multishot_fail_closed(void) {
 }
 #endif
 
+static uint8_t g_stage4FakeSlice[256];
+static const void *g_stage4ExpectedPayload = NULL;
+static size_t g_stage4ExpectedLen = 0U;
+
+static void *stage4TestBlobResolver(const void *blobPayload, size_t byteLength) {
+    if (blobPayload == g_stage4ExpectedPayload &&
+        byteLength == g_stage4ExpectedLen) {
+        return g_stage4FakeSlice;
+    }
+    return NULL;
+}
+
+static void test_stage4_multishot_blob_resolver(void) {
+    uint8_t dummyBlob[64];
+    memset(dummyBlob, 0, sizeof(dummyBlob));
+    memset(g_stage4FakeSlice, 0, sizeof(g_stage4FakeSlice));
+
+    /* Unregistered resolver returns NULL cleanly. */
+    HelixStackFrameV2_RegisterMultishotBlobResolver(NULL);
+    assert(HelixStackFrameV2_ResolveMultishotSliceForBlob(
+               dummyBlob, sizeof(dummyBlob)) == NULL);
+
+    /* Registered resolver matches only valid payload/length pairs. */
+    g_stage4ExpectedPayload = dummyBlob;
+    g_stage4ExpectedLen = sizeof(dummyBlob);
+    scalanative_helix_multishot_register_blob_resolver(stage4TestBlobResolver);
+    assert(HelixStackFrameV2_ResolveMultishotSliceForBlob(NULL, 64U) == NULL);
+    assert(HelixStackFrameV2_ResolveMultishotSliceForBlob(dummyBlob, 0U) ==
+           NULL);
+    assert(HelixStackFrameV2_ResolveMultishotSliceForBlob(dummyBlob, 32U) ==
+           NULL);
+    assert(HelixStackFrameV2_ResolveMultishotSliceForBlob(
+               dummyBlob, sizeof(dummyBlob)) == g_stage4FakeSlice);
+
+    HelixStackFrameV2_RegisterMultishotBlobResolver(NULL);
+    assert(HelixStackFrameV2_ResolveMultishotSliceForBlob(
+               dummyBlob, sizeof(dummyBlob)) == NULL);
+    g_stage4ExpectedPayload = NULL;
+    g_stage4ExpectedLen = 0U;
+
+    /* Validate inline slice header checks directly. */
+    size_t payRel = scalanative_helix_multishot_sfs_payload_offset();
+    assert(payRel != 0U);
+    const uint32_t expectedSize = 128U;
+    StackFrameSlice sfs;
+    memset(&sfs, 0, sizeof(sfs));
+    sfs.flags = SFS_STATE_PUBLISHED | SFS_FLAG_INLINE_PAYLOAD;
+    sfs.payloadRef = (intptr_t)payRel;
+    sfs.payloadSizeBytes = expectedSize;
+    assert(scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                           expectedSize));
+    assert(!scalanative_helix_multishot_sfs_validate_inline(NULL, payRel,
+                                                            expectedSize));
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, 0U,
+                                                            expectedSize));
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel, 0U));
+
+    /* Wrong flags: unpublished, immutable, non-inline. */
+    sfs.flags = SFS_STATE_UNPUBLISHED | SFS_FLAG_INLINE_PAYLOAD;
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                            expectedSize));
+    sfs.flags =
+        SFS_STATE_PUBLISHED | SFS_FLAG_INLINE_PAYLOAD | SFS_FLAG_IMMUTABLE;
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                            expectedSize));
+    sfs.flags = SFS_STATE_PUBLISHED;
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                            expectedSize));
+
+    /* Restore valid flags, test bogus payloadRef (positive and negative). */
+    sfs.flags = SFS_STATE_PUBLISHED | SFS_FLAG_INLINE_PAYLOAD;
+    sfs.payloadRef = (intptr_t)0xDEADBEEFU;
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                            expectedSize));
+    sfs.payloadRef = (intptr_t)-16;
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                            expectedSize));
+
+    /* Restore valid payloadRef, test mismatched payloadSizeBytes. */
+    sfs.payloadRef = (intptr_t)payRel;
+    sfs.payloadSizeBytes = expectedSize + 1U;
+    assert(!scalanative_helix_multishot_sfs_validate_inline(&sfs, payRel,
+                                                            expectedSize));
+
+    printf("[PASS] test_stage4_multishot_blob_resolver\n");
+}
+
 int main(void) {
     test_fail_closed_missing_inputs();
     test_missing_eh_frame_falls_back();
@@ -1384,6 +1471,7 @@ int main(void) {
     test_stage3_multishot_concurrent_copy_guard();
     test_stage3_multishot_fail_closed();
 #endif
-    printf("ALL HelixStackFrameV2 Stage 1+2+3 tests PASSED\n");
+    test_stage4_multishot_blob_resolver();
+    printf("ALL HelixStackFrameV2 Stage 1+2+3+4 tests PASSED\n");
     return 0;
 }

@@ -151,6 +151,29 @@ static void helix_scanObjectConservativeFieldsEx(
             ArrayHeader *ah = (ArrayHeader *)obj;
             size_t limit = BlobArray_ScannableLimit(ah);
             uint8_t *start = (uint8_t *)(ah + 1);
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+            void *msSfs =
+                HelixStackFrameV2_ResolveMultishotSliceForBlob(start, limit);
+            if (msSfs != NULL &&
+                scalanative_helix_multishot_sfs_scan(
+                    msSfs, /*relocate=*/false,
+                    helix_scanSpecialConservativeRange, &sctx)) {
+                /* Still scan the small Continuation header prefix before the
+                 * inline slice so heap_stack_fragment / alloc_arg remain
+                 * conservatively rooted. */
+                if ((uintptr_t)msSfs > (uintptr_t)start &&
+                    (uintptr_t)msSfs <= (uintptr_t)(start + limit)) {
+                    helix_scanSpecialConservativeRange(&sctx, start, msSfs);
+                }
+                if (outScannedAnyRange != NULL)
+                    *outScannedAnyRange = sctx.scannedAnyRange;
+                if (outHitYoungGen != NULL)
+                    *outHitYoungGen = sctx.hitYoungGen;
+                if (outScannedBytes != NULL)
+                    *outScannedBytes += sctx.scannedBytes;
+                return;
+            }
+#endif
             helix_scanSpecialConservativeRange(&sctx, start, start + limit);
         }
         if (outScannedAnyRange != NULL)

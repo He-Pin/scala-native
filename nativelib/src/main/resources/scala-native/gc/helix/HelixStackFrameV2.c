@@ -21,6 +21,7 @@
 #endif
 
 static _Atomic(HelixSfv2VisitHandleChainFn) g_oneshotChainVisitor;
+static _Atomic(HelixSfv2ResolveBlobFn) g_multishotBlobResolver;
 
 static bool parseStackMapWithCfi(HelixStackFrameV2State *st,
                                  const uint8_t *stackmapRaw,
@@ -771,6 +772,9 @@ bool scalanative_helix_multishot_sfs_capture(
         memcpy(&csrSlots[r], jb + kHelixMsCsrOffsets[r], sizeof(uintptr_t));
     }
     StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    /* Single-owner fresh-buffer assumption: callers must invoke capture only on
+     * a newly allocated, unshared BlobArray region before publishing it to any
+     * other thread or GC root list. */
     memset(slice, 0, sizeof(*slice));
     int rc = HelixDelimccMultishot_CaptureAfterMemcpy(
         slice, (uintptr_t)payload, (uint32_t)stackSize,
@@ -848,11 +852,58 @@ bool scalanative_helix_multishot_sfs_begin_resume_copy(
 #endif
 }
 
+bool scalanative_helix_multishot_sfs_validate_inline(
+    const void *sfs, size_t expectedPayRel, uint32_t expectedPayloadSize) {
+    if (sfs == NULL || expectedPayRel == 0U || expectedPayloadSize == 0U ||
+        expectedPayRel > (size_t)INTPTR_MAX) {
+        return false;
+    }
+    const StackFrameSlice *slice = (const StackFrameSlice *)sfs;
+    uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((flags & SFS_FLAG_INLINE_PAYLOAD) == 0U ||
+        (flags & SFS_STATE_MASK) != SFS_STATE_PUBLISHED ||
+        (flags & SFS_FLAG_IMMUTABLE) != 0U) {
+        return false;
+    }
+    if (slice->payloadRef != (intptr_t)expectedPayRel ||
+        slice->payloadSizeBytes != expectedPayloadSize) {
+        return false;
+    }
+    return true;
+}
+
 void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs) {
     if (sfs == NULL) {
         return;
     }
     (void)HelixDelimccMultishot_EndResumeCopy((StackFrameSlice *)sfs);
+}
+
+void HelixStackFrameV2_RegisterMultishotBlobResolver(
+    HelixSfv2ResolveBlobFn fn) {
+    if (atomic_load_explicit(&g_multishotBlobResolver, memory_order_relaxed) !=
+        fn) {
+        atomic_store_explicit(&g_multishotBlobResolver, fn,
+                              memory_order_release);
+    }
+}
+
+void *HelixStackFrameV2_ResolveMultishotSliceForBlob(const void *blobPayload,
+                                                     size_t byteLength) {
+    if (blobPayload == NULL || byteLength == 0U) {
+        return NULL;
+    }
+    HelixSfv2ResolveBlobFn resolver =
+        atomic_load_explicit(&g_multishotBlobResolver, memory_order_acquire);
+    if (resolver == NULL) {
+        return NULL;
+    }
+    return resolver(blobPayload, byteLength);
+}
+
+void scalanative_helix_multishot_register_blob_resolver(
+    HelixSfv2ResolveBlobFn fn) {
+    HelixStackFrameV2_RegisterMultishotBlobResolver(fn);
 }
 
 #endif /* SCALANATIVE_HELIX_STACKFRAME_V2 */

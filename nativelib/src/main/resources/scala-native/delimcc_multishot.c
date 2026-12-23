@@ -15,6 +15,11 @@ extern bool scalanative_helix_multishot_sfs_begin_resume_copy(
     void *sfs, const void **out_payload,
     const void *orig_jmpbuf, void *out_jmpbuf, size_t jmpbuf_size);
 extern void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs);
+extern bool scalanative_helix_multishot_sfs_validate_inline(
+    const void *sfs, size_t expected_pay_rel, uint32_t expected_payload_size);
+extern void scalanative_helix_multishot_register_blob_resolver(
+    void *(*fn)(const void *blob_payload, size_t byte_length));
+#define HELIX_MS_SFS_MAGIC ((uint64_t)0x484C585346535632ULL) /* "HLXSFSV2" */
 #endif
 // Multi-shot delimited continuations: captured stack fragments are copied
 // out on suspend and copied back, possibly to another address, on resume.
@@ -331,6 +336,11 @@ int scalanative_continuation_in_boundary(void) {
     return handlers_load() != NULL;
 }
 
+#ifdef HELIX_MULTISHOT_SFV2
+static void *helix_multishot_resolve_blob(const void *blob_payload,
+                                          size_t byte_length);
+#endif
+
 void scalanative_continuation_multishot_init(ContinuationAllocFn *alloc_f) {
     if (alloc_f == NULL)
         DELIMCC_ERROR_ABORT(
@@ -338,6 +348,10 @@ void scalanative_continuation_multishot_init(ContinuationAllocFn *alloc_f) {
 
     continuation_alloc_fn = alloc_f;
     atomic_init(&label_count, 0);
+#ifdef HELIX_MULTISHOT_SFV2
+    scalanative_helix_multishot_register_blob_resolver(
+        helix_multishot_resolve_blob);
+#endif
 }
 
 void scalanative_continuation_multishot_handlers_reset(void) {
@@ -404,9 +418,10 @@ struct Continuation {
     void *alloc_arg;
 
 #ifdef HELIX_MULTISHOT_SFV2
-    /* Byte offsets from `continuation` for inline SFS_FLAG_INLINE_PAYLOAD
-     * header and copied stack payload inside the movable BlobArray. Zero when
-     * inactive (falls back to `stack[]`). */
+    /* Magic tag plus byte offsets from `continuation` for inline
+     * SFS_FLAG_INLINE_PAYLOAD header and copied stack payload inside the
+     * movable BlobArray. Zero when inactive (falls back to `stack[]`). */
+    uint64_t helix_sfs_magic;
     size_t helix_sfs_offset;
     size_t helix_sfs_payload_offset;
 #endif
@@ -425,6 +440,42 @@ static inline char *continuation_payload_ptr(const Continuation *c) {
     return (c->helix_sfs_payload_offset != 0U)
                ? (char *)((uintptr_t)c + c->helix_sfs_payload_offset)
                : (char *)c->stack;
+}
+
+static void *helix_multishot_resolve_blob(const void *blob_payload,
+                                          size_t byte_length) {
+    if (blob_payload == NULL || byte_length < sizeof(Continuation)) {
+        return NULL;
+    }
+    if (((uintptr_t)blob_payload % _Alignof(Continuation)) != 0U) {
+        return NULL;
+    }
+    const Continuation *c = (const Continuation *)blob_payload;
+    if (c->helix_sfs_magic != HELIX_MS_SFS_MAGIC ||
+        c->helix_sfs_offset == 0U || c->helix_sfs_payload_offset == 0U ||
+        c->size <= 0 || (size_t)c->size > (size_t)UINT32_MAX) {
+        return NULL;
+    }
+    size_t expected_hdr = (offsetof(Continuation, stack) + 15U) & ~(size_t)15U;
+    size_t sfs_pay_rel = scalanative_helix_multishot_sfs_payload_offset();
+    if (sfs_pay_rel == 0U || c->helix_sfs_offset != expected_hdr ||
+        sfs_pay_rel > SIZE_MAX - c->helix_sfs_offset ||
+        c->helix_sfs_payload_offset != c->helix_sfs_offset + sfs_pay_rel) {
+        return NULL;
+    }
+    /* Reject trailing bytes too: CalcBufferSize returns headerOffset + payload
+     * with no trailing padding, and MultiShotContinuation allocates that exact
+     * BlobArray size. */
+    if (c->helix_sfs_payload_offset > byte_length ||
+        (size_t)c->size != byte_length - c->helix_sfs_payload_offset) {
+        return NULL;
+    }
+    void *sfs = (void *)((uintptr_t)c + c->helix_sfs_offset);
+    if (!scalanative_helix_multishot_sfs_validate_inline(
+            sfs, sfs_pay_rel, (uint32_t)c->size)) {
+        return NULL;
+    }
+    return sfs;
 }
 #endif
 
@@ -608,6 +659,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     Continuation *continuation =
         continuation_alloc_fn((unsigned long)alloc_bytes,
                               (void *)suspend_alloc_arg);
+    continuation->helix_sfs_magic = 0ULL;
     continuation->helix_sfs_offset = 0U;
     continuation->helix_sfs_payload_offset =
         (sfs_buf_size != 0U) ? (sfs_hdr_offset + sfs_pay_rel) : 0U;
@@ -642,6 +694,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
                     (size_t)continuation->size, continuation->buf,
                     ASM_JMPBUF_SIZE)) {
                 continuation->helix_sfs_offset = sfs_hdr_offset;
+                continuation->helix_sfs_magic = HELIX_MS_SFS_MAGIC;
             }
         }
 #endif

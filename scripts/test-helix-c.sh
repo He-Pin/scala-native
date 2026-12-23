@@ -116,3 +116,37 @@ if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
 else
   "$OUT"
 fi
+
+if [[ "$STACKFRAME_V2" -eq 1 ]]; then
+  SFV2_OUT="$TMPWORK/helix_stack_frame_v2_test"
+  SFV2_SRCS=(
+    "$ROOT/nativelib/src/test/c/helix_stack_frame_v2_test.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/helix/HelixStackFrameV2.c"
+    "$ROOT/docs/stack_frame_slice/ReferenceMap.c"
+    "$ROOT/docs/stack_frame_slice/StackFrameSlice.c"
+    "$ROOT/docs/stack_frame_slice/StackMapAdapter.c"
+    "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
+    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccOneshot.c"
+    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccMultishot.c"
+  )
+  echo "Building helix_stack_frame_v2_test ($LABEL) with $CC..."
+  "$CC" "${SAN_FLAGS[@]}" \
+    -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT -DSCALANATIVE_HELIX_STACKFRAME_V2 \
+    "-I$ROOT/nativelib/src/main/resources/scala-native" \
+    "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
+    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
+    "-I$ROOT/docs/stack_frame_slice" \
+    "-I$ROOT/docs/stack_frame_slice/cfi_csr_extractor" \
+    "-I$ROOT/docs/stack_frame_slice/delimcc_shims" \
+    "${SFV2_SRCS[@]}" -lpthread -o "$SFV2_OUT"
+  if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - "$SFV2_OUT" >/dev/null 2>&1
+  fi
+  echo "Running helix_stack_frame_v2_test ($LABEL)..."
+  if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
+    "${RUN_PREFIX[@]}" "$SFV2_OUT"
+  else
+    "$SFV2_OUT"
+  fi
+fi

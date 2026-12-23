@@ -169,10 +169,32 @@ size_t scalanative_helix_multishot_sfs_buffer_size(size_t stackSize);
 bool scalanative_helix_multishot_sfs_capture(
     void *sfs, const void *payload, size_t stackSize,
     const void *jmpbuf, size_t jmpbufSize);
+bool scalanative_helix_multishot_sfs_validate_inline(
+    const void *sfs, size_t expectedPayRel, uint32_t expectedPayloadSize);
 bool scalanative_helix_multishot_sfs_begin_resume_copy(
     void *sfs, const void **outPayload,
     const void *origJmpbuf, void *outJmpbuf, size_t jmpbufSize);
 void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs);
+
+/* Optional BlobArray resolver registered by delimcc_multishot.c so gc/helix
+ * can locate an inline StackFrameSlice inside a multi-shot Continuation
+ * BlobArray without coupling to private delimcc struct layouts. */
+typedef void *(*HelixSfv2ResolveBlobFn)(const void *blobPayload,
+                                        size_t byteLength);
+
+void HelixStackFrameV2_RegisterMultishotBlobResolver(
+    HelixSfv2ResolveBlobFn fn);
+void *HelixStackFrameV2_ResolveMultishotSliceForBlob(const void *blobPayload,
+                                                     size_t byteLength);
+void scalanative_helix_multishot_register_blob_resolver(
+    HelixSfv2ResolveBlobFn fn);
+
+/* Implemented in HelixRoots.c: scan a multi-shot inline StackFrameSlice with
+ * snapshot rollback for non-relocating precise scans and SpecialScanCtx
+ * counters. Returns false to fall back to the conservative BlobArray scan. */
+bool scalanative_helix_multishot_sfs_scan(
+    void *sfs, bool relocate,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx);
 
 #ifdef __cplusplus
 }
