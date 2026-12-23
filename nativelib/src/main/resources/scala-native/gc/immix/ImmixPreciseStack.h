@@ -1,0 +1,154 @@
+/*
+ * ImmixPreciseStack.h - Opt-in exact stack scanning bridge for Immix.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Bridges Immix's non-relocating root marking callbacks to the shared
+ * gc/shared/stackslice/ infrastructure using REFMAP_WALK_SCAN_ONLY and
+ * derivedObserver = NULL. Immix does not relocate objects or maintain
+ * dirty-bit skipping on its default path.
+ *
+ * Public headers avoid _Atomic and <stdatomic.h> for C99/C11/C++17 ABI
+ * compatibility.
+ */
+
+#ifndef IMMIX_PRECISE_STACK_H
+#define IMMIX_PRECISE_STACK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(SCALANATIVE_PRECISE_STACK) && !defined(_WIN32) && \
+    (UINTPTR_MAX == UINT64_MAX) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#define IMMIX_PRECISE_STACK_ENABLED 1
+#else
+#define IMMIX_PRECISE_STACK_ENABLED 0
+#endif
+
+#if IMMIX_PRECISE_STACK_ENABLED
+
+#include "StackFrameSlice.h"
+#include "StackMapAdapter.h"
+#include "CfiCsrExtractor.h"
+#include "StackSliceDelimccOneshot.h"
+#include "StackSliceDelimccMultishot.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Exact direct-root slot visitor callback for Immix marking.
+ * Contract: REFMAP_WALK_SCAN_ONLY direct slots MUST hold exact managed
+ * object-start references (never unbased interior pointers). */
+typedef void (*ImmixPreciseMarkSlotFn)(void **slot, void *ctx);
+
+/* Conservative fallback callback invoked for C-transition frames and unknown
+ * tails. Must return 0 on success; non-zero aborts the walk. */
+typedef int (*ImmixPreciseFallbackFn)(uintptr_t curSp,
+                                      uint32_t remainingBytes,
+                                      uintptr_t curIP,
+                                      void *ctx);
+
+/* Optional BlobArray resolver registered by multi-shot continuation runtime. */
+typedef void *(*ImmixPreciseResolveBlobFn)(const void *blobPayload,
+                                           size_t byteLength);
+
+typedef struct ImmixPreciseStackState {
+    StackMapV2Index smIndex;
+    CfiCsrIndex cfiIndex;
+    uintptr_t pieSlide;
+    uint8_t *ehFrameOwned;
+    size_t ehFrameSize;
+    bool smReady;
+    bool cfiReady;
+    bool initialized;
+} ImmixPreciseStackState;
+
+typedef struct ImmixPreciseWalkResult {
+    int status;
+    uint32_t framesWalked;
+    uint32_t slotsVisited;
+    uint32_t fallbackFrames;
+    bool fellBack;
+} ImmixPreciseWalkResult;
+
+/* Load `.llvm_stackmaps` and optional `.eh_frame` from the running executable
+ * (ELF on Linux/BSD, Mach-O on macOS). Fail-closed when stackmaps are absent
+ * or malformed. Caller must serialize Init/LoadSelf/Destroy on the same state. */
+bool ImmixPreciseStack_LoadSelf(ImmixPreciseStackState *st);
+
+/* Initialize from caller-supplied raw `.llvm_stackmaps` and optional
+ * `.eh_frame` buffers (used by standalone tests and embedded fixtures). */
+bool ImmixPreciseStack_InitFromBuffers(ImmixPreciseStackState *st,
+                                       const uint8_t *stackmapRaw,
+                                       size_t stackmapSize,
+                                       const uint8_t *ehFrameRaw,
+                                       size_t ehFrameSize,
+                                       uint64_t ehFrameVAddr,
+                                       uintptr_t pieSlide,
+                                       CfiArch arch);
+
+/* Release all resources owned by `st`. Safe on zeroed states. */
+void ImmixPreciseStack_Destroy(ImmixPreciseStackState *st);
+
+/* Global singleton helpers used by Immix Marker.c. */
+bool ImmixPreciseStack_InitGlobal(void);
+const ImmixPreciseStackState *ImmixPreciseStack_GetGlobal(void);
+
+/* Lookup a single runtime IP against the StackMap + optional CFI bridge. */
+StackFrameLookupStatus ImmixPreciseStack_Lookup(
+    const ImmixPreciseStackState *st,
+    uintptr_t runtimeIP,
+    SafepointFrameInfo *outInfo);
+
+/* Read-only exact root scan over an active carrier stack range [curSp, stackEnd)
+ * starting at `curIP`. Always uses REFMAP_WALK_SCAN_ONLY and
+ * derivedObserver = NULL. Returns true if the walk completed with REFMAP_OK. */
+bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
+                                    uintptr_t curIP,
+                                    uintptr_t curSp,
+                                    uintptr_t stackEnd,
+                                    ImmixPreciseMarkSlotFn markSlotFn,
+                                    ImmixPreciseFallbackFn fallbackFn,
+                                    void *ctx,
+                                    ImmixPreciseWalkResult *outResult);
+
+/* Read-only exact root scan over a parked one-shot StackFrameSlice with
+ * optional PROT_NONE guard-page skipping. Always uses REFMAP_WALK_SCAN_ONLY
+ * and derivedObserver = NULL. */
+bool ImmixPreciseStack_ScanOneshotSliceSTW(
+    const ImmixPreciseStackState *st,
+    const StackFrameSlice *slice,
+    uintptr_t guardPageAddr,
+    size_t guardPageSize,
+    ImmixPreciseMarkSlotFn markSlotFn,
+    ImmixPreciseFallbackFn fallbackFn,
+    void *ctx,
+    ImmixPreciseWalkResult *outResult);
+
+/* Read-only exact root scan over an inline-payload multi-shot StackFrameSlice.
+ * Fails closed (returns false) for missing stackmaps, non-inline slices, or
+ * invalid frames. Always uses REFMAP_WALK_SCAN_ONLY and derivedObserver = NULL. */
+bool ImmixPreciseStack_ScanMultishotSliceSTW(
+    const ImmixPreciseStackState *st,
+    const StackFrameSlice *slice,
+    ImmixPreciseMarkSlotFn markSlotFn,
+    ImmixPreciseFallbackFn fallbackFn,
+    void *ctx,
+    ImmixPreciseWalkResult *outResult);
+
+/* Multi-shot BlobArray resolver registration for Immix Marker.c. */
+void ImmixPreciseStack_RegisterMultishotBlobResolver(
+    ImmixPreciseResolveBlobFn fn);
+void *ImmixPreciseStack_ResolveMultishotSliceForBlob(const void *blobPayload,
+                                                     size_t byteLength);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IMMIX_PRECISE_STACK_ENABLED */
+
+#endif /* IMMIX_PRECISE_STACK_H */

@@ -62,7 +62,8 @@ typedef struct {
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     /* Faulting PC when using deferred safepoint trampoline (POSIX). */
     uintptr_t safepointResumePc;
-#if defined(SCALANATIVE_GC_COMMIX) && defined(SCALANATIVE_PRECISE_STACK)
+#if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
+    defined(SCALANATIVE_PRECISE_STACK)
     /* Exact trapped managed SP paired with safepointResumePc (POSIX). */
     uintptr_t safepointResumeSp;
 #endif

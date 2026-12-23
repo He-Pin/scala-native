@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include "shared/ThreadUtil.h"
 #include "stackOverflowGuards.h"
+#include "ImmixPreciseStack.h"
 
 static void Marker_markRange(Heap *heap, Stack *stack, word_t **from,
                              word_t **to, const size_t stride);
@@ -67,6 +68,39 @@ static void Marker_scanRange(void *ctx, void *low, void *high) {
                      (word_t **)high, sizeof(word_t));
 }
 
+#if IMMIX_PRECISE_STACK_ENABLED
+/* Direct-root contract: REFMAP_WALK_SCAN_ONLY direct slots MUST hold exact
+ * managed object-start references (never unbased interior pointers). */
+static void Marker_preciseMarkSlot(void **slot, void *ctx) {
+    ScanContext *sc = (ScanContext *)ctx;
+    if (slot != NULL) {
+        Marker_markField(sc->heap, sc->stack, (Field_t)*slot);
+    }
+}
+
+static void Marker_preciseVisitHeaderRef(void *slotPtr, int32_t location,
+                                         bool isNarrow, bool isReg, void *ctx) {
+    (void)location;
+    (void)isNarrow;
+    (void)isReg;
+    Marker_preciseMarkSlot((void **)slotPtr, ctx);
+}
+
+static int Marker_preciseFallback(uintptr_t curSp, uint32_t remainingBytes,
+                                  uintptr_t curIP, void *ctx) {
+    (void)curIP;
+    if (remainingBytes == 0u) {
+        return 0;
+    }
+    ScanContext *sc = (ScanContext *)ctx;
+    size_t words = ((size_t)(remainingBytes - 1u) / sizeof(word_t)) + 1u;
+    uintptr_t scanEnd = curSp + words * sizeof(word_t);
+    Marker_markRange(sc->heap, sc->stack, (word_t **)curSp,
+                     (word_t **)scanEnd, sizeof(word_t));
+    return 0;
+}
+#endif
+
 void Marker_Mark(Heap *heap, Stack *stack) {
     Bytemap *bytemap = heap->bytemap;
     while (!Stack_IsEmpty(stack)) {
@@ -83,6 +117,26 @@ void Marker_Mark(Heap *heap, Stack *stack) {
             } else if (Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_CONSERVATIVE) {
                 int8_t *start = (int8_t *)(arrayHeader + 1);
                 size_t bytesLength = BlobArray_ScannableLimit(arrayHeader);
+#if IMMIX_PRECISE_STACK_ENABLED
+                const ImmixPreciseStackState *preciseState =
+                    ImmixPreciseStack_GetGlobal();
+                if (preciseState != NULL) {
+                    StackFrameSlice *msSlice = (StackFrameSlice *)
+                        ImmixPreciseStack_ResolveMultishotSliceForBlob(
+                            start, bytesLength);
+                    if (msSlice != NULL) {
+                        ScanContext sc = {heap, stack};
+                        ImmixPreciseWalkResult res;
+                        if (ImmixPreciseStack_ScanMultishotSliceSTW(
+                                preciseState, msSlice, Marker_preciseMarkSlot,
+                                Marker_preciseFallback, &sc, &res)) {
+                            StackSliceDelimccMultishot_VisitHeaderRefs(
+                                msSlice, Marker_preciseVisitHeaderRef, &sc);
+                            continue;
+                        }
+                    }
+                }
+#endif
                 size_t wordsLength =
                     (bytesLength + sizeof(word_t) - 1) / sizeof(word_t);
                 int8_t *end = start + wordsLength * sizeof(word_t);
@@ -184,6 +238,28 @@ NO_SANITIZE void Marker_markProgramStack(MutatorThread *thread, Heap *heap,
     StackScanRange ranges[2];
     int nRanges = threadStackScanableRanges(stackTop, stackBottom,
                                             thread->threadInfo, ranges);
+#if IMMIX_PRECISE_STACK_ENABLED && defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
+    bool scannedPrecisely = false;
+    uintptr_t trappedPc = thread->safepointResumePc;
+    uintptr_t trappedSp = thread->safepointResumeSp;
+    if (nRanges == 1 && trappedPc != 0 && trappedSp != 0 &&
+        trappedSp >= (uintptr_t)ranges[0].from &&
+        trappedSp < (uintptr_t)ranges[0].to) {
+        const ImmixPreciseStackState *preciseState =
+            ImmixPreciseStack_GetGlobal();
+        if (preciseState != NULL) {
+            ScanContext sc = {heap, stack};
+            ImmixPreciseWalkResult res;
+            if (ImmixPreciseStack_ScanChainSTW(
+                    preciseState, trappedPc, trappedSp,
+                    (uintptr_t)ranges[0].to, Marker_preciseMarkSlot,
+                    Marker_preciseFallback, &sc, &res)) {
+                scannedPrecisely = true;
+            }
+        }
+    }
+    if (!scannedPrecisely)
+#endif
     for (int i = 0; i < nRanges; i++)
         Marker_markRange(heap, stack, (word_t **)ranges[i].from,
                          (word_t **)ranges[i].to, sizeof(word_t));

@@ -60,7 +60,8 @@ uintptr_t scalanative_gc_safepoint_load_resume_pc(void) {
     }
     uintptr_t pc = self->safepointResumePc;
     self->safepointResumePc = (uintptr_t)0;
-#if defined(SCALANATIVE_GC_COMMIX) && defined(SCALANATIVE_PRECISE_STACK)
+#if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
+    defined(SCALANATIVE_PRECISE_STACK)
     self->safepointResumeSp = (uintptr_t)0;
 #endif
     return pc;
@@ -133,7 +134,8 @@ bool scalanative_gc_safepoint_prepare_redirect(void *uap, void *mutatorThread) {
         return false;
     ucontext_t *uc = (ucontext_t *)uap;
     self->safepointResumePc = SN_UC_GET_PC(uc);
-#if defined(SCALANATIVE_GC_COMMIX) && defined(SCALANATIVE_PRECISE_STACK)
+#if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
+    defined(SCALANATIVE_PRECISE_STACK)
     self->safepointResumeSp = SN_UC_GET_SP(uc);
 #endif
 #if defined(__x86_64__)
