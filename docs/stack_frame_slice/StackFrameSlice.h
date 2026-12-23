@@ -69,8 +69,11 @@ typedef struct StackFrameSlice {
   uint32_t payloadSizeBytes;       /* Total slice payload size in bytes */
   uint32_t flags;                  /* SFS_STATE_* | SFS_FLAG_* */
   uint16_t topCsrValidMask;        /* Bits valid in topRegSaveSlots[] */
+  uint16_t reserved16;             /* Explicit zero padding */
+  uint32_t reserved32;             /* Explicit zero padding */
   void *parentSliceObj;            /* Optional chained parent slice (heap object) */
   uintptr_t topRegSaveSlots[REFMAP_MAX_CSR_REGS]; /* Top-frame CSR save area */
+  uintptr_t reservedPad;           /* Keeps sizeof(StackFrameSlice) % 16 == 0 (176B on 64-bit) */
 } StackFrameSlice;
 
 void StackFrameSlice_Init(StackFrameSlice *slice,

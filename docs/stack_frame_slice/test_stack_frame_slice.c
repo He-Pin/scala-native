@@ -646,7 +646,131 @@ static void test_publish_zero_and_misaligned_return(void) {
                                       &walked) == REFMAP_ERR_ALIGNMENT);
 }
 
+
+static StackFrameLookupStatus x86_bottom_lookup(uintptr_t strippedIP,
+                                                SafepointFrameInfo *outInfo,
+                                                void *ctx) {
+  (void)ctx;
+  if (strippedIP == (uintptr_t)0x8000U) {
+    outInfo->mapOffset = REFMAP_EMPTY_OFFSET;
+    outInfo->frameSizeBytes = 32U;
+    outInfo->callerSpDeltaBytes = 40U;
+    outInfo->returnAddrOffset = 32;
+    return SFS_LOOKUP_EXACT;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+static StackFrameLookupStatus bad_csr_mask_lookup(uintptr_t strippedIP,
+                                                  SafepointFrameInfo *outInfo,
+                                                  void *ctx) {
+  (void)ctx;
+  if (strippedIP == (uintptr_t)0x9000U) {
+    outInfo->mapOffset = REFMAP_EMPTY_OFFSET;
+    outInfo->frameSizeBytes = 32U;
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 16;
+    outInfo->csrPresentMask = (1U << REFMAP_MAX_CSR_REGS); /* out of range! */
+    return SFS_LOOKUP_EXACT;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+static void test_round3_edge_cases(void) {
+  /* 16-byte header alignment (176B on 64-bit). */
+  assert(sizeof(StackFrameSlice) % 16U == 0U);
+#if UINTPTR_MAX == UINT64_MAX
+  assert(sizeof(StackFrameSlice) == 176U);
+#endif
+
+  /* WalkChainConcurrent on UNPUBLISHED returns REFMAP_OK with 0 callbacks. */
+  uintptr_t frame[16];
+  memset(frame, 0, sizeof(frame));
+  StackFrameSlice s;
+  StackFrameSlice_Init(&s, (uintptr_t)frame, 32U, 0U, NULL);
+  uint32_t walked = 99U;
+  VisitCtx vctx;
+  memset(&vctx, 0, sizeof(vctx));
+  assert(StackFrameSlice_WalkChainConcurrent(&s, NULL, 0U, x86_bottom_lookup, NULL,
+                                             NULL, NULL, REFMAP_WALK_SCAN_ONLY,
+                                             record_and_read_slot, NULL, &vctx,
+                                             &walked) == REFMAP_OK);
+  assert(walked == 0U && vctx.count == 0U);
+
+  /* x86_64 bottom frame: remaining == frameSizeBytes (32 == 32), callerSpDelta=40. */
+  StackFrameSlice_Publish(&s, (uintptr_t)0x8000U, false, NULL, NULL);
+  walked = 0U;
+  assert(StackFrameSlice_ScanChainSTW(&s, NULL, 0U, x86_bottom_lookup, NULL,
+                                      NULL, NULL, NULL, NULL, NULL,
+                                      &walked) == REFMAP_OK);
+  assert(walked == 1U);
+
+  /* Truncated half return slot: remaining == 36, frameSize=32, callerSpDelta=40. */
+  StackFrameSlice_Init(&s, (uintptr_t)frame, 36U, 0U, NULL);
+  StackFrameSlice_Publish(&s, (uintptr_t)0x8000U, false, NULL, NULL);
+  assert(StackFrameSlice_ScanChainSTW(&s, NULL, 0U, x86_bottom_lookup, NULL,
+                                      NULL, NULL, NULL, NULL, NULL,
+                                      &walked) == REFMAP_ERR_BOUNDS);
+
+  /* Invalid ReferenceMapWalkMode returns REFMAP_ERR_ARG. */
+  assert(ReferenceMap_Walk(NULL, 0U, REFMAP_EMPTY_OFFSET, 0U, NULL, 0U,
+                           (ReferenceMapWalkMode)99, NULL, NULL, NULL) == REFMAP_ERR_ARG);
+
+  /* Out-of-range csrPresentMask returns REFMAP_ERR_LIMIT. */
+  StackFrameSlice_Init(&s, (uintptr_t)frame, 128U, 0U, NULL);
+  StackFrameSlice_Publish(&s, (uintptr_t)0x9000U, false, NULL, NULL);
+  assert(StackFrameSlice_ScanChainSTW(&s, NULL, 0U, bad_csr_mask_lookup, NULL,
+                                      NULL, NULL, NULL, NULL, NULL,
+                                      &walked) == REFMAP_ERR_LIMIT);
+}
+
+#ifdef SFS_TEST_TSAN
+
+typedef struct {
+  StackFrameSlice slice;
+  volatile uint32_t go;
+} DirtyPubRaceCtx;
+
+static void *dirty_race_consume(void *arg) {
+  DirtyPubRaceCtx *dc = (DirtyPubRaceCtx *)arg;
+  while (!SFS_LOAD_ACQUIRE(&dc->go)) {}
+  for (int i = 0; i < 64; ++i) {
+    (void)StackFrameSlice_ConsumeDirty(&dc->slice);
+  }
+  return NULL;
+}
+
+static void *dirty_race_publish(void *arg) {
+  DirtyPubRaceCtx *dc = (DirtyPubRaceCtx *)arg;
+  while (!SFS_LOAD_ACQUIRE(&dc->go)) {}
+  StackFrameSlice_Publish(&dc->slice, (uintptr_t)0xDDDDU, false, NULL, NULL);
+  return NULL;
+}
+
+static void test_publish_vs_consume_dirty(void) {
+  uintptr_t payload[4] = {0U, 0U, 0U, 0U};
+  for (int it = 0; it < 2000; ++it) {
+    DirtyPubRaceCtx dc;
+    memset(&dc, 0, sizeof(dc));
+    StackFrameSlice_Init(&dc.slice, (uintptr_t)payload,
+                         (uint32_t)sizeof(payload), SFS_FLAG_DIRTY, NULL);
+    pthread_t tp, tc;
+    assert(pthread_create(&tc, NULL, dirty_race_consume, &dc) == 0);
+    assert(pthread_create(&tp, NULL, dirty_race_publish, &dc) == 0);
+    SFS_STORE_RELEASE(&dc.go, 1U);
+    pthread_join(tp, NULL);
+    pthread_join(tc, NULL);
+    uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&dc.slice.flags);
+    uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&dc.slice.ip);
+    assert((f & SFS_STATE_MASK) == SFS_STATE_PUBLISHED);
+    assert(ip == (uintptr_t)0xDDDDU);
+  }
+}
+
+#endif
+
 int main(void) {
+  test_round3_edge_cases();
   test_self_roots_only_no_overrun();
   test_publish_zero_and_misaligned_return();
   test_hetero_self_root_and_derived_reg();
@@ -658,6 +782,7 @@ int main(void) {
 #ifdef SFS_TEST_TSAN
   test_tsan_stress();
   test_racing_publish_never_corrupts_ip();
+  test_publish_vs_consume_dirty();
 #endif
   printf("ALL StackFrameSlice v2 & ReferenceMap v2 Round-2 tests PASSED\n");
   return 0;

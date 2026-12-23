@@ -759,6 +759,9 @@ static int walk_internal(const uint8_t *table,
                          ReferenceMapSlotVisitor slotVisitor,
                          ReferenceMapDerivedObserver derivedObserver,
                          void *ctx) {
+  if (mode != REFMAP_WALK_SCAN_ONLY && mode != REFMAP_WALK_RELOCATE) {
+    return REFMAP_ERR_ARG;
+  }
   if (offset == REFMAP_EMPTY_OFFSET) {
     return REFMAP_OK;
   }

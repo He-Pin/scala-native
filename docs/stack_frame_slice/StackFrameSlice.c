@@ -46,8 +46,11 @@ void StackFrameSlice_Init(StackFrameSlice *slice,
   slice->payloadRef = encode_payload_ref(slice, payloadAddr, flags);
   slice->payloadSizeBytes = payloadSizeBytes;
   slice->topCsrValidMask = 0U;
+  slice->reserved16 = 0U;
+  slice->reserved32 = 0U;
   slice->parentSliceObj = parentSliceObj;
   memset(slice->topRegSaveSlots, 0, sizeof(slice->topRegSaveSlots));
+  slice->reservedPad = (uintptr_t)0U;
   uint32_t initFlags = (flags & ~SFS_STATE_MASK) | SFS_STATE_UNPUBLISHED;
   SFS_STORE_RELAXED(&slice->flags, initFlags);
   SFS_STORE_RELEASE(&slice->ip, (uintptr_t)0U);
@@ -153,8 +156,9 @@ void StackFrameSlice_Publish(StackFrameSlice *slice,
     }
     uint32_t mod = (cur & ~SFS_STATE_MASK) | SFS_STATE_MODIFYING;
     if (!SFS_CAS_ACQ_REL(&slice->flags, &cur, mod)) {
-      /* Lost race to another thread; never touch slice->ip. */
-      return;
+      /* Re-check updated flags (e.g. concurrent ConsumeDirty cleared DIRTY,
+       * or another publisher won and transitioned out of UNPUBLISHED). */
+      continue;
     }
     sfs_publish_owned(slice, mod, ip, markDirty, writeBarrierFn, wbCtx);
     return;
@@ -299,7 +303,7 @@ static int walk_chain_frames(uintptr_t payloadBase,
         info.callerSpDeltaBytes < info.frameSizeBytes) {
       return SFS_ERR_LOOP;
     }
-    if (info.callerSpDeltaBytes > remaining) {
+    if (remaining > info.frameSizeBytes && remaining < info.callerSpDeltaBytes) {
       return REFMAP_ERR_BOUNDS;
     }
 
@@ -312,8 +316,9 @@ static int walk_chain_frames(uintptr_t payloadBase,
     }
     framesWalked++;
 
-    /* Step 2: stop cleanly when reaching bottom of slice. */
-    if (info.callerSpDeltaBytes == remaining) {
+    /* Step 2: stop cleanly when reaching bottom of slice (including x86_64
+     * bottom frames where caller return slot is not copied into slice). */
+    if (remaining == info.frameSizeBytes || remaining == info.callerSpDeltaBytes) {
       break;
     }
 
@@ -330,6 +335,9 @@ static int walk_chain_frames(uintptr_t payloadBase,
     uintptr_t nextIP =
         SFS_LoadPtrSlot((const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
 
+    if ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
+      return REFMAP_ERR_LIMIT;
+    }
     for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
       if ((info.csrPresentMask & (1U << r)) != 0U) {
         if ((info.csrSaveOffsets[r] & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
@@ -454,16 +462,19 @@ int StackFrameSlice_WalkChainConcurrent(
   /* Atomically claim PUBLISHED -> GC_BUSY. Because Publish stores `ip`
    * BEFORE flipping state to PUBLISHED, claiming PUBLISHED guarantees `ip`
    * and payload are completely published. */
-  uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
-  if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
-    return REFMAP_OK;
-  }
-  if ((cur & SFS_STATE_MASK) != SFS_STATE_PUBLISHED) {
-    return SFS_ERR_BUSY;
-  }
-  uint32_t busy = (cur & ~SFS_STATE_MASK) | SFS_STATE_GC_BUSY;
-  if (!SFS_CAS_ACQ_REL(&slice->flags, &cur, busy)) {
-    return SFS_ERR_BUSY;
+  for (;;) {
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t st = cur & SFS_STATE_MASK;
+    if ((cur & SFS_FLAG_IMMUTABLE) != 0U || st == SFS_STATE_UNPUBLISHED) {
+      return REFMAP_OK;
+    }
+    if (st != SFS_STATE_PUBLISHED) {
+      return SFS_ERR_BUSY;
+    }
+    uint32_t busy = (cur & ~SFS_STATE_MASK) | SFS_STATE_GC_BUSY;
+    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, busy)) {
+      break;
+    }
   }
 
   uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
