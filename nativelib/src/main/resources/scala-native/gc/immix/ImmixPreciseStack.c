@@ -341,32 +341,34 @@ typedef struct ImmixPreciseWalkCtx {
     bool sawUnsupportedNarrow;
 } ImmixPreciseWalkCtx;
 
-static void immixSlotAdapter(void *slotPtr,
-                             int32_t location,
-                             bool isNarrow,
-                             bool isReg,
-                             void *rawCtx) {
-    (void)location;
-    (void)isReg;
+static void immixBatchAdapter(void **const *slotPtrs,
+                              size_t count,
+                              bool isNarrow,
+                              void *rawCtx) {
     ImmixPreciseWalkCtx *wctx = (ImmixPreciseWalkCtx *)rawCtx;
     if (isNarrow) {
         wctx->sawUnsupportedNarrow = true;
         return;
     }
-    if (slotPtr != NULL) {
-        wctx->markSlotFn((void **)slotPtr, wctx->userCtx);
-        wctx->slotsVisited++;
+    ImmixPreciseMarkSlotFn markSlotFn = wctx->markSlotFn;
+    void *userCtx = wctx->userCtx;
+    uint32_t visited = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        void **sp = slotPtrs[i];
+        if (sp != NULL) {
+            markSlotFn(sp, userCtx);
+            visited++;
+        }
     }
+    wctx->slotsVisited += visited;
 }
 
-static void immixRejectNarrowOnlyAdapter(void *slotPtr,
-                                         int32_t location,
-                                         bool isNarrow,
-                                         bool isReg,
-                                         void *rawCtx) {
-    (void)slotPtr;
-    (void)location;
-    (void)isReg;
+static void immixRejectNarrowOnlyBatchAdapter(void **const *slotPtrs,
+                                                size_t count,
+                                                bool isNarrow,
+                                                void *rawCtx) {
+    (void)slotPtrs;
+    (void)count;
     if (isNarrow) {
         ImmixPreciseWalkCtx *wctx = (ImmixPreciseWalkCtx *)rawCtx;
         wctx->sawUnsupportedNarrow = true;
@@ -421,10 +423,11 @@ bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
 
     uint32_t framesWalked = 0;
     /* Immix is non-relocating: always scan-only with derivedObserver = NULL. */
-    int rc = StackFrameSlice_ScanChainSTW(
+    int rc = StackFrameSlice_ScanChainSTWBatch(
         &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
-        (void *)&st->smIndex, immixFallbackAdapter, &wctx, (markSlotFn != NULL) ? immixSlotAdapter : immixRejectNarrowOnlyAdapter,
-        NULL, &wctx, &framesWalked);
+        (void *)&st->smIndex, immixFallbackAdapter, &wctx,
+        (markSlotFn != NULL) ? immixBatchAdapter : immixRejectNarrowOnlyBatchAdapter,
+        NULL, NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -473,10 +476,12 @@ bool ImmixPreciseStack_ScanOneshotSliceSTW(
     guardCtx.innerFallbackCtx = &wctx;
 
     uint32_t framesWalked = 0;
-    int rc = StackSliceDelimccOneshot_ScanSTW(
+    int rc = StackFrameSlice_ScanChainSTWBatch(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
-        &guardCtx, (markSlotFn != NULL) ? immixSlotAdapter : immixRejectNarrowOnlyAdapter, NULL, &wctx, &framesWalked);
+        &guardCtx,
+        (markSlotFn != NULL) ? immixBatchAdapter : immixRejectNarrowOnlyBatchAdapter,
+        NULL, NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;
@@ -532,11 +537,12 @@ bool ImmixPreciseStack_ScanMultishotSliceSTW(
     wctx.sawUnsupportedNarrow = false;
 
     uint32_t framesWalked = 0;
-    int rc = StackSliceDelimccMultishot_ScanSTW(
+    int rc = StackFrameSlice_ScanChainSTWBatch(
         slice, st->smIndex.pool, st->smIndex.poolSize,
         immixMultishotStrictLookup, (void *)&st->smIndex,
-        immixFallbackAdapter, &wctx, (markSlotFn != NULL) ? immixSlotAdapter : immixRejectNarrowOnlyAdapter, NULL, &wctx,
-        &framesWalked);
+        immixFallbackAdapter, &wctx,
+        (markSlotFn != NULL) ? immixBatchAdapter : immixRejectNarrowOnlyBatchAdapter,
+        NULL, NULL, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
         rc = REFMAP_ERR_FORMAT;

@@ -145,6 +145,21 @@ int StackFrameSlice_ScanChainSTW(const StackFrameSlice *slice,
                                  void *visitorCtx,
                                  uint32_t *outFramesWalked);
 
+/* Const-safe read-only STW scanner with batched direct-root callback. */
+int StackFrameSlice_ScanChainSTWBatch(
+    const StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    StackFrameConservativeFallbackFn fallbackFn,
+    void *fallbackCtx,
+    ReferenceMapSlotBatchVisitor batchVisitor,
+    ReferenceMapSlotVisitor slotVisitor,
+    ReferenceMapDerivedObserver derivedObserver,
+    void *visitorCtx,
+    uint32_t *outFramesWalked);
+
 /* Non-const relocating STW walker. */
 int StackFrameSlice_RelocateChainSTW(StackFrameSlice *slice,
                                      const uint8_t *refMapTable,
