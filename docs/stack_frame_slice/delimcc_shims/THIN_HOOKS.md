@@ -1,8 +1,8 @@
 # Thin-Hook Diff Sites for `delimcc_oneshot.c` and `delimcc_multishot.c`
 
-License: Apache-2.0
+SPDX-License-Identifier: Apache-2.0
 
-These are the minimal 1–3 line guarded hooks connecting upstream Scala Native continuation runtimes to the standalone shims in `delimcc_shims/`. No repository files have been edited yet.
+These are the minimal guarded hooks connecting upstream Scala Native continuation runtimes to the standalone shims in `delimcc_shims/`. No repository files have been edited yet.
 
 > **32-bit builds:** The `#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)` guard compiles out all `StackFrameSlice` fields and hooks cleanly on 32-bit targets, preserving existing fallback behavior with zero ABI change.
 
@@ -26,26 +26,50 @@ These are the minimal 1–3 line guarded hooks connecting upstream Scala Native 
    #endif
    ```
 3. **Park / suspend hook** (`scalanative_continuation_oneshot_suspend` / `addRoots`):
+   `topSp` MUST point to the managed frame's real stack pointer after popping `SWITCH_FRAME` (`coro->sp + sizeof(SWITCH_FRAME)`), NOT raw `coro->sp`. Pass optional `[guardPageAddr, guardPageSize)` (`0, 0` when none) if a `PROT_NONE` guard page resides inside the coroutine stack interval.
    ```c
    #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+   uintptr_t topSp = HelixDelimccOneshot_AdjustedTopSp(
+       (uintptr_t)coro->sp, sizeof(SWITCH_FRAME), (uintptr_t)coro->bounds.bottom);
+   assert(topSp != 0U);
    int sfsRc = HelixDelimccOneshot_Park(
-       coro->sfs, (uintptr_t)coro->sp, (uintptr_t)coro->bounds.bottom,
-       returnIP, csrMask, csrSlots, parentSliceObj, wbFn, wbCtx);
+       coro->sfs, topSp, (uintptr_t)coro->bounds.bottom,
+       returnIP, csrMask, csrSlots,
+       guardPageAddr, guardPageSize,
+       parentSliceObj, wbFn, wbCtx);
    assert(sfsRc == REFMAP_OK);
    #endif
    ```
 4. **Resume hook** (`scalanative_continuation_oneshot_resume` / `removeRoots`):
+   Export relocated `topRegSaveSlots[]` back into the coroutine's `SWITCH_FRAME` register save slots (or bind CSR save slots directly) before switching back to the coroutine stack.
    ```c
    #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
-   HelixDelimccOneshot_Resume(coro->sfs);
+   uintptr_t relocatedCsr[REFMAP_MAX_CSR_REGS];
+   uint16_t relocatedMask = 0U;
+   int sfsRc = HelixDelimccOneshot_Resume(
+       coro->sfs, relocatedCsr, REFMAP_MAX_CSR_REGS, &relocatedMask);
+   assert(sfsRc == REFMAP_OK);
+   /* Write each bit set in relocatedMask back into SWITCH_FRAME before switching
+    * back to the coroutine stack:
+    *   x86_64:  csr[0..5] -> rbx, rbp, r12, r13, r14, r15
+    *   AArch64: csr[0..11] -> x19..x28, x29 (fp), x30 (lr)
+    * for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    *   if ((relocatedMask & (uint16_t)(1U << r)) != 0U) {
+    *     switchFrame->csr[r] = relocatedCsr[r];
+    *   }
+    * } */
    #endif
    ```
    (Do not call re-entrantly while `GC_BUSY` is held on the same thread.)
 5. **GC root-scan hooks** (`scanWaitingStacks`, `scanCapturedStacks`, `scanAnchoredStacks`):
+   Wrap any conservative fallback callback with `HelixDelimccOneshot_GuardSkippingFallback` so a `PROT_NONE` guard page inside `[topSp, stackBottom)` is skipped instead of triggering `SIGSEGV`.
    ```c
    #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+   HelixDelimccOneshotGuardCtx guardCtx = {
+       guardPageAddr, guardPageSize, fallbackFn, fallbackCtx};
    int sfsRc = HelixDelimccOneshot_ScanSTW(
-       sfs, table, tableSize, lookupFn, lookupCtx, fallbackFn, fallbackCtx,
+       sfs, table, tableSize, lookupFn, lookupCtx,
+       HelixDelimccOneshot_GuardSkippingFallback, &guardCtx,
        slotVisitor, derivedObserver, visitorCtx, &walked);
    assert(sfsRc == REFMAP_OK);
    #endif
@@ -74,16 +98,25 @@ These are the minimal 1–3 line guarded hooks connecting upstream Scala Native 
    assert(sfsRc == REFMAP_OK);
    #endif
    ```
-3. **Resume hook** (`__continuation_resume_impl`, immediately before `memcpy(target, ...)` inside a no-GC / safepoint-excluded window):
+3. **Resume hook** (`__continuation_resume_impl`, immediately before `memcpy(target, ...)`):
+   Use `BeginResumeCopy` / `EndResumeCopy` whenever a concurrent GC thread may enter `WalkConcurrent(..., REFMAP_WALK_RELOCATE)`. Copy relocated CSR roots back into `return_buf` before `_lh_longjmp`.
    ```c
    #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
    uintptr_t livePayload = 0U;
-   int sfsRc = HelixDelimccMultishot_PrepareResume(slice, &livePayload);
+   uintptr_t relocatedCsr[REFMAP_MAX_CSR_REGS];
+   uint16_t relocatedMask = 0U;
+   int sfsRc = HelixDelimccMultishot_BeginResumeCopy(
+       slice, &livePayload, relocatedCsr, REFMAP_MAX_CSR_REGS, &relocatedMask);
    if (sfsRc != REFMAP_OK) { return sfsRc; }
    /* memcpy(target, (const void *)livePayload, continuation->size); */
+   sfsRc = HelixDelimccMultishot_EndResumeCopy(slice);
+   assert(sfsRc == REFMAP_OK);
+   /* Write each bit set in relocatedMask back into return_buf before _lh_longjmp:
+    *   x86_64:  csr[0..5] -> rbx, rbp, r12, r13, r14, r15 in return_buf
+    *   AArch64: csr[0..11] -> x19..x28, x29 (fp), x30 (lr) in return_buf */
    #endif
    ```
-   (Multi-shot continuations remain `SFS_STATE_PUBLISHED` across repeated resumes; copy from `livePayload` so any prior `BlobArray` move by Helix is handled automatically.)
+   (For STW-only or safepoint-excluded resume paths, `HelixDelimccMultishot_PrepareResume` performs the same validation and CSR export without incrementing the reader count. Multi-shot continuations remain `SFS_STATE_PUBLISHED` across repeated resumes; copy from `livePayload` so any prior `BlobArray` move by Helix is handled automatically.)
 4. **GC root-scan / relocation hooks** inside the `BlobArray` scanner:
    ```c
    #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
@@ -94,3 +127,4 @@ These are the minimal 1–3 line guarded hooks connecting upstream Scala Native 
    HelixDelimccMultishot_VisitHeaderRefs(slice, slotVisitor, visitorCtx);
    #endif
    ```
+   (Both `HelixDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE)` and `HelixDelimccMultishot_RelocateSTW` return `SFS_ERR_BUSY` while any resume-copy reader is active; the GC thread must wait/retry or fall back to STW once readers drain. A moving GC must also pin or defer evacuating any backing `BlobArray` while `(slice->flags & HELIX_MS_COPY_MASK) != 0U`.)

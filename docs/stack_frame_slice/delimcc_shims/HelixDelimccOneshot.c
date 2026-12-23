@@ -2,7 +2,7 @@
  * HelixDelimccOneshot.c - Dedicated-stack StackFrameSlice v2 integration shim
  * for one-shot delimited continuations (delimcc_oneshot.c).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "HelixDelimccOneshot.h"
@@ -14,6 +14,85 @@ static intptr_t encode_abs_payload(uintptr_t payloadAddr) {
   intptr_t val = 0;
   memcpy(&val, &payloadAddr, sizeof(val));
   return val;
+}
+
+uintptr_t HelixDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
+                                            size_t switchFrameBytes,
+                                            uintptr_t stackBottom) {
+  if (rawCoroSp == (uintptr_t)0U || switchFrameBytes == 0U) {
+    return (uintptr_t)0U;
+  }
+  if ((uintptr_t)switchFrameBytes > UINTPTR_MAX - rawCoroSp) {
+    return (uintptr_t)0U;
+  }
+  uintptr_t adjusted = rawCoroSp + (uintptr_t)switchFrameBytes;
+  if ((adjusted & (uintptr_t)(sizeof(uintptr_t) - 1U)) != (uintptr_t)0U) {
+    return (uintptr_t)0U;
+  }
+  if (stackBottom != (uintptr_t)0U && adjusted >= stackBottom) {
+    return (uintptr_t)0U;
+  }
+  return adjusted;
+}
+
+int HelixDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
+                                              uint32_t remainingBytes,
+                                              uintptr_t curIP,
+                                              void *fallbackCtx) {
+  if (fallbackCtx == NULL) {
+    return REFMAP_ERR_ARG;
+  }
+  const HelixDelimccOneshotGuardCtx *gctx =
+      (const HelixDelimccOneshotGuardCtx *)fallbackCtx;
+  if (gctx->innerFallbackFn == NULL) {
+    return REFMAP_OK;
+  }
+  if (remainingBytes == 0U) {
+    return REFMAP_OK;
+  }
+  if (curSp == (uintptr_t)0U ||
+      (uintptr_t)remainingBytes > UINTPTR_MAX - curSp) {
+    return REFMAP_ERR_BOUNDS;
+  }
+  if (gctx->guardPageSize == 0U) {
+    return gctx->innerFallbackFn(curSp, remainingBytes, curIP,
+                                 gctx->innerFallbackCtx);
+  }
+  if (gctx->guardPageAddr == (uintptr_t)0U) {
+    return REFMAP_ERR_ARG;
+  }
+  if ((uintptr_t)gctx->guardPageSize > UINTPTR_MAX - gctx->guardPageAddr) {
+    return REFMAP_ERR_BOUNDS;
+  }
+
+  uintptr_t rangeEnd = curSp + (uintptr_t)remainingBytes;
+  uintptr_t guardStart = gctx->guardPageAddr;
+  uintptr_t guardEnd = guardStart + (uintptr_t)gctx->guardPageSize;
+
+  /* Disjoint guard page: forward the full interval unchanged. */
+  if (guardEnd <= curSp || guardStart >= rangeEnd) {
+    return gctx->innerFallbackFn(curSp, remainingBytes, curIP,
+                                 gctx->innerFallbackCtx);
+  }
+
+  /* Scan readable prefix before the guard page. */
+  if (curSp < guardStart) {
+    uint32_t prefixBytes = (uint32_t)(guardStart - curSp);
+    int rc = gctx->innerFallbackFn(curSp, prefixBytes, curIP,
+                                   gctx->innerFallbackCtx);
+    if (rc != REFMAP_OK) {
+      return rc;
+    }
+  }
+
+  /* Skip [guardStart, guardEnd) and scan readable suffix after the guard page. */
+  if (guardEnd < rangeEnd) {
+    uint32_t suffixBytes = (uint32_t)(rangeEnd - guardEnd);
+    return gctx->innerFallbackFn(guardEnd, suffixBytes, curIP,
+                                 gctx->innerFallbackCtx);
+  }
+
+  return REFMAP_OK;
 }
 
 StackFrameSlice *HelixDelimccOneshot_Create(void) {
@@ -36,6 +115,8 @@ int HelixDelimccOneshot_Park(StackFrameSlice *slice,
                              uintptr_t returnIP,
                              uint16_t topCsrValidMask,
                              const uintptr_t *topRegSaveSlots,
+                             uintptr_t guardPageAddr,
+                             size_t guardPageSize,
                              void *parentSliceObj,
                              StackFrameSliceWriteBarrierFn writeBarrierFn,
                              void *wbCtx) {
@@ -48,6 +129,14 @@ int HelixDelimccOneshot_Park(StackFrameSlice *slice,
   uintptr_t span = stackBottom - topSp;
   if (span > (uintptr_t)UINT32_MAX) {
     return REFMAP_ERR_BOUNDS;
+  }
+  if (guardPageSize != 0U && guardPageAddr == (uintptr_t)0U) {
+    return REFMAP_ERR_ARG;
+  }
+  if (guardPageAddr != (uintptr_t)0U && guardPageSize != 0U) {
+    if ((uintptr_t)guardPageSize > UINTPTR_MAX - guardPageAddr) {
+      return REFMAP_ERR_BOUNDS;
+    }
   }
   uintptr_t strippedIP = SFS_StripCodePtr(returnIP);
   if (strippedIP == (uintptr_t)0U) {
@@ -105,12 +194,71 @@ int HelixDelimccOneshot_Park(StackFrameSlice *slice,
   return REFMAP_OK;
 }
 
-void HelixDelimccOneshot_Resume(StackFrameSlice *slice) {
-  if (slice == NULL) {
-    return;
+int HelixDelimccOneshot_Resume(StackFrameSlice *slice,
+                               uintptr_t *outRelocatedRegs,
+                               size_t maxRegs,
+                               uint16_t *outCsrValidMask) {
+  if (outCsrValidMask != NULL) {
+    *outCsrValidMask = 0U;
   }
-  StackFrameSlice_BeginModify(slice);
+  if (outRelocatedRegs == NULL && maxRegs != 0U) {
+    return REFMAP_ERR_ARG;
+  }
+  if (slice == NULL) {
+    return REFMAP_OK;
+  }
+
+  /* Atomically claim exclusive ownership: PUBLISHED -> MODIFYING.
+   * If already UNPUBLISHED or IMMUTABLE, return cleanly as a no-op.
+   * Spin while GC_BUSY or MODIFYING is held by another thread. */
+  for (;;) {
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+      return REFMAP_OK;
+    }
+    uint32_t st = cur & SFS_STATE_MASK;
+    if (st == SFS_STATE_UNPUBLISHED) {
+      return REFMAP_OK;
+    }
+    if (st == SFS_STATE_GC_BUSY || st == SFS_STATE_MODIFYING) {
+      SFS_CPU_PAUSE();
+      continue;
+    }
+    uint32_t mod = (cur & ~SFS_STATE_MASK) | SFS_STATE_MODIFYING;
+    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, mod)) {
+      break;
+    }
+  }
+
+  /* Load savedIP only after acquiring exclusive SFS_STATE_MODIFYING ownership
+   * to avoid any ABA race against a concurrent unpark/re-park cycle. */
+  uintptr_t savedIP = (uintptr_t)SFS_LOAD_RELAXED(&slice->ip);
+
+  uint16_t mask = slice->topCsrValidMask;
+  if (outRelocatedRegs != NULL && mask != 0U) {
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uint16_t bit = (uint16_t)(1U << r);
+      if ((mask & bit) != 0U && (size_t)r >= maxRegs) {
+        /* Preserve parked slice state and relocated CSR roots on bounds error. */
+        StackFrameSlice_CommitModified(slice, savedIP, false, NULL, NULL);
+        return REFMAP_ERR_BOUNDS;
+      }
+    }
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uint16_t bit = (uint16_t)(1U << r);
+      if ((mask & bit) != 0U) {
+        outRelocatedRegs[r] = slice->topRegSaveSlots[r];
+      }
+    }
+  }
+  if (outCsrValidMask != NULL) {
+    *outCsrValidMask = mask;
+  }
+
+  memset(slice->topRegSaveSlots, 0, sizeof(slice->topRegSaveSlots));
+  slice->topCsrValidMask = 0U;
   StackFrameSlice_CommitModified(slice, (uintptr_t)0U, false, NULL, NULL);
+  return REFMAP_OK;
 }
 
 int HelixDelimccOneshot_ScanSTW(const StackFrameSlice *slice,

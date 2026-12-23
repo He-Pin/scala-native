@@ -2,7 +2,7 @@
  * HelixDelimccOneshot.h - Dedicated-stack StackFrameSlice v2 integration shim
  * for one-shot delimited continuations (delimcc_oneshot.c).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Keeps upstream delimcc_oneshot.c changes to 1-3 line guarded hooks while
  * encapsulating external (non-inline-payload) StackFrameSlice lifecycle and
@@ -21,6 +21,50 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/*
+ * Context wrapper for skipping a PROT_NONE guard page inside [topSp, stackBottom)
+ * during conservative fallback scanning of unknown frames.
+ */
+typedef struct HelixDelimccOneshotGuardCtx {
+  uintptr_t guardPageAddr; /* Base address of PROT_NONE guard page (0 = none) */
+  size_t guardPageSize;    /* Size in bytes of guard page (0 = none) */
+  StackFrameConservativeFallbackFn innerFallbackFn;
+  void *innerFallbackCtx;
+} HelixDelimccOneshotGuardCtx;
+
+/*
+ * Compute the managed frame's real stack pointer from a parked coroutine's raw
+ * saved SP (coro->sp), advancing past the register/context switch frame
+ * (switchFrameBytes = sizeof(SWITCH_FRAME)) pushed when parking:
+ *
+ *   topSp = rawCoroSp + switchFrameBytes
+ *
+ * Callers MUST pass this adjusted topSp (NOT raw coro->sp) to
+ * HelixDelimccOneshot_Park() so ReferenceMap v2 frame offsets align with the
+ * suspended managed frame.
+ *
+ * Returns 0 if rawCoroSp == 0, switchFrameBytes == 0, on uintptr_t overflow, if
+ * the resulting pointer is not sizeof(uintptr_t)-aligned, or (when
+ * stackBottom != 0) if rawCoroSp + switchFrameBytes >= stackBottom.
+ */
+uintptr_t HelixDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
+                                            size_t switchFrameBytes,
+                                            uintptr_t stackBottom);
+
+/*
+ * Conservative fallback callback that splits [curSp, curSp + remainingBytes)
+ * around [guardPageAddr, guardPageAddr + guardPageSize) so a PROT_NONE guard
+ * page inside the stack range is never dereferenced.
+ *
+ * Pass a pointer to HelixDelimccOneshotGuardCtx as fallbackCtx. When
+ * guardPageSize == 0, forwards the entire range directly to innerFallbackFn.
+ * Returns REFMAP_ERR_ARG when guardPageSize != 0 and guardPageAddr == 0.
+ */
+int HelixDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
+                                              uint32_t remainingBytes,
+                                              uintptr_t curIP,
+                                              void *fallbackCtx);
 
 /*
  * Allocate and initialize a zeroed StackFrameSlice handle for a StackSlot,
@@ -45,15 +89,25 @@ void HelixDelimccOneshot_Destroy(StackFrameSlice *slice);
  * Uses flags = 0 (no SFS_FLAG_INLINE_PAYLOAD) because one-shot coroutine
  * stacks occupy fixed virtual address ranges that never move.
  *
+ * Caller MUST pass topSp = HelixDelimccOneshot_AdjustedTopSp(
+ *   (uintptr_t)coro->sp, sizeof(SWITCH_FRAME), stackBottom), NOT raw coro->sp.
+ *
+ * Optional guardPageAddr/guardPageSize describe a PROT_NONE guard page interval
+ * [guardPageAddr, guardPageAddr + guardPageSize) inside [topSp, stackBottom);
+ * pass (0, 0) when no guard page exists. Non-zero guard intervals are validated
+ * against uintptr_t overflow and missing base address.
+ *
  * Atomically claims SFS_STATE_UNPUBLISHED -> SFS_STATE_MODIFYING before
  * writing any slice fields, populates all header/CSR fields under exclusive
  * ownership, and publishes via StackFrameSlice_CommitModified().
  *
  * Returns:
  * - REFMAP_OK on success or when slice is NULL (no-op)
- * - REFMAP_ERR_BOUNDS when topSp == 0, stackBottom <= topSp, or span > UINT32_MAX
+ * - REFMAP_ERR_BOUNDS when topSp == 0, stackBottom <= topSp, span > UINT32_MAX,
+ *   or guardPageAddr + guardPageSize overflows uintptr_t
  * - REFMAP_ERR_ARG when SFS_StripCodePtr(returnIP) == 0, when
- *   topCsrValidMask != 0 with NULL topRegSaveSlots, or when slice is IMMUTABLE
+ *   topCsrValidMask != 0 with NULL topRegSaveSlots, when guardPageSize != 0
+ *   with guardPageAddr == 0, or when slice is IMMUTABLE
  * - SFS_ERR_BUSY when slice is already PUBLISHED, GC_BUSY, or MODIFYING
  */
 int HelixDelimccOneshot_Park(StackFrameSlice *slice,
@@ -62,20 +116,39 @@ int HelixDelimccOneshot_Park(StackFrameSlice *slice,
                              uintptr_t returnIP,
                              uint16_t topCsrValidMask,
                              const uintptr_t *topRegSaveSlots,
+                             uintptr_t guardPageAddr,
+                             size_t guardPageSize,
                              void *parentSliceObj,
                              StackFrameSliceWriteBarrierFn writeBarrierFn,
                              void *wbCtx);
 
 /*
- * Transition a parked slice back to SFS_STATE_UNPUBLISHED before resuming
- * execution on its dedicated stack (BeginModify + CommitModified with ip = 0,
- * markDirty = false, zero write-barrier traffic).
+ * Export relocated top-frame CSR roots from slice->topRegSaveSlots[] and
+ * transition a parked slice back to SFS_STATE_UNPUBLISHED before resuming
+ * execution on its dedicated stack.
  *
- * Passing NULL is a safe no-op. Calling Resume on an already UNPUBLISHED or
- * IMMUTABLE slice is a no-op. Must NOT be called re-entrantly while GC_BUSY is
- * held on the same thread (BeginModify spins until GC_BUSY clears).
+ * While holding exclusive SFS_STATE_MODIFYING ownership, copies every valid
+ * slot indicated by slice->topCsrValidMask into outRelocatedRegs[r], records
+ * the mask in *outCsrValidMask (when non-NULL), clears slice->topRegSaveSlots
+ * and slice->topCsrValidMask, and commits ip = 0 with markDirty = false.
+ *
+ * If outRelocatedRegs != NULL and any set bit in slice->topCsrValidMask has
+ * index >= maxRegs, restores the previous published ip and returns
+ * REFMAP_ERR_BOUNDS without discarding relocated CSR roots.
+ *
+ * Passing NULL slice is a safe no-op returning REFMAP_OK. Calling Resume on an
+ * already UNPUBLISHED or IMMUTABLE slice is a no-op returning REFMAP_OK. Must
+ * NOT be called re-entrantly while GC_BUSY is held on the same thread.
+ *
+ * Returns:
+ * - REFMAP_OK on success or no-op
+ * - REFMAP_ERR_ARG when outRelocatedRegs == NULL and maxRegs != 0
+ * - REFMAP_ERR_BOUNDS when maxRegs is smaller than required by topCsrValidMask
  */
-void HelixDelimccOneshot_Resume(StackFrameSlice *slice);
+int HelixDelimccOneshot_Resume(StackFrameSlice *slice,
+                               uintptr_t *outRelocatedRegs,
+                               size_t maxRegs,
+                               uint16_t *outCsrValidMask);
 
 /*
  * Read-only stop-the-world chain scan forwarding wrapper.

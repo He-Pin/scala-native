@@ -3,7 +3,7 @@
  * StackFrameSlice v2 integration shim for multi-shot continuations
  * (delimcc_multishot.c).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "HelixDelimccMultishot.h"
@@ -20,6 +20,162 @@ static intptr_t encode_inline_payload_ref(const StackFrameSlice *slice,
   intptr_t rel = 0;
   memcpy(&rel, &relU, sizeof(rel));
   return rel;
+}
+
+static int export_csr_slots(const StackFrameSlice *slice,
+                            uintptr_t *outRelocatedRegs,
+                            size_t maxRegs,
+                            uint16_t *outCsrValidMask) {
+  if (outCsrValidMask != NULL) {
+    *outCsrValidMask = 0U;
+  }
+  if (outRelocatedRegs == NULL && maxRegs != 0U) {
+    return REFMAP_ERR_ARG;
+  }
+  uint16_t mask = (uint16_t)SFS_LOAD_RELAXED(&slice->topCsrValidMask);
+  if (outRelocatedRegs != NULL && mask != 0U) {
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uint16_t bit = (uint16_t)(1U << r);
+      if ((mask & bit) != 0U && (size_t)r >= maxRegs) {
+        return REFMAP_ERR_BOUNDS;
+      }
+    }
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uint16_t bit = (uint16_t)(1U << r);
+      if ((mask & bit) != 0U) {
+        outRelocatedRegs[r] = slice->topRegSaveSlots[r];
+      }
+    }
+  }
+  if (outCsrValidMask != NULL) {
+    *outCsrValidMask = mask;
+  }
+  return REFMAP_OK;
+}
+
+static int walk_multishot_relocate_owned(
+    StackFrameSlice *slice,
+    uintptr_t initialIP,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    StackFrameConservativeFallbackFn fallbackFn,
+    void *fallbackCtx,
+    ReferenceMapSlotVisitor slotVisitor,
+    ReferenceMapDerivedObserver derivedObserver,
+    void *visitorCtx,
+    uint32_t *outFramesWalked) {
+  if (outFramesWalked != NULL) {
+    *outFramesWalked = 0U;
+  }
+  if (lookupFn == NULL) {
+    return REFMAP_ERR_ARG;
+  }
+  uintptr_t payloadBase = StackFrameSlice_PayloadBase(slice);
+  uint32_t payloadSizeBytes = slice->payloadSizeBytes;
+  if (payloadBase == (uintptr_t)0U ||
+      payloadSizeBytes > UINTPTR_MAX - payloadBase) {
+    return REFMAP_ERR_BOUNDS;
+  }
+
+  uintptr_t curSp = payloadBase;
+  uintptr_t sliceEnd = payloadBase + (uintptr_t)payloadSizeBytes;
+  uintptr_t curIP = initialIP;
+
+  void *regAddrs[REFMAP_MAX_CSR_REGS];
+  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    if ((slice->topCsrValidMask & (uint16_t)(1U << r)) != 0U) {
+      regAddrs[r] = &slice->topRegSaveSlots[r];
+    } else {
+      regAddrs[r] = NULL;
+    }
+  }
+
+  uint32_t framesWalked = 0U;
+  while (curIP != (uintptr_t)0U) {
+    if (framesWalked >= SFS_MAX_FRAMES_PER_SLICE) {
+      return SFS_ERR_LOOP;
+    }
+    uintptr_t oldSp = curSp;
+    uintptr_t strippedIP = SFS_StripCodePtr(curIP);
+    SafepointFrameInfo info;
+    memset(&info, 0, sizeof(info));
+    StackFrameLookupStatus status = lookupFn(strippedIP, &info, lookupCtx);
+
+    if (status == SFS_LOOKUP_UNKNOWN) {
+      if (fallbackFn == NULL) {
+        return REFMAP_ERR_UNKNOWN_IP;
+      }
+      uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+      int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
+      if (frc != REFMAP_OK) {
+        return frc;
+      }
+      framesWalked++;
+      break;
+    }
+
+    uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+    if (info.frameSizeBytes > remaining) {
+      return REFMAP_ERR_BOUNDS;
+    }
+    if (info.callerSpDeltaBytes == 0U ||
+        info.callerSpDeltaBytes < info.frameSizeBytes) {
+      return SFS_ERR_LOOP;
+    }
+    if (remaining > info.frameSizeBytes && remaining < info.callerSpDeltaBytes) {
+      return REFMAP_ERR_BOUNDS;
+    }
+
+    int rc = ReferenceMap_WalkBounded(
+        refMapTable, refMapTableSize, info.mapOffset, oldSp,
+        info.frameSizeBytes, regAddrs, REFMAP_MAX_CSR_REGS,
+        REFMAP_WALK_RELOCATE, slotVisitor, derivedObserver, visitorCtx);
+    if (rc != REFMAP_OK) {
+      return rc;
+    }
+    framesWalked++;
+
+    if (remaining == info.frameSizeBytes || remaining == info.callerSpDeltaBytes) {
+      break;
+    }
+
+    if (info.returnAddrOffset < 0 ||
+        (uint32_t)info.returnAddrOffset > info.callerSpDeltaBytes ||
+        (info.callerSpDeltaBytes - (uint32_t)info.returnAddrOffset) < sizeof(uintptr_t)) {
+      return REFMAP_ERR_BOUNDS;
+    }
+    if (((uint32_t)info.returnAddrOffset & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+      return REFMAP_ERR_ALIGNMENT;
+    }
+    uintptr_t nextIP =
+        SFS_LoadPtrSlot((const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
+
+    if ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
+      return REFMAP_ERR_LIMIT;
+    }
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      if ((info.csrPresentMask & (1U << r)) != 0U) {
+        if ((info.csrSaveOffsets[r] & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+          return REFMAP_ERR_ALIGNMENT;
+        }
+        if (info.csrSaveOffsets[r] > info.callerSpDeltaBytes ||
+            (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) < sizeof(uintptr_t)) {
+          return REFMAP_ERR_BOUNDS;
+        }
+        regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
+      }
+    }
+
+    curSp = oldSp + (uintptr_t)info.callerSpDeltaBytes;
+    curIP = nextIP;
+  }
+
+  if (outFramesWalked != NULL) {
+    *outFramesWalked = framesWalked;
+  }
+  return REFMAP_OK;
 }
 
 size_t HelixDelimccMultishot_PayloadOffset(size_t payloadAlign) {
@@ -86,15 +242,16 @@ int HelixDelimccMultishot_CaptureAfterMemcpy(
     return REFMAP_ERR_BOUNDS;
   }
 
-  /* Atomically claim exclusive ownership: only UNPUBLISHED -> MODIFYING,
-   * setting SFS_FLAG_INLINE_PAYLOAD before populating self-relative offset. */
+  /* Atomically claim exclusive ownership: only UNPUBLISHED (with zero active
+   * resume-copy readers) -> MODIFYING, setting SFS_FLAG_INLINE_PAYLOAD before
+   * populating self-relative offset. */
   for (;;) {
     uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
     if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
       return REFMAP_ERR_ARG;
     }
     uint32_t st = cur & SFS_STATE_MASK;
-    if (st != SFS_STATE_UNPUBLISHED) {
+    if (st != SFS_STATE_UNPUBLISHED || (cur & HELIX_MS_COPY_MASK) != 0U) {
       return SFS_ERR_BUSY;
     }
     uint32_t mod = (cur & ~SFS_STATE_MASK) | SFS_FLAG_INLINE_PAYLOAD |
@@ -134,9 +291,18 @@ int HelixDelimccMultishot_CaptureAfterMemcpy(
 }
 
 int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
-                                        uintptr_t *outPayloadBase) {
+                                        uintptr_t *outPayloadBase,
+                                        uintptr_t *outRelocatedRegs,
+                                        size_t maxRegs,
+                                        uint16_t *outCsrValidMask) {
   if (outPayloadBase != NULL) {
     *outPayloadBase = (uintptr_t)0U;
+  }
+  if (outCsrValidMask != NULL) {
+    *outCsrValidMask = 0U;
+  }
+  if (outRelocatedRegs == NULL && maxRegs != 0U) {
+    return REFMAP_ERR_ARG;
   }
   if (slice == NULL) {
     return REFMAP_OK;
@@ -162,10 +328,98 @@ int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
   if (payloadSize > 0U && payloadBase == (uintptr_t)0U) {
     return REFMAP_ERR_BOUNDS;
   }
+
+  int csrRc = export_csr_slots(slice, outRelocatedRegs, maxRegs, outCsrValidMask);
+  if (csrRc != REFMAP_OK) {
+    return csrRc;
+  }
   if (outPayloadBase != NULL) {
     *outPayloadBase = payloadBase;
   }
   return REFMAP_OK;
+}
+
+int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
+                                          uintptr_t *outPayloadBase,
+                                          uintptr_t *outRelocatedRegs,
+                                          size_t maxRegs,
+                                          uint16_t *outCsrValidMask) {
+  if (outPayloadBase != NULL) {
+    *outPayloadBase = (uintptr_t)0U;
+  }
+  if (outCsrValidMask != NULL) {
+    *outCsrValidMask = 0U;
+  }
+  if (outRelocatedRegs == NULL && maxRegs != 0U) {
+    return REFMAP_ERR_ARG;
+  }
+  if (slice == NULL) {
+    return REFMAP_OK;
+  }
+
+  /* Atomically increment resume-copy reader count while PUBLISHED.
+   * Mutually exclusive with WalkConcurrent(..., REFMAP_WALK_RELOCATE), which
+   * requires copyCount == 0 to transition PUBLISHED -> GC_BUSY. */
+  for (;;) {
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t state = cur & SFS_STATE_MASK;
+    if (state == SFS_STATE_GC_BUSY || state == SFS_STATE_MODIFYING) {
+      return SFS_ERR_BUSY;
+    }
+    if (state != SFS_STATE_PUBLISHED) {
+      return REFMAP_ERR_ARG;
+    }
+    uint32_t count = (cur & HELIX_MS_COPY_MASK) >> HELIX_MS_COPY_SHIFT;
+    if (count >= HELIX_MS_COPY_MAX) {
+      return SFS_ERR_BUSY;
+    }
+    uint32_t next = (cur & ~HELIX_MS_COPY_MASK) |
+                    ((count + 1U) << HELIX_MS_COPY_SHIFT);
+    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, next)) {
+      break;
+    }
+  }
+
+  uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+  if (ip == (uintptr_t)0U) {
+    (void)HelixDelimccMultishot_EndResumeCopy(slice);
+    return REFMAP_ERR_ARG;
+  }
+
+  uint32_t payloadSize = (uint32_t)SFS_LOAD_RELAXED(&slice->payloadSizeBytes);
+  uintptr_t payloadBase = StackFrameSlice_PayloadBase(slice);
+  if (payloadSize > 0U && payloadBase == (uintptr_t)0U) {
+    (void)HelixDelimccMultishot_EndResumeCopy(slice);
+    return REFMAP_ERR_BOUNDS;
+  }
+
+  int csrRc = export_csr_slots(slice, outRelocatedRegs, maxRegs, outCsrValidMask);
+  if (csrRc != REFMAP_OK) {
+    (void)HelixDelimccMultishot_EndResumeCopy(slice);
+    return csrRc;
+  }
+  if (outPayloadBase != NULL) {
+    *outPayloadBase = payloadBase;
+  }
+  return REFMAP_OK;
+}
+
+int HelixDelimccMultishot_EndResumeCopy(StackFrameSlice *slice) {
+  if (slice == NULL) {
+    return REFMAP_OK;
+  }
+  for (;;) {
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t count = (cur & HELIX_MS_COPY_MASK) >> HELIX_MS_COPY_SHIFT;
+    if (count == 0U) {
+      return REFMAP_ERR_ARG;
+    }
+    uint32_t next = (cur & ~HELIX_MS_COPY_MASK) |
+                    ((count - 1U) << HELIX_MS_COPY_SHIFT);
+    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, next)) {
+      return REFMAP_OK;
+    }
+  }
 }
 
 int HelixDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
@@ -216,6 +470,13 @@ int HelixDelimccMultishot_RelocateSTW(
     }
     return REFMAP_OK;
   }
+  uint32_t flags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+  if ((flags & HELIX_MS_COPY_MASK) != 0U) {
+    if (outFramesWalked != NULL) {
+      *outFramesWalked = 0U;
+    }
+    return SFS_ERR_BUSY;
+  }
   return StackFrameSlice_RelocateChainSTW(slice,
                                           refMapTable,
                                           refMapTableSize,
@@ -242,24 +503,69 @@ int HelixDelimccMultishot_WalkConcurrent(
     ReferenceMapDerivedObserver derivedObserver,
     void *visitorCtx,
     uint32_t *outFramesWalked) {
+  if (outFramesWalked != NULL) {
+    *outFramesWalked = 0U;
+  }
   if (slice == NULL) {
-    if (outFramesWalked != NULL) {
-      *outFramesWalked = 0U;
-    }
     return REFMAP_OK;
   }
-  return StackFrameSlice_WalkChainConcurrent(slice,
-                                             refMapTable,
-                                             refMapTableSize,
-                                             lookupFn,
-                                             lookupCtx,
-                                             fallbackFn,
-                                             fallbackCtx,
-                                             mode,
-                                             slotVisitor,
-                                             derivedObserver,
-                                             visitorCtx,
-                                             outFramesWalked);
+
+  if (mode != REFMAP_WALK_RELOCATE) {
+    return StackFrameSlice_WalkChainConcurrent(slice,
+                                               refMapTable,
+                                               refMapTableSize,
+                                               lookupFn,
+                                               lookupCtx,
+                                               fallbackFn,
+                                               fallbackCtx,
+                                               mode,
+                                               slotVisitor,
+                                               derivedObserver,
+                                               visitorCtx,
+                                               outFramesWalked);
+  }
+
+  /* Atomically claim PUBLISHED -> GC_BUSY only when zero resume-copy readers
+   * are active. This prevents Phase 1 in-place derived-pointer unbiasing from
+   * tearing a concurrent memcpy in the mutator. */
+  for (;;) {
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t st = cur & SFS_STATE_MASK;
+    if ((cur & SFS_FLAG_IMMUTABLE) != 0U || st == SFS_STATE_UNPUBLISHED) {
+      return REFMAP_OK;
+    }
+    if (st != SFS_STATE_PUBLISHED || (cur & HELIX_MS_COPY_MASK) != 0U) {
+      return SFS_ERR_BUSY;
+    }
+    uint32_t busy = (cur & ~SFS_STATE_MASK) | SFS_STATE_GC_BUSY;
+    if (SFS_CAS_ACQ_REL(&slice->flags, &cur, busy)) {
+      break;
+    }
+  }
+
+  uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
+  int rc = walk_multishot_relocate_owned(slice,
+                                         ip,
+                                         refMapTable,
+                                         refMapTableSize,
+                                         lookupFn,
+                                         lookupCtx,
+                                         fallbackFn,
+                                         fallbackCtx,
+                                         slotVisitor,
+                                         derivedObserver,
+                                         visitorCtx,
+                                         outFramesWalked);
+
+  /* Restore GC_BUSY -> PUBLISHED preserving any concurrent DIRTY bit. */
+  for (;;) {
+    uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    uint32_t restored = (f & ~SFS_STATE_MASK) | SFS_STATE_PUBLISHED;
+    if (SFS_CAS_ACQ_REL(&slice->flags, &f, restored)) {
+      break;
+    }
+  }
+  return rc;
 }
 
 void HelixDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,

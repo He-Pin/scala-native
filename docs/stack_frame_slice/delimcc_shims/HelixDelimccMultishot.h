@@ -3,13 +3,20 @@
  * StackFrameSlice v2 integration shim for multi-shot continuations
  * (delimcc_multishot.c).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Multi-shot continuations copy stack frames into a heap-allocated BlobArray.
  * Because a moving GC may relocate the entire BlobArray as a single contiguous
  * object, this shim stores a self-relative payload offset via
  * SFS_FLAG_INLINE_PAYLOAD so walking and relocation remain valid after any
  * object move without fixing up absolute internal pointers.
+ *
+ * Concurrent resume-copy safety: the upper 16 bits of slice->flags hold an
+ * atomic reader count (up to 65535 concurrent resume copies). Both
+ * HelixDelimccMultishot_BeginResumeCopy() and
+ * HelixDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE) CAS on
+ * slice->flags so in-place relocation cannot mutate livePayload while any
+ * mutator is copying frames out.
  *
  * Public headers intentionally avoid _Atomic and <stdatomic.h> so C99, C11,
  * and C++17 share an identical ABI.
@@ -23,6 +30,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Upper 16 bits of StackFrameSlice.flags store the active resume-copy count. */
+#define HELIX_MS_COPY_SHIFT ((uint32_t)16U)
+#define HELIX_MS_COPY_MASK  ((uint32_t)0xFFFF0000U)
+#define HELIX_MS_COPY_ONE   ((uint32_t)0x00010000U)
+#define HELIX_MS_COPY_MAX   ((uint32_t)0xFFFFU)
 
 /*
  * Return the byte offset from the start of a StackFrameSlice header to the
@@ -68,7 +81,8 @@ size_t HelixDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
  *   overlaps the header / wraps uintptr_t
  * - REFMAP_ERR_ARG when SFS_StripCodePtr(resumeIP) == 0, when
  *   topCsrValidMask != 0 with NULL topRegSaveSlots, or when slice is IMMUTABLE
- * - SFS_ERR_BUSY when slice is already PUBLISHED, GC_BUSY, or MODIFYING
+ * - SFS_ERR_BUSY when slice is already PUBLISHED, GC_BUSY, MODIFYING, or has
+ *   active resume-copy readers
  */
 int HelixDelimccMultishot_CaptureAfterMemcpy(
     StackFrameSlice *slice,
@@ -82,28 +96,73 @@ int HelixDelimccMultishot_CaptureAfterMemcpy(
     void *wbCtx);
 
 /*
- * Validate an inline-payload slice before copying stack bytes back onto the
- * execution stack in __continuation_resume_impl.
+ * Validate an inline-payload slice and export relocated top-frame CSR roots
+ * before copying stack bytes back onto the execution stack in
+ * __continuation_resume_impl.
  *
  * Performs a single acquire-load of `flags` to avoid TOCTOU state mismatches.
  * Both mutable and SFS_FLAG_IMMUTABLE snapshots are accepted when in
  * SFS_STATE_PUBLISHED with a non-zero `ip`.
  *
- * Because multi-shot continuations may be resumed repeatedly, this function
- * intentionally does NOT unpublish or mutate the slice state; it keeps the
- * slice PUBLISHED so subsequent resumes and concurrent/STW scans observe the
- * same immutable snapshot.
+ * Exports updated slice->topRegSaveSlots[r] into outRelocatedRegs[r] for every
+ * set bit in slice->topCsrValidMask (and writes the mask to *outCsrValidMask
+ * when non-NULL) so the caller can restore relocated CSR roots into return_buf
+ * before _lh_longjmp.
  *
- * Synchronization requirement: while copying from `*outPayloadBase`, the caller
- * must synchronize with moving GC relocation (e.g., execute the memcpy inside a
- * no-GC / safepoint-excluded section) so the returned address cannot be moved
- * mid-copy.
+ * Synchronization requirement: when copying from `*outPayloadBase` concurrently
+ * with a moving GC, callers MUST use HelixDelimccMultishot_BeginResumeCopy() /
+ * HelixDelimccMultishot_EndResumeCopy() (or execute inside a no-GC /
+ * safepoint-excluded section) so in-place REFMAP_WALK_RELOCATE cannot mutate
+ * livePayload mid-copy.
  *
- * Passing NULL slice is a safe no-op returning REFMAP_OK (setting
- * *outPayloadBase = 0 if provided).
+ * Passing NULL slice is a safe no-op returning REFMAP_OK.
+ *
+ * Returns:
+ * - REFMAP_OK on success or NULL slice
+ * - SFS_ERR_BUSY when slice is GC_BUSY or MODIFYING
+ * - REFMAP_ERR_ARG when state is not PUBLISHED, ip == 0, or
+ *   outRelocatedRegs == NULL with maxRegs != 0
+ * - REFMAP_ERR_BOUNDS when payloadBase is 0 for non-zero payloadSizeBytes or
+ *   maxRegs is smaller than required by topCsrValidMask
  */
 int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
-                                        uintptr_t *outPayloadBase);
+                                        uintptr_t *outPayloadBase,
+                                        uintptr_t *outRelocatedRegs,
+                                        size_t maxRegs,
+                                        uint16_t *outCsrValidMask);
+
+/*
+ * Atomically acquire a resume-copy reader guard on slice->flags, validate the
+ * slice, and export livePayload plus relocated top-frame CSR roots.
+ *
+ * While one or more resume-copy guards are active (copy count > 0),
+ * HelixDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE) and
+ * HelixDelimccMultishot_RelocateSTW() return SFS_ERR_BUSY instead of mutating
+ * livePayload or slice->topRegSaveSlots[] in place. A moving GC must also pin
+ * or defer evacuating the backing BlobArray while
+ * (slice->flags & HELIX_MS_COPY_MASK) != 0U. Multiple mutators may hold
+ * resume-copy guards concurrently (up to HELIX_MS_COPY_MAX).
+ *
+ * Every call returning REFMAP_OK (with non-NULL slice) MUST be paired with
+ * HelixDelimccMultishot_EndResumeCopy(slice) after memcpy completes.
+ * On any error return, the reader count is NOT left incremented.
+ *
+ * Passing NULL slice is a safe no-op returning REFMAP_OK.
+ */
+int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
+                                          uintptr_t *outPayloadBase,
+                                          uintptr_t *outRelocatedRegs,
+                                          size_t maxRegs,
+                                          uint16_t *outCsrValidMask);
+
+/*
+ * Release a resume-copy reader guard previously acquired by
+ * HelixDelimccMultishot_BeginResumeCopy().
+ *
+ * Passing NULL slice is a safe no-op returning REFMAP_OK.
+ * Returns REFMAP_ERR_ARG if the active resume-copy count is already zero.
+ */
+int HelixDelimccMultishot_EndResumeCopy(StackFrameSlice *slice);
 
 /*
  * Read-only stop-the-world chain scan forwarding wrapper.
@@ -123,6 +182,7 @@ int HelixDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
 
 /*
  * Relocating stop-the-world chain walk forwarding wrapper.
+ * Defensively returns SFS_ERR_BUSY if a resume-copy reader guard is active.
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
 int HelixDelimccMultishot_RelocateSTW(
@@ -139,8 +199,14 @@ int HelixDelimccMultishot_RelocateSTW(
     uint32_t *outFramesWalked);
 
 /*
- * Concurrent multi-frame chain walk forwarding wrapper.
- * Claims PUBLISHED -> GC_BUSY via CAS before walking.
+ * Concurrent multi-frame chain walk wrapper.
+ *
+ * For REFMAP_WALK_RELOCATE, atomically checks that the slice is PUBLISHED with
+ * zero active resume-copy readers before claiming SFS_STATE_GC_BUSY; returns
+ * SFS_ERR_BUSY if a resume-copy is active (caller should retry or fall back to
+ * STW). For REFMAP_WALK_SCAN_ONLY, forwards to
+ * StackFrameSlice_WalkChainConcurrent().
+ *
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
 int HelixDelimccMultishot_WalkConcurrent(
