@@ -548,6 +548,8 @@ int StackMapV2_Parse(StackMapV2Index *idx,
     opts = &defaultOpts;
   }
   idx->pieSlide = opts->pieSlide;
+  idx->transitionHook = opts->transitionHook;
+  idx->transitionHookCtx = opts->transitionHookCtx;
 
   PoolBuilder pool;
   memset(&pool, 0, sizeof(pool));
@@ -1204,11 +1206,72 @@ static StackFrameLookupStatus lookup_stripped_key(const StackMapV2Index *idx,
   return SFS_LOOKUP_UNKNOWN;
 }
 
+static bool is_valid_transition_info(const SafepointFrameInfo *info) {
+  if (info == NULL || info->callerSpDeltaBytes == 0U ||
+      (info->callerSpDeltaBytes & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+    return false;
+  }
+  if (info->returnAddrOffset < 0 ||
+      (uint32_t)info->returnAddrOffset > info->callerSpDeltaBytes ||
+      (info->callerSpDeltaBytes - (uint32_t)info->returnAddrOffset) <
+          sizeof(uintptr_t)) {
+    return false;
+  }
+  if (((uint32_t)info->returnAddrOffset &
+       (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+    return false;
+  }
+  if ((info->csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
+    return false;
+  }
+  for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+    if ((info->csrPresentMask & (1U << r)) != 0U) {
+      if ((info->csrSaveOffsets[r] &
+           (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+        return false;
+      }
+      if (info->csrSaveOffsets[r] > info->callerSpDeltaBytes ||
+          (info->callerSpDeltaBytes - info->csrSaveOffsets[r]) <
+              sizeof(uintptr_t) ||
+          info->csrSaveOffsets[r] == (uint32_t)info->returnAddrOffset) {
+        return false;
+      }
+      for (uint32_t r2 = 0U; r2 < r; ++r2) {
+        if ((info->csrPresentMask & (1U << r2)) != 0U &&
+            info->csrSaveOffsets[r2] == info->csrSaveOffsets[r]) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+static StackFrameLookupStatus lookup_with_transition_fallback(
+    const StackMapV2Index *idx,
+    uintptr_t key,
+    SafepointFrameInfo *outInfo) {
+  StackFrameLookupStatus status = lookup_stripped_key(idx, key, outInfo);
+  if (status == SFS_LOOKUP_EXACT) {
+    return SFS_LOOKUP_EXACT;
+  }
+  if (idx->transitionHook != NULL) {
+    memset(outInfo, 0, sizeof(*outInfo));
+    if (idx->transitionHook(key, outInfo, idx->transitionHookCtx) &&
+        is_valid_transition_info(outInfo)) {
+      return SFS_LOOKUP_C_TRANSITION;
+    }
+    memset(outInfo, 0, sizeof(*outInfo));
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
 StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
                                          void *lookupCtx) {
   const StackMapV2Index *idx = (const StackMapV2Index *)lookupCtx;
-  if (idx == NULL || outInfo == NULL || idx->count == 0U) {
+  if (idx == NULL || outInfo == NULL ||
+      (idx->count == 0U && idx->transitionHook == NULL)) {
     return SFS_LOOKUP_UNKNOWN;
   }
   uintptr_t key = SFS_StripCodePtr(strippedIP);
@@ -1218,16 +1281,19 @@ StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
     }
     key -= idx->pieSlide;
   }
-  return lookup_stripped_key(idx, key, outInfo);
+  return lookup_with_transition_fallback(idx, key, outInfo);
 }
 
 StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
                                                   uintptr_t runtimeIP,
                                                   uintptr_t pieSlide,
                                                   SafepointFrameInfo *outInfo) {
+  if (idx == NULL || outInfo == NULL) {
+    return SFS_LOOKUP_UNKNOWN;
+  }
   uintptr_t stripped = SFS_StripCodePtr(runtimeIP);
   if (stripped < pieSlide) {
     return SFS_LOOKUP_UNKNOWN;
   }
-  return lookup_stripped_key(idx, stripped - pieSlide, outInfo);
+  return lookup_with_transition_fallback(idx, stripped - pieSlide, outInfo);
 }

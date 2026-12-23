@@ -200,6 +200,20 @@ bool CfiCsrExtractor_FpDeltaHook(uintptr_t funcAddr,
                                  void *ctx);
 
 /*
+ * StackMapV2TransitionHook-compatible callback (ctx = const CfiCsrIndex *).
+ * Rejects strippedPC == 0 and queries .eh_frame at (strippedPC - 1) (DWARF
+ * RA - 1). Accepts SP-based frames only with known fixed callerSpDeltaBytes
+ * and returnAddrOffset, populating outInfo->callerSpDeltaBytes,
+ * outInfo->returnAddrOffset, outInfo->csrPresentMask, and
+ * outInfo->csrSaveOffsets[]. Returns false for strippedPC == 0, FP-based
+ * frames, dynamic CFA, missing FDEs, or invalid expressions so
+ * StackFrameSlice safely falls back.
+ */
+bool CfiCsrExtractor_TransitionHook(uintptr_t strippedPC,
+                                    SafepointFrameInfo *outInfo,
+                                    void *ctx);
+
+/*
  * Map a DWARF register number to its canonical CSR index in
  * [0, REFMAP_MAX_CSR_REGS) for an explicit architecture.
  * Returns UINT32_MAX for non-CSR registers.

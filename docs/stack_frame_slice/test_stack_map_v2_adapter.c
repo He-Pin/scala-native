@@ -904,12 +904,113 @@ static void test_p0_p1_review_fixes(void) {
 }
 
 
+
+typedef struct {
+  uint32_t calls;
+  uintptr_t lastKey;
+  bool returnBad;
+} TestTransitionCtx;
+
+static bool test_transition_hook(uintptr_t strippedPC,
+                                 SafepointFrameInfo *outInfo,
+                                 void *ctx) {
+  TestTransitionCtx *tc = (TestTransitionCtx *)ctx;
+  tc->calls++;
+  tc->lastKey = strippedPC;
+  if (tc->returnBad && strippedPC == (uintptr_t)0x50010U) {
+    outInfo->callerSpDeltaBytes = 0U;
+    outInfo->returnAddrOffset = 0;
+    return true;
+  }
+  if (strippedPC == (uintptr_t)0x50010U) {
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 1U;
+    outInfo->csrSaveOffsets[0] = 16U;
+    return true;
+  }
+  return false;
+}
+
+static void test_c_transition_hook_adapter(void) {
+  Buf b = {NULL, 0U, 0U};
+  emit_header(&b, 3U, 1U, 0U, 1U);
+  emit_func(&b, 0x70000U, 64U, 1U);
+  emit_sp_header(&b, 100U, 0x10U, 3U);
+  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_sp_trailer(&b);
+
+  /* Default (NULL hook) returns SFS_LOOKUP_UNKNOWN */
+  StackMapV2Index idx;
+  memset(&idx, 0, sizeof(idx));
+  assert(StackMapV2_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
+  SafepointFrameInfo fi;
+  assert(StackMapV2_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+  StackMapV2_Destroy(&idx);
+
+  /* Wired hook resolves C transition on miss, skips on exact hit */
+  TestTransitionCtx tc = {0U, 0U, false};
+  StackMapV2Options opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.allowNonPointerLocations = true;
+  opts.transitionHook = test_transition_hook;
+  opts.transitionHookCtx = &tc;
+  assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+
+  assert(StackMapV2_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+  assert(tc.calls == 0U);
+
+  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
+  assert(tc.calls == 1U);
+  assert(tc.lastKey == 0x50010U);
+  assert(fi.callerSpDeltaBytes == 64U);
+  assert(fi.returnAddrOffset == 56);
+  assert(fi.csrPresentMask == 1U);
+  assert(fi.csrSaveOffsets[0] == 16U);
+
+  /* Slide-adjusted lookup passes unslid PC to transition hook */
+  assert(StackMapV2_LookupWithSlide(&idx, 0x10050010U, 0x10000000U, &fi) ==
+         SFS_LOOKUP_C_TRANSITION);
+  assert(tc.lastKey == 0x50010U);
+
+  /* Unknown IP still returns SFS_LOOKUP_UNKNOWN */
+  assert(StackMapV2_Lookup(0x99999U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+
+  /* Corrupt geometry from hook degrades to SFS_LOOKUP_UNKNOWN */
+  tc.returnBad = true;
+  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+
+  /* Empty index (count == 0) still invokes transitionHook */
+  StackMapV2_Destroy(&idx);
+  Buf emptyBuf = {NULL, 0U, 0U};
+  emit_header(&emptyBuf, 3U, 0U, 0U, 0U);
+  tc.calls = 0U;
+  tc.returnBad = false;
+  opts.pieSlide = 0x10000000U;
+  assert(StackMapV2_Parse(&idx, emptyBuf.data, emptyBuf.size, &opts) == SMV2_OK);
+  assert(idx.count == 0U);
+  assert(StackMapV2_Lookup(0x10050010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
+  assert(tc.calls == 1U && tc.lastKey == 0x50010U);
+  /* key < pieSlide safely returns SFS_LOOKUP_UNKNOWN without calling hook */
+  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+  assert(tc.calls == 1U);
+  StackMapV2_Destroy(&idx);
+  free(emptyBuf.data);
+
+  free(b.data);
+  printf("[PASS] test_c_transition_hook_adapter\n");
+}
+
 int main(int argc, char **argv) {
   test_reject_bad_inputs();
   test_empty_direct_csr_derived_and_dedup();
   test_duplicate_pcs_and_unsupported_derived();
   test_adversarial_regressions();
   test_p0_p1_review_fixes();
+  test_c_transition_hook_adapter();
   if (argc > 1) {
     test_real_section_file(argv[1]);
   }

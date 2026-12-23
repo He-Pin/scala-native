@@ -1533,3 +1533,38 @@ bool CfiCsrExtractor_FpDeltaHook(uintptr_t funcAddr,
   *outFpToSpDelta = fpToSpDelta;
   return true;
 }
+
+bool CfiCsrExtractor_TransitionHook(uintptr_t strippedPC,
+                                    SafepointFrameInfo *outInfo,
+                                    void *ctx) {
+  if (ctx == NULL || outInfo == NULL || strippedPC == (uintptr_t)0U) {
+    return false;
+  }
+  const CfiCsrIndex *idx = (const CfiCsrIndex *)ctx;
+  uint64_t queryPC = (uint64_t)strippedPC - 1U;
+  CfiResolvedFrame frame;
+  CfiFrameStatus st = CfiCsrIndex_Query(idx, queryPC, UINT32_MAX, &frame);
+  if (st != CFI_STATUS_OK_SP_BASED) {
+    return false;
+  }
+  if (frame.callerSpDeltaBytes == 0U || !frame.hasReturnAddrOffset) {
+    return false;
+  }
+  if (frame.returnAddrOffset < 0 ||
+      (uint32_t)frame.returnAddrOffset > frame.callerSpDeltaBytes ||
+      (frame.callerSpDeltaBytes - (uint32_t)frame.returnAddrOffset) <
+          sizeof(uintptr_t) ||
+      (((uint32_t)frame.returnAddrOffset &
+        (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U)) {
+    return false;
+  }
+  memset(outInfo, 0, sizeof(*outInfo));
+  outInfo->mapOffset = REFMAP_UNKNOWN_OFFSET;
+  outInfo->frameSizeBytes = frame.callerSpDeltaBytes;
+  outInfo->callerSpDeltaBytes = frame.callerSpDeltaBytes;
+  outInfo->returnAddrOffset = frame.returnAddrOffset;
+  outInfo->csrPresentMask = frame.csrPresentMask;
+  memcpy(outInfo->csrSaveOffsets, frame.csrSaveOffsets,
+         sizeof(uint32_t) * REFMAP_MAX_CSR_REGS);
+  return true;
+}

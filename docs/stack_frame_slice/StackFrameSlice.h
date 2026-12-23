@@ -1,7 +1,7 @@
 /*
  * StackFrameSlice.h - GC-agnostic continuation / copied stack-frame slice (v2).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  * Clean-room design working uniformly across Commix, Immix, and Helix via
  * ReferenceMap v2 visitor callbacks. Public headers contain no bare _Atomic
  * or <stdatomic.h>.
@@ -28,15 +28,17 @@ extern "C" {
 #define SFS_FLAG_DIRTY          ((uint32_t)0x08U) /* Modified/thawed slice awaiting GC scan */
 #define SFS_FLAG_INLINE_PAYLOAD ((uint32_t)0x10U) /* Payload is self-relative to &slice */
 
-#define SFS_MAX_FRAMES_PER_SLICE ((uint32_t)4096U)
+#define SFS_MAX_FRAMES_PER_SLICE     ((uint32_t)4096U)
+#define SFS_MAX_C_TRANSITION_DEPTH   ((uint32_t)64U)
 
 /* Return codes specific to StackFrameSlice operations. */
 #define SFS_ERR_BUSY    (-11)
 #define SFS_ERR_LOOP    (-12)
 
 typedef enum {
-  SFS_LOOKUP_EXACT   = 0,
-  SFS_LOOKUP_UNKNOWN = 1
+  SFS_LOOKUP_EXACT        = 0,
+  SFS_LOOKUP_UNKNOWN      = 1,
+  SFS_LOOKUP_C_TRANSITION = 2
 } StackFrameLookupStatus;
 
 typedef struct {
@@ -58,6 +60,16 @@ typedef StackFrameLookupStatus (*StackFrameSliceLookupFn)(
     SafepointFrameInfo *outInfo,
     void *lookupCtx);
 
+/*
+ * Conservative fallback scanner. For SFS_LOOKUP_UNKNOWN it receives the
+ * entire remaining slice; for SFS_LOOKUP_C_TRANSITION it receives only the
+ * single C transition frame [curSp, curSp + callerSpDeltaBytes). In
+ * RELOCATE walks (RelocateChainSTW or WalkChainConcurrent with
+ * REFMAP_WALK_RELOCATE), slotVisitor must honor any object pins established
+ * by fallbackFn during the same walk. Callers needing to distinguish
+ * SCAN_ONLY vs RELOCATE inside fallbackFn should encode the mode in
+ * fallbackCtx.
+ */
 typedef int (*StackFrameConservativeFallbackFn)(uintptr_t curSp,
                                                 uint32_t remainingBytes,
                                                 uintptr_t curIP,

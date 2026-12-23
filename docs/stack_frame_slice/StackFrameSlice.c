@@ -1,7 +1,7 @@
 /*
  * StackFrameSlice.c - GC-agnostic continuation / copied stack-frame slice (v2).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "StackFrameSlice.h"
@@ -272,6 +272,7 @@ static int walk_chain_frames(uintptr_t payloadBase,
   }
 
   uint32_t framesWalked = 0U;
+  uint32_t cTransitionDepth = 0U;
   while (curIP != (uintptr_t)0U) {
     if (framesWalked >= SFS_MAX_FRAMES_PER_SLICE) {
       return SFS_ERR_LOOP;
@@ -282,7 +283,86 @@ static int walk_chain_frames(uintptr_t payloadBase,
     memset(&info, 0, sizeof(info));
     StackFrameLookupStatus status = lookupFn(strippedIP, &info, lookupCtx);
 
-    if (status == SFS_LOOKUP_UNKNOWN) {
+    if (status == SFS_LOOKUP_C_TRANSITION) {
+      if (fallbackFn == NULL) {
+        return REFMAP_ERR_UNKNOWN_IP;
+      }
+      uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
+      bool valid = (cTransitionDepth < SFS_MAX_C_TRANSITION_DEPTH) &&
+                   (info.callerSpDeltaBytes > 0U) &&
+                   ((info.callerSpDeltaBytes &
+                     (uint32_t)(sizeof(uintptr_t) - 1U)) == 0U) &&
+                   (info.callerSpDeltaBytes <= remaining) &&
+                   (info.returnAddrOffset >= 0) &&
+                   ((uint32_t)info.returnAddrOffset <= info.callerSpDeltaBytes) &&
+                   ((info.callerSpDeltaBytes - (uint32_t)info.returnAddrOffset) >=
+                    sizeof(uintptr_t)) &&
+                   (((uint32_t)info.returnAddrOffset &
+                     (uint32_t)(sizeof(uintptr_t) - 1U)) == 0U) &&
+                   ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) ==
+                    0U);
+      if (valid) {
+        for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+          if ((info.csrPresentMask & (1U << r)) != 0U) {
+            if ((info.csrSaveOffsets[r] &
+                 (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U ||
+                info.csrSaveOffsets[r] > info.callerSpDeltaBytes ||
+                (info.callerSpDeltaBytes - info.csrSaveOffsets[r]) <
+                    sizeof(uintptr_t) ||
+                info.csrSaveOffsets[r] == (uint32_t)info.returnAddrOffset) {
+              valid = false;
+              break;
+            }
+            for (uint32_t r2 = 0U; r2 < r; ++r2) {
+              if ((info.csrPresentMask & (1U << r2)) != 0U &&
+                  info.csrSaveOffsets[r2] == info.csrSaveOffsets[r]) {
+                valid = false;
+                break;
+              }
+            }
+            if (!valid) {
+              break;
+            }
+          }
+        }
+      }
+      if (!valid) {
+        int frc = fallbackFn(oldSp, remaining, strippedIP, fallbackCtx);
+        if (frc != REFMAP_OK) {
+          return frc;
+        }
+        framesWalked++;
+        break;
+      }
+
+      /* Conservatively scan/pin only this C transition frame. In RELOCATE
+       * mode, slotVisitor must honor pins established by fallbackFn; callers
+       * distinguishing SCAN_ONLY vs RELOCATE pass that mode via fallbackCtx. */
+      int frc = fallbackFn(oldSp, info.callerSpDeltaBytes, strippedIP,
+                           fallbackCtx);
+      if (frc != REFMAP_OK) {
+        return frc;
+      }
+      framesWalked++;
+      cTransitionDepth++;
+
+      if (remaining == info.callerSpDeltaBytes) {
+        break;
+      }
+
+      uintptr_t nextIP = SFS_LoadPtrSlot(
+          (const void *)(oldSp + (uintptr_t)(uint32_t)info.returnAddrOffset));
+      for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+        if ((info.csrPresentMask & (1U << r)) != 0U) {
+          regAddrs[r] = (void *)(oldSp + (uintptr_t)info.csrSaveOffsets[r]);
+        }
+      }
+      curSp = oldSp + (uintptr_t)info.callerSpDeltaBytes;
+      curIP = nextIP;
+      continue;
+    }
+
+    if (status != SFS_LOOKUP_EXACT) {
       if (fallbackFn == NULL) {
         return REFMAP_ERR_UNKNOWN_IP;
       }
@@ -294,6 +374,8 @@ static int walk_chain_frames(uintptr_t payloadBase,
       framesWalked++;
       break;
     }
+
+    cTransitionDepth = 0U;
 
     uint32_t remaining = (uint32_t)(sliceEnd - oldSp);
     if (info.frameSizeBytes > remaining) {

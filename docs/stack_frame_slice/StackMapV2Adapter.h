@@ -72,6 +72,18 @@ typedef bool (*StackMapV2FpDeltaHook)(
     int64_t *outFpToSpDelta,
     void *ctx);
 
+/*
+ * Optional hook invoked when a PC lookup misses .llvm_stackmaps, allowing
+ * an external .eh_frame / CFI index to identify a C transition frame whose
+ * callee-saved register slots and return address bridge into managed frames.
+ * Returns true if outInfo was populated with valid frame geometry
+ * (callerSpDeltaBytes > 0, valid returnAddrOffset, and saved CSR offsets).
+ */
+typedef bool (*StackMapV2TransitionHook)(
+    uintptr_t strippedPC,
+    SafepointFrameInfo *outInfo,
+    void *ctx);
+
 typedef struct StackMapV2Options {
   bool rejectDuplicatePcs;           /* True -> return SMV2_ERR_DUPLICATE_PC */
   bool fallbackOnUnsupportedDerived; /* True -> mark record REFMAP_UNKNOWN_OFFSET
@@ -84,6 +96,8 @@ typedef struct StackMapV2Options {
   void *csrHookCtx;
   StackMapV2FpDeltaHook fpDeltaHook; /* Optional verified FP-to-SP delta hook */
   void *fpDeltaHookCtx;
+  StackMapV2TransitionHook transitionHook; /* Optional C-transition CFI hook */
+  void *transitionHookCtx;
 } StackMapV2Options;
 
 typedef struct StackMapV2Stats {
@@ -113,6 +127,8 @@ typedef struct StackMapV2Index {
   uint32_t *hashSlots;            /* Power-of-2 open-addressing -> index */
   uint32_t hashMask;
   uintptr_t pieSlide;             /* Runtime ASLR slide subtracted in Lookup */
+  StackMapV2TransitionHook transitionHook;
+  void *transitionHookCtx;
   StackMapV2Stats stats;
 } StackMapV2Index;
 

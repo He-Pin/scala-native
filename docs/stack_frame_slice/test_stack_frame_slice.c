@@ -2,7 +2,7 @@
  * test_stack_frame_slice.c - Round 2 adversarial & concurrency tests for
  * ReferenceMap v2 & StackFrameSlice v2.
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "ReferenceMap.h"
@@ -769,6 +769,491 @@ static void test_publish_vs_consume_dirty(void) {
 
 #endif
 
+
+/* ---------------- C transition frame pierce bridge tests ---------------- */
+
+typedef struct {
+  uintptr_t sp[16];
+  uint32_t bytes[16];
+  uintptr_t ip[16];
+  uint32_t lastBytes;
+  uint32_t count;
+} FallbackLog;
+
+static int log_fallback(uintptr_t curSp, uint32_t remainingBytes,
+                        uintptr_t curIP, void *ctx) {
+  FallbackLog *log = (FallbackLog *)ctx;
+  if (log->count < 16U) {
+    log->sp[log->count] = curSp;
+    log->bytes[log->count] = remainingBytes;
+    log->ip[log->count] = curIP;
+  }
+  log->lastBytes = remainingBytes;
+  log->count++;
+  return REFMAP_OK;
+}
+
+typedef struct {
+  uint32_t mapManaged1;
+  uint32_t mapManaged2;
+  uint32_t corruptMode;
+  uint32_t loopCount;
+} TransitionLookupCtx;
+
+static StackFrameLookupStatus transition_lookup_fn(uintptr_t strippedIP,
+                                                   SafepointFrameInfo *outInfo,
+                                                   void *ctx) {
+  TransitionLookupCtx *tc = (TransitionLookupCtx *)ctx;
+  if (tc->corruptMode == 1U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Zero callerSpDeltaBytes */
+    outInfo->callerSpDeltaBytes = 0U;
+    outInfo->returnAddrOffset = 0;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 2U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Out-of-bounds returnAddrOffset */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 64;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 3U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Misaligned returnAddrOffset */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 52;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 4U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Exceed SFS_MAX_C_TRANSITION_DEPTH */
+    tc->loopCount++;
+    outInfo->callerSpDeltaBytes = 16U;
+    outInfo->returnAddrOffset = 8;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 5U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Out-of-bounds CSR save offset */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 1U;
+    outInfo->csrSaveOffsets[0] = 64U;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 6U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Overlapping CSR save offset == returnAddrOffset */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 1U;
+    outInfo->csrSaveOffsets[0] = 56U;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 7U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Duplicate/overlapping CSR save offsets */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 0x3U;
+    outInfo->csrSaveOffsets[0] = 16U;
+    outInfo->csrSaveOffsets[1] = 16U;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (tc->corruptMode == 8U && strippedIP == (uintptr_t)0xC0001U) {
+    /* Misaligned callerSpDeltaBytes */
+    outInfo->callerSpDeltaBytes = 60U;
+    outInfo->returnAddrOffset = 48;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+
+  if (strippedIP == (uintptr_t)0xC0001U) {
+    /* switchTo: 64B C frame, CSR reg 0 saved at +16, RA at +56 */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 1U;
+    outInfo->csrSaveOffsets[0] = 16U;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (strippedIP == (uintptr_t)0xC0002U) {
+    /* oneshot_suspend: 48B C frame, RA at +40 */
+    outInfo->callerSpDeltaBytes = 48U;
+    outInfo->returnAddrOffset = 40;
+    outInfo->csrPresentMask = 0U;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (strippedIP == (uintptr_t)0xA0001U) {
+    outInfo->mapOffset = tc->mapManaged1;
+    outInfo->frameSizeBytes = 64U;
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 0U;
+    return SFS_LOOKUP_EXACT;
+  }
+  if (strippedIP == (uintptr_t)0xA0002U) {
+    outInfo->mapOffset = tc->mapManaged2;
+    outInfo->frameSizeBytes = 64U;
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 0U;
+    return SFS_LOOKUP_EXACT;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+typedef struct {
+  uintptr_t fromRef;
+  uintptr_t toRef;
+  bool mutate;
+  uint32_t visits;
+  uint32_t relocated;
+} SimpleRelocCtx;
+
+static void simple_reloc_visitor(void *slotPtr, int32_t loc, bool isNarrow,
+                                 bool isReg, void *ctx) {
+  (void)loc;
+  (void)isReg;
+  assert(!isNarrow);
+  SimpleRelocCtx *rc = (SimpleRelocCtx *)ctx;
+  rc->visits++;
+  uintptr_t v = SFS_LoadPtrSlot(slotPtr);
+  if (rc->mutate && v == rc->fromRef) {
+    SFS_StorePtrSlot(slotPtr, rc->toRef);
+    rc->relocated++;
+  }
+}
+
+static void test_c_transition_pierce_bridge(void) {
+  uint8_t table[256];
+  uint32_t off1 = 0U, off2 = 0U;
+  uint8_t scratch[128];
+  uint32_t len1 = 0U, len2 = 0U;
+
+  /* Managed Frame 1: stack slot +8 and CSR reg 0 */
+  int32_t slots1[] = {8};
+  ReferenceMapRawDesc d1 = {0U, 1U, slots1, 1U, 0U, NULL};
+  assert(ReferenceMap_NormalizeAndEncode(&d1, scratch, sizeof(scratch),
+                                         table, sizeof(table),
+                                         &len1) == REFMAP_OK);
+  off1 = 0U;
+
+  /* Managed Frame 2: stack slot +16 */
+  int32_t slots2[] = {16};
+  ReferenceMapRawDesc d2 = {0U, 1U, slots2, 0U, 0U, NULL};
+  assert(ReferenceMap_NormalizeAndEncode(&d2, scratch, sizeof(scratch),
+                                         table + len1, sizeof(table) - len1,
+                                         &len2) == REFMAP_OK);
+  off2 = len1;
+
+  const uintptr_t oldObj = (uintptr_t)0x10000000ULL;
+  const uintptr_t newObj = (uintptr_t)0x20000000ULL;
+
+  /* Stack: switchTo(64B) -> oneshot_suspend(48B) -> Managed1(64B) -> Managed2(64B) = 240B */
+  uint8_t payload[240];
+  memset(payload, 0, sizeof(payload));
+  /* switchTo saved CSR reg 0 at payload + 16 */
+  SFS_StorePtrSlot(payload + 16, oldObj);
+  /* switchTo return addr at payload + 56 -> oneshot_suspend */
+  SFS_StorePtrSlot(payload + 56, (uintptr_t)0xC0002U);
+  /* oneshot_suspend return addr at payload + 64 + 40 = 104 -> Managed1 */
+  SFS_StorePtrSlot(payload + 104, (uintptr_t)0xA0001U);
+  /* Managed1 live stack slot at payload + 112 + 8 = 120 */
+  SFS_StorePtrSlot(payload + 120, oldObj);
+  /* Managed1 return addr at payload + 112 + 56 = 168 -> Managed2 */
+  SFS_StorePtrSlot(payload + 168, (uintptr_t)0xA0002U);
+  /* Managed2 live stack slot at payload + 176 + 16 = 192 */
+  SFS_StorePtrSlot(payload + 192, oldObj);
+
+  StackFrameSlice slice;
+  StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                       0U, NULL);
+  StackFrameSlice_Publish(&slice, (uintptr_t)0xC0001U, false, NULL, NULL);
+
+  TransitionLookupCtx tctx = {off1, off2, 0U, 0U};
+
+  /* 1. SCAN_ONLY (STW): exact 2 fallback calls, zero mutations */
+  {
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    SimpleRelocCtx rctx = {oldObj, newObj, false, 0U, 0U};
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_ScanChainSTW(
+               &slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               log_fallback, &flog, simple_reloc_visitor, NULL, &rctx,
+               &walked) == REFMAP_OK);
+    assert(walked == 4U);
+    assert(flog.count == 2U);
+    assert(flog.sp[0] == (uintptr_t)payload);
+    assert(flog.bytes[0] == 64U);
+    assert(flog.sp[1] == (uintptr_t)(payload + 64));
+    assert(flog.bytes[1] == 48U);
+    assert(rctx.visits == 3U);
+    assert(SFS_LoadPtrSlot(payload + 16) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 120) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 192) == oldObj);
+  }
+
+  /* 2. WalkChainConcurrent (SCAN_ONLY): same exact bridge behavior */
+  {
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    SimpleRelocCtx rctx = {oldObj, newObj, false, 0U, 0U};
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_WalkChainConcurrent(
+               &slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               log_fallback, &flog, REFMAP_WALK_SCAN_ONLY,
+               simple_reloc_visitor, NULL, &rctx, &walked) == REFMAP_OK);
+    assert(walked == 4U);
+    assert(flog.count == 2U);
+    assert(flog.bytes[0] == 64U && flog.bytes[1] == 48U);
+    assert(rctx.visits == 3U);
+  }
+
+  /* 3. RelocateChainSTW: updates switchTo saved CSR slot + both managed frames */
+  {
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    SimpleRelocCtx rctx = {oldObj, newObj, true, 0U, 0U};
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_RelocateChainSTW(
+               &slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               log_fallback, &flog, simple_reloc_visitor, NULL, &rctx,
+               &walked) == REFMAP_OK);
+    assert(walked == 4U);
+    assert(flog.count == 2U);
+    assert(flog.sp[0] == (uintptr_t)payload);
+    assert(flog.bytes[0] == 64U);
+    assert(flog.sp[1] == (uintptr_t)(payload + 64));
+    assert(flog.bytes[1] == 48U);
+    assert(rctx.visits == 3U);
+    assert(rctx.relocated == 3U);
+    /* Verify real saved CSR slot on switchTo frame was relocated in place! */
+    assert(SFS_LoadPtrSlot(payload + 16) == newObj);
+    assert(SFS_LoadPtrSlot(payload + 120) == newObj);
+    assert(SFS_LoadPtrSlot(payload + 192) == newObj);
+  }
+
+  /* 4. Unknown IP falls back to conservative remainder scan + break */
+  {
+    StackFrameSlice unk;
+    StackFrameSlice_Init(&unk, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0U, NULL);
+    StackFrameSlice_Publish(&unk, (uintptr_t)0xDEADBEEFU, false, NULL, NULL);
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_ScanChainSTW(
+               &unk, table, len1 + len2, transition_lookup_fn, &tctx,
+               log_fallback, &flog, simple_reloc_visitor, NULL, NULL,
+               &walked) == REFMAP_OK);
+    assert(walked == 1U);
+    assert(flog.count == 1U);
+    assert(flog.sp[0] == (uintptr_t)payload);
+    assert(flog.bytes[0] == (uint32_t)sizeof(payload));
+  }
+
+  /* 5. Corrupt metadata & depth guard fail safely to remainder scan + break */
+  for (uint32_t mode = 1U; mode <= 8U; ++mode) {
+    uint8_t loopBuf[16U * (SFS_MAX_C_TRANSITION_DEPTH + 4U)];
+    memset(loopBuf, 0, sizeof(loopBuf));
+    for (uint32_t i = 0U; i < SFS_MAX_C_TRANSITION_DEPTH + 3U; ++i) {
+      SFS_StorePtrSlot(loopBuf + i * 16U + 8U, (uintptr_t)0xC0001U);
+    }
+    TransitionLookupCtx cctx = {off1, off2, mode, 0U};
+    StackFrameSlice cs;
+    StackFrameSlice_Init(&cs, (uintptr_t)loopBuf, (uint32_t)sizeof(loopBuf),
+                         0U, NULL);
+    StackFrameSlice_Publish(&cs, (uintptr_t)0xC0001U, false, NULL, NULL);
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_ScanChainSTW(
+               &cs, table, len1 + len2, transition_lookup_fn, &cctx,
+               log_fallback, &flog, simple_reloc_visitor, NULL, NULL,
+               &walked) == REFMAP_OK);
+    if (mode == 4U) {
+      assert(flog.count == SFS_MAX_C_TRANSITION_DEPTH + 1U);
+      assert(flog.lastBytes ==
+             (uint32_t)sizeof(loopBuf) - 16U * SFS_MAX_C_TRANSITION_DEPTH);
+    } else {
+      assert(flog.count == 1U);
+      assert(flog.bytes[0] == (uint32_t)sizeof(loopBuf));
+      assert(walked == 1U);
+    }
+  }
+
+  /* 6. Missing fallbackFn returns REFMAP_ERR_UNKNOWN_IP */
+  {
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_ScanChainSTW(
+               &slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               NULL, NULL, simple_reloc_visitor, NULL, NULL,
+               &walked) == REFMAP_ERR_UNKNOWN_IP);
+  }
+}
+
+static int failing_fallback(uintptr_t curSp, uint32_t remainingBytes,
+                            uintptr_t curIP, void *ctx) {
+  (void)curSp;
+  (void)remainingBytes;
+  (void)curIP;
+  (void)ctx;
+  return REFMAP_ERR_BOUNDS;
+}
+
+typedef struct {
+  uintptr_t base;
+  intptr_t delta;
+  uint32_t derivedObs;
+} DerivedCsrRelocCtx;
+
+static void derived_csr_slot(void *slotPtr, int32_t loc, bool isNarrow,
+                             bool isReg, void *ctx) {
+  (void)loc;
+  (void)isReg;
+  assert(!isNarrow);
+  DerivedCsrRelocCtx *dc = (DerivedCsrRelocCtx *)ctx;
+  uintptr_t v = SFS_LoadPtrSlot(slotPtr);
+  if (v == dc->base) {
+    SFS_StorePtrSlot(slotPtr, (uintptr_t)((intptr_t)v + dc->delta));
+  }
+}
+
+static void derived_csr_observer(void *derivedSlotPtr, void *baseSlotPtr,
+                                 int32_t derivedLoc, bool derivedIsReg,
+                                 int32_t baseLoc, bool baseIsReg,
+                                 void *ctx) {
+  (void)derivedSlotPtr;
+  (void)baseSlotPtr;
+  (void)derivedLoc;
+  (void)baseLoc;
+  DerivedCsrRelocCtx *dc = (DerivedCsrRelocCtx *)ctx;
+  assert(derivedIsReg && baseIsReg);
+  dc->derivedObs++;
+}
+
+static StackFrameLookupStatus derived_csr_lookup(uintptr_t strippedIP,
+                                                 SafepointFrameInfo *outInfo,
+                                                 void *ctx) {
+  uint32_t mapOff = *(const uint32_t *)ctx;
+  if (strippedIP == (uintptr_t)0xC0010U) {
+    /* C transition frame saving CSR 0 (base) at +16 and CSR 1 (derived) at +24 */
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 0x3U;
+    outInfo->csrSaveOffsets[0] = 16U;
+    outInfo->csrSaveOffsets[1] = 24U;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  if (strippedIP == (uintptr_t)0xA0010U) {
+    outInfo->mapOffset = mapOff;
+    outInfo->frameSizeBytes = 64U;
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    outInfo->csrPresentMask = 0U;
+    return SFS_LOOKUP_EXACT;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+static StackFrameLookupStatus bottom_c_lookup(uintptr_t strippedIP,
+                                              SafepointFrameInfo *outInfo,
+                                              void *ctx) {
+  (void)ctx;
+  if (strippedIP == (uintptr_t)0xC0020U) {
+    outInfo->callerSpDeltaBytes = 64U;
+    outInfo->returnAddrOffset = 56;
+    return SFS_LOOKUP_C_TRANSITION;
+  }
+  return SFS_LOOKUP_UNKNOWN;
+}
+
+static void test_c_transition_round2_edge_cases(void) {
+  /* (c) & (d) Derived CSR register saved in C transition frame across both
+   * RelocateChainSTW and WalkChainConcurrent(REFMAP_WALK_RELOCATE). */
+  uint8_t table[128];
+  uint8_t scratch[128];
+  uint32_t encLen = 0U;
+  ReferenceMapRawDerived drv = {true, 1U, 0, true, 0U, 0};
+  ReferenceMapRawDesc desc = {0U, 0U, NULL, 1U, 1U, &drv};
+  assert(ReferenceMap_NormalizeAndEncode(&desc, scratch, sizeof(scratch),
+                                         table, sizeof(table),
+                                         &encLen) == REFMAP_OK);
+  uint32_t mapOff = 0U;
+
+  for (int useConcurrent = 0; useConcurrent < 2; ++useConcurrent) {
+    const uintptr_t oldBase = (uintptr_t)0x50000000ULL;
+    const intptr_t delta = 0x1000;
+    const uintptr_t oldDerived = oldBase + 32U;
+
+    uint8_t payload[128];
+    memset(payload, 0, sizeof(payload));
+    SFS_StorePtrSlot(payload + 16, oldBase);
+    SFS_StorePtrSlot(payload + 24, oldDerived);
+    SFS_StorePtrSlot(payload + 56, (uintptr_t)0xA0010U);
+
+    StackFrameSlice slice;
+    StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0U, NULL);
+    StackFrameSlice_Publish(&slice, (uintptr_t)0xC0010U, false, NULL, NULL);
+
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    DerivedCsrRelocCtx dctx = {oldBase, delta, 0U};
+    uint32_t walked = 0U;
+    int rc;
+    if (useConcurrent) {
+      rc = StackFrameSlice_WalkChainConcurrent(
+          &slice, table, encLen, derived_csr_lookup, &mapOff,
+          log_fallback, &flog, REFMAP_WALK_RELOCATE,
+          derived_csr_slot, derived_csr_observer, &dctx, &walked);
+    } else {
+      rc = StackFrameSlice_RelocateChainSTW(
+          &slice, table, encLen, derived_csr_lookup, &mapOff,
+          log_fallback, &flog, derived_csr_slot, derived_csr_observer, &dctx,
+          &walked);
+    }
+    assert(rc == REFMAP_OK);
+    assert(walked == 2U);
+    assert(flog.count == 1U && flog.bytes[0] == 64U);
+    assert(dctx.derivedObs == 1U);
+    assert(SFS_LoadPtrSlot(payload + 16) == (uintptr_t)((intptr_t)oldBase + delta));
+    assert(SFS_LoadPtrSlot(payload + 24) == (uintptr_t)((intptr_t)oldDerived + delta));
+  }
+
+  /* (e) fallbackFn returning non-REFMAP_OK error propagates cleanly. */
+  {
+    uint8_t payload[128];
+    memset(payload, 0, sizeof(payload));
+    SFS_StorePtrSlot(payload + 56, (uintptr_t)0xA0010U);
+    StackFrameSlice slice;
+    StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0U, NULL);
+    StackFrameSlice_Publish(&slice, (uintptr_t)0xC0010U, false, NULL, NULL);
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_ScanChainSTW(
+               &slice, table, encLen, derived_csr_lookup, &mapOff,
+               failing_fallback, NULL, derived_csr_slot, NULL, NULL,
+               &walked) == REFMAP_ERR_BOUNDS);
+  }
+
+  /* (f) Bottom C transition frame (remaining == callerSpDeltaBytes) terminates cleanly. */
+  {
+    uint8_t payload[64];
+    memset(payload, 0, sizeof(payload));
+    SFS_StorePtrSlot(payload + 56, (uintptr_t)0xDEADBEEFU);
+    StackFrameSlice slice;
+    StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0U, NULL);
+    StackFrameSlice_Publish(&slice, (uintptr_t)0xC0020U, false, NULL, NULL);
+    FallbackLog flog;
+    memset(&flog, 0, sizeof(flog));
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_ScanChainSTW(
+               &slice, NULL, 0U, bottom_c_lookup, NULL,
+               log_fallback, &flog, NULL, NULL, NULL,
+               &walked) == REFMAP_OK);
+    assert(walked == 1U);
+    assert(flog.count == 1U);
+    assert(flog.bytes[0] == 64U);
+  }
+}
+
+
 int main(void) {
   test_round3_edge_cases();
   test_self_roots_only_no_overrun();
@@ -779,6 +1264,8 @@ int main(void) {
   test_memcpy_move_and_write_barrier();
   test_recursive_identical_ip_and_csr_chain();
   test_dos_and_transactional();
+  test_c_transition_pierce_bridge();
+  test_c_transition_round2_edge_cases();
 #ifdef SFS_TEST_TSAN
   test_tsan_stress();
   test_racing_publish_never_corrupts_ip();

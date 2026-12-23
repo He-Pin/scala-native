@@ -973,12 +973,210 @@ static void test_p0_p2_review_fixes(void) {
   printf("[PASS] test_p0_p2_review_fixes\n");
 }
 
+
+typedef struct {
+  uintptr_t sp[8];
+  uint32_t bytes[8];
+  uint32_t count;
+} CfiFallbackLog;
+
+static int cfi_log_fallback(uintptr_t curSp, uint32_t remainingBytes,
+                            uintptr_t curIP, void *ctx) {
+  (void)curIP;
+  CfiFallbackLog *log = (CfiFallbackLog *)ctx;
+  if (log->count < 8U) {
+    log->sp[log->count] = curSp;
+    log->bytes[log->count] = remainingBytes;
+  }
+  log->count++;
+  return REFMAP_OK;
+}
+
+typedef struct {
+  uintptr_t fromRef;
+  uintptr_t toRef;
+  uint32_t relocated;
+} CfiRelocCtx;
+
+static void cfi_reloc_visitor(void *slotPtr, int32_t loc, bool isNarrow,
+                              bool isReg, void *ctx) {
+  (void)loc;
+  (void)isReg;
+  assert(!isNarrow);
+  CfiRelocCtx *rc = (CfiRelocCtx *)ctx;
+  if (SFS_LoadPtrSlot(slotPtr) == rc->fromRef) {
+    SFS_StorePtrSlot(slotPtr, rc->toRef);
+    rc->relocated++;
+  }
+}
+
+static void sm_u8(ByteBuf *b, uint8_t v) { bb_u8(b, v); }
+static void sm_u16(ByteBuf *b, uint16_t v) { bb_u16(b, v); }
+static void sm_u32(ByteBuf *b, uint32_t v) { bb_u32(b, v); }
+static void sm_u64(ByteBuf *b, uint64_t v) { bb_u64(b, v); }
+static void sm_loc(ByteBuf *b, uint8_t type, uint16_t size, uint16_t reg,
+                   int32_t off) {
+  sm_u8(b, type);
+  sm_u8(b, 0U);
+  sm_u16(b, size);
+  sm_u16(b, reg);
+  sm_u16(b, 0U);
+  sm_u32(b, (uint32_t)off);
+}
+
+static void test_transition_hook_e2e(void) {
+  /* Build synthetic x86_64 .eh_frame for:
+   * - switchTo:        [0x10000, 0x10040) CFA=SP+64, RA@CFA-8 (SP+56), RBX@CFA-48 (SP+16)
+   * - oneshot_suspend: [0x11000, 0x11030) CFA=SP+48, RA@CFA-8 (SP+40)
+   * - dynamic_cfa:     [0x12000, 0x12020) DW_CFA_def_cfa_expression
+   * - fp_based:        [0x13000, 0x13020) CFA=RBP+16
+   */
+  ByteBuf eh;
+  bb_init(&eh);
+  size_t cie = emit_x86_64_cie(&eh);
+
+  size_t f = 0U;
+  emit_fde_header(&eh, &f, cie, 0x10000U, 0x40U);
+  bb_u8(&eh, 0x41U);
+  bb_u8(&eh, 0x0EU); bb_uleb(&eh, 64U); /* CFA = RSP + 64 */
+  bb_u8(&eh, 0x83U); bb_uleb(&eh, 6U);  /* RBX (reg 3, CSR 0) = CFA - 48 => SP + 16 */
+  bb_end_record(&eh, f);
+
+  emit_fde_header(&eh, &f, cie, 0x11000U, 0x30U);
+  bb_u8(&eh, 0x41U);
+  bb_u8(&eh, 0x0EU); bb_uleb(&eh, 48U); /* CFA = RSP + 48 */
+  bb_end_record(&eh, f);
+
+  emit_fde_header(&eh, &f, cie, 0x12000U, 0x20U);
+  bb_u8(&eh, 0x0FU); bb_uleb(&eh, 1U); bb_u8(&eh, 0x30U); /* def_cfa_expression */
+  bb_end_record(&eh, f);
+
+  emit_fde_header(&eh, &f, cie, 0x13000U, 0x20U);
+  bb_u8(&eh, 0x41U);
+  bb_u8(&eh, 0x0DU); bb_uleb(&eh, 6U); /* def_cfa_register RBP */
+  bb_end_record(&eh, f);
+
+  emit_fde_header(&eh, &f, cie, 0x0U, 0x20U);
+  bb_u8(&eh, 0x41U);
+  bb_u8(&eh, 0x0EU); bb_uleb(&eh, 32U); /* CFA = RSP + 32 */
+  bb_end_record(&eh, f);
+
+  bb_u32(&eh, 0U);
+
+  CfiCsrOptions cfiOpts;
+  memset(&cfiOpts, 0, sizeof(cfiOpts));
+  cfiOpts.arch = CFI_ARCH_X86_64;
+  CfiCsrIndex cfiIdx;
+  assert(CfiCsrIndex_Parse(&cfiIdx, eh.data, eh.len, &cfiOpts) == CFI_OK);
+
+  /* Direct CfiCsrExtractor_TransitionHook checks */
+  SafepointFrameInfo sfi;
+  memset(&sfi, 0, sizeof(sfi));
+  /* RA - 1: passing pcEnd (0x10040) hits FDE [0x10000, 0x10040) */
+  assert(CfiCsrExtractor_TransitionHook(0x10040U, &sfi, &cfiIdx) == true);
+  assert(sfi.callerSpDeltaBytes == 64U);
+  assert(sfi.returnAddrOffset == 56);
+  assert(sfi.csrPresentMask == 1U);
+  assert(sfi.csrSaveOffsets[0] == 16U);
+
+  assert(CfiCsrExtractor_TransitionHook(0x11020U, &sfi, &cfiIdx) == true);
+  assert(sfi.callerSpDeltaBytes == 48U);
+  assert(sfi.returnAddrOffset == 40);
+  assert(sfi.csrPresentMask == 0U);
+
+  /* strippedPC == 0, dynamic CFA, unresolved FP-based, and missing PC return false */
+  assert(CfiCsrExtractor_TransitionHook(0U, &sfi, &cfiIdx) == false);
+  assert(CfiCsrExtractor_TransitionHook(0x12010U, &sfi, &cfiIdx) == false);
+  assert(CfiCsrExtractor_TransitionHook(0x13010U, &sfi, &cfiIdx) == false);
+  assert(CfiCsrExtractor_TransitionHook(0x99999U, &sfi, &cfiIdx) == false);
+
+  /* Build synthetic .llvm_stackmaps v3 for Managed1 (0x20010) and Managed2 (0x21010) */
+  ByteBuf sm;
+  bb_init(&sm);
+  sm_u8(&sm, 3U); sm_u8(&sm, 0U); sm_u16(&sm, 0U);
+  sm_u32(&sm, 2U); sm_u32(&sm, 0U); sm_u32(&sm, 2U);
+  /* Func 0: Managed1 at 0x20000, stackSize 56 (delta 64, RA at +56) */
+  sm_u64(&sm, 0x20000U); sm_u64(&sm, 56U); sm_u64(&sm, 1U);
+  /* Func 1: Managed2 at 0x21000, stackSize 56 (delta 64, RA at +56) */
+  sm_u64(&sm, 0x21000U); sm_u64(&sm, 56U); sm_u64(&sm, 1U);
+  /* Record 0: Managed1 @ 0x20010, live ref in RBX (DWARF 3, CSR 0) + SP+8 */
+  sm_u64(&sm, 1U); sm_u32(&sm, 0x10U); sm_u16(&sm, 0U); sm_u16(&sm, 7U);
+  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SMV2_LOC_REGISTER, 8U, 3U, 0);
+  sm_loc(&sm, SMV2_LOC_REGISTER, 8U, 3U, 0);
+  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 8);
+  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 8);
+  while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
+  sm_u16(&sm, 0U); sm_u16(&sm, 0U);
+  while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
+  /* Record 1: Managed2 @ 0x21010, live ref in SP+16 */
+  sm_u64(&sm, 2U); sm_u32(&sm, 0x10U); sm_u16(&sm, 0U); sm_u16(&sm, 5U);
+  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 16);
+  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 16);
+  while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
+  sm_u16(&sm, 0U); sm_u16(&sm, 0U);
+  while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
+
+  StackMapV2Options smOpts;
+  memset(&smOpts, 0, sizeof(smOpts));
+  smOpts.allowNonPointerLocations = true;
+  smOpts.transitionHook = CfiCsrExtractor_TransitionHook;
+  smOpts.transitionHookCtx = &cfiIdx;
+  StackMapV2Index smIdx;
+  assert(StackMapV2_Parse(&smIdx, sm.data, sm.len, &smOpts) == SMV2_OK);
+
+  const uintptr_t oldObj = (uintptr_t)0x30000000ULL;
+  const uintptr_t newObj = (uintptr_t)0x40000000ULL;
+  uint8_t payload[240];
+  memset(payload, 0, sizeof(payload));
+  SFS_StorePtrSlot(payload + 16, oldObj);       /* switchTo saved RBX slot */
+  SFS_StorePtrSlot(payload + 56, 0x11020U);     /* -> oneshot_suspend */
+  SFS_StorePtrSlot(payload + 104, 0x20010U);    /* -> Managed1 */
+  SFS_StorePtrSlot(payload + 120, oldObj);      /* Managed1 SP+8 */
+  SFS_StorePtrSlot(payload + 168, 0x21010U);    /* -> Managed2 */
+  SFS_StorePtrSlot(payload + 192, oldObj);      /* Managed2 SP+16 */
+
+  StackFrameSlice slice;
+  StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                       0U, NULL);
+  StackFrameSlice_Publish(&slice, 0x10020U, false, NULL, NULL);
+
+  CfiFallbackLog flog;
+  memset(&flog, 0, sizeof(flog));
+  CfiRelocCtx rctx = {oldObj, newObj, 0U};
+  uint32_t walked = 0U;
+  assert(StackFrameSlice_RelocateChainSTW(
+             &slice, smIdx.pool, smIdx.poolSize, StackMapV2_Lookup, &smIdx,
+             cfi_log_fallback, &flog, cfi_reloc_visitor, NULL, &rctx,
+             &walked) == REFMAP_OK);
+  assert(walked == 4U);
+  assert(flog.count == 2U);
+  assert(flog.sp[0] == (uintptr_t)payload && flog.bytes[0] == 64U);
+  assert(flog.sp[1] == (uintptr_t)(payload + 64) && flog.bytes[1] == 48U);
+  assert(rctx.relocated == 3U);
+  assert(SFS_LoadPtrSlot(payload + 16) == newObj);
+  assert(SFS_LoadPtrSlot(payload + 120) == newObj);
+  assert(SFS_LoadPtrSlot(payload + 192) == newObj);
+
+  StackMapV2_Destroy(&smIdx);
+  CfiCsrIndex_Destroy(&cfiIdx);
+  bb_free(&sm);
+  bb_free(&eh);
+  printf("[PASS] test_transition_hook_e2e\n");
+}
+
 int main(int argc, char **argv) {
   test_x86_64_synthetic();
   test_aarch64_synthetic();
   test_malformed_and_dos();
   test_review_regressions();
   test_p0_p2_review_fixes();
+  test_transition_hook_e2e();
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--elf") == 0 && i + 1 < argc) {
