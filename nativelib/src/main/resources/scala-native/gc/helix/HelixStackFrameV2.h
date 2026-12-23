@@ -17,8 +17,8 @@
 #include "StackFrameSlice.h"
 #include "StackMapAdapter.h"
 #include "CfiCsrExtractor.h"
-#include "HelixDelimccOneshot.h"
-#include "HelixDelimccMultishot.h"
+#include "StackSliceDelimccOneshot.h"
+#include "StackSliceDelimccMultishot.h"
 
 #ifdef __cplusplus
 extern "C" {

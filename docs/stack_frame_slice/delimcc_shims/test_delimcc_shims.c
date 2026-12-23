@@ -1,6 +1,6 @@
 /*
- * test_delimcc_shims.c - End-to-end verification of HelixDelimccOneshot and
- * HelixDelimccMultishot StackFrameSlice v2 integration shims.
+ * test_delimcc_shims.c - End-to-end verification of StackSliceDelimccOneshot and
+ * StackSliceDelimccMultishot StackFrameSlice v2 integration shims.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -9,8 +9,8 @@
 #define _DEFAULT_SOURCE
 #endif
 
-#include "HelixDelimccMultishot.h"
-#include "HelixDelimccOneshot.h"
+#include "StackSliceDelimccMultishot.h"
+#include "StackSliceDelimccOneshot.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -216,79 +216,79 @@ static void test_oneshot_null_and_bounds(const uint8_t *table,
                                          TestLookupCtx *lc) {
   uint32_t walked = 99U;
   uint16_t csrMask = 0xFFFFU;
-  HelixDelimccOneshot_Destroy(NULL);
-  assert(HelixDelimccOneshot_Resume(NULL, NULL, 0U, &csrMask) == REFMAP_OK);
+  StackSliceDelimccOneshot_Destroy(NULL);
+  assert(StackSliceDelimccOneshot_Resume(NULL, NULL, 0U, &csrMask) == REFMAP_OK);
   assert(csrMask == 0U);
-  assert(HelixDelimccOneshot_Resume(NULL, NULL, 4U, NULL) == REFMAP_ERR_ARG);
-  HelixDelimccOneshot_VisitHeaderRefs(NULL, test_slot_visitor, NULL);
-  assert(HelixDelimccOneshot_Park(NULL, 0U, 0U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Resume(NULL, NULL, 4U, NULL) == REFMAP_ERR_ARG);
+  StackSliceDelimccOneshot_VisitHeaderRefs(NULL, test_slot_visitor, NULL);
+  assert(StackSliceDelimccOneshot_Park(NULL, 0U, 0U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_OK);
-  assert(HelixDelimccOneshot_ScanSTW(NULL, table, tableSize, test_lookup, lc,
+  assert(StackSliceDelimccOneshot_ScanSTW(NULL, table, tableSize, test_lookup, lc,
                                      NULL, NULL, test_slot_visitor, NULL, NULL,
                                      &walked) == REFMAP_OK);
   assert(walked == 0U);
   walked = 99U;
-  assert(HelixDelimccOneshot_RelocateSTW(NULL, table, tableSize, test_lookup, lc,
+  assert(StackSliceDelimccOneshot_RelocateSTW(NULL, table, tableSize, test_lookup, lc,
                                          NULL, NULL, test_slot_visitor, NULL, NULL,
                                          &walked) == REFMAP_OK);
   assert(walked == 0U);
   walked = 99U;
-  assert(HelixDelimccOneshot_WalkConcurrent(NULL, table, tableSize, test_lookup, lc,
+  assert(StackSliceDelimccOneshot_WalkConcurrent(NULL, table, tableSize, test_lookup, lc,
                                             NULL, NULL, REFMAP_WALK_SCAN_ONLY,
                                             test_slot_visitor, NULL, NULL,
                                             &walked) == REFMAP_OK);
   assert(walked == 0U);
 
   /* SWITCH_FRAME offset helper validation (P0-3c). */
-  assert(HelixDelimccOneshot_AdjustedTopSp(0U, 64U, 4096U) == 0U);
-  assert(HelixDelimccOneshot_AdjustedTopSp(1024U, 0U, 4096U) == 0U);
-  assert(HelixDelimccOneshot_AdjustedTopSp(UINTPTR_MAX - 8U, 16U, 0U) == 0U);
-  assert(HelixDelimccOneshot_AdjustedTopSp(1024U, 64U, 1088U) == 0U); /* == bottom */
-  assert(HelixDelimccOneshot_AdjustedTopSp(1024U, 64U, 1056U) == 0U); /* > bottom */
-  assert(HelixDelimccOneshot_AdjustedTopSp(1024U, 64U, 4096U) == 1088U);
-  assert(HelixDelimccOneshot_AdjustedTopSp(1024U, 64U, 0U) == 1088U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(0U, 64U, 4096U) == 0U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1024U, 0U, 4096U) == 0U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(UINTPTR_MAX - 8U, 16U, 0U) == 0U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1024U, 64U, 1088U) == 0U); /* == bottom */
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1024U, 64U, 1056U) == 0U); /* > bottom */
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1024U, 64U, 4096U) == 1088U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1024U, 64U, 0U) == 1088U);
   /* Unaligned adjusted SP must be rejected. */
-  assert(HelixDelimccOneshot_AdjustedTopSp(1025U, 64U, 4096U) == 0U);
-  assert(HelixDelimccOneshot_AdjustedTopSp(1024U, 65U, 4096U) == 0U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1025U, 64U, 4096U) == 0U);
+  assert(StackSliceDelimccOneshot_AdjustedTopSp(1024U, 65U, 4096U) == 0U);
 
-  StackFrameSlice *s = HelixDelimccOneshot_Create();
+  StackFrameSlice *s = StackSliceDelimccOneshot_Create();
   assert(s != NULL);
-  assert(HelixDelimccOneshot_Park(s, 0U, 64U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 0U, 64U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_ERR_BOUNDS);
-  assert(HelixDelimccOneshot_Park(s, 64U, 64U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 64U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_ERR_BOUNDS);
-  assert(HelixDelimccOneshot_Park(s, 128U, 64U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 128U, 64U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_ERR_BOUNDS);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, 0U, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, 0U, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_ERR_ARG);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 1U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 1U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_ERR_ARG);
   /* Invalid guard-page intervals (P1-3(1)). */
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 4096U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 4096U,
                                   NULL, NULL, NULL) == REFMAP_ERR_ARG);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL,
                                   UINTPTR_MAX - 8U, 64U, NULL, NULL,
                                   NULL) == REFMAP_ERR_BOUNDS);
   assert((s->flags & SFS_STATE_MASK) == SFS_STATE_UNPUBLISHED);
 
   /* Reject Park while PUBLISHED, GC_BUSY, MODIFYING, or IMMUTABLE. */
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_PUBLISHED);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == SFS_ERR_BUSY);
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_GC_BUSY);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == SFS_ERR_BUSY);
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_MODIFYING);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == SFS_ERR_BUSY);
   SFS_STORE_RELEASE(&s->flags, SFS_FLAG_IMMUTABLE | SFS_STATE_PUBLISHED);
-  assert(HelixDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
+  assert(StackSliceDelimccOneshot_Park(s, 64U, 128U, IP_LEAF_REC, 0U, NULL, 0U, 0U,
                                   NULL, NULL, NULL) == REFMAP_ERR_ARG);
-  assert(HelixDelimccOneshot_Resume(s, NULL, 0U, NULL) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_Resume(s, NULL, 0U, NULL) == REFMAP_OK);
   assert((s->flags & SFS_FLAG_IMMUTABLE) != 0U);
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_UNPUBLISHED);
-  assert(HelixDelimccOneshot_Resume(s, NULL, 0U, NULL) == REFMAP_OK);
-  HelixDelimccOneshot_Destroy(s);
+  assert(StackSliceDelimccOneshot_Resume(s, NULL, 0U, NULL) == REFMAP_OK);
+  StackSliceDelimccOneshot_Destroy(s);
 }
 
 static void test_oneshot_end_to_end(const uint8_t *table,
@@ -310,7 +310,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
     populate_3frame_stack(managedBase,
                           (uintptr_t)0x20000000U + (uintptr_t)i * 0x1000U,
                           &topCsr0[i]);
-    slices[i] = HelixDelimccOneshot_Create();
+    slices[i] = StackSliceDelimccOneshot_Create();
     assert(slices[i] != NULL);
 
     uintptr_t csrSlots[REFMAP_MAX_CSR_REGS];
@@ -318,14 +318,14 @@ static void test_oneshot_end_to_end(const uint8_t *table,
     csrSlots[0] = topCsr0[i];
 
     uintptr_t stackBottom = (uintptr_t)(managedBase + (size_t)FRAME_SIZE_BYTES * 3U);
-    uintptr_t adjustedTopSp = HelixDelimccOneshot_AdjustedTopSp(
+    uintptr_t adjustedTopSp = StackSliceDelimccOneshot_AdjustedTopSp(
         (uintptr_t)stacks[i], switchFrameBytes, stackBottom);
     assert(adjustedTopSp == (uintptr_t)managedBase);
 
     TestWbCtx wb;
     memset(&wb, 0, sizeof(wb));
     void *parentPtr = (i == 0) ? (void *)dummyParent : (void *)slices[i - 1];
-    int rc = HelixDelimccOneshot_Park(
+    int rc = StackSliceDelimccOneshot_Park(
         slices[i],
         adjustedTopSp,
         stackBottom,
@@ -353,7 +353,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
 
     TestVisitCtx vc;
     memset(&vc, 0, sizeof(vc));
-    int rc = HelixDelimccOneshot_ScanSTW(slices[i], table, tableSize,
+    int rc = StackSliceDelimccOneshot_ScanSTW(slices[i], table, tableSize,
                                          test_lookup, lc, NULL, NULL,
                                          test_slot_visitor, NULL, &vc, &walked);
     assert(rc == REFMAP_OK);
@@ -371,7 +371,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
     vc.doRelocate = true;
     vc.relocateDelta = relocDelta;
     walked = 0U;
-    rc = HelixDelimccOneshot_RelocateSTW(slices[i], table, tableSize,
+    rc = StackSliceDelimccOneshot_RelocateSTW(slices[i], table, tableSize,
                                          test_lookup, lc, NULL, NULL,
                                          test_slot_visitor, test_derived_observer,
                                          &vc, &walked);
@@ -391,7 +391,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
     /* Concurrent scan sees relocated roots and leaves slice PUBLISHED. */
     memset(&vc, 0, sizeof(vc));
     walked = 0U;
-    rc = HelixDelimccOneshot_WalkConcurrent(slices[i], table, tableSize,
+    rc = StackSliceDelimccOneshot_WalkConcurrent(slices[i], table, tableSize,
                                             test_lookup, lc, NULL, NULL,
                                             REFMAP_WALK_SCAN_ONLY,
                                             test_slot_visitor, NULL, &vc,
@@ -407,7 +407,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
       memset(&hvc, 0, sizeof(hvc));
       hvc.doRelocate = true;
       hvc.relocateDelta = 0x40U;
-      HelixDelimccOneshot_VisitHeaderRefs(slices[0], test_slot_visitor, &hvc);
+      StackSliceDelimccOneshot_VisitHeaderRefs(slices[0], test_slot_visitor, &hvc);
       assert(hvc.count == 1U);
       assert((uintptr_t)slices[0]->parentSliceObj == dummyParent + 0x40U);
     }
@@ -416,7 +416,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
     uintptr_t exportedCsr[REFMAP_MAX_CSR_REGS];
     memset(exportedCsr, 0, sizeof(exportedCsr));
     uint16_t exportedMask = 0U;
-    assert(HelixDelimccOneshot_Resume(slices[i], exportedCsr, REFMAP_MAX_CSR_REGS,
+    assert(StackSliceDelimccOneshot_Resume(slices[i], exportedCsr, REFMAP_MAX_CSR_REGS,
                                       &exportedMask) == REFMAP_OK);
     assert(exportedMask == 1U);
     assert(exportedCsr[0] == baseTag + 0x050U + relocDelta);
@@ -426,7 +426,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
     assert(slices[i]->ip == (uintptr_t)0U);
 
     walked = 99U;
-    rc = HelixDelimccOneshot_ScanSTW(slices[i], table, tableSize,
+    rc = StackSliceDelimccOneshot_ScanSTW(slices[i], table, tableSize,
                                      test_lookup, lc, NULL, NULL,
                                      test_slot_visitor, NULL, &vc, &walked);
     assert(rc == REFMAP_OK);
@@ -438,7 +438,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
   memset(csrSlots, 0, sizeof(csrSlots));
   csrSlots[3] = (uintptr_t)0x99887766U;
   uint8_t *managedBase0 = stacks[0] + 64U;
-  assert(HelixDelimccOneshot_Park(
+  assert(StackSliceDelimccOneshot_Park(
              slices[0],
              (uintptr_t)managedBase0,
              (uintptr_t)(managedBase0 + (size_t)FRAME_SIZE_BYTES * 3U),
@@ -452,7 +452,7 @@ static void test_oneshot_end_to_end(const uint8_t *table,
              NULL) == REFMAP_OK);
   uintptr_t tooSmall[2] = {0U, 0U};
   uint16_t outMask = 0xFFFFU;
-  assert(HelixDelimccOneshot_Resume(slices[0], tooSmall, 2U, &outMask) ==
+  assert(StackSliceDelimccOneshot_Resume(slices[0], tooSmall, 2U, &outMask) ==
          REFMAP_ERR_BOUNDS);
   assert(outMask == 0U);
   assert((slices[0]->flags & SFS_STATE_MASK) == SFS_STATE_PUBLISHED);
@@ -461,13 +461,13 @@ static void test_oneshot_end_to_end(const uint8_t *table,
 
   uintptr_t fullOut[REFMAP_MAX_CSR_REGS];
   memset(fullOut, 0, sizeof(fullOut));
-  assert(HelixDelimccOneshot_Resume(slices[0], fullOut, REFMAP_MAX_CSR_REGS,
+  assert(StackSliceDelimccOneshot_Resume(slices[0], fullOut, REFMAP_MAX_CSR_REGS,
                                     &outMask) == REFMAP_OK);
   assert(outMask == (uint16_t)(1U << 3));
   assert(fullOut[3] == (uintptr_t)0x99887766U);
 
   for (int i = 0; i < NUM_COROS; ++i) {
-    HelixDelimccOneshot_Destroy(slices[i]);
+    StackSliceDelimccOneshot_Destroy(slices[i]);
     free(stacks[i]);
   }
 }
@@ -506,7 +506,7 @@ static void test_oneshot_guard_page_skip(void) {
   memset(buf, 0x55, sizeof(buf));
   uintptr_t base = (uintptr_t)buf;
   GuardRecordCtx rec;
-  HelixDelimccOneshotGuardCtx gctx;
+  StackSliceDelimccOneshotGuardCtx gctx;
 
   /* No guard page (0, 0): full range. */
   memset(&rec, 0, sizeof(rec));
@@ -514,14 +514,14 @@ static void test_oneshot_guard_page_skip(void) {
   gctx.guardPageSize = 0U;
   gctx.innerFallbackFn = record_fallback_range;
   gctx.innerFallbackCtx = &rec;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base && rec.sizes[0] == 512U);
 
   /* Guard in middle [base+128, base+256): splits into [base, 128) and [base+256, 256). */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base + 128U;
   gctx.guardPageSize = 128U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 2U);
   assert(rec.starts[0] == base && rec.sizes[0] == 128U);
   assert(rec.starts[1] == base + 256U && rec.sizes[1] == 256U);
@@ -530,84 +530,84 @@ static void test_oneshot_guard_page_skip(void) {
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base;
   gctx.guardPageSize = 64U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base + 64U && rec.sizes[0] == 448U);
 
   /* Guard at suffix [base+448, base+512): only prefix scanned. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base + 448U;
   gctx.guardPageSize = 64U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base && rec.sizes[0] == 448U);
 
   /* Guard covers entire range: 0 calls, REFMAP_OK. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base;
   gctx.guardPageSize = 512U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 0U);
 
   /* guardPageSize == 0 with non-zero guardPageAddr: forwards full range. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base + 128U;
   gctx.guardPageSize = 0U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base && rec.sizes[0] == 512U);
 
   /* guardPageSize != 0 with guardPageAddr == 0: REFMAP_ERR_ARG. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = 0U;
   gctx.guardPageSize = 64U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_ERR_ARG);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_ERR_ARG);
   assert(rec.calls == 0U);
 
   /* Disjoint guard before range: full range scanned. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base;
   gctx.guardPageSize = 64U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base + 128U && rec.sizes[0] == 256U);
 
   /* Disjoint guard after range: full range scanned. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base + 384U;
   gctx.guardPageSize = 64U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base + 128U && rec.sizes[0] == 256U);
 
   /* Guard extends past left edge: only suffix scanned. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base;
   gctx.guardPageSize = 192U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base + 192U && rec.sizes[0] == 192U);
 
   /* Guard extends past right edge: only prefix scanned. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base + 320U;
   gctx.guardPageSize = 192U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 1U && rec.starts[0] == base + 128U && rec.sizes[0] == 192U);
 
   /* Guard strictly encloses range: 0 calls, REFMAP_OK. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = base;
   gctx.guardPageSize = 512U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base + 128U, 256U, IP_UNKNOWN, &gctx) == REFMAP_OK);
   assert(rec.calls == 0U);
 
   /* curSp + remainingBytes overflow: REFMAP_ERR_BOUNDS. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = 0U;
   gctx.guardPageSize = 0U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(UINTPTR_MAX - 16U, 64U, IP_UNKNOWN, &gctx) == REFMAP_ERR_BOUNDS);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(UINTPTR_MAX - 16U, 64U, IP_UNKNOWN, &gctx) == REFMAP_ERR_BOUNDS);
   assert(rec.calls == 0U);
 
   /* guardPageAddr + guardPageSize overflow: REFMAP_ERR_BOUNDS. */
   memset(&rec, 0, sizeof(rec));
   gctx.guardPageAddr = UINTPTR_MAX - 16U;
   gctx.guardPageSize = 64U;
-  assert(HelixDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_ERR_BOUNDS);
+  assert(StackSliceDelimccOneshot_GuardSkippingFallback(base, 512U, IP_UNKNOWN, &gctx) == REFMAP_ERR_BOUNDS);
   assert(rec.calls == 0U);
 
 #if defined(HAS_POSIX_MMAP)
@@ -621,9 +621,9 @@ static void test_oneshot_guard_page_skip(void) {
   assert(region != MAP_FAILED);
   assert(mprotect(region + pageSize, pageSize, PROT_NONE) == 0);
 
-  StackFrameSlice *s = HelixDelimccOneshot_Create();
+  StackFrameSlice *s = StackSliceDelimccOneshot_Create();
   assert(s != NULL);
-  assert(HelixDelimccOneshot_Park(s, (uintptr_t)region,
+  assert(StackSliceDelimccOneshot_Park(s, (uintptr_t)region,
                                   (uintptr_t)(region + pageSize * 3U),
                                   IP_UNKNOWN, 0U, NULL,
                                   (uintptr_t)(region + pageSize), pageSize,
@@ -637,9 +637,9 @@ static void test_oneshot_guard_page_skip(void) {
   TestLookupCtx lc;
   memset(&lc, 0, sizeof(lc));
   uint32_t walked = 0U;
-  assert(HelixDelimccOneshot_ScanSTW(
+  assert(StackSliceDelimccOneshot_ScanSTW(
              s, NULL, 0U, test_lookup, &lc,
-             HelixDelimccOneshot_GuardSkippingFallback, &gctx,
+             StackSliceDelimccOneshot_GuardSkippingFallback, &gctx,
              test_slot_visitor, NULL, NULL, &walked) == REFMAP_OK);
   assert(walked == 1U);
   assert(rec.calls == 2U);
@@ -647,8 +647,8 @@ static void test_oneshot_guard_page_skip(void) {
   assert(rec.starts[1] == (uintptr_t)(region + pageSize * 2U) &&
          rec.sizes[1] == (uint32_t)pageSize);
 
-  assert(HelixDelimccOneshot_Resume(s, NULL, 0U, NULL) == REFMAP_OK);
-  HelixDelimccOneshot_Destroy(s);
+  assert(StackSliceDelimccOneshot_Resume(s, NULL, 0U, NULL) == REFMAP_OK);
+  StackSliceDelimccOneshot_Destroy(s);
   assert(munmap(region, pageSize * 3U) == 0);
 #endif
 }
@@ -661,87 +661,87 @@ static void test_multishot_size_helpers_and_errors(const uint8_t *table,
 #if UINTPTR_MAX == UINT64_MAX
   assert(sizeof(StackFrameSlice) == 176U);
   assert(sizeof(StackFrameSlice) % 16U == 0U);
-  assert(HelixDelimccMultishot_PayloadOffset(0U) == 176U);
-  assert(HelixDelimccMultishot_PayloadOffset(8U) == 176U);
-  assert(HelixDelimccMultishot_PayloadOffset(16U) == 176U);
-  assert(HelixDelimccMultishot_PayloadOffset(32U) == 192U);
-  assert(HelixDelimccMultishot_PayloadOffset(64U) == 192U);
-  assert(HelixDelimccMultishot_CalcBufferSize(192U, 0U) == 368U);
-  assert(HelixDelimccMultishot_CalcBufferSize(192U, 32U) == 384U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(0U) == 176U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(8U) == 176U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(16U) == 176U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(32U) == 192U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(64U) == 192U);
+  assert(StackSliceDelimccMultishot_CalcBufferSize(192U, 0U) == 368U);
+  assert(StackSliceDelimccMultishot_CalcBufferSize(192U, 32U) == 384U);
 #endif
-  assert(HelixDelimccMultishot_PayloadOffset(3U) == 0U);
-  assert(HelixDelimccMultishot_PayloadOffset(12U) == 0U);
-  assert(HelixDelimccMultishot_CalcBufferSize(128U, 5U) == 0U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(3U) == 0U);
+  assert(StackSliceDelimccMultishot_PayloadOffset(12U) == 0U);
+  assert(StackSliceDelimccMultishot_CalcBufferSize(128U, 5U) == 0U);
 
   uintptr_t payloadOut = 1234U;
   uint16_t maskOut = 0xFFFFU;
-  assert(HelixDelimccMultishot_PrepareResume(NULL, &payloadOut, NULL, 0U,
+  assert(StackSliceDelimccMultishot_PrepareResume(NULL, &payloadOut, NULL, 0U,
                                              &maskOut) == REFMAP_OK);
   assert(payloadOut == 0U && maskOut == 0U);
-  assert(HelixDelimccMultishot_PrepareResume(NULL, NULL, NULL, 2U, NULL) ==
+  assert(StackSliceDelimccMultishot_PrepareResume(NULL, NULL, NULL, 2U, NULL) ==
          REFMAP_ERR_ARG);
-  assert(HelixDelimccMultishot_BeginResumeCopy(NULL, &payloadOut, NULL, 0U,
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(NULL, &payloadOut, NULL, 0U,
                                                &maskOut) == REFMAP_OK);
-  assert(HelixDelimccMultishot_EndResumeCopy(NULL) == REFMAP_OK);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_EndResumeCopy(NULL) == REFMAP_OK);
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              NULL, 0U, 0U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == REFMAP_OK);
   uint32_t walked = 99U;
-  assert(HelixDelimccMultishot_ScanSTW(NULL, table, tableSize, test_lookup, lc,
+  assert(StackSliceDelimccMultishot_ScanSTW(NULL, table, tableSize, test_lookup, lc,
                                        NULL, NULL, test_slot_visitor, NULL, NULL,
                                        &walked) == REFMAP_OK);
   assert(walked == 0U);
   walked = 99U;
-  assert(HelixDelimccMultishot_RelocateSTW(NULL, table, tableSize, test_lookup, lc,
+  assert(StackSliceDelimccMultishot_RelocateSTW(NULL, table, tableSize, test_lookup, lc,
                                            NULL, NULL, test_slot_visitor, NULL, NULL,
                                            &walked) == REFMAP_OK);
   assert(walked == 0U);
   walked = 99U;
-  assert(HelixDelimccMultishot_WalkConcurrent(NULL, table, tableSize, test_lookup, lc,
+  assert(StackSliceDelimccMultishot_WalkConcurrent(NULL, table, tableSize, test_lookup, lc,
                                               NULL, NULL, REFMAP_WALK_SCAN_ONLY,
                                               test_slot_visitor, NULL, NULL,
                                               &walked) == REFMAP_OK);
   assert(walked == 0U);
-  HelixDelimccMultishot_VisitHeaderRefs(NULL, test_slot_visitor, NULL);
+  StackSliceDelimccMultishot_VisitHeaderRefs(NULL, test_slot_visitor, NULL);
 
   uint8_t tmp[512];
   memset(tmp, 0, sizeof(tmp));
   StackFrameSlice *s = (StackFrameSlice *)tmp;
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + 16), 64U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == REFMAP_ERR_BOUNDS);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + sizeof(StackFrameSlice)), 0U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == REFMAP_ERR_BOUNDS);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + sizeof(StackFrameSlice)), 64U, 0U, 0U, NULL, NULL, NULL, NULL) == REFMAP_ERR_ARG);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + sizeof(StackFrameSlice)), 64U, IP_LEAF_REC, 1U, NULL, NULL, NULL, NULL) == REFMAP_ERR_ARG);
   assert((s->flags & SFS_STATE_MASK) == SFS_STATE_UNPUBLISHED);
 
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_PUBLISHED);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + sizeof(StackFrameSlice)), 64U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == SFS_ERR_BUSY);
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_GC_BUSY);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + sizeof(StackFrameSlice)), 64U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == SFS_ERR_BUSY);
-  assert(HelixDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
-  assert(HelixDelimccMultishot_BeginResumeCopy(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
+  assert(StackSliceDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_MODIFYING);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, (uintptr_t)(tmp + sizeof(StackFrameSlice)), 64U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == SFS_ERR_BUSY);
-  assert(HelixDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
-  assert(HelixDelimccMultishot_BeginResumeCopy(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
+  assert(StackSliceDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(s, &payloadOut, NULL, 0U, NULL) == SFS_ERR_BUSY);
   SFS_STORE_RELEASE(&s->flags, SFS_STATE_UNPUBLISHED);
-  assert(HelixDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == REFMAP_ERR_ARG);
-  assert(HelixDelimccMultishot_EndResumeCopy(s) == REFMAP_ERR_ARG);
+  assert(StackSliceDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == REFMAP_ERR_ARG);
+  assert(StackSliceDelimccMultishot_EndResumeCopy(s) == REFMAP_ERR_ARG);
 
   uintptr_t immPayloadAddr = (uintptr_t)(tmp + sizeof(StackFrameSlice));
   StackFrameSlice_Init(s, immPayloadAddr, 64U, SFS_FLAG_INLINE_PAYLOAD, NULL);
   SFS_STORE_RELEASE(&s->ip, IP_LEAF_REC);
   SFS_STORE_RELEASE(&s->flags,
                     SFS_FLAG_INLINE_PAYLOAD | SFS_FLAG_IMMUTABLE | SFS_STATE_PUBLISHED);
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              s, immPayloadAddr, 64U, IP_LEAF_REC, 0U, NULL, NULL, NULL, NULL) == REFMAP_ERR_ARG);
   payloadOut = 0U;
-  assert(HelixDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == REFMAP_OK);
+  assert(StackSliceDelimccMultishot_PrepareResume(s, &payloadOut, NULL, 0U, NULL) == REFMAP_OK);
   assert(payloadOut == immPayloadAddr);
 }
 
@@ -749,8 +749,8 @@ static void test_multishot_move_and_resume(const uint8_t *table,
                                            uint32_t tableSize,
                                            TestLookupCtx *lc) {
   const uint32_t payloadSize = FRAME_SIZE_BYTES * 3U;
-  const size_t totalSize = HelixDelimccMultishot_CalcBufferSize(payloadSize, 0U);
-  const size_t payloadOffset = HelixDelimccMultishot_PayloadOffset(0U);
+  const size_t totalSize = StackSliceDelimccMultishot_CalcBufferSize(payloadSize, 0U);
+  const size_t payloadOffset = StackSliceDelimccMultishot_PayloadOffset(0U);
   assert(totalSize == payloadOffset + payloadSize);
 
   uint8_t *blobA = (uint8_t *)malloc(totalSize);
@@ -771,7 +771,7 @@ static void test_multishot_move_and_resume(const uint8_t *table,
   uintptr_t parentObj = (uintptr_t)0xBEEF0000U;
   TestWbCtx wb;
   memset(&wb, 0, sizeof(wb));
-  int rc = HelixDelimccMultishot_CaptureAfterMemcpy(
+  int rc = StackSliceDelimccMultishot_CaptureAfterMemcpy(
       sliceA,
       (uintptr_t)(blobA + payloadOffset),
       payloadSize,
@@ -801,7 +801,7 @@ static void test_multishot_move_and_resume(const uint8_t *table,
   uintptr_t exportedCsr[REFMAP_MAX_CSR_REGS];
   memset(exportedCsr, 0, sizeof(exportedCsr));
   uint16_t exportedMask = 0U;
-  assert(HelixDelimccMultishot_PrepareResume(sliceB, &livePayload, exportedCsr,
+  assert(StackSliceDelimccMultishot_PrepareResume(sliceB, &livePayload, exportedCsr,
                                              REFMAP_MAX_CSR_REGS,
                                              &exportedMask) == REFMAP_OK);
   assert(livePayload == (uintptr_t)(blobB + payloadOffset));
@@ -814,7 +814,7 @@ static void test_multishot_move_and_resume(const uint8_t *table,
   vc.doRelocate = true;
   vc.relocateDelta = relocDelta;
   uint32_t walked = 0U;
-  assert(HelixDelimccMultishot_RelocateSTW(sliceB, table, tableSize,
+  assert(StackSliceDelimccMultishot_RelocateSTW(sliceB, table, tableSize,
                                            test_lookup, lc, NULL, NULL,
                                            test_slot_visitor,
                                            test_derived_observer,
@@ -829,7 +829,7 @@ static void test_multishot_move_and_resume(const uint8_t *table,
     uintptr_t shotPayload = 0U;
     memset(exportedCsr, 0, sizeof(exportedCsr));
     exportedMask = 0U;
-    assert(HelixDelimccMultishot_PrepareResume(sliceB, &shotPayload, exportedCsr,
+    assert(StackSliceDelimccMultishot_PrepareResume(sliceB, &shotPayload, exportedCsr,
                                                REFMAP_MAX_CSR_REGS,
                                                &exportedMask) == REFMAP_OK);
     assert(shotPayload == (uintptr_t)(blobB + payloadOffset));
@@ -843,7 +843,7 @@ static void test_multishot_move_and_resume(const uint8_t *table,
   /* P0-3b: BeginResumeCopy blocks concurrent RELOCATE and RelocateSTW. */
   uintptr_t copyPayload = 0U;
   memset(exportedCsr, 0, sizeof(exportedCsr));
-  assert(HelixDelimccMultishot_BeginResumeCopy(sliceB, &copyPayload, exportedCsr,
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(sliceB, &copyPayload, exportedCsr,
                                                REFMAP_MAX_CSR_REGS,
                                                &exportedMask) == REFMAP_OK);
   assert(copyPayload == (uintptr_t)(blobB + payloadOffset));
@@ -852,7 +852,7 @@ static void test_multishot_move_and_resume(const uint8_t *table,
 
   /* Second concurrent reader succeeds (refcount == 2). */
   uintptr_t copyPayload2 = 0U;
-  assert(HelixDelimccMultishot_BeginResumeCopy(sliceB, &copyPayload2, NULL, 0U,
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(sliceB, &copyPayload2, NULL, 0U,
                                                NULL) == REFMAP_OK);
   assert((sliceB->flags & HELIX_MS_COPY_MASK) == (HELIX_MS_COPY_ONE * 2U));
 
@@ -860,34 +860,34 @@ static void test_multishot_move_and_resume(const uint8_t *table,
   memset(&vc, 0, sizeof(vc));
   vc.doRelocate = true;
   vc.relocateDelta = 0x10U;
-  assert(HelixDelimccMultishot_WalkConcurrent(sliceB, table, tableSize,
+  assert(StackSliceDelimccMultishot_WalkConcurrent(sliceB, table, tableSize,
                                               test_lookup, lc, NULL, NULL,
                                               REFMAP_WALK_RELOCATE,
                                               test_slot_visitor, NULL, &vc,
                                               &walked) == SFS_ERR_BUSY);
-  assert(HelixDelimccMultishot_RelocateSTW(sliceB, table, tableSize,
+  assert(StackSliceDelimccMultishot_RelocateSTW(sliceB, table, tableSize,
                                            test_lookup, lc, NULL, NULL,
                                            test_slot_visitor, NULL, &vc,
                                            &walked) == SFS_ERR_BUSY);
 
   /* Releasing 1 reader still blocks RELOCATE (refcount == 1). */
-  assert(HelixDelimccMultishot_EndResumeCopy(sliceB) == REFMAP_OK);
-  assert(HelixDelimccMultishot_WalkConcurrent(sliceB, table, tableSize,
+  assert(StackSliceDelimccMultishot_EndResumeCopy(sliceB) == REFMAP_OK);
+  assert(StackSliceDelimccMultishot_WalkConcurrent(sliceB, table, tableSize,
                                               test_lookup, lc, NULL, NULL,
                                               REFMAP_WALK_RELOCATE,
                                               test_slot_visitor, NULL, &vc,
                                               &walked) == SFS_ERR_BUSY);
 
   /* Releasing final reader unblocks concurrent RELOCATE. */
-  assert(HelixDelimccMultishot_EndResumeCopy(sliceB) == REFMAP_OK);
+  assert(StackSliceDelimccMultishot_EndResumeCopy(sliceB) == REFMAP_OK);
   assert((sliceB->flags & HELIX_MS_COPY_MASK) == 0U);
-  assert(HelixDelimccMultishot_EndResumeCopy(sliceB) == REFMAP_ERR_ARG);
+  assert(StackSliceDelimccMultishot_EndResumeCopy(sliceB) == REFMAP_ERR_ARG);
 
   memset(&vc, 0, sizeof(vc));
   vc.doRelocate = true;
   vc.relocateDelta = 0x100U;
   walked = 0U;
-  assert(HelixDelimccMultishot_WalkConcurrent(sliceB, table, tableSize,
+  assert(StackSliceDelimccMultishot_WalkConcurrent(sliceB, table, tableSize,
                                               test_lookup, lc, NULL, NULL,
                                               REFMAP_WALK_RELOCATE,
                                               test_slot_visitor,
@@ -910,26 +910,26 @@ static void test_multishot_move_and_resume(const uint8_t *table,
   memset(hiCsr, 0, sizeof(hiCsr));
   hiCsr[3] = (uintptr_t)0xA1B2C3D4U;
   StackFrameSlice *sliceC = (StackFrameSlice *)blobC;
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              sliceC, (uintptr_t)(blobC + payloadOffset), payloadSize,
              IP_LEAF_REC, (uint16_t)(1U << 3), hiCsr, NULL, NULL, NULL) ==
          REFMAP_OK);
   uintptr_t tooSmall[2] = {0U, 0U};
   uintptr_t outP = 0U;
   uint16_t outM = 0xFFFFU;
-  assert(HelixDelimccMultishot_PrepareResume(sliceC, &outP, tooSmall, 2U, &outM) ==
+  assert(StackSliceDelimccMultishot_PrepareResume(sliceC, &outP, tooSmall, 2U, &outM) ==
          REFMAP_ERR_BOUNDS);
   assert(outP == 0U && outM == 0U);
   assert((sliceC->flags & HELIX_MS_COPY_MASK) == 0U);
-  assert(HelixDelimccMultishot_BeginResumeCopy(sliceC, &outP, tooSmall, 2U, &outM) ==
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(sliceC, &outP, tooSmall, 2U, &outM) ==
          REFMAP_ERR_BOUNDS);
   assert(outP == 0U && outM == 0U);
   assert((sliceC->flags & HELIX_MS_COPY_MASK) == 0U);
-  assert(HelixDelimccMultishot_BeginResumeCopy(sliceC, &outP, exportedCsr,
+  assert(StackSliceDelimccMultishot_BeginResumeCopy(sliceC, &outP, exportedCsr,
                                                REFMAP_MAX_CSR_REGS, &outM) ==
          REFMAP_OK);
   assert(outM == (uint16_t)(1U << 3) && exportedCsr[3] == (uintptr_t)0xA1B2C3D4U);
-  assert(HelixDelimccMultishot_EndResumeCopy(sliceC) == REFMAP_OK);
+  assert(StackSliceDelimccMultishot_EndResumeCopy(sliceC) == REFMAP_OK);
   assert((sliceC->flags & HELIX_MS_COPY_MASK) == 0U);
   free(blobC);
 
@@ -964,7 +964,7 @@ static void *stress_mutator_thread(void *arg) {
   for (int i = 0; i < ctx->iterations; ++i) {
     uintptr_t livePayload = 0U;
     uint16_t mask = 0U;
-    int rc = HelixDelimccMultishot_BeginResumeCopy(
+    int rc = StackSliceDelimccMultishot_BeginResumeCopy(
         ctx->slice, &livePayload, exportedCsr, REFMAP_MAX_CSR_REGS, &mask);
     if (rc == SFS_ERR_BUSY) {
       __atomic_fetch_add(&ctx->busyRetries, 1U, __ATOMIC_RELAXED);
@@ -984,7 +984,7 @@ static void *stress_mutator_thread(void *arg) {
     assert(derived1 - base1 == (uintptr_t)0x30U);
     assert(exportedCsr[0] + (uintptr_t)0xB0U == base0);
 
-    assert(HelixDelimccMultishot_EndResumeCopy(ctx->slice) == REFMAP_OK);
+    assert(StackSliceDelimccMultishot_EndResumeCopy(ctx->slice) == REFMAP_OK);
     __atomic_fetch_add(&ctx->copySuccesses, 1U, __ATOMIC_RELAXED);
   }
   __atomic_store_n(&ctx->stop, 1, __ATOMIC_RELEASE);
@@ -1003,7 +1003,7 @@ static void *stress_gc_relocate_thread(void *arg) {
     vc.doRelocate = true;
     vc.relocateDelta = (uintptr_t)0x10U;
     uint32_t walked = 0U;
-    int rc = HelixDelimccMultishot_WalkConcurrent(
+    int rc = StackSliceDelimccMultishot_WalkConcurrent(
         ctx->slice, ctx->table, ctx->tableSize, test_lookup, ctx->lc,
         NULL, NULL, REFMAP_WALK_RELOCATE,
         test_slot_visitor, test_derived_observer, &vc, &walked);
@@ -1023,8 +1023,8 @@ static void test_multishot_concurrent_copy_stress(const uint8_t *table,
                                                   uint32_t tableSize,
                                                   TestLookupCtx *lc) {
   const uint32_t payloadSize = FRAME_SIZE_BYTES * 3U;
-  const size_t totalSize = HelixDelimccMultishot_CalcBufferSize(payloadSize, 0U);
-  const size_t payloadOffset = HelixDelimccMultishot_PayloadOffset(0U);
+  const size_t totalSize = StackSliceDelimccMultishot_CalcBufferSize(payloadSize, 0U);
+  const size_t payloadOffset = StackSliceDelimccMultishot_PayloadOffset(0U);
 
   uint8_t *blob = (uint8_t *)malloc(totalSize);
   assert(blob != NULL);
@@ -1037,7 +1037,7 @@ static void test_multishot_concurrent_copy_stress(const uint8_t *table,
   csrSlots[0] = topCsr0;
 
   StackFrameSlice *slice = (StackFrameSlice *)blob;
-  assert(HelixDelimccMultishot_CaptureAfterMemcpy(
+  assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
              slice, (uintptr_t)(blob + payloadOffset), payloadSize,
              IP_LEAF_REC, 1U, csrSlots, NULL, NULL, NULL) == REFMAP_OK);
 

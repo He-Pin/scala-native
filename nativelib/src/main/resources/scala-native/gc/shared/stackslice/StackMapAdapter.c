@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+
 #include "StackMapAdapter.h"
 
 #include <stdlib.h>
@@ -25,7 +28,7 @@
 
 /* ---------- Architecture helpers ---------- */
 
-uint32_t StackMapV2_DwarfRegToCsrIdx(uint16_t dwarfReg) {
+uint32_t StackMap_DwarfRegToCsrIdx(uint16_t dwarfReg) {
 #if defined(__x86_64__) || defined(_M_X64)
   /* SysV AMD64 callee-saved GPRs in DWARF numbering. */
   switch (dwarfReg) {
@@ -49,7 +52,7 @@ uint32_t StackMapV2_DwarfRegToCsrIdx(uint16_t dwarfReg) {
 #endif
 }
 
-uint32_t StackMapV2_ArchCallerSpDelta(uint32_t frameSizeBytes) {
+uint32_t StackMap_ArchCallerSpDelta(uint32_t frameSizeBytes) {
 #if defined(__x86_64__) || defined(_M_X64)
   /* x86_64 pushes the 8-byte return address below caller SP. */
   if (frameSizeBytes > UINT32_MAX - (uint32_t)sizeof(void *)) {
@@ -61,7 +64,7 @@ uint32_t StackMapV2_ArchCallerSpDelta(uint32_t frameSizeBytes) {
 #endif
 }
 
-int32_t StackMapV2_ArchReturnAddrOffset(uint32_t frameSizeBytes) {
+int32_t StackMap_ArchReturnAddrOffset(uint32_t frameSizeBytes) {
 #if defined(__x86_64__) || defined(_M_X64)
   if (frameSizeBytes > (uint32_t)INT32_MAX) {
     return 0;
@@ -505,7 +508,7 @@ static bool is_tracked_csr_ptr_reg(const LlvmLoc *loc, uint32_t *outCsrIdx) {
   if (loc->size != (uint16_t)sizeof(void *)) {
     return false;
   }
-  uint32_t idx = StackMapV2_DwarfRegToCsrIdx(loc->dwarfReg);
+  uint32_t idx = StackMap_DwarfRegToCsrIdx(loc->dwarfReg);
   if (idx == UINT32_MAX || idx >= REFMAP_MAX_CSR_REGS) {
     return false;
   }
@@ -529,7 +532,7 @@ static bool locs_equal(const LlvmLoc *a, const LlvmLoc *b) {
 
 /* ---------- Public API ---------- */
 
-int StackMapV2_Parse(StackMapV2Index *idx,
+int StackMap_Parse(StackMapV2Index *idx,
                      const uint8_t *raw,
                      size_t rawSize,
                      const StackMapV2Options *opts) {
@@ -772,8 +775,8 @@ int StackMapV2_Parse(StackMapV2Index *idx,
       memset(&frameInfo, 0, sizeof(frameInfo));
       frameInfo.frameSizeBytes = frameSize;
       if (!isDynamicFrame && fnStackSize <= (uint64_t)UINT32_MAX) {
-        frameInfo.callerSpDeltaBytes = StackMapV2_ArchCallerSpDelta(frameSize);
-        frameInfo.returnAddrOffset = StackMapV2_ArchReturnAddrOffset(frameSize);
+        frameInfo.callerSpDeltaBytes = StackMap_ArchCallerSpDelta(frameSize);
+        frameInfo.returnAddrOffset = StackMap_ArchReturnAddrOffset(frameSize);
       }
 
       bool csrHit = false;
@@ -1146,11 +1149,11 @@ fail:
   free(recs);
   work_bufs_destroy(&wb);
   pool_builder_destroy(&pool);
-  StackMapV2_Destroy(idx);
+  StackMap_Destroy(idx);
   return rc;
 }
 
-void StackMapV2_Destroy(StackMapV2Index *idx) {
+void StackMap_Destroy(StackMapV2Index *idx) {
   if (idx == NULL) {
     return;
   }
@@ -1161,7 +1164,7 @@ void StackMapV2_Destroy(StackMapV2Index *idx) {
   memset(idx, 0, sizeof(*idx));
 }
 
-void StackMapV2_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide) {
+void StackMap_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide) {
   if (idx != NULL) {
     idx->pieSlide = pieSlide;
   }
@@ -1271,7 +1274,7 @@ static StackFrameLookupStatus lookup_with_transition_fallback(
  * open-addressed hash table probe (and binary-search fallback) to reduce
  * cache-line misses on repeated safepoint lookups.
  */
-StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
+StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
                                          void *lookupCtx) {
   const StackMapV2Index *idx = (const StackMapV2Index *)lookupCtx;
@@ -1289,7 +1292,7 @@ StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
   return lookup_with_transition_fallback(idx, key, outInfo);
 }
 
-StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
+StackFrameLookupStatus StackMap_LookupWithSlide(const StackMapV2Index *idx,
                                                   uintptr_t runtimeIP,
                                                   uintptr_t pieSlide,
                                                   SafepointFrameInfo *outInfo) {
@@ -1302,3 +1305,7 @@ StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
   }
   return lookup_with_transition_fallback(idx, stripped - pieSlide, outInfo);
 }
+
+#else
+typedef int stackslice_unused_tu_t;
+#endif

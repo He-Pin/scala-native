@@ -1,7 +1,7 @@
 /*
  * ReferenceMap.h - Compact, zero-allocation GC reference-map codec (v2).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  * Clean-room implementation using shortest canonical LEB128 varints, ZigZag
  * signed starting slots, gap-minus-1 / count-minus-1 run-length encoding,
  * callee-saved register (CSR) root masks, and transactional 4-phase in-place

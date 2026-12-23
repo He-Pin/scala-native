@@ -45,7 +45,7 @@ static bool parseStackMapWithCfi(HelixStackFrameV2State *st,
         smOpts.transitionHook = CfiCsrExtractor_TransitionHook;
         smOpts.transitionHookCtx = &st->cfiIndex;
     }
-    int rc = StackMapV2_Parse(&st->smIndex, stackmapRaw, stackmapSize, &smOpts);
+    int rc = StackMap_Parse(&st->smIndex, stackmapRaw, stackmapSize, &smOpts);
     if (rc != SMV2_OK) {
         st->smReady = false;
         return false;
@@ -104,7 +104,7 @@ void HelixStackFrameV2_Destroy(HelixStackFrameV2State *st) {
         return;
     }
     if (st->smReady) {
-        StackMapV2_Destroy(&st->smIndex);
+        StackMap_Destroy(&st->smIndex);
     }
     if (st->cfiReady) {
         CfiCsrIndex_Destroy(&st->cfiIndex);
@@ -121,7 +121,7 @@ StackFrameLookupStatus HelixStackFrameV2_Lookup(
     if (st == NULL || !st->smReady || outInfo == NULL) {
         return SFS_LOOKUP_UNKNOWN;
     }
-    return StackMapV2_LookupWithSlide(&st->smIndex, runtimeIP, st->pieSlide,
+    return StackMap_LookupWithSlide(&st->smIndex, runtimeIP, st->pieSlide,
                                       outInfo);
 }
 
@@ -160,7 +160,7 @@ bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
     if (smData == NULL || smSize == 0) {
         return false;
     }
-    /* Subtract Mach-O slide to match StackMapV2_Lookup subtracting pieSlide
+    /* Subtract Mach-O slide to match StackMap_Lookup subtracting pieSlide
      * before invoking CfiCsrExtractor_TransitionHook (unsigned wrap-safe). */
     uint64_t ehVAddr =
         (ehData != NULL) ? (uint64_t)((uintptr_t)ehData - slide) : 0ULL;
@@ -431,7 +431,7 @@ bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
      * live frames. Helix STW relocation runs in a separate Phase 2 after all
      * threads and C-transition fallbackFn scans have finalized cycle pins. */
     int rc = StackFrameSlice_ScanChainSTW(
-        &slice, st->smIndex.pool, st->smIndex.poolSize, StackMapV2_Lookup,
+        &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, helixSfv2FallbackAdapter, &wctx,
         helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx, &framesWalked);
 
@@ -509,16 +509,16 @@ bool HelixStackFrameV2_WalkOneshotSliceSTW(
     wctx.fellBack = false;
     wctx.sawUnsupportedNarrow = false;
 
-    HelixDelimccOneshotGuardCtx guardCtx;
+    StackSliceDelimccOneshotGuardCtx guardCtx;
     guardCtx.guardPageAddr = guardPageAddr;
     guardCtx.guardPageSize = (guardPageAddr != 0U) ? guardPageSize : 0U;
     guardCtx.innerFallbackFn = helixSfv2FallbackAdapter;
     guardCtx.innerFallbackCtx = &wctx;
 
     uint32_t framesWalked = 0;
-    int rc = HelixDelimccOneshot_ScanSTW(
-        slice, st->smIndex.pool, st->smIndex.poolSize, StackMapV2_Lookup,
-        (void *)&st->smIndex, HelixDelimccOneshot_GuardSkippingFallback,
+    int rc = StackSliceDelimccOneshot_ScanSTW(
+        slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
+        (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
         &guardCtx, helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx,
         &framesWalked);
 
@@ -542,7 +542,7 @@ void scalanative_helix_oneshot_register_chain_visitor(
 }
 
 void *scalanative_helix_oneshot_sfs_create(void) {
-    return (void *)HelixDelimccOneshot_Create();
+    return (void *)StackSliceDelimccOneshot_Create();
 }
 
 void scalanative_helix_oneshot_sfs_destroy(void *sfs) {
@@ -550,11 +550,11 @@ void scalanative_helix_oneshot_sfs_destroy(void *sfs) {
         return;
     }
     StackFrameSlice *slice = (StackFrameSlice *)sfs;
-    (void)HelixDelimccOneshot_Resume(slice, NULL, 0U, NULL);
+    (void)StackSliceDelimccOneshot_Resume(slice, NULL, 0U, NULL);
     (void)SFS_FETCH_AND_ACQ_REL(
         &slice->flags,
         (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD)));
-    HelixDelimccOneshot_Destroy(slice);
+    StackSliceDelimccOneshot_Destroy(slice);
 }
 
 bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
@@ -564,7 +564,7 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
     if (sfs == NULL || rawSp == NULL || returnIP == NULL) {
         return false;
     }
-    uintptr_t adjustedTopSp = HelixDelimccOneshot_AdjustedTopSp(
+    uintptr_t adjustedTopSp = StackSliceDelimccOneshot_AdjustedTopSp(
         (uintptr_t)rawSp, switchFrameBytes, (uintptr_t)stackBottom);
     if (adjustedTopSp == 0U) {
         return false;
@@ -580,7 +580,7 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
     (void)SFS_FETCH_OR_ACQ_REL(
         &slice->flags, HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD);
     size_t effGuardSize = (guardPage != NULL) ? guardPageSize : 0U;
-    int rc = HelixDelimccOneshot_Park(
+    int rc = StackSliceDelimccOneshot_Park(
         slice, adjustedTopSp, (uintptr_t)stackBottom, (uintptr_t)returnIP, 0U,
         NULL, (uintptr_t)guardPage, effGuardSize, NULL, NULL, NULL);
     if (rc != REFMAP_OK) {
@@ -600,7 +600,7 @@ void scalanative_helix_oneshot_sfs_resume(void *sfs) {
         return;
     }
     StackFrameSlice *slice = (StackFrameSlice *)sfs;
-    if (HelixDelimccOneshot_Resume(slice, NULL, 0U, NULL) == REFMAP_OK) {
+    if (StackSliceDelimccOneshot_Resume(slice, NULL, 0U, NULL) == REFMAP_OK) {
         (void)SFS_FETCH_AND_ACQ_REL(
             &slice->flags,
             (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
@@ -666,7 +666,7 @@ static StackFrameLookupStatus helixMsStrictLookup(
     uintptr_t strippedIP, SafepointFrameInfo *outInfo, void *rawCtx) {
     HelixMsLookupCtx *lctx = (HelixMsLookupCtx *)rawCtx;
     StackFrameLookupStatus status =
-        StackMapV2_Lookup(strippedIP, outInfo, (void *)lctx->smIndex);
+        StackMap_Lookup(strippedIP, outInfo, (void *)lctx->smIndex);
     if (status == SFS_LOOKUP_UNKNOWN) {
         lctx->sawUnknown = true;
     }
@@ -712,12 +712,12 @@ bool HelixStackFrameV2_WalkMultishotSliceSTW(
 
     uint32_t framesWalked = 0U;
     int rc = relocate
-        ? HelixDelimccMultishot_RelocateSTW(
+        ? StackSliceDelimccMultishot_RelocateSTW(
               slice, st->smIndex.pool, st->smIndex.poolSize,
               helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
               helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx,
               &framesWalked)
-        : HelixDelimccMultishot_ScanSTW(
+        : StackSliceDelimccMultishot_ScanSTW(
               slice, st->smIndex.pool, st->smIndex.poolSize,
               helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
               helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx,
@@ -741,14 +741,14 @@ bool HelixStackFrameV2_WalkMultishotSliceSTW(
 }
 
 size_t scalanative_helix_multishot_sfs_payload_offset(void) {
-    return HelixDelimccMultishot_PayloadOffset(0U);
+    return StackSliceDelimccMultishot_PayloadOffset(0U);
 }
 
 size_t scalanative_helix_multishot_sfs_buffer_size(size_t stackSize) {
     if (stackSize == 0U || stackSize > (size_t)UINT32_MAX) {
         return 0U;
     }
-    return HelixDelimccMultishot_CalcBufferSize((uint32_t)stackSize, 0U);
+    return StackSliceDelimccMultishot_CalcBufferSize((uint32_t)stackSize, 0U);
 }
 
 bool scalanative_helix_multishot_sfs_capture(
@@ -776,7 +776,7 @@ bool scalanative_helix_multishot_sfs_capture(
      * a newly allocated, unshared BlobArray region before publishing it to any
      * other thread or GC root list. */
     memset(slice, 0, sizeof(*slice));
-    int rc = HelixDelimccMultishot_CaptureAfterMemcpy(
+    int rc = StackSliceDelimccMultishot_CaptureAfterMemcpy(
         slice, (uintptr_t)payload, (uint32_t)stackSize,
         resumeIP, HELIX_MS_CSR_MASK, csrSlots, NULL, NULL, NULL);
     return (rc == REFMAP_OK);
@@ -808,7 +808,7 @@ bool scalanative_helix_multishot_sfs_begin_resume_copy(
 
     int rc = SFS_ERR_BUSY;
     for (uint32_t attempt = 0U; attempt < 100000U; ++attempt) {
-        rc = HelixDelimccMultishot_BeginResumeCopy(
+        rc = StackSliceDelimccMultishot_BeginResumeCopy(
             slice, &livePayload, relocatedCsr, REFMAP_MAX_CSR_REGS,
             &relocatedMask);
         if (rc != SFS_ERR_BUSY) {
@@ -876,7 +876,7 @@ void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs) {
     if (sfs == NULL) {
         return;
     }
-    (void)HelixDelimccMultishot_EndResumeCopy((StackFrameSlice *)sfs);
+    (void)StackSliceDelimccMultishot_EndResumeCopy((StackFrameSlice *)sfs);
 }
 
 void HelixStackFrameV2_RegisterMultishotBlobResolver(

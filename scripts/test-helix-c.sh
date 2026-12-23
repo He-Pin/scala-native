@@ -71,9 +71,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
   CFG_FLAGS+=(
     -DSCALANATIVE_HELIX_STATEPOINT
     -DSCALANATIVE_HELIX_STACKFRAME_V2
-    "-I$ROOT/docs/stack_frame_slice"
-    "-I$ROOT/docs/stack_frame_slice/cfi_csr_extractor"
-    "-I$ROOT/docs/stack_frame_slice/delimcc_shims"
+    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice"
   )
 fi
 
@@ -87,16 +85,6 @@ done < <(
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
-if [[ "$STACKFRAME_V2" -eq 1 ]]; then
-  SRCS+=(
-    "$ROOT/docs/stack_frame_slice/ReferenceMap.c"
-    "$ROOT/docs/stack_frame_slice/StackFrameSlice.c"
-    "$ROOT/docs/stack_frame_slice/StackMapAdapter.c"
-    "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
-    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccOneshot.c"
-    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccMultishot.c"
-  )
-fi
 
 LABEL="$MODE"
 if [[ "$COMPRESSED" -eq 1 ]]; then
@@ -122,12 +110,12 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
   SFV2_SRCS=(
     "$ROOT/nativelib/src/test/c/helix_stack_frame_v2_test.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/helix/HelixStackFrameV2.c"
-    "$ROOT/docs/stack_frame_slice/ReferenceMap.c"
-    "$ROOT/docs/stack_frame_slice/StackFrameSlice.c"
-    "$ROOT/docs/stack_frame_slice/StackMapAdapter.c"
-    "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
-    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccOneshot.c"
-    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccMultishot.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackFrameSlice.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackMapAdapter.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/CfiCsrExtractor.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccOneshot.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccMultishot.c"
   )
   echo "Building helix_stack_frame_v2_test ($LABEL) with $CC..."
   "$CC" "${SAN_FLAGS[@]}" \
@@ -136,9 +124,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
     "-I$ROOT/nativelib/src/main/resources/scala-native" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
-    "-I$ROOT/docs/stack_frame_slice" \
-    "-I$ROOT/docs/stack_frame_slice/cfi_csr_extractor" \
-    "-I$ROOT/docs/stack_frame_slice/delimcc_shims" \
+    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice" \
     "${SFV2_SRCS[@]}" -lpthread -o "$SFV2_OUT"
   if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
     codesign --force --sign - "$SFV2_OUT" >/dev/null 2>&1

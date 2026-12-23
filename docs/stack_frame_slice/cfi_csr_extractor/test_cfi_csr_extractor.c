@@ -1128,7 +1128,7 @@ static void test_transition_hook_e2e(void) {
   smOpts.transitionHook = CfiCsrExtractor_TransitionHook;
   smOpts.transitionHookCtx = &cfiIdx;
   StackMapV2Index smIdx;
-  assert(StackMapV2_Parse(&smIdx, sm.data, sm.len, &smOpts) == SMV2_OK);
+  assert(StackMap_Parse(&smIdx, sm.data, sm.len, &smOpts) == SMV2_OK);
 
   const uintptr_t oldObj = (uintptr_t)0x30000000ULL;
   const uintptr_t newObj = (uintptr_t)0x40000000ULL;
@@ -1151,7 +1151,7 @@ static void test_transition_hook_e2e(void) {
   CfiRelocCtx rctx = {oldObj, newObj, 0U};
   uint32_t walked = 0U;
   assert(StackFrameSlice_RelocateChainSTW(
-             &slice, smIdx.pool, smIdx.poolSize, StackMapV2_Lookup, &smIdx,
+             &slice, smIdx.pool, smIdx.poolSize, StackMap_Lookup, &smIdx,
              cfi_log_fallback, &flog, cfi_reloc_visitor, NULL, &rctx,
              &walked) == REFMAP_OK);
   assert(walked == 4U);
@@ -1163,7 +1163,7 @@ static void test_transition_hook_e2e(void) {
   assert(SFS_LoadPtrSlot(payload + 120) == newObj);
   assert(SFS_LoadPtrSlot(payload + 192) == newObj);
 
-  StackMapV2_Destroy(&smIdx);
+  StackMap_Destroy(&smIdx);
   CfiCsrIndex_Destroy(&cfiIdx);
   bb_free(&sm);
   bb_free(&eh);

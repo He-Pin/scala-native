@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+
 #include "CfiCsrExtractor.h"
 
 #include <limits.h>
@@ -1568,3 +1571,7 @@ bool CfiCsrExtractor_TransitionHook(uintptr_t strippedPC,
          sizeof(uint32_t) * REFMAP_MAX_CSR_REGS);
   return true;
 }
+
+#else
+typedef int stackslice_unused_tu_t;
+#endif

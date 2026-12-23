@@ -551,7 +551,7 @@ static void test_stage2_oneshot_dirty_clean_o1_skip(void) {
     uint8_t coroStack[512] __attribute__((aligned(16)));
     memset(coroStack, 0, sizeof(coroStack));
     const size_t switchFrameBytes = 152;
-    uintptr_t adjustedTop = HelixDelimccOneshot_AdjustedTopSp(
+    uintptr_t adjustedTop = StackSliceDelimccOneshot_AdjustedTopSp(
         (uintptr_t)coroStack, switchFrameBytes,
         (uintptr_t)(coroStack + sizeof(coroStack)));
     assert(adjustedTop == (uintptr_t)coroStack + switchFrameBytes);
@@ -761,9 +761,9 @@ static void test_stage2_oneshot_guard_page_skip(void) {
     uint8_t *guardPage = region + pg;
     assert(mprotect(guardPage, pg, PROT_NONE) == 0);
 
-    StackFrameSlice *sfs = HelixDelimccOneshot_Create();
+    StackFrameSlice *sfs = StackSliceDelimccOneshot_Create();
     assert(sfs != NULL);
-    assert(HelixDelimccOneshot_Park(sfs, (uintptr_t)region,
+    assert(StackSliceDelimccOneshot_Park(sfs, (uintptr_t)region,
                                     (uintptr_t)(region + 3U * pg), 0x9999ULL,
                                     0U, NULL, (uintptr_t)guardPage, pg, NULL,
                                     NULL, NULL) == REFMAP_OK);
@@ -780,8 +780,8 @@ static void test_stage2_oneshot_guard_page_skip(void) {
     assert(fctx.calls == 2U);
     assert(fctx.totalBytes == (uint32_t)(2U * pg));
 
-    assert(HelixDelimccOneshot_Resume(sfs, NULL, 0U, NULL) == REFMAP_OK);
-    HelixDelimccOneshot_Destroy(sfs);
+    assert(StackSliceDelimccOneshot_Resume(sfs, NULL, 0U, NULL) == REFMAP_OK);
+    StackSliceDelimccOneshot_Destroy(sfs);
     munmap(region, 3U * pg);
     HelixStackFrameV2_Destroy(&st);
     printf("[PASS] test_stage2_oneshot_guard_page_skip\n");
@@ -823,7 +823,7 @@ static void test_stage2_oneshot_unpublished_and_narrow_fail_closed(void) {
 
     uint8_t stack[64] __attribute__((aligned(16)));
     memset(stack, 0, sizeof(stack));
-    StackFrameSlice *sfs = HelixDelimccOneshot_Create();
+    StackFrameSlice *sfs = StackSliceDelimccOneshot_Create();
     assert(sfs != NULL);
 
     /* Unpublished slice must fail closed. */
@@ -834,7 +834,7 @@ static void test_stage2_oneshot_unpublished_and_narrow_fail_closed(void) {
                                                   testFallbackFn, &wctx, &res));
 
     /* Published narrow-slot slice must fail closed. */
-    assert(HelixDelimccOneshot_Park(sfs, (uintptr_t)stack,
+    assert(StackSliceDelimccOneshot_Park(sfs, (uintptr_t)stack,
                                     (uintptr_t)(stack + sizeof(stack)),
                                     0x4010ULL, 0U, NULL, 0U, 0U, NULL, NULL,
                                     NULL) == REFMAP_OK);
@@ -845,8 +845,8 @@ static void test_stage2_oneshot_unpublished_and_narrow_fail_closed(void) {
     assert(wctx.directCount == 0);
     assert(wctx.derivedCount == 0);
 
-    assert(HelixDelimccOneshot_Resume(sfs, NULL, 0U, NULL) == REFMAP_OK);
-    HelixDelimccOneshot_Destroy(sfs);
+    assert(StackSliceDelimccOneshot_Resume(sfs, NULL, 0U, NULL) == REFMAP_OK);
+    StackSliceDelimccOneshot_Destroy(sfs);
     HelixStackFrameV2_Destroy(&st);
     printf("[PASS] test_stage2_oneshot_unpublished_and_narrow_fail_closed\n");
 }
@@ -1172,9 +1172,9 @@ static void *msRaceGcThread(void *arg) {
     MsRaceCtx *rc = (MsRaceCtx *)arg;
     while (!atomic_load_explicit(&rc->stop, memory_order_acquire)) {
         uint32_t walked = 0U;
-        int status = HelixDelimccMultishot_WalkConcurrent(
+        int status = StackSliceDelimccMultishot_WalkConcurrent(
             rc->slice, rc->st->smIndex.pool, rc->st->smIndex.poolSize,
-            StackMapV2_Lookup, (void *)&rc->st->smIndex, NULL, NULL,
+            StackMap_Lookup, (void *)&rc->st->smIndex, NULL, NULL,
             REFMAP_WALK_RELOCATE, msRaceMutateSlot, NULL, NULL, &walked);
         if (status == REFMAP_OK) {
             atomic_fetch_add_explicit(&rc->gcOk, 1, memory_order_relaxed);
@@ -1238,13 +1238,13 @@ static void test_stage3_multishot_concurrent_copy_guard(void) {
         slice, &lp, NULL, NULL, 0U));
     assert((slice->flags & HELIX_MS_COPY_MASK) == HELIX_MS_COPY_ONE);
     uint32_t walked = 0U;
-    assert(HelixDelimccMultishot_RelocateSTW(
+    assert(StackSliceDelimccMultishot_RelocateSTW(
                slice, st.smIndex.pool, st.smIndex.poolSize,
-               StackMapV2_Lookup, (void *)&st.smIndex, NULL, NULL,
+               StackMap_Lookup, (void *)&st.smIndex, NULL, NULL,
                msRaceMutateSlot, NULL, NULL, &walked) == SFS_ERR_BUSY);
-    assert(HelixDelimccMultishot_WalkConcurrent(
+    assert(StackSliceDelimccMultishot_WalkConcurrent(
                slice, st.smIndex.pool, st.smIndex.poolSize,
-               StackMapV2_Lookup, (void *)&st.smIndex, NULL, NULL,
+               StackMap_Lookup, (void *)&st.smIndex, NULL, NULL,
                REFMAP_WALK_RELOCATE, msRaceMutateSlot, NULL, NULL,
                &walked) == SFS_ERR_BUSY);
     scalanative_helix_multishot_sfs_end_resume_copy(slice);

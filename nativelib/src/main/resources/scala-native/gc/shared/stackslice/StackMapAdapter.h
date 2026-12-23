@@ -91,7 +91,7 @@ typedef struct StackMapV2Options {
   bool allowNonPointerLocations;     /* True -> skip non-Indirect/non-Reg or
                                         non-pointer-sized direct locations */
   uintptr_t pieSlide;                /* Optional runtime ASLR slide subtracted
-                                        in StackMapV2_Lookup */
+                                        in StackMap_Lookup */
   StackMapV2CsrSaveHook csrHook;     /* Optional DWARF/CFI CSR/frame hook */
   void *csrHookCtx;
   StackMapV2FpDeltaHook fpDeltaHook; /* Optional verified FP-to-SP delta hook */
@@ -137,22 +137,22 @@ typedef struct StackMapV2Index {
  * deduplicated ReferenceMap v2 byte pool and sorted + hashed PC index.
  * On error, idx is zeroed and no memory is leaked.
  */
-int StackMapV2_Parse(StackMapV2Index *idx,
+int StackMap_Parse(StackMapV2Index *idx,
                      const uint8_t *raw,
                      size_t rawSize,
                      const StackMapV2Options *opts);
 
-void StackMapV2_Destroy(StackMapV2Index *idx);
+void StackMap_Destroy(StackMapV2Index *idx);
 
 /*
- * Set or update the runtime PIE/ASLR slide subtracted inside StackMapV2_Lookup.
+ * Set or update the runtime PIE/ASLR slide subtracted inside StackMap_Lookup.
  */
-void StackMapV2_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide);
+void StackMap_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide);
 
 /*
  * StackFrameSliceLookupFn-compatible callback (lookupCtx = const StackMapV2Index *).
  */
-StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
+StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
                                          void *lookupCtx);
 
@@ -160,7 +160,7 @@ StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
  * Lookup helper that strips code-pointer tags (PAC/TBI) and subtracts pieSlide
  * before probing the index.
  */
-StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
+StackFrameLookupStatus StackMap_LookupWithSlide(const StackMapV2Index *idx,
                                                   uintptr_t runtimeIP,
                                                   uintptr_t pieSlide,
                                                   SafepointFrameInfo *outInfo);
@@ -169,20 +169,20 @@ StackFrameLookupStatus StackMapV2_LookupWithSlide(const StackMapV2Index *idx,
  * Architecture helpers mapping DWARF register numbers to canonical CSR indices
  * in [0, REFMAP_MAX_CSR_REGS). Returns UINT32_MAX for non-CSR registers.
  */
-uint32_t StackMapV2_DwarfRegToCsrIdx(uint16_t dwarfReg);
+uint32_t StackMap_DwarfRegToCsrIdx(uint16_t dwarfReg);
 
 /*
  * Default frame-geometry helpers for x86_64 and AArch64 when no external CFI
  * table overrides them.
  *
- * NOTE (AArch64): `StackMapV2_ArchReturnAddrOffset(frameSizeBytes)` returns
+ * NOTE (AArch64): `StackMap_ArchReturnAddrOffset(frameSizeBytes)` returns
  * `frameSizeBytes - sizeof(void *)`, which is exact only when the prologue
  * stores `x30` (LR) at the top slot of the frame. For frames using
  * `stp x29, x30, [sp, #-frameSize]!` (where `x30` sits at `sp + 8`), supply
  * the exact offset via `StackMapV2Options.csrHook` / external CFI metadata.
  */
-uint32_t StackMapV2_ArchCallerSpDelta(uint32_t frameSizeBytes);
-int32_t StackMapV2_ArchReturnAddrOffset(uint32_t frameSizeBytes);
+uint32_t StackMap_ArchCallerSpDelta(uint32_t frameSizeBytes);
+int32_t StackMap_ArchReturnAddrOffset(uint32_t frameSizeBytes);
 
 #ifdef __cplusplus
 }

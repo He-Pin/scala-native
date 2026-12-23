@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+
 #include "StackFrameSlice.h"
 
 static intptr_t encode_payload_ref(const StackFrameSlice *slice,
@@ -578,3 +581,7 @@ int StackFrameSlice_WalkChainConcurrent(
   }
   return rc;
 }
+
+#else
+typedef int stackslice_unused_tu_t;
+#endif

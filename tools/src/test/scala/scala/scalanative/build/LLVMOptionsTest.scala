@@ -150,14 +150,42 @@ class LLVMOptionsTest {
       )
 
       assertTrue(LLVM.isHelixStackFrameV2Enabled(c, onEnv))
-      assertEquals(tmpDir.toAbsolutePath.normalize(), LLVM.resolveStackFrameV2Dir(c, onEnv))
+      val normalizedTmp = tmpDir.toAbsolutePath.normalize()
+      assertEquals(Some(normalizedTmp), LLVM.explicitStackFrameV2Dir(c, onEnv))
       val flags = LLVM.stackFrameV2CompileFlags(c, onEnv)
       val expectedIncludes = Seq(
-        s"-I${tmpDir.toAbsolutePath.normalize()}",
-        s"-I${tmpDir.resolve("cfi_csr_extractor").toAbsolutePath.normalize()}",
-        s"-I${tmpDir.resolve("delimcc_shims").toAbsolutePath.normalize()}"
+        s"-I$normalizedTmp"
       )
       assertEquals(Seq("-DSCALANATIVE_HELIX_STACKFRAME_V2") ++ expectedIncludes, flags)
+      val bundledOnEnv = envOf(
+        "GC_HELIX_STATEPOINT" -> "1",
+        "GC_HELIX_STACKFRAME_V2" -> "1"
+      )
+      assertEquals(
+        Seq("-DSCALANATIVE_HELIX_STACKFRAME_V2"),
+        LLVM.stackFrameV2CompileFlags(c, bundledOnEnv)
+      )
+
+      // Override -I must strictly precede any bundled gc/shared/stackslice -I flag
+      val bundledInclude = "-I/fake/nativelib/gc/shared/stackslice"
+      implicit val cWithBundled: Config =
+        c.withCompilerConfig(_.withCompileOptions(Seq(bundledInclude)))
+      implicit val nullAnalysis: ReachabilityAnalysis.Result = null
+      val compiled = LLVM.compileFlags("/src/HelixStackFrameV2.c", Nil, onEnv)
+      val overrideFlag = s"-I$normalizedTmp"
+      val overrideIdx = compiled.indexOf(overrideFlag)
+      val bundledIdx = compiled.indexOf(bundledInclude)
+      assertTrue(s"Expected $overrideFlag in compileFlags", overrideIdx >= 0)
+      assertTrue(s"Expected $bundledInclude in compileFlags", bundledIdx >= 0)
+      assertTrue(
+        s"Override $overrideFlag ($overrideIdx) must precede bundled $bundledInclude ($bundledIdx)",
+        overrideIdx < bundledIdx
+      )
+      assertEquals(
+        s"Override $overrideFlag should not be duplicated",
+        1,
+        compiled.count(_ == overrideFlag)
+      )
 
       val baseKey = LLVM.helixCompileCacheKey(c, onEnv)
       assertNotEquals(LLVM.helixCompileCacheKey(c, offEnv), baseKey)
@@ -187,7 +215,7 @@ class LLVMOptionsTest {
       "GC_HELIX_STACKFRAME_V2" -> "1",
       "SCALANATIVE_HELIX_STACKFRAME_V2_DIR" -> "/nonexistent/stack_frame_slice"
     )
-    val ex = expectBuildException(LLVM.resolveStackFrameV2Dir(c, env))
+    val ex = expectBuildException(LLVM.explicitStackFrameV2Dir(c, env))
     assertTrue(ex.getMessage.contains("missing required source file"))
   }
 }

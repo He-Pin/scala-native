@@ -3,7 +3,7 @@
  * and strict-aliasing-safe slot accessors for ReferenceMap v2 &
  * StackFrameSlice v2.
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  * Clean-room implementation. Public headers intentionally avoid bare _Atomic
  * and <stdatomic.h> so C99, C11, and C++17 share an identical struct ABI.
  */

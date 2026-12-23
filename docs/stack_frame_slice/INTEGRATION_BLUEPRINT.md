@@ -7,12 +7,12 @@ Base inspected: `scala-native-direct-bc` (`1802acfdf` / `5a90567ee`).
 
 To keep PRs/CRs small and future upstream merges painless, **do not inline large Helix-specific blocks** into upstream files (`delimcc_oneshot.c`, `delimcc_multishot.c`, `Lower.scala`). Instead, place the non-trivial logic in standalone files and keep only 1–3 line guarded hooks in upstream files:
 
-| New Standalone File | Layer | Responsibility |
+| Standalone File | Layer | Responsibility |
 | --- | --- | --- |
-| `StackMapAdapter.{h,c}` *(done locally)* | GC-agnostic | Parse `.llvm_stackmaps` v3 → deduplicated `ReferenceMap v2` pool + `SafepointFrameInfo` PC index |
-| `HelixDelimccOneshot.{h,c}` *(planned)* | Helix runtime | External dedicated-stack `StackFrameSlice` lifecycle (`park` / `capture` / `resume` / `scan`) + `StackMapV2_LookupWithSlide` bridge |
-| `HelixDelimccMultishot.{h,c}` *(planned)* | Helix runtime | `BlobArray`-backed `SFS_FLAG_INLINE_PAYLOAD` `StackFrameSlice` lifecycle so Helix may move the header + copied payload as one object |
-| `HelixLambdaEscape.scala` *(planned)* | Compiler | Escape check ensuring no stack-allocated `Op.Lambda` escapes across a `suspend` or `boundary` call under `delimcc_oneshot` |
+| `nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackMapAdapter.{h,c}` | Shared / GC-agnostic | Parse `.llvm_stackmaps` v3 → deduplicated `ReferenceMap v2` pool + `SafepointFrameInfo` PC index |
+| `nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccOneshot.{h,c}` | Shared / GC-agnostic | External dedicated-stack `StackFrameSlice` lifecycle (`park` / `capture` / `resume` / `scan`) + `StackMap_LookupWithSlide` bridge |
+| `nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccMultishot.{h,c}` | Shared / GC-agnostic | `BlobArray`-backed `SFS_FLAG_INLINE_PAYLOAD` `StackFrameSlice` lifecycle so a moving GC may relocate the header + copied payload as one object |
+| `tools/src/main/scala/scala/scalanative/codegen/HelixLambdaEscape.scala` | Compiler | Escape check ensuring no stack-allocated `Op.Lambda` escapes across a `suspend` or `boundary` call under `delimcc_oneshot` |
 
 ---
 
@@ -26,18 +26,18 @@ To keep PRs/CRs small and future upstream merges painless, **do not inline large
 
 ### Minimal diff in `delimcc_oneshot.c`
 1. Add one opaque pointer field (guarded by `#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)`): `struct StackFrameSlice *sfs;` on `Coroutine`, `StackSlot`, and `SuspendedStack`.
-2. In `scalanative_continuation_oneshot_suspend` / `addRoots` (park): call `HelixDelimccOneshot_OnPark(coro, coro->sp, coro->bounds.bottom, returnIP)`.
-   - Inside `HelixDelimccOneshot.c`:
+2. In `scalanative_continuation_oneshot_suspend` / `addRoots` (park): call `StackSliceDelimccOneshot_Park(coro->sfs, topSp, coro->bounds.bottom, returnIP, ...)`.
+   - Inside `StackSliceDelimccOneshot.c`:
      - External dedicated stack (`flags = 0`, i.e., **not** `SFS_FLAG_INLINE_PAYLOAD`).
      - `StackFrameSlice_Init(slice, (uintptr_t)sp, (uint32_t)(bottom - sp), 0U, parentSliceObj)`.
      - Populate `slice->topCsrValidMask` and `slice->topRegSaveSlots[]` from the saved switch context.
      - `StackFrameSlice_Publish(slice, SFS_StripCodePtr(returnIP), /*markDirty=*/true, wbFn, wbCtx)`.
-3. In `scalanative_continuation_oneshot_resume` / `removeRoots` (resume): call `HelixDelimccOneshot_OnResume(coro)`.
-   - Inside `HelixDelimccOneshot.c`:
+3. In `scalanative_continuation_oneshot_resume` / `removeRoots` (resume): call `StackSliceDelimccOneshot_Resume(coro->sfs, ...)`.
+   - Inside `StackSliceDelimccOneshot.c`:
      - `StackFrameSlice_BeginModify(slice)`.
      - `StackFrameSlice_CommitModified(slice, /*ip=*/0, /*markDirty=*/false, NULL, NULL)` (transitions back to `SFS_STATE_UNPUBLISHED` with zero write-barrier traffic).
-4. In `scanWaitingStacks`, `scanCapturedStacks`, `scanAnchoredStacks`: call `HelixDelimccOneshot_ScanSlice(sfs, scan, ctx)`.
-   - Inside `HelixDelimccOneshot.c`: dispatches to `StackFrameSlice_ScanChainSTW` (mark) or `StackFrameSlice_RelocateChainSTW` (evacuation/relocation) using `StackMapV2_Lookup` and `fallbackFn` for unknown C/FFI frames.
+4. In `scanWaitingStacks`, `scanCapturedStacks`, `scanAnchoredStacks`: call `StackSliceDelimccOneshot_ScanSTW` / `StackSliceDelimccOneshot_RelocateSTW`.
+   - Inside `StackSliceDelimccOneshot.c`: dispatches to `StackFrameSlice_ScanChainSTW` (mark) or `StackFrameSlice_RelocateChainSTW` (evacuation/relocation) using `StackMap_Lookup` and `fallbackFn` for unknown C/FFI frames.
 
 ---
 
@@ -49,13 +49,13 @@ To keep PRs/CRs small and future upstream merges painless, **do not inline large
 - Because Helix is a moving collector, storing an absolute payload pointer inside the `Continuation` header would dangle whenever Helix relocates the backing `BlobArray`.
 
 ### Minimal diff in `delimcc_multishot.c`
-1. In `scalanative_continuation_multishot_suspend` (after `memcpy(continuation->stack, ...)` at line 570): call `HelixDelimccMultishot_InitInlineSlice(continuation, continuation->stack, (uint32_t)continuation->size, resumePC, &continuation->buf)`.
-   - Inside `HelixDelimccMultishot.c`:
+1. In `scalanative_continuation_multishot_suspend` (after `memcpy(continuation->stack, ...)` at line 570): call `StackSliceDelimccMultishot_CaptureAfterMemcpy(slice, (uintptr_t)continuation->stack, (uint32_t)continuation->size, resumePC, ...)`.
+   - Inside `StackSliceDelimccMultishot.c`:
      - Allocates `StackFrameSlice` + copied stack bytes inside one `BlobArray` (or embeds `StackFrameSlice` immediately ahead of `stack[]`).
      - Calls `StackFrameSlice_Init(slice, (uintptr_t)payloadAddr, size, SFS_FLAG_INLINE_PAYLOAD, parentSliceObj)` so `payloadRef = (intptr_t)(payloadAddr - (uintptr_t)slice)` stays valid even after Helix moves the `BlobArray`!
      - Copies saved CSR slots from `lh_jmp_buf` into `topRegSaveSlots[]` and sets `topCsrValidMask`.
      - Calls `StackFrameSlice_Publish(slice, SFS_StripCodePtr(resumePC), true, wbFn, wbCtx)`.
-2. In `__continuation_resume_impl` (before `memcpy(target, continuation->stack, ...)` at line 939): call `HelixDelimccMultishot_EnsureUnmodified(continuation)` — since multi-shot continuations can be resumed multiple times, the GC scanner reads the immutable copied payload using `SFS_LOAD_ACQUIRE` via `StackFrameSlice_ScanChainSTW` / `StackFrameSlice_RelocateChainSTW` (or `StackFrameSlice_WalkChainConcurrent` if scanned concurrently) without disturbing subsequent resumes.
+2. In `__continuation_resume_impl` (around `memcpy(target, continuation->stack, ...)` at line 939): call `StackSliceDelimccMultishot_BeginResumeCopy` / `StackSliceDelimccMultishot_EndResumeCopy` (or `StackSliceDelimccMultishot_PrepareResume` inside a safepoint-excluded section) — since multi-shot continuations can be resumed multiple times, the GC scanner reads the immutable copied payload using `SFS_LOAD_ACQUIRE` via `StackFrameSlice_ScanChainSTW` / `StackFrameSlice_RelocateChainSTW` (or `StackFrameSlice_WalkChainConcurrent` if scanned concurrently) without disturbing subsequent resumes.
 
 ---
 

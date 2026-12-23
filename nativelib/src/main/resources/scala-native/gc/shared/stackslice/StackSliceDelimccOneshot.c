@@ -1,11 +1,14 @@
 /*
- * HelixDelimccOneshot.c - Dedicated-stack StackFrameSlice v2 integration shim
+ * StackSliceDelimccOneshot.c - Dedicated-stack StackFrameSlice v2 integration shim
  * for one-shot delimited continuations (delimcc_oneshot.c).
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "HelixDelimccOneshot.h"
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+
+#include "StackSliceDelimccOneshot.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -16,7 +19,7 @@ static intptr_t encode_abs_payload(uintptr_t payloadAddr) {
   return val;
 }
 
-uintptr_t HelixDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
+uintptr_t StackSliceDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
                                             size_t switchFrameBytes,
                                             uintptr_t stackBottom) {
   if (rawCoroSp == (uintptr_t)0U || switchFrameBytes == 0U) {
@@ -35,15 +38,15 @@ uintptr_t HelixDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
   return adjusted;
 }
 
-int HelixDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
+int StackSliceDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
                                               uint32_t remainingBytes,
                                               uintptr_t curIP,
                                               void *fallbackCtx) {
   if (fallbackCtx == NULL) {
     return REFMAP_ERR_ARG;
   }
-  const HelixDelimccOneshotGuardCtx *gctx =
-      (const HelixDelimccOneshotGuardCtx *)fallbackCtx;
+  const StackSliceDelimccOneshotGuardCtx *gctx =
+      (const StackSliceDelimccOneshotGuardCtx *)fallbackCtx;
   if (gctx->innerFallbackFn == NULL) {
     return REFMAP_OK;
   }
@@ -95,12 +98,12 @@ int HelixDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
   return REFMAP_OK;
 }
 
-StackFrameSlice *HelixDelimccOneshot_Create(void) {
+StackFrameSlice *StackSliceDelimccOneshot_Create(void) {
   StackFrameSlice *slice = (StackFrameSlice *)calloc(1U, sizeof(StackFrameSlice));
   return slice;
 }
 
-void HelixDelimccOneshot_Destroy(StackFrameSlice *slice) {
+void StackSliceDelimccOneshot_Destroy(StackFrameSlice *slice) {
   if (slice == NULL) {
     return;
   }
@@ -109,7 +112,7 @@ void HelixDelimccOneshot_Destroy(StackFrameSlice *slice) {
   free(slice);
 }
 
-int HelixDelimccOneshot_Park(StackFrameSlice *slice,
+int StackSliceDelimccOneshot_Park(StackFrameSlice *slice,
                              uintptr_t topSp,
                              uintptr_t stackBottom,
                              uintptr_t returnIP,
@@ -194,7 +197,7 @@ int HelixDelimccOneshot_Park(StackFrameSlice *slice,
   return REFMAP_OK;
 }
 
-int HelixDelimccOneshot_Resume(StackFrameSlice *slice,
+int StackSliceDelimccOneshot_Resume(StackFrameSlice *slice,
                                uintptr_t *outRelocatedRegs,
                                size_t maxRegs,
                                uint16_t *outCsrValidMask) {
@@ -261,7 +264,7 @@ int HelixDelimccOneshot_Resume(StackFrameSlice *slice,
   return REFMAP_OK;
 }
 
-int HelixDelimccOneshot_ScanSTW(const StackFrameSlice *slice,
+int StackSliceDelimccOneshot_ScanSTW(const StackFrameSlice *slice,
                                 const uint8_t *refMapTable,
                                 uint32_t refMapTableSize,
                                 StackFrameSliceLookupFn lookupFn,
@@ -291,7 +294,7 @@ int HelixDelimccOneshot_ScanSTW(const StackFrameSlice *slice,
                                       outFramesWalked);
 }
 
-int HelixDelimccOneshot_RelocateSTW(StackFrameSlice *slice,
+int StackSliceDelimccOneshot_RelocateSTW(StackFrameSlice *slice,
                                     const uint8_t *refMapTable,
                                     uint32_t refMapTableSize,
                                     StackFrameSliceLookupFn lookupFn,
@@ -321,7 +324,7 @@ int HelixDelimccOneshot_RelocateSTW(StackFrameSlice *slice,
                                           outFramesWalked);
 }
 
-int HelixDelimccOneshot_WalkConcurrent(
+int StackSliceDelimccOneshot_WalkConcurrent(
     StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
@@ -354,7 +357,7 @@ int HelixDelimccOneshot_WalkConcurrent(
                                              outFramesWalked);
 }
 
-void HelixDelimccOneshot_VisitHeaderRefs(StackFrameSlice *slice,
+void StackSliceDelimccOneshot_VisitHeaderRefs(StackFrameSlice *slice,
                                          ReferenceMapSlotVisitor slotVisitor,
                                          void *ctx) {
   if (slice == NULL) {
@@ -362,3 +365,7 @@ void HelixDelimccOneshot_VisitHeaderRefs(StackFrameSlice *slice,
   }
   StackFrameSlice_VisitHeaderRefs(slice, slotVisitor, ctx);
 }
+
+#else
+typedef int stackslice_unused_tu_t;
+#endif

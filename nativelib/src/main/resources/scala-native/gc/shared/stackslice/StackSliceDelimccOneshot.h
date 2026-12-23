@@ -1,5 +1,5 @@
 /*
- * HelixDelimccOneshot.h - Dedicated-stack StackFrameSlice v2 integration shim
+ * StackSliceDelimccOneshot.h - Dedicated-stack StackFrameSlice v2 integration shim
  * for one-shot delimited continuations (delimcc_oneshot.c).
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -13,8 +13,8 @@
  * and C++17 share an identical ABI.
  */
 
-#ifndef SCALANATIVE_HELIX_DELIMCC_ONESHOT_H
-#define SCALANATIVE_HELIX_DELIMCC_ONESHOT_H
+#ifndef SCALANATIVE_STACKSLICE_DELIMCC_ONESHOT_H
+#define SCALANATIVE_STACKSLICE_DELIMCC_ONESHOT_H
 
 #include "StackFrameSlice.h"
 
@@ -26,12 +26,12 @@ extern "C" {
  * Context wrapper for skipping a PROT_NONE guard page inside [topSp, stackBottom)
  * during conservative fallback scanning of unknown frames.
  */
-typedef struct HelixDelimccOneshotGuardCtx {
+typedef struct StackSliceDelimccOneshotGuardCtx {
   uintptr_t guardPageAddr; /* Base address of PROT_NONE guard page (0 = none) */
   size_t guardPageSize;    /* Size in bytes of guard page (0 = none) */
   StackFrameConservativeFallbackFn innerFallbackFn;
   void *innerFallbackCtx;
-} HelixDelimccOneshotGuardCtx;
+} StackSliceDelimccOneshotGuardCtx;
 
 /*
  * Compute the managed frame's real stack pointer from a parked coroutine's raw
@@ -41,14 +41,14 @@ typedef struct HelixDelimccOneshotGuardCtx {
  *   topSp = rawCoroSp + switchFrameBytes
  *
  * Callers MUST pass this adjusted topSp (NOT raw coro->sp) to
- * HelixDelimccOneshot_Park() so ReferenceMap v2 frame offsets align with the
+ * StackSliceDelimccOneshot_Park() so ReferenceMap v2 frame offsets align with the
  * suspended managed frame.
  *
  * Returns 0 if rawCoroSp == 0, switchFrameBytes == 0, on uintptr_t overflow, if
  * the resulting pointer is not sizeof(uintptr_t)-aligned, or (when
  * stackBottom != 0) if rawCoroSp + switchFrameBytes >= stackBottom.
  */
-uintptr_t HelixDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
+uintptr_t StackSliceDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
                                             size_t switchFrameBytes,
                                             uintptr_t stackBottom);
 
@@ -57,11 +57,11 @@ uintptr_t HelixDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
  * around [guardPageAddr, guardPageAddr + guardPageSize) so a PROT_NONE guard
  * page inside the stack range is never dereferenced.
  *
- * Pass a pointer to HelixDelimccOneshotGuardCtx as fallbackCtx. When
+ * Pass a pointer to StackSliceDelimccOneshotGuardCtx as fallbackCtx. When
  * guardPageSize == 0, forwards the entire range directly to innerFallbackFn.
  * Returns REFMAP_ERR_ARG when guardPageSize != 0 and guardPageAddr == 0.
  */
-int HelixDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
+int StackSliceDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
                                               uint32_t remainingBytes,
                                               uintptr_t curIP,
                                               void *fallbackCtx);
@@ -70,26 +70,26 @@ int HelixDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
  * Allocate and initialize a zeroed StackFrameSlice handle for a StackSlot,
  * SuspendedStack, or Coroutine. Returns NULL on allocation failure.
  * Caller owns the returned handle and releases it via
- * HelixDelimccOneshot_Destroy().
+ * StackSliceDelimccOneshot_Destroy().
  */
-StackFrameSlice *HelixDelimccOneshot_Create(void);
+StackFrameSlice *StackSliceDelimccOneshot_Create(void);
 
 /*
  * Release a StackFrameSlice handle previously returned by
- * HelixDelimccOneshot_Create(). Passing NULL is a safe no-op.
+ * StackSliceDelimccOneshot_Create(). Passing NULL is a safe no-op.
  *
  * Precondition: the slice MUST be in SFS_STATE_UNPUBLISHED (e.g., never parked
- * or already transitioned back via HelixDelimccOneshot_Resume()) with no
+ * or already transitioned back via StackSliceDelimccOneshot_Resume()) with no
  * concurrent GC walkers or mutators accessing it.
  */
-void HelixDelimccOneshot_Destroy(StackFrameSlice *slice);
+void StackSliceDelimccOneshot_Destroy(StackFrameSlice *slice);
 
 /*
  * Record and publish an external dedicated-stack frame slice on park/suspend.
  * Uses flags = 0 (no SFS_FLAG_INLINE_PAYLOAD) because one-shot coroutine
  * stacks occupy fixed virtual address ranges that never move.
  *
- * Caller MUST pass topSp = HelixDelimccOneshot_AdjustedTopSp(
+ * Caller MUST pass topSp = StackSliceDelimccOneshot_AdjustedTopSp(
  *   (uintptr_t)coro->sp, sizeof(SWITCH_FRAME), stackBottom), NOT raw coro->sp.
  *
  * Optional guardPageAddr/guardPageSize describe a PROT_NONE guard page interval
@@ -110,7 +110,7 @@ void HelixDelimccOneshot_Destroy(StackFrameSlice *slice);
  *   with guardPageAddr == 0, or when slice is IMMUTABLE
  * - SFS_ERR_BUSY when slice is already PUBLISHED, GC_BUSY, or MODIFYING
  */
-int HelixDelimccOneshot_Park(StackFrameSlice *slice,
+int StackSliceDelimccOneshot_Park(StackFrameSlice *slice,
                              uintptr_t topSp,
                              uintptr_t stackBottom,
                              uintptr_t returnIP,
@@ -145,7 +145,7 @@ int HelixDelimccOneshot_Park(StackFrameSlice *slice,
  * - REFMAP_ERR_ARG when outRelocatedRegs == NULL and maxRegs != 0
  * - REFMAP_ERR_BOUNDS when maxRegs is smaller than required by topCsrValidMask
  */
-int HelixDelimccOneshot_Resume(StackFrameSlice *slice,
+int StackSliceDelimccOneshot_Resume(StackFrameSlice *slice,
                                uintptr_t *outRelocatedRegs,
                                size_t maxRegs,
                                uint16_t *outCsrValidMask);
@@ -154,7 +154,7 @@ int HelixDelimccOneshot_Resume(StackFrameSlice *slice,
  * Read-only stop-the-world chain scan forwarding wrapper.
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccOneshot_ScanSTW(const StackFrameSlice *slice,
+int StackSliceDelimccOneshot_ScanSTW(const StackFrameSlice *slice,
                                 const uint8_t *refMapTable,
                                 uint32_t refMapTableSize,
                                 StackFrameSliceLookupFn lookupFn,
@@ -170,7 +170,7 @@ int HelixDelimccOneshot_ScanSTW(const StackFrameSlice *slice,
  * Relocating stop-the-world chain walk forwarding wrapper.
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccOneshot_RelocateSTW(StackFrameSlice *slice,
+int StackSliceDelimccOneshot_RelocateSTW(StackFrameSlice *slice,
                                     const uint8_t *refMapTable,
                                     uint32_t refMapTableSize,
                                     StackFrameSliceLookupFn lookupFn,
@@ -187,7 +187,7 @@ int HelixDelimccOneshot_RelocateSTW(StackFrameSlice *slice,
  * Claims PUBLISHED -> GC_BUSY via CAS before walking.
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccOneshot_WalkConcurrent(
+int StackSliceDelimccOneshot_WalkConcurrent(
     StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
@@ -205,7 +205,7 @@ int HelixDelimccOneshot_WalkConcurrent(
  * Visit GC header reference fields (parentSliceObj) on the slice handle.
  * Passing NULL slice is a safe no-op.
  */
-void HelixDelimccOneshot_VisitHeaderRefs(StackFrameSlice *slice,
+void StackSliceDelimccOneshot_VisitHeaderRefs(StackFrameSlice *slice,
                                          ReferenceMapSlotVisitor slotVisitor,
                                          void *ctx);
 
@@ -213,4 +213,4 @@ void HelixDelimccOneshot_VisitHeaderRefs(StackFrameSlice *slice,
 }
 #endif
 
-#endif /* SCALANATIVE_HELIX_DELIMCC_ONESHOT_H */
+#endif /* SCALANATIVE_STACKSLICE_DELIMCC_ONESHOT_H */

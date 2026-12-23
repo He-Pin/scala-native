@@ -188,26 +188,26 @@ static bool fixed_fp_delta_hook(uintptr_t funcAddr,
 
 static void test_reject_bad_inputs(void) {
   StackMapV2Index idx;
-  assert(StackMapV2_Parse(NULL, NULL, 0U, NULL) == SMV2_ERR_ARG);
-  assert(StackMapV2_Parse(&idx, NULL, 0U, NULL) == SMV2_ERR_TRUNCATED);
+  assert(StackMap_Parse(NULL, NULL, 0U, NULL) == SMV2_ERR_ARG);
+  assert(StackMap_Parse(&idx, NULL, 0U, NULL) == SMV2_ERR_TRUNCATED);
 
   /* Version != 3 rejected. */
   Buf b = {NULL, 0U, 0U};
   emit_header(&b, 2U, 0U, 0U, 0U);
-  assert(StackMapV2_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_VERSION);
+  assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_VERSION);
   free(b.data);
 
   /* DoS bound: huge numFunctions rejected without OOM. */
   Buf dos = {NULL, 0U, 0U};
   emit_header(&dos, 3U, SMV2_MAX_FUNCTIONS + 1U, 0U, 0U);
-  assert(StackMapV2_Parse(&idx, dos.data, dos.size, NULL) == SMV2_ERR_LIMIT);
+  assert(StackMap_Parse(&idx, dos.data, dos.size, NULL) == SMV2_ERR_LIMIT);
   free(dos.data);
 
   /* Truncated function table. */
   Buf tr = {NULL, 0U, 0U};
   emit_header(&tr, 3U, 1U, 0U, 0U);
   buf_u64(&tr, 0x1000U); /* only 8 bytes instead of 24 */
-  assert(StackMapV2_Parse(&idx, tr.data, tr.size, NULL) == SMV2_ERR_TRUNCATED);
+  assert(StackMap_Parse(&idx, tr.data, tr.size, NULL) == SMV2_ERR_TRUNCATED);
   free(tr.data);
 
   /* Truncated record location array. */
@@ -216,7 +216,7 @@ static void test_reject_bad_inputs(void) {
   emit_func(&tr2, 0x1000U, 64U, 1U);
   emit_sp_header(&tr2, 1U, 0x10U, 4U);
   emit_loc(&tr2, SMV2_LOC_CONSTANT, 8U, 0U, 0); /* only 1 of 4 locs */
-  assert(StackMapV2_Parse(&idx, tr2.data, tr2.size, NULL) == SMV2_ERR_TRUNCATED);
+  assert(StackMap_Parse(&idx, tr2.data, tr2.size, NULL) == SMV2_ERR_TRUNCATED);
   free(tr2.data);
 
   printf("[PASS] test_reject_bad_inputs\n");
@@ -287,7 +287,7 @@ static void test_empty_direct_csr_derived_and_dedup(void) {
   opts.csrHook = sample_csr_hook;
 
   StackMapV2Index idx;
-  int rc = StackMapV2_Parse(&idx, b.data, b.size, &opts);
+  int rc = StackMap_Parse(&idx, b.data, b.size, &opts);
   if (rc != SMV2_OK) { fprintf(stderr, "rc=%d\n", rc); }
   assert(rc == SMV2_OK);
   assert(idx.stats.totalFunctions == 2U);
@@ -300,9 +300,9 @@ static void test_empty_direct_csr_derived_and_dedup(void) {
 
   /* Verify lookup & StackFrameSlice_ScanChainSTW integration. */
   SafepointFrameInfo fi;
-  assert(StackMapV2_Lookup(0x10010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+  assert(StackMap_Lookup(0x10010U, &fi, &idx) == SFS_LOOKUP_EXACT);
   assert(fi.mapOffset == REFMAP_EMPTY_OFFSET);
-  assert(StackMapV2_LookupWithSlide(&idx, 0x50000U + 0x10020U, 0x50000U, &fi) ==
+  assert(StackMap_LookupWithSlide(&idx, 0x50000U + 0x10020U, 0x50000U, &fi) ==
          SFS_LOOKUP_EXACT);
   assert(fi.mapOffset == 0U); /* Offset 0 is valid! */
   assert(fi.csrPresentMask == 1U && fi.csrSaveOffsets[0] == 32U);
@@ -327,7 +327,7 @@ static void test_empty_direct_csr_derived_and_dedup(void) {
   memset(&log, 0, sizeof(log));
   uint32_t walked = 0U;
   rc = StackFrameSlice_ScanChainSTW(&slice, idx.pool, idx.poolSize,
-                                    StackMapV2_Lookup, &idx,
+                                    StackMap_Lookup, &idx,
                                     record_fallback, &log,
                                     record_slot, record_derived, &log,
                                     &walked);
@@ -338,7 +338,7 @@ static void test_empty_direct_csr_derived_and_dedup(void) {
   assert(log.derivedHits == 1U);
   assert(log.fallbackHits == 0U);
 
-  StackMapV2_Destroy(&idx);
+  StackMap_Destroy(&idx);
   free(b.data);
   printf("[PASS] test_empty_direct_csr_derived_and_dedup\n");
 }
@@ -363,14 +363,14 @@ static void test_duplicate_pcs_and_unsupported_derived(void) {
   StackMapV2Options opts;
   memset(&opts, 0, sizeof(opts));
   opts.rejectDuplicatePcs = true;
-  assert(StackMapV2_Parse(&idx, dup.data, dup.size, &opts) ==
+  assert(StackMap_Parse(&idx, dup.data, dup.size, &opts) ==
          SMV2_ERR_DUPLICATE_PC);
 
   opts.rejectDuplicatePcs = false;
-  assert(StackMapV2_Parse(&idx, dup.data, dup.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, dup.data, dup.size, &opts) == SMV2_OK);
   assert(idx.stats.uniquePcs == 1U);
   assert(idx.stats.duplicatePcsSkipped == 1U);
-  StackMapV2_Destroy(&idx);
+  StackMap_Destroy(&idx);
   free(dup.data);
 
   /* Unsupported derived pair (base is CONSTANT, derived is INDIRECT). */
@@ -388,14 +388,14 @@ static void test_duplicate_pcs_and_unsupported_derived(void) {
   memset(&opts, 0, sizeof(opts));
   opts.allowNonPointerLocations = true;
   opts.fallbackOnUnsupportedDerived = false;
-  assert(StackMapV2_Parse(&idx, bad.data, bad.size, &opts) ==
+  assert(StackMap_Parse(&idx, bad.data, bad.size, &opts) ==
          SMV2_ERR_FORMAT);
 
   opts.fallbackOnUnsupportedDerived = true;
-  assert(StackMapV2_Parse(&idx, bad.data, bad.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, bad.data, bad.size, &opts) == SMV2_OK);
   assert(idx.stats.unknownMapRecords == 1U);
   assert(idx.stats.derivedFallbacks == 1U);
-  StackMapV2_Destroy(&idx);
+  StackMap_Destroy(&idx);
   free(bad.data);
 
   printf("[PASS] test_duplicate_pcs_and_unsupported_derived\n");
@@ -424,7 +424,7 @@ static void test_real_section_file(const char *path) {
   opts.rejectDuplicatePcs = false;
 
   StackMapV2Index idx;
-  int rc = StackMapV2_Parse(&idx, buf, (size_t)sz, &opts);
+  int rc = StackMap_Parse(&idx, buf, (size_t)sz, &opts);
   assert(rc == SMV2_OK);
   printf("[PASS] real .llvm_stackmaps (%s, %zu bytes): "
          "funcs=%u recs=%u uniquePcs=%u dupSkipped=%u "
@@ -448,13 +448,13 @@ static void test_real_section_file(const char *path) {
   uint32_t i;
   for (i = 0U; i < idx.count && tested < 16U; i++) {
     SafepointFrameInfo fi;
-    assert(StackMapV2_Lookup(idx.pcs[i], &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Lookup(idx.pcs[i], &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == idx.frames[i].mapOffset);
     tested++;
   }
   assert(tested > 0U || idx.count == 0U);
 
-  StackMapV2_Destroy(&idx);
+  StackMap_Destroy(&idx);
   free(buf);
 }
 
@@ -495,14 +495,14 @@ static void test_adversarial_regressions(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) ==
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) ==
            SMV2_ERR_UNSUPPORTED_DERIVED);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
     assert(idx.stats.unknownMapRecords == 1U);
     assert(idx.stats.derivedFallbacks == 1U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -522,13 +522,13 @@ static void test_adversarial_regressions(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) ==
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) ==
            SMV2_ERR_UNSUPPORTED_DERIVED);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
     assert(idx.stats.unknownMapRecords == 1U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -547,12 +547,12 @@ static void test_adversarial_regressions(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
     assert(idx.stats.unknownMapRecords == 1U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -570,13 +570,13 @@ static void test_adversarial_regressions(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
     assert(idx.stats.unknownMapRecords == 1U);
     assert(idx.stats.emptyMapRecords == 0U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -600,10 +600,10 @@ static void test_adversarial_regressions(void) {
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
     assert(idx.stats.derivedPairsEncoded == 0U);
     assert(idx.stats.uniquePoolEntries == 1U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -627,9 +627,9 @@ static void test_adversarial_regressions(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) ==
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) ==
            SMV2_ERR_UNSUPPORTED_DERIVED);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -644,7 +644,7 @@ static void test_adversarial_regressions(void) {
     emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
-    assert(StackMapV2_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_OVERFLOW);
+    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_OVERFLOW);
     free(b.data);
   }
 
@@ -659,7 +659,7 @@ static void test_adversarial_regressions(void) {
     emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
-    assert(StackMapV2_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_FORMAT);
     free(b.data);
   }
 
@@ -680,10 +680,10 @@ static void test_adversarial_regressions(void) {
     buf_u32(&b, 0x99AABBCCU);
     buf_align8(&b);
 
-    assert(StackMapV2_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
     assert(idx.stats.uniquePcs == 1U);
     assert(idx.stats.emptyMapRecords == 1U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -719,13 +719,13 @@ static void test_p0_p1_review_fixes(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.csrHook = aarch64_writeback_csr_hook;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    assert(StackMapV2_Lookup(0x10010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Lookup(0x10010U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.callerSpDeltaBytes == 96U);
     assert(fi.returnAddrOffset == 8);
     assert(fi.csrPresentMask == 1U);
     assert(fi.csrSaveOffsets[0] == 88U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -742,23 +742,23 @@ static void test_p0_p1_review_fixes(void) {
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    assert(StackMapV2_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
     assert(idx.stats.unknownMapRecords == 1U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
 
     opts.csrHook = aarch64_writeback_csr_hook;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    assert(StackMapV2_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_EMPTY_OFFSET);
     assert(fi.callerSpDeltaBytes == 96U);
     assert(fi.returnAddrOffset == 8);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
-  /* C. [P1-2] PIE slide stored in index and subtracted in StackMapV2_Lookup. */
+  /* C. [P1-2] PIE slide stored in index and subtracted in StackMap_Lookup. */
   {
     const uintptr_t slide = (uintptr_t)0x555500000000ULL;
     Buf b = {NULL, 0U, 0U};
@@ -779,16 +779,16 @@ static void test_p0_p1_review_fixes(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.pieSlide = slide;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    assert(StackMapV2_Lookup(slide + 0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
-    assert(StackMapV2_Lookup(slide + 0x31020U, &fi, &idx) == SFS_LOOKUP_EXACT);
-    assert(StackMapV2_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Lookup(slide + 0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Lookup(slide + 0x31020U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
     /* LookupWithSlide must NOT double-subtract idx->pieSlide. */
-    assert(StackMapV2_LookupWithSlide(&idx, slide + 0x30010U, slide, &fi) ==
+    assert(StackMap_LookupWithSlide(&idx, slide + 0x30010U, slide, &fi) ==
            SFS_LOOKUP_EXACT);
-    StackMapV2_SetPieSlide(&idx, 0U);
-    assert(StackMapV2_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
-    StackMapV2_Destroy(&idx);
+    StackMap_SetPieSlide(&idx, 0U);
+    assert(StackMap_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -809,8 +809,8 @@ static void test_p0_p1_review_fixes(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fpDeltaHook = fixed_fp_delta_hook;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    assert(StackMapV2_Lookup(0x40008U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Lookup(0x40008U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset != REFMAP_UNKNOWN_OFFSET);
     assert(fi.mapOffset != REFMAP_EMPTY_OFFSET);
     /* Verify decoded slot offset is SP + 32. */
@@ -825,7 +825,7 @@ static void test_p0_p1_review_fixes(void) {
                              &log) == REFMAP_OK);
     assert(log.directStackHits == 1U);
     assert(log.lastSeenVals[0] == (uintptr_t)0xCAFEBABEULL);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -842,14 +842,14 @@ static void test_p0_p1_review_fixes(void) {
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
-    assert(StackMapV2_Lookup(0x50004U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Lookup(0x50004U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
     assert(idx.stats.emptyMapRecords == 0U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
     free(b.data);
   }
 
@@ -883,20 +883,20 @@ static void test_p0_p1_review_fixes(void) {
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
     assert(idx.count == 1U);
     assert(idx.stats.zeroAddrStubsSkipped == 1U);
     assert(idx.stats.duplicatePcsSkipped == 1U);
-    assert(StackMapV2_Lookup(0x04U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
-    assert(StackMapV2_Lookup(0x60010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+    assert(StackMap_Lookup(0x04U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+    assert(StackMap_Lookup(0x60010U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
     assert(fi.callerSpDeltaBytes == 0U);
     assert(fi.returnAddrOffset == 0);
     assert(fi.csrPresentMask == 0U);
-    StackMapV2_Destroy(&idx);
+    StackMap_Destroy(&idx);
 
     opts.rejectDuplicatePcs = true;
-    assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_DUPLICATE_PC);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_DUPLICATE_PC);
     free(b.data);
   }
 
@@ -945,11 +945,11 @@ static void test_c_transition_hook_adapter(void) {
   /* Default (NULL hook) returns SFS_LOOKUP_UNKNOWN */
   StackMapV2Index idx;
   memset(&idx, 0, sizeof(idx));
-  assert(StackMapV2_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
+  assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
   SafepointFrameInfo fi;
-  assert(StackMapV2_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
-  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
-  StackMapV2_Destroy(&idx);
+  assert(StackMap_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+  assert(StackMap_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+  StackMap_Destroy(&idx);
 
   /* Wired hook resolves C transition on miss, skips on exact hit */
   TestTransitionCtx tc = {0U, 0U, false};
@@ -958,12 +958,12 @@ static void test_c_transition_hook_adapter(void) {
   opts.allowNonPointerLocations = true;
   opts.transitionHook = test_transition_hook;
   opts.transitionHookCtx = &tc;
-  assert(StackMapV2_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
 
-  assert(StackMapV2_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
+  assert(StackMap_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
   assert(tc.calls == 0U);
 
-  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
+  assert(StackMap_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
   assert(tc.calls == 1U);
   assert(tc.lastKey == 0x50010U);
   assert(fi.callerSpDeltaBytes == 64U);
@@ -972,32 +972,32 @@ static void test_c_transition_hook_adapter(void) {
   assert(fi.csrSaveOffsets[0] == 16U);
 
   /* Slide-adjusted lookup passes unslid PC to transition hook */
-  assert(StackMapV2_LookupWithSlide(&idx, 0x10050010U, 0x10000000U, &fi) ==
+  assert(StackMap_LookupWithSlide(&idx, 0x10050010U, 0x10000000U, &fi) ==
          SFS_LOOKUP_C_TRANSITION);
   assert(tc.lastKey == 0x50010U);
 
   /* Unknown IP still returns SFS_LOOKUP_UNKNOWN */
-  assert(StackMapV2_Lookup(0x99999U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+  assert(StackMap_Lookup(0x99999U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
 
   /* Corrupt geometry from hook degrades to SFS_LOOKUP_UNKNOWN */
   tc.returnBad = true;
-  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+  assert(StackMap_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
 
   /* Empty index (count == 0) still invokes transitionHook */
-  StackMapV2_Destroy(&idx);
+  StackMap_Destroy(&idx);
   Buf emptyBuf = {NULL, 0U, 0U};
   emit_header(&emptyBuf, 3U, 0U, 0U, 0U);
   tc.calls = 0U;
   tc.returnBad = false;
   opts.pieSlide = 0x10000000U;
-  assert(StackMapV2_Parse(&idx, emptyBuf.data, emptyBuf.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, emptyBuf.data, emptyBuf.size, &opts) == SMV2_OK);
   assert(idx.count == 0U);
-  assert(StackMapV2_Lookup(0x10050010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
+  assert(StackMap_Lookup(0x10050010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
   assert(tc.calls == 1U && tc.lastKey == 0x50010U);
   /* key < pieSlide safely returns SFS_LOOKUP_UNKNOWN without calling hook */
-  assert(StackMapV2_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
+  assert(StackMap_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
   assert(tc.calls == 1U);
-  StackMapV2_Destroy(&idx);
+  StackMap_Destroy(&idx);
   free(emptyBuf.data);
 
   free(b.data);

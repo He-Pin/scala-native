@@ -96,16 +96,16 @@ private[scalanative] object LLVM {
     else Future.successful(objPath)
   }
 
-  private[build] val stackFrameV2RelDir: Path =
-    Paths.get("docs", "stack_frame_slice")
+  private[build] val stackFrameV2BundledRelDir: Path =
+    Paths.get("gc", "shared", "stackslice")
 
   private[build] val stackFrameV2Sources: Seq[String] = Seq(
     "ReferenceMap.c",
     "StackFrameSlice.c",
     "StackMapAdapter.c",
-    "cfi_csr_extractor/CfiCsrExtractor.c",
-    "delimcc_shims/HelixDelimccOneshot.c",
-    "delimcc_shims/HelixDelimccMultishot.c"
+    "CfiCsrExtractor.c",
+    "StackSliceDelimccOneshot.c",
+    "StackSliceDelimccMultishot.c"
   )
 
   private def isTruthyEnv(value: String): Boolean = {
@@ -178,54 +178,44 @@ private[scalanative] object LLVM {
   private[build] def isHelixStackFrameV2Enabled(implicit config: Config): Boolean =
     isHelixStackFrameV2Enabled(config, sys.env.get)
 
-  private[build] def stackFrameV2IncludeDirs(sfsDir: Path): Seq[Path] = Seq(
-    sfsDir,
-    sfsDir.resolve("cfi_csr_extractor"),
-    sfsDir.resolve("delimcc_shims")
-  )
+  private[build] def stackFrameV2IncludeDirs(sfsDir: Path): Seq[Path] =
+    Seq(sfsDir)
 
-  private[build] def resolveStackFrameV2Dir(
+  private[build] def explicitStackFrameV2Dir(
       config: Config,
       env: String => Option[String] = sys.env.get
-  ): Path = {
-    val candidate = env("SCALANATIVE_HELIX_STACKFRAME_V2_DIR")
+  ): Option[Path] =
+    env("SCALANATIVE_HELIX_STACKFRAME_V2_DIR")
       .map(_.trim)
-      .filter(_.nonEmpty) match {
-      case Some(explicit) =>
+      .filter(_.nonEmpty)
+      .map { explicit =>
         val p = Paths.get(explicit)
-        (if (p.isAbsolute) p else config.baseDir.resolve(p)).normalize()
-      case None =>
-        val startDirs = Seq(
-          Option(config.baseDir),
-          sys.props.get("user.dir").map(Paths.get(_))
-        ).flatten.distinct
-        startDirs.iterator
-          .flatMap { start =>
-            Iterator
-              .iterate(start.toAbsolutePath.normalize())(_.getParent)
-              .takeWhile(_ != null)
-              .map(_.resolve(stackFrameV2RelDir))
-          }
-          .find(dir => Files.isDirectory(dir))
-          .getOrElse(
-            throw new BuildException(
-              "GC_HELIX_STACKFRAME_V2=1 could not locate docs/stack_frame_slice/. " +
-                "Set SCALANATIVE_HELIX_STACKFRAME_V2_DIR to the directory containing " +
-                "StackFrameSlice.c, ReferenceMap.c, and StackMapAdapter.c."
-            )
+        val candidate =
+          (if (p.isAbsolute) p else config.baseDir.resolve(p)).normalize()
+        val missing = stackFrameV2Sources.filterNot(rel =>
+          Files.isRegularFile(candidate.resolve(rel))
+        )
+        if (missing.nonEmpty) {
+          throw new BuildException(
+            s"GC_HELIX_STACKFRAME_V2=1 directory '$candidate' is missing required source file(s): " +
+              missing.mkString(", ") +
+              ". Set SCALANATIVE_HELIX_STACKFRAME_V2_DIR to a valid stackslice directory."
           )
+        }
+        candidate
+      }
+
+  private[build] def stackFrameV2IncludeFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] = {
+    if (!isHelixStackFrameV2Enabled(config, env)) Nil
+    else {
+      explicitStackFrameV2Dir(config, env)
+        .toSeq
+        .flatMap(stackFrameV2IncludeDirs)
+        .map(d => s"-I${d.abs}")
     }
-    val missing = stackFrameV2Sources.filterNot(rel =>
-      Files.isRegularFile(candidate.resolve(rel))
-    )
-    if (missing.nonEmpty) {
-      throw new BuildException(
-        s"GC_HELIX_STACKFRAME_V2=1 directory '$candidate' is missing required source file(s): " +
-          missing.mkString(", ") +
-          ". Set SCALANATIVE_HELIX_STACKFRAME_V2_DIR to a valid stack_frame_slice directory."
-      )
-    }
-    candidate
   }
 
   private[build] def stackFrameV2CompileFlags(
@@ -233,12 +223,7 @@ private[scalanative] object LLVM {
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
     if (!isHelixStackFrameV2Enabled(config, env)) Nil
-    else {
-      val includeFlags =
-        stackFrameV2IncludeDirs(resolveStackFrameV2Dir(config, env))
-          .map(d => s"-I${d.abs}")
-      "-DSCALANATIVE_HELIX_STACKFRAME_V2" +: includeFlags
-    }
+    else "-DSCALANATIVE_HELIX_STACKFRAME_V2" +: stackFrameV2IncludeFlags(config, env)
   }
 
   /** Cache key capturing Helix statepoint and StackFrameV2 env toggles. */
@@ -251,7 +236,7 @@ private[scalanative] object LLVM {
     val sp = isHelixStatepointEnabled(config, env)
     val sfv2 = isHelixStackFrameV2Enabled(config, env)
     val sfsDir =
-      if (sfv2) Some(resolveStackFrameV2Dir(config, env).abs)
+      if (sfv2) explicitStackFrameV2Dir(config, env).map(_.abs)
       else None
     (postOpt, direct, sp, sfv2, sfsDir)
   }
@@ -448,7 +433,11 @@ private[scalanative] object LLVM {
   }
 
   /** Flags passed to clang when compiling `inpath`. */
-  private[build] def compileFlags(inpath: String, fileOptions: Seq[String])(
+  private[build] def compileFlags(
+      inpath: String,
+      fileOptions: Seq[String],
+      env: String => Option[String] = sys.env.get
+  )(
       implicit
       config: Config,
       analysis: ReachabilityAnalysis.Result
@@ -467,7 +456,10 @@ private[scalanative] object LLVM {
       }
       else if (isCpp) cppOptions(analysis)
       else {
-        val sfv2Flags = stackFrameV2CompileFlags(config)
+        val sfv2Define =
+          if (isHelixStackFrameV2Enabled(config, env))
+            Seq("-DSCALANATIVE_HELIX_STACKFRAME_V2")
+          else Nil
         val spFlags =
           if (isHelixPostOptStatepointEnabled)
             Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP", "-DSCALANATIVE_HELIX_POST_OPT_SP")
@@ -476,7 +468,7 @@ private[scalanative] object LLVM {
           else if (helixStatepointEnabled)
             Seq("-DSCALANATIVE_HELIX_STATEPOINT")
           else Nil
-        cOptions ++ spFlags ++ sfv2Flags
+        cOptions ++ spFlags ++ sfv2Define
       }
     }
     val platformFlags = {
@@ -515,10 +507,16 @@ private[scalanative] object LLVM {
         Seq("-fno-omit-frame-pointer")
       else Seq("-fomit-frame-pointer")
 
+    // Override stackslice -I flags must precede config.compileOptions so they
+    // shadow any bundled gc/shared/stackslice headers in packaged nativelib.
+    val sfv2OverrideIncludes =
+      if (!isIR && !isCpp) stackFrameV2IncludeFlags(config, env)
+      else Nil
+
     buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
-      framePointerFlags ++
+      framePointerFlags ++ sfv2OverrideIncludes ++
       // C and C++ options come after the general ones, so they win
       config.compileOptions ++ langOptions ++ fileOptions
   }

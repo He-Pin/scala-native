@@ -1,8 +1,11 @@
 /*
  * ReferenceMap.c - Compact, zero-allocation GC reference-map codec (v2).
  *
- * License: Apache-2.0
+ * SPDX-License-Identifier: Apache-2.0
  */
+
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
 
 #include "ReferenceMap.h"
 
@@ -1182,3 +1185,7 @@ int ReferenceMap_WalkBounded(const uint8_t *table,
                        frameSizeBytes, regSaveAddrs, regSaveCount, mode,
                        slotVisitor, derivedObserver, ctx);
 }
+
+#else
+typedef int stackslice_unused_tu_t;
+#endif

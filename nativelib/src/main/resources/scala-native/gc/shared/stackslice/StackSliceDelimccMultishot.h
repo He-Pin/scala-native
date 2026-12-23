@@ -1,5 +1,5 @@
 /*
- * HelixDelimccMultishot.h - BlobArray-backed SFS_FLAG_INLINE_PAYLOAD
+ * StackSliceDelimccMultishot.h - BlobArray-backed SFS_FLAG_INLINE_PAYLOAD
  * StackFrameSlice v2 integration shim for multi-shot continuations
  * (delimcc_multishot.c).
  *
@@ -13,8 +13,8 @@
  *
  * Concurrent resume-copy safety: the upper 16 bits of slice->flags hold an
  * atomic reader count (up to 65535 concurrent resume copies). Both
- * HelixDelimccMultishot_BeginResumeCopy() and
- * HelixDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE) CAS on
+ * StackSliceDelimccMultishot_BeginResumeCopy() and
+ * StackSliceDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE) CAS on
  * slice->flags so in-place relocation cannot mutate livePayload while any
  * mutator is copying frames out.
  *
@@ -22,8 +22,8 @@
  * and C++17 share an identical ABI.
  */
 
-#ifndef SCALANATIVE_HELIX_DELIMCC_MULTISHOT_H
-#define SCALANATIVE_HELIX_DELIMCC_MULTISHOT_H
+#ifndef SCALANATIVE_STACKSLICE_DELIMCC_MULTISHOT_H
+#define SCALANATIVE_STACKSLICE_DELIMCC_MULTISHOT_H
 
 #include "StackFrameSlice.h"
 
@@ -47,7 +47,7 @@ extern "C" {
  *
  * Returns 0 if payloadAlign is not a power of two or on size_t overflow.
  */
-size_t HelixDelimccMultishot_PayloadOffset(size_t payloadAlign);
+size_t StackSliceDelimccMultishot_PayloadOffset(size_t payloadAlign);
 
 /*
  * Compute the total byte size required for a contiguous BlobArray backing
@@ -56,7 +56,7 @@ size_t HelixDelimccMultishot_PayloadOffset(size_t payloadAlign);
  *
  * Returns 0 on invalid alignment or size_t overflow.
  */
-size_t HelixDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
+size_t StackSliceDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
                                             size_t payloadAlign);
 
 /*
@@ -84,7 +84,7 @@ size_t HelixDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
  * - SFS_ERR_BUSY when slice is already PUBLISHED, GC_BUSY, MODIFYING, or has
  *   active resume-copy readers
  */
-int HelixDelimccMultishot_CaptureAfterMemcpy(
+int StackSliceDelimccMultishot_CaptureAfterMemcpy(
     StackFrameSlice *slice,
     uintptr_t payloadAddr,
     uint32_t payloadSizeBytes,
@@ -110,8 +110,8 @@ int HelixDelimccMultishot_CaptureAfterMemcpy(
  * before _lh_longjmp.
  *
  * Synchronization requirement: when copying from `*outPayloadBase` concurrently
- * with a moving GC, callers MUST use HelixDelimccMultishot_BeginResumeCopy() /
- * HelixDelimccMultishot_EndResumeCopy() (or execute inside a no-GC /
+ * with a moving GC, callers MUST use StackSliceDelimccMultishot_BeginResumeCopy() /
+ * StackSliceDelimccMultishot_EndResumeCopy() (or execute inside a no-GC /
  * safepoint-excluded section) so in-place REFMAP_WALK_RELOCATE cannot mutate
  * livePayload mid-copy.
  *
@@ -125,7 +125,7 @@ int HelixDelimccMultishot_CaptureAfterMemcpy(
  * - REFMAP_ERR_BOUNDS when payloadBase is 0 for non-zero payloadSizeBytes or
  *   maxRegs is smaller than required by topCsrValidMask
  */
-int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
+int StackSliceDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
                                         uintptr_t *outPayloadBase,
                                         uintptr_t *outRelocatedRegs,
                                         size_t maxRegs,
@@ -136,20 +136,20 @@ int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
  * slice, and export livePayload plus relocated top-frame CSR roots.
  *
  * While one or more resume-copy guards are active (copy count > 0),
- * HelixDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE) and
- * HelixDelimccMultishot_RelocateSTW() return SFS_ERR_BUSY instead of mutating
+ * StackSliceDelimccMultishot_WalkConcurrent(..., REFMAP_WALK_RELOCATE) and
+ * StackSliceDelimccMultishot_RelocateSTW() return SFS_ERR_BUSY instead of mutating
  * livePayload or slice->topRegSaveSlots[] in place. A moving GC must also pin
  * or defer evacuating the backing BlobArray while
  * (slice->flags & HELIX_MS_COPY_MASK) != 0U. Multiple mutators may hold
  * resume-copy guards concurrently (up to HELIX_MS_COPY_MAX).
  *
  * Every call returning REFMAP_OK (with non-NULL slice) MUST be paired with
- * HelixDelimccMultishot_EndResumeCopy(slice) after memcpy completes.
+ * StackSliceDelimccMultishot_EndResumeCopy(slice) after memcpy completes.
  * On any error return, the reader count is NOT left incremented.
  *
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
+int StackSliceDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
                                           uintptr_t *outPayloadBase,
                                           uintptr_t *outRelocatedRegs,
                                           size_t maxRegs,
@@ -157,18 +157,18 @@ int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
 
 /*
  * Release a resume-copy reader guard previously acquired by
- * HelixDelimccMultishot_BeginResumeCopy().
+ * StackSliceDelimccMultishot_BeginResumeCopy().
  *
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  * Returns REFMAP_ERR_ARG if the active resume-copy count is already zero.
  */
-int HelixDelimccMultishot_EndResumeCopy(StackFrameSlice *slice);
+int StackSliceDelimccMultishot_EndResumeCopy(StackFrameSlice *slice);
 
 /*
  * Read-only stop-the-world chain scan forwarding wrapper.
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
+int StackSliceDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
                                   const uint8_t *refMapTable,
                                   uint32_t refMapTableSize,
                                   StackFrameSliceLookupFn lookupFn,
@@ -185,7 +185,7 @@ int HelixDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
  * Defensively returns SFS_ERR_BUSY if a resume-copy reader guard is active.
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccMultishot_RelocateSTW(
+int StackSliceDelimccMultishot_RelocateSTW(
     StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
@@ -209,7 +209,7 @@ int HelixDelimccMultishot_RelocateSTW(
  *
  * Passing NULL slice is a safe no-op returning REFMAP_OK.
  */
-int HelixDelimccMultishot_WalkConcurrent(
+int StackSliceDelimccMultishot_WalkConcurrent(
     StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
@@ -227,7 +227,7 @@ int HelixDelimccMultishot_WalkConcurrent(
  * Visit GC header reference fields (parentSliceObj) on the inline slice.
  * Passing NULL slice is a safe no-op.
  */
-void HelixDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,
+void StackSliceDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,
                                            ReferenceMapSlotVisitor slotVisitor,
                                            void *ctx);
 
@@ -235,4 +235,4 @@ void HelixDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,
 }
 #endif
 
-#endif /* SCALANATIVE_HELIX_DELIMCC_MULTISHOT_H */
+#endif /* SCALANATIVE_STACKSLICE_DELIMCC_MULTISHOT_H */

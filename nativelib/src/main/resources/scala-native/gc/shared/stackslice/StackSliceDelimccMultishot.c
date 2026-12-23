@@ -1,12 +1,15 @@
 /*
- * HelixDelimccMultishot.c - BlobArray-backed SFS_FLAG_INLINE_PAYLOAD
+ * StackSliceDelimccMultishot.c - BlobArray-backed SFS_FLAG_INLINE_PAYLOAD
  * StackFrameSlice v2 integration shim for multi-shot continuations
  * (delimcc_multishot.c).
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "HelixDelimccMultishot.h"
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+
+#include "StackSliceDelimccMultishot.h"
 
 static bool is_power_of_two(size_t value) {
   return value != 0U && (value & (value - 1U)) == 0U;
@@ -178,7 +181,7 @@ static int walk_multishot_relocate_owned(
   return REFMAP_OK;
 }
 
-size_t HelixDelimccMultishot_PayloadOffset(size_t payloadAlign) {
+size_t StackSliceDelimccMultishot_PayloadOffset(size_t payloadAlign) {
   size_t align = (payloadAlign == 0U) ? (size_t)16U : payloadAlign;
   if (!is_power_of_two(align)) {
     return 0U;
@@ -191,9 +194,9 @@ size_t HelixDelimccMultishot_PayloadOffset(size_t payloadAlign) {
   return (base + mask) & ~mask;
 }
 
-size_t HelixDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
+size_t StackSliceDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
                                             size_t payloadAlign) {
-  size_t headerOffset = HelixDelimccMultishot_PayloadOffset(payloadAlign);
+  size_t headerOffset = StackSliceDelimccMultishot_PayloadOffset(payloadAlign);
   if (headerOffset == 0U) {
     return 0U;
   }
@@ -204,7 +207,7 @@ size_t HelixDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
   return headerOffset + payload;
 }
 
-int HelixDelimccMultishot_CaptureAfterMemcpy(
+int StackSliceDelimccMultishot_CaptureAfterMemcpy(
     StackFrameSlice *slice,
     uintptr_t payloadAddr,
     uint32_t payloadSizeBytes,
@@ -290,7 +293,7 @@ int HelixDelimccMultishot_CaptureAfterMemcpy(
   return REFMAP_OK;
 }
 
-int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
+int StackSliceDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
                                         uintptr_t *outPayloadBase,
                                         uintptr_t *outRelocatedRegs,
                                         size_t maxRegs,
@@ -339,7 +342,7 @@ int HelixDelimccMultishot_PrepareResume(const StackFrameSlice *slice,
   return REFMAP_OK;
 }
 
-int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
+int StackSliceDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
                                           uintptr_t *outPayloadBase,
                                           uintptr_t *outRelocatedRegs,
                                           size_t maxRegs,
@@ -382,20 +385,20 @@ int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
 
   uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
   if (ip == (uintptr_t)0U) {
-    (void)HelixDelimccMultishot_EndResumeCopy(slice);
+    (void)StackSliceDelimccMultishot_EndResumeCopy(slice);
     return REFMAP_ERR_ARG;
   }
 
   uint32_t payloadSize = (uint32_t)SFS_LOAD_RELAXED(&slice->payloadSizeBytes);
   uintptr_t payloadBase = StackFrameSlice_PayloadBase(slice);
   if (payloadSize > 0U && payloadBase == (uintptr_t)0U) {
-    (void)HelixDelimccMultishot_EndResumeCopy(slice);
+    (void)StackSliceDelimccMultishot_EndResumeCopy(slice);
     return REFMAP_ERR_BOUNDS;
   }
 
   int csrRc = export_csr_slots(slice, outRelocatedRegs, maxRegs, outCsrValidMask);
   if (csrRc != REFMAP_OK) {
-    (void)HelixDelimccMultishot_EndResumeCopy(slice);
+    (void)StackSliceDelimccMultishot_EndResumeCopy(slice);
     return csrRc;
   }
   if (outPayloadBase != NULL) {
@@ -404,7 +407,7 @@ int HelixDelimccMultishot_BeginResumeCopy(StackFrameSlice *slice,
   return REFMAP_OK;
 }
 
-int HelixDelimccMultishot_EndResumeCopy(StackFrameSlice *slice) {
+int StackSliceDelimccMultishot_EndResumeCopy(StackFrameSlice *slice) {
   if (slice == NULL) {
     return REFMAP_OK;
   }
@@ -422,7 +425,7 @@ int HelixDelimccMultishot_EndResumeCopy(StackFrameSlice *slice) {
   }
 }
 
-int HelixDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
+int StackSliceDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
                                   const uint8_t *refMapTable,
                                   uint32_t refMapTableSize,
                                   StackFrameSliceLookupFn lookupFn,
@@ -452,7 +455,7 @@ int HelixDelimccMultishot_ScanSTW(const StackFrameSlice *slice,
                                       outFramesWalked);
 }
 
-int HelixDelimccMultishot_RelocateSTW(
+int StackSliceDelimccMultishot_RelocateSTW(
     StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
@@ -490,7 +493,7 @@ int HelixDelimccMultishot_RelocateSTW(
                                           outFramesWalked);
 }
 
-int HelixDelimccMultishot_WalkConcurrent(
+int StackSliceDelimccMultishot_WalkConcurrent(
     StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
@@ -568,7 +571,7 @@ int HelixDelimccMultishot_WalkConcurrent(
   return rc;
 }
 
-void HelixDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,
+void StackSliceDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,
                                            ReferenceMapSlotVisitor slotVisitor,
                                            void *ctx) {
   if (slice == NULL) {
@@ -576,3 +579,7 @@ void HelixDelimccMultishot_VisitHeaderRefs(StackFrameSlice *slice,
   }
   StackFrameSlice_VisitHeaderRefs(slice, slotVisitor, ctx);
 }
+
+#else
+typedef int stackslice_unused_tu_t;
+#endif
