@@ -4,6 +4,7 @@ set -euo pipefail
 MODE="default"
 COMPRESSED=0
 COMPRESSED_SHIFT=3
+STACKFRAME_V2=0
 for arg in "$@"; do
   case "$arg" in
     --asan)              MODE="asan" ;;
@@ -11,13 +12,14 @@ for arg in "$@"; do
     --ubsan)             MODE="ubsan" ;;
     --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3 ;;
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4 ;;
+    --stackframe-v2)     STACKFRAME_V2=1 ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4]"
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4]" >&2
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2]" >&2
       exit 2
       ;;
   esac
@@ -65,6 +67,14 @@ CFG_FLAGS=(
 if [[ "$COMPRESSED" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")
 fi
+if [[ "$STACKFRAME_V2" -eq 1 ]]; then
+  CFG_FLAGS+=(
+    -DSCALANATIVE_HELIX_STATEPOINT
+    -DSCALANATIVE_HELIX_STACKFRAME_V2
+    "-I$ROOT/docs/stack_frame_slice"
+    "-I$ROOT/docs/stack_frame_slice/cfi_csr_extractor"
+  )
+fi
 
 SRCS=()
 while IFS= read -r src; do
@@ -76,10 +86,21 @@ done < <(
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
+if [[ "$STACKFRAME_V2" -eq 1 ]]; then
+  SRCS+=(
+    "$ROOT/docs/stack_frame_slice/ReferenceMap.c"
+    "$ROOT/docs/stack_frame_slice/StackFrameSlice.c"
+    "$ROOT/docs/stack_frame_slice/StackMapV2Adapter.c"
+    "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
+  )
+fi
 
 LABEL="$MODE"
 if [[ "$COMPRESSED" -eq 1 ]]; then
-  LABEL="${MODE}+compressed(shift=${COMPRESSED_SHIFT})"
+  LABEL="${LABEL}+compressed(shift=${COMPRESSED_SHIFT})"
+fi
+if [[ "$STACKFRAME_V2" -eq 1 ]]; then
+  LABEL="${LABEL}+stackframe-v2"
 fi
 echo "Building helix_gc_test ($LABEL) with $CC..."
 "$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" "${SRCS[@]}" -lpthread -lm -o "$OUT"

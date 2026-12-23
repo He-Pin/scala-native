@@ -12,6 +12,12 @@
 #include <string.h>
 #include <time.h>
 #include "HelixStackMap.h"
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#include "HelixStackFrameV2.h"
+static HelixStackFrameV2State g_sfv2State;
+static bool g_sfv2Enabled = false;
+static bool g_sfv2Ready = false;
+#endif
 static atomic_int g_smInitState = 0; // 0=uninit, 1=initing, 2=done
 static bool g_smAvailable = false;
 static int g_smLogMode = 0; // 0=off, 1=exit summary, 2=verbose per-cycle
@@ -478,6 +484,35 @@ static void scanStackRootFrames(HelixRootScanCtx *ctx, MutatorThread *thread,
 }
 #endif
 
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+static void helixSfv2SlotCb(void **slot, bool isDerived, void **baseSlot,
+                            void *rawCtx) {
+    HelixRootScanCtx *ctx = (HelixRootScanCtx *)rawCtx;
+    if (ctx == NULL || slot == NULL) {
+        return;
+    }
+    helixStatepointNoteSlot(ctx->heap, slot, isDerived, baseSlot, ctx);
+}
+
+static int helixSfv2FallbackCb(uintptr_t curSp, uint32_t remainingBytes,
+                               uintptr_t curIP, void *rawCtx) {
+    (void)curIP;
+    HelixRootScanCtx *ctx = (HelixRootScanCtx *)rawCtx;
+    if (ctx == NULL || curSp == 0 || remainingBytes == 0) {
+        return 0;
+    }
+    /* Read-only conservative scan on active carrier thread stack.
+     * HelixRoots_ScanConservativeRange sets cyclePinned on hit regions so
+     * Phase 2 HelixRoots_RelocatePreciseRootSlotsSTW strictly honors pins. */
+    size_t words = (size_t)remainingBytes / sizeof(word_t);
+    if (words > 0) {
+        HelixRoots_ScanConservativeRange(ctx, (word_t **)curSp, words,
+                                         sizeof(word_t));
+    }
+    return 0;
+}
+#endif
+
 NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                         MutatorThread *thread) {
     if (ctx->bdYoung) g_rootsBD.threadsTotal++;
@@ -612,6 +647,36 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                         const HelixStackMapEntry *hit =
                             helixSmFindCached(retCand - g_rootsPieSlide);
                         if (hit != NULL) {
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+                            if (g_sfv2Enabled && g_sfv2Ready) {
+                                size_t snapPreciseCount =
+                                    (ctx->preciseOut != NULL)
+                                        ? ctx->preciseOut->count
+                                        : 0;
+                                size_t snapDeferred = ctx->spPreciseDeferred;
+                                size_t snapPinned = ctx->spPrecisePinned;
+                                HelixSfv2WalkResult sfv2Res;
+                                if (HelixStackFrameV2_WalkCarrierStackSTW(
+                                        &g_sfv2State, retCand, nextSp,
+                                        (uintptr_t)to, helixSfv2SlotCb,
+                                        helixSfv2FallbackCb, ctx, &sfv2Res)) {
+                                    preciseSpanStart = nextSp;
+                                    preciseSpanEnd = (uintptr_t)to;
+                                    firstRet = retCand;
+                                    lastRet = retCand;
+                                    spPreciseFrames += sfv2Res.framesWalked;
+                                    spPreciseSlots += sfv2Res.slotsVisited;
+                                    break;
+                                }
+                                /* Roll back partial V2 walk state before falling
+                                 * through to the legacy HelixStackMap walker. */
+                                if (ctx->preciseOut != NULL) {
+                                    ctx->preciseOut->count = snapPreciseCount;
+                                }
+                                ctx->spPreciseDeferred = snapDeferred;
+                                ctx->spPrecisePinned = snapPinned;
+                            }
+#endif
                             uintptr_t curRet = retCand;
                             uintptr_t curSp = nextSp;
                             uintptr_t stackEnd = (uintptr_t)to;
@@ -1632,6 +1697,14 @@ bool HelixRoots_InitStackMap(void) {
         }
         g_smAvailable = HelixStackMap_LoadFromSelfElf(
             &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+        /* Init-once env toggle (matches GC_HELIX_STATEPOINT_* semantics). */
+        const char *sfv2Env = getenv("GC_HELIX_STACKFRAME_V2");
+        g_sfv2Enabled = (sfv2Env == NULL || !(sfv2Env[0] == '0' && sfv2Env[1] == '\0'));
+        if (g_sfv2Enabled && g_smAvailable) {
+            g_sfv2Ready = HelixStackFrameV2_LoadSelf(&g_sfv2State);
+        }
+#endif
         if (logInit) {
             clock_gettime(CLOCK_MONOTONIC, &t1);
             double initMs = (double)(t1.tv_sec - t0.tv_sec) * 1e3 +

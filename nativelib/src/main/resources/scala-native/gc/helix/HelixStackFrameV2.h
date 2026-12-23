@@ -1,0 +1,104 @@
+/*
+ * HelixStackFrameV2.h - Stage 1 bridge wiring StackFrameSlice v2,
+ * StackMapV2Adapter, and CfiCsrExtractor into Helix root scanning.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef HELIX_STACK_FRAME_V2_H
+#define HELIX_STACK_FRAME_V2_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+
+#include "StackFrameSlice.h"
+#include "StackMapV2Adapter.h"
+#include "CfiCsrExtractor.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Callback used for exact direct and derived slots discovered during a walk. */
+typedef void (*HelixSfv2SlotFn)(void **slot, bool isDerived, void **baseSlot,
+                                void *ctx);
+
+/* Callback used for conservative fallback on SFS_LOOKUP_C_TRANSITION frames
+ * and SFS_LOOKUP_UNKNOWN tails. Must be read-only on active carrier stacks and
+ * return 0 on success (non-zero aborts the walk and triggers fail-closed
+ * conservative scan of the remaining stack range). */
+typedef int (*HelixSfv2FallbackFn)(uintptr_t curSp, uint32_t remainingBytes,
+                                   uintptr_t curIP, void *ctx);
+
+typedef struct HelixStackFrameV2State {
+    StackMapV2Index smIndex;
+    CfiCsrIndex cfiIndex;
+    uintptr_t pieSlide;
+    uint8_t *ehFrameOwned;
+    size_t ehFrameSize;
+    bool smReady;
+    bool cfiReady;
+    bool initialized;
+} HelixStackFrameV2State;
+
+typedef struct HelixSfv2WalkResult {
+    int status;
+    uint32_t framesWalked;
+    uint32_t slotsVisited;
+    uint32_t fallbackFrames;
+    bool fellBack;
+} HelixSfv2WalkResult;
+
+/* Load `.llvm_stackmaps` and `.eh_frame` from the running executable image
+ * (ELF on Linux/BSD, Mach-O on macOS). Fail-closed: if `.llvm_stackmaps` is
+ * absent or invalid, returns false and leaves `st->smReady = false`. If
+ * `.eh_frame` is absent or invalid, leaves `st->cfiReady = false` and disables
+ * `transitionHook` so C transition frames conservatively fall back.
+ * Thread-safety: caller must externally serialize concurrent calls to
+ * `HelixStackFrameV2_LoadSelf` / `HelixStackFrameV2_Destroy` on the same `st`
+ * (or call once during init-once setup such as `HelixRoots_InitStackMap`). */
+bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st);
+
+/* Initialize a state from caller-supplied raw `.llvm_stackmaps` and optional
+ * `.eh_frame` buffers (useful for tests and non-self-image fixtures). */
+bool HelixStackFrameV2_InitFromBuffers(HelixStackFrameV2State *st,
+                                       const uint8_t *stackmapRaw,
+                                       size_t stackmapSize,
+                                       const uint8_t *ehFrameRaw,
+                                       size_t ehFrameSize,
+                                       uint64_t ehFrameVAddr,
+                                       uintptr_t pieSlide,
+                                       CfiArch arch);
+
+/* Release all resources owned by `st`. Safe on zeroed states. */
+void HelixStackFrameV2_Destroy(HelixStackFrameV2State *st);
+
+/* Walk an active carrier thread stack starting at `(curIP, curSp)` up to
+ * `stackEnd` using `StackFrameSlice_ScanChainSTW` (const-safe, zero writes to
+ * active carrier stack frames). Returns true if the walk reached a valid
+ * completion (including conservative handling of C transition frames or
+ * unknown tails via `fallbackFn`), false if inputs or state are invalid. */
+bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
+                                           uintptr_t curIP, uintptr_t curSp,
+                                           uintptr_t stackEnd,
+                                           HelixSfv2SlotFn slotFn,
+                                           HelixSfv2FallbackFn fallbackFn,
+                                           void *ctx,
+                                           HelixSfv2WalkResult *outResult);
+
+/* Lookup a single runtime IP (PAC/TBI-stripped, PIE slide subtracted) against
+ * the Stage 1 StackMapV2 + CfiCsr transition bridge. */
+StackFrameLookupStatus HelixStackFrameV2_Lookup(
+    const HelixStackFrameV2State *st, uintptr_t runtimeIP,
+    SafepointFrameInfo *outInfo);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCALANATIVE_HELIX_STACKFRAME_V2 */
+
+#endif /* HELIX_STACK_FRAME_V2_H */
