@@ -411,12 +411,17 @@ private[scalanative] final class HelixLowering(
 
   /** Updates Helix safepoint-free dataflow state (fresh young objects, cached evac/marking flags, known final fields, and SSA aliases) after `op`.
    */
-  def trackStateAfterOp(n: nir.Local, op: nir.Op): Unit =
+  def trackStateAfterOp(
+      n: nir.Local,
+      op: nir.Op,
+      currentDefnName: nir.Global
+  ): Unit =
     op match {
       case nir.Op.Classalloc(ClassRef(cls), None) =>
         clearSafepointState()
         freshSatbFreeObjects += n
-        if (meta.layout(cls).size <= 16384) {
+        if (meta.layout(cls).size <= 16384 &&
+            !HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefnName)) {
           freshYoungObjects += n
         }
       case _: nir.Op.Stackalloc =>
@@ -509,7 +514,7 @@ private[scalanative] final class HelixLowering(
   ): Option[nir.Local] = {
     val cacheFinalRef =
       platform.useHelixGCBarriers && allowFinalCache &&
-        isHelixReferenceType(ty) && !programAnalysis.isOffHeapOnlyType(ty) &&
+        isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty) &&
         !nullCheckOnlyLocals.contains(n) &&
         field.attrs.isFinal && !field.attrs.isVolatile
     if (cacheFinalRef) canonLocal(obj) else None
@@ -570,7 +575,7 @@ private[scalanative] final class HelixLowering(
           knownFinalFields.keysIterator.filter(_._2 == name).toList
       }
       if (hints.elideSatb && !field.attrs.isVolatile &&
-          isHelixReferenceType(ty) && !programAnalysis.isOffHeapOnlyType(ty)) {
+          isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty)) {
         (hints.objCanon, value) match {
           case (Some(id), v @ nir.Val.Local(_, vTy)) if vTy == ty =>
             knownFinalFields((id, name)) = v
@@ -612,7 +617,7 @@ private[scalanative] final class HelixLowering(
   ): Unit = {
     val isModuleSlot = isModuleSlotPtr(origPtr, currentDefnName)
     if (platform.useHelixGCBarriers && isHeapOrGlobal && !isModuleSlot &&
-        isHelixReferenceType(ty) && !programAnalysis.isOffHeapOnlyType(ty) &&
+        isHelixReferenceType(ty) && !programAnalysis.isImmortalOrOffHeapType(ty) &&
         !nullCheckOnlyLocals.contains(n)) {
       val loaded = buf.let(
         nir.Op.Load(ty, slotPtr, memoryOrder),
@@ -667,9 +672,9 @@ private[scalanative] final class HelixLowering(
       return
     }
     val isModuleSlot = isModuleSlotPtr(origPtr, currentDefnName)
-    val isNonHeapVal =
+    val isNonHeapOrImmortalVal =
       isHelixConstantNonHeap(origValue) ||
-        programAnalysis.isOffHeapOnlyType(origValue.ty)
+        programAnalysis.isImmortalOrOffHeapType(origValue.ty)
     val isOffHeapSlotType =
       ty != nir.Type.Ptr && programAnalysis.isOffHeapOnlyType(ty)
     val isRefSlot =
@@ -683,7 +688,7 @@ private[scalanative] final class HelixLowering(
       nir.Op.Store(ty, slotPtr, storeVal, memoryOrder),
       unwind
     )
-    if (isRefSlot && !elideCardMark && !isNonHeapVal) {
+    if (isRefSlot && !elideCardMark && !isNonHeapOrImmortalVal) {
       genCardPostWrite(
         buf,
         slotPtr,

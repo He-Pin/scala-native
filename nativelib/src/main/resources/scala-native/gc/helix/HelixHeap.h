@@ -31,7 +31,8 @@ typedef struct HelixCustomRoots {
 
 // Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
 // one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
-// `youngCleanHandle` keeps single-realloc accounting and L1 cache locality.
+// `youngCleanHandle` and `oldMarkScannedHandle` keeps single-realloc
+// accounting and L1 cache locality.
 typedef struct HelixSpecialEntry {
     Object *obj;
     // Cached non-NULL `obj->fields[0]` handle observed when Init-Young STW
@@ -40,6 +41,12 @@ typedef struct HelixSpecialEntry {
     // GCs while sleeping). Cleared on resume/handle change, re-registration,
     // Full STW, and AfterForkChild.
     void *youngCleanHandle;
+    // Cached non-NULL `obj->fields[0]` handle observed when Init-Old-Mark STW
+    // captured this owner's t=0 SATB root snapshot. If unchanged at Final-Mark
+    // STW, Final-Mark stamps `delimcc_oneshot` `markedIn` via a zero-byte
+    // no-op scan callback without re-walking the dormant stack. Cleared at the
+    // end of Final-Mark STW, on resume/re-registration, Full STW, and fork.
+    void *oldMarkScannedHandle;
 } HelixSpecialEntry;
 
 // WeakSlots regions registered outside the heap (e.g. GC.WeakSlots).
@@ -431,6 +438,7 @@ typedef struct HelixHeap {
     // strictly inside STW around `HelixHeap_RunStwParallelTask`, NULL idle).
     _Atomic(void *) stwRootScanState;
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
+    atomic_uint_fast64_t lastOldFinalMarkVtSkipped;
     atomic_uint_fast32_t lastStwRootWorkers;
     // Self-calibrating STW root-scan feedback (updated strictly inside STW
     // whenever scanSpecials == true; reset on Full STW and AfterForkChild).
@@ -1112,12 +1120,14 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);
 void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
                                   size_t workUnits, bool useChasingThreads);
 
-// Invalidate all cached `youngCleanHandle` entries in `specialObjects` (must
-// hold `specialObjectsLock` or run exclusively in STW / single-threaded child).
+// Invalidate all cached `youngCleanHandle` and `oldMarkScannedHandle` entries
+// in `specialObjects` (must hold `specialObjectsLock` or run exclusively in
+// STW / single-threaded child).
 static inline void
 HelixHeap_ResetSpecialYoungCleanHandlesLocked(HelixHeap *heap) {
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         heap->specialObjects[i].youngCleanHandle = NULL;
+        heap->specialObjects[i].oldMarkScannedHandle = NULL;
     }
 }
 

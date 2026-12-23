@@ -523,17 +523,17 @@ class HelixLoweringTest extends CodeGenSpec {
         )
       )
       assertEquals(
-        "Superclass of a module must NOT use branchless cardTableBias (field 8)",
-        0,
+        "Superclass of an AllocImmortal non-constant module should use branchless cardTableBias (field 8)",
+        1,
         countHelixStateFieldLoadsIn(setBaseHolderInsts, 8)
       )
       assertEquals(
-        "Superclass of a module must fall back to guarded cardTable (field 7)",
-        1,
+        "Superclass of an AllocImmortal non-constant module must not fall back to guarded cardTable (field 7)",
+        0,
         countHelixStateFieldLoadsIn(setBaseHolderInsts, 7)
       )
       assertTrue(
-        "Helix guarded card-mark store must use Monotonic (relaxed) atomicity for CAS(0->2) race freedom",
+        "Helix card-mark store on runtime module superclass must use Monotonic (relaxed) atomicity",
         setBaseHolderInsts.exists {
           case nir.Inst.Let(
                 _,
@@ -744,6 +744,23 @@ class HelixLoweringTest extends CodeGenSpec {
         "Custom off-heap object forging must fall back to guarded cardTable (field 7)",
         1,
         countHelixStateFieldLoadsIn(setNextInsts, 7)
+      )
+      assertTrue(
+        "Helix guarded card-mark store must use Monotonic (relaxed) atomicity for CAS(0->2) race freedom",
+        setNextInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(
+                  nir.Type.Byte,
+                  _,
+                  nir.Val.Byte(1),
+                  Some(nir.MemoryOrder.Monotonic)
+                ),
+                _
+              ) =>
+            true
+          case _ => false
+        }
       )
     }
 
@@ -962,6 +979,198 @@ class HelixLoweringTest extends CodeGenSpec {
         hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_barrier") ||
           hasHelixCallIn(heapInsts, "scalanative_GC_helix_satb_fast") ||
           hasHelixCallIn(heapInsts, "scalanative_GC_helix_card_fast")
+      )
+    }
+
+    // AllocImmortal runtime module singletons:
+    // Non-constant `object` singletons are allocated via
+    // `scalanative_GC_helix_alloc_immortal` into permanently pinned Old/Humongous
+    // regions (never in Young or Old Evacuation CSet).
+    // 1. Loads of a field whose static type is a runtime module elide LVB (0 evacActive loads).
+    // 2. Storing a runtime module into a heap AnyRef field keeps SATB (overwritten
+    //    slot may be a heap ref) while eliding post-write Card Mark (0 cardTableBias/cardTable).
+    // 3. Storing a heap ref into the runtime module's own `var` field uses the
+    //    branchless 2-instruction `cardTableBias` fast path (field 8 >= 1, checked field 7 == 0).
+    // 4. Single-threaded builds lower `<module>.load` via `scalanative_GC_helix_alloc_immortal`.
+    val immortalModuleSources = Map(
+      "Main.scala" ->
+        """|object RuntimeMod {
+           |  var holder: AnyRef = new Object()
+           |}
+           |object CloneableMod extends Cloneable {
+           |  var tag: Int = 1
+           |  override def clone(): AnyRef = super.clone()
+           |}
+           |final class Box(
+           |    var mod: RuntimeMod.type,
+           |    var any: AnyRef,
+           |    var cmod: CloneableMod.type
+           |)
+           |object Main {
+           |  @noinline def readMod(b: Box): RuntimeMod.type = b.mod
+           |  @noinline def readAny(b: Box): AnyRef = b.any
+           |  @noinline def readCloneableMod(b: Box): CloneableMod.type = b.cmod
+           |  @noinline def storeModIntoAny(b: Box, m: RuntimeMod.type): Unit = {
+           |    b.any = m
+           |  }
+           |  @noinline def storeCloneableModIntoAny(
+           |      b: Box,
+           |      m: CloneableMod.type
+           |  ): Unit = {
+           |    b.any = m
+           |  }
+           |  @noinline def writeModVar(v: AnyRef): Unit = {
+           |    RuntimeMod.holder = v
+           |  }
+           |  def main(args: Array[String]): Unit = {
+           |    val cloned = CloneableMod.clone().asInstanceOf[CloneableMod.type]
+           |    val b = new Box(RuntimeMod, new Object(), cloned)
+           |    val m = readMod(b)
+           |    storeModIntoAny(b, m)
+           |    storeCloneableModIntoAny(b, readCloneableMod(b))
+           |    writeModVar(new Object())
+           |    println(readAny(b) eq RuntimeMod)
+           |    println(RuntimeMod.holder != null)
+           |  }
+           |}""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = immortalModuleSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withOptimize(true)
+        .withMultithreading(true)
+    ) { defns =>
+      val boxTy = nir.Type.Ref(nir.Global.Top("Box"))
+      val modTy = nir.Type.Ref(nir.Global.Top("RuntimeMod$"))
+      val cmodTy = nir.Type.Ref(nir.Global.Top("CloneableMod$"))
+      val readModInsts = mainMethod(defns, "readMod", Seq(boxTy, modTy))
+      assertEquals(
+        "Loading a field of AllocImmortal runtime module type must elide LVB",
+        0,
+        countHelixStateFieldLoadsIn(readModInsts, 0)
+      )
+      assertFalse(
+        "Loading a field of AllocImmortal runtime module type must not call load_barrier",
+        hasHelixCallIn(readModInsts, "scalanative_GC_helix_load_barrier")
+      )
+      assertFalse(
+        "Loading a field of AllocImmortal runtime module type must not call load_barrier_fast",
+        hasHelixCallIn(readModInsts, "scalanative_GC_helix_load_barrier_fast")
+      )
+
+      // Negative control 1: AnyRef-typed load must still emit LVB even if it holds RuntimeMod.
+      val readAnyInsts = mainMethod(defns, "readAny", Seq(boxTy, nir.Rt.Object))
+      assertTrue(
+        "Loading an AnyRef-typed field must retain LVB even when storing an immortal module",
+        countHelixStateFieldLoadsIn(readAnyInsts, 0) >= 1 &&
+          hasHelixCallIn(readAnyInsts, "scalanative_GC_helix_load_barrier")
+      )
+
+      // Negative control 2: Cloneable module can be cloned into movable Young TLAB via
+      // Object.__clone() -> must retain BOTH LVB on typed loads and card mark on stores.
+      val readCloneableInsts =
+        mainMethod(defns, "readCloneableMod", Seq(boxTy, cmodTy))
+      assertTrue(
+        "Loading a Cloneable module field must retain LVB (clones live in movable Young TLAB)",
+        countHelixStateFieldLoadsIn(readCloneableInsts, 0) >= 1 &&
+          hasHelixCallIn(
+            readCloneableInsts,
+            "scalanative_GC_helix_load_barrier"
+          )
+      )
+      val storeCloneableInsts = mainMethod(
+        defns,
+        "storeCloneableModIntoAny",
+        Seq(boxTy, cmodTy, nir.Type.Unit)
+      )
+      assertTrue(
+        "Storing a Cloneable module into AnyRef must retain post-write card mark",
+        countHelixStateFieldLoadsIn(storeCloneableInsts, 8) >= 1
+      )
+
+      val storeModInsts =
+        mainMethod(defns, "storeModIntoAny", Seq(boxTy, modTy, nir.Type.Unit))
+      assertTrue(
+        "Storing an AllocImmortal runtime module into an AnyRef field must retain SATB gate + slow path for overwritten slot",
+        countHelixStateFieldLoadsIn(storeModInsts, 1) >= 1 &&
+          hasHelixCallIn(storeModInsts, "scalanative_GC_helix_satb_barrier")
+      )
+      assertEquals(
+        "Storing an AllocImmortal runtime module into an AnyRef field must elide unchecked cardTableBias",
+        0,
+        countHelixStateFieldLoadsIn(storeModInsts, 8)
+      )
+      assertEquals(
+        "Storing an AllocImmortal runtime module into an AnyRef field must elide checked cardTable",
+        0,
+        countHelixStateFieldLoadsIn(storeModInsts, 7)
+      )
+      assertFalse(
+        "Storing an AllocImmortal runtime module must not call card slow path",
+        hasHelixCallIn(storeModInsts, "scalanative_GC_helix_card_fast")
+      )
+
+      val writeModVarInsts =
+        mainMethod(defns, "writeModVar", Seq(nir.Rt.Object, nir.Type.Unit))
+      assertTrue(
+        "Writing a heap ref into a runtime module's own var field must retain SATB for overwritten slot",
+        countHelixStateFieldLoadsIn(writeModVarInsts, 1) >= 1 &&
+          hasHelixCallIn(writeModVarInsts, "scalanative_GC_helix_satb_barrier")
+      )
+      assertTrue(
+        "Writing a heap ref into a runtime module's own var field should use unchecked 2-inst cardTableBias",
+        countHelixStateFieldLoadsIn(writeModVarInsts, 8) >= 1
+      )
+      assertEquals(
+        "Writing a heap ref into a runtime module's own var field should not fall back to checked cardTable",
+        0,
+        countHelixStateFieldLoadsIn(writeModVarInsts, 7)
+      )
+
+      // MT build: RuntimeMod$.load delegates to `__scalanative_loadModule` (which
+      // calls `scalanative_GC_helix_alloc_immortal` in module_load.c).
+      val mtLoadName =
+        nir.Global.Top("RuntimeMod$").member(nir.Sig.Generated("load"))
+      val mtLoadDefn = defns.collectFirst {
+        case d: nir.Defn.Define if d.name == mtLoadName => d
+      }
+      assertTrue(
+        "Expected RuntimeMod$.load definition in multithreaded build",
+        mtLoadDefn.isDefined
+      )
+      assertTrue(
+        "Multithreaded RuntimeMod$.load must delegate to __scalanative_loadModule (AllocImmortal)",
+        hasHelixCallIn(mtLoadDefn.get.insts, "__scalanative_loadModule")
+      )
+    }
+
+    // Single-threaded build: RuntimeMod$.load must also allocate via
+    // scalanative_GC_helix_alloc_immortal so barrier elision holds in ST mode.
+    lowered(
+      entry = "Main",
+      sources = immortalModuleSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withOptimize(true)
+        .withMultithreading(false)
+    ) { defns =>
+      val loadName =
+        nir.Global.Top("RuntimeMod$").member(nir.Sig.Generated("load"))
+      val loadDefn = defns.collectFirst {
+        case d: nir.Defn.Define if d.name == loadName => d
+      }
+      assertTrue(
+        "Expected RuntimeMod$.load definition in single-threaded build",
+        loadDefn.isDefined
+      )
+      assertTrue(
+        "Single-threaded RuntimeMod$.load must call scalanative_GC_helix_alloc_immortal",
+        hasHelixCallIn(
+          loadDefn.get.insts,
+          "scalanative_GC_helix_alloc_immortal"
+        )
       )
     }
   }

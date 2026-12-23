@@ -868,6 +868,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjectCap = 0;
     atomic_init(&heap->stwRootScanState, NULL);
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
+    atomic_init(&heap->lastOldFinalMarkVtSkipped, 0ULL);
     atomic_init(&heap->lastStwRootWorkers, 0U);
     atomic_init(&heap->lastStwRootScanBytes, 0U);
     atomic_init(&heap->lastStwSpecialCount, 0U);
@@ -1114,6 +1115,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
     atomic_store_explicit(&heap->stwRootScanState, NULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
@@ -2456,6 +2459,7 @@ bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
     }
     heap->specialObjects[heap->specialObjectCount].obj = obj;
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
     // Eagerly invalidate STW root-scan byte calibration so the very next STW
     // uses the conservative multi-core estimate if a large BlobArray or VT
@@ -2472,10 +2476,11 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     mutex_lock(&heap->specialObjectsLock);
     for (size_t i = 0; i < heap->specialObjectCount; i++) {
         if (heap->specialObjects[i].obj == obj) {
-            // Invalidate any cached Young-clean handle on explicit
-            // re-registration so reused owner/handle pairs are always
+            // Invalidate any cached Young-clean and Old-mark handles on
+            // explicit re-registration so reused owner/handle pairs are always
             // rescanned.
             heap->specialObjects[i].youngCleanHandle = NULL;
+            heap->specialObjects[i].oldMarkScannedHandle = NULL;
             atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                                   memory_order_relaxed);
             mutex_unlock(&heap->specialObjectsLock);
@@ -2498,6 +2503,7 @@ bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
     }
     heap->specialObjects[heap->specialObjectCount].obj = obj;
     heap->specialObjects[heap->specialObjectCount].youngCleanHandle = NULL;
+    heap->specialObjects[heap->specialObjectCount].oldMarkScannedHandle = NULL;
     heap->specialObjectCount++;
     // Eagerly invalidate STW root-scan byte calibration so the very next STW
     // uses the conservative multi-core estimate if a large BlobArray or VT

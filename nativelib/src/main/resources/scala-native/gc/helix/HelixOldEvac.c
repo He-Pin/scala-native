@@ -110,6 +110,9 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
         if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
             HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
             !helixIsResumedObjectTracerOwner(obj)) {
+            // Scope `oldMarkScannedHandle` strictly to a single Old Mark
+            // cycle so no stale handle ever carries into the next Old GC.
+            entry.oldMarkScannedHandle = NULL;
             heap->specialObjects[writeIdx++] = entry;
         }
     }
@@ -1083,9 +1086,15 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t imT2 = dbgOld ? Time_current_nanos() : 0ULL;
 
-    HelixRoots_ScanOldMarkRootsSTW(heap, /*pinRegions=*/false,
-                                   HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG,
-                                   false);
+    // Capture specialObjects (including suspended virtual-thread
+    // SuspendedStacks & BlobArrays) in the t=0 Yuasa SATB snapshot so a
+    // dormant virtual thread unparked during Old Phase 1 Mark cannot hide
+    // pre-TAMS Old references when `delimcc_oneshot` clears `fields[0] = NULL`
+    // without a SATB barrier. Unchanged dormant VT stacks are then O(1)
+    // zero-byte stamped in Final-Mark STW.
+    HelixRoots_ScanOldMarkRootsSTW(
+        heap, /*pinRegions=*/false,
+        /*scanSpecials=*/true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
 
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);

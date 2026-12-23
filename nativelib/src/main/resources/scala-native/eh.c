@@ -8,9 +8,12 @@
 #include "unwind.h"
 #include "externalThreads.h"
 #include "externalThreadGC.h"
+#include "gc/shared/GCHooks.h"
+#include "gc/shared/ScalaNativeGC.h"
 #define SCALANATIVE_EXCEPTIONS_EXPORT
 #include "exceptions.h"
 #include <stddef.h>
+#include <stdint.h>
 #include <stdatomic.h>
 
 // Link the whole _Unwind_* API from a static library: a host linked with
@@ -73,7 +76,102 @@ GetExceptionWrapper(_Unwind_Exception *unwindException) {
                                 offsetof(ExceptionWrapper, unwindException));
 }
 
-static _Thread_local ExceptionWrapper fallbackExceptionWrapper;
+// Static GC-rooted fallback wrapper pool (zero malloc under OOM, zero UAF on
+// thread exit, 64-byte cache-line isolated per slot). Registered once via
+// GCHooks (`scalanative_GC_add_root_provider`, static zero-malloc table) so
+// heap-allocated OOM/SOE Throwables remain rooted even if unwinding traverses
+// an Unmanaged frame and enters a GC safepoint in enterLandingPad before
+// catching. Pool membership is determined statically by address range (no
+// mutable flag needed; `nativeAllocated` stays constant `false` in `.bss`).
+#define FALLBACK_EXCEPTION_POOL_SIZE 64
+typedef struct FallbackExceptionSlot {
+    _Alignas(64) ExceptionWrapper wrapper;
+} FallbackExceptionSlot;
+
+static FallbackExceptionSlot
+    fallbackExceptionPool[FALLBACK_EXCEPTION_POOL_SIZE];
+// 0 = uninit, 1 = registering, 2 = registered
+static atomic_int fallbackRootsState = 0;
+static _Thread_local ExceptionWrapper *threadFallbackWrapper = NULL;
+
+static inline bool isFallbackWrapper(const ExceptionWrapper *wrapper) {
+    uintptr_t addr = (uintptr_t)wrapper;
+    uintptr_t lo = (uintptr_t)&fallbackExceptionPool[0];
+    uintptr_t hi =
+        (uintptr_t)&fallbackExceptionPool[FALLBACK_EXCEPTION_POOL_SIZE];
+    return addr >= lo && addr < hi;
+}
+
+static inline void fallbackSpinPause(void) {
+#if defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause" ::: "memory");
+#else
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
+}
+
+static void scanFallbackExceptionRoots(void *data, GC_ScanRangeFn *scan,
+                                       void *ctx) {
+    (void)data;
+    for (size_t i = 0; i < FALLBACK_EXCEPTION_POOL_SIZE; i++) {
+        if (atomic_load_explicit(&fallbackExceptionPool[i].wrapper.obj,
+                                 memory_order_acquire) != NULL) {
+            scan(ctx, (void *)&fallbackExceptionPool[i].wrapper.obj,
+                 (void *)(&fallbackExceptionPool[i].wrapper.obj + 1));
+        }
+    }
+}
+
+static void ensureFallbackRootsRegistered(void) {
+    int st = atomic_load_explicit(&fallbackRootsState, memory_order_acquire);
+    if (st == 2)
+        return;
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&fallbackRootsState, &expected,
+                                                1, memory_order_acq_rel,
+                                                memory_order_acquire)) {
+        if (!scalanative_GC_add_root_provider(scanFallbackExceptionRoots,
+                                              NULL)) {
+            fprintf(stderr, "%s Failed to register exception fallback roots\n",
+                    SN_FATAL_ERROR_PREFIX);
+            abort();
+        }
+        atomic_store_explicit(&fallbackRootsState, 2, memory_order_release);
+        return;
+    }
+    while (atomic_load_explicit(&fallbackRootsState, memory_order_acquire) !=
+           2) {
+        fallbackSpinPause();
+    }
+}
+
+static ExceptionWrapper *acquireFallbackWrapper(Exception obj) {
+    ensureFallbackRootsRegistered();
+    ExceptionWrapper *hint = threadFallbackWrapper;
+    if (hint != NULL &&
+        !atomic_load_explicit(&hint->inFlight, memory_order_relaxed) &&
+        !atomic_exchange_explicit(&hint->inFlight, true,
+                                  memory_order_acquire)) {
+        atomic_store_explicit(&hint->cleanupFrame, NULL, memory_order_relaxed);
+        atomic_store_explicit(&hint->obj, obj, memory_order_release);
+        return hint;
+    }
+    for (size_t i = 0; i < FALLBACK_EXCEPTION_POOL_SIZE; i++) {
+        ExceptionWrapper *slot = &fallbackExceptionPool[i].wrapper;
+        if (!atomic_load_explicit(&slot->inFlight, memory_order_relaxed) &&
+            !atomic_exchange_explicit(&slot->inFlight, true,
+                                      memory_order_acquire)) {
+            atomic_store_explicit(&slot->cleanupFrame, NULL,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&slot->obj, obj, memory_order_release);
+            threadFallbackWrapper = slot;
+            return slot;
+        }
+    }
+    return NULL;
+}
 
 /* An exception thrown into host code by scalanative_leave_managed_and_throw.
  * Each thread keeps those in flight or handled by a host catch block, the
@@ -130,9 +228,9 @@ static void releaseExceptionWrapper(ExceptionWrapper *wrapper) {
         free(wrapper);
     } else {
         // Clear conservative back-reference before releasing the inFlight
-        // embedded or thread-local fallback wrapper so caught Throwables do
-        // not stay conservatively pinned by their wrapper.
-        atomic_store_explicit(&wrapper->obj, NULL, memory_order_relaxed);
+        // embedded or fallback-pool wrapper so caught Throwables do not stay
+        // conservatively pinned or rooted by their wrapper.
+        atomic_store_explicit(&wrapper->obj, NULL, memory_order_release);
         atomic_store_explicit(&wrapper->cleanupFrame, NULL,
                               memory_order_relaxed);
         atomic_store_explicit(&wrapper->inFlight, false, memory_order_release);
@@ -373,26 +471,35 @@ _Unwind_Reason_Code scalanative_personality(int version, _Unwind_Action actions,
 static ExceptionWrapper *acquireExceptionWrapper(Exception obj) {
     ExceptionWrapper *wrapper = scalanative_Throwable_exceptionWrapper(obj);
     if (wrapper == NULL) {
-        if (!atomic_exchange_explicit(&fallbackExceptionWrapper.inFlight, true,
-                                      memory_order_acquire)) {
-            fallbackExceptionWrapper.nativeAllocated = false;
-            atomic_store_explicit(&fallbackExceptionWrapper.cleanupFrame, NULL,
-                                  memory_order_relaxed);
-            return &fallbackExceptionWrapper;
-        }
-        // Nested OOM/SOE throw while thread-local fallback is already in
-        // flight: prefer a native wrapper to avoid clobbering the outer raise,
-        // degrading to fallback only if native calloc also fails under OOM.
+        ExceptionWrapper *fallback = acquireFallbackWrapper(obj);
+        if (fallback != NULL)
+            return fallback;
+        // All static fallback pool slots are simultaneously in flight: prefer
+        // a native wrapper to avoid waiting on another active raise, spinning
+        // with a GC safepoint yield only if native calloc also fails under
+        // total OOM.
         ExceptionWrapper *nestedWrapper = calloc(1, sizeof(ExceptionWrapper));
         if (nestedWrapper != NULL) {
             nestedWrapper->nativeAllocated = true;
             atomic_store_explicit(&nestedWrapper->obj, obj,
-                                  memory_order_relaxed);
+                                  memory_order_release);
             scalanative_GC_add_roots((void *)&nestedWrapper->obj,
                                      (void *)(&nestedWrapper->obj + 1));
             return nestedWrapper;
         }
-        return &fallbackExceptionWrapper;
+        // Under total OS OOM when all 64 static slots are simultaneously in
+        // flight and calloc fails, never hijack an owned slot out from under
+        // another thread's active unwind: yield at GC safepoints (preventing
+        // STW deadlock while in-flight threads reach enterLandingPad) and wait
+        // for any slot to be released (`releaseExceptionWrapper` never
+        // allocates, guaranteeing progress; caller's `keepAlive` pins `obj`).
+        for (;;) {
+            scalanative_GC_yield();
+            fallbackSpinPause();
+            fallback = acquireFallbackWrapper(obj);
+            if (fallback != NULL)
+                return fallback;
+        }
     }
     if (!atomic_exchange_explicit(&wrapper->inFlight, true,
                                   memory_order_acquire)) {
@@ -615,10 +722,12 @@ throwToFirstHandler(_Unwind_Exception *unwindException) {
 #endif
 
 __attribute__((noreturn)) void scalanative_throw(Exception obj) {
+    volatile Exception keepAlive = obj;
+    (void)keepAlive;
     ExceptionWrapper *exceptionWrapper = acquireExceptionWrapper(obj);
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
-    atomic_store_explicit(&exceptionWrapper->obj, obj, memory_order_relaxed);
+    atomic_store_explicit(&exceptionWrapper->obj, obj, memory_order_release);
     _Unwind_Exception *unwindException = &exceptionWrapper->unwindException;
 #ifdef SCALANATIVE_THROW_TO_FIRST_HANDLER
     throwToFirstHandler(unwindException);
@@ -642,8 +751,7 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
 Exception scalanative_enter_cleanup(_Unwind_Exception *unwindException,
                                     void *frame) {
     ExceptionWrapper *wrapper = GetExceptionWrapper(unwindException);
-    bool embedded =
-        !wrapper->nativeAllocated && wrapper != &fallbackExceptionWrapper;
+    bool embedded = !wrapper->nativeAllocated && !isFallbackWrapper(wrapper);
     if (embedded)
         atomic_store_explicit(&wrapper->cleanupFrame, frame,
                               memory_order_relaxed);

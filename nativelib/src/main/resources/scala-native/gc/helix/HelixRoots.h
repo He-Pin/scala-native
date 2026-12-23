@@ -62,10 +62,12 @@ void HelixRoots_ScanAllAndSpecialsSTW(HelixHeap *heap, bool pinRegions,
                                       int32_t filterGroupId);
 
 // Parallel STW root scan for `Init-Old-Mark STW` and `Full STW`: steals
-// mutator stacks and custom roots across already-spawned GC helper workers,
-// each with its own thread-local `OldMarkRootCtx` flushed once at worker exit.
+// mutator stacks, custom roots, and (when `scanSpecials` is true, e.g.
+// Init-Old-Mark SATB t=0 snapshot) specialObjects across already-spawned GC
+// helper workers, each with its own thread-local `OldMarkRootCtx` flushed once
+// at worker exit.
 void HelixRoots_ScanOldMarkRootsSTW(HelixHeap *heap, bool pinRegions,
-                                    HelixRootFilter filter,
+                                    bool scanSpecials, HelixRootFilter filter,
                                     bool useChasingThreads);
 
 #endif // HELIX_ROOTS_H

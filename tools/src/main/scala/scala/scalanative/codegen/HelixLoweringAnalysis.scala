@@ -12,8 +12,12 @@ import scalanative.nir.ControlFlow.{Block, Graph}
  *  Computes four immutable closed-world facts once per lowering pass:
  *    1. `nonHeapClasses` / `hasZoneAllocatedRefArray` / `hasCustomOffHeapObjects`: identifies classes and reference arrays that may reside outside the GC heap;
  *       the complement enables branchless 2-instruction card marks via `cardTableBias[slot >> 9] = 1`.
- *    2. `offHeapOnlyTypes` / `nonLoadAllocatedClasses`: reference types whose allocated concrete subtypes consist strictly of static off-heap objects
- *       (`isConstantModule` or `java.lang.Class`) or no allocated classes -> 0 LVB on loads, 0 SATB/Card on stores.
+ *    2. `offHeapOnlyTypes` / `immortalOrOffHeapTypes` / `nonLoadAllocatedClasses`:
+ *       - `offHeapOnlyTypes`: reference types whose allocated concrete subtypes consist strictly of static off-heap objects (`isConstantModule` or
+ *         `java.lang.Class`) or no allocated classes -> 0 LVB on loads, 0 SATB/Card on stores.
+ *       - `immortalOrOffHeapTypes`: adds runtime-loaded module singletons allocated via `scalanative_GC_helix_alloc_immortal` into permanently pinned
+ *         Old/Humongous regions (never in Young or Old Evacuation CSet) -> 0 LVB on loads, 0 post-write Card Mark when stored as a value (preserving SATB on
+ *         overwritten slots).
  *    3. `safepointFreeMethods` / `readOnlySafepointFreeMethods`: acyclic direct-call methods proven 100% safepoint-free (zero yieldpoints, allocations, or
  *       catch-and-resume handlers) so callers preserve fresh allocation barrier elision across helper calls.
  *    4. `freshSatbFreeReturnMethods` / `freshYoungReturnMethods`: direct-call methods proven to return a freshly allocated (`>= TAMS`) heap object or array
@@ -24,7 +28,9 @@ private[scalanative] final class HelixLoweringAnalysis(
     val hasZoneAllocatedRefArray: Boolean,
     val hasCustomOffHeapObjects: Boolean,
     val offHeapOnlyTypes: Set[nir.Global],
+    val immortalOrOffHeapTypes: Set[nir.Global],
     val nonLoadAllocatedClasses: Set[nir.Global],
+    val cloneableClasses: Set[nir.Global],
     val safepointFreeMethods: Set[nir.Global],
     val readOnlySafepointFreeMethods: Set[nir.Global],
     val freshSatbFreeReturnMethods: Set[nir.Global],
@@ -52,6 +58,7 @@ private[scalanative] final class HelixLoweringAnalysis(
             case Some(cls: Class) =>
               !cls.allocated || (
                 !nonLoadAllocatedClasses.contains(cls.name) &&
+                !cloneableClasses.contains(cls.name) &&
                 ((cls.isModule && cls.isConstantModule) ||
                 cls.name == nir.Rt.ClassName)
               )
@@ -62,17 +69,55 @@ private[scalanative] final class HelixLoweringAnalysis(
         case _ => false
       }
     }
+
+  /** True when every allocated concrete subtype of `ty` is either statically off-heap (`isConstantModule` / `java.lang.Class`) or an `AllocImmortal` runtime
+   *  module singleton permanently pinned in Old/Humongous (never relocated and never in Young/Old CSet). Excludes `java.lang.Cloneable` implementors because
+   *  `Object.__clone()` allocates clones directly into the movable Young TLAB via `GC.alloc`. Safe to elide LVB on loads and post-write Card Marks when storing
+   *  a value of type `ty`.
+   */
+  def isImmortalOrOffHeapType(ty: nir.Type)(implicit meta: Metadata): Boolean =
+    if (!meta.platform.useHelixGCBarriers) false
+    else {
+      implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
+      ty match {
+        case nir.Type.Unit | nir.Type.Null | nir.Type.Nothing => true
+        case nir.Type.Ref(name, true, _)                      =>
+          meta.analysis.infos.get(name) match {
+            case Some(cls: Class) =>
+              !cls.allocated || (
+                !nonLoadAllocatedClasses.contains(cls.name) &&
+                !cloneableClasses.contains(cls.name) &&
+                (cls.isModule || cls.name == nir.Rt.ClassName)
+              )
+            case _ => false
+          }
+        case nir.Type.Ref(name, false, _) =>
+          immortalOrOffHeapTypes.contains(name)
+        case _ => false
+      }
+    }
 }
 
 private[scalanative] object HelixLoweringAnalysis {
   import HelixBarriers._
+
+  private val CloneableName = nir.Global.Top("java.lang.Cloneable")
+
+  /** True iff an unzoned `Op.Classalloc(cls, None)` inside `defnName` is the module singleton allocator in `<module>.load`, which Helix routes to
+   *  `scalanative_GC_helix_alloc_immortal` (permanently pinned Old/Humongous, NOT Young). Shared by [[Lower]], [[HelixLowering]], and [[HelixLoweringAnalysis]]
+   *  so allocator routing and `freshYoungObjects` tracking stay strictly in lockstep.
+   */
+  def isModuleLoadClassAlloc(cls: Class, defnName: nir.Global): Boolean =
+    cls.isModule && defnName == cls.name.member(nir.Sig.Generated("load"))
 
   val Empty: HelixLoweringAnalysis = new HelixLoweringAnalysis(
     nonHeapClasses = Set.empty,
     hasZoneAllocatedRefArray = true,
     hasCustomOffHeapObjects = true,
     offHeapOnlyTypes = Set.empty,
+    immortalOrOffHeapTypes = Set.empty,
     nonLoadAllocatedClasses = Set.empty,
+    cloneableClasses = Set.empty,
     safepointFreeMethods = Set.empty,
     readOnlySafepointFreeMethods = Set.empty,
     freshSatbFreeReturnMethods = Set.empty,
@@ -253,9 +298,15 @@ private[scalanative] object HelixLoweringAnalysis {
         }
       }
     }
+    // Static constant modules, java.lang.Class RTTIs, and static string
+    // literals reside outside the GC heap. Runtime-initialized modules
+    // (`!cls.isConstantModule`) are allocated in the GC heap via
+    // `scalanative_GC_helix_alloc_immortal` (unless explicitly zone-allocated
+    // below), so writes to their own `var` fields safely use the branchless
+    // 2-instruction `cardTableBias` fast path.
     meta.analysis.infos.values.foreach {
       case cls: Class
-          if cls.isModule ||
+          if (cls.isModule && cls.isConstantModule) ||
             cls.name == nir.Rt.ClassName ||
             cls.name == nir.Rt.StringName =>
         markNonHeapWithAncestors(cls)
@@ -329,21 +380,44 @@ private[scalanative] object HelixLoweringAnalysis {
         }
       case _ => ()
     }
+    // Any class implementing java.lang.Cloneable may be instantiated into the
+    // movable Young TLAB by Object.__clone() via GC.alloc without an explicit
+    // Op.Classalloc, so Cloneable modules are NEVER off-heap-only or immortal.
+    val cloneable: Set[nir.Global] = meta.analysis.infos.get(CloneableName) match {
+      case Some(trt: Trait) =>
+        trt.implementors.iterator.map(_.name: nir.Global).toSet
+      case _ => Set.empty
+    }
     def isOffHeapOnlyConcreteClass(cls: Class): Boolean =
       !cls.allocated || (
         !nonLoadAllocated.contains(cls.name) &&
+        !cloneable.contains(cls.name) &&
         ((cls.isModule && cls.isConstantModule) ||
         cls.name == nir.Rt.ClassName)
       )
+    def isImmortalOrOffHeapConcreteClass(cls: Class): Boolean =
+      !cls.allocated || (
+        !nonLoadAllocated.contains(cls.name) &&
+        !cloneable.contains(cls.name) &&
+        (cls.isModule || cls.name == nir.Rt.ClassName)
+      )
     val offHeapOnly = mutable.Set.empty[nir.Global]
+    val immortalOrOffHeap = mutable.Set.empty[nir.Global]
     meta.analysis.infos.values.foreach {
       case cls: Class =>
         if (isOffHeapOnlyConcreteClass(cls) && cls.subclasses.forall(isOffHeapOnlyConcreteClass)) {
           offHeapOnly += cls.name
         }
+        if (isImmortalOrOffHeapConcreteClass(cls) &&
+            cls.subclasses.forall(isImmortalOrOffHeapConcreteClass)) {
+          immortalOrOffHeap += cls.name
+        }
       case trt: Trait =>
         if (trt.implementors.forall(isOffHeapOnlyConcreteClass)) {
           offHeapOnly += trt.name
+        }
+        if (trt.implementors.forall(isImmortalOrOffHeapConcreteClass)) {
+          immortalOrOffHeap += trt.name
         }
       case _ => ()
     }
@@ -503,7 +577,9 @@ private[scalanative] object HelixLoweringAnalysis {
                   curSatb.clear()
                   curYoung.clear()
                   curSatb += n
-                  if (meta.layout(cls).size <= 16384) curYoung += n
+                  if (meta.layout(cls).size <= 16384 &&
+                      !isModuleLoadClassAlloc(cls, d.name))
+                    curYoung += n
                 case nir.Op.Arrayalloc(_, lenVal, None) =>
                   curSatb.clear()
                   curYoung.clear()
@@ -598,7 +674,9 @@ private[scalanative] object HelixLoweringAnalysis {
       hasZoneAllocatedRefArray = zoneRefArr,
       hasCustomOffHeapObjects = hasCustomOffHeapObj,
       offHeapOnlyTypes = offHeapOnly.toSet,
+      immortalOrOffHeapTypes = immortalOrOffHeap.toSet,
       nonLoadAllocatedClasses = nonLoadAllocated.toSet,
+      cloneableClasses = cloneable,
       safepointFreeMethods = safepointFree.toSet,
       readOnlySafepointFreeMethods = readOnlySafepointFree.toSet,
       freshSatbFreeReturnMethods = freshSatbRet.toSet,

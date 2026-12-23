@@ -549,6 +549,7 @@ typedef struct SpecialScanCtx {
     int32_t filterGroupId;
     HelixRootObjectCallback onObj;
     void *userCtx;
+    HelixLocalStack *rawYoungStack;
     bool scannedAnyRange;
     bool hitYoungGen;
     uint64_t scannedBytes;
@@ -581,6 +582,7 @@ typedef struct HelixStwTraceVtState {
     GC_ObjectTracerFn *trace;
     size_t specialCount;
     atomic_size_t specialCursor;
+    atomic_uint_fast64_t vtSkipped;
 } HelixStwTraceVtState;
 
 static inline bool helixRootFilterSkipRegion(HelixRegion *r,
@@ -705,8 +707,9 @@ HELIX_INTERNAL void HelixRoots_PrimeStackGuardCache(void);
 // (HelixStwRoots.c).
 HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     HelixHeap *heap, HelixSpecialEntry *entry, uint32_t committed,
-    bool pinRegions, HelixRootFilter filter, int32_t filterGroupId,
-    HelixRootObjectCallback onObj, void *userCtx, uint64_t *outYoungSkipped,
+    bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
+    int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
+    HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
     uint64_t *outScannedBytes, uint64_t *outDynamicTracers);
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void

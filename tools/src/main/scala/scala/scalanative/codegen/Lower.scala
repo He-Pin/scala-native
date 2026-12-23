@@ -471,7 +471,7 @@ private[scalanative] object Lower {
             lastScopeId = inst.scopeId
             genLet(buf, n, op)(inst.pos, lastScopeId)
             if (platform.useHelixGCBarriers) {
-              helixLowering.trackStateAfterOp(n, op)
+              helixLowering.trackStateAfterOp(n, op, currentDefn.get.name)
             }
           }
 
@@ -1908,7 +1908,11 @@ private[scalanative] object Lower {
           )
         case None =>
           val allocMethod =
-            if (size < LARGE_OBJECT_MIN_SIZE) alloc else largeAlloc
+            if (platform.useHelixGCBarriers &&
+                HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefn.get.name))
+              HelixBarriers.GCHelixAllocImmortal
+            else if (size < LARGE_OBJECT_MIN_SIZE) alloc
+            else largeAlloc
           buf.let(
             n,
             nir.Op.Call(
@@ -1943,7 +1947,7 @@ private[scalanative] object Lower {
         val allocOp = nir.Op.Classalloc(cls.name, None)
         genClassallocOp(buf, result, allocOp)
         if (platform.useHelixGCBarriers) {
-          helixLowering.trackStateAfterOp(result, allocOp)
+          helixLowering.trackStateAfterOp(result, allocOp, currentDefn.get.name)
         }
         initFields(nir.Val.Local(result, cls.ty))
         // Publish the implementation pointer, captures follow final fields semantics
@@ -1976,6 +1980,9 @@ private[scalanative] object Lower {
           heapAlloc(heapObj)
           buf.jump(nir.Next.Label(mergeL, Seq(nir.Val.Local(heapObj, cls.ty))))
           buf.label(stackL)
+          if (platform.useHelixGCBarriers) {
+            helixLowering.clearSafepointState()
+          }
           stackAlloc(slot, stackObj)
           buf.jump(nir.Next.Label(mergeL, Seq(nir.Val.Local(stackObj, cls.ty))))
           buf.label(mergeL, Seq(nir.Val.Local(n, cls.ty)))

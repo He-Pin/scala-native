@@ -803,6 +803,7 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                 heap, (_Atomic(uintptr_t) *)&heap->specialObjects[i].obj, NULL,
                 NULL);
             heap->specialObjects[i].youngCleanHandle = NULL;
+            heap->specialObjects[i].oldMarkScannedHandle = NULL;
         }
         for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
             void **slots = heap->weakSlotRegions[r].slots;

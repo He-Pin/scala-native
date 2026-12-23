@@ -542,6 +542,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // reachable objects with pinConservative=true, so dead virtual threads are
     // reclaimable by delimcc_oneshot.c while live VT stack targets stay pinned.
     HelixRoots_ScanOldMarkRootsSTW(heap, /*pinRegions=*/true,
+                                   /*scanSpecials=*/false,
                                    HELIX_ROOT_FILTER_ALL,
                                    /*useChasingThreads=*/true);
 
