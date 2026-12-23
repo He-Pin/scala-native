@@ -124,6 +124,7 @@ typedef struct HelixMutatorThread {
     void **tlsSlots[3];
 #if defined(SCALANATIVE_HELIX_DIRECT_SP)
     void *currentException;
+    void *currentExceptionWrapper;
 #endif
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
     uintptr_t safepointResumePc;

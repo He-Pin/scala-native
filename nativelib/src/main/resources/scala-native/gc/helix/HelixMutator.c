@@ -803,20 +803,29 @@ bool scalanative_externalGC_restoreContext(void *context) {
 
 
 #if defined(SCALANATIVE_HELIX_DIRECT_SP)
-void HelixMutator_SetCurrentException(void *obj) {
+void HelixMutator_SetCurrentException(void *obj, void *wrapper) {
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
         self->currentException = obj;
+        self->currentExceptionWrapper = wrapper;
     }
 }
 
-void *HelixMutator_TakeCurrentException(void) {
+void *HelixMutator_TakeCurrentException(void **outWrapper) {
     MutatorThread *self = currentMutatorThread;
     if (self == NULL) {
+        if (outWrapper != NULL) {
+            *outWrapper = NULL;
+        }
         return NULL;
     }
     void *obj = self->currentException;
+    void *wrapper = self->currentExceptionWrapper;
     self->currentException = NULL;
+    self->currentExceptionWrapper = NULL;
+    if (outWrapper != NULL) {
+        *outWrapper = wrapper;
+    }
     return obj;
 }
 #endif
