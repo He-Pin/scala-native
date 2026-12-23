@@ -55,7 +55,15 @@ void scalanative_gc_safepoint_poll_run_yield(void) { Synchronizer_yield(); }
 
 uintptr_t scalanative_gc_safepoint_load_resume_pc(void) {
     MutatorThread *self = currentMutatorThread;
-    return (self != NULL) ? self->safepointResumePc : (uintptr_t)0;
+    if (self == NULL) {
+        return (uintptr_t)0;
+    }
+    uintptr_t pc = self->safepointResumePc;
+    self->safepointResumePc = (uintptr_t)0;
+#if defined(SCALANATIVE_GC_COMMIX) && defined(SCALANATIVE_PRECISE_STACK)
+    self->safepointResumeSp = (uintptr_t)0;
+#endif
+    return pc;
 }
 
 void scalanative_gc_safepoint_poll_trampoline(void);
@@ -98,6 +106,7 @@ void scalanative_gc_safepoint_poll_trampoline(void);
 #define SN_UC_GET_PC(uc) ((uintptr_t)(uc)->uc_mcontext.pc)
 #define SN_UC_SET_PC(uc, addr)                                                 \
     ((uc)->uc_mcontext.pc = (uint64_t)(uintptr_t)(addr))
+#define SN_UC_GET_SP(uc) ((uintptr_t)(uc)->uc_mcontext.sp)
 #else
 #define SN_UC_UNSUPPORTED 1
 #endif
@@ -124,6 +133,9 @@ bool scalanative_gc_safepoint_prepare_redirect(void *uap, void *mutatorThread) {
         return false;
     ucontext_t *uc = (ucontext_t *)uap;
     self->safepointResumePc = SN_UC_GET_PC(uc);
+#if defined(SCALANATIVE_GC_COMMIX) && defined(SCALANATIVE_PRECISE_STACK)
+    self->safepointResumeSp = SN_UC_GET_SP(uc);
+#endif
 #if defined(__x86_64__)
     /* Skip the red zone and reserve the `ret $128` slot. Don't write it: it
      * overlaps the kernel signal frame (#5393). The trampoline fills it. */

@@ -17,6 +17,7 @@
 #include "shared/ThreadUtil.h"
 #include "SyncGreyLists.h"
 #include "stackOverflowGuards.h"
+#include "CommixPreciseStack.h"
 
 // Marking uses multiple threads in parallel. Note that there is no need to
 // synchronize on any of the mark bytes in BlockMeta, LineMeta or ObjectMeta,
@@ -364,6 +365,41 @@ static int Marker_markObjectArray(Heap *heap, Stats *stats, Object *object,
     return objectsTraced;
 }
 
+#if COMMIX_PRECISE_STACK_ENABLED
+/* Direct-root contract: REFMAP_WALK_SCAN_ONLY direct slots MUST hold exact
+ * managed object-start references (never unbased interior pointers). */
+static void Marker_preciseMarkSlot(void **slot, void *ctx) {
+    ScanContext *sc = (ScanContext *)ctx;
+    if (slot != NULL) {
+        sc->objectsTraced +=
+            Marker_markField(sc->heap, sc->stats, sc->outHolder,
+                             sc->outWeakRefHolder, (Field_t)*slot);
+    }
+}
+
+static void Marker_preciseVisitHeaderRef(void *slotPtr, int32_t location,
+                                         bool isNarrow, bool isReg, void *ctx) {
+    (void)location;
+    (void)isNarrow;
+    (void)isReg;
+    Marker_preciseMarkSlot((void **)slotPtr, ctx);
+}
+
+static int Marker_preciseFallback(uintptr_t curSp, uint32_t remainingBytes,
+                                  uintptr_t curIP, void *ctx) {
+    (void)curIP;
+    if (remainingBytes == 0u) {
+        return 0;
+    }
+    ScanContext *sc = (ScanContext *)ctx;
+    size_t words = ((size_t)(remainingBytes - 1u) / sizeof(word_t)) + 1u;
+    sc->objectsTraced += Marker_markRange(
+        sc->heap, sc->stats, sc->outHolder, sc->outWeakRefHolder,
+        (word_t **)curSp, words, sizeof(word_t));
+    return 0;
+}
+#endif
+
 static int Marker_markBlobArray(Heap *heap, Stats *stats, Object *object,
                                 GreyPacket **outHolder,
                                 GreyPacket **outWeakRefHolder) {
@@ -371,6 +407,25 @@ static int Marker_markBlobArray(Heap *heap, Stats *stats, Object *object,
     size_t bytesLength = BlobArray_ScannableLimit(arrayHeader);
     size_t objectsLength = (bytesLength + sizeof(word_t) - 1) / sizeof(word_t);
     word_t **blobStart = (word_t **)(arrayHeader + 1);
+#if COMMIX_PRECISE_STACK_ENABLED
+    const CommixPreciseStackState *preciseState = CommixPreciseStack_GetGlobal();
+    if (preciseState != NULL) {
+        StackFrameSlice *msSlice =
+            (StackFrameSlice *)CommixPreciseStack_ResolveMultishotSliceForBlob(
+                blobStart, bytesLength);
+        if (msSlice != NULL) {
+            ScanContext sc = {heap, stats, outHolder, outWeakRefHolder, 0};
+            CommixPreciseWalkResult res;
+            if (CommixPreciseStack_ScanMultishotSliceSTW(
+                    preciseState, msSlice, Marker_preciseMarkSlot,
+                    Marker_preciseFallback, &sc, &res)) {
+                StackSliceDelimccMultishot_VisitHeaderRefs(
+                    msSlice, Marker_preciseVisitHeaderRef, &sc);
+                return sc.objectsTraced;
+            }
+        }
+    }
+#endif
     int objectsTraced;
     // From that point we can treat it similary as object array
     if (objectsLength <= ARRAY_SPLIT_THRESHOLD) {
@@ -586,6 +641,28 @@ NO_SANITIZE void Marker_markProgramStack(MutatorThread *thread, Heap *heap,
     StackScanRange ranges[2];
     int nRanges = threadStackScanableRanges(rangeStart, rangeEnd,
                                             thread->threadInfo, ranges);
+#if COMMIX_PRECISE_STACK_ENABLED && defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
+    bool scannedPrecisely = false;
+    uintptr_t trappedPc = thread->safepointResumePc;
+    uintptr_t trappedSp = thread->safepointResumeSp;
+    if (nRanges == 1 && trappedPc != 0 && trappedSp != 0 &&
+        trappedSp >= (uintptr_t)ranges[0].from &&
+        trappedSp < (uintptr_t)ranges[0].to) {
+        const CommixPreciseStackState *preciseState =
+            CommixPreciseStack_GetGlobal();
+        if (preciseState != NULL) {
+            ScanContext sc = {heap, stats, outHolder, outWeakRefHolder, 0};
+            CommixPreciseWalkResult res;
+            if (CommixPreciseStack_ScanChainSTW(
+                    preciseState, trappedPc, trappedSp, (uintptr_t)ranges[0].to,
+                    Marker_preciseMarkSlot, Marker_preciseFallback, &sc,
+                    &res)) {
+                scannedPrecisely = true;
+            }
+        }
+    }
+    if (!scannedPrecisely)
+#endif
     for (int i = 0; i < nRanges; i++) {
         word_t **from = (word_t **)ranges[i].from;
         word_t **to = (word_t **)ranges[i].to;

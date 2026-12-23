@@ -7,6 +7,7 @@
 #include "Allocator.h"
 #include "LargeAllocator.h"
 #include "Marker.h"
+#include "CommixPreciseStack.h"
 #include "shared/Log.h"
 #include "immix_commix/Object.h"
 #include "State.h"
@@ -55,6 +56,9 @@ NOINLINE void scalanative_GC_init() {
     customRoots = GC_Roots_Init();
     if (customRoots == NULL)
         abort();
+#if COMMIX_PRECISE_STACK_ENABLED
+    (void)CommixPreciseStack_InitGlobal();
+#endif
 #ifdef ENABLE_GC_STATS
     atexit(scalanative_afterexit);
 #endif
