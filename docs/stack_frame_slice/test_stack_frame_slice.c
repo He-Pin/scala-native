@@ -1,5 +1,6 @@
 /*
- * test_stack_frame_slice.c - Standalone unit tests for ReferenceMap & StackFrameSlice.
+ * test_stack_frame_slice.c - Adversarial unit & concurrency tests for
+ * ReferenceMap & StackFrameSlice.
  *
  * License: Apache-2.0
  */
@@ -8,8 +9,13 @@
 #include "StackFrameSlice.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifdef SFS_TEST_TSAN
+#include <pthread.h>
+#endif
 
 typedef struct {
   int32_t offsets[64];
@@ -30,7 +36,7 @@ static void record_slot(void *slotPtr, int32_t byteOffset, bool isCompressed,
   r->count++;
 }
 
-static void record_derived(void **derivedSlotPtr, void **baseSlotPtr,
+static void record_derived(void *derivedSlotPtr, void *baseSlotPtr,
                            int32_t derivedOffset, int32_t baseOffset,
                            void *ctx) {
   (void)derivedSlotPtr;
@@ -42,7 +48,7 @@ static void record_derived(void **derivedSlotPtr, void **baseSlotPtr,
   r->derivedCount++;
 }
 
-static void test_empty_map(void) {
+static void test_empty_and_sentinels(void) {
   uint8_t buf[16];
   uint32_t written = 99U;
   ReferenceMapDesc desc = {0, 0, NULL, 0, NULL};
@@ -55,20 +61,29 @@ static void test_empty_map(void) {
                            record_derived, &ctx) == REFMAP_OK);
   assert(ctx.count == 0U);
   assert(ctx.derivedCount == 0U);
+
+  assert(ReferenceMap_Walk(NULL, 0U, REFMAP_LOOKUP_UNKNOWN, 0U, record_slot,
+                           record_derived, &ctx) == REFMAP_ERR_NOT_FOUND);
+  assert(REFMAP_EMPTY_OFFSET == UINT32_MAX);
+  assert(REFMAP_LOOKUP_UNKNOWN == UINT32_MAX - 1U);
 }
 
-static void test_roundtrip_and_negative_gaps(void) {
-  /* Table byte 0 reserved for empty-map sentinel. */
+static void test_offset_zero_valid_and_monotonic_runs(void) {
   uint8_t table[128];
   memset(table, 0, sizeof(table));
+  /* Strictly monotonic non-overlapping runs:
+   *   run 0: slots 2, 3, 4 (bytes 16, 24, 32)
+   *   run 1: gap 0 -> slots 5, 6 (bytes 40, 48)
+   *   run 2: gap 2 -> slot 9 (byte 72) */
   ReferenceMapRun runs[] = {
-      {2, 3},   /* slots 2, 3, 4 (bytes 16, 24, 32) */
-      {-4, 2},  /* cursor was 5 -> 1: slots 1, 2 (bytes 8, 16) */
-      {5, 1},   /* cursor was 3 -> 8: slot 8 (byte 64) */
+      {2, 3},
+      {0, 2},
+      {2, 1},
   };
+  /* Derived pointers using base slots 16 and 72; derived slots 80 and 88. */
   ReferenceMapDerived derived[] = {
-      {16, 40},  /* base=16, derived=56 */
-      {64, -24}, /* base=64, derived=40 */
+      {16, 64}, /* base=16, derived=80 */
+      {72, 16}, /* base=72, derived=88 */
   };
   ReferenceMapDesc desc = {
       .flags = 0,
@@ -78,27 +93,36 @@ static void test_roundtrip_and_negative_gaps(void) {
       .derived = derived,
   };
   uint32_t written = 0U;
-  assert(ReferenceMap_Encode(&desc, table + 1, sizeof(table) - 1, &written) ==
+  /* Encode directly at offset 0 (no reserved sentinel byte needed). */
+  assert(ReferenceMap_Encode(&desc, table, sizeof(table), &written) ==
          REFMAP_OK);
   assert(written > 0U);
 
+  uintptr_t frame[16];
+  memset(frame, 0, sizeof(frame));
+  frame[2] = 0x1000U;
+  frame[10] = 0x1020U;
+  frame[9] = 0x2000U;
+  frame[11] = 0x2010U;
+
   RecordCtx ctx;
   memset(&ctx, 0, sizeof(ctx));
-  assert(ReferenceMap_Walk(table, 1U + written, 1U, (uintptr_t)0x10000U,
+  assert(ReferenceMap_Walk(table, written, 0U, (uintptr_t)frame,
                            record_slot, record_derived, &ctx) == REFMAP_OK);
 
-  int32_t expSlots[] = {16, 24, 32, 8, 16, 64};
+  int32_t expSlots[] = {16, 24, 32, 40, 48, 72};
   assert(ctx.count == 6U);
   for (uint32_t i = 0; i < 6U; ++i) {
     assert(ctx.offsets[i] == expSlots[i]);
     assert(!ctx.compressed[i]);
   }
   assert(ctx.derivedCount == 2U);
-  assert(ctx.derivedBase[0] == 16 && ctx.derivedOff[0] == 56);
-  assert(ctx.derivedBase[1] == 64 && ctx.derivedOff[1] == 40);
+  assert(ctx.derivedBase[0] == 16 && ctx.derivedOff[0] == 80);
+  assert(ctx.derivedBase[1] == 72 && ctx.derivedOff[1] == 88);
+  assert(frame[10] == 0x1020U && frame[11] == 0x2010U);
 }
 
-static void test_compressed_refs(void) {
+static void test_compressed_refs_and_derived_rejection(void) {
   uint8_t table[64];
   memset(table, 0, sizeof(table));
   ReferenceMapRun runs[] = {
@@ -113,12 +137,12 @@ static void test_compressed_refs(void) {
       .derived = NULL,
   };
   uint32_t written = 0U;
-  assert(ReferenceMap_Encode(&desc, table + 1, sizeof(table) - 1, &written) ==
+  assert(ReferenceMap_Encode(&desc, table, sizeof(table), &written) ==
          REFMAP_OK);
 
   RecordCtx ctx;
   memset(&ctx, 0, sizeof(ctx));
-  assert(ReferenceMap_Walk(table, 1U + written, 1U, (uintptr_t)0x20000U,
+  assert(ReferenceMap_Walk(table, written, 0U, (uintptr_t)0x20000U,
                            record_slot, record_derived, &ctx) == REFMAP_OK);
   int32_t exp[] = {0, 4, 20, 24};
   assert(ctx.count == 4U);
@@ -126,18 +150,28 @@ static void test_compressed_refs(void) {
     assert(ctx.offsets[i] == exp[i]);
     assert(ctx.compressed[i]);
   }
-}
 
-static void test_error_bounds(void) {
-  uint8_t tiny[2] = {0x00, 0x01};
-  assert(ReferenceMap_Walk(tiny, sizeof(tiny), 2U, 0U, record_slot,
-                           record_derived, NULL) == REFMAP_ERR_BOUNDS);
-  assert(ReferenceMap_Walk(tiny, sizeof(tiny), 1U, 0U, record_slot,
-                           record_derived, NULL) == REFMAP_ERR_TRUNCATED);
-  ReferenceMapRun run = {1, 1};
-  ReferenceMapDesc desc = {0, 1, &run, 0, NULL};
-  uint32_t written = 0U;
-  assert(ReferenceMap_Encode(&desc, tiny, 2U, &written) == REFMAP_ERR_OVERFLOW);
+  /* REFMAP_FLAG_COMPRESSED | REFMAP_FLAG_HAS_DERIVED must be rejected. */
+  ReferenceMapDerived d = {0, 8};
+  ReferenceMapDesc bad = {
+      .flags = REFMAP_FLAG_COMPRESSED | REFMAP_FLAG_HAS_DERIVED,
+      .runCount = 1,
+      .runs = runs,
+      .derivedCount = 1,
+      .derived = &d,
+  };
+  written = 99U;
+  assert(ReferenceMap_Encode(&bad, table, sizeof(table), &written) ==
+         REFMAP_ERR_FORMAT);
+  assert(written == 0U);
+
+  uint8_t rawBad[4] = {
+      (uint8_t)(REFMAP_FLAG_COMPRESSED | REFMAP_FLAG_HAS_DERIVED),
+      0x01, 0x00, 0x01
+  };
+  assert(ReferenceMap_Walk(rawBad, sizeof(rawBad), 0U, (uintptr_t)0x20000U,
+                           record_slot, record_derived, NULL) ==
+         REFMAP_ERR_FORMAT);
 }
 
 typedef struct {
@@ -147,258 +181,359 @@ typedef struct {
 
 static uint32_t fake_lookup(uintptr_t ip, void *ctx) {
   const FakeLookup *fl = (const FakeLookup *)ctx;
-  return (ip == fl->lookupIP) ? fl->lookupOff : REFMAP_EMPTY_OFFSET;
+  if (ip == fl->lookupIP) {
+    return fl->lookupOff;
+  }
+  if (ip == (uintptr_t)0xBAD00000U) {
+    return REFMAP_LOOKUP_UNKNOWN;
+  }
+  return REFMAP_EMPTY_OFFSET;
 }
 
 typedef struct {
-  uintptr_t delta;
+  uintptr_t oldBaseA;
+  uintptr_t oldBaseB;
+  uintptr_t deltaA;
+  uintptr_t deltaB;
   uint32_t visited;
   uintptr_t seenSum;
-} MoveCtx;
+} MultiMoveCtx;
 
 static void scan_only_visitor(void *slotPtr, int32_t byteOffset,
                               bool isCompressed, void *ctx) {
   (void)byteOffset;
   (void)isCompressed;
-  MoveCtx *m = (MoveCtx *)ctx;
-  uintptr_t val = *(uintptr_t *)slotPtr;
+  MultiMoveCtx *m = (MultiMoveCtx *)ctx;
+  uintptr_t val = 0U;
+  memcpy(&val, slotPtr, sizeof(val));
   m->seenSum += val;
   m->visited++;
 }
 
-static void relocate_visitor(void *slotPtr, int32_t byteOffset,
-                             bool isCompressed, void *ctx) {
+static void multi_relocate_visitor(void *slotPtr, int32_t byteOffset,
+                                   bool isCompressed, void *ctx) {
   (void)byteOffset;
   (void)isCompressed;
-  MoveCtx *m = (MoveCtx *)ctx;
-  uintptr_t *slot = (uintptr_t *)slotPtr;
-  if (*slot != 0U) {
-    *slot += m->delta;
+  MultiMoveCtx *m = (MultiMoveCtx *)ctx;
+  uintptr_t val = 0U;
+  memcpy(&val, slotPtr, sizeof(val));
+  if (val == m->oldBaseA) {
+    val += m->deltaA;
+  } else if (val == m->oldBaseB) {
+    val += m->deltaB;
   }
+  memcpy(slotPtr, &val, sizeof(val));
   m->visited++;
 }
 
-static void relocate_derived_visitor(void **derivedSlotPtr, void **baseSlotPtr,
-                                     int32_t derivedOffset, int32_t baseOffset,
-                                     void *ctx) {
+static uint32_t g_derivedPostCount = 0U;
+static void post_reloc_observer(void *derivedSlotPtr, void *baseSlotPtr,
+                                int32_t derivedOffset, int32_t baseOffset,
+                                void *ctx) {
+  (void)derivedSlotPtr;
   (void)baseSlotPtr;
   (void)derivedOffset;
   (void)baseOffset;
-  MoveCtx *m = (MoveCtx *)ctx;
-  uintptr_t *dSlot = (uintptr_t *)derivedSlotPtr;
-  *dSlot += m->delta;
+  (void)ctx;
+  g_derivedPostCount++;
 }
 
-static void test_stack_frame_slice_lifecycle(void) {
-  /* Frame with 8 pointer slots (64 bytes). Fill sentinel values BEFORE Init
-   * to verify Init does NOT zero the payload. */
+static void test_multi_object_different_deltas_and_one_past_end(void) {
+  /* Frame with 8 pointer slots (64 bytes). Fill sentinels BEFORE Init. */
   uintptr_t frame[8];
   for (int i = 0; i < 8; ++i) frame[i] = 0xDEAD0000U + (uintptr_t)i;
-  frame[1] = 0x1000U; /* base obj A */
-  frame[2] = 0x2000U; /* base obj B */
-  frame[5] = 0x1018U; /* derived ptr = base A + 0x18 */
+  const uintptr_t baseA = 0x1000U;
+  const uintptr_t objSizeA = 0x40U;
+  const uintptr_t baseB = 0x2000U;
+  frame[1] = baseA;                 /* byte 8:  base A */
+  frame[2] = baseB;                 /* byte 16: base B */
+  frame[4] = baseA + 0x18U;         /* byte 32: interior ptr into A */
+  frame[5] = baseA + objSizeA;      /* byte 40: one-past-the-end ptr of A */
+  frame[6] = baseB + 0x08U;         /* byte 48: interior ptr into B */
 
-  uint8_t table[64];
+  uint8_t table[128];
   memset(table, 0, sizeof(table));
   ReferenceMapRun runs[] = {{1, 2}}; /* slots 1, 2 (bytes 8, 16) */
-  ReferenceMapDerived derived[] = {{8, 32}}; /* base byte 8 -> derived byte 40 (slot 5) */
-  ReferenceMapDesc desc = {0, 1, runs, 1, derived};
+  ReferenceMapDerived derived[] = {
+      {8, 24},  /* baseA (8)  -> derived 32 (slot 4) */
+      {8, 32},  /* baseA (8)  -> derived 40 (slot 5, one-past-the-end) */
+      {16, 32}, /* baseB (16) -> derived 48 (slot 6) */
+  };
+  ReferenceMapDesc desc = {0, 1, runs, 3, derived};
   uint32_t written = 0U;
-  assert(ReferenceMap_Encode(&desc, table + 1, sizeof(table) - 1, &written) ==
+  assert(ReferenceMap_Encode(&desc, table, sizeof(table), &written) ==
          REFMAP_OK);
 
-  FakeLookup lk = {(uintptr_t)0xCAFEBABEU, 1U};
+  FakeLookup lk = {(uintptr_t)0xCAFEBABEU, 0U};
   StackFrameSlice slice;
   StackFrameSlice_Init(&slice, (uintptr_t)frame, sizeof(frame),
                        STACK_FRAME_SLICE_FLAG_NONE);
-  /* Uninitialized slice (ip == 0) must NOT be walked and payload not zeroed. */
   assert(!StackFrameSlice_ShouldWalk(&slice));
   assert(frame[0] == 0xDEAD0000U);
 
-  MoveCtx scanCtx = {0U, 0U, 0U};
-  assert(StackFrameSlice_WalkRefs(&slice, table, 1U + written, fake_lookup, &lk,
-                                  scan_only_visitor, NULL,
-                                  &scanCtx) == REFMAP_OK);
-  assert(scanCtx.visited == 0U);
-
-  /* Publish IP with release fence and mark dirty via AfterFill. */
+  /* BeginFill -> PublishIP -> AfterFill */
+  StackFrameSlice_BeginFill(&slice);
+  assert(!StackFrameSlice_ShouldWalk(&slice));
   StackFrameSlice_PublishIP(&slice, (uintptr_t)0xCAFEBABEU);
   StackFrameSlice_AfterFill(&slice);
   assert(StackFrameSlice_ShouldWalk(&slice));
-  assert((atomic_load(&slice.flags) & STACK_FRAME_SLICE_FLAG_DIRTY) != 0U);
+  assert(StackFrameSlice_ConsumeDirty(&slice) == true);
+  assert(StackFrameSlice_ConsumeDirty(&slice) == false);
 
-  /* 1. Read-only scan mode (Commix/Immix). */
-  assert(StackFrameSlice_WalkRefs(&slice, table, 1U + written, fake_lookup, &lk,
+  /* 1. Read-only scan mode (derivedVisitor == NULL) must NOT mutate frame. */
+  MultiMoveCtx scanCtx = {baseA, baseB, 0U, 0U, 0U, 0U};
+  assert(StackFrameSlice_WalkRefs(&slice, table, written, fake_lookup, &lk,
                                   scan_only_visitor, NULL,
                                   &scanCtx) == REFMAP_OK);
   assert(scanCtx.visited == 2U);
-  assert(scanCtx.seenSum == 0x3000U);
-  assert(frame[1] == 0x1000U && frame[2] == 0x2000U && frame[5] == 0x1018U);
+  assert(scanCtx.seenSum == baseA + baseB);
+  assert(frame[1] == baseA && frame[2] == baseB);
+  assert(frame[4] == baseA + 0x18U);
+  assert(frame[5] == baseA + objSizeA);
+  assert(frame[6] == baseB + 0x08U);
 
-  /* 2. In-place relocating mode (Helix) including derived pointer update. */
-  MoveCtx moveCtx = {0x50000U, 0U, 0U};
-  assert(StackFrameSlice_WalkRefs(&slice, table, 1U + written, fake_lookup, &lk,
-                                  relocate_visitor, relocate_derived_visitor,
+  /* 2. Relocate mode with DIFFERENT deltas for A (+0x50000) and B (+0x90000). */
+  g_derivedPostCount = 0U;
+  MultiMoveCtx moveCtx = {baseA, baseB, 0x50000U, 0x90000U, 0U, 0U};
+  assert(StackFrameSlice_WalkRefs(&slice, table, written, fake_lookup, &lk,
+                                  multi_relocate_visitor, post_reloc_observer,
                                   &moveCtx) == REFMAP_OK);
   assert(moveCtx.visited == 2U);
-  assert(frame[1] == 0x51000U);
-  assert(frame[2] == 0x52000U);
-  assert(frame[5] == 0x51018U);
+  assert(g_derivedPostCount == 3U);
+  assert(frame[1] == baseA + 0x50000U);
+  assert(frame[2] == baseB + 0x90000U);
+  assert(frame[4] == baseA + 0x50000U + 0x18U);
+  assert(frame[5] == baseA + 0x50000U + objSizeA);
+  assert(frame[6] == baseB + 0x90000U + 0x08U);
 
-  /* Immutable slice must be skipped by both AfterFill and ShouldWalk. */
+  /* 3. Unknown PC returns REFMAP_ERR_NOT_FOUND. */
+  StackFrameSlice_PublishIP(&slice, (uintptr_t)0xBAD00000U);
+  assert(StackFrameSlice_WalkRefs(&slice, table, written, fake_lookup, &lk,
+                                  scan_only_visitor, NULL,
+                                  &scanCtx) == REFMAP_ERR_NOT_FOUND);
+
+  /* 4. Immutable slice skipped by AfterFill, ConsumeDirty, ShouldWalk. */
   StackFrameSlice imm;
   StackFrameSlice_Init(&imm, (uintptr_t)frame, sizeof(frame),
                        STACK_FRAME_SLICE_FLAG_IMMUTABLE);
   StackFrameSlice_PublishIP(&imm, (uintptr_t)0xCAFEBABEU);
   StackFrameSlice_AfterFill(&imm);
   assert(!StackFrameSlice_ShouldWalk(&imm));
-  assert((atomic_load(&imm.flags) & STACK_FRAME_SLICE_FLAG_DIRTY) == 0U);
+  assert(!StackFrameSlice_ConsumeDirty(&imm));
 }
 
+static void test_disjoint_and_dos_and_canonical(void) {
+  uint8_t buf[64];
+  uint32_t w = 99U;
 
-static uint32_t g_visitOrder = 0U;
-static uint32_t g_slotOrder = 0U;
-static uint32_t g_derivedOrder = 0U;
+  /* 1. Exact 9-byte DoS input: flags=0, runCount=1, gap=0, refsCount=0x20000000. */
+  uint8_t dos9[9] = {0x00, 0x01, 0x00, 0x80, 0x80, 0x80, 0x80, 0x02, 0x00};
+  assert(ReferenceMap_Walk(dos9, sizeof(dos9), 0U, (uintptr_t)0x10000U,
+                           record_slot, NULL, NULL) == REFMAP_ERR_OVERFLOW);
 
-static void order_slot(void *slotPtr, int32_t byteOffset, bool isCompressed, void *ctx) {
-  (void)slotPtr; (void)byteOffset; (void)isCompressed; (void)ctx;
-  g_slotOrder = ++g_visitOrder;
-}
+  /* 2. refsCount > REFMAP_MAX_SLOTS rejected in Encode & sets w = 0. */
+  ReferenceMapRun tooMany = {0, REFMAP_MAX_SLOTS + 1U};
+  ReferenceMapDesc tooManyDesc = {0, 1, &tooMany, 0, NULL};
+  w = 99U;
+  assert(ReferenceMap_Encode(&tooManyDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_OVERFLOW);
+  assert(w == 0U);
 
-static void order_derived(void **d, void **b, int32_t doff, int32_t boff, void *ctx) {
-  (void)d; (void)b; (void)doff; (void)boff; (void)ctx;
-  g_derivedOrder = ++g_visitOrder;
-}
+  /* 3. Cumulative slots > REFMAP_MAX_SLOTS rejected in Encode. */
+  ReferenceMapRun cumRuns[2] = {{0, REFMAP_MAX_SLOTS}, {0, 1}};
+  ReferenceMapDesc cumDesc = {0, 2, cumRuns, 0, NULL};
+  w = 99U;
+  assert(ReferenceMap_Encode(&cumDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_OVERFLOW);
+  assert(w == 0U);
 
-static void test_review_edge_cases(void) {
-  /* 1. Reserved flag bits rejected on both encode & walk. */
-  ReferenceMapRun r = {0, 1};
-  ReferenceMapDesc badDesc = {0x04U, 1, &r, 0, NULL};
-  uint8_t buf[32];
-  uint32_t w = 0U;
-  assert(ReferenceMap_Encode(&badDesc, buf, sizeof(buf), &w) == REFMAP_ERR_FORMAT);
-  uint8_t badEntry[4] = {0x00, 0x04, 0x01, 0x00};
-  assert(ReferenceMap_Walk(badEntry, sizeof(badEntry), 1U, 0U, record_slot,
-                           record_derived, NULL) == REFMAP_ERR_FORMAT);
+  /* 4. refsCount == 0 rejected in Encode. */
+  ReferenceMapRun zeroRun = {0, 0};
+  ReferenceMapDesc zeroDesc = {0, 1, &zeroRun, 0, NULL};
+  w = 99U;
+  assert(ReferenceMap_Encode(&zeroDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_OVERFLOW);
+  assert(w == 0U);
 
-  /* 2. Truncated mid-varint (continuation bit set at end of buffer). */
-  uint8_t trunc[3] = {0x00, 0x00, 0x80};
-  assert(ReferenceMap_Walk(trunc, sizeof(trunc), 1U, 0U, record_slot,
-                           record_derived, NULL) == REFMAP_ERR_TRUNCATED);
+  /* 5. Non-monotonic overlapping run (gap < 0 after run 0) rejected. */
+  ReferenceMapRun overlapRuns[2] = {{1, 2}, {-1, 1}};
+  ReferenceMapDesc overlapDesc = {0, 2, overlapRuns, 0, NULL};
+  w = 99U;
+  assert(ReferenceMap_Encode(&overlapDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  assert(w == 0U);
 
-  /* 3. 5-byte overflowing varint (byte 4 has bits in 0xF0). */
-  uint8_t ovf[7] = {0x00, 0x00, 0x80, 0x80, 0x80, 0x80, 0x10};
-  assert(ReferenceMap_Walk(ovf, sizeof(ovf), 1U, 0U, record_slot,
-                           record_derived, NULL) == REFMAP_ERR_OVERFLOW);
+  /* 6. Derived with baseOffset NOT in runs[] rejected. */
+  ReferenceMapRun rBase = {0, 1}; /* byte 0 only */
+  ReferenceMapDerived dMissing = {8, 8};
+  ReferenceMapDesc dMissingDesc = {0, 1, &rBase, 1, &dMissing};
+  w = 99U;
+  assert(ReferenceMap_Encode(&dMissingDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  assert(w == 0U);
 
-  /* 4. Derived offset int32_t overflow (INT32_MAX + 1). */
-  uint8_t table[64];
-  memset(table, 0, sizeof(table));
-  ReferenceMapDerived ovfD = {2147483647, 1};
-  ReferenceMapDesc dDesc = {0, 0, NULL, 1, &ovfD};
-  assert(ReferenceMap_Encode(&dDesc, table + 1, sizeof(table) - 1, &w) == REFMAP_OK);
-  assert(ReferenceMap_Walk(table, 1U + w, 1U, (uintptr_t)0x10000U,
-                           record_slot, record_derived, NULL) == REFMAP_ERR_OVERFLOW);
+  /* 7. Derived with derivedDelta == 0 rejected. */
+  ReferenceMapDerived dZero = {0, 0};
+  ReferenceMapDesc dZeroDesc = {0, 1, &rBase, 1, &dZero};
+  w = 99U;
+  assert(ReferenceMap_Encode(&dZeroDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  assert(w == 0U);
 
-  /* 5. INT32_MIN / INT32_MAX zigzag round-trip (base=INT32_MIN, delta=INT32_MAX). */
-  ReferenceMapDerived limD = {(-2147483647 - 1), 2147483647};
-  ReferenceMapDesc lDesc = {0, 0, NULL, 1, &limD};
-  assert(ReferenceMap_Encode(&lDesc, table + 1, sizeof(table) - 1, &w) == REFMAP_OK);
-  RecordCtx ctx;
-  memset(&ctx, 0, sizeof(ctx));
-  assert(ReferenceMap_Walk(table, 1U + w, 1U, (uintptr_t)0x100000000ULL,
-                           record_slot, record_derived, &ctx) == REFMAP_OK);
-  assert(ctx.derivedCount == 1U);
-  assert(ctx.derivedBase[0] == (-2147483647 - 1));
-  assert(ctx.derivedOff[0] == -1);
+  /* 8. Derived overlapping a direct slot rejected. */
+  ReferenceMapRun rTwo = {0, 2}; /* bytes 0, 8 */
+  ReferenceMapDerived dHitDirect = {0, 8};
+  ReferenceMapDesc dHitDesc = {0, 1, &rTwo, 1, &dHitDirect};
+  w = 99U;
+  assert(ReferenceMap_Encode(&dHitDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  assert(w == 0U);
 
-  /* 6. Direct slots strictly visited before derived pointers. */
-  g_visitOrder = g_slotOrder = g_derivedOrder = 0U;
-  ReferenceMapRun ordRun = {0, 1};
-  ReferenceMapDerived ordD = {0, 8};
-  ReferenceMapDesc ordDesc = {0, 1, &ordRun, 1, &ordD};
-  assert(ReferenceMap_Encode(&ordDesc, table + 1, sizeof(table) - 1, &w) == REFMAP_OK);
-  assert(ReferenceMap_Walk(table, 1U + w, 1U, (uintptr_t)0x20000U,
-                           order_slot, order_derived, NULL) == REFMAP_OK);
-  assert(g_slotOrder == 1U && g_derivedOrder == 2U);
+  /* 9. Two derived slots overlapping (same derivedOffset) rejected. */
+  ReferenceMapDerived dDup[2] = {{0, 16}, {8, 8}};
+  ReferenceMapDesc dDupDesc = {0, 1, &rTwo, 2, dDup};
+  w = 99U;
+  assert(ReferenceMap_Encode(&dDupDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  assert(w == 0U);
 
-  /* 7. NULL slice safety. */
+  /* 10. Unaligned derived offset rejected. */
+  ReferenceMapDerived dUnalign = {0, 12};
+  ReferenceMapDesc dUnalignDesc = {0, 1, &rBase, 1, &dUnalign};
+  w = 99U;
+  assert(ReferenceMap_Encode(&dUnalignDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  assert(w == 0U);
+
+  /* 11. Unaligned frameBase rejected. */
+  assert(ReferenceMap_Encode(&dHitDesc, buf, sizeof(buf), &w) ==
+         REFMAP_ERR_FORMAT);
+  ReferenceMapRun rOk = {0, 1};
+  ReferenceMapDesc okDesc = {0, 1, &rOk, 0, NULL};
+  assert(ReferenceMap_Encode(&okDesc, buf, sizeof(buf), &w) == REFMAP_OK);
+  assert(ReferenceMap_Walk(buf, w, 0U, (uintptr_t)0x10002U,
+                           record_slot, NULL, NULL) == REFMAP_ERR_ARG);
+
+  /* 12. frameSizeBytes > UINTPTR_MAX - frameBase wraparound rejected. */
+  assert(ReferenceMap_WalkBounded(buf, w, 0U, UINTPTR_MAX - 7U, 16U,
+                                  record_slot, NULL, NULL) == REFMAP_ERR_BOUNDS);
+
+  /* 13. Overlong non-canonical varint (trailing 0x00) rejected. */
+  uint8_t overlong[4] = {0x00, 0x81, 0x00, 0x00};
+  assert(ReferenceMap_Walk(overlong, sizeof(overlong), 0U, (uintptr_t)0x10000U,
+                           record_slot, NULL, NULL) == REFMAP_ERR_FORMAT);
+
+  /* 14. HAS_DERIVED with derivedCount == 0 rejected. */
+  uint8_t badDerivedFlag[4] = {REFMAP_FLAG_HAS_DERIVED, 0x01, 0x00, 0x01};
+  uint8_t badDerivedCount[5] = {REFMAP_FLAG_HAS_DERIVED, 0x01, 0x00, 0x01, 0x00};
+  assert(ReferenceMap_Walk(badDerivedFlag, sizeof(badDerivedFlag), 0U,
+                           (uintptr_t)0x10000U, record_slot, NULL, NULL) ==
+         REFMAP_ERR_TRUNCATED);
+  assert(ReferenceMap_Walk(badDerivedCount, sizeof(badDerivedCount), 0U,
+                           (uintptr_t)0x10000U, record_slot, NULL, NULL) ==
+         REFMAP_ERR_FORMAT);
+
+  /* 15. runCount == 0 in non-empty stream rejected. */
+  uint8_t emptyRuns[2] = {0x00, 0x00};
+  assert(ReferenceMap_Walk(emptyRuns, sizeof(emptyRuns), 0U,
+                           (uintptr_t)0x10000U, record_slot, NULL, NULL) ==
+         REFMAP_ERR_FORMAT);
+
+  /* 16. Zero-capacity buffer sets *outBytesWritten = 0. */
+  w = 99U;
+  assert(ReferenceMap_Encode(&okDesc, buf, 0U, &w) == REFMAP_ERR_OVERFLOW);
+  assert(w == 0U);
+
+  /* 17. NULL slice safety. */
   StackFrameSlice_Init(NULL, 0U, 0U, 0U);
+  StackFrameSlice_BeginFill(NULL);
   StackFrameSlice_PublishIP(NULL, 1U);
   StackFrameSlice_AfterFill(NULL);
+  assert(!StackFrameSlice_ConsumeDirty(NULL));
   assert(!StackFrameSlice_ShouldWalk(NULL));
   assert(StackFrameSlice_WalkRefs(NULL, NULL, 0U, NULL, NULL, NULL, NULL, NULL) ==
          REFMAP_OK);
 }
 
+#ifdef SFS_TEST_TSAN
+typedef struct {
+  StackFrameSlice slice;
+  uintptr_t frame[4];
+  uint8_t table[32];
+  uint32_t tableSize;
+  volatile int done;
+} TsanCtx;
 
-static void test_adversarial_cases(void) {
-  uint8_t table[64];
-  memset(table, 0, sizeof(table));
-  uint32_t w = 0U;
-
-  /* 1. Huge refsCount overflow/DoS caught in O(1) before invoking visitor. */
-  ReferenceMapRun hugeRun = {0, 0xFFFFFFFFU};
-  ReferenceMapDesc hugeDesc = {0, 1, &hugeRun, 0, NULL};
-  assert(ReferenceMap_Encode(&hugeDesc, table + 1, sizeof(table) - 1, &w) == REFMAP_OK);
-  RecordCtx ctx;
-  memset(&ctx, 0, sizeof(ctx));
-  assert(ReferenceMap_Walk(table, 1U + w, 1U, (uintptr_t)0x10000U,
-                           record_slot, record_derived, &ctx) == REFMAP_ERR_OVERFLOW);
-  assert(ctx.count == 0U);
-
-  /* 2. Huge runCount header with tiny buffer rejected in O(1). */
-  uint8_t dosHdr[5] = {0x00, 0x00, 0xFF, 0xFF, 0x01};
-  assert(ReferenceMap_Walk(dosHdr, sizeof(dosHdr), 1U, 0U,
-                           record_slot, record_derived, NULL) == REFMAP_ERR_TRUNCATED);
-
-  /* 3. Zero-capacity buffer on non-empty encode -> REFMAP_ERR_OVERFLOW; empty + NULL -> OK. */
-  ReferenceMapRun r1 = {0, 1};
-  ReferenceMapDesc ne = {0, 1, &r1, 0, NULL};
-  assert(ReferenceMap_Encode(&ne, table, 0U, &w) == REFMAP_ERR_OVERFLOW);
-  ReferenceMapDesc empty = {0, 0, NULL, 0, NULL};
-  assert(ReferenceMap_Encode(&empty, NULL, 0U, &w) == REFMAP_OK);
-  assert(w == 0U);
-
-  /* 4. WalkBounded rejects out-of-bounds direct and derived slots. */
-  ReferenceMapRun oobRun = {2, 1}; /* byte offset 16 */
-  ReferenceMapDesc oobDesc = {0, 1, &oobRun, 0, NULL};
-  assert(ReferenceMap_Encode(&oobDesc, table + 1, sizeof(table) - 1, &w) == REFMAP_OK);
-  assert(ReferenceMap_WalkBounded(table, 1U + w, 1U, (uintptr_t)0x10000U, 16U,
-                                  record_slot, NULL, &ctx) == REFMAP_ERR_BOUNDS);
-  assert(ReferenceMap_WalkBounded(table, 1U + w, 1U, (uintptr_t)0x10000U, 24U,
-                                  record_slot, NULL, &ctx) == REFMAP_OK);
-
-  /* 5. Walk with both visitors NULL still validates stream cleanly. */
-  assert(ReferenceMap_WalkBounded(table, 1U + w, 1U, (uintptr_t)0x10000U, 24U,
-                                  NULL, NULL, NULL) == REFMAP_OK);
-
-  /* 6. StackFrameSlice WalkRefs rejects out-of-bounds slot via frameSizeBytes. */
-  uintptr_t smallFrame[2] = {0x1111U, 0x2222U};
-  StackFrameSlice s;
-  StackFrameSlice_Init(&s, (uintptr_t)smallFrame, sizeof(smallFrame),
-                       STACK_FRAME_SLICE_FLAG_NONE);
-  StackFrameSlice_PublishIP(&s, (uintptr_t)0xABCDU);
-  FakeLookup lk = {(uintptr_t)0xABCDU, 1U};
-  assert(StackFrameSlice_WalkRefs(&s, table, 1U + w, fake_lookup, &lk,
-                                  scan_only_visitor, NULL, &ctx) == REFMAP_ERR_BOUNDS);
-
-  /* 7. Negative slot offset rejected by WalkBounded. */
-  ReferenceMapRun negRun = {-1, 1};
-  ReferenceMapDesc negDesc = {0, 1, &negRun, 0, NULL};
-  assert(ReferenceMap_Encode(&negDesc, table + 1, sizeof(table) - 1, &w) == REFMAP_OK);
-  assert(ReferenceMap_WalkBounded(table, 1U + w, 1U, (uintptr_t)0x10000U, 64U,
-                                  record_slot, NULL, &ctx) == REFMAP_ERR_BOUNDS);
+static void tsan_noop_slot(void *slotPtr, int32_t byteOff, bool isComp, void *ctx) {
+  (void)byteOff;
+  (void)isComp;
+  (void)ctx;
+  uintptr_t v = 0U;
+  memcpy(&v, slotPtr, sizeof(v));
+  (void)v;
 }
 
+static uint32_t tsan_lookup(uintptr_t ip, void *ctx) {
+  (void)ctx;
+  return (ip == (uintptr_t)0x1234U) ? 0U : REFMAP_EMPTY_OFFSET;
+}
+
+static void *tsan_writer(void *arg) {
+  TsanCtx *tc = (TsanCtx *)arg;
+  for (int i = 0; i < 20000; ++i) {
+    StackFrameSlice_BeginFill(&tc->slice);
+    StackFrameSlice_PublishIP(&tc->slice, (uintptr_t)0x1234U);
+    StackFrameSlice_AfterFill(&tc->slice);
+    (void)StackFrameSlice_ConsumeDirty(&tc->slice);
+  }
+  __atomic_store_n(&tc->done, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void *tsan_reader(void *arg) {
+  TsanCtx *tc = (TsanCtx *)arg;
+  while (!__atomic_load_n(&tc->done, __ATOMIC_ACQUIRE)) {
+    if (StackFrameSlice_ShouldWalk(&tc->slice)) {
+      int rc = StackFrameSlice_WalkRefs(&tc->slice, tc->table, tc->tableSize,
+                                        tsan_lookup, NULL, tsan_noop_slot,
+                                        NULL, NULL);
+      assert(rc == REFMAP_OK);
+    }
+  }
+  return NULL;
+}
+
+static void test_tsan_concurrency(void) {
+  TsanCtx tc;
+  memset(&tc, 0, sizeof(tc));
+  ReferenceMapRun run = {0, 2};
+  ReferenceMapDesc desc = {0, 1, &run, 0, NULL};
+  assert(ReferenceMap_Encode(&desc, tc.table, sizeof(tc.table),
+                             &tc.tableSize) == REFMAP_OK);
+  tc.frame[0] = 0x1000U;
+  tc.frame[1] = 0x2000U;
+  StackFrameSlice_Init(&tc.slice, (uintptr_t)tc.frame, sizeof(tc.frame),
+                       STACK_FRAME_SLICE_FLAG_NONE);
+
+  pthread_t w, r1, r2;
+  assert(pthread_create(&w, NULL, tsan_writer, &tc) == 0);
+  assert(pthread_create(&r1, NULL, tsan_reader, &tc) == 0);
+  assert(pthread_create(&r2, NULL, tsan_reader, &tc) == 0);
+  pthread_join(w, NULL);
+  pthread_join(r1, NULL);
+  pthread_join(r2, NULL);
+}
+#endif
+
 int main(void) {
-  test_empty_map();
-  test_roundtrip_and_negative_gaps();
-  test_compressed_refs();
-  test_error_bounds();
-  test_stack_frame_slice_lifecycle();
-  test_review_edge_cases();
-  test_adversarial_cases();
+  test_empty_and_sentinels();
+  test_offset_zero_valid_and_monotonic_runs();
+  test_compressed_refs_and_derived_rejection();
+  test_multi_object_different_deltas_and_one_past_end();
+  test_disjoint_and_dos_and_canonical();
+#ifdef SFS_TEST_TSAN
+  test_tsan_concurrency();
+#endif
   printf("ALL StackFrameSlice & ReferenceMap tests PASSED\n");
   return 0;
 }

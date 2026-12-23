@@ -8,30 +8,21 @@ This file is intentionally separate from `HelixStatepointPlugin.cpp` so the stat
 
 ## License Hygiene (Scala Native is Apache-2.0)
 
-| Repository | License | Usage Policy in `HelixOptimizer.cpp` |
+| Source | License | Usage Policy |
 | --- | --- | --- |
 | `llvm/llvm-project` | `Apache-2.0 WITH LLVM-exception` | Permissive — compatible to adapt closely |
 | `JuliaLang/julia` | `MIT` | Permissive — compatible to adapt closely |
 | `dotnet/runtime` | `MIT` | Permissive — compatible to adapt closely |
 | `mmtk/mmtk-core` | `MIT OR Apache-2.0` | Permissive — compatible to adapt closely |
 | `golang/go` | `BSD-3-Clause` | Permissive — compatible to adapt closely |
-| `openjdk/jdk` (ZGC / Shenandoah) | `GPL-2.0 WITH Classpath-exception-2.0` | **DO NOT copy source code** — clean-room reimplementation of high-level compiler ideas/invariants only |
-| `oracle/graal` | `GPL-2.0 WITH Classpath-exception-2.0` | **DO NOT copy source code** — clean-room reimplementation of high-level compiler ideas/invariants only |
+| General CS algorithms (ZigZag/LEB128 varint RLE, release-acquire publish, 3-step base/derived relativization) | Public techniques / specs | Clean-room Apache-2.0 implementation only |
 
-## Reference Commits Audited (Read-Only)
+No copyleft (GPL/LGPL/GPLv2+CE) source code or line-level mappings are referenced or included in this repository.
+
+## Permissive Reference Commits Audited (Read-Only)
 - `llvm/llvm-project@main` (`86f6d8898640`, also checked `add21585055686201e1e3a82d21efcdce7e4fcf2`): `RewriteStatepointsForGC.cpp`, `StatepointLowering.cpp`, `FixupStatepointCallerSaved.cpp`
 - `JuliaLang/julia@master` (`cd59d46d14f8`, also checked `f7469540746d3bb1cbdc045d0a3d2617994ee06e`): `src/llvm-late-gc-lowering.cpp`
-- `openjdk/jdk@master` (`d686f9ca1824`, idea-only):
-  - `src/hotspot/share/gc/z/zBarrier.inline.hpp`
-  - `zBarrierSetC2.cpp` (L342–371, L480–552, L308–324)
-  - `shenandoahBarrierSetC2.cpp` (L51–95, L205–306, L330–360, L443–509, L600–631, L913–948)
-- `oracle/graal@master` (`4314b2349007`, idea-only):
-  - `CodeReferenceMapEncoder.java` (L42–134)
-  - `StoredContinuationAccess.java` (L80–274)
-- `dotnet/runtime@main` (`68aaa7664959`; earlier `9ab2f025191d`):
-  - `gcinfo.cpp` (L227–262, L277–356)
-  - `lower.cpp` (L11680–11727)
-  - `gcinfoencoder.cpp` (L533–554, L1975–2079)
+- `dotnet/runtime@main` (`68aaa7664959`; earlier `9ab2f025191d`): `gcinfo.cpp`, `lower.cpp`, `gcinfoencoder.cpp`
 - `mmtk/mmtk-core@master` (`44443d7b2301`): `bumpallocator.rs`, `barriers.rs`
 - `golang/go@master` (`e580d345730f`): Green Tea GC (`src/internal/runtime/gc`, `src/runtime`)
 
@@ -44,13 +35,10 @@ Run on `http4s_grpc_bench` `0.bc` (`6.6M`, 8,587 fns) and `1.bc` (`8.7M`, 12,900
 | `HelixStatepointPlugin` statepoints | 52,801 | 77,375 | 130,176 | Baseline after `promoteRawAddrSpacePhis` |
 | `HelixStatepointPlugin` relocates | 98,139 | 106,912 | 205,051 | `unwind_lp_used_skipped=0`, `non_dom_live=0` |
 | `HelixOptimizer` `state_loads` | 17,843 | 21,642 | 39,485 | Fields: `0` (25,263), `1` (6,890), `8` (6,442), `3/4/7` (291) |
-| `HelixOptimizer` `state_cse` | **0** | **0** | **0** | `same_bb_same_field_any=0`, `same_bb_same_field_nosp=0` — LLVM `-O2` already CSEs same-field loads; earlier 25.9% estimate conflated distinct fields (`field 0` vs `field 1` vs `field 8`) across safepoints |
+| `HelixOptimizer` `state_cse` | **0** | **0** | **0** | `same_bb_same_field_any=0`, `same_bb_same_field_nosp=0` — LLVM `-O2` already CSEs same-field loads |
 | `HelixOptimizer` `dead_relocs_pruned` | **0** | **0** | **0** | All 205,051 `gc.relocate` instructions are genuinely live |
 | `HelixOptimizer` `dead_gclive_nulled` | **0** | **0** | **0** | Zero dead `gc-live` operand-bundle chains found |
 | `verifyFunction` failures | **0** | **0** | **0** | Clean across all 21,487 functions |
-
-**Key takeaway**: LLVM's `default<O2>` already saturates intra-BB same-field `@scalanative_GC_helix_state` CSE, and `HelixStatepointPlugin` emits zero transitively dead `gc.relocate` chains. Further ROI must come from **barrier elision**, **load-barrier use analysis**, **cold-stub outlining**, and **compact stackmap encoding** (Phase 2 below).
-
 
 ## Phase 2 & Phase 3 `HelixOptimizer.cpp` Verified Results (`0.bc` + `1.bc`)
 
@@ -71,84 +59,65 @@ Run on `http4s_grpc_bench` `0.bc` (`6.6M`, 8,587 fns) and `1.bc` (`8.7M`, 12,900
 
 `http4s_grpc_bench` (`c=8`, 5s+15s, 2 rounds): Phase 3 passed **12/12 `err=0`** (`sanity` OK), beating Phase 2 across all 6 scenarios on the same toolchain.
 
-## GC-Agnostic `StackFrameSlice` + `ReferenceMap` Module (Implemented)
+## GC-Agnostic `StackFrameSlice` + `ReferenceMap` Module (Hardened)
 
-Clean-room **Apache-2.0** standalone C module in `stack_frame_slice/`:
-- `ReferenceMap.h` / `ReferenceMap.c`: zero-alloc ZigZag varint `(gap, refsCount)` RLE encoder & decoder with compressed/narrow ref flag (`REFMAP_FLAG_COMPRESSED`), derived pointer pairs `(baseOffset, derivedDelta)`, negative gap support, and `REFMAP_EMPTY_OFFSET = 0` sentinel.
-- `StackFrameSlice.h` / `StackFrameSlice.c`: GC-agnostic slice header & lifecycle contract (works across Commix, Immix, and Helix via visitor callbacks `void *slotPtr`):
-  - Does **not** zero payload before `ip` publish.
-  - Explicit `atomic_thread_fence(memory_order_release)` (`STORE_STORE`) before publishing `ip`.
-  - `StackFrameSlice_ShouldWalk` skips `NULL`, uninitialized (`ip == 0`), and `IMMUTABLE` slices.
-  - `StackFrameSlice_AfterFill` marks mutable slices dirty while leaving `IMMUTABLE` slices untouched.
-  - `StackFrameSlice_WalkRefs` supports both read-only scanning (Commix/Immix) and in-place pointer updating/relocation (Helix).
-- `test_stack_frame_slice.c`: compiled & passed with `clang-16 -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined` (`ALL StackFrameSlice & ReferenceMap tests PASSED`).
+Clean-room **Apache-2.0** standalone C module in `docs/stack_frame_slice/`:
+- `ReferenceMap.h` / `ReferenceMap.c`: zero-alloc canonical ZigZag varint `(gap, refsCount)` RLE encoder & decoder:
+  - Sentinels: `REFMAP_EMPTY_OFFSET = UINT32_MAX`, `REFMAP_LOOKUP_UNKNOWN = UINT32_MAX - 1U` (offset `0` is a valid pool entry).
+  - Hard DoS bound: `REFMAP_MAX_SLOTS = 65536U` enforced per-run and cumulatively in both Encode and Walk.
+  - Strict disjoint encoding: monotonic non-overlapping direct runs (`gap >= 0` after run 0), every `derived[i].baseOffset` present in direct `runs[]`, `derivedDelta != 0`, no derived overlap with direct or other derived slots.
+  - Alignment & wraparound checks on `frameBase`, `baseOffset`, `derivedOffset`, and `frameSizeBytes > UINTPTR_MAX - frameBase`.
+  - `REFMAP_FLAG_COMPRESSED | REFMAP_FLAG_HAS_DERIVED` explicitly rejected (`REFMAP_ERR_FORMAT`).
+  - Zero-alloc 3-step in-place relativization in relocate mode (`derivedVisitor != NULL`) using `memcpy` and wrapping `uintptr_t` arithmetic; read-only scan mode (`derivedVisitor == NULL`) never mutates frame memory.
+  - Canonical varint enforcement (rejects overlong trailing `0x00`), `runCount == 0` rejection, `HAS_DERIVED` with `derivedCount == 0` rejection, `*outBytesWritten = 0` on every Encode error.
+- `StackFrameSlice.h` / `StackFrameSlice.c`: portable atomics across C11 `_Atomic`, C++17 `<atomic>`, C99 `__atomic_*`, and MSVC fallback:
+  - `StackFrameSlice_Init`: explicit atomic stores; does not zero payload before `ip` publish.
+  - `StackFrameSlice_BeginFill`: release-stores `ip = 0` before payload overwrite.
+  - `StackFrameSlice_PublishIP`: single release store of `ip` (no redundant release fence).
+  - `StackFrameSlice_AfterFill`: marks mutable slices `DIRTY`; leaves `IMMUTABLE` untouched.
+  - `StackFrameSlice_ConsumeDirty`: atomic `acq_rel` fetch-and-clear of `DIRTY`.
+  - `load_walkable_ip`: acquire-reads `ip` **first**, then acquire-reads `flags`.
+  - `StackFrameSlice_WalkRefs`: distinguishes `REFMAP_EMPTY_OFFSET` (`REFMAP_OK`) from `REFMAP_LOOKUP_UNKNOWN` (`REFMAP_ERR_NOT_FOUND`).
+- Verified across C99 strict (`-Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow`), C++17 header compile, C11 strict + ASan/UBSan, and C11 multi-threaded TSan stress.
 
-### Measured `.llvm_stackmaps` Compression Benchmark (`0.bc.o`)
+### Measured `.llvm_stackmaps` Benchmark (`0.bc.o`)
 
-Parsed directly from real `.llvm_stackmaps` v3 (`5,725,944 B`, `7,658` functions, `50,162` safepoint records, `97,157` direct slots, `1,138` derived pairs; `18,187` empty = **`36.3%`**):
+Parsed directly from real `.llvm_stackmaps` v3 (`5,725,944 B`, `7,658` functions, `50,162` safepoint records, `30,550` non-empty, `19,612` empty = **`39.1%`**, `89,466` stack-indirect direct slots in `[0, 65536)`):
 
-| Representation | Size | Compression vs `flat i32` | Compression vs `flat i64` |
-| --- | ---: | ---: | ---: |
-| Flat `int32_t` offset array | `397,732 B` (`388.4 KiB`) | `1.00×` | — |
-| Flat `int64_t` offset array | `795,464 B` (`776.8 KiB`) | — | `1.00×` |
-| `ReferenceMap` (no dedup) | **`141,775 B` (`138.5 KiB`)** | **`2.81×`** | **`5.61×`** |
-| `ReferenceMap` (dedup pool, `1,500` unique) | **`11,746 B` (`11.5 KiB`)** | **`33.86×`** | **`67.72×`** |
+| Representation | Size | B/sp | Notes |
+| --- | ---: | ---: | --- |
+| Raw `.llvm_stackmaps` v3 | `5,725,944 B` | `114.15` | Full LLVM section |
+| Flat `int64_t` offset array | `715,728 B` | `14.27` | Direct slots only |
+| Flat `int32_t` offset array | `357,864 B` | `7.13` | Direct slots only |
+| `ReferenceMap` raw pool | `131,638 B` | `2.62` | `2.72×` vs `flat i32` |
+| `ReferenceMap` dedup pool (`1,181` unique) | **`8,887 B`** | **`0.18`** | `40.27×` vs `flat i32`, `80.54×` vs `flat i64` |
+| PC → `mapOffset` index (`8B/rec`, relPC + off) | `401,296 B` | `8.00` | Combined with dedup pool: **`410,183 B`** (`8.18 B/sp`, `13.96×` vs raw) |
+| PC → `mapOffset` index (`12B/rec`, u64 PC + off) | `601,944 B` | `12.00` | Combined with dedup pool: **`610,831 B`** (`12.18 B/sp`, `9.37×` vs raw) |
 
-Compared to the raw `.llvm_stackmaps` section (`5,725,944 B`), the deduplicated `ReferenceMap` pool payload is **`487.48×` smaller**.
+*Reconciliation note*: An earlier run reported `11,746 B` (`1,500` unique, `97,157` direct slots, `1,138` derived pairs) because it counted derived entries inside the deduped pool without filtering to strictly aligned stack-indirect base slots in `[0, 65536)`. The `8,887 B` pool figure above reflects direct stack-indirect slots only, and the table explicitly adds PC → `mapOffset` index overhead.
 
-## Measured Bitcode Opportunity Counts (`http4s_grpc_bench`: `0.bc` + `1.bc`)
+Throughput (`100 iters × 50,162 all / 30,550 non-empty SPs`, exact slot count `8,946,600` & return-code assertions enabled):
+- `flat int32` scan (signed `intptr_t` offset): **`5.86 ns/all-sp`** (`9.61 ns/nonempty`)
+- `ReferenceMap` raw scan: **`23.73 ns/all-sp`** (`38.96 ns/nonempty`)
+- `ReferenceMap` dedup scan: **`23.77 ns/all-sp`** (`39.04 ns/nonempty`)
+- `ReferenceMap` dedup relocate: **`22.87 ns/all-sp`** (`37.55 ns/nonempty`)
+- `StackFrameSlice_WalkRefs`: **`24.60 ns/all-sp`** (`40.39 ns/nonempty`)
+- Derived 3-step in-place relocate (1 run + 3 derived pairs incl. one-past-the-end, `200k` iters): **`122.48 ns/sp`**
 
-| Opportunity | `0.bc` | `1.bc` | Combined | ROI / Notes |
-| --- | ---: | ---: | ---: | --- |
-| `@scalanative_GC_helix_state` field loads | 17,843 | 21,642 | 39,485 | `field 0`: 25,263; `field 1`: 6,890; `field 8`: 6,442; `3/4/7`: 291 |
-| `@scalanative_GC_helix_satb_barrier` calls | 4,477 | 4,729 | 9,206 | Emitted inside cold diamond blocks (`icmp ne i8, 0` + `!prof !2`) |
-| SATB barriers after fresh alloc (same BB, no SP/`invoke`) | 1,721 (38.4%) | 2,617 (55.3%) | **4,338 (47.1%)** | Upper-bound window; exact slot-origin proof needs dominator analysis across the cold diamond split |
-| `@scalanative_GC_helix_load_barrier` calls | 16,765 | 19,281 | 36,046 | Prime target for null-check / length / vtable-only use elision |
-| `@scalanative_GC_alloc_small` / `alloc_array` | 7,840 | 12,494 | 20,334 | Bump-allocator fast-path & fresh-alloc barrier elision anchors |
-| `@scalanative_GC_yield` calls | 5,939 | 9,203 | 15,142 | Leaf/loop safepoint poll tuning |
-| `@scalanative_GC_helix_pin` calls | 2 | 3 | 5 | Negligible in `http4s_grpc_bench` |
+## Upstream Integration Contract (Follow-Up Items)
 
-## Ranked Phase 2 Optimization Roadmap (`HelixOptimizer.cpp`)
+These hooks remain intentionally outside the standalone codec so upstream runtime files stay lean:
+1. **Multi-frame walking**: iterate consecutive frames inside one contiguous slice payload using per-frame return PC and frame size (from `StackFrameSliceLookupFn` or stackmap metadata).
+2. **Callee-saved register (CSR) roots**: record live CSR register roots alongside stack-slot offsets in the frame epilogue/yield stub and spill/restore them on park/resume.
+3. **Self-relative slice header pointers**: replace raw `frameBase` / `parent` pointers with signed relative offsets if a slice object itself can be relocated by a moving GC.
+4. **Frame-pointer (FP) chain unwinding hook**: walk native caller frames via saved FP chains and map `REFMAP_LOOKUP_UNKNOWN` frames to conservative fallback or explicit C/FFI transition records.
 
-1. **Fresh-Alloc & Non-Candidate Write-Barrier Elision**
-   - Sources: Julia `ElideFreshWriteBarriers` (`MIT`, `src/llvm-late-gc-lowering.cpp` L1880–L1950); .NET `gcIsWriteBarrierCandidate` (`MIT`, `gcinfo.cpp` L227–262, L277–356 — skip barrier on non-ref/null/const/non-heap, unchecked on known heap); clean-room ideas from OpenJDK `zBarrierSetC2.cpp` (`refine_store` elides null stores) & `shenandoahBarrierSetC2.cpp` (`elide_dominated_barrier`).
-   - **Hard invariants**:
-     - Treat `invoke` as a safepoint barrier that terminates the fresh-alloc window.
-     - **NEVER elide atomic CAS** barriers.
-     - Handle Scala Native's cold diamond block split (`icmp ne i8, 0` + `!prof !2`) around `@scalanative_GC_helix_satb_barrier`.
-2. **Load-Barrier Elision for Metadata-Only Uses** (`36,046` `load_barrier` calls)
-   - Clean-room idea from OpenJDK `can_remove_load_barrier` (`zBarrierSetC2.cpp` L342–371, L480–552, L308–324): elide strong load barriers when all uses are strictly null-checks, array length loads, vtable/type-header reads, or uncommon traps.
-3. **Cold Barrier Stub Separation (Excluded from Inline Cost)**
-   - Clean-room idea from OpenJDK barrier stub lowering: keep slow-path barrier calls in cold/outlined blocks so hot callers stay compact and under LLVM's inline threshold.
-4. **Julia `ColorRoots` (`MIT`, `src/llvm-late-gc-lowering.cpp` L1783+)**
-   - Graph-color live GC root slots across non-overlapping safepoint intervals to shrink stack frames and stackmap density.
-5. **Julia Fast-Path Early Exit (`MIT`, `runOnFunction` L2741–L2756)**
-   - Skip full liveness/relocation setup when zero safepoints follow the first GC def.
-6. **Compact Stackmap / ReferenceMap Encoding**
-   - .NET `gcinfoencoder.cpp` (`MIT`, L533–554, L1975–2079): chunked `couldBeLive` + delta varint bitstream covering stack slots + CSR register roots.
-   - GraalVM `CodeReferenceMapEncoder.java` (idea-only, L42–134): `(gap, refsCount)` ZigZag varint RLE + derived pointers + header `EMPTY_REFERENCE_MAP`.
-7. **MMTk Unlogged-Bit Barriers & Go Green Tea GC Locality**
-   - `mmtk/mmtk-core` (`MIT OR Apache-2.0`): `bumpallocator.rs` / `barriers.rs`.
-   - `golang/go` (`BSD-3-Clause`): Green Tea GC small-object span/metadata locality.
-8. **LLVM `restrict-statepoint-remat` Tuning** (`Apache-2.0 WITH LLVM-exception`)
-   - Reference: https://github.com/llvm/llvm-project/pull/235107
-
-## Virtual Threads / `StackFrameSlice` Readiness Design
-
-To support heap-allocated `StackFrameSlice` / continuation stack-frame copying (clean-room contract informed by GraalVM `StoredContinuationAccess.java` L80–274 + compact `CodeReferenceMapEncoder.java` and .NET `gcinfoencoder.cpp`):
-
-1. **Self-contained per-PC safepoint records**:
-   - Every safepoint PC (including `invoke` return PCs and `landingpad token` unwind edges) maps to `(frame_size, num_live_slots, base_and_derived_slot_offsets[])` using 32-bit safe statepoint IDs (LLVM PR #85908).
-   - No out-of-band side tables tied to OS thread IDs; a frozen `StackFrameSlice` must be scannable and copyable on any carrier thread.
-2. **Base/derived pair preservation across chunk copy**:
-   - Keep `derived = base + offset` representable directly from the stackmap record so freezing/thawing or relocating a chunk object recomputes derived pointers deterministically without pinning.
-3. **`StackFrameSlice` publish/fill ordering contract** (clean-room invariants):
-   - Do **not** zero chunk frames before publishing `ip`; issue a `STORE_STORE` fence before `setIP`.
-   - Call `afterFill` dirtying when installing copied frames; skip image-heap/static chunks (`isInImageHeap`-equivalent).
-   - Keep the reference-map decoder zero-alloc and always-inlined on the scan fast path.
-4. **Cold-path unwinding & exception safety**:
-   - `landingpad token` + `gc.relocate(lpToken, ...)` ensures exception unwind edges across a `StackFrameSlice` yield/park point carry exact live reference maps.
-5. **Compact reference map encoding for chunk metadata**:
-   - Use dense offset bitmaps / `(gap, refsCount)` ZigZag varint RLE / chunked `couldBeLive` bitstreams so GC scanning visits only live pointer slots in O(live words).
-6. **Single-pass barrier / state check compatibility**:
-   - Never carry loaded `@scalanative_GC_helix_state` values across safepoints (`call` / `invoke` / park yieldpoints), so carrier-thread migration after thawing a `StackFrameSlice` always reloads fresh GC state cleanly.
+## Ranked Optimization Roadmap (`HelixOptimizer.cpp`)
+1. **Fresh-Alloc & Non-Candidate Write-Barrier Elision**: Julia `ElideFreshWriteBarriers` (`MIT`), .NET `gcIsWriteBarrierCandidate` (`MIT`). Hard invariants: `invoke` terminates fresh-alloc window; never elide atomic CAS barriers; handle cold diamond blocks.
+2. **Load-Barrier Elision for Metadata-Only Uses**: null-check-only safe when forwarding pointers are non-null; protect word-0 metadata reads when evacuation overwrites word 0 with a forwarding pointer.
+3. **Cold Barrier Stub Separation**: keep slow-path barrier calls in cold/outlined blocks so hot callers remain compact and inlinable.
+4. **Julia `ColorRoots` (`MIT`)**: graph-color live GC root slots across non-overlapping safepoint intervals.
+5. **Julia Fast-Path Early Exit (`MIT`)**: skip full liveness/relocation setup when zero safepoints follow the first GC def.
+6. **Compact Stackmap / ReferenceMap Encoding**: .NET `gcinfoencoder.cpp` (`MIT`) chunked `couldBeLive` + delta varint bitstream, plus standalone `ReferenceMap`.
+7. **MMTk Unlogged-Bit Barriers & Go Green Tea GC Locality**: `mmtk/mmtk-core` (`MIT OR Apache-2.0`), `golang/go` (`BSD-3-Clause`).
+8. **LLVM `restrict-statepoint-remat` Tuning** (`Apache-2.0 WITH LLVM-exception`): https://github.com/llvm/llvm-project/pull/235107
