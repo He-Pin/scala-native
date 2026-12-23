@@ -58,8 +58,9 @@ private[scalanative] object NativeLib {
      * compared against what this library was last compiled with rather
      * than against the user config hash.
      */
+    val helixCacheKey = LLVM.helixCompileCacheKey(projConfig)
     val configHash =
-      (projConfig.compilerConfig, perFileOptions.map(_.rule)).##.toString()
+      (projConfig.compilerConfig, perFileOptions.map(_.rule), helixCacheKey).##.toString()
     val configHashPath = destPath.resolve(compileConfigHashFile)
     val configChanged =
       IO.readFully(configHashPath).forall(_.trim() != configHash)
@@ -71,13 +72,27 @@ private[scalanative] object NativeLib {
     /* Wait for every compilation, even after one has failed, so that no
      * object is still being written once the result is reported.
      */
-    val compilations = paths.map { path =>
+    val libCompilations = paths.map { path =>
       val fileOptions =
         PerFileOptions.optionsFor(perFileOptions, nativeCodePath, path)
       LLVM
         .compile(projConfig, analysis, path, configChanged, fileOptions)
         .transform(Success(_))
     }
+    val sfv2Compilations =
+      if (descriptor.exists(_.gcProject) && LLVM.isHelixStackFrameV2Enabled(projConfig)) {
+        val sfsDir = LLVM.resolveStackFrameV2Dir(projConfig)
+        val sfsObjDir = destPath.resolve("helix-stackframe-v2")
+        Files.createDirectories(sfsObjDir)
+        LLVM.stackFrameV2Sources.map { rel =>
+          val srcPath = sfsDir.resolve(rel)
+          val objPath = sfsObjDir.resolve(rel.replace('/', '_') + LLVM.oExt)
+          LLVM
+            .compileTo(projConfig, analysis, srcPath, objPath, configChanged, Nil)
+            .transform(Success(_))
+        }
+      } else Nil
+    val compilations = libCompilations ++ sfv2Compilations
     Future.sequence(compilations).map { results =>
       val objects = results.map(_.get)
       if (configChanged) IO.write(configHashPath, configHash)

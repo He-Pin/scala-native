@@ -282,6 +282,7 @@ object Build {
       nir.Versions.current,
       config,
       GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
+      LLVM.helixCompileCacheKey(config),
       Discover.compactUnwindOptOut,
       scalanative.codegen.ClassReference.switches,
       scalanative.codegen.CompressedReferences.switches,
@@ -352,6 +353,7 @@ object Build {
     nir.Versions.current,
     config.compilerConfig,
     GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
+    LLVM.helixCompileCacheKey(config),
     Discover.compactUnwindOptOut,
     scalanative.codegen.ClassReference.switches,
     scalanative.codegen.CompressedReferences.switches

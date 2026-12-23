@@ -1266,6 +1266,11 @@ static StackFrameLookupStatus lookup_with_transition_fallback(
   return SFS_LOOKUP_UNKNOWN;
 }
 
+/* TODO(StackMapAdapter): Improve lookup hot-path cache locality.
+ * Consider adding a small per-thread direct-mapped PC cache in front of the
+ * open-addressed hash table probe (and binary-search fallback) to reduce
+ * cache-line misses on repeated safepoint lookups.
+ */
 StackFrameLookupStatus StackMapV2_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
                                          void *lookupCtx) {

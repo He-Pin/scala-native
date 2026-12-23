@@ -73,30 +73,188 @@ private[scalanative] object LLVM {
     implicit val _config: Config = config
     implicit val _analysis: ReachabilityAnalysis.Result = analysis
 
-    val inpath = path.abs
-    val outpath = inpath + oExt
-    val objPath = Paths.get(outpath)
-    // compile if out of date or no object file
-    if (needsCompiling(path, objPath, configChanged))
-      compileFile(path, objPath, fileOptions)
+    val objPath = Paths.get(path.abs + oExt)
+    compileTo(config, analysis, path, objPath, configChanged, fileOptions)
+  }
+
+  /** Compile a single source file to an explicit output object path. */
+  private[build] def compileTo(
+      config: Config,
+      analysis: ReachabilityAnalysis.Result,
+      srcPath: Path,
+      objPath: Path,
+      configChanged: Boolean,
+      fileOptions: Seq[String]
+  )(implicit
+      ec: ExecutionContext
+  ): Future[Path] = {
+    implicit val _config: Config = config
+    implicit val _analysis: ReachabilityAnalysis.Result = analysis
+
+    if (needsCompiling(srcPath, objPath, configChanged))
+      compileFile(srcPath, objPath, fileOptions)
     else Future.successful(objPath)
   }
 
+  private[build] val stackFrameV2RelDir: Path =
+    Paths.get("docs", "stack_frame_slice")
+
+  private[build] val stackFrameV2Sources: Seq[String] = Seq(
+    "ReferenceMap.c",
+    "StackFrameSlice.c",
+    "StackMapAdapter.c",
+    "cfi_csr_extractor/CfiCsrExtractor.c",
+    "delimcc_shims/HelixDelimccOneshot.c",
+    "delimcc_shims/HelixDelimccMultishot.c"
+  )
+
+  private def isTruthyEnv(value: String): Boolean = {
+    val trimmed = value.trim
+    trimmed == "1" || trimmed.equalsIgnoreCase("true")
+  }
+
+  private def isHelixPostOptStatepointEnabled(
+      config: Config,
+      env: String => Option[String]
+  ): Boolean =
+    config.gc == GC.helix && env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv)
+
   private def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
+    isHelixPostOptStatepointEnabled(config, sys.env.get)
+
+  private def isHelixDirectStatepointEnabled(
+      config: Config,
+      env: String => Option[String]
+  ): Boolean =
     config.gc == GC.helix &&
-      sys.env.get("GC_HELIX_POST_OPT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true"))
+      (env("GC_HELIX_DIRECT_SP").exists(isTruthyEnv) ||
+        env("SCALANATIVE_HELIX_DIRECT_SP").exists(isTruthyEnv))
 
   private def isHelixDirectStatepointEnabled(implicit config: Config): Boolean =
+    isHelixDirectStatepointEnabled(config, sys.env.get)
+
+  private def isHelixStatepointEnabled(
+      config: Config,
+      env: String => Option[String]
+  ): Boolean =
     config.gc == GC.helix &&
-      (sys.env.get("GC_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")) ||
-        sys.env.get("SCALANATIVE_HELIX_DIRECT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true")))
+      (isHelixDirectStatepointEnabled(config, env) ||
+        isHelixPostOptStatepointEnabled(config, env) ||
+        env("GC_HELIX_STATEPOINT").exists(isTruthyEnv))
 
   private def isHelixStatepointEnabled(implicit config: Config): Boolean =
-    config.gc == GC.helix &&
-      (isHelixDirectStatepointEnabled || isHelixPostOptStatepointEnabled ||
-        sys.env.get("GC_HELIX_STATEPOINT").exists(v =>
-          v == "1" || v.equalsIgnoreCase("true")
-        ))
+    isHelixStatepointEnabled(config, sys.env.get)
+
+  private[build] def isHelixStackFrameV2Enabled(
+      config: Config,
+      env: String => Option[String]
+  ): Boolean = {
+    if (!env("GC_HELIX_STACKFRAME_V2").exists(isTruthyEnv)) false
+    else {
+      if (config.gc != GC.helix) {
+        throw new BuildException(
+          s"GC_HELIX_STACKFRAME_V2=1 requires GC.helix (got ${config.gc})"
+        )
+      }
+      if (!isHelixStatepointEnabled(config, env)) {
+        throw new BuildException(
+          "GC_HELIX_STACKFRAME_V2=1 requires Helix statepoints enabled " +
+            "(GC_HELIX_STATEPOINT=1, GC_HELIX_DIRECT_SP=1, or GC_HELIX_POST_OPT_SP=1)"
+        )
+      }
+      val supportedTarget =
+        !config.targetsWindows &&
+          !config.compilerConfig.is32BitPlatform &&
+          (config.targetsX86_64 || config.targetsAarch64)
+      if (!supportedTarget) {
+        throw new BuildException(
+          "GC_HELIX_STACKFRAME_V2=1 is only supported on 64-bit Unix x86_64/AArch64 targets"
+        )
+      }
+      true
+    }
+  }
+
+  private[build] def isHelixStackFrameV2Enabled(implicit config: Config): Boolean =
+    isHelixStackFrameV2Enabled(config, sys.env.get)
+
+  private[build] def stackFrameV2IncludeDirs(sfsDir: Path): Seq[Path] = Seq(
+    sfsDir,
+    sfsDir.resolve("cfi_csr_extractor"),
+    sfsDir.resolve("delimcc_shims")
+  )
+
+  private[build] def resolveStackFrameV2Dir(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Path = {
+    val candidate = env("SCALANATIVE_HELIX_STACKFRAME_V2_DIR")
+      .map(_.trim)
+      .filter(_.nonEmpty) match {
+      case Some(explicit) =>
+        val p = Paths.get(explicit)
+        (if (p.isAbsolute) p else config.baseDir.resolve(p)).normalize()
+      case None =>
+        val startDirs = Seq(
+          Option(config.baseDir),
+          sys.props.get("user.dir").map(Paths.get(_))
+        ).flatten.distinct
+        startDirs.iterator
+          .flatMap { start =>
+            Iterator
+              .iterate(start.toAbsolutePath.normalize())(_.getParent)
+              .takeWhile(_ != null)
+              .map(_.resolve(stackFrameV2RelDir))
+          }
+          .find(dir => Files.isDirectory(dir))
+          .getOrElse(
+            throw new BuildException(
+              "GC_HELIX_STACKFRAME_V2=1 could not locate docs/stack_frame_slice/. " +
+                "Set SCALANATIVE_HELIX_STACKFRAME_V2_DIR to the directory containing " +
+                "StackFrameSlice.c, ReferenceMap.c, and StackMapAdapter.c."
+            )
+          )
+    }
+    val missing = stackFrameV2Sources.filterNot(rel =>
+      Files.isRegularFile(candidate.resolve(rel))
+    )
+    if (missing.nonEmpty) {
+      throw new BuildException(
+        s"GC_HELIX_STACKFRAME_V2=1 directory '$candidate' is missing required source file(s): " +
+          missing.mkString(", ") +
+          ". Set SCALANATIVE_HELIX_STACKFRAME_V2_DIR to a valid stack_frame_slice directory."
+      )
+    }
+    candidate
+  }
+
+  private[build] def stackFrameV2CompileFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] = {
+    if (!isHelixStackFrameV2Enabled(config, env)) Nil
+    else {
+      val includeFlags =
+        stackFrameV2IncludeDirs(resolveStackFrameV2Dir(config, env))
+          .map(d => s"-I${d.abs}")
+      "-DSCALANATIVE_HELIX_STACKFRAME_V2" +: includeFlags
+    }
+  }
+
+  /** Cache key capturing Helix statepoint and StackFrameV2 env toggles. */
+  private[build] def helixCompileCacheKey(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): (Boolean, Boolean, Boolean, Boolean, Option[String]) = {
+    val postOpt = isHelixPostOptStatepointEnabled(config, env)
+    val direct = isHelixDirectStatepointEnabled(config, env)
+    val sp = isHelixStatepointEnabled(config, env)
+    val sfv2 = isHelixStackFrameV2Enabled(config, env)
+    val sfsDir =
+      if (sfv2) Some(resolveStackFrameV2Dir(config, env).abs)
+      else None
+    (postOpt, direct, sp, sfv2, sfsDir)
+  }
 
   private def compileFile(
       srcPath: Path,
@@ -308,10 +466,18 @@ private[scalanative] object LLVM {
         else Nil
       }
       else if (isCpp) cppOptions(analysis)
-      else if (isHelixPostOptStatepointEnabled) cOptions ++ Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP", "-DSCALANATIVE_HELIX_POST_OPT_SP")
-      else if (helixDirectSpEnabled) cOptions ++ Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP")
-      else if (helixStatepointEnabled) cOptions :+ "-DSCALANATIVE_HELIX_STATEPOINT"
-      else cOptions
+      else {
+        val sfv2Flags = stackFrameV2CompileFlags(config)
+        val spFlags =
+          if (isHelixPostOptStatepointEnabled)
+            Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP", "-DSCALANATIVE_HELIX_POST_OPT_SP")
+          else if (helixDirectSpEnabled)
+            Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP")
+          else if (helixStatepointEnabled)
+            Seq("-DSCALANATIVE_HELIX_STATEPOINT")
+          else Nil
+        cOptions ++ spFlags ++ sfv2Flags
+      }
     }
     val platformFlags = {
       if (config.targetsMsys) msysExtras
