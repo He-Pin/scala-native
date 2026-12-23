@@ -61,6 +61,13 @@ uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
         if (initialCap > 0 && targetBytes > initialCap) {
             targetBytes = initialCap;
         }
+        // Compact <= 16 MB heaps use 128 KB regions (128 regions at 16 MB,
+        // 32-64 regions at 4-8 MB) to halve pin & grouping quantization waste;
+        // >= 32 MB heaps keep >= 256 KB regions to minimize region-loop work.
+        if (maxHeapBytes > ((size_t)16U << 20) &&
+            targetBytes < ((size_t)256U << 10)) {
+            targetBytes = ((size_t)256U << 10);
+        }
     }
 
     uint32_t shift = HELIX_MIN_REGION_SHIFT;
@@ -457,7 +464,10 @@ bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
 // =============================================================================
 // Heap Initialization & Shutdown
 // =============================================================================
-static double parseDoubleEnv(const char *name, double defVal) {
+static double parseDoubleEnvWithFlag(const char *name, double defVal,
+                                     bool *outExplicit) {
+    if (outExplicit != NULL)
+        *outExplicit = false;
     const char *env = getenv(name);
     if (env == NULL || env[0] == '\0')
         return defVal;
@@ -465,7 +475,13 @@ static double parseDoubleEnv(const char *name, double defVal) {
     double v = strtod(env, &end);
     if (end == env || v <= 0.0 || v >= 1.0)
         return defVal;
+    if (outExplicit != NULL)
+        *outExplicit = true;
     return v;
+}
+
+static double parseDoubleEnv(const char *name, double defVal) {
+    return parseDoubleEnvWithFlag(name, defVal, NULL);
 }
 
 static void initRegionDescriptor(HelixHeap *heap, uint32_t i) {
@@ -698,18 +714,18 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         parseDoubleEnv("GC_HELIX_YOUNG_RATIO", HELIX_DEFAULT_YOUNG_RATIO);
     heap->oldTriggerRatio = parseDoubleEnv("GC_HELIX_OLD_TRIGGER_RATIO",
                                            HELIX_DEFAULT_OLD_TRIGGER_RATIO);
-    heap->youngTriggerRatio = parseDoubleEnv("GC_HELIX_YOUNG_TRIGGER_RATIO",
-                                             HELIX_DEFAULT_YOUNG_TRIGGER_RATIO);
-    heap->youngTriggerExplicit =
-        (getenv("GC_HELIX_YOUNG_TRIGGER_RATIO") != NULL);
+    heap->youngTriggerRatio = parseDoubleEnvWithFlag(
+        "GC_HELIX_YOUNG_TRIGGER_RATIO", HELIX_DEFAULT_YOUNG_TRIGGER_RATIO,
+        &heap->youngTriggerExplicit);
     double minYRatio = parseDoubleEnv("GC_HELIX_MIN_YOUNG_RATIO",
                                       HELIX_DEFAULT_MIN_YOUNG_RATIO);
     if (!(minYRatio >= 0.05))
         minYRatio = 0.05;
     if (!(minYRatio <= 0.80))
         minYRatio = 0.80;
-    double maxYRatio = parseDoubleEnv("GC_HELIX_MAX_YOUNG_RATIO",
-                                      HELIX_DEFAULT_MAX_YOUNG_RATIO);
+    double maxYRatio = parseDoubleEnvWithFlag("GC_HELIX_MAX_YOUNG_RATIO",
+                                              HELIX_DEFAULT_MAX_YOUNG_RATIO,
+                                              &heap->maxYoungRatioExplicit);
     if (!(maxYRatio <= 0.85))
         maxYRatio = 0.85;
     if (!(maxYRatio >= minYRatio))
@@ -945,6 +961,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
+    atomic_init(&heap->activeYoungToSpaceReserve, 0U);
     atomic_init(&heap->youngFallbackPromoted, false);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
@@ -1198,6 +1215,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->taskSlicePreempted, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->oldLiveBitmapValid, false,
                           memory_order_relaxed);
@@ -1515,7 +1534,7 @@ retry_alloc_region:
     uint32_t freeCount =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t minFree =
-        allowReserve ? 0U : HelixHeap_MinFreeReserveRegions(heap);
+        allowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
     if (freeCount <= minFree) {
         if (!allowGrow) {
             mutex_unlock(&heap->regionLock);
@@ -1541,7 +1560,7 @@ retry_alloc_region:
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
             waitedForYoung = true;
             mutex_unlock(&heap->regionLock);
-            helix_waitBgProgressSlice(heap, 5000000L);
+            helix_waitBgProgressSlice(heap, 5000000ULL);
             goto retry_alloc_region;
         }
         // Grow directly under regionLock so N concurrent mutators hitting an
@@ -1653,6 +1672,28 @@ HelixRegion *helix_allocRegionImpl(HelixHeap *heap, HelixRegionState newState,
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
                                    uint8_t age, bool allowReserve) {
     return helix_allocRegionImpl(heap, newState, age, allowReserve, true);
+}
+
+bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span) {
+    if (span == 0U || span > heap->maxRegions) {
+        return false;
+    }
+    mutex_lock(&heap->regionLock);
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    bool found = (freeBitmapFindRunLocked(heap, committed, span) != UINT32_MAX);
+    if (!found && committed < heap->maxRegions) {
+        uint32_t trailingFree = 0U;
+        while (trailingFree < committed &&
+               atomic_load_explicit(
+                   &heap->regions[committed - 1U - trailingFree].state,
+                   memory_order_relaxed) == HELIX_REGION_FREE) {
+            trailingFree++;
+        }
+        found = (trailingFree + (heap->maxRegions - committed) >= span);
+    }
+    mutex_unlock(&heap->regionLock);
+    return found;
 }
 
 HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span) {

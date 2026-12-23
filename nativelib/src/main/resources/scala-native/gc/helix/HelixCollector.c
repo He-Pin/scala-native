@@ -309,6 +309,28 @@ helix_evacuateObjectImpl(HelixHeap *heap, Object *obj,
                         }
                     }
                 }
+            } else if (!pointerFree &&
+                       UNLIKELY(atomic_load_explicit(&heap->oldMarkingActive,
+                                                     memory_order_acquire)) &&
+                       (uintptr_t)obj < atomic_load_explicit(
+                                            &heap->regions[srcRegionId].tams,
+                                            memory_order_acquire) &&
+                       UNLIKELY(HelixObject_HasConservativeFields(rtti))) {
+                // Co-running Old Phase 1 Mark: `obj` was pre-TAMS in Young
+                // CSet and moved to post-TAMS Survivor `copy`. Because Young
+                // evacuation Step 2 only scans precise slots (not raw Ptr
+                // fields in `refFieldOffsets` section 2 or ObjectTracer hooks),
+                // enqueue `copy` onto `oldMarkYoungQueue` so OldMark traces
+                // its conservative fields even if a parent slot was already
+                // self-healed to `copy` before OldMark visited it.
+                if (youngCtx != NULL && youngCtx->oldMarkYoungStack != NULL) {
+                    HelixLocalStack_Push(youngCtx->oldMarkYoungStack,
+                                         (void *)copy);
+                } else {
+                    void *item = (void *)copy;
+                    HelixWorkQueue_PushItems(&heap->oldMarkYoungQueue, &item,
+                                             1);
+                }
             }
             if (!pointerFree) {
                 // Enqueue for single-phase young traversal & child reference
@@ -851,7 +873,8 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
 // synchronizer, TLAB-retire, and root-scanner frames.
 static NOINLINE NO_SANITIZE bool
 helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
-                        HelixMutatorGcOp op, bool argBool, uint64_t argU64) {
+                        HelixMutatorGcOp op, bool argBool, uint64_t argU64,
+                        uint32_t argU32) {
     volatile word_t stackTopMark = 0;
     stackTopMark = (word_t)&stackTopMark;
     atomic_store_explicit(&self->gcEntryStackTop, (intptr_t)stackTopMark,
@@ -859,16 +882,16 @@ helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
     bool res = false;
     switch (op) {
     case HELIX_GC_OP_YOUNG:
-        res = helix_collectYoungImpl(heap, true, argU64);
+        res = helix_collectYoungImpl(heap, true, argU64, argBool);
         break;
     case HELIX_GC_OP_OLD:
-        res = helix_collectOldImpl(heap, true, argU64);
+        res = helix_collectOldImpl(heap, true, argU64, argBool);
         break;
     case HELIX_GC_OP_FULL:
         res = helix_collectFullSTWImpl(heap, true, argBool);
         break;
     case HELIX_GC_OP_FULL_OOM:
-        res = helix_collectFullSTWOnOOMImpl(heap, argU64);
+        res = helix_collectFullSTWOnOOMImpl(heap, argU64, argU32);
         break;
     }
     atomic_store_explicit(&self->gcEntryStackTop, 0, memory_order_release);
@@ -881,25 +904,26 @@ helixEnterMutatorGcBody(MutatorThread *self, HelixHeap *heap,
 // `stackTopMark`. Clearing `gcEntryRegisters` after Level 2 returns both
 // prevents sibling/tail-call optimization and scrubs stale register words.
 static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
-                                         bool argBool, uint64_t argU64) {
+                                         bool argBool, uint64_t argU64,
+                                         uint32_t argU32) {
     MutatorThread *self = currentMutatorThread;
     if (self == NULL || atomic_load_explicit(&self->gcEntryStackTop,
                                              memory_order_relaxed) != 0) {
         switch (op) {
         case HELIX_GC_OP_YOUNG:
-            return helix_collectYoungImpl(heap, self != NULL, argU64);
+            return helix_collectYoungImpl(heap, self != NULL, argU64, argBool);
         case HELIX_GC_OP_OLD:
-            return helix_collectOldImpl(heap, self != NULL, argU64);
+            return helix_collectOldImpl(heap, self != NULL, argU64, argBool);
         case HELIX_GC_OP_FULL:
             return helix_collectFullSTWImpl(heap, self != NULL, argBool);
         case HELIX_GC_OP_FULL_OOM:
-            return helix_collectFullSTWOnOOMImpl(heap, argU64);
+            return helix_collectFullSTWOnOOMImpl(heap, argU64, argU32);
         }
         return false;
     }
     SpillCalleeSavedRegisters();
     RegistersCapture(self->gcEntryRegisters);
-    bool res = helixEnterMutatorGcBody(self, heap, op, argBool, argU64);
+    bool res = helixEnterMutatorGcBody(self, heap, op, argBool, argU64, argU32);
     memset(&self->gcEntryRegisters, 0, sizeof(self->gcEntryRegisters));
     return res;
 }
@@ -907,45 +931,60 @@ static NOINLINE bool helixRunAsMutatorGc(HelixHeap *heap, HelixMutatorGcOp op,
 bool HelixCollector_CollectYoungIfNoFull(HelixHeap *heap, bool callerIsMutator,
                                          uint64_t expectedFullGcCount) {
     if (callerIsMutator) {
-        return helixRunAsMutatorGc(heap, HELIX_GC_OP_YOUNG, false,
-                                   expectedFullGcCount);
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_YOUNG, true,
+                                   expectedFullGcCount, 0U);
     }
-    return helix_collectYoungImpl(heap, false, expectedFullGcCount);
+    return helix_collectYoungImpl(heap, false, expectedFullGcCount, false);
 }
 
 bool HelixCollector_CollectYoung(HelixHeap *heap, bool callerIsMutator) {
     uint64_t seenFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-    return HelixCollector_CollectYoungIfNoFull(heap, callerIsMutator, seenFull);
+    if (callerIsMutator) {
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_YOUNG, false, seenFull,
+                                   0U);
+    }
+    return helix_collectYoungImpl(heap, false, seenFull, false);
 }
 
 bool HelixCollector_CollectOldIfNoFull(HelixHeap *heap, bool callerIsMutator,
                                        uint64_t expectedFullGcCount) {
     if (callerIsMutator) {
-        return helixRunAsMutatorGc(heap, HELIX_GC_OP_OLD, false,
-                                   expectedFullGcCount);
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_OLD, true,
+                                   expectedFullGcCount, 0U);
     }
-    return helix_collectOldImpl(heap, false, expectedFullGcCount);
+    return helix_collectOldImpl(heap, false, expectedFullGcCount, false);
 }
 
 bool HelixCollector_CollectOld(HelixHeap *heap, bool callerIsMutator) {
     uint64_t seenFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
-    return HelixCollector_CollectOldIfNoFull(heap, callerIsMutator, seenFull);
+    if (callerIsMutator) {
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_OLD, false, seenFull, 0U);
+    }
+    return helix_collectOldImpl(heap, false, seenFull, false);
 }
 
 bool HelixCollector_CollectFullSTW(HelixHeap *heap, bool callerIsMutator,
                                    bool clearSoftRefs) {
     if (callerIsMutator) {
-        return helixRunAsMutatorGc(heap, HELIX_GC_OP_FULL, clearSoftRefs, 0ULL);
+        return helixRunAsMutatorGc(heap, HELIX_GC_OP_FULL, clearSoftRefs, 0ULL,
+                                   0U);
     }
     return helix_collectFullSTWImpl(heap, false, clearSoftRefs);
 }
 
+bool HelixCollector_CollectFullSTWOnOOMForSpan(HelixHeap *heap,
+                                               uint64_t expectedFullGcCount,
+                                               uint32_t minRegionsNeeded) {
+    return helixRunAsMutatorGc(heap, HELIX_GC_OP_FULL_OOM, true,
+                               expectedFullGcCount, minRegionsNeeded);
+}
+
 bool HelixCollector_CollectFullSTWOnOOM(HelixHeap *heap,
                                         uint64_t expectedFullGcCount) {
-    return helixRunAsMutatorGc(heap, HELIX_GC_OP_FULL_OOM, true,
-                               expectedFullGcCount);
+    return HelixCollector_CollectFullSTWOnOOMForSpan(heap, expectedFullGcCount,
+                                                     1U);
 }
 
 // =============================================================================
@@ -1024,10 +1063,17 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    // Early async pre-warm: once allocations span >= 2 regions (well ahead of
-    // youngTriggerRatio), start the background coordinator so cardSnapshot and
-    // normal GC workers are already warm before GC #1 triggers.
-    if (UNLIKELY((youngR + oldR >= 2U ||
+    // Early async pre-warm: once allocations cross ~12.5% of initial committed
+    // heap (clamped to [2, 8] regions — well ahead of youngTriggerRatio while
+    // keeping tiny short-lived zero-GC CLIs completely single-threaded with
+    // zero pthread_create/mmap startup tax), start the background coordinator
+    // so cardSnapshot and normal GC workers are already warm before GC #1.
+    uint32_t preWarmThreshold = committed >> 3;
+    if (preWarmThreshold < 2U)
+        preWarmThreshold = 2U;
+    if (preWarmThreshold > 8U)
+        preWarmThreshold = 8U;
+    if (UNLIKELY((youngR + oldR >= preWarmThreshold ||
                   atomic_load_explicit(&heap->periodicGcIntervalNs,
                                        memory_order_relaxed) > 0ULL) &&
                  atomic_load_explicit(&heap->bgInitState,

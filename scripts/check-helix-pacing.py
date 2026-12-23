@@ -128,6 +128,7 @@ class HelixHeapPacingSim:
     min_young_ratio: float = HELIX_DEFAULT_MIN_YOUNG_RATIO
     max_young_ratio: float = HELIX_DEFAULT_MAX_YOUNG_RATIO
     young_trigger_explicit: bool = False
+    max_young_ratio_explicit: bool = False
     live_threshold: float = HELIX_DEFAULT_LIVE_THRESHOLD
     young_ratio: float = HELIX_DEFAULT_YOUNG_RATIO
     max_groups: int = HELIX_MAX_GROUPS
@@ -369,33 +370,51 @@ class HelixHeapPacingSim:
                 target_young_r = 8
             return evacuable_young_r >= target_young_r
 
-        min_young_r = max(int(avail_r * self.min_young_ratio), 4)
-        if young_r < min_young_r:
-            return False
-        max_young_r = int(avail_r * self.max_young_ratio)
-        if max_young_r >= 8 and young_r >= max_young_r:
-            return True
-
         ewma_surv = self.young_survival_permille / 1000.0
         peak_surv = self.young_survival_peak_permille / 1000.0
         raw_surv = max(ewma_surv, peak_surv)
+
+        evac_avail_r = evacuable_young_r + free_r
+        min_young_r = max(int(evac_avail_r * self.min_young_ratio), 4)
+        if evacuable_young_r < min_young_r:
+            return False
+        ephemeral_steady = (ewma_surv < 0.20) and (peak_surv < 0.35)
+        eff_max_young_ratio = self.max_young_ratio
+        if (
+            not self.max_young_ratio_explicit
+            and ephemeral_steady
+            and eff_max_young_ratio == HELIX_DEFAULT_MAX_YOUNG_RATIO
+        ):
+            eff_max_young_ratio = 0.55
+        max_young_r = int(evac_avail_r * eff_max_young_ratio)
+        if max_young_r >= 8 and evacuable_young_r >= max_young_r:
+            return True
+
         spike_factor = 1.25 if raw_surv >= 0.35 else 2.0
         est_surv = min(max(raw_surv * spike_factor, 0.05), 1.0)
 
         reg_size = float(self.region_size)
-        young_bytes = young_r * reg_size
-        avail_bytes = avail_r * reg_size
+        young_bytes = evacuable_young_r * reg_size
+        avail_bytes = evac_avail_r * reg_size
+        total_free_bytes = free_r * reg_size
         usable_free_bytes = (free_r - reserve_r) * reg_size if free_r > reserve_r else 0.0
 
         est_to_space = max(young_bytes * est_surv, reg_size)
-        est_gc_ns = max(self.estimated_young_gc_ns, self.max_recent_young_gc_ns)
+        est_gc_ns = (
+            self.estimated_young_gc_ns
+            if ephemeral_steady
+            else max(self.estimated_young_gc_ns, self.max_recent_young_gc_ns)
+        )
+        mutator_cap_frac = 0.25 if ephemeral_steady else 0.40
         est_mutator_alloc = min(
             float(self.young_alloc_rate_bps) * (est_gc_ns / 1e9) * 1.5,
-            avail_bytes * 0.40,
+            avail_bytes * mutator_cap_frac,
         )
         min_headroom = max(avail_bytes * 0.12, 2.0 * reg_size)
         needed_headroom = max(est_mutator_alloc, min_headroom)
-        return (est_to_space + needed_headroom) >= usable_free_bytes
+        return (needed_headroom >= usable_free_bytes) or (
+            (est_to_space + needed_headroom) >= total_free_bytes
+        )
 
     def compute_base_old_trigger_regions(self) -> int:
         """Exact replica of HelixCollector_ComputeBaseOldTriggerRegions (HelixOldEvac.c:645)."""
@@ -602,7 +621,9 @@ class HelixHeapPacingSim:
         if not self.broken_no_pacing_headroom:
             growable_r = max(self.max_regions - self.committed, 0)
             total_free_headroom = self.free_regions + growable_r
-            if total_free_headroom < self.committed:
+            if total_free_headroom == 0:
+                max_young_cset = 0
+            elif total_free_headroom < self.committed:
                 ewma_s = self.young_survival_permille / 1000.0
                 peak_s = self.young_survival_peak_permille / 1000.0
                 est_s = max(ewma_s * 1.5, peak_s)
@@ -612,7 +633,8 @@ class HelixHeapPacingSim:
                 guaranteed = min(total_free_headroom, reserve_r)
                 shared = max(total_free_headroom - reserve_r, 0)
                 to_space_budget = guaranteed + (shared >> 1)
-                max_young_cset = max(int(to_space_budget / est_s), 4)
+                min_cset = 4 if total_free_headroom >= 4 else total_free_headroom
+                max_young_cset = max(int(to_space_budget / est_s), min_cset)
 
         cset_eden = min(total_eden, max_young_cset)
         rem_cset = max(max_young_cset - cset_eden, 0)
@@ -807,7 +829,11 @@ class HelixHeapPacingSim:
         cum_surv = 0
         next_thresh = eff_max_age
         for a in range(1, eff_max_age):
-            cum_surv += self.survivor_age_bytes[a]
+            age_footprint = self.survivor_age_bytes[a]
+            if self.committed < 128 and age_footprint > 0:
+                age_regs = (age_footprint + self.region_size - 1) // self.region_size
+                age_footprint = max(age_footprint, age_regs * self.region_size)
+            cum_surv += age_footprint
             if cum_surv > target_surv_bytes:
                 next_thresh = a
                 break
@@ -1667,6 +1693,7 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
             cores=cores,
             min_young_ratio=min_yr,
             max_young_ratio=max_yr,
+            max_young_ratio_explicit=(max_yr != HELIX_DEFAULT_MAX_YOUNG_RATIO),
         )
         self.active_hum_spans: List[int] = []
         GATE_C_COVERAGE["traces"] += 1

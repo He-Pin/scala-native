@@ -104,6 +104,6 @@ helix_allocRegionImpl(HelixHeap *heap, HelixRegionState newState, uint8_t age,
                       bool allowReserve, bool allowGrow);
 
 // Allocation stall backoff helper (HelixAlloc.c).
-HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, long waitNs);
+HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);
 
 #endif // HELIX_HEAP_INTERNAL_H

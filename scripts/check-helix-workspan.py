@@ -123,7 +123,7 @@ def smt_check_single_gear_counterexample() -> None:
 def smt_verify_two_gear_over_decomposition() -> None:
     """Prove via Z3 UNSAT that Helix Two-Gear (fineBatch=64) NEVER violates
     over-decomposition or empty-skip complexity for ANY adversarial heap topology."""
-    region_sizes_kb = [256, 1024, 4096, 8192, 32768, 131072]  # 256 KB .. 128 MB
+    region_sizes_kb = [128, 256, 1024, 4096, 8192, 32768, 131072]  # 128 KB .. 128 MB
     core_counts = [4, 8, 16, 32, 64]
 
     for reg_kb in region_sizes_kb:
@@ -184,7 +184,7 @@ def smt_verify_two_gear_over_decomposition() -> None:
 
     print(
         f"  [Z3 UNSAT PASS] Verified {len(region_sizes_kb) * len(core_counts)} "
-        f"(regionSize=256KB..128MB x P=4..64) configurations: "
+        f"(regionSize=128KB..128MB x P=4..64) configurations: "
         f"ZERO adversarial topology violates Over-Decomposition S*(4*P)<=W or O(Regions) empty skip."
     )
 

@@ -108,6 +108,18 @@ HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_helix_alloc_immortal(void *info, size_t size) {
+    if (UNLIKELY(size > SIZE_MAX - (HELIX_ALLOC_ALIGNMENT - 1U))) {
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+    }
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    if (UNLIKELY(size < HELIX_ALLOC_ALIGNMENT)) {
+        size = HELIX_ALLOC_ALIGNMENT;
+    }
+    return HelixHeap_AllocImmortal(&helixHeap, (Rtti *)info, size);
+}
+
+HELIX_ALLOC_MAYBE_NOINLINE void *
 scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
     // Only arrays within HELIX_TLAB_MAX_REFILL (64KB) can fit in a TLAB.
     // Guarding length <= 8192 && stride <= 8 avoids 128-bit mul/add overflow

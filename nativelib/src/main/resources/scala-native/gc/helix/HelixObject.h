@@ -193,6 +193,30 @@ static inline bool HelixObject_IsPointerFree(const Rtti *rtti) {
            offsets[1] == LAST_FIELD_OFFSET;
 }
 
+// True iff `rtti` has any conservative raw-pointer fields (`refFieldOffsets`
+// second section) or an ObjectTracer hook that Young GC's precise-only slot
+// scanner does not visit.
+static inline bool HelixObject_HasConservativeFields(const Rtti *rtti) {
+    int32_t flags = rtti->rt.flags;
+    if (UNLIKELY((flags & RTTI_FLAG_HAS_OBJECT_TRACER) != 0)) {
+        return true;
+    }
+    if (flags & RTTI_FLAG_IS_ARRAY) {
+        return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_CONSERVATIVE;
+    }
+    // Scala Native RTTI refFieldOffsets encodes two LAST_FIELD_OFFSET-
+    // terminated sections: [precise refs..., -1, raw conservative ptrs..., -1].
+    const int32_t *offsets = rtti->refFieldOffsets;
+    if (offsets == NULL) {
+        return false;
+    }
+    int i = 0;
+    while (offsets[i] != LAST_FIELD_OFFSET) {
+        i++;
+    }
+    return offsets[i + 1] != LAST_FIELD_OFFSET;
+}
+
 // Check if object requires conservative / ObjectTracer scanning tracked in
 // heap->specialObjects (BlobArrays and virtual-thread SuspendedStacks).
 static inline bool HelixObject_IsSpecialTracked(const Rtti *rtti) {

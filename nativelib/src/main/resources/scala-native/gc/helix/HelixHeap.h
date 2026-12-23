@@ -201,6 +201,7 @@ typedef struct HelixHeap {
     double minYoungRatio;
     double maxYoungRatio;
     bool youngTriggerExplicit;
+    bool maxYoungRatioExplicit;
     bool thpEnabled;
     uint32_t maxGroups;
     uint8_t maxPromotionAge;
@@ -407,6 +408,11 @@ typedef struct HelixHeap {
     // growth outside Young GC so mid-cycle unpins re-probe promptly), plus
     // whether Survivor AllocCopy fell back to Old during the active Young GC.
     _Atomic(uint32_t) lastYoungPinnedRegions;
+    // Dynamic To-Space region reserve published inside Init-Young STW (on
+    // fixed-cap / at-max heaps) and cleared at Finish-Young / Full STW so
+    // concurrent mutators cannot steal the To-Space headroom already committed
+    // to an in-flight Young CSet and trigger evacuation aborts / rescue STWs.
+    _Atomic(uint32_t) activeYoungToSpaceReserve;
     atomic_bool youngFallbackPromoted;
 
     // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
@@ -755,8 +761,15 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
     if (stripes >= HELIX_ACTIVE_REGION_STRIPES)
         return;
     uint32_t committed = HelixHeap_CommittedRegions(heap);
-    uint32_t maxAllowed = (committed >= 128U) ? HELIX_ACTIVE_REGION_STRIPES
-                                              : ((committed >= 64U) ? 2U : 1U);
+    size_t commBytes = (size_t)committed << heap->regionShift;
+    // Keep compact <= 32 MiB heaps strictly single-striped so active Young,
+    // Survivor, and Old copy pools never scatter 4-way partially-filled regions
+    // across small reserve budgets (eliminating To-Space evacAborts on 16-32M);
+    // allow 2 stripes on 64 MiB heaps and full 4-way striping on >= 128 MiB.
+    uint32_t maxAllowed =
+        (commBytes >= ((size_t)128U << 20) && committed >= 128U)
+            ? HELIX_ACTIVE_REGION_STRIPES
+            : ((commBytes > ((size_t)32U << 20) && committed >= 64U) ? 2U : 1U);
     if (stripes >= maxAllowed)
         return;
     uint32_t total = atomic_fetch_add_explicit(&pool->contentionCounter,
@@ -834,6 +847,14 @@ static inline uint32_t HelixHeap_MinFreeReserveRegions(const HelixHeap *heap) {
         heap, HelixHeap_CommittedRegions(heap));
 }
 
+static inline uint32_t
+HelixHeap_EffectiveMutatorMinFree(const HelixHeap *heap) {
+    uint32_t base = HelixHeap_MinFreeReserveRegions(heap);
+    uint32_t youngRes = atomic_load_explicit(&heap->activeYoungToSpaceReserve,
+                                             memory_order_acquire);
+    return youngRes > base ? youngRes : base;
+}
+
 static inline size_t HelixHeap_CommittedCards(const HelixHeap *heap) {
     return ((size_t)HelixHeap_CommittedRegions(heap))
            << (heap->regionShift - HELIX_CARD_SHIFT);
@@ -901,6 +922,7 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap);
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,
                                    uint8_t age, bool allowReserve);
 HelixRegion *HelixHeap_AllocHumongousRegions(HelixHeap *heap, uint32_t span);
+bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span);
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
 void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
@@ -945,6 +967,7 @@ HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen);
 void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
+void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
                            size_t stride, size_t alignedSize);
@@ -1028,6 +1051,33 @@ static inline bool HelixHeap_IsValidObjectStart(HelixHeap *heap,
     if (UNLIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
                  HELIX_BM_FULL)) {
         return HelixHeap_VerifyObjectStartInSlice(heap, rIdx, obj);
+    }
+    return HelixBitmap_Test(&heap->allocBitmap,
+                            HelixHeap_GranuleIndex(heap, addr));
+}
+
+// Fast O(1)-amortized object-start check strictly for retired regions whose
+// slice layout below `addr` is frozen (`addr < r->tams` after Init-Old-Mark
+// STW, or `csetTable[rIdx] != HELIX_CSET_NONE` after Init-Young/Init-Group
+// STW): materializes the local 8 KiB window on first miss instead of repeating
+// O(64 KiB) linear TLAB slice walks on every reference.
+static inline bool HelixHeap_IsValidRetiredObjectStart(HelixHeap *heap,
+                                                       uint32_t rIdx,
+                                                       const Object *obj) {
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        return false;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_HUMONGOUS_CONT) {
+        return false;
+    }
+    if (UNLIKELY(atomic_load_explicit(&r->bitmapState, memory_order_acquire) !=
+                 HELIX_BM_FULL)) {
+        return HelixHeap_VerifyAndMaterializeObjectStartInSlice(heap, rIdx,
+                                                                obj);
     }
     return HelixBitmap_Test(&heap->allocBitmap,
                             HelixHeap_GranuleIndex(heap, addr));

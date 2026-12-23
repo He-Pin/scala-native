@@ -126,10 +126,29 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         if (HelixRegion_IsPinned(r)) {
             continue;
         }
-        size_t liveBytes =
+        size_t preTamsLive =
             atomic_load_explicit(&r->liveBytes, memory_order_acquire);
         uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
         uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
+        // Keep freshly-allocated post-TAMS Old To-Space / pinned regions
+        // currently installed in `activeCopyRegionIds` (preTamsLive == 0 =>
+        // 0% dead pre-TAMS garbage) out of collection groups so promotions and
+        // Phase 4 copies pack densely into 100%-full regions instead of
+        // fragmenting across dozens of 15%-full Old regions on tight heaps.
+        if (preTamsLive == 0U && input->activeCopyRegionIds != NULL &&
+            input->activeCopyRegionCount > 0U) {
+            bool isActiveCopy = false;
+            for (uint32_t ac = 0U; ac < input->activeCopyRegionCount; ac++) {
+                if (input->activeCopyRegionIds[ac] == i) {
+                    isActiveCopy = true;
+                    break;
+                }
+            }
+            if (isActiveCopy) {
+                continue;
+            }
+        }
+        size_t liveBytes = preTamsLive;
         if (top > tams) {
             liveBytes += (size_t)(top - tams);
         }

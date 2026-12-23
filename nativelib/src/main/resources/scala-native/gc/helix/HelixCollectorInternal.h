@@ -104,10 +104,12 @@ typedef struct YoungSlotCtx {
     bool oldGcActive;
     bool oldGroupEvacActive;
     bool oldMarkingActive;
+    bool fromEvacuatedCopy;
     HelixLocalStack *youngStack;
     HelixLocalStack *youngWeakStack;
     HelixYoungWorkerStats *stats;
     HelixLocalStack *oldMarkStack;
+    HelixLocalStack *oldMarkYoungStack;
     HelixLocalStack *oldWeakStack;
     HelixLocalSpanQueue *oldSpanQueue;
     HelixAllocBuffer *youngPlab;
@@ -676,6 +678,7 @@ HELIX_INTERNAL void helix_acquireGcCycleLock(HelixHeap *heap,
                                              bool callerIsMutator);
 HELIX_INTERNAL void helix_waitYoungGcIdle(HelixHeap *heap,
                                           bool callerIsMutator);
+HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);
 HELIX_INTERNAL void helix_recomputeRegionPermanentPinsSTW(HelixHeap *heap,
                                                           HelixRegion *r);
 HELIX_INTERNAL void helix_rescuePinnedCSetRegionsSTW(HelixHeap *heap,
@@ -721,7 +724,8 @@ HELIX_INTERNAL bool helix_collectFullSTWImpl(HelixHeap *heap,
                                              bool callerIsMutator,
                                              bool clearSoftRefs);
 HELIX_INTERNAL bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
-                                                  uint64_t expectedFullGcCount);
+                                                  uint64_t expectedFullGcCount,
+                                                  uint32_t minRegionsNeeded);
 
 // Young GC domain (HelixYoungGC.c).
 HELIX_INTERNAL void helix_workerYoungWeakProc(HelixHeap *heap);
@@ -729,7 +733,8 @@ HELIX_INTERNAL void helix_processYoungWeakSlotsSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerYoungEvac(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_collectYoungImpl(HelixHeap *heap,
                                            bool callerIsMutator,
-                                           uint64_t expectedFullGcCount);
+                                           uint64_t expectedFullGcCount,
+                                           bool deduplicateStall);
 HELIX_INTERNAL bool helix_shouldTriggerYoungGC(const HelixHeap *heap,
                                                uint32_t committed,
                                                uint32_t youngR, uint32_t freeR);
@@ -764,13 +769,15 @@ HELIX_INTERNAL void helix_workerOldBuildRSet(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerOldWeakProc(HelixHeap *heap);
 HELIX_INTERNAL void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap);
-HELIX_INTERNAL void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap);
+HELIX_INTERNAL void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
+                                                       bool forOldGcCompletion);
 HELIX_INTERNAL void helix_workerOldEvacGroup(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap);
 HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap, int workerId);
 HELIX_INTERNAL bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
-                                         uint64_t expectedFullGcCount);
+                                         uint64_t expectedFullGcCount,
+                                         bool deduplicateStall);
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 #endif // HELIX_COLLECTOR_INTERNAL_H

@@ -26,7 +26,7 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 
 ### Layer 3 — Z3 SMT Adversarial Counterexample Search & 6-Topology Simulator
 - **Script**: `scripts/check-helix-workspan.py` (`target/Debug/formal-tools/z3-venv`).
-- **Gate A (SMT)**: Confirms `SAT` counterexample for legacy `cardBatch = cardsPerRegion`; confirms `UNSAT` for Helix Two-Gear (`fineBatch = 64` cards = 32 KiB) across `(regionSize ∈ [256 KB .. 128 MB]) × (P ∈ [4 .. 64])`.
+- **Gate A (SMT)**: Confirms `SAT` counterexample for legacy `cardBatch = cardsPerRegion`; confirms `UNSAT` for Helix Two-Gear (`fineBatch = 64` cards = 32 KiB) across `(regionSize ∈ [128 KB .. 128 MB]) × (P ∈ [4 .. 64])`.
 - **Gate B (6-Topology DES)**: `12GB_16MB_Humongous_Skew`, `128GB_Sparse_Tail_Cluster`, `8GB_Sparse_Old_Fragments`, `64GB_Pinned_Young_Burst`, `12GB_CSet_Interleaved`, `12GB_LAFF_LowAddr_Old` at `P = 8, 16`: asserts `IF <= 1.35`, efficiency `>= 75%`, `empty_dram_reads == 0`, and `fast_skips <= 2 * numRegions`.
 
 ### Layer 4 — Runtime Skew Oracle, Microarchitecture Roofline/MCA & Multi-Config C Tests
@@ -44,7 +44,7 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 
 ### Layer 6 — GenMC RC11 & ARMv8 DPOR Lock-Free Weak-Memory Verification
 - **Runner**: `scripts/check-helix-genmc.sh` (`REQUIRE_GENMC=1` fails closed in CI; auto-detects native `genmc` or Docker `genmc/genmc:latest`; wired as `[4c/5]` of `check-helix-formal.sh`).
-- **9 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
+- **10 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
   1. `span_queue_dpor.c` (Green Tea `spanQueueState` + `liveBitmap` + Dekker re-check)
   2. `two_gear_cursor_dpor.c` (Two-Gear monotonic CAS card cursor)
   3. `bitmap_materialize_dpor.c` (`bitmapState` exclusive materialization)
@@ -54,6 +54,7 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
   7. `chasing_mode_dpor.c` (Multi-mutator `stalledMutators` + `chasingMode` lifecycle)
   8. `emergency_reserve_dpor.c` (Concurrent `RefillEmergencyReserve` CAS vs `BeginEmergencyAllocation`)
   9. `membarrier_handshake_dpor.c` (Asymmetric `Admit` + Linux `MEMBARRIER_CMD_PRIVATE_EXPEDITED` + `IsAtSafepoint`)
+  10. `satb_young_corun_dpor.c` (Co-running Old Phase 1 Mark × Young GC SATB dying-CSet bridge, pre-TAMS pinned-Young marking, and mid-mark forwarding race)
 
 ---
 
@@ -68,7 +69,7 @@ REQUIRE_GENMC=1 ./scripts/check-helix-formal.sh --quick   # fast full-stack gate
 ./scripts/check-helix-pacing.py                           # Layer 5 full 150-trace DES + Hypothesis
 ./scripts/check-helix-roofline.py                         # Layer 4 Roofline + host offsetof isolation
 ./scripts/check-helix-mca.sh                              # Layer 4 SIMD / instruction budget + llvm-mca
-REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh            # Layer 6 all 9 RC11 + ARMv8 DPOR kernels
+REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh            # Layer 6 all 10 RC11 + ARMv8 DPOR kernels
 
 # 2. Host C Unit & Concurrency Test Matrix (default + sanitizers)
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh

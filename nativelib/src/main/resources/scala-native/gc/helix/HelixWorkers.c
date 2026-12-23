@@ -705,25 +705,71 @@ static int clampUsefulThreads(size_t units) {
 static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
                                    size_t workUnits) {
     switch (task) {
-    case HELIX_TASK_OLD_EVAC_GROUP:
-        return clampUsefulThreads(workUnits);
+    case HELIX_TASK_OLD_EVAC_GROUP: {
+        // Each work unit is a 64 KiB chunk: require >= 4 chunks (256 KiB) and
+        // >= 256 KiB of live copy bytes per worker so sparse groups with < 256
+        // KiB of live data run on 1 thread with zero OS wakeup latency, and cap
+        // compact (<= 64 MiB) heaps to 4 homogeneous P-cores.
+        size_t chunkUnits = workUnits > 0U ? ((workUnits + 3U) / 4U) : 1U;
+        size_t units = chunkUnits;
+        int gIdx =
+            atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
+        if (gIdx >= 0 && (uint32_t)gIdx < heap->groupPlan.groupCount) {
+            size_t liveBytes = heap->groupPlan.groups[gIdx].totalLiveBytes;
+            size_t liveUnits =
+                liveBytes > 0U
+                    ? ((liveBytes + (256U * 1024U) - 1U) / (256U * 1024U))
+                    : 1U;
+            if (liveUnits < units) {
+                units = liveUnits;
+            }
+        }
+        int t = clampUsefulThreads(units);
+        size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
+                           << heap->regionShift;
+        if (commBytes <= ((size_t)64U << 20) && t > 4) {
+            t = 4;
+        }
+        return t;
+    }
     case HELIX_TASK_OLD_BUILD_RSET: {
         // Roofline-calibrated BW-bound CRDT scan (4B/card, ~0.24 ms/GB):
         // 16,384 cards (8 MiB heap) per worker, capped at 16 threads where
-        // DRAM bandwidth saturates on 64-core server hardware.
+        // DRAM bandwidth saturates on 64-core server hardware (and <= 4 on
+        // compact <= 64 MiB heaps to avoid heterogeneous E-core skew).
         int t = clampUsefulThreads(
             workUnits > 0U ? ((workUnits + 16383U) / 16384U) : 1U);
+        size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
+                           << heap->regionShift;
+        int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
+        if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
+            t = compactCap;
+        }
         return t > 16 ? 16 : t;
     }
-    case HELIX_TASK_OLD_UPDATE_REFS:
+    case HELIX_TASK_OLD_UPDATE_REFS: {
         // Match Young card-scan 2 MiB/worker (4,096 cards) floor for
-        // latency-bound dirty-card pointer updates.
-        return clampUsefulThreads(workUnits > 0U ? ((workUnits + 4095U) / 4096U)
-                                                 : 1U);
+        // latency-bound dirty-card pointer updates, capped at 2 workers on
+        // <= 32 MiB heaps and 4 homogeneous P-cores on 64 MiB heaps.
+        int t = clampUsefulThreads(
+            workUnits > 0U ? ((workUnits + 4095U) / 4096U) : 1U);
+        size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
+                           << heap->regionShift;
+        int compactCap = (commBytes <= ((size_t)32U << 20)) ? 2 : 4;
+        if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
+            t = compactCap;
+        }
+        return t;
+    }
     case HELIX_TASK_OLD_MERGE_CARDS: {
-        // Roofline-calibrated pure DRAM-bandwidth phase (2B/card SIMD scan):
-        // 32,768 cards (64 KiB read = 16 MiB heap) per worker, capped at 16
-        // threads where DRAM bandwidth saturates on server hardware.
+        // Roofline-calibrated pure DRAM-bandwidth phase (3B/card SIMD scan):
+        // 32,768 cards (16 MiB heap) per worker, capped at 16 threads where
+        // DRAM bandwidth saturates on server hardware. On <= 64 MiB heaps
+        // (<= 131,072 cards = 384 KiB sequential read = ~13 us on 1 core),
+        // stay single-threaded to avoid 25 us condvar wakeup overhead & skew.
+        if (workUnits <= 131072U) {
+            return 1;
+        }
         int t = clampUsefulThreads(
             workUnits > 0U ? ((workUnits + 32767U) / 32768U) : 1U);
         return t > 16 ? 16 : t;
@@ -751,14 +797,43 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_YOUNG_EVAC: {
         // Scale worker count with Young CSet + pinned regions + queued root
         // chunks plus a 2 MiB/worker (4,096 committed cards) floor so
-        // concentrated dirty Humongous arrays fan out across all workers.
+        // concentrated dirty Humongous arrays fan out across all workers, while
+        // keeping zero-survival single-Old-region pure-Eden cycles (e.g. CLI
+        // compute workloads) single-threaded to avoid condvar wakeup latency
+        // and capping compact (<= 64 MiB) heaps to 4 homogeneous P-core workers
+        // so chasing mode never wakes slow E-cores on tiny card sets.
         size_t regionUnits = (size_t)heap->youngEvacWorkUnits;
         size_t qChunks = HelixWorkQueue_ChunkCount(&heap->youngWorkQueue);
         size_t cardUnits = workUnits > 0U ? ((workUnits + 4095U) / 4096U) : 0U;
+        uint64_t yDone =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+        uint64_t ySurv = atomic_load_explicit(&heap->youngSurvivalPermille,
+                                              memory_order_relaxed);
+        uint32_t nonYoungScanR =
+            atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+            atomic_load_explicit(&heap->humongousRegionCount,
+                                 memory_order_relaxed) +
+            atomic_load_explicit(&heap->lastYoungPinnedRegions,
+                                 memory_order_relaxed);
+        if (yDone > 0ULL && ySurv == 0ULL && qChunks == 0U &&
+            nonYoungScanR <= 2U &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed)) {
+            return 1;
+        }
         size_t units = regionUnits + qChunks;
         if (cardUnits > units)
             units = cardUnits;
-        return clampUsefulThreads(units);
+        int t = clampUsefulThreads(units);
+        size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
+                           << heap->regionShift;
+        bool chasingNow =
+            atomic_load_explicit(&heap->chasingMode, memory_order_relaxed);
+        int compactCap =
+            (commBytes <= ((size_t)32U << 20) && !chasingNow) ? 2 : 4;
+        if (commBytes <= ((size_t)64U << 20) && t > compactCap) {
+            t = compactCap;
+        }
+        return t;
     }
     case HELIX_TASK_OLD_MARK:
     case HELIX_TASK_FULL_MARK: {
@@ -771,12 +846,23 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
         // waking 10+ chasing threads on sub-16 MiB heaps where OS condvar
         // wakeup latency exceeds mark work, while saturating all cores on
         // >= 256 MiB server heaps (where a single root chunk fans out into a
-        // large live graph).
+        // large live graph). Cap concurrent OldMark on compact <= 32 MiB heaps
+        // to 2 workers and 64 MiB heaps to 4 P-cores while allowing Full STW
+        // mark to burst all cores.
         size_t commBytes = (size_t)HelixHeap_CommittedRegions(heap)
                            << heap->regionShift;
         size_t markUnits =
             (commBytes + (4U * 1024U * 1024U) - 1U) / (4U * 1024U * 1024U);
-        return clampUsefulThreads(markUnits);
+        int t = clampUsefulThreads(markUnits);
+        bool chasingNow =
+            atomic_load_explicit(&heap->chasingMode, memory_order_relaxed);
+        int compactCap =
+            (commBytes <= ((size_t)32U << 20) && !chasingNow) ? 2 : 4;
+        if (task == HELIX_TASK_OLD_MARK && commBytes <= ((size_t)64U << 20) &&
+            t > compactCap) {
+            t = compactCap;
+        }
+        return t;
     }
     case HELIX_TASK_YOUNG_WEAK_PROC: {
         size_t chunks = HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue);
@@ -850,8 +936,12 @@ static uint64_t helix_minBytesForSkewCheck(const HelixHeap *heap,
                                            HelixWorkerTask task, int workers) {
     uint64_t p = (uint64_t)workers;
     switch (task) {
-    case HELIX_TASK_YOUNG_EVAC:
-        return p * 256ULL * 1024ULL;
+    case HELIX_TASK_YOUNG_EVAC: {
+        size_t halfReg = heap->regionSize >> 1;
+        uint64_t perWorker =
+            halfReg > (256U * 1024U) ? (uint64_t)halfReg : (256ULL * 1024ULL);
+        return p * perWorker;
+    }
     case HELIX_TASK_OLD_MARK:
     case HELIX_TASK_FULL_MARK:
         return p * 32ULL * (uint64_t)HELIX_SPAN_SIZE;

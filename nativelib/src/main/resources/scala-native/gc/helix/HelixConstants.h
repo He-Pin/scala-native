@@ -233,15 +233,17 @@ _Static_assert(
 #define HELIX_CRDT_MAX_REGIONS 65534U
 
 // Region sizing: adaptive power-of-2 default targeting ~2,048 regions across
-// `(minHeap + maxHeap) / 2` (bounded so `minHeap` retains >= 32 regions),
+// `(minHeap + maxHeap) / 2` (bounded so `minHeap >= 8 MB` retains >= 64
+// regions, floored at 128 KB so 4 MB embedded heaps get 32 regions),
 // configurable via GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE
-// (256 KB .. 128 MB). 256 KB minimum keeps metadata small on compact heaps;
+// (128 KB .. 128 MB). Compact <= 16 MB heaps default to 128 KB (128 regions at
+// 16 MB), >= 32 MB heaps keep >= 256 KB via `HelixHeap_ChooseRegionShift`, and
 // 128 MB maximum supports multi-terabyte heaps (exact 16-bit CRDT up to 8 TB
-// and graceful overflow beyond) while bounding STW region loops to O(1).
-#define HELIX_MIN_REGION_SHIFT 18U          // 256 KB
+// and graceful overflow beyond) while keeping region loops bounded.
+#define HELIX_MIN_REGION_SHIFT 17U          // 128 KB
 #define HELIX_MAX_REGION_SHIFT 27U          // 128 MB
 #define HELIX_TARGET_REGION_COUNT_SHIFT 11U // 2,048 target regions
-#define HELIX_MIN_INITIAL_REGIONS_SHIFT 5U  // >= 32 initial regions
+#define HELIX_MIN_INITIAL_REGIONS_SHIFT 6U  // >= 64 initial regions (>= 8 MB)
 #define HELIX_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
 #define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
 

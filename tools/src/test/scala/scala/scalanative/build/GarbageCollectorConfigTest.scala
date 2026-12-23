@@ -627,7 +627,16 @@ class GarbageCollectorConfigTest {
   }
 
   @Test def helixRegionSize(): Unit = {
-    for (size <- Seq(256.kb, 512.kb, 1.mb, 2.mb, 32.mb, 64.mb, 128.mb)) {
+    for (size <- Seq(
+          128.kb,
+          256.kb,
+          512.kb,
+          1.mb,
+          2.mb,
+          32.mb,
+          64.mb,
+          128.mb
+        )) {
       val resolved = resolve(GC.helix)(_.withRegionSize(size))
       assertValid(resolved)
       assertEquals(Some(size), resolved.values.regionSize)
@@ -672,12 +681,12 @@ class GarbageCollectorConfigTest {
 
     // Bounds, power-of-2, and maxHeapSize >= 4 * regionSize validation
     assertIssue(
-      resolve(GC.helix)(_.withRegionSize(128.kb)),
-      "must be between 256k and 128m"
+      resolve(GC.helix)(_.withRegionSize(64.kb)),
+      "must be between 128k and 128m"
     )
     assertIssue(
       resolve(GC.helix)(_.withRegionSize(256.mb)),
-      "must be between 256k and 128m"
+      "must be between 128k and 128m"
     )
     assertIssue(
       resolve(GC.helix)(_.withRegionSize(3.mb)),

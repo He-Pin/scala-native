@@ -67,6 +67,7 @@
 #include "gc/helix/HelixSimd.h"
 #include "gc/helix/HelixSynchronizer.h"
 #include "gc/helix/HelixCollector.h"
+#include "gc/helix/HelixCollectorInternal.h"
 
 // =============================================================================
 // Minimal runtime stubs for standalone C harness
@@ -382,11 +383,6 @@ static NOINLINE void test_crdt(void) {
 // =============================================================================
 // Test 3: Algorithm 1 & 2 Hand-over-Hand Grouping (Paper Section 3.2 & 4.2)
 // =============================================================================
-extern void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap);
-extern bool helix_shouldTriggerYoungGC(const HelixHeap *heap,
-                                       uint32_t committed, uint32_t youngR,
-                                       uint32_t freeR);
-
 static NOINLINE void test_grouping(void) {
     printf(
         "[Test 3] Simulation-based Hand-over-Hand Grouping (Alg 1 & 2)...\n");
@@ -499,7 +495,7 @@ static NOINLINE void test_grouping(void) {
         atomic_init(&mock->oldTriggerMinRegions, 0U);
         atomic_init(&mock->recycledGapBytes, 0U);
         atomic_init(&mock->recycledGapMisses, 0U);
-        helix_updateOldTriggerAfterMajorGC(mock);
+        helix_updateOldTriggerAfterMajorGC(mock, false);
         uint32_t reserveR = HelixHeap_MinFreeReserveRegions(mock);
         assert(reserveR == 128U);
         uint32_t floorR = atomic_load_explicit(&mock->oldTriggerMinRegions,
@@ -565,14 +561,15 @@ static NOINLINE void test_grouping(void) {
         assert(!helix_shouldTriggerYoungGC(mock, 2048U, 99U, 901U));
         assert(!helix_shouldTriggerYoungGC(mock, 2048U, 349U, 651U));
         assert(helix_shouldTriggerYoungGC(mock, 2048U, 350U, 650U));
-        // Custom [0.40, 0.70]: min-1=399 suppressed even under high survival,
-        // max-1=699 suppressed at low survival, max=700 fires exact cap.
-        mock->minYoungRatio = 0.40;
+        // Custom [0.45, 0.70]: min-1=449 suppressed even when high-survival
+        // curve (449+120=569 >= 551) wants to fire; min=450 fires; max-1=699
+        // suppressed at low survival; max=700 fires exact cap.
+        mock->minYoungRatio = 0.45;
         mock->maxYoungRatio = 0.70;
         atomic_store(&mock->youngSurvivalPermille, 900ULL);
         atomic_store(&mock->youngSurvivalPeakPermille, 900ULL);
-        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 399U, 601U));
-        assert(helix_shouldTriggerYoungGC(mock, 2048U, 400U, 600U));
+        assert(!helix_shouldTriggerYoungGC(mock, 2048U, 449U, 551U));
+        assert(helix_shouldTriggerYoungGC(mock, 2048U, 450U, 550U));
         atomic_store(&mock->youngSurvivalPermille, 10ULL);
         atomic_store(&mock->youngSurvivalPeakPermille, 10ULL);
         assert(!helix_shouldTriggerYoungGC(mock, 2048U, 699U, 301U));
@@ -4433,7 +4430,9 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     const size_t GB = (size_t)1024 * MB;
     const size_t TB = (size_t)1024 * GB;
 
-    // 1. Formulaic adaptive region sizing from 32 MB up to 16 TB.
+    // 1. Formulaic adaptive region sizing from 4 MB up to 16 TB.
+    assert(HelixHeap_ChooseRegionShift(4 * MB, 8 * MB, 0) == 17U);     // 128K
+    assert(HelixHeap_ChooseRegionShift(16 * MB, 16 * MB, 0) == 17U);   // 128K
     assert(HelixHeap_ChooseRegionShift(4 * MB, 32 * MB, 0) == 18U);    // 256K
     assert(HelixHeap_ChooseRegionShift(128 * MB, 256 * MB, 0) == 18U); // 256K
     assert(HelixHeap_ChooseRegionShift(256 * MB, 512 * MB, 0) == 18U); // 256K
@@ -4450,14 +4449,15 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     assert(HelixHeap_ChooseRegionShift(4 * TB, 8 * TB, 0) == 27U);     // 128M
     assert(HelixHeap_ChooseRegionShift(8 * TB, 16 * TB, 0) == 27U);    // 128M
 
-    // Small-initial CLI on large-RAM hosts must keep >= 32 initial regions
+    // Small-initial CLI on large-RAM hosts must keep >= 64 initial regions
     // (while respecting 16-bit CRDT region limit on 128G+ hosts).
-    assert(HelixHeap_ChooseRegionShift(32 * MB, 16 * GB, 0) == 20U);  // 1M
-    assert(HelixHeap_ChooseRegionShift(64 * MB, 16 * GB, 0) == 21U);  // 2M
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 16 * GB, 0) == 19U);  // 512K
+    assert(HelixHeap_ChooseRegionShift(64 * MB, 16 * GB, 0) == 20U);  // 1M
     assert(HelixHeap_ChooseRegionShift(32 * MB, 128 * GB, 0) == 22U); // 4M
 
-    // Explicit configured region sizes clamp to [256 KB, 128 MB] powers of 2.
-    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 64 * 1024) == 18U);
+    // Explicit configured region sizes clamp to [128 KB, 128 MB] powers of 2.
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 64 * 1024) == 17U);
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 128 * 1024) == 17U);
     assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 3 * MB) == 22U);
     assert(HelixHeap_ChooseRegionShift(1 * GB, 64 * GB, 32 * MB) == 25U);
     assert(HelixHeap_ChooseRegionShift(1 * GB, 64 * GB, 512 * MB) == 27U);
@@ -5639,8 +5639,13 @@ static NOINLINE uint32_t setupPinnedWeakTarget(_Atomic(uintptr_t) *wrRoot,
 
 static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
     printf("[Regression] Old WeakRef -> pinned Young keeps card dirty...\n");
+    // Hold background GC quiesced across the synthetic `oldGcActive = true`
+    // and unpinned->pinned setup window so an async background Young/Old GC
+    // cannot reclaim `targetR` before `AddPermanentPin` or clear `oldGcActive`
+    // mid-test under ASan/TSan.
     quiesceBgGcBegin();
-    quiesceBgGcEnd();
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
 
     scalanative_GC_add_roots(&tPinnedWrRoot, &tPinnedWrRoot + 1);
     TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
@@ -5653,7 +5658,11 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
     HelixCollector_CollectYoung(&helixHeap, true);
 
     // Allocate a Young target in a separate NOINLINE frame so UBSan/debug
-    // stack spills cannot conservatively pin `targetR` after unpinning.
+    // stack spills cannot conservatively pin `targetR` after unpinning, while
+    // keeping `youngGcBlocked = true` until `AddPermanentPin` is installed so
+    // an async background Young GC cannot reclaim `targetR` pre-pin.
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
     size_t wrCard = 0;
     uint32_t targetR = setupPinnedWeakTarget(&tPinnedWrRoot, &wrCard);
     scrubStackFrame();
@@ -5664,6 +5673,8 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
         atomic_load_explicit(&helixHeap.oldGcActive, memory_order_acquire);
     atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
     HelixRegion_AddPermanentPin(&helixHeap.regions[targetR]);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
     HelixCollector_CollectYoung(&helixHeap, true);
     atomic_store_explicit(&helixHeap.oldGcActive, prevOldActive,
                           memory_order_release);
@@ -5690,6 +5701,9 @@ static NOINLINE void test_old_weakref_to_pinned_young_keeps_card_dirty(void) {
 
     atomic_store(&tPinnedWrRoot, 0);
     scalanative_GC_remove_roots(&tPinnedWrRoot, &tPinnedWrRoot + 1);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    quiesceBgGcEnd();
     printf("  PASS (Old WeakRef card preserved while pinned; cleared after "
            "unpin)\n");
 }
@@ -5862,8 +5876,11 @@ static NOINLINE void test_pointer_free_leaf_bypass(void) {
     HelixHeap_EnsureRegionBitmapMaterialized(&helixHeap, yR);
     uint8_t savedAge =
         atomic_load_explicit(&helixHeap.regions[yR].age, memory_order_relaxed);
-    atomic_store_explicit(&helixHeap.regions[yR].age, HELIX_PROMOTION_AGE - 1U,
-                          memory_order_relaxed);
+    uint8_t curPromoAge = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                               memory_order_acquire);
+    assert(curPromoAge > 0U);
+    atomic_store_explicit(&helixHeap.regions[yR].age,
+                          (uint8_t)(curPromoAge - 1U), memory_order_relaxed);
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[yR],
                           HELIX_CSET_YOUNG, memory_order_release);
     HelixWorkQueue_Clear(&helixHeap.youngWorkQueue);
@@ -7183,29 +7200,41 @@ static void test_striped_active_region_pool_and_anti_orphan_race(void) {
     }
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    // 2. Large-heap auto-fission: grow to >= 64 regions -> expands 1 -> 2;
-    //    grow to 128 regions -> expands 2 -> 4; preferred stripe distributes.
-    if (commNow < 64U) {
-        assert(HelixHeap_TryGrow(&helixHeap, 64U - commNow));
-    }
-    assert(HelixHeap_CommittedRegions(&helixHeap) >= 64U);
-    for (int i = 0; i < 8; i++) {
-        HelixActivePool_NoteContention(&helixHeap, &probePool, 4U);
-    }
-    uint32_t stripesAt64 = atomic_load(&probePool.stripeCount);
-    assert(
-        stripesAt64 == 2U ||
-        (HelixHeap_CommittedRegions(&helixHeap) >= 128U && stripesAt64 == 4U));
-
-    uint32_t curComm2 = HelixHeap_CommittedRegions(&helixHeap);
-    if (curComm2 < 128U) {
-        assert(HelixHeap_TryGrow(&helixHeap, 128U - curComm2));
+    // 2. Size-gated auto-fission:
+    //    - Compact <= 32 MiB heaps (even at 128 regions) stay single-striped
+    //      so active pools never scatter across small reserve budgets.
+    //    - Medium 64 MiB heaps (>= 64 regions) expand 1 -> 2 stripes.
+    //    - Server >= 128 MiB heaps (>= 128 regions) expand 2 -> 4 stripes.
+    if (commNow < 128U) {
+        assert(HelixHeap_TryGrow(&helixHeap, 128U - commNow));
     }
     assert(HelixHeap_CommittedRegions(&helixHeap) == 128U);
     for (int i = 0; i < 8; i++) {
         HelixActivePool_NoteContention(&helixHeap, &probePool, 4U);
     }
+    assert(atomic_load(&probePool.stripeCount) == 1U);
+
+    // Probe 64 MiB (256 x 256 KB) -> 2 stripes, and 128 MiB (512 x 256 KB) ->
+    // 4 stripes without allocating 128 MiB of virtual memory in this 32 MiB
+    // unit-test harness. Reset `probePool` first so prior compact contention
+    // counts cannot bleed across sizes.
+    HelixActivePool_Init(&probePool);
+    HelixHeap *sizedHeap = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+    assert(sizedHeap != NULL);
+    sizedHeap->regionShift = 18U;                    // 256 KB
+    atomic_init(&sizedHeap->committedRegions, 256U); // 64 MiB
+    for (int i = 0; i < 8; i++) {
+        HelixActivePool_NoteContention(sizedHeap, &probePool, 4U);
+    }
+    assert(atomic_load(&probePool.stripeCount) == 2U);
+
+    atomic_store_explicit(&sizedHeap->committedRegions, 512U,
+                          memory_order_release); // 128 MiB
+    for (int i = 0; i < 8; i++) {
+        HelixActivePool_NoteContention(sizedHeap, &probePool, 4U);
+    }
     assert(atomic_load(&probePool.stripeCount) == HELIX_ACTIVE_REGION_STRIPES);
+    free(sizedHeap);
     if (HelixHeap_CurrentCpuId() < 0) {
         uint32_t seenMask = 0U;
         for (uintptr_t salt = 0x10000U; salt < 0x10000U + 64U * 256U;
@@ -8547,7 +8576,10 @@ static NOINLINE void test_worker_slot_skew_oracle_and_cache_line_audit(void) {
     }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (helixHeap.normalGcThreads >= 3) {
-        assert(yWorkers >= 3U);
+        size_t commBytes42 = (size_t)HelixHeap_CommittedRegions(&helixHeap)
+                             << helixHeap.regionShift;
+        uint32_t expectedMinY = (commBytes42 <= ((size_t)32U << 20)) ? 2U : 3U;
+        assert(yWorkers >= expectedMinY);
         assert(omWorkers >= 2U);
     }
 #endif
@@ -10950,8 +10982,501 @@ static void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
            (int)atomic_load(&helixHeap.oldLiveBitmapValid));
 }
 
+// =============================================================================
+// Test 49: Round-2 Co-Running OldMark x YoungGC SATB Bridge (Bug A), Pinned
+//          Young Marking (Bug B), Pre-ResolveForwarded & Mid-Mark Raw-Ptr
+//          Forwarding (Path A / Path B / Bug C), Full-STW free=0 Emergency
+//          Borrow & Iterative Compaction, Immortal Alloc + Barrier, & Compact
+//          1-Stripe Guard
+// =============================================================================
+// NOINLINE setup helper so no raw pointer to `dyingBridge`, `evacParent`, or
+// `rawHolder` remains spilled on Test 49's stack frame when co-running Young
+// GC scans roots.
+static NOINLINE void setupTest49CoRunObjects(
+    _Atomic(uintptr_t) *oldTargetRoot, _Atomic(uintptr_t) *oldPinChildRoot,
+    _Atomic(uintptr_t) *oldRawChildRoot, _Atomic(uintptr_t) *pinnedYoungRoot,
+    _Atomic(uintptr_t) *evacParentRoot, _Atomic(uintptr_t) *rawParentRoot,
+    uintptr_t *outDyingXor, uint32_t *outDyingR, uint32_t *outPinYR,
+    uintptr_t *outOldTargetXor, uintptr_t *outOldPinChildXor,
+    uintptr_t *outOldRawChildXor, uintptr_t *outPinnedYoungXor) {
+    const uintptr_t mask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+    TestNode *oldTarget = (TestNode *)helixLoadRef(oldTargetRoot);
+    TestNode *oldPinChild = (TestNode *)helixLoadRef(oldPinChildRoot);
+    TestNode *oldRawChild = (TestNode *)helixLoadRef(oldRawChildRoot);
+
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *dyingBridge = allocNode(492001ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&dyingBridge->next, oldTarget);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    TestNode *pinnedYoung = allocNode(492002ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&pinnedYoung->next, oldPinChild);
+    scalanative_GC_helix_pin(pinnedYoung);
+    helixStoreRef(pinnedYoungRoot, pinnedYoung);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    TestNode *evacParent = allocNode(492003ULL);
+    helixStoreRef((_Atomic(uintptr_t) *)&evacParent->next, pinnedYoung);
+    helixStoreRef(evacParentRoot, evacParent);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    // Path B setup: pre-TAMS movable Young CSet object carrying a raw pointer
+    // field (`refFieldOffsets` section 2) to a pre-TAMS Old object. When Young
+    // GC evacuates it to post-TAMS Survivor, `evacuateObjectImpl` must enqueue
+    // the Survivor copy onto `oldMarkYoungQueue` so OldMark reaches
+    // `oldRawChild`!
+    TestRawPtrHolder *rawHolder =
+        (TestRawPtrHolder *)scalanative_GC_alloc_small(
+            rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+    assert(rawHolder != NULL);
+    rawHolder->rawPtr = (void *)oldRawChild;
+    TestNode *rawParent = (TestNode *)helixLoadRef(rawParentRoot);
+    helixStoreRef((_Atomic(uintptr_t) *)&rawParent->next, rawHolder);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    uint32_t dyingR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)dyingBridge);
+    uint32_t pinYR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)pinnedYoung);
+    uint32_t evacR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)evacParent);
+    uint32_t rawR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)rawHolder);
+    assert(dyingR != pinYR && evacR != pinYR && rawR != pinYR);
+
+    // Verify `HelixHeap_IsValidRetiredObjectStart` materializes retired Young
+    // slice O(1)-amortized and rejects interior offsets.
+    assert(HelixHeap_IsValidRetiredObjectStart(&helixHeap, dyingR,
+                                               (const Object *)dyingBridge));
+    assert(!HelixHeap_IsValidRetiredObjectStart(
+        &helixHeap, dyingR,
+        (const Object *)((uintptr_t)dyingBridge + offsetof(TestNode, id))));
+
+    *outDyingXor = (uintptr_t)dyingBridge ^ mask;
+    *outDyingR = dyingR;
+    *outPinYR = pinYR;
+    *outOldTargetXor = (uintptr_t)oldTarget ^ mask;
+    *outOldPinChildXor = (uintptr_t)oldPinChild ^ mask;
+    *outOldRawChildXor = (uintptr_t)oldRawChild ^ mask;
+    *outPinnedYoungXor = (uintptr_t)pinnedYoung ^ mask;
+}
+
+static NOINLINE void pushTest49SatbXor(uintptr_t dyingXor) {
+    const uintptr_t mask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+    void *item = (void *)(dyingXor ^ mask);
+    HelixWorkQueue_PushItems(&helixHeap.satbQueue, &item, 1U);
+}
+
+static NOINLINE void
+test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
+    printf("[Test 49] Round-2 SATB dying-CSet bridge, Bug B/Path A/Path B, "
+           "Full-STW free=0 compaction, immortal alloc & compact pacing...\n");
+    const uintptr_t xorMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+
+    static _Atomic(uintptr_t) r2OldTargetRoot = 0;
+    static _Atomic(uintptr_t) r2OldPinChildRoot = 0;
+    static _Atomic(uintptr_t) r2OldRawChildRoot = 0;
+    static _Atomic(uintptr_t) r2OldMidFwdRoot = 0;
+    static _Atomic(uintptr_t) r2RawParentOldRoot = 0;
+    static _Atomic(uintptr_t) r2PinnedYoungRoot = 0;
+    static _Atomic(uintptr_t) r2EvacParentRoot = 0;
+    static _Atomic(uintptr_t) r2ImmortalRoot = 0;
+    static _Atomic(uintptr_t) r2FullKeepRoot = 0;
+    static bool r2RootsRegistered = false;
+    if (!r2RootsRegistered) {
+        HelixHeap_AddCustomRoots(&helixHeap, &r2OldTargetRoot,
+                                 &r2OldTargetRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2OldPinChildRoot,
+                                 &r2OldPinChildRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2OldRawChildRoot,
+                                 &r2OldRawChildRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2OldMidFwdRoot,
+                                 &r2OldMidFwdRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2RawParentOldRoot,
+                                 &r2RawParentOldRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2PinnedYoungRoot,
+                                 &r2PinnedYoungRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2EvacParentRoot,
+                                 &r2EvacParentRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2ImmortalRoot,
+                                 &r2ImmortalRoot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &r2FullKeepRoot,
+                                 &r2FullKeepRoot + 1);
+        r2RootsRegistered = true;
+    }
+
+    // 1. Immortal allocation (`HelixHeap_AllocImmortal`) lands in a
+    //    permanently-pinned OLD region, survives Young + Old + Full GCs at its
+    //    exact original address, AND preserves Old->Young write-barrier edges.
+    TestNode *immortalObj = (TestNode *)HelixHeap_AllocImmortal(
+        &helixHeap, nodeRtti, Helix_AlignUp(sizeof(TestNode), 8));
+    assert(immortalObj != NULL);
+    immortalObj->magic = 0xCAFEBABE12345678ULL ^ 490001ULL;
+    immortalObj->id = 490001ULL;
+    for (int i = 0; i < 4; i++) {
+        immortalObj->payload[i] = 490001ULL * 31ULL + (uint64_t)i;
+    }
+    helixStoreRef(&r2ImmortalRoot, immortalObj);
+    uint32_t immR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)immortalObj);
+    assert(atomic_load_explicit(&helixHeap.regions[immR].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[immR].permanentPinCount,
+                                memory_order_acquire) >= 1U);
+    // Verify Old->Young write barrier on immortal object updates moved Young
+    // child cleanly across Young GC.
+    {
+        TestNode *immChild = allocNode(490002ULL);
+        helixStoreRef((_Atomic(uintptr_t) *)&immortalObj->next, immChild);
+    }
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    verifyNode(
+        (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&immortalObj->next),
+        490002ULL);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&immortalObj->next, 0U,
+                          memory_order_release);
+
+    // 2. Bug A (SATB dying Young CSet bridge) + Bug B (pre-TAMS pinned Young
+    //    child marked & drained to reach `oldPinChild`) + Path B (pre-TAMS
+    //    `TestRawPtrHolder` evacuated to Survivor -> enqueued onto
+    //    `oldMarkYoungQueue` so `oldRawChild` is marked live!):
+    //    Promote Old targets and `rawParentOld` first via Full STW so they
+    //    reside cleanly in HELIX_REGION_OLD.
+    {
+        TestNode *oldTarget = allocNode(491001ULL);
+        TestNode *oldPinChild = allocNode(491002ULL);
+        TestNode *oldRawChild = allocNode(491004ULL);
+        TestNode *oldMidFwd = allocNode(491003ULL);
+        TestNode *rawParentOld = allocNode(491005ULL);
+        helixStoreRef(&r2OldTargetRoot, oldTarget);
+        helixStoreRef(&r2OldPinChildRoot, oldPinChild);
+        helixStoreRef(&r2OldRawChildRoot, oldRawChild);
+        helixStoreRef(&r2OldMidFwdRoot, oldMidFwd);
+        helixStoreRef(&r2RawParentOldRoot, rawParentOld);
+    }
+    scrubStackFrame();
+    (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    verifyNode((TestNode *)helixLoadRef(&r2OldTargetRoot), 491001ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldPinChildRoot), 491002ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldRawChildRoot), 491004ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldMidFwdRoot), 491003ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2RawParentOldRoot), 491005ULL);
+
+    uintptr_t dyingXor = 0U, oldTargetXor = 0U, oldPinChildXor = 0U,
+              oldRawChildXor = 0U, pinnedYoungXor = 0U;
+    uint32_t dyingR = 0U, pinYR = 0U;
+    setupTest49CoRunObjects(&r2OldTargetRoot, &r2OldPinChildRoot,
+                            &r2OldRawChildRoot, &r2PinnedYoungRoot,
+                            &r2EvacParentRoot, &r2RawParentOldRoot, &dyingXor,
+                            &dyingR, &pinYR, &oldTargetXor, &oldPinChildXor,
+                            &oldRawChildXor, &pinnedYoungXor);
+    (void)dyingR;
+
+    // Simulate active Old Phase 1 Concurrent Mark window (`oldGcActive`,
+    // `oldMarkingActive`, `oldLiveBitmapValid = false`, `tams = top`, clean
+    // `liveBitmap` & Old Mark queues), drop roots to `oldTarget`,
+    // `oldPinChild`, `oldRawChild`, and `pinnedYoung`, enqueue `dyingBridge`
+    // onto `satbQueue`, and run a controlled co-running Young GC!
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    quiesceBgGcBegin();
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    atomic_store_explicit(&helixHeap.oldLiveBitmapValid, false,
+                          memory_order_release);
+    uint32_t commNow = HelixHeap_CommittedRegions(&helixHeap);
+    size_t commGran = HelixHeap_CommittedGranules(&helixHeap);
+    HelixBitmap_ClearAlignedRange(&helixHeap.liveBitmap, 0U, commGran);
+    HelixBitmap_ClearAlignedRange(&helixHeap.scannedBitmap, 0U, commGran);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
+    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    for (uint32_t i = 0U; i < commNow; i++) {
+        uintptr_t t = atomic_load_explicit(&helixHeap.regions[i].top,
+                                           memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[i].tams, t,
+                              memory_order_release);
+    }
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.oldMarkingActive, true,
+                          memory_order_release);
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 1U,
+        memory_order_release);
+
+    pushTest49SatbXor(dyingXor);
+    atomic_store_explicit(&r2OldTargetRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2OldPinChildRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2OldRawChildRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2PinnedYoungRoot, 0U, memory_order_release);
+    scrubStackFrame();
+
+    // Unblock Young GC right at the controlled synchronous CollectYoung call.
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+    bool ranCoYoung = HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    assert(ranCoYoung);
+
+    // Drain `oldMarkYoungQueue` / `oldMarkQueue` / `oldSpanQueue` via the real
+    // Old Mark worker to prove transitive reachability (non-vacuous Bug B &
+    // Path B oracles!).
+    helix_workerOldMark(&helixHeap, HELIX_WORKER_ID_FALLBACK, false, false,
+                        false, false, false);
+
+    uintptr_t oldTargetAddr = oldTargetXor ^ xorMask;
+    uintptr_t oldPinChildAddr = oldPinChildXor ^ xorMask;
+    uintptr_t oldRawChildAddr = oldRawChildXor ^ xorMask;
+    uintptr_t pinnedYoungAddr = pinnedYoungXor ^ xorMask;
+    // Bug A assertion: `dyingBridge` was reclaimed unforwarded, yet
+    // `preRewriteOldQueueOutsideSTW` / `drainSatbDyingCSetBridge` preserved
+    // `oldTarget` in `liveBitmap`!
+    assert(HelixBitmap_Test(&helixHeap.liveBitmap,
+                            HelixHeap_GranuleIndex(&helixHeap, oldTargetAddr)));
+    // Bug B non-vacuous assertion: `youngVisitSlot` marked pre-TAMS
+    // `pinnedYoung` live AND enqueued it so draining OldMark marked
+    // `oldPinChild` live!
+    assert(
+        HelixBitmap_Test(&helixHeap.liveBitmap,
+                         HelixHeap_GranuleIndex(&helixHeap, pinnedYoungAddr)));
+    assert(
+        HelixBitmap_Test(&helixHeap.liveBitmap,
+                         HelixHeap_GranuleIndex(&helixHeap, oldPinChildAddr)));
+    // Path B non-vacuous assertion: pre-TAMS `TestRawPtrHolder` evacuated to
+    // post-TAMS Survivor was enqueued onto `oldMarkYoungQueue`, so draining
+    // OldMark scanned its `rawPtr` field and marked `oldRawChild` live!
+    assert(
+        HelixBitmap_Test(&helixHeap.liveBitmap,
+                         HelixHeap_GranuleIndex(&helixHeap, oldRawChildAddr)));
+
+    // Restore custom roots.
+    helixStoreRef(&r2OldTargetRoot, (Object *)oldTargetAddr);
+    helixStoreRef(&r2OldPinChildRoot, (Object *)oldPinChildAddr);
+    helixStoreRef(&r2OldRawChildRoot, (Object *)oldRawChildAddr);
+    helixStoreRef(&r2PinnedYoungRoot, (Object *)pinnedYoungAddr);
+    {
+        TestNode *rawParentOld = (TestNode *)helixLoadRef(&r2RawParentOldRoot);
+        atomic_store_explicit((_Atomic(uintptr_t) *)&rawParentOld->next, 0U,
+                              memory_order_release);
+    }
+
+    // 3. Path A (pre-`ResolveForwarded` forwarding of pre-TAMS Young object ->
+    //    post-TAMS `TestRawPtrHolder` copy) + idempotent deduplication:
+    TestNode *oldMidFwd = (TestNode *)helixLoadRef(&r2OldMidFwdRoot);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *midFwdSrc = allocNode(493001ULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uint32_t mfSrcR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)midFwdSrc);
+    atomic_store_explicit(&helixHeap.regions[mfSrcR].tams,
+                          atomic_load_explicit(&helixHeap.regions[mfSrcR].top,
+                                               memory_order_acquire),
+                          memory_order_release);
+    // Allocate `midFwdDst` in a fresh post-TAMS Young region (`tams == base`,
+    // so `midFwdDst >= tams`) holding a raw pointer to `oldMidFwd`.
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestRawPtrHolder *midFwdDst =
+        (TestRawPtrHolder *)scalanative_GC_alloc_small(
+            rawPtrHolderRtti, sizeof(TestRawPtrHolder));
+    assert(midFwdDst != NULL);
+    midFwdDst->rawPtr = (void *)oldMidFwd;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    uint32_t mfDstR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)midFwdDst);
+    assert(mfDstR != mfSrcR);
+    atomic_store_explicit(
+        &helixHeap.regions[mfDstR].tams,
+        HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, mfDstR),
+        memory_order_release);
+    // Install synthetic forwarding header on `midFwdSrc -> midFwdDst`.
+    uintptr_t savedMidHdr = HelixObject_LoadHeaderAcquire((Object *)midFwdSrc);
+    atomic_thread_fence(memory_order_release);
+    HelixObject_StoreHeaderRelaxed((Object *)midFwdSrc,
+                                   ((uintptr_t)midFwdDst) | 0x3U);
+    atomic_thread_fence(memory_order_release);
+    HelixBitmap_ClearBitAtomic(
+        &helixHeap.liveBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)oldMidFwd));
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    HelixLocalStack mfOldSt, mfYoungSt, mfWeakSt;
+    HelixLocalSpanQueue mfSpans;
+    HelixLocalStack_Init(&mfOldSt, &helixHeap.oldMarkQueue);
+    HelixLocalStack_Init(&mfYoungSt, &helixHeap.oldMarkYoungQueue);
+    HelixLocalStack_Init(&mfWeakSt, &helixHeap.oldWeakRefQueue);
+    HelixLocalSpanQueue_Init(&mfSpans, &helixHeap.oldSpanQueue);
+    // Call 1 must enqueue post-TAMS `midFwdDst` onto `oldMarkYoungQueue`; Call
+    // 2 must be deduplicated cleanly via `liveBitmap(midFwdSrc)`.
+    helix_markObjectLive(&helixHeap, (Object *)midFwdSrc, &mfOldSt, &mfYoungSt,
+                         &mfWeakSt, &mfSpans, true);
+    helix_markObjectLive(&helixHeap, (Object *)midFwdSrc, &mfOldSt, &mfYoungSt,
+                         &mfWeakSt, &mfSpans, true);
+    HelixLocalStack_Flush(&mfOldSt);
+    HelixLocalStack_Flush(&mfYoungSt);
+    HelixLocalStack_Flush(&mfWeakSt);
+    HelixLocalSpanQueue_Flush(&mfSpans);
+    assert(HelixBitmap_Test(
+        &helixHeap.liveBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)midFwdSrc)));
+    assert(!HelixWorkQueue_IsEmpty(&helixHeap.oldMarkYoungQueue));
+    assert(!HelixWorkQueue_CountAtLeast(&helixHeap.oldMarkYoungQueue, 2U));
+    // Drain `oldMarkYoungQueue` -> must scan `midFwdDst->rawPtr` and mark
+    // `oldMidFwd` live!
+    helix_workerOldMark(&helixHeap, HELIX_WORKER_ID_FALLBACK, false, false,
+                        false, false, false);
+    assert(HelixBitmap_Test(
+        &helixHeap.liveBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)oldMidFwd)));
+    // Restore original header on `midFwdSrc` before resuming GC.
+    HelixObject_StoreHeaderRelaxed((Object *)midFwdSrc, savedMidHdr);
+    atomic_thread_fence(memory_order_release);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
+    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+
+    atomic_store_explicit(
+        (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0U,
+        memory_order_release);
+    atomic_store_explicit(&helixHeap.oldMarkingActive, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    // Undo temporary permanent pin on `pinnedYoung` inside quiesced window.
+    HelixBitmap_ClearBitAtomic(
+        &helixHeap.pinBitmap,
+        HelixHeap_GranuleIndex(&helixHeap, pinnedYoungAddr));
+    atomic_fetch_sub_explicit(&helixHeap.regions[pinYR].permanentPinCount, 1U,
+                              memory_order_acq_rel);
+    quiesceBgGcEnd();
+
+    atomic_store_explicit(&r2EvacParentRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2PinnedYoungRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2RawParentOldRoot, 0U, memory_order_release);
+
+    // 4. Non-vacuous Full STW `freeRegionCount == 0` emergency-region borrow +
+    //    iterative multi-round compaction: fill EVERY remaining free region
+    //    with 1 tiny LIVE chained TestNode rooted at `r2FullKeepRoot` so empty
+    //    region sweep reclaims 0 of them and `freeRegionCount == 0` genuinely
+    //    reaches `HelixFullGC.c`'s emergency-reserve borrow + multi-round
+    //    compaction!
+    (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    TestNode *fullKeep = allocNode(494001ULL);
+    uintptr_t nodeHdr = HelixObject_LoadHeaderAcquire((Object *)fullKeep);
+    helixStoreRef(&r2FullKeepRoot, fullKeep);
+    quiesceBgGcBegin();
+    uint32_t maxR = helixHeap.maxRegions;
+    uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
+    if (curComm < maxR) {
+        bool grew = HelixHeap_TryGrow(&helixHeap, maxR - curComm);
+        assert(grew);
+    }
+    TestNode *chainHead = (TestNode *)helixLoadRef(&r2FullKeepRoot);
+    uint32_t drainedCnt = 0U;
+    for (;;) {
+        HelixRegion *fr =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0, true);
+        if (fr == NULL)
+            break;
+        uintptr_t fb =
+            HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, fr->id);
+        TestNode *liveNode = (TestNode *)fb;
+        uint64_t nid = 495000ULL + (uint64_t)drainedCnt;
+        HelixObject_StoreHeaderRelaxed((Object *)liveNode, nodeHdr);
+        liveNode->magic = 0xCAFEBABE12345678ULL ^ nid;
+        liveNode->id = nid;
+        for (int p = 0; p < 4; p++) {
+            liveNode->payload[p] = nid * 31ULL + (uint64_t)p;
+        }
+        atomic_store_explicit((_Atomic(uintptr_t) *)&liveNode->next,
+                              (uintptr_t)chainHead, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        HelixBitmap_SetAtomic(&helixHeap.allocBitmap,
+                              HelixHeap_GranuleIndex(&helixHeap, fb));
+        atomic_store_explicit(&fr->top, fb + Helix_AlignUp(sizeof(TestNode), 8),
+                              memory_order_release);
+        atomic_store_explicit(&fr->dirtyLimit,
+                              fb + Helix_AlignUp(sizeof(TestNode), 8),
+                              memory_order_release);
+        chainHead = liveNode;
+        drainedCnt++;
+    }
+    assert(drainedCnt >= 16U);
+    helixStoreRef(&r2FullKeepRoot, chainHead);
+    chainHead = NULL;
+    assert(atomic_load_explicit(&helixHeap.freeRegionCount,
+                                memory_order_acquire) == 0U);
+    assert(!HelixHeap_HasContiguousFreeRun(&helixHeap, 1U));
+    // Verify `totalFreeHeadroom == 0` safely returns `csetCount == 0` (false)
+    // without arming a doomed Young CSet!
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+    bool zeroHeadroomYoung = HelixCollector_CollectYoung(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    assert(!zeroHeadroomYoung);
+    quiesceBgGcEnd();
+
+    // Now run Full STW with `freeRegionCount == 0` and ALL `drainedCnt` sparse
+    // regions LIVE: must borrow `emergencyRegionId`, run multi-round iterative
+    // compaction packing all `drainedCnt` live nodes into a single Old region,
+    // refill `emergencyRegionId`, and preserve every chained node +
+    // immortalObj.
+    scrubStackFrame();
+    bool ranFull = HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(ranFull);
+    assert(atomic_load_explicit(&helixHeap.freeRegionCount,
+                                memory_order_acquire) >= 8U);
+    assert(HelixHeap_HasContiguousFreeRun(&helixHeap, 4U));
+    assert(atomic_load_explicit(&helixHeap.emergencyRegionId,
+                                memory_order_acquire) != UINT32_MAX);
+    // Walk and verify every single node in the compacted live chain!
+    TestNode *walk = (TestNode *)helixLoadRef(&r2FullKeepRoot);
+    for (uint32_t k = drainedCnt; k > 0U; k--) {
+        assert(walk != NULL);
+        verifyNode(walk, 495000ULL + (uint64_t)(k - 1U));
+        walk = (TestNode *)helixLoadRef((_Atomic(uintptr_t) *)&walk->next);
+    }
+    verifyNode(walk, 494001ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldTargetRoot), 491001ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldPinChildRoot), 491002ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldRawChildRoot), 491004ULL);
+    verifyNode((TestNode *)helixLoadRef(&r2OldMidFwdRoot), 491003ULL);
+    assert((TestNode *)helixLoadRef(&r2ImmortalRoot) == immortalObj);
+    verifyNode(immortalObj, 490001ULL);
+
+    // 5. Compact <= 32 MiB active-pool 1-stripe guard
+    // (`HelixActivePool_NoteContention`).
+    HelixActiveRegionPool compactPool;
+    HelixActivePool_Init(&compactPool);
+    for (int k = 0; k < 32; k++) {
+        HelixActivePool_NoteContention(&helixHeap, &compactPool, 4U);
+    }
+    // Test heap max is 32 MB (`commBytes <= 32 MiB`) -> remains single-striped!
+    assert(atomic_load_explicit(&compactPool.stripeCount,
+                                memory_order_acquire) == 1U);
+
+    // 6. Clean up Test 49 roots cleanly.
+    atomic_store_explicit(&r2OldTargetRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2OldPinChildRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2OldRawChildRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2OldMidFwdRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2FullKeepRoot, 0U, memory_order_release);
+    atomic_store_explicit(&r2ImmortalRoot, 0U, memory_order_release);
+    scrubStackFrame();
+    (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("  PASS (immortal pinned OLD + barrier, Bug A dying-CSet SATB "
+           "bridge, Bug B transitive pinned-Young, Path A/B raw-ptr fwd, "
+           "Full-STW free=0 live-chain borrow & multi-round compaction, "
+           "totalFreeHeadroom==0 guard, <=32M 1-stripe OK)\n");
+}
+
 int main(void) {
-    // Configure compact 16MB test heap with 256KB regions (64 regions total)
+    // Configure compact 8M..32M test heap with 256KB regions (32..128 regions)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
     setenv("GC_INITIAL_HEAP_SIZE", "8M", 1);
     setenv("GC_MAXIMUM_HEAP_SIZE", "32M", 1);
@@ -11036,6 +11561,7 @@ int main(void) {
     test_chasing_mode_lifecycle_and_emergency_reserve_cas();
     test_asymmetric_membarrier_safepoint_handshake();
     test_verified_evac_live_old_filter_and_fixed_cap_decay();
+    test_round2_satb_corun_bridge_full_oom_and_compact_pacing();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

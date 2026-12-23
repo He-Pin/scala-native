@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 9 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 10 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -41,6 +41,7 @@ KERNELS=(
   "chasing_mode_dpor.c"
   "emergency_reserve_dpor.c"
   "membarrier_handshake_dpor.c"
+  "satb_young_corun_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -201,6 +202,29 @@ for model in $GENMC_MODELS; do
     exit 1
   fi
   echo "  [Self-Test PASS] membarrier_handshake_dpor.c (IsAtSafepoint state-before-stackTop order) -> rejected broken model ($mb_order_err)"
+
+  # Independent Gate A self-tests for satb_young_corun_dpor.c (Bug B pinned-Young
+  # omission, Path A pre-ResolveForwarded omission, and Bug C mid-mark forwarding
+  # omission; Bug A dying-CSet SATB bridge omission is already tested by default
+  # BROKEN_MODEL above).
+  for extra_macro in HELIX_GENMC_BROKEN_PIN_MODEL HELIX_GENMC_BROKEN_PREFWD_MODEL HELIX_GENMC_BROKEN_MIDFWD_MODEL; do
+    set +e
+    satb_out="$(run_genmc "$model" "satb_young_corun_dpor.c" -- "-D${extra_macro}=1" 2>&1)"
+    satb_rc=$?
+    set -e
+    if [[ "$satb_rc" -eq 0 ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: satb_young_corun_dpor.c with ${extra_macro} unexpectedly PASSED!" >&2
+      echo "$satb_out" >&2
+      exit 1
+    fi
+    satb_err="$(printf '%s\n' "$satb_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Assertion violation:" || true)"
+    if [[ -z "$satb_err" ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: satb_young_corun_dpor.c (${extra_macro}) failed without a recognized GenMC safety/race error (rc=$satb_rc)!" >&2
+      echo "$satb_out" >&2
+      exit 1
+    fi
+    echo "  [Self-Test PASS] satb_young_corun_dpor.c (${extra_macro}) -> rejected broken model ($satb_err)"
+  done
 
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="

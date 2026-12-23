@@ -36,6 +36,10 @@ typedef struct HelixGroupingInput {
     double liveThreshold;
     double youngRatio;
     uint32_t maxGroups;
+    // Optional active Old To-Space regions currently being filled post-TAMS
+    // (0% pre-TAMS garbage) to keep dense instead of abandoning & re-copying.
+    const uint32_t *activeCopyRegionIds;
+    uint32_t activeCopyRegionCount;
 } HelixGroupingInput;
 
 void HelixGroupPlan_Init(HelixGroupPlan *plan);

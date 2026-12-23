@@ -140,6 +140,9 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
             HelixHeap_EnsureRegionBitmapMaterialized(heap, rawRIdx);
         }
         size_t granule = HelixHeap_GranuleIndex(heap, rawAddr);
+        if (HelixBitmap_TestRelaxed(&heap->liveBitmap, granule)) {
+            return;
+        }
         if (!verifiedObjectStart &&
             !HelixBitmap_TestRelaxed(&heap->allocBitmap, granule))
             return;
@@ -150,26 +153,78 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
         return;
     }
 
-    obj = HelixObject_ResolveForwarded(obj);
-    if (!HelixHeap_ContainsPtr(heap, obj))
+    size_t rawGranule = HelixHeap_GranuleIndex(heap, rawAddr);
+    if (HelixBitmap_TestRelaxed(&heap->liveBitmap, rawGranule)) {
+        return;
+    }
+    if (!verifiedObjectStart &&
+        !HelixHeap_IsValidRetiredObjectStart(heap, rawRIdx, obj))
         return;
 
-    uintptr_t addr = (uintptr_t)obj;
-    if ((addr & (HELIX_ALLOC_ALIGNMENT - 1)) != 0)
+    Object *rawObj = obj;
+    Object *fwd = HelixObject_ResolveForwarded(rawObj);
+    if (UNLIKELY(fwd != rawObj)) {
+        // `rawObj` (pre-TAMS) was already evacuated by a co-running Young GC
+        // before ResolveForwarded. Deduplicate via `rawObj`'s liveBitmap bit
+        // and enqueue the To-Space copy `fwd` (even when `fwd` is post-TAMS
+        // Survivor/Old) so outgoing pre-TAMS Old / pinned-Young edges
+        // (including conservative raw-pointer fields) are never dropped.
+        if (HelixHeap_ContainsPtr(heap, fwd) &&
+            HelixBitmap_SetAtomic(&heap->liveBitmap, rawGranule)) {
+            uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
+            if (fh != 0U && !HelixObject_IsForwardedWord(fh) &&
+                !HelixObject_IsPointerFree(HelixObject_RttiFromHeader(fh))) {
+                uint32_t fwdR = HelixHeap_RegionIndex(heap, (uintptr_t)fwd);
+                if (fwdR < HelixHeap_CommittedRegions(heap)) {
+                    HelixRegionState fwdSt =
+                        (HelixRegionState)atomic_load_explicit(
+                            &heap->regions[fwdR].state, memory_order_relaxed);
+                    HelixLocalStack *dstStack =
+                        (youngStack != NULL && isYoungRegionState(fwdSt))
+                            ? youngStack
+                            : stack;
+                    HelixLocalStack_Push(dstStack, (void *)fwd);
+                }
+            }
+        }
         return;
-    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
-    if (rIdx >= HelixHeap_CommittedRegions(heap) ||
-        addr >= atomic_load_explicit(&heap->regions[rIdx].tams,
-                                     memory_order_acquire))
-        return;
-    size_t granule = HelixHeap_GranuleIndex(heap, addr);
-    if (!verifiedObjectStart && !HelixHeap_IsValidObjectStart(heap, obj))
-        return;
+    }
+
+    uint32_t rIdx = rawRIdx;
+    size_t granule = rawGranule;
 
     if (HelixBitmap_SetAtomic(&heap->liveBitmap, granule)) {
         uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
-        if (h == 0 || HelixObject_IsForwardedWord(h))
+        if (h == 0)
             return;
+        if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
+            // Forwarded mid-mark by a co-running Young GC after
+            // ResolveForwarded: enqueue the To-Space copy so its outgoing
+            // pre-TAMS Old/pinned-Young edges are never dropped.
+            Object *midFwd =
+                HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(h));
+            if (HelixHeap_ContainsPtr(heap, midFwd)) {
+                uintptr_t fh = HelixObject_LoadHeaderAcquire(midFwd);
+                if (fh != 0U && !HelixObject_IsForwardedWord(fh) &&
+                    !HelixObject_IsPointerFree(
+                        HelixObject_RttiFromHeader(fh))) {
+                    uint32_t fwdR =
+                        HelixHeap_RegionIndex(heap, (uintptr_t)midFwd);
+                    if (fwdR < HelixHeap_CommittedRegions(heap)) {
+                        HelixRegionState fwdSt =
+                            (HelixRegionState)atomic_load_explicit(
+                                &heap->regions[fwdR].state,
+                                memory_order_relaxed);
+                        HelixLocalStack *dstStack =
+                            (youngStack != NULL && isYoungRegionState(fwdSt))
+                                ? youngStack
+                                : stack;
+                        HelixLocalStack_Push(dstStack, (void *)midFwd);
+                    }
+                }
+            }
+            return;
+        }
         HelixObject_AssertLockWords(obj, h);
         size_t size = HelixObject_SizeFromHeader(obj, h);
         atomic_fetch_add_explicit(&heap->regions[rIdx].liveBytes, size,
@@ -235,7 +290,8 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, _Atomic(uintptr_t) *slot,
                 HelixHeap_EnsureRegionBitmapMaterialized(heap, targetRIdx);
             }
             size_t granule = HelixHeap_GranuleIndex(heap, val);
-            if (LIKELY(HelixBitmap_TestRelaxed(&heap->allocBitmap, granule)) &&
+            if (!HelixBitmap_TestRelaxed(&heap->liveBitmap, granule) &&
+                LIKELY(HelixBitmap_TestRelaxed(&heap->allocBitmap, granule)) &&
                 HelixBitmap_SetAtomicSeqCst(&heap->liveBitmap, granule)) {
                 uint32_t spanId = HelixHeap_SpanIndex(heap, val);
                 helixEnqueueOldSpan(heap, spanId, granule, localSpans);

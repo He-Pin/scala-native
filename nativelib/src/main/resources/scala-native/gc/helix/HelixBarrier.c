@@ -240,7 +240,8 @@ scalanative_GC_helix_satb_barrier(void *slot) {
         if (helixSatbOldAlreadyMarked(heap, addr, rIdx)) {
             return;
         }
-        if (HelixHeap_IsValidObjectStart(heap, (const Object *)oldVal)) {
+        if (HelixHeap_IsValidRetiredObjectStart(heap, rIdx,
+                                                (const Object *)oldVal)) {
             HelixBarrier_EnqueueSatbValidated(heap, oldVal, addr, rIdx);
         }
     }
