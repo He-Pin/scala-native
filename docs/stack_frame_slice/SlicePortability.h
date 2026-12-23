@@ -90,12 +90,21 @@ static __forceinline bool sfs_msvc_cas_u32(uint32_t *p, uint32_t *exp,
 #endif
 
 /* Strip platform pointer-authentication / top-byte tags from return PCs. */
-static inline uintptr_t SFS_StripCodePtr(uintptr_t ip) {
-#if defined(__aarch64__) && defined(__LP64__)
-  /* Preserve 48-bit virtual user-space address bits (clear TBI/PAC top bits). */
-  return ip & (uintptr_t)0x0000FFFFFFFFFFFFULL;
+static inline uintptr_t SFS_StripCodePtr(uintptr_t pc) {
+#if defined(__aarch64__)
+  #if defined(__PTRAUTH__) && defined(__clang__)
+    /* Native arm64e: emits register xpaci directly without clobbering x30. */
+    return (uintptr_t)__builtin_ptrauth_strip((void *)pc, 0);
+  #elif defined(__GNUC__) || defined(__clang__)
+    /* ARMv8.0+ compatible xpaclri (hint #7): NOP on v8.0-8.2, adapts 48/52-bit VA on v8.3+. */
+    __extension__ register uintptr_t r_lr __asm__("x30") = pc;
+    __extension__ __asm__("hint #7" : "+r"(r_lr));
+    return r_lr;
+  #else
+    return pc & ((uintptr_t)0x000FFFFFFFFFFFFFULL); /* MSVC ARM64: keep low 52 bits */
+  #endif
 #else
-  return ip;
+  return pc;
 #endif
 }
 
