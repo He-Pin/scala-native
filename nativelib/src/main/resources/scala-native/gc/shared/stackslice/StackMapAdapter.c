@@ -6,24 +6,24 @@
  */
 
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_STACKFRAME) || defined(SCALANATIVE_PRECISE_STACK)
 
 #include "StackMapAdapter.h"
 
 #include <stdlib.h>
 
-#define SMV2_HASH_EMPTY ((uint32_t)0xFFFFFFFFU)
+#define SM_HASH_EMPTY ((uint32_t)0xFFFFFFFFU)
 
 /* Target architecture SP/FP DWARF register numbers for INDIRECT stack slots. */
 #if defined(__x86_64__) || defined(_M_X64)
-#define SMV2_ARCH_SP_DWARF_REG ((uint16_t)7U)  /* RSP */
-#define SMV2_ARCH_FP_DWARF_REG ((uint16_t)6U)  /* RBP */
+#define SM_ARCH_SP_DWARF_REG ((uint16_t)7U)  /* RSP */
+#define SM_ARCH_FP_DWARF_REG ((uint16_t)6U)  /* RBP */
 #elif defined(__aarch64__) || defined(_M_ARM64)
-#define SMV2_ARCH_SP_DWARF_REG ((uint16_t)31U) /* SP */
-#define SMV2_ARCH_FP_DWARF_REG ((uint16_t)29U) /* X29 */
+#define SM_ARCH_SP_DWARF_REG ((uint16_t)31U) /* SP */
+#define SM_ARCH_FP_DWARF_REG ((uint16_t)29U) /* X29 */
 #else
-#define SMV2_ARCH_SP_DWARF_REG ((uint16_t)0xFFFFU)
-#define SMV2_ARCH_FP_DWARF_REG ((uint16_t)0xFFFFU)
+#define SM_ARCH_SP_DWARF_REG ((uint16_t)0xFFFFU)
+#define SM_ARCH_FP_DWARF_REG ((uint16_t)0xFFFFU)
 #endif
 
 /* ---------- Architecture helpers ---------- */
@@ -201,12 +201,12 @@ static int pool_builder_rehash(PoolBuilder *pb, uint32_t newCap) {
   uint32_t mask = newCap - 1U;
   uint32_t i;
   if (slots == NULL) {
-    return SMV2_ERR_OOM;
+    return SM_ERR_OOM;
   }
   memset(slots, 0xFF, (size_t)newCap * sizeof(uint32_t));
   for (i = 0U; i < pb->entryCount; i++) {
     uint32_t slot = (uint32_t)pb->entries[i].hash & mask;
-    while (slots[slot] != SMV2_HASH_EMPTY) {
+    while (slots[slot] != SM_HASH_EMPTY) {
       slot = (slot + 1U) & mask;
     }
     slots[slot] = i;
@@ -214,7 +214,7 @@ static int pool_builder_rehash(PoolBuilder *pb, uint32_t newCap) {
   free(pb->hashSlots);
   pb->hashSlots = slots;
   pb->hashCap = newCap;
-  return SMV2_OK;
+  return SM_OK;
 }
 
 static int pool_builder_intern(PoolBuilder *pb,
@@ -225,13 +225,13 @@ static int pool_builder_intern(PoolBuilder *pb,
   if (pb->hashCap > 0U) {
     uint32_t mask = pb->hashCap - 1U;
     uint32_t slot = (uint32_t)h & mask;
-    while (pb->hashSlots[slot] != SMV2_HASH_EMPTY) {
+    while (pb->hashSlots[slot] != SM_HASH_EMPTY) {
       uint32_t ei = pb->hashSlots[slot];
       const PoolEntryMeta *m = &pb->entries[ei];
       if (m->hash == h && m->len == len &&
           memcmp(pb->bytes + m->offset, encoded, (size_t)len) == 0) {
         *outOffset = m->offset;
-        return SMV2_OK;
+        return SM_OK;
       }
       slot = (slot + 1U) & mask;
     }
@@ -239,7 +239,7 @@ static int pool_builder_intern(PoolBuilder *pb,
 
   /* Append new unique entry. */
   if (len > REFMAP_MAX_TABLE_SIZE - pb->size) {
-    return SMV2_ERR_LIMIT;
+    return SM_ERR_LIMIT;
   }
   if (pb->size + len > pb->cap) {
     uint32_t newCap = (pb->cap == 0U) ? 256U : pb->cap;
@@ -252,7 +252,7 @@ static int pool_builder_intern(PoolBuilder *pb,
     }
     uint8_t *grown = (uint8_t *)realloc(pb->bytes, (size_t)newCap);
     if (grown == NULL) {
-      return SMV2_ERR_OOM;
+      return SM_ERR_OOM;
     }
     pb->bytes = grown;
     pb->cap = newCap;
@@ -262,7 +262,7 @@ static int pool_builder_intern(PoolBuilder *pb,
     PoolEntryMeta *grown = (PoolEntryMeta *)realloc(
         pb->entries, (size_t)newCap * sizeof(PoolEntryMeta));
     if (grown == NULL) {
-      return SMV2_ERR_OOM;
+      return SM_ERR_OOM;
     }
     pb->entries = grown;
     pb->entryCap = newCap;
@@ -270,7 +270,7 @@ static int pool_builder_intern(PoolBuilder *pb,
   if (pb->hashCap == 0U || (pb->entryCount + 1U) * 2U > pb->hashCap) {
     uint32_t newHashCap = (pb->hashCap == 0U) ? 128U : pb->hashCap * 2U;
     int rc = pool_builder_rehash(pb, newHashCap);
-    if (rc != SMV2_OK) {
+    if (rc != SM_OK) {
       return rc;
     }
   }
@@ -287,13 +287,13 @@ static int pool_builder_intern(PoolBuilder *pb,
   {
     uint32_t mask = pb->hashCap - 1U;
     uint32_t slot = (uint32_t)h & mask;
-    while (pb->hashSlots[slot] != SMV2_HASH_EMPTY) {
+    while (pb->hashSlots[slot] != SM_HASH_EMPTY) {
       slot = (slot + 1U) & mask;
     }
     pb->hashSlots[slot] = ei;
   }
   *outOffset = offset;
-  return SMV2_OK;
+  return SM_OK;
 }
 
 /* ---------- Sorting & PC hash index ---------- */
@@ -339,7 +339,7 @@ static uint32_t *build_pc_hash_table(const uintptr_t *pcs,
   uint32_t i;
   for (i = 0U; i < count; i++) {
     uint32_t slot = hash_pc(pcs[i]) & mask;
-    while (slots[slot] != SMV2_HASH_EMPTY) {
+    while (slots[slot] != SM_HASH_EMPTY) {
       slot = (slot + 1U) & mask;
     }
     slots[slot] = i;
@@ -377,7 +377,7 @@ static void work_bufs_destroy(EncodedWorkBufs *wb) {
 
 static int work_bufs_ensure_direct(EncodedWorkBufs *wb, uint32_t need) {
   if (need <= wb->directStackCap) {
-    return SMV2_OK;
+    return SM_OK;
   }
   uint32_t cap = (wb->directStackCap == 0U) ? 64U : wb->directStackCap;
   while (cap < need) {
@@ -390,16 +390,16 @@ static int work_bufs_ensure_direct(EncodedWorkBufs *wb, uint32_t need) {
   int32_t *p = (int32_t *)realloc(wb->directStack,
                                   (size_t)cap * sizeof(int32_t));
   if (p == NULL) {
-    return SMV2_ERR_OOM;
+    return SM_ERR_OOM;
   }
   wb->directStack = p;
   wb->directStackCap = cap;
-  return SMV2_OK;
+  return SM_OK;
 }
 
 static int work_bufs_ensure_derived(EncodedWorkBufs *wb, uint32_t need) {
   if (need <= wb->derivedCap) {
-    return SMV2_OK;
+    return SM_OK;
   }
   uint32_t cap = (wb->derivedCap == 0U) ? 32U : wb->derivedCap;
   while (cap < need) {
@@ -412,11 +412,11 @@ static int work_bufs_ensure_derived(EncodedWorkBufs *wb, uint32_t need) {
   ReferenceMapRawDerived *p = (ReferenceMapRawDerived *)realloc(
       wb->derived, (size_t)cap * sizeof(ReferenceMapRawDerived));
   if (p == NULL) {
-    return SMV2_ERR_OOM;
+    return SM_ERR_OOM;
   }
   wb->derived = p;
   wb->derivedCap = cap;
-  return SMV2_OK;
+  return SM_OK;
 }
 
 static int work_bufs_ensure_codec(EncodedWorkBufs *wb,
@@ -424,31 +424,31 @@ static int work_bufs_ensure_codec(EncodedWorkBufs *wb,
                                   uint32_t derivedCount) {
   size_t needScratch = REFMAP_SCRATCH_BYTES(directCount, derivedCount);
   if (needScratch > (size_t)UINT32_MAX) {
-    return SMV2_ERR_LIMIT;
+    return SM_ERR_LIMIT;
   }
   if ((uint32_t)needScratch > wb->scratchCap) {
     uint32_t cap = (needScratch < 1024U) ? 1024U : (uint32_t)needScratch;
     uint8_t *p = (uint8_t *)realloc(wb->scratch, (size_t)cap);
     if (p == NULL) {
-      return SMV2_ERR_OOM;
+      return SM_ERR_OOM;
     }
     wb->scratch = p;
     wb->scratchCap = cap;
   }
   size_t needEncoded = (size_t)(directCount + derivedCount) * 16U + 128U;
   if (needEncoded > (size_t)UINT32_MAX) {
-    return SMV2_ERR_LIMIT;
+    return SM_ERR_LIMIT;
   }
   if ((uint32_t)needEncoded > wb->encodedCap) {
     uint32_t cap = (needEncoded < 1024U) ? 1024U : (uint32_t)needEncoded;
     uint8_t *p = (uint8_t *)realloc(wb->encoded, (size_t)cap);
     if (p == NULL) {
-      return SMV2_ERR_OOM;
+      return SM_ERR_OOM;
     }
     wb->encoded = p;
     wb->encodedCap = cap;
   }
-  return SMV2_OK;
+  return SM_OK;
 }
 
 typedef struct LlvmLoc {
@@ -472,14 +472,14 @@ static bool try_resolve_ptr_slot(const LlvmLoc *loc,
                                  bool hasFpToSpDelta,
                                  int64_t fpToSpDelta,
                                  int32_t *outSpOffset) {
-  if (loc->type != SMV2_LOC_INDIRECT ||
+  if (loc->type != SM_LOC_INDIRECT ||
       loc->size != (uint16_t)sizeof(void *)) {
     return false;
   }
   int64_t spOff = 0;
-  if (loc->dwarfReg == SMV2_ARCH_SP_DWARF_REG) {
+  if (loc->dwarfReg == SM_ARCH_SP_DWARF_REG) {
     spOff = (int64_t)loc->offset;
-  } else if (loc->dwarfReg == SMV2_ARCH_FP_DWARF_REG && hasFpToSpDelta) {
+  } else if (loc->dwarfReg == SM_ARCH_FP_DWARF_REG && hasFpToSpDelta) {
     if ((loc->offset > 0 && fpToSpDelta > INT64_MAX - (int64_t)loc->offset) ||
         (loc->offset < 0 && fpToSpDelta < INT64_MIN - (int64_t)loc->offset)) {
       return false;
@@ -502,7 +502,7 @@ static bool try_resolve_ptr_slot(const LlvmLoc *loc,
 }
 
 static bool is_tracked_csr_ptr_reg(const LlvmLoc *loc, uint32_t *outCsrIdx) {
-  if (loc->type != SMV2_LOC_REGISTER) {
+  if (loc->type != SM_LOC_REGISTER) {
     return false;
   }
   if (loc->size != (uint16_t)sizeof(void *)) {
@@ -517,14 +517,14 @@ static bool is_tracked_csr_ptr_reg(const LlvmLoc *loc, uint32_t *outCsrIdx) {
 }
 
 static bool is_const_loc(const LlvmLoc *loc) {
-  return loc->type == SMV2_LOC_CONSTANT || loc->type == SMV2_LOC_CONST_INDEX;
+  return loc->type == SM_LOC_CONSTANT || loc->type == SM_LOC_CONST_INDEX;
 }
 
 static bool locs_equal(const LlvmLoc *a, const LlvmLoc *b) {
   if (a->type != b->type || a->dwarfReg != b->dwarfReg) {
     return false;
   }
-  if (a->type == SMV2_LOC_REGISTER) {
+  if (a->type == SM_LOC_REGISTER) {
     return true;
   }
   return a->offset == b->offset;
@@ -532,19 +532,19 @@ static bool locs_equal(const LlvmLoc *a, const LlvmLoc *b) {
 
 /* ---------- Public API ---------- */
 
-int StackMap_Parse(StackMapV2Index *idx,
+int StackMap_Parse(StackMapIndex *idx,
                      const uint8_t *raw,
                      size_t rawSize,
-                     const StackMapV2Options *opts) {
+                     const StackMapOptions *opts) {
   if (idx == NULL) {
-    return SMV2_ERR_ARG;
+    return SM_ERR_ARG;
   }
   memset(idx, 0, sizeof(*idx));
   if (raw == NULL || rawSize < 16U) {
-    return SMV2_ERR_TRUNCATED;
+    return SM_ERR_TRUNCATED;
   }
 
-  StackMapV2Options defaultOpts;
+  StackMapOptions defaultOpts;
   memset(&defaultOpts, 0, sizeof(defaultOpts));
   defaultOpts.allowNonPointerLocations = true;
   if (opts == NULL) {
@@ -564,13 +564,13 @@ int StackMap_Parse(StackMapV2Index *idx,
   uint32_t recCap = 0U;
 
   size_t off = 0U;
-  int rc = SMV2_OK;
+  int rc = SM_OK;
   uint32_t uniqueCount = 0U;
 
   /* A linked ELF .llvm_stackmaps section may concatenate multiple v3 chunks. */
   while (off < rawSize) {
     if (rawSize - off < 16U) {
-      rc = SMV2_ERR_TRUNCATED;
+      rc = SM_ERR_TRUNCATED;
       goto fail;
     }
 
@@ -587,32 +587,32 @@ int StackMap_Parse(StackMapV2Index *idx,
         !read_u32(raw, rawSize, &off, &numFunctions) ||
         !read_u32(raw, rawSize, &off, &numConstants) ||
         !read_u32(raw, rawSize, &off, &numRecords)) {
-      rc = SMV2_ERR_TRUNCATED;
+      rc = SM_ERR_TRUNCATED;
       goto fail;
     }
     (void)reserved0;
     (void)reserved1;
 
     if (version != 3U) {
-      rc = SMV2_ERR_VERSION;
+      rc = SM_ERR_VERSION;
       goto fail;
     }
-    if (numFunctions > SMV2_MAX_FUNCTIONS ||
-        numConstants > SMV2_MAX_CONSTANTS ||
-        numRecords > SMV2_MAX_RECORDS) {
-      rc = SMV2_ERR_LIMIT;
+    if (numFunctions > SM_MAX_FUNCTIONS ||
+        numConstants > SM_MAX_CONSTANTS ||
+        numRecords > SM_MAX_RECORDS) {
+      rc = SM_ERR_LIMIT;
       goto fail;
     }
     if (idx->stats.totalFunctions > UINT32_MAX - numFunctions ||
         idx->stats.totalConstants > UINT32_MAX - numConstants ||
         idx->stats.totalRecords > UINT32_MAX - numRecords) {
-      rc = SMV2_ERR_OVERFLOW;
+      rc = SM_ERR_OVERFLOW;
       goto fail;
     }
 
     /* Validate function table byte length before allocating. */
     if ((size_t)numFunctions > (rawSize - off) / 24U) {
-      rc = SMV2_ERR_TRUNCATED;
+      rc = SM_ERR_TRUNCATED;
       goto fail;
     }
     RawFuncInfo *funcs = NULL;
@@ -620,7 +620,7 @@ int StackMap_Parse(StackMapV2Index *idx,
     if (numFunctions > 0U) {
       funcs = (RawFuncInfo *)malloc((size_t)numFunctions * sizeof(RawFuncInfo));
       if (funcs == NULL) {
-        rc = SMV2_ERR_OOM;
+        rc = SM_ERR_OOM;
         goto fail;
       }
       uint32_t fi;
@@ -629,12 +629,12 @@ int StackMap_Parse(StackMapV2Index *idx,
             !read_u64(raw, rawSize, &off, &funcs[fi].stackSize) ||
             !read_u64(raw, rawSize, &off, &funcs[fi].recordCount)) {
           free(funcs);
-          rc = SMV2_ERR_TRUNCATED;
+          rc = SM_ERR_TRUNCATED;
           goto fail;
         }
         if (funcs[fi].recordCount > UINT64_MAX - funcRecSum) {
           free(funcs);
-          rc = SMV2_ERR_OVERFLOW;
+          rc = SM_ERR_OVERFLOW;
           goto fail;
         }
         funcRecSum += funcs[fi].recordCount;
@@ -642,14 +642,14 @@ int StackMap_Parse(StackMapV2Index *idx,
     }
     if (funcRecSum != (uint64_t)numRecords) {
       free(funcs);
-      rc = SMV2_ERR_FORMAT;
+      rc = SM_ERR_FORMAT;
       goto fail;
     }
 
     /* Skip large constants table (8 bytes each). */
     if ((size_t)numConstants > (rawSize - off) / 8U) {
       free(funcs);
-      rc = SMV2_ERR_TRUNCATED;
+      rc = SM_ERR_TRUNCATED;
       goto fail;
     }
     off += (size_t)numConstants * 8U;
@@ -658,22 +658,22 @@ int StackMap_Parse(StackMapV2Index *idx,
     if (recCount + numRecords > recCap) {
       uint32_t newCap = (recCap == 0U) ? 64U : recCap;
       while (newCap < recCount + numRecords) {
-        if (newCap > SMV2_MAX_RECORDS / 2U) {
+        if (newCap > SM_MAX_RECORDS / 2U) {
           newCap = recCount + numRecords;
           break;
         }
         newCap *= 2U;
       }
-      if (newCap > SMV2_MAX_RECORDS) {
+      if (newCap > SM_MAX_RECORDS) {
         free(funcs);
-        rc = SMV2_ERR_LIMIT;
+        rc = SM_ERR_LIMIT;
         goto fail;
       }
       RecordTemp *grown = (RecordTemp *)realloc(
           recs, (size_t)newCap * sizeof(RecordTemp));
       if (grown == NULL) {
         free(funcs);
-        rc = SMV2_ERR_OOM;
+        rc = SM_ERR_OOM;
         goto fail;
       }
       recs = grown;
@@ -707,7 +707,7 @@ int StackMap_Parse(StackMapV2Index *idx,
           !read_u16(raw, rawSize, &off, &recReserved) ||
           !read_u16(raw, rawSize, &off, &numLocs)) {
         free(funcs);
-        rc = SMV2_ERR_TRUNCATED;
+        rc = SM_ERR_TRUNCATED;
         goto fail;
       }
       (void)patchPointId;
@@ -715,7 +715,7 @@ int StackMap_Parse(StackMapV2Index *idx,
 
       if ((size_t)numLocs > (rawSize - off) / 12U) {
         free(funcs);
-        rc = SMV2_ERR_TRUNCATED;
+        rc = SM_ERR_TRUNCATED;
         goto fail;
       }
       const uint8_t *locBase = raw + off;
@@ -724,7 +724,7 @@ int StackMap_Parse(StackMapV2Index *idx,
       /* Skip record trailer: align8, pad, numLiveOuts, LiveOut[numLiveOuts], align8. */
       if (!align8_checked(rawSize, &off)) {
         free(funcs);
-        rc = SMV2_ERR_TRUNCATED;
+        rc = SM_ERR_TRUNCATED;
         goto fail;
       }
       {
@@ -733,20 +733,20 @@ int StackMap_Parse(StackMapV2Index *idx,
         if (!read_u16(raw, rawSize, &off, &pad) ||
             !read_u16(raw, rawSize, &off, &numLiveOuts)) {
           free(funcs);
-          rc = SMV2_ERR_TRUNCATED;
+          rc = SM_ERR_TRUNCATED;
           goto fail;
         }
         (void)pad;
         size_t liveOutBytes = (size_t)numLiveOuts * 4U;
         if (liveOutBytes > rawSize - off) {
           free(funcs);
-          rc = SMV2_ERR_TRUNCATED;
+          rc = SM_ERR_TRUNCATED;
           goto fail;
         }
         off += liveOutBytes;
         if (!align8_checked(rawSize, &off)) {
           free(funcs);
-          rc = SMV2_ERR_TRUNCATED;
+          rc = SM_ERR_TRUNCATED;
           goto fail;
         }
       }
@@ -760,7 +760,7 @@ int StackMap_Parse(StackMapV2Index *idx,
       /* Guard fnAddr + instrOffset against 64-bit wraparound. */
       if ((uint64_t)instrOffset > UINT64_MAX - fnAddr) {
         free(funcs);
-        rc = SMV2_ERR_OVERFLOW;
+        rc = SM_ERR_OVERFLOW;
         goto fail;
       }
 
@@ -809,8 +809,8 @@ int StackMap_Parse(StackMapV2Index *idx,
         decode_llvm_loc(locBase, &l0);
         decode_llvm_loc(locBase + 12U, &l1);
         decode_llvm_loc(locBase + 24U, &l2);
-        if (l0.type == SMV2_LOC_CONSTANT && l1.type == SMV2_LOC_CONSTANT &&
-            l2.type == SMV2_LOC_CONSTANT && l2.offset >= 0 &&
+        if (l0.type == SM_LOC_CONSTANT && l1.type == SM_LOC_CONSTANT &&
+            l2.type == SM_LOC_CONSTANT && l2.offset >= 0 &&
             (uint32_t)l2.offset <= (uint32_t)numLocs - 3U) {
           gcStartIdx = 3U + (uint32_t)l2.offset;
           headerValid = true;
@@ -823,7 +823,7 @@ int StackMap_Parse(StackMapV2Index *idx,
           idx->stats.derivedFallbacks++;
         } else {
           free(funcs);
-          rc = SMV2_ERR_FORMAT;
+          rc = SM_ERR_FORMAT;
           goto fail;
         }
       }
@@ -850,7 +850,7 @@ int StackMap_Parse(StackMapV2Index *idx,
           idx->stats.derivedFallbacks++;
         } else {
           free(funcs);
-          rc = SMV2_ERR_FORMAT;
+          rc = SM_ERR_FORMAT;
           goto fail;
         }
       }
@@ -869,7 +869,7 @@ int StackMap_Parse(StackMapV2Index *idx,
               continue;
             }
             free(funcs);
-            rc = SMV2_ERR_FORMAT;
+            rc = SM_ERR_FORMAT;
             goto fail;
           }
 
@@ -887,21 +887,21 @@ int StackMap_Parse(StackMapV2Index *idx,
               break;
             }
             free(funcs);
-            rc = (baseLoc.type == SMV2_LOC_INDIRECT ||
-                  baseLoc.type == SMV2_LOC_REGISTER)
-                     ? SMV2_ERR_UNSUPPORTED_DERIVED
-                     : SMV2_ERR_FORMAT;
+            rc = (baseLoc.type == SM_LOC_INDIRECT ||
+                  baseLoc.type == SM_LOC_REGISTER)
+                     ? SM_ERR_UNSUPPORTED_DERIVED
+                     : SM_ERR_FORMAT;
             goto fail;
           }
 
           if (baseIsStack) {
             if (directStackCount >= REFMAP_MAX_SLOTS) {
               free(funcs);
-              rc = SMV2_ERR_LIMIT;
+              rc = SM_ERR_LIMIT;
               goto fail;
             }
             rc = work_bufs_ensure_direct(&wb, directStackCount + 1U);
-            if (rc != SMV2_OK) {
+            if (rc != SM_OK) {
               free(funcs);
               goto fail;
             }
@@ -929,21 +929,21 @@ int StackMap_Parse(StackMapV2Index *idx,
               break;
             }
             free(funcs);
-            rc = (derLoc.type == SMV2_LOC_INDIRECT ||
-                  derLoc.type == SMV2_LOC_REGISTER)
-                     ? SMV2_ERR_UNSUPPORTED_DERIVED
-                     : SMV2_ERR_FORMAT;
+            rc = (derLoc.type == SM_LOC_INDIRECT ||
+                  derLoc.type == SM_LOC_REGISTER)
+                     ? SM_ERR_UNSUPPORTED_DERIVED
+                     : SM_ERR_FORMAT;
             goto fail;
           }
 
           /* Enforce REFMAP_MAX_DERIVED on actual filtered derived pairs. */
           if (derivedCount >= REFMAP_MAX_DERIVED) {
             free(funcs);
-            rc = SMV2_ERR_LIMIT;
+            rc = SM_ERR_LIMIT;
             goto fail;
           }
           rc = work_bufs_ensure_derived(&wb, derivedCount + 1U);
-          if (rc != SMV2_OK) {
+          if (rc != SM_OK) {
             free(funcs);
             goto fail;
           }
@@ -963,7 +963,7 @@ int StackMap_Parse(StackMapV2Index *idx,
                 break;
               }
               free(funcs);
-              rc = SMV2_ERR_UNSUPPORTED_DERIVED;
+              rc = SM_ERR_UNSUPPORTED_DERIVED;
               goto fail;
             }
             derivedRegMaskUsed |= (1U << derCsrIdx);
@@ -978,7 +978,7 @@ int StackMap_Parse(StackMapV2Index *idx,
           idx->stats.derivedFallbacks++;
         } else {
           free(funcs);
-          rc = SMV2_ERR_UNSUPPORTED_DERIVED;
+          rc = SM_ERR_UNSUPPORTED_DERIVED;
           goto fail;
         }
       }
@@ -998,7 +998,7 @@ int StackMap_Parse(StackMapV2Index *idx,
                   break;
                 }
                 free(funcs);
-                rc = SMV2_ERR_UNSUPPORTED_DERIVED;
+                rc = SM_ERR_UNSUPPORTED_DERIVED;
                 goto fail;
               }
             }
@@ -1016,7 +1016,7 @@ int StackMap_Parse(StackMapV2Index *idx,
         idx->stats.emptyMapRecords++;
       } else {
         rc = work_bufs_ensure_codec(&wb, directStackCount, derivedCount);
-        if (rc != SMV2_OK) {
+        if (rc != SM_OK) {
           free(funcs);
           goto fail;
         }
@@ -1043,13 +1043,13 @@ int StackMap_Parse(StackMapV2Index *idx,
             idx->stats.derivedFallbacks++;
           } else {
             free(funcs);
-            rc = (encRc == REFMAP_ERR_DISJOINT) ? SMV2_ERR_UNSUPPORTED_DERIVED
-                                                : SMV2_ERR_REFMAP;
+            rc = (encRc == REFMAP_ERR_DISJOINT) ? SM_ERR_UNSUPPORTED_DERIVED
+                                                : SM_ERR_REFMAP;
             goto fail;
           }
         } else {
           rc = pool_builder_intern(&pool, wb.encoded, encLen, &mapOffset);
-          if (rc != SMV2_OK) {
+          if (rc != SM_OK) {
             free(funcs);
             goto fail;
           }
@@ -1076,7 +1076,7 @@ int StackMap_Parse(StackMapV2Index *idx,
     idx->stats.totalRecords += numRecords;
 
     if (!align8_checked(rawSize, &off)) {
-      rc = SMV2_ERR_TRUNCATED;
+      rc = SM_ERR_TRUNCATED;
       goto fail;
     }
   }
@@ -1098,7 +1098,7 @@ int StackMap_Parse(StackMapV2Index *idx,
     for (i = 0U; i < recCount; i++) {
       if (uniqueCount > 0U && recs[i].pc == recs[uniqueCount - 1U].pc) {
         if (opts->rejectDuplicatePcs) {
-          rc = SMV2_ERR_DUPLICATE_PC;
+          rc = SM_ERR_DUPLICATE_PC;
           goto fail;
         }
         if (memcmp(&recs[i].frame, &recs[uniqueCount - 1U].frame,
@@ -1124,7 +1124,7 @@ int StackMap_Parse(StackMapV2Index *idx,
     idx->frames = (SafepointFrameInfo *)malloc(
         (size_t)uniqueCount * sizeof(SafepointFrameInfo));
     if (idx->pcs == NULL || idx->frames == NULL) {
-      rc = SMV2_ERR_OOM;
+      rc = SM_ERR_OOM;
       goto fail;
     }
     uint32_t i;
@@ -1143,7 +1143,7 @@ int StackMap_Parse(StackMapV2Index *idx,
   idx->count = uniqueCount;
   idx->stats.uniquePcs = uniqueCount;
   idx->stats.poolBytes = pool.size;
-  return SMV2_OK;
+  return SM_OK;
 
 fail:
   free(recs);
@@ -1153,7 +1153,7 @@ fail:
   return rc;
 }
 
-void StackMap_Destroy(StackMapV2Index *idx) {
+void StackMap_Destroy(StackMapIndex *idx) {
   if (idx == NULL) {
     return;
   }
@@ -1164,13 +1164,13 @@ void StackMap_Destroy(StackMapV2Index *idx) {
   memset(idx, 0, sizeof(*idx));
 }
 
-void StackMap_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide) {
+void StackMap_SetPieSlide(StackMapIndex *idx, uintptr_t pieSlide) {
   if (idx != NULL) {
     idx->pieSlide = pieSlide;
   }
 }
 
-static StackFrameLookupStatus lookup_stripped_key(const StackMapV2Index *idx,
+static StackFrameLookupStatus lookup_stripped_key(const StackMapIndex *idx,
                                                   uintptr_t key,
                                                   SafepointFrameInfo *outInfo) {
   if (idx == NULL || outInfo == NULL || idx->count == 0U) {
@@ -1179,7 +1179,7 @@ static StackFrameLookupStatus lookup_stripped_key(const StackMapV2Index *idx,
 
   if (idx->hashSlots != NULL) {
     uint32_t slot = hash_pc(key) & idx->hashMask;
-    while (idx->hashSlots[slot] != SMV2_HASH_EMPTY) {
+    while (idx->hashSlots[slot] != SM_HASH_EMPTY) {
       uint32_t i = idx->hashSlots[slot];
       if (idx->pcs[i] == key) {
         *outInfo = idx->frames[i];
@@ -1251,7 +1251,7 @@ static bool is_valid_transition_info(const SafepointFrameInfo *info) {
 }
 
 static StackFrameLookupStatus lookup_with_transition_fallback(
-    const StackMapV2Index *idx,
+    const StackMapIndex *idx,
     uintptr_t key,
     SafepointFrameInfo *outInfo) {
   StackFrameLookupStatus status = lookup_stripped_key(idx, key, outInfo);
@@ -1277,7 +1277,7 @@ static StackFrameLookupStatus lookup_with_transition_fallback(
 StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
                                          void *lookupCtx) {
-  const StackMapV2Index *idx = (const StackMapV2Index *)lookupCtx;
+  const StackMapIndex *idx = (const StackMapIndex *)lookupCtx;
   if (idx == NULL || outInfo == NULL ||
       (idx->count == 0U && idx->transitionHook == NULL)) {
     return SFS_LOOKUP_UNKNOWN;
@@ -1292,7 +1292,7 @@ StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
   return lookup_with_transition_fallback(idx, key, outInfo);
 }
 
-StackFrameLookupStatus StackMap_LookupWithSlide(const StackMapV2Index *idx,
+StackFrameLookupStatus StackMap_LookupWithSlide(const StackMapIndex *idx,
                                                   uintptr_t runtimeIP,
                                                   uintptr_t pieSlide,
                                                   SafepointFrameInfo *outInfo) {

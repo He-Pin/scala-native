@@ -5,7 +5,7 @@
  */
 
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_STACKFRAME) || defined(SCALANATIVE_PRECISE_STACK)
 
 #include "ReferenceMap.h"
 

@@ -276,8 +276,8 @@ static void test_x86_64_synthetic(void) {
   assert(rf.csrPresentMask == (1U << 2)); /* only r12 saved */
   assert(rf.csrSaveOffsets[2] == 32U);    /* 48 - 16 */
 
-  /* Verify StackMapV2CsrSaveHook compatibility directly */
-  StackMapV2CsrSaveHook hook = CfiCsrExtractor_Hook;
+  /* Verify StackMapCsrSaveHook compatibility directly */
+  StackMapCsrSaveHook hook = CfiCsrExtractor_Hook;
   SafepointFrameInfo sfi;
   memset(&sfi, 0, sizeof(sfi));
   assert(hook(0x1000U, 0x1010U, 112U, &sfi, &idx) == true);
@@ -1101,34 +1101,34 @@ static void test_transition_hook_e2e(void) {
   sm_u64(&sm, 0x21000U); sm_u64(&sm, 56U); sm_u64(&sm, 1U);
   /* Record 0: Managed1 @ 0x20010, live ref in RBX (DWARF 3, CSR 0) + SP+8 */
   sm_u64(&sm, 1U); sm_u32(&sm, 0x10U); sm_u16(&sm, 0U); sm_u16(&sm, 7U);
-  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  sm_loc(&sm, SMV2_LOC_REGISTER, 8U, 3U, 0);
-  sm_loc(&sm, SMV2_LOC_REGISTER, 8U, 3U, 0);
-  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 8);
-  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 8);
+  sm_loc(&sm, SM_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SM_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SM_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SM_LOC_REGISTER, 8U, 3U, 0);
+  sm_loc(&sm, SM_LOC_REGISTER, 8U, 3U, 0);
+  sm_loc(&sm, SM_LOC_INDIRECT, 8U, 7U, 8);
+  sm_loc(&sm, SM_LOC_INDIRECT, 8U, 7U, 8);
   while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
   sm_u16(&sm, 0U); sm_u16(&sm, 0U);
   while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
   /* Record 1: Managed2 @ 0x21010, live ref in SP+16 */
   sm_u64(&sm, 2U); sm_u32(&sm, 0x10U); sm_u16(&sm, 0U); sm_u16(&sm, 5U);
-  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  sm_loc(&sm, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 16);
-  sm_loc(&sm, SMV2_LOC_INDIRECT, 8U, 7U, 16);
+  sm_loc(&sm, SM_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SM_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SM_LOC_CONSTANT, 8U, 0U, 0);
+  sm_loc(&sm, SM_LOC_INDIRECT, 8U, 7U, 16);
+  sm_loc(&sm, SM_LOC_INDIRECT, 8U, 7U, 16);
   while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
   sm_u16(&sm, 0U); sm_u16(&sm, 0U);
   while ((sm.len & 7U) != 0U) { bb_u8(&sm, 0U); }
 
-  StackMapV2Options smOpts;
+  StackMapOptions smOpts;
   memset(&smOpts, 0, sizeof(smOpts));
   smOpts.allowNonPointerLocations = true;
   smOpts.transitionHook = CfiCsrExtractor_TransitionHook;
   smOpts.transitionHookCtx = &cfiIdx;
-  StackMapV2Index smIdx;
-  assert(StackMap_Parse(&smIdx, sm.data, sm.len, &smOpts) == SMV2_OK);
+  StackMapIndex smIdx;
+  assert(StackMap_Parse(&smIdx, sm.data, sm.len, &smOpts) == SM_OK);
 
   const uintptr_t oldObj = (uintptr_t)0x30000000ULL;
   const uintptr_t newObj = (uintptr_t)0x40000000ULL;

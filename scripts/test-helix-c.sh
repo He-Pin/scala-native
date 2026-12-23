@@ -4,7 +4,7 @@ set -euo pipefail
 MODE="default"
 COMPRESSED=0
 COMPRESSED_SHIFT=3
-STACKFRAME_V2=0
+STACKFRAME=0
 PRECISE_STACK=0
 for arg in "$@"; do
   case "$arg" in
@@ -13,15 +13,15 @@ for arg in "$@"; do
     --ubsan)             MODE="ubsan" ;;
     --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3 ;;
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4 ;;
-    --stackframe-v2)     STACKFRAME_V2=1 ;;
+    --stackframe)     STACKFRAME=1 ;;
     --precise-stack)     PRECISE_STACK=1 ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2] [--precise-stack]"
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe-v2] [--precise-stack]" >&2
+      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack]" >&2
       exit 2
       ;;
   esac
@@ -69,10 +69,10 @@ CFG_FLAGS=(
 if [[ "$COMPRESSED" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")
 fi
-if [[ "$STACKFRAME_V2" -eq 1 ]]; then
+if [[ "$STACKFRAME" -eq 1 ]]; then
   CFG_FLAGS+=(
     -DSCALANATIVE_HELIX_STATEPOINT
-    -DSCALANATIVE_HELIX_STACKFRAME_V2
+    -DSCALANATIVE_HELIX_STACKFRAME
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice"
   )
 fi
@@ -92,8 +92,8 @@ LABEL="$MODE"
 if [[ "$COMPRESSED" -eq 1 ]]; then
   LABEL="${LABEL}+compressed(shift=${COMPRESSED_SHIFT})"
 fi
-if [[ "$STACKFRAME_V2" -eq 1 ]]; then
-  LABEL="${LABEL}+stackframe-v2"
+if [[ "$STACKFRAME" -eq 1 ]]; then
+  LABEL="${LABEL}+stackframe"
 fi
 echo "Building helix_gc_test ($LABEL) with $CC..."
 "$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" "${SRCS[@]}" -lpthread -lm -o "$OUT"
@@ -107,11 +107,11 @@ else
   "$OUT"
 fi
 
-if [[ "$STACKFRAME_V2" -eq 1 ]]; then
-  SFV2_OUT="$TMPWORK/helix_stack_frame_v2_test"
+if [[ "$STACKFRAME" -eq 1 ]]; then
+  SFV2_OUT="$TMPWORK/helix_stack_frame_test"
   SFV2_SRCS=(
-    "$ROOT/nativelib/src/test/c/helix_stack_frame_v2_test.c"
-    "$ROOT/nativelib/src/main/resources/scala-native/gc/helix/HelixStackFrameV2.c"
+    "$ROOT/nativelib/src/test/c/helix_stack_frame_test.c"
+    "$ROOT/nativelib/src/main/resources/scala-native/gc/helix/HelixStackFrame.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackFrameSlice.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackMapAdapter.c"
@@ -119,10 +119,10 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccOneshot.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/StackSliceDelimccMultishot.c"
   )
-  echo "Building helix_stack_frame_v2_test ($LABEL) with $CC..."
+  echo "Building helix_stack_frame_test ($LABEL) with $CC..."
   "$CC" "${SAN_FLAGS[@]}" \
     -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT -DSCALANATIVE_HELIX_STACKFRAME_V2 \
+    -DSCALANATIVE_GC_HELIX -DSCALANATIVE_HELIX_STATEPOINT -DSCALANATIVE_HELIX_STACKFRAME \
     "-I$ROOT/nativelib/src/main/resources/scala-native" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
@@ -131,7 +131,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
   if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
     codesign --force --sign - "$SFV2_OUT" >/dev/null 2>&1
   fi
-  echo "Running helix_stack_frame_v2_test ($LABEL)..."
+  echo "Running helix_stack_frame_test ($LABEL)..."
   if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
     "${RUN_PREFIX[@]}" "$SFV2_OUT"
   else

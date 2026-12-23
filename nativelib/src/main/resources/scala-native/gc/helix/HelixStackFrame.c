@@ -1,5 +1,5 @@
 /*
- * HelixStackFrameV2.c - Stage 1 bridge wiring StackFrameSlice v2,
+ * HelixStackFrame.c - Stage 1 bridge wiring StackFrameSlice v2,
  * StackMapAdapter, and CfiCsrExtractor into Helix root scanning.
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -9,9 +9,9 @@
 #define _GNU_SOURCE
 #endif
 
-#include "HelixStackFrameV2.h"
+#include "HelixStackFrame.h"
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -23,14 +23,14 @@
 static _Atomic(HelixSfv2VisitHandleChainFn) g_oneshotChainVisitor;
 static _Atomic(HelixSfv2ResolveBlobFn) g_multishotBlobResolver;
 
-static bool parseStackMapWithCfi(HelixStackFrameV2State *st,
+static bool parseStackMapWithCfi(HelixStackFrameState *st,
                                  const uint8_t *stackmapRaw,
                                  size_t stackmapSize,
                                  uintptr_t pieSlide) {
     if (st == NULL || stackmapRaw == NULL || stackmapSize == 0) {
         return false;
     }
-    StackMapV2Options smOpts;
+    StackMapOptions smOpts;
     memset(&smOpts, 0, sizeof(smOpts));
     smOpts.rejectDuplicatePcs = false;
     smOpts.fallbackOnUnsupportedDerived = true;
@@ -46,7 +46,7 @@ static bool parseStackMapWithCfi(HelixStackFrameV2State *st,
         smOpts.transitionHookCtx = &st->cfiIndex;
     }
     int rc = StackMap_Parse(&st->smIndex, stackmapRaw, stackmapSize, &smOpts);
-    if (rc != SMV2_OK) {
+    if (rc != SM_OK) {
         st->smReady = false;
         return false;
     }
@@ -55,7 +55,7 @@ static bool parseStackMapWithCfi(HelixStackFrameV2State *st,
     return true;
 }
 
-bool HelixStackFrameV2_InitFromBuffers(HelixStackFrameV2State *st,
+bool HelixStackFrame_InitFromBuffers(HelixStackFrameState *st,
                                        const uint8_t *stackmapRaw,
                                        size_t stackmapSize,
                                        const uint8_t *ehFrameRaw,
@@ -93,13 +93,13 @@ bool HelixStackFrameV2_InitFromBuffers(HelixStackFrameV2State *st,
     }
 
     if (!parseStackMapWithCfi(st, stackmapRaw, stackmapSize, pieSlide)) {
-        HelixStackFrameV2_Destroy(st);
+        HelixStackFrame_Destroy(st);
         return false;
     }
     return true;
 }
 
-void HelixStackFrameV2_Destroy(HelixStackFrameV2State *st) {
+void HelixStackFrame_Destroy(HelixStackFrameState *st) {
     if (st == NULL) {
         return;
     }
@@ -115,8 +115,8 @@ void HelixStackFrameV2_Destroy(HelixStackFrameV2State *st) {
     memset(st, 0, sizeof(*st));
 }
 
-StackFrameLookupStatus HelixStackFrameV2_Lookup(
-    const HelixStackFrameV2State *st, uintptr_t runtimeIP,
+StackFrameLookupStatus HelixStackFrame_Lookup(
+    const HelixStackFrameState *st, uintptr_t runtimeIP,
     SafepointFrameInfo *outInfo) {
     if (st == NULL || !st->smReady || outInfo == NULL) {
         return SFS_LOOKUP_UNKNOWN;
@@ -130,7 +130,7 @@ StackFrameLookupStatus HelixStackFrameV2_Lookup(
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 
-bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
+bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     if (st == NULL) {
         return false;
     }
@@ -164,7 +164,7 @@ bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
      * before invoking CfiCsrExtractor_TransitionHook (unsigned wrap-safe). */
     uint64_t ehVAddr =
         (ehData != NULL) ? (uint64_t)((uintptr_t)ehData - slide) : 0ULL;
-    return HelixStackFrameV2_InitFromBuffers(st, smData, (size_t)smSize, ehData,
+    return HelixStackFrame_InitFromBuffers(st, smData, (size_t)smSize, ehData,
                                              (size_t)ehSize, ehVAddr, slide,
                                              CFI_ARCH_HOST);
 }
@@ -198,7 +198,7 @@ static uintptr_t helixSfv2QuerySlide(void) {
     return bias;
 }
 
-bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
+bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     if (st == NULL) {
         return false;
     }
@@ -319,7 +319,7 @@ bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
     size_t smSize = (smLinkerData != NULL) ? smLinkerSize : smFileSize;
     bool ok = false;
     if (smData != NULL && smSize > 0) {
-        ok = HelixStackFrameV2_InitFromBuffers(st, smData, smSize, ehFileData,
+        ok = HelixStackFrame_InitFromBuffers(st, smData, smSize, ehFileData,
                                                ehFileSize, ehVAddr, slide,
                                                CFI_ARCH_HOST);
     }
@@ -331,7 +331,7 @@ bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
 
 #else
 
-bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st) {
+bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     if (st != NULL) {
         memset(st, 0, sizeof(*st));
         st->initialized = true;
@@ -394,7 +394,7 @@ static int helixSfv2FallbackAdapter(uintptr_t curSp, uint32_t remainingBytes,
     return wctx->fallbackFn(curSp, remainingBytes, curIP, wctx->userCtx);
 }
 
-bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
+bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
                                            uintptr_t curIP, uintptr_t curSp,
                                            uintptr_t stackEnd,
                                            HelixSfv2SlotFn slotFn,
@@ -449,7 +449,7 @@ bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
     return (rc == REFMAP_OK);
 }
 
-void HelixStackFrameV2_RegisterOneshotChainVisitor(
+void HelixStackFrame_RegisterOneshotChainVisitor(
     HelixSfv2VisitHandleChainFn fn) {
     if (atomic_load_explicit(&g_oneshotChainVisitor, memory_order_relaxed) !=
         fn) {
@@ -472,7 +472,7 @@ static bool consumeSlicePhaseDirty(void *sfs, void *rawPhaseBit) {
     return (prev & phaseBit) != 0U;
 }
 
-bool HelixStackFrameV2_ConsumeDirtyForHandle(void *suspendedStackHandle,
+bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
                                              HelixSfv2DirtyPhase phase) {
     if (suspendedStackHandle == NULL) {
         return false;
@@ -488,8 +488,8 @@ bool HelixStackFrameV2_ConsumeDirtyForHandle(void *suspendedStackHandle,
     return visitor(suspendedStackHandle, consumeSlicePhaseDirty, &phaseBit);
 }
 
-bool HelixStackFrameV2_WalkOneshotSliceSTW(
-    const HelixStackFrameV2State *st, const StackFrameSlice *slice,
+bool HelixStackFrame_WalkOneshotSliceSTW(
+    const HelixStackFrameState *st, const StackFrameSlice *slice,
     uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,
     HelixSfv2FallbackFn fallbackFn, void *ctx, HelixSfv2WalkResult *outResult) {
     if (outResult != NULL) {
@@ -538,7 +538,7 @@ bool HelixStackFrameV2_WalkOneshotSliceSTW(
 
 void scalanative_helix_oneshot_register_chain_visitor(
     HelixSfv2VisitHandleChainFn fn) {
-    HelixStackFrameV2_RegisterOneshotChainVisitor(fn);
+    HelixStackFrame_RegisterOneshotChainVisitor(fn);
 }
 
 void *scalanative_helix_oneshot_sfs_create(void) {
@@ -658,7 +658,7 @@ static const size_t kHelixMsCsrOffsets[HELIX_MS_CSR_COUNT] = {
 #endif
 
 typedef struct HelixMsLookupCtx {
-    const StackMapV2Index *smIndex;
+    const StackMapIndex *smIndex;
     bool sawUnknown;
 } HelixMsLookupCtx;
 
@@ -673,8 +673,8 @@ static StackFrameLookupStatus helixMsStrictLookup(
     return status;
 }
 
-bool HelixStackFrameV2_WalkMultishotSliceSTW(
-    const HelixStackFrameV2State *st, StackFrameSlice *slice, bool relocate,
+bool HelixStackFrame_WalkMultishotSliceSTW(
+    const HelixStackFrameState *st, StackFrameSlice *slice, bool relocate,
     HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
     HelixSfv2WalkResult *outResult) {
     if (outResult != NULL) {
@@ -879,7 +879,7 @@ void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs) {
     (void)StackSliceDelimccMultishot_EndResumeCopy((StackFrameSlice *)sfs);
 }
 
-void HelixStackFrameV2_RegisterMultishotBlobResolver(
+void HelixStackFrame_RegisterMultishotBlobResolver(
     HelixSfv2ResolveBlobFn fn) {
     if (atomic_load_explicit(&g_multishotBlobResolver, memory_order_relaxed) !=
         fn) {
@@ -888,7 +888,7 @@ void HelixStackFrameV2_RegisterMultishotBlobResolver(
     }
 }
 
-void *HelixStackFrameV2_ResolveMultishotSliceForBlob(const void *blobPayload,
+void *HelixStackFrame_ResolveMultishotSliceForBlob(const void *blobPayload,
                                                      size_t byteLength) {
     if (blobPayload == NULL || byteLength == 0U) {
         return NULL;
@@ -903,7 +903,7 @@ void *HelixStackFrameV2_ResolveMultishotSliceForBlob(const void *blobPayload,
 
 void scalanative_helix_multishot_register_blob_resolver(
     HelixSfv2ResolveBlobFn fn) {
-    HelixStackFrameV2_RegisterMultishotBlobResolver(fn);
+    HelixStackFrame_RegisterMultishotBlobResolver(fn);
 }
 
-#endif /* SCALANATIVE_HELIX_STACKFRAME_V2 */
+#endif /* SCALANATIVE_HELIX_STACKFRAME */

@@ -1,18 +1,18 @@
 /*
- * HelixStackFrameV2.h - Stage 1 bridge wiring StackFrameSlice v2,
+ * HelixStackFrame.h - Stage 1 bridge wiring StackFrameSlice v2,
  * StackMapAdapter, and CfiCsrExtractor into Helix root scanning.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#ifndef HELIX_STACK_FRAME_V2_H
-#define HELIX_STACK_FRAME_V2_H
+#ifndef HELIX_STACK_FRAME_H
+#define HELIX_STACK_FRAME_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
 
 #include "StackFrameSlice.h"
 #include "StackMapAdapter.h"
@@ -35,8 +35,8 @@ typedef void (*HelixSfv2SlotFn)(void **slot, bool isDerived, void **baseSlot,
 typedef int (*HelixSfv2FallbackFn)(uintptr_t curSp, uint32_t remainingBytes,
                                    uintptr_t curIP, void *ctx);
 
-typedef struct HelixStackFrameV2State {
-    StackMapV2Index smIndex;
+typedef struct HelixStackFrameState {
+    StackMapIndex smIndex;
     CfiCsrIndex cfiIndex;
     uintptr_t pieSlide;
     uint8_t *ehFrameOwned;
@@ -44,7 +44,7 @@ typedef struct HelixStackFrameV2State {
     bool smReady;
     bool cfiReady;
     bool initialized;
-} HelixStackFrameV2State;
+} HelixStackFrameState;
 
 typedef struct HelixSfv2WalkResult {
     int status;
@@ -60,13 +60,13 @@ typedef struct HelixSfv2WalkResult {
  * `.eh_frame` is absent or invalid, leaves `st->cfiReady = false` and disables
  * `transitionHook` so C transition frames conservatively fall back.
  * Thread-safety: caller must externally serialize concurrent calls to
- * `HelixStackFrameV2_LoadSelf` / `HelixStackFrameV2_Destroy` on the same `st`
+ * `HelixStackFrame_LoadSelf` / `HelixStackFrame_Destroy` on the same `st`
  * (or call once during init-once setup such as `HelixRoots_InitStackMap`). */
-bool HelixStackFrameV2_LoadSelf(HelixStackFrameV2State *st);
+bool HelixStackFrame_LoadSelf(HelixStackFrameState *st);
 
 /* Initialize a state from caller-supplied raw `.llvm_stackmaps` and optional
  * `.eh_frame` buffers (useful for tests and non-self-image fixtures). */
-bool HelixStackFrameV2_InitFromBuffers(HelixStackFrameV2State *st,
+bool HelixStackFrame_InitFromBuffers(HelixStackFrameState *st,
                                        const uint8_t *stackmapRaw,
                                        size_t stackmapSize,
                                        const uint8_t *ehFrameRaw,
@@ -76,14 +76,14 @@ bool HelixStackFrameV2_InitFromBuffers(HelixStackFrameV2State *st,
                                        CfiArch arch);
 
 /* Release all resources owned by `st`. Safe on zeroed states. */
-void HelixStackFrameV2_Destroy(HelixStackFrameV2State *st);
+void HelixStackFrame_Destroy(HelixStackFrameState *st);
 
 /* Walk an active carrier thread stack starting at `(curIP, curSp)` up to
  * `stackEnd` using `StackFrameSlice_ScanChainSTW` (const-safe, zero writes to
  * active carrier stack frames). Returns true if the walk reached a valid
  * completion (including conservative handling of C transition frames or
  * unknown tails via `fallbackFn`), false if inputs or state are invalid. */
-bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
+bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
                                            uintptr_t curIP, uintptr_t curSp,
                                            uintptr_t stackEnd,
                                            HelixSfv2SlotFn slotFn,
@@ -92,9 +92,9 @@ bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
                                            HelixSfv2WalkResult *outResult);
 
 /* Lookup a single runtime IP (PAC/TBI-stripped, PIE slide subtracted) against
- * the Stage 1 StackMapV2 + CfiCsr transition bridge. */
-StackFrameLookupStatus HelixStackFrameV2_Lookup(
-    const HelixStackFrameV2State *st, uintptr_t runtimeIP,
+ * the Stage 1 StackMap + CfiCsr transition bridge. */
+StackFrameLookupStatus HelixStackFrame_Lookup(
+    const HelixStackFrameState *st, uintptr_t runtimeIP,
     SafepointFrameInfo *outInfo);
 
 /* Per-phase dirty bits stored in unused StackFrameSlice::flags bits (5 and 6)
@@ -117,22 +117,22 @@ typedef bool (*HelixSfv2VisitHandleChainFn)(void *suspendedStackHandle,
                                             HelixSfv2VisitSliceFn visitFn,
                                             void *ctx);
 
-void HelixStackFrameV2_RegisterOneshotChainVisitor(
+void HelixStackFrame_RegisterOneshotChainVisitor(
     HelixSfv2VisitHandleChainFn fn);
 
 /* Atomically consume ONLY the requested phase's dirty bit across every node
  * in the `suspendedStackHandle` chain. Returns false when no visitor is
  * registered or when every node in the chain has a valid slice that is clean
  * for `phase`. Returns true if any node is dirty for `phase` or lacks a slice. */
-bool HelixStackFrameV2_ConsumeDirtyForHandle(void *suspendedStackHandle,
+bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
                                              HelixSfv2DirtyPhase phase);
 
 /* Walk a parked one-shot coroutine StackFrameSlice in STW (read-only) with
  * optional PROT_NONE guard-page skipping in the conservative fallback path.
  * Fails closed (returns false) if the slice is unpublished, missing stackmap,
  * encounters unsupported narrow locations, or returns a non-OK status. */
-bool HelixStackFrameV2_WalkOneshotSliceSTW(
-    const HelixStackFrameV2State *st, const StackFrameSlice *slice,
+bool HelixStackFrame_WalkOneshotSliceSTW(
+    const HelixStackFrameState *st, const StackFrameSlice *slice,
     uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,
     HelixSfv2FallbackFn fallbackFn, void *ctx, HelixSfv2WalkResult *outResult);
 
@@ -156,8 +156,8 @@ void scalanative_helix_oneshot_sfs_resume(void *sfs);
  * Fails closed (returns false) on missing stackmap, unverified/non-inline
  * layout, SFS_LOOKUP_UNKNOWN, REFMAP_ERR_FORMAT, unsupported narrow slots, or
  * active resume-copy guard (SFS_ERR_BUSY). */
-bool HelixStackFrameV2_WalkMultishotSliceSTW(
-    const HelixStackFrameV2State *st, StackFrameSlice *slice, bool relocate,
+bool HelixStackFrame_WalkMultishotSliceSTW(
+    const HelixStackFrameState *st, StackFrameSlice *slice, bool relocate,
     HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
     HelixSfv2WalkResult *outResult);
 
@@ -182,9 +182,9 @@ void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs);
 typedef void *(*HelixSfv2ResolveBlobFn)(const void *blobPayload,
                                         size_t byteLength);
 
-void HelixStackFrameV2_RegisterMultishotBlobResolver(
+void HelixStackFrame_RegisterMultishotBlobResolver(
     HelixSfv2ResolveBlobFn fn);
-void *HelixStackFrameV2_ResolveMultishotSliceForBlob(const void *blobPayload,
+void *HelixStackFrame_ResolveMultishotSliceForBlob(const void *blobPayload,
                                                      size_t byteLength);
 void scalanative_helix_multishot_register_blob_resolver(
     HelixSfv2ResolveBlobFn fn);
@@ -200,6 +200,6 @@ bool scalanative_helix_multishot_sfs_scan(
 }
 #endif
 
-#endif /* SCALANATIVE_HELIX_STACKFRAME_V2 */
+#endif /* SCALANATIVE_HELIX_STACKFRAME */
 
-#endif /* HELIX_STACK_FRAME_V2_H */
+#endif /* HELIX_STACK_FRAME_H */

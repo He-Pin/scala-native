@@ -4,8 +4,8 @@
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
 #include "HelixStackWatermark.h"
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-#include "HelixStackFrameV2.h"
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+#include "HelixStackFrame.h"
 #endif
 #include <stdatomic.h>
 
@@ -151,9 +151,9 @@ static void helix_scanObjectConservativeFieldsEx(
             ArrayHeader *ah = (ArrayHeader *)obj;
             size_t limit = BlobArray_ScannableLimit(ah);
             uint8_t *start = (uint8_t *)(ah + 1);
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
             void *msSfs =
-                HelixStackFrameV2_ResolveMultishotSliceForBlob(start, limit);
+                HelixStackFrame_ResolveMultishotSliceForBlob(start, limit);
             if (msSfs != NULL &&
                 scalanative_helix_multishot_sfs_scan(
                     msSfs, /*relocate=*/false,
@@ -367,8 +367,8 @@ void helix_scanSpecialEntrySTW(
             onObj == NULL) {
             if (entry->youngCleanHandle == curHandle) {
                 bool sfsDirty = false;
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-                sfsDirty = HelixStackFrameV2_ConsumeDirtyForHandle(
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
                     curHandle, HELIX_SFV2_DIRTY_YOUNG);
 #endif
                 if (!sfsDirty) {
@@ -378,8 +378,8 @@ void helix_scanSpecialEntrySTW(
                     return;
                 }
             } else {
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-                (void)HelixStackFrameV2_ConsumeDirtyForHandle(
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                (void)HelixStackFrame_ConsumeDirtyForHandle(
                     curHandle, HELIX_SFV2_DIRTY_YOUNG);
 #endif
             }
@@ -399,8 +399,8 @@ void helix_scanSpecialEntrySTW(
         // `oldMarkScannedHandle` so dormant VTs unchanged at Final-Mark STW
         // only need an O(1) `markedIn` stamp with zero stack re-scanning.
         if (isOldMarkSnapshot) {
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-            (void)HelixStackFrameV2_ConsumeDirtyForHandle(curHandle,
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+            (void)HelixStackFrame_ConsumeDirtyForHandle(curHandle,
                                                           HELIX_SFV2_DIRTY_OLD);
 #endif
             bool scannedAny = false;

@@ -3,8 +3,8 @@
 
 #include "HelixCollectorInternal.h"
 #include "stackOverflowGuards.h"
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-#include "HelixStackFrameV2.h"
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+#include "HelixStackFrame.h"
 #endif
 
 static void enterOldMarkWorker(HelixHeap *heap) {
@@ -1112,8 +1112,8 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                     if (curHandle != NULL &&
                         entry->oldMarkScannedHandle == curHandle) {
                         bool sfsDirty = false;
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-                        sfsDirty = HelixStackFrameV2_ConsumeDirtyForHandle(
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                        sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
                             curHandle, HELIX_SFV2_DIRTY_OLD);
 #endif
                         if (!sfsDirty) {
@@ -1123,8 +1123,8 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                             continue;
                         }
                     } else if (curHandle != NULL) {
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-                        (void)HelixStackFrameV2_ConsumeDirtyForHandle(
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                        (void)HelixStackFrame_ConsumeDirtyForHandle(
                             curHandle, HELIX_SFV2_DIRTY_OLD);
 #endif
                     }

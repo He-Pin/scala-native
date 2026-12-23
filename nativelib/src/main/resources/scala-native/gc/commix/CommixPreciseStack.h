@@ -54,7 +54,7 @@ typedef void *(*CommixPreciseResolveBlobFn)(const void *blobPayload,
                                             size_t byteLength);
 
 typedef struct CommixPreciseStackState {
-    StackMapV2Index smIndex;
+    StackMapIndex smIndex;
     CfiCsrIndex cfiIndex;
     uintptr_t pieSlide;
     uint8_t *ehFrameOwned;

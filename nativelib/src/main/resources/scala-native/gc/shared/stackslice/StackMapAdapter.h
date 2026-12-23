@@ -18,30 +18,30 @@ extern "C" {
 #endif
 
 /* Return codes. */
-#define SMV2_OK                       (0)
-#define SMV2_ERR_ARG                  (-1)
-#define SMV2_ERR_VERSION              (-2)
-#define SMV2_ERR_TRUNCATED            (-3)
-#define SMV2_ERR_OVERFLOW             (-4)
-#define SMV2_ERR_FORMAT               (-5)
-#define SMV2_ERR_LIMIT                (-6)
-#define SMV2_ERR_DUPLICATE_PC         (-7)
-#define SMV2_ERR_OOM                  (-8)
-#define SMV2_ERR_REFMAP               (-9)
-#define SMV2_ERR_UNSUPPORTED_DERIVED  (-10)
+#define SM_OK                       (0)
+#define SM_ERR_ARG                  (-1)
+#define SM_ERR_VERSION              (-2)
+#define SM_ERR_TRUNCATED            (-3)
+#define SM_ERR_OVERFLOW             (-4)
+#define SM_ERR_FORMAT               (-5)
+#define SM_ERR_LIMIT                (-6)
+#define SM_ERR_DUPLICATE_PC         (-7)
+#define SM_ERR_OOM                  (-8)
+#define SM_ERR_REFMAP               (-9)
+#define SM_ERR_UNSUPPORTED_DERIVED  (-10)
 
 /* LLVM StackMap v3 Location types (per LLVM docs/StackMaps.rst). */
-#define SMV2_LOC_REGISTER     ((uint8_t)1U)
-#define SMV2_LOC_DIRECT       ((uint8_t)2U)
-#define SMV2_LOC_INDIRECT     ((uint8_t)3U)
-#define SMV2_LOC_CONSTANT     ((uint8_t)4U)
-#define SMV2_LOC_CONST_INDEX  ((uint8_t)5U)
+#define SM_LOC_REGISTER     ((uint8_t)1U)
+#define SM_LOC_DIRECT       ((uint8_t)2U)
+#define SM_LOC_INDIRECT     ((uint8_t)3U)
+#define SM_LOC_CONSTANT     ((uint8_t)4U)
+#define SM_LOC_CONST_INDEX  ((uint8_t)5U)
 
 /* Hard DoS bounds when parsing untrusted or malformed sections. */
-#define SMV2_MAX_FUNCTIONS    ((uint32_t)1048576U)
-#define SMV2_MAX_CONSTANTS    ((uint32_t)1048576U)
-#define SMV2_MAX_RECORDS      ((uint32_t)2097152U)
-#define SMV2_MAX_LOCATIONS    ((uint16_t)65535U)
+#define SM_MAX_FUNCTIONS    ((uint32_t)1048576U)
+#define SM_MAX_CONSTANTS    ((uint32_t)1048576U)
+#define SM_MAX_RECORDS      ((uint32_t)2097152U)
+#define SM_MAX_LOCATIONS    ((uint16_t)65535U)
 
 /*
  * Optional hook supplying per-safepoint DWARF/CFI frame geometry and
@@ -53,7 +53,7 @@ extern "C" {
  * Returns true if CFI metadata was populated for this safepoint, false to
  * keep defaults (or fall back conservatively for dynamic frames).
  */
-typedef bool (*StackMapV2CsrSaveHook)(
+typedef bool (*StackMapCsrSaveHook)(
     uintptr_t funcAddr,
     uintptr_t strippedPC,
     uint64_t rawStackSize,
@@ -65,7 +65,7 @@ typedef bool (*StackMapV2CsrSaveHook)(
  * FP-indirect stack slots into SP-relative offsets [SP + (fpToSpDelta + off)].
  * Return false for variable or unverified FP frames.
  */
-typedef bool (*StackMapV2FpDeltaHook)(
+typedef bool (*StackMapFpDeltaHook)(
     uintptr_t funcAddr,
     uintptr_t strippedPC,
     uint64_t rawStackSize,
@@ -79,28 +79,28 @@ typedef bool (*StackMapV2FpDeltaHook)(
  * Returns true if outInfo was populated with valid frame geometry
  * (callerSpDeltaBytes > 0, valid returnAddrOffset, and saved CSR offsets).
  */
-typedef bool (*StackMapV2TransitionHook)(
+typedef bool (*StackMapTransitionHook)(
     uintptr_t strippedPC,
     SafepointFrameInfo *outInfo,
     void *ctx);
 
-typedef struct StackMapV2Options {
-  bool rejectDuplicatePcs;           /* True -> return SMV2_ERR_DUPLICATE_PC */
+typedef struct StackMapOptions {
+  bool rejectDuplicatePcs;           /* True -> return SM_ERR_DUPLICATE_PC */
   bool fallbackOnUnsupportedDerived; /* True -> mark record REFMAP_UNKNOWN_OFFSET
                                         instead of failing parse */
   bool allowNonPointerLocations;     /* True -> skip non-Indirect/non-Reg or
                                         non-pointer-sized direct locations */
   uintptr_t pieSlide;                /* Optional runtime ASLR slide subtracted
                                         in StackMap_Lookup */
-  StackMapV2CsrSaveHook csrHook;     /* Optional DWARF/CFI CSR/frame hook */
+  StackMapCsrSaveHook csrHook;     /* Optional DWARF/CFI CSR/frame hook */
   void *csrHookCtx;
-  StackMapV2FpDeltaHook fpDeltaHook; /* Optional verified FP-to-SP delta hook */
+  StackMapFpDeltaHook fpDeltaHook; /* Optional verified FP-to-SP delta hook */
   void *fpDeltaHookCtx;
-  StackMapV2TransitionHook transitionHook; /* Optional C-transition CFI hook */
+  StackMapTransitionHook transitionHook; /* Optional C-transition CFI hook */
   void *transitionHookCtx;
-} StackMapV2Options;
+} StackMapOptions;
 
-typedef struct StackMapV2Stats {
+typedef struct StackMapStats {
   uint32_t totalFunctions;
   uint32_t totalConstants;
   uint32_t totalRecords;
@@ -116,9 +116,9 @@ typedef struct StackMapV2Stats {
   uint32_t csrHookHits;
   uint32_t csrHookMisses;
   uint32_t poolBytes;
-} StackMapV2Stats;
+} StackMapStats;
 
-typedef struct StackMapV2Index {
+typedef struct StackMapIndex {
   uint8_t *pool;
   uint32_t poolSize;
   uintptr_t *pcs;                 /* Sorted SFS_StripCodePtr-keyed PCs */
@@ -127,30 +127,30 @@ typedef struct StackMapV2Index {
   uint32_t *hashSlots;            /* Power-of-2 open-addressing -> index */
   uint32_t hashMask;
   uintptr_t pieSlide;             /* Runtime ASLR slide subtracted in Lookup */
-  StackMapV2TransitionHook transitionHook;
+  StackMapTransitionHook transitionHook;
   void *transitionHookCtx;
-  StackMapV2Stats stats;
-} StackMapV2Index;
+  StackMapStats stats;
+} StackMapIndex;
 
 /*
  * Parse one or more concatenated LLVM .llvm_stackmaps v3 sections into a
  * deduplicated ReferenceMap v2 byte pool and sorted + hashed PC index.
  * On error, idx is zeroed and no memory is leaked.
  */
-int StackMap_Parse(StackMapV2Index *idx,
+int StackMap_Parse(StackMapIndex *idx,
                      const uint8_t *raw,
                      size_t rawSize,
-                     const StackMapV2Options *opts);
+                     const StackMapOptions *opts);
 
-void StackMap_Destroy(StackMapV2Index *idx);
+void StackMap_Destroy(StackMapIndex *idx);
 
 /*
  * Set or update the runtime PIE/ASLR slide subtracted inside StackMap_Lookup.
  */
-void StackMap_SetPieSlide(StackMapV2Index *idx, uintptr_t pieSlide);
+void StackMap_SetPieSlide(StackMapIndex *idx, uintptr_t pieSlide);
 
 /*
- * StackFrameSliceLookupFn-compatible callback (lookupCtx = const StackMapV2Index *).
+ * StackFrameSliceLookupFn-compatible callback (lookupCtx = const StackMapIndex *).
  */
 StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
@@ -160,7 +160,7 @@ StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
  * Lookup helper that strips code-pointer tags (PAC/TBI) and subtracts pieSlide
  * before probing the index.
  */
-StackFrameLookupStatus StackMap_LookupWithSlide(const StackMapV2Index *idx,
+StackFrameLookupStatus StackMap_LookupWithSlide(const StackMapIndex *idx,
                                                   uintptr_t runtimeIP,
                                                   uintptr_t pieSlide,
                                                   SafepointFrameInfo *outInfo);
@@ -179,7 +179,7 @@ uint32_t StackMap_DwarfRegToCsrIdx(uint16_t dwarfReg);
  * `frameSizeBytes - sizeof(void *)`, which is exact only when the prologue
  * stores `x30` (LR) at the top slot of the frame. For frames using
  * `stp x29, x30, [sp, #-frameSize]!` (where `x30` sits at `sp + 8`), supply
- * the exact offset via `StackMapV2Options.csrHook` / external CFI metadata.
+ * the exact offset via `StackMapOptions.csrHook` / external CFI metadata.
  */
 uint32_t StackMap_ArchCallerSpDelta(uint32_t frameSizeBytes);
 int32_t StackMap_ArchReturnAddrOffset(uint32_t frameSizeBytes);

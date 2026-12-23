@@ -1,6 +1,6 @@
 /*
  * CfiCsrExtractor.h - Clean-room .eh_frame / DWARF CFI callee-saved register
- * (CSR) save-offset extractor for StackMapV2CsrSaveHook.
+ * (CSR) save-offset extractor for StackMapCsrSaveHook.
  *
  * SPDX-License-Identifier: Apache-2.0
  * Clean-room implementation, C99/C11/C++17 compatible, zero external copyleft
@@ -173,7 +173,7 @@ CfiFrameStatus CfiCsrIndex_QueryFde(const CfiCsrIndex *idx,
                                     CfiResolvedFrame *outFrame);
 
 /*
- * StackMapV2CsrSaveHook-compatible callback (ctx = const CfiCsrIndex *).
+ * StackMapCsrSaveHook-compatible callback (ctx = const CfiCsrIndex *).
  * Queries CFI state at (strippedPC - 1) when strippedPC > funcAddr (handling
  * noreturn tail calls where RA == fde->pcEnd and shrink-wrap epilogues) and
  * verifies fde->pcBegin <= funcAddr. Writes back callerSpDeltaBytes,
@@ -188,7 +188,7 @@ bool CfiCsrExtractor_Hook(uintptr_t funcAddr,
                           void *ctx);
 
 /*
- * StackMapV2FpDeltaHook-compatible callback (ctx = const CfiCsrIndex *).
+ * StackMapFpDeltaHook-compatible callback (ctx = const CfiCsrIndex *).
  * Returns true and sets *outFpToSpDelta = (spToCfa - cfaOffset) only for
  * verified fixed FP-based frames when allowFpFrameSizeFallback and
  * attestNoDynamicStack are both enabled.
@@ -200,7 +200,7 @@ bool CfiCsrExtractor_FpDeltaHook(uintptr_t funcAddr,
                                  void *ctx);
 
 /*
- * StackMapV2TransitionHook-compatible callback (ctx = const CfiCsrIndex *).
+ * StackMapTransitionHook-compatible callback (ctx = const CfiCsrIndex *).
  * Rejects strippedPC == 0 and queries .eh_frame at (strippedPC - 1) (DWARF
  * RA - 1). Accepts SP-based frames only with known fixed callerSpDeltaBytes
  * and returnAddrOffset, populating outInfo->callerSpDeltaBytes,

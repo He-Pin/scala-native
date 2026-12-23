@@ -4,7 +4,7 @@ extern void scalanative_helix_on_stack_switch(void);
 extern void *scalanative_helix_swap_stack_roots(void *newHead);
 extern void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) && !defined(_WIN32) && \
+#if defined(SCALANATIVE_HELIX_STACKFRAME) && !defined(_WIN32) && \
     (defined(__x86_64__) || defined(__aarch64__))
 #define HELIX_ONESHOT_SFV2 1
 #include <stdbool.h>

@@ -2,7 +2,7 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 extern void scalanative_helix_on_stack_switch(void);
 #endif
-#if defined(SCALANATIVE_GC_HELIX) && defined(SCALANATIVE_HELIX_STACKFRAME_V2) &&     !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&                             (defined(__x86_64__) || defined(__aarch64__))
+#if defined(SCALANATIVE_GC_HELIX) && defined(SCALANATIVE_HELIX_STACKFRAME) &&     !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&                             (defined(__x86_64__) || defined(__aarch64__))
 #define HELIX_MULTISHOT_SFV2 1
 #include <stddef.h>
 #include <stdbool.h>

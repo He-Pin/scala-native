@@ -27,7 +27,7 @@ static bool parseStackMapWithCfi(CommixPreciseStackState *st,
     if (st == NULL || stackmapRaw == NULL || stackmapSize == 0) {
         return false;
     }
-    StackMapV2Options smOpts;
+    StackMapOptions smOpts;
     memset(&smOpts, 0, sizeof(smOpts));
     smOpts.rejectDuplicatePcs = false;
     smOpts.fallbackOnUnsupportedDerived = true;
@@ -42,7 +42,7 @@ static bool parseStackMapWithCfi(CommixPreciseStackState *st,
         smOpts.transitionHookCtx = &st->cfiIndex;
     }
     int rc = StackMap_Parse(&st->smIndex, stackmapRaw, stackmapSize, &smOpts);
-    if (rc != SMV2_OK) {
+    if (rc != SM_OK) {
         st->smReady = false;
         return false;
     }

@@ -1,12 +1,12 @@
 /*
  * CfiCsrExtractor.c - Clean-room .eh_frame / DWARF CFI callee-saved register
- * (CSR) save-offset extractor for StackMapV2CsrSaveHook.
+ * (CSR) save-offset extractor for StackMapCsrSaveHook.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2) || defined(SCALANATIVE_PRECISE_STACK)
+#if defined(SCALANATIVE_HELIX_STACKFRAME) || defined(SCALANATIVE_PRECISE_STACK)
 
 #include "CfiCsrExtractor.h"
 

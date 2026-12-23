@@ -12,9 +12,9 @@
 #include <string.h>
 #include <time.h>
 #include "HelixStackMap.h"
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
-#include "HelixStackFrameV2.h"
-static HelixStackFrameV2State g_sfv2State;
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+#include "HelixStackFrame.h"
+static HelixStackFrameState g_sfv2State;
 static bool g_sfv2Enabled = false;
 static bool g_sfv2Ready = false;
 #endif
@@ -484,7 +484,7 @@ static void scanStackRootFrames(HelixRootScanCtx *ctx, MutatorThread *thread,
 }
 #endif
 
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
 static void helixSfv2SlotCb(void **slot, bool isDerived, void **baseSlot,
                             void *rawCtx) {
     HelixRootScanCtx *ctx = (HelixRootScanCtx *)rawCtx;
@@ -563,7 +563,7 @@ bool scalanative_helix_oneshot_sfs_scan(
         size_t snapDeferred = rootCtx->spPreciseDeferred;
         size_t snapPinned = rootCtx->spPrecisePinned;
         HelixSfv2WalkResult res;
-        if (HelixStackFrameV2_WalkOneshotSliceSTW(
+        if (HelixStackFrame_WalkOneshotSliceSTW(
                 &g_sfv2State, slice, (uintptr_t)guardPage,
                 guardPage != NULL ? guardPageSize : 0U, helixSfv2SlotCb,
                 helixSfv2FallbackCb, rootCtx, &res)) {
@@ -585,7 +585,7 @@ bool scalanative_helix_oneshot_sfs_scan(
     bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
     uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
     HelixSfv2WalkResult res;
-    if (HelixStackFrameV2_WalkOneshotSliceSTW(
+    if (HelixStackFrame_WalkOneshotSliceSTW(
             &g_sfv2State, slice, (uintptr_t)guardPage,
             guardPage != NULL ? guardPageSize : 0U, helixSfv2RangeSlotCb,
             helixSfv2RangeFallbackCb, &rctx, &res)) {
@@ -628,7 +628,7 @@ bool scalanative_helix_multishot_sfs_scan(
         size_t snapDeferred = rootCtx->spPreciseDeferred;
         size_t snapPinned = rootCtx->spPrecisePinned;
         HelixSfv2WalkResult res;
-        if (HelixStackFrameV2_WalkMultishotSliceSTW(
+        if (HelixStackFrame_WalkMultishotSliceSTW(
                 &g_sfv2State, slice, false, helixSfv2SlotCb,
                 helixSfv2FallbackCb, rootCtx, &res)) {
             return true;
@@ -649,7 +649,7 @@ bool scalanative_helix_multishot_sfs_scan(
     bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
     uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
     HelixSfv2WalkResult res;
-    if (HelixStackFrameV2_WalkMultishotSliceSTW(
+    if (HelixStackFrame_WalkMultishotSliceSTW(
             &g_sfv2State, slice, relocate, helixSfv2RangeSlotCb,
             helixSfv2RangeFallbackCb, &rctx, &res)) {
         if (sctx != NULL) {
@@ -800,7 +800,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                         const HelixStackMapEntry *hit =
                             helixSmFindCached(retCand - g_rootsPieSlide);
                         if (hit != NULL) {
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
                             if (g_sfv2Enabled && g_sfv2Ready) {
                                 size_t snapPreciseCount =
                                     (ctx->preciseOut != NULL)
@@ -809,7 +809,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                 size_t snapDeferred = ctx->spPreciseDeferred;
                                 size_t snapPinned = ctx->spPrecisePinned;
                                 HelixSfv2WalkResult sfv2Res;
-                                if (HelixStackFrameV2_WalkCarrierStackSTW(
+                                if (HelixStackFrame_WalkCarrierStackSTW(
                                         &g_sfv2State, retCand, nextSp,
                                         (uintptr_t)to, helixSfv2SlotCb,
                                         helixSfv2FallbackCb, ctx, &sfv2Res)) {
@@ -1850,12 +1850,12 @@ bool HelixRoots_InitStackMap(void) {
         }
         g_smAvailable = HelixStackMap_LoadFromSelfElf(
             &g_rootsStackMap, &g_rootsStackMapRaw, &g_rootsPieSlide);
-#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
         /* Init-once env toggle (matches GC_HELIX_STATEPOINT_* semantics). */
-        const char *sfv2Env = getenv("GC_HELIX_STACKFRAME_V2");
+        const char *sfv2Env = getenv("GC_HELIX_STACKFRAME");
         g_sfv2Enabled = (sfv2Env == NULL || !(sfv2Env[0] == '0' && sfv2Env[1] == '\0'));
         if (g_sfv2Enabled && g_smAvailable) {
-            g_sfv2Ready = HelixStackFrameV2_LoadSelf(&g_sfv2State);
+            g_sfv2Ready = HelixStackFrame_LoadSelf(&g_sfv2State);
         }
 #endif
         if (logInit) {

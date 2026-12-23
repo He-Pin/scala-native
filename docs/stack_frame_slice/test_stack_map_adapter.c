@@ -187,27 +187,27 @@ static bool fixed_fp_delta_hook(uintptr_t funcAddr,
 /* ---------- Unit tests ---------- */
 
 static void test_reject_bad_inputs(void) {
-  StackMapV2Index idx;
-  assert(StackMap_Parse(NULL, NULL, 0U, NULL) == SMV2_ERR_ARG);
-  assert(StackMap_Parse(&idx, NULL, 0U, NULL) == SMV2_ERR_TRUNCATED);
+  StackMapIndex idx;
+  assert(StackMap_Parse(NULL, NULL, 0U, NULL) == SM_ERR_ARG);
+  assert(StackMap_Parse(&idx, NULL, 0U, NULL) == SM_ERR_TRUNCATED);
 
   /* Version != 3 rejected. */
   Buf b = {NULL, 0U, 0U};
   emit_header(&b, 2U, 0U, 0U, 0U);
-  assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_VERSION);
+  assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SM_ERR_VERSION);
   free(b.data);
 
   /* DoS bound: huge numFunctions rejected without OOM. */
   Buf dos = {NULL, 0U, 0U};
-  emit_header(&dos, 3U, SMV2_MAX_FUNCTIONS + 1U, 0U, 0U);
-  assert(StackMap_Parse(&idx, dos.data, dos.size, NULL) == SMV2_ERR_LIMIT);
+  emit_header(&dos, 3U, SM_MAX_FUNCTIONS + 1U, 0U, 0U);
+  assert(StackMap_Parse(&idx, dos.data, dos.size, NULL) == SM_ERR_LIMIT);
   free(dos.data);
 
   /* Truncated function table. */
   Buf tr = {NULL, 0U, 0U};
   emit_header(&tr, 3U, 1U, 0U, 0U);
   buf_u64(&tr, 0x1000U); /* only 8 bytes instead of 24 */
-  assert(StackMap_Parse(&idx, tr.data, tr.size, NULL) == SMV2_ERR_TRUNCATED);
+  assert(StackMap_Parse(&idx, tr.data, tr.size, NULL) == SM_ERR_TRUNCATED);
   free(tr.data);
 
   /* Truncated record location array. */
@@ -215,8 +215,8 @@ static void test_reject_bad_inputs(void) {
   emit_header(&tr2, 3U, 1U, 0U, 1U);
   emit_func(&tr2, 0x1000U, 64U, 1U);
   emit_sp_header(&tr2, 1U, 0x10U, 4U);
-  emit_loc(&tr2, SMV2_LOC_CONSTANT, 8U, 0U, 0); /* only 1 of 4 locs */
-  assert(StackMap_Parse(&idx, tr2.data, tr2.size, NULL) == SMV2_ERR_TRUNCATED);
+  emit_loc(&tr2, SM_LOC_CONSTANT, 8U, 0U, 0); /* only 1 of 4 locs */
+  assert(StackMap_Parse(&idx, tr2.data, tr2.size, NULL) == SM_ERR_TRUNCATED);
   free(tr2.data);
 
   printf("[PASS] test_reject_bad_inputs\n");
@@ -231,9 +231,9 @@ static void test_empty_direct_csr_derived_and_dedup(void) {
 
   /* Record 0: empty safepoint (0 GC pairs after 3 header constants). */
   emit_sp_header(&b, 100U, 0x10U, 3U);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0); /* numDeopt = 0 */
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0); /* numDeopt = 0 */
   emit_sp_trailer(&b);
 
   /* Record 1: 1 direct stack slot (+8) + 1 direct CSR reg (rbx/x19) + 1 derived stack slot (+16 <- +8). */
@@ -248,48 +248,48 @@ static void test_empty_direct_csr_derived_and_dedup(void) {
   uint16_t csrReg = 0U;
 #endif
   emit_sp_header(&b, 101U, 0x20U, 7U);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
   /* pair 0: base=+8, derived=+16 */
-  emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
-  emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 16);
+  emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 8);
+  emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 16);
   /* pair 1: self-rooted CSR reg */
-  emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrReg, 0);
-  emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrReg, 0);
+  emit_loc(&b, SM_LOC_REGISTER, 8U, csrReg, 0);
+  emit_loc(&b, SM_LOC_REGISTER, 8U, csrReg, 0);
   emit_sp_trailer(&b);
 
   /* Record 2: identical refmap to Record 1 -> must deduplicate in pool! */
   emit_sp_header(&b, 102U, 0x30U, 7U);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
-  emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 16);
-  emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrReg, 0);
-  emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrReg, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 8);
+  emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 16);
+  emit_loc(&b, SM_LOC_REGISTER, 8U, csrReg, 0);
+  emit_loc(&b, SM_LOC_REGISTER, 8U, csrReg, 0);
   emit_sp_trailer(&b);
 
   /* Record 3: function 2, same direct stack slot (+8) and CSR reg. */
   emit_sp_header(&b, 103U, 0x08U, 7U);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
-  emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 16);
-  emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrReg, 0);
-  emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrReg, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 8);
+  emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 16);
+  emit_loc(&b, SM_LOC_REGISTER, 8U, csrReg, 0);
+  emit_loc(&b, SM_LOC_REGISTER, 8U, csrReg, 0);
   emit_sp_trailer(&b);
 
-  StackMapV2Options opts;
+  StackMapOptions opts;
   memset(&opts, 0, sizeof(opts));
   opts.rejectDuplicatePcs = true;
   opts.csrHook = sample_csr_hook;
 
-  StackMapV2Index idx;
+  StackMapIndex idx;
   int rc = StackMap_Parse(&idx, b.data, b.size, &opts);
-  if (rc != SMV2_OK) { fprintf(stderr, "rc=%d\n", rc); }
-  assert(rc == SMV2_OK);
+  if (rc != SM_OK) { fprintf(stderr, "rc=%d\n", rc); }
+  assert(rc == SM_OK);
   assert(idx.stats.totalFunctions == 2U);
   assert(idx.stats.totalRecords == 4U);
   assert(idx.stats.uniquePcs == 4U);
@@ -349,25 +349,25 @@ static void test_duplicate_pcs_and_unsupported_derived(void) {
   emit_header(&dup, 3U, 1U, 0U, 2U);
   emit_func(&dup, 0x1000U, 32U, 2U);
   emit_sp_header(&dup, 1U, 0x10U, 3U);
-  emit_loc(&dup, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&dup, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&dup, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&dup, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&dup, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&dup, SM_LOC_CONSTANT, 8U, 0U, 0);
   emit_sp_trailer(&dup);
   emit_sp_header(&dup, 2U, 0x10U, 3U);
-  emit_loc(&dup, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&dup, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&dup, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&dup, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&dup, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&dup, SM_LOC_CONSTANT, 8U, 0U, 0);
   emit_sp_trailer(&dup);
 
-  StackMapV2Index idx;
-  StackMapV2Options opts;
+  StackMapIndex idx;
+  StackMapOptions opts;
   memset(&opts, 0, sizeof(opts));
   opts.rejectDuplicatePcs = true;
   assert(StackMap_Parse(&idx, dup.data, dup.size, &opts) ==
-         SMV2_ERR_DUPLICATE_PC);
+         SM_ERR_DUPLICATE_PC);
 
   opts.rejectDuplicatePcs = false;
-  assert(StackMap_Parse(&idx, dup.data, dup.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, dup.data, dup.size, &opts) == SM_OK);
   assert(idx.stats.uniquePcs == 1U);
   assert(idx.stats.duplicatePcsSkipped == 1U);
   StackMap_Destroy(&idx);
@@ -378,21 +378,21 @@ static void test_duplicate_pcs_and_unsupported_derived(void) {
   emit_header(&bad, 3U, 1U, 0U, 1U);
   emit_func(&bad, 0x3000U, 32U, 1U);
   emit_sp_header(&bad, 9U, 0x04U, 5U);
-  emit_loc(&bad, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&bad, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&bad, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&bad, SMV2_LOC_DIRECT, 8U, 7U, 16);
-  emit_loc(&bad, SMV2_LOC_INDIRECT, 8U, 7U, 24);
+  emit_loc(&bad, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&bad, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&bad, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&bad, SM_LOC_DIRECT, 8U, 7U, 16);
+  emit_loc(&bad, SM_LOC_INDIRECT, 8U, 7U, 24);
   emit_sp_trailer(&bad);
 
   memset(&opts, 0, sizeof(opts));
   opts.allowNonPointerLocations = true;
   opts.fallbackOnUnsupportedDerived = false;
   assert(StackMap_Parse(&idx, bad.data, bad.size, &opts) ==
-         SMV2_ERR_FORMAT);
+         SM_ERR_FORMAT);
 
   opts.fallbackOnUnsupportedDerived = true;
-  assert(StackMap_Parse(&idx, bad.data, bad.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, bad.data, bad.size, &opts) == SM_OK);
   assert(idx.stats.unknownMapRecords == 1U);
   assert(idx.stats.derivedFallbacks == 1U);
   StackMap_Destroy(&idx);
@@ -417,15 +417,15 @@ static void test_real_section_file(const char *path) {
   fclose(fp);
   assert(got == (size_t)sz);
 
-  StackMapV2Options opts;
+  StackMapOptions opts;
   memset(&opts, 0, sizeof(opts));
   opts.allowNonPointerLocations = true;
   opts.fallbackOnUnsupportedDerived = true;
   opts.rejectDuplicatePcs = false;
 
-  StackMapV2Index idx;
+  StackMapIndex idx;
   int rc = StackMap_Parse(&idx, buf, (size_t)sz, &opts);
-  assert(rc == SMV2_OK);
+  assert(rc == SM_OK);
   printf("[PASS] real .llvm_stackmaps (%s, %zu bytes): "
          "funcs=%u recs=%u uniquePcs=%u dupSkipped=%u "
          "poolEntries=%u poolBytes=%u empty=%u unknown=%u "
@@ -476,8 +476,8 @@ static void test_adversarial_regressions(void) {
   uint16_t csrA = 2U;
   uint16_t csrB = 3U;
 #endif
-  StackMapV2Index idx;
-  StackMapV2Options opts;
+  StackMapIndex idx;
+  StackMapOptions opts;
 
   /* 1. [P0-1] Non-SP dwarfReg in INDIRECT (e.g. RBP / x29). */
   {
@@ -485,21 +485,21 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x1000U, 32U, 1U);
     emit_sp_header(&b, 1U, 0x04U, 5U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, fpReg, -8);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, fpReg, -8);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, fpReg, -8);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, fpReg, -8);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
     assert(StackMap_Parse(&idx, b.data, b.size, &opts) ==
-           SMV2_ERR_UNSUPPORTED_DERIVED);
+           SM_ERR_UNSUPPORTED_DERIVED);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(idx.stats.unknownMapRecords == 1U);
     assert(idx.stats.derivedFallbacks == 1U);
     StackMap_Destroy(&idx);
@@ -512,21 +512,21 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x2000U, 32U, 1U);
     emit_sp_header(&b, 2U, 0x04U, 5U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 12); /* unaligned */
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 12);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 12); /* unaligned */
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 12);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
     assert(StackMap_Parse(&idx, b.data, b.size, &opts) ==
-           SMV2_ERR_UNSUPPORTED_DERIVED);
+           SM_ERR_UNSUPPORTED_DERIVED);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(idx.stats.unknownMapRecords == 1U);
     StackMap_Destroy(&idx);
     free(b.data);
@@ -538,19 +538,19 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x3000U, 32U, 1U);
     emit_sp_header(&b, 3U, 0x04U, 4U); /* 4 - 3 = 1 (odd!) */
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 8);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_ERR_FORMAT);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(idx.stats.unknownMapRecords == 1U);
     StackMap_Destroy(&idx);
     free(b.data);
@@ -562,25 +562,25 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x4000U, 32U, 1U);
     emit_sp_header(&b, 4U, 0x04U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, INT32_MAX);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, INT32_MAX);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_ERR_FORMAT);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(idx.stats.unknownMapRecords == 1U);
     assert(idx.stats.emptyMapRecords == 0U);
     StackMap_Destroy(&idx);
     free(b.data);
   }
 
-  /* 5. [P1-2] >= 4096 self-rooted direct pairs must NOT hit SMV2_ERR_LIMIT. */
+  /* 5. [P1-2] >= 4096 self-rooted direct pairs must NOT hit SM_ERR_LIMIT. */
   {
     const uint16_t pairs = 4100U;
     const uint16_t numLocs = (uint16_t)(3U + pairs * 2U);
@@ -588,19 +588,19 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x5000U, 65536U, 1U);
     emit_sp_header(&b, 5U, 0x04U, numLocs);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     for (uint16_t i = 0U; i < pairs; i++) {
       int32_t off = (int32_t)i * 8;
-      emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, off);
-      emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, off);
+      emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, off);
+      emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, off);
     }
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(idx.stats.derivedPairsEncoded == 0U);
     assert(idx.stats.uniquePoolEntries == 1U);
     StackMap_Destroy(&idx);
@@ -613,53 +613,53 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x6000U, 32U, 1U);
     emit_sp_header(&b, 6U, 0x04U, 7U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     /* pair 0: base=csrA, derived=csrB */
-    emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrA, 0);
-    emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrB, 0);
+    emit_loc(&b, SM_LOC_REGISTER, 8U, csrA, 0);
+    emit_loc(&b, SM_LOC_REGISTER, 8U, csrB, 0);
     /* pair 1: csrB appears later as a direct root! */
-    emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrB, 0);
-    emit_loc(&b, SMV2_LOC_REGISTER, 8U, csrB, 0);
+    emit_loc(&b, SM_LOC_REGISTER, 8U, csrB, 0);
+    emit_loc(&b, SM_LOC_REGISTER, 8U, csrB, 0);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
     assert(StackMap_Parse(&idx, b.data, b.size, &opts) ==
-           SMV2_ERR_UNSUPPORTED_DERIVED);
+           SM_ERR_UNSUPPORTED_DERIVED);
     StackMap_Destroy(&idx);
     free(b.data);
   }
 
-  /* 7. [P2-1] fnAddr + instrOffset wraparound rejected with SMV2_ERR_OVERFLOW. */
+  /* 7. [P2-1] fnAddr + instrOffset wraparound rejected with SM_ERR_OVERFLOW. */
   {
     Buf b = {NULL, 0U, 0U};
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, UINT64_MAX - 4U, 32U, 1U);
     emit_sp_header(&b, 7U, 16U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
-    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_OVERFLOW);
+    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SM_ERR_OVERFLOW);
     free(b.data);
   }
 
-  /* 8. [P2-2] sum(funcs[i].recordCount) != numRecords rejected with SMV2_ERR_FORMAT. */
+  /* 8. [P2-2] sum(funcs[i].recordCount) != numRecords rejected with SM_ERR_FORMAT. */
   {
     Buf b = {NULL, 0U, 0U};
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x8000U, 32U, 2U); /* claims 2, header says 1 */
     emit_sp_header(&b, 8U, 0x04U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
-    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SM_ERR_FORMAT);
     free(b.data);
   }
 
@@ -669,9 +669,9 @@ static void test_adversarial_regressions(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x9000U, 32U, 1U);
     emit_sp_header(&b, 9U, 0x08U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     buf_align8(&b);
     buf_u16(&b, 0U); /* pad */
     buf_u16(&b, 3U); /* numLiveOuts = 3 */
@@ -680,7 +680,7 @@ static void test_adversarial_regressions(void) {
     buf_u32(&b, 0x99AABBCCU);
     buf_align8(&b);
 
-    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SM_OK);
     assert(idx.stats.uniquePcs == 1U);
     assert(idx.stats.emptyMapRecords == 1U);
     StackMap_Destroy(&idx);
@@ -701,8 +701,8 @@ static void test_p0_p1_review_fixes(void) {
   uint16_t spReg = 0U;
   uint16_t fpReg = 0U;
 #endif
-  StackMapV2Index idx;
-  StackMapV2Options opts;
+  StackMapIndex idx;
+  StackMapOptions opts;
   SafepointFrameInfo fi;
 
   /* A. [P0-4a] AArch64-style returnAddrOffset + callerSpDeltaBytes writeback. */
@@ -711,15 +711,15 @@ static void test_p0_p1_review_fixes(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x10000U, 96U, 1U);
     emit_sp_header(&b, 1U, 0x10U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.csrHook = aarch64_writeback_csr_hook;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(StackMap_Lookup(0x10010U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.callerSpDeltaBytes == 96U);
     assert(fi.returnAddrOffset == 8);
@@ -735,21 +735,21 @@ static void test_p0_p1_review_fixes(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x20000U, UINT64_MAX, 1U);
     emit_sp_header(&b, 2U, 0x20U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(StackMap_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
     assert(idx.stats.unknownMapRecords == 1U);
     StackMap_Destroy(&idx);
 
     opts.csrHook = aarch64_writeback_csr_hook;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(StackMap_Lookup(0x20020U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_EMPTY_OFFSET);
     assert(fi.callerSpDeltaBytes == 96U);
@@ -766,20 +766,20 @@ static void test_p0_p1_review_fixes(void) {
     emit_func(&b, 0x30000U, 64U, 1U);
     emit_func(&b, 0x31000U, 64U, 1U);
     emit_sp_header(&b, 3U, 0x10U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
     emit_sp_header(&b, 4U, 0x20U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.pieSlide = slide;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(StackMap_Lookup(slide + 0x30010U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(StackMap_Lookup(slide + 0x31020U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(StackMap_Lookup(0x30010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
@@ -798,18 +798,18 @@ static void test_p0_p1_review_fixes(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x40000U, 64U, 1U);
     emit_sp_header(&b, 5U, 0x08U, 5U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     /* [FP - 16] with fpToSpDelta=48 -> [SP + 32] */
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, fpReg, -16);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, fpReg, -16);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, fpReg, -16);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, fpReg, -16);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fpDeltaHook = fixed_fp_delta_hook;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(StackMap_Lookup(0x40008U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset != REFMAP_UNKNOWN_OFFSET);
     assert(fi.mapOffset != REFMAP_EMPTY_OFFSET);
@@ -835,17 +835,17 @@ static void test_p0_p1_review_fixes(void) {
     emit_header(&b, 3U, 1U, 0U, 1U);
     emit_func(&b, 0x50000U, 32U, 1U);
     emit_sp_header(&b, 6U, 0x04U, 2U); /* < 3 header locs */
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
     opts.fallbackOnUnsupportedDerived = false;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_FORMAT);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_ERR_FORMAT);
 
     opts.fallbackOnUnsupportedDerived = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(StackMap_Lookup(0x50004U, &fi, &idx) == SFS_LOOKUP_EXACT);
     assert(fi.mapOffset == REFMAP_UNKNOWN_OFFSET);
     assert(idx.stats.emptyMapRecords == 0U);
@@ -862,28 +862,28 @@ static void test_p0_p1_review_fixes(void) {
     emit_func(&b, 0x60000U, 64U, 2U); /* conflicting duplicate PC */
     /* Stub record */
     emit_sp_header(&b, 7U, 0x04U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
     /* Duplicate PC record 0: empty map */
     emit_sp_header(&b, 8U, 0x10U, 3U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
     emit_sp_trailer(&b);
     /* Duplicate PC record 1: SP+8 root (conflicts with empty map!) */
     emit_sp_header(&b, 9U, 0x10U, 5U);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
-    emit_loc(&b, SMV2_LOC_INDIRECT, 8U, spReg, 8);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 8);
+    emit_loc(&b, SM_LOC_INDIRECT, 8U, spReg, 8);
     emit_sp_trailer(&b);
 
     memset(&opts, 0, sizeof(opts));
     opts.allowNonPointerLocations = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
     assert(idx.count == 1U);
     assert(idx.stats.zeroAddrStubsSkipped == 1U);
     assert(idx.stats.duplicatePcsSkipped == 1U);
@@ -896,7 +896,7 @@ static void test_p0_p1_review_fixes(void) {
     StackMap_Destroy(&idx);
 
     opts.rejectDuplicatePcs = true;
-    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_ERR_DUPLICATE_PC);
+    assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_ERR_DUPLICATE_PC);
     free(b.data);
   }
 
@@ -937,15 +937,15 @@ static void test_c_transition_hook_adapter(void) {
   emit_header(&b, 3U, 1U, 0U, 1U);
   emit_func(&b, 0x70000U, 64U, 1U);
   emit_sp_header(&b, 100U, 0x10U, 3U);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
-  emit_loc(&b, SMV2_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
+  emit_loc(&b, SM_LOC_CONSTANT, 8U, 0U, 0);
   emit_sp_trailer(&b);
 
   /* Default (NULL hook) returns SFS_LOOKUP_UNKNOWN */
-  StackMapV2Index idx;
+  StackMapIndex idx;
   memset(&idx, 0, sizeof(idx));
-  assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SMV2_OK);
+  assert(StackMap_Parse(&idx, b.data, b.size, NULL) == SM_OK);
   SafepointFrameInfo fi;
   assert(StackMap_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
   assert(StackMap_Lookup(0x50010U, &fi, &idx) == SFS_LOOKUP_UNKNOWN);
@@ -953,12 +953,12 @@ static void test_c_transition_hook_adapter(void) {
 
   /* Wired hook resolves C transition on miss, skips on exact hit */
   TestTransitionCtx tc = {0U, 0U, false};
-  StackMapV2Options opts;
+  StackMapOptions opts;
   memset(&opts, 0, sizeof(opts));
   opts.allowNonPointerLocations = true;
   opts.transitionHook = test_transition_hook;
   opts.transitionHookCtx = &tc;
-  assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, b.data, b.size, &opts) == SM_OK);
 
   assert(StackMap_Lookup(0x70010U, &fi, &idx) == SFS_LOOKUP_EXACT);
   assert(tc.calls == 0U);
@@ -990,7 +990,7 @@ static void test_c_transition_hook_adapter(void) {
   tc.calls = 0U;
   tc.returnBad = false;
   opts.pieSlide = 0x10000000U;
-  assert(StackMap_Parse(&idx, emptyBuf.data, emptyBuf.size, &opts) == SMV2_OK);
+  assert(StackMap_Parse(&idx, emptyBuf.data, emptyBuf.size, &opts) == SM_OK);
   assert(idx.count == 0U);
   assert(StackMap_Lookup(0x10050010U, &fi, &idx) == SFS_LOOKUP_C_TRANSITION);
   assert(tc.calls == 1U && tc.lastKey == 0x50010U);

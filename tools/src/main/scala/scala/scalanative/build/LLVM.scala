@@ -96,10 +96,10 @@ private[scalanative] object LLVM {
     else Future.successful(objPath)
   }
 
-  private[build] val stackFrameV2BundledRelDir: Path =
+  private[build] val stackFrameBundledRelDir: Path =
     Paths.get("gc", "shared", "stackslice")
 
-  private[build] val stackFrameV2Sources: Seq[String] = Seq(
+  private[build] val stackFrameSources: Seq[String] = Seq(
     "ReferenceMap.c",
     "StackFrameSlice.c",
     "StackMapAdapter.c",
@@ -145,20 +145,20 @@ private[scalanative] object LLVM {
   private def isHelixStatepointEnabled(implicit config: Config): Boolean =
     isHelixStatepointEnabled(config, sys.env.get)
 
-  private[build] def isHelixStackFrameV2Enabled(
+  private[build] def isHelixStackFrameEnabled(
       config: Config,
       env: String => Option[String]
   ): Boolean = {
-    if (!env("GC_HELIX_STACKFRAME_V2").exists(isTruthyEnv)) false
+    if (!env("GC_HELIX_STACKFRAME").exists(isTruthyEnv)) false
     else {
       if (config.gc != GC.helix) {
         throw new BuildException(
-          s"GC_HELIX_STACKFRAME_V2=1 requires GC.helix (got ${config.gc})"
+          s"GC_HELIX_STACKFRAME=1 requires GC.helix (got ${config.gc})"
         )
       }
       if (!isHelixStatepointEnabled(config, env)) {
         throw new BuildException(
-          "GC_HELIX_STACKFRAME_V2=1 requires Helix statepoints enabled " +
+          "GC_HELIX_STACKFRAME=1 requires Helix statepoints enabled " +
             "(GC_HELIX_STATEPOINT=1, GC_HELIX_DIRECT_SP=1, or GC_HELIX_POST_OPT_SP=1)"
         )
       }
@@ -168,65 +168,65 @@ private[scalanative] object LLVM {
           (config.targetsX86_64 || config.targetsAarch64)
       if (!supportedTarget) {
         throw new BuildException(
-          "GC_HELIX_STACKFRAME_V2=1 is only supported on 64-bit Unix x86_64/AArch64 targets"
+          "GC_HELIX_STACKFRAME=1 is only supported on 64-bit Unix x86_64/AArch64 targets"
         )
       }
       true
     }
   }
 
-  private[build] def isHelixStackFrameV2Enabled(implicit config: Config): Boolean =
-    isHelixStackFrameV2Enabled(config, sys.env.get)
+  private[build] def isHelixStackFrameEnabled(implicit config: Config): Boolean =
+    isHelixStackFrameEnabled(config, sys.env.get)
 
-  private[build] def stackFrameV2IncludeDirs(sfsDir: Path): Seq[Path] =
+  private[build] def stackFrameIncludeDirs(sfsDir: Path): Seq[Path] =
     Seq(sfsDir)
 
-  private[build] def explicitStackFrameV2Dir(
+  private[build] def explicitStackFrameDir(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Option[Path] =
-    env("SCALANATIVE_HELIX_STACKFRAME_V2_DIR")
+    env("SCALANATIVE_HELIX_STACKFRAME_DIR")
       .map(_.trim)
       .filter(_.nonEmpty)
       .map { explicit =>
         val p = Paths.get(explicit)
         val candidate =
           (if (p.isAbsolute) p else config.baseDir.resolve(p)).normalize()
-        val missing = stackFrameV2Sources.filterNot(rel =>
+        val missing = stackFrameSources.filterNot(rel =>
           Files.isRegularFile(candidate.resolve(rel))
         )
         if (missing.nonEmpty) {
           throw new BuildException(
-            s"GC_HELIX_STACKFRAME_V2=1 directory '$candidate' is missing required source file(s): " +
+            s"GC_HELIX_STACKFRAME=1 directory '$candidate' is missing required source file(s): " +
               missing.mkString(", ") +
-              ". Set SCALANATIVE_HELIX_STACKFRAME_V2_DIR to a valid stackslice directory."
+              ". Set SCALANATIVE_HELIX_STACKFRAME_DIR to a valid stackslice directory."
           )
         }
         candidate
       }
 
-  private[build] def stackFrameV2IncludeFlags(
+  private[build] def stackFrameIncludeFlags(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
-    if (!isHelixStackFrameV2Enabled(config, env)) Nil
+    if (!isHelixStackFrameEnabled(config, env)) Nil
     else {
-      explicitStackFrameV2Dir(config, env)
+      explicitStackFrameDir(config, env)
         .toSeq
-        .flatMap(stackFrameV2IncludeDirs)
+        .flatMap(stackFrameIncludeDirs)
         .map(d => s"-I${d.abs}")
     }
   }
 
-  private[build] def stackFrameV2CompileFlags(
+  private[build] def stackFrameCompileFlags(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
-    if (!isHelixStackFrameV2Enabled(config, env)) Nil
-    else "-DSCALANATIVE_HELIX_STACKFRAME_V2" +: stackFrameV2IncludeFlags(config, env)
+    if (!isHelixStackFrameEnabled(config, env)) Nil
+    else "-DSCALANATIVE_HELIX_STACKFRAME" +: stackFrameIncludeFlags(config, env)
   }
 
-  /** Cache key capturing Helix statepoint and StackFrameV2 env toggles. */
+  /** Cache key capturing Helix statepoint and StackFrame env toggles. */
   private[build] def helixCompileCacheKey(
       config: Config,
       env: String => Option[String] = sys.env.get
@@ -234,9 +234,9 @@ private[scalanative] object LLVM {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
     val direct = isHelixDirectStatepointEnabled(config, env)
     val sp = isHelixStatepointEnabled(config, env)
-    val sfv2 = isHelixStackFrameV2Enabled(config, env)
+    val sfv2 = isHelixStackFrameEnabled(config, env)
     val sfsDir =
-      if (sfv2) explicitStackFrameV2Dir(config, env).map(_.abs)
+      if (sfv2) explicitStackFrameDir(config, env).map(_.abs)
       else None
     (postOpt, direct, sp, sfv2, sfsDir)
   }
@@ -500,8 +500,8 @@ private[scalanative] object LLVM {
       else if (isCpp) cppOptions(analysis)
       else {
         val sfv2Define =
-          if (isHelixStackFrameV2Enabled(config, env))
-            Seq("-DSCALANATIVE_HELIX_STACKFRAME_V2")
+          if (isHelixStackFrameEnabled(config, env))
+            Seq("-DSCALANATIVE_HELIX_STACKFRAME")
           else Nil
         val spFlags =
           if (isHelixPostOptStatepointEnabled)
@@ -553,7 +553,7 @@ private[scalanative] object LLVM {
     // Override stackslice -I flags must precede config.compileOptions so they
     // shadow any bundled gc/shared/stackslice headers in packaged nativelib.
     val sfv2OverrideIncludes =
-      if (!isIR && !isCpp) stackFrameV2IncludeFlags(config, env)
+      if (!isIR && !isCpp) stackFrameIncludeFlags(config, env)
       else Nil
 
     buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
