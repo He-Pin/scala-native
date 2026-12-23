@@ -4,6 +4,9 @@
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
 #include "HelixStackWatermark.h"
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#include "HelixStackFrameV2.h"
+#endif
 #include <stdatomic.h>
 
 #define HELIX_STW_SPECIAL_BATCH 16U
@@ -340,10 +343,22 @@ void helix_scanSpecialEntrySTW(
         if (filter == HELIX_ROOT_FILTER_YOUNG_ONLY && pinRegions &&
             onObj == NULL) {
             if (entry->youngCleanHandle == curHandle) {
-                if (outYoungSkipped != NULL) {
-                    (*outYoungSkipped)++;
+                bool sfsDirty = false;
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+                sfsDirty = HelixStackFrameV2_ConsumeDirtyForHandle(
+                    curHandle, HELIX_SFV2_DIRTY_YOUNG);
+#endif
+                if (!sfsDirty) {
+                    if (outYoungSkipped != NULL) {
+                        (*outYoungSkipped)++;
+                    }
+                    return;
                 }
-                return;
+            } else {
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+                (void)HelixStackFrameV2_ConsumeDirtyForHandle(
+                    curHandle, HELIX_SFV2_DIRTY_YOUNG);
+#endif
             }
             bool scannedAny = false;
             bool hitYoung = false;
@@ -361,6 +376,10 @@ void helix_scanSpecialEntrySTW(
         // `oldMarkScannedHandle` so dormant VTs unchanged at Final-Mark STW
         // only need an O(1) `markedIn` stamp with zero stack re-scanning.
         if (isOldMarkSnapshot) {
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+            (void)HelixStackFrameV2_ConsumeDirtyForHandle(curHandle,
+                                                          HELIX_SFV2_DIRTY_OLD);
+#endif
             bool scannedAny = false;
             helix_scanObjectConservativeFieldsEx(
                 heap, obj, committed, false, true, false, filter, filterGroupId,
@@ -793,7 +812,7 @@ size_t HelixRoots_RelocatePreciseRootSlotsSTW(HelixHeap *heap,
         Object *fwd = helix_evacuateObjectImpl(
             heap, entry->obj,
             cset == HELIX_CSET_YOUNG ? &rootYoungPlab : NULL, &rootOldPlab,
-            NULL, inOldPhase4EvacWorker, true, NULL);
+            NULL, NULL, inOldPhase4EvacWorker, true, NULL);
         if (fwd != entry->obj) {
             if (entry->isDerived) {
                 intptr_t delta = (intptr_t)((uintptr_t)fwd - entry->origBase);

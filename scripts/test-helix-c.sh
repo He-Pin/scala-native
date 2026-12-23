@@ -73,6 +73,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
     -DSCALANATIVE_HELIX_STACKFRAME_V2
     "-I$ROOT/docs/stack_frame_slice"
     "-I$ROOT/docs/stack_frame_slice/cfi_csr_extractor"
+    "-I$ROOT/docs/stack_frame_slice/delimcc_shims"
   )
 fi
 
@@ -92,6 +93,7 @@ if [[ "$STACKFRAME_V2" -eq 1 ]]; then
     "$ROOT/docs/stack_frame_slice/StackFrameSlice.c"
     "$ROOT/docs/stack_frame_slice/StackMapAdapter.c"
     "$ROOT/docs/stack_frame_slice/cfi_csr_extractor/CfiCsrExtractor.c"
+    "$ROOT/docs/stack_frame_slice/delimcc_shims/HelixDelimccOneshot.c"
   )
 fi
 

@@ -511,6 +511,96 @@ static int helixSfv2FallbackCb(uintptr_t curSp, uint32_t remainingBytes,
     }
     return 0;
 }
+typedef struct HelixSfv2RangeScanCtx {
+    void (*scan)(void *ctx, void *low, void *high);
+    void *ctx;
+    bool isSpecialScan;
+} HelixSfv2RangeScanCtx;
+
+static void helixSfv2RangeSlotCb(void **slot, bool isDerived, void **baseSlot,
+                                 void *rawCtx) {
+    (void)isDerived;
+    (void)baseSlot;
+    HelixSfv2RangeScanCtx *rctx = (HelixSfv2RangeScanCtx *)rawCtx;
+    if (rctx == NULL || rctx->scan == NULL || slot == NULL) {
+        return;
+    }
+    rctx->scan(rctx->ctx, (void *)slot, (void *)((uintptr_t)slot + sizeof(void *)));
+}
+
+static int helixSfv2RangeFallbackCb(uintptr_t curSp, uint32_t remainingBytes,
+                                    uintptr_t curIP, void *rawCtx) {
+    (void)curIP;
+    HelixSfv2RangeScanCtx *rctx = (HelixSfv2RangeScanCtx *)rawCtx;
+    if (rctx == NULL || rctx->scan == NULL || curSp == 0 ||
+        remainingBytes == 0) {
+        return 0;
+    }
+    rctx->scan(rctx->ctx, (void *)curSp, (void *)(curSp + remainingBytes));
+    return 0;
+}
+
+/* Rollback covers HelixRoots_DynamicRootScanAdapter (preciseOut/counters) and
+ * helix_scanSpecialConservativeRange (SpecialScanCtx counters). Any other
+ * caller-supplied range scanner must be monotonic/idempotent. */
+bool scalanative_helix_oneshot_sfs_scan(
+    void *sfs, void *top, void *bottom, void *guardPage, size_t guardPageSize,
+    void (*scan)(void *ctx, void *low, void *high), void *ctx) {
+    (void)top;
+    (void)bottom;
+    if (sfs == NULL || scan == NULL || ctx == NULL || !g_sfv2Enabled ||
+        !g_sfv2Ready) {
+        return false;
+    }
+    const StackFrameSlice *slice = (const StackFrameSlice *)sfs;
+    if (!StackFrameSlice_ShouldWalk(slice)) {
+        return false;
+    }
+    if (scan == HelixRoots_DynamicRootScanAdapter) {
+        HelixRootScanCtx *rootCtx = (HelixRootScanCtx *)ctx;
+        size_t snapPreciseCount =
+            (rootCtx->preciseOut != NULL) ? rootCtx->preciseOut->count : 0;
+        size_t snapDeferred = rootCtx->spPreciseDeferred;
+        size_t snapPinned = rootCtx->spPrecisePinned;
+        HelixSfv2WalkResult res;
+        if (HelixStackFrameV2_WalkOneshotSliceSTW(
+                &g_sfv2State, slice, (uintptr_t)guardPage,
+                guardPage != NULL ? guardPageSize : 0U, helixSfv2SlotCb,
+                helixSfv2FallbackCb, rootCtx, &res)) {
+            return true;
+        }
+        if (rootCtx->preciseOut != NULL) {
+            rootCtx->preciseOut->count = snapPreciseCount;
+        }
+        rootCtx->spPreciseDeferred = snapDeferred;
+        rootCtx->spPrecisePinned = snapPinned;
+        return false;
+    }
+    HelixSfv2RangeScanCtx rctx;
+    rctx.scan = scan;
+    rctx.ctx = ctx;
+    rctx.isSpecialScan = (scan == helix_scanSpecialConservativeRange);
+    SpecialScanCtx *sctx = rctx.isSpecialScan ? (SpecialScanCtx *)ctx : NULL;
+    bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
+    bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
+    uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
+    HelixSfv2WalkResult res;
+    if (HelixStackFrameV2_WalkOneshotSliceSTW(
+            &g_sfv2State, slice, (uintptr_t)guardPage,
+            guardPage != NULL ? guardPageSize : 0U, helixSfv2RangeSlotCb,
+            helixSfv2RangeFallbackCb, &rctx, &res)) {
+        if (sctx != NULL) {
+            sctx->scannedAnyRange = true;
+        }
+        return true;
+    }
+    if (sctx != NULL) {
+        sctx->scannedAnyRange = snapScannedAny;
+        sctx->hitYoungGen = snapHitYoung;
+        sctx->scannedBytes = snapScannedBytes;
+    }
+    return false;
+}
 #endif
 
 NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,

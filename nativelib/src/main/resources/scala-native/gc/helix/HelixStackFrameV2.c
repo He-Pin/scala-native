@@ -13,8 +13,11 @@
 
 #if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+static _Atomic(HelixSfv2VisitHandleChainFn) g_oneshotChainVisitor;
 
 static bool parseStackMapWithCfi(HelixStackFrameV2State *st,
                                  const uint8_t *stackmapRaw,
@@ -440,6 +443,165 @@ bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
         outResult->fellBack = wctx.fellBack;
     }
     return (rc == REFMAP_OK);
+}
+
+void HelixStackFrameV2_RegisterOneshotChainVisitor(
+    HelixSfv2VisitHandleChainFn fn) {
+    if (atomic_load_explicit(&g_oneshotChainVisitor, memory_order_relaxed) !=
+        fn) {
+        atomic_store_explicit(&g_oneshotChainVisitor, fn, memory_order_release);
+    }
+}
+
+static bool consumeSlicePhaseDirty(void *sfs, void *rawPhaseBit) {
+    if (sfs == NULL) {
+        return true;
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    uint32_t phaseBit = *(const uint32_t *)rawPhaseBit;
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+        return false;
+    }
+    uint32_t prev =
+        (uint32_t)SFS_FETCH_AND_ACQ_REL(&slice->flags, (uint32_t)(~phaseBit));
+    return (prev & phaseBit) != 0U;
+}
+
+bool HelixStackFrameV2_ConsumeDirtyForHandle(void *suspendedStackHandle,
+                                             HelixSfv2DirtyPhase phase) {
+    if (suspendedStackHandle == NULL) {
+        return false;
+    }
+    HelixSfv2VisitHandleChainFn visitor =
+        atomic_load_explicit(&g_oneshotChainVisitor, memory_order_acquire);
+    if (visitor == NULL) {
+        return false;
+    }
+    uint32_t phaseBit = (phase == HELIX_SFV2_DIRTY_OLD)
+                            ? HELIX_SFS_FLAG_DIRTY_OLD
+                            : HELIX_SFS_FLAG_DIRTY_YOUNG;
+    return visitor(suspendedStackHandle, consumeSlicePhaseDirty, &phaseBit);
+}
+
+bool HelixStackFrameV2_WalkOneshotSliceSTW(
+    const HelixStackFrameV2State *st, const StackFrameSlice *slice,
+    uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,
+    HelixSfv2FallbackFn fallbackFn, void *ctx, HelixSfv2WalkResult *outResult) {
+    if (outResult != NULL) {
+        memset(outResult, 0, sizeof(*outResult));
+    }
+    if (st == NULL || !st->smReady || slice == NULL ||
+        !StackFrameSlice_ShouldWalk(slice)) {
+        return false;
+    }
+
+    HelixSfv2WalkCtx wctx;
+    wctx.slotFn = slotFn;
+    wctx.fallbackFn = fallbackFn;
+    wctx.userCtx = ctx;
+    wctx.slotsVisited = 0;
+    wctx.fallbackFrames = 0;
+    wctx.fellBack = false;
+    wctx.sawUnsupportedNarrow = false;
+
+    HelixDelimccOneshotGuardCtx guardCtx;
+    guardCtx.guardPageAddr = guardPageAddr;
+    guardCtx.guardPageSize = (guardPageAddr != 0U) ? guardPageSize : 0U;
+    guardCtx.innerFallbackFn = helixSfv2FallbackAdapter;
+    guardCtx.innerFallbackCtx = &wctx;
+
+    uint32_t framesWalked = 0;
+    int rc = HelixDelimccOneshot_ScanSTW(
+        slice, st->smIndex.pool, st->smIndex.poolSize, StackMapV2_Lookup,
+        (void *)&st->smIndex, HelixDelimccOneshot_GuardSkippingFallback,
+        &guardCtx, helixSfv2SlotAdapter, helixSfv2DerivedAdapter, &wctx,
+        &framesWalked);
+
+    if (wctx.sawUnsupportedNarrow) {
+        rc = REFMAP_ERR_FORMAT;
+        wctx.fellBack = true;
+    }
+    if (outResult != NULL) {
+        outResult->status = rc;
+        outResult->framesWalked = framesWalked;
+        outResult->slotsVisited = wctx.slotsVisited;
+        outResult->fallbackFrames = wctx.fallbackFrames;
+        outResult->fellBack = wctx.fellBack;
+    }
+    return (rc == REFMAP_OK);
+}
+
+void scalanative_helix_oneshot_register_chain_visitor(
+    HelixSfv2VisitHandleChainFn fn) {
+    HelixStackFrameV2_RegisterOneshotChainVisitor(fn);
+}
+
+void *scalanative_helix_oneshot_sfs_create(void) {
+    return (void *)HelixDelimccOneshot_Create();
+}
+
+void scalanative_helix_oneshot_sfs_destroy(void *sfs) {
+    if (sfs == NULL) {
+        return;
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    (void)HelixDelimccOneshot_Resume(slice, NULL, 0U, NULL);
+    (void)SFS_FETCH_AND_ACQ_REL(
+        &slice->flags,
+        (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD)));
+    HelixDelimccOneshot_Destroy(slice);
+}
+
+bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
+                                        size_t switchFrameBytes,
+                                        void *stackBottom, void *returnIP,
+                                        void *guardPage, size_t guardPageSize) {
+    if (sfs == NULL || rawSp == NULL || returnIP == NULL) {
+        return false;
+    }
+    uintptr_t adjustedTopSp = HelixDelimccOneshot_AdjustedTopSp(
+        (uintptr_t)rawSp, switchFrameBytes, (uintptr_t)stackBottom);
+    if (adjustedTopSp == 0U) {
+        return false;
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    /* Set both per-phase dirty bits before publishing so there is no window
+     * where a published slice lacks independent Young/Old dirty state. */
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    if ((cur & SFS_STATE_MASK) != SFS_STATE_UNPUBLISHED ||
+        (cur & SFS_FLAG_IMMUTABLE) != 0U) {
+        return false;
+    }
+    (void)SFS_FETCH_OR_ACQ_REL(
+        &slice->flags, HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD);
+    size_t effGuardSize = (guardPage != NULL) ? guardPageSize : 0U;
+    int rc = HelixDelimccOneshot_Park(
+        slice, adjustedTopSp, (uintptr_t)stackBottom, (uintptr_t)returnIP, 0U,
+        NULL, (uintptr_t)guardPage, effGuardSize, NULL, NULL, NULL);
+    if (rc != REFMAP_OK) {
+        if (rc != SFS_ERR_BUSY) {
+            (void)SFS_FETCH_AND_ACQ_REL(
+                &slice->flags,
+                (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
+                             HELIX_SFS_FLAG_DIRTY_OLD)));
+        }
+        return false;
+    }
+    return true;
+}
+
+void scalanative_helix_oneshot_sfs_resume(void *sfs) {
+    if (sfs == NULL) {
+        return;
+    }
+    StackFrameSlice *slice = (StackFrameSlice *)sfs;
+    if (HelixDelimccOneshot_Resume(slice, NULL, 0U, NULL) == REFMAP_OK) {
+        (void)SFS_FETCH_AND_ACQ_REL(
+            &slice->flags,
+            (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
+                         HELIX_SFS_FLAG_DIRTY_OLD)));
+    }
 }
 
 #endif /* SCALANATIVE_HELIX_STACKFRAME_V2 */

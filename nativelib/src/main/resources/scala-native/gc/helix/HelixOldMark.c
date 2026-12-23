@@ -3,6 +3,9 @@
 
 #include "HelixCollectorInternal.h"
 #include "stackOverflowGuards.h"
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+#include "HelixStackFrameV2.h"
+#endif
 
 static void enterOldMarkWorker(HelixHeap *heap) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
@@ -1108,10 +1111,22 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                         memory_order_acquire);
                     if (curHandle != NULL &&
                         entry->oldMarkScannedHandle == curHandle) {
-                        st->trace((void **)obj->fields, helix_noopScanRange,
-                                  NULL);
-                        localVtSkipped++;
-                        continue;
+                        bool sfsDirty = false;
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+                        sfsDirty = HelixStackFrameV2_ConsumeDirtyForHandle(
+                            curHandle, HELIX_SFV2_DIRTY_OLD);
+#endif
+                        if (!sfsDirty) {
+                            st->trace((void **)obj->fields, helix_noopScanRange,
+                                      NULL);
+                            localVtSkipped++;
+                            continue;
+                        }
+                    } else if (curHandle != NULL) {
+#if defined(SCALANATIVE_HELIX_STACKFRAME_V2)
+                        (void)HelixStackFrameV2_ConsumeDirtyForHandle(
+                            curHandle, HELIX_SFV2_DIRTY_OLD);
+#endif
                     }
                     SpecialScanCtx sctx = {
                         .heap = heap,

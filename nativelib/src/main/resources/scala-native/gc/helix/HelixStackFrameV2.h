@@ -17,6 +17,7 @@
 #include "StackFrameSlice.h"
 #include "StackMapAdapter.h"
 #include "CfiCsrExtractor.h"
+#include "HelixDelimccOneshot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,6 +95,60 @@ bool HelixStackFrameV2_WalkCarrierStackSTW(const HelixStackFrameV2State *st,
 StackFrameLookupStatus HelixStackFrameV2_Lookup(
     const HelixStackFrameV2State *st, uintptr_t runtimeIP,
     SafepointFrameInfo *outInfo);
+
+/* Per-phase dirty bits stored in unused StackFrameSlice::flags bits (5 and 6)
+ * so Young GC and Old Final-Mark STW consume dirty state independently without
+ * cross-phase stealing or breaking StackFrameSlice ABI. */
+#define HELIX_SFS_FLAG_DIRTY_YOUNG ((uint32_t)0x20U)
+#define HELIX_SFS_FLAG_DIRTY_OLD   ((uint32_t)0x40U)
+
+typedef enum HelixSfv2DirtyPhase {
+    HELIX_SFV2_DIRTY_YOUNG = 0,
+    HELIX_SFV2_DIRTY_OLD   = 1
+} HelixSfv2DirtyPhase;
+
+/* Optional chain visitor registered by delimcc_oneshot.c to inspect every
+ * SuspendedStack node in a chain (ss->next) without coupling gc/helix to
+ * private delimcc struct layouts. Returns true if any node is dirty or lacks
+ * a valid slice. */
+typedef bool (*HelixSfv2VisitSliceFn)(void *sfs, void *ctx);
+typedef bool (*HelixSfv2VisitHandleChainFn)(void *suspendedStackHandle,
+                                            HelixSfv2VisitSliceFn visitFn,
+                                            void *ctx);
+
+void HelixStackFrameV2_RegisterOneshotChainVisitor(
+    HelixSfv2VisitHandleChainFn fn);
+
+/* Atomically consume ONLY the requested phase's dirty bit across every node
+ * in the `suspendedStackHandle` chain. Returns false when no visitor is
+ * registered or when every node in the chain has a valid slice that is clean
+ * for `phase`. Returns true if any node is dirty for `phase` or lacks a slice. */
+bool HelixStackFrameV2_ConsumeDirtyForHandle(void *suspendedStackHandle,
+                                             HelixSfv2DirtyPhase phase);
+
+/* Walk a parked one-shot coroutine StackFrameSlice in STW (read-only) with
+ * optional PROT_NONE guard-page skipping in the conservative fallback path.
+ * Fails closed (returns false) if the slice is unpublished, missing stackmap,
+ * encounters unsupported narrow locations, or returns a non-OK status. */
+bool HelixStackFrameV2_WalkOneshotSliceSTW(
+    const HelixStackFrameV2State *st, const StackFrameSlice *slice,
+    uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,
+    HelixSfv2FallbackFn fallbackFn, void *ctx, HelixSfv2WalkResult *outResult);
+
+/* Thin C hooks exported to delimcc_oneshot.c (no extra include paths needed in
+ * delimcc_oneshot.c). */
+void scalanative_helix_oneshot_register_chain_visitor(
+    HelixSfv2VisitHandleChainFn fn);
+void *scalanative_helix_oneshot_sfs_create(void);
+void scalanative_helix_oneshot_sfs_destroy(void *sfs);
+/* Returns true if the slice was cleanly parked/published with both Young and
+ * Old dirty bits set; returns false on any error (caller must fall back
+ * conservatively and NOT attach stale sfs metadata to the waiting slot). */
+bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
+                                        size_t switchFrameBytes,
+                                        void *stackBottom, void *returnIP,
+                                        void *guardPage, size_t guardPageSize);
+void scalanative_helix_oneshot_sfs_resume(void *sfs);
 
 #ifdef __cplusplus
 }
