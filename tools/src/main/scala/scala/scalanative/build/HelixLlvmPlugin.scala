@@ -369,6 +369,18 @@ private[build] object HelixLlvmPlugin {
     }
   }
 
+  private val InvalidNullBitcastRe =
+    ("""^(\s*%[A-Za-z0-9_.$-]+\s*=\s*)""" +
+      """bitcast ptr null to ptr addrspace\(1\)""" +
+      """(\s*(?:[,;].*)?)$""").r
+
+  private[build] def rewriteInvalidNullBitcast(line: String): String =
+    line match {
+      case InvalidNullBitcastRe(lhs, suffix) =>
+        s"${lhs}addrspacecast ptr null to ptr addrspace(1)$suffix"
+      case _ => line
+    }
+
   private def filterAndVerifyLegacyOutput(
       optBin: Path,
       optInpath: String,
@@ -377,8 +389,9 @@ private[build] object HelixLlvmPlugin {
       origRc: Int,
       config: Config
   ): Unit = {
-    // Work around LLVM 16 RewriteStatepointsForGC bug emitting a dead
-    // gc.relocate referencing @llvm.experimental.gc.statepoint.p0.
+    // Work around LLVM 16 RewriteStatepointsForGC bugs:
+    // 1. dead gc.relocate referencing @llvm.experimental.gc.statepoint.p0
+    // 2. invalid bitcast ptr null to ptr addrspace(1) in base-phi computation
     val rawOut = Paths.get(rawInpath + ".rs4gc.raw.ll")
     val filteredOut = Paths.get(rawInpath + ".rs4gc.filtered.ll")
     val emitCmd = Seq(
@@ -400,22 +413,35 @@ private[build] object HelixLlvmPlugin {
     val rawLines = Files.readAllLines(rawOut)
     val keptLines = new ArrayList[String](rawLines.size())
     var dropped = 0
+    var bitcastsRewritten = 0
     val it = rawLines.iterator()
     while (it.hasNext) {
       val line = it.next()
       if (line.contains(marker)) dropped += 1
-      else keptLines.add(line)
+      else {
+        val rewrittenLine = rewriteInvalidNullBitcast(line)
+        if (rewrittenLine ne line) bitcastsRewritten += 1
+        keptLines.add(rewrittenLine)
+      }
     }
-    if (dropped == 0) {
+    if (dropped == 0 && bitcastsRewritten == 0) {
       throw new BuildException(
         s"Failed to verify rewrite-statepoints-for-gc output (exit $origRc) " +
           s"on $rawInpath"
       )
     }
     Files.write(filteredOut, keptLines)
-    config.logger.info(
-      s"Filtered $dropped dead LLVM 16 rs4gc relocate line(s) in $rawInpath"
-    )
+    if (dropped > 0) {
+      config.logger.info(
+        s"Filtered $dropped dead LLVM 16 rs4gc relocate line(s) in $rawInpath"
+      )
+    }
+    if (bitcastsRewritten > 0) {
+      config.logger.info(
+        s"Rewrote $bitcastsRewritten invalid LLVM 16 rs4gc null bitcast(s) " +
+          s"in $rawInpath"
+      )
+    }
     val verifyCmd = Seq(
       optBin.toString,
       "-passes=verify",
