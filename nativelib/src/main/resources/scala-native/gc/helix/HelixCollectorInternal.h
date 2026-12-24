@@ -468,7 +468,14 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
                       : 0;
 
     // 1. Check if an object starting before cardStart spans into this card.
-    size_t minGranule = HelixHeap_GranuleIndex(heap, regionBase);
+    // For a 4x Logical Medium Super-Region (`SUPER_CONT`), extend the backward
+    // object-start search to `SUPER_HEAD`'s base so medium objects crossing
+    // base-region boundaries are discovered in O(1), and check `tams` against
+    // the actual region where `prevObj` begins.
+    uint32_t minRegionId = HelixHeap_SuperHeadId(heap, rIdx);
+    uintptr_t minBase =
+        HelixRegion_Base(heap->heapBase, heap->regionShift, minRegionId);
+    size_t minGranule = HelixHeap_GranuleIndex(heap, minBase);
     size_t cardStartGranule = HelixHeap_GranuleIndex(heap, cardStart);
     if (cardStartGranule > minGranule) {
         size_t prevGranule = 0;
@@ -476,7 +483,14 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
                                     cardStartGranule - 1, &prevGranule)) {
             Object *prevObj =
                 (Object *)HelixHeap_AddrForGranule(heap, prevGranule);
-            if (!filterLiveOld || (uintptr_t)prevObj >= oldTams ||
+            uintptr_t prevTams = oldTams;
+            if (filterLiveOld && (uintptr_t)prevObj < regionBase) {
+                uint32_t prevRIdx =
+                    HelixHeap_RegionIndex(heap, (uintptr_t)prevObj);
+                prevTams = atomic_load_explicit(&heap->regions[prevRIdx].tams,
+                                                memory_order_acquire);
+            }
+            if (!filterLiveOld || (uintptr_t)prevObj >= prevTams ||
                 HelixBitmap_Test(&heap->liveBitmap, prevGranule)) {
                 if (UNLIKELY(isOldCSetForYoung)) {
                     visitCardObjectInOldCSetForYoung(
@@ -840,6 +854,8 @@ HELIX_INTERNAL void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap,
                                                   bool isConcurrent);
 HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerOldPreclearMetadata(HelixHeap *heap,
+                                                    int workerId);
 HELIX_INTERNAL bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                          uint64_t expectedFullGcCount,
                                          bool deduplicateStall);

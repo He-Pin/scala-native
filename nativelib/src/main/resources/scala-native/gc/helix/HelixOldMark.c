@@ -1544,46 +1544,20 @@ static INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
     }
     *outCardsScanned += (uint64_t)(cEnd - cStart);
 
-    // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 8 cards
-    // (32 bytes) per iteration with relaxed loads (zero ARM64 ldar barriers)
-    // to skip clean 4 KiB chunks in ~2 cycles.
+    // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 16 cards
+    // (full 64B cache line = 8 KiB heap) per iteration in NEON/AVX2/SSE2 SIMD,
+    // skipping clean lines in ~5 cycles and visiting only non-zero CRDT lanes.
     size_t c = cStart;
-    for (; c + 8U <= cEnd; c += 8U) {
-        uint32_t e0 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 0U);
-        uint32_t e1 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 1U);
-        uint32_t e2 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 2U);
-        uint32_t e3 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 3U);
-        uint32_t e4 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 4U);
-        uint32_t e5 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 5U);
-        uint32_t e6 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 6U);
-        uint32_t e7 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 7U);
-        if (((e0 | e1 | e2 | e3) | (e4 | e5 | e6 | e7)) == 0U) {
-            continue;
+    for (; c + 16U <= cEnd; c += 16U) {
+        uint32_t nzMask = HelixSimd_CrdtNonZeroMask16(&heap->crdt.entries[c]);
+        while (nzMask != 0U) {
+            unsigned lane = HelixSwar_Ctz32(nzMask);
+            nzMask = HelixSwar_ClearLowestBit32(nzMask);
+            uint32_t entry =
+                HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
+            processBuildRSetCard(heap, c + (size_t)lane, srcRegion, committed,
+                                 scanLimit, entry);
         }
-        if (e0 != 0U)
-            processBuildRSetCard(heap, c + 0U, srcRegion, committed, scanLimit,
-                                 e0);
-        if (e1 != 0U)
-            processBuildRSetCard(heap, c + 1U, srcRegion, committed, scanLimit,
-                                 e1);
-        if (e2 != 0U)
-            processBuildRSetCard(heap, c + 2U, srcRegion, committed, scanLimit,
-                                 e2);
-        if (e3 != 0U)
-            processBuildRSetCard(heap, c + 3U, srcRegion, committed, scanLimit,
-                                 e3);
-        if (e4 != 0U)
-            processBuildRSetCard(heap, c + 4U, srcRegion, committed, scanLimit,
-                                 e4);
-        if (e5 != 0U)
-            processBuildRSetCard(heap, c + 5U, srcRegion, committed, scanLimit,
-                                 e5);
-        if (e6 != 0U)
-            processBuildRSetCard(heap, c + 6U, srcRegion, committed, scanLimit,
-                                 e6);
-        if (e7 != 0U)
-            processBuildRSetCard(heap, c + 7U, srcRegion, committed, scanLimit,
-                                 e7);
     }
     for (; c < cEnd; c++) {
         uint32_t entry = HelixCRDT_LoadRelaxed(&heap->crdt, c);
@@ -1710,22 +1684,28 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
         }
 
         // Adaptive ForkJoin Claim: scale with committed card span and cap at
-        // half a region on small/medium heaps to avoid single-worker region
-        // hoarding while cutting cursor CASes up to 4x on multi-GB heaps.
-        size_t maxClaim = HELIX_CARD_FINE_BATCH;
+        // 1/4 of a region (or 64 cards on < 512 KiB regions) so every region
+        // splits across >= 4 workers at t = 0 while matching 16-entry SIMD CRDT
+        // throughput (cutting cursor CAS stalls while keeping 64-card ForkJoin
+        // stealing).
+        size_t maxClaim = (size_t)256U;
         if (useForkJoin) {
-            if (heap->regionSize >= ((size_t)4U << 20)) {
-                maxClaim = (size_t)256U;
-            } else if (heap->regionSize >= ((size_t)1U << 20)) {
-                maxClaim = (size_t)128U;
+            if (heap->regionSize >= ((size_t)1U << 20)) {
+                maxClaim = (size_t)1024U;
+            } else if (heap->regionSize >= ((size_t)512U << 10)) {
+                maxClaim = (size_t)512U;
             }
-            if (cardsPerRegion >= 2U * HELIX_CARD_FINE_BATCH &&
-                maxClaim > (cardsPerRegion >> 1)) {
-                maxClaim = cardsPerRegion >> 1;
+            if (cardsPerRegion >= 4U * HELIX_CARD_FINE_BATCH &&
+                maxClaim > (cardsPerRegion >> 2)) {
+                maxClaim = cardsPerRegion >> 2;
+            } else if (cardsPerRegion < 4U * HELIX_CARD_FINE_BATCH) {
+                maxClaim = HELIX_CARD_FINE_BATCH;
             }
             if (maxClaim < HELIX_CARD_FINE_BATCH) {
                 maxClaim = HELIX_CARD_FINE_BATCH;
             }
+        } else {
+            maxClaim = HELIX_CARD_FINE_BATCH;
         }
         size_t claimEnd = cur + maxClaim;
         if (claimEnd > activeEnd)

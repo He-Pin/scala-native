@@ -70,6 +70,13 @@ int main(void) {
     if (cfgReg == 0U && maxHeap > ((size_t)16U << 20)) {
         assert(((size_t)1U << shift) >= ((size_t)256U << 10));
     }
+    if (cfgReg == 0U && (maxHeap >> 30) >= 16U &&
+        minHeap >= ((size_t)128U << 20)) {
+        size_t regBytes = (size_t)1U << shift;
+        assert(regBytes >= ((size_t)2U << 20));
+        assert(maxHeap <= (regBytes << 13) + (regBytes - 1U) ||
+               shift == HELIX_MAX_REGION_SHIFT);
+    }
 
     // 2. Recycled gap headroom 4-miss escape invariant.
     size_t gapBytes = nondet_size();

@@ -2596,16 +2596,41 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // Update historical promotion rate (free-space estimate) and adaptive Young
     // GC pacing metrics (survival ratio, allocation velocity, cycle duration).
     uint64_t nowNs = Time_current_nanos();
-    double elapsedSec = (double)(nowNs - heap->lastYoungGcTimeNs) / 1e9;
-    heap->lastYoungGcTimeNs = nowNs;
     uint64_t prevYoungCount =
         atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+    uint64_t prevYoungNs = heap->lastYoungGcTimeNs;
+    uint64_t youngIntervalNs =
+        (prevYoungCount > 0ULL && prevYoungNs > 0ULL && nowNs > prevYoungNs)
+            ? (nowNs - prevYoungNs)
+            : UINT64_MAX;
+    double elapsedSec = (prevYoungNs > 0ULL && nowNs > prevYoungNs)
+                            ? ((double)(nowNs - prevYoungNs) / 1e9)
+                            : 0.0;
+    heap->lastYoungGcTimeNs = nowNs;
+    HelixHeap_NoteEcoActivity(heap, nowNs, youngIntervalNs, false);
     uint64_t copiedBytes =
         atomic_load_explicit(&heap->youngEvacCopiedBytes, memory_order_relaxed);
     uint64_t promotedBytes =
         atomic_load_explicit(&heap->youngPromotedBytes, memory_order_relaxed);
     if (elapsedSec > 1e-6) {
         double instPromo = (double)promotedBytes / elapsedSec;
+        uint64_t prevDirectNs = atomic_load_explicit(
+            &heap->lastDirectOldSampleNs, memory_order_acquire);
+        if (prevDirectNs == 0ULL) {
+            atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
+                                  memory_order_release);
+        } else if (nowNs > prevDirectNs) {
+            double directElapsedSec = (double)(nowNs - prevDirectNs) / 1e9;
+            if (directElapsedSec > 1e-5) {
+                uint64_t directOldBytes = atomic_exchange_explicit(
+                    &heap->directOldAllocBytes, 0ULL, memory_order_acq_rel);
+                atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
+                                      memory_order_release);
+                if (directOldBytes > 0ULL) {
+                    instPromo += (double)directOldBytes / directElapsedSec;
+                }
+            }
+        }
         double prevRate = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                        memory_order_relaxed);
         double blended = prevYoungCount == 0

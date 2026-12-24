@@ -32,8 +32,9 @@ void qsort(void *base, size_t nmemb, size_t size,
     unsigned char *arr = (unsigned char *)base;
     if (size == 16U) {
         typedef struct {
-            uint64_t a;
-            uint64_t b;
+            uint32_t a;
+            uint32_t b;
+            uint64_t c;
         } Elem16;
         Elem16 *e = (Elem16 *)base;
         for (size_t i = 1U; i < nmemb; i++) {
@@ -70,12 +71,106 @@ static uint32_t nondet_uint32(void) { return 1U; }
 #define CBMC_MAX_GROUPS 4U
 
 int main(void) {
+#ifdef HELIX_CBMC_SUPER_MODEL
+    // -------------------------------------------------------------------------
+    // Proof 2: 4x Logical Medium Super-Region Atomic Grouping & Pin Closure
+    // Regions [0..3] form a 4x Medium Super-Region (`SUPER_HEAD` + 3
+    // `SUPER_CONT`) alongside normal Old region [4]. Verify bit-precisely that:
+    //   1. All 4 constituent regions ALWAYS receive identical `groupId`
+    //      (either all selected into the same group `g >= 0` or all `-1`).
+    //   2. Pinning ANY constituent `k in 0..3` excludes ALL 4 regions.
+    //   3. Gate A (`HELIX_CBMC_BROKEN_MODEL`): asserts super-region is never
+    //      selected, proving CBMC reaches genuine selection paths.
+    // -------------------------------------------------------------------------
+    HelixRegion superRegions[5];
+    const size_t superRegSize = (size_t)256U << 10; // 256 KiB
+    uint32_t pinMask = nondet_uint32();
+    uint32_t cycPinMask = nondet_uint32();
+    uint32_t superFreeR = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(pinMask <= 15U);
+    __CPROVER_assume(cycPinMask <= 15U);
+    __CPROVER_assume(superFreeR >= 1U && superFreeR <= 8U);
+#else
+    pinMask = 0U;
+    cycPinMask = 0U;
+    superFreeR = 4U;
+#endif
+    for (uint32_t i = 0U; i < 5U; i++) {
+        superRegions[i].id = i;
+        atomic_init(&superRegions[i].state, (int)HELIX_REGION_OLD);
+        atomic_init(&superRegions[i].permanentPinCount,
+                    (i < 4U && ((pinMask >> i) & 1U) != 0U) ? 1U : 0U);
+        atomic_init(&superRegions[i].cyclePinned,
+                    (i < 4U && ((cycPinMask >> i) & 1U) != 0U)
+                        ? HELIX_CYCLE_PIN_OLD_GROUP
+                        : HELIX_CYCLE_PIN_NONE);
+        atomic_init(&superRegions[i].groupId, (int8_t)-1);
+        uintptr_t rBase = (uintptr_t)0x100000ULL + (uintptr_t)i * superRegSize;
+        atomic_init(&superRegions[i].tams, rBase);
+        atomic_init(&superRegions[i].top, rBase);
+        if (i == 0U) {
+            superRegions[i].humongousSpan = HELIX_MEDIUM_SUPER_SPAN;
+            atomic_init(&superRegions[i].regionFlags,
+                        HELIX_REGION_FLAG_SUPER_HEAD);
+        } else if (i < 4U) {
+            superRegions[i].humongousSpan = i;
+            atomic_init(&superRegions[i].regionFlags,
+                        HELIX_REGION_FLAG_SUPER_CONT);
+        } else {
+            superRegions[i].humongousSpan = 1U;
+            atomic_init(&superRegions[i].regionFlags, HELIX_REGION_FLAG_NONE);
+        }
+        uint32_t c = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(c <= 4U);
+#else
+        c = (i == 0U || i == 4U) ? 1U : 0U;
+#endif
+        atomic_init(&superRegions[i].liveBytes,
+                    (size_t)c * ((size_t)64U << 10));
+    }
+    HelixGroupingInput superIn;
+    superIn.regions = superRegions;
+    superIn.regionCount = 5U;
+    superIn.regionSize = superRegSize;
+    superIn.freeRegionCount = superFreeR;
+    superIn.promotionRateBytesPerSec = 0.0;
+    superIn.estimatedGcTimeSec = 0.0;
+    superIn.youngRatio = 0.25;
+    superIn.liveThreshold = 0.85;
+    superIn.maxGroups = 2U;
+    superIn.activeCopyRegionIds = NULL;
+    superIn.activeCopyRegionCount = 0U;
+
+    HelixGroupPlan superPlan;
+    HelixGroupPlan_Init(&superPlan);
+    HelixGrouping_ConstructGroups(&superIn, &superPlan);
+
+    int8_t gHead =
+        atomic_load_explicit(&superRegions[0].groupId, memory_order_relaxed);
+    assert(gHead == -1 || (gHead >= 0 && gHead < (int8_t)superIn.maxGroups));
+    for (uint32_t k = 1U; k < 4U; k++) {
+        assert(atomic_load_explicit(&superRegions[k].groupId,
+                                    memory_order_relaxed) == gHead);
+    }
+    if (pinMask != 0U || cycPinMask != 0U) {
+        assert(gHead == -1);
+    }
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    assert(gHead == -1);
+#endif
+    HelixGroupPlan_Destroy(&superPlan);
+    return 0;
+#else
     HelixRegion regions[CBMC_REGIONS];
     const size_t regionSize = (size_t)512U << 20; // 512 MiB -> 3 GiB total heap
 
     size_t maxSingleLive = 0U;
     for (uint32_t i = 0U; i < CBMC_REGIONS; i++) {
         regions[i].id = i;
+        regions[i].humongousSpan = 1U;
+        atomic_init(&regions[i].regionFlags, HELIX_REGION_FLAG_NONE);
         atomic_init(&regions[i].state, (int)HELIX_REGION_OLD);
         atomic_init(&regions[i].permanentPinCount, 0U);
         atomic_init(&regions[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
@@ -184,4 +279,5 @@ int main(void) {
 
     HelixGroupPlan_Destroy(&plan);
     return 0;
+#endif
 }

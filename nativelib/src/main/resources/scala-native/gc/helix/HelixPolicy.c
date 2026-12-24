@@ -54,6 +54,19 @@ uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
             targetBytes < ((size_t)256U << 10)) {
             targetBytes = ((size_t)256U << 10);
         }
+        // >= 16 GiB elastic server heaps (minHeap >= 128 MiB) enforce an
+        // 8,192-region ceiling floor (`maxHeapBytes >> 13`: >= 2 MiB @ 16G,
+        // >= 4 MiB @ 32G, >= 8 MiB @ 64G, >= 16 MiB @ 128G, capped at 128 MiB)
+        // so server workloads retain 2 MiB+ THP-aligned regions and <= 8,192
+        // STW region walks, while small-initial CLIs (32-64 MiB on large-RAM
+        // hosts) preserve >= 64 initial regions with zero quantization waste.
+        if ((maxHeapBytes >> 30) >= 16U &&
+            minHeapBytes >= ((size_t)128U << 20)) {
+            size_t largeFloor = maxHeapBytes >> 13;
+            if (targetBytes < largeFloor) {
+                targetBytes = largeFloor;
+            }
+        }
     }
 
     uint32_t shift = HELIX_MIN_REGION_SHIFT;

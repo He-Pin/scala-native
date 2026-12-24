@@ -136,6 +136,34 @@ uint32_t helix_mca_span_popcount16(const uint64_t diff[16]) {
     return r;
 }
 
+__attribute__((noinline))
+uint64_t helix_mca_delta_dirty_mask64(const uint8_t *snap,
+                                      const uint8_t *delta) {
+    HELIX_MCA_BEGIN(helix_delta_dirty_mask64);
+    uint64_t r = HelixSimd_DeltaDirtyMask64(snap, delta);
+    helixMcaSink = r;
+    HELIX_MCA_END(helix_delta_dirty_mask64);
+    return r;
+}
+
+__attribute__((noinline))
+uint32_t helix_mca_crdt_nonzero_mask16(const _Atomic(uint32_t) *entries) {
+    HELIX_MCA_BEGIN(helix_crdt_nonzero_mask16);
+    uint32_t r = HelixSimd_CrdtNonZeroMask16(entries);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_crdt_nonzero_mask16);
+    return r;
+}
+
+__attribute__((noinline))
+int helix_mca_find_aligned_run4(const uint64_t words[4]) {
+    HELIX_MCA_BEGIN(helix_find_aligned_run4);
+    int r = HelixSimd_FindAlignedRun4In4Words(words);
+    helixMcaSink = (uint64_t)(int64_t)r;
+    HELIX_MCA_END(helix_find_aligned_run4);
+    return r;
+}
+
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
 // (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
 // `memory_order_relaxed`).
@@ -210,6 +238,9 @@ expected = {
     "helix_in_heap_mask8": (68, mode in ("arm64", "x86_64-avx2")),
     "helix_filter_compressed16": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_popcount16": (64, mode in ("arm64", "x86_64-avx2")),
+    "helix_delta_dirty_mask64": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_crdt_nonzero_mask16": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_find_aligned_run4": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
@@ -219,11 +250,11 @@ expected = {
 # Require genuine vector compute/compare/bitmask instructions (not pure loads
 # or moves like movdqu/movaps/vmovdqu/ldr/ldp that scalar code can emit).
 if mode == "arm64":
-    simd_regex = r"\b(orr|bic|umaxv|cmhi|cmeq|cnt|addv|uaddlv)\b.*\bv[0-9]+\b|\b(orr|bic|umaxv|cmhi|cmeq|cnt|addv|uaddlv)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
+    simd_regex = r"\b(orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\b.*\bv[0-9]+\b|\b(orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
 elif mode == "x86_64-avx2":
-    simd_regex = r"\b(vpor|vpandn|vpcmpeqb|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw)\b"
+    simd_regex = r"\b(vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq)\b"
 elif mode == "x86_64-sse2":
-    simd_regex = r"\b(por|pandn|pcmpeqb|pmovmskb|pxor|pand|pcmpgtd|movmskps)\b"
+    simd_regex = r"\b(por|pand|pandn|pcmpeqb|pcmpeqd|pmovmskb|pxor|pcmpgtd|movmskps|psrlq)\b"
 else:
     simd_regex = None
 
@@ -309,6 +340,9 @@ max_rthroughput = {
     "helix_in_heap_mask8": 34.0,
     "helix_filter_compressed16": 34.0,
     "helix_span_popcount16": 26.0,
+    "helix_delta_dirty_mask64": 32.0,
+    "helix_crdt_nonzero_mask16": 30.0,
+    "helix_find_aligned_run4": 26.0,
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
     "helix_find_next_dirty_card_pair": 75.0,
@@ -370,6 +404,13 @@ int main(void) {
     static uint64_t diffs[256][16];
     static uint32_t expectedMasks[256];
     static uint32_t expectedPopcnt[256];
+    static uint8_t cardSnap[256][64];
+    static uint8_t cardDelta[256][64];
+    static uint64_t expectedDeltaMask[256];
+    static _Atomic(uint32_t) crdtLines[256][16];
+    static uint32_t expectedCrdtMask[256];
+    static uint64_t runWords[256][4];
+    static int expectedRunOff[256];
     uint64_t rng = 0x20261224ULL;
     const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
     const uint32_t limit = HELIX_COMPRESSED_STATIC_TAG - minEnc;
@@ -405,6 +446,45 @@ int main(void) {
             pop += (uint32_t)__builtin_popcountll(bits);
         }
         expectedPopcnt[m] = pop;
+
+        uint64_t dMask = 0ULL;
+        for (uint32_t k = 0U; k < 64U; k++) {
+            uint64_t r = nextRng(&rng);
+            uint8_t sv = (m % 8U == 0U) ? ((r & 1U) ? 2U : 0U)
+                                        : (uint8_t)(r % 3U); // 0, 1, or 2 (YOUNG_ONLY)
+            uint8_t dv = (m % 8U == 0U) ? 0U : (uint8_t)((r >> 4) % 4U == 0U ? 1U : 0U);
+            cardSnap[m][k] = sv;
+            cardDelta[m][k] = dv;
+            if (sv == HELIX_CARD_DIRTY || dv != HELIX_CARD_CLEAN) {
+                dMask |= (1ULL << k);
+            }
+        }
+        expectedDeltaMask[m] = dMask;
+
+        uint32_t cMask = 0U;
+        for (uint32_t k = 0U; k < 16U; k++) {
+            uint64_t r = nextRng(&rng);
+            uint32_t val = ((r % 100U) < densityPct) ? (1U + (uint32_t)(r >> 16)) : 0U;
+            atomic_init(&crdtLines[m][k], val);
+            if (val != 0U) {
+                cMask |= (1U << k);
+            }
+        }
+        expectedCrdtMask[m] = cMask;
+
+        int expRun = -1;
+        for (uint32_t w = 0U; w < 4U; w++) {
+            uint64_t v = (m % 8U == 0U) ? 0x7777777777777777ULL : nextRng(&rng);
+            runWords[m][w] = v;
+            if (expRun < 0) {
+                uint64_t p = v & (v >> 1);
+                uint64_t hit = p & (p >> 2) & 0x1111111111111111ULL;
+                if (hit != 0ULL) {
+                    expRun = (int)(w << 6) + (int)HelixSwar_Ctz64(hit);
+                }
+            }
+        }
+        expectedRunOff[m] = expRun;
     }
 
     const uintptr_t decodeBase = 0x100000000ULL;
@@ -419,6 +499,12 @@ int main(void) {
         uint32_t gotPop = HelixSimd_SpanPopcount16(diffs[m]);
         assert(gotPop == expectedPopcnt[m]);
         assert(HelixSimd_IsSpanDense16(diffs[m]) == (expectedPopcnt[m] >= 32U));
+        assert(HelixSimd_DeltaDirtyMask64(cardSnap[m], cardDelta[m]) ==
+               expectedDeltaMask[m]);
+        assert(HelixSimd_CrdtNonZeroMask16(crdtLines[m]) ==
+               expectedCrdtMask[m]);
+        assert(HelixSimd_FindAlignedRun4In4Words(runWords[m]) ==
+               expectedRunOff[m]);
     }
 
     // Anti-cheat rotation timing pass across all 256 masks (512K cache lines).

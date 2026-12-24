@@ -193,6 +193,8 @@ class ParsedHelixGeometry:
     mark_mib_per_worker: int
     reclaim_mib_per_worker: int
     reclaim_max_cap: int
+    preclear_mib_per_worker: int
+    preclear_max_cap: int
 
 
 # =============================================================================
@@ -302,6 +304,9 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
     assert re.search(
         r"sizeof\s*\(\s*HelixActiveRegionPool\s*\)\s*%\s*HELIX_CACHE_LINE_SIZE", heap_h
     ), "Missing HelixActiveRegionPool cache-line padding _Static_assert in HelixHeap.h!"
+    assert re.search(
+        r"sizeof\s*\(\s*HelixMediumSuperPool\s*\)\s*%\s*HELIX_CACHE_LINE_SIZE", heap_h
+    ), "Missing HelixMediumSuperPool cache-line padding _Static_assert in HelixHeap.h!"
 
     # Parse every thread-scaling case block strictly inside maxUsefulThreadsForTask
     max_useful_body = _extract_c_function_body(workers_c, "maxUsefulThreadsForTask")
@@ -361,6 +366,26 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
     reclaim_mib_per_worker = int(m_rec.group(1))
     reclaim_max_cap = int(m_reccap.group(1))
 
+    preclear_blk = _extract_case_block(
+        max_useful_body, r"case\s+HELIX_TASK_OLD_PRECLEAR_METADATA:"
+    )
+    m_pc = re.search(
+        r"stepBytes\s*=\s*\(\s*size_t\s*\)\s*(\d+)U?\s*\*\s*1024U?\s*\*\s*1024U?",
+        preclear_blk,
+    )
+    m_pcceil = re.search(
+        r"\(\s*\w+\s*\+\s*stepBytes\s*-\s*1U?\s*\)\s*/\s*stepBytes",
+        preclear_blk,
+    )
+    m_pccap = re.search(r"t\s*>\s*(\d+)\s*\?\s*(\d+)\s*:\s*t", preclear_blk)
+    assert m_pc, "Could not parse byte-weighted stepBytes in OLD_PRECLEAR_METADATA"
+    assert m_pcceil, "Could not verify exact ceil(bytes / stepBytes) in OLD_PRECLEAR_METADATA"
+    assert m_pccap and int(m_pccap.group(1)) == int(m_pccap.group(2)), (
+        "Could not parse thread cap in OLD_PRECLEAR_METADATA"
+    )
+    preclear_mib_per_worker = int(m_pc.group(1))
+    preclear_max_cap = int(m_pccap.group(1))
+
     mark_blk = _extract_case_block(
         max_useful_body, r"case\s+HELIX_TASK_OLD_MARK:\s*case\s+HELIX_TASK_FULL_MARK:"
     )
@@ -395,6 +420,7 @@ int main(void) {
     printf("SIZE_REGION=%zu\n", sizeof(HelixRegion));
     printf("SIZE_WORKER_METRICS=%zu\n", sizeof(HelixWorkerMetrics));
     printf("SIZE_ACTIVE_POOL=%zu\n", sizeof(HelixActiveRegionPool));
+    printf("SIZE_MEDIUM_POOL=%zu\n", sizeof(HelixMediumSuperPool));
     printf("SIZE_COPIER_STRIPE=%zu\n", sizeof(HelixEvacCopierStripe));
 #define PROBE_FIELD(f) \
     printf("EXT_%s=%zu,%zu\n", #f, offsetof(HelixHeap, f), sizeof(((HelixHeap *)0)->f))
@@ -402,6 +428,8 @@ int main(void) {
     PROBE_FIELD(activeYoungPool);
     PROBE_FIELD(activeOldCopyPool);
     PROBE_FIELD(activeSurvivorCopyPool);
+    PROBE_FIELD(activeMediumPool);
+    PROBE_FIELD(activeMediumLeafPool);
     PROBE_FIELD(gcCycleLock);
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
@@ -411,6 +439,7 @@ int main(void) {
     PROBE_FIELD(youngEvacWorkingWorkers);
     PROBE_FIELD(taskCursor);
     PROBE_FIELD(oldPhase4Cursor);
+    PROBE_FIELD(oldPreclearCursor);
     PROBE_FIELD(youngCardCursor);
     PROBE_FIELD(workerMetrics);
     PROBE_FIELD(taskSkewReports);
@@ -472,6 +501,7 @@ int main(void) {
     assert vals["SIZE_REGION"] == 64
     assert (vals["SIZE_WORKER_METRICS"] % cl) == 0
     assert (vals["SIZE_ACTIVE_POOL"] % cl) == 0
+    assert (vals["SIZE_MEDIUM_POOL"] % cl) == 0
     assert (vals["SIZE_COPIER_STRIPE"] % cl) == 0
 
     _check_offset_isolation(hot_extents, cache_line=cl)
@@ -499,6 +529,8 @@ int main(void) {
         mark_mib_per_worker=mark_mib_per_worker,
         reclaim_mib_per_worker=reclaim_mib_per_worker,
         reclaim_max_cap=reclaim_max_cap,
+        preclear_mib_per_worker=preclear_mib_per_worker,
+        preclear_max_cap=preclear_max_cap,
     )
 
 
@@ -576,6 +608,14 @@ def _build_phase_models(geom: ParsedHelixGeometry) -> List[PhaseTrafficModel]:
             + span_state_per_mib,
             is_latency_bound=False,
         ),
+        PhaseTrafficModel(
+            "OldPreclearMeta (zero)",
+            bytes_per_mb_heap=2.0 * bitmap_bytes_per_mib
+            + 4.0 * card_bytes_per_mib
+            + crdt_bytes_per_mib
+            + span_state_per_mib,
+            is_latency_bound=False,
+        ),
     ]
 
 
@@ -603,6 +643,9 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
     )
     assert 16 <= geom.reclaim_mib_per_worker <= 64, (
         f"ReclaimRegions byte step={geom.reclaim_mib_per_worker}MiB outside [16..64]MiB!"
+    )
+    assert 32 <= geom.preclear_mib_per_worker <= 128, (
+        f"OldPreclearMeta byte step={geom.preclear_mib_per_worker}MiB outside [32..128]MiB!"
     )
 
     for prof in HARDWARE_PROFILES:
@@ -689,6 +732,18 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
                 assert p_sat <= geom.reclaim_max_cap <= 16, (
                     f"ReclaimRegions cap={geom.reclaim_max_cap} invalid for {prof.name} (P_sat={p_sat})!"
                 )
+            elif ph.name.startswith("OldPreclearMeta"):
+                slice_us = (
+                    (geom.preclear_mib_per_worker * ph.bytes_per_mb_heap)
+                    / (per_core_bw * 1e9)
+                ) * 1e6
+                assert slice_us >= 3.0 * prof.wake_latency_us, (
+                    f"OldPreclearMeta slice {geom.preclear_mib_per_worker}MiB ({slice_us:.1f}us) "
+                    f"too small vs wake={prof.wake_latency_us}us on {prof.name}!"
+                )
+                assert p_sat <= geom.preclear_max_cap <= 16, (
+                    f"OldPreclearMeta cap={geom.preclear_max_cap} invalid for {prof.name} (P_sat={p_sat})!"
+                )
 
     print(
         f"  [Gate C PASS] All {len(HARDWARE_PROFILES)} hardware profiles x "
@@ -697,7 +752,8 @@ def run_gate_c_roofline(geom: ParsedHelixGeometry) -> None:
         f"RSet={geom.rset_cards_per_worker}c/t cap={geom.rset_max_cap}, "
         f"UpdRef={geom.updref_cards_per_worker}c/t, "
         f"MergeCards={geom.merge_cards_per_worker}c/t cap={geom.merge_max_cap}, "
-        f"Reclaim={geom.reclaim_mib_per_worker}MiB/t cap={geom.reclaim_max_cap})."
+        f"Reclaim={geom.reclaim_mib_per_worker}MiB/t cap={geom.reclaim_max_cap}, "
+        f"Preclear={geom.preclear_mib_per_worker}MiB/t cap={geom.preclear_max_cap})."
     )
 
 

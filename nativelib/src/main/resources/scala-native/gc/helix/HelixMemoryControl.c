@@ -1727,7 +1727,9 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
     if (committed > nextSoftMax &&
         !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
         !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
-        !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
+        !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire) &&
+        atomic_load_explicit(&heap->oldPreclearLimit, memory_order_acquire) ==
+            0U) {
         HelixHeap_TryShrinkTail(heap);
     }
 }
@@ -1742,7 +1744,8 @@ static _Atomic(int) helixMadvCollapseSupported = 0; // 0=unknown, 1=ok, -1=no
 static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
                                      size_t len) {
 #if defined(__linux__) && defined(MADV_COLLAPSE)
-    if (!heap->thpEnabled || len < HELIX_THP_PAGE_SIZE ||
+    if ((!heap->thpEnabled && !heap->thpCoalesceEnabled) ||
+        len < HELIX_THP_PAGE_SIZE ||
         (base & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
         return;
     }
@@ -1949,6 +1952,49 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
     if (touchedCount > 0U) {
         atomic_fetch_add_explicit(&heap->memCtrl.pretouchedRegions,
                                   (uint64_t)touchedCount, memory_order_relaxed);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Zero-coupling 2 MiB THP coalescing on Linux heaps with sub-2 MiB
+        // regions (`regionSize < 2 MiB`): when a full 2 MiB-aligned contiguous
+        // run of freshly pre-touched FREE regions completes cleanly, promote
+        // the exact 2 MiB block via MADV_HUGEPAGE + bounded MADV_COLLAPSE
+        // without adding any region-descriptor coupling.
+        if (heap->thpCoalesceEnabled &&
+            heap->regionSize < HELIX_THP_PAGE_SIZE) {
+            uint32_t stride =
+                (uint32_t)(HELIX_THP_PAGE_SIZE >> heap->regionShift);
+            if (stride >= 2U && touchedCount >= stride) {
+                uint32_t k = 0U;
+                while (k + stride <= touchedCount) {
+                    uint32_t startId = batch[k];
+                    if ((startId & (stride - 1U)) != 0U) {
+                        k++;
+                        continue;
+                    }
+                    bool contiguous = true;
+                    for (uint32_t j = 1U; j < stride; j++) {
+                        if (batch[k + j] != startId + j) {
+                            contiguous = false;
+                            k += j;
+                            break;
+                        }
+                    }
+                    if (contiguous) {
+                        uintptr_t blkBase = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, startId);
+                        if ((blkBase & (HELIX_THP_PAGE_SIZE - 1U)) == 0U) {
+                            int savedErrno = errno;
+                            (void)madvise((void *)blkBase, HELIX_THP_PAGE_SIZE,
+                                          MADV_HUGEPAGE);
+                            mcTryBoundedMadvCollapse(heap, blkBase,
+                                                     HELIX_THP_PAGE_SIZE);
+                            errno = savedErrno;
+                        }
+                        k += stride;
+                    }
+                }
+            }
+        }
+#endif
     }
 
     mutex_lock(&heap->regionLock);

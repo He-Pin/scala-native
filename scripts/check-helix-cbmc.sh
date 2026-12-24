@@ -36,6 +36,7 @@ if [[ -z "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
 fi
 
 COMMON_FLAGS=(
+  --slice-formula
   --bounds-check
   --pointer-check
   --signed-overflow-check
@@ -93,11 +94,11 @@ run_case() {
       "$CBMC_DIR/$harness"
   fi
   set +e
-  neg_out="$("$CBMC_BIN" "${COMMON_FLAGS[@]}" ${cbmc_extra[@]+"${cbmc_extra[@]}"} -DHELIX_CBMC_BROKEN_MODEL=1 "$CBMC_DIR/$harness" 2>&1)"
+  neg_out="$("$CBMC_BIN" "${COMMON_FLAGS[@]}" --stop-on-fail ${cbmc_extra[@]+"${cbmc_extra[@]}"} -DHELIX_CBMC_BROKEN_MODEL=1 "$CBMC_DIR/$harness" 2>&1)"
   neg_rc=$?
   set -e
   if [[ "$neg_rc" -eq 0 ]] || ! printf '%s\n' "$neg_out" | grep -q "VERIFICATION FAILED" || \
-     ! printf '%s\n' "$neg_out" | grep -qE "assertion .*: FAILURE"; then
+     ! printf '%s\n' "$neg_out" | grep -qE "assertion .*: FAILURE|^[[:space:]]*assertion "; then
     echo "FAIL [CBMC Gate A]: $name broken model did NOT fail an assertion (rc=$neg_rc)!" >&2
     echo "$neg_out" | tail -n 30 >&2
     exit 1
@@ -120,6 +121,7 @@ SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18
 
 echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) ==="
 run_case "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
+run_case "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
 run_case "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c" ""
 run_case "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
 run_case "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" ""

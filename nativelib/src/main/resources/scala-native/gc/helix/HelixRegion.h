@@ -59,6 +59,14 @@ typedef enum HelixRegionBitmapState {
 //                    allocation/reclamation lifecycle resets (just like
 //                    `dirtyLimit` and `decayState`) and cleared ONLY by
 //                    `helixReleaseRegionPages` upon successful OS page release.
+// - SUPER_HEAD:      head region `h` of a 4x Logical Medium Super-Region
+//                    `[h..h+3]` (all 4 regions in `HELIX_REGION_OLD`,
+//                    `h->humongousSpan == 4`) packing `(regionSize/2,
+//                    2*regionSize]` medium objects at ~80-94% density.
+// - SUPER_CONT:      continuation region `h+k` (`k in 1..3`,
+//                    `r->humongousSpan == k` for O(1) head lookup) of a 4x
+//                    Logical Medium Super-Region; grouped, pinned, evacuated,
+//                    and reclaimed atomically with its `SUPER_HEAD`.
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
@@ -67,6 +75,10 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_HAS_FORWARDED ((uint32_t)(1U << 4))
 #define HELIX_REGION_FLAG_RESCUE_SCANNED ((uint32_t)(1U << 5))
 #define HELIX_REGION_FLAG_PRETOUCHED ((uint32_t)(1U << 6))
+#define HELIX_REGION_FLAG_SUPER_HEAD ((uint32_t)(1U << 7))
+#define HELIX_REGION_FLAG_SUPER_CONT ((uint32_t)(1U << 8))
+
+#define HELIX_MEDIUM_SUPER_SPAN 4U
 
 // 64-byte aligned region descriptor: enables shift-based indexing and prevents
 // cross-region false sharing on hot atomic `top` and `liveBytes` fields.
@@ -145,6 +157,20 @@ static inline bool HelixRegion_HasFlagRelaxed(const HelixRegion *r,
                                               uint32_t flag) {
     return (atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
             flag) != 0U;
+}
+
+static inline bool HelixRegion_IsSuperHead(const HelixRegion *r) {
+    return HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_HEAD);
+}
+
+static inline bool HelixRegion_IsSuperCont(const HelixRegion *r) {
+    return HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT);
+}
+
+static inline bool HelixRegion_IsSuperRegion(const HelixRegion *r) {
+    return (atomic_load_explicit(&r->regionFlags, memory_order_acquire) &
+            (HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT)) !=
+           0U;
 }
 
 static inline void HelixRegion_SetFlag(HelixRegion *r, uint32_t flag) {

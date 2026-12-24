@@ -11,12 +11,15 @@ red-line / baseline regression gates:
   1. sjsonnet (`suites/sjsonnet.py`): 12-case suite + 16M..12G ladder
   2. http4s   (`suites/http4s_doubling.py`): 16M..12G doubling sweep
   3. stress   (`suites/stress.py`): HTTP/2 gRPC + scalafmt --test
-  4. fuzz     (`suites/fuzz.py`): deterministic randomized GC param fuzzing
-  5. actor_vt (`suites/actor_vt.py`): Pekko-style 1M..12M actors + delimcc VTs
+  4. fuzz       (`suites/fuzz.py`): deterministic randomized GC param fuzzing
+  5. actor_vt   (`suites/actor_vt.py`): Pekko-style 1M..12M actors + delimcc VTs
+  6. medium_buf (`suites/medium_buf.py`): bimodal `(0.5R, 2.0R]` medium-buffer pool
 
 All artifacts (JSON reports + raw logs + summary.json) are stored under
 `target/Release/helix_bench_results/<tag>/` (never in system temp directories).
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -33,7 +36,7 @@ SUITES_DIR = BENCH_ROOT / "suites"
 REPO_ROOT = BENCH_ROOT.parent.parent
 RESULTS_ROOT = REPO_ROOT / "target" / "Release" / "helix_bench_results"
 TMP_DIR = REPO_ROOT / "target" / "Debug"
-VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt")
+VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt", "medium_buf")
 
 
 def git_short_rev() -> str:
@@ -78,9 +81,20 @@ def _terminate_process_group(proc: subprocess.Popen) -> None:
             continue
 
 
-def run_step(name: str, cmd: list, log_path: Path, env: dict, timeout_sec: float) -> int:
-    print(f"\n==================== [{name}] ====================")
-    print("CMD:", " ".join(cmd))
+def run_step(
+    name: str,
+    cmd: list,
+    log_path: Path,
+    env: dict,
+    timeout_sec: float,
+    compact: bool = False,
+) -> int:
+    t0 = time.monotonic()
+    if compact:
+        print(f"[{name}] running ... (log: {log_path})")
+    else:
+        print(f"\n==================== [{name}] ====================")
+        print("CMD:", " ".join(cmd))
     sys.stdout.flush()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     timed_out = False
@@ -100,7 +114,8 @@ def run_step(name: str, cmd: list, log_path: Path, env: dict, timeout_sec: float
             assert proc.stdout is not None
             try:
                 for ln in proc.stdout:
-                    sys.stdout.write(ln)
+                    if not compact:
+                        sys.stdout.write(ln)
                     lf.write(ln)
             finally:
                 try:
@@ -126,8 +141,116 @@ def run_step(name: str, cmd: list, log_path: Path, env: dict, timeout_sec: float
             if proc.poll() is None:
                 _terminate_process_group(proc)
             reader.join(timeout=5.0)
-    print(f"==================== [{name}] rc={rc}{' (TIMEOUT)' if timed_out else ''} ====================")
+    dt = time.monotonic() - t0
+    if compact:
+        print(f"[{name}] done rc={rc}{' (TIMEOUT)' if timed_out else ''} in {dt:.1f}s")
+    else:
+        print(f"==================== [{name}] rc={rc}{' (TIMEOUT)' if timed_out else ''} ({dt:.1f}s) ====================")
     return rc
+
+
+def _newest_helix_source_mtime() -> tuple[float, str]:
+    newest_t = 0.0
+    newest_p = ""
+    globs = [
+        REPO_ROOT / "nativelib" / "src" / "main" / "resources" / "scala-native" / "gc" / "helix",
+        REPO_ROOT / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "codegen",
+    ]
+    extra_files = [
+        REPO_ROOT / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "build" / "GarbageCollectorConfig.scala",
+        REPO_ROOT / "sbt-scala-native" / "src" / "main" / "scala" / "scala" / "scalanative" / "sbtplugin" / "NativeConfigJsonFormats.scala",
+        REPO_ROOT / "tools" / "src" / "main" / "scala" / "scala" / "scalanative" / "codegen" / "Lower.scala",
+    ]
+    for base in globs:
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
+            if not p.is_file():
+                continue
+            if base.name == "codegen" and "Helix" not in p.name:
+                continue
+            if p.suffix not in (".c", ".h", ".scala"):
+                continue
+            mt = p.stat().st_mtime
+            if mt > newest_t:
+                newest_t = mt
+                newest_p = str(p.relative_to(REPO_ROOT))
+    for p in extra_files:
+        if p.is_file():
+            mt = p.stat().st_mtime
+            if mt > newest_t:
+                newest_t = mt
+                newest_p = str(p.relative_to(REPO_ROOT))
+    return newest_t, newest_p
+
+
+def _first_exec(candidates: list[Path]) -> Path | None:
+    for c in candidates:
+        if c.exists() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def check_binary_freshness(suites: list[str], args: argparse.Namespace) -> list[str]:
+    src_mtime, src_name = _newest_helix_source_mtime()
+    if src_mtime <= 0.0:
+        return []
+    bench_dir = REPO_ROOT / "target" / "Release" / "bench_head_vs_commix"
+    stress_dir = REPO_ROOT / "target" / "Release" / "helix_stress_suite"
+    actor_dir = REPO_ROOT / "target" / "Release" / "helix_actor_vt_bench"
+    med_dir = REPO_ROOT / "target" / "Release" / "helix_medium_buf_bench"
+
+    checks: list[tuple[str, Path | None]] = []
+    if "sjsonnet" in suites:
+        cands = ([Path(args.sjsonnet_helix_bin).expanduser()] if args.sjsonnet_helix_bin else [])
+        if os.environ.get("HELIX_SJSONNET_BIN"):
+            cands.append(Path(os.environ["HELIX_SJSONNET_BIN"]).expanduser())
+        cands += [
+            bench_dir / "sjsonnetHelix" / "target" / "scala-3.3.9" / "sjsonnethelix",
+            bench_dir / "sjsonnetHelix_wave2a",
+            bench_dir / "sjsonnetHelix_bin",
+        ]
+        checks.append(("sjsonnetHelix", _first_exec(cands)))
+    if "http4s" in suites and args.http4s_gc in ("helix", "both"):
+        cands = ([Path(args.http4s_helix_bin).expanduser()] if args.http4s_helix_bin else [])
+        if os.environ.get("HELIX_SRV"):
+            cands.append(Path(os.environ["HELIX_SRV"]).expanduser())
+        cands += [
+            bench_dir / "httpHelix" / "target" / "scala-3.3.9" / "httphelix",
+            bench_dir / "httpHelix_wave2a",
+            bench_dir / "httpHelix_bin",
+        ]
+        checks.append(("httpHelix", _first_exec(cands)))
+    if "grpc" in suites or "fuzz" in suites:
+        checks.append((
+            "grpcHelix",
+            _first_exec([stress_dir / "grpcHelix" / "target" / "scala-3.3.9" / "grpchelix"]),
+        ))
+    if "scalafmt" in suites or "fuzz" in suites:
+        checks.append((
+            "scalafmtHelix",
+            _first_exec([stress_dir / "scalafmtHelix" / "target" / "scala-3.3.9" / "scalafmthelix"]),
+        ))
+    if "actor_vt" in suites and args.actor_vt_gc in ("helix", "both"):
+        checks.append(("actorPingPongHelix", _first_exec([actor_dir / "actorPingPongHelix"])))
+        checks.append(("vtPingPongHelix", _first_exec([actor_dir / "vtPingPongHelix"])))
+    if "medium_buf" in suites and args.medium_buf_gc in ("helix", "both"):
+        checks.append(("mediumBufHelix", _first_exec([med_dir / "mediumBufHelix"])))
+
+    stale: list[str] = []
+    if checks:
+        print(f"[freshness] newest Helix source: {src_name}")
+        for label, bpath in checks:
+            if bpath is None:
+                print(f"  - {label:20s}: MISSING (will auto-build if supported)")
+                continue
+            delta_s = src_mtime - bpath.stat().st_mtime
+            if delta_s > 2.0:
+                print(f"  - {label:20s}: STALE (-{delta_s:.0f}s behind {src_name}) [{bpath}]")
+                stale.append(label)
+            else:
+                print(f"  - {label:20s}: FRESH [{bpath.name}]")
+    return stale
 
 
 def summarize_dir(out_dir: Path) -> dict:
@@ -203,27 +326,56 @@ def summarize_dir(out_dir: Path) -> dict:
     st = out_dir / "stress.json"
     if st.exists():
         d = json.loads(st.read_text())
+        grpc_entries = d.get("grpc", [])
+        sfmt_entries = d.get("scalafmt", [])
         grpc_stw = max(
             (
                 e["results"]["helix"]["summary"]["stw_max_ms_worst"]
-                for e in d.get("grpc", [])
+                for e in grpc_entries
                 if "helix" in e.get("results", {})
             ),
             default=0.0,
         )
+        grpc_wrk = max(
+            (
+                e["results"]["helix"]["summary"].get("wrk_max_ms_worst", 0.0)
+                for e in grpc_entries
+                if "helix" in e.get("results", {})
+            ),
+            default=0.0,
+        )
+        grpc_full = sum(
+            e["results"]["helix"]["summary"].get("full_stw_total", 0)
+            for e in grpc_entries
+            if "helix" in e.get("results", {})
+        )
+        grpc_qps = {
+            f"{e.get('mode')}_c{e.get('c')}_{e.get('heap')}": e["results"]["helix"]["summary"].get("qps_med", 0.0)
+            for e in grpc_entries
+            if "helix" in e.get("results", {})
+        }
         sfmt_stw = max(
             (
                 e["results"]["helix"]["stw_max_ms_worst"]
-                for e in d.get("scalafmt", [])
+                for e in sfmt_entries
                 if "helix" in e.get("results", {})
             ),
             default=0.0,
         )
+        sfmt_ms = {
+            str(e.get("heap")): e["results"]["helix"].get("elapsed_ms_med", 0.0)
+            for e in sfmt_entries
+            if "helix" in e.get("results", {})
+        }
         summary["stress"] = {
-            "grpc_cases": len(d.get("grpc", [])),
-            "scalafmt_cases": len(d.get("scalafmt", [])),
+            "grpc_cases": len(grpc_entries),
+            "scalafmt_cases": len(sfmt_entries),
             "grpc_max_stw_ms": grpc_stw,
+            "grpc_max_work_ms": grpc_wrk,
+            "grpc_full_gc": grpc_full,
+            "grpc_qps_by_case": grpc_qps,
             "scalafmt_max_stw_ms": sfmt_stw,
+            "scalafmt_ms_by_heap": sfmt_ms,
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
 
@@ -273,13 +425,46 @@ def summarize_dir(out_dir: Path) -> dict:
             "warnings": sum(r.get("warn_count", 0) for r in all_h),
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
+
+    mb = out_dir / "medium_buf.json"
+    if mb.exists():
+        d = json.loads(mb.read_text())
+        h_rows = [r for r in d.get("results", {}).get("helix", []) if not r.get("skipped_ram")]
+        c_rows = [r for r in d.get("results", {}).get("commix", []) if not r.get("skipped_ram")]
+        failed = [
+            r["tier"] for r in h_rows
+            if r.get("status") != "OK" or r.get("full_cnt", 0) > 0 or r.get("warn_count", 0) > 0
+        ]
+        c_failed = [r["tier"] for r in c_rows if r.get("status") != "OK"]
+        summary["medium_buf"] = {
+            "requested_gc": d.get("requested_gc", "both"),
+            "tiers": len(h_rows),
+            "commix_tiers": len(c_rows),
+            "failed_tiers": failed,
+            "commix_failed_tiers": c_failed,
+            "max_stw_ms": max((r.get("stw_max", 0.0) for r in h_rows), default=0.0),
+            "max_work_ms": max((r.get("work_max", 0.0) for r in h_rows), default=0.0),
+            "commix_max_stw_ms": max((r.get("stw_max", 0.0) for r in c_rows), default=0.0),
+            "full_gc": sum(r.get("full_cnt", 0) for r in h_rows),
+            "warnings": sum(r.get("warn_count", 0) for r in h_rows),
+            "mbs_by_tier": {r["tier"]: r.get("throughput_mbs", 0.0) for r in h_rows},
+            "rss_by_tier": {r["tier"]: r.get("rss_mb", 0.0) for r in h_rows},
+            "any_anomaly": bool(d.get("any_anomaly", False)),
+        }
     return summary
 
 
 def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
     print("\n================ BENCHMARK GATE VERDICT ================")
     passed = True
-    checkmark_exempt = os.environ.get("GC_HELIX_CHECKMARK", "") in ("1", "true", "TRUE", "yes") or os.environ.get("GC_HELIX_VERIFY", "") in ("1", "true", "TRUE", "yes")
+    failed_steps = {k: v for k, v in cur.get("rcs", {}).items() if v != 0}
+    if failed_steps:
+        print(f"  step_rc  | FAILED steps: {failed_steps}")
+        passed = False
+    checkmark_exempt = (
+        os.environ.get("GC_HELIX_CHECKMARK", "").strip().lower() in ("1", "true", "yes")
+        or os.environ.get("GC_HELIX_VERIFY", "").strip().lower() in ("1", "true", "yes")
+    )
     if "sjsonnet" in cur:
         c = cur["sjsonnet"]
         p = prev.get("sjsonnet", {})
@@ -380,10 +565,114 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
         if h_total == 0 and c_failed:
             passed = False
 
+    if "medium_buf" in cur:
+        c = cur["medium_buf"]
+        p = prev.get("medium_buf", {})
+        print(
+            f"  med_buf  | helix_tiers={c['tiers']} failed={c['failed_tiers']} | "
+            f"commix_tiers={c.get('commix_tiers', 0)} failed={c.get('commix_failed_tiers', [])} | "
+            f"STWmax={c['max_stw_ms']:.3f}ms (prev={p.get('max_stw_ms')}) | "
+            f"WrkMax={c['max_work_ms']:.3f}ms | full={c['full_gc']} | warns={c['warnings']}"
+        )
+        if c["tiers"] == 0 and c.get("commix_tiers", 0) == 0:
+            passed = False
+        if c.get("requested_gc", "both") in ("helix", "both") and c["tiers"] == 0:
+            passed = False
+        if c["tiers"] > 0 and (
+            c["failed_tiers"]
+            or (not checkmark_exempt and c["max_stw_ms"] > max_stw_ms)
+            or c["full_gc"] > 0
+            or c["warnings"] > 0
+            or c["any_anomaly"]
+        ):
+            passed = False
+        if c.get("commix_tiers", 0) > 0 and c.get("commix_failed_tiers"):
+            passed = False
+
     stw_label = "exempt (CHECKMARK/VERIFY)" if checkmark_exempt else f"<= {max_stw_ms:g}ms"
     print(f"  GATE VERDICT (STW {stw_label}, 0 Full GC, 0 errors): {'PASS' if passed else 'FAIL'}")
     print("========================================================")
     return passed
+
+
+def write_summary_markdown(
+    cur: dict, prev: dict, max_stw_ms: float, gate_ok: bool, out_dir: Path
+) -> str:
+    """Write a compact ~25-line AI/human scoreboard to `<out_dir>/summary.md`."""
+    lines = [
+        f"# Helix GC Benchmark Summary (`{out_dir.name}` @ `{cur.get('git_rev', 'unknown')}`)",
+        "",
+        f"**Verdict**: `{'PASS' if gate_ok else 'FAIL'}` (red-line STW <= `{max_stw_ms:g} ms`, 0 non-OOM Full GC, 0 errors)",
+        "",
+        "| Suite | Key Metric | STWmax | WrkMax | Full | Warns/Err | Prev Delta |",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
+    if "sjsonnet" in cur:
+        c = cur["sjsonnet"]
+        p = prev.get("sjsonnet", {})
+        gm = c.get("geomean_h_over_c")
+        pgm = p.get("geomean_h_over_c")
+        delta = f"{gm - pgm:+.4f}x" if (gm is not None and pgm is not None) else "-"
+        full = c.get("suite_full_gc", 0) + c.get("ladder_non_oom_full_gc", 0)
+        errs = c.get("suite_failures", 0) + c.get("ladder_failures", 0)
+        gm_s = f"geomean={gm:.4f}x ({c.get('ladder_ok_tiers', 0)}/{c.get('ladder_tiers', 0)} ladder)" if gm is not None else "n/a"
+        lines.append(f"| sjsonnet | {gm_s} | {c.get('max_stw_ms', 0.0):.3f}ms | - | {full} | {errs} | {delta} |")
+    if "http4s" in cur:
+        c = cur["http4s"]
+        p = prev.get("http4s", {})
+        svc = c.get("svc64_by_tier", {})
+        key = ", ".join(f"{t}:{svc[t]:,.0f}" for t in ("1G", "4G", "8G", "12G") if t in svc) or f"{c['tiers']} tiers"
+        pstw = p.get("max_stw_ms")
+        delta = f"STW {c['max_stw_ms'] - pstw:+.3f}ms" if pstw is not None else "-"
+        lines.append(
+            f"| http4s | {key} | {c['max_stw_ms']:.3f}ms | {c['max_work_ms']:.3f}ms | "
+            f"{c['full_gc']} | {c['warnings']}/{c['errors']} | {delta} |"
+        )
+    if "stress" in cur:
+        c = cur["stress"]
+        p = prev.get("stress", {})
+        qps = c.get("grpc_qps_by_case", {})
+        sfmt = c.get("scalafmt_ms_by_heap", {})
+        parts = []
+        if qps:
+            parts.append("gRPC " + ", ".join(f"{k}:{v:,.0f}" for k, v in list(qps.items())[:4]))
+        if sfmt:
+            parts.append("sfmt " + ", ".join(f"{k}:{v:.0f}ms" for k, v in sfmt.items()))
+        pstw = p.get("grpc_max_stw_ms")
+        delta = f"gRPC STW {c['grpc_max_stw_ms'] - pstw:+.3f}ms" if pstw is not None else "-"
+        lines.append(
+            f"| stress | {'; '.join(parts) or 'ok'} | {max(c['grpc_max_stw_ms'], c['scalafmt_max_stw_ms']):.3f}ms | "
+            f"{c.get('grpc_max_work_ms', 0.0):.3f}ms | {c.get('grpc_full_gc', 0)} | "
+            f"{'ANOM' if c['any_anomaly'] else '0'} | {delta} |"
+        )
+    if "actor_vt" in cur:
+        c = cur["actor_vt"]
+        p = prev.get("actor_vt", {})
+        pstw = p.get("max_stw_ms")
+        delta = f"STW {c['max_stw_ms'] - pstw:+.3f}ms" if pstw is not None else "-"
+        lines.append(
+            f"| actor_vt | actor={c['actor_tiers']} vt={c['vt_tiers']} | {c['max_stw_ms']:.3f}ms | "
+            f"{c['max_work_ms']:.3f}ms | {c['full_gc']} | {c['warnings']}/{len(c['failed_tiers'])} | {delta} |"
+        )
+    if "medium_buf" in cur:
+        c = cur["medium_buf"]
+        p = prev.get("medium_buf", {})
+        mbs = c.get("mbs_by_tier", {})
+        key = ", ".join(f"{t}:{v:,.0f}MB/s" for t, v in mbs.items()) or f"{c['tiers']} tiers"
+        pstw = p.get("max_stw_ms")
+        delta = f"STW {c['max_stw_ms'] - pstw:+.3f}ms" if pstw is not None else "-"
+        lines.append(
+            f"| medium_buf | {key} | {c['max_stw_ms']:.3f}ms | {c['max_work_ms']:.3f}ms | "
+            f"{c['full_gc']} | {c['warnings']}/{len(c['failed_tiers'])} | {delta} |"
+        )
+    if "fuzz" in cur:
+        c = cur["fuzz"]
+        lines.append(
+            f"| fuzz | seed={c['seed']} trials={c['trials']} | {c['max_stw_ms']:.3f}ms | - | 0 | {c['failed_trials']} | - |"
+        )
+    md = "\n".join(lines) + "\n"
+    (out_dir / "summary.md").write_text(md)
+    return md
 
 
 def main() -> int:
@@ -394,12 +683,12 @@ def main() -> int:
         "--preset",
         choices=["quick", "standard", "full"],
         default="standard",
-        help="quick: fast subset; standard: sjsonnet+http4s+scalafmt+grpc; full: standard+fuzz",
+        help="quick: fast subset; standard: all 6 core suites (sjsonnet+http4s+grpc+scalafmt+actor_vt+medium_buf); full: standard+fuzz",
     )
     ap.add_argument(
         "--suites",
         default="",
-        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt",
+        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt,medium_buf",
     )
     ap.add_argument("--tag", default=f"run_{git_short_rev()}_{int(time.time())}")
     ap.add_argument("--out-root", default=str(RESULTS_ROOT))
@@ -416,8 +705,20 @@ def main() -> int:
     ap.add_argument("--actor-vt-gc", choices=["helix", "commix", "both"], default="helix")
     ap.add_argument("--actor-tiers", default="")
     ap.add_argument("--vt-tiers", default="")
+    ap.add_argument("--medium-buf-gc", choices=["helix", "commix", "both"], default="both")
+    ap.add_argument("--medium-buf-tiers", default="")
     ap.add_argument("--fuzz-trials", type=int, default=8)
     ap.add_argument("--fuzz-seed", type=int, default=42)
+    ap.add_argument(
+        "--compact",
+        action="store_true",
+        help="Token-saving mode: write full raw logs to files and emit only 1-line progress + summary.md",
+    )
+    ap.add_argument(
+        "--strict-freshness",
+        action="store_true",
+        help="Fail fast (rc=2) if any Helix benchmark binary is older than gc/helix or HelixLowering sources",
+    )
     args = ap.parse_args()
 
     if args.step_timeout_sec <= 0:
@@ -436,9 +737,37 @@ def main() -> int:
     elif args.preset == "quick":
         suites = ["sjsonnet", "http4s", "scalafmt"]
     elif args.preset == "full":
-        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "fuzz"]
+        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf", "fuzz"]
     else:
-        suites = ["sjsonnet", "http4s", "grpc", "scalafmt"]
+        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf"]
+
+    for flag_name, bin_arg in (
+        ("--sjsonnet-helix-bin", args.sjsonnet_helix_bin),
+        ("--http4s-helix-bin", args.http4s_helix_bin),
+    ):
+        if bin_arg:
+            p = Path(bin_arg).expanduser()
+            if not (p.exists() and os.access(p, os.X_OK)):
+                print(
+                    f"ERROR: explicit {flag_name}={bin_arg!r} does not exist or is not executable",
+                    file=sys.stderr,
+                )
+                return 2
+
+    stale_bins = check_binary_freshness(suites, args)
+    if stale_bins:
+        if args.strict_freshness:
+            print(
+                f"ERROR: stale Helix benchmark binaries detected ({', '.join(stale_bins)}); "
+                "republish nativelib and relink before benchmarking (or drop --strict-freshness).",
+                file=sys.stderr,
+            )
+            return 2
+        print(
+            f"WARNING: stale Helix benchmark binaries detected ({', '.join(stale_bins)}); "
+            "results may not reflect current gc/helix or compiler sources.",
+            file=sys.stderr,
+        )
 
     out_dir = Path(args.out_root).expanduser().resolve() / args.tag
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -446,8 +775,9 @@ def main() -> int:
 
     env = os.environ.copy()
     env["TMPDIR"] = str(TMP_DIR)
-    enable_checkmark = env.get("GC_HELIX_CHECKMARK", "") in ("1", "true", "TRUE", "yes")
-    enable_verify = env.get("GC_HELIX_VERIFY", "") in ("1", "true", "TRUE", "yes")
+    env["PYTHONUNBUFFERED"] = "1"
+    enable_checkmark = env.get("GC_HELIX_CHECKMARK", "").strip().lower() in ("1", "true", "yes")
+    enable_verify = env.get("GC_HELIX_VERIFY", "").strip().lower() in ("1", "true", "yes")
     stw_exempt = enable_checkmark or enable_verify
     suite_stw_ms = 60000.0 if stw_exempt else args.max_stw_ms
 
@@ -470,7 +800,7 @@ def main() -> int:
             cmd += ["--tiers", args.sjsonnet_tiers]
         elif args.preset == "quick":
             cmd += ["--tiers", "32M,64M,128M,512M,4G"]
-        rcs["sjsonnet"] = run_step("sjsonnet", cmd, out_dir / "sjsonnet.log", env, args.step_timeout_sec)
+        rcs["sjsonnet"] = run_step("sjsonnet", cmd, out_dir / "sjsonnet.log", env, args.step_timeout_sec, args.compact)
 
     if "http4s" in suites:
         cmd = [
@@ -489,7 +819,7 @@ def main() -> int:
             cmd += ["--tiers", args.http4s_tiers]
         elif args.preset == "quick":
             cmd += ["--tiers", "16M,32M,64M,128M,4G,12G"]
-        rcs["http4s"] = run_step("http4s", cmd, out_dir / "http4s.log", env, args.step_timeout_sec)
+        rcs["http4s"] = run_step("http4s", cmd, out_dir / "http4s.log", env, args.step_timeout_sec, args.compact)
 
     stress_scenes = []
     if "grpc" in suites:
@@ -506,7 +836,7 @@ def main() -> int:
         ]
         if args.preset == "quick":
             cmd += ["--rounds", "1", "--warmup", "3", "--duration", "8", "--gcs", "helix"]
-        rcs["stress"] = run_step("stress", cmd, out_dir / "stress.log", env, args.step_timeout_sec)
+        rcs["stress"] = run_step("stress", cmd, out_dir / "stress.log", env, args.step_timeout_sec, args.compact)
 
     if "fuzz" in suites:
         cmd = [
@@ -521,7 +851,7 @@ def main() -> int:
             cmd.append("--checkmark")
         if enable_verify:
             cmd.append("--verify")
-        rcs["fuzz"] = run_step("fuzz", cmd, out_dir / "fuzz.log", env, args.step_timeout_sec)
+        rcs["fuzz"] = run_step("fuzz", cmd, out_dir / "fuzz.log", env, args.step_timeout_sec, args.compact)
 
     if "actor_vt" in suites:
         cmd = [
@@ -542,7 +872,22 @@ def main() -> int:
             cmd += ["--vt-tiers", "64M,256M,1G"]
         if args.preset == "quick":
             cmd += ["--duration", "4"]
-        rcs["actor_vt"] = run_step("actor_vt", cmd, out_dir / "actor_vt.log", env, args.step_timeout_sec)
+        rcs["actor_vt"] = run_step("actor_vt", cmd, out_dir / "actor_vt.log", env, args.step_timeout_sec, args.compact)
+
+    if "medium_buf" in suites:
+        cmd = [
+            sys.executable,
+            str(SUITES_DIR / "medium_buf.py"),
+            "--gc", args.medium_buf_gc,
+            "--max-stw-ms", str(suite_stw_ms),
+            "--fail-on-anomaly",
+            "--out", str(out_dir / "medium_buf.json"),
+        ]
+        if args.medium_buf_tiers:
+            cmd += ["--tiers", args.medium_buf_tiers]
+        elif args.preset == "quick":
+            cmd += ["--tiers", "64M,256M,1G", "--duration", "4"]
+        rcs["medium_buf"] = run_step("medium_buf", cmd, out_dir / "medium_buf.log", env, args.step_timeout_sec, args.compact)
 
     summary = summarize_dir(out_dir)
     summary["git_rev"] = git_short_rev()
@@ -559,6 +904,11 @@ def main() -> int:
             else summarize_dir(prev_dir)
         )
     gate_ok = evaluate_verdict(summary, prev_sum, args.max_stw_ms)
+    md = write_summary_markdown(summary, prev_sum, args.max_stw_ms, gate_ok, out_dir)
+    if args.compact:
+        print("\n" + md)
+    else:
+        print(f"Compact markdown summary written to {out_dir / 'summary.md'}")
 
     return 0 if (gate_ok and all(v == 0 for v in rcs.values())) else 1
 

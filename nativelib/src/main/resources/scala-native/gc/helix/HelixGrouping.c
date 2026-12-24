@@ -7,6 +7,7 @@
 
 typedef struct TrackedRegionEntry {
     uint32_t id;
+    uint32_t span;
     size_t liveBytes;
 } TrackedRegionEntry;
 
@@ -50,10 +51,17 @@ void HelixGroupPlan_Destroy(HelixGroupPlan *plan) {
     plan->totalSelectedRegions = 0;
 }
 
-static void HelixGroup_Add(HelixGroup *group, uint32_t regionId,
-                           size_t liveBytes) {
-    if (group->count == group->capacity) {
-        uint32_t newCap = group->capacity == 0 ? 16U : group->capacity * 2U;
+static void HelixGroup_AddRange(HelixGroup *group, uint32_t startId,
+                                uint32_t span, size_t liveBytes) {
+    if (UNLIKELY(span != 1U && span != HELIX_MEDIUM_SUPER_SPAN)) {
+        span = 1U;
+    }
+    uint32_t needed = group->count + span;
+    if (needed > group->capacity) {
+        uint32_t newCap = group->capacity == 0U ? 16U : group->capacity * 2U;
+        if (newCap < needed) {
+            newCap = needed;
+        }
         uint32_t *buf =
             (uint32_t *)realloc(group->regionIds, newCap * sizeof(uint32_t));
         if (buf == NULL) {
@@ -62,8 +70,33 @@ static void HelixGroup_Add(HelixGroup *group, uint32_t regionId,
         group->regionIds = buf;
         group->capacity = newCap;
     }
-    group->regionIds[group->count++] = regionId;
+    if (LIKELY(span == 1U)) {
+        group->regionIds[group->count++] = startId;
+    } else {
+        for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+            group->regionIds[group->count++] = startId + k;
+        }
+    }
     group->totalLiveBytes += liveBytes;
+}
+
+static inline void HelixGroup_AssignGroupId(HelixRegion *regions,
+                                            uint32_t startId, uint32_t span,
+                                            int8_t groupId) {
+    if (LIKELY(span == 1U)) {
+        atomic_store_explicit(&regions[startId].groupId, groupId,
+                              memory_order_release);
+    } else {
+        // Publish continuations first and head LAST with release ordering so
+        // any concurrent acquire reader observing head->groupId sees uniform
+        // groupIds across all constituent regions.
+        for (uint32_t k = span; k-- > 1U;) {
+            atomic_store_explicit(&regions[startId + k].groupId, groupId,
+                                  memory_order_release);
+        }
+        atomic_store_explicit(&regions[startId].groupId, groupId,
+                              memory_order_release);
+    }
 }
 
 // Estimate free space available for group-wise old GC evacuation.
@@ -112,9 +145,12 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         abort();
     }
     uint32_t trackedCount = 0;
+    uint32_t totalTrackedRegions = 0;
+    bool hasAnySuper = false;
 
     // Lines 1-6: Collect eligible old regions whose live ratio < threshold and
-    // that are not pinned.
+    // that are not pinned. 4x Logical Medium Super-Regions (`SUPER_HEAD` +
+    // `SUPER_CONT`) are aggregated atomically as a single multi-region unit.
     for (uint32_t i = 0; i < regionCount; i++) {
         HelixRegion *r = &input->regions[i];
         if (atomic_load_explicit(&r->state, memory_order_acquire) !=
@@ -123,18 +159,69 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             continue;
         }
         atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
-        if (HelixRegion_IsPinned(r)) {
+        if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT)) {
             continue;
         }
-        size_t preTamsLive =
-            atomic_load_explicit(&r->liveBytes, memory_order_acquire);
-        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
-        uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
-        // Keep freshly-allocated post-TAMS Old To-Space / pinned regions
-        // currently installed in `activeCopyRegionIds` (preTamsLive == 0 =>
-        // 0% dead pre-TAMS garbage) out of collection groups so promotions and
-        // Phase 4 copies pack densely into 100%-full regions instead of
-        // fragmenting across dozens of 15%-full Old regions on tight heaps.
+        uint32_t span = 1U;
+        if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_HEAD)) {
+            if (r->humongousSpan != HELIX_MEDIUM_SUPER_SPAN ||
+                i + HELIX_MEDIUM_SUPER_SPAN > regionCount) {
+                // Fail closed on malformed SUPER_HEAD instead of splitting.
+                continue;
+            }
+            span = HELIX_MEDIUM_SUPER_SPAN;
+        }
+        bool anyPinned = false;
+        size_t preTamsLive = 0U;
+        size_t liveBytes = 0U;
+        if (LIKELY(span == 1U)) {
+            if (HelixRegion_IsPinned(r)) {
+                continue;
+            }
+            preTamsLive =
+                atomic_load_explicit(&r->liveBytes, memory_order_acquire);
+            uintptr_t rTams =
+                atomic_load_explicit(&r->tams, memory_order_acquire);
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_acquire);
+            liveBytes = preTamsLive;
+            if (rTop > rTams) {
+                liveBytes += (size_t)(rTop - rTams);
+            }
+        } else {
+            for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+                HelixRegion *rk = &input->regions[i + k];
+                atomic_store_explicit(&rk->groupId, -1, memory_order_relaxed);
+                if (atomic_load_explicit(&rk->state, memory_order_acquire) !=
+                        HELIX_REGION_OLD ||
+                    (k > 0U &&
+                     !HelixRegion_HasFlag(rk, HELIX_REGION_FLAG_SUPER_CONT)) ||
+                    HelixRegion_IsPinned(rk)) {
+                    anyPinned = true;
+                    break;
+                }
+                size_t kPre =
+                    atomic_load_explicit(&rk->liveBytes, memory_order_acquire);
+                uintptr_t kTams =
+                    atomic_load_explicit(&rk->tams, memory_order_acquire);
+                uintptr_t kTop =
+                    atomic_load_explicit(&rk->top, memory_order_acquire);
+                preTamsLive += kPre;
+                liveBytes += kPre;
+                if (kTop > kTams) {
+                    liveBytes += (size_t)(kTop - kTams);
+                }
+            }
+            if (anyPinned) {
+                continue;
+            }
+        }
+        // Keep freshly-allocated post-TAMS Old To-Space / pinned / active
+        // Medium Super-Regions currently installed in `activeCopyRegionIds`
+        // (preTamsLive == 0 => 0% dead pre-TAMS garbage) out of collection
+        // groups so promotions and Phase 4 copies pack densely into 100%-full
+        // regions instead of fragmenting across dozens of 15%-full Old regions
+        // on tight heaps.
         if (preTamsLive == 0U && input->activeCopyRegionIds != NULL &&
             input->activeCopyRegionCount > 0U) {
             bool isActiveCopy = false;
@@ -148,21 +235,25 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                 continue;
             }
         }
-        size_t liveBytes = preTamsLive;
-        if (top > tams) {
-            liveBytes += (size_t)(top - tams);
-        }
         // Regions with 0 live bytes (and top == tams) are reclaimed immediately
         // right after final mark without evacuation, so only regions with
         // liveBytes > 0 need copying.
         if (liveBytes == 0) {
             continue;
         }
-        double liveRatio = (double)liveBytes / (double)regionSize;
+        double liveRatio =
+            (span == 1U) ? ((double)liveBytes / (double)regionSize)
+                         : ((double)liveBytes /
+                            (double)(regionSize * HELIX_MEDIUM_SUPER_SPAN));
         if (liveRatio < threshold) {
+            if (span > 1U) {
+                hasAnySuper = true;
+            }
             tracked[trackedCount].id = r->id;
+            tracked[trackedCount].span = span;
             tracked[trackedCount].liveBytes = liveBytes;
             trackedCount++;
+            totalTrackedRegions += span;
         }
     }
 
@@ -199,6 +290,7 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
 
     // Lines 10-37: Partition tracked regions into collection groups.
     uint32_t cursor = 0;
+    uint32_t remRegionCount = totalTrackedRegions;
     uint32_t groupSize = 0;
     int64_t simulatedFreeBytes = (int64_t)estimatedFreeBytes;
 
@@ -212,6 +304,7 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             int64_t remainingFree = (int64_t)estimatedFreeBytes;
             while (cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor];
+                uint32_t eSpan = hasAnySuper ? entry.span : 1U;
                 if (group->count > 0 &&
                     group->totalLiveBytes + entry.liveBytes > groupLiveCap) {
                     break;
@@ -219,23 +312,28 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                 int64_t nextFree = remainingFree - (int64_t)entry.liveBytes;
                 if (nextFree < 0) {
                     // If even the lightest region exceeds remainingFree and
-                    // group is still empty, include it if it fits in a single
-                    // free region so we still reclaim garbage.
-                    if (group->count == 0 && entry.liveBytes <= regionSize &&
-                        input->freeRegionCount > 0) {
-                        HelixGroup_Add(group, entry.id, entry.liveBytes);
-                        atomic_store_explicit(&input->regions[entry.id].groupId,
-                                              0, memory_order_release);
+                    // group is still empty, include it if it fits in available
+                    // free regions so we still reclaim garbage.
+                    size_t unitCap =
+                        (eSpan == 1U) ? regionSize
+                                      : (regionSize * HELIX_MEDIUM_SUPER_SPAN);
+                    if (group->count == 0 && entry.liveBytes <= unitCap &&
+                        input->freeRegionCount >= eSpan) {
+                        HelixGroup_AddRange(group, entry.id, eSpan,
+                                            entry.liveBytes);
+                        HelixGroup_AssignGroupId(input->regions, entry.id,
+                                                 eSpan, 0);
                         cursor++;
+                        remRegionCount -= eSpan;
                         remainingFree = 0;
                     }
                     break;
                 }
                 remainingFree = nextFree;
-                HelixGroup_Add(group, entry.id, entry.liveBytes);
-                atomic_store_explicit(&input->regions[entry.id].groupId, 0,
-                                      memory_order_release);
+                HelixGroup_AddRange(group, entry.id, eSpan, entry.liveBytes);
+                HelixGroup_AssignGroupId(input->regions, entry.id, eSpan, 0);
                 cursor++;
+                remRegionCount -= eSpan;
             }
             groupSize = group->count;
             if (groupSize == 0) {
@@ -245,32 +343,35 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                 remainingFree + (int64_t)group->count * (int64_t)regionSize;
         } else {
             // Unified hand-over-hand group construction: dynamically recompute
-            // `targetCount` from remaining tracked regions and `groupsLeft`
-            // while respecting BOTH `simulatedFreeBytes` and `groupLiveCap`.
-            // Avoids fixed-`groupSize` under-selection on bimodal sparse+dense
-            // heaps and enforces `groupLiveCap` on every group through the
-            // final group.
+            // `targetCount` from remaining tracked constituent regions and
+            // `groupsLeft` while respecting `targetCount`,
+            // `simulatedFreeBytes`, and `groupLiveCap`. Avoids
+            // fixed-`groupSize` under-selection on bimodal sparse+dense heaps
+            // and enforces `groupLiveCap` on every group through the final
+            // group.
             uint32_t groupsLeft = maxGroups - plan->groupCount;
-            uint32_t remRegions = trackedCount - cursor;
-            uint32_t targetCount = (remRegions + groupsLeft - 1U) / groupsLeft;
+            uint32_t targetCount =
+                (remRegionCount + groupsLeft - 1U) / groupsLeft;
             if (targetCount < groupSize)
                 targetCount = groupSize;
             int64_t remainingFree = simulatedFreeBytes;
             while (group->count < targetCount && cursor < trackedCount) {
                 TrackedRegionEntry entry = tracked[cursor];
+                uint32_t eSpan = hasAnySuper ? entry.span : 1U;
                 if (group->count > 0 &&
-                    (remainingFree < (int64_t)entry.liveBytes ||
+                    (group->count + eSpan > targetCount ||
+                     remainingFree < (int64_t)entry.liveBytes ||
                      group->totalLiveBytes + entry.liveBytes > groupLiveCap)) {
                     break;
                 }
                 remainingFree -= (int64_t)entry.liveBytes;
                 if (remainingFree < 0)
                     remainingFree = 0;
-                HelixGroup_Add(group, entry.id, entry.liveBytes);
-                atomic_store_explicit(&input->regions[entry.id].groupId,
-                                      (int8_t)plan->groupCount,
-                                      memory_order_release);
+                HelixGroup_AddRange(group, entry.id, eSpan, entry.liveBytes);
+                HelixGroup_AssignGroupId(input->regions, entry.id, eSpan,
+                                         (int8_t)plan->groupCount);
                 cursor++;
+                remRegionCount -= eSpan;
             }
             simulatedFreeBytes =
                 remainingFree + (int64_t)group->count * (int64_t)regionSize;

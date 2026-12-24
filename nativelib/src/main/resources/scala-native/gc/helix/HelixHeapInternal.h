@@ -230,6 +230,10 @@ helix_allocRegionMode(HelixHeap *heap, HelixRegionState newState, uint8_t age,
 HELIX_INTERNAL HelixRegion *
 helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                 HelixReserveMode reserveMode);
+HELIX_INTERNAL void *helix_allocMediumObjectMode(HelixHeap *heap,
+                                                 size_t alignedSize,
+                                                 bool isLeaf,
+                                                 HelixReserveMode reserveMode);
 
 // Allocation stall backoff helper (HelixAlloc.c).
 HELIX_INTERNAL void helix_waitBgProgressSlice(HelixHeap *heap, uint64_t waitNs);

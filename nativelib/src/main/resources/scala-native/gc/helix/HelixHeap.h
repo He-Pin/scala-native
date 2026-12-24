@@ -89,7 +89,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_STW_FINAL_MARK = 16,
     HELIX_TASK_STW_RESCUE_PINNED = 17,
     HELIX_TASK_STW_SCRUB_PINNED = 18,
-    HELIX_TASK_COUNT = 19
+    HELIX_TASK_OLD_PRECLEAR_METADATA = 19,
+    HELIX_TASK_COUNT = 20
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -181,6 +182,30 @@ _Static_assert(
     "HelixActiveRegionPool must be cache-line padded to isolate mutator "
     "Eden refills from GC Survivor/Old PLAB refills");
 
+// Multi-slot best-fit cache for 4x Logical Medium Super-Regions (`[h..h+3]`,
+// all `HELIX_REGION_OLD`, pre-zeroed under RECLAIMING shield before
+// installation so Managed bumps hold `lock` for ~20 ns with zero safepoints
+// and advance constituent `r->top` monotonically within `[base_k, end_k]`).
+// Keeping 4 open slots scanned best-fit (jemalloc extent tail packing + ZGC
+// medium page cache) prevents bimodal medium sizes (e.g. 140 KiB + 400 KiB)
+// from stranding usable tails on a single oversized request.
+#define HELIX_MEDIUM_POOL_SLOTS 4U
+
+typedef struct HelixMediumSuperSlot {
+    _Atomic(uint32_t) headId;
+    uintptr_t cursor;
+    uintptr_t limit;
+} HelixMediumSuperSlot;
+
+typedef struct HelixMediumSuperPool {
+    _Alignas(HELIX_CACHE_LINE_SIZE) mutex_t lock;
+    _Atomic(uint32_t) activeMask;
+    HelixMediumSuperSlot slots[HELIX_MEDIUM_POOL_SLOTS];
+} HelixMediumSuperPool;
+
+_Static_assert((sizeof(HelixMediumSuperPool) % HELIX_CACHE_LINE_SIZE) == 0U,
+               "HelixMediumSuperPool must be cache-line padded");
+
 #define HELIX_QUARANTINE_MAX_CAP 16U
 _Static_assert(HELIX_QUARANTINE_MAX_CAP <= 32U,
                "HelixHeap.quarantineProtMask is a 32-bit bitmask");
@@ -228,6 +253,7 @@ typedef struct HelixHeap {
     bool youngTriggerExplicit;
     bool maxYoungRatioExplicit;
     bool thpEnabled;
+    bool thpCoalesceEnabled;
     uint32_t maxGroups;
     uint8_t maxPromotionAge;
     _Atomic(uint8_t) tenuringThreshold;
@@ -236,6 +262,9 @@ typedef struct HelixHeap {
     // scalanative_GC_init so short-lived / young-only workloads avoid
     // unnecessary mmaps and faults).
     mutex_t metadataLock;
+    // Highest region count whose Windows metadata ranges have been committed
+    // under `metadataLock` (closes any grow-vs-lazy-table commit race).
+    uint32_t metadataCommittedRegions;
     atomic_bool youngMetadataReady;
     atomic_bool oldMetadataReady;
     // Snapshot of dirty cards taken at Young GC start for concurrent scanning.
@@ -326,6 +355,12 @@ typedef struct HelixHeap {
     // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
     // heaps.
     _Atomic(uint32_t) activePinnedRegionId;
+    // Active 4x Logical Medium Super-Region pools for `(regionSize/2,
+    // 2*regionSize]` medium objects: `activeMediumPool` (pointer-bearing
+    // `Object[]`/structs) and `activeMediumLeafPool` (`OLD_LEAF` byte[]/int[]
+    // frames with zero card scanning and zero deref marking).
+    HelixMediumSuperPool activeMediumPool;
+    HelixMediumSuperPool activeMediumLeafPool;
     // Immix-style 512B-aligned zeroed free gaps inside swept pinned Young
     // regions (populated only during Full STW under pin-fragmented low-free
     // conditions; cleared at every GC cycle start and fork; protected by
@@ -388,6 +423,15 @@ typedef struct HelixHeap {
     // demoted from delta/snapshot cards into `groupRSets[dstG]`.
     atomic_uint_fast64_t lastOldGroupDeltaScans[HELIX_MAX_GROUPS];
     atomic_uint_fast64_t lastOldGroupDemotedEdges;
+    // Count of madvise/VirtualAlloc syscalls elided by coalescing contiguous
+    // FREE regions during decay and tail-shrinking (observability & testing).
+    atomic_uint_fast64_t coalescedDecaySyscallsSaved;
+    // Telemetry for 4x Logical Medium Super-Regions (`(regionSize/2,
+    // 2*regionSize]`): object allocations packed, 4x super-regions opened,
+    // and fragmented-heap fallbacks to standard Humongous.
+    atomic_uint_fast64_t mediumSuperRegionAllocs;
+    atomic_uint_fast64_t mediumSuperRegionsOpened;
+    atomic_uint_fast64_t mediumSuperFallbackHumongous;
     atomic_uint_fast64_t stalledMutators;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
@@ -437,6 +481,8 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
     atomic_uint_fast64_t youngEvacCopiedBytes;
+    atomic_uint_fast64_t directOldAllocBytes;
+    atomic_uint_fast64_t lastDirectOldSampleNs;
     atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;
@@ -533,6 +579,12 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) int envGcThreads;
     int normalGcThreads;
     int chasingGcThreads;
+    int perfCoreCount;
+    // Immutable after HelixHeap_Init (written before any GC/mutator threads
+    // exist); runtime Eco<->Interactive transitions mutate atomic
+    // `ecoInteractiveUntilNs` only.
+    uint8_t powerMode;
+    atomic_uint_fast64_t ecoInteractiveUntilNs;
     atomic_bool threadCountsResolved;
     mutex_t workerSpawnLock;
     atomic_bool workerSpawnFailed;
@@ -591,6 +643,10 @@ typedef struct HelixHeap {
     // Persistent cursor for cursor-resumable preemptive Old Phase 4.2/4.3
     // slices (survives preemption for full-core Young GC).
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t oldPhase4Cursor;
+    // Persistent cursor & limit for preemptible parallel Old metadata
+    // pre-clear executed before raising `youngGcBlocked = true`.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t oldPreclearCursor;
+    atomic_uint_fast32_t oldPreclearLimit;
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_size_t youngCardCursor;
     size_t youngCardLimit;
     uint32_t youngEvacWorkUnits;
@@ -1036,6 +1092,192 @@ static inline size_t HelixHeap_CommittedSpans(const HelixHeap *heap) {
            << (heap->regionShift - HELIX_SPAN_SHIFT);
 }
 
+// O(1) head-region lookup for a 4x Logical Medium Super-Region:
+// `SUPER_CONT` regions store their offset `k in {1, 2, 3}` in `humongousSpan`
+// BEFORE publishing `HELIX_REGION_FLAG_SUPER_CONT` via `memory_order_release`;
+// readers acquire-load `regionFlags` via `HelixRegion_HasFlag`.
+static inline uint32_t HelixHeap_SuperHeadId(const HelixHeap *heap,
+                                             uint32_t rIdx) {
+    const HelixRegion *r = &heap->regions[rIdx];
+    if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT))) {
+        uint32_t off = r->humongousSpan;
+#ifdef GC_ASSERTIONS
+        assert(off > 0U && off < HELIX_MEDIUM_SUPER_SPAN && off <= rIdx);
+#endif
+        if (off > 0U && off < HELIX_MEDIUM_SUPER_SPAN && off <= rIdx) {
+            return rIdx - off;
+        }
+    }
+    return rIdx;
+}
+
+static inline bool HelixHeap_IsMediumSuperEligibleSize(const HelixHeap *heap,
+                                                       size_t alignedSize) {
+    return heap->maxRegions >= (HELIX_MEDIUM_SUPER_SPAN * 4U) &&
+           alignedSize > (heap->regionSize >> 1) &&
+           alignedSize <= (heap->regionSize * 2U);
+}
+
+static inline void HelixMediumPool_Init(HelixMediumSuperPool *pool) {
+    mutex_init(&pool->lock);
+    atomic_init(&pool->activeMask, 0U);
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+        atomic_init(&pool->slots[i].headId, UINT32_MAX);
+        pool->slots[i].cursor = 0U;
+        pool->slots[i].limit = 0U;
+    }
+}
+
+static inline void HelixMediumPool_AfterForkChild(HelixMediumSuperPool *pool) {
+    mutex_init(&pool->lock);
+    atomic_store_explicit(&pool->activeMask, 0U, memory_order_relaxed);
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                              memory_order_relaxed);
+        pool->slots[i].cursor = 0U;
+        pool->slots[i].limit = 0U;
+    }
+}
+
+static inline void HelixMediumPool_Reset(HelixMediumSuperPool *pool) {
+    if (atomic_load_explicit(&pool->activeMask, memory_order_acquire) == 0U) {
+        return;
+    }
+    mutex_lock(&pool->lock);
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                              memory_order_release);
+        pool->slots[i].cursor = 0U;
+        pool->slots[i].limit = 0U;
+    }
+    atomic_store_explicit(&pool->activeMask, 0U, memory_order_release);
+    mutex_unlock(&pool->lock);
+}
+
+static inline void HelixMediumPool_ClearRegion(HelixMediumSuperPool *pool,
+                                               uint32_t regionId) {
+    if (atomic_load_explicit(&pool->activeMask, memory_order_acquire) == 0U) {
+        return;
+    }
+    bool maybeHit = false;
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+        uint32_t cur =
+            atomic_load_explicit(&pool->slots[i].headId, memory_order_acquire);
+        if (cur != UINT32_MAX && regionId >= cur &&
+            regionId < cur + HELIX_MEDIUM_SUPER_SPAN) {
+            maybeHit = true;
+            break;
+        }
+    }
+    if (!maybeHit) {
+        return;
+    }
+    mutex_lock(&pool->lock);
+    uint32_t mask = 0U;
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+        uint32_t curLocked =
+            atomic_load_explicit(&pool->slots[i].headId, memory_order_relaxed);
+        if (curLocked != UINT32_MAX && regionId >= curLocked &&
+            regionId < curLocked + HELIX_MEDIUM_SUPER_SPAN) {
+            atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                                  memory_order_release);
+            pool->slots[i].cursor = 0U;
+            pool->slots[i].limit = 0U;
+        } else if (curLocked != UINT32_MAX) {
+            mask |= (1U << i);
+        }
+    }
+    atomic_store_explicit(&pool->activeMask, mask, memory_order_release);
+    mutex_unlock(&pool->lock);
+}
+
+static inline size_t
+HelixMediumPool_MaxSlotRemainingBytes(HelixMediumSuperPool *pool) {
+    if (atomic_load_explicit(&pool->activeMask, memory_order_acquire) == 0U) {
+        return 0U;
+    }
+    mutex_lock(&pool->lock);
+    size_t maxRem = 0U;
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+        if (atomic_load_explicit(&pool->slots[i].headId,
+                                 memory_order_relaxed) != UINT32_MAX &&
+            pool->slots[i].limit > pool->slots[i].cursor) {
+            size_t rem = (size_t)(pool->slots[i].limit - pool->slots[i].cursor);
+            if (rem > maxRem) {
+                maxRem = rem;
+            }
+        }
+    }
+    mutex_unlock(&pool->lock);
+    return maxRem;
+}
+
+static inline uint32_t
+HelixMediumPool_CollectActiveHeads(const HelixMediumSuperPool *pool,
+                                   uint32_t *outIds, uint32_t maxOut) {
+    if (atomic_load_explicit(&pool->activeMask, memory_order_acquire) == 0U) {
+        return 0U;
+    }
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS && n < maxOut; i++) {
+        uint32_t h =
+            atomic_load_explicit(&pool->slots[i].headId, memory_order_acquire);
+        if (h != UINT32_MAX) {
+            outIds[n++] = h;
+        }
+    }
+    return n;
+}
+
+typedef enum HelixPowerMode {
+    HELIX_POWER_MODE_AUTO = 0,
+    HELIX_POWER_MODE_PERFORMANCE = 1,
+    HELIX_POWER_MODE_ECO = 2
+} HelixPowerMode;
+
+#define HELIX_ECO_BURST_INTERVAL_NS                                            \
+    50000000ULL // < 50 ms between GCs => active UI burst
+#define HELIX_ECO_BOOST_HYSTERESIS_NS                                          \
+    500000000ULL // 500 ms low-latency interactive hold
+
+// Resolve effective Helix power profile from optional runtime env override
+// (`GC_HELIX_POWER_MODE=auto|performance|eco`) and compile-time default
+// (`SCALANATIVE_GC_CONFIG_POWER_MODE`). Never returns AUTO.
+HelixPowerMode HelixHeap_ResolvePowerMode(const char *envVal,
+                                          int compileDefault);
+
+// Activity-hysteresis governor for Eco mode: stays ultra-low-power during
+// idle/standby/background work and shifts instantly into low-latency
+// interactive mode for 500 ms whenever an allocation burst or stall arrives.
+static inline void HelixHeap_NoteEcoActivity(HelixHeap *heap, uint64_t nowNs,
+                                             uint64_t gcIntervalNs,
+                                             bool forceBoost) {
+    if (LIKELY(heap->powerMode != HELIX_POWER_MODE_ECO)) {
+        return;
+    }
+    if (forceBoost || gcIntervalNs < HELIX_ECO_BURST_INTERVAL_NS) {
+        uint64_t until = (nowNs <= UINT64_MAX - HELIX_ECO_BOOST_HYSTERESIS_NS)
+                             ? (nowNs + HELIX_ECO_BOOST_HYSTERESIS_NS)
+                             : UINT64_MAX;
+        uint64_t cur = atomic_load_explicit(&heap->ecoInteractiveUntilNs,
+                                            memory_order_relaxed);
+        while (until > cur && !atomic_compare_exchange_weak_explicit(
+                                  &heap->ecoInteractiveUntilNs, &cur, until,
+                                  memory_order_relaxed, memory_order_relaxed)) {
+        }
+    }
+}
+
+static inline bool HelixHeap_IsEcoInteractiveBoostActive(const HelixHeap *heap,
+                                                         uint64_t nowNs) {
+    if (LIKELY(heap->powerMode != HELIX_POWER_MODE_ECO)) {
+        return false;
+    }
+    uint64_t until = atomic_load_explicit(&heap->ecoInteractiveUntilNs,
+                                          memory_order_relaxed);
+    return until > 0ULL && nowNs < until;
+}
+
 // Heap lifecycle & region management (implemented in HelixHeap.c).
 uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
                                      size_t configuredRegionSize);
@@ -1047,6 +1289,9 @@ uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
 // heap and sub-2 MiB tail cases on all platforms).
 bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
                                long thpEnvValue);
+bool HelixHeap_ShouldEnableSubRegionThpCoalesce(size_t maxHeapSize,
+                                                size_t regionSize,
+                                                long thpEnvValue);
 
 static inline bool HelixHeap_ResolveThpMapping(size_t size, size_t alignment,
                                                size_t pageSize, bool thpEnabled,
@@ -1093,6 +1338,8 @@ HelixRegion *HelixHeap_AllocHumongousRegionsEx(HelixHeap *heap, uint32_t span,
 bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span);
 bool HelixHeap_HasContiguousFreeRunEx(HelixHeap *heap, uint32_t span,
                                       bool allowReserve);
+uint32_t HelixHeap_CountDisjointFreeRunsEx(HelixHeap *heap, uint32_t span,
+                                           bool allowReserve);
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
 void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
@@ -1144,6 +1391,8 @@ void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
 void *HelixHeap_AllocCopyEx(HelixHeap *heap, HelixAllocBuffer *plab,
                             HelixRegionState targetState, uint8_t targetAge,
                             size_t alignedSize, bool allowReserve, bool isLeaf);
+void *HelixHeap_AllocMediumCopy(HelixHeap *heap, size_t alignedSize,
+                                bool isLeaf, bool allowReserve);
 static inline void *HelixHeap_AllocCopy(HelixHeap *heap, HelixAllocBuffer *plab,
                                         HelixRegionState targetState,
                                         uint8_t targetAge, size_t alignedSize,

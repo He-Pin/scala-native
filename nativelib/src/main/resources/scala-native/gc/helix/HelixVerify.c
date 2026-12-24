@@ -523,6 +523,53 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
             st == HELIX_REGION_HUMONGOUS_CONT) {
             continue;
         }
+        if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_HEAD)) {
+            uint32_t span = r->humongousSpan;
+            if (st != HELIX_REGION_OLD ||
+                HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT) ||
+                span != HELIX_MEDIUM_SUPER_SPAN || rIdx + span > committed) {
+                verifyFail(pName, "malformed 4x Medium Super-Region head", rIdx,
+                           span);
+            }
+            bool headLeaf = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF);
+            uint8_t headCset = heap->csetTable[rIdx];
+            int8_t headGrp =
+                atomic_load_explicit(&r->groupId, memory_order_relaxed);
+            for (uint32_t k = 1U; k < span; k++) {
+                HelixRegion *rk = &heap->regions[rIdx + k];
+                HelixRegionState kst = (HelixRegionState)atomic_load_explicit(
+                    &rk->state, memory_order_relaxed);
+                if (kst != HELIX_REGION_OLD ||
+                    !HelixRegion_HasFlag(rk, HELIX_REGION_FLAG_SUPER_CONT) ||
+                    HelixRegion_HasFlag(rk, HELIX_REGION_FLAG_SUPER_HEAD) ||
+                    rk->humongousSpan != k ||
+                    HelixRegion_HasFlag(rk, HELIX_REGION_FLAG_LEAF) !=
+                        headLeaf ||
+                    heap->csetTable[rIdx + k] != headCset) {
+                    verifyFail(pName, "broken 4x Medium Super-Region cont",
+                               rIdx, k);
+                }
+                if (atomic_load_explicit(&rk->groupId, memory_order_relaxed) !=
+                    headGrp) {
+                    verifyFail(pName, "mismatched groupId in 4x Super-Region",
+                               rIdx, k);
+                }
+            }
+        } else if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT)) {
+            uint32_t headId = HelixHeap_SuperHeadId(heap, rIdx);
+            if (st != HELIX_REGION_OLD || headId >= rIdx ||
+                (rIdx - headId) >= HELIX_MEDIUM_SUPER_SPAN ||
+                heap->regions[headId].humongousSpan !=
+                    HELIX_MEDIUM_SUPER_SPAN ||
+                atomic_load_explicit(&heap->regions[headId].state,
+                                     memory_order_relaxed) !=
+                    HELIX_REGION_OLD ||
+                !HelixRegion_HasFlag(&heap->regions[headId],
+                                     HELIX_REGION_FLAG_SUPER_HEAD)) {
+                verifyFail(pName, "orphaned 4x Medium Super-Region cont", rIdx,
+                           headId);
+            }
+        }
         if (csetTag != HELIX_CSET_NONE && heap->csetTable[rIdx] == csetTag &&
             !HelixRegion_IsPinnedForDomain(r, pinDomainMask)) {
             continue;

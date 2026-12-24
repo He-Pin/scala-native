@@ -244,19 +244,42 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
     }
 
-    void *copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState,
-                                          targetAge, size, true, useLeafTarget);
-    if (copyMem == NULL && targetState == HELIX_REGION_YOUNG_SURVIVOR) {
-        // Fallback: promote directly to Old (or OLD_LEAF) if survivor
-        // allocation failed.
-        atomic_store_explicit(&heap->youngFallbackPromoted, true,
-                              memory_order_relaxed);
+    void *copyMem = NULL;
+    if (UNLIKELY(size > (heap->regionSize >> 1) &&
+                 HelixHeap_IsMediumSuperEligibleSize(heap, size))) {
+        // Medium object `(regionSize/2, 2*regionSize]` evacuating out of a
+        // 4x Logical Medium Super-Region: copy directly into the target
+        // medium super-region pool (NULL `chosenPlab` so UndoCopy zeroes only
+        // the unpublished header on CAS loss; never switches mutator state on
+        // the Managed LVB path).
         targetState = HELIX_REGION_OLD;
         targetAge = 0;
-        useLeafTarget = canRouteLeaf;
-        chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
-        copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0, size,
-                                        true, useLeafTarget);
+        // Medium 4x Super-Regions are budgeted per-pool (`activeMediumLeafPool`
+        // vs `activeMediumPool`) in `HelixOldEvac.c` and `HelixFullGC.c`; route
+        // directly by `pointerFree` and fall back to non-leaf medium only if
+        // the leaf pool cannot allocate.
+        useLeafTarget = pointerFree;
+        chosenPlab = NULL;
+        copyMem = HelixHeap_AllocMediumCopy(heap, size, useLeafTarget, true);
+        if (UNLIKELY(copyMem == NULL && useLeafTarget)) {
+            useLeafTarget = false;
+            copyMem = HelixHeap_AllocMediumCopy(heap, size, false, true);
+        }
+    } else {
+        copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState,
+                                        targetAge, size, true, useLeafTarget);
+        if (copyMem == NULL && targetState == HELIX_REGION_YOUNG_SURVIVOR) {
+            // Fallback: promote directly to Old (or OLD_LEAF) if survivor
+            // allocation failed.
+            atomic_store_explicit(&heap->youngFallbackPromoted, true,
+                                  memory_order_relaxed);
+            targetState = HELIX_REGION_OLD;
+            targetAge = 0;
+            useLeafTarget = canRouteLeaf;
+            chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
+            copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0,
+                                            size, true, useLeafTarget);
+        }
     }
 
     if (UNLIKELY(copyMem == NULL)) {
@@ -1374,6 +1397,9 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
         break;
     case HELIX_TASK_STW_SCRUB_PINNED:
         helix_workerStwScrubPinned(heap, workerId);
+        break;
+    case HELIX_TASK_OLD_PRECLEAR_METADATA:
+        helix_workerOldPreclearMetadata(heap, workerId);
         break;
     default:
         break;
