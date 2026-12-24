@@ -277,12 +277,29 @@ private[scalanative] object LLVM {
     else Nil
   }
 
-  /** Cache key capturing the SCALANATIVE_PRECISE_STACK env toggle. */
-  private[build] def preciseStackCompileCacheKey(
+  /** GC-agnostic flag: load the post-opt LLVM statepoint pass plugin to emit
+   *  real `.llvm_stackmaps` (for Helix post-opt statepoints or Commix/Immix
+   *  `SCALANATIVE_PRECISE_STACK=1`). Helix-only barrier and compressed-ref flags
+   *  remain strictly gated on `GC.helix`.
+   */
+  private[build] def isLlvmStatepointStackMapEnabled(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Boolean =
-    isPreciseStackEnabled(config, env)
+    isHelixPostOptStatepointEnabled(config, env) ||
+      isPreciseStackEnabled(config, env)
+
+  /** Cache key capturing the SCALANATIVE_PRECISE_STACK env toggle and plugin path. */
+  private[build] def preciseStackCompileCacheKey(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): (Boolean, Option[String]) = {
+    val enabled = isPreciseStackEnabled(config, env)
+    val spPlugin =
+      if (enabled) env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
+      else None
+    (enabled, spPlugin)
+  }
 
   private def compileFile(
       srcPath: Path,
@@ -493,8 +510,8 @@ private[scalanative] object LLVM {
 
     val langOptions = {
       if (isIR) {
-        if (isHelixPostOptStatepointEnabled)
-          HelixLlvmPlugin.passPluginFlags(config)
+        if (isLlvmStatepointStackMapEnabled(config, env))
+          HelixLlvmPlugin.passPluginFlags(config, env)
         else Nil
       }
       else if (isCpp) cppOptions(analysis)

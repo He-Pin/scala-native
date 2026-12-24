@@ -99,6 +99,13 @@ static int Marker_preciseFallback(uintptr_t curSp, uint32_t remainingBytes,
                      (word_t **)scanEnd, sizeof(word_t));
     return 0;
 }
+
+static void Marker_conservativeRange(uintptr_t rangeFrom, uintptr_t rangeTo,
+                                     void *ctx) {
+    ScanContext *sc = (ScanContext *)ctx;
+    Marker_markRange(sc->heap, sc->stack, (word_t **)rangeFrom,
+                     (word_t **)rangeTo, sizeof(word_t));
+}
 #endif
 
 void Marker_Mark(Heap *heap, Stack *stack) {
@@ -239,30 +246,29 @@ NO_SANITIZE void Marker_markProgramStack(MutatorThread *thread, Heap *heap,
     int nRanges = threadStackScanableRanges(stackTop, stackBottom,
                                             thread->threadInfo, ranges);
 #if IMMIX_PRECISE_STACK_ENABLED && defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
-    bool scannedPrecisely = false;
-    uintptr_t trappedPc = thread->safepointResumePc;
-    uintptr_t trappedSp = thread->safepointResumeSp;
-    if (nRanges == 1 && trappedPc != 0 && trappedSp != 0 &&
-        trappedSp >= (uintptr_t)ranges[0].from &&
-        trappedSp < (uintptr_t)ranges[0].to) {
-        const ImmixPreciseStackState *preciseState =
-            ImmixPreciseStack_GetGlobal();
-        if (preciseState != NULL) {
-            ScanContext sc = {heap, stack};
-            ImmixPreciseWalkResult res;
-            if (ImmixPreciseStack_ScanChainSTW(
-                    preciseState, trappedPc, trappedSp,
-                    (uintptr_t)ranges[0].to, Marker_preciseMarkSlot,
-                    Marker_preciseFallback, &sc, &res)) {
-                scannedPrecisely = true;
-            }
+    if (nRanges > 0 && nRanges <= 2) {
+        uintptr_t rangeFroms[2];
+        uintptr_t rangeTos[2];
+        for (int i = 0; i < nRanges; i++) {
+            rangeFroms[i] = (uintptr_t)ranges[i].from;
+            rangeTos[i] = (uintptr_t)ranges[i].to;
+        }
+        ScanContext sc = {heap, stack};
+        ImmixPreciseWalkResult res;
+        ImmixPreciseStack_ScanRangesSTW(
+            ImmixPreciseStack_GetGlobal(), rangeFroms, rangeTos, nRanges,
+            thread->safepointResumePc, thread->safepointResumeSp,
+            thread->safepointResumeCsrValidMask,
+            thread->safepointResumeCsrSlots, Marker_preciseMarkSlot,
+            Marker_preciseFallback, Marker_conservativeRange, &sc, &res);
+    } else
+#endif
+    {
+        for (int i = 0; i < nRanges; i++) {
+            Marker_markRange(heap, stack, (word_t **)ranges[i].from,
+                             (word_t **)ranges[i].to, sizeof(word_t));
         }
     }
-    if (!scannedPrecisely)
-#endif
-    for (int i = 0; i < nRanges; i++)
-        Marker_markRange(heap, stack, (word_t **)ranges[i].from,
-                         (word_t **)ranges[i].to, sizeof(word_t));
 
     // Mark registers buffer
     size_t registerBufferStride =

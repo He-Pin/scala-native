@@ -291,8 +291,8 @@ static void test_exact_chain_and_no_conservative_leaks(void) {
     memset(&ctx, 0, sizeof(ctx));
     ImmixPreciseWalkResult res;
     bool ok = ImmixPreciseStack_ScanChainSTW(
-        &st, 0x10010u, (uintptr_t)stack, (uintptr_t)(stack + 16), testMarkSlot,
-        testFallback, &ctx, &res);
+        &st, 0x10010u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res);
 
     assert(ok);
     assert(res.status == REFMAP_OK);
@@ -489,8 +489,8 @@ static void test_c_transition_unknown_fallback_and_abort(void) {
     ctx.targetFakeHeapAddr = cFrameWord;
     ImmixPreciseWalkResult res;
     assert(ImmixPreciseStack_ScanChainSTW(
-        &st, 0x30010u, (uintptr_t)stack, (uintptr_t)(stack + 16), testMarkSlot,
-        testFallback, &ctx, &res));
+        &st, 0x30010u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res));
     assert(res.fallbackFrames == 1u);
     assert(res.fellBack);
     assert(ctx.sawFallbackWord);
@@ -501,8 +501,8 @@ static void test_c_transition_unknown_fallback_and_abort(void) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.targetFakeHeapAddr = cFrameWord;
     assert(ImmixPreciseStack_ScanChainSTW(
-        &st, 0x44444u, (uintptr_t)stack, (uintptr_t)(stack + 16), testMarkSlot,
-        testFallback, &ctx, &res));
+        &st, 0x44444u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res));
     assert(res.fellBack);
     assert(res.fallbackFrames == 1u);
     assert(ctx.sawFallbackWord);
@@ -511,8 +511,8 @@ static void test_c_transition_unknown_fallback_and_abort(void) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.fallbackReturnCode = -42;
     assert(!ImmixPreciseStack_ScanChainSTW(
-        &st, 0x44444u, (uintptr_t)stack, (uintptr_t)(stack + 16), testMarkSlot,
-        testFallback, &ctx, &res));
+        &st, 0x44444u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res));
     assert(res.status == -42);
     assert(res.fellBack);
 
@@ -520,10 +520,10 @@ static void test_c_transition_unknown_fallback_and_abort(void) {
     ImmixPreciseStackState zeroSt;
     memset(&zeroSt, 0, sizeof(zeroSt));
     assert(!ImmixPreciseStack_ScanChainSTW(
-        NULL, 0x10010u, (uintptr_t)stack, (uintptr_t)(stack + 16), testMarkSlot,
-        testFallback, &ctx, &res));
+        NULL, 0x10010u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res));
     assert(!ImmixPreciseStack_ScanChainSTW(
-        &zeroSt, 0x10010u, (uintptr_t)stack, (uintptr_t)(stack + 16),
+        &zeroSt, 0x10010u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
         testMarkSlot, testFallback, &ctx, &res));
     assert(!ImmixPreciseStack_InitFromBuffers(
         &zeroSt, NULL, 0u, NULL, 0u, 0u, 0u, CFI_ARCH_HOST));
@@ -594,8 +594,8 @@ static void test_narrow_slot_rejected(void) {
     memset(&ctx, 0, sizeof(ctx));
     ImmixPreciseWalkResult res;
     bool ok = ImmixPreciseStack_ScanChainSTW(
-        &st, 0x50000u, (uintptr_t)stack, (uintptr_t)(stack + 8), testMarkSlot,
-        testFallback, &ctx, &res);
+        &st, 0x50000u, (uintptr_t)stack, (uintptr_t)(stack + 8), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res);
     assert(!ok);
     assert(res.status == REFMAP_ERR_FORMAT);
     assert(res.fellBack);
@@ -907,6 +907,173 @@ static void test_stage13_relocate_autopin_and_no_partial(void) {
     printf("PASS: test_stage13_relocate_autopin_and_no_partial\n");
 }
 
+typedef struct {
+    TestMarkCtx markCtx;
+    uint32_t conservativeCalls;
+    uintptr_t conservativeFroms[4];
+    uintptr_t conservativeTos[4];
+} MultiRangeCtx;
+
+static void testConservativeRange(uintptr_t from, uintptr_t to, void *ctx) {
+    MultiRangeCtx *mc = (MultiRangeCtx *)ctx;
+    assert(mc->conservativeCalls < 4u);
+    mc->conservativeFroms[mc->conservativeCalls] = from;
+    mc->conservativeTos[mc->conservativeCalls] = to;
+    mc->conservativeCalls++;
+}
+
+static void test_multi_range_active_selection(void) {
+    uintptr_t rFroms[2] = {0x1000u, 0x3000u};
+    uintptr_t rTos[2]   = {0x2000u, 0x4000u};
+
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0x7000u, 0x1000u) == 0);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0x7000u, 0x1FFFu) == 0);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0x7000u, 0x2000u) == -1);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0x7000u, 0x3500u) == 1);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0x7000u, 0x4000u) == -1);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0u,      0x1500u) == -1);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 2, 0x7000u, 0u)      == -1);
+    /* nRanges == 0 and NULL pointer guards. */
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, rTos, 0, 0x7000u, 0x1500u) == -1);
+    assert(ImmixPreciseStack_FindActiveRange(NULL,   rTos, 2, 0x7000u, 0x1500u) == -1);
+    assert(ImmixPreciseStack_FindActiveRange(rFroms, NULL, 2, 0x7000u, 0x1500u) == -1);
+
+    uintptr_t badFroms[2] = {0x5000u, 0x3000u};
+    uintptr_t badTos[2]   = {0x5000u, 0x4000u};
+    assert(ImmixPreciseStack_FindActiveRange(badFroms, badTos, 2, 0x7000u, 0x5000u) == -1);
+    assert(ImmixPreciseStack_FindActiveRange(badFroms, badTos, 2, 0x7000u, 0x3200u) == 1);
+
+    /* Build a real 1-frame stackmap for range[1] so ScanRangesSTW exercises
+     * production dispatch for both success and failure fallback. */
+    ReferenceMapDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    ReferenceMapRun run = {1, 0u, 1u};
+    desc.directRunCount = 1u;
+    desc.directRuns = &run;
+    uint8_t pool[64];
+    uint32_t written = 0u;
+    assert(ReferenceMap_Encode(&desc, pool, sizeof(pool), &written) == REFMAP_OK);
+
+    uintptr_t pcs[1] = {0x70010u};
+    SafepointFrameInfo frames[1];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = 0u;
+    frames[0].frameSizeBytes = 64u;
+    frames[0].callerSpDeltaBytes = 64u;
+    frames[0].returnAddrOffset = 56;
+
+    ImmixPreciseStackState st;
+    initImmixMockIndex(&st, pool, written, pcs, frames, 1u);
+
+    _Alignas(16) uintptr_t stack0[8];
+    _Alignas(16) uintptr_t stack1[8];
+    memset(stack0, 0, sizeof(stack0));
+    memset(stack1, 0, sizeof(stack1));
+    const uintptr_t liveObj = 0x555500DEAD112200ULL;
+    stack1[1] = liveObj;
+
+    uintptr_t realFroms[2] = {(uintptr_t)stack0, (uintptr_t)stack1};
+    uintptr_t realTos[2]   = {(uintptr_t)(stack0 + 8), (uintptr_t)(stack1 + 8)};
+
+    /* (a) Range 1 matches & succeeds: range 1 scanned precisely, range 0 conservatively. */
+    MultiRangeCtx mc;
+    memset(&mc, 0, sizeof(mc));
+    ImmixPreciseWalkResult res;
+    int scannedIdx = ImmixPreciseStack_ScanRangesSTW(
+        &st, realFroms, realTos, 2, 0x70010u, (uintptr_t)stack1, 0U, NULL,
+        testMarkSlot, testFallback, testConservativeRange, &mc, &res);
+    assert(scannedIdx == 1);
+    assert(res.status == REFMAP_OK);
+    assert(wasMarked(&mc.markCtx, (const void *)liveObj));
+    assert(mc.conservativeCalls == 1u);
+    assert(mc.conservativeFroms[0] == realFroms[0]);
+    assert(mc.conservativeTos[0] == realTos[0]);
+
+    /* (b) Range 1 matches but ScanChainSTW fails (non-zero csrMask with NULL csrSlots):
+     * ALL ranges scanned conservatively (preciseRangeIdx reset to -1). */
+    memset(&mc, 0, sizeof(mc));
+    scannedIdx = ImmixPreciseStack_ScanRangesSTW(
+        &st, realFroms, realTos, 2, 0x70010u, (uintptr_t)stack1, (uint16_t)(1U << 1U), NULL,
+        testMarkSlot, testFallback, testConservativeRange, &mc, &res);
+    assert(scannedIdx == -1);
+    assert(mc.conservativeCalls == 2u);
+    assert(mc.conservativeFroms[0] == realFroms[0]);
+    assert(mc.conservativeFroms[1] == realFroms[1]);
+
+    free(st.smIndex.hashSlots);
+    printf("PASS: test_multi_range_active_selection\n");
+}
+
+static void test_top_csr_valid_mask_propagation(void) {
+    ReferenceMapDesc desc0;
+    memset(&desc0, 0, sizeof(desc0));
+    ReferenceMapDesc desc1;
+    memset(&desc1, 0, sizeof(desc1));
+    desc1.directRegMask = (uint32_t)(1U << 1U);
+
+    uint8_t pool[128];
+    uint32_t off0 = 0u, off1 = 0u, written0 = 0u, written1 = 0u;
+    assert(ReferenceMap_Encode(&desc0, pool + off0, sizeof(pool) - off0, &written0) == REFMAP_OK);
+    off1 = written0;
+    assert(ReferenceMap_Encode(&desc1, pool + off1, sizeof(pool) - off1, &written1) == REFMAP_OK);
+
+    uintptr_t pcs[2] = {0x60010u, 0x60020u};
+    SafepointFrameInfo frames[2];
+    memset(frames, 0, sizeof(frames));
+    frames[0].mapOffset = off0;
+    frames[0].frameSizeBytes = 64u;
+    frames[0].callerSpDeltaBytes = 64u;
+    frames[0].returnAddrOffset = 56;
+    frames[0].csrPresentMask = 0u;
+    frames[1].mapOffset = off1;
+    frames[1].frameSizeBytes = 64u;
+    frames[1].callerSpDeltaBytes = 64u;
+    frames[1].returnAddrOffset = 56;
+
+    ImmixPreciseStackState st;
+    initImmixMockIndex(&st, pool, written0 + written1, pcs, frames, 2u);
+
+    _Alignas(16) uintptr_t stack[16];
+    memset(stack, 0, sizeof(stack));
+    stack[7] = 0x60020u;
+    stack[15] = 0u;
+
+    TestMarkCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ImmixPreciseWalkResult res;
+    assert(!ImmixPreciseStack_ScanChainSTW(
+        &st, 0x60010u, (uintptr_t)stack, (uintptr_t)(stack + 16), 0U, NULL,
+        testMarkSlot, testFallback, &ctx, &res));
+    assert(res.status == REFMAP_ERR_UNRESOLVED_REG);
+
+    assert(!ImmixPreciseStack_ScanChainSTW(
+        &st, 0x60010u, (uintptr_t)stack, (uintptr_t)(stack + 16),
+        (uint16_t)(1U << 1U), NULL, testMarkSlot, testFallback, &ctx, &res));
+
+    const uintptr_t liveCallerRegObj = 0x555500A1B2C3D400ULL;
+    uintptr_t csrSlots[REFMAP_MAX_CSR_REGS];
+    memset(csrSlots, 0, sizeof(csrSlots));
+    csrSlots[1] = liveCallerRegObj;
+    memset(&ctx, 0, sizeof(ctx));
+    assert(ImmixPreciseStack_ScanChainSTW(
+        &st, 0x60010u, (uintptr_t)stack, (uintptr_t)(stack + 16),
+        (uint16_t)(1U << 1U), csrSlots, testMarkSlot, testFallback, &ctx, &res));
+    assert(res.status == REFMAP_OK);
+    assert(res.framesWalked == 2u);
+    assert(wasMarked(&ctx, (const void *)liveCallerRegObj));
+
+    /* Unset bit in topCsrValidMask must be ignored even when csrSlots[1] holds a value. */
+    memset(&ctx, 0, sizeof(ctx));
+    assert(!ImmixPreciseStack_ScanChainSTW(
+        &st, 0x60010u, (uintptr_t)stack, (uintptr_t)(stack + 16),
+        (uint16_t)(1U << 2U), csrSlots, testMarkSlot, testFallback, &ctx, &res));
+    assert(res.status == REFMAP_ERR_UNRESOLVED_REG);
+    assert(!wasMarked(&ctx, (const void *)liveCallerRegObj));
+
+    free(st.smIndex.hashSlots);
+    printf("PASS: test_top_csr_valid_mask_propagation\n");
+}
+
 int main(void) {
     test_exact_chain_and_no_conservative_leaks();
     test_oneshot_slice_with_guard_page();
@@ -915,7 +1082,9 @@ int main(void) {
     test_narrow_slot_rejected();
     test_stage13_relocate_exact_and_derived();
     test_stage13_relocate_autopin_and_no_partial();
-    printf("ALL IMMIX PRECISE STACK TESTS PASSED (7/7)\n");
+    test_multi_range_active_selection();
+    test_top_csr_valid_mask_propagation();
+    printf("ALL IMMIX PRECISE STACK TESTS PASSED (9/9)\n");
     return 0;
 }
 

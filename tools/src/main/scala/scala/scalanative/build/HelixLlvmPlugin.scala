@@ -24,22 +24,31 @@ private[build] object HelixLlvmPlugin {
 
   private val resolvedCache = new ConcurrentHashMap[String, Path]()
 
-  private def isTruthy(envName: String): Boolean =
-    sys.env.get(envName).exists(v => v == "1" || v.equalsIgnoreCase("true"))
+  private def isTruthy(env: String => Option[String], envName: String): Boolean =
+    env(envName).exists(v => v == "1" || v.equalsIgnoreCase("true"))
 
-  /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1`. */
-  def passPluginFlags(config: Config): Seq[String] = {
+  /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1` or
+   *  Commix/Immix `SCALANATIVE_PRECISE_STACK=1`.
+   */
+  def passPluginFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] = {
     val spPath = resolvePlugin(
       config = config,
       target = "statepoint",
-      overrideEnv = "GC_HELIX_SP_PLUGIN"
+      overrideEnv = "GC_HELIX_SP_PLUGIN",
+      env = env
     )
     val optFlag =
-      if (sys.env.get("GC_HELIX_OPT_PLUGIN").exists(_.trim.nonEmpty) || isTruthy("GC_HELIX_OPTIMIZER")) {
+      if (config.gc == GC.helix &&
+          (env("GC_HELIX_OPT_PLUGIN").exists(_.trim.nonEmpty) ||
+            isTruthy(env, "GC_HELIX_OPTIMIZER"))) {
         val optPath = resolvePlugin(
           config = config,
           target = "optimizer",
-          overrideEnv = "GC_HELIX_OPT_PLUGIN"
+          overrideEnv = "GC_HELIX_OPT_PLUGIN",
+          env = env
         )
         Seq(s"-fpass-plugin=${optPath.toAbsolutePath}")
       } else Nil
@@ -50,9 +59,10 @@ private[build] object HelixLlvmPlugin {
   private def resolvePlugin(
       config: Config,
       target: String,
-      overrideEnv: String
+      overrideEnv: String,
+      env: String => Option[String]
   ): Path = {
-    sys.env.get(overrideEnv).map(_.trim).filter(_.nonEmpty) match {
+    env(overrideEnv).map(_.trim).filter(_.nonEmpty) match {
       case Some(explicit) =>
         val p = Paths.get(explicit).toAbsolutePath.normalize()
         if (!Files.isRegularFile(p)) {

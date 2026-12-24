@@ -13,7 +13,7 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
 
   def useTokenLandingPads: Boolean =
     codegen.helixDirectStatepointEnabled ||
-      codegen.helixPostOptStatepointEnabled
+      codegen.llvmPostOptStatepointEnabled
 
   def declareTakeCurrentException(
       declare: (String, ir.TypeId, Seq[ir.TypeId], ir.AttributeListId) => ir.GlobalId

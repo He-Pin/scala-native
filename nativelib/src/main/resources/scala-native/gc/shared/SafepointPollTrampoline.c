@@ -63,6 +63,7 @@ uintptr_t scalanative_gc_safepoint_load_resume_pc(void) {
 #if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
     defined(SCALANATIVE_PRECISE_STACK)
     self->safepointResumeSp = (uintptr_t)0;
+    self->safepointResumeCsrValidMask = (uint16_t)0U;
 #endif
     return pc;
 }
@@ -137,6 +138,38 @@ bool scalanative_gc_safepoint_prepare_redirect(void *uap, void *mutatorThread) {
 #if (defined(SCALANATIVE_GC_COMMIX) || defined(SCALANATIVE_GC_IMMIX)) && \
     defined(SCALANATIVE_PRECISE_STACK)
     self->safepointResumeSp = SN_UC_GET_SP(uc);
+#if defined(__x86_64__) && defined(__APPLE__)
+    self->safepointResumeCsrSlots[0] = (uintptr_t)(uc)->uc_mcontext->__ss.__rbx;
+    self->safepointResumeCsrSlots[1] = (uintptr_t)(uc)->uc_mcontext->__ss.__rbp;
+    self->safepointResumeCsrSlots[2] = (uintptr_t)(uc)->uc_mcontext->__ss.__r12;
+    self->safepointResumeCsrSlots[3] = (uintptr_t)(uc)->uc_mcontext->__ss.__r13;
+    self->safepointResumeCsrSlots[4] = (uintptr_t)(uc)->uc_mcontext->__ss.__r14;
+    self->safepointResumeCsrSlots[5] = (uintptr_t)(uc)->uc_mcontext->__ss.__r15;
+    self->safepointResumeCsrValidMask = (uint16_t)0x3FU;
+#elif defined(__x86_64__) && defined(__linux__)
+    self->safepointResumeCsrSlots[0] = (uintptr_t)(uc)->uc_mcontext.gregs[REG_RBX];
+    self->safepointResumeCsrSlots[1] = (uintptr_t)(uc)->uc_mcontext.gregs[REG_RBP];
+    self->safepointResumeCsrSlots[2] = (uintptr_t)(uc)->uc_mcontext.gregs[REG_R12];
+    self->safepointResumeCsrSlots[3] = (uintptr_t)(uc)->uc_mcontext.gregs[REG_R13];
+    self->safepointResumeCsrSlots[4] = (uintptr_t)(uc)->uc_mcontext.gregs[REG_R14];
+    self->safepointResumeCsrSlots[5] = (uintptr_t)(uc)->uc_mcontext.gregs[REG_R15];
+    self->safepointResumeCsrValidMask = (uint16_t)0x3FU;
+#elif defined(__aarch64__) && defined(__APPLE__)
+    for (unsigned i = 0U; i < 10U; ++i) {
+        self->safepointResumeCsrSlots[i] =
+            (uintptr_t)(uc)->uc_mcontext->__ss.__x[19U + i];
+    }
+    self->safepointResumeCsrSlots[10] = (uintptr_t)(uc)->uc_mcontext->__ss.__fp;
+    self->safepointResumeCsrValidMask = (uint16_t)0x7FFU;
+#elif defined(__aarch64__) && defined(__linux__)
+    for (unsigned i = 0U; i < 11U; ++i) {
+        self->safepointResumeCsrSlots[i] =
+            (uintptr_t)(uc)->uc_mcontext.regs[19U + i];
+    }
+    self->safepointResumeCsrValidMask = (uint16_t)0x7FFU;
+#else
+    self->safepointResumeCsrValidMask = (uint16_t)0U;
+#endif
 #endif
 #if defined(__x86_64__)
     /* Skip the red zone and reserve the `ret $128` slot. Don't write it: it

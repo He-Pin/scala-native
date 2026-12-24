@@ -398,6 +398,15 @@ static int Marker_preciseFallback(uintptr_t curSp, uint32_t remainingBytes,
         (word_t **)curSp, words, sizeof(word_t));
     return 0;
 }
+
+static void Marker_conservativeRange(uintptr_t rangeFrom, uintptr_t rangeTo,
+                                     void *ctx) {
+    ScanContext *sc = (ScanContext *)ctx;
+    word_t **from = (word_t **)rangeFrom;
+    word_t **to = (word_t **)rangeTo;
+    Marker_markRange(sc->heap, sc->stats, sc->outHolder, sc->outWeakRefHolder,
+                     from, (size_t)(to - from), sizeof(word_t));
+}
 #endif
 
 static int Marker_markBlobArray(Heap *heap, Stats *stats, Object *object,
@@ -642,32 +651,30 @@ NO_SANITIZE void Marker_markProgramStack(MutatorThread *thread, Heap *heap,
     int nRanges = threadStackScanableRanges(rangeStart, rangeEnd,
                                             thread->threadInfo, ranges);
 #if COMMIX_PRECISE_STACK_ENABLED && defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS)
-    bool scannedPrecisely = false;
-    uintptr_t trappedPc = thread->safepointResumePc;
-    uintptr_t trappedSp = thread->safepointResumeSp;
-    if (nRanges == 1 && trappedPc != 0 && trappedSp != 0 &&
-        trappedSp >= (uintptr_t)ranges[0].from &&
-        trappedSp < (uintptr_t)ranges[0].to) {
-        const CommixPreciseStackState *preciseState =
-            CommixPreciseStack_GetGlobal();
-        if (preciseState != NULL) {
-            ScanContext sc = {heap, stats, outHolder, outWeakRefHolder, 0};
-            CommixPreciseWalkResult res;
-            if (CommixPreciseStack_ScanChainSTW(
-                    preciseState, trappedPc, trappedSp, (uintptr_t)ranges[0].to,
-                    Marker_preciseMarkSlot, Marker_preciseFallback, &sc,
-                    &res)) {
-                scannedPrecisely = true;
-            }
+    if (nRanges > 0 && nRanges <= 2) {
+        uintptr_t rangeFroms[2];
+        uintptr_t rangeTos[2];
+        for (int i = 0; i < nRanges; i++) {
+            rangeFroms[i] = (uintptr_t)ranges[i].from;
+            rangeTos[i] = (uintptr_t)ranges[i].to;
         }
-    }
-    if (!scannedPrecisely)
+        ScanContext sc = {heap, stats, outHolder, outWeakRefHolder, 0};
+        CommixPreciseWalkResult res;
+        CommixPreciseStack_ScanRangesSTW(
+            CommixPreciseStack_GetGlobal(), rangeFroms, rangeTos, nRanges,
+            thread->safepointResumePc, thread->safepointResumeSp,
+            thread->safepointResumeCsrValidMask,
+            thread->safepointResumeCsrSlots, Marker_preciseMarkSlot,
+            Marker_preciseFallback, Marker_conservativeRange, &sc, &res);
+    } else
 #endif
-    for (int i = 0; i < nRanges; i++) {
-        word_t **from = (word_t **)ranges[i].from;
-        word_t **to = (word_t **)ranges[i].to;
-        Marker_markRange(heap, stats, outHolder, outWeakRefHolder, from,
-                         (size_t)(to - from), sizeof(word_t));
+    {
+        for (int i = 0; i < nRanges; i++) {
+            word_t **from = (word_t **)ranges[i].from;
+            word_t **to = (word_t **)ranges[i].to;
+            Marker_markRange(heap, stats, outHolder, outWeakRefHolder, from,
+                             (size_t)(to - from), sizeof(word_t));
+        }
     }
 
     // Mark registers buffer

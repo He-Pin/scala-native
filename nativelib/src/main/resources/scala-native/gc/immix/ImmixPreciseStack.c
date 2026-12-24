@@ -392,6 +392,8 @@ bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
                                     uintptr_t curIP,
                                     uintptr_t curSp,
                                     uintptr_t stackEnd,
+                                    uint16_t topCsrValidMask,
+                                    const uintptr_t *topRegSaveSlots,
                                     ImmixPreciseMarkSlotFn markSlotFn,
                                     ImmixPreciseFallbackFn fallbackFn,
                                     void *ctx,
@@ -403,6 +405,9 @@ bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
         stackEnd <= curSp) {
         return false;
     }
+    if (topCsrValidMask != 0U && topRegSaveSlots == NULL) {
+        return false;
+    }
     uintptr_t spanBytes = stackEnd - curSp;
     if (spanBytes > (uintptr_t)UINT32_MAX) {
         return false;
@@ -410,6 +415,17 @@ bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
 
     StackFrameSlice slice;
     StackFrameSlice_Init(&slice, curSp, (uint32_t)spanBytes, 0U, NULL);
+    if (topCsrValidMask != 0U) {
+        uint16_t appliedMask = 0U;
+        for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+            uint16_t bit = (uint16_t)(1U << r);
+            if ((topCsrValidMask & bit) != 0U) {
+                slice.topRegSaveSlots[r] = topRegSaveSlots[r];
+                appliedMask = (uint16_t)(appliedMask | bit);
+            }
+        }
+        slice.topCsrValidMask = appliedMask;
+    }
     StackFrameSlice_Publish(&slice, SFS_StripCodePtr(curIP), false, NULL, NULL);
 
     ImmixPreciseWalkCtx wctx;

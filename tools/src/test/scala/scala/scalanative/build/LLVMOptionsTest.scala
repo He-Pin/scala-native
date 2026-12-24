@@ -225,7 +225,7 @@ class LLVMOptionsTest {
       for (env <- Seq(envOf(), envOf("SCALANATIVE_PRECISE_STACK" -> "0"), envOf("SCALANATIVE_PRECISE_STACK" -> "false"))) {
         assertFalse(LLVM.isPreciseStackEnabled(c, env))
         assertEquals(Nil, LLVM.preciseStackCompileFlags(c, env))
-        assertFalse(LLVM.preciseStackCompileCacheKey(c, env))
+        assertEquals((false, None), LLVM.preciseStackCompileCacheKey(c, env))
       }
     }
   }
@@ -295,5 +295,81 @@ class LLVMOptionsTest {
       )
     )
     assertTrue(riscvEx.getMessage.contains("64-bit Unix"))
+  }
+
+  @Test def preciseStackEnablesStatepointPluginForIR(): Unit = {
+    val fakePlugin = Files.createTempFile("sn-fake-sp-plugin-", ".so")
+    try {
+      val offEnv = envOf()
+      val onEnv = envOf(
+        "SCALANATIVE_PRECISE_STACK" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> fakePlugin.toAbsolutePath.toString
+      )
+      for (gc <- Seq(GC.commix, GC.immix); triple <- Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")) {
+        implicit val c: Config = config(_.withGC(gc).withTargetTriple(triple))
+        implicit val nullAnalysis: ReachabilityAnalysis.Result = null
+        assertFalse(LLVM.isLlvmStatepointStackMapEnabled(c, offEnv))
+        assertTrue(LLVM.isLlvmStatepointStackMapEnabled(c, onEnv))
+
+        val offIrFlags = LLVM.compileFlags("/src/app.ll", Nil, offEnv)
+        val onIrFlags = LLVM.compileFlags("/src/app.ll", Nil, onEnv)
+        assertFalse(offIrFlags.exists(_.startsWith("-fpass-plugin=")))
+        assertEquals(
+          Seq(s"-fpass-plugin=${fakePlugin.toAbsolutePath.normalize}"),
+          onIrFlags.filter(_.startsWith("-fpass-plugin="))
+        )
+
+        val onCFlags = LLVM.compileFlags("/src/Marker.c", Nil, onEnv)
+        assertTrue(onCFlags.contains("-DSCALANATIVE_PRECISE_STACK"))
+        assertFalse(onCFlags.contains("-DSCALANATIVE_HELIX_STATEPOINT"))
+        assertFalse(onCFlags.contains("-DSCALANATIVE_HELIX_DIRECT_SP"))
+        assertFalse(onCFlags.contains("-DSCALANATIVE_HELIX_POST_OPT_SP"))
+
+        // Helix optimizer plugin must NOT attach for Commix/Immix even if requested.
+        val withOptEnv = envOf(
+          "SCALANATIVE_PRECISE_STACK" -> "1",
+          "GC_HELIX_SP_PLUGIN" -> fakePlugin.toAbsolutePath.toString,
+          "GC_HELIX_OPTIMIZER" -> "1",
+          "GC_HELIX_OPT_PLUGIN" -> fakePlugin.toAbsolutePath.toString
+        )
+        val withOptIrFlags = LLVM.compileFlags("/src/app.ll", Nil, withOptEnv)
+        assertEquals(
+          Seq(s"-fpass-plugin=${fakePlugin.toAbsolutePath.normalize}"),
+          withOptIrFlags.filter(_.startsWith("-fpass-plugin="))
+        )
+      }
+
+      // Cache key tracks GC_HELIX_SP_PLUGIN when precise stack is enabled.
+      val commixCfg = config(_.withGC(GC.commix).withTargetTriple("x86_64-unknown-linux-gnu"))
+      assertEquals((false, None), LLVM.preciseStackCompileCacheKey(commixCfg, offEnv))
+      assertEquals(
+        (true, Some(fakePlugin.toAbsolutePath.toString)),
+        LLVM.preciseStackCompileCacheKey(commixCfg, onEnv)
+      )
+
+      // Negative gating: non-Commix/Immix GCs and unsupported targets stay disabled.
+      assertFalse(LLVM.isLlvmStatepointStackMapEnabled(config(_.withGC(GC.boehm)), offEnv))
+      assertFalse(LLVM.isLlvmStatepointStackMapEnabled(config(_.withGC(GC.none)), offEnv))
+      expectBuildException(
+        LLVM.isLlvmStatepointStackMapEnabled(
+          config(_.withGC(GC.boehm).withTargetTriple("x86_64-unknown-linux-gnu")),
+          onEnv
+        )
+      )
+      expectBuildException(
+        LLVM.isLlvmStatepointStackMapEnabled(
+          config(_.withGC(GC.commix).withTargetTriple("x86_64-pc-windows-gnu")),
+          onEnv
+        )
+      )
+      expectBuildException(
+        LLVM.isLlvmStatepointStackMapEnabled(
+          config(_.withGC(GC.immix).withTargetTriple("i686-unknown-linux-gnu")),
+          onEnv
+        )
+      )
+    } finally {
+      Files.deleteIfExists(fakePlugin)
+    }
   }
 }

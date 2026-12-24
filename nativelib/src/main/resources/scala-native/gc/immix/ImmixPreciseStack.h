@@ -109,17 +109,88 @@ StackFrameLookupStatus ImmixPreciseStack_Lookup(
     uintptr_t runtimeIP,
     SafepointFrameInfo *outInfo);
 
+/* Find the index of the scan range [rangeFroms[i], rangeTos[i]) containing
+ * trappedSp (requiring rangeFroms[i] < rangeTos[i]). Returns -1 if trappedPc
+ * or trappedSp is 0 or no range contains trappedSp. */
+static inline int ImmixPreciseStack_FindActiveRange(const uintptr_t *rangeFroms,
+                                                    const uintptr_t *rangeTos,
+                                                    int nRanges,
+                                                    uintptr_t trappedPc,
+                                                    uintptr_t trappedSp) {
+    if (trappedPc == 0 || trappedSp == 0 || rangeFroms == NULL ||
+        rangeTos == NULL || nRanges <= 0) {
+        return -1;
+    }
+    for (int i = 0; i < nRanges; i++) {
+        uintptr_t rFrom = rangeFroms[i];
+        uintptr_t rTo = rangeTos[i];
+        if (rFrom < rTo && trappedSp >= rFrom && trappedSp < rTo) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 /* Read-only exact root scan over an active carrier stack range [curSp, stackEnd)
- * starting at `curIP`. Always uses REFMAP_WALK_SCAN_ONLY and
- * derivedObserver = NULL. Returns true if the walk completed with REFMAP_OK. */
+ * starting at `curIP`. Optional `topCsrValidMask`/`topRegSaveSlots` seed the
+ * top-frame callee-saved register snapshot from a safepoint trap context so
+ * caller register roots remain resolvable across DW_CFA_same_value frames.
+ * Always uses REFMAP_WALK_SCAN_ONLY and derivedObserver = NULL. Returns true
+ * if the walk completed with REFMAP_OK. */
 bool ImmixPreciseStack_ScanChainSTW(const ImmixPreciseStackState *st,
                                     uintptr_t curIP,
                                     uintptr_t curSp,
                                     uintptr_t stackEnd,
+                                    uint16_t topCsrValidMask,
+                                    const uintptr_t *topRegSaveSlots,
                                     ImmixPreciseMarkSlotFn markSlotFn,
                                     ImmixPreciseFallbackFn fallbackFn,
                                     void *ctx,
                                     ImmixPreciseWalkResult *outResult);
+
+/* Callback invoked for each stack range that must be scanned conservatively. */
+typedef void (*ImmixConservativeRangeFn)(uintptr_t from, uintptr_t to,
+                                          void *ctx);
+
+/* Select the active range containing trappedSp, scan it precisely via
+ * ImmixPreciseStack_ScanChainSTW, and scan all other ranges conservatively.
+ * Falls back to conservatively scanning ALL ranges if nRanges is not in [1, 2],
+ * no range contains trappedSp, preciseState is NULL, or ScanChainSTW fails.
+ * Returns the range index scanned precisely, or -1 on full conservative fallback. */
+static inline int ImmixPreciseStack_ScanRangesSTW(
+    const ImmixPreciseStackState *preciseState, const uintptr_t *rangeFroms,
+    const uintptr_t *rangeTos, int nRanges, uintptr_t trappedPc,
+    uintptr_t trappedSp, uint16_t csrMask, const uintptr_t *csrSlots,
+    ImmixPreciseMarkSlotFn markSlotFn, ImmixPreciseFallbackFn fallbackFn,
+    ImmixConservativeRangeFn conservativeRangeFn, void *ctx,
+    ImmixPreciseWalkResult *outResult) {
+    int preciseRangeIdx = -1;
+    if (nRanges > 0 && nRanges <= 2 && trappedPc != 0 && trappedSp != 0) {
+        preciseRangeIdx = ImmixPreciseStack_FindActiveRange(
+            rangeFroms, rangeTos, nRanges, trappedPc, trappedSp);
+    }
+    if (preciseRangeIdx >= 0) {
+        bool scannedPrecisely = false;
+        if (preciseState != NULL) {
+            scannedPrecisely = ImmixPreciseStack_ScanChainSTW(
+                preciseState, trappedPc, trappedSp, rangeTos[preciseRangeIdx],
+                csrMask, (csrMask != 0U) ? csrSlots : NULL, markSlotFn,
+                fallbackFn, ctx, outResult);
+        }
+        if (!scannedPrecisely) {
+            preciseRangeIdx = -1;
+        }
+    }
+    if (conservativeRangeFn != NULL && rangeFroms != NULL && rangeTos != NULL) {
+        for (int i = 0; i < nRanges; i++) {
+            if (i == preciseRangeIdx) {
+                continue;
+            }
+            conservativeRangeFn(rangeFroms[i], rangeTos[i], ctx);
+        }
+    }
+    return preciseRangeIdx;
+}
 
 /* Read-only exact root scan over a parked one-shot StackFrameSlice with
  * optional PROT_NONE guard-page skipping. Always uses REFMAP_WALK_SCAN_ONLY
