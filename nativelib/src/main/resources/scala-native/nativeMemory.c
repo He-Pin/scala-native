@@ -6,9 +6,8 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
-#if defined(__linux__)
+#if defined(__linux__) && defined(__GLIBC__)
 #include <dlfcn.h>
-#include <stdint.h>
 #endif
 
 #if defined(__APPLE__)
@@ -38,6 +37,21 @@ void scalanative_zone_stats(int64_t *stats) {
 #if defined(__linux__) && defined(__GLIBC__)
 typedef int (*sn_mallctl_fn)(const char *, void *, size_t *, void *, size_t);
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) extern int mallctl(const char *name, void *oldp,
+                                         size_t *oldlenp, void *newp,
+                                         size_t newlen);
+#endif
+
+static sn_mallctl_fn lookupJemallocMallctl(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (mallctl != NULL) {
+        return mallctl;
+    }
+#endif
+    return (sn_mallctl_fn)dlsym(RTLD_DEFAULT, "mallctl");
+}
+
 static sn_mallctl_fn resolveJemallocMallctl(void) {
     static _Atomic(int) state = 0; // 0=uninit, 1=probing, 2=ready
     static _Atomic(uintptr_t) cached = 0;
@@ -48,12 +62,12 @@ static sn_mallctl_fn resolveJemallocMallctl(void) {
     int expected = 0;
     if (atomic_compare_exchange_strong_explicit(
             &state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
-        sn_mallctl_fn fn = (sn_mallctl_fn)dlsym(RTLD_DEFAULT, "mallctl");
+        sn_mallctl_fn fn = lookupJemallocMallctl();
         atomic_store_explicit(&cached, (uintptr_t)fn, memory_order_relaxed);
         atomic_store_explicit(&state, 2, memory_order_release);
         return fn;
     }
-    return (sn_mallctl_fn)dlsym(RTLD_DEFAULT, "mallctl");
+    return lookupJemallocMallctl();
 }
 #endif
 
@@ -67,8 +81,7 @@ bool scalanative_native_heap_usage(int64_t *used, int64_t *committed) {
         size_t allocatedSz = sizeof(allocated);
         if (jemalloc_mallctl("epoch", &epoch, &sz, &epoch, sz) == 0 &&
             jemalloc_mallctl("stats.allocated", &allocated, &allocatedSz, NULL,
-                             0) == 0 &&
-            allocated > 0) {
+                             0) == 0) {
             size_t resident = allocated;
             size_t residentSz = sizeof(resident);
             if (jemalloc_mallctl("stats.resident", &resident, &residentSz, NULL,
