@@ -20,9 +20,8 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
  *  `1% Low FPS`, `0.1% Low FPS`, `Dropped Frames`, post-menu `Wakeup Frame`,
  *  and strict checksum integrity (`corruptions == 0`).
  *
- *  Usage:
- *    GameLoopBench <targetFps> <liveMB> <frameAllocKB> <levelMB> <bgThreads>
- *                  <frames> [hintMode]
+ *  Usage: GameLoopBench <targetFps> <liveMB> <frameAllocKB> <levelMB>
+ *  <bgThreads> <frames> [hintMode]
  */
 object GameLoopBench {
 
@@ -32,7 +31,12 @@ object GameLoopBench {
     def scale(s: Float): Vec2 = new Vec2(x * s, y * s)
   }
 
-  final class Transform(val pos: Vec2, val vel: Vec2, val rot: Float, val layer: Int)
+  final class Transform(
+      val pos: Vec2,
+      val vel: Vec2,
+      val rot: Float,
+      val layer: Int
+  )
 
   final class DrawCmd(
       val entityId: Int,
@@ -63,11 +67,11 @@ object GameLoopBench {
       val b1 = ((levelId * 31 + 17) & 0xff).toByte
       val f0 = (levelId & 255).toFloat * 0.25f
       tiles.length >= 2 &&
-      tiles(0) == b0 &&
-      tiles(tiles.length - 1) == b1 &&
-      audioPcm.length >= 2 &&
-      audioPcm(0) == f0 &&
-      audioPcm(audioPcm.length - 1) == f0 + 1.0f
+        tiles(0) == b0 &&
+        tiles(tiles.length - 1) == b1 &&
+        audioPcm.length >= 2 &&
+        audioPcm(0) == f0 &&
+        audioPcm(audioPcm.length - 1) == f0 + 1.0f
     }
   }
 
@@ -85,7 +89,8 @@ object GameLoopBench {
       entities: Array[Entity]
   ): LevelChunk = {
     val tileBytes = math.max(4096, (chunkBytes.toLong * 60L / 100L).toInt)
-    val pcmFloats = math.max(1024, ((chunkBytes.toLong * 35L / 100L) / 4L).toInt)
+    val pcmFloats =
+      math.max(1024, ((chunkBytes.toLong * 35L / 100L) / 4L).toInt)
     val gridSlots = math.max(128, math.min(4096, entities.length / 2))
 
     val tiles = new Array[Byte](tileBytes)
@@ -149,12 +154,25 @@ object GameLoopBench {
     val levelBytes = levelMB.toLong * 1024L * 1024L
     // Use 4..12 resident chunks sized cleanly across both ordinary & 4x Medium
     // Super-Region regimes.
-    val chunkCount = math.max(4, math.min(16, math.max(4, (assetTargetBytes / math.max(65536L, levelBytes / 4L)).toInt)))
-    val chunkBytes = math.max(32768, (assetTargetBytes / chunkCount.toLong).toInt)
+    val chunkCount = math.max(
+      4,
+      math.min(
+        16,
+        math.max(
+          4,
+          (assetTargetBytes / math.max(65536L, levelBytes / 4L)).toInt
+        )
+      )
+    )
+    val chunkBytes =
+      math.max(32768, (assetTargetBytes / chunkCount.toLong).toInt)
 
     val entityTargetBytes = (liveMB.toLong * 1024L * 1024L * 30L) / 100L
     val approxEntityBytes = 128L
-    val entityCount = math.max(1024, math.min(600000, (entityTargetBytes / approxEntityBytes).toInt))
+    val entityCount = math.max(
+      1024,
+      math.min(600000, (entityTargetBytes / approxEntityBytes).toInt)
+    )
 
     val tags = Array.tabulate(64)(i => s"ent_archetype_$i")
     val entities = new Array[Entity](entityCount)
@@ -164,7 +182,8 @@ object GameLoopBench {
       rng = nextXorShift(rng)
       val x = ((rng & 0xfffL).toFloat) * 0.25f
       val y = (((rng >>> 12) & 0xfffL).toFloat) * 0.25f
-      val tr = new Transform(new Vec2(x, y), new Vec2(0.5f, -0.25f), 0.1f, idx & 7)
+      val tr =
+        new Transform(new Vec2(x, y), new Vec2(0.5f, -0.25f), 0.1f, idx & 7)
       entities(idx) = new Entity(idx, tr, 100, 15 + (idx & 63), tags(idx & 63))
       idx += 1
     }
@@ -178,11 +197,13 @@ object GameLoopBench {
 
     // Playdate-style 1-bit framebuffer / double-buffer scratch (400x240 / 8 = 12 KiB
     // on 16M; scaled up to 128 KiB command/tile scratch on desktop).
-    val fbBytes = if (liveMB <= 8) 12000 else math.min(131072, frameAllocKB * 256)
+    val fbBytes =
+      if (liveMB <= 8) 12000 else math.min(131072, frameAllocKB * 256)
     var framebuffer = new Array[Byte](fbBytes)
 
     // Ephemeral objects per frame (~128 B per DrawCmd + Transform + 2 Vec2).
-    val baseCmdsPerFrame = math.max(64, (frameAllocKB.toLong * 1024L / 128L).toInt)
+    val baseCmdsPerFrame =
+      math.max(64, (frameAllocKB.toLong * 1024L / 128L).toInt)
     // Short-lived particle ring surviving 8..16 frames (crosses Young GCs).
     val particleRingLen = math.max(256, math.min(32768, baseCmdsPerFrame * 2))
     val particleRing = new Array[Entity](particleRingLen)
@@ -200,7 +221,8 @@ object GameLoopBench {
       val th = new Thread(new Runnable {
         override def run(): Unit = {
           try {
-            var localRng = 0x517cc1b727220a95L ^ (tid.toLong * 0x9e3779b97f4a7c15L)
+            var localRng =
+              0x517cc1b727220a95L ^ (tid.toLong * 0x9e3779b97f4a7c15L)
             val audioSamples = math.max(256, math.min(4096, frameAllocKB * 4))
             val recentAudio = new Array[Array[Float]](8)
             var slot = 0
@@ -213,7 +235,12 @@ object GameLoopBench {
               recentAudio(slot & 7) = mix
               slot += 1
               // Occasional small decoded sprite-meta allocation
-              val cmd = new DrawCmd(slot, new Transform(new Vec2(amp, -amp), new Vec2(1f, 0f), 0f, tid), slot & 255, slot)
+              val cmd = new DrawCmd(
+                slot,
+                new Transform(new Vec2(amp, -amp), new Vec2(1f, 0f), 0f, tid),
+                slot & 255,
+                slot
+              )
               if (cmd.entityId < 0) bgMixedPackets.addAndGet(-1L)
               bgMixedPackets.incrementAndGet()
               // Pace at ~2 ms audio buffer cadence (realistic 48 kHz / 96-sample audio callback)
@@ -232,7 +259,8 @@ object GameLoopBench {
     }
 
     val measuredFrameNs = new Array[Long](totalFrames)
-    val measuredFrameFlags = new Array[Int](totalFrames) // bit0=burst, bit1=levelSwap, bit2=wakeup
+    val measuredFrameFlags =
+      new Array[Int](totalFrames) // bit0=burst, bit1=levelSwap, bit2=wakeup
     var corruptions = 0L
     var checksumSink = 0L
     var nextLevelId = chunkCount + 1
@@ -240,7 +268,11 @@ object GameLoopBench {
     var entityCursor = 0
     val pauseAtMeasuredFrame = totalFrames / 3
 
-    def runSingleFrame(frameIdx: Int, isBossBurst: Boolean, isLevelSwap: Boolean): Unit = {
+    def runSingleFrame(
+        frameIdx: Int,
+        isBossBurst: Boolean,
+        isLevelSwap: Boolean
+    ): Unit = {
       // 1. Update active slice of ECS entities (mutating Transform refs ->
       //    cross-gen Old->Young card marks).
       val updates = math.min(entityCount, math.max(128, baseCmdsPerFrame / 2))
@@ -249,7 +281,8 @@ object GameLoopBench {
         val e = entities(entityCursor)
         val oldTr = e.transform
         val nextPos = oldTr.pos.add(oldTr.vel)
-        e.transform = new Transform(nextPos, oldTr.vel, oldTr.rot + 0.016f, oldTr.layer)
+        e.transform =
+          new Transform(nextPos, oldTr.vel, oldTr.rot + 0.016f, oldTr.layer)
         e.ttl -= 1
         if (e.ttl <= 0) {
           // Respawn entity with fresh instance (tests tenuring / Young churn)
@@ -313,7 +346,13 @@ object GameLoopBench {
       //    replaces ~levelMB of OLD_LEAF + spatial-grid chunks, creating
       //    controlled Old-generation turnover & promotion surges.
       if (isLevelSwap) {
-        val chunksToSwap = math.max(1, math.min(chunkCount / 2, (levelBytes / math.max(1L, chunkBytes.toLong)).toInt))
+        val chunksToSwap = math.max(
+          1,
+          math.min(
+            chunkCount / 2,
+            (levelBytes / math.max(1L, chunkBytes.toLong)).toInt
+          )
+        )
         var s = 0
         while (s < chunksToSwap) {
           val slot = (nextLevelId + s) % chunkCount
@@ -337,7 +376,11 @@ object GameLoopBench {
     // cold init does not skew steady-state FPS telemetry).
     var wf = 0
     while (wf < warmupFrames) {
-      runSingleFrame(wf, isBossBurst = false, isLevelSwap = (wf == warmupFrames - 1))
+      runSingleFrame(
+        wf,
+        isBossBurst = false,
+        isLevelSwap = (wf == warmupFrames - 1)
+      )
       wf += 1
     }
 
@@ -354,7 +397,11 @@ object GameLoopBench {
       val isLevelSwap = (f > 0 && (f % 120) == 0)
 
       val t0 = System.nanoTime()
-      runSingleFrame(f + warmupFrames, isBossBurst = isBossBurst, isLevelSwap = isLevelSwap)
+      runSingleFrame(
+        f + warmupFrames,
+        isBossBurst = isBossBurst,
+        isLevelSwap = isLevelSwap
+      )
       val t1 = System.nanoTime()
 
       var frameNs = t1 - t0
@@ -487,7 +534,9 @@ object GameLoopBench {
       val ns = measuredFrameNs(fi)
       var pos = topIdx.length - 1
       if (topIdx(pos) < 0 || ns > measuredFrameNs(topIdx(pos))) {
-        while (pos > 0 && (topIdx(pos - 1) < 0 || ns > measuredFrameNs(topIdx(pos - 1)))) {
+        while (pos > 0 && (topIdx(pos - 1) < 0 || ns > measuredFrameNs(
+              topIdx(pos - 1)
+            ))) {
           topIdx(pos) = topIdx(pos - 1)
           pos -= 1
         }
@@ -503,17 +552,22 @@ object GameLoopBench {
         if (ti > 0) slowJson.append(',')
         val fl = measuredFrameFlags(idxF)
         val ms = measuredFrameNs(idxF).toDouble / 1e6
-        slowJson.append(s"""{"f":$idxF,"ms":${f"$ms%.2f"},"burst":${(fl & 1) != 0},"swap":${(fl & 2) != 0},"wake":${(fl & 4) != 0}}""")
+        slowJson.append(
+          s"""{"f":$idxF,"ms":${f"$ms%.2f"},"burst":${(fl & 1) != 0},"swap":${(fl & 2) != 0},"wake":${(fl & 4) != 0}}"""
+        )
       }
       ti += 1
     }
     slowJson.append(']')
 
     println(
-      s"""RESULT_JSON {"target_fps":$targetFps,"budget_ms":${f"$budgetMs%.3f"},"frames":$n,"live_mb":$liveMB,"frame_alloc_kb":$frameAllocKB,"level_mb":$levelMB,"bg_threads":$bgThreads,"elapsed_sec":${f"$benchElapsedSec%.3f"},"frame_mean_ms":${f"$meanMs%.3f"},"frame_p50_ms":${f"$p50Ms%.3f"},"frame_p95_ms":${f"$p95Ms%.3f"},"frame_p99_ms":${f"$p99Ms%.3f"},"frame_p999_ms":${f"$p999Ms%.3f"},"frame_max_ms":${f"$maxMs%.3f"},"wakeup_frame_ms":${f"$wakeupFrameMs%.3f"},"avg_fps":${f"$avgVsyncFps%.2f"},"low_1pct_fps":${f"$low1Fps%.2f"},"low_01pct_fps":${f"$low01Fps%.2f"},"dropped_frames":$dropped,"dropped_pct":${f"$droppedPct%.2f"},"bg_packets":${bgMixedPackets.get()},"corruptions":$corruptions,"checksum":$checksumSink,"slow_frames":${slowJson.toString}}"""
+      s"""RESULT_JSON {"target_fps":$targetFps,"budget_ms":${f"$budgetMs%.3f"},"frames":$n,"live_mb":$liveMB,"frame_alloc_kb":$frameAllocKB,"level_mb":$levelMB,"bg_threads":$bgThreads,"elapsed_sec":${f"$benchElapsedSec%.3f"},"frame_mean_ms":${f"$meanMs%.3f"},"frame_p50_ms":${f"$p50Ms%.3f"},"frame_p95_ms":${f"$p95Ms%.3f"},"frame_p99_ms":${f"$p99Ms%.3f"},"frame_p999_ms":${f"$p999Ms%.3f"},"frame_max_ms":${f"$maxMs%.3f"},"wakeup_frame_ms":${f"$wakeupFrameMs%.3f"},"avg_fps":${f"$avgVsyncFps%.2f"},"low_1pct_fps":${f"$low1Fps%.2f"},"low_01pct_fps":${f"$low01Fps%.2f"},"dropped_frames":$dropped,"dropped_pct":${f"$droppedPct%.2f"},"bg_packets":${bgMixedPackets
+          .get()},"corruptions":$corruptions,"checksum":$checksumSink,"slow_frames":${slowJson.toString}}"""
     )
     if (corruptions != 0L) {
-      System.err.println(s"FATAL: detected $corruptions game-asset corruptions!")
+      System.err.println(
+        s"FATAL: detected $corruptions game-asset corruptions!"
+      )
       System.exit(2)
     }
   }

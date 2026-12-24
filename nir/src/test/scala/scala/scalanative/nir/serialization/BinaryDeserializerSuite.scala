@@ -284,7 +284,8 @@ class BinaryDeserializerSuite {
         Next.None
       ),
       Inst.Let(lCast1, Op.As(NodeArray, Val.Local(lCall, RefArray)), Next.None),
-      Inst.Let(lCast2, Op.As(OtherArray, Val.Local(lCall, RefArray)), Next.None),
+      Inst
+        .Let(lCast2, Op.As(OtherArray, Val.Local(lCall, RefArray)), Next.None),
       Inst.Ret(Val.Local(lCast1, NodeArray))
     )
 
@@ -395,8 +396,8 @@ class BinaryDeserializerSuite {
   }
 
   /** Build a genuine NIR revision-11 buffer (where `T.ClassOfVal` encodes a
-   *  `Globals` section offset rather than a `Types` section offset).
-   *  Prepending a `Defn.Class` for `Rt.ObjectArray.name` places
+   *  `Globals` section offset rather than a `Types` section offset). Prepending
+   *  a `Defn.Class` for `Rt.ObjectArray.name` places
    *  `Global.Top("scala.scalanative.runtime.ObjectArray")` at offset `0` in the
    *  `Globals` section, so replacing the `ClassOfVal` operand with LEB128 `0`
    *  and setting the header revision to `Versions.arrayTypesRevision - 1`
@@ -491,7 +492,9 @@ class BinaryDeserializerSuite {
     val recovered = deserializer
       .deserialize()
       .collectFirst { case d: Defn.Define => d }
-      .getOrElse(fail("Missing deserialized Defn.Define").asInstanceOf[Defn.Define])
+      .getOrElse(
+        fail("Missing deserialized Defn.Define").asInstanceOf[Defn.Define]
+      )
     assertEquals(
       Val.ClassOf(NodeArray),
       extractCallClassArg(recovered.insts, lCall)
