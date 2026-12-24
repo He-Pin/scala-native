@@ -416,7 +416,7 @@ void helix_scanSpecialEntrySTW(
                 bool sfsDirty = false;
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
                 sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
-                    curHandle, HELIX_SFV2_DIRTY_YOUNG);
+                    curHandle, HELIX_SF_DIRTY_YOUNG);
 #endif
                 if (!sfsDirty) {
                     if (outYoungSkipped != NULL) {
@@ -427,7 +427,7 @@ void helix_scanSpecialEntrySTW(
             } else {
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
                 (void)HelixStackFrame_ConsumeDirtyForHandle(
-                    curHandle, HELIX_SFV2_DIRTY_YOUNG);
+                    curHandle, HELIX_SF_DIRTY_YOUNG);
 #endif
             }
             bool scannedAny = false;
@@ -453,7 +453,7 @@ void helix_scanSpecialEntrySTW(
         if (isOldMarkSnapshot) {
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
             (void)HelixStackFrame_ConsumeDirtyForHandle(curHandle,
-                                                          HELIX_SFV2_DIRTY_OLD);
+                                                          HELIX_SF_DIRTY_OLD);
 #endif
             bool scannedAny = false;
             helix_scanObjectConservativeFieldsEx(
@@ -537,7 +537,7 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                         bool skipCleanYoung = false;
                         if (csetTag == HELIX_CSET_YOUNG) {
                             bool sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
-                                curHandle, HELIX_SFV2_DIRTY_YOUNG);
+                                curHandle, HELIX_SF_DIRTY_YOUNG);
                             if (entry.youngCleanHandle == curHandle &&
                                 !sfsDirty) {
                                 skipCleanYoung = true;

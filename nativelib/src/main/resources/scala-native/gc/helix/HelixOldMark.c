@@ -1114,7 +1114,7 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                         bool sfsDirty = false;
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
                         sfsDirty = HelixStackFrame_ConsumeDirtyForHandle(
-                            curHandle, HELIX_SFV2_DIRTY_OLD);
+                            curHandle, HELIX_SF_DIRTY_OLD);
 #endif
                         if (!sfsDirty) {
                             st->trace((void **)obj->fields, helix_noopScanRange,
@@ -1125,7 +1125,7 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
                     } else if (curHandle != NULL) {
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
                         (void)HelixStackFrame_ConsumeDirtyForHandle(
-                            curHandle, HELIX_SFV2_DIRTY_OLD);
+                            curHandle, HELIX_SF_DIRTY_OLD);
 #endif
                     }
                     SpecialScanCtx sctx = {

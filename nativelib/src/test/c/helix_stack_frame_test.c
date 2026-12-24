@@ -184,7 +184,7 @@ static void test_fail_closed_missing_inputs(void) {
                                               NULL, 0, 0, 0, CFI_ARCH_X86_64));
     SafepointFrameInfo info;
     assert(HelixStackFrame_Lookup(&st, 0x1000, &info) == SFS_LOOKUP_UNKNOWN);
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(!HelixStackFrame_WalkCarrierStackSTW(&st, 0x1000, 0x2000, 0x3000,
                                                   testSlotFn, testFallbackFn,
                                                   NULL, &res));
@@ -240,7 +240,7 @@ static void test_missing_eh_frame_falls_back(void) {
 
     TestWalkCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_WalkCarrierStackSTW(&st, 0x1010, (uintptr_t)stack,
                                                  (uintptr_t)(stack + sizeof(stack)),
                                                  testSlotFn, testFallbackFn,
@@ -354,7 +354,7 @@ static void test_c_transition_bridge_e2e(void) {
 
     TestWalkCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_WalkCarrierStackSTW(&st, pieSlide + 0x1010,
                                                  (uintptr_t)stack,
                                                  (uintptr_t)(stack + sizeof(stack)),
@@ -431,7 +431,7 @@ static void test_narrow_slot_rejected_fail_closed(void) {
     memset(stack, 0, sizeof(stack));
     TestWalkCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(!HelixStackFrame_WalkCarrierStackSTW(&st, 0x4010ULL,
                                                   (uintptr_t)stack,
                                                   (uintptr_t)(stack + sizeof(stack)),
@@ -493,7 +493,7 @@ typedef struct TestMockHandle {
     void *oldMarkScannedHandle;
 } TestMockHandle;
 
-static bool testMockChainVisitor(void *handle, HelixSfv2VisitSliceFn visitFn,
+static bool testMockChainVisitor(void *handle, HelixSfVisitSliceFn visitFn,
                                  void *ctx) {
     TestMockHandle *mh = (TestMockHandle *)handle;
     if (mh == NULL || visitFn == NULL) {
@@ -570,10 +570,10 @@ static void test_stage2_oneshot_dirty_clean_o1_skip(void) {
 
     /* Young GC #1: dirty -> must scan precisely and cache youngCleanHandle. */
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
     TestWalkCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_WalkOneshotSliceSTW(
         &st, (const StackFrameSlice *)sfs, 0U, 0U, testSlotFn, testFallbackFn,
         &wctx, &res));
@@ -587,15 +587,15 @@ static void test_stage2_oneshot_dirty_clean_o1_skip(void) {
 
     /* Young GC #2: clean -> O(1) skip (zero bytes scanned). */
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_YOUNG));
+                                                    HELIX_SF_DIRTY_YOUNG));
     assert(handle.youngCleanHandle == &handle);
 
     /* Old Init-Mark still sees DIRTY_OLD (independent from Young!). */
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_OLD));
+                                                   HELIX_SF_DIRTY_OLD));
     handle.oldMarkScannedHandle = &handle;
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_OLD));
+                                                    HELIX_SF_DIRTY_OLD));
     assert(handle.oldMarkScannedHandle == &handle);
 
     /* Resume + re-park at same handle -> both phases dirty again. */
@@ -604,13 +604,13 @@ static void test_stage2_oneshot_dirty_clean_o1_skip(void) {
         sfs, coroStack, switchFrameBytes, coroStack + sizeof(coroStack),
         (void *)0x1010ULL, NULL, 0U));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_YOUNG));
+                                                    HELIX_SF_DIRTY_YOUNG));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_OLD));
+                                                   HELIX_SF_DIRTY_OLD));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_OLD));
+                                                    HELIX_SF_DIRTY_OLD));
 
     scalanative_helix_oneshot_sfs_destroy(sfs);
     HelixStackFrame_RegisterOneshotChainVisitor(NULL);
@@ -631,13 +631,13 @@ static void test_stage2_cross_phase_dirty_isolation(void) {
         sfs, coroStack, 152, coroStack + sizeof(coroStack), (void *)0x1010ULL,
         NULL, 0U));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_YOUNG));
+                                                    HELIX_SF_DIRTY_YOUNG));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_OLD));
+                                                   HELIX_SF_DIRTY_OLD));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_OLD));
+                                                    HELIX_SF_DIRTY_OLD));
 
     /* Case B: Re-park at exact same handle; Old runs first -> must NOT hide
      * dirty state from Young. */
@@ -646,13 +646,13 @@ static void test_stage2_cross_phase_dirty_isolation(void) {
         sfs, coroStack, 152, coroStack + sizeof(coroStack), (void *)0x1010ULL,
         NULL, 0U));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_OLD));
+                                                   HELIX_SF_DIRTY_OLD));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_OLD));
+                                                    HELIX_SF_DIRTY_OLD));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&handle,
-                                                    HELIX_SFV2_DIRTY_YOUNG));
+                                                    HELIX_SF_DIRTY_YOUNG));
 
     scalanative_helix_oneshot_sfs_destroy(sfs);
     HelixStackFrame_RegisterOneshotChainVisitor(NULL);
@@ -676,9 +676,9 @@ static void test_stage2_multinode_chain_dirty(void) {
     TestMockHandle headNode = {sfsHead, NULL, NULL, NULL};
     /* Clean head node alone for Young. */
     assert(HelixStackFrame_ConsumeDirtyForHandle(&headNode,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&headNode,
-                                                    HELIX_SFV2_DIRTY_YOUNG));
+                                                    HELIX_SF_DIRTY_YOUNG));
 
     /* Attach dirty tail node: chain MUST report dirty for Young and then clean
      * after consumption, while leaving Old dirty on both nodes. */
@@ -688,17 +688,17 @@ static void test_stage2_multinode_chain_dirty(void) {
     TestMockHandle tailNode = {sfsTail, NULL, NULL, NULL};
     headNode.next = &tailNode;
     assert(HelixStackFrame_ConsumeDirtyForHandle(&headNode,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
     assert(!HelixStackFrame_ConsumeDirtyForHandle(&headNode,
-                                                    HELIX_SFV2_DIRTY_YOUNG));
+                                                    HELIX_SF_DIRTY_YOUNG));
     assert(HelixStackFrame_ConsumeDirtyForHandle(&headNode,
-                                                   HELIX_SFV2_DIRTY_OLD));
+                                                   HELIX_SF_DIRTY_OLD));
 
     /* A node with sfs == NULL in the chain must fail closed as dirty. */
     TestMockHandle missingSliceNode = {NULL, NULL, NULL, NULL};
     tailNode.next = &missingSliceNode;
     assert(HelixStackFrame_ConsumeDirtyForHandle(&headNode,
-                                                   HELIX_SFV2_DIRTY_YOUNG));
+                                                   HELIX_SF_DIRTY_YOUNG));
 
     scalanative_helix_oneshot_sfs_destroy(sfsHead);
     scalanative_helix_oneshot_sfs_destroy(sfsTail);
@@ -772,7 +772,7 @@ static void test_stage2_oneshot_guard_page_skip(void) {
     memset(&fctx, 0, sizeof(fctx));
     fctx.guardStart = (uintptr_t)guardPage;
     fctx.guardEnd = (uintptr_t)(guardPage + pg);
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_WalkOneshotSliceSTW(
         &st, sfs, (uintptr_t)guardPage, pg, testSlotFn,
         testGuardAwareFallbackFn, &fctx, &res));
@@ -829,7 +829,7 @@ static void test_stage2_oneshot_unpublished_and_narrow_fail_closed(void) {
     /* Unpublished slice must fail closed. */
     TestWalkCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(!HelixStackFrame_WalkOneshotSliceSTW(&st, sfs, 0U, 0U, testSlotFn,
                                                   testFallbackFn, &wctx, &res));
 
@@ -887,14 +887,14 @@ static void test_stage2_oneshot_10k_parked_vts_stress(void) {
     size_t pinned = 0;
     for (int i = 0; i < NUM_VTS; i++) {
         bool dirty = HelixStackFrame_ConsumeDirtyForHandle(
-            &handles[i], HELIX_SFV2_DIRTY_YOUNG);
+            &handles[i], HELIX_SF_DIRTY_YOUNG);
         if (!dirty && handles[i].youngCleanHandle == &handles[i]) {
             y1Skipped++;
             continue;
         }
         TestWalkCtx wctx;
         memset(&wctx, 0, sizeof(wctx));
-        HelixSfv2WalkResult res;
+        HelixSfWalkResult res;
         assert(HelixStackFrame_WalkOneshotSliceSTW(
             &st, (const StackFrameSlice *)handles[i].sfs, 0U, 0U, testSlotFn,
             testFallbackFn, &wctx, &res));
@@ -906,7 +906,7 @@ static void test_stage2_oneshot_10k_parked_vts_stress(void) {
         handles[i].youngCleanHandle = &handles[i];
         /* Init-Old-Mark consumes Old dirty independently and stamps handle. */
         assert(HelixStackFrame_ConsumeDirtyForHandle(&handles[i],
-                                                       HELIX_SFV2_DIRTY_OLD));
+                                                       HELIX_SF_DIRTY_OLD));
         handles[i].oldMarkScannedHandle = &handles[i];
         y1Walked++;
     }
@@ -916,7 +916,7 @@ static void test_stage2_oneshot_10k_parked_vts_stress(void) {
     int y2Walked = 0, y2Skipped = 0;
     for (int i = 0; i < NUM_VTS; i++) {
         bool dirty = HelixStackFrame_ConsumeDirtyForHandle(
-            &handles[i], HELIX_SFV2_DIRTY_YOUNG);
+            &handles[i], HELIX_SF_DIRTY_YOUNG);
         if (!dirty && handles[i].youngCleanHandle == &handles[i]) {
             y2Skipped++;
             continue;
@@ -929,7 +929,7 @@ static void test_stage2_oneshot_10k_parked_vts_stress(void) {
     int oldWalked = 0, oldSkipped = 0;
     for (int i = 0; i < NUM_VTS; i++) {
         bool dirty = HelixStackFrame_ConsumeDirtyForHandle(
-            &handles[i], HELIX_SFV2_DIRTY_OLD);
+            &handles[i], HELIX_SF_DIRTY_OLD);
         if (!dirty && handles[i].oldMarkScannedHandle == &handles[i]) {
             oldSkipped++;
             continue;
@@ -952,14 +952,14 @@ static void test_stage2_oneshot_10k_parked_vts_stress(void) {
     int y3Walked = 0, y3Skipped = 0;
     for (int i = 0; i < NUM_VTS; i++) {
         bool dirty = HelixStackFrame_ConsumeDirtyForHandle(
-            &handles[i], HELIX_SFV2_DIRTY_YOUNG);
+            &handles[i], HELIX_SF_DIRTY_YOUNG);
         if (!dirty && handles[i].youngCleanHandle == &handles[i]) {
             y3Skipped++;
             continue;
         }
         TestWalkCtx wctx;
         memset(&wctx, 0, sizeof(wctx));
-        HelixSfv2WalkResult res;
+        HelixSfWalkResult res;
         assert(HelixStackFrame_WalkOneshotSliceSTW(
             &st, (const StackFrameSlice *)handles[i].sfs, 0U, 0U, testSlotFn,
             testFallbackFn, &wctx, &res));
@@ -1076,7 +1076,7 @@ static void test_stage3_multishot_inline_reloc_and_csr_writeback(void) {
     /* Walk relocated BlobArray via Stage 3 bridge. */
     TestWalkCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_WalkMultishotSliceSTW(
         &st, moved, true, testSlotFn, testFallbackFn, &wctx, &res));
     assert(res.status == REFMAP_OK && res.framesWalked == 1U);
@@ -1316,7 +1316,7 @@ static void test_stage3_multishot_fail_closed(void) {
 
     /* Unpublished slice fails closed. */
     TestWalkCtx wctx;
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     memset(&wctx, 0, sizeof(wctx));
     assert(!HelixStackFrame_WalkMultishotSliceSTW(
         &st, (StackFrameSlice *)blob, false, testSlotFn, testFallbackFn, &wctx,
@@ -1575,7 +1575,7 @@ static void test_stage13_relocate_exact_and_dirty_invariants(void) {
 
     uint32_t flagsBefore = SFS_LOAD_ACQUIRE(&sfs.flags);
     Stage13FwdCtx fctx = {oldBase, delta, 0u};
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn,
                                             &fctx, &res));
     assert(res.status == REFMAP_OK);
@@ -1653,7 +1653,7 @@ static void test_stage13_relocate_derived_base_plus_offset(void) {
     StackFrameSlice_Publish(&sfs, fx.ip0, false, NULL, NULL);
 
     Stage13FwdCtx fctx = {oldBase, delta, 0u};
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn,
                                             &fctx, &res));
     assert(res.status == REFMAP_OK);
@@ -1714,7 +1714,7 @@ static void test_stage13_relocate_autopin_hazards_and_multiframe(void) {
     StackFrameSlice_Publish(&sfs, pcs[0], false, NULL, NULL);
 
     Stage13FwdCtx fctx = {oldBase, delta, 0u};
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     assert(!HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn,
                                              &fctx, &res));
     assert(res.status == SFS_ERR_PINNED);
@@ -2059,7 +2059,7 @@ static void test_step2_oneshot_strip_c_shim_frames(void) {
     StackFrameSlice_Publish(&sfs, outIp, false, NULL, NULL);
 
     Stage13FwdCtx fctx = {oldBase, delta, 0u};
-    HelixSfv2WalkResult wres;
+    HelixSfWalkResult wres;
     assert(HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn, &fctx,
                                             &wres));
     assert(wres.status == REFMAP_OK);
@@ -2236,7 +2236,7 @@ static void test_step2_multishot_strip_c_shim_and_resume_rewind(void) {
 
     const uintptr_t delta = 0x10000000ULL;
     Stage13FwdCtx msFctx = {oldBase, delta, 0u};
-    HelixSfv2WalkResult msWres;
+    HelixSfWalkResult msWres;
     assert(HelixStackFrame_RelocateSliceSTW(&msSt, sfs, stage13ForwardFn,
                                             &msFctx, &msWres));
     assert(msWres.status == REFMAP_OK);
@@ -2357,7 +2357,7 @@ static void test_step2_pre_cset_validate_relocatable(void) {
 static StackFrameSlice *g_step2WaitingSlices[2];
 static size_t g_step2WaitingCount = 0u;
 
-static bool step2WaitingVisitor(HelixSfv2VisitSliceFn visitFn, void *ctx) {
+static bool step2WaitingVisitor(HelixSfVisitSliceFn visitFn, void *ctx) {
     for (size_t i = 0; i < g_step2WaitingCount; ++i) {
         if (!visitFn(g_step2WaitingSlices[i], ctx)) {
             return false;

@@ -6,7 +6,7 @@ extern void scalanative_helix_scan_suspended_stack_roots(
     void *head, void (*scan)(void *ctx, void *low, void *high), void *ctx);
 #if defined(SCALANATIVE_HELIX_STACKFRAME) && !defined(_WIN32) && \
     (defined(__x86_64__) || defined(__aarch64__))
-#define HELIX_ONESHOT_SFV2 1
+#define HELIX_ONESHOT_SF 1
 #include <stdbool.h>
 #include <stddef.h>
 extern void scalanative_helix_oneshot_register_chain_visitor(
@@ -195,7 +195,7 @@ typedef struct StackSlot {
     void *captured;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     void *sfs;
 #endif
 #endif
@@ -226,7 +226,7 @@ typedef struct SuspendedStack {
     StackSlot *slot;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     void *sfs;
 #endif
 #endif
@@ -249,7 +249,7 @@ struct Coroutine {
     void *sp;                // saved by the switch while parked
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     void *helixStackRoots;
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     void *sfs;
     uint16_t sfsCsrAddrMask;
     uintptr_t sfsCsrSaveAddrs[16];
@@ -633,7 +633,7 @@ static bool ps_oneshot_scan(StackFrameSlice *sfs, void *guardPage,
 }
 #endif
 
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
 static bool helixVisitSuspendedStackChain(void *handle,
                                           bool (*visitFn)(void *sfs, void *ctx),
                                           void *ctx) {
@@ -682,7 +682,7 @@ static void scanWaitingStacks(void *data, GC_ScanRangeFn *scan, void *ctx) {
         void *top =
             atomic_load_explicit(&slot->waitingTop, memory_order_relaxed);
         if (top != NULL) {
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
             if (!(slot->sfs != NULL && scan != NULL && ctx != NULL &&
                   scalanative_helix_oneshot_sfs_scan(
                       slot->sfs, top, slot->bottom, slot->guardPage,
@@ -714,7 +714,7 @@ static void scanCapturedStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
         return;
     atomic_store(&stacks->slot->markedIn, scalanative_GC_mark_cycle());
     for (SuspendedStack *it = stacks; it != NULL; it = it->next) {
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
         if (!(it->sfs != NULL && scan != NULL && ctx != NULL &&
               scalanative_helix_oneshot_sfs_scan(
                   it->sfs, it->top, it->bottom, it->guardPage,
@@ -746,7 +746,7 @@ static void scanAnchoredStacks(void **fields, GC_ScanRangeFn *scan, void *ctx) {
     atomic_store(&slot->markedIn, scalanative_GC_mark_cycle());
     // The first stack; a SuspendedStack is the start of its coroutine.
     for (SuspendedStack *it = slot->captured; it != NULL; it = it->next) {
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
         if (!(it->sfs != NULL && scan != NULL && ctx != NULL &&
               scalanative_helix_oneshot_sfs_scan(
                   it->sfs, it->top, it->bottom, it->guardPage,
@@ -793,7 +793,7 @@ static StackSlot *acquireSlot(void) {
 
 static void releaseSlot(StackSlot *slot) {
     lock(&slotsLock);
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     slot->sfs = NULL;
 #endif
     slot->bottom = freeSlots;
@@ -910,7 +910,7 @@ static Coroutine *mapCoroutine(void) {
                                       .size = usable,
                                       .maxSize = usable};
     coroutine->slot = acquireSlot();
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     scalanative_helix_oneshot_register_chain_visitor(
         helixVisitSuspendedStackChain);
     scalanative_helix_oneshot_register_waiting_visitor(
@@ -924,7 +924,7 @@ static Coroutine *mapCoroutine(void) {
 }
 
 static void unmapCoroutine(Coroutine *coroutine) {
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     scalanative_helix_oneshot_sfs_destroy(coroutine->sfs);
     coroutine->sfs = NULL;
 #elif defined(PRECISE_STACK_ONESHOT)
@@ -1583,7 +1583,7 @@ static void addRoots(Coroutine *coroutine) {
     slot->guardPage = guardPage;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     slot->helixStackRoots = coroutine->helixStackRoots;
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     void *parkedSfs = NULL;
     coroutine->sfsCsrAddrMask = 0U;
     if (coroutine->sfs != NULL && coroutine->state != THREAD &&
@@ -1632,7 +1632,7 @@ static void clearWaitingSlot(Coroutine *coroutine) {
                           memory_order_relaxed);
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
     coroutine->slot->helixStackRoots = NULL;
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     coroutine->slot->sfs = NULL;
 #endif
 #endif
@@ -1640,7 +1640,7 @@ static void clearWaitingSlot(Coroutine *coroutine) {
 
 static void removeRoots(Coroutine *coroutine) {
     clearWaitingSlot(coroutine);
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
     scalanative_helix_oneshot_sfs_resume_ex(
         coroutine->sfs, coroutine->sfsCsrAddrMask, coroutine->sfsCsrSaveAddrs,
         coroutine->sfsOrigCsrVals);
@@ -1970,7 +1970,7 @@ void *scalanative_continuation_oneshot_captured(Continuation *continuation,
         it->captured.slot = top->slot;
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
         it->captured.helixStackRoots = it->helixStackRoots;
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
         it->captured.sfs = it->sfs;
 #endif
 #endif
@@ -2004,7 +2004,7 @@ void *scalanative_continuation_oneshot_resume(void **stacks, void *arg) {
     atomic_store(&top->slot->capture, 0);
     atomic_fetch_sub(&capturedCount, 1);
     FOREACH_CAPTURED(it, top) {
-#if defined(HELIX_ONESHOT_SFV2)
+#if defined(HELIX_ONESHOT_SF)
         scalanative_helix_oneshot_sfs_resume_ex(
             it->sfs, it->sfsCsrAddrMask, it->sfsCsrSaveAddrs,
             it->sfsOrigCsrVals);

@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 /* Callback used for exact direct and derived slots discovered during a walk. */
-typedef void (*HelixSfv2SlotFn)(void **slot, bool isDerived, void **baseSlot,
+typedef void (*HelixSfSlotFn)(void **slot, bool isDerived, void **baseSlot,
                                 void *ctx);
 
 /* Forwarding callback used by REFMAP_WALK_RELOCATE: given the current managed
@@ -37,7 +37,7 @@ typedef void *(*HelixSfForwardFn)(void *obj, void *ctx);
  * and SFS_LOOKUP_UNKNOWN tails. Must be read-only on active carrier stacks and
  * return 0 on success (non-zero aborts the walk and triggers fail-closed
  * conservative scan of the remaining stack range). */
-typedef int (*HelixSfv2FallbackFn)(uintptr_t curSp, uint32_t remainingBytes,
+typedef int (*HelixSfFallbackFn)(uintptr_t curSp, uint32_t remainingBytes,
                                    uintptr_t curIP, void *ctx);
 
 typedef struct HelixStackFrameState {
@@ -51,13 +51,13 @@ typedef struct HelixStackFrameState {
     bool initialized;
 } HelixStackFrameState;
 
-typedef struct HelixSfv2WalkResult {
+typedef struct HelixSfWalkResult {
     int status;
     uint32_t framesWalked;
     uint32_t slotsVisited;
     uint32_t fallbackFrames;
     bool fellBack;
-} HelixSfv2WalkResult;
+} HelixSfWalkResult;
 
 /* Load `.llvm_stackmaps` and `.eh_frame` from the running executable image
  * (ELF on Linux/BSD, Mach-O on macOS). Fail-closed: if `.llvm_stackmaps` is
@@ -91,10 +91,10 @@ void HelixStackFrame_Destroy(HelixStackFrameState *st);
 bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
                                            uintptr_t curIP, uintptr_t curSp,
                                            uintptr_t stackEnd,
-                                           HelixSfv2SlotFn slotFn,
-                                           HelixSfv2FallbackFn fallbackFn,
+                                           HelixSfSlotFn slotFn,
+                                           HelixSfFallbackFn fallbackFn,
                                            void *ctx,
-                                           HelixSfv2WalkResult *outResult);
+                                           HelixSfWalkResult *outResult);
 
 /* Lookup a single runtime IP (PAC/TBI-stripped, PIE slide subtracted) against
  * the Stage 1 StackMap + CfiCsr transition bridge. */
@@ -108,27 +108,27 @@ StackFrameLookupStatus HelixStackFrame_Lookup(
 #define HELIX_SFS_FLAG_DIRTY_YOUNG ((uint32_t)0x20U)
 #define HELIX_SFS_FLAG_DIRTY_OLD   ((uint32_t)0x40U)
 
-typedef enum HelixSfv2DirtyPhase {
-    HELIX_SFV2_DIRTY_YOUNG = 0,
-    HELIX_SFV2_DIRTY_OLD   = 1
-} HelixSfv2DirtyPhase;
+typedef enum HelixSfDirtyPhase {
+    HELIX_SF_DIRTY_YOUNG = 0,
+    HELIX_SF_DIRTY_OLD   = 1
+} HelixSfDirtyPhase;
 
 /* Optional chain visitor registered by delimcc_oneshot.c to inspect every
  * SuspendedStack node in a chain (ss->next) without coupling gc/helix to
  * private delimcc struct layouts. Returns true if any node is dirty or lacks
  * a valid slice. */
-typedef bool (*HelixSfv2VisitSliceFn)(void *sfs, void *ctx);
-typedef bool (*HelixSfv2VisitHandleChainFn)(void *suspendedStackHandle,
-                                            HelixSfv2VisitSliceFn visitFn,
+typedef bool (*HelixSfVisitSliceFn)(void *sfs, void *ctx);
+typedef bool (*HelixSfVisitHandleChainFn)(void *suspendedStackHandle,
+                                            HelixSfVisitSliceFn visitFn,
                                             void *ctx);
-typedef bool (*HelixStackFrameVisitWaitingFn)(HelixSfv2VisitSliceFn visitFn,
+typedef bool (*HelixStackFrameVisitWaitingFn)(HelixSfVisitSliceFn visitFn,
                                         void *ctx);
 
 void HelixStackFrame_RegisterOneshotChainVisitor(
-    HelixSfv2VisitHandleChainFn fn);
+    HelixSfVisitHandleChainFn fn);
 void HelixStackFrame_RegisterOneshotWaitingVisitor(
     HelixStackFrameVisitWaitingFn fn);
-bool HelixStackFrame_VisitWaitingStacks(HelixSfv2VisitSliceFn visitFn,
+bool HelixStackFrame_VisitWaitingStacks(HelixSfVisitSliceFn visitFn,
                                         void *ctx);
 void HelixStackFrame_SetActiveState(const HelixStackFrameState *st);
 const HelixStackFrameState *HelixStackFrame_GetActiveState(void);
@@ -138,13 +138,13 @@ const HelixStackFrameState *HelixStackFrame_GetActiveState(void);
  * registered or when every node in the chain has a valid slice that is clean
  * for `phase`. Returns true if any node is dirty for `phase` or lacks a slice. */
 bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
-                                             HelixSfv2DirtyPhase phase);
+                                             HelixSfDirtyPhase phase);
 
 /* Invoke `visitFn(sfs, ctx)` across every node in `suspendedStackHandle` via
  * the registered oneshot chain visitor. Returns false when no visitor is
  * registered or `suspendedStackHandle` is NULL. */
 bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
-                                       HelixSfv2VisitSliceFn visitFn,
+                                       HelixSfVisitSliceFn visitFn,
                                        void *ctx);
 
 /* Walk a parked one-shot coroutine StackFrameSlice in STW (read-only) with
@@ -153,13 +153,13 @@ bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
  * encounters unsupported narrow locations, or returns a non-OK status. */
 bool HelixStackFrame_WalkOneshotSliceSTW(
     const HelixStackFrameState *st, const StackFrameSlice *slice,
-    uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,
-    HelixSfv2FallbackFn fallbackFn, void *ctx, HelixSfv2WalkResult *outResult);
+    uintptr_t guardPageAddr, size_t guardPageSize, HelixSfSlotFn slotFn,
+    HelixSfFallbackFn fallbackFn, void *ctx, HelixSfWalkResult *outResult);
 
 /* Thin C hooks exported to delimcc_oneshot.c (no extra include paths needed in
  * delimcc_oneshot.c). */
 void scalanative_helix_oneshot_register_chain_visitor(
-    HelixSfv2VisitHandleChainFn fn);
+    HelixSfVisitHandleChainFn fn);
 void scalanative_helix_oneshot_register_waiting_visitor(
     HelixStackFrameVisitWaitingFn fn);
 void *scalanative_helix_oneshot_sfs_create(void);
@@ -191,8 +191,8 @@ void scalanative_helix_oneshot_sfs_resume_ex(void *sfs, uint16_t csrAddrMask,
  * active resume-copy guard (SFS_ERR_BUSY). */
 bool HelixStackFrame_WalkMultishotSliceSTW(
     const HelixStackFrameState *st, StackFrameSlice *slice, bool relocate,
-    HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
-    HelixSfv2WalkResult *outResult);
+    HelixSfSlotFn slotFn, HelixSfFallbackFn fallbackFn, void *ctx,
+    HelixSfWalkResult *outResult);
 
 /* Relocate all exact direct (and derived base+offset) slots in a parked Helix
  * StackFrameSlice using REFMAP_WALK_RELOCATE with fail-closed auto-pinning.
@@ -203,7 +203,7 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
  * and HELIX_SFS_FLAG_DIRTY_OLD untouched. */
 bool HelixStackFrame_RelocateSliceSTW(
     const HelixStackFrameState *st, StackFrameSlice *slice,
-    HelixSfForwardFn forwardFn, void *ctx, HelixSfv2WalkResult *outResult);
+    HelixSfForwardFn forwardFn, void *ctx, HelixSfWalkResult *outResult);
 
 /* Thin C hooks exported to delimcc_multishot.c (zero extra -I paths needed).
  * All CSR byte offsets match delimcc/setjmp.S for x86_64 SysV and AArch64
@@ -223,15 +223,15 @@ void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs);
 /* Optional BlobArray resolver registered by delimcc_multishot.c so gc/helix
  * can locate an inline StackFrameSlice inside a multi-shot Continuation
  * BlobArray without coupling to private delimcc struct layouts. */
-typedef void *(*HelixSfv2ResolveBlobFn)(const void *blobPayload,
+typedef void *(*HelixSfResolveBlobFn)(const void *blobPayload,
                                         size_t byteLength);
 
 void HelixStackFrame_RegisterMultishotBlobResolver(
-    HelixSfv2ResolveBlobFn fn);
+    HelixSfResolveBlobFn fn);
 void *HelixStackFrame_ResolveMultishotSliceForBlob(const void *blobPayload,
                                                      size_t byteLength);
 void scalanative_helix_multishot_register_blob_resolver(
-    HelixSfv2ResolveBlobFn fn);
+    HelixSfResolveBlobFn fn);
 
 /* Implemented in HelixRoots.c: scan a multi-shot inline StackFrameSlice with
  * snapshot rollback for non-relocating precise scans and SpecialScanCtx

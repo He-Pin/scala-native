@@ -3,7 +3,7 @@
 extern void scalanative_helix_on_stack_switch(void);
 #endif
 #if defined(SCALANATIVE_GC_HELIX) && defined(SCALANATIVE_HELIX_STACKFRAME) &&     !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX) &&                             (defined(__x86_64__) || defined(__aarch64__))
-#define HELIX_MULTISHOT_SFV2 1
+#define HELIX_MULTISHOT_SF 1
 #include <stddef.h>
 #include <stdbool.h>
 extern size_t scalanative_helix_multishot_sfs_payload_offset(void);
@@ -34,7 +34,7 @@ extern void scalanative_helix_multishot_register_blob_resolver(
 #else
 #include "gc/immix/ImmixPreciseStack.h"
 #endif
-/* Shares the gc/shared/stackslice inline-header magic with HELIX_MULTISHOT_SFV2. */
+/* Shares the gc/shared/stackslice inline-header magic with HELIX_MULTISHOT_SF. */
 #define SN_MS_SFS_MAGIC ((uint64_t)0x484C585346535632ULL) /* "HLXSFSV2" */
 #if defined(__x86_64__)
 #define PS_MS_JMPBUF_SIZE ((size_t)72U)
@@ -369,7 +369,7 @@ int scalanative_continuation_in_boundary(void) {
     return handlers_load() != NULL;
 }
 
-#ifdef HELIX_MULTISHOT_SFV2
+#ifdef HELIX_MULTISHOT_SF
 static void *helix_multishot_resolve_blob(const void *blob_payload,
                                           size_t byte_length);
 #elif defined(PRECISE_STACK_MULTISHOT)
@@ -384,7 +384,7 @@ void scalanative_continuation_multishot_init(ContinuationAllocFn *alloc_f) {
 
     continuation_alloc_fn = alloc_f;
     atomic_init(&label_count, 0);
-#ifdef HELIX_MULTISHOT_SFV2
+#ifdef HELIX_MULTISHOT_SF
     scalanative_helix_multishot_register_blob_resolver(
         helix_multishot_resolve_blob);
 #elif defined(PRECISE_STACK_MULTISHOT)
@@ -459,7 +459,7 @@ struct Continuation {
      * heap_stack_fragment via continuation_alloc_fn (non-moving GC). */
     void *alloc_arg;
 
-#if defined(HELIX_MULTISHOT_SFV2) || defined(PRECISE_STACK_MULTISHOT)
+#if defined(HELIX_MULTISHOT_SF) || defined(PRECISE_STACK_MULTISHOT)
     /* Magic tag plus byte offsets from `continuation` for inline
      * SFS_FLAG_INLINE_PAYLOAD header and copied stack payload inside the
      * movable BlobArray. Zero when inactive (falls back to `stack[]`). */
@@ -471,7 +471,7 @@ struct Continuation {
     char stack[];
 };
 
-#ifdef HELIX_MULTISHOT_SFV2
+#ifdef HELIX_MULTISHOT_SF
 static inline void *continuation_sfs_ptr(const Continuation *c) {
     return (c->helix_sfs_offset != 0U)
                ? (void *)((uintptr_t)c + c->helix_sfs_offset)
@@ -781,7 +781,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     }
     ptrdiff_t stack_size = (ptrdiff_t)(stack_btm_addr - stack_top_addr);
     // set up the continuation
-#ifdef HELIX_MULTISHOT_SFV2
+#ifdef HELIX_MULTISHOT_SF
     size_t sfs_hdr_offset = (offsetof(Continuation, stack) + 15U) & ~(size_t)15U;
     size_t sfs_pay_rel = scalanative_helix_multishot_sfs_payload_offset();
     size_t sfs_buf_size =
@@ -826,7 +826,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
     continuation->heap_stack_fragment = NULL;
     continuation->heap_fragment_alloc_size = 0;
     continuation->alloc_arg = (void *)suspend_alloc_arg;
-#if defined(HELIX_MULTISHOT_SFV2) || defined(PRECISE_STACK_MULTISHOT)
+#if defined(HELIX_MULTISHOT_SF) || defined(PRECISE_STACK_MULTISHOT)
     memcpy(continuation_payload_ptr(continuation), continuation->stack_top,
            continuation->size);
 #else
@@ -839,7 +839,7 @@ void *scalanative_continuation_multishot_suspend(ContinuationBoundaryLabel b,
 
     // we will be back...
     if (_lh_setjmp(continuation->buf) == 0) {
-#ifdef HELIX_MULTISHOT_SFV2
+#ifdef HELIX_MULTISHOT_SF
         if (sfs_buf_size != 0U) {
             void *ms_sfs = (void *)((uintptr_t)continuation + sfs_hdr_offset);
             if (scalanative_helix_multishot_sfs_capture(
@@ -1223,7 +1223,7 @@ void __continuation_resume_impl(void *tail, Continuation *continuation,
     // copy and fix the remaining information in the continuation
     new_return_slot = (void **)fixed_addr_clamped(continuation->return_slot);
     // install the memory
-#ifdef HELIX_MULTISHOT_SFV2
+#ifdef HELIX_MULTISHOT_SF
     {
         const void *src_payload = continuation_payload_ptr(continuation);
         void *ms_sfs = continuation_sfs_ptr(continuation);

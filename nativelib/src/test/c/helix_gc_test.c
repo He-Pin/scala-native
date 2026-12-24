@@ -14257,7 +14257,7 @@ static void *g_stage14BlobTargetPayload = NULL;
 static StackFrameSlice *g_stage14BlobTargetSlice = NULL;
 
 static bool stage14MockChainVisitor(void *handle,
-                                    HelixSfv2VisitSliceFn visitFn,
+                                    HelixSfVisitSliceFn visitFn,
                                     void *ctx) {
     g_stage14VisitorCalls++;
     Stage14MockHandle *h = (Stage14MockHandle *)handle;
@@ -14379,7 +14379,7 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
         HelixObject_LoadHeaderAcquire((Object *)youngObj)));
 
     /* Relocate the parked slice using the real Helix forwarding lookup. */
-    HelixSfv2WalkResult res;
+    HelixSfWalkResult res;
     size_t fwdCount = 0;
     bool ok = HelixRoots_RelocateStackFrameSliceWithStateSTW(
         &helixHeap, &st, &sfs, HELIX_CSET_YOUNG, &res, &fwdCount);
@@ -14577,7 +14577,7 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
                                   HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
     atomic_store_explicit(&helixHeap.phase, savedPhaseDb12, memory_order_relaxed);
 
-    /* 6. Swap mock HelixStackFrameState into g_sfv2State to exercise the REAL
+    /* 6. Swap mock HelixStackFrameState into g_sfState to exercise the REAL
      *    helix_updateAndPruneSpecialObjectsSTW and HelixRoots_RelocateOneshotChainSTW. */
     HelixStackFrameState prevSfState;
     bool prevSfEnabled = false;

@@ -92,7 +92,7 @@ private[scalanative] object NativeLib {
         .compile(projConfig, analysis, path, configChanged, fileOptions)
         .transform(Success(_))
     }
-    val sfv2Compilations = overrideSfsDir match {
+    val sfCompilations = overrideSfsDir match {
       case Some(sfsDir) =>
         val sfsObjDir = destPath.resolve("helix-stackframe")
         Files.createDirectories(sfsObjDir)
@@ -105,7 +105,7 @@ private[scalanative] object NativeLib {
         }
       case None => Nil
     }
-    val compilations = libCompilations ++ sfv2Compilations
+    val compilations = libCompilations ++ sfCompilations
     Future.sequence(compilations).map { results =>
       val objects = results.map(_.get)
       if (configChanged) IO.write(configHashPath, configHash)

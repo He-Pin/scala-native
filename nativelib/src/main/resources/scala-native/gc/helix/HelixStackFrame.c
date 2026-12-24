@@ -20,7 +20,7 @@
 #include <sched.h>
 #endif
 
-static _Atomic(HelixSfv2VisitHandleChainFn) g_oneshotChainVisitor;
+static _Atomic(HelixSfVisitHandleChainFn) g_oneshotChainVisitor;
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert((SFS_STATE_MASK & SFS_FLAG_IMMUTABLE) == 0U &&
                    (SFS_STATE_MASK & SFS_FLAG_DIRTY) == 0U &&
@@ -63,7 +63,7 @@ _Static_assert((SFS_FLAG_UNPINNED_SCAN & HELIX_MS_COPY_MASK) == 0U,
 #endif
 
 static _Atomic(HelixStackFrameVisitWaitingFn) g_oneshotWaitingVisitor;
-static _Atomic(HelixSfv2ResolveBlobFn) g_multishotBlobResolver;
+static _Atomic(HelixSfResolveBlobFn) g_multishotBlobResolver;
 static _Atomic(const HelixStackFrameState *) g_activeStackFrameState;
 
 void HelixStackFrame_SetActiveState(const HelixStackFrameState *st) {
@@ -233,7 +233,7 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
 extern const uint8_t __start___llvm_stackmaps[] __attribute__((weak));
 extern const uint8_t __stop___llvm_stackmaps[] __attribute__((weak));
 
-static int helixSfv2PhdrCb(struct dl_phdr_info *info, size_t size, void *data) {
+static int helixSfPhdrCb(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     uintptr_t *outBias = (uintptr_t *)data;
     if (info->dlpi_name == NULL || info->dlpi_name[0] == '\0') {
@@ -243,9 +243,9 @@ static int helixSfv2PhdrCb(struct dl_phdr_info *info, size_t size, void *data) {
     return 0;
 }
 
-static uintptr_t helixSfv2QuerySlide(void) {
+static uintptr_t helixSfQuerySlide(void) {
     uintptr_t bias = 0;
-    dl_iterate_phdr(helixSfv2PhdrCb, &bias);
+    dl_iterate_phdr(helixSfPhdrCb, &bias);
     return bias;
 }
 
@@ -256,7 +256,7 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
     memset(st, 0, sizeof(*st));
     st->initialized = true;
 
-    uintptr_t slide = helixSfv2QuerySlide();
+    uintptr_t slide = helixSfQuerySlide();
     const uint8_t *smLinkerData = NULL;
     size_t smLinkerSize = 0;
     if (__start___llvm_stackmaps != NULL && __stop___llvm_stackmaps != NULL &&
@@ -392,21 +392,21 @@ bool HelixStackFrame_LoadSelf(HelixStackFrameState *st) {
 
 #endif
 
-typedef struct HelixSfv2WalkCtx {
-    HelixSfv2SlotFn slotFn;
-    HelixSfv2FallbackFn fallbackFn;
+typedef struct HelixSfWalkCtx {
+    HelixSfSlotFn slotFn;
+    HelixSfFallbackFn fallbackFn;
     void *userCtx;
     uint32_t slotsVisited;
     uint32_t fallbackFrames;
     bool fellBack;
     bool sawUnsupportedNarrow;
-} HelixSfv2WalkCtx;
+} HelixSfWalkCtx;
 
-static void helixSfv2SlotAdapter(void *slotPtr, int32_t location,
+static void helixSfSlotAdapter(void *slotPtr, int32_t location,
                                  bool isNarrow, bool isReg, void *rawCtx) {
     (void)location;
     (void)isReg;
-    HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+    HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
     if (isNarrow) {
         /* Fail closed: HelixStatepoint expects full-width 64-bit slots. */
         wctx->sawUnsupportedNarrow = true;
@@ -418,27 +418,27 @@ static void helixSfv2SlotAdapter(void *slotPtr, int32_t location,
     }
 }
 
-static void helixSfv2RejectNarrowOnlyAdapter(void *slotPtr, int32_t location,
+static void helixSfRejectNarrowOnlyAdapter(void *slotPtr, int32_t location,
                                              bool isNarrow, bool isReg,
                                              void *rawCtx) {
     (void)slotPtr;
     (void)location;
     (void)isReg;
     if (isNarrow) {
-        HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+        HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
         wctx->sawUnsupportedNarrow = true;
     }
 }
 
-static void helixSfv2BatchAdapter(void **const *slotPtrs, size_t count,
+static void helixSfBatchAdapter(void **const *slotPtrs, size_t count,
                                   bool isNarrow, void *rawCtx) {
-    HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+    HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
     if (isNarrow) {
         /* Fail closed: HelixStatepoint expects full-width 64-bit slots. */
         wctx->sawUnsupportedNarrow = true;
         return;
     }
-    HelixSfv2SlotFn slotFn = wctx->slotFn;
+    HelixSfSlotFn slotFn = wctx->slotFn;
     void *userCtx = wctx->userCtx;
     uint32_t visited = 0U;
     for (size_t i = 0U; i < count; ++i) {
@@ -451,19 +451,19 @@ static void helixSfv2BatchAdapter(void **const *slotPtrs, size_t count,
     wctx->slotsVisited += visited;
 }
 
-static void helixSfv2RejectNarrowOnlyBatchAdapter(void **const *slotPtrs,
+static void helixSfRejectNarrowOnlyBatchAdapter(void **const *slotPtrs,
                                                     size_t count,
                                                     bool isNarrow,
                                                     void *rawCtx) {
     (void)slotPtrs;
     (void)count;
     if (isNarrow) {
-        HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+        HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
         wctx->sawUnsupportedNarrow = true;
     }
 }
 
-static void helixSfv2DerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
+static void helixSfDerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
                                     int32_t derivedLocation, bool derivedIsReg,
                                     int32_t baseLocation, bool baseIsReg,
                                     void *rawCtx) {
@@ -471,7 +471,7 @@ static void helixSfv2DerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
     (void)derivedIsReg;
     (void)baseLocation;
     (void)baseIsReg;
-    HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+    HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
     if (wctx->slotFn != NULL && derivedSlotPtr != NULL) {
         wctx->slotFn((void **)derivedSlotPtr, true, (void **)baseSlotPtr,
                      wctx->userCtx);
@@ -479,9 +479,9 @@ static void helixSfv2DerivedAdapter(void *derivedSlotPtr, void *baseSlotPtr,
     }
 }
 
-static int helixSfv2FallbackAdapter(uintptr_t curSp, uint32_t remainingBytes,
+static int helixSfFallbackAdapter(uintptr_t curSp, uint32_t remainingBytes,
                                     uintptr_t curIP, void *rawCtx) {
-    HelixSfv2WalkCtx *wctx = (HelixSfv2WalkCtx *)rawCtx;
+    HelixSfWalkCtx *wctx = (HelixSfWalkCtx *)rawCtx;
     wctx->fallbackFrames++;
     wctx->fellBack = true;
     if (wctx->fallbackFn == NULL) {
@@ -493,10 +493,10 @@ static int helixSfv2FallbackAdapter(uintptr_t curSp, uint32_t remainingBytes,
 bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
                                            uintptr_t curIP, uintptr_t curSp,
                                            uintptr_t stackEnd,
-                                           HelixSfv2SlotFn slotFn,
-                                           HelixSfv2FallbackFn fallbackFn,
+                                           HelixSfSlotFn slotFn,
+                                           HelixSfFallbackFn fallbackFn,
                                            void *ctx,
-                                           HelixSfv2WalkResult *outResult) {
+                                           HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }
@@ -513,7 +513,7 @@ bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
     StackFrameSlice_Init(&slice, curSp, (uint32_t)spanBytes, 0U, NULL);
     StackFrameSlice_Publish(&slice, SFS_StripCodePtr(curIP), false, NULL, NULL);
 
-    HelixSfv2WalkCtx wctx;
+    HelixSfWalkCtx wctx;
     wctx.slotFn = slotFn;
     wctx.fallbackFn = fallbackFn;
     wctx.userCtx = ctx;
@@ -527,13 +527,13 @@ bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
      * live frames. Helix STW relocation runs in a separate Phase 2 after all
      * threads and C-transition fallbackFn scans have finalized cycle pins. */
     ReferenceMapSlotBatchVisitor batchVis =
-        (slotFn != NULL) ? helixSfv2BatchAdapter
-                         : helixSfv2RejectNarrowOnlyBatchAdapter;
+        (slotFn != NULL) ? helixSfBatchAdapter
+                         : helixSfRejectNarrowOnlyBatchAdapter;
     ReferenceMapDerivedObserver derVis =
-        (slotFn != NULL) ? helixSfv2DerivedAdapter : NULL;
+        (slotFn != NULL) ? helixSfDerivedAdapter : NULL;
     int rc = StackFrameSlice_ScanChainSTWBatch(
         &slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
-        (void *)&st->smIndex, helixSfv2FallbackAdapter, &wctx,
+        (void *)&st->smIndex, helixSfFallbackAdapter, &wctx,
         batchVis, NULL, derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
@@ -551,7 +551,7 @@ bool HelixStackFrame_WalkCarrierStackSTW(const HelixStackFrameState *st,
 }
 
 void HelixStackFrame_RegisterOneshotChainVisitor(
-    HelixSfv2VisitHandleChainFn fn) {
+    HelixSfVisitHandleChainFn fn) {
     if (atomic_load_explicit(&g_oneshotChainVisitor, memory_order_relaxed) !=
         fn) {
         atomic_store_explicit(&g_oneshotChainVisitor, fn, memory_order_release);
@@ -567,7 +567,7 @@ void HelixStackFrame_RegisterOneshotWaitingVisitor(
     }
 }
 
-bool HelixStackFrame_VisitWaitingStacks(HelixSfv2VisitSliceFn visitFn,
+bool HelixStackFrame_VisitWaitingStacks(HelixSfVisitSliceFn visitFn,
                                         void *ctx) {
     if (visitFn == NULL) {
         return false;
@@ -596,28 +596,28 @@ static bool consumeSlicePhaseDirty(void *sfs, void *rawPhaseBit) {
 }
 
 bool HelixStackFrame_ConsumeDirtyForHandle(void *suspendedStackHandle,
-                                             HelixSfv2DirtyPhase phase) {
+                                             HelixSfDirtyPhase phase) {
     if (suspendedStackHandle == NULL) {
         return false;
     }
-    HelixSfv2VisitHandleChainFn visitor =
+    HelixSfVisitHandleChainFn visitor =
         atomic_load_explicit(&g_oneshotChainVisitor, memory_order_acquire);
     if (visitor == NULL) {
         return false;
     }
-    uint32_t phaseBit = (phase == HELIX_SFV2_DIRTY_OLD)
+    uint32_t phaseBit = (phase == HELIX_SF_DIRTY_OLD)
                             ? HELIX_SFS_FLAG_DIRTY_OLD
                             : HELIX_SFS_FLAG_DIRTY_YOUNG;
     return visitor(suspendedStackHandle, consumeSlicePhaseDirty, &phaseBit);
 }
 
 bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
-                                       HelixSfv2VisitSliceFn visitFn,
+                                       HelixSfVisitSliceFn visitFn,
                                        void *ctx) {
     if (suspendedStackHandle == NULL || visitFn == NULL) {
         return false;
     }
-    HelixSfv2VisitHandleChainFn visitor =
+    HelixSfVisitHandleChainFn visitor =
         atomic_load_explicit(&g_oneshotChainVisitor, memory_order_acquire);
     if (visitor == NULL) {
         return false;
@@ -627,8 +627,8 @@ bool HelixStackFrame_VisitOneshotChain(void *suspendedStackHandle,
 
 bool HelixStackFrame_WalkOneshotSliceSTW(
     const HelixStackFrameState *st, const StackFrameSlice *slice,
-    uintptr_t guardPageAddr, size_t guardPageSize, HelixSfv2SlotFn slotFn,
-    HelixSfv2FallbackFn fallbackFn, void *ctx, HelixSfv2WalkResult *outResult) {
+    uintptr_t guardPageAddr, size_t guardPageSize, HelixSfSlotFn slotFn,
+    HelixSfFallbackFn fallbackFn, void *ctx, HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }
@@ -637,7 +637,7 @@ bool HelixStackFrame_WalkOneshotSliceSTW(
         return false;
     }
 
-    HelixSfv2WalkCtx wctx;
+    HelixSfWalkCtx wctx;
     wctx.slotFn = slotFn;
     wctx.fallbackFn = fallbackFn;
     wctx.userCtx = ctx;
@@ -649,15 +649,15 @@ bool HelixStackFrame_WalkOneshotSliceSTW(
     StackSliceDelimccOneshotGuardCtx guardCtx;
     guardCtx.guardPageAddr = guardPageAddr;
     guardCtx.guardPageSize = (guardPageAddr != 0U) ? guardPageSize : 0U;
-    guardCtx.innerFallbackFn = helixSfv2FallbackAdapter;
+    guardCtx.innerFallbackFn = helixSfFallbackAdapter;
     guardCtx.innerFallbackCtx = &wctx;
 
     uint32_t framesWalked = 0;
     ReferenceMapSlotBatchVisitor batchVis =
-        (slotFn != NULL) ? helixSfv2BatchAdapter
-                         : helixSfv2RejectNarrowOnlyBatchAdapter;
+        (slotFn != NULL) ? helixSfBatchAdapter
+                         : helixSfRejectNarrowOnlyBatchAdapter;
     ReferenceMapDerivedObserver derVis =
-        (slotFn != NULL) ? helixSfv2DerivedAdapter : NULL;
+        (slotFn != NULL) ? helixSfDerivedAdapter : NULL;
     int rc = StackFrameSlice_ScanChainSTWBatch(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, StackSliceDelimccOneshot_GuardSkippingFallback,
@@ -679,7 +679,7 @@ bool HelixStackFrame_WalkOneshotSliceSTW(
 }
 
 void scalanative_helix_oneshot_register_chain_visitor(
-    HelixSfv2VisitHandleChainFn fn) {
+    HelixSfVisitHandleChainFn fn) {
     HelixStackFrame_RegisterOneshotChainVisitor(fn);
 }
 
@@ -904,8 +904,8 @@ static StackFrameLookupStatus helixMsStrictLookup(
 
 bool HelixStackFrame_WalkMultishotSliceSTW(
     const HelixStackFrameState *st, StackFrameSlice *slice, bool relocate,
-    HelixSfv2SlotFn slotFn, HelixSfv2FallbackFn fallbackFn, void *ctx,
-    HelixSfv2WalkResult *outResult) {
+    HelixSfSlotFn slotFn, HelixSfFallbackFn fallbackFn, void *ctx,
+    HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }
@@ -926,7 +926,7 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
         return false;
     }
 
-    HelixSfv2WalkCtx wctx;
+    HelixSfWalkCtx wctx;
     wctx.slotFn = slotFn;
     wctx.fallbackFn = fallbackFn;
     wctx.userCtx = ctx;
@@ -941,21 +941,21 @@ bool HelixStackFrame_WalkMultishotSliceSTW(
 
     uint32_t framesWalked = 0U;
     ReferenceMapSlotBatchVisitor batchVis =
-        (slotFn != NULL) ? helixSfv2BatchAdapter
-                         : helixSfv2RejectNarrowOnlyBatchAdapter;
+        (slotFn != NULL) ? helixSfBatchAdapter
+                         : helixSfRejectNarrowOnlyBatchAdapter;
     ReferenceMapSlotVisitor slotVis =
-        (slotFn != NULL) ? helixSfv2SlotAdapter
-                         : helixSfv2RejectNarrowOnlyAdapter;
+        (slotFn != NULL) ? helixSfSlotAdapter
+                         : helixSfRejectNarrowOnlyAdapter;
     ReferenceMapDerivedObserver derVis =
-        (slotFn != NULL) ? helixSfv2DerivedAdapter : NULL;
+        (slotFn != NULL) ? helixSfDerivedAdapter : NULL;
     int rc = relocate
         ? StackSliceDelimccMultishot_RelocateSTW(
               slice, st->smIndex.pool, st->smIndex.poolSize,
-              helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
+              helixMsStrictLookup, &lctx, helixSfFallbackAdapter, &wctx,
               slotVis, derVis, &wctx, &framesWalked)
         : StackFrameSlice_ScanChainSTWBatch(
               slice, st->smIndex.pool, st->smIndex.poolSize,
-              helixMsStrictLookup, &lctx, helixSfv2FallbackAdapter, &wctx,
+              helixMsStrictLookup, &lctx, helixSfFallbackAdapter, &wctx,
               batchVis, NULL, derVis, &wctx, &framesWalked);
 
     if (wctx.sawUnsupportedNarrow) {
@@ -1173,7 +1173,7 @@ void scalanative_helix_multishot_sfs_end_resume_copy(void *sfs) {
 }
 
 void HelixStackFrame_RegisterMultishotBlobResolver(
-    HelixSfv2ResolveBlobFn fn) {
+    HelixSfResolveBlobFn fn) {
     if (atomic_load_explicit(&g_multishotBlobResolver, memory_order_relaxed) !=
         fn) {
         atomic_store_explicit(&g_multishotBlobResolver, fn,
@@ -1186,7 +1186,7 @@ void *HelixStackFrame_ResolveMultishotSliceForBlob(const void *blobPayload,
     if (blobPayload == NULL || byteLength == 0U) {
         return NULL;
     }
-    HelixSfv2ResolveBlobFn resolver =
+    HelixSfResolveBlobFn resolver =
         atomic_load_explicit(&g_multishotBlobResolver, memory_order_acquire);
     if (resolver == NULL) {
         return NULL;
@@ -1195,7 +1195,7 @@ void *HelixStackFrame_ResolveMultishotSliceForBlob(const void *blobPayload,
 }
 
 void scalanative_helix_multishot_register_blob_resolver(
-    HelixSfv2ResolveBlobFn fn) {
+    HelixSfResolveBlobFn fn) {
     HelixStackFrame_RegisterMultishotBlobResolver(fn);
 }
 
@@ -1225,7 +1225,7 @@ static void helixSfRelocSlotAdapter(void *slotPtr, int32_t location,
 
 bool HelixStackFrame_RelocateSliceSTW(
     const HelixStackFrameState *st, StackFrameSlice *slice,
-    HelixSfForwardFn forwardFn, void *ctx, HelixSfv2WalkResult *outResult) {
+    HelixSfForwardFn forwardFn, void *ctx, HelixSfWalkResult *outResult) {
     if (outResult != NULL) {
         memset(outResult, 0, sizeof(*outResult));
     }

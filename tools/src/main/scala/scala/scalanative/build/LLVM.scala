@@ -252,9 +252,9 @@ private[scalanative] object LLVM {
   ) = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
     val sp = isHelixStatepointEnabled(config, env)
-    val sfv2 = isHelixStackFrameEnabled(config, env)
+    val sf = isHelixStackFrameEnabled(config, env)
     val sfsDir =
-      if (sfv2) explicitStackFrameDir(config, env).map(_.abs)
+      if (sf) explicitStackFrameDir(config, env).map(_.abs)
       else None
     val optimizer =
       config.gc == GC.helix && env("GC_HELIX_OPTIMIZER").exists(isTruthyEnv)
@@ -270,7 +270,7 @@ private[scalanative] object LLVM {
           env("GC_HELIX_OPT_PLUGIN").map(_.trim).filter(_.nonEmpty)
         )
       else None
-    (postOpt, sp, sfv2, sfsDir, optimizer, spPlugin, optPlugin)
+    (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin)
   }
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */
@@ -547,7 +547,7 @@ private[scalanative] object LLVM {
       }
       else if (isCpp) cppOptions(analysis)
       else {
-        val sfv2Define =
+        val sfDefine =
           if (isHelixStackFrameEnabled(config, env))
             Seq("-DSCALANATIVE_HELIX_STACKFRAME")
           else Nil
@@ -560,7 +560,7 @@ private[scalanative] object LLVM {
           else if (helixStatepointEnabled)
             Seq("-DSCALANATIVE_HELIX_STATEPOINT")
           else Nil
-        cOptions ++ spFlags ++ sfv2Define ++ preciseStackCompileFlags(config, env)
+        cOptions ++ spFlags ++ sfDefine ++ preciseStackCompileFlags(config, env)
       }
     }
     val platformFlags = {
@@ -601,14 +601,14 @@ private[scalanative] object LLVM {
 
     // Override stackslice -I flags must precede config.compileOptions so they
     // shadow any bundled gc/shared/stackslice headers in packaged nativelib.
-    val sfv2OverrideIncludes =
+    val sfOverrideIncludes =
       if (!isIR && !isCpp) stackFrameIncludeFlags(config, env)
       else Nil
 
     buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
-      framePointerFlags ++ sfv2OverrideIncludes ++
+      framePointerFlags ++ sfOverrideIncludes ++
       // C and C++ options come after the general ones, so they win
       config.compileOptions ++ langOptions ++ fileOptions
   }

@@ -109,8 +109,8 @@ else
 fi
 
 if [[ "$STACKFRAME" -eq 1 ]]; then
-  SFV2_OUT="$TMPWORK/helix_stack_frame_test"
-  SFV2_SRCS=(
+  SF_OUT="$TMPWORK/helix_stack_frame_test"
+  SF_SRCS=(
     "$ROOT/nativelib/src/test/c/helix_stack_frame_test.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/helix/HelixStackFrame.c"
     "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice/ReferenceMap.c"
@@ -128,15 +128,15 @@ if [[ "$STACKFRAME" -eq 1 ]]; then
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice" \
-    "${SFV2_SRCS[@]}" -lpthread -o "$SFV2_OUT"
+    "${SF_SRCS[@]}" -lpthread -o "$SF_OUT"
   if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - "$SFV2_OUT" >/dev/null 2>&1
+    codesign --force --sign - "$SF_OUT" >/dev/null 2>&1
   fi
   echo "Running helix_stack_frame_test ($LABEL)..."
   if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
-    "${RUN_PREFIX[@]}" "$SFV2_OUT"
+    "${RUN_PREFIX[@]}" "$SF_OUT"
   else
-    "$SFV2_OUT"
+    "$SF_OUT"
   fi
 fi
 

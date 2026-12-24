@@ -160,7 +160,7 @@ size_t HelixRoots_RelocatePreciseRootSlotsSTW(HelixHeap *heap,
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
 struct HelixStackFrameState;
 struct StackFrameSlice;
-struct HelixSfv2WalkResult;
+struct HelixSfWalkResult;
 
 /* Relocate exact direct (and derived base+offset) slots in a parked
  * StackFrameSlice at STW using HelixStackFrame_RelocateSliceSTW and Helix's
@@ -175,11 +175,11 @@ struct HelixSfv2WalkResult;
 bool HelixRoots_RelocateStackFrameSliceWithStateSTW(
     HelixHeap *heap, const struct HelixStackFrameState *st,
     struct StackFrameSlice *slice, uint8_t csetTag,
-    struct HelixSfv2WalkResult *outResult, size_t *outForwarded);
+    struct HelixSfWalkResult *outResult, size_t *outForwarded);
 
 bool HelixRoots_RelocateStackFrameSliceSTW(
     HelixHeap *heap, struct StackFrameSlice *slice, uint8_t csetTag,
-    struct HelixSfv2WalkResult *outResult, size_t *outForwarded);
+    struct HelixSfWalkResult *outResult, size_t *outForwarded);
 
 /* Read-only pre-CSet relocatability check for a parked StackFrameSlice.
  * Returns true ONLY if the slice is a valid, published, non-immutable,

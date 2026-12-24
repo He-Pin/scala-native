@@ -327,7 +327,7 @@ static int conservativeFallback(uintptr_t curSp,
 
 /* Cold O(1) dirty-bit handle visitor for Helix bench */
 static bool helixBenchHandleVisitor(void *suspendedStackHandle,
-                                    HelixSfv2VisitSliceFn visitFn,
+                                    HelixSfVisitSliceFn visitFn,
                                     void *ctx) {
     return visitFn(suspendedStackHandle, ctx);
 }
@@ -570,7 +570,7 @@ static void runBench1ForSliceSize(const char *label,
                         break;
                     }
                     case SCAN_HELIX_DIRTY: {
-                        HelixSfv2WalkResult wr;
+                        HelixSfWalkResult wr;
                         bool ok = HelixStackFrame_WalkOneshotSliceSTW(
                             &helixSt, slice, 0u, 0u,
                             exactMarkSlotHelix, conservativeFallback,
@@ -580,9 +580,9 @@ static void runBench1ForSliceSize(const char *label,
                     }
                     case SCAN_HELIX_COLD_SKIP: {
                         bool dirty = HelixStackFrame_ConsumeDirtyForHandle(
-                            slice, HELIX_SFV2_DIRTY_YOUNG);
+                            slice, HELIX_SF_DIRTY_YOUNG);
                         if (dirty) {
-                            HelixSfv2WalkResult wr;
+                            HelixSfWalkResult wr;
                             bool ok = HelixStackFrame_WalkOneshotSliceSTW(
                                 &helixSt, slice, 0u, 0u,
                                 exactMarkSlotHelix, conservativeFallback,
@@ -698,7 +698,7 @@ static void runBench2FalseRetention(void) {
     /* Helix */
     fakeHeapClearMarks(&heap);
     for (uint32_t s = 0; s < pool.numSlices; ++s) {
-        HelixSfv2WalkResult wr;
+        HelixSfWalkResult wr;
         bool ok = HelixStackFrame_WalkOneshotSliceSTW(
             &helixSt, pool.slices[s], 0u, 0u,
             exactMarkSlotHelix, conservativeFallback, &heap, &wr);

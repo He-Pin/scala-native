@@ -117,8 +117,8 @@ class LLVMOptionsTest {
   }
 
   @Test def stackFrameEnabledFlagsAndCacheKey(): Unit = {
-    val tmpDir = Files.createTempDirectory("helix-sfv2-test")
-    val altDir = Files.createTempDirectory("helix-sfv2-alt")
+    val tmpDir = Files.createTempDirectory("helix-sf-test")
+    val altDir = Files.createTempDirectory("helix-sf-alt")
     try {
       def populateSources(root: java.nio.file.Path): Unit = {
         LLVM.stackFrameSources.foreach { rel =>
