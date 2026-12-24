@@ -3,7 +3,6 @@ package scala.scalanative.runtime
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.scalanative.annotation.alwaysinline
-import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 import scala.scalanative.runtime.Intrinsics._
 
 /** Finds the class of arrays of a component type. Array types without a class
@@ -198,10 +197,14 @@ object ArrayClasses {
     if (castRawPtrToLong(rawptr) == 0L) return null
     copyExceptComponent(castObjectToRawPtr(template), rawptr, size)
     val cls = castRawPtrToObject(rawptr).asInstanceOf[_Class[_]]
-    // The copy starts unlocked. Only the Int lock word is cleared: in a
+    // The copy starts unlocked (and without a copied identity hash word under
+    // Helix compact headers). Only the Int lock/hash word is cleared: in a
     // compact header it shares a word with the class.
-    if (isMultithreadingEnabled)
-      storeInt(elemRawPtr(rawptr, MemoryLayout.Rtti.LockWordOffset), 0)
+    if (MemoryLayout.Object.HasIdentityHashWord)
+      storeInt(
+        elemRawPtr(rawptr, MemoryLayout.Object.IdentityHashWordOffset),
+        0
+      )
     cls.flags = (template.flags & ~_Class.Flags.ArrayDimensionsMask) |
       (dims << _Class.Flags.ArrayDimensionsShift)
     cls.name = name
