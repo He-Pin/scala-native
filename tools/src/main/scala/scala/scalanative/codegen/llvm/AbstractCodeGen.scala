@@ -661,7 +661,6 @@ private[codegen] abstract class AbstractCodeGen(
     "scalanative_setCurrentLockStack",
     "scalanative_currentOSThreadId",
     "scalanative_assignCurrentThread",
-    "scalanative_take_current_exception",
     "_SM17java.lang.String$D11narrowCharsLAc_iLAb_iiuEO"
   )
 

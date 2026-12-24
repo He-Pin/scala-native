@@ -323,14 +323,17 @@ void *scalanative_current_exception(void) {
                : NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_DIRECT_SP) || defined(SCALANATIVE_HELIX_POST_OPT_SP)
+#if defined(SCALANATIVE_HELIX_DIRECT_SP) ||                                    \
+    defined(SCALANATIVE_HELIX_POST_OPT_SP) ||                                  \
+    defined(SCALANATIVE_PRECISE_STACK)
 #define SCALANATIVE_HELIX_TOKEN_LP 1
 #endif
 
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
+static void releaseExceptionWrapper(ExceptionWrapper *wrapper);
+#if defined(SCALANATIVE_GC_HELIX)
 // Store the in-flight exception in HelixMutatorThread so it is scanned with
 // living mutator threads and never leaks a dangling TLS custom root on exit.
-static void releaseExceptionWrapper(ExceptionWrapper *wrapper);
 extern void HelixMutator_SetCurrentException(void *obj, void *wrapper);
 extern void *HelixMutator_TakeCurrentException(void **outWrapper);
 
@@ -347,6 +350,33 @@ Exception scalanative_take_current_exception(void) {
     }
     return obj;
 }
+#else
+// Non-Helix precise-stack builds (Commix/Immix) also emit token landing pads
+// that call scalanative_take_current_exception(). Use plain TLS slots here:
+// fallback/pooled/native wrappers are GC-rooted during unwinding, and once
+// unwinding transfers to excpad (popping scalanative_throw's frame), safety
+// relies on having no safepoint between excpad and
+// scalanative_take_current_exception() (and Commix/Immix being non-relocating).
+static _Thread_local Exception tlsCurrentExceptionObj = NULL;
+static _Thread_local ExceptionWrapper *tlsCurrentExceptionWrapper = NULL;
+
+void scalanative_helix_set_current_exception(Exception obj,
+                                             ExceptionWrapper *wrapper) {
+    tlsCurrentExceptionObj = obj;
+    tlsCurrentExceptionWrapper = wrapper;
+}
+
+Exception scalanative_take_current_exception(void) {
+    Exception obj = tlsCurrentExceptionObj;
+    ExceptionWrapper *wrapper = tlsCurrentExceptionWrapper;
+    tlsCurrentExceptionObj = NULL;
+    tlsCurrentExceptionWrapper = NULL;
+    if (wrapper != NULL) {
+        releaseExceptionWrapper(wrapper);
+    }
+    return obj;
+}
+#endif
 #endif
 
 extern OnCatchHandler scalanative_Throwable_onCatchHandler(Exception exception);
@@ -786,6 +816,11 @@ unhandledException(ExceptionWrapper *exceptionWrapper) {
         atomic_load_explicit(&exceptionWrapper->obj, memory_order_relaxed);
     bool nativeAllocated = exceptionWrapper->nativeAllocated;
     bool released = false;
+#if defined(SCALANATIVE_HELIX_TOKEN_LP)
+    // Clear before escapeToContinuation releases/longjmps or cleanup runs so
+    // no stale object pointer or freed ExceptionWrapper * lingers in TLS.
+    scalanative_helix_set_current_exception(NULL, NULL);
+#endif
 #if defined(__SCALANATIVE_DELIMCC_MULTISHOT)
     released = escapeToContinuation(exceptionWrapper);
 #endif
