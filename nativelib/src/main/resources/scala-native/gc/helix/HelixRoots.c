@@ -806,12 +806,50 @@ static void helixSfsForwardRangeIfCSetForwarded(HelixHeap *heap,
     }
 }
 
+static void helixSfsFallbackPinOldGroupRange(HelixHeap *heap,
+                                             uint32_t committed,
+                                             uintptr_t low, uintptr_t high) {
+    if (heap == NULL || high <= low) {
+        return;
+    }
+    const uintptr_t mask = ~(sizeof(word_t) - 1U);
+    uintptr_t cur = low & mask;
+    uintptr_t end = high & mask;
+    for (; cur < end; cur += sizeof(word_t)) {
+        uintptr_t w = 0U;
+        memcpy(&w, (const void *)cur, sizeof(w));
+        if (!HelixHeap_ContainsAddr(heap, w)) {
+            continue;
+        }
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, w);
+        if (rIdx >= committed) {
+            continue;
+        }
+        HelixRegion *r = &heap->regions[rIdx];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != HELIX_REGION_OLD || HelixRegion_IsPinned(r)) {
+            continue;
+        }
+        Object *obj = HelixHeap_FindObjectContaining(heap, w);
+        if (obj != NULL) {
+            uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            HelixRegion_SetCyclePinMask(&heap->regions[objRIdx],
+                                        HELIX_CYCLE_PIN_OLD_GROUP);
+        }
+    }
+}
+
 static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
                                      const StackFrameSlice *slice,
                                      uint8_t csetTag, bool forwardOnly) {
     if (heap == NULL || slice == NULL) {
         return;
     }
+    bool isFullStw =
+        (atomic_load_explicit(&heap->phase, memory_order_relaxed) ==
+         HELIX_PHASE_FULL_STW);
+    bool oldGroupOnly = (csetTag == HELIX_CSET_OLD && !isFullStw);
     HelixRootFilter filter = (csetTag == HELIX_CSET_YOUNG)
                                  ? HELIX_ROOT_FILTER_YOUNG_ONLY
                                  : HELIX_ROOT_FILTER_ALL;
@@ -841,8 +879,13 @@ static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
             helixSfsForwardRangeIfCSetForwarded(heap, committed, csetTag,
                                                 payloadBase, payloadEnd);
         }
-        helix_scanSpecialConservativeRange(&sctx, (void *)payloadBase,
-                                           (void *)payloadEnd);
+        if (oldGroupOnly) {
+            helixSfsFallbackPinOldGroupRange(heap, committed, payloadBase,
+                                             payloadEnd);
+        } else {
+            helix_scanSpecialConservativeRange(&sctx, (void *)payloadBase,
+                                               (void *)payloadEnd);
+        }
     }
     uint16_t csrMask = slice->topCsrValidMask;
     for (uint32_t i = 0; i < REFMAP_MAX_CSR_REGS; i++) {
@@ -853,8 +896,13 @@ static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
                 helixSfsForwardRangeIfCSetForwarded(heap, committed, csetTag,
                                                     slotLow, slotHigh);
             }
-            helix_scanSpecialConservativeRange(&sctx, (void *)slotLow,
-                                               (void *)slotHigh);
+            if (oldGroupOnly) {
+                helixSfsFallbackPinOldGroupRange(heap, committed, slotLow,
+                                                 slotHigh);
+            } else {
+                helix_scanSpecialConservativeRange(&sctx, (void *)slotLow,
+                                                   (void *)slotHigh);
+            }
         }
     }
 }
@@ -903,19 +951,24 @@ bool HelixRoots_RelocateStackFrameSliceWithStateSTW(
             return false;
         }
         StackFrameSlice_Pin(slice);
-        if (csetTag == HELIX_CSET_OLD) {
-            atomic_store_explicit(&g_fullGcHasUnrelocatedBusySlice, true,
-                                  memory_order_relaxed);
-        }
+        atomic_store_explicit(&g_fullGcHasUnrelocatedBusySlice, true,
+                              memory_order_relaxed);
         helixSfsFallbackPinSlice(heap, fctx.committed, slice, csetTag,
                                  /*forwardOnly=*/false);
         return false;
     }
     /* Permanent error or SFS_ERR_PINNED (including SFS_FLAG_IMMUTABLE):
      * fail closed by pinning all conservatively referenced regions (and
-     * forwarding exact CSet-forwarded slots in Full GC before shell scrub). */
+     * forwarding exact CSet-forwarded slots in Old/Full GC before shell scrub;
+     * when Young GC bypassed pinning and did not forward slots, suppress shell
+     * scrubbing so the pinned slice never observes a zeroed header). */
+    bool doForwardOnly = (csetTag == HELIX_CSET_OLD);
+    if (!doForwardOnly && bypassedPin) {
+        atomic_store_explicit(&g_fullGcHasUnrelocatedBusySlice, true,
+                              memory_order_relaxed);
+    }
     helixSfsFallbackPinSlice(heap, fctx.committed, slice, csetTag,
-                             /*forwardOnly=*/(csetTag == HELIX_CSET_OLD));
+                             /*forwardOnly=*/doForwardOnly);
     return false;
 }
 

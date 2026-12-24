@@ -14503,6 +14503,80 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     assert(busyPayload[0] == (uintptr_t)pinTarget);
     assert(!HelixRegion_IsPinned(&helixHeap.regions[pinRIdx]));
 
+    /* 5b (DB-02): SFS_ERR_BUSY after Init-STW bypassed pinning (SFS_FLAG_UNPINNED_SCAN)
+     * in HELIX_CSET_YOUNG must pin the slice & region AND suppress shell scrub. */
+    HelixRoots_ResetUnrelocatedBusyFlag();
+    assert(!HelixRoots_HasUnrelocatedBusySlice());
+    HelixRoots_SetSliceUnpinnedScan(&busySfs, true);
+    ok = HelixRoots_RelocateStackFrameSliceWithStateSTW(
+        &helixHeap, &st, &busySfs, HELIX_CSET_YOUNG, &res, &fwdCount);
+    assert(!ok);
+    assert(res.status == SFS_ERR_BUSY);
+    assert(StackFrameSlice_IsPinned(&busySfs));
+    assert(HelixRegion_IsPinnedForDomain(&helixHeap.regions[pinRIdx],
+                                         HELIX_CYCLE_PIN_YOUNG));
+    assert(HelixRoots_HasUnrelocatedBusySlice());
+    HelixRoots_ResetUnrelocatedBusyFlag();
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[pinRIdx],
+                                  HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+
+    /* 5c (DB-02): permanent failure after Init-STW bypassed pinning in
+     * HELIX_CSET_YOUNG (no forwardOnly) must suppress shell scrub. */
+    _Alignas(16) uintptr_t unkBypassPay[4] = {(uintptr_t)pinTarget, 0U, 0U, 0U};
+    StackFrameSlice unkBypassSfs;
+    StackFrameSlice_Init(&unkBypassSfs, (uintptr_t)unkBypassPay,
+                         (uint32_t)sizeof(unkBypassPay),
+                         HELIX_SFS_FLAG_DIRTY_YOUNG, NULL);
+    StackFrameSlice_Publish(&unkBypassSfs, 0xDEAD0002ULL, true, NULL, NULL);
+    HelixRoots_SetSliceUnpinnedScan(&unkBypassSfs, true);
+    ok = HelixRoots_RelocateStackFrameSliceWithStateSTW(
+        &helixHeap, &st, &unkBypassSfs, HELIX_CSET_YOUNG, &res, &fwdCount);
+    assert(!ok);
+    assert(HelixRegion_IsPinnedForDomain(&helixHeap.regions[pinRIdx],
+                                         HELIX_CYCLE_PIN_YOUNG));
+    assert(HelixRoots_HasUnrelocatedBusySlice());
+    HelixRoots_ResetUnrelocatedBusyFlag();
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[pinRIdx],
+                                  HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+
+    /* 5d (DB-12b): non-Full STW fallback pin with HELIX_CSET_OLD must NOT
+     * spuriously pin unrelated Young regions with HELIX_CYCLE_PIN_YOUNG, while
+     * still pinning Old regions with HELIX_CYCLE_PIN_OLD_GROUP.
+     * Use evacOld (promoted to an OLD region) so it resides in a distinct
+     * region from Young pinTarget. */
+    uint32_t evacOldRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)evacOld);
+    assert(evacOldRIdx != pinRIdx);
+    int savedPhaseDb12 =
+        atomic_load_explicit(&helixHeap.phase, memory_order_relaxed);
+    atomic_store_explicit(&helixHeap.phase, HELIX_PHASE_OLD_EVAC_GROUP,
+                          memory_order_relaxed);
+    HelixRegionState oldTargetStateDb12 = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[evacOldRIdx].state, memory_order_relaxed);
+    assert(oldTargetStateDb12 == HELIX_REGION_OLD);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[pinRIdx],
+                                  HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[evacOldRIdx],
+                                  HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+    _Alignas(16) uintptr_t oldOnlyPay[4] = {(uintptr_t)pinTarget, (uintptr_t)evacOld, 0U, 0U};
+    StackFrameSlice oldOnlySfs;
+    StackFrameSlice_Init(&oldOnlySfs, (uintptr_t)oldOnlyPay,
+                         (uint32_t)sizeof(oldOnlyPay), 0U, NULL);
+    StackFrameSlice_Publish(&oldOnlySfs, 0xDEAD0003ULL, true, NULL, NULL);
+    ok = HelixRoots_RelocateStackFrameSliceWithStateSTW(
+        &helixHeap, &st, &oldOnlySfs, HELIX_CSET_OLD, &res, &fwdCount);
+    assert(!ok);
+    assert(!HelixRegion_IsPinnedForDomain(&helixHeap.regions[pinRIdx],
+                                          HELIX_CYCLE_PIN_YOUNG));
+    assert(!HelixRegion_IsPinnedForDomain(&helixHeap.regions[pinRIdx],
+                                          HELIX_CYCLE_PIN_OLD_GROUP));
+    assert(HelixRegion_IsPinnedForDomain(&helixHeap.regions[evacOldRIdx],
+                                         HELIX_CYCLE_PIN_OLD_GROUP));
+    assert(!HelixRegion_IsPinnedForDomain(&helixHeap.regions[evacOldRIdx],
+                                          HELIX_CYCLE_PIN_YOUNG));
+    HelixRegion_ClearCyclePinMask(&helixHeap.regions[evacOldRIdx],
+                                  HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
+    atomic_store_explicit(&helixHeap.phase, savedPhaseDb12, memory_order_relaxed);
+
     /* 6. Swap mock HelixStackFrameState into g_sfv2State to exercise the REAL
      *    helix_updateAndPruneSpecialObjectsSTW and HelixRoots_RelocateOneshotChainSTW. */
     HelixStackFrameState prevSfState;
@@ -14606,6 +14680,10 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false);
     assert(g_stage14VisitorCalls == 2u); /* consume-dirty + relocate */
     assert(cleanPay[0] == (uintptr_t)evacYoung);
+    /* DB-01: after consuming DIRTY_YOUNG and relocating in HELIX_CSET_YOUNG,
+     * youngCleanHandle must be cleared so the next Init-Young does not skip
+     * a slice holding Survivor references. */
+    assert(testSpec[0].youngCleanHandle == NULL);
 
     /* 6c. Mock multishot blob resolver dispatch through helix_updateAndPruneSpecialObjectsSTW. */
     ArrayHeader *msBlob = (ArrayHeader *)scalanative_GC_alloc_array(blobArrayRtti, 64, 1);

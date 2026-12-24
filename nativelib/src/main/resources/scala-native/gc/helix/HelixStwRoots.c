@@ -505,6 +505,12 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                         if (!skipCleanYoung) {
                             HelixRoots_RelocateOneshotChainSTW(
                                 heap, curHandle, csetTag);
+                            if (csetTag == HELIX_CSET_YOUNG) {
+                                /* Dirty flag was consumed without re-scanning
+                                 * for Young/Survivor cleanliness, so clear the
+                                 * cached handle to keep next Init-Young sound. */
+                                entry.youngCleanHandle = NULL;
+                            }
                         }
                     }
                 }

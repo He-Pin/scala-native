@@ -1678,6 +1678,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
             helixSwapCardTableWithDrainSTW(heap);
             size_t mergeCards = HelixHeap_CommittedCards(heap);
             uint64_t fgT1 = dbgFg ? Time_current_nanos() : 0ULL;
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+            HelixRoots_ResetUnrelocatedBusyFlag();
+#endif
             helix_updateWeakRefsAfterGroupEvacSTW(heap);
             helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, false);
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
@@ -1705,7 +1708,14 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                         groupReclaimedTotal++;
                     } else {
                         pinnedInGroup++;
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                        if (!HelixRoots_HasUnrelocatedBusySlice()) {
+                            helix_scrubForwardedShellsInPinnedRegionSTW(heap,
+                                                                        rIdx);
+                        }
+#else
                         helix_scrubForwardedShellsInPinnedRegionSTW(heap, rIdx);
+#endif
                         HelixRegion_ClearCyclePinMask(
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP);
                         // Because `helix_workerOldUpdateRefs` skipped

@@ -2194,6 +2194,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+    HelixRoots_ResetUnrelocatedBusyFlag();
+#endif
     helix_processYoungWeakSlotsSTW(heap);
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
@@ -2302,7 +2305,31 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 emergencyPinnedYoung++;
                 atomic_store_explicit(&heap->oldReclaimedEver, true,
                                       memory_order_release);
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                if (!HelixRoots_HasUnrelocatedBusySlice()) {
+                    helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+                } else {
+                    HelixRegion *yr = &heap->regions[i];
+                    HelixRegionState yst =
+                        (HelixRegionState)atomic_load_explicit(
+                            &yr->state, memory_order_relaxed);
+                    if (yst == HELIX_REGION_YOUNG) {
+                        if (atomic_load_explicit(&yr->age,
+                                                 memory_order_relaxed) == 0U) {
+                            atomic_store_explicit(&yr->age, 1U,
+                                                  memory_order_relaxed);
+                        }
+                        atomic_store_explicit(&yr->state,
+                                              HELIX_REGION_YOUNG_SURVIVOR,
+                                              memory_order_release);
+                        HelixHeap_AccountRegionStateChange(
+                            heap, HELIX_REGION_YOUNG,
+                            HELIX_REGION_YOUNG_SURVIVOR);
+                    }
+                }
+#else
                 helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+#endif
                 HelixRegion_ClearCyclePinMask(&heap->regions[i],
                                               HELIX_CYCLE_PIN_YOUNG);
             }
