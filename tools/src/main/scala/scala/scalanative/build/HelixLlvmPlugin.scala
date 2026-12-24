@@ -2,6 +2,7 @@ package scala.scalanative
 package build
 
 import java.nio.file.{Files, Path, Paths}
+import java.util.ArrayList
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.collection.mutable
@@ -210,5 +211,205 @@ private[build] object HelixLlvmPlugin {
       )
     }
     builtPath
+  }
+
+  private val InlineAsmBarrier =
+    """call void asm sideeffect "", "~{memory}"()"""
+
+  private val GcLeafCallees = Seq(
+    "scalanative_GC_helix_load_barrier",
+    "scalanative_GC_helix_load_barrier_fast",
+    "scalanative_GC_helix_satb_barrier",
+    "scalanative_GC_helix_satb_fast",
+    "scalanative_GC_helix_card_fast",
+    "scalanative_GC_helix_satb_keep_alive",
+    "scalanative_GC_helix_identity_hash_code",
+    "scalanative_GC_helix_pin",
+    "scalanative_GC_helix_arraycopy_refs",
+    "scalanative_GC_helix_clone_barrier",
+    "scalanative_GC_helix_atomic_cas_intptr",
+    "scalanative_GC_helix_weak_ref_get",
+    "scalanative_GC_helix_weak_ref_refers_to",
+    "scalanative_atomic_memory_order_release",
+    "scalanative_atomic_thread_fence",
+    "scalanative_StackOverflowGuards_check",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "strlen",
+    "strcmp",
+    "strncmp"
+  )
+
+  private val DeadAfterThrowCallees = Seq(
+    "scalanative_throw",
+    "_SM34scala.scalanative.runtime.package$D16throwNullPointernEO",
+    "_SM34scala.scalanative.runtime.package$D14throwClassCastR_R_nEO",
+    "_SM34scala.scalanative.runtime.package$D16throwOutOfBoundsiinEO",
+    "_SM34scala.scalanative.runtime.package$D19throwDivisionByZeronEO"
+  )
+
+  /** Runs the legacy LLVM `rewrite-statepoints-for-gc` pipeline on `rawInpath`,
+   *  returning the rewritten bitcode path.
+   */
+  def rewriteStatepointsLegacy(rawInpath: String, config: Config): String = {
+    val workDir = config.workDir
+    val clangDir = config.clang.getParent
+    val optBin = Seq(
+      Option(clangDir).map(_.resolve("opt")).filter(_.toFile.canExecute),
+      Option(clangDir).map(_.resolve("opt-16")).filter(_.toFile.canExecute),
+      Some(Paths.get("/usr/bin/opt-16")).filter(_.toFile.canExecute)
+    ).flatten.headOption.getOrElse(
+      throw new BuildException(
+        "GC_HELIX_STATEPOINT=1 requires LLVM opt (e.g. opt-16) " +
+          "alongside clang"
+      )
+    )
+    val optInpath = sanitizeLegacyIR(rawInpath, config.logger)
+    val rewritten = Paths.get(rawInpath + ".rs4gc.bc")
+    val cmd = Seq(
+      optBin.toString,
+      "-passes=rewrite-statepoints-for-gc",
+      optInpath,
+      "-o",
+      rewritten.toString
+    )
+    val rc = Process(cmd, workDir.toFile).!
+    if (rc != 0) {
+      filterAndVerifyLegacyOutput(
+        optBin = optBin,
+        optInpath = optInpath,
+        rawInpath = rawInpath,
+        rewritten = rewritten,
+        origRc = rc,
+        config = config
+      )
+    }
+    rewritten.toString
+  }
+
+  private def hasAnyCallee(line: String, callees: Seq[String]): Boolean =
+    callees.exists(n => line.contains(s"""@"$n"(""") || line.contains(s"@$n("))
+
+  private def sanitizeLegacyIR(rawInpath: String, logger: Logger): String = {
+    if (!rawInpath.endsWith(".ll")) rawInpath
+    else {
+      val rawLines = Files.readAllLines(Paths.get(rawInpath))
+      val nLines = rawLines.size()
+      val outLines = new ArrayList[String](nLines)
+      var modified = false
+      var throwCallsTrimmed = 0
+      var idx = 0
+      while (idx < nLines) {
+        val line = rawLines.get(idx)
+        val trimmed = line.trim
+        val nextIsUnreachable =
+          (idx + 1 < nLines) && rawLines.get(idx + 1).trim == "unreachable"
+        val isAsmBarrier =
+          line.contains(InlineAsmBarrier) && !line.contains("gc-leaf-function")
+        val isGcLeafDecl =
+          line.startsWith("declare ") &&
+            !line.contains("gc-leaf-function") &&
+            hasAnyCallee(line, GcLeafCallees)
+        val isDeadAfterThrow =
+          nextIsUnreachable &&
+            (trimmed.startsWith("call ") || trimmed.startsWith("tail call ")) &&
+            !line.contains("gc-leaf-function") &&
+            !line.contains(" #") &&
+            hasAnyCallee(line, DeadAfterThrowCallees)
+        val updated =
+          if (isAsmBarrier) {
+            modified = true
+            line.replace(
+              InlineAsmBarrier,
+              InlineAsmBarrier + """ "gc-leaf-function""""
+            )
+          } else if (isGcLeafDecl) {
+            modified = true
+            line + """ "gc-leaf-function""""
+          } else if (isDeadAfterThrow) {
+            modified = true
+            throwCallsTrimmed += 1
+            line + """ "gc-leaf-function""""
+          } else line
+        outLines.add(updated)
+        idx += 1
+      }
+      if (throwCallsTrimmed > 0) {
+        logger.info(
+          s"Marked $throwCallsTrimmed dead-after-throw callsite(s) " +
+            s"as gc-leaf-function in $rawInpath"
+        )
+      }
+      if (modified) {
+        val sanPath = Paths.get(rawInpath + ".san.ll")
+        Files.write(sanPath, outLines)
+        sanPath.toString
+      } else rawInpath
+    }
+  }
+
+  private def filterAndVerifyLegacyOutput(
+      optBin: Path,
+      optInpath: String,
+      rawInpath: String,
+      rewritten: Path,
+      origRc: Int,
+      config: Config
+  ): Unit = {
+    // Work around LLVM 16 RewriteStatepointsForGC bug emitting a dead
+    // gc.relocate referencing @llvm.experimental.gc.statepoint.p0.
+    val rawOut = Paths.get(rawInpath + ".rs4gc.raw.ll")
+    val filteredOut = Paths.get(rawInpath + ".rs4gc.filtered.ll")
+    val emitCmd = Seq(
+      optBin.toString,
+      "-S",
+      "-disable-verify",
+      "-passes=rewrite-statepoints-for-gc",
+      optInpath,
+      "-o",
+      rawOut.toString
+    )
+    val emitRc = Process(emitCmd, config.workDir.toFile).!
+    if (emitRc != 0) {
+      throw new BuildException(
+        s"Failed to run rewrite-statepoints-for-gc (exit $emitRc) on $rawInpath"
+      )
+    }
+    val marker = "; (@llvm.experimental.gc.statepoint.p0,"
+    val rawLines = Files.readAllLines(rawOut)
+    val keptLines = new ArrayList[String](rawLines.size())
+    var dropped = 0
+    val it = rawLines.iterator()
+    while (it.hasNext) {
+      val line = it.next()
+      if (line.contains(marker)) dropped += 1
+      else keptLines.add(line)
+    }
+    if (dropped == 0) {
+      throw new BuildException(
+        s"Failed to verify rewrite-statepoints-for-gc output (exit $origRc) " +
+          s"on $rawInpath"
+      )
+    }
+    Files.write(filteredOut, keptLines)
+    config.logger.info(
+      s"Filtered $dropped dead LLVM 16 rs4gc relocate line(s) in $rawInpath"
+    )
+    val verifyCmd = Seq(
+      optBin.toString,
+      "-passes=verify",
+      filteredOut.toString,
+      "-o",
+      rewritten.toString
+    )
+    val verifyRc = Process(verifyCmd, config.workDir.toFile).!
+    if (verifyRc != 0) {
+      throw new BuildException(
+        s"Failed to verify filtered rewrite-statepoints-for-gc IR " +
+          s"(exit $verifyRc) on $rawInpath"
+      )
+    }
   }
 }

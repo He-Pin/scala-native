@@ -58,8 +58,9 @@ private[scalanative] object NativeLib {
      * compared against what this library was last compiled with rather
      * than against the user config hash.
      */
-    val helixCacheKey = LLVM.helixCompileCacheKey(projConfig)
-    val preciseStackCacheKey = LLVM.preciseStackCompileCacheKey(projConfig)
+    val helixCacheKey = HelixLLVMConfig.helixCompileCacheKey(projConfig)
+    val preciseStackCacheKey =
+      HelixLLVMConfig.preciseStackCompileCacheKey(projConfig)
     val configHash =
       (projConfig.compilerConfig, perFileOptions.map(_.rule), helixCacheKey, preciseStackCacheKey).##.toString()
     val configHashPath = destPath.resolve(compileConfigHashFile)
@@ -74,11 +75,14 @@ private[scalanative] object NativeLib {
      * object is still being written once the result is reported.
      */
     val overrideSfsDir =
-      if (descriptor.exists(_.gcProject) && LLVM.isHelixStackFrameEnabled(projConfig))
-        LLVM.explicitStackFrameDir(projConfig)
+      if (descriptor.exists(_.gcProject) &&
+          HelixLLVMConfig.isHelixStackFrameEnabled(projConfig))
+        HelixLLVMConfig.explicitStackFrameDir(projConfig)
       else None
     val bundledSfsDir =
-      nativeCodePath.resolve(LLVM.stackFrameBundledRelDir).normalize()
+      nativeCodePath
+        .resolve(HelixLLVMConfig.stackFrameBundledRelDir)
+        .normalize()
     val effectivePaths = overrideSfsDir match {
       case Some(_) =>
         paths.filterNot(p => p.normalize().startsWith(bundledSfsDir))
@@ -96,7 +100,7 @@ private[scalanative] object NativeLib {
       case Some(sfsDir) =>
         val sfsObjDir = destPath.resolve("helix-stackframe")
         Files.createDirectories(sfsObjDir)
-        LLVM.stackFrameSources.map { rel =>
+        HelixLLVMConfig.stackFrameSources.map { rel =>
           val srcPath = sfsDir.resolve(rel)
           val objPath = sfsObjDir.resolve(rel.replace('/', '_') + LLVM.oExt)
           LLVM
@@ -199,10 +203,12 @@ private[scalanative] object NativeLib {
 
     val omitBundledStackslice =
       desc.gcProject &&
-        LLVM.isHelixStackFrameEnabled(config) &&
-        LLVM.explicitStackFrameDir(config).isDefined
+        HelixLLVMConfig.isHelixStackFrameEnabled(config) &&
+        HelixLLVMConfig.explicitStackFrameDir(config).isDefined
     val bundledStacksliceDir =
-      nativeCodePath.resolve(LLVM.stackFrameBundledRelDir).normalize()
+      nativeCodePath
+        .resolve(HelixLLVMConfig.stackFrameBundledRelDir)
+        .normalize()
     val includePaths = desc.includes
       .map(createPathString(_, nativeCodePath))
       .filterNot { path =>

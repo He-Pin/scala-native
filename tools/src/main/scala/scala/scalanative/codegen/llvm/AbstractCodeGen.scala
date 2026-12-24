@@ -508,10 +508,12 @@ private[codegen] abstract class AbstractCodeGen(
       (helixPostOptStatepointEnabled ||
         sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true")))
 
-  // Opt-in precise stack scanning mode for Commix and Immix (mirrors build.LLVM.isPreciseStackEnabled).
-  // Silently evaluates to false on unsupported GC/targets here because codegen
-  // can be invoked in standalone/unit contexts; build.LLVM.isPreciseStackEnabled
-  // enforces the BuildException fail-fast check for real builds.
+  // Opt-in precise stack scanning mode for Commix and Immix
+  // (mirrors build.HelixLLVMConfig.isPreciseStackEnabled).
+  // Silently evaluates to false on unsupported GC/targets here because
+  // codegen can be invoked in standalone/unit contexts;
+  // build.HelixLLVMConfig.isPreciseStackEnabled enforces the BuildException
+  // fail-fast check for real builds.
   protected[llvm] lazy val preciseStackEnabled: Boolean =
     (meta.config.gc == scala.scalanative.build.GC.commix ||
       meta.config.gc == scala.scalanative.build.GC.immix) &&

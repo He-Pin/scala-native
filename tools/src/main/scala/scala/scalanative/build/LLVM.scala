@@ -96,243 +96,6 @@ private[scalanative] object LLVM {
     else Future.successful(objPath)
   }
 
-  private[build] val stackFrameBundledRelDir: Path =
-    Paths.get("gc", "shared", "stackslice")
-
-  private[build] val stackFrameSources: Seq[String] = Seq(
-    "ReferenceMap.c",
-    "StackFrameSlice.c",
-    "StackMapAdapter.c",
-    "CfiCsrExtractor.c",
-    "StackSliceDelimccOneshot.c",
-    "StackSliceDelimccMultishot.c"
-  )
-
-  private def isTruthyEnv(value: String): Boolean = {
-    val trimmed = value.trim
-    trimmed == "1" || trimmed.equalsIgnoreCase("true")
-  }
-
-  private[build] def isHelixPostOptStatepointEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean = {
-    if (config.gc != GC.helix || !env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv))
-      false
-    else {
-      if (config.compilerConfig.lto != LTO.None) {
-        throw new BuildException(
-          s"GC_HELIX_POST_OPT_SP=1 is not compatible with LTO=${config.compilerConfig.lto}; " +
-            "PreLink skips statepoint injection and link-time plugin loading is not yet wired. " +
-            "Set LTO.none to use GC_HELIX_POST_OPT_SP=1."
-        )
-      }
-      true
-    }
-  }
-
-  private def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
-    isHelixPostOptStatepointEnabled(config, sys.env.get)
-
-  private def isHelixStatepointEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean =
-    config.gc == GC.helix &&
-      (isHelixPostOptStatepointEnabled(config, env) ||
-        env("GC_HELIX_STATEPOINT").exists(isTruthyEnv))
-
-  private def isHelixStatepointEnabled(implicit config: Config): Boolean =
-    isHelixStatepointEnabled(config, sys.env.get)
-
-  private[build] def isHelixStackFrameEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean = {
-    if (!env("GC_HELIX_STACKFRAME").exists(isTruthyEnv)) false
-    else {
-      if (config.gc != GC.helix) {
-        throw new BuildException(
-          s"GC_HELIX_STACKFRAME=1 requires GC.helix (got ${config.gc})"
-        )
-      }
-      if (!isHelixStatepointEnabled(config, env)) {
-        throw new BuildException(
-          "GC_HELIX_STACKFRAME=1 requires Helix statepoints enabled " +
-            "(GC_HELIX_STATEPOINT=1 or GC_HELIX_POST_OPT_SP=1)"
-        )
-      }
-      val supportedTarget =
-        !config.targetsWindows &&
-          !config.compilerConfig.is32BitPlatform &&
-          (config.targetsX86_64 || config.targetsAarch64)
-      if (!supportedTarget) {
-        throw new BuildException(
-          "GC_HELIX_STACKFRAME=1 is only supported on 64-bit Unix x86_64/AArch64 targets"
-        )
-      }
-      true
-    }
-  }
-
-  private[build] def isHelixStackFrameEnabled(implicit config: Config): Boolean =
-    isHelixStackFrameEnabled(config, sys.env.get)
-
-  private[build] def stackFrameIncludeDirs(sfsDir: Path): Seq[Path] =
-    Seq(sfsDir)
-
-  private[build] def explicitStackFrameDir(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Option[Path] =
-    env("SCALANATIVE_HELIX_STACKFRAME_DIR")
-      .map(_.trim)
-      .filter(_.nonEmpty)
-      .map { explicit =>
-        val p = Paths.get(explicit)
-        val candidate =
-          (if (p.isAbsolute) p else config.baseDir.resolve(p)).normalize()
-        val missing = stackFrameSources.filterNot(rel =>
-          Files.isRegularFile(candidate.resolve(rel))
-        )
-        if (missing.nonEmpty) {
-          throw new BuildException(
-            s"GC_HELIX_STACKFRAME=1 directory '$candidate' is missing required source file(s): " +
-              missing.mkString(", ") +
-              ". Set SCALANATIVE_HELIX_STACKFRAME_DIR to a valid stackslice directory."
-          )
-        }
-        candidate
-      }
-
-  private[build] def stackFrameIncludeFlags(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
-    if (!isHelixStackFrameEnabled(config, env)) Nil
-    else {
-      explicitStackFrameDir(config, env)
-        .toSeq
-        .flatMap(stackFrameIncludeDirs)
-        .map(d => s"-I${d.abs}")
-    }
-  }
-
-  private[build] def stackFrameCompileFlags(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
-    if (!isHelixStackFrameEnabled(config, env)) Nil
-    else "-DSCALANATIVE_HELIX_STACKFRAME" +: stackFrameIncludeFlags(config, env)
-  }
-
-  private def pluginFileMetadata(
-      pathOpt: Option[String]
-  ): Option[(String, Long, Long)] =
-    pathOpt.map { raw =>
-      val p = Paths.get(raw)
-      if (Files.isRegularFile(p))
-        (raw, Files.size(p), Files.getLastModifiedTime(p).toMillis)
-      else
-        (raw, -1L, -1L)
-    }
-
-  /** Cache key capturing Helix statepoint, StackFrame, and plugin env toggles. */
-  private[build] def helixCompileCacheKey(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): (
-      Boolean,
-      Boolean,
-      Boolean,
-      Option[String],
-      Boolean,
-      Option[(String, Long, Long)],
-      Option[(String, Long, Long)]
-  ) = {
-    val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val sp = isHelixStatepointEnabled(config, env)
-    val sf = isHelixStackFrameEnabled(config, env)
-    val sfsDir =
-      if (sf) explicitStackFrameDir(config, env).map(_.abs)
-      else None
-    val optimizer =
-      config.gc == GC.helix && env("GC_HELIX_OPTIMIZER").exists(isTruthyEnv)
-    val spPlugin =
-      if (postOpt)
-        pluginFileMetadata(
-          env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
-        )
-      else None
-    val optPlugin =
-      if (config.gc == GC.helix)
-        pluginFileMetadata(
-          env("GC_HELIX_OPT_PLUGIN").map(_.trim).filter(_.nonEmpty)
-        )
-      else None
-    (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin)
-  }
-
-  /** Opt-in precise stack scanning toggle for Commix and Immix. */
-  private[build] def isPreciseStackEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean = {
-    if (!env("SCALANATIVE_PRECISE_STACK").exists(isTruthyEnv)) false
-    else {
-      if (config.gc != GC.commix && config.gc != GC.immix) {
-        throw new BuildException(
-          s"SCALANATIVE_PRECISE_STACK=1 requires GC.commix or GC.immix (got ${config.gc})"
-        )
-      }
-      val supportedTarget =
-        !config.targetsWindows &&
-          !config.compilerConfig.is32BitPlatform &&
-          (config.targetsX86_64 || config.targetsAarch64)
-      if (!supportedTarget) {
-        throw new BuildException(
-          "SCALANATIVE_PRECISE_STACK=1 is only supported on 64-bit Unix x86_64/AArch64 targets"
-        )
-      }
-      true
-    }
-  }
-
-  private[build] def isPreciseStackEnabled(implicit config: Config): Boolean =
-    isPreciseStackEnabled(config, sys.env.get)
-
-  private[build] def preciseStackCompileFlags(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
-    if (isPreciseStackEnabled(config, env)) Seq("-DSCALANATIVE_PRECISE_STACK")
-    else Nil
-  }
-
-  /** GC-agnostic flag: load the post-opt LLVM statepoint pass plugin to emit
-   *  real `.llvm_stackmaps` (for Helix post-opt statepoints or Commix/Immix
-   *  `SCALANATIVE_PRECISE_STACK=1`). Helix-only barrier and compressed-ref flags
-   *  remain strictly gated on `GC.helix`.
-   */
-  private[build] def isLlvmStatepointStackMapEnabled(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): Boolean =
-    isHelixPostOptStatepointEnabled(config, env) ||
-      isPreciseStackEnabled(config, env)
-
-  /** Cache key capturing the SCALANATIVE_PRECISE_STACK env toggle and plugin path. */
-  private[build] def preciseStackCompileCacheKey(
-      config: Config,
-      env: String => Option[String] = sys.env.get
-  ): (Boolean, Option[String]) = {
-    val enabled = isPreciseStackEnabled(config, env)
-    val spPlugin =
-      if (enabled) env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
-      else None
-    (enabled, spPlugin)
-  }
-
   private def compileFile(
       srcPath: Path,
       objPath: Path,
@@ -342,171 +105,15 @@ private[scalanative] object LLVM {
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
   ): Future[Path] = Future {
-    val helixStatepointEnabled = isHelixStatepointEnabled
-    val workDir = config.workDir
     val rawInpath = srcPath.abs
     val outpath = objPath.abs
     val isCpp = rawInpath.endsWith(cppExt)
     val isIR = isLlvmIR(rawInpath)
     val inpath =
-      if (isIR && helixStatepointEnabled && !isHelixPostOptStatepointEnabled) {
-        val clangDir = config.clang.getParent
-        val optBin = Seq(
-          Option(clangDir).map(_.resolve("opt")).filter(_.toFile.canExecute),
-          Option(clangDir).map(_.resolve("opt-16")).filter(_.toFile.canExecute),
-          Some(Paths.get("/usr/bin/opt-16")).filter(_.toFile.canExecute)
-        ).flatten.headOption.getOrElse(
-          throw new BuildException(
-            "GC_HELIX_STATEPOINT=1 requires LLVM opt (e.g. opt-16) alongside clang"
-          )
-        )
-        val inlineAsmBarrier =
-          """call void asm sideeffect "", "~{memory}"()"""
-        val gcLeafCallees = Seq(
-          "scalanative_GC_helix_load_barrier",
-          "scalanative_GC_helix_load_barrier_fast",
-          "scalanative_GC_helix_satb_barrier",
-          "scalanative_GC_helix_satb_fast",
-          "scalanative_GC_helix_card_fast",
-          "scalanative_GC_helix_satb_keep_alive",
-          "scalanative_GC_helix_identity_hash_code",
-          "scalanative_GC_helix_pin",
-          "scalanative_GC_helix_arraycopy_refs",
-          "scalanative_GC_helix_clone_barrier",
-          "scalanative_GC_helix_atomic_cas_intptr",
-          "scalanative_GC_helix_weak_ref_get",
-          "scalanative_GC_helix_weak_ref_refers_to",
-          "scalanative_atomic_memory_order_release",
-          "scalanative_atomic_thread_fence",
-          "scalanative_StackOverflowGuards_check",
-          "memcpy",
-          "memmove",
-          "memset",
-          "memcmp",
-          "strlen",
-          "strcmp",
-          "strncmp"
-        )
-        val deadAfterThrowCallees = Seq(
-          "scalanative_throw",
-          "_SM34scala.scalanative.runtime.package$D16throwNullPointernEO",
-          "_SM34scala.scalanative.runtime.package$D14throwClassCastR_R_nEO",
-          "_SM34scala.scalanative.runtime.package$D16throwOutOfBoundsiinEO",
-          "_SM34scala.scalanative.runtime.package$D19throwDivisionByZeronEO"
-        )
-        val optInpath = if (!rawInpath.endsWith(".ll")) rawInpath else {
-          val rawPath = Paths.get(rawInpath)
-          val rawLines = Files.readAllLines(rawPath)
-          val nLines = rawLines.size()
-          val outLines = new java.util.ArrayList[String](nLines)
-          var modified = false
-          var throwCallsTrimmed = 0
-          var idx = 0
-          while (idx < nLines) {
-            val line = rawLines.get(idx)
-            val trimmed = line.trim
-            val nextIsUnreachable =
-              (idx + 1 < nLines) && rawLines.get(idx + 1).trim == "unreachable"
-            val updated =
-              if (line.contains(inlineAsmBarrier) && !line.contains("gc-leaf-function")) {
-                modified = true
-                line.replace(
-                  inlineAsmBarrier,
-                  inlineAsmBarrier + """ "gc-leaf-function""""
-                )
-              } else if (
-                line.startsWith("declare ") &&
-                !line.contains("gc-leaf-function") &&
-                gcLeafCallees.exists(n => line.contains(s"""@"$n"(""") || line.contains(s"@$n("))
-              ) {
-                modified = true
-                line + """ "gc-leaf-function""""
-              } else if (
-                nextIsUnreachable &&
-                (trimmed.startsWith("call ") || trimmed.startsWith("tail call ")) &&
-                !line.contains("gc-leaf-function") &&
-                !line.contains(" #") &&
-                deadAfterThrowCallees.exists(n => line.contains(s"""@"$n"(""") || line.contains(s"@$n("))
-              ) {
-                modified = true
-                throwCallsTrimmed += 1
-                line + """ "gc-leaf-function""""
-              } else line
-            outLines.add(updated)
-            idx += 1
-          }
-          if (throwCallsTrimmed > 0) {
-            config.logger.info(
-              s"Marked $throwCallsTrimmed dead-after-throw callsite(s) as gc-leaf-function in $rawInpath"
-            )
-          }
-          if (modified) {
-            val sanPath = Paths.get(rawInpath + ".san.ll")
-            Files.write(sanPath, outLines)
-            sanPath.toString
-          } else rawInpath
-        }
-        val rewritten = Paths.get(rawInpath + ".rs4gc.bc")
-        val cmd = Seq(
-          optBin.toString,
-          "-passes=rewrite-statepoints-for-gc",
-          optInpath,
-          "-o",
-          rewritten.toString
-        )
-        val rc = Process(cmd, workDir.toFile).!
-        if (rc != 0) {
-          // Work around LLVM 16 RewriteStatepointsForGC bug emitting a dead
-          // gc.relocate referencing @llvm.experimental.gc.statepoint.p0.
-          val rawOut = Paths.get(rawInpath + ".rs4gc.raw.ll")
-          val filteredOut = Paths.get(rawInpath + ".rs4gc.filtered.ll")
-          val emitCmd = Seq(
-            optBin.toString,
-            "-S",
-            "-disable-verify",
-            "-passes=rewrite-statepoints-for-gc",
-            optInpath,
-            "-o",
-            rawOut.toString
-          )
-          val emitRc = Process(emitCmd, workDir.toFile).!
-          if (emitRc != 0)
-            throw new BuildException(
-              s"Failed to run rewrite-statepoints-for-gc (exit $emitRc) on $rawInpath"
-            )
-          val marker = "; (@llvm.experimental.gc.statepoint.p0,"
-          val rawLines = Files.readAllLines(rawOut)
-          val keptLines = new java.util.ArrayList[String](rawLines.size())
-          var dropped = 0
-          val it = rawLines.iterator()
-          while (it.hasNext) {
-            val line = it.next()
-            if (line.contains(marker)) dropped += 1
-            else keptLines.add(line)
-          }
-          if (dropped == 0)
-            throw new BuildException(
-              s"Failed to verify rewrite-statepoints-for-gc output (exit $rc) on $rawInpath"
-            )
-          Files.write(filteredOut, keptLines)
-          config.logger.info(
-            s"Filtered $dropped dead LLVM 16 rs4gc relocate line(s) in $rawInpath"
-          )
-          val verifyCmd = Seq(
-            optBin.toString,
-            "-passes=verify",
-            filteredOut.toString,
-            "-o",
-            rewritten.toString
-          )
-          val verifyRc = Process(verifyCmd, workDir.toFile).!
-          if (verifyRc != 0)
-            throw new BuildException(
-              s"Failed to verify filtered rewrite-statepoints-for-gc IR (exit $verifyRc) on $rawInpath"
-            )
-        }
-        rewritten.toString
-      } else rawInpath
+      if (isIR && HelixLLVMConfig.isHelixStatepointEnabled &&
+          !HelixLLVMConfig.isHelixPostOptStatepointEnabled)
+        HelixLlvmPlugin.rewriteStatepointsLegacy(rawInpath, config)
+      else rawInpath
     val compiler = if (isCpp) config.clangPP.abs else config.clang.abs
     val compilec: Seq[String] =
       Seq(compiler, "-c", inpath, "-o", outpath) ++
@@ -533,35 +140,14 @@ private[scalanative] object LLVM {
       config: Config,
       analysis: ReachabilityAnalysis.Result
   ): Seq[String] = {
-    val helixPostOptSpEnabled = isHelixPostOptStatepointEnabled(config, env)
-    val helixStatepointEnabled = isHelixStatepointEnabled(config, env)
     val isCpp = inpath.endsWith(cppExt)
     val isIR = isLlvmIR(inpath)
     val keepsFramePointers = config.keepsFramePointers
 
     val langOptions = {
-      if (isIR) {
-        if (isLlvmStatepointStackMapEnabled(config, env))
-          HelixLlvmPlugin.passPluginFlags(config, env)
-        else Nil
-      }
+      if (isIR) HelixLLVMConfig.irLangOptions(config, env)
       else if (isCpp) cppOptions(analysis)
-      else {
-        val sfDefine =
-          if (isHelixStackFrameEnabled(config, env))
-            Seq("-DSCALANATIVE_HELIX_STACKFRAME")
-          else Nil
-        val spFlags =
-          if (helixPostOptSpEnabled)
-            Seq(
-              "-DSCALANATIVE_HELIX_STATEPOINT",
-              "-DSCALANATIVE_HELIX_POST_OPT_SP"
-            )
-          else if (helixStatepointEnabled)
-            Seq("-DSCALANATIVE_HELIX_STATEPOINT")
-          else Nil
-        cOptions ++ spFlags ++ sfDefine ++ preciseStackCompileFlags(config, env)
-      }
+      else cOptions ++ HelixLLVMConfig.cLangOptions(config, env)
     }
     val platformFlags = {
       if (config.targetsMsys) msysExtras
@@ -602,7 +188,7 @@ private[scalanative] object LLVM {
     // Override stackslice -I flags must precede config.compileOptions so they
     // shadow any bundled gc/shared/stackslice headers in packaged nativelib.
     val sfOverrideIncludes =
-      if (!isIR && !isCpp) stackFrameIncludeFlags(config, env)
+      if (!isIR && !isCpp) HelixLLVMConfig.stackFrameIncludeFlags(config, env)
       else Nil
 
     buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
@@ -754,19 +340,7 @@ private[scalanative] object LLVM {
       // https://github.com/scala-native/scala-native/issues/2372
       // Clang 22+ defaults to lld-link; allow duplicate UCRT/CPMT symbols.
       Seq("-fuse-ld=lld", "-Wl,/force:multiple")
-    } else if (
-      config.targetsLinux &&
-      config.compilerConfig.buildTarget == BuildTarget.Application &&
-      (isHelixStatepointEnabled(config, env) ||
-        isLlvmStatepointStackMapEnabled(config, env))
-    ) {
-      // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
-      // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
-      // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
-      // Linking with `-no-pie` avoids DT_TEXTREL / ld.bfd -pie double-slide
-      // bugs on `.llvm_stackmaps`.
-      Seq("-no-pie")
-    } else Nil
+    } else HelixLLVMConfig.extraLinkFlags(config, env)
   }
 
   private def prepareLinkCommand(

@@ -66,8 +66,8 @@ class LLVMOptionsTest {
   @Test def stackFrameDisabledByDefault(): Unit = {
     val c = helixLinux64()
     for (env <- Seq(envOf(), envOf("GC_HELIX_STACKFRAME" -> "0"), envOf("GC_HELIX_STACKFRAME" -> "false"))) {
-      assertFalse(LLVM.isHelixStackFrameEnabled(c, env))
-      assertEquals(Nil, LLVM.stackFrameCompileFlags(c, env))
+      assertFalse(HelixLLVMConfig.isHelixStackFrameEnabled(c, env))
+      assertEquals(Nil, HelixLLVMConfig.stackFrameCompileFlags(c, env))
     }
   }
 
@@ -75,13 +75,13 @@ class LLVMOptionsTest {
     val env = envOf("GC_HELIX_STATEPOINT" -> "1", "GC_HELIX_STACKFRAME" -> "1")
     // Non-Helix GC
     val immixEx = expectBuildException(
-      LLVM.isHelixStackFrameEnabled(config(_.withGC(GC.immix)), env)
+      HelixLLVMConfig.isHelixStackFrameEnabled(config(_.withGC(GC.immix)), env)
     )
     assertTrue(immixEx.getMessage.contains("GC.helix"))
 
     // Statepoint disabled
     val noSpEx = expectBuildException(
-      LLVM.isHelixStackFrameEnabled(
+      HelixLLVMConfig.isHelixStackFrameEnabled(
         helixLinux64(),
         envOf("GC_HELIX_STACKFRAME" -> "1")
       )
@@ -90,7 +90,7 @@ class LLVMOptionsTest {
 
     // Windows target
     val winEx = expectBuildException(
-      LLVM.isHelixStackFrameEnabled(
+      HelixLLVMConfig.isHelixStackFrameEnabled(
         helixLinux64("x86_64-pc-windows-msvc"),
         env
       )
@@ -99,7 +99,7 @@ class LLVMOptionsTest {
 
     // 32-bit target
     val x86Ex = expectBuildException(
-      LLVM.isHelixStackFrameEnabled(
+      HelixLLVMConfig.isHelixStackFrameEnabled(
         helixLinux64("i686-unknown-linux-gnu"),
         env
       )
@@ -108,7 +108,7 @@ class LLVMOptionsTest {
 
     // Unsupported 64-bit architecture
     val riscvEx = expectBuildException(
-      LLVM.isHelixStackFrameEnabled(
+      HelixLLVMConfig.isHelixStackFrameEnabled(
         helixLinux64("riscv64-unknown-linux-gnu"),
         env
       )
@@ -121,7 +121,7 @@ class LLVMOptionsTest {
     val altDir = Files.createTempDirectory("helix-sf-alt")
     try {
       def populateSources(root: java.nio.file.Path): Unit = {
-        LLVM.stackFrameSources.foreach { rel =>
+        HelixLLVMConfig.stackFrameSources.foreach { rel =>
           val src = root.resolve(rel)
           Files.createDirectories(src.getParent)
           Files.write(src, Array.emptyByteArray)
@@ -149,10 +149,13 @@ class LLVMOptionsTest {
         "SCALANATIVE_HELIX_STACKFRAME_DIR" -> altDir.toAbsolutePath.normalize().toString
       )
 
-      assertTrue(LLVM.isHelixStackFrameEnabled(c, onEnv))
+      assertTrue(HelixLLVMConfig.isHelixStackFrameEnabled(c, onEnv))
       val normalizedTmp = tmpDir.toAbsolutePath.normalize()
-      assertEquals(Some(normalizedTmp), LLVM.explicitStackFrameDir(c, onEnv))
-      val flags = LLVM.stackFrameCompileFlags(c, onEnv)
+      assertEquals(
+        Some(normalizedTmp),
+        HelixLLVMConfig.explicitStackFrameDir(c, onEnv)
+      )
+      val flags = HelixLLVMConfig.stackFrameCompileFlags(c, onEnv)
       val expectedIncludes = Seq(
         s"-I$normalizedTmp"
       )
@@ -163,7 +166,7 @@ class LLVMOptionsTest {
       )
       assertEquals(
         Seq("-DSCALANATIVE_HELIX_STACKFRAME"),
-        LLVM.stackFrameCompileFlags(c, bundledOnEnv)
+        HelixLLVMConfig.stackFrameCompileFlags(c, bundledOnEnv)
       )
 
       // Override -I must strictly precede any bundled gc/shared/stackslice -I flag
@@ -187,10 +190,16 @@ class LLVMOptionsTest {
         compiled.count(_ == overrideFlag)
       )
 
-      val baseKey = LLVM.helixCompileCacheKey(c, onEnv)
-      assertNotEquals(LLVM.helixCompileCacheKey(c, offEnv), baseKey)
-      assertNotEquals(LLVM.helixCompileCacheKey(c, postOptEnv), baseKey)
-      assertNotEquals(LLVM.helixCompileCacheKey(c, altDirEnv), baseKey)
+      val baseKey = HelixLLVMConfig.helixCompileCacheKey(c, onEnv)
+      assertNotEquals(HelixLLVMConfig.helixCompileCacheKey(c, offEnv), baseKey)
+      assertNotEquals(
+        HelixLLVMConfig.helixCompileCacheKey(c, postOptEnv),
+        baseKey
+      )
+      assertNotEquals(
+        HelixLLVMConfig.helixCompileCacheKey(c, altDirEnv),
+        baseKey
+      )
     } finally {
       def deleteTree(root: java.nio.file.Path): Unit =
         if (Files.exists(root)) {
@@ -220,12 +229,15 @@ class LLVMOptionsTest {
         "GC_HELIX_SP_PLUGIN" -> spPlugin.toAbsolutePath.toString
       )
       val baseEnv = envOf(basePairs: _*)
-      val baseKey = LLVM.helixCompileCacheKey(c, baseEnv)
+      val baseKey = HelixLLVMConfig.helixCompileCacheKey(c, baseEnv)
       assertNotEquals(
         baseKey,
-        LLVM.helixCompileCacheKey(c, envOf(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*))
+        HelixLLVMConfig.helixCompileCacheKey(
+          c,
+          envOf(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*)
+        )
       )
-      val withOptKey = LLVM.helixCompileCacheKey(
+      val withOptKey = HelixLLVMConfig.helixCompileCacheKey(
         c,
         envOf(basePairs :+ ("GC_HELIX_OPT_PLUGIN" -> optPlugin.toAbsolutePath.toString): _*)
       )
@@ -233,7 +245,7 @@ class LLVMOptionsTest {
 
       // Changing plugin file size invalidates cached key.
       Files.write(spPlugin, Array[Byte](1, 2, 3, 4, 5, 6))
-      assertNotEquals(baseKey, LLVM.helixCompileCacheKey(c, baseEnv))
+      assertNotEquals(baseKey, HelixLLVMConfig.helixCompileCacheKey(c, baseEnv))
     } finally {
       Files.deleteIfExists(spPlugin)
       Files.deleteIfExists(optPlugin)
@@ -247,7 +259,9 @@ class LLVMOptionsTest {
         .withLTO(LTO.thin)
         .withTargetTriple("x86_64-unknown-linux-gnu")
     )
-    val ex = expectBuildException(LLVM.isHelixPostOptStatepointEnabled(ltoCfg, env))
+    val ex = expectBuildException(
+      HelixLLVMConfig.isHelixPostOptStatepointEnabled(ltoCfg, env)
+    )
     assertTrue(ex.getMessage.contains("LTO"))
   }
 
@@ -258,7 +272,7 @@ class LLVMOptionsTest {
       "GC_HELIX_STACKFRAME" -> "1",
       "SCALANATIVE_HELIX_STACKFRAME_DIR" -> "/nonexistent/stack_frame_slice"
     )
-    val ex = expectBuildException(LLVM.explicitStackFrameDir(c, env))
+    val ex = expectBuildException(HelixLLVMConfig.explicitStackFrameDir(c, env))
     assertTrue(ex.getMessage.contains("missing required source file"))
   }
 
@@ -266,9 +280,12 @@ class LLVMOptionsTest {
     for (gc <- Seq(GC.commix, GC.immix)) {
       val c = config(_.withGC(gc).withTargetTriple("x86_64-unknown-linux-gnu"))
       for (env <- Seq(envOf(), envOf("SCALANATIVE_PRECISE_STACK" -> "0"), envOf("SCALANATIVE_PRECISE_STACK" -> "false"))) {
-        assertFalse(LLVM.isPreciseStackEnabled(c, env))
-        assertEquals(Nil, LLVM.preciseStackCompileFlags(c, env))
-        assertEquals((false, None), LLVM.preciseStackCompileCacheKey(c, env))
+        assertFalse(HelixLLVMConfig.isPreciseStackEnabled(c, env))
+        assertEquals(Nil, HelixLLVMConfig.preciseStackCompileFlags(c, env))
+        assertEquals(
+          (false, None),
+          HelixLLVMConfig.preciseStackCompileCacheKey(c, env)
+        )
       }
     }
   }
@@ -279,11 +296,14 @@ class LLVMOptionsTest {
     for (gc <- Seq(GC.commix, GC.immix); triple <- Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")) {
       implicit val c: Config = config(_.withGC(gc).withTargetTriple(triple))
       implicit val nullAnalysis: ReachabilityAnalysis.Result = null
-      assertTrue(LLVM.isPreciseStackEnabled(c, onEnv))
-      assertEquals(Seq("-DSCALANATIVE_PRECISE_STACK"), LLVM.preciseStackCompileFlags(c, onEnv))
+      assertTrue(HelixLLVMConfig.isPreciseStackEnabled(c, onEnv))
+      assertEquals(
+        Seq("-DSCALANATIVE_PRECISE_STACK"),
+        HelixLLVMConfig.preciseStackCompileFlags(c, onEnv)
+      )
       assertNotEquals(
-        LLVM.preciseStackCompileCacheKey(c, offEnv),
-        LLVM.preciseStackCompileCacheKey(c, onEnv)
+        HelixLLVMConfig.preciseStackCompileCacheKey(c, offEnv),
+        HelixLLVMConfig.preciseStackCompileCacheKey(c, onEnv)
       )
       val offFlags = LLVM.compileFlags("/src/Marker.c", Nil, offEnv)
       val onFlags = LLVM.compileFlags("/src/Marker.c", Nil, onEnv)
@@ -295,7 +315,7 @@ class LLVMOptionsTest {
   @Test def preciseStackFailsClosedOnInvalidConfig(): Unit = {
     val onEnv = envOf("SCALANATIVE_PRECISE_STACK" -> "1")
     val noneEx = expectBuildException(
-      LLVM.isPreciseStackEnabled(
+      HelixLLVMConfig.isPreciseStackEnabled(
         config(_.withGC(GC.none).withTargetTriple("x86_64-unknown-linux-gnu")),
         onEnv
       )
@@ -303,7 +323,7 @@ class LLVMOptionsTest {
     assertTrue(noneEx.getMessage.contains("GC.commix or GC.immix"))
 
     val boehmEx = expectBuildException(
-      LLVM.isPreciseStackEnabled(
+      HelixLLVMConfig.isPreciseStackEnabled(
         config(_.withGC(GC.boehm).withTargetTriple("x86_64-unknown-linux-gnu")),
         onEnv
       )
@@ -311,12 +331,12 @@ class LLVMOptionsTest {
     assertTrue(boehmEx.getMessage.contains("GC.commix or GC.immix"))
 
     val helixEx = expectBuildException(
-      LLVM.isPreciseStackEnabled(helixLinux64(), onEnv)
+      HelixLLVMConfig.isPreciseStackEnabled(helixLinux64(), onEnv)
     )
     assertTrue(helixEx.getMessage.contains("GC.commix or GC.immix"))
 
     val winEx = expectBuildException(
-      LLVM.isPreciseStackEnabled(
+      HelixLLVMConfig.isPreciseStackEnabled(
         config(_.withGC(GC.commix).withTargetTriple("x86_64-pc-windows-msvc")),
         onEnv
       )
@@ -324,7 +344,7 @@ class LLVMOptionsTest {
     assertTrue(winEx.getMessage.contains("64-bit Unix"))
 
     val x86Ex = expectBuildException(
-      LLVM.isPreciseStackEnabled(
+      HelixLLVMConfig.isPreciseStackEnabled(
         config(_.withGC(GC.immix).withTargetTriple("i686-unknown-linux-gnu")),
         onEnv
       )
@@ -332,7 +352,7 @@ class LLVMOptionsTest {
     assertTrue(x86Ex.getMessage.contains("64-bit Unix"))
 
     val riscvEx = expectBuildException(
-      LLVM.isPreciseStackEnabled(
+      HelixLLVMConfig.isPreciseStackEnabled(
         config(_.withGC(GC.commix).withTargetTriple("riscv64-unknown-linux-gnu")),
         onEnv
       )
@@ -351,8 +371,8 @@ class LLVMOptionsTest {
       for (gc <- Seq(GC.commix, GC.immix); triple <- Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")) {
         implicit val c: Config = config(_.withGC(gc).withTargetTriple(triple))
         implicit val nullAnalysis: ReachabilityAnalysis.Result = null
-        assertFalse(LLVM.isLlvmStatepointStackMapEnabled(c, offEnv))
-        assertTrue(LLVM.isLlvmStatepointStackMapEnabled(c, onEnv))
+        assertFalse(HelixLLVMConfig.isLlvmStatepointStackMapEnabled(c, offEnv))
+        assertTrue(HelixLLVMConfig.isLlvmStatepointStackMapEnabled(c, onEnv))
 
         val offIrFlags = LLVM.compileFlags("/src/app.ll", Nil, offEnv)
         val onIrFlags = LLVM.compileFlags("/src/app.ll", Nil, onEnv)
@@ -393,40 +413,56 @@ class LLVMOptionsTest {
           "SCALANATIVE_PRECISE_STACK" -> "0",
           "GC_HELIX_SP_PLUGIN" -> fakePlugin.toAbsolutePath.toString
         )
-        assertEquals((false, None), LLVM.preciseStackCompileCacheKey(commixCfg, offEnv))
         assertEquals(
           (false, None),
-          LLVM.preciseStackCompileCacheKey(commixCfg, disabledWithPluginEnv)
+          HelixLLVMConfig.preciseStackCompileCacheKey(commixCfg, offEnv)
+        )
+        assertEquals(
+          (false, None),
+          HelixLLVMConfig.preciseStackCompileCacheKey(
+            commixCfg,
+            disabledWithPluginEnv
+          )
         )
         assertEquals(
           (true, Some(fakePlugin.toAbsolutePath.toString)),
-          LLVM.preciseStackCompileCacheKey(commixCfg, onEnv)
+          HelixLLVMConfig.preciseStackCompileCacheKey(commixCfg, onEnv)
         )
         assertNotEquals(
-          LLVM.preciseStackCompileCacheKey(commixCfg, onEnv),
-          LLVM.preciseStackCompileCacheKey(commixCfg, otherEnv)
+          HelixLLVMConfig.preciseStackCompileCacheKey(commixCfg, onEnv),
+          HelixLLVMConfig.preciseStackCompileCacheKey(commixCfg, otherEnv)
         )
       } finally {
         Files.deleteIfExists(otherPlugin)
       }
 
       // Negative gating: non-Commix/Immix GCs and unsupported targets stay disabled.
-      assertFalse(LLVM.isLlvmStatepointStackMapEnabled(config(_.withGC(GC.boehm)), offEnv))
-      assertFalse(LLVM.isLlvmStatepointStackMapEnabled(config(_.withGC(GC.none)), offEnv))
+      assertFalse(
+        HelixLLVMConfig.isLlvmStatepointStackMapEnabled(
+          config(_.withGC(GC.boehm)),
+          offEnv
+        )
+      )
+      assertFalse(
+        HelixLLVMConfig.isLlvmStatepointStackMapEnabled(
+          config(_.withGC(GC.none)),
+          offEnv
+        )
+      )
       expectBuildException(
-        LLVM.isLlvmStatepointStackMapEnabled(
+        HelixLLVMConfig.isLlvmStatepointStackMapEnabled(
           config(_.withGC(GC.boehm).withTargetTriple("x86_64-unknown-linux-gnu")),
           onEnv
         )
       )
       expectBuildException(
-        LLVM.isLlvmStatepointStackMapEnabled(
+        HelixLLVMConfig.isLlvmStatepointStackMapEnabled(
           config(_.withGC(GC.commix).withTargetTriple("x86_64-pc-windows-gnu")),
           onEnv
         )
       )
       expectBuildException(
-        LLVM.isLlvmStatepointStackMapEnabled(
+        HelixLLVMConfig.isLlvmStatepointStackMapEnabled(
           config(_.withGC(GC.immix).withTargetTriple("i686-unknown-linux-gnu")),
           onEnv
         )
