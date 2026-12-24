@@ -760,6 +760,29 @@ private[scalanative] object LLVM {
     }
   }
 
+  private[build] def platformLinkFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] = {
+    if (config.targetsWindows) {
+      // https://github.com/scala-native/scala-native/issues/2372
+      // Clang 22+ defaults to lld-link; allow duplicate UCRT/CPMT symbols.
+      Seq("-fuse-ld=lld", "-Wl,/force:multiple")
+    } else if (
+      config.targetsLinux &&
+      config.compilerConfig.buildTarget == BuildTarget.Application &&
+      (isHelixStatepointEnabled(config, env) ||
+        isLlvmStatepointStackMapEnabled(config, env))
+    ) {
+      // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
+      // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
+      // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
+      // Linking with `-no-pie` avoids DT_TEXTREL / ld.bfd -pie double-slide
+      // bugs on `.llvm_stackmaps`.
+      Seq("-no-pie")
+    } else Nil
+  }
+
   private def prepareLinkCommand(
       objectsPaths: Seq[Path]
   )(implicit config: Config, analysis: ReachabilityAnalysis.Result) = {
@@ -796,21 +819,7 @@ private[scalanative] object LLVM {
 
     val debugFlags = sourceLevelDebugFlags
 
-    val platformFlags =
-      if (config.targetsWindows) {
-        // https://github.com/scala-native/scala-native/issues/2372
-        // Clang 22+ defaults to lld-link; allow duplicate UCRT/CPMT symbols.
-        Seq("-fuse-ld=lld", "-Wl,/force:multiple")
-      } else if (
-        config.targetsLinux &&
-        config.compilerConfig.buildTarget == BuildTarget.Application &&
-        isHelixStatepointEnabled
-      ) {
-        // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
-        // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
-        // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
-        Seq("-no-pie")
-      } else Nil
+    val platformFlags = platformLinkFlags(config, sys.env.get)
 
     // This is to ensure that the load path of the resulting dynamic library
     // only contains the library filename, instead of the full path

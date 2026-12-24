@@ -436,4 +436,49 @@ class LLVMOptionsTest {
       Files.deleteIfExists(fakePlugin)
     }
   }
+
+  @Test def linuxAppLinksNoPieForPreciseStackAndHelixStatepoints(): Unit = {
+    val offEnv = envOf()
+    val preciseStackEnv = envOf("SCALANATIVE_PRECISE_STACK" -> "1")
+    val triples = Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+
+    for (gc <- Seq(GC.commix, GC.immix); triple <- triples) {
+      val appCfg = config(
+        _.withGC(gc)
+          .withTargetTriple(triple)
+          .withBuildTarget(BuildTarget.Application)
+      )
+      assertEquals(
+        Seq("-no-pie"),
+        LLVM.platformLinkFlags(appCfg, preciseStackEnv)
+      )
+      assertEquals(Nil, LLVM.platformLinkFlags(appCfg, offEnv))
+
+      val libCfg = config(
+        _.withGC(gc)
+          .withTargetTriple(triple)
+          .withBuildTarget(BuildTarget.LibraryDynamic)
+      )
+      assertEquals(Nil, LLVM.platformLinkFlags(libCfg, preciseStackEnv))
+    }
+
+    val helixAppCfg = config(
+      _.withGC(GC.helix)
+        .withTargetTriple("x86_64-unknown-linux-gnu")
+        .withBuildTarget(BuildTarget.Application)
+    )
+    assertEquals(Nil, LLVM.platformLinkFlags(helixAppCfg, offEnv))
+    assertEquals(
+      Seq("-no-pie"),
+      LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_DIRECT_SP" -> "1"))
+    )
+    assertEquals(
+      Seq("-no-pie"),
+      LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_POST_OPT_SP" -> "1"))
+    )
+    assertEquals(
+      Seq("-no-pie"),
+      LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_STATEPOINT" -> "1"))
+    )
+  }
 }
