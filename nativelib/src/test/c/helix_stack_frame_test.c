@@ -1884,6 +1884,533 @@ static void test_stage13_relocate_autopin_hazards_and_multiframe(void) {
     printf("[PASS] test_stage13_relocate_autopin_hazards_and_multiframe\n");
 }
 
+
+/* ============================================================================
+ * Step 2 tests: P1-1 C-shim frame stripping & P1-2 pre-CSet validation /
+ * waitingStacks visitor registration.
+ * ============================================================================ */
+
+typedef struct Step2StripFrame {
+    uintptr_t pc;
+    StackFrameLookupStatus kind;
+    uint32_t frameSizeBytes;
+    uint32_t callerSpDeltaBytes;
+    int32_t returnAddrOffset;
+    uint32_t csrPresentMask;
+    uint32_t csrSaveOffsets[REFMAP_MAX_CSR_REGS];
+    uint32_t mapOffset;
+} Step2StripFrame;
+
+typedef struct Step2StripCtx {
+    const Step2StripFrame *frames;
+    size_t count;
+    const uint8_t *pool;
+    uint32_t poolLen;
+} Step2StripCtx;
+
+static StackFrameLookupStatus step2StripLookup(uintptr_t strippedIP,
+                                               SafepointFrameInfo *outInfo,
+                                               void *lookupCtx) {
+    const Step2StripCtx *c = (const Step2StripCtx *)lookupCtx;
+    for (size_t i = 0; i < c->count; ++i) {
+        if (c->frames[i].pc == strippedIP) {
+            if (outInfo != NULL) {
+                memset(outInfo, 0, sizeof(*outInfo));
+                outInfo->mapOffset = c->frames[i].mapOffset;
+                outInfo->frameSizeBytes = c->frames[i].frameSizeBytes;
+                outInfo->callerSpDeltaBytes = c->frames[i].callerSpDeltaBytes;
+                outInfo->returnAddrOffset = c->frames[i].returnAddrOffset;
+                outInfo->csrPresentMask = c->frames[i].csrPresentMask;
+                for (uint32_t r = 0; r < REFMAP_MAX_CSR_REGS; ++r) {
+                    outInfo->csrSaveOffsets[r] = c->frames[i].csrSaveOffsets[r];
+                }
+            }
+            return c->frames[i].kind;
+        }
+    }
+    return SFS_LOOKUP_UNKNOWN;
+}
+
+static void test_step2_oneshot_strip_c_shim_frames(void) {
+    const uintptr_t cInnerPc = 0xA1010ULL;
+    const uintptr_t cOuterPc = 0xA1020ULL;
+    const uintptr_t managedPc = 0xA1030ULL;
+    const uintptr_t oldBase = 0x40000000ULL;
+    const uintptr_t delta = 0x00200000ULL;
+
+    /* Encode one direct stack slot at offset 0 for the managed frame. */
+    uint8_t pool[64];
+    uint32_t poolLen = 0u;
+    uint8_t scratch[128];
+    int32_t directOffs[] = {0};
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 1u;
+    raw.directStackOffsetsBytes = directOffs;
+    raw.directRegMask = 0x3U;
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolLen) == REFMAP_OK);
+
+    /* Stack layout (low addr -> high addr):
+     * [0x00..0x1F] inner C frame (32B): csr[0] at +0x08, returnIP=cOuterPc at +0x18
+     * [0x20..0x3F] outer C frame (32B): csr[0] at +0x00 (overrides inner),
+     *                                    csr[1] at +0x08, returnIP=managedPc at +0x18
+     * [0x40..0x5F] managed frame (32B): direct ptr slot at +0x00, returnIP=0 at +0x18
+     */
+    _Alignas(16) uint8_t stack[96];
+    memset(stack, 0, sizeof(stack));
+    uintptr_t *w = (uintptr_t *)stack;
+    w[1] = oldBase + 0x1110ULL; /* inner csr[0] (should be overridden) */
+    w[3] = cOuterPc;            /* inner RA */
+    w[4] = oldBase + 0x2220ULL; /* outer csr[0] (winning value) */
+    w[5] = oldBase + 0x3330ULL; /* outer csr[1] */
+    w[7] = managedPc;           /* outer RA */
+    w[8] = oldBase + 0x4440ULL; /* managed direct slot */
+    w[11] = 0u;                 /* managed RA = end */
+
+    Step2StripFrame lframes[3];
+    memset(lframes, 0, sizeof(lframes));
+    lframes[0].pc = cInnerPc;
+    lframes[0].kind = SFS_LOOKUP_C_TRANSITION;
+    lframes[0].frameSizeBytes = 32u;
+    lframes[0].callerSpDeltaBytes = 32u;
+    lframes[0].returnAddrOffset = 24;
+    lframes[0].csrPresentMask = 0x1U;
+    lframes[0].csrSaveOffsets[0] = 8u;
+
+    lframes[1].pc = cOuterPc;
+    lframes[1].kind = SFS_LOOKUP_C_TRANSITION;
+    lframes[1].frameSizeBytes = 32u;
+    lframes[1].callerSpDeltaBytes = 32u;
+    lframes[1].returnAddrOffset = 24;
+    lframes[1].csrPresentMask = 0x3U;
+    lframes[1].csrSaveOffsets[0] = 0u;
+    lframes[1].csrSaveOffsets[1] = 8u;
+
+    lframes[2].pc = managedPc;
+    lframes[2].kind = SFS_LOOKUP_EXACT;
+    lframes[2].frameSizeBytes = 32u;
+    lframes[2].callerSpDeltaBytes = 32u;
+    lframes[2].returnAddrOffset = 24;
+    lframes[2].mapOffset = 0u;
+
+    Step2StripCtx lctx = {lframes, 3u, pool, poolLen};
+
+    uintptr_t outSp = 0u, outIp = 0u;
+    uint16_t outMask = 0u;
+    uintptr_t outRegs[REFMAP_MAX_CSR_REGS];
+    uintptr_t outAddrs[REFMAP_MAX_CSR_REGS];
+    memset(outRegs, 0, sizeof(outRegs));
+    memset(outAddrs, 0, sizeof(outAddrs));
+
+    assert(StackSliceDelimccOneshot_StripCShimFrames(
+        (uintptr_t)stack, (uintptr_t)(stack + sizeof(stack)), cInnerPc, 0u,
+        NULL, step2StripLookup, &lctx, SFS_C_SHIM_MAX_FRAMES, &outSp, &outIp,
+        &outMask, outRegs, outAddrs));
+    assert(outSp == (uintptr_t)(stack + 64u));
+    assert(outIp == managedPc);
+    assert(outMask == 0x3U);
+    assert(outRegs[0] == oldBase + 0x2220ULL); /* outer overrides inner */
+    assert(outRegs[1] == oldBase + 0x3330ULL);
+    assert(outAddrs[0] == (uintptr_t)&w[4]);
+    assert(outAddrs[1] == (uintptr_t)&w[5]);
+
+    /* Fail-closed checks:
+     * (a) already SFS_LOOKUP_EXACT returns false */
+    uintptr_t dummySp = 0xDEADu;
+    assert(!StackSliceDelimccOneshot_StripCShimFrames(
+        (uintptr_t)(stack + 64u), (uintptr_t)(stack + sizeof(stack)), managedPc,
+        0u, NULL, step2StripLookup, &lctx, SFS_C_SHIM_MAX_FRAMES, &dummySp,
+        &outIp, &outMask, outRegs, outAddrs));
+    assert(dummySp == 0xDEADu);
+
+    /* (b) maxCFrames exceeded (only 1 allowed, 2 C frames exist) */
+    assert(!StackSliceDelimccOneshot_StripCShimFrames(
+        (uintptr_t)stack, (uintptr_t)(stack + sizeof(stack)), cInnerPc, 0u,
+        NULL, step2StripLookup, &lctx, 1u, &dummySp, &outIp, &outMask, outRegs,
+        outAddrs));
+    assert(dummySp == 0xDEADu);
+
+    /* (c) unknown IP returns false */
+    assert(!StackSliceDelimccOneshot_StripCShimFrames(
+        (uintptr_t)stack, (uintptr_t)(stack + sizeof(stack)), 0xBAD0CULL, 0u,
+        NULL, step2StripLookup, &lctx, SFS_C_SHIM_MAX_FRAMES, &dummySp, &outIp,
+        &outMask, outRegs, outAddrs));
+
+    /* Publish the stripped slice and verify RelocateSliceSTW succeeds WITHOUT
+     * auto-pinning, rewriting both managed direct slot and saved CSRs. */
+    SafepointFrameInfo sfi[1];
+    memset(sfi, 0, sizeof(sfi));
+    sfi[0].mapOffset = 0u;
+    sfi[0].frameSizeBytes = 32u;
+    sfi[0].callerSpDeltaBytes = 32u;
+    sfi[0].returnAddrOffset = 24;
+    uintptr_t pcs[1] = {managedPc};
+    HelixStackFrameState st;
+    initHelixMockIndex(&st, pool, poolLen, pcs, sfi, 1u);
+
+    StackFrameSlice sfs;
+    StackFrameSlice_Init(&sfs, outSp, 32u, 0u, NULL);
+    sfs.topCsrValidMask = outMask;
+    if (outMask != 0u) {
+        memcpy(sfs.topRegSaveSlots, outRegs, sizeof(outRegs));
+    }
+    StackFrameSlice_Publish(&sfs, outIp, false, NULL, NULL);
+
+    Stage13FwdCtx fctx = {oldBase, delta, 0u};
+    HelixSfv2WalkResult wres;
+    assert(HelixStackFrame_RelocateSliceSTW(&st, &sfs, stage13ForwardFn, &fctx,
+                                            &wres));
+    assert(wres.status == REFMAP_OK);
+    assert(!wres.fellBack);
+    assert(!StackFrameSlice_IsPinned(&sfs));
+    assert(w[8] == oldBase + 0x4440ULL + delta);
+    assert(sfs.topRegSaveSlots[0] == oldBase + 0x2220ULL + delta);
+    assert(sfs.topRegSaveSlots[1] == oldBase + 0x3330ULL + delta);
+
+    /* Full scalanative_helix_oneshot_sfs_park_ex -> RelocateSliceSTW ->
+     * scalanative_helix_oneshot_sfs_resume_ex round-trip check (using
+     * unstripped managed frame + explicit saved CSR addrs to verify writeback
+     * for relocated CSRs and skip for unchanged CSRs). */
+    _Alignas(16) uint8_t rtStack[128];
+    memset(rtStack, 0, sizeof(rtStack));
+    uintptr_t *rw = (uintptr_t *)rtStack;
+    rw[4] = oldBase + 0x6000ULL; /* simulated saved CSR 0 */
+    rw[5] = oldBase + 0x7000ULL; /* simulated saved CSR 1 */
+    rw[8] = oldBase + 0x8000ULL; /* managed frame direct slot */
+    StackFrameSlice rtSfs;
+    memset(&rtSfs, 0, sizeof(rtSfs));
+    uint16_t rtMask = 0U;
+    uintptr_t rtAddrs[REFMAP_MAX_CSR_REGS];
+    uintptr_t rtOrig[REFMAP_MAX_CSR_REGS];
+    memset(rtAddrs, 0, sizeof(rtAddrs));
+    memset(rtOrig, 0, sizeof(rtOrig));
+    HelixStackFrame_SetActiveState(&st);
+    assert(scalanative_helix_oneshot_sfs_park_ex(
+        &rtSfs, rtStack + 48u, 16u, rtStack + sizeof(rtStack),
+        (void *)managedPc, NULL, 0u, &rtMask, rtAddrs, rtOrig));
+    HelixStackFrame_SetActiveState(NULL);
+    /* Seed top CSRs directly to exercise resume_ex writeback & unchanged-skip. */
+    rtMask = 0x7U;
+    rtAddrs[0] = (uintptr_t)&rw[4];
+    rtAddrs[1] = (uintptr_t)&rw[5];
+    rtAddrs[2] = (uintptr_t)&rw[6];
+    rtOrig[0] = oldBase + 0x6000ULL;
+    rtOrig[1] = oldBase + 0x7000ULL;
+    rtOrig[2] = 0x12345678ULL;
+    rw[6] = 0x99999999ULL; /* sentinel: must stay untouched because orig == relocated */
+    rtSfs.topCsrValidMask = 0x7U;
+    rtSfs.topRegSaveSlots[0] = oldBase + 0x6000ULL;
+    rtSfs.topRegSaveSlots[1] = oldBase + 0x7000ULL;
+    rtSfs.topRegSaveSlots[2] = 0x12345678ULL;
+    assert(HelixStackFrame_RelocateSliceSTW(&st, &rtSfs, stage13ForwardFn, &fctx,
+                                            &wres));
+    assert(wres.status == REFMAP_OK);
+    scalanative_helix_oneshot_sfs_resume_ex(&rtSfs, rtMask, rtAddrs, rtOrig);
+    assert(rw[4] == oldBase + 0x6000ULL + delta);
+    assert(rw[5] == oldBase + 0x7000ULL + delta);
+    assert(rw[6] == 0x99999999ULL); /* unchanged CSR skipped */
+
+    free(st.smIndex.hashSlots);
+    printf("[PASS] test_step2_oneshot_strip_c_shim_frames\n");
+}
+
+static void test_step2_multishot_strip_c_shim_and_resume_rewind(void) {
+    const uintptr_t cPc = 0xB1010ULL;
+    const uintptr_t managedPc = 0xB1020ULL;
+    const uintptr_t oldBase = 0x50000000ULL;
+
+    Step2StripFrame lframes[2];
+    memset(lframes, 0, sizeof(lframes));
+    lframes[0].pc = cPc;
+    lframes[0].kind = SFS_LOOKUP_C_TRANSITION;
+    lframes[0].frameSizeBytes = 32u;
+    lframes[0].callerSpDeltaBytes = 32u;
+    lframes[0].returnAddrOffset = 24;
+    lframes[0].csrPresentMask = 0x1U;
+    lframes[0].csrSaveOffsets[0] = 8u;
+
+    lframes[1].pc = managedPc;
+    lframes[1].kind = SFS_LOOKUP_EXACT;
+    lframes[1].frameSizeBytes = 32u;
+    lframes[1].callerSpDeltaBytes = 32u;
+    lframes[1].returnAddrOffset = 24;
+
+    Step2StripCtx lctx = {lframes, 2u, NULL, 0u};
+
+    const uint32_t totalPayloadSize = 64u;
+    const size_t bufSize =
+        StackSliceDelimccMultishot_CalcBufferSize(totalPayloadSize, 0u);
+    uint8_t *buf = (uint8_t *)calloc(1u, bufSize);
+    assert(buf != NULL);
+
+    StackFrameSlice *sfs = (StackFrameSlice *)buf;
+    uint8_t *fullPayload = buf + sizeof(StackFrameSlice);
+    uintptr_t *pw = (uintptr_t *)fullPayload;
+    pw[1] = oldBase + 0x1230ULL; /* C frame csr[0] */
+    pw[3] = managedPc;           /* C frame RA */
+    pw[4] = oldBase + 0x5670ULL; /* managed frame direct slot */
+
+    uintptr_t strippedBase = 0u, strippedIp = 0u;
+    uint32_t strippedSize = 0u;
+    uint16_t strippedMask = 0u;
+    uintptr_t strippedRegs[REFMAP_MAX_CSR_REGS];
+    uint16_t strippedAddrMask = 0u;
+    uint32_t strippedRelOffsets[REFMAP_MAX_CSR_REGS];
+    memset(strippedRegs, 0, sizeof(strippedRegs));
+    memset(strippedRelOffsets, 0, sizeof(strippedRelOffsets));
+
+    /* Fail-closed negative bounds checks. */
+    assert(!StackSliceDelimccMultishot_StripCShimFrames(
+        (uintptr_t)fullPayload, 0u, cPc, 0u, NULL, step2StripLookup, &lctx,
+        SFS_C_SHIM_MAX_FRAMES, &strippedBase, &strippedSize, &strippedIp,
+        &strippedMask, strippedRegs, &strippedAddrMask, strippedRelOffsets));
+    assert(!StackSliceDelimccMultishot_StripCShimFrames(
+        UINTPTR_MAX - 15u, 32u, cPc, 0u, NULL, step2StripLookup, &lctx,
+        SFS_C_SHIM_MAX_FRAMES, &strippedBase, &strippedSize, &strippedIp,
+        &strippedMask, strippedRegs, &strippedAddrMask, strippedRelOffsets));
+    /* strippedSp >= payloadEnd rejected */
+    lframes[0].callerSpDeltaBytes = totalPayloadSize;
+    assert(!StackSliceDelimccMultishot_StripCShimFrames(
+        (uintptr_t)fullPayload, totalPayloadSize, cPc, 0u, NULL,
+        step2StripLookup, &lctx, SFS_C_SHIM_MAX_FRAMES, &strippedBase,
+        &strippedSize, &strippedIp, &strippedMask, strippedRegs,
+        &strippedAddrMask, strippedRelOffsets));
+    lframes[0].callerSpDeltaBytes = 32u;
+
+    assert(StackSliceDelimccMultishot_StripCShimFrames(
+        (uintptr_t)fullPayload, totalPayloadSize, cPc, 0u, NULL,
+        step2StripLookup, &lctx, SFS_C_SHIM_MAX_FRAMES, &strippedBase,
+        &strippedSize, &strippedIp, &strippedMask, strippedRegs,
+        &strippedAddrMask, strippedRelOffsets));
+    assert(strippedBase == (uintptr_t)(fullPayload + 32u));
+    assert(strippedSize == 32u);
+    assert(strippedIp == managedPc);
+    assert(strippedMask == 0x1U);
+    assert(strippedRegs[0] == oldBase + 0x1230ULL);
+    assert((strippedAddrMask & 0x1U) != 0U);
+    assert(strippedRelOffsets[0] == 8u);
+
+    sfs->strippedCsrAddrMask = strippedAddrMask;
+    memcpy(sfs->strippedCsrRelOffsets, strippedRelOffsets,
+           sizeof(sfs->strippedCsrRelOffsets));
+    assert(StackSliceDelimccMultishot_CaptureAfterMemcpy(
+               sfs, strippedBase, strippedSize, strippedIp, strippedMask,
+               strippedRegs, NULL, NULL, NULL) == REFMAP_OK);
+
+    assert(scalanative_helix_multishot_sfs_validate_inline(
+        sfs, totalPayloadSize, sizeof(StackFrameSlice)));
+    /* Invalid validate_inline inputs must fail closed. */
+    assert(!scalanative_helix_multishot_sfs_validate_inline(
+        NULL, totalPayloadSize, sizeof(StackFrameSlice)));
+    assert(!scalanative_helix_multishot_sfs_validate_inline(
+        sfs, 16u, sizeof(StackFrameSlice)));
+    assert(!scalanative_helix_multishot_sfs_validate_inline(
+        sfs, totalPayloadSize, sizeof(StackFrameSlice) + 16u));
+
+    /* Relocate via HelixStackFrame_RelocateSliceSTW under STW so the stripped
+     * C-shim CSR save slot pw[1] is patched before concurrent resume readers,
+     * keeping begin_resume_copy strictly read-only on livePayload. */
+    uint8_t msPool[64];
+    uint32_t msPoolLen = 0u;
+    uint8_t msScratch[128];
+    int32_t msDirectOffs[] = {0};
+    ReferenceMapRawDesc msRaw;
+    memset(&msRaw, 0, sizeof(msRaw));
+    msRaw.directRegMask = 0x1U;
+    msRaw.directStackCount = 1u;
+    msRaw.directStackOffsetsBytes = msDirectOffs;
+    assert(ReferenceMap_NormalizeAndEncode(&msRaw, msScratch, sizeof(msScratch),
+                                           msPool, sizeof(msPool),
+                                           &msPoolLen) == REFMAP_OK);
+    SafepointFrameInfo msSfi[1];
+    memset(msSfi, 0, sizeof(msSfi));
+    msSfi[0].mapOffset = 0u;
+    msSfi[0].frameSizeBytes = 32u;
+    msSfi[0].callerSpDeltaBytes = 32u;
+    msSfi[0].returnAddrOffset = 24;
+    uintptr_t msPcs[1] = {managedPc};
+    HelixStackFrameState msSt;
+    initHelixMockIndex(&msSt, msPool, msPoolLen, msPcs, msSfi, 1u);
+
+    const uintptr_t delta = 0x10000000ULL;
+    Stage13FwdCtx msFctx = {oldBase, delta, 0u};
+    HelixSfv2WalkResult msWres;
+    assert(HelixStackFrame_RelocateSliceSTW(&msSt, sfs, stage13ForwardFn,
+                                            &msFctx, &msWres));
+    assert(msWres.status == REFMAP_OK);
+    assert(pw[1] == oldBase + 0x1230ULL + delta);
+    assert(pw[4] == oldBase + 0x5670ULL + delta);
+    free(msSt.smIndex.hashSlots);
+
+    const void *resumePayload = NULL;
+    assert(scalanative_helix_multishot_sfs_begin_resume_copy(
+        sfs, &resumePayload, NULL, NULL, 0u));
+    /* Must rewind back to fullPayload so memcpy(target, src, continuation->size)
+     * never reads past the BlobArray, with pw[1] already relocated in STW. */
+    assert(resumePayload == (const void *)fullPayload);
+    assert(pw[1] == oldBase + 0x1230ULL + delta);
+
+    scalanative_helix_multishot_sfs_end_resume_copy(sfs);
+    free(buf);
+    printf("[PASS] test_step2_multishot_strip_c_shim_and_resume_rewind\n");
+}
+
+static void test_step2_pre_cset_validate_relocatable(void) {
+    const uintptr_t exactPc = 0xC1010ULL;
+    const uintptr_t cPc = 0xC1020ULL;
+    const uintptr_t unkPc = 0xC1030ULL;
+
+    uint8_t pool[64];
+    uint32_t poolLen = 0u;
+    uint8_t scratch[128];
+    int32_t directOffs[] = {0};
+    ReferenceMapRawDesc raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.directStackCount = 1u;
+    raw.directStackOffsetsBytes = directOffs;
+    assert(ReferenceMap_NormalizeAndEncode(&raw, scratch, sizeof(scratch),
+                                           pool, sizeof(pool),
+                                           &poolLen) == REFMAP_OK);
+
+    Step2StripFrame lframes[2];
+    memset(lframes, 0, sizeof(lframes));
+    lframes[0].pc = exactPc;
+    lframes[0].kind = SFS_LOOKUP_EXACT;
+    lframes[0].frameSizeBytes = 16u;
+    lframes[0].callerSpDeltaBytes = 16u;
+    lframes[0].returnAddrOffset = 8;
+    lframes[0].mapOffset = 0u;
+
+    lframes[1].pc = cPc;
+    lframes[1].kind = SFS_LOOKUP_C_TRANSITION;
+    lframes[1].frameSizeBytes = 16u;
+    lframes[1].callerSpDeltaBytes = 16u;
+    lframes[1].returnAddrOffset = 8;
+
+    Step2StripCtx lctx = {lframes, 2u, pool, poolLen};
+    _Alignas(16) uintptr_t payload[2] = {0u, 0u};
+
+    uint32_t framesValidated = 99u;
+
+    /* 1. Pure exact published slice -> relocatable. */
+    StackFrameSlice exactSfs;
+    StackFrameSlice_Init(&exactSfs, (uintptr_t)payload,
+                         (uint32_t)sizeof(payload), 0u, NULL);
+    StackFrameSlice_Publish(&exactSfs, exactPc, false, NULL, NULL);
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &exactSfs, pool, poolLen, step2StripLookup, &lctx, true,
+               &framesValidated) == REFMAP_OK);
+    assert(framesValidated == 1u);
+
+    /* 2. C-transition slice -> SFS_ERR_PINNED. */
+    StackFrameSlice cSfs;
+    StackFrameSlice_Init(&cSfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0u, NULL);
+    StackFrameSlice_Publish(&cSfs, cPc, false, NULL, NULL);
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &cSfs, pool, poolLen, step2StripLookup, &lctx, true,
+               &framesValidated) == SFS_ERR_PINNED);
+
+    /* 3. Unknown IP -> SFS_ERR_PINNED. */
+    StackFrameSlice uSfs;
+    StackFrameSlice_Init(&uSfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0u, NULL);
+    StackFrameSlice_Publish(&uSfs, unkPc, false, NULL, NULL);
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &uSfs, pool, poolLen, step2StripLookup, &lctx, true,
+               &framesValidated) == SFS_ERR_PINNED);
+
+    /* 3b. 2-frame failing chain: exact frame 0 -> C-transition frame 1. */
+    _Alignas(16) uintptr_t payload2[4] = {0u, cPc, 0u, 0u};
+    StackFrameSlice chainSfs;
+    StackFrameSlice_Init(&chainSfs, (uintptr_t)payload2,
+                         (uint32_t)sizeof(payload2), 0u, NULL);
+    StackFrameSlice_Publish(&chainSfs, exactPc, false, NULL, NULL);
+    framesValidated = 99u;
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &chainSfs, pool, poolLen, step2StripLookup, &lctx, true,
+               &framesValidated) == SFS_ERR_PINNED);
+    assert(framesValidated == 0u);
+
+    /* 4. Immutable exact slice -> SFS_ERR_PINNED. */
+    StackFrameSlice immSfs;
+    StackFrameSlice_Init(&immSfs, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         SFS_FLAG_IMMUTABLE, NULL);
+    StackFrameSlice_Publish(&immSfs, exactPc, false, NULL, NULL);
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &immSfs, pool, poolLen, step2StripLookup, &lctx, true,
+               NULL) == SFS_ERR_PINNED);
+
+    /* 5. Unpublished slice -> SFS_ERR_BUSY. */
+    StackFrameSlice busySfs;
+    StackFrameSlice_Init(&busySfs, (uintptr_t)payload,
+                         (uint32_t)sizeof(payload), 0u, NULL);
+    assert(StackFrameSlice_ValidateChainRelocatableSTW(
+               &busySfs, pool, poolLen, step2StripLookup, &lctx, true,
+               NULL) == SFS_ERR_BUSY);
+
+    printf("[PASS] test_step2_pre_cset_validate_relocatable\n");
+}
+
+static StackFrameSlice *g_step2WaitingSlices[2];
+static size_t g_step2WaitingCount = 0u;
+
+static bool step2WaitingVisitor(HelixSfv2VisitSliceFn visitFn, void *ctx) {
+    for (size_t i = 0; i < g_step2WaitingCount; ++i) {
+        if (!visitFn(g_step2WaitingSlices[i], ctx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct Step2VisitTrack {
+    size_t seen;
+    size_t stopAfter;
+} Step2VisitTrack;
+
+static bool step2VisitCb(void *sfs, void *ctx) {
+    Step2VisitTrack *t = (Step2VisitTrack *)ctx;
+    t->seen++;
+    return (t->stopAfter == 0u) || (t->seen < t->stopAfter);
+}
+
+static void test_step2_waiting_stacks_visitor_registration(void) {
+    StackFrameSlice s1, s2;
+    memset(&s1, 0, sizeof(s1));
+    memset(&s2, 0, sizeof(s2));
+    g_step2WaitingSlices[0] = &s1;
+    g_step2WaitingSlices[1] = &s2;
+    g_step2WaitingCount = 2u;
+
+    HelixStackFrame_RegisterOneshotWaitingVisitor(step2WaitingVisitor);
+
+    Step2VisitTrack t1 = {0u, 0u};
+    assert(HelixStackFrame_VisitWaitingStacks(step2VisitCb, &t1));
+    assert(t1.seen == 2u);
+
+    Step2VisitTrack t2 = {0u, 1u};
+    assert(!HelixStackFrame_VisitWaitingStacks(step2VisitCb, &t2));
+    assert(t2.seen == 1u);
+
+    HelixStackFrame_RegisterOneshotWaitingVisitor(NULL);
+    Step2VisitTrack t3 = {0u, 0u};
+    assert(!HelixStackFrame_VisitWaitingStacks(step2VisitCb, &t3));
+    assert(t3.seen == 0u);
+
+    /* Active state getter/setter roundtrip. */
+    HelixStackFrameState dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    HelixStackFrame_SetActiveState(&dummy);
+    assert(HelixStackFrame_GetActiveState() == &dummy);
+    HelixStackFrame_SetActiveState(NULL);
+    assert(HelixStackFrame_GetActiveState() == NULL);
+
+    printf("[PASS] test_step2_waiting_stacks_visitor_registration\n");
+}
+
 int main(void) {
     test_fail_closed_missing_inputs();
     test_missing_eh_frame_falls_back();
@@ -1907,6 +2434,10 @@ int main(void) {
     test_stage13_relocate_exact_and_dirty_invariants();
     test_stage13_relocate_derived_base_plus_offset();
     test_stage13_relocate_autopin_hazards_and_multiframe();
-    printf("ALL HelixStackFrame Stage 1+2+3+4+13 tests PASSED\n");
+    test_step2_oneshot_strip_c_shim_frames();
+    test_step2_multishot_strip_c_shim_and_resume_rewind();
+    test_step2_pre_cset_validate_relocatable();
+    test_step2_waiting_stacks_visitor_registration();
+    printf("ALL HelixStackFrame Stage 1+2+3+4+13+Step2 tests PASSED\n");
     return 0;
 }

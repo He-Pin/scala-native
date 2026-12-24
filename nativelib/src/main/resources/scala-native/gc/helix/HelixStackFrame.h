@@ -121,9 +121,17 @@ typedef bool (*HelixSfv2VisitSliceFn)(void *sfs, void *ctx);
 typedef bool (*HelixSfv2VisitHandleChainFn)(void *suspendedStackHandle,
                                             HelixSfv2VisitSliceFn visitFn,
                                             void *ctx);
+typedef bool (*HelixStackFrameVisitWaitingFn)(HelixSfv2VisitSliceFn visitFn,
+                                        void *ctx);
 
 void HelixStackFrame_RegisterOneshotChainVisitor(
     HelixSfv2VisitHandleChainFn fn);
+void HelixStackFrame_RegisterOneshotWaitingVisitor(
+    HelixStackFrameVisitWaitingFn fn);
+bool HelixStackFrame_VisitWaitingStacks(HelixSfv2VisitSliceFn visitFn,
+                                        void *ctx);
+void HelixStackFrame_SetActiveState(const HelixStackFrameState *st);
+const HelixStackFrameState *HelixStackFrame_GetActiveState(void);
 
 /* Atomically consume ONLY the requested phase's dirty bit across every node
  * in the `suspendedStackHandle` chain. Returns false when no visitor is
@@ -152,6 +160,8 @@ bool HelixStackFrame_WalkOneshotSliceSTW(
  * delimcc_oneshot.c). */
 void scalanative_helix_oneshot_register_chain_visitor(
     HelixSfv2VisitHandleChainFn fn);
+void scalanative_helix_oneshot_register_waiting_visitor(
+    HelixStackFrameVisitWaitingFn fn);
 void *scalanative_helix_oneshot_sfs_create(void);
 void scalanative_helix_oneshot_sfs_destroy(void *sfs);
 /* Returns true if the slice was cleanly parked/published with both Young and
@@ -161,7 +171,18 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
                                         size_t switchFrameBytes,
                                         void *stackBottom, void *returnIP,
                                         void *guardPage, size_t guardPageSize);
+bool scalanative_helix_oneshot_sfs_park_ex(void *sfs, void *rawSp,
+                                           size_t switchFrameBytes,
+                                           void *stackBottom, void *returnIP,
+                                           void *guardPage,
+                                           size_t guardPageSize,
+                                           uint16_t *outCsrAddrMask,
+                                           uintptr_t *outCsrSaveAddrs,
+                                           uintptr_t *outOrigCsrVals);
 void scalanative_helix_oneshot_sfs_resume(void *sfs);
+void scalanative_helix_oneshot_sfs_resume_ex(void *sfs, uint16_t csrAddrMask,
+                                             const uintptr_t *csrSaveAddrs,
+                                             const uintptr_t *origCsrVals);
 
 /* Walk an inline-payload multi-shot continuation StackFrameSlice in STW
  * (read-only when relocate == false, relocating when relocate == true).

@@ -10,6 +10,7 @@
 #if defined(SCALANATIVE_HELIX_STACKFRAME) || defined(SCALANATIVE_PRECISE_STACK)
 
 #include "StackSliceDelimccMultishot.h"
+#include "StackSliceDelimccOneshot.h"
 
 static bool is_power_of_two(size_t value) {
   return value != 0U && (value & (value - 1U)) == 0U;
@@ -207,6 +208,68 @@ size_t StackSliceDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
   return headerOffset + payload;
 }
 
+bool StackSliceDelimccMultishot_StripCShimFrames(
+    uintptr_t initialPayloadBase,
+    uint32_t initialPayloadSize,
+    uintptr_t initialIP,
+    uint16_t initialCsrMask,
+    const uintptr_t *initialRegSaveSlots,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    uint32_t maxCFrames,
+    uintptr_t *outPayloadBase,
+    uint32_t *outPayloadSize,
+    uintptr_t *outIP,
+    uint16_t *outCsrValidMask,
+    uintptr_t *outRegSaveSlots,
+    uint16_t *outCsrAddrMask,
+    uint32_t *outCsrRelOffsets) {
+  if (outPayloadBase == NULL || outPayloadSize == NULL ||
+      initialPayloadBase == (uintptr_t)0U || initialPayloadSize == 0U ||
+      (uintptr_t)initialPayloadSize > UINTPTR_MAX - initialPayloadBase) {
+    return false;
+  }
+  uintptr_t payloadEnd = initialPayloadBase + (uintptr_t)initialPayloadSize;
+  uintptr_t strippedSp = (uintptr_t)0U;
+  uintptr_t strippedIP = (uintptr_t)0U;
+  uint16_t strippedMask = 0U;
+  uintptr_t strippedSlots[REFMAP_MAX_CSR_REGS];
+  uintptr_t strippedAddrs[REFMAP_MAX_CSR_REGS];
+  memset(strippedSlots, 0, sizeof(strippedSlots));
+  memset(strippedAddrs, 0, sizeof(strippedAddrs));
+  if (!StackSliceDelimccOneshot_StripCShimFrames(
+          initialPayloadBase, payloadEnd, initialIP, initialCsrMask,
+          initialRegSaveSlots, lookupFn, lookupCtx, maxCFrames, &strippedSp,
+          &strippedIP, &strippedMask, strippedSlots, strippedAddrs)) {
+    return false;
+  }
+  if (strippedSp <= initialPayloadBase || strippedSp >= payloadEnd) {
+    return false;
+  }
+  *outPayloadBase = strippedSp;
+  *outPayloadSize = (uint32_t)(payloadEnd - strippedSp);
+  *outIP = strippedIP;
+  *outCsrValidMask = strippedMask;
+  memcpy(outRegSaveSlots, strippedSlots, sizeof(strippedSlots));
+  if (outCsrAddrMask != NULL && outCsrRelOffsets != NULL) {
+    uint16_t addrMask = 0U;
+    uint32_t relOffsets[REFMAP_MAX_CSR_REGS];
+    memset(relOffsets, 0, sizeof(relOffsets));
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uintptr_t a = strippedAddrs[r];
+      if (a != (uintptr_t)0U && a >= initialPayloadBase &&
+          a <= payloadEnd - sizeof(uintptr_t) &&
+          (a - initialPayloadBase) <= (uintptr_t)UINT32_MAX) {
+        relOffsets[r] = (uint32_t)(a - initialPayloadBase);
+        addrMask = (uint16_t)(addrMask | (uint16_t)(1U << r));
+      }
+    }
+    *outCsrAddrMask = addrMask;
+    memcpy(outCsrRelOffsets, relOffsets, sizeof(relOffsets));
+  }
+  return true;
+}
+
 int StackSliceDelimccMultishot_CaptureAfterMemcpy(
     StackFrameSlice *slice,
     uintptr_t payloadAddr,
@@ -267,7 +330,6 @@ int StackSliceDelimccMultishot_CaptureAfterMemcpy(
   /* Populate all fields under exclusive SFS_STATE_MODIFYING ownership. */
   slice->payloadRef = encode_inline_payload_ref(slice, payloadAddr);
   slice->payloadSizeBytes = payloadSizeBytes;
-  slice->reserved16 = 0U;
   slice->reserved32 = 0U;
   slice->parentSliceObj = parentSliceObj;
   memset(slice->topRegSaveSlots, 0, sizeof(slice->topRegSaveSlots));

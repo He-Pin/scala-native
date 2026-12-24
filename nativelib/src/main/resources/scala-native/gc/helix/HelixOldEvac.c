@@ -1680,6 +1680,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
             uint64_t fgT1 = dbgFg ? Time_current_nanos() : 0ULL;
             helix_updateWeakRefsAfterGroupEvacSTW(heap);
             helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, false);
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+            HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_OLD);
+#endif
 
             // If any armed region in Group g became emergency-pinned (OOM) or
             // permanently pinned during Phase 4.2/4.3, run the allocation-free

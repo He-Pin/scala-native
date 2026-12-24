@@ -181,10 +181,32 @@ bool HelixRoots_RelocateStackFrameSliceSTW(
     HelixHeap *heap, struct StackFrameSlice *slice, uint8_t csetTag,
     struct HelixSfv2WalkResult *outResult, size_t *outForwarded);
 
+/* Read-only pre-CSet relocatability check for a parked StackFrameSlice.
+ * Returns true ONLY if the slice is a valid, published, non-immutable,
+ * non-pinned pure SFS_LOOKUP_EXACT chain whose slots can be relocated in
+ * Finish-STW (so Init-STW may scan it with pinRegions = false).
+ * Returns false otherwise and, when markPinnedOnFail is true and the error is
+ * not transient (SFS_ERR_BUSY), marks SFS_FLAG_PINNED on non-immutable slices
+ * so Init-STW scans with pinRegions = true. */
+bool HelixRoots_ValidateSliceRelocatableWithStateSTW(
+    const struct HelixStackFrameState *st, struct StackFrameSlice *slice,
+    bool markPinnedOnFail, int *outStatus);
+
+bool HelixRoots_ValidateSliceRelocatableSTW(struct StackFrameSlice *slice,
+                                            bool markPinnedOnFail,
+                                            int *outStatus);
+
 /* Relocate all slices in a oneshot `suspendedStackHandle` chain at STW. */
 void HelixRoots_RelocateOneshotChainSTW(HelixHeap *heap,
                                         void *suspendedStackHandle,
                                         uint8_t csetTag);
+
+/* Relocate all parked parent coroutine `waitingStacks` slices at Finish-STW. */
+void HelixRoots_RelocateWaitingStacksSTW(HelixHeap *heap, uint8_t csetTag);
+void HelixRoots_SetSliceUnpinnedScan(struct StackFrameSlice *slice,
+                                     bool enable);
+void HelixRoots_ResetUnrelocatedBusyFlag(void);
+bool HelixRoots_HasUnrelocatedBusySlice(void);
 
 void HelixRoots_SwapStackFrameStateSTW(const struct HelixStackFrameState *next,
                                        bool nextEnabled, bool nextReady,

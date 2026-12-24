@@ -2196,6 +2196,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
     helix_processYoungWeakSlotsSTW(heap);
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+    HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_YOUNG);
+#endif
     uint64_t fyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // If any armed Young CSet region became emergency-pinned (OOM) or

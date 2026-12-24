@@ -21,7 +21,58 @@
 #endif
 
 static _Atomic(HelixSfv2VisitHandleChainFn) g_oneshotChainVisitor;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert((SFS_STATE_MASK & SFS_FLAG_IMMUTABLE) == 0U &&
+                   (SFS_STATE_MASK & SFS_FLAG_DIRTY) == 0U &&
+                   (SFS_STATE_MASK & SFS_FLAG_INLINE_PAYLOAD) == 0U &&
+                   (SFS_STATE_MASK & HELIX_SFS_FLAG_DIRTY_YOUNG) == 0U &&
+                   (SFS_STATE_MASK & HELIX_SFS_FLAG_DIRTY_OLD) == 0U &&
+                   (SFS_STATE_MASK & SFS_FLAG_PINNED) == 0U &&
+                   (SFS_STATE_MASK & SFS_FLAG_UNPINNED_SCAN) == 0U &&
+                   (SFS_STATE_MASK & HELIX_MS_COPY_MASK) == 0U,
+               "SFS_STATE_MASK overlaps another flag");
+_Static_assert((SFS_FLAG_IMMUTABLE &
+                (SFS_FLAG_DIRTY | SFS_FLAG_INLINE_PAYLOAD |
+                 HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD |
+                 SFS_FLAG_PINNED | SFS_FLAG_UNPINNED_SCAN |
+                 HELIX_MS_COPY_MASK)) == 0U,
+               "SFS_FLAG_IMMUTABLE overlaps another flag");
+_Static_assert((SFS_FLAG_DIRTY &
+                (SFS_FLAG_INLINE_PAYLOAD | HELIX_SFS_FLAG_DIRTY_YOUNG |
+                 HELIX_SFS_FLAG_DIRTY_OLD | SFS_FLAG_PINNED |
+                 SFS_FLAG_UNPINNED_SCAN | HELIX_MS_COPY_MASK)) == 0U,
+               "SFS_FLAG_DIRTY overlaps another flag");
+_Static_assert((SFS_FLAG_INLINE_PAYLOAD &
+                (HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD |
+                 SFS_FLAG_PINNED | SFS_FLAG_UNPINNED_SCAN |
+                 HELIX_MS_COPY_MASK)) == 0U,
+               "SFS_FLAG_INLINE_PAYLOAD overlaps another flag");
+_Static_assert((HELIX_SFS_FLAG_DIRTY_YOUNG &
+                (HELIX_SFS_FLAG_DIRTY_OLD | SFS_FLAG_PINNED |
+                 SFS_FLAG_UNPINNED_SCAN | HELIX_MS_COPY_MASK)) == 0U,
+               "HELIX_SFS_FLAG_DIRTY_YOUNG overlaps another flag");
+_Static_assert((HELIX_SFS_FLAG_DIRTY_OLD &
+                (SFS_FLAG_PINNED | SFS_FLAG_UNPINNED_SCAN |
+                 HELIX_MS_COPY_MASK)) == 0U,
+               "HELIX_SFS_FLAG_DIRTY_OLD overlaps another flag");
+_Static_assert((SFS_FLAG_PINNED &
+                (SFS_FLAG_UNPINNED_SCAN | HELIX_MS_COPY_MASK)) == 0U,
+               "SFS_FLAG_PINNED overlaps another flag");
+_Static_assert((SFS_FLAG_UNPINNED_SCAN & HELIX_MS_COPY_MASK) == 0U,
+               "SFS_FLAG_UNPINNED_SCAN overlaps HELIX_MS_COPY_MASK");
+#endif
+
+static _Atomic(HelixStackFrameVisitWaitingFn) g_oneshotWaitingVisitor;
 static _Atomic(HelixSfv2ResolveBlobFn) g_multishotBlobResolver;
+static _Atomic(const HelixStackFrameState *) g_activeStackFrameState;
+
+void HelixStackFrame_SetActiveState(const HelixStackFrameState *st) {
+    atomic_store_explicit(&g_activeStackFrameState, st, memory_order_release);
+}
+
+const HelixStackFrameState *HelixStackFrame_GetActiveState(void) {
+    return atomic_load_explicit(&g_activeStackFrameState, memory_order_acquire);
+}
 
 static bool parseStackMapWithCfi(HelixStackFrameState *st,
                                  const uint8_t *stackmapRaw,
@@ -507,6 +558,28 @@ void HelixStackFrame_RegisterOneshotChainVisitor(
     }
 }
 
+void HelixStackFrame_RegisterOneshotWaitingVisitor(
+    HelixStackFrameVisitWaitingFn fn) {
+    if (atomic_load_explicit(&g_oneshotWaitingVisitor, memory_order_relaxed) !=
+        fn) {
+        atomic_store_explicit(&g_oneshotWaitingVisitor, fn,
+                              memory_order_release);
+    }
+}
+
+bool HelixStackFrame_VisitWaitingStacks(HelixSfv2VisitSliceFn visitFn,
+                                        void *ctx) {
+    if (visitFn == NULL) {
+        return false;
+    }
+    HelixStackFrameVisitWaitingFn visitor =
+        atomic_load_explicit(&g_oneshotWaitingVisitor, memory_order_acquire);
+    if (visitor == NULL) {
+        return false;
+    }
+    return visitor(visitFn, ctx);
+}
+
 static bool consumeSlicePhaseDirty(void *sfs, void *rawPhaseBit) {
     if (sfs == NULL) {
         return true;
@@ -610,6 +683,11 @@ void scalanative_helix_oneshot_register_chain_visitor(
     HelixStackFrame_RegisterOneshotChainVisitor(fn);
 }
 
+void scalanative_helix_oneshot_register_waiting_visitor(
+    HelixStackFrameVisitWaitingFn fn) {
+    HelixStackFrame_RegisterOneshotWaitingVisitor(fn);
+}
+
 void *scalanative_helix_oneshot_sfs_create(void) {
     return (void *)StackSliceDelimccOneshot_Create();
 }
@@ -626,10 +704,17 @@ void scalanative_helix_oneshot_sfs_destroy(void *sfs) {
     StackSliceDelimccOneshot_Destroy(slice);
 }
 
-bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
-                                        size_t switchFrameBytes,
-                                        void *stackBottom, void *returnIP,
-                                        void *guardPage, size_t guardPageSize) {
+bool scalanative_helix_oneshot_sfs_park_ex(void *sfs, void *rawSp,
+                                           size_t switchFrameBytes,
+                                           void *stackBottom, void *returnIP,
+                                           void *guardPage,
+                                           size_t guardPageSize,
+                                           uint16_t *outCsrAddrMask,
+                                           uintptr_t *outCsrSaveAddrs,
+                                           uintptr_t *outOrigCsrVals) {
+    if (outCsrAddrMask != NULL) {
+        *outCsrAddrMask = 0U;
+    }
     if (sfs == NULL || rawSp == NULL || returnIP == NULL) {
         return false;
     }
@@ -638,6 +723,37 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
     if (adjustedTopSp == 0U) {
         return false;
     }
+
+    uintptr_t parkTopSp = adjustedTopSp;
+    uintptr_t parkIP = (uintptr_t)returnIP;
+    uint16_t parkCsrMask = 0U;
+    uintptr_t parkCsrSlots[REFMAP_MAX_CSR_REGS];
+    uintptr_t parkCsrAddrs[REFMAP_MAX_CSR_REGS];
+    memset(parkCsrSlots, 0, sizeof(parkCsrSlots));
+    memset(parkCsrAddrs, 0, sizeof(parkCsrAddrs));
+
+    const HelixStackFrameState *st = HelixStackFrame_GetActiveState();
+    if (st != NULL && st->smReady) {
+        uintptr_t strippedSp = 0U;
+        uintptr_t strippedIP = 0U;
+        uint16_t strippedMask = 0U;
+        uintptr_t strippedSlots[REFMAP_MAX_CSR_REGS];
+        uintptr_t strippedAddrs[REFMAP_MAX_CSR_REGS];
+        memset(strippedSlots, 0, sizeof(strippedSlots));
+        memset(strippedAddrs, 0, sizeof(strippedAddrs));
+        if (StackSliceDelimccOneshot_StripCShimFrames(
+                adjustedTopSp, (uintptr_t)stackBottom, (uintptr_t)returnIP,
+                0U, NULL, StackMap_Lookup, (void *)&st->smIndex,
+                SFS_C_SHIM_MAX_FRAMES, &strippedSp, &strippedIP,
+                &strippedMask, strippedSlots, strippedAddrs)) {
+            parkTopSp = strippedSp;
+            parkIP = strippedIP;
+            parkCsrMask = strippedMask;
+            memcpy(parkCsrSlots, strippedSlots, sizeof(parkCsrSlots));
+            memcpy(parkCsrAddrs, strippedAddrs, sizeof(parkCsrAddrs));
+        }
+    }
+
     StackFrameSlice *slice = (StackFrameSlice *)sfs;
     /* Set both per-phase dirty bits before publishing so there is no window
      * where a published slice lacks independent Young/Old dirty state. */
@@ -650,8 +766,9 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
         &slice->flags, HELIX_SFS_FLAG_DIRTY_YOUNG | HELIX_SFS_FLAG_DIRTY_OLD);
     size_t effGuardSize = (guardPage != NULL) ? guardPageSize : 0U;
     int rc = StackSliceDelimccOneshot_Park(
-        slice, adjustedTopSp, (uintptr_t)stackBottom, (uintptr_t)returnIP, 0U,
-        NULL, (uintptr_t)guardPage, effGuardSize, NULL, NULL, NULL);
+        slice, parkTopSp, (uintptr_t)stackBottom, parkIP, parkCsrMask,
+        parkCsrMask != 0U ? parkCsrSlots : NULL, (uintptr_t)guardPage,
+        effGuardSize, NULL, NULL, NULL);
     if (rc != REFMAP_OK) {
         if (rc != SFS_ERR_BUSY) {
             (void)SFS_FETCH_AND_ACQ_REL(
@@ -661,20 +778,63 @@ bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
         }
         return false;
     }
+    if (outCsrAddrMask != NULL && parkCsrMask != 0U) {
+        *outCsrAddrMask = parkCsrMask;
+        if (outCsrSaveAddrs != NULL) {
+            memcpy(outCsrSaveAddrs, parkCsrAddrs, sizeof(parkCsrAddrs));
+        }
+        if (outOrigCsrVals != NULL) {
+            memcpy(outOrigCsrVals, parkCsrSlots, sizeof(parkCsrSlots));
+        }
+    }
     return true;
 }
 
-void scalanative_helix_oneshot_sfs_resume(void *sfs) {
+bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
+                                        size_t switchFrameBytes,
+                                        void *stackBottom, void *returnIP,
+                                        void *guardPage, size_t guardPageSize) {
+    return scalanative_helix_oneshot_sfs_park_ex(
+        sfs, rawSp, switchFrameBytes, stackBottom, returnIP, guardPage,
+        guardPageSize, NULL, NULL, NULL);
+}
+
+void scalanative_helix_oneshot_sfs_resume_ex(void *sfs, uint16_t csrAddrMask,
+                                             const uintptr_t *csrSaveAddrs,
+                                             const uintptr_t *origCsrVals) {
     if (sfs == NULL) {
         return;
     }
     StackFrameSlice *slice = (StackFrameSlice *)sfs;
-    if (StackSliceDelimccOneshot_Resume(slice, NULL, 0U, NULL) == REFMAP_OK) {
+    uintptr_t relocRegs[REFMAP_MAX_CSR_REGS];
+    uint16_t relocMask = 0U;
+    memset(relocRegs, 0, sizeof(relocRegs));
+    if (StackSliceDelimccOneshot_Resume(
+            slice, csrAddrMask != 0U ? relocRegs : NULL,
+            csrAddrMask != 0U ? REFMAP_MAX_CSR_REGS : 0U,
+            csrAddrMask != 0U ? &relocMask : NULL) == REFMAP_OK) {
+        if (csrAddrMask != 0U && csrSaveAddrs != NULL) {
+            uint16_t writeMask = (uint16_t)(relocMask & csrAddrMask);
+            for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+                uint16_t bit = (uint16_t)(1U << r);
+                if ((writeMask & bit) != 0U && csrSaveAddrs[r] != (uintptr_t)0U) {
+                    uintptr_t nextVal = relocRegs[r];
+                    if (origCsrVals != NULL && nextVal == origCsrVals[r]) {
+                        continue;
+                    }
+                    SFS_StorePtrSlot((void *)csrSaveAddrs[r], nextVal);
+                }
+            }
+        }
         (void)SFS_FETCH_AND_ACQ_REL(
             &slice->flags,
             (uint32_t)(~(HELIX_SFS_FLAG_DIRTY_YOUNG |
                          HELIX_SFS_FLAG_DIRTY_OLD)));
     }
+}
+
+void scalanative_helix_oneshot_sfs_resume(void *sfs) {
+    scalanative_helix_oneshot_sfs_resume_ex(sfs, 0U, NULL, NULL);
 }
 
 /* ============================================================================
@@ -850,10 +1010,51 @@ bool scalanative_helix_multishot_sfs_capture(
     /* Single-owner fresh-buffer assumption: callers must invoke capture only on
      * a newly allocated, unshared BlobArray region before publishing it to any
      * other thread or GC root list. */
+    uintptr_t capPayload = (uintptr_t)payload;
+    uint32_t capSize = (uint32_t)stackSize;
+    uintptr_t capIP = resumeIP;
+    uint16_t capMask = HELIX_MS_CSR_MASK;
+    uintptr_t capSlots[REFMAP_MAX_CSR_REGS];
+    uint16_t capCsrAddrMask = 0U;
+    uint32_t capCsrRelOffsets[REFMAP_MAX_CSR_REGS];
+    memcpy(capSlots, csrSlots, sizeof(capSlots));
+    memset(capCsrRelOffsets, 0, sizeof(capCsrRelOffsets));
+
+    const HelixStackFrameState *st = HelixStackFrame_GetActiveState();
+    if (st != NULL && st->smReady) {
+        uintptr_t strippedBase = 0U;
+        uint32_t strippedSize = 0U;
+        uintptr_t strippedIP = 0U;
+        uint16_t strippedMask = 0U;
+        uintptr_t strippedSlots[REFMAP_MAX_CSR_REGS];
+        uint16_t strippedAddrMask = 0U;
+        uint32_t strippedRelOffsets[REFMAP_MAX_CSR_REGS];
+        memset(strippedSlots, 0, sizeof(strippedSlots));
+        memset(strippedRelOffsets, 0, sizeof(strippedRelOffsets));
+        if (StackSliceDelimccMultishot_StripCShimFrames(
+                (uintptr_t)payload, (uint32_t)stackSize, resumeIP,
+                HELIX_MS_CSR_MASK, csrSlots, StackMap_Lookup,
+                (void *)&st->smIndex, SFS_C_SHIM_MAX_FRAMES, &strippedBase,
+                &strippedSize, &strippedIP, &strippedMask, strippedSlots,
+                &strippedAddrMask, strippedRelOffsets)) {
+            capPayload = strippedBase;
+            capSize = strippedSize;
+            capIP = strippedIP;
+            capMask = strippedMask;
+            memcpy(capSlots, strippedSlots, sizeof(capSlots));
+            capCsrAddrMask = strippedAddrMask;
+            memcpy(capCsrRelOffsets, strippedRelOffsets,
+                   sizeof(capCsrRelOffsets));
+        }
+    }
+
     memset(slice, 0, sizeof(*slice));
+    slice->strippedCsrAddrMask = capCsrAddrMask;
+    memcpy(slice->strippedCsrRelOffsets, capCsrRelOffsets,
+           sizeof(slice->strippedCsrRelOffsets));
     int rc = StackSliceDelimccMultishot_CaptureAfterMemcpy(
-        slice, (uintptr_t)payload, (uint32_t)stackSize,
-        resumeIP, HELIX_MS_CSR_MASK, csrSlots, NULL, NULL, NULL);
+        slice, capPayload, capSize,
+        capIP, capMask, capSlots, NULL, NULL, NULL);
     return (rc == REFMAP_OK);
 #else
     (void)sfs; (void)payload; (void)stackSize; (void)jmpbuf; (void)jmpbufSize;
@@ -895,6 +1096,17 @@ bool scalanative_helix_multishot_sfs_begin_resume_copy(
     }
     if (rc != REFMAP_OK || livePayload == (uintptr_t)0U) {
         return false;
+    }
+    /* If C-shim frames were stripped on capture, rewind outPayload back to the
+     * start of the full copied BlobArray payload so delimcc_multishot.c's
+     * memcpy(target, src_payload, continuation->size) never reads past the
+     * end of the BlobArray. */
+    size_t expectedPayRel = StackSliceDelimccMultishot_PayloadOffset(0U);
+    if (expectedPayRel != 0U && slice->payloadRef > (intptr_t)expectedPayRel) {
+        size_t skip = (size_t)slice->payloadRef - expectedPayRel;
+        if (livePayload > skip) {
+            livePayload -= skip;
+        }
     }
     if (outJmpbuf != NULL) {
         const uint8_t *orig = (const uint8_t *)origJmpbuf;
@@ -940,8 +1152,14 @@ bool scalanative_helix_multishot_sfs_validate_inline(
         (flags & SFS_FLAG_IMMUTABLE) != 0U) {
         return false;
     }
-    if (slice->payloadRef != (intptr_t)expectedPayRel ||
-        slice->payloadSizeBytes != expectedPayloadSize) {
+    if (slice->payloadRef < (intptr_t)expectedPayRel ||
+        slice->payloadSizeBytes == 0U) {
+        return false;
+    }
+    size_t actualPayRel = (size_t)slice->payloadRef;
+    size_t skip = actualPayRel - expectedPayRel;
+    if (skip >= (size_t)expectedPayloadSize ||
+        (size_t)slice->payloadSizeBytes != (size_t)expectedPayloadSize - skip) {
         return false;
     }
     return true;
@@ -1028,6 +1246,38 @@ bool HelixStackFrame_RelocateSliceSTW(
         slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
         (void *)&st->smIndex, NULL, NULL, helixSfRelocSlotAdapter, NULL,
         &rctx, &framesWalked);
+
+    if (rc == REFMAP_OK && slice->strippedCsrAddrMask != 0U) {
+        uintptr_t strippedBase = StackFrameSlice_PayloadBase(slice);
+        uint32_t sliceFlags = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+        if (strippedBase != (uintptr_t)0U &&
+            (sliceFlags & SFS_FLAG_INLINE_PAYLOAD) != 0U) {
+            size_t expectedPayRel =
+                StackSliceDelimccMultishot_PayloadOffset(0U);
+            if (expectedPayRel != 0U &&
+                slice->payloadRef > (intptr_t)expectedPayRel) {
+                size_t skip = (size_t)slice->payloadRef - expectedPayRel;
+                if (strippedBase > skip) {
+                    uintptr_t fullBase = strippedBase - skip;
+                    size_t fullSize = (size_t)slice->payloadSizeBytes + skip;
+                    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+                        uint16_t bit = (uint16_t)(1U << r);
+                        if ((slice->strippedCsrAddrMask & bit) != 0U &&
+                            (slice->topCsrValidMask & bit) != 0U) {
+                            size_t off =
+                                (size_t)slice->strippedCsrRelOffsets[r];
+                            if (fullSize >= sizeof(uintptr_t) &&
+                                off <= fullSize - sizeof(uintptr_t)) {
+                                memcpy((uint8_t *)fullBase + off,
+                                       &slice->topRegSaveSlots[r],
+                                       sizeof(uintptr_t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if (outResult != NULL) {
         outResult->status = rc;

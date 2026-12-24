@@ -445,8 +445,18 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
             }
         }
     }
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+    HelixRoots_ResetUnrelocatedBusyFlag();
+#endif
     helix_updateWeakRefsAfterGroupEvacSTW(heap);
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, false);
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+    HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_OLD);
+#endif
+    /* Safety rescue: if any StackFrameSlice failed Finish-STW relocation and
+     * pinned a CSet region, resolve peer refs before Full STW frees regions. */
+    helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_OLD, NULL,
+                                     committedCount);
 }
 
 static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
@@ -784,7 +794,13 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     compacted++;
                     roundFreed++;
                 } else {
+                    #if defined(SCALANATIVE_HELIX_STACKFRAME)
+                    if (!HelixRoots_HasUnrelocatedBusySlice()) {
+                        helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+                    }
+#else
                     helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+#endif
                 }
             }
         }
@@ -932,7 +948,13 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 HelixHeap_FreeRegion(heap, i);
                 compacted++;
             } else {
-                helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+                #if defined(SCALANATIVE_HELIX_STACKFRAME)
+                    if (!HelixRoots_HasUnrelocatedBusySlice()) {
+                        helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+                    }
+#else
+                    helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+#endif
             }
         }
     }

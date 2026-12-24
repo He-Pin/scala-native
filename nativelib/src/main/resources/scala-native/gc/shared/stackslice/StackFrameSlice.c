@@ -49,10 +49,11 @@ void StackFrameSlice_Init(StackFrameSlice *slice,
   slice->payloadRef = encode_payload_ref(slice, payloadAddr, flags);
   slice->payloadSizeBytes = payloadSizeBytes;
   slice->topCsrValidMask = 0U;
-  slice->reserved16 = 0U;
+  slice->strippedCsrAddrMask = 0U;
   slice->reserved32 = 0U;
   slice->parentSliceObj = parentSliceObj;
   memset(slice->topRegSaveSlots, 0, sizeof(slice->topRegSaveSlots));
+  memset(slice->strippedCsrRelOffsets, 0, sizeof(slice->strippedCsrRelOffsets));
   slice->reservedPad = (uintptr_t)0U;
   uint32_t initFlags = (flags & ~SFS_STATE_MASK) | SFS_STATE_UNPUBLISHED;
   SFS_STORE_RELAXED(&slice->flags, initFlags);

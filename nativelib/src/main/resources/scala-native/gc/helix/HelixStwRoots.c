@@ -154,24 +154,45 @@ static void helix_scanObjectConservativeFieldsEx(
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
             void *msSfs =
                 HelixStackFrame_ResolveMultishotSliceForBlob(start, limit);
-            if (msSfs != NULL &&
-                scalanative_helix_multishot_sfs_scan(
-                    msSfs, /*relocate=*/false,
-                    helix_scanSpecialConservativeRange, &sctx)) {
-                /* Still scan the small Continuation header prefix before the
-                 * inline slice so heap_stack_fragment / alloc_arg remain
-                 * conservatively rooted. */
-                if ((uintptr_t)msSfs > (uintptr_t)start &&
-                    (uintptr_t)msSfs <= (uintptr_t)(start + limit)) {
-                    helix_scanSpecialConservativeRange(&sctx, start, msSfs);
+            if (msSfs != NULL) {
+                bool savedPin = sctx.pinRegions;
+                bool canReloc = false;
+                if (savedPin) {
+                    canReloc = HelixRoots_ValidateSliceRelocatableSTW(
+                        (struct StackFrameSlice *)msSfs,
+                        /*markPinnedOnFail=*/true, NULL);
+                    if (canReloc) {
+                        HelixRoots_SetSliceUnpinnedScan(
+                            (struct StackFrameSlice *)msSfs, true);
+                        sctx.pinRegions = false;
+                    }
                 }
-                if (outScannedAnyRange != NULL)
-                    *outScannedAnyRange = sctx.scannedAnyRange;
-                if (outHitYoungGen != NULL)
-                    *outHitYoungGen = sctx.hitYoungGen;
-                if (outScannedBytes != NULL)
-                    *outScannedBytes += sctx.scannedBytes;
-                return;
+                bool walked = scalanative_helix_multishot_sfs_scan(
+                    msSfs, /*relocate=*/false,
+                    helix_scanSpecialConservativeRange, &sctx);
+                sctx.pinRegions = savedPin;
+                if (walked) {
+                    /* Still scan the small Continuation header prefix before
+                     * the inline slice with the caller's original pinRegions
+                     * so heap_stack_fragment / alloc_arg remain conservatively
+                     * rooted. */
+                    if ((uintptr_t)msSfs > (uintptr_t)start &&
+                        (uintptr_t)msSfs <= (uintptr_t)(start + limit)) {
+                        helix_scanSpecialConservativeRange(&sctx, start, msSfs);
+                    }
+                    if (outScannedAnyRange != NULL)
+                        *outScannedAnyRange = sctx.scannedAnyRange;
+                    if (outHitYoungGen != NULL)
+                        *outHitYoungGen = sctx.hitYoungGen;
+                    if (outScannedBytes != NULL)
+                        *outScannedBytes += sctx.scannedBytes;
+                    return;
+                }
+                if (canReloc) {
+                    HelixRoots_SetSliceUnpinnedScan(
+                        (struct StackFrameSlice *)msSfs, false);
+                    StackFrameSlice_Pin((struct StackFrameSlice *)msSfs);
+                }
             }
 #endif
             helix_scanSpecialConservativeRange(&sctx, start, start + limit);

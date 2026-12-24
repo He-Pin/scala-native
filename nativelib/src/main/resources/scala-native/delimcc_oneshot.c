@@ -12,6 +12,8 @@ extern void scalanative_helix_scan_suspended_stack_roots(
 extern void scalanative_helix_oneshot_register_chain_visitor(
     bool (*fn)(void *suspendedStackHandle,
                bool (*visitFn)(void *sfs, void *ctx), void *ctx));
+extern void scalanative_helix_oneshot_register_waiting_visitor(
+    bool (*fn)(bool (*visitFn)(void *sfs, void *ctx), void *ctx));
 extern void *scalanative_helix_oneshot_sfs_create(void);
 extern void scalanative_helix_oneshot_sfs_destroy(void *sfs);
 extern bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
@@ -19,7 +21,15 @@ extern bool scalanative_helix_oneshot_sfs_park(void *sfs, void *rawSp,
                                                void *stackBottom,
                                                void *returnIP, void *guardPage,
                                                size_t guardPageSize);
+extern bool scalanative_helix_oneshot_sfs_park_ex(
+    void *sfs, void *rawSp, size_t switchFrameBytes, void *stackBottom,
+    void *returnIP, void *guardPage, size_t guardPageSize,
+    uint16_t *outCsrAddrMask, uintptr_t *outCsrSaveAddrs,
+    uintptr_t *outOrigCsrVals);
 extern void scalanative_helix_oneshot_sfs_resume(void *sfs);
+extern void scalanative_helix_oneshot_sfs_resume_ex(
+    void *sfs, uint16_t csrAddrMask, const uintptr_t *csrSaveAddrs,
+    const uintptr_t *origCsrVals);
 extern bool scalanative_helix_oneshot_sfs_scan(
     void *sfs, void *top, void *bottom, void *guardPage, size_t guardPageSize,
     void (*scan)(void *ctx, void *low, void *high), void *ctx);
@@ -241,6 +251,9 @@ struct Coroutine {
     void *helixStackRoots;
 #if defined(HELIX_ONESHOT_SFV2)
     void *sfs;
+    uint16_t sfsCsrAddrMask;
+    uintptr_t sfsCsrSaveAddrs[16];
+    uintptr_t sfsOrigCsrVals[16];
 #endif
 #endif
     Coroutine *returnTo;
@@ -642,6 +655,24 @@ static bool helixVisitSuspendedStackChain(void *handle,
     }
     return anyDirty;
 }
+
+static bool helixVisitWaitingStacks(bool (*visitFn)(void *sfs, void *ctx),
+                                    void *ctx) {
+    if (visitFn == NULL) {
+        return false;
+    }
+    bool anyDirty = false;
+    FOREACH_STACK_SLOT(slot) {
+        void *top =
+            atomic_load_explicit(&slot->waitingTop, memory_order_relaxed);
+        if (top != NULL && slot->sfs != NULL) {
+            if (visitFn(slot->sfs, ctx)) {
+                anyDirty = true;
+            }
+        }
+    }
+    return anyDirty;
+}
 #endif
 
 // GC_RootProviderFn: the stacks that wait for a coroutine.
@@ -882,6 +913,8 @@ static Coroutine *mapCoroutine(void) {
 #if defined(HELIX_ONESHOT_SFV2)
     scalanative_helix_oneshot_register_chain_visitor(
         helixVisitSuspendedStackChain);
+    scalanative_helix_oneshot_register_waiting_visitor(
+        helixVisitWaitingStacks);
     coroutine->sfs = scalanative_helix_oneshot_sfs_create();
 #elif defined(PRECISE_STACK_ONESHOT)
     (void)ps_oneshot_set(coroutine, coroutine->slot,
@@ -1552,14 +1585,17 @@ static void addRoots(Coroutine *coroutine) {
     slot->helixStackRoots = coroutine->helixStackRoots;
 #if defined(HELIX_ONESHOT_SFV2)
     void *parkedSfs = NULL;
+    coroutine->sfsCsrAddrMask = 0U;
     if (coroutine->sfs != NULL && coroutine->state != THREAD &&
         coroutine->state != CREATED && top == coroutine->sp &&
         coroutine->sp != NULL) {
         void *returnIP = ((void **)coroutine->sp)[FRAME_PC];
-        if (scalanative_helix_oneshot_sfs_park(
+        if (scalanative_helix_oneshot_sfs_park_ex(
                 coroutine->sfs, coroutine->sp, SWITCH_FRAME,
                 coroutine->bounds.bottom, returnIP, guardPage,
-                guardPage != NULL ? resolvePageSize() : 0U)) {
+                guardPage != NULL ? resolvePageSize() : 0U,
+                &coroutine->sfsCsrAddrMask, coroutine->sfsCsrSaveAddrs,
+                coroutine->sfsOrigCsrVals)) {
             parkedSfs = coroutine->sfs;
         }
     }
@@ -1605,7 +1641,10 @@ static void clearWaitingSlot(Coroutine *coroutine) {
 static void removeRoots(Coroutine *coroutine) {
     clearWaitingSlot(coroutine);
 #if defined(HELIX_ONESHOT_SFV2)
-    scalanative_helix_oneshot_sfs_resume(coroutine->sfs);
+    scalanative_helix_oneshot_sfs_resume_ex(
+        coroutine->sfs, coroutine->sfsCsrAddrMask, coroutine->sfsCsrSaveAddrs,
+        coroutine->sfsOrigCsrVals);
+    coroutine->sfsCsrAddrMask = 0U;
 #elif defined(PRECISE_STACK_ONESHOT)
     {
         StackFrameSlice *psSfs = ps_oneshot_get_by_coro(coroutine, false, false);
@@ -1966,7 +2005,10 @@ void *scalanative_continuation_oneshot_resume(void **stacks, void *arg) {
     atomic_fetch_sub(&capturedCount, 1);
     FOREACH_CAPTURED(it, top) {
 #if defined(HELIX_ONESHOT_SFV2)
-        scalanative_helix_oneshot_sfs_resume(it->sfs);
+        scalanative_helix_oneshot_sfs_resume_ex(
+            it->sfs, it->sfsCsrAddrMask, it->sfsCsrSaveAddrs,
+            it->sfsOrigCsrVals);
+        it->sfsCsrAddrMask = 0U;
 #elif defined(PRECISE_STACK_ONESHOT)
         {
             StackFrameSlice *psSfs = ps_oneshot_get_by_coro(it, false, false);

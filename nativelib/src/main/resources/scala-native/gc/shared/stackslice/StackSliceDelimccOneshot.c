@@ -38,6 +38,130 @@ uintptr_t StackSliceDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
   return adjusted;
 }
 
+bool StackSliceDelimccOneshot_StripCShimFrames(
+    uintptr_t initialTopSp,
+    uintptr_t stackBottom,
+    uintptr_t initialIP,
+    uint16_t initialCsrMask,
+    const uintptr_t *initialRegSaveSlots,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    uint32_t maxCFrames,
+    uintptr_t *outTopSp,
+    uintptr_t *outIP,
+    uint16_t *outCsrValidMask,
+    uintptr_t *outRegSaveSlots,
+    uintptr_t *outCsrSaveAddrs) {
+  if (lookupFn == NULL || outTopSp == NULL || outIP == NULL ||
+      outCsrValidMask == NULL || outRegSaveSlots == NULL) {
+    return false;
+  }
+  if (initialTopSp == (uintptr_t)0U || stackBottom <= initialTopSp) {
+    return false;
+  }
+  if (initialCsrMask != 0U && initialRegSaveSlots == NULL) {
+    return false;
+  }
+  uintptr_t curIP = SFS_StripCodePtr(initialIP);
+  if (curIP == (uintptr_t)0U) {
+    return false;
+  }
+  if (maxCFrames == 0U) {
+    return false;
+  }
+
+  uintptr_t curSp = initialTopSp;
+  uint16_t csrMask = 0U;
+  uintptr_t csrSlots[REFMAP_MAX_CSR_REGS];
+  uintptr_t csrAddrs[REFMAP_MAX_CSR_REGS];
+  memset(csrSlots, 0, sizeof(csrSlots));
+  memset(csrAddrs, 0, sizeof(csrAddrs));
+  if (initialCsrMask != 0U) {
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uint16_t bit = (uint16_t)(1U << r);
+      if ((initialCsrMask & bit) != 0U) {
+        csrSlots[r] = initialRegSaveSlots[r];
+        csrMask = (uint16_t)(csrMask | bit);
+      }
+    }
+  }
+
+  for (uint32_t step = 0U;; ++step) {
+    SafepointFrameInfo info;
+    memset(&info, 0, sizeof(info));
+    StackFrameLookupStatus status = lookupFn(curIP, &info, lookupCtx);
+    if (status == SFS_LOOKUP_EXACT) {
+      if (step == 0U) {
+        return false;
+      }
+      *outTopSp = curSp;
+      *outIP = curIP;
+      *outCsrValidMask = csrMask;
+      memcpy(outRegSaveSlots, csrSlots, sizeof(csrSlots));
+      if (outCsrSaveAddrs != NULL) {
+        memcpy(outCsrSaveAddrs, csrAddrs, sizeof(csrAddrs));
+      }
+      return true;
+    }
+    if (status != SFS_LOOKUP_C_TRANSITION || step >= maxCFrames) {
+      return false;
+    }
+    if (stackBottom <= curSp) {
+      return false;
+    }
+    uintptr_t remaining = stackBottom - curSp;
+    if (info.callerSpDeltaBytes == 0U ||
+        (uintptr_t)info.callerSpDeltaBytes >= remaining) {
+      return false;
+    }
+    if (((uint32_t)info.callerSpDeltaBytes &
+         (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+      return false;
+    }
+    if (info.returnAddrOffset < 0 ||
+        (uint32_t)info.returnAddrOffset > info.callerSpDeltaBytes ||
+        (info.callerSpDeltaBytes - (uint32_t)info.returnAddrOffset) <
+            sizeof(uintptr_t)) {
+      return false;
+    }
+    if (((uint32_t)info.returnAddrOffset &
+         (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+      return false;
+    }
+    if ((info.csrPresentMask & ~((1U << REFMAP_MAX_CSR_REGS) - 1U)) != 0U) {
+      return false;
+    }
+    for (uint32_t r = 0U; r < REFMAP_MAX_CSR_REGS; ++r) {
+      uint16_t bit = (uint16_t)(1U << r);
+      if ((info.csrPresentMask & bit) != 0U) {
+        uint32_t off = info.csrSaveOffsets[r];
+        if ((off & (uint32_t)(sizeof(uintptr_t) - 1U)) != 0U ||
+            off > info.callerSpDeltaBytes ||
+            (info.callerSpDeltaBytes - off) < sizeof(uintptr_t) ||
+            off == (uint32_t)info.returnAddrOffset) {
+          return false;
+        }
+        uintptr_t slotAddr = curSp + (uintptr_t)off;
+        csrSlots[r] = SFS_LoadPtrSlot((const void *)slotAddr);
+        csrAddrs[r] = slotAddr;
+        csrMask = (uint16_t)(csrMask | bit);
+      }
+    }
+    uintptr_t nextIP = SFS_StripCodePtr(SFS_LoadPtrSlot(
+        (const void *)(curSp + (uintptr_t)(uint32_t)info.returnAddrOffset)));
+    if (nextIP == (uintptr_t)0U) {
+      return false;
+    }
+    uintptr_t nextSp = curSp + (uintptr_t)info.callerSpDeltaBytes;
+    if (nextSp >= stackBottom ||
+        (nextSp & (uintptr_t)(sizeof(uintptr_t) - 1U)) != 0U) {
+      return false;
+    }
+    curSp = nextSp;
+    curIP = nextIP;
+  }
+}
+
 int StackSliceDelimccOneshot_GuardSkippingFallback(uintptr_t curSp,
                                               uint32_t remainingBytes,
                                               uintptr_t curIP,
@@ -171,10 +295,11 @@ int StackSliceDelimccOneshot_Park(StackFrameSlice *slice,
    * External dedicated stack uses absolute payload address (no INLINE_PAYLOAD). */
   slice->payloadRef = encode_abs_payload(topSp);
   slice->payloadSizeBytes = (uint32_t)span;
-  slice->reserved16 = 0U;
+  slice->strippedCsrAddrMask = 0U;
   slice->reserved32 = 0U;
   slice->parentSliceObj = parentSliceObj;
   memset(slice->topRegSaveSlots, 0, sizeof(slice->topRegSaveSlots));
+  memset(slice->strippedCsrRelOffsets, 0, sizeof(slice->strippedCsrRelOffsets));
   slice->reservedPad = (uintptr_t)0U;
 
   uint16_t appliedMask = 0U;

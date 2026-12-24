@@ -48,9 +48,47 @@ typedef struct StackSliceDelimccOneshotGuardCtx {
  * the resulting pointer is not sizeof(uintptr_t)-aligned, or (when
  * stackBottom != 0) if rawCoroSp + switchFrameBytes >= stackBottom.
  */
+/*
+ * Default upper bound on internal C-shim frames stripped on park/capture.
+ */
+#define SFS_C_SHIM_MAX_FRAMES ((uint32_t)4U)
+
+/*
+ * Step upward past 1..maxCFrames pure C-transition frames
+ * (SFS_LOOKUP_C_TRANSITION) to anchor a parked slice directly at the first
+ * managed frame hitting SFS_LOOKUP_EXACT. Records any resolved CSR save slots
+ * into *outCsrValidMask / outRegSaveSlots[] (outer frames override inner ones
+ * so values match the entry register state of the anchored managed frame).
+ * Optional outCsrSaveAddrs[] (may be NULL) records the stack slot addresses
+ * from which each CSR value was loaded so live oneshot resume can write back
+ * GC-relocated CSR roots into the C epilogue save slots. Duplicate-CSR
+ * invariant: when an outer C frame re-saves the same CSR, both its value and
+ * its save-slot address override the inner frame's entry so writeback targets
+ * only the outermost live save slot read by the anchored frame's entry state.
+ *
+ * Fail-closed: returns false (leaving all outputs untouched) if initialIP is
+ * already SFS_LOOKUP_EXACT, if lookupFn hits SFS_LOOKUP_UNKNOWN or any
+ * malformed/bounds/alignment/loop error, or if maxCFrames is exceeded without
+ * reaching SFS_LOOKUP_EXACT.
+ */
+bool StackSliceDelimccOneshot_StripCShimFrames(
+    uintptr_t initialTopSp,
+    uintptr_t stackBottom,
+    uintptr_t initialIP,
+    uint16_t initialCsrMask,
+    const uintptr_t *initialRegSaveSlots,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    uint32_t maxCFrames,
+    uintptr_t *outTopSp,
+    uintptr_t *outIP,
+    uint16_t *outCsrValidMask,
+    uintptr_t *outRegSaveSlots,
+    uintptr_t *outCsrSaveAddrs);
+
 uintptr_t StackSliceDelimccOneshot_AdjustedTopSp(uintptr_t rawCoroSp,
-                                            size_t switchFrameBytes,
-                                            uintptr_t stackBottom);
+                                                 size_t switchFrameBytes,
+                                                 uintptr_t stackBottom);
 
 /*
  * Conservative fallback callback that splits [curSp, curSp + remainingBytes)

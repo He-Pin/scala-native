@@ -558,16 +558,33 @@ bool scalanative_helix_oneshot_sfs_scan(
     }
     if (scan == HelixRoots_DynamicRootScanAdapter) {
         HelixRootScanCtx *rootCtx = (HelixRootScanCtx *)ctx;
+        bool savedPin = rootCtx->pinRegions;
+        bool canReloc = false;
+        if (savedPin) {
+            canReloc = HelixRoots_ValidateSliceRelocatableWithStateSTW(
+                &g_sfv2State, (StackFrameSlice *)sfs,
+                /*markPinnedOnFail=*/true, NULL);
+            if (canReloc) {
+                HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, true);
+                rootCtx->pinRegions = false;
+            }
+        }
         size_t snapPreciseCount =
             (rootCtx->preciseOut != NULL) ? rootCtx->preciseOut->count : 0;
         size_t snapDeferred = rootCtx->spPreciseDeferred;
         size_t snapPinned = rootCtx->spPrecisePinned;
         HelixSfv2WalkResult res;
-        if (HelixStackFrame_WalkOneshotSliceSTW(
-                &g_sfv2State, slice, (uintptr_t)guardPage,
-                guardPage != NULL ? guardPageSize : 0U, helixSfv2SlotCb,
-                helixSfv2FallbackCb, rootCtx, &res)) {
+        bool walked = HelixStackFrame_WalkOneshotSliceSTW(
+            &g_sfv2State, slice, (uintptr_t)guardPage,
+            guardPage != NULL ? guardPageSize : 0U, helixSfv2SlotCb,
+            helixSfv2FallbackCb, rootCtx, &res);
+        rootCtx->pinRegions = savedPin;
+        if (walked) {
             return true;
+        }
+        if (canReloc) {
+            HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, false);
+            StackFrameSlice_Pin((StackFrameSlice *)sfs);
         }
         if (rootCtx->preciseOut != NULL) {
             rootCtx->preciseOut->count = snapPreciseCount;
@@ -581,18 +598,42 @@ bool scalanative_helix_oneshot_sfs_scan(
     rctx.ctx = ctx;
     rctx.isSpecialScan = (scan == helix_scanSpecialConservativeRange);
     SpecialScanCtx *sctx = rctx.isSpecialScan ? (SpecialScanCtx *)ctx : NULL;
+    bool savedPin = (sctx != NULL) ? sctx->pinRegions : false;
+    bool canReloc = false;
+    if (sctx != NULL && savedPin) {
+        canReloc = HelixRoots_ValidateSliceRelocatableWithStateSTW(
+            &g_sfv2State, (StackFrameSlice *)sfs,
+            /*markPinnedOnFail=*/true, NULL);
+        if (canReloc) {
+            HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, true);
+            sctx->pinRegions = false;
+        }
+    }
     bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
     bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
     uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
     HelixSfv2WalkResult res;
-    if (HelixStackFrame_WalkOneshotSliceSTW(
-            &g_sfv2State, slice, (uintptr_t)guardPage,
-            guardPage != NULL ? guardPageSize : 0U, helixSfv2RangeSlotCb,
-            helixSfv2RangeFallbackCb, &rctx, &res)) {
+    bool walked = HelixStackFrame_WalkOneshotSliceSTW(
+        &g_sfv2State, slice, (uintptr_t)guardPage,
+        guardPage != NULL ? guardPageSize : 0U, helixSfv2RangeSlotCb,
+        helixSfv2RangeFallbackCb, &rctx, &res);
+    if (sctx != NULL) {
+        sctx->pinRegions = savedPin;
+    }
+    if (walked) {
         if (sctx != NULL) {
             sctx->scannedAnyRange = true;
+            if (canReloc && sctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+                /* Do not cache youngCleanHandle: Finish-STW must visit this
+                 * slice to relocate any Young pointers it holds. */
+                sctx->hitYoungGen = true;
+            }
         }
         return true;
+    }
+    if (canReloc) {
+        HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, false);
+        StackFrameSlice_Pin((StackFrameSlice *)sfs);
     }
     if (sctx != NULL) {
         sctx->scannedAnyRange = snapScannedAny;
@@ -711,9 +752,63 @@ static void *helixSfsHeapForwardObj(void *oldObj, void *rawCtx) {
     return oldObj;
 }
 
+static _Atomic(bool) g_fullGcHasUnrelocatedBusySlice = false;
+
+void HelixRoots_SetSliceUnpinnedScan(StackFrameSlice *slice, bool enable) {
+    if (slice == NULL) {
+        return;
+    }
+    uint32_t cur = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+    for (;;) {
+        if ((cur & SFS_FLAG_IMMUTABLE) != 0U) {
+            return;
+        }
+        uint32_t next = enable ? (cur | SFS_FLAG_UNPINNED_SCAN)
+                               : (cur & ~SFS_FLAG_UNPINNED_SCAN);
+        if (next == cur) {
+            return;
+        }
+        if (SFS_CAS_ACQ_REL(&slice->flags, &cur, next)) {
+            return;
+        }
+    }
+}
+
+void HelixRoots_ResetUnrelocatedBusyFlag(void) {
+    atomic_store_explicit(&g_fullGcHasUnrelocatedBusySlice, false,
+                          memory_order_relaxed);
+}
+
+bool HelixRoots_HasUnrelocatedBusySlice(void) {
+    return atomic_load_explicit(&g_fullGcHasUnrelocatedBusySlice,
+                                memory_order_relaxed);
+}
+
+static void helixSfsForwardRangeIfCSetForwarded(HelixHeap *heap,
+                                                uint32_t committed,
+                                                uint8_t csetTag,
+                                                uintptr_t low, uintptr_t high) {
+    HelixSfsHeapForwardCtx fctx = {
+        .heap = heap,
+        .committed = committed,
+        .csetTag = csetTag,
+        .forwarded = 0,
+    };
+    uintptr_t p = (low + (sizeof(uintptr_t) - 1U)) &
+                  ~(uintptr_t)(sizeof(uintptr_t) - 1U);
+    for (; p + sizeof(uintptr_t) <= high; p += sizeof(uintptr_t)) {
+        void *orig = NULL;
+        memcpy(&orig, (const void *)p, sizeof(orig));
+        void *fwd = helixSfsHeapForwardObj(orig, &fctx);
+        if (fwd != orig) {
+            memcpy((void *)p, &fwd, sizeof(fwd));
+        }
+    }
+}
+
 static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
                                      const StackFrameSlice *slice,
-                                     uint8_t csetTag) {
+                                     uint8_t csetTag, bool forwardOnly) {
     if (heap == NULL || slice == NULL) {
         return;
     }
@@ -741,16 +836,25 @@ static void helixSfsFallbackPinSlice(HelixHeap *heap, uint32_t committed,
     uintptr_t payloadBase = StackFrameSlice_PayloadBase(slice);
     if (payloadBase != 0U && slice->payloadSizeBytes > 0U) {
         assert(payloadBase <= UINTPTR_MAX - (uintptr_t)slice->payloadSizeBytes);
-        helix_scanSpecialConservativeRange(
-            &sctx, (void *)payloadBase,
-            (void *)(payloadBase + (uintptr_t)slice->payloadSizeBytes));
+        uintptr_t payloadEnd = payloadBase + (uintptr_t)slice->payloadSizeBytes;
+        if (forwardOnly) {
+            helixSfsForwardRangeIfCSetForwarded(heap, committed, csetTag,
+                                                payloadBase, payloadEnd);
+        }
+        helix_scanSpecialConservativeRange(&sctx, (void *)payloadBase,
+                                           (void *)payloadEnd);
     }
     uint16_t csrMask = slice->topCsrValidMask;
     for (uint32_t i = 0; i < REFMAP_MAX_CSR_REGS; i++) {
         if ((csrMask & (uint16_t)(1U << i)) != 0U) {
-            helix_scanSpecialConservativeRange(
-                &sctx, (void *)&slice->topRegSaveSlots[i],
-                (void *)(&slice->topRegSaveSlots[i] + 1));
+            uintptr_t slotLow = (uintptr_t)&slice->topRegSaveSlots[i];
+            uintptr_t slotHigh = (uintptr_t)(&slice->topRegSaveSlots[i] + 1);
+            if (forwardOnly) {
+                helixSfsForwardRangeIfCSetForwarded(heap, committed, csetTag,
+                                                    slotLow, slotHigh);
+            }
+            helix_scanSpecialConservativeRange(&sctx, (void *)slotLow,
+                                               (void *)slotHigh);
         }
     }
 }
@@ -783,16 +887,35 @@ bool HelixRoots_RelocateStackFrameSliceWithStateSTW(
     if (outForwarded != NULL) {
         *outForwarded = fctx.forwarded;
     }
+    bool bypassedPin =
+        ((uint32_t)SFS_LOAD_ACQUIRE(&slice->flags) & SFS_FLAG_UNPINNED_SCAN) !=
+        0U;
+    if (bypassedPin) {
+        HelixRoots_SetSliceUnpinnedScan(slice, false);
+    }
     if (ok) {
         return true;
     }
-    /* Transient busy state: do NOT pin any region and do NOT mutate slice. */
+    /* Transient busy state: only skip fallback pinning when Init-STW did NOT
+     * bypass conservative pinning for this cycle. */
     if (res.status == SFS_ERR_BUSY) {
+        if (!bypassedPin) {
+            return false;
+        }
+        StackFrameSlice_Pin(slice);
+        if (csetTag == HELIX_CSET_OLD) {
+            atomic_store_explicit(&g_fullGcHasUnrelocatedBusySlice, true,
+                                  memory_order_relaxed);
+        }
+        helixSfsFallbackPinSlice(heap, fctx.committed, slice, csetTag,
+                                 /*forwardOnly=*/false);
         return false;
     }
     /* Permanent error or SFS_ERR_PINNED (including SFS_FLAG_IMMUTABLE):
-     * fail closed by pinning all conservatively referenced regions. */
-    helixSfsFallbackPinSlice(heap, fctx.committed, slice, csetTag);
+     * fail closed by pinning all conservatively referenced regions (and
+     * forwarding exact CSet-forwarded slots in Full GC before shell scrub). */
+    helixSfsFallbackPinSlice(heap, fctx.committed, slice, csetTag,
+                             /*forwardOnly=*/(csetTag == HELIX_CSET_OLD));
     return false;
 }
 
@@ -829,6 +952,45 @@ static bool helixSfsOneshotRelocVisitor(void *sfs, void *rawCtx) {
     return false;
 }
 
+bool HelixRoots_ValidateSliceRelocatableWithStateSTW(
+    const HelixStackFrameState *st, StackFrameSlice *slice,
+    bool markPinnedOnFail, int *outStatus) {
+    if (st == NULL || !st->smReady || slice == NULL) {
+        if (outStatus != NULL) {
+            *outStatus = REFMAP_ERR_ARG;
+        }
+        return false;
+    }
+    uint32_t framesValidated = 0U;
+    int vrc = StackFrameSlice_ValidateChainRelocatableSTW(
+        slice, st->smIndex.pool, st->smIndex.poolSize, StackMap_Lookup,
+        (void *)&st->smIndex, /*allowDerived=*/true, &framesValidated);
+    if (outStatus != NULL) {
+        *outStatus = vrc;
+    }
+    if (vrc == REFMAP_OK) {
+        return true;
+    }
+    if (markPinnedOnFail && vrc != SFS_ERR_BUSY) {
+        /* StackFrameSlice_Pin safely leaves SFS_FLAG_IMMUTABLE untouched. */
+        StackFrameSlice_Pin(slice);
+    }
+    return false;
+}
+
+bool HelixRoots_ValidateSliceRelocatableSTW(StackFrameSlice *slice,
+                                            bool markPinnedOnFail,
+                                            int *outStatus) {
+    if (!g_sfv2Enabled || !g_sfv2Ready) {
+        if (outStatus != NULL) {
+            *outStatus = REFMAP_ERR_ARG;
+        }
+        return false;
+    }
+    return HelixRoots_ValidateSliceRelocatableWithStateSTW(
+        &g_sfv2State, slice, markPinnedOnFail, outStatus);
+}
+
 void HelixRoots_RelocateOneshotChainSTW(HelixHeap *heap,
                                         void *suspendedStackHandle,
                                         uint8_t csetTag) {
@@ -842,6 +1004,18 @@ void HelixRoots_RelocateOneshotChainSTW(HelixHeap *heap,
     };
     (void)HelixStackFrame_VisitOneshotChain(
         suspendedStackHandle, helixSfsOneshotRelocVisitor, &rctx);
+}
+
+void HelixRoots_RelocateWaitingStacksSTW(HelixHeap *heap, uint8_t csetTag) {
+    if (heap == NULL || !g_sfv2Enabled || !g_sfv2Ready) {
+        return;
+    }
+    HelixSfsOneshotRelocCtx rctx = {
+        .heap = heap,
+        .csetTag = csetTag,
+    };
+    (void)HelixStackFrame_VisitWaitingStacks(helixSfsOneshotRelocVisitor,
+                                             &rctx);
 }
 
 void HelixRoots_SwapStackFrameStateSTW(const HelixStackFrameState *next,
@@ -863,6 +1037,8 @@ void HelixRoots_SwapStackFrameStateSTW(const HelixStackFrameState *next,
     }
     g_sfv2Enabled = nextEnabled;
     g_sfv2Ready = nextReady;
+    HelixStackFrame_SetActiveState(
+        (g_sfv2Enabled && g_sfv2Ready) ? &g_sfv2State : NULL);
 }
 #endif
 
@@ -2056,6 +2232,9 @@ bool HelixRoots_InitStackMap(void) {
         g_sfv2Enabled = (sfv2Env == NULL || !(sfv2Env[0] == '0' && sfv2Env[1] == '\0'));
         if (g_sfv2Enabled && g_smAvailable) {
             g_sfv2Ready = HelixStackFrame_LoadSelf(&g_sfv2State);
+            if (g_sfv2Ready) {
+                HelixStackFrame_SetActiveState(&g_sfv2State);
+            }
         }
 #endif
         if (logInit) {

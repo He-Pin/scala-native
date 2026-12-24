@@ -84,6 +84,30 @@ size_t StackSliceDelimccMultishot_CalcBufferSize(uint32_t payloadSizeBytes,
  * - SFS_ERR_BUSY when slice is already PUBLISHED, GC_BUSY, MODIFYING, or has
  *   active resume-copy readers
  */
+/*
+ * Step upward past 1..maxCFrames pure C-transition frames inside a copied
+ * multi-shot stack payload buffer so the inline StackFrameSlice anchors
+ * directly at the first managed frame hitting SFS_LOOKUP_EXACT. Records any
+ * resolved CSR save slots into *outCsrValidMask / outRegSaveSlots[].
+ * Fail-closed: returns false (leaving outputs untouched) on any error.
+ */
+bool StackSliceDelimccMultishot_StripCShimFrames(
+    uintptr_t initialPayloadBase,
+    uint32_t initialPayloadSize,
+    uintptr_t initialIP,
+    uint16_t initialCsrMask,
+    const uintptr_t *initialRegSaveSlots,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    uint32_t maxCFrames,
+    uintptr_t *outPayloadBase,
+    uint32_t *outPayloadSize,
+    uintptr_t *outIP,
+    uint16_t *outCsrValidMask,
+    uintptr_t *outRegSaveSlots,
+    uint16_t *outCsrAddrMask,
+    uint32_t *outCsrRelOffsets);
+
 int StackSliceDelimccMultishot_CaptureAfterMemcpy(
     StackFrameSlice *slice,
     uintptr_t payloadAddr,

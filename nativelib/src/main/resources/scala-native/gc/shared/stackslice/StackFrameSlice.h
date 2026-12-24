@@ -27,6 +27,7 @@ extern "C" {
 #define SFS_FLAG_IMMUTABLE      ((uint32_t)0x04U) /* Static/image slice: skip walk & dirty */
 #define SFS_FLAG_DIRTY          ((uint32_t)0x08U) /* Modified/thawed slice awaiting GC scan */
 #define SFS_FLAG_INLINE_PAYLOAD ((uint32_t)0x10U) /* Payload is self-relative to &slice */
+#define SFS_FLAG_UNPINNED_SCAN  ((uint32_t)0x100U) /* Cycle bypassed Init-STW pinning */
 #define SFS_FLAG_PINNED         ((uint32_t)0x80U) /* Fail-closed: skip relocation */
 
 #define SFS_MAX_FRAMES_PER_SLICE     ((uint32_t)4096U)
@@ -83,11 +84,12 @@ typedef struct StackFrameSlice {
   uint32_t payloadSizeBytes;       /* Total slice payload size in bytes */
   uint32_t flags;                  /* SFS_STATE_* | SFS_FLAG_* */
   uint16_t topCsrValidMask;        /* Bits valid in topRegSaveSlots[] */
-  uint16_t reserved16;             /* Explicit zero padding */
+  uint16_t strippedCsrAddrMask;    /* Bits valid in strippedCsrRelOffsets[] */
   uint32_t reserved32;             /* Explicit zero padding */
   void *parentSliceObj;            /* Optional chained parent slice (heap object) */
   uintptr_t topRegSaveSlots[REFMAP_MAX_CSR_REGS]; /* Top-frame CSR save area */
-  uintptr_t reservedPad;           /* Keeps sizeof(StackFrameSlice) % 16 == 0 (176B on 64-bit) */
+  uint32_t strippedCsrRelOffsets[REFMAP_MAX_CSR_REGS]; /* Payload-relative stripped C-shim CSR slot offsets */
+  uintptr_t reservedPad;           /* Keeps sizeof(StackFrameSlice) % 16 == 0 (240B on 64-bit) */
 } StackFrameSlice;
 
 void StackFrameSlice_Init(StackFrameSlice *slice,
