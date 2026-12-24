@@ -252,17 +252,224 @@ class LLVMOptionsTest {
     }
   }
 
-  @Test def postOptStatepointRejectsLto(): Unit = {
+  @Test def postOptStatepointRejectsLtoWithoutLldOrLinux(): Unit = {
     val env = envOf("GC_HELIX_POST_OPT_SP" -> "1")
-    val ltoCfg = config(
+    val noLldCfg = config(
       _.withGC(GC.helix)
         .withLTO(LTO.thin)
         .withTargetTriple("x86_64-unknown-linux-gnu")
     )
     val ex = expectBuildException(
-      HelixLLVMConfig.isHelixPostOptStatepointEnabled(ltoCfg, env)
+      HelixLLVMConfig.isHelixPostOptStatepointEnabled(noLldCfg, env)
     )
     assertTrue(ex.getMessage.contains("LTO"))
+    assertTrue(ex.getMessage.contains("lld"))
+
+    val bfdCfg = config(
+      _.withGC(GC.helix)
+        .withLTO(LTO.full)
+        .withLinkingOptions(Seq("-fuse-ld=bfd"))
+        .withTargetTriple("x86_64-unknown-linux-gnu")
+    )
+    expectBuildException(
+      HelixLLVMConfig.isHelixPostOptStatepointEnabled(bfdCfg, env)
+    )
+
+    val macCfg = config(
+      _.withGC(GC.helix)
+        .withLTO(LTO.thin)
+        .withLinkingOptions(Seq("-fuse-ld=lld"))
+        .withTargetTriple("arm64-apple-darwin23")
+    )
+    expectBuildException(
+      HelixLLVMConfig.isHelixPostOptStatepointEnabled(macCfg, env)
+    )
+
+    val winCfg = config(
+      _.withGC(GC.helix)
+        .withLTO(LTO.thin)
+        .withLinkingOptions(Seq("-fuse-ld=lld"))
+        .withTargetTriple("x86_64-pc-windows-msvc")
+    )
+    expectBuildException(
+      HelixLLVMConfig.isHelixPostOptStatepointEnabled(winCfg, env)
+    )
+  }
+
+  @Test def postOptStatepointAllowsLtoWithLldOnLinux(): Unit = {
+    val spPlugin = Files.createTempFile("sn-lto-sp-", ".so")
+    val optPlugin = Files.createTempFile("sn-lto-opt-", ".so")
+    try {
+      val spAbs = spPlugin.toAbsolutePath.normalize()
+      val optAbs = optPlugin.toAbsolutePath.normalize()
+      val spEnv = envOf(
+        "GC_HELIX_POST_OPT_SP" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> spAbs.toString
+      )
+      val spAndOptEnv = envOf(
+        "GC_HELIX_POST_OPT_SP" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> spAbs.toString,
+        "GC_HELIX_OPTIMIZER" -> "1",
+        "GC_HELIX_OPT_PLUGIN" -> optAbs.toString
+      )
+      for (lto <- Seq(LTO.thin, LTO.full)) {
+        val ltoAppCfg = config(
+          _.withGC(GC.helix)
+            .withLTO(lto)
+            .withBuildTarget(BuildTarget.Application)
+            .withLinkingOptions(Seq("-fuse-ld=lld"))
+            .withTargetTriple("x86_64-unknown-linux-gnu")
+        )
+        assertTrue(
+          HelixLLVMConfig.isHelixPostOptStatepointEnabled(ltoAppCfg, spEnv)
+        )
+        assertEquals(
+          Seq("-no-pie", s"-Wl,--load-pass-plugin=$spAbs"),
+          LLVM.platformLinkFlags(ltoAppCfg, spEnv)
+        )
+        assertEquals(
+          Seq(
+            "-no-pie",
+            s"-Wl,--load-pass-plugin=$spAbs",
+            s"-Wl,--load-pass-plugin=$optAbs"
+          ),
+          LLVM.platformLinkFlags(ltoAppCfg, spAndOptEnv)
+        )
+
+        val ltoLibCfg = ltoAppCfg.withCompilerConfig(
+          _.withBuildTarget(BuildTarget.LibraryDynamic)
+        )
+        assertEquals(
+          Seq(s"-Wl,--load-pass-plugin=$spAbs"),
+          LLVM.platformLinkFlags(ltoLibCfg, spEnv)
+        )
+      }
+
+      val missingEnv = envOf(
+        "GC_HELIX_POST_OPT_SP" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> "/nonexistent/libHelixStatepointPlugin.so"
+      )
+      val ltoCfg = config(
+        _.withGC(GC.helix)
+          .withLTO(LTO.thin)
+          .withLinkingOptions(Seq("-fuse-ld=lld"))
+          .withTargetTriple("x86_64-unknown-linux-gnu")
+      )
+      val missingEx = expectBuildException(
+        LLVM.platformLinkFlags(ltoCfg, missingEnv)
+      )
+      assertTrue(missingEx.getMessage.contains("missing Helix LLVM plugin"))
+
+      // Last -fuse-ld= flag wins
+      val lldThenBfd = ltoCfg.withCompilerConfig(
+        _.withLinkingOptions(Seq("-fuse-ld=lld", "-fuse-ld=bfd"))
+      )
+      expectBuildException(
+        HelixLLVMConfig.isHelixPostOptStatepointEnabled(lldThenBfd, spEnv)
+      )
+      val bfdThenLld = ltoCfg.withCompilerConfig(
+        _.withLinkingOptions(Seq("-fuse-ld=bfd", "-fuse-ld=lld"))
+      )
+      assertTrue(
+        HelixLLVMConfig.isHelixPostOptStatepointEnabled(bfdThenLld, spEnv)
+      )
+
+      // Accepted lld variants and rejected non-lld/malformed flags
+      for (
+        flag <- Seq(
+          "-fuse-ld=lld-16",
+          "-fuse-ld=ld.lld",
+          "-fuse-ld=/usr/bin/ld.lld",
+          "-fuse-ld=/usr/bin/ld.lld-16"
+        )
+      ) {
+        val variantCfg = ltoCfg.withCompilerConfig(
+          _.withLinkingOptions(Seq(flag))
+        )
+        assertTrue(
+          s"Expected $flag to be accepted as lld",
+          HelixLLVMConfig.usesLldLinker(variantCfg)
+        )
+      }
+      for (
+        flag <- Seq(
+          "-fuse-ld=gold",
+          "-fuse-ld=mold",
+          "-Wl,-fuse-ld=lld",
+          "-L/foo/ld.lld",
+          "-fuse-ld=/usr/bin/ld.lld/"
+        )
+      ) {
+        val badCfg = ltoCfg.withCompilerConfig(
+          _.withLinkingOptions(Seq(flag))
+        )
+        assertFalse(
+          s"Expected $flag to be rejected as non-lld",
+          HelixLLVMConfig.usesLldLinker(badCfg)
+        )
+      }
+
+      // Legacy statepoint (postOpt=false) + LTO must not emit link plugins
+      val legacyEnv = envOf("GC_HELIX_STATEPOINT" -> "1")
+      assertEquals(
+        Seq("-no-pie"),
+        LLVM.platformLinkFlags(
+          ltoCfg.withCompilerConfig(_.withBuildTarget(BuildTarget.Application)),
+          legacyEnv
+        )
+      )
+
+      // Compile-time -fpass-plugin= suppressed under LTO, kept for LTO.none
+      implicit val nullAnalysis: ReachabilityAnalysis.Result = null
+      for (lto <- Seq(LTO.thin, LTO.full)) {
+        implicit val ltoIrCfg: Config = ltoCfg.withCompilerConfig(
+          _.withLTO(lto)
+        )
+        assertEquals(Nil, HelixLLVMConfig.irLangOptions(ltoIrCfg, spEnv))
+        assertFalse(
+          LLVM
+            .compileFlags("/src/app.ll", Nil, spEnv)
+            .exists(_.startsWith("-fpass-plugin="))
+        )
+      }
+      implicit val noLtoIrCfg: Config = ltoCfg.withCompilerConfig(
+        _.withLTO(LTO.None)
+      )
+      assertEquals(
+        Seq(s"-fpass-plugin=$spAbs"),
+        HelixLLVMConfig.irLangOptions(noLtoIrCfg, spEnv)
+      )
+
+      // Commix SCALANATIVE_PRECISE_STACK=1 + LTO: fail fast without lld,
+      // emit link-time plugin flag (and suppress -fpass-plugin=) with lld.
+      val psEnv = envOf(
+        "SCALANATIVE_PRECISE_STACK" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> spAbs.toString
+      )
+      val commixLtoNoLld = config(
+        _.withGC(GC.commix)
+          .withLTO(LTO.thin)
+          .withTargetTriple("x86_64-unknown-linux-gnu")
+      )
+      val psEx = expectBuildException(
+        HelixLLVMConfig.isPreciseStackEnabled(commixLtoNoLld, psEnv)
+      )
+      assertTrue(psEx.getMessage.contains("LTO"))
+      assertTrue(psEx.getMessage.contains("lld"))
+
+      val commixLtoLld = commixLtoNoLld.withCompilerConfig(
+        _.withLinkingOptions(Seq("-fuse-ld=lld"))
+          .withBuildTarget(BuildTarget.Application)
+      )
+      assertEquals(
+        Seq("-no-pie", s"-Wl,--load-pass-plugin=$spAbs"),
+        LLVM.platformLinkFlags(commixLtoLld, psEnv)
+      )
+      assertEquals(Nil, HelixLLVMConfig.irLangOptions(commixLtoLld, psEnv))
+    } finally {
+      Files.deleteIfExists(spPlugin)
+      Files.deleteIfExists(optPlugin)
+    }
   }
 
   @Test def stackFrameFailsClosedOnMissingSourceDir(): Unit = {

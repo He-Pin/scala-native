@@ -25,6 +25,24 @@ private[build] object HelixLLVMConfig {
     trimmed == "1" || trimmed.equalsIgnoreCase("true")
   }
 
+  /** Whether link-time NewPM pass plugin loading via lld is supported. */
+  def usesLldLinker(config: Config): Boolean =
+    config.linkingOptions.reverseIterator
+      .find(_.startsWith("-fuse-ld="))
+      .map(_.stripPrefix("-fuse-ld="))
+      .exists { v =>
+        !v.endsWith("/") && {
+          val base = v.split('/').lastOption.getOrElse(v)
+          base == "lld" ||
+          base.startsWith("lld-") ||
+          base == "ld.lld" ||
+          base.startsWith("ld.lld-")
+        }
+      }
+
+  def isLtoLinkPluginSupported(config: Config): Boolean =
+    config.targetsLinux && usesLldLinker(config)
+
   def isHelixPostOptStatepointEnabled(
       config: Config,
       env: String => Option[String]
@@ -33,13 +51,13 @@ private[build] object HelixLLVMConfig {
       config.gc == GC.helix && env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv)
     if (!enabled) false
     else {
-      if (config.compilerConfig.lto != LTO.None) {
-        val lto = config.compilerConfig.lto
+      val lto = config.compilerConfig.lto
+      if (lto != LTO.None && !isLtoLinkPluginSupported(config)) {
         throw new BuildException(
-          s"GC_HELIX_POST_OPT_SP=1 is not compatible with LTO=$lto; " +
-            "PreLink skips statepoint injection and link-time plugin " +
-            "loading is not yet wired. " +
-            "Set LTO.none to use GC_HELIX_POST_OPT_SP=1."
+          s"GC_HELIX_POST_OPT_SP=1 with LTO=$lto requires Linux with lld " +
+            "(-fuse-ld=lld) for link-time pass plugin loading " +
+            "(-Wl,--load-pass-plugin=<path>). " +
+            "Use LTO.none or configure -fuse-ld=lld on Linux."
         )
       }
       true
@@ -213,6 +231,15 @@ private[build] object HelixLLVMConfig {
             "x86_64/AArch64 targets"
         )
       }
+      val lto = config.compilerConfig.lto
+      if (lto != LTO.None && !isLtoLinkPluginSupported(config)) {
+        throw new BuildException(
+          s"SCALANATIVE_PRECISE_STACK=1 with LTO=$lto requires Linux with " +
+            "lld (-fuse-ld=lld) for link-time pass plugin loading " +
+            "(-Wl,--load-pass-plugin=<path>). " +
+            "Use LTO.none or configure -fuse-ld=lld on Linux."
+        )
+      }
       true
     }
   }
@@ -257,8 +284,10 @@ private[build] object HelixLLVMConfig {
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
-    if (isLlvmStatepointStackMapEnabled(config, env))
-      HelixLlvmPlugin.passPluginFlags(config, env)
+    if (
+      config.compilerConfig.lto == LTO.None &&
+      isLlvmStatepointStackMapEnabled(config, env)
+    ) HelixLlvmPlugin.passPluginFlags(config, env)
     else Nil
   }
 
@@ -285,23 +314,31 @@ private[build] object HelixLLVMConfig {
     spFlags ++ sfDefine ++ preciseStackCompileFlags(config, env)
   }
 
-  /** Extra platform link flags needed for `.llvm_stackmaps` on Linux apps. */
+  /** Extra platform link flags for `.llvm_stackmaps` and LTO pass plugins. */
   def extraLinkFlags(
       config: Config,
       env: String => Option[String] = sys.env.get
   ): Seq[String] = {
-    if (
-      config.targetsLinux &&
-      config.compilerConfig.buildTarget == BuildTarget.Application &&
-      (isHelixStatepointEnabled(config, env) ||
-        isLlvmStatepointStackMapEnabled(config, env))
-    ) {
-      // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
-      // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
-      // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
-      // Linking with `-no-pie` avoids DT_TEXTREL / ld.bfd -pie double-slide
-      // bugs on `.llvm_stackmaps`.
-      Seq("-no-pie")
-    } else Nil
+    val postOpt = isHelixPostOptStatepointEnabled(config, env)
+    val preciseStack = isPreciseStackEnabled(config, env)
+    val stackMapEnabled = postOpt || preciseStack
+    val noPieFlags =
+      if (
+        config.targetsLinux &&
+        config.compilerConfig.buildTarget == BuildTarget.Application &&
+        (isHelixStatepointEnabled(config, env) || stackMapEnabled)
+      ) {
+        // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
+        // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
+        // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
+        // Linking with `-no-pie` avoids DT_TEXTREL / ld.bfd -pie double-slide
+        // bugs on `.llvm_stackmaps`.
+        Seq("-no-pie")
+      } else Nil
+    val ltoPluginFlags =
+      if (stackMapEnabled && config.compilerConfig.lto != LTO.None)
+        HelixLlvmPlugin.ltoLinkPluginFlags(config, env)
+      else Nil
+    noPieFlags ++ ltoPluginFlags
   }
 }

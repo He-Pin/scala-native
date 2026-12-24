@@ -1485,6 +1485,10 @@ llvmGetPassPluginInfo() {
                 [](ModulePassManager &MPM, OptimizationLevel) {
                   MPM.addPass(HelixStatepointPass());
                 });
+            PB.registerFullLinkTimeOptimizationLastEPCallback(
+                [](ModulePassManager &MPM, OptimizationLevel) {
+                  MPM.addPass(HelixStatepointPass());
+                });
 #endif
           }};
 }

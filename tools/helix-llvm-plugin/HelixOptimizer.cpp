@@ -1078,11 +1078,21 @@ llvmGetPassPluginInfo() {
             PB.registerOptimizerLastEPCallback(
 #if LLVM_VERSION_MAJOR >= 20
                 [](ModulePassManager &MPM, OptimizationLevel,
-                   ThinOrFullLTOPhase) {
-#else
-                [](ModulePassManager &MPM, OptimizationLevel) {
-#endif
+                   ThinOrFullLTOPhase Phase) {
+                  if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink ||
+                      Phase == ThinOrFullLTOPhase::FullLTOPreLink) {
+                    return;
+                  }
                   MPM.addPass(HelixOptimizerPass());
                 });
+#else
+                [](ModulePassManager &MPM, OptimizationLevel) {
+                  MPM.addPass(HelixOptimizerPass());
+                });
+            PB.registerFullLinkTimeOptimizationLastEPCallback(
+                [](ModulePassManager &MPM, OptimizationLevel) {
+                  MPM.addPass(HelixOptimizerPass());
+                });
+#endif
           }};
 }

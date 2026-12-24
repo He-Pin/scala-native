@@ -28,34 +28,53 @@ private[build] object HelixLlvmPlugin {
   private def isTruthy(env: String => Option[String], envName: String): Boolean =
     env(envName).exists(v => v == "1" || v.equalsIgnoreCase("true"))
 
-  /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1` or
-   *  Commix/Immix `SCALANATIVE_PRECISE_STACK=1`.
+  /** Returns resolved paths for statepoint and optional Helix optimizer
+   *  plugins.
    */
-  def passPluginFlags(
+  def resolvePluginPaths(
       config: Config,
       env: String => Option[String] = sys.env.get
-  ): Seq[String] = {
+  ): Seq[Path] = {
     val spPath = resolvePlugin(
       config = config,
       target = "statepoint",
       overrideEnv = "GC_HELIX_SP_PLUGIN",
       env = env
     )
-    val optFlag =
+    val optPath =
       if (config.gc == GC.helix &&
           (env("GC_HELIX_OPT_PLUGIN").exists(_.trim.nonEmpty) ||
             isTruthy(env, "GC_HELIX_OPTIMIZER"))) {
-        val optPath = resolvePlugin(
-          config = config,
-          target = "optimizer",
-          overrideEnv = "GC_HELIX_OPT_PLUGIN",
-          env = env
+        Seq(
+          resolvePlugin(
+            config = config,
+            target = "optimizer",
+            overrideEnv = "GC_HELIX_OPT_PLUGIN",
+            env = env
+          )
         )
-        Seq(s"-fpass-plugin=${optPath.toAbsolutePath}")
       } else Nil
 
-    Seq(s"-fpass-plugin=${spPath.toAbsolutePath}") ++ optFlag
+    spPath +: optPath
   }
+
+  /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1` or
+   *  Commix/Immix `SCALANATIVE_PRECISE_STACK=1`.
+   */
+  def passPluginFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] =
+    resolvePluginPaths(config, env)
+      .map(p => s"-fpass-plugin=${p.toAbsolutePath}")
+
+  /** Returns `-Wl,--load-pass-plugin=...` link flags for LTO post-link. */
+  def ltoLinkPluginFlags(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[String] =
+    resolvePluginPaths(config, env)
+      .map(p => s"-Wl,--load-pass-plugin=${p.toAbsolutePath}")
 
   private def resolvePlugin(
       config: Config,

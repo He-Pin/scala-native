@@ -419,7 +419,7 @@ private[scalanative] object LLVM {
         sanitizer.foreach(add)
         target.foreach(add)
 
-        val useLdd = config.linkingOptions.contains("-fuse-ld=lld")
+        val useLdd = HelixLLVMConfig.usesLldLinker(config)
 
         // lld requires that object files are listed in the order
         // they require each other. We don't do that so we wrap
