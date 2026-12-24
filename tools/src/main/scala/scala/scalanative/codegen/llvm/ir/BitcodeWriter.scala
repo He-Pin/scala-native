@@ -1022,12 +1022,39 @@ private[ir] final class BitcodeEncoder(m: Module) {
       )
     )
 
+    // Members of llvm.used and llvm.compiler.used must remain named for the LLVM verifier.
+    val mustKeepName = new Array[Boolean](numGlobals)
+    def markUsedValue(v: Value): Unit =
+      if (v.isGlobal) mustKeepName(v.global.raw) = true
+      else if (v.isConst) {
+        constants(v.const) match {
+          case Constant.Aggregate(_, elems) =>
+            var j = 0
+            while (j < elems.length) { markUsedValue(elems(j)); j += 1 }
+          case Constant.Expr(_, _, ops, _, _) =>
+            var j = 0
+            while (j < ops.length) { markUsedValue(ops(j)); j += 1 }
+          case _ => ()
+        }
+      }
     i = 0
     while (i < numGlobals) {
       m.globals(globalOrder(i)) match {
+        case v: Global.Variable if (v.name == "llvm.used" || v.name == "llvm.compiler.used") && !v.init.isNone =>
+          markUsedValue(v.init)
+        case _ => ()
+      }
+      i += 1
+    }
+
+    i = 0
+    while (i < numGlobals) {
+      val globalIdx = globalOrder(i)
+      m.globals(globalIdx) match {
         case v: Global.Variable =>
           val a = v.attrs
-          val stripName = !hasDebugLocs && a.linkage == Linkage.Private && a.comdat.isNone && v.name.startsWith("_SM")
+          val stripName = !hasDebugLocs && !mustKeepName(globalIdx) &&
+            a.linkage == Linkage.Private && a.comdat.isNone && v.name.startsWith("_SM")
           pushName(if (stripName) "" else v.name)
           rec += ty(v.valueType)
           rec += a.addrSpace.number.toLong << Code.GlobalVar.AddressSpaceShift | Code.GlobalVar.ExplicitType |

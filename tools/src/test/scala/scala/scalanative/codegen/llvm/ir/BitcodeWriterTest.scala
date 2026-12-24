@@ -340,6 +340,63 @@ class BitcodeWriterTest {
     roundTrip(m.finish())
   }
 
+  @Test def llvmUsedPrivateGlobalsKeepNames(): Unit = {
+    val m = new ModuleBuilder("x86_64-unknown-linux-gnu")
+    import m.{constants, types}
+    val i32 = types.i32
+    val target = m.variable(
+      "_SMtarget",
+      isConstant = true,
+      Value.const(constants.int(i32, 42)),
+      GlobalAttrs(linkage = Linkage.Private)
+    )
+    val usedEntry = m.variable(
+      "_SMusedEntry.list",
+      isConstant = false,
+      Value.global(target),
+      GlobalAttrs(linkage = Linkage.Private, section = "sn_stringlist", align = Alignment(8))
+    )
+    val compilerUsedEntry = m.variable(
+      "_SMcompilerUsedEntry",
+      isConstant = false,
+      Value.const(constants.int(i32, 7)),
+      GlobalAttrs(linkage = Linkage.Private, section = "sn_classlist", align = Alignment(8))
+    )
+    val unusedPrivate = m.variable(
+      "_SMunusedPrivate",
+      isConstant = true,
+      Value.const(constants.int(i32, 99)),
+      GlobalAttrs(linkage = Linkage.Private)
+    )
+    val usedTy = types.array(1, types.ptr)
+    val llvmUsed = m.variable(
+      "llvm.used",
+      isConstant = false,
+      Value.const(constants.aggregate(usedTy, Values(Value.global(usedEntry)))),
+      GlobalAttrs(linkage = Linkage.Appending, section = "llvm.metadata")
+    )
+    val llvmCompilerUsed = m.variable(
+      "llvm.compiler.used",
+      isConstant = false,
+      Value.const(constants.aggregate(usedTy, Values(Value.global(compilerUsedEntry)))),
+      GlobalAttrs(linkage = Linkage.Appending, section = "llvm.metadata")
+    )
+    Seq(target, usedEntry, compilerUsedEntry, unusedPrivate, llvmUsed, llvmCompilerUsed).foreach(m.place)
+    val module = m.finish()
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val dir = Files.createTempDirectory("bitcode-used")
+    try {
+      val bc = dir.resolve("m.bc")
+      val out = Files.newOutputStream(bc)
+      try BitcodeWriter.write(module, out)
+      finally out.close()
+      val ir = disassemble(bc)
+      assertTrue(ir, ir.contains("@_SMusedEntry.list"))
+      assertTrue(ir, ir.contains("@_SMcompilerUsedEntry"))
+      assertFalse(ir, ir.contains("@_SMunusedPrivate"))
+    } finally scala.scalanative.build.IO.deleteRecursive(dir)
+  }
+
   @Test def globalsAndAttributes(): Unit = {
     val m = new ModuleBuilder("x86_64-unknown-linux-gnu")
     import m.{attributes, constants, types}
