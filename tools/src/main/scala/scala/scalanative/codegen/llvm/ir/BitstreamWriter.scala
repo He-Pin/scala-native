@@ -51,11 +51,13 @@ private[ir] final class ByteBuf(initial: Int = 256) {
   /** Appends the 4 bytes of `word`, least significant first. */
   def putIntLE(word: Int): Unit = {
     ensure(4)
-    data(count) = word.toByte
-    data(count + 1) = (word >>> 8).toByte
-    data(count + 2) = (word >>> 16).toByte
-    data(count + 3) = (word >>> 24).toByte
-    count += 4
+    val d = data
+    val c = count
+    d(c) = word.toByte
+    d(c + 1) = (word >>> 8).toByte
+    d(c + 2) = (word >>> 16).toByte
+    d(c + 3) = (word >>> 24).toByte
+    count = c + 4
   }
 
   def clear(): Unit = count = 0
@@ -103,17 +105,30 @@ private[ir] final class BitstreamWriter(initialBytes: Int = 1 << 16) {
     }
   }
 
+  /** Appends `value` assuming `0 <= value < (1L << width)` and `width > 0`. */
+  @inline private def emitUnmasked(value: Long, width: Int): Unit = {
+    pending |= value << pendingBits
+    pendingBits += width
+    if (pendingBits >= 32) {
+      out.putIntLE(pending.toInt)
+      pending >>>= 32
+      pendingBits -= 32
+    }
+  }
+
   /** `value`, unsigned, in chunks of `width` - 1 bits. */
   def emitVBR(value: Long, width: Int): Unit = {
     val threshold = 1L << (width - 1)
-    if (value >= 0 && value < threshold) emit(value, width)
+    if (value >= 0 && value < threshold) emitUnmasked(value, width)
     else {
+      val mask = threshold - 1
+      val shift = width - 1
       var v = value
       while (java.lang.Long.compareUnsigned(v, threshold) >= 0) {
-        emit((v & (threshold - 1)) | threshold, width)
-        v >>>= width - 1
+        emitUnmasked((v & mask) | threshold, width)
+        v >>>= shift
       }
-      emit(v, width)
+      emitUnmasked(v, width)
     }
   }
 
@@ -229,12 +244,14 @@ private[ir] final class BitstreamWriter(initialBytes: Int = 1 << 16) {
   /** Emits [[record]] as record `code`, with the abbreviation `abbrev` if not 0, and clears it. */
   def emitRecord(code: Code.Record, abbrev: Code.Abbrev = 0): Unit = {
     val r = record
+    val n = r.size
+    val arr = r.array
     if (abbrev == 0) {
       emit(Code.Abbrev.UnabbrevRecord, codeWidth)
       emitVBR(code, Code.Width.UnabbrevField)
-      emitVBR(r.size, Code.Width.UnabbrevField)
+      emitVBR(n, Code.Width.UnabbrevField)
       var i = 0
-      while (i < r.size) { emitVBR(r(i), Code.Width.UnabbrevField); i += 1 }
+      while (i < n) { emitVBR(arr(i), Code.Width.UnabbrevField); i += 1 }
     } else {
       emit(abbrev, codeWidth)
       val ops = abbreviation(abbrev)
@@ -246,17 +263,32 @@ private[ir] final class BitstreamWriter(initialBytes: Int = 1 << 16) {
         if ((op >>> 32).toInt == Op.Array) {
           // The rest of the fields, each as the next operand says
           val elem = ops(i + 1)
-          emitVBR(r.size - field, Code.Width.ArrayLength)
-          while (field < r.size) { emitScalar(elem, r(field)); field += 1 }
+          val ev = (elem & 0xffffffffL).toInt
+          emitVBR(n - field, Code.Width.ArrayLength)
+          (elem >>> 32).toInt match {
+            case Op.Fixed =>
+              while (field < n) { emit(arr(field), ev); field += 1 }
+            case Op.VBR =>
+              while (field < n) { emitVBR(arr(field), ev); field += 1 }
+            case Op.Char6 =>
+              while (field < n) {
+                emitUnmasked(char6(arr(field).toInt), Code.Width.Char6)
+                field += 1
+              }
+            case _ =>
+              while (field < n) { emitScalar(elem, arr(field)); field += 1 }
+          }
           i = ops.length
         } else {
-          emitScalar(op, r(field))
+          emitScalar(op, arr(field))
           field += 1
           i += 1
         }
       }
-      if (field != r.size)
-        throw new IllegalStateException(s"record $code has ${r.size} fields, its abbreviation $field")
+      if (field != n)
+        throw new IllegalStateException(
+          s"record $code has $n fields, its abbreviation $field"
+        )
     }
     r.clear()
   }
@@ -266,12 +298,13 @@ private[ir] final class BitstreamWriter(initialBytes: Int = 1 << 16) {
    */
   def emitRecordWithBlob(code: Code.Record, abbrev: Code.Abbrev, blob: Array[Byte], length: Int): Unit = {
     val r = record
+    val arr = r.array
     emit(abbrev, codeWidth)
     val ops = abbreviation(abbrev)
     emitScalar(ops(0), code)
     var i = 1
     while (i < ops.length - 1) {
-      emitScalar(ops(i), r(i - 1))
+      emitScalar(ops(i), arr(i - 1))
       i += 1
     }
     emitVBR(length, Code.Width.BlobLength)

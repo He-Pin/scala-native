@@ -39,6 +39,7 @@ private[scalanative] final class LongBuf(initial: Int = 16) {
   private var count = 0
 
   def size: Int = count
+  private[ir] def array: Array[Long] = data
   def apply(i: Int): Long = {
     if (i >= count) throw new IndexOutOfBoundsException(i.toString)
     data(i)

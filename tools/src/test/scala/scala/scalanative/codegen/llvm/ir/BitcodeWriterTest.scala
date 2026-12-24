@@ -397,6 +397,78 @@ class BitcodeWriterTest {
     } finally scala.scalanative.build.IO.deleteRecursive(dir)
   }
 
+  @Test def privateGlobalsStripWithDebugLocs(): Unit = {
+    val m = new ModuleBuilder("x86_64-unknown-linux-gnu")
+    import m.{constants, names, types}
+    val i32 = types.i32
+    val unused = m.variable(
+      "_SMunusedWithDbg",
+      isConstant = true,
+      Value.const(constants.int(i32, 11)),
+      GlobalAttrs(linkage = Linkage.Private)
+    )
+    val used = m.variable(
+      "_SMusedWithDbg",
+      isConstant = false,
+      Value.const(constants.int(i32, 22)),
+      GlobalAttrs(linkage = Linkage.Private)
+    )
+    val usedTy = types.array(1, types.ptr)
+    val llvmUsed = m.variable(
+      "llvm.used",
+      isConstant = false,
+      Value.const(constants.aggregate(usedTy, Values(Value.global(used)))),
+      GlobalAttrs(linkage = Linkage.Appending, section = "llvm.metadata")
+    )
+    val file = m.metadata.unique(MetadataNode.DIFile("t.scala", "/tmp"))
+    val cu = m.metadata.distinct(
+      MetadataNode.DICompileUnit(0, file, "sn", false, 1)
+    )
+    val sig = m.metadata.unique(MetadataNode.DISubroutineType(MetadataRef.None))
+    val fn = m.function(
+      "_SMdbgFn",
+      types.function(types.void, TypeIds.empty, varargs = false)
+    )
+    val fb = m.define(fn, Names.empty)
+    val sp = fb.metadata.distinct(
+      MetadataNode.DISubprogram(
+        "dbgFn",
+        "_SMdbgFn",
+        MetadataRef.None,
+        file,
+        1,
+        sig,
+        1,
+        cu,
+        DIFlags.Prototyped,
+        DISPFlags.Definition,
+        MetadataRef.None
+      )
+    )
+    fb.startBlock(fb.newBlock(names.name("entry")))
+    fb.retVoid()
+    fb.setDebugLoc(fb.debugLoc(1, 1, sp))
+    fb.finish()
+    m.namedMetadata("llvm.dbg.cu", cu)
+    m.place(unused)
+    m.place(used)
+    m.place(llvmUsed)
+    m.place(fn)
+    val module = m.finish()
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val dir = Files.createTempDirectory("bitcode-dbg-strip")
+    try {
+      val bc = dir.resolve("m.bc")
+      val out = Files.newOutputStream(bc)
+      try BitcodeWriter.write(module, out)
+      finally out.close()
+      val ir = disassemble(bc)
+      assertTrue(ir, ir.contains("@_SMdbgFn"))
+      assertTrue(ir, ir.contains("@_SMusedWithDbg"))
+      assertFalse(ir, ir.contains("@_SMunusedWithDbg"))
+    } finally scala.scalanative.build.IO.deleteRecursive(dir)
+  }
+
   @Test def globalsAndAttributes(): Unit = {
     val m = new ModuleBuilder("x86_64-unknown-linux-gnu")
     import m.{attributes, constants, types}

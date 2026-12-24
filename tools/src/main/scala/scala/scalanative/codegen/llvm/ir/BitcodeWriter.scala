@@ -1127,8 +1127,9 @@ private[ir] final class BitcodeEncoder(m: Module) {
       m.globals(globalIdx) match {
         case v: Global.Variable =>
           val a = v.attrs
-          val stripName = !hasDebugLocs && !mustKeepName(globalIdx) &&
-            a.linkage == Linkage.Private && a.comdat.isNone && v.name.startsWith("_SM")
+          val stripName = !mustKeepName(globalIdx) &&
+            a.linkage == Linkage.Private && a.comdat.isNone &&
+            v.name.startsWith("_SM")
           pushName(if (stripName) "" else v.name)
           rec += ty(v.valueType)
           rec += a.addrSpace.number.toLong << Code.GlobalVar.AddressSpaceShift | Code.GlobalVar.ExplicitType |
@@ -2222,36 +2223,40 @@ private[ir] object BitcodeEncoder {
     val zero: Operand = literal(0)
   }
 
-  /** Zero-boxing open-addressing String -> non-negative Int map (-1 indicates absent). */
+  /** Zero-boxing open-addressing String -> non-negative Int map.
+   *
+   *  Uses power-of-2 bitmask, 0.5 load factor, cached maxSize threshold,
+   *  and probeNext linear probing. Empty slots are marked by keys(i) == null,
+   *  so values skips filling.
+   */
   private final class StringIntMap(initialCap: Int = 16) {
     private var cap = {
       var c = 16
       while (c < initialCap) c <<= 1
       c
     }
+    private var mask = cap - 1
+    private var maxSize = cap >> 1
     private var keys = new Array[String](cap)
-    private var values = {
-      val a = new Array[Int](cap)
-      java.util.Arrays.fill(a, -1)
-      a
-    }
+    private var values = new Array[Int](cap)
     private var _size = 0
 
     def size: Int = _size
     def isEmpty: Boolean = _size == 0
 
-    private def slot(h: Int): Int = {
-      val mixed = h ^ (h >>> 16)
-      mixed & (cap - 1)
-    }
+    @inline private def hashIndex(h: Int): Int =
+      (h ^ (h >>> 16)) & mask
+
+    @inline private def probeNext(i: Int): Int =
+      (i + 1) & mask
 
     def get(key: String): Int = {
-      var i = slot(key.hashCode)
+      var i = hashIndex(key.hashCode)
       while (true) {
         val k = keys(i)
         if (k == null) return -1
         if ((k eq key) || k == key) return values(i)
-        i = (i + 1) & (cap - 1)
+        i = probeNext(i)
       }
       -1
     }
@@ -2259,8 +2264,8 @@ private[ir] object BitcodeEncoder {
     def contains(key: String): Boolean = get(key) >= 0
 
     def put(key: String, value: Int): Unit = {
-      if (_size * 10 >= cap * 7) rehash(cap << 1)
-      var i = slot(key.hashCode)
+      if (_size >= maxSize) rehash(cap << 1)
+      var i = hashIndex(key.hashCode)
       while (true) {
         val k = keys(i)
         if (k == null) {
@@ -2273,14 +2278,13 @@ private[ir] object BitcodeEncoder {
           values(i) = value
           return
         }
-        i = (i + 1) & (cap - 1)
+        i = probeNext(i)
       }
     }
 
     def clear(): Unit = {
       if (_size > 0) {
         java.util.Arrays.fill(keys.asInstanceOf[Array[AnyRef]], null)
-        java.util.Arrays.fill(values, -1)
         _size = 0
       }
     }
@@ -2289,15 +2293,16 @@ private[ir] object BitcodeEncoder {
       val oldKeys = keys
       val oldValues = values
       cap = newCap
+      mask = cap - 1
+      maxSize = cap >> 1
       keys = new Array[String](cap)
       values = new Array[Int](cap)
-      java.util.Arrays.fill(values, -1)
       var i = 0
       while (i < oldKeys.length) {
         val k = oldKeys(i)
         if (k != null) {
-          var idx = slot(k.hashCode)
-          while (keys(idx) != null) idx = (idx + 1) & (cap - 1)
+          var idx = hashIndex(k.hashCode)
+          while (keys(idx) != null) idx = probeNext(idx)
           keys(idx) = k
           values(idx) = oldValues(i)
         }
