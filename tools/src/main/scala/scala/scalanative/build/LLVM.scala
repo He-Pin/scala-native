@@ -113,11 +113,23 @@ private[scalanative] object LLVM {
     trimmed == "1" || trimmed.equalsIgnoreCase("true")
   }
 
-  private def isHelixPostOptStatepointEnabled(
+  private[build] def isHelixPostOptStatepointEnabled(
       config: Config,
       env: String => Option[String]
-  ): Boolean =
-    config.gc == GC.helix && env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv)
+  ): Boolean = {
+    if (config.gc != GC.helix || !env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv))
+      false
+    else {
+      if (config.compilerConfig.lto != LTO.None) {
+        throw new BuildException(
+          s"GC_HELIX_POST_OPT_SP=1 is not compatible with LTO=${config.compilerConfig.lto}; " +
+            "PreLink skips statepoint injection and link-time plugin loading is not yet wired. " +
+            "Set LTO.none to use GC_HELIX_POST_OPT_SP=1."
+        )
+      }
+      true
+    }
+  }
 
   private def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
     isHelixPostOptStatepointEnabled(config, sys.env.get)
@@ -226,11 +238,31 @@ private[scalanative] object LLVM {
     else "-DSCALANATIVE_HELIX_STACKFRAME" +: stackFrameIncludeFlags(config, env)
   }
 
-  /** Cache key capturing Helix statepoint and StackFrame env toggles. */
+  private def pluginFileMetadata(
+      pathOpt: Option[String]
+  ): Option[(String, Long, Long)] =
+    pathOpt.map { raw =>
+      val p = Paths.get(raw)
+      if (Files.isRegularFile(p))
+        (raw, Files.size(p), Files.getLastModifiedTime(p).toMillis)
+      else
+        (raw, -1L, -1L)
+    }
+
+  /** Cache key capturing Helix statepoint, StackFrame, and plugin env toggles. */
   private[build] def helixCompileCacheKey(
       config: Config,
       env: String => Option[String] = sys.env.get
-  ): (Boolean, Boolean, Boolean, Boolean, Option[String]) = {
+  ): (
+      Boolean,
+      Boolean,
+      Boolean,
+      Boolean,
+      Option[String],
+      Boolean,
+      Option[(String, Long, Long)],
+      Option[(String, Long, Long)]
+  ) = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
     val direct = isHelixDirectStatepointEnabled(config, env)
     val sp = isHelixStatepointEnabled(config, env)
@@ -238,7 +270,21 @@ private[scalanative] object LLVM {
     val sfsDir =
       if (sfv2) explicitStackFrameDir(config, env).map(_.abs)
       else None
-    (postOpt, direct, sp, sfv2, sfsDir)
+    val optimizer =
+      config.gc == GC.helix && env("GC_HELIX_OPTIMIZER").exists(isTruthyEnv)
+    val spPlugin =
+      if (postOpt)
+        pluginFileMetadata(
+          env("GC_HELIX_SP_PLUGIN").map(_.trim).filter(_.nonEmpty)
+        )
+      else None
+    val optPlugin =
+      if (config.gc == GC.helix)
+        pluginFileMetadata(
+          env("GC_HELIX_OPT_PLUGIN").map(_.trim).filter(_.nonEmpty)
+        )
+      else None
+    (postOpt, direct, sp, sfv2, sfsDir, optimizer, spPlugin, optPlugin)
   }
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */
@@ -760,6 +806,9 @@ private[scalanative] object LLVM {
         config.compilerConfig.buildTarget == BuildTarget.Application &&
         isHelixStatepointEnabled
       ) {
+        // Note: `.llvm_stackmaps` is referenced by runtime stackmap lookup;
+        // if user linkingOptions enable `--gc-sections`, ensure GNU/lld
+        // keeps `.llvm_stackmaps` (macOS ld64 does not use `--gc-sections`).
         Seq("-no-pie")
       } else Nil
 

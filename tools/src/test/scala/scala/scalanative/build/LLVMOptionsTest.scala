@@ -208,6 +208,49 @@ class LLVMOptionsTest {
     }
   }
 
+  @Test def helixCompileCacheKeyTracksOptimizerAndPlugins(): Unit = {
+    val spPlugin = Files.createTempFile("sn-helix-sp-", ".so")
+    val optPlugin = Files.createTempFile("sn-helix-opt-", ".so")
+    try {
+      Files.write(spPlugin, Array[Byte](1, 2, 3))
+      Files.write(optPlugin, Array[Byte](4, 5))
+      val c = helixLinux64()
+      val basePairs = Seq(
+        "GC_HELIX_POST_OPT_SP" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> spPlugin.toAbsolutePath.toString
+      )
+      val baseEnv = envOf(basePairs: _*)
+      val baseKey = LLVM.helixCompileCacheKey(c, baseEnv)
+      assertNotEquals(
+        baseKey,
+        LLVM.helixCompileCacheKey(c, envOf(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*))
+      )
+      val withOptKey = LLVM.helixCompileCacheKey(
+        c,
+        envOf(basePairs :+ ("GC_HELIX_OPT_PLUGIN" -> optPlugin.toAbsolutePath.toString): _*)
+      )
+      assertNotEquals(baseKey, withOptKey)
+
+      // Changing plugin file size invalidates cached key.
+      Files.write(spPlugin, Array[Byte](1, 2, 3, 4, 5, 6))
+      assertNotEquals(baseKey, LLVM.helixCompileCacheKey(c, baseEnv))
+    } finally {
+      Files.deleteIfExists(spPlugin)
+      Files.deleteIfExists(optPlugin)
+    }
+  }
+
+  @Test def postOptStatepointRejectsLto(): Unit = {
+    val env = envOf("GC_HELIX_POST_OPT_SP" -> "1")
+    val ltoCfg = config(
+      _.withGC(GC.helix)
+        .withLTO(LTO.thin)
+        .withTargetTriple("x86_64-unknown-linux-gnu")
+    )
+    val ex = expectBuildException(LLVM.isHelixPostOptStatepointEnabled(ltoCfg, env))
+    assertTrue(ex.getMessage.contains("LTO"))
+  }
+
   @Test def stackFrameFailsClosedOnMissingSourceDir(): Unit = {
     val c = helixLinux64()
     val env = envOf(
@@ -341,11 +384,32 @@ class LLVMOptionsTest {
 
       // Cache key tracks GC_HELIX_SP_PLUGIN when precise stack is enabled.
       val commixCfg = config(_.withGC(GC.commix).withTargetTriple("x86_64-unknown-linux-gnu"))
-      assertEquals((false, None), LLVM.preciseStackCompileCacheKey(commixCfg, offEnv))
-      assertEquals(
-        (true, Some(fakePlugin.toAbsolutePath.toString)),
-        LLVM.preciseStackCompileCacheKey(commixCfg, onEnv)
-      )
+      val otherPlugin = Files.createTempFile("sn-fake-sp-plugin-alt-", ".so")
+      try {
+        val otherEnv = envOf(
+          "SCALANATIVE_PRECISE_STACK" -> "1",
+          "GC_HELIX_SP_PLUGIN" -> otherPlugin.toAbsolutePath.toString
+        )
+        val disabledWithPluginEnv = envOf(
+          "SCALANATIVE_PRECISE_STACK" -> "0",
+          "GC_HELIX_SP_PLUGIN" -> fakePlugin.toAbsolutePath.toString
+        )
+        assertEquals((false, None), LLVM.preciseStackCompileCacheKey(commixCfg, offEnv))
+        assertEquals(
+          (false, None),
+          LLVM.preciseStackCompileCacheKey(commixCfg, disabledWithPluginEnv)
+        )
+        assertEquals(
+          (true, Some(fakePlugin.toAbsolutePath.toString)),
+          LLVM.preciseStackCompileCacheKey(commixCfg, onEnv)
+        )
+        assertNotEquals(
+          LLVM.preciseStackCompileCacheKey(commixCfg, onEnv),
+          LLVM.preciseStackCompileCacheKey(commixCfg, otherEnv)
+        )
+      } finally {
+        Files.deleteIfExists(otherPlugin)
+      }
 
       // Negative gating: non-Commix/Immix GCs and unsupported targets stay disabled.
       assertFalse(LLVM.isLlvmStatepointStackMapEnabled(config(_.withGC(GC.boehm)), offEnv))

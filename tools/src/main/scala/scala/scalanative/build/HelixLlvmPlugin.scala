@@ -73,7 +73,7 @@ private[build] object HelixLlvmPlugin {
         p
       case None =>
         val llvmMajor = Discover.clangMajorVersion(config.compilerConfig)
-        val script = locateBuildScript(config)
+        val script = locateBuildScript(config, env)
         val siblingLlvmConfig = findSiblingLlvmConfig(config.clang, llvmMajor)
         val srcFile = script.getParent.resolve(
           if (target == "optimizer") "HelixOptimizer.cpp"
@@ -85,7 +85,7 @@ private[build] object HelixLlvmPlugin {
         val srcMtime =
           if (Files.isRegularFile(srcFile)) Files.getLastModifiedTime(srcFile).toMillis
           else 0L
-        val envLlvmConfig = sys.env.getOrElse("LLVM_CONFIG", "")
+        val envLlvmConfig = env("LLVM_CONFIG").getOrElse("")
         val cacheKey =
           s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
 
@@ -96,7 +96,7 @@ private[build] object HelixLlvmPlugin {
             val recheck = resolvedCache.get(cacheKey)
             if (recheck != null && Files.isRegularFile(recheck)) recheck
             else {
-              val built = runBuildScript(script, target, llvmMajor, siblingLlvmConfig, config.logger)
+              val built = runBuildScript(script, target, llvmMajor, siblingLlvmConfig, env, config.logger)
               resolvedCache.put(cacheKey, built)
               built
             }
@@ -105,8 +105,11 @@ private[build] object HelixLlvmPlugin {
     }
   }
 
-  private def locateBuildScript(config: Config): Path = {
-    sys.env.get("SCALANATIVE_HELIX_PLUGIN_DIR").map(_.trim).filter(_.nonEmpty) match {
+  private def locateBuildScript(
+      config: Config,
+      env: String => Option[String]
+  ): Path = {
+    env("SCALANATIVE_HELIX_PLUGIN_DIR").map(_.trim).filter(_.nonEmpty) match {
       case Some(dir) =>
         val candidate = Paths.get(dir).resolve(BuildScriptName).toAbsolutePath.normalize()
         if (Files.isRegularFile(candidate)) candidate
@@ -154,6 +157,7 @@ private[build] object HelixLlvmPlugin {
       target: String,
       llvmMajor: Int,
       siblingLlvmConfig: Option[String],
+      env: String => Option[String],
       logger: Logger
   ): Path = {
     val majorArgs =
@@ -166,8 +170,10 @@ private[build] object HelixLlvmPlugin {
       target
     ) ++ majorArgs
     val extraEnv: Seq[(String, String)] =
-      if (sys.env.contains("LLVM_CONFIG")) Nil
-      else siblingLlvmConfig.map("LLVM_CONFIG" -> _).toSeq
+      env("LLVM_CONFIG") match {
+        case Some(v) => Seq("LLVM_CONFIG" -> v)
+        case None    => siblingLlvmConfig.map("LLVM_CONFIG" -> _).toSeq
+      }
 
     val stdout = mutable.ListBuffer.empty[String]
     val stderr = mutable.ListBuffer.empty[String]

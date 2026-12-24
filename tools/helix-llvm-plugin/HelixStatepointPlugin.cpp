@@ -30,6 +30,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Passes/PassPlugin.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
@@ -101,8 +102,6 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   if (Name == "scalanative_GC_helix_pin" ||
       Name == "scalanative_GC_helix_identity_hash_code" ||
       Name == "scalanative_GC_helix_atomic_cas_intptr" ||
-      Name == "scalanative_GC_helix_arraycopy_refs" ||
-      Name == "scalanative_GC_helix_clone_barrier" ||
       Name == "scalanative_currentThread" ||
       Name == "scalanative_currentThreadInfo" ||
       Name == "scalanative_currentNativeThread" ||
@@ -369,21 +368,26 @@ static void copyStatepointAttrs(CallBase *StatepointCB, CallBase *OrigCB,
   AttributeList OrigAttrs = OrigCB->getAttributes();
   for (unsigned i = 0, e = OrigCB->arg_size(); i < e; ++i) {
     AttributeSet ParamAttrs = OrigAttrs.getParamAttrs(i);
-    if (ParamAttrs.hasAttributes()) {
-      for (Attribute A : ParamAttrs) {
-        if (A.isEnumAttribute()) {
-          Attribute::AttrKind K = A.getKindAsEnum();
-          if (K == Attribute::Returned || K == Attribute::NoAlias ||
-              K == Attribute::ReadOnly || K == Attribute::ReadNone ||
-              K == Attribute::WriteOnly || K == Attribute::NoFree ||
-              K == Attribute::NoSync || K == Attribute::Dereferenceable ||
-              K == Attribute::DereferenceableOrNull) {
-            continue;
-          }
-          if (K == Attribute::ZExt || K == Attribute::SExt ||
-              K == Attribute::InReg) {
-            StatepointCB->addParamAttr(5 + i, A);
-          }
+    if (!ParamAttrs.hasAttributes()) continue;
+    for (Attribute A : ParamAttrs) {
+      if (A.isEnumAttribute()) {
+        Attribute::AttrKind K = A.getKindAsEnum();
+        if (K == Attribute::ZExt || K == Attribute::SExt ||
+            K == Attribute::InReg || K == Attribute::SwiftSelf ||
+            K == Attribute::SwiftError) {
+          StatepointCB->addParamAttr(5 + i, A);
+        }
+      } else if (A.isTypeAttribute()) {
+        Attribute::AttrKind K = A.getKindAsEnum();
+        if (K == Attribute::ByVal || K == Attribute::StructRet ||
+            K == Attribute::ByRef || K == Attribute::InAlloca ||
+            K == Attribute::Preallocated) {
+          StatepointCB->addParamAttr(5 + i, A);
+        }
+      } else if (A.isIntAttribute()) {
+        Attribute::AttrKind K = A.getKindAsEnum();
+        if (K == Attribute::Alignment) {
+          StatepointCB->addParamAttr(5 + i, A);
         }
       }
     }
@@ -1182,6 +1186,12 @@ static void runOnFunction(Function &F, Module &M,
         emitRelocsAt(UnwindRelocBB, UnwindRelocPt, LPI, Info.UnwindLive, true);
       } else {
         Stats.UnwindLPSkippedUsed++;
+        report_fatal_error(
+            Twine("HelixStatepointPlugin: cannot relocate ") +
+            Twine(Info.UnwindLive.size()) +
+            " live GC reference(s) on unwind edge of function '" +
+            F.getName() + "' into used non-token landingpad '" +
+            (LPI ? LPI->getName() : StringRef("<missing>")) + "'");
       }
     }
 
