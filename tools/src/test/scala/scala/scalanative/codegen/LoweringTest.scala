@@ -586,4 +586,61 @@ class LoweringTest extends CodeGenSpec {
         }
       } finally Files.deleteIfExists(output)
   }
+
+  @Test def unistdCloseWrapsGcThreadStateTransition(): Unit = lowered(
+    entry = "Main",
+    sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.posix.unistd
+           |
+           |object Main {
+           |  @noinline def closeFd(fd: Int): Int = unistd.close(fd)
+           |  def main(args: Array[String]): Unit = {
+           |    if (args.length > 100) println(closeFd(-1))
+           |  }
+           |}""".stripMargin
+    ),
+    setupConfig =
+      _.withMultithreading(true).withTargetTriple("x86_64-unknown-linux-gnu")
+  ) { defns =>
+    import scala.scalanative.nir
+    val closeDecl = defns.collectFirst {
+      case d: nir.Defn.Declare
+          if d.name.show.contains("unistd") &&
+            d.name.show.contains("close") &&
+            !d.name.show.contains("posix_close") =>
+        d
+    }
+    assertTrue("Missing unistd.close declaration", closeDecl.isDefined)
+    assertTrue(
+      s"Expected unistd.close to have @blocking attr, got: ${closeDecl.get.attrs}",
+      closeDecl.get.attrs.isBlocking
+    )
+
+    val closeName = closeDecl.get.name
+    val closeFd = defns
+      .collectFirst {
+        case d: nir.Defn.Define if d.name.show.contains("closeFd") => d
+      }
+      .getOrElse(throw new AssertionError("Missing Main.closeFd definition"))
+    val events = closeFd.insts.collect {
+      case nir.Inst.Let(
+            _,
+            nir.Op.Call(_, Lower.GCSetMutatorThreadState, Seq(nir.Val.Int(s))),
+            _
+          ) =>
+        s"setState($s)"
+      case nir.Inst.Let(
+            _,
+            nir.Op.Call(_, nir.Val.Global(g, _), _),
+            _
+          ) if g == closeName =>
+        "close"
+    }
+    assertEquals(
+      s"Expected Unmanaged(1) -> close -> Managed(0) sequence in:\n${closeFd.show}",
+      Seq("setState(1)", "close", "setState(0)"),
+      events
+    )
+  }
 }
