@@ -430,10 +430,14 @@ private[ir] final class BitcodeEncoder(m: Module) {
   private var landingPadAbbrev, resumeAbbrev: Code.Abbrev = 0
   private var loadAtomicAbbrev, storeAtomicAbbrev: Code.Abbrev = 0
   private var hasDebugLocs: Boolean = false
-  private var constWideIntAbbrev, constFloatAbbrev, constUndefAbbrev, constPoisonAbbrev: Code.Abbrev = 0
+  private var constWideIntAbbrev, constFloatAbbrev: Code.Abbrev = 0
+  private var constUndefAbbrev, constBinopAbbrev: Code.Abbrev = 0
   private var mdStringsAbbrev, mdValueAbbrev, mdNodeAbbrev: Code.Abbrev = 0
   private var mdDistinctNodeAbbrev, mdLocationAbbrev: Code.Abbrev = 0
   private var mdLexBlockAbbrev, mdFileAbbrev: Code.Abbrev = 0
+  private var mdLocalVarAbbrev, mdDerivedTypeAbbrev: Code.Abbrev = 0
+  private var mdSubprogramAbbrev, mdCompositeTypeAbbrev: Code.Abbrev = 0
+  private var mdSubroutineTypeAbbrev: Code.Abbrev = 0
   private var mdGlobalSingleAbbrev, mdInstSingleAbbrev: Code.Abbrev = 0
   private val attrListBits: Int = math.max(1, bitsFor(math.max(0, attributes.listCount - 1)))
 
@@ -531,8 +535,16 @@ private[ir] final class BitcodeEncoder(m: Module) {
       s.defineBlockInfoAbbrev(Code.Block.Constants, abbrev(literal(Code.Constant.Float), Field.large))
     // []
     constUndefAbbrev = s.defineBlockInfoAbbrev(Code.Block.Constants, abbrev(literal(Code.Constant.Undef)))
-    // []
-    constPoisonAbbrev = s.defineBlockInfoAbbrev(Code.Block.Constants, abbrev(literal(Code.Constant.Poison)))
+    // [opcode, lhs, rhs] (no flags)
+    constBinopAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Constants,
+      abbrev(
+        literal(Code.Constant.ExprBinop),
+        Field.opcode,
+        Field.large,
+        Field.large
+      )
+    )
     // [pointer, loaded type, alignment: log2 + 1, volatile]
     loadAbbrev = s.defineBlockInfoAbbrev(
       Code.Block.Function,
@@ -655,10 +667,17 @@ private[ir] final class BitcodeEncoder(m: Module) {
       // []
       debugLocAgainAbbrev =
         s.defineBlockInfoAbbrev(Code.Block.Function, abbrev(literal(Code.Function.DebugLocAgain)))
-      // [line, col, scope, inlinedAt, implicit=0]
+      // [line, col, scope, inlinedAt=0, implicit=0]
       debugLocAbbrev = s.defineBlockInfoAbbrev(
         Code.Block.Function,
-        abbrev(literal(Code.Function.DebugLoc), Field.small, Field.small, Field.large, Field.large, Field.zero)
+        abbrev(
+          literal(Code.Function.DebugLoc),
+          Field.small,
+          Field.small,
+          Field.large,
+          Field.zero,
+          Field.zero
+        )
       )
       loadAtomicAbbrev = 0
       storeAtomicAbbrev = 0
@@ -758,6 +777,106 @@ private[ir] final class BitcodeEncoder(m: Module) {
         Field.large,
         Field.large,
         Field.zero,
+        Field.zero
+      )
+    )
+    mdLocalVarAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.LocalVar),
+        fixed(2),
+        Field.large,
+        Field.large,
+        Field.large,
+        Field.small,
+        Field.large,
+        Field.small,
+        Field.small,
+        Field.zero,
+        Field.zero
+      )
+    )
+    mdDerivedTypeAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.DerivedType),
+        Field.flag,
+        Field.small,
+        Field.large,
+        Field.large,
+        Field.small,
+        Field.large,
+        Field.large,
+        Field.large,
+        Field.zero,
+        Field.large,
+        Field.small,
+        Field.large,
+        Field.zero,
+        Field.zero
+      )
+    )
+    mdSubprogramAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.Subprogram),
+        fixed(3),
+        Field.large,
+        Field.large,
+        Field.large,
+        Field.large,
+        Field.small,
+        Field.large,
+        Field.small,
+        Field.zero,
+        Field.large,
+        Field.zero,
+        Field.small,
+        Field.large,
+        Field.zero,
+        Field.zero,
+        Field.large,
+        Field.zero,
+        Field.zero,
+        Field.zero,
+        Field.zero
+      )
+    )
+    mdCompositeTypeAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.CompositeType),
+        fixed(2),
+        Field.small,
+        Field.large,
+        Field.large,
+        Field.small,
+        Field.large,
+        Field.large,
+        Field.large,
+        Field.zero,
+        Field.zero,
+        Field.small,
+        Field.large,
+        Field.zero,
+        Field.zero,
+        Field.zero,
+        Field.large,
+        Field.zero,
+        Field.large,
+        Field.zero,
+        Field.zero,
+        Field.zero,
+        Field.zero
+      )
+    )
+    mdSubroutineTypeAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.SubroutineType),
+        fixed(2),
+        Field.zero,
+        Field.large,
         Field.zero
       )
     )
@@ -1251,7 +1370,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
           }
         case _: Constant.Null | _: Constant.ZeroInitializer => s.emitRecord(Code.Constant.Null, constNullAbbrev)
         case _: Constant.Undef                              => s.emitRecord(Code.Constant.Undef, constUndefAbbrev)
-        case _: Constant.Poison                             => s.emitRecord(Code.Constant.Poison, constPoisonAbbrev)
+        case _: Constant.Poison =>
+          s.emitRecord(Code.Constant.Poison)
         // `[]` is `undef` in text
         case Constant.Aggregate(_, elems) if elems.isEmpty => s.emitRecord(Code.Constant.Undef, constUndefAbbrev)
         case Constant.Aggregate(_, elems)                  =>
@@ -1290,7 +1410,8 @@ private[ir] final class BitcodeEncoder(m: Module) {
               rec += valueId(operands(1))
               val f = binaryFlags(binary, flags)
               if (f != 0) rec += f
-              s.emitRecord(Code.Constant.ExprBinop)
+              val abbrev = if (f == 0) constBinopAbbrev else 0
+              s.emitRecord(Code.Constant.ExprBinop, abbrev)
             case ExprOp.GetElementPtr =>
               rec += ty(srcTy)
               // The record of `nusw` and `nuw` is LLVM 19's: older readers take it for `undef`
@@ -1341,13 +1462,11 @@ private[ir] final class BitcodeEncoder(m: Module) {
       writeMetadataStrings(moduleStrings)
       writeMetadataNodes(m.metadata)
       if (m.namedMetadata.nonEmpty) {
-        // [name: n x byte]
-        val nameAbbrev = s.defineAbbrev(abbrev(literal(Code.Metadata.Name), array, Field.char8))
         var i = 0
         while (i < m.namedMetadata.length) {
           val (name, refs) = m.namedMetadata(i)
           pushChars(name)
-          s.emitRecord(Code.Metadata.Name, nameAbbrev)
+          s.emitRecord(Code.Metadata.Name)
           var k = 0
           while (k < refs.length) { rec += metadataId(refs(k)); k += 1 }
           s.emitRecord(Code.Metadata.NamedNode)
@@ -1477,7 +1596,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += 0 // thrown types
           rec += 0 // annotations
           rec += 0 // target function name
-          s.emitRecord(Code.Metadata.Subprogram)
+          s.emitRecord(Code.Metadata.Subprogram, mdSubprogramAbbrev)
         case n: MetadataNode.DILexicalBlock =>
           rec += d
           rec += metadataOrNull(n.scope)
@@ -1504,7 +1623,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += n.flags.bits
           rec += 0 // alignment
           rec += 0 // annotations
-          s.emitRecord(Code.Metadata.LocalVar)
+          s.emitRecord(Code.Metadata.LocalVar, mdLocalVarAbbrev)
         case n: MetadataNode.DIBasicType =>
           rec += d
           rec += DW.TAG_base_type
@@ -1529,7 +1648,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += metadataOrNull(n.extraData)
           rec += 0 // DWARF address space
           rec += 0 // annotations
-          s.emitRecord(Code.Metadata.DerivedType)
+          s.emitRecord(Code.Metadata.DerivedType, mdDerivedTypeAbbrev)
         case n: MetadataNode.DICompositeType =>
           rec += d | Code.MetadataFlags.NotUsedInOldTypeRef
           rec += n.tag
@@ -1553,13 +1672,19 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += 0 // allocated
           rec += 0 // rank
           rec += 0 // annotations
-          s.emitRecord(Code.Metadata.CompositeType)
+          s.emitRecord(
+            Code.Metadata.CompositeType,
+            mdCompositeTypeAbbrev
+          )
         case n: MetadataNode.DISubroutineType =>
           rec += d | Code.MetadataFlags.NotUsedInOldTypeRef
           rec += 0 // flags
           rec += metadataOrNull(n.types)
           rec += 0 // calling convention
-          s.emitRecord(Code.Metadata.SubroutineType)
+          s.emitRecord(
+            Code.Metadata.SubroutineType,
+            mdSubroutineTypeAbbrev
+          )
         case n: MetadataNode.DISubrange =>
           // Version 0: the count and the lower bound as integers. Omitting either needs version 2, whose
           // operands are `i64` constants as metadata; code generation always gives both
@@ -1721,9 +1846,11 @@ private[ir] final class BitcodeEncoder(m: Module) {
           rec += b.locLine(loc)
           rec += b.locColumn(loc)
           rec += metadataOrNull(MetadataRef(b.locScope(loc)))
-          rec += metadataOrNull(MetadataRef(b.locInlinedAt(loc)))
+          val inlinedAt = metadataOrNull(MetadataRef(b.locInlinedAt(loc)))
+          rec += inlinedAt
           rec += 0 // implicit code
-          s.emitRecord(Code.Function.DebugLoc, debugLocAbbrev)
+          val abbrev = if (inlinedAt == 0) debugLocAbbrev else 0
+          s.emitRecord(Code.Function.DebugLoc, abbrev)
           lastLoc = loc
         }
       }
