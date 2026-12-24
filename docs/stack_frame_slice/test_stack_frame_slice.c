@@ -677,10 +677,10 @@ static StackFrameLookupStatus bad_csr_mask_lookup(uintptr_t strippedIP,
 }
 
 static void test_round3_edge_cases(void) {
-  /* 16-byte header alignment (176B on 64-bit). */
+  /* 16-byte header alignment (240B on 64-bit). */
   assert(sizeof(StackFrameSlice) % 16U == 0U);
 #if UINTPTR_MAX == UINT64_MAX
-  assert(sizeof(StackFrameSlice) == 176U);
+  assert(sizeof(StackFrameSlice) == 240U);
 #endif
 
   /* WalkChainConcurrent on UNPUBLISHED returns REFMAP_OK with 0 callbacks. */
@@ -1003,7 +1003,7 @@ static void test_c_transition_pierce_bridge(void) {
     assert(rctx.visits == 3U);
   }
 
-  /* 3. RelocateChainSTW: updates switchTo saved CSR slot + both managed frames */
+  /* 3. RelocateChainSTW: C transition frames fail closed with SFS_ERR_PINNED */
   {
     FallbackLog flog;
     memset(&flog, 0, sizeof(flog));
@@ -1012,19 +1012,15 @@ static void test_c_transition_pierce_bridge(void) {
     assert(StackFrameSlice_RelocateChainSTW(
                &slice, table, len1 + len2, transition_lookup_fn, &tctx,
                log_fallback, &flog, simple_reloc_visitor, NULL, &rctx,
-               &walked) == REFMAP_OK);
-    assert(walked == 4U);
-    assert(flog.count == 2U);
-    assert(flog.sp[0] == (uintptr_t)payload);
-    assert(flog.bytes[0] == 64U);
-    assert(flog.sp[1] == (uintptr_t)(payload + 64));
-    assert(flog.bytes[1] == 48U);
-    assert(rctx.visits == 3U);
-    assert(rctx.relocated == 3U);
-    /* Verify real saved CSR slot on switchTo frame was relocated in place! */
-    assert(SFS_LoadPtrSlot(payload + 16) == newObj);
-    assert(SFS_LoadPtrSlot(payload + 120) == newObj);
-    assert(SFS_LoadPtrSlot(payload + 192) == newObj);
+               &walked) == SFS_ERR_PINNED);
+    assert(StackFrameSlice_IsPinned(&slice) == true);
+    assert(walked == 0U);
+    assert(flog.count == 0U);
+    assert(rctx.visits == 0U);
+    assert(rctx.relocated == 0U);
+    assert(SFS_LoadPtrSlot(payload + 16) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 120) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 192) == oldObj);
   }
 
   /* 4. Unknown IP falls back to conservative remainder scan + break */
@@ -1207,12 +1203,13 @@ static void test_c_transition_round2_edge_cases(void) {
           log_fallback, &flog, derived_csr_slot, derived_csr_observer, &dctx,
           &walked);
     }
-    assert(rc == REFMAP_OK);
-    assert(walked == 2U);
-    assert(flog.count == 1U && flog.bytes[0] == 64U);
-    assert(dctx.derivedObs == 1U);
-    assert(SFS_LoadPtrSlot(payload + 16) == (uintptr_t)((intptr_t)oldBase + delta));
-    assert(SFS_LoadPtrSlot(payload + 24) == (uintptr_t)((intptr_t)oldDerived + delta));
+    assert(rc == SFS_ERR_PINNED);
+    assert(StackFrameSlice_IsPinned(&slice) == true);
+    assert(walked == 0U);
+    assert(flog.count == 0U);
+    assert(dctx.derivedObs == 0U);
+    assert(SFS_LoadPtrSlot(payload + 16) == oldBase);
+    assert(SFS_LoadPtrSlot(payload + 24) == oldDerived);
   }
 
   /* (e) fallbackFn returning non-REFMAP_OK error propagates cleanly. */
@@ -1254,6 +1251,106 @@ static void test_c_transition_round2_edge_cases(void) {
 }
 
 
+static void test_db04_concurrent_relocate_guards(void) {
+  const uintptr_t oldObj = (uintptr_t)0x30000000ULL;
+  const uintptr_t newObj = (uintptr_t)0x40000000ULL;
+  uint8_t table[128];
+  uint32_t len1 = 0U, len2 = 0U;
+  ReferenceMapRun run1 = {1, 0, 1};
+  ReferenceMapDesc d1;
+  memset(&d1, 0, sizeof(d1));
+  d1.directRunCount = 1U;
+  d1.directRuns = &run1;
+  assert(ReferenceMap_Encode(&d1, table, sizeof(table), &len1) == REFMAP_OK);
+  ReferenceMapRun run2 = {2, 0, 1};
+  ReferenceMapDesc d2;
+  memset(&d2, 0, sizeof(d2));
+  d2.directRunCount = 1U;
+  d2.directRuns = &run2;
+  assert(ReferenceMap_Encode(&d2, table + len1, sizeof(table) - len1, &len2) ==
+         REFMAP_OK);
+  TransitionLookupCtx tctx = {0U, len1, 0U, 0U};
+
+  /* 1. SFS_FLAG_PINNED -> SFS_ERR_PINNED, 0 slot writes */
+  {
+    _Alignas(16) uint8_t payload[240];
+    memset(payload, 0, sizeof(payload));
+    SFS_StorePtrSlot(payload + 16, oldObj);
+    SFS_StorePtrSlot(payload + 56, (uintptr_t)0xC0002U);
+    SFS_StorePtrSlot(payload + 104, (uintptr_t)0xA0010U);
+    SFS_StorePtrSlot(payload + 120, oldObj);
+    SFS_StorePtrSlot(payload + 168, (uintptr_t)0xB0010U);
+    SFS_StorePtrSlot(payload + 192, oldObj);
+    StackFrameSlice slice;
+    StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0U, NULL);
+    StackFrameSlice_Publish(&slice, (uintptr_t)0xC0001U, false, NULL, NULL);
+    StackFrameSlice_Pin(&slice);
+    SimpleRelocCtx rctx = {oldObj, newObj, true, 0U, 0U};
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_WalkChainConcurrent(
+               &slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               NULL, NULL, REFMAP_WALK_RELOCATE,
+               simple_reloc_visitor, NULL, &rctx, &walked) == SFS_ERR_PINNED);
+    assert(rctx.visits == 0U);
+    assert(rctx.relocated == 0U);
+    assert(SFS_LoadPtrSlot(payload + 16) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 120) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 192) == oldObj);
+  }
+
+  /* 2. SFS_FLAG_INLINE_PAYLOAD | (1U << 16) -> SFS_ERR_BUSY, 0 slot writes */
+  {
+    _Alignas(16) uint8_t inlineBuf[sizeof(StackFrameSlice) + 128U];
+    memset(inlineBuf, 0, sizeof(inlineBuf));
+    StackFrameSlice *slice = (StackFrameSlice *)inlineBuf;
+    uint8_t *payload = inlineBuf + sizeof(StackFrameSlice);
+    SFS_StorePtrSlot(payload + 8, oldObj);
+    slice->payloadRef = (intptr_t)sizeof(StackFrameSlice);
+    slice->payloadSizeBytes = 128U;
+    slice->ip = (uintptr_t)0xA0010U;
+    slice->flags = SFS_STATE_PUBLISHED | SFS_FLAG_INLINE_PAYLOAD | (1U << 16);
+    SimpleRelocCtx rctx = {oldObj, newObj, true, 0U, 0U};
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_WalkChainConcurrent(
+               slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               NULL, NULL, REFMAP_WALK_RELOCATE,
+               simple_reloc_visitor, NULL, &rctx, &walked) == SFS_ERR_BUSY);
+    assert(rctx.visits == 0U);
+    assert(rctx.relocated == 0U);
+    assert(SFS_LoadPtrSlot(payload + 8) == oldObj);
+  }
+
+  /* 3. Unpinned C-transition chain -> pre-validation pins & returns SFS_ERR_PINNED, 0 slot writes */
+  {
+    _Alignas(16) uint8_t payload[240];
+    memset(payload, 0, sizeof(payload));
+    SFS_StorePtrSlot(payload + 16, oldObj);
+    SFS_StorePtrSlot(payload + 56, (uintptr_t)0xC0002U);
+    SFS_StorePtrSlot(payload + 104, (uintptr_t)0xA0010U);
+    SFS_StorePtrSlot(payload + 120, oldObj);
+    SFS_StorePtrSlot(payload + 168, (uintptr_t)0xB0010U);
+    SFS_StorePtrSlot(payload + 192, oldObj);
+    StackFrameSlice slice;
+    StackFrameSlice_Init(&slice, (uintptr_t)payload, (uint32_t)sizeof(payload),
+                         0U, NULL);
+    StackFrameSlice_Publish(&slice, (uintptr_t)0xC0001U, false, NULL, NULL);
+    SimpleRelocCtx rctx = {oldObj, newObj, true, 0U, 0U};
+    uint32_t walked = 0U;
+    assert(StackFrameSlice_WalkChainConcurrent(
+               &slice, table, len1 + len2, transition_lookup_fn, &tctx,
+               NULL, NULL, REFMAP_WALK_RELOCATE,
+               simple_reloc_visitor, NULL, &rctx, &walked) == SFS_ERR_PINNED);
+    assert(StackFrameSlice_IsPinned(&slice) == true);
+    assert((slice.flags & SFS_STATE_MASK) == SFS_STATE_PUBLISHED);
+    assert(rctx.visits == 0U);
+    assert(rctx.relocated == 0U);
+    assert(SFS_LoadPtrSlot(payload + 16) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 120) == oldObj);
+    assert(SFS_LoadPtrSlot(payload + 192) == oldObj);
+  }
+}
+
 int main(void) {
   test_round3_edge_cases();
   test_self_roots_only_no_overrun();
@@ -1266,6 +1363,7 @@ int main(void) {
   test_dos_and_transactional();
   test_c_transition_pierce_bridge();
   test_c_transition_round2_edge_cases();
+  test_db04_concurrent_relocate_guards();
 #ifdef SFS_TEST_TSAN
   test_tsan_stress();
   test_racing_publish_never_corrupts_ip();

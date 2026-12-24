@@ -1000,6 +1000,18 @@ static void test_multi_range_active_selection(void) {
     assert(mc.conservativeFroms[0] == realFroms[0]);
     assert(mc.conservativeFroms[1] == realFroms[1]);
 
+    /* (c) Lookup-failure fallback: unknown top PC triggers fallbackFn while keeping other ranges conservative. */
+    memset(&mc, 0, sizeof(mc));
+    scannedIdx = ImmixPreciseStack_ScanRangesSTW(
+        &st, realFroms, realTos, 2, 0xDEADBEEFu, (uintptr_t)stack1, 0U, NULL,
+        testMarkSlot, testFallback, testConservativeRange, &mc, &res);
+    assert(scannedIdx == 1);
+    assert(res.status == REFMAP_OK);
+    assert(res.fellBack);
+    assert(mc.conservativeCalls == 1u);
+    assert(mc.conservativeFroms[0] == realFroms[0]);
+    assert(mc.conservativeTos[0] == realTos[0]);
+
     free(st.smIndex.hashSlots);
     printf("PASS: test_multi_range_active_selection\n");
 }

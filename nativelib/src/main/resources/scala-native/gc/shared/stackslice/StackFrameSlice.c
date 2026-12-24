@@ -274,13 +274,14 @@ void StackFrameSlice_Pin(StackFrameSlice *slice) {
   (void)SFS_FETCH_OR_ACQ_REL(&slice->flags, SFS_FLAG_PINNED);
 }
 
-int StackFrameSlice_ValidateChainRelocatableSTW(
+static int validate_chain_relocatable_impl(
     const StackFrameSlice *slice,
     const uint8_t *refMapTable,
     uint32_t refMapTableSize,
     StackFrameSliceLookupFn lookupFn,
     void *lookupCtx,
     bool allowDerived,
+    bool allowGcBusy,
     uint32_t *outFramesValidated) {
   if (outFramesValidated != NULL) {
     *outFramesValidated = 0U;
@@ -299,11 +300,12 @@ int StackFrameSlice_ValidateChainRelocatableSTW(
     return SFS_ERR_BUSY;
   }
   uint32_t st = flags & SFS_STATE_MASK;
-  if (st == SFS_STATE_GC_BUSY || st == SFS_STATE_MODIFYING ||
+  if ((!allowGcBusy && st == SFS_STATE_GC_BUSY) || st == SFS_STATE_MODIFYING ||
       st == SFS_STATE_UNPUBLISHED) {
     return SFS_ERR_BUSY;
   }
-  if (st != SFS_STATE_PUBLISHED) {
+  if (st != SFS_STATE_PUBLISHED &&
+      !(allowGcBusy && st == SFS_STATE_GC_BUSY)) {
     return SFS_ERR_PINNED;
   }
   uintptr_t curIP = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
@@ -439,6 +441,19 @@ int StackFrameSlice_ValidateChainRelocatableSTW(
     *outFramesValidated = framesValidated;
   }
   return REFMAP_OK;
+}
+
+int StackFrameSlice_ValidateChainRelocatableSTW(
+    const StackFrameSlice *slice,
+    const uint8_t *refMapTable,
+    uint32_t refMapTableSize,
+    StackFrameSliceLookupFn lookupFn,
+    void *lookupCtx,
+    bool allowDerived,
+    uint32_t *outFramesValidated) {
+  return validate_chain_relocatable_impl(slice, refMapTable, refMapTableSize,
+                                         lookupFn, lookupCtx, allowDerived,
+                                         false, outFramesValidated);
 }
 
 void StackFrameSlice_VisitHeaderRefs(StackFrameSlice *slice,
@@ -906,6 +921,15 @@ int StackFrameSlice_WalkChainConcurrent(
     if ((cur & SFS_FLAG_IMMUTABLE) != 0U || st == SFS_STATE_UNPUBLISHED) {
       return REFMAP_OK;
     }
+    if (mode == REFMAP_WALK_RELOCATE) {
+      if ((cur & SFS_FLAG_PINNED) != 0U) {
+        return SFS_ERR_PINNED;
+      }
+      if ((cur & SFS_FLAG_INLINE_PAYLOAD) != 0U &&
+          (cur & (uint32_t)0xFFFF0000U) != 0U) {
+        return SFS_ERR_BUSY;
+      }
+    }
     if (st != SFS_STATE_PUBLISHED) {
       return SFS_ERR_BUSY;
     }
@@ -915,14 +939,34 @@ int StackFrameSlice_WalkChainConcurrent(
     }
   }
 
+  int rc = REFMAP_OK;
+  if (mode == REFMAP_WALK_RELOCATE) {
+    int vrc = validate_chain_relocatable_impl(
+        slice, refMapTable, refMapTableSize, lookupFn, lookupCtx, true, true,
+        NULL);
+    if (vrc != REFMAP_OK) {
+      if (should_autopin_reloc_error(vrc)) {
+        StackFrameSlice_Pin(slice);
+      }
+      for (;;) {
+        uint32_t f = (uint32_t)SFS_LOAD_ACQUIRE(&slice->flags);
+        uint32_t restored = (f & ~SFS_STATE_MASK) | SFS_STATE_PUBLISHED;
+        if (SFS_CAS_ACQ_REL(&slice->flags, &f, restored)) {
+          break;
+        }
+      }
+      return vrc;
+    }
+  }
+
   uintptr_t ip = (uintptr_t)SFS_LOAD_ACQUIRE(&slice->ip);
   void *regAddrs[REFMAP_MAX_CSR_REGS];
   populate_top_reg_addrs(slice, regAddrs);
-  int rc = walk_chain_frames(StackFrameSlice_PayloadBase(slice),
-                             slice->payloadSizeBytes, ip, regAddrs,
-                             refMapTable, refMapTableSize, lookupFn, lookupCtx,
-                             fallbackFn, fallbackCtx, mode, NULL, slotVisitor,
-                             derivedObserver, visitorCtx, outFramesWalked);
+  rc = walk_chain_frames(StackFrameSlice_PayloadBase(slice),
+                         slice->payloadSizeBytes, ip, regAddrs,
+                         refMapTable, refMapTableSize, lookupFn, lookupCtx,
+                         fallbackFn, fallbackCtx, mode, NULL, slotVisitor,
+                         derivedObserver, visitorCtx, outFramesWalked);
 
   /* Restore GC_BUSY -> PUBLISHED preserving any concurrent DIRTY bit. */
   for (;;) {

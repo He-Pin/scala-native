@@ -757,14 +757,20 @@ int StackMap_Parse(StackMapIndex *idx,
         continue;
       }
 
-      /* Guard fnAddr + instrOffset against 64-bit wraparound. */
+      /* Guard fnAddr + instrOffset against 64-bit wraparound and 32-bit truncation. */
       if ((uint64_t)instrOffset > UINT64_MAX - fnAddr) {
         free(funcs);
         rc = SM_ERR_OVERFLOW;
         goto fail;
       }
+      uint64_t pc64 = fnAddr + (uint64_t)instrOffset;
+      if (pc64 > (uint64_t)UINTPTR_MAX) {
+        free(funcs);
+        rc = SM_ERR_OVERFLOW;
+        goto fail;
+      }
 
-      uintptr_t rawPC = (uintptr_t)(fnAddr + (uint64_t)instrOffset);
+      uintptr_t rawPC = (uintptr_t)pc64;
       uintptr_t strippedPC = SFS_StripCodePtr(rawPC);
       bool isDynamicFrame = (fnStackSize == UINT64_MAX);
       uint32_t frameSize = (fnStackSize <= (uint64_t)UINT32_MAX)

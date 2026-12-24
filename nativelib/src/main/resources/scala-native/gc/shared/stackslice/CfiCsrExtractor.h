@@ -65,6 +65,7 @@ typedef struct CfiCie {
   uint8_t lsdaEncoding;
   uint8_t personalityEncoding;
   bool hasAugmentationZ;
+  bool isSignalFrame;
   uint8_t addressSize;
   uint64_t codeAlign;
   int64_t dataAlign;
@@ -120,6 +121,7 @@ typedef struct CfiResolvedFrame {
   uint32_t callerSpDeltaBytes;
   uint32_t csrPresentMask;
   uint32_t csrSaveOffsets[REFMAP_MAX_CSR_REGS];
+  bool isSignalFrame;
   bool raSaved;
   int64_t raOffsetFromCfa;
   int64_t csrOffsetsFromCfa[REFMAP_MAX_CSR_REGS];

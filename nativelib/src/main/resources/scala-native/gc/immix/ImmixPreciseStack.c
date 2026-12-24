@@ -197,10 +197,11 @@ bool ImmixPreciseStack_LoadSelf(ImmixPreciseStackState *st) {
     const uint8_t *smLinkerData = NULL;
     size_t smLinkerSize = 0;
     if (__start___llvm_stackmaps != NULL && __stop___llvm_stackmaps != NULL &&
-        __stop___llvm_stackmaps > __start___llvm_stackmaps) {
+        (uintptr_t)__stop___llvm_stackmaps >
+            (uintptr_t)__start___llvm_stackmaps) {
         smLinkerData = __start___llvm_stackmaps;
-        smLinkerSize =
-            (size_t)(__stop___llvm_stackmaps - __start___llvm_stackmaps);
+        smLinkerSize = (size_t)((uintptr_t)__stop___llvm_stackmaps -
+                                (uintptr_t)__start___llvm_stackmaps);
     }
 
     int fd = open("/proc/self/exe", O_RDONLY);

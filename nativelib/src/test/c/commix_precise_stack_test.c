@@ -703,7 +703,18 @@ static void test_multi_range_active_selection(void) {
     assert(mc.conservativeFroms[0] == realFroms[0]);
     assert(mc.conservativeFroms[1] == realFroms[1]);
 
-    free(st.smIndex.hashSlots);
+    /* (c) Lookup-failure fallback: unknown top PC triggers fallbackFn while keeping other ranges conservative. */
+    memset(&mc, 0, sizeof(mc));
+    scannedIdx = CommixPreciseStack_ScanRangesSTW(
+        &st, realFroms, realTos, 2, 0xDEADBEEFu, (uintptr_t)stack1, 0U, NULL,
+        testMarkSlot, testFallback, testConservativeRange, &mc, &res);
+    assert(scannedIdx == 1);
+    assert(res.status == REFMAP_OK);
+    assert(res.fellBack);
+    assert(mc.conservativeCalls == 1u);
+    assert(mc.conservativeFroms[0] == realFroms[0]);
+    assert(mc.conservativeTos[0] == realTos[0]);
+
     printf("PASS: test_multi_range_active_selection\n");
 }
 
@@ -787,7 +798,6 @@ static void test_top_csr_valid_mask_propagation(void) {
     assert(res.status == REFMAP_ERR_UNRESOLVED_REG);
     assert(!wasMarked(&ctx, (const void *)liveCallerRegObj));
 
-    free(st.smIndex.hashSlots);
     printf("PASS: test_top_csr_valid_mask_propagation\n");
 }
 

@@ -1010,6 +1010,17 @@ static void cfi_reloc_visitor(void *slotPtr, int32_t loc, bool isNarrow,
   }
 }
 
+static void cfi_scan_visitor(void *slotPtr, int32_t loc, bool isNarrow,
+                             bool isReg, void *ctx) {
+  (void)loc;
+  (void)isReg;
+  assert(!isNarrow);
+  CfiRelocCtx *rc = (CfiRelocCtx *)ctx;
+  if (SFS_LoadPtrSlot(slotPtr) == rc->fromRef) {
+    rc->relocated++;
+  }
+}
+
 static void sm_u8(ByteBuf *b, uint8_t v) { bb_u8(b, v); }
 static void sm_u16(ByteBuf *b, uint16_t v) { bb_u16(b, v); }
 static void sm_u32(ByteBuf *b, uint32_t v) { bb_u32(b, v); }
@@ -1150,18 +1161,31 @@ static void test_transition_hook_e2e(void) {
   memset(&flog, 0, sizeof(flog));
   CfiRelocCtx rctx = {oldObj, newObj, 0U};
   uint32_t walked = 0U;
-  assert(StackFrameSlice_RelocateChainSTW(
+  assert(StackFrameSlice_ScanChainSTW(
              &slice, smIdx.pool, smIdx.poolSize, StackMap_Lookup, &smIdx,
-             cfi_log_fallback, &flog, cfi_reloc_visitor, NULL, &rctx,
+             cfi_log_fallback, &flog, cfi_scan_visitor, NULL, &rctx,
              &walked) == REFMAP_OK);
   assert(walked == 4U);
   assert(flog.count == 2U);
   assert(flog.sp[0] == (uintptr_t)payload && flog.bytes[0] == 64U);
   assert(flog.sp[1] == (uintptr_t)(payload + 64) && flog.bytes[1] == 48U);
   assert(rctx.relocated == 3U);
-  assert(SFS_LoadPtrSlot(payload + 16) == newObj);
-  assert(SFS_LoadPtrSlot(payload + 120) == newObj);
-  assert(SFS_LoadPtrSlot(payload + 192) == newObj);
+  assert(SFS_LoadPtrSlot(payload + 16) == oldObj);
+  assert(SFS_LoadPtrSlot(payload + 120) == oldObj);
+  assert(SFS_LoadPtrSlot(payload + 192) == oldObj);
+
+  memset(&flog, 0, sizeof(flog));
+  rctx.relocated = 0U;
+  walked = 0U;
+  assert(StackFrameSlice_RelocateChainSTW(
+             &slice, smIdx.pool, smIdx.poolSize, StackMap_Lookup, &smIdx,
+             cfi_log_fallback, &flog, cfi_reloc_visitor, NULL, &rctx,
+             &walked) == SFS_ERR_PINNED);
+  assert(StackFrameSlice_IsPinned(&slice) == true);
+  assert(rctx.relocated == 0U);
+  assert(SFS_LoadPtrSlot(payload + 16) == oldObj);
+  assert(SFS_LoadPtrSlot(payload + 120) == oldObj);
+  assert(SFS_LoadPtrSlot(payload + 192) == oldObj);
 
   StackMap_Destroy(&smIdx);
   CfiCsrIndex_Destroy(&cfiIdx);

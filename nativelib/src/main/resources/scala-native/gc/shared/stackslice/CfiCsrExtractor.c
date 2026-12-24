@@ -1148,7 +1148,9 @@ int CfiCsrIndex_Parse(CfiCsrIndex *idx,
               rc = CFI_ERR_TRUNCATED;
               break;
             }
-          } else if (c == 'S' || c == 'B' || c == 'G') {
+          } else if (c == 'S') {
+            cie.isSignalFrame = true;
+          } else if (c == 'B' || c == 'G') {
             /* Consume 0 bytes in augmentation data. */
           } else {
             rc = CFI_ERR_UNSUPPORTED;
@@ -1312,6 +1314,7 @@ static CfiFrameStatus query_fde_ptr(const CfiCsrIndex *idx,
   outFrame->fdePcEnd = fde->pcEnd;
 
   const CfiCie *cie = &idx->cies[fde->cieIndex];
+  outFrame->isSignalFrame = cie->isSignalFrame;
   CfiState initState;
   memset(&initState, 0, sizeof(initState));
 
@@ -1548,6 +1551,9 @@ bool CfiCsrExtractor_TransitionHook(uintptr_t strippedPC,
   CfiResolvedFrame frame;
   CfiFrameStatus st = CfiCsrIndex_Query(idx, queryPC, UINT32_MAX, &frame);
   if (st != CFI_STATUS_OK_SP_BASED) {
+    return false;
+  }
+  if (frame.isSignalFrame) {
     return false;
   }
   if (frame.callerSpDeltaBytes == 0U || !frame.hasReturnAddrOffset) {
