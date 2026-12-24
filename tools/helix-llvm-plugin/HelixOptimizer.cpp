@@ -352,6 +352,25 @@ static int getHelixStateField(const Value *Ptr, const DataLayout &DL) {
   }
 }
 
+static bool isCardOrCsetTableStore(const StoreInst *SI, const DataLayout &DL) {
+  if (SI->isVolatile()) return false;
+  AtomicOrdering Ord = SI->getOrdering();
+  if (Ord == AtomicOrdering::Release ||
+      Ord == AtomicOrdering::AcquireRelease ||
+      Ord == AtomicOrdering::SequentiallyConsistent) {
+    return false;
+  }
+  const Value *Base = stripToBaseObject(SI->getPointerOperand());
+  if (const auto *BaseLoad = dyn_cast<LoadInst>(Base)) {
+    int BaseField = getHelixStateField(BaseLoad->getPointerOperand(), DL);
+    if (BaseField == 8 || BaseField == kHelixStateCardTableIdx ||
+        BaseField == kHelixStateCardTableBiasIdx) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool storeMayAliasHelixState(const StoreInst *SI, const DataLayout &DL) {
   const Value *Ptr = SI->getPointerOperand();
   if (getHelixStateField(Ptr, DL) >= 0) {
@@ -373,12 +392,8 @@ static bool storeMayAliasHelixState(const StoreInst *SI, const DataLayout &DL) {
   }
   // Card-table / cset-table stores write into tables pointed to by fields
   // 8, 9, or 10 — not into `@scalanative_GC_helix_state` itself.
-  if (const auto *BaseLoad = dyn_cast<LoadInst>(Base)) {
-    int BaseField = getHelixStateField(BaseLoad->getPointerOperand(), DL);
-    if (BaseField == 8 || BaseField == kHelixStateCardTableIdx ||
-        BaseField == kHelixStateCardTableBiasIdx) {
-      return false;
-    }
+  if (isCardOrCsetTableStore(SI, DL)) {
+    return false;
   }
   // Unresolved addrspace(0) pointer could conservatively alias the global.
   return true;
@@ -1237,7 +1252,7 @@ static bool readsHeaderWordUnsafe(const Value *V) {
 
 struct MatchedLoadBarrier {
   CallInst *CI = nullptr;
-  AddrSpaceCastInst *Cast = nullptr;
+  Instruction *Cast = nullptr;
   BasicBlock *PredBB = nullptr;
   BasicBlock *ColdBB = nullptr;
   BasicBlock *MergeBB = nullptr;
@@ -1248,7 +1263,7 @@ struct MatchedLoadBarrier {
 };
 
 static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
-  if (CI->getNumOperands() < 2) return false;
+  if (CI->arg_size() < 2) return false;
   BasicBlock *ColdBB = CI->getParent();
   BasicBlock *PredBB = ColdBB->getSinglePredecessor();
   if (!PredBB) return false;
@@ -1263,14 +1278,28 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
   if (It == ColdBB->end()) return false;
   ++It;
   if (It == ColdBB->end()) return false;
-  auto *Cast = dyn_cast<AddrSpaceCastInst>(&*It);
-  if (!Cast || Cast->getPointerOperand() != CI) return false;
-  ++It;
+
+  // Optional `addrspacecast` or `bitcast` between the barrier call and the
+  // branch to MergeBB (handles both addrspace(1) statepoint IR and
+  // addrspace(0) non-statepoint IR).
+  Instruction *ResultInst = CI;
+  Instruction *Cast = nullptr;
+  if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&*It)) {
+    if (ASC->getPointerOperand() != CI) return false;
+    Cast = ASC;
+    ResultInst = ASC;
+    ++It;
+  } else if (auto *BC = dyn_cast<BitCastInst>(&*It)) {
+    if (BC->getOperand(0) != CI) return false;
+    Cast = BC;
+    ResultInst = BC;
+    ++It;
+  }
   if (It == ColdBB->end()) return false;
   auto *ColdBr = dyn_cast<BranchInst>(&*It);
   if (!ColdBr || !ColdBr->isUnconditional()) return false;
   BasicBlock *MergeBB = ColdBr->getSuccessor(0);
-  if (!MergeBB->hasNPredecessors(2)) return false;
+  if (!MergeBB->hasNPredecessorsOrMore(2)) return false;
 
   auto *PredBr = dyn_cast<BranchInst>(PredBB->getTerminator());
   if (!PredBr || !PredBr->isConditional()) return false;
@@ -1280,13 +1309,13 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
                       PredBr->getSuccessor(0) == MergeBB);
   if (!TrueIsCold && !FalseIsCold) return false;
 
-  if (!Cast->hasOneUse()) return false;
-  auto *MergePhi = dyn_cast<PHINode>(*Cast->user_begin());
+  if (!ResultInst->hasOneUse()) return false;
+  auto *MergePhi = dyn_cast<PHINode>(*ResultInst->user_begin());
   if (!MergePhi || MergePhi->getParent() != MergeBB) return false;
   int PredIdx = MergePhi->getBasicBlockIndex(PredBB);
   int ColdIdx = MergePhi->getBasicBlockIndex(ColdBB);
   if (PredIdx < 0 || ColdIdx < 0) return false;
-  if (MergePhi->getIncomingValue(ColdIdx) != Cast) return false;
+  if (MergePhi->getIncomingValue(ColdIdx) != ResultInst) return false;
 
   M.CI = CI;
   M.Cast = Cast;
@@ -1326,9 +1355,27 @@ static void removeLoadBarrierDiamond(MatchedLoadBarrier &M, Value *Replacement) 
   }
 }
 
+static bool isDisjointFromStore(const Value *Slot,
+                                const Value *StoreBase) {
+  const Value *SlotBase = stripToBaseObject(Slot);
+  if (isa<AllocaInst>(StoreBase)) {
+    return (Slot->getType()->isPointerTy() &&
+            Slot->getType()->getPointerAddressSpace() == 1) ||
+           (isa<AllocaInst>(SlotBase) && SlotBase != StoreBase);
+  }
+  if (const auto *GV = dyn_cast<GlobalVariable>(StoreBase)) {
+    if (GV->getName() == "scalanative_GC_helix_state") return false;
+    return (Slot->getType()->isPointerTy() &&
+            Slot->getType()->getPointerAddressSpace() == 1) ||
+           (isa<GlobalVariable>(SlotBase) && SlotBase != GV);
+  }
+  return false;
+}
+
 static unsigned elideLoadBarriers(Function &F,
                                   DominatorTree &DT,
                                   OptStats &Stats) {
+  const DataLayout &DL = F.getParent()->getDataLayout();
   unsigned Changed = 0;
 
   SmallVector<CallInst *, 32> LBCalls;
@@ -1346,38 +1393,76 @@ static unsigned elideLoadBarriers(Function &F,
   Stats.LoadBarriersTotal += LBCalls.size();
 
   // 1. Null-check-only load-barrier elision (and track header/fwd-unsafe skips).
+  //    Handles both classic/optional-cast diamonds AND post-O2 calls where
+  //    LLVM sunk `icmp eq/ne ..., null` into the cold block.
   DenseSet<CallInst *> Erased;
   DenseMap<BasicBlock *, MatchedLoadBarrier> BarrierByMergeBB;
   for (CallInst *CI : LBCalls) {
     MatchedLoadBarrier M;
-    if (!matchLoadBarrierDiamond(CI, M)) continue;
+    if (matchLoadBarrierDiamond(CI, M)) {
+      if (isOnlyNullChecks(M.MergePhi)) {
+        removeLoadBarrierDiamond(M, M.OrigVal);
+        Erased.insert(CI);
+        Stats.LBElidedNullCheck++;
+        Changed++;
+        continue;
+      }
+      if (readsHeaderWordUnsafe(M.MergePhi)) {
+        Stats.LBSkippedFwdUnsafe++;
+      }
+      BarrierByMergeBB.try_emplace(M.MergeBB, M);
+      continue;
+    }
 
-    if (isOnlyNullChecks(M.MergePhi)) {
-      removeLoadBarrierDiamond(M, M.OrigVal);
+    // Direct call-level null-check-only elision (e.g., O2 sunk the null
+    // compare into the cold block). Forwarding pointers are always non-null.
+    if (CI->arg_size() >= 2 &&
+        CI->getArgOperand(0)->getType() == CI->getType() &&
+        isOnlyNullChecks(CI)) {
+      CI->replaceAllUsesWith(CI->getArgOperand(0));
+      CI->eraseFromParent();
       Erased.insert(CI);
       Stats.LBElidedNullCheck++;
       Changed++;
       continue;
     }
 
-    if (readsHeaderWordUnsafe(M.MergePhi)) {
+    if (readsHeaderWordUnsafe(CI)) {
       Stats.LBSkippedFwdUnsafe++;
     }
-    BarrierByMergeBB.try_emplace(M.MergeBB, M);
   }
 
   if (Changed > 0) {
     DT.recalculate(F);
   }
 
-  // 2. Generalized duplicate load-barrier elision across safepoint-free
-  //    dominating regions using `(strippedSlot, strippedVal)`.
-  //    Carries cached barriers across single-predecessor edges and across
-  //    matched load-barrier diamond merges (PredBB + ColdBB -> MergeBB).
+  // 2. Generalized duplicate and chained load-barrier elision across
+  //    safepoint-free dominating regions. Tracks BOTH:
+  //      - Diamond MergePHIs keyed on `(strippedSlot, strippedVal)`.
+  //      - Direct load-barrier CallInsts (handles post-O2 JumpThreading/GVN
+  //        merging two barrier cold blocks into one) keyed on
+  //        `(strippedSlot, strippedVal)` AND a `ForwardedVals` map so
+  //        chained `lb(lb(v, s), s2)` is immediately folded to the first call.
   using LBKeyTy = std::pair<Value *, Value *>;
   using LBCacheTy = SmallDenseMap<LBKeyTy, PHINode *, 8>;
-  DenseMap<BasicBlock *, LBCacheTy> ExitCache;
+  using LBCallCacheTy = SmallDenseMap<LBKeyTy, CallInst *, 8>;
+  using LBForwardedMapTy = SmallDenseMap<Value *, CallInst *, 8>;
+
+  struct BBCache {
+    LBCacheTy Phis;
+    LBCallCacheTy Calls;
+    LBForwardedMapTy ForwardedVals;
+
+    void clear() {
+      Phis.clear();
+      Calls.clear();
+      ForwardedVals.clear();
+    }
+  };
+
+  DenseMap<BasicBlock *, BBCache> ExitCache;
   SmallVector<std::pair<MatchedLoadBarrier, PHINode *>, 16> DupToRemove;
+  SmallVector<std::pair<CallInst *, CallInst *>, 16> DupCallsToReplace;
 
   SmallVector<DomTreeNode *, 32> Stack;
   if (DomTreeNode *Root = DT.getRootNode()) {
@@ -1388,7 +1473,7 @@ static unsigned elideLoadBarriers(Function &F,
     DomTreeNode *Node = Stack.pop_back_val();
     BasicBlock *BB = Node->getBlock();
 
-    LBCacheTy Cache;
+    BBCache Cache;
     if (DomTreeNode *IDomNode = Node->getIDom()) {
       BasicBlock *IDom = IDomNode->getBlock();
       if (BB->getSinglePredecessor() == IDom) {
@@ -1404,27 +1489,61 @@ static unsigned elideLoadBarriers(Function &F,
       }
     }
 
-    // Check if BB is the MergeBB of a surviving matched load barrier.
+    // Check if BB is the MergeBB of a surviving matched 2-pred load barrier.
     auto BIt = BarrierByMergeBB.find(BB);
     if (BIt != BarrierByMergeBB.end()) {
       MatchedLoadBarrier M = BIt->second;
-      if (!Erased.count(M.CI)) {
+      if (!Erased.count(M.CI) && M.MergeBB->hasNPredecessors(2)) {
         LBKeyTy Key(stripPureCastsAndZeroGEPs(M.Slot),
                     stripPureCastsAndZeroGEPs(M.OrigVal));
-        auto CIt = Cache.find(Key);
-        if (CIt != Cache.end() && CIt->second != M.MergePhi &&
+        auto CIt = Cache.Phis.find(Key);
+        if (CIt != Cache.Phis.end() && CIt->second != M.MergePhi &&
             CIt->second->getType() == M.MergePhi->getType()) {
           DupToRemove.emplace_back(M, CIt->second);
           Erased.insert(M.CI);
         } else {
-          Cache[Key] = M.MergePhi;
+          Cache.Phis[Key] = M.MergePhi;
         }
       }
     }
 
-    // Walk instructions in BB to invalidate the cache on safepoints, atomics,
-    // or aliasing stores.
+    // Walk instructions in BB for direct call-level LB dedup and cache
+    // invalidation on safepoints, atomics, or aliasing stores.
     for (Instruction &I : *BB) {
+      if (auto *CI = dyn_cast<CallInst>(&I)) {
+        if (const Function *Callee = CI->getCalledFunction()) {
+          if (isLoadBarrierName(Callee->getName()) && !Erased.count(CI) &&
+              CI->arg_size() >= 2) {
+            Value *RawVal = stripPureCastsAndZeroGEPs(CI->getArgOperand(0));
+            Value *RawSlot = stripPureCastsAndZeroGEPs(CI->getArgOperand(1));
+            LBKeyTy Key(RawSlot, RawVal);
+
+            // Chained barrier on an already-forwarded value in this
+            // safepoint-free dominating region.
+            auto FIt = Cache.ForwardedVals.find(RawVal);
+            if (FIt != Cache.ForwardedVals.end() && FIt->second != CI &&
+                FIt->second->getType() == CI->getType()) {
+              DupCallsToReplace.emplace_back(CI, FIt->second);
+              Erased.insert(CI);
+              continue;
+            }
+
+            // Duplicate barrier on the same (strippedSlot, strippedVal).
+            auto CIt = Cache.Calls.find(Key);
+            if (CIt != Cache.Calls.end() && CIt->second != CI &&
+                CIt->second->getType() == CI->getType()) {
+              DupCallsToReplace.emplace_back(CI, CIt->second);
+              Erased.insert(CI);
+              continue;
+            }
+
+            Cache.Calls[Key] = CI;
+            Cache.ForwardedVals[stripPureCastsAndZeroGEPs(CI)] = CI;
+            continue;
+          }
+        }
+      }
+
       if (isSafepointOrBarrier(I) || isa<AtomicCmpXchgInst>(&I) ||
           isa<AtomicRMWInst>(&I) ||
           (isa<CallBase>(&I) && I.mayWriteToMemory())) {
@@ -1432,26 +1551,39 @@ static unsigned elideLoadBarriers(Function &F,
         continue;
       }
       if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        // Card-table / cset-table stores cannot modify GC ref slots.
+        if (isCardOrCsetTableStore(SI, DL)) {
+          continue;
+        }
         const Value *StoreBase = stripToBaseObject(SI->getPointerOperand());
-        if (!isa<AllocaInst>(StoreBase)) {
+        if (const auto *GV = dyn_cast<GlobalVariable>(StoreBase)) {
+          if (GV->getName() == "scalanative_GC_helix_state") {
+            Cache.clear();
+            continue;
+          }
+        }
+        if (!isa<AllocaInst>(StoreBase) && !isa<GlobalVariable>(StoreBase)) {
           Cache.clear();
         } else {
-          // Only keep cached entries whose slot is clearly disjoint from this
-          // stack alloca (e.g., GC heap address space 1 or a distinct alloca).
-          SmallVector<LBKeyTy, 4> ToDrop;
-          for (auto &Entry : Cache) {
-            const Value *Slot = Entry.first.first;
-            const Value *SlotBase = stripToBaseObject(Slot);
-            bool ClearlyDisjoint =
-                (Slot->getType()->isPointerTy() &&
-                 Slot->getType()->getPointerAddressSpace() == 1) ||
-                (isa<AllocaInst>(SlotBase) && SlotBase != StoreBase);
-            if (!ClearlyDisjoint) {
-              ToDrop.push_back(Entry.first);
+          // Retain Cache.ForwardedVals: stores to disjoint stack/global slots
+          // cannot un-forward an SSA value already returned by a barrier.
+          SmallVector<LBKeyTy, 4> PhiToDrop;
+          for (auto &Entry : Cache.Phis) {
+            if (!isDisjointFromStore(Entry.first.first, StoreBase)) {
+              PhiToDrop.push_back(Entry.first);
             }
           }
-          for (const LBKeyTy &K : ToDrop) {
-            Cache.erase(K);
+          for (const LBKeyTy &K : PhiToDrop) {
+            Cache.Phis.erase(K);
+          }
+          SmallVector<LBKeyTy, 4> CallToDrop;
+          for (auto &Entry : Cache.Calls) {
+            if (!isDisjointFromStore(Entry.first.first, StoreBase)) {
+              CallToDrop.push_back(Entry.first);
+            }
+          }
+          for (const LBKeyTy &K : CallToDrop) {
+            Cache.Calls.erase(K);
           }
         }
         continue;
@@ -1467,6 +1599,12 @@ static unsigned elideLoadBarriers(Function &F,
 
   for (auto &Pair : DupToRemove) {
     removeLoadBarrierDiamond(Pair.first, Pair.second);
+    Stats.LBElidedDup++;
+    Changed++;
+  }
+  for (auto &Pair : DupCallsToReplace) {
+    Pair.first->replaceAllUsesWith(Pair.second);
+    Pair.first->eraseFromParent();
     Stats.LBElidedDup++;
     Changed++;
   }
