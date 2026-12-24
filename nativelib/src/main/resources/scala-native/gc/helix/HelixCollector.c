@@ -500,7 +500,11 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                 //    STW drains any Young CSet pointers inside `copy` before
                 //    reclaiming Young CSet regions.
                 MutatorThread *self = currentMutatorThread;
-                if (self != NULL) {
+                // Push large/medium (> 64 KiB) pointer-bearing copies directly
+                // onto `oldLvbCopyQueue` so Phase 4.3b drains them concurrently
+                // outside STW instead of stranding multi-MiB reference arrays
+                // in per-mutator `oldLvbBuf[32]` until Finish-Group-g STW.
+                if (self != NULL && size <= (64U * 1024U)) {
                     if (UNLIKELY(self->oldLvbBuf.count >=
                                  HELIX_OLD_LVB_BUF_CAPACITY)) {
                         HelixBarrier_FlushMutatorOldLvb(heap, self);
