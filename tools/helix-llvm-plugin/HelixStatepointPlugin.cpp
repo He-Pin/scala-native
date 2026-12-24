@@ -195,6 +195,7 @@ struct HelixStatepointStats {
   unsigned UnwindLPSkippedUsed = 0;
   unsigned DeadRelocsPruned = 0;
   unsigned LeafCallsSkipped = 0;
+  unsigned VarargThunksEmitted = 0;
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
 };
@@ -478,6 +479,139 @@ static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
 // See upstream LLVM PRs:
 //   - https://github.com/llvm/llvm-project/pull/68475
 //   - https://github.com/llvm/llvm-project/pull/237129
+static bool isABIParamAttr(Attribute A) {
+  if (A.isEnumAttribute()) {
+    Attribute::AttrKind K = A.getKindAsEnum();
+    return K == Attribute::ZExt || K == Attribute::SExt ||
+           K == Attribute::InReg || K == Attribute::SwiftSelf ||
+           K == Attribute::SwiftError;
+  }
+  if (A.isTypeAttribute()) {
+    Attribute::AttrKind K = A.getKindAsEnum();
+    return K == Attribute::ByVal || K == Attribute::StructRet ||
+           K == Attribute::ByRef;
+  }
+  if (A.isIntAttribute()) {
+    return A.getKindAsEnum() == Attribute::Alignment;
+  }
+  return false;
+}
+
+static bool isABIRetAttr(Attribute A) {
+  if (!A.isEnumAttribute()) return false;
+  Attribute::AttrKind K = A.getKindAsEnum();
+  return K == Attribute::ZExt || K == Attribute::SExt ||
+         K == Attribute::InReg;
+}
+
+struct VarArgThunkResult {
+  Function *ThunkFn;
+  FunctionType *ThunkFTy;
+  bool IsIndirect;
+};
+
+// Outline a non-vararg, non-GC private thunk for a non-void vararg safepoint
+// call. LLVM's verifier rejects gc.statepoint wrapping non-void vararg
+// functions, and lying about the callee's FunctionType in elementtype(...)
+// breaks target vararg ABIs (e.g. %al on x86_64 SysV, stack args on AArch64
+// Darwin). The thunk preserves the exact variadic call ABI while allowing the
+// GC caller to keep a valid gc.statepoint and stackmap across any blocking or
+// callback-capable vararg call (such as syscall, fcntl, ioctl, open, or
+// indirect variadic calls).
+//
+// For indirect callees, the callee pointer is appended as the last fixed
+// parameter so original parameter indices (e.g. sret at arg 0) are preserved.
+static VarArgThunkResult createVarArgThunk(Module &M, Function &Caller,
+                                           CallBase *OrigCB,
+                                           Value *OrigCallee,
+                                           FunctionType *OrigFTy,
+                                           unsigned &Counter) {
+  // Refuse to outline calls with operand bundles (funclet/deopt/etc.) or
+  // musttail semantics; dropping them silently would miscompile. Let LLVM's
+  // verifier reject any unsupported non-void vararg statepoint instead.
+  if (OrigCB->hasOperandBundles() || OrigCB->isMustTailCall()) {
+    return {nullptr, nullptr, false};
+  }
+
+  // Refuse to outline calls with inalloca/preallocated parameters because
+  // forwarding a function Argument with those attributes violates LLVM's
+  // verifier rules.
+  AttributeList OrigAttrs = OrigCB->getAttributes();
+  for (unsigned i = 0, e = OrigCB->arg_size(); i < e; ++i) {
+    AttributeSet ParamAttrs = OrigAttrs.getParamAttrs(i);
+    if (ParamAttrs.hasAttribute(Attribute::InAlloca) ||
+        ParamAttrs.hasAttribute(Attribute::Preallocated)) {
+      return {nullptr, nullptr, false};
+    }
+  }
+
+  LLVMContext &Ctx = M.getContext();
+  Function *DirectCallee = dyn_cast<Function>(OrigCallee);
+  bool IsIndirect = (DirectCallee == nullptr);
+
+  SmallVector<Type *, 8> ParamTys;
+  ParamTys.reserve(OrigCB->arg_size() + (IsIndirect ? 1 : 0));
+  for (Value *A : OrigCB->args()) {
+    ParamTys.push_back(A->getType());
+  }
+  if (IsIndirect) {
+    ParamTys.push_back(OrigCallee->getType());
+  }
+
+  FunctionType *ThunkFTy =
+      FunctionType::get(OrigCB->getType(), ParamTys, /*isVarArg=*/false);
+  std::string ThunkName =
+      ("__helix_vararg_thunk." + Twine(Counter++)).str();
+  Function *ThunkFn = Function::Create(ThunkFTy, GlobalValue::PrivateLinkage,
+                                       ThunkName, &M);
+  ThunkFn->setCallingConv(OrigCB->getCallingConv());
+  ThunkFn->addFnAttr(Attribute::NoInline);
+  // Propagate unwind table and frame-pointer attributes from the caller so
+  // exception unwinding and GC stack walking past the thunk remain sound.
+  if (Caller.hasFnAttribute(Attribute::UWTable)) {
+    ThunkFn->addFnAttr(Caller.getFnAttribute(Attribute::UWTable));
+  }
+  if (Caller.hasFnAttribute("frame-pointer")) {
+    ThunkFn->addFnAttr(Caller.getFnAttribute("frame-pointer"));
+  }
+
+  BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", ThunkFn);
+  IRBuilder<> TB(Entry);
+
+  SmallVector<Value *, 8> InnerArgs;
+  InnerArgs.reserve(OrigCB->arg_size());
+  for (unsigned i = 0, e = OrigCB->arg_size(); i < e; ++i) {
+    InnerArgs.push_back(ThunkFn->getArg(i));
+  }
+  Value *InnerCallee =
+      IsIndirect ? static_cast<Value *>(ThunkFn->getArg(OrigCB->arg_size()))
+                 : static_cast<Value *>(DirectCallee);
+
+  CallInst *InnerCall = TB.CreateCall(OrigFTy, InnerCallee, InnerArgs);
+  InnerCall->setCallingConv(OrigCB->getCallingConv());
+
+  // Copy ABI-required return and parameter attributes onto both the thunk
+  // signature and the inner variadic call so register/stack lowering matches.
+  for (Attribute A : OrigAttrs.getRetAttrs()) {
+    if (isABIRetAttr(A)) {
+      ThunkFn->addRetAttr(A);
+      InnerCall->addRetAttr(A);
+    }
+  }
+  for (unsigned i = 0, e = OrigCB->arg_size(); i < e; ++i) {
+    AttributeSet ParamAttrs = OrigAttrs.getParamAttrs(i);
+    for (Attribute A : ParamAttrs) {
+      if (isABIParamAttr(A)) {
+        ThunkFn->addParamAttr(i, A);
+        InnerCall->addParamAttr(i, A);
+      }
+    }
+  }
+
+  TB.CreateRet(InnerCall);
+  return {ThunkFn, ThunkFTy, IsIndirect};
+}
+
 static void copyStatepointAttrs(CallBase *StatepointCB, CallBase *OrigCB,
                                 FunctionType *CalleeFTy, LLVMContext &Ctx) {
   StatepointCB->setCallingConv(OrigCB->getCallingConv());
@@ -494,25 +628,12 @@ static void copyStatepointAttrs(CallBase *StatepointCB, CallBase *OrigCB,
     AttributeSet ParamAttrs = OrigAttrs.getParamAttrs(i);
     if (!ParamAttrs.hasAttributes()) continue;
     for (Attribute A : ParamAttrs) {
-      if (A.isEnumAttribute()) {
-        Attribute::AttrKind K = A.getKindAsEnum();
-        if (K == Attribute::ZExt || K == Attribute::SExt ||
-            K == Attribute::InReg || K == Attribute::SwiftSelf ||
-            K == Attribute::SwiftError) {
-          StatepointCB->addParamAttr(5 + i, A);
-        }
-      } else if (A.isTypeAttribute()) {
-        Attribute::AttrKind K = A.getKindAsEnum();
-        if (K == Attribute::ByVal || K == Attribute::StructRet ||
-            K == Attribute::ByRef || K == Attribute::InAlloca ||
-            K == Attribute::Preallocated) {
-          StatepointCB->addParamAttr(5 + i, A);
-        }
-      } else if (A.isIntAttribute()) {
-        Attribute::AttrKind K = A.getKindAsEnum();
-        if (K == Attribute::Alignment) {
-          StatepointCB->addParamAttr(5 + i, A);
-        }
+      if (isABIParamAttr(A) ||
+          // Preserved on non-vararg calls; createVarArgThunk skips these.
+          (A.isTypeAttribute() &&
+           (A.getKindAsEnum() == Attribute::InAlloca ||
+            A.getKindAsEnum() == Attribute::Preallocated))) {
+        StatepointCB->addParamAttr(5 + i, A);
       }
     }
   }
@@ -885,7 +1006,8 @@ static void stripNonValidDataFromBody(Function &F) {
 }
 
 static void runOnFunction(Function &F, Module &M,
-                          HelixStatepointStats &Stats) {
+                          HelixStatepointStats &Stats,
+                          unsigned &VarArgThunkCounter) {
   if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
     Stats.FunctionsSkippedNoGC++;
     return;
@@ -1189,14 +1311,30 @@ static void runOnFunction(Function &F, Module &M,
     CallBase *CB = Info.CB;
     FunctionType *CalleeFTy = CB->getFunctionType();
     Value *CalleeOp = mapReplaced(CB->getCalledOperand());
+    SmallVector<Value *, 16> CallArgs;
+    CallArgs.reserve(CB->arg_size() + 1);
+    for (Value *A : CB->args()) CallArgs.push_back(mapReplaced(A));
+
+    if (CalleeFTy->isVarArg() && !CB->getType()->isVoidTy()) {
+      VarArgThunkResult Thunk =
+          createVarArgThunk(M, F, CB, CalleeOp, CalleeFTy, VarArgThunkCounter);
+      if (Thunk.ThunkFn) {
+        if (Thunk.IsIndirect) {
+          CallArgs.push_back(CalleeOp);
+        }
+        CalleeOp = Thunk.ThunkFn;
+        CalleeFTy = Thunk.ThunkFTy;
+        Stats.VarargThunksEmitted++;
+      }
+    }
 
     SmallVector<Value *, 16> SPArgs;
     SPArgs.push_back(ConstantInt::get(I64, kStatepointID));
     SPArgs.push_back(ConstantInt::get(I32, 0)); // numPatchBytes
     SPArgs.push_back(CalleeOp);
-    SPArgs.push_back(ConstantInt::get(I32, CB->arg_size()));
+    SPArgs.push_back(ConstantInt::get(I32, CallArgs.size()));
     SPArgs.push_back(ConstantInt::get(I32, 0)); // flags
-    for (Value *A : CB->args()) SPArgs.push_back(mapReplaced(A));
+    for (Value *A : CallArgs) SPArgs.push_back(A);
     SPArgs.push_back(ConstantInt::get(I32, 0)); // numTransitionArgs
     SPArgs.push_back(ConstantInt::get(I32, 0)); // numDeoptArgs
 
@@ -1441,8 +1579,9 @@ static void runOnFunction(Function &F, Module &M,
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     HelixStatepointStats Stats;
+    unsigned VarArgThunkCounter = 0;
     for (Function &F : M) {
-      runOnFunction(F, M, Stats);
+      runOnFunction(F, M, Stats, VarArgThunkCounter);
     }
     if (statsEnabled()) {
       errs() << "[HelixStatepointPlugin] module=" << M.getModuleIdentifier()
@@ -1452,6 +1591,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " split_shared_lp=" << Stats.SharedLPsSplit
              << " no_sp=" << Stats.FunctionsNoSafepoints
              << " leaf_skipped=" << Stats.LeafCallsSkipped
+             << " vararg_thunks=" << Stats.VarargThunksEmitted
              << " statepoints=" << Stats.StatepointsEmitted
              << " relocates=" << Stats.RelocatesEmitted
              << " unwind_relocs=" << Stats.UnwindRelocsEmitted
