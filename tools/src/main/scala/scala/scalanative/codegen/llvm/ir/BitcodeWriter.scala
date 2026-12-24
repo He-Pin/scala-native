@@ -1984,7 +1984,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
       rec += ty(fnTy)
       val forwardCallee = pushValueAndType(callee)
       val paramCount = types.functionType(fnTy).params.length
-      var canAbbrev = ccv < (1L << 18) && !forwardCallee
+      var canAbbrev = ccv < (1L << 18) && !forwardCallee && args.length == paramCount
       var ai = 0
       while (ai < args.length) {
         val a = args(ai)
@@ -1992,7 +1992,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
           if (canAbbrev && valueId(a) >= instId) canAbbrev = false
           pushValue(a)
         } else {
-          if (pushValueAndType(a)) canAbbrev = false
+          pushValueAndType(a)
         }
         ai += 1
       }
