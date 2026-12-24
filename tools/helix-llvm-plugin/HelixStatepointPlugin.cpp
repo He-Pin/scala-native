@@ -206,41 +206,130 @@ struct HelixStatepointStats {
 //   - https://github.com/llvm/llvm-project/pull/75826 (base-pointer conflict propagation)
 //   - https://github.com/llvm/llvm-project/pull/69795 (conflict fixpoint correctness)
 //   - https://github.com/llvm/llvm-project/pull/71201 (pointer/vector width assert guard)
+using BaseCallMemoMap =
+    DenseMap<Value *, std::pair<Value *, SmallVector<Instruction *, 4>>>;
+
+// Check whether any PHI/Select node reachable from Root depends on a derived
+// pointer (GEP/BitCast/GC AddrSpaceCast or an already-cached derived value).
+// If not, every PHI/Select in the visited subgraph is provably its own base.
+static bool markPureBaseSubgraph(Value *Root, DenseMap<Value *, Value *> &Cache,
+                                 DenseSet<Value *> &KnownNonPure) {
+  if (KnownNonPure.count(Root)) return false;
+  SmallVector<Value *, 16> Worklist;
+  SmallVector<Value *, 16> SubgraphNodes;
+  DenseSet<Value *> Seen;
+  DenseMap<Value *, Value *> Parent;
+  auto markNonPurePath = [&](Value *Leaf) {
+    Value *P = Leaf;
+    while (P) {
+      bool Inserted = KnownNonPure.insert(P).second;
+      if (!Inserted && P != Leaf) break;
+      auto PIt = Parent.find(P);
+      P = (PIt != Parent.end()) ? PIt->second : nullptr;
+    }
+  };
+  Worklist.push_back(Root);
+  Seen.insert(Root);
+  while (!Worklist.empty()) {
+    Value *Cur = Worklist.pop_back_val();
+    if (!Cur || isNonGCValue(Cur)) continue;
+    if (KnownNonPure.count(Cur)) {
+      markNonPurePath(Cur);
+      return false;
+    }
+    auto It = Cache.find(Cur);
+    if (It != Cache.end()) {
+      if (It->second != Cur) {
+        markNonPurePath(Cur);
+        return false;
+      }
+      continue;
+    }
+    if (isa<GetElementPtrInst>(Cur) || isa<BitCastInst>(Cur)) {
+      markNonPurePath(Cur);
+      return false;
+    }
+    if (auto *ASC = dyn_cast<AddrSpaceCastInst>(Cur)) {
+      if (isGCPtrType(ASC->getPointerOperand()->getType())) {
+        markNonPurePath(Cur);
+        return false;
+      }
+      continue;
+    }
+    if (auto *PN = dyn_cast<PHINode>(Cur)) {
+      SubgraphNodes.push_back(PN);
+      for (Value *Inc : PN->incoming_values()) {
+        if (Seen.insert(Inc).second) {
+          Parent[Inc] = Cur;
+          Worklist.push_back(Inc);
+        }
+      }
+    } else if (auto *SI = dyn_cast<SelectInst>(Cur)) {
+      SubgraphNodes.push_back(SI);
+      Value *TV = SI->getTrueValue();
+      if (Seen.insert(TV).second) {
+        Parent[TV] = Cur;
+        Worklist.push_back(TV);
+      }
+      Value *FV = SI->getFalseValue();
+      if (Seen.insert(FV).second) {
+        Parent[FV] = Cur;
+        Worklist.push_back(FV);
+      }
+    }
+    // Argument, Load, CallBase, AtomicRMWInst, ExtractValue, etc. are bases.
+  }
+  for (Value *Node : SubgraphNodes) {
+    Cache[Node] = Node;
+  }
+  return true;
+}
+
 static Value *resolveBasePointerImpl(Value *V,
                                      DenseMap<Value *, Value *> &Cache,
+                                     DenseSet<Value *> &KnownNonPure,
                                      DenseSet<Value *> &Visiting,
-                                     DenseMap<PHINode *, PHINode *> &Placeholders,
-                                     SmallPtrSetImpl<PHINode *> &OpenDeps,
+                                     DenseMap<Instruction *, Instruction *> &Placeholders,
+                                     BaseCallMemoMap &CallMemo,
+                                     SmallPtrSetImpl<Instruction *> &OpenDeps,
                                      bool KeepNonGC) {
   if (!V) return nullptr;
   if (isNonGCValue(V)) return KeepNonGC ? V : nullptr;
   auto It = Cache.find(V);
   if (It != Cache.end()) return It->second;
-  if (auto *PN = dyn_cast<PHINode>(V)) {
-    auto PIt = Placeholders.find(PN);
+  if (auto *I = dyn_cast<Instruction>(V)) {
+    auto PIt = Placeholders.find(I);
     if (PIt != Placeholders.end()) {
-      OpenDeps.insert(PN);
+      OpenDeps.insert(I);
       return PIt->second;
     }
   }
+  auto MIt = CallMemo.find(V);
+  if (MIt != CallMemo.end()) {
+    OpenDeps.insert(MIt->second.second.begin(), MIt->second.second.end());
+    return MIt->second.first;
+  }
   if (!Visiting.insert(V).second) {
-    // Cycle on PHI/Select without a placeholder: treat V itself as its base.
+    // Fallback for unexpected non-PHI/non-Select cycles in unreachable IR.
     return V;
   }
 
-  SmallPtrSet<PHINode *, 4> LocalDeps;
+  SmallPtrSet<Instruction *, 4> LocalDeps;
   Value *Base = V;
   if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
-    Base = resolveBasePointerImpl(GEP->getPointerOperand(), Cache, Visiting,
-                                  Placeholders, LocalDeps, KeepNonGC);
+    Base = resolveBasePointerImpl(GEP->getPointerOperand(), Cache, KnownNonPure,
+                                  Visiting, Placeholders, CallMemo, LocalDeps,
+                                  KeepNonGC);
   } else if (auto *BC = dyn_cast<BitCastInst>(V)) {
-    Base = resolveBasePointerImpl(BC->getOperand(0), Cache, Visiting,
-                                  Placeholders, LocalDeps, KeepNonGC);
+    Base = resolveBasePointerImpl(BC->getOperand(0), Cache, KnownNonPure,
+                                  Visiting, Placeholders, CallMemo, LocalDeps,
+                                  KeepNonGC);
   } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
     Value *Src = ASC->getPointerOperand();
     if (isGCPtrType(Src->getType())) {
-      Base = resolveBasePointerImpl(Src, Cache, Visiting, Placeholders,
-                                    LocalDeps, KeepNonGC);
+      Base = resolveBasePointerImpl(Src, Cache, KnownNonPure, Visiting,
+                                    Placeholders, CallMemo, LocalDeps,
+                                    KeepNonGC);
     } else {
       // C extern returning ptr (addrspace 0) cast to ptr addrspace(1):
       // treat the cast itself as a valid base pointer rather than fabricating
@@ -253,6 +342,11 @@ static Value *resolveBasePointerImpl(Value *V,
     (void)RMW;
     Base = V;
   } else if (auto *PN = dyn_cast<PHINode>(V)) {
+    // Short-circuit pure base PHI/Select cycles without creating shadow PHIs.
+    if (Placeholders.empty() && markPureBaseSubgraph(PN, Cache, KnownNonPure)) {
+      Visiting.erase(V);
+      return PN;
+    }
     // Follow upstream RewriteStatepointsForGC.cpp::findBasePointer semantics:
     // never skip null, constant, or global-object branches. If every incoming
     // value is already a base (including null/@Global), return PN itself as
@@ -272,8 +366,9 @@ static Value *resolveBasePointerImpl(Value *V,
       if (isNonGCValue(Inc)) {
         IncBase = Inc;
       } else {
-        IncBase = resolveBasePointerImpl(Inc, Cache, Visiting, Placeholders,
-                                         LocalDeps, /*KeepNonGC=*/true);
+        IncBase = resolveBasePointerImpl(Inc, Cache, KnownNonPure, Visiting,
+                                         Placeholders, CallMemo, LocalDeps,
+                                         /*KeepNonGC=*/true);
         if (!IncBase) IncBase = Inc;
       }
       // Only suppress direct self-edges (Inc == PN). Derived self-cycles such
@@ -298,31 +393,55 @@ static Value *resolveBasePointerImpl(Value *V,
         if (PN->getIncomingValue(i) == PN) BVal = ShadowPN;
         ShadowPN->addIncoming(BVal, PN->getIncomingBlock(i));
       }
+      // Synthesized shadow base PHIs are bases by construction; never
+      // re-resolve them into nested `.base.base` PHIs.
+      Cache[ShadowPN] = ShadowPN;
       Base = ShadowPN;
     }
   } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+    // Short-circuit pure base Select/PHI subgraphs without shadow selects.
+    if (Placeholders.empty() && markPureBaseSubgraph(SI, Cache, KnownNonPure)) {
+      Visiting.erase(V);
+      return SI;
+    }
     // Follow upstream RewriteStatepointsForGC.cpp::findBasePointer semantics:
-    // preserve null/constant/global branches. If both arms are already bases,
-    // return SI itself; if either arm is derived, synthesize a shadow select
-    // carrying each arm's true base.
+    // preserve null/constant/global branches. Use a placeholder so mixed
+    // SelectInst cycles (e.g. in unreachable IR) never bypass cycle tracking
+    // or cache an incomplete base.
+    Value *PlaceholderVal = PoisonValue::get(SI->getType());
+    auto *ShadowSI = SelectInst::Create(SI->getCondition(), PlaceholderVal,
+                                        PlaceholderVal,
+                                        SI->getName() + ".base", SI);
+    Placeholders[SI] = ShadowSI;
     Value *TV = SI->getTrueValue();
     Value *FV = SI->getFalseValue();
     Value *TB = isNonGCValue(TV)
                     ? TV
-                    : resolveBasePointerImpl(TV, Cache, Visiting, Placeholders,
-                                             LocalDeps, /*KeepNonGC=*/true);
+                    : resolveBasePointerImpl(TV, Cache, KnownNonPure, Visiting,
+                                             Placeholders, CallMemo, LocalDeps,
+                                             /*KeepNonGC=*/true);
     Value *FB = isNonGCValue(FV)
                     ? FV
-                    : resolveBasePointerImpl(FV, Cache, Visiting, Placeholders,
-                                             LocalDeps, /*KeepNonGC=*/true);
+                    : resolveBasePointerImpl(FV, Cache, KnownNonPure, Visiting,
+                                             Placeholders, CallMemo, LocalDeps,
+                                             /*KeepNonGC=*/true);
+    Placeholders.erase(SI);
+    LocalDeps.erase(SI);
     if (!TB) TB = TV;
     if (!FB) FB = FV;
-    bool AnyDerived = (TB != TV) || (FB != FV);
+    bool AnyDerived = (TV != SI && TB != TV) || (FV != SI && FB != FV);
     if (!AnyDerived) {
+      if (!ShadowSI->use_empty()) {
+        ShadowSI->replaceAllUsesWith(SI);
+      }
+      ShadowSI->eraseFromParent();
       Base = SI;
     } else {
-      Base = SelectInst::Create(SI->getCondition(), TB, FB,
-                                SI->getName() + ".base", SI);
+      ShadowSI->setOperand(1, TV == SI ? ShadowSI : TB);
+      ShadowSI->setOperand(2, FV == SI ? ShadowSI : FB);
+      // Synthesized shadow base selects are bases by construction.
+      Cache[ShadowSI] = ShadowSI;
+      Base = ShadowSI;
     }
   } else {
     // Argument, Load, CallBase, ExtractValue, etc.
@@ -331,21 +450,26 @@ static Value *resolveBasePointerImpl(Value *V,
 
   Visiting.erase(V);
   // Cache immediately whenever the result does not depend on any still-open
-  // outer PHI placeholder so nested Select/PHI nodes share one shadow base.
+  // outer PHI/Select placeholder; otherwise memoize for this call together
+  // with its exact open placeholder dependencies.
   if (LocalDeps.empty()) {
     Cache[V] = Base;
   } else {
+    CallMemo[V] = {
+        Base, SmallVector<Instruction *, 4>(LocalDeps.begin(), LocalDeps.end())};
     OpenDeps.insert(LocalDeps.begin(), LocalDeps.end());
   }
   return Base;
 }
 
 static Value *resolveBasePointer(Value *V, DenseMap<Value *, Value *> &Cache,
+                                 DenseSet<Value *> &KnownNonPure,
                                  DenseSet<Value *> &Visiting) {
-  DenseMap<PHINode *, PHINode *> Placeholders;
-  SmallPtrSet<PHINode *, 4> OpenDeps;
-  return resolveBasePointerImpl(V, Cache, Visiting, Placeholders, OpenDeps,
-                                /*KeepNonGC=*/false);
+  DenseMap<Instruction *, Instruction *> Placeholders;
+  BaseCallMemoMap CallMemo;
+  SmallPtrSet<Instruction *, 4> OpenDeps;
+  return resolveBasePointerImpl(V, Cache, KnownNonPure, Visiting, Placeholders,
+                                CallMemo, OpenDeps, /*KeepNonGC=*/false);
 }
 
 // Copy relevant call/return/param attributes onto the lowered statepoint call,
@@ -854,9 +978,11 @@ static void runOnFunction(Function &F, Module &M,
 
   // Ensure every candidate's resolved base pointer is also a candidate.
   DenseMap<Value *, Value *> BaseCache;
+  DenseSet<Value *> KnownNonPure;
   for (size_t i = 0; i < Candidates.size(); ++i) {
     DenseSet<Value *> Visiting;
-    Value *B = resolveBasePointer(Candidates[i], BaseCache, Visiting);
+    Value *B =
+        resolveBasePointer(Candidates[i], BaseCache, KnownNonPure, Visiting);
     if (B && B != Candidates[i]) addCand(B);
   }
 
@@ -999,7 +1125,7 @@ static void runOnFunction(Function &F, Module &M,
           for (size_t i = 0; i < Info.AllLive.size(); ++i) {
             Value *V = Info.AllLive[i];
             DenseSet<Value *> Visiting;
-            Value *B = resolveBasePointer(V, BaseCache, Visiting);
+            Value *B = resolveBasePointer(V, BaseCache, KnownNonPure, Visiting);
             if (!B || isa<Constant>(B) || !dominatesSP(B, CB)) {
               if (B && !isa<Constant>(B) && !dominatesSP(B, CB)) {
                 Stats.NonDomBaseFallback++;
@@ -1144,7 +1270,7 @@ static void runOnFunction(Function &F, Module &M,
       IRBuilder<> RB(InsertPt);
       for (Value *V : LiveVals) {
         DenseSet<Value *> Visiting;
-        Value *Base = resolveBasePointer(V, BaseCache, Visiting);
+        Value *Base = resolveBasePointer(V, BaseCache, KnownNonPure, Visiting);
         if (!Base || !Info.LiveIdx.count(Base)) Base = V;
         unsigned BaseIdx = Info.LiveIdx[Base];
         unsigned DerIdx = Info.LiveIdx[V];
