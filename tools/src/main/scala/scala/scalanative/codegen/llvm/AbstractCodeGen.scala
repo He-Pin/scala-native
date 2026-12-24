@@ -270,7 +270,6 @@ private[codegen] abstract class AbstractCodeGen(
    *  module before the function bodies.
    */
   private def genWhole(id: String, dir: VirtualDirectory): Path = {
-    currentModuleId = id
     genPlatformMetadata()
     genPrelude()
     genDefns(defns)(_ => ())
@@ -317,7 +316,6 @@ private[codegen] abstract class AbstractCodeGen(
    *  declarations they need, as text writes them.
    */
   private def genModuleTail(): Unit = {
-    emitColdThrowStubs()
     genConsts()
     genUsedGlobals()
     genDeps()
@@ -428,7 +426,6 @@ private[codegen] abstract class AbstractCodeGen(
   /** The type of the global, which it refers to as a dependency. */
   protected final def lookup(n: nir.Global.Member): nir.Type =
     if (isConstName(n)) constTypes(n)
-    else if (coldThrowStubMembers.contains(n)) coldThrowStubMembers(n)
     else {
       touch(n)
       env(n) match {
@@ -463,7 +460,6 @@ private[codegen] abstract class AbstractCodeGen(
   /** The global `n` refers to, a dependency unless a constant. */
   protected[llvm] final def globalRef(n: nir.Global.Member): ir.GlobalId =
     if (isConstName(n)) moduleBuilder.find(mangled(n))
-    else if (coldThrowStubMembers.contains(n)) globalId(n, mangled(n))
     else {
       touch(n)
       globalId(n, mangled(n))
@@ -471,13 +467,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   /** The declaration of `n`, also if defined. */
   private def declaration(n: nir.Global.Member, mn: String): ir.Global =
-    if (coldThrowStubMembers.contains(n))
-      functionDeclaration(
-        mn,
-        nir.Attrs.None.withInlineHint(nir.Attr.NoInline),
-        coldThrowStubMembers(n)
-      )
-    else env(n) match {
+    env(n) match {
       case nir.Defn.Var(_, _, ty, _) =>
         variableDeclaration(n, mn, ty, isConst = false)
       case nir.Defn.Const(_, _, ty, _) =>
@@ -763,40 +753,6 @@ private[codegen] abstract class AbstractCodeGen(
     )
   }
 
-  // Per-module cold throw stub tracking state
-  private var inColdThrowStub: Boolean = false
-  private var currentModuleId: String = "0"
-  private val coldThrowStubs =
-    mutable.LinkedHashMap.empty[String, (nir.Global.Member, nir.Type.Function, Seq[nir.Inst])]
-  private val coldThrowStubMembers =
-    mutable.HashMap.empty[nir.Global.Member, nir.Type.Function]
-
-  private def emitColdThrowStubs(): Unit = {
-    if (coldThrowStubs.nonEmpty) {
-      inColdThrowStub = true
-      try {
-        coldThrowStubs.valuesIterator.foreach { case (stubMember, stubSig, stubInsts) =>
-          val mn = mangled(stubMember)
-          if (!generated.contains(mn)) {
-            implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
-            val stubDefn = nir.Defn.Define(
-              nir.Attrs.None.withInlineHint(nir.Attr.NoInline),
-              stubMember,
-              stubSig,
-              stubInsts
-            )
-            val id = genFunctionDefn(stubDefn, stubInsts, nir.Fresh(stubInsts), DebugInfo.empty)
-            definedGlobals += id.raw
-            generated += mn
-          }
-        }
-      } finally {
-        inColdThrowStub = false
-        coldThrowStubs.clear()
-        coldThrowStubMembers.clear()
-      }
-    }
-  }
   private var spLiveIn = mutable.HashMap.empty[nir.Local, mutable.LinkedHashSet[Long]]
   private var spCallLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
   private var spCallNormalLive = new java.util.IdentityHashMap[nir.Inst.Let, Array[Long]]()
@@ -1273,7 +1229,7 @@ private[codegen] abstract class AbstractCodeGen(
 
   private def isDeadAfterThrowCall(call: nir.Op.Call, nextIsUnreach: Boolean): Boolean =
     nextIsUnreach && calleeMangledName(call).exists { n =>
-      helixDeadAfterThrowCallees.contains(n) || n.startsWith("__sn_cold_throw_")
+      helixDeadAfterThrowCallees.contains(n)
     }
 
   private def spComputeLiveness(cfg: CFG): Unit = {
@@ -1609,13 +1565,14 @@ private[codegen] abstract class AbstractCodeGen(
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
-    if (isDecl && helix.isColdSlowPathSymbol(mn)) {
-      add(ir.AttributeKind.Cold)
-      add(ir.AttributeKind.NoInline)
-    }
+    val isColdThrow = helixDeadAfterThrowCallees.contains(mn)
+    val isColdFn = (isDecl && helix.isColdSlowPathSymbol(mn)) || isColdThrow
+    if (isColdFn) add(ir.AttributeKind.Cold)
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
+        add(ir.AttributeKind.NoInline)
+      case _ if isColdFn =>
         add(ir.AttributeKind.NoInline)
       case _ =>
         attrs.inlineHint match {
@@ -2304,7 +2261,13 @@ private[codegen] abstract class AbstractCodeGen(
           visibility =
             if (!isDecl && isHidden(name)) ir.Visibility.Hidden
             else ir.Visibility.Default,
-          dllStorage = dllStorage
+          dllStorage = dllStorage,
+          section =
+            if (!isDecl && helixDeadAfterThrowCallees.contains(mn) &&
+                !meta.buildConfig.targetsApple &&
+                !meta.buildConfig.targetsWindows)
+              s".text.unlikely.$mn"
+            else null
         ),
         null,
         gcStrategy =
