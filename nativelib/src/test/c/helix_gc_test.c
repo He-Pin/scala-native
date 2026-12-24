@@ -4103,25 +4103,29 @@ static NOINLINE void test_green_tea_span_marking_and_simd(void) {
     assert(HelixSimd_InHeapMask4(mixed2, fakeBase, fakeSize) ==
            ((1U << 0) | (1U << 2)));
 
-    // 3. Unit test HelixSpanQueue FIFO ordering across multiple chunks.
-    HelixSpanQueue testQ;
-    HelixSpanQueue_Init(&testQ);
-    HelixLocalSpanQueue lq;
-    HelixLocalSpanQueue_Init(&lq, &testQ);
+    // 3. Unit test HelixSpanRingPool + HelixSpanLocal FIFO ordering across
+    //    local ring, delayed spill (64 -> 16), SPMC ring, and overflow.
+    HelixSpanRingPool *testRing = HelixSpanRingPool_Create();
+    HelixSpanLocal lq;
+    HelixSpanLocal_InitAttached(&lq, testRing, 0);
     for (uint32_t s = 0; s < 150; s++) {
-        HelixLocalSpanQueue_Push(&lq, s);
+        HelixSpanLocal_Push(&lq, s);
     }
-    HelixLocalSpanQueue_Flush(&lq);
-    assert(HelixSpanQueue_ChunkCount(&testQ) == 3U); // 60 + 60 + 30
+    // Push #64 triggers delayed 64->16 spill into slot SPMC ring
+    // (`spanWorkMask` bit set).
+    assert(HelixSpanRingPool_HasWork(testRing));
+    HelixSpanLocal_Flush(&lq);
     for (uint32_t expected = 0; expected < 150; expected++) {
         uint32_t got = UINT32_MAX;
-        assert(HelixLocalSpanQueue_Pop(&lq, &got));
+        assert(HelixSpanLocal_Pop(&lq, &got));
         assert(got == expected);
     }
     uint32_t extra = 0;
-    assert(!HelixLocalSpanQueue_Pop(&lq, &extra));
-    HelixLocalSpanQueue_Flush(&lq);
-    HelixSpanQueue_Clear(&testQ);
+    assert(!HelixSpanLocal_Pop(&lq, &extra));
+    HelixSpanLocal_Flush(&lq);
+    assert(HelixSpanRingPool_IsEmpty(testRing));
+    HelixSpanRingPool_Clear(testRing);
+    HelixSpanRingPool_Destroy(testRing);
 
     // 4. End-to-end multi-threaded Green Tea Old Mark + Full STW Mark on a
     // randomized 4,000-node cross-region Old graph + sparse ObjectArray.
@@ -4136,7 +4140,7 @@ static NOINLINE void test_green_tea_span_marking_and_simd(void) {
         HelixCollector_CollectYoung(&helixHeap, true);
     }
     assert(HelixCollector_CollectOld(&helixHeap, true));
-    assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+    assert(HelixSpanRingPool_IsEmpty(helixHeap.oldSpanRing));
     size_t committedSpans = HelixHeap_CommittedSpans(&helixHeap);
     for (size_t s = 0; s < committedSpans; s++) {
         assert(atomic_load_explicit(&helixHeap.spanQueueState[s],
@@ -4165,7 +4169,7 @@ static NOINLINE void test_green_tea_span_marking_and_simd(void) {
     // Also exercise Full STW Mark with Green Tea span marking.
     scrubStackFrame();
     assert(HelixCollector_CollectFullSTW(&helixHeap, true, false));
-    assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+    assert(HelixSpanRingPool_IsEmpty(helixHeap.oldSpanRing));
     head = (TestNode *)helixLoadRef(&gtRoot);
     cur = head;
     visited = 0;
@@ -4214,7 +4218,7 @@ static NOINLINE void test_green_tea_span_marking_and_simd(void) {
         HelixCollector_CollectYoung(&helixHeap, true);
     }
     assert(HelixCollector_CollectOld(&helixHeap, true));
-    assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+    assert(HelixSpanRingPool_IsEmpty(helixHeap.oldSpanRing));
     {
         ArrayHeader *sArr = (ArrayHeader *)helixLoadRef(&sparseSingleRoot);
         HelixAtomicRef_t *sSlots = (HelixAtomicRef_t *)(sArr + 1);
@@ -4262,7 +4266,7 @@ static NOINLINE void test_green_tea_span_marking_and_simd(void) {
     }
     for (int round = 0; round < 3; round++) {
         assert(HelixCollector_CollectOld(&helixHeap, true));
-        assert(HelixSpanQueue_IsEmpty(&helixHeap.oldSpanQueue));
+        assert(HelixSpanRingPool_IsEmpty(helixHeap.oldSpanRing));
         ArrayHeader *heads = (ArrayHeader *)helixLoadRef(&dekkerChainsRoot);
         HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(heads + 1);
         for (size_t c = 0; c < 32; c++) {
@@ -7149,7 +7153,7 @@ static void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
     // 1. Verify exact power-of-2 chunk sizes (2048B & 256B -> zero allocator
     // size-class internal waste) and lossless half-chunk overflow split.
     assert(sizeof(HelixWorkChunk) == 2048U);
-    assert(sizeof(HelixSpanChunk) == 256U);
+    assert(sizeof(HelixSpanOverflowChunk) == 256U);
     HelixWorkQueue wq;
     HelixWorkQueue_Init(&wq);
     HelixLocalStack ls;
@@ -7285,7 +7289,7 @@ static void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
 
     printf("  PASS (WorkChunk=%zuB, SpanChunk=%zuB, TLAB preserved across "
            "48KB & tail-guard arrays, dense youngRegions +%u)\n",
-           sizeof(HelixWorkChunk), sizeof(HelixSpanChunk),
+           sizeof(HelixWorkChunk), sizeof(HelixSpanOverflowChunk),
            youngAfter - youngBefore);
 }
 
@@ -11443,7 +11447,7 @@ test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
     HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
     HelixWorkQueue_Clear(&helixHeap.satbQueue);
     HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
-    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
     for (uint32_t i = 0U; i < commNow; i++) {
         uintptr_t t = atomic_load_explicit(&helixHeap.regions[i].top,
                                            memory_order_acquire);
@@ -11552,13 +11556,13 @@ test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
         HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)oldMidFwd));
     HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
     HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
-    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
     HelixLocalStack mfOldSt, mfYoungSt, mfWeakSt;
-    HelixLocalSpanQueue mfSpans;
+    HelixSpanLocal mfSpans;
     HelixLocalStack_Init(&mfOldSt, &helixHeap.oldMarkQueue);
     HelixLocalStack_Init(&mfYoungSt, &helixHeap.oldMarkYoungQueue);
     HelixLocalStack_Init(&mfWeakSt, &helixHeap.oldWeakRefQueue);
-    HelixLocalSpanQueue_Init(&mfSpans, &helixHeap.oldSpanQueue);
+    HelixSpanLocal_Init(&mfSpans, helixHeap.oldSpanRing);
     // Call 1 must enqueue post-TAMS `midFwdDst` onto `oldMarkYoungQueue`; Call
     // 2 must be deduplicated cleanly via `liveBitmap(midFwdSrc)`.
     helix_markObjectLive(&helixHeap, (Object *)midFwdSrc, &mfOldSt, &mfYoungSt,
@@ -11568,7 +11572,7 @@ test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
     HelixLocalStack_Flush(&mfOldSt);
     HelixLocalStack_Flush(&mfYoungSt);
     HelixLocalStack_Flush(&mfWeakSt);
-    HelixLocalSpanQueue_Flush(&mfSpans);
+    HelixSpanLocal_Flush(&mfSpans);
     assert(HelixBitmap_Test(
         &helixHeap.liveBitmap,
         HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)midFwdSrc)));
@@ -11588,7 +11592,7 @@ test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
     HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
     HelixWorkQueue_Clear(&helixHeap.satbQueue);
     HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
-    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
 
     atomic_store_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active, 0U,
@@ -12224,7 +12228,7 @@ test_satb_stale_slot_safety_and_humongous_reserve_protection(void) {
     HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
     HelixWorkQueue_Clear(&helixHeap.satbQueue);
     HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
-    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
     for (uint32_t i = 0U; i < commNow; i++) {
         uintptr_t t = atomic_load_explicit(&helixHeap.regions[i].top,
                                            memory_order_acquire);
@@ -12331,7 +12335,7 @@ test_satb_stale_slot_safety_and_humongous_reserve_protection(void) {
     HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
     HelixWorkQueue_Clear(&helixHeap.satbQueue);
     HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
-    HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+    HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
 
     // 3. Humongous reserve & `activeYoungToSpaceReserve` protection:
     //    `HelixHeap_EffectiveMutatorMinFree` returns
@@ -14046,7 +14050,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         HelixWorkQueue_Clear(&helixHeap.oldMarkQueue);
         HelixWorkQueue_Clear(&helixHeap.oldMarkYoungQueue);
         HelixWorkQueue_Clear(&helixHeap.oldWeakRefQueue);
-        HelixSpanQueue_Clear(&helixHeap.oldSpanQueue);
+        HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
         HelixHeap_FreeRegion(&helixHeap, markR->id);
 
         // Allocation-free transitive pinning rescue: pinned CSet Region A holds
@@ -15051,6 +15055,567 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
            "pre-touch, GC_HELIX_MODE=none Epsilon OK)\n");
 }
 
+// =============================================================================
+// Test 58: Wave 2B.2 — Lock-Free HelixSpanRing (SPMC + Delayed Spill 64->16 +
+// spanWorkMask), 12.5% Span Density Gate + 16-Slot Compressed FilterNil ->
+// ptrBuf[64], Zero-Extra-RAM Shadow Checkmark Verifier & Opt-In RTTI Histogram
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test58StealCtx {
+    HelixSpanRingPool *pool;
+    int workerId;
+    uint32_t totalSpans;
+    _Atomic(int) *seen;
+    atomic_bool *producerDone;
+} Test58StealCtx;
+
+static void *test58StealerWorker(void *arg) {
+    Test58StealCtx *ctx = (Test58StealCtx *)arg;
+    HelixSpanLocal local;
+    HelixSpanLocal_InitAttached(&local, ctx->pool, ctx->workerId);
+    for (;;) {
+        uint32_t s = 0U;
+        if (HelixSpanLocal_Pop(&local, &s)) {
+            assert(s < ctx->totalSpans);
+            atomic_fetch_add_explicit(&ctx->seen[s], 1, memory_order_relaxed);
+            continue;
+        }
+        if (atomic_load_explicit(ctx->producerDone, memory_order_acquire) &&
+            !HelixSpanRingPool_HasWork(ctx->pool)) {
+            break;
+        }
+        Helix_CpuPause();
+    }
+    HelixSpanLocal_Flush(&local);
+    return NULL;
+}
+#endif
+
+#define W2B2_PTR_MASK ((uintptr_t)0x5A5A5A5A5A5A5A5AULL)
+
+static NOINLINE uintptr_t w2b2AllocPromotedIntoTls(uint64_t val) {
+    TestNode *n = allocNode(val);
+    mockCurrentThread = (void *)n;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    return (uintptr_t)n ^ W2B2_PTR_MASK;
+}
+
+static NOINLINE uintptr_t w2b2ReadTlsMasked(void) {
+    return (uintptr_t)mockCurrentThread ^ W2B2_PTR_MASK;
+}
+
+static NOINLINE uintptr_t w2b2AllocPostTamsAnchorsOnlyVt(
+    uintptr_t maskedTarget, MockCapturedStack *heapCap, bool *outAnchorsOnly,
+    bool *outPostTams) {
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    heapCap->words[3] = maskedTarget ^ W2B2_PTR_MASK;
+    MockSuspendedStacks *owner =
+        (MockSuspendedStacks *)scalanative_GC_alloc_small(
+            suspendedStacksRtti, sizeof(MockSuspendedStacks));
+    assert(owner != NULL);
+    owner->capturedStackBuf = (void *)heapCap;
+    void **anchor = scalanative_GC_trace_owned(owner, mockVThreadStackTracer,
+                                               mockVThreadStackTracer);
+    assert(anchor == NULL);
+    uint32_t ownerR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)owner);
+    *outAnchorsOnly =
+        (atomic_load_explicit(&helixHeap.regions[ownerR].bitmapState,
+                              memory_order_acquire) != HELIX_BM_FULL);
+    *outPostTams = ((uintptr_t)owner >=
+                    atomic_load_explicit(&helixHeap.regions[ownerR].tams,
+                                         memory_order_acquire));
+    return (uintptr_t)owner ^ W2B2_PTR_MASK;
+}
+
+static NOINLINE void w2b2SetTamsAndToggleLiveBit(uintptr_t maskedObj,
+                                                 bool setBit,
+                                                 uintptr_t *outSavedTams,
+                                                 bool *outHadBit) {
+    uintptr_t addr = maskedObj ^ W2B2_PTR_MASK;
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, addr);
+    uintptr_t rTop = atomic_load_explicit(&helixHeap.regions[rIdx].top,
+                                          memory_order_acquire);
+    if (outSavedTams != NULL) {
+        *outSavedTams = atomic_load_explicit(&helixHeap.regions[rIdx].tams,
+                                             memory_order_acquire);
+        atomic_store_explicit(&helixHeap.regions[rIdx].tams, rTop,
+                              memory_order_release);
+    }
+    size_t g = HelixHeap_GranuleIndex(&helixHeap, addr);
+    if (outHadBit != NULL) {
+        *outHadBit = HelixBitmap_Test(&helixHeap.liveBitmap, g);
+    }
+    if (setBit) {
+        (void)HelixBitmap_SetAtomic(&helixHeap.liveBitmap, g);
+    } else {
+        HelixBitmap_ClearBitAtomic(&helixHeap.liveBitmap, g);
+    }
+}
+
+static NOINLINE void w2b2RestoreTamsAndLiveBit(uintptr_t maskedObj,
+                                               uintptr_t savedTams,
+                                               bool hadBit) {
+    uintptr_t addr = maskedObj ^ W2B2_PTR_MASK;
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, addr);
+    size_t g = HelixHeap_GranuleIndex(&helixHeap, addr);
+    if (hadBit) {
+        (void)HelixBitmap_SetAtomic(&helixHeap.liveBitmap, g);
+    }
+    atomic_store_explicit(&helixHeap.regions[rIdx].tams, savedTams,
+                          memory_order_release);
+}
+
+static NOINLINE void w2b2ClearVtOwner(uintptr_t maskedOwner) {
+    MockSuspendedStacks *owner =
+        (MockSuspendedStacks *)(maskedOwner ^ W2B2_PTR_MASK);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&owner->capturedStackBuf, 0U,
+                          memory_order_release);
+}
+
+static NOINLINE bool w2b2RunCheckmarkSTW(uintptr_t *outBadMasked) {
+    HelixSynchronizer_AcquireBlocking(true);
+    uintptr_t badAddr = 0U;
+    bool ok = HelixVerify_CheckmarkFinalMarkSTWEx(&helixHeap, false, &badAddr);
+    HelixSynchronizer_Release(true);
+    if (outBadMasked != NULL) {
+        *outBadMasked = badAddr ^ W2B2_PTR_MASK;
+    }
+    return ok;
+}
+
+static NOINLINE void w2b2RecordInitRootsWithStackPinSTW(uintptr_t maskedObj) {
+    volatile uintptr_t stackPin = maskedObj ^ W2B2_PTR_MASK;
+    HelixSynchronizer_AcquireBlocking(true);
+    HelixVerify_CheckmarkRecordInitRootsSTW(&helixHeap);
+    HelixSynchronizer_Release(true);
+    stackPin = 0U;
+    (void)stackPin;
+}
+
+static NOINLINE bool
+w2b2RunCheckmarkWithStaleStackWordSTW(uintptr_t maskedObj,
+                                      uintptr_t *outBadMasked) {
+    volatile uintptr_t staleWord = maskedObj ^ W2B2_PTR_MASK;
+    HelixSynchronizer_AcquireBlocking(true);
+    uintptr_t badAddr = 0U;
+    bool ok = HelixVerify_CheckmarkFinalMarkSTWEx(&helixHeap, false, &badAddr);
+    HelixSynchronizer_Release(true);
+    staleWord = 0U;
+    (void)staleWord;
+    if (outBadMasked != NULL) {
+        *outBadMasked = badAddr ^ W2B2_PTR_MASK;
+    }
+    return ok;
+}
+
+static void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void) {
+    printf("[Test 58] Testing Wave 2B.2: HelixSpanRing SPMC, 12.5%% density "
+           "gate, 16-slot FilterNil, Checkmark verifier & RTTI histogram...\n");
+
+    // 1. HelixSpanRingPool delayed 64->16 spill, lossless >512-span burst
+    //    (local 256 + SPMC 128 + overflow), ResetAfterFork, & parallel SPMC
+    //    exact-once stealing across 4 threads.
+    {
+        HelixSpanRingPool *ring = HelixSpanRingPool_Create();
+        HelixSpanLocal owner;
+        HelixSpanLocal_InitAttached(&owner, ring, HELIX_WORKER_ID_COORDINATOR);
+        assert(HelixSpanRingPool_IsEmpty(ring));
+
+        // 63 pushes stay strictly in zero-atomic local ring (spanWorkMask ==
+        // 0).
+        for (uint32_t s = 0U; s < 63U; s++) {
+            HelixSpanLocal_Push(&owner, s);
+        }
+        assert(atomic_load_explicit(&ring->spanWorkMask,
+                                    memory_order_acquire) == 0ULL);
+        // 64th push triggers delayed 64->16 spill into own SPMC ring (bit 0).
+        HelixSpanLocal_Push(&owner, 63U);
+        assert(
+            (atomic_load_explicit(&ring->spanWorkMask, memory_order_acquire) &
+             1ULL) != 0ULL);
+        assert(HelixSpanLocal_Count(&owner) == 48U);
+
+        // Push up to 600 spans (exceeding 256 local + 128 SPMC -> exercises
+        // lossless overflow chunks too).
+        for (uint32_t s = 64U; s < 600U; s++) {
+            HelixSpanLocal_Push(&owner, s);
+        }
+        HelixSpanLocal_Flush(&owner);
+
+        uint8_t seen[600];
+        memset(seen, 0, sizeof(seen));
+        uint32_t popped = 0U;
+        uint32_t got = 0U;
+        while (HelixSpanLocal_Pop(&owner, &got)) {
+            assert(got < 600U);
+            assert(seen[got] == 0U);
+            seen[got] = 1U;
+            popped++;
+        }
+        assert(popped == 600U);
+        assert(HelixSpanRingPool_IsEmpty(ring));
+
+        // Verify ResetAfterFork cleanly resets state without freeing chunks.
+        HelixSpanRingPool_PushOne(ring, 42U);
+        assert(!HelixSpanRingPool_IsEmpty(ring));
+        HelixSpanRingPool_Clear(ring);
+        HelixSpanRingPool_ResetAfterFork(ring);
+        assert(HelixSpanRingPool_IsEmpty(ring));
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        enum { N_MT_SPANS = 2048 };
+        static _Atomic(int) mtSeen[N_MT_SPANS];
+        for (int i = 0; i < N_MT_SPANS; i++) {
+            atomic_init(&mtSeen[i], 0);
+        }
+        atomic_bool prodDone = false;
+        pthread_t thieves[3];
+        Test58StealCtx tctxs[3];
+        for (int t = 0; t < 3; t++) {
+            tctxs[t].pool = ring;
+            tctxs[t].workerId = t;
+            tctxs[t].totalSpans = N_MT_SPANS;
+            tctxs[t].seen = mtSeen;
+            tctxs[t].producerDone = &prodDone;
+            assert(pthread_create(&thieves[t], NULL, test58StealerWorker,
+                                  &tctxs[t]) == 0);
+        }
+        HelixSpanLocal prod;
+        HelixSpanLocal_InitAttached(&prod, ring, HELIX_WORKER_ID_COORDINATOR);
+        for (uint32_t s = 0U; s < N_MT_SPANS; s++) {
+            HelixSpanLocal_Push(&prod, s);
+            if ((s & 15U) == 15U) {
+                HelixSpanLocal_ShareIfIdle(&prod);
+            }
+        }
+        HelixSpanLocal_Flush(&prod);
+        atomic_store_explicit(&prodDone, true, memory_order_release);
+        uint32_t ps = 0U;
+        while (HelixSpanLocal_Pop(&prod, &ps)) {
+            assert(ps < N_MT_SPANS);
+            atomic_fetch_add_explicit(&mtSeen[ps], 1, memory_order_relaxed);
+        }
+        for (int t = 0; t < 3; t++) {
+            assert(pthread_join(thieves[t], NULL) == 0);
+        }
+        for (int i = 0; i < N_MT_SPANS; i++) {
+            assert(atomic_load_explicit(&mtSeen[i], memory_order_relaxed) == 1);
+        }
+        assert(HelixSpanRingPool_IsEmpty(ring));
+#endif
+        HelixSpanRingPool_Destroy(ring);
+    }
+
+    // 2. 256-mask randomized density equivalence check for 16-slot compressed
+    //    FilterNil + 12.5% span density gate (`HelixSimd_SpanPopcount16`).
+    {
+        uint64_t rng = 0x58B22B2ULL;
+        const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+        const uint32_t limit = HELIX_COMPRESSED_STATIC_TAG - minEnc;
+        const uintptr_t fakeDecodeBase = 0x100000000ULL;
+        for (uint32_t m = 0U; m < 256U; m++) {
+            uint32_t line[16];
+            uint32_t expMask = 0U;
+            uint32_t density = (m % 8U) * 14U;
+            for (uint32_t k = 0U; k < 16U; k++) {
+                rng = (rng + 0x9E3779B97F4A7C15ULL);
+                uint64_t x = (rng ^ (rng >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                if ((x % 100U) < density) {
+                    line[k] = minEnc + (uint32_t)((x >> 8) % limit);
+                    expMask |= (1U << k);
+                } else {
+                    uint32_t kind = (uint32_t)((x >> 8) & 3U);
+                    line[k] = (kind == 0U)   ? 0U
+                              : (kind == 1U) ? (minEnc - 1U)
+                              : (kind == 2U) ? HELIX_COMPRESSED_STATIC_TAG
+                                             : HELIX_COMPRESSED_OFFHEAP_TAG;
+                }
+            }
+            uint32_t gotMask = HelixSimd_InHeapMask16Compressed(line);
+            assert(gotMask == expMask);
+            uintptr_t outPtrs[16];
+            size_t outSlots[16];
+            size_t gotN = HelixSimd_FilterHeapRefs16Compressed(
+                line, fakeDecodeBase, HELIX_COMPRESSED_SHIFT, outPtrs, outSlots,
+                (size_t)m * 16U);
+            assert(gotN == (size_t)__builtin_popcount(expMask));
+            size_t checkIdx = 0U;
+            for (uint32_t k = 0U; k < 16U; k++) {
+                if ((expMask & (1U << k)) != 0U) {
+                    assert(outSlots[checkIdx] == (size_t)m * 16U + k);
+                    assert(outPtrs[checkIdx] ==
+                           fakeDecodeBase +
+                               ((uintptr_t)line[k] << HELIX_COMPRESSED_SHIFT));
+                    checkIdx++;
+                }
+            }
+        }
+
+        // Exact boundary 31 vs 32 for 12.5% span density gate.
+        uint64_t diff31[16] = {0};
+        diff31[0] = 0x7FFFFFFFULL; // 31 bits
+        assert(HelixSimd_SpanPopcount16(diff31) == 31U);
+        assert(!HelixSimd_IsSpanDense16(diff31));
+        uint64_t diff32[16] = {0};
+        diff32[0] = 0xFFFFFFFFULL; // 32 bits
+        assert(HelixSimd_SpanPopcount16(diff32) == 32U);
+        assert(HelixSimd_IsSpanDense16(diff32));
+        uint64_t diffMax[16];
+        for (size_t w = 0U; w < 16U; w++) {
+            diffMax[w] = ~0ULL;
+        }
+        assert(HelixSimd_SpanPopcount16(diffMax) == 1024U);
+        assert(HelixSimd_IsSpanDense16(diffMax));
+    }
+
+    // 3. End-to-end dense (>= 32 objects/span) + sparse + 16-slot compressed
+    //    Object[] + OLD_LEAF + Shadow Checkmark Verifier (Gate B positive +
+    //    Gate A non-vacuous negative) + RTTI Histogram.
+    static _Atomic(uintptr_t) w2b2ArrRoot = 0;
+    static _Atomic(uintptr_t) w2b2LeafRoot = 0;
+    scalanative_GC_add_roots(&w2b2ArrRoot, &w2b2ArrRoot + 1);
+    scalanative_GC_add_roots(&w2b2LeafRoot, &w2b2LeafRoot + 1);
+    {
+        // Build a 128-slot Object[] with alternating live nodes & NULLs
+        // (exercises 8 full 64B compressed cache lines of FilterNil -> ptrBuf),
+        // packing 64 dense TestNodes (>32 objects per 8 KiB span -> dense path)
+        // plus a byte[] leaf array (`OLD_LEAF`).
+        ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 128, sizeof(HelixRef_t));
+        assert(arr != NULL);
+        helixStoreRef(&w2b2ArrRoot, arr);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+        for (size_t i = 0U; i < 128U; i++) {
+            if ((i & 1U) == 0U) {
+                TestNode *n = allocNode(580000ULL + i);
+                helixStoreRef(&slots[i], n);
+            } else {
+                HelixSlot_Store(&slots[i], false, 0U, memory_order_relaxed);
+            }
+        }
+        ArrayHeader *leaf =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 512, 1);
+        assert(leaf != NULL);
+        ((uint8_t *)(leaf + 1))[0] = 0x58U;
+        helixStoreRef(&w2b2LeafRoot, leaf);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    }
+    scrubStackFrame();
+
+    // Promote into Old (and OLD_LEAF).
+    for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    // Gate B (Positive): enable both Shadow Checkmark and RTTI Histogram
+    // across a real CollectOld + CollectFullSTW cycle.
+    bool savedCheckmark =
+        atomic_load_explicit(&helixHeap.checkmarkEnabled, memory_order_relaxed);
+    uint32_t savedHist =
+        atomic_load_explicit(&helixHeap.histogramTopN, memory_order_relaxed);
+    uint64_t cmBefore =
+        atomic_load_explicit(&helixHeap.checkmarkPasses, memory_order_relaxed);
+    uint64_t histBefore =
+        atomic_load_explicit(&helixHeap.histogramPrints, memory_order_relaxed);
+
+    HelixVerify_SetCheckmark(&helixHeap, true);
+    HelixVerify_SetHistogramTopN(&helixHeap, 8U);
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    assert(atomic_load_explicit(&helixHeap.checkmarkPasses,
+                                memory_order_relaxed) > cmBefore);
+    assert(atomic_load_explicit(&helixHeap.histogramPrints,
+                                memory_order_relaxed) > histBefore);
+    assert(HelixSpanRingPool_IsEmpty(helixHeap.oldSpanRing));
+
+    // Verify all 64 live nodes and 64 NULLs survived intact.
+    {
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&w2b2ArrRoot);
+        assert(arr != NULL && arr->length == 128);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+        for (size_t i = 0U; i < 128U; i++) {
+            Object *el = (Object *)helixLoadRef(&slots[i]);
+            if ((i & 1U) == 0U) {
+                assert(el != NULL);
+                verifyNode((TestNode *)el, 580000ULL + i);
+            } else {
+                assert(el == NULL);
+            }
+        }
+        ArrayHeader *leaf = (ArrayHeader *)helixLoadRef(&w2b2LeafRoot);
+        assert(leaf != NULL && ((uint8_t *)(leaf + 1))[0] == 0x58U);
+    }
+
+    // Gate A (Negative / Non-Vacuous Checkmark Self-Tests):
+    // A1: Child `slots[0]` of `w2b2ArrRoot` has `liveBitmap` cleared -> MUST
+    //     fail and pinpoint `victim`.
+    {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        ArrayHeader *arr = (ArrayHeader *)helixLoadRef(&w2b2ArrRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+        uintptr_t maskedVictim =
+            (uintptr_t)helixLoadRef(&slots[0]) ^ W2B2_PTR_MASK;
+        assert((maskedVictim ^ W2B2_PTR_MASK) != 0U);
+        uintptr_t savedTams = 0U;
+        bool hadBit = false;
+        w2b2SetTamsAndToggleLiveBit(maskedVictim, false, &savedTams, &hadBit);
+        scrubStackFrame();
+
+        uintptr_t badMasked = 0U;
+        bool cmOk = w2b2RunCheckmarkSTW(&badMasked);
+        assert(!cmOk);
+        assert(badMasked == maskedVictim);
+
+        w2b2RestoreTamsAndLiveBit(maskedVictim, savedTams, hadBit);
+        quiesceBgGcEnd();
+    }
+
+    // A2: Root reachable ONLY from `mockCurrentThread` (TLS slot 0, zero stack
+    //     or customRoot pointers, zero liveBitmap self-seeding) -> clearing
+    //     `liveBitmap` MUST fail and pinpoint `tlsObj`.
+    {
+        (void)w2b2AllocPromotedIntoTls(580888ULL);
+        scrubStackFrame();
+        for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        uintptr_t maskedTls = w2b2ReadTlsMasked();
+        assert((maskedTls ^ W2B2_PTR_MASK) != 0U);
+        uintptr_t savedTams = 0U;
+        bool hadBit = false;
+        w2b2SetTamsAndToggleLiveBit(maskedTls, false, &savedTams, &hadBit);
+        scrubStackFrame();
+
+        uintptr_t badMasked = 0U;
+        bool cmOk = w2b2RunCheckmarkSTW(&badMasked);
+        assert(!cmOk);
+        assert(badMasked == maskedTls);
+
+        w2b2RestoreTamsAndLiveBit(maskedTls, savedTams, hadBit);
+        mockCurrentThread = NULL;
+        quiesceBgGcEnd();
+    }
+
+    // A3: Pre-TAMS Old node reachable ONLY from a post-TAMS `ANCHORS_ONLY`
+    //     Young `MockSuspendedStacks` (`ObjectTracer`) whose
+    //     `MockCapturedStack` lives off-heap (`calloc`) -> Checkmark MUST walk
+    //     the ANCHORS_ONLY post-TAMS Young object, invoke `ObjectTracer`, and
+    //     catch the cleared `liveBitmap` bit on `vtTarget`.
+    {
+        static _Atomic(uintptr_t) w2b2VtTmpRoot = 0;
+        scalanative_GC_add_roots(&w2b2VtTmpRoot, &w2b2VtTmpRoot + 1);
+        {
+            TestNode *t = allocNode(580999ULL);
+            helixStoreRef(&w2b2VtTmpRoot, t);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        }
+        scrubStackFrame();
+        for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        uintptr_t maskedTarget =
+            (uintptr_t)helixLoadRef(&w2b2VtTmpRoot) ^ W2B2_PTR_MASK;
+        atomic_store(&w2b2VtTmpRoot, 0);
+        scalanative_GC_remove_roots(&w2b2VtTmpRoot, &w2b2VtTmpRoot + 1);
+
+        MockCapturedStack *heapCap =
+            (MockCapturedStack *)calloc(1U, sizeof(MockCapturedStack));
+        assert(heapCap != NULL);
+        bool anchorsOnly = false;
+        bool postTams = false;
+        uintptr_t maskedOwner = w2b2AllocPostTamsAnchorsOnlyVt(
+            maskedTarget, heapCap, &anchorsOnly, &postTams);
+        assert(anchorsOnly);
+        assert(postTams);
+        scrubStackFrame();
+
+        // Positive check first (liveBitmap == 1 on target -> passes).
+        uintptr_t savedTams = 0U;
+        bool hadBit = false;
+        w2b2SetTamsAndToggleLiveBit(maskedTarget, true, &savedTams, &hadBit);
+        scrubStackFrame();
+        uintptr_t badMasked = 0U;
+        assert(w2b2RunCheckmarkSTW(&badMasked));
+
+        // Negative check (clear liveBitmap on target -> MUST pinpoint target).
+        w2b2SetTamsAndToggleLiveBit(maskedTarget, false, NULL, NULL);
+        scrubStackFrame();
+        bool cmOk = w2b2RunCheckmarkSTW(&badMasked);
+        assert(!cmOk);
+        assert(badMasked == maskedTarget);
+
+        w2b2RestoreTamsAndLiveBit(maskedTarget, savedTams, hadBit);
+        w2b2ClearVtOwner(maskedOwner);
+        heapCap->words[3] = 0U;
+        quiesceBgGcEnd();
+        free(heapCap);
+    }
+
+    // A4 + B2: True Yuasa-SATB stack-root snapshot vs stale-stack immunity:
+    //   - A4: Root present ONLY on a thread stack at Init-Old-Mark t=0
+    //         (`HelixVerify_CheckmarkRecordInitRootsSTW`) with cleared
+    //         `liveBitmap` -> Checkmark MUST fail and pinpoint `stackObj`.
+    //   - B2: Same dead pre-TAMS `stackObj` (NOT in t=0 snapshot, `liveBitmap`
+    //         == 0) appearing ONLY as stale stack residue at Final-Mark STW ->
+    //         Checkmark MUST pass (zero false positives).
+    {
+        static _Atomic(uintptr_t) w2b2StackTmpRoot = 0;
+        scalanative_GC_add_roots(&w2b2StackTmpRoot, &w2b2StackTmpRoot + 1);
+        {
+            TestNode *s = allocNode(580777ULL);
+            helixStoreRef(&w2b2StackTmpRoot, s);
+            HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        }
+        scrubStackFrame();
+        for (int g = 0; g < HELIX_PROMOTION_AGE + 1; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        quiesceBgGcBegin();
+        uintptr_t maskedStack =
+            (uintptr_t)helixLoadRef(&w2b2StackTmpRoot) ^ W2B2_PTR_MASK;
+        atomic_store(&w2b2StackTmpRoot, 0);
+        scalanative_GC_remove_roots(&w2b2StackTmpRoot, &w2b2StackTmpRoot + 1);
+
+        uintptr_t savedTams = 0U;
+        bool hadBit = false;
+        w2b2SetTamsAndToggleLiveBit(maskedStack, false, &savedTams, &hadBit);
+        scrubStackFrame();
+
+        // A4: recorded in t=0 stack snapshot -> MUST pinpoint maskedStack.
+        w2b2RecordInitRootsWithStackPinSTW(maskedStack);
+        scrubStackFrame();
+        uintptr_t badMasked = 0U;
+        bool cmOk = w2b2RunCheckmarkSTW(&badMasked);
+        assert(!cmOk);
+        assert(badMasked == maskedStack);
+
+        // B2: absent from t=0 snapshot, present only on Final-Mark stack ->
+        // MUST pass without false positive.
+        badMasked = 0U;
+        assert(w2b2RunCheckmarkWithStaleStackWordSTW(maskedStack, &badMasked));
+
+        w2b2RestoreTamsAndLiveBit(maskedStack, savedTams, hadBit);
+        quiesceBgGcEnd();
+    }
+
+    HelixVerify_SetCheckmark(&helixHeap, savedCheckmark);
+    HelixVerify_SetHistogramTopN(&helixHeap, savedHist);
+    atomic_store(&w2b2ArrRoot, 0);
+    atomic_store(&w2b2LeafRoot, 0);
+    scalanative_GC_remove_roots(&w2b2ArrRoot, &w2b2ArrRoot + 1);
+    scalanative_GC_remove_roots(&w2b2LeafRoot, &w2b2LeafRoot + 1);
+
+    printf(
+        "[Test 58] PASS (HelixSpanRing SPMC/64->16/mask, 12.5%% density "
+        "gate, 16-slot FilterNil, Checkmark Gate A+B & RTTI histogram OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128 regions)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -15146,6 +15711,7 @@ int main(void) {
     test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking();
     test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy();
     test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon();
+    test_wave2b2_span_ring_simd_filter_checkmark_and_histogram();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

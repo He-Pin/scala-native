@@ -529,6 +529,40 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
     }
 }
 
+NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
+                                              HelixRootObjectCallback onRoot,
+                                              void *userCtx) {
+    atomic_thread_fence(memory_order_seq_cst);
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    HelixRootScanCtx ctx = {heap,
+                            committed,
+                            /*pinRegions=*/false,
+                            HELIX_ROOT_FILTER_ALL,
+                            -1,
+                            onRoot,
+                            userCtx,
+                            NULL,
+                            false,
+                            NULL,
+                            0ULL};
+
+    HelixMutatorThreads_ForEach(thread) {
+        if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+            continue;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (thread->tlsSlots[i] != NULL) {
+                uintptr_t val = *(uintptr_t *)thread->tlsSlots[i];
+                if (HelixHeap_ContainsAddr(heap, val)) {
+                    scanConservativeWord(&ctx, val);
+                }
+            }
+        }
+    }
+    scanCustomRoots(&ctx);
+    GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
+}
+
 void HelixRoots_PrimeStackGuardCache(void) {
     // Prime stackOverflowGuards.h's TU-local non-atomic `static size_t
     // computed` inside HelixRoots.c (the exact TU that executes

@@ -1,0 +1,19 @@
+AArch64 card_1b_offset_16b_neon_broken
+(* Helix GC Mixed-Size ARMv8 Gate A Negative Self-Test (16-Byte NEON/LDP Pair,
+ * Byte-Offset +11):
+ * Drops STLR/LDAR release-acquire handoff between 1-byte STRB at [card,#11]
+ * (second 8B lane of a 16-byte NEON/LDP card scan) and wide 16-byte LDP
+ * X2,X5,[X1] read. herd7 mixed-size MUST observe `1:X4=1 /\ 1:X5=0`
+ * (Sometimes). *)
+{
+  uint64_t card[2];
+  uint64_t swapped=0;
+  0:X1=card; 0:X3=swapped;
+  1:X1=card; 1:X3=swapped;
+}
+ P0                | P1              ;
+ MOV W0,#1         | LDR X4,[X3]     ;
+ STRB W0,[X1,#11]  | LDP X2,X5,[X1]  ;
+ MOV X4,#1         |                 ;
+ STR X4,[X3]       |                 ;
+exists (1:X4=1 /\ 1:X5=0)

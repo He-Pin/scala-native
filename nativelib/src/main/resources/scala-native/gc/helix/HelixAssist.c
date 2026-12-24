@@ -250,8 +250,8 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
         HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
         HelixLocalStack weakStack;
         HelixLocalStack_Init(&weakStack, &heap->oldWeakRefQueue);
-        HelixLocalSpanQueue spans;
-        HelixLocalSpanQueue_Init(&spans, &heap->oldSpanQueue);
+        HelixSpanLocal spans;
+        HelixSpanLocal_Init(&spans, heap->oldSpanRing);
         bool requeuedTail = false;
         for (size_t i = 0; i < chunk->count; i++) {
             if ((i & 15U) == 15U &&
@@ -276,7 +276,7 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
         HelixLocalStack_Flush(&stack);
         HelixLocalStack_Flush(&youngStack);
         HelixLocalStack_Flush(&weakStack);
-        HelixLocalSpanQueue_Flush(&spans);
+        HelixSpanLocal_Flush(&spans);
         didWork = true;
     }
 

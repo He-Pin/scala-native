@@ -278,8 +278,18 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
         merge_fn_body,
         re.S,
     )
-    assert m_merge, "Could not locate batch sizes in helix_workerOldMergeCards"
-    merge_batches = [int(m_merge.group(1)), int(m_merge.group(2))]
+    if m_merge:
+        merge_batches = [int(m_merge.group(1)), int(m_merge.group(2))]
+    else:
+        batch_assigns = re.findall(r"\b\w*batch\w*\s*=", merge_fn_body, re.I)
+        assert len(batch_assigns) == 1, (
+            f"Expected exactly 1 batch constant in helix_workerOldMergeCards, found {batch_assigns}"
+        )
+        m_const = re.search(
+            r"\bconst\s+size_t\s+batch\s*=\s*(\d+)[uU]?\s*;", merge_fn_body
+        )
+        assert m_const, "Could not locate batch sizes in helix_workerOldMergeCards"
+        merge_batches = [int(m_const.group(1))]
     _check_card_batch_alignment(fine_batch, clear_batch, merge_batches)
 
     # Verify compile-time guards in headers

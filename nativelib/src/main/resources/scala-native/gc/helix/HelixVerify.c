@@ -4,6 +4,7 @@
 #include "HelixVerify.h"
 #include "HelixCollectorInternal.h"
 #include "HelixHeapInternal.h"
+#include "HelixRoots.h"
 #include "shared/Log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,12 +42,19 @@ static uint32_t verifyParseU32Env(const char *name, uint32_t maxVal) {
 void HelixVerify_InitFromEnv(HelixHeap *heap) {
     uint32_t qCap =
         verifyParseU32Env("GC_HELIX_QUARANTINE", HELIX_QUARANTINE_MAX_CAP);
+    uint32_t histTop = verifyParseU32Env("GC_HELIX_HISTOGRAM_TOP", 128U);
+    if (histTop == 0U && verifyParseBoolEnv("GC_HELIX_HISTOGRAM")) {
+        histTop = 20U;
+    }
     atomic_init(&heap->verifyEnabled, verifyParseBoolEnv("GC_HELIX_VERIFY"));
+    atomic_init(&heap->checkmarkEnabled,
+                verifyParseBoolEnv("GC_HELIX_CHECKMARK"));
     atomic_init(&heap->stressEvacEnabled,
                 verifyParseBoolEnv("GC_HELIX_STRESS_EVAC"));
     atomic_init(&heap->raceJitterEnabled,
                 verifyParseBoolEnv("GC_HELIX_RACE_JITTER"));
     atomic_init(&heap->quarantineCap, qCap);
+    atomic_init(&heap->histogramTopN, histTop);
     atomic_init(&heap->quarantineProtNone,
                 qCap > 0U && verifyParseBoolEnv("GC_HELIX_QUARANTINE_PROT"));
     heap->quarantineHead = 0U;
@@ -54,12 +62,29 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     heap->quarantineProtMask = 0U;
     memset(heap->quarantineRing, 0, sizeof(heap->quarantineRing));
     atomic_init(&heap->verifyPasses, 0ULL);
+    atomic_init(&heap->checkmarkPasses, 0ULL);
+    atomic_init(&heap->histogramPrints, 0ULL);
     atomic_init(&heap->quarantinePoisonedCount, 0ULL);
     atomic_init(&heap->racePointsHit, 0ULL);
+    heap->checkmarkInitRoots = NULL;
+    heap->checkmarkInitRootCount = 0U;
+    heap->checkmarkInitRootCap = 0U;
 }
 
 void HelixVerify_SetEnabled(HelixHeap *heap, bool enabled) {
     atomic_store_explicit(&heap->verifyEnabled, enabled, memory_order_release);
+}
+
+void HelixVerify_SetCheckmark(HelixHeap *heap, bool enabled) {
+    atomic_store_explicit(&heap->checkmarkEnabled, enabled,
+                          memory_order_release);
+}
+
+void HelixVerify_SetHistogramTopN(HelixHeap *heap, uint32_t topN) {
+    if (topN > 128U) {
+        topN = 128U;
+    }
+    atomic_store_explicit(&heap->histogramTopN, topN, memory_order_release);
 }
 
 void HelixVerify_SetQuarantine(HelixHeap *heap, uint32_t cap, bool protNone) {
@@ -632,6 +657,757 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
     }
 
     atomic_fetch_add_explicit(&heap->verifyPasses, 1ULL, memory_order_relaxed);
+}
+
+// =============================================================================
+// Zero-Extra-RAM Final-Mark Shadow Checkmark Verifier (`GC_HELIX_CHECKMARK=1`)
+// =============================================================================
+// Reuses idle `heap->scannedBitmap` strictly inside Final-Mark STW (after
+// Green Tea Phase 1 + SATB + VT tracing complete) to verify full transitive
+// closure: every reachable pre-TAMS object MUST have `liveBitmap == 1`.
+typedef struct CheckmarkCtx {
+    HelixHeap *heap;
+    uint32_t committed;
+    bool abortOnFail;
+    bool failed;
+    uintptr_t badObj;
+    Object *inlineStack[1024];
+    Object **stack;
+    size_t count;
+    size_t cap;
+} CheckmarkCtx;
+
+static void checkmarkInit(CheckmarkCtx *cctx, HelixHeap *heap,
+                          uint32_t committed, bool abortOnFail) {
+    cctx->heap = heap;
+    cctx->committed = committed;
+    cctx->abortOnFail = abortOnFail;
+    cctx->failed = false;
+    cctx->badObj = 0U;
+    cctx->stack = cctx->inlineStack;
+    cctx->count = 0U;
+    cctx->cap = 1024U;
+}
+
+static void checkmarkDestroy(CheckmarkCtx *cctx) {
+    if (cctx->stack != NULL && cctx->stack != cctx->inlineStack) {
+        free(cctx->stack);
+    }
+    cctx->stack = cctx->inlineStack;
+    cctx->count = 0U;
+    cctx->cap = 1024U;
+}
+
+static void checkmarkPush(CheckmarkCtx *cctx, Object *obj) {
+    if (UNLIKELY(cctx->count == cctx->cap)) {
+        size_t newCap = cctx->cap * 2U;
+        Object **grown = (Object **)malloc(newCap * sizeof(Object *));
+        if (grown == NULL) {
+            abort();
+        }
+        memcpy(grown, cctx->stack, cctx->count * sizeof(Object *));
+        if (cctx->stack != cctx->inlineStack) {
+            free(cctx->stack);
+        }
+        cctx->stack = grown;
+        cctx->cap = newCap;
+    }
+    cctx->stack[cctx->count++] = obj;
+}
+
+static void formatRttiClassName(const Rtti *rtti, char *buf, size_t bufCap) {
+    if (bufCap == 0U) {
+        return;
+    }
+    if (rtti == NULL) {
+        snprintf(buf, bufCap, "<null-rtti>");
+        return;
+    }
+    const StringObject *name = rtti->rt.name;
+    if (name != NULL && name->value != NULL && name->count > 0 &&
+        name->offset >= 0 && name->value->length >= 0 &&
+        (size_t)name->offset + (size_t)name->count <=
+            (size_t)name->value->length) {
+        size_t outLen = (size_t)name->count;
+        if (outLen >= bufCap) {
+            outLen = bufCap - 1U;
+        }
+        if (name->coder == STRING_CODER_LATIN1) {
+            const uint8_t *bytes = ((const ByteArray *)name->value)->values;
+            for (size_t i = 0U; i < outLen; i++) {
+                uint8_t ch = bytes[(size_t)name->offset + i];
+                buf[i] = (ch >= 0x20U && ch <= 0x7EU) ? (char)ch : '?';
+            }
+        } else {
+            const uint16_t *chars = ((const CharArray *)name->value)->values;
+            for (size_t i = 0U; i < outLen; i++) {
+                uint16_t ch = chars[(size_t)name->offset + i];
+                buf[i] = (ch >= 0x20U && ch <= 0x7EU) ? (char)ch : '?';
+            }
+        }
+        buf[outLen] = '\0';
+        return;
+    }
+    snprintf(buf, bufCap, "rtti@0x%llx", (unsigned long long)(uintptr_t)rtti);
+}
+
+static void checkmarkMarkObject(CheckmarkCtx *cctx, Object *obj,
+                                bool verifiedStart) {
+    if (cctx->failed || obj == NULL || !HelixHeap_ContainsPtr(cctx->heap, obj))
+        return;
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U)
+        return;
+    uint32_t rIdx = HelixHeap_RegionIndex(cctx->heap, addr);
+    if (rIdx >= cctx->committed)
+        return;
+    HelixRegion *r = &cctx->heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_RESERVED ||
+        st == HELIX_REGION_HUMONGOUS_CONT) {
+        return;
+    }
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+    if (addr >= top) {
+        return;
+    }
+    if (!verifiedStart) {
+        if (st == HELIX_REGION_HUMONGOUS_START) {
+            uintptr_t base = HelixRegion_Base(cctx->heap->heapBase,
+                                              cctx->heap->regionShift, rIdx);
+            if (addr != base) {
+                return;
+            }
+        } else if (!HelixHeap_IsValidRetiredObjectStart(cctx->heap, rIdx,
+                                                        obj)) {
+            return;
+        }
+    }
+    size_t g = HelixHeap_GranuleIndex(cctx->heap, addr);
+    if (!HelixBitmap_SetAtomic(&cctx->heap->scannedBitmap, g)) {
+        return; // Already visited in shadow checkmark pass
+    }
+
+    uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+    if (addr < tams && !HelixBitmap_Test(&cctx->heap->liveBitmap, g)) {
+        cctx->failed = true;
+        cctx->badObj = addr;
+        if (cctx->abortOnFail) {
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+            char clsName[96];
+            formatRttiClassName((h != 0U && !HelixObject_IsForwardedWord(h))
+                                    ? HelixObject_RttiFromHeader(h)
+                                    : NULL,
+                                clsName, sizeof(clsName));
+            fprintf(stderr,
+                    "[Helix GC|CHECKMARK FAILURE] Missed pre-TAMS live object "
+                    "obj=0x%llx region=%u state=%d flags=0x%x tams=0x%llx "
+                    "class=%s\n",
+                    (unsigned long long)addr, rIdx, (int)st,
+                    atomic_load_explicit(&r->regionFlags, memory_order_relaxed),
+                    (unsigned long long)tams, clsName);
+            fflush(stderr);
+            abort();
+        }
+        return;
+    }
+
+    uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+    if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+        return;
+    }
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) &&
+        !HelixObject_IsPointerFree(rtti)) {
+        cctx->failed = true;
+        cctx->badObj = addr;
+        if (cctx->abortOnFail) {
+            verifyFail("Checkmark", "pointer-bearing object inside OLD_LEAF",
+                       rIdx, addr);
+        }
+        return;
+    }
+    if (!HelixObject_IsPointerFree(rtti)) {
+        checkmarkPush(cctx, obj);
+    }
+}
+
+static void checkmarkSlotVisitor(HelixHeap *heap, void *slot, bool isWide,
+                                 Object *owner, void *rawCtx) {
+    (void)owner;
+    CheckmarkCtx *cctx = (CheckmarkCtx *)rawCtx;
+    if (cctx->failed) {
+        return;
+    }
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_relaxed);
+    if (val == 0U || !HelixHeap_ContainsAddr(heap, val)) {
+        return;
+    }
+    checkmarkMarkObject(cctx, (Object *)val, false);
+}
+
+static void checkmarkRootCb(HelixHeap *heap, Object *obj, void *rawCtx) {
+    (void)heap;
+    CheckmarkCtx *cctx = (CheckmarkCtx *)rawCtx;
+    if (!cctx->failed) {
+        checkmarkMarkObject(cctx, obj, true);
+    }
+}
+
+typedef bool (*HelixAnchorObjCallback)(Object *obj, uintptr_t header,
+                                       size_t sizeBytes, void *ctx);
+
+// Walk every allocated object with address in `[preEnd, top)` inside an
+// unmaterialized (`HELIX_BM_ANCHORS_ONLY`) Young/Survivor region by stepping
+// linearly from each 512B slice anchor bit. Shared by both Shadow Checkmark
+// (`GC_HELIX_CHECKMARK=1`) and RTTI Heap Histogram (`GC_HELIX_HISTOGRAM=1`).
+static void walkAnchorOnlyPostTamsObjects(HelixHeap *heap, uintptr_t base,
+                                          uintptr_t preEnd, uintptr_t top,
+                                          HelixAnchorObjCallback cb,
+                                          void *ctx) {
+    size_t gMin = HelixHeap_GranuleIndex(heap, base);
+    size_t gStart = HelixHeap_GranuleIndex(heap, preEnd);
+    size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+    size_t anchor = 0U;
+    if (gStart > gMin && HelixBitmap_FindPrevSet(&heap->allocBitmap, gMin,
+                                                 gStart - 1U, &anchor)) {
+        size_t nextAnchor = gEnd;
+        (void)HelixBitmap_FindNextSet(&heap->allocBitmap, gStart, gEnd,
+                                      &nextAnchor);
+        uintptr_t sliceEnd = HelixHeap_AddrForGranule(heap, nextAnchor);
+        if (sliceEnd > top) {
+            sliceEnd = top;
+        }
+        uintptr_t cur = HelixHeap_AddrForGranule(heap, anchor);
+        while (cur < sliceEnd) {
+            Object *curObj = (Object *)cur;
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(curObj);
+            if (h == 0U) {
+                break;
+            }
+            if (HelixObject_IsForwardedWord(h)) {
+                Object *fwd = HelixObject_ForwardedAddr(h);
+                if (!HelixHeap_ContainsPtr(heap, fwd)) {
+                    break;
+                }
+                uintptr_t fh = HelixObject_LoadHeaderRelaxed(fwd);
+                if (fh == 0U || HelixObject_IsForwardedWord(fh)) {
+                    break;
+                }
+                size_t fsz = HelixObject_SizeFromHeader(fwd, fh);
+                if (fsz < sizeof(ObjectHeader)) {
+                    break;
+                }
+                cur += fsz;
+                continue;
+            }
+            size_t sz = HelixObject_SizeFromHeader(curObj, h);
+            if (sz < sizeof(ObjectHeader)) {
+                break;
+            }
+            if (cur >= preEnd && !cb(curObj, h, sz, ctx)) {
+                return;
+            }
+            cur += sz;
+        }
+    }
+    size_t gCur = gStart;
+    while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &anchor)) {
+        size_t nextAnchor = gEnd;
+        (void)HelixBitmap_FindNextSet(&heap->allocBitmap, anchor + 1U, gEnd,
+                                      &nextAnchor);
+        uintptr_t sliceEnd = HelixHeap_AddrForGranule(heap, nextAnchor);
+        if (sliceEnd > top) {
+            sliceEnd = top;
+        }
+        uintptr_t cur = HelixHeap_AddrForGranule(heap, anchor);
+        while (cur < sliceEnd) {
+            Object *curObj = (Object *)cur;
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(curObj);
+            if (h == 0U) {
+                break;
+            }
+            if (HelixObject_IsForwardedWord(h)) {
+                Object *fwd = HelixObject_ForwardedAddr(h);
+                if (!HelixHeap_ContainsPtr(heap, fwd)) {
+                    break;
+                }
+                uintptr_t fh = HelixObject_LoadHeaderRelaxed(fwd);
+                if (fh == 0U || HelixObject_IsForwardedWord(fh)) {
+                    break;
+                }
+                size_t fsz = HelixObject_SizeFromHeader(fwd, fh);
+                if (fsz < sizeof(ObjectHeader)) {
+                    break;
+                }
+                cur += fsz;
+                continue;
+            }
+            size_t sz = HelixObject_SizeFromHeader(curObj, h);
+            if (sz < sizeof(ObjectHeader)) {
+                break;
+            }
+            if (cur >= preEnd && !cb(curObj, h, sz, ctx)) {
+                return;
+            }
+            cur += sz;
+        }
+        gCur = nextAnchor;
+    }
+}
+
+static bool checkmarkAnchorCb(Object *obj, uintptr_t header, size_t sizeBytes,
+                              void *rawCtx) {
+    (void)header;
+    (void)sizeBytes;
+    CheckmarkCtx *cctx = (CheckmarkCtx *)rawCtx;
+    if (cctx->failed) {
+        return false;
+    }
+    checkmarkMarkObject(cctx, obj, true);
+    return !cctx->failed;
+}
+
+static void checkmarkRecordInitRootCb(HelixHeap *heap, Object *obj,
+                                      void *rawCtx) {
+    (void)rawCtx;
+    if (heap == NULL || obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
+        return;
+    }
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        return;
+    }
+    if (heap->checkmarkInitRootCount > 0U &&
+        heap->checkmarkInitRoots[heap->checkmarkInitRootCount - 1U] == addr) {
+        return;
+    }
+    if (heap->checkmarkInitRootCount >= heap->checkmarkInitRootCap) {
+        size_t newCap = heap->checkmarkInitRootCap == 0U
+                            ? 256U
+                            : heap->checkmarkInitRootCap * 2U;
+        uintptr_t *next = (uintptr_t *)realloc(heap->checkmarkInitRoots,
+                                               newCap * sizeof(uintptr_t));
+        if (next == NULL) {
+            fprintf(stderr,
+                    "[Helix GC|CHECKMARK FATAL] OOM growing t=0 root snapshot "
+                    "to %zu entries\n",
+                    newCap);
+            fflush(stderr);
+            abort();
+        }
+        heap->checkmarkInitRoots = next;
+        heap->checkmarkInitRootCap = newCap;
+    }
+    heap->checkmarkInitRoots[heap->checkmarkInitRootCount++] = addr;
+}
+
+void HelixVerify_CheckmarkRecordInitRootsSTW(HelixHeap *heap) {
+    if (LIKELY(heap == NULL || !atomic_load_explicit(&heap->checkmarkEnabled,
+                                                     memory_order_relaxed))) {
+        return;
+    }
+    heap->checkmarkInitRootCount = 0U;
+    HelixRoots_ScanAll(heap, /*pinRegions=*/false, HELIX_ROOT_FILTER_ALL, -1,
+                       checkmarkRecordInitRootCb, NULL);
+}
+
+bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
+                                         uintptr_t *outBadObj) {
+    if (outBadObj != NULL) {
+        *outBadObj = 0U;
+    }
+    if (heap == NULL || heap->scannedBitmap.words == NULL ||
+        heap->liveBitmap.words == NULL) {
+        return true;
+    }
+
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    size_t committedGranules = HelixHeap_CommittedGranules(heap);
+    // Reuse idle `heap->scannedBitmap` (0 extra RAM) as shadow checkmark map.
+    HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0U, committedGranules);
+
+    CheckmarkCtx cctx;
+    checkmarkInit(&cctx, heap, committed, abortOnFail);
+
+    // 1. Seed ONLY from true independent root sets (NEVER self-seed from
+    //    `heap->liveBitmap`, which is the artifact under test!):
+    //    (a) Exact live roots at Final-Mark STW: 3 managed TLS GC slots of
+    //        every non-host mutator thread, all `customRoots` (wide + 32-bit
+    //        compressed), and `GCHooks` dynamic roots (no conservative OS
+    //        thread stack scan at t=1, avoiding false positives from
+    //        uninitialized stack residue / ASan redzones below Init-Old-Mark's
+    //        SP holding dead pre-TAMS words).
+    //    (b) Independent Init-Old-Mark t=0 Yuasa SATB snapshot
+    //        (`heap->checkmarkInitRoots[]`: conservative OS thread stacks,
+    //        saved registers, TLS, customRoots, and GCHooks captured at t=0),
+    //        filtering out Young regions reclaimed/reused during Phase 1
+    //        (`tams == base => addr >= tams`) or scrubbed forwarded shells.
+    HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+    HelixRoots_ScanExactRootsSTW(heap, checkmarkRootCb, &cctx);
+    for (size_t i = 0U; i < heap->checkmarkInitRootCount && !cctx.failed; i++) {
+        uintptr_t addr = heap->checkmarkInitRoots[i];
+        if (!HelixHeap_ContainsAddr(heap, addr)) {
+            continue;
+        }
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+        if (rIdx >= committed) {
+            continue;
+        }
+        HelixRegion *r = &heap->regions[rIdx];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_RESERVED ||
+            st == HELIX_REGION_HUMONGOUS_CONT) {
+            continue;
+        }
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        if (addr >= top || addr >= tams) {
+            continue;
+        }
+        if (st == HELIX_REGION_HUMONGOUS_START) {
+            uintptr_t base =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+            if (addr != base) {
+                continue;
+            }
+        } else if (HelixHeap_FindObjectContainingSTW(heap, addr) !=
+                   (Object *)addr) {
+            continue;
+        }
+        checkmarkMarkObject(&cctx, (Object *)addr, true);
+    }
+    heap->checkmarkInitRootCount = 0U;
+
+    // 2. Seed from every post-TAMS allocate-black object (`addr >= tams`,
+    //    implicit SATB roots), including unmaterialized `ANCHORS_ONLY` Young
+    //    regions so newly allocated `SuspendedStacks` (`ObjectTracer`) and
+    //    conservative-field objects are pushed onto `cctx.stack` for full
+    //    transitive scanning.
+    for (uint32_t rIdx = 0U; rIdx < committed && !cctx.failed; rIdx++) {
+        HelixRegion *r = &heap->regions[rIdx];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_RESERVED ||
+            st == HELIX_REGION_HUMONGOUS_CONT) {
+            continue;
+        }
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        if (top <= base) {
+            continue;
+        }
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        if (st == HELIX_REGION_HUMONGOUS_START) {
+            if (base >= tams) {
+                checkmarkMarkObject(&cctx, (Object *)base, true);
+            }
+            continue;
+        }
+
+        uintptr_t preEnd = top < tams ? top : tams;
+        if (preEnd < base) {
+            preEnd = base;
+        }
+        if (preEnd < top && !cctx.failed) {
+            uint8_t bmState =
+                atomic_load_explicit(&r->bitmapState, memory_order_acquire);
+            if (bmState != HELIX_BM_FULL) {
+                walkAnchorOnlyPostTamsObjects(heap, base, preEnd, top,
+                                              checkmarkAnchorCb, &cctx);
+            } else {
+                size_t gCur = HelixHeap_GranuleIndex(heap, preEnd);
+                size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+                size_t found = 0U;
+                while (!cctx.failed &&
+                       HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
+                                               &found)) {
+                    Object *obj =
+                        (Object *)HelixHeap_AddrForGranule(heap, found);
+                    checkmarkMarkObject(&cctx, obj, true);
+                    gCur = found + 1U;
+                }
+            }
+        }
+    }
+
+    // 3. Drain transitive strong closure (including conservative fields &
+    //    live ObjectTracer virtual-thread stacks, unconditionally bypassing
+    //    `oldMarkScannedHandle` skip caches).
+    while (!cctx.failed && cctx.count > 0U) {
+        Object *obj = cctx.stack[--cctx.count];
+        uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+        if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+            continue;
+        }
+        Rtti *rtti = HelixObject_RttiFromHeader(h);
+        bool objIncludeSoft =
+            !helix_shouldDeferReferenceKind(heap, Rtti_ReferenceKind(rtti));
+        visitObjectPreciseSlotsRange(heap, obj, 0U, UINTPTR_MAX, objIncludeSoft,
+                                     HELIX_VISIT_STRONG, checkmarkSlotVisitor,
+                                     &cctx);
+        if (!cctx.failed) {
+            helix_scanObjectConservativeFields(
+                heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/true,
+                /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,
+                checkmarkRootCb, &cctx);
+        }
+    }
+
+    bool ok = !cctx.failed;
+    if (outBadObj != NULL) {
+        *outBadObj = cctx.badObj;
+    }
+    checkmarkDestroy(&cctx);
+    // Leave `scannedBitmap` clean after shadow checkmark completes.
+    HelixBitmap_ClearAlignedRange(&heap->scannedBitmap, 0U, committedGranules);
+    if (ok) {
+        atomic_fetch_add_explicit(&heap->checkmarkPasses, 1ULL,
+                                  memory_order_relaxed);
+    }
+    return ok;
+}
+
+void HelixVerify_CheckmarkFinalMarkSTW(HelixHeap *heap) {
+    if (LIKELY(heap == NULL || !atomic_load_explicit(&heap->checkmarkEnabled,
+                                                     memory_order_relaxed))) {
+        return;
+    }
+    (void)HelixVerify_CheckmarkFinalMarkSTWEx(heap, /*abortOnFail=*/true, NULL);
+}
+
+// =============================================================================
+// Opt-In Per-Class RTTI Live Heap Histogram (`GC_HELIX_HISTOGRAM=1`)
+// =============================================================================
+typedef struct HelixRttiHistEntry {
+    const Rtti *rtti;
+    uint64_t count;
+    uint64_t bytes;
+} HelixRttiHistEntry;
+
+typedef struct HelixRttiHistTable {
+    HelixRttiHistEntry *entries;
+    size_t cap;
+    size_t used;
+    uint64_t totalCount;
+    uint64_t totalBytes;
+} HelixRttiHistTable;
+
+static size_t histHashPtr(const Rtti *rtti) {
+    uint64_t x = (uint64_t)(uintptr_t)rtti;
+    x ^= x >> 33;
+    x *= 0xFF51AFD7ED558CCDULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static bool histGrow(HelixRttiHistTable *tbl, size_t newCap) {
+    HelixRttiHistEntry *next =
+        (HelixRttiHistEntry *)calloc(newCap, sizeof(HelixRttiHistEntry));
+    if (next == NULL) {
+        return false;
+    }
+    size_t mask = newCap - 1U;
+    for (size_t i = 0U; i < tbl->cap; i++) {
+        if (tbl->entries[i].rtti == NULL) {
+            continue;
+        }
+        size_t idx = histHashPtr(tbl->entries[i].rtti) & mask;
+        while (next[idx].rtti != NULL) {
+            idx = (idx + 1U) & mask;
+        }
+        next[idx] = tbl->entries[i];
+    }
+    free(tbl->entries);
+    tbl->entries = next;
+    tbl->cap = newCap;
+    return true;
+}
+
+static void histRecord(HelixRttiHistTable *tbl, const Rtti *rtti,
+                       size_t sizeBytes) {
+    if (rtti == NULL) {
+        return;
+    }
+    size_t mask = tbl->cap - 1U;
+    size_t idx = histHashPtr(rtti) & mask;
+    while (tbl->entries[idx].rtti != NULL && tbl->entries[idx].rtti != rtti) {
+        idx = (idx + 1U) & mask;
+    }
+    if (tbl->entries[idx].rtti == NULL) {
+        if (UNLIKELY((tbl->used + 1U) * 10U >= tbl->cap * 7U)) {
+            if (!histGrow(tbl, tbl->cap * 2U)) {
+                return;
+            }
+            mask = tbl->cap - 1U;
+            idx = histHashPtr(rtti) & mask;
+            while (tbl->entries[idx].rtti != NULL &&
+                   tbl->entries[idx].rtti != rtti) {
+                idx = (idx + 1U) & mask;
+            }
+        }
+        tbl->entries[idx].rtti = rtti;
+        tbl->used++;
+    }
+    tbl->entries[idx].count++;
+    tbl->entries[idx].bytes += (uint64_t)sizeBytes;
+    tbl->totalCount++;
+    tbl->totalBytes += (uint64_t)sizeBytes;
+}
+
+static void histRecordObj(HelixRttiHistTable *tbl, Object *obj) {
+    uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+    if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+        return;
+    }
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    size_t sz = HelixObject_SizeFromHeader(obj, h);
+    histRecord(tbl, rtti, sz);
+}
+
+static bool histAnchorCb(Object *obj, uintptr_t header, size_t sizeBytes,
+                         void *rawCtx) {
+    (void)obj;
+    if (UNLIKELY(header == 0U || HelixObject_IsForwardedWord(header))) {
+        return true;
+    }
+    histRecord((HelixRttiHistTable *)rawCtx, HelixObject_RttiFromHeader(header),
+               sizeBytes);
+    return true;
+}
+
+static int histCompareDesc(const void *a, const void *b) {
+    const HelixRttiHistEntry *ea = (const HelixRttiHistEntry *)a;
+    const HelixRttiHistEntry *eb = (const HelixRttiHistEntry *)b;
+    if (ea->bytes != eb->bytes) {
+        return (ea->bytes < eb->bytes) ? 1 : -1;
+    }
+    if (ea->count != eb->count) {
+        return (ea->count < eb->count) ? 1 : -1;
+    }
+    uintptr_t pa = (uintptr_t)ea->rtti;
+    uintptr_t pb = (uintptr_t)eb->rtti;
+    return (pa < pb) ? -1 : ((pa > pb) ? 1 : 0);
+}
+
+void HelixVerify_PrintRttiHistogramSTW(HelixHeap *heap, const char *phaseName) {
+    if (UNLIKELY(heap == NULL)) {
+        return;
+    }
+    uint32_t topN =
+        atomic_load_explicit(&heap->histogramTopN, memory_order_relaxed);
+    if (LIKELY(topN == 0U)) {
+        return;
+    }
+
+    HelixRttiHistTable tbl = {0};
+    tbl.cap = 1024U;
+    tbl.entries =
+        (HelixRttiHistEntry *)calloc(tbl.cap, sizeof(HelixRttiHistEntry));
+    if (tbl.entries == NULL) {
+        return;
+    }
+
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    for (uint32_t rIdx = 0U; rIdx < committed; rIdx++) {
+        HelixRegion *r = &heap->regions[rIdx];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_RESERVED ||
+            st == HELIX_REGION_HUMONGOUS_CONT) {
+            continue;
+        }
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        if (top <= base) {
+            continue;
+        }
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        if (st == HELIX_REGION_HUMONGOUS_START) {
+            Object *hObj = (Object *)base;
+            size_t hg = HelixHeap_GranuleIndex(heap, base);
+            if (base >= tams || HelixBitmap_Test(&heap->liveBitmap, hg)) {
+                histRecordObj(&tbl, hObj);
+            }
+            continue;
+        }
+
+        uintptr_t preEnd = top < tams ? top : tams;
+        if (preEnd < base) {
+            preEnd = base;
+        }
+        if (preEnd > base) {
+            size_t gCur = HelixHeap_GranuleIndex(heap, base);
+            size_t gPreEnd = HelixHeap_GranuleIndex(heap, preEnd);
+            size_t found = 0U;
+            while (HelixBitmap_FindNextSet(&heap->liveBitmap, gCur, gPreEnd,
+                                           &found)) {
+                histRecordObj(&tbl,
+                              (Object *)HelixHeap_AddrForGranule(heap, found));
+                gCur = found + 1U;
+            }
+        }
+
+        if (preEnd < top) {
+            uint8_t bmState =
+                atomic_load_explicit(&r->bitmapState, memory_order_acquire);
+            if (bmState == HELIX_BM_FULL) {
+                size_t gCur = HelixHeap_GranuleIndex(heap, preEnd);
+                size_t gEnd = HelixHeap_GranuleIndex(heap, top);
+                size_t found = 0U;
+                while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd,
+                                               &found)) {
+                    histRecordObj(
+                        &tbl, (Object *)HelixHeap_AddrForGranule(heap, found));
+                    gCur = found + 1U;
+                }
+            } else {
+                walkAnchorOnlyPostTamsObjects(heap, base, preEnd, top,
+                                              histAnchorCb, &tbl);
+            }
+        }
+    }
+
+    HelixRttiHistEntry *dense = NULL;
+    if (tbl.used > 0U) {
+        dense = (HelixRttiHistEntry *)malloc(tbl.used * sizeof(*dense));
+    }
+    if (dense != NULL) {
+        size_t n = 0U;
+        for (size_t i = 0U; i < tbl.cap; i++) {
+            if (tbl.entries[i].rtti != NULL) {
+                dense[n++] = tbl.entries[i];
+            }
+        }
+        qsort(dense, n, sizeof(*dense), histCompareDesc);
+        size_t show = n < (size_t)topN ? n : (size_t)topN;
+        fprintf(stderr,
+                "[Helix GC|HISTOGRAM %s] classes=%zu liveObjs=%llu "
+                "liveBytes=%llu (top %zu)\n",
+                phaseName != NULL ? phaseName : "STW", n,
+                (unsigned long long)tbl.totalCount,
+                (unsigned long long)tbl.totalBytes, show);
+        for (size_t i = 0U; i < show; i++) {
+            char name[96];
+            formatRttiClassName(dense[i].rtti, name, sizeof(name));
+            double pct =
+                tbl.totalBytes > 0ULL
+                    ? (100.0 * (double)dense[i].bytes / (double)tbl.totalBytes)
+                    : 0.0;
+            fprintf(stderr, "  #%2zu %10llu objs %12llu B (%5.1f%%)  %s\n",
+                    i + 1U, (unsigned long long)dense[i].count,
+                    (unsigned long long)dense[i].bytes, pct, name);
+        }
+        fflush(stderr);
+        free(dense);
+        atomic_fetch_add_explicit(&heap->histogramPrints, 1ULL,
+                                  memory_order_relaxed);
+    }
+    free(tbl.entries);
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

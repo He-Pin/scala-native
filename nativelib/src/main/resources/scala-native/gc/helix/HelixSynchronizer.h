@@ -83,6 +83,11 @@ uint64_t HelixSynchronizer_DiagSlowStwNs(void);
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
 
+// Wake any STW coordinator parked in event-driven TTSP wait as soon as a
+// mutator publishes its Unmanaged safepoint state (eliminates OS nanosleep
+// timer-coalescing wake slop on macOS XNU / oversubscribed hosts).
+void HelixSynchronizer_NotifyMutatorSafepoint(void);
+
 // Called from concurrent GC worker loops (never inside STW tasks) when an STW
 // safepoint handshake is armed so chasing background workers immediately step
 // off CPU cores instead of starving Managed mutators trying to reach TTSP.

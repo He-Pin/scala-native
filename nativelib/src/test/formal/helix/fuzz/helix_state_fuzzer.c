@@ -118,7 +118,7 @@ __attribute__((noreturn)) void scalanative_throwOutOfMemoryErrorFallback(void) {
 }
 
 #define FUZZ_ROOT_SLOTS 16U
-#define FUZZ_NODE_MAGIC 0xF0221234ABCD0000ULL
+#define FUZZ_NODE_MAGIC 0xF022123400000000ULL
 
 static _Atomic(uintptr_t) fuzzRoots[FUZZ_ROOT_SLOTS];
 static uint32_t fuzzRootTags[FUZZ_ROOT_SLOTS];
@@ -141,6 +141,7 @@ static inline void *loadRootLvb(uint32_t idx) {
 }
 
 static inline void storeRoot(uint32_t idx, void *obj) {
+    scalanative_GC_helix_satb_wide_fast((void *)&fuzzRoots[idx]);
     atomic_store_explicit(&fuzzRoots[idx], (uintptr_t)obj,
                           memory_order_release);
 }
@@ -192,6 +193,7 @@ static void initFuzzRuntimeOnce(void) {
     HelixHeap_AddCustomRoots(
         &helixHeap, (void *)fuzzRoots,
         (void *)((uint8_t *)fuzzRoots + sizeof(fuzzRoots)));
+    HelixMutatorThread_ReturnToHost(currentMutatorThread);
     fuzzInitialized = true;
 }
 
@@ -252,6 +254,7 @@ static void verifyAllRoots(void) {
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     initFuzzRuntimeOnce();
+    HelixMutatorThread_Admit(currentMutatorThread);
 
     jmp_buf oomBuf;
     fuzzOomJmp = &oomBuf;
@@ -277,11 +280,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             case 1: { // Alloc OLD_LEAF byte[]
                 size_t len = 16U + ((size_t)b * 64U);
-                size_t total = sizeof(ArrayHeader) + len;
-                FuzzByteArray *ba = (FuzzByteArray *)scalanative_GC_alloc(
-                    fuzzByteArrRtti, total);
-                ba->header.length = (int32_t)len;
-                ba->header.stride = 1;
+                FuzzByteArray *ba = (FuzzByteArray *)scalanative_GC_alloc_array(
+                    fuzzByteArrRtti, len, 1U);
                 ba->data[0] = 0x5AU;
                 ba->data[len - 1U] = 0xA5U;
                 void *curA = loadRootLvb(a);
@@ -298,11 +298,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             case 2: { // Alloc Humongous byte[] (> 128 KiB on 256 KiB regions)
                 size_t len = 140000U + ((size_t)b * 1024U);
-                size_t total = sizeof(ArrayHeader) + len;
-                FuzzByteArray *ba = (FuzzByteArray *)scalanative_GC_alloc(
-                    fuzzByteArrRtti, total);
-                ba->header.length = (int32_t)len;
-                ba->header.stride = 1;
+                FuzzByteArray *ba = (FuzzByteArray *)scalanative_GC_alloc_array(
+                    fuzzByteArrRtti, len, 1U);
                 ba->data[0] = 0x5AU;
                 ba->data[len - 1U] = 0xA5U;
                 storeRoot(a, ba);
@@ -355,12 +352,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 break;
             case 10: { // Alloc & populate Object[] reference array
                 int32_t len = 2 + (int32_t)(b % 14U);
-                size_t total =
-                    sizeof(ArrayHeader) + (size_t)len * sizeof(HelixRef_t);
-                FuzzObjArray *oa =
-                    (FuzzObjArray *)scalanative_GC_alloc(fuzzObjArrRtti, total);
-                oa->header.length = len;
-                oa->header.stride = (int32_t)sizeof(HelixRef_t);
+                FuzzObjArray *oa = (FuzzObjArray *)scalanative_GC_alloc_array(
+                    fuzzObjArrRtti, (size_t)len, sizeof(HelixRef_t));
                 void *curB = loadRootLvb(b);
                 if (curB != NULL && HelixObject_SafeRtti(
                                         (const Object *)curB) == fuzzNodeRtti) {
@@ -381,5 +374,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         storeRoot(i, NULL);
         fuzzRootTags[i] = 0U;
     }
+    HelixMutatorThread_ReturnToHost(currentMutatorThread);
     return 0;
 }

@@ -112,7 +112,7 @@ typedef struct YoungSlotCtx {
     HelixLocalStack *oldMarkStack;
     HelixLocalStack *oldMarkYoungStack;
     HelixLocalStack *oldWeakStack;
-    HelixLocalSpanQueue *oldSpanQueue;
+    HelixSpanLocal *oldSpanQueue;
     HelixYoungPlabSet *youngPlabs;
     HelixAllocBuffer *oldPlab;
     HelixAllocBuffer *oldLeafPlab;
@@ -221,7 +221,27 @@ visitObjectPreciseSlotsRange(HelixHeap *heap, Object *obj, uintptr_t rangeStart,
                 if (lastIdx > (size_t)ah->length)
                     lastIdx = (size_t)ah->length;
                 HelixAtomicRef_t *elems = (HelixAtomicRef_t *)elemsStart;
-                for (size_t i = firstIdx; i < lastIdx; i++) {
+                size_t i = firstIdx;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+                for (; i + 16U <= lastIdx; i += 16U) {
+                    uint32_t encs[16];
+                    for (size_t k = 0U; k < 16U; k++) {
+                        encs[k] = atomic_load_explicit(&elems[i + k],
+                                                       memory_order_relaxed);
+                    }
+                    uint32_t mask = HelixSimd_InHeapMask16Compressed(encs);
+                    if (mask != 0U) {
+                        atomic_thread_fence(memory_order_acquire);
+                        while (mask != 0U) {
+                            unsigned lane = HelixSwar_Ctz32(mask);
+                            mask = HelixSwar_ClearLowestBit32(mask);
+                            visitor(heap, (void *)&elems[i + lane], false, obj,
+                                    ctx);
+                        }
+                    }
+                }
+#endif
+                for (; i < lastIdx; i++) {
                     visitor(heap, (void *)&elems[i], false, obj, ctx);
                 }
             }
@@ -788,12 +808,12 @@ HELIX_INTERNAL void helix_resumeOldMarkWorkers(HelixHeap *heap);
 HELIX_INTERNAL void
 helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                      HelixLocalStack *youngStack, HelixLocalStack *oldWeakStack,
-                     HelixLocalSpanQueue *localSpans, bool verifiedObjectStart);
+                     HelixSpanLocal *localSpans, bool verifiedObjectStart);
 HELIX_INTERNAL void helix_workerOldResolveYoungRoots(HelixHeap *heap);
 typedef struct OldMarkRootCtx {
     HelixLocalStack *stack;
     HelixLocalStack *youngStack;
-    HelixLocalSpanQueue *spans;
+    HelixSpanLocal *spans;
 } OldMarkRootCtx;
 HELIX_INTERNAL void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj,
                                               void *ctx);

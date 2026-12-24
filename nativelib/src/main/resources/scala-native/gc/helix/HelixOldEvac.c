@@ -795,7 +795,7 @@ void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     size_t totalCards = heap->taskLimit;
     const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
-    const size_t batch = totalCards >= 262144U ? 4096U : 1024U;
+    const size_t batch = 512U;
     uint8_t *drainCards = heap->oldGroupDrainCards;
     uint8_t *snapCards = heap->oldGroupCardSnapshot;
     uint8_t *deltaSnapCards = heap->oldGroupDeltaSnap;
@@ -820,13 +820,23 @@ void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
             if (rEnd > end) {
                 rEnd = end;
             }
-            // Chez `OLD_LEAF` regions have zero outgoing pointers and zero
-            // card writes in all buffers -> skip without reading card DRAM.
-            if (rIdx < committed &&
-                HelixRegion_HasFlag(&heap->regions[rIdx],
-                                    HELIX_REGION_FLAG_LEAF)) {
-                c = rEnd;
-                continue;
+            // Skip inactive (FREE/RECLAIMING/RESERVED) and Chez `OLD_LEAF`
+            // regions without reading card DRAM (zero outgoing pointers).
+            // Sound because `drainCards`/`snapCards`/`deltaSnapCards` are
+            // frozen Finish-Group-g STW snapshots and `youngGcBlocked == true`:
+            // any region inactive at snapshot time has zero entries in all
+            // three buffers, and any region newly activated for mutator Young
+            // allocation writes only to the active `cardTable`, never to these
+            // three frozen buffers.
+            if (rIdx < committed) {
+                HelixRegion *rr = &heap->regions[rIdx];
+                HelixRegionState rst = (HelixRegionState)atomic_load_explicit(
+                    &rr->state, memory_order_acquire);
+                if (HelixRegion_IsInactiveState(rst) ||
+                    HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_LEAF)) {
+                    c = rEnd;
+                    continue;
+                }
             }
             localCardsScanned += (uint64_t)(rEnd - c);
             while (c < rEnd) {
@@ -1090,7 +1100,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
     HelixWorkQueue_Clear(&heap->oldMarkRawYoungRoots);
     HelixArraySliceQueue_Clear(&heap->oldMarkArraySliceQueue);
-    HelixSpanQueue_Clear(&heap->oldSpanQueue);
+    HelixSpanRingPool_Clear(heap->oldSpanRing);
     HelixWorkQueue_Clear(&heap->satbQueue);
     HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
     HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
@@ -1194,6 +1204,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // pre-TAMS Old references when `delimcc_oneshot` clears `fields[0] = NULL`
     // without a SATB barrier. Unchanged dormant VT stacks are then O(1)
     // zero-byte stamped in Final-Mark STW.
+    HelixVerify_CheckmarkRecordInitRootsSTW(heap);
     HelixRoots_ScanOldMarkRootsSTW(
         heap, /*pinRegions=*/false,
         /*scanSpecials=*/true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
@@ -1292,7 +1303,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
         }
         if (HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) &&
             HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) &&
-            HelixSpanQueue_IsEmpty(&heap->oldSpanQueue) &&
+            HelixSpanRingPool_IsEmpty(heap->oldSpanRing) &&
             HelixArraySliceQueue_IsEmpty(&heap->oldMarkArraySliceQueue) &&
             HelixWorkQueue_IsEmpty(&heap->satbQueue)) {
             break;
@@ -1310,7 +1321,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     helix_waitYoungGcIdle(heap, callerIsMutator);
     if (!HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
         !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
-        !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue) ||
+        !HelixSpanRingPool_IsEmpty(heap->oldSpanRing) ||
         !HelixArraySliceQueue_IsEmpty(&heap->oldMarkArraySliceQueue) ||
         !HelixWorkQueue_IsEmpty(&heap->satbQueue)) {
         bool swDrain = helix_enterUnmanagedForGcWork(callerIsMutator);
@@ -1331,7 +1342,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
             !HelixWorkQueue_IsEmpty(&heap->satbQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
-            !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue) ||
+            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing) ||
             !HelixArraySliceQueue_IsEmpty(&heap->oldMarkArraySliceQueue);
         if (!hasPending) {
             goto final_mark_in_stw;
@@ -1353,7 +1364,7 @@ final_mark_in_stw:;
         size_t finalMarkUnits =
             HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
             HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) +
-            HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) +
+            HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing) +
             HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) +
             HelixWorkQueue_ChunkCount(&heap->satbQueue);
         if (finalMarkUnits >= 4U &&
@@ -1363,6 +1374,7 @@ final_mark_in_stw:;
             atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                                   memory_order_release);
             HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+            HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
             HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK,
                                          finalMarkUnits, false);
         } else {
@@ -1378,6 +1390,7 @@ final_mark_in_stw:;
     heap->stwFinalMarkAllowTracer = true;
     helix_traceLiveVirtualThreadStacksSTW(heap, true);
     heap->stwFinalMarkAllowTracer = false;
+    HelixVerify_CheckmarkFinalMarkSTW(heap);
     GCHooks_markCompleted();
 
     atomic_store_explicit(
@@ -1391,6 +1404,7 @@ final_mark_in_stw:;
     atomic_store_explicit(&heap->oldReclaimedEver, true, memory_order_release);
     atomic_store_explicit(&heap->oldLiveBitmapValid, true,
                           memory_order_release);
+    HelixVerify_PrintRttiHistogramSTW(heap, "Final-Mark");
 
     helix_processOldWeakSlotsAndSpecialsSTW(heap);
 

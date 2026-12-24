@@ -158,6 +158,75 @@ static inline bool HelixSimd_SpanHasPending(const _Atomic(uint64_t) *seenWords,
 #endif
 }
 
+// 12.5% Green Tea span density gate (Go BSD-3-Clause `mgcmark_greenteagc.go`
+// insight): an 8 KiB span holds 1024 granules (~256 typical 32B objects);
+// >= 32 newly marked objects (12.5% density) switches `sweepOldSpan` from
+// sparse per-object `ctzll` lookahead prefetching into sequential dense word-
+// prefetched buffered scanning.
+#define HELIX_SPAN_DENSE_THRESHOLD 32U
+
+static inline uint32_t HelixSimd_SpanPopcount16(const uint64_t diff[16]) {
+#if defined(HELIX_SIMD_NEON)
+    const uint8_t *bytes = (const uint8_t *)diff;
+    uint8x16_t acc0 = vcntq_u8(vld1q_u8(bytes + 0U));
+    uint8x16_t acc1 = vcntq_u8(vld1q_u8(bytes + 16U));
+    acc0 = vaddq_u8(acc0, vcntq_u8(vld1q_u8(bytes + 32U)));
+    acc1 = vaddq_u8(acc1, vcntq_u8(vld1q_u8(bytes + 48U)));
+    acc0 = vaddq_u8(acc0, vcntq_u8(vld1q_u8(bytes + 64U)));
+    acc1 = vaddq_u8(acc1, vcntq_u8(vld1q_u8(bytes + 80U)));
+    acc0 = vaddq_u8(acc0, vcntq_u8(vld1q_u8(bytes + 96U)));
+    acc1 = vaddq_u8(acc1, vcntq_u8(vld1q_u8(bytes + 112U)));
+    // Each lane of acc0/acc1 is <= 32, so acc0 + acc1 <= 64 (no uint8
+    // overflow); horizontal widen-sum `vaddlvq_u8` returns exact bit count
+    // (<= 1024).
+    return (uint32_t)vaddlvq_u8(vaddq_u8(acc0, acc1));
+#elif defined(HELIX_SIMD_AVX2)
+    // 4x 256-bit nibble-LUT `vpshufb` + `vpsadbw` (each uint8 lane <= 4 * 8 =
+    // 32 -> zero uint8 overflow).
+    const __m256i lut =
+        _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1,
+                         1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    const __m256i lowMask = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i acc = zero;
+    for (size_t i = 0U; i < 4U; i++) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)&diff[i * 4U]);
+        __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, lowMask));
+        __m256i hi = _mm256_shuffle_epi8(
+            lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), lowMask));
+        acc = _mm256_add_epi8(acc, _mm256_add_epi8(lo, hi));
+    }
+    __m256i sad = _mm256_sad_epu8(acc, zero);
+    __m128i lo128 = _mm256_castsi256_si128(sad);
+    __m128i hi128 = _mm256_extracti128_si256(sad, 1);
+    __m128i sum128 = _mm_add_epi64(lo128, hi128);
+    uint64_t total = (uint64_t)_mm_cvtsi128_si64(sum128) +
+                     (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(sum128, 8));
+    return (uint32_t)total;
+#elif !defined(HELIX_SIMD_TSAN) && defined(__POPCNT__)
+    uint32_t total = 0U;
+    for (size_t i = 0U; i < 16U; i++) {
+        total += (uint32_t)__builtin_popcountll(diff[i]);
+    }
+    return total;
+#else
+    uint32_t total = 0U;
+#if defined(__clang__)
+    // Prevent Clang SSSE3 half-unrolled pshufb codegen bloat (~101 insns on
+    // x86-64-v2 / x86_64 macOS without POPCNT/AVX2).
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (size_t i = 0U; i < 16U; i++) {
+        total += (uint32_t)HelixSwar_Popcount64(diff[i]);
+    }
+    return total;
+#endif
+}
+
+static inline bool HelixSimd_IsSpanDense16(const uint64_t diff[16]) {
+    return HelixSimd_SpanPopcount16(diff) >= HELIX_SPAN_DENSE_THRESHOLD;
+}
+
 // 4-wide reference slot filter: returns a 4-bit mask where bit `k` is 1 iff
 // `vals[k] != 0 && (vals[k] - heapBase) < heapSize`. Assumes `heapBase > 0`.
 static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
@@ -247,6 +316,97 @@ static inline uint32_t HelixSimd_InHeapMask4Compressed(const uint32_t vals[4]) {
         mask |= 8U;
     return mask;
 #endif
+}
+
+// 16-wide full 64B cache-line 32-bit compressed reference FilterNil:
+// returns a 16-bit mask where bit `k` is 1 iff `vals[k]` is an in-heap non-null
+// compressed reference (`HELIX_COMPRESSED_HEAP_MIN_ENC <= vals[k] <
+// HELIX_COMPRESSED_STATIC_TAG`). Processes 16 compressed refs (64 bytes) per
+// cycle group:
+//   - ARM64 NEON: 4 x uint32x4_t loads + zero-hit early exit (`vmaxvq_u32`) +
+//     `vuzp1q_u16` narrowing bitmask extraction (0 cross-bank GPR transfers on
+//     empty lines).
+//   - x86_64 AVX2: 2 x __m256i loads + signed-biased `vpcmpgtd` + `vmovmskps`.
+//   - x86_64 SSE2 / portable SWAR / TSan: exact 16-bit bitmask fallback.
+static inline uint32_t
+HelixSimd_InHeapMask16Compressed(const uint32_t vals[16]) {
+    const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+    const uint32_t limit =
+        HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+#if defined(HELIX_SIMD_NEON)
+    uint32x4_t v0 = vld1q_u32(vals + 0U);
+    uint32x4_t v1 = vld1q_u32(vals + 4U);
+    uint32x4_t v2 = vld1q_u32(vals + 8U);
+    uint32x4_t v3 = vld1q_u32(vals + 12U);
+    uint32x4_t base = vdupq_n_u32(minEnc);
+    uint32x4_t lim = vdupq_n_u32(limit);
+    uint32x4_t m0 = vcltq_u32(vsubq_u32(v0, base), lim);
+    uint32x4_t m1 = vcltq_u32(vsubq_u32(v1, base), lim);
+    uint32x4_t m2 = vcltq_u32(vsubq_u32(v2, base), lim);
+    uint32x4_t m3 = vcltq_u32(vsubq_u32(v3, base), lim);
+    uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+    if (vmaxvq_u32(any) == 0U) {
+        return 0U;
+    }
+    static const uint16_t kBits07[8] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    static const uint16_t kBits8F[8] = {256U,  512U,  1024U,  2048U,
+                                        4096U, 8192U, 16384U, 32768U};
+    uint16x8_t p07 =
+        vuzp1q_u16(vreinterpretq_u16_u32(m0), vreinterpretq_u16_u32(m1));
+    uint16x8_t p8F =
+        vuzp1q_u16(vreinterpretq_u16_u32(m2), vreinterpretq_u16_u32(m3));
+    uint16x8_t bits = vorrq_u16(vandq_u16(p07, vld1q_u16(kBits07)),
+                                vandq_u16(p8F, vld1q_u16(kBits8F)));
+    return (uint32_t)vaddvq_u16(bits);
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(vals + 0U));
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(vals + 8U));
+    const uint32_t signBit = 0x80000000U;
+    __m256i base = _mm256_set1_epi32((int)minEnc);
+    __m256i signV = _mm256_set1_epi32((int)signBit);
+    __m256i limV = _mm256_set1_epi32((int)(limit ^ signBit));
+    __m256i c0 = _mm256_cmpgt_epi32(
+        limV, _mm256_xor_si256(_mm256_sub_epi32(v0, base), signV));
+    __m256i c1 = _mm256_cmpgt_epi32(
+        limV, _mm256_xor_si256(_mm256_sub_epi32(v1, base), signV));
+    uint32_t m0 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(c0));
+    uint32_t m1 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(c1));
+    return m0 | (m1 << 8);
+#elif defined(HELIX_SIMD_SSE2)
+    (void)minEnc;
+    (void)limit;
+    uint32_t m0 = HelixSimd_InHeapMask4Compressed(vals + 0U);
+    uint32_t m1 = HelixSimd_InHeapMask4Compressed(vals + 4U);
+    uint32_t m2 = HelixSimd_InHeapMask4Compressed(vals + 8U);
+    uint32_t m3 = HelixSimd_InHeapMask4Compressed(vals + 12U);
+    return m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+#else
+    uint32_t mask = 0U;
+    for (uint32_t k = 0U; k < 16U; k++) {
+        if ((vals[k] - minEnc) < limit) {
+            mask |= (1U << k);
+        }
+    }
+    return mask;
+#endif
+}
+
+// Compact FilterNil + branchless decode of 16 compressed refs (one 64B cache
+// line) into caller-provided `outPtrs` / `outSlotIndices`, returning the count
+// of non-null in-heap references extracted (0..16).
+static inline size_t HelixSimd_FilterHeapRefs16Compressed(
+    const uint32_t vals[16], uintptr_t heapDecodeBase, uint32_t shift,
+    uintptr_t *outPtrs, size_t *outSlotIndices, size_t baseSlotIdx) {
+    uint32_t mask = HelixSimd_InHeapMask16Compressed(vals);
+    size_t n = 0U;
+    while (mask != 0U) {
+        unsigned k = HelixSwar_Ctz32(mask);
+        mask = HelixSwar_ClearLowestBit32(mask);
+        outPtrs[n] = heapDecodeBase + ((uintptr_t)vals[k] << shift);
+        outSlotIndices[n] = baseSlotIdx + (size_t)k;
+        n++;
+    }
+    return n;
 }
 
 // 8-wide full cache-line (64-byte) conservative stack/slot filter: returns an

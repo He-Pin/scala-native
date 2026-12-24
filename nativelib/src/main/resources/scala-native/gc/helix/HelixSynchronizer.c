@@ -693,6 +693,15 @@ static _Atomic(uint32_t) g_helixResumeEpoch = 0U;
 static _Atomic(uint32_t) g_helixResumeWaiters = 0U;
 #endif
 
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
+    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
+// Serialized by `synchronizerLock` (single active STW coordinator at a time).
+_Alignas(HELIX_CACHE_LINE_SIZE) static _Atomic(uint32_t) g_helixTtspEpoch = 0U;
+static _Atomic(uint32_t) g_helixTtspWaiters = 0U;
+_Static_assert(sizeof(g_helixTtspEpoch) == sizeof(uint32_t),
+               "futex/os_sync TTSP epoch must be exact 32-bit");
+#endif
+
 static void waitForResumption(MutatorThread *selfThread) {
 #ifdef _WIN32
     if (WAIT_OBJECT_0 != WaitForSingleObject(selfThread->wakeupEvent, INFINITE))
@@ -901,6 +910,8 @@ static void afterForkChild(void) {
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 #if defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_helixTtspWaiters, 0U, memory_order_relaxed);
+    atomic_store_explicit(&g_helixTtspEpoch, 0U, memory_order_relaxed);
 #endif
     if (scalanative_GC_yieldpoint_trap != NULL)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
@@ -998,9 +1009,40 @@ void HelixSynchronizer_Init(void) {
 //   10.0 ms; use `nanosleep(10 us)` instead.
 #define HELIX_STW_RESUME_SPIN_ITERS 512U
 #define HELIX_STW_POLL_SPIN_SMALL_NS 40000ULL
-#define HELIX_STW_POLL_SPIN_NS 300000ULL
+#define HELIX_STW_POLL_SPIN_NS 250000ULL
 #define HELIX_STW_POLL_SPIN_MAX_ITERS 65536U
 #define HELIX_STW_BACKOFF_SLEEP_NS 10000L
+#define HELIX_STW_TTSP_WAIT_TIMEOUT_NS 50000ULL
+
+void HelixSynchronizer_NotifyMutatorSafepoint(void) {
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
+    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
+    // Dekker fence: pair with coordinator's `store(g_helixTtspWaiters=1,
+    // seq_cst)` + `fence(seq_cst)` -> `IsAtSafepoint` scan so no stopping
+    // mutator can miss waking a parked coordinator. Only invoked when
+    // `ttspActive == true`.
+    atomic_thread_fence(memory_order_seq_cst);
+    if (UNLIKELY(atomic_load_explicit(&g_helixTtspWaiters,
+                                      memory_order_seq_cst) != 0U)) {
+        atomic_fetch_add_explicit(&g_helixTtspEpoch, 1U, memory_order_seq_cst);
+#if defined(__linux__)
+        int savedErrno = errno;
+        (void)syscall(SYS_futex, &g_helixTtspEpoch, FUTEX_WAKE_PRIVATE, INT_MAX,
+                      NULL, NULL, 0);
+        errno = savedErrno;
+#elif defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+        if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4,
+                                watchOS 10.4, *)) {
+            int savedErrno = errno;
+            (void)os_sync_wake_by_address_all((void *)&g_helixTtspEpoch,
+                                              sizeof(uint32_t),
+                                              OS_SYNC_WAKE_BY_ADDRESS_NONE);
+            errno = savedErrno;
+        }
+#endif
+    }
+#endif
+}
 
 static inline void helixStwShortBackoff(uint32_t yieldCount) {
 #if defined(__APPLE__)
@@ -1059,6 +1101,9 @@ NOINLINE void Synchronizer_yield(void) {
     if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
         GC_MutatorThreadState_Unmanaged) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    } else if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                             memory_order_relaxed))) {
+        HelixSynchronizer_NotifyMutatorSafepoint();
     }
     atomic_thread_fence(memory_order_seq_cst);
 
@@ -1243,7 +1288,74 @@ static void acquireCommonLocked(bool callerIsMutator)
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__APPLE__)
             unblockTrapSignals();
 #endif
+#if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&                            \
+    (defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT))
+            {
+                bool didEventWait = false;
+#if defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+                bool canEventWait = false;
+                if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4,
+                                        watchOS 10.4, *)) {
+                    canEventWait = true;
+                }
+#else
+                const bool canEventWait = true;
+#endif
+                if (canEventWait) {
+                    uint32_t ttspEpoch = atomic_load_explicit(
+                        &g_helixTtspEpoch, memory_order_seq_cst);
+                    atomic_store_explicit(&g_helixTtspWaiters, 1U,
+                                          memory_order_seq_cst);
+                    // Full StoreLoad barrier ordering `g_helixTtspWaiters = 1`
+                    // before `IsAtSafepoint` acquire loads (Dekker pair with
+                    // `HelixSynchronizer_NotifyMutatorSafepoint`).
+                    atomic_thread_fence(memory_order_seq_cst);
+                    int stillActive = 0;
+                    HelixMutatorThreads_ForEach(it) {
+                        if (it != self &&
+                            !HelixMutatorThread_IsAtSafepoint(it)) {
+                            stillActive++;
+                        }
+                    }
+                    if (stillActive == 0) {
+                        atomic_store_explicit(&g_helixTtspWaiters, 0U,
+                                              memory_order_relaxed);
+                        activeThreads = 0;
+                        break;
+                    }
+#if defined(__linux__)
+                    struct timespec ts = {0,
+                                          (long)HELIX_STW_TTSP_WAIT_TIMEOUT_NS};
+                    int savedErrno = errno;
+                    (void)syscall(SYS_futex, &g_helixTtspEpoch,
+                                  FUTEX_WAIT_PRIVATE, ttspEpoch, &ts, NULL, 0);
+                    errno = savedErrno;
+                    didEventWait = true;
+#elif defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
+                    if (__builtin_available(macOS 14.4, iOS 17.4, tvOS 17.4,
+                                            watchOS 10.4, *)) {
+                        int savedErrno = errno;
+                        (void)os_sync_wait_on_address_with_timeout(
+                            (void *)&g_helixTtspEpoch, (uint64_t)ttspEpoch,
+                            sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                            OS_CLOCK_MACH_ABSOLUTE_TIME,
+                            HELIX_STW_TTSP_WAIT_TIMEOUT_NS);
+                        errno = savedErrno;
+                        didEventWait = true;
+                    }
+#endif
+                    atomic_store_explicit(&g_helixTtspWaiters, 0U,
+                                          memory_order_relaxed);
+                }
+                if (didEventWait) {
+                    pollYields++;
+                } else {
+                    helixStwShortBackoff(pollYields++);
+                }
+            }
+#else
             helixStwShortBackoff(pollYields++);
+#endif
         }
     } while (activeThreads > 0);
     atomic_store_explicit(&HelixSynchronizer_ttspActive, false,
@@ -1483,6 +1595,7 @@ void HelixSynchronizer_Init(void) {
 }
 
 NOINLINE void Synchronizer_yield(void) {}
+void HelixSynchronizer_NotifyMutatorSafepoint(void) {}
 
 bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_lock(&synchronizerLock);

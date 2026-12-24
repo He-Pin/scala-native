@@ -123,11 +123,9 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
-static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
-                                  Object *owner, void *rawCtx) {
-    (void)owner;
-    YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
-    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
+                                         bool isWide, uintptr_t val,
+                                         YoungSlotCtx *ctx) {
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
 
@@ -285,6 +283,79 @@ static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
     }
 }
 
+static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
+                                  Object *owner, void *rawCtx) {
+    (void)owner;
+    YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+    youngVisitSlotWithVal(heap, slot, isWide, val, ctx);
+}
+
+// 16-slot (64B cache-line) NEON/AVX2 FilterNil -> `ptrBuf[64]` array scanner
+// for Young GC Step 2 large/bisected `Object[]` evacuation.
+static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
+                                        size_t startIdx, size_t endIdx,
+                                        YoungSlotCtx *sctx,
+                                        HelixLocalStack *local,
+                                        bool isParallel) {
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
+    const uintptr_t heapDecodeBase = scalanative_GC_helix_heap_decode_base;
+    uintptr_t ptrBuf[64];
+    size_t idxBuf[64];
+    size_t bufCount = 0U;
+    size_t i = startIdx;
+    size_t iter16 = 0U;
+    for (; i + 16U <= endIdx; i += 16U) {
+        uint32_t encs[16];
+        for (size_t k = 0U; k < 16U; k++) {
+            encs[k] = atomic_load_explicit(&elems[i + k], memory_order_relaxed);
+        }
+        size_t added = HelixSimd_FilterHeapRefs16Compressed(
+            encs, heapDecodeBase, HELIX_COMPRESSED_SHIFT, ptrBuf + bufCount,
+            idxBuf + bufCount, i);
+        if (added > 0U) {
+            atomic_thread_fence(memory_order_acquire);
+            bufCount += added;
+        }
+        if (bufCount >= 48U) {
+            for (size_t j = 0U; j < bufCount; j++) {
+                if (j + 4U < bufCount) {
+                    HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 4U]);
+                }
+                youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
+                                      ptrBuf[j], sctx);
+            }
+            bufCount = 0U;
+        }
+        if (isParallel && UNLIKELY((++iter16 & 15U) == 0U)) {
+            HelixLocalStack_ShareHalf(local);
+        }
+    }
+    if (bufCount > 0U) {
+        for (size_t j = 0U; j < bufCount; j++) {
+            youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
+                                  ptrBuf[j], sctx);
+        }
+    }
+    for (; i < endIdx; i++) {
+        uint32_t enc = atomic_load_explicit(&elems[i], memory_order_acquire);
+        if (HelixCompressed_IsHeapEnc(enc)) {
+            youngVisitSlotWithVal(heap, (void *)&elems[i], false,
+                                  HelixCompressed_DecodeHeap(enc), sctx);
+        }
+    }
+#else
+    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
+    for (size_t ei = startIdx; ei < endIdx; ei++) {
+        youngVisitSlot(heap, (void *)&elems[ei], false, (Object *)ah, sctx);
+        if (isParallel && UNLIKELY((ei & 255U) == 255U)) {
+            HelixLocalStack_ShareHalf(local);
+        }
+    }
+#endif
+}
+
 typedef struct HelixDeferredCardRange {
     size_t start;
     size_t end;
@@ -337,8 +408,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack_Init(&coOldYoungStack, &heap->oldMarkYoungQueue);
     HelixLocalStack coOldWeakStack;
     HelixLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
-    HelixLocalSpanQueue coOldSpans;
-    HelixLocalSpanQueue_Init(&coOldSpans, &heap->oldSpanQueue);
+    HelixSpanLocal coOldSpans;
+    HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
     HelixYoungWorkerStats stats = {0, 0};
     HelixYoungPlabSet *youngPlabs = helixWorkerYoungPlabs();
     HelixAllocBuffer *oldPlab = &(*helixWorkerOldPlab());
@@ -870,15 +941,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     };
                     HelixArraySliceQueue_Push(&heap->youngEvacArraySliceQueue,
                                               rem);
-                    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
-                    for (size_t ei = 0U; ei < HELIX_ARRAY_SLICE_THRESHOLD;
-                         ei++) {
-                        youngVisitSlot(heap, (void *)&elems[ei], false, obj,
-                                       &sctx);
-                        if (UNLIKELY((ei & 255U) == 255U)) {
-                            HelixLocalStack_ShareHalf(&local);
-                        }
-                    }
+                    youngVisitArrayRange(heap, ah, 0U,
+                                         HELIX_ARRAY_SLICE_THRESHOLD, &sctx,
+                                         &local, true);
                     HelixLocalStack_ShareHalf(&local);
                     continue;
                 }
@@ -953,13 +1018,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
             };
-            HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
-            for (uint32_t ei = ySlice.startIdx; ei < ySlice.endIdx; ei++) {
-                youngVisitSlot(heap, (void *)&elems[ei], false, arrObj, &sctx);
-                if (isParallel && UNLIKELY((ei & 255U) == 255U)) {
-                    HelixLocalStack_ShareHalf(&local);
-                }
-            }
+            youngVisitArrayRange(heap, ah, (size_t)ySlice.startIdx,
+                                 (size_t)ySlice.endIdx, &sctx, &local,
+                                 isParallel);
             if (isParallel) {
                 HelixLocalStack_ShareHalf(&local);
             }
@@ -1113,7 +1174,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack_Flush(&coOldStack);
     HelixLocalStack_Flush(&coOldYoungStack);
     HelixLocalStack_Flush(&coOldWeakStack);
-    HelixLocalSpanQueue_Flush(&coOldSpans);
+    HelixSpanLocal_Flush(&coOldSpans);
     if (stats.copiedBytes > 0) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
                                   stats.copiedBytes, memory_order_relaxed);
@@ -1169,7 +1230,7 @@ typedef struct SatbDyingCSetBridgeCtx {
     HelixLocalStack *remainStack;
     HelixWorkChunk **cleanYoungList;
     HelixLocalStack *weakStack;
-    HelixLocalSpanQueue *spans;
+    HelixSpanLocal *spans;
     Object *inlineBuf[512];
     Object **bridgeItems;
     size_t bridgeCount;
@@ -1182,7 +1243,7 @@ static inline void
 satbBridgeInit(SatbDyingCSetBridgeCtx *bctx, HelixLocalStack *oldStack,
                HelixLocalStack *youngStack, HelixLocalStack *remainStack,
                HelixWorkChunk **cleanYoungList, HelixLocalStack *weakStack,
-               HelixLocalSpanQueue *spans, uint32_t committed, bool isSTW) {
+               HelixSpanLocal *spans, uint32_t committed, bool isSTW) {
     bctx->oldStack = oldStack;
     bctx->youngStack = youngStack;
     bctx->remainStack = remainStack;
@@ -1424,11 +1485,11 @@ static void rewriteOldQueueForYoungCSetSTW(
         HelixLocalStack_Init(&fwdYoungStack, forwardedYoungDest);
     }
     HelixLocalStack bridgeWeakStack;
-    HelixLocalSpanQueue bridgeSpans;
+    HelixSpanLocal bridgeSpans;
     SatbDyingCSetBridgeCtx bctx;
     if (drainDyingCSetForSatb) {
         HelixLocalStack_Init(&bridgeWeakStack, &heap->oldWeakRefQueue);
-        HelixLocalSpanQueue_Init(&bridgeSpans, &heap->oldSpanQueue);
+        HelixSpanLocal_Init(&bridgeSpans, heap->oldSpanRing);
         satbBridgeInit(&bctx, separateOld ? &fwdOldStack : &keepStack,
                        separateYoung ? &fwdYoungStack : &keepStack, NULL, NULL,
                        &bridgeWeakStack, &bridgeSpans, committed, true);
@@ -1537,7 +1598,7 @@ static void rewriteOldQueueForYoungCSetSTW(
         }
         satbBridgeDestroy(&bctx);
         HelixLocalStack_Flush(&bridgeWeakStack);
-        HelixLocalSpanQueue_Flush(&bridgeSpans);
+        HelixSpanLocal_Flush(&bridgeSpans);
     }
 
     HelixLocalStack_Flush(&keepStack);
@@ -1579,12 +1640,12 @@ static void preRewriteOldQueueOutsideSTW(
     }
     HelixLocalStack bridgeYoungStack;
     HelixLocalStack bridgeWeakStack;
-    HelixLocalSpanQueue bridgeSpans;
+    HelixSpanLocal bridgeSpans;
     SatbDyingCSetBridgeCtx bctx;
     if (drainDyingCSetForSatb) {
         HelixLocalStack_Init(&bridgeYoungStack, &heap->oldMarkYoungQueue);
         HelixLocalStack_Init(&bridgeWeakStack, &heap->oldWeakRefQueue);
-        HelixLocalSpanQueue_Init(&bridgeSpans, &heap->oldSpanQueue);
+        HelixSpanLocal_Init(&bridgeSpans, heap->oldSpanRing);
         satbBridgeInit(&bctx, separateOld ? &fwdOldStack : &remainStack,
                        &bridgeYoungStack, &remainStack, cleanYoungList,
                        &bridgeWeakStack, &bridgeSpans, committed, false);
@@ -1691,7 +1752,7 @@ static void preRewriteOldQueueOutsideSTW(
         satbBridgeDestroy(&bctx);
         HelixLocalStack_Flush(&bridgeYoungStack);
         HelixLocalStack_Flush(&bridgeWeakStack);
-        HelixLocalSpanQueue_Flush(&bridgeSpans);
+        HelixSpanLocal_Flush(&bridgeSpans);
     }
 
     HelixLocalStack_Flush(&remainStack);
@@ -1748,8 +1809,8 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
     HelixLocalStack_Init(&coOldYoungStack, &heap->oldMarkYoungQueue);
     HelixLocalStack coOldWeakStack;
     HelixLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
-    HelixLocalSpanQueue coOldSpans;
-    HelixLocalSpanQueue_Init(&coOldSpans, &heap->oldSpanQueue);
+    HelixSpanLocal coOldSpans;
+    HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
     HelixYoungWorkerStats stats = {0, 0};
     HelixYoungPlabSet localYoungPlabs;
     for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
@@ -1863,7 +1924,7 @@ finish_assist_batch:
     HelixLocalStack_Flush(&coOldStack);
     HelixLocalStack_Flush(&coOldYoungStack);
     HelixLocalStack_Flush(&coOldWeakStack);
-    HelixLocalSpanQueue_Flush(&coOldSpans);
+    HelixSpanLocal_Flush(&coOldSpans);
     if (stats.copiedBytes > 0ULL) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
                                   stats.copiedBytes, memory_order_relaxed);

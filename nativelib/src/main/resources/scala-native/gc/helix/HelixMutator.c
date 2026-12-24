@@ -598,6 +598,10 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
         atomic_store_explicit(&self->stackTop, top, memory_order_release);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                               memory_order_release);
+        if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                          memory_order_relaxed))) {
+            HelixSynchronizer_NotifyMutatorSafepoint();
+        }
     } else {
         atomic_store_explicit(&self->stackTop, 0, memory_order_relaxed);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Managed,
@@ -616,6 +620,10 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_NotifyMutatorSafepoint();
+    }
 }
 
 void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
@@ -626,6 +634,10 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
     atomic_store_explicit(&self->inHost, true, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_NotifyMutatorSafepoint();
+    }
 }
 
 void HelixMutatorThread_SetThreadInfo(MutatorThread *self, ThreadInfo *info) {

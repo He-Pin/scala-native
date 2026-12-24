@@ -279,6 +279,7 @@ def summarize_dir(out_dir: Path) -> dict:
 def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
     print("\n================ BENCHMARK GATE VERDICT ================")
     passed = True
+    checkmark_exempt = os.environ.get("GC_HELIX_CHECKMARK", "") in ("1", "true", "TRUE", "yes") or os.environ.get("GC_HELIX_VERIFY", "") in ("1", "true", "TRUE", "yes")
     if "sjsonnet" in cur:
         c = cur["sjsonnet"]
         p = prev.get("sjsonnet", {})
@@ -291,7 +292,7 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
             f"  sjsonnet | geomean={gm_c} (prev={gm_p}) | STWmax={stw_c:.3f}ms (prev={stw_p}) | "
             f"full={full_c} | failures={c.get('suite_failures', 0) + c.get('ladder_failures', 0)}"
         )
-        if c.get("any_anomaly") or stw_c > max_stw_ms or full_c > 0:
+        if c.get("any_anomaly") or (not checkmark_exempt and stw_c > max_stw_ms) or full_c > 0:
             passed = False
         if c.get("ladder_tiers", 0) > 0 and c.get("ladder_ok_tiers", 0) == 0:
             print("    ! sjsonnet ladder had 0 passing tiers")
@@ -317,7 +318,7 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
         if c["tiers"] > 0 and (
             c["failed_tiers"]
             or c["errors"] > 0
-            or c["max_stw_ms"] > max_stw_ms
+            or (not checkmark_exempt and c["max_stw_ms"] > max_stw_ms)
             or c["full_gc"] > 0
             or c["warnings"] > 0
         ):
@@ -333,16 +334,19 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
             f"scalafmt STWmax={c['scalafmt_max_stw_ms']:.3f}ms (prev={p.get('scalafmt_max_stw_ms')}) | "
             f"any_anomaly={c['any_anomaly']}"
         )
-        if c["any_anomaly"] or c["grpc_max_stw_ms"] > max_stw_ms or c["scalafmt_max_stw_ms"] > max_stw_ms:
+        if c["any_anomaly"] or (
+            not checkmark_exempt
+            and (c["grpc_max_stw_ms"] > max_stw_ms or c["scalafmt_max_stw_ms"] > max_stw_ms)
+        ):
             passed = False
 
     if "fuzz" in cur:
         c = cur["fuzz"]
         print(
             f"  fuzz     | seed={c['seed']} trials={c['trials']} failed={c['failed_trials']} | "
-            f"STWmax={c['max_stw_ms']:.3f}ms"
+            f"STWmax={c['max_stw_ms']:.3f}ms{' (checkmark-exempt)' if checkmark_exempt else ''}"
         )
-        if c["trials"] == 0 or c["failed_trials"] > 0 or c["max_stw_ms"] > max_stw_ms:
+        if c["trials"] == 0 or c["failed_trials"] > 0 or (not checkmark_exempt and c["max_stw_ms"] > max_stw_ms):
             passed = False
 
     if "actor_vt" in cur:
@@ -367,7 +371,7 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
             passed = False
         if h_total > 0 and (
             c["failed_tiers"]
-            or c["max_stw_ms"] > max_stw_ms
+            or (not checkmark_exempt and c["max_stw_ms"] > max_stw_ms)
             or c["full_gc"] > 0
             or c["warnings"] > 0
             or c["any_anomaly"]
@@ -376,7 +380,8 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
         if h_total == 0 and c_failed:
             passed = False
 
-    print(f"  GATE VERDICT (STW <= {max_stw_ms:g}ms, 0 Full GC, 0 errors): {'PASS' if passed else 'FAIL'}")
+    stw_label = "exempt (CHECKMARK/VERIFY)" if checkmark_exempt else f"<= {max_stw_ms:g}ms"
+    print(f"  GATE VERDICT (STW {stw_label}, 0 Full GC, 0 errors): {'PASS' if passed else 'FAIL'}")
     print("========================================================")
     return passed
 
@@ -441,13 +446,17 @@ def main() -> int:
 
     env = os.environ.copy()
     env["TMPDIR"] = str(TMP_DIR)
+    enable_checkmark = env.get("GC_HELIX_CHECKMARK", "") in ("1", "true", "TRUE", "yes")
+    enable_verify = env.get("GC_HELIX_VERIFY", "") in ("1", "true", "TRUE", "yes")
+    stw_exempt = enable_checkmark or enable_verify
+    suite_stw_ms = 60000.0 if stw_exempt else args.max_stw_ms
 
     rcs = {}
     if "sjsonnet" in suites:
         cmd = [
             sys.executable,
             str(SUITES_DIR / "sjsonnet.py"),
-            "--max-stw-ms", str(args.max_stw_ms),
+            "--max-stw-ms", str(suite_stw_ms),
             "--fail-on-anomaly",
             "--out", str(out_dir / "sjsonnet.json"),
         ]
@@ -468,7 +477,7 @@ def main() -> int:
             sys.executable,
             str(SUITES_DIR / "http4s_doubling.py"),
             "--gc", args.http4s_gc,
-            "--max-stw-ms", str(args.max_stw_ms),
+            "--max-stw-ms", str(suite_stw_ms),
             "--fail-on-anomaly",
             "--out", str(out_dir / "http4s.json"),
         ]
@@ -492,7 +501,7 @@ def main() -> int:
             sys.executable,
             str(SUITES_DIR / "stress.py"),
             "--scenes", ",".join(stress_scenes),
-            "--max-stw-ms", str(args.max_stw_ms),
+            "--max-stw-ms", str(suite_stw_ms),
             "--out", str(out_dir / "stress.json"),
         ]
         if args.preset == "quick":
@@ -508,6 +517,10 @@ def main() -> int:
             "--max-stw-ms", str(args.max_stw_ms),
             "--out", str(out_dir / "fuzz.json"),
         ]
+        if enable_checkmark:
+            cmd.append("--checkmark")
+        if enable_verify:
+            cmd.append("--verify")
         rcs["fuzz"] = run_step("fuzz", cmd, out_dir / "fuzz.log", env, args.step_timeout_sec)
 
     if "actor_vt" in suites:
@@ -515,7 +528,7 @@ def main() -> int:
             sys.executable,
             str(SUITES_DIR / "actor_vt.py"),
             "--gc", args.actor_vt_gc,
-            "--max-stw-ms", str(args.max_stw_ms),
+            "--max-stw-ms", str(suite_stw_ms),
             "--fail-on-anomaly",
             "--out", str(out_dir / "actor_vt.json"),
         ]

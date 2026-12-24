@@ -514,7 +514,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixWorkQueue_Clear(&heap->oldMarkRawYoungRoots);
     HelixArraySliceQueue_Clear(&heap->oldMarkArraySliceQueue);
     HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
-    HelixSpanQueue_Clear(&heap->oldSpanQueue);
+    HelixSpanRingPool_Clear(heap->oldSpanRing);
     HelixWorkQueue_Clear(&heap->satbQueue);
     HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
     HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
@@ -597,6 +597,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // empty-region reclamation and compaction inspect `r->liveBytes`).
     HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES,
                               committed, /*useChasingThreads=*/true);
+    HelixVerify_PrintRttiHistogramSTW(heap, "Full-STW");
 
     // Reclaim dead humongous & completely empty regions immediately.
     uint32_t reclaimed = 0;
@@ -1062,13 +1063,35 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                     size_t startC = HelixHeap_CardIndex(heap, base);
                     memset(&heap->cardTable[startC], 1, usedCards);
                 }
-            } else if (st == HELIX_REGION_HUMONGOUS_START ||
-                       st == HELIX_REGION_HUMONGOUS_CONT) {
+            } else if (st == HELIX_REGION_HUMONGOUS_START) {
                 uintptr_t base =
                     HelixRegion_Base(heap->heapBase, heap->regionShift, i);
-                size_t startC = HelixHeap_CardIndex(heap, base);
-                size_t cardsPerR = heap->regionSize >> HELIX_CARD_SHIFT;
-                memset(&heap->cardTable[startC], 1, cardsPerR);
+                if (atomic_load_explicit(&r->top, memory_order_acquire) >
+                        base &&
+                    HelixBitmap_Test(&heap->allocBitmap,
+                                     HelixHeap_GranuleIndex(heap, base))) {
+                    Object *hObj = (Object *)base;
+                    uintptr_t hh = HelixObject_LoadHeaderAcquire(hObj);
+                    if (hh != 0U && !HelixObject_IsForwardedWord(hh) &&
+                        !HelixObject_IsPointerFree(
+                            HelixObject_RttiFromHeader(hh))) {
+                        size_t hBytes = HelixObject_SizeFromHeader(hObj, hh);
+                        size_t usedCards =
+                            (hBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+                        size_t maxSpanCards =
+                            ((size_t)(r->humongousSpan > 0U ? r->humongousSpan
+                                                            : 1U) *
+                             heap->regionSize) >>
+                            HELIX_CARD_SHIFT;
+                        if (usedCards > maxSpanCards) {
+                            usedCards = maxSpanCards;
+                        }
+                        if (usedCards > 0U) {
+                            size_t startC = HelixHeap_CardIndex(heap, base);
+                            memset(&heap->cardTable[startC], 1, usedCards);
+                        }
+                    }
+                }
             }
         }
     }

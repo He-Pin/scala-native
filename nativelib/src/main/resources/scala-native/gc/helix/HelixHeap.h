@@ -414,7 +414,6 @@ typedef struct HelixHeap {
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkYoungQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldMarkRawYoungRoots;
-    _Alignas(HELIX_CACHE_LINE_SIZE) HelixSpanQueue oldSpanQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue satbQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue youngWeakRefQueue;
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixWorkQueue oldWeakRefQueue;
@@ -426,9 +425,11 @@ typedef struct HelixHeap {
     // card/CRDT sweep phases (`workerYoungEvac` Step 1 & `workerOldBuildRSet`).
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixFjPool fjPool;
     // Lazily allocated NUMA-aware chunk-level Chase-Lev lock-free work-stealing
-    // deque pools (0 bytes for 0-GC CLIs; created on first Young/Old GC).
+    // deque pools and lock-free Green Tea per-worker SPMC span ring pool
+    // (0 bytes for 0-GC CLIs; created on first Young/Old GC).
     HelixChunkDequePool *youngWorkDeque;
     HelixChunkDequePool *oldMarkDeque;
+    HelixSpanRingPool *oldSpanRing;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated evacuation byte counters & free-space estimate
@@ -657,20 +658,30 @@ typedef struct HelixHeap {
     atomic_bool clearSoftReferences;
 
     // Opt-in runtime verification, FIFO region quarantine ring, stress-evac
-    // pacing, and micro-chaos race jitter (`HelixVerify.{h,c}`; zero hot-path
-    // overhead when disabled).
+    // pacing, micro-chaos race jitter, zero-extra-RAM Final-Mark shadow
+    // checkmark verifier, and per-class RTTI heap histogram (`HelixVerify.*`;
+    // zero hot-path overhead when disabled).
     atomic_bool verifyEnabled;
+    atomic_bool checkmarkEnabled;
     atomic_bool stressEvacEnabled;
     atomic_bool raceJitterEnabled;
     atomic_bool quarantineProtNone;
     _Atomic(uint32_t) quarantineCap;
+    _Atomic(uint32_t) histogramTopN;
     uint32_t quarantineHead;
     uint32_t quarantineCount;
     uint32_t quarantineProtMask;
     uint32_t quarantineRing[HELIX_QUARANTINE_MAX_CAP];
     atomic_uint_fast64_t verifyPasses;
+    atomic_uint_fast64_t checkmarkPasses;
+    atomic_uint_fast64_t histogramPrints;
     atomic_uint_fast64_t quarantinePoisonedCount;
     atomic_uint_fast64_t racePointsHit;
+    // Independent Init-Old-Mark t=0 root snapshot buffer (allocated & populated
+    // ONLY when `GC_HELIX_CHECKMARK=1` is enabled; zero overhead when off).
+    uintptr_t *checkmarkInitRoots;
+    size_t checkmarkInitRootCount;
+    size_t checkmarkInitRootCap;
 
     // Adaptive memory controller, cgroup v1/v2 awareness, lazy background
     // pre-touch, and GC_HELIX_MODE=none Epsilon state (`HelixMemoryControl.c`).

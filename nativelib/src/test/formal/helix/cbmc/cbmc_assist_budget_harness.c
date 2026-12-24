@@ -52,8 +52,8 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
 }
 void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                           HelixLocalStack *youngStack,
-                          HelixLocalStack *weakStack,
-                          HelixLocalSpanQueue *spans, bool pinConservative) {
+                          HelixLocalStack *weakStack, HelixSpanLocal *spans,
+                          bool pinConservative) {
     (void)heap;
     (void)obj;
     (void)stack;

@@ -53,6 +53,15 @@ void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *ctx);
 
+// Scan ONLY exact live roots strictly inside STW (managed TLS GC slots of
+// non-host mutator threads, wide+compressed `customRoots`, and `GCHooks`
+// dynamic roots) without conservatively scanning OS thread stacks or saved
+// registers. Used by Final-Mark Shadow Checkmark (`GC_HELIX_CHECKMARK=1`)
+// alongside the Init-Old-Mark t=0 stack/register snapshot so uninitialized
+// stack residue below Init-Old-Mark's SP cannot cause false positives.
+void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
+                                  HelixRootObjectCallback onRoot, void *ctx);
+
 // Fused parallel STW root + specialObjects scan for `Init-Young STW` and
 // `Init-Group-g STW` (`onRoot == NULL`): steals mutator stacks, custom roots,
 // and specialObjects batches (with O(1) `youngCleanHandle` VT skipping) across

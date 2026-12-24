@@ -908,7 +908,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_FULL_MARK: {
         if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
             HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) == 0U &&
-            HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) == 0U &&
+            !HelixSpanRingPool_HasWork(heap->oldSpanRing) &&
             HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) == 0U &&
             !HelixChunkDequePool_HasWork(heap->oldMarkDeque) &&
             HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U)
@@ -1442,6 +1442,7 @@ void HelixHeap_RunParallelTask(HelixHeap *heap, HelixWorkerTask task,
         atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                               memory_order_release);
         HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+        HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
     }
     if (task == HELIX_TASK_OLD_BUILD_RSET) {
         HelixFjPool_Reset(&heap->fjPool);

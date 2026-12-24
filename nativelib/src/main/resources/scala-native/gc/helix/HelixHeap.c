@@ -165,6 +165,68 @@ void HelixChunkDequePool_Destroy(HelixChunkDequePool *pool) {
 #endif
 }
 
+HelixSpanRingPool *HelixSpanRingPool_Create(void) {
+    HelixSpanRingPool *pool = NULL;
+#if defined(_WIN32)
+    pool = (HelixSpanRingPool *)_aligned_malloc(sizeof(HelixSpanRingPool),
+                                                HELIX_CACHE_LINE_SIZE);
+#else
+    if (posix_memalign((void **)&pool, HELIX_CACHE_LINE_SIZE,
+                       sizeof(HelixSpanRingPool)) != 0) {
+        pool = NULL;
+    }
+#endif
+    if (pool == NULL) {
+        fprintf(stderr,
+                "Helix GC: failed to allocate Green Tea span ring pool "
+                "(%zu bytes)\n",
+                sizeof(HelixSpanRingPool));
+        _Exit(1);
+    }
+    atomic_init(&pool->spanWorkMask, 0ULL);
+    for (uint32_t d = 0U; d < HELIX_NUMA_MAX_DOMAINS; d++) {
+        atomic_init(&pool->domainMasks[d], 0ULL);
+    }
+    mutex_init(&pool->overflowLock);
+    pool->overflowHead = NULL;
+    pool->overflowTail = NULL;
+    pool->overflowFreeList = NULL;
+    atomic_init(&pool->overflowCount, 0U);
+    pool->overflowFreeChunks = 0U;
+    for (int i = 0; i < HELIX_FJ_MAX_SLOTS; i++) {
+        atomic_init(&pool->slots[i].head, 0ULL);
+        atomic_init(&pool->slots[i].tail, 0ULL);
+        pool->slots[i].p2cRng = 0ULL;
+        for (uint32_t j = 0U; j < HELIX_SPAN_SPMC_CAP; j++) {
+            atomic_init(&pool->slots[i].buf[j], 0U);
+        }
+    }
+    return pool;
+}
+
+void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    HelixSpanOverflowChunk *c = pool->overflowHead;
+    while (c != NULL) {
+        HelixSpanOverflowChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    c = pool->overflowFreeList;
+    while (c != NULL) {
+        HelixSpanOverflowChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+#if defined(_WIN32)
+    _aligned_free(pool);
+#else
+    free(pool);
+#endif
+}
+
 static void helixTagAnonVma(void *addr, size_t len, const char *name) {
 #ifdef __linux__
     if (addr == NULL || len == 0U || name == NULL) {
@@ -473,6 +535,7 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             reserveMetadataOrExit(heap, crdtBytes, "helix-crdt", true);
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
         heap->oldMarkDeque = HelixChunkDequePool_Create();
+        heap->oldSpanRing = HelixSpanRingPool_Create();
 
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
@@ -1049,7 +1112,6 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixWorkQueue_Init(&heap->oldMarkQueue);
     HelixWorkQueue_Init(&heap->oldMarkYoungQueue);
     HelixWorkQueue_Init(&heap->oldMarkRawYoungRoots);
-    HelixSpanQueue_Init(&heap->oldSpanQueue);
     HelixWorkQueue_Init(&heap->satbQueue);
     HelixWorkQueue_Init(&heap->youngWeakRefQueue);
     HelixWorkQueue_Init(&heap->oldWeakRefQueue);
@@ -1059,6 +1121,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixFjPool_Init(&heap->fjPool);
     heap->youngWorkDeque = NULL;
     heap->oldMarkDeque = NULL;
+    heap->oldSpanRing = NULL;
     HelixGroupPlan_Init(&heap->groupPlan);
 
     atomic_init(&heap->promotionRateBps, 0);
@@ -1212,8 +1275,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     HelixArraySliceQueue_Destroy(&heap->youngEvacArraySliceQueue);
     HelixChunkDequePool_Destroy(heap->youngWorkDeque);
     HelixChunkDequePool_Destroy(heap->oldMarkDeque);
+    HelixSpanRingPool_Destroy(heap->oldSpanRing);
     heap->youngWorkDeque = NULL;
     heap->oldMarkDeque = NULL;
+    heap->oldSpanRing = NULL;
     free(heap->freeHotBitmap);
     free(heap->freeColdBitmap);
     free(heap->scannableRegionBitmap);
@@ -1232,6 +1297,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->recycledGaps = NULL;
     heap->recycledGapCount = 0U;
     heap->recycledGapCapacity = 0U;
+    free(heap->checkmarkInitRoots);
+    heap->checkmarkInitRoots = NULL;
+    heap->checkmarkInitRootCount = 0U;
+    heap->checkmarkInitRootCap = 0U;
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
@@ -1274,6 +1343,11 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
+    // Discard parent's Init-Old-Mark checkmark snapshot without calling free()
+    // in the async-signal-safe fork child.
+    heap->checkmarkInitRoots = NULL;
+    heap->checkmarkInitRootCount = 0U;
+    heap->checkmarkInitRootCap = 0U;
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
@@ -1290,7 +1364,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     mutex_init(&heap->oldMarkQueue.lock);
     mutex_init(&heap->oldMarkYoungQueue.lock);
     mutex_init(&heap->oldMarkRawYoungRoots.lock);
-    mutex_init(&heap->oldSpanQueue.lock);
+    HelixSpanRingPool_ResetAfterFork(heap->oldSpanRing);
     mutex_init(&heap->satbQueue.lock);
     mutex_init(&heap->youngWeakRefQueue.lock);
     mutex_init(&heap->oldWeakRefQueue.lock);
@@ -1427,7 +1501,6 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
         HelixArraySliceQueue_ResetAfterFork(&heap->oldMarkArraySliceQueue);
         HelixArraySliceQueue_ResetAfterFork(&heap->youngEvacArraySliceQueue);
-        HelixSpanQueue_Clear(&heap->oldSpanQueue);
         size_t committedSpans = HelixHeap_CommittedSpans(heap);
         if (heap->spanQueueState != NULL && committedSpans > 0) {
             memset((void *)heap->spanQueueState, 0,
@@ -2039,6 +2112,87 @@ bool HelixHeap_HasContiguousFreeRun(HelixHeap *heap, uint32_t span) {
     return HelixHeap_HasContiguousFreeRunEx(heap, span, true);
 }
 
+static NOINLINE void helixZeroHumongousSpanBody(HelixHeap *heap,
+                                                uint32_t runStart,
+                                                uint32_t span, bool anyMuzzy) {
+#if defined(__APPLE__)
+    if (anyMuzzy) {
+        uintptr_t startBase =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, runStart);
+        (void)madvise((void *)startBase, (size_t)span * heap->regionSize,
+                      MADV_FREE_REUSE);
+    }
+#else
+    (void)anyMuzzy;
+#endif
+    const size_t zeroChunkBytes = (size_t)256U << 10;
+    for (uint32_t k = 0; k < span; k++) {
+        HelixRegion *rk = &heap->regions[runStart + k];
+        uintptr_t baseK =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, rk->id);
+        uintptr_t dirtyK =
+            atomic_load_explicit(&rk->dirtyLimit, memory_order_acquire);
+        if (dirtyK > baseK) {
+            size_t zeroBytes = (size_t)(dirtyK - baseK);
+            if (zeroBytes > heap->regionSize) {
+                zeroBytes = heap->regionSize;
+            }
+            for (size_t off = 0U; off < zeroBytes; off += zeroChunkBytes) {
+                size_t len = zeroBytes - off;
+                if (len > zeroChunkBytes) {
+                    len = zeroChunkBytes;
+                }
+                memset((void *)(baseK + off), 0, len);
+            }
+        }
+    }
+}
+
+// Level 2 of the Unmanaged Humongous zeroing stack boundary (mirroring
+// HelixCollector.c `helixEnterMutatorGcBody`): stays live on the stack across
+// the entire zeroing call so `&stackTopMark` lies strictly below Level 1's
+// spilled callee-saved registers and strictly above Level 3's
+// `helixZeroHumongousSpanBody` + `memset` frames (zero concurrent stack
+// read/write race and zero `dirtyK` / `baseK` exposure to STW root scanning).
+static NOINLINE NO_SANITIZE void
+helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
+                               uint32_t runStart, uint32_t span,
+                               bool anyMuzzy) {
+    volatile word_t stackTopMark = 0;
+    stackTopMark = (word_t)&stackTopMark;
+    atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
+                          memory_order_release);
+    atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
+                          memory_order_release);
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_NotifyMutatorSafepoint();
+    }
+    helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
+    HelixMutatorThread_Admit(selfT);
+}
+
+// Level 1 of the Unmanaged Humongous zeroing stack boundary: captures hardware
+// callee-saved registers into `selfT->registersBuffer` before invoking Level 2
+// and zeroes `registersBuffer` after return (preventing tail-call optimization
+// and scrubbing stale register words).
+static NOINLINE void helixZeroHumongousSpanUnmanaged(HelixHeap *heap,
+                                                     uint32_t runStart,
+                                                     uint32_t span,
+                                                     bool anyMuzzy) {
+    MutatorThread *selfT = currentMutatorThread;
+    if (selfT != NULL &&
+        atomic_load_explicit(&selfT->state, memory_order_relaxed) ==
+            GC_MutatorThreadState_Managed) {
+        SpillCalleeSavedRegisters();
+        RegistersCapture(selfT->registersBuffer);
+        helixZeroHumongousSpanBoundary(selfT, heap, runStart, span, anyMuzzy);
+        memset(&selfT->registersBuffer, 0, sizeof(selfT->registersBuffer));
+    } else {
+        helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
+    }
+}
+
 HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                                              HelixReserveMode reserveMode) {
     if (span == 0 || span > heap->maxRegions)
@@ -2067,7 +2221,8 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
             bool anyMuzzy = false;
             for (uint32_t k = 0; k < span; k++) {
                 HelixRegion *r = &heap->regions[runStart + k];
-                if (r->decayState == HELIX_REGION_DECAY_MUZZY) {
+                uint8_t prevDecay = r->decayState;
+                if (prevDecay == HELIX_REGION_DECAY_MUZZY) {
                     anyMuzzy = true;
                 }
                 r->decayState = HELIX_REGION_DECAY_DIRTY;
@@ -2078,11 +2233,13 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                 // Keep `top = base` until chunked zeroing finishes so any
                 // concurrent Init/Final-Mark or Full-STW skips this
                 // initializing Humongous span without prematurely reclaiming
-                // it, while clearing the first 64 bytes eagerly.
+                // it, while clearing the first 64 bytes eagerly when dirty.
                 if (k == 0) {
-                    uintptr_t dirty0 = atomic_load_explicit(
-                        &r->dirtyLimit, memory_order_acquire);
-                    if (dirty0 > base) {
+                    bool headDirty =
+                        (prevDecay != HELIX_REGION_DECAY_CLEAN) ||
+                        (atomic_load_explicit(&r->dirtyLimit,
+                                              memory_order_acquire) != base);
+                    if (headDirty) {
                         memset((void *)base, 0, HELIX_CACHE_LINE_SIZE);
                     }
                 }
@@ -2107,49 +2264,15 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
             }
             HelixRegion *head = &heap->regions[runStart];
             mutex_unlock(&heap->regionLock);
-#if defined(__APPLE__)
-            if (anyMuzzy) {
-                uintptr_t startBase = HelixRegion_Base(
-                    heap->heapBase, heap->regionShift, runStart);
-                (void)madvise((void *)startBase,
-                              (size_t)span * heap->regionSize, MADV_FREE_REUSE);
-            }
-#else
-            (void)anyMuzzy;
-#endif
-            // Zero any recycled dirty prefixes outside STW and outside
-            // regionLock in 256 KiB slices, yielding immediately if a STW
-            // safepoint handshake is armed so 16-64 MiB Humongous allocations
-            // never inflate TTSP.
-            const size_t zeroChunkBytes = (size_t)256U << 10;
-            for (uint32_t k = 0; k < span; k++) {
-                HelixRegion *rk = &heap->regions[runStart + k];
-                uintptr_t baseK =
-                    HelixRegion_Base(heap->heapBase, heap->regionShift, rk->id);
-                uintptr_t dirtyK =
-                    atomic_load_explicit(&rk->dirtyLimit, memory_order_acquire);
-                uintptr_t zeroEnd = baseK + heap->regionSize;
-                if (dirtyK > baseK) {
-                    uintptr_t limitK = dirtyK < zeroEnd ? dirtyK : zeroEnd;
-                    for (uintptr_t p = baseK; p < limitK; p += zeroChunkBytes) {
-                        size_t len = (size_t)(limitK - p);
-                        if (len > zeroChunkBytes) {
-                            len = zeroChunkBytes;
-                        }
-                        memset((void *)p, 0, len);
-                        MutatorThread *selfT = currentMutatorThread;
-                        if (selfT != NULL &&
-                            atomic_load_explicit(&selfT->state,
-                                                 memory_order_relaxed) ==
-                                GC_MutatorThreadState_Managed &&
-                            UNLIKELY(atomic_load_explicit(
-                                &HelixSynchronizer_stopThreads,
-                                memory_order_acquire))) {
-                            Synchronizer_yield();
-                        }
-                    }
-                }
-            }
+            // Switch to Unmanaged via a 3-level NOINLINE stack boundary across
+            // MADV_FREE_REUSE + zeroing of recycled dirty prefixes (`r->top ==
+            // base` shields this initializing span from every STW phase):
+            // 1. Zero TTSP stall even while zeroing 16-64 MiB Humongous spans;
+            // 2. Level 3's zeroing frame + `memset` lie strictly below Level
+            //    2's published `selfT->stackTop`, eliminating both concurrent
+            //    stack read/write races and exposure of `dirtyK`/`baseK`
+            //    (`base(region R+1)`) to conservative STW root scanning.
+            helixZeroHumongousSpanUnmanaged(heap, runStart, span, anyMuzzy);
             for (uint32_t k = 0; k < span; k++) {
                 HelixRegion *rk = &heap->regions[runStart + k];
                 uintptr_t baseK =

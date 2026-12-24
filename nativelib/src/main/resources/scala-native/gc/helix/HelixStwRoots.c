@@ -557,7 +557,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
 
     HelixLocalStack markStack;
     HelixLocalStack markYoungStack;
-    HelixLocalSpanQueue markSpans;
+    HelixSpanLocal markSpans;
     OldMarkRootCtx markRootCtx = {&markStack, &markYoungStack, &markSpans};
     HelixLocalStack rawYoungStack;
     HelixLocalStack *rawYoungPtr = NULL;
@@ -567,7 +567,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     if (st->isOldMarkMode) {
         HelixLocalStack_Init(&markStack, &heap->oldMarkQueue);
         HelixLocalStack_Init(&markYoungStack, &heap->oldMarkYoungQueue);
-        HelixLocalSpanQueue_Init(&markSpans, &heap->oldSpanQueue);
+        HelixSpanLocal_Init(&markSpans, heap->oldSpanRing);
         onRoot = helix_oldMarkRootCallback;
         userCtx = &markRootCtx;
         if (st->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
@@ -713,7 +713,7 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
     if (st->isOldMarkMode) {
         HelixLocalStack_Flush(&markStack);
         HelixLocalStack_Flush(&markYoungStack);
-        HelixLocalSpanQueue_Flush(&markSpans);
+        HelixSpanLocal_Flush(&markSpans);
         if (rawYoungPtr != NULL) {
             HelixLocalStack_Flush(rawYoungPtr);
         }
