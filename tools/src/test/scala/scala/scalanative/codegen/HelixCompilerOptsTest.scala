@@ -137,20 +137,6 @@ class HelixCompilerOptsTest {
         narrowSlotsSupported = true
       )
     )
-    assertTrue(
-      HelixStatepointGate.shouldElidePinRefReg(
-        useHelixGCBarriers = true,
-        env = envOf("SCALANATIVE_HELIX_DIRECT_SP" -> " TRUE ", "GC_HELIX_ELIDE_PIN_REF_REG" -> " 1 "),
-        narrowSlotsSupported = true
-      )
-    )
-    assertTrue(
-      HelixStatepointGate.shouldElidePinRefReg(
-        useHelixGCBarriers = true,
-        env = envOf("GC_HELIX_DIRECT_SP" -> "true", "GC_HELIX_ELIDE_PIN_REF_REG" -> "TRUE"),
-        narrowSlotsSupported = true
-      )
-    )
     assertTrue(HelixStatepointGate.isDirectStatepointEnv(envOf("GC_HELIX_POST_OPT_SP" -> " 1 ")))
     assertFalse(HelixStatepointGate.isDirectStatepointEnv(envOf("GC_HELIX_POST_OPT_SP" -> "false")))
   }

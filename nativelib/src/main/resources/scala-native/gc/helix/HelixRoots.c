@@ -1843,7 +1843,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
             }
         }
     }
-#if defined(SCALANATIVE_HELIX_DIRECT_SP)
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
     if (thread->currentException != NULL) {
         uintptr_t excVal = (uintptr_t)thread->currentException;
         if (HelixHeap_ContainsAddr(ctx->heap, excVal)) {

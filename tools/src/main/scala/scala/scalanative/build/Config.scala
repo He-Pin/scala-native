@@ -262,7 +262,7 @@ sealed trait Config {
             .trapBasedYieldPoints
             .getOrElse(
               compilerConfig.mode.isInstanceOf[Mode.Release] &&
-                !helixDirectStatepointEnabled
+                !helixPostOptStatepointEnabled
             )
         }
       case _ => false
@@ -279,13 +279,6 @@ sealed trait Config {
       sys.env
         .get("GC_HELIX_POST_OPT_SP")
         .exists(v => v == "1" || v.equalsIgnoreCase("true"))
-
-  private[scalanative] lazy val helixDirectStatepointEnabled: Boolean =
-    useHelixGCBarriers &&
-      (helixPostOptStatepointEnabled ||
-        sys.env
-          .get("SCALANATIVE_HELIX_DIRECT_SP")
-          .exists(v => v == "1" || v.equalsIgnoreCase("true")))
 
   /** Single build-layer source of truth for Helix `preserve_mostcc` support
    *  shared by LLVM IR codegen and nativelib C compilation (guards against

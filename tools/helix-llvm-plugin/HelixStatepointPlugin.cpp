@@ -1291,8 +1291,8 @@ static void runOnFunction(Function &F, Module &M,
                  false);
     // Emit gc.relocate on invoke unwind edges by converting unused
     // `landingpad { ptr, i32 }` to `landingpad token`, matching LLVM's
-    // RewriteStatepointsForGC.cpp (makeStatepointExplicitImpl) and Scala Native
-    // DIRECT_SP's UnixCompat.scala. Previously skipping unwind relocations left
+    // RewriteStatepointsForGC.cpp (makeStatepointExplicitImpl) and Scala Native's
+    // HelixEhCompat.scala. Previously skipping unwind relocations left
     // GC pointers stale in catch handlers after STW GC during throwing invokes.
     if (UnwindRelocBB && !Info.UnwindLive.empty()) {
       LandingPadInst *LPI = UnwindRelocBB->getLandingPadInst();

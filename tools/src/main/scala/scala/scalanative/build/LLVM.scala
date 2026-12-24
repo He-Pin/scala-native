@@ -134,24 +134,12 @@ private[scalanative] object LLVM {
   private def isHelixPostOptStatepointEnabled(implicit config: Config): Boolean =
     isHelixPostOptStatepointEnabled(config, sys.env.get)
 
-  private def isHelixDirectStatepointEnabled(
-      config: Config,
-      env: String => Option[String]
-  ): Boolean =
-    config.gc == GC.helix &&
-      (env("GC_HELIX_DIRECT_SP").exists(isTruthyEnv) ||
-        env("SCALANATIVE_HELIX_DIRECT_SP").exists(isTruthyEnv))
-
-  private def isHelixDirectStatepointEnabled(implicit config: Config): Boolean =
-    isHelixDirectStatepointEnabled(config, sys.env.get)
-
   private def isHelixStatepointEnabled(
       config: Config,
       env: String => Option[String]
   ): Boolean =
     config.gc == GC.helix &&
-      (isHelixDirectStatepointEnabled(config, env) ||
-        isHelixPostOptStatepointEnabled(config, env) ||
+      (isHelixPostOptStatepointEnabled(config, env) ||
         env("GC_HELIX_STATEPOINT").exists(isTruthyEnv))
 
   private def isHelixStatepointEnabled(implicit config: Config): Boolean =
@@ -171,7 +159,7 @@ private[scalanative] object LLVM {
       if (!isHelixStatepointEnabled(config, env)) {
         throw new BuildException(
           "GC_HELIX_STACKFRAME=1 requires Helix statepoints enabled " +
-            "(GC_HELIX_STATEPOINT=1, GC_HELIX_DIRECT_SP=1, or GC_HELIX_POST_OPT_SP=1)"
+            "(GC_HELIX_STATEPOINT=1 or GC_HELIX_POST_OPT_SP=1)"
         )
       }
       val supportedTarget =
@@ -257,14 +245,12 @@ private[scalanative] object LLVM {
       Boolean,
       Boolean,
       Boolean,
-      Boolean,
       Option[String],
       Boolean,
       Option[(String, Long, Long)],
       Option[(String, Long, Long)]
   ) = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
-    val direct = isHelixDirectStatepointEnabled(config, env)
     val sp = isHelixStatepointEnabled(config, env)
     val sfv2 = isHelixStackFrameEnabled(config, env)
     val sfsDir =
@@ -284,7 +270,7 @@ private[scalanative] object LLVM {
           env("GC_HELIX_OPT_PLUGIN").map(_.trim).filter(_.nonEmpty)
         )
       else None
-    (postOpt, direct, sp, sfv2, sfsDir, optimizer, spPlugin, optPlugin)
+    (postOpt, sp, sfv2, sfsDir, optimizer, spPlugin, optPlugin)
   }
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */
@@ -356,7 +342,6 @@ private[scalanative] object LLVM {
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
   ): Future[Path] = Future {
-    val helixDirectSpEnabled = isHelixDirectStatepointEnabled
     val helixStatepointEnabled = isHelixStatepointEnabled
     val workDir = config.workDir
     val rawInpath = srcPath.abs
@@ -364,7 +349,7 @@ private[scalanative] object LLVM {
     val isCpp = rawInpath.endsWith(cppExt)
     val isIR = isLlvmIR(rawInpath)
     val inpath =
-      if (isIR && helixStatepointEnabled && !helixDirectSpEnabled && !isHelixPostOptStatepointEnabled) {
+      if (isIR && helixStatepointEnabled && !isHelixPostOptStatepointEnabled) {
         val clangDir = config.clang.getParent
         val optBin = Seq(
           Option(clangDir).map(_.resolve("opt")).filter(_.toFile.canExecute),
@@ -548,8 +533,8 @@ private[scalanative] object LLVM {
       config: Config,
       analysis: ReachabilityAnalysis.Result
   ): Seq[String] = {
-    val helixDirectSpEnabled = isHelixDirectStatepointEnabled
-    val helixStatepointEnabled = isHelixStatepointEnabled
+    val helixPostOptSpEnabled = isHelixPostOptStatepointEnabled(config, env)
+    val helixStatepointEnabled = isHelixStatepointEnabled(config, env)
     val isCpp = inpath.endsWith(cppExt)
     val isIR = isLlvmIR(inpath)
     val keepsFramePointers = config.keepsFramePointers
@@ -567,10 +552,11 @@ private[scalanative] object LLVM {
             Seq("-DSCALANATIVE_HELIX_STACKFRAME")
           else Nil
         val spFlags =
-          if (isHelixPostOptStatepointEnabled)
-            Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP", "-DSCALANATIVE_HELIX_POST_OPT_SP")
-          else if (helixDirectSpEnabled)
-            Seq("-DSCALANATIVE_HELIX_STATEPOINT", "-DSCALANATIVE_HELIX_DIRECT_SP")
+          if (helixPostOptSpEnabled)
+            Seq(
+              "-DSCALANATIVE_HELIX_STATEPOINT",
+              "-DSCALANATIVE_HELIX_POST_OPT_SP"
+            )
           else if (helixStatepointEnabled)
             Seq("-DSCALANATIVE_HELIX_STATEPOINT")
           else Nil

@@ -192,22 +192,12 @@ private[llvm] final class HelixLLVMCodeGen(
     }
   }
 
-  def emitYieldPointCompilerFence(
-      fb: ir.FunctionBuilder,
-      inDirectStatepointFn: Boolean = false
-  ): Unit = {
+  def emitYieldPointCompilerFence(fb: ir.FunctionBuilder): Unit = {
     if (useBarriers) {
-      val fenceAttrs =
-        if (inDirectStatepointFn)
-          moduleBuilder.attributes.list(
-            fn = moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
-          )
-        else ir.AttributeListId.Empty
       fb.call(
         gcCompilerFenceType,
         gcCompilerFenceAsm,
-        ir.Values.empty,
-        attrs = fenceAttrs
+        ir.Values.empty
       )
     }
   }

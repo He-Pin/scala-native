@@ -2,8 +2,8 @@ package scala.scalanative
 package codegen.llvm
 package compat.os
 
-/** Isolated Helix GC exception-handling helpers for `landingpad token` modes
- *  (`SCALANATIVE_HELIX_DIRECT_SP` and `GC_HELIX_POST_OPT_SP`).
+/** Isolated Helix GC exception-handling helpers for `landingpad token` mode
+ *  (`GC_HELIX_POST_OPT_SP`).
  *
  *  Kept outside `UnixCompat.scala` so upstream merges stay minimal.
  */
@@ -12,8 +12,7 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
   private var scalanativeTakeCurrentException: ir.GlobalId = _
 
   def useTokenLandingPads: Boolean =
-    codegen.helixDirectStatepointEnabled ||
-      codegen.llvmPostOptStatepointEnabled
+    codegen.llvmPostOptStatepointEnabled
 
   def declareTakeCurrentException(
       declare: (String, ir.TypeId, Seq[ir.TypeId], ir.AttributeListId) => ir.GlobalId
@@ -67,13 +66,11 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
         lpToken
       )
     }
-    codegen.emitLandingPadRelocates(excname, ir.Value.local(lpToken))
     fb.br(excsucc)
 
     fb.startBlock(excsucc)
     fb.call(scalanativeTakeCurrentException, ir.Values.empty, exc)
     codegen.dbgLocation(pos, scopeId)
-    codegen.recordLandingPadExit(excname, excsucc, exc)
     fb.br(codegen.target(next))
   }
 }

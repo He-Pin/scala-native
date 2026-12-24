@@ -323,8 +323,7 @@ void *scalanative_current_exception(void) {
                : NULL;
 }
 
-#if defined(SCALANATIVE_HELIX_DIRECT_SP) ||                                    \
-    defined(SCALANATIVE_HELIX_POST_OPT_SP) ||                                  \
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP) ||                                  \
     defined(SCALANATIVE_PRECISE_STACK)
 #define SCALANATIVE_HELIX_TOKEN_LP 1
 #endif

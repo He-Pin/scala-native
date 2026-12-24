@@ -21,11 +21,10 @@ package codegen
 /** Isolated gating helper for Helix GC precise-statepoint optimizations.
  *
  *  == Mode-selector semantics ==
- *  `isDirectStatepointEnv` / `isPreciseStatepointMode` evaluate with logical
- *  OR (`||`) across `GC_HELIX_POST_OPT_SP`, `SCALANATIVE_HELIX_DIRECT_SP`, and
- *  `GC_HELIX_DIRECT_SP`. Any single truthy value (`"1"` or case-insensitive
- *  `"true"`, after `.trim`) enables precise-statepoint mode when Helix GC
- *  barriers are active.
+ *  `isDirectStatepointEnv` / `isPreciseStatepointMode` check
+ *  `GC_HELIX_POST_OPT_SP`. A truthy value (`"1"` or case-insensitive `"true"`,
+ *  after `.trim`) enables precise-statepoint mode when Helix GC barriers are
+ *  active.
  *
  *  == `GCHelixPinRefReg` elision safety invariant ==
  *  In default conservative stack-scanning mode, Helix inspects 64-bit pointer
@@ -71,20 +70,14 @@ private[scalanative] object HelixStatepointGate {
       v == "1" || v.equalsIgnoreCase("true")
     }
 
-  /** Returns `true` when any Helix direct/post-opt statepoint env flag is
-   *  truthy (`GC_HELIX_POST_OPT_SP || SCALANATIVE_HELIX_DIRECT_SP ||
-   *  GC_HELIX_DIRECT_SP`).
-   */
+  /** Returns `true` when `GC_HELIX_POST_OPT_SP` is truthy. */
   def isDirectStatepointEnv(
       env: String => Option[String] = sys.env.get
   ): Boolean =
-    isTruthy(env("GC_HELIX_POST_OPT_SP")) ||
-      isTruthy(env("SCALANATIVE_HELIX_DIRECT_SP")) ||
-      isTruthy(env("GC_HELIX_DIRECT_SP"))
+    isTruthy(env("GC_HELIX_POST_OPT_SP"))
 
   /** Returns `true` when Helix GC is running in precise statepoint mode
-   *  (`useHelixGCBarriers && (GC_HELIX_POST_OPT_SP ||
-   *  SCALANATIVE_HELIX_DIRECT_SP || GC_HELIX_DIRECT_SP)`).
+   *  (`useHelixGCBarriers && GC_HELIX_POST_OPT_SP`).
    */
   def isPreciseStatepointMode(
       useHelixGCBarriers: Boolean,

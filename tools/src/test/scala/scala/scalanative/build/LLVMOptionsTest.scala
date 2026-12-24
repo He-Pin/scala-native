@@ -138,8 +138,8 @@ class LLVMOptionsTest {
         "GC_HELIX_STACKFRAME" -> "1",
         "SCALANATIVE_HELIX_STACKFRAME_DIR" -> relTmpDir
       )
-      val directEnv = envOf(
-        "GC_HELIX_DIRECT_SP" -> "1",
+      val postOptEnv = envOf(
+        "GC_HELIX_POST_OPT_SP" -> "1",
         "GC_HELIX_STACKFRAME" -> "1",
         "SCALANATIVE_HELIX_STACKFRAME_DIR" -> relTmpDir
       )
@@ -189,7 +189,7 @@ class LLVMOptionsTest {
 
       val baseKey = LLVM.helixCompileCacheKey(c, onEnv)
       assertNotEquals(LLVM.helixCompileCacheKey(c, offEnv), baseKey)
-      assertNotEquals(LLVM.helixCompileCacheKey(c, directEnv), baseKey)
+      assertNotEquals(LLVM.helixCompileCacheKey(c, postOptEnv), baseKey)
       assertNotEquals(LLVM.helixCompileCacheKey(c, altDirEnv), baseKey)
     } finally {
       def deleteTree(root: java.nio.file.Path): Unit =
@@ -365,7 +365,6 @@ class LLVMOptionsTest {
         val onCFlags = LLVM.compileFlags("/src/Marker.c", Nil, onEnv)
         assertTrue(onCFlags.contains("-DSCALANATIVE_PRECISE_STACK"))
         assertFalse(onCFlags.contains("-DSCALANATIVE_HELIX_STATEPOINT"))
-        assertFalse(onCFlags.contains("-DSCALANATIVE_HELIX_DIRECT_SP"))
         assertFalse(onCFlags.contains("-DSCALANATIVE_HELIX_POST_OPT_SP"))
 
         // Helix optimizer plugin must NOT attach for Commix/Immix even if requested.
@@ -468,10 +467,6 @@ class LLVMOptionsTest {
         .withBuildTarget(BuildTarget.Application)
     )
     assertEquals(Nil, LLVM.platformLinkFlags(helixAppCfg, offEnv))
-    assertEquals(
-      Seq("-no-pie"),
-      LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_DIRECT_SP" -> "1"))
-    )
     assertEquals(
       Seq("-no-pie"),
       LLVM.platformLinkFlags(helixAppCfg, envOf("GC_HELIX_POST_OPT_SP" -> "1"))
