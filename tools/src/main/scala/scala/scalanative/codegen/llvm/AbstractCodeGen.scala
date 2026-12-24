@@ -326,12 +326,8 @@ private[codegen] abstract class AbstractCodeGen(
 
   /** Writes the module as `name.ll` or `name.bc`. */
   protected def write(dir: VirtualDirectory, name: String): Path = {
-    val writer: ir.ModuleWriter =
-      if (helixStatepointEnabled && !helixPostOptStatepointEnabled)
-        ir.TextWriter
-      else moduleWriter
-    val path = Paths.get(s"$name.${writer.fileExtension}")
-    dir.write(path, writer.encode(moduleBuilder.finish()))
+    val path = Paths.get(s"$name.${moduleWriter.fileExtension}")
+    dir.write(path, moduleWriter.encode(moduleBuilder.finish()))
     dir.path.resolve(path)
   }
 
@@ -507,6 +503,13 @@ private[codegen] abstract class AbstractCodeGen(
     meta.config.gc == scala.scalanative.build.GC.helix &&
       (helixPostOptStatepointEnabled ||
         sys.env.get("GC_HELIX_STATEPOINT").exists(v => v == "1" || v.equalsIgnoreCase("true")))
+
+  // Legacy rewrite-statepoints-for-gc path (GC_HELIX_STATEPOINT=1 only).
+  private lazy val helixLegacyStatepointEnabled: Boolean =
+    helixStatepointEnabled && !helixPostOptStatepointEnabled
+
+  private lazy val gcLeafFnAttrSet: ir.AttributeSetId =
+    moduleBuilder.attributes.set(ir.Attribute.Str("gc-leaf-function", ""))
 
   // Opt-in precise stack scanning mode for Commix and Immix
   // (mirrors build.HelixLLVMConfig.isPreciseStackEnabled).
@@ -1587,6 +1590,9 @@ private[codegen] abstract class AbstractCodeGen(
     // See Metadata.keepFramePointers
     if (meta.keepFramePointers && !isDecl)
       fn += ir.Attribute.Str("frame-pointer", "non-leaf")
+    if (helixLegacyStatepointEnabled && isDecl &&
+        helixGcLeafCallees.contains(mn))
+      fn += ir.Attribute.Str("gc-leaf-function", "")
     moduleBuilder.attributes.list(
       fn = moduleBuilder.attributes.set(fn.toSeq: _*),
       ret = returnAttrs(retty)
@@ -2897,8 +2903,13 @@ private[codegen] abstract class AbstractCodeGen(
            else rawArg).bits
         i += 1
       }
+      val fnAttrs =
+        if (helixLegacyStatepointEnabled && (unwind eq nir.Next.None) &&
+            isDeadAfterThrowCall(call, spNextInstIsUnreachable))
+          gcLeafFnAttrSet
+        else ir.AttributeSetId.Empty
       val attrs = moduleBuilder.attributes.list(
-        ir.AttributeSetId.Empty,
+        fnAttrs,
         if (varargs) ir.AttributeSetId.Empty else returnAttrs(retty),
         paramAttrs,
         argCount
@@ -2956,7 +2967,10 @@ private[codegen] abstract class AbstractCodeGen(
             freshLocal(types.ptr),
             volatile = true
           )
-          helix.emitYieldPointCompilerFence(functionBuilder)
+          helix.emitYieldPointCompilerFence(
+            functionBuilder,
+            gcLeaf = helixLegacyStatepointEnabled
+          )
         }
 
       case HelixBarriers.GCHelixPinRefReg =>
@@ -2964,7 +2978,12 @@ private[codegen] abstract class AbstractCodeGen(
           args.size == 1,
           s"scalanative_GC_helix_pin_ref_reg expects 1 argument, got ${args.size}"
         )
-        helix.emitPinRefReg(functionBuilder, value(args.head), result())
+        helix.emitPinRefReg(
+          functionBuilder,
+          value(args.head),
+          result(),
+          gcLeaf = helixLegacyStatepointEnabled
+        )
 
       case nir.Val.Global(pointee: nir.Global.Member, _)
           if lookup(pointee) == ty =>

@@ -732,6 +732,72 @@ class BitcodeWriterTest {
     m.namedMetadata("llvm.dbg.cu", cu)
     roundTrip(m.finish())
   }
+
+  @Test def encodesGcLeafFunctionStringAttribute(): Unit = {
+    val m = new ModuleBuilder
+    import m.{attributes, constants, types}
+    val voidTy = types.function(types.void, TypeIds.empty, varargs = false)
+    val gcLeafSet = attributes.set(Attribute.Str("gc-leaf-function", ""))
+    val gcLeafList = attributes.list(fn = gcLeafSet)
+    val leafDecl = m.function("memcpy_leaf", voidTy, attributeList = gcLeafList)
+    val throwDecl = m.function("scalanative_throw", voidTy)
+    val f = m.function("caller", voidTy)
+    val fence = Value.const(
+      constants.inlineAsm(voidTy, "", "~{memory}", sideEffect = true)
+    )
+    val fb = m.define(f)
+    val entry = fb.newBlock()
+    fb.startBlock(entry)
+    fb.call(voidTy, fence, Values.empty, attrs = gcLeafList)
+    fb.call(voidTy, Value.global(leafDecl), Values.empty)
+    fb.call(voidTy, Value.global(throwDecl), Values.empty, attrs = gcLeafList)
+    fb.unreachable()
+    fb.finish()
+    Seq(leafDecl, throwDecl, f).foreach(m.place)
+    val mod = m.finish()
+    roundTrip(mod)
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val dir = Files.createTempDirectory("bc-gcleaf")
+    try {
+      val bc = dir.resolve("m.bc")
+      val out = Files.newOutputStream(bc)
+      try BitcodeWriter.write(mod, out)
+      finally out.close()
+      val ir = disassemble(bc)
+      val lines = ir.linesIterator.toSeq
+      val attrPat =
+        """^attributes (#\d+) = \{[^}]*"gc-leaf-function"[^}]*\}$""".r
+      val gcLeafGroups = lines.collect { case attrPat(id) => id }.toSet
+      assertTrue(
+        s"expected gc-leaf-function attribute group in IR:\n$ir",
+        gcLeafGroups.nonEmpty
+      )
+      val refPat = "#\\d+".r
+      def hasGcLeaf(line: String): Boolean =
+        refPat.findAllIn(line).exists(gcLeafGroups.contains)
+      def assertHasGcLeaf(label: String, pred: String => Boolean): Unit = {
+        val matched = lines.find(pred)
+        assertTrue(s"missing $label in IR:\n$ir", matched.isDefined)
+        assertTrue(
+          s"$label does not reference $gcLeafGroups: ${matched.get}\n$ir",
+          hasGcLeaf(matched.get)
+        )
+      }
+      assertHasGcLeaf(
+        "memcpy_leaf declaration",
+        l => l.startsWith("declare ") && l.contains("@memcpy_leaf(")
+      )
+      assertHasGcLeaf(
+        "inline asm fence call",
+        l =>
+          l.contains("asm sideeffect \"\"") && l.contains("\"~{memory}\"")
+      )
+      assertHasGcLeaf(
+        "scalanative_throw call",
+        l => l.trim.startsWith("call ") && l.contains("@scalanative_throw(")
+      )
+    } finally scala.scalanative.build.IO.deleteRecursive(dir)
+  }
 }
 
 object BitcodeWriterTest {
