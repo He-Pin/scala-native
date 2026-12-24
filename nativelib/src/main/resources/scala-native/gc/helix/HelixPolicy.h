@@ -45,6 +45,8 @@ typedef struct HelixYoungTriggerInput {
     uint8_t oldGcActive;
     uint8_t hasUsableRecycledGaps;
     uint8_t stressEvacEnabled;
+    uint32_t maxYoungCapRegions;
+    uint32_t softMaxCeiling;
 } HelixYoungTriggerInput;
 
 typedef struct HelixYoungBudgetInput {
@@ -90,6 +92,7 @@ typedef struct HelixOldTriggerInput {
     uint64_t youngAllocRateBps;
     uint32_t youngSurvivalPermille;
     uint64_t estimatedOldGcNs;
+    uint32_t softMaxCeiling;
 } HelixOldTriggerInput;
 
 typedef struct HelixTenuringInput {

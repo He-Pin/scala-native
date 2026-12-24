@@ -14,6 +14,7 @@
 #include "HelixCRDT.h"
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
+#include "HelixMemoryControl.h"
 #include "HelixPolicy.h"
 #include "HelixWorkQueue.h"
 #include "HelixForkJoin.h"
@@ -670,6 +671,10 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t verifyPasses;
     atomic_uint_fast64_t quarantinePoisonedCount;
     atomic_uint_fast64_t racePointsHit;
+
+    // Adaptive memory controller, cgroup v1/v2 awareness, lazy background
+    // pre-touch, and GC_HELIX_MODE=none Epsilon state (`HelixMemoryControl.c`).
+    HelixMemoryController memCtrl;
 
     bool initialized;
 } HelixHeap;

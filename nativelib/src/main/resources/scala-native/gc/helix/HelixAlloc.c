@@ -765,8 +765,8 @@ static void returnUntouchedFreshRegion(HelixHeap *heap, HelixRegion *r,
         atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
     r->decayState =
         (curDirty > base) ? HELIX_REGION_DECAY_DIRTY : HELIX_REGION_DECAY_CLEAN;
-    atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
-                          memory_order_relaxed);
+    HelixRegion_ResetLifecycleFlags(r, HELIX_REGION_FLAG_NONE,
+                                    memory_order_relaxed);
     atomic_store_explicit(&r->state, HELIX_REGION_FREE, memory_order_release);
     helixUpdateRegionBitmaps(heap, r->id, HELIX_REGION_FREE,
                              HELIX_REGION_FLAG_NONE);
@@ -830,8 +830,8 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
-    atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
-                          memory_order_relaxed);
+    HelixRegion_ResetLifecycleFlags(r, HELIX_REGION_FLAG_NONE,
+                                    memory_order_relaxed);
     atomic_store_explicit(&r->bitmapState, HELIX_BM_ANCHORS_ONLY,
                           memory_order_relaxed);
     // Publish bitmap BEFORE state transition (Inactive -> Active) so Fast Gear
@@ -1160,13 +1160,26 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
     if (UNLIKELY(alignedSize > heap->regionSize / 2)) {
         *outUsedTlab = false;
         if (UNLIKELY(alignedSize > heap->heapMaxBytes)) {
-            HelixCollector_CollectFullSTW(heap, true, true);
+            if (!HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+                HelixCollector_CollectFullSTW(heap, true, true);
+            }
             HelixHeap_ThrowOutOfMemory(heap);
         }
         uint32_t span = (uint32_t)((alignedSize + heap->regionSize - 1) >>
                                    heap->regionShift);
         if (UNLIKELY(span > heap->maxRegions)) {
-            HelixCollector_CollectFullSTW(heap, true, true);
+            if (!HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+                HelixCollector_CollectFullSTW(heap, true, true);
+            }
+            HelixHeap_ThrowOutOfMemory(heap);
+        }
+        if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
+            HelixRegion *epsHead =
+                helix_allocHumongousRegionsMode(heap, span, HELIX_RESERVE_GC);
+            if (epsHead != NULL) {
+                return (void *)HelixRegion_Base(heap->heapBase,
+                                                heap->regionShift, epsHead->id);
+            }
             HelixHeap_ThrowOutOfMemory(heap);
         }
         if (UNLIKELY(atomic_load_explicit(&heap->recycledGapBytes,
@@ -1308,6 +1321,16 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
         if (directMem != NULL) {
             *outUsedTlab = false;
             return directMem;
+        }
+
+        if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
+            directMem = allocDirectFromNewYoungRegion(
+                heap, alignedSize, threadSalt, HELIX_RESERVE_GC);
+            if (directMem != NULL) {
+                *outUsedTlab = false;
+                return directMem;
+            }
+            HelixHeap_ThrowOutOfMemory(heap);
         }
 
         HelixCollector_CheckTriggers(heap);
@@ -1471,6 +1494,18 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize,
         helixTlabAdvanceSize(heap, tlab, tlabTarget);
         *outUsedTlab = (tlab != NULL);
         return gapMem;
+    }
+
+    if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
+        void *epsMem = allocFromBufferOrNewRegion(
+            heap, tlab, &heap->activeYoungPool, threadSalt, HELIX_REGION_YOUNG,
+            0, alignedSize, refillSize, HELIX_RESERVE_GC, true, true);
+        if (epsMem != NULL) {
+            helixTlabAdvanceSize(heap, tlab, tlabTarget);
+            *outUsedTlab = (tlab != NULL);
+            return epsMem;
+        }
+        HelixHeap_ThrowOutOfMemory(heap);
     }
 
     HelixCollector_CheckTriggers(heap);
@@ -1689,6 +1724,23 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
         atomic_fetch_add_explicit(&heap->recycledGapMisses, 1U,
                                   memory_order_acq_rel);
     }
+    if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
+        HelixRegion *epsPin =
+            allocOrReusePinnedRegion(heap, alignedSize, HELIX_RESERVE_GC);
+        if (epsPin != NULL) {
+            ptr = tryBumpInPinnedRegion(heap, epsPin->id, alignedSize);
+            if (ptr != NULL) {
+                return ptr;
+            }
+        }
+        activeId = atomic_load_explicit(&heap->activePinnedRegionId,
+                                        memory_order_acquire);
+        ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
+        if (ptr != NULL) {
+            return ptr;
+        }
+        HelixHeap_ThrowOutOfMemory(heap);
+    }
     uint64_t pinEntryFull =
         atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
     HelixCollector_CheckTriggers(heap);
@@ -1860,7 +1912,9 @@ HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
                  size > helixHeap.heapMaxBytes)) {
-        HelixCollector_CollectFullSTW(&helixHeap, true, true);
+        if (!HelixMemoryControl_IsEpsilon(&helixHeap.memCtrl)) {
+            HelixCollector_CollectFullSTW(&helixHeap, true, true);
+        }
         HelixHeap_ThrowOutOfMemory(&helixHeap);
     }
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);

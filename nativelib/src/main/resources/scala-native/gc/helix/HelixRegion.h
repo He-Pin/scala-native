@@ -53,6 +53,12 @@ typedef enum HelixRegionBitmapState {
 // - RESCUE_SCANNED:  ephemeral STW-only bit set and cleared strictly inside
 //                    `helix_rescuePinnedCSetRegionsSTW` for allocation-free
 //                    fixpoint convergence even under native malloc OOM.
+// - PRETOUCHED:      physical page-residency flag set on a FREE/CLEAN region
+//                    whose OS zero pages were faulted in lazily by
+//                    `HelixMemoryControl_PretouchStep`; preserved across
+//                    allocation/reclamation lifecycle resets (just like
+//                    `dirtyLimit` and `decayState`) and cleared ONLY by
+//                    `helixReleaseRegionPages` upon successful OS page release.
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
@@ -60,6 +66,7 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_LEAF_HIT ((uint32_t)(1U << 3))
 #define HELIX_REGION_FLAG_HAS_FORWARDED ((uint32_t)(1U << 4))
 #define HELIX_REGION_FLAG_RESCUE_SCANNED ((uint32_t)(1U << 5))
+#define HELIX_REGION_FLAG_PRETOUCHED ((uint32_t)(1U << 6))
 
 // 64-byte aligned region descriptor: enables shift-based indexing and prevents
 // cross-region false sharing on hot atomic `top` and `liveBytes` fields.
@@ -152,6 +159,18 @@ static inline void HelixRegion_ClearFlag(HelixRegion *r, uint32_t flag) {
                   flag) != 0U)) {
         atomic_fetch_and_explicit(&r->regionFlags, ~flag, memory_order_release);
     }
+}
+
+// Reset per-allocation lifecycle flags while preserving physical page-residency
+// flags (`HELIX_REGION_FLAG_PRETOUCHED`), which are cleared exclusively by
+// `helixReleaseRegionPages` once OS pages are advised back.
+static inline void HelixRegion_ResetLifecycleFlags(HelixRegion *r,
+                                                   uint32_t initFlags,
+                                                   memory_order order) {
+    uint32_t keep =
+        atomic_load_explicit(&r->regionFlags, memory_order_relaxed) &
+        HELIX_REGION_FLAG_PRETOUCHED;
+    atomic_store_explicit(&r->regionFlags, keep | initFlags, order);
 }
 
 static inline bool HelixRegion_IsPinnedForDomain(const HelixRegion *r,

@@ -11137,12 +11137,23 @@ static void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
                           memory_order_seq_cst);
     size_t savedMinHeap = helixHeap.minHeapSize;
     helixHeap.minHeapSize = helixHeap.maxHeapSize;
-    uint32_t warmIds[32];
+    uint32_t warmIds[128];
     uint32_t warmCount = 0U;
-    // Allocate >= 24 regions (> elastic warmFloor = 16) before freeing them all
-    // back to freeHotBitmap so the elastic non-aggressive positive control and
-    // fixed-cap aggressive check both operate well above their warm floors.
-    for (uint32_t k = 0U; k < 24U; k++) {
+    // Elastic warmFloor is capped at committed / 2; re-read committed inside
+    // the loop because allocating regions can trigger elastic heap growth
+    // mid-loop, guaranteeing warmCount > post-alloc committed / 2.
+    while (warmCount < 120U) {
+        uint32_t commNow48 = HelixHeap_CommittedRegions(&helixHeap);
+        uint32_t wantWarm = (commNow48 >> 1) + 4U;
+        if (wantWarm < 24U) {
+            wantWarm = 24U;
+        }
+        if (wantWarm > 120U) {
+            wantWarm = 120U;
+        }
+        if (warmCount >= wantWarm) {
+            break;
+        }
         HelixRegion *wr =
             HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
         if (wr == NULL)
@@ -11155,7 +11166,7 @@ static void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
                               memory_order_release);
         warmIds[warmCount++] = wr->id;
     }
-    assert(warmCount >= 22U);
+    assert(warmCount > (HelixHeap_CommittedRegions(&helixHeap) >> 1));
     for (uint32_t k = 0U; k < warmCount; k++) {
         HelixHeap_FreeRegion(&helixHeap, warmIds[k]);
         assert(helixHeap.regions[warmIds[k]].decayState ==
@@ -14628,6 +14639,418 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
            (unsigned long long)(r1 - r0));
 }
 
+// =============================================================================
+// Test 57: Wave 2B.1 HelixMemoryControl (Cgroup v1/v2, Soft-Max Closed-Loop,
+//          Logarithmic Burst, 2.56x->1.5x Old Headroom, Lazy Pre-Touch,
+//          Evac-Time Max-Young Cap, and GC_HELIX_MODE=none Epsilon Bypass)
+// =============================================================================
+static void
+test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
+    printf("[Test 57] Wave 2B.1 HelixMemoryControl (cgroup, soft-max, "
+           "pre-touch, epsilon)...\n");
+
+    // 1. Pure cgroup v1/v2 memory & CPU quota parsers.
+    {
+        uint64_t memVal = 0ULL;
+        assert(
+            !HelixMemoryControl_ParseCgroupMemoryValue("max\n", 4U, &memVal));
+        assert(!HelixMemoryControl_ParseCgroupMemoryValue(
+            "9223372036854771712\n", 20U, &memVal)); // v1 PAGE_COUNTER_MAX
+        assert(!HelixMemoryControl_ParseCgroupMemoryValue(
+            "9223372036854775807\n", 20U, &memVal)); // LONG_MAX
+        assert(!HelixMemoryControl_ParseCgroupMemoryValue(
+            "99999999999999999999\n", 21U, &memVal)); // uint64 overflow
+        assert(!HelixMemoryControl_ParseCgroupMemoryValue("0\n", 2U, &memVal));
+        assert(!HelixMemoryControl_ParseCgroupMemoryValue("123abc\n", 7U,
+                                                          &memVal));
+        assert(HelixMemoryControl_ParseCgroupMemoryValue("2147483648\n", 11U,
+                                                         &memVal));
+        assert(memVal == ((uint64_t)2ULL << 30));
+
+        // Cgroup v2 memory.stat inactive_file extraction.
+        const char *statSample =
+            "anon 104857600\nfile 524288000\ninactive_file 419430400\n";
+        uint64_t inactFile = 0ULL;
+        assert(HelixMemoryControl_ParseCgroupV2InactiveFile(
+            statSample, strlen(statSample), &inactFile));
+        assert(inactFile == 419430400ULL);
+        assert(!HelixMemoryControl_ParseCgroupV2InactiveFile("anon 1024\n", 10U,
+                                                             &inactFile));
+
+        double cores = 0.0;
+        assert(!HelixMemoryControl_ParseCgroupV2CpuMax("max 100000\n", 11U,
+                                                       &cores));
+        assert(!HelixMemoryControl_ParseCgroupV2CpuMax("100000\n", 7U, &cores));
+        assert(
+            !HelixMemoryControl_ParseCgroupV2CpuMax("0 100000\n", 9U, &cores));
+        assert(
+            !HelixMemoryControl_ParseCgroupV2CpuMax("100000 0\n", 9U, &cores));
+        assert(HelixMemoryControl_ParseCgroupV2CpuMax("50000 100000\n", 13U,
+                                                      &cores));
+        assert(cores > 0.49 && cores < 0.51);
+        assert(HelixMemoryControl_ParseCgroupV2CpuMax("250000 100000\n", 14U,
+                                                      &cores));
+        assert(cores > 2.49 && cores < 2.51);
+
+        assert(!HelixMemoryControl_ParseCgroupV1CpuQuota("-1\n", 3U, "100000\n",
+                                                         7U, &cores));
+        assert(!HelixMemoryControl_ParseCgroupV1CpuQuota(
+            "- 1\n", 4U, "100000\n", 7U, &cores));
+        assert(!HelixMemoryControl_ParseCgroupV1CpuQuota(
+            "+ 150000\n", 9U, "100000\n", 7U, &cores));
+        assert(HelixMemoryControl_ParseCgroupV1CpuQuota(
+            "150000\n", 7U, "100000\n", 7U, &cores));
+        assert(cores > 1.49 && cores < 1.51);
+
+        // Container heap reserve: max(15%, 256 MiB) for >= 1 GiB; 25% for < 1
+        // GiB; never exceeds cgroup limit even on tiny containers; passthrough
+        // when unlimited or >= host RAM.
+        const size_t host16G = (size_t)((uint64_t)16ULL << 30);
+        const size_t c4G = (size_t)((uint64_t)4ULL << 30);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(host16G, 0ULL,
+                                                            false) == host16G);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(
+                   host16G, (uint64_t)1ULL << 30, true) ==
+               (size_t)((uint64_t)768ULL << 20));
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(
+                   host16G, (uint64_t)4ULL << 30, true) ==
+               (c4G - (size_t)(((uint64_t)c4G * 15ULL) / 100ULL)));
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(
+                   host16G, (uint64_t)256ULL << 20, true) ==
+               (size_t)((uint64_t)192ULL << 20));
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(
+                   host16G, (uint64_t)4ULL << 20, true) <=
+               (size_t)((uint64_t)4ULL << 20));
+
+        // Thread clamping to min(affinity, max(1, ceil(quota/period))).
+        assert(HelixMemoryControl_ClampThreadsToCpuQuota(16, 0.5, true) == 1);
+        assert(HelixMemoryControl_ClampThreadsToCpuQuota(16, 1.2, true) == 2);
+        assert(HelixMemoryControl_ClampThreadsToCpuQuota(16, 2.0, true) == 2);
+        assert(HelixMemoryControl_ClampThreadsToCpuQuota(2, 8.0, true) == 2);
+        assert(HelixMemoryControl_ClampThreadsToCpuQuota(8, 0.0, false) == 8);
+    }
+
+    // 2. Pure softMaxRegions closed-loop transitions, logarithmic startup
+    //    burst, Good-Neighbor backoff, 2.56x -> 1.5x Old headroom convergence,
+    //    and GC_HELIX_MAX_YOUNG_SIZE / evac-time nursery cap.
+    {
+        // Startup burst: 32M -> 64M -> 128M -> 192M/256M at 512 KB regions.
+        HelixSoftMaxInput sIn = {
+            .committed = 64U,
+            .curSoftMax = 64U,
+            .minRegions = 64U,
+            .softMaxCeiling = 4096U,
+            .maxRegions = 4096U,
+            .usedRegions = 40U,
+            .peakUsedRegions = 40U,
+            .gcIntensityPermille = 120U,
+            .targetIntensityPermille = 50U,
+            .youngSurvivalPermille = 300U,
+            .youngAllocRateBps = (uint64_t)1200ULL << 20,
+            .regionSize = (size_t)512U << 10,
+            .freeHostMemPermille = 600U,
+            .isOldGc = 0U,
+            .isIdleTick = 0U,
+        };
+        uint32_t sm1 = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        assert(sm1 == 128U); // 32M -> 64M
+        sIn.committed = 128U;
+        sIn.curSoftMax = 128U;
+        sIn.peakUsedRegions = 64U;
+        uint32_t sm2 = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        assert(sm2 == 256U); // 64M -> 128M
+        sIn.committed = 256U;
+        sIn.curSoftMax = 256U;
+        sIn.peakUsedRegions = 128U;
+        uint32_t sm3 = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        assert(sm3 == 384U); // 128M -> 192M
+
+        // Low-utilization (< 25% committed used) must NOT bloat softMaxRegions.
+        sIn.usedRegions = 2U;
+        sIn.peakUsedRegions = 2U;
+        assert(HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn) == 256U);
+        sIn.usedRegions = 40U;
+        sIn.peakUsedRegions = 128U;
+
+        // Explicit softMaxCeiling clamps strictly.
+        sIn.softMaxCeiling = 200U;
+        sIn.committed = 180U;
+        sIn.curSoftMax = 180U;
+        assert(HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn) == 200U);
+
+        // Good-Neighbor (< 12% free host RAM) backs off -12.5% (well above
+        // utilization gate).
+        sIn.softMaxCeiling = 4096U;
+        sIn.committed = 512U;
+        sIn.curSoftMax = 512U;
+        sIn.usedRegions = 100U;
+        sIn.peakUsedRegions = 256U;
+        sIn.freeHostMemPermille = 80U;
+        uint32_t gn = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        assert(gn == 448U);
+
+        // Idle tick decays -10%.
+        sIn.freeHostMemPermille = 700U;
+        sIn.isIdleTick = 1U;
+        uint32_t idle = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        assert(idle == 461U);
+
+        // Grow step: distinguish normal vs softMax gap vs Epsilon mode.
+        HelixGrowInput gIn = {
+            .curCommitted = 64U,
+            .softMaxRegions = 96U,
+            .softMaxCeiling = 2048U,
+            .maxRegions = 2048U,
+            .regionSize = (size_t)512U << 10,
+            .youngGcCount = 5ULL,
+            .youngAllocRateBps = (uint64_t)100ULL << 20,
+            .freeHostMemPermille = 700U,
+            .epsilonMode = 0U,
+        };
+        assert(HelixMemoryControl_ComputeGrowRegions(&gIn) == 32U); // toSoft
+        gIn.curCommitted = 512U;
+        gIn.softMaxRegions = 512U;
+        assert(HelixMemoryControl_ComputeGrowRegions(&gIn) == 128U); // +25%
+        gIn.epsilonMode = 1U;
+        assert(HelixMemoryControl_ComputeGrowRegions(&gIn) == 512U); // 2x eps
+
+        // Smooth 2.56x -> 1.50x Old headroom convergence on >= 16 GiB live.
+        // 1 GiB live (512 x 2 MiB): ~2.56x + 4 -> ~1316 regions.
+        uint32_t smallHead = HelixMemoryControl_ComputeOldHeadroomTargetRegions(
+            512U, (size_t)2U << 20, 0.65, 0U, 65536U);
+        assert(smallHead >= 1300U && smallHead <= 1330U);
+        // 10 GiB midpoint (1280 x 8 MiB): strictly between 1.50x and 2.56x.
+        uint32_t midHead = HelixMemoryControl_ComputeOldHeadroomTargetRegions(
+            1280U, (size_t)8U << 20, 0.65, 0U, 65536U);
+        assert(midHead > 1280U * 18U / 10U && midHead < 1280U * 23U / 10U);
+        // 20 GiB live (2560 x 8 MiB): 1.50x + 4 = 3844 regions.
+        uint32_t bigHead = HelixMemoryControl_ComputeOldHeadroomTargetRegions(
+            2560U, (size_t)8U << 20, 0.65, 0U, 65536U);
+        assert(bigHead >= 3840U && bigHead <= 3848U);
+
+        // GC_HELIX_MAX_YOUNG_SIZE strict override vs evac-time tightening.
+        uint32_t expYoung = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+            (size_t)8U << 30, (size_t)4U << 20, 22U, (size_t)128U << 20,
+            1000000ULL, 100U, 2048U);
+        assert(expYoung == 32U); // 128 MiB / 4 MiB
+        uint32_t normYoung = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+            (size_t)8U << 30, (size_t)4U << 20, 22U, 0U, 50000000ULL, 300U,
+            2048U);
+        uint32_t tightYoung =
+            HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+                (size_t)8U << 30, (size_t)4U << 20, 22U, 0U, 600000000ULL, 300U,
+                2048U);
+        assert(tightYoung >= 8U && tightYoung < normYoung && normYoung <= 512U);
+    }
+
+    // 3. Live runtime integration: ThreadCpuTimeNs, QueryFreeHostMemPermille,
+    //    Lazy Background Pre-Touch + decay/shrink RSS release, softMax
+    //    overshoot non-thrashing, and GC_HELIX_MODE=none Epsilon bypass.
+    {
+        uint64_t cpuA = HelixMemoryControl_ThreadCpuTimeNs();
+        volatile uint64_t sink = 0ULL;
+        for (uint32_t k = 0U; k < 200000U; k++) {
+            sink += (uint64_t)k * 3ULL;
+        }
+        (void)sink;
+        uint64_t cpuB = HelixMemoryControl_ThreadCpuTimeNs();
+        assert(cpuB > cpuA);
+
+        uint32_t hostPm =
+            HelixMemoryControl_QueryFreeHostMemPermille(&helixHeap);
+        assert(hostPm > 0U && hostPm <= 1000U);
+
+        // Compact + shrink tail first so TryGrow(8U) has guaranteed headroom.
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        (void)HelixHeap_TryShrinkTail(&helixHeap);
+        quiesceBgGcBegin();
+        bool savedPretouch =
+            HelixMemoryControl_IsPretouchEnabled(&helixHeap.memCtrl);
+        HelixMemoryControl_SetPretouchEnabled(&helixHeap, true);
+        uint32_t commBefore = HelixHeap_CommittedRegions(&helixHeap);
+        assert(commBefore + 8U <= helixHeap.maxRegions);
+        assert(HelixHeap_TryGrow(&helixHeap, 8U));
+        // Make the first 2 newly grown FREE regions cleanly zeroed + CLEAN so
+        // PretouchStep deterministically pre-touches them even when earlier
+        // tests already raised highWaterCommitted.
+        mutex_lock(&helixHeap.regionLock);
+        uint32_t commNow57 = HelixHeap_CommittedRegions(&helixHeap);
+        uint32_t cleanSeed = 0U;
+        for (uint32_t id = commBefore; id < commNow57 && cleanSeed < 2U; id++) {
+            HelixRegion *r = &helixHeap.regions[id];
+            if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
+                HELIX_REGION_FREE) {
+                uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                                  helixHeap.regionShift, id);
+                memset((void *)base, 0, helixHeap.regionSize);
+                atomic_store_explicit(&r->dirtyLimit, base,
+                                      memory_order_release);
+                r->decayState = HELIX_REGION_DECAY_CLEAN;
+                HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+                uint32_t w = id >> 6;
+                uint64_t bm = 1ULL << (id & 63U);
+                helixHeap.freeHotBitmap[w] &= ~bm;
+                helixHeap.freeColdBitmap[w] |= bm;
+                cleanSeed++;
+            }
+        }
+        atomic_store_explicit(
+            &helixHeap.memCtrl.pretouchPendingRange,
+            HelixMemoryControl_PackPretouchRange(commBefore, commNow57),
+            memory_order_release);
+        mutex_unlock(&helixHeap.regionLock);
+        uint32_t freeBefore = atomic_load_explicit(&helixHeap.freeRegionCount,
+                                                   memory_order_acquire);
+        // Temporarily set freeHostMemPermille high so test is deterministic
+        // even on low-free-RAM CI hosts; invalidated immediately after.
+        uint64_t nowNs = Time_current_nanos();
+        atomic_store_explicit(&helixHeap.memCtrl.freeHostMemPermille, 800U,
+                              memory_order_relaxed);
+        atomic_store_explicit(&helixHeap.memCtrl.lastHostMemProbeNs, nowNs,
+                              memory_order_release);
+        uint64_t ptBefore = atomic_load_explicit(
+            &helixHeap.memCtrl.pretouchedRegions, memory_order_acquire);
+        bool savedBlocked = atomic_load_explicit(&helixHeap.youngGcBlocked,
+                                                 memory_order_acquire);
+        // Verify safety gate: PretouchStep must return 0 while youngGcBlocked.
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_release);
+        assert(HelixMemoryControl_PretouchStep(&helixHeap, 2U) == 0U);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_release);
+        uint32_t touchedNow = HelixMemoryControl_PretouchStep(&helixHeap, 2U);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, savedBlocked,
+                              memory_order_release);
+        uint64_t ptAfter = atomic_load_explicit(
+            &helixHeap.memCtrl.pretouchedRegions, memory_order_acquire);
+        assert(touchedNow == cleanSeed && cleanSeed == 2U);
+        assert(ptAfter == ptBefore + touchedNow);
+        assert(HelixRegion_HasFlag(&helixHeap.regions[commBefore],
+                                   HELIX_REGION_FLAG_PRETOUCHED));
+        uint32_t freeAfter = atomic_load_explicit(&helixHeap.freeRegionCount,
+                                                  memory_order_acquire);
+        assert(freeAfter == freeBefore);
+
+        // Verify ClearRegionMetadata preserves HELIX_REGION_FLAG_PRETOUCHED on
+        // partial-use (dirty = base + 4096 + PRETOUCHED) regions so
+        // TryShrinkTail releases the full pre-touched span and clears the flag.
+        uintptr_t basePartial = HelixRegion_Base(
+            helixHeap.heapBase, helixHeap.regionShift, commBefore + 1U);
+        atomic_store_explicit(&helixHeap.regions[commBefore + 1U].dirtyLimit,
+                              basePartial + (uintptr_t)4096U,
+                              memory_order_release);
+        HelixHeap_ClearRegionMetadata(&helixHeap, commBefore + 1U, true);
+        assert(HelixRegion_HasFlag(&helixHeap.regions[commBefore + 1U],
+                                   HELIX_REGION_FLAG_PRETOUCHED));
+        (void)HelixHeap_TryShrinkTail(&helixHeap);
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[commBefore],
+                                    HELIX_REGION_FLAG_PRETOUCHED));
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[commBefore + 1U],
+                                    HELIX_REGION_FLAG_PRETOUCHED));
+
+        // Non-tail pre-touched CLEAN region in freeColdBitmap must be decayed
+        // and have PRETOUCHED cleared by DecayFreeRegionsMode(&helixHeap,true).
+        uint32_t nonTailId = UINT32_MAX;
+        mutex_lock(&helixHeap.regionLock);
+        uint32_t commPostShrink = HelixHeap_CommittedRegions(&helixHeap);
+        for (uint32_t id = 0U; id < commPostShrink; id++) {
+            HelixRegion *r = &helixHeap.regions[id];
+            if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
+                HELIX_REGION_FREE) {
+                uintptr_t b = HelixRegion_Base(helixHeap.heapBase,
+                                               helixHeap.regionShift, id);
+                atomic_store_explicit(&r->dirtyLimit, b, memory_order_release);
+                r->decayState = HELIX_REGION_DECAY_CLEAN;
+                HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+                uint32_t w = id >> 6;
+                uint64_t bm = 1ULL << (id & 63U);
+                helixHeap.freeHotBitmap[w] &= ~bm;
+                helixHeap.freeColdBitmap[w] |= bm;
+                nonTailId = id;
+                break;
+            }
+        }
+        atomic_store_explicit(&helixHeap.memCtrl.pretouchPendingRange,
+                              HelixMemoryControl_PackPretouchRange(
+                                  commPostShrink, commPostShrink),
+                              memory_order_release);
+        mutex_unlock(&helixHeap.regionLock);
+        assert(nonTailId != UINT32_MAX);
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[nonTailId],
+                                    HELIX_REGION_FLAG_PRETOUCHED));
+
+        // Verify explicit softMaxCeiling overshoot watermark prevents infinite
+        // back-to-back zero-reclaim Old GC loops when 0 < oldR < baseDyn
+        // (where oldTriggerMinRegions == 0) and committed > softMaxCeiling.
+        assert(HelixHeap_TryGrow(&helixHeap, 8U));
+        uint32_t commOver = HelixHeap_CommittedRegions(&helixHeap);
+        HelixMemoryControl_SetSoftMaxBytes(
+            &helixHeap, (size_t)(commOver - 8U) << helixHeap.regionShift);
+        uint32_t oldBeforeSoft =
+            atomic_load_explicit(&helixHeap.oldRegionCount,
+                                 memory_order_relaxed) +
+            atomic_load_explicit(&helixHeap.humongousRegionCount,
+                                 memory_order_relaxed);
+        // Simulate Old GC completion with survivingOldR == oldBeforeSoft <
+        // baseDyn while committed remains > softMaxCeiling.
+        helix_updateOldTriggerAfterMajorGC(&helixHeap, true);
+        uint32_t retryMin = atomic_load_explicit(
+            &helixHeap.memCtrl.softMaxOldRetryMinRegions, memory_order_acquire);
+        assert(retryMin > oldBeforeSoft);
+        atomic_store_explicit(&helixHeap.bgRequestOld, false,
+                              memory_order_release);
+        HelixCollector_CheckTriggers(&helixHeap);
+        assert(!atomic_load_explicit(&helixHeap.bgRequestOld,
+                                     memory_order_acquire));
+        HelixMemoryControl_SetSoftMaxBytes(&helixHeap, 0U);
+        (void)HelixHeap_TryShrinkTail(&helixHeap);
+        atomic_store_explicit(&helixHeap.memCtrl.lastHostMemProbeNs, 0ULL,
+                              memory_order_release);
+
+        // Runtime GC_HELIX_MODE=none Epsilon bypass: allocations &
+        // CollectExplicit must perform ZERO Young/Old/Full collections.
+        uint64_t y0 =
+            atomic_load_explicit(&helixHeap.youngGcCount, memory_order_acquire);
+        uint64_t o0 =
+            atomic_load_explicit(&helixHeap.oldGcCount, memory_order_acquire);
+        uint64_t f0 =
+            atomic_load_explicit(&helixHeap.fullGcCount, memory_order_acquire);
+        HelixMemoryControl_SetEpsilonMode(&helixHeap, true);
+        quiesceBgGcEnd();
+
+        for (int i = 0; i < 64; i++) {
+            ArrayHeader *a = (ArrayHeader *)scalanative_GC_alloc_array(
+                byteArrayRtti, 4096U, 1U);
+            assert(a != NULL);
+            ((uint8_t *)(a + 1))[0] = (uint8_t)i;
+        }
+        HelixCollector_CheckTriggers(&helixHeap);
+        HelixCollector_CollectExplicit(&helixHeap);
+        assert(atomic_load_explicit(&helixHeap.youngGcCount,
+                                    memory_order_acquire) == y0);
+        assert(atomic_load_explicit(&helixHeap.oldGcCount,
+                                    memory_order_acquire) == o0);
+        assert(atomic_load_explicit(&helixHeap.fullGcCount,
+                                    memory_order_acquire) == f0);
+
+        // Restore normal mode and run a clean Young + Full GC verifying zero
+        // corruption and strictly positive gcCpuTimeNs delta accounting.
+        HelixMemoryControl_SetEpsilonMode(&helixHeap, false);
+        HelixMemoryControl_SetPretouchEnabled(&helixHeap, savedPretouch);
+        uint64_t gcCpuBefore = atomic_load_explicit(
+            &helixHeap.memCtrl.gcCpuTimeNs, memory_order_acquire);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        uint64_t gcCpuAfter = atomic_load_explicit(
+            &helixHeap.memCtrl.gcCpuTimeNs, memory_order_acquire);
+        assert(gcCpuAfter > gcCpuBefore);
+    }
+
+    printf("[Test 57] PASS (cgroup v1/v2, softMax closed-loop, 2.56x->1.5x, "
+           "pre-touch, GC_HELIX_MODE=none Epsilon OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128 regions)
     // so young GC, old grouping, CRDT, and chasing mode trigger aggressively.
@@ -14722,6 +15145,7 @@ int main(void) {
     test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices();
     test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking();
     test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy();
+    test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

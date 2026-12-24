@@ -2702,6 +2702,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                         deferredYoungReclaim, oldActiveNow);
     }
     HelixHeap_RefillEmergencyReserve(heap);
+    HelixMemoryControl_OnGcCycleEnd(heap, false, cycleStartNs, nowNs,
+                                    reclaimed);
     MemoryPools_afterCollection();
     jmx_stats_record_collection(cycleStartNs, nowNs);
 
@@ -2732,8 +2734,25 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
 bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                 uint32_t youngR, uint32_t freeR) {
-    if (committed == 0U || youngR == 0U) {
+    if (committed == 0U || youngR == 0U ||
+        HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
         return false;
+    }
+    size_t explicitMaxYoung =
+        HelixMemoryControl_ExplicitMaxYoungBytes(&heap->memCtrl);
+    uint32_t maxYoungCapR = 0U;
+    if (explicitMaxYoung > 0U ||
+        (!heap->maxYoungRatioExplicit &&
+         (uint64_t)heap->heapMaxBytes >= ((uint64_t)4ULL << 30))) {
+        maxYoungCapR = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+            heap->heapMaxBytes, heap->regionSize, heap->regionShift,
+            explicitMaxYoung,
+            atomic_load_explicit(&heap->estimatedYoungGcNs,
+                                 memory_order_relaxed),
+            (uint32_t)atomic_load_explicit(&heap->youngSurvivalPermille,
+                                           memory_order_relaxed),
+            atomic_load_explicit(&heap->memCtrl.softMaxRegions,
+                                 memory_order_relaxed));
     }
     HelixYoungTriggerInput in = {
         .committed = committed,
@@ -2774,6 +2793,8 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
             atomic_load_explicit(&heap->stressEvacEnabled, memory_order_relaxed)
                 ? 1U
                 : 0U,
+        .maxYoungCapRegions = maxYoungCapR,
+        .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
     };
     return HelixPolicy_ShouldTriggerYoungGC(&in);
 }

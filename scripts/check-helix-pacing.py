@@ -136,6 +136,8 @@ class _HelixYoungTriggerInputC(ctypes.Structure):
         ("oldGcActive", ctypes.c_uint8),
         ("hasUsableRecycledGaps", ctypes.c_uint8),
         ("stressEvacEnabled", ctypes.c_uint8),
+        ("maxYoungCapRegions", ctypes.c_uint32),
+        ("softMaxCeiling", ctypes.c_uint32),
     ]
 
 
@@ -172,6 +174,7 @@ class _HelixOldTriggerInputC(ctypes.Structure):
         ("youngAllocRateBps", ctypes.c_uint64),
         ("youngSurvivalPermille", ctypes.c_uint32),
         ("estimatedOldGcNs", ctypes.c_uint64),
+        ("softMaxCeiling", ctypes.c_uint32),
     ]
 
 

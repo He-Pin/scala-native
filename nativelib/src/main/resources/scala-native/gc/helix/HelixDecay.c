@@ -127,12 +127,13 @@ static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
     uintptr_t dirty =
         atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
-    if (dirty <= base) {
+    bool wasPretouched = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+    if (dirty <= base && !wasPretouched) {
         r->decayState = HELIX_REGION_DECAY_CLEAN;
         r->idleCycles = 0;
         return;
     }
-    size_t len = (size_t)(dirty - base);
+    size_t len = wasPretouched ? heap->regionSize : (size_t)(dirty - base);
 #ifndef _WIN32
     size_t pageSize = (size_t)getPageSize();
     if (pageSize > 1U) {
@@ -142,24 +143,29 @@ static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
         }
     }
 #endif
+    bool released = false;
 #if defined(__linux__)
     bool dontNeedZeroes = helixLinuxMadvDontNeedZeroes();
-    if (aggressive || r->decayState == HELIX_REGION_DECAY_MUZZY) {
+    if (aggressive || r->decayState == HELIX_REGION_DECAY_MUZZY ||
+        (wasPretouched && dirty <= base && dontNeedZeroes)) {
         if (dontNeedZeroes) {
             if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
                 atomic_store_explicit(&r->dirtyLimit, base,
                                       memory_order_release);
                 r->decayState = HELIX_REGION_DECAY_CLEAN;
+                released = true;
             }
-        } else if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+        } else if (r->decayState != HELIX_REGION_DECAY_MUZZY || wasPretouched) {
 #ifdef MADV_FREE
             if (madvise((void *)base, len, MADV_FREE) == 0 ||
                 madvise((void *)base, len, MADV_DONTNEED) == 0) {
                 r->decayState = HELIX_REGION_DECAY_MUZZY;
+                released = true;
             }
 #else
             if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
                 r->decayState = HELIX_REGION_DECAY_MUZZY;
+                released = true;
             }
 #endif
         }
@@ -167,6 +173,7 @@ static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
 #ifdef MADV_FREE
         if (madvise((void *)base, len, MADV_FREE) == 0) {
             r->decayState = HELIX_REGION_DECAY_MUZZY;
+            released = true;
         } else if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
             if (dontNeedZeroes) {
                 atomic_store_explicit(&r->dirtyLimit, base,
@@ -175,6 +182,7 @@ static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
             } else {
                 r->decayState = HELIX_REGION_DECAY_MUZZY;
             }
+            released = true;
         }
 #else
         if (madvise((void *)base, len, MADV_DONTNEED) == 0) {
@@ -185,37 +193,44 @@ static void helixReleaseRegionPages(HelixHeap *heap, uint32_t id,
             } else {
                 r->decayState = HELIX_REGION_DECAY_MUZZY;
             }
+            released = true;
         }
 #endif
     }
 #elif defined(__APPLE__)
     (void)aggressive;
-    if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+    if (r->decayState != HELIX_REGION_DECAY_MUZZY || wasPretouched) {
         // MADV_FREE_REUSABLE immediately lowers macOS phys_footprint/RSS while
         // preserving dirtyLimit so reuse still zeroes unpurged bytes.
         if (madvise((void *)base, len, MADV_FREE_REUSABLE) == 0) {
             r->decayState = HELIX_REGION_DECAY_MUZZY;
+            released = true;
         }
     }
 #elif defined(_WIN32)
     (void)aggressive;
-    if (r->decayState != HELIX_REGION_DECAY_MUZZY) {
+    if (r->decayState != HELIX_REGION_DECAY_MUZZY || wasPretouched) {
         if (VirtualAlloc((void *)base, len, MEM_RESET, PAGE_READWRITE) !=
             NULL) {
             r->decayState = HELIX_REGION_DECAY_MUZZY;
+            released = true;
         }
     }
 #else
     (void)aggressive;
     (void)len;
+    released = true;
 #endif
     r->idleCycles = 0;
+    if (released) {
+        HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+    }
 }
 
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
     uint32_t warmFloor = helixComputeDecayWarmFloor(heap, false);
     uint32_t hotCount = 0U;
-    bool hasMuzzy = false;
+    bool hasColdDecayable = false;
 #if defined(__linux__)
     bool checkMuzzy = helixLinuxMadvDontNeedZeroes();
 #endif
@@ -231,24 +246,35 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
             return true;
         }
     }
+    uint32_t warmSeen = hotCount;
+    for (uint32_t w = 0; w < wordLimit && !hasColdDecayable; w++) {
+        uint64_t bits = heap->freeColdBitmap[w];
+        while (bits != 0ULL) {
+            uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            if (id >= committed) {
+                break;
+            }
+            HelixRegion *r = &heap->regions[id];
 #if defined(__linux__)
-    if (checkMuzzy) {
-        for (uint32_t w = 0; w < wordLimit && !hasMuzzy; w++) {
-            uint64_t bits = heap->freeColdBitmap[w];
-            while (bits != 0ULL) {
-                uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
-                bits &= bits - 1ULL;
-                if (id < committed &&
-                    heap->regions[id].decayState == HELIX_REGION_DECAY_MUZZY) {
-                    hasMuzzy = true;
+            if (checkMuzzy && r->decayState == HELIX_REGION_DECAY_MUZZY) {
+                hasColdDecayable = true;
+                break;
+            }
+#endif
+            if (r->decayState == HELIX_REGION_DECAY_CLEAN &&
+                HelixRegion_HasFlagRelaxed(r, HELIX_REGION_FLAG_PRETOUCHED)) {
+                if (warmSeen < warmFloor) {
+                    warmSeen++;
+                } else {
+                    hasColdDecayable = true;
                     break;
                 }
             }
         }
     }
-#endif
     mutex_unlock(&heap->regionLock);
-    return hasMuzzy;
+    return hasColdDecayable;
 }
 
 void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
@@ -361,6 +387,42 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         }
 #endif
 
+        // Cross-platform cold pass for non-tail pre-touched CLEAN regions:
+        // keep recently pre-touched lookahead regions warm within `warmFloor`
+        // during non-aggressive ticks, and release excess / aggressive regions
+        // back to the OS so non-tail pre-touched RSS cannot leak indefinitely.
+        uint32_t warmUsed = hotDirtySeen;
+        for (uint32_t w = 0; w < wordLimit && batchCount < maxBatch; w++) {
+            uint64_t bits = heap->freeColdBitmap[w];
+            while (bits != 0ULL && batchCount < maxBatch) {
+                uint32_t bitIdx = (uint32_t)__builtin_ctzll(bits);
+                uint64_t bitMask = 1ULL << bitIdx;
+                bits &= bits - 1ULL;
+                uint32_t id = (w << 6) + bitIdx;
+                if (id >= committed)
+                    break;
+                HelixRegion *r = &heap->regions[id];
+                if (r->decayState != HELIX_REGION_DECAY_CLEAN ||
+                    !HelixRegion_HasFlagRelaxed(r,
+                                                HELIX_REGION_FLAG_PRETOUCHED)) {
+                    continue;
+                }
+                if (!aggressive && warmUsed < warmFloor) {
+                    warmUsed++;
+                    continue;
+                }
+                if (r->idleCycles < 255U)
+                    r->idleCycles++;
+                bool canUnlink = (avail - batchCount > minSafeFree);
+                if (canUnlink && (aggressive || r->idleCycles >= 4U)) {
+                    heap->freeColdBitmap[w] &= ~bitMask;
+                    atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
+                                          memory_order_release);
+                    batch[batchCount++] = id;
+                }
+            }
+        }
+
         if (batchCount > 0U) {
             atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
                                       memory_order_relaxed);
@@ -403,7 +465,19 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    uint32_t softCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
+    uint32_t curCommHint = HelixHeap_CommittedRegions(heap);
+    uint32_t freeHostPm = atomic_load_explicit(
+        &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
     uint32_t target = usedR * 2U + 8U;
+    if (softCeiling > 0U && curCommHint > softCeiling) {
+        uint32_t tightSoft = usedR + (usedR >> 2) + 8U;
+        uint32_t softTarget = tightSoft > softCeiling ? tightSoft : softCeiling;
+        uint32_t midTarget = usedR + (usedR >> 1) + 8U;
+        target = softTarget < midTarget ? softTarget : midTarget;
+    } else if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        target = usedR + (usedR >> 1) + 8U;
+    }
     if (target < minKeep)
         target = minKeep;
 
@@ -462,6 +536,38 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
                               memory_order_release);
         atomic_store_explicit(&heap->committedRegions, newCommitted,
                               memory_order_release);
+        // Keep closed-loop softMaxRegions synchronized with the shrunk tail so
+        // a past spike does not immediately re-expand the heap on the next low-
+        // utilization collection.
+        uint32_t curSoft = atomic_load_explicit(&heap->memCtrl.softMaxRegions,
+                                                memory_order_acquire);
+        while (curSoft > newCommitted) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->memCtrl.softMaxRegions, &curSoft, newCommitted,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+        if (softCeiling > 0U && newCommitted <= softCeiling) {
+            atomic_store_explicit(&heap->memCtrl.softMaxOldRetryMinRegions, 0U,
+                                  memory_order_release);
+        }
+        uint64_t ptPacked = atomic_load_explicit(
+            &heap->memCtrl.pretouchPendingRange, memory_order_relaxed);
+        uint32_t ptStart = HelixMemoryControl_PretouchRangeStart(ptPacked);
+        uint32_t ptEnd = HelixMemoryControl_PretouchRangeEnd(ptPacked);
+        if (ptStart > newCommitted || ptEnd > newCommitted) {
+            if (ptStart > newCommitted) {
+                ptStart = newCommitted;
+            }
+            if (ptEnd > newCommitted) {
+                ptEnd = newCommitted;
+            }
+            atomic_store_explicit(
+                &heap->memCtrl.pretouchPendingRange,
+                HelixMemoryControl_PackPretouchRange(ptStart, ptEnd),
+                memory_order_release);
+        }
         // Clamp active pool stripe counts to the new committed tier ceiling
         // using an atomic CAS-min loop (synchronizing cleanly with lock-free
         // contention expansion in HelixActivePool_NoteContention).

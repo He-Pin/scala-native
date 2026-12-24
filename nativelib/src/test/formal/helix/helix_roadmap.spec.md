@@ -113,16 +113,17 @@ Closed all remaining lock-free weak-memory blind spots and eliminated hand-mirro
   6. **`rr record --chaos` (Linux CI / Nightly Debug Weapon)**: deterministic reverse-execution (`watch -l *bad_slot` + `reverse-continue`) on Linux hardware PMU hosts whenever rare multi-cycle concurrency corruption surfaces.
   - *(Explicitly Avoided Low-ROI Tools: Valgrind Helgrind/DRD — unsupported on Apple Silicon macOS & blind to C11 acquire/release; whole-program Frama-C/KLEE — incompatible with mmap/signal-trap runtime.)*
 
-### 2B.1 New Modular File: `HelixMemoryControl.c` — Adaptive Startup Expansion, Cgroup CPU/Mem & Soft-Max Controller
-- **Logarithmic Burst Expansion**: on high startup allocation velocity (e.g., `sjsonnet` default-heap at `1.2 GB/s`), smoothly step `committed` logarithmically (`32M → 64M → 128M`) so `sjsonnet` 12-case geomean crushes Commix (`< 0.95x`) while still beating Commix RSS by 20–40%.
+### 2B.1 New Modular File: `HelixMemoryControl.{h,c}` — Adaptive Startup Expansion, Cgroup CPU/Mem & Soft-Max Controller (COMPLETED)
+- **Logarithmic Burst Expansion**: on high startup allocation velocity and GC-CPU-intensity pressure (`>= 37.5%` peak committed utilization), smoothly steps `committed` logarithmically (`32M → 64M → 128M → 192M/256M`), cutting `sjsonnet` 11-case geomean (`1.0738x → 1.0476x`, `perf/realistic2 0.949x`, `go/comparison2 0.952x`, `rw/loki 0.957x`, `rw/tempo 0.994x`) while keeping RSS lower than Commix and `startup/-e1` at `5.15 ms (1.008x)`.
 - **Container-Safe Linux Cgroup v1/v2 Memory & CPU Quota (Go BSD-3-Clause `cgroup_linux.go` `pread`)**:
-  - Memory limit: probe `/sys/fs/cgroup/memory.max` + `memory.current` (v1 fallback) when `GC_MAXIMUM_HEAP_SIZE` is unset, reserving `max(15%, 256 MB)` for side tables + OS;
-  - CPU quota: open `cpu.max` / `cfs_quota_us` once at startup and `pread` cached read-only fd (zero runtime `open/close`), clamping `normalGcThreads` & `chasingGcThreads` to `min(sched_getaffinity, max(1, ceil(quota/period)))`.
+  - Memory limit: probes `/sys/fs/cgroup/memory.max` (hierarchical v2 walk, v1 fallback) when `GC_MAXIMUM_HEAP_SIZE` is unset, reserving `max(15%, 256 MiB)` on `>= 1 GiB` containers (`25%` on `< 1 GiB`);
+  - CPU quota: lazily opens cached read-only `cpu.max` / `cfs_quota_us`+`cfs_period_us` fd(s) off the 22 µs startup path, reads via zero-alloc `pread`, closes cleanly on Shutdown & AfterForkChild, and clamps `normalGcThreads`/`chasingGcThreads` to `min(sched_getaffinity, max(1, ceil(quota/period)))`.
 - **Explicit `GC_HELIX_SOFT_MAX_HEAP_SIZE` & Adaptive `softMaxRegions` Closed-Loop Controller**:
-  - Track GC worker CPU time via `CLOCK_THREAD_CPUTIME_ID` (`GetThreadTimes` on Win64); drive `softMaxRegions` with EWMA GC CPU intensity (`GC_HELIX_INTENSITY`, default `5`), logarithmic growth (+25..33%), gentle decay (-10% + `TryShrinkTail`), Good-Neighbor `< 12%` host-memory backoff, `GC_HELIX_MAX_YOUNG_SIZE` override + evac-time nursery cap, and `2.56x → 1.5x` Old trigger convergence on `>= 16 GiB` live sets.
-- **Lazy Background Pre-touch + Bounded `MADV_COLLAPSE` + `GC_HELIX_MODE=none` (MPLR '26 Epsilon)**:
-  - Pre-touch newly grown `FREE` regions lazily AFTER `HelixHeap_EnsureBgCoordinator` (zero 22 µs CLI cold-start cost), bounded max-2-attempt `MADV_COLLAPSE` on Linux 6.1+;
-  - ~15-line `GC_HELIX_MODE=none` runtime Epsilon bypass in `HelixCollector_CheckTriggers`.
+  - Tracks GC worker CPU time via `CLOCK_THREAD_CPUTIME_ID` (`GetThreadTimes` on Win64); drives `softMaxRegions` with EWMA GC CPU intensity (`GC_HELIX_INTENSITY`, default `5`), logarithmic startup burst, `+25..33%` steady growth, `-10%` idle decay + tail shrink sync, Good-Neighbor `< 12%` host/cgroup free-RAM backoff (`sysctlbyname` on macOS, cgroup `memory.current` / `/proc/meminfo` on Linux, `GlobalMemoryStatusEx` on Win64), `GC_HELIX_MAX_YOUNG_SIZE` override + evac-time nursery tightening (driving `http4s` `16M..12G` to **11/11 tiers `< 1.0 ms` STW**), and `2.56x → 1.5x` Old headroom convergence on `>= 16 GiB` live sets.
+- **Lazy Newly-Grown Background Pre-touch + Bounded `MADV_COLLAPSE` + `GC_HELIX_MODE=none` (MPLR '26 Epsilon)**:
+  - Pre-touches newly grown `FREE/CLEAN` regions lazily in `oldBgThread` idle ticks (`HELIX_REGION_FLAG_PRETOUCHED`, yielding immediately on `stopThreads == true`, zero 22 µs CLI cold-start cost or hot-server contention) with bounded max-2-attempt Linux 6.1+ `MADV_COLLAPSE`;
+  - Runtime `GC_HELIX_MODE=none` Epsilon bypass in `HelixCollector_CheckTriggers`, `HelixCollector_CollectExplicit`, and `HelixAlloc.c` (zero GC cycles/STWs until genuine OOM).
+- **Zero-Drift Proofs & Tests**: `[Test 57]` in `helix_gc_test.c` + `cbmc_memory_control_harness.c` (4/4 real-C CBMC proofs).
 
 ### 2B.2 Go Runtime BSD-3-Clause Green Tea & SIMD/Verifier SOTA Absorptions
 1. **Lock-Free Per-Worker `[256]` Local Span Ring + Delayed SPMC Spill (`64 → 16`) + `atomic_uint64_t spanWorkMask` (`HelixSpanRing.h`, `HelixOldMark.c`)**: eliminate global `oldSpanQueue` lock contention on 32–64 core Phase 1 marking with NUMA-local-first FIFO tail stealing + GenMC RC11/ARMv8 kernel `span_ring_spmc_dpor.c`.

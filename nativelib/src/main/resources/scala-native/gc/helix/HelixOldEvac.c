@@ -881,11 +881,11 @@ void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
     if (postCommitted < heap->maxRegions &&
         (double)survivingOldR >=
             (double)postCommitted * (heap->oldTriggerRatio * 0.75)) {
-        double targetDenom = heap->oldTriggerRatio * 0.60;
-        if (targetDenom < 0.25)
-            targetDenom = 0.25;
         uint32_t desiredCommitted =
-            (uint32_t)((double)survivingOldR / targetDenom) + 4U;
+            HelixMemoryControl_ComputeOldHeadroomTargetRegions(
+                survivingOldR, heap->regionSize, heap->oldTriggerRatio,
+                HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
+                heap->maxRegions);
         if (desiredCommitted > postCommitted) {
             HelixHeap_TryGrow(heap, desiredCommitted - postCommitted);
             postCommitted = HelixHeap_CommittedRegions(heap);
@@ -900,6 +900,31 @@ void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
         postCommitted, heap->maxRegions, survivingOldR, baseDyn);
     atomic_store_explicit(&heap->oldTriggerMinRegions, hysteresisFloor,
                           memory_order_release);
+
+    // Update post-Old-GC soft-max overshoot retry watermark so an explicit
+    // softMaxCeiling < postCommitted with retained non-reclaimable Old regions
+    // (including 0 < survivingOldR < baseDyn where hysteresisFloor == 0) never
+    // spins back-to-back zero-reclaim Old GCs.
+    uint32_t softCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl);
+    if (HelixMemoryControl_IsSoftMaxExplicit(&heap->memCtrl) &&
+        postCommitted > softCeiling) {
+        uint32_t headroom = postCommitted > survivingOldR
+                                ? (postCommitted - survivingOldR)
+                                : 0U;
+        uint32_t add = headroom >> 2;
+        if (add < 2U) {
+            add = 2U;
+        }
+        uint64_t retry64 = (uint64_t)survivingOldR + (uint64_t)add;
+        uint32_t retryMin = retry64 > (uint64_t)postCommitted
+                                ? postCommitted
+                                : (uint32_t)retry64;
+        atomic_store_explicit(&heap->memCtrl.softMaxOldRetryMinRegions,
+                              retryMin, memory_order_release);
+    } else {
+        atomic_store_explicit(&heap->memCtrl.softMaxOldRetryMinRegions, 0U,
+                              memory_order_release);
+    }
 }
 
 // Hand the full GC worker pool to a preemptive Young GC while Old Phase 4
@@ -2019,6 +2044,8 @@ final_mark_in_stw:;
     jmx_stats_record_collection(cycleStartNs, endNs);
 
     mutex_unlock(&heap->gcCycleLock);
+    HelixMemoryControl_OnGcCycleEnd(heap, true, cycleStartNs, endNs,
+                                    emptyReclaimed + groupReclaimedTotal);
     HelixHeap_DecayFreeRegionsMode(heap, true);
 
     HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);

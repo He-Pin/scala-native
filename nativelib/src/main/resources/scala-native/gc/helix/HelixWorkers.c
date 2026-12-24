@@ -45,6 +45,14 @@ static int getProcessorCount(void) {
 #else
     long nLong = sysconf(_SC_NPROCESSORS_ONLN);
     int n = (nLong > 0) ? (int)nLong : 1;
+#ifdef __linux__
+    if (helixHasStartupAffinity) {
+        int aff = CPU_COUNT(&helixStartupAffinity);
+        if (aff > 0 && aff < n) {
+            n = aff;
+        }
+    }
+#endif
 #endif
     if (n < 1)
         n = 1;
@@ -115,7 +123,8 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
         return;
     }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    int nprocs = getProcessorCount();
+    int nprocs = HelixMemoryControl_ResolveEffectiveProcsLocked(
+        heap, getProcessorCount());
     int defaultThreads = HelixHeap_ComputeDefaultNormalThreads(nprocs);
 #ifdef SCALANATIVE_GC_CONFIG_THREADS
     defaultThreads = SCALANATIVE_GC_CONFIG_THREADS;
@@ -207,7 +216,12 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
                               memory_order_release);
         helix_mutex_unlock(&heap->workerLock);
 
+        uint64_t cpuT0 = HelixMemoryControl_ThreadCpuTimeNs();
         HelixCollector_ExecuteWorkerTask(heap, id, task);
+        uint64_t cpuT1 = HelixMemoryControl_ThreadCpuTimeNs();
+        if (cpuT1 > cpuT0) {
+            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuT1 - cpuT0);
+        }
 
         helix_mutex_lock(&heap->workerLock);
         heap->runningWorkersForTask--;
@@ -387,7 +401,9 @@ helixOldBackgroundCoordinator(void *rawArg) {
     for (;;) {
         bool doIdleDecay = false;
         bool doPeriodicGc = false;
-        bool hasDecayable = HelixHeap_HasDecayableFreeRegions(heap);
+        bool hasIdleWork =
+            HelixHeap_HasDecayableFreeRegions(heap) ||
+            HelixMemoryControl_HasPendingPretouch(&heap->memCtrl);
         helix_mutex_lock(&heap->bgLock);
         while (
             !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) &&
@@ -396,7 +412,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 &heap->periodicGcIntervalNs, memory_order_acquire);
             uint64_t waitNs = 0ULL;
             bool hasTimer = false;
-            if (hasDecayable) {
+            if (hasIdleWork) {
                 waitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
                 hasTimer = true;
             }
@@ -445,7 +461,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
                 }
             } else {
                 helix_cond_wait(&heap->oldBgWakeCond, &heap->bgLock);
-                hasDecayable = false;
+                hasIdleWork = false;
                 if (!atomic_load_explicit(&heap->bgShutdown,
                                           memory_order_acquire) &&
                     !atomic_load_explicit(&heap->bgRequestOld,
@@ -476,7 +492,8 @@ helixOldBackgroundCoordinator(void *rawArg) {
             }
             HelixHeap_NotifyGcProgress(heap);
         } else if (doPeriodicGc) {
-            if (!HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
+            if (!HelixMemoryControl_IsEpsilon(&heap->memCtrl) &&
+                !HelixHeap_HasUsableRecycledGapHeadroom(heap)) {
                 bool ranGc = false;
                 uint32_t yR = atomic_load_explicit(&heap->youngRegionCount,
                                                    memory_order_relaxed);
@@ -509,8 +526,12 @@ helixOldBackgroundCoordinator(void *rawArg) {
             atomic_store_explicit(&heap->periodicGcRunning, false,
                                   memory_order_release);
             HelixHeap_NotifyGcProgress(heap);
-        } else if (doIdleDecay && HelixHeap_HasDecayableFreeRegions(heap)) {
-            HelixHeap_DecayFreeRegionsMode(heap, false);
+        } else if (doIdleDecay) {
+            HelixMemoryControl_OnIdleTick(heap);
+            if (HelixHeap_HasDecayableFreeRegions(heap)) {
+                HelixHeap_DecayFreeRegionsMode(heap, false);
+            }
+            (void)HelixMemoryControl_PretouchStep(heap, 2U);
         }
     }
     return (ThreadRoutineReturnType)0;
@@ -1204,8 +1225,13 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                               memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
+        uint64_t cpuT0 = HelixMemoryControl_ThreadCpuTimeNs();
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
+        uint64_t cpuT1 = HelixMemoryControl_ThreadCpuTimeNs();
+        if (cpuT1 > cpuT0) {
+            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuT1 - cpuT0);
+        }
         helix_aggregateTaskSkewReport(
             heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, outWarn);
         return;
@@ -1224,8 +1250,13 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
                               memory_order_release);
         memset(&heap->workerMetrics[HELIX_WORKER_ID_COORDINATOR], 0,
                sizeof(HelixWorkerMetrics));
+        uint64_t cpuT0 = HelixMemoryControl_ThreadCpuTimeNs();
         HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR,
                                          task);
+        uint64_t cpuT1 = HelixMemoryControl_ThreadCpuTimeNs();
+        if (cpuT1 > cpuT0) {
+            HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl, cpuT1 - cpuT0);
+        }
         helix_aggregateTaskSkewReport(
             heap, task, 1, 0, HELIX_WORKER_ID_COORDINATOR, false, outWarn);
         return;
@@ -1258,7 +1289,13 @@ HELIX_INTERNAL void helix_dispatchTaskLocked(HelixHeap *heap,
 
     // Calling thread uses dedicated slot HELIX_WORKER_ID_COORDINATOR (64),
     // never colliding with helper worker IDs 0..HELIX_MAX_GC_THREADS-1.
+    uint64_t coordCpuT0 = HelixMemoryControl_ThreadCpuTimeNs();
     HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR, task);
+    uint64_t coordCpuT1 = HelixMemoryControl_ThreadCpuTimeNs();
+    if (coordCpuT1 > coordCpuT0) {
+        HelixMemoryControl_AddGcCpuTimeNs(&heap->memCtrl,
+                                          coordCpuT1 - coordCpuT0);
+    }
 
     // Wait for all dispatched (and chasing-boosted) workers to finish.
     // Scan `0..scanBgWorkers-1` to capture every slot a chasing-boosted helper

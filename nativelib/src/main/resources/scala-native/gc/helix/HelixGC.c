@@ -29,8 +29,18 @@ static size_t helixSettingsMinHeapSize(void) {
 }
 
 static size_t helixSettingsMaxHeapSize(void) {
-    return Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE",
-                                GC_CONFIG_MAX_HEAP_SIZE_OR(getMemorySize()));
+    const char *env = getenv("GC_MAXIMUM_HEAP_SIZE");
+    if (env != NULL && env[0] != '\0') {
+        size_t parsed = Parse_Size_Or_Default(env, 0U);
+        if (parsed > 0U) {
+            return parsed;
+        }
+    }
+#ifdef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
+    return (size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE;
+#else
+    return HelixMemoryControl_ProbeContainerHeapLimit(getMemorySize());
+#endif
 }
 
 NOINLINE void scalanative_GC_init(void) {

@@ -175,6 +175,7 @@ uint32_t HelixAssist_ComputeOldTriggerRegions(const HelixHeap *heap,
             &heap->youngSurvivalPermille, memory_order_relaxed),
         .estimatedOldGcNs =
             atomic_load_explicit(&heap->estimatedOldGcNs, memory_order_relaxed),
+        .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
     };
     return HelixPolicy_ComputeOldTriggerRegions(&in);
 }

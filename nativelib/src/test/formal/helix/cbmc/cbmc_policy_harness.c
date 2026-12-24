@@ -171,10 +171,34 @@ int main(void) {
     yIn.oldGcActive = 0U;
     yIn.hasUsableRecycledGaps = gapsFlag ? 1U : 0U;
     yIn.stressEvacEnabled = stress ? 1U : 0U;
+    uint32_t symMaxYoungCap = nondet_uint32();
+    uint32_t symSoftMaxCeil = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symMaxYoungCap <= maxRegions);
+    __CPROVER_assume(symSoftMaxCeil <= maxRegions);
+#else
+    symMaxYoungCap = 64U;
+    symSoftMaxCeil = maxRegions;
+#endif
+    yIn.maxYoungCapRegions = symMaxYoungCap;
+    yIn.softMaxCeiling = symSoftMaxCeil;
     bool trigY = HelixPolicy_ShouldTriggerYoungGC(&yIn);
     if (youngR == 0U || gapsFlag) {
         assert(!trigY);
     } else if (stress && (youngR - pinnedY) >= 2U) {
+        assert(trigY);
+    } else if (yCount > 0ULL && symMaxYoungCap >= 8U &&
+               (youngR - pinnedY) >= symMaxYoungCap) {
+        assert(trigY);
+    } else if (yCount == 0ULL && pinnedY == 0U && symSoftMaxCeil > 0U &&
+               symSoftMaxCeil < maxRegions &&
+               (uint64_t)postCommitted >=
+                   ((uint64_t)symSoftMaxCeil * 3ULL) / 4ULL &&
+               (uint64_t)youngR * 4ULL >=
+                   ((uint64_t)youngR + (uint64_t)freeR)) {
+        // Explicit softMaxCeiling drops hasGrowthHeadroom -> initRatio falls
+        // from maxYoungRatio (0.50) to youngTriggerRatio (0.25), so >= 25%
+        // young/avail MUST trigger Young GC #1.
         assert(trigY);
     }
 

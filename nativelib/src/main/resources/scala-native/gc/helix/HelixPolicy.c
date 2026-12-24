@@ -91,7 +91,11 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     }
     uint32_t reserveR =
         HelixPolicy_MinFreeReserveForCommitted(in->committed, in->maxRegions);
-    uint64_t growthThresh = ((uint64_t)in->maxRegions * 3ULL) / 4ULL;
+    uint32_t effectiveMaxR =
+        (in->softMaxCeiling > 0U && in->softMaxCeiling < in->maxRegions)
+            ? in->softMaxCeiling
+            : in->maxRegions;
+    uint64_t growthThresh = ((uint64_t)effectiveMaxR * 3ULL) / 4ULL;
     bool hasGrowthHeadroom = (uint64_t)in->committed < growthThresh;
     uint32_t evacuableYoungR =
         in->youngR > in->pinnedYoung ? (in->youngR - in->pinnedYoung) : 0U;
@@ -122,7 +126,9 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     }
 
     uint32_t nurseryCapR = UINT32_MAX;
-    if (in->maxYoungRatioExplicit == 0U && in->regionShift < 63U) {
+    if (in->maxYoungCapRegions > 0U) {
+        nurseryCapR = in->maxYoungCapRegions < 8U ? 8U : in->maxYoungCapRegions;
+    } else if (in->maxYoungRatioExplicit == 0U && in->regionShift < 63U) {
         size_t capBytes = (in->heapMaxBytes > ((size_t)32U << 30))
                               ? ((size_t)8U << 30)
                               : ((in->heapMaxBytes > ((size_t)16U << 30))
@@ -192,7 +198,10 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     if (maxYoungR > nurseryCapR) {
         maxYoungR = nurseryCapR;
     }
-    if (maxYoungR >= 8U && evacuableYoungR >= maxYoungR) {
+    if (maxYoungR < 8U) {
+        maxYoungR = 8U;
+    }
+    if (evacuableYoungR >= maxYoungR) {
         return true;
     }
 
@@ -394,7 +403,11 @@ uint32_t HelixPolicy_ComputeOldTriggerRegions(const HelixOldTriggerInput *in) {
     if (baseTrigger < 1U) {
         baseTrigger = 1U;
     }
-    uint64_t growthThresh = ((uint64_t)in->maxRegions * 3ULL) / 4ULL;
+    uint32_t effectiveMaxR =
+        (in->softMaxCeiling > 0U && in->softMaxCeiling < in->maxRegions)
+            ? in->softMaxCeiling
+            : in->maxRegions;
+    uint64_t growthThresh = ((uint64_t)effectiveMaxR * 3ULL) / 4ULL;
     if (in->completedOld == 0ULL && (uint64_t)in->committed < growthThresh) {
         return baseTrigger;
     }

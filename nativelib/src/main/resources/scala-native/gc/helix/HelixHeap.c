@@ -559,11 +559,12 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
     r->idleCycles = 0;
     r->humongousSpan = 1;
-    atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
-                          memory_order_relaxed);
-    // Preserve r->dirtyLimit and r->decayState across tail-shrink + re-grow so
-    // macOS/Windows MADV_FREE_REUSABLE/MEM_RESET pages still zero dirty bytes
-    // and restore footprint accounting on reuse.
+    HelixRegion_ResetLifecycleFlags(r, HELIX_REGION_FLAG_NONE,
+                                    memory_order_relaxed);
+    // Preserve r->dirtyLimit, r->decayState, and HELIX_REGION_FLAG_PRETOUCHED
+    // across tail-shrink + re-grow so macOS/Windows MADV_FREE_REUSABLE /
+    // MEM_RESET pages still zero dirty bytes and restore footprint accounting
+    // on reuse.
     atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_relaxed);
 }
 
@@ -675,6 +676,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         );
 #endif
     size_t memLimit = getMemoryLimit();
+    if (maxHeapSize == 0) {
+        maxHeapSize = HelixMemoryControl_ProbeContainerHeapLimit(memLimit);
+    }
     if (maxHeapSize == 0 || maxHeapSize > memLimit) {
         maxHeapSize = memLimit;
     }
@@ -1083,6 +1087,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
     HelixVerify_InitFromEnv(heap);
+    HelixMemoryControl_InitFromEnv(heap);
     HelixHeap_RefillEmergencyReserve(heap);
 
     // Publish barrier fast-path globals before any mutator code executes.
@@ -1199,6 +1204,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     // Release quarantined regions (restoring PROT_READ|PROT_WRITE) before
     // freeing region bitmaps or unmapping heap storage.
     (void)HelixVerify_FlushQuarantine(heap);
+    HelixMemoryControl_Shutdown(heap);
     helix_cond_destroy(&heap->oldMarkPauseCond);
     helix_mutex_destroy(&heap->oldMarkPauseLock);
     HelixGroupPlan_Destroy(&heap->groupPlan);
@@ -1517,6 +1523,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     // Defensively release any quarantined regions (zero-malloc) before
     // resuming the forked child so no PROT_NONE/RECLAIMING region is leaked.
     (void)HelixVerify_FlushQuarantine(heap);
+    HelixMemoryControl_AfterForkChild(heap);
     // Complete any in-flight deferred region reclamation abandoned by parent GC
     // threads that do not survive fork(), and clear any active CSet entries
     // and cycle pin bits left behind by an interrupted concurrent cycle.
@@ -1548,6 +1555,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                      HELIX_REGION_FLAG_RESCUE_SCANNED);
         if (atomic_load_explicit(&r->state, memory_order_relaxed) ==
             HELIX_REGION_RECLAIMING) {
+            // Preserve HELIX_REGION_FLAG_PRETOUCHED if set so child-side decay
+            // or tail-shrink releases any resident pages faulted before fork().
             HelixVerify_EnsureRegionWritable(heap, i);
             HelixHeap_ClearRegionMetadata(heap, i, true);
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
@@ -1636,6 +1645,17 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
                           memory_order_release);
     atomic_fetch_add_explicit(&heap->freeRegionCount, add,
                               memory_order_release);
+    if (HelixMemoryControl_IsPretouchEnabled(&heap->memCtrl)) {
+        uint64_t prevPacked = atomic_load_explicit(
+            &heap->memCtrl.pretouchPendingRange, memory_order_relaxed);
+        uint32_t prevStart = HelixMemoryControl_PretouchRangeStart(prevPacked);
+        uint32_t prevEnd = HelixMemoryControl_PretouchRangeEnd(prevPacked);
+        uint32_t nextStart = (prevStart >= prevEnd) ? cur : prevStart;
+        atomic_store_explicit(
+            &heap->memCtrl.pretouchPendingRange,
+            HelixMemoryControl_PackPretouchRange(nextStart, nextCommitted),
+            memory_order_release);
+    }
     // Clear stale retained-pin suppression after expanding committed regions
     // outside an active Young GC so previously pinned Young regions that have
     // since unpinned are re-probed rather than staying suppressed until 3/4
@@ -1762,9 +1782,10 @@ retry_alloc_region:
         //   survival) where the in-flight Young GC will reclaim >35% of CSet.
         uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
                                                  memory_order_relaxed);
+        bool epsMode = HelixMemoryControl_IsEpsilon(&heap->memCtrl);
         bool shouldWaitForYoung =
-            (curCommitted >= minKeep * 2U && survEwma < 350ULL) ||
-            (curCommitted >= minKeep * 4U && survEwma < 650ULL);
+            !epsMode && ((curCommitted >= minKeep * 2U && survEwma < 350ULL) ||
+                         (curCommitted >= minKeep * 4U && survEwma < 650ULL));
         if (!waitedForYoung && reserveMode == HELIX_RESERVE_NONE &&
             currentMutatorThread != NULL && shouldWaitForYoung &&
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
@@ -1774,21 +1795,36 @@ retry_alloc_region:
             goto retry_alloc_region;
         }
         // Grow directly under regionLock so N concurrent mutators hitting an
-        // empty free list perform a single +25% growth instead of a
-        // thundering-herd N-way exponential expansion.
+        // empty free list perform a single coordinated step (logarithmic
+        // startup burst up to softMaxCeiling, gentle +25% steady-state) instead
+        // of a thundering-herd N-way exponential expansion.
         uint32_t oldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
             atomic_load_explicit(&heap->humongousRegionCount,
                                  memory_order_relaxed);
-        if (curCommitted >= minKeep * 4U &&
+        if (!epsMode && curCommitted >= minKeep * 4U &&
             oldR >= (curCommitted * 50U) / 100U &&
             !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
             kickOldAfterUnlock = true;
         }
-        uint32_t growBy = curCommitted / 4U;
-        if (growBy < 4U)
-            growBy = 4U;
-        if (!tryGrowLocked(heap, growBy, &grownAdded, &grownNextBytes)) {
+        HelixGrowInput gIn = {
+            .curCommitted = curCommitted,
+            .softMaxRegions = atomic_load_explicit(
+                &heap->memCtrl.softMaxRegions, memory_order_relaxed),
+            .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
+            .maxRegions = heap->maxRegions,
+            .regionSize = heap->regionSize,
+            .youngGcCount =
+                atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+            .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                      memory_order_relaxed),
+            .freeHostMemPermille = atomic_load_explicit(
+                &heap->memCtrl.freeHostMemPermille, memory_order_relaxed),
+            .epsilonMode = epsMode ? 1U : 0U,
+        };
+        uint32_t growBy = HelixMemoryControl_ComputeGrowRegions(&gIn);
+        if (growBy == 0U ||
+            !tryGrowLocked(heap, growBy, &grownAdded, &grownNextBytes)) {
             mutex_unlock(&heap->regionLock);
             if (kickOldAfterUnlock) {
                 HelixHeap_RequestAsyncGC(heap, false, true);
@@ -1846,7 +1882,7 @@ retry_alloc_region:
     r->humongousSpan = 1;
     uint32_t initFlags =
         useLeaf ? HELIX_REGION_FLAG_LEAF : HELIX_REGION_FLAG_NONE;
-    atomic_store_explicit(&r->regionFlags, initFlags, memory_order_release);
+    HelixRegion_ResetLifecycleFlags(r, initFlags, memory_order_release);
     atomic_store_explicit(&r->bitmapState,
                           (newState == HELIX_REGION_YOUNG)
                               ? HELIX_BM_ANCHORS_ONLY
@@ -2060,8 +2096,8 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                 atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
                 r->idleCycles = 0;
                 r->humongousSpan = (k == 0) ? span : 0;
-                atomic_store_explicit(&r->regionFlags, HELIX_REGION_FLAG_NONE,
-                                      memory_order_release);
+                HelixRegion_ResetLifecycleFlags(r, HELIX_REGION_FLAG_NONE,
+                                                memory_order_release);
                 atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
                                       memory_order_relaxed);
                 helixUpdateRegionBitmaps(heap, r->id, st,
@@ -2189,8 +2225,8 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
         HelixBitmap_ClearAlignedRange(&heap->pinBitmap, startGranule,
                                       startGranule + granulesPerRegion);
     }
-    atomic_store_explicit(&heap->regions[regionId].regionFlags,
-                          HELIX_REGION_FLAG_NONE, memory_order_release);
+    HelixRegion_ResetLifecycleFlags(
+        &heap->regions[regionId], HELIX_REGION_FLAG_NONE, memory_order_release);
     memset(&heap->cardTable[startCard], 0, cardsPerRegion);
     // Every auxiliary card-table buffer must remain zero-invariant for a
     // reclaimed region: O(1) table swaps rotate these buffers into the active

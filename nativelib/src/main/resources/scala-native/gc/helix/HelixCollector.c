@@ -1381,6 +1381,9 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
 }
 
 void HelixCollector_CheckTriggers(HelixHeap *heap) {
+    if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
+        return;
+    }
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     if (committed == 0)
         return;
@@ -1429,6 +1432,31 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
     if (effectiveOldTrigger > committed)
         effectiveOldTrigger = committed;
     bool needOld = oldR >= effectiveOldTrigger;
+    if (!needOld && HelixMemoryControl_IsSoftMaxExplicit(&heap->memCtrl) &&
+        committed > HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl) &&
+        oldR > 0U &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+        // Acquire-load oldGcActive and oldGcCount BEFORE loading
+        // softMaxOldRetryMinRegions / oldTriggerMinRegions so release-acquire
+        // chaining from Old GC completion never pairs oldGcActive==false with
+        // a stale pre-completion watermark.
+        uint64_t curOldCnt =
+            atomic_load_explicit(&heap->oldGcCount, memory_order_acquire);
+        uint32_t curOldMin = atomic_load_explicit(&heap->oldTriggerMinRegions,
+                                                  memory_order_acquire);
+        uint32_t softRetryMin = atomic_load_explicit(
+            &heap->memCtrl.softMaxOldRetryMinRegions, memory_order_acquire);
+        if (oldR >= curOldMin && oldR >= softRetryMin) {
+            uint64_t prevSoftOld = atomic_load_explicit(
+                &heap->memCtrl.lastSoftMaxOldGcCount, memory_order_relaxed);
+            if (prevSoftOld != curOldCnt &&
+                atomic_compare_exchange_strong_explicit(
+                    &heap->memCtrl.lastSoftMaxOldGcCount, &prevSoftOld,
+                    curOldCnt, memory_order_acq_rel, memory_order_relaxed)) {
+                needOld = true;
+            }
+        }
+    }
     if (UNLIKELY(
             !needOld &&
             atomic_load_explicit(&heap->stressEvacEnabled,
@@ -1511,6 +1539,9 @@ static void helix_waitExplicitGcProgress(HelixHeap *heap,
 }
 
 void HelixCollector_CollectExplicit(HelixHeap *heap) {
+    if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
+        return;
+    }
     bool isMutator = (currentMutatorThread != NULL);
     // Opt-in blocking Full-STW compaction (`GC_HELIX_EXPLICIT_GC_STW=1`) or
     // emergency OOM/zero-headroom recovery (ensuring emergency reserve refill).
