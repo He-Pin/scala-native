@@ -1,0 +1,30 @@
+AArch64 card_1b_concurrent_cas_strb_ok
+(* Helix GC Non-STW Concurrent Mixed-Size ARMv8 Litmus Test:
+ * Required herd7 variants: `-variant mixed` (ARMv8.1 LSE `CASAB` enabled by
+ * default in herd7 AArch64).
+ * Same 8-byte aligned card word `card`:
+ *   - P0 (Mutator) marks byte +0 dirty (`STRB #1, [card+0]`) with zero fence
+ *     and publishes `pub = 1` via `STLR`.
+ *   - P1 (GC Worker, concurrent non-STW Phase 4.3) executes 1-byte LSE
+ *     `CASAB` (`0 -> 2`, CLEAN -> YOUNG_ONLY) on ADJACENT byte +1 inside the
+ *     exact same 8-byte word (`card+1`).
+ *   - P2 (GC Worker wide 8B SWAR scanner) acquires `pub` (`LDAR`) and loads
+ *     the full 8-byte word `LDR X5,[card]`.
+ * Proves P1's concurrent 1-byte `CASAB` on `card+1` NEVER clobbers/tears P0's
+ * 1-byte `STRB` on `card+0` (forbidding ALL `byte+0 != 1` values: 0, 2, 512,
+ * and 514), so P2's 8-byte SWAR load always sees byte +0 = 1 whenever
+ * `pub == 1` (`2:X4=1 /\ (2:X5=0 \/ 2:X5=2 \/ 2:X5=512 \/ 2:X5=514)` is NEVER
+ * observable). *)
+{
+  uint64_t card=0;
+  uint64_t pub=0;
+  0:X1=card; 0:X3=pub;
+  1:X1=card;
+  2:X1=card; 2:X3=pub;
+}
+ P0           | P1               | P2           ;
+ MOV W0,#1    | ADD X2,X1,#1     | LDAR X4,[X3] ;
+ STRB W0,[X1] | MOV W3,#0        | LDR X5,[X1]  ;
+ MOV X4,#1    | MOV W4,#2        |              ;
+ STLR X4,[X3] | CASAB W3,W4,[X2] |              ;
+exists (2:X4=1 /\ (2:X5=0 \/ 2:X5=2 \/ 2:X5=512 \/ 2:X5=514))

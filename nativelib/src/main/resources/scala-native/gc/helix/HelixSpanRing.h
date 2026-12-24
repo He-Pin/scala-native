@@ -40,15 +40,67 @@
 // Formally verified under RC11 & ARMv8 DPOR in:
 //   `nativelib/src/test/formal/helix/genmc/span_ring_spmc_dpor.c`.
 
+// Test/formal-only capacity overrides (e.g. GenMC RC11/ARMv8 DPOR shrinking
+// ring sizes for bounded state-space exploration). Production builds MUST NOT
+// define `HELIX_SPAN_RING_TEST_OVERRIDES`, keeping the exact 256B overflow
+// chunk size class and fixed production ring capacities unconditionally locked.
+#ifdef HELIX_SPAN_RING_TEST_OVERRIDES
+#ifndef HELIX_FORMAL_TEST
+#error                                                                         \
+    "HELIX_SPAN_RING_TEST_OVERRIDES is restricted to formal tests (-DHELIX_FORMAL_TEST=1)"
+#endif
+#ifndef HELIX_SPAN_LOCAL_CAP
 #define HELIX_SPAN_LOCAL_CAP 256U
-#define HELIX_SPAN_LOCAL_MASK (HELIX_SPAN_LOCAL_CAP - 1U)
+#endif
+#ifndef HELIX_SPAN_SPMC_CAP
 #define HELIX_SPAN_SPMC_CAP 128U
-#define HELIX_SPAN_SPMC_MASK (HELIX_SPAN_SPMC_CAP - 1U)
+#endif
+#ifndef HELIX_SPAN_SPILL_PERIOD
+#define HELIX_SPAN_SPILL_PERIOD 64U
+#endif
+#ifndef HELIX_SPAN_SPILL_MAX
+#define HELIX_SPAN_SPILL_MAX 16U
+#endif
+#ifndef HELIX_SPAN_STEAL_BATCH_MAX
+#define HELIX_SPAN_STEAL_BATCH_MAX 8U
+#endif
+#ifndef HELIX_SPAN_OVERFLOW_CHUNK_SIZE
+#define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 60U
+#endif
+#ifndef HELIX_SPAN_OVERFLOW_FREE_CAP
+#define HELIX_SPAN_OVERFLOW_FREE_CAP 256U
+#endif
+#else
+#define HELIX_SPAN_LOCAL_CAP 256U
+#define HELIX_SPAN_SPMC_CAP 128U
 #define HELIX_SPAN_SPILL_PERIOD 64U
 #define HELIX_SPAN_SPILL_MAX 16U
 #define HELIX_SPAN_STEAL_BATCH_MAX 8U
 #define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 60U
 #define HELIX_SPAN_OVERFLOW_FREE_CAP 256U
+#endif
+#define HELIX_SPAN_LOCAL_MASK (HELIX_SPAN_LOCAL_CAP - 1U)
+#define HELIX_SPAN_SPMC_MASK (HELIX_SPAN_SPMC_CAP - 1U)
+
+_Static_assert((int64_t)(HELIX_SPAN_LOCAL_CAP) >= 2 &&
+                   (HELIX_SPAN_LOCAL_CAP & (HELIX_SPAN_LOCAL_CAP - 1U)) == 0U,
+               "HELIX_SPAN_LOCAL_CAP must be a power of 2 >= 2");
+_Static_assert((int64_t)(HELIX_SPAN_SPMC_CAP) >= 2 &&
+                   (HELIX_SPAN_SPMC_CAP & (HELIX_SPAN_SPMC_CAP - 1U)) == 0U,
+               "HELIX_SPAN_SPMC_CAP must be a power of 2 >= 2");
+_Static_assert((int64_t)(HELIX_SPAN_SPILL_PERIOD) >= 1 &&
+                   (int64_t)(HELIX_SPAN_SPILL_MAX) >= 1 &&
+                   (int64_t)(HELIX_SPAN_STEAL_BATCH_MAX) >= 1 &&
+                   (int64_t)(HELIX_SPAN_OVERFLOW_CHUNK_SIZE) >= 1 &&
+                   (int64_t)(HELIX_SPAN_OVERFLOW_FREE_CAP) >= 1,
+               "HelixSpanRing spill/steal/chunk parameters must be >= 1");
+_Static_assert(HELIX_SPAN_STEAL_BATCH_MAX <= HELIX_SPAN_SPMC_CAP &&
+                   HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_SPMC_CAP &&
+                   HELIX_SPAN_SPILL_PERIOD <= HELIX_SPAN_LOCAL_CAP &&
+                   HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_LOCAL_CAP &&
+                   HELIX_SPAN_SPILL_MAX <= HELIX_SPAN_OVERFLOW_CHUNK_SIZE,
+               "HelixSpanRing spill/steal bounds must stay homomorphic to "
+               "production ring capacities");
 
 typedef struct HelixSpanOverflowChunk {
     uint32_t spans[HELIX_SPAN_OVERFLOW_CHUNK_SIZE];
@@ -56,8 +108,10 @@ typedef struct HelixSpanOverflowChunk {
     struct HelixSpanOverflowChunk *next;
 } HelixSpanOverflowChunk;
 
+#ifndef HELIX_SPAN_RING_TEST_OVERRIDES
 _Static_assert(sizeof(HelixSpanOverflowChunk) == 256U,
                "HelixSpanOverflowChunk must fit exact 256-byte size class");
+#endif
 _Static_assert(
     HELIX_FJ_MAX_SLOTS <= 64U,
     "64-bit spanWorkMask/domainMasks require HELIX_FJ_MAX_SLOTS <= 64");

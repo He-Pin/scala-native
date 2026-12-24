@@ -1,188 +1,219 @@
 /*
- * Helix GC Layer-6 Formal Weak-Memory Microkernel #19 (GenMC RC11 / ARMv8):
- * Lock-Free Per-Worker SPMC Span Ring + Single-Word `spanWorkMask` Protocol
- * (`HelixSpanRing.h`)
+ * Helix GC Layer-6 Zero-Drift Weak-Memory Microkernel #19 (GenMC RC11 / ARMv8):
+ * Direct-Header Lock-Free `HelixSpanRing.h` SPMC Delayed Spill, Dual-Consumer
+ * Owner-vs-Thief `CAS(head)` Race, Wraparound Reuse & `spanWorkMask` Protocol
  *
- * Models the exact production weak-memory protocol of `helixSpanSpmcPushBatch`,
- * `helixSpanSpmcPopBatch`, and `helixSpanSpmcMaybeClearMaskBit` under RC11 and
- * ARMv8 DPOR with bounded per-thread steps (zero RMW spin-loop explosion):
- *   - Producer (Owner) pushes span 1 into a 1-slot bounded power-of-2 SPMC
- *     ring (`RING_CAP = 1`), storing `tail` (`seq_cst`) then setting
- *     `spanWorkMask` bit 0 (`seq_cst`), and pushes span 2 whenever `t - h < 1`
- *     (forcing immediate wraparound reuse of `ringBuf[0]` concurrently with
- *     thieves!).
- *   - Two concurrent Consumers (Thief 1 + Thief 2) perform bounded pop attempts
- *     via `CAS(head: h -> h + 1, acq_rel)`, executing the Dekker
- *     `fetch_and(~1, seq_cst)` + post-clear `load(tail, seq_cst)` /
- *     `load(head, seq_cst)` + conditional restore whenever observing empty.
+ * Directly `#include`s the PRODUCTION header `HelixSpanRing.h` (zero hand-copy
+ * drift!) with DPOR-scaled power-of-2 ring parameters:
+ *   - `HELIX_SPAN_LOCAL_CAP = 4U` (production: 256)
+ *   - `HELIX_SPAN_SPMC_CAP = 2U`  (production: 128)
+ *   - `HELIX_SPAN_SPILL_PERIOD = 2U`, `HELIX_SPAN_SPILL_MAX = 2U`
+ *     (production: 64 -> 16 delayed batch spill)
+ *   - `HELIX_SPAN_STEAL_BATCH_MAX = 2U` (production: 8)
+ *   - `HELIX_SPAN_OVERFLOW_CHUNK_SIZE = 4U` (production: 60)
+ *
+ * Exercises ALL four real production paths concurrently under RC11 & ARMv8:
+ *   1. `HelixSpanLocal_Push` delayed batch spill (`2 -> 2` into SPMC `CAP=2`,
+ *      setting `spanWorkMask` bit 0 via `seq_cst`) + subsequent wraparound
+ *      spill reusing `buf[0..1]` as soon as consumers advance `head`.
+ *   2. Owner `HelixSpanLocal_Pop` draining local ring and then racing directly
+ *      against an external Thief inside `helixSpanSpmcPopBatch(slot 0)` on
+ *      `CAS(&s->head)` (`stealHalf = false` for Owner vs `stealHalf = true`
+ *      for Thief).
+ *   3. `helixSpanSpmcMaybeClearMaskBit` Dekker `fetch_and(~bit, seq_cst)` ->
+ *      `load(tail, seq_cst)` / `load(head, seq_cst)` -> conditional `fetch_or`
+ *      restore racing Owner's concurrent delayed/flush spill.
+ *   4. Post-join drain via `HelixSpanRingPool_HasWork` + `HelixSpanLocal_Pop`
+ *      confirming zero spans stranded behind a cleared `spanWorkMask` bit.
  *
  * Safety & Completeness Properties Proven:
  *   1. Zero lost `spanWorkMask` bit: after all threads join, if
- *      `spanWorkMask == 0`, then `ringHead == ringTail` MUST hold (no unpopped
- *      spans can ever be stranded behind a cleared mask bit).
+ *      `spanWorkMask == 0`, then `slots[0].head == slots[0].tail` MUST hold
+ *      (no unconsumed SPMC span can ever be stranded behind a cleared bit).
  *   2. Exact-once & wraparound slot integrity: draining any remaining spans
- *      visible via `spanWorkMask != 0` delivers every pushed span
- *      `1..pushedCount` EXACTLY ONCE (`consumed[s] == 1`) with zero duplicates,
- *      zero drops, and zero torn/stale values across `ringBuf[0]` reuse.
+ *      via `HelixSpanLocal_Pop` delivers every pushed span `1..TOTAL_SPANS`
+ *      EXACTLY ONCE (`consumed[s] == 1`) with zero duplicates, zero drops, and
+ *      zero torn/stale values across `buf[0..1]` wraparound reuse.
  *
  * Negative Self-Test (`-DHELIX_GENMC_BROKEN_MODEL=1`):
- *   Drops the Dekker post-clear `tail`/`head` re-check on `spanWorkMask` (and
- *   weakens `tail`/`spanWorkMask` to `release`/`relaxed`), allowing a stealer
- *   clearing `~1` to erase a concurrent producer spill's bit so
- *   `spanWorkMask == 0 && ringHead < ringTail` -> GenMC MUST fail with
- *   Assertion violation under BOTH RC11 and ARMv8!
+ *   Thief performs a non-Dekker `relaxed` clear of `spanWorkMask` bit 0
+ *   without post-clear `tail`/`head` re-check when observing the SPMC slot
+ *   empty/drained, stranding Owner's concurrent wraparound spill behind
+ *   `spanWorkMask == 0 && head < tail` -> GenMC MUST fail with Assertion
+ *   violation under BOTH RC11 and ARMv8!
  */
 
+#ifdef NDEBUG
+#error "GenMC verification kernel must not be compiled with -DNDEBUG"
+#endif
+
+#define SCALANATIVE_GC_HELIX 1
+#define HELIX_FORMAL_TEST 1
+#define HELIX_SPAN_RING_TEST_OVERRIDES 1
+#define HELIX_SPAN_LOCAL_CAP 4U
+#define HELIX_SPAN_SPMC_CAP 2U
+#define HELIX_SPAN_SPILL_PERIOD 2U
+#define HELIX_SPAN_SPILL_MAX 2U
+#define HELIX_SPAN_STEAL_BATCH_MAX 2U
+#define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 4U
+#define HELIX_SPAN_OVERFLOW_FREE_CAP 2U
+
 #include <assert.h>
+#include "HelixSpanRing.h"
 #include <pthread.h>
-#include <stdatomic.h>
-#include <stdbool.h>
-#include <stdint.h>
 
-#define RING_CAP 1U
-#define RING_MASK (RING_CAP - 1U)
-#define MAX_SPANS 2U
+_Static_assert(HELIX_SPAN_SPMC_CAP == 2U && HELIX_SPAN_SPILL_PERIOD == 2U,
+               "GenMC test overrides must be active");
 
-static _Atomic(uint64_t) spanWorkMask;
-static _Atomic(uint64_t) ringHead;
-static _Atomic(uint64_t) ringTail;
-static _Atomic(uint32_t) ringBuf[RING_CAP];
-static _Atomic(uint32_t) pushedCount;
-static _Atomic(int) consumedCount[MAX_SPANS + 1U];
+#define TOTAL_SPANS 4U
 
-static bool spmcTryPushOne(uint32_t spanId) {
-    uint64_t t = atomic_load_explicit(&ringTail, memory_order_relaxed);
-    uint64_t h = atomic_load_explicit(&ringHead, memory_order_acquire);
-    if (t - h >= (uint64_t)RING_CAP) {
-        return false;
-    }
-    atomic_store_explicit(&ringBuf[t & RING_MASK], spanId,
-                          memory_order_relaxed);
-#ifdef HELIX_GENMC_BROKEN_MODEL
-    atomic_store_explicit(&ringTail, t + 1ULL, memory_order_release);
-    atomic_fetch_or_explicit(&spanWorkMask, 1ULL, memory_order_relaxed);
-#else
-    atomic_store_explicit(&ringTail, t + 1ULL, memory_order_seq_cst);
-    atomic_fetch_or_explicit(&spanWorkMask, 1ULL, memory_order_seq_cst);
-#endif
-    return true;
+uint8_t HelixNuma_CurrentDomain(int slotIdx) {
+    (void)slotIdx;
+    return 0U;
 }
 
-static void spmcMaybeClearMask(void) {
-    if ((atomic_load_explicit(&spanWorkMask, memory_order_relaxed) & 1ULL) ==
-        0ULL) {
-        return;
-    }
-#ifdef HELIX_GENMC_BROKEN_MODEL
-    // Broken: unconditionally clears bit without Dekker post-clear recheck.
-    atomic_fetch_and_explicit(&spanWorkMask, ~1ULL, memory_order_relaxed);
-#else
-    atomic_fetch_and_explicit(&spanWorkMask, ~1ULL, memory_order_seq_cst);
-    uint64_t t2 = atomic_load_explicit(&ringTail, memory_order_seq_cst);
-    uint64_t h2 = atomic_load_explicit(&ringHead, memory_order_seq_cst);
-    if (h2 < t2) {
-        atomic_fetch_or_explicit(&spanWorkMask, 1ULL, memory_order_release);
-    }
-#endif
+bool mutex_init(mutex_t *ref) { return pthread_mutex_init(ref, NULL) == 0; }
+bool mutex_lock(mutex_t *ref) { return pthread_mutex_lock(ref) == 0; }
+bool mutex_unlock(mutex_t *ref) { return pthread_mutex_unlock(ref) == 0; }
+
+static HelixSpanRingPool g_pool;
+static _Atomic(int) g_consumed[TOTAL_SPANS + 1U];
+
+static void recordConsumed(uint32_t spanId) {
+    assert(spanId >= 1U && spanId <= TOTAL_SPANS);
+    atomic_fetch_add_explicit(&g_consumed[spanId], 1, memory_order_relaxed);
 }
 
-static bool spmcTryPop(uint32_t *outSpan) {
-    uint64_t h = atomic_load_explicit(&ringHead, memory_order_acquire);
-    uint64_t t = atomic_load_explicit(&ringTail, memory_order_acquire);
+#ifdef HELIX_GENMC_BROKEN_MODEL
+// Broken non-Dekker pop: omits post-clear `tail`/`head` re-check and clears
+// `spanWorkMask` bit 0 with `relaxed`, allowing a thief clearing bit 0 to
+// erase a concurrent owner spill's publication.
+static uint32_t
+brokenThiefPopBatch(HelixSpanRingPool *pool, int victimSlot,
+                    uint32_t outBuf[HELIX_SPAN_STEAL_BATCH_MAX]) {
+    HelixSpanSpmcSlot *s = &pool->slots[victimSlot];
+    uint64_t h = atomic_load_explicit(&s->head, memory_order_acquire);
+    uint64_t t = atomic_load_explicit(&s->tail, memory_order_acquire);
     if (h >= t) {
-        spmcMaybeClearMask();
-        return false;
+        atomic_fetch_and_explicit(&pool->spanWorkMask,
+                                  ~(1ULL << (unsigned)victimSlot),
+                                  memory_order_relaxed);
+        return 0U;
     }
-    uint32_t v =
-        atomic_load_explicit(&ringBuf[h & RING_MASK], memory_order_relaxed);
-    if (atomic_compare_exchange_strong_explicit(&ringHead, &h, h + 1ULL,
+    outBuf[0] = atomic_load_explicit(&s->buf[h & HELIX_SPAN_SPMC_MASK],
+                                     memory_order_relaxed);
+    if (atomic_compare_exchange_strong_explicit(&s->head, &h, h + 1ULL,
                                                 memory_order_acq_rel,
                                                 memory_order_acquire)) {
         if (h + 1ULL >= t) {
-            spmcMaybeClearMask();
+            atomic_fetch_and_explicit(&pool->spanWorkMask,
+                                      ~(1ULL << (unsigned)victimSlot),
+                                      memory_order_relaxed);
         }
-        *outSpan = v;
-        return true;
+        return 1U;
     }
-    return false;
+    return 0U;
 }
+#endif
 
-static void *producerThread(void *arg) {
+static void *ownerThread(void *arg) {
     (void)arg;
-    uint32_t pushed = 0U;
-    if (spmcTryPushOne(1U)) {
-        pushed = 1U;
+    HelixSpanLocal local;
+    // `HELIX_MAX_GC_THREADS` is `HELIX_WORKER_ID_COORDINATOR`, which
+    // `HelixFj_SlotIndex` deterministically maps to SPMC slot 0.
+    HelixSpanLocal_InitAttached(&local, &g_pool, HELIX_MAX_GC_THREADS);
+
+    // Pushes 1 & 2 hit `HELIX_SPAN_SPILL_PERIOD == 2` -> production delayed
+    // batch spill (`helixSpanSpmcPushBatch`, count=2 into `SPMC_CAP=2`,
+    // writing `buf[0]` and `buf[1]`, advancing `tail: 0 -> 2`).
+    HelixSpanLocal_Push(&local, 1U);
+    HelixSpanLocal_Push(&local, 2U);
+
+    // Push 3 stays in local ring, then Owner pops 3 (local fast path) and
+    // calls `HelixSpanLocal_Pop` again to compete directly against Thief in
+    // `helixSpanSpmcPopBatch` on slot 0 (`CAS(&s->head)`). When Owner wins
+    // both spans (`batch=[1,2]`), `HelixSpanLocal_Pop` returns `1` and refills
+    // `batch[1]` (`2`) into `local.ring`, so the subsequent `Push(4) + Flush`
+    // spills `[2, 4]` (`tail: 2 -> 4`), wrapping BOTH `buf[0]` and `buf[1]`!
+    HelixSpanLocal_Push(&local, 3U);
+    uint32_t popped = 0U;
+    if (HelixSpanLocal_Pop(&local, &popped)) {
+        recordConsumed(popped);
     }
-    // Wraparound push (`RING_CAP = 1`): reuses `ringBuf[0]` concurrently as
-    // soon as either stealer pops span 1!
-    if (pushed == 1U && spmcTryPushOne(2U)) {
-        pushed = 2U;
+    if (HelixSpanLocal_Pop(&local, &popped)) {
+        recordConsumed(popped);
     }
-    atomic_store_explicit(&pushedCount, pushed, memory_order_release);
+
+    // Push 4 + Flush exercises wraparound reuse of `s->buf[0..1]` concurrently
+    // with Thief (or lossless overflow spill if SPMC is still full).
+    HelixSpanLocal_Push(&local, 4U);
+    HelixSpanLocal_Flush(&local);
     return NULL;
 }
 
-static void *stealerThread(void *arg) {
+static void *thiefThread(void *arg) {
     (void)arg;
-    uint32_t span = 0U;
-    if (spmcTryPop(&span)) {
-        assert(span >= 1U && span <= MAX_SPANS);
-        atomic_fetch_add_explicit(&consumedCount[span], 1,
-                                  memory_order_relaxed);
+    uint32_t batch[HELIX_SPAN_STEAL_BATCH_MAX];
+#ifdef HELIX_GENMC_BROKEN_MODEL
+    uint32_t got = brokenThiefPopBatch(&g_pool, 0, batch);
+#else
+    uint32_t got = helixSpanSpmcPopBatch(&g_pool, 0, true, batch);
+#endif
+    for (uint32_t i = 0U; i < got; i++) {
+        recordConsumed(batch[i]);
     }
     return NULL;
 }
 
 int main(void) {
-    atomic_init(&spanWorkMask, 0ULL);
-    atomic_init(&ringHead, 0ULL);
-    atomic_init(&ringTail, 0ULL);
-    atomic_init(&pushedCount, 0U);
-    for (uint32_t i = 0U; i < RING_CAP; i++) {
-        atomic_init(&ringBuf[i], 0U);
+    assert(mutex_init(&g_pool.overflowLock));
+    atomic_init(&g_pool.spanWorkMask, 0ULL);
+    atomic_init(&g_pool.overflowCount, 0U);
+    for (uint32_t d = 0U; d < HELIX_NUMA_MAX_DOMAINS; d++) {
+        atomic_init(&g_pool.domainMasks[d], 0ULL);
     }
-    for (uint32_t i = 0U; i <= MAX_SPANS; i++) {
-        atomic_init(&consumedCount[i], 0);
+    for (int i = 0; i < HELIX_FJ_MAX_SLOTS; i++) {
+        atomic_init(&g_pool.slots[i].head, 0ULL);
+        atomic_init(&g_pool.slots[i].tail, 0ULL);
+    }
+    for (uint32_t s = 0U; s <= TOTAL_SPANS; s++) {
+        atomic_init(&g_consumed[s], 0);
     }
 
-    pthread_t tProd, tSteal1, tSteal2;
-    pthread_create(&tProd, NULL, producerThread, NULL);
-    pthread_create(&tSteal1, NULL, stealerThread, NULL);
-    pthread_create(&tSteal2, NULL, stealerThread, NULL);
-    pthread_join(tProd, NULL);
-    pthread_join(tSteal1, NULL);
-    pthread_join(tSteal2, NULL);
+    pthread_t tOwner, tThief;
+    pthread_create(&tOwner, NULL, ownerThread, NULL);
+    pthread_create(&tThief, NULL, thiefThread, NULL);
+    pthread_join(tOwner, NULL);
+    pthread_join(tThief, NULL);
 
-    uint32_t totalPushed =
-        atomic_load_explicit(&pushedCount, memory_order_acquire);
-    uint64_t hAfter = atomic_load_explicit(&ringHead, memory_order_acquire);
-    uint64_t tAfter = atomic_load_explicit(&ringTail, memory_order_acquire);
+    uint64_t hAfter =
+        atomic_load_explicit(&g_pool.slots[0].head, memory_order_acquire);
+    uint64_t tAfter =
+        atomic_load_explicit(&g_pool.slots[0].tail, memory_order_acquire);
     uint64_t maskAfter =
-        atomic_load_explicit(&spanWorkMask, memory_order_acquire);
+        atomic_load_explicit(&g_pool.spanWorkMask, memory_order_acquire);
 
-    // Core Dekker completeness invariant: a cleared `spanWorkMask` MUST NEVER
-    // hide unconsumed spans (`h < t`).
-    assert(maskAfter != 0ULL || hAfter == tAfter);
+    // Core Dekker completeness invariant: a cleared `spanWorkMask` bit 0 MUST
+    // NEVER hide unconsumed spans in `slots[0]` (`h < t`).
+    assert(((maskAfter & 1ULL) != 0ULL) || (hAfter == tAfter));
 
-    // Drain any remaining spans announced by `spanWorkMask != 0` and verify
-    // exact-once delivery of every pushed span `1..totalPushed`.
-    if (maskAfter != 0ULL) {
+    // Drain any remaining spans announced by `HelixSpanRingPool_HasWork`
+    // (either via `spanWorkMask` or overflow) using production
+    // `HelixSpanLocal_Pop` and verify exact-once delivery of `1..TOTAL_SPANS`.
+    HelixSpanLocal drainer;
+    HelixSpanLocal_Init(&drainer, &g_pool);
+    if (HelixSpanRingPool_HasWork(&g_pool)) {
         uint32_t span = 0U;
-        while (spmcTryPop(&span)) {
-            assert(span >= 1U && span <= totalPushed);
-            atomic_fetch_add_explicit(&consumedCount[span], 1,
-                                      memory_order_relaxed);
+        while (HelixSpanLocal_Pop(&drainer, &span)) {
+            recordConsumed(span);
         }
-        assert(atomic_load_explicit(&spanWorkMask, memory_order_acquire) ==
-               0ULL);
     }
 
-    assert(atomic_load_explicit(&ringHead, memory_order_acquire) ==
-           (uint64_t)totalPushed);
-    assert(atomic_load_explicit(&ringTail, memory_order_acquire) ==
-           (uint64_t)totalPushed);
-    for (uint32_t s = 1U; s <= totalPushed; s++) {
-        int cnt = atomic_load_explicit(&consumedCount[s], memory_order_relaxed);
+    assert(HelixSpanRingPool_IsEmpty(&g_pool));
+    assert(atomic_load_explicit(&g_pool.spanWorkMask, memory_order_acquire) ==
+           0ULL);
+    for (uint32_t s = 1U; s <= TOTAL_SPANS; s++) {
+        int cnt = atomic_load_explicit(&g_consumed[s], memory_order_relaxed);
         assert(cnt == 1);
     }
     return 0;

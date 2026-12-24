@@ -1,0 +1,21 @@
+AArch64 compressed_4b_lvb_cas_store_broken
+(* Helix GC Non-STW Concurrent 32-Bit Compressed Object[] Gate A Negative Test:
+ * Required herd7 variants: `-variant mixed` (ARMv8.1 LSE `CASAL W`).
+ * Drops STLR/LDAR release-acquire ordering between P1's payload initialization
+ * + 4-byte store to `[arr+4]` and P2's 8-byte wide load `LDR X5,[arr]` while
+ * P0 runs concurrent 4-byte `CASAL W` on adjacent `[arr+0]`. herd7 MUST
+ * observe `2:X8=0 \/ 2:X8=3 \/ (2:X7=3 /\ 2:X6=0)` (Sometimes). *)
+{
+  uint64_t arr=1;
+  uint64_t payload=0;
+  0:X1=arr;
+  1:X1=arr; 1:X4=payload;
+  2:X1=arr; 2:X4=payload;
+}
+ P0               | P1            | P2               ;
+ MOV W0,#1        | MOV X6,#1     | LDR X5,[X1]      ;
+ MOV W2,#2        | STR X6,[X4]   | LSR X7,X5,#32    ;
+ CASAL W0,W2,[X1] | ADD X2,X1,#4  | MOV W8,W5        ;
+                  | MOV W3,#3     | LDR X6,[X4]      ;
+                  | STR W3,[X2]   |                  ;
+exists (2:X8=0 \/ 2:X8=3 \/ (2:X7=3 /\ 2:X6=0))

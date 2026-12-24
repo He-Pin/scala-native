@@ -1,0 +1,466 @@
+// =============================================================================
+// Helix GC Zero-Drift CBMC Harness #5: Direct-Header `HelixSimd.h`,
+// `HelixBitmap.h`, `HelixCompressedRefs.h` & `HelixObject.h` Bit-Precise Proofs
+// =============================================================================
+// Directly `#include`s PRODUCTION headers (`HelixHeap.h`, `HelixSimd.h`,
+// `HelixBitmap.h`, `HelixCompressedRefs.h`, `objectHeader.h`, `HelixObject.h`)
+// and verifies bit-exact semantics across Shift=3 (8B) and Shift=4 (16B) runs
+// (`scripts/check-helix-cbmc.sh` invokes CBMC once per shift configuration):
+//   - Note on SIMD abstraction: CBMC compiles `HelixSimd.h` with
+//     `-DHELIX_SIMD_TSAN=1` (portable C11 scalar/SWAR bodies) and proves BOTH
+//     those production helpers AND the algebraic equivalence of the AVX2/SSE2
+//     signed-bias comparison formulas & NEON/AVX2 byte-lane accumulator bounds
+//     (hardware NEON/AVX2 intrinsic lane parity against scalar is verified on
+//     real CPUs by `scripts/check-helix-mca.sh` Gate 3/3 256-mask rotation).
+//
+// Properties Proven:
+//   1. Production `HelixSimd_InHeapMask4Compressed` / `16Compressed` /
+//      `InHeapMask8` bit-exact equivalence to unsigned range checks AND to
+//      AVX2/SSE2 32-bit & 64-bit signed-bias (`^ signBit`) formulas across ALL
+//      2^32 compressed encodings and ALL 2^64 wide pointer values
+//   2. NEON (`<= 64`) & AVX2 (`<= 32`) byte-lane accumulator non-overflow plus
+//      production `HelixSimd_SpanPopcount16` / `IsSpanDense16` exact range
+//      [0..1024] over symbolic boundary words + all-0/all-1 interior fills
+//   3. Production `HelixSimd_FilterHeapRefs16Compressed` exact extraction
+//      count, strict index monotonicity with symbolic `baseSlot`, and exact
+//      parity with production `HelixCompressed_DecodeHeap`
+//   4. Production `HelixBitmap` 63->64 & 127->128 word-boundary `SetAtomic`,
+//      `ClearBitAtomic`, `Test`, `FindNextSet`, `FindPrevSet` (including OOB
+//      end/start clamping), and `ClearAlignedRange` with zero shift UB
+//   5. Production `HelixCompressedRefs` heap/static encode/decode round-trip
+//      and complete 5-band tag disjointness (NULL / guard / heap / static /
+//      off-heap) under the compiled shift (3 or 4)
+//   6. Production `objectHeader.h` / `HelixObject.h` 29-bit compact `lockWord`
+//      identity-hash x `HELIX_FORWARDING_TAG` (0b11) orthogonality
+//   7. Non-vacuous Gate A (`-DHELIX_CBMC_BROKEN_MODEL=1`): placed at the VERY
+//      END of `main()` AFTER all 6 `__CPROVER_assume` chains and asserting
+//      against PRODUCTION `HelixSimd_InHeapMask16Compressed` output, so CBMC
+//      MUST prove BOTH reachability of the entire proof (zero UNSAT assumes)
+//      AND detect a broken unbiased comparison on the production filter.
+// =============================================================================
+
+#ifdef NDEBUG
+#error "CBMC verification harness must not be compiled with -DNDEBUG"
+#endif
+
+#include <stdint.h>
+#if UINTPTR_MAX != UINT64_MAX
+#error "cbmc_simd_bitmap_refs_harness.c requires a 64-bit (LP64) target"
+#endif
+
+#include "cbmc_c11_atomics.h"
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifndef SCALANATIVE_GC_HELIX
+#define SCALANATIVE_GC_HELIX 1
+#endif
+#define SCALANATIVE_HELIX_COMPRESSED_REFS 1
+#define SCALANATIVE_COMPACT_OBJECT_HEADER 1
+#define SCALANATIVE_COMPACT_CLASS_REF_SHIFT 32
+
+#include "HelixHeap.h"
+#include "HelixObject.h"
+#include "HelixSimd.h"
+
+// Compile-time non-vacuity guards on constant bounds used in `__CPROVER_assume`
+// and native fallback checks.
+_Static_assert(HELIX_COMPRESSED_HEAP_MIN_ENC > 42U,
+               "Guard band must cover native-fallback test value 42U");
+_Static_assert(HELIX_COMPRESSED_MAX_HEAP_BYTES >= HELIX_ALLOC_ALIGNMENT &&
+                   HELIX_COMPRESSED_MAX_STATIC_BYTES >= HELIX_ALLOC_ALIGNMENT,
+               "Compressed heap/static ranges must admit aligned addresses");
+_Static_assert(HELIX_COMPRESSED_OFFHEAP_TAG > HELIX_COMPRESSED_STATIC_TAG &&
+                   HELIX_COMPRESSED_OFFHEAP_TAG < UINT32_MAX,
+               "Off-heap tag band must be non-empty and strictly above static");
+
+// Minimal global state required by inline `HelixCompressed_Encode`/`Decode`.
+HelixHeap helixHeap;
+HelixBarrierState scalanative_GC_helix_state;
+char __scalanative_class_base[64];
+
+NOINLINE uint32_t scalanative_GC_helix_compress_offheap(void *ptr) {
+    (void)ptr;
+    return HELIX_COMPRESSED_OFFHEAP_TAG;
+}
+
+NOINLINE void *scalanative_GC_helix_decompress_offheap(uint32_t enc) {
+    (void)enc;
+    return NULL;
+}
+
+#ifdef __CPROVER__
+extern uint8_t nondet_uint8(void);
+extern uint32_t nondet_uint32(void);
+extern uint64_t nondet_uint64(void);
+extern size_t nondet_size(void);
+#else
+static uint8_t nondet_uint8(void) { return 0x5AU; }
+static uint32_t nondet_uint32(void) { return 0x00200000U; }
+static uint64_t nondet_uint64(void) { return 0x0000000100000000ULL; }
+static size_t nondet_size(void) { return 63U; }
+#endif
+
+static uint32_t refPopcount8(uint8_t b) {
+    uint32_t c = 0U;
+    for (unsigned i = 0U; i < 8U; i++) {
+        c += (uint32_t)((b >> i) & 1U);
+    }
+    return c;
+}
+
+static uint32_t refPopcount64(uint64_t w) {
+    uint32_t c = 0U;
+    for (unsigned i = 0U; i < 64U; i++) {
+        c += (uint32_t)((w >> i) & 1ULL);
+    }
+    return c;
+}
+
+int main(void) {
+    const uintptr_t heapBase = (uintptr_t)0x0000001000000000ULL;
+    const size_t heapSize = HELIX_COMPRESSED_MAX_HEAP_BYTES;
+    const uintptr_t staticBase = (uintptr_t)0x0000000100000000ULL;
+    const size_t staticSize = HELIX_COMPRESSED_MAX_STATIC_BYTES;
+
+    scalanative_GC_helix_state.heapBase = heapBase;
+    scalanative_GC_helix_state.heapSize = heapSize;
+    scalanative_GC_helix_state.heapDecodeBase =
+        heapBase -
+        ((uintptr_t)HELIX_COMPRESSED_HEAP_MIN_ENC << HELIX_COMPRESSED_SHIFT);
+    scalanative_GC_helix_state.staticDecodeBase =
+        staticBase -
+        ((uintptr_t)HELIX_COMPRESSED_STATIC_TAG << HELIX_COMPRESSED_SHIFT);
+    helixHeap.staticBase = staticBase;
+    helixHeap.staticSize = staticSize;
+
+    // =========================================================================
+    // 1. Production Range Masks + AVX2/SSE2 Signed-Bias Equivalence (32 & 64b)
+    // =========================================================================
+    uint32_t symEnc = nondet_uint32();
+    uint32_t prodMask16Single = 0U;
+    {
+        const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+        const uint32_t limit =
+            HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+        const uint32_t signBit32 = 0x80000000U;
+
+        uint32_t v4[4] = {symEnc, 0U, HELIX_COMPRESSED_STATIC_TAG,
+                          HELIX_COMPRESSED_OFFHEAP_TAG};
+        uint32_t m4 = HelixSimd_InHeapMask4Compressed(v4);
+        uint32_t v16[16];
+        for (size_t i = 0U; i < 16U; i++) {
+            v16[i] = 0U;
+        }
+        v16[0] = symEnc;
+        prodMask16Single = HelixSimd_InHeapMask16Compressed(v16);
+
+        bool uHit = ((uint32_t)(symEnc - minEnc) < limit);
+        int32_t limS32 = (int32_t)(limit ^ signBit32);
+        int32_t diffS32 = (int32_t)((symEnc - minEnc) ^ signBit32);
+        bool sHit = (limS32 > diffS32);
+        assert(sHit == uHit);
+        assert(HelixCompressed_IsHeapEnc(symEnc) == uHit);
+        assert((m4 == (uHit ? 1U : 0U)));
+        assert((prodMask16Single == (uHit ? 1U : 0U)));
+
+        // Production 64-bit `HelixSimd_InHeapMask8` + AVX2/SSE4.2 signed-bias
+        // equivalence across ALL 2^64 wide pointer values.
+        uintptr_t w = (uintptr_t)nondet_uint64();
+        uintptr_t hBase = (uintptr_t)nondet_uint64();
+        size_t hSize = (size_t)nondet_uint64();
+        const uint64_t signBit64 = 0x8000000000000000ULL;
+        uintptr_t w8[8] = {w, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+        uint32_t m8 = HelixSimd_InHeapMask8(w8, hBase, hSize);
+        bool uHit64 = ((uint64_t)(w - hBase) < (uint64_t)hSize);
+        int64_t limS64 = (int64_t)((uint64_t)hSize ^ signBit64);
+        int64_t diffS64 = (int64_t)(((uint64_t)(w - hBase)) ^ signBit64);
+        bool sHit64 = (limS64 > diffS64);
+        assert(sHit64 == uHit64);
+        assert(((m8 & 1U) != 0U) == uHit64);
+    }
+
+    // =========================================================================
+    // 2. `HelixSimd_SpanPopcount16` & NEON/AVX2 Nibble Accumulator Non-Overflow
+    // =========================================================================
+    {
+        // Prove NEON 8-chunk per-byte lane sum (`acc0 + acc1 <= 64`) and AVX2
+        // 4-chunk per-byte nibble sum (`<= 32`) never overflow `uint8_t`.
+        uint8_t b0 = nondet_uint8();
+        uint8_t b1 = nondet_uint8();
+        uint8_t b2 = nondet_uint8();
+        uint8_t b3 = nondet_uint8();
+        uint8_t b4 = nondet_uint8();
+        uint8_t b5 = nondet_uint8();
+        uint8_t b6 = nondet_uint8();
+        uint8_t b7 = nondet_uint8();
+        uint32_t avxLane = refPopcount8(b0) + refPopcount8(b1) +
+                           refPopcount8(b2) + refPopcount8(b3);
+        uint32_t neonLane = avxLane + refPopcount8(b4) + refPopcount8(b5) +
+                            refPopcount8(b6) + refPopcount8(b7);
+        assert(avxLane <= 32U);
+        assert(neonLane <= 64U);
+        assert(neonLane <= 255U);
+
+        // Production `HelixSimd_SpanPopcount16` bit-exact equivalence & bound
+        // over arbitrary boundary words `diff[0]`, `diff[15]` + all-0/all-1
+        // interior fill (14 words).
+        uint64_t diff[16];
+        uint64_t symW0 = nondet_uint64();
+        uint64_t symW15 = nondet_uint64();
+        uint64_t fillMask = (nondet_uint8() & 1U) ? ~0ULL : 0ULL;
+        diff[0] = symW0;
+        for (size_t i = 1U; i < 15U; i++) {
+            diff[i] = fillMask;
+        }
+        diff[15] = symW15;
+        uint32_t expected = refPopcount64(symW0) + refPopcount64(symW15) +
+                            ((fillMask != 0ULL) ? (14U * 64U) : 0U);
+        uint32_t got = HelixSimd_SpanPopcount16(diff);
+        assert(got == expected);
+        assert(got <= 1024U);
+        assert(HelixSimd_IsSpanDense16(diff) ==
+               (expected >= HELIX_SPAN_DENSE_THRESHOLD));
+    }
+
+    // =========================================================================
+    // 3. `HelixSimd_FilterHeapRefs16Compressed` vs Production DecodeHeap
+    // =========================================================================
+    {
+        uint32_t vals[16];
+        for (size_t i = 0U; i < 16U; i++) {
+            vals[i] = 0U;
+        }
+        // Populate symbolic encodings at boundary and interior lanes.
+        vals[0] = nondet_uint32();
+        vals[7] = nondet_uint32();
+        vals[8] = nondet_uint32();
+        vals[15] = nondet_uint32();
+
+        uintptr_t outPtrs[16];
+        size_t outIdx[16];
+        size_t baseSlot = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(baseSlot <= SIZE_MAX - 16U);
+#else
+        baseSlot = 128U;
+#endif
+        size_t n = HelixSimd_FilterHeapRefs16Compressed(
+            vals, scalanative_GC_helix_heap_decode_base, HELIX_COMPRESSED_SHIFT,
+            outPtrs, outIdx, baseSlot);
+        assert(n <= 16U);
+
+        size_t expectedN = 0U;
+        for (size_t k = 0U; k < 16U; k++) {
+            if (HelixCompressed_IsHeapEnc(vals[k])) {
+                assert(expectedN < n);
+                assert(outIdx[expectedN] == baseSlot + k);
+                assert(outPtrs[expectedN] ==
+                       HelixCompressed_DecodeHeap(vals[k]));
+                expectedN++;
+            }
+        }
+        assert(expectedN == n);
+    }
+
+    // =========================================================================
+    // 4. `HelixBitmap` 63->64 & 127->128 Word-Boundary Scans (Zero Shift UB)
+    // =========================================================================
+    {
+        _Atomic(uint64_t) words[3];
+        words[0] = 0ULL;
+        words[1] = 0ULL;
+        words[2] = 0ULL;
+        HelixBitmap bm;
+        HelixBitmap_Init(&bm, (void *)words, 192U);
+        assert(bm.wordCount == 3U);
+        assert(HelixBitmap_RequiredBytes(192U) == 3U * sizeof(uint64_t));
+
+        size_t b0 = nondet_size();
+        size_t b1 = nondet_size();
+        size_t startBit = nondet_size();
+        size_t endBit = nondet_size();
+        size_t minBit = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(b0 < 192U);
+        __CPROVER_assume(b1 == 0U || b1 == 63U || b1 == 64U || b1 == 127U ||
+                         b1 == 128U || b1 == 191U);
+        __CPROVER_assume(b0 != b1);
+        __CPROVER_assume(startBit <= 200U && endBit <= 200U);
+        __CPROVER_assume(minBit <= 200U);
+#else
+        b0 = 63U;
+        b1 = 64U;
+        startBit = 63U;
+        endBit = 128U;
+        minBit = 0U;
+#endif
+        assert(HelixBitmap_SetAtomic(&bm, b0));
+        assert(!HelixBitmap_SetAtomic(&bm, b0));
+        assert(HelixBitmap_SetAtomic(&bm, b1));
+        assert(HelixBitmap_Test(&bm, b0));
+        assert(HelixBitmap_Test(&bm, b1));
+
+        // Verify FindNextSet across word boundaries [startBit, endBit)
+        // including out-of-bounds clamping (`endBit > bitCount`).
+        size_t nextBit = 0U;
+        bool hasNext = HelixBitmap_FindNextSet(&bm, startBit, endBit, &nextBit);
+        size_t effEnd = (endBit > 192U) ? 192U : endBit;
+        bool b0InRange = (b0 >= startBit && b0 < effEnd);
+        bool b1InRange = (b1 >= startBit && b1 < effEnd);
+        if (b0InRange || b1InRange) {
+            size_t wantNext = (b0InRange && b1InRange) ? (b0 < b1 ? b0 : b1)
+                                                       : (b0InRange ? b0 : b1);
+            assert(hasNext && nextBit == wantNext);
+        } else {
+            assert(!hasNext);
+        }
+
+        // Verify FindPrevSet across word boundaries [minBit, startBit]
+        // including out-of-bounds clamping (`startBit >= bitCount`).
+        size_t effPrevStart = (startBit >= 192U) ? 191U : startBit;
+        size_t prevBit = 0U;
+        bool hasPrev = HelixBitmap_FindPrevSet(&bm, minBit, startBit, &prevBit);
+        bool b0InPrev = (b0 >= minBit && b0 <= effPrevStart);
+        bool b1InPrev = (b1 >= minBit && b1 <= effPrevStart);
+        if (b0InPrev || b1InPrev) {
+            size_t wantPrev = (b0InPrev && b1InPrev) ? (b0 > b1 ? b0 : b1)
+                                                     : (b0InPrev ? b0 : b1);
+            assert(hasPrev && prevBit == wantPrev);
+        } else {
+            assert(!hasPrev);
+        }
+
+        // ClearAlignedRange [64, 128) must clear word 1 and keep words 0 & 2.
+        HelixBitmap_ClearAlignedRange(&bm, 64U, 128U);
+        assert(HelixBitmap_Test(&bm, b0) == (b0 < 64U || b0 >= 128U));
+        assert(HelixBitmap_Test(&bm, b1) == (b1 < 64U || b1 >= 128U));
+
+        // ClearBitAtomic removes b0 without disturbing b1.
+        HelixBitmap_ClearBitAtomic(&bm, b0);
+        assert(!HelixBitmap_Test(&bm, b0));
+        assert(HelixBitmap_Test(&bm, b1) == (b1 < 64U || b1 >= 128U));
+    }
+
+    // =========================================================================
+    // 5. `HelixCompressedRefs` Round-Trip & Complete 5-Band Tag Disjointness
+    // =========================================================================
+    {
+        // Band 0 (NULL) & Band 1 (uninhabited guard [1..HEAP_MIN_ENC-1]).
+        assert(HelixCompressed_Encode(0U) == 0U);
+        assert(HelixCompressed_Decode(0U) == 0U);
+        assert(!HelixCompressed_IsHeapEnc(0U));
+        uint32_t guardEnc = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(guardEnc >= 1U &&
+                         guardEnc < HELIX_COMPRESSED_HEAP_MIN_ENC);
+#else
+        guardEnc = 42U;
+#endif
+        assert(!HelixCompressed_IsHeapEnc(guardEnc));
+
+        // Band 2: symbolic aligned heap address across FULL compiled shift
+        // span.
+        size_t hOff = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(hOff < heapSize &&
+                         (hOff & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U);
+#else
+        hOff = (size_t)64U << 20;
+#endif
+        uintptr_t hAddr = heapBase + hOff;
+        uint32_t hEnc = HelixCompressed_Encode(hAddr);
+        assert(hEnc >= HELIX_COMPRESSED_HEAP_MIN_ENC &&
+               hEnc < HELIX_COMPRESSED_STATIC_TAG);
+        assert(HelixCompressed_IsHeapEnc(hEnc));
+        assert(HelixCompressed_DecodeHeap(hEnc) == hAddr);
+        assert(HelixCompressed_Decode(hEnc) == hAddr);
+
+        // Band 3: symbolic aligned static address across static span.
+        size_t sOff = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(sOff < staticSize &&
+                         (sOff & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U);
+#else
+        sOff = 4096U;
+#endif
+        uintptr_t sAddr = staticBase + sOff;
+        uint32_t sEnc = HelixCompressed_Encode(sAddr);
+        assert(sEnc >= HELIX_COMPRESSED_STATIC_TAG &&
+               sEnc < HELIX_COMPRESSED_OFFHEAP_TAG);
+        assert(!HelixCompressed_IsHeapEnc(sEnc));
+        assert(HelixCompressed_Decode(sEnc) == sAddr);
+
+        // Band 4: symbolic off-heap tag encoding [OFFHEAP_TAG..UINT32_MAX].
+        uint32_t offEnc = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(offEnc >= HELIX_COMPRESSED_OFFHEAP_TAG);
+#else
+        offEnc = HELIX_COMPRESSED_OFFHEAP_TAG;
+#endif
+        assert(!HelixCompressed_IsHeapEnc(offEnc));
+        assert(offEnc >= HELIX_COMPRESSED_STATIC_TAG);
+    }
+
+    // =========================================================================
+    // 6. 29-bit Compact `lockWord` Identity Hash x `0b11` Forwarding Tag
+    // =========================================================================
+    {
+        uint32_t hash29 = nondet_uint32();
+        uint32_t low3 = nondet_uint32();
+        uint32_t classRef = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(hash29 <= 0x1FFFFFFFU);
+        // Valid Scala Native lock states: unlocked (000), lightweight (001),
+        // inflated (010), lightweight+contended (101).
+        __CPROVER_assume(low3 == 0U || low3 == 1U || low3 == 2U || low3 == 5U);
+#else
+        hash29 = 0x1ABCDEF5U;
+        low3 = 5U;
+        classRef = 0x1234U;
+#endif
+        uint32_t lw = (hash29 << 3) | low3;
+        uintptr_t hdr = ((uintptr_t)classRef << 32) | (uintptr_t)lw;
+        assert(!HelixObject_IsForwardedWord(hdr));
+        assert((lw >> 3) == hash29);
+        assert((lw & LOCK_WORD_STATE_MASK) == low3);
+        // Matches `ObjectHeader_CheckReserved` / `HelixObject_AssertLockWords`.
+        uint32_t oLow = lw & LOCK_WORD_STATE_MASK;
+        bool badObj = (oLow & 0x3U) == 0x3U ||
+                      ((oLow & 0x4U) != 0U && (oLow & 0x3U) != 0x1U);
+        assert(!badObj);
+
+        // Any aligned To-Space object pointer round-trips cleanly through 0b11
+        // forwarding tag and is strictly disjoint from all valid headers.
+        uintptr_t dstAddr = (uintptr_t)nondet_uint64();
+#ifdef __CPROVER__
+        __CPROVER_assume(dstAddr != 0U &&
+                         (dstAddr & (HELIX_ALLOC_ALIGNMENT - 1U)) == 0U);
+#else
+        dstAddr = (uintptr_t)0x0000001000004000ULL;
+#endif
+        uintptr_t fwd = HelixObject_MakeForwardingWord((Object *)dstAddr);
+        assert(HelixObject_IsForwardedWord(fwd));
+        assert((uintptr_t)HelixObject_ForwardedAddr(fwd) == dstAddr);
+        assert(fwd != hdr);
+    }
+
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    // Gate A (placed AFTER ALL 6 `__CPROVER_assume` chains): proves BOTH
+    // (a) the entire proof path through Sections 1..6 is reachable /
+    // non-vacuous
+    //     (any UNSAT assume would make this unreachable and fail Gate A!), AND
+    // (b) a buggy unbiased signed comparison disagrees with production
+    //     `HelixSimd_InHeapMask16Compressed`.
+    {
+        const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+        const uint32_t limit =
+            HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+        bool brokenSignedHit = ((int32_t)limit > (int32_t)(symEnc - minEnc));
+        assert(((prodMask16Single & 1U) != 0U) == brokenSignedHit);
+    }
+#endif
+
+    return 0;
+}

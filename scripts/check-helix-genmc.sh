@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 19 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 20 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -29,7 +29,11 @@ fi
 # Omit `--unroll` by default so GenMC's spin-assume verifies unbounded loops
 # without risk of silent loop-unroll truncation (optional override via env).
 UNROLL_LIMIT="${GENMC_UNROLL:-}"
-REQUIRE_GENMC="${REQUIRE_GENMC:-0}"
+REQUIRE_GENMC="${REQUIRE_GENMC:-${REQUIRE_ALL_FORMAL:-0}}"
+case "$REQUIRE_GENMC" in
+  0|1) ;;
+  *) echo "ERROR: REQUIRE_GENMC/REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_GENMC'." >&2; exit 2 ;;
+esac
 
 KERNELS=(
   "span_queue_dpor.c"
@@ -51,6 +55,7 @@ KERNELS=(
   "vt_handle_dirty_dpor.c"
   "worker_spin_park_dpor.c"
   "span_ring_spmc_dpor.c"
+  "termination_rendezvous_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -106,10 +111,21 @@ run_genmc() {
   fi
   if [[ "$BACKEND" == "native" ]]; then
     mkdir -p "$GENMC_TMP_DIR"
+    flags+=(
+      "-I$ROOT/nativelib/src/main/resources/scala-native"
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
+    )
     TMPDIR="$GENMC_TMP_DIR" "$GENMC_BIN" "${flags[@]}" "$GENMC_DIR/$kernel_file"
   else
+    flags+=(
+      "-I/sn"
+      "-I/sn/gc"
+      "-I/sn/gc/helix"
+    )
     docker run --rm ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"} \
       -v "$GENMC_DIR:/work:ro" \
+      -v "$ROOT/nativelib/src/main/resources/scala-native:/sn:ro" \
       "$GENMC_DOCKER_IMAGE" \
       genmc "${flags[@]}" "/work/$kernel_file"
   fi
@@ -256,6 +272,27 @@ for model in $GENMC_MODELS; do
     fi
     echo "  [Self-Test PASS] assist_gate_dpor.c (RC11 release/acquire SB) -> rejected broken model ($acqrel_err)"
   fi
+
+  # Independent Gate A self-test for termination_rendezvous_dpor.c: weakens
+  # `workingWorkers` from `acq_rel`/`acquire` to `relaxed` (keeping the
+  # rendezvous loop intact), proving GenMC catches missing cross-worker mark
+  # visibility upon seeing `workingWorkers == 0` under BOTH RC11 and ARMv8.
+  set +e
+  term_out="$(run_genmc "$model" "termination_rendezvous_dpor.c" -- -DHELIX_GENMC_BROKEN_RELAXED_MODEL=1 2>&1)"
+  term_rc=$?
+  set -e
+  if [[ "$term_rc" -eq 0 ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: termination_rendezvous_dpor.c with BROKEN_RELAXED_MODEL unexpectedly PASSED!" >&2
+    echo "$term_out" >&2
+    exit 1
+  fi
+  term_err="$(printf '%s\n' "$term_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Error: Deadlock!|Error: Liveness|Assertion violation:" || true)"
+  if [[ -z "$term_err" ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: termination_rendezvous_dpor.c (BROKEN_RELAXED_MODEL) failed without a recognized GenMC safety/race error (rc=$term_rc)!" >&2
+    echo "$term_out" >&2
+    exit 1
+  fi
+  echo "  [Self-Test PASS] termination_rendezvous_dpor.c (relaxed workingWorkers) -> rejected broken model ($term_err)"
 
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="

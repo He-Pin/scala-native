@@ -32,7 +32,11 @@ for arg in "$@"; do
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REQUIRE_LIBFUZZER="${REQUIRE_LIBFUZZER:-0}"
+REQUIRE_LIBFUZZER="${REQUIRE_LIBFUZZER:-${REQUIRE_ALL_FORMAL:-0}}"
+case "$REQUIRE_LIBFUZZER" in
+  0|1) ;;
+  *) echo "ERROR: REQUIRE_LIBFUZZER/REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_LIBFUZZER'." >&2; exit 2 ;;
+esac
 FUZZ_RUNS="${FUZZ_RUNS:-500}"
 FUZZ_MAX_TIME="${FUZZ_MAX_TIME:-20}"
 
