@@ -18,10 +18,12 @@ bench/helix/
     ├── stress.py                # HTTP/2 gRPC (echo/nested/server_stream/bidi) + scalafmt --test
     ├── actor_vt.py              # Pillar #5: Pekko-style 1M..12M actors + delimcc_oneshot VTs
     ├── medium_buf.py            # Pillar #6: Bimodal `(0.5R, 2.0R]` medium-buffer pool (4x Super-Region)
+    ├── game_loop.py             # Pillar #7: Playdate 50 FPS + 60/120 FPS real-time game loop
     └── fuzz.py                  # Deterministic randomized GC parameter fuzzer (RAM-capped)
 └── workloads/
     ├── actor_vt/                # Zero-dependency Scala 3 sources for ActorPingPong & VtPingPong
-    └── medium_buf/              # Zero-dependency Scala 3 sources for MediumBufBench
+    ├── medium_buf/              # Zero-dependency Scala 3 sources for MediumBufBench
+    └── game_loop/               # Zero-dependency Scala 3 sources for GameLoopBench
 ```
 
 ---
@@ -50,6 +52,7 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 ./bench/helix/suites/stress.py --scenes echo,nested,server_stream,bidi_stream,scalafmt --rounds 3 --max-stw-ms 1.0
 ./bench/helix/suites/actor_vt.py --gc both --build --actor-tiers 64M,256M,256M_tight,1G,4G,8G,12G --vt-tiers 64M,256M,1G,4G
 ./bench/helix/suites/medium_buf.py --gc both --tiers 64M,256M,1G,4G
+./bench/helix/suites/game_loop.py --profiles helix,helix_eco,commix
 ./bench/helix/suites/fuzz.py --seed 20261223 --trials 12 --max-stw-ms 1.0
 ```
 
@@ -65,11 +68,12 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 | `scalafmt` | `suites/stress.py` | Multi-threaded `scalafmt --test` over 120 repository `.scala` files at `128M` & `512M`, verifying rc & normalized SHA-256 match |
 | `actor_vt` | `suites/actor_vt.py` | Two strictly separate sub-benchmark processes: (1) Pekko-style MPSC `ActorPingPong` scaling `1M actors / GiB` (`64M -> 64k`, `256M_tight -> 1M`, `1G -> 1M` .. `12G -> 12M`), and (2) real `delimcc_oneshot` parked `VtPingPong` with periodic SATB unpark storms & stack-exclusive anchor checks (RAM/page-size capped) |
 | `medium_buf` | `suites/medium_buf.py` | Bimodal `(0.55R, 0.72R, 1.18R, 1.56R)` Pekko Streams / Kafka / Columnar `Array[Byte]` (`OLD_LEAF`) + `Array[AnyRef]` batch-index buffer pool across `64M, 256M, 1G, 4G` (Helix 4× Logical Medium Super-Regions vs Commix: throughput MB/s, peak RSS, STW/TTSP, zero corruptions) |
+| `game_loop` | `suites/game_loop.py` | Real-time 50/60/120 FPS game-engine frame loop across Playdate-class (`16M`, `GC_NPROCS=1`, 50 FPS `20 ms`), mobile (`32M`, 60 FPS), handheld (`64M`, 120 FPS), console (`256M`, 120 FPS), and desktop (`1G`, 120 FPS) comparing `Helix Performance`, `Helix Eco`, and `Commix` on Frame P50/P99/P99.9/Max, 1%/0.1% Low FPS, Dropped Frames, post-menu Wakeup Frame, and STW/TTSP |
 | `fuzz` | `suites/fuzz.py` | Randomly samples valid `GC_INITIAL_HEAP_SIZE`, `GC_MAXIMUM_HEAP_SIZE`, `GC_HELIX_REGION_SIZE`, `GC_NPROCS`, young ratios, old trigger, tenuring age, groups, periodic GC, and THP under strict RAM caps (`min(ram_fraction * effective_ram, max_heap_cap_gb)`) |
 
 Presets in `./bench/helix/run.py`:
-- `--preset quick`: `sjsonnet` (5 reps, 5 tiers), `http4s` (`16M,32M,64M,128M,4G,12G`), `scalafmt` (1 round, Helix only).
-- `--preset standard` *(default — mandatory per-Wave gate)*: all 6 core suites — `sjsonnet` (full 11-tier) + `http4s` (full 11-tier) + `grpc` (all 4 HTTP/2 gRPC scenes) + `scalafmt` + `actor_vt` + `medium_buf`.
+- `--preset quick`: `sjsonnet` (5 reps, 5 tiers), `http4s` (`16M,32M,64M,128M,4G,12G`), `scalafmt` (1 round, Helix only), `game_loop` (3 tiers, 240 frames).
+- `--preset standard` *(default — mandatory per-Wave gate)*: all 7 core suites — `sjsonnet` (full 11-tier) + `http4s` (full 11-tier) + `grpc` (all 4 HTTP/2 gRPC scenes) + `scalafmt` + `actor_vt` + `medium_buf` + `game_loop`.
 - `--preset full`: `standard` + `fuzz`.
 
 ---

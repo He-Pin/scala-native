@@ -64,51 +64,10 @@ uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
                                          configuredRegionSize);
 }
 
-static bool helixStrEqIgnoreCase(const char *a, const char *b) {
-    if (a == NULL || b == NULL) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        unsigned char ca = (unsigned char)*a++;
-        unsigned char cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z')
-            ca = (unsigned char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = (unsigned char)(cb + ('a' - 'A'));
-        if (ca != cb) {
-            return false;
-        }
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 HelixPowerMode HelixHeap_ResolvePowerMode(const char *envVal,
                                           int compileDefault) {
-    int chosen = compileDefault;
-    if (chosen != HELIX_POWER_MODE_PERFORMANCE &&
-        chosen != HELIX_POWER_MODE_ECO) {
-        chosen = HELIX_POWER_MODE_AUTO;
-    }
-    if (envVal != NULL && envVal[0] != '\0') {
-        if (helixStrEqIgnoreCase(envVal, "eco") ||
-            helixStrEqIgnoreCase(envVal, "efficiency")) {
-            chosen = HELIX_POWER_MODE_ECO;
-        } else if (helixStrEqIgnoreCase(envVal, "performance") ||
-                   helixStrEqIgnoreCase(envVal, "perf")) {
-            chosen = HELIX_POWER_MODE_PERFORMANCE;
-        } else if (helixStrEqIgnoreCase(envVal, "auto")) {
-            chosen = HELIX_POWER_MODE_AUTO;
-        }
-    }
-    if (chosen == HELIX_POWER_MODE_AUTO) {
-#if defined(__ANDROID__) ||                                                    \
-    (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
-        return HELIX_POWER_MODE_ECO;
-#else
-        return HELIX_POWER_MODE_PERFORMANCE;
-#endif
-    }
-    return (HelixPowerMode)chosen;
+    return HelixPlatform_ResolvePowerModeFor(HelixPlatform_CurrentStrategy(),
+                                             envVal, compileDefault);
 }
 
 bool HelixHeap_ShouldEnableThp(size_t maxHeapSize, size_t regionSize,
@@ -1114,14 +1073,19 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     heap->perfCoreCount = 1;
+    heap->platform = HelixPlatform_CurrentStrategy();
 #ifdef SCALANATIVE_GC_CONFIG_POWER_MODE
     int compilePowerMode = SCALANATIVE_GC_CONFIG_POWER_MODE;
 #else
     int compilePowerMode = HELIX_POWER_MODE_AUTO;
 #endif
-    heap->powerMode = (uint8_t)HelixHeap_ResolvePowerMode(
-        getenv("GC_HELIX_POWER_MODE"), compilePowerMode);
+    heap->powerMode = (uint8_t)HelixPlatform_ResolvePowerModeFor(
+        heap->platform, getenv("GC_HELIX_POWER_MODE"), compilePowerMode);
     atomic_init(&heap->ecoInteractiveUntilNs, 0ULL);
+    atomic_init(&heap->lastFrameHintNs, 0ULL);
+    atomic_init(&heap->frameLoopActiveUntilNs, 0ULL);
+    atomic_init(&heap->frameHintCount, 0ULL);
+    atomic_init(&heap->frameHintAssistSlices, 0ULL);
     atomic_init(&heap->threadCountsResolved, false);
     atomic_init(&heap->bgInitState, HELIX_BG_UNINIT);
     atomic_init(&heap->oldBgInitState, HELIX_BG_UNINIT);
@@ -1132,14 +1096,19 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     heap->perfCoreCount = 1;
+    heap->platform = HelixPlatform_CurrentStrategy();
 #ifdef SCALANATIVE_GC_CONFIG_POWER_MODE
     int compilePowerMode = SCALANATIVE_GC_CONFIG_POWER_MODE;
 #else
     int compilePowerMode = HELIX_POWER_MODE_AUTO;
 #endif
-    heap->powerMode = (uint8_t)HelixHeap_ResolvePowerMode(
-        getenv("GC_HELIX_POWER_MODE"), compilePowerMode);
+    heap->powerMode = (uint8_t)HelixPlatform_ResolvePowerModeFor(
+        heap->platform, getenv("GC_HELIX_POWER_MODE"), compilePowerMode);
     atomic_init(&heap->ecoInteractiveUntilNs, 0ULL);
+    atomic_init(&heap->lastFrameHintNs, 0ULL);
+    atomic_init(&heap->frameLoopActiveUntilNs, 0ULL);
+    atomic_init(&heap->frameHintCount, 0ULL);
+    atomic_init(&heap->frameHintAssistSlices, 0ULL);
     atomic_init(&heap->threadCountsResolved, true);
     atomic_init(&heap->bgInitState, HELIX_BG_FAILED);
     atomic_init(&heap->oldBgInitState, HELIX_BG_FAILED);
@@ -1587,6 +1556,12 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastDirectOldSampleNs, forkNowNs,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->ecoInteractiveUntilNs, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastFrameHintNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->frameLoopActiveUntilNs, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->frameHintCount, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->frameHintAssistSlices, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->periodicGcRunning, false,
                           memory_order_relaxed);

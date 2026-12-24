@@ -58,4 +58,6 @@ INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
 
 INLINE void scalanative_GC_collect() { Heap_Collect(&heap, &stack, false); }
 
+void scalanative_GC_frame_hint(uint64_t budgetUs) { (void)budgetUs; }
+
 #endif

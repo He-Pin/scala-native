@@ -2714,7 +2714,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             atomic_load_explicit(&heap->youngRegionCount,
                                  memory_order_relaxed) +
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-        tIn.maxPromotionAge = heap->maxPromotionAge;
+        tIn.maxPromotionAge = HelixFramePacing_CapPromotionAge(
+            heap->maxPromotionAge, HelixFramePacing_IsActive(heap, nowNs));
         tIn.curThreshold = atomic_load_explicit(&heap->tenuringThreshold,
                                                 memory_order_relaxed);
         tIn.partialYoungCSet = partialYoungCSet ? 1U : 0U;
@@ -2839,6 +2840,15 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                            memory_order_relaxed),
             atomic_load_explicit(&heap->memCtrl.softMaxRegions,
                                  memory_order_relaxed));
+    }
+    if (explicitMaxYoung == 0U && !heap->maxYoungRatioExplicit &&
+        HelixFramePacing_IsActiveNow(heap)) {
+        uint32_t frameCapR = HelixFramePacing_ComputeMaxYoungRegions(
+            heap->heapMaxBytes, committed, heap->regionSize, heap->regionShift);
+        if (frameCapR > 0U &&
+            (maxYoungCapR == 0U || frameCapR < maxYoungCapR)) {
+            maxYoungCapR = frameCapR;
+        }
     }
     HelixYoungTriggerInput in = {
         .committed = committed,

@@ -94,44 +94,9 @@ static uint32_t helixComputeDecayWarmFloor(const HelixHeap *heap,
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
-    if (aggressive) {
-        uint32_t floor = (usedR >> 1) + 4U;
-        if (floor < 4U)
-            floor = 4U;
-        if (floor > minKeep)
-            floor = minKeep;
-        return floor;
-    }
-    if (heap->powerMode == HELIX_POWER_MODE_ECO) {
-        // Eco / mobile battery mode: keep a compact warm floor (>= 1.25x live
-        // + 4 regions, never dropping below `usedR` or elastic `minKeep`) so
-        // excess idle pages return promptly via coalesced MADV_FREE for
-        // Android LMKD / iOS jetsam without steady-state purge/refault thrash.
-        uint32_t floor = usedR + (usedR >> 2) + 4U;
-        if (floor < 4U)
-            floor = 4U;
-        if (heap->minHeapSize < heap->maxHeapSize && floor < minKeep) {
-            floor = minKeep;
-        }
-        return floor;
-    }
-    if (heap->minHeapSize >= heap->maxHeapSize) {
-        // Fixed-cap server heap: keep committed free regions warm between
-        // steady-state Young GCs so active traffic avoids madvise <->
-        // page-fault thrashing; aggressive decay (Old/Full/Periodic GC) still
-        // releases excess idle pages cleanly.
-        return committed;
-    }
-    uint32_t floor = usedR + (usedR >> 1) + 8U;
-    uint32_t halfMin = minKeep >> 1;
-    if (halfMin < 8U)
-        halfMin = 8U;
-    if (floor < halfMin)
-        floor = halfMin;
-    if (committed > minKeep && floor > committed / 2U) {
-        floor = committed / 2U;
-    }
-    return floor;
+    return HelixPlatform_ComputeDecayWarmFloor(
+        heap->platform, heap->powerMode == HELIX_POWER_MODE_ECO, aggressive,
+        heap->minHeapSize >= heap->maxHeapSize, committed, minKeep, usedR);
 }
 
 static size_t helixRegionReleaseLen(const HelixHeap *heap, uintptr_t base,
@@ -610,19 +575,10 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
     uint32_t curCommHint = HelixHeap_CommittedRegions(heap);
     uint32_t freeHostPm = atomic_load_explicit(
         &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
-    uint32_t target = (heap->powerMode == HELIX_POWER_MODE_ECO)
-                          ? (usedR + (usedR >> 1) + 4U)
-                          : (usedR * 2U + 8U);
-    if (softCeiling > 0U && curCommHint > softCeiling) {
-        uint32_t tightSoft = usedR + (usedR >> 2) + 8U;
-        uint32_t softTarget = tightSoft > softCeiling ? tightSoft : softCeiling;
-        uint32_t midTarget = usedR + (usedR >> 1) + 8U;
-        target = softTarget < midTarget ? softTarget : midTarget;
-    } else if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
-        target = usedR + (usedR >> 1) + 8U;
-    }
-    if (target < minKeep)
-        target = minKeep;
+    uint32_t target = HelixPlatform_ComputeTailShrinkTarget(
+        heap->platform, heap->powerMode == HELIX_POWER_MODE_ECO, usedR, minKeep,
+        softCeiling, curCommHint, freeHostPm,
+        HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
 
     // Phase 1: Unlink contiguous FREE tail regions from freeHot/ColdBitmaps
     // under regionLock and mark them RECLAIMING without lowering

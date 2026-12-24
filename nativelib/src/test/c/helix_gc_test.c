@@ -14205,8 +14205,10 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
 
         // 8a. 200 short-lived VT suspend/resume cycles must compact locally in
         //     `currentMutatorThread->specialBuf` without inflating
-        //     `helixHeap.specialObjectCount`, and a zero-field tracer RTTI must
-        //     be rejected by `HelixObject_IsCacheableTracerOwner`.
+        //     `helixHeap.specialObjectCount`; real Scala Native
+        //     `SuspendedStacks` (`refFieldOffsets = {-1, -1}`, size >=
+        //     header + ptr) MUST be accepted, while zero-field and
+        //     multi-conservative-raw-field tracer RTTIs MUST be rejected.
         {
             static int32_t emptyTracerOffsets[] = {LAST_FIELD_OFFSET,
                                                    LAST_FIELD_OFFSET};
@@ -14216,6 +14218,22 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
             emptyTracerRtti.size = (int32_t)sizeof(ObjectHeader);
             emptyTracerRtti.refFieldOffsets = emptyTracerOffsets;
             assert(!HelixObject_IsCacheableTracerOwner(&emptyTracerRtti));
+
+            Rtti realSuspendedRtti = emptyTracerRtti;
+            realSuspendedRtti.size =
+                (int32_t)(offsetof(Object, fields) + sizeof(void *));
+            assert(HelixObject_IsCacheableTracerOwner(&realSuspendedRtti));
+
+            static int32_t multiRawTracerOffsets[] = {
+                LAST_FIELD_OFFSET, (int32_t)offsetof(Object, fields),
+                (int32_t)(offsetof(Object, fields) + sizeof(void *)),
+                LAST_FIELD_OFFSET};
+            Rtti multiRawRtti = realSuspendedRtti;
+            multiRawRtti.size =
+                (int32_t)(offsetof(Object, fields) + 2U * sizeof(void *));
+            multiRawRtti.refFieldOffsets = multiRawTracerOffsets;
+            assert(!HelixObject_IsCacheableTracerOwner(&multiRawRtti));
+
             assert(HelixObject_IsCacheableTracerOwner(suspendedStacksRtti));
         }
         static MockCapturedStack transientStack;
@@ -16609,6 +16627,361 @@ static void test_pr5430_runtime_class_pool_compressed_refs_and_roots(void) {
 #endif
 }
 
+static void test_wave2b4_game_loop_pcore_reservation_and_frame_hint(void) {
+    printf("[Test 62] Wave 2B.4 platform strategy table, game-engine P-core "
+           "reservation & VSync-slack frameHint...\n");
+    HelixHeap *heap = &helixHeap;
+
+    // 1. Validate all 6 per-platform strategies in `HelixPlatformPolicy`:
+    //    mobile/embedded default to Eco; desktop/server default to Performance;
+    //    every profile enforces 0 ns Eco-idle spin-park and bounded chasing.
+    for (unsigned k = 0U; k < (unsigned)HELIX_PLATFORM_COUNT; k++) {
+        const HelixPlatformStrategy *st =
+            HelixPlatform_StrategyForKind((HelixPlatformKind)k);
+        assert(st != NULL);
+        assert(st->kind == (HelixPlatformKind)k);
+        assert(st->name != NULL && st->name[0] != '\0');
+        assert(st->workerSpinParkEcoIdleNs == 0ULL);
+        assert(HelixPlatform_WorkerSpinParkNs(st, true, false, 0, 2, 4) ==
+               0ULL);
+        assert(HelixPlatform_ResolvePowerModeFor(st, "eco", 0) ==
+               HELIX_POWER_MODE_ECO);
+        assert(HelixPlatform_ResolvePowerModeFor(st, "performance", 0) ==
+               HELIX_POWER_MODE_PERFORMANCE);
+        assert(HelixPlatform_ResolvePowerModeFor(st, "auto", 0) ==
+               st->defaultPowerMode);
+    }
+    const HelixPlatformStrategy *sAppleMob =
+        HelixPlatform_StrategyForKind(HELIX_PLATFORM_APPLE_MOBILE);
+    const HelixPlatformStrategy *sAndroid =
+        HelixPlatform_StrategyForKind(HELIX_PLATFORM_ANDROID);
+    const HelixPlatformStrategy *sAppleDesk =
+        HelixPlatform_StrategyForKind(HELIX_PLATFORM_APPLE_DESKTOP);
+    const HelixPlatformStrategy *sLinuxSrv =
+        HelixPlatform_StrategyForKind(HELIX_PLATFORM_LINUX_SERVER);
+    const HelixPlatformStrategy *sWindows =
+        HelixPlatform_StrategyForKind(HELIX_PLATFORM_WINDOWS);
+    const HelixPlatformStrategy *sEmbedded =
+        HelixPlatform_StrategyForKind(HELIX_PLATFORM_EMBEDDED_HANDHELD);
+    assert(sAppleMob->defaultPowerMode == HELIX_POWER_MODE_ECO &&
+           sAppleMob->useAppleQos && !sAppleMob->pinPerfClusterInPerfMode &&
+           sAppleMob->chasingHeteroEClusterPct == 25);
+    assert(sAndroid->defaultPowerMode == HELIX_POWER_MODE_ECO &&
+           !sAndroid->useAppleQos && sAndroid->pinPerfClusterInPerfMode &&
+           sAndroid->chasingHeteroEClusterPct == 25);
+    assert(sAppleDesk->defaultPowerMode == HELIX_POWER_MODE_PERFORMANCE &&
+           sAppleDesk->useAppleQos && !sAppleDesk->pinPerfClusterInPerfMode &&
+           sAppleDesk->chasingHeteroEClusterPct == 50);
+    assert(sLinuxSrv->defaultPowerMode == HELIX_POWER_MODE_PERFORMANCE &&
+           !sLinuxSrv->useAppleQos && sLinuxSrv->pinPerfClusterInPerfMode);
+    assert(sWindows->defaultPowerMode == HELIX_POWER_MODE_PERFORMANCE &&
+           !sWindows->useAppleQos);
+    assert(sEmbedded->defaultPowerMode == HELIX_POWER_MODE_ECO &&
+           sEmbedded->ecoMaxNormalThreads == 1 &&
+           sEmbedded->workerSpinParkPerfNs == 0ULL &&
+           sEmbedded->stwJoinSpinPerfNs == 0ULL);
+
+    // 2. Render/Audio P-core reservation & chasing budgets across compute
+    //    spectrum (1c Playdate -> mobile -> desktop -> 64c server):
+    int norm = 0, chase = 0;
+    //    - 1c Playdate / MCU -> (1, 1)
+    HelixPlatform_ComputeThreadBudget(sEmbedded, 1, 1, true, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 1 && chase == 1);
+    assert(HelixHeap_ComputeNormalThreadsForTopology(1, 1, false) == 1);
+    assert(HelixHeap_ComputeNormalThreadsForTopology(1, 1, true) == 1);
+    //    - 2P+4E iPhone/iPad -> reserves 1 P-core for 120Hz ProMotion render
+    HelixPlatform_ComputeThreadBudget(sAppleMob, 6, 2, false, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 1 && chase == 3); // 2P + 25% of 4E = 3
+    HelixPlatform_ComputeThreadBudget(sAppleMob, 6, 2, true, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 1 && chase == 2);
+    //    - Android 1 Prime + 3 Big + 4 Little (8c, 4 perf) -> 3 Perf / 2 Eco
+    HelixPlatform_ComputeThreadBudget(sAndroid, 8, 4, false, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 3 && chase == 5); // 4 Big + 25% of 4 Little = 5
+    HelixPlatform_ComputeThreadBudget(sAndroid, 8, 4, true, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 2 && chase == 4);
+    //    - 4P+6E Apple M1-M4 desktop -> 4 Perf (full P-cores for CLI/server),
+    //      dynamically reserves 1 P-core (-> 3) during active game/UI frame
+    //      loops; 2 Eco
+    HelixPlatform_ComputeThreadBudget(sAppleDesk, 10, 4, false, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 4 && chase == 7); // 4P + 50% of 6E = 7
+    assert(HelixFramePacing_ApplyRenderCoreReservation(norm, 4, true, false,
+                                                       false) == 3);
+    assert(HelixFramePacing_ApplyRenderCoreReservation(norm, 4, false, false,
+                                                       false) == 4);
+    assert(HelixFramePacing_ApplyRenderCoreReservation(norm, 4, true, true,
+                                                       false) == 4);
+    assert(HelixFramePacing_ApplyRenderCoreReservation(norm, 4, true, false,
+                                                       true) == 4);
+    assert(HelixFramePacing_ApplyRenderCoreReservation(1, 1, true, false,
+                                                       false) == 1);
+    assert(HelixHeap_ComputeNormalThreadsForTopology(10, 4, true) == 2);
+    //    - 8P+16E Intel Hybrid desktop -> 6 normal (24/4 <= 8 P-cores), 2 Eco
+    HelixPlatform_ComputeThreadBudget(sLinuxSrv, 24, 8, false, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 6 && chase == 16); // min(8 + 50%*16 = 16, 75%*24 = 18)
+    assert(HelixHeap_ComputeNormalThreadsForTopology(24, 8, false) == 6);
+    assert(HelixHeap_ComputeNormalThreadsForTopology(24, 8, true) == 2);
+    //    - Homogeneous 16c / 64c servers unchanged
+    HelixPlatform_ComputeThreadBudget(sLinuxSrv, 16, 16, false, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 4 && chase == 12);
+    HelixPlatform_ComputeThreadBudget(sLinuxSrv, 64, 64, false, 0, 0, &norm,
+                                      &chase);
+    assert(norm == 16 && chase == 48);
+
+    // 3. Per-platform spin-park, decay warm floor, and tail-shrink targets
+    assert(HelixPlatform_WorkerSpinParkNs(sAppleDesk, false, false, 0, 3, 7) ==
+           50000ULL);
+    assert(HelixPlatform_WorkerSpinParkNs(sAppleMob, false, false, 0, 2, 4) ==
+           25000ULL);
+    assert(HelixPlatform_WorkerSpinParkNs(sAppleMob, true, true, 0, 2, 4) ==
+           25000ULL);
+    assert(HelixPlatform_WorkerSpinParkNs(sEmbedded, false, false, 0, 1, 1) ==
+           0ULL);
+    assert(HelixPlatform_StwJoinSpinNs(sAppleMob, true, false) == 10000ULL);
+    assert(HelixPlatform_StwJoinSpinNs(sAppleMob, true, true) == 30000ULL);
+    assert(HelixPlatform_StwJoinSpinNs(sEmbedded, false, false) == 0ULL);
+    // Performance elastic decay cap preserves committed/2 ceiling when
+    // committed > minKeep; Eco maintains compact 1.25x+4 floor.
+    assert(HelixPlatform_ComputeDecayWarmFloor(sLinuxSrv, false, false, false,
+                                               200U, 16U, 80U) == 100U);
+    assert(HelixPlatform_ComputeDecayWarmFloor(sLinuxSrv, false, false, true,
+                                               200U, 200U, 80U) == 200U);
+    assert(HelixPlatform_ComputeDecayWarmFloor(sAndroid, true, false, false,
+                                               200U, 16U, 40U) == 54U);
+    assert(HelixPlatform_ComputeTailShrinkTarget(sAndroid, true, 40U, 16U, 0U,
+                                                 200U, 500U, 150U) == 64U);
+    assert(HelixPlatform_ComputeTailShrinkTarget(sLinuxSrv, false, 40U, 16U, 0U,
+                                                 200U, 500U, 150U) == 88U);
+
+    // 4. Frame-loop nursery soft cap & promotion-age cap across 16M..12G
+    assert(HelixFramePacing_ComputeMaxYoungRegions(
+               (size_t)16U << 20, 128U, (size_t)128U << 10, 17U) == 32U);
+    assert(HelixFramePacing_ComputeMaxYoungRegions(
+               (size_t)64U << 20, 256U, (size_t)256U << 10, 18U) == 85U);
+    assert(HelixFramePacing_ComputeMaxYoungRegions(
+               (size_t)1U << 30, 2048U, (size_t)512U << 10, 19U) == 96U);
+    assert(HelixFramePacing_CapPromotionAge(8U, true) == 2U);
+    assert(HelixFramePacing_CapPromotionAge(1U, true) == 1U);
+    assert(HelixFramePacing_CapPromotionAge(8U, false) == 8U);
+
+    // 5. Pure VSync-slack `HelixFramePacing_PlanHintAction` state machine:
+    {
+        // 5a. Negative / zero budget -> strict no-op
+        HelixFrameHintInput negIn = {.rawBudgetUs = (uint64_t)(int64_t)-500LL,
+                                     .committed = 128U,
+                                     .youngR = 32U,
+                                     .frameMaxYoungR = 32U};
+        HelixFrameHintPlan negP = HelixFramePacing_PlanHintAction(&negIn);
+        assert(!negP.shouldAssist && !negP.shouldRunSyncYoung &&
+               !negP.shouldRequestAsyncYoung && !negP.shouldRequestAsyncOld);
+
+        // 5b. Active concurrent GC -> bounded assist slice (clamped <= 2500 us)
+        HelixFrameHintInput actIn = {
+            .rawBudgetUs = 20000ULL, .youngActive = true, .committed = 128U};
+        HelixFrameHintPlan actP = HelixFramePacing_PlanHintAction(&actIn);
+        assert(actP.shouldAssist &&
+               actP.assistBudgetUs == HELIX_FRAME_HINT_MAX_ASSIST_US &&
+               !actP.shouldRunSyncYoung && !actP.shouldRequestAsyncYoung);
+
+        // 5c. Single-core Playdate/MCU: EWMA fits -> sync Young + async Old
+        //     when coordinator exists; EWMA exceeds budget & healthy free ->
+        //     defers sync Young to avoid dropping current frame.
+        HelixFrameHintInput scIn = {
+            .rawBudgetUs = 5000ULL,
+            .isSingleCore = true,
+            .hasBgCoordinator = true,
+            .committed = 128U,
+            .youngR = 20U,
+            .oldAndHumongousR = 80U,
+            .freeR = 28U,
+            .reserveR = 6U,
+            .frameMaxYoungR = 32U,
+            .effectiveOldTriggerR = 90U,
+            .estimatedYoungGcNs = 2500000ULL,
+        };
+        HelixFrameHintPlan scP = HelixFramePacing_PlanHintAction(&scIn);
+        assert(scP.shouldRunSyncYoung && !scP.shouldRequestAsyncYoung &&
+               scP.shouldRequestAsyncOld);
+
+        scIn.estimatedYoungGcNs = 9000000ULL;
+        HelixFrameHintPlan scDefer = HelixFramePacing_PlanHintAction(&scIn);
+        assert(!scDefer.shouldRunSyncYoung && scDefer.shouldRequestAsyncOld);
+
+        // 5d. Explicit maxYoung cap strictly tightens proactive Young trigger;
+        //     recycled-gap headroom suppresses proactive frame-hint GC.
+        HelixFrameHintInput expIn = {
+            .rawBudgetUs = 4000ULL,
+            .hasBgCoordinator = true,
+            .committed = 256U,
+            .youngR = 10U,
+            .freeR = 120U,
+            .reserveR = 8U,
+            .frameMaxYoungR = 85U,
+            .explicitMaxYoungR = 16U, // 45% = 7 <= 10 -> triggers
+            .effectiveOldTriggerR = 180U,
+        };
+        HelixFrameHintPlan expP = HelixFramePacing_PlanHintAction(&expIn);
+        assert(expP.shouldRequestAsyncYoung && !expP.shouldRequestAsyncOld);
+        expIn.hasUsableRecycledGaps = true;
+        HelixFrameHintPlan gapP = HelixFramePacing_PlanHintAction(&expIn);
+        assert(!gapP.shouldRequestAsyncYoung && !gapP.shouldRequestAsyncOld);
+    }
+
+    // 6. Pure Eco interactive boost + frame-loop activity check on static
+    //    scratch storage (never mutating live `helixHeap.powerMode` which is
+    //    immutable after `HelixHeap_Init` and read concurrently by workers;
+    //    NoteActivity / NoteEcoActivity touch only these initialized fields).
+    {
+        static HelixHeap scratch;
+        memset(&scratch, 0, sizeof(scratch));
+        scratch.platform = sAppleMob;
+        scratch.powerMode = (uint8_t)HELIX_POWER_MODE_ECO;
+        atomic_init(&scratch.ecoInteractiveUntilNs, 0ULL);
+        atomic_init(&scratch.frameLoopActiveUntilNs, 0ULL);
+        uint64_t tNow = Time_current_nanos();
+        assert(!HelixFramePacing_IsActiveNow(&scratch));
+        HelixFramePacing_NoteActivity(&scratch, tNow);
+        HelixHeap_NoteEcoActivity(&scratch, tNow, 0ULL, true);
+        assert(HelixFramePacing_IsActive(&scratch, tNow));
+        assert(HelixFramePacing_IsActiveNow(&scratch));
+        assert(HelixHeap_IsEcoInteractiveBoostActive(&scratch, tNow));
+        assert(!HelixHeap_IsEcoInteractiveBoostActive(
+            &scratch, tNow + sAppleMob->ecoInteractiveHysteresisNs + 1ULL));
+        assert(!HelixFramePacing_IsActive(
+            &scratch, tNow + HELIX_FRAME_LOOP_HYSTERESIS_NS + 1ULL));
+
+        // Tiny-heap (`committed = 10`) nursery cap leaves >= 50% evacuation
+        // headroom (`<= 5` regions, not `8`).
+        assert(HelixFramePacing_ComputeMaxYoungRegions(
+                   (size_t)10U << 18, 10U, (size_t)1U << 18, 18U) == 5U);
+
+        // Eco + active game-loop interactive boost (NOT genuine stall chasing)
+        // must still reserve 1 P-core for the render/audio thread on 4P+6E.
+        assert(HelixFramePacing_ApplyRenderCoreReservation(4, 4, true, false,
+                                                           false) == 3);
+        assert(HelixFramePacing_ApplyRenderCoreReservation(4, 4, true, true,
+                                                           false) == 4);
+    }
+
+    // 7. `scalanative_GC_frame_hint` handles 0, negative (as uint64_t), and
+    //    huge budgets cleanly without overflow, activates frame-loop window,
+    //    and proactively triggers Young GC during VSync slack.
+    //    Start from a quiescent post-GC heap so proactive frame-hint
+    //    triggering is 100% deterministic across host/ASan/TSan/Linux runs.
+    scalanative_GC_collect();
+    for (int w = 0;
+         w < 2000 &&
+         (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+          atomic_load_explicit(&heap->oldGcActive, memory_order_acquire));
+         w++) {
+        scalanative_GC_yield();
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    assert(!atomic_load_explicit(&heap->youngGcActive, memory_order_acquire));
+    assert(!atomic_load_explicit(&heap->oldGcActive, memory_order_acquire));
+
+    uint64_t hintsBefore =
+        atomic_load_explicit(&heap->frameHintCount, memory_order_relaxed);
+    atomic_store_explicit(&heap->frameLoopActiveUntilNs, 0ULL,
+                          memory_order_relaxed);
+    assert(!HelixFramePacing_IsActiveNow(heap));
+
+    scalanative_GC_frame_hint(0ULL);
+    scalanative_GC_frame_hint((uint64_t)(int64_t)-5000LL);
+    scalanative_GC_frame_hint(UINT64_MAX);
+    uint64_t nowNs = Time_current_nanos();
+    assert(HelixFramePacing_IsActive(heap, nowNs));
+    assert(HelixFramePacing_IsActiveNow(heap));
+    assert(atomic_load_explicit(&heap->frameHintCount, memory_order_relaxed) ==
+           hintsBefore + 3ULL);
+
+    // Allocate enough ephemeral Young regions to cross the proactive 45%
+    // frame-boundary threshold strictly WITHOUT tripping normal Young trigger,
+    // then verify `scalanative_GC_frame_hint(1000000ULL)` (clamped huge budget)
+    // triggers Young GC proactively.
+    uint32_t commNow = HelixHeap_CommittedRegions(heap);
+    uint32_t frameMaxY = HelixFramePacing_ComputeMaxYoungRegions(
+        heap->heapMaxBytes, commNow, heap->regionSize, heap->regionShift);
+    uint32_t targetProactiveR = (frameMaxY * 45U) / 100U;
+    if (targetProactiveR < 6U) {
+        targetProactiveR = 6U;
+    }
+    size_t chunkSz = 32768U;
+    uint32_t maxIters =
+        (uint32_t)(((size_t)(targetProactiveR + 4U) * heap->regionSize) /
+                   chunkSz) +
+        16U;
+    uint64_t yBefore =
+        atomic_load_explicit(&heap->youngGcCount, memory_order_acquire);
+    for (uint32_t i = 0U; i < maxIters; i++) {
+        uint32_t yNow =
+            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+        if (yNow >= targetProactiveR + 1U) {
+            break;
+        }
+        (void)scalanative_GC_alloc_array(byteArrayRtti, chunkSz, 1U);
+    }
+    // Non-vacuity check: normal Young GC must NOT have fired during allocation;
+    // the upcoming `scalanative_GC_frame_hint` call itself must be the trigger.
+    assert(atomic_load_explicit(&heap->youngGcCount, memory_order_acquire) ==
+           yBefore);
+    scalanative_GC_frame_hint(1000000ULL);
+    // Poll safepoint (`scalanative_GC_yield`) while waiting so the background
+    // coordinator can execute Init-Young / Finish-Young STW cleanly.
+    for (int w = 0;
+         w < 1000 && atomic_load_explicit(&heap->youngGcCount,
+                                          memory_order_acquire) == yBefore;
+         w++) {
+        scalanative_GC_yield();
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    assert(atomic_load_explicit(&heap->youngGcCount, memory_order_acquire) >
+           yBefore);
+    // Wait for the triggered Young GC to finish cleanly before testing the
+    // idle bounded-assist fast path and returning.
+    for (int w = 0; w < 1000 && atomic_load_explicit(&heap->youngGcActive,
+                                                     memory_order_acquire);
+         w++) {
+        scalanative_GC_yield();
+        struct timespec ts = {0, 1000000};
+        nanosleep(&ts, NULL);
+    }
+    assert(!atomic_load_explicit(&heap->youngGcActive, memory_order_acquire));
+
+    // Bounded assist API is safe and zero-overhead when no GC is active.
+    assert(HelixAssist_HelpWithinBudget(heap, 0ULL) == 0U);
+    assert(HelixAssist_HelpWithinBudget(heap, 1000ULL) == 0U);
+
+    // Calling `scalanative_GC_frame_hint` from an `Unmanaged` mutator thread
+    // (e.g. `@blocking` native Metal/SDL callback) must preserve `Unmanaged`
+    // state without flipping it back to `Managed`.
+    if (currentMutatorThread != NULL) {
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        scalanative_GC_frame_hint(8000ULL);
+        assert(atomic_load_explicit(&currentMutatorThread->state,
+                                    memory_order_acquire) ==
+               GC_MutatorThreadState_Unmanaged);
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    }
+
+    // Restore frame-loop window cleanly so subsequent runs start neutral.
+    atomic_store_explicit(&heap->frameLoopActiveUntilNs, 0ULL,
+                          memory_order_relaxed);
+    printf("[Test 62] PASSED (6 platform strategies, P-core reservation across "
+           "1c..64c, frame-loop planner, Eco boost & VSync-slack frameHint "
+           "verified)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -16709,6 +17082,7 @@ int main(void) {
     test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags();
     test_wave2b3_medium_super_regions_and_new_simd();
     test_pr5430_runtime_class_pool_compressed_refs_and_roots();
+    test_wave2b4_game_loop_pcore_reservation_and_frame_hint();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

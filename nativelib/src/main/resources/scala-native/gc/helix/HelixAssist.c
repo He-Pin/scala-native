@@ -496,4 +496,75 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
     return didWork;
 }
 
+uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs) {
+    if (heap == NULL || budgetUs == 0ULL) {
+        return 0U;
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return 0U;
+    }
+    uint64_t cappedUs = budgetUs > HELIX_FRAME_HINT_MAX_ASSIST_US
+                            ? HELIX_FRAME_HINT_MAX_ASSIST_US
+                            : budgetUs;
+    uint64_t budgetNs = cappedUs * 1000ULL;
+    uint64_t startNs = Time_current_nanos();
+    uint32_t slices = 0U;
+    const uint32_t maxSlices = 32U;
+
+    while (slices < maxSlices) {
+        if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                          memory_order_acquire))) {
+            scalanative_GC_yield();
+            break;
+        }
+        bool yOpen =
+            atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire);
+        bool eOpen = atomic_load_explicit(&heap->oldEvacAssistOpen,
+                                          memory_order_acquire);
+        bool mOpen = atomic_load_explicit(&heap->oldMarkAssistOpen,
+                                          memory_order_acquire);
+        if (!yOpen && !eOpen && !mOpen) {
+            break;
+        }
+        uint64_t nowNs = Time_current_nanos();
+        if (nowNs >= startNs && (nowNs - startNs) >= budgetNs) {
+            break;
+        }
+        if (!assistCpuAllowed(heap, nowNs)) {
+            break;
+        }
+        bool didWork = false;
+        if (yOpen) {
+            didWork = assistYoungSlice(heap);
+        }
+        if (!didWork && eOpen &&
+            !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire))) {
+            didWork = assistOldEvacSlice(heap);
+        }
+        if (!didWork && mOpen &&
+            !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire))) {
+            didWork = assistOldMarkSlice(heap);
+        }
+        if (!didWork) {
+            break;
+        }
+        assistRecordCpu(heap, nowNs);
+        slices++;
+    }
+    if (slices > 0U) {
+        atomic_fetch_add_explicit(&heap->frameHintAssistSlices,
+                                  (uint64_t)slices, memory_order_relaxed);
+    }
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire))) {
+        scalanative_GC_yield();
+    }
+    return slices;
+}
+
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

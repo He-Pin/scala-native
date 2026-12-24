@@ -31,6 +31,16 @@ object GC {
   @name("scalanative_GC_collect")
   private[runtime] def collect(): Unit = extern
 
+  /** Advisory end-of-frame hint for real-time game loops and UI renderers. Call
+   *  immediately after rendering a frame with the remaining VSync idle slack in
+   *  microseconds (`budgetUs >= 0`). Under Helix GC, keeps `PowerMode.Eco`
+   *  interactive hysteresis smooth, shifts proactive concurrent Young/Old GC
+   *  into VSync sleep, and drains time-bounded assist slices without mid-frame
+   *  stutter. No-op on other collectors.
+   */
+  @name("scalanative_GC_frame_hint")
+  def frameHint(budgetUs: Long): Unit = extern
+
   private[runtime] type WeakReferencesCollectedCallback = CFuncPtr0[Unit]
   @name("scalanative_GC_set_weak_references_collected_callback")
   private[runtime] def setWeakReferencesCollectedCallback(

@@ -304,6 +304,8 @@ size_t scalanative_GC_stats_collection_duration_total() {
 
 void scalanative_GC_collect() { GC_gcollect(); }
 
+void scalanative_GC_frame_hint(uint64_t budgetUs) { (void)budgetUs; }
+
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {
     weakReferencesCollectedCallback = callback;
