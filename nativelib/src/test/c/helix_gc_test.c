@@ -50,6 +50,7 @@
 #include "objectHeader.h"
 #include "nativeThreadTLS.h"
 #include "stackOverflowGuards.h"
+#include "staticRoots.h"
 #include "gc/shared/GCConfig.h"
 #include "gc/shared/ScalaNativeGC.h"
 #include "gc/shared/GCHooks.h"
@@ -16439,6 +16440,175 @@ static void test_wave2b3_medium_super_regions_and_new_simd(void) {
            density * 100.0);
 }
 
+static NOINLINE uintptr_t test61AllocNameIntoRuntimeClass(Rtti *rtCls,
+                                                          uintptr_t mask,
+                                                          uint32_t *outRIdx) {
+    TestNode *nameObj = (TestNode *)scalanative_GC_alloc_small(
+        nodeRtti, Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT));
+    assert(nameObj != NULL);
+    nameObj->magic = 0x5430CAFEBABEULL;
+    nameObj->id = 5430U;
+    uintptr_t addr = (uintptr_t)nameObj;
+    *outRIdx = HelixHeap_RegionIndex(&helixHeap, addr);
+    // Plain store matching `ArrayClasses.create` (`cls.name = name`, wide
+    // 64-bit field on `java.lang.Class`); no concurrent mutator accesses
+    // `rtCls`.
+    rtCls->rt.name = (StringObject *)nameObj;
+    return addr ^ mask;
+}
+
+static NOINLINE uint32_t test61AllocUnrootedDecoy(Rtti *rtCls) {
+    // Allocate a decoy in a fresh Young region without storing any 64-bit
+    // reference in static roots. Under compressed references, ALSO plant its
+    // 32-bit compressed encoding in `rtCls->rt.flags` (a 32-bit integer field
+    // in `runtimeClassPool`): because `HelixRoots_ScanCustomRootRange` scans
+    // `runtimeClassPool` via the 64-bit wide path (`inWideStaticRoot`), this
+    // 32-bit integer MUST NOT falsely pin the decoy's Young region. Under wide
+    // builds, this serves as the unrooted twin negative control proving the
+    // NOINLINE + retire + scrub sequence leaves zero stack/register residue.
+    TestNode *decoy = (TestNode *)scalanative_GC_alloc_small(
+        nodeRtti, Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT));
+    assert(decoy != NULL);
+    decoy->magic = 0xDEAD5430ULL;
+    uintptr_t addr = (uintptr_t)decoy;
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, addr);
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    uint32_t enc = HelixCompressed_Encode(addr);
+    assert(HelixCompressed_IsHeapEnc(enc));
+    rtCls->rt.flags = (int32_t)enc;
+#else
+    (void)rtCls;
+#endif
+    return rIdx;
+}
+
+static NOINLINE void test61RetireActiveYoungRegion(void) {
+    // Retire the current TLAB and allocate enough ephemeral Young garbage to
+    // push prior Young regions out of the active TLAB pool into Young CSet.
+    assert(currentMutatorThread != NULL);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    size_t chunkSz = 32768U;
+    for (int i = 0; i < 16; i++) {
+        (void)scalanative_GC_alloc_array(byteArrayRtti, chunkSz, 1U);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void test61ScrubStack(void) {
+    // Overwrite 4 KiB of stack via volatile stores (conforming C11, zero
+    // cast-away-volatile UB) so deep `-O0`/ASan slow-path frames leave zero
+    // stale pointer residue below the test frame.
+    volatile uint64_t scrub[512];
+    for (size_t i = 0; i < 512U; i++) {
+        scrub[i] = 0xA5A5A5A5A5A5A5A5ULL;
+    }
+    (void)scrub[0];
+}
+
+static void test_pr5430_runtime_class_pool_compressed_refs_and_roots(void) {
+    printf("[Test 61] PR #5430 runtimeClassPool compressed-ref static span & "
+           "root scanning...\n");
+    HelixHeap *heap = &helixHeap;
+
+    void *poolBase = scalanative_runtime_class_pool();
+    size_t poolSize = scalanative_runtime_class_pool_size();
+    assert(poolBase != NULL && poolSize >= 4096U);
+    assert(((uintptr_t)poolBase & 15U) == 0U);
+
+    Rtti *rtCls = (Rtti *)scalanative_alloc_runtime_class(sizeof(Rtti));
+    assert(rtCls != NULL);
+    assert(((uintptr_t)rtCls & 15U) == 0U);
+    assert(scalanative_is_static_object(rtCls));
+    memset(rtCls, 0, sizeof(Rtti));
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    // Runtime array classes live in `.bss` (`runtimeClassPool`) and MUST fall
+    // inside `[staticBase, staticBase + staticSize)` so inline branchless
+    // `decodeHeapOrStatic` / `encodeHeapOrStatic` work without off-heap table
+    // fallback or heap-tag corruption (both Shift=3 and Shift=4).
+    uintptr_t rtAddr = (uintptr_t)rtCls;
+    assert(rtAddr >= heap->staticBase &&
+           rtAddr + sizeof(Rtti) <= heap->staticBase + heap->staticSize);
+    uint32_t offheapBefore =
+        atomic_load_explicit(&heap->offheapRefCount, memory_order_acquire);
+    uint32_t enc = HelixCompressed_Encode(rtAddr);
+    assert(enc >= HELIX_COMPRESSED_STATIC_TAG &&
+           enc < HELIX_COMPRESSED_OFFHEAP_TAG);
+    assert(HelixCompressed_Decode(enc) == rtAddr);
+    assert(atomic_load_explicit(&heap->offheapRefCount, memory_order_acquire) ==
+           offheapBefore);
+#endif
+
+    // Register static roots (`__sn_globals` + `runtimeClassPool`).
+    scalanative_register_static_roots();
+
+    // Allocate `nameObj` inside a NOINLINE callee and return ONLY its
+    // XOR-masked address so ZERO raw pointer to `nameObj` remains on this
+    // frame's stack or callee-saved registers across GC.
+    const uintptr_t mask = 0x5A5A5A5A5A5A5A5AULL;
+    uint32_t nameRIdx = UINT32_MAX;
+    uintptr_t maskedName =
+        test61AllocNameIntoRuntimeClass(rtCls, mask, &nameRIdx);
+    assert(nameRIdx < HelixHeap_CommittedRegions(heap));
+
+    // Retire `nameObj`'s Young region into a separate region before allocating
+    // the unrooted twin / compressed-ref decoy so `nameObj`'s pinning never
+    // overlaps `decoy`.
+    test61RetireActiveYoungRegion();
+
+    uint32_t decoyRIdx = test61AllocUnrootedDecoy(rtCls);
+    assert(decoyRIdx != nameRIdx);
+    test61RetireActiveYoungRegion();
+
+    volatile TestNode *holder = (TestNode *)scalanative_GC_alloc_small(
+        nodeRtti, Helix_AlignUp(sizeof(TestNode), HELIX_ALLOC_ALIGNMENT));
+    assert(holder != NULL);
+    holder->magic = 0x54301234ULL;
+    helixRawStoreField((void *)&holder->next, rtCls);
+
+    test61ScrubStack();
+
+    uint64_t youngBefore = heap->youngGcCount;
+    HelixCollector_CollectYoung(heap, true);
+    assert(heap->youngGcCount > youngBefore);
+    HelixCollector_CollectFullSTW(heap, true, true);
+
+    uintptr_t expectedNameAddr = maskedName ^ mask;
+    TestNode *survName = (TestNode *)rtCls->rt.name;
+    assert((uintptr_t)survName == expectedNameAddr);
+    assert(survName->magic == 0x5430CAFEBABEULL && survName->id == 5430U);
+
+    void *loadedRt = helixRawLoadField((void *)&holder->next);
+    assert(loadedRt == (void *)rtCls);
+
+    // Negative control (both wide & compressed): unrooted decoy region MUST be
+    // reclaimed (`Inactive`), proving zero stack/register residue and (under
+    // compressed refs) that `rtCls->rt.flags` did NOT falsely pin `decoyRIdx`.
+    HelixRegionState decoySt = (HelixRegionState)atomic_load_explicit(
+        &heap->regions[decoyRIdx].state, memory_order_acquire);
+    assert(HelixRegion_IsInactiveState(decoySt));
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    // Confirm field-store + both GCs never spilled `rtCls` into the off-heap
+    // radix fallback table.
+    assert(atomic_load_explicit(&heap->offheapRefCount, memory_order_acquire) ==
+           offheapBefore);
+    rtCls->rt.flags = 0;
+#endif
+
+    // Clear the test pointer before leaving `Test 61` so subsequent tests do
+    // not retain `survName`.
+    rtCls->rt.name = NULL;
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    printf("[Test 61] PASSED (runtimeClassPool static span, compressed "
+           "encode/decode, non-vacuous root pinning, and 32-bit wide-root "
+           "false-pin immunity verified)\n");
+#else
+    printf("[Test 61] PASSED (runtimeClassPool static root pinning and "
+           "unrooted-twin negative control verified in wide mode)\n");
+#endif
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -16538,6 +16708,7 @@ int main(void) {
     test_wave2b2_span_ring_simd_filter_checkmark_and_histogram();
     test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags();
     test_wave2b3_medium_super_regions_and_new_simd();
+    test_pr5430_runtime_class_pool_compressed_refs_and_roots();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

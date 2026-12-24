@@ -3,6 +3,7 @@
 
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
+#include "staticRoots.h"
 #include "staticSections.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
@@ -411,13 +412,21 @@ NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
     }
     size_t bytes = (uintptr_t)high - (uintptr_t)low;
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
-    // Static `__sn_globals` (including 32 KiB word-aligned STW sub-chunks)
-    // holds only 64-bit module slots; scan via the fast 64-bit SIMD range
-    // scanner without 32-bit splitting.
+    // Static `__sn_globals` (64-bit module slots) and `runtimeClassPool`
+    // (16B-aligned runtime `java.lang.Class` RTTIs whose reference fields are
+    // wide 64-bit via `wideRefClasses`) hold zero 32-bit compressed slots;
+    // scan via the fast 64-bit SIMD range scanner without 32-bit splitting so
+    // 32-bit RTTI integers (flags/classRef/size) never cause false pins.
     const SNStaticSection *globalsSec = scalanative_static_globals_section();
-    if (globalsSec != NULL && (uintptr_t)low >= (uintptr_t)globalsSec->start &&
-        (uintptr_t)high <= (uintptr_t)globalsSec->end &&
-        (((uintptr_t)low & (sizeof(word_t) - 1U)) == 0U)) {
+    uintptr_t rtPoolLo = (uintptr_t)scalanative_runtime_class_pool();
+    uintptr_t rtPoolHi =
+        rtPoolLo != 0U ? rtPoolLo + scalanative_runtime_class_pool_size() : 0U;
+    bool inWideStaticRoot =
+        (globalsSec != NULL && (uintptr_t)low >= (uintptr_t)globalsSec->start &&
+         (uintptr_t)high <= (uintptr_t)globalsSec->end) ||
+        (rtPoolHi > rtPoolLo && (uintptr_t)low >= rtPoolLo &&
+         (uintptr_t)high <= rtPoolHi);
+    if (inWideStaticRoot && (((uintptr_t)low & (sizeof(word_t) - 1U)) == 0U)) {
         size_t words = bytes / sizeof(word_t);
         HelixRoots_ScanConservativeRange(ctx, (word_t **)low, words,
                                          sizeof(word_t));

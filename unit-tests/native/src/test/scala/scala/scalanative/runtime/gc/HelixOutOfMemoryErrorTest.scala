@@ -28,7 +28,9 @@ class HelixOutOfMemoryErrorTest {
   @noinline private def allocateOverflowArray(): OutOfMemoryError =
     try {
       val ptr = GC.alloc_array(
-        classOf[scala.scalanative.runtime.LongArray],
+        Intrinsics.castObjectToRawPtr(
+          classOf[scala.scalanative.runtime.LongArray]
+        ),
         Intrinsics.castLongToRawSize(Long.MaxValue),
         Intrinsics.castLongToRawSize(8L)
       )

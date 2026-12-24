@@ -293,9 +293,11 @@ private[scalanative] final class HelixLowering(
         // `Op.Store`, `Op.Varstore`, stack/laundered-pointer receiver stores,
         // and arbitrary calls/terminators.
         def isAllowedPinElideOp(op: nir.Op): Boolean = op match {
-          case nir.Op.Copy(_) | nir.Op.As(_, _) | nir.Op.Conv(nir.Conv.Bitcast, _, _) =>
+          case nir.Op.Copy(_) | nir.Op.Conv(nir.Conv.Bitcast, _, _) =>
             true
-          case _: nir.Op.Fieldload | _: nir.Op.Arrayload | _: nir.Op.Load | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Is | _: nir.Op.Method =>
+          case op @ (_: nir.Op.Is | _: nir.Op.As) =>
+            isSafepointFreeIsOrAs(op)
+          case _: nir.Op.Fieldload | _: nir.Op.Arrayload | _: nir.Op.Load | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Method =>
             true
           case nir.Op.Fieldstore(_, obj, _, _) =>
             !isPotentiallyStackallocRef(obj)
@@ -684,13 +686,18 @@ private[scalanative] final class HelixLowering(
       case _: nir.Op.Stackalloc =>
         stackallocAliases += n
         mayBeStackallocAliases += n
-      case nir.Op.Arrayalloc(_, _, None) =>
+      case arrOp: nir.Op.Arrayalloc =>
         clearSafepointState()
-        freshSatbFreeObjects += n
-        // Humongous/direct Arrayalloc pre-dirties cards in
-        // `recordAllocationPublish` before returning, so dynamic-length fresh
-        // array initializations safely elide post-write card marks.
-        freshYoungObjects += n
+        if (isFreshArrayAlloc(arrOp)) {
+          freshSatbFreeObjects += n
+          // Humongous/direct Arrayalloc pre-dirties cards in
+          // `recordAllocationPublish` before returning, so dynamic-length fresh
+          // array initializations safely elide post-write card marks.
+          // Compressed-ref ArrayValue literals route through
+          // `ObjectArray.snapshot`'s yieldpoint-bearing loop and are excluded
+          // by `isFreshArrayAlloc`.
+          freshYoungObjects += n
+        }
       case nir.Op.Call(ty, nir.Val.Global(callee, _), args) =>
         val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
         if (allocSatb) {
@@ -734,8 +741,18 @@ private[scalanative] final class HelixLowering(
         propagateAlias(n, v)
       case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
         propagateAlias(n, v)
-      case nir.Op.As(_, v) =>
+      case asOp @ nir.Op.As(_, v) =>
+        if (!isSafepointFreeIsOrAs(asOp)) {
+          // Strict non-exact array casts may call `Class.isAssignableFrom`
+          // (GC safepoint); clear safepoint state before preserving local
+          // alias / stackalloc provenance only.
+          clearSafepointState()
+        }
         propagateAlias(n, v)
+      case isOp: nir.Op.Is =>
+        if (!isSafepointFreeIsOrAs(isOp)) {
+          clearSafepointState()
+        }
       case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
             case cls: Class => cls.isConstantModule
             case _          => false
@@ -765,8 +782,8 @@ private[scalanative] final class HelixLowering(
       case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
         mayBeStackallocAliases += n
       case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Load | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload |
-          _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload |
-          _: nir.Op.Varstore | _: nir.Op.Method =>
+          _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore |
+          _: nir.Op.Method =>
         ()
       case _ =>
         clearSafepointState()
