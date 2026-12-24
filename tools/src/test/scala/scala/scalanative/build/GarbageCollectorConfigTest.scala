@@ -901,4 +901,59 @@ class GarbageCollectorConfigTest {
       "compressedReferences cannot address maxHeapSize of 64g"
     )
   }
+
+  @Test def helixPowerMode(): Unit = {
+    import GarbageCollectorConfig.PowerMode
+    assertEquals(PowerMode.Auto, PowerMode("auto"))
+    assertEquals(PowerMode.Performance, PowerMode("PERFORMANCE"))
+    assertEquals(PowerMode.Eco, PowerMode("  Eco  "))
+    assertThrows(
+      classOf[IllegalArgumentException],
+      () => PowerMode("turbo")
+    )
+
+    val ecoRes = resolve(GC.helix)(_.withPowerMode(PowerMode.Eco))
+    assertValid(ecoRes)
+    assertEquals(Some(PowerMode.Eco), ecoRes.values.powerMode)
+    assertTrue(ecoRes.defines.contains("SCALANATIVE_GC_CONFIG_POWER_MODE=2"))
+
+    val perfRes = resolve(GC.helix)(_.withPowerMode(PowerMode.Performance))
+    assertValid(perfRes)
+    assertTrue(perfRes.defines.contains("SCALANATIVE_GC_CONFIG_POWER_MODE=1"))
+
+    val autoRes = resolve(GC.helix)(_.withPowerMode(PowerMode.Auto))
+    assertValid(autoRes)
+    assertTrue(autoRes.defines.contains("SCALANATIVE_GC_CONFIG_POWER_MODE=0"))
+
+    val envRes = resolve(
+      GC.helix,
+      env = Map("GC_HELIX_POWER_MODE" -> "  eco ")
+    )(identity)
+    assertValid(envRes)
+    assertEquals(Some(PowerMode.Eco), envRes.values.powerMode)
+
+    val badEnvRes = resolve(
+      GC.helix,
+      env = Map("GC_HELIX_POWER_MODE" -> "turbo")
+    )(identity)
+    assertWarning(
+      badEnvRes,
+      "Ignoring environment variable GC_HELIX_POWER_MODE"
+    )
+    assertEquals(None, badEnvRes.values.powerMode)
+
+    val unsupportedEnvRes = resolve(
+      GC.commix,
+      env = Map("GC_HELIX_POWER_MODE" -> "eco")
+    )(identity)
+    assertValid(unsupportedEnvRes)
+    assertEquals(None, unsupportedEnvRes.values.powerMode)
+
+    for (gc <- Seq(GC.immix, GC.commix, GC.boehm, GC.none)) {
+      assertIssue(
+        resolve(gc)(_.withPowerMode(PowerMode.Eco)),
+        s"powerMode is not supported by $gc GC"
+      )
+    }
+  }
 }

@@ -5,26 +5,62 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// Clang compile-time Thread-Safety Analysis (`-Wthread-safety`) annotations:
+// zero runtime/ABI overhead on all compilers, active on Clang C11/C++ builds
+// to mechanically reject missing locks, condvar calls without mutexes, lock
+// leaks, and AB-BA lock-order violations at compile time.
+#if defined(__clang__)
+#define HELIX_CAPABILITY(x) __attribute__((capability(x)))
+#define HELIX_GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define HELIX_REQUIRES(...) __attribute__((requires_capability(__VA_ARGS__)))
+#define HELIX_EXCLUDES(...) __attribute__((locks_excluded(__VA_ARGS__)))
+#define HELIX_ACQUIRE(...) __attribute__((acquire_capability(__VA_ARGS__)))
+#define HELIX_RELEASE(...) __attribute__((release_capability(__VA_ARGS__)))
+#define HELIX_TRY_ACQUIRE(...)                                                 \
+    __attribute__((try_acquire_capability(__VA_ARGS__)))
+#define HELIX_NO_THREAD_SAFETY_ANALYSIS                                        \
+    __attribute__((no_thread_safety_analysis))
+#else
+#define HELIX_CAPABILITY(x)
+#define HELIX_GUARDED_BY(x)
+#define HELIX_REQUIRES(...)
+#define HELIX_EXCLUDES(...)
+#define HELIX_ACQUIRE(...)
+#define HELIX_RELEASE(...)
+#define HELIX_TRY_ACQUIRE(...)
+#define HELIX_NO_THREAD_SAFETY_ANALYSIS
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
-typedef CRITICAL_SECTION helix_mutex_t;
+typedef struct HELIX_CAPABILITY("mutex") helix_mutex_s {
+    CRITICAL_SECTION raw;
+} helix_mutex_t;
 typedef CONDITION_VARIABLE helix_cond_t;
 
-static inline void helix_mutex_init(helix_mutex_t *m) {
-    InitializeCriticalSection(m);
+static inline void
+helix_mutex_init(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    InitializeCriticalSection(&m->raw);
 }
-static inline void helix_mutex_destroy(helix_mutex_t *m) {
-    DeleteCriticalSection(m);
+static inline void
+helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    DeleteCriticalSection(&m->raw);
 }
-static inline void helix_mutex_lock(helix_mutex_t *m) {
-    EnterCriticalSection(m);
+static inline void helix_mutex_lock(helix_mutex_t *m)
+    HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    EnterCriticalSection(&m->raw);
 }
-static inline void helix_mutex_unlock(helix_mutex_t *m) {
-    LeaveCriticalSection(m);
+static inline bool helix_mutex_tryLock(helix_mutex_t *m)
+    HELIX_TRY_ACQUIRE(true, m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    return TryEnterCriticalSection(&m->raw) != 0;
+}
+static inline void helix_mutex_unlock(helix_mutex_t *m)
+    HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    LeaveCriticalSection(&m->raw);
 }
 static inline void helix_cond_init(helix_cond_t *c) {
     InitializeConditionVariable(c);
@@ -36,11 +72,13 @@ static inline void helix_cond_signal(helix_cond_t *c) {
 static inline void helix_cond_broadcast(helix_cond_t *c) {
     WakeAllConditionVariable(c);
 }
-static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m) {
-    SleepConditionVariableCS(c, m, INFINITE);
+static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    SleepConditionVariableCS(c, &m->raw, INFINITE);
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
-                                           uint64_t waitNs) {
+                                           uint64_t waitNs)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     DWORD ms;
     if (waitNs == 0ULL) {
         ms = 1;
@@ -49,7 +87,7 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
                         ((waitNs % 1000000ULL) != 0ULL ? 1ULL : 0ULL);
         ms = ms64 > 0xFFFFFFFEULL ? 0xFFFFFFFEU : (DWORD)ms64;
     }
-    SleepConditionVariableCS(c, m, ms);
+    SleepConditionVariableCS(c, &m->raw, ms);
 }
 static inline void helix_thread_join(thread_t t) {
     if (t != NULL) {
@@ -64,19 +102,31 @@ static inline void helix_thread_join(thread_t t) {
 #include <string.h>
 #include <time.h>
 
-typedef pthread_mutex_t helix_mutex_t;
+typedef struct HELIX_CAPABILITY("mutex") helix_mutex_s {
+    pthread_mutex_t raw;
+} helix_mutex_t;
 typedef pthread_cond_t helix_cond_t;
 
-static inline void helix_mutex_init(helix_mutex_t *m) {
-    memset(m, 0, sizeof(*m));
-    pthread_mutex_init(m, NULL);
+static inline void
+helix_mutex_init(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    memset(&m->raw, 0, sizeof(m->raw));
+    pthread_mutex_init(&m->raw, NULL);
 }
-static inline void helix_mutex_destroy(helix_mutex_t *m) {
-    pthread_mutex_destroy(m);
+static inline void
+helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    pthread_mutex_destroy(&m->raw);
 }
-static inline void helix_mutex_lock(helix_mutex_t *m) { pthread_mutex_lock(m); }
-static inline void helix_mutex_unlock(helix_mutex_t *m) {
-    pthread_mutex_unlock(m);
+static inline void helix_mutex_lock(helix_mutex_t *m)
+    HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    pthread_mutex_lock(&m->raw);
+}
+static inline bool helix_mutex_tryLock(helix_mutex_t *m)
+    HELIX_TRY_ACQUIRE(true, m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    return pthread_mutex_trylock(&m->raw) == 0;
+}
+static inline void helix_mutex_unlock(helix_mutex_t *m)
+    HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    pthread_mutex_unlock(&m->raw);
 }
 static inline void helix_cond_init(helix_cond_t *c) {
     memset(c, 0, sizeof(*c));
@@ -91,11 +141,13 @@ static inline void helix_cond_signal(helix_cond_t *c) {
 static inline void helix_cond_broadcast(helix_cond_t *c) {
     pthread_cond_broadcast(c);
 }
-static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m) {
-    pthread_cond_wait(c, m);
+static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    pthread_cond_wait(c, &m->raw);
 }
 static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
-                                           uint64_t waitNs) {
+                                           uint64_t waitNs)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     if (waitNs == 0ULL) {
         waitNs =
             1000000ULL; // 1ms floor matching Windows SleepConditionVariable
@@ -110,7 +162,7 @@ static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
         ts.tv_sec += 1;
         ts.tv_nsec -= 1000000000L;
     }
-    pthread_cond_timedwait(c, m, &ts);
+    pthread_cond_timedwait(c, &m->raw, &ts);
 }
 static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
 
@@ -125,6 +177,19 @@ static inline void Helix_CpuPause(void) {
     __asm__ volatile("pause" ::: "memory");
 #elif defined(_WIN32)
     YieldProcessor();
+#else
+    thread_yield();
+#endif
+}
+
+// Short OS-friendly backoff yield: on macOS (__APPLE__), NEVER invoke
+// `sched_yield()` (`swtch_pri(0)` depresses the calling thread for 10.0 ms,
+// directly inducing 10 ms STW TTSP & worker straggler spikes); use a 10 us
+// `nanosleep` instead.
+static inline void Helix_MicroYield(void) {
+#if defined(__APPLE__)
+    struct timespec ts = {0, 10000L};
+    (void)nanosleep(&ts, NULL);
 #else
     thread_yield();
 #endif

@@ -1,0 +1,499 @@
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+
+#include "HelixAssist.h"
+#include "HelixCollectorInternal.h"
+
+// =============================================================================
+// Sliding-Window CPU Leaky Bucket (Go BSD-3-Clause mgclimit.go Inspired)
+// =============================================================================
+// Bounds cumulative mutator assist CPU time to <= 50% of a 10 ms sliding window
+// per logical thread so mutators accelerate in-flight Young/Old GC smoothly
+// without entering a 100%-GC assist death spiral.
+// Packed into one 64-bit atomic word `(winEpoch:32 | usedTicks100ns:32)` so
+// window rollover and delta accumulation are single-CAS atomic with zero
+// cross-window clobber races.
+#define HELIX_ASSIST_WINDOW_NS 10000000ULL          // 10 ms
+#define HELIX_ASSIST_TICK_NS 100ULL                 // 100 ns tick granularity
+#define HELIX_ASSIST_BUDGET_TICKS_PER_CORE 50000ULL // 5 ms = 50,000 x 100 ns
+
+static inline uint32_t assistWindowEpoch(uint64_t nowNs) {
+    uint32_t ep = (uint32_t)(nowNs / HELIX_ASSIST_WINDOW_NS);
+    return ep == 0U ? 1U : ep;
+}
+
+static inline uint32_t assistEffectiveCores(const HelixHeap *heap) {
+    if (!atomic_load_explicit(&heap->threadCountsResolved,
+                              memory_order_acquire)) {
+        return 1U;
+    }
+    int c = heap->chasingGcThreads;
+    if (c <= 1 && heap->normalGcThreads > 1) {
+        c = heap->normalGcThreads;
+    }
+    return c > 1 ? (uint32_t)c : 1U;
+}
+
+static inline uint32_t assistNormalWorkers(const HelixHeap *heap) {
+    if (!atomic_load_explicit(&heap->threadCountsResolved,
+                              memory_order_acquire)) {
+        return 1U;
+    }
+    return heap->normalGcThreads > 0 ? (uint32_t)heap->normalGcThreads : 1U;
+}
+
+static bool assistCpuAllowed(HelixHeap *heap, uint64_t nowNs) {
+    uint32_t curEp = assistWindowEpoch(nowNs);
+    uint64_t budgetTicks = HELIX_ASSIST_BUDGET_TICKS_PER_CORE *
+                           (uint64_t)assistEffectiveCores(heap);
+    uint64_t state =
+        atomic_load_explicit(&heap->assistWindowState, memory_order_acquire);
+    for (;;) {
+        uint32_t stEp = (uint32_t)(state >> 32);
+        uint32_t usedTicks = (uint32_t)(state & 0xFFFFFFFFULL);
+        if (stEp != curEp) {
+            uint64_t nextState = ((uint64_t)curEp << 32);
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->assistWindowState, &state, nextState,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                return true;
+            }
+            continue;
+        }
+        return (uint64_t)usedTicks < budgetTicks;
+    }
+}
+
+static void assistRecordCpu(HelixHeap *heap, uint64_t startNs) {
+    uint64_t endNs = Time_current_nanos();
+    uint64_t deltaNs =
+        endNs > startNs ? (endNs - startNs) : HELIX_ASSIST_TICK_NS;
+    uint64_t deltaTicks =
+        (deltaNs + HELIX_ASSIST_TICK_NS - 1ULL) / HELIX_ASSIST_TICK_NS;
+    if (deltaTicks == 0ULL) {
+        deltaTicks = 1ULL;
+    }
+    if (deltaTicks > (uint64_t)UINT32_MAX) {
+        deltaTicks = (uint64_t)UINT32_MAX;
+    }
+    uint32_t curEp = assistWindowEpoch(endNs);
+    uint64_t state =
+        atomic_load_explicit(&heap->assistWindowState, memory_order_relaxed);
+    for (;;) {
+        uint32_t stEp = (uint32_t)(state >> 32);
+        uint64_t nextState;
+        if (stEp != curEp) {
+            nextState = ((uint64_t)curEp << 32) | deltaTicks;
+        } else {
+            uint64_t used = (state & 0xFFFFFFFFULL) + deltaTicks;
+            if (used > (uint64_t)UINT32_MAX) {
+                used = (uint64_t)UINT32_MAX;
+            }
+            nextState = ((uint64_t)curEp << 32) | used;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &heap->assistWindowState, &state, nextState,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+    atomic_fetch_add_explicit(&heap->assistSliceCount, 1ULL,
+                              memory_order_relaxed);
+}
+
+// =============================================================================
+// Phase-Transition-Safe Young CSet Sizing & To-Space Reserve
+// =============================================================================
+void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
+                                        uint32_t committed, uint32_t freeNow,
+                                        uint32_t growableR, uint32_t reserveR,
+                                        uint32_t *outMaxYoungCSet,
+                                        double *outEstSurv,
+                                        uint32_t *outToSpaceBudgetCap) {
+    HelixYoungBudgetInput in = {
+        .committed = committed,
+        .freeNow = freeNow,
+        .growableR = growableR,
+        .reserveR = reserveR,
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .normalWorkers = assistNormalWorkers(heap),
+        .maxPromotionAge = heap->maxPromotionAge,
+    };
+    HelixYoungBudgetOutput out = {0};
+    HelixPolicy_ComputeYoungCSetBudget(&in, &out);
+    *outMaxYoungCSet = out.maxYoungCSet;
+    *outEstSurv = out.estSurv;
+    *outToSpaceBudgetCap = out.toSpaceBudgetCap;
+}
+
+uint32_t HelixAssist_ComputeYoungToSpaceReserve(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
+    uint32_t growableR, uint32_t reserveR, uint32_t csetCount, double estSurv,
+    uint32_t toSpaceBudgetCap) {
+    HelixYoungToSpaceReserveInput in = {
+        .committed = committed,
+        .freeNow = freeNow,
+        .growableR = growableR,
+        .reserveR = reserveR,
+        .csetCount = csetCount,
+        .estSurv = estSurv,
+        .toSpaceBudgetCap = toSpaceBudgetCap,
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .normalWorkers = assistNormalWorkers(heap),
+        .maxPromotionAge = heap->maxPromotionAge,
+    };
+    return HelixPolicy_ComputeYoungToSpaceReserve(&in);
+}
+
+// =============================================================================
+// Predictive Allocation-Rate Old GC Trigger
+// =============================================================================
+uint32_t HelixAssist_ComputeOldTriggerRegions(const HelixHeap *heap,
+                                              uint32_t committed,
+                                              uint64_t completedOld) {
+    HelixOldTriggerInput in = {
+        .committed = committed,
+        .maxRegions = heap->maxRegions,
+        .regionSize = heap->regionSize,
+        .completedOld = completedOld,
+        .oldTriggerRatio = heap->oldTriggerRatio,
+        .promotionRateBps =
+            atomic_load_explicit(&heap->promotionRateBps, memory_order_relaxed),
+        .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                  memory_order_relaxed),
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .estimatedOldGcNs =
+            atomic_load_explicit(&heap->estimatedOldGcNs, memory_order_relaxed),
+        .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
+    };
+    return HelixPolicy_ComputeOldTriggerRegions(&in);
+}
+
+// =============================================================================
+// Lock-Free Assist Gate Open/Close (Dekker Quiescent Drain)
+// =============================================================================
+static inline void closeAssistGate(atomic_bool *gate, atomic_int *inFlight) {
+    atomic_store_explicit(gate, false, memory_order_seq_cst);
+    uint32_t spins = 0U;
+    while (atomic_load_explicit(inFlight, memory_order_seq_cst) > 0) {
+        if (spins < 256U) {
+            spins++;
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
+    }
+}
+
+void HelixAssist_OpenYoung(HelixHeap *heap) {
+    atomic_store_explicit(&heap->youngAssistOpen, true, memory_order_release);
+}
+
+void HelixAssist_CloseYoung(HelixHeap *heap) {
+    closeAssistGate(&heap->youngAssistOpen, &heap->youngAssistInFlight);
+}
+
+void HelixAssist_OpenOldMark(HelixHeap *heap) {
+    atomic_store_explicit(&heap->oldMarkAssistOpen, true, memory_order_release);
+}
+
+void HelixAssist_CloseOldMark(HelixHeap *heap) {
+    closeAssistGate(&heap->oldMarkAssistOpen, &heap->oldMarkAssistInFlight);
+}
+
+void HelixAssist_OpenOldEvac(HelixHeap *heap) {
+    atomic_store_explicit(&heap->oldEvacAssistOpen, true, memory_order_release);
+}
+
+void HelixAssist_CloseOldEvac(HelixHeap *heap) {
+    closeAssistGate(&heap->oldEvacAssistOpen, &heap->oldEvacAssistInFlight);
+}
+
+// =============================================================================
+// Bounded Microsecond Proportional Mutator Assist
+// =============================================================================
+static bool assistOldMarkSlice(HelixHeap *heap) {
+    if (!atomic_load_explicit(&heap->oldMarkAssistOpen, memory_order_acquire)) {
+        return false;
+    }
+    atomic_fetch_add_explicit(&heap->oldMarkAssistInFlight, 1,
+                              memory_order_seq_cst);
+    if (!atomic_load_explicit(&heap->oldMarkAssistOpen, memory_order_seq_cst) ||
+        atomic_load_explicit(&heap->oldMarkPauseRequested,
+                             memory_order_seq_cst) ||
+        atomic_load_explicit(&heap->oldMarkPreemptRequested,
+                             memory_order_seq_cst) ||
+        atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                             memory_order_seq_cst)) {
+        atomic_fetch_sub_explicit(&heap->oldMarkAssistInFlight, 1,
+                                  memory_order_release);
+        return false;
+    }
+
+    bool didWork = false;
+    HelixWorkChunk *chunk = HelixWorkQueue_PopChunk(&heap->satbQueue);
+    if (chunk != NULL) {
+        HelixLocalStack stack;
+        HelixLocalStack_Init(&stack, &heap->oldMarkQueue);
+        HelixLocalStack youngStack;
+        HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
+        HelixLocalStack weakStack;
+        HelixLocalStack_Init(&weakStack, &heap->oldWeakRefQueue);
+        HelixSpanLocal spans;
+        HelixSpanLocal_Init(&spans, heap->oldSpanRing);
+        bool requeuedTail = false;
+        for (size_t i = 0; i < chunk->count; i++) {
+            if ((i & 15U) == 15U &&
+                UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_acquire))) {
+                // Compact unprocessed tail into `chunk` and push it straight
+                // back to `satbQueue` with zero allocations so TTSP stays
+                // <25us.
+                size_t rem = chunk->count - i;
+                memmove(chunk->items, &chunk->items[i], rem * sizeof(void *));
+                chunk->count = rem;
+                HelixWorkQueue_PushChunk(&heap->satbQueue, chunk);
+                requeuedTail = true;
+                break;
+            }
+            helix_markObjectLive(heap, (Object *)chunk->items[i], &stack,
+                                 &youngStack, &weakStack, &spans, false);
+        }
+        if (!requeuedTail) {
+            HelixWorkQueue_RecycleChunk(&heap->satbQueue, chunk);
+        }
+        HelixLocalStack_Flush(&stack);
+        HelixLocalStack_Flush(&youngStack);
+        HelixLocalStack_Flush(&weakStack);
+        HelixSpanLocal_Flush(&spans);
+        didWork = true;
+    }
+
+    atomic_fetch_sub_explicit(&heap->oldMarkAssistInFlight, 1,
+                              memory_order_release);
+    return didWork;
+}
+
+#define HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS 2
+
+static bool tryEnterCopyAssistSlot(atomic_int *inFlight) {
+    int cur = atomic_load_explicit(inFlight, memory_order_relaxed);
+    while (cur < HELIX_ASSIST_MAX_CONCURRENT_COPY_MUTATORS) {
+        if (atomic_compare_exchange_weak_explicit(inFlight, &cur, cur + 1,
+                                                  memory_order_seq_cst,
+                                                  memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool assistOldEvacSlice(HelixHeap *heap) {
+    if (!atomic_load_explicit(&heap->oldEvacAssistOpen, memory_order_acquire)) {
+        return false;
+    }
+    if (!tryEnterCopyAssistSlot(&heap->oldEvacAssistInFlight)) {
+        return false;
+    }
+    if (!atomic_load_explicit(&heap->oldEvacAssistOpen, memory_order_seq_cst) ||
+        atomic_load_explicit(&heap->oldPhase4PreemptRequested,
+                             memory_order_seq_cst) ||
+        atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                             memory_order_seq_cst) ||
+        (atomic_load_explicit(
+             (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+             memory_order_acquire) &
+         HELIX_EVAC_ACTIVE_OLD) == 0U) {
+        atomic_fetch_sub_explicit(&heap->oldEvacAssistInFlight, 1,
+                                  memory_order_release);
+        return false;
+    }
+
+    bool didWork = false;
+    int gIdx =
+        atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
+    if (gIdx >= 0 && (uint32_t)gIdx < heap->groupPlan.groupCount) {
+        HelixGroup *group = &heap->groupPlan.groups[gIdx];
+        size_t chunksPerRegion = heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT;
+        size_t totalChunks = (size_t)group->count * chunksPerRegion;
+        size_t unit = atomic_fetch_add_explicit(&heap->oldPhase4Cursor, 1U,
+                                                memory_order_relaxed);
+        if (unit < totalChunks) {
+            size_t regOrder = unit / chunksPerRegion;
+            size_t chunkInReg = unit % chunksPerRegion;
+            uint32_t rIdx = group->regionIds[regOrder];
+            if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                     memory_order_acquire) == HELIX_CSET_OLD) {
+                HelixRegion *r = &heap->regions[rIdx];
+                uintptr_t base =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
+                uintptr_t top =
+                    atomic_load_explicit(&r->top, memory_order_acquire);
+                uintptr_t chunkStart =
+                    base + (chunkInReg << HELIX_OLD_EVAC_CHUNK_SHIFT);
+                if (chunkStart < top) {
+                    uintptr_t chunkEnd = chunkStart + HELIX_OLD_EVAC_CHUNK_SIZE;
+                    if (chunkEnd > top)
+                        chunkEnd = top;
+                    uintptr_t tams =
+                        atomic_load_explicit(&r->tams, memory_order_acquire);
+                    if (tams < base)
+                        tams = base;
+                    if (tams > top)
+                        tams = top;
+                    HelixAllocBuffer localOldPlab = {
+                        .regionId = UINT32_MAX,
+                        .nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES};
+                    HelixAllocBuffer localLeafPlab = {
+                        .regionId = UINT32_MAX,
+                        .nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES};
+                    size_t found = 0U;
+                    size_t evacuatedObjs = 0U;
+                    // Once `unit` has been claimed from `oldPhase4Cursor`,
+                    // evacuate EVERY live / post-TAMS object in this single
+                    // 64 KiB chunk completely before returning so no live
+                    // object in Group `g` can ever be orphaned before
+                    // Finish-Group STW reclaims the region.
+                    if (chunkStart < tams) {
+                        uintptr_t liveEnd = chunkEnd < tams ? chunkEnd : tams;
+                        size_t gCur = HelixHeap_GranuleIndex(heap, chunkStart);
+                        size_t gEnd = HelixHeap_GranuleIndex(heap, liveEnd);
+                        while (HelixBitmap_FindNextSet(&heap->liveBitmap, gCur,
+                                                       gEnd, &found)) {
+                            Object *obj =
+                                (Object *)HelixHeap_AddrForGranule(heap, found);
+                            (void)helix_evacuateObjectImpl(
+                                heap, obj, NULL, &localOldPlab, &localLeafPlab,
+                                NULL, true, true, NULL);
+                            evacuatedObjs++;
+                            gCur = found + 1U;
+                        }
+                    }
+                    if (chunkEnd > tams) {
+                        uintptr_t blackStart =
+                            chunkStart > tams ? chunkStart : tams;
+                        blackStart = (blackStart + HELIX_ALLOC_ALIGNMENT - 1U) &
+                                     ~(uintptr_t)(HELIX_ALLOC_ALIGNMENT - 1U);
+                        if (blackStart < chunkEnd) {
+                            size_t gCur =
+                                HelixHeap_GranuleIndex(heap, blackStart);
+                            size_t gEnd =
+                                HelixHeap_GranuleIndex(heap, chunkEnd);
+                            while (HelixBitmap_FindNextSet(
+                                &heap->allocBitmap, gCur, gEnd, &found)) {
+                                Object *obj =
+                                    (Object *)HelixHeap_AddrForGranule(heap,
+                                                                       found);
+                                (void)helix_evacuateObjectImpl(
+                                    heap, obj, NULL, &localOldPlab,
+                                    &localLeafPlab, NULL, true, true, NULL);
+                                evacuatedObjs++;
+                                gCur = found + 1U;
+                            }
+                        }
+                    }
+                    HelixHeap_RetirePlab(heap, &localOldPlab);
+                    HelixHeap_RetirePlab(heap, &localLeafPlab);
+                    didWork = (evacuatedObjs > 0U);
+                }
+            }
+        }
+    }
+
+    atomic_fetch_sub_explicit(&heap->oldEvacAssistInFlight, 1,
+                              memory_order_release);
+    return didWork;
+}
+
+static bool assistYoungSlice(HelixHeap *heap) {
+    if (!atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire)) {
+        return false;
+    }
+    if (!tryEnterCopyAssistSlot(&heap->youngAssistInFlight)) {
+        return false;
+    }
+    if (!atomic_load_explicit(&heap->youngAssistOpen, memory_order_seq_cst) ||
+        (atomic_load_explicit(
+             (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
+             memory_order_acquire) &
+         HELIX_EVAC_ACTIVE_YOUNG) == 0U) {
+        atomic_fetch_sub_explicit(&heap->youngAssistInFlight, 1,
+                                  memory_order_release);
+        return false;
+    }
+    bool didWork = helix_assistYoungWorkChunk(heap);
+    atomic_fetch_sub_explicit(&heap->youngAssistInFlight, 1,
+                              memory_order_release);
+    return didWork;
+}
+
+bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL) {
+        return false;
+    }
+    if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
+        GC_MutatorThreadState_Managed) {
+        return false;
+    }
+    // Never inflate TTSP: yield immediately if an STW pause is pending.
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire))) {
+        scalanative_GC_yield();
+        return false;
+    }
+    // Fast-reject before touching clock or leaky-bucket CAS if all 3 assist
+    // phase gates are closed (also avoids racing `resolveThreadCountsLocked`
+    // before the first GC has spawned workers).
+    bool yOpen =
+        atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire);
+    bool eOpen =
+        atomic_load_explicit(&heap->oldEvacAssistOpen, memory_order_acquire);
+    bool mOpen =
+        atomic_load_explicit(&heap->oldMarkAssistOpen, memory_order_acquire);
+    if (!yOpen && !eOpen && !mOpen) {
+        return false;
+    }
+
+    uint64_t startNs = Time_current_nanos();
+    if (!assistCpuAllowed(heap, startNs)) {
+        return false;
+    }
+
+    bool didWork = false;
+    if (yOpen) {
+        didWork = assistYoungSlice(heap);
+    }
+    if (!didWork && eOpen &&
+        !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                       memory_order_acquire))) {
+        didWork = assistOldEvacSlice(heap);
+    }
+    if (!didWork && mOpen &&
+        !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                       memory_order_acquire))) {
+        didWork = assistOldMarkSlice(heap);
+    }
+
+    if (didWork) {
+        assistRecordCpu(heap, startNs);
+    }
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire))) {
+        scalanative_GC_yield();
+    }
+    return didWork;
+}
+
+#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

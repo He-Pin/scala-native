@@ -44,7 +44,7 @@ Object *HelixCollector_EvacuateObjectVerified(HelixHeap *heap, Object *obj,
                                               HelixAllocBuffer *youngPlab,
                                               HelixAllocBuffer *oldPlab);
 Object *HelixCollector_EvacuateObjectVerifiedEx(HelixHeap *heap, Object *obj,
-                                                HelixAllocBuffer *youngPlab,
+                                                HelixYoungPlabSet *youngPlabs,
                                                 HelixAllocBuffer *oldPlab,
                                                 HelixAllocBuffer *oldLeafPlab);
 

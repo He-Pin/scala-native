@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "HelixConstants.h"
+#include "HelixSimd.h"
 
 // Lock-free atomic 64-bit word bitmap supporting:
 // - 1 bit per 8-byte granule (live_bitmap, alloc_bitmap, pin_bitmap)
@@ -150,6 +151,16 @@ static inline bool HelixBitmap_FindPrevSet(const HelixBitmap *bm, size_t minBit,
         (bitInWord == 63) ? ~0ULL : ((1ULL << (bitInWord + 1)) - 1ULL);
 
     while (true) {
+        // Skip interior all-zero 64B cache lines (8 words = 512 granules = 4
+        // KiB) in one NEON/AVX2/SSE2 check (or C11 relaxed atomic scalar loop
+        // under HELIX_SIMD_TSAN); every non-zero hit still performs an exact
+        // `memory_order_acquire` 64-bit word load below.
+        if (mask == ~0ULL) {
+            while (wordIdx >= minWord + 8U &&
+                   HelixSimd_IsZeroWords8(&bm->words[wordIdx - 7U])) {
+                wordIdx -= 8U;
+            }
+        }
         uint64_t w =
             atomic_load_explicit(&bm->words[wordIdx], memory_order_acquire) &
             mask;
@@ -187,6 +198,16 @@ static inline bool HelixBitmap_FindNextSet(const HelixBitmap *bm,
     uint64_t mask = ~0ULL << startInWord;
 
     while (wordIdx <= lastWord) {
+        // Skip interior all-zero 64B cache lines (8 words = 512 granules = 4
+        // KiB) in one NEON/AVX2/SSE2 check (or C11 relaxed atomic scalar loop
+        // under HELIX_SIMD_TSAN); every non-zero hit still performs an exact
+        // `memory_order_acquire` 64-bit word load below.
+        if (mask == ~0ULL) {
+            while (wordIdx + 8U <= lastWord &&
+                   HelixSimd_IsZeroWords8(&bm->words[wordIdx])) {
+                wordIdx += 8U;
+            }
+        }
         uint64_t w =
             atomic_load_explicit(&bm->words[wordIdx], memory_order_acquire) &
             mask;

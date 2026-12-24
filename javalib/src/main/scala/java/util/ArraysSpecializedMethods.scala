@@ -4206,12 +4206,15 @@ private[util] trait ArraysSpecializedMethods { self: Arrays.type =>
     if (start > end)
       throw new IllegalArgumentException("" + start + " > " + end)
     val retLength = end - start
-    val copyLength = Math.min(retLength, original.length - start)
     if (LinktimeInfo.gc.isHelix) {
-      if (start < 0 || start > original.length)
+      val origLen = original.length
+      checkArrayLength(retLength)
+      if (start < 0 || start > origLen)
         throw new ArrayIndexOutOfBoundsException(start)
+      val copyLength = Math.min(retLength, origLen - start)
       Proxy.GC_Helix_copyOfObjectArray(original, start, copyLength, retLength)
     } else {
+      val copyLength = Math.min(retLength, original.length - start)
       val ret = allocLike(original, retLength)
       System.arraycopy(original, start, ret, 0, copyLength)
       ret

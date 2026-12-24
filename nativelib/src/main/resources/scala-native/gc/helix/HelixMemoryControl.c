@@ -1,0 +1,2121 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+
+#include "HelixMemoryControl.h"
+#include <string.h>
+
+// =============================================================================
+// Pure Cross-Platform Parsers & Closed-Loop Math (CBMC & Unit-Test Shared)
+// =============================================================================
+static bool mcIsSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool mcParseU64Span(const char *buf, size_t len, size_t *ioPos,
+                           uint64_t *outVal) {
+    size_t pos = *ioPos;
+    while (pos < len && mcIsSpace(buf[pos])) {
+        pos++;
+    }
+    if (pos >= len || buf[pos] < '0' || buf[pos] > '9') {
+        return false;
+    }
+    uint64_t val = 0ULL;
+    while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+        uint64_t d = (uint64_t)(buf[pos] - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) {
+            return false;
+        }
+        val = val * 10ULL + d;
+        pos++;
+    }
+    if (pos < len && !mcIsSpace(buf[pos])) {
+        return false;
+    }
+    *ioPos = pos;
+    *outVal = val;
+    return true;
+}
+
+static bool mcParseI64Span(const char *buf, size_t len, size_t *ioPos,
+                           int64_t *outVal) {
+    size_t pos = *ioPos;
+    while (pos < len && mcIsSpace(buf[pos])) {
+        pos++;
+    }
+    if (pos >= len) {
+        return false;
+    }
+    bool neg = false;
+    if (buf[pos] == '-') {
+        neg = true;
+        pos++;
+        if (pos >= len || buf[pos] < '0' || buf[pos] > '9') {
+            return false;
+        }
+    } else if (buf[pos] == '+') {
+        pos++;
+        if (pos >= len || buf[pos] < '0' || buf[pos] > '9') {
+            return false;
+        }
+    }
+    uint64_t mag = 0ULL;
+    if (!mcParseU64Span(buf, len, &pos, &mag)) {
+        return false;
+    }
+    if (neg) {
+        if (mag > (uint64_t)INT64_MAX + 1ULL) {
+            return false;
+        }
+        *outVal =
+            (mag == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)mag;
+    } else {
+        if (mag > (uint64_t)INT64_MAX) {
+            return false;
+        }
+        *outVal = (int64_t)mag;
+    }
+    *ioPos = pos;
+    return true;
+}
+
+bool HelixMemoryControl_ParseCgroupMemoryValue(const char *buf, size_t len,
+                                               uint64_t *outBytes) {
+    if (buf == NULL || len == 0U || outBytes == NULL) {
+        return false;
+    }
+    size_t pos = 0U;
+    while (pos < len && mcIsSpace(buf[pos])) {
+        pos++;
+    }
+    if (pos + 3U <= len && buf[pos] == 'm' && buf[pos + 1U] == 'a' &&
+        buf[pos + 2U] == 'x' && (pos + 3U == len || mcIsSpace(buf[pos + 3U]))) {
+        return false; // "max" = unlimited
+    }
+    uint64_t val = 0ULL;
+    if (!mcParseU64Span(buf, len, &pos, &val)) {
+        return false;
+    }
+    while (pos < len && mcIsSpace(buf[pos])) {
+        pos++;
+    }
+    if (pos != len) {
+        return false;
+    }
+    // Cgroup v1 reports PAGE_COUNTER_MAX (~2^63 - 4096) or LONG_MAX for
+    // unlimited memory.
+    if (val == 0ULL || val >= (1ULL << 60)) {
+        return false;
+    }
+    *outBytes = val;
+    return true;
+}
+
+bool HelixMemoryControl_ParseCgroupV2InactiveFile(const char *buf, size_t len,
+                                                  uint64_t *outBytes) {
+    if (buf == NULL || len == 0U || outBytes == NULL) {
+        return false;
+    }
+    const char *p = buf;
+    const char *end = buf + len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t lLen = (nl != NULL) ? (size_t)(nl - p) : (size_t)(end - p);
+        if (lLen > 14U && memcmp(p, "inactive_file ", 14U) == 0) {
+            size_t pos = 14U;
+            uint64_t val = 0ULL;
+            if (mcParseU64Span(p, lLen, &pos, &val)) {
+                while (pos < lLen && mcIsSpace(p[pos])) {
+                    pos++;
+                }
+                if (pos == lLen) {
+                    *outBytes = val;
+                    return true;
+                }
+            }
+        }
+        if (nl == NULL) {
+            break;
+        }
+        p = nl + 1;
+    }
+    return false;
+}
+
+bool HelixMemoryControl_ParseCgroupV2CpuMax(const char *buf, size_t len,
+                                            double *outCores) {
+    if (buf == NULL || len == 0U || outCores == NULL) {
+        return false;
+    }
+    size_t pos = 0U;
+    while (pos < len && mcIsSpace(buf[pos])) {
+        pos++;
+    }
+    if (pos + 3U <= len && buf[pos] == 'm' && buf[pos + 1U] == 'a' &&
+        buf[pos + 2U] == 'x' && (pos + 3U == len || mcIsSpace(buf[pos + 3U]))) {
+        return false; // "max <period>" = unlimited
+    }
+    uint64_t quota = 0ULL;
+    uint64_t period = 0ULL;
+    if (!mcParseU64Span(buf, len, &pos, &quota) ||
+        !mcParseU64Span(buf, len, &pos, &period)) {
+        return false;
+    }
+    while (pos < len && mcIsSpace(buf[pos])) {
+        pos++;
+    }
+    if (pos != len || quota == 0ULL || period == 0ULL) {
+        return false;
+    }
+    *outCores = (double)quota / (double)period;
+    return true;
+}
+
+bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
+                                              size_t quotaLen,
+                                              const char *periodBuf,
+                                              size_t periodLen,
+                                              double *outCores) {
+    if (quotaBuf == NULL || quotaLen == 0U || periodBuf == NULL ||
+        periodLen == 0U || outCores == NULL) {
+        return false;
+    }
+    size_t qPos = 0U;
+    int64_t quota = 0;
+    if (!mcParseI64Span(quotaBuf, quotaLen, &qPos, &quota)) {
+        return false;
+    }
+    while (qPos < quotaLen && mcIsSpace(quotaBuf[qPos])) {
+        qPos++;
+    }
+    if (qPos != quotaLen || quota <= 0) {
+        return false; // -1 or <= 0 means unlimited/invalid
+    }
+    size_t pPos = 0U;
+    uint64_t period = 0ULL;
+    if (!mcParseU64Span(periodBuf, periodLen, &pPos, &period)) {
+        return false;
+    }
+    while (pPos < periodLen && mcIsSpace(periodBuf[pPos])) {
+        pPos++;
+    }
+    if (pPos != periodLen || period == 0ULL) {
+        return false;
+    }
+    *outCores = (double)quota / (double)period;
+    return true;
+}
+
+size_t HelixMemoryControl_ComputeContainerHeapLimit(
+    size_t hostMemBytes, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit) {
+    if (!hasCgroupLimit || cgroupMemLimitBytes == 0ULL) {
+        return hostMemBytes;
+    }
+    if (hostMemBytes > 0U && cgroupMemLimitBytes >= (uint64_t)hostMemBytes) {
+        return hostMemBytes;
+    }
+    // Reserve max(15%, 256 MiB) for Helix side tables (~6.25%) + OS/stacks on
+    // >= 1 GiB containers; on sub-1 GiB containers reserve 25% so small
+    // 128-512 MiB containers retain usable heap capacity without OOM-kill.
+    uint64_t reserve;
+    if (cgroupMemLimitBytes >= ((uint64_t)1ULL << 30)) {
+        uint64_t reserve15 = (cgroupMemLimitBytes / 100ULL) * 15ULL +
+                             ((cgroupMemLimitBytes % 100ULL) * 15ULL) / 100ULL;
+        const uint64_t minRes = (uint64_t)256ULL << 20;
+        reserve = reserve15 > minRes ? reserve15 : minRes;
+    } else {
+        reserve = cgroupMemLimitBytes >> 2;
+    }
+    uint64_t limit = cgroupMemLimitBytes - reserve;
+    uint64_t minFloor = cgroupMemLimitBytes < (uint64_t)HELIX_MIN_HEAP_SIZE
+                            ? cgroupMemLimitBytes
+                            : (uint64_t)HELIX_MIN_HEAP_SIZE;
+    if (limit < minFloor) {
+        limit = minFloor;
+    }
+    if (hostMemBytes > 0U && limit > (uint64_t)hostMemBytes) {
+        limit = (uint64_t)hostMemBytes;
+    }
+    return (size_t)limit;
+}
+
+int HelixMemoryControl_ClampThreadsToCpuQuota(int affinityProcs,
+                                              double cpuQuotaCores,
+                                              bool hasQuota) {
+    int n = affinityProcs;
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > HELIX_MAX_GC_THREADS) {
+        n = HELIX_MAX_GC_THREADS;
+    }
+    if (!hasQuota || !(cpuQuotaCores > 0.0)) {
+        return n;
+    }
+    if (cpuQuotaCores >= (double)n) {
+        return n;
+    }
+    int q = (int)cpuQuotaCores;
+    if ((double)q < cpuQuotaCores && q < n) {
+        q++;
+    }
+    if (q < 1) {
+        q = 1;
+    }
+    return q < n ? q : n;
+}
+
+uint32_t
+HelixMemoryControl_ComputeNextSoftMaxRegions(const HelixSoftMaxInput *in) {
+    if (in == NULL || in->maxRegions == 0U || in->regionSize == 0U) {
+        return 1U;
+    }
+    uint32_t minR = in->minRegions > 0U ? in->minRegions : 1U;
+    if (minR > in->maxRegions) {
+        minR = in->maxRegions;
+    }
+    uint32_t ceiling =
+        in->softMaxCeiling > 0U ? in->softMaxCeiling : in->maxRegions;
+    if (ceiling > in->maxRegions) {
+        ceiling = in->maxRegions;
+    }
+    if (ceiling < minR) {
+        ceiling = minR;
+    }
+    uint32_t cur = in->curSoftMax;
+    if (cur < minR) {
+        cur = minR;
+    }
+    if (cur > ceiling) {
+        cur = ceiling;
+    }
+    uint32_t targetPm = in->targetIntensityPermille > 0U
+                            ? in->targetIntensityPermille
+                            : (HELIX_DEFAULT_GC_INTENSITY_PCT * 10U);
+    if (targetPm > 1000U) {
+        targetPm = 1000U;
+    }
+    uint32_t usedR =
+        in->usedRegions > in->committed ? in->committed : in->usedRegions;
+
+    // 1. Good-Neighbor host/cgroup memory pressure (< 12% free RAM): back off
+    //    softMaxRegions by -12.5% down to live working set + 25% headroom.
+    if (in->freeHostMemPermille < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        uint64_t liveFloor64 = (uint64_t)usedR + ((uint64_t)usedR >> 2) + 4ULL;
+        uint32_t liveFloor =
+            liveFloor64 > (uint64_t)ceiling ? ceiling : (uint32_t)liveFloor64;
+        if (liveFloor < minR) {
+            liveFloor = minR;
+        }
+        if (cur <= liveFloor) {
+            return cur;
+        }
+        uint32_t dec = cur >> 3;
+        if (dec < 2U) {
+            dec = 2U;
+        }
+        uint32_t next = (cur > dec) ? (cur - dec) : liveFloor;
+        if (next < liveFloor) {
+            next = liveFloor;
+        }
+        return next > ceiling ? ceiling : next;
+    }
+
+    // 2. Idle decay tick: gently decay -10% down toward 1.5x used + 8 regions.
+    if (in->isIdleTick != 0U) {
+        uint64_t idleFloor64 = (uint64_t)usedR + ((uint64_t)usedR >> 1) + 8ULL;
+        uint32_t idleFloor =
+            idleFloor64 > (uint64_t)ceiling ? ceiling : (uint32_t)idleFloor64;
+        if (idleFloor < minR) {
+            idleFloor = minR;
+        }
+        if (cur <= idleFloor) {
+            return cur;
+        }
+        uint32_t dec = cur / 10U;
+        if (dec < 1U) {
+            dec = 1U;
+        }
+        uint32_t next = (cur > dec) ? (cur - dec) : idleFloor;
+        if (next < idleFloor) {
+            next = idleFloor;
+        }
+        return next > ceiling ? ceiling : next;
+    }
+
+    uint64_t committedBytes =
+        (uint64_t)in->committed * (uint64_t)in->regionSize;
+    uint32_t base = in->committed > cur ? in->committed : cur;
+    if (base > ceiling) {
+        base = ceiling;
+    }
+    uint32_t peakUsed =
+        in->peakUsedRegions > usedR ? in->peakUsedRegions : usedR;
+    if (peakUsed > in->committed) {
+        peakUsed = in->committed;
+    }
+    // Never expand softMaxRegions when < 37.5% of committed regions were even
+    // utilized before collection (prevents spurious bloat from manual/idle
+    // collections on mostly-empty heaps while permitting real Young/Old cycles
+    // that trigger at >= 50% occupancy).
+    bool meaningfulUtil =
+        ((uint64_t)peakUsed * 8ULL >= (uint64_t)in->committed * 3ULL);
+
+    // 3. GC CPU intensity exceeds target: expand softMaxRegions logarithmically
+    //    during startup bursts (32M -> 64M -> 128M -> 256M) or +25..33% in
+    //    steady state.
+    if (meaningfulUtil && in->gcIntensityPermille > targetPm) {
+        uint64_t next64;
+        if (in->committed < ceiling &&
+            committedBytes < (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES) {
+            if (committedBytes < (uint64_t)HELIX_STARTUP_BURST_DOUBLE_BYTES) {
+                next64 = (uint64_t)base * 2ULL;
+            } else {
+                next64 = (uint64_t)base + ((uint64_t)base >> 1);
+            }
+        } else {
+            uint64_t step = (in->gcIntensityPermille >= targetPm * 2U)
+                                ? ((uint64_t)base / 3ULL)
+                                : ((uint64_t)base >> 2);
+            if (step < 4ULL) {
+                step = 4ULL;
+            }
+            next64 = (uint64_t)base + step;
+        }
+        if (next64 > (uint64_t)ceiling) {
+            next64 = (uint64_t)ceiling;
+        }
+        uint32_t next = (uint32_t)next64;
+        return next < minR ? minR : next;
+    }
+
+    // 4. High-velocity startup burst with meaningful survival (>= 10%): smooth
+    //    logarithmic expansion so CLI/batch workloads (e.g. sjsonnet) avoid
+    //    repeated tiny Young cycles while pure-garbage 0%-survival loops stay
+    //    compact when GC CPU intensity is already below target.
+    if (meaningfulUtil && in->isOldGc == 0U && in->committed < ceiling &&
+        in->youngSurvivalPermille >= 100U &&
+        in->youngAllocRateBps >= HELIX_STARTUP_BURST_VELOCITY_BPS) {
+        uint64_t burstCapBytes =
+            (in->youngAllocRateBps >= HELIX_STARTUP_BURST_FAST_BPS &&
+             in->youngSurvivalPermille >= 150U)
+                ? (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES
+                : (uint64_t)HELIX_STARTUP_BURST_DOUBLE_BYTES;
+        if (committedBytes < burstCapBytes) {
+            uint64_t capR64 = burstCapBytes / (uint64_t)in->regionSize;
+            uint32_t capR =
+                capR64 > (uint64_t)ceiling ? ceiling : (uint32_t)capR64;
+            uint64_t next64 = (uint64_t)base * 2ULL;
+            if (next64 > (uint64_t)capR) {
+                next64 = (uint64_t)capR;
+            }
+            uint32_t next = (uint32_t)next64;
+            if (next > cur) {
+                return next < minR ? minR : next;
+            }
+        }
+    }
+
+    // 5. Low-GC Old completion: gently decay excess softMaxRegions by -10%.
+    if (in->isOldGc != 0U && in->gcIntensityPermille < (targetPm >> 1)) {
+        uint64_t floor64 = (uint64_t)usedR * 2ULL + 8ULL;
+        uint32_t lowFloor =
+            floor64 > (uint64_t)ceiling ? ceiling : (uint32_t)floor64;
+        if (lowFloor < minR) {
+            lowFloor = minR;
+        }
+        if (cur > lowFloor) {
+            uint32_t dec = cur / 10U;
+            if (dec < 1U) {
+                dec = 1U;
+            }
+            uint32_t next = (cur > dec) ? (cur - dec) : lowFloor;
+            if (next < lowFloor) {
+                next = lowFloor;
+            }
+            return next > ceiling ? ceiling : next;
+        }
+    }
+
+    return cur;
+}
+
+uint32_t HelixMemoryControl_ComputeGrowRegions(const HelixGrowInput *in) {
+    if (in == NULL || in->curCommitted >= in->maxRegions ||
+        in->regionSize == 0U) {
+        return 0U;
+    }
+    uint32_t cur = in->curCommitted;
+    uint32_t growable = in->maxRegions - cur;
+    uint32_t ceiling =
+        in->softMaxCeiling > 0U ? in->softMaxCeiling : in->maxRegions;
+    if (ceiling > in->maxRegions) {
+        ceiling = in->maxRegions;
+    }
+    uint32_t softMax = in->softMaxRegions > 0U ? in->softMaxRegions : cur;
+    if (softMax > ceiling) {
+        softMax = ceiling;
+    }
+
+    // Bound any single non-Humongous growth jump to max(cur, 256 MiB) so an
+    // unexpected burst cannot over-commit gigabytes in one step.
+    uint64_t capStepR64 =
+        (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES / (uint64_t)in->regionSize;
+    uint32_t maxStep =
+        capStepR64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)capStepR64;
+    if (maxStep < cur) {
+        maxStep = cur;
+    }
+    if (maxStep < 4U) {
+        maxStep = 4U;
+    }
+
+    uint32_t growBy;
+    if (in->epsilonMode != 0U) {
+        // Epsilon mode: clean 2x doubling up to maxRegions with zero GC.
+        growBy = cur >= 4U ? cur : 4U;
+    } else if (cur < softMax) {
+        growBy = softMax - cur;
+    } else if (cur < ceiling &&
+               in->freeHostMemPermille >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE &&
+               ((uint64_t)cur * (uint64_t)in->regionSize) <
+                   (uint64_t)HELIX_STARTUP_BURST_DOUBLE_BYTES &&
+               (in->youngAllocRateBps >= HELIX_STARTUP_BURST_VELOCITY_BPS ||
+                in->youngGcCount <= 2ULL)) {
+        // Logarithmic startup burst doubling (32M -> 64M -> 128M) when the
+        // initial free list drains rapidly under startup pressure.
+        growBy = cur >= 4U ? cur : 4U;
+        if (growBy > ceiling - cur) {
+            growBy = ceiling - cur;
+        }
+    } else {
+        // Steady-state or post-softMax emergency growth: gentle +25%.
+        growBy = cur >> 2;
+        if (growBy < 4U) {
+            growBy = 4U;
+        }
+    }
+
+    if (growBy > maxStep) {
+        growBy = maxStep;
+    }
+    if (growBy > growable) {
+        growBy = growable;
+    }
+    if (growBy == 0U && growable > 0U) {
+        growBy = 1U;
+    }
+    return growBy;
+}
+
+uint32_t HelixMemoryControl_ComputeOldHeadroomTargetRegions(
+    uint32_t survivingOldR, size_t regionSize, double oldTriggerRatio,
+    uint32_t softMaxCeiling, uint32_t maxRegions) {
+    if (survivingOldR == 0U || regionSize == 0U || maxRegions == 0U) {
+        return 0U;
+    }
+    double denom = oldTriggerRatio * 0.60;
+    if (!(denom >= 0.25)) {
+        denom = 0.25;
+    }
+    if (denom > 0.80) {
+        denom = 0.80;
+    }
+    double baseMult = 1.0 / denom; // ~2.564x at default oldTriggerRatio=0.65
+    if (baseMult < 1.50) {
+        baseMult = 1.50;
+    }
+    // Smoothly converge post-Old-GC headroom multiplier from 2.56x (<= 4 GiB
+    // live set) down to 1.50x (>= 16 GiB live set) so 32-128 GiB servers do
+    // not over-reserve tens of gigabytes of idle headroom.
+    const uint64_t lowBytes = (uint64_t)4ULL << 30;
+    const uint64_t highBytes = (uint64_t)16ULL << 30;
+    uint64_t liveBytes =
+        ((uint64_t)survivingOldR > (UINT64_MAX / (uint64_t)regionSize))
+            ? UINT64_MAX
+            : ((uint64_t)survivingOldR * (uint64_t)regionSize);
+    double effMult = baseMult;
+    if (liveBytes >= highBytes) {
+        effMult = 1.50;
+    } else if (liveBytes > lowBytes && baseMult > 1.50) {
+        double frac =
+            (double)(liveBytes - lowBytes) / (double)(highBytes - lowBytes);
+        effMult = baseMult - frac * (baseMult - 1.50);
+    }
+
+    double rawDesired = (double)survivingOldR * effMult + 4.0;
+    uint32_t limit = (softMaxCeiling > 0U && softMaxCeiling < maxRegions)
+                         ? softMaxCeiling
+                         : maxRegions;
+    if (!(rawDesired > 0.0)) {
+        return 0U;
+    }
+    if (rawDesired >= (double)limit) {
+        return limit;
+    }
+    return (uint32_t)rawDesired;
+}
+
+uint32_t HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+    size_t heapMaxBytes, size_t regionSize, uint32_t regionShift,
+    size_t explicitMaxYoungBytes, uint64_t estimatedYoungGcNs,
+    uint32_t youngSurvivalPermille, uint32_t softMaxRegions) {
+    if (regionSize == 0U || regionShift >= 63U) {
+        return UINT32_MAX;
+    }
+    uint64_t capBytes;
+    if (explicitMaxYoungBytes > 0U) {
+        capBytes = (uint64_t)explicitMaxYoungBytes;
+    } else {
+        uint64_t heapMax64 = (uint64_t)heapMaxBytes;
+        capBytes = (heapMax64 > ((uint64_t)32ULL << 30))
+                       ? ((uint64_t)8ULL << 30)
+                       : ((heapMax64 > ((uint64_t)16ULL << 30))
+                              ? ((uint64_t)4ULL << 30)
+                              : ((uint64_t)2ULL << 30));
+        // Evac-time-bounded nursery tightening on >= 4 GiB heaps when recent
+        // concurrent Young GC duration exceeds 150 ms under >= 15% survival:
+        // tighten cap toward 150 ms copy budget so big nursery cycles never
+        // stretch to 500-800 ms, while adapting the floor to small softMax.
+        if (heapMax64 >= ((uint64_t)4ULL << 30) &&
+            estimatedYoungGcNs > HELIX_NURSERY_TARGET_EVAC_NS &&
+            youngSurvivalPermille >= 150U) {
+            double scale = (double)HELIX_NURSERY_TARGET_EVAC_NS /
+                           (double)estimatedYoungGcNs;
+            if (scale < 0.125) {
+                scale = 0.125;
+            }
+            uint64_t tightened = (uint64_t)((double)capBytes * scale);
+            uint64_t minFloor = (uint64_t)256ULL << 20;
+            if (softMaxRegions > 0U) {
+                uint64_t eighthSoft =
+                    ((uint64_t)softMaxRegions >> 3) * (uint64_t)regionSize;
+                uint64_t maxFloor = (uint64_t)512ULL << 20;
+                uint64_t tinyFloor = (uint64_t)64ULL << 20;
+                if (eighthSoft > maxFloor) {
+                    minFloor = maxFloor;
+                } else if (eighthSoft < tinyFloor) {
+                    minFloor = tinyFloor;
+                } else {
+                    minFloor = eighthSoft;
+                }
+                if (minFloor >= capBytes) {
+                    minFloor = capBytes >> 1;
+                }
+            }
+            if (tightened < minFloor) {
+                tightened = minFloor;
+            }
+            if (tightened < capBytes) {
+                capBytes = tightened;
+            }
+        }
+    }
+    uint64_t capR64 = capBytes >> regionShift;
+    if (capR64 < 8ULL) {
+        capR64 = 8ULL;
+    }
+    if (capR64 > (uint64_t)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)capR64;
+}
+
+#ifndef HELIX_MEMORY_CONTROL_PURE_ONLY
+
+#include "HelixHeapInternal.h"
+#include "HelixSynchronizer.h"
+#include "shared/Log.h"
+#include "shared/MemoryInfo.h"
+#include "shared/Parsing.h"
+#include "shared/Time.h"
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
+// =============================================================================
+// Platform Thread CPU Clock & Host/Cgroup Memory / CPU Quota Probing
+// =============================================================================
+uint64_t HelixMemoryControl_ThreadCpuTimeNs(void) {
+#if defined(_WIN32)
+    FILETIME createT, exitT, kernelT, userT;
+    if (GetThreadTimes(GetCurrentThread(), &createT, &exitT, &kernelT,
+                       &userT)) {
+        uint64_t k = ((uint64_t)kernelT.dwHighDateTime << 32) |
+                     (uint64_t)kernelT.dwLowDateTime;
+        uint64_t u = ((uint64_t)userT.dwHighDateTime << 32) |
+                     (uint64_t)userT.dwLowDateTime;
+        return (k + u) * 100ULL;
+    }
+    return 0ULL;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+    return 0ULL;
+#else
+    return 0ULL;
+#endif
+}
+
+#ifdef __linux__
+static int mcOpenReadOnly(const char *path) {
+    if (path == NULL) {
+        return -1;
+    }
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static ssize_t mcReadFileSmall(const char *path, char *buf, size_t cap) {
+    if (path == NULL || buf == NULL || cap < 2U) {
+        return -1;
+    }
+    int fd = mcOpenReadOnly(path);
+    if (fd < 0) {
+        return -1;
+    }
+    ssize_t n;
+    do {
+        n = read(fd, buf, cap - 1U);
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    return n;
+}
+
+static ssize_t mcPreadSmall(int fd, char *buf, size_t cap) {
+    if (fd < 0 || buf == NULL || cap < 2U) {
+        return -1;
+    }
+    ssize_t n;
+    do {
+        n = pread(fd, buf, cap - 1U, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    return n;
+}
+
+// Parse `/proc/self/cgroup` for the relative cgroup path of a controller:
+// - controller == NULL -> cgroup v2 unified hierarchy (`0::/<relpath>`).
+// - controller != NULL -> cgroup v1 matching controller name (e.g. "memory",
+//   "cpu").
+static bool mcFindProcCgroupPath(const char *controller, char *outPath,
+                                 size_t outCap) {
+    char procBuf[4096];
+    ssize_t n = mcReadFileSmall("/proc/self/cgroup", procBuf, sizeof(procBuf));
+    if (n <= 0) {
+        return false;
+    }
+    char *line = procBuf;
+    char *end = procBuf + n;
+    while (line < end) {
+        char *nl = (char *)memchr(line, '\n', (size_t)(end - line));
+        size_t lineLen =
+            (nl != NULL) ? (size_t)(nl - line) : (size_t)(end - line);
+        char *c1 = (char *)memchr(line, ':', lineLen);
+        if (c1 != NULL) {
+            size_t rem1 = lineLen - (size_t)(c1 - line) - 1U;
+            char *c2 = (rem1 > 0U) ? (char *)memchr(c1 + 1, ':', rem1) : NULL;
+            if (c2 != NULL) {
+                char *ctrlStart = c1 + 1;
+                size_t ctrlLen = (size_t)(c2 - ctrlStart);
+                char *pathStart = c2 + 1;
+                size_t pathLen = lineLen - (size_t)(pathStart - line);
+                bool match = false;
+                if (controller == NULL) {
+                    match = (c1 == line + 1 && line[0] == '0' && ctrlLen == 0U);
+                } else {
+                    size_t wantLen = strlen(controller);
+                    char *tok = ctrlStart;
+                    char *tokEnd = ctrlStart + ctrlLen;
+                    while (tok < tokEnd) {
+                        char *comma =
+                            (char *)memchr(tok, ',', (size_t)(tokEnd - tok));
+                        size_t tLen = (comma != NULL) ? (size_t)(comma - tok)
+                                                      : (size_t)(tokEnd - tok);
+                        if (tLen == wantLen &&
+                            memcmp(tok, controller, wantLen) == 0) {
+                            match = true;
+                            break;
+                        }
+                        if (comma == NULL) {
+                            break;
+                        }
+                        tok = comma + 1;
+                    }
+                }
+                if (match && pathLen > 0U && pathLen < outCap) {
+                    memcpy(outPath, pathStart, pathLen);
+                    outPath[pathLen] = '\0';
+                    return true;
+                }
+            }
+        }
+        if (nl == NULL) {
+            break;
+        }
+        line = nl + 1;
+    }
+    return false;
+}
+
+static bool mcJoinPath(char *dst, size_t cap, const char *base, const char *rel,
+                       const char *file) {
+    size_t bLen = strlen(base);
+    size_t rLen = (rel != NULL) ? strlen(rel) : 0U;
+    size_t fLen = strlen(file);
+    while (rLen > 0U && rel[0] == '/') {
+        rel++;
+        rLen--;
+    }
+    while (rLen > 0U && rel[rLen - 1U] == '/') {
+        rLen--;
+    }
+    size_t need = bLen + (rLen > 0U ? (1U + rLen) : 0U) + 1U + fLen + 1U;
+    if (need > cap) {
+        return false;
+    }
+    size_t pos = 0U;
+    memcpy(dst + pos, base, bLen);
+    pos += bLen;
+    if (rLen > 0U) {
+        dst[pos++] = '/';
+        memcpy(dst + pos, rel, rLen);
+        pos += rLen;
+    }
+    dst[pos++] = '/';
+    memcpy(dst + pos, file, fLen);
+    pos += fLen;
+    dst[pos] = '\0';
+    return true;
+}
+
+// Probe Linux cgroup v2 or v1 memory limit in bytes (walking up unified v2
+// hierarchy to capture parent container limits) and optionally return the
+// exact limiting ancestor directory (`outDir`) + whether it is cgroup v2.
+// Zero heap allocations.
+static bool mcProbeLinuxCgroupMemLimitWithDir(uint64_t *outLimitBytes,
+                                              char *outDir, size_t outDirCap,
+                                              bool *outIsV2) {
+    char buf[128];
+    char rel[512];
+    char path[768];
+    char bestDir[640];
+    bestDir[0] = '\0';
+    uint64_t best = 0ULL;
+    bool found = false;
+
+    // 1. Cgroup v2 unified hierarchy (/sys/fs/cgroup).
+    if (mcFindProcCgroupPath(NULL, rel, sizeof(rel))) {
+        for (;;) {
+            if (mcJoinPath(path, sizeof(path), "/sys/fs/cgroup", rel,
+                           "memory.max")) {
+                ssize_t n = mcReadFileSmall(path, buf, sizeof(buf));
+                uint64_t val = 0ULL;
+                if (n > 0 && HelixMemoryControl_ParseCgroupMemoryValue(
+                                 buf, (size_t)n, &val)) {
+                    if (!found || val <= best) {
+                        best = val;
+                        found = true;
+                        size_t dirLen =
+                            strlen(path) - (sizeof("/memory.max") - 1U);
+                        if (dirLen < sizeof(bestDir)) {
+                            memcpy(bestDir, path, dirLen);
+                            bestDir[dirLen] = '\0';
+                        }
+                    }
+                }
+            }
+            size_t rLen = strlen(rel);
+            while (rLen > 0U && rel[rLen - 1U] == '/') {
+                rel[--rLen] = '\0';
+            }
+            if (rLen == 0U) {
+                break;
+            }
+            char *slash = strrchr(rel, '/');
+            if (slash == NULL) {
+                rel[0] = '\0';
+            } else {
+                *slash = '\0';
+            }
+        }
+        if (found) {
+            *outLimitBytes = best;
+            if (outDir != NULL && outDirCap > 0U) {
+                size_t dLen = strlen(bestDir);
+                if (dLen < outDirCap) {
+                    memcpy(outDir, bestDir, dLen + 1U);
+                } else {
+                    outDir[0] = '\0';
+                }
+            }
+            if (outIsV2 != NULL) {
+                *outIsV2 = true;
+            }
+            return true;
+        }
+    }
+    // Root cgroup v2 fallback: covers both `/proc/self/cgroup` parse failure
+    // and namespace-mismatch mounts (e.g. Docker `--cgroupns=host` on v2).
+    {
+        ssize_t n =
+            mcReadFileSmall("/sys/fs/cgroup/memory.max", buf, sizeof(buf));
+        uint64_t val = 0ULL;
+        if (n > 0 &&
+            HelixMemoryControl_ParseCgroupMemoryValue(buf, (size_t)n, &val)) {
+            *outLimitBytes = val;
+            if (outDir != NULL && outDirCap >= sizeof("/sys/fs/cgroup")) {
+                memcpy(outDir, "/sys/fs/cgroup", sizeof("/sys/fs/cgroup"));
+            } else if (outDir != NULL && outDirCap > 0U) {
+                outDir[0] = '\0';
+            }
+            if (outIsV2 != NULL) {
+                *outIsV2 = true;
+            }
+            return true;
+        }
+    }
+
+    // 2. Cgroup v1 fallback.
+    if (mcFindProcCgroupPath("memory", rel, sizeof(rel)) &&
+        mcJoinPath(path, sizeof(path), "/sys/fs/cgroup/memory", rel,
+                   "memory.limit_in_bytes")) {
+        ssize_t n = mcReadFileSmall(path, buf, sizeof(buf));
+        uint64_t val = 0ULL;
+        if (n > 0 &&
+            HelixMemoryControl_ParseCgroupMemoryValue(buf, (size_t)n, &val)) {
+            *outLimitBytes = val;
+            if (outDir != NULL && outDirCap > 0U) {
+                size_t dLen =
+                    strlen(path) - (sizeof("/memory.limit_in_bytes") - 1U);
+                if (dLen < outDirCap) {
+                    memcpy(outDir, path, dLen);
+                    outDir[dLen] = '\0';
+                } else {
+                    outDir[0] = '\0';
+                }
+            }
+            if (outIsV2 != NULL) {
+                *outIsV2 = false;
+            }
+            return true;
+        }
+    }
+    ssize_t n = mcReadFileSmall("/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                                buf, sizeof(buf));
+    uint64_t val = 0ULL;
+    if (n > 0 &&
+        HelixMemoryControl_ParseCgroupMemoryValue(buf, (size_t)n, &val)) {
+        *outLimitBytes = val;
+        if (outDir != NULL && outDirCap >= sizeof("/sys/fs/cgroup/memory")) {
+            memcpy(outDir, "/sys/fs/cgroup/memory",
+                   sizeof("/sys/fs/cgroup/memory"));
+        } else if (outDir != NULL && outDirCap > 0U) {
+            outDir[0] = '\0';
+        }
+        if (outIsV2 != NULL) {
+            *outIsV2 = false;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool mcEnsureCgroupMemCurrentReady(HelixMemoryController *mc) {
+    int st =
+        atomic_load_explicit(&mc->cgroupMemInitState, memory_order_acquire);
+    if (st == 2) {
+        return true;
+    }
+    if (st != 0) {
+        return false; // probing (1) or shutdown (3)
+    }
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &mc->cgroupMemInitState, &expected, 1, memory_order_acq_rel,
+            memory_order_acquire)) {
+        return expected == 2;
+    }
+    char limitDir[640];
+    limitDir[0] = '\0';
+    bool isV2 = true;
+    uint64_t lim = 0ULL;
+    if (mcProbeLinuxCgroupMemLimitWithDir(&lim, limitDir, sizeof(limitDir),
+                                          &isV2)) {
+        mc->containerMemLimitBytes = (size_t)lim;
+    }
+    if (mc->containerMemLimitBytes > 0U && limitDir[0] != '\0') {
+        char path[768];
+        if (isV2) {
+            if (mcJoinPath(path, sizeof(path), limitDir, NULL,
+                           "memory.current")) {
+                int fd = mcOpenReadOnly(path);
+                if (fd >= 0) {
+                    mc->cgroupMemCurFd = fd;
+                    mc->cgroupMemIsV2 = true;
+                    if (mcJoinPath(path, sizeof(path), limitDir, NULL,
+                                   "memory.stat")) {
+                        mc->cgroupMemStatFd = mcOpenReadOnly(path);
+                    }
+                }
+            }
+        } else {
+            if (mcJoinPath(path, sizeof(path), limitDir, NULL,
+                           "memory.usage_in_bytes")) {
+                int fd = mcOpenReadOnly(path);
+                if (fd >= 0) {
+                    mc->cgroupMemCurFd = fd;
+                    mc->cgroupMemIsV2 = false;
+                }
+            }
+        }
+    }
+    atomic_store_explicit(&mc->cgroupMemInitState, 2, memory_order_release);
+    return true;
+}
+
+static void mcOpenCgroupCpuOnceLocked(HelixMemoryController *mc) {
+    if (mc->cgroupCpuProbed) {
+        return;
+    }
+    mc->cgroupCpuProbed = true;
+    char rel[512];
+    char path[768];
+    char buf[128];
+
+    // 1. Cgroup v2: find the tightest non-"max" `cpu.max` along the hierarchy
+    //    and keep its read-only fd open for zero-allocation `pread`.
+    if (mcFindProcCgroupPath(NULL, rel, sizeof(rel))) {
+        int bestFd = -1;
+        double bestCores = 0.0;
+        for (;;) {
+            if (mcJoinPath(path, sizeof(path), "/sys/fs/cgroup", rel,
+                           "cpu.max")) {
+                int fd = mcOpenReadOnly(path);
+                if (fd >= 0) {
+                    ssize_t n = mcPreadSmall(fd, buf, sizeof(buf));
+                    double c = 0.0;
+                    if (n > 0 && HelixMemoryControl_ParseCgroupV2CpuMax(
+                                     buf, (size_t)n, &c)) {
+                        if (bestFd < 0 || c < bestCores) {
+                            if (bestFd >= 0) {
+                                close(bestFd);
+                            }
+                            bestFd = fd;
+                            bestCores = c;
+                            fd = -1;
+                        }
+                    }
+                    if (fd >= 0) {
+                        close(fd);
+                    }
+                }
+            }
+            size_t rLen = strlen(rel);
+            while (rLen > 0U && rel[rLen - 1U] == '/') {
+                rel[--rLen] = '\0';
+            }
+            if (rLen == 0U) {
+                break;
+            }
+            char *slash = strrchr(rel, '/');
+            if (slash == NULL) {
+                rel[0] = '\0';
+            } else {
+                *slash = '\0';
+            }
+        }
+        if (bestFd >= 0) {
+            mc->cgroupCpuMaxFd = bestFd;
+            mc->cgroupCpuIsV2 = true;
+            mc->cachedCpuQuotaCores = bestCores;
+            mc->hasCachedCpuQuota = true;
+            return;
+        }
+    }
+    // Root cgroup v2 fallback for namespace-mismatch mounts
+    // (`--cgroupns=host`).
+    {
+        int fd = mcOpenReadOnly("/sys/fs/cgroup/cpu.max");
+        if (fd >= 0) {
+            ssize_t n = mcPreadSmall(fd, buf, sizeof(buf));
+            double c = 0.0;
+            if (n > 0 &&
+                HelixMemoryControl_ParseCgroupV2CpuMax(buf, (size_t)n, &c)) {
+                mc->cgroupCpuMaxFd = fd;
+                mc->cgroupCpuIsV2 = true;
+                mc->cachedCpuQuotaCores = c;
+                mc->hasCachedCpuQuota = true;
+                return;
+            }
+            close(fd);
+        }
+    }
+
+    // 2. Cgroup v1 fallback (`cpu.cfs_quota_us` + `cpu.cfs_period_us`).
+    const char *qPaths[2] = {NULL, "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"};
+    const char *pPaths[2] = {NULL, "/sys/fs/cgroup/cpu/cpu.cfs_period_us"};
+    char qBufPath[768];
+    char pBufPath[768];
+    if (mcFindProcCgroupPath("cpu", rel, sizeof(rel))) {
+        if (mcJoinPath(qBufPath, sizeof(qBufPath), "/sys/fs/cgroup/cpu", rel,
+                       "cpu.cfs_quota_us") &&
+            mcJoinPath(pBufPath, sizeof(pBufPath), "/sys/fs/cgroup/cpu", rel,
+                       "cpu.cfs_period_us")) {
+            qPaths[0] = qBufPath;
+            pPaths[0] = pBufPath;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (qPaths[i] == NULL || pPaths[i] == NULL) {
+            continue;
+        }
+        int qFd = mcOpenReadOnly(qPaths[i]);
+        int pFd = mcOpenReadOnly(pPaths[i]);
+        if (qFd >= 0 && pFd >= 0) {
+            char qBuf[64];
+            char pBuf[64];
+            ssize_t qn = mcPreadSmall(qFd, qBuf, sizeof(qBuf));
+            ssize_t pn = mcPreadSmall(pFd, pBuf, sizeof(pBuf));
+            double c = 0.0;
+            if (qn > 0 && pn > 0 &&
+                HelixMemoryControl_ParseCgroupV1CpuQuota(qBuf, (size_t)qn, pBuf,
+                                                         (size_t)pn, &c)) {
+                mc->cgroupCpuQuotaFd = qFd;
+                mc->cgroupCpuPeriodFd = pFd;
+                mc->cgroupCpuIsV2 = false;
+                mc->cachedCpuQuotaCores = c;
+                mc->hasCachedCpuQuota = true;
+                return;
+            }
+        }
+        if (qFd >= 0) {
+            close(qFd);
+        }
+        if (pFd >= 0) {
+            close(pFd);
+        }
+    }
+}
+#endif // __linux__
+
+size_t HelixMemoryControl_ProbeContainerHeapLimit(size_t hostMemBytes) {
+#ifdef __linux__
+    uint64_t cgLim = 0ULL;
+    if (mcProbeLinuxCgroupMemLimitWithDir(&cgLim, NULL, 0U, NULL)) {
+        return HelixMemoryControl_ComputeContainerHeapLimit(hostMemBytes, cgLim,
+                                                            true);
+    }
+#endif
+    return hostMemBytes;
+}
+
+int HelixMemoryControl_ResolveEffectiveProcsLocked(HelixHeap *heap,
+                                                   int affinityProcs) {
+    if (heap == NULL) {
+        return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, 0.0,
+                                                         false);
+    }
+#ifdef __linux__
+    HelixMemoryController *mc = &heap->memCtrl;
+    mcOpenCgroupCpuOnceLocked(mc);
+    if (mc->cgroupCpuMaxFd >= 0) {
+        char buf[128];
+        ssize_t n = mcPreadSmall(mc->cgroupCpuMaxFd, buf, sizeof(buf));
+        double c = 0.0;
+        if (n > 0 &&
+            HelixMemoryControl_ParseCgroupV2CpuMax(buf, (size_t)n, &c)) {
+            mc->cachedCpuQuotaCores = c;
+            mc->hasCachedCpuQuota = true;
+            return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, c,
+                                                             true);
+        }
+        mc->hasCachedCpuQuota = false;
+    } else if (mc->cgroupCpuQuotaFd >= 0 && mc->cgroupCpuPeriodFd >= 0) {
+        char qBuf[64];
+        char pBuf[64];
+        ssize_t qn = mcPreadSmall(mc->cgroupCpuQuotaFd, qBuf, sizeof(qBuf));
+        ssize_t pn = mcPreadSmall(mc->cgroupCpuPeriodFd, pBuf, sizeof(pBuf));
+        double c = 0.0;
+        if (qn > 0 && pn > 0 &&
+            HelixMemoryControl_ParseCgroupV1CpuQuota(qBuf, (size_t)qn, pBuf,
+                                                     (size_t)pn, &c)) {
+            mc->cachedCpuQuotaCores = c;
+            mc->hasCachedCpuQuota = true;
+            return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, c,
+                                                             true);
+        }
+        mc->hasCachedCpuQuota = false;
+    }
+#endif
+    return HelixMemoryControl_ClampThreadsToCpuQuota(affinityProcs, 0.0, false);
+}
+
+// =============================================================================
+// Initialization, Shutdown & Async-Signal-Safe AfterForkChild
+// =============================================================================
+static bool mcEqualsIgnoreCase(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+        if (ca != cb) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool mcParseModeNoneEnv(void) {
+    const char *mode = getenv("GC_HELIX_MODE");
+    if (mode == NULL || mode[0] == '\0') {
+        return false;
+    }
+    return mcEqualsIgnoreCase(mode, "none") ||
+           mcEqualsIgnoreCase(mode, "epsilon");
+}
+
+void HelixMemoryControl_InitFromEnv(HelixHeap *heap) {
+    HelixMemoryController *mc = &heap->memCtrl;
+    memset(mc, 0, sizeof(*mc));
+    mc->cgroupCpuMaxFd = -1;
+    mc->cgroupCpuQuotaFd = -1;
+    mc->cgroupCpuPeriodFd = -1;
+    mc->cgroupMemCurFd = -1;
+    mc->cgroupMemStatFd = -1;
+
+    bool epsMode = mcParseModeNoneEnv();
+    atomic_init(&mc->epsilonMode, epsMode);
+
+    uint64_t pretouchEnv = Parse_Env_Or_Default_Long("GC_HELIX_PRETOUCH", 1ULL);
+    atomic_init(&mc->pretouchEnabled, (pretouchEnv != 0ULL) && !epsMode);
+
+    uint64_t intensityPct = (uint64_t)HELIX_DEFAULT_GC_INTENSITY_PCT;
+    const char *rawIntensity = getenv("GC_HELIX_INTENSITY");
+    if (rawIntensity != NULL && rawIntensity[0] != '\0') {
+        const char *p = rawIntensity;
+        while (mcIsSpace(*p)) {
+            p++;
+        }
+        if (*p == '-') {
+            intensityPct = HELIX_MIN_GC_INTENSITY_PCT;
+        } else {
+            intensityPct = Parse_Long_Or_Default(
+                rawIntensity, (uint64_t)HELIX_DEFAULT_GC_INTENSITY_PCT);
+        }
+    }
+    if (intensityPct < HELIX_MIN_GC_INTENSITY_PCT) {
+        intensityPct = HELIX_MIN_GC_INTENSITY_PCT;
+    }
+    if (intensityPct > HELIX_MAX_GC_INTENSITY_PCT) {
+        intensityPct = HELIX_MAX_GC_INTENSITY_PCT;
+    }
+    atomic_init(&mc->targetIntensityPermille, (uint32_t)(intensityPct * 10ULL));
+
+    uint32_t initRegions =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    size_t softMaxBytes =
+        Parse_Env_Or_Default("GC_HELIX_SOFT_MAX_HEAP_SIZE", 0U);
+    if (softMaxBytes > 0U) {
+        atomic_init(&mc->softMaxExplicit, true);
+        if (softMaxBytes < heap->minHeapSize) {
+            softMaxBytes = heap->minHeapSize;
+        }
+        if (softMaxBytes > heap->maxHeapSize) {
+            softMaxBytes = heap->maxHeapSize;
+        }
+        size_t softR64 = softMaxBytes >> heap->regionShift;
+        if (softR64 < (size_t)initRegions) {
+            softR64 = (size_t)initRegions;
+        }
+        if (softR64 > (size_t)heap->maxRegions) {
+            softR64 = (size_t)heap->maxRegions;
+        }
+        atomic_init(&mc->softMaxCeilingRegions, (uint32_t)softR64);
+    } else {
+        atomic_init(&mc->softMaxExplicit, false);
+        atomic_init(&mc->softMaxCeilingRegions, heap->maxRegions);
+    }
+
+    atomic_init(&mc->explicitMaxYoungBytes,
+                Parse_Env_Or_Default("GC_HELIX_MAX_YOUNG_SIZE", 0U));
+
+    uint64_t nowNs = Time_current_nanos();
+    atomic_init(&mc->softMaxRegions, initRegions);
+    atomic_init(&mc->gcCpuIntensityPermille, 0U);
+    atomic_init(&mc->freeHostMemPermille, 1000U);
+    atomic_init(&mc->lastHostMemProbeNs, 0ULL);
+    atomic_init(&mc->gcCpuTimeNs, 0ULL);
+    atomic_init(&mc->lastControlWallNs, nowNs);
+    atomic_init(&mc->lastControlGcCpuNs, 0ULL);
+    atomic_init(&mc->controlMetricsBusy, false);
+    atomic_init(&mc->lastSoftMaxOldGcCount, UINT64_MAX);
+    atomic_init(&mc->softMaxOldRetryMinRegions, 0U);
+    atomic_init(&mc->pretouchedRegions, 0ULL);
+    atomic_init(&mc->madvCollapseAttempts, 0ULL);
+    atomic_init(&mc->madvCollapseSuccesses, 0ULL);
+    atomic_init(&mc->goodNeighborBackoffs, 0ULL);
+    atomic_init(&mc->pretouchPendingRange,
+                HelixMemoryControl_PackPretouchRange(initRegions, initRegions));
+    atomic_init(&mc->cgroupMemInitState, 0);
+}
+
+static void mcCloseCachedFds(HelixMemoryController *mc, int finalMemState) {
+#ifndef _WIN32
+    if (mc->cgroupCpuMaxFd >= 0) {
+        close(mc->cgroupCpuMaxFd);
+        mc->cgroupCpuMaxFd = -1;
+    }
+    if (mc->cgroupCpuQuotaFd >= 0) {
+        close(mc->cgroupCpuQuotaFd);
+        mc->cgroupCpuQuotaFd = -1;
+    }
+    if (mc->cgroupCpuPeriodFd >= 0) {
+        close(mc->cgroupCpuPeriodFd);
+        mc->cgroupCpuPeriodFd = -1;
+    }
+    if (mc->cgroupMemCurFd >= 0) {
+        close(mc->cgroupMemCurFd);
+        mc->cgroupMemCurFd = -1;
+    }
+    if (mc->cgroupMemStatFd >= 0) {
+        close(mc->cgroupMemStatFd);
+        mc->cgroupMemStatFd = -1;
+    }
+#else
+    (void)mc;
+#endif
+    mc->cgroupCpuProbed = false;
+    mc->hasCachedCpuQuota = false;
+    atomic_store_explicit(&mc->cgroupMemInitState, finalMemState,
+                          memory_order_release);
+}
+
+void HelixMemoryControl_Shutdown(HelixHeap *heap) {
+    if (heap == NULL) {
+        return;
+    }
+    // Called strictly after bgThread, oldBgThread, and all GC workers have
+    // been joined; mark cgroupMemInitState = 3 so no late probe re-opens fds.
+    mcCloseCachedFds(&heap->memCtrl, 3);
+}
+
+void HelixMemoryControl_AfterForkChild(HelixHeap *heap) {
+    if (heap == NULL) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    mcCloseCachedFds(mc, 0);
+    uint64_t nowNs = Time_current_nanos();
+    atomic_store_explicit(&mc->gcCpuTimeNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastControlWallNs, nowNs, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastControlGcCpuNs, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mc->controlMetricsBusy, false, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastSoftMaxOldGcCount, UINT64_MAX,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->softMaxOldRetryMinRegions, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mc->lastHostMemProbeNs, 0ULL, memory_order_relaxed);
+    uint32_t comm = HelixHeap_CommittedRegions(heap);
+    atomic_store_explicit(&mc->pretouchPendingRange,
+                          HelixMemoryControl_PackPretouchRange(comm, comm),
+                          memory_order_release);
+}
+
+// =============================================================================
+// Host & Cgroup Available Memory Probe (50 ms Cached, Zero Heap Allocation)
+// =============================================================================
+static uint32_t mcRatioPermille(uint64_t avail, uint64_t total) {
+    if (total == 0ULL || avail >= total) {
+        return 1000U;
+    }
+    if (avail > (UINT64_MAX / 1000ULL)) {
+        uint64_t denom = total / 1000ULL;
+        if (denom == 0ULL) {
+            return 1000U;
+        }
+        uint64_t pm = avail / denom;
+        return pm > 1000ULL ? 1000U : (uint32_t)pm;
+    }
+    return (uint32_t)((avail * 1000ULL) / total);
+}
+
+static uint32_t mcReadHostFreeMemPermille(HelixHeap *heap) {
+#if defined(__linux__)
+    HelixMemoryController *mc = &heap->memCtrl;
+    if (mcEnsureCgroupMemCurrentReady(mc) && mc->cgroupMemCurFd >= 0 &&
+        mc->containerMemLimitBytes > 0U) {
+        char buf[64];
+        ssize_t n = mcPreadSmall(mc->cgroupMemCurFd, buf, sizeof(buf));
+        uint64_t cur = 0ULL;
+        if (n > 0) {
+            size_t pos = 0U;
+            if (mcParseU64Span(buf, (size_t)n, &pos, &cur)) {
+                // On cgroup v2, subtract reclaimable `inactive_file` page cache
+                // from `memory.current` so file I/O does not trigger false
+                // Good-Neighbor GC throttling.
+                if (mc->cgroupMemIsV2 && mc->cgroupMemStatFd >= 0) {
+                    char statBuf[4096];
+                    ssize_t sn = mcPreadSmall(mc->cgroupMemStatFd, statBuf,
+                                              sizeof(statBuf));
+                    uint64_t inactiveFile = 0ULL;
+                    if (sn > 0 && HelixMemoryControl_ParseCgroupV2InactiveFile(
+                                      statBuf, (size_t)sn, &inactiveFile)) {
+                        cur =
+                            (cur > inactiveFile) ? (cur - inactiveFile) : 0ULL;
+                    }
+                }
+                uint64_t lim = (uint64_t)mc->containerMemLimitBytes;
+                if (cur >= lim) {
+                    return 0U;
+                }
+                return mcRatioPermille(lim - cur, lim);
+            }
+        }
+    }
+    char miBuf[2048];
+    ssize_t mn = mcReadFileSmall("/proc/meminfo", miBuf, sizeof(miBuf));
+    if (mn > 0) {
+        uint64_t totalKb = 0ULL;
+        uint64_t availKb = 0ULL;
+        bool hasTotal = false;
+        bool hasAvail = false;
+        char *line = miBuf;
+        char *end = miBuf + mn;
+        while (line < end && !(hasTotal && hasAvail)) {
+            char *nl = (char *)memchr(line, '\n', (size_t)(end - line));
+            size_t lLen =
+                (nl != NULL) ? (size_t)(nl - line) : (size_t)(end - line);
+            if (!hasTotal && lLen > 9U && memcmp(line, "MemTotal:", 9) == 0) {
+                size_t p = 9U;
+                hasTotal = mcParseU64Span(line, lLen, &p, &totalKb);
+            } else if (!hasAvail && lLen > 13U &&
+                       memcmp(line, "MemAvailable:", 13) == 0) {
+                size_t p = 13U;
+                hasAvail = mcParseU64Span(line, lLen, &p, &availKb);
+            }
+            if (nl == NULL) {
+                break;
+            }
+            line = nl + 1;
+        }
+        if (hasTotal && hasAvail && totalKb > 0ULL) {
+            return mcRatioPermille(availKb, totalKb);
+        }
+    }
+    size_t total = getMemorySize();
+    size_t avail = getFreeMemorySize();
+    if (total > 0U && avail > 0U) {
+        return mcRatioPermille((uint64_t)avail, (uint64_t)total);
+    }
+    return 1000U;
+#elif defined(__APPLE__)
+    (void)heap;
+    size_t total = getMemorySize();
+    if (total == 0U) {
+        return 1000U;
+    }
+    int pressureLevel = 1;
+    size_t plLen = sizeof(pressureLevel);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressureLevel,
+                     &plLen, NULL, 0) == 0) {
+        if (pressureLevel >= 4) {
+            return 0U;
+        }
+        if (pressureLevel >= 2) {
+            return 80U;
+        }
+    }
+    uint64_t availPages = 0ULL;
+    const char *keys[4] = {"vm.page_free_count", "vm.page_speculative_count",
+                           "vm.page_purgeable_count",
+                           "vm.page_pageable_external_count"};
+    bool anyRead = false;
+    for (int i = 0; i < 4; i++) {
+        uint32_t v = 0U;
+        size_t vLen = sizeof(v);
+        if (sysctlbyname(keys[i], &v, &vLen, NULL, 0) == 0) {
+            availPages += (uint64_t)v;
+            anyRead = true;
+        }
+    }
+    if (!anyRead) {
+        return 1000U;
+    }
+    uint64_t pageSize = (uint64_t)getPageSize();
+    uint64_t availBytes = availPages * pageSize;
+    return mcRatioPermille(availBytes, (uint64_t)total);
+#elif defined(_WIN32)
+    (void)heap;
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0ULL) {
+        return mcRatioPermille(st.ullAvailPhys, st.ullTotalPhys);
+    }
+    return 1000U;
+#else
+    (void)heap;
+    (void)mcRatioPermille;
+    return 1000U;
+#endif
+}
+
+uint32_t HelixMemoryControl_QueryFreeHostMemPermille(HelixHeap *heap) {
+    if (heap == NULL) {
+        return 1000U;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint64_t nowNs = Time_current_nanos();
+    uint64_t lastNs =
+        atomic_load_explicit(&mc->lastHostMemProbeNs, memory_order_acquire);
+    if (lastNs != 0ULL && nowNs >= lastNs && (nowNs - lastNs) < 50000000ULL) {
+        return atomic_load_explicit(&mc->freeHostMemPermille,
+                                    memory_order_relaxed);
+    }
+    uint32_t pm = mcReadHostFreeMemPermille(heap);
+    atomic_store_explicit(&mc->freeHostMemPermille, pm, memory_order_relaxed);
+    atomic_store_explicit(&mc->lastHostMemProbeNs, nowNs, memory_order_release);
+    return pm;
+}
+
+// =============================================================================
+// Closed-Loop Controller Updates (Post-GC Cycle & Idle Tick)
+// =============================================================================
+void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
+                                     uint64_t cycleStartNs, uint64_t cycleEndNs,
+                                     uint32_t reclaimedRegions) {
+    if (heap == NULL || HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint32_t nextEwma =
+        atomic_load_explicit(&mc->gcCpuIntensityPermille, memory_order_acquire);
+    if (!atomic_exchange_explicit(&mc->controlMetricsBusy, true,
+                                  memory_order_acq_rel)) {
+        uint64_t prevWallNs =
+            atomic_load_explicit(&mc->lastControlWallNs, memory_order_relaxed);
+        uint64_t curCpuNs =
+            atomic_load_explicit(&mc->gcCpuTimeNs, memory_order_acquire);
+        uint64_t prevCpuNs =
+            atomic_load_explicit(&mc->lastControlGcCpuNs, memory_order_relaxed);
+        // Drop out-of-order concurrent cycle completion timestamps rather than
+        // synthesizing a tiny denominator that saturates GC intensity to 100%.
+        if (cycleEndNs > prevWallNs) {
+            atomic_store_explicit(&mc->lastControlWallNs, cycleEndNs,
+                                  memory_order_relaxed);
+            if (curCpuNs > prevCpuNs) {
+                atomic_store_explicit(&mc->lastControlGcCpuNs, curCpuNs,
+                                      memory_order_relaxed);
+            }
+            uint64_t deltaWallNs = cycleEndNs - prevWallNs;
+            uint64_t cycleWallNs = (cycleEndNs > cycleStartNs)
+                                       ? (cycleEndNs - cycleStartNs)
+                                       : 100000ULL;
+            if (deltaWallNs < cycleWallNs) {
+                deltaWallNs = cycleWallNs;
+            }
+            // Use measured worker+coordinator CLOCK_THREAD_CPUTIME_ID; only
+            // fall back to cycle wall time if the platform thread CPU clock is
+            // unavailable (`curCpuNs == 0`).
+            uint64_t deltaCpuNs =
+                (curCpuNs > 0ULL)
+                    ? ((curCpuNs > prevCpuNs) ? (curCpuNs - prevCpuNs) : 0ULL)
+                    : cycleWallNs;
+
+            // Scale wall-clock denominator by active mutator thread count
+            // (clamped to [1, chasingGcThreads]) so a 1-thread CLI sees its
+            // true GC wall fraction while an N-thread server sees its true
+            // fraction of process CPU time.
+            size_t mutCount = atomic_load_explicit(&heap->lastStwMutatorCount,
+                                                   memory_order_relaxed);
+            uint64_t effMutators = mutCount > 0U ? (uint64_t)mutCount : 1ULL;
+            int maxProcs =
+                heap->chasingGcThreads > 0 ? heap->chasingGcThreads : 1;
+            if (effMutators > (uint64_t)maxProcs) {
+                effMutators = (uint64_t)maxProcs;
+            }
+            uint64_t denomNs = (deltaWallNs > (UINT64_MAX / effMutators))
+                                   ? UINT64_MAX
+                                   : (deltaWallNs * effMutators);
+            uint64_t instPm64 = (deltaCpuNs > (UINT64_MAX / 1000ULL))
+                                    ? 1000ULL
+                                    : ((deltaCpuNs * 1000ULL) /
+                                       (denomNs > 0ULL ? denomNs : 1ULL));
+            if (instPm64 > 1000ULL) {
+                instPm64 = 1000ULL;
+            }
+            uint32_t prevEwma = atomic_load_explicit(
+                &mc->gcCpuIntensityPermille, memory_order_relaxed);
+            nextEwma =
+                (prevEwma == 0U)
+                    ? (uint32_t)instPm64
+                    : (uint32_t)(((uint64_t)prevEwma * 3ULL + instPm64) >> 2);
+            atomic_store_explicit(&mc->gcCpuIntensityPermille, nextEwma,
+                                  memory_order_release);
+        }
+        atomic_store_explicit(&mc->controlMetricsBusy, false,
+                              memory_order_release);
+    }
+
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t minR = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+    uint32_t usedR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    if (usedR > committed) {
+        usedR = committed;
+    }
+    uint32_t freeHostPm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+    if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        atomic_fetch_add_explicit(&mc->goodNeighborBackoffs, 1ULL,
+                                  memory_order_relaxed);
+    }
+
+    uint64_t peakUsed64 = (uint64_t)usedR + (uint64_t)reclaimedRegions;
+    uint32_t peakUsed =
+        peakUsed64 > (uint64_t)committed ? committed : (uint32_t)peakUsed64;
+    HelixSoftMaxInput sIn = {
+        .committed = committed,
+        .curSoftMax = 0U,
+        .minRegions = minR,
+        .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc),
+        .maxRegions = heap->maxRegions,
+        .usedRegions = usedR,
+        .peakUsedRegions = peakUsed,
+        .gcIntensityPermille = nextEwma,
+        .targetIntensityPermille =
+            HelixMemoryControl_TargetIntensityPermille(mc),
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                  memory_order_relaxed),
+        .regionSize = heap->regionSize,
+        .freeHostMemPermille = freeHostPm,
+        .isOldGc = isOldGc ? 1U : 0U,
+        .isIdleTick = 0U,
+    };
+    uint32_t curSoftMax =
+        atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
+    uint32_t nextSoftMax = curSoftMax;
+    for (;;) {
+        sIn.curSoftMax = curSoftMax;
+        sIn.softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc);
+        nextSoftMax = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        if (nextSoftMax == curSoftMax) {
+            break;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &mc->softMaxRegions, &curSoftMax, nextSoftMax,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+
+    // Proactively expand committed regions right outside STW on Young GC ONLY
+    // when this cycle actively raised softMaxRegions above both curSoftMax and
+    // committed (Old GC already handles post-mark headroom growth inside
+    // `helix_updateOldTriggerAfterMajorGC` with 2.56x -> 1.5x convergence),
+    // strictly capped at 256 MiB per step so regionLock never stalls mutators.
+    if (!isOldGc && nextSoftMax > curSoftMax && nextSoftMax > committed &&
+        freeHostPm >= HELIX_GOOD_NEIGHBOR_FREE_PERMILLE &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
+        !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
+        uint32_t add = nextSoftMax - committed;
+        uint64_t maxStep64 = (uint64_t)HELIX_STARTUP_BURST_CAP_BYTES /
+                             (uint64_t)heap->regionSize;
+        uint32_t maxStep =
+            maxStep64 > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)maxStep64;
+        if (maxStep < 4U) {
+            maxStep = 4U;
+        }
+        if (add > maxStep) {
+            add = maxStep;
+        }
+        if (add > 0U) {
+            (void)HelixHeap_TryGrow(heap, add);
+        }
+    }
+}
+
+void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
+    if (heap == NULL || HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t minR = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+    uint32_t usedR =
+        atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
+        atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
+    if (usedR > committed) {
+        usedR = committed;
+    }
+    uint32_t freeHostPm = HelixMemoryControl_QueryFreeHostMemPermille(heap);
+
+    HelixSoftMaxInput sIn = {
+        .committed = committed,
+        .curSoftMax = 0U,
+        .minRegions = minR,
+        .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc),
+        .maxRegions = heap->maxRegions,
+        .usedRegions = usedR,
+        .peakUsedRegions = usedR,
+        .gcIntensityPermille = atomic_load_explicit(&mc->gcCpuIntensityPermille,
+                                                    memory_order_relaxed),
+        .targetIntensityPermille =
+            HelixMemoryControl_TargetIntensityPermille(mc),
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngAllocRateBps = 0ULL,
+        .regionSize = heap->regionSize,
+        .freeHostMemPermille = freeHostPm,
+        .isOldGc = 0U,
+        .isIdleTick = 1U,
+    };
+    uint32_t curSoftMax =
+        atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
+    uint32_t nextSoftMax = curSoftMax;
+    for (;;) {
+        sIn.curSoftMax = curSoftMax;
+        sIn.softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc);
+        nextSoftMax = HelixMemoryControl_ComputeNextSoftMaxRegions(&sIn);
+        if (nextSoftMax == curSoftMax) {
+            break;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &mc->softMaxRegions, &curSoftMax, nextSoftMax,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+
+    if (committed > nextSoftMax &&
+        !atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
+        !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) &&
+        !atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire) &&
+        atomic_load_explicit(&heap->oldPreclearLimit, memory_order_acquire) ==
+            0U) {
+        HelixHeap_TryShrinkTail(heap);
+    }
+}
+
+// =============================================================================
+// Lazy Background Pre-Touch + Bounded Linux 6.1+ MADV_COLLAPSE
+// =============================================================================
+#if defined(__linux__) && defined(MADV_COLLAPSE)
+static _Atomic(int) helixMadvCollapseSupported = 0; // 0=unknown, 1=ok, -1=no
+#endif
+
+static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
+                                     size_t len) {
+#if defined(__linux__) && defined(MADV_COLLAPSE)
+    if ((!heap->thpEnabled && !heap->thpCoalesceEnabled) ||
+        len < HELIX_THP_PAGE_SIZE ||
+        (base & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
+        return;
+    }
+    int st =
+        atomic_load_explicit(&helixMadvCollapseSupported, memory_order_relaxed);
+    if (st < 0) {
+        return;
+    }
+    size_t thpLen = len & ~(HELIX_THP_PAGE_SIZE - 1U);
+    int savedErrno = errno;
+    for (uint32_t attempt = 0U; attempt < HELIX_MADV_COLLAPSE_MAX_ATTEMPTS;
+         attempt++) {
+        if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) ||
+            atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_relaxed)) {
+            HelixSynchronizer_YieldIfStopPending();
+            break;
+        }
+        atomic_fetch_add_explicit(&heap->memCtrl.madvCollapseAttempts, 1ULL,
+                                  memory_order_relaxed);
+        int rc = madvise((void *)base, thpLen, MADV_COLLAPSE);
+        if (rc == 0) {
+            if (st == 0) {
+                atomic_store_explicit(&helixMadvCollapseSupported, 1,
+                                      memory_order_relaxed);
+            }
+            atomic_fetch_add_explicit(&heap->memCtrl.madvCollapseSuccesses,
+                                      1ULL, memory_order_relaxed);
+            errno = savedErrno;
+            return;
+        }
+        if (errno == EINVAL || errno == ENOSYS) {
+            atomic_store_explicit(&helixMadvCollapseSupported, -1,
+                                  memory_order_relaxed);
+            break;
+        }
+        if (errno != EAGAIN) {
+            break;
+        }
+    }
+    errno = savedErrno;
+#else
+    (void)heap;
+    (void)base;
+    (void)len;
+#endif
+}
+
+uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
+                                         uint32_t maxRegionsPerStep) {
+    if (heap == NULL || !heap->initialized ||
+        !HelixMemoryControl_IsPretouchEnabled(&heap->memCtrl) ||
+        HelixMemoryControl_IsEpsilon(&heap->memCtrl) ||
+        maxRegionsPerStep == 0U) {
+        return 0U;
+    }
+    if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) ||
+        atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire) ||
+        atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                             memory_order_relaxed)) {
+        return 0U;
+    }
+    if (!HelixMemoryControl_HasPendingPretouch(&heap->memCtrl)) {
+        return 0U;
+    }
+    if (HelixMemoryControl_QueryFreeHostMemPermille(heap) <
+        HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
+        return 0U;
+    }
+
+    // Keep a bounded sliding lookahead window (<= 16 MiB, clamped to [2, 8]
+    // regions) strictly over newly grown FREE/CLEAN regions queued under
+    // `regionLock` by `tryGrowLocked` so elastic growth faults pages lazily
+    // during idle windows without stealing CPU or VM locks from fixed-cap hot
+    // servers.
+    uint32_t windowR = (uint32_t)(((size_t)16U << 20) >> heap->regionShift);
+    if (windowR < 2U) {
+        windowR = 2U;
+    }
+    if (windowR > 8U) {
+        windowR = 8U;
+    }
+    if (maxRegionsPerStep > windowR) {
+        maxRegionsPerStep = windowR;
+    }
+
+    uint32_t minSafeFree = HelixHeap_EffectiveMutatorMinFree(heap) + 6U;
+    uint32_t batch[8];
+    uint32_t batchCount = 0U;
+
+    mutex_lock(&heap->regionLock);
+    uint32_t committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    uint64_t packedRange = atomic_load_explicit(
+        &heap->memCtrl.pretouchPendingRange, memory_order_relaxed);
+    uint32_t pendStart = HelixMemoryControl_PretouchRangeStart(packedRange);
+    uint32_t pendEnd = HelixMemoryControl_PretouchRangeEnd(packedRange);
+    if (pendEnd > committed) {
+        pendEnd = committed;
+    }
+    if (pendStart >= pendEnd) {
+        atomic_store_explicit(
+            &heap->memCtrl.pretouchPendingRange,
+            HelixMemoryControl_PackPretouchRange(committed, committed),
+            memory_order_release);
+        mutex_unlock(&heap->regionLock);
+        return 0U;
+    }
+    uint32_t nextPendStart = pendStart;
+    uint32_t freeNow =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+    if (freeNow > minSafeFree) {
+        for (uint32_t id = pendStart;
+             id < pendEnd && batchCount < maxRegionsPerStep &&
+             (freeNow - batchCount) > minSafeFree;
+             id++) {
+            nextPendStart = id + 1U;
+            uint32_t w = id >> 6;
+            uint64_t bitMask = 1ULL << (id & 63U);
+            if ((heap->freeColdBitmap[w] & bitMask) == 0ULL) {
+                continue;
+            }
+            HelixRegion *r = &heap->regions[id];
+            if (r->decayState != HELIX_REGION_DECAY_CLEAN ||
+                HelixRegion_HasFlagRelaxed(r, HELIX_REGION_FLAG_PRETOUCHED)) {
+                continue;
+            }
+            uintptr_t base =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+            if (atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed) >
+                base) {
+                continue;
+            }
+            heap->freeColdBitmap[w] &= ~bitMask;
+            atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
+                                  memory_order_release);
+            batch[batchCount++] = id;
+        }
+        if (batchCount > 0U) {
+            atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
+                                      memory_order_relaxed);
+        }
+        atomic_store_explicit(
+            &heap->memCtrl.pretouchPendingRange,
+            HelixMemoryControl_PackPretouchRange(nextPendStart, pendEnd),
+            memory_order_release);
+    }
+    mutex_unlock(&heap->regionLock);
+
+    if (batchCount == 0U) {
+        return 0U;
+    }
+
+    size_t pageSize = (size_t)getPageSize();
+    if (pageSize < 4096U) {
+        pageSize = 4096U;
+    }
+    uint32_t touchedCount = 0U;
+    for (uint32_t i = 0U; i < batchCount; i++) {
+        uint32_t id = batch[i];
+        HelixRegion *r = &heap->regions[id];
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+        uintptr_t end = base + heap->regionSize;
+        bool aborted = false;
+        uint32_t pagesInChunk = 0U;
+        for (uintptr_t p = base; p < end; p += pageSize) {
+            if (UNLIKELY((pagesInChunk & 3U) == 0U)) {
+                if (atomic_load_explicit(&heap->bgShutdown,
+                                         memory_order_acquire)) {
+                    aborted = true;
+                    break;
+                }
+                if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                         memory_order_relaxed)) {
+                    HelixSynchronizer_YieldForPendingStw();
+                    aborted = true;
+                    break;
+                }
+            }
+            // Writing 0 to byte 0 of each zero-filled anonymous page faults in
+            // physical backing while preserving `dirtyLimit == base` (all bytes
+            // remain 0).
+            volatile uint8_t *vp = (volatile uint8_t *)p;
+            *vp = 0U;
+            pagesInChunk++;
+        }
+        if (aborted) {
+            if (pagesInChunk > 0U) {
+                // Record that physical pages were partially faulted so decay /
+                // tail-shrink always issues madvise/VirtualAlloc for this
+                // region instead of early-returning on `dirtyLimit == base`.
+                HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+            }
+            break;
+        }
+        mcTryBoundedMadvCollapse(heap, base, heap->regionSize);
+        HelixRegion_SetFlag(r, HELIX_REGION_FLAG_PRETOUCHED);
+        touchedCount++;
+    }
+
+    if (touchedCount > 0U) {
+        atomic_fetch_add_explicit(&heap->memCtrl.pretouchedRegions,
+                                  (uint64_t)touchedCount, memory_order_relaxed);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Zero-coupling 2 MiB THP coalescing on Linux heaps with sub-2 MiB
+        // regions (`regionSize < 2 MiB`): when a full 2 MiB-aligned contiguous
+        // run of freshly pre-touched FREE regions completes cleanly, promote
+        // the exact 2 MiB block via MADV_HUGEPAGE + bounded MADV_COLLAPSE
+        // without adding any region-descriptor coupling.
+        if (heap->thpCoalesceEnabled &&
+            heap->regionSize < HELIX_THP_PAGE_SIZE) {
+            uint32_t stride =
+                (uint32_t)(HELIX_THP_PAGE_SIZE >> heap->regionShift);
+            if (stride >= 2U && touchedCount >= stride) {
+                uint32_t k = 0U;
+                while (k + stride <= touchedCount) {
+                    uint32_t startId = batch[k];
+                    if ((startId & (stride - 1U)) != 0U) {
+                        k++;
+                        continue;
+                    }
+                    bool contiguous = true;
+                    for (uint32_t j = 1U; j < stride; j++) {
+                        if (batch[k + j] != startId + j) {
+                            contiguous = false;
+                            k += j;
+                            break;
+                        }
+                    }
+                    if (contiguous) {
+                        uintptr_t blkBase = HelixRegion_Base(
+                            heap->heapBase, heap->regionShift, startId);
+                        if ((blkBase & (HELIX_THP_PAGE_SIZE - 1U)) == 0U) {
+                            int savedErrno = errno;
+                            (void)madvise((void *)blkBase, HELIX_THP_PAGE_SIZE,
+                                          MADV_HUGEPAGE);
+                            mcTryBoundedMadvCollapse(heap, blkBase,
+                                                     HELIX_THP_PAGE_SIZE);
+                            errno = savedErrno;
+                        }
+                        k += stride;
+                    }
+                }
+            }
+        }
+#endif
+    }
+
+    mutex_lock(&heap->regionLock);
+    uint32_t restoreCommitted =
+        atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+    uint32_t restoredCount = 0U;
+    for (uint32_t i = 0U; i < batchCount; i++) {
+        uint32_t id = batch[i];
+        // TryShrinkTail stops at the first non-FREE (including RECLAIMING)
+        // region, so every claimed batch ID must remain < committedRegions.
+        if (LIKELY(id < restoreCommitted)) {
+            HelixRegion *r = &heap->regions[id];
+            atomic_store_explicit(&r->state, HELIX_REGION_FREE,
+                                  memory_order_release);
+            helixFreeBitmapAddLocked(heap, id);
+            restoredCount++;
+        }
+    }
+    atomic_fetch_add_explicit(&heap->freeRegionCount, restoredCount,
+                              memory_order_release);
+    mutex_unlock(&heap->regionLock);
+    return touchedCount;
+}
+
+// =============================================================================
+// Runtime Setters (Tests & Dynamic Configuration)
+// =============================================================================
+void HelixMemoryControl_SetSoftMaxBytes(HelixHeap *heap, size_t softMaxBytes) {
+    if (heap == NULL || heap->regionSize == 0U) {
+        return;
+    }
+    HelixMemoryController *mc = &heap->memCtrl;
+    uint32_t minR = (uint32_t)(heap->minHeapSize >> heap->regionShift);
+    if (softMaxBytes == 0U) {
+        atomic_store_explicit(&mc->softMaxExplicit, false,
+                              memory_order_release);
+        atomic_store_explicit(&mc->softMaxCeilingRegions, heap->maxRegions,
+                              memory_order_release);
+        atomic_store_explicit(&mc->softMaxOldRetryMinRegions, 0U,
+                              memory_order_release);
+        atomic_store_explicit(&mc->lastSoftMaxOldGcCount, UINT64_MAX,
+                              memory_order_release);
+        return;
+    }
+    if (softMaxBytes < heap->minHeapSize) {
+        softMaxBytes = heap->minHeapSize;
+    }
+    if (softMaxBytes > heap->maxHeapSize) {
+        softMaxBytes = heap->maxHeapSize;
+    }
+    size_t softR64 = softMaxBytes >> heap->regionShift;
+    if (softR64 < (size_t)minR) {
+        softR64 = (size_t)minR;
+    }
+    if (softR64 > (size_t)heap->maxRegions) {
+        softR64 = (size_t)heap->maxRegions;
+    }
+    uint32_t softR = (uint32_t)softR64;
+    atomic_store_explicit(&mc->softMaxCeilingRegions, softR,
+                          memory_order_release);
+    atomic_store_explicit(&mc->softMaxOldRetryMinRegions, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&mc->lastSoftMaxOldGcCount, UINT64_MAX,
+                          memory_order_release);
+    atomic_store_explicit(&mc->softMaxExplicit, true, memory_order_release);
+    uint32_t cur =
+        atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
+    while (cur > softR) {
+        if (atomic_compare_exchange_weak_explicit(&mc->softMaxRegions, &cur,
+                                                  softR, memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
+void HelixMemoryControl_SetIntensityPct(HelixHeap *heap,
+                                        uint32_t intensityPct) {
+    if (heap == NULL) {
+        return;
+    }
+    if (intensityPct < HELIX_MIN_GC_INTENSITY_PCT) {
+        intensityPct = HELIX_MIN_GC_INTENSITY_PCT;
+    }
+    if (intensityPct > HELIX_MAX_GC_INTENSITY_PCT) {
+        intensityPct = HELIX_MAX_GC_INTENSITY_PCT;
+    }
+    atomic_store_explicit(&heap->memCtrl.targetIntensityPermille,
+                          intensityPct * 10U, memory_order_release);
+}
+
+void HelixMemoryControl_SetMaxYoungBytes(HelixHeap *heap,
+                                         size_t maxYoungBytes) {
+    if (heap == NULL) {
+        return;
+    }
+    atomic_store_explicit(&heap->memCtrl.explicitMaxYoungBytes, maxYoungBytes,
+                          memory_order_release);
+}
+
+void HelixMemoryControl_SetEpsilonMode(HelixHeap *heap, bool enabled) {
+    if (heap == NULL) {
+        return;
+    }
+    atomic_store_explicit(&heap->memCtrl.epsilonMode, enabled,
+                          memory_order_release);
+    if (enabled) {
+        atomic_store_explicit(&heap->memCtrl.pretouchEnabled, false,
+                              memory_order_release);
+    }
+}
+
+void HelixMemoryControl_SetPretouchEnabled(HelixHeap *heap, bool enabled) {
+    if (heap == NULL) {
+        return;
+    }
+    bool allow = enabled && !HelixMemoryControl_IsEpsilon(&heap->memCtrl);
+    atomic_store_explicit(&heap->memCtrl.pretouchEnabled, allow,
+                          memory_order_release);
+}
+
+#endif // !HELIX_MEMORY_CONTROL_PURE_ONLY
+
+#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

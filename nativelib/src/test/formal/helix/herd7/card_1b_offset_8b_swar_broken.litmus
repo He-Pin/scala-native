@@ -1,0 +1,17 @@
+AArch64 card_1b_offset_8b_swar_broken
+(* Helix GC Mixed-Size ARMv8 Gate A Negative Self-Test (Byte-Offset +3):
+ * Drops STLR/LDAR release-acquire handoff between 1-byte STRB at [card,#3] and
+ * wide 8-byte SWAR LDR X at [card]. herd7 mixed-size MUST observe `1:X4=1 /\
+ * 1:X2=0` (Sometimes). *)
+{
+  uint64_t card=0;
+  uint64_t swapped=0;
+  0:X1=card; 0:X3=swapped;
+  1:X1=card; 1:X3=swapped;
+}
+ P0               | P1           ;
+ MOV W0,#1        | LDR X4,[X3]  ;
+ STRB W0,[X1,#3]  | LDR X2,[X1]  ;
+ MOV X4,#1        |              ;
+ STR X4,[X3]      |              ;
+exists (1:X4=1 /\ 1:X2=0)

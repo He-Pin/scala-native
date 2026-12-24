@@ -1,0 +1,686 @@
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+
+#include "HelixPolicy.h"
+#ifndef HELIX_POLICY_NO_GROUPING
+#include "HelixGrouping.h"
+#include <stdlib.h>
+#include <string.h>
+#endif
+
+size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count) {
+    const size_t vals[7] = {
+        sizeof(HelixYoungTriggerInput), sizeof(HelixYoungBudgetInput),
+        sizeof(HelixYoungBudgetOutput), sizeof(HelixOldTriggerInput),
+        sizeof(HelixTenuringInput),     (size_t)HELIX_MAX_PROMOTION_AGE,
+        (size_t)HELIX_MAX_GROUPS,
+    };
+    if (outSizes != NULL) {
+        size_t n = count < 7U ? count : 7U;
+        for (size_t i = 0U; i < n; i++) {
+            outSizes[i] = vals[i];
+        }
+    }
+    return 7U;
+}
+
+uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
+                                                uint32_t maxRegions) {
+    if (committed < maxRegions) {
+        return HELIX_MIN_FREE_RESERVE_REGIONS;
+    }
+    uint32_t scaled = committed >> 4; // 6.25%
+    return scaled > HELIX_MIN_FREE_RESERVE_REGIONS
+               ? scaled
+               : HELIX_MIN_FREE_RESERVE_REGIONS;
+}
+
+uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
+                                       size_t configuredRegionSize) {
+    size_t targetBytes;
+    if (configuredRegionSize > 0U) {
+        targetBytes = configuredRegionSize;
+    } else {
+        size_t avgHeapBytes = (minHeapBytes >> 1) + (maxHeapBytes >> 1);
+        targetBytes = avgHeapBytes >> HELIX_TARGET_REGION_COUNT_SHIFT;
+        size_t initialCap = minHeapBytes >> HELIX_MIN_INITIAL_REGIONS_SHIFT;
+        if (initialCap > 0U && targetBytes > initialCap) {
+            targetBytes = initialCap;
+        }
+        // Compact <= 16 MB heaps use 128 KB regions (128 regions at 16 MB,
+        // 32-64 regions at 4-8 MB) to halve pin & grouping quantization waste;
+        // >= 32 MB heaps keep >= 256 KB regions to minimize region-loop work.
+        if (maxHeapBytes > ((size_t)16U << 20) &&
+            targetBytes < ((size_t)256U << 10)) {
+            targetBytes = ((size_t)256U << 10);
+        }
+        // >= 16 GiB elastic server heaps (minHeap >= 128 MiB) enforce an
+        // 8,192-region ceiling floor (`maxHeapBytes >> 13`: >= 2 MiB @ 16G,
+        // >= 4 MiB @ 32G, >= 8 MiB @ 64G, >= 16 MiB @ 128G, capped at 128 MiB)
+        // so server workloads retain 2 MiB+ THP-aligned regions and <= 8,192
+        // STW region walks, while small-initial CLIs (32-64 MiB on large-RAM
+        // hosts) preserve >= 64 initial regions with zero quantization waste.
+        if ((maxHeapBytes >> 30) >= 16U &&
+            minHeapBytes >= ((size_t)128U << 20)) {
+            size_t largeFloor = maxHeapBytes >> 13;
+            if (targetBytes < largeFloor) {
+                targetBytes = largeFloor;
+            }
+        }
+    }
+
+    uint32_t shift = HELIX_MIN_REGION_SHIFT;
+    while (shift < HELIX_MAX_REGION_SHIFT &&
+           ((size_t)1U << shift) < targetBytes) {
+        shift++;
+    }
+
+    // Ensure maxRegions fits within 16-bit CRDT region IDs (up to 8 TB at
+    // 128 MB regions; larger heaps gracefully overflow CRDT to -1).
+    while (shift < HELIX_MAX_REGION_SHIFT &&
+           (maxHeapBytes >> shift) > HELIX_CRDT_MAX_REGIONS) {
+        shift++;
+    }
+    return shift;
+}
+
+bool HelixPolicy_HasUsableRecycledGapHeadroom(size_t recycledGapBytes,
+                                              size_t tlabMinRefillSize,
+                                              uint32_t recycledGapMisses) {
+    return recycledGapBytes >= tlabMinRefillSize && recycledGapMisses < 4U;
+}
+
+bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
+    if (in == NULL || in->committed == 0U || in->youngR == 0U ||
+        in->regionSize == 0U) {
+        return false;
+    }
+    if (in->hasUsableRecycledGaps != 0U) {
+        return false;
+    }
+    if (in->youngTriggerExplicit != 0U) {
+        return ((double)in->youngR / (double)in->committed) >=
+               in->youngTriggerRatio;
+    }
+    uint32_t reserveR =
+        HelixPolicy_MinFreeReserveForCommitted(in->committed, in->maxRegions);
+    uint32_t effectiveMaxR =
+        (in->softMaxCeiling > 0U && in->softMaxCeiling < in->maxRegions)
+            ? in->softMaxCeiling
+            : in->maxRegions;
+    uint64_t growthThresh = ((uint64_t)effectiveMaxR * 3ULL) / 4ULL;
+    bool hasGrowthHeadroom = (uint64_t)in->committed < growthThresh;
+    uint32_t evacuableYoungR =
+        in->youngR > in->pinnedYoung ? (in->youngR - in->pinnedYoung) : 0U;
+    if (in->stressEvacEnabled != 0U && evacuableYoungR >= 2U) {
+        return true;
+    }
+    uint64_t reserveLimit = (uint64_t)reserveR + 2ULL;
+    if ((uint64_t)in->freeR <= reserveLimit) {
+        if (evacuableYoungR > 0U) {
+            return true;
+        }
+        return in->consecutiveYoungSkips == 0U && !hasGrowthHeadroom &&
+               in->oldGcActive == 0U;
+    }
+
+    uint64_t availR64 = (uint64_t)in->youngR + (uint64_t)in->freeR;
+    if (in->youngGcCount == 0ULL) {
+        if (in->pinnedYoung > 0U && evacuableYoungR < 4U) {
+            return false;
+        }
+        double initRatio =
+            hasGrowthHeadroom ? in->maxYoungRatio : in->youngTriggerRatio;
+        return availR64 > 0ULL &&
+               ((double)in->youngR / (double)availR64) >= initRatio;
+    }
+    if (evacuableYoungR < 4U) {
+        return false;
+    }
+
+    uint32_t nurseryCapR = UINT32_MAX;
+    if (in->maxYoungCapRegions > 0U) {
+        nurseryCapR = in->maxYoungCapRegions < 8U ? 8U : in->maxYoungCapRegions;
+    } else if (in->maxYoungRatioExplicit == 0U && in->regionShift < 63U) {
+        size_t capBytes = (in->heapMaxBytes > ((size_t)32U << 30))
+                              ? ((size_t)8U << 30)
+                              : ((in->heapMaxBytes > ((size_t)16U << 30))
+                                     ? ((size_t)4U << 30)
+                                     : ((size_t)2U << 30));
+        size_t capR64 = capBytes >> in->regionShift;
+        if (capR64 >= 8U && capR64 <= (size_t)UINT32_MAX) {
+            nurseryCapR = (uint32_t)capR64;
+        }
+    }
+
+    if (hasGrowthHeadroom) {
+        double rawTarget = (double)availR64 * in->maxYoungRatio;
+        uint32_t targetYoungR =
+            !(rawTarget > 0.0)
+                ? 0U
+                : (rawTarget >= (double)UINT32_MAX ? UINT32_MAX
+                                                   : (uint32_t)rawTarget);
+        if ((uint64_t)in->committed < (uint64_t)in->minRegions * 4ULL) {
+            double rawWarm = (double)in->committed * in->maxYoungRatio;
+            uint32_t warmTarget =
+                !(rawWarm > 0.0)
+                    ? 0U
+                    : (rawWarm >= (double)UINT32_MAX ? UINT32_MAX
+                                                     : (uint32_t)rawWarm);
+            if (warmTarget > targetYoungR) {
+                targetYoungR = warmTarget;
+            }
+        }
+        if (targetYoungR > nurseryCapR) {
+            targetYoungR = nurseryCapR;
+        }
+        if (targetYoungR < 8U) {
+            targetYoungR = 8U;
+        }
+        return evacuableYoungR >= targetYoungR;
+    }
+
+    double ewmaSurv = (double)in->youngSurvivalPermille / 1000.0;
+    double peakSurv = (double)in->youngSurvivalPeakPermille / 1000.0;
+    double rawSurv = ewmaSurv > peakSurv ? ewmaSurv : peakSurv;
+
+    uint64_t evacAvailR64 = (uint64_t)evacuableYoungR + (uint64_t)in->freeR;
+    double rawMinYoung = (double)evacAvailR64 * in->minYoungRatio;
+    uint32_t minYoungR =
+        !(rawMinYoung > 0.0)
+            ? 0U
+            : (rawMinYoung >= (double)UINT32_MAX ? UINT32_MAX
+                                                 : (uint32_t)rawMinYoung);
+    uint32_t minCapR = nurseryCapR >> 1;
+    if (minCapR >= 4U && minYoungR > minCapR) {
+        minYoungR = minCapR;
+    }
+    if (minYoungR < 4U) {
+        minYoungR = 4U;
+    }
+    if (evacuableYoungR < minYoungR) {
+        return false;
+    }
+    bool ephemeralSteady = (ewmaSurv < 0.20 && peakSurv < 0.35);
+    double rawMaxYoung = (double)evacAvailR64 * in->maxYoungRatio;
+    uint32_t maxYoungR =
+        !(rawMaxYoung > 0.0)
+            ? 0U
+            : (rawMaxYoung >= (double)UINT32_MAX ? UINT32_MAX
+                                                 : (uint32_t)rawMaxYoung);
+    if (maxYoungR > nurseryCapR) {
+        maxYoungR = nurseryCapR;
+    }
+    if (maxYoungR < 8U) {
+        maxYoungR = 8U;
+    }
+    if (evacuableYoungR >= maxYoungR) {
+        return true;
+    }
+
+    double spikeFactor = rawSurv >= 0.35 ? 1.25 : 2.0;
+    double estSurv = rawSurv * spikeFactor;
+    if (!hasGrowthHeadroom && in->maxYoungRatioExplicit == 0U &&
+        in->committed <= 2048U && in->youngGcCount <= 3ULL && rawSurv >= 0.05 &&
+        estSurv < 0.45) {
+        estSurv = 0.45;
+    }
+    if (estSurv < 0.05) {
+        estSurv = 0.05;
+    }
+    if (estSurv > 1.0) {
+        estSurv = 1.0;
+    }
+
+    double regSize = (double)in->regionSize;
+    double youngBytes = (double)evacuableYoungR * regSize;
+    double availBytes = (double)evacAvailR64 * regSize;
+    double totalFreeBytes = (double)in->freeR * regSize;
+    double usableFreeBytes =
+        in->freeR > reserveR ? (double)(in->freeR - reserveR) * regSize : 0.0;
+
+    double estToSpace = youngBytes * estSurv;
+    if (estToSpace < regSize) {
+        estToSpace = regSize;
+    }
+
+    uint64_t estGcNs = in->estimatedYoungGcNs;
+    if (!ephemeralSteady && in->maxRecentYoungGcNs > estGcNs) {
+        estGcNs = in->maxRecentYoungGcNs;
+    }
+    double mutatorCapFrac = ephemeralSteady ? 0.25 : 0.40;
+    double estMutatorAlloc =
+        (double)in->youngAllocRateBps * ((double)estGcNs / 1e9) * 1.5;
+    if (estMutatorAlloc > availBytes * mutatorCapFrac) {
+        estMutatorAlloc = availBytes * mutatorCapFrac;
+    }
+
+    double minHeadroom = availBytes * 0.12;
+    if (minHeadroom < 2.0 * regSize) {
+        minHeadroom = 2.0 * regSize;
+    }
+    double neededHeadroom =
+        estMutatorAlloc > minHeadroom ? estMutatorAlloc : minHeadroom;
+
+    return (neededHeadroom >= usableFreeBytes) ||
+           ((estToSpace + neededHeadroom) >= totalFreeBytes);
+}
+
+void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
+                                        HelixYoungBudgetOutput *out) {
+    uint64_t totalFreeHeadroom64 =
+        (uint64_t)in->freeNow + (uint64_t)in->growableR;
+    uint32_t totalFreeHeadroom = totalFreeHeadroom64 > (uint64_t)UINT32_MAX
+                                     ? UINT32_MAX
+                                     : (uint32_t)totalFreeHeadroom64;
+    if (totalFreeHeadroom == 0U) {
+        out->maxYoungCSet = 0U;
+        out->estSurv = 1.0;
+        out->toSpaceBudgetCap = 0U;
+        return;
+    }
+    if (totalFreeHeadroom >= in->committed) {
+        double estFast = (double)in->youngSurvivalPermille / 1000.0;
+        double minFastFloor = (in->youngGcCount == 0ULL) ? 0.55 : 0.15;
+        if (estFast < minFastFloor) {
+            estFast = minFastFloor;
+        }
+        if (estFast > 1.0) {
+            estFast = 1.0;
+        }
+        out->maxYoungCSet = UINT32_MAX;
+        out->estSurv = estFast;
+        out->toSpaceBudgetCap = totalFreeHeadroom;
+        return;
+    }
+
+    double ewmaSurv = (double)in->youngSurvivalPermille / 1000.0;
+    double peakSurv = (double)in->youngSurvivalPeakPermille / 1000.0;
+    double estSurv = ewmaSurv * 1.5;
+    if (peakSurv > estSurv) {
+        estSurv = peakSurv;
+    }
+
+    double floorSurv;
+    if (in->youngGcCount == 0ULL) {
+        floorSurv = 0.55;
+    } else if (in->growableR == 0U && in->committed <= 512U &&
+               in->maxPromotionAge <= 2U && in->youngGcCount >= 4ULL &&
+               peakSurv < 0.25 && ewmaSurv < 0.15) {
+        floorSurv = 0.20;
+    } else if (in->growableR == 0U && in->committed <= 512U &&
+               in->maxPromotionAge <= 2U && in->youngGcCount >= 4ULL &&
+               peakSurv < 0.35) {
+        floorSurv = 0.35;
+    } else if (in->growableR == 0U && in->committed <= 2048U) {
+        floorSurv = 0.50;
+    } else if (in->growableR == 0U) {
+        floorSurv = 0.30;
+    } else {
+        floorSurv = 0.15;
+    }
+    if (estSurv < floorSurv) {
+        estSurv = floorSurv;
+    }
+    if (estSurv > 1.0) {
+        estSurv = 1.0;
+    }
+
+    uint32_t guaranteedToSpace =
+        totalFreeHeadroom < in->reserveR ? totalFreeHeadroom : in->reserveR;
+    uint32_t sharedHeadroom = totalFreeHeadroom > in->reserveR
+                                  ? (totalFreeHeadroom - in->reserveR)
+                                  : 0U;
+    uint32_t gcShare =
+        (in->growableR == 0U)
+            ? (uint32_t)(((uint64_t)sharedHeadroom * 2ULL) / 3ULL)
+            : (sharedHeadroom >> 1);
+    uint32_t toSpaceBudget = guaranteedToSpace + gcShare;
+
+    uint32_t plabSlack = 0U;
+    if (in->growableR == 0U && toSpaceBudget >= 8U) {
+        uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
+        uint64_t slack64 = (uint64_t)workers + 2ULL;
+        uint32_t maxSlack = toSpaceBudget >> 2;
+        plabSlack = slack64 > (uint64_t)maxSlack ? maxSlack : (uint32_t)slack64;
+    }
+    uint32_t usableToSpace =
+        toSpaceBudget > plabSlack ? (toSpaceBudget - plabSlack) : 0U;
+
+    double rawMaxCSet = (double)usableToSpace / estSurv;
+    uint32_t maxCSet = !(rawMaxCSet > 0.0) ? 0U
+                                           : (rawMaxCSet >= (double)UINT32_MAX
+                                                  ? UINT32_MAX
+                                                  : (uint32_t)rawMaxCSet);
+    uint32_t minCSet = totalFreeHeadroom >= 4U ? 4U : totalFreeHeadroom;
+    if (maxCSet < minCSet) {
+        maxCSet = minCSet;
+    }
+
+    out->maxYoungCSet = maxCSet;
+    out->estSurv = estSurv;
+    out->toSpaceBudgetCap = toSpaceBudget;
+}
+
+uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
+    const HelixYoungToSpaceReserveInput *in) {
+    if (in->growableR != 0U || in->toSpaceBudgetCap <= in->reserveR ||
+        in->csetCount == 0U) {
+        return 0U;
+    }
+    double ewmaSurvRes = (double)in->youngSurvivalPermille / 1000.0;
+    double peakSurvRes = (double)in->youngSurvivalPeakPermille / 1000.0;
+    double spikeFloor;
+    if (in->committed <= 512U && in->maxPromotionAge <= 2U &&
+        in->youngGcCount >= 4ULL && peakSurvRes < 0.25 && ewmaSurvRes < 0.15) {
+        spikeFloor = 0.24;
+    } else if (in->committed <= 512U && in->maxPromotionAge <= 2U &&
+               in->youngGcCount >= 4ULL && peakSurvRes < 0.35) {
+        spikeFloor = 0.40;
+    } else if (in->committed <= 2048U) {
+        spikeFloor = 0.55;
+    } else {
+        spikeFloor = 0.35;
+    }
+    double resSurv = in->estSurv > spikeFloor ? in->estSurv : spikeFloor;
+    if (resSurv > 1.0) {
+        resSurv = 1.0;
+    }
+    double exactNeed = (double)in->csetCount * resSurv;
+    uint64_t ceilNeed = exactNeed >= (double)UINT32_MAX ? (uint64_t)UINT32_MAX
+                                                        : (uint64_t)exactNeed;
+    if ((double)ceilNeed < exactNeed && ceilNeed < (uint64_t)UINT32_MAX) {
+        ceilNeed++;
+    }
+    uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
+    uint64_t neededReserve64 = ceilNeed + (uint64_t)workers + 2ULL;
+    if (neededReserve64 > (uint64_t)in->toSpaceBudgetCap) {
+        neededReserve64 = (uint64_t)in->toSpaceBudgetCap;
+    }
+    if (neededReserve64 > (uint64_t)in->freeNow) {
+        neededReserve64 = (uint64_t)in->freeNow;
+    }
+    uint32_t neededReserve = (uint32_t)neededReserve64;
+    return neededReserve > in->reserveR ? neededReserve : 0U;
+}
+
+uint32_t HelixPolicy_ComputeOldTriggerRegions(const HelixOldTriggerInput *in) {
+    if (in == NULL || in->committed == 0U || in->regionSize == 0U) {
+        return 1U;
+    }
+    double rawBase = (double)in->committed * in->oldTriggerRatio;
+    uint32_t baseTrigger = !(rawBase >= 1.0) ? 1U
+                                             : (rawBase >= (double)in->committed
+                                                    ? in->committed
+                                                    : (uint32_t)rawBase);
+    if (baseTrigger < 1U) {
+        baseTrigger = 1U;
+    }
+    uint32_t effectiveMaxR =
+        (in->softMaxCeiling > 0U && in->softMaxCeiling < in->maxRegions)
+            ? in->softMaxCeiling
+            : in->maxRegions;
+    uint64_t growthThresh = ((uint64_t)effectiveMaxR * 3ULL) / 4ULL;
+    if (in->completedOld == 0ULL && (uint64_t)in->committed < growthThresh) {
+        return baseTrigger;
+    }
+    double promoBps = (double)in->promotionRateBps;
+    double allocBps = (double)in->youngAllocRateBps;
+    double ewmaSurv = (double)in->youngSurvivalPermille / 1000.0;
+    if (ewmaSurv > 1.0) {
+        ewmaSurv = 1.0;
+    }
+    double predPromoBps =
+        (ewmaSurv >= 0.20) ? (allocBps * ewmaSurv * 0.35) : 0.0;
+    double effPromoBps = promoBps > predPromoBps ? promoBps : predPromoBps;
+
+    double estSec;
+    if (in->completedOld == 0ULL) {
+        double committedBytes = (double)in->committed * (double)in->regionSize;
+        estSec = committedBytes / (4.0 * 1024.0 * 1024.0 * 1024.0);
+        if (estSec < 0.002) {
+            estSec = 0.002;
+        }
+        if (estSec > 0.050) {
+            estSec = 0.050;
+        }
+    } else {
+        estSec = (double)in->estimatedOldGcNs / 1e9;
+    }
+    double leadBytes = effPromoBps * estSec * 1.5;
+    double rawLead = leadBytes / (double)in->regionSize;
+    uint32_t leadRegions =
+        !(rawLead > 0.0) ? 0U
+                         : (rawLead >= (double)baseTrigger ? baseTrigger
+                                                           : (uint32_t)rawLead);
+    if (leadRegions > baseTrigger / 3U) {
+        leadRegions = baseTrigger / 3U;
+    }
+    return baseTrigger > leadRegions ? (baseTrigger - leadRegions) : 1U;
+}
+
+uint32_t HelixPolicy_ComputeOldHysteresisFloor(uint32_t postCommitted,
+                                               uint32_t maxRegions,
+                                               uint32_t survivingOldR,
+                                               uint32_t baseDyn) {
+    if (survivingOldR < baseDyn) {
+        return 0U;
+    }
+    uint32_t headroom =
+        postCommitted > survivingOldR ? (postCommitted - survivingOldR) : 0U;
+    uint32_t step = headroom / 4U;
+    if (step < 2U) {
+        step = 2U;
+    }
+    uint64_t rawFloor = (uint64_t)survivingOldR + (uint64_t)step;
+    uint32_t hysteresisFloor =
+        rawFloor > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)rawFloor;
+    uint32_t reserveR =
+        HelixPolicy_MinFreeReserveForCommitted(postCommitted, maxRegions);
+    uint64_t reservePlus2 = (uint64_t)reserveR + 2ULL;
+    uint32_t maxCap = (uint64_t)postCommitted > reservePlus2
+                          ? (uint32_t)((uint64_t)postCommitted - reservePlus2)
+                          : postCommitted;
+    if (hysteresisFloor > maxCap) {
+        hysteresisFloor = maxCap;
+    }
+    return hysteresisFloor;
+}
+
+uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in) {
+    uint8_t maxPromo = in->maxPromotionAge;
+    if (maxPromo < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+        maxPromo = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+    }
+    if (maxPromo > (uint8_t)HELIX_MAX_PROMOTION_AGE) {
+        maxPromo = (uint8_t)HELIX_MAX_PROMOTION_AGE;
+    }
+    uint8_t minAge = (maxPromo < (uint8_t)HELIX_PROMOTION_AGE)
+                         ? maxPromo
+                         : (uint8_t)HELIX_PROMOTION_AGE;
+    if (minAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
+        minAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
+    }
+    uint8_t curThresh = in->curThreshold;
+    uint64_t cohortSurv = 0ULL;
+    for (uint8_t a = 2U; a <= (uint8_t)HELIX_MAX_PROMOTION_AGE; a++) {
+        uint64_t add = (uint64_t)in->unpinnedSurvAgeBytes[a];
+        cohortSurv =
+            (UINT64_MAX - cohortSurv < add) ? UINT64_MAX : (cohortSurv + add);
+    }
+    if (curThresh >= 2U) {
+        uint64_t add = (uint64_t)in->promotedBytes;
+        cohortSurv =
+            (UINT64_MAX - cohortSurv < add) ? UINT64_MAX : (cohortSurv + add);
+    }
+    // Overflow-free exact check for `cohortSurv * 100 >= csetSurvInputBytes *
+    // 75` (equivalent to `cohortSurv * 4 >= csetSurvInputBytes * 3`).
+    uint64_t csetIn = (uint64_t)in->csetSurvInputBytes;
+    uint64_t thresh75 =
+        (csetIn / 4ULL) * 3ULL + (((csetIn % 4ULL) * 3ULL + 3ULL) / 4ULL);
+    bool highCohortRetention =
+        in->partialYoungCSet == 0U && in->emergencyPinnedYoung == 0U &&
+        in->hadFallbackPromo == 0U &&
+        in->csetSurvInputBytes >= in->regionSize && cohortSurv >= thresh75;
+
+    uint8_t effMaxAge = maxPromo;
+    if ((in->committedEnd < 64U || in->youngSurvivalPermille >= 350ULL ||
+         highCohortRetention) &&
+        effMaxAge > minAge) {
+        effMaxAge = minAge;
+    }
+    if (effMaxAge < minAge) {
+        effMaxAge = minAge;
+    }
+
+    uint64_t nonOldBytes =
+        (uint64_t)in->nonOldRegions * (uint64_t)in->regionSize;
+    uint64_t targetSurvBytes = nonOldBytes / 4ULL;
+    if (in->nonOldRegions >= 16U &&
+        targetSurvBytes < 2ULL * (uint64_t)in->regionSize) {
+        targetSurvBytes = 2ULL * (uint64_t)in->regionSize;
+    }
+    uint64_t cumSurv = 0ULL;
+    uint8_t nextThresh = effMaxAge;
+    for (uint8_t a = 1U; a < effMaxAge; a++) {
+        uint64_t ageFootprint = (uint64_t)in->survAgeBytes[a];
+        if (in->committedEnd < 128U) {
+            uint64_t regFootprint =
+                (uint64_t)in->survAgeRegions[a] * (uint64_t)in->regionSize;
+            if (regFootprint > ageFootprint) {
+                ageFootprint = regFootprint;
+            }
+        }
+        cumSurv = (UINT64_MAX - cumSurv < ageFootprint)
+                      ? UINT64_MAX
+                      : (cumSurv + ageFootprint);
+        if (cumSurv > targetSurvBytes) {
+            nextThresh = a;
+            break;
+        }
+    }
+    if (curThresh < (uint8_t)HELIX_MAX_PROMOTION_AGE &&
+        nextThresh > (uint8_t)(curThresh + 1U)) {
+        nextThresh = (uint8_t)(curThresh + 1U);
+    }
+    if (nextThresh < minAge) {
+        nextThresh = minAge;
+    }
+    if (nextThresh > maxPromo) {
+        nextThresh = maxPromo;
+    }
+    return nextThresh;
+}
+
+#ifndef HELIX_POLICY_NO_GROUPING
+size_t HelixPolicy_EstimateGroupingFreeSpace(size_t regionSize,
+                                             uint32_t freeRegionCount,
+                                             double promotionRateBytesPerSec,
+                                             double estimatedGcTimeSec,
+                                             double youngRatio) {
+    HelixGroupingInput gIn;
+    memset(&gIn, 0, sizeof(gIn));
+    gIn.regionSize = regionSize;
+    gIn.freeRegionCount = freeRegionCount;
+    gIn.promotionRateBytesPerSec = promotionRateBytesPerSec;
+    gIn.estimatedGcTimeSec = estimatedGcTimeSec;
+    gIn.youngRatio = youngRatio;
+    return HelixGrouping_EstimateFreeSpace(&gIn);
+}
+
+uint32_t HelixPolicy_ConstructGroupsFlat(
+    uint32_t totalCommittedRegions, size_t regionSize, uint32_t freeRegionCount,
+    double promotionRateBytesPerSec, double estimatedGcTimeSec,
+    double liveThreshold, double youngRatio, uint32_t maxGroups,
+    const uint32_t *oldRegionIds, const size_t *oldLiveBytes,
+    const uint8_t *oldPinned, uint32_t oldCount, uint32_t *outGroupOffsets,
+    uint32_t outOffsetsCap, uint32_t *outGroupRegionIds, uint32_t outIdsCap,
+    size_t *outEstimatedFreeBytes, uint32_t *outTotalSelected) {
+    if (outEstimatedFreeBytes != NULL) {
+        *outEstimatedFreeBytes = 0U;
+    }
+    if (outTotalSelected != NULL) {
+        *outTotalSelected = 0U;
+    }
+    if (outGroupOffsets != NULL && outOffsetsCap > 0U) {
+        outGroupOffsets[0] = 0U;
+    }
+    if (totalCommittedRegions == 0U || regionSize == 0U || oldCount == 0U ||
+        oldCount > totalCommittedRegions || oldRegionIds == NULL ||
+        oldLiveBytes == NULL || oldPinned == NULL) {
+        return 0U;
+    }
+    if (maxGroups == 0U || maxGroups > HELIX_MAX_GROUPS) {
+        maxGroups = HELIX_MAX_GROUPS;
+    }
+    if (outGroupOffsets != NULL && outOffsetsCap < maxGroups + 1U) {
+        return 0U;
+    }
+
+    HelixRegion *regions =
+        (HelixRegion *)calloc(totalCommittedRegions, sizeof(HelixRegion));
+    if (regions == NULL) {
+        return 0U;
+    }
+    for (uint32_t k = 0U; k < oldCount; k++) {
+        HelixRegion *r = &regions[k];
+        r->id = k;
+        atomic_init(&r->state, HELIX_REGION_OLD);
+        atomic_init(&r->groupId, -1);
+        atomic_init(&r->liveBytes, oldLiveBytes[k]);
+        atomic_init(&r->tams, 0U);
+        atomic_init(&r->top, 0U);
+        atomic_init(&r->permanentPinCount, oldPinned[k] != 0U ? 1U : 0U);
+        atomic_init(&r->cyclePinned, 0U);
+    }
+
+    HelixGroupingInput gIn;
+    memset(&gIn, 0, sizeof(gIn));
+    gIn.regions = regions;
+    gIn.regionCount = totalCommittedRegions;
+    gIn.regionSize = regionSize;
+    gIn.freeRegionCount = freeRegionCount;
+    gIn.promotionRateBytesPerSec = promotionRateBytesPerSec;
+    gIn.estimatedGcTimeSec = estimatedGcTimeSec;
+    gIn.liveThreshold = liveThreshold;
+    gIn.youngRatio = youngRatio;
+    gIn.maxGroups = maxGroups;
+
+    HelixGroupPlan plan;
+    HelixGroupPlan_Init(&plan);
+    HelixGrouping_ConstructGroups(&gIn, &plan);
+
+    if (outEstimatedFreeBytes != NULL) {
+        *outEstimatedFreeBytes = plan.estimatedFreeBytes;
+    }
+    if (outTotalSelected != NULL) {
+        *outTotalSelected = plan.totalSelectedRegions;
+    }
+    uint32_t written = 0U;
+    uint32_t groupCount = plan.groupCount;
+    if (outGroupOffsets != NULL && groupCount >= outOffsetsCap) {
+        groupCount = outOffsetsCap > 0U ? (outOffsetsCap - 1U) : 0U;
+    }
+    for (uint32_t g = 0U; g < groupCount; g++) {
+        HelixGroup *grp = &plan.groups[g];
+        for (uint32_t j = 0U; j < grp->count; j++) {
+            uint32_t idx = grp->regionIds[j];
+            if (idx < oldCount) {
+                if (outGroupRegionIds == NULL) {
+                    written++;
+                } else if (written < outIdsCap) {
+                    outGroupRegionIds[written++] = oldRegionIds[idx];
+                }
+            }
+        }
+        if (outGroupOffsets != NULL && g + 1U < outOffsetsCap) {
+            outGroupOffsets[g + 1U] = written;
+        }
+    }
+    HelixGroupPlan_Destroy(&plan);
+    free(regions);
+    return groupCount;
+}
+#endif // !HELIX_POLICY_NO_GROUPING
+
+#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

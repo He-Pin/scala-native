@@ -17,7 +17,6 @@ extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #define SCALANATIVE_EXCEPTIONS_EXPORT
 #include "exceptions.h"
 #include <stddef.h>
-#include <stdint.h>
 #include <stdatomic.h>
 #include <pthread.h>
 

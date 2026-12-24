@@ -179,6 +179,7 @@ def run_grpc_trial(
     warmup_s: int,
     duration_s: int,
     max_stw_ms: float,
+    stw_exempt: bool = False,
 ) -> Dict[str, Any]:
     bin_path = find_bin("grpcHelix")
     if bin_path is None or not LOADGEN_BIN.exists():
@@ -267,7 +268,7 @@ def run_grpc_trial(
         failures.append(f"ERRORS({load_json.get('errors')})")
     if load_json.get("mismatches", 0) > 0:
         failures.append(f"MISMATCHES({load_json.get('mismatches')})")
-    if gc_stats["max_stw_ms"] > max_stw_ms:
+    if gc_stats["max_stw_ms"] > max_stw_ms and not stw_exempt:
         failures.append(f"MAX_STW({gc_stats['max_stw_ms']}ms>{max_stw_ms}ms)")
     if max_mb >= 64 and gc_stats["full_stw"] > 0:
         failures.append(f"UNJUSTIFIED_FULL_STW({gc_stats['full_stw']})")
@@ -297,6 +298,7 @@ def run_scalafmt_trial(
     expected_rc: Optional[int],
     expected_sha: Optional[str],
     max_stw_ms: float,
+    stw_exempt: bool = False,
 ) -> Dict[str, Any]:
     bin_path = find_bin("scalafmtHelix")
     if bin_path is None:
@@ -342,7 +344,7 @@ def run_scalafmt_trial(
             failures.append(f"RC_MISMATCH({rc}!={expected_rc})")
         if expected_sha is not None and out_sha != expected_sha:
             failures.append(f"SHA_MISMATCH({out_sha}!={expected_sha})")
-    if gc_stats["max_stw_ms"] > max_stw_ms:
+    if gc_stats["max_stw_ms"] > max_stw_ms and not stw_exempt:
         failures.append(f"MAX_STW({gc_stats['max_stw_ms']}ms>{max_stw_ms}ms)")
     if skew_warns > 0:
         failures.append(f"SKEW_WARNS({skew_warns})")
@@ -370,6 +372,16 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--duration", type=int, default=6)
     ap.add_argument("--max-stw-ms", type=float, default=20.0)
+    ap.add_argument(
+        "--checkmark",
+        action="store_true",
+        help="Enable GC_HELIX_CHECKMARK=1 shadow verifier (exempts STW latency gate per roadmap)",
+    )
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="Enable GC_HELIX_VERIFY=1 full-phase STW verifier (exempts STW latency gate per roadmap)",
+    )
     ap.add_argument("--ram-fraction", type=float, default=0.45, help="Max fraction of physical RAM (clamped to [0.05, 0.75])")
     ap.add_argument("--max-heap-cap-gb", type=float, default=7.0)
     ap.add_argument("--out", default="", help="Optional path to write JSON summary report")
@@ -418,16 +430,23 @@ def main() -> int:
     results: List[Dict[str, Any]] = []
     failed_trials: List[Dict[str, Any]] = []
 
+    enable_checkmark = args.checkmark or os.environ.get("GC_HELIX_CHECKMARK", "") in ("1", "true", "TRUE", "yes")
+    enable_verify = args.verify or os.environ.get("GC_HELIX_VERIFY", "") in ("1", "true", "TRUE", "yes")
+    stw_exempt = enable_checkmark or enable_verify
     for t in range(1, args.trials + 1):
         wl = rng.choice(workloads)
         min_floor = 64 if wl == "scalafmt" else 32
         env_cfg = sample_safe_helix_env(rng, safe_cap, cpus, min_heap_floor_mb=min_floor)
+        if enable_checkmark:
+            env_cfg["GC_HELIX_CHECKMARK"] = "1"
+        if enable_verify:
+            env_cfg["GC_HELIX_VERIFY"] = "1"
         if wl == "grpc":
-            r = run_grpc_trial(t, rng, env_cfg, run_dir, args.warmup, args.duration, args.max_stw_ms)
+            r = run_grpc_trial(t, rng, env_cfg, run_dir, args.warmup, args.duration, args.max_stw_ms, stw_exempt=stw_exempt)
             metric = f"QPS={r['qps']:.1f} p99={r['p99_ms']:.2f}ms"
         else:
             r = run_scalafmt_trial(
-                t, env_cfg, run_dir, sfmt_files, expected_sfmt_rc, expected_sfmt_sha, args.max_stw_ms
+                t, env_cfg, run_dir, sfmt_files, expected_sfmt_rc, expected_sfmt_sha, args.max_stw_ms, stw_exempt=stw_exempt
             )
             if expected_sfmt_rc is None and r["rc"] in (0, 1):
                 expected_sfmt_rc = r["rc"]

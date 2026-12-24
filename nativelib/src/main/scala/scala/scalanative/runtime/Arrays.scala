@@ -919,12 +919,11 @@ object ObjectArray {
         }
       } else {
         val dst  = arr.atRawUnsafe(0)
-        val src  = data
         if (LinktimeInfo.gc.isHelix) {
-          GC.arraycopyRefs(dst, src, castIntToRawSizeUnsigned(length))
+          GC.arraycopyRefs(dst, data, castIntToRawSizeUnsigned(length))
         } else {
           val size = castIntToRawSizeUnsigned(elementStride * length)
-          ffi.memcpy(dst, src, size): Unit
+          ffi.memcpy(dst, data, size): Unit
         }
       }
     }

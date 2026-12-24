@@ -1,0 +1,50 @@
+#ifndef HELIX_ASSIST_H
+#define HELIX_ASSIST_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "HelixHeap.h"
+
+// =============================================================================
+// Helix GC Zero-evacAbort Sub-1ms STW Defense & Proportional Mutator Assist
+// (Apache-2.0 Clean-Room modularization: HelixAssist.c)
+// =============================================================================
+
+// Phase-transition-safe Young CSet sizing & To-Space reservation helpers.
+void HelixAssist_ComputeYoungCSetBudget(const HelixHeap *heap,
+                                        uint32_t committed, uint32_t freeNow,
+                                        uint32_t growableR, uint32_t reserveR,
+                                        uint32_t *outMaxYoungCSet,
+                                        double *outEstSurv,
+                                        uint32_t *outToSpaceBudgetCap);
+
+uint32_t HelixAssist_ComputeYoungToSpaceReserve(
+    const HelixHeap *heap, uint32_t committed, uint32_t freeNow,
+    uint32_t growableR, uint32_t reserveR, uint32_t csetCount, double estSurv,
+    uint32_t toSpaceBudgetCap);
+
+// Predictive allocation-rate Old GC trigger (regions) factoring both measured
+// promotion velocity and live young-allocation-rate × survival pressure so Old
+// GC completes before free space runs dry.
+uint32_t HelixAssist_ComputeOldTriggerRegions(const HelixHeap *heap,
+                                              uint32_t committed,
+                                              uint64_t completedOld);
+
+// Open/close phase-gated mutator assist windows with lock-free Dekker drain
+// so cursor resets and STW boundaries observe zero in-flight mutator helpers.
+void HelixAssist_OpenYoung(HelixHeap *heap);
+void HelixAssist_CloseYoung(HelixHeap *heap);
+void HelixAssist_OpenOldMark(HelixHeap *heap);
+void HelixAssist_CloseOldMark(HelixHeap *heap);
+void HelixAssist_OpenOldEvac(HelixHeap *heap);
+void HelixAssist_CloseOldEvac(HelixHeap *heap);
+
+// Bounded microsecond proportional mutator assist invoked from TLAB slow-path
+// allocation stalls (`handleAllocationStall`) before sleeping on `bgDoneCond`.
+// Strictly honors STW `stopThreads` (zero TTSP inflation) and a 50% sliding-
+// window CPU leaky bucket (preventing GC death spirals). Returns true if useful
+// bounded assist work was performed.
+bool HelixAssist_TryHelpActiveGC(HelixHeap *heap);
+
+#endif // HELIX_ASSIST_H

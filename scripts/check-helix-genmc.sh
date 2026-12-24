@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Helix GC Layer 6 Formal Verification Gate: GenMC RC11 & ARMv8 DPOR Checker
 #
-# Exhaustively verifies Helix GC's 10 lock-free C11 weak-memory microkernels
+# Exhaustively verifies Helix GC's 20 lock-free C11 weak-memory microkernels
 # under RC11 and ARMv8 Dynamic Partial Order Reduction (DPOR), checking BOTH:
 #   - Gate A (Negative Self-Test): `-DHELIX_GENMC_BROKEN_MODEL=1` MUST be
 #     rejected by GenMC with a concrete safety/race/assertion failure (never a
@@ -29,7 +29,11 @@ fi
 # Omit `--unroll` by default so GenMC's spin-assume verifies unbounded loops
 # without risk of silent loop-unroll truncation (optional override via env).
 UNROLL_LIMIT="${GENMC_UNROLL:-}"
-REQUIRE_GENMC="${REQUIRE_GENMC:-0}"
+REQUIRE_GENMC="${REQUIRE_GENMC:-${REQUIRE_ALL_FORMAL:-0}}"
+case "$REQUIRE_GENMC" in
+  0|1) ;;
+  *) echo "ERROR: REQUIRE_GENMC/REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_GENMC'." >&2; exit 2 ;;
+esac
 
 KERNELS=(
   "span_queue_dpor.c"
@@ -44,6 +48,14 @@ KERNELS=(
   "satb_young_corun_dpor.c"
   "forkjoin_split_dpor.c"
   "chase_lev_chunk_dpor.c"
+  "assist_gate_dpor.c"
+  "stw_two_cycle_wake_dpor.c"
+  "lvb_slot_selfheal_dpor.c"
+  "active_pool_tlab_dpor.c"
+  "vt_handle_dirty_dpor.c"
+  "worker_spin_park_dpor.c"
+  "span_ring_spmc_dpor.c"
+  "termination_rendezvous_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).
@@ -99,10 +111,21 @@ run_genmc() {
   fi
   if [[ "$BACKEND" == "native" ]]; then
     mkdir -p "$GENMC_TMP_DIR"
+    flags+=(
+      "-I$ROOT/nativelib/src/main/resources/scala-native"
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
+      "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
+    )
     TMPDIR="$GENMC_TMP_DIR" "$GENMC_BIN" "${flags[@]}" "$GENMC_DIR/$kernel_file"
   else
+    flags+=(
+      "-I/sn"
+      "-I/sn/gc"
+      "-I/sn/gc/helix"
+    )
     docker run --rm ${DOCKER_PLATFORM_ARGS[@]+"${DOCKER_PLATFORM_ARGS[@]}"} \
       -v "$GENMC_DIR:/work:ro" \
+      -v "$ROOT/nativelib/src/main/resources/scala-native:/sn:ro" \
       "$GENMC_DOCKER_IMAGE" \
       genmc "${flags[@]}" "/work/$kernel_file"
   fi
@@ -228,6 +251,49 @@ for model in $GENMC_MODELS; do
     echo "  [Self-Test PASS] satb_young_corun_dpor.c (${extra_macro}) -> rejected broken model ($satb_err)"
   done
 
+  # Under C11 RC11, also prove that weakening assist_gate_dpor.c from `seq_cst`
+  # to pure `release`/`acquire`/`acq_rel` violates Store Buffering (ARMv8
+  # hardware `stlr -> ldar` enforces RCsc, so RC11 is the canonical C11 proof).
+  if [[ "$model" == "rc11" ]]; then
+    set +e
+    acqrel_out="$(run_genmc "$model" "assist_gate_dpor.c" -- -DHELIX_GENMC_BROKEN_ACQREL_MODEL=1 2>&1)"
+    acqrel_rc=$?
+    set -e
+    if [[ "$acqrel_rc" -eq 0 ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: assist_gate_dpor.c with BROKEN_ACQREL_MODEL unexpectedly PASSED!" >&2
+      echo "$acqrel_out" >&2
+      exit 1
+    fi
+    acqrel_err="$(printf '%s\n' "$acqrel_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Assertion violation:" || true)"
+    if [[ -z "$acqrel_err" ]]; then
+      echo "FAIL [Self-Test/${model_upper}]: assist_gate_dpor.c (BROKEN_ACQREL_MODEL) failed without a recognized GenMC safety/race error (rc=$acqrel_rc)!" >&2
+      echo "$acqrel_out" >&2
+      exit 1
+    fi
+    echo "  [Self-Test PASS] assist_gate_dpor.c (RC11 release/acquire SB) -> rejected broken model ($acqrel_err)"
+  fi
+
+  # Independent Gate A self-test for termination_rendezvous_dpor.c: weakens
+  # `workingWorkers` from `acq_rel`/`acquire` to `relaxed` (keeping the
+  # rendezvous loop intact), proving GenMC catches missing cross-worker mark
+  # visibility upon seeing `workingWorkers == 0` under BOTH RC11 and ARMv8.
+  set +e
+  term_out="$(run_genmc "$model" "termination_rendezvous_dpor.c" -- -DHELIX_GENMC_BROKEN_RELAXED_MODEL=1 2>&1)"
+  term_rc=$?
+  set -e
+  if [[ "$term_rc" -eq 0 ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: termination_rendezvous_dpor.c with BROKEN_RELAXED_MODEL unexpectedly PASSED!" >&2
+    echo "$term_out" >&2
+    exit 1
+  fi
+  term_err="$(printf '%s\n' "$term_out" | grep -m1 -E "Error: Safety violation!|Error: Non-atomic race!|Error: Deadlock!|Error: Liveness|Assertion violation:" || true)"
+  if [[ -z "$term_err" ]]; then
+    echo "FAIL [Self-Test/${model_upper}]: termination_rendezvous_dpor.c (BROKEN_RELAXED_MODEL) failed without a recognized GenMC safety/race error (rc=$term_rc)!" >&2
+    echo "$term_out" >&2
+    exit 1
+  fi
+  echo "  [Self-Test PASS] termination_rendezvous_dpor.c (relaxed workingWorkers) -> rejected broken model ($term_err)"
+
   echo ""
   echo "=== [GenMC/${model_upper} Gate B] Production Helix C11 Exhaustive Verification ==="
   for k in "${KERNELS[@]}"; do
@@ -247,31 +313,41 @@ for model in $GENMC_MODELS; do
       exit 1
     fi
     if printf '%s\n' "$out" | grep -q "Warning: Unordered writes!"; then
-      # In `delta_demotion_dpor.c`, mutator's 2-instruction inline write barrier
-      # (`store atomic i8 1 ... monotonic`) intentionally races with
-      # `CAS(0 -> 2)` strictly on `activeCardTable[0]` (proven safe across all
-      # RC11/ARM8 executions). Parse EVERY `Warning: Unordered writes!` block
-      # and verify BOTH conflicting events in `Event (a, b) conflicts with event
-      # (c, d) in graph:` target strictly `activeCardTable[0]`, rejecting any
-      # warning on any other variable or kernel.
-      if [[ "$k" != "delta_demotion_dpor.c" ]] || ! printf '%s\n' "$out" | awk '
-        BEGIN { in_warn = 0; bad = 0; seen = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0 }
+      # Strictly allowlisted intentional concurrent write-vs-CAS races:
+      # 1. `delta_demotion_dpor.c` on `activeCardTable[0]` (2-inst write barrier
+      #    vs 3-state card `CAS(0 -> 2)`).
+      # 2. `lvb_slot_selfheal_dpor.c` on `heapSlot` (mutator field store vs
+      #    LVB/worker `CAS(OLD -> COPY)` self-heal).
+      # Parse EVERY `Warning: Unordered writes!` block and verify BOTH
+      # conflicting events target strictly the allowlisted variable, rejecting
+      # any warning on any other variable or kernel.
+      allow_var=""
+      allow_coh=""
+      if [[ "$k" == "delta_demotion_dpor.c" ]]; then
+        allow_var="(activeCardTable[0],"
+        allow_coh="activeCardTable[0]:"
+      elif [[ "$k" == "lvb_slot_selfheal_dpor.c" ]]; then
+        allow_var="(heapSlot[0],"
+        allow_coh="heapSlot[0]:"
+      fi
+      if [[ -z "$allow_var" ]] || ! printf '%s\n' "$out" | awk -v allow_var="$allow_var" -v allow_coh="$allow_coh" '
+        BEGIN { in_warn = 0; in_coh = 0; bad = 0; seen = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0 }
         function finish_block() {
           if (in_warn) {
             if (ev1 == "" || ev2 == "" || !ok1 || !ok2) bad = 1
-            in_warn = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0
+            in_warn = 0; in_coh = 0; ev1 = ""; ev2 = ""; ok1 = 0; ok2 = 0
           }
         }
         /Warning: Unordered writes!/ {
           finish_block()
-          in_warn = 1; seen++
+          in_warn = 1; in_coh = 0; seen++
           next
         }
         in_warn && /^Event \([0-9]+, [0-9]+\) conflicts with event \([0-9]+, [0-9]+\) in graph:/ {
           if (ev1 != "") {
             if (!ok1 || !ok2) bad = 1
           }
-          ok1 = 0; ok2 = 0
+          ok1 = 0; ok2 = 0; in_coh = 0
           line = $0
           sub(/^Event /, "", line)
           ev1 = line
@@ -282,12 +358,23 @@ for model in $GENMC_MODELS; do
           next
         }
         in_warn && /^Coherence:/ {
-          finish_block()
+          in_coh = 1
+          next
+        }
+        in_warn && in_coh {
+          if ($0 == "" || /^Unordered writes/ || /^\*\*\*/) {
+            finish_block()
+            next
+          }
+          if (index($0, allow_coh) == 1) {
+            if (index($0, ev1 ":") > 0) ok1 = 1
+            if (index($0, ev2 ":") > 0) ok2 = 1
+          }
           next
         }
         in_warn && ev1 != "" {
-          if (index($0, ev1 ": ") > 0 && index($0, "(activeCardTable[0],") > 0) ok1 = 1
-          if (index($0, ev2 ": ") > 0 && index($0, "(activeCardTable[0],") > 0) ok2 = 1
+          if (index($0, ev1 ": ") > 0 && index($0, allow_var) > 0) ok1 = 1
+          if (index($0, ev2 ": ") > 0 && index($0, allow_var) > 0) ok2 = 1
         }
         END {
           finish_block()

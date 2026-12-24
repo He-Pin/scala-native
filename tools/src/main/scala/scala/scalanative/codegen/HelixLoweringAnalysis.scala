@@ -63,7 +63,11 @@ private[scalanative] final class HelixLoweringAnalysis(
             elemTy,
             nir.Type.typeToArray(nir.Rt.Object)
           )
-          !mayBeNonHeapTypes.contains(arrCls)
+          if (arrCls == nir.Rt.ObjectArray.name && hasZoneAllocatedRefArray) {
+            false
+          } else {
+            !mayBeNonHeapTypes.contains(arrCls)
+          }
         case _ => false
       }
 
@@ -76,7 +80,7 @@ private[scalanative] final class HelixLoweringAnalysis(
         case nir.Type.Ref(name, true, _)                      =>
           meta.analysis.infos.get(name) match {
             case Some(cls: Class) =>
-              !cls.allocated || (
+              (!cls.allocated && !cls.isSyntheticArray && !cls.hasRuntimeSubclasses) || (
                 !nonLoadAllocatedClasses.contains(cls.name) &&
                 !cloneableClasses.contains(cls.name) &&
                 ((cls.isModule && cls.isConstantModule) ||
@@ -104,7 +108,7 @@ private[scalanative] final class HelixLoweringAnalysis(
         case nir.Type.Ref(name, true, _)                      =>
           meta.analysis.infos.get(name) match {
             case Some(cls: Class) =>
-              !cls.allocated || (
+              (!cls.allocated && !cls.isSyntheticArray && !cls.hasRuntimeSubclasses) || (
                 !nonLoadAllocatedClasses.contains(cls.name) &&
                 !cloneableClasses.contains(cls.name) &&
                 (cls.isModule || cls.name == nir.Rt.ClassName)
@@ -197,6 +201,58 @@ private[scalanative] object HelixLoweringAnalysis {
         name.startsWith("llvm.")
       }
 
+  // Matches `Lower.isExactArrayElement`: true iff no other array class can be
+  // a subtype of arrays of `elem`, so `genArrayIsOp` emits a direct pointer
+  // comparison with zero call to `Class.isAssignableFrom`.
+  private def isExactArrayElement(elem: nir.Type)(implicit
+      analysis: ReachabilityAnalysis.Result
+  ): Boolean = elem match {
+    case nir.Rt.Object            => false
+    case nir.Type.Array(inner, _) => isExactArrayElement(inner)
+    case ClassRef(cls)            => cls.subclasses.isEmpty
+    case _: nir.Type.Ref          => false // traits
+    case _                        => true // primitives
+  }
+
+  /** True iff `Lower.genIsOp` / `Lower.genArrayIsOp` may emit a runtime call to `java.lang.Class.isAssignableFrom` (which contains GC safepoint yieldpoints).
+   */
+  def mayCallArrayIsAssignableFrom(ty: nir.Type, isCast: Boolean)(implicit
+      meta: Metadata
+  ): Boolean = {
+    implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
+    ty match {
+      case nir.Type.Array(elem, _)
+          if Sub.isStrictArrayTest(ty) &&
+            (!isCast || meta.config.semanticsConfig.strictArrayCasts) =>
+        !isExactArrayElement(nir.Type.canonicalArrayElement(elem))
+      case _ => false
+    }
+  }
+
+  /** True iff `op` (`Op.Is` or `Op.As`) is guaranteed not to emit a runtime call to `Class.isAssignableFrom`.
+   */
+  def isSafepointFreeIsOrAs(op: nir.Op)(implicit meta: Metadata): Boolean =
+    op match {
+      case nir.Op.Is(ty, v) =>
+        v == nir.Val.Null || v.isInstanceOf[nir.Val.Zero] ||
+          !mayCallArrayIsAssignableFrom(ty, isCast = false)
+      case nir.Op.As(ty, v) =>
+        v.ty == nir.Type.Null ||
+          !mayCallArrayIsAssignableFrom(ty, isCast = true)
+      case _ => false
+    }
+
+  /** True iff `Op.Arrayalloc` returns a fresh (`>= TAMS`) un-safepointed Young or pre-dirtied array. Under compressed references, reference-array literal
+   *  snapshots (`ArrayValue`) lower to `ObjectArray.snapshot`'s `while` loop, which carries a backedge GC safepoint poll after allocating and partially
+   *  populating the array, so the returned array MUST NOT elide subsequent SATB or card write barriers.
+   */
+  def isFreshArrayAlloc(op: nir.Op.Arrayalloc)(implicit meta: Metadata): Boolean =
+    op.zone.isEmpty && !(
+      meta.usesCompressedRefs &&
+        op.init.isInstanceOf[nir.Val.ArrayValue] &&
+        !op.ty.isInstanceOf[nir.Type.PrimitiveKind]
+    )
+
   def isSafepointFreePrimitiveOp(op: nir.Op)(implicit meta: Metadata): Boolean = {
     implicit val analysis: ReachabilityAnalysis.Result = meta.analysis
     op match {
@@ -205,10 +261,12 @@ private[scalanative] object HelixLoweringAnalysis {
           case cls: Class => cls.isConstantModule
           case _          => false
         }
+      case op @ (_: nir.Op.Is | _: nir.Op.As) =>
+        isSafepointFreeIsOrAs(op)
       case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Fence | _: nir.Op.Elem |
           _: nir.Op.Extract | _: nir.Op.Insert | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Copy | _: nir.Op.Arrayload | _: nir.Op.Arraystore |
-          _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.As | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload |
-          _: nir.Op.Varstore | _: nir.Op.Stackalloc | _: nir.Op.Method =>
+          _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Stackalloc |
+          _: nir.Op.Method =>
         true
       case _ => false
     }
@@ -346,96 +404,142 @@ private[scalanative] object HelixLoweringAnalysis {
       case (cls, _) => markMayBeNonHeap(cls)
     }
     val objArrayZoneAllocName = Lower.arrayZoneAlloc(nir.Rt.Object)
+    val typedObjArrayZoneAllocName = Lower.typedArrayZoneAlloc
     val zoneArrayAllocByMethod: Map[nir.Global, nir.Global.Top] =
       nir.Type.typeToArray.map {
         case (ty, arrCls) => (Lower.arrayZoneAlloc(ty): nir.Global) -> arrCls
       }.toMap +
         ((Lower.arrayZoneAllocOf(nir.Type.Byte, nir.Rt.BlobArray.name): nir.Global) -> nir.Rt.BlobArray.name) +
-        ((Lower.typedArrayZoneAlloc: nir.Global) -> nir.Rt.ObjectArray.name)
+        ((typedObjArrayZoneAllocName: nir.Global) -> nir.Rt.ObjectArray.name)
     val zoneArrayAllocByOwnerSig: Map[(nir.Global, nir.Sig), (nir.Global.Member, nir.Global.Top)] =
       zoneArrayAllocByMethod.collect {
         case (m: nir.Global.Member, arrCls) => (m.owner, m.sig) -> (m, arrCls)
       }
+    var markedZoneRefSubclasses = false
     def markZoneArrayClass(arrClsName: nir.Global): Unit =
       meta.analysis.infos.get(arrClsName) match {
-        case Some(cls: Class) => markMayBeNonHeap(cls)
-        case _                => mayBeNonHeap += arrClsName
+        case Some(cls: Class) =>
+          markMayBeNonHeap(cls)
+          // All synthetic reference array classes (`Array[Foo]`, etc.) are
+          // subclasses of `ObjectArray` and may be zone-allocated via
+          // `ObjectArray.alloc(len, arrCls, zone)`. Memoize the lattice walk.
+          if (arrClsName == nir.Rt.ObjectArray.name && !markedZoneRefSubclasses) {
+            markedZoneRefSubclasses = true
+            cls.subclasses.foreach(markMayBeNonHeap)
+          }
+        case _ => mayBeNonHeap += arrClsName
       }
     var zoneRefArr = false
     var hasZoneAllocatedObj = false
     var hasCustomOffHeapObj = false
     val nonLoadAllocated = mutable.Set.empty[nir.Global]
     val freshReturnCandidates = mutable.ArrayBuffer.empty[nir.Defn.Define]
+    def recordZoneArrayMethodUse(
+        enclosingDefn: nir.Global,
+        target: nir.Global
+    ): Unit = {
+      // `Lower.injects` always includes `ObjectArray$.alloc(Int, SafeZone)`
+      // whose sole delegation calls `ObjectArray$.alloc(Int, RawPtr, SafeZone)`.
+      // Ignore only that exact self-delegation edge so programs that never
+      // invoke `SafeZone` array allocation keep branchless `cardTableBias` and
+      // compressed-ref fast paths; any other caller or escaping reference
+      // triggers below.
+      if (enclosingDefn == objArrayZoneAllocName &&
+          target == typedObjArrayZoneAllocName) {
+        return
+      }
+      zoneArrayAllocByMethod.get(target).foreach { arrClsName =>
+        hasZoneAllocatedObj = true
+        markZoneArrayClass(arrClsName)
+      }
+      if (target == objArrayZoneAllocName || target == typedObjArrayZoneAllocName) {
+        zoneRefArr = true
+      }
+    }
+    val zoneArrayAllocProxySigs: Set[nir.Sig] =
+      zoneArrayAllocByMethod.keys.collect {
+        case nir.Global.Member(_, sig) => sig.toProxy
+      }.toSet
+    var curZoneScanDefn: nir.Global = nir.Global.None
+    val zoneGlobalScanner = new nir.Traverse {
+      override def onVal(v: nir.Val): Unit = v match {
+        case nir.Val.Global(g, _) =>
+          recordZoneArrayMethodUse(curZoneScanDefn, g)
+        case _ =>
+          super.onVal(v)
+      }
+    }
     meta.analysis.defns.foreach {
       case d: nir.Defn.Define =>
+        curZoneScanDefn = d.name
         var mayReturnFresh = false
         val isRefRet = isHelixReferenceType(d.ty.ret)
-        d.insts.foreach {
-          case nir.Inst.Let(_, nir.Op.Classalloc(clsName, zoneOpt), _) =>
-            if (d.name != clsName.member(nir.Sig.Generated("load"))) {
-              nonLoadAllocated += clsName
-            }
-            if (zoneOpt.isDefined) {
-              hasZoneAllocatedObj = true
-              meta.analysis.infos.get(clsName).foreach {
-                case cls: Class => markNonHeapWithAncestors(cls)
-                case _          =>
-                  nonHeap += clsName
-                  mayBeNonHeap += clsName
+        d.insts.foreach { inst =>
+          // Fail-closed recursive traversal over ALL operands (Call targets &
+          // args, Jump/If/Switch phi block arguments, Ret, Store/Fieldstore/
+          // Arraystore/Varstore, Copy, Conv, Insert, StructValue, ArrayValue)
+          // for any direct or escaping reference to a zone array allocator.
+          zoneGlobalScanner.onInst(inst)
+          inst match {
+            case nir.Inst.Let(_, nir.Op.Classalloc(clsName, zoneOpt), _) =>
+              if (d.name != clsName.member(nir.Sig.Generated("load"))) {
+                nonLoadAllocated += clsName
               }
-            } else if (isRefRet) {
-              mayReturnFresh = true
-            }
-          case nir.Inst.Let(_, nir.Op.Lambda(desc, impl, _), _) =>
-            val cls = meta.lambdaClass(desc, impl.name)
-            nonLoadAllocated += cls.name
-          case nir.Inst.Let(_, nir.Op.Arrayalloc(ty, _, zoneOpt), _) =>
-            if (zoneOpt.isDefined) {
-              hasZoneAllocatedObj = true
-              val arrClsName = nir.Type.typeToArray.getOrElse(
-                ty,
-                nir.Type.typeToArray(nir.Rt.Object)
-              )
-              markZoneArrayClass(arrClsName)
-              if (isHelixReferenceType(ty)) {
+              if (zoneOpt.isDefined) {
+                hasZoneAllocatedObj = true
+                meta.analysis.infos.get(clsName).foreach {
+                  case cls: Class => markNonHeapWithAncestors(cls)
+                  case _          =>
+                    nonHeap += clsName
+                    mayBeNonHeap += clsName
+                }
+              } else if (isRefRet) {
+                mayReturnFresh = true
+              }
+            case nir.Inst.Let(_, nir.Op.Lambda(desc, impl, _), _) =>
+              val cls = meta.lambdaClass(desc, impl.name)
+              nonLoadAllocated += cls.name
+            case nir.Inst.Let(_, nir.Op.Arrayalloc(ty, _, zoneOpt), _) =>
+              if (zoneOpt.isDefined) {
+                hasZoneAllocatedObj = true
+                val arrClsName = nir.Type.typeToArray.getOrElse(
+                  ty,
+                  nir.Type.typeToArray(nir.Rt.Object)
+                )
+                markZoneArrayClass(arrClsName)
+                if (arrClsName == nir.Rt.ObjectArray.name || isHelixReferenceType(ty)) {
+                  zoneRefArr = true
+                }
+              } else if (isRefRet) {
+                mayReturnFresh = true
+              }
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Call(_, nir.Val.Global(callee, _), _),
+                  _
+                ) =>
+              if (externName(callee).contains("scalanative_object_set_rtti")) {
+                hasCustomOffHeapObj = true
                 zoneRefArr = true
               }
-            } else if (isRefRet) {
-              mayReturnFresh = true
-            }
-          case nir.Inst.Let(
-                _,
-                nir.Op.Call(_, nir.Val.Global(callee, _), _),
-                _
-              ) =>
-            zoneArrayAllocByMethod.get(callee).foreach { arrClsName =>
+              if (isRefRet) {
+                mayReturnFresh = true
+              }
+            case nir.Inst.Let(_, nir.Op.Method(obj, sig), _) =>
+              obj.ty match {
+                case nir.Type.Ref(owner, _, _) =>
+                  zoneArrayAllocByOwnerSig.get((owner, sig)).foreach {
+                    case (zoneAllocMeth, _) =>
+                      recordZoneArrayMethodUse(d.name, zoneAllocMeth)
+                  }
+                case _ => ()
+              }
+            case nir.Inst.Let(_, nir.Op.Dynmethod(_, dynsig), _) if zoneArrayAllocProxySigs.contains(dynsig) =>
               hasZoneAllocatedObj = true
-              markZoneArrayClass(arrClsName)
-            }
-            if (callee == objArrayZoneAllocName || callee == Lower.typedArrayZoneAlloc) {
               zoneRefArr = true
-            }
-            if (externName(callee).contains("scalanative_object_set_rtti")) {
-              hasCustomOffHeapObj = true
-              zoneRefArr = true
-            }
-            if (isRefRet) {
-              mayReturnFresh = true
-            }
-          case nir.Inst.Let(_, nir.Op.Method(obj, sig), _) =>
-            obj.ty match {
-              case nir.Type.Ref(owner, _, _) =>
-                zoneArrayAllocByOwnerSig.get((owner, sig)).foreach {
-                  case (zoneAllocMeth, arrClsName) =>
-                    hasZoneAllocatedObj = true
-                    markZoneArrayClass(arrClsName)
-                    if (zoneAllocMeth == objArrayZoneAllocName || zoneAllocMeth == Lower.typedArrayZoneAlloc) {
-                      zoneRefArr = true
-                    }
-                }
-              case _ => ()
-            }
-          case _ => ()
+              markZoneArrayClass(nir.Rt.ObjectArray.name)
+            case _ => ()
+          }
         }
         if (mayReturnFresh && d.insts.length <= 256) {
           freshReturnCandidates += d
@@ -451,14 +555,14 @@ private[scalanative] object HelixLoweringAnalysis {
       case _ => Set.empty
     }
     def isOffHeapOnlyConcreteClass(cls: Class): Boolean =
-      !cls.allocated || (
+      (!cls.allocated && !cls.isSyntheticArray && !cls.hasRuntimeSubclasses) || (
         !nonLoadAllocated.contains(cls.name) &&
         !cloneable.contains(cls.name) &&
         ((cls.isModule && cls.isConstantModule) ||
         cls.name == nir.Rt.ClassName)
       )
     def isImmortalOrOffHeapConcreteClass(cls: Class): Boolean =
-      !cls.allocated || (
+      (!cls.allocated && !cls.isSyntheticArray && !cls.hasRuntimeSubclasses) || (
         !nonLoadAllocated.contains(cls.name) &&
         !cloneable.contains(cls.name) &&
         (cls.isModule || cls.name == nir.Rt.ClassName)
@@ -641,11 +745,13 @@ private[scalanative] object HelixLoweringAnalysis {
                   curSatb += n
                   if (!isModuleLoadClassAlloc(cls, d.name))
                     curYoung += n
-                case nir.Op.Arrayalloc(_, _, None) =>
+                case arrOp: nir.Op.Arrayalloc =>
                   curSatb.clear()
                   curYoung.clear()
-                  curSatb += n
-                  curYoung += n
+                  if (isFreshArrayAlloc(arrOp)) {
+                    curSatb += n
+                    curYoung += n
+                  }
                 case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
                   val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
                   if (allocSatb) {
@@ -675,11 +781,21 @@ private[scalanative] object HelixLoweringAnalysis {
                     if (curSatb.contains(c)) curSatb += n
                     if (curYoung.contains(c)) curYoung += n
                   }
-                case nir.Op.As(_, v) =>
-                  canon(v).foreach { c =>
-                    aliases(n) = c
-                    if (curSatb.contains(c)) curSatb += n
-                    if (curYoung.contains(c)) curYoung += n
+                case asOp @ nir.Op.As(_, v) =>
+                  if (isSafepointFreeIsOrAs(asOp)) {
+                    canon(v).foreach { c =>
+                      aliases(n) = c
+                      if (curSatb.contains(c)) curSatb += n
+                      if (curYoung.contains(c)) curYoung += n
+                    }
+                  } else {
+                    curSatb.clear()
+                    curYoung.clear()
+                  }
+                case isOp: nir.Op.Is =>
+                  if (!isSafepointFreeIsOrAs(isOp)) {
+                    curSatb.clear()
+                    curYoung.clear()
                   }
                 case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
                       case cls: Class => cls.isConstantModule
@@ -687,7 +803,7 @@ private[scalanative] object HelixLoweringAnalysis {
                     } =>
                   ()
                 case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Field | _: nir.Op.Load | _: nir.Op.Store | _: nir.Op.Elem | _: nir.Op.Conv |
-                    _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf |
+                    _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload | _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.SizeOf |
                     _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore | _: nir.Op.Method =>
                   ()
                 case _ =>

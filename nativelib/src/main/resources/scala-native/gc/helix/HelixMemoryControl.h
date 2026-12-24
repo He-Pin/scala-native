@@ -1,0 +1,285 @@
+#ifndef HELIX_MEMORY_CONTROL_H
+#define HELIX_MEMORY_CONTROL_H
+
+#include <stdint.h>
+#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "HelixConstants.h"
+
+struct HelixHeap;
+
+// =============================================================================
+// Helix GC Adaptive Memory Control, Container Awareness & Epsilon Mode
+// (Apache-2.0 Clean-Room modularization: HelixMemoryControl.c)
+// =============================================================================
+// Implements Wave 2B.1 closed-loop heap sizing & OS-friendly resource control:
+//   1. Container-safe Linux cgroup v1/v2 memory & cached-FD `pread` CPU quota
+//      (Go BSD-3-Clause `cgroup_linux.go` inspired; zero startup syscalls on
+//      macOS/Windows or when explicit heap/thread limits are provided);
+//   2. Explicit `GC_HELIX_SOFT_MAX_HEAP_SIZE`, `GC_HELIX_INTENSITY` (default
+//      5% GC CPU intensity target), `GC_HELIX_MAX_YOUNG_SIZE`, and adaptive
+//      `softMaxRegions` closed-loop controller (logarithmic startup burst
+//      expansion, +25..33% steady-state growth, -10% idle decay, Good-Neighbor
+//      <12% free host/cgroup RAM backoff, 2.56x -> 1.5x >=16 GiB Old headroom);
+//   3. Lazy background pre-touch of a bounded lookahead window of FREE/CLEAN
+//      regions (strictly post-bgCoordinator, yielding immediately on STW
+//      `stopThreads` for sub-100 us TTSP) + bounded max-2-attempt Linux 6.1+
+//      `MADV_COLLAPSE`;
+//   4. Runtime `GC_HELIX_MODE=none` (MPLR '26 Epsilon bypass: zero GC triggers
+//      or background threads; expands cleanly up to `maxHeapSize`).
+
+// Default GC CPU intensity target: 50 permille = 5.0% (`GC_HELIX_INTENSITY=5`).
+#define HELIX_DEFAULT_GC_INTENSITY_PCT 5U
+#define HELIX_MIN_GC_INTENSITY_PCT 1U
+#define HELIX_MAX_GC_INTENSITY_PCT 50U
+// Good-Neighbor free host/cgroup memory backoff threshold: 120 permille = 12%.
+#define HELIX_GOOD_NEIGHBOR_FREE_PERMILLE 120U
+// Startup logarithmic burst thresholds (bytes and bytes/sec).
+#define HELIX_STARTUP_BURST_VELOCITY_BPS ((uint64_t)512ULL << 20)
+#define HELIX_STARTUP_BURST_FAST_BPS ((uint64_t)1024ULL << 20)
+#define HELIX_STARTUP_BURST_CAP_BYTES ((size_t)256U << 20)
+#define HELIX_STARTUP_BURST_DOUBLE_BYTES ((size_t)128U << 20)
+// Evac-time-bounded nursery target wall duration on >= 4 GiB heaps (150 ms).
+#define HELIX_NURSERY_TARGET_EVAC_NS ((uint64_t)150000000ULL)
+// Bounded Linux MADV_COLLAPSE attempts per region.
+#define HELIX_MADV_COLLAPSE_MAX_ATTEMPTS 2U
+
+typedef struct HelixMemoryController {
+    // Configuration (atomic relaxed reads so runtime/test setters are 100%
+    // TSan race-free alongside background coordinator threads).
+    _Atomic(bool) epsilonMode;
+    _Atomic(bool) softMaxExplicit;
+    _Atomic(bool) pretouchEnabled;
+    _Atomic(uint32_t) softMaxCeilingRegions;
+    _Atomic(uint32_t) targetIntensityPermille;
+    _Atomic(size_t) explicitMaxYoungBytes;
+    size_t containerMemLimitBytes;
+
+    // Closed-loop adaptive state (lock-free atomic reads from hot triggers).
+    _Atomic(uint32_t) softMaxRegions;
+    _Atomic(uint32_t) gcCpuIntensityPermille;
+    _Atomic(uint32_t) freeHostMemPermille;
+    _Atomic(uint64_t) lastHostMemProbeNs;
+    _Atomic(uint64_t) gcCpuTimeNs;
+    _Atomic(uint64_t) lastControlWallNs;
+    _Atomic(uint64_t) lastControlGcCpuNs;
+    _Atomic(bool) controlMetricsBusy;
+    // Per-Old-cycle latch + post-Old-GC retry watermark preventing
+    // back-to-back soft-max overshoot Old GC storms when the live Old set
+    // legitimately exceeds softMaxCeiling or sits below baseDyn (`oldMinR=0`).
+    _Atomic(uint64_t) lastSoftMaxOldGcCount;
+    _Atomic(uint32_t) softMaxOldRetryMinRegions;
+
+    // Telemetry counters (observable by tests & diagnostics).
+    _Atomic(uint64_t) pretouchedRegions;
+    _Atomic(uint64_t) madvCollapseAttempts;
+    _Atomic(uint64_t) madvCollapseSuccesses;
+    _Atomic(uint64_t) goodNeighborBackoffs;
+
+    // Packed newly-grown region range [start, end) queued strictly under
+    // `heap->regionLock` for lazy idle background pre-touch:
+    //   low 32 bits  = start region index,
+    //   high 32 bits = end region index (exclusive).
+    // Single 64-bit atomic prevents torn lock-free snapshot reads.
+    _Atomic(uint64_t) pretouchPendingRange;
+
+    // Cached read-only Linux cgroup fds (-1 when closed/unused; lazily opened
+    // off the 22 us startup path and closed in Shutdown & AfterForkChild).
+    // `cgroupMemInitState`: 0=uninit, 1=probing, 2=published, 3=shutdown
+    // (acquire/release guards `containerMemLimitBytes`, `cgroupMemCurFd`,
+    // `cgroupMemStatFd`, and `cgroupMemIsV2`).
+    int cgroupCpuMaxFd;
+    int cgroupCpuQuotaFd;
+    int cgroupCpuPeriodFd;
+    int cgroupMemCurFd;
+    int cgroupMemStatFd;
+    bool cgroupCpuIsV2;
+    bool cgroupCpuProbed;
+    bool cgroupMemIsV2;
+    _Atomic(int) cgroupMemInitState;
+    uint64_t lastCpuQuotaProbeNs;
+    double cachedCpuQuotaCores;
+    bool hasCachedCpuQuota;
+} HelixMemoryController;
+
+static inline uint64_t HelixMemoryControl_PackPretouchRange(uint32_t start,
+                                                            uint32_t end) {
+    return (uint64_t)start | ((uint64_t)end << 32);
+}
+
+static inline uint32_t HelixMemoryControl_PretouchRangeStart(uint64_t packed) {
+    return (uint32_t)(packed & 0xFFFFFFFFULL);
+}
+
+static inline uint32_t HelixMemoryControl_PretouchRangeEnd(uint64_t packed) {
+    return (uint32_t)(packed >> 32);
+}
+
+static inline bool
+HelixMemoryControl_IsEpsilon(const HelixMemoryController *mc) {
+    return atomic_load_explicit(&mc->epsilonMode, memory_order_relaxed);
+}
+
+static inline bool
+HelixMemoryControl_IsSoftMaxExplicit(const HelixMemoryController *mc) {
+    return atomic_load_explicit(&mc->softMaxExplicit, memory_order_relaxed);
+}
+
+static inline bool
+HelixMemoryControl_IsPretouchEnabled(const HelixMemoryController *mc) {
+    return atomic_load_explicit(&mc->pretouchEnabled, memory_order_relaxed);
+}
+
+static inline uint32_t
+HelixMemoryControl_SoftMaxCeiling(const HelixMemoryController *mc) {
+    return atomic_load_explicit(&mc->softMaxCeilingRegions,
+                                memory_order_relaxed);
+}
+
+static inline uint32_t
+HelixMemoryControl_TargetIntensityPermille(const HelixMemoryController *mc) {
+    return atomic_load_explicit(&mc->targetIntensityPermille,
+                                memory_order_relaxed);
+}
+
+static inline size_t
+HelixMemoryControl_ExplicitMaxYoungBytes(const HelixMemoryController *mc) {
+    return atomic_load_explicit(&mc->explicitMaxYoungBytes,
+                                memory_order_relaxed);
+}
+
+static inline bool
+HelixMemoryControl_HasPendingPretouch(const HelixMemoryController *mc) {
+    if (!HelixMemoryControl_IsPretouchEnabled(mc) ||
+        HelixMemoryControl_IsEpsilon(mc)) {
+        return false;
+    }
+    uint64_t range =
+        atomic_load_explicit(&mc->pretouchPendingRange, memory_order_acquire);
+    return HelixMemoryControl_PretouchRangeStart(range) <
+           HelixMemoryControl_PretouchRangeEnd(range);
+}
+
+typedef struct HelixSoftMaxInput {
+    uint32_t committed;
+    uint32_t curSoftMax;
+    uint32_t minRegions;
+    uint32_t softMaxCeiling;
+    uint32_t maxRegions;
+    uint32_t usedRegions;
+    uint32_t peakUsedRegions;
+    uint32_t gcIntensityPermille;
+    uint32_t targetIntensityPermille;
+    uint32_t youngSurvivalPermille;
+    uint64_t youngAllocRateBps;
+    size_t regionSize;
+    uint32_t freeHostMemPermille;
+    uint8_t isOldGc;
+    uint8_t isIdleTick;
+} HelixSoftMaxInput;
+
+typedef struct HelixGrowInput {
+    uint32_t curCommitted;
+    uint32_t softMaxRegions;
+    uint32_t softMaxCeiling;
+    uint32_t maxRegions;
+    size_t regionSize;
+    uint64_t youngGcCount;
+    uint64_t youngAllocRateBps;
+    uint32_t freeHostMemPermille;
+    uint8_t epsilonMode;
+} HelixGrowInput;
+
+// =============================================================================
+// Pure Cross-Platform Functions (Unit-Tested on All OSes & CBMC-Verified)
+// =============================================================================
+bool HelixMemoryControl_ParseCgroupMemoryValue(const char *buf, size_t len,
+                                               uint64_t *outBytes);
+bool HelixMemoryControl_ParseCgroupV2InactiveFile(const char *buf, size_t len,
+                                                  uint64_t *outBytes);
+bool HelixMemoryControl_ParseCgroupV2CpuMax(const char *buf, size_t len,
+                                            double *outCores);
+bool HelixMemoryControl_ParseCgroupV1CpuQuota(const char *quotaBuf,
+                                              size_t quotaLen,
+                                              const char *periodBuf,
+                                              size_t periodLen,
+                                              double *outCores);
+size_t HelixMemoryControl_ComputeContainerHeapLimit(
+    size_t hostMemBytes, uint64_t cgroupMemLimitBytes, bool hasCgroupLimit);
+int HelixMemoryControl_ClampThreadsToCpuQuota(int affinityProcs,
+                                              double cpuQuotaCores,
+                                              bool hasQuota);
+uint32_t
+HelixMemoryControl_ComputeNextSoftMaxRegions(const HelixSoftMaxInput *in);
+uint32_t HelixMemoryControl_ComputeGrowRegions(const HelixGrowInput *in);
+uint32_t HelixMemoryControl_ComputeOldHeadroomTargetRegions(
+    uint32_t survivingOldR, size_t regionSize, double oldTriggerRatio,
+    uint32_t softMaxCeiling, uint32_t maxRegions);
+uint32_t HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+    size_t heapMaxBytes, size_t regionSize, uint32_t regionShift,
+    size_t explicitMaxYoungBytes, uint64_t estimatedYoungGcNs,
+    uint32_t youngSurvivalPermille, uint32_t softMaxRegions);
+
+// =============================================================================
+// Runtime Lifecycle & Control Hooks
+// =============================================================================
+// Probe Linux cgroup v1/v2 memory limit when maxHeapSize is auto-sized (no-op
+// returning `hostMemBytes` on non-Linux hosts).
+size_t HelixMemoryControl_ProbeContainerHeapLimit(size_t hostMemBytes);
+
+// Zero-syscall environment & controller initialization called from
+// HelixHeap_Init (preserves 22 us lazy CLI cold start).
+void HelixMemoryControl_InitFromEnv(struct HelixHeap *heap);
+void HelixMemoryControl_Shutdown(struct HelixHeap *heap);
+// Async-signal-safe post-fork reset (closes inherited fds via raw close()).
+void HelixMemoryControl_AfterForkChild(struct HelixHeap *heap);
+
+// Lazily open cached Linux cgroup CPU quota fd(s) and clamp `affinityProcs` to
+// `min(affinityProcs, ceil(quota / period))`. Called under `workerSpawnLock`.
+int HelixMemoryControl_ResolveEffectiveProcsLocked(struct HelixHeap *heap,
+                                                   int affinityProcs);
+
+// Per-thread CPU time clock (CLOCK_THREAD_CPUTIME_ID / GetThreadTimes).
+uint64_t HelixMemoryControl_ThreadCpuTimeNs(void);
+
+// Accumulate GC worker CPU time atomically (1 relaxed RMW at phase exit).
+static inline void HelixMemoryControl_AddGcCpuTimeNs(HelixMemoryController *mc,
+                                                     uint64_t deltaNs) {
+    if (deltaNs > 0ULL) {
+        atomic_fetch_add_explicit(&mc->gcCpuTimeNs, deltaNs,
+                                  memory_order_relaxed);
+    }
+}
+
+// Query available host/cgroup memory fraction in permille [0..1000], cached
+// for 50 ms to avoid syscall storms.
+uint32_t HelixMemoryControl_QueryFreeHostMemPermille(struct HelixHeap *heap);
+
+// Closed-loop post-GC & idle-tick controller updates (outside STW).
+void HelixMemoryControl_OnGcCycleEnd(struct HelixHeap *heap, bool isOldGc,
+                                     uint64_t cycleStartNs, uint64_t cycleEndNs,
+                                     uint32_t reclaimedRegions);
+void HelixMemoryControl_OnIdleTick(struct HelixHeap *heap);
+
+// Lazy background pre-touch of a bounded lookahead window of FREE/CLEAN
+// regions + bounded Linux 6.1+ MADV_COLLAPSE (strictly outside STW &
+// immediately yielding on stopThreads == true). Returns regions pre-touched.
+uint32_t HelixMemoryControl_PretouchStep(struct HelixHeap *heap,
+                                         uint32_t maxRegionsPerStep);
+
+// Runtime test/tuning setters (safe on single-threaded or quiescent heaps).
+void HelixMemoryControl_SetSoftMaxBytes(struct HelixHeap *heap,
+                                        size_t softMaxBytes);
+void HelixMemoryControl_SetIntensityPct(struct HelixHeap *heap,
+                                        uint32_t intensityPct);
+void HelixMemoryControl_SetMaxYoungBytes(struct HelixHeap *heap,
+                                         size_t maxYoungBytes);
+void HelixMemoryControl_SetEpsilonMode(struct HelixHeap *heap, bool enabled);
+void HelixMemoryControl_SetPretouchEnabled(struct HelixHeap *heap,
+                                           bool enabled);
+
+#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // HELIX_MEMORY_CONTROL_H

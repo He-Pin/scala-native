@@ -8,6 +8,7 @@
 
 #if defined(__linux__) && defined(__GLIBC__)
 #include <dlfcn.h>
+#include <stdint.h>
 #endif
 
 #if defined(__APPLE__)

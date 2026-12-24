@@ -17,8 +17,6 @@ private[scalanative] object HelixBarriers {
       cachedIsEvac: Option[nir.Val],
       cachedIsMarking: Option[nir.Val],
       cachedCardTableBias: Option[nir.Val],
-      cachedHeapDecodeBase: Option[nir.Val],
-      cachedStaticDecodeBase: Option[nir.Val],
       knownFinalFields: Map[(nir.Local, nir.Global.Member), nir.Val]
   )
   object HelixBlockState {
@@ -27,8 +25,6 @@ private[scalanative] object HelixBarriers {
         Set.empty,
         Set.empty,
         Set.empty,
-        None,
-        None,
         None,
         None,
         None,

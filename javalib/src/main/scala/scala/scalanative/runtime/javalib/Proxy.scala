@@ -5,7 +5,6 @@ package javalib
 import scala.concurrent.duration.FiniteDuration
 
 import scala.scalanative.annotation.alwaysinline
-import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.runtime.Intrinsics
 
 object Proxy {
@@ -48,13 +47,16 @@ object Proxy {
       copyLength: Int,
       newLength: Int
   ): scala.Array[AnyRef] = {
-    val origPtr = Intrinsics.castObjectToRawPtr(original)
-    val arrcls = ObjectHeader.rtti(origPtr)
+    if (original == null) throw new NullPointerException()
+    val srcPtr = Intrinsics.castObjectToRawPtr(original)
+    // Preserve the exact runtime array class (which may be a linker-defined or
+    // runtime-created subclass of ObjectArray).
+    val arrcls = ObjectHeader.rtti(srcPtr)
     Intrinsics
       .castRawPtrToObject(
         GC.copyOfRefs(
           arrcls,
-          origPtr,
+          srcPtr,
           Intrinsics.castIntToRawSizeUnsigned(srcPos),
           Intrinsics.castIntToRawSizeUnsigned(copyLength),
           Intrinsics.castIntToRawSizeUnsigned(newLength)
@@ -64,8 +66,7 @@ object Proxy {
   }
   @alwaysinline def GC_Helix_identityHashCode(obj: AnyRef): Int =
     if (obj == null) 0
-    else if (LinktimeInfo.isCompactObjectHeadersEnabled ||
-        LinktimeInfo.isMultithreadingEnabled) {
+    else if (MemoryLayout.Object.HasIdentityHashWord) {
       val ptr = Intrinsics.castObjectToRawPtr(obj)
       val lw = Intrinsics.loadInt(
         Intrinsics.elemRawPtr(

@@ -3,6 +3,7 @@
 
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
+#include "staticRoots.h"
 #include "staticSections.h"
 #include "stackOverflowGuards.h"
 #include <stdatomic.h>
@@ -1859,134 +1860,190 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }
 
-void HelixRootScanCursor_Init(HelixRootScanCursor *cursor) {
-    cursor->threads = cursor->inlineBuf;
-    cursor->count = 0;
-    atomic_init(&cursor->nextIdx, 0);
-
-    size_t cap = HELIX_ROOT_CURSOR_INLINE_CAP;
-    HelixMutatorThreads_ForEach(thread) {
-        if (cursor->count == cap) {
-            size_t newCap = cap * 2u;
-            MutatorThread **grown = NULL;
-            if (cursor->threads == cursor->inlineBuf) {
-                grown = (MutatorThread **)malloc(newCap * sizeof(MutatorThread *));
-                if (grown != NULL) {
-                    memcpy(grown, cursor->inlineBuf,
-                           cursor->count * sizeof(MutatorThread *));
-                }
-            } else {
-                grown = (MutatorThread **)realloc(
-                    cursor->threads, newCap * sizeof(MutatorThread *));
-            }
-            if (grown == NULL) {
-                break;
-            }
-            cursor->threads = grown;
-            cap = newCap;
-        }
-        cursor->threads[cursor->count++] = thread;
+#if !defined(SCALANATIVE_HELIX_STATEPOINT) && !defined(SCALANATIVE_HELIX_STACKFRAME)
+static int extractThreadStackRanges(MutatorThread *thread,
+                                    StackScanRange outRanges[2],
+                                    const RegistersBuffer **outRegs,
+                                    void **outAltStack,
+                                    size_t *outAltStackSize) {
+    *outAltStack = NULL;
+    *outAltStackSize = 0U;
+    word_t **stackBottom = thread->stackBottom;
+    intptr_t gcEntryTop =
+        atomic_load_explicit(&thread->gcEntryStackTop, memory_order_acquire);
+    word_t **stackTop = NULL;
+    const RegistersBuffer *regsToScan = &thread->registersBuffer;
+    if (gcEntryTop != 0) {
+        stackTop = (word_t **)gcEntryTop;
+        regsToScan = &thread->gcEntryRegisters;
+    } else {
+        do {
+            stackTop = HelixMutatorThread_GetStackTop(thread, false);
+        } while (stackTop == NULL);
     }
-}
+    *outRegs = regsToScan;
 
-void HelixRootScanCursor_Destroy(HelixRootScanCursor *cursor) {
-    if (cursor->threads != NULL && cursor->threads != cursor->inlineBuf) {
-        free(cursor->threads);
-    }
-    cursor->threads = NULL;
-    cursor->count = 0;
-    atomic_store_explicit(&cursor->nextIdx, 0, memory_order_relaxed);
-}
-
-MutatorThread *HelixRootScanCursor_Claim(HelixRootScanCursor *cursor) {
-    size_t idx =
-        atomic_fetch_add_explicit(&cursor->nextIdx, 1u, memory_order_relaxed);
-    if (idx >= cursor->count) {
-        return NULL;
-    }
-    return cursor->threads[idx];
-}
-
-static void initYoungRegionBits(HelixHeap *heap, uint32_t committed,
-                                uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS]) {
-    size_t nWords = ((size_t)committed + 63u) >> 6;
-    memset(youngBits, 0, nWords * sizeof(uint64_t));
-    for (uint32_t ri = 0; ri < committed; ri++) {
-        HelixRegion *rr = &heap->regions[ri];
-        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-            &rr->state, memory_order_relaxed);
-        if ((st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) &&
-            !HelixRegion_IsPinned(rr)) {
-            youngBits[ri >> 6] |= (1ULL << (ri & 63u));
+    stackBottom = (word_t **)threadStackScanBottom(thread->threadInfo, stackTop,
+                                                   stackBottom);
+#ifdef SCALANATIVE_THREAD_ALT_STACK
+    if (thread->threadInfo != NULL && thread->threadInfo->stackTop != NULL &&
+        thread->threadInfo->stackBottom != NULL &&
+        (isOnSignalHandlerStack(thread->threadInfo, stackTop) ||
+         !isOnThreadStack(thread->threadInfo, stackTop))) {
+        void *stackScanLimit = threadStackScanableLimit(thread->threadInfo);
+        stackTop =
+            (word_t **)(stackScanLimit != NULL ? stackScanLimit
+                                               : thread->threadInfo->stackTop);
+        if (thread->threadInfo->signalHandlerStack != NULL) {
+            *outAltStack = thread->threadInfo->signalHandlerStack;
+            *outAltStackSize = thread->threadInfo->signalHandlerStackSize;
         }
     }
+#endif
+
+    word_t **rangeStart = stackTop < stackBottom ? stackTop : stackBottom;
+    word_t **rangeEnd = stackTop < stackBottom ? stackBottom : stackTop;
+    return threadStackScanableRanges(rangeStart, rangeEnd, thread->threadInfo,
+                                     outRanges);
 }
 
-void HelixRoots_ScanThreadsStealing(HelixHeap *heap, uint32_t committed,
-                                    bool pinRegions, HelixRootFilter filter,
-                                    int32_t filterGroupId,
-                                    HelixRootScanCursor *cursor,
-                                    void *preciseOutOpt) {
-    if (cursor == NULL) {
+static inline bool helixAlignStackScanRange(StackScanRange r, uintptr_t *outLo,
+                                            uintptr_t *outHi) {
+    const uintptr_t alignMask = ~(sizeof(word_t) - 1U);
+    uintptr_t lo = (uintptr_t)r.from & alignMask;
+    uintptr_t hi = (uintptr_t)r.to & alignMask;
+    if (hi <= lo) {
+        return false;
+    }
+    *outLo = lo;
+    *outHi = hi;
+    return true;
+}
+#endif
+
+size_t HelixRoots_CollectLargeThreadStackChunks(MutatorThread *thread,
+                                                HelixStwRangeChunk *outChunks,
+                                                size_t maxChunks,
+                                                size_t *outAddedBytes) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT) || defined(SCALANATIVE_HELIX_STACKFRAME)
+    // Precise statepoint/stackframe/watermark walking must own the full stack
+    // traversal in HelixRoots_ScanThreadStack (avoid double conservative scan).
+    (void)thread;
+    (void)outChunks;
+    (void)maxChunks;
+    (void)outAddedBytes;
+    return 0U;
+#else
+    if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+        return 0U;
+    }
+    StackScanRange ranges[2];
+    const RegistersBuffer *regsToScan = NULL;
+    void *altStack = NULL;
+    size_t altStackSize = 0U;
+    int nRanges = extractThreadStackRanges(thread, ranges, &regsToScan,
+                                           &altStack, &altStackSize);
+    size_t produced = 0U;
+    size_t addedBytes = 0U;
+    for (int i = 0; i < nRanges; i++) {
+        uintptr_t lo = 0U;
+        uintptr_t hi = 0U;
+        if (!helixAlignStackScanRange(ranges[i], &lo, &hi)) {
+            continue;
+        }
+        size_t span = (size_t)(hi - lo);
+        if (span <= HELIX_STW_RANGE_CHUNK_BYTES) {
+            continue;
+        }
+        size_t need = (span + HELIX_STW_RANGE_CHUNK_BYTES - 1U) /
+                      HELIX_STW_RANGE_CHUNK_BYTES;
+        if (produced + need > maxChunks) {
+            return SIZE_MAX; // Overflow signal: caller falls back cleanly
+        }
+        for (uintptr_t p = lo; p < hi; p += HELIX_STW_RANGE_CHUNK_BYTES) {
+            uintptr_t chunkEnd = p + HELIX_STW_RANGE_CHUNK_BYTES;
+            if (chunkEnd > hi) {
+                chunkEnd = hi;
+            }
+            outChunks[produced].low = (void *)p;
+            outChunks[produced].high = (void *)chunkEnd;
+            outChunks[produced].isCustomRoot = false;
+            produced++;
+        }
+        addedBytes += span;
+    }
+    if (outAddedBytes != NULL) {
+        *outAddedBytes += addedBytes;
+    }
+    return produced;
+#endif
+}
+
+NO_SANITIZE void HelixRoots_ScanThreadStackWithChunking(HelixRootScanCtx *ctx,
+                                                        MutatorThread *thread,
+                                                        bool skipLargeRanges) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT) || defined(SCALANATIVE_HELIX_STACKFRAME)
+    (void)skipLargeRanges;
+    HelixRoots_ScanThreadStack(ctx, thread);
+    return;
+#else
+    if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
         return;
     }
-    HelixLocalStack rawYoungStack;
-    HelixLocalStack *rawYoungPtr = NULL;
-    if (filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
-        HelixLocalStack_Init(&rawYoungStack, &heap->oldMarkRawYoungRoots);
-        rawYoungPtr = &rawYoungStack;
+    StackScanRange ranges[2];
+    const RegistersBuffer *regsToScan = NULL;
+    void *altStack = NULL;
+    size_t altStackSize = 0U;
+    int nRanges = extractThreadStackRanges(thread, ranges, &regsToScan,
+                                           &altStack, &altStackSize);
+    if (altStack != NULL && altStackSize > 0U) {
+        HelixRoots_ScanConservativeRange(ctx, (word_t **)altStack,
+                                         altStackSize / sizeof(word_t),
+                                         sizeof(word_t));
     }
-    uint64_t youngBits[HELIX_YOUNG_BITSET_WORDS];
-    bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
-                         committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
-    if (useYoungBits) {
-        initYoungRegionBits(heap, committed, youngBits);
+    for (int i = 0; i < nRanges; i++) {
+        uintptr_t lo = 0U;
+        uintptr_t hi = 0U;
+        if (!helixAlignStackScanRange(ranges[i], &lo, &hi)) {
+            continue;
+        }
+        size_t spanBytes = (size_t)(hi - lo);
+        if (skipLargeRanges && spanBytes > HELIX_STW_RANGE_CHUNK_BYTES) {
+            continue;
+        }
+        HelixRoots_ScanConservativeRange(
+            ctx, (word_t **)lo, spanBytes / sizeof(word_t), sizeof(word_t));
     }
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
-    HelixRootScanCtx ctx = {.heap = heap,
-                       .committed = committed,
-                       .pinRegions = pinRegions,
-                       .filter = filter,
-                       .filterGroupId = filterGroupId,
-                       .onRoot = NULL,
-                       .userCtx = NULL,
-                       .rawYoungStack = rawYoungPtr,
-                       .bdYoung = false,
-                       .useYoungBits = useYoungBits,
-                       .youngBits = useYoungBits ? youngBits : NULL,
-                       .scannedBytes = 0ULL,
-                       .preciseOut = (HelixPreciseRootList *)preciseOutOpt,
-                       .spPreciseDeferred = 0,
-                       .spPrecisePinned = 0};
+
+    size_t regBytes = sizeof(thread->registersBuffer);
+    size_t regStride =
+#if defined(CAPTURE_SETJMP)
+        sizeof(uint32_t);
 #else
-    (void)preciseOutOpt;
-    HelixRootScanCtx ctx = {.heap = heap,
-                       .committed = committed,
-                       .pinRegions = pinRegions,
-                       .filter = filter,
-                       .filterGroupId = filterGroupId,
-                       .onRoot = NULL,
-                       .userCtx = NULL,
-                       .rawYoungStack = rawYoungPtr,
-                       .bdYoung = false,
-                       .useYoungBits = useYoungBits,
-                       .youngBits = useYoungBits ? youngBits : NULL,
-                       .scannedBytes = 0ULL};
+        sizeof(word_t);
 #endif
-    MutatorThread *thread;
-    while ((thread = HelixRootScanCursor_Claim(cursor)) != NULL) {
-        HelixRoots_ScanThreadStack(&ctx, thread);
+    HelixRoots_ScanConservativeRange(ctx, (word_t **)regsToScan,
+                                     regBytes / sizeof(word_t), regStride);
+
+    // Scan managed TLS slots (currentThread, currentNativeThread,
+    // currentLockStack). This handles mounted virtual threads accurately
+    // with temporary cycle-pinning only (zero permanent pinning!).
+    for (int i = 0; i < 3; i++) {
+        if (thread->tlsSlots[i] != NULL) {
+            uintptr_t val = *(uintptr_t *)thread->tlsSlots[i];
+            if (HelixHeap_ContainsAddr(ctx->heap, val)) {
+                scanConservativeWord(ctx, val);
+            }
+        }
     }
-    if (rawYoungPtr != NULL) {
-        HelixLocalStack_Flush(rawYoungPtr);
+#if defined(SCALANATIVE_HELIX_POST_OPT_SP) || defined(SCALANATIVE_PRECISE_STACK)
+    if (thread->currentException != NULL) {
+        uintptr_t excVal = (uintptr_t)thread->currentException;
+        if (HelixHeap_ContainsAddr(ctx->heap, excVal)) {
+            scanConservativeWord(ctx, excVal);
+        }
     }
-#if defined(SCALANATIVE_HELIX_STATEPOINT)
-    if (g_smLogMode >= 1 && preciseOutOpt != NULL) {
-        atomic_fetch_add_explicit(&g_spDeferred, (uint64_t)ctx.spPreciseDeferred,
-                                  memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_spPinned, (uint64_t)ctx.spPrecisePinned,
-                                  memory_order_relaxed);
-    }
+#endif
 #endif
 }
 
@@ -2032,11 +2089,21 @@ NO_SANITIZE void HelixRoots_ScanCustomRootRange(HelixRootScanCtx *ctx,
     }
     size_t bytes = (uintptr_t)high - (uintptr_t)low;
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
-    // Static `__sn_globals` holds only 64-bit module slots; scan via the fast
-    // 64-bit SIMD range scanner without 32-bit splitting.
+    // Static `__sn_globals` (64-bit module slots) and `runtimeClassPool`
+    // (16B-aligned runtime `java.lang.Class` RTTIs whose reference fields are
+    // wide 64-bit via `wideRefClasses`) hold zero 32-bit compressed slots;
+    // scan via the fast 64-bit SIMD range scanner without 32-bit splitting so
+    // 32-bit RTTI integers (flags/classRef/size) never cause false pins.
     const SNStaticSection *globalsSec = scalanative_static_globals_section();
-    if (globalsSec != NULL && low == (void *)globalsSec->start &&
-        high == (void *)globalsSec->end) {
+    uintptr_t rtPoolLo = (uintptr_t)scalanative_runtime_class_pool();
+    uintptr_t rtPoolHi =
+        rtPoolLo != 0U ? rtPoolLo + scalanative_runtime_class_pool_size() : 0U;
+    bool inWideStaticRoot =
+        (globalsSec != NULL && (uintptr_t)low >= (uintptr_t)globalsSec->start &&
+         (uintptr_t)high <= (uintptr_t)globalsSec->end) ||
+        (rtPoolHi > rtPoolLo && (uintptr_t)low >= rtPoolLo &&
+         (uintptr_t)high <= rtPoolHi);
+    if (inWideStaticRoot && (((uintptr_t)low & (sizeof(word_t) - 1U)) == 0U)) {
         size_t words = bytes / sizeof(word_t);
         HelixRoots_ScanConservativeRange(ctx, (word_t **)low, words,
                                          sizeof(word_t));
@@ -2143,7 +2210,7 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
     bool useYoungBits = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY &&
                          committed <= HELIX_YOUNG_BITSET_MAX_REGIONS);
     if (useYoungBits) {
-        initYoungRegionBits(heap, committed, youngBits);
+        HelixRoots_BuildReadOnlyYoungBits(heap, committed, youngBits);
     }
     bool bdYoung = (filter == HELIX_ROOT_FILTER_YOUNG_ONLY) && helixRootsBDEnabled();
     HelixRootScanCtx ctx = {.heap = heap,
@@ -2473,6 +2540,37 @@ size_t HelixRoots_ScanStackPrecise(HelixHeap *heap, uintptr_t returnAddr,
 }
 #endif // SCALANATIVE_HELIX_STATEPOINT
 
+
+
+NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
+                                              HelixRootObjectCallback onRoot,
+                                              void *userCtx) {
+    atomic_thread_fence(memory_order_seq_cst);
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    HelixRootScanCtx ctx = {.heap = heap,
+                            .committed = committed,
+                            .pinRegions = false,
+                            .filter = HELIX_ROOT_FILTER_ALL,
+                            .filterGroupId = -1,
+                            .onRoot = onRoot,
+                            .userCtx = userCtx};
+
+    HelixMutatorThreads_ForEach(thread) {
+        if (atomic_load_explicit(&thread->inHost, memory_order_acquire)) {
+            continue;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (thread->tlsSlots[i] != NULL) {
+                uintptr_t val = *(uintptr_t *)thread->tlsSlots[i];
+                if (HelixHeap_ContainsAddr(heap, val)) {
+                    scanConservativeWord(&ctx, val);
+                }
+            }
+        }
+    }
+    scanCustomRoots(&ctx);
+    GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
+}
 
 void HelixRoots_PrimeStackGuardCache(void) {
     // Prime stackOverflowGuards.h's TU-local non-atomic `static size_t

@@ -2,6 +2,8 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixCollectorInternal.h"
+#include "HelixAssist.h"
+#include "HelixVerify.h"
 
 void helix_workerYoungWeakProc(HelixHeap *heap) {
     helix_resetWorkerPlabs(heap);
@@ -121,11 +123,9 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
 // =============================================================================
 // Phase Implementation: Single-Phase Concurrent Young GC
 // =============================================================================
-static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
-                                  Object *owner, void *rawCtx) {
-    (void)owner;
-    YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
-    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
+                                         bool isWide, uintptr_t val,
+                                         YoungSlotCtx *ctx) {
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
 
@@ -139,8 +139,8 @@ static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
     bool youngCasWon = false;
     if (cset == HELIX_CSET_YOUNG) {
         resolved = helix_evacuateObjectImpl(
-            heap, (Object *)val, ctx->youngPlab, ctx->oldPlab, ctx->oldLeafPlab,
-            ctx, false, ctx->verifiedObjectStart, NULL);
+            heap, (Object *)val, ctx->youngPlabs, ctx->oldPlab,
+            ctx->oldLeafPlab, ctx, false, ctx->verifiedObjectStart, NULL);
         if (resolved != (Object *)val) {
             youngCasWon =
                 HelixSlot_CasStrong(slot, isWide, val, (uintptr_t)resolved,
@@ -283,6 +283,79 @@ static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
     }
 }
 
+static INLINE void youngVisitSlot(HelixHeap *heap, void *slot, bool isWide,
+                                  Object *owner, void *rawCtx) {
+    (void)owner;
+    YoungSlotCtx *ctx = (YoungSlotCtx *)rawCtx;
+    uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
+    youngVisitSlotWithVal(heap, slot, isWide, val, ctx);
+}
+
+// 16-slot (64B cache-line) NEON/AVX2 FilterNil -> `ptrBuf[64]` array scanner
+// for Young GC Step 2 large/bisected `Object[]` evacuation.
+static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
+                                        size_t startIdx, size_t endIdx,
+                                        YoungSlotCtx *sctx,
+                                        HelixLocalStack *local,
+                                        bool isParallel) {
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+    _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
+    const uintptr_t heapDecodeBase = scalanative_GC_helix_heap_decode_base;
+    uintptr_t ptrBuf[64];
+    size_t idxBuf[64];
+    size_t bufCount = 0U;
+    size_t i = startIdx;
+    size_t iter16 = 0U;
+    for (; i + 16U <= endIdx; i += 16U) {
+        uint32_t encs[16];
+        for (size_t k = 0U; k < 16U; k++) {
+            encs[k] = atomic_load_explicit(&elems[i + k], memory_order_relaxed);
+        }
+        size_t added = HelixSimd_FilterHeapRefs16Compressed(
+            encs, heapDecodeBase, HELIX_COMPRESSED_SHIFT, ptrBuf + bufCount,
+            idxBuf + bufCount, i);
+        if (added > 0U) {
+            atomic_thread_fence(memory_order_acquire);
+            bufCount += added;
+        }
+        if (bufCount >= 48U) {
+            for (size_t j = 0U; j < bufCount; j++) {
+                if (j + 4U < bufCount) {
+                    HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 4U]);
+                }
+                youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
+                                      ptrBuf[j], sctx);
+            }
+            bufCount = 0U;
+        }
+        if (isParallel && UNLIKELY((++iter16 & 15U) == 0U)) {
+            HelixLocalStack_ShareHalf(local);
+        }
+    }
+    if (bufCount > 0U) {
+        for (size_t j = 0U; j < bufCount; j++) {
+            youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
+                                  ptrBuf[j], sctx);
+        }
+    }
+    for (; i < endIdx; i++) {
+        uint32_t enc = atomic_load_explicit(&elems[i], memory_order_acquire);
+        if (HelixCompressed_IsHeapEnc(enc)) {
+            youngVisitSlotWithVal(heap, (void *)&elems[i], false,
+                                  HelixCompressed_DecodeHeap(enc), sctx);
+        }
+    }
+#else
+    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
+    for (size_t ei = startIdx; ei < endIdx; ei++) {
+        youngVisitSlot(heap, (void *)&elems[ei], false, (Object *)ah, sctx);
+        if (isParallel && UNLIKELY((ei & 255U) == 255U)) {
+            HelixLocalStack_ShareHalf(local);
+        }
+    }
+#endif
+}
+
 typedef struct HelixDeferredCardRange {
     size_t start;
     size_t end;
@@ -335,10 +408,10 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack_Init(&coOldYoungStack, &heap->oldMarkYoungQueue);
     HelixLocalStack coOldWeakStack;
     HelixLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
-    HelixLocalSpanQueue coOldSpans;
-    HelixLocalSpanQueue_Init(&coOldSpans, &heap->oldSpanQueue);
+    HelixSpanLocal coOldSpans;
+    HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
     HelixYoungWorkerStats stats = {0, 0};
-    HelixAllocBuffer *youngPlab = &(*helixWorkerYoungPlab());
+    HelixYoungPlabSet *youngPlabs = helixWorkerYoungPlabs();
     HelixAllocBuffer *oldPlab = &(*helixWorkerOldPlab());
     HelixAllocBuffer *oldLeafPlab = &(*helixWorkerOldLeafPlab());
 
@@ -382,6 +455,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     uint64_t localStallSpins = 0ULL;
 
     for (;;) {
+        if (isParallel) {
+            HelixSynchronizer_YieldIfStopPending();
+        }
         size_t cur = 0U;
         size_t scanEnd = 0U;
         uint32_t rIdx = 0U;
@@ -557,17 +633,31 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             }
         }
 
-        // Fine Gear / ForkJoin Claim inside active scannable region `rIdx`:
-        // 8 Fine-Gear quanta (512 cards = 256 KiB) per coarse CAS guarantees
-        // instant t = 0 multi-core fan-out on multi-MB Humongous / dense Old
-        // regions while cutting cursor CAS traffic 8x and letting idle sibling
-        // workers halve any busy slice down to 64-card (32 KiB) quanta.
+        // Adaptive ForkJoin Claim inside active scannable region `rIdx`:
+        // Scale claim width smoothly with committed card span and cap at
+        // half a region on small/medium heaps so Worker 0 never hoards an
+        // entire 256 KB region before sibling helpers start, while cutting
+        // cursor CAS traffic up to 4x on multi-GB heaps.
         _Static_assert(HELIX_CARD_FINE_BATCH == 64U,
                        "ForkJoin Young card quanta assume 64-card Fine Gear");
         _Static_assert(
             (HELIX_CARD_CSET_CLEAR_BATCH & 63U) == 0U,
             "CSet clear batch must preserve 64-card cursor alignment");
-        size_t maxClaim = useForkJoin ? (size_t)512U : fineBatch;
+        size_t maxClaim = fineBatch;
+        if (useForkJoin) {
+            if (heap->regionSize >= ((size_t)4U << 20)) {
+                maxClaim = (size_t)256U;
+            } else if (heap->regionSize >= ((size_t)1U << 20)) {
+                maxClaim = (size_t)128U;
+            }
+            if (cardsPerRegion >= 2U * fineBatch &&
+                maxClaim > (cardsPerRegion >> 1)) {
+                maxClaim = cardsPerRegion >> 1;
+            }
+            if (maxClaim < fineBatch) {
+                maxClaim = fineBatch;
+            }
+        }
         size_t claimEnd = cur + maxClaim;
         if (claimEnd > activeEnd)
             claimEnd = activeEnd;
@@ -659,7 +749,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 .oldWeakStack =
                                     oldMarking ? &coOldWeakStack : NULL,
                                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
-                                .youngPlab = youngPlab,
+                                .youngPlabs = youngPlabs,
                                 .oldPlab = oldPlab,
                                 .oldLeafPlab = oldLeafPlab,
                             };
@@ -724,7 +814,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                     .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                     .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
-                    .youngPlab = youngPlab,
+                    .youngPlabs = youngPlabs,
                     .oldPlab = oldPlab,
                     .oldLeafPlab = oldLeafPlab,
                 };
@@ -769,8 +859,15 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     void *pfRing[8];
     size_t pfHead = 0U;
     size_t pfCount = 0U;
+    uint32_t step2Objs = 0U;
     for (;;) {
+        if (isParallel) {
+            HelixSynchronizer_YieldIfStopPending();
+        }
         for (;;) {
+            if (isParallel && UNLIKELY((step2Objs++ & 63U) == 63U)) {
+                HelixSynchronizer_YieldIfStopPending();
+            }
             while (pfCount < 8U) {
                 void *nextRaw = HelixLocalStack_Pop(&local);
                 if (nextRaw == NULL) {
@@ -818,7 +915,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                 .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
-                .youngPlab = youngPlab,
+                .youngPlabs = youngPlabs,
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
             };
@@ -844,15 +941,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     };
                     HelixArraySliceQueue_Push(&heap->youngEvacArraySliceQueue,
                                               rem);
-                    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
-                    for (size_t ei = 0U; ei < HELIX_ARRAY_SLICE_THRESHOLD;
-                         ei++) {
-                        youngVisitSlot(heap, (void *)&elems[ei], false, obj,
-                                       &sctx);
-                        if (UNLIKELY((ei & 255U) == 255U)) {
-                            HelixLocalStack_ShareHalf(&local);
-                        }
-                    }
+                    youngVisitArrayRange(heap, ah, 0U,
+                                         HELIX_ARRAY_SLICE_THRESHOLD, &sctx,
+                                         &local, true);
                     HelixLocalStack_ShareHalf(&local);
                     continue;
                 }
@@ -923,17 +1014,13 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                 .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
-                .youngPlab = youngPlab,
+                .youngPlabs = youngPlabs,
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
             };
-            HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
-            for (uint32_t ei = ySlice.startIdx; ei < ySlice.endIdx; ei++) {
-                youngVisitSlot(heap, (void *)&elems[ei], false, arrObj, &sctx);
-                if (isParallel && UNLIKELY((ei & 255U) == 255U)) {
-                    HelixLocalStack_ShareHalf(&local);
-                }
-            }
+            youngVisitArrayRange(heap, ah, (size_t)ySlice.startIdx,
+                                 (size_t)ySlice.endIdx, &sctx, &local,
+                                 isParallel);
             if (isParallel) {
                 HelixLocalStack_ShareHalf(&local);
             }
@@ -998,7 +1085,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                             oldMarking ? &coOldYoungStack : NULL,
                         .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                         .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
-                        .youngPlab = youngPlab,
+                        .youngPlabs = youngPlabs,
                         .oldPlab = oldPlab,
                         .oldLeafPlab = oldLeafPlab,
                     };
@@ -1072,7 +1159,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             }
             localStallSpins++;
             if ((localStallSpins & 255U) == 255U) {
-                thread_yield();
+                Helix_MicroYield();
             } else {
                 Helix_CpuPause();
             }
@@ -1087,7 +1174,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack_Flush(&coOldStack);
     HelixLocalStack_Flush(&coOldYoungStack);
     HelixLocalStack_Flush(&coOldWeakStack);
-    HelixLocalSpanQueue_Flush(&coOldSpans);
+    HelixSpanLocal_Flush(&coOldSpans);
     if (stats.copiedBytes > 0) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
                                   stats.copiedBytes, memory_order_relaxed);
@@ -1143,7 +1230,7 @@ typedef struct SatbDyingCSetBridgeCtx {
     HelixLocalStack *remainStack;
     HelixWorkChunk **cleanYoungList;
     HelixLocalStack *weakStack;
-    HelixLocalSpanQueue *spans;
+    HelixSpanLocal *spans;
     Object *inlineBuf[512];
     Object **bridgeItems;
     size_t bridgeCount;
@@ -1156,7 +1243,7 @@ static inline void
 satbBridgeInit(SatbDyingCSetBridgeCtx *bctx, HelixLocalStack *oldStack,
                HelixLocalStack *youngStack, HelixLocalStack *remainStack,
                HelixWorkChunk **cleanYoungList, HelixLocalStack *weakStack,
-               HelixLocalSpanQueue *spans, uint32_t committed, bool isSTW) {
+               HelixSpanLocal *spans, uint32_t committed, bool isSTW) {
     bctx->oldStack = oldStack;
     bctx->youngStack = youngStack;
     bctx->remainStack = remainStack;
@@ -1398,11 +1485,11 @@ static void rewriteOldQueueForYoungCSetSTW(
         HelixLocalStack_Init(&fwdYoungStack, forwardedYoungDest);
     }
     HelixLocalStack bridgeWeakStack;
-    HelixLocalSpanQueue bridgeSpans;
+    HelixSpanLocal bridgeSpans;
     SatbDyingCSetBridgeCtx bctx;
     if (drainDyingCSetForSatb) {
         HelixLocalStack_Init(&bridgeWeakStack, &heap->oldWeakRefQueue);
-        HelixLocalSpanQueue_Init(&bridgeSpans, &heap->oldSpanQueue);
+        HelixSpanLocal_Init(&bridgeSpans, heap->oldSpanRing);
         satbBridgeInit(&bctx, separateOld ? &fwdOldStack : &keepStack,
                        separateYoung ? &fwdYoungStack : &keepStack, NULL, NULL,
                        &bridgeWeakStack, &bridgeSpans, committed, true);
@@ -1511,7 +1598,7 @@ static void rewriteOldQueueForYoungCSetSTW(
         }
         satbBridgeDestroy(&bctx);
         HelixLocalStack_Flush(&bridgeWeakStack);
-        HelixLocalSpanQueue_Flush(&bridgeSpans);
+        HelixSpanLocal_Flush(&bridgeSpans);
     }
 
     HelixLocalStack_Flush(&keepStack);
@@ -1553,12 +1640,12 @@ static void preRewriteOldQueueOutsideSTW(
     }
     HelixLocalStack bridgeYoungStack;
     HelixLocalStack bridgeWeakStack;
-    HelixLocalSpanQueue bridgeSpans;
+    HelixSpanLocal bridgeSpans;
     SatbDyingCSetBridgeCtx bctx;
     if (drainDyingCSetForSatb) {
         HelixLocalStack_Init(&bridgeYoungStack, &heap->oldMarkYoungQueue);
         HelixLocalStack_Init(&bridgeWeakStack, &heap->oldWeakRefQueue);
-        HelixLocalSpanQueue_Init(&bridgeSpans, &heap->oldSpanQueue);
+        HelixSpanLocal_Init(&bridgeSpans, heap->oldSpanRing);
         satbBridgeInit(&bctx, separateOld ? &fwdOldStack : &remainStack,
                        &bridgeYoungStack, &remainStack, cleanYoungList,
                        &bridgeWeakStack, &bridgeSpans, committed, false);
@@ -1665,7 +1752,7 @@ static void preRewriteOldQueueOutsideSTW(
         satbBridgeDestroy(&bctx);
         HelixLocalStack_Flush(&bridgeYoungStack);
         HelixLocalStack_Flush(&bridgeWeakStack);
-        HelixLocalSpanQueue_Flush(&bridgeSpans);
+        HelixSpanLocal_Flush(&bridgeSpans);
     }
 
     HelixLocalStack_Flush(&remainStack);
@@ -1690,6 +1777,168 @@ static void updateAndPruneOldMarkQueuesForYoungCSetSTW(HelixHeap *heap) {
     rewriteOldQueueForYoungCSetSTW(heap, &heap->oldWeakRefQueue,
                                    &heap->oldWeakRefQueue,
                                    &heap->oldWeakRefQueue, false, false, false);
+}
+
+// Bounded microsecond proportional Young assist batch invoked from
+// `HelixAssist_TryHelpActiveGC` when concurrent mutators are paced by
+// `activeYoungToSpaceReserve` while a Young GC is in flight. Drains up to 2
+// chunks / 25 us reusing tiny 512B PLABs (retiring ONCE at the end of the
+// burst so Survivor/Old copy stripes never accumulate 4-32 KiB PLAB tail
+// fragmentation) and yields immediately if an STW pause is requested.
+bool helix_assistYoungWorkChunk(HelixHeap *heap) {
+    HelixWorkChunk *chunk = HelixWorkQueue_PopChunk(&heap->youngWorkQueue);
+    if (chunk == NULL) {
+        return false;
+    }
+    const bool oldActive =
+        atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
+    const bool oldGroupActive =
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
+    const bool oldMarking =
+        atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);
+    const bool oldReclaimed =
+        atomic_load_explicit(&heap->oldReclaimedEver, memory_order_acquire);
+
+    HelixLocalStack local;
+    HelixLocalStack_Init(&local, &heap->youngWorkQueue);
+    HelixLocalStack youngWeakStack;
+    HelixLocalStack_Init(&youngWeakStack, &heap->youngWeakRefQueue);
+    HelixLocalStack coOldStack;
+    HelixLocalStack_Init(&coOldStack, &heap->oldMarkQueue);
+    HelixLocalStack coOldYoungStack;
+    HelixLocalStack_Init(&coOldYoungStack, &heap->oldMarkYoungQueue);
+    HelixLocalStack coOldWeakStack;
+    HelixLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
+    HelixSpanLocal coOldSpans;
+    HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
+    HelixYoungWorkerStats stats = {0, 0};
+    HelixYoungPlabSet localYoungPlabs;
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        localYoungPlabs.byAge[a].cursor = 0;
+        localYoungPlabs.byAge[a].limit = 0;
+        localYoungPlabs.byAge[a].spanStart = 0;
+        localYoungPlabs.byAge[a].regionId = UINT32_MAX;
+        localYoungPlabs.byAge[a].nextPlabSize = HELIX_ALLOC_BITMAP_WORD_BYTES;
+    }
+    HelixAllocBuffer localOldPlab = {0, 0, 0, UINT32_MAX,
+                                     HELIX_ALLOC_BITMAP_WORD_BYTES};
+    HelixAllocBuffer localOldLeafPlab = {0, 0, 0, UINT32_MAX,
+                                         HELIX_ALLOC_BITMAP_WORD_BYTES};
+
+    uint64_t batchStartNs = Time_current_nanos();
+    for (uint32_t batch = 0U; batch < 2U && chunk != NULL; batch++) {
+        for (size_t i = 0U; i < chunk->count; i++) {
+            if (UNLIKELY((i & 15U) == 15U &&
+                         atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                              memory_order_acquire))) {
+                // Re-queue remaining unvisited items in this chunk so zero work
+                // is dropped when yielding to an incoming STW pause.
+                for (size_t rem = i; rem < chunk->count; rem++) {
+                    HelixLocalStack_Push(&local, chunk->items[rem]);
+                }
+                HelixWorkQueue_RecycleChunk(&heap->youngWorkQueue, chunk);
+                chunk = NULL;
+                goto finish_assist_batch;
+            }
+            uintptr_t rawBits = (uintptr_t)chunk->items[i];
+            bool itemVerified =
+                ((rawBits & HELIX_YOUNG_ITEM_VERIFIED_TAG) != 0U) ||
+                !oldReclaimed;
+            Object *obj = HelixObject_ResolveForwarded(
+                (Object *)(rawBits & ~HELIX_YOUNG_ITEM_VERIFIED_TAG));
+            if (!HelixHeap_ContainsPtr(heap, obj))
+                continue;
+            uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+            HelixRegionState objSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[objRIdx].state, memory_order_relaxed);
+            bool objNeedsCard = (objSt == HELIX_REGION_OLD ||
+                                 objSt == HELIX_REGION_HUMONGOUS_START);
+            YoungSlotCtx sctx = {
+                .keepCardDirty = false,
+                .keepOldDeltaDirty = false,
+                .markSlotCardDirectly = objNeedsCard,
+                .verifiedObjectStart = itemVerified,
+                .lastDirtyCard = SIZE_MAX,
+                .oldGcActive = oldActive,
+                .oldGroupEvacActive = oldGroupActive,
+                .oldMarkingActive = oldMarking,
+                .fromEvacuatedCopy = true,
+                .youngStack = &local,
+                .youngWeakStack = &youngWeakStack,
+                .stats = &stats,
+                .oldMarkStack = oldMarking ? &coOldStack : NULL,
+                .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
+                .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
+                .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                .youngPlabs = &localYoungPlabs,
+                .oldPlab = &localOldPlab,
+                .oldLeafPlab = &localOldLeafPlab,
+            };
+            uintptr_t oh = HelixObject_LoadHeaderAcquire(obj);
+            if (UNLIKELY(oh == 0U || HelixObject_IsForwardedWord(oh)))
+                continue;
+            Rtti *oRtti = HelixObject_RttiFromHeader(oh);
+            if (UNLIKELY(Rtti_HasFlag(oRtti, RTTI_FLAG_IS_ARRAY) &&
+                         Rtti_ArrayScan(oRtti) == RTTI_ARRAY_SCAN_REFERENCES)) {
+                ArrayHeader *ah = (ArrayHeader *)obj;
+                size_t len = (size_t)ah->length;
+                if (UNLIKELY(len > 1024U) && len <= (size_t)UINT32_MAX) {
+                    // Hand off large Object[] arrays to the parallel array
+                    // slice queue instead of stalling a Managed mutator across
+                    // a multi-hundred-us assist scan.
+                    HelixArraySlice rem = {
+                        .array = (void *)obj,
+                        .startIdx = 0U,
+                        .endIdx = (uint32_t)len,
+                        .srcRegion = objRIdx,
+                        .flags =
+                            itemVerified ? HELIX_ARRAY_SLICE_FLAG_VERIFIED : 0U,
+                    };
+                    HelixArraySliceQueue_Push(&heap->youngEvacArraySliceQueue,
+                                              rem);
+                    continue;
+                }
+            }
+            bool includeSoft = !helix_shouldDeferReferenceKind(
+                heap, Rtti_ReferenceKind(oRtti));
+            visitObjectPreciseSlotsRange(heap, obj, 0, UINTPTR_MAX, includeSoft,
+                                         HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
+                                         &sctx);
+        }
+        HelixWorkQueue_RecycleChunk(&heap->youngWorkQueue, chunk);
+        chunk = NULL;
+        if (batch + 1U >= 2U ||
+            !atomic_load_explicit(&heap->youngAssistOpen,
+                                  memory_order_acquire) ||
+            atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                 memory_order_acquire) ||
+            (Time_current_nanos() - batchStartNs) >= 25000ULL) {
+            break;
+        }
+        chunk = HelixWorkQueue_PopChunk(&heap->youngWorkQueue);
+    }
+
+finish_assist_batch:
+    HelixLocalStack_Flush(&local);
+    HelixLocalStack_Flush(&youngWeakStack);
+    HelixLocalStack_Flush(&coOldStack);
+    HelixLocalStack_Flush(&coOldYoungStack);
+    HelixLocalStack_Flush(&coOldWeakStack);
+    HelixSpanLocal_Flush(&coOldSpans);
+    if (stats.copiedBytes > 0ULL) {
+        atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
+                                  stats.copiedBytes, memory_order_relaxed);
+    }
+    if (stats.promotedBytes > 0ULL) {
+        atomic_fetch_add_explicit(&heap->youngPromotedBytes,
+                                  stats.promotedBytes, memory_order_relaxed);
+    }
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        HelixHeap_RetirePlab(heap, &localYoungPlabs.byAge[a]);
+    }
+    HelixHeap_RetirePlab(heap, &localOldPlab);
+    HelixHeap_RetirePlab(heap, &localOldLeafPlab);
+    return true;
 }
 
 bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
@@ -1733,8 +1982,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
             }
             if (!callerIsMutator)
                 return false;
-            scalanative_GC_yield();
-            thread_yield();
+            HelixMutator_SafeYieldBackoff(true);
             continue;
         }
         bool expected = false;
@@ -1752,8 +2000,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 }
                 if (!callerIsMutator)
                     return false;
-                scalanative_GC_yield();
-                thread_yield();
+                HelixMutator_SafeYieldBackoff(true);
                 continue;
             }
             break;
@@ -1766,8 +2013,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         if (deduplicateStall) {
             helix_waitBgProgressSlice(heap, 1000000ULL);
         }
-        scalanative_GC_yield();
-        thread_yield();
+        HelixMutator_SafeYieldBackoff(true);
     }
 
     // Abort stale or proactive-background Young GC if usable pin-swept recycled
@@ -1812,10 +2058,13 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
                           memory_order_relaxed);
 
-    // Ensure cardSnapshot is mapped and normal GC helper workers are spawned
-    // BEFORE entering STW (never pthread_create inside STW).
+    // Ensure cardSnapshot is mapped and helper workers are spawned BEFORE
+    // entering STW (bursting to chasing threads when >= 1024 parked VTs exist
+    // so parallel Init-Young / Final-Mark STW root scanning stays < 1 ms).
     HelixHeap_EnsureYoungMetadata(heap);
-    HelixHeap_EnsureWorkersForTask(heap, false);
+    bool needVtStwBurst = atomic_load_explicit(&heap->specialObjectCountHint,
+                                               memory_order_relaxed) >= 1024U;
+    HelixHeap_EnsureWorkersForTask(heap, needVtStwBurst);
 
     // -------------------------------------------------------------------------
     // Short STW Init-Young
@@ -1835,7 +2084,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         HelixHeap_NotifyGcProgress(heap);
         return false;
     }
-    bool dbgTiming = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG);
+    uint64_t diagThreshY = HelixSynchronizer_DiagSlowStwNs();
+    bool dbgTiming =
+        (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) || (diagThreshY > 0ULL);
     uint64_t iyT0 = dbgTiming ? Time_current_nanos() : 0ULL;
     MemoryPools_beforeCollection();
 
@@ -1848,13 +2099,19 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     HelixHeap_ResetSurvivorAgeSlots(heap);
     HelixHeap_ClearRecycledGaps(heap);
 
-    // Clear Young-domain cycle pins on Young/Survivor regions (never touch
-    // HELIX_CYCLE_PIN_OLD_GROUP bits).
+    // Clear Young-domain cycle pins strictly on Young/Survivor regions via
+    // `youngRegionBitmap` (O(YoungRegions), skipping 64 Old/Free regions per
+    // cycle instead of scanning 16k+ committed descriptors inside STW).
     uint32_t committed = HelixHeap_CommittedRegions(heap);
-    for (uint32_t i = 0; i < committed; i++) {
-        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-            &heap->regions[i].state, memory_order_relaxed);
-        if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
+    uint32_t youngWordLimit = (committed + 63U) >> 6;
+    for (uint32_t w = 0U; w < youngWordLimit; w++) {
+        uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                             memory_order_relaxed);
+        while (bits != 0ULL) {
+            uint32_t i = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            if (i >= committed)
+                break;
             HelixRegion_ClearCyclePinMask(&heap->regions[i],
                                           HELIX_CYCLE_PIN_YOUNG);
         }
@@ -1878,161 +2135,118 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint64_t iyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
     uint64_t iyT3 = iyT2;
 
-    // Populate Young CSet (all non-empty, unpinned Young/Survivor regions).
-    // Pinned Young regions stay in place: mark their populated cards dirty for
-    // parallel card scanning outside STW, age them, and tenure permanently or
-    // repeatedly pinned Young regions in-place to HELIX_REGION_OLD so they do
-    // not re-trigger useless csetCount=0 Young cycles.
+    // Populate Young CSet (all non-empty, unpinned Young/Survivor regions) via
+    // phase-transition-safe sizing (`HelixAssist_ComputeYoungCSetBudget`) and
+    // O(YoungRegions) `youngRegionBitmap` traversal.
     bool oldActive =
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
     uint32_t freeNow =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    // Bound Young CSet size against total remaining To-Space headroom
-    // (currently free regions + remaining growable regions up to maxRegions)
-    // so every armed CSet region evacuates cleanly instead of hitting
-    // copyMem==NULL and emergency-pinning candidate regions.
+    uint32_t oldGroupRes = atomic_load_explicit(
+        &heap->activeOldGroupToSpaceReserve, memory_order_acquire);
+    uint32_t availFreeNow =
+        freeNow > oldGroupRes ? (freeNow - oldGroupRes) : 0U;
     uint32_t maxYoungCSet = UINT32_MAX;
     uint32_t growableR =
         heap->maxRegions > committed ? (heap->maxRegions - committed) : 0U;
-    uint32_t totalFreeHeadroom = freeNow + growableR;
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
-    double ewmaSurvForReserve = 0.0;
+    double estSurvForReserve = 0.0;
     uint32_t toSpaceBudgetCap = 0U;
-    if (totalFreeHeadroom == 0U) {
-        // Zero free/growable To-Space: never arm a doomed CSet that aborts on
-        // the first object and incurs a multi-ms STW rescue fixpoint. Still
-        // walk Young regions below so pinned Young regions can age/tenure
-        // in-place outside Old GC before cleanly returning csetCount == 0.
-        maxYoungCSet = 0U;
-    } else if (totalFreeHeadroom < committed) {
-        double ewmaSurv =
-            (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                         memory_order_relaxed) /
-            1000.0;
-        double peakSurv =
-            (double)atomic_load_explicit(&heap->youngSurvivalPeakPermille,
-                                         memory_order_relaxed) /
-            1000.0;
-        double estSurv = ewmaSurv * 1.5;
-        if (peakSurv > estSurv)
-            estSurv = peakSurv;
-        // Before GC #1 (no survival history yet), stay conservative at 0.40;
-        // once measured, allow the floor to drop to 0.15 so low-survival
-        // multi-GB online services evacuate 100% of Young without artificially
-        // capping CSet and triggering O(YoungSize) dirty-card rescans.
-        double floorSurv = atomic_load_explicit(&heap->youngGcCount,
-                                                memory_order_relaxed) == 0ULL
-                               ? 0.40
-                               : 0.15;
-        if (estSurv < floorSurv)
-            estSurv = floorSurv;
-        if (estSurv > 1.0)
-            estSurv = 1.0;
-        // Reserve regions are exclusively available to GC AllocCopy
-        // (allowReserve=true) while mutators share only headroom above
-        // reserveR; budget To-Space from exclusive reserve plus 1/2 of shared
-        // headroom (and protect the EWMA-derived slice via
-        // `activeYoungToSpaceReserve` during high-survival bursts when at
-        // maxRegions so concurrent mutators never starve To-Space).
-        uint32_t guaranteedToSpace =
-            totalFreeHeadroom < reserveR ? totalFreeHeadroom : reserveR;
-        uint32_t sharedHeadroom =
-            totalFreeHeadroom > reserveR ? (totalFreeHeadroom - reserveR) : 0U;
-        uint32_t toSpaceBudget = guaranteedToSpace + (sharedHeadroom >> 1);
-        ewmaSurvForReserve = ewmaSurv;
-        toSpaceBudgetCap = toSpaceBudget;
-        maxYoungCSet = (uint32_t)((double)toSpaceBudget / estSurv);
-        uint32_t minCSet = totalFreeHeadroom >= 4U ? 4U : totalFreeHeadroom;
-        if (maxYoungCSet < minCSet)
-            maxYoungCSet = minCSet;
-    }
+    HelixAssist_ComputeYoungCSetBudget(heap, committed, availFreeNow, growableR,
+                                       reserveR, &maxYoungCSet,
+                                       &estSurvForReserve, &toSpaceBudgetCap);
     uint32_t csetCount = 0;
     uint32_t pinnedYoungCount = 0;
     uint32_t remainingPinnedYoung = 0;
     bool partialYoungCSet = false;
     size_t csetSurvInputBytes = 0U;
-    for (uint32_t i = 0; i < committed; i++) {
-        HelixRegion *r = &heap->regions[i];
-        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-            &r->state, memory_order_relaxed);
-        if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR)
-            continue;
-        size_t usedBytes =
-            HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
-        if (usedBytes == 0)
-            continue;
-        bool isPinned = HelixRegion_IsPinned(r);
-        if (isPinned || csetCount >= maxYoungCSet) {
-            if (!isPinned) {
-                partialYoungCSet = true;
-            }
-            uintptr_t base =
-                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
-            size_t startCard = HelixHeap_CardIndex(heap, base);
-            size_t usedCards =
-                (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
-            if (usedCards > 0) {
-                // During an active Old GC, pinned/overflow Young regions cannot
-                // tenure in-place and Phase 4.3 scans all Young regions
-                // directly, so mark with `YOUNG_ONLY (2)` to keep Young GC
-                // scanning them without polluting `oldDeltaCards`.
-                memset(&heap->cardTable[startCard],
-                       oldActive ? HELIX_CARD_YOUNG_ONLY : HELIX_CARD_DIRTY,
-                       usedCards);
-            }
-            if (isPinned) {
-                pinnedYoungCount++;
-                uint8_t curAge =
-                    atomic_load_explicit(&r->age, memory_order_relaxed);
-                uint8_t nextAge = curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
-                atomic_store_explicit(&r->age, nextAge, memory_order_relaxed);
-                uint8_t promoAge = atomic_load_explicit(
-                    &heap->tenuringThreshold, memory_order_relaxed);
-                uint8_t floorAge =
-                    heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE
-                        ? heap->maxPromotionAge
-                        : (uint8_t)HELIX_PROMOTION_AGE;
-                if (promoAge < floorAge) {
-                    promoAge = floorAge;
+    for (uint32_t w = 0U; w < youngWordLimit; w++) {
+        uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                             memory_order_relaxed);
+        while (bits != 0ULL) {
+            uint32_t i = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            if (i >= committed)
+                break;
+            HelixRegion *r = &heap->regions[i];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR)
+                continue;
+            size_t usedBytes =
+                HelixRegion_UsedBytes(r, heap->heapBase, heap->regionShift);
+            if (usedBytes == 0)
+                continue;
+            bool isPinned = HelixRegion_IsPinned(r);
+            if (isPinned || csetCount >= maxYoungCSet) {
+                if (!isPinned) {
+                    partialYoungCSet = true;
                 }
-                if (!oldActive &&
-                    (nextAge >= promoAge ||
-                     atomic_load_explicit(&r->permanentPinCount,
-                                          memory_order_relaxed) > 0U)) {
-                    // Reset TAMS to base so post-Old-Mark `liveBitmap`
-                    // filtering treats every object in this newly promoted
-                    // region as allocate-black (`addr >= tams`).
-                    atomic_store_explicit(&r->tams, base, memory_order_release);
-                    atomic_store_explicit(&r->state, HELIX_REGION_OLD,
-                                          memory_order_release);
-                    helixUpdateRegionBitmaps(
-                        heap, i, HELIX_REGION_OLD,
-                        atomic_load_explicit(&r->regionFlags,
-                                             memory_order_acquire));
-                    HelixHeap_AccountRegionStateChange(heap, st,
-                                                       HELIX_REGION_OLD);
-                } else {
-                    if (st == HELIX_REGION_YOUNG) {
-                        atomic_store_explicit(&r->state,
-                                              HELIX_REGION_YOUNG_SURVIVOR,
-                                              memory_order_release);
+                uintptr_t base =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                size_t startCard = HelixHeap_CardIndex(heap, base);
+                size_t usedCards =
+                    (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+                if (usedCards > 0) {
+                    memset(&heap->cardTable[startCard],
+                           oldActive ? HELIX_CARD_YOUNG_ONLY : HELIX_CARD_DIRTY,
+                           usedCards);
+                }
+                if (isPinned) {
+                    pinnedYoungCount++;
+                    uint8_t curAge =
+                        atomic_load_explicit(&r->age, memory_order_relaxed);
+                    uint8_t nextAge =
+                        curAge < 255U ? (uint8_t)(curAge + 1U) : 255U;
+                    atomic_store_explicit(&r->age, nextAge,
+                                          memory_order_relaxed);
+                    uint8_t promoAge = atomic_load_explicit(
+                        &heap->tenuringThreshold, memory_order_relaxed);
+                    uint8_t floorAge =
+                        heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE
+                            ? heap->maxPromotionAge
+                            : (uint8_t)HELIX_PROMOTION_AGE;
+                    if (promoAge < floorAge) {
+                        promoAge = floorAge;
                     }
-                    // Tag with HELIX_CYCLE_PIN_YOUNG even if skipped solely due
-                    // to permanentPinCount > 0 during oldActive so a mid-cycle
-                    // unpin cannot leak dead bytes into unpinnedSurvAgeBytes.
-                    HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
-                    remainingPinnedYoung++;
+                    if (!oldActive &&
+                        (nextAge >= promoAge ||
+                         atomic_load_explicit(&r->permanentPinCount,
+                                              memory_order_relaxed) > 0U)) {
+                        // Clear Young cycle pin immediately before tenuring to
+                        // OLD (which clears this region from
+                        // youngRegionBitmap).
+                        HelixRegion_ClearCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+                        atomic_store_explicit(&r->tams, base,
+                                              memory_order_release);
+                        atomic_store_explicit(&r->state, HELIX_REGION_OLD,
+                                              memory_order_release);
+                        helixUpdateRegionBitmaps(
+                            heap, i, HELIX_REGION_OLD,
+                            atomic_load_explicit(&r->regionFlags,
+                                                 memory_order_acquire));
+                        HelixHeap_AccountRegionStateChange(heap, st,
+                                                           HELIX_REGION_OLD);
+                    } else {
+                        if (st == HELIX_REGION_YOUNG) {
+                            atomic_store_explicit(&r->state,
+                                                  HELIX_REGION_YOUNG_SURVIVOR,
+                                                  memory_order_release);
+                        }
+                        HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+                        remainingPinnedYoung++;
+                    }
                 }
+                continue;
             }
-            continue;
+            atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                  HELIX_CSET_YOUNG, memory_order_release);
+            if (st == HELIX_REGION_YOUNG_SURVIVOR &&
+                atomic_load_explicit(&r->age, memory_order_relaxed) >= 1U) {
+                csetSurvInputBytes += usedBytes;
+            }
+            csetCount++;
         }
-        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
-                              HELIX_CSET_YOUNG, memory_order_release);
-        if (st == HELIX_REGION_YOUNG_SURVIVOR &&
-            atomic_load_explicit(&r->age, memory_order_relaxed) >= 1U) {
-            csetSurvInputBytes += usedBytes;
-        }
-        csetCount++;
     }
     atomic_store_explicit(&heap->lastYoungPinnedRegions, remainingPinnedYoung,
                           memory_order_release);
@@ -2049,9 +2263,17 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         HelixWorkQueue_Clear(&heap->youngWorkQueue);
         HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
         HelixWorkQueue_Clear(&heap->youngWeakRefQueue);
-        for (uint32_t i = 0; i < committed; i++) {
-            HelixRegion_ClearCyclePinMask(&heap->regions[i],
-                                          HELIX_CYCLE_PIN_YOUNG);
+        for (uint32_t w = 0U; w < youngWordLimit; w++) {
+            uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                                 memory_order_relaxed);
+            while (bits != 0ULL) {
+                uint32_t i = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ULL;
+                if (i >= committed)
+                    break;
+                HelixRegion_ClearCyclePinMask(&heap->regions[i],
+                                              HELIX_CYCLE_PIN_YOUNG);
+            }
         }
         HelixSynchronizer_Release(callerIsMutator);
         atomic_store_explicit(&heap->youngGcActive, false,
@@ -2083,33 +2305,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
                           memory_order_relaxed);
 
-    if (growableR == 0U && toSpaceBudgetCap > reserveR) {
-        // Protect committed To-Space across ALL survival regimes on fixed-cap
-        // heaps (not only >= 15%): low-survival cycles with large csetCount
-        // (e.g. 227 regions at 11% EWMA) still exceed `reserveR` on modest
-        // spikes, while 8-12 GB heaps stay below `reserveR` (zero throttling).
-        double minResSurv = atomic_load_explicit(&heap->youngGcCount,
-                                                 memory_order_relaxed) == 0ULL
-                                ? 0.25
-                                : 0.10;
-        double resSurv =
-            ewmaSurvForReserve > minResSurv ? ewmaSurvForReserve : minResSurv;
-        double exactNeed = (double)csetCount * resSurv * 1.35;
-        uint32_t ceilNeed = (uint32_t)exactNeed;
-        if ((double)ceilNeed < exactNeed)
-            ceilNeed++;
-        uint32_t neededReserve = ceilNeed + 5U;
-        if (neededReserve > toSpaceBudgetCap)
-            neededReserve = toSpaceBudgetCap;
-        if (neededReserve > freeNow)
-            neededReserve = freeNow;
-        atomic_store_explicit(&heap->activeYoungToSpaceReserve,
-                              neededReserve > reserveR ? neededReserve : 0U,
-                              memory_order_release);
-    } else {
-        atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
-                              memory_order_release);
-    }
+    uint32_t youngReserve = HelixAssist_ComputeYoungToSpaceReserve(
+        heap, committed, availFreeNow, growableR, reserveR, csetCount,
+        estSurvForReserve, toSpaceBudgetCap);
+    atomic_store_explicit(&heap->activeYoungToSpaceReserve, youngReserve,
+                          memory_order_release);
 
     if (coRunningOldMark) {
         atomic_fetch_add_explicit(&heap->coRunYoungDuringOldMarkCount, 1,
@@ -2139,22 +2339,37 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_thread_fence(memory_order_seq_cst);
     uint64_t iyT4 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
-    if (UNLIKELY(dbgTiming && (iyT4 - iyT0) >= 500000ULL)) {
-        GC_LOG_DEBUG("Helix Init-Young STW slow (%.3fms): prep=%.3fms "
-                     "roots=%.3fms spec=%.3fms cset=%.3fms csetCount=%u "
-                     "free=%u maxCSet=%u specCount=%zu",
-                     (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
-                     (double)(iyT2 - iyT1) / 1e6, (double)(iyT3 - iyT2) / 1e6,
-                     (double)(iyT4 - iyT3) / 1e6, csetCount, freeNow,
-                     maxYoungCSet, heap->specialObjectCount);
+    if (UNLIKELY(dbgTiming &&
+                 (iyT4 - iyT0) >=
+                     (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        if (diagThreshY > 0ULL) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_IY] total=%.3fms prep=%.3fms roots=%.3fms "
+                    "cset=%.3fms csetCount=%u free=%u maxCSet=%u spec=%zu\n",
+                    (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
+                    (double)(iyT2 - iyT1) / 1e6, (double)(iyT4 - iyT3) / 1e6,
+                    csetCount, freeNow, maxYoungCSet, heap->specialObjectCount);
+        } else {
+            GC_LOG_DEBUG(
+                "Helix Init-Young STW slow (%.3fms): prep=%.3fms "
+                "roots=%.3fms spec=%.3fms cset=%.3fms csetCount=%u "
+                "free=%u maxCSet=%u specCount=%zu",
+                (double)(iyT4 - iyT0) / 1e6, (double)(iyT1 - iyT0) / 1e6,
+                (double)(iyT2 - iyT1) / 1e6, (double)(iyT3 - iyT2) / 1e6,
+                (double)(iyT4 - iyT3) / 1e6, csetCount, freeNow, maxYoungCSet,
+                heap->specialObjectCount);
+        }
     }
 
     // -------------------------------------------------------------------------
     // Concurrent Single-Phase Mark-and-Copy & Reference Updating
     // -------------------------------------------------------------------------
+    bool switchedYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
     HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
+    HelixAssist_OpenYoung(heap);
     HelixHeap_RunYoungEvacTask(heap, snapshotCards, csetCount,
                                pinnedYoungCount);
+    HelixAssist_CloseYoung(heap);
 
     // If co-running with Old Phase 1 Concurrent Mark, pause helix_workerOldMark
     // threads OUTSIDE STW before Finish-Young and pre-rewrite non-CSet /
@@ -2178,6 +2393,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                      &heap->oldWeakRefQueue, &cleanOldWeakHead,
                                      NULL, false, false, false);
     }
+    helix_leaveUnmanagedForGcWork(switchedYoung);
 
     // -------------------------------------------------------------------------
     // Short STW Finish-Young
@@ -2196,10 +2412,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
     HelixRoots_ResetUnrelocatedBusyFlag();
-#endif
-    helix_processYoungWeakSlotsSTW(heap);
-    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true);
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
     HelixRoots_RelocateWaitingStacksSTW(heap, HELIX_CSET_YOUNG);
 #endif
     uint64_t fyT2 = dbgTiming ? Time_current_nanos() : 0ULL;
@@ -2207,11 +2419,15 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // If any armed Young CSet region became emergency-pinned (OOM) or
     // permanently pinned during concurrent evacuation (or by a fail-closed
     // StackFrameSlice fallback above), run the allocation-free fixpoint to
-    // update forwarded peer refs / pin un-forwarded peers before freeing the
-    // remaining CSet regions.
+    // update forwarded peer refs / pin un-forwarded peers before updating
+    // weak/special tables or freeing the remaining CSet regions.
     uint32_t committedEnd = HelixHeap_CommittedRegions(heap);
     helix_rescuePinnedCSetRegionsSTW(heap, HELIX_CSET_YOUNG, NULL,
                                      committedEnd);
+    helix_processYoungWeakSlotsSTW(heap);
+    helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true,
+                                          HELIX_CYCLE_PIN_YOUNG);
+
     uint64_t fyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     if (coRunningOldMark) {
@@ -2241,7 +2457,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_thread_fence(memory_order_seq_cst);
         HelixSynchronizer_Release(callerIsMutator);
 
+        bool switchedWeak = helix_enterUnmanagedForGcWork(callerIsMutator);
         HelixHeap_RunYoungWeakProcTask(heap);
+        helix_leaveUnmanagedForGcWork(switchedWeak);
 
         // Tiny Reclaim-Young STW: disarm HELIX_WEAK_PROC_YOUNG, drain any
         // residual Window-B Young work items produced during concurrent weak
@@ -2259,23 +2477,32 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         }
     }
 
+    HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_YOUNG, HELIX_CSET_YOUNG,
+                         HELIX_CYCLE_PIN_YOUNG);
+
     // Reclaim every Young CSet region that was not pinned in place.
-    // Defer bitmap/card metadata zeroing outside STW (in parallel across GC
-    // workers) so Finish-Young STW stays O(1) sub-millisecond even on 4-12 GB
-    // heaps where Young CSet spans thousands of regions. Keep inline frees for
-    // the rare Phase 2/3 non-Mark Old overlap (protects CRDT reads in Phase 3)
-    // and for the first 8 regions when free headroom is tight.
+    // Defer bitmap/card/CRDT metadata zeroing outside STW (in parallel across
+    // GC workers) across ALL phases so Finish-Young STW stays strictly <1 ms
+    // even on 4-12 GB heaps when overlapping with Old Phase 2/3
+    // (`workerOldBuildRSet` skips `YOUNG`/`YOUNG_SURVIVOR`/`RECLAIMING` regions
+    // before touching CRDT or bitmaps, and `HelixGrouping` inspects `OLD`
+    // regions only). Keep only a tiny region-size-scaled inline seed when free
+    // headroom is tight.
     bool oldActiveNow =
         atomic_load_explicit(&heap->oldGcActive, memory_order_acquire);
-    int curPhaseNow = atomic_load_explicit(&heap->phase, memory_order_acquire);
-    bool canDeferReclaim = (!oldActiveNow) || coRunningOldMark ||
-                           (curPhaseNow == HELIX_PHASE_OLD_EVAC_GROUP);
+    const bool canDeferReclaim = true;
     uint32_t reserveREnd = HelixHeap_MinFreeReserveRegions(heap);
     uint32_t freeBeforeReclaim =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t inlineTarget = 0U;
-    if (!canDeferReclaim || freeBeforeReclaim <= reserveREnd + 8U) {
-        inlineTarget = (heap->regionSize <= ((size_t)512U << 10)) ? 16U : 8U;
+    if (freeBeforeReclaim <= reserveREnd + 8U) {
+        if (heap->regionSize <= ((size_t)512U << 10)) {
+            inlineTarget = 16U;
+        } else if (heap->regionSize <= ((size_t)2U << 20)) {
+            inlineTarget = 4U;
+        } else {
+            inlineTarget = 2U;
+        }
     }
     atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
                           memory_order_release);
@@ -2289,77 +2516,117 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     memset(unpinnedSurvAgeBytes, 0, sizeof(unpinnedSurvAgeBytes));
     memset(survAgeRegions, 0, sizeof(survAgeRegions));
     committedEnd = HelixHeap_CommittedRegions(heap);
-    for (uint32_t i = 0; i < committedEnd; i++) {
-        if (heap->csetTable[i] == HELIX_CSET_YOUNG) {
-            heap->csetTable[i] = HELIX_CSET_NONE;
-            if (!HelixRegion_IsPinnedForDomain(&heap->regions[i],
-                                               HELIX_CYCLE_PIN_YOUNG)) {
-                if (!canDeferReclaim || reclaimed < inlineTarget) {
-                    HelixHeap_FreeRegion(heap, i);
-                } else {
-                    HelixHeap_DeferFreeRegionSTW(heap, i);
-                    heap->youngReclaimIds[deferredYoungReclaim++] = i;
-                }
-                reclaimed++;
-            } else {
-                emergencyPinnedYoung++;
-                atomic_store_explicit(&heap->oldReclaimedEver, true,
-                                      memory_order_release);
-#if defined(SCALANATIVE_HELIX_STACKFRAME)
-                if (!HelixRoots_HasUnrelocatedBusySlice()) {
-                    helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
-                } else {
-                    HelixRegion *yr = &heap->regions[i];
-                    HelixRegionState yst =
-                        (HelixRegionState)atomic_load_explicit(
-                            &yr->state, memory_order_relaxed);
-                    if (yst == HELIX_REGION_YOUNG) {
-                        if (atomic_load_explicit(&yr->age,
-                                                 memory_order_relaxed) == 0U) {
-                            atomic_store_explicit(&yr->age, 1U,
-                                                  memory_order_relaxed);
-                        }
-                        atomic_store_explicit(&yr->state,
-                                              HELIX_REGION_YOUNG_SURVIVOR,
-                                              memory_order_release);
-                        HelixHeap_AccountRegionStateChange(
-                            heap, HELIX_REGION_YOUNG,
-                            HELIX_REGION_YOUNG_SURVIVOR);
+    uint32_t endWordLimit = (committedEnd + 63U) >> 6;
+    uint32_t scrubInlineIds[64];
+    uint32_t *scrubIds = scrubInlineIds;
+    uint32_t scrubCap = 64U;
+    uint32_t scrubCount = 0U;
+    for (uint32_t w = 0U; w < endWordLimit; w++) {
+        uint64_t bits = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                             memory_order_relaxed);
+        while (bits != 0ULL) {
+            uint32_t i = (w << 6) + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1ULL;
+            if (i >= committedEnd)
+                break;
+            if (heap->csetTable[i] == HELIX_CSET_YOUNG) {
+                heap->csetTable[i] = HELIX_CSET_NONE;
+                if (!HelixRegion_IsPinnedForDomain(&heap->regions[i],
+                                                   HELIX_CYCLE_PIN_YOUNG)) {
+                    if (!canDeferReclaim || reclaimed < inlineTarget) {
+                        HelixHeap_FreeRegion(heap, i);
+                    } else {
+                        HelixHeap_DeferFreeRegionSTW(heap, i);
+                        heap->youngReclaimIds[deferredYoungReclaim++] = i;
                     }
-                }
-#else
-                helix_scrubForwardedShellsInPinnedRegionSTW(heap, i);
+                    reclaimed++;
+                } else {
+                    emergencyPinnedYoung++;
+                    atomic_store_explicit(&heap->oldReclaimedEver, true,
+                                          memory_order_release);
+                    bool allowScrub = true;
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+                    if (HelixRoots_HasUnrelocatedBusySlice()) {
+                        allowScrub = false;
+                        HelixRegion *yr = &heap->regions[i];
+                        HelixRegionState yst =
+                            (HelixRegionState)atomic_load_explicit(
+                                &yr->state, memory_order_relaxed);
+                        if (yst == HELIX_REGION_YOUNG) {
+                            if (atomic_load_explicit(&yr->age,
+                                                     memory_order_relaxed) ==
+                                0U) {
+                                atomic_store_explicit(&yr->age, 1U,
+                                                      memory_order_relaxed);
+                            }
+                            atomic_store_explicit(&yr->state,
+                                                  HELIX_REGION_YOUNG_SURVIVOR,
+                                                  memory_order_release);
+                            HelixHeap_AccountRegionStateChange(
+                                heap, HELIX_REGION_YOUNG,
+                                HELIX_REGION_YOUNG_SURVIVOR);
+                        }
+                    }
 #endif
-                HelixRegion_ClearCyclePinMask(&heap->regions[i],
-                                              HELIX_CYCLE_PIN_YOUNG);
-            }
-        } else {
-            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-                &heap->regions[i].state, memory_order_relaxed);
-            if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
-                bool wasYoungPinned = HelixRegion_IsPinnedForDomain(
-                    &heap->regions[i], HELIX_CYCLE_PIN_YOUNG);
-                HelixRegion_ClearCyclePinMask(&heap->regions[i],
-                                              HELIX_CYCLE_PIN_YOUNG);
-                if (st == HELIX_REGION_YOUNG_SURVIVOR) {
-                    uint8_t age = atomic_load_explicit(&heap->regions[i].age,
-                                                       memory_order_relaxed);
-                    if (age >= 1U) {
-                        uint8_t bucket = (age <= HELIX_MAX_PROMOTION_AGE)
-                                             ? age
-                                             : (uint8_t)HELIX_MAX_PROMOTION_AGE;
-                        size_t used = HelixRegion_UsedBytes(&heap->regions[i],
-                                                            heap->heapBase,
-                                                            heap->regionShift);
-                        survAgeBytes[bucket] += used;
-                        survAgeRegions[bucket]++;
-                        if (!wasYoungPinned) {
-                            unpinnedSurvAgeBytes[bucket] += used;
+                    if (allowScrub) {
+                        if (scrubCount == scrubCap) {
+                            uint32_t newCap = scrubCap * 2U;
+                            uint32_t *grown =
+                                (uint32_t *)malloc(newCap * sizeof(uint32_t));
+                            if (grown != NULL) {
+                                memcpy(grown, scrubIds,
+                                       scrubCount * sizeof(uint32_t));
+                                if (scrubIds != scrubInlineIds) {
+                                    free(scrubIds);
+                                }
+                                scrubIds = grown;
+                                scrubCap = newCap;
+                            }
+                        }
+                        if (scrubCount < scrubCap) {
+                            scrubIds[scrubCount++] = i;
+                        } else {
+                            helix_scrubForwardedShellsInPinnedRegionSTW(heap,
+                                                                        i);
+                        }
+                    }
+                    HelixRegion_ClearCyclePinMask(&heap->regions[i],
+                                                  HELIX_CYCLE_PIN_YOUNG);
+                }
+            } else {
+                HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                    &heap->regions[i].state, memory_order_relaxed);
+                if (st == HELIX_REGION_YOUNG || st == HELIX_REGION_YOUNG_SURVIVOR) {
+                    bool wasYoungPinned = HelixRegion_IsPinnedForDomain(
+                        &heap->regions[i], HELIX_CYCLE_PIN_YOUNG);
+                    HelixRegion_ClearCyclePinMask(&heap->regions[i],
+                                                  HELIX_CYCLE_PIN_YOUNG);
+                    if (st == HELIX_REGION_YOUNG_SURVIVOR) {
+                        uint8_t age = atomic_load_explicit(&heap->regions[i].age,
+                                                           memory_order_relaxed);
+                        if (age >= 1U) {
+                            uint8_t bucket = (age <= HELIX_MAX_PROMOTION_AGE)
+                                                 ? age
+                                                 : (uint8_t)HELIX_MAX_PROMOTION_AGE;
+                            size_t used = HelixRegion_UsedBytes(&heap->regions[i],
+                                                                heap->heapBase,
+                                                                heap->regionShift);
+                            survAgeBytes[bucket] += used;
+                            survAgeRegions[bucket]++;
+                            if (!wasYoungPinned) {
+                                unpinnedSurvAgeBytes[bucket] += used;
+                            }
                         }
                     }
                 }
             }
         }
+    }
+    if (scrubCount > 0U) {
+        helix_scrubPinnedCSetRegionsSTW(heap, scrubIds, scrubCount);
+    }
+    if (scrubIds != scrubInlineIds) {
+        free(scrubIds);
     }
     // Publish exact post-cycle pinned Young count (also guards against any
     // concurrent tryGrowLocked during evacuation).
@@ -2375,16 +2642,41 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // Update historical promotion rate (free-space estimate) and adaptive Young
     // GC pacing metrics (survival ratio, allocation velocity, cycle duration).
     uint64_t nowNs = Time_current_nanos();
-    double elapsedSec = (double)(nowNs - heap->lastYoungGcTimeNs) / 1e9;
-    heap->lastYoungGcTimeNs = nowNs;
     uint64_t prevYoungCount =
         atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
+    uint64_t prevYoungNs = heap->lastYoungGcTimeNs;
+    uint64_t youngIntervalNs =
+        (prevYoungCount > 0ULL && prevYoungNs > 0ULL && nowNs > prevYoungNs)
+            ? (nowNs - prevYoungNs)
+            : UINT64_MAX;
+    double elapsedSec = (prevYoungNs > 0ULL && nowNs > prevYoungNs)
+                            ? ((double)(nowNs - prevYoungNs) / 1e9)
+                            : 0.0;
+    heap->lastYoungGcTimeNs = nowNs;
+    HelixHeap_NoteEcoActivity(heap, nowNs, youngIntervalNs, false);
     uint64_t copiedBytes =
         atomic_load_explicit(&heap->youngEvacCopiedBytes, memory_order_relaxed);
     uint64_t promotedBytes =
         atomic_load_explicit(&heap->youngPromotedBytes, memory_order_relaxed);
     if (elapsedSec > 1e-6) {
         double instPromo = (double)promotedBytes / elapsedSec;
+        uint64_t prevDirectNs = atomic_load_explicit(
+            &heap->lastDirectOldSampleNs, memory_order_acquire);
+        if (prevDirectNs == 0ULL) {
+            atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
+                                  memory_order_release);
+        } else if (nowNs > prevDirectNs) {
+            double directElapsedSec = (double)(nowNs - prevDirectNs) / 1e9;
+            if (directElapsedSec > 1e-5) {
+                uint64_t directOldBytes = atomic_exchange_explicit(
+                    &heap->directOldAllocBytes, 0ULL, memory_order_acq_rel);
+                atomic_store_explicit(&heap->lastDirectOldSampleNs, nowNs,
+                                      memory_order_release);
+                if (directOldBytes > 0ULL) {
+                    instPromo += (double)directOldBytes / directElapsedSec;
+                }
+            }
+        }
         double prevRate = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                        memory_order_relaxed);
         double blended = prevYoungCount == 0
@@ -2456,77 +2748,37 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     //   stays within 25% of non-Old capacity, dropping immediately back to
     //   HELIX_PROMOTION_AGE when Survivor pressure or retention rises.
     {
-        uint8_t minAge = (heap->maxPromotionAge < (uint8_t)HELIX_PROMOTION_AGE)
-                             ? heap->maxPromotionAge
-                             : (uint8_t)HELIX_PROMOTION_AGE;
-        if (minAge < (uint8_t)HELIX_MIN_PROMOTION_AGE) {
-            minAge = (uint8_t)HELIX_MIN_PROMOTION_AGE;
-        }
-        uint8_t curThresh = atomic_load_explicit(&heap->tenuringThreshold,
-                                                 memory_order_relaxed);
-        bool hadFallbackPromo = atomic_load_explicit(
-            &heap->youngFallbackPromoted, memory_order_relaxed);
-        size_t cohortSurv = 0U;
-        for (uint8_t a = 2U; a <= (uint8_t)HELIX_MAX_PROMOTION_AGE; a++) {
-            cohortSurv += unpinnedSurvAgeBytes[a];
-        }
-        if (curThresh >= 2U) {
-            cohortSurv += (size_t)promotedBytes;
-        }
-        // Single-cycle exact cohort retention: `csetSurvInputBytes` measures
-        // strictly the armed `YOUNG_SURVIVOR` (age >= 1) regions evacuated in
-        // THIS cycle, while `cohortSurv` sums strictly unpinned To-Space
-        // survivors (age >= 2) + non-fallback promotions, remaining exact
-        // under both persistent pinning (`remainingPinnedYoung > 0`) and
-        // mid-cycle pin/unpin transitions.
-        bool highCohortRetention =
-            !partialYoungCSet && emergencyPinnedYoung == 0U &&
-            !hadFallbackPromo && csetSurvInputBytes >= heap->regionSize &&
-            (uint64_t)cohortSurv * 100ULL >=
-                (uint64_t)csetSurvInputBytes * 75ULL;
-
-        uint64_t survEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
-                                                 memory_order_relaxed);
-        uint8_t effMaxAge = heap->maxPromotionAge;
-        if ((committedEnd < 64U || survEwma >= 350ULL || highCohortRetention) &&
-            effMaxAge > minAge) {
-            effMaxAge = minAge;
-        }
-        if (effMaxAge < minAge) {
-            effMaxAge = minAge;
-        }
-        uint32_t youngNow =
-            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-        uint32_t freeNowEnd =
+        HelixTenuringInput tIn = {0};
+        _Static_assert(sizeof(tIn.survAgeBytes) == sizeof(survAgeBytes) &&
+                           sizeof(tIn.unpinnedSurvAgeBytes) ==
+                               sizeof(unpinnedSurvAgeBytes) &&
+                           sizeof(tIn.survAgeRegions) == sizeof(survAgeRegions),
+                       "HelixTenuringInput age arrays must match HelixYoungGC");
+        tIn.committedEnd = committedEnd;
+        tIn.regionSize = heap->regionSize;
+        tIn.nonOldRegions =
+            atomic_load_explicit(&heap->youngRegionCount,
+                                 memory_order_relaxed) +
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-        uint32_t nonOldR = youngNow + freeNowEnd;
-        size_t targetSurvBytes = ((size_t)nonOldR * heap->regionSize) / 4U;
-        if (nonOldR >= 16U && targetSurvBytes < 2U * heap->regionSize) {
-            targetSurvBytes = 2U * heap->regionSize;
-        }
-        size_t cumSurv = 0U;
-        uint8_t nextThresh = effMaxAge;
-        for (uint8_t a = 1U; a < effMaxAge; a++) {
-            size_t ageFootprint = survAgeBytes[a];
-            if (committedEnd < 128U) {
-                size_t regFootprint =
-                    (size_t)survAgeRegions[a] * heap->regionSize;
-                if (regFootprint > ageFootprint) {
-                    ageFootprint = regFootprint;
-                }
-            }
-            cumSurv += ageFootprint;
-            if (cumSurv > targetSurvBytes) {
-                nextThresh = a;
-                break;
-            }
-        }
-        if (nextThresh < minAge) {
-            nextThresh = minAge;
-        }
-        if (nextThresh > (uint8_t)(curThresh + 1U)) {
-            nextThresh = (uint8_t)(curThresh + 1U);
-        }
+        tIn.maxPromotionAge = heap->maxPromotionAge;
+        tIn.curThreshold = atomic_load_explicit(&heap->tenuringThreshold,
+                                                memory_order_relaxed);
+        tIn.partialYoungCSet = partialYoungCSet ? 1U : 0U;
+        tIn.hadFallbackPromo =
+            atomic_load_explicit(&heap->youngFallbackPromoted,
+                                 memory_order_relaxed)
+                ? 1U
+                : 0U;
+        tIn.emergencyPinnedYoung = emergencyPinnedYoung;
+        tIn.csetSurvInputBytes = csetSurvInputBytes;
+        tIn.promotedBytes = (size_t)promotedBytes;
+        tIn.youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed);
+        memcpy(tIn.survAgeBytes, survAgeBytes, sizeof(tIn.survAgeBytes));
+        memcpy(tIn.unpinnedSurvAgeBytes, unpinnedSurvAgeBytes,
+               sizeof(tIn.unpinnedSurvAgeBytes));
+        memcpy(tIn.survAgeRegions, survAgeRegions, sizeof(tIn.survAgeRegions));
+        uint8_t nextThresh = HelixPolicy_ComputeNextTenuringThreshold(&tIn);
         atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
                               memory_order_release);
     }
@@ -2553,21 +2805,37 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     uint64_t fyT5 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
-                 (fyT5 - fyT0) >= 500000ULL)) {
-        GC_LOG_DEBUG("Helix Finish-Young STW slow (%.3fms): evac=%.3fms "
-                     "rescue=%.3fms weak=%.3fms coOld=%.3fms reclaim=%.3fms "
-                     "coRun=%d",
-                     (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
-                     (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
-                     (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
-                     (int)coRunningOldMark);
+                 (fyT5 - fyT0) >=
+                     (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        if (diagThreshY > 0ULL) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms rescue=%.3fms "
+                    "weak=%.3fms coOld=%.3fms reclaim=%.3fms coRun=%d "
+                    "emPin=%u reclaimed=%u\n",
+                    (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
+                    (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
+                    (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
+                    (int)coRunningOldMark, emergencyPinnedYoung, reclaimed);
+        } else {
+            GC_LOG_DEBUG(
+                "Helix Finish-Young STW slow (%.3fms): evac=%.3fms "
+                "rescue=%.3fms weak=%.3fms coOld=%.3fms reclaim=%.3fms "
+                "coRun=%d",
+                (double)(fyT5 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
+                (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
+                (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
+                (int)coRunningOldMark);
+        }
     }
 
+    bool switchedPostYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (deferredYoungReclaim > 0U) {
         HelixHeap_FinishDeferredReclaim(heap, heap->youngReclaimIds,
                                         deferredYoungReclaim, oldActiveNow);
     }
     HelixHeap_RefillEmergencyReserve(heap);
+    HelixMemoryControl_OnGcCycleEnd(heap, false, cycleStartNs, nowNs,
+                                    reclaimed);
     MemoryPools_afterCollection();
     jmx_stats_record_collection(cycleStartNs, nowNs);
 
@@ -2582,6 +2850,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
     atomic_store_explicit(&heap->youngGcActive, false, memory_order_release);
     HelixHeap_NotifyGcProgress(heap);
+    helix_leaveUnmanagedForGcWork(switchedPostYoung);
 
     HelixCollector_InvokePendingWeakRefCallback(heap, callerIsMutator);
 
@@ -2597,165 +2866,69 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
 
 bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                                 uint32_t youngR, uint32_t freeR) {
-    if (committed == 0U || youngR == 0U)
+    if (committed == 0U || youngR == 0U ||
+        HelixMemoryControl_IsEpsilon(&heap->memCtrl)) {
         return false;
-    if (UNLIKELY(HelixHeap_HasUsableRecycledGapHeadroom(heap))) {
-        return false;
     }
-    if (heap->youngTriggerExplicit) {
-        return ((double)youngR / (double)committed) >= heap->youngTriggerRatio;
+    size_t explicitMaxYoung =
+        HelixMemoryControl_ExplicitMaxYoungBytes(&heap->memCtrl);
+    uint32_t maxYoungCapR = 0U;
+    if (explicitMaxYoung > 0U ||
+        (!heap->maxYoungRatioExplicit &&
+         (uint64_t)heap->heapMaxBytes >= ((uint64_t)4ULL << 30))) {
+        maxYoungCapR = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
+            heap->heapMaxBytes, heap->regionSize, heap->regionShift,
+            explicitMaxYoung,
+            atomic_load_explicit(&heap->estimatedYoungGcNs,
+                                 memory_order_relaxed),
+            (uint32_t)atomic_load_explicit(&heap->youngSurvivalPermille,
+                                           memory_order_relaxed),
+            atomic_load_explicit(&heap->memCtrl.softMaxRegions,
+                                 memory_order_relaxed));
     }
-    uint32_t reserveR = HelixHeap_MinFreeReserveForCommitted(heap, committed);
-    bool hasGrowthHeadroom = committed < ((heap->maxRegions * 3U) / 4U);
-    uint32_t pinnedYoung = atomic_load_explicit(&heap->lastYoungPinnedRegions,
-                                                memory_order_relaxed);
-    uint32_t evacuableYoungR =
-        youngR > pinnedYoung ? (youngR - pinnedYoung) : 0U;
-    if (freeR <= reserveR + 2U) {
-        if (evacuableYoungR > 0U)
-            return true;
-        // When all known Young regions are pinned:
-        // - With growth headroom, let heap expansion add fresh regions (which
-        //   also resets `lastYoungPinnedRegions` so unpinned regions re-probe).
-        // - Past headroom and outside Old GC, allow at most one probe before
-        //   escalating to Old GC (eliminating csetCount=0 STW spin storms).
-        return atomic_load_explicit(&heap->consecutiveYoungSkips,
-                                    memory_order_relaxed) == 0U &&
-               !hasGrowthHeadroom &&
-               !atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed);
-    }
-
-    // Before GC #1 (no survival history yet): measure against non-Old
-    // available space (`availR = youngR + freeR`, which equals
-    // `committed - reserved` on cold startup when Old/Humongous == 0, while
-    // preventing Young #1 from consuming >50% of remaining non-Old space and
-    // exhausting To-Space when Humongous/Old allocations precede GC #1).
-    uint32_t availR = youngR + freeR;
-    uint64_t yCount =
-        atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed);
-    if (yCount == 0ULL) {
-        if (pinnedYoung > 0U && evacuableYoungR < 4U)
-            return false;
-        double initRatio =
-            hasGrowthHeadroom ? heap->maxYoungRatio : heap->youngTriggerRatio;
-        return availR > 0U && ((double)youngR / (double)availR) >= initRatio;
-    }
-    if (evacuableYoungR < 4U)
-        return false;
-
-    // While committed heap is well below maxRegions (growth headroom available,
-    // so mutators will not stall on To-Space exhaustion):
-    // - During initial working-set ramp (`committed < 4 * minKeep`), pace at
-    //   `committed * maxYoungRatio` (default 50%) across all survival profiles
-    //   so short-lived growing heaps scale smoothly instead of shrinking into
-    //   tiny 1-4 region YGC + premature Old GC spirals.
-    // - Once past `4 * minKeep`, pace at `availR * maxYoungRatio` so promoted
-    //   Old regions never starve free To-Space headroom into an unbounded +25%
-    //   expansion spiral on sustained virtual-thread bursts.
-    if (hasGrowthHeadroom) {
-        uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
-        uint32_t targetYoungR =
-            (uint32_t)((double)availR * heap->maxYoungRatio);
-        if (committed < minKeep * 4U) {
-            uint32_t warmTarget =
-                (uint32_t)((double)committed * heap->maxYoungRatio);
-            if (warmTarget > targetYoungR) {
-                targetYoungR = warmTarget;
-            }
-        }
-        if (targetYoungR < 8U)
-            targetYoungR = 8U;
-        return evacuableYoungR >= targetYoungR;
-    }
-
-    double ewmaSurv = (double)atomic_load_explicit(&heap->youngSurvivalPermille,
-                                                   memory_order_relaxed) /
-                      1000.0;
-    double peakSurv =
-        (double)atomic_load_explicit(&heap->youngSurvivalPeakPermille,
-                                     memory_order_relaxed) /
-        1000.0;
-    double rawSurv = ewmaSurv > peakSurv ? ewmaSurv : peakSurv;
-
-    // G1-style adaptive Young generation bounds (`minYoungRatio..maxYoungRatio`
-    // of evacuable non-Old space, default 25%..50%, configurable via
-    // GC_HELIX_MIN_YOUNG_RATIO / GC_HELIX_MAX_YOUNG_RATIO). Measure against
-    // `evacuableYoungR` rather than raw `youngR` so cycle-pinned Young regions
-    // (which stay in place and require zero To-Space) do not cause 1-2 region
-    // YGC thrashing on tight 16-32 MB heaps.
-    // On low-survival ephemeral workloads (`ewmaSurv < 20%` and `peakSurv <
-    // 35%`), allow the default Young ceiling to expand up to 55% of evacuable
-    // non-Old space (strictly below the 1/(1+0.75) = 57.1% single-cycle
-    // 75%-spike boundary verified by check-helix-pacing.py) so compact heaps
-    // amortize YGC overhead and avoid premature promotion into Old, snapping
-    // immediately back to `maxYoungRatio` (50%) on any real survival spike.
-    uint32_t evacAvailR = evacuableYoungR + freeR;
-    uint32_t minYoungR = (uint32_t)((double)evacAvailR * heap->minYoungRatio);
-    if (minYoungR < 4U)
-        minYoungR = 4U;
-    if (evacuableYoungR < minYoungR)
-        return false;
-    bool ephemeralSteady = (ewmaSurv < 0.20 && peakSurv < 0.35);
-    double effMaxYoungRatio = heap->maxYoungRatio;
-    if (!heap->maxYoungRatioExplicit && ephemeralSteady &&
-        effMaxYoungRatio == HELIX_DEFAULT_MAX_YOUNG_RATIO) {
-        effMaxYoungRatio = 0.55;
-    }
-    uint32_t maxYoungR = (uint32_t)((double)evacAvailR * effMaxYoungRatio);
-    if (maxYoungR >= 8U && evacuableYoungR >= maxYoungR)
-        return true;
-
-    // Unified adaptive headroom formula across both ephemeral, moderate, and
-    // high-survival (>=35%) workloads: size To-Space reserve proportional to
-    // measured survival (with tighter spike factor when survival is already
-    // high so live-graph ramp-up uses ~48-55% of available space instead of
-    // thrashing at 25%).
-    double spikeFactor = rawSurv >= 0.35 ? 1.25 : 2.0;
-    double estSurv = rawSurv * spikeFactor;
-    if (estSurv < 0.05)
-        estSurv = 0.05;
-    if (estSurv > 1.0)
-        estSurv = 1.0;
-
-    double regSize = (double)heap->regionSize;
-    double youngBytes = (double)evacuableYoungR * regSize;
-    double availBytes = (double)evacAvailR * regSize;
-    double totalFreeBytes = (double)freeR * regSize;
-    double usableFreeBytes =
-        freeR > reserveR ? (double)(freeR - reserveR) * regSize : 0.0;
-
-    double estToSpace = youngBytes * estSurv;
-    if (estToSpace < regSize)
-        estToSpace = regSize;
-
-    uint64_t estGcNs =
-        atomic_load_explicit(&heap->estimatedYoungGcNs, memory_order_relaxed);
-    if (!ephemeralSteady) {
-        uint64_t maxGcNs = atomic_load_explicit(&heap->maxRecentYoungGcNs,
-                                                memory_order_relaxed);
-        if (maxGcNs > estGcNs)
-            estGcNs = maxGcNs;
-    }
-    double allocBps = (double)atomic_load_explicit(&heap->youngAllocRateBps,
-                                                   memory_order_relaxed);
-    double mutatorCapFrac = ephemeralSteady ? 0.25 : 0.40;
-    double estMutatorAlloc = allocBps * ((double)estGcNs / 1e9) * 1.5;
-    if (estMutatorAlloc > availBytes * mutatorCapFrac)
-        estMutatorAlloc = availBytes * mutatorCapFrac;
-
-    double minHeadroom = availBytes * 0.12;
-    if (minHeadroom < 2.0 * regSize)
-        minHeadroom = 2.0 * regSize;
-    double neededHeadroom =
-        estMutatorAlloc > minHeadroom ? estMutatorAlloc : minHeadroom;
-
-    // Physical free-space inequalities (without double-counting reserveR):
-    // 1. Mutators cannot dip into reserveR -> `neededHeadroom` must fit in
-    //    `usableFreeBytes = (freeR - reserveR) * regSize`.
-    // 2. GC To-Space (`allowReserve = true`) shares `totalFreeBytes = freeR *
-    //    regSize` with concurrent mutator allocations.
-    return (neededHeadroom >= usableFreeBytes) ||
-           ((estToSpace + neededHeadroom) >= totalFreeBytes);
+    HelixYoungTriggerInput in = {
+        .committed = committed,
+        .maxRegions = heap->maxRegions,
+        .minRegions = (uint32_t)(heap->minHeapSize >> heap->regionShift),
+        .regionShift = heap->regionShift,
+        .regionSize = heap->regionSize,
+        .heapMaxBytes = heap->heapMaxBytes,
+        .youngR = youngR,
+        .freeR = freeR,
+        .pinnedYoung = atomic_load_explicit(&heap->lastYoungPinnedRegions,
+                                            memory_order_relaxed),
+        .consecutiveYoungSkips = atomic_load_explicit(
+            &heap->consecutiveYoungSkips, memory_order_relaxed),
+        .youngGcCount =
+            atomic_load_explicit(&heap->youngGcCount, memory_order_relaxed),
+        .youngSurvivalPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPermille, memory_order_relaxed),
+        .youngSurvivalPeakPermille = (uint32_t)atomic_load_explicit(
+            &heap->youngSurvivalPeakPermille, memory_order_relaxed),
+        .estimatedYoungGcNs = atomic_load_explicit(&heap->estimatedYoungGcNs,
+                                                   memory_order_relaxed),
+        .maxRecentYoungGcNs = atomic_load_explicit(&heap->maxRecentYoungGcNs,
+                                                   memory_order_relaxed),
+        .youngAllocRateBps = atomic_load_explicit(&heap->youngAllocRateBps,
+                                                  memory_order_relaxed),
+        .youngTriggerRatio = heap->youngTriggerRatio,
+        .minYoungRatio = heap->minYoungRatio,
+        .maxYoungRatio = heap->maxYoungRatio,
+        .youngTriggerExplicit = heap->youngTriggerExplicit ? 1U : 0U,
+        .maxYoungRatioExplicit = heap->maxYoungRatioExplicit ? 1U : 0U,
+        .oldGcActive =
+            atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ? 1U
+                                                                           : 0U,
+        .hasUsableRecycledGaps =
+            HelixHeap_HasUsableRecycledGapHeadroom(heap) ? 1U : 0U,
+        .stressEvacEnabled =
+            atomic_load_explicit(&heap->stressEvacEnabled, memory_order_relaxed)
+                ? 1U
+                : 0U,
+        .maxYoungCapRegions = maxYoungCapR,
+        .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
+    };
+    return HelixPolicy_ShouldTriggerYoungGC(&in);
 }
 
 void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator) {

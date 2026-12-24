@@ -59,8 +59,6 @@ private[scalanative] final class HelixLowering(
   private var cachedIsEvac: Option[nir.Val] = None
   private var cachedIsMarking: Option[nir.Val] = None
   private var cachedCardTableBias: Option[nir.Val] = None
-  private var cachedHeapDecodeBase: Option[nir.Val] = None
-  private var cachedStaticDecodeBase: Option[nir.Val] = None
   private val knownFinalFields =
     mutable.Map.empty[(nir.Local, nir.Global.Member), nir.Val]
   private val localAliases = mutable.Map.empty[nir.Local, nir.Local]
@@ -80,8 +78,6 @@ private[scalanative] final class HelixLowering(
     cachedIsEvac = None
     cachedIsMarking = None
     cachedCardTableBias = None
-    cachedHeapDecodeBase = None
-    cachedStaticDecodeBase = None
     knownFinalFields.clear()
   }
 
@@ -301,9 +297,11 @@ private[scalanative] final class HelixLowering(
         // `Op.Store`, `Op.Varstore`, stack/laundered-pointer receiver stores,
         // and arbitrary calls/terminators.
         def isAllowedPinElideOp(op: nir.Op): Boolean = op match {
-          case nir.Op.Copy(_) | nir.Op.As(_, _) | nir.Op.Conv(nir.Conv.Bitcast, _, _) =>
+          case nir.Op.Copy(_) | nir.Op.Conv(nir.Conv.Bitcast, _, _) =>
             true
-          case _: nir.Op.Fieldload | _: nir.Op.Arrayload | _: nir.Op.Load | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Is | _: nir.Op.Method =>
+          case op @ (_: nir.Op.Is | _: nir.Op.As) =>
+            isSafepointFreeIsOrAs(op)
+          case _: nir.Op.Fieldload | _: nir.Op.Arrayload | _: nir.Op.Load | _: nir.Op.Arraylength | _: nir.Op.Comp | _: nir.Op.Method =>
             true
           case nir.Op.Fieldstore(_, obj, _, _) =>
             !isPotentiallyStackallocRef(obj)
@@ -533,8 +531,6 @@ private[scalanative] final class HelixLowering(
       cachedIsEvac = cachedIsEvac,
       cachedIsMarking = cachedIsMarking,
       cachedCardTableBias = cachedCardTableBias,
-      cachedHeapDecodeBase = cachedHeapDecodeBase,
-      cachedStaticDecodeBase = cachedStaticDecodeBase,
       knownFinalFields = knownFinalFields.toMap
     )
 
@@ -657,28 +653,6 @@ private[scalanative] final class HelixLowering(
       if (allSame) cachedCardTableBias = Some(v)
     }
 
-    // Preserve cachedHeapDecodeBase iff every predecessor shares the exact same SSA value
-    firstState.cachedHeapDecodeBase.foreach { v =>
-      var allSame = true
-      var i = 1
-      while (i < predStates.size && allSame) {
-        if (!predStates(i).cachedHeapDecodeBase.contains(v)) allSame = false
-        i += 1
-      }
-      if (allSame) cachedHeapDecodeBase = Some(v)
-    }
-
-    // Preserve cachedStaticDecodeBase iff every predecessor shares the exact same SSA value
-    firstState.cachedStaticDecodeBase.foreach { v =>
-      var allSame = true
-      var i = 1
-      while (i < predStates.size && allSame) {
-        if (!predStates(i).cachedStaticDecodeBase.contains(v)) allSame = false
-        i += 1
-      }
-      if (allSame) cachedStaticDecodeBase = Some(v)
-    }
-
     // Intersect knownFinalFields iff every predecessor maps (obj, field) to the exact same SSA value
     val loopWritesHeap = loopInfo.exists(_._2)
     if (!loopWritesHeap && firstState.knownFinalFields.nonEmpty) {
@@ -716,13 +690,18 @@ private[scalanative] final class HelixLowering(
       case _: nir.Op.Stackalloc =>
         stackallocAliases += n
         mayBeStackallocAliases += n
-      case nir.Op.Arrayalloc(_, _, None) =>
+      case arrOp: nir.Op.Arrayalloc =>
         clearSafepointState()
-        freshSatbFreeObjects += n
-        // Humongous/direct Arrayalloc pre-dirties cards in
-        // `recordAllocationPublish` before returning, so dynamic-length fresh
-        // array initializations safely elide post-write card marks.
-        freshYoungObjects += n
+        if (isFreshArrayAlloc(arrOp)) {
+          freshSatbFreeObjects += n
+          // Humongous/direct Arrayalloc pre-dirties cards in
+          // `recordAllocationPublish` before returning, so dynamic-length fresh
+          // array initializations safely elide post-write card marks.
+          // Compressed-ref ArrayValue literals route through
+          // `ObjectArray.snapshot`'s yieldpoint-bearing loop and are excluded
+          // by `isFreshArrayAlloc`.
+          freshYoungObjects += n
+        }
       case nir.Op.Call(ty, nir.Val.Global(callee, _), args) =>
         val (allocSatb, allocYoung) = allocCallFreshness(callee, args)
         if (allocSatb) {
@@ -749,8 +728,6 @@ private[scalanative] final class HelixLowering(
           cachedIsEvac = None
           cachedIsMarking = None
           cachedCardTableBias = None
-          cachedHeapDecodeBase = None
-          cachedStaticDecodeBase = None
           safepointFreeLoadedRefs.clear()
           knownFinalFields.clear()
         } else {
@@ -768,8 +745,18 @@ private[scalanative] final class HelixLowering(
         propagateAlias(n, v)
       case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
         propagateAlias(n, v)
-      case nir.Op.As(_, v) =>
+      case asOp @ nir.Op.As(_, v) =>
+        if (!isSafepointFreeIsOrAs(asOp)) {
+          // Strict non-exact array casts may call `Class.isAssignableFrom`
+          // (GC safepoint); clear safepoint state before preserving local
+          // alias / stackalloc provenance only.
+          clearSafepointState()
+        }
         propagateAlias(n, v)
+      case isOp: nir.Op.Is =>
+        if (!isSafepointFreeIsOrAs(isOp)) {
+          clearSafepointState()
+        }
       case nir.Op.Module(name) if meta.analysis.infos.get(name).exists {
             case cls: Class => cls.isConstantModule
             case _          => false
@@ -799,8 +786,8 @@ private[scalanative] final class HelixLowering(
       case vl: nir.Op.Varload if vl.resty == nir.Type.Ptr =>
         mayBeStackallocAliases += n
       case _: nir.Op.Fieldload | _: nir.Op.Fieldstore | _: nir.Op.Load | _: nir.Op.Conv | _: nir.Op.Bin | _: nir.Op.Comp | _: nir.Op.Arrayload |
-          _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.Is | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload |
-          _: nir.Op.Varstore | _: nir.Op.Method =>
+          _: nir.Op.Arraystore | _: nir.Op.Arraylength | _: nir.Op.SizeOf | _: nir.Op.AlignmentOf | _: nir.Op.Var | _: nir.Op.Varload | _: nir.Op.Varstore |
+          _: nir.Op.Method =>
         ()
       case _ =>
         clearSafepointState()
@@ -932,43 +919,11 @@ private[scalanative] final class HelixLowering(
     )
   }
 
-  private def getHeapDecodeBase(
-      buf: nir.InstructionBuilder,
-      unwind: => nir.Next,
-      allowCache: Boolean
-  )(implicit
-      fresh: nir.Fresh,
-      srcPosition: nir.SourcePosition,
-      scopeId: nir.ScopeId
-  ): nir.Val =
-    cachedHeapDecodeBase.getOrElse {
-      val b = buf.load(
-        nir.Type.Size,
-        genHelixStateFieldPtr(buf, GCHelixStateHeapDecodeBaseIdx, unwind),
-        unwind
-      )
-      if (allowCache) cachedHeapDecodeBase = Some(b)
-      b
-    }
-
-  private def getStaticDecodeBase(
-      buf: nir.InstructionBuilder,
-      unwind: => nir.Next,
-      allowCache: Boolean
-  )(implicit
-      fresh: nir.Fresh,
-      srcPosition: nir.SourcePosition,
-      scopeId: nir.ScopeId
-  ): nir.Val =
-    cachedStaticDecodeBase.getOrElse {
-      val b = buf.load(
-        nir.Type.Size,
-        genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
-        unwind
-      )
-      if (allowCache) cachedStaticDecodeBase = Some(b)
-      b
-    }
+  private def isNonNullableRefType(ty: nir.Type): Boolean = ty match {
+    case nir.Type.Ref(_, _, nullable) => !nullable
+    case nir.Type.Array(_, nullable)  => !nullable
+    case _                            => false
+  }
 
   def genLoadWithBarrier(
       buf: nir.InstructionBuilder,
@@ -1020,12 +975,13 @@ private[scalanative] final class HelixLowering(
           if (ty == nir.Type.Ptr) fakePtr
           else buf.conv(nir.Conv.Bitcast, ty, fakePtr, unwind)
         buf.let(n, copyOrNamedValue(n, ty, typed), unwind)
-      } else if (nullComparedLocals.contains(n)) {
+      } else if (!isNonNullableRefType(ty) && nullComparedLocals.contains(n)) {
         // Pre-decode `enc == 0` null-first fast path: on nullable fields
         // explicitly compared to null (e.g. `if (profiler != null)`), skip
         // `heapDecodeBase` load, shift+add decode, LVB, and register pin
         // completely when null (1 `cbz w8`), and emit 1-instruction branchless
         // non-null decode (`knownNonNull = true`, zero `cmp+csel`) on non-null.
+        // LLVM jump-threads `doneL(null)` directly into the user's null branch.
         val isZero =
           buf.comp(nir.Comp.Ieq, nir.Type.Int, enc, nir.Val.Int(0), unwind)
         val nonNullL = fresh()
@@ -1047,9 +1003,7 @@ private[scalanative] final class HelixLowering(
           ty,
           unwind,
           knownNonNull = true,
-          needsPin = !sameBlockSafepointFreeLocals.contains(n),
-          getHeapDecodeBase = _ => getHeapDecodeBase(buf, unwind, allowCache = false),
-          getStaticDecodeBase = _ => getStaticDecodeBase(buf, unwind, allowCache = false)
+          needsPin = !sameBlockSafepointFreeLocals.contains(n)
         )
         val resolved =
           if (needsLvb) {
@@ -1071,15 +1025,15 @@ private[scalanative] final class HelixLowering(
         buf.label(doneL, Seq(merged))
         buf.let(n, copyOrNamedValue(n, ty, merged), unwind)
       } else {
+        // Branchless compressed decode (`add + cmp + csel`, or pure `add` when
+        // NIR proves `!nullable`) with direct L1-hot `heapDecodeBase` reload.
         val decoded = compressedLowering.genDecodeCompressedRef(
           buf,
           enc,
           ty,
           unwind,
-          knownNonNull = false,
-          needsPin = !sameBlockSafepointFreeLocals.contains(n),
-          getHeapDecodeBase = allowCache => getHeapDecodeBase(buf, unwind, allowCache),
-          getStaticDecodeBase = allowCache => getStaticDecodeBase(buf, unwind, allowCache)
+          knownNonNull = isNonNullableRefType(ty),
+          needsPin = !sameBlockSafepointFreeLocals.contains(n)
         )
         if (needsLvb) {
           val resolved = genLoadBarrier(
@@ -1169,21 +1123,21 @@ private[scalanative] final class HelixLowering(
     }
     if (isCompressedSlot) {
       val origCanon = canonLocal(origValue)
+      val isFreshNonNull = origCanon.exists(freshSatbFreeObjects.contains)
+      val knownNonNullEncode =
+        isFreshNonNull || isNonNullableRefType(origValue.ty)
       val needsEncodePin =
         !isHelixConstantNonHeap(origValue) &&
-          !origCanon.exists(id =>
-            freshSatbFreeObjects.contains(id) ||
-              safepointFreeLoadedRefs.contains(id)
-          )
+          !isFreshNonNull &&
+          !origCanon.exists(safepointFreeLoadedRefs.contains)
       val encoded = compressedLowering.genEncodeCompressedRef(
         buf,
         origValue,
         storeVal,
         ty,
         unwind,
-        needsPin = needsEncodePin,
-        getHeapDecodeBase = allowCache => getHeapDecodeBase(buf, unwind, allowCache),
-        getStaticDecodeBase = allowCache => getStaticDecodeBase(buf, unwind, allowCache)
+        knownNonNull = knownNonNullEncode,
+        needsPin = needsEncodePin
       )
       buf.let(
         n,

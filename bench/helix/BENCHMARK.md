@@ -16,7 +16,12 @@ bench/helix/
     ├── sjsonnet.py              # 12-case flagship suite + 16M..12G doubling ladder
     ├── http4s_doubling.py       # http4s 16M..12G doubling ladder + Top-5 STW/TTSP forensics
     ├── stress.py                # HTTP/2 gRPC (echo/nested/server_stream/bidi) + scalafmt --test
+    ├── actor_vt.py              # Pillar #5: Pekko-style 1M..12M actors + delimcc_oneshot VTs
+    ├── medium_buf.py            # Pillar #6: Bimodal `(0.5R, 2.0R]` medium-buffer pool (4x Super-Region)
     └── fuzz.py                  # Deterministic randomized GC parameter fuzzer (RAM-capped)
+└── workloads/
+    ├── actor_vt/                # Zero-dependency Scala 3 sources for ActorPingPong & VtPingPong
+    └── medium_buf/              # Zero-dependency Scala 3 sources for MediumBufBench
 ```
 
 ---
@@ -30,8 +35,10 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 ./bench/helix/run.py --preset quick --tag iter_1
 
 # 2. Full Wave-gate comparison against a previous saved baseline directory
-./bench/helix/run.py --preset standard --tag wave2a \
-  --compare target/Release/helix_bench_results/wave1
+#    (`--compact` saves ~95% AI context tokens by printing only 1-line progress + summary.md;
+#     `--strict-freshness` fails fast if any Helix binary is older than gc/helix sources)
+./bench/helix/run.py --preset standard --compact --strict-freshness --tag wave2b3 \
+  --compare target/Release/helix_bench_results/wave2b2_final
 
 # 3. Full suite + deterministic randomized GC parameter fuzzing
 ./bench/helix/run.py --preset full --tag wave2a_full --fuzz-seed 42 --fuzz-trials 12
@@ -41,6 +48,8 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 ./bench/helix/suites/sjsonnet.py --tiers 32M,64M,128M,512M,4G --reps 7
 ./bench/helix/suites/http4s_doubling.py --gc both --tiers 16M,32M,64M,128M,1G,4G,8G,12G
 ./bench/helix/suites/stress.py --scenes echo,nested,server_stream,bidi_stream,scalafmt --rounds 3 --max-stw-ms 1.0
+./bench/helix/suites/actor_vt.py --gc both --build --actor-tiers 64M,256M,256M_tight,1G,4G,8G,12G --vt-tiers 64M,256M,1G,4G
+./bench/helix/suites/medium_buf.py --gc both --tiers 64M,256M,1G,4G
 ./bench/helix/suites/fuzz.py --seed 20261223 --trials 12 --max-stw-ms 1.0
 ```
 
@@ -54,11 +63,13 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 | `http4s` | `suites/http4s_doubling.py` | `16M -> 12G` 11-tier 2× doubling ladder (`/json` c=32, `/service` c=32 & c=64), peak RSS, raw Helix/Commix STW breakdown (`STWp99`, `STWmax`, `WrkMax`, `TTSPmx`), Top-5 pauses & skew warning count |
 | `grpc` | `suites/stress.py` | HTTP/2 + Protobuf Unary (`echo`, `nested`), Server Streaming (`server_stream`), Bidi Streaming (`bidi_stream`) at c=8/16/32 across `64M,256M,1G` (warmup 5s + 15s × 3 rounds median) |
 | `scalafmt` | `suites/stress.py` | Multi-threaded `scalafmt --test` over 120 repository `.scala` files at `128M` & `512M`, verifying rc & normalized SHA-256 match |
+| `actor_vt` | `suites/actor_vt.py` | Two strictly separate sub-benchmark processes: (1) Pekko-style MPSC `ActorPingPong` scaling `1M actors / GiB` (`64M -> 64k`, `256M_tight -> 1M`, `1G -> 1M` .. `12G -> 12M`), and (2) real `delimcc_oneshot` parked `VtPingPong` with periodic SATB unpark storms & stack-exclusive anchor checks (RAM/page-size capped) |
+| `medium_buf` | `suites/medium_buf.py` | Bimodal `(0.55R, 0.72R, 1.18R, 1.56R)` Pekko Streams / Kafka / Columnar `Array[Byte]` (`OLD_LEAF`) + `Array[AnyRef]` batch-index buffer pool across `64M, 256M, 1G, 4G` (Helix 4× Logical Medium Super-Regions vs Commix: throughput MB/s, peak RSS, STW/TTSP, zero corruptions) |
 | `fuzz` | `suites/fuzz.py` | Randomly samples valid `GC_INITIAL_HEAP_SIZE`, `GC_MAXIMUM_HEAP_SIZE`, `GC_HELIX_REGION_SIZE`, `GC_NPROCS`, young ratios, old trigger, tenuring age, groups, periodic GC, and THP under strict RAM caps (`min(ram_fraction * effective_ram, max_heap_cap_gb)`) |
 
 Presets in `./bench/helix/run.py`:
 - `--preset quick`: `sjsonnet` (5 reps, 5 tiers), `http4s` (`16M,32M,64M,128M,4G,12G`), `scalafmt` (1 round, Helix only).
-- `--preset standard` *(default)*: `sjsonnet` (full 11-tier) + `http4s` (full 11-tier) + `grpc` + `scalafmt`.
+- `--preset standard` *(default — mandatory per-Wave gate)*: all 6 core suites — `sjsonnet` (full 11-tier) + `http4s` (full 11-tier) + `grpc` (all 4 HTTP/2 gRPC scenes) + `scalafmt` + `actor_vt` + `medium_buf`.
 - `--preset full`: `standard` + `fuzz`.
 
 ---
@@ -90,6 +101,7 @@ Each invocation of `./bench/helix/run.py --tag <TAG>` writes to `target/Release/
 - `stress.json` + `stress.log`
 - `fuzz.json` + `fuzz.log`
 - `summary.json` — machine-readable aggregate consumed by `--compare <PREV_DIR>`
+- `summary.md` — single-screen ~25-line AI/human scoreboard table across all suites + deltas (`--compact` prints this directly while keeping full raw logs in `*.log`)
 
 ### Pass / Fail Red Lines (Default `--max-stw-ms 1.0`)
 

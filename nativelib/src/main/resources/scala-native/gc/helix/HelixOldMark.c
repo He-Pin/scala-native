@@ -27,14 +27,14 @@ static void leaveOldMarkWorker(HelixHeap *heap) {
 static void parkOldMarkWorker(HelixHeap *heap, HelixLocalStack *stack,
                               HelixLocalStack *youngStack,
                               HelixLocalStack *weakStack,
-                              HelixLocalSpanQueue *localSpans) {
+                              HelixSpanLocal *localSpans) {
     // Flush worker-private chunks to shared queues so Finish-Young STW sees
     // and rewrites every in-flight Young CSet reference.
     HelixLocalStack_Flush(stack);
     HelixLocalStack_Flush(youngStack);
     HelixLocalStack_Flush(weakStack);
     if (localSpans != NULL) {
-        HelixLocalSpanQueue_Flush(localSpans);
+        HelixSpanLocal_Flush(localSpans);
     }
     helix_mutex_lock(&heap->oldMarkPauseLock);
     heap->oldMarkPausedWorkers++;
@@ -47,17 +47,31 @@ static void parkOldMarkWorker(HelixHeap *heap, HelixLocalStack *stack,
     helix_mutex_unlock(&heap->oldMarkPauseLock);
 }
 
-void helix_pauseOldMarkWorkers(HelixHeap *heap) {
+void helix_pauseOldMarkWorkers(HelixHeap *heap)
+    HELIX_EXCLUDES(heap->oldMarkPauseLock) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, true,
-                          memory_order_release);
+                          memory_order_seq_cst);
     while (heap->oldMarkPausedWorkers < heap->oldMarkActiveWorkers) {
         helix_cond_wait(&heap->oldMarkPauseCond, &heap->oldMarkPauseLock);
     }
     helix_mutex_unlock(&heap->oldMarkPauseLock);
+    // Drain any in-flight bounded mutator OldMark assist slice (~15 us max)
+    // before preRewriteOldQueueOutsideSTW inspects Old Mark queues.
+    uint32_t spins = 0U;
+    while (atomic_load_explicit(&heap->oldMarkAssistInFlight,
+                                memory_order_seq_cst) > 0) {
+        if (spins < 256U) {
+            spins++;
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
+    }
 }
 
-void helix_resumeOldMarkWorkers(HelixHeap *heap) {
+void helix_resumeOldMarkWorkers(HelixHeap *heap)
+    HELIX_EXCLUDES(heap->oldMarkPauseLock) {
     helix_mutex_lock(&heap->oldMarkPauseLock);
     atomic_store_explicit(&heap->oldMarkPauseRequested, false,
                           memory_order_release);
@@ -72,7 +86,7 @@ void helix_resumeOldMarkWorkers(HelixHeap *heap) {
 
 static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
                                        size_t granule,
-                                       HelixLocalSpanQueue *localSpans) {
+                                       HelixSpanLocal *localSpans) {
     // Packed Green Tea representative+hit state machine:
     // - IDLE -> SINGLE|rep: record 10-bit granule offset and enqueue spanId.
     // - SINGLE -> MULTI:    second hit arrived while queued/scanning; upgrade
@@ -93,9 +107,9 @@ static INLINE void helixEnqueueOldSpan(HelixHeap *heap, uint32_t spanId,
                     &heap->spanQueueState[spanId], &cur, desired,
                     memory_order_seq_cst, memory_order_seq_cst)) {
                 if (localSpans != NULL) {
-                    HelixLocalSpanQueue_Push(localSpans, spanId);
+                    HelixSpanLocal_Push(localSpans, spanId);
                 } else {
-                    HelixSpanQueue_PushOne(&heap->oldSpanQueue, spanId);
+                    HelixSpanRingPool_PushOne(heap->oldSpanRing, spanId);
                 }
                 return;
             }
@@ -114,7 +128,7 @@ static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
                                             HelixLocalStack *stack,
                                             HelixLocalStack *youngStack,
                                             HelixLocalStack *oldWeakStack,
-                                            HelixLocalSpanQueue *localSpans,
+                                            HelixSpanLocal *localSpans,
                                             bool verifiedObjectStart) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return NULL;
@@ -275,7 +289,7 @@ static INLINE Object *markObjectLiveResolve(HelixHeap *heap, Object *obj,
 void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                           HelixLocalStack *youngStack,
                           HelixLocalStack *oldWeakStack,
-                          HelixLocalSpanQueue *localSpans,
+                          HelixSpanLocal *localSpans,
                           bool verifiedObjectStart) {
     (void)markObjectLiveResolve(heap, obj, stack, youngStack, oldWeakStack,
                                 localSpans, verifiedObjectStart);
@@ -326,7 +340,7 @@ static INLINE void oldMarkProcessRef(HelixHeap *heap, void *slot, uintptr_t val,
                                      HelixLocalStack *stack,
                                      HelixLocalStack *youngStack,
                                      HelixLocalStack *weakStack,
-                                     HelixLocalSpanQueue *localSpans,
+                                     HelixSpanLocal *localSpans,
                                      HelixCrdtCache *crdtCache, bool recordCRDT,
                                      uint32_t srcRegion) {
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
@@ -415,42 +429,78 @@ static INLINE void
 oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
                        size_t endIdx, HelixLocalStack *stack,
                        HelixLocalStack *youngStack, HelixLocalStack *weakStack,
-                       HelixLocalSpanQueue *localSpans,
-                       HelixCrdtCache *crdtCache, bool recordCRDT,
-                       uint32_t srcRegion, bool isParallel) {
+                       HelixSpanLocal *localSpans, HelixCrdtCache *crdtCache,
+                       bool recordCRDT, uint32_t srcRegion, bool isParallel) {
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
     _Atomic(uint32_t) *elems = (_Atomic(uint32_t) *)(ah + 1);
+    const uintptr_t heapDecodeBase = scalanative_GC_helix_heap_decode_base;
+    uintptr_t ptrBuf[64];
+    size_t idxBuf[64];
+    size_t bufCount = 0U;
     size_t i = startIdx;
-    for (; i + 4 <= endIdx; i += 4) {
+    size_t iter16 = 0U;
+
+    // 16-slot (64B cache-line) NEON/AVX2 FilterNil -> `ptrBuf[64]` pipeline:
+    // decodes up to 4 full cache lines of compressed refs branchlessly before
+    // running a tight marking loop with zero null/static branches.
+    for (; i + 16U <= endIdx; i += 16U) {
+        uint32_t encs[16];
+        for (size_t k = 0U; k < 16U; k++) {
+            encs[k] = atomic_load_explicit(&elems[i + k], memory_order_relaxed);
+        }
+        size_t added = HelixSimd_FilterHeapRefs16Compressed(
+            encs, heapDecodeBase, HELIX_COMPRESSED_SHIFT, ptrBuf + bufCount,
+            idxBuf + bufCount, i);
+        if (added > 0U) {
+            atomic_thread_fence(memory_order_acquire);
+            bufCount += added;
+        }
+        if (bufCount >= 48U) {
+            for (size_t j = 0U; j < bufCount; j++) {
+                if (j + 4U < bufCount) {
+                    uintptr_t pf = ptrBuf[j + 4U];
+                    if (HelixHeap_ContainsAddr(heap, pf)) {
+                        size_t pfG = HelixHeap_GranuleIndex(heap, pf);
+                        HelixSwar_PrefetchReadL1(
+                            &heap->liveBitmap.words[pfG >> 6]);
+                    }
+                }
+                oldMarkProcessRef(heap, (void *)&elems[idxBuf[j]], ptrBuf[j],
+                                  stack, youngStack, weakStack, localSpans,
+                                  crdtCache, recordCRDT, srcRegion);
+            }
+            bufCount = 0U;
+        }
+        if (isParallel && UNLIKELY((++iter16 & 15U) == 0U)) {
+            HelixSpanLocal_ShareIfIdle(localSpans);
+            HelixLocalStack_ShareHalf(youngStack);
+            HelixLocalStack_ShareHalf(stack);
+        }
+    }
+    if (bufCount > 0U) {
+        for (size_t j = 0U; j < bufCount; j++) {
+            oldMarkProcessRef(heap, (void *)&elems[idxBuf[j]], ptrBuf[j], stack,
+                              youngStack, weakStack, localSpans, crdtCache,
+                              recordCRDT, srcRegion);
+        }
+    }
+    for (; i + 4U <= endIdx; i += 4U) {
         uint32_t encs[4];
-#if defined(HELIX_SIMD_TSAN)
-        encs[0] = atomic_load_explicit(&elems[i], memory_order_acquire);
-        encs[1] = atomic_load_explicit(&elems[i + 1], memory_order_acquire);
-        encs[2] = atomic_load_explicit(&elems[i + 2], memory_order_acquire);
-        encs[3] = atomic_load_explicit(&elems[i + 3], memory_order_acquire);
-#else
         encs[0] = atomic_load_explicit(&elems[i], memory_order_relaxed);
         encs[1] = atomic_load_explicit(&elems[i + 1], memory_order_relaxed);
         encs[2] = atomic_load_explicit(&elems[i + 2], memory_order_relaxed);
         encs[3] = atomic_load_explicit(&elems[i + 3], memory_order_relaxed);
-#endif
         uint32_t mask = HelixSimd_InHeapMask4Compressed(encs);
-        while (mask != 0U) {
-            unsigned k = HelixSwar_Ctz32(mask);
-            mask = HelixSwar_ClearLowestBit32(mask);
-            uintptr_t val = HelixCompressed_DecodeHeap(encs[k]);
-            oldMarkProcessRef(heap, (void *)&elems[i + k], val, stack,
-                              youngStack, weakStack, localSpans, crdtCache,
-                              recordCRDT, srcRegion);
-        }
-        if (isParallel && UNLIKELY((i & 252U) == 252U)) {
-            if (localSpans->pushChunk != NULL &&
-                localSpans->pushChunk->count >= 8U &&
-                HelixSpanQueue_ChunkCount(localSpans->shared) == 0U) {
-                HelixLocalSpanQueue_Publish(localSpans);
+        if (mask != 0U) {
+            atomic_thread_fence(memory_order_acquire);
+            while (mask != 0U) {
+                unsigned k = HelixSwar_Ctz32(mask);
+                mask = HelixSwar_ClearLowestBit32(mask);
+                uintptr_t val = HelixCompressed_DecodeHeap(encs[k]);
+                oldMarkProcessRef(heap, (void *)&elems[i + k], val, stack,
+                                  youngStack, weakStack, localSpans, crdtCache,
+                                  recordCRDT, srcRegion);
             }
-            HelixLocalStack_ShareHalf(youngStack);
-            HelixLocalStack_ShareHalf(stack);
         }
     }
     for (; i < endIdx; i++) {
@@ -469,31 +519,23 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
     size_t i = startIdx;
     for (; i + 4 <= endIdx; i += 4) {
         uintptr_t vals[4];
-#if defined(HELIX_SIMD_TSAN)
-        vals[0] = atomic_load_explicit(&elems[i], memory_order_acquire);
-        vals[1] = atomic_load_explicit(&elems[i + 1], memory_order_acquire);
-        vals[2] = atomic_load_explicit(&elems[i + 2], memory_order_acquire);
-        vals[3] = atomic_load_explicit(&elems[i + 3], memory_order_acquire);
-#else
         vals[0] = atomic_load_explicit(&elems[i], memory_order_relaxed);
         vals[1] = atomic_load_explicit(&elems[i + 1], memory_order_relaxed);
         vals[2] = atomic_load_explicit(&elems[i + 2], memory_order_relaxed);
         vals[3] = atomic_load_explicit(&elems[i + 3], memory_order_relaxed);
-#endif
         uint32_t mask = HelixSimd_InHeapMask4(vals, heapBase, heapSize);
-        while (mask != 0U) {
-            unsigned k = (unsigned)__builtin_ctz(mask);
-            mask &= mask - 1U;
-            oldMarkProcessRef(heap, (void *)&elems[i + k], vals[k], stack,
-                              youngStack, weakStack, localSpans, crdtCache,
-                              recordCRDT, srcRegion);
+        if (mask != 0U) {
+            atomic_thread_fence(memory_order_acquire);
+            while (mask != 0U) {
+                unsigned k = (unsigned)__builtin_ctz(mask);
+                mask &= mask - 1U;
+                oldMarkProcessRef(heap, (void *)&elems[i + k], vals[k], stack,
+                                  youngStack, weakStack, localSpans, crdtCache,
+                                  recordCRDT, srcRegion);
+            }
         }
         if (isParallel && UNLIKELY((i & 252U) == 252U)) {
-            if (localSpans->pushChunk != NULL &&
-                localSpans->pushChunk->count >= 8U &&
-                HelixSpanQueue_ChunkCount(localSpans->shared) == 0U) {
-                HelixLocalSpanQueue_Publish(localSpans);
-            }
+            HelixSpanLocal_ShareIfIdle(localSpans);
             HelixLocalStack_ShareHalf(youngStack);
             HelixLocalStack_ShareHalf(stack);
         }
@@ -512,7 +554,7 @@ oldMarkVisitArrayRange(HelixHeap *heap, ArrayHeader *ah, size_t startIdx,
 static INLINE void oldMarkVisitObjectPrecise(
     HelixHeap *heap, Object *obj, Rtti *rtti, bool includeSoftReferent,
     HelixLocalStack *stack, HelixLocalStack *youngStack,
-    HelixLocalStack *weakStack, HelixLocalSpanQueue *localSpans,
+    HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
     HelixCrdtCache *crdtCache, bool recordCRDT, uint32_t srcRegion,
     bool isParallel) {
     if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
@@ -574,7 +616,7 @@ static INLINE void oldMarkVisitObjectPrecise(
 static INLINE size_t scanOldMarkObject(
     HelixHeap *heap, uintptr_t objAddr, uint32_t rIdx, HelixLocalStack *stack,
     HelixLocalStack *youngStack, HelixLocalStack *weakStack,
-    HelixLocalSpanQueue *localSpans, HelixCrdtCache *crdtCache,
+    HelixSpanLocal *localSpans, HelixCrdtCache *crdtCache,
     OldMarkRootCtx *rootCtx, bool recordCRDT, bool allowObjectTracer,
     bool pinConservative, bool isConcurrent, bool isParallel) {
     Object *obj = (Object *)objAddr;
@@ -605,8 +647,7 @@ static INLINE size_t scanOldMarkObject(
 
 static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
                          HelixLocalStack *stack, HelixLocalStack *youngStack,
-                         HelixLocalStack *weakStack,
-                         HelixLocalSpanQueue *localSpans,
+                         HelixLocalStack *weakStack, HelixSpanLocal *localSpans,
                          HelixCrdtCache *crdtCache, bool recordCRDT,
                          bool allowObjectTracer, bool pinConservative,
                          bool isConcurrent, bool isParallel,
@@ -663,30 +704,73 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
                                          localScanned))) {
         size_t localLiveBytes = 0;
 
-        for (size_t w = 0; w < HELIX_SPAN_WORDS; w++) {
-            uint64_t word = diff[w];
-            while (word != 0ULL) {
-                unsigned bit = (unsigned)__builtin_ctzll(word);
-                word &= word - 1ULL;
-                if (word != 0ULL) {
-                    unsigned nextBit = (unsigned)__builtin_ctzll(word);
-                    uintptr_t nextAddr =
-                        spanBase + (((w << 6) | (size_t)nextBit)
-                                    << HELIX_BITMAP_GRANULARITY_SHIFT);
-                    __builtin_prefetch((const void *)nextAddr, 0, 1);
+        // 12.5% Green Tea span density gate:
+        // - Dense spans (>= 32 marked objects): sequential 512B-word prefetch
+        //   + compact `denseAddrs[64]` extraction (avoids redundant per-object
+        //   same-cache-line prefetches while hardware prefetcher streams).
+        // - Sparse spans (< 32 marked objects): direct `ctzll` jumps with
+        //   lookahead prefetch to the next set bit.
+        if (HelixSimd_IsSpanDense16(diff)) {
+            uintptr_t denseAddrs[64];
+            for (size_t w = 0; w < HELIX_SPAN_WORDS; w++) {
+                uint64_t word = diff[w];
+                if (word == 0ULL) {
+                    continue;
                 }
-                uintptr_t objAddr =
-                    spanBase + (((w << 6) | (size_t)bit)
-                                << HELIX_BITMAP_GRANULARITY_SHIFT);
-                size_t objSz = scanOldMarkObject(
-                    heap, objAddr, rIdx, stack, youngStack, weakStack,
-                    localSpans, crdtCache, &rootCtx, recordCRDT,
-                    allowObjectTracer, pinConservative, isConcurrent,
-                    isParallel);
-                localLiveBytes += objSz;
-                if (objSz > 0U) {
-                    *outObjsScanned += 1ULL;
-                    *outBytesScanned += (uint64_t)objSz;
+                if (w + 1U < HELIX_SPAN_WORDS && diff[w + 1U] != 0ULL) {
+                    uintptr_t nextWordBase =
+                        spanBase +
+                        (((w + 1U) << 6) << HELIX_BITMAP_GRANULARITY_SHIFT);
+                    HelixSwar_PrefetchReadL1((const void *)nextWordBase);
+                }
+                size_t n = 0U;
+                size_t wordBaseGranule = w << 6;
+                while (word != 0ULL) {
+                    unsigned bit = (unsigned)__builtin_ctzll(word);
+                    word &= word - 1ULL;
+                    denseAddrs[n++] =
+                        spanBase + ((wordBaseGranule | (size_t)bit)
+                                    << HELIX_BITMAP_GRANULARITY_SHIFT);
+                }
+                for (size_t k = 0U; k < n; k++) {
+                    size_t objSz = scanOldMarkObject(
+                        heap, denseAddrs[k], rIdx, stack, youngStack, weakStack,
+                        localSpans, crdtCache, &rootCtx, recordCRDT,
+                        allowObjectTracer, pinConservative, isConcurrent,
+                        isParallel);
+                    localLiveBytes += objSz;
+                    if (objSz > 0U) {
+                        *outObjsScanned += 1ULL;
+                        *outBytesScanned += (uint64_t)objSz;
+                    }
+                }
+            }
+        } else {
+            for (size_t w = 0; w < HELIX_SPAN_WORDS; w++) {
+                uint64_t word = diff[w];
+                while (word != 0ULL) {
+                    unsigned bit = (unsigned)__builtin_ctzll(word);
+                    word &= word - 1ULL;
+                    if (word != 0ULL) {
+                        unsigned nextBit = (unsigned)__builtin_ctzll(word);
+                        uintptr_t nextAddr =
+                            spanBase + (((w << 6) | (size_t)nextBit)
+                                        << HELIX_BITMAP_GRANULARITY_SHIFT);
+                        __builtin_prefetch((const void *)nextAddr, 0, 1);
+                    }
+                    uintptr_t objAddr =
+                        spanBase + (((w << 6) | (size_t)bit)
+                                    << HELIX_BITMAP_GRANULARITY_SHIFT);
+                    size_t objSz = scanOldMarkObject(
+                        heap, objAddr, rIdx, stack, youngStack, weakStack,
+                        localSpans, crdtCache, &rootCtx, recordCRDT,
+                        allowObjectTracer, pinConservative, isConcurrent,
+                        isParallel);
+                    localLiveBytes += objSz;
+                    if (objSz > 0U) {
+                        *outObjsScanned += 1ULL;
+                        *outBytesScanned += (uint64_t)objSz;
+                    }
                 }
             }
         }
@@ -720,7 +804,7 @@ static void sweepOldSpan(HelixHeap *heap, uint32_t spanId,
                         &heap->spanQueueState[spanId], &cur,
                         HELIX_SPAN_STATE_MULTI, memory_order_acq_rel,
                         memory_order_acquire)) {
-                    HelixLocalSpanQueue_Push(localSpans, spanId);
+                    HelixSpanLocal_Push(localSpans, spanId);
                     break;
                 }
             } else {
@@ -747,8 +831,8 @@ void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
     HelixLocalStack weakStack;
     HelixLocalStack_Init(&weakStack, &heap->oldWeakRefQueue);
-    HelixLocalSpanQueue localSpans;
-    HelixLocalSpanQueue_Init(&localSpans, &heap->oldSpanQueue);
+    HelixSpanLocal localSpans;
+    HelixSpanLocal_Init(&localSpans, heap->oldSpanRing);
 
     HelixWorkChunk *chunk;
     while ((chunk = HelixWorkQueue_PopChunk(&heap->oldMarkRawYoungRoots)) !=
@@ -767,7 +851,7 @@ void helix_workerOldResolveYoungRoots(HelixHeap *heap) {
     HelixLocalStack_Flush(&stack);
     HelixLocalStack_Flush(&youngStack);
     HelixLocalStack_Flush(&weakStack);
-    HelixLocalSpanQueue_Flush(&localSpans);
+    HelixSpanLocal_Flush(&localSpans);
 }
 
 void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
@@ -789,8 +873,12 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
     HelixLocalStack weakStack;
     HelixLocalStack_Init(&weakStack, &heap->oldWeakRefQueue);
-    HelixLocalSpanQueue localSpans;
-    HelixLocalSpanQueue_Init(&localSpans, &heap->oldSpanQueue);
+    HelixSpanLocal localSpans;
+    if (isParallel && heap->oldSpanRing != NULL) {
+        HelixSpanLocal_InitAttached(&localSpans, heap->oldSpanRing, workerId);
+    } else {
+        HelixSpanLocal_Init(&localSpans, heap->oldSpanRing);
+    }
     HelixCrdtCache crdtCache = {.lastCard = SIZE_MAX,
                                 .reg0 = UINT32_MAX,
                                 .reg1 = UINT32_MAX,
@@ -802,6 +890,9 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     uint32_t localSpansSwept = 0U;
 
     for (;;) {
+        if (isConcurrent) {
+            HelixSynchronizer_YieldIfStopPending();
+        }
         if (isConcurrent &&
             UNLIKELY(atomic_load_explicit(&heap->oldMarkPauseRequested,
                                           memory_order_acquire))) {
@@ -823,7 +914,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
             HelixLocalStack_Flush(&stack);
             HelixLocalStack_Flush(&youngStack);
             HelixLocalStack_Flush(&weakStack);
-            HelixLocalSpanQueue_Flush(&localSpans);
+            HelixSpanLocal_Flush(&localSpans);
             if (isParallel) {
                 atomic_fetch_sub_explicit(&heap->oldMarkWorkingWorkers, 1,
                                           memory_order_acq_rel);
@@ -875,7 +966,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 HelixLocalStack_ShareHalf(&youngStack);
                 HelixLocalStack_ShareHalf(&stack);
                 HelixLocalStack_ShareHalf(&weakStack);
-                HelixLocalSpanQueue_ShareHalf(&localSpans);
+                HelixSpanLocal_ShareIfIdle(&localSpans);
             }
             continue;
         }
@@ -917,15 +1008,15 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 HelixLocalStack_ShareHalf(&youngStack);
                 HelixLocalStack_ShareHalf(&stack);
                 HelixLocalStack_ShareHalf(&weakStack);
-                HelixLocalSpanQueue_ShareHalf(&localSpans);
+                HelixSpanLocal_ShareIfIdle(&localSpans);
             }
             continue;
         }
 
-        // 2. Pop oldest 8 KiB Old span from FIFO queue and linearly sweep it
-        // with SIMD bitmap diffing.
+        // 2. Pop oldest 8 KiB Old span from lock-free FIFO ring / SPMC steal
+        // pool and linearly sweep it with SIMD bitmap diffing.
         uint32_t spanId = 0U;
-        if (HelixLocalSpanQueue_Pop(&localSpans, &spanId)) {
+        if (HelixSpanLocal_Pop(&localSpans, &spanId)) {
             sweepOldSpan(heap, spanId, &stack, &youngStack, &weakStack,
                          &localSpans, &crdtCache, recordCRDT, allowObjectTracer,
                          pinConservative, isConcurrent, isParallel,
@@ -935,7 +1026,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 HelixLocalStack_ShareHalf(&youngStack);
                 HelixLocalStack_ShareHalf(&stack);
                 HelixLocalStack_ShareHalf(&weakStack);
-                HelixLocalSpanQueue_ShareHalf(&localSpans);
+                HelixSpanLocal_ShareIfIdle(&localSpans);
             }
             continue;
         }
@@ -954,7 +1045,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 HelixLocalStack_ShareHalf(&youngStack);
                 HelixLocalStack_ShareHalf(&stack);
                 HelixLocalStack_ShareHalf(&weakStack);
-                HelixLocalSpanQueue_ShareHalf(&localSpans);
+                HelixSpanLocal_ShareIfIdle(&localSpans);
             }
             continue;
         }
@@ -967,11 +1058,11 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
         }
         HelixLocalStack_Flush(&stack);
         HelixLocalStack_Flush(&youngStack);
-        HelixLocalSpanQueue_Flush(&localSpans);
+        HelixSpanLocal_Flush(&localSpans);
         if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) > 0U ||
             HelixChunkDequePool_HasWork(heap->oldMarkDeque) ||
             HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) > 0U ||
-            HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) > 0U ||
+            HelixSpanRingPool_HasWork(heap->oldSpanRing) ||
             HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) > 0U ||
             HelixWorkQueue_ChunkCount(&heap->satbQueue) > 0U) {
             continue;
@@ -997,7 +1088,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
             if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) > 0U ||
                 HelixChunkDequePool_HasWork(heap->oldMarkDeque) ||
                 HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) > 0U ||
-                HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) > 0U ||
+                HelixSpanRingPool_HasWork(heap->oldSpanRing) ||
                 HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) >
                     0U ||
                 HelixWorkQueue_ChunkCount(&heap->satbQueue) > 0U) {
@@ -1011,7 +1102,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                 if (HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) == 0U &&
                     !HelixChunkDequePool_HasWork(heap->oldMarkDeque) &&
                     HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) == 0U &&
-                    HelixSpanQueue_ChunkCount(&heap->oldSpanQueue) == 0U &&
+                    !HelixSpanRingPool_HasWork(heap->oldSpanRing) &&
                     HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue) ==
                         0U &&
                     HelixWorkQueue_ChunkCount(&heap->satbQueue) == 0U) {
@@ -1024,7 +1115,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
             }
             localStallSpins++;
             if (isConcurrent && (localStallSpins & 255U) == 255U) {
-                thread_yield();
+                Helix_MicroYield();
             } else {
                 Helix_CpuPause();
             }
@@ -1037,7 +1128,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
     HelixLocalStack_Flush(&stack);
     HelixLocalStack_Flush(&youngStack);
     HelixLocalStack_Flush(&weakStack);
-    HelixLocalSpanQueue_Flush(&localSpans);
+    HelixSpanLocal_Flush(&localSpans);
     HelixHeap_RecordWorkerMetrics(heap, workerId, localWorkUnits,
                                   localBytesScanned, localStallSpins);
     if (isConcurrent) {
@@ -1070,8 +1161,8 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
     HelixLocalStack_Init(&stack, &heap->oldMarkQueue);
     HelixLocalStack youngStack;
     HelixLocalStack_Init(&youngStack, &heap->oldMarkYoungQueue);
-    HelixLocalSpanQueue spans;
-    HelixLocalSpanQueue_Init(&spans, &heap->oldSpanQueue);
+    HelixSpanLocal spans;
+    HelixSpanLocal_Init(&spans, heap->oldSpanRing);
     OldMarkRootCtx rootCtx = {&stack, &youngStack, &spans};
 
     uint64_t localWorkUnits = 0ULL;
@@ -1178,7 +1269,7 @@ void helix_workerStwTraceVtStacks(HelixHeap *heap, int workerId) {
     }
     HelixLocalStack_Flush(&stack);
     HelixLocalStack_Flush(&youngStack);
-    HelixLocalSpanQueue_Flush(&spans);
+    HelixSpanLocal_Flush(&spans);
     HelixHeap_RecordWorkerMetrics(heap, workerId, localWorkUnits,
                                   localBytesScanned, 0ULL);
 }
@@ -1193,8 +1284,10 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
     }
 
     // Prime stackOverflowGuards.h / scalanative_page_size() lazy static caches
-    // once on the coordinator before waking parallel STW VT-tracing helpers.
+    // once on the coordinator before waking parallel STW VT-tracing helpers,
+    // and flush any thread-local mutator special-object staging buffers.
     (void)stackGuardPages();
+    HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
 
     // Fixpoint loop handles suspended virtual threads referencing other
     // suspended virtual threads.
@@ -1211,11 +1304,11 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
             st.specialCount = count;
             atomic_init(&st.specialCursor, 0U);
             atomic_init(&st.vtSkipped, 0ULL);
-            size_t workUnits = (count + 15U) / 16U;
+            size_t workUnits = (count + 127U) / 128U;
             atomic_store_explicit(&heap->stwRootScanState, (void *)&st,
                                   memory_order_release);
             HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_TRACE_VT_STACKS,
-                                         workUnits, false);
+                                         workUnits, count >= 1024U);
             atomic_store_explicit(&heap->stwRootScanState, NULL,
                                   memory_order_release);
             if (firstPass) {
@@ -1227,13 +1320,37 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
         firstPass = false;
         if (!HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||
-            !HelixSpanQueue_IsEmpty(&heap->oldSpanQueue)) {
+            !HelixSpanRingPool_IsEmpty(heap->oldSpanRing)) {
             progress = true;
-            helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, recordCRDT,
-                                /*allowObjectTracer=*/true,
-                                /*pinConservative=*/false,
-                                /*isConcurrent=*/false,
-                                /*isParallel=*/false);
+            if (recordCRDT) {
+                size_t qUnits =
+                    HelixWorkQueue_ChunkCount(&heap->oldMarkQueue) +
+                    HelixWorkQueue_ChunkCount(&heap->oldMarkYoungQueue) +
+                    HelixSpanRingPool_EstimateWorkUnits(heap->oldSpanRing) +
+                    HelixArraySliceQueue_Count(&heap->oldMarkArraySliceQueue);
+                if (qUnits >= 8U &&
+                    atomic_load_explicit(&heap->totalWorkerCount,
+                                         memory_order_acquire) > 0) {
+                    atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
+                                          memory_order_release);
+                    HelixChunkDequePool_ResetMetadata(heap->oldMarkDeque);
+                    HelixSpanRingPool_ResetDomains(heap->oldSpanRing);
+                    HelixHeap_RunStwParallelTask(
+                        heap, HELIX_TASK_STW_FINAL_MARK, qUnits, false);
+                } else {
+                    helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, true,
+                                        /*allowObjectTracer=*/true,
+                                        /*pinConservative=*/false,
+                                        /*isConcurrent=*/false,
+                                        /*isParallel=*/false);
+                }
+            } else {
+                helix_workerOldMark(heap, HELIX_WORKER_ID_FALLBACK, false,
+                                    /*allowObjectTracer=*/true,
+                                    /*pinConservative=*/false,
+                                    /*isConcurrent=*/false,
+                                    /*isParallel=*/false);
+            }
         }
     }
     atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, firstPassSkipped,
@@ -1282,7 +1399,13 @@ void helix_workerOldAccountLeafBytes(HelixHeap *heap, int workerId) {
     uint64_t localRegions = 0ULL;
     uint64_t localBytes = 0ULL;
 
+    bool isConcurrentPhase =
+        (atomic_load_explicit(&heap->phase, memory_order_relaxed) !=
+         HELIX_PHASE_FULL_STW);
     for (;;) {
+        if (isConcurrentPhase) {
+            HelixSynchronizer_YieldIfStopPending();
+        }
         size_t rIdx = atomic_fetch_add_explicit(&heap->taskCursor, 1U,
                                                 memory_order_relaxed);
         if (rIdx >= (size_t)committed) {
@@ -1436,46 +1559,20 @@ static INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
     }
     *outCardsScanned += (uint64_t)(cEnd - cStart);
 
-    // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 8 cards
-    // (32 bytes) per iteration with relaxed loads (zero ARM64 ldar barriers)
-    // to skip clean 4 KiB chunks in ~2 cycles.
+    // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 16 cards
+    // (full 64B cache line = 8 KiB heap) per iteration in NEON/AVX2/SSE2 SIMD,
+    // skipping clean lines in ~5 cycles and visiting only non-zero CRDT lanes.
     size_t c = cStart;
-    for (; c + 8U <= cEnd; c += 8U) {
-        uint32_t e0 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 0U);
-        uint32_t e1 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 1U);
-        uint32_t e2 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 2U);
-        uint32_t e3 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 3U);
-        uint32_t e4 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 4U);
-        uint32_t e5 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 5U);
-        uint32_t e6 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 6U);
-        uint32_t e7 = HelixCRDT_LoadRelaxed(&heap->crdt, c + 7U);
-        if (((e0 | e1 | e2 | e3) | (e4 | e5 | e6 | e7)) == 0U) {
-            continue;
+    for (; c + 16U <= cEnd; c += 16U) {
+        uint32_t nzMask = HelixSimd_CrdtNonZeroMask16(&heap->crdt.entries[c]);
+        while (nzMask != 0U) {
+            unsigned lane = HelixSwar_Ctz32(nzMask);
+            nzMask = HelixSwar_ClearLowestBit32(nzMask);
+            uint32_t entry =
+                HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
+            processBuildRSetCard(heap, c + (size_t)lane, srcRegion, committed,
+                                 scanLimit, entry);
         }
-        if (e0 != 0U)
-            processBuildRSetCard(heap, c + 0U, srcRegion, committed, scanLimit,
-                                 e0);
-        if (e1 != 0U)
-            processBuildRSetCard(heap, c + 1U, srcRegion, committed, scanLimit,
-                                 e1);
-        if (e2 != 0U)
-            processBuildRSetCard(heap, c + 2U, srcRegion, committed, scanLimit,
-                                 e2);
-        if (e3 != 0U)
-            processBuildRSetCard(heap, c + 3U, srcRegion, committed, scanLimit,
-                                 e3);
-        if (e4 != 0U)
-            processBuildRSetCard(heap, c + 4U, srcRegion, committed, scanLimit,
-                                 e4);
-        if (e5 != 0U)
-            processBuildRSetCard(heap, c + 5U, srcRegion, committed, scanLimit,
-                                 e5);
-        if (e6 != 0U)
-            processBuildRSetCard(heap, c + 6U, srcRegion, committed, scanLimit,
-                                 e6);
-        if (e7 != 0U)
-            processBuildRSetCard(heap, c + 7U, srcRegion, committed, scanLimit,
-                                 e7);
     }
     for (; c < cEnd; c++) {
         uint32_t entry = HelixCRDT_LoadRelaxed(&heap->crdt, c);
@@ -1505,6 +1602,7 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
     // progression + lock-free `HelixFj_TryStealHalf` bisection of dense
     // Old / Humongous regions across idle sibling cores).
     for (;;) {
+        HelixSynchronizer_YieldIfStopPending();
         uint32_t qUnit = 0U;
         if (useForkJoin && HelixFj_ClaimOwn(&heap->fjPool, workerId, &qUnit)) {
             processBuildRSetQuantum(heap, qUnit, cardsPerRegionShift,
@@ -1600,11 +1698,30 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
             continue;
         }
 
-        // Claim up to 8 Fine-Gear quanta (512 cards = 256 KiB) in 1 coarse CAS
-        // when ForkJoin is enabled: fans out immediately across all cores at
-        // t = 0 on multi-MB regions while cutting cursor CASes 8x and letting
-        // idle peers halve any busy slice down to 64-card (32 KiB) quanta.
-        size_t maxClaim = useForkJoin ? (size_t)512U : HELIX_CARD_FINE_BATCH;
+        // Adaptive ForkJoin Claim: scale with committed card span and cap at
+        // 1/4 of a region (or 64 cards on < 512 KiB regions) so every region
+        // splits across >= 4 workers at t = 0 while matching 16-entry SIMD CRDT
+        // throughput (cutting cursor CAS stalls while keeping 64-card ForkJoin
+        // stealing).
+        size_t maxClaim = (size_t)256U;
+        if (useForkJoin) {
+            if (heap->regionSize >= ((size_t)1U << 20)) {
+                maxClaim = (size_t)1024U;
+            } else if (heap->regionSize >= ((size_t)512U << 10)) {
+                maxClaim = (size_t)512U;
+            }
+            if (cardsPerRegion >= 4U * HELIX_CARD_FINE_BATCH &&
+                maxClaim > (cardsPerRegion >> 2)) {
+                maxClaim = cardsPerRegion >> 2;
+            } else if (cardsPerRegion < 4U * HELIX_CARD_FINE_BATCH) {
+                maxClaim = HELIX_CARD_FINE_BATCH;
+            }
+            if (maxClaim < HELIX_CARD_FINE_BATCH) {
+                maxClaim = HELIX_CARD_FINE_BATCH;
+            }
+        } else {
+            maxClaim = HELIX_CARD_FINE_BATCH;
+        }
         size_t claimEnd = cur + maxClaim;
         if (claimEnd > activeEnd)
             claimEnd = activeEnd;

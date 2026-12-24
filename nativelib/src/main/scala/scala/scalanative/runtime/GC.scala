@@ -249,7 +249,8 @@ object GC {
   ): Unit = extern
 
   /** Helix GC fused fast-path allocation + barrier-aware copy for
-   *  `Arrays.copyOf` / `copyOfRange` on reference arrays.
+   *  `Arrays.copyOf` / `copyOfRange` on reference arrays. `cls` is the RTTI of
+   *  the array class (matching `alloc_array`).
    */
   // `cls` is the RTTI of an array class
   @name("scalanative_GC_helix_copy_of_refs")

@@ -28,6 +28,7 @@ Verifies Helix GC's 6-layer formal safety & quantitative verification gates:
   4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
   4b. Layer 4 Microarchitectural Roofline / Cache-Line ABI & Hot-Path SIMD/MCA gates (check-helix-roofline.py, check-helix-mca.sh)
   4c. Layer 6 GenMC RC11/ARMv8 DPOR weak-memory verification on lock-free C11 microkernels (check-helix-genmc.sh)
+  4d. Zero-Drift Direct-C & Mixed-Size Gates (check-helix-thread-safety.sh, check-helix-cbmc.sh, check-helix-herd7.sh, check-helix-libfuzzer.sh)
   5. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
      - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
@@ -35,10 +36,12 @@ Verifies Helix GC's 6-layer formal safety & quantitative verification gates:
      - HelixDeltaDemotion.tla (Phase 4 double-buffered delta-to-RSet demotion & 3-state cards)
 
 Environment overrides:
-  LEAN_BIN         Path to Lean 4 binary
-  APALACHE_BIN     Path to apalache-mc binary
-  APALACHE_LENGTH  Bounded model-check trace length for safety spec (default: 16, --quick: 10)
-  WORKSPAN_LENGTH  Bounded model-check trace length for Work-Span spec (default: 16, --quick: 10)
+  LEAN_BIN           Path to Lean 4 binary
+  APALACHE_BIN       Path to apalache-mc binary
+  APALACHE_LENGTH    Bounded model-check trace length for safety spec (default: 16, --quick: 10)
+  WORKSPAN_LENGTH    Bounded model-check trace length for Work-Span spec (default: 16, --quick: 10)
+  REQUIRE_ALL_FORMAL Set to 1 to fail-closed if ANY optional Layer-6/7 verifier
+                     (GenMC, Clang TSA, CBMC, herd7, libFuzzer) is missing
 USAGE
       exit 0
       ;;
@@ -68,6 +71,28 @@ PACING_PY_GATE="$ROOT/scripts/check-helix-pacing.py"
 ROOFLINE_PY_GATE="$ROOT/scripts/check-helix-roofline.py"
 MCA_SH_GATE="$ROOT/scripts/check-helix-mca.sh"
 GENMC_SH_GATE="$ROOT/scripts/check-helix-genmc.sh"
+TSA_SH_GATE="$ROOT/scripts/check-helix-thread-safety.sh"
+CBMC_SH_GATE="$ROOT/scripts/check-helix-cbmc.sh"
+HERD7_SH_GATE="$ROOT/scripts/check-helix-herd7.sh"
+LIBFUZZER_SH_GATE="$ROOT/scripts/check-helix-libfuzzer.sh"
+
+# Fail-closed formal mode: setting REQUIRE_ALL_FORMAL=1 prevents silent skips
+# across ALL Layer-6/7 external verifiers (GenMC, Clang TSA, CBMC, herd7,
+# libFuzzer) and auto-adds opam's bin directory for herd7 when installed.
+REQUIRE_ALL_FORMAL="${REQUIRE_ALL_FORMAL:-0}"
+case "$REQUIRE_ALL_FORMAL" in
+  0|1) ;;
+  *) echo "ERROR: REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_ALL_FORMAL'." >&2; exit 2 ;;
+esac
+if [[ -d "$HOME/.opam/default/bin" ]]; then
+  export PATH="$PATH:$HOME/.opam/default/bin"
+fi
+if [[ "$REQUIRE_ALL_FORMAL" == "1" ]]; then
+  export REQUIRE_GENMC=1
+  export REQUIRE_CBMC=1
+  export REQUIRE_HERD7=1
+  export REQUIRE_LIBFUZZER=1
+fi
 
 # --- Locate Lean 4.19.0 ---
 if [[ -z "${LEAN_BIN:-}" ]]; then
@@ -214,6 +239,22 @@ if [[ "$MODE" == "quick" ]]; then
   GENMC_MODELS="${GENMC_MODELS:-rc11}" "$GENMC_SH_GATE"
 else
   GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}" "$GENMC_SH_GATE"
+fi
+
+echo "=== [4d/5] Zero-Drift Compile-Time TSA, CBMC, Mixed-Size herd7 & libFuzzer Gates ==="
+if command -v clang >/dev/null 2>&1; then
+  "$TSA_SH_GATE"
+elif [[ "$REQUIRE_ALL_FORMAL" == "1" ]]; then
+  echo "ERROR: clang not found for -Wthread-safety gate (REQUIRE_ALL_FORMAL=1)." >&2
+  exit 1
+fi
+"$CBMC_SH_GATE"
+"$HERD7_SH_GATE"
+if [[ "$MODE" == "quick" ]]; then
+  FUZZ_RUNS="${FUZZ_RUNS:-200}" "$LIBFUZZER_SH_GATE"
+else
+  FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE"
+  FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE" --compressed
 fi
 
 # --- Check Java >= 21 for Apalache 0.63.0 ---

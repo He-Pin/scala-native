@@ -1582,15 +1582,15 @@ class HelixLoweringTest extends CodeGenSpec {
           case _ => false
         }
         assertTrue(
-          "Compressed nullable load must test `enc == 0` BEFORE loading heapDecodeBase",
+          "Compressed nullable load compared against null must test `enc == 0` BEFORE loading heapDecodeBase",
           encZeroCmpIdx >= 0 && firstHeapBaseElemIdx > encZeroCmpIdx
         )
 
         val twoFieldsInsts =
           mainMethod(optDefns, "readTwoFieldsTagSum", Seq(leafTy, nir.Type.Int))
         assertEquals(
-          "Two safepoint-free compressed heap loads must share 1 cached heapDecodeBase load",
-          1,
+          "Compressed heap loads must reload heapDecodeBase from L1-hot HelixBarrierState instead of pinning a callee-saved spill register across ops",
+          2,
           countStateFieldLoads(twoFieldsInsts, HeapDecodeBaseIdx)
         )
         assertFalse(
@@ -1603,6 +1603,18 @@ class HelixLoweringTest extends CodeGenSpec {
         assertFalse(
           "Encoding a freshly allocated object before any safepoint must elide pin_ref_reg",
           hasHelixCallIn(storeFreshInsts, "scalanative_GC_helix_pin_ref_reg")
+        )
+        assertFalse(
+          "Encoding a provably non-null fresh allocation must elide the `addr != 0` null mask",
+          storeFreshInsts.exists {
+            case nir.Inst.Let(
+                  _,
+                  nir.Op.Comp(nir.Comp.Ine, nir.Type.Size, _, nir.Val.Size(0)),
+                  _
+                ) =>
+              true
+            case _ => false
+          }
         )
 
         val copyChildInsts = mainMethod(
@@ -2016,5 +2028,535 @@ class HelixLoweringTest extends CodeGenSpec {
       CompressedReferences.DefaultShift,
       cDefaultShift
     )
+  }
+
+  @Test def helixZoneAllocatedTypedRefArrayDisablesHeapOnlyDecode(): Unit = {
+    val Version = """3\.(\d+)\..*""".r
+    val supported =
+      scala.scalanative.buildinfo.ScalaNativeBuildInfo.scalaVersion match {
+        case Version(minor) => minor.toInt >= 9
+        case _              => false
+      }
+    org.junit.Assume.assumeTrue("safe zones need Scala 3.9", supported)
+
+    val sources = Map(
+      "Main.scala" ->
+        """import scala.language.experimental.captureChecking
+          |import scala.scalanative.memory.SafeZone
+          |import scala.scalanative.runtime.SafeZoneAllocator.allocate
+          |final class Box(var arr: Array[String])
+          |object Main {
+          |  @noinline def readBox(b: Box): Array[String] = b.arr
+          |  def main(args: Array[String]): Unit = {
+          |    SafeZone { sz ?=>
+          |      val a = allocate(sz, new Array[String](4))
+          |      val b = new Box(a)
+          |      println(readBox(b).length)
+          |    }
+          |  }
+          |}
+          |""".stripMargin
+    )
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+        val analysis =
+          HelixLoweringAnalysis.analyze(_ => false, _ => true)
+
+        assertTrue(
+          "Zone-allocated Array[String] must set hasZoneAllocatedRefArray",
+          analysis.hasZoneAllocatedRefArray
+        )
+        assertTrue(
+          "Zone-allocated Array[String] must set hasOffHeapDynamicObjects",
+          analysis.hasOffHeapDynamicObjects
+        )
+        val strArrTy = nir.Type.Array(nir.Rt.String)
+        val strArrCls = nir.Type.arrayClassName(nir.Rt.String)
+        assertFalse(
+          "Zone-allocated Array[String] type must not be heap-only",
+          analysis.isGuaranteedHeapOnlyType(strArrTy)
+        )
+        assertFalse(
+          "Zone-allocated synthetic Array[String] class must not be heap-only",
+          analysis.isGuaranteedHeapOnlyType(nir.Type.Ref(strArrCls))
+        )
+        assertFalse(
+          "Zone-allocated ObjectArray class must not be heap-only",
+          analysis.isGuaranteedHeapOnlyType(nir.Rt.ObjectArray)
+        )
+    }
+
+    // Negative direction: a program without SafeZone array allocation keeps
+    // `hasZoneAllocatedRefArray == false` & `hasOffHeapDynamicObjects == false`
+    // even though `Lower.injects` always injects `ObjectArray$.alloc(Int, SafeZone)`.
+    val noZoneSources = Map(
+      "Main.scala" ->
+        """final class Box(var arr: Array[String])
+          |object Main {
+          |  @noinline def makeHeap(): Array[String] = new Array[String](4)
+          |  @noinline def readBox(b: Box): Array[String] = b.arr
+          |  def main(args: Array[String]): Unit = {
+          |    val b = new Box(makeHeap())
+          |    println(readBox(b).length)
+          |  }
+          |}
+          |""".stripMargin
+    )
+    optimize(
+      entry = "Main",
+      sources = noZoneSources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+        val analysis =
+          HelixLoweringAnalysis.analyze(_ => false, _ => true)
+
+        assertFalse(
+          "Program without SafeZone array alloc must keep hasZoneAllocatedRefArray == false",
+          analysis.hasZoneAllocatedRefArray
+        )
+        assertFalse(
+          "Program without SafeZone/set_rtti must keep hasOffHeapDynamicObjects == false",
+          analysis.hasOffHeapDynamicObjects
+        )
+        assertTrue(
+          "Heap-only Array[String] without SafeZone must stay heap-only",
+          analysis.isGuaranteedHeapOnlyType(nir.Type.Array(nir.Rt.String))
+        )
+    }
+  }
+
+  @Test def helixStrictArrayIsAndAsClearSafepointStateAndRetainPin(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """import scala.scalanative.runtime.Intrinsics
+          |trait T
+          |final class TImplA extends T
+          |final class TImplB extends T
+          |final class Holder(var x: AnyRef)
+          |final class FlagBox(var flag: Boolean)
+          |final class RefBox(var v: AnyRef, var fb: FlagBox)
+          |object Main {
+          |  // Primitive Long sink emits ZERO SATB barriers and ZERO card marks,
+          |  // so the reference store after Op.Is/Op.As is the SOLE reference
+          |  // store in each method under test (non-vacuous oracle).
+          |  var sinkAddr: Long = 0L
+          |  @noinline def testTraitArrayIs(arg: AnyRef, v: AnyRef): Holder = {
+          |    val h = new Holder(null)
+          |    sinkAddr = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(h))
+          |    val matched = arg.isInstanceOf[Array[T]]
+          |    h.x = if (matched) v else arg
+          |    h
+          |  }
+          |  @noinline def testTraitArrayAs(arg: AnyRef, v: AnyRef): Holder = {
+          |    val h = new Holder(null)
+          |    sinkAddr = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(h))
+          |    val arr = arg.asInstanceOf[Array[T]]
+          |    h.x = if (arr != null) v else arg
+          |    h
+          |  }
+          |  @noinline def testLeafArrayIsKeepsFresh(arg: AnyRef, v: AnyRef): Holder = {
+          |    val h = new Holder(null)
+          |    sinkAddr = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(h))
+          |    val matched = arg.isInstanceOf[Array[String]]
+          |    h.x = if (matched) v else arg
+          |    h
+          |  }
+          |  @noinline def testPinAcrossTraitArrayIs(b: RefBox, arg: AnyRef): Unit = {
+          |    val fb = b.fb
+          |    b.fb = null
+          |    val ok = arg.isInstanceOf[Array[T]]
+          |    fb.flag = ok
+          |  }
+          |  @noinline def testPinAcrossTraitArrayAs(b: RefBox): Int = {
+          |    val arr = b.v.asInstanceOf[Array[T]]
+          |    arr.length
+          |  }
+          |  @noinline def testPinElidedAcrossLeafArrayIs(b: RefBox, arg: AnyRef): Unit = {
+          |    val fb = b.fb
+          |    b.fb = null
+          |    val ok = arg.isInstanceOf[Array[String]]
+          |    fb.flag = ok
+          |  }
+          |  def main(args: Array[String]): Unit = {
+          |    val ta: AnyRef = new Array[TImplA](args.length + 1)
+          |    val tb: AnyRef = new Array[TImplB](args.length + 2)
+          |    val ss: AnyRef = new Array[String](args.length + 1)
+          |    val pick: AnyRef = if (args.length > 0) ta else tb
+          |    val h1 = testTraitArrayIs(pick, ss)
+          |    val h2 = testTraitArrayAs(pick, ss)
+          |    val h3 = testLeafArrayIsKeepsFresh(pick, ss)
+          |    val fb1 = new FlagBox(args.length > 0)
+          |    val fb2 = new FlagBox(args.length > 1)
+          |    val box1 = new RefBox(pick, if (args.length > 0) fb1 else fb2)
+          |    val box2 = new RefBox(if (args.length > 2) ss else pick, fb2)
+          |    testPinAcrossTraitArrayIs(box1, pick)
+          |    val r4 = testPinAcrossTraitArrayAs(box2)
+          |    testPinElidedAcrossLeafArrayIs(box2, pick)
+          |    println(s"${h1.x} ${h2.x} ${h3.x} ${fb1.flag} ${fb2.flag} $r4 $sinkAddr")
+          |  }
+          |}
+          |""".stripMargin
+    )
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+        .withSemanticsConfig(_.withStrictArrayCasts(true))
+    ) { defns =>
+      def hasHelixCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+        insts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(sym)
+          case _ => false
+        }
+
+      def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+        val ptrIds = insts.collect {
+          case nir.Inst.Let(
+                n,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              )
+              if g.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_state"
+              ) && idx == fieldIdx =>
+            n
+        }.toSet
+        insts.count {
+          case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _), _) =>
+            ptrIds.contains(id)
+          case _ => false
+        }
+      }
+
+      val CardTableBiasIdx = HelixBarriers.GCHelixStateCardTableBiasIdx.value
+      val HeapDecodeBaseIdx = HelixBarriers.GCHelixStateHeapDecodeBaseIdx.value
+      val holderTy = nir.Type.Ref(nir.Global.Top("Holder"))
+      val refBoxTy = nir.Type.Ref(nir.Global.Top("RefBox"))
+
+      // Positive control: leaf Array[String] test emits 0 SATB / 0 card marks
+      // on `h.x = ...`, proving `sinkAddr` itself emits ZERO barriers.
+      val leafFreshInsts = mainMethod(
+        defns,
+        "testLeafArrayIsKeepsFresh",
+        Seq(nir.Rt.Object, nir.Rt.Object, holderTy)
+      )
+      assertFalse(
+        "Exact leaf Array[String] type test must not emit isAssignableFrom call",
+        leafFreshInsts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+            g == Lower.isAssignableFrom
+          case _ => false
+        }
+      )
+      assertFalse(
+        "Store to fresh Holder after leaf isInstanceOf[Array[String]] must still elide SATB",
+        hasHelixCallIn(leafFreshInsts, "scalanative_GC_helix_satb_barrier")
+      )
+      assertEquals(
+        "Store to fresh Holder after leaf isInstanceOf[Array[String]] must still elide card mark",
+        0,
+        countStateFieldLoads(leafFreshInsts, CardTableBiasIdx)
+      )
+
+      val isInsts = mainMethod(
+        defns,
+        "testTraitArrayIs",
+        Seq(nir.Rt.Object, nir.Rt.Object, holderTy)
+      )
+      assertTrue(
+        "Non-exact Array[T] isInstanceOf must actually emit isAssignableFrom call (causal non-vacuity)",
+        isInsts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+            g == Lower.isAssignableFrom
+          case _ => false
+        }
+      )
+      assertTrue(
+        "Store to fresh Holder after isInstanceOf[Array[T]] (may call isAssignableFrom) must emit SATB barrier",
+        hasHelixCallIn(isInsts, "scalanative_GC_helix_satb_barrier")
+      )
+      assertTrue(
+        "Store to fresh Holder after isInstanceOf[Array[T]] must emit card mark",
+        countStateFieldLoads(isInsts, CardTableBiasIdx) >= 1
+      )
+
+      val asInsts = mainMethod(
+        defns,
+        "testTraitArrayAs",
+        Seq(nir.Rt.Object, nir.Rt.Object, holderTy)
+      )
+      assertTrue(
+        "Non-exact Array[T] asInstanceOf under strictArrayCasts must actually emit isAssignableFrom call (causal non-vacuity)",
+        asInsts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+            g == Lower.isAssignableFrom
+          case _ => false
+        }
+      )
+      assertTrue(
+        "Store to fresh Holder after asInstanceOf[Array[T]] (may call isAssignableFrom) must emit SATB barrier",
+        hasHelixCallIn(asInsts, "scalanative_GC_helix_satb_barrier")
+      )
+      assertTrue(
+        "Store to fresh Holder after asInstanceOf[Array[T]] must emit card mark",
+        countStateFieldLoads(asInsts, CardTableBiasIdx) >= 1
+      )
+
+      // Same-block pin-elision control: leaf Array[String] elides pin, while
+      // non-exact Array[T] Op.Is and Op.As MUST retain GCHelixPinRefReg.
+      // Assert each method actually performs a compressed-ref decode
+      // (`HeapDecodeBaseIdx >= 1`) so optimizer reordering/folding cannot make
+      // the test vacuous.
+      val pinLeafInsts = mainMethod(
+        defns,
+        "testPinElidedAcrossLeafArrayIs",
+        Seq(refBoxTy, nir.Rt.Object, nir.Type.Unit)
+      )
+      assertTrue(
+        "testPinElidedAcrossLeafArrayIs must actually decode b.fb (non-vacuous)",
+        countStateFieldLoads(pinLeafInsts, HeapDecodeBaseIdx) >= 1
+      )
+      assertFalse(
+        "Same-block compressed-ref load live across leaf isInstanceOf[Array[String]] must elide GCHelixPinRefReg",
+        hasHelixCallIn(pinLeafInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+
+      val pinIsInsts = mainMethod(
+        defns,
+        "testPinAcrossTraitArrayIs",
+        Seq(refBoxTy, nir.Rt.Object, nir.Type.Unit)
+      )
+      assertTrue(
+        "testPinAcrossTraitArrayIs must actually decode b.fb (non-vacuous)",
+        countStateFieldLoads(pinIsInsts, HeapDecodeBaseIdx) >= 1
+      )
+      assertTrue(
+        "Same-block compressed-ref load live across isInstanceOf[Array[T]] must retain GCHelixPinRefReg",
+        hasHelixCallIn(pinIsInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+
+      val pinAsInsts = mainMethod(
+        defns,
+        "testPinAcrossTraitArrayAs",
+        Seq(refBoxTy, nir.Type.Int)
+      )
+      assertTrue(
+        "testPinAcrossTraitArrayAs must actually decode b.v (non-vacuous)",
+        countStateFieldLoads(pinAsInsts, HeapDecodeBaseIdx) >= 1
+      )
+      assertTrue(
+        "Same-block compressed-ref load fed into asInstanceOf[Array[T]] must retain GCHelixPinRefReg",
+        hasHelixCallIn(pinAsInsts, "scalanative_GC_helix_pin_ref_reg")
+      )
+    }
+  }
+
+  @Test def helixCompressedArrayValueSnapshotDisablesFreshElision(): Unit = {
+    import scala.concurrent.Await
+    import scala.concurrent.duration._
+    import scala.scalanative.build.BuildThreads.Implicits.global
+
+    val sources = Map(
+      "Main.scala" ->
+        """import scala.scalanative.runtime.{Intrinsics, ObjectArray}
+          |object Main {
+          |  var sinkAddr: Long = 0L
+          |  @noinline def allocAndStore(c: String, flag: Boolean): Array[String] = {
+          |    val arr = new Array[String](129)
+          |    sinkAddr = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(arr))
+          |    if (flag) arr(0) = c
+          |    arr
+          |  }
+          |  def main(args: Array[String]): Unit = {
+          |    if (args.length == -999) {
+          |      // Keep `ObjectArray.snapshot` linked so the lowered program matches
+          |      // real `Val.ArrayValue` linkage including its yieldpoint loop.
+          |      println(ObjectArray.snapshot(0, Intrinsics.castObjectToRawPtr(classOf[Array[String]]), null))
+          |    }
+          |    val r = allocAndStore("z", args.length >= 0)
+          |    println(s"${r(0)} $sinkAddr")
+          |  }
+          |}
+          |""".stripMargin
+    )
+
+    def hasHelixCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withBaseName("Main")
+        .withEmitTextualIR(true)
+        .withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        implicit val metadata: Metadata =
+          new Metadata(optimized, config, proxies)
+        implicit val logger: build.Logger = config.logger
+        val CardTableBiasIdx = HelixBarriers.GCHelixStateCardTableBiasIdx.value
+        val sig =
+          Seq(nir.Rt.String, nir.Type.Bool, nir.Type.Array(nir.Rt.String))
+
+        // Positive control: unzoned `Op.Arrayalloc(String, Val.Int(129), None)`
+        // returns a fresh Young array, so `arr(0) = c` elides both SATB & Card.
+        val baseGenerated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          optimized.defns ++ proxies
+        )
+        val baseLowered =
+          Await.result(llvm.CodeGen.lower(baseGenerated), 1.minute)
+        val baseInsts = mainMethod(baseLowered, "allocAndStore", sig)
+        assertFalse(
+          "Fresh Val.Int Arrayalloc positive control must elide SATB barrier",
+          hasHelixCallIn(baseInsts, "scalanative_GC_helix_satb_barrier")
+        )
+        assertEquals(
+          "Fresh Val.Int Arrayalloc positive control must elide card mark",
+          0,
+          countStateFieldLoads(baseInsts, CardTableBiasIdx)
+        )
+
+        // Rewrite `Op.Arrayalloc(String, Val.Int(129), None)` -> `Val.ArrayValue`
+        // (same NIR shape produced by `ServiceLoader` / `GenReflectiveInstantisation`
+        // / `JavaSeqLiteral`) which lowers through `ObjectArray.snapshot`'s
+        // yieldpoint-bearing compressed-ref copy loop.
+        var replaced = 0
+        val snapshotDefns = optimized.defns.map {
+          case d @ nir.Defn.Define(_, nir.Global.Member(top, mSig), _, _, _)
+              if top == nir.Global.Top("Main$") &&
+                mSig.unmangled == nir.Sig.Method("allocAndStore", sig) =>
+            val newInsts = d.insts.map {
+              case let @ nir.Inst.Let(
+                    id,
+                    nir.Op.Arrayalloc(ty, nir.Val.Int(129), None),
+                    unw
+                  ) =>
+                replaced += 1
+                nir.Inst.Let(
+                  id,
+                  nir.Op.Arrayalloc(
+                    ty,
+                    nir.Val.ArrayValue(
+                      ty,
+                      Seq(nir.Val.String("x"), nir.Val.String("y"))
+                    ),
+                    None
+                  ),
+                  unw
+                )(let.pos, let.scopeId)
+              case other => other
+            }
+            d.copy(insts = newInsts)(d.pos)
+          case other => other
+        }
+        assertEquals(
+          "Must rewrite exactly one Op.Arrayalloc(..., Val.Int(129), None) to Val.ArrayValue",
+          1,
+          replaced
+        )
+
+        val snapGenerated = Generate(
+          build.ScalaNative.encodedMainClass(config),
+          snapshotDefns ++ proxies
+        )
+        val snapLowered =
+          Await.result(llvm.CodeGen.lower(snapGenerated), 1.minute)
+        assertTrue(
+          "Linked program must contain lowered ObjectArray.snapshot with a GC yieldpoint",
+          snapLowered.exists {
+            case d: nir.Defn.Define if d.name == Lower.typedArraySnapshot =>
+              hasHelixCallIn(d.insts, "scalanative_GC_yield")
+            case _ => false
+          }
+        )
+        val snapInsts = mainMethod(snapLowered, "allocAndStore", sig)
+        assertTrue(
+          "Compressed Val.ArrayValue Arrayalloc must actually lower through ObjectArray.snapshot (non-vacuous)",
+          snapInsts.exists {
+            case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+              g == Lower.typedArraySnapshot || Lower.allArraySnapshot.exists(
+                _ == g
+              )
+            case _ => false
+          }
+        )
+        assertTrue(
+          "Store to compressed Val.ArrayValue array (yieldpoint snapshot loop) must emit SATB barrier",
+          hasHelixCallIn(snapInsts, "scalanative_GC_helix_satb_barrier")
+        )
+        assertTrue(
+          "Store to compressed Val.ArrayValue array must emit card mark",
+          countStateFieldLoads(snapInsts, CardTableBiasIdx) >= 1
+        )
+    }
   }
 }

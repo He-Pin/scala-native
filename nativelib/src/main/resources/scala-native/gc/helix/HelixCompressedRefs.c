@@ -30,20 +30,20 @@ void HelixCompressedRefs_InitStaticSpan(HelixHeap *heap) {
     heap->offheapHashCap = 0U;
 
     // Compute the bounding span of Scala Native's static object sections
-    // (`__sn_strings`, `__sn_classinfo`, `__sn_globals`, and
-    // `runtimeClassPool`) for O(1) branchless 32-bit compressed reference
-    // encoding of static literals, RTTIs, runtime-allocated array classes,
-    // and constant modules/lambdas.
-    void *runtimeClassPool = scalanative_runtime_class_pool();
-    const SNStaticSection runtimeClassPoolSection = {
-        runtimeClassPool,
-        runtimeClassPool != NULL
-            ? (char *)runtimeClassPool + RUNTIME_CLASS_POOL_MAX
-            : NULL};
+    // (`__sn_strings`, `__sn_classinfo`, `__sn_globals`) plus the static
+    // runtime array-class pool (`runtimeClassPool`, 16B-aligned in `.bss`) for
+    // O(1) branchless 32-bit compressed reference encoding of static literals,
+    // linker & runtime RTTIs, and constant modules/lambdas.
+    void *rtPoolStart = scalanative_runtime_class_pool();
+    size_t rtPoolSize = scalanative_runtime_class_pool_size();
+    const SNStaticSection rtPoolSec = {
+        rtPoolStart, rtPoolStart != NULL
+                         ? (void *)((uint8_t *)rtPoolStart + rtPoolSize)
+                         : NULL};
     const SNStaticSection *secs[4] = {scalanative_static_strings_section(),
                                       scalanative_static_classinfo_section(),
                                       scalanative_static_globals_section(),
-                                      &runtimeClassPoolSection};
+                                      &rtPoolSec};
     uintptr_t sMin = UINTPTR_MAX;
     uintptr_t sMax = 0U;
     for (int s = 0; s < 4; s++) {

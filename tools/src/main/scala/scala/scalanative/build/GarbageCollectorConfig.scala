@@ -19,7 +19,7 @@ import scala.scalanative.codegen.CompressedReferences
  *  collector, or has an invalid value, fails the build.
  */
 sealed trait GarbageCollectorConfig {
-  import GarbageCollectorConfig.LogLevel
+  import GarbageCollectorConfig.{LogLevel, PowerMode}
 
   /** Initial size of the heap.
    *
@@ -80,6 +80,27 @@ sealed trait GarbageCollectorConfig {
    *  Default: chosen adaptively (`3` for `<= ~31 GiB`, `4` for `<= ~62 GiB`)
    */
   def compressedReferencesShift: Option[Int]
+
+  /** Power and energy-efficiency profile for Helix GC worker scheduling,
+   *  spin-parking, QoS/cluster placement, and physical memory decay:
+   *    - [[PowerMode.Auto]]: defaults to [[PowerMode.Eco]] on mobile battery
+   *      platforms (Android, iOS/iPadOS/watchOS/tvOS/visionOS) and
+   *      [[PowerMode.Performance]] on desktop/server targets.
+   *    - [[PowerMode.Performance]]: 50 us OWST worker spin-park, P-core
+   *      placement, and higher concurrent thread budgets for maximum
+   *      throughput.
+   *    - [[PowerMode.Eco]]: disables inter-phase busy-spin, yields core
+   *      placement to Android EAS / Apple default QoS, caps default background
+   *      workers to <= 2, and returns idle pages aggressively for mobile
+   *      LMKD/jetsam headroom while preserving sub-millisecond STW.
+   *
+   *  Environment variable: `GC_HELIX_POWER_MODE` (`auto`, `performance`, `eco`)
+   *
+   *  Supported by: Helix
+   *
+   *  Default: [[PowerMode.Auto]]
+   */
+  def powerMode: Option[PowerMode]
 
   /** Size of the memory blocks each thread allocates from. A thread maps a new
    *  block when the current one is full, so the size has to be greater than the
@@ -234,6 +255,7 @@ sealed trait GarbageCollectorConfig {
   def withRegionSize(value: MemorySize): GarbageCollectorConfig
   def withCompressedReferences(value: Boolean): GarbageCollectorConfig
   def withCompressedReferencesShift(value: Int): GarbageCollectorConfig
+  def withPowerMode(value: PowerMode): GarbageCollectorConfig
   def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig
   def withThreads(value: Int): GarbageCollectorConfig
   def withTimeRatio(value: Double): GarbageCollectorConfig
@@ -286,12 +308,42 @@ object GarbageCollectorConfig {
         )
   }
 
+  /** Energy-efficiency profile for Helix GC. */
+  sealed abstract class PowerMode private (val name: String) {
+    override def toString: String = name
+  }
+  object PowerMode {
+    case object Auto extends PowerMode("auto")
+    case object Performance extends PowerMode("performance")
+    case object Eco extends PowerMode("eco")
+
+    private[build] val all: Seq[PowerMode] = Seq(Auto, Performance, Eco)
+
+    /** Get a power mode with given name, one of "auto", "performance" or "eco",
+     *  in either case.
+     */
+    private[build] def tryParse(name: String): Option[PowerMode] = {
+      val trimmed = name.trim
+      all.find(_.name.equalsIgnoreCase(trimmed))
+    }
+
+    def apply(name: String): PowerMode =
+      tryParse(name).getOrElse(
+        throw new IllegalArgumentException(
+          s"""GC power mode can be either ${all
+              .map("\"" + _ + "\"")
+              .mkString(", ")}, not: $name"""
+        )
+      )
+  }
+
   private final case class Impl(
       initialHeapSize: Option[MemorySize] = None,
       maxHeapSize: Option[MemorySize] = None,
       regionSize: Option[MemorySize] = None,
       compressedReferences: Option[Boolean] = None,
       compressedReferencesShift: Option[Int] = None,
+      powerMode: Option[PowerMode] = None,
       threadHeapBlockSize: Option[MemorySize] = None,
       threads: Option[Int] = None,
       timeRatio: Option[Double] = None,
@@ -312,6 +364,7 @@ object GarbageCollectorConfig {
     def withRegionSize(value: MemorySize): GarbageCollectorConfig = copy(regionSize = Some(value))
     def withCompressedReferences(value: Boolean): GarbageCollectorConfig = copy(compressedReferences = Some(value))
     def withCompressedReferencesShift(value: Int): GarbageCollectorConfig = copy(compressedReferencesShift = Some(value))
+    def withPowerMode(value: PowerMode): GarbageCollectorConfig = copy(powerMode = Some(value))
     def withThreadHeapBlockSize(value: MemorySize): GarbageCollectorConfig = copy(threadHeapBlockSize = Some(value))
     def withThreads(value: Int): GarbageCollectorConfig = copy(threads = Some(value))
     def withTimeRatio(value: Double): GarbageCollectorConfig = copy(timeRatio = Some(value))
@@ -609,6 +662,18 @@ object GarbageCollectorConfig {
     private def encodeLogLevel(value: LogLevel) =
       s"GC_LOG_LEVEL_${value.name.toUpperCase}"
 
+    private def parsePowerMode(value: String): Either[String, PowerMode] =
+      PowerMode
+        .tryParse(value)
+        .toRight(
+          s"'$value' is not a power mode (expected auto, performance, or eco)"
+        )
+    private def encodePowerMode(value: PowerMode) = value match {
+      case PowerMode.Auto        => "0"
+      case PowerMode.Performance => "1"
+      case PowerMode.Eco         => "2"
+    }
+
     private def parsePath(value: String): Either[String, Path] =
       if (value.isEmpty) Left("it is empty")
       else
@@ -811,6 +876,18 @@ object GarbageCollectorConfig {
       }
     )
 
+    val powerMode = new Setting[PowerMode](
+      name = "powerMode",
+      envVar = Some("GC_HELIX_POWER_MODE"),
+      define = Some("POWER_MODE"),
+      supportedBy = Set(GC.helix),
+      default = None,
+      get = _.powerMode,
+      set = (c, v) => edit(c)(_.copy(powerMode = v)),
+      parse = parsePowerMode,
+      encode = encodePowerMode
+    )
+
     val threadHeapBlockSize = new Setting[MemorySize](
       name = "threadHeapBlockSize",
       envVar = Some("GC_THREAD_HEAP_BLOCK_SIZE"),
@@ -998,6 +1075,7 @@ object GarbageCollectorConfig {
       regionSize,
       compressedReferences,
       compressedReferencesShift,
+      powerMode,
       threadHeapBlockSize,
       threads,
       timeRatio,

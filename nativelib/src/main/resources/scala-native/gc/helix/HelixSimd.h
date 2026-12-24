@@ -158,6 +158,75 @@ static inline bool HelixSimd_SpanHasPending(const _Atomic(uint64_t) *seenWords,
 #endif
 }
 
+// 12.5% Green Tea span density gate (Go BSD-3-Clause `mgcmark_greenteagc.go`
+// insight): an 8 KiB span holds 1024 granules (~256 typical 32B objects);
+// >= 32 newly marked objects (12.5% density) switches `sweepOldSpan` from
+// sparse per-object `ctzll` lookahead prefetching into sequential dense word-
+// prefetched buffered scanning.
+#define HELIX_SPAN_DENSE_THRESHOLD 32U
+
+static inline uint32_t HelixSimd_SpanPopcount16(const uint64_t diff[16]) {
+#if defined(HELIX_SIMD_NEON)
+    const uint8_t *bytes = (const uint8_t *)diff;
+    uint8x16_t acc0 = vcntq_u8(vld1q_u8(bytes + 0U));
+    uint8x16_t acc1 = vcntq_u8(vld1q_u8(bytes + 16U));
+    acc0 = vaddq_u8(acc0, vcntq_u8(vld1q_u8(bytes + 32U)));
+    acc1 = vaddq_u8(acc1, vcntq_u8(vld1q_u8(bytes + 48U)));
+    acc0 = vaddq_u8(acc0, vcntq_u8(vld1q_u8(bytes + 64U)));
+    acc1 = vaddq_u8(acc1, vcntq_u8(vld1q_u8(bytes + 80U)));
+    acc0 = vaddq_u8(acc0, vcntq_u8(vld1q_u8(bytes + 96U)));
+    acc1 = vaddq_u8(acc1, vcntq_u8(vld1q_u8(bytes + 112U)));
+    // Each lane of acc0/acc1 is <= 32, so acc0 + acc1 <= 64 (no uint8
+    // overflow); horizontal widen-sum `vaddlvq_u8` returns exact bit count
+    // (<= 1024).
+    return (uint32_t)vaddlvq_u8(vaddq_u8(acc0, acc1));
+#elif defined(HELIX_SIMD_AVX2)
+    // 4x 256-bit nibble-LUT `vpshufb` + `vpsadbw` (each uint8 lane <= 4 * 8 =
+    // 32 -> zero uint8 overflow).
+    const __m256i lut =
+        _mm256_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1,
+                         1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+    const __m256i lowMask = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i acc = zero;
+    for (size_t i = 0U; i < 4U; i++) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)&diff[i * 4U]);
+        __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, lowMask));
+        __m256i hi = _mm256_shuffle_epi8(
+            lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), lowMask));
+        acc = _mm256_add_epi8(acc, _mm256_add_epi8(lo, hi));
+    }
+    __m256i sad = _mm256_sad_epu8(acc, zero);
+    __m128i lo128 = _mm256_castsi256_si128(sad);
+    __m128i hi128 = _mm256_extracti128_si256(sad, 1);
+    __m128i sum128 = _mm_add_epi64(lo128, hi128);
+    uint64_t total = (uint64_t)_mm_cvtsi128_si64(sum128) +
+                     (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(sum128, 8));
+    return (uint32_t)total;
+#elif !defined(HELIX_SIMD_TSAN) && defined(__POPCNT__)
+    uint32_t total = 0U;
+    for (size_t i = 0U; i < 16U; i++) {
+        total += (uint32_t)__builtin_popcountll(diff[i]);
+    }
+    return total;
+#else
+    uint32_t total = 0U;
+#if defined(__clang__)
+    // Prevent Clang SSSE3 half-unrolled pshufb codegen bloat (~101 insns on
+    // x86-64-v2 / x86_64 macOS without POPCNT/AVX2).
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (size_t i = 0U; i < 16U; i++) {
+        total += (uint32_t)HelixSwar_Popcount64(diff[i]);
+    }
+    return total;
+#endif
+}
+
+static inline bool HelixSimd_IsSpanDense16(const uint64_t diff[16]) {
+    return HelixSimd_SpanPopcount16(diff) >= HELIX_SPAN_DENSE_THRESHOLD;
+}
+
 // 4-wide reference slot filter: returns a 4-bit mask where bit `k` is 1 iff
 // `vals[k] != 0 && (vals[k] - heapBase) < heapSize`. Assumes `heapBase > 0`.
 static inline uint32_t HelixSimd_InHeapMask4(const uintptr_t vals[4],
@@ -247,6 +316,97 @@ static inline uint32_t HelixSimd_InHeapMask4Compressed(const uint32_t vals[4]) {
         mask |= 8U;
     return mask;
 #endif
+}
+
+// 16-wide full 64B cache-line 32-bit compressed reference FilterNil:
+// returns a 16-bit mask where bit `k` is 1 iff `vals[k]` is an in-heap non-null
+// compressed reference (`HELIX_COMPRESSED_HEAP_MIN_ENC <= vals[k] <
+// HELIX_COMPRESSED_STATIC_TAG`). Processes 16 compressed refs (64 bytes) per
+// cycle group:
+//   - ARM64 NEON: 4 x uint32x4_t loads + zero-hit early exit (`vmaxvq_u32`) +
+//     `vuzp1q_u16` narrowing bitmask extraction (0 cross-bank GPR transfers on
+//     empty lines).
+//   - x86_64 AVX2: 2 x __m256i loads + signed-biased `vpcmpgtd` + `vmovmskps`.
+//   - x86_64 SSE2 / portable SWAR / TSan: exact 16-bit bitmask fallback.
+static inline uint32_t
+HelixSimd_InHeapMask16Compressed(const uint32_t vals[16]) {
+    const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
+    const uint32_t limit =
+        HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC;
+#if defined(HELIX_SIMD_NEON)
+    uint32x4_t v0 = vld1q_u32(vals + 0U);
+    uint32x4_t v1 = vld1q_u32(vals + 4U);
+    uint32x4_t v2 = vld1q_u32(vals + 8U);
+    uint32x4_t v3 = vld1q_u32(vals + 12U);
+    uint32x4_t base = vdupq_n_u32(minEnc);
+    uint32x4_t lim = vdupq_n_u32(limit);
+    uint32x4_t m0 = vcltq_u32(vsubq_u32(v0, base), lim);
+    uint32x4_t m1 = vcltq_u32(vsubq_u32(v1, base), lim);
+    uint32x4_t m2 = vcltq_u32(vsubq_u32(v2, base), lim);
+    uint32x4_t m3 = vcltq_u32(vsubq_u32(v3, base), lim);
+    uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+    if (vmaxvq_u32(any) == 0U) {
+        return 0U;
+    }
+    static const uint16_t kBits07[8] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    static const uint16_t kBits8F[8] = {256U,  512U,  1024U,  2048U,
+                                        4096U, 8192U, 16384U, 32768U};
+    uint16x8_t p07 =
+        vuzp1q_u16(vreinterpretq_u16_u32(m0), vreinterpretq_u16_u32(m1));
+    uint16x8_t p8F =
+        vuzp1q_u16(vreinterpretq_u16_u32(m2), vreinterpretq_u16_u32(m3));
+    uint16x8_t bits = vorrq_u16(vandq_u16(p07, vld1q_u16(kBits07)),
+                                vandq_u16(p8F, vld1q_u16(kBits8F)));
+    return (uint32_t)vaddvq_u16(bits);
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(vals + 0U));
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(vals + 8U));
+    const uint32_t signBit = 0x80000000U;
+    __m256i base = _mm256_set1_epi32((int)minEnc);
+    __m256i signV = _mm256_set1_epi32((int)signBit);
+    __m256i limV = _mm256_set1_epi32((int)(limit ^ signBit));
+    __m256i c0 = _mm256_cmpgt_epi32(
+        limV, _mm256_xor_si256(_mm256_sub_epi32(v0, base), signV));
+    __m256i c1 = _mm256_cmpgt_epi32(
+        limV, _mm256_xor_si256(_mm256_sub_epi32(v1, base), signV));
+    uint32_t m0 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(c0));
+    uint32_t m1 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(c1));
+    return m0 | (m1 << 8);
+#elif defined(HELIX_SIMD_SSE2)
+    (void)minEnc;
+    (void)limit;
+    uint32_t m0 = HelixSimd_InHeapMask4Compressed(vals + 0U);
+    uint32_t m1 = HelixSimd_InHeapMask4Compressed(vals + 4U);
+    uint32_t m2 = HelixSimd_InHeapMask4Compressed(vals + 8U);
+    uint32_t m3 = HelixSimd_InHeapMask4Compressed(vals + 12U);
+    return m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+#else
+    uint32_t mask = 0U;
+    for (uint32_t k = 0U; k < 16U; k++) {
+        if ((vals[k] - minEnc) < limit) {
+            mask |= (1U << k);
+        }
+    }
+    return mask;
+#endif
+}
+
+// Compact FilterNil + branchless decode of 16 compressed refs (one 64B cache
+// line) into caller-provided `outPtrs` / `outSlotIndices`, returning the count
+// of non-null in-heap references extracted (0..16).
+static inline size_t HelixSimd_FilterHeapRefs16Compressed(
+    const uint32_t vals[16], uintptr_t heapDecodeBase, uint32_t shift,
+    uintptr_t *outPtrs, size_t *outSlotIndices, size_t baseSlotIdx) {
+    uint32_t mask = HelixSimd_InHeapMask16Compressed(vals);
+    size_t n = 0U;
+    while (mask != 0U) {
+        unsigned k = HelixSwar_Ctz32(mask);
+        mask = HelixSwar_ClearLowestBit32(mask);
+        outPtrs[n] = heapDecodeBase + ((uintptr_t)vals[k] << shift);
+        outSlotIndices[n] = baseSlotIdx + (size_t)k;
+        n++;
+    }
+    return n;
 }
 
 // 8-wide full cache-line (64-byte) conservative stack/slot filter: returns an
@@ -381,9 +541,22 @@ static inline size_t helixSwarFirstNonZeroByte(uint64_t w) {
     return HelixSwar_FirstNonZeroByte64(w);
 }
 
+#if defined(HELIX_SIMD_NEON) &&                                                \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+// Extract exact byte offset [0..15] of the first non-zero lane directly from a
+// non-zero NEON 16-byte vector via `vshrn_n_u16` nibble packing (zero memory
+// re-loads and zero scalar loop).
+static inline size_t helixNeonFirstNonZero16(uint8x16_t v) {
+    uint8x16_t nz = vtstq_u8(v, v);
+    uint8x8_t nib = vshrn_n_u16(vreinterpretq_u16_u8(nz), 4);
+    uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(nib), 0);
+    return (size_t)(HelixSwar_Ctz64(bits) >> 2);
+}
+#endif
+
 // Return the smallest index `i` in `[start, end)` where `cards[i] != 0`, or
 // `end` if the entire range is clean. Uses 64-byte (full cache-line) SIMD
-// clean-card skipping plus O(1) SWAR ctz byte extraction.
+// clean-card skipping plus direct vector-register bitmask extraction.
 static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
                                                  size_t start, size_t end) {
     size_t c = start;
@@ -395,14 +568,28 @@ static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
         uint8x16_t v3 = vld1q_u8(cards + c + 48U);
         uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
         if (vmaxvq_u8(any) != 0U) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            if (vmaxvq_u8(v0) != 0U)
+                return c + helixNeonFirstNonZero16(v0);
+            if (vmaxvq_u8(v1) != 0U)
+                return c + 16U + helixNeonFirstNonZero16(v1);
+            if (vmaxvq_u8(v2) != 0U)
+                return c + 32U + helixNeonFirstNonZero16(v2);
+            return c + 48U + helixNeonFirstNonZero16(v3);
+#else
             break;
+#endif
         }
         c += 64U;
     }
     while (c + 16U <= end) {
         uint8x16_t v = vld1q_u8(cards + c);
         if (vmaxvq_u8(v) != 0U) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            return c + helixNeonFirstNonZero16(v);
+#else
             break;
+#endif
         }
         c += 16U;
     }
@@ -479,14 +666,28 @@ static inline size_t HelixSimd_FindNextDirtyCardPair(const uint8_t *a,
         uint8x16_t u3 = vorrq_u8(vld1q_u8(a + c + 48U), vld1q_u8(b + c + 48U));
         uint8x16_t any = vorrq_u8(vorrq_u8(u0, u1), vorrq_u8(u2, u3));
         if (vmaxvq_u8(any) != 0U) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            if (vmaxvq_u8(u0) != 0U)
+                return c + helixNeonFirstNonZero16(u0);
+            if (vmaxvq_u8(u1) != 0U)
+                return c + 16U + helixNeonFirstNonZero16(u1);
+            if (vmaxvq_u8(u2) != 0U)
+                return c + 32U + helixNeonFirstNonZero16(u2);
+            return c + 48U + helixNeonFirstNonZero16(u3);
+#else
             break;
+#endif
         }
         c += 64U;
     }
     while (c + 16U <= end) {
         uint8x16_t u = vorrq_u8(vld1q_u8(a + c), vld1q_u8(b + c));
         if (vmaxvq_u8(u) != 0U) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            return c + helixNeonFirstNonZero16(u);
+#else
             break;
+#endif
         }
         c += 16U;
     }
@@ -589,7 +790,17 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
                      vld1q_u8(d + c + 48U));
         uint8x16_t any = vorrq_u8(vorrq_u8(u0, u1), vorrq_u8(u2, u3));
         if (vmaxvq_u8(any) != 0U) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            if (vmaxvq_u8(u0) != 0U)
+                return c + helixNeonFirstNonZero16(u0);
+            if (vmaxvq_u8(u1) != 0U)
+                return c + 16U + helixNeonFirstNonZero16(u1);
+            if (vmaxvq_u8(u2) != 0U)
+                return c + 32U + helixNeonFirstNonZero16(u2);
+            return c + 48U + helixNeonFirstNonZero16(u3);
+#else
             break;
+#endif
         }
         c += 64U;
     }
@@ -597,7 +808,11 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
         uint8x16_t u = vorrq_u8(vorrq_u8(vld1q_u8(a + c), vld1q_u8(b + c)),
                                 vld1q_u8(d + c));
         if (vmaxvq_u8(u) != 0U) {
+#if !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            return c + helixNeonFirstNonZero16(u);
+#else
             break;
+#endif
         }
         c += 16U;
     }
@@ -685,6 +900,284 @@ HelixSimd_FindNextDirtyCardTriple(const uint8_t *a, const uint8_t *b,
         c++;
     }
     return c;
+}
+
+// Phase 4.3 `workerOldUpdateRefs` 64-card (full 64B cache-line) Delta-to-RSet
+// SIMD dirty mask: returns a 64-bit mask where bit `k` is 1 iff
+// `snap[k] == HELIX_CARD_DIRTY (1) || delta[k] != HELIX_CARD_CLEAN (0)`.
+// Replaces 64 per-byte `ldarb` atomic loads on ARM64 with 4x 128-bit NEON
+// loads (~6 cycles on the 98% clean-slice case) + a single post-load acquire
+// fence strictly when non-zero (synchronizing with release card writes from
+// concurrent late copies).
+static inline uint64_t HelixSimd_DeltaDirtyMask64(const uint8_t *snap,
+                                                  const uint8_t *delta) {
+#if defined(HELIX_SIMD_NEON) &&                                                \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+    uint8x16_t vOne = vdupq_n_u8(HELIX_CARD_DIRTY);
+    uint8x16_t d0 = vld1q_u8(delta + 0U);
+    uint8x16_t d1 = vld1q_u8(delta + 16U);
+    uint8x16_t d2 = vld1q_u8(delta + 32U);
+    uint8x16_t d3 = vld1q_u8(delta + 48U);
+    uint8x16_t m0 =
+        vorrq_u8(vceqq_u8(vld1q_u8(snap + 0U), vOne), vtstq_u8(d0, d0));
+    uint8x16_t m1 =
+        vorrq_u8(vceqq_u8(vld1q_u8(snap + 16U), vOne), vtstq_u8(d1, d1));
+    uint8x16_t m2 =
+        vorrq_u8(vceqq_u8(vld1q_u8(snap + 32U), vOne), vtstq_u8(d2, d2));
+    uint8x16_t m3 =
+        vorrq_u8(vceqq_u8(vld1q_u8(snap + 48U), vOne), vtstq_u8(d3, d3));
+    uint8x16_t any = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+    if (vmaxvq_u8(any) == 0U) {
+        return 0ULL;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    static const uint8_t kBitPos[16] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U,
+                                        1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    uint8x16_t bp = vld1q_u8(kBitPos);
+    uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, bp), vandq_u8(m1, bp));
+    uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, bp), vandq_u8(m3, bp));
+    uint8x16_t q0 = vpaddq_u8(p01, p23);
+    uint8x16_t r0 = vpaddq_u8(q0, q0);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(r0), 0);
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i vOne = _mm256_set1_epi8((char)HELIX_CARD_DIRTY);
+    __m256i vZero = _mm256_setzero_si256();
+    __m256i s0 = _mm256_loadu_si256((const __m256i *)(snap + 0U));
+    __m256i s1 = _mm256_loadu_si256((const __m256i *)(snap + 32U));
+    __m256i d0 = _mm256_loadu_si256((const __m256i *)(delta + 0U));
+    __m256i d1 = _mm256_loadu_si256((const __m256i *)(delta + 32U));
+    uint32_t k0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(s0, vOne)) |
+                  ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(d0, vZero));
+    uint32_t k1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(s1, vOne)) |
+                  ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(d1, vZero));
+    uint64_t mask = (uint64_t)k0 | ((uint64_t)k1 << 32);
+    if (mask != 0ULL) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    return mask;
+#elif defined(HELIX_SIMD_SSE2)
+    __m128i vOne = _mm_set1_epi8((char)HELIX_CARD_DIRTY);
+    __m128i vZero = _mm_setzero_si128();
+    uint64_t mask = 0ULL;
+    for (uint32_t chunk = 0U; chunk < 4U; chunk++) {
+        size_t off = (size_t)chunk * 16U;
+        __m128i s = _mm_loadu_si128((const __m128i *)(snap + off));
+        __m128i d = _mm_loadu_si128((const __m128i *)(delta + off));
+        uint32_t km =
+            ((uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(s, vOne)) |
+             (~(uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(d, vZero)))) &
+            0xFFFFU;
+        mask |= ((uint64_t)km) << (chunk * 16U);
+    }
+    if (mask != 0ULL) {
+        atomic_thread_fence(memory_order_acquire);
+    }
+    return mask;
+#else
+    uint64_t mask = 0ULL;
+    for (uint32_t k = 0U; k < 64U; k++) {
+        uint8_t sv = atomic_load_explicit((const _Atomic(uint8_t) *)&snap[k],
+                                          memory_order_acquire);
+        uint8_t dv = delta[k];
+        if (sv == HELIX_CARD_DIRTY || dv != HELIX_CARD_CLEAN) {
+            mask |= (1ULL << k);
+        }
+    }
+    return mask;
+#endif
+}
+
+// Phase 3 `workerOldBuildRSet` 16-entry (full 64B cache-line = 8 KiB heap)
+// CRDT non-zero bitmask: returns a 16-bit mask where bit `k` is 1 iff
+// `entries[k] != 0U`. Skips empty 8 KiB heap slices in 5 NEON / 3 AVX2 ops
+// and visits only non-zero CRDT lanes via `ctz32`.
+static inline uint32_t
+HelixSimd_CrdtNonZeroMask16(const _Atomic(uint32_t) *entries) {
+#if defined(HELIX_SIMD_NEON)
+    const uint32_t *e = (const uint32_t *)entries;
+    uint32x4_t v0 = vld1q_u32(e + 0U);
+    uint32x4_t v1 = vld1q_u32(e + 4U);
+    uint32x4_t v2 = vld1q_u32(e + 8U);
+    uint32x4_t v3 = vld1q_u32(e + 12U);
+    uint32x4_t any = vorrq_u32(vorrq_u32(v0, v1), vorrq_u32(v2, v3));
+    if (vmaxvq_u32(any) == 0U) {
+        return 0U;
+    }
+    uint32x4_t m0 = vtstq_u32(v0, v0);
+    uint32x4_t m1 = vtstq_u32(v1, v1);
+    uint32x4_t m2 = vtstq_u32(v2, v2);
+    uint32x4_t m3 = vtstq_u32(v3, v3);
+    static const uint16_t kBits07[8] = {1U, 2U, 4U, 8U, 16U, 32U, 64U, 128U};
+    static const uint16_t kBits8F[8] = {256U,  512U,  1024U,  2048U,
+                                        4096U, 8192U, 16384U, 32768U};
+    uint16x8_t p07 =
+        vuzp1q_u16(vreinterpretq_u16_u32(m0), vreinterpretq_u16_u32(m1));
+    uint16x8_t p8F =
+        vuzp1q_u16(vreinterpretq_u16_u32(m2), vreinterpretq_u16_u32(m3));
+    uint16x8_t bits = vorrq_u16(vandq_u16(p07, vld1q_u16(kBits07)),
+                                vandq_u16(p8F, vld1q_u16(kBits8F)));
+    return (uint32_t)vaddvq_u16(bits);
+#elif defined(HELIX_SIMD_AVX2)
+    const uint32_t *e = (const uint32_t *)entries;
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(e + 0U));
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(e + 8U));
+    __m256i any = _mm256_or_si256(v0, v1);
+    if (_mm256_testz_si256(any, any) != 0) {
+        return 0U;
+    }
+    __m256i zero = _mm256_setzero_si256();
+    uint32_t m0 = (~(uint32_t)_mm256_movemask_ps(
+                      _mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, zero)))) &
+                  0xFFU;
+    uint32_t m1 = (~(uint32_t)_mm256_movemask_ps(
+                      _mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, zero)))) &
+                  0xFFU;
+    return m0 | (m1 << 8);
+#elif defined(HELIX_SIMD_SSE2)
+    const uint32_t *e = (const uint32_t *)entries;
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(e + 0U));
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(e + 4U));
+    __m128i v2 = _mm_loadu_si128((const __m128i *)(e + 8U));
+    __m128i v3 = _mm_loadu_si128((const __m128i *)(e + 12U));
+    __m128i any = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+    __m128i zero = _mm_setzero_si128();
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) == 0xFFFF) {
+        return 0U;
+    }
+    uint32_t m0 = (~(uint32_t)_mm_movemask_ps(
+                      _mm_castsi128_ps(_mm_cmpeq_epi32(v0, zero)))) &
+                  0xFU;
+    uint32_t m1 = (~(uint32_t)_mm_movemask_ps(
+                      _mm_castsi128_ps(_mm_cmpeq_epi32(v1, zero)))) &
+                  0xFU;
+    uint32_t m2 = (~(uint32_t)_mm_movemask_ps(
+                      _mm_castsi128_ps(_mm_cmpeq_epi32(v2, zero)))) &
+                  0xFU;
+    uint32_t m3 = (~(uint32_t)_mm_movemask_ps(
+                      _mm_castsi128_ps(_mm_cmpeq_epi32(v3, zero)))) &
+                  0xFU;
+    return m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+#else
+    uint32_t mask = 0U;
+    for (uint32_t k = 0U; k < 16U; k++) {
+        if (atomic_load_explicit(&entries[k], memory_order_relaxed) != 0U) {
+            mask |= (1U << k);
+        }
+    }
+    return mask;
+#endif
+}
+
+// 64-byte (8 x uint64_t = 512 bits = 4 KiB heap) SIMD all-zero bitmap line
+// test for accelerating sparse `HelixBitmap_FindNextSet` / `FindPrevSet`
+// (especially backward lookup across 256-512 KiB 4x Medium Super-Region
+// objects and sparse 64 KiB Old evacuation chunks).
+static inline bool HelixSimd_IsZeroWords8(const _Atomic(uint64_t) *words) {
+#if defined(HELIX_SIMD_NEON)
+    const uint64_t *p = (const uint64_t *)words;
+    uint64x2_t a0 = vorrq_u64(vld1q_u64(p + 0U), vld1q_u64(p + 2U));
+    uint64x2_t a1 = vorrq_u64(vld1q_u64(p + 4U), vld1q_u64(p + 6U));
+    return vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(a0, a1))) == 0U;
+#elif defined(HELIX_SIMD_AVX2)
+    const uint64_t *p = (const uint64_t *)words;
+    __m256i a = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(p + 0U)),
+                                _mm256_loadu_si256((const __m256i *)(p + 4U)));
+    return _mm256_testz_si256(a, a) != 0;
+#elif defined(HELIX_SIMD_SSE2)
+    const uint64_t *p = (const uint64_t *)words;
+    __m128i a0 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(p + 0U)),
+                              _mm_loadu_si128((const __m128i *)(p + 2U)));
+    __m128i a1 = _mm_or_si128(_mm_loadu_si128((const __m128i *)(p + 4U)),
+                              _mm_loadu_si128((const __m128i *)(p + 6U)));
+    __m128i any = _mm_or_si128(a0, a1);
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) ==
+           0xFFFF;
+#else
+    for (size_t i = 0U; i < 8U; i++) {
+        if (atomic_load_explicit(&words[i], memory_order_relaxed) != 0ULL) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+// SIMD 256-region (4 x uint64_t) aligned 4-region free-run finder for 4x
+// Logical Medium Super-Regions (`hot` or `hot | cold` bitmap words). Returns
+// bit offset in [0..252] (multiple of 4) of the lowest aligned 0b1111 nibble,
+// or -1 if none of the 64 aligned 4-region slots are completely free.
+static inline int HelixSimd_FindAlignedRun4In4Words(const uint64_t words[4]) {
+#if defined(HELIX_SIMD_NEON)
+    uint64x2_t v01 = vld1q_u64(words + 0U);
+    uint64x2_t v23 = vld1q_u64(words + 2U);
+    uint64x2_t nMask = vdupq_n_u64(0x1111111111111111ULL);
+    uint64x2_t p01 = vandq_u64(v01, vshrq_n_u64(v01, 1));
+    uint64x2_t p23 = vandq_u64(v23, vshrq_n_u64(v23, 1));
+    uint64x2_t m01 = vandq_u64(vandq_u64(p01, vshrq_n_u64(p01, 2)), nMask);
+    uint64x2_t m23 = vandq_u64(vandq_u64(p23, vshrq_n_u64(p23, 2)), nMask);
+    if (vmaxvq_u32(vreinterpretq_u32_u64(vorrq_u64(m01, m23))) == 0U) {
+        return -1;
+    }
+    uint64_t lanes[4];
+    vst1q_u64(lanes + 0U, m01);
+    vst1q_u64(lanes + 2U, m23);
+    for (int i = 0; i < 4; i++) {
+        if (lanes[i] != 0ULL) {
+            return (i << 6) + (int)HelixSwar_Ctz64(lanes[i]);
+        }
+    }
+    return -1;
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i v = _mm256_loadu_si256((const __m256i *)words);
+    __m256i nMask = _mm256_set1_epi64x(0x1111111111111111LL);
+    __m256i p = _mm256_and_si256(v, _mm256_srli_epi64(v, 1));
+    __m256i m =
+        _mm256_and_si256(_mm256_and_si256(p, _mm256_srli_epi64(p, 2)), nMask);
+    if (_mm256_testz_si256(m, m) != 0) {
+        return -1;
+    }
+    uint64_t lanes[4];
+    _mm256_storeu_si256((__m256i *)lanes, m);
+    for (int i = 0; i < 4; i++) {
+        if (lanes[i] != 0ULL) {
+            return (i << 6) + (int)HelixSwar_Ctz64(lanes[i]);
+        }
+    }
+    return -1;
+#elif defined(HELIX_SIMD_SSE2)
+    __m128i v01 = _mm_loadu_si128((const __m128i *)(words + 0U));
+    __m128i v23 = _mm_loadu_si128((const __m128i *)(words + 2U));
+    __m128i nMask = _mm_set1_epi64x(0x1111111111111111LL);
+    __m128i p01 = _mm_and_si128(v01, _mm_srli_epi64(v01, 1));
+    __m128i p23 = _mm_and_si128(v23, _mm_srli_epi64(v23, 1));
+    __m128i m01 =
+        _mm_and_si128(_mm_and_si128(p01, _mm_srli_epi64(p01, 2)), nMask);
+    __m128i m23 =
+        _mm_and_si128(_mm_and_si128(p23, _mm_srli_epi64(p23, 2)), nMask);
+    __m128i any = _mm_or_si128(m01, m23);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xFFFF) {
+        return -1;
+    }
+    uint64_t lanes[4];
+    _mm_storeu_si128((__m128i *)(lanes + 0U), m01);
+    _mm_storeu_si128((__m128i *)(lanes + 2U), m23);
+    for (int i = 0; i < 4; i++) {
+        if (lanes[i] != 0ULL) {
+            return (i << 6) + (int)HelixSwar_Ctz64(lanes[i]);
+        }
+    }
+    return -1;
+#else
+    for (int i = 0; i < 4; i++) {
+        uint64_t v = words[i];
+        uint64_t p = v & (v >> 1);
+        uint64_t m = p & (p >> 2) & 0x1111111111111111ULL;
+        if (m != 0ULL) {
+            return (i << 6) + (int)HelixSwar_Ctz64(m);
+        }
+    }
+    return -1;
+#endif
 }
 
 #endif // HELIX_SIMD_H
