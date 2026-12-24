@@ -13,7 +13,8 @@ import java.io.OutputStream
  *  `nneg`, `disjoint`, `samesign`).
  *
  *  Not written: names of locals and blocks (LLVM drops them too unless asked to keep them), the SYMTAB block (LTO
- *  rebuilds it when missing), the metadata index used for lazy loading, use-list orders and operand bundle tags.
+ *  rebuilds it when missing), the metadata index used for lazy loading
+ *  and use-list orders.
  */
 private[scalanative] object BitcodeWriter extends ModuleWriter {
 
@@ -169,6 +170,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
     }
 
   private def groupByType(cs: IntBuf): Array[Int] = {
+    if (cs.size == 0) return Array.emptyIntArray
     stamp += 1
     bucketType.clear()
     bucketStart.clear()
@@ -248,7 +250,10 @@ private[ir] final class BitcodeEncoder(m: Module) {
   }
 
   private def pushValue(v: Value): Unit =
-    rec += (instId - valueId(v)) & 0xffffffffL
+    pushValueId(valueId(v))
+
+  @inline private def pushValueId(id: ValueId): Unit =
+    rec += (instId - id) & 0xffffffffL
 
   /** A signed VBR field: the magnitude shifted left, the sign in bit 0 */
   private def pushSigned(v: Long): Unit =
@@ -359,7 +364,7 @@ private[ir] final class BitcodeEncoder(m: Module) {
 
   // The names of globals and comdats
   private val strtab = new ByteBuf(1 << 12)
-  private val strtabEntries = new java.util.HashMap[String, java.lang.Long]()
+  private val strtabEntries = new StringLongMap(64)
 
   /** Adds the name to the string table (deduplicating identical names), pushes its offset and length. */
   private def pushName(name: String): Unit = {
@@ -368,15 +373,15 @@ private[ir] final class BitcodeEncoder(m: Module) {
       rec += 0L
       return
     }
-    val cached = strtabEntries.get(name)
-    if (cached != null) {
-      val packed = cached.longValue()
-      rec += (packed >>> 32)
-      rec += (packed & 0xffffffffL)
+    val cached = strtabEntries.getOrElse(name, -1L)
+    if (cached != -1L) {
+      rec += (cached >>> 32)
+      rec += (cached & 0xffffffffL)
     } else {
       val offset = strtab.size
       val len = strtab.utf8(name)
-      strtabEntries.put(name, java.lang.Long.valueOf((offset.toLong << 32) | (len.toLong & 0xffffffffL)))
+      val packed = (offset.toLong << 32) | (len.toLong & 0xffffffffL)
+      strtabEntries.put(name, packed)
       rec += offset
       rec += len
     }
@@ -426,6 +431,10 @@ private[ir] final class BitcodeEncoder(m: Module) {
   private var loadAtomicAbbrev, storeAtomicAbbrev: Code.Abbrev = 0
   private var hasDebugLocs: Boolean = false
   private var constWideIntAbbrev, constFloatAbbrev, constUndefAbbrev, constPoisonAbbrev: Code.Abbrev = 0
+  private var mdStringsAbbrev, mdValueAbbrev, mdNodeAbbrev: Code.Abbrev = 0
+  private var mdDistinctNodeAbbrev, mdLocationAbbrev: Code.Abbrev = 0
+  private var mdLexBlockAbbrev, mdFileAbbrev: Code.Abbrev = 0
+  private var mdGlobalSingleAbbrev, mdInstSingleAbbrev: Code.Abbrev = 0
   private val attrListBits: Int = math.max(1, bitsFor(math.max(0, attributes.listCount - 1)))
 
   def encode(): ByteBuf = {
@@ -701,6 +710,71 @@ private[ir] final class BitcodeEncoder(m: Module) {
     // [value] (no forward ref)
     resumeAbbrev =
       s.defineBlockInfoAbbrev(Code.Block.Function, abbrev(literal(Code.Function.Resume), Field.relativeValue))
+    // Metadata block (shared by module-level and function-level metadata)
+    mdStringsAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(literal(Code.Metadata.Strings), Field.small, Field.small, blob)
+    )
+    mdValueAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(literal(Code.Metadata.Value), fixed(typeBits), Field.large)
+    )
+    mdNodeAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(literal(Code.Metadata.Node), array, Field.large)
+    )
+    mdDistinctNodeAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(literal(Code.Metadata.DistinctNode), array, Field.large)
+    )
+    mdLocationAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.Location),
+        Field.flag,
+        Field.small,
+        Field.small,
+        Field.large,
+        Field.large,
+        Field.zero
+      )
+    )
+    mdLexBlockAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.LexicalBlock),
+        Field.flag,
+        Field.large,
+        Field.large,
+        Field.small,
+        Field.small
+      )
+    )
+    mdFileAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.Metadata,
+      abbrev(
+        literal(Code.Metadata.File),
+        Field.flag,
+        Field.large,
+        Field.large,
+        Field.zero,
+        Field.zero
+      )
+    )
+    // Metadata attachment block (per function)
+    mdGlobalSingleAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.MetadataAttachment,
+      abbrev(literal(Code.Metadata.Attachment), fixed(1), Field.large)
+    )
+    mdInstSingleAbbrev = s.defineBlockInfoAbbrev(
+      Code.Block.MetadataAttachment,
+      abbrev(
+        literal(Code.Metadata.Attachment),
+        Field.small,
+        Field.small,
+        Field.large
+      )
+    )
     s.exitBlock()
   }
 
@@ -1303,10 +1377,14 @@ private[ir] final class BitcodeEncoder(m: Module) {
     val offset = blobBytes.size
     blobBytes ++= (chars.array, 0, chars.size)
     // [count, offset of the characters in the blob, blob: the lengths then the characters]
-    val stringsAbbrev = s.defineAbbrev(abbrev(literal(Code.Metadata.Strings), Field.small, Field.small, blob))
     rec += strings.size
     rec += offset
-    s.emitRecordWithBlob(Code.Metadata.Strings, stringsAbbrev, blobBytes.array, blobBytes.size)
+    s.emitRecordWithBlob(
+      Code.Metadata.Strings,
+      mdStringsAbbrev,
+      blobBytes.array,
+      blobBytes.size
+    )
   }
 
   private var blobPending = 0L
@@ -1323,41 +1401,6 @@ private[ir] final class BitcodeEncoder(m: Module) {
 
   /** The nodes of the partition but strings, in its order. */
   private def writeMetadataNodes(part: MetadataPartition): Unit = {
-    val mdValueAbbrev =
-      if (part.size == 0) 0
-      else s.defineAbbrev(abbrev(literal(Code.Metadata.Value), fixed(typeBits), Field.large))
-    val mdNodeAbbrev =
-      if (part.size == 0) 0
-      else s.defineAbbrev(abbrev(literal(Code.Metadata.Node), array, Field.large))
-    val mdDistinctNodeAbbrev =
-      if (part.size == 0) 0
-      else s.defineAbbrev(abbrev(literal(Code.Metadata.DistinctNode), array, Field.large))
-    val mdLocationAbbrev =
-      if (part.size == 0) 0
-      else
-        s.defineAbbrev(
-          abbrev(
-            literal(Code.Metadata.Location),
-            Field.flag,
-            Field.small,
-            Field.small,
-            Field.large,
-            Field.large,
-            Field.zero
-          )
-        )
-    val mdLexBlockAbbrev =
-      if (part.size == 0) 0
-      else
-        s.defineAbbrev(
-          abbrev(literal(Code.Metadata.LexicalBlock), Field.flag, Field.large, Field.large, Field.small, Field.small)
-        )
-    val mdFileAbbrev =
-      if (part.size == 0) 0
-      else
-        s.defineAbbrev(
-          abbrev(literal(Code.Metadata.File), Field.flag, Field.large, Field.large, Field.zero, Field.zero)
-        )
     var i = 0
     while (i < part.size) {
       val distinct = part.isDistinct(i)
@@ -1554,52 +1597,17 @@ private[ir] final class BitcodeEncoder(m: Module) {
     s.exitBlock()
   }
 
-  private val operandBundleTags = new java.util.ArrayList[String]()
   private val operandBundleTagIds = new StringIntMap(16)
 
-  private def collectOperandBundleTags(): Unit = {
-    var bi = 0
-    val bodies = m.bodies
-    while (bi < bodies.length) {
-      val insts = bodies(bi).insts
-      var ii = 0
-      while (ii < insts.length) {
-        insts(ii) match {
-          case Inst.Call(_, _, _, _, _, _, _, bundles) if bundles.nonEmpty =>
-            var k = 0
-            while (k < bundles.length) {
-              val tag = bundles(k).tag
-              if (!operandBundleTagIds.contains(tag)) {
-                operandBundleTagIds.put(tag, operandBundleTags.size)
-                operandBundleTags.add(tag)
-              }
-              k += 1
-            }
-          case Inst.Invoke(_, _, _, _, _, _, _, bundles) if bundles.nonEmpty =>
-            var k = 0
-            while (k < bundles.length) {
-              val tag = bundles(k).tag
-              if (!operandBundleTagIds.contains(tag)) {
-                operandBundleTagIds.put(tag, operandBundleTags.size)
-                operandBundleTags.add(tag)
-              }
-              k += 1
-            }
-          case _ => ()
-        }
-        ii += 1
-      }
-      bi += 1
-    }
-  }
-
   private def writeOperandBundleTags(): Unit = {
-    collectOperandBundleTags()
-    if (operandBundleTags.isEmpty) return
+    val tags = m.operandBundleTags
+    if (tags.length == 0) return
     s.enterBlock(Code.Block.OperandBundleTags, CodeWidth.OperandBundleTags)
     var i = 0
-    while (i < operandBundleTags.size) {
-      pushChars(operandBundleTags.get(i))
+    while (i < tags.length) {
+      val tag = tags(i)
+      operandBundleTagIds.put(tag, i)
+      pushChars(tag)
       s.emitRecord(Code.OperandBundleTag.Tag)
       i += 1
     }
@@ -1723,18 +1731,12 @@ private[ir] final class BitcodeEncoder(m: Module) {
 
     if (f.subprogram.isDefined || b.attachments != null) {
       s.enterBlock(Code.Block.MetadataAttachment, CodeWidth.MetadataAttachment)
-      val globalSingleAbbrev =
-        if (!f.subprogram.isDefined) 0
-        else s.defineAbbrev(abbrev(literal(Code.Metadata.Attachment), fixed(1), Field.large))
-      val instSingleAbbrev =
-        if (b.attachments == null) 0
-        else s.defineAbbrev(abbrev(literal(Code.Metadata.Attachment), Field.small, Field.small, Field.large))
       if (f.subprogram.isDefined) {
         rec += MetadataKind.Dbg.id
         rec += metadataId(f.subprogram)
         s.emitRecord(
           Code.Metadata.Attachment,
-          if (MetadataKind.Dbg.id <= 1) globalSingleAbbrev else 0
+          if (MetadataKind.Dbg.id <= 1) mdGlobalSingleAbbrev else 0
         )
       }
       if (b.attachments != null) {
@@ -1747,10 +1749,13 @@ private[ir] final class BitcodeEncoder(m: Module) {
             var k = 0
             while (k < count) {
               rec += b.attachmentPool(start + 1 + 2 * k)
-              rec += metadataId(MetadataRef(b.attachmentPool(start + 2 + 2 * k)))
+              rec += metadataId(
+                MetadataRef(b.attachmentPool(start + 2 + 2 * k))
+              )
               k += 1
             }
-            s.emitRecord(Code.Metadata.Attachment, if (count == 1) instSingleAbbrev else 0)
+            val abbrev = if (count == 1) mdInstSingleAbbrev else 0
+            s.emitRecord(Code.Metadata.Attachment, abbrev)
           }
           i += 1
         }
@@ -1811,15 +1816,6 @@ private[ir] final class BitcodeEncoder(m: Module) {
     rec += syncScope(scope)
   }
 
-  private def pushArgs(fnTy: TypeId, args: Values): Unit = {
-    val params = types.functionType(fnTy).params.length
-    var i = 0
-    while (i < args.length) {
-      if (i < params) pushValue(args(i)) else pushValueAndType(args(i))
-      i += 1
-    }
-  }
-
   /** The parent pad, `none` as the token constant the builder interned for it. */
   private def pushParentPad(parent: Value): Unit =
     if (parent.isNone) pushValue(Value.const(FunctionBuilder.noneToken(constants)))
@@ -1851,24 +1847,27 @@ private[ir] final class BitcodeEncoder(m: Module) {
       s.emitRecord(Code.Function.Cast, if (forward) 0 else castAbbrev)
     case Inst.ICmp(pred, lhs, rhs, flags) =>
       val forward = pushValueAndType(lhs)
-      val forwardRhs = valueId(rhs) >= instId
-      pushValue(rhs)
+      val rhsId = valueId(rhs)
+      val forwardRhs = rhsId >= instId
+      pushValueId(rhsId)
       rec += pred.code
       // Readers before LLVM 20 reject the field of `samesign`
       if (!flags.isEmpty) throw new UnsupportedOperationException("bitcode of an icmp with flags")
       s.emitRecord(Code.Function.Cmp2, if (forward || forwardRhs) 0 else icmpAbbrev)
     case Inst.FCmp(pred, lhs, rhs, flags) =>
       val forward = pushValueAndType(lhs)
-      val forwardRhs = valueId(rhs) >= instId
-      pushValue(rhs)
+      val rhsId = valueId(rhs)
+      val forwardRhs = rhsId >= instId
+      pushValueId(rhsId)
       rec += pred.code
       val f = fastMathFlags(flags)
       if (f != 0) rec += f
       s.emitRecord(Code.Function.Cmp2, if (forward || forwardRhs || f != 0) 0 else icmpAbbrev)
     case Inst.Select(cond, ifTrue, ifFalse, flags) =>
       val forwardTrue = pushValueAndType(ifTrue)
-      val forwardFalse = valueId(ifFalse) >= instId
-      pushValue(ifFalse)
+      val falseId = valueId(ifFalse)
+      val forwardFalse = falseId >= instId
+      pushValueId(falseId)
       val forwardCond = pushValueAndType(cond)
       val f = fastMathFlags(flags)
       if (f != 0) rec += f
@@ -1993,8 +1992,9 @@ private[ir] final class BitcodeEncoder(m: Module) {
       while (ai < args.length) {
         val a = args(ai)
         if (ai < paramCount) {
-          if (canAbbrev && valueId(a) >= instId) canAbbrev = false
-          pushValue(a)
+          val aId = valueId(a)
+          if (canAbbrev && aId >= instId) canAbbrev = false
+          pushValueId(aId)
         } else {
           pushValueAndType(a)
         }
@@ -2016,8 +2016,9 @@ private[ir] final class BitcodeEncoder(m: Module) {
       while (ai < args.length) {
         val a = args(ai)
         if (ai < paramCount) {
-          if (canAbbrev && valueId(a) >= instId) canAbbrev = false
-          pushValue(a)
+          val aId = valueId(a)
+          if (canAbbrev && aId >= instId) canAbbrev = false
+          pushValueId(aId)
         } else {
           pushValueAndType(a)
         }
@@ -2081,13 +2082,15 @@ private[ir] final class BitcodeEncoder(m: Module) {
     case Inst.CondBranch(cond, ifTrue, ifFalse) =>
       rec += block(ifTrue)
       rec += block(ifFalse)
-      val forwardCond = valueId(cond) >= instId
-      pushValue(cond)
+      val condId = valueId(cond)
+      val forwardCond = condId >= instId
+      pushValueId(condId)
       s.emitRecord(Code.Function.Br, if (forwardCond) 0 else condBrAbbrev)
     case Inst.Switch(cond, default, cases, targets) =>
       rec += ty(typeOfValue(cond))
-      val forwardCond = valueId(cond) >= instId
-      pushValue(cond)
+      val condId = valueId(cond)
+      val forwardCond = condId >= instId
+      pushValueId(condId)
       rec += block(default)
       var i = 0
       while (i < cases.length) {
@@ -2295,6 +2298,89 @@ private[ir] object BitcodeEncoder {
         if (k != null) {
           var idx = slot(k.hashCode)
           while (keys(idx) != null) idx = (idx + 1) & (cap - 1)
+          keys(idx) = k
+          values(idx) = oldValues(i)
+        }
+        i += 1
+      }
+    }
+  }
+
+  /** Zero-boxing append-only String -> Long open-addressing map.
+   *
+   *  Uses power-of-2 bitmask, 0.5 load factor, cached maxSize threshold,
+   *  probeNext linear probing, and a missingValue sentinel (-1L).
+   *  Empty slots are marked by keys(i) == null, so values skips filling.
+   */
+  private final class StringLongMap(
+      initialCap: Int = 64,
+      missingValue: Long = -1L
+  ) {
+    private var cap = {
+      var c = 16
+      while (c < initialCap) c <<= 1
+      c
+    }
+    private var mask = cap - 1
+    private var maxSize = cap >> 1
+    private var keys = new Array[String](cap)
+    private var values = new Array[Long](cap)
+    private var _size = 0
+
+    @inline private def hashIndex(h: Int): Int =
+      (h ^ (h >>> 16)) & mask
+
+    @inline private def probeNext(i: Int): Int =
+      (i + 1) & mask
+
+    def size: Int = _size
+
+    def getOrElse(key: String, default: Long): Long = {
+      var i = hashIndex(key.hashCode)
+      while (true) {
+        val k = keys(i)
+        if (k == null) return default
+        if ((k eq key) || k == key) return values(i)
+        i = probeNext(i)
+      }
+      default
+    }
+
+    def get(key: String): Long = getOrElse(key, missingValue)
+
+    def put(key: String, value: Long): Unit = {
+      if (_size >= maxSize) rehash(cap << 1)
+      var i = hashIndex(key.hashCode)
+      while (true) {
+        val k = keys(i)
+        if (k == null) {
+          keys(i) = key
+          values(i) = value
+          _size += 1
+          return
+        }
+        if ((k eq key) || k == key) {
+          values(i) = value
+          return
+        }
+        i = probeNext(i)
+      }
+    }
+
+    private def rehash(newCap: Int): Unit = {
+      val oldKeys = keys
+      val oldValues = values
+      cap = newCap
+      mask = cap - 1
+      maxSize = cap >> 1
+      keys = new Array[String](cap)
+      values = new Array[Long](cap)
+      var i = 0
+      while (i < oldKeys.length) {
+        val k = oldKeys(i)
+        if (k != null) {
+          var idx = hashIndex(k.hashCode)
+          while (keys(idx) != null) idx = probeNext(idx)
           keys(idx) = k
           values(idx) = oldValues(i)
         }

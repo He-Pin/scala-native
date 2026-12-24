@@ -31,7 +31,20 @@ private[scalanative] final class ModuleBuilder(val triple: String = null) extend
   private val bodies = mutable.ArrayBuffer.empty[FunctionBody]
   private var building: FunctionBuilder = null
   private val namedMetadata = mutable.ArrayBuffer.empty[(String, MetadataRefs)]
+  private val operandBundleTags = new java.util.ArrayList[String]()
+  private val operandBundleTagSet = new java.util.HashSet[String]()
   private var finished = false
+
+  private[ir] def recordOperandBundleTags(
+      bundles: Seq[Inst.OperandBundle]
+  ): Unit = {
+    var i = 0
+    while (i < bundles.length) {
+      val tag = bundles(i).tag
+      if (operandBundleTagSet.add(tag)) operandBundleTags.add(tag)
+      i += 1
+    }
+  }
 
   private[ir] val scratch = new FunctionScratch
 
@@ -235,7 +248,9 @@ private[scalanative] final class ModuleBuilder(val triple: String = null) extend
       bodies.toArray,
       metadata.freeze(),
       namedMetadata.toArray,
-      numbering.order.toArray
+      numbering.order.toArray,
+      if (operandBundleTags.isEmpty) Array.empty[String]
+      else operandBundleTags.toArray(new Array[String](operandBundleTags.size))
     )
   }
 

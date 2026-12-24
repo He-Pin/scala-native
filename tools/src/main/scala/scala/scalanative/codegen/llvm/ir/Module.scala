@@ -250,7 +250,9 @@ private[scalanative] final class Module(
     val metadata: MetadataPartition,
     val namedMetadata: Array[(String, MetadataRefs)],
     /** Order in which text writes metadata, see [[MetadataNumbering]] */
-    private[ir] val metadataOrder: Array[Long]
+    private[ir] val metadataOrder: Array[Long],
+    /** Distinct operand bundle tags in first-seen order */
+    private[ir] val operandBundleTags: Array[String]
 ) extends ModuleView {
   def global(id: GlobalId): Global = globals(id.raw)
   def name(part: Int): String = names(part)

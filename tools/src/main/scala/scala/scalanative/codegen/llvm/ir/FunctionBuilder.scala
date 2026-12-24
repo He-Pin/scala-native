@@ -666,7 +666,10 @@ private[scalanative] final class FunctionBuilder private[ir] (
       bundles: Seq[Inst.OperandBundle] = Nil
   ): Value = {
     val f = checkCall(fnTy, callee, args)
-    bundles.foreach(b => use(b.values))
+    if (bundles.nonEmpty) {
+      module.recordOperandBundleTags(bundles)
+      bundles.foreach(b => use(b.values))
+    }
     add(Inst.Call(fnTy, callee, args, callingConv, attrs, tail, flags, bundles), result, f.ret)
   }
 
@@ -683,7 +686,10 @@ private[scalanative] final class FunctionBuilder private[ir] (
   ): Value = {
     val f = checkCall(fnTy, callee, args)
     checkBlock(normal); checkBlock(unwind)
-    bundles.foreach(b => use(b.values))
+    if (bundles.nonEmpty) {
+      module.recordOperandBundleTags(bundles)
+      bundles.foreach(b => use(b.values))
+    }
     add(Inst.Invoke(fnTy, callee, args, callingConv, attrs, normal, unwind, bundles), result, f.ret)
   }
 
