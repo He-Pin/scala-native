@@ -519,13 +519,47 @@ typedef struct HelixSfv2RangeScanCtx {
 
 static void helixSfv2RangeSlotCb(void **slot, bool isDerived, void **baseSlot,
                                  void *rawCtx) {
-    (void)isDerived;
-    (void)baseSlot;
     HelixSfv2RangeScanCtx *rctx = (HelixSfv2RangeScanCtx *)rawCtx;
     if (rctx == NULL || rctx->scan == NULL || slot == NULL) {
         return;
     }
-    rctx->scan(rctx->ctx, (void *)slot, (void *)((uintptr_t)slot + sizeof(void *)));
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    if (rctx->isSpecialScan && rctx->ctx != NULL) {
+        SpecialScanCtx *sctx = (SpecialScanCtx *)rctx->ctx;
+        if (sctx->preciseOut != NULL && !sctx->pinRegions) {
+            HelixRootScanCtx noteCtx = {
+                .heap = sctx->heap,
+                .committed = sctx->committed,
+                .pinRegions = true,
+                .filter = sctx->filter,
+                .filterGroupId = sctx->filterGroupId,
+                .onRoot = sctx->onObj,
+                .userCtx = sctx->userCtx,
+                .rawYoungStack = sctx->rawYoungStack,
+                .useYoungBits = false,
+                .youngBits = NULL,
+                .scannedBytes = 0ULL,
+                .preciseOut = sctx->preciseOut,
+                .spPreciseDeferred = 0,
+                .spPrecisePinned = 0,
+            };
+            helixStatepointNoteSlot(sctx->heap, slot, isDerived, baseSlot,
+                                    &noteCtx);
+            sctx->scannedBytes += sizeof(*slot);
+            if ((noteCtx.spPreciseDeferred > 0 &&
+                 sctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) ||
+                noteCtx.spPrecisePinned > 0) {
+                sctx->hitYoungGen = true;
+            }
+            return;
+        }
+    }
+#else
+    (void)isDerived;
+    (void)baseSlot;
+#endif
+    const size_t slotWidth = sizeof(*slot);
+    rctx->scan(rctx->ctx, (void *)slot, (void *)((uintptr_t)slot + slotWidth));
 }
 
 static int helixSfv2RangeFallbackCb(uintptr_t curSp, uint32_t remainingBytes,
@@ -536,7 +570,18 @@ static int helixSfv2RangeFallbackCb(uintptr_t curSp, uint32_t remainingBytes,
         remainingBytes == 0) {
         return 0;
     }
+    SpecialScanCtx *sctx =
+        (rctx->isSpecialScan && rctx->ctx != NULL) ? (SpecialScanCtx *)rctx->ctx
+                                                   : NULL;
+    bool savedPin = false;
+    if (sctx != NULL) {
+        savedPin = sctx->pinRegions;
+        sctx->pinRegions = true;
+    }
     rctx->scan(rctx->ctx, (void *)curSp, (void *)(curSp + remainingBytes));
+    if (sctx != NULL) {
+        sctx->pinRegions = savedPin;
+    }
     return 0;
 }
 
@@ -601,17 +646,29 @@ bool scalanative_helix_oneshot_sfs_scan(
     bool savedPin = (sctx != NULL) ? sctx->pinRegions : false;
     bool canReloc = false;
     if (sctx != NULL && savedPin) {
-        canReloc = HelixRoots_ValidateSliceRelocatableWithStateSTW(
-            &g_sfv2State, (StackFrameSlice *)sfs,
-            /*markPinnedOnFail=*/true, NULL);
-        if (canReloc) {
-            HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, true);
-            sctx->pinRegions = false;
+        bool hasLiveCollector = (sctx->onObj != NULL);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        if (sctx->preciseOut != NULL) {
+            hasLiveCollector = true;
+        }
+#endif
+        if (hasLiveCollector) {
+            canReloc = HelixRoots_ValidateSliceRelocatableWithStateSTW(
+                &g_sfv2State, (StackFrameSlice *)sfs,
+                /*markPinnedOnFail=*/true, NULL);
+            if (canReloc) {
+                HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, true);
+                sctx->pinRegions = false;
+            }
         }
     }
     bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
     bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
     uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    size_t snapPreciseCount =
+        (sctx != NULL && sctx->preciseOut != NULL) ? sctx->preciseOut->count : 0;
+#endif
     HelixSfv2WalkResult res;
     bool walked = HelixStackFrame_WalkOneshotSliceSTW(
         &g_sfv2State, slice, (uintptr_t)guardPage,
@@ -639,6 +696,11 @@ bool scalanative_helix_oneshot_sfs_scan(
         sctx->scannedAnyRange = snapScannedAny;
         sctx->hitYoungGen = snapHitYoung;
         sctx->scannedBytes = snapScannedBytes;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        if (sctx->preciseOut != NULL) {
+            sctx->preciseOut->count = snapPreciseCount;
+        }
+#endif
     }
     return false;
 }
@@ -689,6 +751,10 @@ bool scalanative_helix_multishot_sfs_scan(
     bool snapScannedAny = sctx != NULL ? sctx->scannedAnyRange : false;
     bool snapHitYoung = sctx != NULL ? sctx->hitYoungGen : false;
     uint64_t snapScannedBytes = sctx != NULL ? sctx->scannedBytes : 0ULL;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    size_t snapPreciseCount =
+        (sctx != NULL && sctx->preciseOut != NULL) ? sctx->preciseOut->count : 0;
+#endif
     HelixSfv2WalkResult res;
     if (HelixStackFrame_WalkMultishotSliceSTW(
             &g_sfv2State, slice, relocate, helixSfv2RangeSlotCb,
@@ -702,6 +768,11 @@ bool scalanative_helix_multishot_sfs_scan(
         sctx->scannedAnyRange = snapScannedAny;
         sctx->hitYoungGen = snapHitYoung;
         sctx->scannedBytes = snapScannedBytes;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        if (sctx->preciseOut != NULL) {
+            sctx->preciseOut->count = snapPreciseCount;
+        }
+#endif
     }
     return false;
 }
@@ -2180,20 +2251,27 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
         return;
     }
     uintptr_t word = (uintptr_t)(*slot);
-    if (!HelixHeap_ContainsAddr(heap, word)) {
-        return;
+    bool hasBaseSlot = (isDerived && baseSlot != NULL);
+    uintptr_t baseWord = hasBaseSlot ? (uintptr_t)(*baseSlot) : 0U;
+    uintptr_t lookupWord = hasBaseSlot ? baseWord : word;
+    if (!HelixHeap_ContainsAddr(heap, lookupWord)) {
+        if (!hasBaseSlot || !HelixHeap_ContainsAddr(heap, word)) {
+            return;
+        }
+        hasBaseSlot = false;
+        lookupWord = word;
     }
     bool pinPrecise = g_smPinPrecise;
     if (pinPrecise || ctx->preciseOut == NULL || !ctx->pinRegions ||
         ctx->filter == HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG) {
-        scanConservativeWord(ctx, word);
+        scanConservativeWord(ctx, lookupWord);
         if (pinPrecise) {
             ctx->spPrecisePinned++;
         }
         return;
     }
 
-    uint32_t rIdx = HelixHeap_RegionIndex(heap, word);
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, lookupWord);
     if (rIdx >= ctx->committed) {
         return;
     }
@@ -2216,7 +2294,7 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
         }
     }
 
-    Object *obj = HelixHeap_FindObjectContaining(heap, word);
+    Object *obj = HelixHeap_FindObjectContaining(heap, lookupWord);
     if (obj == NULL) {
         return;
     }
@@ -2232,21 +2310,15 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     }
 
     // Derived or interior pointers paired with an aligned exact base slot
-    // targeting the same object can relocate via delta = newBase - origBase
-    // without cycle-pinning the source region.
-    if (isDerived && baseSlot != NULL) {
-        uintptr_t baseWord = (uintptr_t)(*baseSlot);
-        if (HelixHeap_ContainsAddr(heap, baseWord) &&
-            (baseWord & (HELIX_ALLOC_ALIGNMENT - 1)) == 0) {
-            Object *baseObj = HelixHeap_FindObjectContaining(heap, baseWord);
-            if (baseObj != NULL && (uintptr_t)baseObj == baseWord &&
-                baseObj == obj &&
-                HelixPreciseRootList_Push(ctx->preciseOut, slot, word, baseObj,
-                                          true, baseSlot, baseWord)) {
-                ctx->spPreciseDeferred++;
-                return;
-            }
-        }
+    // targeting the same object relocate via delta = newBase - origBase
+    // without cycle-pinning the source region (including one-past-the-end or
+    // cross-region derived pointers anchored by baseWord).
+    if (hasBaseSlot && (baseWord & (HELIX_ALLOC_ALIGNMENT - 1)) == 0 &&
+        (uintptr_t)obj == baseWord &&
+        HelixPreciseRootList_Push(ctx->preciseOut, slot, word, obj, true,
+                                  baseSlot, baseWord)) {
+        ctx->spPreciseDeferred++;
+        return;
     }
 
     uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);

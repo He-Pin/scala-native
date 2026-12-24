@@ -564,6 +564,9 @@ typedef struct SpecialScanCtx {
     bool scannedAnyRange;
     bool hitYoungGen;
     uint64_t scannedBytes;
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixPreciseRootList *preciseOut;
+#endif
 } SpecialScanCtx;
 
 // Ephemeral stack-allocated work-stealing descriptor for STW parallel root
@@ -729,7 +732,12 @@ HELIX_INTERNAL void helix_scanSpecialEntrySTW(
     bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
     int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
-    uint64_t *outScannedBytes, uint64_t *outDynamicTracers);
+    uint64_t *outScannedBytes, uint64_t *outDynamicTracers
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    ,
+    HelixPreciseRootList *preciseOut
+#endif
+);
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void
 helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,

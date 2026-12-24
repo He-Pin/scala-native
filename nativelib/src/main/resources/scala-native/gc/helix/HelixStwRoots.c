@@ -126,7 +126,12 @@ static void helix_scanObjectConservativeFieldsEx(
     bool allowObjectTracer, bool skipAboveTams, HelixRootFilter filter,
     int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, bool *outScannedAnyRange,
-    bool *outHitYoungGen, uint64_t *outScannedBytes) {
+    bool *outHitYoungGen, uint64_t *outScannedBytes
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    ,
+    HelixPreciseRootList *preciseOut
+#endif
+) {
     uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
     if (UNLIKELY(h == 0 || HelixObject_IsForwardedWord(h)))
         return;
@@ -144,6 +149,9 @@ static void helix_scanObjectConservativeFieldsEx(
         .scannedAnyRange = false,
         .hitYoungGen = false,
         .scannedBytes = 0ULL,
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        .preciseOut = preciseOut,
+#endif
     };
 
     if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
@@ -158,13 +166,21 @@ static void helix_scanObjectConservativeFieldsEx(
                 bool savedPin = sctx.pinRegions;
                 bool canReloc = false;
                 if (savedPin) {
-                    canReloc = HelixRoots_ValidateSliceRelocatableSTW(
-                        (struct StackFrameSlice *)msSfs,
-                        /*markPinnedOnFail=*/true, NULL);
-                    if (canReloc) {
-                        HelixRoots_SetSliceUnpinnedScan(
-                            (struct StackFrameSlice *)msSfs, true);
-                        sctx.pinRegions = false;
+                    bool hasLiveCollector = (sctx.onObj != NULL);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                    if (sctx.preciseOut != NULL) {
+                        hasLiveCollector = true;
+                    }
+#endif
+                    if (hasLiveCollector) {
+                        canReloc = HelixRoots_ValidateSliceRelocatableSTW(
+                            (struct StackFrameSlice *)msSfs,
+                            /*markPinnedOnFail=*/true, NULL);
+                        if (canReloc) {
+                            HelixRoots_SetSliceUnpinnedScan(
+                                (struct StackFrameSlice *)msSfs, true);
+                            sctx.pinRegions = false;
+                        }
                     }
                 }
                 bool walked = scalanative_helix_multishot_sfs_scan(
@@ -313,7 +329,12 @@ void helix_scanObjectConservativeFields(
     helix_scanObjectConservativeFieldsEx(
         heap, obj, HelixHeap_CommittedRegions(heap), pinRegions,
         allowObjectTracer, skipAboveTams, filter, filterGroupId, onObj, userCtx,
-        NULL, NULL, NULL, NULL);
+        NULL, NULL, NULL, NULL
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        ,
+        NULL
+#endif
+    );
 }
 
 void helix_scanSpecialEntrySTW(
@@ -321,7 +342,12 @@ void helix_scanSpecialEntrySTW(
     bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
     int32_t filterGroupId, HelixRootObjectCallback onObj, void *userCtx,
     HelixLocalStack *rawYoungStack, uint64_t *outYoungSkipped,
-    uint64_t *outScannedBytes, uint64_t *outDynamicTracers) {
+    uint64_t *outScannedBytes, uint64_t *outDynamicTracers
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    ,
+    HelixPreciseRootList *preciseOut
+#endif
+) {
     const bool isOldMarkSnapshot =
         (isOldMarkMode && onObj != NULL && !pinRegions);
     Object *obj = entry->obj;
@@ -408,7 +434,12 @@ void helix_scanSpecialEntrySTW(
             bool hitYoung = false;
             helix_scanObjectConservativeFieldsEx(
                 heap, obj, committed, true, true, false, filter, filterGroupId,
-                NULL, NULL, NULL, &scannedAny, &hitYoung, outScannedBytes);
+                NULL, NULL, NULL, &scannedAny, &hitYoung, outScannedBytes
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                ,
+                preciseOut
+#endif
+            );
             entry->youngCleanHandle =
                 (scannedAny && !hitYoung) ? curHandle : NULL;
             return;
@@ -428,7 +459,12 @@ void helix_scanSpecialEntrySTW(
             helix_scanObjectConservativeFieldsEx(
                 heap, obj, committed, false, true, false, filter, filterGroupId,
                 onObj, userCtx, rawYoungStack, &scannedAny, NULL,
-                outScannedBytes);
+                outScannedBytes
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                ,
+                NULL
+#endif
+            );
             entry->oldMarkScannedHandle = scannedAny ? curHandle : NULL;
             return;
         }
@@ -436,7 +472,12 @@ void helix_scanSpecialEntrySTW(
 
     helix_scanObjectConservativeFieldsEx(
         heap, obj, committed, pinRegions, true, false, filter, filterGroupId,
-        onObj, userCtx, rawYoungStack, NULL, NULL, outScannedBytes);
+        onObj, userCtx, rawYoungStack, NULL, NULL, outScannedBytes
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        ,
+        preciseOut
+#endif
+    );
 }
 
 // Update moved specialObjects (e.g. virtual-thread SuspendedStacks evacuated
@@ -670,7 +711,12 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                     st->filterGroupId, st->isOldMarkMode ? onRoot : NULL,
                     st->isOldMarkMode ? userCtx : NULL,
                     st->isOldMarkMode ? rawYoungPtr : NULL, &localYoungSkipped,
-                    &ctx.scannedBytes, &localDynamicTracers);
+                    &ctx.scannedBytes, &localDynamicTracers
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+                    ,
+                    collectPrecise ? &localPrecise : NULL
+#endif
+                );
             }
             uint64_t batchBytes = ctx.scannedBytes - bytesBefore;
             // Weight specialObjects batches by actual scanned bytes (4
@@ -717,9 +763,19 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
             }
             for (size_t i = 0; i < localPrecise.count; i++) {
                 HelixPreciseRootSlot *e = &localPrecise.items[i];
-                HelixPreciseRootList_Push(st->preciseOut, e->slot, e->origWord,
-                                          e->obj, e->isDerived, e->baseSlot,
-                                          e->origBase);
+                if (!HelixPreciseRootList_Push(st->preciseOut, e->slot,
+                                               e->origWord, e->obj,
+                                               e->isDerived, e->baseSlot,
+                                               e->origBase) &&
+                    e->obj != NULL) {
+                    uint32_t objRIdx =
+                        HelixHeap_RegionIndex(heap, (uintptr_t)e->obj);
+                    if (objRIdx < st->committed) {
+                        HelixRegion_SetCyclePinMask(
+                            &heap->regions[objRIdx],
+                            HelixRoots_CyclePinMaskForFilter(st->filter));
+                    }
+                }
             }
             atomic_flag_clear_explicit(&st->preciseLock, memory_order_release);
         }
