@@ -506,8 +506,40 @@ private[ir] final class BitcodeEncoder(m: Module) {
     false
   }
 
+  private def hasDebugMetadataIn(part: MetadataPartition): Boolean = {
+    var i = 0
+    while (i < part.size) {
+      part.node(i) match {
+        case _: MetadataNode.DILocalVariable |
+            _: MetadataNode.DIDerivedType |
+            _: MetadataNode.DISubprogram |
+            _: MetadataNode.DICompositeType |
+            _: MetadataNode.DISubroutineType =>
+          return true
+        case _ => ()
+      }
+      i += 1
+    }
+    false
+  }
+
+  private def computeHasDebugMetadata(): Boolean = {
+    if (hasDebugMetadataIn(m.metadata)) return true
+    var i = 0
+    while (i < numGlobals) {
+      m.globals(globalOrder(i)) match {
+        case f: Global.Function if !f.isDeclaration && f.body != null =>
+          if (hasDebugMetadataIn(f.body.metadata)) return true
+        case _ => ()
+      }
+      i += 1
+    }
+    false
+  }
+
   private def writeBlockInfo(): Unit = {
     hasDebugLocs = computeHasDebugLocs()
+    val hasDebugMetadata = computeHasDebugMetadata()
     s.enterBlockInfo()
     // The abbreviations of every constants and function block, as LLVM defines them. Operands of instructions are
     // value ids relative to the instruction, types are type indices, opcodes those of `BitcodeCodes`.
@@ -780,106 +812,110 @@ private[ir] final class BitcodeEncoder(m: Module) {
         Field.zero
       )
     )
-    mdLocalVarAbbrev = s.defineBlockInfoAbbrev(
-      Code.Block.Metadata,
-      abbrev(
-        literal(Code.Metadata.LocalVar),
-        fixed(2),
-        Field.large,
-        Field.large,
-        Field.large,
-        Field.small,
-        Field.large,
-        Field.small,
-        Field.small,
-        Field.zero,
-        Field.zero
+    // Gate the 5 debug-metadata abbrevs (IDs 11..15) so non-debug
+    // modules do not pay for unused BLOCKINFO definitions.
+    if (hasDebugMetadata) {
+      mdLocalVarAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Metadata,
+        abbrev(
+          literal(Code.Metadata.LocalVar),
+          fixed(2),
+          Field.large,
+          Field.large,
+          Field.large,
+          Field.small,
+          Field.large,
+          Field.small,
+          Field.small,
+          Field.zero,
+          Field.zero
+        )
       )
-    )
-    mdDerivedTypeAbbrev = s.defineBlockInfoAbbrev(
-      Code.Block.Metadata,
-      abbrev(
-        literal(Code.Metadata.DerivedType),
-        Field.flag,
-        Field.small,
-        Field.large,
-        Field.large,
-        Field.small,
-        Field.large,
-        Field.large,
-        Field.large,
-        Field.zero,
-        Field.large,
-        Field.small,
-        Field.large,
-        Field.zero,
-        Field.zero
+      mdDerivedTypeAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Metadata,
+        abbrev(
+          literal(Code.Metadata.DerivedType),
+          Field.flag,
+          Field.small,
+          Field.large,
+          Field.large,
+          Field.small,
+          Field.large,
+          Field.large,
+          Field.large,
+          Field.zero,
+          Field.large,
+          Field.small,
+          Field.large,
+          Field.zero,
+          Field.zero
+        )
       )
-    )
-    mdSubprogramAbbrev = s.defineBlockInfoAbbrev(
-      Code.Block.Metadata,
-      abbrev(
-        literal(Code.Metadata.Subprogram),
-        fixed(3),
-        Field.large,
-        Field.large,
-        Field.large,
-        Field.large,
-        Field.small,
-        Field.large,
-        Field.small,
-        Field.zero,
-        Field.large,
-        Field.zero,
-        Field.small,
-        Field.large,
-        Field.zero,
-        Field.zero,
-        Field.large,
-        Field.zero,
-        Field.zero,
-        Field.zero,
-        Field.zero
+      mdSubprogramAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Metadata,
+        abbrev(
+          literal(Code.Metadata.Subprogram),
+          fixed(3),
+          Field.large,
+          Field.large,
+          Field.large,
+          Field.large,
+          Field.small,
+          Field.large,
+          Field.small,
+          Field.zero,
+          Field.large,
+          Field.zero,
+          Field.small,
+          Field.large,
+          Field.zero,
+          Field.zero,
+          Field.large,
+          Field.zero,
+          Field.zero,
+          Field.zero,
+          Field.zero
+        )
       )
-    )
-    mdCompositeTypeAbbrev = s.defineBlockInfoAbbrev(
-      Code.Block.Metadata,
-      abbrev(
-        literal(Code.Metadata.CompositeType),
-        fixed(2),
-        Field.small,
-        Field.large,
-        Field.large,
-        Field.small,
-        Field.large,
-        Field.large,
-        Field.large,
-        Field.zero,
-        Field.zero,
-        Field.small,
-        Field.large,
-        Field.zero,
-        Field.zero,
-        Field.zero,
-        Field.large,
-        Field.zero,
-        Field.large,
-        Field.zero,
-        Field.zero,
-        Field.zero,
-        Field.zero
+      mdCompositeTypeAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Metadata,
+        abbrev(
+          literal(Code.Metadata.CompositeType),
+          fixed(2),
+          Field.small,
+          Field.large,
+          Field.large,
+          Field.small,
+          Field.large,
+          Field.large,
+          Field.large,
+          Field.zero,
+          Field.zero,
+          Field.small,
+          Field.large,
+          Field.zero,
+          Field.zero,
+          Field.zero,
+          Field.large,
+          Field.zero,
+          Field.large,
+          Field.zero,
+          Field.zero,
+          Field.zero,
+          Field.zero
+        )
       )
-    )
-    mdSubroutineTypeAbbrev = s.defineBlockInfoAbbrev(
-      Code.Block.Metadata,
-      abbrev(
-        literal(Code.Metadata.SubroutineType),
-        fixed(2),
-        Field.zero,
-        Field.large,
-        Field.zero
+      mdSubroutineTypeAbbrev = s.defineBlockInfoAbbrev(
+        Code.Block.Metadata,
+        abbrev(
+          literal(Code.Metadata.SubroutineType),
+          fixed(2),
+          Field.zero,
+          Field.large,
+          Field.zero
+        )
       )
-    )
+    }
     // Metadata attachment block (per function)
     mdGlobalSingleAbbrev = s.defineBlockInfoAbbrev(
       Code.Block.MetadataAttachment,
@@ -2297,8 +2333,12 @@ private[ir] object BitcodeEncoder {
     final val ParamAttr = 3
     final val ParamAttrGroup = 3
     final val Type = 4
+    // 8 BLOCKINFO + 4 module-local = 12/12 user abbrevs (max ID 15).
+    // Bump to 5 before adding another Constants abbreviation.
     final val Constants = 4
     final val MetadataKind = 3
+    // 7 base + 5 debug = 12/12 user abbrevs (max ID 15) when debug MD is
+    // present. Bump both to 5 before adding another Metadata abbreviation.
     final val Metadata = 4
     final val FunctionMetadata = 4
     final val SyncScopeNames = 2

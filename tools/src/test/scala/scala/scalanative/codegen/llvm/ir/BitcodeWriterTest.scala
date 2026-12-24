@@ -798,6 +798,142 @@ class BitcodeWriterTest {
       )
     } finally scala.scalanative.build.IO.deleteRecursive(dir)
   }
+
+  @Test def poisonConstantRoundTrip(): Unit = {
+    val m = new ModuleBuilder
+    import m.{constants, types}
+    val poisonVal = Value.const(constants.poison(types.i32))
+    val g = m.variable("p", isConstant = true, poisonVal, GlobalAttrs.default)
+    val f = m.function("f", types.function(types.i32, TypeIds.empty, false))
+    val fb = m.define(f)
+    fb.startBlock(fb.newBlock())
+    fb.ret(poisonVal)
+    fb.finish()
+    Seq(g, f).foreach(m.place)
+    val mod = m.finish()
+    roundTrip(mod)
+  }
+
+  @Test def flaggedConstBinopRoundTrip(): Unit = {
+    val m = new ModuleBuilder
+    import m.{constants, types}
+    val two = Value.const(constants.int(types.i64, 2))
+    val b = m.variable("b", types.i8, isConstant = true)
+    val addr = Value.const(
+      m.castExpr(CastOp.PtrToInt, Value.global(b), types.i64)
+    )
+    val nuw = Value.const(m.binExpr(BinaryOp.Add, addr, two, InstFlags.NUW))
+    val nsw = Value.const(m.binExpr(BinaryOp.Add, addr, two, InstFlags.NSW))
+    val both = Value.const(
+      m.binExpr(BinaryOp.Add, addr, two, InstFlags.NUW | InstFlags.NSW)
+    )
+    val subNsw = Value.const(m.binExpr(BinaryOp.Sub, addr, two, InstFlags.NSW))
+    val plain = Value.const(m.binExpr(BinaryOp.Add, addr, two))
+    val gs = Seq(
+      b,
+      m.variable("c_nuw", isConstant = true, nuw, GlobalAttrs.default),
+      m.variable("c_nsw", isConstant = true, nsw, GlobalAttrs.default),
+      m.variable("c_both", isConstant = true, both, GlobalAttrs.default),
+      m.variable("c_sub_nsw", isConstant = true, subNsw, GlobalAttrs.default),
+      m.variable("c_plain", isConstant = true, plain, GlobalAttrs.default)
+    )
+    gs.foreach(m.place)
+    val mod = m.finish()
+    roundTrip(mod)
+  }
+
+  @Test def omitsDebugMetadataAbbrevsWithoutDebugMetadata(): Unit = {
+    Assume.assumeTrue("clang not found", clang.isDefined)
+    val mPlain = new ModuleBuilder
+    val f = mPlain.function(
+      "f",
+      mPlain.types.function(mPlain.types.i32, TypeIds.empty, false)
+    )
+    val fb = mPlain.define(f)
+    fb.startBlock(fb.newBlock())
+    fb.ret(Value.const(mPlain.constants.int(mPlain.types.i32, 42)))
+    fb.finish()
+    mPlain.place(f)
+    val modPlain = mPlain.finish()
+    roundTrip(modPlain)
+
+    val mDbg = new ModuleBuilder
+    val file = mDbg.metadata.unique(
+      MetadataNode.DIFile("a.scala", "/src")
+    )
+    val subTy = mDbg.metadata.unique(
+      MetadataNode.DISubroutineType(mDbg.metadata.tuple())
+    )
+    val fDbg = mDbg.function(
+      "g",
+      mDbg.types.function(mDbg.types.void, TypeIds.empty, false)
+    )
+    val fbDbg = mDbg.define(fDbg)
+    fbDbg.startBlock(fbDbg.newBlock())
+    fbDbg.retVoid()
+    fbDbg.metadata.distinct(
+      MetadataNode.DISubprogram(
+        name = "g",
+        linkageName = "g",
+        scope = file,
+        file = file,
+        line = 1,
+        tpe = subTy,
+        scopeLine = 1,
+        unit = MetadataRef.None,
+        flags = DIFlags.Zero,
+        spFlags = DISPFlags.Definition,
+        retainedNodes = MetadataRef.None
+      )
+    )
+    fbDbg.finish()
+    mDbg.place(fDbg)
+    val modDbg = mDbg.finish()
+
+    roundTrip(modDbg)
+    Assume.assumeTrue("llvm-bcanalyzer not found", bcAnalyzer.isDefined)
+    val tool = bcAnalyzer.get
+
+    val dir = Files.createTempDirectory("bc-dbg-abbrevs")
+    try {
+      def blockInfoAbbrevCount(mod: Module, name: String): Int = {
+        val bc = dir.resolve(name)
+        val out = Files.newOutputStream(bc)
+        try BitcodeWriter.write(mod, out)
+        finally out.close()
+        val stdout = new StringBuilder
+        val stderr = new StringBuilder
+        val logger = ProcessLogger(
+          l => stdout.append(l).append('\n'),
+          e => stderr.append(e).append('\n')
+        )
+        val code = Seq(tool, "--dump", bc.toString).!(logger)
+        if (code != 0)
+          fail(s"llvm-bcanalyzer failed on $bc (exit $code):\n$stderr")
+        var inBlockInfo = false
+        var count = -1
+        stdout.toString.linesIterator.foreach { line =>
+          val t = line.trim
+          if (t.startsWith("Block ID #0 (BLOCKINFO_BLOCK):"))
+            inBlockInfo = true
+          else if (inBlockInfo && t.startsWith("Block ID #"))
+            inBlockInfo = false
+          else if (inBlockInfo && t.startsWith("Num Abbrevs:")) {
+            val m = "Num Abbrevs:\\s+(\\d+)".r.findFirstMatchIn(t)
+            count = m.map(_.group(1).toInt).getOrElse(-1)
+          }
+        }
+        count
+      }
+      val plainCount = blockInfoAbbrevCount(modPlain, "plain.bc")
+      val dbgCount = blockInfoAbbrevCount(modDbg, "dbg.bc")
+      assertTrue(
+        s"expected BLOCKINFO abbrevs for plain: $plainCount",
+        plainCount > 0
+      )
+      assertEquals("debug metadata abbrev delta", plainCount + 5, dbgCount)
+    } finally scala.scalanative.build.IO.deleteRecursive(dir)
+  }
 }
 
 object BitcodeWriterTest {
@@ -814,6 +950,22 @@ object BitcodeWriterTest {
       }
       .filter(Files.isExecutable(_))
       .map(_.toString)
+
+  private lazy val bcAnalyzer: Option[String] = {
+    val exe =
+      if (scala.util.Properties.isWin) "llvm-bcanalyzer.exe"
+      else "llvm-bcanalyzer"
+    clang
+      .map(c => java.nio.file.Paths.get(c).toRealPath().resolveSibling(exe))
+      .filter(Files.isExecutable(_))
+      .map(_.toString)
+      .orElse(
+        scala.scalanative.build.Discover
+          .tryDiscover("llvm-bcanalyzer", "LLVM_BIN")
+          .toOption
+          .map(_.toString)
+      )
+  }
 
   /** The module LLVM reads from the file, as text. */
   private[codegen] def disassemble(file: Path): String = {
