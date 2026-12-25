@@ -29,6 +29,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Statepoint.h"
@@ -239,6 +240,7 @@ struct HelixStatepointStats {
   unsigned LateEncodesRepaired = 0;
   unsigned LateRoundTripsFolded = 0;
   unsigned LateHelpersInlined = 0;
+  unsigned PollsInlined = 0;
 };
 
 // Base pointer derivation with conflict propagation across PHI/Select cycles
@@ -2787,11 +2789,100 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
   }
 };
 
+// Inline polls
+// =============================================================================
+//
+// A poll is a call to `scalanative_GC_yield`, which reads one flag of the
+// runtime and returns. As a call it is a safepoint: every GC value that lives
+// across it is written to the stack before it and read back after it, on each
+// entry of a method and each turn of a loop that kept its poll.
+//
+// When the backend names that flag on the declaration of the poll, as
+//
+//     declare void @scalanative_GC_yield() "helix-poll-flag"="<global>"
+//
+// each poll that is left at the end of the pipeline becomes
+//
+//       %stop = load volatile i8, ptr @<global>
+//       br (%stop != 0), poll.slow, poll.cont     ; almost never taken
+//     poll.slow:
+//       call void @scalanative_GC_yield()
+//       br poll.cont
+//
+// The call, and with it the statepoint and its stack traffic, moves to a cold
+// block; the usual path is a load, a test and a branch, on any target. The
+// loop passes ran before this point and still saw polls as plain calls. Stack
+// slots that follow a poll in the entry block move in front of it.
+//
+// The flag is one byte that the runtime sets while it wants threads to stop.
+// The load is volatile so that it is done once at every poll and never hoisted.
+
+static constexpr const char *kPollFlagAttr = "helix-poll-flag";
+
+static unsigned inlinePolls(Module &M) {
+  Function *Yield = M.getFunction(kGCYieldName);
+  if (!Yield || !Yield->isDeclaration()) return 0;
+  Attribute FlagAttr = Yield->getFnAttribute(kPollFlagAttr);
+  if (!FlagAttr.isStringAttribute()) return 0;
+  StringRef FlagName = FlagAttr.getValueAsString();
+  if (FlagName.empty()) return 0;
+
+  LLVMContext &Ctx = M.getContext();
+  Type *I8 = Type::getInt8Ty(Ctx);
+  GlobalValue *Known = M.getNamedValue(FlagName);
+  // Some other symbol of that name: leave the polls as they are.
+  if (Known && (!isa<GlobalVariable>(Known) || Known->getValueType() != I8)) {
+    return 0;
+  }
+  Constant *Flag = M.getOrInsertGlobal(FlagName, I8);
+
+  SmallVector<CallInst *, 64> Polls;
+  for (User *U : Yield->users()) {
+    auto *CI = dyn_cast<CallInst>(U);
+    if (!CI || CI->getCalledFunction() != Yield || CI->isMustTailCall()) {
+      continue;
+    }
+    const Function *F = CI->getFunction();
+    if (!F->hasGC() || F->getGC() != "statepoint-example") continue;
+    Polls.push_back(CI);
+  }
+
+  MDNode *Unlikely = MDBuilder(Ctx).createBranchWeights(1, 1 << 20);
+  for (CallInst *CI : Polls) {
+    BasicBlock *Head = CI->getParent();
+    if (Head->isEntryBlock()) {
+      // The stack slots of the frame stay in the entry block. Behind the
+      // branch they would be allocated at run time and addressed through the
+      // frame pointer, which costs a register and goes stale in a frame that
+      // a continuation has copied to another stack.
+      SmallVector<AllocaInst *, 8> Slots;
+      for (auto It = std::next(CI->getIterator()), E = Head->end(); It != E;
+           ++It) {
+        auto *AI = dyn_cast<AllocaInst>(&*It);
+        if (AI && AI->isStaticAlloca()) Slots.push_back(AI);
+      }
+      for (AllocaInst *AI : Slots) AI->moveBefore(CI);
+    }
+    BasicBlock *Cont =
+        Head->splitBasicBlock(std::next(CI->getIterator()), "poll.cont");
+    BasicBlock *Slow = Head->splitBasicBlock(CI->getIterator(), "poll.slow");
+    Instruction *Jump = Head->getTerminator();
+    IRBuilder<> B(Jump);
+    LoadInst *Stop = B.CreateAlignedLoad(I8, Flag, Align(1), /*isVolatile=*/true,
+                                         "poll.stop");
+    Value *Pending = B.CreateICmpNE(Stop, ConstantInt::get(I8, 0));
+    B.CreateCondBr(Pending, Slow, Cont, Unlikely);
+    Jump->eraseFromParent();
+  }
+  return Polls.size();
+}
+
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     HelixStatepointStats Stats;
     unsigned VarArgThunkCounter = 0;
     lowerLateCompressedRefs(M, Stats);
+    Stats.PollsInlined = inlinePolls(M);
     for (Function &F : M) {
       runOnFunction(F, M, Stats, VarArgThunkCounter);
     }
@@ -2820,11 +2911,13 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " late_encodes_repaired=" << Stats.LateEncodesRepaired
              << " late_round_trips_folded=" << Stats.LateRoundTripsFolded
              << " late_helpers_inlined=" << Stats.LateHelpersInlined
+             << " polls_inlined=" << Stats.PollsInlined
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
     }
     return (Stats.StatepointsEmitted > 0 || Stats.LateHelpersInlined > 0 ||
+            Stats.PollsInlined > 0 ||
             Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0)
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();

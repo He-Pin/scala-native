@@ -525,6 +525,9 @@ private[codegen] abstract class AbstractCodeGen(
     meta.config.gc == scala.scalanative.build.GC.helix &&
       sys.env.get("GC_HELIX_POST_OPT_SP").exists(v => v == "1" || v.equalsIgnoreCase("true"))
 
+  private lazy val helixInlinePolls: Boolean =
+    helixPostOptStatepointEnabled && HelixStatepointGate.useInlinePolls(meta)
+
   // Opt-in Helix GC statepoint mode (strictly gated on GC.helix + env flag).
   private lazy val helixStatepointEnabled: Boolean =
     meta.config.gc == scala.scalanative.build.GC.helix &&
@@ -1628,6 +1631,12 @@ private[codegen] abstract class AbstractCodeGen(
     if (helixLegacyStatepointEnabled && isDecl &&
         helixGcLeafCallees.contains(mn))
       fn += ir.Attribute.Str("gc-leaf-function", "")
+    // The plugin reads the flag of the poll inline, see HelixStatepointGate
+    if (isDecl && mn == "scalanative_GC_yield" && helixInlinePolls)
+      fn += ir.Attribute.Str(
+        HelixStatepointGate.PollFlagAttr,
+        HelixStatepointGate.PollFlagSymbol
+      )
     lateRefHelper.foreach { helper =>
       // Never unwinds and always returns, so that an unused call goes away;
       // the plugin knows the helper by the string attribute

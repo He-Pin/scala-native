@@ -154,6 +154,28 @@ class HelixCompilerOptsTest {
     assertFalse(stackLambdasMayCaptureRefs(true, envOf("GC_HELIX_POST_OPT_SP" -> " TRUE ")))
   }
 
+  @Test def inlinePollsFollowPreciseStatepointsAndCanBeTurnedOff(): Unit = {
+    val sp = "GC_HELIX_POST_OPT_SP" -> "1"
+    assertFalse(
+      "Without the statepoint plugin nothing expands the poll",
+      HelixStatepointGate.useInlinePolls(true, envOf())
+    )
+    assertFalse(
+      "Non-Helix GCs read another flag in their poll",
+      HelixStatepointGate.useInlinePolls(false, envOf(sp))
+    )
+    assertTrue(HelixStatepointGate.useInlinePolls(true, envOf(sp)))
+    assertTrue(
+      HelixStatepointGate.useInlinePolls(true, envOf(sp, "GC_HELIX_INLINE_POLLS" -> "1"))
+    )
+    Seq("0", "false", " FALSE ").foreach { off =>
+      assertFalse(
+        off,
+        HelixStatepointGate.useInlinePolls(true, envOf(sp, "GC_HELIX_INLINE_POLLS" -> off))
+      )
+    }
+  }
+
   @Test def lateCompressedRefsGateIsOptInAndNeedsPreciseStatepoints(): Unit = {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
     val late = "GC_HELIX_LATE_COMPRESSED_REFS" -> "1"

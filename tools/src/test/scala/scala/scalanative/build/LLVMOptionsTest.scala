@@ -223,6 +223,8 @@ class LLVMOptionsTest {
     val baseKey = HelixLLVMConfig.helixCompileCacheKey(c, envOf(base: _*))
     Seq(
       "GC_HELIX_INVARIANT_ARRAY_LENGTH" -> "0",
+      "GC_HELIX_LATE_COMPRESSED_REFS" -> "1",
+      "GC_HELIX_INLINE_POLLS" -> "0",
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0"
     ).foreach { pair =>

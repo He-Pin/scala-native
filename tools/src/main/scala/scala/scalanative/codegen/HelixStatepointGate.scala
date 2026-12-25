@@ -163,4 +163,35 @@ private[scalanative] object HelixStatepointGate {
 
   def stackLambdasMayCaptureRefs(meta: Metadata): Boolean =
     stackLambdasMayCaptureRefs(meta.platform.useHelixGCBarriers, sys.env.get)
+
+  /** The one-byte flag of the Helix runtime that `scalanative_GC_yield` reads:
+   *  non-zero while the collector wants mutator threads to stop.
+   */
+  final val PollFlagSymbol = "HelixSynchronizer_stopThreads"
+
+  /** String attribute that names `PollFlagSymbol` on the declaration of the
+   *  poll, for `HelixStatepointPlugin`.
+   */
+  final val PollFlagAttr = "helix-poll-flag"
+
+  /** Returns `true` iff the declaration of `scalanative_GC_yield` names the
+   *  flag the poll reads. `HelixStatepointPlugin` then turns each poll that is
+   *  left after the optimizer into a load and a test of the flag, and keeps
+   *  the call, the statepoint and its spills on a cold path.
+   *
+   *  On by default in precise-statepoint mode, where the plugin runs;
+   *  `GC_HELIX_INLINE_POLLS=0` (or `false`) keeps every poll a call.
+   */
+  def useInlinePolls(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String] = sys.env.get
+  ): Boolean =
+    isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      !env("GC_HELIX_INLINE_POLLS").exists { s =>
+        val v = s.trim
+        v == "0" || v.equalsIgnoreCase("false")
+      }
+
+  def useInlinePolls(meta: Metadata): Boolean =
+    useInlinePolls(meta.platform.useHelixGCBarriers, sys.env.get)
 }
