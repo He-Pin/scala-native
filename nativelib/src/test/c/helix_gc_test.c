@@ -13502,7 +13502,7 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
         void *poolPtr = scalanative_runtime_class_pool();
         assert(poolPtr != NULL);
         uintptr_t poolStart = (uintptr_t)poolPtr;
-        uintptr_t poolEnd = poolStart + RUNTIME_CLASS_POOL_MAX;
+        uintptr_t poolEnd = poolStart + scalanative_runtime_class_pool_size();
         assert(poolStart >= helixHeap.staticBase);
         assert(poolEnd <= helixHeap.staticBase + helixHeap.staticSize);
 
@@ -14474,12 +14474,17 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[youngRIdx], HELIX_CSET_YOUNG, memory_order_release);
     atomic_store_explicit((_Atomic(uint8_t) *)&helixHeap.csetTable[keepRIdx], HELIX_CSET_NONE, memory_order_release);
 
-    HelixAllocBuffer evacPlab = {0, 0, 0, UINT32_MAX, 0};
+    HelixYoungPlabSet evacPlabs;
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        evacPlabs.byAge[a] = (HelixAllocBuffer){0, 0, 0, UINT32_MAX, 0};
+    }
     HelixAllocBuffer oldPlab = {0, 0, 0, UINT32_MAX, 0};
     Object *evacYoung = helix_evacuateObjectImpl(
-        &helixHeap, (Object *)youngObj, &evacPlab, &oldPlab, NULL, NULL,
+        &helixHeap, (Object *)youngObj, &evacPlabs, &oldPlab, NULL, NULL,
         false, true, NULL);
-    HelixHeap_RetirePlab(&helixHeap, &evacPlab);
+    for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
+        HelixHeap_RetirePlab(&helixHeap, &evacPlabs.byAge[a]);
+    }
     HelixHeap_RetirePlab(&helixHeap, &oldPlab);
     assert(evacYoung != NULL && evacYoung != (Object *)youngObj);
     assert(HelixObject_IsForwardedWord(
@@ -14765,14 +14770,16 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
      * chain relocate visitor NOT invoked. */
     g_stage14VisitorCalls = 0;
     g_stage14NodesVisited = 0;
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
+                                          HELIX_CYCLE_PIN_YOUNG);
     assert(g_stage14VisitorCalls == 1u); /* ConsumeDirtyForHandle check only */
     assert(cleanPay[0] == (uintptr_t)oldObj);
 
     /* Clean slice in Old CSet: must ALWAYS visit and relocate Old forwarded slot. */
     g_stage14VisitorCalls = 0;
     g_stage14NodesVisited = 0;
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false,
+                                          HELIX_CYCLE_PIN_OLD_GROUP);
     assert(g_stage14VisitorCalls == 1u);
     assert(g_stage14NodesVisited == 1u);
     assert(cleanPay[0] == (uintptr_t)evacOld);
@@ -14784,7 +14791,8 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
                                    memory_order_release);
     g_stage14VisitorCalls = 0;
     g_stage14NodesVisited = 0;
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
+                                          HELIX_CYCLE_PIN_YOUNG);
     assert(g_stage14VisitorCalls == 2u); /* consume-dirty + relocate */
     assert(cleanPay[0] == (uintptr_t)evacYoung);
     /* DB-01: after consuming DIRTY_YOUNG and relocating in HELIX_CSET_YOUNG,
@@ -14816,7 +14824,8 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     helixHeap.specialObjectCount = 2u;
     mutex_unlock(&helixHeap.specialObjectsLock);
 
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
+                                          HELIX_CYCLE_PIN_YOUNG);
     assert(g_stage14BlobResolverCalls >= 1u);
     assert(msPay[0] == (uintptr_t)evacYoung);
 
@@ -15000,7 +15009,8 @@ static void test_db08_vt_zero_pin_real_gc_cycle(void) {
     helixHeap.specialObjectCap = 1u;
     mutex_unlock(&helixHeap.specialObjectsLock);
 
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
+                                          HELIX_CYCLE_PIN_YOUNG);
     assert((SFS_LOAD_ACQUIRE(&sfsYoung.flags) & SFS_FLAG_UNPINNED_SCAN) == 0U);
     assert(youngPay[0] != (youngMask ^ kMask));
     assert(((TestNode *)youngPay[0])->id == 0xDB080001ULL);
@@ -15068,7 +15078,8 @@ static void test_db08_vt_zero_pin_real_gc_cycle(void) {
     HelixPreciseRootList_Destroy(&preciseOld);
 
     testSpec[0] = oldEntry;
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false,
+                                          HELIX_CYCLE_PIN_OLD_GROUP);
     assert((SFS_LOAD_ACQUIRE(&sfsOld.flags) & SFS_FLAG_UNPINNED_SCAN) == 0U);
     assert(oldPay[0] != (oldMask ^ kMask));
     assert(((TestNode *)oldPay[0])->id == 0xDB080002ULL);
@@ -15262,7 +15273,8 @@ static void test_db08_orchestrator_vt_zero_pin(void) {
     assert(fwdYoung == 1u);
     HelixPreciseRootList_Destroy(&preciseYoung);
 
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
+                                          HELIX_CYCLE_PIN_YOUNG);
     assert((SFS_LOAD_ACQUIRE(&msSfsYoung->flags) & SFS_FLAG_UNPINNED_SCAN) == 0U);
     assert(youngPay[0] != (youngMask ^ kMask));
     assert(((TestNode *)youngPay[0])->id == 0xDB08B001ULL);
@@ -15318,7 +15330,8 @@ static void test_db08_orchestrator_vt_zero_pin(void) {
     assert(fwdOld == 1u);
     HelixPreciseRootList_Destroy(&preciseOld);
 
-    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false);
+    helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false,
+                                          HELIX_CYCLE_PIN_OLD_GROUP);
     assert((SFS_LOAD_ACQUIRE(&msSfsOld->flags) & SFS_FLAG_UNPINNED_SCAN) == 0U);
     assert(oldPay[0] != (oldMask ^ kMask));
     assert(((TestNode *)oldPay[0])->id == 0xDB08B002ULL);

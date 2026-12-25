@@ -2260,6 +2260,54 @@ void HelixRoots_ScanAllCollectPrecise(HelixHeap *heap, bool pinRegions,
 }
 #endif
 
+void HelixRootScanCursor_Init(HelixRootScanCursor *cursor) {
+    cursor->threads = cursor->inlineBuf;
+    cursor->count = 0;
+    atomic_init(&cursor->nextIdx, 0);
+
+    size_t cap = HELIX_ROOT_CURSOR_INLINE_CAP;
+    HelixMutatorThreads_ForEach(thread) {
+        if (cursor->count == cap) {
+            size_t newCap = cap * 2u;
+            MutatorThread **grown = NULL;
+            if (cursor->threads == cursor->inlineBuf) {
+                grown = (MutatorThread **)malloc(newCap * sizeof(MutatorThread *));
+                if (grown != NULL) {
+                    memcpy(grown, cursor->inlineBuf,
+                           cursor->count * sizeof(MutatorThread *));
+                }
+            } else {
+                grown = (MutatorThread **)realloc(
+                    cursor->threads, newCap * sizeof(MutatorThread *));
+            }
+            if (grown == NULL) {
+                break;
+            }
+            cursor->threads = grown;
+            cap = newCap;
+        }
+        cursor->threads[cursor->count++] = thread;
+    }
+}
+
+void HelixRootScanCursor_Destroy(HelixRootScanCursor *cursor) {
+    if (cursor->threads != NULL && cursor->threads != cursor->inlineBuf) {
+        free(cursor->threads);
+    }
+    cursor->threads = NULL;
+    cursor->count = 0;
+    atomic_store_explicit(&cursor->nextIdx, 0, memory_order_relaxed);
+}
+
+MutatorThread *HelixRootScanCursor_Claim(HelixRootScanCursor *cursor) {
+    size_t idx =
+        atomic_fetch_add_explicit(&cursor->nextIdx, 1u, memory_order_relaxed);
+    if (idx >= cursor->count) {
+        return NULL;
+    }
+    return cursor->threads[idx];
+}
+
 void HelixRoots_ScanAll(HelixHeap *heap, bool pinRegions,
                         HelixRootFilter filter, int32_t filterGroupId,
                         HelixRootObjectCallback onRoot, void *userCtx) {
