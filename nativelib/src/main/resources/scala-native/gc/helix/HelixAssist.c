@@ -327,8 +327,32 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
         HelixGroup *group = &heap->groupPlan.groups[gIdx];
         size_t chunksPerRegion = heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT;
         size_t totalChunks = (size_t)group->count * chunksPerRegion;
-        size_t unit = atomic_fetch_add_explicit(&heap->oldPhase4Cursor, 1U,
-                                                memory_order_relaxed);
+        // Never stall a Managed mutator's TTSP on a multi-MB medium-object
+        // `memcpy` inside a 4x Medium Super-Region (`regionSize >= 1 MiB`):
+        // claim only verified non-super chunks via a single CAS (eliminating
+        // peek-vs-fetch_add TOCTOU) and leave Super-Regions to background GC
+        // workers.
+        size_t unit = totalChunks;
+        size_t cur =
+            atomic_load_explicit(&heap->oldPhase4Cursor, memory_order_relaxed);
+        for (int tries = 0; tries < 4 && cur < totalChunks; tries++) {
+            if (heap->regionSize >= ((size_t)1U << 20)) {
+                uint32_t peekR = group->regionIds[cur / chunksPerRegion];
+                if (peekR < HelixHeap_CommittedRegions(heap)) {
+                    HelixRegion *pr = &heap->regions[peekR];
+                    if (HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_HEAD) ||
+                        HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_CONT)) {
+                        break;
+                    }
+                }
+            }
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->oldPhase4Cursor, &cur, cur + 1U,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                unit = cur;
+                break;
+            }
+        }
         if (unit < totalChunks) {
             size_t regOrder = unit / chunksPerRegion;
             size_t chunkInReg = unit % chunksPerRegion;

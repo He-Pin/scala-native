@@ -74,6 +74,25 @@ def _extract_c_uint_macro(text: str, macro: str) -> int:
     return int(val)
 
 
+def _strip_c_comments(src: str) -> str:
+    """Remove C `/* ... */` and `// ...` comments without splicing tokens,
+    preserving string/char literals and exact line count."""
+
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok[0] in ('"', "'"):
+            return tok
+        newlines = tok.count("\n")
+        return (" " + "\n" * newlines) if newlines > 0 else " "
+
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*',
+        _repl,
+        src,
+        flags=re.S,
+    )
+
+
 def _extract_c_function_body(src: str, func_name: str) -> str:
     """Extract a C function body by balanced braces (resilient to nested blocks)."""
     m = re.search(rf"\b{re.escape(func_name)}\s*\([^)]*\)\s*\{{", src, re.S)
@@ -274,24 +293,92 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
     fine_batch = _extract_c_uint_macro(const_h, "HELIX_CARD_FINE_BATCH")
     clear_batch = _extract_c_uint_macro(const_h, "HELIX_CARD_CSET_CLEAR_BATCH")
 
-    merge_fn_body = _extract_c_function_body(old_evac_c, "helix_workerOldMergeCards")
-    m_merge = re.search(
-        r"\btotalCards\s*>=\s*\d+U?\s*\?\s*(\d+)U?\s*:\s*(\d+)U?",
-        merge_fn_body,
-        re.S,
-    )
-    if m_merge:
-        merge_batches = [int(m_merge.group(1)), int(m_merge.group(2))]
+    old_evac_clean = _strip_c_comments(old_evac_c)
+    merge_fn_body = _extract_c_function_body(old_evac_clean, "helix_workerOldMergeCards")
+    if re.search(r"\bHelixFj_ClaimOwn\s*\(", merge_fn_body) and re.search(
+        r"\bHelixFj_TryStealHalfNuma\s*\(", merge_fn_body
+    ):
+        # Two-Gear + ForkJoin path: pin enum `HELIX_OLD_MERGE_QUANTUM_CARDS ==
+        # (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)` with non-octal shift bounds,
+        # verify quantum stride, reject unaudited prefix/postfix/compound
+        # mutations, and verify EVERY `maxClaim` assignment plus nonzero floor.
+        u_sfx = r"(?:[uU](?:[lL]{1,2})?|[lL]{1,2}[uU]?)?"
+        m_enum = re.search(
+            rf"enum\s*\{{\s*HELIX_OLD_MERGE_QUANTUM_SHIFT\s*=\s*([1-9]\d*){u_sfx}\s*,\s*"
+            rf"HELIX_OLD_MERGE_QUANTUM_CARDS\s*=\s*\(\s*1{u_sfx}\s*<<\s*HELIX_OLD_MERGE_QUANTUM_SHIFT\s*\)\s*\}}\s*;",
+            old_evac_clean,
+        )
+        assert m_enum, (
+            "Could not verify HELIX_OLD_MERGE_QUANTUM_CARDS == (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT) enum in HelixOldEvac.c"
+        )
+        q_shift = int(m_enum.group(1))
+        assert 7 <= q_shift <= 20, (
+            f"HELIX_OLD_MERGE_QUANTUM_SHIFT={q_shift} out of safe range [7..20]"
+        )
+        q_cards = 1 << q_shift
+        q_body = _extract_c_function_body(old_evac_clean, "processOldMergeCardsQuantum")
+        assert re.search(
+            r"\bcEnd\s*=\s*cStart\s*\+\s*HELIX_OLD_MERGE_QUANTUM_CARDS\s*;", q_body
+        ), "processOldMergeCardsQuantum must compute cEnd = cStart + HELIX_OLD_MERGE_QUANTUM_CARDS"
+        assert not re.search(
+            r"(?:\+\+|--)\s*maxClaim\b|\bmaxClaim\s*(?:<<=|>>=|[-+&|*/^%]=|\+\+|--)",
+            merge_fn_body,
+        ), "Prefix/postfix/compound mutations on maxClaim in helix_workerOldMergeCards are forbidden"
+        all_claim_assigns = re.findall(
+            r"\bmaxClaim\s*(?<![!<>=+\-&|*/^%])=(?!=)\s*([^;]+);", merge_fn_body
+        )
+        assert all_claim_assigns, (
+            "Could not locate ForkJoin maxClaim assignments in helix_workerOldMergeCards"
+        )
+        has_masked_q = False
+        claim_consts: List[int] = []
+        for rhs in all_claim_assigns:
+            rhs_s = rhs.strip()
+            m_num = re.match(rf"^(?:\(\s*size_t\s*\)\s*)?([1-9]\d*|0){u_sfx}$", rhs_s)
+            if m_num:
+                claim_consts.append(int(m_num.group(1)))
+            else:
+                is_exact_q = bool(
+                    re.match(
+                        r"^(?:\(\s*size_t\s*\)\s*)?HELIX_OLD_MERGE_QUANTUM_CARDS$",
+                        rhs_s,
+                    )
+                )
+                is_masked_q = bool(
+                    re.match(
+                        rf"^(?:\(\s*size_t\s*\)\s*)?(?:\([^();|^?:,]+\)|[A-Za-z_]\w*)\s*&\s*~\s*\(\s*(?:\(\s*size_t\s*\)\s*)?HELIX_OLD_MERGE_QUANTUM_CARDS\s*-\s*1{u_sfx}\s*\)$",
+                        rhs_s,
+                    )
+                )
+                assert is_exact_q or is_masked_q, (
+                    f"Unaligned dynamic maxClaim assignment in helix_workerOldMergeCards: {rhs_s}"
+                )
+                if is_masked_q:
+                    has_masked_q = True
+        if has_masked_q:
+            assert re.search(
+                r"if\s*\(\s*maxClaim\s*<\s*HELIX_OLD_MERGE_QUANTUM_CARDS\s*\)\s*\{\s*maxClaim\s*=\s*HELIX_OLD_MERGE_QUANTUM_CARDS\s*;\s*\}",
+                merge_fn_body,
+            ), "Masked dynamic maxClaim must be guarded by nonzero floor `if (maxClaim < HELIX_OLD_MERGE_QUANTUM_CARDS)`"
+        merge_batches = [q_cards] + claim_consts
     else:
-        batch_assigns = re.findall(r"\b\w*batch\w*\s*=", merge_fn_body, re.I)
-        assert len(batch_assigns) == 1, (
-            f"Expected exactly 1 batch constant in helix_workerOldMergeCards, found {batch_assigns}"
+        m_merge = re.search(
+            r"\btotalCards\s*>=\s*\d+U?\s*\?\s*(\d+)U?\s*:\s*(\d+)U?",
+            merge_fn_body,
+            re.S,
         )
-        m_const = re.search(
-            r"\bconst\s+size_t\s+batch\s*=\s*(\d+)[uU]?\s*;", merge_fn_body
-        )
-        assert m_const, "Could not locate batch sizes in helix_workerOldMergeCards"
-        merge_batches = [int(m_const.group(1))]
+        if m_merge:
+            merge_batches = [int(m_merge.group(1)), int(m_merge.group(2))]
+        else:
+            batch_assigns = re.findall(r"\b\w*batch\w*\s*=", merge_fn_body, re.I)
+            assert len(batch_assigns) == 1, (
+                f"Expected exactly 1 batch constant in helix_workerOldMergeCards, found {batch_assigns}"
+            )
+            m_const = re.search(
+                r"\bconst\s+size_t\s+batch\s*=\s*(\d+)[uU]?\s*;", merge_fn_body
+            )
+            assert m_const, "Could not locate batch sizes in helix_workerOldMergeCards"
+            merge_batches = [int(m_const.group(1))]
     _check_card_batch_alignment(fine_batch, clear_batch, merge_batches)
 
     # Verify compile-time guards in headers

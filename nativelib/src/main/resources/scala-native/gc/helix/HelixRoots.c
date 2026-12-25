@@ -568,7 +568,35 @@ NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
             }
         }
     }
-    scanCustomRoots(&ctx);
+    // Scan static Scala root sections (`__sn_globals`, `runtimeClassPool`) and
+    // small exact C-root slots (`eh.c` wrappers, unit-test globals), skipping
+    // >= 4 KiB mutable C-heap `Zone` (`MemoryPool`) arenas whose raw ASCII
+    // strings (e.g. `toCString("...scala")` -> `"ala\0"` == `0x00616c61`) are
+    // conservatively captured at t=0 (`checkmarkInitRoots`) under Yuasa SATB
+    // and must not be mis-decoded as newly minted pre-TAMS compressed pointers
+    // at Final-Mark t=1.
+    const SNStaticSection *globalsSec = scalanative_static_globals_section();
+    uintptr_t rtPoolLo = (uintptr_t)scalanative_runtime_class_pool();
+    uintptr_t rtPoolHi =
+        rtPoolLo != 0U ? rtPoolLo + scalanative_runtime_class_pool_size() : 0U;
+    HelixCustomRoots *roots = &heap->customRoots;
+    mutex_lock(&roots->lock);
+    for (HelixRootNode *it = roots->head; it != NULL; it = it->next) {
+        if (it->high <= it->low) {
+            continue;
+        }
+        size_t bytes = (uintptr_t)it->high - (uintptr_t)it->low;
+        bool inStaticRoot =
+            (globalsSec != NULL &&
+             (uintptr_t)it->low >= (uintptr_t)globalsSec->start &&
+             (uintptr_t)it->high <= (uintptr_t)globalsSec->end) ||
+            (rtPoolHi > rtPoolLo && (uintptr_t)it->low >= rtPoolLo &&
+             (uintptr_t)it->high <= rtPoolHi);
+        if (inStaticRoot || bytes < 4096U) {
+            HelixRoots_ScanCustomRootRange(&ctx, it->low, it->high);
+        }
+    }
+    mutex_unlock(&roots->lock);
     GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
 }
 

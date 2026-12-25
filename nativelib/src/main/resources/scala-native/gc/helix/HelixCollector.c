@@ -1708,6 +1708,19 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
     if (rangeEnd > regionTop)
         rangeEnd = regionTop;
 
+    // When `oldLiveBitmapValid` is published and this pinned ANCHORS_ONLY Young
+    // region predates the last Mark-Start (`r->tams > regionBase`), skip dead
+    // pre-TAMS corpses (`liveBitmap == 0`) while still advancing `p` across
+    // their intact object headers.
+    bool filterLivePreTams =
+        (mode == HELIX_VISIT_YOUNG_CARD ||
+         mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE) &&
+        heap->liveBitmap.words != NULL &&
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
+    uintptr_t preTams =
+        filterLivePreTams ? atomic_load_explicit(&r->tams, memory_order_acquire)
+                          : 0U;
+
     size_t minGranule = HelixHeap_GranuleIndex(heap, regionBase);
     size_t curGranule = HelixHeap_GranuleIndex(heap, rangeStart);
     size_t endGranule = HelixHeap_GranuleIndex(heap, rangeEnd);
@@ -1740,7 +1753,10 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
             if (sz < sizeof(ObjectHeader))
                 break;
             size_t alignedSz = Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
-            if (p + alignedSz > rangeStart) {
+            if (p + alignedSz > rangeStart &&
+                (!filterLivePreTams || p >= preTams ||
+                 HelixBitmap_Test(&heap->liveBitmap,
+                                  HelixHeap_GranuleIndex(heap, p)))) {
                 visitObjectPreciseSlotsRange(heap, obj, rangeStart, rangeEnd,
                                              includeSoftReferent, mode, visitor,
                                              ctx);

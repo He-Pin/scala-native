@@ -456,13 +456,17 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
         (mode == HELIX_VISIT_YOUNG_CARD && st == HELIX_REGION_OLD &&
          atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                               memory_order_relaxed) == HELIX_CSET_OLD);
-    bool oldLiveValidForYoung =
-        (mode == HELIX_VISIT_YOUNG_CARD && st == HELIX_REGION_OLD &&
-         heap->liveBitmap.words != NULL &&
-         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire));
+    bool oldLiveValidForFilter =
+        (st == HELIX_REGION_OLD || st == HELIX_REGION_YOUNG ||
+         st == HELIX_REGION_YOUNG_SURVIVOR) &&
+        heap->liveBitmap.words != NULL &&
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
     bool filterLiveOld =
-        (st == HELIX_REGION_OLD) && (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE ||
-                                     isOldCSetForYoung || oldLiveValidForYoung);
+        ((st == HELIX_REGION_OLD) &&
+         (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE || isOldCSetForYoung)) ||
+        ((mode == HELIX_VISIT_YOUNG_CARD ||
+          mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE) &&
+         oldLiveValidForFilter);
     uintptr_t oldTams =
         filterLiveOld ? atomic_load_explicit(&r->tams, memory_order_acquire)
                       : 0;

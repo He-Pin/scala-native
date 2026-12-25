@@ -197,6 +197,7 @@ typedef struct HelixMediumSuperSlot {
     _Atomic(uint32_t) headId;
     uintptr_t cursor;
     uintptr_t limit;
+    bool preZeroed;
 } HelixMediumSuperSlot;
 
 typedef struct HelixMediumSuperPool {
@@ -289,6 +290,13 @@ typedef struct HelixHeap {
     // Init-Group-g STW so preemptive Young GCs keep owning `cardSnapshot`
     // independently while union-scanning `cardSnapshot | oldGroupCardSnapshot`.
     uint8_t *oldGroupCardSnapshot;
+    // Per-region byte offset snapshot `[0, regionSize]` captured for active
+    // YOUNG / YOUNG_SURVIVOR regions inside Init-Group-g STW for Phase 4.3
+    // `workerOldUpdateRefs` (`scanLimit = base + oldPhase4YoungLimitOff[r]`),
+    // keeping `r->tams` strictly pure as the Mark-Epoch Top-At-Mark-Start so
+    // `oldLiveBitmapValid` never skips post-Mark-Start live Young objects.
+    // Lazily mapped in `HelixHeap_EnsureOldMetadata` (4B/region = 0.0015%).
+    _Atomic(uint32_t) *oldPhase4YoungLimitOff;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
     // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte
@@ -1133,9 +1141,10 @@ static inline void HelixMediumPool_Init(HelixMediumSuperPool *pool) {
     mutex_init(&pool->lock);
     atomic_init(&pool->activeMask, 0U);
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
-        atomic_init(&pool->slots[i].headId, UINT32_MAX);
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
+        pool->slots[i].preZeroed = false;
+        atomic_init(&pool->slots[i].headId, UINT32_MAX);
     }
 }
 
@@ -1143,10 +1152,11 @@ static inline void HelixMediumPool_AfterForkChild(HelixMediumSuperPool *pool) {
     mutex_init(&pool->lock);
     atomic_store_explicit(&pool->activeMask, 0U, memory_order_relaxed);
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
-        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
-                              memory_order_relaxed);
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
+        pool->slots[i].preZeroed = false;
+        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                              memory_order_relaxed);
     }
 }
 
@@ -1156,10 +1166,11 @@ static inline void HelixMediumPool_Reset(HelixMediumSuperPool *pool) {
     }
     mutex_lock(&pool->lock);
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
-        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
-                              memory_order_release);
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
+        pool->slots[i].preZeroed = false;
+        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                              memory_order_release);
     }
     atomic_store_explicit(&pool->activeMask, 0U, memory_order_release);
     mutex_unlock(&pool->lock);
@@ -1190,10 +1201,11 @@ static inline void HelixMediumPool_ClearRegion(HelixMediumSuperPool *pool,
             atomic_load_explicit(&pool->slots[i].headId, memory_order_relaxed);
         if (curLocked != UINT32_MAX && regionId >= curLocked &&
             regionId < curLocked + HELIX_MEDIUM_SUPER_SPAN) {
-            atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
-                                  memory_order_release);
             pool->slots[i].cursor = 0U;
             pool->slots[i].limit = 0U;
+            pool->slots[i].preZeroed = false;
+            atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                                  memory_order_release);
         } else if (curLocked != UINT32_MAX) {
             mask |= (1U << i);
         }

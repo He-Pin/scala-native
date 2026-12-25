@@ -445,18 +445,34 @@ void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab) {
         if (alignedCursor < plab->limit) {
             HelixRegion *r = &heap->regions[plab->regionId];
             if (atomic_load_explicit(&r->state, memory_order_acquire) !=
-                    HELIX_REGION_FREE &&
-                alignedCursor >=
-                    atomic_load_explicit(&r->tams, memory_order_acquire)) {
-                // Record the full claimed PLAB limit as potentially dirty
-                // BEFORE rolling r->top back, so any speculative memcpy rolled
-                // back via HelixHeap_UndoCopy is guaranteed to be zeroed if
-                // this region is later recycled as HELIX_REGION_YOUNG.
-                helixRegionRaiseDirtyLimit(r, plab->limit);
-                uintptr_t expected = plab->limit;
-                atomic_compare_exchange_strong_explicit(
-                    &r->top, &expected, alignedCursor, memory_order_acq_rel,
-                    memory_order_relaxed);
+                HELIX_REGION_FREE) {
+                uintptr_t minRetireTop =
+                    atomic_load_explicit(&r->tams, memory_order_acquire);
+                if (heap->oldPhase4YoungLimitOff != NULL &&
+                    atomic_load_explicit(&heap->oldGroupEvacActive,
+                                         memory_order_acquire)) {
+                    uintptr_t p4Lim =
+                        HelixRegion_Base(heap->heapBase, heap->regionShift,
+                                         plab->regionId) +
+                        (uintptr_t)atomic_load_explicit(
+                            &heap->oldPhase4YoungLimitOff[plab->regionId],
+                            memory_order_acquire);
+                    if (p4Lim > minRetireTop) {
+                        minRetireTop = p4Lim;
+                    }
+                }
+                if (alignedCursor >= minRetireTop) {
+                    // Record the full claimed PLAB limit as potentially dirty
+                    // BEFORE rolling r->top back, so any speculative memcpy
+                    // rolled back via HelixHeap_UndoCopy is guaranteed to be
+                    // zeroed if this region is later recycled as
+                    // HELIX_REGION_YOUNG.
+                    helixRegionRaiseDirtyLimit(r, plab->limit);
+                    uintptr_t expected = plab->limit;
+                    atomic_compare_exchange_strong_explicit(
+                        &r->top, &expected, alignedCursor, memory_order_acq_rel,
+                        memory_order_relaxed);
+                }
             }
         }
     }
@@ -875,6 +891,10 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     uintptr_t end = base + reserveSlice;
     atomic_store_explicit(&r->top, end, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
+    if (heap->oldPhase4YoungLimitOff != NULL) {
+        atomic_store_explicit(&heap->oldPhase4YoungLimitOff[rId], 0U,
+                              memory_order_release);
+    }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);

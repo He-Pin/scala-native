@@ -508,6 +508,12 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
     commitCardRegionRange(heap, heap->oldGroupCardSnapshot, startRegion,
                           regionCount, sizeof(uint8_t),
                           "old group card snapshot");
+    if (heap->oldPhase4YoungLimitOff != NULL) {
+        commitMetadataRange((void *)heap->oldPhase4YoungLimitOff,
+                            (size_t)startRegion * sizeof(_Atomic(uint32_t)),
+                            (size_t)regionCount * sizeof(_Atomic(uint32_t)),
+                            "old phase4 young limit");
+    }
     if (heap->crdt.entries != NULL) {
         commitCardRegionRange(heap, (uint8_t *)heap->crdt.entries, startRegion,
                               regionCount, sizeof(uint32_t), "CRDT");
@@ -569,6 +575,12 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
             heap, heap->cardCount, "helix-old-drain-cards", true);
         heap->oldGroupCardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-old-card-snapshot", true);
+        _Static_assert(((size_t)1U << HELIX_MAX_REGION_SHIFT) <= UINT32_MAX,
+                       "oldPhase4YoungLimitOff uint32_t must hold regionSize");
+        heap->oldPhase4YoungLimitOff =
+            (_Atomic(uint32_t) *)reserveMetadataOrExit(
+                heap, (size_t)heap->maxRegions * sizeof(_Atomic(uint32_t)),
+                "helix-old-p4-young-limit", false);
 
         size_t crdtBytes = HelixCRDT_RequiredBytes(heap->cardCount);
         void *crdtMem =
@@ -658,6 +670,10 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_relaxed);
+    if (heap->oldPhase4YoungLimitOff != NULL) {
+        atomic_store_explicit(&heap->oldPhase4YoungLimitOff[i], 0U,
+                              memory_order_relaxed);
+    }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
@@ -1405,6 +1421,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->bgShutdown, false);
     atomic_init(&heap->bgRequestYoung, false);
     atomic_init(&heap->bgRequestOld, false);
+
     helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);
     helix_cond_init(&heap->oldBgWakeCond);
@@ -1763,6 +1780,15 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                     }
                 }
             }
+        }
+    }
+
+    if (heap->oldPhase4YoungLimitOff != NULL) {
+        uint32_t forkComm =
+            atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
+        for (uint32_t rIdx = 0U; rIdx < forkComm; rIdx++) {
+            atomic_store_explicit(&heap->oldPhase4YoungLimitOff[rIdx], 0U,
+                                  memory_order_relaxed);
         }
     }
 
@@ -2167,6 +2193,10 @@ retry_alloc_region:
     // Allocate-black during concurrent old marking: TAMS = base so every object
     // allocated into this fresh region is >= TAMS and treated as live.
     atomic_store_explicit(&r->tams, base, memory_order_release);
+    if (heap->oldPhase4YoungLimitOff != NULL) {
+        atomic_store_explicit(&heap->oldPhase4YoungLimitOff[id], 0U,
+                              memory_order_release);
+    }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
@@ -2458,9 +2488,9 @@ helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
     atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
                           memory_order_release);
     atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
-                          memory_order_release);
+                          memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
-                                      memory_order_relaxed))) {
+                                      memory_order_seq_cst))) {
         HelixSynchronizer_NotifyMutatorSafepoint();
     }
     helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
@@ -2469,8 +2499,8 @@ helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
 
 // Level 1 of the Unmanaged Humongous zeroing stack boundary: captures hardware
 // callee-saved registers into `selfT->registersBuffer` before invoking Level 2
-// and zeroes `registersBuffer` after return (preventing tail-call optimization
-// and scrubbing stale register words).
+// and scrubs `registersBuffer` strictly AFTER `Admit` returns to `Managed`
+// state (preventing both concurrent STW root loss and tail-call collapse).
 static NOINLINE void helixZeroHumongousSpanUnmanaged(HelixHeap *heap,
                                                      uint32_t runStart,
                                                      uint32_t span,
@@ -2691,7 +2721,7 @@ static void helix_returnUntouchedSuperRegion(HelixHeap *heap, uint32_t headId) {
 
 static HelixRegion *
 helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
-                                 HelixReserveMode reserveMode,
+                                 HelixReserveMode reserveMode, bool preZeroAll,
                                  bool allowUnmanagedZero) {
     const uint32_t span = HELIX_MEDIUM_SUPER_SPAN;
     if (heap->maxRegions < span * 4U) {
@@ -2755,15 +2785,47 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
             }
             mutex_unlock(&heap->regionLock);
 
-            // Direct mutator allocations zero outside STW via the 3-level
-            // Unmanaged stack boundary; GC evacuation copies (including Managed
-            // mutator LVB slow-path calls from `evacuateObjectCore`) MUST NEVER
-            // transition `selfT->state` to Unmanaged mid-copy (otherwise
-            // Finish-Group-g STW could reclaim `srcRegion` underneath LVB!).
-            if (allowUnmanagedZero) {
-                helixZeroHumongousSpanUnmanaged(heap, runStart, span, anyMuzzy);
+            // Direct mutator allocations (`preZeroAll == true`) pre-zero all 4
+            // regions outside STW via the 3-level Unmanaged stack boundary
+            // (0 ms TTSP) and clear `dirtyLimit = base` so subsequent mutator
+            // bump allocations receive clean zeroed memory.
+            // Evacuation copies (`preZeroAll == false`, including Managed
+            // mutator LVB slow-path calls from `evacuateObjectCore`) overwrite
+            // 100% of `[ptr, ptr + size)` via `memcpy`, so skip the redundant
+            // 4*regionSize `memset` completely (calling only `MADV_FREE_REUSE`
+            // on macOS if any constituent region was `MUZZY`) and preserve
+            // `dirtyLimit` — slashing Phase-4 medium DRAM traffic in half and
+            // eliminating multi-ms Managed-state TTSP stalls on 2M-8M regions!
+            if (preZeroAll) {
+                if (allowUnmanagedZero) {
+                    helixZeroHumongousSpanUnmanaged(heap, runStart, span,
+                                                    anyMuzzy);
+                } else {
+                    helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
+                }
+                for (uint32_t k = 0U; k < span; k++) {
+                    HelixRegion *rk = &heap->regions[runStart + k];
+                    uintptr_t baseK = HelixRegion_Base(
+                        heap->heapBase, heap->regionShift, rk->id);
+                    atomic_store_explicit(&rk->dirtyLimit, baseK,
+                                          memory_order_release);
+                }
             } else {
-                helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
+#if defined(__APPLE__)
+                if (anyMuzzy) {
+                    uintptr_t startBase = HelixRegion_Base(
+                        heap->heapBase, heap->regionShift, runStart);
+                    (void)madvise((void *)startBase,
+                                  (size_t)span * heap->regionSize,
+                                  MADV_FREE_REUSE);
+                }
+#else
+                (void)anyMuzzy;
+#endif
+                // Defer raising `dirtyLimit` until this super-region is
+                // actually installed into `pool` (not returned untouched on
+                // lock contention), preserving `CLEAN` decay state on unused
+                // spans.
             }
 
             mutex_lock(&heap->regionLock);
@@ -2836,15 +2898,29 @@ static bool helixIsMediumHeadActiveLocked(const HelixHeap *heap,
                                 memory_order_acquire) == HELIX_CSET_NONE;
 }
 
-// Scan all 4 slots under `pool->lock` for the tightest best-fit remaining tail
+// Scale usable best-fit pool slots to `heap->maxRegions` so low-region-count
+// heaps (e.g. 128 MiB with 4 MiB regions = 32 regions) keep only 1 active 4x
+// Super-Region slot instead of holding 4 x 4 = 16 regions (50% of the heap)
+// simultaneously open as partially-filled tails.
+static inline uint32_t helixMediumPoolActiveSlotLimit(const HelixHeap *heap) {
+    if (heap->maxRegions < (HELIX_MEDIUM_SUPER_SPAN * 16U)) {
+        return 1U;
+    }
+    if (heap->maxRegions < (HELIX_MEDIUM_SUPER_SPAN * 32U)) {
+        return 2U;
+    }
+    return HELIX_MEDIUM_POOL_SLOTS;
+}
+
+// Scan active best-fit slots under `pool->lock` for the tightest remaining tail
 // (`rem >= alignedSize` minimizing `rem`, jemalloc extent tail packing) and
 // auto-retire any stale or dead-tail (`rem <= regionSize / 2`) slots.
-static void *helix_bumpBestFitLocked(HelixHeap *heap,
-                                     HelixMediumSuperPool *pool,
-                                     size_t alignedSize, bool isLeaf,
-                                     uint32_t *outEmptySlot,
-                                     uint32_t *outEvictSlot) {
+static void *
+helix_bumpBestFitLocked(HelixHeap *heap, HelixMediumSuperPool *pool,
+                        size_t alignedSize, bool isLeaf, bool requirePreZeroed,
+                        uint32_t *outEmptySlot, uint32_t *outEvictSlot) {
     const size_t minMediumTail = (heap->regionSize >> 1) + 1U;
+    const uint32_t slotLimit = helixMediumPoolActiveSlotLimit(heap);
     uint32_t bestIdx = UINT32_MAX;
     size_t bestRem = SIZE_MAX;
     uint32_t emptyIdx = UINT32_MAX;
@@ -2852,7 +2928,7 @@ static void *helix_bumpBestFitLocked(HelixHeap *heap,
     size_t evictRem = SIZE_MAX;
     uint32_t activeMask = 0U;
 
-    for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
+    for (uint32_t i = 0U; i < slotLimit; i++) {
         HelixMediumSuperSlot *slot = &pool->slots[i];
         uint32_t hId =
             atomic_load_explicit(&slot->headId, memory_order_relaxed);
@@ -2867,6 +2943,7 @@ static void *helix_bumpBestFitLocked(HelixHeap *heap,
             (size_t)(slot->limit - slot->cursor) < minMediumTail) {
             atomic_store_explicit(&slot->headId, UINT32_MAX,
                                   memory_order_release);
+            slot->preZeroed = false;
             slot->cursor = 0U;
             slot->limit = 0U;
             if (emptyIdx == UINT32_MAX) {
@@ -2876,7 +2953,8 @@ static void *helix_bumpBestFitLocked(HelixHeap *heap,
         }
         activeMask |= (1U << i);
         size_t rem = (size_t)(slot->limit - slot->cursor);
-        if (rem >= alignedSize && rem < bestRem) {
+        if ((!requirePreZeroed || slot->preZeroed) && rem >= alignedSize &&
+            rem < bestRem) {
             bestRem = rem;
             bestIdx = i;
         }
@@ -2911,6 +2989,7 @@ static void *helix_bumpBestFitLocked(HelixHeap *heap,
         // retire immediately so this slot is ready for the next super-region.
         atomic_store_explicit(&chosen->headId, UINT32_MAX,
                               memory_order_release);
+        chosen->preZeroed = false;
         chosen->cursor = 0U;
         chosen->limit = 0U;
         activeMask &= ~(1U << bestIdx);
@@ -2921,13 +3000,14 @@ static void *helix_bumpBestFitLocked(HelixHeap *heap,
 
 static void *helix_tryBumpInMediumPool(HelixHeap *heap,
                                        HelixMediumSuperPool *pool,
-                                       size_t alignedSize, bool isLeaf) {
+                                       size_t alignedSize, bool isLeaf,
+                                       bool requirePreZeroed) {
     if (atomic_load_explicit(&pool->activeMask, memory_order_acquire) == 0U) {
         return NULL;
     }
     mutex_lock(&pool->lock);
-    void *result =
-        helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf, NULL, NULL);
+    void *result = helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf,
+                                           requirePreZeroed, NULL, NULL);
     mutex_unlock(&pool->lock);
     if (result != NULL) {
         atomic_fetch_add_explicit(&heap->mediumSuperRegionAllocs, 1ULL,
@@ -2939,14 +3019,15 @@ static void *helix_tryBumpInMediumPool(HelixHeap *heap,
 static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
                                          bool isLeaf,
                                          HelixReserveMode reserveMode,
-                                         bool countDirectOld,
+                                         bool countDirectOld, bool preZeroAll,
                                          bool allowUnmanagedZero) {
     if (!HelixHeap_IsMediumSuperEligibleSize(heap, alignedSize)) {
         return NULL;
     }
     HelixMediumSuperPool *pool =
         isLeaf ? &heap->activeMediumLeafPool : &heap->activeMediumPool;
-    void *fast = helix_tryBumpInMediumPool(heap, pool, alignedSize, isLeaf);
+    void *fast =
+        helix_tryBumpInMediumPool(heap, pool, alignedSize, isLeaf, preZeroAll);
     if (LIKELY(fast != NULL)) {
         if (countDirectOld) {
             atomic_fetch_add_explicit(&heap->directOldAllocBytes,
@@ -2957,7 +3038,7 @@ static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
     }
 
     HelixRegion *freshHead = helix_allocMediumSuperRegionMode(
-        heap, isLeaf, reserveMode, allowUnmanagedZero);
+        heap, isLeaf, reserveMode, preZeroAll, allowUnmanagedZero);
     if (freshHead == NULL) {
         return NULL;
     }
@@ -2972,16 +3053,29 @@ static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
     mutex_lock(&pool->lock);
     uint32_t emptyIdx = UINT32_MAX;
     uint32_t evictIdx = 0U;
-    result = helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf, &emptyIdx,
-                                     &evictIdx);
+    result = helix_bumpBestFitLocked(heap, pool, alignedSize, isLeaf,
+                                     preZeroAll, &emptyIdx, &evictIdx);
     if (result != NULL) {
         usedExisting = true;
     } else {
+        if (!preZeroAll) {
+            // Mark constituent regions dirty for future lazy-zeroing / decay
+            // now that this evacuation span is committed to `pool` (every
+            // copied object overwrites `[ptr, ptr + alignedSize)` via memcpy).
+            for (uint32_t k = 0U; k < HELIX_MEDIUM_SUPER_SPAN; k++) {
+                HelixRegion *rk = &heap->regions[freshId + k];
+                uintptr_t endK =
+                    HelixRegion_End(heap->heapBase, heap->regionShift, rk->id);
+                atomic_store_explicit(&rk->dirtyLimit, endK,
+                                      memory_order_release);
+            }
+        }
         uint32_t targetIdx = (emptyIdx != UINT32_MAX) ? emptyIdx : evictIdx;
         HelixMediumSuperSlot *slot = &pool->slots[targetIdx];
-        atomic_store_explicit(&slot->headId, freshId, memory_order_release);
+        slot->preZeroed = preZeroAll;
         slot->cursor = freshBase + alignedSize;
         slot->limit = freshLimit;
+        atomic_store_explicit(&slot->headId, freshId, memory_order_release);
         helixRaiseConstituentTops(heap, freshId, freshBase,
                                   freshBase + alignedSize);
         uint32_t curMask =
@@ -3010,14 +3104,16 @@ static void *helix_allocMediumObjectImpl(HelixHeap *heap, size_t alignedSize,
 void *helix_allocMediumObjectMode(HelixHeap *heap, size_t alignedSize,
                                   bool isLeaf, HelixReserveMode reserveMode) {
     return helix_allocMediumObjectImpl(heap, alignedSize, isLeaf, reserveMode,
-                                       reserveMode == HELIX_RESERVE_NONE, true);
+                                       reserveMode == HELIX_RESERVE_NONE, true,
+                                       true);
 }
 
 void *HelixHeap_AllocMediumCopy(HelixHeap *heap, size_t alignedSize,
                                 bool isLeaf, bool allowReserve) {
-    return helix_allocMediumObjectImpl(
-        heap, alignedSize, isLeaf,
-        allowReserve ? HELIX_RESERVE_GC : HELIX_RESERVE_NONE, false, false);
+    return helix_allocMediumObjectImpl(heap, alignedSize, isLeaf,
+                                       allowReserve ? HELIX_RESERVE_GC
+                                                    : HELIX_RESERVE_NONE,
+                                       false, false, false);
 }
 
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
@@ -3117,6 +3213,10 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
         (curDirty > base) ? HELIX_REGION_DECAY_DIRTY : HELIX_REGION_DECAY_CLEAN;
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
+    if (heap->oldPhase4YoungLimitOff != NULL) {
+        atomic_store_explicit(&heap->oldPhase4YoungLimitOff[regionId], 0U,
+                              memory_order_release);
+    }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);

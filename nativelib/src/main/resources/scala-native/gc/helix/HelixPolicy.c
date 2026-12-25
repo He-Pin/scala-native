@@ -301,20 +301,27 @@ void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
         estSurv = peakSurv;
     }
 
+    // Treat heaps within 25% of `maxRegions` (e.g. right after TryShrinkTail
+    // trims 3..200 tail regions below `maxRegions`) identically to fixed-cap
+    // heaps so Young CSet sizing never falls off a binary cliff from 0.50 down
+    // to 0.15 when virtual growth headroom is nearly exhausted.
+    bool nearMaxCap = (in->growableR == 0U) || ((uint64_t)in->growableR <
+                                                ((uint64_t)in->committed >> 2));
+
     double floorSurv;
     if (in->youngGcCount == 0ULL) {
         floorSurv = 0.55;
-    } else if (in->growableR == 0U && in->committed <= 512U &&
+    } else if (nearMaxCap && in->committed <= 512U &&
                in->maxPromotionAge <= 2U && in->youngGcCount >= 4ULL &&
                peakSurv < 0.25 && ewmaSurv < 0.15) {
         floorSurv = 0.20;
-    } else if (in->growableR == 0U && in->committed <= 512U &&
+    } else if (nearMaxCap && in->committed <= 512U &&
                in->maxPromotionAge <= 2U && in->youngGcCount >= 4ULL &&
                peakSurv < 0.35) {
         floorSurv = 0.35;
-    } else if (in->growableR == 0U && in->committed <= 2048U) {
+    } else if (nearMaxCap && in->committed <= 2048U) {
         floorSurv = 0.50;
-    } else if (in->growableR == 0U) {
+    } else if (nearMaxCap) {
         floorSurv = 0.30;
     } else {
         floorSurv = 0.15;
@@ -332,15 +339,16 @@ void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
                                   ? (totalFreeHeadroom - in->reserveR)
                                   : 0U;
     uint32_t gcShare =
-        (in->growableR == 0U)
-            ? (uint32_t)(((uint64_t)sharedHeadroom * 2ULL) / 3ULL)
-            : (sharedHeadroom >> 1);
+        nearMaxCap ? (uint32_t)(((uint64_t)sharedHeadroom * 2ULL) / 3ULL)
+                   : (sharedHeadroom >> 1);
     uint32_t toSpaceBudget = guaranteedToSpace + gcShare;
 
     uint32_t plabSlack = 0U;
-    if (in->growableR == 0U && toSpaceBudget >= 8U) {
+    if (nearMaxCap && toSpaceBudget >= 8U) {
         uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
-        uint64_t slack64 = (uint64_t)workers + 2ULL;
+        uint32_t ageSlack =
+            in->maxPromotionAge > 2U ? (in->maxPromotionAge - 2U) : 0U;
+        uint64_t slack64 = (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
         uint32_t maxSlack = toSpaceBudget >> 2;
         plabSlack = slack64 > (uint64_t)maxSlack ? maxSlack : (uint32_t)slack64;
     }
@@ -364,8 +372,7 @@ void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,
 
 uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
     const HelixYoungToSpaceReserveInput *in) {
-    if (in->growableR != 0U || in->toSpaceBudgetCap <= in->reserveR ||
-        in->csetCount == 0U) {
+    if (in->toSpaceBudgetCap <= in->reserveR || in->csetCount == 0U) {
         return 0U;
     }
     double ewmaSurvRes = (double)in->youngSurvivalPermille / 1000.0;
@@ -393,7 +400,24 @@ uint32_t HelixPolicy_ComputeYoungToSpaceReserve(
         ceilNeed++;
     }
     uint32_t workers = in->normalWorkers > 0U ? in->normalWorkers : 1U;
-    uint64_t neededReserve64 = ceilNeed + (uint64_t)workers + 2ULL;
+    uint32_t ageSlack =
+        in->maxPromotionAge > 2U ? (in->maxPromotionAge - 2U) : 0U;
+    uint64_t neededReserve64 =
+        ceilNeed + (uint64_t)workers + (uint64_t)ageSlack + 2ULL;
+
+    // On unconstrained dynamic heaps (e.g. 128M -> 4G), virtual growth headroom
+    // alone covers both worst-case To-Space evacuation and concurrent mutator
+    // allocations (`neededReserve64 + csetCount`), so return 0 to avoid
+    // triggering premature heap growth. Once `growableR` drops near the
+    // `maxRegions` ceiling (e.g. right after `TryShrinkTail` shrinks 3..200
+    // regions below `maxRegions`), engage `activeYoungToSpaceReserve` smoothly
+    // so concurrent mutators cannot burn through `freeNow + growableR` and
+    // force a Young Evacuation Abort + multi-ms `rescuePinnedCSetRegionsSTW`.
+    if (in->growableR > 0U &&
+        (uint64_t)in->growableR >= neededReserve64 + (uint64_t)in->csetCount) {
+        return 0U;
+    }
+
     if (neededReserve64 > (uint64_t)in->toSpaceBudgetCap) {
         neededReserve64 = (uint64_t)in->toSpaceBudgetCap;
     }

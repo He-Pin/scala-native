@@ -189,11 +189,19 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
         }
     } else {
         // Co-running Young + Old GC: if an Old concurrent mark is active
-        // and we traverse a reference to ANY non-CSet pre-TAMS object (Old,
-        // Humongous, OR pinned/overflow Young/Survivor), mark it live so
-        // OldMark cannot miss a pre-TAMS pinned Young object (or its Old
-        // children) reached through a newly evacuated post-TAMS copy.
-        if (UNLIKELY(ctx->oldMarkingActive)) {
+        // and we are scanning a newly evacuated post-TAMS To-Space copy
+        // (`ctx->fromEvacuatedCopy == true`, which OldMark skips as
+        // allocate-black), mark any non-CSet pre-TAMS target (Old, Humongous,
+        // or pinned/overflow Young/Survivor) live so OldMark cannot miss a
+        // pre-TAMS object reached exclusively through a moved copy.
+        // CRITICAL: Restrict strictly to `ctx->fromEvacuatedCopy`! In Step 1
+        // (`fromEvacuatedCopy == false`), `oldLiveBitmapValid == false` causes
+        // card sweeps to visit un-swept dead corpses in Old and pinned Young
+        // regions; marking their targets would resurrect dead subgraphs into
+        // `liveBitmap` (including corpses holding stale recycled addresses),
+        // whereas live non-CSet parents are already traced directly by OldMark
+        // + Yuasa SATB.
+        if (UNLIKELY(ctx->oldMarkingActive && ctx->fromEvacuatedCopy)) {
             HelixRegion *targetR = &heap->regions[targetRegionId];
             HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
                 &targetR->state, memory_order_relaxed);
@@ -633,31 +641,18 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
             }
         }
 
-        // Adaptive ForkJoin Claim inside active scannable region `rIdx`:
-        // Scale claim width smoothly with committed card span and cap at
-        // half a region on small/medium heaps so Worker 0 never hoards an
-        // entire 256 KB region before sibling helpers start, while cutting
-        // cursor CAS traffic up to 4x on multi-GB heaps.
+        // Fine Gear claim inside active scannable region `rIdx`:
+        // Always claim 64 cards (32 KiB, 64B cache-line aligned) per cursor
+        // advance so concentrated 32-bit compressed Object[] arrays (e.g.
+        // 16k-entry session tables spanning 64 KiB = 128 cards -> 33+ MiB of
+        // Young ByteArray targets) fan out across sibling cores at t = 0
+        // instead of landing both halves inside a single 256-card claim.
         _Static_assert(HELIX_CARD_FINE_BATCH == 64U,
                        "ForkJoin Young card quanta assume 64-card Fine Gear");
         _Static_assert(
             (HELIX_CARD_CSET_CLEAR_BATCH & 63U) == 0U,
             "CSet clear batch must preserve 64-card cursor alignment");
         size_t maxClaim = fineBatch;
-        if (useForkJoin) {
-            if (heap->regionSize >= ((size_t)4U << 20)) {
-                maxClaim = (size_t)256U;
-            } else if (heap->regionSize >= ((size_t)1U << 20)) {
-                maxClaim = (size_t)128U;
-            }
-            if (cardsPerRegion >= 2U * fineBatch &&
-                maxClaim > (cardsPerRegion >> 1)) {
-                maxClaim = cardsPerRegion >> 1;
-            }
-            if (maxClaim < fineBatch) {
-                maxClaim = fineBatch;
-            }
-        }
         size_t claimEnd = cur + maxClaim;
         if (claimEnd > activeEnd)
             claimEnd = activeEnd;
@@ -2208,9 +2203,22 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                         // Clear Young cycle pin immediately before tenuring to
                         // OLD (which clears this region from
                         // youngRegionBitmap).
+                        // CRITICAL: Preserve any existing `r->tams > base` from
+                        // a prior Full-STW or Old Mark! (`r->tams` is strictly
+                        // pure Mark-Epoch TAMS, decoupled from Phase 4's
+                        // `oldPhase4YoungLimitOff`.) Overwriting `r->tams =
+                        // base` while `oldLiveBitmapValid == true` would
+                        // reclassify dead pre-TAMS corpses (`liveBitmap == 0`)
+                        // as post-TAMS allocate-black, allowing subsequent
+                        // Young card scans to chase stale pointers into freed
+                        // or reused regions.
                         HelixRegion_ClearCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
-                        atomic_store_explicit(&r->tams, base,
-                                              memory_order_release);
+                        uintptr_t curTams = atomic_load_explicit(
+                            &r->tams, memory_order_acquire);
+                        if (curTams < base) {
+                            atomic_store_explicit(&r->tams, base,
+                                                  memory_order_release);
+                        }
                         atomic_store_explicit(&r->state, HELIX_REGION_OLD,
                                               memory_order_release);
                         helixUpdateRegionBitmaps(
@@ -2324,6 +2332,11 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_thread_fence(memory_order_seq_cst);
     uint64_t iyT4 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
+
+    // -------------------------------------------------------------------------
+    // Concurrent Single-Phase Mark-and-Copy & Reference Updating
+    // -------------------------------------------------------------------------
+    bool switchedYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (UNLIKELY(dbgTiming &&
                  (iyT4 - iyT0) >=
                      (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
@@ -2345,11 +2358,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 heap->specialObjectCount);
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Concurrent Single-Phase Mark-and-Copy & Reference Updating
-    // -------------------------------------------------------------------------
-    bool switchedYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
     HelixArraySliceQueue_Clear(&heap->youngEvacArraySliceQueue);
     HelixAssist_OpenYoung(heap);
     HelixHeap_RunYoungEvacTask(heap, snapshotCards, csetCount,
@@ -2392,7 +2400,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // `taskDispatchLock` and may overlap with Old Phase 3 worker 0.
     do {
         helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
-    } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue));
+    } while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue) ||
+             HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) > 0U);
     uint64_t fyT1 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     // If any armed Young CSet region became emergency-pinned (OOM) or
@@ -2418,6 +2427,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     uint64_t fyT4 = dbgTiming ? Time_current_nanos() : 0ULL;
 
+    uint64_t ryT0 = 0ULL;
     bool concurrentYoungWeak =
         (HelixWorkQueue_ChunkCount(&heap->youngWeakRefQueue) > 1U) ||
         HelixWorkQueue_CountAtLeast(&heap->youngWeakRefQueue, 64U);
@@ -2437,6 +2447,28 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         HelixSynchronizer_Release(callerIsMutator);
 
         bool switchedWeak = helix_enterUnmanagedForGcWork(callerIsMutator);
+        if (UNLIKELY(dbgTiming &&
+                     (fyT4 - fyT0) >=
+                         (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+            if (diagThreshY > 0ULL) {
+                fprintf(
+                    stderr,
+                    "[HELIX_DIAG_FY] total=%.3fms evac=%.3fms "
+                    "rescue=%.3fms weak=%.3fms coOld=%.3fms "
+                    "reclaim=0.000ms coRun=%d concWeak=1\n",
+                    (double)(fyT4 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
+                    (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
+                    (double)(fyT4 - fyT3) / 1e6, (int)coRunningOldMark);
+            } else {
+                GC_LOG_DEBUG(
+                    "Helix Finish-Young STW slow (%.3fms, concWeak=1): "
+                    "evac=%.3fms rescue=%.3fms weak=%.3fms coOld=%.3fms "
+                    "coRun=%d",
+                    (double)(fyT4 - fyT0) / 1e6, (double)(fyT1 - fyT0) / 1e6,
+                    (double)(fyT2 - fyT1) / 1e6, (double)(fyT3 - fyT2) / 1e6,
+                    (double)(fyT4 - fyT3) / 1e6, (int)coRunningOldMark);
+            }
+        }
         HelixHeap_RunYoungWeakProcTask(heap);
         helix_leaveUnmanagedForGcWork(switchedWeak);
 
@@ -2444,10 +2476,13 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         // residual Window-B Young work items produced during concurrent weak
         // processing, and free unpinned Young CSet regions.
         HelixSynchronizer_AcquireBlocking(callerIsMutator);
+        ryT0 = dbgTiming ? Time_current_nanos() : 0ULL;
         atomic_fetch_and_explicit(
             (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
             (uint8_t)~HELIX_WEAK_PROC_YOUNG, memory_order_release);
-        while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue)) {
+        while (!HelixWorkQueue_IsEmpty(&heap->youngWorkQueue) ||
+               HelixArraySliceQueue_Count(&heap->youngEvacArraySliceQueue) >
+                   0U) {
             helix_workerYoungEvac(heap, HELIX_WORKER_ID_FALLBACK);
         }
         if (coRunningOldMark) {
@@ -2759,6 +2794,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     atomic_store_explicit(&heap->lastAnyGcEndNs, nowNs, memory_order_release);
     uint64_t fyT5 = dbgTiming ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
+
+    bool switchedPostYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (UNLIKELY(dbgTiming && !concurrentYoungWeak &&
                  (fyT5 - fyT0) >=
                      (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
@@ -2781,9 +2818,23 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 (double)(fyT4 - fyT3) / 1e6, (double)(fyT5 - fyT4) / 1e6,
                 (int)coRunningOldMark);
         }
+    } else if (UNLIKELY(dbgTiming && concurrentYoungWeak && ryT0 > 0ULL &&
+                        fyT5 >= ryT0 &&
+                        (fyT5 - ryT0) >=
+                            (diagThreshY > 0ULL ? diagThreshY : 500000ULL))) {
+        if (diagThreshY > 0ULL) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_RY] total=%.3fms coRun=%d emPin=%u "
+                    "reclaimed=%u scrub=%u\n",
+                    (double)(fyT5 - ryT0) / 1e6, (int)coRunningOldMark,
+                    emergencyPinnedYoung, reclaimed, scrubCount);
+        } else {
+            GC_LOG_DEBUG("Helix Reclaim-Young STW slow (%.3fms): coRun=%d "
+                         "emPin=%u reclaimed=%u scrub=%u",
+                         (double)(fyT5 - ryT0) / 1e6, (int)coRunningOldMark,
+                         emergencyPinnedYoung, reclaimed, scrubCount);
+        }
     }
-
-    bool switchedPostYoung = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (deferredYoungReclaim > 0U) {
         HelixHeap_FinishDeferredReclaim(heap, heap->youngReclaimIds,
                                         deferredYoungReclaim, oldActiveNow);
