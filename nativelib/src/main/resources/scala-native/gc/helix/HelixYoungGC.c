@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollectorInternal.h"
 #include "HelixAssist.h"
@@ -453,7 +453,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     const size_t totalCards = heap->youngCardLimit;
     const size_t fineBatch = HELIX_CARD_FINE_BATCH;
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
-    const bool useForkJoin = (isParallel && HelixFj_SlotIndex(workerId) >= 0);
+    const bool useForkJoin = (isParallel && HelixFj_SlotIndex(workerId) >= 0 &&
+                              cardsPerRegion >= fineBatch);
     const uint8_t fjDomain =
         useForkJoin ? HelixFj_RegisterWorkerDomain(&heap->fjPool, workerId)
                     : 0U;
@@ -2879,9 +2880,13 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
     size_t explicitMaxYoung =
         HelixMemoryControl_ExplicitMaxYoungBytes(&heap->memCtrl);
     uint32_t maxYoungCapR = 0U;
-    if (explicitMaxYoung > 0U ||
+    bool largeAutoNurseryCap = false;
+#if UINTPTR_MAX == UINT64_MAX
+    largeAutoNurseryCap =
         (!heap->maxYoungRatioExplicit &&
-         (uint64_t)heap->heapMaxBytes >= ((uint64_t)4ULL << 30))) {
+         (uint64_t)heap->heapMaxBytes >= ((uint64_t)4ULL << 30));
+#endif
+    if (explicitMaxYoung > 0U || largeAutoNurseryCap) {
         maxYoungCapR = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
             heap->heapMaxBytes, heap->regionSize, heap->regionShift,
             explicitMaxYoung,
@@ -2960,4 +2965,4 @@ void helix_servicePendingYoungDuringOld(HelixHeap *heap, bool callerIsMutator) {
     }
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

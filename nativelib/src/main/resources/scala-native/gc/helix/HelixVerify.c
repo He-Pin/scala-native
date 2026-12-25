@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixVerify.h"
 #include "HelixCollectorInternal.h"
@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 #include <sys/mman.h>
 #endif
 
@@ -124,7 +124,11 @@ void HelixVerify_SetRaceJitter(HelixHeap *heap, bool enabled) {
 
 static void verifyProtectRegion(const HelixHeap *heap, uint32_t regionId,
                                 bool protNone) {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsPageRelease) {
+        return;
+    }
     uintptr_t base =
         HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
     int prot = protNone ? PROT_NONE : (PROT_READ | PROT_WRITE);
@@ -1775,4 +1779,4 @@ void HelixVerify_PrintRttiHistogramSTW(HelixHeap *heap, const char *phaseName) {
     free(tbl.entries);
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

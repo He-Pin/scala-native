@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollectorInternal.h"
 #include "stackOverflowGuards.h"
@@ -1490,6 +1490,40 @@ static INLINE void processBuildRSetCard(HelixHeap *heap, size_t c,
     }
 }
 
+static INLINE void processBuildRSetCardRange(HelixHeap *heap, size_t cStart,
+                                             size_t cEnd, uint32_t srcRegion,
+                                             uint32_t committed,
+                                             uintptr_t scanLimit,
+                                             uint64_t *outCardsScanned) {
+    if (cStart >= cEnd) {
+        return;
+    }
+    *outCardsScanned += (uint64_t)(cEnd - cStart);
+
+    // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 16 cards
+    // (full 64B cache line = 8 KiB heap) per iteration in NEON/AVX2/SSE2 SIMD,
+    // skipping clean lines in ~5 cycles and visiting only non-zero CRDT lanes.
+    size_t c = cStart;
+    for (; c + 16U <= cEnd; c += 16U) {
+        uint32_t nzMask = HelixSimd_CrdtNonZeroMask16(&heap->crdt.entries[c]);
+        while (nzMask != 0U) {
+            unsigned lane = HelixSwar_Ctz32(nzMask);
+            nzMask = HelixSwar_ClearLowestBit32(nzMask);
+            uint32_t entry =
+                HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
+            processBuildRSetCard(heap, c + (size_t)lane, srcRegion, committed,
+                                 scanLimit, entry);
+        }
+    }
+    for (; c < cEnd; c++) {
+        uint32_t entry = HelixCRDT_LoadRelaxed(&heap->crdt, c);
+        if (entry != 0U) {
+            processBuildRSetCard(heap, c, srcRegion, committed, scanLimit,
+                                 entry);
+        }
+    }
+}
+
 static INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
                                            uint32_t cardsPerRegionShift,
                                            size_t totalCards,
@@ -1539,33 +1573,8 @@ static INLINE void processBuildRSetQuantum(HelixHeap *heap, uint32_t q,
     if (cEnd > activeEnd) {
         cEnd = activeEnd;
     }
-    if (cStart >= cEnd) {
-        return;
-    }
-    *outCardsScanned += (uint64_t)(cEnd - cStart);
-
-    // Phase 3 CRDT is strictly read-only after Final-Mark STW: test 16 cards
-    // (full 64B cache line = 8 KiB heap) per iteration in NEON/AVX2/SSE2 SIMD,
-    // skipping clean lines in ~5 cycles and visiting only non-zero CRDT lanes.
-    size_t c = cStart;
-    for (; c + 16U <= cEnd; c += 16U) {
-        uint32_t nzMask = HelixSimd_CrdtNonZeroMask16(&heap->crdt.entries[c]);
-        while (nzMask != 0U) {
-            unsigned lane = HelixSwar_Ctz32(nzMask);
-            nzMask = HelixSwar_ClearLowestBit32(nzMask);
-            uint32_t entry =
-                HelixCRDT_LoadRelaxed(&heap->crdt, c + (size_t)lane);
-            processBuildRSetCard(heap, c + (size_t)lane, srcRegion, committed,
-                                 scanLimit, entry);
-        }
-    }
-    for (; c < cEnd; c++) {
-        uint32_t entry = HelixCRDT_LoadRelaxed(&heap->crdt, c);
-        if (entry != 0U) {
-            processBuildRSetCard(heap, c, srcRegion, committed, scanLimit,
-                                 entry);
-        }
-    }
+    processBuildRSetCardRange(heap, cStart, cEnd, srcRegion, committed,
+                              scanLimit, outCardsScanned);
 }
 
 void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
@@ -1575,6 +1584,7 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
     const bool useForkJoin =
         (HelixFj_SlotIndex(workerId) >= 0 &&
+         cardsPerRegion >= HELIX_CARD_FINE_BATCH &&
          atomic_load_explicit(&heap->taskHasHelpers, memory_order_acquire));
     const uint8_t fjDomain =
         useForkJoin ? HelixFj_RegisterWorkerDomain(&heap->fjPool, workerId)
@@ -1718,6 +1728,17 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
             continue;
         }
 
+        if (UNLIKELY(cardsPerRegion < HELIX_CARD_FINE_BATCH)) {
+            // `claimEnd` was clamped to `activeEnd <= regionEndCard` above, so
+            // `[cur, claimEnd)` lies strictly inside the single verified active
+            // non-LEAF region `srcRegion` even on 16 KiB (32-card) regions.
+            assert(cur < claimEnd && claimEnd <= activeEnd &&
+                   (((claimEnd - 1U) >> cardsPerRegionShift) == srcRegion));
+            processBuildRSetCardRange(heap, cur, claimEnd, srcRegion, committed,
+                                      scanLimit, &localCardsScanned);
+            continue;
+        }
+
         assert((cur & 63U) == 0U);
         uint32_t qStart = (uint32_t)(cur >> 6);
         uint32_t qEnd =
@@ -1742,4 +1763,4 @@ void helix_workerOldBuildRSet(HelixHeap *heap, int workerId) {
                                   localCasRetries);
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

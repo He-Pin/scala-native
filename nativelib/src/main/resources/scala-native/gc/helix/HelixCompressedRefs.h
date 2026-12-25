@@ -2,7 +2,7 @@
 #define HELIX_COMPRESSED_REFS_H
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -25,6 +25,7 @@ NOINLINE void *scalanative_GC_helix_decompress_offheap(uint32_t enc);
 // =============================================================================
 // Compressed / Wide Managed Reference Slot Accessors
 // =============================================================================
+#if UINTPTR_MAX == UINT64_MAX
 static inline bool HelixCompressed_IsHeapEnc(uint32_t enc) {
     return (enc - HELIX_COMPRESSED_HEAP_MIN_ENC) <
            (HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC);
@@ -69,6 +70,7 @@ static inline uint32_t HelixCompressed_Encode(uintptr_t addr) {
     }
     return scalanative_GC_helix_compress_offheap((void *)addr);
 }
+#endif // UINTPTR_MAX == UINT64_MAX
 
 static inline size_t HelixSlot_Size(bool isWide) {
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
@@ -132,6 +134,6 @@ static inline bool HelixSlot_CasStrong(void *slot, bool isWide,
 #endif
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)
 
 #endif // HELIX_COMPRESSED_REFS_H

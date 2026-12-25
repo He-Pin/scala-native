@@ -11,6 +11,7 @@
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wattributes"
 #endif
 #include "immix_commix/RegistersCapture.h"
 #if defined(__clang__) || defined(__GNUC__)

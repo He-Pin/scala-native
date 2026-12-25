@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollectorInternal.h"
 #include "HelixVerify.h"
@@ -295,12 +295,14 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
     _Static_assert((HELIX_ALLOC_ALIGNMENT & 7U) == 0U,
                    "Helix object sizes must be multiples of 8 bytes");
     if (size > sizeof(uintptr_t)) {
-        if (LIKELY(size <= 64U && (size & 7U) == 0U)) {
-            // Strict-aliasing-safe inline 8-byte copy loop for small objects
+        if (LIKELY(size <= 64U && (size & (sizeof(uintptr_t) - 1U)) == 0U)) {
+            // Strict-aliasing-safe inline word copy loop for small objects
             // (<= 64B, >90% of Scala objects) avoids memcpy PLT/branch
-            // overhead.
-            for (size_t off = sizeof(uintptr_t); off < size; off += 8U) {
-                uint64_t w;
+            // overhead while staying exact across both 32-bit (4B) and 64-bit
+            // (8B) word sizes.
+            for (size_t off = sizeof(uintptr_t); off < size;
+                 off += sizeof(uintptr_t)) {
+                uintptr_t w;
                 HELIX_SWAR_MEMCPY(&w, (const uint8_t *)obj + off, sizeof(w));
                 HELIX_SWAR_MEMCPY((uint8_t *)copy + off, &w, sizeof(w));
             }
@@ -1779,4 +1781,4 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
     }
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

@@ -121,6 +121,11 @@ size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count);
 uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
                                                 uint32_t maxRegions);
 
+uint32_t HelixPolicy_ChooseRegionShiftEx(size_t minHeapBytes,
+                                         size_t maxHeapBytes,
+                                         size_t configuredRegionSize,
+                                         bool allowMicroRegions);
+
 uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
                                        size_t configuredRegionSize);
 

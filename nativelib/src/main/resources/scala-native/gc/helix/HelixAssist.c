@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixAssist.h"
 #include "HelixCollectorInternal.h"
@@ -325,7 +325,9 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
         atomic_load_explicit(&heap->currentOldGroup, memory_order_acquire);
     if (gIdx >= 0 && (uint32_t)gIdx < heap->groupPlan.groupCount) {
         HelixGroup *group = &heap->groupPlan.groups[gIdx];
-        size_t chunksPerRegion = heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT;
+        uint32_t chunkShift = HelixHeap_OldEvacChunkShift(heap);
+        size_t chunkSize = (size_t)1U << chunkShift;
+        size_t chunksPerRegion = heap->regionSize >> chunkShift;
         size_t totalChunks = (size_t)group->count * chunksPerRegion;
         // Never stall a Managed mutator's TTSP on a multi-MB medium-object
         // `memcpy` inside a 4x Medium Super-Region (`regionSize >= 1 MiB`):
@@ -364,10 +366,9 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
                     HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
                 uintptr_t top =
                     atomic_load_explicit(&r->top, memory_order_acquire);
-                uintptr_t chunkStart =
-                    base + (chunkInReg << HELIX_OLD_EVAC_CHUNK_SHIFT);
+                uintptr_t chunkStart = base + (chunkInReg << chunkShift);
                 if (chunkStart < top) {
-                    uintptr_t chunkEnd = chunkStart + HELIX_OLD_EVAC_CHUNK_SIZE;
+                    uintptr_t chunkEnd = chunkStart + chunkSize;
                     if (chunkEnd > top)
                         chunkEnd = top;
                     uintptr_t tams =
@@ -591,4 +592,4 @@ uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs) {
     return slices;
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

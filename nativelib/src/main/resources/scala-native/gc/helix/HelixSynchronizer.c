@@ -18,7 +18,7 @@
 #endif
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixSynchronizer.h"
 #include "HelixMutator.h"
@@ -35,7 +35,28 @@
 #include <errno.h>
 #if defined(__linux__)
 #include <limits.h>
+#if defined(__has_include)
+#if __has_include(<linux/futex.h>)
 #include <linux/futex.h>
+#endif
+#else
+#include <linux/futex.h>
+#endif
+#ifndef FUTEX_WAIT
+#define FUTEX_WAIT 0
+#endif
+#ifndef FUTEX_WAKE
+#define FUTEX_WAKE 1
+#endif
+#ifndef FUTEX_PRIVATE_FLAG
+#define FUTEX_PRIVATE_FLAG 128
+#endif
+#ifndef FUTEX_WAIT_PRIVATE
+#define FUTEX_WAIT_PRIVATE (FUTEX_WAIT | FUTEX_PRIVATE_FLAG)
+#endif
+#ifndef FUTEX_WAKE_PRIVATE
+#define FUTEX_WAKE_PRIVATE (FUTEX_WAKE | FUTEX_PRIVATE_FLAG)
+#endif
 #include <sys/syscall.h>
 #elif defined(__APPLE__) && defined(__has_include)
 #if __has_include(<os/os_sync_wait_on_address.h>)
@@ -66,6 +87,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Async-signal-safety iron law on BOTH 64-bit and 32-bit multithreaded targets:
+// every atomic flag, futex word, and pointer read/written inside POSIX signal
+// safepoint handlers (`HelixSafepointTrapHandler`, `Synchronizer_yield`,
+// `HelixMutatorThread_SwitchState/Admit`, `afterForkChild`) MUST be hardware
+// lock-free (never backed by libatomic spinlocks that deadlock signal
+// handlers).
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
+               "Helix safepoint boolean atomics must be always lock-free");
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2,
+               "Helix 32-bit futex/lifecycle atomics must be always lock-free");
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2,
+               "Helix stackTop/pointer atomics must be always lock-free");
+#endif
 
 #if !defined(_WIN32)
 bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code) {
@@ -177,7 +213,9 @@ static HelixStwRecord
 static size_t helixStwBufCount HELIX_GUARDED_BY(synchronizerLock) = 0;
 static bool helixCurStwRecording HELIX_GUARDED_BY(synchronizerLock) = false;
 static uint64_t helixCurStwStartNs HELIX_GUARDED_BY(synchronizerLock) = 0;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static uint64_t helixCurStwStoppedNs HELIX_GUARDED_BY(synchronizerLock) = 0;
+#endif
 static uint64_t helixDiagSlowStwNs = 0ULL;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static atomic_uint_fast64_t helixTraceNextSid = 1ULL;
@@ -540,9 +578,15 @@ helixSignalFatal(int sig, siginfo_t *info, void *context, const void *mutator,
 #if defined(__linux__) && defined(__x86_64__)
         pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__linux__) && defined(__i386__)
+        pc = (uintptr_t)uc->uc_mcontext.gregs[REG_EIP];
+        sp = (uintptr_t)uc->uc_mcontext.gregs[REG_ESP];
 #elif defined(__linux__) && defined(__aarch64__)
         pc = (uintptr_t)uc->uc_mcontext.pc;
         sp = (uintptr_t)uc->uc_mcontext.sp;
+#elif defined(__linux__) && defined(__arm__)
+        pc = (uintptr_t)uc->uc_mcontext.arm_pc;
+        sp = (uintptr_t)uc->uc_mcontext.arm_sp;
 #elif defined(__APPLE__) && defined(__x86_64__)
         pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
         sp = (uintptr_t)uc->uc_mcontext->__ss.__rsp;
@@ -1596,6 +1640,7 @@ void HelixSynchronizer_Init(void) {
 
 NOINLINE void Synchronizer_yield(void) {}
 void HelixSynchronizer_NotifyMutatorSafepoint(void) {}
+void HelixSynchronizer_YieldForPendingStw(void) {}
 
 bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_lock(&synchronizerLock);
@@ -1603,7 +1648,6 @@ bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
                                       memory_order_acquire))) {
         helixCurStwRecording = true;
         helixCurStwStartNs = Time_current_nanos();
-        helixCurStwStoppedNs = helixCurStwStartNs;
     } else {
         helixCurStwRecording = false;
     }
@@ -1621,7 +1665,6 @@ void HelixSynchronizer_AcquireBlocking(bool callerIsMutator)
                                       memory_order_acquire))) {
         helixCurStwRecording = true;
         helixCurStwStartNs = Time_current_nanos();
-        helixCurStwStoppedNs = helixCurStwStartNs;
     } else {
         helixCurStwRecording = false;
     }

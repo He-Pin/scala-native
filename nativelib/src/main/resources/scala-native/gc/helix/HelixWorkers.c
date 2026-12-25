@@ -3,7 +3,7 @@
 #endif
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollector.h"
 #include "HelixHeap.h"
@@ -20,17 +20,17 @@
 #include <signal.h>
 #include <unistd.h>
 #endif
-#ifdef __linux__
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
 #include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
 #include <pthread/qos.h>
 #include <sys/sysctl.h>
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
 static cpu_set_t helixStartupAffinity;
 static bool helixHasStartupAffinity = false;
 static cpu_set_t helixPerfCpuMask;
@@ -209,6 +209,7 @@ static int helixDetectLinuxPerfCores(int logicalProcs) {
 }
 #endif
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static int getProcessorCount(void) {
 #ifdef _WIN32
     SYSTEM_INFO sysinfo;
@@ -285,11 +286,13 @@ static void setupInternalGCThread(const HelixHeap *heap,
     (void)preferPerfCluster;
 #endif
 }
+#endif // SCALANATIVE_MULTITHREADING_ENABLED
 
 int HelixHeap_ComputeDefaultNormalThreads(int nprocs) {
     return HelixPlatform_ComputeBaseNormalThreads(nprocs);
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static int getPerformanceCoreCount(int logicalProcs) {
 #ifdef __APPLE__
     uint32_t perfCpus = 0U;
@@ -304,6 +307,7 @@ static int getPerformanceCoreCount(int logicalProcs) {
 #endif
     return logicalProcs;
 }
+#endif // SCALANATIVE_MULTITHREADING_ENABLED
 
 int HelixHeap_ComputeNormalThreadsForTopology(int nprocs, int perfProcs,
                                               bool isEco) {
@@ -368,6 +372,7 @@ void HelixHeap_EnsureThreadCountsResolved(HelixHeap *heap) {
 #define HELIX_WORKER_SPIN_PARK_MAX_ITERS 65536U
 #define HELIX_STW_JOIN_SPIN_MAX_ITERS 65536U
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
     HelixWorkerSlot *slot = (HelixWorkerSlot *)rawArg;
     HelixHeap *heap = slot->heap;
@@ -471,6 +476,7 @@ static ThreadRoutineReturnType WINAPI helixWorkerLoop(void *rawArg) {
     }
     return (ThreadRoutineReturnType)0;
 }
+#endif // SCALANATIVE_MULTITHREADING_ENABLED
 
 static void ensureBgWorkers(HelixHeap *heap, int targetBgHelpers) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -556,6 +562,7 @@ void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads) {
 #endif
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static bool HelixHeap_EnsureOldBgCoordinator(HelixHeap *heap);
 
 static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
@@ -791,6 +798,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
     }
     return (ThreadRoutineReturnType)0;
 }
+#endif // SCALANATIVE_MULTITHREADING_ENABLED
 
 void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs) {
     if (intervalNs > 0ULL) {
@@ -1992,7 +2000,7 @@ static bool tryLockDispatchForYoung(HelixHeap *heap) {
             return mutex_tryLock(&heap->taskDispatchLock);
         }
         if ((spin & 31U) == 31U) {
-            if (Time_current_nanos() >= deadlineNs) {
+            if ((uint64_t)Time_current_nanos() >= deadlineNs) {
                 return false;
             }
             // Safepoint-friendly wait outside all locks so a Managed mutator
@@ -2098,4 +2106,4 @@ void HelixHeap_RunYoungWeakProcTask(HelixHeap *heap) {
     }
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

@@ -2,7 +2,7 @@
 #define HELIX_COLLECTOR_INTERNAL_H
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
@@ -864,5 +864,5 @@ HELIX_INTERNAL bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                          uint64_t expectedFullGcCount,
                                          bool deduplicateStall);
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)
 #endif // HELIX_COLLECTOR_INTERNAL_H

@@ -777,6 +777,7 @@ object GarbageCollectorConfig {
     )
 
     private val minHelixRegionSize = MemorySize.kb(128)
+    private val minHelix32BitRegionSize = MemorySize.kb(16)
     private val maxHelixRegionSize = MemorySize.mb(128)
 
     val regionSize = new Setting[MemorySize](
@@ -792,10 +793,13 @@ object GarbageCollectorConfig {
       encode = encodeSize,
       validate = (size, ctx) => {
         val bytes = size.bytes
+        val minSize =
+          if (ctx.is32BitPlatform) minHelix32BitRegionSize
+          else minHelixRegionSize
         val bounds =
-          if (size < minHelixRegionSize || size > maxHelixRegionSize)
+          if (size < minSize || size > maxHelixRegionSize)
             Seq(
-              s"of $size must be between $minHelixRegionSize and $maxHelixRegionSize"
+              s"of $size must be between $minSize and $maxHelixRegionSize"
             )
           else if ((bytes & (bytes - 1L)) != 0L)
             Seq(s"of $size must be a power of 2")

@@ -59,7 +59,7 @@
 //   ONLY on POSIX aarch64 so .bc and .c agree on standard C ABI on x86_64
 //   across Clang 15-22.
 #if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
-    (__clang_major__ >= 17) &&                                                 \
+    (__clang_major__ >= 17) && (UINTPTR_MAX == UINT64_MAX) &&                  \
     (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 #define HELIX_BARRIER_SLOW_PATH __attribute__((preserve_most, cold))
 #else
@@ -67,7 +67,7 @@
 #endif
 
 #if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
-    (__clang_major__ >= 17) &&                                                 \
+    (__clang_major__ >= 17) && (UINTPTR_MAX == UINT64_MAX) &&                  \
     (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 #define HELIX_ALLOC_SLOW_PATH __attribute__((preserve_most, cold))
 #else
@@ -75,10 +75,16 @@
 #endif
 
 #if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
-    (__clang_major__ >= 17) && defined(__aarch64__) && !defined(_WIN32)
+    (__clang_major__ >= 17) && (UINTPTR_MAX == UINT64_MAX) &&                  \
+    defined(__aarch64__) && !defined(_WIN32)
 #define HELIX_LVB_SLOW_PATH __attribute__((preserve_most, cold))
 #else
 #define HELIX_LVB_SLOW_PATH __attribute__((cold))
+#endif
+
+#if defined(SCALANATIVE_HELIX_COMPRESSED_REFS) && (UINTPTR_MAX != UINT64_MAX)
+#error                                                                         \
+    "SCALANATIVE_HELIX_COMPRESSED_REFS is only supported on 64-bit targets (32-bit targets already use native 4-byte references)"
 #endif
 
 // 32-bit Compressed Object References (`SCALANATIVE_HELIX_COMPRESSED_REFS`,
@@ -104,10 +110,10 @@
 #define HELIX_COMPRESSED_STATIC_TAG ((uint32_t)0xF8000000U)
 #define HELIX_COMPRESSED_OFFHEAP_TAG ((uint32_t)0xFFF00000U)
 #define HELIX_COMPRESSED_MAX_HEAP_BYTES                                        \
-    ((size_t)(HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC)     \
+    ((uint64_t)(HELIX_COMPRESSED_STATIC_TAG - HELIX_COMPRESSED_HEAP_MIN_ENC)   \
      << HELIX_COMPRESSED_SHIFT)
 #define HELIX_COMPRESSED_MAX_STATIC_BYTES                                      \
-    ((size_t)(HELIX_COMPRESSED_OFFHEAP_TAG - HELIX_COMPRESSED_STATIC_TAG)      \
+    ((uint64_t)(HELIX_COMPRESSED_OFFHEAP_TAG - HELIX_COMPRESSED_STATIC_TAG)    \
      << HELIX_COMPRESSED_SHIFT)
 #define HELIX_COMPRESSED_OFFHEAP_MAX_SLOTS                                     \
     ((size_t)(0x100000000ULL - (uint64_t)HELIX_COMPRESSED_OFFHEAP_TAG))
@@ -156,8 +162,8 @@ typedef _Atomic(uintptr_t) HelixAtomicRef_t;
 // - Non-compact header stores an 8-byte aligned Rtti* (low 3 bits = 000).
 // Tag 11 (0x3) is unused in every header mode and 8-byte aligned copies have
 // low 3 bits = 0.
-#define HELIX_FORWARDING_TAG ((uintptr_t)0x3ULL)
-#define HELIX_FORWARDING_MASK (~((uintptr_t)0x3ULL))
+#define HELIX_FORWARDING_TAG ((uintptr_t)0x3U)
+#define HELIX_FORWARDING_MASK (~((uintptr_t)0x3U))
 
 // Dual-domain evacActive bitmask (stored in HelixBarrierState.evacActive;
 // Lower.scala & C fast paths check `evacActive != 0` with zero ABI change).
@@ -308,14 +314,25 @@ _Static_assert(
 // 16 MB), >= 32 MB heaps keep >= 256 KB via `HelixHeap_ChooseRegionShift`, and
 // 128 MB maximum supports multi-terabyte heaps (exact 16-bit CRDT up to 8 TB
 // and graceful overflow beyond) while keeping region loops bounded.
-#define HELIX_MIN_REGION_SHIFT 17U          // 128 KB
-#define HELIX_MAX_REGION_SHIFT 27U          // 128 MB
-#define HELIX_TARGET_REGION_COUNT_SHIFT 11U // 2,048 target regions
-#define HELIX_MIN_INITIAL_REGIONS_SHIFT 6U  // >= 64 initial regions (>= 8 MB)
+#define HELIX_MICRO_REGION_SHIFT 14U        // 16 KB (32-bit / No-MMU / MCU)
+#define HELIX_STANDARD_MIN_REGION_SHIFT 17U // 128 KB (64-bit standard floor)
+#if (UINTPTR_MAX == UINT32_MAX) || defined(SCALANATIVE_GC_HELIX_NO_MMU) ||     \
+    defined(SCALANATIVE_GC_HELIX_EMBEDDED) || defined(TARGET_PLAYDATE)
+#define HELIX_MIN_REGION_SHIFT HELIX_MICRO_REGION_SHIFT
+#define HELIX_MIN_HEAP_SIZE ((size_t)1 * 1024 * 1024)
+#define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
+#else
+#define HELIX_MIN_REGION_SHIFT HELIX_STANDARD_MIN_REGION_SHIFT
 #define HELIX_MIN_HEAP_SIZE ((size_t)4 * 1024 * 1024)
 #define HELIX_DEFAULT_MIN_HEAP_SIZE ((size_t)32 * 1024 * 1024)
+#endif
+#define HELIX_MAX_REGION_SHIFT 27U          // 128 MB
+#define HELIX_TARGET_REGION_COUNT_SHIFT 11U // 2,048 target regions
+// >= 64 initial regions (>= 8 MiB on 128 KiB regions; >= 1 MiB on 16 KiB)
+#define HELIX_MIN_INITIAL_REGIONS_SHIFT 6U
 
 // Thread-local allocation buffers and SATB buffers.
+#define HELIX_TLAB_MICRO_MIN_REFILL ((size_t)4 * 1024)
 #define HELIX_TLAB_EMBEDDED_MIN_REFILL ((size_t)8 * 1024)
 #define HELIX_TLAB_MIN_REFILL ((size_t)16 * 1024)
 #define HELIX_TLAB_MAX_REFILL ((size_t)64 * 1024)

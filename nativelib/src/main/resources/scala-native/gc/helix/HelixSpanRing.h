@@ -2,7 +2,7 @@
 #define HELIX_SPAN_RING_H
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include <assert.h>
 #include <stdatomic.h>
@@ -65,7 +65,11 @@
 #define HELIX_SPAN_STEAL_BATCH_MAX 8U
 #endif
 #ifndef HELIX_SPAN_OVERFLOW_CHUNK_SIZE
+#if UINTPTR_MAX == UINT64_MAX
 #define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 60U
+#else
+#define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 62U
+#endif
 #endif
 #ifndef HELIX_SPAN_OVERFLOW_FREE_CAP
 #define HELIX_SPAN_OVERFLOW_FREE_CAP 256U
@@ -76,7 +80,11 @@
 #define HELIX_SPAN_SPILL_PERIOD 64U
 #define HELIX_SPAN_SPILL_MAX 16U
 #define HELIX_SPAN_STEAL_BATCH_MAX 8U
+#if UINTPTR_MAX == UINT64_MAX
 #define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 60U
+#else
+#define HELIX_SPAN_OVERFLOW_CHUNK_SIZE 62U
+#endif
 #define HELIX_SPAN_OVERFLOW_FREE_CAP 256U
 #endif
 #define HELIX_SPAN_LOCAL_MASK (HELIX_SPAN_LOCAL_CAP - 1U)
@@ -761,6 +769,6 @@ static inline void HelixSpanLocal_Flush(HelixSpanLocal *ls) {
     ls->pushesSinceSpill = 0U;
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)
 
 #endif // HELIX_SPAN_RING_H

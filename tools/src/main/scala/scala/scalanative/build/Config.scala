@@ -277,6 +277,7 @@ sealed trait Config {
    */
   private[scalanative] lazy val helixPreserveMostSupported: Boolean =
     useHelixGCBarriers &&
+      !compilerConfig.is32BitPlatform &&
       !targetsWindows &&
       (targetsAarch64 || targetsX86_64) &&
       Discover.clangMajorVersion(compilerConfig) >= 17

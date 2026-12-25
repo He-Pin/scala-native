@@ -3,7 +3,7 @@
 #endif
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixMemoryControl.h"
 #include <string.h>
@@ -644,7 +644,9 @@ uint32_t HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
 #include <windows.h>
 #else
 #include <fcntl.h>
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 #include <sys/mman.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -1737,13 +1739,19 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
 // =============================================================================
 // Lazy Background Pre-Touch + Bounded Linux 6.1+ MADV_COLLAPSE
 // =============================================================================
-#if defined(__linux__) && defined(MADV_COLLAPSE)
+#if defined(__linux__) && defined(MADV_COLLAPSE) &&                            \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 static _Atomic(int) helixMadvCollapseSupported = 0; // 0=unknown, 1=ok, -1=no
 #endif
 
 static void mcTryBoundedMadvCollapse(HelixHeap *heap, uintptr_t base,
                                      size_t len) {
-#if defined(__linux__) && defined(MADV_COLLAPSE)
+#if defined(__linux__) && defined(MADV_COLLAPSE) &&                            \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsPageRelease) {
+        return;
+    }
     if ((!heap->thpEnabled && !heap->thpCoalesceEnabled) ||
         len < HELIX_THP_PAGE_SIZE ||
         (base & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
@@ -1981,13 +1989,17 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
                     if (contiguous) {
                         uintptr_t blkBase = HelixRegion_Base(
                             heap->heapBase, heap->regionShift, startId);
-                        if ((blkBase & (HELIX_THP_PAGE_SIZE - 1U)) == 0U) {
+                        if ((blkBase & (HELIX_THP_PAGE_SIZE - 1U)) == 0U &&
+                            (heap->backingStore == NULL ||
+                             heap->backingStore->supportsPageRelease)) {
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
                             int savedErrno = errno;
                             (void)madvise((void *)blkBase, HELIX_THP_PAGE_SIZE,
                                           MADV_HUGEPAGE);
                             mcTryBoundedMadvCollapse(heap, blkBase,
                                                      HELIX_THP_PAGE_SIZE);
                             errno = savedErrno;
+#endif
                         }
                         k += stride;
                     }
@@ -2118,4 +2130,4 @@ void HelixMemoryControl_SetPretouchEnabled(HelixHeap *heap, bool enabled) {
 
 #endif // !HELIX_MEMORY_CONTROL_PURE_ONLY
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

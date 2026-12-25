@@ -2,6 +2,7 @@
 #define HELIX_SYNC_PRIMITIVES_H
 
 #include "shared/ThreadUtil.h"
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -31,7 +32,54 @@
 #define HELIX_NO_THREAD_SAFETY_ANALYSIS
 #endif
 
-#ifdef _WIN32
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                            \
+    (defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(__wasm__))
+
+typedef struct HELIX_CAPABILITY("mutex") helix_mutex_s {
+    uint8_t dummy;
+} helix_mutex_t;
+typedef uint8_t helix_cond_t;
+
+static inline void
+helix_mutex_init(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    m->dummy = 0U;
+}
+static inline void
+helix_mutex_destroy(helix_mutex_t *m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)m;
+}
+static inline void helix_mutex_lock(helix_mutex_t *m)
+    HELIX_ACQUIRE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)m;
+}
+static inline bool helix_mutex_tryLock(helix_mutex_t *m)
+    HELIX_TRY_ACQUIRE(true, m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)m;
+    return true;
+}
+static inline void helix_mutex_unlock(helix_mutex_t *m)
+    HELIX_RELEASE(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)m;
+}
+static inline void helix_cond_init(helix_cond_t *c) { *c = 0U; }
+static inline void helix_cond_destroy(helix_cond_t *c) { (void)c; }
+static inline void helix_cond_signal(helix_cond_t *c) { (void)c; }
+static inline void helix_cond_broadcast(helix_cond_t *c) { (void)c; }
+static inline void helix_cond_wait(helix_cond_t *c, helix_mutex_t *m)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)c;
+    (void)m;
+}
+static inline void helix_cond_timedwait_ns(helix_cond_t *c, helix_mutex_t *m,
+                                           uint64_t waitNs)
+    HELIX_REQUIRES(m) HELIX_NO_THREAD_SAFETY_ANALYSIS {
+    (void)c;
+    (void)m;
+    (void)waitNs;
+}
+static inline void helix_thread_join(thread_t t) { (void)t; }
+
+#elif defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -171,7 +219,10 @@ static inline void helix_thread_join(thread_t t) { pthread_join(t, NULL); }
 // Short architecture-native spin-wait hint shared by lock-free bitmap waits,
 // Green Tea termination loops, and STW safepoint/resumption bounded spins.
 static inline void Helix_CpuPause(void) {
-#if defined(__aarch64__) || defined(__arm64__)
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                            \
+    (defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(__wasm__))
+    atomic_signal_fence(memory_order_seq_cst);
+#elif defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
@@ -187,7 +238,10 @@ static inline void Helix_CpuPause(void) {
 // directly inducing 10 ms STW TTSP & worker straggler spikes); use a 10 us
 // `nanosleep` instead.
 static inline void Helix_MicroYield(void) {
-#if defined(__APPLE__)
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                            \
+    (defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(__wasm__))
+    atomic_signal_fence(memory_order_seq_cst);
+#elif defined(__APPLE__)
     struct timespec ts = {0, 10000L};
     (void)nanosleep(&ts, NULL);
 #else

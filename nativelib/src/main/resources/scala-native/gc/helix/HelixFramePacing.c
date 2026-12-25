@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixFramePacing.h"
 
@@ -204,7 +204,7 @@ bool HelixFramePacing_IsActiveNow(const HelixHeap *heap) {
     if (LIKELY(until == 0ULL)) {
         return false;
     }
-    return Time_current_nanos() < until;
+    return (uint64_t)Time_current_nanos() < until;
 }
 
 void HelixFramePacing_OnFrameHint(HelixHeap *heap, uint64_t rawBudgetUs) {
@@ -351,4 +351,4 @@ void HelixFramePacing_OnFrameHint(HelixHeap *heap, uint64_t rawBudgetUs) {
 
 #endif // !HELIX_FRAME_PACING_PURE_ONLY
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

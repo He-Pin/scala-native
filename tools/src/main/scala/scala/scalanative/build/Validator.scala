@@ -133,10 +133,6 @@ private[build] object Validator {
         s"the path can be found using `xcrun --sdk $sdk --show-sdk-path`"
     )
 
-    if (c.gc == GC.Helix && c.is32BitPlatform) {
-      issues += "GC.Helix is only supported on 64-bit platforms."
-    }
-
     issues.result() match {
       case Nil    => config
       case issues =>

@@ -3,12 +3,13 @@
 #endif
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixHeapInternal.h"
 #include "HelixSynchronizer.h"
 #include "shared/Log.h"
 #include <string.h>
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 #ifndef _WIN32
 #include "shared/MemoryInfo.h"
 #include <sys/mman.h>
@@ -22,8 +23,9 @@
 #include "shared/MemoryMap.h"
 #include <errno.h>
 #endif
+#endif // !SCALANATIVE_GC_HELIX_NO_MMU
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 // Runtime probe for anonymous-page zeroing semantics of Linux MADV_DONTNEED.
 // Bare-metal Linux zeroes private anonymous pages on MADV_DONTNEED, allowing
 // Helix to reset `r->dirtyLimit = base` and skip user-space re-zeroing on
@@ -104,7 +106,7 @@ static uint32_t helixComputeDecayWarmFloor(const HelixHeap *heap,
 static size_t helixRegionReleaseLen(const HelixHeap *heap, uintptr_t base,
                                     uintptr_t dirty, bool wasPretouched) {
     size_t len = wasPretouched ? heap->regionSize : (size_t)(dirty - base);
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     size_t pageSize = (size_t)getPageSize();
     if (pageSize > 1U) {
         len = Helix_AlignUp(len, pageSize);
@@ -182,7 +184,13 @@ static void helixApplyRangeReleaseResult(HelixHeap *heap, uint32_t startId,
 static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
                                bool dontNeedZeroes, bool *outZeroedClean) {
     *outZeroedClean = false;
-#if defined(__linux__)
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)base;
+    (void)len;
+    (void)mode;
+    (void)dontNeedZeroes;
+    return false;
+#elif defined(__linux__)
     if (mode == HELIX_RELEASE_CLEAN) {
         if (madvise(base, len, MADV_DONTNEED) == 0) {
             *outZeroedClean = dontNeedZeroes;
@@ -229,7 +237,7 @@ static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
                                                      uint32_t startId,
                                                      uint32_t runLen,
                                                      bool aggressive) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     bool dontNeedZeroes = helixLinuxMadvDontNeedZeroes();
 #else
     bool dontNeedZeroes = false;
@@ -391,10 +399,14 @@ static void helixReleaseBatchCoalesced(HelixHeap *heap, uint32_t *ids,
 }
 
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsPageRelease) {
+        return false;
+    }
     uint32_t warmFloor = helixComputeDecayWarmFloor(heap, false);
     uint32_t hotCount = 0U;
     bool hasColdDecayable = false;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     bool checkMuzzy = helixLinuxMadvDontNeedZeroes();
 #endif
 
@@ -419,7 +431,7 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
                 break;
             }
             HelixRegion *r = &heap->regions[id];
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
             if (checkMuzzy && r->decayState == HELIX_REGION_DECAY_MUZZY) {
                 hasColdDecayable = true;
                 break;
@@ -441,6 +453,10 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
 }
 
 void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsPageRelease) {
+        return;
+    }
     if (!aggressive &&
         atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
         return;
@@ -453,7 +469,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
     uint32_t maxBatch = aggressive ? 64U : 16U;
     uint32_t maxPasses =
         aggressive ? (HelixHeap_CommittedRegions(heap) / 64U + 1U) : 1U;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     bool canPromoteMuzzyToClean = helixLinuxMadvDontNeedZeroes();
 #endif
 
@@ -524,7 +540,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
             }
         }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
         // Second stage on Linux: transition MUZZY (MADV_FREE) regions in
         // freeColdBitmap to CLEAN (MADV_DONTNEED) after sustained idle time
         // (only when MADV_DONTNEED actually zeroes anonymous pages).
@@ -636,6 +652,10 @@ void HelixHeap_DecayFreeRegions(HelixHeap *heap) {
 }
 
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsPageRelease) {
+        return 0U;
+    }
     uint32_t minKeep = (uint32_t)(heap->minHeapSize >> heap->regionShift);
     uint32_t usedR =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
@@ -791,4 +811,4 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
     return 0U;
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

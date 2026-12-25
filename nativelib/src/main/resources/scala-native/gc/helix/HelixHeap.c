@@ -3,7 +3,7 @@
 #endif
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixHeapInternal.h"
 #include "HelixVerify.h"
@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 #ifdef _WIN32
 #include <malloc.h>
 #else
@@ -33,29 +34,45 @@
 #endif
 #ifdef __APPLE__
 #include <TargetConditionals.h>
-#include <mach/vm_statistics.h>
-#define HELIX_VM_TAG_HEAP 247
-#define HELIX_VM_TAG_METADATA 248
 #endif
 #ifdef __linux__
 #include <sched.h>
-#include <sys/prctl.h>
-#ifndef PR_SET_VMA
-#define PR_SET_VMA 0x53564d41
 #endif
-#ifndef PR_SET_VMA_ANON_NAME
-#define PR_SET_VMA_ANON_NAME 0
+#else
+#ifdef _WIN32
+#include <malloc.h>
 #endif
-#endif
+#endif // !SCALANATIVE_GC_HELIX_NO_MMU
 
 HelixHeap helixHeap;
 
 static size_t getMemoryLimit(void) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    // Default bare-metal / Playdate-class physical SRAM ceiling (12 MiB) when
+    // no explicit arena budget or GC_MAXIMUM_HEAP_SIZE is supplied.
+    return (size_t)12U << 20;
+#else
     size_t mem = getMemorySize();
-    if (mem == 0) {
+#if UINTPTR_MAX == UINT32_MAX
+#ifdef _WIN32
+    // 32-bit Windows defaults to a 2 GiB user VA space without
+    // /LARGEADDRESSAWARE; cap default auto-limit to 1 GiB so heap + metadata +
+    // runtime DLLs fit comfortably.
+    const size_t vaCap = (size_t)1024U << 20;
+#else
+    const size_t vaCap = (size_t)1536U << 20;
+#endif
+    if (mem == 0U || mem > vaCap) {
+        return vaCap;
+    }
+    return mem;
+#else
+    if (mem == 0U) {
         return (size_t)2ULL * 1024 * 1024 * 1024;
     }
     return mem;
+#endif
+#endif
 }
 
 uint32_t HelixHeap_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
@@ -98,14 +115,16 @@ bool HelixHeap_ShouldEnableSubRegionThpCoalesce(size_t maxHeapSize,
 #endif
 }
 
-#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 // 0 = unprobed, 1 = sched_getcpu() available (vDSO fast path on modern Linux),
 // -1 = unavailable.
 static _Atomic(int) helixSchedGetcpuState = 0;
 #endif
 
 int HelixHeap_CurrentCpuId(void) {
-#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
+#if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED) &&       \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     int st = atomic_load_explicit(&helixSchedGetcpuState, memory_order_relaxed);
     if (UNLIKELY(st < 0)) {
         return -1;
@@ -127,7 +146,8 @@ int HelixHeap_CurrentCpuId(void) {
 }
 
 uint8_t HelixNuma_CurrentDomain(int slotIdx) {
-#if defined(__linux__) && defined(__GLIBC__) &&                                \
+#if defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU) &&             \
+    defined(__GLIBC__) &&                                                      \
     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29))
     unsigned cpu = 0U;
     unsigned node = 0U;
@@ -138,7 +158,7 @@ uint8_t HelixNuma_CurrentDomain(int slotIdx) {
         return (uint8_t)(((node << 2) | ((cpu >> 3) & 3U)) &
                          HELIX_NUMA_DOMAIN_MASK);
     }
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     int cpu = sched_getcpu();
     if (cpu >= 0) {
         return (uint8_t)(((unsigned)cpu >> 3) & HELIX_NUMA_DOMAIN_MASK);
@@ -150,7 +170,9 @@ uint8_t HelixNuma_CurrentDomain(int slotIdx) {
 
 HelixChunkDequePool *HelixChunkDequePool_Create(void) {
     HelixChunkDequePool *pool = NULL;
-#if defined(_WIN32)
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    pool = (HelixChunkDequePool *)calloc(1U, sizeof(HelixChunkDequePool));
+#elif defined(_WIN32)
     pool = (HelixChunkDequePool *)_aligned_malloc(sizeof(HelixChunkDequePool),
                                                   HELIX_CACHE_LINE_SIZE);
 #else
@@ -185,31 +207,14 @@ void HelixChunkDequePool_Destroy(HelixChunkDequePool *pool) {
     if (pool == NULL) {
         return;
     }
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     _aligned_free(pool);
 #else
     free(pool);
 #endif
 }
 
-HelixSpanRingPool *HelixSpanRingPool_Create(void) {
-    HelixSpanRingPool *pool = NULL;
-#if defined(_WIN32)
-    pool = (HelixSpanRingPool *)_aligned_malloc(sizeof(HelixSpanRingPool),
-                                                HELIX_CACHE_LINE_SIZE);
-#else
-    if (posix_memalign((void **)&pool, HELIX_CACHE_LINE_SIZE,
-                       sizeof(HelixSpanRingPool)) != 0) {
-        pool = NULL;
-    }
-#endif
-    if (pool == NULL) {
-        fprintf(stderr,
-                "Helix GC: failed to allocate Green Tea span ring pool "
-                "(%zu bytes)\n",
-                sizeof(HelixSpanRingPool));
-        _Exit(1);
-    }
+static void helixSpanRingPoolInit(HelixSpanRingPool *pool) {
     atomic_init(&pool->spanWorkMask, 0ULL);
     for (uint32_t d = 0U; d < HELIX_NUMA_MAX_DOMAINS; d++) {
         atomic_init(&pool->domainMasks[d], 0ULL);
@@ -228,10 +233,9 @@ HelixSpanRingPool *HelixSpanRingPool_Create(void) {
             atomic_init(&pool->slots[i].buf[j], 0U);
         }
     }
-    return pool;
 }
 
-void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
+static void helixSpanRingPoolReleaseOverflowChunks(HelixSpanRingPool *pool) {
     if (pool == NULL) {
         return;
     }
@@ -247,133 +251,119 @@ void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
         free(c);
         c = next;
     }
-#if defined(_WIN32)
+    pool->overflowHead = NULL;
+    pool->overflowTail = NULL;
+    pool->overflowFreeList = NULL;
+    atomic_store_explicit(&pool->overflowCount, 0U, memory_order_relaxed);
+    pool->overflowFreeChunks = 0U;
+}
+
+HelixSpanRingPool *HelixSpanRingPool_Create(void) {
+    HelixSpanRingPool *pool = NULL;
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    pool = (HelixSpanRingPool *)calloc(1U, sizeof(HelixSpanRingPool));
+#elif defined(_WIN32)
+    pool = (HelixSpanRingPool *)_aligned_malloc(sizeof(HelixSpanRingPool),
+                                                HELIX_CACHE_LINE_SIZE);
+#else
+    if (posix_memalign((void **)&pool, HELIX_CACHE_LINE_SIZE,
+                       sizeof(HelixSpanRingPool)) != 0) {
+        pool = NULL;
+    }
+#endif
+    if (pool == NULL) {
+        fprintf(stderr,
+                "Helix GC: failed to allocate Green Tea span ring pool "
+                "(%zu bytes)\n",
+                sizeof(HelixSpanRingPool));
+        _Exit(1);
+    }
+    helixSpanRingPoolInit(pool);
+    return pool;
+}
+
+void HelixSpanRingPool_Destroy(HelixSpanRingPool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    helixSpanRingPoolReleaseOverflowChunks(pool);
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     _aligned_free(pool);
 #else
     free(pool);
 #endif
 }
 
-static void helixTagAnonVma(void *addr, size_t len, const char *name) {
-#ifdef __linux__
-    if (addr == NULL || len == 0U || name == NULL) {
-        return;
-    }
-    int savedErrno = errno;
-    (void)prctl(PR_SET_VMA, (unsigned long)PR_SET_VMA_ANON_NAME,
-                (unsigned long)(uintptr_t)addr, (unsigned long)len,
-                (unsigned long)(uintptr_t)name);
-    errno = savedErrno;
-#else
-    (void)addr;
-    (void)len;
-    (void)name;
-#endif
-}
-
-static void helixHintHugePages(void *addr, size_t thpLen) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (addr == NULL || thpLen < HELIX_THP_PAGE_SIZE) {
-        return;
-    }
-    if (((uintptr_t)addr & (HELIX_THP_PAGE_SIZE - 1U)) != 0U) {
-        return;
-    }
-    int savedErrno = errno;
-    (void)madvise(addr, thpLen, MADV_HUGEPAGE);
-    errno = savedErrno;
-#else
-    (void)addr;
-    (void)thpLen;
-#endif
-}
-
-// Tag anonymous mappings on macOS using Apple's reserved application runtime
-// tags (`VM_MAKE_TAG(247)` = Helix main heap data, `VM_MAKE_TAG(248)` = Helix
-// metadata tables) so `vmmap --summary <pid>` and Xcode Instruments VM Tracker
-// cleanly separate heap RSS from metadata RSS at zero runtime cost.
-static void *helixMemoryMapTagged(size_t size, bool isHeapData) {
-#if defined(__APPLE__) && defined(VM_MAKE_TAG)
-    unsigned int tag =
-        (unsigned int)(isHeapData ? HELIX_VM_TAG_HEAP : HELIX_VM_TAG_METADATA);
-    int savedErrno = errno;
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
-                   (int)VM_MAKE_TAG(tag), 0);
-    if (LIKELY(p != MAP_FAILED)) {
-        errno = savedErrno;
-        return p;
-    }
-    errno = savedErrno;
-#else
-    (void)isHeapData;
-#endif
-    return (void *)memoryMap(size);
-}
-
-static void *mapAlignedOrExit(size_t size, size_t alignment, const char *what,
-                              bool thpEnabled, bool isHeapData) {
-    size_t pageSize = (size_t)getPageSize();
-    if (pageSize == 0U) {
-        pageSize = 4096U;
-    }
-    size_t rounded = 0U;
-    size_t effAlign = 0U;
-    size_t thpLen = 0U;
-    if (!HelixHeap_ResolveThpMapping(size, alignment, pageSize, thpEnabled,
-                                     &rounded, &effAlign, &thpLen)) {
-        GC_LOG_ERROR("Helix GC: size overflow mapping %zu bytes for %s", size,
+// Caller must hold `heap->metadataLock` (or be inside single-threaded
+// `HelixHeap_Init` before `heap->initialized = true`).
+static void *helixReserveBackingOrExit(HelixHeap *heap, size_t size,
+                                       size_t alignment, const char *what,
+                                       bool thpEnabled, bool isHeapData) {
+    const HelixBackingStore *store = heap->backingStore;
+    if (store == NULL || store->reserve == NULL) {
+        GC_LOG_ERROR("Helix GC: missing backing store while reserving %s",
                      what);
         _Exit(1);
     }
-    if (effAlign <= pageSize) {
-        void *mem = helixMemoryMapTagged(rounded, isHeapData);
-        if (mem == NULL) {
-            GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", rounded,
-                         what);
-            _Exit(1);
-        }
-        helixTagAnonVma(mem, rounded, what);
-        helixHintHugePages(mem, thpLen);
-        return mem;
-    }
-    size_t allocSize = rounded + effAlign;
-    if (allocSize < rounded) {
-        GC_LOG_ERROR("Helix GC: alignment overflow mapping %zu bytes for %s",
-                     rounded, what);
+    if (heap->backingMappingCount >= HELIX_MAX_BACKING_MAPPINGS) {
+        GC_LOG_ERROR("Helix GC: backing mapping table overflow (%u/%u) for %s",
+                     (unsigned)heap->backingMappingCount,
+                     (unsigned)HELIX_MAX_BACKING_MAPPINGS, what);
         _Exit(1);
     }
-    void *raw = helixMemoryMapTagged(allocSize, isHeapData);
-    if (raw == NULL) {
-        GC_LOG_ERROR("Helix GC: failed to map %zu bytes for %s", rounded, what);
+    void *rawHandle = NULL;
+    size_t rawSize = 0U;
+    void *mem = store->reserve(store->ctx, size, alignment, isHeapData,
+                               thpEnabled, what, &rawHandle, &rawSize);
+    if (mem == NULL) {
+        GC_LOG_ERROR(
+            "Helix GC: failed to map %zu bytes (align=%zu) for %s (%s)", size,
+            alignment, what, store->name != NULL ? store->name : "unknown");
         _Exit(1);
     }
-    uintptr_t rawAddr = (uintptr_t)raw;
-    uintptr_t aligned = (rawAddr + effAlign - 1) & ~(effAlign - 1);
-#ifndef _WIN32
-    size_t prefix = (size_t)(aligned - rawAddr);
-    size_t suffix = allocSize - prefix - rounded;
-    if (prefix > 0)
-        munmap((void *)rawAddr, prefix);
-    if (suffix > 0)
-        munmap((void *)(aligned + rounded), suffix);
-#endif
-    void *result = (void *)aligned;
-    helixTagAnonVma(result, rounded, what);
-    helixHintHugePages(result, thpLen);
-    return result;
+    if (alignment > 1U && (((alignment & (alignment - 1U)) != 0U) ||
+                           (((uintptr_t)mem & (alignment - 1U)) != 0U))) {
+        GC_LOG_ERROR("Helix GC: backing store '%s' returned misaligned ptr %p "
+                     "for %s (required pow2 align=%zu)",
+                     store->name != NULL ? store->name : "unknown", mem, what,
+                     alignment);
+        _Exit(1);
+    }
+    HelixBackingMapping *rec =
+        &heap->backingMappings[heap->backingMappingCount++];
+    rec->alignedAddr = mem;
+    rec->size = size;
+    rec->rawHandle = rawHandle;
+    rec->rawSize = rawSize;
+    return mem;
 }
 
-static void *reserveMetadataOrExit(const HelixHeap *heap, size_t size,
+static void *reserveMetadataOrExit(HelixHeap *heap, size_t size,
                                    const char *what, bool allowThp) {
-    size_t pageSize = (size_t)getPageSize();
-    return mapAlignedOrExit(size, pageSize, what, allowThp && heap->thpEnabled,
-                            false);
+    const HelixBackingStore *store = heap->backingStore;
+    size_t align = HELIX_CACHE_LINE_SIZE;
+    bool useThp = false;
+    if (store != NULL && store->supportsVirtualOvercommit) {
+#if !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        align = (size_t)getPageSize();
+        if (align == 0U) {
+            align = 4096U;
+        }
+#endif
+        useThp = allowThp && heap->thpEnabled;
+    }
+    return helixReserveBackingOrExit(heap, size, align, what, useThp, false);
 }
 
-#ifdef _WIN32
-static void commitMetadataRange(void *base, size_t byteOff, size_t byteLen,
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+static void commitMetadataRange(const HelixHeap *heap, void *base,
+                                size_t byteOff, size_t byteLen,
                                 const char *what) {
     if (base == NULL || byteLen == 0) {
+        return;
+    }
+    if (heap->backingStore != NULL &&
+        !heap->backingStore->supportsVirtualOvercommit) {
         return;
     }
     size_t pageSize = getPageSize();
@@ -390,7 +380,12 @@ static void commitMetadataRange(void *base, size_t byteOff, size_t byteLen,
         _Exit(1);
     }
     size_t commitSize = roundedEnd - start;
-    if (!memoryCommit((void *)((uintptr_t)base + start), commitSize)) {
+    bool ok = (heap->backingStore != NULL && heap->backingStore->commit != NULL)
+                  ? heap->backingStore->commit(
+                        heap->backingStore->ctx,
+                        (void *)((uintptr_t)base + start), commitSize)
+                  : false;
+    if (!ok) {
         GC_LOG_ERROR("Helix GC: failed to commit %zu bytes at +%zu for %s",
                      commitSize, start, what);
         _Exit(1);
@@ -409,7 +404,7 @@ static void commitBitmapRegionRange(const HelixHeap *heap,
     size_t endGranule = startGranule + (size_t)regionCount * granulesPerRegion;
     size_t startWord = startGranule >> 6;
     size_t endWord = (endGranule + 63U) >> 6;
-    commitMetadataRange((void *)bm->words, startWord * sizeof(uint64_t),
+    commitMetadataRange(heap, (void *)bm->words, startWord * sizeof(uint64_t),
                         (endWord - startWord) * sizeof(uint64_t), what);
 }
 
@@ -422,7 +417,7 @@ static void commitCardRegionRange(const HelixHeap *heap, uint8_t *table,
     size_t cardsPerRegion = heap->regionSize >> HELIX_CARD_SHIFT;
     size_t startCard = (size_t)startRegion * cardsPerRegion;
     size_t cardCount = (size_t)regionCount * cardsPerRegion;
-    commitMetadataRange((void *)table, startCard * elemSize,
+    commitMetadataRange(heap, (void *)table, startCard * elemSize,
                         cardCount * elemSize, what);
 }
 
@@ -439,21 +434,21 @@ static void commitCardBitmapRegionRange(const HelixHeap *heap,
     size_t endCard = startCard + (size_t)regionCount * cardsPerRegion;
     size_t startWord = startCard >> 6;
     size_t endWord = (endCard + 63U) >> 6;
-    commitMetadataRange((void *)bm->words, startWord * sizeof(uint64_t),
+    commitMetadataRange(heap, (void *)bm->words, startWord * sizeof(uint64_t),
                         (endWord - startWord) * sizeof(uint64_t), what);
 }
 #endif
 
 static void commitCoreMetadataRange(HelixHeap *heap, uint32_t startRegion,
                                     uint32_t regionCount) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (regionCount == 0) {
         return;
     }
     commitMetadataRange(
-        (void *)heap->regions, (size_t)startRegion * sizeof(HelixRegion),
+        heap, (void *)heap->regions, (size_t)startRegion * sizeof(HelixRegion),
         (size_t)regionCount * sizeof(HelixRegion), "region descriptor table");
-    commitMetadataRange((void *)heap->csetTable, (size_t)startRegion,
+    commitMetadataRange(heap, (void *)heap->csetTable, (size_t)startRegion,
                         (size_t)regionCount, "cset table");
     commitCardRegionRange(heap, heap->cardTable, startRegion, regionCount,
                           sizeof(uint8_t), "card table");
@@ -470,7 +465,7 @@ static void commitCoreMetadataRange(HelixHeap *heap, uint32_t startRegion,
 
 static void commitYoungMetadataRange(HelixHeap *heap, uint32_t startRegion,
                                      uint32_t regionCount) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     commitCardRegionRange(heap, heap->cardSnapshot, startRegion, regionCount,
                           sizeof(uint8_t), "card snapshot");
 #else
@@ -482,7 +477,7 @@ static void commitYoungMetadataRange(HelixHeap *heap, uint32_t startRegion,
 
 static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
                                    uint32_t regionCount) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
     if (regionCount == 0) {
         return;
     }
@@ -494,9 +489,10 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
         size_t spansPerRegion = heap->regionSize >> HELIX_SPAN_SHIFT;
         size_t startSpan = (size_t)startRegion * spansPerRegion;
         size_t spanCount = (size_t)regionCount * spansPerRegion;
-        commitMetadataRange(
-            (void *)heap->spanQueueState, startSpan * sizeof(_Atomic(uint16_t)),
-            spanCount * sizeof(_Atomic(uint16_t)), "span queue state");
+        commitMetadataRange(heap, (void *)heap->spanQueueState,
+                            startSpan * sizeof(_Atomic(uint16_t)),
+                            spanCount * sizeof(_Atomic(uint16_t)),
+                            "span queue state");
     }
     commitCardRegionRange(heap, heap->oldDeltaCards, startRegion, regionCount,
                           sizeof(uint8_t), "old delta cards");
@@ -509,7 +505,7 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
                           regionCount, sizeof(uint8_t),
                           "old group card snapshot");
     if (heap->oldPhase4YoungLimitOff != NULL) {
-        commitMetadataRange((void *)heap->oldPhase4YoungLimitOff,
+        commitMetadataRange(heap, (void *)heap->oldPhase4YoungLimitOff,
                             (size_t)startRegion * sizeof(_Atomic(uint32_t)),
                             (size_t)regionCount * sizeof(_Atomic(uint32_t)),
                             "old phase4 young limit");
@@ -522,6 +518,17 @@ static void commitOldMetadataRange(HelixHeap *heap, uint32_t startRegion,
     (void)heap;
     (void)startRegion;
     (void)regionCount;
+#endif
+}
+
+static bool helixShouldAllocParallelDeques(const HelixHeap *heap) {
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) ||                            \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)heap;
+    return false;
+#else
+    return (heap->backingStore == NULL ||
+            heap->backingStore->supportsVirtualOvercommit);
 #endif
 }
 
@@ -538,7 +545,9 @@ void HelixHeap_EnsureYoungMetadata(HelixHeap *heap) {
                               memory_order_relaxed)) {
         heap->cardSnapshot = (uint8_t *)reserveMetadataOrExit(
             heap, heap->cardCount, "helix-card-snapshot", true);
-        heap->youngWorkDeque = HelixChunkDequePool_Create();
+        heap->youngWorkDeque = helixShouldAllocParallelDeques(heap)
+                                   ? HelixChunkDequePool_Create()
+                                   : NULL;
         commitYoungMetadataRange(heap, 0, heap->metadataCommittedRegions);
         atomic_store_explicit(&heap->youngMetadataReady, true,
                               memory_order_release);
@@ -586,8 +595,21 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
         void *crdtMem =
             reserveMetadataOrExit(heap, crdtBytes, "helix-crdt", true);
         HelixCRDT_Init(&heap->crdt, crdtMem, heap->cardCount);
-        heap->oldMarkDeque = HelixChunkDequePool_Create();
-        heap->oldSpanRing = HelixSpanRingPool_Create();
+        if (helixShouldAllocParallelDeques(heap)) {
+            heap->oldMarkDeque = HelixChunkDequePool_Create();
+            heap->oldSpanRing = HelixSpanRingPool_Create();
+            heap->oldSpanRingFromBacking = false;
+        } else {
+            heap->oldMarkDeque = NULL;
+            heap->oldSpanRing = (HelixSpanRingPool *)reserveMetadataOrExit(
+                heap, sizeof(HelixSpanRingPool), "helix-old-span-ring", false);
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+            commitMetadataRange(heap, heap->oldSpanRing, 0U,
+                                sizeof(HelixSpanRingPool), "old span ring");
+#endif
+            helixSpanRingPoolInit(heap->oldSpanRing);
+            heap->oldSpanRingFromBacking = true;
+        }
 
         commitOldMetadataRange(heap, 0, heap->metadataCommittedRegions);
 
@@ -609,7 +631,7 @@ bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
         void *rsetMem =
             reserveMetadataOrExit(heap, rsetBytes, "helix-group-rset", true);
         HelixBitmap_Init(&heap->groupRSets[groupIdx], rsetMem, heap->cardCount);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
         commitCardBitmapRegionRange(heap, &heap->groupRSets[groupIdx], 0U,
                                     heap->metadataCommittedRegions,
                                     "group RSet");
@@ -884,6 +906,20 @@ static uint32_t freeBitmapFindRunLocked(const HelixHeap *heap,
 
 void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     memset(heap, 0, sizeof(HelixHeap));
+    const HelixBackingStore *store = HelixBackingStore_GetDefault();
+    if (store == NULL || store->reserve == NULL) {
+        GC_LOG_ERROR("Helix GC: no backing store available for heap init");
+        _Exit(1);
+    }
+    heap->backingStore = store;
+    const bool isNoMmu = !store->supportsVirtualOvercommit;
+    const bool allowMicroRegions = isNoMmu || (UINTPTR_MAX == UINT32_MAX) ||
+#if defined(SCALANATIVE_GC_HELIX_EMBEDDED) || defined(TARGET_PLAYDATE) ||      \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+                                   true;
+#else
+                                   false;
+#endif
 
     // Distinguish explicit over-limit heap requests from auto-sizing
     // (`maxHeapSize == 0` or default `getMemorySize()`).
@@ -899,10 +935,17 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         );
 #endif
     size_t memLimit = getMemoryLimit();
-    if (maxHeapSize == 0) {
-        maxHeapSize = HelixMemoryControl_ProbeContainerHeapLimit(memLimit);
+    if (maxHeapSize == 0U) {
+        maxHeapSize =
+            isNoMmu ? memLimit
+                    : HelixMemoryControl_ProbeContainerHeapLimit(memLimit);
+#if UINTPTR_MAX == UINT32_MAX
+        if (maxHeapSize > ((size_t)512U << 20)) {
+            maxHeapSize = (size_t)512U << 20;
+        }
+#endif
     }
-    if (maxHeapSize == 0 || maxHeapSize > memLimit) {
+    if (maxHeapSize == 0U || maxHeapSize > memLimit) {
         maxHeapSize = memLimit;
     }
 #ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
@@ -923,33 +966,90 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         maxHeapSize = HELIX_COMPRESSED_MAX_HEAP_BYTES;
     }
 #endif
-    if (maxHeapSize < HELIX_MIN_HEAP_SIZE) {
-        maxHeapSize = HELIX_MIN_HEAP_SIZE;
+    size_t minHeapFloor =
+        allowMicroRegions ? ((size_t)1U << 20) : HELIX_MIN_HEAP_SIZE;
+    if (isNoMmu && store->maxPhysicalBytes > 0U &&
+        store->maxPhysicalBytes < minHeapFloor * 2U) {
+        minHeapFloor = (size_t)256U << 10;
     }
-    if (minHeapSize < HELIX_MIN_HEAP_SIZE) {
-        minHeapSize = HELIX_MIN_HEAP_SIZE;
+    if (maxHeapSize < minHeapFloor) {
+        maxHeapSize = minHeapFloor;
+    }
+    if (minHeapSize < minHeapFloor) {
+        minHeapSize = minHeapFloor;
     }
     if (minHeapSize > maxHeapSize) {
         minHeapSize = maxHeapSize;
     }
 
+    // On bounded No-MMU physical SRAM arenas, clamp maxHeapSize to the arena
+    // budget BEFORE selecting micro-region granularity, then refine against the
+    // exact metadata headroom so the heap + all metadata tables fit cleanly
+    // inside `store->maxPhysicalBytes` with zero virtual overcommit.
+    if (isNoMmu && store->maxPhysicalBytes > 0U &&
+        maxHeapSize > store->maxPhysicalBytes) {
+        maxHeapSize = store->maxPhysicalBytes;
+        if (minHeapSize > maxHeapSize) {
+            minHeapSize = maxHeapSize;
+        }
+    }
+
     size_t configuredRegionSize = Parse_Env_Or_Default(
         "GC_HELIX_REGION_SIZE", GC_CONFIG_REGION_SIZE_OR(0));
-    uint32_t regionShift = HelixHeap_ChooseRegionShift(minHeapSize, maxHeapSize,
-                                                       configuredRegionSize);
+    uint32_t regionShift = HelixPolicy_ChooseRegionShiftEx(
+        minHeapSize, maxHeapSize, configuredRegionSize, allowMicroRegions);
     size_t regionSize = (size_t)1 << regionShift;
+
+    if (isNoMmu && store->maxPhysicalBytes > 0U) {
+        size_t arenaMaxHeap = HelixBackingStore_RecommendedHeapBytesForArena(
+            store->maxPhysicalBytes, regionSize);
+        if (configuredRegionSize == 0U && allowMicroRegions) {
+            if (arenaMaxHeap > 0U && maxHeapSize > arenaMaxHeap) {
+                uint32_t refinedShift = HelixPolicy_ChooseRegionShiftEx(
+                    arenaMaxHeap, arenaMaxHeap, 0U, true);
+                if (refinedShift < regionShift) {
+                    regionShift = refinedShift;
+                    regionSize = (size_t)1 << regionShift;
+                    arenaMaxHeap =
+                        HelixBackingStore_RecommendedHeapBytesForArena(
+                            store->maxPhysicalBytes, regionSize);
+                }
+            }
+            while (arenaMaxHeap < 4U * regionSize &&
+                   regionShift > HELIX_MICRO_REGION_SHIFT) {
+                regionShift--;
+                regionSize = (size_t)1 << regionShift;
+                arenaMaxHeap = HelixBackingStore_RecommendedHeapBytesForArena(
+                    store->maxPhysicalBytes, regionSize);
+            }
+        }
+        if (arenaMaxHeap < 4U * regionSize) {
+            GC_LOG_ERROR("Helix GC: No-MMU arena (%zu bytes) is too small for "
+                         "4 x %zu-byte regions + metadata",
+                         store->maxPhysicalBytes, regionSize);
+            _Exit(1);
+        }
+        if (maxHeapSize > arenaMaxHeap) {
+            maxHeapSize = arenaMaxHeap;
+        }
+    }
 
     // Align sizes to whole regions.
     maxHeapSize = (maxHeapSize / regionSize) * regionSize;
     if (maxHeapSize < 4 * regionSize) {
         maxHeapSize = 4 * regionSize;
     }
-    minHeapSize = ((minHeapSize + regionSize - 1) / regionSize) * regionSize;
-    if (minHeapSize < 4 * regionSize) {
-        minHeapSize = 4 * regionSize;
-    }
-    if (minHeapSize > maxHeapSize) {
+    if (isNoMmu) {
         minHeapSize = maxHeapSize;
+    } else {
+        minHeapSize =
+            ((minHeapSize + regionSize - 1) / regionSize) * regionSize;
+        if (minHeapSize < 4 * regionSize) {
+            minHeapSize = 4 * regionSize;
+        }
+        if (minHeapSize > maxHeapSize) {
+            minHeapSize = maxHeapSize;
+        }
     }
 
     uint32_t maxRegions = (uint32_t)(maxHeapSize >> regionShift);
@@ -960,10 +1060,19 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 
     heap->regionShift = regionShift;
     heap->regionSize = regionSize;
-    // Scale TLAB bounds cleanly across both ultra-small embedded heaps
-    // (4-16 MB -> 8K..16K) and large multi-core Pekko/http4s server heaps
-    // (> 32 MB -> 16K cold start, ramping up to 128K-256K for hot carriers).
-    if (maxHeapSize <= ((size_t)16U << 20)) {
+    // Scale TLAB bounds cleanly across micro-region embedded heaps
+    // (16-64 KB regions -> 4K..16K), ultra-small heaps (4-16 MB -> 8K..16K),
+    // and large multi-core Pekko/http4s server heaps (> 32 MB -> 16K..256K).
+    if (regionSize <= ((size_t)64U << 10)) {
+        size_t qReg = regionSize >> 2;
+        if (qReg < HELIX_TLAB_MICRO_MIN_REFILL) {
+            qReg = HELIX_TLAB_MICRO_MIN_REFILL;
+        }
+        heap->tlabMinRefillSize = HELIX_TLAB_MICRO_MIN_REFILL;
+        heap->tlabRefillSize = HELIX_TLAB_MICRO_MIN_REFILL;
+        heap->tlabMaxRefillSize =
+            qReg < HELIX_TLAB_MIN_REFILL ? qReg : HELIX_TLAB_MIN_REFILL;
+    } else if (maxHeapSize <= ((size_t)16U << 20)) {
         heap->tlabMinRefillSize = HELIX_TLAB_EMBEDDED_MIN_REFILL;
         heap->tlabRefillSize = HELIX_TLAB_EMBEDDED_MIN_REFILL;
         heap->tlabMaxRefillSize = HELIX_TLAB_MIN_REFILL;
@@ -1089,7 +1198,10 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     heap->perfCoreCount = 1;
-    heap->platform = HelixPlatform_CurrentStrategy();
+    heap->platform =
+        isNoMmu
+            ? HelixPlatform_StrategyForKind(HELIX_PLATFORM_EMBEDDED_HANDHELD)
+            : HelixPlatform_CurrentStrategy();
 #ifdef SCALANATIVE_GC_CONFIG_POWER_MODE
     int compilePowerMode = SCALANATIVE_GC_CONFIG_POWER_MODE;
 #else
@@ -1102,9 +1214,16 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->frameLoopActiveUntilNs, 0ULL);
     atomic_init(&heap->frameHintCount, 0ULL);
     atomic_init(&heap->frameHintAssistSlices, 0ULL);
-    atomic_init(&heap->threadCountsResolved, false);
-    atomic_init(&heap->bgInitState, HELIX_BG_UNINIT);
-    atomic_init(&heap->oldBgInitState, HELIX_BG_UNINIT);
+    if (isNoMmu) {
+        heap->envGcThreads = 1;
+        atomic_init(&heap->threadCountsResolved, true);
+        atomic_init(&heap->bgInitState, HELIX_BG_FAILED);
+        atomic_init(&heap->oldBgInitState, HELIX_BG_FAILED);
+    } else {
+        atomic_init(&heap->threadCountsResolved, false);
+        atomic_init(&heap->bgInitState, HELIX_BG_UNINIT);
+        atomic_init(&heap->oldBgInitState, HELIX_BG_UNINIT);
+    }
 #else
     // Single-threaded build (`SN_ThreadLocal` is non-TLS global storage): run
     // all GC work inline on the single thread with zero background pthreads.
@@ -1138,26 +1257,26 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // THP RSS inflation.
     long thpEnv = Parse_Env_Or_Default_Long("GC_HELIX_THP", 1L);
     heap->thpEnabled =
-        HelixHeap_ShouldEnableThp(maxHeapSize, regionSize, thpEnv);
-    heap->thpCoalesceEnabled = HelixHeap_ShouldEnableSubRegionThpCoalesce(
-        maxHeapSize, regionSize, thpEnv);
+        !isNoMmu && HelixHeap_ShouldEnableThp(maxHeapSize, regionSize, thpEnv);
+    heap->thpCoalesceEnabled =
+        !isNoMmu && HelixHeap_ShouldEnableSubRegionThpCoalesce(
+                        maxHeapSize, regionSize, thpEnv);
 
-    // Reserve main heap virtual address space. When sub-2 MiB Linux THP
-    // coalescing is enabled, align `heapBase` to 2 MiB so every `(startId &
-    // (stride - 1)) == 0` block lands on a true 2 MiB PMD boundary under ASLR
-    // (without eagerly marking the whole VMA `MADV_HUGEPAGE`).
+    // Reserve main heap virtual/physical address space via pluggable backing
+    // store. When sub-2 MiB Linux THP coalescing is enabled, align `heapBase`
+    // to 2 MiB so every `(startId & (stride - 1)) == 0` block lands on a true
+    // 2 MiB PMD boundary under ASLR.
     size_t heapAlign =
         (heap->thpCoalesceEnabled && regionSize < HELIX_THP_PAGE_SIZE)
             ? HELIX_THP_PAGE_SIZE
             : regionSize;
-    heap->heapBase = (uintptr_t)mapAlignedOrExit(
-        maxHeapSize, heapAlign, "helix-heap", heap->thpEnabled, true);
-#ifdef _WIN32
-    if (!memoryCommit((void *)heap->heapBase, minHeapSize)) {
+    heap->heapBase = (uintptr_t)helixReserveBackingOrExit(
+        heap, maxHeapSize, heapAlign, "helix-heap", heap->thpEnabled, true);
+    if (store->commit != NULL &&
+        !store->commit(store->ctx, (void *)heap->heapBase, minHeapSize)) {
         GC_LOG_ERROR("Helix GC: failed to commit initial heap");
         _Exit(1);
     }
-#endif
 
     // Allocate region descriptors (demand-zeroed; only [0..initRegions) are
     // touched at startup) and mutator fast-path barrier/lookup tables.
@@ -1479,17 +1598,44 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     // freeing region bitmaps or unmapping heap storage.
     (void)HelixVerify_FlushQuarantine(heap);
     HelixMemoryControl_Shutdown(heap);
+    helix_cond_destroy(&heap->bgDoneCond);
+    helix_cond_destroy(&heap->oldBgWakeCond);
+    helix_cond_destroy(&heap->bgWakeCond);
+    helix_mutex_destroy(&heap->bgLock);
+    helix_cond_destroy(&heap->workerDoneCond);
+    helix_cond_destroy(&heap->workerWakeCond);
+    helix_mutex_destroy(&heap->workerLock);
     helix_cond_destroy(&heap->oldMarkPauseCond);
     helix_mutex_destroy(&heap->oldMarkPauseLock);
     HelixGroupPlan_Destroy(&heap->groupPlan);
+    HelixWorkQueue_Destroy(&heap->youngWorkQueue);
+    HelixWorkQueue_Destroy(&heap->oldMarkQueue);
+    HelixWorkQueue_Destroy(&heap->oldMarkYoungQueue);
+    HelixWorkQueue_Destroy(&heap->oldMarkRawYoungRoots);
+    HelixWorkQueue_Destroy(&heap->satbQueue);
+    HelixWorkQueue_Destroy(&heap->youngWeakRefQueue);
+    HelixWorkQueue_Destroy(&heap->oldWeakRefQueue);
+    HelixWorkQueue_Destroy(&heap->oldLvbCopyQueue);
     HelixArraySliceQueue_Destroy(&heap->oldMarkArraySliceQueue);
     HelixArraySliceQueue_Destroy(&heap->youngEvacArraySliceQueue);
     HelixChunkDequePool_Destroy(heap->youngWorkDeque);
     HelixChunkDequePool_Destroy(heap->oldMarkDeque);
-    HelixSpanRingPool_Destroy(heap->oldSpanRing);
+    if (heap->oldSpanRingFromBacking) {
+        helixSpanRingPoolReleaseOverflowChunks(heap->oldSpanRing);
+    } else {
+        HelixSpanRingPool_Destroy(heap->oldSpanRing);
+    }
     heap->youngWorkDeque = NULL;
     heap->oldMarkDeque = NULL;
     heap->oldSpanRing = NULL;
+    heap->oldSpanRingFromBacking = false;
+    HelixRootNode *rootNode = heap->customRoots.head;
+    while (rootNode != NULL) {
+        HelixRootNode *next = rootNode->next;
+        free(rootNode);
+        rootNode = next;
+    }
+    heap->customRoots.head = NULL;
     free(heap->freeHotBitmap);
     free(heap->freeColdBitmap);
     free(heap->scannableRegionBitmap);
@@ -1512,10 +1658,63 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
+    free(heap->youngReclaimIds);
+    free(heap->oldReclaimIds);
+    heap->youngReclaimIds = NULL;
+    heap->oldReclaimIds = NULL;
+    free(heap->specialObjects);
+    heap->specialObjects = NULL;
+    heap->specialObjectCount = 0U;
+    heap->specialObjectCap = 0U;
+    free(heap->weakSlotRegions);
+    heap->weakSlotRegions = NULL;
+    heap->weakSlotRegionCount = 0U;
+    heap->weakSlotRegionCap = 0U;
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
     HelixCompressedRefs_Shutdown(heap);
+
+    // Unmap all reserved heap & metadata slices cleanly in reverse order via
+    // the active backing store (essential for 32-bit VA hygiene across test
+    // cycles and deterministic reclamation of No-MMU SRAM arenas).
+    const HelixBackingStore *store = heap->backingStore;
+    if (store != NULL && store->unmap != NULL) {
+        for (uint32_t i = heap->backingMappingCount; i > 0U; i--) {
+            HelixBackingMapping *rec = &heap->backingMappings[i - 1U];
+            store->unmap(store->ctx, rec->alignedAddr, rec->size,
+                         rec->rawHandle, rec->rawSize);
+            rec->alignedAddr = NULL;
+            rec->size = 0U;
+            rec->rawHandle = NULL;
+            rec->rawSize = 0U;
+        }
+    }
+    heap->backingMappingCount = 0U;
+    heap->backingStore = NULL;
+    heap->heapBase = 0U;
+    heap->regions = NULL;
+    heap->csetTable = NULL;
+    heap->cardTable = NULL;
+    heap->cardSnapshot = NULL;
+    heap->oldDeltaCards = NULL;
+    heap->oldGroupDeltaSnap = NULL;
+    heap->oldGroupDrainCards = NULL;
+    heap->oldGroupCardSnapshot = NULL;
+    heap->oldPhase4YoungLimitOff = NULL;
+    heap->spanQueueState = NULL;
+    heap->allocBitmap.words = NULL;
+    heap->pinBitmap.words = NULL;
+    heap->liveBitmap.words = NULL;
+    heap->scannedBitmap.words = NULL;
+    heap->crdt.entries = NULL;
+    for (uint32_t g = 0U; g < HELIX_MAX_GROUPS; g++) {
+        heap->groupRSets[g].words = NULL;
+    }
+    if (heap == &helixHeap) {
+        memset(&scalanative_GC_helix_state, 0,
+               sizeof(scalanative_GC_helix_state));
+    }
 }
 
 void HelixHeap_AfterForkChild(HelixHeap *heap) {
@@ -1913,38 +2112,48 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
         return false;
     }
     uint32_t add = additionalRegions;
-    if (cur + add > heap->maxRegions) {
+    if (add > heap->maxRegions - cur) {
         add = heap->maxRegions - cur;
     }
     if (add == 0) {
         return false;
     }
-#ifdef _WIN32
-    uintptr_t commitStart =
-        HelixRegion_Base(heap->heapBase, heap->regionShift, cur);
-    if (!memoryCommit((void *)commitStart, (size_t)add * heap->regionSize)) {
+#if defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    const HelixBackingStore *store = heap->backingStore;
+    if (store == NULL) {
         return false;
     }
-    // Commit metadata slices for [cur, cur + add) before exposing the new
-    // regions on freeListHead or advancing committedRegions / watermark.
-    mutex_lock(&heap->metadataLock);
-    commitCoreMetadataRange(heap, cur, add);
-    if (atomic_load_explicit(&heap->youngMetadataReady, memory_order_acquire)) {
-        commitYoungMetadataRange(heap, cur, add);
-    }
-    if (atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire)) {
-        commitOldMetadataRange(heap, cur, add);
-    }
-    for (uint32_t g = 0U; g < HELIX_MAX_GROUPS; g++) {
-        if (heap->groupRSets[g].words != NULL) {
-            commitCardBitmapRegionRange(heap, &heap->groupRSets[g], cur, add,
-                                        "group RSet");
+    if (store->supportsVirtualOvercommit) {
+        uintptr_t commitStart =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, cur);
+        if (store->commit == NULL ||
+            !store->commit(store->ctx, (void *)commitStart,
+                           (size_t)add * heap->regionSize)) {
+            return false;
         }
+        // Commit metadata slices for [cur, cur + add) before exposing the new
+        // regions on freeListHead or advancing committedRegions / watermark.
+        mutex_lock(&heap->metadataLock);
+        commitCoreMetadataRange(heap, cur, add);
+        if (atomic_load_explicit(&heap->youngMetadataReady,
+                                 memory_order_acquire)) {
+            commitYoungMetadataRange(heap, cur, add);
+        }
+        if (atomic_load_explicit(&heap->oldMetadataReady,
+                                 memory_order_acquire)) {
+            commitOldMetadataRange(heap, cur, add);
+        }
+        for (uint32_t g = 0U; g < HELIX_MAX_GROUPS; g++) {
+            if (heap->groupRSets[g].words != NULL) {
+                commitCardBitmapRegionRange(heap, &heap->groupRSets[g], cur,
+                                            add, "group RSet");
+            }
+        }
+        if (cur + add > heap->metadataCommittedRegions) {
+            heap->metadataCommittedRegions = cur + add;
+        }
+        mutex_unlock(&heap->metadataLock);
     }
-    if (cur + add > heap->metadataCommittedRegions) {
-        heap->metadataCommittedRegions = cur + add;
-    }
-    mutex_unlock(&heap->metadataLock);
 #endif
     for (uint32_t idx = cur; idx < cur + add; idx++) {
         if (idx < heap->highWaterCommitted) {
@@ -2234,8 +2443,10 @@ retry_alloc_region:
     if (UNLIKELY(kickOldAfterUnlock)) {
         HelixHeap_RequestAsyncGC(heap, false, true);
     }
-#if defined(__APPLE__)
-    if (prevDecay == HELIX_REGION_DECAY_MUZZY) {
+#if defined(__APPLE__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (prevDecay == HELIX_REGION_DECAY_MUZZY &&
+        (heap->backingStore == NULL ||
+         heap->backingStore->supportsPageRelease)) {
         (void)madvise((void *)base, heap->regionSize, MADV_FREE_REUSE);
     }
 #else
@@ -2440,8 +2651,9 @@ uint32_t HelixHeap_CountDisjointFreeRunsEx(HelixHeap *heap, uint32_t span,
 static NOINLINE void helixZeroHumongousSpanBody(HelixHeap *heap,
                                                 uint32_t runStart,
                                                 uint32_t span, bool anyMuzzy) {
-#if defined(__APPLE__)
-    if (anyMuzzy) {
+#if defined(__APPLE__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    if (anyMuzzy && (heap->backingStore == NULL ||
+                     heap->backingStore->supportsPageRelease)) {
         uintptr_t startBase =
             HelixRegion_Base(heap->heapBase, heap->regionShift, runStart);
         (void)madvise((void *)startBase, (size_t)span * heap->regionSize,
@@ -2811,8 +3023,9 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                                           memory_order_release);
                 }
             } else {
-#if defined(__APPLE__)
-                if (anyMuzzy) {
+#if defined(__APPLE__) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+                if (anyMuzzy && (heap->backingStore == NULL ||
+                                 heap->backingStore->supportsPageRelease)) {
                     uintptr_t startBase = HelixRegion_Base(
                         heap->heapBase, heap->regionShift, runStart);
                     (void)madvise((void *)startBase,
@@ -4265,4 +4478,4 @@ void MemoryPools_collectionUsage(PoolUsage *usage) {
     MemoryPools_measure(usage, false);
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)
