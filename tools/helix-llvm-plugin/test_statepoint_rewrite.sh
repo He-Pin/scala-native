@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# What the statepoint rewrite produces: the values each statepoint records
-# and the order of what it adds.
+# What the statepoint rewrite produces: the values each statepoint records,
+# the order of what it adds and the callee it passes on.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -303,5 +303,57 @@ while [ "$i" -lt 5 ]; do
   i=$((i + 1))
 done
 echo "PASS: stable_order"
+
+# ---------------------------------------------------------------------------
+# Codegen calls a method that no reachable class implements through a null of
+# the GC address space. The statepoint takes a plain pointer as its callee.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/gc_space_callee.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @use(ptr addrspace(1))
+declare i32 @personality(...)
+
+define ptr addrspace(1) @null_callee_call(ptr addrspace(1) %recv, ptr addrspace(1) %keep) gc "statepoint-example" {
+entry:
+  %r = call addrspace(1) ptr addrspace(1) null(ptr addrspace(1) %recv)
+  call void @use(ptr addrspace(1) %keep)
+  ret ptr addrspace(1) %r
+}
+
+define ptr addrspace(1) @null_callee_invoke(ptr addrspace(1) %recv, ptr addrspace(1) %keep) gc "statepoint-example" personality ptr @personality {
+entry:
+  %r = invoke addrspace(1) ptr addrspace(1) null(ptr addrspace(1) %recv)
+          to label %ok unwind label %lp
+ok:
+  call void @use(ptr addrspace(1) %keep)
+  ret ptr addrspace(1) %r
+lp:
+  %e = landingpad { ptr, i32 } cleanup
+  call void @use(ptr addrspace(1) %keep)
+  ret ptr addrspace(1) null
+}
+
+define void @value_callee(ptr addrspace(1) %fn, ptr addrspace(1) %keep) gc "statepoint-example" {
+entry:
+  call addrspace(1) void %fn(ptr addrspace(1) %keep)
+  call void @use(ptr addrspace(1) %keep)
+  ret void
+}
+EOF
+
+# run_case verifies the output, which is what fails without the cast.
+run_case gc_space_callee
+COUNT=$(grep -c 'gc\.statepoint\.p0(i64 [0-9]*, i32 0, ptr elementtype(ptr addrspace(1) (ptr addrspace(1))) null,' \
+  "$WORK_DIR/gc_space_callee.out.ll")
+[ "$COUNT" = 2 ] ||
+  fail "gc_space_callee: expected 2 statepoints with a plain null callee, got $COUNT"
+if grep -q 'ptr addrspace(1) elementtype' "$WORK_DIR/gc_space_callee.out.ll"; then
+  fail "gc_space_callee: a statepoint still has a callee of the GC address space"
+fi
+grep -q 'addrspacecast ptr addrspace(1) %fn to ptr' \
+  "$WORK_DIR/gc_space_callee.out.ll" ||
+  fail "gc_space_callee: a callee held in a GC-space value is not cast"
+echo "PASS: gc_space_callee"
 
 echo "ALL PASS"

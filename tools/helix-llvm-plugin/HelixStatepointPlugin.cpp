@@ -228,6 +228,7 @@ struct HelixStatepointStats {
   unsigned DeadRelocsPruned = 0;
   unsigned LeafCallsSkipped = 0;
   unsigned VarargThunksEmitted = 0;
+  unsigned CalleeAddrSpaceFixed = 0;
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
   unsigned RawArgPins = 0;
@@ -2075,6 +2076,18 @@ static void runOnFunction(Function &F, Module &M,
     CallBase *CB = Info.CB;
     FunctionType *CalleeFTy = CB->getFunctionType();
     Value *CalleeOp = mapReplaced(CB->getCalledOperand());
+    // A statepoint takes its callee as a plain pointer. Codegen calls a
+    // method that no reachable class implements through a null of the GC
+    // address space, which would leave a statepoint the verifier rejects.
+    if (CalleeOp->getType() != PtrAS0) {
+      if (isa<ConstantPointerNull>(CalleeOp)) {
+        CalleeOp = ConstantPointerNull::get(PtrAS0);
+      } else {
+        IRBuilder<> CastB(CB);
+        CalleeOp = CastB.CreateAddrSpaceCast(CalleeOp, PtrAS0);
+      }
+      Stats.CalleeAddrSpaceFixed++;
+    }
     SmallVector<Value *, 16> CallArgs;
     CallArgs.reserve(CB->arg_size() + 1);
     for (Value *A : CB->args()) CallArgs.push_back(mapReplaced(A));
@@ -2791,6 +2804,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " no_sp=" << Stats.FunctionsNoSafepoints
              << " leaf_skipped=" << Stats.LeafCallsSkipped
              << " vararg_thunks=" << Stats.VarargThunksEmitted
+             << " callee_as_fixed=" << Stats.CalleeAddrSpaceFixed
              << " statepoints=" << Stats.StatepointsEmitted
              << " relocates=" << Stats.RelocatesEmitted
              << " unwind_relocs=" << Stats.UnwindRelocsEmitted
