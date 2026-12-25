@@ -1452,6 +1452,13 @@ static void runOnFunction(Function &F, Module &M,
         NormDest = SplitEdge(OrigBB, NormDest);
       }
       FoldSingleEntryPHINodes(NormDest);
+      // Likewise on the unwind edge: a PHI node of the landing pad reads its
+      // value at the invoke, ahead of the gc.relocate calls that follow the
+      // pad, so it would keep the stale pointer. Shared pads were split above.
+      BasicBlock *UnwindDest = II->getUnwindDest();
+      if (UnwindDest->getSinglePredecessor()) {
+        FoldSingleEntryPHINodes(UnwindDest);
+      }
     }
   }
 

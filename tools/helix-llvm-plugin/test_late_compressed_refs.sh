@@ -208,6 +208,22 @@ m:
 }
 EOF_T
 
+# 9. A reference PHI in a landing pad reads the relocated pointer, not the
+# one from before the invoke. The pad is `landingpad token`, as the backend
+# emits it under statepoints.
+mk ptr_phi_landingpad << 'EOF_T'
+define ptr addrspace(1) @t(ptr addrspace(1) %v) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  ret ptr addrspace(1) null
+lp:
+  %p = phi ptr addrspace(1) [ %v, %entry ]
+  %l = landingpad token cleanup
+  ret ptr addrspace(1) %p
+}
+EOF_T
+
 cat > "$WORK_DIR/check.py" << 'EOF_PY'
 import re, sys
 name, path = sys.argv[1], sys.argv[2]
@@ -260,6 +276,11 @@ elif name == 'decode_phi':
 elif name == 'encode_phi_invoke':
     after = body.split('invoke')[1]
     if 'ptrtoint' not in after: fail("encode not recomputed after the invoke")
+elif name == 'ptr_phi_landingpad':
+    # Past the invoke, nothing may read the pointer from before it.
+    for l in lines[sp[0] + 1:]:
+        if re.search(r'%v(?![\w.])', l.split(';')[0]):
+            fail("the landing pad reads a pointer that was not relocated")
 elif name == 'loop':
     hdr = body.split('\nh:')[0]
     if 'inttoptr' not in hdr: fail("decode not materialized before the loop")
@@ -280,7 +301,8 @@ run_case() {
 }
 
 for level in O0 O2; do
-  for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke loop no_gc; do
+  for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke \
+      ptr_phi_landingpad loop no_gc; do
     run_case "$name" "$level"
   done
 done
