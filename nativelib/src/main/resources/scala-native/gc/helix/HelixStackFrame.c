@@ -1083,16 +1083,22 @@ bool scalanative_helix_multishot_sfs_begin_resume_copy(
     memset(relocatedCsr, 0, sizeof(relocatedCsr));
 
     int rc = SFS_ERR_BUSY;
-    for (uint32_t attempt = 0U; attempt < 100000U; ++attempt) {
+    for (uint32_t attempt = 0U;; ++attempt) {
         rc = StackSliceDelimccMultishot_BeginResumeCopy(
             slice, &livePayload, relocatedCsr, REFMAP_MAX_CSR_REGS,
             &relocatedMask);
         if (rc != SFS_ERR_BUSY) {
             break;
         }
+        if ((attempt & 63U) != 63U) {
+            SFS_CPU_PAUSE();
+        } else {
 #if !defined(_WIN32)
-        sched_yield();
+            sched_yield();
+#else
+            SFS_CPU_PAUSE();
 #endif
+        }
     }
     if (rc != REFMAP_OK || livePayload == (uintptr_t)0U) {
         return false;

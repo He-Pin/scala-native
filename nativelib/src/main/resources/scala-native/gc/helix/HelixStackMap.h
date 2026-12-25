@@ -89,7 +89,7 @@ void HelixStackMap_Destroy(HelixStackMap *map);
 // stackmap table. No-op on other architectures.
 static inline uintptr_t HelixStackMap_StripReturnAddr(uintptr_t addr) {
 #if defined(__aarch64__) || defined(_M_ARM64)
-#if defined(__APPLE__) && defined(__has_builtin) &&                            \
+#if defined(__PTRAUTH__) && defined(__has_builtin) &&                          \
     __has_builtin(__builtin_ptrauth_strip)
     addr = (uintptr_t)__builtin_ptrauth_strip((void *)addr, 0);
 #elif defined(__ARM_FEATURE_PAC_DEFAULT) && defined(__GNUC__)

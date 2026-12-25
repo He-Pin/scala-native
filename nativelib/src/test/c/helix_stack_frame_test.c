@@ -88,11 +88,46 @@ static void bufWriteLoc(Buf *b, uint8_t type, uint16_t reg, int32_t off) {
     bufU32(b, (uint32_t)off);
 }
 
-/* Build an x86_64 .eh_frame with one CIE and one FDE for a C transition frame
+static uint16_t hostSpDwarfReg(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return 31u;
+#else
+    return 7u;
+#endif
+}
+
+static uint16_t hostCsr0DwarfReg(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return 19u; /* x19 -> CSR idx 0 */
+#else
+    return 3u;  /* rbx -> CSR idx 0 */
+#endif
+}
+
+static uint8_t hostRaDwarfReg(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return 30u; /* x30 (lr) */
+#else
+    return 16u; /* rip */
+#endif
+}
+
+static uint64_t hostStackSizeForCallerDelta(uint64_t callerDelta) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return callerDelta;
+#else
+    return callerDelta - 8u;
+#endif
+}
+
+/* Build a host-ABI .eh_frame with one CIE and one FDE for a C transition frame
  * spanning [cPcBegin, cPcBegin + cPcRange):
- *   CFA = rsp + 64, RA at [CFA - 8] (rsp + 56), rbx (dwarf 3) at [CFA - 16] (rsp + 48).
+ *   CFA = sp + 64, RA at [CFA - 8] (sp + 56), CSR0 at [CFA - 16] (sp + 48).
  */
 static void buildCTransitionEhFrame(Buf *b, uint64_t cPcBegin, uint64_t cPcRange) {
+    uint8_t spReg = (uint8_t)hostSpDwarfReg();
+    uint8_t raReg = hostRaDwarfReg();
+    uint8_t csr0Reg = (uint8_t)hostCsr0DwarfReg();
     /* CIE */
     size_t cieLenOff = b->len;
     bufU32(b, 0);
@@ -102,17 +137,17 @@ static void buildCTransitionEhFrame(Buf *b, uint64_t cPcBegin, uint64_t cPcRange
     bufU8(b, 'z');
     bufU8(b, 'R');
     bufU8(b, 0);
-    bufU8(b, 1);    /* code_align = 1 */
-    bufU8(b, 0x78); /* data_align = -8 (SLEB128) */
-    bufU8(b, 16);   /* RA = reg 16 (x86_64 rip) */
-    bufU8(b, 1);    /* aug len = 1 */
-    bufU8(b, 0x00); /* DW_EH_PE_absptr */
-    /* DW_CFA_def_cfa rsp(7), 8 */
+    bufU8(b, 1);     /* code_align = 1 */
+    bufU8(b, 0x78);  /* data_align = -8 (SLEB128) */
+    bufU8(b, raReg); /* RA register */
+    bufU8(b, 1);     /* aug len = 1 */
+    bufU8(b, 0x00);  /* DW_EH_PE_absptr */
+    /* DW_CFA_def_cfa spReg, 8 */
     bufU8(b, 0x0c);
-    bufU8(b, 7);
+    bufU8(b, spReg);
     bufU8(b, 8);
-    /* DW_CFA_offset rip(16), 1 (factored * -8 = -8) */
-    bufU8(b, 0x90);
+    /* DW_CFA_offset raReg, 1 (factored * -8 = -8) */
+    bufU8(b, (uint8_t)(0x80u | raReg));
     bufU8(b, 1);
     bufAlign4(b);
     bufPatchU32(b, cieLenOff, (uint32_t)(b->len - cieBody));
@@ -129,8 +164,8 @@ static void buildCTransitionEhFrame(Buf *b, uint64_t cPcBegin, uint64_t cPcRange
     /* DW_CFA_def_cfa_offset 64 */
     bufU8(b, 0x0e);
     bufU8(b, 64);
-    /* DW_CFA_offset rbx(3), 2 (factored * -8 = -16 => rsp + 48) */
-    bufU8(b, 0x83);
+    /* DW_CFA_offset csr0Reg, 2 (factored * -8 = -16 => sp + 48) */
+    bufU8(b, (uint8_t)(0x80u | csr0Reg));
     bufU8(b, 2);
     bufAlign4(b);
     bufPatchU32(b, fdeLenOff, (uint32_t)(b->len - fdeBody));
@@ -178,10 +213,10 @@ static int testFallbackFn(uintptr_t curSp, uint32_t remainingBytes,
 static void test_fail_closed_missing_inputs(void) {
     HelixStackFrameState st;
     assert(!HelixStackFrame_InitFromBuffers(&st, NULL, 0, NULL, 0, 0, 0,
-                                              CFI_ARCH_X86_64));
+                                              CFI_ARCH_HOST));
     uint8_t garbage[8] = {99, 0, 0, 0, 0, 0, 0, 0};
     assert(!HelixStackFrame_InitFromBuffers(&st, garbage, sizeof(garbage),
-                                              NULL, 0, 0, 0, CFI_ARCH_X86_64));
+                                              NULL, 0, 0, 0, CFI_ARCH_HOST));
     SafepointFrameInfo info;
     assert(HelixStackFrame_Lookup(&st, 0x1000, &info) == SFS_LOOKUP_UNKNOWN);
     HelixSfWalkResult res;
@@ -193,7 +228,8 @@ static void test_fail_closed_missing_inputs(void) {
 }
 
 static void test_missing_eh_frame_falls_back(void) {
-    /* One managed frame at 0x1000 + 0x10, frameSize = 32, 1 indirect root at sp+8 */
+    /* One managed frame at 0x1000 + 0x10, callerSpDelta = 40, 1 indirect root at sp+8 */
+    uint16_t spReg = hostSpDwarfReg();
     Buf sm = {0};
     bufU8(&sm, 3);
     bufU8(&sm, 0);
@@ -202,7 +238,7 @@ static void test_missing_eh_frame_falls_back(void) {
     bufU32(&sm, 0); /* numConstants */
     bufU32(&sm, 1); /* numRecords */
     bufU64(&sm, 0x1000);
-    bufU64(&sm, 32); /* stackSize */
+    bufU64(&sm, hostStackSizeForCallerDelta(40u)); /* stackSize */
     bufU64(&sm, 1);  /* recordCount */
 
     bufU64(&sm, 1);    /* patchPointID */
@@ -212,15 +248,15 @@ static void test_missing_eh_frame_falls_back(void) {
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 8);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 8);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, spReg, 8);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, spReg, 8);
     bufAlign8(&sm);
     bufU16(&sm, 0); /* numLiveOuts */
     bufAlign8(&sm);
 
     HelixStackFrameState st;
     assert(HelixStackFrame_InitFromBuffers(&st, sm.data, sm.len, NULL, 0, 0,
-                                             0, CFI_ARCH_X86_64));
+                                             0, CFI_ARCH_HOST));
     assert(st.smReady);
     assert(!st.cfiReady);
 
@@ -265,6 +301,8 @@ static void test_c_transition_bridge_e2e(void) {
      * One C transition frame:
      *   cfunc @ 0x2000..0x2080, CFA=rsp+64, RA at rsp+56, rbx saved at rsp+48.
      */
+    uint16_t spReg = hostSpDwarfReg();
+    uint16_t csr0Reg = hostCsr0DwarfReg();
     Buf sm = {0};
     bufU8(&sm, 3);
     bufU8(&sm, 0);
@@ -274,14 +312,14 @@ static void test_c_transition_bridge_e2e(void) {
     bufU32(&sm, 2); /* numRecords */
 
     bufU64(&sm, 0x1000);
-    bufU64(&sm, 32);
+    bufU64(&sm, hostStackSizeForCallerDelta(40u));
     bufU64(&sm, 1);
 
     bufU64(&sm, 0x3000);
-    bufU64(&sm, 48);
+    bufU64(&sm, hostStackSizeForCallerDelta(56u));
     bufU64(&sm, 1);
 
-    /* rec0: func0 + 0x10 (base at rsp+8, derived at rsp+16) */
+    /* rec0: func0 + 0x10 (base at sp+8, derived at sp+16) */
     bufU64(&sm, 1);
     bufU32(&sm, 0x10);
     bufU16(&sm, 0);
@@ -289,13 +327,13 @@ static void test_c_transition_bridge_e2e(void) {
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 8);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, spReg, 8);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, spReg, 16);
     bufAlign8(&sm);
     bufU16(&sm, 0);
     bufAlign8(&sm);
 
-    /* rec1: func1 + 0x20 (stack root at rsp+16 + CSR root in rbx(3)) */
+    /* rec1: func1 + 0x20 (stack root at sp+16 + CSR0 root) */
     bufU64(&sm, 2);
     bufU32(&sm, 0x20);
     bufU16(&sm, 0);
@@ -303,10 +341,10 @@ static void test_c_transition_bridge_e2e(void) {
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
-    bufWriteLoc(&sm, SM_LOC_REGISTER, 3, 0);
-    bufWriteLoc(&sm, SM_LOC_REGISTER, 3, 0);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, spReg, 16);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, spReg, 16);
+    bufWriteLoc(&sm, SM_LOC_REGISTER, csr0Reg, 0);
+    bufWriteLoc(&sm, SM_LOC_REGISTER, csr0Reg, 0);
     bufAlign8(&sm);
     bufU16(&sm, 0);
     bufAlign8(&sm);
@@ -318,7 +356,7 @@ static void test_c_transition_bridge_e2e(void) {
     HelixStackFrameState st;
     assert(HelixStackFrame_InitFromBuffers(&st, sm.data, sm.len, eh.data,
                                              eh.len, 0x0, pieSlide,
-                                             CFI_ARCH_X86_64));
+                                             CFI_ARCH_HOST));
     assert(st.smReady);
     assert(st.cfiReady);
 
@@ -478,8 +516,9 @@ static void buildOneshotStackMap(Buf *sm, uint64_t fnAddr, uint64_t stackSize,
     bufWriteLoc(sm, 4, 0, 0);
     bufWriteLoc(sm, 4, 0, 0);
     if (includeRoot) {
-        bufWriteLoc(sm, 3, 7, rootSlotOff);
-        bufWriteLoc(sm, 3, 7, rootSlotOff);
+        uint16_t spReg = hostSpDwarfReg();
+        bufWriteLoc(sm, 3, spReg, rootSlotOff);
+        bufWriteLoc(sm, 3, spReg, rootSlotOff);
     }
     bufAlign8(sm);
     bufU16(sm, 0); /* numLiveOuts */
@@ -1027,8 +1066,8 @@ static void test_stage3_multishot_inline_reloc_and_csr_writeback(void) {
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, hostSpDwarfReg(), 16);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, hostSpDwarfReg(), 16);
     bufAlign8(&sm);
     bufU16(&sm, 0); /* numLiveOuts */
     bufAlign8(&sm);
@@ -1202,8 +1241,8 @@ static void test_stage3_multishot_concurrent_copy_guard(void) {
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
     bufWriteLoc(&sm, SM_LOC_CONSTANT, 0, 0);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
-    bufWriteLoc(&sm, SM_LOC_INDIRECT, 7, 16);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, hostSpDwarfReg(), 16);
+    bufWriteLoc(&sm, SM_LOC_INDIRECT, hostSpDwarfReg(), 16);
     bufAlign8(&sm);
     bufU16(&sm, 0); /* numLiveOuts */
     bufAlign8(&sm);
@@ -1864,7 +1903,7 @@ static void test_stage13_relocate_autopin_hazards_and_multiframe(void) {
     HelixStackFrameState cst;
     assert(HelixStackFrame_InitFromBuffers(&cst, smBuf.data, smBuf.len,
                                            ehBuf.data, ehBuf.len, 0x5000ULL,
-                                           0u, CFI_ARCH_X86_64));
+                                           0u, CFI_ARCH_HOST));
     _Alignas(16) uint8_t cStack[128];
     memset(cStack, 0, sizeof(cStack));
     StackFrameSlice csfs;

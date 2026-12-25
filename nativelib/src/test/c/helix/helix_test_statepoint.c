@@ -1043,6 +1043,7 @@ NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     helixHeap.specialObjectCount = 1u;
     helixHeap.specialObjectCap = STAGE14_SPECIAL_TABLE_CAP;
     helixHeap.specialOldPrefix = 0U;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     /* Clean slice in Young CSet: ConsumeDirtyForHandle called (returns false),
@@ -1098,9 +1099,10 @@ NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     g_stage14BlobTargetSlice = &msSfs;
 
     helix_mutex_lock(&helixHeap.specialObjectsLock);
-    testSpec[1].obj = (Object *)msBlob;
-    testSpec[1].youngCleanHandle = NULL;
+    helixHeap.specialObjects[1].obj = (Object *)msBlob;
+    helixHeap.specialObjects[1].youngCleanHandle = NULL;
     helixHeap.specialObjectCount = 2u;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
@@ -1108,13 +1110,16 @@ NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     assert(g_stage14BlobResolverCalls >= 1u);
     assert(msPay[0] == (uintptr_t)evacYoung);
 
-    /* Restore specialObjects table, callbacks, and state. */
+    /* Clear stack-scoped mock handle before leaving scope, then restore table. */
+    atomic_store_explicit((_Atomic(uintptr_t) *)&vtOwner->fields[0], 0U,
+                          memory_order_release);
     helix_mutex_lock(&helixHeap.specialObjectsLock);
     free(helixHeap.specialObjects);
     helixHeap.specialObjects = savedSpec;
     helixHeap.specialObjectCount = savedSpecCount;
     helixHeap.specialObjectCap = savedSpecCap;
     helixHeap.specialOldPrefix = savedSpecOldPrefix;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
     g_stage14BlobTargetPayload = NULL;
     g_stage14BlobTargetSlice = NULL;
@@ -1292,6 +1297,7 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     helixHeap.specialObjectCount = 1u;
     helixHeap.specialObjectCap = STAGE14_SPECIAL_TABLE_CAP;
     helixHeap.specialOldPrefix = 0U;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
@@ -1362,7 +1368,11 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     assert(fwdOld == 1u);
     HelixPreciseRootList_Destroy(&preciseOld);
 
-    testSpec[0] = oldEntry;
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
+    helixHeap.specialObjects[0] = oldEntry;
+    helixHeap.specialObjectCount = 1u;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
     helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_OLD, false,
                                           HELIX_CYCLE_PIN_OLD_GROUP);
     assert((SFS_LOAD_ACQUIRE(&sfsOld.flags) & SFS_FLAG_UNPINNED_SCAN) == 0U);
@@ -1423,13 +1433,16 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     HelixRegion_ClearCyclePinMask(&helixHeap.regions[pinRIdx],
                                   HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
 
-    /* Restore global state cleanly. */
+    /* Clear stack-scoped mock handle before leaving scope, then restore state. */
+    atomic_store_explicit((_Atomic(uintptr_t) *)&vtOwner->fields[0], 0U,
+                          memory_order_release);
     helix_mutex_lock(&helixHeap.specialObjectsLock);
     free(helixHeap.specialObjects);
     helixHeap.specialObjects = savedSpec;
     helixHeap.specialObjectCount = savedSpecCount;
     helixHeap.specialObjectCap = savedSpecCap;
     helixHeap.specialOldPrefix = savedSpecOldPrefix;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
     atomic_store_explicit(&helixHeap.objectTracer, prevTracer, memory_order_release);
     HelixStackFrame_RegisterOneshotChainVisitor(NULL);
@@ -1440,14 +1453,24 @@ NOINLINE void test_db08_vt_zero_pin_real_gc_cycle(void) {
     printf("  -> PASS (DB-08 end-to-end 0-pinning Young/Old + fail-closed pin)\n");
 }
 
-static NOINLINE void db08AllocIntoSlot(uint64_t id, uintptr_t *slot,
-                                       uint32_t *outRIdx, uintptr_t *outMask) {
+static NOINLINE void db08AllocIntoSlot(uint64_t id, uint32_t avoidRIdx,
+                                       uintptr_t *slot, uint32_t *outRIdx,
+                                       uintptr_t *outMask) {
     const uintptr_t kMask = 0xA5A55A5AA5A55A5AULL;
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     TestNode *obj = allocNode(id);
     assert(obj != NULL);
+    uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)obj);
+    for (int tries = 0; tries < 16 && rIdx == avoidRIdx; tries++) {
+        void *filler = scalanative_GC_alloc_array(byteArrayRtti, 65536, 1);
+        assert(filler != NULL);
+        obj = allocNode(id);
+        assert(obj != NULL);
+        rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)obj);
+    }
+    assert(rIdx != avoidRIdx);
     *outMask = (uintptr_t)obj ^ kMask;
-    *outRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)obj);
+    *outRIdx = rIdx;
     *slot = (uintptr_t)obj;
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 }
@@ -1488,6 +1511,8 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     ArrayHeader *msBlob =
         (ArrayHeader *)scalanative_GC_alloc_array(blobArrayRtti, 64, 1);
     assert(msBlob != NULL);
+    const uint32_t msBlobRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)msBlob);
     const uintptr_t kMask = 0xA5A55A5AA5A55A5AULL;
 
     /* Allocate multishot slice + inline payload off the C stack so
@@ -1510,7 +1535,8 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     /* 1. Young orchestrator pass via HelixRoots_ScanAllAndSpecialsSTWCollectPrecise. */
     uintptr_t youngMask = 0U;
     uint32_t youngRIdx = 0U;
-    db08AllocIntoSlot(0xDB08B001ULL, &youngPay[0], &youngRIdx, &youngMask);
+    db08AllocIntoSlot(0xDB08B001ULL, msBlobRIdx, &youngPay[0], &youngRIdx, &youngMask);
+    scrubStackFrame();
     assert(atomic_load_explicit(&helixHeap.regions[youngRIdx].state,
                                 memory_order_relaxed) == HELIX_REGION_YOUNG);
     HelixRegion_ClearCyclePinMask(&helixHeap.regions[youngRIdx],
@@ -1536,6 +1562,7 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     helixHeap.specialObjectCount = 1u;
     helixHeap.specialObjectCap = STAGE14_SPECIAL_TABLE_CAP;
     helixHeap.specialOldPrefix = 0U;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     HelixPreciseRootList preciseYoung;
@@ -1576,7 +1603,8 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     /* 2. Old-Group orchestrator pass via HelixRoots_ScanAllAndSpecialsSTWCollectPrecise. */
     uintptr_t oldMask = 0U;
     uint32_t oldRIdx = 0U;
-    db08AllocIntoSlot(0xDB08B002ULL, &oldPay[0], &oldRIdx, &oldMask);
+    db08AllocIntoSlot(0xDB08B002ULL, msBlobRIdx, &oldPay[0], &oldRIdx, &oldMask);
+    scrubStackFrame();
     HelixRegionState prevOldState = (HelixRegionState)atomic_load_explicit(
         &helixHeap.regions[oldRIdx].state, memory_order_relaxed);
     int32_t prevOldGroup = atomic_load_explicit(
@@ -1640,6 +1668,7 @@ NOINLINE void test_db08_orchestrator_vt_zero_pin(void) {
     helixHeap.specialObjectCount = savedSpecCount;
     helixHeap.specialObjectCap = savedSpecCap;
     helixHeap.specialOldPrefix = savedSpecOldPrefix;
+    helixHeap.specialObjectHashSynced = SIZE_MAX;
     helix_mutex_unlock(&helixHeap.specialObjectsLock);
     g_stage14BlobTargetPayload = NULL;
     g_stage14BlobTargetSlice = NULL;
@@ -1776,4 +1805,162 @@ NOINLINE void test_db08_multishot_has_live_collector_guard(void) {
 }
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+typedef struct StatepointTestBoxedPtr {
+    ObjectHeader header;
+    void *rawPtr;
+} StatepointTestBoxedPtr;
 
+static int32_t statepointTestBoxedPtrOffsets[] = {
+    LAST_FIELD_OFFSET,
+    (int32_t)offsetof(StatepointTestBoxedPtr, rawPtr),
+    LAST_FIELD_OFFSET,
+};
+
+static NOINLINE void
+setupPreciseBoxedPtrTarget(Rtti *boxedPtrRtti, void **outPreciseBoxSlot,
+                           void **outPreciseBaseSlot,
+                           volatile uintptr_t *outMaskedBox,
+                           volatile uintptr_t *outMaskedTarget,
+                           volatile uintptr_t *outMaskedInterior) {
+    const uintptr_t kMask = 0x5A5AA5A55A5AA5A5ULL;
+    TestNode *target = allocNode(0xB07ED00000000042ULL);
+    assert(target != NULL);
+    uint32_t targetRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)target);
+    assert(!HelixRegion_HasFlag(&helixHeap.regions[targetRIdx],
+                                HELIX_REGION_FLAG_RAW_PTR));
+    assert(atomic_load_explicit(&helixHeap.regions[targetRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_YOUNG);
+
+    StatepointTestBoxedPtr *bp = (StatepointTestBoxedPtr *)HelixHeap_AllocRawPtrBox(
+        &helixHeap, boxedPtrRtti, sizeof(StatepointTestBoxedPtr));
+    assert(bp != NULL);
+    bp->rawPtr = (void *)&target->id;
+    uint32_t bpRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)bp);
+    assert(HelixRegion_HasFlag(&helixHeap.regions[bpRIdx],
+                               HELIX_REGION_FLAG_RAW_PTR));
+
+    *outPreciseBoxSlot = (void *)bp;
+    if (outPreciseBaseSlot != NULL) {
+        *outPreciseBaseSlot = (void *)target;
+    }
+    *outMaskedBox = ((uintptr_t)bp) ^ kMask;
+    *outMaskedTarget = ((uintptr_t)target) ^ kMask;
+    *outMaskedInterior = ((uintptr_t)&target->id) ^ kMask;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void scrubConservativeStackShadow(void) {
+    volatile uint64_t scrub[512];
+    for (size_t i = 0U; i < 512U; i++) {
+        scrub[i] = 0xDEADBEEFCAFEBABEULL ^ (uint64_t)i;
+    }
+    (void)scrub[0];
+}
+
+NOINLINE void test_precise_stack_boxed_ptr_pins_target(void) {
+    printf("[Regression] Precise-slot-only BoxedPtr pins target across Young GC... ");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *boxedPtrRtti = (Rtti *)(__scalanative_class_base + 0x1600);
+#else
+    static Rtti boxedPtrRttiStorage;
+    Rtti *boxedPtrRtti = &boxedPtrRttiStorage;
+#endif
+    memset(boxedPtrRtti, 0, sizeof(Rtti));
+    boxedPtrRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS;
+    boxedPtrRtti->size = (int32_t)sizeof(StatepointTestBoxedPtr);
+    boxedPtrRtti->refFieldOffsets = statepointTestBoxedPtrOffsets;
+
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    HelixStackRootFrame *savedFrames = self->stackRootFrames;
+
+    // Heap-allocate the precise root frame & slot storage outside the OS thread
+    // stack so conservative stack/register scanning sees neither `BoxedPtr` nor
+    // `target`: `helixStatepointNoteSlot` is the sole root path.
+    HelixStackRootFrame *heapFrame =
+        (HelixStackRootFrame *)calloc(1U, sizeof(HelixStackRootFrame));
+    void **preciseValues = (void **)calloc(2U, sizeof(void *));
+    void **preciseSlots = (void **)calloc(2U, sizeof(void *));
+    assert(heapFrame != NULL && preciseValues != NULL && preciseSlots != NULL);
+    preciseSlots[0] = &preciseValues[0];
+    preciseSlots[1] = &preciseValues[1];
+    heapFrame->prev = savedFrames;
+    heapFrame->slots = preciseSlots;
+    self->stackRootFrames = heapFrame;
+
+    const uintptr_t kMask = 0x5A5AA5A55A5AA5A5ULL;
+    for (int mode = 0; mode < 2; mode++) {
+        const bool alsoHoldExactBaseSlot = (mode == 1);
+        preciseValues[0] = NULL;
+        preciseValues[1] = NULL;
+        heapFrame->count = alsoHoldExactBaseSlot ? 2U : 1U;
+
+        volatile uintptr_t maskedBox = 0U;
+        volatile uintptr_t maskedTarget = 0U;
+        volatile uintptr_t maskedInterior = 0U;
+        setupPreciseBoxedPtrTarget(
+            boxedPtrRtti, &preciseValues[0],
+            alsoHoldExactBaseSlot ? &preciseValues[1] : NULL, &maskedBox,
+            &maskedTarget, &maskedInterior);
+        scrubConservativeStackShadow();
+
+        // Cycle 1: `bp` lives in a Young `HELIX_REGION_FLAG_RAW_PTR` region and
+        // is referenced ONLY from a precise slot. Young GC must relocate `bp`
+        // itself while cycle-pinning `target`'s Young region in place.
+        HelixCollector_CollectYoung(&helixHeap, true);
+
+        uintptr_t origBox = maskedBox ^ kMask;
+        uintptr_t origTarget = maskedTarget ^ kMask;
+        uintptr_t origInterior = maskedInterior ^ kMask;
+        StatepointTestBoxedPtr *relocBp =
+            (StatepointTestBoxedPtr *)preciseValues[0];
+        assert(relocBp != NULL);
+        assert((uintptr_t)relocBp != origBox);
+        if (alsoHoldExactBaseSlot) {
+            assert((uintptr_t)preciseValues[1] == origTarget);
+        }
+        uint32_t targetRIdx = HelixHeap_RegionIndex(&helixHeap, origTarget);
+        HelixRegionState targetSt = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[targetRIdx].state, memory_order_acquire);
+        assert(!HelixRegion_IsInactiveState(targetSt));
+        assert((uintptr_t)relocBp->rawPtr == origInterior);
+        assert(*(uint64_t *)relocBp->rawPtr == 0xB07ED00000000042ULL);
+
+        // Cycle 2: `relocBp` now resides in a non-RAW_PTR Survivor/Old region
+        // (registered via mutator `specialBuf` during Cycle 1). A second Young
+        // GC must continue to keep `target` pinned at `origTarget`.
+        uint32_t relocBpRIdx =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)relocBp);
+        assert(!HelixRegion_HasFlag(&helixHeap.regions[relocBpRIdx],
+                                    HELIX_REGION_FLAG_RAW_PTR));
+        *(uint64_t *)relocBp->rawPtr = 0xB07ED00000000099ULL;
+        relocBp = NULL;
+        scrubConservativeStackShadow();
+
+        HelixCollector_CollectYoung(&helixHeap, true);
+
+        relocBp = (StatepointTestBoxedPtr *)preciseValues[0];
+        assert(relocBp != NULL);
+        if (alsoHoldExactBaseSlot) {
+            assert((uintptr_t)preciseValues[1] == origTarget);
+        }
+        targetSt = (HelixRegionState)atomic_load_explicit(
+            &helixHeap.regions[targetRIdx].state, memory_order_acquire);
+        assert(!HelixRegion_IsInactiveState(targetSt));
+        assert((uintptr_t)relocBp->rawPtr == origInterior);
+        assert(*(uint64_t *)relocBp->rawPtr == 0xB07ED00000000099ULL);
+    }
+
+    preciseValues[0] = NULL;
+    preciseValues[1] = NULL;
+    self->stackRootFrames = savedFrames;
+    free(preciseSlots);
+    free(preciseValues);
+    free(heapFrame);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("PASS\n");
+}
+#endif

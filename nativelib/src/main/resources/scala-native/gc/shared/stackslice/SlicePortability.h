@@ -182,7 +182,7 @@ static inline uintptr_t SFS_StripCodePtr(uintptr_t pc) {
   #elif defined(__GNUC__) || defined(__clang__)
     /* ARMv8.0+ compatible xpaclri (hint #7): NOP on v8.0-8.2, adapts 48/52-bit VA on v8.3+. */
     __extension__ register uintptr_t r_lr __asm__("x30") = pc;
-    __extension__ __asm__("hint #7" : "+r"(r_lr));
+    __asm__("hint #7" : "+r"(r_lr));
     return r_lr;
   #else
     return pc & ((uintptr_t)0x000FFFFFFFFFFFFFULL); /* MSVC ARM64: keep low 52 bits */

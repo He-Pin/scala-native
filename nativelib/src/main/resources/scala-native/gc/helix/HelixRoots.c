@@ -663,13 +663,21 @@ bool scalanative_helix_oneshot_sfs_scan(
         HelixRootScanCtx *rootCtx = (HelixRootScanCtx *)ctx;
         bool savedPin = rootCtx->pinRegions;
         bool canReloc = false;
-        if (savedPin) {
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+        const bool hasPreciseCollector = (rootCtx->preciseOut != NULL);
+#else
+        const bool hasPreciseCollector = false;
+#endif
+        if (savedPin && hasPreciseCollector) {
             canReloc = HelixRoots_ValidateSliceRelocatableWithStateSTW(
                 &g_sfState, (StackFrameSlice *)sfs,
                 /*markPinnedOnFail=*/true, NULL);
             if (canReloc) {
+                /* Keep `rootCtx->pinRegions == true` so `helixStatepointNoteSlot`
+                 * records exact slots into `preciseOut`, pins any `RAW_PTR`
+                 * `BoxedPtr` target, and lets `helixSfFallbackCb` cycle-pin
+                 * conservative tail frames. */
                 HelixRoots_SetSliceUnpinnedScan((StackFrameSlice *)sfs, true);
-                rootCtx->pinRegions = false;
             }
         }
         size_t snapPreciseCount =
@@ -1541,6 +1549,8 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                         if (!allSpRegCheck) {
                                             frameAllSpReg = false;
                                         }
+#else
+                                        (void)allSpRegCheck;
 #endif
                                         const HelixStackMapLocation *baseLoc =
                                             checkLoc;
@@ -1579,7 +1589,50 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                                 continue;
                                             }
                                             spPreciseSlots++;
-                                            uintptr_t w = (uintptr_t)(*slot);
+                                            void **bSlot = NULL;
+                                            if (UNLIKELY(baseLoc[li].isDerived !=
+                                                         0) &&
+                                                baseLoc[li].baseLocIndex !=
+                                                    HELIX_SM_NO_BASE &&
+                                                baseLoc[li].baseLocIndex <
+                                                    rec->numLocations) {
+                                                const HelixStackMapLocation *bLoc =
+                                                    &baseLoc[baseLoc[li]
+                                                                 .baseLocIndex];
+                                                if (bLoc->locType ==
+                                                        HELIX_SM_LOC_INDIRECT &&
+                                                    bLoc->dwarfRegNum ==
+                                                        HELIX_SM_SP_REG) {
+                                                    bSlot = (void **)(
+                                                        (intptr_t)curSp +
+                                                        bLoc->offset);
+                                                } else if (
+                                                    bLoc->locType ==
+                                                        HELIX_SM_LOC_INDIRECT &&
+                                                    bLoc->dwarfRegNum ==
+                                                        HELIX_SM_FP_REG &&
+                                                    effFp != 0) {
+                                                    bSlot = (void **)(
+                                                        (intptr_t)effFp +
+                                                        bLoc->offset);
+                                                } else if (
+                                                    bLoc->locType ==
+                                                        HELIX_SM_LOC_REGISTER &&
+                                                    bLoc->dwarfRegNum <
+                                                        HELIX_SM_CALLEE_SAVED_REGS) {
+                                                    bSlot = calleeSavedSlot
+                                                        [bLoc->dwarfRegNum];
+                                                }
+                                            }
+                                            uintptr_t w =
+                                                (bSlot != NULL)
+                                                    ? (uintptr_t)(*bSlot)
+                                                    : (uintptr_t)(*slot);
+                                            if (UNLIKELY(bSlot != NULL &&
+                                                         (w - spHeapBase) >=
+                                                             spHeapSpan)) {
+                                                w = (uintptr_t)(*slot);
+                                            }
                                             uintptr_t off = w - spHeapBase;
                                             if (off < spHeapSpan) {
                                                 uint32_t rIdx =
@@ -1591,44 +1644,6 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
 #if defined(__x86_64__)
                                                     frameYoungSlots++;
 #endif
-                                                    void **bSlot = NULL;
-                                                    if (baseLoc[li].isDerived !=
-                                                            0 &&
-                                                        baseLoc[li]
-                                                                .baseLocIndex !=
-                                                            HELIX_SM_NO_BASE &&
-                                                        baseLoc[li]
-                                                                .baseLocIndex <
-                                                            rec->numLocations) {
-                                                        const HelixStackMapLocation *bLoc =
-                                                            &baseLoc
-                                                                [baseLoc[li]
-                                                                     .baseLocIndex];
-                                                        if (bLoc->locType ==
-                                                                HELIX_SM_LOC_INDIRECT &&
-                                                            bLoc->dwarfRegNum ==
-                                                                HELIX_SM_SP_REG) {
-                                                            bSlot = (void **)(
-                                                                (intptr_t)curSp +
-                                                                bLoc->offset);
-                                                        } else if (
-                                                            bLoc->locType ==
-                                                                HELIX_SM_LOC_INDIRECT &&
-                                                            bLoc->dwarfRegNum ==
-                                                                HELIX_SM_FP_REG &&
-                                                            effFp != 0) {
-                                                            bSlot = (void **)(
-                                                                (intptr_t)effFp +
-                                                                bLoc->offset);
-                                                        } else if (
-                                                            bLoc->locType ==
-                                                                HELIX_SM_LOC_REGISTER &&
-                                                            bLoc->dwarfRegNum <
-                                                                HELIX_SM_CALLEE_SAVED_REGS) {
-                                                            bSlot = calleeSavedSlot
-                                                                [bLoc->dwarfRegNum];
-                                                        }
-                                                    }
                                                     helixStatepointNoteSlot(
                                                         spHeap, slot,
                                                         baseLoc[li].isDerived !=
@@ -2458,7 +2473,8 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     // give the pointer's target the same cycle pin the conservative stack
     // scan gives it (see `scanConservativeWord`).
     if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR)) &&
-        ctx->onRoot == NULL && !HelixRegion_IsInactiveState(st)) {
+        ctx->pinRegions && ctx->onRoot == NULL &&
+        !HelixRegion_IsInactiveState(st)) {
         helixPinRawPtrRootTarget(ctx, r, lookupWord);
     }
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
@@ -2505,7 +2521,8 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     }
 
     uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-    HelixRegion_SetCyclePinned(&heap->regions[objRIdx], true);
+    HelixRegion_SetCyclePinMask(&heap->regions[objRIdx],
+                                HelixRoots_CyclePinMaskForFilter(ctx->filter));
     ctx->spPrecisePinned++;
     if (ctx->onRoot != NULL) {
         ctx->onRoot(heap, obj, ctx->userCtx);

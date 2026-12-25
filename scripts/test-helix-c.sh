@@ -170,6 +170,11 @@ if [[ "$STACKFRAME" -eq 1 ]]; then
     -DSCALANATIVE_HELIX_STACKFRAME
     "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice"
   )
+elif [[ "$PRECISE_STACK" -eq 1 ]]; then
+  CFG_FLAGS+=(
+    -DSCALANATIVE_HELIX_STATEPOINT
+    "-I$ROOT/nativelib/src/main/resources/scala-native/gc/shared/stackslice"
+  )
 fi
 
 SRCS=()
@@ -211,7 +216,7 @@ if [[ "$USE_CACHE" -eq 1 ]]; then
   else
     CFG_HASH="$(printf '%s' "$KEY_RAW" | cksum | awk '{print $1}')"
   fi
-  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}f${STACKFRAME}_${CFG_HASH}"
+  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}f${STACKFRAME}p${PRECISE_STACK}_${CFG_HASH}"
 else
   OBJDIR="$TMPWORK/obj"
 fi
@@ -239,6 +244,8 @@ if [[ "$COMPRESSED" -eq 1 ]]; then
 fi
 if [[ "$STACKFRAME" -eq 1 ]]; then
   LABEL="${LABEL}+stackframe"
+elif [[ "$PRECISE_STACK" -eq 1 ]]; then
+  LABEL="${LABEL}+precise-stack"
 fi
 
 OBJS=()

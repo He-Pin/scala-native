@@ -209,6 +209,10 @@ static const HelixTestEntry kHelixTests[] = {
     {"statepoint", "test_vt_stack_roots_swap_and_watermark_disarm",
      test_vt_stack_roots_swap_and_watermark_disarm},
 #endif
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    {"statepoint", "test_precise_stack_boxed_ptr_pins_target",
+     test_precise_stack_boxed_ptr_pins_target},
+#endif
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
     {"statepoint", "test_stage14_gc_relocate_slice_end_to_end",
      test_stage14_gc_relocate_slice_end_to_end},

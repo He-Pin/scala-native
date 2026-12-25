@@ -11,6 +11,9 @@ void test_parallel_root_scan_cursor_stealing(void);
 void test_stack_root_frame_relocation_and_unwind(void);
 void test_vt_stack_roots_swap_and_watermark_disarm(void);
 #endif
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+void test_precise_stack_boxed_ptr_pins_target(void);
+#endif
 #if defined(SCALANATIVE_HELIX_STACKFRAME)
 void test_stage14_gc_relocate_slice_end_to_end(void);
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
