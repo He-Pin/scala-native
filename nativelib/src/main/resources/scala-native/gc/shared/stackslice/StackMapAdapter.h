@@ -130,6 +130,7 @@ typedef struct StackMapIndex {
   StackMapTransitionHook transitionHook;
   void *transitionHookCtx;
   StackMapStats stats;
+  uint64_t gen;                   /* Monotonic generation for TLS lookup cache */
 } StackMapIndex;
 
 /*

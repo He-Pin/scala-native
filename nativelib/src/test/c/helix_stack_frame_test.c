@@ -2411,6 +2411,98 @@ static void test_step2_waiting_stacks_visitor_registration(void) {
     printf("[PASS] test_step2_waiting_stacks_visitor_registration\n");
 }
 
+typedef struct CacheTestTransCtx {
+    uintptr_t targetPc;
+    uint32_t calls;
+} CacheTestTransCtx;
+
+static bool cacheTestTransitionHook(uintptr_t strippedPC,
+                                    SafepointFrameInfo *outInfo, void *rawCtx) {
+    CacheTestTransCtx *ctx = (CacheTestTransCtx *)rawCtx;
+    ctx->calls++;
+    if (strippedPC != ctx->targetPc) {
+        return false;
+    }
+    memset(outInfo, 0, sizeof(*outInfo));
+    outInfo->mapOffset = REFMAP_EMPTY_OFFSET;
+    outInfo->frameSizeBytes = 64u;
+    outInfo->callerSpDeltaBytes = 64u;
+    outInfo->returnAddrOffset = 56;
+    return true;
+}
+
+static void test_stackmap_lookup_cache_and_aba(void) {
+    const uint64_t fnAddr = 0x70000ULL;
+    const uint32_t offDelta = 0x20U;
+    const uintptr_t exactPc = (uintptr_t)(fnAddr + offDelta);
+    const uintptr_t transPc = 0x80040ULL;
+    const uintptr_t missPc = 0x90040ULL;
+
+    Buf sm1 = {0}, sm2 = {0};
+    buildOneshotStackMap(&sm1, fnAddr, 64ULL, offDelta, 16, true);
+    buildOneshotStackMap(&sm2, fnAddr, 128ULL, offDelta, 16, true);
+
+    CacheTestTransCtx tctx = { .targetPc = transPc, .calls = 0u };
+    StackMapOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.allowNonPointerLocations = true;
+    opts.transitionHook = cacheTestTransitionHook;
+    opts.transitionHookCtx = &tctx;
+
+    StackMapIndex idx;
+    assert(StackMap_Parse(&idx, sm1.data, sm1.len, &opts) == SM_OK);
+    uint64_t gen1 = idx.gen;
+    assert(gen1 != 0ULL);
+
+    SafepointFrameInfo info;
+    /* EXACT lookup hit twice returns identical frameSizeBytes. */
+    assert(StackMap_Lookup(exactPc, &info, &idx) == SFS_LOOKUP_EXACT);
+    assert(info.frameSizeBytes == 64u);
+    assert(StackMap_Lookup(exactPc, &info, &idx) == SFS_LOOKUP_EXACT);
+    assert(info.frameSizeBytes == 64u);
+
+    /* C_TRANSITION lookup caches hook result so hook runs only once. */
+    tctx.calls = 0u;
+    assert(StackMap_Lookup(transPc, &info, &idx) == SFS_LOOKUP_C_TRANSITION);
+    assert(info.frameSizeBytes == 64u);
+    assert(tctx.calls == 1u);
+    for (int i = 0; i < 8; i++) {
+        assert(StackMap_Lookup(transPc, &info, &idx) == SFS_LOOKUP_C_TRANSITION);
+        assert(info.frameSizeBytes == 64u);
+    }
+    assert(tctx.calls == 1u);
+
+    /* UNKNOWN negative cache avoids repeated transitionHook invocations. */
+    tctx.calls = 0u;
+    assert(StackMap_Lookup(missPc, &info, &idx) == SFS_LOOKUP_UNKNOWN);
+    assert(tctx.calls == 1u);
+    for (int i = 0; i < 8; i++) {
+        assert(StackMap_Lookup(missPc, &info, &idx) == SFS_LOOKUP_UNKNOWN);
+    }
+    assert(tctx.calls == 1u);
+
+    /* ABA: destroy and re-parse at the exact same StackMapIndex address. */
+    StackMap_Destroy(&idx);
+    assert(idx.gen == 0ULL);
+    assert(StackMap_Parse(&idx, sm2.data, sm2.len, &opts) == SM_OK);
+    assert(idx.gen != 0ULL && idx.gen != gen1);
+    assert(StackMap_Lookup(exactPc, &info, &idx) == SFS_LOOKUP_EXACT);
+    assert(info.frameSizeBytes == 128u);
+
+    /* Eviction across 128 (> 64) distinct PCs still returns exact results. */
+    for (uint32_t i = 0; i < 128u; i++) {
+        uintptr_t pc = missPc + (uintptr_t)(i * 16u);
+        assert(StackMap_Lookup(pc, &info, &idx) == SFS_LOOKUP_UNKNOWN);
+    }
+    assert(StackMap_Lookup(exactPc, &info, &idx) == SFS_LOOKUP_EXACT);
+    assert(info.frameSizeBytes == 128u);
+
+    StackMap_Destroy(&idx);
+    free(sm1.data);
+    free(sm2.data);
+    printf("[PASS] test_stackmap_lookup_cache_and_aba\n");
+}
+
 int main(void) {
     test_fail_closed_missing_inputs();
     test_missing_eh_frame_falls_back();
@@ -2438,6 +2530,7 @@ int main(void) {
     test_step2_multishot_strip_c_shim_and_resume_rewind();
     test_step2_pre_cset_validate_relocatable();
     test_step2_waiting_stacks_visitor_registration();
+    test_stackmap_lookup_cache_and_aba();
     printf("ALL HelixStackFrame Stage 1+2+3+4+13+Step2 tests PASSED\n");
     return 0;
 }

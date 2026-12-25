@@ -14,6 +14,54 @@
 
 #define SM_HASH_EMPTY ((uint32_t)0xFFFFFFFFU)
 
+/* Direct-mapped per-thread PC lookup cache in front of the open-addressed
+ * hash table and C-transition CFI hook. Keyed by (idx, gen, key) so freeing
+ * and reallocating a StackMapIndex at the same address never serves stale
+ * entries. */
+#define SM_LOOKUP_CACHE_SIZE 64U
+#define SM_LOOKUP_CACHE_MASK (SM_LOOKUP_CACHE_SIZE - 1U)
+
+#if defined(_MSC_VER)
+#define SM_HAVE_TLS 1
+#define SM_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define SM_HAVE_TLS 1
+#define SM_THREAD_LOCAL __thread
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && \
+    !defined(__STDC_NO_THREADS__)
+#define SM_HAVE_TLS 1
+#define SM_THREAD_LOCAL _Thread_local
+#else
+#define SM_HAVE_TLS 0
+#endif
+
+static uint64_t g_smNextIndexGen = 0U;
+
+static uint64_t sm_next_index_gen(void) {
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_add_fetch(&g_smNextIndexGen, 1U, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER) && defined(_WIN64)
+  return (uint64_t)_InterlockedIncrement64(
+      (volatile __int64 *)&g_smNextIndexGen);
+#else
+  (void)g_smNextIndexGen;
+  return 0U;
+#endif
+}
+
+#if SM_HAVE_TLS
+typedef struct SmLookupCacheEntry {
+  const StackMapIndex *idx;
+  uint64_t gen;
+  uintptr_t key;
+  uint8_t status;
+  uint8_t valid;
+  SafepointFrameInfo info;
+} SmLookupCacheEntry;
+
+static SM_THREAD_LOCAL SmLookupCacheEntry g_smLookupCache[SM_LOOKUP_CACHE_SIZE];
+#endif
+
 /* Target architecture SP/FP DWARF register numbers for INDIRECT stack slots. */
 #if defined(__x86_64__) || defined(_M_X64)
 #define SM_ARCH_SP_DWARF_REG ((uint16_t)7U)  /* RSP */
@@ -1149,6 +1197,7 @@ int StackMap_Parse(StackMapIndex *idx,
   idx->count = uniqueCount;
   idx->stats.uniquePcs = uniqueCount;
   idx->stats.poolBytes = pool.size;
+  idx->gen = sm_next_index_gen();
   return SM_OK;
 
 fail:
@@ -1260,26 +1309,66 @@ static StackFrameLookupStatus lookup_with_transition_fallback(
     const StackMapIndex *idx,
     uintptr_t key,
     SafepointFrameInfo *outInfo) {
+#if SM_HAVE_TLS
+  const uint64_t gen = idx->gen;
+  SmLookupCacheEntry *ce = NULL;
+  if (gen != 0U) {
+    uint32_t slot = hash_pc(key) & SM_LOOKUP_CACHE_MASK;
+    ce = &g_smLookupCache[slot];
+    if (ce->valid && ce->idx == idx && ce->gen == gen && ce->key == key) {
+      if (ce->status != (uint8_t)SFS_LOOKUP_UNKNOWN) {
+        *outInfo = ce->info;
+      } else {
+        memset(outInfo, 0, sizeof(*outInfo));
+      }
+      return (StackFrameLookupStatus)ce->status;
+    }
+  }
+#endif
   StackFrameLookupStatus status = lookup_stripped_key(idx, key, outInfo);
   if (status == SFS_LOOKUP_EXACT) {
+#if SM_HAVE_TLS
+    if (ce != NULL) {
+      ce->idx = idx;
+      ce->gen = gen;
+      ce->key = key;
+      ce->status = (uint8_t)SFS_LOOKUP_EXACT;
+      ce->valid = 1U;
+      ce->info = *outInfo;
+    }
+#endif
     return SFS_LOOKUP_EXACT;
   }
   if (idx->transitionHook != NULL) {
     memset(outInfo, 0, sizeof(*outInfo));
     if (idx->transitionHook(key, outInfo, idx->transitionHookCtx) &&
         is_valid_transition_info(outInfo)) {
+#if SM_HAVE_TLS
+      if (ce != NULL) {
+        ce->idx = idx;
+        ce->gen = gen;
+        ce->key = key;
+        ce->status = (uint8_t)SFS_LOOKUP_C_TRANSITION;
+        ce->valid = 1U;
+        ce->info = *outInfo;
+      }
+#endif
       return SFS_LOOKUP_C_TRANSITION;
     }
     memset(outInfo, 0, sizeof(*outInfo));
   }
+#if SM_HAVE_TLS
+  if (ce != NULL) {
+    ce->idx = idx;
+    ce->gen = gen;
+    ce->key = key;
+    ce->status = (uint8_t)SFS_LOOKUP_UNKNOWN;
+    ce->valid = 1U;
+    memset(&ce->info, 0, sizeof(ce->info));
+  }
+#endif
   return SFS_LOOKUP_UNKNOWN;
 }
-
-/* TODO(StackMapAdapter): Improve lookup hot-path cache locality.
- * Consider adding a small per-thread direct-mapped PC cache in front of the
- * open-addressed hash table probe (and binary-search fallback) to reduce
- * cache-line misses on repeated safepoint lookups.
- */
 StackFrameLookupStatus StackMap_Lookup(uintptr_t strippedIP,
                                          SafepointFrameInfo *outInfo,
                                          void *lookupCtx) {
