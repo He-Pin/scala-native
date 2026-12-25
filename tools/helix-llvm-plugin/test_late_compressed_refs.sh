@@ -1,0 +1,301 @@
+#!/usr/bin/env sh
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 Scala Native Contributors
+#
+# Late compressed-reference lowering (GC_HELIX_LATE_COMPRESSED_REFS=1):
+# no i32 compressed reference may be live across a statepoint, whatever the
+# optimizer did with the opaque decode/encode helper calls.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+LLVM_BIN="${LLVM_BIN:-/usr/lib/llvm-16/bin}"
+LLVM_MAJOR="${LLVM_MAJOR:-16}"
+OPT="$LLVM_BIN/opt"
+LLC="$LLVM_BIN/llc"
+
+if [ ! -x "$OPT" ]; then
+  echo "error: opt not found at $OPT" >&2
+  exit 1
+fi
+
+PLUGIN="${1:-}"
+if [ -z "$PLUGIN" ]; then
+  BUILD_OUT=$(sh "$SCRIPT_DIR/build.sh" --target statepoint --llvm-major "$LLVM_MAJOR")
+  PLUGIN=$(printf '%s\n' "$BUILD_OUT" | tail -n 1)
+fi
+if [ ! -f "$PLUGIN" ]; then
+  echo "error: plugin not found at $PLUGIN" >&2
+  exit 1
+fi
+
+WORK_DIR=$(mktemp -d)
+[ -n "${KEEP_WORK_DIR:-}" ] || trap 'rm -rf "$WORK_DIR"' EXIT
+[ -z "${KEEP_WORK_DIR:-}" ] || echo "work dir: $WORK_DIR" >&2
+
+# Shared prelude: Helix state global and the helper definitions, shaped like the
+# ones the Scala backend emits (heap-only variants).
+cat > "$WORK_DIR/prelude.ll" << 'EOF_PRELUDE'
+target triple = "x86_64-pc-linux-gnu"
+
+%state = type { i8, i8, i8, i8, i64, i64, i64, i64, ptr, ptr, ptr }
+@scalanative_GC_helix_state = external global %state
+
+declare void @safepoint()
+declare void @may_throw()
+declare i32 @__gxx_personality_v0(...)
+
+define linkonce_odr hidden ptr addrspace(1) @helix_late_decode(i32 %e) #1 {
+entry:
+  %z = zext i32 %e to i64
+  %s = shl i64 %z, 3
+  %bp = getelementptr %state, ptr @scalanative_GC_helix_state, i32 0, i32 6
+  %b = load i64, ptr %bp, align 8, !invariant.load !0
+  %a = add i64 %b, %s
+  %nz = icmp ne i32 %e, 0
+  %m = sext i1 %nz to i64
+  %r = and i64 %a, %m
+  %raw = inttoptr i64 %r to ptr
+  %p = addrspacecast ptr %raw to ptr addrspace(1)
+  ret ptr addrspace(1) %p
+}
+
+define linkonce_odr hidden i32 @helix_late_encode(ptr addrspace(1) %p) #2 {
+entry:
+  %raw = addrspacecast ptr addrspace(1) %p to ptr
+  %a = ptrtoint ptr %raw to i64
+  %bp = getelementptr %state, ptr @scalanative_GC_helix_state, i32 0, i32 6
+  %b = load i64, ptr %bp, align 8, !invariant.load !0
+  %d = sub i64 %a, %b
+  %s = lshr i64 %d, 3
+  %t = trunc i64 %s to i32
+  %nz = icmp ne i64 %a, 0
+  %m = sext i1 %nz to i32
+  %r = and i32 %t, %m
+  ret i32 %r
+}
+
+attributes #1 = { noinline nounwind willreturn "helix-late-decode" }
+attributes #2 = { noinline nounwind willreturn "helix-late-encode" }
+!0 = !{}
+EOF_PRELUDE
+
+mk() {
+  # mk <name>: prelude followed by the body on stdin.
+  cat "$WORK_DIR/prelude.ll" - > "$WORK_DIR/$1.ll"
+}
+
+# 1. Decode sunk below a safepoint: only the i32 would cross.
+mk decode_sunk << 'EOF_T'
+define ptr addrspace(1) @t(ptr addrspace(1) %o) gc "statepoint-example" {
+entry:
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  %e = load i32, ptr %slot, align 4
+  call void @safepoint()
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  ret ptr addrspace(1) %p
+}
+EOF_T
+
+# 2. Encode hoisted above a safepoint: a stale index would be stored.
+mk encode_hoisted << 'EOF_T'
+define void @t(ptr addrspace(1) %o, ptr addrspace(1) %v) gc "statepoint-example" {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  call void @safepoint()
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  store i32 %e, ptr %slot, align 4
+  ret void
+}
+EOF_T
+
+# 3. Store-to-load forwarding across a safepoint: decode(encode(p)).
+mk round_trip << 'EOF_T'
+define ptr addrspace(1) @t(ptr addrspace(1) %v) gc "statepoint-example" {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  call void @safepoint()
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  ret ptr addrspace(1) %p
+}
+EOF_T
+
+# 4. Decode of a PHI whose inputs were loaded before a safepoint.
+mk decode_phi << 'EOF_T'
+define ptr addrspace(1) @t(ptr addrspace(1) %o, i1 %c) gc "statepoint-example" {
+entry:
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  br i1 %c, label %a, label %b
+a:
+  %e1 = load i32, ptr %slot, align 4
+  call void @safepoint()
+  br label %m
+b:
+  %slot2 = getelementptr i32, ptr %slot, i64 1
+  %e2 = load i32, ptr %slot2, align 4
+  br label %m
+m:
+  %e = phi i32 [ %e1, %a ], [ %e2, %b ]
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  ret ptr addrspace(1) %p
+}
+EOF_T
+
+# 5. Encode used by a PHI across an invoke safepoint.
+mk encode_phi_invoke << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v, i1 %c) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  br i1 %c, label %a, label %m
+a:
+  invoke void @may_throw() to label %m unwind label %lp
+lp:
+  %l = landingpad { ptr, i32 } cleanup
+  ret i32 0
+m:
+  %r = phi i32 [ %e, %a ], [ 7, %entry ]
+  ret i32 %r
+}
+EOF_T
+
+# 6. Loop: decode hoisted out of a loop with a safepoint inside, encode kept.
+mk loop << 'EOF_T'
+define void @t(ptr addrspace(1) %o, i64 %n) gc "statepoint-example" {
+entry:
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  %e = load i32, ptr %slot, align 4
+  br label %h
+h:
+  %i = phi i64 [ 0, %entry ], [ %i1, %h ]
+  call void @safepoint()
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  %ps = addrspacecast ptr addrspace(1) %p to ptr
+  %x = load i64, ptr %ps, align 8
+  %i1 = add i64 %i, %x
+  %d = icmp uge i64 %i1, %n
+  br i1 %d, label %x1, label %h
+x1:
+  ret void
+}
+EOF_T
+
+# 7. Function without a GC strategy: helpers are still inlined.
+mk no_gc << 'EOF_T'
+define ptr addrspace(1) @t(i32 %e) {
+entry:
+  %p = call ptr addrspace(1) @helix_late_decode(i32 %e)
+  ret ptr addrspace(1) %p
+}
+EOF_T
+
+# 8. Must be rejected: merged encodes stay live across a safepoint.
+mk reject_merged << 'EOF_T'
+define void @t(ptr addrspace(1) %o, ptr addrspace(1) %v, ptr addrspace(1) %w, i1 %c) gc "statepoint-example" {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  %e1 = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  br label %m
+b:
+  %e2 = call i32 @helix_late_encode(ptr addrspace(1) %w)
+  br label %m
+m:
+  %e = phi i32 [ %e1, %a ], [ %e2, %b ]
+  call void @safepoint()
+  %slot = addrspacecast ptr addrspace(1) %o to ptr
+  store i32 %e, ptr %slot, align 4
+  ret void
+}
+EOF_T
+
+cat > "$WORK_DIR/check.py" << 'EOF_PY'
+import re, sys
+name, path = sys.argv[1], sys.argv[2]
+text = open(path).read()
+m = re.search(r'define [^\n]*@t\(.*?\n}\n', text, re.S)
+if not m:
+    sys.exit(f"{name}: function @t not found")
+body = m.group(0)
+lines = body.split('\n')
+
+def fail(msg):
+    sys.stderr.write(body)
+    sys.exit(f"{name}: {msg}")
+
+if '@helix_late_' in body:
+    fail("helper call left in @t")
+
+if name == 'no_gc':
+    if 'inttoptr' not in body: fail("decode not inlined")
+    sys.exit(0)
+
+# Dataflow check over the textual IR: an i32/i64 SSA value defined before a
+# statepoint in a block must not be used after it in the same block unless it
+# is not a compressed value (derived from the load / the encode arithmetic).
+sp = [i for i, l in enumerate(lines) if '@llvm.experimental.gc.statepoint' in l]
+if not sp: fail("no statepoint emitted")
+if 'gc.relocate' not in body and name != 'encode_phi_invoke':
+    fail("no gc.relocate emitted")
+
+def first(pat):
+    for i, l in enumerate(lines):
+        if re.search(pat, l): return i
+    return -1
+
+if name == 'decode_sunk':
+    if not (0 <= first(r'inttoptr') < sp[0]): fail("decode not before statepoint")
+    ld = first(r'= load i32')
+    e = re.match(r'\s*(%[\w.]+) = load i32', lines[ld]).group(1)
+    for l in lines[sp[0] + 1:]:
+        if re.search(re.escape(e) + r'\b', l): fail("compressed value used after statepoint")
+elif name == 'encode_hoisted':
+    if not (first(r'ptrtoint') > sp[0]): fail("encode not after statepoint")
+    if first(r'ptrtoint') < first(r'gc.relocate'): fail("encode does not use relocated pointer")
+elif name == 'round_trip':
+    if 'inttoptr' in body or 'ptrtoint' in body: fail("round trip not folded")
+elif name == 'decode_phi':
+    if body.count('inttoptr') != 2: fail("expected one decode per incoming value")
+    blk_a = body.split('\na:')[1].split('\nb:')[0]
+    if not (blk_a.index('inttoptr') < blk_a.index('gc.statepoint')): fail("decode in block a not before statepoint")
+elif name == 'encode_phi_invoke':
+    after = body.split('invoke')[1]
+    if 'ptrtoint' not in after: fail("encode not recomputed after the invoke")
+elif name == 'loop':
+    hdr = body.split('\nh:')[0]
+    if 'inttoptr' not in hdr: fail("decode not materialized before the loop")
+    loop = body.split('\nh:')[1]
+    if 'inttoptr' in loop: fail("decode left inside the loop")
+EOF_PY
+
+run_case() {
+  name="$1"; level="$2"
+  in_ll="$WORK_DIR/$name.ll"
+  out_ll="$WORK_DIR/$name.$level.out.ll"
+  "$OPT" -load-pass-plugin="$PLUGIN" -passes="default<$level>" -S "$in_ll" -o "$out_ll"
+  "$OPT" -passes=verify -disable-output "$out_ll"
+  python3 "$WORK_DIR/check.py" "$name" "$out_ll"
+  if [ -x "$LLC" ]; then
+    "$LLC" -O2 -filetype=obj "$out_ll" -o "$WORK_DIR/$name.$level.o"
+  fi
+}
+
+for level in O0 O2; do
+  for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke loop no_gc; do
+    run_case "$name" "$level"
+  done
+done
+
+# The unrepairable case must be a hard error, not silently accepted.
+if "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
+    "$WORK_DIR/reject_merged.ll" -o "$WORK_DIR/reject_merged.out.ll" \
+    2> "$WORK_DIR/reject_merged.err"; then
+  echo "error: reject_merged was accepted" >&2
+  exit 1
+fi
+if ! grep -q "live across a safepoint" "$WORK_DIR/reject_merged.err"; then
+  echo "error: reject_merged failed for another reason:" >&2
+  cat "$WORK_DIR/reject_merged.err" >&2
+  exit 1
+fi
+
+echo "test_late_compressed_refs: OK (LLVM $LLVM_MAJOR)"

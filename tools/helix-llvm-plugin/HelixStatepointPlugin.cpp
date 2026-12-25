@@ -33,6 +33,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #include <algorithm>
@@ -99,6 +100,12 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   if (Name.starts_with("scalanative_GC_helix_card_")) return true;
   if (Name.starts_with("scalanative_GC_helix_weak_ref_")) return true;
   if (Name.starts_with("scalanative_atomic_")) return true;
+  // Offheap compressed-reference table lookups never poll or collect; they are
+  // also the only calls inside the late compressed-reference helpers below.
+  if (Name == "scalanative_GC_helix_compress_offheap" ||
+      Name == "scalanative_GC_helix_decompress_offheap") {
+    return true;
+  }
   if (Name == "scalanative_GC_helix_pin" ||
       Name == "scalanative_GC_helix_identity_hash_code" ||
       Name == "scalanative_GC_helix_atomic_cas_intptr" ||
@@ -125,11 +132,28 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   return false;
 }
 
+// Late compressed-reference helpers (`GC_HELIX_LATE_COMPRESSED_REFS=1`).
+//
+// The Scala backend emits compressed decode (`i32 -> ptr addrspace(1)`) and
+// encode (`ptr addrspace(1) -> i32`) at safepoint-crossing sites as calls to
+// small `noinline` helper definitions carrying one of these string attributes,
+// instead of inline arithmetic guarded by `GCHelixPinRefReg`. The helpers stay
+// opaque through the optimizer; this plugin repairs, verifies and inlines them
+// right before statepoint insertion (see `lowerLateCompressedRefs`).
+static constexpr const char *kLateDecodeAttr = "helix-late-decode";
+static constexpr const char *kLateEncodeAttr = "helix-late-encode";
+
+static bool isLateHelper(const Function *Callee) {
+  return Callee && (Callee->hasFnAttribute(kLateDecodeAttr) ||
+                    Callee->hasFnAttribute(kLateEncodeAttr));
+}
+
 static bool isSafepointCall(const CallBase &CB) {
   if (CB.isInlineAsm()) return false;
   if (CB.hasFnAttr("gc-leaf-function")) return false;
   if (const Function *Callee = CB.getCalledFunction()) {
     if (Callee->isIntrinsic()) return false;
+    if (isLateHelper(Callee)) return false;
     if (Callee->hasFnAttribute("gc-leaf-function")) return false;
     if (isKnownSafepointFreeName(Callee->getName())) return false;
   }
@@ -198,6 +222,12 @@ struct HelixStatepointStats {
   unsigned VarargThunksEmitted = 0;
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
+  unsigned LateDecodes = 0;
+  unsigned LateEncodes = 0;
+  unsigned LateDecodesRepaired = 0;
+  unsigned LateEncodesRepaired = 0;
+  unsigned LateRoundTripsFolded = 0;
+  unsigned LateHelpersInlined = 0;
 };
 
 // Base pointer derivation with conflict propagation across PHI/Select cycles
@@ -1005,6 +1035,379 @@ static void stripNonValidDataFromBody(Function &F) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Late compressed-reference lowering.
+//
+// Invariant established here, for every function with `gc "statepoint-example"`:
+// no compressed (i32) reference is live across a safepoint. Only 64-bit
+// `ptr addrspace(1)` values are, and those are relocated by the statepoint
+// rewrite that follows. The stack map format therefore needs no narrow slots.
+//
+// The optimizer is free to move, merge or duplicate the opaque helper calls
+// (they have no side effects). Whatever it did is repaired structurally:
+//   * decode(E) where E's definition and the decode are separated by a
+//     safepoint is re-materialized immediately after E's definition (through
+//     PHI and select nodes), so the 64-bit pointer is what crosses;
+//   * encode(P) whose result reaches a use across a safepoint is re-computed
+//     immediately before that use from the (relocated) pointer;
+//   * decode(encode(P)) across a safepoint folds to P.
+// Anything that cannot be repaired is a hard error rather than a miscompile.
+// ---------------------------------------------------------------------------
+
+static bool isLateDecodeCall(const Value *V) {
+  const auto *CI = dyn_cast_or_null<CallInst>(V);
+  if (!CI || CI->arg_size() != 1) return false;
+  const Function *Callee = CI->getCalledFunction();
+  return Callee && Callee->hasFnAttribute(kLateDecodeAttr);
+}
+
+static bool isLateEncodeCall(const Value *V) {
+  const auto *CI = dyn_cast_or_null<CallInst>(V);
+  if (!CI || CI->arg_size() != 1) return false;
+  const Function *Callee = CI->getCalledFunction();
+  return Callee && Callee->hasFnAttribute(kLateEncodeAttr);
+}
+
+// Integer-preserving operations a compressed value can flow through unchanged.
+static bool isCompressedPassThroughCast(const Instruction *I) {
+  return isa<TruncInst>(I) || isa<ZExtInst>(I) || isa<FreezeInst>(I) ||
+         isa<ExtractValueInst>(I) || isa<BitCastInst>(I);
+}
+
+[[noreturn]] static void lateRefFatal(const Function &F, const Twine &Why) {
+  report_fatal_error(Twine("HelixStatepointPlugin: function '") + F.getName() +
+                     "': " + Why +
+                     " (late compressed-reference lowering cannot keep a "
+                     "compressed reference from crossing a safepoint)");
+}
+
+struct LateRefContext {
+  Function &F;
+  DenseMap<const BasicBlock *, bool> BlockHasSafepoint;
+  // (helper, compressed value) -> materialized 64-bit pointer.
+  DenseMap<std::pair<Function *, Value *>, Value *> Decoded;
+
+  explicit LateRefContext(Function &Fn) : F(Fn) {}
+
+  static bool rangeHasSafepoint(BasicBlock::const_iterator B,
+                                BasicBlock::const_iterator E) {
+    for (; B != E; ++B) {
+      if (const auto *CB = dyn_cast<CallBase>(&*B)) {
+        if (isSafepointCall(*CB)) return true;
+      }
+    }
+    return false;
+  }
+
+  bool blockHasSafepoint(const BasicBlock *BB) {
+    auto It = BlockHasSafepoint.find(BB);
+    if (It != BlockHasSafepoint.end()) return It->second;
+    bool R = rangeHasSafepoint(BB->begin(), BB->end());
+    BlockHasSafepoint[BB] = R;
+    return R;
+  }
+
+  // True when a safepoint may execute after `Def` is defined and before the
+  // program point right before `UsePt` (or, with `ThroughTerminator`, right
+  // after the terminator `UsePt`, which is where a PHI use on that edge reads).
+  bool crossesSafepoint(const Value *Def, const Instruction *UsePt,
+                        bool ThroughTerminator = false) {
+    const BasicBlock *DefBB;
+    BasicBlock::const_iterator DefIt;
+    if (const auto *DefI = dyn_cast<Instruction>(Def)) {
+      if (const auto *II = dyn_cast<InvokeInst>(DefI)) {
+        DefBB = II->getNormalDest();
+        DefIt = DefBB->begin();
+      } else if (isa<PHINode>(DefI)) {
+        DefBB = DefI->getParent();
+        DefIt = DefBB->begin();
+      } else {
+        DefBB = DefI->getParent();
+        DefIt = std::next(DefI->getIterator());
+      }
+    } else if (isa<Argument>(Def)) {
+      DefBB = &F.getEntryBlock();
+      DefIt = DefBB->begin();
+    } else {
+      // Constants never go stale: static and null encodings do not move.
+      return false;
+    }
+
+    const BasicBlock *UseBB = UsePt->getParent();
+    BasicBlock::const_iterator UseEnd =
+        ThroughTerminator ? UseBB->end() : UsePt->getIterator();
+
+    if (DefBB == UseBB) {
+      // Dominance puts the definition first unless the value travels around a
+      // loop back to its own block, which the walk below covers.
+      bool DefFirst = true;
+      if (const auto *DefI = dyn_cast<Instruction>(Def)) {
+        if (!isa<PHINode>(DefI) && !isa<InvokeInst>(DefI) &&
+            DefI->getParent() == UseBB && DefI != UsePt) {
+          DefFirst = DefI->comesBefore(UsePt);
+        }
+      }
+      if (DefFirst) return rangeHasSafepoint(DefIt, UseEnd);
+    }
+
+    if (rangeHasSafepoint(UseBB->begin(), UseEnd)) return true;
+    SmallPtrSet<const BasicBlock *, 16> Seen;
+    SmallVector<const BasicBlock *, 16> Work;
+    for (const BasicBlock *P : predecessors(UseBB)) Work.push_back(P);
+    while (!Work.empty()) {
+      const BasicBlock *BB = Work.pop_back_val();
+      if (!Seen.insert(BB).second) continue;
+      if (BB == DefBB) {
+        if (rangeHasSafepoint(DefIt, BB->end())) return true;
+        continue;
+      }
+      if (blockHasSafepoint(BB)) return true;
+      for (const BasicBlock *P : predecessors(BB)) Work.push_back(P);
+    }
+    return false;
+  }
+
+  // Whether compressed value `E`, read at `UsePt`, may be stale there: either it
+  // crossed a safepoint itself or one of the values merged into it did.
+  bool compressedMayBeStale(Value *E, Instruction *UsePt,
+                            bool ThroughTerminator,
+                            SmallPtrSetImpl<Value *> &Visited) {
+    if (crossesSafepoint(E, UsePt, ThroughTerminator)) return true;
+    if (!Visited.insert(E).second) return false;
+    if (auto *PN = dyn_cast<PHINode>(E)) {
+      for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
+        if (compressedMayBeStale(PN->getIncomingValue(i),
+                                 PN->getIncomingBlock(i)->getTerminator(),
+                                 /*ThroughTerminator=*/true, Visited)) {
+          return true;
+        }
+      }
+    } else if (auto *SI = dyn_cast<SelectInst>(E)) {
+      return compressedMayBeStale(SI->getTrueValue(), SI, false, Visited) ||
+             compressedMayBeStale(SI->getFalseValue(), SI, false, Visited);
+    } else if (auto *I = dyn_cast<Instruction>(E)) {
+      if (isCompressedPassThroughCast(I)) {
+        return compressedMayBeStale(I->getOperand(0), I, false, Visited);
+      }
+    }
+    return false;
+  }
+
+  // First point at which a value is available.
+  Instruction *insertPtAfterDef(Value *Def) {
+    if (auto *II = dyn_cast<InvokeInst>(Def)) {
+      BasicBlock *ND = II->getNormalDest();
+      if (!ND->getSinglePredecessor()) {
+        ND = SplitEdge(II->getParent(), ND);
+        BlockHasSafepoint.clear();
+      }
+      return &*ND->getFirstInsertionPt();
+    }
+    if (auto *PN = dyn_cast<PHINode>(Def)) {
+      return &*PN->getParent()->getFirstInsertionPt();
+    }
+    if (auto *I = dyn_cast<Instruction>(Def)) return I->getNextNode();
+    return &*F.getEntryBlock().getFirstInsertionPt();
+  }
+
+  // 64-bit pointer for compressed value `E`, computed where `E` is defined.
+  Value *materializeDecoded(Value *E, CallInst *Proto) {
+    Function *Helper = Proto->getCalledFunction();
+    auto Key = std::make_pair(Helper, E);
+    auto It = Decoded.find(Key);
+    if (It != Decoded.end()) return It->second;
+
+    Type *PtrTy = Proto->getType();
+    if (isLateEncodeCall(E)) {
+      Value *P = cast<CallInst>(E)->getArgOperand(0);
+      if (P->getType() == PtrTy) {
+        Decoded[Key] = P;
+        return P;
+      }
+    }
+    if (auto *C = dyn_cast<Constant>(E)) {
+      if (C->isNullValue()) {
+        Value *N = Constant::getNullValue(PtrTy);
+        Decoded[Key] = N;
+        return N;
+      }
+    }
+    if (auto *PN = dyn_cast<PHINode>(E)) {
+      IRBuilder<> B(PN);
+      PHINode *NewPN = B.CreatePHI(PtrTy, PN->getNumIncomingValues());
+      Decoded[Key] = NewPN;
+      for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
+        NewPN->addIncoming(materializeDecoded(PN->getIncomingValue(i), Proto),
+                           PN->getIncomingBlock(i));
+      }
+      return NewPN;
+    }
+    if (auto *SI = dyn_cast<SelectInst>(E)) {
+      Value *T = materializeDecoded(SI->getTrueValue(), Proto);
+      Value *Fv = materializeDecoded(SI->getFalseValue(), Proto);
+      IRBuilder<> B(SI->getNextNode());
+      Value *NewSI = B.CreateSelect(SI->getCondition(), T, Fv);
+      Decoded[Key] = NewSI;
+      return NewSI;
+    }
+    if (auto *I = dyn_cast<Instruction>(E)) {
+      if (isCompressedPassThroughCast(I)) {
+        SmallPtrSet<Value *, 4> Visited;
+        if (compressedMayBeStale(I->getOperand(0), I, false, Visited)) {
+          lateRefFatal(F, "a cast of a compressed reference was moved past a "
+                          "safepoint");
+        }
+      }
+    }
+    IRBuilder<> B(insertPtAfterDef(E));
+    auto *NewCall = cast<CallInst>(Proto->clone());
+    NewCall->setArgOperand(0, E);
+    B.Insert(NewCall);
+    Decoded[Key] = NewCall;
+    return NewCall;
+  }
+};
+
+// Fails if a value derived from an encode through PHI/select/cast nodes reaches
+// one of its users across a safepoint.
+static void verifyEncodedForward(LateRefContext &Ctx, Instruction *V,
+                                 SmallPtrSetImpl<Instruction *> &Visited) {
+  if (!Visited.insert(V).second) return;
+  for (Use &U : V->uses()) {
+    auto *UI = dyn_cast<Instruction>(U.getUser());
+    if (!UI) continue;
+    bool IsPhiUse = isa<PHINode>(UI);
+    Instruction *UsePt =
+        IsPhiUse ? cast<PHINode>(UI)->getIncomingBlock(U)->getTerminator() : UI;
+    if (Ctx.crossesSafepoint(V, UsePt, IsPhiUse)) {
+      lateRefFatal(Ctx.F, "a merged compressed reference is live across a "
+                          "safepoint");
+    }
+    if (IsPhiUse || isa<SelectInst>(UI) || isCompressedPassThroughCast(UI)) {
+      verifyEncodedForward(Ctx, UI, Visited);
+    }
+  }
+}
+
+static void repairLateCompressedRefs(Function &F, HelixStatepointStats &Stats) {
+  SmallVector<CallInst *, 32> Decodes;
+  SmallVector<CallInst *, 32> Encodes;
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      if (auto *II = dyn_cast<InvokeInst>(&I)) {
+        if (isLateHelper(II->getCalledFunction())) {
+          lateRefFatal(F, "a late compressed-reference helper is invoked");
+        }
+      }
+      if (isLateDecodeCall(&I)) Decodes.push_back(cast<CallInst>(&I));
+      else if (isLateEncodeCall(&I)) Encodes.push_back(cast<CallInst>(&I));
+    }
+  }
+  if (Decodes.empty() && Encodes.empty()) return;
+  Stats.LateDecodes += Decodes.size();
+  Stats.LateEncodes += Encodes.size();
+
+  LateRefContext Ctx(F);
+
+  // Decodes first: a repaired decode(encode(P)) removes a use of the encode.
+  for (CallInst *D : Decodes) {
+    Value *E = D->getArgOperand(0);
+    SmallPtrSet<Value *, 8> Visited;
+    if (!Ctx.compressedMayBeStale(E, D, false, Visited)) continue;
+    bool RoundTrip = isLateEncodeCall(E);
+    Value *V = Ctx.materializeDecoded(E, D);
+    D->replaceAllUsesWith(V);
+    D->eraseFromParent();
+    Stats.LateDecodesRepaired++;
+    if (RoundTrip) Stats.LateRoundTripsFolded++;
+  }
+
+  for (CallInst *C : Encodes) {
+    SmallVector<Use *, 8> Uses;
+    for (Use &U : C->uses()) Uses.push_back(&U);
+    SmallVector<Instruction *, 4> Clones;
+    for (Use *U : Uses) {
+      auto *UI = dyn_cast<Instruction>(U->getUser());
+      if (!UI) continue;
+      Instruction *UsePt = UI;
+      bool IsPhiUse = false;
+      if (auto *PN = dyn_cast<PHINode>(UI)) {
+        IsPhiUse = true;
+        UsePt = PN->getIncomingBlock(*U)->getTerminator();
+      }
+      if (!Ctx.crossesSafepoint(C, UsePt, IsPhiUse)) continue;
+      Instruction *InsertPt = UsePt;
+      if (IsPhiUse && !isa<BranchInst>(UsePt) && !isa<SwitchInst>(UsePt)) {
+        // The value has to be computed after the terminator (an invoke).
+        BasicBlock *Mid = SplitEdge(UsePt->getParent(), UI->getParent());
+        Ctx.BlockHasSafepoint.clear();
+        InsertPt = Mid->getTerminator();
+      }
+      IRBuilder<> B(InsertPt);
+      auto *NewCall = cast<CallInst>(C->clone());
+      B.Insert(NewCall);
+      U->set(NewCall);
+      Clones.push_back(NewCall);
+      Stats.LateEncodesRepaired++;
+    }
+    SmallPtrSet<Instruction *, 8> Visited;
+    auto VerifyUsers = [&](Instruction *Enc) {
+      for (User *Usr : Enc->users()) {
+        auto *UI = dyn_cast<Instruction>(Usr);
+        if (UI && (isa<PHINode>(UI) || isa<SelectInst>(UI) ||
+                   isCompressedPassThroughCast(UI))) {
+          verifyEncodedForward(Ctx, UI, Visited);
+        }
+      }
+    };
+    for (Instruction *NC : Clones) VerifyUsers(NC);
+    if (C->use_empty()) C->eraseFromParent();
+    else VerifyUsers(C);
+  }
+}
+
+// Repairs and inlines every late compressed-reference helper call in `M`.
+static void lowerLateCompressedRefs(Module &M, HelixStatepointStats &Stats) {
+  SmallVector<Function *, 8> Helpers;
+  for (Function &F : M) {
+    if (isLateHelper(&F)) Helpers.push_back(&F);
+  }
+  if (Helpers.empty()) return;
+
+  SmallPtrSet<Function *, 32> Callers;
+  for (Function *H : Helpers) {
+    for (User *U : H->users()) {
+      if (auto *CB = dyn_cast<CallBase>(U)) {
+        if (CB->getCalledFunction() == H) Callers.insert(CB->getFunction());
+      }
+    }
+  }
+  for (Function &F : M) {
+    if (!Callers.count(&F) || isLateHelper(&F)) continue;
+    if (F.hasGC() && F.getGC() == "statepoint-example") {
+      repairLateCompressedRefs(F, Stats);
+    }
+  }
+
+  for (Function *H : Helpers) {
+    if (H->isDeclaration()) continue;
+    SmallVector<CallBase *, 32> Calls;
+    for (User *U : H->users()) {
+      if (auto *CB = dyn_cast<CallBase>(U)) {
+        if (CB->getCalledFunction() == H && CB->getFunction() != H) {
+          Calls.push_back(CB);
+        }
+      }
+    }
+    for (CallBase *CB : Calls) {
+      InlineFunctionInfo IFI;
+      if (InlineFunction(*CB, IFI).isSuccess()) Stats.LateHelpersInlined++;
+    }
+    H->removeDeadConstantUsers();
+    if (H->use_empty() && H->isDiscardableIfUnused()) H->eraseFromParent();
+  }
+}
+
 static void runOnFunction(Function &F, Module &M,
                           HelixStatepointStats &Stats,
                           unsigned &VarArgThunkCounter) {
@@ -1580,6 +1983,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     HelixStatepointStats Stats;
     unsigned VarArgThunkCounter = 0;
+    lowerLateCompressedRefs(M, Stats);
     for (Function &F : M) {
       runOnFunction(F, M, Stats, VarArgThunkCounter);
     }
@@ -1598,10 +2002,18 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " unwind_lp_used_skipped=" << Stats.UnwindLPSkippedUsed
              << " dead_relocs_pruned=" << Stats.DeadRelocsPruned
              << " non_dom_live=" << Stats.NonDomLiveFiltered
-             << " non_dom_base=" << Stats.NonDomBaseFallback << "\n";
+             << " non_dom_base=" << Stats.NonDomBaseFallback
+             << " late_decodes=" << Stats.LateDecodes
+             << " late_encodes=" << Stats.LateEncodes
+             << " late_decodes_repaired=" << Stats.LateDecodesRepaired
+             << " late_encodes_repaired=" << Stats.LateEncodesRepaired
+             << " late_round_trips_folded=" << Stats.LateRoundTripsFolded
+             << " late_helpers_inlined=" << Stats.LateHelpersInlined << "\n";
     }
-    return Stats.StatepointsEmitted > 0 ? PreservedAnalyses::none()
-                                        : PreservedAnalyses::all();
+    return (Stats.StatepointsEmitted > 0 || Stats.LateHelpersInlined > 0 ||
+            Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0)
+               ? PreservedAnalyses::none()
+               : PreservedAnalyses::all();
   }
 };
 
