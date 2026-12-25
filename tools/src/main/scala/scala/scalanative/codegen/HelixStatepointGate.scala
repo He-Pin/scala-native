@@ -179,19 +179,31 @@ private[scalanative] object HelixStatepointGate {
    *  left after the optimizer into a load and a test of the flag, and keeps
    *  the call, the statepoint and its spills on a cold path.
    *
-   *  On by default in precise-statepoint mode, where the plugin runs;
-   *  `GC_HELIX_INLINE_POLLS=0` (or `false`) keeps every poll a call.
+   *  On by default in precise-statepoint mode for optimized builds. A build
+   *  that LLVM does not optimize gives every value its own stack slot, and
+   *  the values merged after the cold path grow the frame of a small function
+   *  by about a quarter (208 to 256 bytes for a three-argument recursive
+   *  method on x86-64), which deep recursion on a fixed-size stack cannot
+   *  afford, so there every poll stays a call by default.
+   *  `GC_HELIX_INLINE_POLLS=0` (or `false`) keeps every poll a call;
+   *  `GC_HELIX_INLINE_POLLS=1` (or `true`) expands them in any build.
    */
   def useInlinePolls(
       useHelixGCBarriers: Boolean,
-      env: String => Option[String] = sys.env.get
+      optimizedBuild: Boolean,
+      env: String => Option[String]
   ): Boolean =
     isPreciseStatepointMode(useHelixGCBarriers, env) &&
-      !env("GC_HELIX_INLINE_POLLS").exists { s =>
-        val v = s.trim
-        v == "0" || v.equalsIgnoreCase("false")
-      }
+      (env("GC_HELIX_INLINE_POLLS").map(_.trim.toLowerCase) match {
+        case Some("0") | Some("false") => false
+        case Some("1") | Some("true")  => true
+        case _                         => optimizedBuild
+      })
 
   def useInlinePolls(meta: Metadata): Boolean =
-    useInlinePolls(meta.platform.useHelixGCBarriers, sys.env.get)
+    useInlinePolls(
+      meta.platform.useHelixGCBarriers,
+      optimizedBuild = meta.config.mode != build.Mode.debug,
+      sys.env.get
+    )
 }

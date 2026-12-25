@@ -156,24 +156,45 @@ class HelixCompilerOptsTest {
 
   @Test def inlinePollsFollowPreciseStatepointsAndCanBeTurnedOff(): Unit = {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
+    def pollsInlined(
+        helix: Boolean,
+        optimized: Boolean,
+        env: (String, String)*
+    ) = HelixStatepointGate.useInlinePolls(helix, optimized, envOf(env: _*))
     assertFalse(
       "Without the statepoint plugin nothing expands the poll",
-      HelixStatepointGate.useInlinePolls(true, envOf())
+      pollsInlined(true, true)
     )
     assertFalse(
       "Non-Helix GCs read another flag in their poll",
-      HelixStatepointGate.useInlinePolls(false, envOf(sp))
+      pollsInlined(false, true, sp)
     )
-    assertTrue(HelixStatepointGate.useInlinePolls(true, envOf(sp)))
-    assertTrue(
-      HelixStatepointGate.useInlinePolls(true, envOf(sp, "GC_HELIX_INLINE_POLLS" -> "1"))
-    )
+    assertTrue(pollsInlined(true, true, sp))
+    assertTrue(pollsInlined(true, true, sp, "GC_HELIX_INLINE_POLLS" -> "1"))
     Seq("0", "false", " FALSE ").foreach { off =>
       assertFalse(
         off,
-        HelixStatepointGate.useInlinePolls(true, envOf(sp, "GC_HELIX_INLINE_POLLS" -> off))
+        pollsInlined(true, true, sp, "GC_HELIX_INLINE_POLLS" -> off)
       )
     }
+  }
+
+  @Test def inlinePollsStayCallsInUnoptimizedBuildsUnlessForced(): Unit = {
+    val sp = "GC_HELIX_POST_OPT_SP" -> "1"
+    def pollsInlined(env: (String, String)*) =
+      HelixStatepointGate.useInlinePolls(true, false, envOf(env: _*))
+    assertFalse(
+      "An unoptimized build pays for the merged values with stack slots",
+      pollsInlined(sp)
+    )
+    Seq("1", "true", " TRUE ").foreach { on =>
+      assertTrue(on, pollsInlined(sp, "GC_HELIX_INLINE_POLLS" -> on))
+    }
+    assertFalse(pollsInlined(sp, "GC_HELIX_INLINE_POLLS" -> "0"))
+    assertFalse(
+      "Forcing it on still needs the statepoint plugin",
+      pollsInlined("GC_HELIX_INLINE_POLLS" -> "1")
+    )
   }
 
   @Test def lateCompressedRefsGateIsOptInAndNeedsPreciseStatepoints(): Unit = {
