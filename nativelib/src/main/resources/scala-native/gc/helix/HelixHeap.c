@@ -4206,6 +4206,18 @@ bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
     return ok;
 }
 
+void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch) {
+    if (batch == NULL || batch->count == 0U) {
+        return;
+    }
+    if (!HelixHeap_RegisterSpecialObjectBatch(heap, batch->items, batch->count,
+                                              false)) {
+        GC_LOG_ERROR("Helix GC: fatal OOM flushing worker specialBatch");
+        abort();
+    }
+    batch->count = 0U;
+}
+
 void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
                                          struct HelixMutatorThread *self,
                                          Object *obj) {

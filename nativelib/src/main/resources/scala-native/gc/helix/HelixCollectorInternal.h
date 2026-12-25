@@ -116,6 +116,7 @@ typedef struct YoungSlotCtx {
     HelixYoungPlabSet *youngPlabs;
     HelixAllocBuffer *oldPlab;
     HelixAllocBuffer *oldLeafPlab;
+    HelixSpecialBatchBuf *specialBatch;
 } YoungSlotCtx;
 
 // O(1) Double Card Table swap strictly inside STW (inspired by JEP 522):

@@ -2082,28 +2082,14 @@ static void *tryBumpInRawPtrRegion(HelixHeap *heap, uint32_t rId,
     return NULL;
 }
 
-static HelixRegion *allocOrReuseRawPtrRegion(HelixHeap *heap,
-                                             size_t alignedSize,
-                                             HelixReserveMode reserveMode) {
+static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
+                                               size_t alignedSize,
+                                               HelixReserveMode reserveMode) {
     uint32_t curId =
         atomic_load_explicit(&heap->activeRawPtrRegionId, memory_order_acquire);
-    if (curId != UINT32_MAX && curId < HelixHeap_CommittedRegions(heap)) {
-        HelixRegion *existing = &heap->regions[curId];
-        if (atomic_load_explicit(&existing->state, memory_order_acquire) ==
-                HELIX_REGION_YOUNG &&
-            atomic_load_explicit(&existing->bitmapState,
-                                 memory_order_acquire) == HELIX_BM_FULL &&
-            HelixRegion_HasFlag(existing, HELIX_REGION_FLAG_RAW_PTR) &&
-            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[curId],
-                                 memory_order_acquire) == HELIX_CSET_NONE) {
-            uintptr_t end =
-                HelixRegion_End(heap->heapBase, heap->regionShift, curId);
-            uintptr_t top =
-                atomic_load_explicit(&existing->top, memory_order_acquire);
-            if (top <= end && alignedSize <= (size_t)(end - top)) {
-                return existing;
-            }
-        }
+    void *ptr = tryBumpInRawPtrRegion(heap, curId, alignedSize);
+    if (ptr != NULL) {
+        return ptr;
     }
     HelixRegion *r =
         helix_allocRegionMode(heap, HELIX_REGION_YOUNG, 0, reserveMode, true);
@@ -2121,13 +2107,9 @@ static HelixRegion *allocOrReuseRawPtrRegion(HelixHeap *heap,
             &heap->activeRawPtrRegionId, &expected, r->id, memory_order_acq_rel,
             memory_order_acquire)) {
         returnUntouchedFreshRegion(heap, r, HELIX_REGION_YOUNG);
-        if (expected != UINT32_MAX &&
-            expected < HelixHeap_CommittedRegions(heap)) {
-            return &heap->regions[expected];
-        }
-        return NULL;
+        return tryBumpInRawPtrRegion(heap, expected, alignedSize);
     }
-    return r;
+    return tryBumpInRawPtrRegion(heap, r->id, alignedSize);
 }
 
 static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
@@ -2143,17 +2125,8 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
 
     if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
         for (int attempt = 0; attempt < 8; attempt++) {
-            HelixRegion *epsR =
-                allocOrReuseRawPtrRegion(heap, alignedSize, HELIX_RESERVE_GC);
-            if (epsR != NULL) {
-                ptr = tryBumpInRawPtrRegion(heap, epsR->id, alignedSize);
-                if (ptr != NULL) {
-                    return ptr;
-                }
-            }
-            activeId = atomic_load_explicit(&heap->activeRawPtrRegionId,
-                                            memory_order_acquire);
-            ptr = tryBumpInRawPtrRegion(heap, activeId, alignedSize);
+            ptr = tryAllocFromOrInstallRawPtrRegion(heap, alignedSize,
+                                                    HELIX_RESERVE_GC);
             if (ptr != NULL) {
                 return ptr;
             }
@@ -2166,19 +2139,11 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     int stalls = 0;
     int fullsObserved = 0;
     for (int attempt = 0; attempt < 12; attempt++) {
-        activeId = atomic_load_explicit(&heap->activeRawPtrRegionId,
-                                        memory_order_acquire);
-        ptr = tryBumpInRawPtrRegion(heap, activeId, alignedSize);
+        ptr = tryAllocFromOrInstallRawPtrRegion(heap, alignedSize,
+                                                HELIX_RESERVE_NONE);
         if (ptr != NULL)
             return ptr;
 
-        HelixRegion *r =
-            allocOrReuseRawPtrRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-        if (r != NULL) {
-            ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
         bool evacRunning =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
             atomic_load_explicit(&heap->oldGroupEvacActive,
@@ -2202,21 +2167,15 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
             }
         }
     }
-    HelixRegion *r =
-        allocOrReuseRawPtrRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-    if (r != NULL) {
-        ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize);
+    ptr = tryAllocFromOrInstallRawPtrRegion(heap, alignedSize,
+                                            HELIX_RESERVE_NONE);
+    if (ptr != NULL)
+        return ptr;
+    if (canMutatorDipIntoEvacReserve(heap, fullsObserved)) {
+        ptr = tryAllocFromOrInstallRawPtrRegion(heap, alignedSize,
+                                                HELIX_RESERVE_MUTATOR_DIP);
         if (ptr != NULL)
             return ptr;
-    }
-    if (canMutatorDipIntoEvacReserve(heap, fullsObserved)) {
-        r = allocOrReuseRawPtrRegion(heap, alignedSize,
-                                     HELIX_RESERVE_MUTATOR_DIP);
-        if (r != NULL) {
-            ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
     }
     bool dummy = false;
     return allocRawMemory(heap, alignedSize, false, true, &dummy);

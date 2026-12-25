@@ -377,12 +377,19 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         if (csetTag == HELIX_CSET_YOUNG) {
             if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
                                              HELIX_REGION_FLAG_RAW_PTR))) {
-                // `obj` was allocated in a dedicated `RAW_PTR` Young region
-                // (where transient dead `OLD`-target `BoxedPtr`s skipped
-                // `specialObjects` while `!oldGcActive`); now that `copy`
-                // survived Young GC, register it if it targets any movable
-                // Young/Old region.
-                HelixHeap_RegisterRawPtrOwnerIfMovable(heap, copy, true, false);
+                // `obj` came from a dedicated `RAW_PTR` Young region where
+                // dead `OLD`-target `BoxedPtr`s skipped `specialObjects` while
+                // `!oldGcActive`. Now that `copy` survived Young GC, register
+                // it if it targets any movable Young/Old region: GC workers
+                // batch into `youngCtx->specialBatch` (flushed before any STW
+                // yield/exit), while mutator LVB / Young assist paths use
+                // lock-free `self->specialBuf` (drained at every STW / exit).
+                HelixSpecialBatchBuf *batchBuf =
+                    (youngCtx != NULL) ? youngCtx->specialBatch : NULL;
+                bool useMutatorBuf =
+                    (batchBuf == NULL && currentMutatorThread != NULL);
+                HelixHeap_RegisterRawPtrOwnerIfMovableEx(
+                    heap, copy, true, useMutatorBuf, true, batchBuf);
             }
             if (youngCtx != NULL && youngCtx->stats != NULL) {
                 youngCtx->stats->copiedBytes += size;

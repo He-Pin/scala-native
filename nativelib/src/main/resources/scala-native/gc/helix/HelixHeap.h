@@ -1511,13 +1511,43 @@ bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
 bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
                                                       uint32_t regionId,
                                                       const Object *obj);
+#define HELIX_SPECIAL_BATCH_CAP 64U
+
+typedef struct HelixSpecialBatchBuf {
+    Object *items[HELIX_SPECIAL_BATCH_CAP];
+    uint32_t count;
+} HelixSpecialBatchBuf;
+
 bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj);
 bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj);
 bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
                                           size_t count, bool dropResumed);
+void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch);
+static inline void HelixSpecialBatch_Flush(HelixHeap *heap,
+                                           HelixSpecialBatchBuf *batch) {
+    if (UNLIKELY(batch != NULL && batch->count > 0U)) {
+        HelixHeap_FlushSpecialBatch(heap, batch);
+    }
+}
+static inline void HelixSpecialBatch_Push(HelixHeap *heap,
+                                          HelixSpecialBatchBuf *batch,
+                                          Object *obj) {
+    if (batch->count > 0U && batch->items[batch->count - 1U] == obj) {
+        return;
+    }
+    if (UNLIKELY(batch->count >= HELIX_SPECIAL_BATCH_CAP)) {
+        HelixHeap_FlushSpecialBatch(heap, batch);
+    }
+    batch->items[batch->count++] = obj;
+}
 void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
                                          struct HelixMutatorThread *self,
                                          Object *obj);
+void HelixHeap_RegisterRawPtrOwnerIfMovableEx(HelixHeap *heap, Object *obj,
+                                              bool alwaysRegisterOld,
+                                              bool useMutatorBuf,
+                                              bool allocBitAlreadySet,
+                                              HelixSpecialBatchBuf *batchBuf);
 void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
                                             bool alwaysRegisterOld,
                                             bool useMutatorBuf);

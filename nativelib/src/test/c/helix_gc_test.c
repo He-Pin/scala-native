@@ -18827,6 +18827,44 @@ static NOINLINE void test68SetupUnescapedYoungPtr(Rtti *boxedPtrRtti,
     *rootSlot = uBp;
 }
 
+#define TEST68_BATCH_SURVIVOR_COUNT (HELIX_SPECIAL_BATCH_CAP * 2U + 32U)
+
+static inline uint8_t test68BatchPatternByte(size_t idx) {
+    return (uint8_t)(((idx * 31U) + 7U) & 0xFFU);
+}
+
+static NOINLINE void
+test68PopulateBatchRawPtrSurvivors(Rtti *boxedPtrRtti, ArrayHeader *oldHolder,
+                                   uint8_t *oldBytes,
+                                   uint32_t *outSrcRegionIds) {
+    _Static_assert(sizeof(ArrayHeader) % _Alignof(HelixRef_t) == 0U,
+                   "HelixRef_t payload must be aligned after ArrayHeader");
+    _Static_assert(TEST68_BATCH_SURVIVOR_COUNT <= 4096U,
+                   "batch offsets must stay inside the 4096-byte target array");
+    HelixRef_t *slots = (HelixRef_t *)(oldHolder + 1);
+    for (uint32_t i = 0U; i < TEST68_BATCH_SURVIVOR_COUNT; i++) {
+        TestBoxedPtr *bp =
+            (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+                boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(bp != NULL);
+        uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)bp);
+        assert(HelixRegion_HasFlag(&helixHeap.regions[rIdx],
+                                   HELIX_REGION_FLAG_RAW_PTR));
+        outSrcRegionIds[i] = rIdx;
+        size_t off = (i + 1U == TEST68_BATCH_SURVIVOR_COUNT) ? 4095U : i;
+        bp->rawPtr = oldBytes + off;
+        // Target is in OLD while !oldGcActive -> fast filter skips global
+        // specialObjects until these BoxedPtrs actually survive Young GC.
+        scalanative_GC_helix_register_raw_ptr_owner(bp);
+        // `HelixSlot_Store(..., false, ...)` is a raw narrow-slot release store
+        // without card marking; mark each slot's card immediately before the
+        // next GC-capable allocation so a mid-loop Young GC cannot miss it.
+        HelixSlot_Store(&slots[i], false, (uintptr_t)bp, memory_order_release);
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[i],
+                                    sizeof(HelixRef_t));
+    }
+}
+
 static NOINLINE uint32_t test68AllocTransientInHeapPtrs(Rtti *boxedPtrRtti) {
     ArrayHeader *transientArr =
         (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
@@ -18844,6 +18882,114 @@ static NOINLINE uint32_t test68AllocTransientInHeapPtrs(Rtti *boxedPtrRtti) {
         scalanative_GC_helix_register_raw_ptr_owner(inBp);
     }
     return arrRIdx;
+}
+
+static volatile uintptr_t test68BatchExpectedPayloadInv = 0U;
+
+static NOINLINE size_t test68SetupBatchSurvivorScenario(
+    Rtti *boxedPtrRtti, void **holderSlot, void **oldArrSlot,
+    uint32_t *outOldArrRIdx, uint32_t *outSrcRawRIds) {
+    ArrayHeader *batchHolder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, TEST68_BATCH_SURVIVOR_COUNT, sizeof(HelixRef_t));
+    assert(batchHolder != NULL);
+    *holderSlot = batchHolder;
+    for (int g = 0; g < 4; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    batchHolder = (ArrayHeader *)(*holderSlot);
+    uint32_t holderRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)batchHolder);
+    assert(atomic_load_explicit(&helixHeap.regions[holderRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+
+    // Allocate & promote `batchOldArr` in a separate Young->Old cycle so it
+    // lands in a completely disjoint OLD region from `batchHolder` (ensuring
+    // `*holderSlot` cannot accidentally pin `batchOldArr`'s region).
+    ArrayHeader *batchOldArr =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+    assert(batchOldArr != NULL);
+    uint8_t *initBytes = (uint8_t *)(batchOldArr + 1);
+    for (size_t j = 0U; j < 4096U; j++) {
+        initBytes[j] = test68BatchPatternByte(j);
+    }
+    initBytes = NULL;
+    *oldArrSlot = batchOldArr;
+    for (int g = 0; g < 4; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    batchHolder = (ArrayHeader *)(*holderSlot);
+    batchOldArr = (ArrayHeader *)(*oldArrSlot);
+    holderRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)batchHolder);
+    uint32_t oldArrRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)batchOldArr);
+    assert(atomic_load_explicit(&helixHeap.regions[holderRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(atomic_load_explicit(&helixHeap.regions[oldArrRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    assert(oldArrRIdx != holderRIdx);
+    // Bitwise-invert into an unregistered volatile static so conservative
+    // stack/register root scanning across `CollectYoung`/`CollectOld` can
+    // never observe a raw heap address into `batchOldArr` and pin its region.
+    test68BatchExpectedPayloadInv = ~(uintptr_t)(batchOldArr + 1);
+
+    size_t specBeforeBatch = helixHeap.specialObjectCount;
+    test68PopulateBatchRawPtrSurvivors(
+        boxedPtrRtti, batchHolder, (uint8_t *)(batchOldArr + 1), outSrcRawRIds);
+    HelixHeap_FlushAllMutatorSpecialBufsSTW(&helixHeap);
+    assert(helixHeap.specialObjectCount == specBeforeBatch);
+
+    *oldArrSlot = NULL;
+    *outOldArrRIdx = oldArrRIdx;
+    return specBeforeBatch;
+}
+
+static NOINLINE size_t test68RunBatchSurvivorScenario(Rtti *boxedPtrRtti,
+                                                      void **holderSlot,
+                                                      void **oldArrSlot) {
+    // Isolate all `batchOldArr`/`initBytes` pointers inside a dead callee frame
+    // (`test68SetupBatchSurvivorScenario`) so no live pointer into
+    // `batchOldArr` can exist anywhere in this frame across `CollectYoung` and
+    // `CollectOld` (even under -O0 / ASan / TSan / UBSan).
+    uint32_t oldArrRIdx = UINT32_MAX;
+    uint32_t srcRawRIds[TEST68_BATCH_SURVIVOR_COUNT];
+    size_t specBeforeBatch = test68SetupBatchSurvivorScenario(
+        boxedPtrRtti, holderSlot, oldArrSlot, &oldArrRIdx, srcRawRIds);
+    assert(oldArrRIdx != UINT32_MAX);
+
+    test61ScrubStack();
+    HelixCollector_CollectYoung(&helixHeap, true);
+    // Exact equality checks both completeness (zero dropped entries across
+    // overflow + tail flushes) and zero spurious duplicate registrations.
+    assert(helixHeap.specialObjectCount ==
+           specBeforeBatch + TEST68_BATCH_SURVIVOR_COUNT);
+
+    test61ScrubStack();
+    HelixCollector_CollectOld(&helixHeap, true);
+    // Spawns and joins a short-lived mutator thread that allocates & fills
+    // scratch arrays so any prematurely freed/unpinned region is overwritten.
+    test68RunOverwriteInNewThread();
+    assert(atomic_load_explicit(&helixHeap.regions[oldArrRIdx].state,
+                                memory_order_acquire) == HELIX_REGION_OLD);
+    uintptr_t expectedPayloadAddr = ~test68BatchExpectedPayloadInv;
+    ArrayHeader *hBatchCheck = (ArrayHeader *)(*holderSlot);
+    assert(hBatchCheck != NULL);
+    HelixRef_t *batchSlots = (HelixRef_t *)(hBatchCheck + 1);
+    for (uint32_t i = 0U; i < TEST68_BATCH_SURVIVOR_COUNT; i++) {
+        TestBoxedPtr *bp = (TestBoxedPtr *)HelixSlot_Load(&batchSlots[i], false,
+                                                          memory_order_acquire);
+        assert(bp != NULL && bp->rawPtr != NULL);
+        // Unpinned RAW_PTR Young region is evacuated (never promoted in place).
+        assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)bp) !=
+               srcRawRIds[i]);
+        size_t off = (i + 1U == TEST68_BATCH_SURVIVOR_COUNT) ? 4095U : i;
+        assert(*(const uint8_t *)bp->rawPtr == test68BatchPatternByte(off));
+        const uint8_t *base = (const uint8_t *)bp->rawPtr - off;
+        assert((uintptr_t)base == expectedPayloadAddr);
+        assert(base[0] == test68BatchPatternByte(0U) &&
+               base[2048] == test68BatchPatternByte(2048U) &&
+               base[4095] == test68BatchPatternByte(4095U));
+    }
+    return specBeforeBatch;
 }
 
 static void
@@ -19042,6 +19188,37 @@ test_boxed_interior_pointers_keep_young_medium_humongous_alive(void) {
         test61ScrubStack();
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
         assert(helixHeap.specialObjectCount <= specStart);
+
+        // (e) Worker-local `HelixSpecialBatchBuf` overflow + tail flush:
+        //     Allocate `2 * HELIX_SPECIAL_BATCH_CAP + 32` surviving `BoxedPtr`s
+        //     into unpinned `RAW_PTR` Young region(s) reachable ONLY through an
+        //     `OLD` `Object[]` holder, targeting a disjoint `OLD_LEAF`
+        //     `ByteArray` while `!oldGcActive` (0 delta over `specBeforeBatch`
+        //     pre-GC). Parallel Young GC evacuates all survivors through
+        //     worker-local `specialBatch` (exact count delta asserted),
+        //     subsequent Old Group Evacuation keeps the `OLD_LEAF` array pinned
+        //     at its original address with intact pattern bytes across all
+        //     pointers, and Full STW prunes all entries back to
+        //     `<= specBeforeBatch` after dropping the holder.
+        static void *test68BatchHolderSlot = NULL;
+        static void *test68BatchOldArrSlot = NULL;
+        test68BatchHolderSlot = NULL;
+        test68BatchOldArrSlot = NULL;
+        HelixHeap_AddCustomRoots(&helixHeap, &test68BatchHolderSlot,
+                                 &test68BatchHolderSlot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &test68BatchOldArrSlot,
+                                 &test68BatchOldArrSlot + 1);
+        size_t specBeforeBatch = test68RunBatchSurvivorScenario(
+            boxedPtrRtti, &test68BatchHolderSlot, &test68BatchOldArrSlot);
+        test68BatchHolderSlot = NULL;
+        test68BatchOldArrSlot = NULL;
+        HelixHeap_RemoveCustomRoots(&helixHeap, &test68BatchHolderSlot,
+                                    &test68BatchHolderSlot + 1);
+        HelixHeap_RemoveCustomRoots(&helixHeap, &test68BatchOldArrSlot,
+                                    &test68BatchOldArrSlot + 1);
+        test61ScrubStack();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        assert(helixHeap.specialObjectCount <= specBeforeBatch);
     }
 
     printf("[Test 68] PASS (BoxedPtr 256B..1MB start/mid/last, 1x/5x GC + "
