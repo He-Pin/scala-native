@@ -105,7 +105,12 @@ struct OptStats {
   unsigned SatbSkippedAtomic = 0;
   unsigned SatbSkippedSafepoint = 0;
   unsigned SatbSkippedPriorStore = 0;
+  unsigned SatbElidedDirect = 0;
   unsigned CardElidedNull = 0;
+  unsigned CardElidedFastNull = 0;
+  unsigned CardElidedFresh = 0;
+  unsigned CardElidedNonHeap = 0;
+  unsigned AttrsApplied = 0;
   unsigned LoadBarriersTotal = 0;
   unsigned LBElidedNullCheck = 0;
   unsigned LBElidedDup = 0;
@@ -122,7 +127,6 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   if (Name == "scalanative_GC_helix_pin" ||
       Name == "scalanative_GC_helix_identity_hash_code" ||
       Name == "scalanative_GC_helix_atomic_cas_intptr" ||
-      Name == "scalanative_GC_helix_arraycopy_refs" ||
       Name == "scalanative_GC_helix_clone_barrier" ||
       Name == "scalanative_currentThread" ||
       Name == "scalanative_currentThreadInfo" ||
@@ -168,6 +172,73 @@ static bool isHelixAllocFunctionName(StringRef Name) {
          Name == "scalanative_GC_alloc";
 }
 
+// `HELIX_MIN_REGION_SHIFT` is 17 (128 KB), so sizes > 64 KB may route to
+// large/non-young regions.
+static constexpr uint64_t kHelixMinRegionSizeHalf = (1ULL << 17) / 2;
+
+static bool isYoungOnlyAllocFunctionName(StringRef Name) {
+  return Name == "scalanative_GC_alloc_small";
+}
+
+// Conservative check: `HelixHeap_AllocSmall` routes intrinsic-pinned RTTIs
+// (e.g. conservative `BlobArray`) to pinned/non-young regions. Without an
+// explicit non-pinned IR contract from codegen, bail out conservatively.
+static bool isProvablyNonPinnedRtti(const Value * /*Rtti*/) {
+  return false;
+}
+
+static bool isNonHeapTarget(const Value *BaseObj) {
+  if (!BaseObj) return false;
+  if (isa<AllocaInst>(BaseObj)) return true;
+  if (const auto *GV = dyn_cast<GlobalVariable>(BaseObj)) {
+    return GV->isConstant();
+  }
+  return false;
+}
+
+static bool isCardBarrierName(StringRef Name) {
+  return Name == "scalanative_GC_helix_card_fast";
+}
+
+// Proven non-freeing void slow-path helpers (no malloc/free/workqueue push).
+static bool isNoFreeVoidBarrierSlowPath(StringRef Name) {
+  return Name == "scalanative_GC_helix_card_fast" ||
+         Name == "scalanative_GC_helix_pin";
+}
+
+// Void SATB slow paths: may transitively reach `HelixWorkQueue_PushItems`
+// (`malloc`/`free`), so they must NOT receive `nofree`.
+static bool isSatbVoidBarrierSlowPath(StringRef Name) {
+  return Name == "scalanative_GC_helix_satb_barrier" ||
+         Name == "scalanative_GC_helix_satb_fast" ||
+         Name == "scalanative_GC_helix_satb_barrier_wide" ||
+         Name == "scalanative_GC_helix_satb_wide_fast";
+}
+
+// Read-barrier slow paths: may transitively reach `HelixWorkQueue_PushItems`,
+// so they must NOT receive `nofree`.
+static bool isLvbBarrierSlowPath(StringRef Name) {
+  return Name == "scalanative_GC_helix_load_barrier" ||
+         Name == "scalanative_GC_helix_load_barrier_fast" ||
+         Name == "scalanative_GC_helix_load_barrier_wide" ||
+         Name == "scalanative_GC_helix_load_barrier_wide_fast";
+}
+
+// Proven non-freeing leaf barrier helper.
+static bool isNoFreeLeafBarrierHelper(StringRef Name) {
+  return Name == "scalanative_GC_helix_weak_ref_refers_to";
+}
+
+// Other leaf barrier helpers that may allocate/free workqueue chunks.
+// NOTE: `scalanative_GC_helix_arraycopy_refs` calls `scalanative_GC_yield()`
+// and MUST NOT be listed here or marked `gc-leaf-function`.
+static bool isLeafBarrierHelperMayFree(StringRef Name) {
+  return Name == "scalanative_GC_helix_satb_keep_alive" ||
+         Name == "scalanative_GC_helix_weak_ref_get" ||
+         Name == "scalanative_GC_helix_identity_hash_code" ||
+         Name == "scalanative_GC_helix_clone_barrier";
+}
+
 // Return the Instruction defining the fresh GC allocation if V is directly
 // returned by a Helix GC allocator (pre-statepoint call/invoke or
 // post-statepoint `gc.result` of a `gc.statepoint` calling that allocator).
@@ -196,6 +267,36 @@ static const Instruction *getFreshAllocInst(const Value *V) {
     }
   }
   return nullptr;
+}
+
+static bool isYoungOnlyFreshAllocInst(const Instruction *AllocInst) {
+  if (!AllocInst) return false;
+  const Function *Callee = nullptr;
+  const Value *RttiArg = nullptr;
+  const Value *SizeArg = nullptr;
+
+  if (const auto *II = dyn_cast<IntrinsicInst>(AllocInst)) {
+    if (II->getIntrinsicID() == Intrinsic::experimental_gc_result) {
+      if (const auto *SP = dyn_cast<GCStatepointInst>(II->getArgOperand(0))) {
+        Callee = SP->getActualCalledFunction();
+        if (SP->arg_size() >= 2) {
+          RttiArg = SP->getArgOperand(0);
+          SizeArg = SP->getArgOperand(1);
+        }
+      }
+    }
+  } else if (const auto *CB = dyn_cast<CallBase>(AllocInst)) {
+    Callee = CB->getCalledFunction();
+    if (CB->arg_size() >= 2) {
+      RttiArg = CB->getArgOperand(0);
+      SizeArg = CB->getArgOperand(1);
+    }
+  }
+
+  if (!Callee || !isYoungOnlyAllocFunctionName(Callee->getName())) return false;
+  const auto *SizeCI = dyn_cast_or_null<ConstantInt>(SizeArg);
+  if (!SizeCI || SizeCI->getZExtValue() > kHelixMinRegionSizeHalf) return false;
+  return isProvablyNonPinnedRtti(RttiArg);
 }
 
 // Strip addrspacecast / bitcast / GEP to locate the underlying object base.
@@ -877,26 +978,284 @@ static bool isColdSatbBlock(const BasicBlock *Mid,
   return true;
 }
 
-// Verify that between AllocInst and StopBefore (in PredBB, or walking back
-// across up to MaxHops simple single-entry/diamond predecessors):
-//   - No safepoint / invoke / non-leaf call / fence / inline asm occurs.
-//   - No atomic CAS / RMW occurs on BaseObj.
-//   - No prior store writes to BaseObj's Slot (or any unknown/aliasing offset),
-//     proving `*Slot` is still freshly zero-initialized (`null`).
-static bool isFreshZeroedSlot(const Instruction *AllocInst,
-                              const Value *BaseObj,
-                              const Value *Slot,
-                              const BasicBlock *PredBB,
-                              OptStats &Stats) {
-  const DataLayout &DL = AllocInst->getModule()->getDataLayout();
+// Conservatively return true if `V` can originate from `BaseObj` through
+// casts, GEPs, `ptrtoint`/`inttoptr`, `select`, `phi`, aggregate
+// insert/extract, or integer arithmetic.
+static bool valueMayDeriveFromBase(const Value *V, const Value *BaseObj) {
+  if (!V || !BaseObj) return false;
+  SmallVector<const Value *, 16> Worklist;
+  SmallPtrSet<const Value *, 32> Visited;
+  Worklist.push_back(V);
+  Visited.insert(V);
+  unsigned Steps = 0;
+
+  while (!Worklist.empty() && Steps++ < 32) {
+    const Value *Cur = Worklist.pop_back_val();
+    if (Cur == BaseObj) return true;
+    auto push = [&](const Value *Op) {
+      if (Op && !isa<Constant>(Op) && Visited.insert(Op).second) {
+        Worklist.push_back(Op);
+      }
+    };
+    if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(Cur)) {
+      push(ASC->getPointerOperand());
+    } else if (const auto *BC = dyn_cast<BitCastOperator>(Cur)) {
+      push(BC->getOperand(0));
+    } else if (const auto *GEP = dyn_cast<GEPOperator>(Cur)) {
+      push(GEP->getPointerOperand());
+    } else if (const auto *PTI = dyn_cast<PtrToIntOperator>(Cur)) {
+      push(PTI->getPointerOperand());
+    } else if (const auto *ITP = dyn_cast<IntToPtrInst>(Cur)) {
+      push(ITP->getOperand(0));
+    } else if (const auto *Sel = dyn_cast<SelectInst>(Cur)) {
+      push(Sel->getTrueValue());
+      push(Sel->getFalseValue());
+    } else if (const auto *PN = dyn_cast<PHINode>(Cur)) {
+      for (const Value *In : PN->incoming_values()) {
+        push(In);
+      }
+    } else if (const auto *IV = dyn_cast<InsertValueInst>(Cur)) {
+      push(IV->getAggregateOperand());
+      push(IV->getInsertedValueOperand());
+    } else if (const auto *EV = dyn_cast<ExtractValueInst>(Cur)) {
+      push(EV->getAggregateOperand());
+    } else if (const auto *IE = dyn_cast<InsertElementInst>(Cur)) {
+      push(IE->getOperand(0));
+      push(IE->getOperand(1));
+    } else if (const auto *EE = dyn_cast<ExtractElementInst>(Cur)) {
+      push(EE->getVectorOperand());
+    } else if (const auto *BO = dyn_cast<BinaryOperator>(Cur)) {
+      push(BO->getOperand(0));
+      push(BO->getOperand(1));
+    }
+  }
+  // Conservative bail-out if the worklist hit its bound.
+  return !Worklist.empty();
+}
+
+static bool storeMayEscapeBase(const StoreInst *SI, const Value *BaseObj) {
+  return valueMayDeriveFromBase(SI->getValueOperand(), BaseObj);
+}
+
+static bool blockAfterHasAtomicOnSlot(const BasicBlock *BB,
+                                      const Instruction *AfterInst,
+                                      const Value *Slot) {
+  auto It = AfterInst->getIterator();
+  ++It;
+  for (; It != BB->end(); ++It) {
+    const Instruction &I = *It;
+    if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+      if (CX->getPointerOperand() == Slot ||
+          sameBaseObject(CX->getPointerOperand(), Slot)) {
+        return true;
+      }
+    } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+      if (RMW->getPointerOperand() == Slot ||
+          sameBaseObject(RMW->getPointerOperand(), Slot)) {
+        return true;
+      }
+    } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (const Function *Callee = CB->getCalledFunction()) {
+        if (isAtomicHelperName(Callee->getName())) {
+          return true;
+        }
+      }
+      if (isSafepointOrBarrier(I)) {
+        break;
+      }
+    } else if (isSafepointOrBarrier(I)) {
+      break;
+    }
+  }
+  return false;
+}
+
+static void eraseIfTriviallyDead(Instruction *I) {
+  if (!I) return;
+  SmallVector<Instruction *, 8> Worklist;
+  SmallPtrSet<Instruction *, 16> Queued;
+  Worklist.push_back(I);
+  Queued.insert(I);
+  while (!Worklist.empty()) {
+    Instruction *Cur = Worklist.pop_back_val();
+    if (!Cur || !Cur->getParent() || !Cur->use_empty() ||
+        Cur->mayHaveSideEffects() || Cur->isTerminator()) {
+      continue;
+    }
+    SmallVector<Instruction *, 4> Ops;
+    for (Use &U : Cur->operands()) {
+      if (auto *OpI = dyn_cast<Instruction>(U.get())) {
+        if (OpI != Cur && OpI->getParent() && Queued.insert(OpI).second) {
+          Ops.push_back(OpI);
+        }
+      }
+    }
+    Cur->eraseFromParent();
+    for (Instruction *OpI : Ops) {
+      Worklist.push_back(OpI);
+    }
+  }
+}
+
+// Walk backward from `StopBefore` (or the end of `StartBB`) across up to 8
+// unique-predecessor / cold-SATB-diamond hops to prove `AllocInst` dominates
+// this point with NO intervening safepoint, invoke, non-leaf call, fence,
+// inline asm, atomic CAS/RMW, memory-writing call, or store escaping `BaseObj`.
+// Unlike `isFreshZeroedSlot`, prior stores *into* fields of `BaseObj` are
+// allowed because writing to a Young object cannot promote it to Old.
+static bool isFreshSafepointFree(const Instruction *AllocInst,
+                                 const Value *BaseObj,
+                                 const BasicBlock *StartBB,
+                                 const Instruction *StopBefore) {
   const BasicBlock *AllocBB = AllocInst->getParent();
-  const BasicBlock *CurBB = PredBB;
+  const BasicBlock *CurBB = StartBB;
   const BasicBlock *ChildBB = nullptr;
 
   for (unsigned Hop = 0; Hop < 8; ++Hop) {
     bool ReachedAlloc = (CurBB == AllocBB);
     auto It = CurBB->rbegin();
     auto End = CurBB->rend();
+    if (Hop == 0 && StopBefore) {
+      It = StopBefore->getReverseIterator();
+      if (It != End) ++It;
+    }
+    for (; It != End; ++It) {
+      const Instruction &I = *It;
+      if (&I == AllocInst) {
+        if (const auto *Inv = dyn_cast<InvokeInst>(AllocInst)) {
+          if (ChildBB && ChildBB != Inv->getNormalDest()) {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (isa<AtomicCmpXchgInst>(&I) || isa<AtomicRMWInst>(&I)) {
+        return false;
+      }
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (const Function *Callee = CB->getCalledFunction()) {
+          if (isAtomicHelperName(Callee->getName())) {
+            return false;
+          }
+        }
+      }
+      if (isSafepointOrBarrier(I)) {
+        return false;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (storeMayEscapeBase(SI, BaseObj)) {
+          return false;
+        }
+        continue;
+      }
+      if (I.mayWriteToMemory()) {
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (const Function *Callee = CB->getCalledFunction()) {
+            StringRef Name = Callee->getName();
+            if (isSatbBarrierName(Name) || isCardBarrierName(Name)) {
+              continue;
+            }
+          }
+        }
+        return false;
+      }
+    }
+    if (ReachedAlloc) {
+      return false;
+    }
+
+    if (const BasicBlock *UP = CurBB->getUniquePredecessor()) {
+      ChildBB = CurBB;
+      CurBB = UP;
+      continue;
+    }
+    SmallVector<const BasicBlock *, 4> Preds(predecessors(CurBB));
+    if (Preds.size() == 2) {
+      const BasicBlock *A = Preds[0];
+      const BasicBlock *B = Preds[1];
+      const CallInst *DummyCI = nullptr;
+      if (isColdSatbBlock(A, B, CurBB, DummyCI)) {
+        ChildBB = CurBB;
+        CurBB = B;
+        continue;
+      }
+      if (isColdSatbBlock(B, A, CurBB, DummyCI)) {
+        ChildBB = CurBB;
+        CurBB = A;
+        continue;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+// Match an inline Helix card-table dirtying store (`store i8 1, ptr %cardPtr`)
+// in either biased (`cardTableBias[slot >> 9]`) or non-biased
+// (`cardTable[(slot - heapBase) >> 9]`) form and extract `OutSlot`.
+static bool matchCardMarkStore(const StoreInst *SI,
+                               const DataLayout &DL,
+                               Value *&OutSlot) {
+  if (SI->isVolatile()) return false;
+  AtomicOrdering Ord = SI->getOrdering();
+  if (Ord == AtomicOrdering::Release ||
+      Ord == AtomicOrdering::AcquireRelease ||
+      Ord == AtomicOrdering::SequentiallyConsistent) {
+    return false;
+  }
+  auto *CI = dyn_cast<ConstantInt>(SI->getValueOperand());
+  if (!CI || CI->getBitWidth() != 8 || !CI->equalsInt(1)) return false;
+  auto *CardGEP = dyn_cast<GEPOperator>(SI->getPointerOperand());
+  if (!CardGEP || CardGEP->getNumIndices() != 1) return false;
+  if (!CardGEP->getSourceElementType()->isIntegerTy(8)) return false;
+  auto *BaseLoad = dyn_cast<LoadInst>(CardGEP->getPointerOperand());
+  if (!BaseLoad) return false;
+  int BaseField = getHelixStateField(BaseLoad->getPointerOperand(), DL);
+  if (BaseField != kHelixStateCardTableBiasIdx &&
+      BaseField != kHelixStateCardTableIdx) {
+    return false;
+  }
+  auto *Shift = dyn_cast<BinaryOperator>(CardGEP->idx_begin()->get());
+  if (!Shift || Shift->getOpcode() != Instruction::LShr) return false;
+  auto *ShiftAmt = dyn_cast<ConstantInt>(Shift->getOperand(1));
+  if (!ShiftAmt || !ShiftAmt->equalsInt(9)) return false;
+
+  Value *AddrVal = Shift->getOperand(0);
+  if (BaseField == kHelixStateCardTableIdx) {
+    auto *Sub = dyn_cast<BinaryOperator>(AddrVal);
+    if (!Sub || Sub->getOpcode() != Instruction::Sub) return false;
+    auto *HeapBaseLd = dyn_cast<LoadInst>(Sub->getOperand(1));
+    if (!HeapBaseLd ||
+        getHelixStateField(HeapBaseLd->getPointerOperand(), DL) != 4) {
+      return false;
+    }
+    AddrVal = Sub->getOperand(0);
+  }
+  auto *PTI = dyn_cast<PtrToIntInst>(AddrVal);
+  if (!PTI) return false;
+  OutSlot = PTI->getPointerOperand();
+  return true;
+}
+
+static bool isFreshZeroedSlotFrom(const Instruction *AllocInst,
+                                  const Value *BaseObj,
+                                  const Value *Slot,
+                                  const BasicBlock *StartBB,
+                                  const Instruction *StopBefore,
+                                  OptStats &Stats) {
+  const DataLayout &DL = AllocInst->getModule()->getDataLayout();
+  const BasicBlock *AllocBB = AllocInst->getParent();
+  const BasicBlock *CurBB = StartBB;
+  const BasicBlock *ChildBB = nullptr;
+
+  for (unsigned Hop = 0; Hop < 8; ++Hop) {
+    bool ReachedAlloc = (CurBB == AllocBB);
+    auto It = CurBB->rbegin();
+    auto End = CurBB->rend();
+    if (Hop == 0 && StopBefore) {
+      It = StopBefore->getReverseIterator();
+      if (It != End) ++It;
+    }
     for (; It != End; ++It) {
       const Instruction &I = *It;
       if (&I == AllocInst) {
@@ -928,7 +1287,7 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
           Stats.SatbSkippedPriorStore++;
           return false;
         }
-        if (stripToBaseObject(SI->getValueOperand()) == BaseObj) {
+        if (storeMayEscapeBase(SI, BaseObj)) {
           Stats.SatbSkippedPriorStore++;
           return false;
         }
@@ -997,31 +1356,13 @@ static bool isFreshZeroedSlot(const Instruction *AllocInst,
   return false;
 }
 
-static void eraseIfTriviallyDead(Instruction *I) {
-  if (!I) return;
-  SmallVector<Instruction *, 8> Worklist;
-  SmallPtrSet<Instruction *, 16> Queued;
-  Worklist.push_back(I);
-  Queued.insert(I);
-  while (!Worklist.empty()) {
-    Instruction *Cur = Worklist.pop_back_val();
-    if (!Cur || !Cur->getParent() || !Cur->use_empty() ||
-        Cur->mayHaveSideEffects() || Cur->isTerminator()) {
-      continue;
-    }
-    SmallVector<Instruction *, 4> Ops;
-    for (Use &U : Cur->operands()) {
-      if (auto *OpI = dyn_cast<Instruction>(U.get())) {
-        if (OpI != Cur && OpI->getParent() && Queued.insert(OpI).second) {
-          Ops.push_back(OpI);
-        }
-      }
-    }
-    Cur->eraseFromParent();
-    for (Instruction *OpI : Ops) {
-      Worklist.push_back(OpI);
-    }
-  }
+static bool isFreshZeroedSlot(const Instruction *AllocInst,
+                              const Value *BaseObj,
+                              const Value *Slot,
+                              const BasicBlock *PredBB,
+                              OptStats &Stats) {
+  return isFreshZeroedSlotFrom(AllocInst, BaseObj, Slot, PredBB,
+                               /*StopBefore=*/nullptr, Stats);
 }
 
 static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
@@ -1044,85 +1385,111 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
   Stats.SatbTotal += SatbCalls.size();
 
   for (CallInst *CI : SatbCalls) {
-    if (CI->getNumOperands() < 1) continue;
+    if (CI->arg_size() < 1) continue;
     Value *Slot = CI->getArgOperand(0);
     BasicBlock *ColdBB = CI->getParent();
 
+    // First try matching the classic single-predecessor cold diamond:
+    //   if (markingActive) { satb(slot); }
     BasicBlock *PredBB = ColdBB->getSinglePredecessor();
-    if (!PredBB) continue;
-
-    // Allow O2-sunk pure address computations (`gep`/`addrspacecast`/`bitcast`)
-    // before CI inside the single-predecessor cold block.
-    auto It = ColdBB->begin();
-    while (It != ColdBB->end() && &*It != CI) {
-      if (!isa<AddrSpaceCastInst>(&*It) && !isa<BitCastInst>(&*It) &&
-          !isa<GetElementPtrInst>(&*It)) {
-        It = ColdBB->end();
-        break;
+    bool MatchedDiamond = false;
+    BasicBlock *MergeBB = nullptr;
+    BranchInst *PredBr = nullptr;
+    if (PredBB) {
+      auto It = ColdBB->begin();
+      while (It != ColdBB->end() && &*It != CI) {
+        if (!isa<AddrSpaceCastInst>(&*It) && !isa<BitCastInst>(&*It) &&
+            !isa<GetElementPtrInst>(&*It)) {
+          It = ColdBB->end();
+          break;
+        }
+        ++It;
       }
-      ++It;
-    }
-    if (It == ColdBB->end()) continue;
-    ++It;
-    if (It == ColdBB->end()) continue;
-    auto *ColdBr = dyn_cast<BranchInst>(&*It);
-    if (!ColdBr || !ColdBr->isUnconditional()) continue;
-    BasicBlock *MergeBB = ColdBr->getSuccessor(0);
-
-    auto *PredBr = dyn_cast<BranchInst>(PredBB->getTerminator());
-    if (!PredBr || !PredBr->isConditional()) continue;
-    bool TrueIsCold = (PredBr->getSuccessor(0) == ColdBB &&
-                       PredBr->getSuccessor(1) == MergeBB);
-    bool FalseIsCold = (PredBr->getSuccessor(1) == ColdBB &&
-                        PredBr->getSuccessor(0) == MergeBB);
-    if (!TrueIsCold && !FalseIsCold) continue;
-
-    // Never elide atomic CAS / RMW barriers.
-    if (mergeBlockHasAtomicOnSlot(MergeBB, Slot)) {
-      Stats.SatbSkippedAtomic++;
-      continue;
+      if (It != ColdBB->end()) {
+        ++It;
+        if (It != ColdBB->end()) {
+          if (auto *ColdBr = dyn_cast<BranchInst>(&*It)) {
+            if (ColdBr->isUnconditional()) {
+              MergeBB = ColdBr->getSuccessor(0);
+              if (auto *PB = dyn_cast<BranchInst>(PredBB->getTerminator())) {
+                if (PB->isConditional()) {
+                  bool TrueIsCold = (PB->getSuccessor(0) == ColdBB &&
+                                     PB->getSuccessor(1) == MergeBB);
+                  bool FalseIsCold = (PB->getSuccessor(1) == ColdBB &&
+                                      PB->getSuccessor(0) == MergeBB);
+                  if (TrueIsCold || FalseIsCold) {
+                    PredBr = PB;
+                    MatchedDiamond = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
 
     const Value *BaseObj = stripToBaseObject(Slot);
     bool Elide = false;
     bool IsNonHeap = false;
 
-    // Case A: Non-heap target (alloca / read-only constant global).
-    if (isa<AllocaInst>(BaseObj)) {
-      Elide = true;
-      IsNonHeap = true;
-    } else if (const auto *GV = dyn_cast<GlobalVariable>(BaseObj)) {
-      if (GV->isConstant()) {
+    if (MatchedDiamond) {
+      // Never elide atomic CAS / RMW barriers.
+      if (mergeBlockHasAtomicOnSlot(MergeBB, Slot)) {
+        Stats.SatbSkippedAtomic++;
+        continue;
+      }
+      if (isNonHeapTarget(BaseObj)) {
         Elide = true;
         IsNonHeap = true;
-      }
-    }
-
-    // Case B: Freshly allocated object with zero-initialized untouched slot.
-    if (!Elide) {
-      if (const Instruction *AllocInst = getFreshAllocInst(BaseObj)) {
+      } else if (const Instruction *AllocInst = getFreshAllocInst(BaseObj)) {
         if (isFreshZeroedSlot(AllocInst, BaseObj, Slot, PredBB, Stats)) {
           Elide = true;
         }
       }
+      if (!Elide) continue;
+
+      Value *Cond = PredBr->getCondition();
+      MergeBB->removePredecessor(ColdBB);
+      BranchInst::Create(MergeBB, PredBr);
+      PredBr->eraseFromParent();
+      ColdBB->dropAllReferences();
+      while (!ColdBB->empty()) {
+        ColdBB->back().eraseFromParent();
+      }
+      ColdBB->eraseFromParent();
+
+      if (auto *CondI = dyn_cast<Instruction>(Cond)) {
+        eraseIfTriviallyDead(CondI);
+      }
+
+      if (IsNonHeap) {
+        Stats.SatbElidedNonHeap++;
+      } else {
+        Stats.SatbElidedFresh++;
+      }
+      Changed++;
+      continue;
     }
 
+    // Fallback: direct SATB call (no diamond), e.g. large functions where
+    // HelixLowering emits `call void @scalanative_GC_helix_satb_fast(ptr %slot)`.
+    if (blockAfterHasAtomicOnSlot(ColdBB, CI, Slot)) {
+      Stats.SatbSkippedAtomic++;
+      continue;
+    }
+    if (isNonHeapTarget(BaseObj)) {
+      Elide = true;
+      IsNonHeap = true;
+    } else if (const Instruction *AllocInst = getFreshAllocInst(BaseObj)) {
+      if (isFreshZeroedSlotFrom(AllocInst, BaseObj, Slot, ColdBB, CI, Stats)) {
+        Elide = true;
+      }
+    }
     if (!Elide) continue;
 
-    Value *Cond = PredBr->getCondition();
-    MergeBB->removePredecessor(ColdBB);
-    BranchInst::Create(MergeBB, PredBr);
-    PredBr->eraseFromParent();
-    ColdBB->dropAllReferences();
-    while (!ColdBB->empty()) {
-      ColdBB->back().eraseFromParent();
-    }
-    ColdBB->eraseFromParent();
-
-    if (auto *CondI = dyn_cast<Instruction>(Cond)) {
-      eraseIfTriviallyDead(CondI);
-    }
-
+    CI->eraseFromParent();
+    Stats.SatbElidedDirect++;
     if (IsNonHeap) {
       Stats.SatbElidedNonHeap++;
     } else {
@@ -1131,15 +1498,53 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
     Changed++;
   }
 
-  // 2. Clean-room post-write card-table mark elision on null stores:
-  //    `store atomic ptr addrspace(1) null, ptr %Slot` immediately followed by
-  //    the card-table dirtying pattern (`ptrtoint %Slot` -> `lshr 9` ->
-  //    load `@scalanative_GC_helix_state[10]` (cardTableBias) -> `gep` -> `store atomic i8 1`).
-  SmallVector<StoreInst *, 16> DeadCardStores;
+  // 2. Clean-room post-write card-table mark elision:
+  //    (a) Null-store (`store ptr addrspace(1) null, ptr %Slot`) immediately
+  //        followed by either inline card mark (biased or non-biased) or
+  //        `scalanative_GC_helix_card_fast(%Slot)`.
+  //    (b) Non-heap target (`alloca` / constant `GlobalVariable`) for both
+  //        inline card marks and `card_fast`.
+  //    (c) Fresh young-only allocation (`scalanative_GC_alloc_small`) with no
+  //        intervening safepoint, atomic, memory-writing call, or escape.
+  SmallVector<std::pair<StoreInst *, unsigned>, 16> DeadCardStores;
+  SmallVector<std::pair<CallInst *, unsigned>, 16> DeadCardCalls;
+  enum CardElideKind : unsigned { CE_Null = 0, CE_FastNull, CE_NonHeap, CE_Fresh };
+
   for (BasicBlock &BB : F) {
     StoreInst *LastNullStore = nullptr;
     for (Instruction &I : BB) {
-      if (isSafepointOrBarrier(I)) {
+      if (auto *CI = dyn_cast<CallInst>(&I)) {
+        if (const Function *Callee = CI->getCalledFunction()) {
+          if (isCardBarrierName(Callee->getName()) && CI->arg_size() >= 1) {
+            Value *Slot = CI->getArgOperand(0);
+            const Value *BaseObj = stripToBaseObject(Slot);
+            bool Elided = false;
+            if (LastNullStore &&
+                stripPureCastsAndZeroGEPs(Slot) ==
+                    stripPureCastsAndZeroGEPs(LastNullStore->getPointerOperand())) {
+              DeadCardCalls.emplace_back(CI, CE_FastNull);
+              Elided = true;
+            } else if (isNonHeapTarget(BaseObj)) {
+              DeadCardCalls.emplace_back(CI, CE_NonHeap);
+              Elided = true;
+            } else if (const Instruction *AllocInst = getFreshAllocInst(BaseObj)) {
+              if (isYoungOnlyFreshAllocInst(AllocInst) &&
+                  isFreshSafepointFree(AllocInst, BaseObj, &BB, CI)) {
+                DeadCardCalls.emplace_back(CI, CE_Fresh);
+                Elided = true;
+              }
+            }
+            if (Elided) {
+              LastNullStore = nullptr;
+              continue;
+            }
+          }
+        }
+      }
+
+      if (isSafepointOrBarrier(I) || isa<AtomicCmpXchgInst>(&I) ||
+          isa<AtomicRMWInst>(&I) ||
+          (isa<CallBase>(&I) && I.mayWriteToMemory())) {
         LastNullStore = nullptr;
         continue;
       }
@@ -1150,37 +1555,49 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
           LastNullStore = SI;
           continue;
         }
-        if (LastNullStore) {
-          if (auto *CI = dyn_cast<ConstantInt>(SI->getValueOperand())) {
-            if (CI->getBitWidth() == 8 && CI->equalsInt(1)) {
-              if (auto *CardGEP = dyn_cast<GEPOperator>(SI->getPointerOperand())) {
-                if (auto *BaseLoad = dyn_cast<LoadInst>(CardGEP->getPointerOperand())) {
-                  if (getHelixStateField(BaseLoad->getPointerOperand(), DL) == kHelixStateCardTableBiasIdx &&
-                      CardGEP->getNumIndices() == 1) {
-                    if (auto *Shift = dyn_cast<BinaryOperator>(CardGEP->idx_begin()->get())) {
-                      if (Shift->getOpcode() == Instruction::LShr) {
-                        if (auto *PTI = dyn_cast<PtrToIntInst>(Shift->getOperand(0))) {
-                          if (PTI->getPointerOperand() == LastNullStore->getPointerOperand()) {
-                            DeadCardStores.push_back(SI);
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
+        Value *CardSlot = nullptr;
+        if (matchCardMarkStore(SI, DL, CardSlot)) {
+          const Value *BaseObj = stripToBaseObject(CardSlot);
+          if (LastNullStore &&
+              stripPureCastsAndZeroGEPs(CardSlot) ==
+                  stripPureCastsAndZeroGEPs(LastNullStore->getPointerOperand())) {
+            DeadCardStores.emplace_back(SI, CE_Null);
+          } else if (isNonHeapTarget(BaseObj)) {
+            DeadCardStores.emplace_back(SI, CE_NonHeap);
+          } else if (const Instruction *AllocInst = getFreshAllocInst(BaseObj)) {
+            if (isYoungOnlyFreshAllocInst(AllocInst) &&
+                isFreshSafepointFree(AllocInst, BaseObj, &BB, SI)) {
+              DeadCardStores.emplace_back(SI, CE_Fresh);
             }
           }
-          LastNullStore = nullptr;
         }
+        LastNullStore = nullptr;
       }
     }
   }
-  for (StoreInst *SI : DeadCardStores) {
+  for (auto &Entry : DeadCardStores) {
+    StoreInst *SI = Entry.first;
     Instruction *Addr = dyn_cast<Instruction>(SI->getPointerOperand());
     SI->eraseFromParent();
     if (Addr) eraseIfTriviallyDead(Addr);
-    Stats.CardElidedNull++;
+    if (Entry.second == CE_Null) {
+      Stats.CardElidedNull++;
+    } else if (Entry.second == CE_NonHeap) {
+      Stats.CardElidedNonHeap++;
+    } else {
+      Stats.CardElidedFresh++;
+    }
+    Changed++;
+  }
+  for (auto &Entry : DeadCardCalls) {
+    Entry.first->eraseFromParent();
+    if (Entry.second == CE_FastNull) {
+      Stats.CardElidedFastNull++;
+    } else if (Entry.second == CE_NonHeap) {
+      Stats.CardElidedNonHeap++;
+    } else {
+      Stats.CardElidedFresh++;
+    }
     Changed++;
   }
 
@@ -1612,12 +2029,68 @@ static unsigned elideLoadBarriers(Function &F,
   return Changed;
 }
 
+// Safely apply proven cold/leaf/nounwind/nofree/willreturn attributes to
+// recognized Helix barrier slow paths.
+// - Never mutates calling conventions (calling convention is owned by
+//   `HelixConstants.h` / `HelixLLVMCodeGen.scala`).
+// - Never adds `nosync` (barriers use atomic operations on shared GC state).
+// - Never adds `nofree` to SATB / LVB / weak_ref_get / clone_barrier helpers
+//   that transitively reach `HelixWorkQueue_PushItems` (`malloc`/`free`).
+// - Never marks `scalanative_GC_helix_arraycopy_refs` as `gc-leaf-function`
+//   (it calls `scalanative_GC_yield()`).
+static unsigned applyBarrierFunctionAttrs(Module &M, OptStats &Stats) {
+  unsigned Changed = 0;
+  auto addEnumAttr = [&](Function &F, Attribute::AttrKind Kind) {
+    if (!F.hasFnAttribute(Kind)) {
+      F.addFnAttr(Kind);
+      Stats.AttrsApplied++;
+      Changed++;
+    }
+  };
+  auto addStrAttr = [&](Function &F, StringRef Key) {
+    if (!F.hasFnAttribute(Key)) {
+      F.addFnAttr(Key);
+      Stats.AttrsApplied++;
+      Changed++;
+    }
+  };
+
+  for (Function &F : M) {
+    if (F.isIntrinsic() || F.isVarArg()) continue;
+    StringRef Name = F.getName();
+    if (isNoFreeVoidBarrierSlowPath(Name)) {
+      addEnumAttr(F, Attribute::Cold);
+      addEnumAttr(F, Attribute::NoUnwind);
+      addEnumAttr(F, Attribute::NoFree);
+      addEnumAttr(F, Attribute::WillReturn);
+      addStrAttr(F, "gc-leaf-function");
+    } else if (isSatbVoidBarrierSlowPath(Name) || isLvbBarrierSlowPath(Name)) {
+      addEnumAttr(F, Attribute::Cold);
+      addEnumAttr(F, Attribute::NoUnwind);
+      addEnumAttr(F, Attribute::WillReturn);
+      addStrAttr(F, "gc-leaf-function");
+    } else if (isNoFreeLeafBarrierHelper(Name)) {
+      addEnumAttr(F, Attribute::NoUnwind);
+      addEnumAttr(F, Attribute::NoFree);
+      addEnumAttr(F, Attribute::WillReturn);
+      addStrAttr(F, "gc-leaf-function");
+    } else if (isLeafBarrierHelperMayFree(Name)) {
+      addEnumAttr(F, Attribute::NoUnwind);
+      addEnumAttr(F, Attribute::WillReturn);
+      addStrAttr(F, "gc-leaf-function");
+    }
+  }
+  return Changed;
+}
+
 struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     OptStats Stats;
     unsigned TotalChanged = 0;
     auto &FAM =
         MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+
+    TotalChanged += applyBarrierFunctionAttrs(M, Stats);
 
     SmallVector<Function *, 16> ChangedFns;
     for (Function &F : M) {
@@ -1679,7 +2152,12 @@ struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
              << " satb_skipped_atomic=" << Stats.SatbSkippedAtomic
              << " satb_skipped_safepoint=" << Stats.SatbSkippedSafepoint
              << " satb_skipped_prior_store=" << Stats.SatbSkippedPriorStore
+             << " satb_elided_direct=" << Stats.SatbElidedDirect
              << " card_elided_null=" << Stats.CardElidedNull
+             << " card_elided_fast_null=" << Stats.CardElidedFastNull
+             << " card_elided_fresh=" << Stats.CardElidedFresh
+             << " card_elided_nonheap=" << Stats.CardElidedNonHeap
+             << " attrs_applied=" << Stats.AttrsApplied
              << " lb_total=" << Stats.LoadBarriersTotal
              << " lb_elided_nullcheck=" << Stats.LBElidedNullCheck
              << " lb_elided_dup=" << Stats.LBElidedDup
