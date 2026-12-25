@@ -477,6 +477,9 @@ private[codegen] abstract class AbstractCodeGen(
       }
   }
 
+  /** Whether `n` is part of the linked program. */
+  protected[llvm] final def isLinked(n: nir.Global): Boolean = env.contains(n)
+
   /** The global `n` refers to, a dependency unless a constant. */
   protected[llvm] final def globalRef(n: nir.Global.Member): ir.GlobalId =
     if (isConstName(n)) moduleBuilder.find(mangled(n))

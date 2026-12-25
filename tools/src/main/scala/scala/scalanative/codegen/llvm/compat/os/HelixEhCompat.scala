@@ -46,6 +46,9 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
     val excsucc = codegen.landingPadSuccOf(excname)
     val exc = codegen.localOf(excname, codegen.gcPtrType)
     val lpToken = codegen.freshLocal(types.token)
+    // Handler phis name `excsucc` as their predecessor, so the exception is
+    // taken in a block of its own and `excsucc` stays the only way out.
+    val exctake = fb.newBlock(codegen.nirName(excname.id, ".landingpad.take"))
 
     fb.startBlock(excpad)
     if (cleanup)
@@ -66,11 +69,75 @@ private[os] final class HelixEhCompat(codegen: AbstractCodeGen) {
         lpToken
       )
     }
-    fb.br(excsucc)
+    fb.br(exctake)
 
-    fb.startBlock(excsucc)
+    fb.startBlock(exctake)
     fb.call(scalanativeTakeCurrentException, ir.Values.empty, exc)
     codegen.dbgLocation(pos, scopeId)
+    if (codegen.isLinked(OnCatchHandlerName))
+      genOnCatchHook(excname, exc, excsucc, pos, scopeId)
+    else fb.br(excsucc)
+
+    fb.startBlock(excsucc)
     fb.br(codegen.target(next))
   }
+
+  /** Runs the hook the exception carries for being caught, as
+   *  `scalanative_catch` and `scalanative_enter_cleanup` do for the landing
+   *  pads that are not token ones: a `StackOverflowError` re-arms the stack
+   *  guard of its thread there.
+   *
+   *  `scalanative_take_current_exception` is a leaf and cannot run it: the
+   *  hook is Scala code, and its callers need a stack map entry. The two calls
+   *  here are ordinary ones, statepoints after the rewrite, with the exception
+   *  as a live root across them.
+   */
+  private def genOnCatchHook(
+      excname: nir.Local,
+      exc: ir.LocalId,
+      excsucc: ir.BlockId,
+      pos: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): Unit = {
+    val fb = codegen.functionBuilder
+    val mb = codegen.moduleBuilder
+    val types = codegen.types
+    val ptr = types.ptr
+
+    val hook = codegen.freshLocal(ptr)
+    val noHook = codegen.freshLocal(types.i1)
+    val exchook = fb.newBlock(codegen.nirName(excname.id, ".landingpad.hook"))
+    val excArg = ir.Values(ir.Value.local(exc))
+
+    fb.call(codegen.globalRef(OnCatchHandlerName), excArg, hook)
+    codegen.dbgLocation(pos, scopeId)
+    fb.icmp(
+      ir.IntPredicate.Eq,
+      ir.Value.local(hook),
+      ir.Value.const(mb.constants.nullOf(ptr)),
+      noHook
+    )
+    fb.condBr(ir.Value.local(noHook), excsucc, exchook)
+
+    fb.startBlock(exchook)
+    fb.call(
+      types.function(
+        types.void,
+        new ir.TypeIds(Array(codegen.gcPtrType.raw)),
+        varargs = false
+      ),
+      ir.Value.local(hook),
+      excArg
+    )
+    codegen.dbgLocation(pos, scopeId)
+    fb.br(excsucc)
+  }
+
+  /** `scala.scalanative.runtime.Throwable.onCatchHandler`, exported to C: the
+   *  hook of the exception, or null.
+   */
+  private val OnCatchHandlerName: nir.Global.Member =
+    nir.Global
+      .Top("scala.scalanative.runtime.Throwable$")
+      .member(nir.Sig.Extern("scalanative_Throwable_onCatchHandler"))
 }
