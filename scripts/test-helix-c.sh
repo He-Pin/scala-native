@@ -7,23 +7,32 @@ COMPRESSED_SHIFT=3
 for arg in "$@"; do
   case "$arg" in
     --asan)              MODE="asan" ;;
+    --lsan)              MODE="lsan" ;;
     --tsan)              MODE="tsan" ;;
     --ubsan)             MODE="ubsan" ;;
     --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3 ;;
     --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4 ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4]"
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4]"
       exit 0
       ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4]" >&2
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4]" >&2
       exit 2
       ;;
   esac
 done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$MODE" == "lsan" && -z "${CC:-}" && "$(uname -s)" == "Darwin" ]]; then
+  for brew_cc in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang; do
+    if [[ -x "$brew_cc" ]]; then
+      CC="$brew_cc"
+      break
+    fi
+  done
+fi
 CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
 BUILD_TMP_BASE="${HELIX_TEST_TMPDIR:-$ROOT/target/Debug}"
 mkdir -p "$BUILD_TMP_BASE"
@@ -38,7 +47,17 @@ case "$MODE" in
   default) SAN_FLAGS=(-O2 -DGC_ASSERTIONS) ;;
   asan)
     SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
-    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=0}"
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=1}"
+      export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
+    else
+      export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=0}"
+    fi
+    ;;
+  lsan)
+    SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=1}"
+    export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
     ;;
   tsan)
     SAN_FLAGS=(-O1 -g -fsanitize=thread -fno-omit-frame-pointer -DGC_ASSERTIONS)

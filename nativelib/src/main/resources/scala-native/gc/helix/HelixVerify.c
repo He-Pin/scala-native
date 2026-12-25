@@ -163,6 +163,11 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
     if (LIKELY(atomic_load_explicit(&heap->quarantineCap,
                                     memory_order_relaxed) == 0U)) {
         mutex_lock(&heap->regionLock);
+        assert(heap->reclaimingDeferredCount >= count);
+        heap->reclaimingDeferredCount =
+            (heap->reclaimingDeferredCount >= count)
+                ? (heap->reclaimingDeferredCount - count)
+                : 0U;
         for (uint32_t k = 0U; k < count; k++) {
             uint32_t rId = ids[k];
             HelixRegion *r = &heap->regions[rId];
@@ -191,6 +196,10 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
         uint32_t evictedId = UINT32_MAX;
         bool evictedProt = false;
         mutex_lock(&heap->regionLock);
+        assert(heap->reclaimingDeferredCount >= 1U);
+        if (heap->reclaimingDeferredCount > 0U) {
+            heap->reclaimingDeferredCount--;
+        }
         uint32_t qCap =
             atomic_load_explicit(&heap->quarantineCap, memory_order_acquire);
         if (canQuarantine && qCap > 0U) {
@@ -203,6 +212,7 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
                 heap->quarantineHead =
                     (headIdx + 1U) % HELIX_QUARANTINE_MAX_CAP;
                 heap->quarantineCount--;
+                heap->reclaimingTransientCount++;
             }
             uint32_t tail = (heap->quarantineHead + heap->quarantineCount) %
                             HELIX_QUARANTINE_MAX_CAP;
@@ -217,9 +227,14 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
             // Low free headroom (or quarantine disabled mid-batch): restore
             // RW protection if armed and return immediately to FREE.
             if (canQuarantine && useProt) {
+                heap->reclaimingTransientCount++;
                 mutex_unlock(&heap->regionLock);
                 verifyProtectRegion(heap, rId, false);
                 mutex_lock(&heap->regionLock);
+                assert(heap->reclaimingTransientCount >= 1U);
+                if (heap->reclaimingTransientCount > 0U) {
+                    heap->reclaimingTransientCount--;
+                }
             }
             HelixRegion *r = &heap->regions[rId];
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
@@ -235,6 +250,10 @@ void HelixVerify_ReleaseOrQuarantineBatch(HelixHeap *heap, const uint32_t *ids,
                 verifyProtectRegion(heap, evictedId, false);
             }
             mutex_lock(&heap->regionLock);
+            assert(heap->reclaimingTransientCount >= 1U);
+            if (heap->reclaimingTransientCount > 0U) {
+                heap->reclaimingTransientCount--;
+            }
             HelixRegion *er = &heap->regions[evictedId];
             atomic_store_explicit(&er->state, HELIX_REGION_FREE,
                                   memory_order_release);
@@ -261,6 +280,7 @@ uint32_t HelixVerify_FlushQuarantine(HelixHeap *heap) {
         heap->quarantineCount--;
         n++;
     }
+    heap->reclaimingTransientCount += n;
     mutex_unlock(&heap->regionLock);
 
     if (n == 0U) {
@@ -272,6 +292,10 @@ uint32_t HelixVerify_FlushQuarantine(HelixHeap *heap) {
         }
     }
     mutex_lock(&heap->regionLock);
+    assert(heap->reclaimingTransientCount >= n);
+    heap->reclaimingTransientCount = (heap->reclaimingTransientCount >= n)
+                                         ? (heap->reclaimingTransientCount - n)
+                                         : 0U;
     for (uint32_t i = 0U; i < n; i++) {
         uint32_t rId = drained[i];
         HelixRegion *r = &heap->regions[rId];
@@ -790,71 +814,609 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
     verifyEnqueueReachable(gctx, (Object *)val, true);
 }
 
-void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
-                          uint8_t csetTag, uint8_t pinDomainMask) {
-    if (LIKELY(!atomic_load_explicit(&heap->verifyEnabled,
-                                     memory_order_relaxed))) {
-        return;
+static bool verifyReportFail(bool abortOnFail, const char **outReason,
+                             const char *pName, const char *msg, uintptr_t a,
+                             uintptr_t b) {
+    if (outReason != NULL) {
+        *outReason = msg;
+    }
+    if (abortOnFail) {
+        verifyFail(pName, msg, a, b);
+    }
+    return false;
+}
+
+static bool
+verifyActivePoolLocked(const HelixHeap *heap, const HelixActiveRegionPool *pool,
+                       uint32_t committed, HelixRegionState expectState,
+                       uint32_t requireFlags, uint32_t forbidFlags,
+                       const char **outErr, uintptr_t *outA, uintptr_t *outB) {
+    for (uint32_t s = 0U; s < HELIX_ACTIVE_REGION_STRIPES; s++) {
+        uint32_t rId =
+            atomic_load_explicit(&pool->slots[s], memory_order_relaxed);
+        if (rId == UINT32_MAX) {
+            continue;
+        }
+        if (rId >= committed) {
+            *outErr = "active pool slot regionId >= committedRegions";
+            *outA = rId;
+            *outB = committed;
+            return false;
+        }
+        const HelixRegion *r = &heap->regions[rId];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != expectState) {
+            *outErr = "active pool slot points to unexpected/inactive state";
+            *outA = rId;
+            *outB = (uintptr_t)st;
+            return false;
+        }
+        uint32_t flags =
+            atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+        if ((flags & requireFlags) != requireFlags ||
+            (flags & forbidFlags) != 0U) {
+            *outErr = "active pool slot region flags mismatch";
+            *outA = rId;
+            *outB = flags;
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool verifyMediumPoolLocked(const HelixHeap *heap,
+                                   const HelixMediumSuperPool *pool,
+                                   uint32_t committed, bool expectLeaf,
+                                   const char **outErr, uintptr_t *outA,
+                                   uintptr_t *outB) {
+    for (uint32_t s = 0U; s < HELIX_MEDIUM_POOL_SLOTS; s++) {
+        uint32_t headId =
+            atomic_load_explicit(&pool->slots[s].headId, memory_order_relaxed);
+        if (headId == UINT32_MAX) {
+            continue;
+        }
+        if (headId >= committed ||
+            headId + HELIX_MEDIUM_SUPER_SPAN > committed) {
+            *outErr = "activeMediumPool slot headId out of committed range";
+            *outA = headId;
+            *outB = committed;
+            return false;
+        }
+        const HelixRegion *r = &heap->regions[headId];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        if (st != HELIX_REGION_OLD ||
+            !HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_HEAD) ||
+            HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF) != expectLeaf) {
+            *outErr = "activeMediumPool slot points to invalid super-head";
+            *outA = headId;
+            *outB = (uintptr_t)st;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
+                            uint8_t csetTag, uint8_t pinDomainMask,
+                            bool abortOnFail, const char **outReason) {
+    if (outReason != NULL) {
+        *outReason = NULL;
     }
     const char *pName = verifyPhaseName(phase);
-    uint32_t committed = HelixHeap_CommittedRegions(heap);
 
-    // 1. Free-bitmap conservation & quarantine integrity.
+    // 1. Full Region state-count conservation, FREE/RECLAIMING orphan &
+    //    metadata residue scan, summary bitmap parity, decayWheel consistency,
+    //    active pool / recycledGap integrity, and post-Full-STW reclamation
+    //    assertions — all evaluated atomically under `regionLock` against the
+    //    reloaded `committed` snapshot.
+    const char *regErr = NULL;
+    uintptr_t regErrA = 0U;
+    uintptr_t regErrB = 0U;
+    uint32_t committed = 0U;
     mutex_lock(&heap->regionLock);
+    committed =
+        atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
     uint32_t wordLimit = (committed + 63U) >> 6;
     uint32_t freeBits = 0U;
-    for (uint32_t w = 0U; w < wordLimit; w++) {
+    uint32_t hotBits = 0U;
+
+    // 1a. Free-bitmap disjointness, committed-range bounds, and tail zeroing.
+    for (uint32_t w = 0U; w < heap->freeBitmapWords && regErr == NULL; w++) {
         uint64_t h = heap->freeHotBitmap[w];
         uint64_t c = heap->freeColdBitmap[w];
         if ((h & c) != 0ULL) {
-            mutex_unlock(&heap->regionLock);
-            verifyFail(pName, "region present in both freeHot and freeCold", w,
-                       (uintptr_t)(h & c));
+            regErr = "region present in both freeHot and freeCold";
+            regErrA = w;
+            regErrB = (uintptr_t)(h & c);
+            break;
         }
         uint64_t u = h | c;
+        if (w >= wordLimit) {
+            if (u != 0ULL) {
+                regErr = "stray free bitmap bit beyond committedRegions words";
+                regErrA = w;
+                regErrB = (uintptr_t)u;
+                break;
+            }
+            continue;
+        }
+        hotBits += (uint32_t)HelixSwar_Popcount64(h);
         while (u != 0ULL) {
             uint32_t rId = (w << 6) + (uint32_t)HelixSwar_Ctz64(u);
             u &= u - 1ULL;
             if (rId >= committed) {
-                mutex_unlock(&heap->regionLock);
-                verifyFail(pName, "free bitmap bit >= committedRegions", rId,
-                           committed);
+                regErr = "free bitmap bit >= committedRegions";
+                regErrA = rId;
+                regErrB = committed;
+                break;
             }
             HelixRegionState st = (HelixRegionState)atomic_load_explicit(
                 &heap->regions[rId].state, memory_order_relaxed);
             if (st != HELIX_REGION_FREE) {
-                mutex_unlock(&heap->regionLock);
-                verifyFail(pName, "free bitmap bit has non-FREE state", rId,
-                           (uintptr_t)st);
+                regErr = "free bitmap bit has non-FREE state";
+                regErrA = rId;
+                regErrB = (uintptr_t)st;
+                break;
             }
             freeBits++;
         }
     }
-    uint32_t freeCnt =
-        atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
-    if (freeBits != freeCnt) {
-        mutex_unlock(&heap->regionLock);
-        verifyFail(pName, "freeRegionCount != popcount(freeHot|freeCold)",
-                   freeCnt, freeBits);
-    }
-    for (uint32_t qi = 0U; qi < heap->quarantineCount; qi++) {
-        uint32_t slotIdx =
-            (heap->quarantineHead + qi) % HELIX_QUARANTINE_MAX_CAP;
-        uint32_t qrId = heap->quarantineRing[slotIdx];
-        if (qrId >= committed) {
-            mutex_unlock(&heap->regionLock);
-            verifyFail(pName, "quarantined regionId >= committed", qrId,
-                       committed);
+
+    // 1b. Tail hygiene on scannableRegionBitmap & youngRegionBitmap above
+    //     `committedRegions` (no stale bits left behind after tail shrink).
+    if (regErr == NULL) {
+        uint32_t remBits = committed & 63U;
+        uint64_t tailMask = (remBits == 0U) ? 0ULL : (~0ULL << remBits);
+        for (uint32_t w = (remBits == 0U) ? wordLimit : (wordLimit - 1U);
+             w < heap->freeBitmapWords; w++) {
+            uint64_t checkMask = (w < wordLimit) ? tailMask : ~0ULL;
+            uint64_t sb = atomic_load_explicit(&heap->scannableRegionBitmap[w],
+                                               memory_order_relaxed) &
+                          checkMask;
+            uint64_t yb = atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                               memory_order_relaxed) &
+                          checkMask;
+            if (sb != 0ULL || yb != 0ULL) {
+                regErr = "stale summary bitmap bit >= committedRegions";
+                regErrA = w;
+                regErrB = (uintptr_t)(sb | yb);
+                break;
+            }
         }
-        HelixRegionState qst = (HelixRegionState)atomic_load_explicit(
-            &heap->regions[qrId].state, memory_order_relaxed);
-        if (qst != HELIX_REGION_RECLAIMING) {
-            mutex_unlock(&heap->regionLock);
-            verifyFail(pName, "quarantined region not in RECLAIMING state",
-                       qrId, (uintptr_t)qst);
+    }
+
+    // 1c. Exhaustive O(committed) Region state partition, FREE/RECLAIMING
+    //     orphan & metadata residue scan, summary bitmap parity, humongous
+    //     span contiguity, and Full-STW post-reclamation invariants.
+    uint32_t cntFree = 0U;
+    uint32_t cntYoung = 0U;
+    uint32_t cntOld = 0U;
+    uint32_t cntHum = 0U;
+    uint32_t cntReserved = 0U;
+    uint32_t cntReclaiming = 0U;
+    uint32_t wheelScheduledSeen = 0U;
+    uint32_t activeHumEnd = 0U;
+    bool activeHumLeaf = false;
+    const uint32_t freeForbiddenFlags =
+        HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
+        HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
+        HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR;
+
+    for (uint32_t rId = 0U; rId < committed && regErr == NULL; rId++) {
+        HelixRegion *r = &heap->regions[rId];
+        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, rId);
+        uintptr_t regEnd = base + heap->regionSize;
+        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        uint32_t w = rId >> 6;
+        uint64_t bit = 1ULL << (rId & 63U);
+        bool inHot = (heap->freeHotBitmap[w] & bit) != 0ULL;
+        bool inCold = (heap->freeColdBitmap[w] & bit) != 0ULL;
+        bool inFreeBm = inHot || inCold;
+        bool inScanBm = (atomic_load_explicit(&heap->scannableRegionBitmap[w],
+                                              memory_order_relaxed) &
+                         bit) != 0ULL;
+        bool inYoungBm = (atomic_load_explicit(&heap->youngRegionBitmap[w],
+                                               memory_order_relaxed) &
+                          bit) != 0ULL;
+        uint32_t flags =
+            atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+        uint8_t cset = heap->csetTable[rId];
+
+        if (rId < activeHumEnd && st != HELIX_REGION_HUMONGOUS_CONT) {
+            regErr = "truncated HUMONGOUS span (non-CONT inside span)";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+
+        switch (st) {
+        case HELIX_REGION_FREE:
+            cntFree++;
+            if (!inFreeBm) {
+                regErr = "orphaned FREE region missing from free bitmaps";
+                regErrA = rId;
+                regErrB = (uintptr_t)r->decayState;
+            } else if (inScanBm || inYoungBm) {
+                regErr = "FREE region still set in scannable/young bitmap";
+                regErrA = rId;
+                regErrB =
+                    (uintptr_t)((inScanBm ? 1U : 0U) | (inYoungBm ? 2U : 0U));
+            } else if (top != base || tams != base ||
+                       atomic_load_explicit(&r->liveBytes,
+                                            memory_order_relaxed) != 0U ||
+                       atomic_load_explicit(&r->permanentPinCount,
+                                            memory_order_relaxed) != 0U ||
+                       atomic_load_explicit(&r->cyclePinned,
+                                            memory_order_relaxed) != 0U ||
+                       atomic_load_explicit(&r->groupId,
+                                            memory_order_relaxed) != -1 ||
+                       cset != HELIX_CSET_NONE ||
+                       (flags & freeForbiddenFlags) != 0U) {
+                regErr = "FREE region has uncleared metadata/pin/CSet residue";
+                regErrA = rId;
+                regErrB = (uintptr_t)flags;
+            }
+            break;
+        case HELIX_REGION_RECLAIMING:
+            cntReclaiming++;
+            if (inFreeBm || inScanBm || inYoungBm || cset != HELIX_CSET_NONE) {
+                regErr = "RECLAIMING region still marked in bitmap or CSet";
+                regErrA = rId;
+                regErrB = (uintptr_t)cset;
+            }
+            break;
+        case HELIX_REGION_RESERVED:
+            cntReserved++;
+            if (inFreeBm || inScanBm || inYoungBm || cset != HELIX_CSET_NONE) {
+                regErr = "RESERVED region marked in bitmap or CSet";
+                regErrA = rId;
+                regErrB = (uintptr_t)cset;
+            }
+            break;
+        case HELIX_REGION_YOUNG:
+        case HELIX_REGION_YOUNG_SURVIVOR:
+            cntYoung++;
+            if (inFreeBm || !inScanBm || !inYoungBm) {
+                regErr = "YOUNG region summary/free bitmap parity mismatch";
+                regErrA = rId;
+                regErrB = (uintptr_t)st;
+            } else if (top < base || top > regEnd) {
+                regErr = "YOUNG region top out of bounds";
+                regErrA = rId;
+                regErrB = top;
+            }
+            break;
+        case HELIX_REGION_OLD:
+            cntOld++;
+            if (inFreeBm || inYoungBm ||
+                inScanBm != ((flags & HELIX_REGION_FLAG_LEAF) == 0U)) {
+                regErr = "OLD region summary/free bitmap parity mismatch";
+                regErrA = rId;
+                regErrB = flags;
+            } else if (top < base || top > regEnd) {
+                regErr = "OLD region top out of bounds";
+                regErrA = rId;
+                regErrB = top;
+            }
+            break;
+        case HELIX_REGION_HUMONGOUS_START:
+            cntHum++;
+            if (inFreeBm || inYoungBm ||
+                inScanBm != ((flags & HELIX_REGION_FLAG_LEAF) == 0U)) {
+                regErr = "HUMONGOUS_START bitmap parity mismatch";
+                regErrA = rId;
+                regErrB = flags;
+            } else if (r->humongousSpan < 1U ||
+                       r->humongousSpan > committed - rId) {
+                regErr = "HUMONGOUS_START invalid humongousSpan";
+                regErrA = rId;
+                regErrB = r->humongousSpan;
+            } else {
+                activeHumEnd = rId + r->humongousSpan;
+                activeHumLeaf = (flags & HELIX_REGION_FLAG_LEAF) != 0U;
+            }
+            break;
+        case HELIX_REGION_HUMONGOUS_CONT:
+            cntHum++;
+            if (rId >= activeHumEnd) {
+                regErr = "orphaned HUMONGOUS_CONT without HUMONGOUS_START";
+                regErrA = rId;
+                regErrB = activeHumEnd;
+            } else if (((flags & HELIX_REGION_FLAG_LEAF) != 0U) !=
+                       activeHumLeaf) {
+                regErr = "HUMONGOUS_CONT LEAF flag differs from START";
+                regErrA = rId;
+                regErrB = flags;
+            } else if (inFreeBm || inYoungBm ||
+                       inScanBm != ((flags & HELIX_REGION_FLAG_LEAF) == 0U)) {
+                regErr = "HUMONGOUS_CONT bitmap parity mismatch";
+                regErrA = rId;
+                regErrB = flags;
+            }
+            break;
+        default:
+            regErr = "invalid HelixRegionState enum value";
+            regErrA = rId;
+            regErrB = (uintptr_t)st;
+            break;
+        }
+
+        if (regErr == NULL && heap->decayWheel.nodes != NULL &&
+            HelixDecayWheel_IsScheduled(&heap->decayWheel, rId)) {
+            if (st != HELIX_REGION_FREE || !inHot) {
+                regErr = "decayWheel scheduled non-FREE or non-hot region";
+                regErrA = rId;
+                regErrB = (uintptr_t)st;
+                break;
+            }
+            wheelScheduledSeen++;
+        }
+
+        if (regErr == NULL && phase == HELIX_VERIFY_FULL_STW) {
+            if (cset != HELIX_CSET_NONE) {
+                regErr = "Full STW left non-NONE csetTable entry";
+                regErrA = rId;
+                regErrB = cset;
+            } else if (!HelixRegion_IsInactiveState(st)) {
+                if (atomic_load_explicit(&r->cyclePinned,
+                                         memory_order_relaxed) != 0U) {
+                    regErr = "Full STW left cyclePinned != 0 on active region";
+                    regErrA = rId;
+                    regErrB = atomic_load_explicit(&r->cyclePinned,
+                                                   memory_order_relaxed);
+                } else if ((flags & HELIX_REGION_FLAG_HAS_FORWARDED) != 0U) {
+                    regErr = "Full STW left HAS_FORWARDED flag on region";
+                    regErrA = rId;
+                    regErrB = flags;
+                } else if (st == HELIX_REGION_HUMONGOUS_START && top > base &&
+                           !HelixBitmap_Test(
+                               &heap->liveBitmap,
+                               HelixHeap_GranuleIndex(heap, base))) {
+                    regErr = "Full STW failed to reclaim dead HUMONGOUS region";
+                    regErrA = rId;
+                    regErrB = top;
+                }
+            }
+        }
+    }
+
+    // 1d. Conservation of state counts vs committedRegions & atomic counters,
+    //     quarantine/RECLAIMING orphan check, decayWheel scheduledCount match,
+    //     active pool slot integrity, and recycledGaps integrity.
+    if (regErr == NULL) {
+        uint32_t totalStates =
+            cntFree + cntYoung + cntOld + cntHum + cntReserved + cntReclaiming;
+        uint32_t freeCnt =
+            atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        uint32_t youngCnt =
+            atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
+        uint32_t oldCnt =
+            atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed);
+        uint32_t humCnt = atomic_load_explicit(&heap->humongousRegionCount,
+                                               memory_order_relaxed);
+        uint32_t emId = atomic_load_explicit(&heap->emergencyRegionId,
+                                             memory_order_acquire);
+        uint32_t emPresent = (emId != UINT32_MAX) ? 1U : 0U;
+        uint32_t resInFlight = atomic_load_explicit(
+            &heap->reservedRefillInFlight, memory_order_acquire);
+        uint32_t expectedReclaiming = heap->quarantineCount +
+                                      heap->reclaimingDeferredCount +
+                                      heap->reclaimingTransientCount;
+
+        if (totalStates != committed) {
+            regErr = "region state partition sum != committedRegions";
+            regErrA = totalStates;
+            regErrB = committed;
+        } else if (freeBits != freeCnt || cntFree != freeCnt) {
+            regErr = "freeRegionCount != popcount(freeHot|freeCold)/cntFree";
+            regErrA = freeCnt;
+            regErrB = (cntFree != freeCnt) ? cntFree : freeBits;
+        } else if (cntYoung != youngCnt) {
+            regErr = "youngRegionCount != scanned YOUNG+SURVIVOR count";
+            regErrA = youngCnt;
+            regErrB = cntYoung;
+        } else if (cntOld != oldCnt) {
+            regErr = "oldRegionCount != scanned OLD count";
+            regErrA = oldCnt;
+            regErrB = cntOld;
+        } else if (cntHum != humCnt) {
+            regErr = "humongousRegionCount != scanned HUMONGOUS count";
+            regErrA = humCnt;
+            regErrB = cntHum;
+        } else if (emPresent != 0U &&
+                   (emId >= committed ||
+                    (HelixRegionState)atomic_load_explicit(
+                        &heap->regions[emId].state, memory_order_relaxed) !=
+                        HELIX_REGION_RESERVED)) {
+            regErr = "emergencyRegionId out of range or not RESERVED";
+            regErrA = emId;
+            regErrB = committed;
+        } else if (cntReserved < emPresent ||
+                   cntReserved > emPresent + resInFlight ||
+                   (phase == HELIX_VERIFY_FULL_STW &&
+                    (resInFlight != 0U || cntReserved != emPresent))) {
+            regErr = "orphaned RESERVED region count mismatch";
+            regErrA = cntReserved;
+            regErrB = emPresent;
+        } else if (cntReclaiming != expectedReclaiming) {
+            regErr = "orphaned RECLAIMING region count mismatch";
+            regErrA = cntReclaiming;
+            regErrB = expectedReclaiming;
+        } else if (heap->decayWheel.nodes != NULL &&
+                   (wheelScheduledSeen != heap->decayWheel.scheduledCount ||
+                    wheelScheduledSeen > hotBits)) {
+            regErr = "decayWheel scheduledCount mismatch";
+            regErrA = wheelScheduledSeen;
+            regErrB = heap->decayWheel.scheduledCount;
+        } else if (phase == HELIX_VERIFY_FULL_STW &&
+                   (heap->reclaimingDeferredCount != 0U ||
+                    heap->quarantineCount >
+                        atomic_load_explicit(&heap->quarantineCap,
+                                             memory_order_acquire))) {
+            regErr = "Full STW left deferred reclaim or quarantine > cap";
+            regErrA = heap->quarantineCount;
+            regErrB = heap->reclaimingDeferredCount;
+        }
+    }
+
+    // 1e. Quarantine ring integrity (bounds, RECLAIMING state, uniqueness).
+    if (regErr == NULL) {
+        for (uint32_t qi = 0U; qi < heap->quarantineCount; qi++) {
+            uint32_t slotIdx =
+                (heap->quarantineHead + qi) % HELIX_QUARANTINE_MAX_CAP;
+            uint32_t qrId = heap->quarantineRing[slotIdx];
+            if (qrId >= committed) {
+                regErr = "quarantined regionId >= committed";
+                regErrA = qrId;
+                regErrB = committed;
+                break;
+            }
+            HelixRegionState qst = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[qrId].state, memory_order_relaxed);
+            if (qst != HELIX_REGION_RECLAIMING) {
+                regErr = "quarantined region not in RECLAIMING state";
+                regErrA = qrId;
+                regErrB = (uintptr_t)qst;
+                break;
+            }
+            for (uint32_t qj = qi + 1U; qj < heap->quarantineCount; qj++) {
+                uint32_t otherIdx =
+                    (heap->quarantineHead + qj) % HELIX_QUARANTINE_MAX_CAP;
+                if (heap->quarantineRing[otherIdx] == qrId) {
+                    regErr = "duplicate regionId inside quarantineRing";
+                    regErrA = qrId;
+                    regErrB = qj;
+                    break;
+                }
+            }
+            if (regErr != NULL) {
+                break;
+            }
+        }
+    }
+
+    // 1f. Active region pool slot & recycledGap hygiene (no dangling/unreturned
+    //     slots pointing into FREE/RECLAIMING/RESERVED or beyond committed).
+    if (regErr == NULL) {
+        (void)(verifyActivePoolLocked(heap, &heap->activeYoungPool, committed,
+                                      HELIX_REGION_YOUNG, 0U,
+                                      HELIX_REGION_FLAG_RAW_PTR, &regErr,
+                                      &regErrA, &regErrB) &&
+               verifyActivePoolLocked(heap, &heap->activeRawPtrPool, committed,
+                                      HELIX_REGION_YOUNG,
+                                      HELIX_REGION_FLAG_RAW_PTR, 0U, &regErr,
+                                      &regErrA, &regErrB) &&
+               verifyActivePoolLocked(
+                   heap, &heap->activeOldCopyPool, committed, HELIX_REGION_OLD,
+                   0U, HELIX_REGION_FLAG_LEAF, &regErr, &regErrA, &regErrB) &&
+               verifyActivePoolLocked(heap, &heap->activeOldLeafCopyPool,
+                                      committed, HELIX_REGION_OLD,
+                                      HELIX_REGION_FLAG_LEAF, 0U, &regErr,
+                                      &regErrA, &regErrB) &&
+               verifyActivePoolLocked(heap, &heap->activeSurvivorCopyPool,
+                                      committed, HELIX_REGION_YOUNG_SURVIVOR,
+                                      0U, 0U, &regErr, &regErrA, &regErrB) &&
+               verifyActivePoolLocked(heap, &heap->activePinnedPool, committed,
+                                      HELIX_REGION_OLD, 0U, 0U, &regErr,
+                                      &regErrA, &regErrB) &&
+               verifyMediumPoolLocked(heap, &heap->activeMediumPool, committed,
+                                      false, &regErr, &regErrA, &regErrB) &&
+               verifyMediumPoolLocked(heap, &heap->activeMediumLeafPool,
+                                      committed, true, &regErr, &regErrA,
+                                      &regErrB));
+    }
+    if (regErr == NULL) {
+        for (uint32_t age = 0U; age < HELIX_MAX_PROMOTION_AGE; age++) {
+            uint32_t sId = atomic_load_explicit(&heap->activeSurvivorByAge[age],
+                                                memory_order_relaxed);
+            if (sId == UINT32_MAX) {
+                continue;
+            }
+            if (sId >= committed ||
+                (HelixRegionState)atomic_load_explicit(
+                    &heap->regions[sId].state, memory_order_relaxed) !=
+                    HELIX_REGION_YOUNG_SURVIVOR) {
+                regErr = "activeSurvivorByAge slot invalid or non-SURVIVOR";
+                regErrA = age;
+                regErrB = sId;
+                break;
+            }
+        }
+    }
+    if (regErr == NULL) {
+        if (heap->recycledGapCount > heap->recycledGapCapacity) {
+            regErr = "recycledGapCount > recycledGapCapacity";
+            regErrA = heap->recycledGapCount;
+            regErrB = heap->recycledGapCapacity;
+        }
+        for (uint32_t gi = 0U; gi < heap->recycledGapCount && regErr == NULL;
+             gi++) {
+            uint32_t gR = heap->recycledGaps[gi].regionId;
+            uintptr_t gCur = heap->recycledGaps[gi].cursor;
+            uintptr_t gEnd = heap->recycledGaps[gi].end;
+            if (gR >= committed) {
+                regErr = "recycledGap regionId >= committed";
+                regErrA = gR;
+                regErrB = committed;
+                break;
+            }
+            HelixRegionState gst = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[gR].state, memory_order_relaxed);
+            uintptr_t gBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, gR);
+            if (HelixRegion_IsInactiveState(gst) || gCur < gBase ||
+                gCur > gEnd || gEnd > gBase + heap->regionSize) {
+                regErr = "recycledGap points to inactive region or bad bounds";
+                regErrA = gR;
+                regErrB = gCur;
+                break;
+            }
         }
     }
     mutex_unlock(&heap->regionLock);
+    if (regErr != NULL) {
+        return verifyReportFail(abortOnFail, outReason, pName, regErr, regErrA,
+                                regErrB);
+    }
+
+    // 1g. Post-Full-STW global phase & bitmap reclamation invariants.
+    if (phase == HELIX_VERIFY_FULL_STW) {
+        if (!atomic_load_explicit(&heap->oldLiveBitmapValid,
+                                  memory_order_relaxed) ||
+            !atomic_load_explicit(&heap->oldReclaimedEver,
+                                  memory_order_relaxed)) {
+            return verifyReportFail(
+                abortOnFail, outReason, pName,
+                "Full STW failed to publish "
+                "oldLiveBitmapValid/oldReclaimedEver",
+                (uintptr_t)atomic_load_explicit(&heap->oldLiveBitmapValid,
+                                                memory_order_relaxed),
+                (uintptr_t)atomic_load_explicit(&heap->oldReclaimedEver,
+                                                memory_order_relaxed));
+        }
+        if (atomic_load_explicit(&heap->youngGcActive, memory_order_relaxed) ||
+            atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed) ||
+            atomic_load_explicit(&heap->oldMarkingActive,
+                                 memory_order_relaxed) ||
+            atomic_load_explicit(&heap->oldGroupEvacActive,
+                                 memory_order_relaxed)) {
+            return verifyReportFail(
+                abortOnFail, outReason, pName,
+                "Full STW left concurrent GC active flag set", 0U, 0U);
+        }
+        if (atomic_load_explicit(&heap->specialPendingHead,
+                                 memory_order_acquire) != NULL) {
+            return verifyReportFail(
+                abortOnFail, outReason, pName,
+                "Full STW left undrained specialPendingHead chunks", 0U, 0U);
+        }
+    }
 
     // 2. Active copier stripe quiescence check at Finish-Young / Finish-Group.
     if (phase == HELIX_VERIFY_FINISH_YOUNG ||
@@ -866,45 +1428,343 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
             int32_t cnt = atomic_load_explicit(
                 &heap->evacCopierStripes[dom][s].count, memory_order_relaxed);
             if (cnt != 0) {
-                verifyFail(pName, "leaked evacCopierStripes count != 0 in STW",
-                           dom, (uintptr_t)cnt);
+                return verifyReportFail(
+                    abortOnFail, outReason, pName,
+                    "leaked evacCopierStripes count != 0 in STW", dom,
+                    (uintptr_t)cnt);
             }
         }
     }
 
-    // 3. `specialOldPrefix` generational partition invariant.
+    // 3. Full `specialObjects` ([0..specialOldPrefix) AND Young/new tail),
+    //    `specialObjectHash` bounds, RAW_PTR CSet pinning, and
+    //    `weakSlotRegions` consistency.
+    bool youngGcActive =
+        atomic_load_explicit(&heap->youngGcActive, memory_order_acquire);
+    bool oldGroupEvacActive =
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
+    bool otherDomainEvacActive =
+        (phase == HELIX_VERIFY_FINISH_YOUNG && oldGroupEvacActive) ||
+        (phase == HELIX_VERIFY_FINISH_GROUP && youngGcActive);
+
+    if (phase != HELIX_VERIFY_FULL_STW) {
+        HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+    }
     HelixHeap_DrainPendingSpecialChunks(heap);
     const char *specErr = NULL;
     uintptr_t specErrA = 0U;
     uintptr_t specErrB = 0U;
     helix_mutex_lock(&heap->specialObjectsLock);
-    if (heap->specialOldPrefix > heap->specialObjectCount) {
-        specErr = "specialOldPrefix > specialObjectCount";
+    if (heap->specialOldPrefix > heap->specialObjectCount ||
+        heap->specialObjectCount > heap->specialObjectCap) {
+        specErr = "specialOldPrefix/specialObjectCount bounds violated";
         specErrA = (uintptr_t)heap->specialOldPrefix;
         specErrB = (uintptr_t)heap->specialObjectCount;
-    } else {
-        for (size_t i = 0U; i < heap->specialOldPrefix; i++) {
+    } else if (heap->specialObjectHashSynced != SIZE_MAX &&
+               heap->specialObjectHashSynced > heap->specialObjectCount) {
+        specErr = "specialObjectHashSynced > specialObjectCount";
+        specErrA = (uintptr_t)heap->specialObjectHashSynced;
+        specErrB = (uintptr_t)heap->specialObjectCount;
+    } else if (heap->specialObjectHash != NULL &&
+               heap->specialObjectHashCap > 0U) {
+        if ((heap->specialObjectHashCap & (heap->specialObjectHashCap - 1U)) !=
+            0U) {
+            specErr = "specialObjectHashCap is not a power of 2";
+            specErrA = (uintptr_t)heap->specialObjectHashCap;
+            specErrB = 0U;
+        } else if (heap->specialObjectHashSynced != SIZE_MAX) {
+            for (size_t s = 0U; s < heap->specialObjectHashCap; s++) {
+                uint32_t slot = heap->specialObjectHash[s];
+                if (slot != 0U && slot != UINT32_MAX &&
+                    (size_t)(slot - 1U) >= heap->specialObjectCount) {
+                    specErr =
+                        "dangling out-of-range index in specialObjectHash";
+                    specErrA = (uintptr_t)s;
+                    specErrB = (uintptr_t)slot;
+                    break;
+                }
+            }
+        }
+    }
+    if (specErr == NULL) {
+        for (size_t i = 0U; i < heap->specialObjectCount; i++) {
             Object *sp = heap->specialObjects[i].obj;
-            if (sp == NULL || !HelixHeap_ContainsPtr(heap, sp)) {
-                specErr = "invalid obj inside specialOldPrefix";
+            uintptr_t spAddr = (uintptr_t)sp;
+            if (sp == NULL || !HelixHeap_ContainsPtr(heap, sp) ||
+                (spAddr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+                specErr = (i < heap->specialOldPrefix)
+                              ? "invalid obj inside specialOldPrefix"
+                              : "invalid obj inside specialObjects tail";
                 specErrA = (uintptr_t)i;
-                specErrB = (uintptr_t)sp;
+                specErrB = spAddr;
                 break;
             }
-            uint32_t spR = HelixHeap_RegionIndex(heap, (uintptr_t)sp);
+            uint32_t spR = HelixHeap_RegionIndex(heap, spAddr);
+            if (spR >= committed) {
+                specErr = "specialObjects entry regionId >= committed";
+                specErrA = (uintptr_t)i;
+                specErrB = spR;
+                break;
+            }
+            HelixRegion *sr = &heap->regions[spR];
             HelixRegionState spSt = (HelixRegionState)atomic_load_explicit(
-                &heap->regions[spR].state, memory_order_relaxed);
-            if (HelixRegion_IsInactiveState(spSt) || isYoungRegionState(spSt)) {
+                &sr->state, memory_order_relaxed);
+            uintptr_t spTop =
+                atomic_load_explicit(&sr->top, memory_order_acquire);
+            if (HelixRegion_IsInactiveState(spSt) || spAddr >= spTop) {
+                specErr = (i < heap->specialOldPrefix)
+                              ? "Inactive/past-top obj inside specialOldPrefix"
+                              : "Inactive/past-top obj inside specialObjects";
+                specErrA = (uintptr_t)i;
+                specErrB = (uintptr_t)spSt;
+                break;
+            }
+            if (i < heap->specialOldPrefix && isYoungRegionState(spSt)) {
                 specErr = "Young/Inactive obj inside specialOldPrefix";
                 specErrA = (uintptr_t)i;
                 specErrB = (uintptr_t)spSt;
                 break;
             }
+            if (csetTag != HELIX_CSET_NONE && heap->csetTable[spR] == csetTag &&
+                !HelixRegion_IsPinnedForDomain(sr, pinDomainMask)) {
+                specErr = "specialObjects entry dangling in unpinned CSet";
+                specErrA = (uintptr_t)i;
+                specErrB = spR;
+                break;
+            }
+            Object *inspectObj = sp;
+            uintptr_t inspectAddr = spAddr;
+            uintptr_t inspectTop = spTop;
+            uintptr_t sh = HelixObject_LoadHeaderAcquire(sp);
+            if (HelixObject_IsForwardedWord(sh) && otherDomainEvacActive &&
+                (csetTag == HELIX_CSET_NONE ||
+                 heap->csetTable[spR] != csetTag)) {
+                Object *resolved =
+                    HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(sh));
+                uintptr_t rAddr = (uintptr_t)resolved;
+                if (resolved == NULL ||
+                    !HelixHeap_ContainsPtr(heap, resolved) ||
+                    (rAddr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+                    specErr =
+                        "specialObjects cross-domain forwarded copy invalid";
+                    specErrA = (uintptr_t)i;
+                    specErrB = rAddr;
+                    break;
+                }
+                uint32_t resR = HelixHeap_RegionIndex(heap, rAddr);
+                if (resR >= committed) {
+                    specErr = "specialObjects cross-domain copy >= committed";
+                    specErrA = (uintptr_t)i;
+                    specErrB = resR;
+                    break;
+                }
+                HelixRegion *resReg = &heap->regions[resR];
+                HelixRegionState resSt = (HelixRegionState)atomic_load_explicit(
+                    &resReg->state, memory_order_relaxed);
+                uintptr_t resTop =
+                    atomic_load_explicit(&resReg->top, memory_order_acquire);
+                if (HelixRegion_IsInactiveState(resSt) || rAddr >= resTop) {
+                    specErr =
+                        "specialObjects cross-domain copy inactive/past-top";
+                    specErrA = (uintptr_t)i;
+                    specErrB = rAddr;
+                    break;
+                }
+                sh = HelixObject_LoadHeaderAcquire(resolved);
+                inspectObj = resolved;
+                inspectAddr = rAddr;
+                inspectTop = resTop;
+            }
+            if (sh == 0U || HelixObject_IsForwardedWord(sh)) {
+                specErr = "specialObjects entry has zero or forwarded header";
+                specErrA = (uintptr_t)i;
+                specErrB = sh;
+                break;
+            }
+            Rtti *sRtti = HelixObject_RttiFromHeader(sh);
+            if (sRtti == NULL || !HelixObject_IsSpecialTracked(sRtti)) {
+                specErr = "specialObjects entry is not special-tracked RTTI";
+                specErrA = (uintptr_t)i;
+                specErrB = (uintptr_t)sRtti;
+                break;
+            }
+            if (csetTag != HELIX_CSET_NONE &&
+                HelixObject_HasRawPtrFields(sRtti)) {
+                const int32_t *offs = sRtti->refFieldOffsets;
+                if (sRtti->size < (int32_t)sizeof(ObjectHeader)) {
+                    specErr = "invalid RAW_PTR RTTI size";
+                    specErrA = inspectAddr;
+                    specErrB = (uintptr_t)sRtti->size;
+                    break;
+                }
+                if (offs != NULL) {
+                    int k = 0;
+                    while (k < 4096 && offs[k] != LAST_FIELD_OFFSET) {
+                        k++;
+                    }
+                    if (k >= 4096) {
+                        specErr = "unterminated refFieldOffsets section 1";
+                        specErrA = inspectAddr;
+                        specErrB = (uintptr_t)k;
+                        break;
+                    }
+                    k++;
+                    for (; k < 4096 && offs[k] != LAST_FIELD_OFFSET; k++) {
+                        if (offs[k] < (int32_t)sizeof(ObjectHeader) ||
+                            (size_t)offs[k] + sizeof(uintptr_t) >
+                                (size_t)sRtti->size ||
+                            inspectAddr + (size_t)offs[k] + sizeof(uintptr_t) >
+                                inspectTop) {
+                            specErr = "out-of-bounds RAW_PTR field offset";
+                            specErrA = inspectAddr;
+                            specErrB = (uintptr_t)offs[k];
+                            break;
+                        }
+                        uintptr_t rawVal = 0U;
+                        memcpy(&rawVal, (const uint8_t *)inspectObj + offs[k],
+                               sizeof(rawVal));
+                        if (rawVal != 0U &&
+                            HelixHeap_ContainsAddr(heap, rawVal)) {
+                            uint32_t dstR = HelixHeap_RegionIndex(heap, rawVal);
+                            if (dstR < committed &&
+                                heap->csetTable[dstR] == csetTag &&
+                                rawVal < atomic_load_explicit(
+                                             &heap->regions[dstR].top,
+                                             memory_order_acquire) &&
+                                !HelixRegion_IsPinnedForDomain(
+                                    &heap->regions[dstR], pinDomainMask)) {
+                                specErr =
+                                    "RAW_PTR targets unpinned CSet region";
+                                specErrA = inspectAddr;
+                                specErrB = rawVal;
+                                break;
+                            }
+                        }
+                    }
+                    if (specErr == NULL && k >= 4096) {
+                        specErr = "unterminated refFieldOffsets section 2";
+                        specErrA = inspectAddr;
+                        specErrB = (uintptr_t)k;
+                        break;
+                    }
+                    if (specErr != NULL) {
+                        break;
+                    }
+                }
+            }
         }
     }
     helix_mutex_unlock(&heap->specialObjectsLock);
     if (specErr != NULL) {
-        verifyFail(pName, specErr, specErrA, specErrB);
+        return verifyReportFail(abortOnFail, outReason, pName, specErr,
+                                specErrA, specErrB);
+    }
+
+    // 3b. `weakSlotRegions` structural & liveness consistency (synchronized
+    //     under `weakSlotsLock` against Unmanaged/FFI register/unregister).
+    const char *weakErr = NULL;
+    uintptr_t weakErrA = 0U;
+    uintptr_t weakErrB = 0U;
+    while (atomic_flag_test_and_set_explicit(&heap->weakSlotsLock,
+                                             memory_order_acquire)) {
+    }
+    if (heap->weakSlotRegionCount > heap->weakSlotRegionCap) {
+        weakErr = "weakSlotRegionCount > weakSlotRegionCap";
+        weakErrA = (uintptr_t)heap->weakSlotRegionCount;
+        weakErrB = (uintptr_t)heap->weakSlotRegionCap;
+    }
+    for (size_t wr = 0U; weakErr == NULL && wr < heap->weakSlotRegionCount;
+         wr++) {
+        void **wSlots = heap->weakSlotRegions[wr].slots;
+        size_t wCount = heap->weakSlotRegions[wr].count;
+        if (wCount > 0U && wSlots == NULL) {
+            weakErr = "NULL slots in non-empty weakSlotRegion";
+            weakErrA = (uintptr_t)wr;
+            weakErrB = (uintptr_t)wCount;
+            break;
+        }
+        for (size_t wi = 0U; wi < wCount; wi++) {
+            uintptr_t wv = (uintptr_t)wSlots[wi];
+            if (wv == 0U || !HelixHeap_ContainsAddr(heap, wv)) {
+                continue;
+            }
+            if ((wv & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+                weakErr = "unaligned heap pointer in WeakSlot";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wv;
+                break;
+            }
+            uint32_t wR = HelixHeap_RegionIndex(heap, wv);
+            if (wR >= committed) {
+                weakErr = "WeakSlot points >= committedRegions";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wR;
+                break;
+            }
+            HelixRegion *wReg = &heap->regions[wR];
+            HelixRegionState wSt = (HelixRegionState)atomic_load_explicit(
+                &wReg->state, memory_order_relaxed);
+            uintptr_t wTop =
+                atomic_load_explicit(&wReg->top, memory_order_acquire);
+            if (HelixRegion_IsInactiveState(wSt) || wv >= wTop) {
+                weakErr = "WeakSlot dangling into inactive region or past top";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wv;
+                break;
+            }
+            if (csetTag != HELIX_CSET_NONE && heap->csetTable[wR] == csetTag &&
+                !HelixRegion_IsPinnedForDomain(wReg, pinDomainMask)) {
+                weakErr = "WeakSlot dangling in unpinned CSet region";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wv;
+                break;
+            }
+            uintptr_t wh = HelixObject_LoadHeaderAcquire((Object *)wv);
+            if (HelixObject_IsForwardedWord(wh) && otherDomainEvacActive &&
+                (csetTag == HELIX_CSET_NONE ||
+                 heap->csetTable[wR] != csetTag)) {
+                Object *wRes =
+                    HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(wh));
+                uintptr_t wrAddr = (uintptr_t)wRes;
+                if (wRes == NULL || !HelixHeap_ContainsPtr(heap, wRes) ||
+                    (wrAddr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+                    weakErr = "WeakSlot cross-domain forwarded copy invalid";
+                    weakErrA = (uintptr_t)&wSlots[wi];
+                    weakErrB = wrAddr;
+                    break;
+                }
+                uint32_t wrRegIdx = HelixHeap_RegionIndex(heap, wrAddr);
+                if (wrRegIdx >= committed) {
+                    weakErr = "WeakSlot cross-domain copy >= committed";
+                    weakErrA = (uintptr_t)&wSlots[wi];
+                    weakErrB = wrRegIdx;
+                    break;
+                }
+                HelixRegion *wrReg = &heap->regions[wrRegIdx];
+                HelixRegionState wrSt = (HelixRegionState)atomic_load_explicit(
+                    &wrReg->state, memory_order_relaxed);
+                uintptr_t wrTop =
+                    atomic_load_explicit(&wrReg->top, memory_order_acquire);
+                if (HelixRegion_IsInactiveState(wrSt) || wrAddr >= wrTop) {
+                    weakErr = "WeakSlot cross-domain copy inactive/past-top";
+                    weakErrA = (uintptr_t)&wSlots[wi];
+                    weakErrB = wrAddr;
+                    break;
+                }
+                wh = HelixObject_LoadHeaderAcquire(wRes);
+            }
+            if (wh == 0U || HelixObject_IsForwardedWord(wh)) {
+                weakErr = "WeakSlot target has zero or forwarded header";
+                weakErrA = (uintptr_t)&wSlots[wi];
+                weakErrB = wh;
+                break;
+            }
+        }
+    }
+    atomic_flag_clear_explicit(&heap->weakSlotsLock, memory_order_release);
+    if (weakErr != NULL) {
+        return verifyReportFail(abortOnFail, outReason, pName, weakErr,
+                                weakErrA, weakErrB);
     }
 
     // 4. Region-level 4x Medium Super-Region descriptor integrity.
@@ -926,8 +1786,9 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
             if (st != HELIX_REGION_OLD ||
                 HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT) ||
                 span != HELIX_MEDIUM_SUPER_SPAN || rIdx + span > committed) {
-                verifyFail(pName, "malformed 4x Medium Super-Region head", rIdx,
-                           span);
+                return verifyReportFail(abortOnFail, outReason, pName,
+                                        "malformed 4x Medium Super-Region head",
+                                        rIdx, span);
             }
             bool headLeaf = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF);
             uint8_t headCset = heap->csetTable[rIdx];
@@ -944,13 +1805,15 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
                     HelixRegion_HasFlag(rk, HELIX_REGION_FLAG_LEAF) !=
                         headLeaf ||
                     heap->csetTable[rIdx + k] != headCset) {
-                    verifyFail(pName, "broken 4x Medium Super-Region cont",
-                               rIdx, k);
+                    return verifyReportFail(
+                        abortOnFail, outReason, pName,
+                        "broken 4x Medium Super-Region cont", rIdx, k);
                 }
                 if (atomic_load_explicit(&rk->groupId, memory_order_relaxed) !=
                     headGrp) {
-                    verifyFail(pName, "mismatched groupId in 4x Super-Region",
-                               rIdx, k);
+                    return verifyReportFail(
+                        abortOnFail, outReason, pName,
+                        "mismatched groupId in 4x Super-Region", rIdx, k);
                 }
             }
         } else if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT)) {
@@ -964,8 +1827,9 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
                     HELIX_REGION_OLD ||
                 !HelixRegion_HasFlag(&heap->regions[headId],
                                      HELIX_REGION_FLAG_SUPER_HEAD)) {
-                verifyFail(pName, "orphaned 4x Medium Super-Region cont", rIdx,
-                           headId);
+                return verifyReportFail(abortOnFail, outReason, pName,
+                                        "orphaned 4x Medium Super-Region cont",
+                                        rIdx, headId);
             }
         }
     }
@@ -1035,6 +1899,17 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
 
     verifyGraphDestroy(&gctx);
     atomic_fetch_add_explicit(&heap->verifyPasses, 1ULL, memory_order_relaxed);
+    return true;
+}
+
+void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
+                          uint8_t csetTag, uint8_t pinDomainMask) {
+    if (LIKELY(!atomic_load_explicit(&heap->verifyEnabled,
+                                     memory_order_relaxed))) {
+        return;
+    }
+    (void)HelixVerify_CheckSTWEx(heap, phase, csetTag, pinDomainMask, true,
+                                 NULL);
 }
 
 // =============================================================================

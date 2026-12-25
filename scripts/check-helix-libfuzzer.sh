@@ -133,12 +133,14 @@ SYM_ENV=()
 if [[ -x "$SYM_PATH" ]]; then
   SYM_ENV=(ASAN_SYMBOLIZER_PATH="$SYM_PATH")
 fi
+DETECT_LEAKS="${HELIX_FUZZ_DETECT_LEAKS:-1}"
 env ${SYM_ENV[@]+"${SYM_ENV[@]}"} \
   GC_HELIX_VERIFY="${GC_HELIX_VERIFY:-1}" \
   GC_HELIX_CHECKMARK="${GC_HELIX_CHECKMARK:-1}" \
-  ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=0" \
+  ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=${DETECT_LEAKS}" \
   "$BIN" "$CORPUS_DIR" \
   -artifact_prefix="$RUN_DIR/" \
   -len_control=0 \
+  -rss_limit_mb=0 \
   -runs="$FUZZ_RUNS" -max_len=128 -max_total_time="$FUZZ_MAX_TIME" -seed="$FUZZ_SEED"
 echo "LIBFUZZER_GATE_${LABEL}_PASS"

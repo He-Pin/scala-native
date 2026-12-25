@@ -312,6 +312,10 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
                    size - sizeof(uintptr_t));
         }
     }
+#ifdef USES_SEPARATE_LOCKWORD
+    uint32_t copiedLw =
+        __atomic_load_n(&copy->header.lockWord, __ATOMIC_RELAXED);
+#endif
     // Note: `HelixObject_TryInstallForwarding` uses `memory_order_acq_rel` CAS
     // (and under MT is preceded by `seq_cst` `evacStripe` RMW), providing full
     // release publication for the copied body without a redundant `dmb ish`.
@@ -364,10 +368,13 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
 
     if (installed) {
 #ifdef USES_SEPARATE_LOCKWORD
-        uint32_t latestLw = Object_LockWord(obj);
-        if (UNLIKELY(latestLw != 0U)) {
-            __atomic_store_n(&copy->header.lockWord, latestLw,
-                             __ATOMIC_RELEASE);
+        uint32_t latestLw =
+            __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
+        if (UNLIKELY(latestLw != copiedLw)) {
+            uint32_t expectedLw = copiedLw;
+            (void)__atomic_compare_exchange_n(
+                &copy->header.lockWord, &expectedLw, latestLw, false,
+                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         }
 #endif
         // Won the evacuation race: publish copy in allocBitmap.
@@ -1774,8 +1781,12 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
             }
             size_t sz;
             if (HelixObject_IsForwardedWord(h)) {
-                Object *fwd = HelixObject_ForwardedAddr(h);
+                Object *fwd =
+                    HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(h));
                 uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
+                if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
+                    break;
+                }
                 sz = HelixObject_SizeFromHeader(fwd, fh);
             } else {
                 sz = HelixObject_SizeFromHeader(obj, h);

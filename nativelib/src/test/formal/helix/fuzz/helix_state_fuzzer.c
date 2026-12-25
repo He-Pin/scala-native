@@ -147,6 +147,15 @@ static inline void storeRoot(uint32_t idx, void *obj) {
                           memory_order_release);
 }
 
+static void fuzzShutdownAtExit(void) {
+    if (!fuzzInitialized) {
+        return;
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    fuzzInitialized = false;
+}
+
 static void initFuzzRuntimeOnce(void) {
     if (fuzzInitialized) {
         return;
@@ -200,6 +209,7 @@ static void initFuzzRuntimeOnce(void) {
         scalanative_GC_weak_slots_register((void **)fuzzWeakSlots, 2U);
     assert(weakOk);
     HelixMutatorThread_ReturnToHost(currentMutatorThread);
+    atexit(fuzzShutdownAtExit);
     fuzzInitialized = true;
 }
 
