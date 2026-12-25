@@ -13,7 +13,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 if [ -z "${LLVM_CONFIG:-}" ]; then
-  for c in llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 \
+  for c in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 \
            /opt/homebrew/opt/llvm/bin/llvm-config \
            /usr/local/opt/llvm/bin/llvm-config \
            llvm-config; do

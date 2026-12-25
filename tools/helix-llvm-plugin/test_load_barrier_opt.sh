@@ -13,7 +13,7 @@ TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 if [ -z "${LLVM_CONFIG:-}" ]; then
-  for c in llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 \
+  for c in llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 \
            /opt/homebrew/opt/llvm/bin/llvm-config \
            /usr/local/opt/llvm/bin/llvm-config \
            llvm-config; do
@@ -1186,12 +1186,14 @@ merge1:
   br i1 %br_cond, label %left, label %right
 left:
   call void @may_safepoint()
+  ; An opaque value keeps this arm from being threaded past the merge.
+  %lv = call i32 @read_left(ptr %ro)
   br label %join
 right:
   %rv = call i32 @read_right(ptr %ro)
   br label %join
 join:
-  %sel = phi i32 [ 1, %left ], [ %rv, %right ]
+  %sel = phi i32 [ %lv, %left ], [ %rv, %right ]
   %c2 = icmp ne i32 %sel, 0
   %e2 = and i1 %evac2, %c2
   br i1 %e2, label %cold2, label %merge2
@@ -1216,12 +1218,14 @@ merge1:
   br i1 %br_cond, label %left, label %right
 left:
   store ptr null, ptr %other, align 8
+  ; An opaque value keeps this arm from being threaded past the merge.
+  %lv = call i32 @read_left(ptr %ro)
   br label %join
 right:
   %rv = call i32 @read_right(ptr %ro)
   br label %join
 join:
-  %sel = phi i32 [ 1, %left ], [ %rv, %right ]
+  %sel = phi i32 [ %lv, %left ], [ %rv, %right ]
   %c2 = icmp ne i32 %sel, 0
   %e2 = and i1 %evac2, %c2
   br i1 %e2, label %cold2, label %merge2

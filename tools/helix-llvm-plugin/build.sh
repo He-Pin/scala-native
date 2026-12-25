@@ -3,7 +3,7 @@
 #
 # Copyright 2026 Scala Native Contributors
 #
-# Self-contained builder for Helix LLVM pass plugins (LLVM 16-20, Linux/macOS).
+# Self-contained builder for Helix LLVM pass plugins (LLVM 16-23, Linux/macOS).
 # Outputs built library path(s) to stdout (one per line); logs go to stderr.
 set -eu
 
@@ -98,7 +98,8 @@ detect_llvm_config() {
 
   for cand in \
     llvm-config \
-    llvm-config-20 llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16 \
+    llvm-config-23 llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19 \
+    llvm-config-18 llvm-config-17 llvm-config-16 \
     /opt/homebrew/opt/llvm/bin/llvm-config \
     /usr/local/opt/llvm/bin/llvm-config; do
     if command -v "$cand" >/dev/null 2>&1; then
@@ -107,7 +108,7 @@ detect_llvm_config() {
     fi
   done
 
-  echo "helix-llvm-plugin: llvm-config not found (supported LLVM versions: 16-20)." >&2
+  echo "helix-llvm-plugin: llvm-config not found (supported LLVM versions: 16-23)." >&2
   echo "  Install LLVM dev headers (e.g. apt install llvm-16-dev or brew install llvm) or set LLVM_CONFIG." >&2
   return 1
 }
@@ -117,9 +118,9 @@ LLVM_VERSION=$("$LLVM_CFG" --version)
 LLVM_MAJOR=$(printf '%s' "$LLVM_VERSION" | cut -d. -f1)
 
 case "$LLVM_MAJOR" in
-  16|17|18|19|20) ;;
+  16|17|18|19|20|21|22|23) ;;
   *)
-    echo "helix-llvm-plugin: unsupported LLVM version '$LLVM_VERSION' from '$LLVM_CFG' (expected LLVM 16-20)." >&2
+    echo "helix-llvm-plugin: unsupported LLVM version '$LLVM_VERSION' from '$LLVM_CFG' (expected LLVM 16-23)." >&2
     exit 1
     ;;
 esac
@@ -130,8 +131,10 @@ if [ -n "$REQ_LLVM_MAJOR" ] && [ "$LLVM_MAJOR" != "$REQ_LLVM_MAJOR" ]; then
 fi
 
 LLVM_INCLUDEDIR=$("$LLVM_CFG" --includedir)
-if [ ! -f "$LLVM_INCLUDEDIR/llvm/Passes/PassPlugin.h" ]; then
-  echo "helix-llvm-plugin: missing LLVM header '$LLVM_INCLUDEDIR/llvm/Passes/PassPlugin.h'." >&2
+# LLVM 22 moved the plugin interface from Passes to Plugins.
+if [ ! -f "$LLVM_INCLUDEDIR/llvm/Plugins/PassPlugin.h" ] &&
+   [ ! -f "$LLVM_INCLUDEDIR/llvm/Passes/PassPlugin.h" ]; then
+  echo "helix-llvm-plugin: missing LLVM header 'llvm/Passes/PassPlugin.h' or 'llvm/Plugins/PassPlugin.h' in '$LLVM_INCLUDEDIR'." >&2
   echo "  Install LLVM ${LLVM_MAJOR} development headers (e.g. apt install llvm-${LLVM_MAJOR}-dev or brew install llvm@${LLVM_MAJOR})." >&2
   exit 1
 fi
@@ -208,6 +211,11 @@ LLVM_CXXFLAGS=$("$LLVM_CFG" --cxxflags)
 BASE_CXXFLAGS="-O2 -fPIC"
 OVERRIDE_CXXFLAGS="-std=c++17 -fno-exceptions"
 SCRIPT_HASH=$(sha256_file "$SCRIPT_DIR/build.sh")
+COMPAT_HEADER="$SCRIPT_DIR/HelixLlvmCompat.h"
+if [ ! -f "$COMPAT_HEADER" ]; then
+  echo "helix-llvm-plugin: source file not found: $COMPAT_HEADER" >&2
+  exit 1
+fi
 
 is_cache_valid() {
   _out="$1"
@@ -242,7 +250,8 @@ build_one() {
     exit 1
   fi
 
-  src_hash=$(sha256_file "$src_file")
+  # The shared header is part of every plugin.
+  src_hash=$(cat "$src_file" "$COMPAT_HEADER" | sha256_stdin)
   expected_stamp="${LLVM_VERSION}:${src_hash}"
   key=$(printf '%s\n' "$LLVM_VERSION" "$UNAME_S" "$UNAME_M" "$CXX_BIN" "$BASE_CXXFLAGS" "$LLVM_CXXFLAGS" "$OVERRIDE_CXXFLAGS" "$LINK_FLAGS" "$SCRIPT_HASH" "$src_hash" | sha256_stdin | cut -c1-12)
   cache_dir="${CACHE_ROOT}/llvm-${LLVM_MAJOR}-${key}"

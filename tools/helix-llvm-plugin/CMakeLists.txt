@@ -10,9 +10,9 @@ find_package(LLVM REQUIRED CONFIG)
 message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
 message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
 
-if(LLVM_VERSION_MAJOR LESS 16 OR LLVM_VERSION_MAJOR GREATER 20)
+if(LLVM_VERSION_MAJOR LESS 16 OR LLVM_VERSION_MAJOR GREATER 23)
   message(WARNING
-    "Helix LLVM plugins are targeting LLVM 16-20; detected LLVM ${LLVM_VERSION_MAJOR}.")
+    "Helix LLVM plugins are targeting LLVM 16-23; detected LLVM ${LLVM_VERSION_MAJOR}.")
 endif()
 
 set(CMAKE_CXX_STANDARD 17)

@@ -6,6 +6,8 @@
 // (`GC_HELIX_POST_OPT_SP=1`). Kept strictly separate from `HelixOptimizer.cpp`
 // so correctness invariants remain isolated from optional optimizations.
 
+#include "HelixLlvmCompat.h"
+
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -34,7 +36,6 @@
 #include "llvm/IR/Value.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -78,14 +79,7 @@ static constexpr uint64_t kStatepointID = 0x534E4743ULL;
 //   - https://github.com/llvm/llvm-project/pull/254277
 //   - https://github.com/llvm/llvm-project/pull/254279
 
-static Function *getIntrinsicDecl(Module *M, Intrinsic::ID ID,
-                                 ArrayRef<Type *> Tys = {}) {
-#if LLVM_VERSION_MAJOR >= 20
-  return Intrinsic::getOrInsertDeclaration(M, ID, Tys);
-#else
-  return Intrinsic::getDeclaration(M, ID, Tys);
-#endif
-}
+using helix::getIntrinsicDecl;
 
 static bool statsEnabled() {
   static bool Enabled = []() {
@@ -2815,24 +2809,11 @@ llvmGetPassPluginInfo() {
                   FPM.addPass(HelixLoopPollPass());
                   return true;
                 });
-            PB.registerOptimizerLastEPCallback(
-#if LLVM_VERSION_MAJOR >= 20
-                [](ModulePassManager &MPM, OptimizationLevel,
-                   ThinOrFullLTOPhase Phase) {
-                  if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink ||
-                      Phase == ThinOrFullLTOPhase::FullLTOPreLink) {
-                    return;
-                  }
+            // After the pipeline of a compile, a ThinLTO backend or a full
+            // LTO link, whichever one this plugin is loaded into.
+            helix::atModuleEnd(
+                PB, [](ModulePassManager &MPM, OptimizationLevel) {
                   MPM.addPass(HelixStatepointPass());
                 });
-#else
-                [](ModulePassManager &MPM, OptimizationLevel) {
-                  MPM.addPass(HelixStatepointPass());
-                });
-            PB.registerFullLinkTimeOptimizationLastEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel) {
-                  MPM.addPass(HelixStatepointPass());
-                });
-#endif
           }};
 }

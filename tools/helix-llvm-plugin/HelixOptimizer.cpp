@@ -41,6 +41,8 @@
 //     dominating regions keyed on `(strippedSlot, strippedVal)`.
 //   - Targeted cleanup (`SimplifyCFG`, `EarlyCSE`, `ADCE`) on modified functions.
 
+#include "HelixLlvmCompat.h"
+
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -64,7 +66,6 @@
 #include "llvm/IR/Statepoint.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -519,7 +520,7 @@ static uint64_t getHelixStateFieldByteOffset(int Field,
 }
 
 // Extract field index if Ptr addresses a field of `@scalanative_GC_helix_state`.
-// Handles LLVM 16-20 -O2 opaque-pointer constant byte-offset GEPs via
+// Handles LLVM 16-23 -O2 opaque-pointer constant byte-offset GEPs via
 // stripAndAccumulateConstantOffsets. Returns -1 if Ptr does not match.
 static int getHelixStateField(const Value *Ptr, const DataLayout &DL) {
   if (!Ptr || !Ptr->getType()->isPointerTy()) return -1;
@@ -2040,10 +2041,10 @@ struct CrefLBKey {
 
 struct CrefLBKeyInfo {
   static CrefLBKey getEmptyKey() {
-    return {DenseMapInfo<Value *>::getEmptyKey(), nullptr, 0, false};
+    return {helix::denseMapEmptyPointer<Value>(), nullptr, 0, false};
   }
   static CrefLBKey getTombstoneKey() {
-    return {DenseMapInfo<Value *>::getTombstoneKey(), nullptr, 0, false};
+    return {helix::denseMapTombstonePointer<Value>(), nullptr, 0, false};
   }
   static unsigned getHashValue(const CrefLBKey &K) {
     return hash_combine(DenseMapInfo<Value *>::getHashValue(K.Slot),
@@ -3150,24 +3151,9 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo
 llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "HelixOptimizer", LLVM_VERSION_STRING,
           [](PassBuilder &PB) {
-            PB.registerOptimizerLastEPCallback(
-#if LLVM_VERSION_MAJOR >= 20
-                [](ModulePassManager &MPM, OptimizationLevel,
-                   ThinOrFullLTOPhase Phase) {
-                  if (Phase == ThinOrFullLTOPhase::ThinLTOPreLink ||
-                      Phase == ThinOrFullLTOPhase::FullLTOPreLink) {
-                    return;
-                  }
+            helix::atModuleEnd(
+                PB, [](ModulePassManager &MPM, OptimizationLevel) {
                   MPM.addPass(HelixOptimizerPass());
                 });
-#else
-                [](ModulePassManager &MPM, OptimizationLevel) {
-                  MPM.addPass(HelixOptimizerPass());
-                });
-            PB.registerFullLinkTimeOptimizationLastEPCallback(
-                [](ModulePassManager &MPM, OptimizationLevel) {
-                  MPM.addPass(HelixOptimizerPass());
-                });
-#endif
           }};
 }

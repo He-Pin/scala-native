@@ -276,11 +276,13 @@ class LLVMOptionsTest {
   @Test def autoBuiltPluginSourcesKeyTracksPluginSources(): Unit = {
     val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
     val script = pluginDir.resolve("build.sh")
+    val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
     val optimizerSrc = pluginDir.resolve("HelixOptimizer.cpp")
     val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
     try {
       Files.write(script, Array[Byte](1))
+      Files.write(sharedHeader, Array[Byte](7))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
       Files.write(optimizerSrc, Array[Byte](4, 5))
       val c = helixLinux64()
@@ -293,7 +295,8 @@ class LLVMOptionsTest {
 
       val baseKey = key(basePairs: _*)
       assertEquals(
-        Seq(script, statepointSrc).map(_.toAbsolutePath.normalize().toString),
+        Seq(script, sharedHeader, statepointSrc)
+          .map(_.toAbsolutePath.normalize().toString),
         baseKey.map(_._1)
       )
       assertEquals(baseKey, key(basePairs: _*))
@@ -311,7 +314,7 @@ class LLVMOptionsTest {
       // The optimizer plugin is built only on request.
       val withOptimizer = key(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*)
       assertEquals(
-        Seq(script, statepointSrc, optimizerSrc)
+        Seq(script, sharedHeader, statepointSrc, optimizerSrc)
           .map(_.toAbsolutePath.normalize().toString),
         withOptimizer.map(_._1)
       )
@@ -322,8 +325,19 @@ class LLVMOptionsTest {
       val changedKey = key(basePairs: _*)
       Files.write(script, Array[Byte](1, 2))
       assertNotEquals(changedKey, key(basePairs: _*))
+      // The header is part of every plugin, so it changes the key as well.
+      val scriptKey = key(basePairs: _*)
+      Files.write(sharedHeader, Array[Byte](7, 8))
+      assertNotEquals(scriptKey, key(basePairs: _*))
     } finally {
-      Seq(script, statepointSrc, optimizerSrc, pluginDir, explicitPlugin)
+      Seq(
+        script,
+        sharedHeader,
+        statepointSrc,
+        optimizerSrc,
+        pluginDir,
+        explicitPlugin
+      )
         .foreach(Files.deleteIfExists(_))
     }
   }

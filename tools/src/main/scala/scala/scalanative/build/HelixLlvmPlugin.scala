@@ -21,6 +21,9 @@ import scala.sys.process.{Process, ProcessLogger}
  */
 private[build] object HelixLlvmPlugin {
   private val PluginRelDir = Paths.get("tools", "helix-llvm-plugin")
+
+  /** Header with the LLVM version differences, included by every plugin. */
+  private val SharedHeaderName = "HelixLlvmCompat.h"
   private val BuildScriptName = "build.sh"
 
   private val resolvedCache = new ConcurrentHashMap[String, Path]()
@@ -59,9 +62,10 @@ private[build] object HelixLlvmPlugin {
   }
 
   /** Identifies the sources of the plugins that `resolvePluginPaths` builds on
-   *  demand: the path, size and modification time of the build script and of
-   *  each plugin source. Empty when the build loads no such plugin, or when
-   *  its sources cannot be located, which `resolvePluginPaths` reports.
+   *  demand: the path, size and modification time of the build script, of the
+   *  header the plugins share and of each plugin source. Empty when the build
+   *  loads no such plugin, or when its sources cannot be located, which
+   *  `resolvePluginPaths` reports.
    *
    *  A plugin rewrites every module it compiles, so the objects compiled with
    *  an older build of it must not be reused. Plugins passed explicitly are
@@ -88,7 +92,8 @@ private[build] object HelixLlvmPlugin {
     else
       scala.util.Try(locateBuildScript(config, env)).toOption.toSeq.flatMap {
         script =>
-          (script +: sources.map(script.getParent.resolve(_))).map { file =>
+          val files = SharedHeaderName +: sources
+          (script +: files.map(script.getParent.resolve(_))).map { file =>
             if (Files.isRegularFile(file))
               (file.toString, Files.size(file), Files.getLastModifiedTime(file).toMillis)
             else (file.toString, -1L, -1L)
@@ -143,9 +148,14 @@ private[build] object HelixLlvmPlugin {
         val srcMtime =
           if (Files.isRegularFile(srcFile)) Files.getLastModifiedTime(srcFile).toMillis
           else 0L
+        val headerFile = script.getParent.resolve(SharedHeaderName)
+        val headerMtime =
+          if (Files.isRegularFile(headerFile))
+            Files.getLastModifiedTime(headerFile).toMillis
+          else 0L
         val envLlvmConfig = env("LLVM_CONFIG").getOrElse("")
         val cacheKey =
-          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
+          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$headerMtime|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
 
         val existing = resolvedCache.get(cacheKey)
         if (existing != null && Files.isRegularFile(existing)) existing
