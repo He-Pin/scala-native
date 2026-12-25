@@ -51,6 +51,16 @@ private[build] object HelixLLVMConfig {
       config.gc == GC.helix && env("GC_HELIX_POST_OPT_SP").exists(isTruthyEnv)
     if (!enabled) false
     else {
+      // LLVM emits the stack maps of statepoints only for a few 64-bit
+      // targets, and the runtime walks precise frames on these two. Elsewhere,
+      // on 32-bit ARM for one, the backend would stop in instruction selection.
+      if (!(config.targetsX86_64 || config.targetsAarch64)) {
+        throw new BuildException(
+          "GC_HELIX_POST_OPT_SP=1 is only supported on x86_64 and AArch64 " +
+            "targets. Leave it unset on other targets: Helix then scans " +
+            "stacks conservatively."
+        )
+      }
       val lto = config.compilerConfig.lto
       if (lto != LTO.None && !isLtoLinkPluginSupported(config)) {
         throw new BuildException(

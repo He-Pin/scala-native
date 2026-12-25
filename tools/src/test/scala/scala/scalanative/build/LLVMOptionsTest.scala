@@ -386,6 +386,37 @@ class LLVMOptionsTest {
     )
   }
 
+  @Test def postOptStatepointRejectsTargetsWithoutStackMaps(): Unit = {
+    val env = envOf("GC_HELIX_POST_OPT_SP" -> "1")
+    def cfg(triple: String) =
+      config(_.withGC(GC.helix).withTargetTriple(triple))
+    Seq(
+      "thumbv7em-none-eabihf",
+      "armv7-unknown-linux-gnueabihf",
+      "i686-unknown-linux-gnu",
+      "riscv64-unknown-linux-gnu",
+      "wasm32-unknown-unknown"
+    ).foreach { triple =>
+      val ex = expectBuildException(
+        HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg(triple), env)
+      )
+      assertTrue(triple, ex.getMessage.contains("GC_HELIX_POST_OPT_SP"))
+      assertTrue(triple, ex.getMessage.contains("conservatively"))
+      // Without the switch these targets build as before.
+      assertFalse(
+        triple,
+        HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg(triple), envOf())
+      )
+    }
+    Seq("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu").foreach {
+      triple =>
+        assertTrue(
+          triple,
+          HelixLLVMConfig.isHelixPostOptStatepointEnabled(cfg(triple), env)
+        )
+    }
+  }
+
   @Test def postOptStatepointReservesCallFramesOnX86_64(): Unit = {
     val spPlugin = Files.createTempFile("sn-callframe-sp-", ".so")
     try {
