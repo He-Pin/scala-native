@@ -1665,3 +1665,269 @@ grep -q 'VERIFY FAIL' "$TMP_DIR/trailing_pre_stats.txt" && { echo "FAIL: trailin
 grep -q 'lb_elided_dup=1' "$TMP_DIR/trailing_pre_stats.txt" || { echo "FAIL: expected lb_elided_dup=1 in trailing_pre_load.ll" >&2; exit 1; }
 grep -q 'lb_elided_nullcheck=1' "$TMP_DIR/trailing_pre_stats.txt" || { echo "FAIL: expected lb_elided_nullcheck=1 in trailing_pre_load.ll" >&2; exit 1; }
 echo "ALL TRAILING PRE LOAD TESTS PASS"
+
+# ---------------------------------------------------------------------------
+# Same-slot pure reload side-PHI equivalence tests (canRemoveLoadBarrierDiamond)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/same_slot_side_phi.ll" << 'IR'
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+%HelixState = type { i8, i8, i8, i8, i64, i64, i64, i64, ptr, ptr, ptr }
+@scalanative_GC_helix_state = external global %HelixState
+
+declare ptr @scalanative_GC_helix_load_barrier(ptr, ptr)
+declare void @use_ptr(ptr)
+declare void @may_mutate(ptr)
+
+; Positive: duplicate diamond whose side-PHI reloads the exact same non-state
+; pointer/type in ColdBB as a pure load in PredBB with only a noop pin asm
+; between PredVal and PredBr -> second barrier elided (1 call, lb_elided_dup=1).
+define i32 @lb_sidephi_same_slot_reload_pos(ptr %slot, ptr %xslot, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %x0 = load i32, ptr %xslot, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  %x_pre = load i32, ptr %xslot, align 4
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %x = phi i32 [ %x0, %merge1 ], [ %x_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i32 %x
+}
+
+; Negative 1: same-slot reload of @scalanative_GC_helix_state must NOT be elided.
+define i8 @lb_sidephi_state_gv_neg(ptr %slot, i1 %c1) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %s0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %sc = icmp eq i8 %s0, 0
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %sc, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  %s_pre = load i8, ptr @scalanative_GC_helix_state, align 8
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %s = phi i8 [ %s0, %merge1 ], [ %s_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i8 %s
+}
+
+; Negative 2: intervening store in PredBB between PredVal and PredBr must NOT be elided.
+define i32 @lb_sidephi_intervening_store_neg(ptr %slot, ptr %xslot, ptr %out, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %x0 = load i32, ptr %xslot, align 4
+  store i32 42, ptr %out, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  %x_pre = load i32, ptr %xslot, align 4
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %x = phi i32 [ %x0, %merge1 ], [ %x_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i32 %x
+}
+
+; Negative 3: intervening call in PredBB between PredVal and PredBr must NOT be elided.
+define i32 @lb_sidephi_intervening_call_neg(ptr %slot, ptr %xslot, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %x0 = load i32, ptr %xslot, align 4
+  call void @may_mutate(ptr %xslot)
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  %x_pre = load i32, ptr %xslot, align 4
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %x = phi i32 [ %x0, %merge1 ], [ %x_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i32 %x
+}
+
+; Negative 4: intervening atomic acquire load between PredVal and PredBr must NOT be elided.
+define i32 @lb_sidephi_intervening_acquire_load_neg(ptr %slot, ptr %xslot, ptr %flag, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %x0 = load i32, ptr %xslot, align 4
+  %acq = load atomic i32, ptr %flag acquire, align 4
+  %acqc = icmp eq i32 %acq, 0
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %acqc, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  %x_pre = load i32, ptr %xslot, align 4
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %x = phi i32 [ %x0, %merge1 ], [ %x_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i32 %x
+}
+
+; Negative 5: reload of a different pointer must NOT be elided.
+define i32 @lb_sidephi_diff_ptr_neg(ptr %slot, ptr %xslot, ptr %yslot, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %x0 = load i32, ptr %xslot, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  %y_pre = load i32, ptr %yslot, align 4
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %x = phi i32 [ %x0, %merge1 ], [ %y_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i32 %x
+}
+
+; Negative 6: same base object as M.Slot with overlapping byte offset must NOT be elided.
+define i32 @lb_sidephi_same_base_overlap_neg(ptr %base, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %base, i64 8
+  %slot_pin = call ptr asm sideeffect "", "=r,0"(ptr %slot) #0
+  %overlap = getelementptr inbounds i8, ptr %base, i64 12
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %x0 = load i32, ptr %overlap, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot_pin)
+  %x_pre = load i32, ptr %overlap, align 4
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  %x = phi i32 [ %x0, %merge1 ], [ %x_pre, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret i32 %x
+}
+
+attributes #0 = { nofree nounwind willreturn memory(inaccessiblemem: readwrite) "gc-leaf-function" }
+IR
+
+HELIX_OPTIMIZER_STATS=1 HELIX_OPTIMIZER_VERIFY=1 "$OPT" \
+  -load-pass-plugin="$PLUGIN" \
+  -passes='default<O2>' \
+  -S "$TMP_DIR/same_slot_side_phi.ll" -o "$TMP_DIR/same_slot_side_phi_out.ll" 2> "$TMP_DIR/same_slot_side_phi_stats.txt"
+
+cat "$TMP_DIR/same_slot_side_phi_stats.txt"
+
+count_sp_calls() {
+  fn="$1"
+  awk "/^define .*@${fn}\(/,/^}/" "$TMP_DIR/same_slot_side_phi_out.ll" | grep -cE 'call .*@scalanative_GC_helix_load_barrier' || true
+}
+
+check_sp_eq() {
+  name="$1"
+  got="$2"
+  want="$3"
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL: $name (got $got barrier calls, want $want)" >&2
+    awk "/^define .*@${name}\(/,/^}/" "$TMP_DIR/same_slot_side_phi_out.ll" >&2
+    exit 1
+  fi
+  echo "PASS: $name ($got calls)"
+}
+
+check_sp_eq lb_sidephi_same_slot_reload_pos           "$(count_sp_calls lb_sidephi_same_slot_reload_pos)"           1
+check_sp_eq lb_sidephi_state_gv_neg                    "$(count_sp_calls lb_sidephi_state_gv_neg)"                    2
+check_sp_eq lb_sidephi_intervening_store_neg           "$(count_sp_calls lb_sidephi_intervening_store_neg)"           2
+check_sp_eq lb_sidephi_intervening_call_neg            "$(count_sp_calls lb_sidephi_intervening_call_neg)"            2
+check_sp_eq lb_sidephi_intervening_acquire_load_neg    "$(count_sp_calls lb_sidephi_intervening_acquire_load_neg)"    2
+check_sp_eq lb_sidephi_diff_ptr_neg                    "$(count_sp_calls lb_sidephi_diff_ptr_neg)"                    2
+check_sp_eq lb_sidephi_same_base_overlap_neg           "$(count_sp_calls lb_sidephi_same_base_overlap_neg)"           2
+
+grep -q 'VERIFY FAIL' "$TMP_DIR/same_slot_side_phi_stats.txt" && { echo "FAIL: same_slot_side_phi verifier error" >&2; exit 1; }
+grep -q 'lb_elided_dup=1' "$TMP_DIR/same_slot_side_phi_stats.txt" || { echo "FAIL: expected lb_elided_dup=1 in same_slot_side_phi.ll" >&2; exit 1; }
+echo "ALL SAME-SLOT SIDE-PHI TESTS PASS"

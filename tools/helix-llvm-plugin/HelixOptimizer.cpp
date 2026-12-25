@@ -2400,13 +2400,116 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
   return true;
 }
 
-static bool canRemoveLoadBarrierDiamond(const MatchedLoadBarrier &M) {
+static bool stripToBaseAndConstantOffsetWithPin(const Value *Ptr,
+                                                const DataLayout &DL,
+                                                const Value *&Base,
+                                                int64_t &Offset) {
+  unsigned BitWidth = DL.getIndexTypeSizeInBits(Ptr->getType());
+  APInt Off(BitWidth, 0);
+  SmallPtrSet<const Value *, 8> Visited;
+  while (Ptr && Visited.insert(Ptr).second) {
+    if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(Ptr)) {
+      Ptr = ASC->getPointerOperand();
+      continue;
+    }
+    if (const auto *BC = dyn_cast<BitCastOperator>(Ptr)) {
+      Ptr = BC->getOperand(0);
+      continue;
+    }
+    if (const auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      APInt GepOff(BitWidth, 0);
+      if (!GEP->accumulateConstantOffset(DL, GepOff)) return false;
+      Off += GepOff;
+      Ptr = GEP->getPointerOperand();
+      continue;
+    }
+    if (const auto *CB = dyn_cast<CallBase>(Ptr)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        Ptr = CB->getArgOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  if (!Off.isSignedIntN(64)) return false;
+  Base = Ptr;
+  Offset = Off.getSExtValue();
+  return true;
+}
+
+static bool mayOverlapLoadBarrierSlot(const LoadInst *ColdLI,
+                                      const Value *Slot,
+                                      const DataLayout &DL) {
+  if (!Slot) return false;
+  const Value *LoadPtr = ColdLI->getPointerOperand();
+  if (!sameBaseObjectWithPin(LoadPtr, Slot)) return false;
+  const Value *LoadBase = nullptr;
+  const Value *SlotBase = nullptr;
+  int64_t LoadOff = 0;
+  int64_t SlotOff = 0;
+  if (!stripToBaseAndConstantOffsetWithPin(LoadPtr, DL, LoadBase, LoadOff) ||
+      !stripToBaseAndConstantOffsetWithPin(Slot, DL, SlotBase, SlotOff) ||
+      LoadBase != SlotBase) {
+    return true;
+  }
+  TypeSize LoadTS = DL.getTypeStoreSize(ColdLI->getType());
+  if (LoadTS.isScalable()) return true;
+  uint64_t LoadSize = LoadTS.getFixedValue();
+  const uint64_t SlotSize = 8;
+  __int128 LStart = LoadOff;
+  __int128 LEnd = LStart + static_cast<__int128>(LoadSize);
+  __int128 SStart = SlotOff;
+  __int128 SEnd = SStart + static_cast<__int128>(SlotSize);
+  return !(LEnd <= SStart || SEnd <= LStart);
+}
+
+static bool isEquivalentSidePhiValue(const Value *ColdVal,
+                                     const Value *PredVal,
+                                     const MatchedLoadBarrier &M,
+                                     const DataLayout &DL) {
+  if (ColdVal == PredVal) return true;
+
+  auto *ColdLI = dyn_cast<LoadInst>(ColdVal);
+  auto *PredLI = dyn_cast<LoadInst>(PredVal);
+  if (!ColdLI || !PredLI) return false;
+  if (ColdLI->getParent() != M.ColdBB) return false;
+  if (PredLI->getParent() != M.PredBB) return false;
+  if (ColdLI->isVolatile() || ColdLI->isAtomic()) return false;
+  if (PredLI->isVolatile() || PredLI->isAtomic()) return false;
+  if (ColdLI->getPointerAddressSpace() != PredLI->getPointerAddressSpace()) {
+    return false;
+  }
+
+  const Value *ColdPtr = ColdLI->getPointerOperand()->stripPointerCasts();
+  const Value *PredPtr = PredLI->getPointerOperand()->stripPointerCasts();
+  if (ColdPtr != PredPtr) return false;
+  if (isStateGVPointer(ColdPtr, DL)) return false;
+  if (mayOverlapLoadBarrierSlot(ColdLI, M.Slot, DL)) return false;
+
+  for (BasicBlock::const_iterator It = std::next(PredLI->getIterator()),
+                                  End = M.PredBr->getIterator();
+       It != End; ++It) {
+    if (const auto *CB = dyn_cast<CallBase>(&*It)) {
+      if (isa<DbgInfoIntrinsic>(CB) || isNoopPinRefRegAsm(CB)) continue;
+      return false;
+    }
+    if (const auto *LI = dyn_cast<LoadInst>(&*It)) {
+      if (LI->isAtomic() || LI->isVolatile()) return false;
+    }
+    if (It->mayWriteToMemory() || It->isFenceLike()) return false;
+  }
+  return true;
+}
+
+static bool canRemoveLoadBarrierDiamond(const MatchedLoadBarrier &M,
+                                        const DataLayout &DL) {
   for (const PHINode &PN : M.MergeBB->phis()) {
     if (&PN == M.MergePhi) continue;
     int ColdIdx = PN.getBasicBlockIndex(M.ColdBB);
     int PredIdx = PN.getBasicBlockIndex(M.PredBB);
     if (ColdIdx < 0 || PredIdx < 0) return false;
-    if (PN.getIncomingValue(ColdIdx) != PN.getIncomingValue(PredIdx)) {
+    if (!isEquivalentSidePhiValue(PN.getIncomingValue(ColdIdx),
+                                  PN.getIncomingValue(PredIdx), M, DL)) {
       return false;
     }
   }
@@ -2544,7 +2647,7 @@ static unsigned elideLoadBarriers(Function &F,
   for (CallInst *CI : LBCalls) {
     MatchedLoadBarrier M;
     if (matchLoadBarrierDiamond(CI, M)) {
-      if (isOnlyNullChecks(M.MergePhi) && canRemoveLoadBarrierDiamond(M)) {
+      if (isOnlyNullChecks(M.MergePhi) && canRemoveLoadBarrierDiamond(M, DL)) {
         removeLoadBarrierDiamond(M, M.OrigVal);
         Erased.insert(CI);
         Stats.LBElidedNullCheck++;
@@ -2703,7 +2806,7 @@ static unsigned elideLoadBarriers(Function &F,
         bool IsCref = matchCompressedRefDecode(M.OrigVal, DL, Cref) &&
                       Cref.Slot == RawSlot &&
                       isSlotLoadCleanToBarrier(Cref.SlotLoad, RawSlot, M.PredBr, DL);
-        bool CanRemove = canRemoveLoadBarrierDiamond(M);
+        bool CanRemove = canRemoveLoadBarrierDiamond(M, DL);
         auto CIt = Cache.Phis.find(Key);
         if (CanRemove && CIt != Cache.Phis.end() && CIt->second != M.MergePhi &&
             CIt->second->getType() == M.MergePhi->getType()) {
@@ -2857,7 +2960,7 @@ static unsigned elideLoadBarriers(Function &F,
   }
 
   for (auto &Pair : DupToRemove) {
-    if (!canRemoveLoadBarrierDiamond(Pair.first)) continue;
+    if (!canRemoveLoadBarrierDiamond(Pair.first, DL)) continue;
     removeLoadBarrierDiamond(Pair.first, Pair.second);
     Stats.LBElidedDup++;
     Changed++;
