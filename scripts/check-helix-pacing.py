@@ -17,8 +17,8 @@ Models Helix GC's multi-cycle adaptive feedback loops 1-to-1 with C source:
   - Pin-aware Full STW sweep budget & gaps       (HelixCollector.c:1861)
 
 Three verification gates:
-  Gate A — Self-Test (7 Broken-Policy Regression Proofs):
-    Confirms the simulator + assertions catch broken pacing/grouping policies:
+  Gate A — Self-Test (8 Broken-Policy Regression Proofs):
+    Confirms the simulator + assertions catch broken pacing/grouping/climber policies:
       1. Disabled proactive headroom / lead-time pacing -> Full STW / emergency pin collapse
       2. Disabled recycledGapMisses < 4 escape -> permanent proactive suppression livelock
       3. Legacy hardcoded HELIX_MIN_FREE_RESERVE_REGIONS cap -> hysteresisFloor overshoot
@@ -26,15 +26,17 @@ Three verification gates:
       5. Legacy yCount == 0 committed denominator -> emergency-floor & partial-CSet truncation
       6. Disabled mortality-aware cohort retention -> 4x Survivor copying amplification on 12G cache
       7. Legacy uncapped-final-group + fixed-groupSize bimodal grouping -> Group 31 > 256 MiB blowout & under-selection
+      8. Naive no-rollback climber vs WindowClimber anchor rollback & 3-phase convergence
 
-  Gate B — 7 Adversarial Production Multi-Cycle DES Scenarios (8M .. 128G):
+  Gate B — 7 Adversarial Production Multi-Cycle DES Scenarios (8M .. 128G) + Scenario 8 WindowClimber:
     Simulates concurrent Young + Old GC cycles with real per-phase/per-group DES
     time progression across survival jumps (5% -> 75%), 16-32 MB Humongous bursts
     mid-Old-Phase-4 (with verified concurrent YGC & Humongous overlap), 128 GB /
     64-core Pekko Actor tenuring (2 -> 8 -> 2), 16 GB high-promotion Old
     fragmentation, 8 MB tight VT pin-rescue recycled gaps + real 4-miss Humongous
-    escape, 64 GB oscillating sawtooth phase shifts, and 16 GB tight multi-group
-    Hand-Over-Hand expansion (4..32 groups).
+    escape, 64 GB oscillating sawtooth phase shifts, 16 GB tight multi-group
+    Hand-Over-Hand expansion (4..32 groups), and Scenario 8 WindowClimber
+    multi-phase convergence, gentle sub-shift PROBE escape, & clamp walls.
 
   Gate C — Hypothesis RuleBasedStateMachine Adversarial Phase-Transition Fuzzer:
     Explores randomized multi-step allocation bursts (scaled to heap size),
@@ -62,7 +64,7 @@ os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = os.path.join(
 )
 
 try:
-    from hypothesis import HealthCheck, Verbosity, settings  # type: ignore
+    from hypothesis import HealthCheck, Verbosity, given, settings  # type: ignore
     from hypothesis import strategies as st  # type: ignore
     from hypothesis.stateful import (  # type: ignore
         RuleBasedStateMachine,
@@ -106,6 +108,21 @@ HELIX_MAX_PROMOTION_AGE = 8
 HELIX_MIN_FREE_RESERVE_REGIONS = 2
 HELIX_UNFIT_MISS_THRESHOLD = 4  # literal 4U in HelixHeap.h:768
 
+HELIX_CLIMBER_MAX_OFFSET_PERMILLE = 150
+HELIX_CLIMBER_INIT_STEP_PERMILLE = 30
+HELIX_CLIMBER_MIN_STEP_PERMILLE = 10
+HELIX_CLIMBER_MAX_STEP_PERMILLE = 50
+HELIX_CLIMBER_PROBE_STEP_PERMILLE = 15
+HELIX_CLIMBER_DEADBAND_PERMILLE = 15
+HELIX_CLIMBER_PROBE_INTERVAL = 8
+
+HELIX_CLIMBER_STATE_CLIMB = 0
+HELIX_CLIMBER_STATE_PROBE = 1
+HELIX_CLIMBER_STATE_AUDIT = 2
+
+HELIX_CLIMBER_DIR_SHRINK = 0
+HELIX_CLIMBER_DIR_GROW = 1
+
 
 # =============================================================================
 # Zero-Drift Compiled Production C Backend (`HelixPolicy.c` + `HelixGrouping.c`)
@@ -138,6 +155,7 @@ class _HelixYoungTriggerInputC(ctypes.Structure):
         ("stressEvacEnabled", ctypes.c_uint8),
         ("maxYoungCapRegions", ctypes.c_uint32),
         ("softMaxCeiling", ctypes.c_uint32),
+        ("climberOffsetPermille", ctypes.c_int32),
     ]
 
 
@@ -194,6 +212,22 @@ class _HelixTenuringInputC(ctypes.Structure):
         ("survAgeBytes", ctypes.c_size_t * (HELIX_MAX_PROMOTION_AGE + 1)),
         ("unpinnedSurvAgeBytes", ctypes.c_size_t * (HELIX_MAX_PROMOTION_AGE + 1)),
         ("survAgeRegions", ctypes.c_uint32 * (HELIX_MAX_PROMOTION_AGE + 1)),
+    ]
+
+
+class _HelixWindowClimberC(ctypes.Structure):
+    _fields_ = [
+        ("offsetPermille", ctypes.c_int32),
+        ("stepPermille", ctypes.c_int32),
+        ("anchorOffsetPermille", ctypes.c_int32),
+        ("anchorScorePermille", ctypes.c_uint32),
+        ("prevScorePermille", ctypes.c_uint32),
+        ("sampleCount", ctypes.c_uint32),
+        ("stableCount", ctypes.c_uint32),
+        ("direction", ctypes.c_uint8),
+        ("state", ctypes.c_uint8),
+        ("regressedSteps", ctypes.c_uint8),
+        ("pad", ctypes.c_uint8),
     ]
 
 
@@ -301,6 +335,25 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
     ]
     lib.HelixPolicy_ComputeNextTenuringThreshold.restype = ctypes.c_uint8
 
+    lib.HelixPolicy_ClimberInit.argtypes = [ctypes.POINTER(_HelixWindowClimberC)]
+    lib.HelixPolicy_ClimberInit.restype = None
+
+    lib.HelixPolicy_ClimberObserve.argtypes = [
+        ctypes.POINTER(_HelixWindowClimberC),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    lib.HelixPolicy_ClimberObserve.restype = ctypes.c_int32
+
+    lib.HelixPolicy_ApplyClimberYoungTarget.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+    ]
+    lib.HelixPolicy_ApplyClimberYoungTarget.restype = ctypes.c_uint32
+
     lib.HelixPolicy_EstimateGroupingFreeSpace.argtypes = [
         ctypes.c_size_t,
         ctypes.c_uint32,
@@ -338,9 +391,9 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
     ]
     lib.HelixPolicy_ConstructGroupsFlat.restype = ctypes.c_uint32
 
-    # Fail-closed ABI struct-size & constant parity check against compiled C.
-    abi_sizes = (ctypes.c_size_t * 7)()
-    assert lib.HelixPolicy_AbiStructSizes(abi_sizes, 7) == 7
+    # Fail-closed ABI struct-size, field-offset & constant parity check against compiled C.
+    abi_sizes = (ctypes.c_size_t * 12)()
+    assert lib.HelixPolicy_AbiStructSizes(abi_sizes, 12) == 12
     expected_sizes = (
         ctypes.sizeof(_HelixYoungTriggerInputC),
         ctypes.sizeof(_HelixYoungBudgetInputC),
@@ -349,10 +402,48 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
         ctypes.sizeof(_HelixTenuringInputC),
         HELIX_MAX_PROMOTION_AGE,
         HELIX_MAX_GROUPS,
+        ctypes.sizeof(_HelixWindowClimberC),
+        HELIX_CLIMBER_MAX_OFFSET_PERMILLE,
+        HELIX_CLIMBER_DEADBAND_PERMILLE,
+        HELIX_CLIMBER_PROBE_STEP_PERMILLE,
+        HELIX_CLIMBER_PROBE_INTERVAL,
     )
     assert tuple(int(x) for x in abi_sizes) == expected_sizes, (
         f"HelixPolicy C/ctypes ABI mismatch: C={tuple(int(x) for x in abi_sizes)} "
         f"vs Python={expected_sizes}"
+    )
+    # Field-order parity round-trip (guards against same-size field permutations).
+    abi_c = _HelixWindowClimberC()
+    lib.HelixPolicy_ClimberInit(ctypes.byref(abi_c))
+    assert (
+        abi_c.offsetPermille == 0
+        and abi_c.stepPermille == HELIX_CLIMBER_INIT_STEP_PERMILLE
+        and abi_c.anchorOffsetPermille == 0
+        and abi_c.direction == HELIX_CLIMBER_DIR_GROW
+        and abi_c.state == HELIX_CLIMBER_STATE_CLIMB
+        and abi_c.regressedSteps == 0
+        and abi_c.pad == 0
+    )
+    assert lib.HelixPolicy_ClimberObserve(ctypes.byref(abi_c), 50, 20, 40) == (
+        HELIX_CLIMBER_INIT_STEP_PERMILLE
+    )
+    assert (
+        abi_c.offsetPermille == HELIX_CLIMBER_INIT_STEP_PERMILLE
+        and abi_c.anchorOffsetPermille == 0
+        and abi_c.sampleCount == 1
+        and abi_c.anchorScorePermille == 959
+        and abi_c.prevScorePermille == 959
+        and abi_c.stableCount == 0
+    )
+    assert lib.HelixPolicy_ClimberObserve(ctypes.byref(abi_c), 50, 350, 400) == 0
+    assert (
+        abi_c.offsetPermille == 0
+        and abi_c.anchorOffsetPermille == 0
+        and abi_c.prevScorePermille == 785
+        and abi_c.stableCount == 0
+        and abi_c.state == HELIX_CLIMBER_STATE_AUDIT
+        and abi_c.direction == HELIX_CLIMBER_DIR_SHRINK
+        and abi_c.regressedSteps == 1
     )
     assert lib.HelixPolicy_ChooseRegionShift(16 << 20, 16 << 20, 0) == 17
     assert lib.HelixPolicy_ChooseRegionShift(32 << 20, 32 << 20, 0) == 18
@@ -1599,7 +1690,7 @@ class HelixHeapPacingSim:
 
 
 # =============================================================================
-# Gate A: Self-Test (7 Broken-Policy Regression Proofs)
+# Gate A: Self-Test (8 Broken-Policy Regression Proofs)
 # =============================================================================
 def run_gate_a_self_test() -> None:
     print("=== [Pacing Gate A] Self-Test (Broken Policy Regression Detection) ===")
@@ -1868,12 +1959,123 @@ def run_gate_a_self_test() -> None:
         f"groups={len(fixed_plan.groups)}, selected={fixed_plan.total_selected_regions})."
     )
 
+    # 8. Caffeine WindowClimber-inspired fixed-point Young-ratio climber:
+    #    Verify anchor rollback triggers immediately on regression (catching a
+    #    broken no-rollback climber that lingers in a degraded basin) AND
+    #    converges cleanly across 5% -> 75% -> 10% survival phase transitions.
+    def _climber_phase_metrics(
+        offset: int,
+        base_surv: int,
+        opt_offset: int,
+        slope_scale: int = 3,
+    ) -> Tuple[int, int, int]:
+        dist = abs(offset - opt_offset)
+        # Moving away from the workload's optimal Young offset raises pause
+        # overhead and premature promotion deterministically in permille.
+        pause_ov = min(1000, 50 + dist * slope_scale)
+        promo = min(1000, 40 + (dist * slope_scale * 2) // 3)
+        return base_surv, promo, pause_ov
+
+    # 8a. Regression rollback contrast (broken no-rollback step climber vs real C climber)
+    # Build a cliff landscape where offset <= 0 is healthy (score 959) and
+    # offset > 0 enters a degraded basin (score 785): a naive step-only climber
+    # that reverses with a damped step without anchor rollback stays stranded in
+    # the degraded basin (+15), whereas real C WindowClimber snaps immediately
+    # back to anchorOffsetPermille (0) and enters AUDIT.
+    def _cliff_metrics(offset: int) -> Tuple[int, int, int]:
+        if offset <= 0:
+            return 50, 20, 40
+        return 50, 350, 400
+
+    naive_off = 0
+    naive_step = HELIX_CLIMBER_INIT_STEP_PERMILLE
+    naive_dir = HELIX_CLIMBER_DIR_GROW
+    s0, p0, o0 = _cliff_metrics(naive_off)
+    naive_prev = 1000 - ((s0 * 8 + p0 * 3 + o0 * 5) >> 4)
+    naive_off += (1 if naive_dir == HELIX_CLIMBER_DIR_GROW else -1) * naive_step
+    s1, p1, o1 = _cliff_metrics(naive_off)
+    naive_cur = 1000 - ((s1 * 8 + p1 * 3 + o1 * 5) >> 4)
+    if naive_cur + HELIX_CLIMBER_DEADBAND_PERMILLE < naive_prev:
+        naive_dir = (
+            HELIX_CLIMBER_DIR_SHRINK
+            if naive_dir == HELIX_CLIMBER_DIR_GROW
+            else HELIX_CLIMBER_DIR_GROW
+        )
+        naive_step = max(HELIX_CLIMBER_MIN_STEP_PERMILLE, naive_step // 2)
+        naive_off += (1 if naive_dir == HELIX_CLIMBER_DIR_GROW else -1) * naive_step  # stranded at +15 in cliff!
+
+    c_real = _HelixWindowClimberC()
+    _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c_real))
+    off0 = int(_POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c_real), s0, p0, o0))
+    assert off0 == HELIX_CLIMBER_INIT_STEP_PERMILLE
+    assert c_real.anchorOffsetPermille == 0
+    pre_dir = c_real.direction
+    pre_step = c_real.stepPermille
+    s_reg, p_reg, o_reg = _cliff_metrics(off0)
+    off_after_reg = int(
+        _POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c_real), s_reg, p_reg, o_reg)
+    )
+    assert naive_off > 0 and naive_off != c_real.anchorOffsetPermille, (
+        f"Self-test 8a vacuous: naive climber unexpectedly escaped cliff ({naive_off})"
+    )
+    assert off_after_reg == 0, (
+        f"Self-test 8a failed: expected anchor rollback to 0, got {off_after_reg}"
+    )
+    assert c_real.direction != pre_dir, "Self-test 8a failed: direction did not reverse!"
+    assert c_real.stepPermille < pre_step, (
+        f"Self-test 8a failed: step did not shrink ({pre_step} -> {c_real.stepPermille})!"
+    )
+    assert c_real.state == HELIX_CLIMBER_STATE_AUDIT, (
+        f"Self-test 8a failed: expected AUDIT state after rollback, got {c_real.state}"
+    )
+
+    # 8b. 3-phase convergence (5% -> 75% -> 10% survival) across distinct optima
+    c_phase = _HelixWindowClimberC()
+    _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c_phase))
+    phases = [
+        ("5%_ephemeral", 50, 105),
+        ("75%_burst", 750, -105),
+        ("10%_recovery", 100, 90),
+    ]
+    phase_anchors: List[int] = []
+    for phase_name, surv_pm, opt_off in phases:
+        cur_off = c_phase.offsetPermille
+        for _ in range(32):
+            s_pm, p_pm, o_pm = _climber_phase_metrics(cur_off, surv_pm, opt_off)
+            cur_off = int(
+                _POLICY_LIB.HelixPolicy_ClimberObserve(
+                    ctypes.byref(c_phase), s_pm, p_pm, o_pm
+                )
+            )
+            assert (
+                -HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+                <= cur_off
+                <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+            )
+        assert abs(c_phase.anchorOffsetPermille - opt_off) <= 30, (
+            f"Self-test 8b failed in {phase_name}: anchor={c_phase.anchorOffsetPermille} "
+            f"too far from optimum {opt_off}"
+        )
+        phase_anchors.append(int(c_phase.anchorOffsetPermille))
+    assert phase_anchors[0] > 60 and phase_anchors[1] < -60 and phase_anchors[2] > 50, (
+        f"Self-test 8b failed to track phase reversals: anchors={phase_anchors}"
+    )
+    print(
+        f"  [Self-Test 8 PASS] Verified WindowClimber anchor rollback "
+        f"(step {pre_step}->{c_real.stepPermille}, state=AUDIT) and 3-phase "
+        f"convergence (5%->{phase_anchors[0]:+d}, 75%->{phase_anchors[1]:+d}, "
+        f"10%->{phase_anchors[2]:+d})."
+    )
+
 
 # =============================================================================
-# Gate B: 7 Adversarial Multi-Cycle Production Scenarios (8M .. 128G)
+# Gate B: 7 Adversarial Multi-Cycle DES Scenarios (8M .. 128G) + Scenario 8 WindowClimber
 # =============================================================================
 def run_gate_b_scenarios() -> None:
-    print("\n=== [Pacing Gate B] 7 Adversarial Production Multi-Cycle DES Scenarios ===")
+    print(
+        "\n=== [Pacing Gate B] 7 Adversarial Production Multi-Cycle DES Scenarios "
+        "+ Scenario 8 WindowClimber ==="
+    )
     header = (
         f"  {'Scenario':<40} {'Heap':>6} | {'YGC':>5} {'OGC':>4} {'Full':>4} {'OOM':>3} "
         f"| {'Tenure':>6} {'MaxGrp':>6} {'MinFree':>7}"
@@ -2045,12 +2247,162 @@ def run_gate_b_scenarios() -> None:
     assert s7.free_regions >= 800, f"S7 HOH Old GC failed to reclaim free space: free={s7.free_regions}"
     _print_row("7. 16G_Tight_MultiGroup_HOH_Expansion", "16G", s7)
 
+    # Scenario 8: Real C WindowClimber closed-loop multi-phase (5% -> 75% -> 10%
+    # survival) + genuine sub-shift gentle drift verifying periodic PROBE escape,
+    # single-spike immunity, flat-noise non-drift, & ApplyClimberYoungTarget
+    # wall clamping (including min>max, 0, INT32_MIN/MAX, UINT32_MAX, .5 ties).
+    c8 = _HelixWindowClimberC()
+    _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c8))
+    seen_probe_state = False
+    seen_audit_state = False
+    min_y, max_y, base_y = 64, 512, 256
+
+    def _run_climber_phase(
+        surv_pm: int, opt_off: int, steps: int
+    ) -> Tuple[List[int], List[int]]:
+        nonlocal seen_probe_state, seen_audit_state
+        offs: List[int] = []
+        targets: List[int] = []
+        for _ in range(steps):
+            dist = abs(c8.offsetPermille - opt_off)
+            pause_ov = min(1000, 45 + dist * 3)
+            promo_pm = min(1000, 30 + dist * 2)
+            nxt = int(
+                _POLICY_LIB.HelixPolicy_ClimberObserve(
+                    ctypes.byref(c8), surv_pm, promo_pm, pause_ov
+                )
+            )
+            if c8.state == HELIX_CLIMBER_STATE_PROBE:
+                seen_probe_state = True
+            if c8.state == HELIX_CLIMBER_STATE_AUDIT:
+                seen_audit_state = True
+            tgt = int(
+                _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(
+                    base_y, min_y, max_y, nxt
+                )
+            )
+            assert min_y <= tgt <= max_y
+            offs.append(nxt)
+            targets.append(tgt)
+        return offs, targets
+
+    offs_p1, tgts_p1 = _run_climber_phase(50, 120, 40)
+    assert c8.anchorOffsetPermille >= 90, f"S8 Phase 1 failed to expand: {c8.anchorOffsetPermille}"
+    assert tgts_p1[-1] > base_y
+    # Tail after convergence stays within +/- probe step around anchor (span <= 2 * probe step)
+    p1_tail_span = max(offs_p1[20:]) - min(offs_p1[20:])
+    assert p1_tail_span <= HELIX_CLIMBER_PROBE_STEP_PERMILLE * 2, (
+        f"S8 Phase 1 tail oscillated excessively: span={p1_tail_span}, tail={offs_p1[20:]}"
+    )
+
+    offs_p2, tgts_p2 = _run_climber_phase(750, -120, 40)
+    assert c8.anchorOffsetPermille <= -90, f"S8 Phase 2 failed to shrink: {c8.anchorOffsetPermille}"
+    assert tgts_p2[-1] < base_y
+    p2_tail_span = max(offs_p2[20:]) - min(offs_p2[20:])
+    assert p2_tail_span <= HELIX_CLIMBER_PROBE_STEP_PERMILLE * 2, (
+        f"S8 Phase 2 tail oscillated excessively: span={p2_tail_span}"
+    )
+
+    offs_p3, tgts_p3 = _run_climber_phase(100, 105, 40)
+    assert c8.anchorOffsetPermille >= 75, f"S8 Phase 3 failed to re-expand: {c8.anchorOffsetPermille}"
+    assert tgts_p3[-1] > base_y
+
+    # Genuine gentle sub-shift drift while settled at anchor=0 (aScore=800):
+    # true score at 0 drops gently by -24 (< SHIFT_THRESHOLD=50) to 776 while
+    # moving positive rises linearly (+9 at +15, peaking at +120 with score 848).
+    # Symmetric EWMA must smoothly decay anchorScore from 788 -> 776 so periodic
+    # PROBE escapes without any majorDrop reset (catches stale-anchor livelock!).
+    c_drift = _HelixWindowClimberC()
+    _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c_drift))
+    c_drift.offsetPermille = 0
+    c_drift.anchorOffsetPermille = 0
+    c_drift.anchorScorePermille = 800
+    c_drift.prevScorePermille = 800
+    c_drift.sampleCount = 12
+    c_drift.stableCount = 1
+    c_drift.regressedSteps = 2
+    c_drift.stepPermille = HELIX_CLIMBER_MIN_STEP_PERMILLE
+    c_drift.direction = HELIX_CLIMBER_DIR_SHRINK
+    drift_entered_probe = False
+    for _ in range(45):
+        off_cur = int(c_drift.offsetPermille)
+        # Map desired score(off) = 848 - abs(off - 120)*3//5 into (surv, promo, pause)
+        target_score = max(0, min(1000, 848 - (abs(off_cur - 120) * 3) // 5))
+        # Using surv = promo = pause = 1000 - target_score yields exact target_score
+        metric = 1000 - target_score
+        _POLICY_LIB.HelixPolicy_ClimberObserve(
+            ctypes.byref(c_drift), metric, metric, metric
+        )
+        if c_drift.state == HELIX_CLIMBER_STATE_PROBE:
+            drift_entered_probe = True
+    assert drift_entered_probe, "S8 gentle drift did not invoke PROBE!"
+    assert abs(c_drift.anchorOffsetPermille - 120) <= 25, (
+        f"S8 gentle sub-shift drift failed to escape via EWMA+PROBE: "
+        f"anchor={c_drift.anchorOffsetPermille}, aScore={c_drift.anchorScorePermille}"
+    )
+
+    # Single lucky outlier stability at settled anchor (catches upward-only ratchet):
+    # settled at 0 (score 900); one transient +35 spike (935) followed by normal 900
+    # must NOT ratchet anchorScore above 900+DEADBAND or cause offset thrashing.
+    c_spike = _HelixWindowClimberC()
+    _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c_spike))
+    c_spike.offsetPermille = 0
+    c_spike.anchorOffsetPermille = 0
+    c_spike.anchorScorePermille = 900
+    c_spike.prevScorePermille = 900
+    c_spike.sampleCount = 12
+    c_spike.stableCount = 1
+    c_spike.regressedSteps = 2
+    c_spike.stepPermille = HELIX_CLIMBER_MIN_STEP_PERMILLE
+    assert _POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c_spike), 65, 65, 65) == 0
+    assert c_spike.anchorScorePermille <= 900 + HELIX_CLIMBER_DEADBAND_PERMILLE, (
+        f"S8 upward-only ratchet poisoned anchorScore: {c_spike.anchorScorePermille}"
+    )
+    for _ in range(5):
+        assert _POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c_spike), 100, 100, 100) == 0
+        assert c_spike.state == HELIX_CLIMBER_STATE_CLIMB
+        assert c_spike.stepPermille == HELIX_CLIMBER_MIN_STEP_PERMILLE
+    assert c_spike.anchorScorePermille <= 905, (
+        f"S8 anchorScore failed to decay back toward 900: {c_spike.anchorScorePermille}"
+    )
+
+    # Flat zero-gradient plateau with alternating sub-deadband noise (800 / 792
+    # over 100 steps, plus short-horizon 800 / 790 CLIMB-B rebound guard):
+    # must NOT drift monotonically into the +/-150 boundary wall!
+    c_flat = _HelixWindowClimberC()
+    _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c_flat))
+    for i in range(100):
+        m = 200 if (i % 2 == 0) else 208  # score 800 / 792 (8-permille noise)
+        _POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c_flat), m, m, m)
+    assert abs(c_flat.anchorOffsetPermille) <= HELIX_CLIMBER_INIT_STEP_PERMILLE, (
+        f"S8 flat alternating noise drifted anchor: {c_flat.anchorOffsetPermille}"
+    )
+
+    # Direct non-vacuous ApplyClimberYoungTarget wall, edge, and .5 tie-rounding checks
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(512, 64, 512, 150) == 512
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(64, 64, 512, -150) == 64
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(10, 64, 512, 0) == 64
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(1000, 64, 512, 0) == 512
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(100, 200, 50, 150) == 50
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(100, 0, 0, 150) == 0
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget((1 << 32) - 1, 0, (1 << 32) - 1, 150) == (1 << 32) - 1
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(1000, 100, 2000, -(1 << 31)) == 850
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(1000, 100, 2000, (1 << 31) - 1) == 1150
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(10, 0, 100, 50) == 11   # 10.5 -> 11
+    assert _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(10, 0, 100, -50) == 10  # 9.5 -> 10
+
+    assert seen_probe_state and seen_audit_state, (
+        f"S8 vacuous: probe={seen_probe_state}, audit={seen_audit_state}"
+    )
+
     print(
-        "  [Gate B PASS] All 7 multi-cycle production DES scenarios passed "
+        "  [Gate B PASS] All 7 multi-cycle production DES scenarios + Scenario 8 "
+        "WindowClimber multi-phase convergence passed "
         f"(S2 Phase-4 preemptYGC={s2.preemptive_ygc_during_old_phase4} "
         f"[mark={s2.co_run_ygc_during_old_mark}], "
         f"Phase-4 hum={s2.humongous_during_old_phase4} "
         f"[mark={s2.humongous_during_old_mark}], "
+        f"S8 climber P1={offs_p1[-1]:+d}/P2={offs_p2[-1]:+d}/P3={offs_p3[-1]:+d}/gentleDrift={c_drift.anchorOffsetPermille:+d}, "
         "0 OOM, 0 Full-STW collapse)."
     )
 
@@ -2383,6 +2735,297 @@ def run_gate_c_hypothesis(quick: bool) -> None:
         f"recycledGapCycles={GATE_C_COVERAGE['recycled_gap_cycles']}, "
         f"recycledGapEscapes={GATE_C_COVERAGE['recycled_gap_escapes']}, "
         f"tenuringClimbTraces={GATE_C_COVERAGE['tenuring_climb_traces']})."
+    )
+
+    # Gate C2: Hypothesis Property Tests for compiled C `HelixWindowClimber`
+    # (bounds, determinism, anchor-rollback invariant, target-clamp monotonicity,
+    # and phase-transition non-oscillation across 5% -> 75% -> 10% survival).
+    climber_examples = 100 if quick else 200
+    prop_settings = settings(
+        max_examples=climber_examples,
+        derandomize=True,
+        database=None,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+        verbosity=Verbosity.quiet,
+    )
+
+    climber_cov = {"rollbacks": 0, "probes": 0, "phase_runs": 0}
+
+    @given(
+        samples=st.lists(
+            st.tuples(
+                st.one_of(
+                    st.integers(min_value=0, max_value=1000),
+                    st.integers(min_value=0, max_value=(1 << 32) - 1),
+                    st.sampled_from([0, 1000, 1001, (1 << 29), (1 << 32) - 1]),
+                ),
+                st.one_of(
+                    st.integers(min_value=0, max_value=1000),
+                    st.integers(min_value=0, max_value=(1 << 32) - 1),
+                    st.sampled_from([0, 1000, 1001, (1 << 32) - 1]),
+                ),
+                st.one_of(
+                    st.integers(min_value=0, max_value=1000),
+                    st.integers(min_value=0, max_value=(1 << 32) - 1),
+                    st.sampled_from([0, 1000, 1001, (1 << 32) - 1]),
+                ),
+            ),
+            min_size=1,
+            max_size=40,
+        )
+    )
+    @prop_settings
+    def prop_climber_bounds_determinism_and_rollback(
+        samples: List[Tuple[int, int, int]],
+    ) -> None:
+        c1 = _HelixWindowClimberC()
+        c2 = _HelixWindowClimberC()
+        _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c1))
+        _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c2))
+        for surv, promo, pause_ov in samples:
+            pre_off = int(c1.offsetPermille)
+            pre_anchor = int(c1.anchorOffsetPermille)
+            pre_anchor_score = int(c1.anchorScorePermille)
+            pre_step = int(c1.stepPermille)
+            pre_dir = int(c1.direction)
+            pre_state = int(c1.state)
+            pre_samples = int(c1.sampleCount)
+
+            o1 = int(
+                _POLICY_LIB.HelixPolicy_ClimberObserve(
+                    ctypes.byref(c1), surv, promo, pause_ov
+                )
+            )
+            o2 = int(
+                _POLICY_LIB.HelixPolicy_ClimberObserve(
+                    ctypes.byref(c2), surv, promo, pause_ov
+                )
+            )
+            # Determinism: bit-identical offset & internal state
+            assert o1 == o2
+            assert bytes(c1) == bytes(c2)
+            # Strict bounds
+            assert (
+                -HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+                <= o1
+                <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+            )
+            assert (
+                -HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+                <= c1.anchorOffsetPermille
+                <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+            )
+            assert (
+                HELIX_CLIMBER_MIN_STEP_PERMILLE
+                <= c1.stepPermille
+                <= HELIX_CLIMBER_MAX_STEP_PERMILLE
+            )
+            assert 0 <= c1.anchorScorePermille <= 1000
+            assert 0 <= c1.prevScorePermille <= 1000
+            assert c1.state in (
+                HELIX_CLIMBER_STATE_CLIMB,
+                HELIX_CLIMBER_STATE_PROBE,
+                HELIX_CLIMBER_STATE_AUDIT,
+            )
+            assert c1.direction in (
+                HELIX_CLIMBER_DIR_SHRINK,
+                HELIX_CLIMBER_DIR_GROW,
+            )
+            # Per-step movement bound: either rolled back to anchor or moved by <= MAX_STEP
+            if o1 != pre_anchor:
+                assert abs(o1 - pre_off) <= HELIX_CLIMBER_MAX_STEP_PERMILLE
+            if c1.state == HELIX_CLIMBER_STATE_PROBE:
+                climber_cov["probes"] += 1
+
+            cs = min(surv, 1000)
+            cp = min(promo, 1000)
+            co = min(pause_ov, 1000)
+            exp_score = 1000 - ((cs * 8 + cp * 3 + co * 5) >> 4)
+            assert c1.prevScorePermille == exp_score
+
+            # Anchor-rollback invariant on regression away from anchor
+            if (
+                pre_samples > 0
+                and pre_state != HELIX_CLIMBER_STATE_AUDIT
+                and pre_off != pre_anchor
+                and exp_score + HELIX_CLIMBER_DEADBAND_PERMILLE < pre_anchor_score
+            ):
+                climber_cov["rollbacks"] += 1
+                assert o1 == pre_anchor
+                assert c1.anchorOffsetPermille == pre_anchor
+                assert c1.direction != pre_dir
+                assert c1.stepPermille <= pre_step
+                if pre_step > HELIX_CLIMBER_MIN_STEP_PERMILLE:
+                    assert c1.stepPermille < pre_step
+                assert c1.state == HELIX_CLIMBER_STATE_AUDIT
+
+    @given(
+        base1=st.one_of(
+            st.integers(min_value=0, max_value=100_000),
+            st.sampled_from([0, 1, 1000, (1 << 31) - 1, (1 << 32) - 1]),
+        ),
+        base2=st.one_of(
+            st.integers(min_value=0, max_value=100_000),
+            st.sampled_from([0, 1, 1000, (1 << 31) - 1, (1 << 32) - 1]),
+        ),
+        min_y=st.one_of(
+            st.integers(min_value=0, max_value=100_000),
+            st.sampled_from([0, 1, (1 << 32) - 1]),
+        ),
+        max_y=st.one_of(
+            st.integers(min_value=0, max_value=100_000),
+            st.sampled_from([0, 1, (1 << 32) - 1]),
+        ),
+        off1=st.one_of(
+            st.integers(min_value=-500, max_value=500),
+            st.sampled_from([-(1 << 31), -150, 0, 150, (1 << 31) - 1]),
+        ),
+        off2=st.one_of(
+            st.integers(min_value=-500, max_value=500),
+            st.sampled_from([-(1 << 31), -150, 0, 150, (1 << 31) - 1]),
+        ),
+    )
+    @prop_settings
+    def prop_apply_climber_target_monotonic_clamp(
+        base1: int, base2: int, min_y: int, max_y: int, off1: int, off2: int
+    ) -> None:
+        r1 = int(
+            _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(base1, min_y, max_y, off1)
+        )
+        r2 = int(
+            _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(base1, min_y, max_y, off2)
+        )
+        rb = int(
+            _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(base2, min_y, max_y, off1)
+        )
+        r0 = int(
+            _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(base1, min_y, max_y, 0)
+        )
+        assert r1 <= max_y
+        assert r0 <= max_y
+        if min_y <= max_y:
+            assert min_y <= r1 <= max_y
+            assert min_y <= r0 <= max_y
+            if base1 < min_y:
+                assert r0 == min_y
+            elif base1 > max_y:
+                assert r0 == max_y
+            else:
+                assert r0 == base1
+        else:
+            assert r1 == max_y
+            assert r0 == max_y
+        if off1 <= off2:
+            assert r1 <= r2
+        if base1 <= base2:
+            assert r1 <= rb
+
+    @given(
+        opt1=st.integers(min_value=45, max_value=135),
+        opt2=st.integers(min_value=-135, max_value=-45),
+        opt3=st.integers(min_value=45, max_value=135),
+        noise_amp=st.integers(min_value=0, max_value=8),
+    )
+    @prop_settings
+    def prop_climber_phase_transition_non_oscillation(
+        opt1: int, opt2: int, opt3: int, noise_amp: int
+    ) -> None:
+        climber_cov["phase_runs"] += 1
+        c = _HelixWindowClimberC()
+        _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c))
+        phase_specs = [(50, opt1), (750, opt2), (100, opt3)]
+        for surv_pm, opt_off in phase_specs:
+            tail: List[int] = []
+            anchor_tail: List[int] = []
+            for step in range(48):
+                dist = abs(c.offsetPermille - opt_off)
+                jitter = noise_amp if (step % 2 == 0) else 0
+                pause_ov = min(1000, 40 + dist * 3 + jitter)
+                promo_pm = min(1000, 30 + dist * 2)
+                off = int(
+                    _POLICY_LIB.HelixPolicy_ClimberObserve(
+                        ctypes.byref(c), surv_pm, promo_pm, pause_ov
+                    )
+                )
+                assert (
+                    -HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+                    <= off
+                    <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE
+                )
+                if c.state == HELIX_CLIMBER_STATE_PROBE:
+                    climber_cov["probes"] += 1
+                if step >= 30:
+                    tail.append(off)
+                    anchor_tail.append(int(c.anchorOffsetPermille))
+            # Converged near phase optimum and non-oscillating in steady tail
+            assert len(tail) == len(anchor_tail) and len(tail) >= 16
+            assert abs(c.anchorOffsetPermille - opt_off) <= 30, (
+                f"Phase optimum {opt_off} not tracked: anchor={c.anchorOffsetPermille}"
+            )
+            assert (
+                max(anchor_tail) - min(anchor_tail)
+            ) <= HELIX_CLIMBER_PROBE_STEP_PERMILLE, (
+                f"Anchor oscillated in steady tail: anchor_tail={anchor_tail}"
+            )
+            max_dev_from_anchor = max(
+                abs(o - a) for o, a in zip(tail, anchor_tail)
+            )
+            assert max_dev_from_anchor <= HELIX_CLIMBER_PROBE_STEP_PERMILLE, (
+                f"Steady tail deviated from anchor by {max_dev_from_anchor} > "
+                f"{HELIX_CLIMBER_PROBE_STEP_PERMILLE}: tail={tail}, anchors={anchor_tail}"
+            )
+            # Rule out sustained limit cycles: settled climber must hold
+            # motionless at anchorOffsetPermille for a full >= PROBE_INTERVAL-1
+            # consecutive run (rejects period-2/4/6 oscillation witnesses).
+            max_anchor_run = 0
+            cur_run = 0
+            for o, a in zip(tail, anchor_tail):
+                if o == a:
+                    cur_run += 1
+                    if cur_run > max_anchor_run:
+                        max_anchor_run = cur_run
+                else:
+                    cur_run = 0
+            assert max_anchor_run >= HELIX_CLIMBER_PROBE_INTERVAL - 1, (
+                f"Climber sustained limit-cycle oscillation (max_anchor_run={max_anchor_run} "
+                f"< {HELIX_CLIMBER_PROBE_INTERVAL - 1}): tail={tail}, anchors={anchor_tail}"
+            )
+
+    @given(
+        base_metric=st.integers(min_value=100, max_value=800),
+        jitter_pm=st.integers(min_value=4, max_value=8),
+    )
+    @prop_settings
+    def prop_climber_flat_noise_no_wall_drift(
+        base_metric: int, jitter_pm: int
+    ) -> None:
+        c = _HelixWindowClimberC()
+        _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c))
+        for step in range(100):
+            m = base_metric if (step % 2 == 0) else (base_metric + jitter_pm)
+            _POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c), m, m, m)
+        assert abs(c.anchorOffsetPermille) <= HELIX_CLIMBER_INIT_STEP_PERMILLE, (
+            f"Flat sub-deadband noise drifted anchor over 100 steps: {c.anchorOffsetPermille}"
+        )
+
+    prop_climber_bounds_determinism_and_rollback()
+    prop_apply_climber_target_monotonic_clamp()
+    prop_climber_phase_transition_non_oscillation()
+    prop_climber_flat_noise_no_wall_drift()
+    assert climber_cov["rollbacks"] >= 20, (
+        f"Gate C2 vacuous: rollbacks={climber_cov['rollbacks']} < 20"
+    )
+    assert climber_cov["probes"] >= 50, (
+        f"Gate C2 vacuous: probes={climber_cov['probes']} < 50"
+    )
+    assert climber_cov["phase_runs"] >= 50, (
+        f"Gate C2 vacuous: phase_runs={climber_cov['phase_runs']} < 50"
+    )
+    print(
+        f"  [Gate C2 PASS] Hypothesis WindowClimber properties passed "
+        f"(examples={climber_examples}, rollbacks={climber_cov['rollbacks']}, "
+        f"probes={climber_cov['probes']}, phaseRuns={climber_cov['phase_runs']})."
     )
 
 

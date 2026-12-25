@@ -20322,6 +20322,172 @@ static NOINLINE void test_wave_c5_simd_freq_sketch_decay_and_grouping(void) {
            "release, live Old dirty-card sampling OK)\n");
 }
 
+static NOINLINE void test72AllocTransientYoungBurst(void) {
+    for (int i = 0; i < 64; i++) {
+        ArrayHeader *arr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096, 1);
+        assert(arr != NULL);
+        ((uint8_t *)(arr + 1))[0] = (uint8_t)i;
+    }
+}
+
+static NOINLINE void test_wave_c4_window_climber_young_ratio_pacing(void) {
+    printf("[Test 72] Wave C4 Fixed-Point HelixWindowClimber & Young-Ratio "
+           "Pacing...\n");
+
+    // 1. Unit verification of HelixWindowClimber: cold-start bias, anchor
+    //    rollback into AUDIT with step halving, phase-shift recovery, periodic
+    //    PROBE, symmetric wall clamp [-150, +150], and half-up ApplyTarget.
+    {
+        HelixWindowClimber c;
+        HelixPolicy_ClimberInit(&c);
+        assert(c.offsetPermille == 0);
+        assert(c.stepPermille == HELIX_CLIMBER_INIT_STEP_PERMILLE);
+        assert(c.state == HELIX_CLIMBER_STATE_CLIMB);
+
+        // Low survival (10%) biases initial direction to GROW (+30).
+        int32_t o1 = HelixPolicy_ClimberObserve(&c, 100U, 20U, 30U);
+        assert(o1 == HELIX_CLIMBER_INIT_STEP_PERMILLE);
+        assert(c.direction == HELIX_CLIMBER_DIR_GROW);
+
+        // Regression (> deadband) rolls back to anchor (0), flips direction to
+        // SHRINK, halves step 30 -> 15, and enters AUDIT.
+        int32_t o2 = HelixPolicy_ClimberObserve(&c, 350U, 100U, 120U);
+        assert(o2 == 0);
+        assert(c.state == HELIX_CLIMBER_STATE_AUDIT);
+        assert(c.direction == HELIX_CLIMBER_DIR_SHRINK);
+        assert(c.stepPermille == 15);
+
+        // High-survival cold start biases SHRINK (-30).
+        HelixWindowClimber cHi;
+        HelixPolicy_ClimberInit(&cHi);
+        int32_t oHi = HelixPolicy_ClimberObserve(&cHi, 600U, 100U, 50U);
+        assert(oHi == -HELIX_CLIMBER_INIT_STEP_PERMILLE);
+        assert(cHi.direction == HELIX_CLIMBER_DIR_SHRINK);
+
+        // ApplyClimberYoungTarget half-up rounding, wall clamping, and ceiling
+        // precedence when minYoungRegions > maxYoungRegions.
+        assert(HelixPolicy_ApplyClimberYoungTarget(100U, 8U, 200U, 0) == 100U);
+        assert(HelixPolicy_ApplyClimberYoungTarget(100U, 8U, 200U, 150) ==
+               115U);
+        assert(HelixPolicy_ApplyClimberYoungTarget(100U, 8U, 200U, -150) ==
+               85U);
+        assert(HelixPolicy_ApplyClimberYoungTarget(100U, 8U, 200U, 9999) ==
+               115U);
+        assert(HelixPolicy_ApplyClimberYoungTarget(100U, 8U, 200U, -9999) ==
+               85U);
+        assert(HelixPolicy_ApplyClimberYoungTarget(100U, 50U, 40U, 150) == 40U);
+    }
+
+    // 2. Integration with `HelixPolicy_ShouldTriggerYoungGC` across BOTH
+    //    growth-headroom and steady-state near-cap paths, plus explicit-ratio
+    //    override immunity.
+    {
+        // 2a. Growth-headroom path: availR = 100, maxYoungRatio = 0.50 ->
+        //     base target = 50; +150 -> 58 (youngR=54 does NOT trigger),
+        //     -150 -> 43 (youngR=45 DOES trigger), 0 -> 50 (45 false, 54 true).
+        HelixYoungTriggerInput gIn;
+        memset(&gIn, 0, sizeof(gIn));
+        gIn.committed = 100U;
+        gIn.maxRegions = 512U;
+        gIn.minRegions = 16U;
+        gIn.regionShift = 20U;
+        gIn.regionSize = (size_t)1U << 20;
+        gIn.heapMaxBytes = (size_t)512U << 20;
+        gIn.youngGcCount = 5ULL;
+        gIn.youngSurvivalPermille = 100U;
+        gIn.youngSurvivalPeakPermille = 150U;
+        gIn.youngTriggerRatio = 0.25;
+        gIn.minYoungRatio = 0.20;
+        gIn.maxYoungRatio = 0.50;
+
+        gIn.youngR = 54U;
+        gIn.freeR = 46U;
+        gIn.climberOffsetPermille = 0;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&gIn));
+        gIn.climberOffsetPermille = 150;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&gIn));
+        // Explicit maxYoungRatio / youngTriggerExplicit must ignore climber.
+        gIn.maxYoungRatioExplicit = 1U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&gIn));
+        gIn.maxYoungRatioExplicit = 0U;
+        gIn.youngTriggerExplicit = 1U;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&gIn));
+        gIn.youngTriggerExplicit = 0U;
+
+        gIn.youngR = 45U;
+        gIn.freeR = 55U;
+        gIn.climberOffsetPermille = 0;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&gIn));
+        gIn.climberOffsetPermille = -150;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&gIn));
+
+        // 2b. Steady-state near-cap path: committed == maxRegions == 200,
+        //     low survival (5%), maxYoungRatio = 0.50 -> base maxYoungR = 100;
+        //     -150 lowers maxYoungR to 85 -> youngR=90 triggers immediately,
+        //     while 0 / +150 stay below maxYoungR and reserve headroom.
+        HelixYoungTriggerInput sIn;
+        memset(&sIn, 0, sizeof(sIn));
+        sIn.committed = 200U;
+        sIn.maxRegions = 200U;
+        sIn.minRegions = 200U;
+        sIn.regionShift = 20U;
+        sIn.regionSize = (size_t)1U << 20;
+        sIn.heapMaxBytes = (size_t)200U << 20;
+        sIn.youngGcCount = 10ULL;
+        sIn.youngSurvivalPermille = 50U;
+        sIn.youngSurvivalPeakPermille = 80U;
+        sIn.estimatedYoungGcNs = 500000ULL;
+        sIn.maxRecentYoungGcNs = 500000ULL;
+        sIn.youngAllocRateBps = (uint64_t)10U << 20;
+        sIn.youngTriggerRatio = 0.25;
+        sIn.minYoungRatio = 0.20;
+        sIn.maxYoungRatio = 0.50;
+        sIn.youngR = 90U;
+        sIn.freeR = 110U;
+        sIn.climberOffsetPermille = 0;
+        assert(!HelixPolicy_ShouldTriggerYoungGC(&sIn));
+        sIn.climberOffsetPermille = -150;
+        assert(HelixPolicy_ShouldTriggerYoungGC(&sIn));
+    }
+
+    // 3. Live runtime integration: reset `helixHeap.youngClimber`, run real
+    //    transient Young GC bursts, and verify live Finish-Young STW updates
+    //    `sampleCount` and publishes bounded `youngClimberOffsetPermille`.
+    {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        HelixPolicy_ClimberInit(&helixHeap.youngClimber);
+        atomic_store_explicit(&helixHeap.youngClimberOffsetPermille, 0,
+                              memory_order_release);
+        int32_t coldStartOff = 0;
+        for (int iter = 0; iter < 3; iter++) {
+            test72AllocTransientYoungBurst();
+            scrubStackFrame();
+            HelixCollector_CollectYoung(&helixHeap, true);
+            if (iter == 0) {
+                coldStartOff =
+                    atomic_load_explicit(&helixHeap.youngClimberOffsetPermille,
+                                         memory_order_acquire);
+            }
+        }
+        assert(helixHeap.youngClimber.sampleCount >= 3U);
+        // Cold start deterministically steps +/-INIT_STEP off 0 regardless of
+        // wall-clock pause jitter on subsequent cycles (which may legitimately
+        // roll back to anchor 0 on loaded CI hosts).
+        assert(coldStartOff == HELIX_CLIMBER_INIT_STEP_PERMILLE ||
+               coldStartOff == -HELIX_CLIMBER_INIT_STEP_PERMILLE);
+        int32_t liveOff = atomic_load_explicit(
+            &helixHeap.youngClimberOffsetPermille, memory_order_acquire);
+        assert(liveOff >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+               liveOff <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 72] PASS (HelixWindowClimber rollback/AUDIT/bias/clamps, "
+           "ShouldTriggerYoungGC growth+steady integration & live Finish-Young "
+           "climber observation OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -20432,6 +20598,7 @@ int main(void) {
     test_workqueue_lockfree_mpsc_and_free_cache();
     test_wave_c3_striped_pinned_pool_and_probe_rehash();
     test_wave_c5_simd_freq_sketch_decay_and_grouping();
+    test_wave_c4_window_climber_young_ratio_pacing();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

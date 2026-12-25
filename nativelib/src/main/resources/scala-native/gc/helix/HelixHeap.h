@@ -531,6 +531,12 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;
+    // Caffeine WindowClimber-inspired fixed-point Young-ratio hill climber:
+    // `youngClimber` is mutated exclusively inside Finish-Young STW (and reset
+    // in Init/Shutdown/AfterForkChild); its bounded [-150, +150] permille
+    // offset is published atomically for lock-free trigger reads.
+    HelixWindowClimber youngClimber;
+    _Atomic(int32_t) youngClimberOffsetPermille;
     // Optional idle periodic GC interval (`GC_HELIX_PERIODIC_GC_SEC`, 0 = off):
     // when non-zero, `oldBgThread` wakes after `periodicGcIntervalNs` since
     // `lastAnyGcEndNs` to run an idle collection and aggressively return excess

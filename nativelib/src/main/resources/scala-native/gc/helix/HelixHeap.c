@@ -1469,6 +1469,8 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngAllocRateBps, 0ULL);
     atomic_init(&heap->estimatedYoungGcNs, 1000000ULL);
     atomic_init(&heap->maxRecentYoungGcNs, 1000000ULL);
+    HelixPolicy_ClimberInit(&heap->youngClimber);
+    atomic_init(&heap->youngClimberOffsetPermille, 0);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
     atomic_init(&heap->activeYoungToSpaceReserve, 0U);
     atomic_init(&heap->activeOldGroupToSpaceReserve, 0U);
@@ -1706,6 +1708,9 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_relaxed);
     HelixFreqSketch_Reset(&heap->decayChurnSketch);
     HelixFreqSketch_Reset(&heap->oldCardHotSketch);
+    HelixPolicy_ClimberInit(&heap->youngClimber);
+    atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
+                          memory_order_relaxed);
     HelixCompressedRefs_Shutdown(heap);
 
     // Unmap all reserved heap & metadata slices cleanly in reverse order via
@@ -2062,6 +2067,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     HelixFreqSketch_Reset(&heap->decayChurnSketch);
     HelixFreqSketch_Reset(&heap->oldCardHotSketch);
+    HelixPolicy_ClimberInit(&heap->youngClimber);
+    atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
+                          memory_order_relaxed);
 
     // Defensively release any quarantined regions (zero-malloc) before
     // resuming the forked child so no PROT_NONE/RECLAIMING region is leaked.

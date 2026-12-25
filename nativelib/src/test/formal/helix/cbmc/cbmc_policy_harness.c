@@ -10,6 +10,7 @@
 //   - HelixPolicy_ComputeOldTriggerRegions
 //   - HelixPolicy_ComputeOldHysteresisFloor
 //   - HelixPolicy_ComputeNextTenuringThreshold
+//   - HelixPolicy_ClimberInit / ClimberObserve / ApplyClimberYoungTarget
 //
 // Proves bit-precisely across symbolic heap geometries, survival profiles, and
 // edge boundaries:
@@ -22,7 +23,13 @@
 //   5. `ComputeNextTenuringThreshold` stays inside `[minAge, maxPromotionAge]`,
 //      never jumps by > +1/cycle, and snaps to `minAge` on small/high-surv/
 //      high-cohort-retention workloads
-//   6. Gate A (`-DHELIX_CBMC_BROKEN_MODEL=1`): asserts a false postcondition so
+//   6. `HelixWindowClimber` (`ClimberInit`, multi-step `ClimberObserve`,
+//      `ApplyClimberYoungTarget`): strict `[-MAX_OFFSET, +MAX_OFFSET]` offset
+//      bounds, `[MIN_STEP, MAX_STEP]` step bounds, anchor-rollback guarantee on
+//      regression, `[minYoungRegions, maxYoungRegions]` clamp & monotonicity
+//      across arbitrary `uint32_t`/`int32_t` inputs (including >1000 &
+//      extremes)
+//   7. Gate A (`-DHELIX_CBMC_BROKEN_MODEL=1`): asserts a false postcondition so
 //      CBMC MUST report VERIFICATION FAILED (non-vacuity proof).
 // =============================================================================
 
@@ -37,12 +44,14 @@
 
 #ifdef __CPROVER__
 extern uint32_t nondet_uint32(void);
+extern int32_t nondet_int32(void);
 extern uint64_t nondet_uint64(void);
 extern uint8_t nondet_uint8(void);
 extern size_t nondet_size(void);
 extern bool nondet_bool(void);
 #else
 static uint32_t nondet_uint32(void) { return 256U; }
+static int32_t nondet_int32(void) { return 0; }
 static uint64_t nondet_uint64(void) { return 4ULL; }
 static uint8_t nondet_uint8(void) { return 2U; }
 static size_t nondet_size(void) { return (size_t)64U << 20; }
@@ -202,6 +211,11 @@ int main(void) {
 #endif
     yIn.maxYoungCapRegions = symMaxYoungCap;
     yIn.softMaxCeiling = symSoftMaxCeil;
+    int32_t symClimberOff = nondet_int32();
+#ifndef __CPROVER__
+    symClimberOff = 60;
+#endif
+    yIn.climberOffsetPermille = symClimberOff;
     bool trigY = HelixPolicy_ShouldTriggerYoungGC(&yIn);
     if (youngR == 0U || gapsFlag) {
         assert(!trigY);
@@ -276,6 +290,251 @@ int main(void) {
     }
     if (postCommitted < 64U || survPm >= 350U) {
         assert(nextT == minAge);
+    }
+
+    // 6. Caffeine WindowClimber-inspired fixed-point Young-ratio climber:
+    //    NULL safety, complete Init postconditions, multi-step symbolic bounds,
+    //    anchor-rollback guarantee on regression, PROBE transition & wall-flip
+    //    proofs, corrupted-struct/saturation safety, concrete reachability
+    //    witnesses (non-vacuity), and overflow-safe target clamp.
+    HelixPolicy_ClimberInit(NULL);
+    assert(HelixPolicy_ClimberObserve(NULL, nondet_uint32(), nondet_uint32(),
+                                      nondet_uint32()) == 0);
+
+    HelixWindowClimber climber;
+    HelixPolicy_ClimberInit(&climber);
+    assert(climber.offsetPermille == 0);
+    assert(climber.stepPermille == HELIX_CLIMBER_INIT_STEP_PERMILLE);
+    assert(climber.anchorOffsetPermille == 0);
+    assert(climber.anchorScorePermille == 0U);
+    assert(climber.prevScorePermille == 0U);
+    assert(climber.sampleCount == 0U);
+    assert(climber.stableCount == 0U);
+    assert(climber.direction == HELIX_CLIMBER_DIR_GROW);
+    assert(climber.state == HELIX_CLIMBER_STATE_CLIMB);
+    assert(climber.regressedSteps == 0U);
+    assert(climber.pad == 0U);
+
+    // Concrete reachability witness (non-vacuity): proves CLIMB rollback ->
+    // AUDIT recovery AND wall-flip PROBE entry -> PROBE rollback are actually
+    // reachable in production C (so the symbolic implications below cannot pass
+    // vacuously).
+    HelixWindowClimber witness;
+    HelixPolicy_ClimberInit(&witness);
+    assert(HelixPolicy_ClimberObserve(&witness, 50U, 20U, 40U) ==
+           HELIX_CLIMBER_INIT_STEP_PERMILLE);
+    assert(HelixPolicy_ClimberObserve(&witness, 50U, 350U, 400U) == 0);
+    assert(witness.state == HELIX_CLIMBER_STATE_AUDIT);
+    assert(witness.direction == HELIX_CLIMBER_DIR_SHRINK);
+    assert(witness.stepPermille == (HELIX_CLIMBER_INIT_STEP_PERMILLE / 2));
+    assert(HelixPolicy_ClimberObserve(&witness, 50U, 20U, 40U) ==
+           -(HELIX_CLIMBER_INIT_STEP_PERMILLE / 2));
+    assert(witness.state == HELIX_CLIMBER_STATE_CLIMB);
+
+    HelixWindowClimber wallWitness;
+    HelixPolicy_ClimberInit(&wallWitness);
+    wallWitness.offsetPermille = HELIX_CLIMBER_MAX_OFFSET_PERMILLE;
+    wallWitness.anchorOffsetPermille = HELIX_CLIMBER_MAX_OFFSET_PERMILLE;
+    wallWitness.anchorScorePermille = 900U;
+    wallWitness.prevScorePermille = 900U;
+    wallWitness.sampleCount = 10U;
+    wallWitness.stableCount = HELIX_CLIMBER_PROBE_INTERVAL - 1U;
+    wallWitness.regressedSteps = HELIX_CLIMBER_MAX_REGRESSIONS;
+    wallWitness.direction = HELIX_CLIMBER_DIR_GROW;
+    assert(HelixPolicy_ClimberObserve(&wallWitness, 100U, 100U, 100U) ==
+           HELIX_CLIMBER_MAX_OFFSET_PERMILLE -
+               HELIX_CLIMBER_PROBE_STEP_PERMILLE);
+    assert(wallWitness.state == HELIX_CLIMBER_STATE_PROBE);
+    assert(wallWitness.direction == HELIX_CLIMBER_DIR_SHRINK);
+    assert(HelixPolicy_ClimberObserve(&wallWitness, 900U, 900U, 900U) ==
+           HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+    assert(wallWitness.state == HELIX_CLIMBER_STATE_AUDIT);
+    assert(wallWitness.direction == HELIX_CLIMBER_DIR_GROW);
+
+    // Multi-step symbolic trace (3 iterations < default --unwind 7, exercising
+    // cold start -> active climb / regression rollback -> audit recovery/shift)
+    // with completely unconstrained uint32_t inputs (>1000 & UINT32_MAX).
+    for (uint32_t k = 0U; k < 3U; k++) {
+        uint32_t symSurv = nondet_uint32();
+        uint32_t symPromo = nondet_uint32();
+        uint32_t symPause = nondet_uint32();
+        int32_t preOff = climber.offsetPermille;
+        int32_t preAnchorOff = climber.anchorOffsetPermille;
+        uint32_t preAnchorScore = climber.anchorScorePermille;
+        int32_t preStep = climber.stepPermille;
+        uint8_t preDir = climber.direction;
+        uint8_t preState = climber.state;
+        uint32_t preSamples = climber.sampleCount;
+
+        uint32_t cs = symSurv > 1000U ? 1000U : symSurv;
+        uint32_t cp = symPromo > 1000U ? 1000U : symPromo;
+        uint32_t co = symPause > 1000U ? 1000U : symPause;
+        uint32_t expScore = 1000U - ((cs * 8U + cp * 3U + co * 5U) >> 4);
+
+        int32_t outOff =
+            HelixPolicy_ClimberObserve(&climber, symSurv, symPromo, symPause);
+
+        assert(outOff == climber.offsetPermille);
+        assert(outOff >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+               outOff <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+        assert(climber.anchorOffsetPermille >=
+                   -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+               climber.anchorOffsetPermille <=
+                   HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+        assert(climber.stepPermille >= HELIX_CLIMBER_MIN_STEP_PERMILLE &&
+               climber.stepPermille <= HELIX_CLIMBER_MAX_STEP_PERMILLE);
+        assert(climber.anchorScorePermille <= 1000U);
+        assert(climber.prevScorePermille == expScore && expScore <= 1000U);
+        assert(climber.sampleCount == preSamples + 1U);
+        assert(climber.direction == HELIX_CLIMBER_DIR_SHRINK ||
+               climber.direction == HELIX_CLIMBER_DIR_GROW);
+        assert(climber.state == HELIX_CLIMBER_STATE_CLIMB ||
+               climber.state == HELIX_CLIMBER_STATE_PROBE ||
+               climber.state == HELIX_CLIMBER_STATE_AUDIT);
+
+        // Anchor-rollback guarantee: whenever we stepped away from anchor
+        // (CLIMB or PROBE) and score regresses beyond deadband vs anchor, we
+        // MUST roll back to anchorOffset, reverse direction, shrink step, and
+        // enter AUDIT.
+        if (preSamples > 0U && preState != HELIX_CLIMBER_STATE_AUDIT &&
+            preOff != preAnchorOff &&
+            expScore + HELIX_CLIMBER_DEADBAND_PERMILLE < preAnchorScore) {
+            assert(climber.offsetPermille == preAnchorOff);
+            assert(climber.anchorOffsetPermille == preAnchorOff);
+            assert(climber.direction != preDir);
+            assert(climber.stepPermille <= preStep);
+            if (preStep > HELIX_CLIMBER_MIN_STEP_PERMILLE) {
+                assert(climber.stepPermille < preStep);
+            }
+            assert(climber.state == HELIX_CLIMBER_STATE_AUDIT);
+        }
+    }
+
+    // Dedicated symbolic PROBE-state entry & rollback proof: start from a
+    // valid settled anchor ready to launch a periodic probe on the next sample.
+    HelixWindowClimber probeClimber;
+    HelixPolicy_ClimberInit(&probeClimber);
+    int32_t symAnchor = nondet_int32();
+    uint32_t symAnchorScore = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(symAnchor >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+                     symAnchor <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+    __CPROVER_assume(symAnchorScore <= 1000U);
+#else
+    symAnchor = 60;
+    symAnchorScore = 850U;
+#endif
+    probeClimber.offsetPermille = symAnchor;
+    probeClimber.anchorOffsetPermille = symAnchor;
+    probeClimber.anchorScorePermille = symAnchorScore;
+    probeClimber.prevScorePermille = symAnchorScore;
+    probeClimber.sampleCount = 10U;
+    probeClimber.stableCount = HELIX_CLIMBER_PROBE_INTERVAL - 1U;
+    probeClimber.regressedSteps = HELIX_CLIMBER_MAX_REGRESSIONS;
+    probeClimber.state = HELIX_CLIMBER_STATE_CLIMB;
+    probeClimber.direction =
+        nondet_bool() ? HELIX_CLIMBER_DIR_GROW : HELIX_CLIMBER_DIR_SHRINK;
+    uint32_t pSurv = nondet_uint32();
+    uint32_t pPromo = nondet_uint32();
+    uint32_t pPause = nondet_uint32();
+    int32_t probeOff =
+        HelixPolicy_ClimberObserve(&probeClimber, pSurv, pPromo, pPause);
+    assert(probeOff >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+           probeOff <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+    if (probeClimber.state == HELIX_CLIMBER_STATE_PROBE) {
+        assert(probeOff != probeClimber.anchorOffsetPermille);
+        int32_t preProbeAnchor = probeClimber.anchorOffsetPermille;
+        uint32_t preProbeAnchorScore = probeClimber.anchorScorePermille;
+        uint8_t preProbeDir = probeClimber.direction;
+        int32_t preProbeStep = probeClimber.stepPermille;
+        uint32_t rSurv = nondet_uint32();
+        uint32_t rPromo = nondet_uint32();
+        uint32_t rPause = nondet_uint32();
+        uint32_t rcs = rSurv > 1000U ? 1000U : rSurv;
+        uint32_t rcp = rPromo > 1000U ? 1000U : rPromo;
+        uint32_t rco = rPause > 1000U ? 1000U : rPause;
+        uint32_t rScore = 1000U - ((rcs * 8U + rcp * 3U + rco * 5U) >> 4);
+        int32_t afterProbe =
+            HelixPolicy_ClimberObserve(&probeClimber, rSurv, rPromo, rPause);
+        assert(afterProbe >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+               afterProbe <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+        if (rScore + HELIX_CLIMBER_DEADBAND_PERMILLE < preProbeAnchorScore) {
+            assert(afterProbe == preProbeAnchor);
+            assert(probeClimber.anchorOffsetPermille == preProbeAnchor);
+            assert(probeClimber.direction != preProbeDir);
+            assert(probeClimber.stepPermille <= preProbeStep);
+            if (preProbeStep > HELIX_CLIMBER_MIN_STEP_PERMILLE) {
+                assert(probeClimber.stepPermille < preProbeStep);
+            }
+            assert(probeClimber.state == HELIX_CLIMBER_STATE_AUDIT);
+        }
+    }
+
+    // Corrupted-struct & UINT32_MAX/UINT8_MAX saturation safety proof:
+    // arbitrary unconstrained field values must defensively clamp with zero UB.
+    HelixWindowClimber corrupt;
+    corrupt.offsetPermille = nondet_int32();
+    corrupt.stepPermille = nondet_int32();
+    corrupt.anchorOffsetPermille = nondet_int32();
+    corrupt.anchorScorePermille = nondet_uint32();
+    corrupt.prevScorePermille = nondet_uint32();
+    corrupt.sampleCount = nondet_uint32();
+    corrupt.stableCount = nondet_uint32();
+    corrupt.direction = nondet_uint8();
+    corrupt.state = nondet_uint8();
+    corrupt.regressedSteps = nondet_uint8();
+    corrupt.pad = nondet_uint8();
+    int32_t cOut = HelixPolicy_ClimberObserve(&corrupt, nondet_uint32(),
+                                              nondet_uint32(), nondet_uint32());
+    assert(cOut == corrupt.offsetPermille);
+    assert(cOut >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+           cOut <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+    assert(corrupt.anchorOffsetPermille >= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+           corrupt.anchorOffsetPermille <= HELIX_CLIMBER_MAX_OFFSET_PERMILLE);
+    assert(corrupt.stepPermille >= HELIX_CLIMBER_MIN_STEP_PERMILLE &&
+           corrupt.stepPermille <= HELIX_CLIMBER_MAX_STEP_PERMILLE);
+    assert(corrupt.anchorScorePermille <= 1000U &&
+           corrupt.prevScorePermille <= 1000U);
+    assert(corrupt.direction == HELIX_CLIMBER_DIR_SHRINK ||
+           corrupt.direction == HELIX_CLIMBER_DIR_GROW);
+    assert(corrupt.state == HELIX_CLIMBER_STATE_CLIMB ||
+           corrupt.state == HELIX_CLIMBER_STATE_PROBE ||
+           corrupt.state == HELIX_CLIMBER_STATE_AUDIT);
+
+    // ApplyClimberYoungTarget: completely unconstrained uint32/int32 inputs
+    // (including 0, UINT32_MAX, INT32_MIN, INT32_MAX, and minYoung > maxYoung)
+    // proving zero overflow, strict [minYoungRegions, maxYoungRegions]
+    // clamping, safe min > max & 0 handling, and exact zero-offset identity.
+    uint32_t baseTarget1 = nondet_uint32();
+    uint32_t minYoung = nondet_uint32();
+    uint32_t maxYoung = nondet_uint32();
+    int32_t off1 = nondet_int32();
+    uint32_t adj1 = HelixPolicy_ApplyClimberYoungTarget(baseTarget1, minYoung,
+                                                        maxYoung, off1);
+    uint32_t adjZero =
+        HelixPolicy_ApplyClimberYoungTarget(baseTarget1, minYoung, maxYoung, 0);
+    assert(adj1 <= maxYoung);
+    assert(adjZero <= maxYoung);
+    if (minYoung <= maxYoung) {
+        assert(adj1 >= minYoung && adj1 <= maxYoung);
+        assert(adjZero >= minYoung && adjZero <= maxYoung);
+    } else {
+        assert(adj1 == maxYoung);
+        assert(adjZero == maxYoung);
+    }
+    if (minYoung == 0U && maxYoung == 0U) {
+        assert(adj1 == 0U && adjZero == 0U);
+    }
+    if (minYoung <= baseTarget1 && baseTarget1 <= maxYoung) {
+        assert(adjZero == baseTarget1);
+    }
+    // Sign monotonicity check across ALL uint32_t baseTarget1: negative offset
+    // never exceeds zero offset, and positive offset is never below zero
+    // offset.
+    if (off1 <= 0) {
+        assert(adj1 <= adjZero);
+    } else {
+        assert(adj1 >= adjZero);
     }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL

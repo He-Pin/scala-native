@@ -2730,6 +2730,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                   memory_order_relaxed);
         }
     }
+    uint32_t instSurvPermille = 0U;
     if (csetCount > 0U) {
         double csetBytes = (double)csetCount * (double)heap->regionSize;
         double instSurv = (double)copiedBytes / csetBytes;
@@ -2738,6 +2739,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         uint64_t instPermille = (uint64_t)(instSurv * 1000.0 + 0.5);
         if (instPermille > 1000ULL)
             instPermille = 1000ULL;
+        instSurvPermille = (uint32_t)instPermille;
         uint64_t prevEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
                                                  memory_order_relaxed);
         uint64_t prevPeak = atomic_load_explicit(
@@ -2824,6 +2826,39 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->maxRecentYoungGcNs, nextMaxNs,
                           memory_order_relaxed);
+    if (csetCount > 0U && !heap->youngTriggerExplicit &&
+        !heap->maxYoungRatioExplicit) {
+        uint64_t csetBytesU64 =
+            (uint64_t)csetCount * (uint64_t)heap->regionSize;
+        uint32_t promoPm = 0U;
+        if (csetBytesU64 > 0ULL) {
+            if (promotedBytes >= csetBytesU64) {
+                promoPm = 1000U;
+            } else if (promotedBytes <= (UINT64_MAX / 1000ULL)) {
+                promoPm = (uint32_t)((promotedBytes * 1000ULL) / csetBytesU64);
+            } else {
+                uint64_t denom = csetBytesU64 / 1000ULL;
+                promoPm =
+                    denom > 0ULL ? (uint32_t)(promotedBytes / denom) : 1000U;
+            }
+        }
+        uint32_t pauseOvPm = 0U;
+        if (prevYoungCount > 0ULL && youngIntervalNs > 0ULL &&
+            youngIntervalNs != UINT64_MAX) {
+            if (cycleNs >= youngIntervalNs) {
+                pauseOvPm = 1000U;
+            } else if (cycleNs <= (UINT64_MAX / 1000ULL)) {
+                pauseOvPm = (uint32_t)((cycleNs * 1000ULL) / youngIntervalNs);
+            } else {
+                uint64_t denom = youngIntervalNs / 1000ULL;
+                pauseOvPm = denom > 0ULL ? (uint32_t)(cycleNs / denom) : 1000U;
+            }
+        }
+        int32_t nextOff = HelixPolicy_ClimberObserve(
+            &heap->youngClimber, instSurvPermille, promoPm, pauseOvPm);
+        atomic_store_explicit(&heap->youngClimberOffsetPermille, nextOff,
+                              memory_order_release);
+    }
 
     atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
     atomic_store_explicit(&heap->lastAnyGcEndNs, nowNs, memory_order_release);
@@ -2981,6 +3016,8 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                 : 0U,
         .maxYoungCapRegions = maxYoungCapR,
         .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
+        .climberOffsetPermille = atomic_load_explicit(
+            &heap->youngClimberOffsetPermille, memory_order_relaxed),
     };
     return HelixPolicy_ShouldTriggerYoungGC(&in);
 }

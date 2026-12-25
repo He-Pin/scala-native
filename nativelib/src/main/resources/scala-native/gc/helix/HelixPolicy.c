@@ -9,19 +9,27 @@
 #endif
 
 size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count) {
-    const size_t vals[7] = {
-        sizeof(HelixYoungTriggerInput), sizeof(HelixYoungBudgetInput),
-        sizeof(HelixYoungBudgetOutput), sizeof(HelixOldTriggerInput),
-        sizeof(HelixTenuringInput),     (size_t)HELIX_MAX_PROMOTION_AGE,
+    const size_t vals[12] = {
+        sizeof(HelixYoungTriggerInput),
+        sizeof(HelixYoungBudgetInput),
+        sizeof(HelixYoungBudgetOutput),
+        sizeof(HelixOldTriggerInput),
+        sizeof(HelixTenuringInput),
+        (size_t)HELIX_MAX_PROMOTION_AGE,
         (size_t)HELIX_MAX_GROUPS,
+        sizeof(HelixWindowClimber),
+        (size_t)HELIX_CLIMBER_MAX_OFFSET_PERMILLE,
+        (size_t)HELIX_CLIMBER_DEADBAND_PERMILLE,
+        (size_t)HELIX_CLIMBER_PROBE_STEP_PERMILLE,
+        (size_t)HELIX_CLIMBER_PROBE_INTERVAL,
     };
     if (outSizes != NULL) {
-        size_t n = count < 7U ? count : 7U;
+        size_t n = count < 12U ? count : 12U;
         for (size_t i = 0U; i < n; i++) {
             outSizes[i] = vals[i];
         }
     }
-    return 7U;
+    return 12U;
 }
 
 uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
@@ -208,6 +216,11 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
         if (targetYoungR < 8U) {
             targetYoungR = 8U;
         }
+        if (in->climberOffsetPermille != 0 && in->maxYoungRatioExplicit == 0U) {
+            uint32_t climbMax = nurseryCapR >= 8U ? nurseryCapR : 8U;
+            targetYoungR = HelixPolicy_ApplyClimberYoungTarget(
+                targetYoungR, 8U, climbMax, in->climberOffsetPermille);
+        }
         return evacuableYoungR >= targetYoungR;
     }
 
@@ -244,6 +257,20 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     }
     if (maxYoungR < 8U) {
         maxYoungR = 8U;
+    }
+    if (in->climberOffsetPermille != 0 && in->maxYoungRatioExplicit == 0U) {
+        uint32_t climbMin = minYoungR > 8U ? minYoungR : 8U;
+        uint32_t climbMax = nurseryCapR >= climbMin ? nurseryCapR : climbMin;
+        if (evacAvailR64 > reserveLimit) {
+            uint64_t safeHeadroom64 = evacAvailR64 - reserveLimit;
+            if (safeHeadroom64 < (uint64_t)climbMax) {
+                climbMax = safeHeadroom64 > (uint64_t)climbMin
+                               ? (uint32_t)safeHeadroom64
+                               : climbMin;
+            }
+        }
+        maxYoungR = HelixPolicy_ApplyClimberYoungTarget(
+            maxYoungR, climbMin, climbMax, in->climberOffsetPermille);
     }
     if (evacuableYoungR >= maxYoungR) {
         return true;
@@ -625,6 +652,471 @@ uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in) {
         nextThresh = maxPromo;
     }
     return nextThresh;
+}
+
+static uint32_t helix_climber_score(uint32_t surv, uint32_t promo,
+                                    uint32_t pauseOv) {
+    // Linear weighted fixed-point objective in [0, 1000] (higher is better):
+    // 50.0% Young reclamation efficiency (1000 - survival), penalized by
+    // 18.75% (3/16) premature promotion and 31.25% (5/16) Young GC pause
+    // overhead. Uses power-of-two shift (`>> 4`) for zero-division O(1)
+    // determinism on 32-bit/embedded CPUs and fast CBMC verification.
+    uint32_t penalty = (surv * 8U + promo * 3U + pauseOv * 5U) >> 4;
+    return 1000U - penalty;
+}
+
+static uint32_t helix_climber_ewma_anchor(uint32_t cur, uint32_t sample) {
+    // Symmetric rounded 25% EWMA with +/-1 minimum step so steady anchor
+    // observations converge cleanly to the true baseline without ratcheting
+    // permanently upward on transient spikes or freezing above slow drifts.
+    if (sample > cur) {
+        uint32_t diff = sample - cur;
+        uint32_t step = (diff + 2U) >> 2;
+        return cur + (step > 0U ? step : 1U);
+    }
+    if (sample < cur) {
+        uint32_t diff = cur - sample;
+        uint32_t step = (diff + 2U) >> 2;
+        return cur - (step > 0U ? step : 1U);
+    }
+    return cur;
+}
+
+static int32_t helix_climber_clamp_offset(int32_t off) {
+    if (off < -HELIX_CLIMBER_MAX_OFFSET_PERMILLE) {
+        return -HELIX_CLIMBER_MAX_OFFSET_PERMILLE;
+    }
+    if (off > HELIX_CLIMBER_MAX_OFFSET_PERMILLE) {
+        return HELIX_CLIMBER_MAX_OFFSET_PERMILLE;
+    }
+    return off;
+}
+
+static int32_t helix_climber_clamp_step(int32_t step) {
+    if (step < HELIX_CLIMBER_MIN_STEP_PERMILLE) {
+        return HELIX_CLIMBER_MIN_STEP_PERMILLE;
+    }
+    if (step > HELIX_CLIMBER_MAX_STEP_PERMILLE) {
+        return HELIX_CLIMBER_MAX_STEP_PERMILLE;
+    }
+    return step;
+}
+
+static int32_t helix_climber_half_step(int32_t step) {
+    int32_t clamped = helix_climber_clamp_step(step);
+    return helix_climber_clamp_step((int32_t)((uint32_t)clamped >> 1));
+}
+
+static int32_t helix_climber_damp_step(int32_t step) {
+    int32_t clamped = helix_climber_clamp_step(step);
+    return helix_climber_clamp_step((int32_t)(((uint32_t)clamped * 3U) >> 2));
+}
+
+static uint8_t helix_climber_flip_dir(uint8_t dir) {
+    return (dir == HELIX_CLIMBER_DIR_GROW) ? HELIX_CLIMBER_DIR_SHRINK
+                                           : HELIX_CLIMBER_DIR_GROW;
+}
+
+static int32_t helix_climber_dir_sign(uint8_t dir) {
+    return (dir == HELIX_CLIMBER_DIR_GROW) ? 1 : -1;
+}
+
+static uint8_t helix_climber_shift_dir(uint32_t surv, uint8_t fallbackDir) {
+    if (surv >= HELIX_CLIMBER_HIGH_SURV_PERMILLE) {
+        return HELIX_CLIMBER_DIR_SHRINK;
+    }
+    if (surv <= HELIX_CLIMBER_LOW_SURV_PERMILLE) {
+        return HELIX_CLIMBER_DIR_GROW;
+    }
+    return fallbackDir;
+}
+
+static bool helix_climber_at_wall_in_dir(int32_t offset, uint8_t dir) {
+    return (offset >= HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+            dir == HELIX_CLIMBER_DIR_GROW) ||
+           (offset <= -HELIX_CLIMBER_MAX_OFFSET_PERMILLE &&
+            dir == HELIX_CLIMBER_DIR_SHRINK);
+}
+
+void HelixPolicy_ClimberInit(HelixWindowClimber *c) {
+    if (c == NULL) {
+        return;
+    }
+    c->offsetPermille = 0;
+    c->stepPermille = HELIX_CLIMBER_INIT_STEP_PERMILLE;
+    c->anchorOffsetPermille = 0;
+    c->anchorScorePermille = 0U;
+    c->prevScorePermille = 0U;
+    c->sampleCount = 0U;
+    c->stableCount = 0U;
+    c->direction = HELIX_CLIMBER_DIR_GROW;
+    c->state = HELIX_CLIMBER_STATE_CLIMB;
+    c->regressedSteps = 0U;
+    c->pad = 0U;
+}
+
+int32_t HelixPolicy_ClimberObserve(HelixWindowClimber *c,
+                                   uint32_t survivalPermille,
+                                   uint32_t promotionPermille,
+                                   uint32_t pauseOverheadPermille) {
+    if (c == NULL) {
+        return 0;
+    }
+
+    uint32_t s = survivalPermille > 1000U ? 1000U : survivalPermille;
+    uint32_t p = promotionPermille > 1000U ? 1000U : promotionPermille;
+    uint32_t o = pauseOverheadPermille > 1000U ? 1000U : pauseOverheadPermille;
+    uint32_t score = helix_climber_score(s, p, o);
+
+    // Defensive clamp of state invariants so corrupted or manually-populated
+    // structs never trigger signed overflow or out-of-range outputs.
+    c->offsetPermille = helix_climber_clamp_offset(c->offsetPermille);
+    c->anchorOffsetPermille =
+        helix_climber_clamp_offset(c->anchorOffsetPermille);
+    c->stepPermille = helix_climber_clamp_step(c->stepPermille);
+    if (c->anchorScorePermille > 1000U) {
+        c->anchorScorePermille = 1000U;
+    }
+    if (c->prevScorePermille > 1000U) {
+        c->prevScorePermille = 1000U;
+    }
+    if (c->direction != HELIX_CLIMBER_DIR_SHRINK &&
+        c->direction != HELIX_CLIMBER_DIR_GROW) {
+        c->direction = HELIX_CLIMBER_DIR_GROW;
+    }
+    if (c->state != HELIX_CLIMBER_STATE_CLIMB &&
+        c->state != HELIX_CLIMBER_STATE_PROBE &&
+        c->state != HELIX_CLIMBER_STATE_AUDIT) {
+        c->state = HELIX_CLIMBER_STATE_CLIMB;
+    }
+
+    // Cold-start sample: plant initial anchor and launch first bounded step.
+    if (c->sampleCount == 0U) {
+        c->anchorOffsetPermille = c->offsetPermille;
+        c->anchorScorePermille = score;
+        c->prevScorePermille = score;
+        c->sampleCount = 1U;
+        c->stableCount = 0U;
+        c->regressedSteps = 0U;
+        c->stepPermille = HELIX_CLIMBER_INIT_STEP_PERMILLE;
+        c->direction = helix_climber_shift_dir(s, HELIX_CLIMBER_DIR_GROW);
+        if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+            c->direction = helix_climber_flip_dir(c->direction);
+        }
+        c->offsetPermille = helix_climber_clamp_offset(
+            c->offsetPermille +
+            helix_climber_dir_sign(c->direction) * c->stepPermille);
+        c->state = HELIX_CLIMBER_STATE_CLIMB;
+        return c->offsetPermille;
+    }
+
+    if (c->sampleCount < UINT32_MAX) {
+        c->sampleCount++;
+    }
+
+    const uint32_t oldAnchorScore = c->anchorScorePermille;
+    c->prevScorePermille = score;
+
+    // -------------------------------------------------------------------------
+    // AUDIT state: verify anchor score after rollback; if anchor score is no
+    // longer achievable (or jumped upward dramatically), stand down stale
+    // anchor and restart climbing for the new workload phase.
+    // -------------------------------------------------------------------------
+    if (c->state == HELIX_CLIMBER_STATE_AUDIT) {
+        bool auditFailed =
+            (score + HELIX_CLIMBER_DEADBAND_PERMILLE < oldAnchorScore);
+        bool majorUpShift =
+            (score >= oldAnchorScore + HELIX_CLIMBER_SHIFT_THRESHOLD_PERMILLE);
+        if (auditFailed || majorUpShift) {
+            c->anchorOffsetPermille = c->offsetPermille;
+            c->anchorScorePermille = score;
+            c->stepPermille = HELIX_CLIMBER_INIT_STEP_PERMILLE;
+            c->regressedSteps = 0U;
+            c->stableCount = 0U;
+            c->direction = helix_climber_shift_dir(s, c->direction);
+            if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+                c->direction = helix_climber_flip_dir(c->direction);
+            }
+            c->offsetPermille = helix_climber_clamp_offset(
+                c->offsetPermille +
+                helix_climber_dir_sign(c->direction) * c->stepPermille);
+            c->state = HELIX_CLIMBER_STATE_CLIMB;
+            return c->offsetPermille;
+        }
+
+        // Anchor score confirmed within deadband: smoothly track true anchor
+        // baseline with symmetric 25% EWMA and keep anchorOffset synchronized.
+        c->anchorOffsetPermille = c->offsetPermille;
+        c->anchorScorePermille =
+            helix_climber_ewma_anchor(oldAnchorScore, score);
+        c->state = HELIX_CLIMBER_STATE_CLIMB;
+        if (c->regressedSteps < HELIX_CLIMBER_MAX_REGRESSIONS) {
+            // Only one side of anchor has regressed; probe reversed direction
+            // using the already-halved step unless blocked by a boundary wall.
+            if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+                c->regressedSteps = HELIX_CLIMBER_MAX_REGRESSIONS;
+                c->stableCount = 1U;
+            } else {
+                c->stableCount = 0U;
+                c->offsetPermille = helix_climber_clamp_offset(
+                    c->offsetPermille +
+                    helix_climber_dir_sign(c->direction) * c->stepPermille);
+            }
+        } else {
+            // Both directions regressed (or probe regressed): settle cleanly
+            // at anchor until periodic PROBE_INTERVAL fires.
+            c->stableCount = 1U;
+        }
+        return c->offsetPermille;
+    }
+
+    // -------------------------------------------------------------------------
+    // PROBE state: evaluate periodic low-amplitude exploration step strictly
+    // against the smoothed anchor score (prevents a single prior lucky sample
+    // in prevScore from falsely rolling back an anchor-improving probe).
+    // -------------------------------------------------------------------------
+    if (c->state == HELIX_CLIMBER_STATE_PROBE) {
+        bool regressed =
+            (score + HELIX_CLIMBER_DEADBAND_PERMILLE < oldAnchorScore);
+        bool improved =
+            (!regressed) &&
+            (score >= oldAnchorScore + HELIX_CLIMBER_IMPROVE_EPSILON_PERMILLE);
+
+        if (improved) {
+            c->anchorOffsetPermille = c->offsetPermille;
+            c->anchorScorePermille = score;
+            c->regressedSteps = 0U;
+            c->stableCount = 0U;
+            if (score >=
+                oldAnchorScore + HELIX_CLIMBER_EXTERNAL_JUMP_PERMILLE) {
+                c->stepPermille = HELIX_CLIMBER_INIT_STEP_PERMILLE;
+                c->direction = helix_climber_shift_dir(s, c->direction);
+                if (helix_climber_at_wall_in_dir(c->offsetPermille,
+                                                 c->direction)) {
+                    c->direction = helix_climber_flip_dir(c->direction);
+                }
+            } else {
+                // Start probe-discovered refinement smoothly at probe amplitude
+                // (if the probe just reached a boundary wall and improved, keep
+                // direction so clamping settles cleanly at the newly proven
+                // wall).
+                c->stepPermille = HELIX_CLIMBER_PROBE_STEP_PERMILLE;
+            }
+            c->offsetPermille = helix_climber_clamp_offset(
+                c->offsetPermille +
+                helix_climber_dir_sign(c->direction) * c->stepPermille);
+            c->state = HELIX_CLIMBER_STATE_CLIMB;
+            return c->offsetPermille;
+        }
+
+        if (regressed) {
+            c->offsetPermille = c->anchorOffsetPermille;
+            c->direction = helix_climber_flip_dir(c->direction);
+            c->stepPermille = helix_climber_half_step(c->stepPermille);
+            if (c->regressedSteps < UINT8_MAX) {
+                c->regressedSteps++;
+            }
+            c->stableCount = 0U;
+            c->state = HELIX_CLIMBER_STATE_AUDIT;
+            return c->offsetPermille;
+        }
+
+        // Neutral probe: return to proven anchor, alternate next probe side.
+        c->offsetPermille = c->anchorOffsetPermille;
+        c->direction = helix_climber_flip_dir(c->direction);
+        c->stepPermille = helix_climber_half_step(c->stepPermille);
+        c->regressedSteps = HELIX_CLIMBER_MAX_REGRESSIONS;
+        c->stableCount = 0U;
+        c->state = HELIX_CLIMBER_STATE_CLIMB;
+        return c->offsetPermille;
+    }
+
+    // -------------------------------------------------------------------------
+    // CLIMB state (Sub-mode A): parked/settled at anchor -> watch for phase
+    // shifts, smoothly track baseline via symmetric EWMA, or launch periodic
+    // low-amplitude probe after PROBE_INTERVAL.
+    // -------------------------------------------------------------------------
+    if (c->offsetPermille == c->anchorOffsetPermille) {
+        bool majorDrop =
+            (score + HELIX_CLIMBER_SHIFT_THRESHOLD_PERMILLE <= oldAnchorScore);
+        bool majorRise =
+            (score >= oldAnchorScore + HELIX_CLIMBER_SHIFT_THRESHOLD_PERMILLE);
+        if (majorDrop || majorRise) {
+            c->anchorOffsetPermille = c->offsetPermille;
+            c->anchorScorePermille = score;
+            c->stepPermille = HELIX_CLIMBER_INIT_STEP_PERMILLE;
+            c->regressedSteps = 0U;
+            c->stableCount = 0U;
+            c->direction = helix_climber_shift_dir(
+                s, helix_climber_flip_dir(c->direction));
+            if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+                c->direction = helix_climber_flip_dir(c->direction);
+            }
+            c->offsetPermille = helix_climber_clamp_offset(
+                c->offsetPermille +
+                helix_climber_dir_sign(c->direction) * c->stepPermille);
+            c->state = HELIX_CLIMBER_STATE_CLIMB;
+            return c->offsetPermille;
+        }
+
+        if (score + HELIX_CLIMBER_DEADBAND_PERMILLE < oldAnchorScore) {
+            // Moderate drop while stationary at anchor: damp anchor reference
+            // halfway toward observed score and immediately launch a probe.
+            c->anchorScorePermille = (oldAnchorScore + score) >> 1;
+            c->stableCount = 0U;
+            c->direction = helix_climber_shift_dir(s, c->direction);
+            if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+                c->direction = helix_climber_flip_dir(c->direction);
+            }
+            c->offsetPermille = helix_climber_clamp_offset(
+                c->offsetPermille + helix_climber_dir_sign(c->direction) *
+                                        HELIX_CLIMBER_PROBE_STEP_PERMILLE);
+            c->state = HELIX_CLIMBER_STATE_PROBE;
+            return c->offsetPermille;
+        }
+
+        c->anchorScorePermille =
+            helix_climber_ewma_anchor(oldAnchorScore, score);
+        if (c->stableCount < UINT32_MAX) {
+            c->stableCount++;
+        }
+        if (c->stableCount >= HELIX_CLIMBER_PROBE_INTERVAL) {
+            c->stableCount = 0U;
+            if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+                c->direction = helix_climber_flip_dir(c->direction);
+            }
+            c->offsetPermille = helix_climber_clamp_offset(
+                c->offsetPermille + helix_climber_dir_sign(c->direction) *
+                                        HELIX_CLIMBER_PROBE_STEP_PERMILLE);
+            c->state = HELIX_CLIMBER_STATE_PROBE;
+        }
+        return c->offsetPermille;
+    }
+
+    // -------------------------------------------------------------------------
+    // CLIMB state (Sub-mode B): active step away from anchor. Compare strictly
+    // against oldAnchorScore so sub-deadband noise rebounds cannot trigger
+    // spurious drift into boundary walls.
+    // -------------------------------------------------------------------------
+    bool regressed = (score + HELIX_CLIMBER_DEADBAND_PERMILLE < oldAnchorScore);
+    bool improved =
+        (!regressed) &&
+        (score >= oldAnchorScore + HELIX_CLIMBER_IMPROVE_EPSILON_PERMILLE);
+
+    if (regressed) {
+        c->offsetPermille = c->anchorOffsetPermille;
+        c->direction = helix_climber_flip_dir(c->direction);
+        c->stepPermille = helix_climber_half_step(c->stepPermille);
+        if (c->regressedSteps < UINT8_MAX) {
+            c->regressedSteps++;
+        }
+        c->stableCount = 0U;
+        c->state = HELIX_CLIMBER_STATE_AUDIT;
+        return c->offsetPermille;
+    }
+
+    if (improved) {
+        c->anchorOffsetPermille = c->offsetPermille;
+        c->anchorScorePermille = score;
+        c->regressedSteps = 0U;
+        c->stableCount = 0U;
+        uint32_t gain = score - oldAnchorScore;
+        if (score >= oldAnchorScore + HELIX_CLIMBER_EXTERNAL_JUMP_PERMILLE) {
+            c->stepPermille = HELIX_CLIMBER_INIT_STEP_PERMILLE;
+            c->direction = helix_climber_shift_dir(s, c->direction);
+            if (helix_climber_at_wall_in_dir(c->offsetPermille, c->direction)) {
+                c->direction = helix_climber_flip_dir(c->direction);
+            }
+        } else if (gain >= HELIX_CLIMBER_GAIN_WIDE_PERMILLE) {
+            c->stepPermille = helix_climber_clamp_step(
+                c->stepPermille + HELIX_CLIMBER_WIDEN_LARGE_PERMILLE);
+        } else if (gain >= HELIX_CLIMBER_GAIN_MILD_PERMILLE) {
+            c->stepPermille = helix_climber_clamp_step(
+                c->stepPermille + HELIX_CLIMBER_WIDEN_SMALL_PERMILLE);
+        }
+        c->offsetPermille = helix_climber_clamp_offset(
+            c->offsetPermille +
+            helix_climber_dir_sign(c->direction) * c->stepPermille);
+        return c->offsetPermille;
+    }
+
+    // Neutral plateau (within deadband, no meaningful improvement).
+    if (score >= oldAnchorScore) {
+        c->anchorOffsetPermille = c->offsetPermille;
+        c->anchorScorePermille = score;
+        if (c->stepPermille > HELIX_CLIMBER_MIN_STEP_PERMILLE &&
+            c->regressedSteps < HELIX_CLIMBER_MAX_REGRESSIONS) {
+            // A wide step can straddle a unimodal peak (equal score on both
+            // sides): bisect inward by halving step and flipping direction.
+            c->stepPermille = helix_climber_half_step(c->stepPermille);
+            c->direction = helix_climber_flip_dir(c->direction);
+            if (c->regressedSteps < UINT8_MAX) {
+                c->regressedSteps++;
+            }
+            c->stableCount = 0U;
+            if (!helix_climber_at_wall_in_dir(c->offsetPermille,
+                                              c->direction)) {
+                c->offsetPermille = helix_climber_clamp_offset(
+                    c->offsetPermille +
+                    helix_climber_dir_sign(c->direction) * c->stepPermille);
+            } else {
+                // Anchor now equals offset at wall; next call enters Sub-mode A
+                // for periodic inward probing.
+                c->regressedSteps = HELIX_CLIMBER_MAX_REGRESSIONS;
+                c->stableCount = 1U;
+            }
+        } else {
+            // Anchor now equals offset; subsequent calls enter parked Sub-mode
+            // A where periodic PROBE_INTERVAL fires cleanly.
+            c->stepPermille = helix_climber_half_step(c->stepPermille);
+            c->regressedSteps = HELIX_CLIMBER_MAX_REGRESSIONS;
+            if (c->stableCount < UINT32_MAX) {
+                c->stableCount++;
+            }
+        }
+        return c->offsetPermille;
+    }
+
+    c->stepPermille = helix_climber_damp_step(c->stepPermille);
+    if (c->stableCount < UINT32_MAX) {
+        c->stableCount++;
+    }
+    if (c->stableCount >= HELIX_CLIMBER_NEUTRAL_CONFIRM_SAMPLES) {
+        c->offsetPermille = c->anchorOffsetPermille;
+        c->direction = helix_climber_flip_dir(c->direction);
+        if (c->regressedSteps < UINT8_MAX) {
+            c->regressedSteps++;
+        }
+        c->stableCount = 0U;
+        c->state = HELIX_CLIMBER_STATE_AUDIT;
+    }
+    return c->offsetPermille;
+}
+
+uint32_t HelixPolicy_ApplyClimberYoungTarget(uint32_t baseTargetRegions,
+                                             uint32_t minYoungRegions,
+                                             uint32_t maxYoungRegions,
+                                             int32_t offsetPermille) {
+    int32_t clampedOff = helix_climber_clamp_offset(offsetPermille);
+    uint64_t base64 = (uint64_t)baseTargetRegions;
+    uint64_t scaled;
+    if (clampedOff == 0) {
+        scaled = base64;
+    } else if (clampedOff > 0) {
+        uint64_t delta = (base64 * (uint64_t)clampedOff + 500ULL) / 1000ULL;
+        scaled = base64 + delta;
+    } else {
+        uint64_t neg = (uint64_t)(-clampedOff);
+        uint64_t delta = (base64 * neg + 499ULL) / 1000ULL;
+        scaled = base64 > delta ? (base64 - delta) : 0ULL;
+    }
+    if (scaled < (uint64_t)minYoungRegions) {
+        scaled = (uint64_t)minYoungRegions;
+    }
+    if (scaled > (uint64_t)maxYoungRegions) {
+        scaled = (uint64_t)maxYoungRegions;
+    }
+    return (uint32_t)scaled;
 }
 
 #ifndef HELIX_POLICY_NO_GROUPING
