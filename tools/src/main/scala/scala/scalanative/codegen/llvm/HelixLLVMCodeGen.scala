@@ -40,6 +40,7 @@ private[llvm] final class HelixLLVMCodeGen(
 
   private var invariantLoadNode = ir.MetadataRef.None
   private var unlikelyBranchWeightsNode = ir.MetadataRef.None
+  private var nonPinnedAllocNode = ir.MetadataRef.None
 
   private lazy val gcCompilerFenceType =
     types.function(types.void, ir.TypeIds.empty, varargs = false)
@@ -205,6 +206,52 @@ private[llvm] final class HelixLLVMCodeGen(
         if (invariantLoadNode.isNone)
           invariantLoadNode = moduleBuilder.metadata.inlineTuple()
         fb.attach(ir.MetadataKind.InvariantLoad, invariantLoadNode)
+      case _ => ()
+    }
+  }
+
+  // Must match kHelixMinRegionSizeHalf = (1ULL << 14) / 2 in HelixOptimizer.cpp
+  private[llvm] val MaxNonPinnedAllocSize: Long = (1L << 14) / 2
+  private val RttiTypeSig: nir.Sig = nir.Sig.Generated("type").mangled
+
+  // Strictly conservative subset of !HelixObject_IsIntrinsicPinned(rtti):
+  // excludes BlobArray and every array class (no conservative-scan arrays).
+  private[llvm] def isProvablyNonPinnedAlloc(cls: linker.Class): Boolean = {
+    val name = cls.name
+    if (name == nir.Rt.BlobArray.name) false
+    else {
+      val isArray = name != nir.Rt.GenericArray.name &&
+        meta.isAt(cls, 1, nir.Rt.GenericArray.name)
+      !isArray
+    }
+  }
+
+  def attachNonPinnedAlloc(
+      fb: ir.FunctionBuilder,
+      call: nir.Op.Call
+  ): Unit = {
+    if (!useBarriers) return
+    call.ptr match {
+      case nir.Val.Global(Lower.allocSmallName, _) =>
+        call.args match {
+          case Seq(
+                nir.Val.Global(rttiName: nir.Global.Member, _),
+                nir.Val.Size(size)
+              )
+              if size > 0L && size <= MaxNonPinnedAllocSize &&
+                rttiName.sig == RttiTypeSig =>
+            meta.analysis.infos.get(rttiName.owner) match {
+              case Some(cls: linker.Class) if isProvablyNonPinnedAlloc(cls) =>
+                if (nonPinnedAllocNode.isNone)
+                  nonPinnedAllocNode = moduleBuilder.metadata.inlineTuple()
+                fb.attach(
+                  ir.MetadataKind.HelixNonPinnedAlloc,
+                  nonPinnedAllocNode
+                )
+              case _ => ()
+            }
+          case _ => ()
+        }
       case _ => ()
     }
   }

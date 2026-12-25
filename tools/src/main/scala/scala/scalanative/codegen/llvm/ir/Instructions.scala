@@ -187,6 +187,8 @@ private[scalanative] object MetadataKind {
   val DereferenceableOrNull = new MetadataKind("dereferenceable_or_null", 13)
   val Loop = new MetadataKind("llvm.loop", 18)
   val NoUndef = new MetadataKind("noundef", 29)
+  val HelixNonPinnedAlloc =
+    new MetadataKind("helix.non_pinned_alloc", 64)
 
   val all: Array[MetadataKind] = Array(
     Dbg,
@@ -200,7 +202,8 @@ private[scalanative] object MetadataKind {
     Dereferenceable,
     DereferenceableOrNull,
     Loop,
-    NoUndef
+    NoUndef,
+    HelixNonPinnedAlloc
   )
   private val byIds: Array[MetadataKind] = {
     val a = new Array[MetadataKind](all.map(_.id).max + 1)

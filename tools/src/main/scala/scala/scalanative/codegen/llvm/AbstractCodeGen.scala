@@ -2924,6 +2924,7 @@ private[codegen] abstract class AbstractCodeGen(
             attrs,
             callingConv = callConv
           )
+          helix.attachNonPinnedAlloc(functionBuilder, call)
           genDbgPosition()
         case _ =>
           currentBlockSplit += 1
@@ -2938,6 +2939,7 @@ private[codegen] abstract class AbstractCodeGen(
             attrs,
             callingConv = callConv
           )
+          helix.attachNonPinnedAlloc(functionBuilder, call)
           genDbgPosition()
           functionBuilder.startBlock(normal)
       }

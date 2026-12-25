@@ -53,6 +53,8 @@ declare void @scalanative_GC_helix_arraycopy_refs(ptr, ptr, i64)
 declare void @scalanative_GC_helix_clone_barrier(ptr, ptr, i64)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @may_gc()
+declare token @llvm.experimental.gc.statepoint.p0(i64 immarg, i32 immarg, ptr, i32 immarg, i32 immarg, ...)
+declare ptr @llvm.experimental.gc.result.p0(token)
 
 ; 1. Positive: fresh small alloc + immediate store + direct satb_fast -> satb elided;
 ;    card_fast is conservatively preserved because opaque %rtti cannot be proven non-pinned.
@@ -260,6 +262,110 @@ entry:
   ret void
 }
 
+; 17. Positive: small alloc WITH !helix.non_pinned_alloc -> satb + card_fast elided
+define ptr @wb_fresh_md_card_fast_pos(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 32), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  call void @scalanative_GC_helix_satb_fast(ptr %slot)
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 18. Positive: small alloc (exact 8KiB micro-region floor) WITH !helix.non_pinned_alloc -> inline biased card elided
+define ptr @wb_fresh_md_inline_card_pos(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 8192), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  %si = ptrtoint ptr %slot to i64
+  %ci = lshr i64 %si, 9
+  %bias_ptr = getelementptr inbounds %HelixState, ptr @scalanative_GC_helix_state, i32 0, i32 10
+  %bias = load ptr, ptr %bias_ptr, align 8
+  %cptr = getelementptr inbounds i8, ptr %bias, i64 %ci
+  store atomic i8 1, ptr %cptr monotonic, align 1
+  ret ptr %obj
+}
+
+; 19. Negative: !helix.non_pinned_alloc present but size > 8KiB micro-region floor -> card_fast NOT elided
+define ptr @wb_fresh_md_oversize_neg(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 8193), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 20. Negative: !helix.non_pinned_alloc present but dynamic size -> card_fast NOT elided
+define ptr @wb_fresh_md_dynsize_neg(ptr %rtti, i64 %sz, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 %sz), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 21. Negative: !helix.non_pinned_alloc present + intervening safepoint -> card_fast NOT elided
+define ptr @wb_fresh_md_safepoint_neg(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 32), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  call void @may_gc()
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 22. Negative: !helix.non_pinned_alloc present + indirect escape -> card_fast NOT elided
+define ptr @wb_fresh_md_escape_neg(ptr %rtti, ptr %sink, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 32), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %pi = ptrtoint ptr %obj to i64
+  store i64 %pi, ptr %sink, align 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 23. Negative: 16KiB (in (8KiB, 64KiB]) MUST NOT be elided under conservative 8KiB floor
+define ptr @wb_fresh_md_16kb_neg(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %obj = call ptr @scalanative_GC_alloc_small(ptr %rtti, i64 16384), !helix.non_pinned_alloc !0
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 24. Positive: GCStatepointInst wrapping alloc_small (size=32) WITH !helix.non_pinned_alloc -> card_fast elided
+define ptr @wb_fresh_md_statepoint_pos(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %tok = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 1397638979, i32 0, ptr elementtype(ptr (ptr, i64)) @scalanative_GC_alloc_small, i32 2, i32 0, ptr %rtti, i64 32, i32 0, i32 0), !helix.non_pinned_alloc !0
+  %obj = call ptr @llvm.experimental.gc.result.p0(token %tok)
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+; 25. Negative: GCStatepointInst wrapping alloc_small (size=8193) WITH !helix.non_pinned_alloc -> card_fast NOT elided
+; Proves actual_arg_begin() inspects the real SizeArg (8193), not numPatchBytes (0).
+define ptr @wb_fresh_md_statepoint_oversize_neg(ptr %rtti, ptr addrspace(1) %val) gc "statepoint-example" {
+entry:
+  %tok = call token (i64, i32, ptr, i32, i32, ...) @llvm.experimental.gc.statepoint.p0(i64 1397638979, i32 0, ptr elementtype(ptr (ptr, i64)) @scalanative_GC_alloc_small, i32 2, i32 0, ptr %rtti, i64 8193, i32 0, i32 0), !helix.non_pinned_alloc !0
+  %obj = call ptr @llvm.experimental.gc.result.p0(token %tok)
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  store ptr addrspace(1) %val, ptr %slot, align 8
+  call void @scalanative_GC_helix_card_fast(ptr %slot)
+  ret ptr %obj
+}
+
+!0 = !{}
+
 ; Reference all declared barrier helpers so optimizer inspects their declarations.
 define void @touch_helpers(ptr %a, ptr %b, i64 %n) {
   call void @scalanative_GC_helix_pin(ptr %a)
@@ -320,6 +426,22 @@ check_eq wb_mutable_global_neg_card             "$(count_fn wb_mutable_global_ne
 check_eq wb_null_volatile_and_release_card_neg  "$(count_fn wb_null_volatile_and_release_card_neg 'store (volatile|atomic) i8 1')" 2
 check_eq wb_fresh_direct_atomic_after_neg_satb  "$(count_fn wb_fresh_direct_atomic_after_neg  'call .*@scalanative_GC_helix_satb_fast')" 1
 check_eq wb_unrelated_lshr9_store_neg           "$(count_fn wb_unrelated_lshr9_store_neg      'store atomic i8 1')" 1
+
+check_eq wb_fresh_md_card_fast_pos_satb        "$(count_fn wb_fresh_md_card_fast_pos        'call .*@scalanative_GC_helix_satb_fast')" 0
+check_eq wb_fresh_md_card_fast_pos_card        "$(count_fn wb_fresh_md_card_fast_pos        'call .*@scalanative_GC_helix_card_fast')" 0
+check_eq wb_fresh_md_inline_card_pos           "$(count_fn wb_fresh_md_inline_card_pos       'store atomic i8 1')" 0
+check_eq wb_fresh_md_oversize_neg_card         "$(count_fn wb_fresh_md_oversize_neg          'call .*@scalanative_GC_helix_card_fast')" 1
+check_eq wb_fresh_md_dynsize_neg_card          "$(count_fn wb_fresh_md_dynsize_neg           'call .*@scalanative_GC_helix_card_fast')" 1
+check_eq wb_fresh_md_safepoint_neg_card        "$(count_fn wb_fresh_md_safepoint_neg         'call .*@scalanative_GC_helix_card_fast')" 1
+check_eq wb_fresh_md_escape_neg_card           "$(count_fn wb_fresh_md_escape_neg            'call .*@scalanative_GC_helix_card_fast')" 1
+check_eq wb_fresh_md_16kb_neg_card             "$(count_fn wb_fresh_md_16kb_neg              'call .*@scalanative_GC_helix_card_fast')" 1
+check_eq wb_fresh_md_statepoint_pos_card        "$(count_fn wb_fresh_md_statepoint_pos        'call .*@scalanative_GC_helix_card_fast')" 0
+check_eq wb_fresh_md_statepoint_oversize_neg    "$(count_fn wb_fresh_md_statepoint_oversize_neg 'call .*@scalanative_GC_helix_card_fast')" 1
+if ! grep -Eq 'card_elided_fresh=([3-9]|[1-9][0-9]+)\b' "$TMP_DIR/stats_x86.txt"; then
+  echo "FAIL: expected card_elided_fresh >= 3" >&2
+  exit 1
+fi
+echo "PASS: card_elided_fresh >= 3"
 
 grep -q 'VERIFY FAIL' "$TMP_DIR/stats_x86.txt" && { echo "FAIL: verifier error" >&2; exit 1; }
 

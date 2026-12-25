@@ -172,19 +172,25 @@ static bool isHelixAllocFunctionName(StringRef Name) {
          Name == "scalanative_GC_alloc";
 }
 
-// `HELIX_MIN_REGION_SHIFT` is 17 (128 KB), so sizes > 64 KB may route to
-// large/non-young regions.
-static constexpr uint64_t kHelixMinRegionSizeHalf = (1ULL << 17) / 2;
+// Conservative floor across all targets: `HELIX_MIN_REGION_SHIFT` is 14
+// (16 KiB micro-regions) on 32-bit/NO_MMU/EMBEDDED/PLAYDATE targets and 17
+// (128 KiB) on 64-bit targets, so sizes > 8 KiB may route to large/non-young
+// regions.
+static constexpr uint64_t kHelixMinRegionSizeHalf = (1ULL << 14) / 2;
 
 static bool isYoungOnlyAllocFunctionName(StringRef Name) {
   return Name == "scalanative_GC_alloc_small";
 }
 
-// Conservative check: `HelixHeap_AllocSmall` routes intrinsic-pinned RTTIs
-// (e.g. conservative `BlobArray`) to pinned/non-young regions. Without an
-// explicit non-pinned IR contract from codegen, bail out conservatively.
-static bool isProvablyNonPinnedRtti(const Value * /*Rtti*/) {
-  return false;
+// Require explicit `!helix.non_pinned_alloc` metadata emitted by codegen on
+// provably non-intrinsic-pinned `scalanative_GC_alloc_small` calls. Without
+// this metadata, bail out conservatively because `HelixHeap_AllocSmall` routes
+// intrinsic-pinned RTTIs (e.g. conservative `BlobArray`) to pinned/non-young
+// regions.
+static bool isProvablyNonPinnedRtti(const Instruction *AllocCall,
+                                    const Value * /*Rtti*/) {
+  return AllocCall &&
+         AllocCall->getMetadata("helix.non_pinned_alloc") != nullptr;
 }
 
 static bool isNonHeapTarget(const Value *BaseObj) {
@@ -274,18 +280,22 @@ static bool isYoungOnlyFreshAllocInst(const Instruction *AllocInst) {
   const Function *Callee = nullptr;
   const Value *RttiArg = nullptr;
   const Value *SizeArg = nullptr;
+  const Instruction *CallSite = nullptr;
 
   if (const auto *II = dyn_cast<IntrinsicInst>(AllocInst)) {
     if (II->getIntrinsicID() == Intrinsic::experimental_gc_result) {
       if (const auto *SP = dyn_cast<GCStatepointInst>(II->getArgOperand(0))) {
+        CallSite = SP;
         Callee = SP->getActualCalledFunction();
-        if (SP->arg_size() >= 2) {
-          RttiArg = SP->getArgOperand(0);
-          SizeArg = SP->getArgOperand(1);
+        if (SP->actual_arg_size() >= 2) {
+          auto ArgIt = SP->actual_arg_begin();
+          RttiArg = ArgIt->get();
+          SizeArg = (ArgIt + 1)->get();
         }
       }
     }
   } else if (const auto *CB = dyn_cast<CallBase>(AllocInst)) {
+    CallSite = CB;
     Callee = CB->getCalledFunction();
     if (CB->arg_size() >= 2) {
       RttiArg = CB->getArgOperand(0);
@@ -295,8 +305,8 @@ static bool isYoungOnlyFreshAllocInst(const Instruction *AllocInst) {
 
   if (!Callee || !isYoungOnlyAllocFunctionName(Callee->getName())) return false;
   const auto *SizeCI = dyn_cast_or_null<ConstantInt>(SizeArg);
-  if (!SizeCI || SizeCI->getZExtValue() > kHelixMinRegionSizeHalf) return false;
-  return isProvablyNonPinnedRtti(RttiArg);
+  if (!SizeCI || SizeCI->isZero() || SizeCI->getZExtValue() > kHelixMinRegionSizeHalf) return false;
+  return isProvablyNonPinnedRtti(CallSite, RttiArg);
 }
 
 // Strip addrspacecast / bitcast / GEP to locate the underlying object base.

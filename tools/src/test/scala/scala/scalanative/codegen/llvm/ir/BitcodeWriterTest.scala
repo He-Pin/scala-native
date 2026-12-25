@@ -605,6 +605,33 @@ class BitcodeWriterTest {
     roundTrip(m.finish())
   }
 
+  @Test def helixNonPinnedAllocMetadataRoundTrip(): Unit = {
+    val m = new ModuleBuilder("x86_64-unknown-linux-gnu")
+    import m.{constants, metadata => md, types}
+    val allocTy =
+      types.function(types.ptr, TypeIds(types.ptr, types.i64), varargs = false)
+    val allocFn = m.function("scalanative_GC_alloc_small", allocTy)
+    val fnTy = types.function(types.ptr, TypeIds(types.ptr), varargs = false)
+    val f = m.function("alloc_small_md", fnTy)
+    val fb = m.define(f)
+    fb.startBlock(fb.newBlock())
+    val res = fb.newLocal(types.ptr)
+    fb.call(
+      allocTy,
+      Value.global(allocFn),
+      Values(fb.arg(0), Value.const(constants.int(types.i64, 32L))),
+      res
+    )
+    fb.attach(MetadataKind.HelixNonPinnedAlloc, md.inlineTuple())
+    fb.ret(Value.local(res))
+    fb.finish()
+    Seq(allocFn, f).foreach(m.place)
+    val built = m.finish()
+    val text = TextWriter.show(built)
+    assertTrue(text, text.contains("!helix.non_pinned_alloc !{}"))
+    roundTrip(built)
+  }
+
   @Test def debugInfo(): Unit = {
     val m = new ModuleBuilder("x86_64-unknown-linux-gnu")
     import m.{metadata => md, names, types}
