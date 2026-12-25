@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "HelixConstants.h"
-#include "shared/ThreadUtil.h"
+#include "HelixSyncPrimitives.h"
 
 // Chunked thread-safe work queue for concurrent marking, young mark-and-copy,
 // SATB overflow buffers, and weak reference discovery.
@@ -33,7 +33,7 @@ _Static_assert((HELIX_WORK_CHUNK_SIZE % 2) == 0,
                "HELIX_WORK_CHUNK_SIZE must be even for half-chunk splitting");
 
 typedef struct HelixWorkQueue {
-    mutex_t lock;
+    helix_mutex_t lock;
     HelixWorkChunk *head;
     // Open chunk used to batch single-item pushes so one-element publishes
     // (e.g. Window A/B Old copies) do not allocate a full 256-entry chunk per
@@ -45,7 +45,7 @@ typedef struct HelixWorkQueue {
 } HelixWorkQueue;
 
 static inline void HelixWorkQueue_Init(HelixWorkQueue *q) {
-    mutex_init(&q->lock);
+    helix_mutex_init(&q->lock);
     q->head = NULL;
     q->pushChunk = NULL;
     q->freeList = NULL;
@@ -74,17 +74,18 @@ static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
     q->freeList = NULL;
     atomic_store_explicit(&q->chunkCount, 0U, memory_order_relaxed);
     q->freeChunkCount = 0U;
+    helix_mutex_destroy(&q->lock);
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
     HelixWorkChunk *chunk = NULL;
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     if (q->freeList != NULL) {
         chunk = q->freeList;
         q->freeList = chunk->next;
         q->freeChunkCount--;
     }
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     if (chunk == NULL) {
         chunk = (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
         if (chunk == NULL) {
@@ -99,14 +100,14 @@ static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
 static inline void HelixWorkQueue_RecycleChunk(HelixWorkQueue *q,
                                                HelixWorkChunk *chunk) {
     chunk->count = 0;
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     if (q->freeChunkCount < 256) {
         chunk->next = q->freeList;
         q->freeList = chunk;
         q->freeChunkCount++;
-        mutex_unlock(&q->lock);
+        helix_mutex_unlock(&q->lock);
     } else {
-        mutex_unlock(&q->lock);
+        helix_mutex_unlock(&q->lock);
         free(chunk);
     }
 }
@@ -118,15 +119,15 @@ static inline void HelixWorkQueue_PushChunk(HelixWorkQueue *q,
             HelixWorkQueue_RecycleChunk(q, chunk);
         return;
     }
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     chunk->next = q->head;
     q->head = chunk;
     atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_PopChunk(HelixWorkQueue *q) {
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     HelixWorkChunk *chunk = q->head;
     if (chunk != NULL) {
         q->head = chunk->next;
@@ -140,13 +141,13 @@ static inline HelixWorkChunk *HelixWorkQueue_PopChunk(HelixWorkQueue *q) {
             atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
         }
     }
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     return chunk;
 }
 
 static inline void HelixWorkQueue_PushItem(HelixWorkQueue *q, void *item) {
     HelixWorkChunk *discard = NULL;
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     HelixWorkChunk *pc = q->pushChunk;
     if (pc == NULL) {
         if (q->freeList != NULL) {
@@ -158,12 +159,12 @@ static inline void HelixWorkQueue_PushItem(HelixWorkQueue *q, void *item) {
             q->pushChunk = pc;
             atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
         } else {
-            mutex_unlock(&q->lock);
+            helix_mutex_unlock(&q->lock);
             HelixWorkChunk *fresh =
                 (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
             if (fresh == NULL)
                 abort();
-            mutex_lock(&q->lock);
+            helix_mutex_lock(&q->lock);
             pc = q->pushChunk;
             if (pc == NULL) {
                 fresh->count = 0;
@@ -183,7 +184,7 @@ static inline void HelixWorkQueue_PushItem(HelixWorkQueue *q, void *item) {
         q->head = pc;
         q->pushChunk = NULL;
     }
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     if (discard != NULL)
         free(discard);
 }
@@ -210,9 +211,9 @@ static inline void HelixWorkQueue_PushItems(HelixWorkQueue *q, void **items,
 }
 
 static inline bool HelixWorkQueue_IsEmpty(HelixWorkQueue *q) {
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     bool empty = (q->head == NULL && q->pushChunk == NULL);
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     return empty;
 }
 
@@ -225,7 +226,7 @@ static inline bool HelixWorkQueue_CountAtLeast(HelixWorkQueue *q,
     if (threshold == 0U)
         return true;
     size_t total = 0U;
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     if (q->pushChunk != NULL) {
         total += q->pushChunk->count;
     }
@@ -233,7 +234,7 @@ static inline bool HelixWorkQueue_CountAtLeast(HelixWorkQueue *q,
          c = c->next) {
         total += c->count;
     }
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     return total >= threshold;
 }
 
@@ -280,7 +281,7 @@ typedef struct HelixArraySliceChunk {
 } HelixArraySliceChunk;
 
 typedef struct HelixArraySliceQueue {
-    mutex_t lock;
+    helix_mutex_t lock;
     HelixArraySliceChunk *head;
     HelixArraySliceChunk *freeList;
     atomic_size_t sliceCount;
@@ -288,7 +289,7 @@ typedef struct HelixArraySliceQueue {
 } HelixArraySliceQueue;
 
 static inline void HelixArraySliceQueue_Init(HelixArraySliceQueue *q) {
-    mutex_init(&q->lock);
+    helix_mutex_init(&q->lock);
     q->head = NULL;
     q->freeList = NULL;
     atomic_init(&q->sliceCount, 0U);
@@ -309,7 +310,7 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
         return;
     }
     HelixArraySliceChunk *discard = NULL;
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     HelixArraySliceChunk *c = q->head;
     if (c == NULL || c->count == HELIX_ARRAY_SLICE_CHUNK_SIZE) {
         if (q->freeList != NULL) {
@@ -320,13 +321,13 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
             c->next = q->head;
             q->head = c;
         } else {
-            mutex_unlock(&q->lock);
+            helix_mutex_unlock(&q->lock);
             HelixArraySliceChunk *fresh =
                 (HelixArraySliceChunk *)malloc(sizeof(HelixArraySliceChunk));
             if (fresh == NULL) {
                 abort();
             }
-            mutex_lock(&q->lock);
+            helix_mutex_lock(&q->lock);
             c = q->head;
             if (c == NULL || c->count == HELIX_ARRAY_SLICE_CHUNK_SIZE) {
                 fresh->count = 0U;
@@ -340,7 +341,7 @@ static inline void HelixArraySliceQueue_Push(HelixArraySliceQueue *q,
     }
     c->items[c->count++] = slice;
     atomic_fetch_add_explicit(&q->sliceCount, 1U, memory_order_release);
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     if (discard != NULL) {
         free(discard);
     }
@@ -353,7 +354,7 @@ static inline bool HelixArraySliceQueue_Pop(HelixArraySliceQueue *q,
     }
     HelixArraySliceChunk *toFree = NULL;
     bool got = false;
-    mutex_lock(&q->lock);
+    helix_mutex_lock(&q->lock);
     HelixArraySliceChunk *c = q->head;
     if (c != NULL && c->count > 0U) {
         *outSlice = c->items[--c->count];
@@ -371,7 +372,7 @@ static inline bool HelixArraySliceQueue_Pop(HelixArraySliceQueue *q,
             }
         }
     }
-    mutex_unlock(&q->lock);
+    helix_mutex_unlock(&q->lock);
     if (toFree != NULL) {
         free(toFree);
     }
@@ -388,7 +389,7 @@ static inline void HelixArraySliceQueue_Clear(HelixArraySliceQueue *q) {
 // invoking `free()` after multi-threaded `fork()`.
 static inline void
 HelixArraySliceQueue_ResetAfterFork(HelixArraySliceQueue *q) {
-    mutex_init(&q->lock);
+    helix_mutex_init(&q->lock);
     q->head = NULL;
     q->freeList = NULL;
     atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
@@ -412,6 +413,7 @@ static inline void HelixArraySliceQueue_Destroy(HelixArraySliceQueue *q) {
     q->freeList = NULL;
     atomic_store_explicit(&q->sliceCount, 0U, memory_order_relaxed);
     q->freeChunkCount = 0U;
+    helix_mutex_destroy(&q->lock);
 }
 
 #include "HelixChunkDeque.h"

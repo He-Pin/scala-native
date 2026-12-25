@@ -286,7 +286,7 @@ _Static_assert(
 #define HELIX_DEFAULT_YOUNG_RATIO 0.85
 #define HELIX_DEFAULT_OLD_TRIGGER_RATIO 0.65
 #define HELIX_DEFAULT_YOUNG_TRIGGER_RATIO 0.25
-// G1-style adaptive Young generation ratio bounds (fraction of non-Old space,
+// Adaptive Young generation ratio bounds (fraction of non-Old space,
 // configurable via GC_HELIX_MIN_YOUNG_RATIO / GC_HELIX_MAX_YOUNG_RATIO).
 #define HELIX_DEFAULT_MIN_YOUNG_RATIO 0.25
 #define HELIX_DEFAULT_MAX_YOUNG_RATIO 0.50
@@ -307,13 +307,16 @@ _Static_assert(
 #define HELIX_CRDT_MAX_REGIONS 65534U
 
 // Region sizing: adaptive power-of-2 default targeting ~2,048 regions across
-// `(minHeap + maxHeap) / 2` (bounded so `minHeap >= 8 MB` retains >= 64
-// regions, floored at 128 KB so 4 MB embedded heaps get 32 regions),
-// configurable via GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE
-// (128 KB .. 128 MB). Compact <= 16 MB heaps default to 128 KB (128 regions at
-// 16 MB), >= 32 MB heaps keep >= 256 KB via `HelixHeap_ChooseRegionShift`, and
-// 128 MB maximum supports multi-terabyte heaps (exact 16-bit CRDT up to 8 TB
-// and graceful overflow beyond) while keeping region loops bounded.
+// `(minHeap + maxHeap) / 2` (bounded so initial heaps retain >= 64 regions:
+// floored at 128 KB on 64-bit standard targets so 4 MB heaps get 32 regions,
+// and floored at 16 KB micro-regions [16-64 KB] on 32-bit / No-MMU / embedded /
+// Playdate targets so 1-4 MB heaps get 64-256 regions), configurable via
+// GarbageCollectorConfig.withRegionSize / GC_HELIX_REGION_SIZE (16 KB .. 128 MB
+// on micro-region targets; 128 KB .. 128 MB on 64-bit standard targets).
+// Compact <= 16 MB 64-bit heaps default to 128 KB (128 regions at 16 MB),
+// >= 32 MB heaps keep >= 256 KB via `HelixHeap_ChooseRegionShift`, and 128 MB
+// maximum supports multi-terabyte heaps (exact 16-bit CRDT up to 8 TB and
+// graceful overflow beyond) while keeping region loops bounded.
 #define HELIX_MICRO_REGION_SHIFT 14U        // 16 KB (32-bit / No-MMU / MCU)
 #define HELIX_STANDARD_MIN_REGION_SHIFT 17U // 128 KB (64-bit standard floor)
 #if (UINTPTR_MAX == UINT32_MAX) || defined(SCALANATIVE_GC_HELIX_NO_MMU) ||     \
