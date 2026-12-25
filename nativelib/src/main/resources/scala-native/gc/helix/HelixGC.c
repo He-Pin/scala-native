@@ -10,6 +10,7 @@
 #include "HelixMutator.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
+#include "HelixVerify.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include "shared/MemoryInfo.h"
@@ -510,6 +511,18 @@ void scalanative_GC_yield(void) {
         Synchronizer_yield();
     }
 #endif
+    if (UNLIKELY(
+            atomic_load_explicit(&helixHeap.stressMode, memory_order_relaxed) ==
+            (uint8_t)HELIX_STRESS_UNIQUE_STACK)) {
+#if defined(_MSC_VER)
+        uintptr_t callerSite = (uintptr_t)_ReturnAddress();
+#elif defined(__GNUC__) || defined(__clang__)
+        uintptr_t callerSite = (uintptr_t)__builtin_return_address(0);
+#else
+        uintptr_t callerSite = (uintptr_t)&scalanative_GC_yield;
+#endif
+        HELIX_STRESS_SAFEPOINT(&helixHeap, callerSite);
+    }
 }
 
 #endif // SCALANATIVE_GC_HELIX

@@ -192,6 +192,8 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_wave_c7_verify_conservation_orphans_full_and_specials",
      test_wave_c7_verify_conservation_orphans_full_and_specials},
+    {"embedded_caffeine", "test_wave_c8_stress_modes_and_rss_plateau_soak",
+     test_wave_c8_stress_modes_and_rss_plateau_soak},
 };
 
 int main(int argc, char **argv) {

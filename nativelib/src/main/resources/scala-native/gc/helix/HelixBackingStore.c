@@ -85,8 +85,17 @@ static void *helixBsMapTagged(size_t size, bool isHeapData) {
     unsigned int tag =
         (unsigned int)(isHeapData ? HELIX_VM_TAG_HEAP : HELIX_VM_TAG_METADATA);
     int savedErrno = errno;
+#ifdef __clang_analyzer__
+    // Apple's documented MAP_ANON VM tag uses bit 31 in `fd`, which triggers a
+    // false positive in unix.StdCLibraryFunctions; pass `-1` strictly under CSA
+    // so the rest of `HelixBackingStore.c` remains fully checked.
+    (void)tag;
+    int mmapFd = -1;
+#else
+    int mmapFd = (int)VM_MAKE_TAG(tag);
+#endif
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
-                   (int)VM_MAKE_TAG(tag), 0);
+                   mmapFd, 0);
     if (LIKELY(p != MAP_FAILED)) {
         errno = savedErrno;
         return p;

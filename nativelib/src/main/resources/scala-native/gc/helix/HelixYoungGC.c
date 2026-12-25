@@ -2836,6 +2836,16 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                sizeof(tIn.unpinnedSurvAgeBytes));
         memcpy(tIn.survAgeRegions, survAgeRegions, sizeof(tIn.survAgeRegions));
         uint8_t nextThresh = HelixPolicy_ComputeNextTenuringThreshold(&tIn);
+        if (UNLIKELY(
+                atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
+                (uint8_t)HELIX_STRESS_AGGRESSIVE) &&
+            tIn.maxPromotionAge >= 1U) {
+            uint8_t osc = ((prevYoungCount & 1ULL) == 0ULL) ? 1U : 2U;
+            if (osc > tIn.maxPromotionAge) {
+                osc = tIn.maxPromotionAge;
+            }
+            nextThresh = osc;
+        }
         atomic_store_explicit(&heap->tenuringThreshold, nextThresh,
                               memory_order_release);
     }

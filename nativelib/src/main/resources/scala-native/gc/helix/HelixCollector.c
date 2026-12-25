@@ -253,7 +253,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // the unpublished header on CAS loss; never switches mutator state on
         // the Managed LVB path).
         targetState = HELIX_REGION_OLD;
-        targetAge = 0;
         // Medium 4x Super-Regions are budgeted per-pool (`activeMediumLeafPool`
         // vs `activeMediumPool`) in `HelixOldEvac.c` and `HelixFullGC.c`; route
         // directly by `pointerFree` and fall back to non-leaf medium only if
@@ -262,7 +261,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         chosenPlab = NULL;
         copyMem = HelixHeap_AllocMediumCopy(heap, size, useLeafTarget, true);
         if (UNLIKELY(copyMem == NULL && useLeafTarget)) {
-            useLeafTarget = false;
             copyMem = HelixHeap_AllocMediumCopy(heap, size, false, true);
         }
     } else {
@@ -274,7 +272,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
             atomic_store_explicit(&heap->youngFallbackPromoted, true,
                                   memory_order_relaxed);
             targetState = HELIX_REGION_OLD;
-            targetAge = 0;
             useLeafTarget = canRouteLeaf;
             chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
             copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0,
@@ -1528,7 +1525,11 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
             !needOld &&
             atomic_load_explicit(&heap->stressEvacEnabled,
                                  memory_order_relaxed) &&
-            oldR >= 4U &&
+            oldR >= (atomic_load_explicit(&heap->stressMode,
+                                          memory_order_relaxed) ==
+                             (uint8_t)HELIX_STRESS_AGGRESSIVE
+                         ? 1U
+                         : 4U) &&
             !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
         needOld = true;
     }

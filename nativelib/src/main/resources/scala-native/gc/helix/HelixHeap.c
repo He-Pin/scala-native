@@ -1567,6 +1567,13 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helix_mutex_unlock(&heap->bgLock);
 
     heap->initialized = true;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (UNLIKELY(
+            atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
+            (uint8_t)HELIX_STRESS_UNIQUE_STACK)) {
+        (void)HelixHeap_EnsureBgCoordinator(heap);
+    }
+#endif
     GC_LOG_INFO("Helix GC initialized: init=%zuMB max=%zuMB region=%zuKB "
                 "regions=%u/%u (lazy workers)",
                 minHeapSize / (1024 * 1024), maxHeapSize / (1024 * 1024),
@@ -1709,6 +1716,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
+    HelixVerify_Shutdown(heap);
     free(heap->youngReclaimIds);
     free(heap->oldReclaimIds);
     heap->youngReclaimIds = NULL;
@@ -1818,11 +1826,20 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
-    // Discard parent's Init-Old-Mark checkmark snapshot without calling free()
-    // in the async-signal-safe fork child.
+    // Discard parent's Init-Old-Mark checkmark snapshot and unique-stack stress
+    // table without calling free() in the async-signal-safe fork child.
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
+    atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
+                          memory_order_release);
+    atomic_store_explicit(&heap->stressUniqueTable, 0U, memory_order_release);
+    atomic_store_explicit(&heap->stressUniqueOccupied, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->stressUniqueTriggers, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->stressUniqueSkipped, 0ULL,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,

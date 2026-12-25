@@ -2056,6 +2056,14 @@ final_mark_in_stw:;
     double curEstSec = (double)atomic_load_explicit(&heap->estimatedOldGcNs,
                                                     memory_order_relaxed) /
                        1e9;
+    double effLiveThreshold = heap->liveThreshold;
+    if (UNLIKELY(
+            atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
+            (uint8_t)HELIX_STRESS_AGGRESSIVE)) {
+        // Aggressive chaos mode: evacuate even 100%-live unpinned Old regions
+        // to maximize barrier/relocation coverage.
+        effLiveThreshold = 1.01;
+    }
     HelixGroupingInput gInput = {
         .regions = heap->regions,
         .regionCount = committed,
@@ -2064,7 +2072,7 @@ final_mark_in_stw:;
             atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire),
         .promotionRateBytesPerSec = curPromoBps,
         .estimatedGcTimeSec = curEstSec,
-        .liveThreshold = heap->liveThreshold,
+        .liveThreshold = effLiveThreshold,
         .youngRatio = heap->youngRatio,
         .maxGroups = heap->maxGroups,
         .activeCopyRegionIds = activeCopyIds,

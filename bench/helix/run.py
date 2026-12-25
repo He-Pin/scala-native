@@ -453,8 +453,8 @@ def summarize_dir(out_dir: Path) -> dict:
             "commix_max_stw_ms": max((r.get("stw_max", 0.0) for r in c_rows), default=0.0),
             "full_gc": sum(r.get("full_cnt", 0) for r in h_rows),
             "warnings": sum(r.get("warn_count", 0) for r in h_rows),
-            "mbs_by_tier": {r["tier"]: r.get("throughput_mbs", 0.0) for r in h_rows},
-            "rss_by_tier": {r["tier"]: r.get("rss_mb", 0.0) for r in h_rows},
+            "mbs_by_tier": {r["tier"]: r.get("throughput_mbs") or 0.0 for r in h_rows},
+            "rss_by_tier": {r["tier"]: r.get("rss_mb") or 0.0 for r in h_rows},
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
 
@@ -495,6 +495,26 @@ def summarize_dir(out_dir: Path) -> dict:
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
     return summary
+
+
+def _parse_tier_mb(tier: str) -> float:
+    s = str(tier).strip().upper()
+    try:
+        if s.endswith("GB"):
+            return float(s[:-2]) * 1024.0
+        if s.endswith("G"):
+            return float(s[:-1]) * 1024.0
+        if s.endswith("MB"):
+            return float(s[:-2])
+        if s.endswith("M"):
+            return float(s[:-1])
+        if s.endswith("KB"):
+            return float(s[:-2]) / 1024.0
+        if s.endswith("K"):
+            return float(s[:-1]) / 1024.0
+    except ValueError:
+        return 0.0
+    return 0.0
 
 
 def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
@@ -621,6 +641,25 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
             passed = False
         if c.get("requested_gc", "both") in ("helix", "both") and c["tiers"] == 0:
             passed = False
+        if c["tiers"] > 0:
+            rss_anomalies = []
+            rss_map = c.get("rss_by_tier") or {}
+            if not rss_map:
+                print("    ! med_buf RSS plateau gate skipped: rss_by_tier missing from summary")
+            prev_rss = p.get("rss_by_tier") or {}
+            for tier, raw_rss in rss_map.items():
+                rss_mb = float(raw_rss or 0.0)
+                cap_mb = _parse_tier_mb(tier)
+                if cap_mb <= 0.0:
+                    print(f"    ! med_buf RSS cap check skipped: unparseable tier '{tier}'")
+                elif rss_mb > max(cap_mb * 1.85 + 64.0, 96.0):
+                    rss_anomalies.append(f"{tier}:{rss_mb:.1f}MB>cap({cap_mb:.0f}MB)")
+                p_rss = prev_rss.get(tier)
+                if p_rss and rss_mb > float(p_rss) * 1.25 + 32.0:
+                    rss_anomalies.append(f"{tier}:{rss_mb:.1f}MB>prev({float(p_rss):.1f}MB)")
+            if rss_anomalies:
+                print(f"    ! med_buf RSS plateau anomaly: {rss_anomalies}")
+                passed = False
         if c["tiers"] > 0 and (
             c["failed_tiers"]
             or (not checkmark_exempt and c["max_stw_ms"] > max_stw_ms)

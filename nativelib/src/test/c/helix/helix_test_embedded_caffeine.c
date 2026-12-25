@@ -3240,3 +3240,287 @@ NOINLINE void test_wave_c7_verify_conservation_orphans_full_and_specials(void) {
     printf("  [Test 74] PASS (positive Young/Old/Full+quarantine pass + 10/10 "
            "Gate-A negative faults deterministically caught)\n");
 }
+
+// =============================================================================
+// Test 75: Wave C8 Clean-Room Chaos/Unique-Stack Stress Modes & Steady-State
+//          RSS / Committed-Region Plateau Soak
+// =============================================================================
+static volatile int test75NoTailCallSink = 0;
+static NOINLINE void test75UniqueSiteAlpha(void) {
+    scalanative_GC_yield();
+    test75NoTailCallSink = 1;
+}
+static NOINLINE void test75UniqueSiteBeta(void) {
+    scalanative_GC_yield();
+    test75NoTailCallSink = 2;
+}
+
+static size_t test75QueryResidentRssBytes(void) {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info,
+                  &count) == KERN_SUCCESS) {
+        return (size_t)info.resident_size;
+    }
+    return 0U;
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f == NULL) {
+        return 0U;
+    }
+    unsigned long sizePages = 0UL, rssPages = 0UL;
+    int rc = fscanf(f, "%lu %lu", &sizePages, &rssPages);
+    fclose(f);
+    if (rc == 2) {
+        long pg = sysconf(_SC_PAGESIZE);
+        return (size_t)rssPages * (size_t)(pg > 0 ? pg : 4096L);
+    }
+    return 0U;
+#else
+    return 0U;
+#endif
+}
+
+static NOINLINE void test75AllocChaosCycle(void **rootSlot, int cyc) {
+    // Place root array and child nodes in disjoint Young regions so the
+    // conservative customRoot pinning `arr` never pins the children's region:
+    // every cycle must have an unpinned Young CSet (`csetCount >= 1`) that
+    // actually evacuates and updates `tenuringThreshold` 1 <-> 2!
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 128U, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    *rootSlot = arr;
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    for (size_t i = 0U; i < 128U; i++) {
+        TestNode *n = allocNode(750000ULL + (uint64_t)cyc * 1000ULL + i);
+        ArrayHeader *aLive = (ArrayHeader *)(*rootSlot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(aLive + 1);
+        helixStoreRef(&slots[i], n);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+NOINLINE void test_wave_c8_stress_modes_and_rss_plateau_soak(void) {
+    printf("[Test 75] Wave C8 Clean-Room Chaos/Unique-Stack Stress Modes & "
+           "Steady-State RSS Plateau Soak...\n");
+
+    const bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    const bool prevCheckmark =
+        atomic_load_explicit(&helixHeap.checkmarkEnabled, memory_order_acquire);
+    const bool prevStressEvac = atomic_load_explicit(
+        &helixHeap.stressEvacEnabled, memory_order_acquire);
+    const bool prevRace = atomic_load_explicit(&helixHeap.raceJitterEnabled,
+                                               memory_order_acquire);
+    const uint32_t prevQCap =
+        atomic_load_explicit(&helixHeap.quarantineCap, memory_order_acquire);
+    const bool prevQProt = atomic_load_explicit(&helixHeap.quarantineProtNone,
+                                                memory_order_acquire);
+    const uint8_t prevStressMode =
+        atomic_load_explicit(&helixHeap.stressMode, memory_order_acquire);
+
+    // 1. Aggressive Chaos Mode (`GC_HELIX_STRESS=aggressive`):
+    //    - Auto-arms VERIFY + CHECKMARK + STRESS_EVAC + RACE_JITTER +
+    //      QUARANTINE(>=8)
+    //    - Oscillates tenuringThreshold 1 <-> 2 across Young cycles
+    //    - Evacuates even 100%-live unpinned Old regions with 0 verifier faults
+    HelixVerify_SetStressMode(&helixHeap, HELIX_STRESS_AGGRESSIVE);
+    assert(atomic_load_explicit(&helixHeap.stressMode, memory_order_acquire) ==
+           (uint8_t)HELIX_STRESS_AGGRESSIVE);
+    assert(
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.checkmarkEnabled,
+                                memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.stressEvacEnabled,
+                                memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.raceJitterEnabled,
+                                memory_order_acquire));
+    assert(atomic_load_explicit(&helixHeap.quarantineCap,
+                                memory_order_acquire) >= 8U);
+
+    static void *t75Roots[8];
+    memset(t75Roots, 0, sizeof(t75Roots));
+    scalanative_GC_add_roots(&t75Roots[0], &t75Roots[8]);
+
+    bool sawThresh1 = false;
+    bool sawThresh2 = false;
+    for (int cyc = 0; cyc < 4; cyc++) {
+        quiesceBgGcBegin();
+        test75AllocChaosCycle(&t75Roots[cyc], cyc);
+        atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                              memory_order_release);
+        quiesceBgGcEnd();
+        scrubStackFrame();
+        assert(HelixCollector_CollectYoung(&helixHeap, true));
+        uint8_t th = atomic_load_explicit(&helixHeap.tenuringThreshold,
+                                          memory_order_acquire);
+        if (th == 1U) {
+            sawThresh1 = true;
+        } else if (th == 2U) {
+            sawThresh2 = true;
+        }
+    }
+    assert(sawThresh1 && sawThresh2);
+    // Run full Old GC under aggressive chaos mode (liveThreshold > 1.0 +
+    // checkmark + verify + quarantine): every live object must stay intact.
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    for (int cyc = 0; cyc < 4; cyc++) {
+        ArrayHeader *arr = (ArrayHeader *)t75Roots[cyc];
+        assert(arr != NULL);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+        for (size_t i = 0U; i < 128U; i += 16U) {
+            TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
+            verifyNode(n, 750000ULL + (uint64_t)cyc * 1000ULL + i);
+        }
+    }
+
+    // Restore chaos flags before unique-stack & RSS soak phases.
+    HelixVerify_SetStressMode(&helixHeap, HELIX_STRESS_NONE);
+    HelixVerify_SetQuarantine(&helixHeap, prevQCap, prevQProt);
+    HelixVerify_SetEnabled(&helixHeap, prevVerify);
+    HelixVerify_SetCheckmark(&helixHeap, prevCheckmark);
+    HelixVerify_SetStressEvac(&helixHeap, prevStressEvac);
+    HelixVerify_SetRaceJitter(&helixHeap, prevRace);
+
+    // 2. Unique-Stack Deduplicating Stress Mode (`unique_stack`):
+    //    - Deterministic dedup on repeated hashes, zero-sentinel remapping,
+    //      and distinct NOINLINE safepoint callsites triggering once each.
+    // Quiesce background GC BEFORE arming `unique_stack` so any yield inside
+    // `quiesceBgGcBegin()` cannot record an extra callsite fingerprint.
+    quiesceBgGcBegin();
+    HelixVerify_SetStressMode(&helixHeap, HELIX_STRESS_UNIQUE_STACK);
+    assert(atomic_load_explicit(&helixHeap.stressMode, memory_order_acquire) ==
+           (uint8_t)HELIX_STRESS_UNIQUE_STACK);
+    assert(atomic_load_explicit(&helixHeap.stressUniqueTable,
+                                memory_order_acquire) != 0U);
+
+    assert(HelixVerify_RecordStackFingerprint(&helixHeap, 0ULL) == true);
+    assert(HelixVerify_RecordStackFingerprint(&helixHeap, 0ULL) == false);
+    assert(HelixVerify_RecordStackFingerprint(&helixHeap, 1ULL) == false);
+    assert(HelixVerify_RecordStackFingerprint(&helixHeap,
+                                              0x123456789ABCDEFULL) == true);
+    assert(HelixVerify_RecordStackFingerprint(&helixHeap,
+                                              0x123456789ABCDEFULL) == false);
+
+    uint64_t trigBefore = atomic_load_explicit(&helixHeap.stressUniqueTriggers,
+                                               memory_order_acquire);
+    uint64_t skipBefore = atomic_load_explicit(&helixHeap.stressUniqueSkipped,
+                                               memory_order_acquire);
+    for (volatile int i = 0; i < 8; i++) {
+        test75UniqueSiteAlpha();
+        test75UniqueSiteBeta();
+    }
+    uint64_t trigAfter = atomic_load_explicit(&helixHeap.stressUniqueTriggers,
+                                              memory_order_acquire);
+    uint64_t skipAfter = atomic_load_explicit(&helixHeap.stressUniqueSkipped,
+                                              memory_order_acquire);
+    assert(trigAfter == trigBefore + 2ULL);
+    assert(skipAfter == skipBefore + 14ULL);
+    HelixVerify_SetStressMode(&helixHeap, (HelixStressMode)prevStressMode);
+    quiesceBgGcEnd();
+
+    // 3. Steady-State RSS & Committed-Region Plateau Soak (120 churn cycles):
+    //    Maintain a constant ~1 MiB live working set while allocating ~48 MiB
+    //    of short-lived garbage across 120 Young/Old/Decay cycles. Post-warmup
+    //    (cycle 30 -> cycle 120), committedRegions and resident RSS must
+    //    plateau without unbounded upward drift.
+    memset(t75Roots, 0, sizeof(t75Roots));
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    for (int r = 0; r < 4; r++) {
+        ArrayHeader *ws = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 200000U, 1U);
+        assert(ws != NULL);
+        memset(ws + 1, 0x3C + r, 200000U);
+        t75Roots[r] = ws;
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    for (int g = 0; g < 3; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+
+    uint32_t commWarmup = 0U;
+    size_t rssWarmup = 0U;
+    uint32_t commPeakAfterWarmup = 0U;
+    size_t rssPeakAfterWarmup = 0U;
+    for (int cyc = 0; cyc < 120; cyc++) {
+        // Allocate ~400 KiB transient churn per cycle (~48 MiB total).
+        for (int k = 0; k < 25; k++) {
+            ArrayHeader *tmp = (ArrayHeader *)scalanative_GC_alloc_array(
+                byteArrayRtti, 16000U, 1U);
+            assert(tmp != NULL);
+            ((uint8_t *)(tmp + 1))[0] = (uint8_t)cyc;
+            ((uint8_t *)(tmp + 1))[15999] = (uint8_t)k;
+        }
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        if ((cyc % 3) == 2) {
+            scrubStackFrame();
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        if ((cyc % 30) == 29) {
+            scrubStackFrame();
+            HelixCollector_CollectOld(&helixHeap, true);
+            HelixHeap_DecayFreeRegions(&helixHeap);
+            HelixHeap_TryShrinkTail(&helixHeap);
+        }
+        if (cyc == 29) {
+            commWarmup = HelixHeap_CommittedRegions(&helixHeap);
+            rssWarmup = test75QueryResidentRssBytes();
+        } else if (cyc > 29) {
+            uint32_t cNow = HelixHeap_CommittedRegions(&helixHeap);
+            size_t rNow = test75QueryResidentRssBytes();
+            if (cNow > commPeakAfterWarmup) {
+                commPeakAfterWarmup = cNow;
+            }
+            if (rNow > rssPeakAfterWarmup) {
+                rssPeakAfterWarmup = rNow;
+            }
+        }
+    }
+    scrubStackFrame();
+    HelixCollector_CollectOld(&helixHeap, true);
+    HelixHeap_DecayFreeRegions(&helixHeap);
+    HelixHeap_TryShrinkTail(&helixHeap);
+    uint32_t commEnd = HelixHeap_CommittedRegions(&helixHeap);
+    size_t rssEnd = test75QueryResidentRssBytes();
+
+    // Verify steady-state working set intact and zero unbounded memory drift.
+    for (int r = 0; r < 4; r++) {
+        ArrayHeader *ws = (ArrayHeader *)t75Roots[r];
+        assert(ws != NULL);
+        const uint8_t *p = (const uint8_t *)(ws + 1);
+        assert(p[0] == (uint8_t)(0x3C + r) && p[199999] == (uint8_t)(0x3C + r));
+    }
+    assert(commEnd <= commWarmup + 16U);
+    assert(commPeakAfterWarmup <= commWarmup + 24U &&
+           commPeakAfterWarmup <= helixHeap.maxRegions);
+    if (rssWarmup > 0U && rssEnd > 0U) {
+        // Bound post-warmup steady-state RSS growth (both peak and end)
+        // strictly within +24 MiB: Helix allocations reside in mmap heap
+        // regions (not libc malloc/ASan quarantine), so steady-state RSS
+        // stays flat across 48 MiB of churn even under ASan/LSan/TSan.
+        const size_t rssBudget = (size_t)24U << 20;
+        assert(rssEnd <= rssWarmup + rssBudget);
+        if (rssPeakAfterWarmup > 0U) {
+            assert(rssPeakAfterWarmup <= rssWarmup + rssBudget);
+        }
+    }
+
+    memset(t75Roots, 0, sizeof(t75Roots));
+    scalanative_GC_remove_roots(&t75Roots[0], &t75Roots[8]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 75] PASS (aggressive chaos + tenuring 1<->2 + unique_stack "
+           "dedup trig=%llu skip=%llu + 120-cycle plateau comm=%u->%u "
+           "peak=%u rss=%.1f->%.1f peak=%.1f MiB)\n",
+           (unsigned long long)(trigAfter - trigBefore),
+           (unsigned long long)(skipAfter - skipBefore), commWarmup, commEnd,
+           commPeakAfterWarmup, (double)rssWarmup / (1024.0 * 1024.0),
+           (double)rssEnd / (1024.0 * 1024.0),
+           (double)rssPeakAfterWarmup / (1024.0 * 1024.0));
+}

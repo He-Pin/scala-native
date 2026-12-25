@@ -483,7 +483,6 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                 val = (uintptr_t)HelixObject_ForwardedAddr(h);
                 if (!HelixHeap_ContainsAddr(heap, val))
                     return (void *)val == expectedObj;
-                rIdx = HelixHeap_RegionIndex(heap, val);
             } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
                                         memory_order_release,

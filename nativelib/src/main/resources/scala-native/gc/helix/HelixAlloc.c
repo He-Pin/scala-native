@@ -368,7 +368,8 @@ static inline size_t helixPlabTargetSize(const HelixAllocBuffer *plab,
 static inline void helixPlabAdvanceSize(const HelixHeap *heap,
                                         HelixAllocBuffer *plab,
                                         size_t currentTarget) {
-    if (plab == NULL || plab->nextPlabSize == HELIX_ALLOC_BITMAP_WORD_BYTES)
+    if (heap == NULL || plab == NULL ||
+        plab->nextPlabSize == HELIX_ALLOC_BITMAP_WORD_BYTES)
         return;
     size_t base = currentTarget < HELIX_PLAB_MIN_SIZE ? HELIX_PLAB_MIN_SIZE
                                                       : currentTarget;

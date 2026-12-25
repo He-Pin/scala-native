@@ -221,6 +221,14 @@ _Static_assert((sizeof(HelixMediumSuperPool) % HELIX_CACHE_LINE_SIZE) == 0U,
 _Static_assert(HELIX_QUARANTINE_MAX_CAP <= 32U,
                "HelixHeap.quarantineProtMask is a 32-bit bitmask");
 
+// Fixed zero-malloc open-addressed FNV-1a table capacity for
+// `GC_HELIX_STRESS=unique_stack` (16,384 x 8B = 128 KiB, lazily allocated
+// only when unique-stack stress mode is armed).
+#define HELIX_STRESS_UNIQUE_CAP 16384U
+#define HELIX_STRESS_UNIQUE_MAX_PROBE 32U
+_Static_assert((HELIX_STRESS_UNIQUE_CAP & (HELIX_STRESS_UNIQUE_CAP - 1U)) == 0U,
+               "HELIX_STRESS_UNIQUE_CAP must be a power of two");
+
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     // Startup-immutable geometry & fast-path barrier/lookup tables
@@ -795,13 +803,18 @@ typedef struct HelixHeap {
 
     // Opt-in runtime verification, FIFO region quarantine ring, stress-evac
     // pacing, micro-chaos race jitter, zero-extra-RAM Final-Mark shadow
-    // checkmark verifier, and per-class RTTI heap histogram (`HelixVerify.*`;
-    // zero hot-path overhead when disabled).
+    // checkmark verifier, per-class RTTI heap histogram, and clean-room
+    // chaos/unique-stack stress mode (`HelixVerify.*`; zero hot-path overhead
+    // when disabled). Read-mostly config flags (`stressMode`, `*Enabled`) sit
+    // ahead of the quarantine ring / cold counters so hot
+    // `scalanative_GC_yield` loads never false-share with `racePointsHit` or
+    // `quarantinePoisonedCount`.
     atomic_bool verifyEnabled;
     atomic_bool checkmarkEnabled;
     atomic_bool stressEvacEnabled;
     atomic_bool raceJitterEnabled;
     atomic_bool quarantineProtNone;
+    _Atomic(uint8_t) stressMode;
     _Atomic(uint32_t) quarantineCap;
     _Atomic(uint32_t) histogramTopN;
     uint32_t quarantineHead;
@@ -827,6 +840,10 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t histogramPrints;
     atomic_uint_fast64_t quarantinePoisonedCount;
     atomic_uint_fast64_t racePointsHit;
+    atomic_uint_fast64_t stressUniqueTriggers;
+    atomic_uint_fast64_t stressUniqueSkipped;
+    atomic_uint_fast32_t stressUniqueOccupied;
+    atomic_uintptr_t stressUniqueTable;
     // Independent Init-Old-Mark t=0 root snapshot buffer (allocated & populated
     // ONLY when `GC_HELIX_CHECKMARK=1` is enabled; zero overhead when off).
     uintptr_t *checkmarkInitRoots;

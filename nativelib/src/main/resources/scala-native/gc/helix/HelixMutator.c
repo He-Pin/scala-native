@@ -386,7 +386,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     if (self->wakeupEvent == NULL)
         goto failure;
 #endif
-#else
+#elif defined(SCALANATIVE_MULTITHREADING_ENABLED)
     self->thread = pthread_self();
 #ifdef __linux__
     self->kernelThreadId = (pid_t)syscall(SYS_gettid);
@@ -723,8 +723,11 @@ bool HelixMutatorThread_HasTerminated(MutatorThread *thread) {
         return code != STILL_ACTIVE;
     }
     return false;
-#else
+#elif defined(SCALANATIVE_MULTITHREADING_ENABLED)
     return pthread_kill(thread->thread, 0) == ESRCH;
+#else
+    (void)thread;
+    return false;
 #endif
 }
 
