@@ -2450,6 +2450,14 @@ static void helixStatepointNoteSlot(HelixHeap *heap, void **slot,
     HelixRegion *r = &heap->regions[rIdx];
     HelixRegionState st =
         (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    // A `BoxedPtr` that is live in a precise frame still owns a raw interior
+    // pointer. The exact-root path below only relocates the box itself, so
+    // give the pointer's target the same cycle pin the conservative stack
+    // scan gives it (see `scanConservativeWord`).
+    if (UNLIKELY(HelixRegion_HasFlag(r, HELIX_REGION_FLAG_RAW_PTR)) &&
+        ctx->onRoot == NULL && !HelixRegion_IsInactiveState(st)) {
+        helixPinRawPtrRootTarget(ctx, r, lookupWord);
+    }
     if (ctx->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
         if (st != HELIX_REGION_YOUNG && st != HELIX_REGION_YOUNG_SURVIVOR) {
             return;
