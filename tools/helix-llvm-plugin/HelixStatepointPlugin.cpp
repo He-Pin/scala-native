@@ -1310,7 +1310,9 @@ static void verifyEncodedForward(LateRefContext &Ctx, Instruction *V,
 // only then. `PN` keeps a placeholder for the edge, and its users read the
 // merge of the fresh encode and `PN`. Returns the new encode.
 static CallInst *encodeBelowLandingPad(LateRefContext &Ctx, PHINode *PN,
-                                       BasicBlock *Pred, CallInst *C) {
+                                       BasicBlock *Pred, CallInst *C,
+                                       SmallVectorImpl<CallInst *> &Encodes,
+                                       SmallVectorImpl<PHINode *> &DeadPhis) {
   Function &F = Ctx.F;
   BasicBlock *Pad = PN->getParent();
   if (!Pad->isLandingPad()) {
@@ -1320,6 +1322,22 @@ static CallInst *encodeBelowLandingPad(LateRefContext &Ctx, PHINode *PN,
                     "an exception pad that is not a landing pad");
   }
   Value *P = C->getArgOperand(0);
+  if (Pad->getSinglePredecessor()) {
+    // The unwind edge is the only way in, so `PN` is `C` itself: encode the
+    // reference at the top of the pad, with no flag to test.
+    auto *NewCall = cast<CallInst>(C->clone());
+    IRBuilder<>(&*Pad->getFirstInsertionPt()).Insert(NewCall);
+    PN->replaceAllUsesWith(NewCall);
+    // The caller may still hold uses of `PN`: unhook it now, erase it later.
+    for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
+      PN->setIncomingValue(i, Constant::getNullValue(PN->getType()));
+    }
+    DeadPhis.push_back(PN);
+    // The users of `PN` now read an encode, which can be repaired across
+    // later safepoints like any other.
+    Encodes.push_back(NewCall);
+    return NewCall;
+  }
   Type *PtrTy = P->getType();
   LLVMContext &Cx = F.getContext();
   unsigned N = PN->getNumIncomingValues();
@@ -1417,7 +1435,7 @@ static void repairLateCompressedRefs(Function &F, HelixStatepointStats &Stats) {
       CallInst *NewCall;
       if (PN->getParent()->isEHPad()) {
         // An unwind edge cannot be split and cannot hold code.
-        NewCall = encodeBelowLandingPad(Ctx, PN, Pred, C);
+        NewCall = encodeBelowLandingPad(Ctx, PN, Pred, C, Encodes, DeadPhis);
       } else {
         Instruction *InsertPt = Term;
         if (isa<InvokeInst>(Term)) {

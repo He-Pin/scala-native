@@ -260,6 +260,23 @@ lp:
 }
 EOF_T
 
+# 10b. The same with one more safepoint below the pad: the encode moved into
+# the pad is repaired again, and reads the pointer relocated last.
+mk encode_phi_landingpad_again << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  ret i32 7
+lp:
+  %r = phi i32 [ %e, %entry ]
+  %l = landingpad token cleanup
+  call void @safepoint()
+  ret i32 %r
+}
+EOF_T
+
 # 11. The same with a landing pad shared by two invokes, one edge carrying a
 # value that is not a reference.
 mk encode_phi_landingpad_shared << 'EOF_T'
@@ -337,6 +354,41 @@ pad:
 }
 EOF_T
 
+# 15. Must be rejected: the PHI node sits in a catchswitch block, which can
+# hold no code at all.
+mk reject_catchswitch << 'EOF_T'
+define void @t(ptr addrspace(1) %v) gc "statepoint-example" personality ptr @__CxxFrameHandler3 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  invoke void @may_throw() to label %ok unwind label %dispatch
+ok:
+  ret void
+dispatch:
+  %r = phi i32 [ %e, %entry ]
+  %cs = catchswitch within none [label %handler] unwind to caller
+handler:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  call void @sink(i32 %r) [ "funclet"(token %cp) ]
+  catchret from %cp to label %ok
+}
+EOF_T
+
+# 16. Must be rejected: the PHI node reads the encode over a callbr edge,
+# which cannot be split.
+mk reject_callbr << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v) gc "statepoint-example" {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  call void @safepoint()
+  callbr void asm "", "!i"() to label %d [label %m]
+d:
+  br label %m
+m:
+  %r = phi i32 [ %e, %entry ], [ 7, %d ]
+  ret i32 %r
+}
+EOF_T
+
 cat > "$WORK_DIR/check.py" << 'EOF_PY'
 import re, sys
 name, path = sys.argv[1], sys.argv[2]
@@ -365,6 +417,47 @@ sp = [i for i, l in enumerate(lines) if '@llvm.experimental.gc.statepoint' in l]
 if not sp: fail("no statepoint emitted")
 if 'gc.relocate' not in body and name != 'encode_phi_invoke':
     fail("no gc.relocate emitted")
+
+# SSA definitions of @t by name, and the references an encode is computed
+# from: the origin of every `ptrtoint` operand, followed through casts, PHI
+# nodes and selects down to gc.relocate results (named by the pointer they
+# relocate), null, or anything else (reported as it is).
+defs = {}
+for l in lines:
+    dm = re.match(r'\s*(%[\w.]+) = (.*)', l)
+    if dm: defs[dm.group(1)] = dm.group(2)
+
+def origins(v, seen=None):
+    seen = set() if seen is None else seen
+    if v in ('null', 'undef', 'poison', 'true', 'false') or v in seen:
+        return set()
+    seen.add(v)
+    d = defs.get(v)
+    if d is None: return {v}
+    if 'gc.relocate' in d:
+        cm = re.search(r';\s*\((%[\w.]+),\s*(%[\w.]+)\)', d)
+        return {'reloc:' + cm.group(2)} if cm else {'reloc:?'}
+    code = d.split(';')[0]
+    if code.startswith('addrspacecast') or code.startswith('bitcast'):
+        return origins(re.search(r'(%[\w.]+|null) to ', code).group(1), seen)
+    if code.startswith('phi'):
+        out = set()
+        for inc in re.findall(r'\[\s*(%[\w.]+|null|undef|poison)\s*,', code):
+            out |= origins(inc, seen)
+        return out
+    if code.startswith('select'):
+        ops = re.findall(r'(%[\w.]+|null)', code.split(',', 1)[1])
+        out = set()
+        for o in ops: out |= origins(o, seen)
+        return out
+    return {v}
+
+def encode_origins():
+    res = []
+    for l in lines:
+        em = re.search(r'= ptrtoint ptr(?: addrspace\(1\))? (%[\w.]+) to', l)
+        if em: res.append(origins(em.group(1)))
+    return res
 
 def first(pat):
     for i, l in enumerate(lines):
@@ -405,6 +498,24 @@ elif name.startswith('encode_phi_landingpad'):
         fail("encode below the landing pad does not use a relocated pointer")
     want = 2 if name == 'encode_phi_landingpad_two' else 1
     if body.count('ptrtoint') != want: fail(f"expected {want} encode(s)")
+    # Every encode reads relocated pointers only, and with two encodes each
+    # one reads its own reference.
+    got = encode_origins()
+    for o in got:
+        if not o or any(not x.startswith('reloc:%') for x in o):
+            fail(f"an encode reads a pointer that was not relocated: {sorted(o)}")
+    if name == 'encode_phi_landingpad_two':
+        if sorted(sorted(o) for o in got) != [['reloc:%v'], ['reloc:%w']]:
+            fail(f"the two encodes do not read their own references: {got}")
+    if name == 'encode_phi_landingpad_again':
+        if len(sp) != 2: fail("expected two statepoints")
+        reloc = [i for i, l in enumerate(lines) if 'gc.relocate' in l]
+        if not (first(r'ptrtoint') > sp[1] and first(r'ptrtoint') > reloc[-1]):
+            fail("encode does not use the last relocated pointer")
+    if name in ('encode_phi_landingpad', 'encode_phi_landingpad_again'):
+        # One way into the pad: no flag to test, so no extra branch.
+        if re.search(r'br i1 (true|false)', body) or ' phi i1 ' in body:
+            fail("a flag test was left in a landing pad with one predecessor")
 elif name == 'ptr_phi_landingpad':
     # Past the invoke, nothing may read the pointer from before it.
     for l in lines[sp[0] + 1:]:
@@ -437,7 +548,7 @@ run_case() {
 for level in O0 O2; do
   for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke \
       encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
-      encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
+      encode_phi_landingpad_again encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
       loop no_gc; do
     run_case "$name" "$level"
   done
@@ -462,5 +573,7 @@ expect_reject() {
 
 expect_reject reject_merged "live across a safepoint"
 expect_reject reject_funclet_pad "exception pad that is not a landing pad"
+expect_reject reject_catchswitch "exception pad that is not a landing pad"
+expect_reject reject_callbr "PHI node over a callbr edge"
 
 echo "test_late_compressed_refs: OK (LLVM $LLVM_MAJOR)"
