@@ -496,6 +496,23 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         uint32_t wordLimit = (committed + 63U) >> 6;
         uint32_t avail =
             atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
+        // Under `heap->regionLock` (acquired above): scale-invariant TinyLFU
+        // working-set thresholds comparing each region's 4-bit frequency
+        // against BOTH absolute floors (4 / 8) and the uniform mean
+        // `sketch.size / committed` (clamped to MAX_FREQ to preclude wrap) so
+        // small heaps undergoing uniform round-robin churn do not falsely mark
+        // every tail region as hot.
+        uint32_t avgChurnFreq =
+            (committed > 0U)
+                ? (HelixFreqSketch_Size(&heap->decayChurnSketch) / committed)
+                : 0U;
+        if (avgChurnFreq > HELIX_FREQ_SKETCH_MAX_FREQ) {
+            avgChurnFreq = HELIX_FREQ_SKETCH_MAX_FREQ;
+        }
+        uint32_t warmChurnThresh =
+            (avgChurnFreq + 3U > 4U) ? (avgChurnFreq + 3U) : 4U;
+        uint32_t hotChurnThresh =
+            (avgChurnFreq + 6U > 8U) ? (avgChurnFreq + 6U) : 8U;
 
         // Scan freeHotBitmap ascending so the lowest `warmFloor` IDs remain
         // hot for lowest-address first-fit while higher-address excess regions
@@ -524,9 +541,27 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                 } else {
                     if (r->idleCycles < 255U)
                         r->idleCycles++;
+                    // TinyLFU working-set protection (under `regionLock`):
+                    // cold / one-shot burst regions (`freq < 4`) cool at 2 idle
+                    // ticks as before; warm working-set regions (`freq 4..7`)
+                    // get 4 ticks; hot working-set regions (`freq >= 8`) get 8
+                    // ticks before `madvise`, eliminating hard-page-fault
+                    // thrash while still releasing truly idle memory and never
+                    // blocking `aggressive` Old/Full/Periodic GC decay.
+                    uint8_t requiredIdle = 2U;
+                    if (!aggressive) {
+                        uint32_t churnFreq = HelixFreqSketch_Frequency(
+                            &heap->decayChurnSketch, id);
+                        if (churnFreq >= hotChurnThresh) {
+                            requiredIdle = 8U;
+                        } else if (churnFreq >= warmChurnThresh) {
+                            requiredIdle = 4U;
+                        }
+                    }
                     bool canUnlink = batchCount < maxBatch &&
                                      (avail - batchCount > minSafeFree);
-                    if (canUnlink && (aggressive || r->idleCycles >= 2U)) {
+                    if (canUnlink &&
+                        (aggressive || r->idleCycles >= requiredIdle)) {
                         heap->freeHotBitmap[w] &= ~bitMask;
                         // Mark RECLAIMING while unlocked so
                         // AllocHumongousRegions and TryShrinkTail never claim
@@ -535,6 +570,12 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
                                               HELIX_REGION_RECLAIMING,
                                               memory_order_release);
                         batch[batchCount++] = id;
+                    } else if (!aggressive && canUnlink &&
+                               r->idleCycles >= 2U &&
+                               r->idleCycles < requiredIdle) {
+                        atomic_fetch_add_explicit(
+                            &heap->decaySketchProtectedSkips, 1ULL,
+                            memory_order_relaxed);
                     }
                 }
             }

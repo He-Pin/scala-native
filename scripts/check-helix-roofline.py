@@ -520,6 +520,7 @@ int main(void) {
     PROBE_FIELD(activeRawPtrPool);
     PROBE_FIELD(activeMediumPool);
     PROBE_FIELD(activeMediumLeafPool);
+    PROBE_FIELD(decayChurnSketch);
     PROBE_FIELD(gcCycleLock);
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
@@ -527,6 +528,7 @@ int main(void) {
     PROBE_FIELD(specialPendingHead);
     PROBE_FIELD(specialDrainStatus);
     PROBE_FIELD(specialObjectsLock);
+    PROBE_FIELD(oldCardHotSketch);
     PROBE_FIELD(oldMarkWorkingWorkers);
     PROBE_FIELD(youngEvacWorkingWorkers);
     PROBE_FIELD(taskCursor);

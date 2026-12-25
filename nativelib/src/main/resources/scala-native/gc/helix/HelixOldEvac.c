@@ -1972,6 +1972,85 @@ final_mark_in_stw:;
         }
     }
     committed = HelixHeap_CommittedRegions(heap);
+    // Sample dirty cards across committed non-leaf Old regions into
+    // `oldCardHotSketch` (single-threaded Phase 2 under `gcCycleLock`, TSan
+    // race-free via `HelixSimd_SampleDirtyCardsCapped`) so chronically
+    // hot-mutating Old regions carry a bounded tie-break penalty in grouping.
+    // Pointer-free `OLD_LEAF` regions never contain reference fields so write
+    // barriers never dirty their cards. Bound serial DRAM traffic on large
+    // (16-128 GiB) heaps by clamping to active `r->top` and capping per-region
+    // scans to <= 8 x 64B (512) strided card probes (`<= 256 KiB` regions scan
+    // 100% of active cards).
+    if (heap->cardTable != NULL || heap->oldDeltaCards != NULL) {
+        uint32_t cardsPerRegShift = heap->regionShift - HELIX_CARD_SHIFT;
+        size_t cardsPerReg = (size_t)1U << cardsPerRegShift;
+        size_t committedCards = (size_t)committed << cardsPerRegShift;
+        for (uint32_t i = 0U; i < committed; i++) {
+            HelixRegion *r = &heap->regions[i];
+            if (atomic_load_explicit(&r->state, memory_order_acquire) !=
+                    HELIX_REGION_OLD ||
+                HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+                continue;
+            }
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            uintptr_t rTop =
+                atomic_load_explicit(&r->top, memory_order_acquire);
+            if (rTop <= rBase) {
+                continue;
+            }
+            size_t rStartCard = (size_t)i << cardsPerRegShift;
+            size_t rEndCard = rStartCard + cardsPerReg;
+            if (rEndCard > committedCards) {
+                rEndCard = committedCards;
+            }
+            size_t activeCards =
+                ((size_t)(rTop - rBase) + HELIX_CARD_SIZE - 1U) >>
+                HELIX_CARD_SHIFT;
+            if (rStartCard + activeCards < rEndCard) {
+                rEndCard = rStartCard + activeCards;
+            }
+            if (rStartCard >= rEndCard) {
+                continue;
+            }
+            uint32_t hits = 0U;
+            size_t spanCards = rEndCard - rStartCard;
+            if (spanCards <= 512U) {
+                if (heap->cardTable != NULL) {
+                    hits = HelixSimd_SampleDirtyCardsCapped(
+                        heap->cardTable, rStartCard, rEndCard, 4U);
+                }
+                if (hits < 4U && heap->oldDeltaCards != NULL) {
+                    hits += HelixSimd_SampleDirtyCardsCapped(
+                        heap->oldDeltaCards, rStartCard, rEndCard, 4U - hits);
+                }
+            } else {
+                const size_t kProbes = 8U;
+                size_t stride = (spanCards - 64U) / (kProbes - 1U);
+                for (size_t p = 0U; p < kProbes && hits < 4U; p++) {
+                    size_t wStart = rStartCard + p * stride;
+                    size_t wEnd = wStart + 64U;
+                    if (wEnd > rEndCard) {
+                        wEnd = rEndCard;
+                    }
+                    if (heap->cardTable != NULL) {
+                        hits += HelixSimd_SampleDirtyCardsCapped(
+                            heap->cardTable, wStart, wEnd, 4U - hits);
+                    }
+                    if (hits < 4U && heap->oldDeltaCards != NULL) {
+                        hits += HelixSimd_SampleDirtyCardsCapped(
+                            heap->oldDeltaCards, wStart, wEnd, 4U - hits);
+                    }
+                }
+            }
+            if (hits > 0U) {
+                HelixFreqSketch_Increment(&heap->oldCardHotSketch, i);
+                if (hits >= 4U) {
+                    HelixFreqSketch_Increment(&heap->oldCardHotSketch, i);
+                }
+            }
+        }
+    }
     double curPromoBps = (double)atomic_load_explicit(&heap->promotionRateBps,
                                                       memory_order_relaxed);
     double curEstSec = (double)atomic_load_explicit(&heap->estimatedOldGcNs,
@@ -1989,7 +2068,8 @@ final_mark_in_stw:;
         .youngRatio = heap->youngRatio,
         .maxGroups = heap->maxGroups,
         .activeCopyRegionIds = activeCopyIds,
-        .activeCopyRegionCount = activeCopyCount};
+        .activeCopyRegionCount = activeCopyCount,
+        .hotMutationSketch = &heap->oldCardHotSketch};
     HelixGrouping_ConstructGroups(&gInput, &heap->groupPlan);
     for (uint32_t g = 0U; g < heap->groupPlan.groupCount; g++) {
         const HelixGroup *grp = &heap->groupPlan.groups[g];

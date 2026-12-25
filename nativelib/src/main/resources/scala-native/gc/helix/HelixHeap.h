@@ -14,6 +14,7 @@
 #include "HelixCRDT.h"
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
+#include "HelixFreqSketch.h"
 #include "HelixMemoryControl.h"
 #include "HelixBackingStore.h"
 #include "HelixPlatformPolicy.h"
@@ -400,6 +401,11 @@ typedef struct HelixHeap {
     _Atomic(uint32_t) recycledGapHint;
     _Atomic(size_t) recycledGapBytes;
     _Atomic(uint32_t) recycledGapMisses;
+    // Hardware-SIMD 4-bit TinyLFU region-reuse frequency sketch (protected
+    // strictly by `regionLock`): shields hot working-set free regions from
+    // premature non-aggressive `madvise` hard-page-fault thrashing while
+    // allowing one-shot cold bursts and truly idle regions to decay cleanly.
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixFreqSketch decayChurnSketch;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -451,6 +457,9 @@ typedef struct HelixHeap {
     // Count of madvise/VirtualAlloc syscalls elided by coalescing contiguous
     // FREE regions during decay and tail-shrinking (observability & testing).
     atomic_uint_fast64_t coalescedDecaySyscallsSaved;
+    // Count of non-aggressive decay ticks skipped because `decayChurnSketch`
+    // identified a hot working-set free region (observability & testing).
+    atomic_uint_fast64_t decaySketchProtectedSkips;
     // Telemetry for 4x Logical Medium Super-Regions (`(regionSize/2,
     // 2*regionSize]`): object allocations packed, 4x super-regions opened,
     // and fragmented-heap fallbacks to standard Humongous.
@@ -603,8 +612,11 @@ typedef struct HelixHeap {
     atomic_size_t lastStwSpecialCount;
     atomic_size_t lastStwMutatorCount;
 
-    // Grouping plan for current Old GC cycle.
+    // Grouping plan for current Old GC cycle & hardware-SIMD 4-bit TinyLFU
+    // Old-region dirty-card mutation sketch (owned strictly by Old GC Phase 2
+    // under `gcCycleLock`).
     HelixGroupPlan groupPlan;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixFreqSketch oldCardHotSketch;
 
     // -------------------------------------------------------------------------
     // Lazy worker pool (normal concurrency + on-demand chasing mode core burst)

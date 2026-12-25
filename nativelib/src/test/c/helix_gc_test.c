@@ -19979,6 +19979,349 @@ static NOINLINE void test_wave_c3_striped_pinned_pool_and_probe_rehash(void) {
 #endif
 }
 
+static NOINLINE void test_wave_c5_simd_freq_sketch_decay_and_grouping(void) {
+    printf("[Test 71] Wave C5 Hardware-SIMD HelixFreqSketch, Decay Protection "
+           "& Hot-Old Grouping...\n");
+
+    // 1. Unit verification of HelixFreqSketch (512 counters) &
+    //    HelixFreqSketch64 (128 counters), saturation, auto-halving, heavy-
+    //    hitter separation under noise, and HelixSimd_SampleDirtyCardsCapped.
+    {
+        HelixFreqSketch sk;
+        HelixFreqSketch_Init(&sk, 0U);
+        assert(HelixFreqSketch_SampleSize(&sk) ==
+               HELIX_FREQ_SKETCH_DEFAULT_SAMPLE_SIZE);
+        for (uint32_t i = 0U; i < 20U; i++) {
+            HelixFreqSketch_Increment(&sk, 777U);
+        }
+        assert(HelixFreqSketch_Frequency(&sk, 777U) ==
+               HELIX_FREQ_SKETCH_MAX_FREQ);
+        // Flood 400 distinct cold keys to trigger at least one SIMD halve.
+        for (uint32_t k = 1000U; k < 1400U; k++) {
+            HelixFreqSketch_Increment(&sk, k);
+            if ((k & 31U) == 0U) {
+                HelixFreqSketch_Increment(&sk, 777U);
+            }
+        }
+        assert(HelixFreqSketch_HalveCount(&sk) >= 1ULL);
+        assert(HelixFreqSketch_Frequency(&sk, 777U) >= 6U);
+        assert(HelixFreqSketch_Frequency(&sk, 999999U) <= 2U);
+
+        // Zero-initialized compact 64B sketch lazy-clamps sampleSize and ages.
+        HelixFreqSketch64 sk64 = {0};
+        for (uint32_t k = 0U; k < 120U; k++) {
+            HelixFreqSketch64_Increment(&sk64, k);
+        }
+        assert(HelixFreqSketch64_SampleSize(&sk64) ==
+               HELIX_FREQ_SKETCH64_DEFAULT_SAMPLE_SIZE);
+        assert(HelixFreqSketch64_HalveCount(&sk64) >= 1ULL);
+
+        // HelixSimd_SampleDirtyCardsCapped across 64B/16B/8B/1B tails.
+        uint8_t cards[139];
+        memset(cards, 0, sizeof(cards));
+        assert(HelixSimd_SampleDirtyCardsCapped(cards, 0U, sizeof(cards), 4U) ==
+               0U);
+        cards[71] = HELIX_CARD_DIRTY;
+        cards[138] = HELIX_CARD_YOUNG_ONLY;
+        assert(HelixSimd_SampleDirtyCardsCapped(cards, 0U, sizeof(cards), 4U) ==
+               2U);
+        cards[0] = HELIX_CARD_DIRTY;
+        cards[63] = HELIX_CARD_DIRTY;
+        cards[100] = HELIX_CARD_DIRTY;
+        assert(HelixSimd_SampleDirtyCardsCapped(cards, 0U, sizeof(cards), 4U) ==
+               4U);
+        assert(HelixSimd_SampleDirtyCardsCapped(cards, 0U, sizeof(cards), 2U) ==
+               2U);
+    }
+
+    // 2. Old-grouping tie-break penalty + exact liveBytes & 256 MiB cap safety:
+    //    `rSparseHot` (20% live, hotFreq=12 -> score 23.75%) MUST still sort
+    //    first (no leak); `rCold` (58% live, hotFreq=0 -> score 58.0%) MUST
+    //    sort ahead of `rHot` (55% live, hotFreq=12 -> score 65.3%) so
+    //    tight-budget Old GC evacuates cold regions before hot-mutating caches.
+    {
+        HelixRegion regs[3];
+        memset(regs, 0, sizeof(regs));
+        const size_t regSz = (size_t)256U << 10;
+        const size_t liveVals[3] = {
+            (regSz * 55U) / 100U, // id 0: rHot (55% live, hotFreq=12 -> 65.3%)
+            (regSz * 58U) / 100U, // id 1: rCold (58% live, hotFreq=0 -> 58.0%)
+            (regSz * 20U) / 100U  // id 2: rSparseHot (20% live, hotFreq=12 ->
+                                  //       23.75%)
+        };
+        for (uint32_t i = 0U; i < 3U; i++) {
+            regs[i].id = i;
+            regs[i].humongousSpan = 1U;
+            atomic_init(&regs[i].state, (int)HELIX_REGION_OLD);
+            atomic_init(&regs[i].groupId, (int8_t)-1);
+            atomic_init(&regs[i].liveBytes, liveVals[i]);
+            atomic_init(&regs[i].tams, (uintptr_t)0x100000ULL);
+            atomic_init(&regs[i].top, (uintptr_t)0x100000ULL);
+            atomic_init(&regs[i].permanentPinCount, 0U);
+            atomic_init(&regs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
+            atomic_init(&regs[i].regionFlags, HELIX_REGION_FLAG_NONE);
+        }
+        HelixFreqSketch hotSk;
+        HelixFreqSketch_Init(&hotSk, 0U);
+        for (uint32_t n = 0U; n < 12U; n++) {
+            HelixFreqSketch_Increment(&hotSk, 0U);
+            HelixFreqSketch_Increment(&hotSk, 2U);
+        }
+        assert(HelixFreqSketch_Frequency(&hotSk, 0U) == 12U);
+        assert(HelixFreqSketch_Frequency(&hotSk, 1U) == 0U);
+        assert(HelixFreqSketch_Frequency(&hotSk, 2U) == 12U);
+
+        // With freeRegionCount=1 (enough for 20%+58%=78% <= 100%, NOT 133%),
+        // maxGroups=1 must select rSparseHot (2) and rCold (1) and defer
+        // rHot (0), recording EXACT true liveBytes.
+        HelixGroupingInput gIn = {
+            .regions = regs,
+            .regionCount = 3U,
+            .regionSize = regSz,
+            .freeRegionCount = 1U,
+            .promotionRateBytesPerSec = 0.0,
+            .estimatedGcTimeSec = 0.0,
+            .liveThreshold = 0.85,
+            .youngRatio = 0.0,
+            .maxGroups = 1U,
+            .activeCopyRegionIds = NULL,
+            .activeCopyRegionCount = 0U,
+            .hotMutationSketch = &hotSk,
+        };
+        HelixGroupPlan plan;
+        HelixGroupPlan_Init(&plan);
+        HelixGrouping_ConstructGroups(&gIn, &plan);
+        assert(plan.groupCount == 1U);
+        assert(plan.groups[0].count == 2U);
+        assert(plan.groups[0].regionIds[0] == 2U);
+        assert(plan.groups[0].regionIds[1] == 1U);
+        assert(plan.groups[0].totalLiveBytes == liveVals[2] + liveVals[1]);
+        assert(atomic_load_explicit(&regs[0].groupId, memory_order_relaxed) ==
+               -1);
+        assert(atomic_load_explicit(&regs[1].groupId, memory_order_relaxed) ==
+               0);
+        assert(atomic_load_explicit(&regs[2].groupId, memory_order_relaxed) ==
+               0);
+
+        // Control: with hotMutationSketch == NULL, rHot (55%) sorts ahead of
+        // rCold (58%) as before (20% + 55% = 75% <= 100%).
+        gIn.hotMutationSketch = NULL;
+        HelixGrouping_ConstructGroups(&gIn, &plan);
+        assert(plan.groupCount == 1U);
+        assert(plan.groups[0].count == 2U);
+        assert(plan.groups[0].regionIds[0] == 2U);
+        assert(plan.groups[0].regionIds[1] == 0U);
+
+        // Genuine >= 2 GiB (6 x 512 MiB = 3 GiB) 256 MiB per-group cap check
+        // with active `hotMutationSketch`: every group MUST obey
+        // `totalLiveBytes <= HELIX_OLD_GROUP_MAX_LIVE_BYTES` (256 MiB).
+        HelixRegion bigRegs[6];
+        memset(bigRegs, 0, sizeof(bigRegs));
+        const size_t bigRegSz = (size_t)512U << 20;
+        const size_t bigLive = (size_t)160U << 20; // 2 * 160 MiB = 320 > 256
+        for (uint32_t i = 0U; i < 6U; i++) {
+            bigRegs[i].id = i;
+            bigRegs[i].humongousSpan = 1U;
+            atomic_init(&bigRegs[i].state, (int)HELIX_REGION_OLD);
+            atomic_init(&bigRegs[i].groupId, (int8_t)-1);
+            atomic_init(&bigRegs[i].liveBytes, bigLive);
+            atomic_init(&bigRegs[i].tams, (uintptr_t)0x100000ULL);
+            atomic_init(&bigRegs[i].top, (uintptr_t)0x100000ULL);
+            atomic_init(&bigRegs[i].permanentPinCount, 0U);
+            atomic_init(&bigRegs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
+            atomic_init(&bigRegs[i].regionFlags, HELIX_REGION_FLAG_NONE);
+        }
+        HelixGroupingInput bigIn = {
+            .regions = bigRegs,
+            .regionCount = 6U,
+            .regionSize = bigRegSz,
+            .freeRegionCount = 4U,
+            .promotionRateBytesPerSec = 0.0,
+            .estimatedGcTimeSec = 0.0,
+            .liveThreshold = 0.85,
+            .youngRatio = 0.0,
+            .maxGroups = 4U,
+            .activeCopyRegionIds = NULL,
+            .activeCopyRegionCount = 0U,
+            .hotMutationSketch = &hotSk,
+        };
+        HelixGrouping_ConstructGroups(&bigIn, &plan);
+        assert(plan.groupCount == 4U);
+        for (uint32_t g = 0U; g < plan.groupCount; g++) {
+            assert(plan.groups[g].totalLiveBytes <=
+                   HELIX_OLD_GROUP_MAX_LIVE_BYTES);
+            assert(plan.groups[g].count == 1U);
+        }
+        HelixGroupPlan_Destroy(&plan);
+    }
+
+    // 3. Live `decayChurnSketch` protection vs cold burst decay & eventual idle
+    //    release (runs on platforms whose backing store supports page release).
+    if (helixHeap.backingStore == NULL ||
+        helixHeap.backingStore->supportsPageRelease) {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        bool savedBlocked = atomic_exchange_explicit(
+            &helixHeap.youngGcBlocked, false, memory_order_seq_cst);
+        uint32_t committed = HelixHeap_CommittedRegions(&helixHeap);
+        // Allocate enough regions to exceed `warmFloor` by >= 4 DIRTY free
+        // regions so both a cold burst region and a hot working-set region sit
+        // past `warmFloor`.
+        uint32_t ids[64];
+        uint32_t count = 0U;
+        while (count < 64U && count < committed) {
+            HelixRegion *r =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_OLD, 0U, false);
+            if (r == NULL) {
+                break;
+            }
+            uintptr_t b = HelixRegion_Base(helixHeap.heapBase,
+                                           helixHeap.regionShift, r->id);
+            memset((void *)b, 0x5A, 4096U);
+            atomic_store_explicit(&r->top, b + 4096U, memory_order_release);
+            atomic_store_explicit(&r->dirtyLimit, b + 4096U,
+                                  memory_order_release);
+            ids[count++] = r->id;
+        }
+        assert(count >= 4U);
+        // Sort ascending so the highest 2 IDs are guaranteed above `warmFloor`.
+        for (uint32_t i = 1U; i < count; i++) {
+            uint32_t key = ids[i];
+            uint32_t j = i;
+            while (j > 0U && ids[j - 1U] > key) {
+                ids[j] = ids[j - 1U];
+                j--;
+            }
+            ids[j] = key;
+        }
+        uint32_t coldId = ids[count - 1U];
+        uint32_t hotId = ids[count - 2U];
+
+        mutex_lock(&helixHeap.regionLock);
+        HelixFreqSketch_Reset(&helixHeap.decayChurnSketch);
+        for (uint32_t n = 0U; n < 10U; n++) {
+            HelixFreqSketch_Increment(&helixHeap.decayChurnSketch, hotId);
+        }
+        mutex_unlock(&helixHeap.regionLock);
+        for (uint32_t i = 0U; i < count; i++) {
+            HelixHeap_FreeRegion(&helixHeap, ids[i]);
+            assert(helixHeap.regions[ids[i]].decayState ==
+                   HELIX_REGION_DECAY_DIRTY);
+        }
+        uint64_t skipsBefore = atomic_load_explicit(
+            &helixHeap.decaySketchProtectedSkips, memory_order_relaxed);
+        // After 2 non-aggressive ticks, `coldId` (freq=0) decays immediately,
+        // while `hotId` (freq=10 -> requiredIdle=8) stays DIRTY & warm!
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+        assert(helixHeap.regions[coldId].decayState !=
+               HELIX_REGION_DECAY_DIRTY);
+        assert(helixHeap.regions[hotId].decayState == HELIX_REGION_DECAY_DIRTY);
+        assert(atomic_load_explicit(&helixHeap.decaySketchProtectedSkips,
+                                    memory_order_relaxed) > skipsBefore);
+        // After 6 more non-aggressive ticks (total 8 idle ticks), `hotId`
+        // decays cleanly so RSS never leaks on sustained idle.
+        for (int tick = 0; tick < 6; tick++) {
+            HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+        }
+        assert(helixHeap.regions[hotId].decayState != HELIX_REGION_DECAY_DIRTY);
+
+        // Positive aggressive-decay control: even with freq == 10, an
+        // aggressive decay tick (`aggressive == true`, e.g., Old/Full/Periodic
+        // GC) immediately cools `hotId` in 1 call (zero RSS return blockage).
+        _Static_assert(sizeof(*helixHeap.freeHotBitmap) == sizeof(uint64_t) &&
+                           sizeof(*helixHeap.freeColdBitmap) ==
+                               sizeof(uint64_t),
+                       "freeHotBitmap/freeColdBitmap use 64-bit words on all "
+                       "32-bit and 64-bit targets");
+        mutex_lock(&helixHeap.regionLock);
+        HelixRegion *hotR = &helixHeap.regions[hotId];
+        uintptr_t hotBase =
+            HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, hotId);
+        uint32_t hw = hotId >> 6;
+        uint64_t hb = 1ULL << (hotId & 63U);
+        hotR->decayState = HELIX_REGION_DECAY_DIRTY;
+        hotR->idleCycles = 0U;
+        atomic_store_explicit(&hotR->dirtyLimit, hotBase + 4096U,
+                              memory_order_release);
+        helixHeap.freeColdBitmap[hw] &= ~hb;
+        helixHeap.freeHotBitmap[hw] |= hb;
+        mutex_unlock(&helixHeap.regionLock);
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+        assert(helixHeap.regions[hotId].decayState != HELIX_REGION_DECAY_DIRTY);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, savedBlocked,
+                              memory_order_seq_cst);
+    }
+
+    // 4. Live Old GC Phase 2 dirty-card sampling into `oldCardHotSketch`
+    //    (owned by `gcCycleLock`; test runs quiescently outside Old GC) with
+    //    both a clean-heap negative control (`Size == 0`) and a dirty-card
+    //    positive assertion (`Size >= 1 && Frequency >= 1`).
+    {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        static _Atomic(uintptr_t) sT71OldRoot = 0;
+        scalanative_GC_add_roots(&sT71OldRoot, &sT71OldRoot + 1);
+        TestNode *parent = allocNode(71001ULL);
+        helixStoreRef(&sT71OldRoot, parent);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectYoung(&helixHeap, true);
+        parent = (TestNode *)helixLoadRef(&sT71OldRoot);
+        assert(parent != NULL);
+        uint32_t oldRegId =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)parent);
+        assert(atomic_load_explicit(&helixHeap.regions[oldRegId].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        // Clear any tenure-time cards on `oldRegId` (`parent->next == NULL`,
+        // zero outgoing refs) so the clean negative control has 0 dirty cards.
+        {
+            uint32_t cShift = helixHeap.regionShift - HELIX_CARD_SHIFT;
+            size_t cStart = (size_t)oldRegId << cShift;
+            size_t cCount = (size_t)1U << cShift;
+            memset(&helixHeap.cardTable[cStart], 0, cCount);
+            if (helixHeap.oldDeltaCards != NULL) {
+                memset(&helixHeap.oldDeltaCards[cStart], 0, cCount);
+            }
+        }
+        // Negative control: with clean cards in `oldRegId`, Phase 2 sampling
+        // records `Frequency(oldRegId) == 0U` and establishes the exact
+        // baseline `cleanSize` across any pinned residual Old regions.
+        mutex_lock(&helixHeap.gcCycleLock);
+        HelixFreqSketch_Reset(&helixHeap.oldCardHotSketch);
+        mutex_unlock(&helixHeap.gcCycleLock);
+        HelixCollector_CollectOld(&helixHeap, true);
+        uint32_t cleanSize = HelixFreqSketch_Size(&helixHeap.oldCardHotSketch);
+        assert(HelixFreqSketch_Frequency(&helixHeap.oldCardHotSketch,
+                                         oldRegId) == 0U);
+        parent = (TestNode *)helixLoadRef(&sT71OldRoot);
+        assert(parent != NULL);
+        oldRegId = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)parent);
+        assert(atomic_load_explicit(&helixHeap.regions[oldRegId].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        // Positive test: reset sketch, dirty parent's Old card via the real
+        // card barrier before Old GC -> Phase 2 MUST increment
+        // `oldCardHotSketch` by +1 over `cleanSize` with `Frequency >= 1U`.
+        mutex_lock(&helixHeap.gcCycleLock);
+        HelixFreqSketch_Reset(&helixHeap.oldCardHotSketch);
+        mutex_unlock(&helixHeap.gcCycleLock);
+        TestNode *youngChild = allocNode(71002ULL);
+        helixStoreRef(&parent->next, youngChild);
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&parent->next,
+                                    sizeof(parent->next));
+        HelixCollector_CollectOld(&helixHeap, true);
+        assert(HelixFreqSketch_Size(&helixHeap.oldCardHotSketch) >=
+               cleanSize + 1U);
+        assert(HelixFreqSketch_Frequency(&helixHeap.oldCardHotSketch,
+                                         oldRegId) >= 1U);
+        atomic_store_explicit(&sT71OldRoot, 0, memory_order_release);
+        scalanative_GC_remove_roots(&sT71OldRoot, &sT71OldRoot + 1);
+        scrubStackFrame();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 71] PASS (SIMD HelixFreqSketch/64 aging, hot-Old grouping "
+           "tie-break + 256MiB safety, decay working-set protection & idle "
+           "release, live Old dirty-card sampling OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -20088,6 +20431,7 @@ int main(void) {
     test_boxed_interior_pointers_keep_young_medium_humongous_alive();
     test_workqueue_lockfree_mpsc_and_free_cache();
     test_wave_c3_striped_pinned_pool_and_probe_rehash();
+    test_wave_c5_simd_freq_sketch_decay_and_grouping();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

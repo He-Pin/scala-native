@@ -142,6 +142,18 @@ int main(void) {
     superIn.maxGroups = 2U;
     superIn.activeCopyRegionIds = NULL;
     superIn.activeCopyRegionCount = 0U;
+    HelixFreqSketch superSketch;
+    HelixFreqSketch_Init(&superSketch, 0U);
+    uint32_t superHotIdx = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(superHotIdx <= 4U);
+#else
+    superHotIdx = 0U;
+#endif
+    for (uint32_t h = 0U; h < 4U; h++) {
+        HelixFreqSketch_Increment(&superSketch, superHotIdx);
+    }
+    superIn.hotMutationSketch = &superSketch;
 
     HelixGroupPlan superPlan;
     HelixGroupPlan_Init(&superPlan);
@@ -213,6 +225,25 @@ int main(void) {
     input.maxGroups = CBMC_MAX_GROUPS;
     input.activeCopyRegionIds = NULL;
     input.activeCopyRegionCount = 0U;
+    HelixFreqSketch hotSketch;
+    HelixFreqSketch_Init(&hotSketch, 0U);
+    uint32_t useHotSketch = nondet_uint32();
+    uint32_t hotRegionId = nondet_uint32();
+#ifdef __CPROVER__
+    __CPROVER_assume(useHotSketch <= 1U);
+    __CPROVER_assume(hotRegionId < CBMC_REGIONS);
+#else
+    useHotSketch = 1U;
+    hotRegionId = 0U;
+#endif
+    if (useHotSketch != 0U) {
+        for (uint32_t h = 0U; h < 5U; h++) {
+            HelixFreqSketch_Increment(&hotSketch, hotRegionId);
+        }
+        input.hotMutationSketch = &hotSketch;
+    } else {
+        input.hotMutationSketch = NULL;
+    }
 
     HelixGroupPlan plan;
     HelixGroupPlan_Init(&plan);
@@ -278,6 +309,62 @@ int main(void) {
     }
 
     HelixGroupPlan_Destroy(&plan);
+
+    // Non-vacuous hot-mutation tie-break proof: with two equal-liveBytes Old
+    // regions (id 0 hot freq >= 4, id 1 cold freq == 0) and tight 1-region /
+    // 1-group budget where only one fits, `hotMutationSketch != NULL` MUST
+    // strictly select cold region 1 ahead of hot region 0 (whereas NULL selects
+    // lower-ID region 0 first).
+    {
+        HelixRegion tieRegs[2];
+        const size_t tieRegSize = (size_t)256U << 10;
+        const size_t tieLive = (size_t)160U << 10; // 62.5% each -> only 1 fits
+        for (uint32_t i = 0U; i < 2U; i++) {
+            tieRegs[i].id = i;
+            tieRegs[i].humongousSpan = 1U;
+            atomic_init(&tieRegs[i].regionFlags, HELIX_REGION_FLAG_NONE);
+            atomic_init(&tieRegs[i].state, (int)HELIX_REGION_OLD);
+            atomic_init(&tieRegs[i].permanentPinCount, 0U);
+            atomic_init(&tieRegs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
+            atomic_init(&tieRegs[i].groupId, (int8_t)-1);
+            atomic_init(&tieRegs[i].tams, (uintptr_t)0x100000ULL);
+            atomic_init(&tieRegs[i].top, (uintptr_t)0x100000ULL);
+            atomic_init(&tieRegs[i].liveBytes, tieLive);
+        }
+        HelixFreqSketch tieSketch;
+        HelixFreqSketch_Init(&tieSketch, 0U);
+        for (uint32_t h = 0U; h < 4U; h++) {
+            HelixFreqSketch_Increment(&tieSketch, 0U);
+        }
+        HelixGroupingInput tieIn;
+        tieIn.regions = tieRegs;
+        tieIn.regionCount = 2U;
+        tieIn.regionSize = tieRegSize;
+        tieIn.freeRegionCount = 1U;
+        tieIn.promotionRateBytesPerSec = 0.0;
+        tieIn.estimatedGcTimeSec = 0.0;
+        tieIn.youngRatio = 0.0;
+        tieIn.liveThreshold = 0.85;
+        tieIn.maxGroups = 1U;
+        tieIn.activeCopyRegionIds = NULL;
+        tieIn.activeCopyRegionCount = 0U;
+        tieIn.hotMutationSketch = &tieSketch;
+
+        HelixGroupPlan tiePlan;
+        HelixGroupPlan_Init(&tiePlan);
+        HelixGrouping_ConstructGroups(&tieIn, &tiePlan);
+        assert(tiePlan.groupCount == 1U);
+        assert(tiePlan.groups[0].count == 1U);
+        assert(tiePlan.groups[0].regionIds[0] == 1U);
+        assert(tiePlan.groups[0].totalLiveBytes == tieLive);
+
+        tieIn.hotMutationSketch = NULL;
+        HelixGrouping_ConstructGroups(&tieIn, &tiePlan);
+        assert(tiePlan.groupCount == 1U);
+        assert(tiePlan.groups[0].count == 1U);
+        assert(tiePlan.groups[0].regionIds[0] == 0U);
+        HelixGroupPlan_Destroy(&tiePlan);
+    }
     return 0;
 #endif
 }

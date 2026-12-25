@@ -1424,6 +1424,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->coRunYoungDuringOldMarkCount, 0);
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
     atomic_init(&heap->coalescedDecaySyscallsSaved, 0ULL);
+    atomic_init(&heap->decaySketchProtectedSkips, 0ULL);
+    HelixFreqSketch_Init(&heap->decayChurnSketch, 0U);
+    HelixFreqSketch_Init(&heap->oldCardHotSketch, 0U);
     atomic_init(&heap->mediumSuperRegionAllocs, 0ULL);
     atomic_init(&heap->mediumSuperRegionsOpened, 0ULL);
     atomic_init(&heap->mediumSuperFallbackHumongous, 0ULL);
@@ -1699,6 +1702,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->decaySketchProtectedSkips, 0ULL,
+                          memory_order_relaxed);
+    HelixFreqSketch_Reset(&heap->decayChurnSketch);
+    HelixFreqSketch_Reset(&heap->oldCardHotSketch);
     HelixCompressedRefs_Shutdown(heap);
 
     // Unmap all reserved heap & metadata slices cleanly in reverse order via
@@ -2051,6 +2058,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->recycledGapHint, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->decaySketchProtectedSkips, 0ULL,
+                          memory_order_relaxed);
+    HelixFreqSketch_Reset(&heap->decayChurnSketch);
+    HelixFreqSketch_Reset(&heap->oldCardHotSketch);
 
     // Defensively release any quarantined regions (zero-malloc) before
     // resuming the forked child so no PROT_NONE/RECLAIMING region is leaked.
@@ -2416,6 +2427,7 @@ retry_alloc_region:
         return NULL;
     }
     HelixRegion *r = &heap->regions[id];
+    HelixFreqSketch_Increment(&heap->decayChurnSketch, id);
     uint8_t prevDecay = r->decayState;
     r->decayState = HELIX_REGION_DECAY_DIRTY;
     atomic_fetch_sub_explicit(&heap->freeRegionCount, 1, memory_order_relaxed);
@@ -2987,6 +2999,8 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
             bool anyMuzzy = false;
             for (uint32_t k = 0U; k < span; k++) {
                 HelixRegion *r = &heap->regions[runStart + k];
+                HelixFreqSketch_Increment(&heap->decayChurnSketch,
+                                          runStart + k);
                 if (r->decayState == HELIX_REGION_DECAY_MUZZY) {
                     anyMuzzy = true;
                 }
