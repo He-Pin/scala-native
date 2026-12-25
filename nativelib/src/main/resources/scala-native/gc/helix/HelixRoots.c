@@ -175,7 +175,8 @@ static void helixRootsBDDump(void) {
     fflush(stderr);
 }
 
-static inline bool helixRootsBDEnabled(void) {
+// Used only in SCALANATIVE_HELIX_STATEPOINT builds.
+__attribute__((unused)) static inline bool helixRootsBDEnabled(void) {
     int8_t e = g_rootsBD.enabled;
     if (UNLIKELY(e < 0)) {
         const char *env = getenv("GC_HELIX_YOUNG_BREAKDOWN");
@@ -206,7 +207,8 @@ typedef struct {
 static HelixFbProf g_fbProf = {.enabled = -1};
 static int g_fbMode = 0; // 0=none, 1=fb, 2=custom
 
-static void fbRecordAddr(uintptr_t *addrs, uint64_t *cnts, uintptr_t a) {
+// Used only in SCALANATIVE_HELIX_STATEPOINT builds.
+__attribute__((unused)) static void fbRecordAddr(uintptr_t *addrs, uint64_t *cnts, uintptr_t a) {
     if (a == 0) return;
     for (int i = 0; i < 8; i++) {
         if (addrs[i] == a) { cnts[i]++; return; }
@@ -241,7 +243,8 @@ static void helixFbProfDump(void) {
     fflush(stderr);
 }
 
-static inline bool helixFbProfEnabled(void) {
+// Used only in SCALANATIVE_HELIX_STATEPOINT builds.
+__attribute__((unused)) static inline bool helixFbProfEnabled(void) {
     int8_t e = g_fbProf.enabled;
     if (UNLIKELY(e < 0)) {
         const char *env = getenv("GC_HELIX_FALLBACK_PROFILE");
