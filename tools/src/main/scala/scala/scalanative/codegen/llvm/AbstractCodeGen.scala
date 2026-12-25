@@ -3028,9 +3028,12 @@ private[codegen] abstract class AbstractCodeGen(
           args.size == 1,
           s"scalanative_GC_helix_pin_ref_reg expects 1 argument, got ${args.size}"
         )
+        // The pin takes a plain `ptr`. Under statepoints its argument can be a
+        // managed pointer (`ptr addrspace(1)`), as when an atomic reference
+        // store is lowered in place, so cast it like any other call argument.
         helix.emitPinRefReg(
           functionBuilder,
-          value(args.head),
+          castAddrSpaceIfNeeded(value(args.head), types.ptr),
           result(),
           gcLeaf = helixLegacyStatepointEnabled,
           nonNull = pointee == HelixBarriers.GCHelixPinRefRegNonNull
