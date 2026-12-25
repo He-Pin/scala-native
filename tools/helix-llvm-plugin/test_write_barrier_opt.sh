@@ -515,4 +515,91 @@ if grep -q 'cc_applied=' "$TMP_DIR/stats_x86.txt"; then
 fi
 echo "PASS: optimizer stats counters"
 
+# Positive + negative tests for GCHelixPinRefReg inline asm in write barriers.
+cat > "$TMP_DIR/wb_pin.ll" << 'IR'
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+declare ptr addrspace(1) @scalanative_GC_alloc_small(ptr, i64)
+declare void @scalanative_GC_helix_satb_fast(ptr)
+declare void @scalanative_GC_helix_card_fast(ptr)
+@g_escape = external global ptr
+
+define void @card_fast_null_through_pin_pos(ptr %slot) {
+entry:
+  %p = call ptr asm sideeffect "", "=r,0"(ptr %slot) #10
+  store ptr addrspace(1) null, ptr %slot, align 8
+  %p2 = call ptr asm sideeffect "", "=r,0"(ptr %p) #10
+  call void @scalanative_GC_helix_card_fast(ptr %p2)
+  ret void
+}
+
+define void @card_fast_null_real_asm_neg(ptr %slot) {
+entry:
+  store ptr addrspace(1) null, ptr %slot, align 8
+  %p = call ptr asm sideeffect "nop", "=r,0"(ptr %slot) #10
+  call void @scalanative_GC_helix_card_fast(ptr %p)
+  ret void
+}
+
+define void @satb_fresh_escaped_via_pin_neg(ptr %rtti) {
+entry:
+  %obj = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr %rtti, i64 32), !helix.non_pinned_alloc !0
+  %obj0 = addrspacecast ptr addrspace(1) %obj to ptr
+  %p = call ptr asm sideeffect "", "=r,0"(ptr %obj0) #10
+  store ptr %p, ptr @g_escape, align 8
+  %slot = getelementptr i8, ptr %obj0, i64 16
+  call void @scalanative_GC_helix_satb_fast(ptr %slot)
+  store ptr addrspace(1) null, ptr %slot, align 8
+  ret void
+}
+
+define void @satb_fresh_cmpxchg_on_pin_neg(ptr %rtti) {
+entry:
+  %obj = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr %rtti, i64 32), !helix.non_pinned_alloc !0
+  %obj0 = addrspacecast ptr addrspace(1) %obj to ptr
+  %slot = getelementptr i8, ptr %obj0, i64 16
+  %pinned_slot = call ptr asm sideeffect "", "=r,0"(ptr %slot) #10
+  call void @scalanative_GC_helix_satb_fast(ptr %slot)
+  %cx = cmpxchg ptr %pinned_slot, i64 0, i64 1 seq_cst seq_cst
+  ret void
+}
+
+define void @satb_fresh_rmw_on_pin_neg(ptr %rtti) {
+entry:
+  %obj = call ptr addrspace(1) @scalanative_GC_alloc_small(ptr %rtti, i64 32), !helix.non_pinned_alloc !0
+  %obj0 = addrspacecast ptr addrspace(1) %obj to ptr
+  %pinned_obj = call ptr asm sideeffect "", "=r,0"(ptr %obj0) #10
+  %slot = getelementptr i8, ptr %obj0, i64 16
+  call void @scalanative_GC_helix_satb_fast(ptr %slot)
+  %pinned_slot = getelementptr i8, ptr %pinned_obj, i64 16
+  %rmw = atomicrmw xchg ptr %pinned_slot, i64 1 seq_cst
+  ret void
+}
+
+attributes #10 = { nounwind memory(inaccessiblemem: readwrite) "gc-leaf-function" }
+!0 = !{}
+IR
+
+HELIX_OPTIMIZER_STATS=1 HELIX_OPTIMIZER_VERIFY=1 "$OPT"   -load-pass-plugin="$PLUGIN"   -passes='default<O0>'   -S "$TMP_DIR/wb_pin.ll" -o "$TMP_DIR/wb_pin_out.ll" 2> "$TMP_DIR/wb_pin_stats.txt"
+cat "$TMP_DIR/wb_pin_stats.txt"
+grep -q 'VERIFY FAIL' "$TMP_DIR/wb_pin_stats.txt" && { echo "FAIL: wb_pin verifier error" >&2; exit 1; }
+
+CARD_POS=$(awk '/^define void @card_fast_null_through_pin_pos\(/,/^}/' "$TMP_DIR/wb_pin_out.ll" | grep -c 'call void @scalanative_GC_helix_card_fast' || true)
+[ "$CARD_POS" -eq 0 ] || { echo "FAIL: expected card_fast_null_through_pin_pos to elide card_fast, got $CARD_POS" >&2; exit 1; }
+
+CARD_NEG=$(awk '/^define void @card_fast_null_real_asm_neg\(/,/^}/' "$TMP_DIR/wb_pin_out.ll" | grep -c 'call void @scalanative_GC_helix_card_fast' || true)
+[ "$CARD_NEG" -eq 1 ] || { echo "FAIL: expected card_fast_null_real_asm_neg to keep card_fast, got $CARD_NEG" >&2; exit 1; }
+
+SATB_ESC=$(awk '/^define void @satb_fresh_escaped_via_pin_neg\(/,/^}/' "$TMP_DIR/wb_pin_out.ll" | grep -c 'call void @scalanative_GC_helix_satb_fast' || true)
+[ "$SATB_ESC" -eq 1 ] || { echo "FAIL: expected satb_fresh_escaped_via_pin_neg to keep satb_fast, got $SATB_ESC" >&2; exit 1; }
+echo "PASS: write-barrier noop pin asm positive/negative tests"
+
+SATB_CX=$(awk '/^define void @satb_fresh_cmpxchg_on_pin_neg\(/,/^}/' "$TMP_DIR/wb_pin_out.ll" | grep -c 'call void @scalanative_GC_helix_satb_fast' || true)
+[ "$SATB_CX" -eq 1 ] || { echo "FAIL: expected satb_fresh_cmpxchg_on_pin_neg to keep satb_fast, got $SATB_CX" >&2; exit 1; }
+
+SATB_RMW=$(awk '/^define void @satb_fresh_rmw_on_pin_neg\(/,/^}/' "$TMP_DIR/wb_pin_out.ll" | grep -c 'call void @scalanative_GC_helix_satb_fast' || true)
+[ "$SATB_RMW" -eq 1 ] || { echo "FAIL: expected satb_fresh_rmw_on_pin_neg to keep satb_fast, got $SATB_RMW" >&2; exit 1; }
+echo "PASS: P1 atomic cmpxchg/rmw on pin-wrapped slot keeps satb_fast"
+
 echo "ALL PASS"

@@ -96,6 +96,7 @@ static bool verifyEnabled() {
 struct OptStats {
   unsigned FunctionsVisited = 0;
   unsigned StateLoadsSeen = 0;
+  // Counts erased load instances replaced by a hoisted load (matching Phase 1).
   unsigned StateLoadsHoisted = 0;
   unsigned StateLoadsCSEd = 0;
   unsigned StateLoadsCSEdMerge = 0;
@@ -362,6 +363,97 @@ static bool sameBaseObject(const Value *A, const Value *B) {
   return stripToBaseObject(A) == stripToBaseObject(B);
 }
 
+// Return true if CB is Helix's zero-instruction register-pinning inline asm
+// (`asm sideeffect "", "=r,0"(%x)` with `gc-leaf-function` and
+// `memory(inaccessiblemem: readwrite)`). Within a safepoint-free dominating
+// region it is an identity pass-through that cannot touch heap memory,
+// reference slots, or GC state.
+static bool isNoopPinRefRegAsm(const CallBase *CB) {
+  if (!CB) return false;
+  const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
+  if (!IA) return false;
+  if (!IA->getAsmString().empty() || IA->getConstraintString() != "=r,0" ||
+      IA->isAlignStack()) {
+    return false;
+  }
+  if (CB->hasOperandBundles() || !CB->doesNotThrow() || CB->isConvergent() ||
+      !CB->getType()->isPointerTy() || CB->arg_size() != 1 ||
+      CB->getType() != CB->getArgOperand(0)->getType()) {
+    return false;
+  }
+  return CB->hasFnAttr("gc-leaf-function") &&
+         CB->onlyAccessesInaccessibleMemory();
+}
+
+// Strip pointer casts, all-zero-index GEPs, and zero-instruction
+// `GCHelixPinRefReg` inline asm wrappers to normalize operands within a
+// safepoint-free region.
+static const Value *stripCastsZeroGEPsAndPin(const Value *V) {
+  SmallPtrSet<const Value *, 8> Visited;
+  while (V && Visited.insert(V).second) {
+    if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(V)) {
+      V = ASC->getPointerOperand();
+      continue;
+    }
+    if (const auto *BC = dyn_cast<BitCastOperator>(V)) {
+      V = BC->getOperand(0);
+      continue;
+    }
+    if (const auto *GEP = dyn_cast<GEPOperator>(V)) {
+      if (GEP->hasAllZeroIndices()) {
+        V = GEP->getPointerOperand();
+        continue;
+      }
+    }
+    if (const auto *CB = dyn_cast<CallBase>(V)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        V = CB->getArgOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  return V;
+}
+
+static Value *stripCastsZeroGEPsAndPin(Value *V) {
+  return const_cast<Value *>(
+      stripCastsZeroGEPsAndPin(static_cast<const Value *>(V)));
+}
+
+// Strip addrspacecast / bitcast / GEP and zero-instruction pin inline asm to
+// locate the underlying object base inside a safepoint-free region.
+static const Value *stripToBaseObjectWithPin(const Value *Ptr) {
+  SmallPtrSet<const Value *, 8> Visited;
+  while (Ptr && Visited.insert(Ptr).second) {
+    if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(Ptr)) {
+      Ptr = ASC->getPointerOperand();
+      continue;
+    }
+    if (const auto *BC = dyn_cast<BitCastOperator>(Ptr)) {
+      Ptr = BC->getOperand(0);
+      continue;
+    }
+    if (const auto *GEP = dyn_cast<GEPOperator>(Ptr)) {
+      Ptr = GEP->getPointerOperand();
+      continue;
+    }
+    if (const auto *CB = dyn_cast<CallBase>(Ptr)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        Ptr = CB->getArgOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  return Ptr;
+}
+
+static bool sameBaseObjectWithPin(const Value *A, const Value *B) {
+  if (!A || !B) return false;
+  return stripToBaseObjectWithPin(A) == stripToBaseObjectWithPin(B);
+}
+
 static bool isAtomicHelperName(StringRef Name) {
   return Name.starts_with("scalanative_atomic_") ||
          Name.starts_with("scalanative_GC_helix_atomic_");
@@ -540,13 +632,108 @@ static bool isEligibleStateLoad(const LoadInst *LI) {
   return !isSyncBoundaryLoad(LI);
 }
 
+// Fields 3..8 (`regionShift`, `heapBase`, `heapSize`, `heapDecodeBase`,
+// `staticDecodeBase`, `csetTable`) are initialized once during startup
+// (`HelixBarrier_Init` / `scalanative_GC_*init*`) before mutator threads run
+// and remain immutable thereafter. Bail out if this function directly writes
+// any of those fields, performs a non-constant-offset store to StateGV, uses
+// cmpxchg/atomicrmw or mem intrinsics targeting StateGV, or calls GC init.
+static bool isStateGVPointer(const Value *Ptr, const DataLayout & /*DL*/) {
+  if (!Ptr || !Ptr->getType()->isPointerTy()) return false;
+  SmallVector<const Value *, 16> Worklist;
+  SmallPtrSet<const Value *, 16> Visited;
+  Worklist.push_back(Ptr);
+  Visited.insert(Ptr);
+  unsigned Steps = 0;
+  constexpr unsigned kMaxNodes = 64;
+
+  while (!Worklist.empty()) {
+    if (Steps++ >= kMaxNodes) {
+      // Conservative bail-out if the pointer graph exceeds our bound.
+      return true;
+    }
+    const Value *Cur = Worklist.pop_back_val();
+    if (!Cur) continue;
+    if (const auto *GV = dyn_cast<GlobalVariable>(Cur)) {
+      if (GV->getName() == "scalanative_GC_helix_state") return true;
+      continue;
+    }
+    auto push = [&](const Value *V) {
+      if (V && !isa<ConstantPointerNull>(V) && Visited.insert(V).second) {
+        Worklist.push_back(V);
+      }
+    };
+    if (const auto *GA = dyn_cast<GlobalAlias>(Cur)) {
+      push(GA->getAliasee());
+    } else if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(Cur)) {
+      push(ASC->getPointerOperand());
+    } else if (const auto *BC = dyn_cast<BitCastOperator>(Cur)) {
+      push(BC->getOperand(0));
+    } else if (const auto *GEP = dyn_cast<GEPOperator>(Cur)) {
+      push(GEP->getPointerOperand());
+    } else if (const auto *CB = dyn_cast<CallBase>(Cur)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        push(CB->getArgOperand(0));
+      }
+    } else if (const auto *PN = dyn_cast<PHINode>(Cur)) {
+      for (const Value *In : PN->incoming_values()) {
+        push(In);
+      }
+    } else if (const auto *Sel = dyn_cast<SelectInst>(Cur)) {
+      push(Sel->getTrueValue());
+      push(Sel->getFalseValue());
+    } else if (const auto *FI = dyn_cast<FreezeInst>(Cur)) {
+      push(FI->getOperand(0));
+    } else if (const auto *ITP = dyn_cast<IntToPtrInst>(Cur)) {
+      push(ITP->getOperand(0));
+    } else if (const auto *PTI = dyn_cast<PtrToIntOperator>(Cur)) {
+      push(PTI->getPointerOperand());
+    }
+  }
+  return false;
+}
+
 static bool funcMayWriteImmutableState(const Function &F,
                                        const DataLayout &DL) {
+  const GlobalVariable *StateGV =
+      F.getParent()->getGlobalVariable("scalanative_GC_helix_state");
+  const uint64_t ImmStart = getHelixStateFieldByteOffset(3, StateGV, DL);
+  auto mayWriteImmPtr = [&](const Value *Ptr, Type *WrittenTy) -> bool {
+    int Field = getHelixStateField(Ptr, DL);
+    if (isImmutableHelixStateField(Field)) return true;
+    if (Field >= 0 && Field <= 2) {
+      TypeSize StoreSize = DL.getTypeStoreSize(WrittenTy);
+      if (StoreSize.isScalable()) return true;
+      uint64_t WriteStart = getHelixStateFieldByteOffset(Field, StateGV, DL);
+      uint64_t WriteBytes = StoreSize.getFixedValue();
+      if (WriteStart < ImmStart && WriteBytes > ImmStart - WriteStart) {
+        return true;
+      }
+      return false;
+    }
+    if (Field >= 9) return false;
+    // Unknown / non-constant offset or select/phi/alias into StateGV.
+    return isStateGVPointer(Ptr, DL);
+  };
   for (const BasicBlock &BB : F) {
     for (const Instruction &I : BB) {
       if (const auto *SI = dyn_cast<StoreInst>(&I)) {
-        int Field = getHelixStateField(SI->getPointerOperand(), DL);
-        if (isImmutableHelixStateField(Field)) return true;
+        if (mayWriteImmPtr(SI->getPointerOperand(),
+                           SI->getValueOperand()->getType())) {
+          return true;
+        }
+      } else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+        if (mayWriteImmPtr(CX->getPointerOperand(),
+                           CX->getNewValOperand()->getType())) {
+          return true;
+        }
+      } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+        if (mayWriteImmPtr(RMW->getPointerOperand(),
+                           RMW->getValOperand()->getType())) {
+          return true;
+        }
+      } else if (const auto *MI = dyn_cast<MemIntrinsic>(&I)) {
+        if (isStateGVPointer(MI->getRawDest(), DL)) return true;
       } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
         if (const Function *Callee = CB->getCalledFunction()) {
           StringRef Name = Callee->getName();
@@ -574,7 +761,7 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
   unsigned Hoisted = 0;
   unsigned CSEd = 0;
 
-  using KeyTy = std::tuple<int, Type *, unsigned>;
+  using KeyTy = std::tuple<int, Type *, unsigned, unsigned>;
   SmallPtrSet<LoadInst *, 16> SynthesizedLoads;
 
   // Phase 1: Hoist startup-immutable state loads (fields 3..8) out of loops
@@ -610,7 +797,8 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
       LoadInst *Ld = std::get<0>(Entry);
       BasicBlock *PH = std::get<1>(Entry);
       int Field = std::get<2>(Entry);
-      KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()));
+      KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()),
+                static_cast<unsigned>(Ld->getSyncScopeID()));
       auto PHKey = std::make_pair(PH, Key);
 
       LoadInst *HoistedLd = nullptr;
@@ -639,6 +827,103 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
       Ld->replaceAllUsesWith(HoistedLd);
       Ld->eraseFromParent();
       Hoisted++;
+    }
+  }
+
+  // Phase 1.5: Hoist duplicate startup-immutable state loads (fields 3..8)
+  // that live in non-dominating sibling blocks (e.g. if/else or switch arms)
+  // to their nearest common dominator (NCD). If the NCD already contains an
+  // eligible load for that key, skip insertion and let Phase 2 CSE reuse it.
+  if (AllowImmutableOpt && StateGV) {
+    DenseMap<KeyTy, SmallVector<std::pair<LoadInst *, int>, 4>> ImmByKey;
+    for (BasicBlock &BB : F) {
+      if (!DT.isReachableFromEntry(&BB)) continue;
+      for (Instruction &I : BB) {
+        auto *Ld = dyn_cast<LoadInst>(&I);
+        if (!Ld || !isEligibleStateLoad(Ld) || SynthesizedLoads.count(Ld)) {
+          continue;
+        }
+        int Field = getHelixStateField(Ld->getPointerOperand(), DL);
+        if (!isImmutableHelixStateField(Field)) continue;
+        KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()),
+                static_cast<unsigned>(Ld->getSyncScopeID()));
+        ImmByKey[Key].emplace_back(Ld, Field);
+      }
+    }
+
+    for (auto &KV : ImmByKey) {
+      const KeyTy &Key = KV.first;
+      auto &Loads = KV.second;
+      if (Loads.size() < 2) continue;
+
+      SyncScope::ID FirstScope = Loads[0].first->getSyncScopeID();
+
+      BasicBlock *NCD = Loads[0].first->getParent();
+      for (size_t i = 1; i < Loads.size() && NCD; ++i) {
+        NCD = DT.findNearestCommonDominator(NCD, Loads[i].first->getParent());
+      }
+      if (!NCD || isa<CatchSwitchInst>(NCD->getTerminator())) continue;
+
+      // If NCD already contains one of these loads, Phase 2 RPO CSE handles it.
+      bool NCDHasLoad = false;
+      for (auto &Entry : Loads) {
+        if (Entry.first->getParent() == NCD) {
+          NCDHasLoad = true;
+          break;
+        }
+      }
+      if (NCDHasLoad) continue;
+
+      // Check if we can also hoist further to an enclosing loop preheader.
+      if (Loop *L = LI.getLoopFor(NCD)) {
+        Loop *Outer = L;
+        BasicBlock *BestPH = nullptr;
+        while (Outer) {
+          BasicBlock *PH = Outer->getLoopPreheader();
+          if (PH && !isa<CatchSwitchInst>(PH->getTerminator())) {
+            BestPH = PH;
+            Outer = Outer->getParentLoop();
+          } else {
+            break;
+          }
+        }
+        if (BestPH) {
+          NCD = BestPH;
+        }
+      }
+
+      Align MinAlign = Loads[0].first->getAlign();
+      for (size_t i = 1; i < Loads.size(); ++i) {
+        MinAlign = std::min(MinAlign, Loads[i].first->getAlign());
+      }
+
+      int Field = std::get<0>(Key);
+      IRBuilder<> Builder(NCD->getTerminator());
+      uint64_t ByteOff = getHelixStateFieldByteOffset(Field, StateGV, DL);
+      Value *Ptr = StateGV;
+      if (ByteOff != 0) {
+        Ptr = Builder.CreateInBoundsGEP(Builder.getInt8Ty(), StateGV,
+                                        Builder.getInt64(ByteOff),
+                                        "helix.state.ptr");
+      }
+      LoadInst *HoistedLd =
+          Builder.CreateLoad(std::get<1>(Key), Ptr, Loads[0].first->getName());
+      HoistedLd->setAlignment(MinAlign);
+      if (Loads[0].first->isAtomic()) {
+        HoistedLd->setAtomic(Loads[0].first->getOrdering(), FirstScope);
+      }
+      // Do not attach !invariant.load / !range / !tbaa to speculatively
+      // hoisted Phase 1.5 loads because execution is not guaranteed on all
+      // paths out of NCD.
+      SynthesizedLoads.insert(HoistedLd);
+
+      for (auto &Entry : Loads) {
+        LoadInst *Ld = Entry.first;
+        Stats.StateLoadsSeen++;
+        Ld->replaceAllUsesWith(HoistedLd);
+        Ld->eraseFromParent();
+        Hoisted++;
+      }
     }
   }
 
@@ -715,6 +1000,9 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
 
     for (Instruction &I : *BB) {
       if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isNoopPinRefRegAsm(CB)) {
+          continue;
+        }
         if (isSafepointOrBarrier(I) ||
             (I.mayWriteToMemory() && !isStateReadOnlyBarrierCall(CB))) {
           MutCache.clear();
@@ -748,7 +1036,8 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
         }
         if (!isEligibleStateLoad(Ld)) continue;
 
-        KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()));
+        KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()),
+                static_cast<unsigned>(Ld->getSyncScopeID()));
         if (AllowImmutableOpt && isImmutableHelixStateField(Field)) {
           auto It = ImmCache.find(Key);
           if (It != ImmCache.end()) {
@@ -1006,15 +1295,18 @@ static bool mergeBlockHasAtomicOnSlot(const BasicBlock *MergeBB,
   for (const Instruction &I : *MergeBB) {
     if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
       if (CX->getPointerOperand() == Slot ||
-          sameBaseObject(CX->getPointerOperand(), Slot)) {
+          sameBaseObjectWithPin(CX->getPointerOperand(), Slot)) {
         return true;
       }
     } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
       if (RMW->getPointerOperand() == Slot ||
-          sameBaseObject(RMW->getPointerOperand(), Slot)) {
+          sameBaseObjectWithPin(RMW->getPointerOperand(), Slot)) {
         return true;
       }
     } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        continue;
+      }
       if (const Function *Callee = CB->getCalledFunction()) {
         if (isAtomicHelperName(Callee->getName())) {
           return true;
@@ -1110,6 +1402,10 @@ static bool valueMayDeriveFromBase(const Value *V, const Value *BaseObj) {
     } else if (const auto *BO = dyn_cast<BinaryOperator>(Cur)) {
       push(BO->getOperand(0));
       push(BO->getOperand(1));
+    } else if (const auto *CB = dyn_cast<CallBase>(Cur)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        push(CB->getArgOperand(0));
+      }
     }
   }
   // Conservative bail-out if the worklist hit its bound.
@@ -1129,15 +1425,18 @@ static bool blockAfterHasAtomicOnSlot(const BasicBlock *BB,
     const Instruction &I = *It;
     if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
       if (CX->getPointerOperand() == Slot ||
-          sameBaseObject(CX->getPointerOperand(), Slot)) {
+          sameBaseObjectWithPin(CX->getPointerOperand(), Slot)) {
         return true;
       }
     } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
       if (RMW->getPointerOperand() == Slot ||
-          sameBaseObject(RMW->getPointerOperand(), Slot)) {
+          sameBaseObjectWithPin(RMW->getPointerOperand(), Slot)) {
         return true;
       }
     } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        continue;
+      }
       if (const Function *Callee = CB->getCalledFunction()) {
         if (isAtomicHelperName(Callee->getName())) {
           return true;
@@ -1216,6 +1515,9 @@ static bool isFreshSafepointFree(const Instruction *AllocInst,
         return false;
       }
       if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isNoopPinRefRegAsm(CB)) {
+          continue;
+        }
         if (const Function *Callee = CB->getCalledFunction()) {
           if (isAtomicHelperName(Callee->getName())) {
             return false;
@@ -1316,7 +1618,7 @@ static bool matchCardMarkStore(const StoreInst *SI,
   }
   auto *PTI = dyn_cast<PtrToIntInst>(AddrVal);
   if (!PTI) return false;
-  OutSlot = PTI->getPointerOperand();
+  OutSlot = stripCastsZeroGEPsAndPin(PTI->getPointerOperand());
   return true;
 }
 
@@ -1354,6 +1656,9 @@ static bool isFreshZeroedSlotFrom(const Instruction *AllocInst,
         return false;
       }
       if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isNoopPinRefRegAsm(CB)) {
+          continue;
+        }
         if (const Function *Callee = CB->getCalledFunction()) {
           if (isAtomicHelperName(Callee->getName())) {
             Stats.SatbSkippedAtomic++;
@@ -1366,7 +1671,9 @@ static bool isFreshZeroedSlotFrom(const Instruction *AllocInst,
         return false;
       }
       if (const auto *SI = dyn_cast<StoreInst>(&I)) {
-        if (SI->getPointerOperand() == Slot) {
+        const Value *SPtrMut = stripCastsZeroGEPsAndPin(SI->getPointerOperand());
+        const Value *SlotMut = stripCastsZeroGEPsAndPin(Slot);
+        if (SPtrMut == SlotMut) {
           Stats.SatbSkippedPriorStore++;
           return false;
         }
@@ -1375,7 +1682,7 @@ static bool isFreshZeroedSlotFrom(const Instruction *AllocInst,
           return false;
         }
         const Value *SPtr = SI->getPointerOperand();
-        if (stripToBaseObject(SPtr) == BaseObj) {
+        if (stripToBaseObjectWithPin(SPtr) == BaseObj) {
           bool Disjoint = false;
           if (SPtr->getType()->isPointerTy() &&
               Slot->getType()->isPointerTy()) {
@@ -1512,7 +1819,7 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
       }
     }
 
-    const Value *BaseObj = stripToBaseObject(Slot);
+    const Value *BaseObj = stripToBaseObjectWithPin(Slot);
     bool Elide = false;
     bool IsNonHeap = false;
 
@@ -1600,11 +1907,11 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
         if (const Function *Callee = CI->getCalledFunction()) {
           if (isCardBarrierName(Callee->getName()) && CI->arg_size() >= 1) {
             Value *Slot = CI->getArgOperand(0);
-            const Value *BaseObj = stripToBaseObject(Slot);
+            const Value *BaseObj = stripToBaseObjectWithPin(Slot);
             bool Elided = false;
             if (LastNullStore &&
-                stripPureCastsAndZeroGEPs(Slot) ==
-                    stripPureCastsAndZeroGEPs(LastNullStore->getPointerOperand())) {
+                stripCastsZeroGEPsAndPin(Slot) ==
+                    stripCastsZeroGEPsAndPin(LastNullStore->getPointerOperand())) {
               DeadCardCalls.emplace_back(CI, CE_FastNull);
               Elided = true;
             } else if (isNonHeapTarget(BaseObj)) {
@@ -1625,6 +1932,11 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
         }
       }
 
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isNoopPinRefRegAsm(CB)) {
+          continue;
+        }
+      }
       if (isSafepointOrBarrier(I) || isa<AtomicCmpXchgInst>(&I) ||
           isa<AtomicRMWInst>(&I) ||
           (isa<CallBase>(&I) && I.mayWriteToMemory())) {
@@ -1640,10 +1952,10 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
         }
         Value *CardSlot = nullptr;
         if (matchCardMarkStore(SI, DL, CardSlot)) {
-          const Value *BaseObj = stripToBaseObject(CardSlot);
+          const Value *BaseObj = stripToBaseObjectWithPin(CardSlot);
           if (LastNullStore &&
-              stripPureCastsAndZeroGEPs(CardSlot) ==
-                  stripPureCastsAndZeroGEPs(LastNullStore->getPointerOperand())) {
+              stripCastsZeroGEPsAndPin(CardSlot) ==
+                  stripCastsZeroGEPsAndPin(LastNullStore->getPointerOperand())) {
             DeadCardStores.emplace_back(SI, CE_Null);
           } else if (isNonHeapTarget(BaseObj)) {
             DeadCardStores.emplace_back(SI, CE_NonHeap);
@@ -1685,57 +1997,6 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
   }
 
   return Changed;
-}
-
-// Return true if CB is Helix's zero-instruction register-pinning inline asm
-// (`asm sideeffect "", "=r,0"(%x)` with `gc-leaf-function` and
-// `memory(inaccessiblemem: readwrite)`). Within a safepoint-free dominating
-// region it is an identity pass-through that cannot touch heap memory,
-// reference slots, or GC state.
-static bool isNoopPinRefRegAsm(const CallBase *CB) {
-  if (!CB) return false;
-  const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
-  if (!IA) return false;
-  if (!IA->getAsmString().empty() || IA->getConstraintString() != "=r,0") {
-    return false;
-  }
-  if (CB->hasOperandBundles() || !CB->getType()->isPointerTy() ||
-      CB->arg_size() != 1 || CB->getType() != CB->getArgOperand(0)->getType()) {
-    return false;
-  }
-  return CB->hasFnAttr("gc-leaf-function") &&
-         CB->onlyAccessesInaccessibleMemory();
-}
-
-// Strip pointer casts, all-zero-index GEPs, and zero-instruction
-// `GCHelixPinRefReg` inline asm wrappers to normalize load-barrier operands
-// within a safepoint-free region.
-static Value *stripCastsZeroGEPsAndPin(Value *V) {
-  SmallPtrSet<Value *, 8> Visited;
-  while (V && Visited.insert(V).second) {
-    if (auto *ASC = dyn_cast<AddrSpaceCastOperator>(V)) {
-      V = ASC->getPointerOperand();
-      continue;
-    }
-    if (auto *BC = dyn_cast<BitCastOperator>(V)) {
-      V = BC->getOperand(0);
-      continue;
-    }
-    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
-      if (GEP->hasAllZeroIndices()) {
-        V = GEP->getPointerOperand();
-        continue;
-      }
-    }
-    if (auto *CB = dyn_cast<CallBase>(V)) {
-      if (isNoopPinRefRegAsm(CB)) {
-        V = CB->getArgOperand(0);
-        continue;
-      }
-    }
-    break;
-  }
-  return V;
 }
 
 static bool matchZeroCompare(const Value *Cond, const Value *&OutVal,
