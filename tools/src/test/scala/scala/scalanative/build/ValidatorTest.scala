@@ -5,6 +5,8 @@ import java.nio.file.{Files, Path}
 import org.junit.Assert._
 import org.junit.Test
 
+import scala.scalanative.build.MemorySize.syntax._
+
 import Validator.windowsTargetTriple
 
 class ValidatorTest {
@@ -141,4 +143,24 @@ class ValidatorTest {
       )
     }
   }
+
+  @Test def helix32BitNonWindowsTargetIsAccepted(): Unit =
+    ConfigTest.withClangTargeting("i686-unknown-linux-gnu") { config =>
+      val validated = Validator.validate(
+        config
+          .withMainClass(Some("Main"))
+          .withLogger(Logger.nullLogger)
+          .withCompilerConfig(
+            _.withBaseName("test")
+              .withGC(GC.helix)
+              .withTargetTriple("i686-unknown-linux-gnu")
+              .withGarbageCollectorConfig(
+                _.withMaxHeapSize(16.mb).withRegionSize(32.kb)
+              )
+          )
+      )
+      assertEquals(GC.helix, validated.compilerConfig.gc)
+      assertTrue(validated.compilerConfig.is32BitPlatform)
+      assertFalse(validated.helixPreserveMostSupported)
+    }
 }

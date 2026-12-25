@@ -696,6 +696,27 @@ class GarbageCollectorConfigTest {
       resolve(GC.helix)(_.withMaxHeapSize(64.mb).withRegionSize(32.mb)),
       "requires at least 4 regions"
     )
+
+    // 32-bit / embedded micro-regions (16k, 32k, 64k) are accepted on 32-bit
+    // targets while < 16k is rejected.
+    val cfg32 = NativeConfig.empty
+      .withTargetTriple("armv7-unknown-linux-gnueabihf")
+      .withGC(GC.helix)
+    for (size <- Seq(16.kb, 32.kb, 64.kb, 128.kb)) {
+      val resolved = Settings.resolve(
+        cfg32.withGarbageCollectorConfig(_.withRegionSize(size)),
+        _ => None
+      )
+      assertValid(resolved)
+      assertEquals(Some(size), resolved.values.regionSize)
+    }
+    assertIssue(
+      Settings.resolve(
+        cfg32.withGarbageCollectorConfig(_.withRegionSize(8.kb)),
+        _ => None
+      ),
+      "must be between 16k and 128m"
+    )
   }
 
   @Test def helixCompressedReferencesAndAdaptiveShift(): Unit = {
