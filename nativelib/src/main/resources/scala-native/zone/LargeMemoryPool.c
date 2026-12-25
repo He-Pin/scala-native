@@ -57,7 +57,7 @@ MemoryPage *LargeMemoryPool_claim(LargeMemoryPool *largePool, size_t size) {
     result->next = NULL;
     result->offset = 0;
     // Notify the GC that the page is in use.
-    scalanative_GC_add_roots(result->start, result->start + result->size);
+    scalanative_GC_add_zone_roots(result->start, result->start + result->size);
     scalanative_zone_stats_add(0, (int64_t)result->size, 0);
     return result;
 }

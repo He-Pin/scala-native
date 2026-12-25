@@ -775,6 +775,10 @@ HELIX_INTERNAL void helix_scanObjectConservativeFields(
     HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
     bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,
     HelixRootObjectCallback onObj, void *userCtx);
+HELIX_INTERNAL void helix_scanObjectConservativeFieldsForOldMark(
+    HelixHeap *heap, Object *obj, bool pinRegions, bool allowObjectTracer,
+    bool skipAboveTams, HelixRootFilter filter, int32_t filterGroupId,
+    HelixRootObjectCallback onObj, void *userCtx);
 
 // Fallback Stop-The-World Full GC domain (HelixFullGC.c).
 HELIX_INTERNAL bool helix_collectFullSTWImpl(HelixHeap *heap,

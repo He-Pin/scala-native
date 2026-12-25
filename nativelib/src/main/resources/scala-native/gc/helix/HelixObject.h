@@ -189,8 +189,8 @@ static inline bool HelixObject_IsPointerFree(const Rtti *rtti) {
     if (flags & RTTI_FLAG_IS_ARRAY) {
         return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_NONE;
     }
-    if ((flags & (RTTI_REFERENCE_KIND_MASK | RTTI_FLAG_HAS_OBJECT_TRACER)) !=
-        0) {
+    if ((flags & (RTTI_REFERENCE_KIND_MASK | RTTI_FLAG_HAS_OBJECT_TRACER |
+                  RTTI_FLAG_HAS_CONSERVATIVE_FIELDS)) != 0) {
         return false;
     }
     const int32_t *offsets = rtti->refFieldOffsets;
@@ -198,19 +198,20 @@ static inline bool HelixObject_IsPointerFree(const Rtti *rtti) {
            offsets[1] == LAST_FIELD_OFFSET;
 }
 
-// True iff `rtti` has any conservative raw-pointer fields (`refFieldOffsets`
-// second section) or an ObjectTracer hook that Young GC's precise-only slot
-// scanner does not visit.
-static inline bool HelixObject_HasConservativeFields(const Rtti *rtti) {
+// True iff `rtti` is a non-array class carrying conservative raw-pointer fields
+// in `refFieldOffsets` second section (e.g. boxed
+// `scala.scalanative.unsafe.Ptr` holding interior pointers into managed
+// arrays/objects). Fast path checks the compile-time
+// `RTTI_FLAG_HAS_CONSERVATIVE_FIELDS` bit; fallback inspects `refFieldOffsets`
+// section 2 so hand-constructed C test RTTIs also work.
+static inline bool HelixObject_HasRawPtrFields(const Rtti *rtti) {
     int32_t flags = rtti->rt.flags;
-    if (UNLIKELY((flags & RTTI_FLAG_HAS_OBJECT_TRACER) != 0)) {
+    if ((flags & (RTTI_FLAG_IS_ARRAY | RTTI_FLAG_IS_INTERFACE)) != 0) {
+        return false;
+    }
+    if (UNLIKELY((flags & RTTI_FLAG_HAS_CONSERVATIVE_FIELDS) != 0)) {
         return true;
     }
-    if (flags & RTTI_FLAG_IS_ARRAY) {
-        return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_CONSERVATIVE;
-    }
-    // Scala Native RTTI refFieldOffsets encodes two LAST_FIELD_OFFSET-
-    // terminated sections: [precise refs..., -1, raw conservative ptrs..., -1].
     const int32_t *offsets = rtti->refFieldOffsets;
     if (offsets == NULL) {
         return false;
@@ -222,41 +223,40 @@ static inline bool HelixObject_HasConservativeFields(const Rtti *rtti) {
     return offsets[i + 1] != LAST_FIELD_OFFSET;
 }
 
-// Check if object requires conservative / ObjectTracer scanning tracked in
-// heap->specialObjects (BlobArrays and virtual-thread SuspendedStacks).
-static inline bool HelixObject_IsSpecialTracked(const Rtti *rtti) {
-    return Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
-           HelixObject_IsIntrinsicPinned(rtti);
+// True iff `rtti` has any conservative raw-pointer fields (`refFieldOffsets`
+// second section), BlobArray conservative bytes, or an ObjectTracer hook that
+// Young GC's precise-only slot scanner does not visit.
+static inline bool HelixObject_HasConservativeFields(const Rtti *rtti) {
+    int32_t flags = rtti->rt.flags;
+    if (UNLIKELY((flags & (RTTI_FLAG_HAS_OBJECT_TRACER |
+                           RTTI_FLAG_HAS_CONSERVATIVE_FIELDS)) != 0)) {
+        return true;
+    }
+    if (flags & RTTI_FLAG_IS_ARRAY) {
+        return (flags & RTTI_ARRAY_SCAN_MASK) == RTTI_ARRAY_SCAN_CONSERVATIVE;
+    }
+    return HelixObject_HasRawPtrFields(rtti);
 }
 
-// True iff `rtti` is a single-handle cacheable ObjectTracer owner (such as
-// `scala.scalanative.runtime.Continuations.SuspendedStacks`), whose sole raw
-// Ptr field is `fields[0]`.
+// Check if object requires conservative / ObjectTracer scanning tracked in
+// heap->specialObjects (BlobArrays, virtual-thread SuspendedStacks, and
+// non-array classes with conservative raw-pointer fields such as boxed `Ptr`).
+static inline bool HelixObject_IsSpecialTracked(const Rtti *rtti) {
+    return HelixObject_HasConservativeFields(rtti);
+}
+
+// True iff `rtti` is explicitly marked as a single-handle cacheable
+// ObjectTracer owner (such as `scala.scalanative.runtime.SuspendedStacks`),
+// whose sole raw Ptr field is `fields[0]`. Requires explicit
+// `RTTI_FLAG_SINGLE_HANDLE_TRACER` (non-array, non-interface class) so future
+// `ObjectTracer` subclasses with empty section 2 cannot be misclassified.
 static inline bool HelixObject_IsCacheableTracerOwner(const Rtti *rtti) {
-    if (!Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) ||
-        Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY) ||
-        HelixObject_IsIntrinsicPinned(rtti) ||
-        rtti->size < (int32_t)(offsetof(Object, fields) + sizeof(void *))) {
-        return false;
-    }
-    const int32_t *offsets = rtti->refFieldOffsets;
-    if (offsets == NULL) {
-        return false;
-    }
-    int i = 0;
-    while (offsets[i] != LAST_FIELD_OFFSET) {
-        i++;
-    }
-    // Real Scala Native `SuspendedStacks` emits `refFieldOffsets = {-1, -1}`
-    // (only `BoxedPtr` populates section 2 in `FieldLayout.scala`); mock C
-    // tests may also list `offsetof(Object, fields)` in section 2. Reject any
-    // tracer owner carrying extra conservative raw pointers beyond `fields[0]`.
-    for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
-        if (offsets[i] != (int32_t)offsetof(Object, fields)) {
-            return false;
-        }
-    }
-    return true;
+    return !Rtti_HasFlag(rtti, RTTI_FLAG_IS_INTERFACE) &&
+           !Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY) &&
+           Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER) &&
+           Rtti_HasFlag(rtti, RTTI_FLAG_SINGLE_HANDLE_TRACER) &&
+           !HelixObject_IsIntrinsicPinned(rtti) &&
+           rtti->size >= (int32_t)(offsetof(Object, fields) + sizeof(void *));
 }
 
 // One-shot virtual-thread SuspendedStacks initializes `fields[0]` to non-NULL

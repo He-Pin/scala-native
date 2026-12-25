@@ -321,6 +321,21 @@ static void HelixMutatorThread_AddToList(MutatorThread *self) {
 
 static void HelixMutatorThread_RemoveFromList(MutatorThread *self) {
     HelixMutatorThreads_LockWrite();
+    // Flush any remaining thread-local `specialBuf` entries under
+    // `mutatorThreadsLock` write exclusivity BEFORE unlinking `self` so STW
+    // (`mutatorThreadsLock` read -> `specialObjectsLock`) cannot race with
+    // thread exit even if `self` entered `HelixMutatorThread_Delete` already
+    // `Unmanaged` (identical lock order: `mutatorThreadsLock ->
+    // specialObjectsLock`).
+    if (helixHeap.initialized && self->specialBufCount > 0U) {
+        if (!HelixHeap_RegisterSpecialObjectBatch(
+                &helixHeap, self->specialBuf, self->specialBufCount, false)) {
+            GC_LOG_ERROR(
+                "Helix GC: fatal OOM flushing specialBuf on thread delete");
+            abort();
+        }
+        self->specialBufCount = 0U;
+    }
     MutatorThread **link = &helixMutatorThreads;
     while (*link != NULL) {
         if (*link == self) {
@@ -631,6 +646,15 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
         return;
     HelixBarrier_FlushMutatorSatb(&helixHeap, self);
     HelixBarrier_FlushMutatorOldLvb(&helixHeap, self);
+    if (helixHeap.initialized && self->specialBufCount > 0U) {
+        if (!HelixHeap_RegisterSpecialObjectBatch(
+                &helixHeap, self->specialBuf, self->specialBufCount, false)) {
+            GC_LOG_ERROR(
+                "Helix GC: fatal OOM flushing specialBuf on return to host");
+            abort();
+        }
+        self->specialBufCount = 0U;
+    }
     atomic_store_explicit(&self->inHost, true, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);

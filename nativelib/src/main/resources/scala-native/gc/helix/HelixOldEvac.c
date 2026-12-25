@@ -1484,6 +1484,8 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // Old candidates.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
+                          memory_order_release);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixMediumPool_Reset(&heap->activeMediumPool);

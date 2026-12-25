@@ -219,6 +219,15 @@ object GC {
   @name("scalanative_GC_add_roots")
   def addRoots(addressLow: CVoidPtr, addressHigh: CVoidPtr): Unit = extern
 
+  /** Internal variant of [[addRoots]] for mutable off-heap Zone memory arenas.
+   *  Allows collectors to tag Zone ranges explicitly without size heuristics.
+   */
+  @name("scalanative_GC_add_zone_roots")
+  private[scalanative] def addZoneRoots(
+      addressLow: CVoidPtr,
+      addressHigh: CVoidPtr
+  ): Unit = extern
+
   /** Notify the Garbage Collector about the range of memory which should no
    *  longer should be scanned when marking the objects. Every previously
    *  registered range of addressed using [[addRoots]] which is fully contained

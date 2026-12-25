@@ -45,21 +45,6 @@ static void markExactFullPinCallback(HelixHeap *heap, Object *obj,
     HelixBitmap_SetExclusiveRelaxed(&heap->scannedBitmap, g);
 }
 
-static inline bool rttiHasConservativeFields(const Rtti *rtti) {
-    if (Rtti_HasFlag(rtti, RTTI_FLAG_IS_ARRAY)) {
-        return Rtti_ArrayScan(rtti) == RTTI_ARRAY_SCAN_CONSERVATIVE;
-    }
-    if (UNLIKELY(Rtti_HasFlag(rtti, RTTI_FLAG_HAS_OBJECT_TRACER))) {
-        return true;
-    }
-    int32_t *offsets = rtti->refFieldOffsets;
-    int i = 0;
-    while (offsets[i] != LAST_FIELD_OFFSET) {
-        i++;
-    }
-    return offsets[i + 1] != LAST_FIELD_OFFSET;
-}
-
 // Reuses `heap->scannedBitmap` (idle after HELIX_TASK_FULL_MARK completes) as
 // an exact per-object conservative-pin bitmap so Full STW can safely evacuate
 // unpinned live objects out of conservatively cycle-pinned regions while
@@ -98,7 +83,8 @@ static void markExactConservativePinnedObjectsSTW(HelixHeap *heap) {
                 Object *obj = (Object *)base;
                 uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
                 if (h != 0U && !HelixObject_IsForwardedWord(h) &&
-                    rttiHasConservativeFields(HelixObject_RttiFromHeader(h))) {
+                    HelixObject_HasConservativeFields(
+                        HelixObject_RttiFromHeader(h))) {
                     helix_scanObjectConservativeFields(
                         heap, obj, /*pinRegions=*/false,
                         /*allowObjectTracer=*/true, /*skipAboveTams=*/false,
@@ -118,7 +104,8 @@ static void markExactConservativePinnedObjectsSTW(HelixHeap *heap) {
             uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
             if (h != 0U && !HelixObject_IsForwardedWord(h) &&
                 HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
-                rttiHasConservativeFields(HelixObject_RttiFromHeader(h))) {
+                HelixObject_HasConservativeFields(
+                    HelixObject_RttiFromHeader(h))) {
                 helix_scanObjectConservativeFields(
                     heap, obj, /*pinRegions=*/false,
                     /*allowObjectTracer=*/true, /*skipAboveTams=*/false,
@@ -535,6 +522,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         t->oldLvbBuf.count = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
+                          memory_order_release);
     HelixHeap_ClearRecycledGaps(heap);
     (void)HelixVerify_FlushQuarantine(heap);
 
@@ -720,6 +709,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // so compactPlab never copies into an existing sparse Old region (with
     // liveBytes > 0) that a later iteration of this loop would mark CSet!
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
+                          memory_order_release);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);

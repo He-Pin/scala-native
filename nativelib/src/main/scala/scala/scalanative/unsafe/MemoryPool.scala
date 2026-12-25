@@ -35,7 +35,7 @@ private[unsafe] final class MemoryPool private {
     val start = ffi.calloc(chunkSize.rawSize, 1.toUSize.rawSize)
     val ptr = fromRawPtr[Byte](start)
     if (ptr == null) throw new OutOfMemoryError("Zone memory pool")
-    GC.addRoots(ptr, ptr + chunkSize)
+    GC.addZoneRoots(ptr, ptr + chunkSize)
     NativeMemory.zoneStatsAdd(0L, 0L, chunkSize.toLong)
     chunk = new MemoryPool.Chunk(start, 0.toUSize, chunkSize, chunk)
   }
@@ -207,7 +207,7 @@ final class MemoryPoolZone(private val pool: MemoryPool) extends Zone {
   private def allocLarge(size: CSize): Ptr[Byte] = {
     val result = fromRawPtr[Byte](ffi.malloc(size))
     if (result == null) throw new OutOfMemoryError("Zone large allocation")
-    GC.addRoots(result, result + size)
+    GC.addZoneRoots(result, result + size)
     NativeMemory.zoneStatsAdd(0L, size.toLong, size.toLong)
     largeAllocations =
       new MemoryPoolZone.LargeAllocation(result, size, largeAllocations)

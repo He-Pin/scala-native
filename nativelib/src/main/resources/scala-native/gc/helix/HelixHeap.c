@@ -1380,6 +1380,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         atomic_init(&heap->activeSurvivorByAge[a], UINT32_MAX);
     }
     atomic_init(&heap->activePinnedRegionId, UINT32_MAX);
+    atomic_init(&heap->activeRawPtrRegionId, UINT32_MAX);
     HelixMediumPool_Init(&heap->activeMediumPool);
     HelixMediumPool_Init(&heap->activeMediumLeafPool);
     heap->recycledGaps = NULL;
@@ -1785,17 +1786,17 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_flag_clear(&heap->weakSlotsLock);
     HelixCompressedRefs_AfterForkChild(heap);
 
-    mutex_init(&heap->youngWorkQueue.lock);
-    mutex_init(&heap->oldMarkQueue.lock);
-    mutex_init(&heap->oldMarkYoungQueue.lock);
-    mutex_init(&heap->oldMarkRawYoungRoots.lock);
+    helix_mutex_init(&heap->youngWorkQueue.lock);
+    helix_mutex_init(&heap->oldMarkQueue.lock);
+    helix_mutex_init(&heap->oldMarkYoungQueue.lock);
+    helix_mutex_init(&heap->oldMarkRawYoungRoots.lock);
     HelixSpanRingPool_ResetAfterFork(heap->oldSpanRing);
-    mutex_init(&heap->satbQueue.lock);
-    mutex_init(&heap->youngWeakRefQueue.lock);
-    mutex_init(&heap->oldWeakRefQueue.lock);
-    mutex_init(&heap->oldLvbCopyQueue.lock);
-    mutex_init(&heap->oldMarkArraySliceQueue.lock);
-    mutex_init(&heap->youngEvacArraySliceQueue.lock);
+    helix_mutex_init(&heap->satbQueue.lock);
+    helix_mutex_init(&heap->youngWeakRefQueue.lock);
+    helix_mutex_init(&heap->oldWeakRefQueue.lock);
+    helix_mutex_init(&heap->oldLvbCopyQueue.lock);
+    helix_mutex_init(&heap->oldMarkArraySliceQueue.lock);
+    helix_mutex_init(&heap->youngEvacArraySliceQueue.lock);
     HelixFjPool_Reset(&heap->fjPool);
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
@@ -2019,6 +2020,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixActivePool_ResetAll(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
                           memory_order_relaxed);
@@ -3408,6 +3411,10 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     atomic_compare_exchange_strong_explicit(
         &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
         memory_order_acq_rel, memory_order_relaxed);
+    uint32_t expectedRawPtr = regionId;
+    atomic_compare_exchange_strong_explicit(
+        &heap->activeRawPtrRegionId, &expectedRawPtr, UINT32_MAX,
+        memory_order_acq_rel, memory_order_relaxed);
 
     // Transition descriptor to HELIX_REGION_RECLAIMING in O(1) without any
     // synchronous bitmap/card memset inside STW; parallel workers clear the
@@ -3443,7 +3450,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     HelixRegion_ClearFlag(
         r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
                HELIX_REGION_FLAG_HAS_FORWARDED | HELIX_REGION_FLAG_SUPER_HEAD |
-               HELIX_REGION_FLAG_SUPER_CONT);
+               HELIX_REGION_FLAG_SUPER_CONT | HELIX_REGION_FLAG_RAW_PTR);
     atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_relaxed);
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
@@ -4317,17 +4324,23 @@ void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap) {
 // =============================================================================
 // Custom Roots, WeakSlots, ObjectTracer, and MemoryPools (JMX)
 // =============================================================================
-bool HelixHeap_AddCustomRoots(HelixHeap *heap, void *low, void *high) {
+bool HelixHeap_AddCustomRootsWithFlags(HelixHeap *heap, void *low, void *high,
+                                       uint32_t flags) {
     HelixRootNode *node = (HelixRootNode *)malloc(sizeof(HelixRootNode));
     if (node == NULL)
         return false;
     node->low = low;
     node->high = high;
+    node->flags = flags;
     mutex_lock(&heap->customRoots.lock);
     node->next = heap->customRoots.head;
     heap->customRoots.head = node;
     mutex_unlock(&heap->customRoots.lock);
     return true;
+}
+
+bool HelixHeap_AddCustomRoots(HelixHeap *heap, void *low, void *high) {
+    return HelixHeap_AddCustomRootsWithFlags(heap, low, high, 0U);
 }
 
 void HelixHeap_RemoveCustomRoots(HelixHeap *heap, void *low, void *high) {

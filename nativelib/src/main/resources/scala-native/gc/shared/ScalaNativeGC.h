@@ -140,6 +140,7 @@ extern void **scalanative_GC_yieldpoint_trap;
 #endif
 
 void scalanative_GC_add_roots(void *addr_low, void *addr_high);
+void scalanative_GC_add_zone_roots(void *addr_low, void *addr_high);
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high);
 
 #endif // SCALA_NATIVE_GC_H

@@ -24,9 +24,12 @@
 #include "HelixMutator.h"
 
 // Custom roots (compatible with scalanative_GC_add_roots / remove_roots).
+#define HELIX_ROOT_FLAG_ZONE_ARENA 1U
+
 typedef struct HelixRootNode {
     void *low;
     void *high;
+    uint32_t flags;
     struct HelixRootNode *next;
 } HelixRootNode;
 
@@ -189,9 +192,9 @@ _Static_assert(
 // all `HELIX_REGION_OLD`, pre-zeroed under RECLAIMING shield before
 // installation so Managed bumps hold `lock` for ~20 ns with zero safepoints
 // and advance constituent `r->top` monotonically within `[base_k, end_k]`).
-// Keeping 4 open slots scanned best-fit (jemalloc extent tail packing + ZGC
-// medium page cache) prevents bimodal medium sizes (e.g. 140 KiB + 400 KiB)
-// from stranding usable tails on a single oversized request.
+// Keeping 4 open slots scanned best-fit (extent tail packing + multi-slot
+// medium super-region cache) prevents bimodal medium sizes (e.g. 140 KiB + 400
+// KiB) from stranding usable tails on a single oversized request.
 #define HELIX_MEDIUM_POOL_SLOTS 4U
 
 typedef struct HelixMediumSuperSlot {
@@ -366,6 +369,12 @@ typedef struct HelixHeap {
     // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
     // heaps.
     _Atomic(uint32_t) activePinnedRegionId;
+    // Dedicated Young region (`HELIX_BM_FULL`) for non-array objects carrying
+    // conservative raw-pointer fields (`BoxedPtr`): isolates boxed `unsafe.Ptr`
+    // instances from regular Young TLAB regions so dead transient in-heap
+    // `Ptr`s never self-pin the Young regions containing target arrays and
+    // prune in a single Young GC cycle.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) activeRawPtrRegionId;
     // Active 4x Logical Medium Super-Region pools for `(regionSize/2,
     // 2*regionSize]` medium objects: `activeMediumPool` (pointer-bearing
     // `Object[]`/structs) and `activeMediumLeafPool` (`OLD_LEAF` byte[]/int[]
@@ -797,6 +806,15 @@ typedef struct HelixBarrierState {
 
 _Static_assert(sizeof(HelixBarrierState) <= 64,
                "HelixBarrierState must fit inside one 64-byte cache line");
+_Static_assert(
+    _Alignof(HelixBarrierState) >= 4,
+    "HelixBarrierState must be >=4B aligned for LE packed 32-bit flag load");
+_Static_assert(offsetof(HelixBarrierState, evacActive) == 0 &&
+                   offsetof(HelixBarrierState, markingActive) == 1 &&
+                   offsetof(HelixBarrierState, weakProcFlags) == 2 &&
+                   offsetof(HelixBarrierState, regionShift) == 3,
+               "HelixBarrierState leading flag byte offsets must match "
+               "HelixLowering packed masks");
 _Static_assert(offsetof(HelixBarrierState, heapBase) == sizeof(uintptr_t),
                "HelixBarrierState layout must match NIR StructValue ABI");
 
@@ -1427,6 +1445,7 @@ HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen);
 void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
+void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti, size_t alignedSize);
 void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
                            size_t stride, size_t alignedSize);
@@ -1499,6 +1518,9 @@ bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
 void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
                                          struct HelixMutatorThread *self,
                                          Object *obj);
+void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
+                                            bool alwaysRegisterOld,
+                                            bool useMutatorBuf);
 size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap);
 void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap);
 void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj);
@@ -1562,6 +1584,8 @@ static inline bool HelixHeap_IsValidRetiredObjectStart(HelixHeap *heap,
 
 // Custom roots & weak slots.
 bool HelixHeap_AddCustomRoots(HelixHeap *heap, void *low, void *high);
+bool HelixHeap_AddCustomRootsWithFlags(HelixHeap *heap, void *low, void *high,
+                                       uint32_t flags);
 void HelixHeap_RemoveCustomRoots(HelixHeap *heap, void *low, void *high);
 bool HelixHeap_RegisterWeakSlots(HelixHeap *heap, void **slots, size_t count);
 void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);

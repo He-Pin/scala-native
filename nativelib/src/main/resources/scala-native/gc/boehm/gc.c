@@ -465,6 +465,10 @@ void scalanative_GC_add_roots(void *addr_low, void *addr_high) {
         abort();
 }
 
+void scalanative_GC_add_zone_roots(void *addr_low, void *addr_high) {
+    scalanative_GC_add_roots(addr_low, addr_high);
+}
+
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high) {
     Root range = {addr_low, addr_high, NULL};
     GC_call_with_alloc_lock(removeRoots, &range);
