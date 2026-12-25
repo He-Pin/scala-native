@@ -2559,6 +2559,42 @@ static bool isDisjointFromStore(const Value *Slot,
   return false;
 }
 
+static bool isSlotDisjointFromStore(const Value *Slot,
+                                    const StoreInst *SI,
+                                    const DataLayout &DL,
+                                    uint64_t SlotSize = 8) {
+  if (!Slot || !SI) return false;
+  const Value *StorePtr = SI->getPointerOperand();
+  if (SI->isVolatile() || SI->isAtomic() || isStateGVPointer(StorePtr, DL)) {
+    return false;
+  }
+  const Value *StoreBase = stripToBaseObject(StorePtr);
+  if (isDisjointFromStore(Slot, StoreBase)) return true;
+  unsigned SlotAS = Slot->getType()->getPointerAddressSpace();
+  unsigned StoreAS = StorePtr->getType()->getPointerAddressSpace();
+  if (DL.getPointerSizeInBits(SlotAS) != DL.getPointerSizeInBits(StoreAS)) {
+    return false;
+  }
+  if (!sameBaseObjectWithPin(Slot, StorePtr)) return false;
+  const Value *SlotObj = nullptr;
+  const Value *StoreObj = nullptr;
+  int64_t SlotOff = 0;
+  int64_t StoreOff = 0;
+  if (!stripToBaseAndConstantOffsetWithPin(Slot, DL, SlotObj, SlotOff) ||
+      !stripToBaseAndConstantOffsetWithPin(StorePtr, DL, StoreObj, StoreOff) ||
+      SlotObj != StoreObj) {
+    return false;
+  }
+  TypeSize StoreTS = DL.getTypeStoreSize(SI->getValueOperand()->getType());
+  if (StoreTS.isScalable()) return false;
+  uint64_t StoreSize = StoreTS.getFixedValue();
+  __int128 SStart = SlotOff;
+  __int128 SEnd = SStart + static_cast<__int128>(SlotSize);
+  __int128 WStart = StoreOff;
+  __int128 WEnd = WStart + static_cast<__int128>(StoreSize);
+  return SEnd <= WStart || WEnd <= SStart;
+}
+
 // Verify that no safepoint, non-leaf call, atomic sync boundary,
 // volatile/atomic store, or possibly-aliasing store occurs between `Start`
 // (inclusive) and `Stop` (exclusive) in the same basic block.
@@ -2582,11 +2618,7 @@ static bool isInstRangeCleanForSlot(const Instruction *Start,
         return false;
       }
       if (isCardOrCsetTableStore(SI, DL)) continue;
-      const Value *StoreBase = stripToBaseObject(SI->getPointerOperand());
-      if (!isa<AllocaInst>(StoreBase) && !isa<GlobalVariable>(StoreBase)) {
-        return false;
-      }
-      if (!isDisjointFromStore(CanonSlot, StoreBase)) {
+      if (!isSlotDisjointFromStore(CanonSlot, SI, DL)) {
         return false;
       }
     }
@@ -2903,54 +2935,51 @@ static unsigned elideLoadBarriers(Function &F,
         if (isCardOrCsetTableStore(SI, DL)) {
           continue;
         }
-        const Value *StoreBase = stripToBaseObject(SI->getPointerOperand());
-        if (const auto *GV = dyn_cast<GlobalVariable>(StoreBase)) {
-          if (GV->getName() == "scalanative_GC_helix_state") {
-            Cache.clear();
-            continue;
+        if (isStateGVPointer(SI->getPointerOperand(), DL)) {
+          Cache.clear();
+          continue;
+        }
+        if (isSyncBoundaryStore(SI) || SI->isVolatile() || SI->isAtomic()) {
+          Cache.clear();
+          continue;
+        }
+        // Retain Cache.ForwardedVals: a non-atomic, non-volatile, non-state
+        // store cannot un-forward an SSA value already returned by a barrier.
+        SmallVector<LBKeyTy, 4> PhiToDrop;
+        for (auto &Entry : Cache.Phis) {
+          if (!isSlotDisjointFromStore(Entry.first.first, SI, DL)) {
+            PhiToDrop.push_back(Entry.first);
           }
         }
-        if (!isa<AllocaInst>(StoreBase) && !isa<GlobalVariable>(StoreBase)) {
-          Cache.clear();
-        } else {
-          // Retain Cache.ForwardedVals: stores to disjoint stack/global slots
-          // cannot un-forward an SSA value already returned by a barrier.
-          SmallVector<LBKeyTy, 4> PhiToDrop;
-          for (auto &Entry : Cache.Phis) {
-            if (!isDisjointFromStore(Entry.first.first, StoreBase)) {
-              PhiToDrop.push_back(Entry.first);
-            }
+        for (const LBKeyTy &K : PhiToDrop) {
+          Cache.Phis.erase(K);
+        }
+        SmallVector<LBKeyTy, 4> CallToDrop;
+        for (auto &Entry : Cache.Calls) {
+          if (!isSlotDisjointFromStore(Entry.first.first, SI, DL)) {
+            CallToDrop.push_back(Entry.first);
           }
-          for (const LBKeyTy &K : PhiToDrop) {
-            Cache.Phis.erase(K);
+        }
+        for (const LBKeyTy &K : CallToDrop) {
+          Cache.Calls.erase(K);
+        }
+        SmallVector<CrefLBKey, 4> CrefPhiToDrop;
+        for (auto &Entry : Cache.CrefPhis) {
+          if (!isSlotDisjointFromStore(Entry.first.Slot, SI, DL, 4)) {
+            CrefPhiToDrop.push_back(Entry.first);
           }
-          SmallVector<LBKeyTy, 4> CallToDrop;
-          for (auto &Entry : Cache.Calls) {
-            if (!isDisjointFromStore(Entry.first.first, StoreBase)) {
-              CallToDrop.push_back(Entry.first);
-            }
+        }
+        for (const CrefLBKey &K : CrefPhiToDrop) {
+          Cache.CrefPhis.erase(K);
+        }
+        SmallVector<CrefLBKey, 4> CrefCallToDrop;
+        for (auto &Entry : Cache.CrefCalls) {
+          if (!isSlotDisjointFromStore(Entry.first.Slot, SI, DL, 4)) {
+            CrefCallToDrop.push_back(Entry.first);
           }
-          for (const LBKeyTy &K : CallToDrop) {
-            Cache.Calls.erase(K);
-          }
-          SmallVector<CrefLBKey, 4> CrefPhiToDrop;
-          for (auto &Entry : Cache.CrefPhis) {
-            if (!isDisjointFromStore(Entry.first.Slot, StoreBase)) {
-              CrefPhiToDrop.push_back(Entry.first);
-            }
-          }
-          for (const CrefLBKey &K : CrefPhiToDrop) {
-            Cache.CrefPhis.erase(K);
-          }
-          SmallVector<CrefLBKey, 4> CrefCallToDrop;
-          for (auto &Entry : Cache.CrefCalls) {
-            if (!isDisjointFromStore(Entry.first.Slot, StoreBase)) {
-              CrefCallToDrop.push_back(Entry.first);
-            }
-          }
-          for (const CrefLBKey &K : CrefCallToDrop) {
-            Cache.CrefCalls.erase(K);
-          }
+        }
+        for (const CrefLBKey &K : CrefCallToDrop) {
+          Cache.CrefCalls.erase(K);
         }
         continue;
       }

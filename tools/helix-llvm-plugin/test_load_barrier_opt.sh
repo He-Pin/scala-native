@@ -1931,3 +1931,278 @@ check_sp_eq lb_sidephi_same_base_overlap_neg           "$(count_sp_calls lb_side
 grep -q 'VERIFY FAIL' "$TMP_DIR/same_slot_side_phi_stats.txt" && { echo "FAIL: same_slot_side_phi verifier error" >&2; exit 1; }
 grep -q 'lb_elided_dup=1' "$TMP_DIR/same_slot_side_phi_stats.txt" || { echo "FAIL: expected lb_elided_dup=1 in same_slot_side_phi.ll" >&2; exit 1; }
 echo "ALL SAME-SLOT SIDE-PHI TESTS PASS"
+
+# ---------------------------------------------------------------------------
+# Same-base-object non-overlapping field store disjointness tests
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/same_base_store.ll" << 'IR'
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+%HelixState = type { i8, i8, i8, i8, i64, i64, i64, i64, ptr, ptr, ptr }
+@scalanative_GC_helix_state = external global %HelixState
+
+declare ptr @scalanative_GC_helix_load_barrier(ptr, ptr)
+declare void @use_ptr(ptr)
+
+; Positive 1: duplicate LB on obj+8 across non-overlapping store to obj+16 -> 1 call.
+define void @lb_dup_across_same_base_disjoint_store_pos(ptr %obj, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %other = getelementptr inbounds i8, ptr %obj, i64 16
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store i32 42, ptr %other, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret void
+}
+
+; Positive 2: compressed-ref duplicate LB on obj+8 across adjacent 4-byte store to obj+12 -> 1 call.
+define void @lb_dup_across_same_base_cref_4byte_store_pos(ptr %obj, i1 %c1, i1 %c2, i1 %c3) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %adj = getelementptr inbounds i8, ptr %obj, i64 12
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %w1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %w1 to i64
+  %sh1 = shl nuw nsw i64 %z1, 3
+  %a1 = add i64 %sh1, %base
+  %n1 = icmp eq i32 %w1, 0
+  %ip1 = inttoptr i64 %a1 to ptr
+  %v1 = select i1 %n1, ptr null, ptr %ip1
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store i32 7, ptr %adj, align 4
+  br i1 %c3, label %load2, label %done
+
+load2:
+  %w2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %w2 to i64
+  %sh2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %sh2, %base
+  %n2 = icmp eq i32 %w2, 0
+  %ip2 = inttoptr i64 %a2 to ptr
+  %v2 = select i1 %n2, ptr null, ptr %ip2
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v2) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %load2 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p2)
+  br label %done
+
+done:
+  call void @use_ptr(ptr %p1)
+  ret void
+}
+
+; Negative 1: overlapping store to obj+12 for generic 8-byte slot at obj+8 -> 2 calls.
+define void @lb_dup_across_same_base_overlap_store_neg(ptr %obj, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %ovl = getelementptr inbounds i8, ptr %obj, i64 12
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store i32 42, ptr %ovl, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret void
+}
+
+; Negative 2: atomic release store to disjoint obj+16 must still clear cache -> 2 calls.
+define void @lb_dup_across_same_base_atomic_store_neg(ptr %obj, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %other = getelementptr inbounds i8, ptr %obj, i64 16
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store atomic i32 42, ptr %other release, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret void
+}
+
+; Negative 3: store to a different unknown pointer base may alias -> 2 calls.
+define void @lb_dup_across_unknown_base_store_neg(ptr %obj, ptr %other, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store i32 42, ptr %other, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret void
+}
+
+; Negative 4: volatile store to disjoint obj+16 must still clear cache -> 2 calls.
+define void @lb_dup_across_same_base_volatile_store_neg(ptr %obj, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %other = getelementptr inbounds i8, ptr %obj, i64 16
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store volatile i32 42, ptr %other, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret void
+}
+
+; Negative 5: dynamic offset store on same base may alias -> 2 calls.
+define void @lb_dup_across_same_base_dyn_offset_neg(ptr %obj, i64 %idx, i1 %c1, i1 %c2) gc "statepoint-example" {
+entry:
+  %slot = getelementptr inbounds i8, ptr %obj, i64 8
+  %dyn = getelementptr i8, ptr %obj, i64 %idx
+  %v1 = load ptr, ptr %slot, align 8
+  br i1 %c1, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  store i32 42, ptr %dyn, align 4
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %v1) #0
+  br i1 %c2, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %pin, %merge1 ], [ %lb2, %cold2 ]
+  call void @use_ptr(ptr %p1)
+  call void @use_ptr(ptr %p2)
+  ret void
+}
+
+attributes #0 = { nofree nounwind willreturn memory(inaccessiblemem: readwrite) "gc-leaf-function" }
+!0 = !{}
+IR
+
+HELIX_OPTIMIZER_STATS=1 HELIX_OPTIMIZER_VERIFY=1 "$OPT" \
+  -load-pass-plugin="$PLUGIN" \
+  -passes='default<O2>' \
+  -S "$TMP_DIR/same_base_store.ll" -o "$TMP_DIR/same_base_store_out.ll" 2> "$TMP_DIR/same_base_store_stats.txt"
+
+cat "$TMP_DIR/same_base_store_stats.txt"
+
+count_sb_calls() {
+  fn="$1"
+  awk "/^define .*@${fn}\(/,/^}/" "$TMP_DIR/same_base_store_out.ll" | grep -cE 'call .*@scalanative_GC_helix_load_barrier' || true
+}
+
+check_sb_eq() {
+  name="$1"
+  got="$2"
+  want="$3"
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL: $name (got $got barrier calls, want $want)" >&2
+    awk "/^define .*@${name}\(/,/^}/" "$TMP_DIR/same_base_store_out.ll" >&2
+    exit 1
+  fi
+  echo "PASS: $name ($got calls)"
+}
+
+check_sb_eq lb_dup_across_same_base_disjoint_store_pos     "$(count_sb_calls lb_dup_across_same_base_disjoint_store_pos)"     1
+check_sb_eq lb_dup_across_same_base_cref_4byte_store_pos   "$(count_sb_calls lb_dup_across_same_base_cref_4byte_store_pos)"   1
+check_sb_eq lb_dup_across_same_base_overlap_store_neg      "$(count_sb_calls lb_dup_across_same_base_overlap_store_neg)"      2
+check_sb_eq lb_dup_across_same_base_atomic_store_neg       "$(count_sb_calls lb_dup_across_same_base_atomic_store_neg)"       2
+check_sb_eq lb_dup_across_unknown_base_store_neg           "$(count_sb_calls lb_dup_across_unknown_base_store_neg)"           2
+check_sb_eq lb_dup_across_same_base_volatile_store_neg     "$(count_sb_calls lb_dup_across_same_base_volatile_store_neg)"     2
+check_sb_eq lb_dup_across_same_base_dyn_offset_neg         "$(count_sb_calls lb_dup_across_same_base_dyn_offset_neg)"         2
+
+grep -q 'VERIFY FAIL' "$TMP_DIR/same_base_store_stats.txt" && { echo "FAIL: same_base_store verifier error" >&2; exit 1; }
+grep -q 'lb_elided_dup=2' "$TMP_DIR/same_base_store_stats.txt" || { echo "FAIL: expected lb_elided_dup=2 in same_base_store.ll" >&2; exit 1; }
+echo "ALL SAME-BASE STORE DISJOINTNESS TESTS PASS"
