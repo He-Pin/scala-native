@@ -2339,11 +2339,37 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
     ResultInst = BC;
     ++It;
   }
+  // Allow GVN/PRE-inserted pure trailing loads (e.g. `%.pre = load i8, ptr
+  // @scalanative_GC_helix_state`) and `icmp` instructions between the barrier
+  // call (plus optional cast) and the unconditional branch to MergeBB, as long
+  // as every use stays inside ColdBB or feeds a MergeBB PHI on the ColdBB edge.
+  SmallVector<Instruction *, 4> TrailingInsts;
+  while (It != ColdBB->end() && !isa<BranchInst>(&*It)) {
+    if (auto *LI = dyn_cast<LoadInst>(&*It)) {
+      if (LI->isVolatile() || LI->isAtomic()) return false;
+    } else if (!isa<ICmpInst>(&*It)) {
+      return false;
+    }
+    TrailingInsts.push_back(&*It);
+    ++It;
+  }
   if (It == ColdBB->end()) return false;
   auto *ColdBr = dyn_cast<BranchInst>(&*It);
   if (!ColdBr || !ColdBr->isUnconditional()) return false;
   BasicBlock *MergeBB = ColdBr->getSuccessor(0);
   if (!MergeBB->hasNPredecessorsOrMore(2)) return false;
+  for (Instruction *TI : TrailingInsts) {
+    for (const Use &U : TI->uses()) {
+      const auto *UI = dyn_cast<Instruction>(U.getUser());
+      if (!UI) return false;
+      if (UI->getParent() == ColdBB) continue;
+      const auto *PN = dyn_cast<PHINode>(UI);
+      if (!PN || PN->getParent() != MergeBB ||
+          PN->getIncomingBlock(U) != ColdBB) {
+        return false;
+      }
+    }
+  }
 
   auto *PredBr = dyn_cast<BranchInst>(PredBB->getTerminator());
   if (!PredBr || !PredBr->isConditional()) return false;
@@ -2353,6 +2379,7 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
                       PredBr->getSuccessor(0) == MergeBB);
   if (!TrueIsCold && !FalseIsCold) return false;
 
+  if (Cast && !CI->hasOneUse()) return false;
   if (!ResultInst->hasOneUse()) return false;
   auto *MergePhi = dyn_cast<PHINode>(*ResultInst->user_begin());
   if (!MergePhi || MergePhi->getParent() != MergeBB) return false;
@@ -2370,6 +2397,19 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
   M.MergePhi = MergePhi;
   M.OrigVal = MergePhi->getIncomingValue(PredIdx);
   M.Slot = CI->getArgOperand(1);
+  return true;
+}
+
+static bool canRemoveLoadBarrierDiamond(const MatchedLoadBarrier &M) {
+  for (const PHINode &PN : M.MergeBB->phis()) {
+    if (&PN == M.MergePhi) continue;
+    int ColdIdx = PN.getBasicBlockIndex(M.ColdBB);
+    int PredIdx = PN.getBasicBlockIndex(M.PredBB);
+    if (ColdIdx < 0 || PredIdx < 0) return false;
+    if (PN.getIncomingValue(ColdIdx) != PN.getIncomingValue(PredIdx)) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -2504,7 +2544,7 @@ static unsigned elideLoadBarriers(Function &F,
   for (CallInst *CI : LBCalls) {
     MatchedLoadBarrier M;
     if (matchLoadBarrierDiamond(CI, M)) {
-      if (isOnlyNullChecks(M.MergePhi)) {
+      if (isOnlyNullChecks(M.MergePhi) && canRemoveLoadBarrierDiamond(M)) {
         removeLoadBarrierDiamond(M, M.OrigVal);
         Erased.insert(CI);
         Stats.LBElidedNullCheck++;
@@ -2663,8 +2703,9 @@ static unsigned elideLoadBarriers(Function &F,
         bool IsCref = matchCompressedRefDecode(M.OrigVal, DL, Cref) &&
                       Cref.Slot == RawSlot &&
                       isSlotLoadCleanToBarrier(Cref.SlotLoad, RawSlot, M.PredBr, DL);
+        bool CanRemove = canRemoveLoadBarrierDiamond(M);
         auto CIt = Cache.Phis.find(Key);
-        if (CIt != Cache.Phis.end() && CIt->second != M.MergePhi &&
+        if (CanRemove && CIt != Cache.Phis.end() && CIt->second != M.MergePhi &&
             CIt->second->getType() == M.MergePhi->getType()) {
           DupToRemove.emplace_back(M, CIt->second);
           Erased.insert(M.CI);
@@ -2672,7 +2713,8 @@ static unsigned elideLoadBarriers(Function &F,
           CrefLBKey CKey{Cref.Slot, Cref.CanonBase, Cref.Shift,
                          Cref.IsDynamicStaticOrHeap};
           auto CCIt = Cache.CrefPhis.find(CKey);
-          if (CCIt != Cache.CrefPhis.end() && CCIt->second != M.MergePhi &&
+          if (CanRemove && CCIt != Cache.CrefPhis.end() &&
+              CCIt->second != M.MergePhi &&
               CCIt->second->getType() == M.MergePhi->getType()) {
             DupToRemove.emplace_back(M, CCIt->second);
             Erased.insert(M.CI);
@@ -2815,6 +2857,7 @@ static unsigned elideLoadBarriers(Function &F,
   }
 
   for (auto &Pair : DupToRemove) {
+    if (!canRemoveLoadBarrierDiamond(Pair.first)) continue;
     removeLoadBarrierDiamond(Pair.first, Pair.second);
     Stats.LBElidedDup++;
     Changed++;

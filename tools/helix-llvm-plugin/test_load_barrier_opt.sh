@@ -1479,3 +1479,189 @@ check_rpo_eq lb_forwarded_across_acyclic_merge_pos     "$(count_rpo_calls lb_for
 grep -q 'VERIFY FAIL' "$TMP_DIR/rpo_stats.txt" && { echo "FAIL: rpo_merge verifier error" >&2; exit 1; }
 grep -q 'lb_elided_dup=4' "$TMP_DIR/rpo_stats.txt" || { echo "FAIL: expected lb_elided_dup=4 in rpo_merge.ll" >&2; exit 1; }
 echo "ALL RPO MERGE TESTS PASS"
+
+# Trailing GVN/PRE pure load + icmp inside load-barrier cold block.
+cat > "$TMP_DIR/trailing_pre_load.ll" << 'PRE_IR'
+target triple = "x86_64-unknown-linux-gnu"
+
+%helix_state = type { i8, i8, i8, i8, i64, i64, i64, i64, ptr, ptr, ptr }
+@scalanative_GC_helix_state = external global %helix_state, align 8
+
+declare ptr @scalanative_GC_helix_load_barrier(ptr, ptr) local_unnamed_addr
+; Positive 1: First LB cold block has a GVN/PRE-style trailing pure load of
+; @scalanative_GC_helix_state + icmp feeding a MergeBB PHI. Second LB on the
+; same (slot, val) must be elided (1 call left).
+define i32 @lb_trailing_pre_load_dup_pure_pos(ptr %slot, ptr %out) gc "statepoint-example" {
+entry:
+  %v1 = load ptr, ptr %slot, align 8
+  %f0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c0 = icmp eq i8 %f0, 0
+  br i1 %c0, label %merge1, label %cold1
+
+cold1:
+  %lb1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  %pre = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c_pre = icmp eq i8 %pre, 0
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr [ %v1, %entry ], [ %lb1, %cold1 ]
+  %c1 = phi i1 [ %c0, %entry ], [ %c_pre, %cold1 ]
+  %x1 = load i32, ptr %p1, align 4
+  %x2 = load i32, ptr %out, align 4
+  %sum1 = add i32 %x1, %x2
+  br i1 %c1, label %merge2, label %cold2
+
+cold2:
+  %lb2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v1, ptr nonnull %slot)
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr [ %v1, %merge1 ], [ %lb2, %cold2 ]
+  %x3 = load i32, ptr %p2, align 4
+  %sum2 = add i32 %sum1, %x3
+  ret i32 %sum2
+}
+
+; Negative 1: Trailing volatile load in ColdBB must block matching/elision even
+; when MergePhi is only null-checked.
+define i1 @lb_trailing_volatile_load_neg(ptr %slot, ptr %vslot) gc "statepoint-example" {
+entry:
+  %v = load ptr, ptr %slot, align 8
+  %f0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c0 = icmp eq i8 %f0, 0
+  br i1 %c0, label %merge, label %cold
+
+cold:
+  %lb = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr nonnull %slot)
+  %vl = load volatile i32, ptr %vslot, align 4
+  br label %merge
+
+merge:
+  %p = phi ptr [ %v, %entry ], [ %lb, %cold ]
+  %is_null = icmp eq ptr %p, null
+  ret i1 %is_null
+}
+
+; Negative 2: Trailing atomic acquire load in ColdBB must block matching/elision.
+define i1 @lb_trailing_atomic_load_neg(ptr %slot, ptr %aslot) gc "statepoint-example" {
+entry:
+  %v = load ptr, ptr %slot, align 8
+  %f0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c0 = icmp eq i8 %f0, 0
+  br i1 %c0, label %merge, label %cold
+
+cold:
+  %lb = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr nonnull %slot)
+  %al = load atomic i32, ptr %aslot acquire, align 4
+  br label %merge
+
+merge:
+  %p = phi ptr [ %v, %entry ], [ %lb, %cold ]
+  %is_null = icmp eq ptr %p, null
+  ret i1 %is_null
+}
+
+; Negative 3 (P0 regression): Null-check-only %p with a trailing pure load/icmp
+; feeding a divergent side-PHI (%flag = phi i1 [false, %entry], [%xc, %cold])
+; must NOT be removed because removeLoadBarrierDiamond would drop %xc.
+define i1 @lb_trailing_side_phi_divergent_neg(ptr %slot, ptr %xslot) gc "statepoint-example" {
+entry:
+  %v = load ptr, ptr %slot, align 8
+  %f0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c0 = icmp eq i8 %f0, 0
+  br i1 %c0, label %merge, label %cold
+
+cold:
+  %lb = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr nonnull %slot)
+  %xl = load i32, ptr %xslot, align 4
+  %xc = icmp eq i32 %xl, 0
+  br label %merge
+
+merge:
+  %p = phi ptr [ %v, %entry ], [ %lb, %cold ]
+  %flag = phi i1 [ false, %entry ], [ %xc, %cold ]
+  %is_null = icmp eq ptr %p, null
+  %res = and i1 %is_null, %flag
+  ret i1 %res
+}
+
+; Positive 2: Null-check-only %p with a trailing pure load/icmp used only
+; inside ColdBB (no divergent side-PHI in MergeBB) is safely removed (0 calls).
+define i1 @lb_trailing_pure_load_dead_nullcheck_pos(ptr %slot, ptr %xslot) gc "statepoint-example" {
+entry:
+  %v = load ptr, ptr %slot, align 8
+  %f0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c0 = icmp eq i8 %f0, 0
+  br i1 %c0, label %merge, label %cold
+
+cold:
+  %lb = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr nonnull %slot)
+  %xl = load i32, ptr %xslot, align 4
+  %xc = icmp eq i32 %xl, 0
+  br label %merge
+
+merge:
+  %p = phi ptr [ %v, %entry ], [ %lb, %cold ]
+  %is_null = icmp eq ptr %p, null
+  ret i1 %is_null
+}
+
+; Negative 4: Disallowed trailing op (select + store) in ColdBB with no
+; divergent MergeBB side-PHI must not match (1 call).
+define i1 @lb_trailing_disallowed_op_neg(ptr %slot, ptr %xslot, i1 %sel_cond) gc "statepoint-example" {
+entry:
+  %v = load ptr, ptr %slot, align 8
+  %f0 = load i8, ptr @scalanative_GC_helix_state, align 8
+  %c0 = icmp eq i8 %f0, 0
+  br i1 %c0, label %merge, label %cold
+
+cold:
+  %lb = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr nonnull %slot)
+  %xl = load i32, ptr %xslot, align 4
+  %xs = select i1 %sel_cond, i32 %xl, i32 7
+  store i32 %xs, ptr %xslot, align 4
+  br label %merge
+
+merge:
+  %p = phi ptr [ %v, %entry ], [ %lb, %cold ]
+  %is_null = icmp eq ptr %p, null
+  ret i1 %is_null
+}
+PRE_IR
+
+HELIX_OPTIMIZER_STATS=1 HELIX_OPTIMIZER_VERIFY=1 "$OPT" \
+  -load-pass-plugin="$PLUGIN" \
+  -passes='default<O2>' \
+  -S "$TMP_DIR/trailing_pre_load.ll" -o "$TMP_DIR/trailing_pre_out.ll" 2> "$TMP_DIR/trailing_pre_stats.txt"
+
+cat "$TMP_DIR/trailing_pre_stats.txt"
+
+count_pre_calls() {
+  fn="$1"
+  awk "/^define .*@${fn}\(/,/^}/" "$TMP_DIR/trailing_pre_out.ll" | grep -cE 'call .*@scalanative_GC_helix_load_barrier' || true
+}
+
+check_pre_eq() {
+  name="$1"
+  got="$2"
+  want="$3"
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL: $name (got $got barrier calls, want $want)" >&2
+    awk "/^define .*@${name}\(/,/^}/" "$TMP_DIR/trailing_pre_out.ll" >&2
+    exit 1
+  fi
+  echo "PASS: $name ($got calls)"
+}
+
+check_pre_eq lb_trailing_pre_load_dup_pure_pos        "$(count_pre_calls lb_trailing_pre_load_dup_pure_pos)"        1
+check_pre_eq lb_trailing_volatile_load_neg          "$(count_pre_calls lb_trailing_volatile_load_neg)"          1
+check_pre_eq lb_trailing_atomic_load_neg            "$(count_pre_calls lb_trailing_atomic_load_neg)"            1
+check_pre_eq lb_trailing_side_phi_divergent_neg     "$(count_pre_calls lb_trailing_side_phi_divergent_neg)"     1
+check_pre_eq lb_trailing_pure_load_dead_nullcheck_pos "$(count_pre_calls lb_trailing_pure_load_dead_nullcheck_pos)" 0
+check_pre_eq lb_trailing_disallowed_op_neg          "$(count_pre_calls lb_trailing_disallowed_op_neg)"          1
+
+grep -q 'VERIFY FAIL' "$TMP_DIR/trailing_pre_stats.txt" && { echo "FAIL: trailing_pre_load verifier error" >&2; exit 1; }
+grep -q 'lb_elided_dup=1' "$TMP_DIR/trailing_pre_stats.txt" || { echo "FAIL: expected lb_elided_dup=1 in trailing_pre_load.ll" >&2; exit 1; }
+grep -q 'lb_elided_nullcheck=1' "$TMP_DIR/trailing_pre_stats.txt" || { echo "FAIL: expected lb_elided_nullcheck=1 in trailing_pre_load.ll" >&2; exit 1; }
+echo "ALL TRAILING PRE LOAD TESTS PASS"
