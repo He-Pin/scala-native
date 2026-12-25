@@ -1816,17 +1816,17 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_flag_clear(&heap->weakSlotsLock);
     HelixCompressedRefs_AfterForkChild(heap);
 
-    helix_mutex_init(&heap->youngWorkQueue.lock);
-    helix_mutex_init(&heap->oldMarkQueue.lock);
-    helix_mutex_init(&heap->oldMarkYoungQueue.lock);
-    helix_mutex_init(&heap->oldMarkRawYoungRoots.lock);
+    HelixWorkQueue_ResetAfterFork(&heap->youngWorkQueue);
+    HelixWorkQueue_ResetAfterFork(&heap->oldMarkQueue);
+    HelixWorkQueue_ResetAfterFork(&heap->oldMarkYoungQueue);
+    HelixWorkQueue_ResetAfterFork(&heap->oldMarkRawYoungRoots);
     HelixSpanRingPool_ResetAfterFork(heap->oldSpanRing);
-    helix_mutex_init(&heap->satbQueue.lock);
-    helix_mutex_init(&heap->youngWeakRefQueue.lock);
-    helix_mutex_init(&heap->oldWeakRefQueue.lock);
-    helix_mutex_init(&heap->oldLvbCopyQueue.lock);
-    helix_mutex_init(&heap->oldMarkArraySliceQueue.lock);
-    helix_mutex_init(&heap->youngEvacArraySliceQueue.lock);
+    HelixWorkQueue_ResetAfterFork(&heap->satbQueue);
+    HelixWorkQueue_ResetAfterFork(&heap->youngWeakRefQueue);
+    HelixWorkQueue_ResetAfterFork(&heap->oldWeakRefQueue);
+    HelixWorkQueue_ResetAfterFork(&heap->oldLvbCopyQueue);
+    HelixArraySliceQueue_ResetAfterFork(&heap->oldMarkArraySliceQueue);
+    HelixArraySliceQueue_ResetAfterFork(&heap->youngEvacArraySliceQueue);
     HelixFjPool_Reset(&heap->fjPool);
     atomic_store_explicit(&heap->oldMarkWorkingWorkers, 0,
                           memory_order_relaxed);
@@ -1946,19 +1946,11 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags, 0,
         memory_order_relaxed);
     if (hadActiveGc) {
-        HelixChunkDequePool_ResetAll(heap->youngWorkDeque,
-                                     &heap->youngWorkQueue);
-        HelixChunkDequePool_ResetAll(heap->oldMarkDeque, &heap->oldMarkQueue);
-        HelixWorkQueue_Clear(&heap->youngWorkQueue);
-        HelixWorkQueue_Clear(&heap->oldMarkQueue);
-        HelixWorkQueue_Clear(&heap->oldMarkYoungQueue);
-        HelixWorkQueue_Clear(&heap->oldMarkRawYoungRoots);
-        HelixWorkQueue_Clear(&heap->satbQueue);
-        HelixWorkQueue_Clear(&heap->youngWeakRefQueue);
-        HelixWorkQueue_Clear(&heap->oldWeakRefQueue);
-        HelixWorkQueue_Clear(&heap->oldLvbCopyQueue);
-        HelixArraySliceQueue_ResetAfterFork(&heap->oldMarkArraySliceQueue);
-        HelixArraySliceQueue_ResetAfterFork(&heap->youngEvacArraySliceQueue);
+        // Async-signal-safe post-fork reset: pass NULL for `recycleTo` so
+        // parent-owned deque chunks are dropped without invoking `free()`;
+        // all 8 HelixWorkQueues & 2 ArraySliceQueues were already reset above.
+        HelixChunkDequePool_ResetAll(heap->youngWorkDeque, NULL);
+        HelixChunkDequePool_ResetAll(heap->oldMarkDeque, NULL);
         size_t committedSpans = HelixHeap_CommittedSpans(heap);
         if (heap->spanQueueState != NULL && committedSpans > 0) {
             memset((void *)heap->spanQueueState, 0,

@@ -7,14 +7,87 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef HELIX_WORK_QUEUE_TEST_OVERRIDES
+#ifndef HELIX_FORMAL_TEST
+#error "HELIX_WORK_QUEUE_TEST_OVERRIDES is restricted to formal test kernels"
+#endif
+#include <pthread.h>
+#ifndef HELIX_CACHE_LINE_SIZE
+#define HELIX_CACHE_LINE_SIZE 64
+#endif
+#ifndef HELIX_REQUIRES
+#define HELIX_REQUIRES(...)
+#endif
+typedef pthread_mutex_t helix_mutex_t;
+static inline void helix_mutex_init(helix_mutex_t *m) {
+    pthread_mutex_init(m, NULL);
+}
+static inline void helix_mutex_destroy(helix_mutex_t *m) {
+    pthread_mutex_destroy(m);
+}
+static inline void helix_mutex_lock(helix_mutex_t *m) { pthread_mutex_lock(m); }
+static inline bool helix_mutex_tryLock(helix_mutex_t *m) {
+    return pthread_mutex_trylock(m) == 0;
+}
+static inline void helix_mutex_unlock(helix_mutex_t *m) {
+    pthread_mutex_unlock(m);
+}
+#else
 #include "HelixConstants.h"
 #include "HelixSyncPrimitives.h"
+#endif
 
-// Chunked thread-safe work queue for concurrent marking, young mark-and-copy,
-// SATB overflow buffers, and weak reference discovery.
-// Chunking amortizes lock acquisition over HELIX_WORK_CHUNK_SIZE items.
+// Striped lock-free MPSC chunked work queue (Caffeine StripedBuffer-inspired)
+// for concurrent marking, young mark-and-copy, SATB overflow buffers, Old-LVB
+// copy tracking, and weak reference discovery.
+//
+// Wave C2 architecture (zero global lock, zero global atomic counter):
+//   - `HELIX_WORK_STRIPES` (4) cache-line-isolated MPSC stripes (`lanes[s]`):
+//     each stripe owns its own lock-free Treiber `mpscHead` + `count` (one
+//     producer-hot cache line), its own consumer `lock` + `head` (separate
+//     consumer cache line), and its own lock-free ABA-free `freeCache` +
+//     overflow `freeLock`/`freeList` (64 chunks/stripe = 256 total).
+//   - Producer `PushChunk` is 100% lock-free and touches ONLY its stripe's
+//     cache line (`lanes[s].count++` `seq_cst` before `lanes[s].mpscHead`
+//     `release` CAS).
+//   - Consumers `PopChunk` across disjoint stripes in parallel with zero
+//     cross-stripe lock contention, stealing whole `mpscHead` chains in O(1)
+//     via ABA-free `atomic_exchange(NULL, acquire)`.
+//   - `HelixWorkQueue_ChunkCount` / `IsEmpty` sum the per-stripe counts with
+//     zero locks and zero per-stripe underflow (verified by GenMC #22).
 
+#ifdef HELIX_WORK_QUEUE_TEST_OVERRIDES
+#ifndef HELIX_WORK_CHUNK_SIZE
+#define HELIX_WORK_CHUNK_SIZE 4
+#endif
+#ifndef HELIX_WORK_STRIPES
+#define HELIX_WORK_STRIPES 2U
+#endif
+#ifndef HELIX_WORK_FREE_CACHE_SLOTS
+#define HELIX_WORK_FREE_CACHE_SLOTS 2U
+#endif
+#ifndef HELIX_WORK_FREE_LIST_CAP_PER_STRIPE
+#define HELIX_WORK_FREE_LIST_CAP_PER_STRIPE 4U
+#endif
+#else
 #define HELIX_WORK_CHUNK_SIZE 254
+#define HELIX_WORK_STRIPES 4U
+#define HELIX_WORK_FREE_CACHE_SLOTS 4U
+#define HELIX_WORK_FREE_LIST_CAP_PER_STRIPE 64U
+#endif
+
+#define HELIX_WORK_STRIPE_MASK (HELIX_WORK_STRIPES - 1U)
+_Static_assert((int64_t)(HELIX_WORK_STRIPES) >= 1,
+               "HELIX_WORK_STRIPES must be >= 1");
+_Static_assert((HELIX_WORK_STRIPES & HELIX_WORK_STRIPE_MASK) == 0U,
+               "HELIX_WORK_STRIPES must be a power of two");
+_Static_assert((int64_t)(HELIX_WORK_CHUNK_SIZE) >= 2 &&
+                   ((HELIX_WORK_CHUNK_SIZE % 2) == 0),
+               "HELIX_WORK_CHUNK_SIZE must be even and >= 2");
+_Static_assert((int64_t)(HELIX_WORK_FREE_CACHE_SLOTS) >= 1,
+               "HELIX_WORK_FREE_CACHE_SLOTS must be >= 1");
+_Static_assert((int64_t)(HELIX_WORK_FREE_LIST_CAP_PER_STRIPE) >= 1,
+               "HELIX_WORK_FREE_LIST_CAP_PER_STRIPE must be >= 1");
 
 typedef struct HelixWorkChunk {
     void *items[HELIX_WORK_CHUNK_SIZE];
@@ -22,6 +95,7 @@ typedef struct HelixWorkChunk {
     struct HelixWorkChunk *next;
 } HelixWorkChunk;
 
+#ifndef HELIX_WORK_QUEUE_TEST_OVERRIDES
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(HelixWorkChunk) == 2048,
                "HelixWorkChunk must fit exact 2048-byte power-of-2 size class");
@@ -29,68 +103,175 @@ _Static_assert(sizeof(HelixWorkChunk) == 2048,
 _Static_assert(sizeof(HelixWorkChunk) == 1024,
                "HelixWorkChunk must fit exact 1024-byte power-of-2 size class");
 #endif
+#endif
 _Static_assert((HELIX_WORK_CHUNK_SIZE % 2) == 0,
                "HELIX_WORK_CHUNK_SIZE must be even for half-chunk splitting");
 
-typedef struct HelixWorkQueue {
-    helix_mutex_t lock;
+typedef struct HelixWorkStripe {
+    // Producer-hot cache line: lock-free MPSC Treiber stack + exact stripe
+    // chunk count + lock-free ABA-free chunk recycling slots.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(HelixWorkChunk *) mpscHead;
+    atomic_size_t count;
+    _Atomic(HelixWorkChunk *) freeCache[HELIX_WORK_FREE_CACHE_SLOTS];
+    // Consumer / overflow cache line: completely isolated from producer pushes.
+    _Alignas(HELIX_CACHE_LINE_SIZE) helix_mutex_t lock;
     HelixWorkChunk *head;
-    // Open chunk used to batch single-item pushes so one-element publishes
-    // (e.g. Window A/B Old copies) do not allocate a full 256-entry chunk per
-    // item. Sealed and moved to `head` when full, or returned by PopChunk.
-    HelixWorkChunk *pushChunk;
+    helix_mutex_t freeLock;
     HelixWorkChunk *freeList;
-    atomic_size_t chunkCount;
-    size_t freeChunkCount;
+    atomic_size_t freeChunkCount;
+} HelixWorkStripe;
+
+typedef struct HelixWorkQueue {
+    HelixWorkStripe lanes[HELIX_WORK_STRIPES];
+    // Open chunk used to batch single-item pushes (`HelixWorkQueue_PushItem`)
+    // so one-element publishes (e.g. Window A/B Old copies) do not allocate a
+    // full 254-entry chunk per item. Sealed into a stripe via `PushChunk` when
+    // full, or drained by `PopChunk` once stripes are empty.
+    _Alignas(HELIX_CACHE_LINE_SIZE) helix_mutex_t pushLock;
+    HelixWorkChunk *pushChunk;
+    atomic_size_t pushChunkCount;
 } HelixWorkQueue;
 
+static inline uint32_t helixWorkStripeFromPtr(uintptr_t ptr,
+                                              unsigned shiftBits) {
+    uint32_t x =
+        (uint32_t)(ptr >> shiftBits) ^ (uint32_t)(ptr >> (shiftBits + 7U));
+    x ^= x >> 16;
+    x *= 0x85ebca6bU;
+    x ^= x >> 13;
+    return x & HELIX_WORK_STRIPE_MASK;
+}
+
 static inline void HelixWorkQueue_Init(HelixWorkQueue *q) {
-    helix_mutex_init(&q->lock);
-    q->head = NULL;
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
+        HelixWorkStripe *lane = &q->lanes[s];
+        atomic_init(&lane->mpscHead, NULL);
+        atomic_init(&lane->count, 0U);
+        for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
+            atomic_init(&lane->freeCache[i], NULL);
+        }
+        helix_mutex_init(&lane->lock);
+        lane->head = NULL;
+        helix_mutex_init(&lane->freeLock);
+        lane->freeList = NULL;
+        atomic_init(&lane->freeChunkCount, 0U);
+    }
+    helix_mutex_init(&q->pushLock);
     q->pushChunk = NULL;
-    q->freeList = NULL;
-    atomic_init(&q->chunkCount, 0);
-    q->freeChunkCount = 0;
+    atomic_init(&q->pushChunkCount, 0U);
+}
+
+// Async-signal-safe post-fork reset: reinitializes locks and discards parent-
+// owned chunk pointers without invoking `free()` after multi-threaded `fork()`.
+static inline void HelixWorkQueue_ResetAfterFork(HelixWorkQueue *q) {
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
+        HelixWorkStripe *lane = &q->lanes[s];
+        atomic_store_explicit(&lane->mpscHead, NULL, memory_order_relaxed);
+        atomic_store_explicit(&lane->count, 0U, memory_order_relaxed);
+        for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
+            atomic_store_explicit(&lane->freeCache[i], NULL,
+                                  memory_order_relaxed);
+        }
+        helix_mutex_init(&lane->lock);
+        lane->head = NULL;
+        helix_mutex_init(&lane->freeLock);
+        lane->freeList = NULL;
+        atomic_store_explicit(&lane->freeChunkCount, 0U, memory_order_relaxed);
+    }
+    helix_mutex_init(&q->pushLock);
+    q->pushChunk = NULL;
+    atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_relaxed);
 }
 
 static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
-    HelixWorkChunk *c = q->head;
-    while (c != NULL) {
-        HelixWorkChunk *next = c->next;
-        free(c);
-        c = next;
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
+        HelixWorkStripe *lane = &q->lanes[s];
+        HelixWorkChunk *c = atomic_exchange_explicit(&lane->mpscHead, NULL,
+                                                     memory_order_relaxed);
+        while (c != NULL) {
+            HelixWorkChunk *next = c->next;
+            free(c);
+            c = next;
+        }
+        c = lane->head;
+        while (c != NULL) {
+            HelixWorkChunk *next = c->next;
+            free(c);
+            c = next;
+        }
+        c = lane->freeList;
+        while (c != NULL) {
+            HelixWorkChunk *next = c->next;
+            free(c);
+            c = next;
+        }
+        for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
+            HelixWorkChunk *cached = atomic_exchange_explicit(
+                &lane->freeCache[i], NULL, memory_order_relaxed);
+            if (cached != NULL) {
+                free(cached);
+            }
+        }
+        lane->head = NULL;
+        lane->freeList = NULL;
+        atomic_store_explicit(&lane->count, 0U, memory_order_relaxed);
+        atomic_store_explicit(&lane->freeChunkCount, 0U, memory_order_relaxed);
+        helix_mutex_destroy(&lane->lock);
+        helix_mutex_destroy(&lane->freeLock);
     }
     if (q->pushChunk != NULL) {
         free(q->pushChunk);
+        q->pushChunk = NULL;
     }
-    c = q->freeList;
-    while (c != NULL) {
-        HelixWorkChunk *next = c->next;
-        free(c);
-        c = next;
-    }
-    q->head = NULL;
-    q->pushChunk = NULL;
-    q->freeList = NULL;
-    atomic_store_explicit(&q->chunkCount, 0U, memory_order_relaxed);
-    q->freeChunkCount = 0U;
-    helix_mutex_destroy(&q->lock);
+    atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_relaxed);
+    helix_mutex_destroy(&q->pushLock);
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
     HelixWorkChunk *chunk = NULL;
-    helix_mutex_lock(&q->lock);
-    if (q->freeList != NULL) {
-        chunk = q->freeList;
-        q->freeList = chunk->next;
-        q->freeChunkCount--;
-    }
-    helix_mutex_unlock(&q->lock);
-    if (chunk == NULL) {
-        chunk = (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
-        if (chunk == NULL) {
-            abort();
+    uint32_t start = helixWorkStripeFromPtr((uintptr_t)&chunk, 12U);
+    // 1. Lock-free fast path: check caller's preferred stripe first, then
+    //    siblings. Relaxed pre-check avoids write invalidations on empty slots.
+    for (uint32_t k = 0U; k < HELIX_WORK_STRIPES; k++) {
+        HelixWorkStripe *lane = &q->lanes[(start + k) & HELIX_WORK_STRIPE_MASK];
+        for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
+            if (atomic_load_explicit(&lane->freeCache[i],
+                                     memory_order_relaxed) != NULL) {
+                chunk = atomic_exchange_explicit(&lane->freeCache[i], NULL,
+                                                 memory_order_acquire);
+                if (chunk != NULL) {
+                    chunk->count = 0;
+                    chunk->next = NULL;
+                    return chunk;
+                }
+            }
         }
+    }
+    // 2. Overflow freeList path (per-stripe `freeLock`, never contends with
+    //    consumer `PopChunk` `lane->lock`!).
+    for (uint32_t k = 0U; k < HELIX_WORK_STRIPES; k++) {
+        HelixWorkStripe *lane = &q->lanes[(start + k) & HELIX_WORK_STRIPE_MASK];
+        if (atomic_load_explicit(&lane->freeChunkCount, memory_order_relaxed) ==
+            0U) {
+            continue;
+        }
+        helix_mutex_lock(&lane->freeLock);
+        if (lane->freeList != NULL) {
+            chunk = lane->freeList;
+            lane->freeList = chunk->next;
+            atomic_fetch_sub_explicit(&lane->freeChunkCount, 1U,
+                                      memory_order_relaxed);
+        }
+        helix_mutex_unlock(&lane->freeLock);
+        if (chunk != NULL) {
+            chunk->count = 0;
+            chunk->next = NULL;
+            return chunk;
+        }
+    }
+    chunk = (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
+    if (chunk == NULL) {
+        abort();
     }
     chunk->count = 0;
     chunk->next = NULL;
@@ -100,14 +281,37 @@ static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
 static inline void HelixWorkQueue_RecycleChunk(HelixWorkQueue *q,
                                                HelixWorkChunk *chunk) {
     chunk->count = 0;
-    helix_mutex_lock(&q->lock);
-    if (q->freeChunkCount < 256) {
-        chunk->next = q->freeList;
-        q->freeList = chunk;
-        q->freeChunkCount++;
-        helix_mutex_unlock(&q->lock);
+    chunk->next = NULL;
+    // Distribute recycled chunks by chunk address across all stripes so a
+    // consumer worker feeds every producer stripe's lock-free `freeCache`.
+    uint32_t s = helixWorkStripeFromPtr((uintptr_t)chunk, 10U);
+    HelixWorkStripe *lane = &q->lanes[s];
+    for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
+        if (atomic_load_explicit(&lane->freeCache[i], memory_order_relaxed) ==
+            NULL) {
+            HelixWorkChunk *expected = NULL;
+            if (atomic_compare_exchange_strong_explicit(
+                    &lane->freeCache[i], &expected, chunk, memory_order_release,
+                    memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+    if (atomic_load_explicit(&lane->freeChunkCount, memory_order_relaxed) >=
+        HELIX_WORK_FREE_LIST_CAP_PER_STRIPE) {
+        free(chunk);
+        return;
+    }
+    helix_mutex_lock(&lane->freeLock);
+    if (atomic_load_explicit(&lane->freeChunkCount, memory_order_relaxed) <
+        HELIX_WORK_FREE_LIST_CAP_PER_STRIPE) {
+        chunk->next = lane->freeList;
+        lane->freeList = chunk;
+        atomic_fetch_add_explicit(&lane->freeChunkCount, 1U,
+                                  memory_order_relaxed);
+        helix_mutex_unlock(&lane->freeLock);
     } else {
-        helix_mutex_unlock(&q->lock);
+        helix_mutex_unlock(&lane->freeLock);
         free(chunk);
     }
 }
@@ -119,79 +323,155 @@ static inline void HelixWorkQueue_PushChunk(HelixWorkQueue *q,
             HelixWorkQueue_RecycleChunk(q, chunk);
         return;
     }
-    helix_mutex_lock(&q->lock);
-    chunk->next = q->head;
-    q->head = chunk;
-    atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
-    helix_mutex_unlock(&q->lock);
+    uint32_t s = helixWorkStripeFromPtr((uintptr_t)&chunk, 12U);
+    HelixWorkStripe *lane = &q->lanes[s];
+    // Increment stripe `count` BEFORE publishing `chunk` onto `mpscHead`:
+    //   1. Guarantees `lane->count` never underflows when a consumer steals
+    //      `chunk` via `atomic_exchange(&lane->mpscHead, NULL)` and decrements
+    //      `lane->count` (`release` CAS synchronizes-with `acquire` exchange).
+    //   2. `seq_cst` pairs with multi-core Dekker termination rendezvous.
+    atomic_fetch_add_explicit(&lane->count, 1U, memory_order_seq_cst);
+    HelixWorkChunk *oldHead =
+        atomic_load_explicit(&lane->mpscHead, memory_order_relaxed);
+    do {
+        chunk->next = oldHead;
+    } while (!atomic_compare_exchange_strong_explicit(
+        &lane->mpscHead, &oldHead, chunk, memory_order_release,
+        memory_order_relaxed));
+}
+
+static inline void helixWorkStripeSpliceMpscLocked(HelixWorkStripe *lane)
+    HELIX_REQUIRES(&lane->lock) {
+    HelixWorkChunk *stolen =
+        atomic_exchange_explicit(&lane->mpscHead, NULL, memory_order_acquire);
+    if (stolen == NULL) {
+        return;
+    }
+    if (lane->head == NULL) {
+        lane->head = stolen;
+        return;
+    }
+    HelixWorkChunk *tail = stolen;
+    while (tail->next != NULL) {
+        tail = tail->next;
+    }
+    tail->next = lane->head;
+    lane->head = stolen;
+}
+
+static inline HelixWorkChunk *helixWorkStripePopLocked(HelixWorkStripe *lane)
+    HELIX_REQUIRES(&lane->lock) {
+    HelixWorkChunk *chunk = lane->head;
+    if (chunk == NULL) {
+        HelixWorkChunk *stolen = atomic_exchange_explicit(&lane->mpscHead, NULL,
+                                                          memory_order_acquire);
+        if (stolen != NULL) {
+            lane->head = stolen;
+            chunk = stolen;
+        }
+    }
+    if (chunk != NULL) {
+        lane->head = chunk->next;
+        chunk->next = NULL;
+        atomic_fetch_sub_explicit(&lane->count, 1U, memory_order_release);
+    }
+    return chunk;
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_PopChunk(HelixWorkQueue *q) {
-    helix_mutex_lock(&q->lock);
-    HelixWorkChunk *chunk = q->head;
-    if (chunk != NULL) {
-        q->head = chunk->next;
-        chunk->next = NULL;
-        atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
-    } else {
-        chunk = q->pushChunk;
+    uint32_t start = helixWorkStripeFromPtr((uintptr_t)&start, 12U);
+    // Pass 1 (Caffeine tryLock-first): scan non-empty stripes without blocking
+    // behind another consumer so parallel GC workers spread onto free stripes.
+    bool sawContended = false;
+    for (uint32_t k = 0U; k < HELIX_WORK_STRIPES; k++) {
+        HelixWorkStripe *lane = &q->lanes[(start + k) & HELIX_WORK_STRIPE_MASK];
+        if (atomic_load_explicit(&lane->count, memory_order_acquire) == 0U) {
+            continue;
+        }
+        if (!helix_mutex_tryLock(&lane->lock)) {
+            sawContended = true;
+            continue;
+        }
+        HelixWorkChunk *chunk = helixWorkStripePopLocked(lane);
+        helix_mutex_unlock(&lane->lock);
+        if (chunk != NULL) {
+            return chunk;
+        }
+    }
+    // Pass 2 (blocking fallback): only when all non-empty stripes were
+    // momentarily held by sibling consumers, guaranteeing lossless draining.
+    if (sawContended) {
+        for (uint32_t k = 0U; k < HELIX_WORK_STRIPES; k++) {
+            HelixWorkStripe *lane =
+                &q->lanes[(start + k) & HELIX_WORK_STRIPE_MASK];
+            if (atomic_load_explicit(&lane->count, memory_order_acquire) ==
+                0U) {
+                continue;
+            }
+            helix_mutex_lock(&lane->lock);
+            HelixWorkChunk *chunk = helixWorkStripePopLocked(lane);
+            helix_mutex_unlock(&lane->lock);
+            if (chunk != NULL) {
+                return chunk;
+            }
+        }
+    }
+    if (atomic_load_explicit(&q->pushChunkCount, memory_order_acquire) > 0U) {
+        helix_mutex_lock(&q->pushLock);
+        HelixWorkChunk *chunk = q->pushChunk;
         if (chunk != NULL) {
             q->pushChunk = NULL;
             chunk->next = NULL;
-            atomic_fetch_sub_explicit(&q->chunkCount, 1, memory_order_release);
+            atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_release);
         }
+        helix_mutex_unlock(&q->pushLock);
+        return chunk;
     }
-    helix_mutex_unlock(&q->lock);
-    return chunk;
+    return NULL;
 }
 
 static inline void HelixWorkQueue_PushItem(HelixWorkQueue *q, void *item) {
     HelixWorkChunk *discard = NULL;
-    helix_mutex_lock(&q->lock);
+    helix_mutex_lock(&q->pushLock);
     HelixWorkChunk *pc = q->pushChunk;
+    bool newPushChunk = false;
     if (pc == NULL) {
-        if (q->freeList != NULL) {
-            pc = q->freeList;
-            q->freeList = pc->next;
-            q->freeChunkCount--;
-            pc->count = 0;
-            pc->next = NULL;
-            q->pushChunk = pc;
-            atomic_fetch_add_explicit(&q->chunkCount, 1, memory_order_release);
+        helix_mutex_unlock(&q->pushLock);
+        HelixWorkChunk *fresh = HelixWorkQueue_AllocChunk(q);
+        helix_mutex_lock(&q->pushLock);
+        pc = q->pushChunk;
+        if (pc == NULL) {
+            fresh->count = 0;
+            fresh->next = NULL;
+            q->pushChunk = fresh;
+            newPushChunk = true;
+            pc = fresh;
         } else {
-            helix_mutex_unlock(&q->lock);
-            HelixWorkChunk *fresh =
-                (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
-            if (fresh == NULL)
-                abort();
-            helix_mutex_lock(&q->lock);
-            pc = q->pushChunk;
-            if (pc == NULL) {
-                fresh->count = 0;
-                fresh->next = NULL;
-                q->pushChunk = fresh;
-                atomic_fetch_add_explicit(&q->chunkCount, 1,
-                                          memory_order_release);
-                pc = fresh;
-            } else {
-                discard = fresh;
-            }
+            discard = fresh;
         }
     }
     pc->items[pc->count++] = item;
     if (pc->count == HELIX_WORK_CHUNK_SIZE) {
-        pc->next = q->head;
-        q->head = pc;
+        // Publish full chunk to a lock-free stripe BEFORE clearing
+        // `pushChunkCount` so `HelixWorkQueue_ChunkCount` never dips to 0.
         q->pushChunk = NULL;
+        HelixWorkQueue_PushChunk(q, pc);
+        atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_release);
+    } else if (newPushChunk) {
+        atomic_store_explicit(&q->pushChunkCount, 1U, memory_order_seq_cst);
     }
-    helix_mutex_unlock(&q->lock);
-    if (discard != NULL)
-        free(discard);
+    helix_mutex_unlock(&q->pushLock);
+    if (discard != NULL) {
+        HelixWorkQueue_RecycleChunk(q, discard);
+    }
 }
 
 static inline void HelixWorkQueue_PushItems(HelixWorkQueue *q, void **items,
                                             size_t count) {
-    if (count == 1 && items != NULL) {
+    if (items == NULL || count == 0U) {
+        return;
+    }
+    if (count == 1U) {
         HelixWorkQueue_PushItem(q, items[0]);
         return;
     }
@@ -201,40 +481,57 @@ static inline void HelixWorkQueue_PushItems(HelixWorkQueue *q, void **items,
         size_t take = count - offset;
         if (take > HELIX_WORK_CHUNK_SIZE)
             take = HELIX_WORK_CHUNK_SIZE;
-        for (size_t i = 0; i < take; i++) {
-            chunk->items[i] = items[offset + i];
-        }
+        memcpy(chunk->items, &items[offset], take * sizeof(void *));
         chunk->count = take;
         HelixWorkQueue_PushChunk(q, chunk);
         offset += take;
     }
 }
 
-static inline bool HelixWorkQueue_IsEmpty(HelixWorkQueue *q) {
-    helix_mutex_lock(&q->lock);
-    bool empty = (q->head == NULL && q->pushChunk == NULL);
-    helix_mutex_unlock(&q->lock);
-    return empty;
+static inline size_t HelixWorkQueue_ChunkCount(const HelixWorkQueue *q) {
+    // `seq_cst` loads pair strictly with `seq_cst` `lane->count++` /
+    // `pushChunkCount = 1` and worker Dekker termination rendezvous under RC11.
+    size_t total =
+        atomic_load_explicit(&q->pushChunkCount, memory_order_seq_cst);
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
+        total += atomic_load_explicit(&q->lanes[s].count, memory_order_seq_cst);
+    }
+    return total;
 }
 
-static inline size_t HelixWorkQueue_ChunkCount(const HelixWorkQueue *q) {
-    return atomic_load_explicit(&q->chunkCount, memory_order_acquire);
+static inline bool HelixWorkQueue_IsEmpty(const HelixWorkQueue *q) {
+    return HelixWorkQueue_ChunkCount(q) == 0U;
 }
 
 static inline bool HelixWorkQueue_CountAtLeast(HelixWorkQueue *q,
                                                size_t threshold) {
     if (threshold == 0U)
         return true;
+    if (HelixWorkQueue_ChunkCount(q) == 0U)
+        return false;
     size_t total = 0U;
-    helix_mutex_lock(&q->lock);
-    if (q->pushChunk != NULL) {
-        total += q->pushChunk->count;
+    if (atomic_load_explicit(&q->pushChunkCount, memory_order_acquire) > 0U) {
+        helix_mutex_lock(&q->pushLock);
+        if (q->pushChunk != NULL) {
+            total += q->pushChunk->count;
+        }
+        helix_mutex_unlock(&q->pushLock);
+        if (total >= threshold)
+            return true;
     }
-    for (HelixWorkChunk *c = q->head; c != NULL && total < threshold;
-         c = c->next) {
-        total += c->count;
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES && total < threshold; s++) {
+        HelixWorkStripe *lane = &q->lanes[s];
+        if (atomic_load_explicit(&lane->count, memory_order_acquire) == 0U) {
+            continue;
+        }
+        helix_mutex_lock(&lane->lock);
+        helixWorkStripeSpliceMpscLocked(lane);
+        for (HelixWorkChunk *c = lane->head; c != NULL && total < threshold;
+             c = c->next) {
+            total += c->count;
+        }
+        helix_mutex_unlock(&lane->lock);
     }
-    helix_mutex_unlock(&q->lock);
     return total >= threshold;
 }
 
@@ -416,7 +713,13 @@ static inline void HelixArraySliceQueue_Destroy(HelixArraySliceQueue *q) {
     helix_mutex_destroy(&q->lock);
 }
 
+#ifdef HELIX_WORK_QUEUE_HEADER_ONLY
+#ifndef HELIX_FORMAL_TEST
+#error "HELIX_WORK_QUEUE_HEADER_ONLY is restricted to formal test kernels"
+#endif
+#else
 #include "HelixChunkDeque.h"
 #include "HelixSpanRing.h"
+#endif
 
 #endif // HELIX_WORK_QUEUE_H

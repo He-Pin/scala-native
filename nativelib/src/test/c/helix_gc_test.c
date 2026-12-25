@@ -2271,7 +2271,7 @@ static NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     }
     // Half-chunk splitting must have exposed multiple 128-item chunks to `q`
     // while keeping local items in `ls.cur`:
-    assert(q.chunkCount >= 6);
+    assert(HelixWorkQueue_ChunkCount(&q) >= 6);
     assert(ls.cur != NULL && ls.cur->count > 0);
 
     size_t popped = 0;
@@ -19415,6 +19415,246 @@ test_boxed_interior_pointers_keep_young_medium_humongous_alive(void) {
            "OK)\n");
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test69WorkQueueCtx {
+    HelixWorkQueue q;
+    atomic_int startGate;
+    atomic_int producersLeft;
+    atomic_uint_fast64_t consumedCount;
+    atomic_uint_fast64_t consumedXor;
+    atomic_uint_fast64_t consumedSum;
+    uint32_t batchesPerProducer;
+    uint32_t batchLen;
+} Test69WorkQueueCtx;
+
+typedef struct Test69ProducerArg {
+    Test69WorkQueueCtx *ctx;
+    uint32_t tid;
+} Test69ProducerArg;
+
+static void *test69ProducerFn(void *raw) {
+    Test69ProducerArg *arg = (Test69ProducerArg *)raw;
+    Test69WorkQueueCtx *ctx = arg->ctx;
+    void *buf[64];
+    while (atomic_load_explicit(&ctx->startGate, memory_order_acquire) == 0) {
+        Helix_CpuPause();
+    }
+    for (uint32_t b = 0U; b < ctx->batchesPerProducer; b++) {
+        uintptr_t baseTag =
+            ((uintptr_t)(arg->tid + 1U) << 20) | ((uintptr_t)(b + 1U) << 8);
+        for (uint32_t i = 0U; i < ctx->batchLen; i++) {
+            buf[i] = (void *)(baseTag | (uintptr_t)(i + 1U));
+        }
+        HelixWorkQueue_PushItems(&ctx->q, buf, ctx->batchLen);
+        if ((b & 15U) == 0U) {
+            HelixWorkQueue_PushItem(&ctx->q,
+                                    (void *)(baseTag | (uintptr_t)0xF0U));
+        }
+    }
+    atomic_fetch_sub_explicit(&ctx->producersLeft, 1, memory_order_release);
+    return NULL;
+}
+
+static void *test69ConsumerFn(void *raw) {
+    Test69WorkQueueCtx *ctx = (Test69WorkQueueCtx *)raw;
+    while (atomic_load_explicit(&ctx->startGate, memory_order_acquire) == 0) {
+        Helix_CpuPause();
+    }
+    uint64_t localCnt = 0ULL;
+    uint64_t localXor = 0ULL;
+    uint64_t localSum = 0ULL;
+    for (;;) {
+        HelixWorkChunk *c = HelixWorkQueue_PopChunk(&ctx->q);
+        if (c != NULL) {
+            localCnt += (uint64_t)c->count;
+            for (size_t i = 0U; i < c->count; i++) {
+                uint64_t v = (uint64_t)(uintptr_t)c->items[i];
+                localXor ^= v;
+                localSum += v;
+            }
+            HelixWorkQueue_RecycleChunk(&ctx->q, c);
+            continue;
+        }
+        if (atomic_load_explicit(&ctx->producersLeft, memory_order_acquire) ==
+                0 &&
+            HelixWorkQueue_IsEmpty(&ctx->q)) {
+            break;
+        }
+        Helix_CpuPause();
+    }
+    atomic_fetch_add_explicit(&ctx->consumedCount, localCnt,
+                              memory_order_relaxed);
+    atomic_fetch_xor_explicit(&ctx->consumedXor, localXor,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&ctx->consumedSum, localSum,
+                              memory_order_relaxed);
+    return NULL;
+}
+#endif
+
+static void test_workqueue_lockfree_mpsc_and_free_cache(void) {
+    printf("[Test 69] Lock-Free MPSC HelixWorkQueue & ABA-Free freeCache...\n");
+
+    // 1. Single-threaded MPSC PushItems/PushItem, CountAtLeast over mpscHead,
+    //    freeCache reuse, Clear, ResetAfterFork, and leak-free Destroy.
+    HelixWorkQueue q;
+    HelixWorkQueue_Init(&q);
+    assert(HelixWorkQueue_IsEmpty(&q));
+    assert(HelixWorkQueue_ChunkCount(&q) == 0U);
+    assert(!HelixWorkQueue_CountAtLeast(&q, 1U));
+    assert(HelixWorkQueue_PopChunk(&q) == NULL);
+
+    void *batch[64];
+    for (size_t i = 0U; i < 64U; i++) {
+        batch[i] = (void *)(uintptr_t)(i + 1U);
+    }
+    HelixWorkQueue_PushItems(&q, batch, 64U);
+    HelixWorkQueue_PushItem(&q, (void *)(uintptr_t)999U);
+    assert(!HelixWorkQueue_IsEmpty(&q));
+    assert(HelixWorkQueue_ChunkCount(&q) == 2U);
+    assert(HelixWorkQueue_CountAtLeast(&q, 65U));
+    assert(!HelixWorkQueue_CountAtLeast(&q, 66U));
+
+    size_t poppedTotal = 0U;
+    HelixWorkChunk *c = NULL;
+    while ((c = HelixWorkQueue_PopChunk(&q)) != NULL) {
+        poppedTotal += c->count;
+        HelixWorkQueue_RecycleChunk(&q, c);
+    }
+    assert(poppedTotal == 65U);
+    assert(HelixWorkQueue_IsEmpty(&q));
+
+    // Verify lock-free freeCache holds recycled chunks & returns them cleanly.
+    uint32_t cachedSlots = 0U;
+    for (uint32_t st = 0U; st < HELIX_WORK_STRIPES; st++) {
+        for (uint32_t s = 0U; s < HELIX_WORK_FREE_CACHE_SLOTS; s++) {
+            if (atomic_load_explicit(&q.lanes[st].freeCache[s],
+                                     memory_order_acquire) != NULL) {
+                cachedSlots++;
+            }
+        }
+    }
+    assert(cachedSlots >= 1U);
+
+    HelixWorkQueue_PushItems(&q, batch, 64U);
+    HelixWorkQueue_Clear(&q);
+    assert(HelixWorkQueue_IsEmpty(&q));
+    HelixWorkQueue_Destroy(&q);
+
+    // Verify ResetAfterFork discards populated mpscHead & freeCache chunks
+    // WITHOUT invoking free() (stack-allocated chunks would abort on free()).
+    HelixWorkQueue forkQ;
+    HelixWorkQueue_Init(&forkQ);
+    HelixWorkChunk stackQueued;
+    memset(&stackQueued, 0, sizeof(stackQueued));
+    stackQueued.items[0] = (void *)(uintptr_t)0x1234U;
+    stackQueued.count = 1U;
+    HelixWorkQueue_PushChunk(&forkQ, &stackQueued);
+    HelixWorkChunk stackCached;
+    memset(&stackCached, 0, sizeof(stackCached));
+    HelixWorkQueue_RecycleChunk(&forkQ, &stackCached);
+    assert(HelixWorkQueue_ChunkCount(&forkQ) == 1U);
+    HelixWorkQueue_ResetAfterFork(&forkQ);
+    assert(HelixWorkQueue_IsEmpty(&forkQ));
+    assert(HelixWorkQueue_ChunkCount(&forkQ) == 0U);
+    for (uint32_t st = 0U; st < HELIX_WORK_STRIPES; st++) {
+        assert(atomic_load_explicit(&forkQ.lanes[st].mpscHead,
+                                    memory_order_relaxed) == NULL);
+        assert(atomic_load_explicit(&forkQ.lanes[st].count,
+                                    memory_order_relaxed) == 0U);
+        for (uint32_t s = 0U; s < HELIX_WORK_FREE_CACHE_SLOTS; s++) {
+            assert(atomic_load_explicit(&forkQ.lanes[st].freeCache[s],
+                                        memory_order_relaxed) == NULL);
+        }
+    }
+    HelixWorkQueue_Destroy(&forkQ);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 2. Concurrent 4-producer x 2-consumer MPSC + PushItem + freeCache soak.
+    Test69WorkQueueCtx *ctx =
+        (Test69WorkQueueCtx *)calloc(1U, sizeof(Test69WorkQueueCtx));
+    assert(ctx != NULL);
+    HelixWorkQueue_Init(&ctx->q);
+    const uint32_t nProd = 4U;
+    const uint32_t nCons = 2U;
+    ctx->batchesPerProducer = 640U;
+    ctx->batchLen = 64U;
+    atomic_init(&ctx->startGate, 0);
+    atomic_init(&ctx->producersLeft, (int)nProd);
+    atomic_init(&ctx->consumedCount, 0ULL);
+    atomic_init(&ctx->consumedXor, 0ULL);
+    atomic_init(&ctx->consumedSum, 0ULL);
+
+    uint64_t expectedCount = 0ULL;
+    uint64_t expectedXor = 0ULL;
+    uint64_t expectedSum = 0ULL;
+    for (uint32_t t = 0U; t < nProd; t++) {
+        for (uint32_t b = 0U; b < ctx->batchesPerProducer; b++) {
+            uintptr_t baseTag =
+                ((uintptr_t)(t + 1U) << 20) | ((uintptr_t)(b + 1U) << 8);
+            for (uint32_t i = 0U; i < ctx->batchLen; i++) {
+                uint64_t v = (uint64_t)(baseTag | (uintptr_t)(i + 1U));
+                expectedXor ^= v;
+                expectedSum += v;
+                expectedCount++;
+            }
+            if ((b & 15U) == 0U) {
+                uint64_t v = (uint64_t)(baseTag | (uintptr_t)0xF0U);
+                expectedXor ^= v;
+                expectedSum += v;
+                expectedCount++;
+            }
+        }
+    }
+
+    pthread_t prods[4], cons[2];
+    Test69ProducerArg pargs[4];
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (uint32_t t = 0U; t < nProd; t++) {
+        pargs[t].ctx = ctx;
+        pargs[t].tid = t;
+        int rc = pthread_create(&prods[t], NULL, test69ProducerFn, &pargs[t]);
+        assert(rc == 0);
+        (void)rc;
+    }
+    for (uint32_t ci = 0U; ci < nCons; ci++) {
+        int rc = pthread_create(&cons[ci], NULL, test69ConsumerFn, ctx);
+        assert(rc == 0);
+        (void)rc;
+    }
+    atomic_store_explicit(&ctx->startGate, 1, memory_order_release);
+    for (uint32_t t = 0U; t < nProd; t++) {
+        int rc = pthread_join(prods[t], NULL);
+        assert(rc == 0);
+        (void)rc;
+    }
+    for (uint32_t ci = 0U; ci < nCons; ci++) {
+        int rc = pthread_join(cons[ci], NULL);
+        assert(rc == 0);
+        (void)rc;
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    assert(atomic_load_explicit(&ctx->consumedCount, memory_order_acquire) ==
+           expectedCount);
+    assert(atomic_load_explicit(&ctx->consumedXor, memory_order_acquire) ==
+           expectedXor);
+    assert(atomic_load_explicit(&ctx->consumedSum, memory_order_acquire) ==
+           expectedSum);
+    assert(HelixWorkQueue_IsEmpty(&ctx->q));
+    for (uint32_t st = 0U; st < HELIX_WORK_STRIPES; st++) {
+        assert(atomic_load_explicit(&ctx->q.lanes[st].mpscHead,
+                                    memory_order_acquire) == NULL);
+        assert(atomic_load_explicit(&ctx->q.lanes[st].count,
+                                    memory_order_acquire) == 0U);
+    }
+    HelixWorkQueue_Destroy(&ctx->q);
+    free(ctx);
+#endif
+    printf("  [Test 69] PASS (lock-free MPSC PushChunk/PushItems, freeCache "
+           "reuse, CountAtLeast, ResetAfterFork & 4P2C exact-once XOR OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -19522,6 +19762,7 @@ int main(void) {
     test_wave32_nommu_backing_store_arena_and_playdate_realloc();
     test_wave32_micro_regions_16k_32k_and_odd_rset_cards();
     test_boxed_interior_pointers_keep_young_medium_humongous_alive();
+    test_workqueue_lockfree_mpsc_and_free_cache();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;
