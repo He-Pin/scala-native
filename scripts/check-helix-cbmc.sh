@@ -125,6 +125,7 @@ run_case "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_
 run_case "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c" ""
 run_case "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
 run_case "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" ""
+run_case "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" ""
 run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
 run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
 echo "ALL HELIX GC CBMC REAL-C PROOFS PASSED."

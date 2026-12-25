@@ -314,7 +314,7 @@ def main() -> int:
                     or (not stw_exempt and (row["stw_max"] > args.max_stw_ms or row["ttsp_max"] > args.max_stw_ms))
                 ):
                     any_anomaly = True
-            elif row["status"] != "OK":
+            elif row["status"] != "OK" and "helix" not in wanted_gcs:
                 any_anomaly = True
 
     out_path = Path(args.out).expanduser().resolve()

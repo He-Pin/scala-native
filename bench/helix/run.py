@@ -14,6 +14,7 @@ red-line / baseline regression gates:
   4. fuzz       (`suites/fuzz.py`): deterministic randomized GC param fuzzing
   5. actor_vt   (`suites/actor_vt.py`): Pekko-style 1M..12M actors + delimcc VTs
   6. medium_buf (`suites/medium_buf.py`): bimodal `(0.5R, 2.0R]` medium-buffer pool
+  7. game_loop  (`suites/game_loop.py`): Playdate 50 FPS + 60/120 FPS game loop
 
 All artifacts (JSON reports + raw logs + summary.json) are stored under
 `target/Release/helix_bench_results/<tag>/` (never in system temp directories).
@@ -36,7 +37,7 @@ SUITES_DIR = BENCH_ROOT / "suites"
 REPO_ROOT = BENCH_ROOT.parent.parent
 RESULTS_ROOT = REPO_ROOT / "target" / "Release" / "helix_bench_results"
 TMP_DIR = REPO_ROOT / "target" / "Debug"
-VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt", "medium_buf")
+VALID_SUITES = ("sjsonnet", "http4s", "grpc", "scalafmt", "fuzz", "actor_vt", "medium_buf", "game_loop")
 
 
 def git_short_rev() -> str:
@@ -199,6 +200,7 @@ def check_binary_freshness(suites: list[str], args: argparse.Namespace) -> list[
     stress_dir = REPO_ROOT / "target" / "Release" / "helix_stress_suite"
     actor_dir = REPO_ROOT / "target" / "Release" / "helix_actor_vt_bench"
     med_dir = REPO_ROOT / "target" / "Release" / "helix_medium_buf_bench"
+    game_dir = REPO_ROOT / "target" / "Release" / "helix_game_loop_bench"
 
     checks: list[tuple[str, Path | None]] = []
     if "sjsonnet" in suites:
@@ -236,6 +238,10 @@ def check_binary_freshness(suites: list[str], args: argparse.Namespace) -> list[
         checks.append(("vtPingPongHelix", _first_exec([actor_dir / "vtPingPongHelix"])))
     if "medium_buf" in suites and args.medium_buf_gc in ("helix", "both"):
         checks.append(("mediumBufHelix", _first_exec([med_dir / "mediumBufHelix"])))
+    if "game_loop" in suites and any(
+        p.strip() != "commix" for p in args.game_loop_profiles.split(",") if p.strip()
+    ):
+        checks.append(("gameLoopHelix", _first_exec([game_dir / "gameLoopHelix"])))
 
     stale: list[str] = []
     if checks:
@@ -451,6 +457,43 @@ def summarize_dir(out_dir: Path) -> dict:
             "rss_by_tier": {r["tier"]: r.get("rss_mb", 0.0) for r in h_rows},
             "any_anomaly": bool(d.get("any_anomaly", False)),
         }
+
+    gl = out_dir / "game_loop.json"
+    if gl.exists():
+        d = json.loads(gl.read_text())
+        res = d.get("results", {})
+        hp_rows = [r for r in res.get("helix", []) if not r.get("skipped_ram")]
+        he_rows = [r for r in res.get("helix_eco", []) if not r.get("skipped_ram")]
+        hh_rows = [r for r in res.get("helix_hint", []) if not r.get("skipped_ram")]
+        heh_rows = [r for r in res.get("helix_eco_hint", []) if not r.get("skipped_ram")]
+        c_rows = [r for r in res.get("commix", []) if not r.get("skipped_ram")]
+        all_h = hp_rows + he_rows + hh_rows + heh_rows
+        primary_h = hh_rows or hp_rows or heh_rows or he_rows
+        failed = [
+            f"{r['profile']}:{r['tier']}" for r in all_h
+            if r.get("status") != "OK" or r.get("full_cnt", 0) > 0 or r.get("warn_count", 0) > 0
+        ]
+        c_failed = [r["tier"] for r in c_rows if r.get("status") != "OK"]
+        summary["game_loop"] = {
+            "requested_profiles": d.get("requested_profiles", []),
+            "tiers": len(hp_rows),
+            "eco_tiers": len(he_rows),
+            "hint_tiers": len(hh_rows) + len(heh_rows),
+            "commix_tiers": len(c_rows),
+            "failed_tiers": failed,
+            "commix_failed_tiers": c_failed,
+            "max_stw_ms": max((r.get("stw_max") or 0.0 for r in all_h), default=0.0),
+            "max_work_ms": max((r.get("work_max") or 0.0 for r in all_h), default=0.0),
+            "commix_max_stw_ms": max((r.get("stw_max") or 0.0 for r in c_rows), default=0.0),
+            "full_gc": sum(r.get("full_cnt") or 0 for r in all_h),
+            "warnings": sum(r.get("warn_count") or 0 for r in all_h),
+            "dropped_total": sum(r.get("dropped_frames") or 0 for r in primary_h),
+            "all_dropped_total": sum(r.get("dropped_frames") or 0 for r in all_h),
+            "commix_dropped_total": sum(r.get("dropped_frames") or 0 for r in c_rows),
+            "p99_by_tier": {r["tier"]: r.get("frame_p99_ms") or 0.0 for r in primary_h},
+            "low1_by_tier": {r["tier"]: r.get("low_1pct_fps") or 0.0 for r in primary_h},
+            "any_anomaly": bool(d.get("any_anomaly", False)),
+        }
     return summary
 
 
@@ -586,7 +629,32 @@ def evaluate_verdict(cur: dict, prev: dict, max_stw_ms: float) -> bool:
             or c["any_anomaly"]
         ):
             passed = False
-        if c.get("commix_tiers", 0) > 0 and c.get("commix_failed_tiers"):
+        if c["tiers"] == 0 and c.get("commix_tiers", 0) > 0 and c.get("commix_failed_tiers"):
+            passed = False
+
+    if "game_loop" in cur:
+        c = cur["game_loop"]
+        p = prev.get("game_loop", {})
+        h_total = c["tiers"] + c["eco_tiers"] + c.get("hint_tiers", 0)
+        print(
+            f"  game_lp  | helix={c['tiers']} eco={c['eco_tiers']} hint={c.get('hint_tiers', 0)} failed={c['failed_tiers']} | "
+            f"commix={c.get('commix_tiers', 0)} failed={c.get('commix_failed_tiers', [])} | "
+            f"drop(H/C)={c['dropped_total']}/{c['commix_dropped_total']} | "
+            f"STWmax={c['max_stw_ms']:.3f}ms (prev={p.get('max_stw_ms')}) | "
+            f"WrkMax={c['max_work_ms']:.3f}ms | full={c['full_gc']} | warns={c['warnings']}"
+        )
+        requested_h = any(p != "commix" for p in c.get("requested_profiles", []))
+        if h_total + c.get("commix_tiers", 0) == 0 or (requested_h and h_total == 0):
+            passed = False
+        if h_total > 0 and (
+            c["failed_tiers"]
+            or (not checkmark_exempt and c["max_stw_ms"] > max_stw_ms)
+            or c["full_gc"] > 0
+            or c["warnings"] > 0
+            or c["any_anomaly"]
+        ):
+            passed = False
+        if h_total == 0 and c.get("commix_tiers", 0) > 0 and c.get("commix_failed_tiers"):
             passed = False
 
     stw_label = "exempt (CHECKMARK/VERIFY)" if checkmark_exempt else f"<= {max_stw_ms:g}ms"
@@ -665,6 +733,17 @@ def write_summary_markdown(
             f"| medium_buf | {key} | {c['max_stw_ms']:.3f}ms | {c['max_work_ms']:.3f}ms | "
             f"{c['full_gc']} | {c['warnings']}/{len(c['failed_tiers'])} | {delta} |"
         )
+    if "game_loop" in cur:
+        c = cur["game_loop"]
+        p = prev.get("game_loop", {})
+        low1 = c.get("low1_by_tier", {})
+        key = ", ".join(f"{t.split('_')[0]}:{v:.1f}fps" for t, v in low1.items()) or f"{c['tiers']} tiers"
+        pstw = p.get("max_stw_ms")
+        delta = f"STW {c['max_stw_ms'] - pstw:+.3f}ms" if pstw is not None else "-"
+        lines.append(
+            f"| game_loop | {key} (drop {c['dropped_total']} vs C:{c['commix_dropped_total']}) | {c['max_stw_ms']:.3f}ms | "
+            f"{c['max_work_ms']:.3f}ms | {c['full_gc']} | {c['warnings']}/{len(c['failed_tiers'])} | {delta} |"
+        )
     if "fuzz" in cur:
         c = cur["fuzz"]
         lines.append(
@@ -683,12 +762,12 @@ def main() -> int:
         "--preset",
         choices=["quick", "standard", "full"],
         default="standard",
-        help="quick: fast subset; standard: all 6 core suites (sjsonnet+http4s+grpc+scalafmt+actor_vt+medium_buf); full: standard+fuzz",
+        help="quick: fast subset; standard: all 7 core suites (sjsonnet+http4s+grpc+scalafmt+actor_vt+medium_buf+game_loop); full: standard+fuzz",
     )
     ap.add_argument(
         "--suites",
         default="",
-        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt,medium_buf",
+        help="Comma-separated override from: sjsonnet,http4s,scalafmt,grpc,fuzz,actor_vt,medium_buf,game_loop",
     )
     ap.add_argument("--tag", default=f"run_{git_short_rev()}_{int(time.time())}")
     ap.add_argument("--out-root", default=str(RESULTS_ROOT))
@@ -707,6 +786,8 @@ def main() -> int:
     ap.add_argument("--vt-tiers", default="")
     ap.add_argument("--medium-buf-gc", choices=["helix", "commix", "both"], default="both")
     ap.add_argument("--medium-buf-tiers", default="")
+    ap.add_argument("--game-loop-profiles", default="helix,helix_eco,helix_hint,helix_eco_hint,commix")
+    ap.add_argument("--game-loop-tiers", default="")
     ap.add_argument("--fuzz-trials", type=int, default=8)
     ap.add_argument("--fuzz-seed", type=int, default=42)
     ap.add_argument(
@@ -735,11 +816,11 @@ def main() -> int:
             )
             return 2
     elif args.preset == "quick":
-        suites = ["sjsonnet", "http4s", "scalafmt"]
+        suites = ["sjsonnet", "http4s", "scalafmt", "game_loop"]
     elif args.preset == "full":
-        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf", "fuzz"]
+        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf", "game_loop", "fuzz"]
     else:
-        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf"]
+        suites = ["sjsonnet", "http4s", "grpc", "scalafmt", "actor_vt", "medium_buf", "game_loop"]
 
     for flag_name, bin_arg in (
         ("--sjsonnet-helix-bin", args.sjsonnet_helix_bin),
@@ -888,6 +969,21 @@ def main() -> int:
         elif args.preset == "quick":
             cmd += ["--tiers", "64M,256M,1G", "--duration", "4"]
         rcs["medium_buf"] = run_step("medium_buf", cmd, out_dir / "medium_buf.log", env, args.step_timeout_sec, args.compact)
+
+    if "game_loop" in suites:
+        cmd = [
+            sys.executable,
+            str(SUITES_DIR / "game_loop.py"),
+            "--profiles", args.game_loop_profiles,
+            "--max-stw-ms", str(suite_stw_ms),
+            "--fail-on-anomaly",
+            "--out", str(out_dir / "game_loop.json"),
+        ]
+        if args.game_loop_tiers:
+            cmd += ["--tiers", args.game_loop_tiers]
+        elif args.preset == "quick":
+            cmd += ["--tiers", "16M_playdate_50fps,64M_handheld_120fps,256M_console_120fps", "--frames", "240"]
+        rcs["game_loop"] = run_step("game_loop", cmd, out_dir / "game_loop.log", env, args.step_timeout_sec, args.compact)
 
     summary = summarize_dir(out_dir)
     summary["git_rev"] = git_short_rev()

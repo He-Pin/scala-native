@@ -47,4 +47,12 @@ void HelixAssist_CloseOldEvac(HelixHeap *heap);
 // bounded assist work was performed.
 bool HelixAssist_TryHelpActiveGC(HelixHeap *heap);
 
+// Time-bounded incremental mutator assist invoked strictly during post-render
+// VSync idle slack (`HelixFramePacing_OnFrameHint`). Drains active Young/Old GC
+// slices up to `min(budgetUs, HELIX_FRAME_HINT_MAX_ASSIST_US)` (bounded
+// overshoot of at most one micro-slice; each slice polls `stopThreads` every 16
+// objects / 64 KiB chunk) while honoring the sliding-window CPU bucket.
+// Returns the number of assist slices completed.
+uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs);
+
 #endif // HELIX_ASSIST_H

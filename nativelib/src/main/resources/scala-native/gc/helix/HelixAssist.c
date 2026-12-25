@@ -327,8 +327,32 @@ static bool assistOldEvacSlice(HelixHeap *heap) {
         HelixGroup *group = &heap->groupPlan.groups[gIdx];
         size_t chunksPerRegion = heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT;
         size_t totalChunks = (size_t)group->count * chunksPerRegion;
-        size_t unit = atomic_fetch_add_explicit(&heap->oldPhase4Cursor, 1U,
-                                                memory_order_relaxed);
+        // Never stall a Managed mutator's TTSP on a multi-MB medium-object
+        // `memcpy` inside a 4x Medium Super-Region (`regionSize >= 1 MiB`):
+        // claim only verified non-super chunks via a single CAS (eliminating
+        // peek-vs-fetch_add TOCTOU) and leave Super-Regions to background GC
+        // workers.
+        size_t unit = totalChunks;
+        size_t cur =
+            atomic_load_explicit(&heap->oldPhase4Cursor, memory_order_relaxed);
+        for (int tries = 0; tries < 4 && cur < totalChunks; tries++) {
+            if (heap->regionSize >= ((size_t)1U << 20)) {
+                uint32_t peekR = group->regionIds[cur / chunksPerRegion];
+                if (peekR < HelixHeap_CommittedRegions(heap)) {
+                    HelixRegion *pr = &heap->regions[peekR];
+                    if (HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_HEAD) ||
+                        HelixRegion_HasFlag(pr, HELIX_REGION_FLAG_SUPER_CONT)) {
+                        break;
+                    }
+                }
+            }
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->oldPhase4Cursor, &cur, cur + 1U,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                unit = cur;
+                break;
+            }
+        }
         if (unit < totalChunks) {
             size_t regOrder = unit / chunksPerRegion;
             size_t chunkInReg = unit % chunksPerRegion;
@@ -494,6 +518,77 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
         scalanative_GC_yield();
     }
     return didWork;
+}
+
+uint32_t HelixAssist_HelpWithinBudget(HelixHeap *heap, uint64_t budgetUs) {
+    if (heap == NULL || budgetUs == 0ULL) {
+        return 0U;
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return 0U;
+    }
+    uint64_t cappedUs = budgetUs > HELIX_FRAME_HINT_MAX_ASSIST_US
+                            ? HELIX_FRAME_HINT_MAX_ASSIST_US
+                            : budgetUs;
+    uint64_t budgetNs = cappedUs * 1000ULL;
+    uint64_t startNs = Time_current_nanos();
+    uint32_t slices = 0U;
+    const uint32_t maxSlices = 32U;
+
+    while (slices < maxSlices) {
+        if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                          memory_order_acquire))) {
+            scalanative_GC_yield();
+            break;
+        }
+        bool yOpen =
+            atomic_load_explicit(&heap->youngAssistOpen, memory_order_acquire);
+        bool eOpen = atomic_load_explicit(&heap->oldEvacAssistOpen,
+                                          memory_order_acquire);
+        bool mOpen = atomic_load_explicit(&heap->oldMarkAssistOpen,
+                                          memory_order_acquire);
+        if (!yOpen && !eOpen && !mOpen) {
+            break;
+        }
+        uint64_t nowNs = Time_current_nanos();
+        if (nowNs >= startNs && (nowNs - startNs) >= budgetNs) {
+            break;
+        }
+        if (!assistCpuAllowed(heap, nowNs)) {
+            break;
+        }
+        bool didWork = false;
+        if (yOpen) {
+            didWork = assistYoungSlice(heap);
+        }
+        if (!didWork && eOpen &&
+            !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire))) {
+            didWork = assistOldEvacSlice(heap);
+        }
+        if (!didWork && mOpen &&
+            !UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                           memory_order_acquire))) {
+            didWork = assistOldMarkSlice(heap);
+        }
+        if (!didWork) {
+            break;
+        }
+        assistRecordCpu(heap, nowNs);
+        slices++;
+    }
+    if (slices > 0U) {
+        atomic_fetch_add_explicit(&heap->frameHintAssistSlices,
+                                  (uint64_t)slices, memory_order_relaxed);
+    }
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_acquire))) {
+        scalanative_GC_yield();
+    }
+    return slices;
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)

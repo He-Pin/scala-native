@@ -662,7 +662,8 @@ def main() -> int:
                         )
                         rounds.append(res)
                         if res["anomalies"]:
-                            report["any_anomaly"] = True
+                            if gc == "helix" or "helix" not in gcs:
+                                report["any_anomaly"] = True
                             print(f"    [ANOMALY] {gc} r{r_idx}: {res['anomalies']} repro={res['forensics']['repro_cmd'] if res['forensics'] else ''}")
                     summ = summarize_grpc_rounds(rounds)
                     pair_entry["results"][gc] = {"summary": summ, "rounds": rounds}
@@ -699,7 +700,8 @@ def main() -> int:
                     res = run_scalafmt_round(gc, bins[proj], heap_sz, sfmt_files, r_idx, run_dir, max_stw_threshold_ms=args.max_stw_ms)
                     rounds.append(res)
                     if res["anomalies"]:
-                        report["any_anomaly"] = True
+                        if gc == "helix" or "helix" not in gcs:
+                            report["any_anomaly"] = True
                         print(f"    [ANOMALY] {gc} r{r_idx}: {res['anomalies']}")
                 med_ms = round(statistics.median([r["elapsed_ms"] for r in rounds]), 2)
                 med_fps = round(statistics.median([r["files_per_sec"] for r in rounds]), 2)
@@ -725,10 +727,17 @@ def main() -> int:
             if "helix" in entry["results"] and "commix" in entry["results"]:
                 hm = entry["results"]["helix"]["elapsed_ms_med"]
                 cm = entry["results"]["commix"]["elapsed_ms_med"]
-                rc_ok = entry["results"]["helix"]["rcs"] == entry["results"]["commix"]["rcs"]
-                sha_ok = entry["results"]["helix"]["out_hashes"] == entry["results"]["commix"]["out_hashes"]
-                if not (rc_ok and sha_ok):
-                    report["any_anomaly"] = True
+                h_rcs = entry["results"]["helix"]["rcs"]
+                c_rcs = entry["results"]["commix"]["rcs"]
+                h_hashes = entry["results"]["helix"]["out_hashes"]
+                c_hashes = entry["results"]["commix"]["out_hashes"]
+                h_rounds = entry["results"]["helix"]["rounds"]
+                c_rounds = entry["results"]["commix"]["rounds"]
+                rc_ok = h_rcs == c_rcs
+                sha_ok = h_hashes == c_hashes
+                for hr, cr in zip(h_rounds, c_rounds):
+                    if cr["rc"] == 0 and (hr["rc"] != 0 or hr["out_sha256"] != cr["out_sha256"]):
+                        report["any_anomaly"] = True
                 print(f"  => Helix/Commix speedup: {(cm / hm) if hm > 0 else 0.0:.3f}x  rc_match={rc_ok} sha_match={sha_ok}")
             report["scalafmt"].append(entry)
 

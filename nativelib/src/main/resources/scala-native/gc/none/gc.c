@@ -255,6 +255,8 @@ void *scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
 
 void scalanative_GC_collect() {}
 
+void scalanative_GC_frame_hint(uint64_t budgetUs) { (void)budgetUs; }
+
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {}
 

@@ -6,7 +6,9 @@
 #if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
 
 #include "HelixHeapInternal.h"
+#include "HelixSynchronizer.h"
 #include "shared/Log.h"
+#include <string.h>
 #ifndef _WIN32
 #include "shared/MemoryInfo.h"
 #include <sys/mman.h>
@@ -94,44 +96,9 @@ static uint32_t helixComputeDecayWarmFloor(const HelixHeap *heap,
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);
-    if (aggressive) {
-        uint32_t floor = (usedR >> 1) + 4U;
-        if (floor < 4U)
-            floor = 4U;
-        if (floor > minKeep)
-            floor = minKeep;
-        return floor;
-    }
-    if (heap->powerMode == HELIX_POWER_MODE_ECO) {
-        // Eco / mobile battery mode: keep a compact warm floor (>= 1.25x live
-        // + 4 regions, never dropping below `usedR` or elastic `minKeep`) so
-        // excess idle pages return promptly via coalesced MADV_FREE for
-        // Android LMKD / iOS jetsam without steady-state purge/refault thrash.
-        uint32_t floor = usedR + (usedR >> 2) + 4U;
-        if (floor < 4U)
-            floor = 4U;
-        if (heap->minHeapSize < heap->maxHeapSize && floor < minKeep) {
-            floor = minKeep;
-        }
-        return floor;
-    }
-    if (heap->minHeapSize >= heap->maxHeapSize) {
-        // Fixed-cap server heap: keep committed free regions warm between
-        // steady-state Young GCs so active traffic avoids madvise <->
-        // page-fault thrashing; aggressive decay (Old/Full/Periodic GC) still
-        // releases excess idle pages cleanly.
-        return committed;
-    }
-    uint32_t floor = usedR + (usedR >> 1) + 8U;
-    uint32_t halfMin = minKeep >> 1;
-    if (halfMin < 8U)
-        halfMin = 8U;
-    if (floor < halfMin)
-        floor = halfMin;
-    if (committed > minKeep && floor > committed / 2U) {
-        floor = committed / 2U;
-    }
-    return floor;
+    return HelixPlatform_ComputeDecayWarmFloor(
+        heap->platform, heap->powerMode == HELIX_POWER_MODE_ECO, aggressive,
+        heap->minHeapSize >= heap->maxHeapSize, committed, minKeep, usedR);
 }
 
 static size_t helixRegionReleaseLen(const HelixHeap *heap, uintptr_t base,
@@ -252,13 +219,16 @@ static bool helixAdviseRangeOS(void *base, size_t len, HelixReleaseMode mode,
 #endif
 }
 
-// Release backing physical pages for a contiguous run of RECLAIMING regions
-// `[startId, startId + runLen)`. Coalesces adjacent regions sharing the same
-// OS release mode into a single `madvise` / `VirtualAlloc(MEM_RESET)` call
-// (eliminating Linux 2 MiB THP page splits on aligned free blocks and cutting
-// kernel VM-lock syscalls by 2-64x across macOS, Linux, and Windows).
-static void helixReleaseContiguousRange(HelixHeap *heap, uint32_t startId,
-                                        uint32_t runLen, bool aggressive) {
+// Level 3 body: release backing physical pages for a contiguous run of
+// RECLAIMING regions `[startId, startId + runLen)`. Coalesces adjacent regions
+// sharing the same OS release mode into a single `madvise` /
+// `VirtualAlloc(MEM_RESET)` call (eliminating Linux 2 MiB THP page splits on
+// aligned free blocks and cutting kernel VM-lock syscalls by 2-64x across
+// macOS, Linux, and Windows).
+static NOINLINE void helixReleaseContiguousRangeBody(HelixHeap *heap,
+                                                     uint32_t startId,
+                                                     uint32_t runLen,
+                                                     bool aggressive) {
 #if defined(__linux__)
     bool dontNeedZeroes = helixLinuxMadvDontNeedZeroes();
 #else
@@ -336,6 +306,56 @@ static void helixReleaseContiguousRange(HelixHeap *heap, uint32_t startId,
             helixApplyRangeReleaseResult(heap, curId, 1U, false, false);
         }
         pos = subEnd;
+    }
+}
+
+// Level 2 of the Unmanaged `madvise` / `VirtualAlloc(MEM_RESET)` stack
+// boundary (mirroring `helixZeroHumongousSpanBoundary`): keeps Level 3's
+// kernel syscall frame (`runBase`, `totalLen`) strictly below `selfT->stackTop`
+// so mutator-initiated decay / tail-shrink never blocks concurrent STW TTSP on
+// multi-ms kernel TLB shootdowns and never exposes adjacent region bases to
+// conservative STW root scanning. Safe because `regionLock` is unlocked and
+// every region in `[startId, startId + runLen)` is held in
+// `HELIX_REGION_RECLAIMING` state.
+static NOINLINE NO_SANITIZE void
+helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
+                                    uint32_t startId, uint32_t runLen,
+                                    bool aggressive) {
+    volatile word_t stackTopMark = 0;
+    stackTopMark = (word_t)&stackTopMark;
+    atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
+                          memory_order_release);
+    // Use seq_cst Dekker pairing with `HelixSynchronizer_ttspActive` so a
+    // concurrent STW initiator cannot miss this Unmanaged transition while we
+    // miss `ttspActive == true` and skip `NotifyMutatorSafepoint()`.
+    atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
+                          memory_order_seq_cst);
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                      memory_order_seq_cst))) {
+        HelixSynchronizer_NotifyMutatorSafepoint();
+    }
+    helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive);
+    HelixMutatorThread_Admit(selfT);
+}
+
+static NOINLINE void helixReleaseContiguousRange(HelixHeap *heap,
+                                                 uint32_t startId,
+                                                 uint32_t runLen,
+                                                 bool aggressive) {
+    MutatorThread *selfT = currentMutatorThread;
+    if (selfT != NULL &&
+        atomic_load_explicit(&selfT->state, memory_order_relaxed) ==
+            GC_MutatorThreadState_Managed) {
+        SpillCalleeSavedRegisters();
+        RegistersCapture(selfT->registersBuffer);
+        helixReleaseContiguousRangeBoundary(selfT, heap, startId, runLen,
+                                            aggressive);
+        // Scrub `registersBuffer` strictly AFTER `Admit` has returned this
+        // thread to `Managed` state (so no concurrent STW can read it while
+        // zeroing, and preventing tail-call collapse of Level 1 -> Level 2).
+        memset(&selfT->registersBuffer, 0, sizeof(selfT->registersBuffer));
+    } else {
+        helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive);
     }
 }
 
@@ -425,11 +445,14 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
         return;
     }
+    if (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire)) {
+        return;
+    }
     uint32_t warmFloor = helixComputeDecayWarmFloor(heap, aggressive);
     uint32_t maxBatch = aggressive ? 64U : 16U;
     uint32_t maxPasses =
         aggressive ? (HelixHeap_CommittedRegions(heap) / 64U + 1U) : 1U;
-    uint32_t minSafeFree = HelixHeap_MinFreeReserveRegions(heap) + 4U;
 #if defined(__linux__)
     bool canPromoteMuzzyToClean = helixLinuxMadvDontNeedZeroes();
 #endif
@@ -440,6 +463,18 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         uint32_t hotDirtySeen = 0;
 
         mutex_lock(&heap->regionLock);
+        // Never unlink free regions into RECLAIMING while a Young GC or Old
+        // Group Evacuation is concurrently consuming To-Space regions.
+        if (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+            atomic_load_explicit(&heap->oldGroupEvacActive,
+                                 memory_order_acquire)) {
+            mutex_unlock(&heap->regionLock);
+            break;
+        }
+        uint32_t baseReserve = HelixHeap_MinFreeReserveRegions(heap);
+        uint32_t effMinFree = HelixHeap_EffectiveMutatorMinFree(heap);
+        uint32_t minSafeFree =
+            (effMinFree > baseReserve ? effMinFree : baseReserve) + 4U;
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
         uint32_t wordLimit = (committed + 63U) >> 6;
@@ -610,25 +645,24 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
     uint32_t curCommHint = HelixHeap_CommittedRegions(heap);
     uint32_t freeHostPm = atomic_load_explicit(
         &heap->memCtrl.freeHostMemPermille, memory_order_relaxed);
-    uint32_t target = (heap->powerMode == HELIX_POWER_MODE_ECO)
-                          ? (usedR + (usedR >> 1) + 4U)
-                          : (usedR * 2U + 8U);
-    if (softCeiling > 0U && curCommHint > softCeiling) {
-        uint32_t tightSoft = usedR + (usedR >> 2) + 8U;
-        uint32_t softTarget = tightSoft > softCeiling ? tightSoft : softCeiling;
-        uint32_t midTarget = usedR + (usedR >> 1) + 8U;
-        target = softTarget < midTarget ? softTarget : midTarget;
-    } else if (freeHostPm < HELIX_GOOD_NEIGHBOR_FREE_PERMILLE) {
-        target = usedR + (usedR >> 1) + 8U;
-    }
-    if (target < minKeep)
-        target = minKeep;
+    uint32_t target = HelixPlatform_ComputeTailShrinkTarget(
+        heap->platform, heap->powerMode == HELIX_POWER_MODE_ECO, usedR, minKeep,
+        softCeiling, curCommHint, freeHostPm,
+        HELIX_GOOD_NEIGHBOR_FREE_PERMILLE);
 
     // Phase 1: Unlink contiguous FREE tail regions from freeHot/ColdBitmaps
     // under regionLock and mark them RECLAIMING without lowering
     // committedRegions yet so any concurrent TryGrow cannot re-allocate them
     // while backing pages are being advised.
     mutex_lock(&heap->regionLock);
+    // Re-check evacuation activity under regionLock to close the TOCTOU window
+    // from idle/post-cycle callers: never unlink tail free regions into
+    // RECLAIMING while Young GC or Old Group Evac is consuming To-Space.
+    if (atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
+        atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire)) {
+        mutex_unlock(&heap->regionLock);
+        return 0U;
+    }
     uint32_t oldCommitted =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     if (oldCommitted <= target) {

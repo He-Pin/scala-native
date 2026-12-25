@@ -15,6 +15,8 @@
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
 #include "HelixMemoryControl.h"
+#include "HelixPlatformPolicy.h"
+#include "HelixFramePacing.h"
 #include "HelixPolicy.h"
 #include "HelixWorkQueue.h"
 #include "HelixForkJoin.h"
@@ -195,6 +197,7 @@ typedef struct HelixMediumSuperSlot {
     _Atomic(uint32_t) headId;
     uintptr_t cursor;
     uintptr_t limit;
+    bool preZeroed;
 } HelixMediumSuperSlot;
 
 typedef struct HelixMediumSuperPool {
@@ -287,6 +290,13 @@ typedef struct HelixHeap {
     // Init-Group-g STW so preemptive Young GCs keep owning `cardSnapshot`
     // independently while union-scanning `cardSnapshot | oldGroupCardSnapshot`.
     uint8_t *oldGroupCardSnapshot;
+    // Per-region byte offset snapshot `[0, regionSize]` captured for active
+    // YOUNG / YOUNG_SURVIVOR regions inside Init-Group-g STW for Phase 4.3
+    // `workerOldUpdateRefs` (`scanLimit = base + oldPhase4YoungLimitOff[r]`),
+    // keeping `r->tams` strictly pure as the Mark-Epoch Top-At-Mark-Start so
+    // `oldLiveBitmapValid` never skips post-Mark-Start live Young objects.
+    // Lazily mapped in `HelixHeap_EnsureOldMetadata` (4B/region = 0.0015%).
+    _Atomic(uint32_t) *oldPhase4YoungLimitOff;
     // Live bitmap for Old/Full marking: 1 bit per 8-byte granule (1.56%).
     HelixBitmap liveBitmap;
     // Scanned bitmap for Green Tea page-centric Old marking: 1 bit per 8-byte
@@ -581,10 +591,19 @@ typedef struct HelixHeap {
     int chasingGcThreads;
     int perfCoreCount;
     // Immutable after HelixHeap_Init (written before any GC/mutator threads
-    // exist); runtime Eco<->Interactive transitions mutate atomic
-    // `ecoInteractiveUntilNs` only.
+    // exist); platform strategy table governs per-OS mobile/desktop/embedded
+    // scheduling, QoS, spin-park, and decay parameters; runtime Eco<->
+    // Interactive transitions mutate atomic `ecoInteractiveUntilNs` only.
+    const HelixPlatformStrategy *platform;
     uint8_t powerMode;
     atomic_uint_fast64_t ecoInteractiveUntilNs;
+    // Opt-in real-time game/UI frame-boundary VSync-slack hint state (Wave
+    // 2B.4). Zero-initialized and untouched by apps that never call
+    // `scalanative_GC_frame_hint`.
+    atomic_uint_fast64_t lastFrameHintNs;
+    atomic_uint_fast64_t frameLoopActiveUntilNs;
+    atomic_uint_fast64_t frameHintCount;
+    atomic_uint_fast64_t frameHintAssistSlices;
     atomic_bool threadCountsResolved;
     mutex_t workerSpawnLock;
     atomic_bool workerSpawnFailed;
@@ -1122,9 +1141,10 @@ static inline void HelixMediumPool_Init(HelixMediumSuperPool *pool) {
     mutex_init(&pool->lock);
     atomic_init(&pool->activeMask, 0U);
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
-        atomic_init(&pool->slots[i].headId, UINT32_MAX);
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
+        pool->slots[i].preZeroed = false;
+        atomic_init(&pool->slots[i].headId, UINT32_MAX);
     }
 }
 
@@ -1132,10 +1152,11 @@ static inline void HelixMediumPool_AfterForkChild(HelixMediumSuperPool *pool) {
     mutex_init(&pool->lock);
     atomic_store_explicit(&pool->activeMask, 0U, memory_order_relaxed);
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
-        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
-                              memory_order_relaxed);
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
+        pool->slots[i].preZeroed = false;
+        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                              memory_order_relaxed);
     }
 }
 
@@ -1145,10 +1166,11 @@ static inline void HelixMediumPool_Reset(HelixMediumSuperPool *pool) {
     }
     mutex_lock(&pool->lock);
     for (uint32_t i = 0U; i < HELIX_MEDIUM_POOL_SLOTS; i++) {
-        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
-                              memory_order_release);
         pool->slots[i].cursor = 0U;
         pool->slots[i].limit = 0U;
+        pool->slots[i].preZeroed = false;
+        atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                              memory_order_release);
     }
     atomic_store_explicit(&pool->activeMask, 0U, memory_order_release);
     mutex_unlock(&pool->lock);
@@ -1179,10 +1201,11 @@ static inline void HelixMediumPool_ClearRegion(HelixMediumSuperPool *pool,
             atomic_load_explicit(&pool->slots[i].headId, memory_order_relaxed);
         if (curLocked != UINT32_MAX && regionId >= curLocked &&
             regionId < curLocked + HELIX_MEDIUM_SUPER_SPAN) {
-            atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
-                                  memory_order_release);
             pool->slots[i].cursor = 0U;
             pool->slots[i].limit = 0U;
+            pool->slots[i].preZeroed = false;
+            atomic_store_explicit(&pool->slots[i].headId, UINT32_MAX,
+                                  memory_order_release);
         } else if (curLocked != UINT32_MAX) {
             mask |= (1U << i);
         }
@@ -1229,12 +1252,6 @@ HelixMediumPool_CollectActiveHeads(const HelixMediumSuperPool *pool,
     return n;
 }
 
-typedef enum HelixPowerMode {
-    HELIX_POWER_MODE_AUTO = 0,
-    HELIX_POWER_MODE_PERFORMANCE = 1,
-    HELIX_POWER_MODE_ECO = 2
-} HelixPowerMode;
-
 #define HELIX_ECO_BURST_INTERVAL_NS                                            \
     50000000ULL // < 50 ms between GCs => active UI burst
 #define HELIX_ECO_BOOST_HYSTERESIS_NS                                          \
@@ -1248,17 +1265,23 @@ HelixPowerMode HelixHeap_ResolvePowerMode(const char *envVal,
 
 // Activity-hysteresis governor for Eco mode: stays ultra-low-power during
 // idle/standby/background work and shifts instantly into low-latency
-// interactive mode for 500 ms whenever an allocation burst or stall arrives.
+// interactive mode for the active platform's hysteresis window whenever an
+// allocation burst or stall arrives.
 static inline void HelixHeap_NoteEcoActivity(HelixHeap *heap, uint64_t nowNs,
                                              uint64_t gcIntervalNs,
                                              bool forceBoost) {
     if (LIKELY(heap->powerMode != HELIX_POWER_MODE_ECO)) {
         return;
     }
-    if (forceBoost || gcIntervalNs < HELIX_ECO_BURST_INTERVAL_NS) {
-        uint64_t until = (nowNs <= UINT64_MAX - HELIX_ECO_BOOST_HYSTERESIS_NS)
-                             ? (nowNs + HELIX_ECO_BOOST_HYSTERESIS_NS)
-                             : UINT64_MAX;
+    const HelixPlatformStrategy *strat = heap->platform;
+    uint64_t burstThreshNs = strat != NULL
+                                 ? strat->ecoInteractiveBurstThresholdNs
+                                 : HELIX_ECO_BURST_INTERVAL_NS;
+    uint64_t holdNs = strat != NULL ? strat->ecoInteractiveHysteresisNs
+                                    : HELIX_ECO_BOOST_HYSTERESIS_NS;
+    if (forceBoost || gcIntervalNs < burstThreshNs) {
+        uint64_t until =
+            (nowNs <= UINT64_MAX - holdNs) ? (nowNs + holdNs) : UINT64_MAX;
         uint64_t cur = atomic_load_explicit(&heap->ecoInteractiveUntilNs,
                                             memory_order_relaxed);
         while (until > cur && !atomic_compare_exchange_weak_explicit(
@@ -1526,6 +1549,9 @@ void HelixHeap_UnregisterWeakSlots(HelixHeap *heap, void **slots);
 
 // Parallel worker dispatch (supports lazy init & chasing mode dynamic burst).
 int HelixHeap_ComputeDefaultNormalThreads(int nprocs);
+int HelixHeap_ComputeNormalThreadsForTopology(int nprocs, int perfProcs,
+                                              bool isEco);
+void HelixHeap_EnsureThreadCountsResolved(HelixHeap *heap);
 void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs);
 bool HelixHeap_EnsureBgCoordinator(HelixHeap *heap);
 void HelixHeap_EnsureWorkersForTask(HelixHeap *heap, bool useChasingThreads);

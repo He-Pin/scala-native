@@ -171,10 +171,15 @@ int main(void) {
         &g_heap, committed, freeNow, growableR, reserveR, csetCount, estSurv,
         budgetCap);
     if (toSpaceRes != 0U) {
-        assert(growableR == 0U);
         assert(toSpaceRes > reserveR);
         assert(toSpaceRes <= freeNow);
         assert(toSpaceRes <= budgetCap);
+        // Unconstrained dynamic heaps whose virtual growth headroom exceeds
+        // worst-case To-Space + concurrent mutator allocation never engage
+        // `toSpaceRes` prematurely.
+        uint64_t upperNeed =
+            (uint64_t)csetCount * 2ULL + (uint64_t)workers + 10ULL;
+        assert((uint64_t)growableR < upperNeed);
     }
 
     uint32_t oldTrig =

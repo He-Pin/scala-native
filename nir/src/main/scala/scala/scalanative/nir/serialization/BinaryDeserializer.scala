@@ -239,7 +239,10 @@ final class BinaryDeserializer(buffer: ByteBuffer, nirSource: NIRSource) {
 
   private def getScopeId() = new ScopeId(getLebUnsignedInt())
   private def getInsts(): Seq[Inst] = in(prelude.sections.insts) {
-    getSeq(getInst())
+    val raw = getSeq(getInst())
+    if (prelude.revision < Versions.arrayTypesRevision)
+      BinaryDeserializer.recoverPreRev12ArrayClassOf(raw)
+    else raw
   }
   private def getInst(): Inst = {
     val tag = getTag()
@@ -528,4 +531,211 @@ final class BinaryDeserializer(buffer: ByteBuffer, nirSource: NIRSource) {
     }
   }
 
+}
+
+private[serialization] object BinaryDeserializer {
+  private val ArraysClass = Global.Top("java.util.Arrays")
+  private val ArraysModule = Global.Top("java.util.Arrays$")
+  private val ReflectArrayClass = Global.Top("java.lang.reflect.Array")
+  private val ReflectArrayModule = Global.Top("java.lang.reflect.Array$")
+  private val ObjectArrayVal = Val.ClassOf(Rt.ObjectArray.name)
+  private val RefArray = Type.Array(Rt.Object)
+
+  private val CopyOfStaticSig =
+    Sig.Method("copyOf", Seq(RefArray, Type.Int, Rt.Class, RefArray), Sig.Scope.PublicStatic).mangled
+  private val CopyOfModuleSig =
+    Sig.Method("copyOf", Seq(RefArray, Type.Int, Rt.Class, RefArray), Sig.Scope.Public).mangled
+  private val CopyOfRangeStaticSig =
+    Sig.Method("copyOfRange", Seq(RefArray, Type.Int, Type.Int, Rt.Class, RefArray), Sig.Scope.PublicStatic).mangled
+  private val CopyOfRangeModuleSig =
+    Sig.Method("copyOfRange", Seq(RefArray, Type.Int, Type.Int, Rt.Class, RefArray), Sig.Scope.Public).mangled
+  private val NewInstanceStaticSig =
+    Sig.Method("newInstance", Seq(Rt.Class, Type.Int, Rt.Object), Sig.Scope.PublicStatic).mangled
+  private val NewInstanceModuleSig =
+    Sig.Method("newInstance", Seq(Rt.Class, Type.Int, Rt.Object), Sig.Scope.Public).mangled
+
+  /** Recover erased `classOf[Array[T]]` arguments in NIR older than `Versions.arrayTypesRevision` (pre-0.5.15).
+   *
+   *  Before NIR revision 12, `nscplugin` compiled every `classOf[Array[T]]` (for reference `T`) to
+   *  `Val.ClassOf(Rt.ObjectArray)`. Under strict array casts, calls such as
+   *  `Arrays.copyOf(arr, len, classOf[Array[T]])` in published `native0.5` libraries (e.g.
+   *  `cats.effect.unsafe.TimerHeap`) allocate an `Object[]` and immediately fail the subsequent `Op.As` to `Array[T]`.
+   *  When an erased `Val.ClassOf(Rt.ObjectArray)` is passed to a known typed-array allocation method and the call
+   *  result is unconditionally cast (`Op.As`) in the same basic block (with no `Op.Is` guard and no conflicting casts
+   *  elsewhere in the method), restore the exact `Val.ClassOf`.
+   */
+  private[serialization] def recoverPreRev12ArrayClassOf(insts: Seq[Inst]): Seq[Inst] = {
+    if (!mayContainErasedArrayClassOfCall(insts)) return insts
+
+    val copyOfClassOf = mutable.Set.empty[Local]
+    val copyRoot = mutable.HashMap.empty[Local, Local]
+    val methodTarget = mutable.HashMap.empty[Local, Global.Member]
+    val guardedRoots = mutable.Set.empty[Local]
+    val defBlockAndPos = mutable.HashMap.empty[Local, (Int, Int)]
+    val allCastTargets = mutable.HashMap.empty[Local, Option[Type.Array]]
+    val sameBlockCasts = mutable.HashMap.empty[Local, Option[Type.Array]]
+
+    def resolveCopyRoot(local: Local): Local = {
+      var cur = local
+      var steps = 0
+      val limit = copyRoot.size
+      while (copyRoot.contains(cur) && steps < limit) {
+        cur = copyRoot(cur)
+        steps += 1
+      }
+      cur
+    }
+
+    var curBlock = 0
+    var idx = 0
+    insts.foreach {
+      case Inst.Label(_, _) =>
+        curBlock += 1
+        idx += 1
+      case Inst.Let(id, op, next) =>
+        if (next != Next.None) {
+          curBlock += 1
+        }
+        defBlockAndPos(id) = (curBlock, idx)
+        op match {
+          case Op.Copy(v) =>
+            v match {
+              case `ObjectArrayVal`  => copyOfClassOf += id
+              case Val.Local(src, _) => copyRoot(id) = src
+              case _                 => ()
+            }
+          case Op.Method(obj, sig) =>
+            obj.ty match {
+              case Type.Ref(owner, _, _) =>
+                methodTarget(id) = Global.Member(owner, sig)
+              case _ => ()
+            }
+          case _ => ()
+        }
+        idx += 1
+      case _: Inst.Cf =>
+        curBlock += 1
+        idx += 1
+    }
+
+    def recordTarget(
+        map: mutable.HashMap[Local, Option[Type.Array]],
+        root: Local,
+        normalized: Type.Array
+    ): Unit =
+      map.get(root) match {
+        case None =>
+          map(root) = Some(normalized)
+        case Some(Some(prev)) if prev == normalized =>
+          ()
+        case Some(_) =>
+          map(root) = None
+      }
+
+    curBlock = 0
+    idx = 0
+    insts.foreach {
+      case Inst.Label(_, _) =>
+        curBlock += 1
+        idx += 1
+      case Inst.Let(_, op, next) =>
+        op match {
+          case Op.Is(_, Val.Local(src, _)) =>
+            guardedRoots += resolveCopyRoot(src)
+          case Op.As(targetTy @ Type.Array(elem, _), Val.Local(src, _)) if Type.hasSyntheticArrayClass(elem) =>
+            val normalized = targetTy.copy(nullable = true)
+            val root = resolveCopyRoot(src)
+            recordTarget(allCastTargets, root, normalized)
+            defBlockAndPos.get(root) match {
+              case Some((defBlk, defIdx)) if defBlk == curBlock && idx > defIdx =>
+                recordTarget(sameBlockCasts, root, normalized)
+              case _ => ()
+            }
+          case _ => ()
+        }
+        if (next != Next.None) {
+          curBlock += 1
+        }
+        idx += 1
+      case _: Inst.Cf =>
+        curBlock += 1
+        idx += 1
+    }
+
+    if (sameBlockCasts.isEmpty) return insts
+
+    def isErasedObjectArrayClassOf(v: Val): Boolean = v match {
+      case `ObjectArrayVal` => true
+      case Val.Local(id, _) => copyOfClassOf.contains(resolveCopyRoot(id))
+      case _                => false
+    }
+
+    def resolveCallee(ptr: Val): Option[Global.Member] = ptr match {
+      case Val.Global(m: Global.Member, _) => Some(m)
+      case Val.Local(id, _)                => methodTarget.get(id)
+      case _                               => None
+    }
+
+    var changed = false
+    val updated = insts.map {
+      case inst @ Inst.Let(id, call @ Op.Call(_, ptr, args), _) =>
+        val recovered: Option[(Int, Type)] =
+          if (guardedRoots.contains(id)) None
+          else
+            (sameBlockCasts.get(id).flatten, allCastTargets.get(id).flatten) match {
+              case (Some(targetTy), Some(allTy)) if targetTy == allTy =>
+                resolveCallee(ptr).flatMap {
+                  case Global.Member(owner, sig)
+                      if (owner == ArraysClass && sig == CopyOfStaticSig && args.length == 3) ||
+                        (owner == ArraysModule && sig == CopyOfModuleSig && args.length == 4) ||
+                        (owner == ArraysClass && sig == CopyOfRangeStaticSig && args.length == 4) ||
+                        (owner == ArraysModule && sig == CopyOfRangeModuleSig && args.length == 5) =>
+                    val clsIdx = args.length - 1
+                    if (targetTy != RefArray && isErasedObjectArrayClassOf(args(clsIdx)))
+                      Some((clsIdx, targetTy))
+                    else None
+                  case Global.Member(owner, sig)
+                      if (owner == ReflectArrayClass && sig == NewInstanceStaticSig && args.length == 2) ||
+                        (owner == ReflectArrayModule && sig == NewInstanceModuleSig && args.length == 3) =>
+                    val clsIdx = args.length - 2
+                    targetTy.ty match {
+                      case innerTy @ Type.Array(innerElem, _)
+                          if Type.hasSyntheticArrayClass(innerElem) &&
+                            innerTy != RefArray &&
+                            isErasedObjectArrayClassOf(args(clsIdx)) =>
+                        Some((clsIdx, innerTy))
+                      case _ => None
+                    }
+                  case _ => None
+                }
+              case _ => None
+            }
+        recovered match {
+          case Some((clsIdx, recoveredTy)) =>
+            changed = true
+            val newArgs = args.updated(clsIdx, Val.ClassOf(recoveredTy))
+            inst.copy(op = call.copy(args = newArgs))(inst.pos, inst.scopeId)
+          case None => inst
+        }
+      case inst => inst
+    }
+    if (changed) updated else insts
+  }
+
+  private def mayContainErasedArrayClassOfCall(insts: Seq[Inst]): Boolean = {
+    var hasClassOf = false
+    var hasCall = false
+    val it = insts.iterator
+    while (it.hasNext && !(hasClassOf && hasCall)) {
+      it.next() match {
+        case Inst.Let(_, Op.Copy(`ObjectArrayVal`), _) =>
+          hasClassOf = true
+        case Inst.Let(_, Op.Call(_, _, args), _) =>
+          hasCall = true
+          if (!hasClassOf && args.contains(ObjectArrayVal)) hasClassOf = true
+        case _ => ()
+      }
+    }
+    hasClassOf && hasCall
+  }
 }

@@ -304,15 +304,83 @@ void HelixVerify_RacePointSlow(HelixHeap *heap) {
 // =============================================================================
 // Full-Phase STW Invariant Verifier (`GC_HELIX_VERIFY=1`)
 // =============================================================================
-typedef struct VerifySlotCtx {
+typedef struct VerifyGraphCtx {
+    HelixHeap *heap;
     HelixVerifyPhase phase;
     uint8_t csetTag;
     uint8_t pinDomainMask;
     uint32_t committed;
+    bool oldBmValid;
+    bool oldReclaimedEver;
     HelixRegionState srcState;
     bool srcIsLeaf;
     bool checkOldToYoungCards;
-} VerifySlotCtx;
+    bool inExactRootSection;
+    const char *seedSource;
+    uint64_t *visitedWords;
+    size_t visitedGranules;
+    Object *inlineStack[1024];
+    Object **stack;
+    size_t count;
+    size_t cap;
+} VerifyGraphCtx;
+
+static void verifyGraphInit(VerifyGraphCtx *gctx, HelixHeap *heap,
+                            HelixVerifyPhase phase, uint8_t csetTag,
+                            uint8_t pinDomainMask, uint32_t committed,
+                            size_t committedGranules, bool oldBmValid,
+                            bool oldReclaimedEver) {
+    gctx->heap = heap;
+    gctx->phase = phase;
+    gctx->csetTag = csetTag;
+    gctx->pinDomainMask = pinDomainMask;
+    gctx->committed = committed;
+    gctx->oldBmValid = oldBmValid;
+    gctx->oldReclaimedEver = oldReclaimedEver;
+    gctx->srcState = HELIX_REGION_FREE;
+    gctx->srcIsLeaf = false;
+    gctx->checkOldToYoungCards = (phase == HELIX_VERIFY_FINISH_YOUNG);
+    gctx->inExactRootSection = false;
+    gctx->seedSource = "none";
+    size_t words = (committedGranules + 63U) >> 6;
+    gctx->visitedWords =
+        words > 0U ? (uint64_t *)calloc(words, sizeof(uint64_t)) : NULL;
+    if (words > 0U && gctx->visitedWords == NULL) {
+        abort();
+    }
+    gctx->visitedGranules = committedGranules;
+    gctx->stack = gctx->inlineStack;
+    gctx->count = 0U;
+    gctx->cap = 1024U;
+}
+
+static void verifyGraphDestroy(VerifyGraphCtx *gctx) {
+    if (gctx->stack != NULL && gctx->stack != gctx->inlineStack) {
+        free(gctx->stack);
+    }
+    free(gctx->visitedWords);
+    gctx->visitedWords = NULL;
+    gctx->stack = gctx->inlineStack;
+    gctx->count = 0U;
+    gctx->cap = 1024U;
+}
+
+static void verifyGraphStackPush(VerifyGraphCtx *gctx, Object *obj) {
+    if (UNLIKELY(gctx->count == gctx->cap)) {
+        size_t newCap = gctx->cap * 2U;
+        Object **grown = (Object **)malloc(newCap * sizeof(Object *));
+        if (grown == NULL) {
+            abort();
+        }
+        memcpy(grown, gctx->stack, gctx->count * sizeof(Object *));
+        if (gctx->stack != gctx->inlineStack) {
+            free(gctx->stack);
+        }
+        gctx->stack = grown;
+        gctx->cap = newCap;
+    }
+    gctx->stack[gctx->count++] = obj;
+}
 
 static const char *verifyPhaseName(HelixVerifyPhase p) {
     switch (p) {
@@ -336,51 +404,366 @@ static void verifyFail(const char *phase, const char *msg, uintptr_t a,
     abort();
 }
 
+static void formatRttiClassName(const Rtti *rtti, char *buf, size_t cap);
+
+static void verifyPrintSlotDiag(HelixHeap *heap, const VerifyGraphCtx *gctx,
+                                void *slot, bool isWideSlot, Object *owner,
+                                uintptr_t val, uint32_t dstR,
+                                HelixRegionState dstSt, uintptr_t th) {
+    bool ownerInHeap = (owner != NULL && HelixHeap_ContainsPtr(heap, owner));
+    uint32_t srcR = ownerInHeap ? HelixHeap_RegionIndex(heap, (uintptr_t)owner)
+                                : UINT32_MAX;
+    HelixRegion *sr = (srcR < gctx->committed) ? &heap->regions[srcR] : NULL;
+    HelixRegion *dr = (dstR < gctx->committed) ? &heap->regions[dstR] : NULL;
+    bool slotInHeap =
+        (slot != NULL && HelixHeap_ContainsAddr(heap, (uintptr_t)slot));
+    size_t sCard = slotInHeap ? HelixHeap_CardIndex(heap, (uintptr_t)slot) : 0U;
+    uintptr_t oh = ownerInHeap ? HelixObject_LoadHeaderRelaxed(owner) : 0U;
+    Rtti *ownerRtti = (oh != 0U && !HelixObject_IsForwardedWord(oh))
+                          ? HelixObject_RttiFromHeader(oh)
+                          : NULL;
+    char clsName[96];
+    formatRttiClassName(ownerRtti, clsName, sizeof(clsName));
+    int srcAlloc = ownerInHeap
+                       ? (int)HelixBitmap_Test(
+                             &heap->allocBitmap,
+                             HelixHeap_GranuleIndex(heap, (uintptr_t)owner))
+                       : -1;
+    int srcLive = (heap->liveBitmap.words != NULL && ownerInHeap)
+                      ? (int)HelixBitmap_Test(
+                            &heap->liveBitmap,
+                            HelixHeap_GranuleIndex(heap, (uintptr_t)owner))
+                      : -1;
+    bool valInHeap = (val != 0U && HelixHeap_ContainsAddr(heap, val));
+    int dstAlloc =
+        valInHeap ? (int)HelixBitmap_Test(&heap->allocBitmap,
+                                          HelixHeap_GranuleIndex(heap, val))
+                  : -1;
+    int dstLive = (heap->liveBitmap.words != NULL && valInHeap)
+                      ? (int)HelixBitmap_Test(&heap->liveBitmap,
+                                              HelixHeap_GranuleIndex(heap, val))
+                      : -1;
+    uint32_t p4Lim =
+        (sr != NULL && heap->oldPhase4YoungLimitOff != NULL)
+            ? atomic_load_explicit(&heap->oldPhase4YoungLimitOff[srcR],
+                                   memory_order_relaxed)
+            : 0U;
+    fprintf(
+        stderr,
+        "[Helix GC|VERIFY DIAG] cls=%s srcR=%u srcSt=%d srcCset=%u "
+        "srcFlags=0x%x srcPermPin=%u srcCycPin=%u srcBm=%u srcTams=0x%llx "
+        "srcTop=0x%llx p4Lim=0x%x srcAlloc=%d srcLive=%d srcRefKind=%d wide=%d "
+        "card=%u oldDelta=%u grpSnap=%u slotOff=%llu | dstR=%u dstSt=%d "
+        "dstCset=%u dstFlags=0x%x dstPermPin=%u dstCycPin=%u dstTams=0x%llx "
+        "dstTop=0x%llx dstAlloc=%d dstLive=%d th=0x%llx | oldBmValid=%d "
+        "oldReclEver=%d youngGc=%llu oldGc=%llu fullGc=%llu oldAct=%d "
+        "oldMark=%d oldGrp=%d\n",
+        clsName, srcR, (int)gctx->srcState,
+        sr ? (unsigned)heap->csetTable[srcR] : 99U,
+        sr ? (unsigned)atomic_load_explicit(&sr->regionFlags,
+                                            memory_order_relaxed)
+           : 0U,
+        sr ? (unsigned)atomic_load_explicit(&sr->permanentPinCount,
+                                            memory_order_relaxed)
+           : 0U,
+        sr ? (unsigned)atomic_load_explicit(&sr->cyclePinned,
+                                            memory_order_relaxed)
+           : 0U,
+        sr ? (unsigned)atomic_load_explicit(&sr->bitmapState,
+                                            memory_order_relaxed)
+           : 99U,
+        sr ? (unsigned long long)atomic_load_explicit(&sr->tams,
+                                                      memory_order_relaxed)
+           : 0ULL,
+        sr ? (unsigned long long)atomic_load_explicit(&sr->top,
+                                                      memory_order_relaxed)
+           : 0ULL,
+        (unsigned)p4Lim, srcAlloc, srcLive,
+        ownerRtti != NULL ? (int)Rtti_ReferenceKind(ownerRtti) : -1,
+        (int)isWideSlot, slotInHeap ? (unsigned)heap->cardTable[sCard] : 99U,
+        (slotInHeap && heap->oldDeltaCards != NULL)
+            ? (unsigned)heap->oldDeltaCards[sCard]
+            : 99U,
+        (slotInHeap && heap->oldGroupCardSnapshot != NULL)
+            ? (unsigned)heap->oldGroupCardSnapshot[sCard]
+            : 99U,
+        ownerInHeap && slotInHeap
+            ? (unsigned long long)((uintptr_t)slot - (uintptr_t)owner)
+            : 0ULL,
+        dstR, (int)dstSt, dr ? (unsigned)heap->csetTable[dstR] : 99U,
+        dr ? (unsigned)atomic_load_explicit(&dr->regionFlags,
+                                            memory_order_relaxed)
+           : 0U,
+        dr ? (unsigned)atomic_load_explicit(&dr->permanentPinCount,
+                                            memory_order_relaxed)
+           : 0U,
+        dr ? (unsigned)atomic_load_explicit(&dr->cyclePinned,
+                                            memory_order_relaxed)
+           : 0U,
+        dr ? (unsigned long long)atomic_load_explicit(&dr->tams,
+                                                      memory_order_relaxed)
+           : 0ULL,
+        dr ? (unsigned long long)atomic_load_explicit(&dr->top,
+                                                      memory_order_relaxed)
+           : 0ULL,
+        dstAlloc, dstLive, (unsigned long long)th,
+        (int)atomic_load_explicit(&heap->oldLiveBitmapValid,
+                                  memory_order_relaxed),
+        (int)atomic_load_explicit(&heap->oldReclaimedEver,
+                                  memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&heap->youngGcCount,
+                                                 memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&heap->oldGcCount,
+                                                 memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&heap->fullGcCount,
+                                                 memory_order_relaxed),
+        (int)atomic_load_explicit(&heap->oldGcActive, memory_order_relaxed),
+        (int)atomic_load_explicit(&heap->oldMarkingActive,
+                                  memory_order_relaxed),
+        (int)atomic_load_explicit(&heap->oldGroupEvacActive,
+                                  memory_order_relaxed));
+}
+
+static bool verifyIsValidTargetObjectStart(HelixHeap *heap, uint32_t dstR,
+                                           HelixRegionState dstSt,
+                                           uintptr_t val) {
+    if ((val & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        return false;
+    }
+    if (dstSt == HELIX_REGION_HUMONGOUS_START) {
+        return val == HelixRegion_Base(heap->heapBase, heap->regionShift, dstR);
+    }
+    HelixRegion *dr = &heap->regions[dstR];
+    if (atomic_load_explicit(&dr->bitmapState, memory_order_acquire) ==
+        HELIX_BM_FULL) {
+        return HelixBitmap_Test(&heap->allocBitmap,
+                                HelixHeap_GranuleIndex(heap, val));
+    }
+    return HelixHeap_FindObjectContainingSTW(heap, val) == (Object *)val;
+}
+
+static void verifyEnqueueReachable(VerifyGraphCtx *gctx, Object *obj,
+                                   bool strictExact) {
+    HelixHeap *heap = gctx->heap;
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
+        return;
+    }
+    const char *pName = verifyPhaseName(gctx->phase);
+    uintptr_t addr = (uintptr_t)obj;
+    if ((addr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+        if (strictExact) {
+            verifyFail(pName, "unaligned reachable object", addr, 0U);
+        }
+        return;
+    }
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, addr);
+    if (rIdx >= gctx->committed) {
+        if (strictExact) {
+            verifyFail(pName, "reachable object outside committedRegions", addr,
+                       rIdx);
+        }
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_relaxed);
+    if (HelixRegion_IsInactiveState(st) || st == HELIX_REGION_RESERVED ||
+        st == HELIX_REGION_HUMONGOUS_CONT) {
+        if (strictExact) {
+            verifyFail(pName, "reachable object in inactive/cont region", addr,
+                       (uintptr_t)st);
+        }
+        return;
+    }
+    bool inVerifiedCSet = (gctx->csetTag != HELIX_CSET_NONE &&
+                           heap->csetTable[rIdx] == gctx->csetTag);
+    if (inVerifiedCSet &&
+        !HelixRegion_IsPinnedForDomain(r, gctx->pinDomainMask)) {
+        if (strictExact) {
+            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+            char clsName[96];
+            formatRttiClassName((h != 0U && !HelixObject_IsForwardedWord(h))
+                                    ? HelixObject_RttiFromHeader(h)
+                                    : NULL,
+                                clsName, sizeof(clsName));
+            fprintf(stderr,
+                    "[Helix GC|VERIFY ROOT DIAG] seed=%s obj=0x%llx cls=%s "
+                    "rIdx=%u st=%d cset=%u permPin=%u cycPin=%u bm=%u h=0x%llx "
+                    "youngGc=%llu oldGc=%llu\n",
+                    gctx->seedSource ? gctx->seedSource : "?",
+                    (unsigned long long)addr, clsName, rIdx, (int)st,
+                    (unsigned)heap->csetTable[rIdx],
+                    (unsigned)atomic_load_explicit(&r->permanentPinCount,
+                                                   memory_order_relaxed),
+                    (unsigned)atomic_load_explicit(&r->cyclePinned,
+                                                   memory_order_relaxed),
+                    (unsigned)atomic_load_explicit(&r->bitmapState,
+                                                   memory_order_relaxed),
+                    (unsigned long long)h,
+                    (unsigned long long)atomic_load_explicit(
+                        &heap->youngGcCount, memory_order_relaxed),
+                    (unsigned long long)atomic_load_explicit(
+                        &heap->oldGcCount, memory_order_relaxed));
+            verifyFail(pName, "reachable object in unpinned dying CSet region",
+                       addr, rIdx);
+        }
+        return;
+    }
+    uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
+    if (addr >= top) {
+        if (strictExact) {
+            verifyFail(pName, "reachable object at or above region top", addr,
+                       top);
+        }
+        return;
+    }
+    size_t g = HelixHeap_GranuleIndex(heap, addr);
+    if (g >= gctx->visitedGranules) {
+        return;
+    }
+    if (!strictExact) {
+        // Conservative root filter (OS stacks / registers / raw C sections):
+        // - Always require a valid object start (rejects arbitrary integers or
+        //   ASCII values in static/stack words without mutating bitmaps).
+        // - When `oldBmValid == true`, skip dead pre-TAMS corpses (`live ==
+        // 0`).
+        // - When `oldBmValid == false && oldReclaimedEver == true` (co-running
+        //   Young GC during Old Phase 1 Mark):
+        //   - For exact global/static root sections (`isExactSection`), STILL
+        //     trace pre-TAMS Old objects so the entire live Old graph (cards,
+        //     `OLD_LEAF` purity, Young refs) remains verified mid-OldMark!
+        //   - For stack/register/Zone conservative words, skip only pre-TAMS
+        //     (`addr < tams`) stack residue while still tracing all post-TAMS
+        //     allocate-black objects (`addr >= tams`, including Old
+        //     promotions).
+        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
+        if (gctx->oldBmValid) {
+            if (addr < tams && !HelixBitmap_Test(&heap->liveBitmap, g)) {
+                return;
+            }
+        } else if (gctx->oldReclaimedEver && !gctx->inExactRootSection &&
+                   addr < tams) {
+            return;
+        }
+        if (!verifyIsValidTargetObjectStart(heap, rIdx, st, addr)) {
+            return;
+        }
+    }
+
+    uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
+    if (h == 0U) {
+        if (strictExact) {
+            verifyFail(pName, "reachable object has zeroed header", addr, rIdx);
+        }
+        return;
+    }
+    bool otherDomainEvacActive =
+        (gctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
+         atomic_load_explicit(&heap->oldGroupEvacActive,
+                              memory_order_relaxed)) ||
+        (gctx->phase == HELIX_VERIFY_FINISH_GROUP &&
+         atomic_load_explicit(&heap->youngGcActive, memory_order_relaxed));
+    if (HelixObject_IsForwardedWord(h)) {
+        if (strictExact && (!otherDomainEvacActive || inVerifiedCSet)) {
+            verifyFail(pName, "reachable object is unupdated 0b11 shell", addr,
+                       h);
+        }
+        if (otherDomainEvacActive && !inVerifiedCSet) {
+            Object *fwd = HelixObject_ResolveForwarded(obj);
+            if (fwd != obj) {
+                verifyEnqueueReachable(gctx, fwd, strictExact);
+            }
+        }
+        return;
+    }
+
+    uint64_t bit = 1ULL << (g & 63U);
+    if ((gctx->visitedWords[g >> 6] & bit) != 0ULL) {
+        return;
+    }
+    gctx->visitedWords[g >> 6] |= bit;
+
+    if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF)) {
+        Rtti *rtti = HelixObject_RttiFromHeader(h);
+        if (!HelixObject_IsPointerFree(rtti)) {
+            verifyFail(pName, "pointer-bearing object inside OLD_LEAF region",
+                       rIdx, addr);
+        }
+        return;
+    }
+    verifyGraphStackPush(gctx, obj);
+}
+
+static void verifyConservativeRootCb(HelixHeap *heap, Object *obj,
+                                     void *rawCtx) {
+    (void)heap;
+    verifyEnqueueReachable((VerifyGraphCtx *)rawCtx, obj, false);
+}
+
 static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
                               Object *owner, void *rawCtx) {
-    VerifySlotCtx *vctx = (VerifySlotCtx *)rawCtx;
+    VerifyGraphCtx *gctx = (VerifyGraphCtx *)rawCtx;
     uintptr_t val = HelixSlot_Load(slot, isWideSlot, memory_order_relaxed);
     if (val == 0U || !HelixHeap_ContainsAddr(heap, val)) {
         return;
     }
-    const char *pName = verifyPhaseName(vctx->phase);
+    const char *pName = verifyPhaseName(gctx->phase);
     uint32_t dstR = HelixHeap_RegionIndex(heap, val);
-    if (dstR >= vctx->committed) {
+    if (dstR >= gctx->committed) {
         verifyFail(pName, "target outside committedRegions", (uintptr_t)owner,
                    val);
     }
     HelixRegion *dr = &heap->regions[dstR];
     HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
         &dr->state, memory_order_relaxed);
-    if (HelixRegion_IsInactiveState(dstSt)) {
+    if (HelixRegion_IsInactiveState(dstSt) || dstSt == HELIX_REGION_RESERVED ||
+        dstSt == HELIX_REGION_HUMONGOUS_CONT) {
+        verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
+                            dstSt, 0U);
         verifyFail(pName, "dangling ref into FREE/RECLAIMING region",
                    (uintptr_t)owner, val);
     }
-    bool targetInVerifiedCSet = (vctx->csetTag != HELIX_CSET_NONE &&
-                                 heap->csetTable[dstR] == vctx->csetTag);
+    bool targetInVerifiedCSet = (gctx->csetTag != HELIX_CSET_NONE &&
+                                 heap->csetTable[dstR] == gctx->csetTag);
     if (targetInVerifiedCSet &&
-        !HelixRegion_IsPinnedForDomain(dr, vctx->pinDomainMask)) {
+        !HelixRegion_IsPinnedForDomain(dr, gctx->pinDomainMask)) {
+        verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
+                            dstSt, 0U);
         verifyFail(pName, "dangling ref into unpinned dying CSet region",
+                   (uintptr_t)owner, val);
+    }
+    uintptr_t dstTop = atomic_load_explicit(&dr->top, memory_order_relaxed);
+    if (val >= dstTop ||
+        !verifyIsValidTargetObjectStart(heap, dstR, dstSt, val)) {
+        uintptr_t th =
+            (val < dstTop) ? HelixObject_LoadHeaderRelaxed((Object *)val) : 0U;
+        verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
+                            dstSt, th);
+        verifyFail(pName, "dangling ref to unallocated/interior address",
                    (uintptr_t)owner, val);
     }
     uintptr_t th = HelixObject_LoadHeaderRelaxed((Object *)val);
     if (th == 0U) {
+        verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
+                            dstSt, th);
         verifyFail(pName, "target object has zeroed header", (uintptr_t)owner,
                    val);
     }
     bool otherDomainEvacActive =
-        (vctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
+        (gctx->phase == HELIX_VERIFY_FINISH_YOUNG &&
          atomic_load_explicit(&heap->oldGroupEvacActive,
                               memory_order_relaxed)) ||
-        (vctx->phase == HELIX_VERIFY_FINISH_GROUP &&
+        (gctx->phase == HELIX_VERIFY_FINISH_GROUP &&
          atomic_load_explicit(&heap->youngGcActive, memory_order_relaxed));
     if (HelixObject_IsForwardedWord(th) &&
         (!otherDomainEvacActive || targetInVerifiedCSet)) {
+        verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
+                            dstSt, th);
         verifyFail(pName, "unupdated ref still points to forwarded 0b11 shell",
                    (uintptr_t)owner, val);
     }
-    if (vctx->checkOldToYoungCards && vctx->srcState == HELIX_REGION_OLD &&
-        !vctx->srcIsLeaf && isYoungRegionState(dstSt)) {
+    if (gctx->checkOldToYoungCards && gctx->srcState == HELIX_REGION_OLD &&
+        !gctx->srcIsLeaf && isYoungRegionState(dstSt)) {
         size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
         bool dirty = (heap->cardTable[srcCard] != HELIX_CARD_CLEAN);
         if (!dirty && heap->oldGroupCardSnapshot != NULL &&
@@ -394,10 +777,13 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
             dirty = (heap->oldGroupDrainCards[srcCard] != HELIX_CARD_CLEAN);
         }
         if (!dirty) {
+            verifyPrintSlotDiag(heap, gctx, slot, isWideSlot, owner, val, dstR,
+                                dstSt, th);
             verifyFail(pName, "missing Old->Young dirty card at Finish-Young",
                        (uintptr_t)slot, val);
         }
     }
+    verifyEnqueueReachable(gctx, (Object *)val, true);
 }
 
 void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
@@ -508,12 +894,11 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
     }
     mutex_unlock(&heap->specialObjectsLock);
 
-    // 4. Surviving heap reference graph, OLD_LEAF purity, and cross-gen cards.
+    // 4. Region-level 4x Medium Super-Region descriptor integrity.
     bool oldBmValid =
         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_relaxed);
     bool oldReclaimedEver =
         atomic_load_explicit(&heap->oldReclaimedEver, memory_order_relaxed);
-    bool checkCards = (phase == HELIX_VERIFY_FINISH_YOUNG);
 
     for (uint32_t rIdx = 0U; rIdx < committed; rIdx++) {
         HelixRegion *r = &heap->regions[rIdx];
@@ -570,139 +955,72 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
                            headId);
             }
         }
-        if (csetTag != HELIX_CSET_NONE && heap->csetTable[rIdx] == csetTag &&
-            !HelixRegion_IsPinnedForDomain(r, pinDomainMask)) {
-            continue;
-        }
-        uintptr_t base =
-            HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
-        uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
-        if (top <= base) {
-            continue;
-        }
-        bool isLeaf = HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF);
-        VerifySlotCtx vctx = {
-            .phase = phase,
-            .csetTag = csetTag,
-            .pinDomainMask = pinDomainMask,
-            .committed = committed,
-            .srcState = st,
-            .srcIsLeaf = isLeaf,
-            .checkOldToYoungCards = checkCards,
-        };
-
-        uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_relaxed);
-        if (st == HELIX_REGION_HUMONGOUS_START) {
-            Object *hObj = (Object *)base;
-            uintptr_t hh = HelixObject_LoadHeaderRelaxed(hObj);
-            if (hh != 0U && !HelixObject_IsForwardedWord(hh)) {
-                bool hLive = true;
-                if (oldBmValid && base < tams) {
-                    hLive = HelixBitmap_Test(
-                        &heap->liveBitmap, HelixHeap_GranuleIndex(heap, base));
-                } else if (!oldBmValid && oldReclaimedEver) {
-                    hLive = false;
-                }
-                if (hLive) {
-                    visitObjectPreciseSlotsRange(
-                        heap, hObj, 0, UINTPTR_MAX, false,
-                        HELIX_VISIT_ALL_REFS_FOR_UPDATE, verifySlotVisitor,
-                        &vctx);
-                }
-            }
-            continue;
-        }
-
-        if (!oldBmValid && oldReclaimedEver &&
-            (st == HELIX_REGION_OLD || tams > base)) {
-            // After a prior Old reclaim and once `oldLiveBitmapValid` has been
-            // cleared, dead pre-TAMS corpses in Old (or long-pinned Young)
-            // regions may hold pre-recycling stale pointers; skip them until
-            // Final-Mark or Full-STW republishes `oldLiveBitmapValid`.
-            continue;
-        }
-
-        uint8_t bmState =
-            atomic_load_explicit(&r->bitmapState, memory_order_acquire);
-
-        // 4a. Pre-TAMS prefix `[base, min(top, tams))` when `oldBmValid` is
-        //     true (Full-STW, Finish-Group, and post-Full-STW Finish-Young):
-        //     iterate strictly live objects via `liveBitmap` (covers both
-        //     HELIX_BM_FULL and pinned HELIX_BM_ANCHORS_ONLY regions without
-        //     visiting dead un-zeroed corpses inside pinned regions).
-        uintptr_t postTamsStart = base;
-        if (oldBmValid && tams > base) {
-            uintptr_t preEnd = top < tams ? top : tams;
-            size_t gCur = HelixHeap_GranuleIndex(heap, base);
-            size_t gPreEnd = HelixHeap_GranuleIndex(heap, preEnd);
-            size_t found = 0U;
-            while (HelixBitmap_FindNextSet(&heap->liveBitmap, gCur, gPreEnd,
-                                           &found)) {
-                uintptr_t objAddr = HelixHeap_AddrForGranule(heap, found);
-                Object *obj = (Object *)objAddr;
-                uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
-                if (h != 0U && !HelixObject_IsForwardedWord(h)) {
-                    Rtti *rtti = HelixObject_RttiFromHeader(h);
-                    if (isLeaf) {
-                        if (!HelixObject_IsPointerFree(rtti)) {
-                            verifyFail(pName,
-                                       "pointer-bearing object inside OLD_LEAF "
-                                       "region",
-                                       rIdx, objAddr);
-                        }
-                    } else {
-                        visitObjectPreciseSlotsRange(
-                            heap, obj, 0, UINTPTR_MAX, false,
-                            HELIX_VISIT_ALL_REFS_FOR_UPDATE, verifySlotVisitor,
-                            &vctx);
-                    }
-                }
-                gCur = found + 1U;
-            }
-            postTamsStart = preEnd;
-        }
-
-        if (postTamsStart >= top) {
-            continue;
-        }
-
-        // 4b. Post-TAMS range `[postTamsStart, top)` (or full region before
-        //     any Old reclaim): every allocated object is allocate-black.
-        if (bmState != HELIX_BM_FULL) {
-            helix_scanYoungRangePreciseSlots(
-                heap, rIdx, postTamsStart, top, top, false,
-                HELIX_VISIT_ALL_REFS_FOR_UPDATE, verifySlotVisitor, &vctx);
-            continue;
-        }
-
-        size_t gCur = HelixHeap_GranuleIndex(heap, postTamsStart);
-        size_t gEnd = HelixHeap_GranuleIndex(heap, top);
-        size_t found = 0U;
-        while (
-            HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &found)) {
-            uintptr_t objAddr = HelixHeap_AddrForGranule(heap, found);
-            Object *obj = (Object *)objAddr;
-            uintptr_t h = HelixObject_LoadHeaderRelaxed(obj);
-            if (h != 0U && !HelixObject_IsForwardedWord(h)) {
-                Rtti *rtti = HelixObject_RttiFromHeader(h);
-                if (isLeaf) {
-                    if (!HelixObject_IsPointerFree(rtti)) {
-                        verifyFail(pName,
-                                   "pointer-bearing object inside OLD_LEAF "
-                                   "region",
-                                   rIdx, objAddr);
-                    }
-                } else {
-                    visitObjectPreciseSlotsRange(
-                        heap, obj, 0, UINTPTR_MAX, false,
-                        HELIX_VISIT_ALL_REFS_FOR_UPDATE, verifySlotVisitor,
-                        &vctx);
-                }
-            }
-            gCur = found + 1U;
-        }
     }
 
+    // 5. Independent root-reachable live reference graph, OLD_LEAF purity,
+    //    object-start integrity, forwarding cleanup, and Old->Young card check.
+    //    Uses a transient local visited bitmap (never touching `scannedBitmap`,
+    //    which may be in active use by a co-running Old Phase 1 Mark).
+    size_t committedGranules = HelixHeap_CommittedGranules(heap);
+    VerifyGraphCtx gctx;
+    verifyGraphInit(&gctx, heap, phase, csetTag, pinDomainMask, committed,
+                    committedGranules, oldBmValid, oldReclaimedEver);
+
+    HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
+    // 5a. Seed from exact managed TLS GC slots (`strictExact = true`).
+    gctx.seedSource = "tlsSlot";
+    HelixMutatorThreads_ForEach(mt) {
+        if (atomic_load_explicit(&mt->inHost, memory_order_acquire)) {
+            continue;
+        }
+        for (int ti = 0; ti < 3; ti++) {
+            if (mt->tlsSlots[ti] != NULL) {
+                uintptr_t val = *(uintptr_t *)mt->tlsSlots[ti];
+                if (val != 0U && HelixHeap_ContainsAddr(heap, val)) {
+                    verifyEnqueueReachable(&gctx, (Object *)val, true);
+                }
+            }
+        }
+    }
+    // 5a-2. Seed exact static/global/dynamic root sections (`__sn_globals`,
+    //       `runtimeClassPool`, `GCHooks`, small exact `customRoots`) BEFORE
+    //       conservative stack/Zone scanning so live Old objects stay verified
+    //       even during co-running Young GCs in Old Phase 1 Mark.
+    gctx.seedSource = "exactSection";
+    gctx.inExactRootSection = true;
+    HelixRoots_ScanExactRootsSTW(heap, verifyConservativeRootCb, &gctx);
+    gctx.inExactRootSection = false;
+    // 5b. Seed from conservative root ranges (`customRoots` including Zone
+    //     buffers, `GCHooks`, and active OS thread stacks & registers;
+    //     deduplicated via `visitedWords` and filtered against uninitialized
+    //     stack residue / dead pre-TAMS words). Every precise slot traversed
+    //     inside reachable objects below is verified strictly (`strictExact`).
+    gctx.seedSource = "conservRoot";
+    HelixRoots_ScanAll(heap, /*pinRegions=*/false, HELIX_ROOT_FILTER_ALL, -1,
+                       verifyConservativeRootCb, &gctx);
+
+    // 5c. Drain transitive closure of every reachable surviving object
+    //     (precise slots + conservative raw fields + live ObjectTracer VT
+    //     stacks).
+    gctx.seedSource = "heapSlot";
+    while (gctx.count > 0U) {
+        Object *obj = gctx.stack[--gctx.count];
+        uintptr_t addr = (uintptr_t)obj;
+        uint32_t srcR = HelixHeap_RegionIndex(heap, addr);
+        HelixRegion *sr = &heap->regions[srcR];
+        gctx.srcState = (HelixRegionState)atomic_load_explicit(
+            &sr->state, memory_order_relaxed);
+        gctx.srcIsLeaf = HelixRegion_HasFlag(sr, HELIX_REGION_FLAG_LEAF);
+        visitObjectPreciseSlotsRange(heap, obj, 0U, UINTPTR_MAX, true,
+                                     HELIX_VISIT_ALL_REFS_FOR_UPDATE,
+                                     verifySlotVisitor, &gctx);
+        helix_scanObjectConservativeFields(
+            heap, obj, /*pinRegions=*/false, /*allowObjectTracer=*/true,
+            /*skipAboveTams=*/false, HELIX_ROOT_FILTER_ALL, -1,
+            verifyConservativeRootCb, &gctx);
+    }
+
+    verifyGraphDestroy(&gctx);
     atomic_fetch_add_explicit(&heap->verifyPasses, 1ULL, memory_order_relaxed);
 }
 

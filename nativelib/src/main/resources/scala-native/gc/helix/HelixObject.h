@@ -243,14 +243,16 @@ static inline bool HelixObject_IsCacheableTracerOwner(const Rtti *rtti) {
     while (offsets[i] != LAST_FIELD_OFFSET) {
         i++;
     }
-    bool hasField0 = false;
+    // Real Scala Native `SuspendedStacks` emits `refFieldOffsets = {-1, -1}`
+    // (only `BoxedPtr` populates section 2 in `FieldLayout.scala`); mock C
+    // tests may also list `offsetof(Object, fields)` in section 2. Reject any
+    // tracer owner carrying extra conservative raw pointers beyond `fields[0]`.
     for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
         if (offsets[i] != (int32_t)offsetof(Object, fields)) {
             return false;
         }
-        hasField0 = true;
     }
-    return hasField0;
+    return true;
 }
 
 // One-shot virtual-thread SuspendedStacks initializes `fields[0]` to non-NULL

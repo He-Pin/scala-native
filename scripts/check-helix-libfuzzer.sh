@@ -39,6 +39,7 @@ case "$REQUIRE_LIBFUZZER" in
 esac
 FUZZ_RUNS="${FUZZ_RUNS:-500}"
 FUZZ_MAX_TIME="${FUZZ_MAX_TIME:-20}"
+FUZZ_SEED="${FUZZ_SEED:-20261224}"
 
 # Auto-detect a Clang with libFuzzer runtime (Homebrew LLVM on macOS, or Clang on Linux)
 FUZZ_CC="${FUZZ_CC:-}"
@@ -139,5 +140,5 @@ env ${SYM_ENV[@]+"${SYM_ENV[@]}"} \
   "$BIN" "$CORPUS_DIR" \
   -artifact_prefix="$RUN_DIR/" \
   -len_control=0 \
-  -runs="$FUZZ_RUNS" -max_len=128 -max_total_time="$FUZZ_MAX_TIME" -seed=20261224
+  -runs="$FUZZ_RUNS" -max_len=128 -max_total_time="$FUZZ_MAX_TIME" -seed="$FUZZ_SEED"
 echo "LIBFUZZER_GATE_${LABEL}_PASS"

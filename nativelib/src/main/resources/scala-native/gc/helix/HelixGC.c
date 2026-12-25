@@ -217,6 +217,11 @@ void scalanative_GC_collect(void) {
     HelixCollector_CollectExplicit(&helixHeap);
 }
 
+void scalanative_GC_frame_hint(uint64_t budgetUs) {
+    SpillCalleeSavedRegisters();
+    HelixFramePacing_OnFrameHint(&helixHeap, budgetUs);
+}
+
 void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {
     atomic_store_explicit(&helixHeap.weakRefCallback, callback,

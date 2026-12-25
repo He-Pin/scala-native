@@ -145,6 +145,7 @@ def build_workloads(
         )
         if res.returncode != 0:
             raise RuntimeError(f"sbt build failed with rc={res.returncode} for {to_build}")
+        subprocess.run(["sbt", "--batch", "shutdown"], cwd=str(stage_dir), env=env)
         for t in to_build:
             target_dir = stage_dir / t / "target"
             chosen = None
