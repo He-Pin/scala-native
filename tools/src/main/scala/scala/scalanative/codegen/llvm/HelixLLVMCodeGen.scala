@@ -38,6 +38,15 @@ private[llvm] final class HelixLLVMCodeGen(
   private val unlikelyCondIds: ir.LongIntMap =
     if (useBarriers) new ir.LongIntMap(32) else null
 
+  // An array's length is written once, by the allocator, before the array is
+  // reachable, and no collector phase rewrites it: a relocated copy carries
+  // the same length. Loading it is therefore invariant, which lets LLVM keep
+  // one load across stores, calls and GC polls instead of reloading it for
+  // every bounds check. `GC_HELIX_INVARIANT_ARRAY_LENGTH=0` turns it off.
+  private val invariantArrayLength: Boolean =
+    useBarriers && HelixLLVMCodeGen.invariantArrayLengthEnabled(sys.env.get)
+  private val arrayLengthIdx: Int = meta.layouts.ArrayHeader.LengthIdx
+
   private var invariantLoadNode = ir.MetadataRef.None
   private var unlikelyBranchWeightsNode = ir.MetadataRef.None
   private var nonPinnedAllocNode = ir.MetadataRef.None
@@ -186,6 +195,16 @@ private[llvm] final class HelixLLVMCodeGen(
         // and MUST NOT be marked `!invariant.load` across safepoints.
         else if (fieldIdx >= 3 && fieldIdx <= 8)
           invariantPtrIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Elem(_, arr, Seq(nir.Val.Int(0), nir.Val.Int(fieldIdx))),
+            _
+          )
+          if invariantArrayLength && fieldIdx == arrayLengthIdx &&
+            HelixLLVMCodeGen.isArrayTyped(arr.ty) =>
+        // Arrays have no fields of their own, so a header access on a value
+        // statically typed as an array at the length index is the length.
+        invariantPtrIds(n.id) = 1
       case nir.Inst.Let(
             n,
             nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),
@@ -370,5 +389,22 @@ private[llvm] final class HelixLLVMCodeGen(
         else if (nonNull) pinRefRegNonNullAttrs
         else pinRefRegAttrs
     )
+  }
+}
+
+private[scalanative] object HelixLLVMCodeGen {
+
+  /** `GC_HELIX_INVARIANT_ARRAY_LENGTH` is on unless set to `0` or `false`. */
+  def invariantArrayLengthEnabled(env: String => Option[String]): Boolean =
+    env("GC_HELIX_INVARIANT_ARRAY_LENGTH").map(_.trim) match {
+      case Some(v) => !(v == "0" || v.equalsIgnoreCase("false"))
+      case None    => true
+    }
+
+  /** Whether a value of this type is statically known to be an array. */
+  def isArrayTyped(ty: nir.Type): Boolean = ty match {
+    case _: nir.Type.Array => true
+    case ref: nir.Type.Ref => nir.Type.isArray(ref)
+    case _                 => false
   }
 }
