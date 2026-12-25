@@ -58,6 +58,17 @@ package codegen
  *  (strictly fail-closed). Even when `GC_HELIX_ELIDE_PIN_REF_REG=1` is set in
  *  precise-statepoint mode, `shouldElidePinRefReg` returns `false` until a
  *  caller explicitly supplies `narrowSlotsSupported = true`.
+ *
+ *  == Late compressed-reference helpers ==
+ *  `useLateCompressedRefs` (`GC_HELIX_LATE_COMPRESSED_REFS`) removes the same
+ *  pins without narrow slots. Each boundary that would be pinned becomes a
+ *  call to a `noinline` helper defined in the same module
+ *  (`"helix-late-decode"` / `"helix-late-encode"`), which the optimizer cannot
+ *  split into a 32-bit half and a 64-bit half. Before it rewrites statepoints,
+ *  `HelixStatepointPlugin` moves every helper call that ended up on the wrong
+ *  side of a safepoint, rejects what it cannot move, and inlines the helpers.
+ *  No compressed `i32` is then live across a safepoint, so prerequisite 1
+ *  above holds by construction and the stack map format is unchanged.
  */
 private[scalanative] object HelixStatepointGate {
 
@@ -112,4 +123,22 @@ private[scalanative] object HelixStatepointGate {
       sys.env.get,
       narrowSlotsSupported = false
     )
+
+  /** Returns `true` iff compressed-ref decode/encode boundaries that would be
+   *  pinned are emitted as calls to late helpers instead (see above).
+   *
+   *  Opt-in and fail-closed: requires Helix barriers, precise-statepoint mode
+   *  (the helpers only exist for `HelixStatepointPlugin` to lower) and a truthy
+   *  `GC_HELIX_LATE_COMPRESSED_REFS`.
+   */
+  def useLateCompressedRefs(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String] = sys.env.get
+  ): Boolean =
+    isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      isTruthy(env("GC_HELIX_LATE_COMPRESSED_REFS"))
+
+  def useLateCompressedRefs(meta: Metadata): Boolean =
+    meta.usesCompressedRefs &&
+      useLateCompressedRefs(meta.platform.useHelixGCBarriers, sys.env.get)
 }

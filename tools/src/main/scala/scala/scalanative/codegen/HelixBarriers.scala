@@ -152,6 +152,62 @@ private[scalanative] object HelixBarriers {
   val GCHelixPinRefReg =
     nir.Val.Global(GCHelixPinRefRegName, nir.Type.Ptr)
 
+  /** A late compressed-reference helper (`HelixStatepointGate.useLateCompressedRefs`): a decode (`i32 -> ref`) or an encode (`ref -> i32`) of one shape,
+   *  defined in every module that calls it and inlined by `HelixStatepointPlugin`.
+   */
+  final class LateRefHelper(val isDecode: Boolean, val shape: Int, val nonNull: Boolean) {
+    val name: nir.Global.Member = {
+      val kind = if (isDecode) "decode" else "encode"
+      val shapeName = shape match {
+        case LateRefHelper.HeapOnly     => "heap"
+        case LateRefHelper.HeapOrStatic => "heap_or_static"
+        case _                          => "any"
+      }
+      Extern(s"scalanative_GC_helix_late_${kind}_$shapeName${if (nonNull) "_nonnull" else ""}")
+    }
+    val sig: nir.Type.Function =
+      if (isDecode) nir.Type.Function(Seq(nir.Type.Int), nir.Rt.Object)
+      else nir.Type.Function(Seq(nir.Rt.Object), nir.Type.Int)
+    val value: nir.Val.Global = nir.Val.Global(name, nir.Type.Ptr)
+
+    /** The function attribute `HelixStatepointPlugin` knows the helper by. */
+    def pluginAttr: String = if (isDecode) "helix-late-decode" else "helix-late-encode"
+  }
+  object LateRefHelper {
+
+    /** The reference is null or in the heap. */
+    final val HeapOnly = 0
+
+    /** The reference may also be in the static area. */
+    final val HeapOrStatic = 1
+
+    /** The reference may also be a dynamic off-heap object, compressed through the runtime table. */
+    final val Any = 2
+
+    val all: Seq[LateRefHelper] =
+      for {
+        isDecode <- Seq(true, false)
+        shape <- Seq(HeapOnly, HeapOrStatic, Any)
+        nonNull <- Seq(false, true)
+      } yield new LateRefHelper(isDecode, shape, nonNull)
+
+    private val byName: Map[nir.Global, LateRefHelper] = all.map(h => (h.name: nir.Global) -> h).toMap
+    private val index: Map[(Boolean, Int, Boolean), LateRefHelper] =
+      all.map(h => (h.isDecode, h.shape, h.nonNull) -> h).toMap
+
+    def get(name: nir.Global): Option[LateRefHelper] = byName.get(name)
+    def decode(shape: Int, nonNull: Boolean): LateRefHelper = index((true, shape, nonNull))
+    def encode(shape: Int, nonNull: Boolean): LateRefHelper = index((false, shape, nonNull))
+
+    /** What the linked program declares of the helpers; each module that calls one defines it. */
+    def injects: Seq[nir.Defn] = {
+      implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+      all.map(h => nir.Defn.Declare(attrs, h.name, h.sig))
+    }
+
+    val attrs: nir.Attrs = nir.Attrs.None.withIsExtern(true).withInlineHint(nir.Attr.NoInline)
+  }
+
   val GCHelixPinName = Extern("scalanative_GC_helix_pin")
   val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
   val GCHelixPin = nir.Val.Global(GCHelixPinName, nir.Type.Ptr)

@@ -2559,4 +2559,192 @@ class HelixLoweringTest extends CodeGenSpec {
         )
     }
   }
+
+  @Test def helixLateCompressedRefsReplacePinsWithHelperCalls(): Unit = {
+    import HelixBarriers.{GCHelixPinRefRegName, LateRefHelper}
+
+    val sources = Map(
+      "Main.scala" ->
+        """|object Main {
+           |  def main(args: Array[String]): Unit = ()
+           |}
+           |""".stripMargin
+    )
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+        implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+        implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+        assertTrue(
+          "Helix 64-bit default heap must enable compressed references",
+          meta.usesCompressedRefs
+        )
+
+        def callees(insts: Seq[nir.Inst]): Seq[nir.Global] = insts.collect {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) => g
+        }
+        def lateCallees(insts: Seq[nir.Inst]): Seq[LateRefHelper] =
+          callees(insts).flatMap(LateRefHelper.get(_))
+        def convs(insts: Seq[nir.Inst]): Seq[nir.Conv] = insts.collect {
+          case nir.Inst.Let(_, nir.Op.Conv(conv, _, _), _) => conv
+        }
+        def lowering(late: Boolean): HelixCompressedLowering =
+          new HelixCompressedLowering(
+            meta,
+            () => meta.helixLoweringAnalysis,
+            lateCompressedRefsOverride = Some(late)
+          )
+        def decode(
+            late: Boolean,
+            needsPin: Boolean,
+            knownNonNull: Boolean
+        ): (nir.Val, Seq[nir.Inst]) = {
+          implicit val fresh: nir.Fresh = nir.Fresh()
+          val buf = new nir.InstructionBuilder()
+          val enc = nir.Val.Local(fresh(), nir.Type.Int)
+          buf.label(fresh(), Seq(enc))
+          val res = lowering(late).genDecodeCompressedRef(
+            buf,
+            enc,
+            nir.Rt.Object,
+            nir.Next.None,
+            knownNonNull = knownNonNull,
+            needsPin = needsPin
+          )
+          (res, buf.toSeq)
+        }
+        def encode(
+            late: Boolean,
+            needsPin: Boolean,
+            knownNonNull: Boolean
+        ): (nir.Val, Seq[nir.Inst]) = {
+          implicit val fresh: nir.Fresh = nir.Fresh()
+          val buf = new nir.InstructionBuilder()
+          val ref = nir.Val.Local(fresh(), nir.Rt.Object)
+          buf.label(fresh(), Seq(ref))
+          val res = lowering(late).genEncodeCompressedRef(
+            buf,
+            ref,
+            ref,
+            nir.Rt.Object,
+            nir.Next.None,
+            needsPin = needsPin,
+            knownNonNull = knownNonNull
+          )
+          (res, buf.toSeq)
+        }
+
+        for (knownNonNull <- Seq(false, true)) {
+          // Without the gate a pinned boundary keeps its register pin.
+          val (pinnedDec, pinnedDecInsts) =
+            decode(late = false, needsPin = true, knownNonNull)
+          assertEquals(nir.Rt.Object, pinnedDec.ty)
+          assertEquals(
+            "Pinned decode must keep exactly one GCHelixPinRefReg without the late gate",
+            1,
+            callees(pinnedDecInsts).count(_ == GCHelixPinRefRegName)
+          )
+          assertTrue(lateCallees(pinnedDecInsts).isEmpty)
+          assertTrue(convs(pinnedDecInsts).contains(nir.Conv.Inttoptr))
+
+          val (pinnedEnc, pinnedEncInsts) =
+            encode(late = false, needsPin = true, knownNonNull)
+          assertEquals(nir.Type.Int, pinnedEnc.ty)
+          assertEquals(
+            "Pinned encode must keep exactly one GCHelixPinRefReg without the late gate",
+            1,
+            callees(pinnedEncInsts).count(_ == GCHelixPinRefRegName)
+          )
+          assertTrue(lateCallees(pinnedEncInsts).isEmpty)
+          assertTrue(convs(pinnedEncInsts).contains(nir.Conv.Ptrtoint))
+
+          // With the gate the same boundary is one helper call: no pin, and no
+          // 32-bit/64-bit arithmetic left in the caller for LLVM to move apart.
+          val (lateDec, lateDecInsts) =
+            decode(late = true, needsPin = true, knownNonNull)
+          assertEquals(nir.Rt.Object, lateDec.ty)
+          assertFalse(
+            "Late decode must not emit GCHelixPinRefReg",
+            callees(lateDecInsts).contains(GCHelixPinRefRegName)
+          )
+          val Seq(decHelper) = lateCallees(lateDecInsts): @unchecked
+          assertTrue(decHelper.isDecode)
+          assertEquals(knownNonNull, decHelper.nonNull)
+          assertEquals(Seq(decHelper.name), callees(lateDecInsts))
+          assertFalse(
+            "Late decode must leave the int-to-pointer step to the helper",
+            convs(lateDecInsts).contains(nir.Conv.Inttoptr)
+          )
+
+          val (lateEnc, lateEncInsts) =
+            encode(late = true, needsPin = true, knownNonNull)
+          assertEquals(nir.Type.Int, lateEnc.ty)
+          assertFalse(
+            "Late encode must not emit GCHelixPinRefReg",
+            callees(lateEncInsts).contains(GCHelixPinRefRegName)
+          )
+          val Seq(encHelper) = lateCallees(lateEncInsts): @unchecked
+          assertFalse(encHelper.isDecode)
+          assertEquals(knownNonNull, encHelper.nonNull)
+          assertEquals(decHelper.shape, encHelper.shape)
+          assertEquals(Seq(encHelper.name), callees(lateEncInsts))
+          assertFalse(
+            "Late encode must leave the pointer-to-int step to the helper",
+            convs(lateEncInsts).contains(nir.Conv.Ptrtoint)
+          )
+
+          // A boundary that never needed a pin is lowered in place either way.
+          for (late <- Seq(false, true)) {
+            val (_, decInsts) = decode(late, needsPin = false, knownNonNull)
+            assertFalse(callees(decInsts).contains(GCHelixPinRefRegName))
+            assertTrue(lateCallees(decInsts).isEmpty)
+            assertTrue(convs(decInsts).contains(nir.Conv.Inttoptr))
+            val (_, encInsts) = encode(late, needsPin = false, knownNonNull)
+            assertFalse(callees(encInsts).contains(GCHelixPinRefRegName))
+            assertTrue(lateCallees(encInsts).isEmpty)
+            assertTrue(convs(encInsts).contains(nir.Conv.Ptrtoint))
+          }
+        }
+
+        // Every helper body is the plain decode/encode: no pin, no helper call.
+        LateRefHelper.all.foreach { helper =>
+          val defn = lowering(late = true).lateRefHelperDefn(helper)
+          val what = helper.name.toString
+          assertEquals(what, helper.name, defn.name)
+          assertEquals(what, helper.sig, defn.ty)
+          assertEquals(what, LateRefHelper.attrs, defn.attrs)
+          defn.insts.head match {
+            case nir.Inst.Label(_, Seq(param)) =>
+              assertEquals(what, helper.sig.args.head, param.ty)
+            case other => fail(s"$what: unexpected entry $other")
+          }
+          val rets = defn.insts.collect { case nir.Inst.Ret(v) => v.ty }
+          assertTrue(what, rets.nonEmpty)
+          assertTrue(what, rets.forall(_ == helper.sig.ret))
+          assertFalse(
+            s"$what must not pin",
+            callees(defn.insts).contains(GCHelixPinRefRegName)
+          )
+          assertTrue(
+            s"$what must not call another late helper",
+            lateCallees(defn.insts).isEmpty
+          )
+          val expectedConv =
+            if (helper.isDecode) nir.Conv.Inttoptr else nir.Conv.Ptrtoint
+          if (helper.shape != LateRefHelper.Any)
+            assertTrue(what, convs(defn.insts).contains(expectedConv))
+        }
+    }
+  }
 }

@@ -399,14 +399,38 @@ private[codegen] abstract class AbstractCodeGen(
       case _                  => ()
     }
     defns.foreach {
-      case defn: nir.Defn.Declare => onDefn(defn)
-      case _                      => ()
+      // A late compressed-reference helper is defined below, where it is called
+      case defn: nir.Defn.Declare if HelixBarriers.LateRefHelper.get(defn.name).isDefined => ()
+      case defn: nir.Defn.Declare                                                         => onDefn(defn)
+      case _                                                                              => ()
     }
     defns.foreach {
       case defn: nir.Defn.Define => onDefn(defn)
       case _                     => ()
     }
+    genHelixLateRefHelpers(written)
   }
+
+  /** Defines the late compressed-reference helpers the definitions of the file call, see
+   *  [[HelixStatepointGate.useLateCompressedRefs]]: the statepoint plugin inlines a helper where it is defined, and
+   *  every file may be optimized alone.
+   */
+  private def genHelixLateRefHelpers(written: ir.GlobalId => Unit): Unit =
+    if (helixLateRefHelpersEnabled)
+      HelixBarriers.LateRefHelper.all.foreach { helper =>
+        if (deps.contains(helper.name)) {
+          val id = genDefn(helixLateRefLowering.lateRefHelperDefn(helper))
+          definedGlobals += id.raw
+          written(id)
+          generated += mangled(helper.name)
+        }
+      }
+
+  private lazy val helixLateRefHelpersEnabled: Boolean =
+    HelixStatepointGate.useLateCompressedRefs(meta)
+
+  private lazy val helixLateRefLowering: HelixCompressedLowering =
+    new HelixCompressedLowering(meta, () => meta.helixLoweringAnalysis)
 
   /** The definition to generate code for: lowers it if `defns` are not. */
   protected def lowered(defn: nir.Defn.Define): nir.Defn.Define = defn
@@ -1566,7 +1590,8 @@ private[codegen] abstract class AbstractCodeGen(
       mn: String,
       attrs: nir.Attrs,
       retty: nir.Type,
-      isDecl: Boolean
+      isDecl: Boolean,
+      lateRefHelper: Option[HelixBarriers.LateRefHelper] = None
   ): ir.AttributeListId = {
     val fn = mutable.ArrayBuffer.empty[ir.Attribute]
     def add(kind: ir.AttributeKind): Unit = fn += ir.Attribute.Enum(kind)
@@ -1593,6 +1618,13 @@ private[codegen] abstract class AbstractCodeGen(
     if (helixLegacyStatepointEnabled && isDecl &&
         helixGcLeafCallees.contains(mn))
       fn += ir.Attribute.Str("gc-leaf-function", "")
+    lateRefHelper.foreach { helper =>
+      // Never unwinds and always returns, so that an unused call goes away;
+      // the plugin knows the helper by the string attribute
+      add(ir.AttributeKind.NoUnwind)
+      add(ir.AttributeKind.WillReturn)
+      fn += ir.Attribute.Str(helper.pluginAttr, "")
+    }
     moduleBuilder.attributes.list(
       fn = moduleBuilder.attributes.set(fn.toSeq: _*),
       ret = returnAttrs(retty)
@@ -2245,6 +2277,9 @@ private[codegen] abstract class AbstractCodeGen(
     val isDecl = insts.isEmpty
     val mn = mangled(name)
     val id = globalId(name.asInstanceOf[nir.Global.Member], mn)
+    // A late compressed-reference helper is defined in every file that calls it
+    val lateRefHelper =
+      if (isDecl) None else HelixBarriers.LateRefHelper.get(name)
     val dllStorage =
       // Generate export modifier only for extern (C-ABI compliant) signatures
       if (targetsWindows && !isDecl && attrs.isExtern) {
@@ -2258,7 +2293,7 @@ private[codegen] abstract class AbstractCodeGen(
         mn,
         functionType(sig),
         helix.callingConvForSymbol(mn),
-        functionAttrs(mn, attrs, retty, isDecl),
+        functionAttrs(mn, attrs, retty, isDecl, lateRefHelper),
         // Only with landing pads, or the unwinder calls it in every frame
         defn match {
           case defn: nir.Defn.Define if defn.hasUnwind => os.personality
@@ -2266,10 +2301,15 @@ private[codegen] abstract class AbstractCodeGen(
         },
         ir.MetadataRef.None,
         ir.GlobalAttrs(
+          linkage =
+            if (lateRefHelper.isDefined) ir.Linkage.LinkOnceODR
+            else ir.Linkage.External,
           visibility =
-            if (!isDecl && isHidden(name)) ir.Visibility.Hidden
+            if (lateRefHelper.isDefined || (!isDecl && isHidden(name))) ir.Visibility.Hidden
             else ir.Visibility.Default,
-          dllStorage = dllStorage,
+          dllStorage =
+            if (lateRefHelper.isDefined) ir.DLLStorageClass.Default
+            else dllStorage,
           section =
             if (!isDecl && helixDeadAfterThrowCallees.contains(mn) &&
                 !meta.buildConfig.targetsApple &&

@@ -7,11 +7,18 @@ package codegen
  */
 private[scalanative] final class HelixCompressedLowering(
     meta: Metadata,
-    programAnalysis: () => HelixLoweringAnalysis
+    programAnalysis: () => HelixLoweringAnalysis,
+    lateCompressedRefsOverride: Option[Boolean] = None
 ) {
   import HelixBarriers._
 
   private val elidePinRefReg: Boolean = HelixStatepointGate.shouldElidePinRefReg(meta)
+
+  /** Boundaries that would be pinned call a late helper instead, see [[HelixStatepointGate.useLateCompressedRefs]]. The override exists for unit tests, which
+   *  cannot set the process environment.
+   */
+  private val lateCompressedRefs: Boolean =
+    lateCompressedRefsOverride.getOrElse(HelixStatepointGate.useLateCompressedRefs(meta))
 
   /** Lowers managed-reference atomic intrinsics (`atomic_{load,store,exchange,compare_exchange}_*_ref`) directly to the compressed-slot runtime entrypoints
    *  when compressed references are enabled. Returns `true` if handled.
@@ -134,8 +141,51 @@ private[scalanative] final class HelixCompressedLowering(
       srcPosition: nir.SourcePosition,
       scopeId: nir.ScopeId
   ): nir.Val = {
-    import buf._
     val analysis = programAnalysis()
+    val shape =
+      if (analysis.isGuaranteedHeapOnlyType(resultTy)) LateRefHelper.HeapOnly
+      else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
+      else LateRefHelper.Any
+
+    // Pin the decoded 64-bit pointer at the decode boundary whenever its
+    // lifetime may cross a block edge, return, call, or safepoint so LLVM
+    // cannot sink decode past a subsequent safepoint (leaving only an
+    // unscannable 32-bit compressed index in a callee-saved register/spill).
+    // A late helper is the same boundary as one call: the statepoint plugin
+    // puts it back before the safepoint, then inlines it.
+    val pinnedPtr =
+      if (needsPin && lateCompressedRefs) {
+        val helper = LateRefHelper.decode(shape, knownNonNull)
+        buf.call(helper.sig, helper.value, Seq(enc), nir.Next.None)
+      } else {
+        val rawPtr = genDecodeBody(buf, enc, shape, knownNonNull, unwind)
+        if (needsPin && !elidePinRefReg)
+          buf.call(
+            GCHelixPinRefRegSig,
+            GCHelixPinRefReg,
+            Seq(rawPtr),
+            nir.Next.None
+          )
+        else rawPtr
+      }
+
+    if (resultTy == pinnedPtr.ty) pinnedPtr
+    else buf.conv(nir.Conv.Bitcast, resultTy, pinnedPtr, unwind)
+  }
+
+  /** The decode itself, `uint32_t -> Ptr`, of a reference of the given [[HelixBarriers.LateRefHelper]] shape. */
+  private def genDecodeBody(
+      buf: nir.InstructionBuilder,
+      enc: nir.Val,
+      shape: Int,
+      knownNonNull: Boolean,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    import buf._
     val sizeTy = nir.Type.Size
     val shiftVal = nir.Val.Size(meta.compressedRefShift)
 
@@ -201,58 +251,40 @@ private[scalanative] final class HelixCompressedLowering(
       conv(nir.Conv.Inttoptr, nir.Type.Ptr, finalAddr, unwind)
     }
 
-    val rawPtr =
-      if (analysis.isGuaranteedHeapOnlyType(resultTy)) {
-        decodeHeapOnly()
-      } else if (!analysis.hasOffHeapDynamicObjects) {
-        decodeHeapOrStatic()
-      } else {
-        val isOffheap = comp(
-          nir.Comp.Uge,
-          nir.Type.Int,
-          enc,
-          nir.Val.Int(CompressedReferences.OffheapTag),
-          unwind
-        )
-        val slowL = fresh()
-        val fastL = fresh()
-        val doneL = fresh()
-        val merged = nir.Val.Local(fresh(), nir.Type.Ptr)
-        branch(isOffheap, nir.Next(slowL), nir.Next(fastL))
+    if (shape == LateRefHelper.HeapOnly) {
+      decodeHeapOnly()
+    } else if (shape == LateRefHelper.HeapOrStatic) {
+      decodeHeapOrStatic()
+    } else {
+      val isOffheap = comp(
+        nir.Comp.Uge,
+        nir.Type.Int,
+        enc,
+        nir.Val.Int(CompressedReferences.OffheapTag),
+        unwind
+      )
+      val slowL = fresh()
+      val fastL = fresh()
+      val doneL = fresh()
+      val merged = nir.Val.Local(fresh(), nir.Type.Ptr)
+      branch(isOffheap, nir.Next(slowL), nir.Next(fastL))
 
-        label(fastL)
-        val fastPtr = decodeHeapOrStatic()
-        jump(nir.Next.Label(doneL, Seq(fastPtr)))
+      label(fastL)
+      val fastPtr = decodeHeapOrStatic()
+      jump(nir.Next.Label(doneL, Seq(fastPtr)))
 
-        label(slowL)
-        val slowPtr = call(
-          GCHelixDecompressOffheapSig,
-          GCHelixDecompressOffheap,
-          Seq(enc),
-          nir.Next.None
-        )
-        jump(nir.Next.Label(doneL, Seq(slowPtr)))
+      label(slowL)
+      val slowPtr = call(
+        GCHelixDecompressOffheapSig,
+        GCHelixDecompressOffheap,
+        Seq(enc),
+        nir.Next.None
+      )
+      jump(nir.Next.Label(doneL, Seq(slowPtr)))
 
-        label(doneL, Seq(merged))
-        merged
-      }
-
-    // Pin the decoded 64-bit pointer at the decode boundary whenever its
-    // lifetime may cross a block edge, return, call, or safepoint so LLVM
-    // cannot sink decode past a subsequent safepoint (leaving only an
-    // unscannable 32-bit compressed index in a callee-saved register/spill).
-    val pinnedPtr =
-      if (needsPin && !elidePinRefReg)
-        call(
-          GCHelixPinRefRegSig,
-          GCHelixPinRefReg,
-          Seq(rawPtr),
-          nir.Next.None
-        )
-      else rawPtr
-
-    if (resultTy == nir.Type.Ptr) pinnedPtr
-    else conv(nir.Conv.Bitcast, resultTy, pinnedPtr, unwind)
+      label(doneL, Seq(merged))
+      merged
+    }
   }
 
   /** Branchless 32-bit compressed reference encode (`Ptr/Ref -> uint32_t`). */
@@ -274,8 +306,56 @@ private[scalanative] final class HelixCompressedLowering(
         return nir.Val.Int(0)
       case _ => ()
     }
-    import buf._
     val analysis = programAnalysis()
+    val shape =
+      if (analysis.isGuaranteedHeapOnlyType(slotTy) ||
+          analysis.isGuaranteedHeapOnlyType(origVal.ty)) LateRefHelper.HeapOnly
+      else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
+      else LateRefHelper.Any
+    val pinned = needsPin && !isHelixConstantNonHeap(origVal)
+
+    if (pinned && lateCompressedRefs) {
+      // The late helper takes the reference itself, so nothing 32-bit exists
+      // before the statepoint plugin has put the encode after the safepoint.
+      val helper = LateRefHelper.encode(shape, knownNonNull)
+      val ref =
+        if (storeVal.ty == nir.Rt.Object) storeVal
+        else buf.conv(nir.Conv.Bitcast, nir.Rt.Object, storeVal, unwind)
+      buf.call(helper.sig, helper.value, Seq(ref), nir.Next.None)
+    } else {
+      val rawPtr0 =
+        if (storeVal.ty == nir.Type.Ptr) storeVal
+        else buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
+      // Pin non-constant 64-bit references right before encoding whenever the
+      // value may have crossed an earlier safepoint, so LLVM cannot hoist/CSE a
+      // 32-bit encoded index across an intervening allocation/call while killing
+      // the 64-bit pointer register needed by conservative stack scanning.
+      val rawPtr =
+        if (!pinned || elidePinRefReg) rawPtr0
+        else
+          buf.call(
+            GCHelixPinRefRegSig,
+            GCHelixPinRefReg,
+            Seq(rawPtr0),
+            nir.Next.None
+          )
+      genEncodeBody(buf, rawPtr, shape, knownNonNull, unwind)
+    }
+  }
+
+  /** The encode itself, `Ptr -> uint32_t`, of a reference of the given [[HelixBarriers.LateRefHelper]] shape. */
+  private def genEncodeBody(
+      buf: nir.InstructionBuilder,
+      rawPtr: nir.Val,
+      shape: Int,
+      knownNonNull: Boolean,
+      unwind: => nir.Next
+  )(implicit
+      fresh: nir.Fresh,
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    import buf._
     val sizeTy = nir.Type.Size
     val shiftVal = nir.Val.Size(meta.compressedRefShift)
 
@@ -293,29 +373,9 @@ private[scalanative] final class HelixCompressedLowering(
         unwind
       )
 
-    val rawPtr0 =
-      if (storeVal.ty == nir.Type.Ptr) storeVal
-      else conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
-    // Pin non-constant 64-bit references right before encoding whenever the
-    // value may have crossed an earlier safepoint, so LLVM cannot hoist/CSE a
-    // 32-bit encoded index across an intervening allocation/call while killing
-    // the 64-bit pointer register needed by conservative stack scanning.
-    val rawPtr =
-      if (!needsPin || elidePinRefReg || isHelixConstantNonHeap(origVal)) rawPtr0
-      else
-        call(
-          GCHelixPinRefRegSig,
-          GCHelixPinRefReg,
-          Seq(rawPtr0),
-          nir.Next.None
-        )
     val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
 
-    val heapOnly =
-      analysis.isGuaranteedHeapOnlyType(slotTy) ||
-        analysis.isGuaranteedHeapOnlyType(origVal.ty)
-
-    if (heapOnly) {
+    if (shape == LateRefHelper.HeapOnly) {
       val heapDecBase = loadHeapDecBase()
       val diff = bin(nir.Bin.Isub, sizeTy, addr, heapDecBase, unwind)
       val shifted = bin(nir.Bin.Lshr, sizeTy, diff, shiftVal, unwind)
@@ -326,7 +386,7 @@ private[scalanative] final class HelixCompressedLowering(
         val nullMask = conv(nir.Conv.Sext, nir.Type.Int, nonZero, unwind)
         bin(nir.Bin.And, nir.Type.Int, raw, nullMask, unwind)
       }
-    } else if (!analysis.hasOffHeapDynamicObjects) {
+    } else if (shape == LateRefHelper.HeapOrStatic) {
       val heapBase = load(
         sizeTy,
         genHelixStateFieldPtr(buf, GCHelixStateHeapBaseIdx, unwind),
@@ -397,5 +457,25 @@ private[scalanative] final class HelixCompressedLowering(
       label(doneL, Seq(merged))
       merged
     }
+  }
+
+  /** The definition of a late helper: the plain decode or encode, without a pin. Every module that calls the helper defines it, so that the statepoint plugin
+   *  can inline it there.
+   */
+  def lateRefHelperDefn(helper: LateRefHelper): nir.Defn.Define = {
+    implicit val fresh: nir.Fresh = nir.Fresh()
+    implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+    implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
+    val buf = new nir.InstructionBuilder()
+    val param = nir.Val.Local(fresh(), helper.sig.args.head)
+    buf.label(fresh(), Seq(param))
+    if (helper.isDecode) {
+      val raw = genDecodeBody(buf, param, helper.shape, helper.nonNull, nir.Next.None)
+      buf.ret(buf.conv(nir.Conv.Bitcast, helper.sig.ret, raw, nir.Next.None))
+    } else {
+      val raw = buf.conv(nir.Conv.Bitcast, nir.Type.Ptr, param, nir.Next.None)
+      buf.ret(genEncodeBody(buf, raw, helper.shape, helper.nonNull, nir.Next.None))
+    }
+    nir.Defn.Define(LateRefHelper.attrs, helper.name, helper.sig, buf.toSeq)
   }
 }

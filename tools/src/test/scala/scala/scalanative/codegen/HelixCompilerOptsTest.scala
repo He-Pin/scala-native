@@ -141,6 +141,60 @@ class HelixCompilerOptsTest {
     assertFalse(HelixStatepointGate.isDirectStatepointEnv(envOf("GC_HELIX_POST_OPT_SP" -> "false")))
   }
 
+  @Test def lateCompressedRefsGateIsOptInAndNeedsPreciseStatepoints(): Unit = {
+    val sp = "GC_HELIX_POST_OPT_SP" -> "1"
+    val late = "GC_HELIX_LATE_COMPRESSED_REFS" -> "1"
+    assertFalse(
+      "Late compressed-ref helpers must be off by default",
+      HelixStatepointGate.useLateCompressedRefs(true, envOf())
+    )
+    assertFalse(
+      "Precise-statepoint mode alone must not enable late helpers",
+      HelixStatepointGate.useLateCompressedRefs(true, envOf(sp))
+    )
+    assertFalse(
+      "Without the statepoint plugin nothing lowers the helpers, so the flag alone MUST NOT enable them",
+      HelixStatepointGate.useLateCompressedRefs(true, envOf(late))
+    )
+    assertFalse(
+      "Non-Helix GCs must never emit late helpers",
+      HelixStatepointGate.useLateCompressedRefs(false, envOf(sp, late))
+    )
+    assertFalse(
+      "A falsy flag must not enable late helpers",
+      HelixStatepointGate.useLateCompressedRefs(true, envOf(sp, "GC_HELIX_LATE_COMPRESSED_REFS" -> "0"))
+    )
+    assertTrue(
+      HelixStatepointGate.useLateCompressedRefs(true, envOf(sp, late))
+    )
+    assertFalse(
+      "Late helpers are independent from pin elision, which stays blocked by narrowSlotsSupported = false",
+      HelixStatepointGate.shouldElidePinRefReg(true, envOf(sp, late, "GC_HELIX_ELIDE_PIN_REF_REG" -> "1"))
+    )
+  }
+
+  @Test def lateCompressedRefHelpersAreDistinctAndRoundTrip(): Unit = {
+    import HelixBarriers.LateRefHelper
+    assertEquals(12, LateRefHelper.all.size)
+    assertEquals(12, LateRefHelper.all.map(_.name).distinct.size)
+    LateRefHelper.all.foreach { helper =>
+      assertEquals(Some(helper), LateRefHelper.get(helper.name))
+      assertTrue(helper.name.toString, LateRefHelper.attrs.isExtern)
+      assertEquals(nir.Attr.NoInline, LateRefHelper.attrs.inlineHint)
+      if (helper.isDecode) {
+        assertEquals("helix-late-decode", helper.pluginAttr)
+        assertEquals(nir.Type.Function(Seq(nir.Type.Int), nir.Rt.Object), helper.sig)
+        assertEquals(helper, LateRefHelper.decode(helper.shape, helper.nonNull))
+      } else {
+        assertEquals("helix-late-encode", helper.pluginAttr)
+        assertEquals(nir.Type.Function(Seq(nir.Rt.Object), nir.Type.Int), helper.sig)
+        assertEquals(helper, LateRefHelper.encode(helper.shape, helper.nonNull))
+      }
+    }
+    assertEquals(None, LateRefHelper.get(HelixBarriers.GCHelixPinRefRegName))
+    assertEquals(12, LateRefHelper.injects.size)
+  }
+
   @Test def lambdaEscapeOptInFlagDefaultOff(): Unit = {
     assertFalse(HelixLambdaEscape.isOptInEnabled(envOf()))
     for (falsy <- Seq("0", "", "  ", "false", "no")) {

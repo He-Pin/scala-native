@@ -3432,6 +3432,8 @@ private[scalanative] object Lower {
     buf += externDecl(LeaveManagedName, LeaveManagedSig)
     buf += externDecl(LeaveManagedAndThrowName, LeaveManagedAndThrowSig)
     buf ++= HelixBarriers.injects
+    if (HelixStatepointGate.useLateCompressedRefs(meta))
+      buf ++= HelixBarriers.LateRefHelper.injects
     buf.toSeq
   }
 
