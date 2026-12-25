@@ -44,6 +44,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/BasicBlock.h"
@@ -96,6 +97,7 @@ struct OptStats {
   unsigned StateLoadsSeen = 0;
   unsigned StateLoadsHoisted = 0;
   unsigned StateLoadsCSEd = 0;
+  unsigned StateLoadsCSEdMerge = 0;
   unsigned RelocsSeen = 0;
   unsigned DeadRelocsPruned = 0;
   unsigned DeadGCLiveNulled = 0;
@@ -463,14 +465,16 @@ static int getHelixStateField(const Value *Ptr, const DataLayout &DL) {
   }
 }
 
-static bool isCardOrCsetTableStore(const StoreInst *SI, const DataLayout &DL) {
-  if (SI->isVolatile()) return false;
+static bool isSyncBoundaryStore(const StoreInst *SI) {
+  if (SI->isVolatile()) return true;
   AtomicOrdering Ord = SI->getOrdering();
-  if (Ord == AtomicOrdering::Release ||
-      Ord == AtomicOrdering::AcquireRelease ||
-      Ord == AtomicOrdering::SequentiallyConsistent) {
-    return false;
-  }
+  return Ord == AtomicOrdering::Release ||
+         Ord == AtomicOrdering::AcquireRelease ||
+         Ord == AtomicOrdering::SequentiallyConsistent;
+}
+
+static bool isCardOrCsetTableStore(const StoreInst *SI, const DataLayout &DL) {
+  if (isSyncBoundaryStore(SI)) return false;
   const Value *Base = stripToBaseObject(SI->getPointerOperand());
   if (const auto *BaseLoad = dyn_cast<LoadInst>(Base)) {
     int BaseField = getHelixStateField(BaseLoad->getPointerOperand(), DL);
@@ -510,12 +514,29 @@ static bool storeMayAliasHelixState(const StoreInst *SI, const DataLayout &DL) {
   return true;
 }
 
-static bool isEligibleStateLoad(const LoadInst *LI) {
-  if (LI->isVolatile()) return false;
+static bool isSyncBoundaryLoad(const LoadInst *LI) {
+  if (LI->isVolatile()) return true;
   AtomicOrdering Ord = LI->getOrdering();
-  return Ord == AtomicOrdering::NotAtomic ||
-         Ord == AtomicOrdering::Unordered ||
-         Ord == AtomicOrdering::Monotonic;
+  return Ord == AtomicOrdering::Acquire ||
+         Ord == AtomicOrdering::AcquireRelease ||
+         Ord == AtomicOrdering::SequentiallyConsistent;
+}
+
+// Only `scalanative_GC_helix_card_fast` is both read-only on
+// `@scalanative_GC_helix_state` and genuinely sync-free (a single relaxed
+// store to `cardTable[cardIdx]`). `load_barrier*` and `satb_*` perform
+// real synchronization (locks / RMWs / CAS / acquire loads) and MUST
+// invalidate `MutCache`.
+static bool isStateReadOnlyBarrierCall(const CallBase *CB) {
+  if (CB->isInlineAsm()) return false;
+  if (const Function *Callee = CB->getCalledFunction()) {
+    return isCardBarrierName(Callee->getName());
+  }
+  return false;
+}
+
+static bool isEligibleStateLoad(const LoadInst *LI) {
+  return !isSyncBoundaryLoad(LI);
 }
 
 static bool funcMayWriteImmutableState(const Function &F,
@@ -620,54 +641,105 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
     }
   }
 
-  // Phase 2: Cross-BB DominatorTree preorder CSE.
+  // Phase 2: Cross-BB Reverse Post-Order CSE.
   //   - Immutable fields (3..8): inherited unconditionally from IDom.
-  //   - Mutable fields (0, 1, 2, 9, 10): inherited from IDom ONLY when
-  //     BB->getSinglePredecessor() == IDom (guarantees no unvisited sibling
-  //     path executed a safepoint or aliasing store).
+  //   - Mutable fields (0, 1, 2, 9, 10):
+  //       * Single-predecessor BB inherits ExitMutable[Pred].
+  //       * Acyclic multi-predecessor merge (<= 8 preds, all already visited)
+  //         inherits the exact intersection of ExitMutable[P] across every
+  //         predecessor where the mapped LoadInst* matches identically and
+  //         strictly dominates BB.
+  //       * Loop headers (unvisited backedge pred) conservatively start empty.
+  //   - Volatile loads/stores, Acquire+ loads, Release+ stores, fences,
+  //     invokes, statepoints, inline asm, atomics, state-aliasing stores,
+  //     and non-barrier memory-writing calls invalidate MutCache.
+  unsigned CSEdMerge = 0;
   using CacheTy = SmallDenseMap<KeyTy, LoadInst *, 8>;
 
   DenseMap<BasicBlock *, CacheTy> ExitImmutable;
   DenseMap<BasicBlock *, CacheTy> ExitMutable;
   SmallVector<LoadInst *, 16> ToErase;
 
-  SmallVector<DomTreeNode *, 32> Stack;
-  if (DomTreeNode *Root = DT.getRootNode()) {
-    Stack.push_back(Root);
-  }
-
-  while (!Stack.empty()) {
-    DomTreeNode *Node = Stack.pop_back_val();
-    BasicBlock *BB = Node->getBlock();
-
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  for (BasicBlock *BB : RPOT) {
     CacheTy ImmCache;
     CacheTy MutCache;
-    if (DomTreeNode *IDomNode = Node->getIDom()) {
-      BasicBlock *IDom = IDomNode->getBlock();
-      if (AllowImmutableOpt) {
-        auto It = ExitImmutable.find(IDom);
-        if (It != ExitImmutable.end()) ImmCache = It->second;
+    bool FromMultiPredMerge = false;
+
+    if (DomTreeNode *Node = DT.getNode(BB)) {
+      if (DomTreeNode *IDomNode = Node->getIDom()) {
+        BasicBlock *IDom = IDomNode->getBlock();
+        if (AllowImmutableOpt) {
+          auto It = ExitImmutable.find(IDom);
+          if (It != ExitImmutable.end()) ImmCache = It->second;
+        }
       }
-      if (BB->getSinglePredecessor() == IDom) {
-        auto It = ExitMutable.find(IDom);
-        if (It != ExitMutable.end()) MutCache = It->second;
+    }
+
+    if (BasicBlock *SinglePred = BB->getUniquePredecessor()) {
+      auto It = ExitMutable.find(SinglePred);
+      if (It != ExitMutable.end()) {
+        MutCache = It->second;
+      }
+    } else {
+      SmallVector<BasicBlock *, 8> Preds(predecessors(BB));
+      if (Preds.size() >= 2 && Preds.size() <= 8) {
+        bool AllVisited = true;
+        for (BasicBlock *P : Preds) {
+          if (ExitMutable.find(P) == ExitMutable.end()) {
+            AllVisited = false;
+            break;
+          }
+        }
+        if (AllVisited) {
+          const CacheTy &First = ExitMutable[Preds[0]];
+          for (const auto &Entry : First) {
+            bool SameInAll = true;
+            for (size_t i = 1; i < Preds.size(); ++i) {
+              const CacheTy &Other = ExitMutable[Preds[i]];
+              auto OIt = Other.find(Entry.first);
+              if (OIt == Other.end() || OIt->second != Entry.second) {
+                SameInAll = false;
+                break;
+              }
+            }
+            if (SameInAll && DT.dominates(Entry.second->getParent(), BB)) {
+              MutCache[Entry.first] = Entry.second;
+            }
+          }
+          FromMultiPredMerge = !MutCache.empty();
+        }
       }
     }
 
     for (Instruction &I : *BB) {
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isSafepointOrBarrier(I) ||
+            (I.mayWriteToMemory() && !isStateReadOnlyBarrierCall(CB))) {
+          MutCache.clear();
+          FromMultiPredMerge = false;
+          continue;
+        }
+        continue;
+      }
       if (isSafepointOrBarrier(I) || isa<AtomicCmpXchgInst>(&I) ||
-          isa<AtomicRMWInst>(&I) ||
-          (isa<CallBase>(&I) && I.mayWriteToMemory())) {
+          isa<AtomicRMWInst>(&I)) {
         MutCache.clear();
+        FromMultiPredMerge = false;
         continue;
       }
       if (auto *SI = dyn_cast<StoreInst>(&I)) {
-        if (storeMayAliasHelixState(SI, DL)) {
+        if (isSyncBoundaryStore(SI) || storeMayAliasHelixState(SI, DL)) {
           MutCache.clear();
+          FromMultiPredMerge = false;
         }
         continue;
       }
       if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+        if (isSyncBoundaryLoad(Ld)) {
+          MutCache.clear();
+          FromMultiPredMerge = false;
+        }
         int Field = getHelixStateField(Ld->getPointerOperand(), DL);
         if (Field < 0) continue;
         if (!SynthesizedLoads.count(Ld)) {
@@ -691,6 +763,9 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
             Ld->replaceAllUsesWith(It->second);
             ToErase.push_back(Ld);
             CSEd++;
+            if (FromMultiPredMerge && It->second->getParent() != BB) {
+              CSEdMerge++;
+            }
           } else {
             MutCache[Key] = Ld;
           }
@@ -700,10 +775,6 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
 
     ExitImmutable[BB] = std::move(ImmCache);
     ExitMutable[BB] = std::move(MutCache);
-
-    for (DomTreeNode *Child : *Node) {
-      Stack.push_back(Child);
-    }
   }
 
   for (LoadInst *Ld : ToErase) {
@@ -712,6 +783,7 @@ static unsigned hoistAndCseHelixStateLoads(Function &F,
 
   Stats.StateLoadsHoisted += Hoisted;
   Stats.StateLoadsCSEd += CSEd;
+  Stats.StateLoadsCSEdMerge += CSEdMerge;
   return Hoisted + CSEd;
 }
 
@@ -2153,6 +2225,7 @@ struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
              << " state_loads=" << Stats.StateLoadsSeen
              << " state_hoisted=" << Stats.StateLoadsHoisted
              << " state_cse=" << Stats.StateLoadsCSEd
+             << " state_cse_merge=" << Stats.StateLoadsCSEdMerge
              << " relocs=" << Stats.RelocsSeen
              << " dead_relocs_pruned=" << Stats.DeadRelocsPruned
              << " dead_gclive_nulled=" << Stats.DeadGCLiveNulled
