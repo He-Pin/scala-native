@@ -1382,7 +1382,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     for (uint32_t a = 0; a < HELIX_MAX_PROMOTION_AGE; a++) {
         atomic_init(&heap->activeSurvivorByAge[a], UINT32_MAX);
     }
-    atomic_init(&heap->activePinnedRegionId, UINT32_MAX);
+    HelixActivePool_InitPinned(&heap->activePinnedPool);
     HelixActivePool_InitRawPtr(&heap->activeRawPtrPool);
     HelixMediumPool_Init(&heap->activeMediumPool);
     HelixMediumPool_Init(&heap->activeMediumLeafPool);
@@ -2041,8 +2041,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixActivePool_ResetAll(&heap->activeOldLeafCopyPool);
     HelixActivePool_ResetAll(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
-    atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                          memory_order_relaxed);
+    HelixActivePool_ResetAll(&heap->activePinnedPool);
     HelixActivePool_ResetAll(&heap->activeRawPtrPool);
     atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
                           memory_order_relaxed);
@@ -3428,10 +3427,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     HelixMediumPool_ClearRegion(&heap->activeMediumPool, regionId);
     HelixMediumPool_ClearRegion(&heap->activeMediumLeafPool, regionId);
     HelixHeap_ClearSurvivorAgeRegion(heap, regionId);
-    uint32_t expectedPin = regionId;
-    atomic_compare_exchange_strong_explicit(
-        &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
-        memory_order_acq_rel, memory_order_relaxed);
+    HelixActivePool_ClearRegion(&heap->activePinnedPool, regionId);
     HelixActivePool_ClearRegion(&heap->activeRawPtrPool, regionId);
 
     // Transition descriptor to HELIX_REGION_RECLAIMING in O(1) without any

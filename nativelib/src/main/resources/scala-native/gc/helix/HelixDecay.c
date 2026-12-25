@@ -767,11 +767,11 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         // Clamp active pool stripe counts to each pool class's new committed
         // tier ceiling using an atomic CAS-min loop (synchronizing cleanly with
         // lock-free contention expansion in HelixActivePool_NoteContention).
-        HelixActiveRegionPool *pools[5] = {
-            &heap->activeYoungPool, &heap->activeOldCopyPool,
+        HelixActiveRegionPool *pools[6] = {
+            &heap->activeYoungPool,       &heap->activeOldCopyPool,
             &heap->activeOldLeafCopyPool, &heap->activeSurvivorCopyPool,
-            &heap->activeRawPtrPool};
-        for (int p = 0; p < 5; p++) {
+            &heap->activeRawPtrPool,      &heap->activePinnedPool};
+        for (int p = 0; p < 6; p++) {
             uint32_t maxTierStripes =
                 HelixActivePool_MaxStripesFor(heap, pools[p], newCommitted);
             uint32_t curS = atomic_load_explicit(&pools[p]->stripeCount,

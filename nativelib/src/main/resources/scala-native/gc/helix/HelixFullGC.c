@@ -338,10 +338,7 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         // TLAB slices obey Initializing Store Elision, while existing surviving
         // pinned objects retain their exact allocBitmap start bits and
         // Full STW below dirties all active Old cards pointing into Young.
-        uint32_t expectedPin = i;
-        atomic_compare_exchange_strong_explicit(
-            &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
-            memory_order_acq_rel, memory_order_relaxed);
+        HelixActivePool_ClearRegion(&heap->activePinnedPool, i);
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF |
                                      HELIX_REGION_FLAG_LEAF_HIT);
         atomic_store_explicit(&r->age, 0U, memory_order_relaxed);
@@ -717,17 +714,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixMediumPool_Reset(&heap->activeMediumLeafPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     propagateSuperRegionPinsSTW(heap, committed);
-    {
-        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                              memory_order_relaxed);
-        if (pinId != UINT32_MAX &&
-            (pinId >= committed ||
-             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
-                                  memory_order_relaxed) == 0U)) {
-            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                                  memory_order_release);
-        }
-    }
+    HelixActivePool_PruneUnpinnedSlotsSTW(&heap->activePinnedPool, heap,
+                                          committed);
     HelixAllocBuffer compactPlab = {0, 0, 0, UINT32_MAX, 0};
     HelixAllocBuffer compactLeafPlab = {0, 0, 0, UINT32_MAX, 0};
     uint32_t compacted = 0;

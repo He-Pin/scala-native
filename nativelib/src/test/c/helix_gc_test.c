@@ -5138,9 +5138,9 @@ _Static_assert(
     sizeof(((HelixHeap *)0)->activeSurvivorCopyPool.slots[0]) ==
         sizeof(uint32_t),
     "activeSurvivorCopyPool slots must be 32-bit for LP64 CAS safety");
-_Static_assert(sizeof(((HelixHeap *)0)->activePinnedRegionId) ==
+_Static_assert(sizeof(((HelixHeap *)0)->activePinnedPool.slots[0]) ==
                    sizeof(uint32_t),
-               "activePinnedRegionId must be 32-bit for LP64 CAS safety");
+               "activePinnedPool slots must be 32-bit for LP64 CAS safety");
 _Static_assert(sizeof(((HelixHeap *)0)->oldTriggerMinRegions) ==
                    sizeof(uint32_t),
                "oldTriggerMinRegions must be 32-bit for LP64 CAS safety");
@@ -19655,6 +19655,330 @@ static void test_workqueue_lockfree_mpsc_and_free_cache(void) {
            "reuse, CountAtLeast, ResetAfterFork & 4P2C exact-once XOR OK)\n");
 }
 
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test70PinnedWorkerArg {
+    int tid;
+    size_t count;
+    ArrayHeader **outBlobs;
+    atomic_int *startGate;
+} Test70PinnedWorkerArg;
+
+static void *test70PinnedWorkerFn(void *raw) {
+    Test70PinnedWorkerArg *a = (Test70PinnedWorkerArg *)raw;
+    while (atomic_load_explicit(a->startGate, memory_order_acquire) == 0) {
+        Helix_CpuPause();
+        scalanative_GC_yield();
+    }
+    // Seed distinct non-zero per-worker probes `{1, 2, 3, 4}` so workers map
+    // bijectively across all 4 stripes on BOTH 1-vCPU Linux (`cpuId ^ probe`)
+    // and non-Linux (`probe & 3`), eliminating low-core scheduling flakiness.
+    assert(currentMutatorThread != NULL);
+    currentMutatorThread->poolProbe = (uint32_t)(a->tid + 1U);
+    for (size_t i = 0U; i < a->count; i++) {
+        ArrayHeader *blob =
+            (ArrayHeader *)scalanative_GC_alloc_array(blobArrayRtti, 128, 1);
+        assert(blob != NULL);
+        uint8_t *payload = (uint8_t *)(blob + 1);
+        uint8_t tag = (uint8_t)(((uint32_t)a->tid * 37U + (uint32_t)i) ^ 0x5AU);
+        for (size_t b = 0U; b < 128U; b++) {
+            payload[b] = (uint8_t)(tag ^ (uint8_t)b);
+        }
+        a->outBlobs[i] = blob;
+        if ((i & 31U) == 0U) {
+            scalanative_GC_yield();
+        }
+    }
+    return NULL;
+}
+
+static NOINLINE void test70RunMultiStripeBlobSoak(void) {
+    enum { T70_THREADS = 4, T70_PER_THREAD = 192 };
+    ArrayHeader *blobs[T70_THREADS * T70_PER_THREAD];
+    memset(blobs, 0, sizeof(blobs));
+    scalanative_GC_add_roots(blobs, blobs + T70_THREADS * T70_PER_THREAD);
+    atomic_int startGate;
+    atomic_init(&startGate, 0);
+    pthread_t th[T70_THREADS];
+    Test70PinnedWorkerArg args[T70_THREADS];
+    HelixMutatorThread_SwitchState(currentMutatorThread,
+                                   GC_MutatorThreadState_Unmanaged);
+    for (int t = 0; t < T70_THREADS; t++) {
+        args[t].tid = t;
+        args[t].count = T70_PER_THREAD;
+        args[t].outBlobs = &blobs[t * T70_PER_THREAD];
+        args[t].startGate = &startGate;
+        int rc = scalanative_GC_pthread_create(&th[t], NULL,
+                                               test70PinnedWorkerFn, &args[t]);
+        assert(rc == 0);
+    }
+    atomic_store_explicit(&startGate, 1, memory_order_release);
+    for (int t = 0; t < T70_THREADS; t++) {
+        int rc = pthread_join(th[t], NULL);
+        assert(rc == 0);
+    }
+    HelixMutatorThread_Admit(currentMutatorThread);
+
+    // Verify >= 2 distinct stripes in activePinnedPool were populated live!
+    uint32_t occupiedStripes = 0U;
+    for (uint32_t s = 0U; s < 4U; s++) {
+        if (atomic_load_explicit(&helixHeap.activePinnedPool.slots[s],
+                                 memory_order_acquire) != UINT32_MAX) {
+            occupiedStripes++;
+        }
+    }
+    assert(occupiedStripes >= 2U);
+
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectOld(&helixHeap, true);
+    for (int t = 0; t < T70_THREADS; t++) {
+        for (size_t i = 0U; i < T70_PER_THREAD; i++) {
+            ArrayHeader *blob = blobs[t * T70_PER_THREAD + i];
+            assert(blob != NULL);
+            uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)blob);
+            assert(atomic_load_explicit(&helixHeap.regions[rIdx].state,
+                                        memory_order_acquire) ==
+                   HELIX_REGION_OLD);
+            assert(
+                atomic_load_explicit(&helixHeap.regions[rIdx].permanentPinCount,
+                                     memory_order_acquire) > 0U);
+            uint8_t *payload = (uint8_t *)(blob + 1);
+            uint8_t tag = (uint8_t)(((uint32_t)t * 37U + (uint32_t)i) ^ 0x5AU);
+            for (size_t b = 0U; b < 128U; b++) {
+                assert(payload[b] == (uint8_t)(tag ^ (uint8_t)b));
+            }
+        }
+    }
+    memset(blobs, 0, sizeof(blobs));
+    scalanative_GC_remove_roots(blobs, blobs + T70_THREADS * T70_PER_THREAD);
+}
+#endif
+
+static NOINLINE void test_wave_c3_striped_pinned_pool_and_probe_rehash(void) {
+    printf("[Test 70] Wave C3 Striped activePinnedPool & Caffeine Probe "
+           "Rehash...\n");
+
+    // 1. Verify hardware CPU-ID locality (`cpuId >= 0, probe == 0`) and
+    //    guaranteed single-step collision escape across both Linux and
+    //    non-Linux paths (`cpuId >= 0` and `cpuId == -1`), including high-64b
+    //    salts on LP64.
+    const uint32_t stripeTiers[4] = {2U, 4U, 8U, 16U};
+    for (size_t t = 0U; t < 4U; t++) {
+        uint32_t stripes = stripeTiers[t];
+        for (int cpu = 0; cpu < 16; cpu++) {
+            uint32_t hwIdx = HelixHeap_SelectStripeWithProbe(
+                cpu, 0U, (uintptr_t)0x12340000ULL, stripes);
+            assert(hwIdx == ((uint32_t)cpu & (stripes - 1U)));
+        }
+        const int testCpus[2] = {4, -1};
+        for (int ci = 0; ci < 2; ci++) {
+            int cpuId = testCpus[ci];
+            uint32_t probe = 0U;
+            uintptr_t salt =
+                (uintptr_t)(0xDEADBEEF00001000ULL + (uint64_t)t * 64ULL);
+            uint32_t seenMask = 0U;
+            uint32_t prevIdx =
+                HelixHeap_SelectStripeWithProbe(cpuId, probe, salt, stripes);
+            seenMask |= (1U << prevIdx);
+            for (uint32_t step = 1U; step <= 256U; step++) {
+                HelixHeap_RehashPoolProbe(&probe, cpuId, salt, step, stripes);
+                assert(probe != 0U);
+                uint32_t nextIdx = HelixHeap_SelectStripeWithProbe(
+                    cpuId, probe, salt, stripes);
+                assert(nextIdx < stripes);
+                assert(nextIdx != prevIdx);
+                seenMask |= (1U << nextIdx);
+                prevIdx = nextIdx;
+            }
+            assert(seenMask == ((1U << stripes) - 1U));
+        }
+    }
+
+    // 2. Verify `HELIX_POOL_CLASS_PINNED` contention-adaptive tier ceilings,
+    //    off-by-one boundaries, ILP32-safe 64-bit shift (4 GiB @ 256 KiB / 1M),
+    //    and tail-shrink ceiling clamp.
+    HelixHeap *mockHeap = (HelixHeap *)calloc(1, sizeof(HelixHeap));
+    assert(mockHeap != NULL);
+    mockHeap->regionShift = 18; // 256 KiB regions
+    atomic_init(&mockHeap->committedRegions, 128U);
+    HelixActiveRegionPool mockPinned;
+    HelixActivePool_InitPinned(&mockPinned);
+    assert(mockPinned.poolClass == HELIX_POOL_CLASS_PINNED);
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 1U);
+
+    // Boundary checks: 128 (32 MiB) -> 1; 129 (>32 MiB) -> 2; 511 -> 2;
+    // 512 (128 MiB) -> 4; 16384 (4 GiB) -> 4 (no 32-bit shift overflow).
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 128U) == 1U);
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 129U) == 2U);
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 511U) == 2U);
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 512U) == 4U);
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 16384U) == 4U);
+    mockHeap->regionShift = 20; // 1 MiB regions
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 64U) == 2U);
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 127U) == 2U);
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 128U) == 4U);
+    mockHeap->regionShift = 18;
+
+    // 32 MiB (128 regions): strictly 1 stripe even under heavy contention.
+    atomic_store_explicit(&mockHeap->committedRegions, 128U,
+                          memory_order_relaxed);
+    for (int i = 0; i < 64; i++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPinned, 2U);
+    }
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 1U);
+
+    // 64 MiB (256 regions): sustained contention (threshold 32) expands 1 -> 2.
+    atomic_store_explicit(&mockHeap->committedRegions, 256U,
+                          memory_order_relaxed);
+    for (int i = 0; i < 20; i++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPinned, 2U);
+    }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 2U);
+#endif
+
+    // 128 MiB (512 regions) & 1 GiB (4096 regions): expands 2 -> 4, capped
+    // at 4.
+    atomic_store_explicit(&mockHeap->committedRegions, 512U,
+                          memory_order_relaxed);
+    for (int i = 0; i < 32; i++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPinned, 2U);
+    }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 4U);
+#endif
+    atomic_store_explicit(&mockHeap->committedRegions, 4096U,
+                          memory_order_relaxed);
+    for (int i = 0; i < 32; i++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPinned, 4U);
+    }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 4U);
+#endif
+    // Tail-shrink ceiling returns to 1 on <= 32 MiB.
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPinned, 128U) == 1U);
+
+    // 3. Verify `HelixActivePool_PruneUnpinnedSlotsSTW(pool, heap, committed)`
+    //    across stripes (0, 1, 2, 3, 15): 3rd arg `committed = 4U` is the
+    //    committed-region bound, so slot 1 (`pin == 0`) AND slot 2 (`rId == 4
+    //    >= committed`) are pruned while pinned in-range slots 0, 3, 15 stay.
+    //    Also verify stripeCount collapses to 1 when non-zero stripes drain,
+    //    and `HelixActivePool_ClearRegion` clears retired stripes after shrink.
+    HelixRegion mockRegions[5];
+    memset(mockRegions, 0, sizeof(mockRegions));
+    atomic_init(&mockRegions[0].permanentPinCount, 2U);
+    atomic_init(&mockRegions[1].permanentPinCount, 0U);
+    atomic_init(&mockRegions[2].permanentPinCount, 1U);
+    atomic_init(&mockRegions[3].permanentPinCount, 3U);
+    atomic_init(&mockRegions[4].permanentPinCount, 1U);
+    mockHeap->regions = mockRegions;
+    atomic_store_explicit(&mockPinned.stripeCount, 4U, memory_order_relaxed);
+    atomic_store_explicit(&mockPinned.slots[0], 0U, memory_order_relaxed);
+    atomic_store_explicit(&mockPinned.slots[1], 1U, memory_order_relaxed);
+    atomic_store_explicit(&mockPinned.slots[2], 4U, memory_order_relaxed);
+    atomic_store_explicit(&mockPinned.slots[3], 3U, memory_order_relaxed);
+    atomic_store_explicit(&mockPinned.slots[HELIX_ACTIVE_REGION_STRIPES - 1U],
+                          2U, memory_order_relaxed);
+    HelixActivePool_PruneUnpinnedSlotsSTW(&mockPinned, mockHeap, 4U);
+    assert(atomic_load_explicit(&mockPinned.slots[0], memory_order_relaxed) ==
+           0U);
+    assert(atomic_load_explicit(&mockPinned.slots[1], memory_order_relaxed) ==
+           UINT32_MAX);
+    assert(atomic_load_explicit(&mockPinned.slots[2], memory_order_relaxed) ==
+           UINT32_MAX);
+    assert(atomic_load_explicit(&mockPinned.slots[3], memory_order_relaxed) ==
+           3U);
+    assert(atomic_load_explicit(
+               &mockPinned.slots[HELIX_ACTIVE_REGION_STRIPES - 1U],
+               memory_order_relaxed) == 2U);
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 4U);
+    // Unpin stripes 3 & 15 -> PruneUnpinnedSlotsSTW clears them AND collapses
+    // stripeCount back to 1U.
+    atomic_store_explicit(&mockRegions[3].permanentPinCount, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&mockRegions[2].permanentPinCount, 0U,
+                          memory_order_relaxed);
+    HelixActivePool_PruneUnpinnedSlotsSTW(&mockPinned, mockHeap, 4U);
+    assert(atomic_load_explicit(&mockPinned.slots[0], memory_order_relaxed) ==
+           0U);
+    assert(atomic_load_explicit(&mockPinned.slots[3], memory_order_relaxed) ==
+           UINT32_MAX);
+    assert(atomic_load_explicit(
+               &mockPinned.slots[HELIX_ACTIVE_REGION_STRIPES - 1U],
+               memory_order_relaxed) == UINT32_MAX);
+    assert(atomic_load_explicit(&mockPinned.stripeCount,
+                                memory_order_relaxed) == 1U);
+    // ClearRegion clears even high retired slots when stripeCount == 1U.
+    atomic_store_explicit(&mockPinned.slots[3], 3U, memory_order_relaxed);
+    HelixActivePool_ClearRegion(&mockPinned, 3U);
+    assert(atomic_load_explicit(&mockPinned.slots[3], memory_order_relaxed) ==
+           UINT32_MAX);
+    free(mockHeap);
+
+    // 4. Live multi-stripe `activePinnedPool` soak + `AllocImmortal` stripe-0
+    //    density invariant across Young + Old + Full STW GC cycles.
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // On the <= 32 MiB harness heap, default activePinnedPool stays 1 stripe.
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.stripeCount,
+                                memory_order_acquire) == 1U);
+    // Temporarily arm 4 stripes to exercise true multi-stripe concurrent
+    // BlobArray allocation, probe spreading, and post-GC collapse back to 1.
+    // Test 70 runs at the end of main() after prior tests release transient
+    // pinned roots; ResetSlots only clears cached pool heads (never unpins).
+    HelixActivePool_ResetSlots(&helixHeap.activePinnedPool);
+    atomic_store_explicit(&helixHeap.activePinnedPool.stripeCount, 4U,
+                          memory_order_release);
+
+    // Immortal allocation MUST stay strictly on stripe 0 (zero multi-stripe
+    // immortal fragmentation) even while activePinnedPool.stripeCount == 4.
+    static _Atomic(uintptr_t) sT70ImmRoot = 0;
+    scalanative_GC_add_roots(&sT70ImmRoot, &sT70ImmRoot + 1);
+    TestNode *imm0 = (TestNode *)HelixHeap_AllocImmortal(&helixHeap, nodeRtti,
+                                                         sizeof(TestNode));
+    assert(imm0 != NULL);
+    helixStoreRef(&sT70ImmRoot, imm0);
+    uint32_t immR0 = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)imm0);
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.slots[0],
+                                memory_order_acquire) == immR0);
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.slots[1],
+                                memory_order_acquire) == UINT32_MAX);
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.slots[2],
+                                memory_order_acquire) == UINT32_MAX);
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.slots[3],
+                                memory_order_acquire) == UINT32_MAX);
+
+    test70RunMultiStripeBlobSoak();
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    // After releasing all transient BlobArrays, non-zero pinned stripes drain
+    // and PruneUnpinnedSlotsSTW collapses activePinnedPool back to 1 stripe
+    // while keeping the live immortal singleton's region pinned in stripe 0.
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.stripeCount,
+                                memory_order_acquire) == 1U);
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.slots[0],
+                                memory_order_acquire) == immR0);
+    assert(atomic_load_explicit(&helixHeap.regions[immR0].permanentPinCount,
+                                memory_order_acquire) > 0U);
+    atomic_store_explicit(&sT70ImmRoot, 0, memory_order_release);
+    scalanative_GC_remove_roots(&sT70ImmRoot, &sT70ImmRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(atomic_load_explicit(&helixHeap.activePinnedPool.stripeCount,
+                                memory_order_acquire) == 1U);
+    printf("  [Test 70] PASS (probe collision escape, activePinnedPool 1/2/4 "
+           "tier ceilings + shrink/prune collapse, AllocImmortal stripe-0 & "
+           "4T live multi-stripe BlobArray soak OK)\n");
+#else
+    printf("  [Test 70] PASS (probe collision escape, activePinnedPool 1/2/4 "
+           "tier ceilings + shrink/prune collapse OK)\n");
+#endif
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -19763,6 +20087,7 @@ int main(void) {
     test_wave32_micro_regions_16k_32k_and_odd_rset_cards();
     test_boxed_interior_pointers_keep_young_medium_humongous_alive();
     test_workqueue_lockfree_mpsc_and_free_cache();
+    test_wave_c3_striped_pinned_pool_and_probe_rehash();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

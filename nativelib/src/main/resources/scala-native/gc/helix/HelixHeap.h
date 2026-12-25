@@ -167,6 +167,7 @@ typedef struct HelixEvacCopierStripe {
 #define HELIX_POOL_CLASS_MUTATOR_YOUNG 0U
 #define HELIX_POOL_CLASS_GC_COPY 1U
 #define HELIX_POOL_CLASS_RAW_PTR 2U
+#define HELIX_POOL_CLASS_PINNED 3U
 
 // Contention-adaptive striped active region pool (Netty MagazineGroup +
 // jemalloc shard-selection hybrid):
@@ -365,11 +366,11 @@ typedef struct HelixHeap {
     // Shared To-Space Survivor regions for ages 2..HELIX_MAX_PROMOTION_AGE-1
     // when dynamic tenuring raises tenuringThreshold above HELIX_PROMOTION_AGE.
     _Atomic(uint32_t) activeSurvivorByAge[HELIX_MAX_PROMOTION_AGE];
-    // Shared active Old region for intrinsically pinned objects (BlobArrays) so
-    // small pinned buffers pack densely into 1-2 regions instead of pinning
-    // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
-    // heaps.
-    _Atomic(uint32_t) activePinnedRegionId;
+    // Shared active Old region pool for intrinsically pinned objects
+    // (BlobArrays / immortal module singletons): stays at 1 stripe on <= 32 MiB
+    // heaps so small pinned buffers pack densely without fragmenting tight
+    // heaps, and expands lazily 1 -> 2 -> 4 under concurrent CAS contention.
+    HelixActiveRegionPool activePinnedPool;
     // Dedicated non-mixing Young region pool (`HELIX_BM_FULL`,
     // `HELIX_REGION_FLAG_RAW_PTR`) for non-array objects carrying conservative
     // raw-pointer fields (`BoxedPtr`): isolates boxed `unsafe.Ptr` instances
@@ -926,6 +927,11 @@ static inline void HelixActivePool_InitRawPtr(HelixActiveRegionPool *pool) {
     pool->poolClass = HELIX_POOL_CLASS_RAW_PTR;
 }
 
+static inline void HelixActivePool_InitPinned(HelixActiveRegionPool *pool) {
+    HelixActivePool_Init(pool);
+    pool->poolClass = HELIX_POOL_CLASS_PINNED;
+}
+
 static inline void HelixActivePool_ResetSlots(HelixActiveRegionPool *pool) {
     for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
         atomic_store_explicit(&pool->slots[i], UINT32_MAX,
@@ -946,6 +952,45 @@ static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
         atomic_compare_exchange_strong_explicit(
             &pool->slots[i], &expected, UINT32_MAX, memory_order_acq_rel,
             memory_order_relaxed);
+    }
+}
+
+static inline void HelixActivePool_PruneUnpinnedSlotsSTW(
+    HelixActiveRegionPool *pool, const HelixHeap *heap, uint32_t committed) {
+    uint32_t occupied = 0U;
+    uint32_t lastSlot = 0U;
+    uint32_t lastId = UINT32_MAX;
+    for (uint32_t i = 0U; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        uint32_t pinId =
+            atomic_load_explicit(&pool->slots[i], memory_order_relaxed);
+        if (pinId != UINT32_MAX &&
+            (pinId >= committed ||
+             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
+                                  memory_order_relaxed) == 0U)) {
+            atomic_store_explicit(&pool->slots[i], UINT32_MAX,
+                                  memory_order_release);
+        } else if (pinId != UINT32_MAX) {
+            occupied++;
+            lastSlot = i;
+            lastId = pinId;
+        }
+    }
+    // Collapse pinned pool back to 1 stripe once at most 1 stripe remains
+    // pinned (migrating a lone non-zero survivor into stripe 0) so transient
+    // multi-threaded BlobArray spikes never permanently widen pinned stripes.
+    if (occupied <= 1U) {
+        if (occupied == 1U && lastSlot > 0U) {
+            atomic_store_explicit(&pool->slots[0], lastId,
+                                  memory_order_release);
+            atomic_store_explicit(&pool->slots[lastSlot], UINT32_MAX,
+                                  memory_order_release);
+        }
+        if (atomic_load_explicit(&pool->stripeCount, memory_order_relaxed) >
+            1U) {
+            atomic_store_explicit(&pool->stripeCount, 1U, memory_order_release);
+            atomic_store_explicit(&pool->contentionCounter, 0U,
+                                  memory_order_relaxed);
+        }
     }
 }
 
@@ -993,6 +1038,91 @@ static inline uint32_t HelixHeap_SelectStripe(int cpuId, uintptr_t fallbackSalt,
     return idx % stripeCount;
 }
 
+// SplitMix64 / Caffeine StripedBuffer.mix64 avalanche mixer.
+static inline uint64_t HelixHeap_Mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+// Marsaglia xorshift32 probe advancement (bijection on non-zero uint32_t).
+static inline uint32_t HelixHeap_Xorshift32(uint32_t p) {
+    if (UNLIKELY(p == 0U)) {
+        p = 0x9e3779b9U;
+    }
+    p ^= p << 13;
+    p ^= p >> 17;
+    p ^= p << 5;
+    return p;
+}
+
+static inline uint32_t HelixHeap_SeedPoolProbe(uintptr_t salt, uint32_t seq) {
+    uint64_t seed = (uint64_t)salt ^ ((uint64_t)seq * 0x9e3779b97f4a7c15ULL);
+    uint64_t z = HelixHeap_Mix64(seed);
+    uint32_t p = (uint32_t)z ^ (uint32_t)(z >> 32);
+    return (p != 0U) ? p : 0x9e3779b9U;
+}
+
+// Pure stripe selector combining hardware CPU locality (`cpuId >= 0` on Linux)
+// with Caffeine StripedBuffer/Striped64 collision-rehash probes:
+// - When `cpuId >= 0` and `probe == 0` (uncollided), returns `cpuId % stripes`
+//   preserving NUMA/core-local packing.
+// - Once a genuine CAS collision advances `probe != 0`, mixes `(cpuId ^ probe)`
+//   so colliding threads immediately separate onto disjoint stripes.
+// - When `cpuId < 0` (macOS/iOS/Windows), uses `probe` directly when seeded,
+//   or falls back to `HelixHeap_Mix64(fallbackSalt)`.
+static inline uint32_t HelixHeap_SelectStripeWithProbe(int cpuId,
+                                                       uint32_t probe,
+                                                       uintptr_t fallbackSalt,
+                                                       uint32_t stripeCount) {
+    if (LIKELY(stripeCount <= 1U)) {
+        return 0U;
+    }
+    uint32_t idx;
+    if (cpuId >= 0) {
+        idx = (uint32_t)cpuId ^ probe;
+    } else if (probe != 0U) {
+        idx = probe;
+    } else {
+        uint64_t z = HelixHeap_Mix64((uint64_t)fallbackSalt);
+        idx = (uint32_t)z ^ (uint32_t)(z >> 32);
+    }
+    if (LIKELY((stripeCount & (stripeCount - 1U)) == 0U)) {
+        return idx & (stripeCount - 1U);
+    }
+    return idx % stripeCount;
+}
+
+// Advance `*probe` on genuine CAS collision, guaranteeing that when
+// `stripeCount >= 2` the newly selected stripe differs from the colliding
+// stripe on the very next retry (avoiding 25-50% same-stripe repeats on 2/4
+// stripe pools).
+static inline void HelixHeap_RehashPoolProbe(uint32_t *probe, int cpuId,
+                                             uintptr_t salt, uint32_t seq,
+                                             uint32_t stripeCount) {
+    if (UNLIKELY(probe == NULL || stripeCount <= 1U)) {
+        return;
+    }
+    uint32_t cur = *probe;
+    uint32_t oldIdx =
+        HelixHeap_SelectStripeWithProbe(cpuId, cur, salt, stripeCount);
+    uint32_t next = (cur == 0U) ? HelixHeap_SeedPoolProbe(salt, seq)
+                                : HelixHeap_Xorshift32(cur);
+    uint32_t newIdx =
+        HelixHeap_SelectStripeWithProbe(cpuId, next, salt, stripeCount);
+    if (newIdx == oldIdx) {
+        next ^= 1U;
+        if (UNLIKELY(next == 0U)) {
+            next = 0x9e3779b8U;
+            if (HelixHeap_SelectStripeWithProbe(cpuId, next, salt,
+                                                stripeCount) == oldIdx) {
+                next = 0x9e3779b9U;
+            }
+        }
+    }
+    *probe = next;
+}
+
 // Fast zero-TLS/zero-vDSO stripe hash for per-object evacuation copier
 // counters (`evacCopierStripes[domain][64]`): folds bit 23 (8 MiB Linux
 // pthread stack stride) into the multiplicative mix so 16-64 threads at
@@ -1025,10 +1155,16 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
                               uint32_t committed) {
     uint64_t commBytes = (uint64_t)committed << heap->regionShift;
     // Adaptive multi-tier busy-region stripe ceiling:
-    // Mutator Young pool scales up to 16 stripes for high-core-count carriers;
-    // GC Copy pools (Survivor / Old / Old-Leaf) stay compact on < 512 MiB heaps
-    // (1 stripe) to eliminate small-heap fragmentation across copy pools;
-    // RawPtr pool stays at 1 stripe on <= 32 MiB and expands lazily 1->2->4->8.
+    // - Mutator Young pool scales up to 16 stripes for high-core-count
+    // carriers;
+    // - GC Copy pools (Survivor / Old / Old-Leaf) stay compact on < 512 MiB
+    //   heaps (1 stripe) to eliminate small-heap fragmentation across copy
+    //   pools;
+    // - RawPtr pool stays at 1 stripe on <= 32 MiB and expands lazily
+    //   1->2->4->8;
+    // - Pinned pool stays at 1 stripe on <= 32 MiB and expands lazily 1->2
+    //   (> 32 MiB, >= 64 regions) -> 4 (>= 128 MiB, >= 128 regions) under
+    //   sustained BlobArray contention, collapsing back to 1 when unpinned.
     uint32_t maxAllowed = 1U;
     if (pool->poolClass == HELIX_POOL_CLASS_GC_COPY) {
         if (commBytes >= (16ULL << 30) && committed >= 1024U) {
@@ -1042,6 +1178,12 @@ HelixActivePool_MaxStripesFor(const HelixHeap *heap,
         if (commBytes >= (512ULL << 20) && committed >= 512U) {
             maxAllowed = 8U;
         } else if (commBytes >= (64ULL << 20) && committed >= 128U) {
+            maxAllowed = 4U;
+        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+            maxAllowed = 2U;
+        }
+    } else if (pool->poolClass == HELIX_POOL_CLASS_PINNED) {
+        if (commBytes >= (128ULL << 20) && committed >= 128U) {
             maxAllowed = 4U;
         } else if (commBytes > (32ULL << 20) && committed >= 64U) {
             maxAllowed = 2U;
@@ -1067,8 +1209,9 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
                                                   HelixActiveRegionPool *pool,
                                                   uint32_t retries) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (retries == 0U ||
-        (pool->poolClass != HELIX_POOL_CLASS_RAW_PTR && retries < 2U))
+    bool directBumpPool = (pool->poolClass == HELIX_POOL_CLASS_RAW_PTR ||
+                           pool->poolClass == HELIX_POOL_CLASS_PINNED);
+    if (retries == 0U || (!directBumpPool && retries < 2U))
         return;
     uint32_t stripes =
         atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
@@ -1077,7 +1220,9 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t maxAllowed = HelixActivePool_MaxStripesFor(heap, pool, committed);
     uint32_t threshold =
-        (pool->poolClass == HELIX_POOL_CLASS_RAW_PTR) ? 8U : 16U;
+        (pool->poolClass == HELIX_POOL_CLASS_RAW_PTR)
+            ? 8U
+            : ((pool->poolClass == HELIX_POOL_CLASS_PINNED) ? 32U : 16U);
     if (stripes >= maxAllowed)
         return;
     uint32_t total = atomic_fetch_add_explicit(&pool->contentionCounter,

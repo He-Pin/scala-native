@@ -514,7 +514,9 @@ int main(void) {
     PROBE_FIELD(heapCommittedBytes);
     PROBE_FIELD(activeYoungPool);
     PROBE_FIELD(activeOldCopyPool);
+    PROBE_FIELD(activeOldLeafCopyPool);
     PROBE_FIELD(activeSurvivorCopyPool);
+    PROBE_FIELD(activePinnedPool);
     PROBE_FIELD(activeRawPtrPool);
     PROBE_FIELD(activeMediumPool);
     PROBE_FIELD(activeMediumLeafPool);

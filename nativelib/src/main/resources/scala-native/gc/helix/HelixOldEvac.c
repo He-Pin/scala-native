@@ -1490,20 +1490,11 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     HelixMediumPool_Reset(&heap->activeMediumPool);
     HelixMediumPool_Reset(&heap->activeMediumLeafPool);
     HelixHeap_ClearRecycledGaps(heap);
-    // Keep activePinnedRegionId intact across Old Mark if it still holds
+    // Keep activePinnedPool slots intact across Old Mark if they still hold
     // permanent pins so subsequent BlobArray allocations continue packing into
-    // the same pinned region instead of pinning a new region every Old GC.
-    {
-        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                              memory_order_relaxed);
-        if (pinId != UINT32_MAX &&
-            (pinId >= HelixHeap_CommittedRegions(heap) ||
-             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
-                                  memory_order_relaxed) == 0U)) {
-            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                                  memory_order_release);
-        }
-    }
+    // the same pinned regions instead of pinning new regions every Old GC.
+    HelixActivePool_PruneUnpinnedSlotsSTW(&heap->activePinnedPool, heap,
+                                          HelixHeap_CommittedRegions(heap));
     uint64_t imT1 = dbgOld ? Time_current_nanos() : 0ULL;
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
@@ -1889,20 +1880,12 @@ final_mark_in_stw:;
             }
         }
     }
-    // Reset activePinnedRegionId strictly inside Final-Mark STW if it no longer
-    // holds permanent pins (preserving any pinned region excluded from Phase 2
-    // grouping, and preventing concurrent mutator CAS clobbering after STW).
-    {
-        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                              memory_order_relaxed);
-        if (pinId != UINT32_MAX &&
-            (pinId >= committed ||
-             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
-                                  memory_order_relaxed) == 0U)) {
-            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                                  memory_order_release);
-        }
-    }
+    // Reset activePinnedPool slots strictly inside Final-Mark STW if they no
+    // longer hold permanent pins (preserving any pinned regions excluded from
+    // Phase 2 grouping, and preventing concurrent mutator CAS clobbering after
+    // STW).
+    HelixActivePool_PruneUnpinnedSlotsSTW(&heap->activePinnedPool, heap,
+                                          committed);
     HelixSynchronizer_Release(callerIsMutator);
     bool swPostMark = helix_enterUnmanagedForGcWork(callerIsMutator);
     if (deferredFinalReclaim > 0U) {
@@ -1933,28 +1916,40 @@ final_mark_in_stw:;
     // (allocated after Init-Mark with 0% pre-TAMS garbage) across Phase 2 so
     // promotions and Phase 4 copies pack densely instead of abandoning
     // 15%-full Old regions; defensively clear any slot selected into a group.
-    uint32_t activeCopyIds[HELIX_ACTIVE_REGION_STRIPES * 2U +
-                           HELIX_MEDIUM_POOL_SLOTS * 2U + 1U];
+    enum {
+        HELIX_ACTIVE_COPY_IDS_CAP =
+            HELIX_ACTIVE_REGION_STRIPES * 3U + HELIX_MEDIUM_POOL_SLOTS * 2U,
+        HELIX_EXTRA_COPY_IDS_CAP =
+            HELIX_ACTIVE_REGION_STRIPES + HELIX_MEDIUM_POOL_SLOTS * 2U
+    };
+    _Static_assert(
+        HELIX_ACTIVE_COPY_IDS_CAP >=
+            HELIX_ACTIVE_REGION_STRIPES * 2U + HELIX_EXTRA_COPY_IDS_CAP,
+        "activeCopyIds must hold all copy, pinned, and medium heads");
+    uint32_t activeCopyIds[HELIX_ACTIVE_COPY_IDS_CAP];
     uint32_t activeCopyCount = 0U;
     for (uint32_t s = 0U; s < HELIX_ACTIVE_REGION_STRIPES; s++) {
         uint32_t rid = atomic_load_explicit(&heap->activeOldCopyPool.slots[s],
                                             memory_order_acquire);
-        if (rid != UINT32_MAX) {
+        if (rid != UINT32_MAX && activeCopyCount < HELIX_ACTIVE_COPY_IDS_CAP) {
             activeCopyIds[activeCopyCount++] = rid;
         }
         uint32_t leafRid = atomic_load_explicit(
             &heap->activeOldLeafCopyPool.slots[s], memory_order_acquire);
-        if (leafRid != UINT32_MAX) {
+        if (leafRid != UINT32_MAX &&
+            activeCopyCount < HELIX_ACTIVE_COPY_IDS_CAP) {
             activeCopyIds[activeCopyCount++] = leafRid;
         }
     }
     {
-        uint32_t extraIds[HELIX_MEDIUM_POOL_SLOTS * 2U + 1U];
+        uint32_t extraIds[HELIX_EXTRA_COPY_IDS_CAP];
         uint32_t extraCount = 0U;
-        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                              memory_order_acquire);
-        if (pinId != UINT32_MAX) {
-            extraIds[extraCount++] = pinId;
+        for (uint32_t s = 0U; s < HELIX_ACTIVE_REGION_STRIPES; s++) {
+            uint32_t pinId = atomic_load_explicit(
+                &heap->activePinnedPool.slots[s], memory_order_acquire);
+            if (pinId != UINT32_MAX && extraCount < HELIX_EXTRA_COPY_IDS_CAP) {
+                extraIds[extraCount++] = pinId;
+            }
         }
         extraCount += HelixMediumPool_CollectActiveHeads(
             &heap->activeMediumPool, extraIds + extraCount,
@@ -1971,7 +1966,7 @@ final_mark_in_stw:;
                     break;
                 }
             }
-            if (!dup) {
+            if (!dup && activeCopyCount < HELIX_ACTIVE_COPY_IDS_CAP) {
                 activeCopyIds[activeCopyCount++] = cid;
             }
         }
@@ -2002,6 +1997,8 @@ final_mark_in_stw:;
             HelixActivePool_ClearRegion(&heap->activeOldCopyPool,
                                         grp->regionIds[i]);
             HelixActivePool_ClearRegion(&heap->activeOldLeafCopyPool,
+                                        grp->regionIds[i]);
+            HelixActivePool_ClearRegion(&heap->activePinnedPool,
                                         grp->regionIds[i]);
             HelixMediumPool_ClearRegion(&heap->activeMediumPool,
                                         grp->regionIds[i]);
