@@ -11,6 +11,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -2019,7 +2020,9 @@ static void runOnFunction(Function &F, Module &M,
   }
 
   // Track all replacement definitions per original GC value for SSAUpdater.
-  DenseMap<Value *, SmallVector<std::pair<BasicBlock *, Value *>, 4>> ReplDefs;
+  // Kept in insertion order, so that the output does not depend on where
+  // the values happen to sit in memory.
+  MapVector<Value *, SmallVector<std::pair<BasicBlock *, Value *>, 4>> ReplDefs;
   SmallVector<CallInst *, 32> EmittedRelocs;
 
   LLVMContext &Ctx = M.getContext();
