@@ -15,6 +15,7 @@
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
 #include "HelixFreqSketch.h"
+#include "HelixDecayWheel.h"
 #include "HelixMemoryControl.h"
 #include "HelixBackingStore.h"
 #include "HelixPlatformPolicy.h"
@@ -406,6 +407,10 @@ typedef struct HelixHeap {
     // premature non-aggressive `madvise` hard-page-fault thrashing while
     // allowing one-shot cold bursts and truly idle regions to decay cleanly.
     _Alignas(HELIX_CACHE_LINE_SIZE) HelixFreqSketch decayChurnSketch;
+    // Hierarchical O(1) hardware-bitmask decay timing wheel (protected strictly
+    // by `regionLock`; node storage allocated lazily on first decay when OS
+    // page release is supported, 0 bytes on Playdate / NO_MMU / 0-decay CLIs).
+    HelixDecayWheel decayWheel;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -460,6 +465,9 @@ typedef struct HelixHeap {
     // Count of non-aggressive decay ticks skipped because `decayChurnSketch`
     // identified a hot working-set free region (observability & testing).
     atomic_uint_fast64_t decaySketchProtectedSkips;
+    // Count of redundant background idle-decay wakeups coalesced by
+    // `idleDecayPacer` (observability & Eco battery telemetry).
+    atomic_uint_fast64_t pacerCoalescedWakeups;
     // Telemetry for 4x Logical Medium Super-Regions (`(regionSize/2,
     // 2*regionSize]`): object allocations packed, 4x super-regions opened,
     // and fragmented-heap fallbacks to standard Humongous.
@@ -747,6 +755,10 @@ typedef struct HelixHeap {
     helix_cond_t bgWakeCond;
     helix_cond_t oldBgWakeCond;
     helix_cond_t bgDoneCond;
+    // Caffeine-inspired wake coalescer protecting `oldBgWakeCond` against idle
+    // decay wakeup storms (guarded strictly by `bgLock`; urgent Old GC,
+    // shutdown, and periodic-GC updates bypass & cancel the pacer).
+    HelixPacer idleDecayPacer;
     thread_t bgThread;
     thread_t oldBgThread;
 
@@ -1626,6 +1638,7 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
 void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive);
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
+uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs);
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);
 void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);

@@ -633,7 +633,23 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
                     (committedNow > minKeep &&
                      HelixHeap_EnsureOldBgCoordinator(heap))) {
                     helix_mutex_lock(&heap->bgLock);
-                    helix_cond_signal(&heap->oldBgWakeCond);
+                    long long rawWakeNs = Time_current_nanos();
+                    uint64_t wakeNowNs =
+                        (rawWakeNs > 0LL) ? (uint64_t)rawWakeNs : 0ULL;
+                    uint64_t pacerTolNs =
+                        (heap->powerMode == HELIX_POWER_MODE_ECO &&
+                         !HelixHeap_IsEcoInteractiveBoostActive(heap,
+                                                                wakeNowNs))
+                            ? HELIX_PACER_ECO_TOLERANCE_NS
+                            : HELIX_PACER_PERF_TOLERANCE_NS;
+                    if (HelixPacer_ShouldSignal(
+                            &heap->idleDecayPacer, wakeNowNs,
+                            HELIX_IDLE_DECAY_INTERVAL_NS, pacerTolNs, NULL)) {
+                        helix_cond_signal(&heap->oldBgWakeCond);
+                    } else {
+                        atomic_fetch_add_explicit(&heap->pacerCoalescedWakeups,
+                                                  1ULL, memory_order_relaxed);
+                    }
                     helix_mutex_unlock(&heap->bgLock);
                 } else if (committedNow > minKeep) {
                     // Fallback when oldBgThread creation failed under OS
@@ -652,6 +668,20 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
     return (ThreadRoutineReturnType)0;
 }
 
+static inline void helixBgPacerArmWaitLocked(HelixHeap *heap, uint64_t waitNs)
+    HELIX_REQUIRES(&heap->bgLock) {
+    long long rawSleepNs = Time_current_nanos();
+    uint64_t sleepNowNs = (rawSleepNs > 0LL) ? (uint64_t)rawSleepNs : 0ULL;
+    uint64_t wakeAt =
+        (waitNs > UINT64_MAX - sleepNowNs) ? UINT64_MAX : (sleepNowNs + waitNs);
+    heap->idleDecayPacer.nextFireNs = (wakeAt == 0ULL) ? 1ULL : wakeAt;
+}
+
+static inline bool helixBgPacerHasPendingLocked(const HelixHeap *heap)
+    HELIX_REQUIRES(&heap->bgLock) {
+    return heap->idleDecayPacer.nextFireNs != 0ULL;
+}
+
 static ThreadRoutineReturnType WINAPI
 helixOldBackgroundCoordinator(void *rawArg) {
     HelixHeap *heap = (HelixHeap *)rawArg;
@@ -663,9 +693,24 @@ helixOldBackgroundCoordinator(void *rawArg) {
     for (;;) {
         bool doIdleDecay = false;
         bool doPeriodicGc = false;
-        bool hasIdleWork =
-            HelixHeap_HasDecayableFreeRegions(heap) ||
+        bool hasDecayable = HelixHeap_HasDecayableFreeRegions(heap);
+        bool hasPretouch =
             HelixMemoryControl_HasPendingPretouch(&heap->memCtrl);
+        bool hasIdleWork = hasDecayable || hasPretouch;
+        uint64_t idleWaitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
+        if (hasDecayable) {
+            long long rawIdleNs = Time_current_nanos();
+            uint64_t idleNowNs = (rawIdleNs > 0LL) ? (uint64_t)rawIdleNs : 0ULL;
+            uint64_t wheelDelayNs = HelixHeap_NextDecayDelayNs(heap, idleNowNs);
+            if (wheelDelayNs != UINT64_MAX) {
+                idleWaitNs = wheelDelayNs;
+            }
+            if (heap->powerMode == HELIX_POWER_MODE_ECO &&
+                !HelixHeap_IsEcoInteractiveBoostActive(heap, idleNowNs) &&
+                idleWaitNs < HELIX_PACER_ECO_TOLERANCE_NS) {
+                idleWaitNs = HELIX_PACER_ECO_TOLERANCE_NS;
+            }
+        }
         helix_mutex_lock(&heap->bgLock);
         while (
             !atomic_load_explicit(&heap->bgShutdown, memory_order_acquire) &&
@@ -675,7 +720,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
             uint64_t waitNs = 0ULL;
             bool hasTimer = false;
             if (hasIdleWork) {
-                waitNs = HELIX_IDLE_DECAY_INTERVAL_NS;
+                waitNs = idleWaitNs;
                 hasTimer = true;
             }
             if (periodicNs > 0ULL) {
@@ -693,7 +738,26 @@ helixOldBackgroundCoordinator(void *rawArg) {
                     hasTimer = true;
                 }
             }
+            // Dekker-style check under `bgLock` hoisted ABOVE `if (hasTimer)`
+            // so even when `periodicGcIntervalNs > 0` (e.g. 60s-3600s), an
+            // idle-decay wake armed by `bgThread` between our lockless
+            // `hasDecayable == false` check and acquiring `bgLock` is consumed
+            // immediately instead of sleeping for `remPeriodicNs`.
+            if (!hasIdleWork && helixBgPacerHasPendingLocked(heap)) {
+                doIdleDecay = true;
+                break;
+            }
             if (hasTimer) {
+                // Arm `idleDecayPacer.nextFireNs` while sleeping in timedwait
+                // for idle decay so concurrent Young GC bursts coalesce
+                // cleanly instead of waking `oldBgThread` before `waitNs`.
+                // Note: every non-shutdown/non-Old wake from `timedwait`
+                // unconditionally breaks to `doPeriodicGc` or `doIdleDecay`,
+                // so this executes at most once per outer iteration (no
+                // sliding deadline).
+                if (hasIdleWork) {
+                    helixBgPacerArmWaitLocked(heap, waitNs);
+                }
                 // Time-driven idle physical-page decay and/or optional
                 // GC_HELIX_PERIODIC_GC_SEC wake; falls back to infinite
                 // cond_wait (0 CPU) whenever both are inactive.
@@ -736,6 +800,7 @@ helixOldBackgroundCoordinator(void *rawArg) {
             }
         }
         if (atomic_load_explicit(&heap->bgShutdown, memory_order_acquire)) {
+            HelixPacer_Cancel(&heap->idleDecayPacer);
             helix_mutex_unlock(&heap->bgLock);
             break;
         }
@@ -744,6 +809,9 @@ helixOldBackgroundCoordinator(void *rawArg) {
         if (!doOld && doPeriodicGc) {
             atomic_store_explicit(&heap->periodicGcRunning, true,
                                   memory_order_release);
+        }
+        if (doOld || doPeriodicGc || doIdleDecay) {
+            HelixPacer_Cancel(&heap->idleDecayPacer);
         }
         helix_mutex_unlock(&heap->bgLock);
 
@@ -829,6 +897,7 @@ void HelixHeap_SetPeriodicGcIntervalNs(HelixHeap *heap, uint64_t intervalNs) {
                           memory_order_release);
     if (atomic_load_explicit(&heap->oldBgInitState, memory_order_acquire) ==
         HELIX_BG_RUNNING) {
+        HelixPacer_Cancel(&heap->idleDecayPacer);
         helix_cond_signal(&heap->oldBgWakeCond);
     }
     helix_mutex_unlock(&heap->bgLock);
@@ -960,6 +1029,7 @@ void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
             helix_cond_signal(&heap->bgWakeCond);
         }
         if (notifyOld) {
+            HelixPacer_Cancel(&heap->idleDecayPacer);
             helix_cond_signal(&heap->oldBgWakeCond);
         }
         helix_mutex_unlock(&heap->bgLock);

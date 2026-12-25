@@ -6,8 +6,26 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#if defined(__has_include)
+#if __has_include(<string.h>)
 #include <string.h>
+#define HELIX_FREQ_SKETCH_HAS_STRING_H 1
+#endif
+#else
+#include <string.h>
+#define HELIX_FREQ_SKETCH_HAS_STRING_H 1
+#endif
 #include "HelixSimd.h"
+
+static inline void helixFreqSketchZeroTable(uint8_t *dst, size_t len) {
+#if defined(HELIX_FREQ_SKETCH_HAS_STRING_H)
+    memset(dst, 0, len);
+#else
+    for (size_t i = 0U; i < len; i++) {
+        dst[i] = 0U;
+    }
+#endif
+}
 
 // =============================================================================
 // Helix GC Hardware-SIMD 4-Bit Count-Min Frequency Sketch (Zero-Malloc)
@@ -185,7 +203,7 @@ static inline void HelixFreqSketch_Init(HelixFreqSketch *sketch,
     if (sketch == NULL) {
         return;
     }
-    memset(sketch->table, 0, sizeof(sketch->table));
+    helixFreqSketchZeroTable(sketch->table, sizeof(sketch->table));
     sketch->size = 0U;
     sketch->sampleSize = helixFreqSketchClampSample(
         sampleSize, HELIX_FREQ_SKETCH_MIN_SAMPLE_SIZE,
@@ -198,7 +216,7 @@ static inline void HelixFreqSketch_Reset(HelixFreqSketch *sketch) {
     if (sketch == NULL) {
         return;
     }
-    memset(sketch->table, 0, sizeof(sketch->table));
+    helixFreqSketchZeroTable(sketch->table, sizeof(sketch->table));
     sketch->size = 0U;
     sketch->sampleSize = helixFreqSketchClampSample(
         sketch->sampleSize, HELIX_FREQ_SKETCH_MIN_SAMPLE_SIZE,
@@ -306,7 +324,7 @@ static inline void HelixFreqSketch64_Init(HelixFreqSketch64 *sketch,
     if (sketch == NULL) {
         return;
     }
-    memset(sketch->table, 0, sizeof(sketch->table));
+    helixFreqSketchZeroTable(sketch->table, sizeof(sketch->table));
     sketch->size = 0U;
     sketch->sampleSize = helixFreqSketchClampSample(
         sampleSize, HELIX_FREQ_SKETCH64_MIN_SAMPLE_SIZE,
@@ -319,7 +337,7 @@ static inline void HelixFreqSketch64_Reset(HelixFreqSketch64 *sketch) {
     if (sketch == NULL) {
         return;
     }
-    memset(sketch->table, 0, sizeof(sketch->table));
+    helixFreqSketchZeroTable(sketch->table, sizeof(sketch->table));
     sketch->size = 0U;
     sketch->sampleSize = helixFreqSketchClampSample(
         sketch->sampleSize, HELIX_FREQ_SKETCH64_MIN_SAMPLE_SIZE,

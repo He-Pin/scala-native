@@ -726,6 +726,9 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
             uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
             if (LIKELY(id < committed)) {
                 heap->freeHotBitmap[w] = bits & (bits - 1ULL);
+                if (heap->decayWheel.nodes != NULL) {
+                    HelixDecayWheel_Deschedule(&heap->decayWheel, id);
+                }
                 return id;
             }
         }
@@ -1425,7 +1428,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->preemptYoungDuringOldPhase4Count, 0);
     atomic_init(&heap->coalescedDecaySyscallsSaved, 0ULL);
     atomic_init(&heap->decaySketchProtectedSkips, 0ULL);
+    atomic_init(&heap->pacerCoalescedWakeups, 0ULL);
     HelixFreqSketch_Init(&heap->decayChurnSketch, 0U);
+    HelixDecayWheel_Init(&heap->decayWheel, NULL, 0U, helixMonotonicNowNs());
     HelixFreqSketch_Init(&heap->oldCardHotSketch, 0U);
     atomic_init(&heap->mediumSuperRegionAllocs, 0ULL);
     atomic_init(&heap->mediumSuperRegionsOpened, 0ULL);
@@ -1554,6 +1559,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helix_cond_init(&heap->bgWakeCond);
     helix_cond_init(&heap->oldBgWakeCond);
     helix_cond_init(&heap->bgDoneCond);
+    helix_mutex_lock(&heap->bgLock);
+    HelixPacer_Init(&heap->idleDecayPacer,
+                    (heap->powerMode == HELIX_POWER_MODE_ECO)
+                        ? HELIX_PACER_ECO_TOLERANCE_NS
+                        : HELIX_PACER_PERF_TOLERANCE_NS);
+    helix_mutex_unlock(&heap->bgLock);
 
     heap->initialized = true;
     GC_LOG_INFO("Helix GC initialized: init=%zuMB max=%zuMB region=%zuKB "
@@ -1569,6 +1580,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
 
     helix_mutex_lock(&heap->bgLock);
     atomic_store_explicit(&heap->bgShutdown, true, memory_order_release);
+    HelixPacer_Cancel(&heap->idleDecayPacer);
     bool joinBg = heap->bgThreadStarted;
     bool joinOldBg = heap->oldBgThreadStarted;
     helix_cond_broadcast(&heap->bgWakeCond);
@@ -1653,6 +1665,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->freeColdBitmap = NULL;
     heap->scannableRegionBitmap = NULL;
     heap->youngRegionBitmap = NULL;
+    free(heap->decayWheel.nodes);
+    HelixDecayWheel_Init(&heap->decayWheel, NULL, 0U, 0ULL);
+    atomic_store_explicit(&heap->pacerCoalescedWakeups, 0ULL,
+                          memory_order_relaxed);
     free(heap->specialObjectHash);
     heap->specialObjectHash = NULL;
     heap->specialObjectHashCap = 0U;
@@ -2030,6 +2046,12 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     helix_cond_init(&heap->bgWakeCond);
     helix_cond_init(&heap->oldBgWakeCond);
     helix_cond_init(&heap->bgDoneCond);
+    helix_mutex_lock(&heap->bgLock);
+    HelixPacer_Init(&heap->idleDecayPacer,
+                    (heap->powerMode == HELIX_POWER_MODE_ECO)
+                        ? HELIX_PACER_ECO_TOLERANCE_NS
+                        : HELIX_PACER_PERF_TOLERANCE_NS);
+    helix_mutex_unlock(&heap->bgLock);
     heap->bgThreadStarted = false;
     heap->oldBgThreadStarted = false;
     atomic_store_explicit(&heap->bgShutdown, false, memory_order_relaxed);
@@ -2065,7 +2087,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->recycledGapMisses, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->decaySketchProtectedSkips, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->pacerCoalescedWakeups, 0ULL,
+                          memory_order_relaxed);
     HelixFreqSketch_Reset(&heap->decayChurnSketch);
+    HelixDecayWheel_Reset(&heap->decayWheel, helixMonotonicNowNs());
     HelixFreqSketch_Reset(&heap->oldCardHotSketch);
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
@@ -2123,6 +2148,34 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
         helixUpdateRegionBitmaps(heap, i, postSt, postFlags);
     }
+    mutex_lock(&heap->regionLock);
+    if (heap->decayWheel.nodes != NULL && heap->freeHotBitmap != NULL) {
+        uint64_t wheelBaseNs = heap->decayWheel.currentNs;
+        uint32_t wordLimit = (committed + 63U) >> 6;
+        for (uint32_t w = 0U; w < wordLimit; w++) {
+            uint64_t bits = heap->freeHotBitmap[w];
+            while (bits != 0ULL) {
+                uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(bits);
+                bits = HelixSwar_ClearLowestBit64(bits);
+                uint32_t id = (w << 6) + bitIdx;
+                if (id >= committed) {
+                    break;
+                }
+                if (!HelixDecayWheel_IsScheduled(&heap->decayWheel, id)) {
+                    uint8_t ticks =
+                        helixDecayGraceTicksLocked(heap, committed, id);
+                    uint64_t delayNs =
+                        (uint64_t)ticks * HELIX_IDLE_DECAY_INTERVAL_NS;
+                    uint64_t expireNs = (delayNs > UINT64_MAX - wheelBaseNs)
+                                            ? UINT64_MAX
+                                            : (wheelBaseNs + delayNs);
+                    HelixDecayWheel_Schedule(&heap->decayWheel, id, expireNs,
+                                             ticks > 2U);
+                }
+            }
+        }
+    }
+    mutex_unlock(&heap->regionLock);
 }
 
 // =============================================================================

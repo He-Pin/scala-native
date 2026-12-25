@@ -20488,6 +20488,248 @@ static NOINLINE void test_wave_c4_window_climber_young_ratio_pacing(void) {
            "climber observation OK)\n");
 }
 
+static NOINLINE void test_wave_c6_decay_wheel_pacer_and_cyclic_simd(void) {
+    printf("[Test 73] Wave C6 Cyclic SIMD, HelixPacer & O(1) "
+           "HelixDecayWheel...\n");
+
+    // 1. Multi-platform 64-bit cyclic hardware bit-scan primitives in
+    //    `HelixSimd.h`: rotate round-trip (shifts 0..64), cyclic next-set-bit
+    //    wraparound, and cyclic range mask (count 0..99).
+    {
+        const uint64_t pat = 0x0123456789ABCDEFULL;
+        for (uint32_t k = 0U; k <= 64U; k++) {
+            assert(HelixSimd_Rotl64(HelixSimd_Rotr64(pat, k), k) == pat);
+            assert(HelixSimd_Rotr64(HelixSimd_Rotl64(pat, k), k) == pat);
+        }
+        assert(HelixSimd_FindNextSetCyclic64(0ULL, 0U) == -1);
+        assert(HelixSimd_FindNextSetCyclic64(0ULL, 37U) == -1);
+        for (uint32_t s = 0U; s < 64U; s++) {
+            uint64_t singleBit = 1ULL << ((s + 17U) & 63U);
+            assert(HelixSimd_FindNextSetCyclic64(singleBit, s) == 17);
+            assert(HelixSimd_FindNextSetCyclic64(1ULL << s, s) == 0);
+            assert(HelixSimd_CyclicRangeMask64(s, 0U) == 0ULL);
+            assert(HelixSimd_CyclicRangeMask64(s, 64U) == ~0ULL);
+            assert(HelixSimd_CyclicRangeMask64(s, 99U) == ~0ULL);
+            uint64_t m7 = HelixSimd_CyclicRangeMask64(s, 7U);
+            assert(HelixSwar_Popcount64(m7) == 7);
+            for (uint32_t j = 0U; j < 7U; j++) {
+                assert(((m7 >> ((s + j) & 63U)) & 1ULL) == 1ULL);
+            }
+        }
+    }
+
+    // 2. `HelixPacer` wake coalescing, earlier-deadline preemption, 0ULL
+    //    sentinel avoidance, `UINT64_MAX` clamping, and cancellation.
+    {
+        HelixPacer p;
+        HelixPacer_Init(&p, HELIX_PACER_ECO_TOLERANCE_NS);
+        assert(!HelixPacer_IsScheduled(&p, 0ULL));
+        uint64_t act = 0ULL;
+        // 0ULL sentinel avoided -> clamped to tolerance
+        bool sig0 = HelixPacer_ShouldSignal(
+            &p, 0ULL, 0ULL, HELIX_PACER_PERF_TOLERANCE_NS, &act);
+        assert(sig0);
+        assert(p.nextFireNs == HELIX_PACER_PERF_TOLERANCE_NS);
+        assert(act == HELIX_PACER_PERF_TOLERANCE_NS);
+        assert(HelixPacer_IsScheduled(&p, 0ULL));
+
+        // Burst of 16 redundant wakes within tolerance -> ALL coalesced
+        for (uint64_t i = 1ULL; i <= 16ULL; i++) {
+            bool sigBurst = HelixPacer_ShouldSignal(
+                &p, i * 1000000ULL, HELIX_IDLE_DECAY_INTERVAL_NS,
+                HELIX_PACER_ECO_TOLERANCE_NS, NULL);
+            assert(!sigBurst);
+        }
+        assert(p.coalescedSkips == 16ULL);
+
+        // Re-init with a distant 10s fire, then submit an urgent 1s fire ->
+        // strictly earlier than `nextFireNs - tol`, so it MUST preempt!
+        HelixPacer_Init(&p, HELIX_PACER_ECO_TOLERANCE_NS);
+        bool sigFar =
+            HelixPacer_ShouldSignal(&p, 100ULL, 10000000000ULL, 0ULL, NULL);
+        assert(sigFar);
+        bool sigNear =
+            HelixPacer_ShouldSignal(&p, 200ULL, 1000000000ULL, 0ULL, NULL);
+        assert(sigNear);
+        assert(p.nextFireNs == 200ULL + HELIX_PACER_ECO_TOLERANCE_NS);
+
+        // Overflow clamp & Cancel
+        bool sigOvf = HelixPacer_ShouldSignal(&p, UINT64_MAX - 5ULL, 10000ULL,
+                                              0ULL, NULL);
+        assert(sigOvf);
+        assert(p.nextFireNs == UINT64_MAX);
+        HelixPacer_Cancel(&p);
+        assert(!HelixPacer_IsScheduled(&p, 0ULL));
+    }
+
+    // 3. Standalone 3-level `HelixDecayWheel`: L0/L1/L2 scheduling, cross-
+    //    level `peekAhead`, idempotent reschedule/deschedule, multi-level
+    //    cascade, and partial-`maxBatch` rewind (20 nodes, maxBatch = 6).
+    {
+        HelixDecayNode nodes[24];
+        HelixDecayWheel w;
+        const uint64_t t0 = 1000000000ULL;
+        HelixDecayWheel_Init(&w, nodes, 24U, t0);
+        assert(HelixDecayWheel_NextExpirationDelayNs(&w, t0) == UINT64_MAX);
+
+        // Schedule 20 nodes across L0 (0..13), L1 (14..17), L2 overflow
+        // (18..19)
+        for (uint32_t i = 0U; i < 14U; i++) {
+            HelixDecayWheel_Schedule(
+                &w, i, t0 + (uint64_t)(i + 1U) * HELIX_DECAY_WHEEL_SPAN0_NS,
+                (i & 1U) != 0U);
+        }
+        for (uint32_t i = 14U; i < 18U; i++) {
+            HelixDecayWheel_Schedule(
+                &w, i, t0 + (uint64_t)(i - 12U) * HELIX_DECAY_WHEEL_SPAN1_NS,
+                true);
+        }
+        HelixDecayWheel_Schedule(&w, 18U,
+                                 t0 + HELIX_DECAY_WHEEL_SPAN2_NS +
+                                     3ULL * HELIX_DECAY_WHEEL_SPAN0_NS,
+                                 false);
+        HelixDecayWheel_Schedule(&w, 19U,
+                                 t0 + 2ULL * HELIX_DECAY_WHEEL_SPAN2_NS, false);
+        assert(w.scheduledCount == 20U);
+
+        // Idempotent reschedule + deschedule of node 19
+        HelixDecayWheel_Schedule(&w, 19U,
+                                 t0 + 2ULL * HELIX_DECAY_WHEEL_SPAN0_NS, false);
+        assert(w.scheduledCount == 20U);
+        HelixDecayWheel_Deschedule(&w, 19U);
+        HelixDecayWheel_Deschedule(&w, 19U);
+        assert(w.scheduledCount == 19U);
+        assert(!HelixDecayWheel_IsScheduled(&w, 19U));
+
+        // Drain all 14 L0 nodes using maxBatch = 6 (exercises rewind twice!)
+        uint64_t tL0End = t0 + 15ULL * HELIX_DECAY_WHEEL_SPAN0_NS;
+        uint32_t seenL0 = 0U;
+        uint32_t totalDrained = 0U;
+        for (int pass = 0; pass < 4; pass++) {
+            uint32_t out[6];
+            uint32_t n = HelixDecayWheel_Advance(&w, tL0End, out, 6U);
+            for (uint32_t j = 0U; j < n; j++) {
+                assert(out[j] < 14U);
+                assert((seenL0 & (1U << out[j])) == 0U);
+                seenL0 |= (1U << out[j]);
+                totalDrained++;
+            }
+            if (n < 6U) {
+                break;
+            }
+        }
+        assert(totalDrained == 14U);
+        assert(seenL0 == ((1U << 14U) - 1U));
+        assert(w.scheduledCount == 5U);
+        assert(w.currentNs == tL0End);
+
+        // Intermediate cascade step: advance past L1 nodes 14..17 while L2
+        // node 18 (`t0 + SPAN2 + 3*SPAN0`) is still strictly in the future,
+        // exercising `expNs > nowNs` L2 -> L1 cascade & preserving node 18!
+        uint64_t tL1End = t0 + 6ULL * HELIX_DECAY_WHEEL_SPAN1_NS;
+        uint32_t outL1[8];
+        uint32_t nL1 = HelixDecayWheel_Advance(&w, tL1End, outL1, 8U);
+        assert(nL1 == 4U);
+        assert(w.scheduledCount == 1U);
+        assert(HelixDecayWheel_IsScheduled(&w, 18U));
+
+        // Now advance past L2 node 18 -> expires and empties the wheel cleanly
+        uint64_t tFar = t0 + HELIX_DECAY_WHEEL_SPAN2_NS +
+                        10ULL * HELIX_DECAY_WHEEL_SPAN0_NS;
+        uint32_t outFar[8];
+        uint32_t nFar = HelixDecayWheel_Advance(&w, tFar, outFar, 8U);
+        assert(nFar == 1U && outFar[0] == 18U);
+        assert(w.scheduledCount == 0U);
+        assert(w.hotProtectedCount == 0U);
+        assert(w.occupiedMask[0] == 0ULL && w.occupiedMask[1] == 0ULL &&
+               w.occupiedMask[2] == 0ULL);
+        assert(HelixDecayWheel_NextExpirationDelayNs(&w, tFar) == UINT64_MAX);
+    }
+
+    // 4. Live runtime `helixHeap.decayWheel`, `HelixHeap_NextDecayDelayNs`,
+    //    O(1) deschedule on `HelixHeap_AllocRegion`, and `idleDecayPacer`.
+    {
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        // Keep `youngGcBlocked = true` while dirtying `r0` before freeing so
+        // no concurrent Young GC can scan uninitialized bytes in `r0`.
+        bool savedBlocked = atomic_exchange_explicit(
+            &helixHeap.youngGcBlocked, true, memory_order_seq_cst);
+        HelixRegion *r0 =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+        assert(r0 != NULL);
+        uint32_t rid = r0->id;
+        uintptr_t base =
+            HelixRegion_Base(helixHeap.heapBase, helixHeap.regionShift, rid);
+        memset((void *)base, 0x3C, 4096U);
+        atomic_store_explicit(&r0->top, base + 4096U, memory_order_release);
+        atomic_store_explicit(&r0->dirtyLimit, base + 4096U,
+                              memory_order_release);
+        HelixHeap_FreeRegion(&helixHeap, rid);
+
+        // Unblock `youngGcBlocked` only after `r0` is FREE so one non-
+        // aggressive decay pass ensures `decayWheel` is live & seeded.
+        atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                              memory_order_seq_cst);
+        HelixHeap_DecayFreeRegionsMode(&helixHeap, false);
+        atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                              memory_order_seq_cst);
+        if (helixHeap.backingStore == NULL ||
+            helixHeap.backingStore->supportsPageRelease) {
+            mutex_lock(&helixHeap.regionLock);
+            assert(helixHeap.decayWheel.nodes != NULL);
+            assert(HelixDecayWheel_IsScheduled(&helixHeap.decayWheel, rid));
+            mutex_unlock(&helixHeap.regionLock);
+
+            // With only a single warm-floor hot region, `NextDecayDelayNs`
+            // must return either `UINT64_MAX` (0% CPU sleep) or a bounded
+            // `>= HELIX_IDLE_DECAY_INTERVAL_NS` interval (zero 268 ms spin).
+            uint64_t nextNs = HelixHeap_NextDecayDelayNs(
+                &helixHeap, (uint64_t)Time_current_nanos());
+            assert(nextNs == UINT64_MAX ||
+                   (nextNs >= HELIX_IDLE_DECAY_INTERVAL_NS &&
+                    nextNs <= 4ULL * HELIX_IDLE_DECAY_INTERVAL_NS));
+
+            // Re-allocating from `freeHotBitmap` MUST pop `rid` (the sole
+            // dirty hot region after Full STW) and O(1)-deschedule it from
+            // `decayWheel` without scanning the wheel.
+            HelixRegion *reclaimed =
+                HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0, true);
+            assert(reclaimed != NULL);
+            assert(reclaimed->id == rid);
+            mutex_lock(&helixHeap.regionLock);
+            assert(!HelixDecayWheel_IsScheduled(&helixHeap.decayWheel,
+                                                reclaimed->id));
+            mutex_unlock(&helixHeap.regionLock);
+            HelixHeap_FreeRegion(&helixHeap, reclaimed->id);
+        }
+
+        // Verify live `idleDecayPacer` under `bgLock` coalesces redundant
+        // signals while saving/restoring prior pacer state cleanly.
+        helix_mutex_lock(&helixHeap.bgLock);
+        HelixPacer savedPacer = helixHeap.idleDecayPacer;
+        HelixPacer_Cancel(&helixHeap.idleDecayPacer);
+        uint64_t nowP = (uint64_t)Time_current_nanos();
+        bool pSig1 = HelixPacer_ShouldSignal(
+            &helixHeap.idleDecayPacer, nowP, HELIX_IDLE_DECAY_INTERVAL_NS,
+            HELIX_PACER_ECO_TOLERANCE_NS, NULL);
+        assert(pSig1);
+        bool pSig2 = HelixPacer_ShouldSignal(
+            &helixHeap.idleDecayPacer, nowP + 1000000ULL,
+            HELIX_IDLE_DECAY_INTERVAL_NS, HELIX_PACER_ECO_TOLERANCE_NS, NULL);
+        assert(!pSig2);
+        helixHeap.idleDecayPacer = savedPacer;
+        helix_mutex_unlock(&helixHeap.bgLock);
+
+        atomic_store_explicit(&helixHeap.youngGcBlocked, savedBlocked,
+                              memory_order_seq_cst);
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    }
+
+    printf("  [Test 73] PASS (HelixSimd cyclic bitops, HelixPacer wake "
+           "coalescing, 3-level HelixDecayWheel cascade/rewind & live heap "
+           "integration OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -20599,6 +20841,7 @@ int main(void) {
     test_wave_c3_striped_pinned_pool_and_probe_rehash();
     test_wave_c5_simd_freq_sketch_decay_and_grouping();
     test_wave_c4_window_climber_young_ratio_pacing();
+    test_wave_c6_decay_wheel_pacer_and_cyclic_simd();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

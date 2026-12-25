@@ -4,7 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "shared/GCTypes.h"
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                            \
+    (defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(TARGET_PLAYDATE))
+#ifndef SN_ThreadLocal
+#define SN_ThreadLocal
+#endif
+#else
 #include "shared/ThreadUtil.h"
+#endif
 
 // Forward-compatible shim for PR #5799 (`threadLocals.h` / `GC_ALLOC_INLINE`):
 // Under LTO + multithreading + continuations (#5149), thread-locals must be

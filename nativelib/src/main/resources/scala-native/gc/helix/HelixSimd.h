@@ -25,7 +25,8 @@
 #endif
 #endif
 
-#if !defined(HELIX_SIMD_TSAN) && (defined(__aarch64__) || defined(_M_ARM64))
+#if !defined(HELIX_SIMD_TSAN) &&                                               \
+    ((defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64))
 #define HELIX_SIMD_NEON 1
 #include <arm_neon.h>
 #elif !defined(HELIX_SIMD_TSAN) && defined(__AVX2__)
@@ -1344,6 +1345,50 @@ static inline uint32_t HelixSimd_SketchHalve64B(uint8_t block[64]) {
            helixSwarSketchHalveWord(block + 48U) +
            helixSwarSketchHalveWord(block + 56U);
 #endif
+}
+
+// =============================================================================
+// Multi-Platform 64-Bit Cyclic Hardware Bit-Scan Helpers
+// (ARM64 ror+rbit+clz, x86_64 ror+tzcnt/bsf, MSVC _rotr64+_BitScanForward64,
+//  and 32-bit ILP32 / Playdate Cortex-M7 / RISC-V / WASM portable fallback)
+// =============================================================================
+
+// Undefined-shift-safe 64-bit right rotation (`shift` reduced mod 64).
+static inline uint64_t HelixSimd_Rotr64(uint64_t x, uint32_t shift) {
+    uint32_t s = shift & 63U;
+    return (x >> s) | (x << ((64U - s) & 63U));
+}
+
+// Undefined-shift-safe 64-bit left rotation (`shift` reduced mod 64).
+static inline uint64_t HelixSimd_Rotl64(uint64_t x, uint32_t shift) {
+    uint32_t s = shift & 63U;
+    return (x << s) | (x >> ((64U - s) & 63U));
+}
+
+// O(1) cyclic next-set-bit search in a 64-bit occupancy bitmask starting at
+// `startBit & 63`: returns the smallest offset `d` in `[0..63]` such that
+// bit `(startBit + d) & 63` is 1, or -1 if `mask == 0ULL`. Replaces linear
+// 64-bucket wheel scans with 2 hardware instructions (`ror` + `ctz64`).
+static inline int HelixSimd_FindNextSetCyclic64(uint64_t mask,
+                                                uint32_t startBit) {
+    if (mask == 0ULL) {
+        return -1;
+    }
+    return (int)HelixSwar_Ctz64(HelixSimd_Rotr64(mask, startBit));
+}
+
+// Build an undefined-shift-safe 64-bit cyclic bitmask covering `steps`
+// consecutive buckets starting at `startBit & 63` (wrapping modulo 64).
+static inline uint64_t HelixSimd_CyclicRangeMask64(uint32_t startBit,
+                                                   uint32_t steps) {
+    if (steps == 0U) {
+        return 0ULL;
+    }
+    if (steps >= 64U) {
+        return ~0ULL;
+    }
+    uint64_t baseMask = (1ULL << steps) - 1ULL;
+    return HelixSimd_Rotl64(baseMask, startBit);
 }
 
 #endif // HELIX_SIMD_H

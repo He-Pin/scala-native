@@ -4,7 +4,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(_MSC_VER) && !defined(__clang__)
 #include <string.h>
+#elif defined(__has_include)
+#if __has_include(<string.h>)
+#include <string.h>
+#endif
+#else
+#include <string.h>
+#endif
 
 #if defined(_MSC_VER)
 #include <intrin.h>
