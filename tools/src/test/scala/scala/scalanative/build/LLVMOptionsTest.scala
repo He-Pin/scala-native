@@ -296,6 +296,60 @@ class LLVMOptionsTest {
     )
   }
 
+  @Test def postOptStatepointReservesCallFramesOnX86_64(): Unit = {
+    val spPlugin = Files.createTempFile("sn-callframe-sp-", ".so")
+    try {
+      val spAbs = spPlugin.toAbsolutePath.normalize()
+      val spEnv = envOf(
+        "GC_HELIX_POST_OPT_SP" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> spAbs.toString
+      )
+      val x86 = config(
+        _.withGC(GC.helix).withTargetTriple("x86_64-unknown-linux-gnu")
+      )
+      val arm = config(
+        _.withGC(GC.helix).withTargetTriple("aarch64-unknown-linux-gnu")
+      )
+      val codegenFlags = Seq("-mllvm", "-no-x86-call-frame-opt")
+
+      // Pushed stack arguments make LLVM record frame-pointer-relative GC
+      // slots, which the Helix stack walker cannot resolve from the callee.
+      assertTrue(HelixLLVMConfig.needsReservedCallFrames(x86, spEnv))
+      assertEquals(
+        s"-fpass-plugin=$spAbs" +: codegenFlags,
+        HelixLLVMConfig.irLangOptions(x86, spEnv)
+      )
+
+      // The option only exists in the x86 backend.
+      assertFalse(HelixLLVMConfig.needsReservedCallFrames(arm, spEnv))
+      assertEquals(
+        Seq(s"-fpass-plugin=$spAbs"),
+        HelixLLVMConfig.irLangOptions(arm, spEnv)
+      )
+
+      // Conservative stack scanning reads no stack maps.
+      val noEnv = envOf()
+      assertFalse(HelixLLVMConfig.needsReservedCallFrames(x86, noEnv))
+      assertEquals(Nil, HelixLLVMConfig.irLangOptions(x86, noEnv))
+
+      // Other collectors use a different stack walker.
+      val commixEnv = envOf(
+        "SCALANATIVE_PRECISE_STACK" -> "1",
+        "GC_HELIX_SP_PLUGIN" -> spAbs.toString
+      )
+      val commix = config(
+        _.withGC(GC.commix).withTargetTriple("x86_64-unknown-linux-gnu")
+      )
+      assertFalse(HelixLLVMConfig.needsReservedCallFrames(commix, commixEnv))
+      assertEquals(
+        Seq(s"-fpass-plugin=$spAbs"),
+        HelixLLVMConfig.irLangOptions(commix, commixEnv)
+      )
+    } finally {
+      Files.deleteIfExists(spPlugin)
+    }
+  }
+
   @Test def postOptStatepointAllowsLtoWithLldOnLinux(): Unit = {
     val spPlugin = Files.createTempFile("sn-lto-sp-", ".so")
     val optPlugin = Files.createTempFile("sn-lto-opt-", ".so")
@@ -312,6 +366,7 @@ class LLVMOptionsTest {
         "GC_HELIX_OPTIMIZER" -> "1",
         "GC_HELIX_OPT_PLUGIN" -> optAbs.toString
       )
+      val ltoNoCallFrameOpt = "-Wl,-mllvm,-no-x86-call-frame-opt"
       for (lto <- Seq(LTO.thin, LTO.full)) {
         val ltoAppCfg = config(
           _.withGC(GC.helix)
@@ -324,14 +379,15 @@ class LLVMOptionsTest {
           HelixLLVMConfig.isHelixPostOptStatepointEnabled(ltoAppCfg, spEnv)
         )
         assertEquals(
-          Seq("-no-pie", s"-Wl,--load-pass-plugin=$spAbs"),
+          Seq("-no-pie", s"-Wl,--load-pass-plugin=$spAbs", ltoNoCallFrameOpt),
           LLVM.platformLinkFlags(ltoAppCfg, spEnv)
         )
         assertEquals(
           Seq(
             "-no-pie",
             s"-Wl,--load-pass-plugin=$spAbs",
-            s"-Wl,--load-pass-plugin=$optAbs"
+            s"-Wl,--load-pass-plugin=$optAbs",
+            ltoNoCallFrameOpt
           ),
           LLVM.platformLinkFlags(ltoAppCfg, spAndOptEnv)
         )
@@ -340,7 +396,7 @@ class LLVMOptionsTest {
           _.withBuildTarget(BuildTarget.LibraryDynamic)
         )
         assertEquals(
-          Seq(s"-Wl,--load-pass-plugin=$spAbs"),
+          Seq(s"-Wl,--load-pass-plugin=$spAbs", ltoNoCallFrameOpt),
           LLVM.platformLinkFlags(ltoLibCfg, spEnv)
         )
       }
@@ -436,7 +492,7 @@ class LLVMOptionsTest {
         _.withLTO(LTO.None)
       )
       assertEquals(
-        Seq(s"-fpass-plugin=$spAbs"),
+        Seq(s"-fpass-plugin=$spAbs", "-mllvm", "-no-x86-call-frame-opt"),
         HelixLLVMConfig.irLangOptions(noLtoIrCfg, spEnv)
       )
 
