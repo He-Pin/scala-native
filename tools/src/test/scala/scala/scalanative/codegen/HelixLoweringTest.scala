@@ -3105,7 +3105,7 @@ class HelixLoweringTest extends CodeGenSpec {
     val sources = Map(
       "Main.scala" ->
         """|import java.util.concurrent.atomic.AtomicReferenceFieldUpdater
-           |import scala.scalanative.runtime.Intrinsics
+           |import scala.scalanative.runtime.{AtomicFieldUpdater, Intrinsics, fromRawPtr}
            |import scala.scalanative.unsafe._
            |final class PtrHolder(var p: Ptr[Byte])
            |final class CasNode(@volatile var next: AnyRef, @volatile var prev: AnyRef)
@@ -3122,6 +3122,18 @@ class HelixLoweringTest extends CodeGenSpec {
            |      classOf[AnyRef],
            |      "prev"
            |    )
+           |  private val legacyNextFn: AnyRef => Ptr[AnyRef] = obj =>
+           |    fromRawPtr[AnyRef](
+           |      Intrinsics.classFieldRawPtr(obj.asInstanceOf[CasNode], "next")
+           |    )
+           |  private val legacyPrevFn: AnyRef => Ptr[AnyRef] = obj =>
+           |    fromRawPtr[AnyRef](
+           |      Intrinsics.classFieldRawPtr(obj.asInstanceOf[CasNode], "prev")
+           |    )
+           |  val legacyNextUpdater: AtomicReferenceFieldUpdater[CasNode, AnyRef] =
+           |    AtomicFieldUpdater.createReferenceFieldUpdater[CasNode, AnyRef](legacyNextFn)
+           |  val legacyPrevUpdater: AtomicReferenceFieldUpdater[CasNode, AnyRef] =
+           |    AtomicFieldUpdater.createReferenceFieldUpdater[CasNode, AnyRef](legacyPrevFn)
            |  var anySink: AnyRef = null
            |  var longSink: Long = 0L
            |  @noinline def readPtr(p: Ptr[Byte]): Byte = !p
@@ -3165,8 +3177,14 @@ class HelixLoweringTest extends CodeGenSpec {
            |  }
            |  @noinline def escapingFnReturningPtr(b: Array[Byte]): AnyRef => AnyRef =
            |    (x: AnyRef) => if (x != null) b.at(0) else b.at(1)
-           |  @noinline def casNext(n: CasNode, exp: AnyRef, upd: AnyRef): Boolean =
-           |    nextUpdater.compareAndSet(n, exp, upd) && prevUpdater.compareAndSet(n, exp, upd)
+           |  @noinline def casNext(
+           |      u: AtomicReferenceFieldUpdater[CasNode, AnyRef],
+           |      n: CasNode,
+           |      exp: AnyRef,
+           |      upd: AnyRef
+           |  ): Boolean =
+           |    u.compareAndSet(n, exp, upd) && nextUpdater.compareAndSet(n, exp, upd) &&
+           |      prevUpdater.compareAndSet(n, exp, upd)
            |  def main(args: Array[String]): Unit = {
            |    val b = new Array[Byte](64)
            |    val h = new PtrHolder(null)
@@ -3182,7 +3200,12 @@ class HelixLoweringTest extends CodeGenSpec {
            |    println(ptrEscapeViaTryCatch(b, args.length, args.length > 0))
            |    val fn = escapingFnReturningPtr(b)
            |    anySink = fn(b)
-           |    println(casNext(n, null, b))
+           |    val legacyU =
+           |      if (args.length > 0) legacyNextUpdater else legacyPrevUpdater
+           |    val fieldBindingU =
+           |      if (args.length > 0) nextUpdater else prevUpdater
+           |    println(legacyU.compareAndSet(n, null, b))
+           |    println(casNext(fieldBindingU, n, null, b))
            |  }
            |}""".stripMargin
     )
@@ -3425,11 +3448,14 @@ class HelixLoweringTest extends CodeGenSpec {
         hasGuardedRegister(tryCatchInsts)
       )
 
-      // Confined AtomicReferenceFieldUpdater field-binding lambda (`Function1`
-      // whose sole consumer immediately narrows/unboxes back to `Ptr`) MUST
-      // NOT emit `register_raw_ptr_owner` (prevents 300k/cycle TrieMap STW
-      // flooding), whereas an unconfined user `AnyRef => AnyRef` lambda
-      // returning a `Ptr` MUST emit CFG-guarded `register_raw_ptr_owner`.
+      // Confined `Function1[AnyRef, Ptr[AnyRef]]` lambdas (whose sole consumer
+      // immediately narrows/unboxes back to `Ptr`, matching legacy 0.5.13/0.5.14
+      // AtomicReferenceFieldUpdater.Impl) MUST NOT emit `register_raw_ptr_owner`,
+      // whereas an unconfined user `AnyRef => AnyRef` lambda returning a `Ptr`
+      // MUST emit CFG-guarded `register_raw_ptr_owner`. Meanwhile, new
+      // AtomicReferenceFieldUpdater.newUpdater bindings use NativeVarHandle
+      // FieldBinding (`pointer(Object): RawPtr`) with zero `boxToPtr` or
+      // `register_raw_ptr_owner`.
       val fn1ApplyDefns = defns.collect {
         case d: nir.Defn.Define
             if d.name.owner.id.startsWith("Main$") &&
@@ -3441,7 +3467,7 @@ class HelixLoweringTest extends CodeGenSpec {
       }
       val escapingFnDefns =
         fn1ApplyDefns.filter(d => hasGuardedRegister(d.insts))
-      val confinedUpdaterDefns = fn1ApplyDefns.filter { d =>
+      val confinedFnDefns = fn1ApplyDefns.filter { d =>
         val callsBoxToPtr = d.insts.exists {
           case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
             g.show.contains("boxToPtr")
@@ -3454,8 +3480,47 @@ class HelixLoweringTest extends CodeGenSpec {
         escapingFnDefns.nonEmpty
       )
       assertTrue(
-        "Both confined AtomicReferenceFieldUpdater boxToPtr binding lambdas MUST NOT emit register_raw_ptr_owner",
-        confinedUpdaterDefns.size >= 2
+        s"Both confined Function1 boxToPtr binding lambdas MUST NOT emit register_raw_ptr_owner (fn1ApplyDefns=${fn1ApplyDefns.map(_.name.show)}, confined=${confinedFnDefns.map(_.name.show)})",
+        confinedFnDefns.size >= 2
+      )
+      val fieldBindingDefns = defns.collect {
+        case d: nir.Defn.Define
+            if d.name.top.id == "scala.scalanative.runtime.AtomicFieldUpdater$RefImpl" ||
+              (d.name.owner.id.startsWith(
+                "Main$"
+              ) && (d.name.sig.unmangled match {
+                case nir.Sig.Method(
+                      "pointer",
+                      Seq(nir.Rt.Object, nir.Type.Ptr),
+                      _
+                    ) =>
+                  true
+                case nir.Sig.Method("casNext", _, _) => true
+                case _                               => false
+              })) =>
+          d
+      }
+      val boxedPtrRtti =
+        nir.Rt.BoxedPtr.name.member(nir.Sig.Generated("type"))
+      def hasBoxedPtrAllocOrBox(insts: Seq[nir.Inst]): Boolean =
+        insts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), args), _) =>
+            g.show.contains("boxToPtr") || args.exists {
+              case nir.Val.Global(argG, _) => argG == boxedPtrRtti
+              case _                       => false
+            }
+          case nir.Inst.Let(_, nir.Op.Call(_, _, args), _) =>
+            args.exists {
+              case nir.Val.Global(argG, _) => argG == boxedPtrRtti
+              case _                       => false
+            }
+          case _ => false
+        }
+      assertTrue(
+        s"AtomicReferenceFieldUpdater FieldBinding / RefImpl / casNext MUST NOT allocate BoxedPtr or call register_raw_ptr_owner (checked=${fieldBindingDefns.map(_.name.show)})",
+        fieldBindingDefns.nonEmpty && fieldBindingDefns.forall { d =>
+          !hasRegisterCall(d.insts) && !hasBoxedPtrAllocOrBox(d.insts)
+        }
       )
     }
   }
