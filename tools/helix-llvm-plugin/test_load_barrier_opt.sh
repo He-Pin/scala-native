@@ -1118,3 +1118,364 @@ grep -q 'lb_elided_nullcheck=4' "$TMP_DIR/stats.txt" || { echo "FAIL: expected l
 grep -q 'lb_elided_dup=6' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_dup=6" >&2; exit 1; }
 
 echo "ALL PASS"
+
+# ---------------------------------------------------------------------------
+# RPO multi-predecessor acyclic merge propagation tests (non-vacuous under -O2)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/rpo_merge.ll" <<'RPO_IR'
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+%HelixState = type { i8, i8, i8, i8, i64, i64, i64, i64, ptr, ptr, ptr }
+@scalanative_GC_helix_state = external global %HelixState
+
+declare ptr @scalanative_GC_helix_load_barrier(ptr, ptr)
+declare void @may_safepoint()
+declare ptr @combine_ptrs(ptr, ptr) nounwind memory(none) "gc-leaf-function"
+declare i32 @read_left(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_right(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a0(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a1(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a2(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a3(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a4(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a5(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a6(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a7(ptr) nounwind memory(read) "gc-leaf-function"
+declare i32 @read_a8(ptr) nounwind memory(read) "gc-leaf-function"
+
+; 1. Positive: duplicate LB across an acyclic if/else merge with clean arms.
+define ptr @lb_dup_across_acyclic_merge_pos(ptr %slot, ptr %v, ptr %ro, i1 %br_cond, i1 %evac1, i1 %evac2) {
+entry:
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %v, %entry ], [ %f1, %cold1 ]
+  br i1 %br_cond, label %left, label %right
+left:
+  %lv = call i32 @read_left(ptr %ro)
+  br label %join
+right:
+  %rv = call i32 @read_right(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ %lv, %left ], [ %rv, %right ]
+  %c2 = icmp ne i32 %sel, 0
+  %e2 = and i1 %evac2, %c2
+  br i1 %e2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %v, %join ], [ %f2, %cold2 ]
+  %out = call ptr @combine_ptrs(ptr %r1, ptr %r2)
+  ret ptr %out
+}
+
+; 2. Negative: one arm of acyclic merge executes a memory-writing call.
+define ptr @lb_dup_across_merge_one_arm_safepoint_neg(ptr %slot, ptr %v, ptr %ro, i1 %br_cond, i1 %evac1, i1 %evac2) {
+entry:
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %v, %entry ], [ %f1, %cold1 ]
+  br i1 %br_cond, label %left, label %right
+left:
+  call void @may_safepoint()
+  br label %join
+right:
+  %rv = call i32 @read_right(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ 1, %left ], [ %rv, %right ]
+  %c2 = icmp ne i32 %sel, 0
+  %e2 = and i1 %evac2, %c2
+  br i1 %e2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %v, %join ], [ %f2, %cold2 ]
+  %out = call ptr @combine_ptrs(ptr %r1, ptr %r2)
+  ret ptr %out
+}
+
+; 3. Negative: one arm of acyclic merge performs a heap store.
+define ptr @lb_dup_across_merge_one_arm_store_neg(ptr %slot, ptr %v, ptr %other, ptr %ro, i1 %br_cond, i1 %evac1, i1 %evac2) {
+entry:
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %v, %entry ], [ %f1, %cold1 ]
+  br i1 %br_cond, label %left, label %right
+left:
+  store ptr null, ptr %other, align 8
+  br label %join
+right:
+  %rv = call i32 @read_right(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ 1, %left ], [ %rv, %right ]
+  %c2 = icmp ne i32 %sel, 0
+  %e2 = and i1 %evac2, %c2
+  br i1 %e2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %v, %join ], [ %f2, %cold2 ]
+  %out = call ptr @combine_ptrs(ptr %r1, ptr %r2)
+  ret ptr %out
+}
+
+; 4. Negative: loop header has unvisited backedge, LB before loop must not propagate across it.
+define ptr @lb_dup_across_loop_header_neg(ptr %slot, ptr %v, i32 %n, i1 %evac1, i1 %evac2) {
+entry:
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %v, %entry ], [ %f1, %cold1 ]
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %merge1 ], [ %ni, %loop_latch ]
+  %acc = phi ptr [ %r1, %merge1 ], [ %r2, %loop_latch ]
+  br i1 %evac2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %v, %loop ], [ %f2, %cold2 ]
+  call void @may_safepoint()
+  br label %loop_latch
+loop_latch:
+  %ni = add i32 %i, 1
+  %cont = icmp slt i32 %ni, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  ret ptr %acc
+}
+
+; 5. Negative: 9 distinct predecessors exceed cap of 8 -> must not intersect.
+define ptr @lb_dup_across_merge_gt8_preds_neg(ptr %slot, ptr %v, ptr %ro, i32 %sw, i1 %evac1, i1 %evac2) {
+entry:
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %v, %entry ], [ %f1, %cold1 ]
+  switch i32 %sw, label %a8 [
+    i32 0, label %a0
+    i32 1, label %a1
+    i32 2, label %a2
+    i32 3, label %a3
+    i32 4, label %a4
+    i32 5, label %a5
+    i32 6, label %a6
+    i32 7, label %a7
+  ]
+a0:
+  %x0 = call i32 @read_a0(ptr %ro)
+  br label %join
+a1:
+  %x1 = call i32 @read_a1(ptr %ro)
+  br label %join
+a2:
+  %x2 = call i32 @read_a2(ptr %ro)
+  br label %join
+a3:
+  %x3 = call i32 @read_a3(ptr %ro)
+  br label %join
+a4:
+  %x4 = call i32 @read_a4(ptr %ro)
+  br label %join
+a5:
+  %x5 = call i32 @read_a5(ptr %ro)
+  br label %join
+a6:
+  %x6 = call i32 @read_a6(ptr %ro)
+  br label %join
+a7:
+  %x7 = call i32 @read_a7(ptr %ro)
+  br label %join
+a8:
+  %x8 = call i32 @read_a8(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ %x0, %a0 ], [ %x1, %a1 ], [ %x2, %a2 ], [ %x3, %a3 ], [ %x4, %a4 ], [ %x5, %a5 ], [ %x6, %a6 ], [ %x7, %a7 ], [ %x8, %a8 ]
+  %c2 = icmp ne i32 %sel, 0
+  %e2 = and i1 %evac2, %c2
+  br i1 %e2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %v, %join ], [ %f2, %cold2 ]
+  %out = call ptr @combine_ptrs(ptr %r1, ptr %r2)
+  ret ptr %out
+}
+
+; 6. Positive: 2 distinct predecessors with duplicate switch edges to join.
+define ptr @lb_dup_across_merge_dup_switch_edge_pos(ptr %slot, ptr %v, ptr %ro, i32 %sw, i1 %evac1, i1 %evac2) {
+entry:
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %v, %entry ], [ %f1, %cold1 ]
+  switch i32 %sw, label %right [
+    i32 0, label %left
+    i32 1, label %join
+    i32 2, label %join
+  ]
+left:
+  %lv = call i32 @read_left(ptr %ro)
+  br label %join
+right:
+  %rv = call i32 @read_right(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ 1, %merge1 ], [ 1, %merge1 ], [ %lv, %left ], [ %rv, %right ]
+  %c2 = icmp ne i32 %sel, 0
+  %e2 = and i1 %evac2, %c2
+  br i1 %e2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %v, %join ], [ %f2, %cold2 ]
+  %out = call ptr @combine_ptrs(ptr %r1, ptr %r2)
+  ret ptr %out
+}
+
+; 7. Positive: compressed-ref CrefPhis across an acyclic if/else merge.
+define ptr @lb_cref_dup_across_acyclic_merge_pos(ptr %slot, ptr %ro, i1 %br_cond, i1 %evac1, i1 %evac2) {
+entry:
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %raw1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %raw1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %raw1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  br i1 %evac1, label %cold1, label %merge1
+cold1:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %r1 = phi ptr [ %d1, %entry ], [ %f1, %cold1 ]
+  br i1 %br_cond, label %left, label %right
+left:
+  %lv = call i32 @read_left(ptr %ro)
+  br label %join
+right:
+  %rv = call i32 @read_right(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ %lv, %left ], [ %rv, %right ]
+  %raw2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %raw2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %raw2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  %c2 = icmp ne i32 %sel, 0
+  %e2 = and i1 %evac2, %c2
+  br i1 %e2, label %cold2, label %merge2
+cold2:
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %r2 = phi ptr [ %d2, %join ], [ %f2, %cold2 ]
+  %out = call ptr @combine_ptrs(ptr %r1, ptr %r2)
+  ret ptr %out
+}
+
+; 8. Positive: direct CallInst ForwardedVals intersection across acyclic merge.
+define ptr @lb_forwarded_across_acyclic_merge_pos(ptr %slot1, ptr %slot2, ptr %v, ptr %ro, i1 %br_cond) {
+entry:
+  %f1 = call ptr @scalanative_GC_helix_load_barrier(ptr %v, ptr %slot1)
+  br i1 %br_cond, label %left, label %right
+left:
+  %lv = call i32 @read_left(ptr %ro)
+  br label %join
+right:
+  %rv = call i32 @read_right(ptr %ro)
+  br label %join
+join:
+  %sel = phi i32 [ %lv, %left ], [ %rv, %right ]
+  %f2 = call ptr @scalanative_GC_helix_load_barrier(ptr %f1, ptr %slot2)
+  %c2 = icmp ne i32 %sel, 0
+  %out = select i1 %c2, ptr %f1, ptr %f2
+  ret ptr %out
+}
+
+!0 = !{}
+RPO_IR
+
+HELIX_OPTIMIZER_STATS=1 HELIX_OPTIMIZER_VERIFY=1 "$OPT" \
+  -load-pass-plugin="$PLUGIN" \
+  -passes='default<O2>' \
+  -S "$TMP_DIR/rpo_merge.ll" -o "$TMP_DIR/rpo_out.ll" 2> "$TMP_DIR/rpo_stats.txt"
+
+cat "$TMP_DIR/rpo_stats.txt"
+
+count_rpo_calls() {
+  fn="$1"
+  awk "/^define .*@${fn}\(/,/^}/" "$TMP_DIR/rpo_out.ll" | grep -cE 'call .*@scalanative_GC_helix_load_barrier' || true
+}
+
+check_rpo_eq() {
+  name="$1"
+  got="$2"
+  want="$3"
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL: $name (got $got barrier calls, want $want)" >&2
+    awk "/^define .*@${name}\(/,/^}/" "$TMP_DIR/rpo_out.ll" >&2
+    exit 1
+  fi
+  echo "PASS: $name ($got calls)"
+}
+
+check_rpo_has_merge() {
+  name="$1"
+  label="${2:-join}"
+  if ! awk "/^define .*@${name}\(/,/^}/" "$TMP_DIR/rpo_out.ll" | grep -qE "^${label}:.*preds = %.*, %"; then
+    echo "FAIL: $name (vacuous: ${label} merge block was collapsed by -O2)" >&2
+    awk "/^define .*@${name}\(/,/^}/" "$TMP_DIR/rpo_out.ll" >&2
+    exit 1
+  fi
+}
+
+check_rpo_has_merge lb_dup_across_acyclic_merge_pos           merge2
+check_rpo_has_merge lb_dup_across_merge_one_arm_safepoint_neg join
+check_rpo_has_merge lb_dup_across_merge_one_arm_store_neg     join
+check_rpo_has_merge lb_dup_across_loop_header_neg             loop
+check_rpo_has_merge lb_dup_across_merge_gt8_preds_neg         join
+check_rpo_has_merge lb_dup_across_merge_dup_switch_edge_pos   merge2
+check_rpo_has_merge lb_cref_dup_across_acyclic_merge_pos      join
+check_rpo_has_merge lb_forwarded_across_acyclic_merge_pos     join
+
+check_rpo_eq lb_dup_across_acyclic_merge_pos           "$(count_rpo_calls lb_dup_across_acyclic_merge_pos)"           1
+check_rpo_eq lb_dup_across_merge_one_arm_safepoint_neg "$(count_rpo_calls lb_dup_across_merge_one_arm_safepoint_neg)" 2
+check_rpo_eq lb_dup_across_merge_one_arm_store_neg     "$(count_rpo_calls lb_dup_across_merge_one_arm_store_neg)"     2
+check_rpo_eq lb_dup_across_loop_header_neg             "$(count_rpo_calls lb_dup_across_loop_header_neg)"             2
+check_rpo_eq lb_dup_across_merge_gt8_preds_neg         "$(count_rpo_calls lb_dup_across_merge_gt8_preds_neg)"         2
+check_rpo_eq lb_dup_across_merge_dup_switch_edge_pos   "$(count_rpo_calls lb_dup_across_merge_dup_switch_edge_pos)"   1
+check_rpo_eq lb_cref_dup_across_acyclic_merge_pos      "$(count_rpo_calls lb_cref_dup_across_acyclic_merge_pos)"      1
+check_rpo_eq lb_forwarded_across_acyclic_merge_pos     "$(count_rpo_calls lb_forwarded_across_acyclic_merge_pos)"     1
+
+grep -q 'VERIFY FAIL' "$TMP_DIR/rpo_stats.txt" && { echo "FAIL: rpo_merge verifier error" >&2; exit 1; }
+grep -q 'lb_elided_dup=4' "$TMP_DIR/rpo_stats.txt" || { echo "FAIL: expected lb_elided_dup=4 in rpo_merge.ll" >&2; exit 1; }
+echo "ALL RPO MERGE TESTS PASS"

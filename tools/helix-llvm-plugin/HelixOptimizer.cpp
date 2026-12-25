@@ -2574,27 +2574,79 @@ static unsigned elideLoadBarriers(Function &F,
   SmallVector<std::pair<MatchedLoadBarrier, PHINode *>, 16> DupToRemove;
   SmallVector<std::pair<CallInst *, CallInst *>, 16> DupCallsToReplace;
 
-  SmallVector<DomTreeNode *, 32> Stack;
-  if (DomTreeNode *Root = DT.getRootNode()) {
-    Stack.push_back(Root);
-  }
+  auto intersectMap = [&DT](auto &Dst, const auto &First,
+                            const SmallVectorImpl<BasicBlock *> &Preds,
+                            BasicBlock *BB, auto GetExitMap) {
+    for (const auto &Entry : First) {
+      bool SameInAll = true;
+      for (size_t i = 1; i < Preds.size(); ++i) {
+        const auto &Other = GetExitMap(Preds[i]);
+        auto OIt = Other.find(Entry.first);
+        if (OIt == Other.end() || OIt->second != Entry.second) {
+          SameInAll = false;
+          break;
+        }
+      }
+      if (SameInAll && DT.dominates(Entry.second->getParent(), BB)) {
+        Dst[Entry.first] = Entry.second;
+      }
+    }
+  };
 
-  while (!Stack.empty()) {
-    DomTreeNode *Node = Stack.pop_back_val();
-    BasicBlock *BB = Node->getBlock();
-
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  for (BasicBlock *BB : RPOT) {
     BBCache Cache;
-    if (DomTreeNode *IDomNode = Node->getIDom()) {
-      BasicBlock *IDom = IDomNode->getBlock();
-      if (BB->getSinglePredecessor() == IDom) {
-        auto It = ExitCache.find(IDom);
+    if (BasicBlock *SinglePred = BB->getUniquePredecessor()) {
+      auto It = ExitCache.find(SinglePred);
+      if (It != ExitCache.end()) Cache = It->second;
+    } else {
+      auto BIt = BarrierByMergeBB.find(BB);
+      if (BIt != BarrierByMergeBB.end() && BB->hasNPredecessors(2) &&
+          DT.dominates(BIt->second.PredBB, BB)) {
+        auto It = ExitCache.find(BIt->second.PredBB);
         if (It != ExitCache.end()) Cache = It->second;
       } else {
-        auto BIt = BarrierByMergeBB.find(BB);
-        if (BIt != BarrierByMergeBB.end() && BIt->second.PredBB == IDom &&
-            BB->hasNPredecessors(2)) {
-          auto It = ExitCache.find(IDom);
-          if (It != ExitCache.end()) Cache = It->second;
+        SmallVector<BasicBlock *, 8> Preds;
+        bool TooManyPreds = false;
+        for (BasicBlock *P : predecessors(BB)) {
+          if (llvm::is_contained(Preds, P)) continue;
+          if (Preds.size() == 8) {
+            TooManyPreds = true;
+            break;
+          }
+          Preds.push_back(P);
+        }
+        if (!TooManyPreds && Preds.size() >= 2) {
+          bool AllVisited = true;
+          for (BasicBlock *P : Preds) {
+            if (ExitCache.find(P) == ExitCache.end()) {
+              AllVisited = false;
+              break;
+            }
+          }
+          if (AllVisited) {
+            const BBCache &First = ExitCache[Preds[0]];
+            intersectMap(Cache.Phis, First.Phis, Preds, BB,
+                         [&](BasicBlock *P) -> const LBCacheTy & {
+                           return ExitCache[P].Phis;
+                         });
+            intersectMap(Cache.Calls, First.Calls, Preds, BB,
+                         [&](BasicBlock *P) -> const LBCallCacheTy & {
+                           return ExitCache[P].Calls;
+                         });
+            intersectMap(Cache.CrefPhis, First.CrefPhis, Preds, BB,
+                         [&](BasicBlock *P) -> const LBCrefPhiCacheTy & {
+                           return ExitCache[P].CrefPhis;
+                         });
+            intersectMap(Cache.CrefCalls, First.CrefCalls, Preds, BB,
+                         [&](BasicBlock *P) -> const LBCrefCallCacheTy & {
+                           return ExitCache[P].CrefCalls;
+                         });
+            intersectMap(Cache.ForwardedVals, First.ForwardedVals, Preds, BB,
+                         [&](BasicBlock *P) -> const LBForwardedMapTy & {
+                           return ExitCache[P].ForwardedVals;
+                         });
+          }
         }
       }
     }
@@ -2760,10 +2812,6 @@ static unsigned elideLoadBarriers(Function &F,
     }
 
     ExitCache[BB] = std::move(Cache);
-
-    for (DomTreeNode *Child : *Node) {
-      Stack.push_back(Child);
-    }
   }
 
   for (auto &Pair : DupToRemove) {
