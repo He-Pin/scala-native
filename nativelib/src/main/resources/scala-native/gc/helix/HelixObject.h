@@ -10,10 +10,10 @@
 
 #ifdef SCALANATIVE_COMPACT_OBJECT_HEADER
 _Static_assert(sizeof(ObjectHeader) == sizeof(uintptr_t),
-               "Compact ObjectHeader must fit in a single 64-bit word");
+               "Compact ObjectHeader must fit in a single pointer-sized word");
 #endif
 _Static_assert(
-    HELIX_FORWARDING_TAG == 0x3ULL,
+    HELIX_FORWARDING_TAG == (uintptr_t)0x3U,
     "Forwarding tag 0b11 must stay distinct from LockWord tags 00/01/10");
 
 // Atomic access to the first word of an ObjectHeader.
@@ -55,6 +55,10 @@ static inline bool HelixObject_TryInstallForwarding(Object *oldObj,
         (_Atomic(uintptr_t) *)&oldObj->header, expectedHeader, fwd,
         memory_order_acq_rel, memory_order_acquire);
 }
+
+#if defined(USES_COMPACT_CLASS_REF) && (UINTPTR_MAX != UINT64_MAX)
+#error "USES_COMPACT_CLASS_REF is only supported on 64-bit targets"
+#endif
 
 // Decode Rtti* from a previously loaded non-forwarded header word.
 // Safe even if another thread concurrently overwrites oldObj->header with a

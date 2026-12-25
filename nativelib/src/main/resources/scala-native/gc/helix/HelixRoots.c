@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixRoots.h"
 #include "HelixCollectorInternal.h"
@@ -2657,4 +2657,4 @@ void HelixRoots_PrimeStackGuardCache(void) {
     (void)stackGuardPages();
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

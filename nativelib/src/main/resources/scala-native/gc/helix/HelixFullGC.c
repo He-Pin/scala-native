@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollectorInternal.h"
 #include "HelixVerify.h"
@@ -1403,4 +1403,4 @@ bool helix_collectFullSTWOnOOMImpl(HelixHeap *heap,
     return collectFullSTWLocked(heap, true, true);
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

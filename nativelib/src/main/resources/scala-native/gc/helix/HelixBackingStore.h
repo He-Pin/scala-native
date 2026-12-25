@@ -1,0 +1,118 @@
+#ifndef HELIX_BACKING_STORE_H
+#define HELIX_BACKING_STORE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// =============================================================================
+// Helix GC Pluggable Memory Backing Store (OS VM / Playdate & MCU No-MMU SRAM)
+// =============================================================================
+// Abstracts heap and metadata storage behind a cold-lifecycle vtable (zero
+// indirection on GC barriers or allocation fast paths):
+//   1. Default OS Virtual-Memory backend (`mmap` + macOS VM_MAKE_TAG + Linux
+//      PR_SET_VMA_ANON_NAME/MADV_HUGEPAGE, or Windows VirtualAlloc).
+//   2. Built-in No-MMU Contiguous SRAM Arena (`HelixBackingStore_InitArena`):
+//      carves aligned, zeroed heap + metadata slices out of a single fixed
+//      physical SRAM buffer (zero mmap, zero mprotect, zero madvise, zero
+//      dynamic fragmentation).
+//   3. Built-in Universal `realloc(ptr, size)` Adapter
+//      (`HelixBackingStore_InitRealloc`): directly wraps embedded single-entry
+//      allocators such as Playdate's `pd->system->realloc`, guarding against
+//      `realloc(NULL, 0)` quirks and enforcing an optional hard byte budget.
+//
+// Define `-DSCALANATIVE_GC_HELIX_NO_MMU=1` at compile time for bare-metal /
+// Playdate / MCU targets without an MMU, or install a custom store at runtime
+// via `HelixBackingStore_SetDefault()` before `scalanative_GC_init()` /
+// `HelixHeap_Init()`.
+
+typedef void *(*HelixReallocFn)(void *userCtx, void *ptr, size_t size);
+
+typedef struct HelixBackingStore {
+    const char *name;
+    // True for virtual-memory backends (mmap / VirtualAlloc) where reserving
+    // `maxHeapSize` does not eagerly consume physical RAM; false for flat SRAM
+    // / No-MMU backends where reserved bytes are immediately physical.
+    bool supportsVirtualOvercommit;
+    // True when OS page advising (`madvise` / `VirtualAlloc(MEM_RESET)`) and
+    // `mprotect` are valid on reserved heap addresses; false on No-MMU targets.
+    bool supportsPageRelease;
+    // True when `reserve()` guarantees freshly returned bytes are zero-filled.
+    bool returnsZeroedMemory;
+    // Optional hard physical byte cap (0 = OS/unbounded).
+    size_t maxPhysicalBytes;
+    void *(*reserve)(void *ctx, size_t size, size_t alignment, bool isHeapData,
+                     bool thpEnabled, const char *tag, void **outRawHandle,
+                     size_t *outRawSize);
+    bool (*commit)(void *ctx, void *addr, size_t size);
+    void (*unmap)(void *ctx, void *alignedAddr, size_t size, void *rawHandle,
+                  size_t rawSize);
+    void *ctx;
+} HelixBackingStore;
+
+// Tracked allocation record stored inside `HelixHeap` so `HelixHeap_Shutdown`
+// unmaps every heap and metadata slice cleanly (critical on 32-bit 2-3 GiB VA
+// spaces and bounded No-MMU SRAM arenas).
+typedef struct HelixBackingMapping {
+    void *alignedAddr;
+    size_t size;
+    void *rawHandle;
+    size_t rawSize;
+} HelixBackingMapping;
+
+// 1 heap + 5 core + 1 young + 10 old + 32 groupRSets = 49 max mappings.
+#define HELIX_MAX_BACKING_MAPPINGS 64U
+
+// State for the built-in No-MMU Contiguous SRAM Arena backend.
+typedef struct HelixBackingArena {
+    uint8_t *base;
+    size_t capacityBytes;
+    size_t usedBytes;
+    size_t peakUsedBytes;
+    size_t activeAllocCount;
+    size_t totalReserves;
+    size_t totalUnmaps;
+} HelixBackingArena;
+
+// State for the built-in Playdate / MCU universal `realloc(ptr, size)` backend.
+typedef struct HelixBackingReallocCtx {
+    HelixReallocFn reallocFn;
+    void *userCtx;
+    size_t maxBudgetBytes;
+    size_t activeBytes;
+    size_t peakBytes;
+    size_t activeAllocCount;
+    size_t totalReserves;
+    size_t totalUnmaps;
+} HelixBackingReallocCtx;
+
+// Default backing store for the current build (`mmap`/`VirtualAlloc` normally,
+// or stdlib `realloc` when `-DSCALANATIVE_GC_HELIX_NO_MMU=1` is defined).
+const HelixBackingStore *HelixBackingStore_DefaultOS(void);
+
+// Override or restore (`store == NULL`) the active backing store used by
+// subsequent `HelixHeap_Init()` calls.
+void HelixBackingStore_SetDefault(const HelixBackingStore *store);
+const HelixBackingStore *HelixBackingStore_GetDefault(void);
+
+// Initialize a contiguous pre-allocated / static SRAM arena backing store.
+bool HelixBackingStore_InitArena(HelixBackingStore *outStore,
+                                 HelixBackingArena *arena, void *buffer,
+                                 size_t capacityBytes);
+
+// Initialize a Playdate-style universal `realloc(ptr, size)` backing store
+// (`reallocFn == NULL` uses C stdlib `realloc`; `maxBudgetBytes == 0` disables
+// the soft cap).
+bool HelixBackingStore_InitRealloc(HelixBackingStore *outStore,
+                                   HelixBackingReallocCtx *rctx,
+                                   HelixReallocFn reallocFn, void *userCtx,
+                                   size_t maxBudgetBytes);
+
+// Pure budget helper: given a bounded No-MMU physical SRAM arena `arenaBytes`
+// and target `regionSize`, returns the largest region-aligned GC heap size
+// that leaves room inside `arenaBytes` for all core, Young, Old, CRDT, and
+// active group-RSet metadata plus alignment slack.
+size_t HelixBackingStore_RecommendedHeapBytesForArena(size_t arenaBytes,
+                                                      size_t regionSize);
+
+#endif // HELIX_BACKING_STORE_H

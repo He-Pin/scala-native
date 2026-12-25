@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixPolicy.h"
 #ifndef HELIX_POLICY_NO_GROUPING
@@ -35,8 +35,13 @@ uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
                : HELIX_MIN_FREE_RESERVE_REGIONS;
 }
 
-uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
-                                       size_t configuredRegionSize) {
+uint32_t HelixPolicy_ChooseRegionShiftEx(size_t minHeapBytes,
+                                         size_t maxHeapBytes,
+                                         size_t configuredRegionSize,
+                                         bool allowMicroRegions) {
+    const uint32_t minShift = allowMicroRegions
+                                  ? HELIX_MICRO_REGION_SHIFT
+                                  : HELIX_STANDARD_MIN_REGION_SHIFT;
     size_t targetBytes;
     if (configuredRegionSize > 0U) {
         targetBytes = configuredRegionSize;
@@ -47,12 +52,26 @@ uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
         if (initialCap > 0U && targetBytes > initialCap) {
             targetBytes = initialCap;
         }
-        // Compact <= 16 MB heaps use 128 KB regions (128 regions at 16 MB,
-        // 32-64 regions at 4-8 MB) to halve pin & grouping quantization waste;
-        // >= 32 MB heaps keep >= 256 KB regions to minimize region-loop work.
-        if (maxHeapBytes > ((size_t)16U << 20) &&
-            targetBytes < ((size_t)256U << 10)) {
-            targetBytes = ((size_t)256U << 10);
+        if (allowMicroRegions && maxHeapBytes <= ((size_t)16U << 20)) {
+            // 32-bit / Playdate / MCU micro-regions (16-64 KiB on 1-16 MiB
+            // heaps): yields 64-256 regions with ~0.2% descriptor overhead and
+            // cuts pin/grouping quantization waste 2-8x vs 128 KiB regions.
+            if (maxHeapBytes <= ((size_t)2U << 20)) {
+                targetBytes = ((size_t)16U << 10);
+            } else if (maxHeapBytes <= ((size_t)8U << 20)) {
+                targetBytes = ((size_t)32U << 10);
+            } else {
+                targetBytes = ((size_t)64U << 10);
+            }
+        } else {
+            // Compact <= 16 MB heaps use 128 KB regions (128 regions at 16 MB,
+            // 32-64 regions at 4-8 MB) to halve pin & grouping quantization
+            // waste; >= 32 MB heaps keep >= 256 KB regions to minimize
+            // region-loop work.
+            if (maxHeapBytes > ((size_t)16U << 20) &&
+                targetBytes < ((size_t)256U << 10)) {
+                targetBytes = ((size_t)256U << 10);
+            }
         }
         // >= 16 GiB elastic server heaps (minHeap >= 128 MiB) enforce an
         // 8,192-region ceiling floor (`maxHeapBytes >> 13`: >= 2 MiB @ 16G,
@@ -60,7 +79,7 @@ uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
         // so server workloads retain 2 MiB+ THP-aligned regions and <= 8,192
         // STW region walks, while small-initial CLIs (32-64 MiB on large-RAM
         // hosts) preserve >= 64 initial regions with zero quantization waste.
-        if ((maxHeapBytes >> 30) >= 16U &&
+        if (((uint64_t)maxHeapBytes >> 30) >= 16ULL &&
             minHeapBytes >= ((size_t)128U << 20)) {
             size_t largeFloor = maxHeapBytes >> 13;
             if (targetBytes < largeFloor) {
@@ -69,7 +88,7 @@ uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
         }
     }
 
-    uint32_t shift = HELIX_MIN_REGION_SHIFT;
+    uint32_t shift = minShift;
     while (shift < HELIX_MAX_REGION_SHIFT &&
            ((size_t)1U << shift) < targetBytes) {
         shift++;
@@ -82,6 +101,18 @@ uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
         shift++;
     }
     return shift;
+}
+
+uint32_t HelixPolicy_ChooseRegionShift(size_t minHeapBytes, size_t maxHeapBytes,
+                                       size_t configuredRegionSize) {
+#if (UINTPTR_MAX == UINT32_MAX) || defined(SCALANATIVE_GC_HELIX_NO_MMU) ||     \
+    defined(SCALANATIVE_GC_HELIX_EMBEDDED) || defined(TARGET_PLAYDATE)
+    return HelixPolicy_ChooseRegionShiftEx(minHeapBytes, maxHeapBytes,
+                                           configuredRegionSize, true);
+#else
+    return HelixPolicy_ChooseRegionShiftEx(minHeapBytes, maxHeapBytes,
+                                           configuredRegionSize, false);
+#endif
 }
 
 bool HelixPolicy_HasUsableRecycledGapHeadroom(size_t recycledGapBytes,
@@ -142,13 +173,13 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     if (in->maxYoungCapRegions > 0U) {
         nurseryCapR = in->maxYoungCapRegions < 8U ? 8U : in->maxYoungCapRegions;
     } else if (in->maxYoungRatioExplicit == 0U && in->regionShift < 63U) {
-        size_t capBytes = (in->heapMaxBytes > ((size_t)32U << 30))
-                              ? ((size_t)8U << 30)
-                              : ((in->heapMaxBytes > ((size_t)16U << 30))
-                                     ? ((size_t)4U << 30)
-                                     : ((size_t)2U << 30));
-        size_t capR64 = capBytes >> in->regionShift;
-        if (capR64 >= 8U && capR64 <= (size_t)UINT32_MAX) {
+        uint64_t heapMax64 = (uint64_t)in->heapMaxBytes;
+        uint64_t capBytes =
+            (heapMax64 > (32ULL << 30))
+                ? (8ULL << 30)
+                : ((heapMax64 > (16ULL << 30)) ? (4ULL << 30) : (2ULL << 30));
+        uint64_t capR64 = capBytes >> in->regionShift;
+        if (capR64 >= 8ULL && capR64 <= (uint64_t)UINT32_MAX) {
             nurseryCapR = (uint32_t)capR64;
         }
     }
@@ -707,4 +738,4 @@ uint32_t HelixPolicy_ConstructGroupsFlat(
 }
 #endif // !HELIX_POLICY_NO_GROUPING
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

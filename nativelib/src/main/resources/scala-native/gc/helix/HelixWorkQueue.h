@@ -25,9 +25,12 @@ typedef struct HelixWorkChunk {
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(HelixWorkChunk) == 2048,
                "HelixWorkChunk must fit exact 2048-byte power-of-2 size class");
+#else
+_Static_assert(sizeof(HelixWorkChunk) == 1024,
+               "HelixWorkChunk must fit exact 1024-byte power-of-2 size class");
+#endif
 _Static_assert((HELIX_WORK_CHUNK_SIZE % 2) == 0,
                "HELIX_WORK_CHUNK_SIZE must be even for half-chunk splitting");
-#endif
 
 typedef struct HelixWorkQueue {
     mutex_t lock;
@@ -48,6 +51,29 @@ static inline void HelixWorkQueue_Init(HelixWorkQueue *q) {
     q->freeList = NULL;
     atomic_init(&q->chunkCount, 0);
     q->freeChunkCount = 0;
+}
+
+static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
+    HelixWorkChunk *c = q->head;
+    while (c != NULL) {
+        HelixWorkChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    if (q->pushChunk != NULL) {
+        free(q->pushChunk);
+    }
+    c = q->freeList;
+    while (c != NULL) {
+        HelixWorkChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    q->head = NULL;
+    q->pushChunk = NULL;
+    q->freeList = NULL;
+    atomic_store_explicit(&q->chunkCount, 0U, memory_order_relaxed);
+    q->freeChunkCount = 0U;
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {

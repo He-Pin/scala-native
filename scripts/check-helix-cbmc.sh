@@ -42,7 +42,7 @@ COMMON_FLAGS=(
   --signed-overflow-check
   --undefined-shift-check
   --unwind 7
-  --unwindset HelixGroupPlan_Reset.0:33,HelixGroupPlan_Destroy.0:33,HelixPolicy_ChooseRegionShift.0:14,HelixPolicy_ChooseRegionShift.1:14,HelixPolicy_ComputeNextTenuringThreshold.0:10,HelixPolicy_ComputeNextTenuringThreshold.1:10,main.0:10
+  --unwindset HelixGroupPlan_Reset.0:33,HelixGroupPlan_Destroy.0:33,HelixPolicy_ChooseRegionShiftEx.0:15,HelixPolicy_ChooseRegionShiftEx.1:15,HelixPolicy_ChooseRegionShift.0:15,HelixPolicy_ChooseRegionShift.1:15,HelixPolicy_ComputeNextTenuringThreshold.0:10,HelixPolicy_ComputeNextTenuringThreshold.1:10,main.0:10
   --unwinding-assertions
   -DHELIX_SIMD_TSAN=1
   -DSCALANATIVE_GC_HELIX
@@ -71,11 +71,24 @@ run_case() {
     extra_defs=("$@")
   fi
   local cbmc_extra=()
+  local clang_defs=()
   if [[ -n "$extra_unwind" ]]; then
     cbmc_extra+=(--unwindset "$extra_unwind")
   fi
   if [[ ${#extra_defs[@]} -gt 0 ]]; then
     cbmc_extra+=("${extra_defs[@]}")
+    local skip_next=0
+    for d in "${extra_defs[@]}"; do
+      if [[ "$skip_next" -eq 1 ]]; then
+        skip_next=0
+        continue
+      fi
+      case "$d" in
+        --32|--64) ;;
+        --arch) skip_next=1 ;;
+        *) clang_defs+=("$d") ;;
+      esac
+    done
   fi
 
   echo "--- CBMC Case: $name ---"
@@ -90,7 +103,7 @@ run_case() {
       "-I$ROOT/nativelib/src/main/resources/scala-native" \
       "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
       "-I$HELIX_DIR" \
-      ${extra_defs[@]+"${extra_defs[@]}"} \
+      ${clang_defs[@]+"${clang_defs[@]}"} \
       "$CBMC_DIR/$harness"
   fi
   set +e
@@ -121,9 +134,14 @@ SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18
 
 echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) ==="
 run_case "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
+run_case "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --32 --arch i386
 run_case "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
 run_case "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c" ""
+run_case "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --32 --arch i386
 run_case "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
+run_case "HelixPolicy --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --32 --arch i386
+run_case "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" ""
+run_case "HelixBackingStore & Micro-Regions --32 (32-bit No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" "" --32 --arch i386
 run_case "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_memory_control_harness.c" ""
 run_case "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" ""
 run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3

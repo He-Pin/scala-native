@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
@@ -20,6 +20,7 @@
 #include "shared/jmx.h"
 #include "stackOverflowGuards.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
 
 static size_t helixSettingsMinHeapSize(void) {
@@ -38,7 +39,15 @@ static size_t helixSettingsMaxHeapSize(void) {
     }
 #ifdef SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE
     return (size_t)SCALANATIVE_GC_CONFIG_MAX_HEAP_SIZE;
+#elif defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    // Defer to `HelixHeap_Init` (backing store `maxPhysicalBytes` or No-MMU
+    // SRAM default) without invoking OS `getMemorySize()` / cgroup probes.
+    return 0U;
 #else
+    const HelixBackingStore *store = HelixBackingStore_GetDefault();
+    if (store != NULL && !store->supportsVirtualOvercommit) {
+        return 0U;
+    }
     return HelixMemoryControl_ProbeContainerHeapLimit(getMemorySize());
 #endif
 }
@@ -53,7 +62,11 @@ NOINLINE void scalanative_GC_init(void) {
 
     ThreadInfo threadStack;
     if (!scalanative_detectExternalThreadStack(&threadStack)) {
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        uintptr_t pageSize = 4096U;
+#else
         uintptr_t pageSize = getPageSize();
+#endif
 #ifdef _MSC_VER
         uintptr_t sp = (uintptr_t)_AddressOfReturnAddress();
 #else
@@ -389,6 +402,17 @@ HANDLE scalanative_GC_CreateThread(LPSECURITY_ATTRIBUTES threadAttributes,
     proxyArgs->args = args;
     return CreateThread(threadAttributes, stackSize, &helixProxyThreadStart,
                         (RoutineArgs)proxyArgs, creationFlags, threadId);
+}
+#elif defined(SCALANATIVE_GC_HELIX_NO_MMU) &&                                  \
+    !defined(SCALANATIVE_MULTITHREADING_ENABLED)
+int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
+                                  ThreadStartRoutine routine,
+                                  RoutineArgs args) {
+    (void)thread;
+    (void)attr;
+    (void)routine;
+    (void)args;
+    return ENOSYS;
 }
 #else
 static void helixProxyThreadCleanup(void *unused) {

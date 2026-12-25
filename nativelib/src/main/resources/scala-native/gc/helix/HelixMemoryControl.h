@@ -2,7 +2,7 @@
 #define HELIX_MEMORY_CONTROL_H
 
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -281,5 +281,5 @@ void HelixMemoryControl_SetEpsilonMode(struct HelixHeap *heap, bool enabled);
 void HelixMemoryControl_SetPretouchEnabled(struct HelixHeap *heap,
                                            bool enabled);
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)
 #endif // HELIX_MEMORY_CONTROL_H

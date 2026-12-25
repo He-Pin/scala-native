@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixGrouping.h"
 #include <stdlib.h>
@@ -122,6 +122,9 @@ size_t HelixGrouping_EstimateFreeSpace(const HelixGroupingInput *input) {
     if (freeBytes < (double)input->regionSize && input->freeRegionCount > 0) {
         // Ensure at least one region can be evacuated when we have free space.
         freeBytes = (double)input->regionSize;
+    }
+    if (freeBytes >= (double)SIZE_MAX) {
+        return SIZE_MAX;
     }
     return (size_t)freeBytes;
 }
@@ -282,9 +285,10 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
     // remaining denser regions wait cleanly for the next Old GC cycle.
     // Forward progress is always guaranteed when `group->count == 0` even if a
     // single region exceeds `groupLiveCap`.
-    const size_t totalHeapBytes = (size_t)regionCount * regionSize;
+    const uint64_t totalHeapBytes =
+        (uint64_t)regionCount * (uint64_t)regionSize;
     const size_t groupLiveCap =
-        (totalHeapBytes >= ((size_t)2U << 30) && maxGroups >= 4U)
+        (totalHeapBytes >= (2ULL << 30) && maxGroups >= 4U)
             ? HELIX_OLD_GROUP_MAX_LIVE_BYTES
             : SIZE_MAX;
 
@@ -306,7 +310,8 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                 TrackedRegionEntry entry = tracked[cursor];
                 uint32_t eSpan = hasAnySuper ? entry.span : 1U;
                 if (group->count > 0 &&
-                    group->totalLiveBytes + entry.liveBytes > groupLiveCap) {
+                    (entry.liveBytes > groupLiveCap ||
+                     group->totalLiveBytes > groupLiveCap - entry.liveBytes)) {
                     break;
                 }
                 int64_t nextFree = remainingFree - (int64_t)entry.liveBytes;
@@ -361,7 +366,8 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
                 if (group->count > 0 &&
                     (group->count + eSpan > targetCount ||
                      remainingFree < (int64_t)entry.liveBytes ||
-                     group->totalLiveBytes + entry.liveBytes > groupLiveCap)) {
+                     entry.liveBytes > groupLiveCap ||
+                     group->totalLiveBytes > groupLiveCap - entry.liveBytes)) {
                     break;
                 }
                 remainingFree -= (int64_t)entry.liveBytes;

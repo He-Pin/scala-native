@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixBarrier.h"
 #include "HelixVerify.h"
@@ -532,7 +532,7 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
     if (!HelixHeap_ContainsPtr(heap, obj)) {
         // Static / off-heap object (e.g., .rodata String literal): never moves
         // and may reside in read-only memory, so compute address hash directly.
-        uintptr_t a = (uintptr_t)obj;
+        uint64_t a = (uint64_t)(uintptr_t)obj;
         return (int32_t)(a ^ (a >> 32));
     }
 
@@ -564,7 +564,7 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
     // identity hash without pinning the object or its region.
     uint32_t x = helixHashRngState;
     if (UNLIKELY(x == 0U)) {
-        uintptr_t seed = (uintptr_t)obj ^ (uintptr_t)&x;
+        uint64_t seed = (uint64_t)((uintptr_t)obj ^ (uintptr_t)&x);
         x = (uint32_t)(seed ^ (seed >> 32)) | 1U;
     }
     x ^= x << 13;
@@ -601,7 +601,7 @@ NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj) {
     }
 #else
     scalanative_GC_helix_pin(obj);
-    uintptr_t a = (uintptr_t)obj;
+    uint64_t a = (uint64_t)(uintptr_t)obj;
     return (int32_t)(a ^ (a >> 32));
 #endif
 }
@@ -864,16 +864,15 @@ void scalanative_GC_helix_arraycopy_refs(void *dst, void *src, size_t count) {
             uintptr_t startAddr = (uintptr_t)dst;
             uintptr_t off = startAddr - st->heapBase;
             if (LIKELY(off < st->heapSize)) {
-                uint8_t *bias = st->cardTableBias;
-                size_t startCard = startAddr >> HELIX_CARD_SHIFT;
-                uintptr_t endAddr = startAddr + count * sizeof(HelixRef_t) - 1;
-                size_t endCard = endAddr >> HELIX_CARD_SHIFT;
-                atomic_store_explicit((_Atomic(uint8_t) *)&bias[startCard], 1,
+                uint8_t *cards = st->cardTable;
+                size_t startCard = off >> HELIX_CARD_SHIFT;
+                uintptr_t endOff = off + count * sizeof(HelixRef_t) - 1U;
+                size_t endCard = endOff >> HELIX_CARD_SHIFT;
+                atomic_store_explicit((_Atomic(uint8_t) *)&cards[startCard], 1,
                                       memory_order_relaxed);
-                if (UNLIKELY(endCard != startCard &&
-                             (endAddr - st->heapBase) < st->heapSize)) {
-                    atomic_store_explicit((_Atomic(uint8_t) *)&bias[endCard], 1,
-                                          memory_order_relaxed);
+                if (UNLIKELY(endCard != startCard && endOff < st->heapSize)) {
+                    atomic_store_explicit((_Atomic(uint8_t) *)&cards[endCard],
+                                          1, memory_order_relaxed);
                 }
             }
             return;

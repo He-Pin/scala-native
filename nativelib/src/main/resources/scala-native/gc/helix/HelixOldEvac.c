@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixCollectorInternal.h"
 #include "HelixAssist.h"
@@ -177,8 +177,9 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
     if (gIdx < 0 || (uint32_t)gIdx >= heap->groupPlan.groupCount)
         return;
     HelixGroup *group = &heap->groupPlan.groups[gIdx];
-    const size_t chunksPerRegion =
-        heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT;
+    const uint32_t chunkShift = HelixHeap_OldEvacChunkShift(heap);
+    const size_t chunkSize = (size_t)1U << chunkShift;
+    const size_t chunksPerRegion = heap->regionSize >> chunkShift;
     const size_t totalChunks = (size_t)group->count * chunksPerRegion;
     uint64_t localChunks = 0ULL;
     uint64_t localBytesCopied = 0ULL;
@@ -206,11 +207,10 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
         uintptr_t base =
             HelixRegion_Base(heap->heapBase, heap->regionShift, rIdx);
         uintptr_t top = atomic_load_explicit(&r->top, memory_order_acquire);
-        uintptr_t chunkStart =
-            base + (chunkInReg << HELIX_OLD_EVAC_CHUNK_SHIFT);
+        uintptr_t chunkStart = base + (chunkInReg << chunkShift);
         if (chunkStart >= top)
             continue;
-        uintptr_t chunkEnd = chunkStart + HELIX_OLD_EVAC_CHUNK_SIZE;
+        uintptr_t chunkEnd = chunkStart + chunkSize;
         if (chunkEnd > top)
             chunkEnd = top;
         uintptr_t tams = atomic_load_explicit(&r->tams, memory_order_acquire);
@@ -806,43 +806,11 @@ enum {
     HELIX_OLD_MERGE_QUANTUM_CARDS = (1U << HELIX_OLD_MERGE_QUANTUM_SHIFT)
 };
 
-static INLINE void processOldMergeCardsQuantum(
-    HelixHeap *heap, uint32_t q, uint32_t cardsPerRegionShift,
-    size_t totalCards, uint32_t committed, uint8_t *drainCards,
-    uint8_t *snapCards, uint8_t *deltaSnapCards, uint8_t *deltaCards,
-    uint8_t *activeCards, uint64_t *outCardsScanned) {
-    _Static_assert(
-        HELIX_OLD_MERGE_QUANTUM_CARDS == 128U &&
-            (HELIX_OLD_MERGE_QUANTUM_CARDS % 128U) == 0U,
-        "ForkJoin OldMergeCards quanta must align to 128B Apple Silicon card "
-        "coherence granules");
-    _Static_assert(
-        ((size_t)1U << HELIX_MIN_REGION_SHIFT) >=
-            ((size_t)HELIX_OLD_MERGE_QUANTUM_CARDS << HELIX_CARD_SHIFT),
-        "Every region must span a multiple of HELIX_OLD_MERGE_QUANTUM_CARDS");
-    size_t cStart = ((size_t)q) << HELIX_OLD_MERGE_QUANTUM_SHIFT;
-    if (cStart >= totalCards) {
-        return;
-    }
-    uint32_t rIdx = (uint32_t)(cStart >> cardsPerRegionShift);
-    if (UNLIKELY(rIdx >= committed)) {
-        return;
-    }
-    HelixRegion *rr = &heap->regions[rIdx];
-    HelixRegionState rst = (HelixRegionState)atomic_load_explicit(
-        &rr->state, memory_order_acquire);
-    if (HelixRegion_IsInactiveState(rst) || rst == HELIX_REGION_RESERVED ||
-        HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_LEAF)) {
-        return;
-    }
-    size_t regionEndCard = ((size_t)rIdx + 1U) << cardsPerRegionShift;
-    if (regionEndCard > totalCards) {
-        regionEndCard = totalCards;
-    }
-    size_t cEnd = cStart + HELIX_OLD_MERGE_QUANTUM_CARDS;
-    if (cEnd > regionEndCard) {
-        cEnd = regionEndCard;
-    }
+static INLINE void
+processOldMergeCardRange(size_t cStart, size_t cEnd, uint8_t *drainCards,
+                         uint8_t *snapCards, uint8_t *deltaSnapCards,
+                         uint8_t *deltaCards, uint8_t *activeCards,
+                         uint64_t *outCardsScanned) {
     if (cStart >= cEnd) {
         return;
     }
@@ -878,6 +846,47 @@ static INLINE void processOldMergeCardsQuantum(
     }
 }
 
+static INLINE void processOldMergeCardsQuantum(
+    HelixHeap *heap, uint32_t q, uint32_t cardsPerRegionShift,
+    size_t totalCards, uint32_t committed, uint8_t *drainCards,
+    uint8_t *snapCards, uint8_t *deltaSnapCards, uint8_t *deltaCards,
+    uint8_t *activeCards, uint64_t *outCardsScanned) {
+    _Static_assert(
+        HELIX_OLD_MERGE_QUANTUM_CARDS == 128U &&
+            (HELIX_OLD_MERGE_QUANTUM_CARDS % 128U) == 0U,
+        "ForkJoin OldMergeCards quanta must align to 128B Apple Silicon card "
+        "coherence granules");
+    _Static_assert(((size_t)1U << HELIX_MICRO_REGION_SHIFT) >=
+                       ((size_t)32U << HELIX_CARD_SHIFT),
+                   "Every micro-region must span at least 32 cards (16 KiB)");
+    size_t cStart = ((size_t)q) << HELIX_OLD_MERGE_QUANTUM_SHIFT;
+    if (cStart >= totalCards) {
+        return;
+    }
+    uint32_t rIdx = (uint32_t)(cStart >> cardsPerRegionShift);
+    if (UNLIKELY(rIdx >= committed)) {
+        return;
+    }
+    HelixRegion *rr = &heap->regions[rIdx];
+    HelixRegionState rst = (HelixRegionState)atomic_load_explicit(
+        &rr->state, memory_order_acquire);
+    if (HelixRegion_IsInactiveState(rst) || rst == HELIX_REGION_RESERVED ||
+        HelixRegion_HasFlag(rr, HELIX_REGION_FLAG_LEAF)) {
+        return;
+    }
+    size_t regionEndCard = ((size_t)rIdx + 1U) << cardsPerRegionShift;
+    if (regionEndCard > totalCards) {
+        regionEndCard = totalCards;
+    }
+    size_t cEnd = cStart + HELIX_OLD_MERGE_QUANTUM_CARDS;
+    if (cEnd > regionEndCard) {
+        cEnd = regionEndCard;
+    }
+    processOldMergeCardRange(cStart, cEnd, drainCards, snapCards,
+                             deltaSnapCards, deltaCards, activeCards,
+                             outCardsScanned);
+}
+
 void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     const size_t totalCards = heap->taskLimit;
     const uint32_t cardsPerRegionShift = heap->regionShift - HELIX_CARD_SHIFT;
@@ -885,6 +894,7 @@ void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
     const uint32_t committed = HelixHeap_CommittedRegions(heap);
     const bool useForkJoin =
         (HelixFj_SlotIndex(workerId) >= 0 &&
+         cardsPerRegion >= HELIX_OLD_MERGE_QUANTUM_CARDS &&
          atomic_load_explicit(&heap->taskHasHelpers, memory_order_acquire));
     const uint8_t fjDomain =
         useForkJoin ? HelixFj_RegisterWorkerDomain(&heap->fjPool, workerId)
@@ -985,6 +995,18 @@ void helix_workerOldMergeCards(HelixHeap *heap, int workerId) {
                 &heap->taskCursor, &cur, claimEnd, memory_order_relaxed,
                 memory_order_relaxed)) {
             localCasRetries++;
+            continue;
+        }
+
+        if (UNLIKELY(cardsPerRegion < HELIX_OLD_MERGE_QUANTUM_CARDS)) {
+            // `claimEnd` was clamped to `regionEndCard` above after filtering
+            // inactive/reserved/LEAF `rIdx`, so `[cur, claimEnd)` never crosses
+            // a region boundary even on 16–32 KiB micro-regions.
+            assert(cur < claimEnd && claimEnd <= regionEndCard &&
+                   (((claimEnd - 1U) >> cardsPerRegionShift) == rIdx));
+            processOldMergeCardRange(cur, claimEnd, drainCards, snapCards,
+                                     deltaSnapCards, deltaCards, activeCards,
+                                     &localCardsScanned);
             continue;
         }
 
@@ -1998,8 +2020,9 @@ final_mark_in_stw:;
         bool swRSet = helix_enterUnmanagedForGcWork(callerIsMutator);
         for (uint32_t g = 0; g < heap->groupPlan.groupCount; g++) {
             if (!HelixHeap_EnsureGroupRSet(heap, g)) {
+                size_t alignedRsetCards = (rsetCards + 63U) & ~(size_t)63U;
                 HelixBitmap_ClearAlignedRange(&heap->groupRSets[g], 0,
-                                              rsetCards);
+                                              alignedRsetCards);
             }
         }
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_BUILD_RSET, rsetCards,
@@ -2366,11 +2389,10 @@ final_mark_in_stw:;
             atomic_store_explicit(&heap->oldPhase4Preemptible, true,
                                   memory_order_seq_cst);
 
-            // 4.2 Cursor-Resumable Preemptive Evacuation of Group g (64 KiB
-            // chunks)
+            // 4.2 Cursor-Resumable Preemptive Evacuation of Group g
             size_t totalEvacChunks =
                 (size_t)group->count *
-                (heap->regionSize >> HELIX_OLD_EVAC_CHUNK_SHIFT);
+                (heap->regionSize >> HelixHeap_OldEvacChunkShift(heap));
             helix_runPreemptibleOldPhase4Task(heap, HELIX_TASK_OLD_EVAC_GROUP,
                                               totalEvacChunks, callerIsMutator);
 
@@ -2725,4 +2747,4 @@ final_mark_in_stw:;
     return true;
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

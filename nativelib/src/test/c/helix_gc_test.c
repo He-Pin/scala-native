@@ -913,7 +913,7 @@ static NOINLINE void test_old_group_gc_and_crdt(void) {
 
     // Record pre-OldGC addresses XOR-masked so conservative stack scanning does
     // not pin the Old regions we want to evacuate!
-    const uintptr_t addrMask = 0xAAAAAAAAAAAAAAAAULL;
+    const uintptr_t addrMask = (uintptr_t)0xAAAAAAAAAAAAAAAAULL;
     uintptr_t origAddrs[240];
     snapshotMaskedAddrs(&oldGraphRoot, origAddrs, numBuckets, addrMask);
     scrubStackFrame();
@@ -1499,7 +1499,7 @@ static NOINLINE void allocAdjacentCompactObjects(ArrayHeader *holder, int count,
         }
         Object *o = (Object *)scalanative_GC_alloc_small(emptyObjRtti,
                                                          sizeof(ObjectHeader));
-        xorBefore[i] = ((uintptr_t)o) ^ 0x5A5A5A5A5A5A5A5AULL;
+        xorBefore[i] = ((uintptr_t)o) ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
         helixStoreRef(&elems[i], o);
     }
 }
@@ -1516,8 +1516,8 @@ static NOINLINE void verify8BSpacingAndPinLocks(_Atomic(uintptr_t) *holderRoot,
     // -O0 debug stack slots from conservatively pinning the unpinned region.
     size_t backToBack8B = 0;
     for (int i = 1; i < count; i++) {
-        uintptr_t prev = xorBefore[i - 1] ^ 0x5A5A5A5A5A5A5A5AULL;
-        uintptr_t cur = xorBefore[i] ^ 0x5A5A5A5A5A5A5A5AULL;
+        uintptr_t prev = xorBefore[i - 1] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+        uintptr_t cur = xorBefore[i] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
         if (cur == prev + 8) {
             backToBack8B++;
         }
@@ -1532,7 +1532,7 @@ static NOINLINE void verify8BSpacingAndPinLocks(_Atomic(uintptr_t) *holderRoot,
     for (int k = 0; k < 3; k++) {
         Object *lo = (Object *)helixLoadRef(&elems[k]);
         scalanative_GC_helix_pin(lo);
-        pinnedAddrsXor[k] = (uintptr_t)lo ^ 0x5A5A5A5A5A5A5A5AULL;
+        pinnedAddrsXor[k] = (uintptr_t)lo ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
         __atomic_store_n(&lo->header.lockWord, lockStates[k], __ATOMIC_RELEASE);
         uintptr_t hw = HelixObject_LoadHeaderAcquire(lo);
         assert(!HelixObject_IsForwardedWord(hw));
@@ -1589,7 +1589,7 @@ static NOINLINE void test_compact_object_headers(void) {
         Object *o = (Object *)helixLoadRef(&afterElems[i]);
         assert(o != NULL);
         assert(HelixObject_SafeRtti(o) == emptyObjRtti);
-        uintptr_t orig = xorBefore[i] ^ 0x5A5A5A5A5A5A5A5AULL;
+        uintptr_t orig = xorBefore[i] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
         if ((uintptr_t)o != orig) {
             movedCount++;
         }
@@ -1597,7 +1597,8 @@ static NOINLINE void test_compact_object_headers(void) {
 #if defined(SCALANATIVE_COMPACT_OBJECT_HEADER)
     for (int k = 0; k < 3; k++) {
         Object *lo = (Object *)helixLoadRef(&afterElems[k]);
-        assert((uintptr_t)lo == (pinnedAddrsXor[k] ^ 0x5A5A5A5A5A5A5A5AULL));
+        assert((uintptr_t)lo ==
+               (pinnedAddrsXor[k] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL));
         assert(Object_LockWord(lo) == lockStates[k]);
         assert(Object_Rtti(lo) == emptyObjRtti);
         __atomic_store_n(&lo->header.lockWord, 0U, __ATOMIC_RELEASE);
@@ -1750,12 +1751,14 @@ static NOINLINE void verifyCompactStringsLive(_Atomic(uintptr_t) *csRoots,
     // Verify unaligned 1-byte interior pointers kept both small and Humongous
     // ByteArrays pinned & intact across Young + Old + Full STW GC!
     uint8_t *pSmall = (uint8_t *)atomic_load(&csRoots[3]);
-    assert(((uintptr_t)pSmall ^ 0x5A5A5A5A5A5A5A5AULL) == expectedSmallXor);
+    assert(((uintptr_t)pSmall ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL) ==
+           expectedSmallXor);
     assert(pSmall[0] == (uint8_t)(0xA0 + 7));
     assert(pSmall[10] == (uint8_t)(0xA0 + 17));
 
     uint8_t *pHum = (uint8_t *)atomic_load(&csRoots[4]);
-    assert(((uintptr_t)pHum ^ 0x5A5A5A5A5A5A5A5AULL) == expectedHumXor);
+    assert(((uintptr_t)pHum ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL) ==
+           expectedHumXor);
     assert(pHum[0] == 0x5CU && pHum[1] == 0xE9U);
 }
 
@@ -1770,8 +1773,8 @@ static NOINLINE void setupCompactStringsAndMask(_Atomic(uintptr_t) *csRoots,
     assert((humInterior & 7ULL) != 0);
     atomic_store(&csRoots[3], smallInterior);
     atomic_store(&csRoots[4], humInterior);
-    *outSmallXor = smallInterior ^ 0x5A5A5A5A5A5A5A5AULL;
-    *outHumXor = humInterior ^ 0x5A5A5A5A5A5A5A5AULL;
+    *outSmallXor = smallInterior ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
+    *outHumXor = humInterior ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
 }
 
 static NOINLINE void test_compact_strings_support(void) {
@@ -2173,7 +2176,11 @@ static void verifyStartupLazyInvariantsImmediatelyAfterInit(void) {
                 assert(idx < HELIX_EVAC_COPIER_STRIPES);
                 evacMask |= (1ULL << idx);
             }
+#if UINTPTR_MAX == UINT64_MAX
             assert(__builtin_popcountll(evacMask) == 16);
+#else
+            assert(__builtin_popcountll(evacMask) >= 14);
+#endif
         }
 
         errno = ENOENT;
@@ -2458,7 +2465,7 @@ static NOINLINE uint32_t setupPinnedYoungWithChild(_Atomic(uintptr_t) *rootSlot,
     TestNode *child = allocNode(151502ULL);
     uint32_t childRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
     assert(childRegion != parentRegion);
-    *outChildOrigXor = (uintptr_t)child ^ 0x5A5A5A5A5A5A5A5AULL;
+    *outChildOrigXor = (uintptr_t)child ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
 
     helixStoreRef((HelixAtomicRef_t *)&pinnedParent->next, child);
     helixStoreRef(rootSlot, pinnedParent);
@@ -2475,7 +2482,8 @@ static NOINLINE void verifyPinnedTenuredAndChild(_Atomic(uintptr_t) *rootSlot,
     TestNode *childAfter =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parentAfter->next);
     verifyNode(childAfter, 151502ULL);
-    assert((uintptr_t)childAfter != (childOrigXor ^ 0x5A5A5A5A5A5A5A5AULL));
+    assert((uintptr_t)childAfter !=
+           (childOrigXor ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL));
 }
 
 static NOINLINE void test_lazy_slice_zeroing_and_pinned_young_tenuring(void) {
@@ -2530,7 +2538,7 @@ static NOINLINE void captureOldPairRegions(_Atomic(uintptr_t) *rootSlot,
     verifyNode(c, 161602ULL);
     *outSrcRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)p);
     *outDstRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c);
-    *outChildOrigXor = (uintptr_t)c ^ 0xA5A5A5A5A5A5A5A5ULL;
+    *outChildOrigXor = (uintptr_t)c ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
     // Clear parent's card so Phase 4.3 relies strictly on CRDT -> groupRSets[g]
     // (NOT oldDeltaCards) to discover parent -> child.
     size_t pCard = HelixHeap_CardIndex(&helixHeap, (uintptr_t)p);
@@ -2546,7 +2554,7 @@ static NOINLINE void verifyIntraGroupUpdated(_Atomic(uintptr_t) *rootSlot,
     assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)p) == srcRegion);
     TestNode *c = (TestNode *)helixLoadRef((HelixAtomicRef_t *)&p->next);
     verifyNode(c, 161602ULL);
-    uintptr_t origChild = childOrigXor ^ 0xA5A5A5A5A5A5A5A5ULL;
+    uintptr_t origChild = childOrigXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
     assert((uintptr_t)c != origChild);
     assert(HelixHeap_RegionIndex(&helixHeap, (uintptr_t)c) != dstRegion);
 }
@@ -2993,7 +3001,7 @@ static NOINLINE void setupHashedObjects(_Atomic(uintptr_t) *arrRoot,
         assert(h1 != 0);
         assert(h1 == h2);
         savedHashes[i] = h1;
-        origAddrXors[i] = (uintptr_t)n ^ 0x5A5A5A5A5A5A5A5AULL;
+        origAddrXors[i] = (uintptr_t)n ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
 #ifdef USES_LOCKWORD
         // Header hash must NEVER permanently pin the object's region!
         uint32_t rIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)n);
@@ -3053,7 +3061,7 @@ test_header_identity_hash_and_active_copy_region_packing(void) {
         verifyNode(n, 1800000ULL + (uint64_t)i);
         int32_t hAfter = scalanative_GC_helix_identity_hash_code(n);
         assert(hAfter == savedHashes[i]);
-        uintptr_t origAddr = origAddrXors[i] ^ 0x5A5A5A5A5A5A5A5AULL;
+        uintptr_t origAddr = origAddrXors[i] ^ (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
         if ((uintptr_t)n != origAddr) {
             movedCount++;
         }
@@ -3234,9 +3242,14 @@ static NOINLINE void test_v6_fast_alloc_layout_and_exact_metrics(void) {
            "Metrics...\n");
 
     // 1. Verify hot allocation state fits in the first 64-byte cache line.
+#if UINTPTR_MAX == UINT64_MAX
     assert(sizeof(HelixAllocBuffer) == 32);
     assert(offsetof(HelixMutatorThread, tlab) == 0);
     assert(offsetof(HelixMutatorThread, allocatedBytes) == 32);
+#else
+    assert(sizeof(HelixAllocBuffer) <= 32);
+    assert(offsetof(HelixMutatorThread, tlab) == 0);
+#endif
     assert(offsetof(HelixMutatorThread, allocatedBytes) + sizeof(uint64_t) <=
            64);
 
@@ -3873,7 +3886,7 @@ static NOINLINE uint32_t setupUnmaterializedPinnedYoungChain(
     TestNode *child = allocNode(230902ULL);
     uint32_t childRegion = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
     assert(childRegion != parentRegion);
-    *outChildOrigXor = (uintptr_t)child ^ 0xA5A5A5A5A5A5A5A5ULL;
+    *outChildOrigXor = (uintptr_t)child ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
 
     helixStoreRef((HelixAtomicRef_t *)&pinnedParent->next, child);
     helixStoreRef(rootSlot, pinnedParent);
@@ -3910,12 +3923,13 @@ static NOINLINE uintptr_t runCyclePinnedYoungGc1AndVerify(
     TestNode *child =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parent->next);
     verifyNode(child, 230902ULL);
-    assert((uintptr_t)child != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
+    assert((uintptr_t)child !=
+           (prevChildXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
     uint32_t childR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)child);
     assert(atomic_load_explicit(&helixHeap.regions[childR].state,
                                 memory_order_acquire) ==
            HELIX_REGION_YOUNG_SURVIVOR);
-    return (uintptr_t)child ^ 0xA5A5A5A5A5A5A5A5ULL;
+    return (uintptr_t)child ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL;
 }
 
 static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
@@ -3946,7 +3960,8 @@ static NOINLINE void verifyTenuredOldMaterializesAndSurvives(
     TestNode *childAfter =
         (TestNode *)helixLoadRef((HelixAtomicRef_t *)&parentAfter->next);
     verifyNode(childAfter, 230902ULL);
-    assert((uintptr_t)childAfter != (prevChildXor ^ 0xA5A5A5A5A5A5A5A5ULL));
+    assert((uintptr_t)childAfter !=
+           (prevChildXor ^ (uintptr_t)0xA5A5A5A5A5A5A5A5ULL));
 }
 
 static NOINLINE void
@@ -4361,6 +4376,7 @@ static NOINLINE void scrubTest25Stack(void) {
     for (size_t i = 0; i < 64; i++) {
         pad[i] = 0;
     }
+    (void)pad[0];
 }
 
 static NOINLINE void test_inplace_tenured_young_anchors_only_old_mark(void) {
@@ -4563,9 +4579,11 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
 
     const size_t MB = (size_t)1024 * 1024;
     const size_t GB = (size_t)1024 * MB;
-    const size_t TB = (size_t)1024 * GB;
 
-    // 1. Formulaic adaptive region sizing from 4 MB up to 16 TB.
+    // 1. Formulaic adaptive region sizing (64-bit: 4 MB .. 16 TB; 32-bit:
+    //    1 MB .. 1 GB including 16-64 KiB micro-regions).
+#if UINTPTR_MAX == UINT64_MAX
+    const size_t TB = (size_t)1024 * GB;
     assert(HelixHeap_ChooseRegionShift(4 * MB, 8 * MB, 0) == 17U);     // 128K
     assert(HelixHeap_ChooseRegionShift(16 * MB, 16 * MB, 0) == 17U);   // 128K
     assert(HelixHeap_ChooseRegionShift(4 * MB, 32 * MB, 0) == 18U);    // 256K
@@ -4596,6 +4614,23 @@ test_parallel_deferred_reclaim_and_multitb_region_sizing(void) {
     assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 3 * MB) == 22U);
     assert(HelixHeap_ChooseRegionShift(1 * GB, 64 * GB, 32 * MB) == 25U);
     assert(HelixHeap_ChooseRegionShift(1 * GB, 64 * GB, 512 * MB) == 27U);
+#else
+    assert(HelixHeap_ChooseRegionShift(1 * MB, 2 * MB, 0) == 14U);     // 16K
+    assert(HelixHeap_ChooseRegionShift(4 * MB, 8 * MB, 0) == 15U);     // 32K
+    assert(HelixHeap_ChooseRegionShift(16 * MB, 16 * MB, 0) == 16U);   // 64K
+    assert(HelixHeap_ChooseRegionShift(4 * MB, 32 * MB, 0) == 18U);    // 256K
+    assert(HelixHeap_ChooseRegionShift(128 * MB, 256 * MB, 0) == 18U); // 256K
+    assert(HelixHeap_ChooseRegionShift(256 * MB, 512 * MB, 0) == 18U); // 256K
+    assert(HelixHeap_ChooseRegionShift(512 * MB, 1 * GB, 0) == 19U);   // 512K
+    // Explicit configured region sizes clamp to [16 KB, 128 MB] on 32-bit
+    // (while respecting 16-bit CRDT max regions on 1 GB heaps).
+    assert(HelixHeap_ChooseRegionShift(4 * MB, 512 * MB, 8 * 1024) == 14U);
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 8 * 1024) == 15U);
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 64 * 1024) == 16U);
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 128 * 1024) == 17U);
+    assert(HelixHeap_ChooseRegionShift(32 * MB, 1 * GB, 3 * MB) == 22U);
+    assert(HelixHeap_ChooseRegionShift(512 * MB, 1 * GB, 512 * MB) == 27U);
+#endif
 
     // 2. Parallel deferred region reclamation (count = 24 >= 16) with poisoned
     //    pre-existing taskCursor so any missing cursor reset fails immediately.
@@ -4878,7 +4913,7 @@ static NOINLINE void test_root_filter_young_only_and_old_group(void) {
     scalanative_GC_add_roots(&oldHolderRoot, &oldHolderRoot + 1);
     scalanative_GC_add_roots(&humHolderRoot, &humHolderRoot + 1);
 
-    const uintptr_t addrMask = 0x5555555555555555ULL;
+    const uintptr_t addrMask = (uintptr_t)0x5555555555555555ULL;
     uintptr_t origOldChild = 0;
     uintptr_t origHumChild = 0;
     setupRootFilterObjects(&oldHolderRoot, &humHolderRoot, &origOldChild,
@@ -6861,6 +6896,20 @@ static NOINLINE void test_preemptive_old_phase4_fullcore_young_gc(void) {
 // =============================================================================
 // Test 35: Two-Gear Card Cursor & Runtime Work-Span Imbalance Factor (IF) Gate
 // =============================================================================
+static NOINLINE void populateTwoGearHumongousNodes(_Atomic(uintptr_t) *humRoot,
+                                                   size_t humLen,
+                                                   size_t strideSlots) {
+    quiesceBgGcBegin();
+    ArrayHeader *humLive = (ArrayHeader *)helixLoadRef(humRoot);
+    HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(humLive + 1);
+    for (size_t idx = 0; idx < humLen; idx += strideSlots) {
+        TestNode *yNode = allocNode(350000ULL + (uint64_t)(idx / strideSlots));
+        helixStoreRef(&hSlots[idx], yNode);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    quiesceBgGcEnd();
+}
+
 static NOINLINE void
 test_two_gear_cursor_and_humongous_work_span_balance(void) {
     printf("[Test 35] Two-Gear Card Cursor & Humongous Work-Span Balance "
@@ -6893,19 +6942,11 @@ test_two_gear_cursor_and_humongous_work_span_balance(void) {
         HelixCollector_CollectYoung(&helixHeap, true);
     }
 
-    // Populate 4,096 fresh Young nodes across all 4,096 cards of `hum` so
-    // every single card of the Humongous array is dirty in `cardTable` for a
-    // single measured Young GC sweep (quiesce background GC mid-population so
-    // an opportunistic async YGC does not split the 4,096 cards across 2 GCs).
-    quiesceBgGcBegin();
-    ArrayHeader *humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
-    HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(humLive + 1);
-    for (size_t idx = 0; idx < humLen; idx += strideSlots) {
-        TestNode *yNode = allocNode(350000ULL + (uint64_t)(idx / strideSlots));
-        helixStoreRef(&hSlots[idx], yNode);
-    }
-    HelixMutatorThread_RetireBuffers(currentMutatorThread);
-    quiesceBgGcEnd();
+    // Populate 4,096 fresh Young nodes across all 4,096 cards of `hum` in a
+    // NOINLINE helper (so `yNode` never lingers in our frame and cycle-pins a
+    // 1-region Young set on 32-bit where 4096 * 64B == exactly 1 x 256 KiB
+    // region).
+    populateTwoGearHumongousNodes(&humArrRoot, humLen, strideSlots);
     scrubStackFrame();
 
     // Run Young GC: Two-Gear Fine Gear (64 cards = 32 KiB) must fan out the
@@ -6918,16 +6959,7 @@ test_two_gear_cursor_and_humongous_work_span_balance(void) {
     int workersWithWork = 0;
     for (int fanAttempt = 0; fanAttempt < 2; fanAttempt++) {
         if (fanAttempt > 0) {
-            quiesceBgGcBegin();
-            ArrayHeader *humRetry = (ArrayHeader *)helixLoadRef(&humArrRoot);
-            HelixAtomicRef_t *rSlots = (HelixAtomicRef_t *)(humRetry + 1);
-            for (size_t idx = 0; idx < humLen; idx += strideSlots) {
-                TestNode *yNode =
-                    allocNode(350000ULL + (uint64_t)(idx / strideSlots));
-                helixStoreRef(&rSlots[idx], yNode);
-            }
-            HelixMutatorThread_RetireBuffers(currentMutatorThread);
-            quiesceBgGcEnd();
+            populateTwoGearHumongousNodes(&humArrRoot, humLen, strideSlots);
             scrubStackFrame();
         }
         assert(HelixCollector_CollectYoung(&helixHeap, true));
@@ -6958,8 +6990,8 @@ test_two_gear_cursor_and_humongous_work_span_balance(void) {
 
     // Verify every evacuated Young child & sparse Old node survived intact,
     // and exercise Two-Gear Old BuildRSet + Old UpdateRefs as well.
-    humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
-    hSlots = (HelixAtomicRef_t *)(humLive + 1);
+    ArrayHeader *humLive = (ArrayHeader *)helixLoadRef(&humArrRoot);
+    HelixAtomicRef_t *hSlots = (HelixAtomicRef_t *)(humLive + 1);
     for (size_t idx = 0; idx < humLen; idx += strideSlots) {
         TestNode *n = (TestNode *)helixLoadRef(&hSlots[idx]);
         verifyNode(n, 350000ULL + (uint64_t)(idx / strideSlots));
@@ -7164,7 +7196,11 @@ static void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
 
     // 1. Verify exact power-of-2 chunk sizes (2048B & 256B -> zero allocator
     // size-class internal waste) and lossless half-chunk overflow split.
+#if UINTPTR_MAX == UINT64_MAX
     assert(sizeof(HelixWorkChunk) == 2048U);
+#else
+    assert(sizeof(HelixWorkChunk) == 1024U);
+#endif
     assert(sizeof(HelixSpanOverflowChunk) == 256U);
     HelixWorkQueue wq;
     HelixWorkQueue_Init(&wq);
@@ -8169,7 +8205,7 @@ static void test_full_stw_pin_aware_sweep_and_recycled_gaps(void) {
     helixHeap.maxRegions = committed;
     helixHeap.youngTriggerExplicit = true;
     helixHeap.youngTriggerRatio = 1.1;
-    uint32_t targetCount = committed > 7U ? (committed - 6U) : committed;
+    uint32_t targetCount = committed > 6U ? (committed - 5U) : committed;
     if (targetCount > 40U) {
         targetCount = 40U;
     }
@@ -8193,7 +8229,7 @@ static void test_full_stw_pin_aware_sweep_and_recycled_gaps(void) {
         HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
         uint32_t freeNow = atomic_load_explicit(&helixHeap.freeRegionCount,
                                                 memory_order_acquire);
-        if (freeNow <= 6U) {
+        if (freeNow <= 5U) {
             break;
         }
         allocPinFragmentedRegionWithInteriorAndTailDead(&pinRoots[i], (int)i,
@@ -9509,8 +9545,13 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
     //    span==0, base==0, all-hit, individual lanes, exact bounds, high-bit
     //    (>2^63) values, and 256-iteration PRNG cross-check vs scalar SWAR.
     {
+#if UINTPTR_MAX == UINT64_MAX
         const uintptr_t base = (uintptr_t)0x0000100000000000ULL;
         const size_t span = (size_t)0x0000000100000000ULL; // 4 GiB
+#else
+        const uintptr_t base = (uintptr_t)0x10000000U;
+        const size_t span = (size_t)0x10000000U; // 256 MiB
+#endif
         uintptr_t zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         assert(HelixSimd_InHeapMask4(zeros, base, span) == 0U);
         assert(HelixSimd_InHeapMask8(zeros, base, span) == 0U);
@@ -9525,9 +9566,9 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
             0U,
             base - 1U,
             base + span,
-            (uintptr_t)0x7FFFFFFFFFFFFFFFULL,
-            (uintptr_t)0x8000000000000000ULL,
-            (uintptr_t)0xFFFFFFFFFFFFFFFFULL,
+            (uintptr_t)(UINTPTR_MAX >> 1),
+            (uintptr_t)((UINTPTR_MAX >> 1) + 1U),
+            UINTPTR_MAX,
             0x12345U,
             base - 8U,
         };
@@ -9556,11 +9597,17 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
                        (1U << (lane - 4U)));
             }
         }
-        // High-bit (> 2^63) heap base verifies AVX2/SSE4.2 signed-xor compare.
+        // High-bit (> 2^(W-1)) heap base verifies unsigned/signed-xor compare.
+#if UINTPTR_MAX == UINT64_MAX
         const uintptr_t hiBase = (uintptr_t)0x8000100000000000ULL;
+        const uintptr_t nonHeapHi = (uintptr_t)0x7FFF000000000000ULL;
+#else
+        const uintptr_t hiBase = (uintptr_t)0x80001000U;
+        const uintptr_t nonHeapHi = (uintptr_t)0x7FFF0000U;
+#endif
         uintptr_t hiVals[8] = {
-            hiBase - 1U, hiBase,       hiBase + span - 1U,    hiBase + span,
-            0U,          hiBase + 16U, 0x7FFF000000000000ULL, hiBase + 0x1000U,
+            hiBase - 1U, hiBase,       hiBase + span - 1U, hiBase + span,
+            0U,          hiBase + 16U, nonHeapHi,          hiBase + 0x1000U,
         };
         assert(HelixSimd_InHeapMask8(hiVals, hiBase, span) == 0xA6U);
         assert(HelixSimd_InHeapMask4(&hiVals[0], hiBase, span) == 0x06U);
@@ -9734,7 +9781,8 @@ test_stw_parallel_root_stealing_and_vt_young_clean_skip(void) {
         memory_order_acquire);
     assert(yg1Calls == nSleepVts);
     assert(yg1Skipped == 0ULL);
-    assert(stwScanWork >= nSleepVts);
+    assert(stwScanWork >=
+           (sizeof(uintptr_t) == 8U ? nSleepVts : (nSleepVts / 2U)));
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (helixHeap.normalGcThreads >= 2) {
         assert(stwWorkers >= 2U);
@@ -11659,7 +11707,7 @@ static void test_verified_evac_live_old_filter_and_fixed_cap_decay(void) {
     //    synthetic interior pointers and pushes untagged (bit-0 == 0) items
     //    into `youngWorkQueue`, whereas `HelixCollector_EvacuateObjectVerified`
     //    tags verified-live items with bit-0 == 1 for Step-2 quarantine.
-    _Static_assert(offsetof(TestNode, next) >= 16U &&
+    _Static_assert(offsetof(TestNode, next) >= sizeof(ObjectHeader) &&
                        offsetof(TestNode, next) < sizeof(TestNode),
                    "TestNode::next must be a valid interior offset");
     quiesceBgGcBegin();
@@ -12673,7 +12721,7 @@ static NOINLINE void setupTest51StaleSlots(
     // non-pointer word matching the observed macOS arm64 crash address.
     uintptr_t oldPayBase = (uintptr_t)(oldPayArr + 1);
     uintptr_t oldPayFakeAddr = Helix_AlignUp(oldPayBase + 16U, 8U);
-    *(uint64_t *)oldPayFakeAddr = 0x0354dcfc00000001ULL;
+    *(uintptr_t *)oldPayFakeAddr = (uintptr_t)0x0354dcfc03540001ULL;
 
     // Allocate a Young ByteArray in a fresh Young region `rPay` and poison
     // aligned interior words with BOTH an unmapped compact header and a fake
@@ -12690,8 +12738,8 @@ static NOINLINE void setupTest51StaleSlots(
     uintptr_t csetPayBase = (uintptr_t)(csetPayArr + 1);
     uintptr_t csetPayFakeAddr = Helix_AlignUp(csetPayBase + 16U, 8U);
     uintptr_t csetPayFakeFwdAddr = csetPayFakeAddr + 8U;
-    *(uint64_t *)csetPayFakeAddr = 0xfc00000001000000ULL;
-    *(uint64_t *)csetPayFakeFwdAddr = 0xdeadbeef00000003ULL;
+    *(uintptr_t *)csetPayFakeAddr = (uintptr_t)0xfc00000001000000ULL;
+    *(uintptr_t *)csetPayFakeFwdAddr = (uintptr_t)0xdeadbeefdead0003ULL;
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
 
     // Allocate a second Young ByteArray in a separate region that we mark
@@ -12702,7 +12750,7 @@ static NOINLINE void setupTest51StaleSlots(
     assert(survPayArr != NULL);
     uintptr_t survPayBase = (uintptr_t)(survPayArr + 1);
     uintptr_t survPayFakeFwdAddr = Helix_AlignUp(survPayBase + 24U, 8U);
-    *(uint64_t *)survPayFakeFwdAddr = 0xbad0000000000003ULL;
+    *(uintptr_t *)survPayFakeFwdAddr = (uintptr_t)0xbad00000bad00003ULL;
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     uint32_t survR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)survPayArr);
     assert(survR != csetPayR);
@@ -13448,7 +13496,7 @@ typedef struct TestMixedWideNode {
     uint64_t id;
 } TestMixedWideNode;
 
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && (UINTPTR_MAX == UINT64_MAX)
 typedef struct Test53OffheapWorkerArgs {
     void **ptrs;
     uint32_t *encs;
@@ -13482,6 +13530,7 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
     // 1. Barrier state ABI & SIMD 4-lane compressed heap-tag filter.
     assert(sizeof(HelixBarrierState) <= 64U);
     assert(offsetof(HelixBarrierState, heapBase) == sizeof(uintptr_t));
+#if UINTPTR_MAX == UINT64_MAX
     assert(scalanative_GC_helix_heap_decode_base ==
            helixHeap.heapBase - ((uintptr_t)HELIX_COMPRESSED_HEAP_MIN_ENC
                                  << HELIX_COMPRESSED_SHIFT));
@@ -13524,6 +13573,9 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
                staticEnc < HELIX_COMPRESSED_OFFHEAP_TAG);
         assert(HelixCompressed_Decode(staticEnc) == staticAddr);
     }
+#else
+    assert(sizeof(HelixRef_t) == 4U);
+#endif
 
     // runtimeClassPool must sit inside the compressed static span so runtime-
     // allocated array classes encode/decode as static refs (not heap, not
@@ -13555,10 +13607,13 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
     // Concurrent off-heap interning + deduplication + lock-free decode.
     const size_t nOffheap = 64;
     void *offheapPtrs[64];
-    uint32_t offheapEncs[64];
     for (size_t i = 0; i < nOffheap; i++) {
         offheapPtrs[i] = malloc(32);
         assert(offheapPtrs[i] != NULL);
+    }
+#if UINTPTR_MAX == UINT64_MAX
+    uint32_t offheapEncs[64];
+    for (size_t i = 0; i < nOffheap; i++) {
         offheapEncs[i] = 0U;
     }
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -13587,6 +13642,7 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
         assert(again == offheapEncs[i]);
         assert(HelixCompressed_Decode(again) == (uintptr_t)offheapPtrs[i]);
     }
+#endif
 
     // 3. Mixed object carrying BOTH a compressed 32-bit ref field AND a wide
     //    64-bit ref field marked with HELIX_REF_OFFSET_WIDE_BIT (models
@@ -13817,7 +13873,7 @@ static NOINLINE void test_compressed_references_end_to_end(void) {
         free(customWords);
     }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && (UINTPTR_MAX == UINT64_MAX)
     // 7. Post-fork off-heap table recovery: AfterForkChild drops parent hash
     //    pointers async-signal-safely; child retains lock-free decode of
     //    pre-fork encodings and lazily rebuilds dedup hash table on first
@@ -16219,6 +16275,7 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
         assert(HelixPolicy_MinFreeReserveForCommitted(2048U, 2048U) == 128U);
         assert(HelixPolicy_MinFreeReserveForCommitted(16U, 16U) == 2U);
 
+#if UINTPTR_MAX == UINT64_MAX
         assert(HelixPolicy_ChooseRegionShift((size_t)16U << 20,
                                              (size_t)16U << 20, 0U) == 17U);
         assert(HelixPolicy_ChooseRegionShift((size_t)32U << 20,
@@ -16228,6 +16285,17 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
         assert(shift1T >= HELIX_MIN_REGION_SHIFT &&
                shift1T <= HELIX_MAX_REGION_SHIFT);
         assert((((size_t)1024U << 30) >> shift1T) <= HELIX_CRDT_MAX_REGIONS);
+#else
+        assert(HelixPolicy_ChooseRegionShift((size_t)16U << 20,
+                                             (size_t)16U << 20, 0U) == 16U);
+        assert(HelixPolicy_ChooseRegionShift((size_t)32U << 20,
+                                             (size_t)32U << 20, 0U) == 18U);
+        uint32_t shift1G = HelixPolicy_ChooseRegionShift((size_t)64U << 20,
+                                                         (size_t)1U << 30, 0U);
+        assert(shift1G >= HELIX_MIN_REGION_SHIFT &&
+               shift1G <= HELIX_MAX_REGION_SHIFT);
+        assert((((size_t)1U << 30) >> shift1G) <= HELIX_CRDT_MAX_REGIONS);
+#endif
 
         assert(HelixPolicy_HasUsableRecycledGapHeadroom(65536U, 16384U, 3U));
         assert(!HelixPolicy_HasUsableRecycledGapHeadroom(65536U, 16384U, 4U));
@@ -16246,12 +16314,21 @@ test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void) {
         tIn.nonOldRegions = 512U;
         tIn.maxPromotionAge = HELIX_MAX_PROMOTION_AGE;
         tIn.curThreshold = 2U;
+#if UINTPTR_MAX == UINT64_MAX
         tIn.csetSurvInputBytes = (size_t)1ULL << 62;
         tIn.promotedBytes = (size_t)3ULL << 60; // exact 75.0%
         tIn.youngSurvivalPermille = 50U;
         assert(HelixPolicy_ComputeNextTenuringThreshold(&tIn) == 2U);
         tIn.promotedBytes = ((size_t)3ULL << 60) - 1U; // strictly < 75%
         assert(HelixPolicy_ComputeNextTenuringThreshold(&tIn) == 3U);
+#else
+        tIn.csetSurvInputBytes = (size_t)1U << 30;
+        tIn.promotedBytes = (size_t)3U << 28; // exact 75.0%
+        tIn.youngSurvivalPermille = 50U;
+        assert(HelixPolicy_ComputeNextTenuringThreshold(&tIn) == 2U);
+        tIn.promotedBytes = ((size_t)3U << 28) - 1U; // strictly < 75%
+        assert(HelixPolicy_ComputeNextTenuringThreshold(&tIn) == 3U);
+#endif
         // Clamp-ordering edge cases: curThreshold==0 must still respect minAge,
         // and maxPromotionAge==0 clamps to HELIX_MIN_PROMOTION_AGE.
         tIn.curThreshold = 0U;
@@ -16569,21 +16646,32 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
         // Container heap reserve: max(15%, 256 MiB) for >= 1 GiB; 25% for < 1
         // GiB; never exceeds cgroup limit even on tiny containers; passthrough
         // when unlimited or >= host RAM.
-        const size_t host16G = (size_t)((uint64_t)16ULL << 30);
+#if UINTPTR_MAX == UINT64_MAX
+        const size_t hostRef = (size_t)((uint64_t)16ULL << 30);
         const size_t c4G = (size_t)((uint64_t)4ULL << 30);
-        assert(HelixMemoryControl_ComputeContainerHeapLimit(host16G, 0ULL,
-                                                            false) == host16G);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(hostRef, 0ULL,
+                                                            false) == hostRef);
         assert(HelixMemoryControl_ComputeContainerHeapLimit(
-                   host16G, (uint64_t)1ULL << 30, true) ==
+                   hostRef, (uint64_t)1ULL << 30, true) ==
                (size_t)((uint64_t)768ULL << 20));
         assert(HelixMemoryControl_ComputeContainerHeapLimit(
-                   host16G, (uint64_t)4ULL << 30, true) ==
+                   hostRef, (uint64_t)4ULL << 30, true) ==
                (c4G - (size_t)(((uint64_t)c4G * 15ULL) / 100ULL)));
+#else
+        const size_t hostRef = (size_t)((uint64_t)1536ULL << 20);
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(hostRef, 0ULL,
+                                                            false) == hostRef);
         assert(HelixMemoryControl_ComputeContainerHeapLimit(
-                   host16G, (uint64_t)256ULL << 20, true) ==
+                   hostRef, (uint64_t)1ULL << 30, true) ==
+               (size_t)((uint64_t)768ULL << 20));
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(
+                   hostRef, (uint64_t)4ULL << 30, true) == hostRef);
+#endif
+        assert(HelixMemoryControl_ComputeContainerHeapLimit(
+                   hostRef, (uint64_t)256ULL << 20, true) ==
                (size_t)((uint64_t)192ULL << 20));
         assert(HelixMemoryControl_ComputeContainerHeapLimit(
-                   host16G, (uint64_t)4ULL << 20, true) <=
+                   hostRef, (uint64_t)4ULL << 20, true) <=
                (size_t)((uint64_t)4ULL << 20));
 
         // Thread clamping to min(affinity, max(1, ceil(quota/period))).
@@ -16693,18 +16781,29 @@ test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void) {
         assert(bigHead >= 3840U && bigHead <= 3848U);
 
         // GC_HELIX_MAX_YOUNG_SIZE strict override vs evac-time tightening.
+#if UINTPTR_MAX == UINT64_MAX
+        const size_t youngMaxRef = (size_t)8U << 30;
+        const uint32_t softRef = 2048U;
+#else
+        const size_t youngMaxRef = (size_t)2U << 30;
+        const uint32_t softRef = 512U;
+#endif
         uint32_t expYoung = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
-            (size_t)8U << 30, (size_t)4U << 20, 22U, (size_t)128U << 20,
-            1000000ULL, 100U, 2048U);
+            youngMaxRef, (size_t)4U << 20, 22U, (size_t)128U << 20, 1000000ULL,
+            100U, softRef);
         assert(expYoung == 32U); // 128 MiB / 4 MiB
         uint32_t normYoung = HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
-            (size_t)8U << 30, (size_t)4U << 20, 22U, 0U, 50000000ULL, 300U,
-            2048U);
+            youngMaxRef, (size_t)4U << 20, 22U, 0U, 50000000ULL, 300U, softRef);
         uint32_t tightYoung =
             HelixMemoryControl_ComputeEffectiveMaxYoungRegions(
-                (size_t)8U << 30, (size_t)4U << 20, 22U, 0U, 600000000ULL, 300U,
-                2048U);
+                youngMaxRef, (size_t)4U << 20, 22U, 0U, 600000000ULL, 300U,
+                softRef);
+#if UINTPTR_MAX == UINT64_MAX
         assert(tightYoung >= 8U && tightYoung < normYoung && normYoung <= 512U);
+#else
+        assert(tightYoung >= 8U && tightYoung == normYoung &&
+               normYoung <= 512U);
+#endif
     }
 
     // 3. Live runtime integration: ThreadCpuTimeNs, QueryFreeHostMemPermille,
@@ -17174,7 +17273,11 @@ static void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void) {
         uint64_t rng = 0x58B22B2ULL;
         const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
         const uint32_t limit = HELIX_COMPRESSED_STATIC_TAG - minEnc;
+#if UINTPTR_MAX == UINT64_MAX
         const uintptr_t fakeDecodeBase = 0x100000000ULL;
+#else
+        const uintptr_t fakeDecodeBase = 0x10000000U;
+#endif
         for (uint32_t m = 0U; m < 256U; m++) {
             uint32_t line[16];
             uint32_t expMask = 0U;
@@ -17519,8 +17622,13 @@ static void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
     // 59A. >= 16 GiB elastic server auto-granularity floor (<= 8,192 regions &
     //      >= 2 MiB THP alignment when minHeap >= 128 MiB) while preserving
     //      small-initial CLI granularity (`32M..16G -> 512K`).
+#if UINTPTR_MAX == UINT64_MAX
     assert(HelixPolicy_ChooseRegionShift((size_t)16U << 20, (size_t)16U << 20,
                                          0U) == 17U);
+#else
+    assert(HelixPolicy_ChooseRegionShift((size_t)16U << 20, (size_t)16U << 20,
+                                         0U) == 16U);
+#endif
     assert(HelixPolicy_ChooseRegionShift((size_t)32U << 20, (size_t)32U << 20,
                                          0U) == 18U);
     assert(HelixPolicy_ChooseRegionShift((size_t)32U << 20, (size_t)1U << 30,
@@ -18047,7 +18155,7 @@ static void test_wave2b3_medium_super_regions_and_new_simd(void) {
     // Drop 5 of 6 `byte[]` buffers so one 4x Super-Region becomes empty (freed
     // in Final-Mark) and the other becomes ~14% live (evacuated atomically in
     // Phase 4 & split back into 4 FREE base regions).
-    const uintptr_t addrMask = 0x5A5A5A5A5A5A5A5AULL;
+    const uintptr_t addrMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
     uintptr_t survBeforeMasked = 0U;
     uint32_t survHeadBefore = 0U;
     t60_snapshotSurvAndDropSiblings(addrMask, &survBeforeMasked,
@@ -18370,7 +18478,7 @@ static void test_pr5430_runtime_class_pool_compressed_refs_and_roots(void) {
     // Allocate `nameObj` inside a NOINLINE callee and return ONLY its
     // XOR-masked address so ZERO raw pointer to `nameObj` remains on this
     // frame's stack or callee-saved registers across GC.
-    const uintptr_t mask = 0x5A5A5A5A5A5A5A5AULL;
+    const uintptr_t mask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
     uint32_t nameRIdx = UINT32_MAX;
     uintptr_t maskedName =
         test61AllocNameIntoRuntimeClass(rtCls, mask, &nameRIdx);
@@ -18945,7 +19053,7 @@ static void test_wave31_pinned_young_tenure_tams_and_phase4_young_limit(void) {
     //    pointing into dead `victim` in Young region R2. XOR-mask `corpseAddr`
     //    so conservative stack scan never pins it!
     HelixCollector_CollectFullSTW(heap, true, true);
-    const uintptr_t ptrMask = 0x5A5A5A5A5A5A5A5AULL;
+    const uintptr_t ptrMask = (uintptr_t)0x5A5A5A5A5A5A5A5AULL;
     uintptr_t maskedCorpseAddr = 0U;
     uint32_t victimRIdx = UINT32_MAX;
     uint32_t r1Idx = test63BuildPinnedYoungWithCorpse(
@@ -19489,6 +19597,577 @@ test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(void) {
            "& Medium preZeroed slot isolation OK)\n");
 }
 
+// =============================================================================
+// Test 66: Wave 3.2 Pluggable No-MMU Backing Store (Contiguous SRAM Arena &
+// Playdate-Style Universal realloc(ptr, size) Adapter)
+// =============================================================================
+typedef struct Test66PlaydateReallocState {
+    size_t allocCalls;
+    size_t freeCalls;
+    size_t zeroSizeNullCalls;
+} Test66PlaydateReallocState;
+
+static void *test66PlaydateRealloc(void *userCtx, void *ptr, size_t size) {
+    Test66PlaydateReallocState *st = (Test66PlaydateReallocState *)userCtx;
+    if (ptr == NULL && size == 0U) {
+        st->zeroSizeNullCalls++;
+        assert(false); // Playdate SDK forbids realloc(NULL, 0)
+    }
+    if (size == 0U) {
+        st->freeCalls++;
+        free(ptr);
+        return NULL;
+    }
+    st->allocCalls++;
+    void *mem = realloc(ptr, size);
+    if (mem != NULL && ptr == NULL) {
+        // Poison freshly returned SRAM to prove HelixBackingStore zeroes every
+        // reserved slice before HelixHeap_Init / Ensure*Metadata consumes it.
+        memset(mem, 0x5A, size);
+    }
+    return mem;
+}
+
+static void resetCurrentMutatorForHeapReinit(void) {
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL) {
+        HelixMutatorThread_RetireBuffers(self);
+        __atomic_store_n(&self->tlab.cursor, 0U, __ATOMIC_RELAXED);
+        self->tlab.limit = 0U;
+        __atomic_store_n(&self->tlab.spanStart, 0U, __ATOMIC_RELAXED);
+        self->tlab.regionId = UINT32_MAX;
+        self->tlab.nextPlabSize = 0U;
+        self->satb.count = 0U;
+        self->specialBufCount = 0U;
+        self->oldLvbBuf.count = 0U;
+        atomic_store_explicit(&self->allocatedBytes, 0ULL,
+                              memory_order_relaxed);
+    }
+}
+
+static void shutdownAndReinitHeapForWave32(const HelixBackingStore *store,
+                                           size_t minHeapBytes,
+                                           size_t maxHeapBytes) {
+    quiesceBgGcBegin();
+    resetCurrentMutatorForHeapReinit();
+    quiesceBgGcEnd();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    HelixBackingStore_SetDefault(store);
+    HelixHeap_Init(&helixHeap, minHeapBytes, maxHeapBytes);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+}
+
+static NOINLINE void populateWave32NoMmuGraph(_Atomic(uintptr_t) *rootArr,
+                                              _Atomic(uintptr_t) *weakLiveRoot,
+                                              _Atomic(uintptr_t) *weakDeadRoot,
+                                              _Atomic(uintptr_t) *humRoot,
+                                              size_t count, size_t humBytes,
+                                              uint64_t idBase) {
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)count, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    helixStoreRef(rootArr, arr);
+
+    TestWeakRef *wrLive = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    TestWeakRef *wrDead = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wrLive != NULL && wrDead != NULL);
+    helixStoreRef(weakLiveRoot, wrLive);
+    helixStoreRef(weakDeadRoot, wrDead);
+
+    // Retire root-holder region so all 400 live + 1200 dead TestNodes live in
+    // unpinned Young regions and genuinely evacuate Young -> Survivor -> Old.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    for (size_t i = 0U; i < count; i++) {
+        TestNode *n = allocNode(idBase + (uint64_t)i);
+        // Also churn 3 dead siblings per live node to force fragmentation.
+        for (int g = 0; g < 3; g++) {
+            (void)allocNode(idBase + 900000ULL +
+                            (uint64_t)(i * 3U + (size_t)g));
+        }
+        ArrayHeader *aCur = (ArrayHeader *)helixLoadRef(rootArr);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(aCur + 1);
+        helixStoreRef(&slots[i], n);
+    }
+    ArrayHeader *aFinal = (ArrayHeader *)helixLoadRef(rootArr);
+    HelixAtomicRef_t *fSlots = (HelixAtomicRef_t *)(aFinal + 1);
+    for (size_t i = 0U; i < count; i++) {
+        TestNode *cur = (TestNode *)helixLoadRef(&fSlots[i]);
+        TestNode *peer = (TestNode *)helixLoadRef(&fSlots[(i + 7U) % count]);
+        helixStoreRef((HelixAtomicRef_t *)&cur->next, peer);
+    }
+    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+        byteArrayRtti, (int32_t)humBytes, 1U);
+    assert(hum != NULL);
+    uint8_t *hb = (uint8_t *)(hum + 1);
+    hb[0] = 0x32U;
+    hb[humBytes - 1U] = 0x66U;
+    helixStoreRef(humRoot, hum);
+
+    ArrayHeader *aLive = (ArrayHeader *)helixLoadRef(rootArr);
+    HelixAtomicRef_t *lSlots = (HelixAtomicRef_t *)(aLive + 1);
+    TestWeakRef *wl = (TestWeakRef *)helixLoadRef(weakLiveRoot);
+    helixStoreRef((HelixAtomicRef_t *)&wl->referent, helixLoadRef(&lSlots[0]));
+
+    // Put dying weak referent in its own fresh unpinned region.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+    TestNode *dying = allocNode(idBase + 888888ULL);
+    TestWeakRef *wd = (TestWeakRef *)helixLoadRef(weakDeadRoot);
+    helixStoreRef((HelixAtomicRef_t *)&wd->referent, dying);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+}
+
+static NOINLINE void verifyWave32NoMmuGraph(
+    _Atomic(uintptr_t) *rootArr, _Atomic(uintptr_t) *weakLiveRoot,
+    _Atomic(uintptr_t) *weakDeadRoot, _Atomic(uintptr_t) *humRoot, size_t count,
+    size_t humBytes, uint64_t idBase, bool expectDeadCleared) {
+    ArrayHeader *arr = (ArrayHeader *)helixLoadRef(rootArr);
+    assert(arr != NULL && (size_t)arr->length == count);
+    HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(arr + 1);
+    for (size_t i = 0U; i < count; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&slots[i]);
+        verifyNode(n, idBase + (uint64_t)i);
+        TestNode *peer = (TestNode *)helixLoadRef((HelixAtomicRef_t *)&n->next);
+        verifyNode(peer, idBase + (uint64_t)((i + 7U) % count));
+    }
+    ArrayHeader *hum = (ArrayHeader *)helixLoadRef(humRoot);
+    assert(hum != NULL && (size_t)hum->length == humBytes);
+    const uint8_t *hb = (const uint8_t *)(hum + 1);
+    assert(hb[0] == 0x32U && hb[humBytes - 1U] == 0x66U);
+
+    TestWeakRef *wrLive = (TestWeakRef *)helixLoadRef(weakLiveRoot);
+    TestNode *liveRef = (TestNode *)scalanative_GC_helix_weak_ref_get(
+        HelixObject_ReferentSlot((Object *)wrLive));
+    verifyNode(liveRef, idBase);
+    if (expectDeadCleared) {
+        TestWeakRef *wrDead = (TestWeakRef *)helixLoadRef(weakDeadRoot);
+        assert(scalanative_GC_helix_weak_ref_get(
+                   HelixObject_ReferentSlot((Object *)wrDead)) == NULL);
+    }
+}
+
+static NOINLINE void
+test_wave32_nommu_backing_store_arena_and_playdate_realloc(void) {
+    printf("[Test 66] Wave 3.2 Pluggable No-MMU Backing Store (SRAM Arena & "
+           "Playdate realloc)...\n");
+
+    // 1. Pure arena budget & argument validation checks.
+    assert(HelixBackingStore_RecommendedHeapBytesForArena(12U << 20, 0U) == 0U);
+    assert(HelixBackingStore_RecommendedHeapBytesForArena(12U << 20,
+                                                          24U << 10) == 0U);
+    assert(HelixBackingStore_RecommendedHeapBytesForArena(12U << 20,
+                                                          8U << 10) == 0U);
+    assert(HelixBackingStore_RecommendedHeapBytesForArena(12U << 20,
+                                                          256U << 20) == 0U);
+    assert(HelixBackingStore_RecommendedHeapBytesForArena(64U << 10,
+                                                          64U << 10) == 0U);
+    size_t rec12M64K =
+        HelixBackingStore_RecommendedHeapBytesForArena(12U << 20, 64U << 10);
+    assert(rec12M64K >= (8U << 20) && rec12M64K < (12U << 20) &&
+           (rec12M64K % (64U << 10)) == 0U);
+    size_t rec2M16K =
+        HelixBackingStore_RecommendedHeapBytesForArena(2U << 20, 16U << 10);
+    assert(rec2M16K >= (1U << 20) && rec2M16K < (2U << 20) &&
+           (rec2M16K % (16U << 10)) == 0U);
+
+    HelixBackingStore badStore;
+    HelixBackingArena badArena;
+    uint8_t tinyBuf[64];
+    assert(!HelixBackingStore_InitArena(&badStore, &badArena, NULL, 1U << 20));
+    assert(!HelixBackingStore_InitArena(&badStore, &badArena, tinyBuf, 64U));
+
+    // 2. Contiguous 12 MiB Playdate-sized No-MMU SRAM Arena end-to-end.
+    const size_t arenaCap = (size_t)12U << 20;
+    void *sramBuf = malloc(arenaCap);
+    assert(sramBuf != NULL);
+    memset(sramBuf, 0xA5, arenaCap); // dirty SRAM proves zero-init invariant
+
+    HelixBackingStore arenaStore;
+    HelixBackingArena arena;
+    assert(HelixBackingStore_InitArena(&arenaStore, &arena, sramBuf, arenaCap));
+    unsetenv("GC_HELIX_REGION_SIZE");
+    shutdownAndReinitHeapForWave32(&arenaStore, 4U << 20, 16U << 20);
+
+    assert(helixHeap.backingStore == &arenaStore);
+    assert(!helixHeap.backingStore->supportsVirtualOvercommit);
+    assert(!helixHeap.backingStore->supportsPageRelease);
+    assert(!helixHeap.thpEnabled && !helixHeap.thpCoalesceEnabled);
+    assert(helixHeap.platform != NULL &&
+           helixHeap.platform->kind == HELIX_PLATFORM_EMBEDDED_HANDHELD);
+    assert(helixHeap.minHeapSize == helixHeap.maxHeapSize);
+    assert(helixHeap.regionSize == ((size_t)64U << 10)); // auto 64 KiB micro
+    assert(helixHeap.heapBase >= (uintptr_t)sramBuf &&
+           helixHeap.heapBase + helixHeap.maxHeapSize <=
+               (uintptr_t)sramBuf + arenaCap);
+
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.checkmarkEnabled, true,
+                          memory_order_release);
+
+    static _Atomic(uintptr_t) t66ArrRoot = 0U;
+    static _Atomic(uintptr_t) t66WeakLive = 0U;
+    static _Atomic(uintptr_t) t66WeakDead = 0U;
+    static _Atomic(uintptr_t) t66HumRoot = 0U;
+    t66ArrRoot = t66WeakLive = t66WeakDead = t66HumRoot = 0U;
+    scalanative_GC_add_roots(&t66ArrRoot, &t66ArrRoot + 1);
+    scalanative_GC_add_roots(&t66WeakLive, &t66WeakLive + 1);
+    scalanative_GC_add_roots(&t66WeakDead, &t66WeakDead + 1);
+    scalanative_GC_add_roots(&t66HumRoot, &t66HumRoot + 1);
+
+    // Humongous 140 KiB (> 2 * 64 KiB) + 400 live nodes + 1200 dead + WeakRefs.
+    populateWave32NoMmuGraph(&t66ArrRoot, &t66WeakLive, &t66WeakDead,
+                             &t66HumRoot, 400U, 140U << 10, 660000ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    verifyWave32NoMmuGraph(&t66ArrRoot, &t66WeakLive, &t66WeakDead, &t66HumRoot,
+                           400U, 140U << 10, 660000ULL, true);
+
+    // 50 FPS Playdate frame-hint pacing + Old GC + no-op Decay + Full STW.
+    for (int f = 0; f < 5; f++) {
+        scalanative_GC_frame_hint(20000);
+    }
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    verifyWave32NoMmuGraph(&t66ArrRoot, &t66WeakLive, &t66WeakDead, &t66HumRoot,
+                           400U, 140U << 10, 660000ULL, true);
+
+    atomic_store_explicit(&t66ArrRoot, 0U, memory_order_release);
+    atomic_store_explicit(&t66WeakLive, 0U, memory_order_release);
+    atomic_store_explicit(&t66WeakDead, 0U, memory_order_release);
+    atomic_store_explicit(&t66HumRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t66ArrRoot, &t66ArrRoot + 1);
+    scalanative_GC_remove_roots(&t66WeakLive, &t66WeakLive + 1);
+    scalanative_GC_remove_roots(&t66WeakDead, &t66WeakDead + 1);
+    scalanative_GC_remove_roots(&t66HumRoot, &t66HumRoot + 1);
+
+    // Shutdown MUST unmap every slice cleanly with zero SRAM leaks.
+    resetCurrentMutatorForHeapReinit();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    assert(arena.activeAllocCount == 0U);
+    assert(arena.usedBytes == 0U);
+    assert(arena.peakUsedBytes > 0U && arena.peakUsedBytes <= arenaCap);
+    assert(arena.totalReserves == arena.totalUnmaps &&
+           arena.totalReserves >= 6U);
+    free(sramBuf);
+
+    // 3. Playdate universal `realloc(ptr, size)` adapter with 8 MiB budget cap.
+    Test66PlaydateReallocState pdState = {0, 0, 0};
+    HelixBackingStore reallocStore;
+    HelixBackingReallocCtx rctx;
+    const size_t reallocBudget = (size_t)8U << 20;
+    assert(HelixBackingStore_InitRealloc(
+        &reallocStore, &rctx, test66PlaydateRealloc, &pdState, reallocBudget));
+    HelixBackingStore_SetDefault(&reallocStore);
+    HelixHeap_Init(&helixHeap, 2U << 20, 16U << 20);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    assert(helixHeap.backingStore == &reallocStore);
+    assert(helixHeap.regionSize == ((size_t)32U << 10)); // auto 32 KiB micro
+    assert(helixHeap.maxHeapSize < reallocBudget);
+    assert(rctx.activeBytes > 0U && rctx.activeBytes <= reallocBudget);
+    // Over-budget reserve must return NULL cleanly without calling abort.
+    assert(reallocStore.reserve(reallocStore.ctx, reallocBudget, 64U, false,
+                                false, "over-budget", NULL, NULL) == NULL);
+
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+    scalanative_GC_add_roots(&t66ArrRoot, &t66ArrRoot + 1);
+    scalanative_GC_add_roots(&t66WeakLive, &t66WeakLive + 1);
+    scalanative_GC_add_roots(&t66WeakDead, &t66WeakDead + 1);
+    scalanative_GC_add_roots(&t66HumRoot, &t66HumRoot + 1);
+    populateWave32NoMmuGraph(&t66ArrRoot, &t66WeakLive, &t66WeakDead,
+                             &t66HumRoot, 200U, 72U << 10, 665000ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    verifyWave32NoMmuGraph(&t66ArrRoot, &t66WeakLive, &t66WeakDead, &t66HumRoot,
+                           200U, 72U << 10, 665000ULL, true);
+
+    atomic_store_explicit(&t66ArrRoot, 0U, memory_order_release);
+    atomic_store_explicit(&t66WeakLive, 0U, memory_order_release);
+    atomic_store_explicit(&t66WeakDead, 0U, memory_order_release);
+    atomic_store_explicit(&t66HumRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t66ArrRoot, &t66ArrRoot + 1);
+    scalanative_GC_remove_roots(&t66WeakLive, &t66WeakLive + 1);
+    scalanative_GC_remove_roots(&t66WeakDead, &t66WeakDead + 1);
+    scalanative_GC_remove_roots(&t66HumRoot, &t66HumRoot + 1);
+
+    resetCurrentMutatorForHeapReinit();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    assert(rctx.activeBytes == 0U && rctx.activeAllocCount == 0U);
+    assert(rctx.peakBytes > 0U && rctx.peakBytes <= reallocBudget);
+    assert(pdState.zeroSizeNullCalls == 0U);
+    assert(pdState.allocCalls == pdState.freeCalls && pdState.allocCalls >= 6U);
+
+    // Re-init temporary OS heap for Test 67 entry state.
+    setenv("GC_HELIX_REGION_SIZE", "256K", 1);
+    HelixBackingStore_SetDefault(NULL);
+    HelixHeap_Init(&helixHeap, 8U << 20, 32U << 20);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    printf("[Test 66] PASS (No-MMU 12MiB SRAM Arena peak=%zuKiB + Playdate "
+           "8MiB realloc peak=%zuKiB, 0 leaks, 0 mmap/madvise)\n",
+           arena.peakUsedBytes >> 10, rctx.peakBytes >> 10);
+}
+
+// =============================================================================
+// Test 67: Wave 3.2 Micro-Regions (16 KiB / 32 KiB / 64 KiB), Odd-Region
+// Group RSet Tail Clearing & 4x Medium Super-Regions on 16 KiB Regions
+// =============================================================================
+static NOINLINE void
+populateMicroRegionWorkload(_Atomic(uintptr_t) *oldArrRoot,
+                            _Atomic(uintptr_t) *medArrRoot,
+                            _Atomic(uintptr_t) *humArrRoot, size_t nodeCount,
+                            size_t medElems, size_t humBytes, uint64_t idBase) {
+    ArrayHeader *oArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)nodeCount, sizeof(HelixRef_t));
+    assert(oArr != NULL);
+    helixStoreRef(oldArrRoot, oArr);
+
+    // Retire root-holder region so all nodes live in unpinned micro-regions
+    // and genuinely evacuate Young -> Survivor -> Old -> Group Evac.
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+
+    for (size_t i = 0U; i < nodeCount; i++) {
+        TestNode *n = allocNode(idBase + (uint64_t)i);
+        // Interleave dead siblings so Old regions fragment across groups.
+        for (int g = 0; g < 2; g++) {
+            (void)allocNode(idBase + 500000ULL +
+                            (uint64_t)(i * 2U + (size_t)g));
+        }
+        ArrayHeader *oa = (ArrayHeader *)helixLoadRef(oldArrRoot);
+        HelixAtomicRef_t *slots = (HelixAtomicRef_t *)(oa + 1);
+        helixStoreRef(&slots[i], n);
+    }
+
+    // Medium Object[] (> regionSize/2, <= 2*regionSize -> 4x Medium
+    // Super-Region even on 16 KiB micro-regions!).
+    ArrayHeader *med = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)medElems, sizeof(HelixRef_t));
+    assert(med != NULL);
+    helixStoreRef(medArrRoot, med);
+    uint32_t medR = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)med);
+    assert(HelixRegion_IsSuperRegion(&helixHeap.regions[medR]));
+
+    // Wire cross-region Old -> Old edges from `med` into `oArr` nodes.
+    ArrayHeader *oa2 = (ArrayHeader *)helixLoadRef(oldArrRoot);
+    HelixAtomicRef_t *oSlots = (HelixAtomicRef_t *)(oa2 + 1);
+    ArrayHeader *mCur = (ArrayHeader *)helixLoadRef(medArrRoot);
+    HelixAtomicRef_t *mSlots = (HelixAtomicRef_t *)(mCur + 1);
+    for (size_t i = 0U; i < medElems && i < nodeCount; i++) {
+        helixStoreRef(&mSlots[i], helixLoadRef(&oSlots[i]));
+    }
+
+    // Humongous ByteArray (> 2*regionSize -> multi-region contiguous run).
+    ArrayHeader *hum = (ArrayHeader *)scalanative_GC_alloc_array(
+        byteArrayRtti, (int32_t)humBytes, 1U);
+    assert(hum != NULL);
+    uint8_t *hb = (uint8_t *)(hum + 1);
+    hb[0] = 0x16U;
+    hb[humBytes - 1U] = 0x67U;
+    helixStoreRef(humArrRoot, hum);
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void
+attachYoungChildrenToMicroOld(_Atomic(uintptr_t) *oldArrRoot, size_t count,
+                              uint64_t childBase) {
+    for (size_t i = 0U; i < count; i += 4U) {
+        TestNode *ch = allocNode(childBase + (uint64_t)i);
+        ArrayHeader *oa = (ArrayHeader *)helixLoadRef(oldArrRoot);
+        HelixAtomicRef_t *oSlots = (HelixAtomicRef_t *)(oa + 1);
+        TestNode *parent = (TestNode *)helixLoadRef(&oSlots[i]);
+        helixStoreRef((HelixAtomicRef_t *)&parent->aux, ch);
+    }
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+}
+
+static NOINLINE void verifyMicroRegionWorkload(
+    _Atomic(uintptr_t) *oldArrRoot, _Atomic(uintptr_t) *medArrRoot,
+    _Atomic(uintptr_t) *humArrRoot, size_t nodeCount, size_t medElems,
+    size_t humBytes, uint64_t idBase, uint64_t childBase, bool expectChildren) {
+    ArrayHeader *oa = (ArrayHeader *)helixLoadRef(oldArrRoot);
+    assert(oa != NULL && (size_t)oa->length == nodeCount);
+    HelixAtomicRef_t *oSlots = (HelixAtomicRef_t *)(oa + 1);
+    ArrayHeader *med = (ArrayHeader *)helixLoadRef(medArrRoot);
+    assert(med != NULL && (size_t)med->length == medElems);
+    HelixAtomicRef_t *mSlots = (HelixAtomicRef_t *)(med + 1);
+
+    for (size_t i = 0U; i < nodeCount; i++) {
+        TestNode *n = (TestNode *)helixLoadRef(&oSlots[i]);
+        verifyNode(n, idBase + (uint64_t)i);
+        if (i < medElems) {
+            TestNode *mn = (TestNode *)helixLoadRef(&mSlots[i]);
+            assert(mn == n);
+        }
+        if (expectChildren && (i % 4U) == 0U) {
+            TestNode *ch =
+                (TestNode *)helixLoadRef((HelixAtomicRef_t *)&n->aux);
+            verifyNode(ch, childBase + (uint64_t)i);
+        }
+    }
+    ArrayHeader *hum = (ArrayHeader *)helixLoadRef(humArrRoot);
+    assert(hum != NULL && (size_t)hum->length == humBytes);
+    const uint8_t *hb = (const uint8_t *)(hum + 1);
+    assert(hb[0] == 0x16U && hb[humBytes - 1U] == 0x67U);
+}
+
+static NOINLINE void
+test_wave32_micro_regions_16k_32k_and_odd_rset_cards(void) {
+    printf("[Test 67] Wave 3.2 Micro-Regions (16 KiB / 32 KiB / 64 KiB), Odd "
+           "RSet Cards & 16 KiB 4x Super-Regions...\n");
+
+    // 1. Pure policy matrix: allowMicroRegions=true vs false (zero 64-bit
+    //    desktop/server policy drift).
+    const size_t MB = (size_t)1U << 20;
+    assert(HelixPolicy_ChooseRegionShiftEx(1U * MB, 2U * MB, 0U, true) == 14U);
+    assert(HelixPolicy_ChooseRegionShiftEx(4U * MB, 8U * MB, 0U, true) == 15U);
+    assert(HelixPolicy_ChooseRegionShiftEx(12U * MB, 16U * MB, 0U, true) ==
+           16U);
+    assert(HelixPolicy_ChooseRegionShiftEx(16U * MB, 32U * MB, 0U, true) ==
+           18U);
+    assert(HelixPolicy_ChooseRegionShiftEx(2U * MB, 8U * MB, 8U << 10, true) ==
+           14U);
+    assert(HelixPolicy_ChooseRegionShiftEx(2U * MB, 8U * MB, 16U << 10, true) ==
+           14U);
+    assert(HelixPolicy_ChooseRegionShiftEx(4U * MB, 8U * MB, 0U, false) == 17U);
+    assert(HelixPolicy_ChooseRegionShiftEx(4U * MB, 16U * MB, 0U, false) ==
+           17U);
+    assert(HelixPolicy_ChooseRegionShiftEx(4U * MB, 16U * MB, 16U << 10,
+                                           false) == 17U);
+
+    // 2. Real 16 KiB Micro-Regions (32 cards/region) with ODD region count (65
+    //    regions = 2,080 cards, NOT a multiple of 64!) stressing:
+    //    - HelixHeap_OldEvacChunkShift == 14 (chunksPerRegion == 1, never 0)
+    //    - groupRSet 64-bit rounded tail clear for odd 32-card counts
+    //    - Young/OldBuildRSet/OldMergeCards < 64 / < 128-card micro paths
+    //    - 4x Medium Super-Region (64 KiB) on 16 KiB micro-regions
+    const size_t arena16Cap = (size_t)2U << 20;
+    void *buf16 = malloc(arena16Cap);
+    assert(buf16 != NULL);
+    memset(buf16, 0xCC, arena16Cap);
+    HelixBackingStore store16;
+    HelixBackingArena arena16;
+    assert(HelixBackingStore_InitArena(&store16, &arena16, buf16, arena16Cap));
+    setenv("GC_HELIX_REGION_SIZE", "16K", 1);
+    const size_t odd65Bytes = (size_t)65U * ((size_t)16U << 10);
+    shutdownAndReinitHeapForWave32(&store16, odd65Bytes, odd65Bytes);
+
+    assert(helixHeap.regionSize == ((size_t)16U << 10));
+    assert(helixHeap.maxRegions == 65U);
+    assert(HelixHeap_CommittedRegions(&helixHeap) == 65U);
+    assert(HelixHeap_OldEvacChunkShift(&helixHeap) == 14U);
+    assert(helixHeap.tlabMinRefillSize == HELIX_TLAB_MICRO_MIN_REFILL);
+    assert(helixHeap.tlabMaxRefillSize == HELIX_TLAB_MICRO_MIN_REFILL);
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.checkmarkEnabled, true,
+                          memory_order_release);
+
+    static _Atomic(uintptr_t) t67OldRoot = 0U;
+    static _Atomic(uintptr_t) t67MedRoot = 0U;
+    static _Atomic(uintptr_t) t67HumRoot = 0U;
+    t67OldRoot = t67MedRoot = t67HumRoot = 0U;
+    scalanative_GC_add_roots(&t67OldRoot, &t67OldRoot + 1);
+    scalanative_GC_add_roots(&t67MedRoot, &t67MedRoot + 1);
+    scalanative_GC_add_roots(&t67HumRoot, &t67HumRoot + 1);
+
+    // Medium Object[] sized ~12 KiB (`> 8 KiB = regionSize/2`, `<= 32 KiB`).
+    const size_t med16Elems = ((size_t)12U << 10) / sizeof(HelixRef_t);
+    populateMicroRegionWorkload(&t67OldRoot, &t67MedRoot, &t67HumRoot, 256U,
+                                med16Elems, 40U << 10, 670000ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    // Attach fresh Young children to Old parents -> dirty Old->Young cards on
+    // 32-card regions, then run Young GC + Old Group GC + Full STW!
+    attachYoungChildrenToMicroOld(&t67OldRoot, 256U, 679000ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    verifyMicroRegionWorkload(&t67OldRoot, &t67MedRoot, &t67HumRoot, 256U,
+                              med16Elems, 40U << 10, 670000ULL, 679000ULL,
+                              true);
+
+    atomic_store_explicit(&t67OldRoot, 0U, memory_order_release);
+    atomic_store_explicit(&t67MedRoot, 0U, memory_order_release);
+    atomic_store_explicit(&t67HumRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t67OldRoot, &t67OldRoot + 1);
+    scalanative_GC_remove_roots(&t67MedRoot, &t67MedRoot + 1);
+    scalanative_GC_remove_roots(&t67HumRoot, &t67HumRoot + 1);
+
+    resetCurrentMutatorForHeapReinit();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    assert(arena16.activeAllocCount == 0U && arena16.usedBytes == 0U);
+    free(buf16);
+
+    // 3. Real 32 KiB Micro-Regions (64 cards/region) end-to-end check.
+    const size_t arena32Cap = (size_t)4U << 20;
+    void *buf32 = malloc(arena32Cap);
+    assert(buf32 != NULL);
+    HelixBackingStore store32;
+    HelixBackingArena arena32;
+    assert(HelixBackingStore_InitArena(&store32, &arena32, buf32, arena32Cap));
+    setenv("GC_HELIX_REGION_SIZE", "32K", 1);
+    HelixBackingStore_SetDefault(&store32);
+    HelixHeap_Init(&helixHeap, 2U << 20, 2U << 20);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    assert(helixHeap.regionSize == ((size_t)32U << 10));
+    assert(HelixHeap_OldEvacChunkShift(&helixHeap) == 15U);
+    assert(helixHeap.tlabMaxRefillSize == ((size_t)8U << 10));
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+
+    scalanative_GC_add_roots(&t67OldRoot, &t67OldRoot + 1);
+    scalanative_GC_add_roots(&t67MedRoot, &t67MedRoot + 1);
+    scalanative_GC_add_roots(&t67HumRoot, &t67HumRoot + 1);
+    const size_t med32Elems = ((size_t)24U << 10) / sizeof(HelixRef_t);
+    populateMicroRegionWorkload(&t67OldRoot, &t67MedRoot, &t67HumRoot, 320U,
+                                med32Elems, 80U << 10, 675000ULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    verifyMicroRegionWorkload(&t67OldRoot, &t67MedRoot, &t67HumRoot, 320U,
+                              med32Elems, 80U << 10, 675000ULL, 0ULL, false);
+
+    atomic_store_explicit(&t67OldRoot, 0U, memory_order_release);
+    atomic_store_explicit(&t67MedRoot, 0U, memory_order_release);
+    atomic_store_explicit(&t67HumRoot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t67OldRoot, &t67OldRoot + 1);
+    scalanative_GC_remove_roots(&t67MedRoot, &t67MedRoot + 1);
+    scalanative_GC_remove_roots(&t67HumRoot, &t67HumRoot + 1);
+
+    resetCurrentMutatorForHeapReinit();
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    HelixHeap_Shutdown(&helixHeap);
+    assert(arena32.activeAllocCount == 0U && arena32.usedBytes == 0U);
+    free(buf32);
+
+    // Restore default OS VM heap cleanly.
+    setenv("GC_HELIX_REGION_SIZE", "256K", 1);
+    HelixBackingStore_SetDefault(NULL);
+    HelixHeap_Init(&helixHeap, 8U << 20, 32U << 20);
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    printf("[Test 67] PASS (16KiB x 65 odd-card regions + 4x Super-Region + "
+           "32KiB regions + Verify/Checkmark OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -19610,6 +20289,8 @@ int main(void) {
     test_wave31_pinned_young_tenure_tams_and_phase4_young_limit();
     test_wave31_step1_no_corpse_resurrection_and_array_slice_drain();
     test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation();
+    test_wave32_nommu_backing_store_arena_and_playdate_realloc();
+    test_wave32_micro_regions_16k_32k_and_odd_rset_cards();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

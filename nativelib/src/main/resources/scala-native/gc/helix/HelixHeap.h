@@ -15,6 +15,7 @@
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
 #include "HelixMemoryControl.h"
+#include "HelixBackingStore.h"
 #include "HelixPlatformPolicy.h"
 #include "HelixFramePacing.h"
 #include "HelixPolicy.h"
@@ -762,6 +763,14 @@ typedef struct HelixHeap {
     // pre-touch, and GC_HELIX_MODE=none Epsilon state (`HelixMemoryControl.c`).
     HelixMemoryController memCtrl;
 
+    // Pluggable memory backing store (default OS VM or Playdate/MCU No-MMU
+    // SRAM/realloc backend) and active mapping registry released cleanly in
+    // `HelixHeap_Shutdown` (eliminating 32-bit VA & No-MMU SRAM leaks).
+    const HelixBackingStore *backingStore;
+    HelixBackingMapping backingMappings[HELIX_MAX_BACKING_MAPPINGS];
+    uint32_t backingMappingCount;
+    bool oldSpanRingFromBacking;
+
     bool initialized;
 } HelixHeap;
 
@@ -1109,6 +1118,16 @@ static inline size_t HelixHeap_CommittedGranules(const HelixHeap *heap) {
 static inline size_t HelixHeap_CommittedSpans(const HelixHeap *heap) {
     return ((size_t)HelixHeap_CommittedRegions(heap))
            << (heap->regionShift - HELIX_SPAN_SHIFT);
+}
+
+// Effective Phase 4.2 evacuation chunk shift: 64 KiB
+// (`HELIX_OLD_EVAC_CHUNK_SHIFT`) on standard regions (>= 64 KiB), or
+// `heap->regionShift` on 16-32 KiB micro-regions so `chunksPerRegion =
+// regionSize >> chunkShift >= 1`.
+static inline uint32_t HelixHeap_OldEvacChunkShift(const HelixHeap *heap) {
+    return heap->regionShift < HELIX_OLD_EVAC_CHUNK_SHIFT
+               ? heap->regionShift
+               : HELIX_OLD_EVAC_CHUNK_SHIFT;
 }
 
 // O(1) head-region lookup for a 4x Logical Medium Super-Region:

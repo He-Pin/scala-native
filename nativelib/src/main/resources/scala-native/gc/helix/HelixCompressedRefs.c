@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixBarrier.h"
 #include "HelixHeap.h"
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if UINTPTR_MAX == UINT64_MAX
 // 2-level radix chunk layout: 1024 chunks x 1024 slots = 1,048,576 slots.
 #define HELIX_OFFHEAP_RADIX_BITS 10U
 #define HELIX_OFFHEAP_RADIX_SIZE (1U << HELIX_OFFHEAP_RADIX_BITS)
@@ -355,6 +356,24 @@ NOINLINE void *scalanative_GC_helix_decompress_offheap(uint32_t enc) {
     mutex_unlock(&heap->offheapRefLock);
     return result;
 }
+#else
+void HelixCompressedRefs_InitStaticSpan(HelixHeap *heap) {
+    mutex_init(&heap->offheapRefLock);
+    atomic_init(&heap->offheapRefChunks, NULL);
+    atomic_init(&heap->offheapRefCount, 0U);
+    heap->offheapHashKeys = NULL;
+    heap->offheapHashVals = NULL;
+    heap->offheapHashCap = 0U;
+    heap->staticBase = 0U;
+    heap->staticSize = 0U;
+}
+
+void HelixCompressedRefs_Shutdown(HelixHeap *heap) { (void)heap; }
+
+void HelixCompressedRefs_AfterForkChild(HelixHeap *heap) {
+    mutex_init(&heap->offheapRefLock);
+}
+#endif // UINTPTR_MAX == UINT64_MAX
 
 // =============================================================================
 // Managed Reference Atomic Operations (compressed or wide slot transparently)
@@ -495,4 +514,4 @@ NOINLINE bool scalanative_GC_helix_atomic_cas_ref(void *slot,
 #endif
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

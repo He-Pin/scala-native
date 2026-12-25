@@ -1,5 +1,5 @@
 #include <stdint.h>
-#if defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixPlatformPolicy.h"
 
@@ -193,7 +193,8 @@ static bool helixPlatformStrEqIgnoreCase(const char *a, const char *b) {
 }
 
 HelixPlatformKind HelixPlatform_DetectHostKind(void) {
-#if defined(SCALANATIVE_GC_HELIX_EMBEDDED) || defined(TARGET_PLAYDATE)
+#if defined(SCALANATIVE_GC_HELIX_EMBEDDED) || defined(TARGET_PLAYDATE) ||      \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
     return HELIX_PLATFORM_EMBEDDED_HANDHELD;
 #elif defined(__ANDROID__)
     return HELIX_PLATFORM_ANDROID;
@@ -475,4 +476,4 @@ uint32_t HelixPlatform_ComputeTailShrinkTarget(
     return target;
 }
 
-#endif // defined(SCALANATIVE_GC_HELIX) && (UINTPTR_MAX == UINT64_MAX)
+#endif // defined(SCALANATIVE_GC_HELIX)

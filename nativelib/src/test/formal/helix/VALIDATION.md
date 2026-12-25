@@ -68,8 +68,8 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 
 ### Layer 7 — Zero-Drift Direct-C, Mixed-Size, Runtime Verifier & Whitebox Coverage-Fuzz Gates
 Directly check real production C11 source files and compiled Helix binaries (zero hand-copied mirror models; wired into `[4d/5]` of `scripts/check-helix-formal.sh`, executed in BOTH `--quick` and full modes; `REQUIRE_ALL_FORMAL=1` fails closed across ALL Layer-6/7 tools):
-- **Clang `-Wthread-safety` & OS Availability Gate (`scripts/check-helix-thread-safety.sh`)**: Gate A rejects 5 injected locking defects (`helix_cond_wait` unlocked, mutex leak, `HELIX_REQUIRES`, `HELIX_EXCLUDES`, `HELIX_GUARDED_BY`); Gate B audits all 24 `gc/helix/*.c` TUs (wide + compressed) with `-Wall -Wextra -Wthread-safety -Werror` (plus `-Wunguarded-availability-new -mmacosx-version-min=10.13` on macOS). Also enforced by default inside `scripts/test-helix-c.sh`.
-- **CBMC Real-C Bit-Precise Formal Gate (`scripts/check-helix-cbmc.sh`, `nativelib/src/test/formal/helix/cbmc/`)**: directly compiles 6 production C TUs (`HelixGrouping.c` [both 256 MiB cap & 4× Medium Super-Region atomicity/pin-closure proofs], `HelixAssist.c`, `HelixPolicy.c`, `HelixMemoryControl.c`, `HelixPlatformPolicy.c` + `HelixFramePacing.c`) + 1 direct-header harness (`cbmc_simd_bitmap_refs_harness.c`, Shift=3 8B & Shift=4 16B; 8 proof runs total; `HelixSimd.h` verified via `-DHELIX_SIMD_TSAN=1` C11 parity + algebraic signed-bias/lane-overflow bounds, paired with `check-helix-mca.sh` Gate 3/3 hardware NEON/AVX2 256-mask parity) with `cbmc --slice-formula --bounds-check --pointer-check --signed-overflow-check --undefined-shift-check` (non-vacuous end-of-`main` Gate A + Gate B `VERIFICATION SUCCESSFUL`).
+- **Clang `-Wthread-safety` & OS Availability Gate (`scripts/check-helix-thread-safety.sh`)**: Gate A rejects 5 injected locking defects (`helix_cond_wait` unlocked, mutex leak, `HELIX_REQUIRES`, `HELIX_EXCLUDES`, `HELIX_GUARDED_BY`); Gate B audits all 25 `gc/helix/*.c` TUs (wide + compressed) with `-Wall -Wextra -Wthread-safety -Werror` (plus `-Wunguarded-availability-new -mmacosx-version-min=10.13` on macOS). Also enforced by default inside `scripts/test-helix-c.sh`.
+- **CBMC Real-C Bit-Precise Formal Gate (`scripts/check-helix-cbmc.sh`, `nativelib/src/test/formal/helix/cbmc/`)**: directly compiles 7 production C TUs (`HelixGrouping.c` [256 MiB cap `--64`/`--32`, & 4× Medium Super-Region atomicity/pin-closure proofs], `HelixAssist.c` [`--64`/`--32`], `HelixPolicy.c` [`--64`/`--32`], `HelixBackingStore.c` + `HelixPolicy.c` [`--64`/`--32` No-MMU SRAM arena, Playdate `realloc`, and `16–64 KiB` micro-regions], `HelixMemoryControl.c`, `HelixPlatformPolicy.c` + `HelixFramePacing.c`) + 1 direct-header harness (`cbmc_simd_bitmap_refs_harness.c`, Shift=3 8B & Shift=4 16B; **13 proof runs total** across `--64` and `--32 --arch i386`; `HelixSimd.h` verified via `-DHELIX_SIMD_TSAN=1` C11 parity + algebraic signed-bias/lane-overflow bounds, paired with `check-helix-mca.sh` Gate 3/3 hardware NEON/AVX2 256-mask parity) with `cbmc --slice-formula --bounds-check --pointer-check --signed-overflow-check --undefined-shift-check` (non-vacuous end-of-`main` Gate A + Gate B `VERIFICATION SUCCESSFUL`).
 - **`herd7` Mixed-Size ARMv8 Weak-Memory Gate (`scripts/check-helix-herd7.sh`, `nativelib/src/test/formal/helix/herd7/`)**: complements GenMC by verifying 10 mixed-size ARMv8 litmus models (`5` negative / `5` positive) under `herd7 -variant mixed -variant neon` (Gate A `*_broken.litmus` -> `Sometimes`; Gate B `*_ok.litmus` -> `Never`): 1B mutator `STRB` dirty marks vs 8B SWAR `LDR X` (offset `+0` & `+3`), true 128-bit NEON `LDR Q0,[X1]` + `MOV X5,V0.D[1]` (`card_1b_offset_16b_neon_{broken,ok}.litmus`), concurrent non-STW 1B `STRB` × adjacent 1B `CASAB(0->2)` + 8B `LDR X` (`card_1b_concurrent_cas_strb_{broken,ok}.litmus`, forbidding all `byte+0 != 1` values `0/2/512/514`), and concurrent non-STW 32-bit compressed 4B `CASAL W` × adjacent 4B `STLR W` + 8B `LDAR X` (`compressed_4b_lvb_cas_store_{broken,ok}.litmus`).
 - **`libFuzzer` In-Process Whitebox State Machine Fuzzer (`scripts/check-helix-libfuzzer.sh`, `nativelib/src/test/formal/helix/fuzz/helix_state_fuzzer.c`)**: links real Helix GC runtime with `-fsanitize=fuzzer,address,undefined -DGC_ASSERTIONS` (Homebrew LLVM on macOS, Clang on Linux) in both wide and `--compressed` modes strictly inside `target/Debug/formal-runs/libfuzzer/` (`-artifact_prefix`, `-len_control=0`, `GC_HELIX_VERIFY=1`, `GC_HELIX_CHECKMARK=1`).
 - **Opt-In Runtime Verifier, Shadow Checkmark, RTTI Histogram, Quarantine Ring & Micro-Chaos (`HelixVerify.{h,c}`, `[Test 56]`, `[Test 58]`)**: `GC_HELIX_VERIFY=1` full-phase STW graph/card/bitmap/copier/`OLD_LEAF`/`specialOldPrefix` invariant checker, `GC_HELIX_CHECKMARK=1` zero-extra-RAM Yuasa-SATB shadow transitive-closure verifier (`HelixVerify_CheckmarkRecordInitRootsSTW` independent $t_0$ stack/register/root snapshot inside Init-Old-Mark + `HelixRoots_ScanExactRootsSTW` exact TLS/`customRoots`/`GCHooks` + post-TAMS `ANCHORS_ONLY`/`ObjectTracer` closure reusing idle `scannedBitmap` inside Final-Mark, eliminating stale-stack false positives and verified by `[Test 58]` Gate A1–A4 + B1–B2; exempt from `< 1.0 ms` STW gate when enabled), `GC_HELIX_HISTOGRAM=1` / `GC_HELIX_HISTOGRAM_TOP=N` opt-in per-class RTTI live heap histogram, `GC_HELIX_QUARANTINE=0..16` + `GC_HELIX_QUARANTINE_PROT=1` FIFO `0xDD`/`PROT_NONE` region quarantine ring, `GC_HELIX_STRESS_EVAC=1` deterministic high-frequency evacuation, and `GC_HELIX_RACE_JITTER=1` (`HELIX_RACE_POINT`) micro-chaos yields for TSan/ASan.
@@ -90,41 +90,59 @@ REQUIRE_ALL_FORMAL=1 ./scripts/check-helix-formal.sh --quick
 ./scripts/check-helix-mca.sh                                 # Layer 4 SIMD / instruction budget + llvm-mca
 REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh               # Layer 6 all 20 RC11 + ARMv8 DPOR kernels
 ./scripts/check-helix-thread-safety.sh                       # Layer 7 Clang -Wthread-safety + OS availability gate
-REQUIRE_CBMC=1 ./scripts/check-helix-cbmc.sh                 # Layer 7 CBMC 6 real-C bit-precise harnesses (8 runs)
+REQUIRE_CBMC=1 ./scripts/check-helix-cbmc.sh                 # Layer 7 CBMC 7 real-C bit-precise harnesses (13 runs: --64 & --32 --arch i386)
 REQUIRE_HERD7=1 ./scripts/check-helix-herd7.sh               # Layer 7 herd7 10 mixed-size ARMv8/NEON proofs
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh       # Layer 7 libFuzzer + ASan/UBSan state-machine fuzzer (wide)
 REQUIRE_LIBFUZZER=1 ./scripts/check-helix-libfuzzer.sh --compressed  # Layer 7 libFuzzer (32-bit compressed refs)
 
-# 2. Host C Unit & Concurrency Test Matrix (default + sanitizers)
+# 2. Host C Unit & Concurrency Test Matrix (67/67 tests: default, compressed Shift=3/4, sanitizers)
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh
-TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --asan
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --compressed-shift4
+TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --asan --compressed
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --ubsan
 TMPDIR="$PWD/target/Debug" ./scripts/test-helix-c.sh --tsan
 
-# 3. Cross-Platform 32-bit Syntax Audit (Linux i386, Win32 MSVC/MinGW, Apple Watch ARMv7k/ARM64_32 ILP32, ARM32, RV32, WASM32)
-for tgt in i386-unknown-linux-gnu i686-pc-windows-msvc i686-w64-mingw32 \
-           armv7k-apple-watchos arm64_32-apple-watchos \
-           arm-linux-gnueabihf riscv32-unknown-linux-gnu wasm32-unknown-unknown; do
-  for f in nativelib/src/main/resources/scala-native/gc/helix/*.c; do
-    clang -fsyntax-only -Wno-incompatible-sysroot -target "$tgt" -DSCALANATIVE_GC_HELIX \
-      -Inativelib/src/main/resources/scala-native -Inativelib/src/main/resources/scala-native/gc "$f" || exit 1
+# 3. Cross-Platform 32-bit & No-MMU Syntax Audit (Apple Watch ARMv7k/ARM64_32 ILP32 MT + ST No-MMU, Host ST No-MMU)
+GC_DEFS=(-DSCALANATIVE_GC_HELIX -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=GC_LOG_LEVEL_WARN \
+  -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05 -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.8 \
+  -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5 -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=60000ULL \
+  -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=10000ULL -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=0 \
+  -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1)
+for tgt in armv7k-apple-watchos8.0 arm64_32-apple-watchos8.0; do
+  for mode in -DSCALANATIVE_MULTITHREADING_ENABLED -DSCALANATIVE_GC_HELIX_NO_MMU=1; do
+    for f in nativelib/src/main/resources/scala-native/gc/helix/*.c; do
+      clang -fsyntax-only -Wno-incompatible-sysroot -target "$tgt" \
+        -Wall -Wextra -Wthread-safety -Werror -Wno-unused-parameter \
+        "${GC_DEFS[@]}" "$mode" \
+        -Inativelib/src/main/resources/scala-native/gc \
+        -isystem nativelib/src/main/resources/scala-native "$f" || exit 1
+    done
   done
 done
 
-# 4. Real Linux Docker Verification (when touching OS sync/futex/membarrier/mmap/threading/32-bit guards)
-# 4a. Linux 6.8 x86_64 C test suite (exercises membarrier=enabled & Linux futex):
-docker run --rm -v "$PWD:/work" -w /work genmc/genmc:latest bash -c \
+# 4. Real Linux Docker Verification (64-bit x86_64 + 32-bit i386 MT + 32-bit i386 ST No-MMU symbol purity)
+# 4a. Linux 6.8 x86_64 C test suite (67/67 PASS; exercises membarrier=enabled & Linux futex):
+docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work genmc/genmc:latest bash -c \
   'TMPDIR=/work/target/Debug ./scripts/test-helix-c.sh && rm -rf /work/target/Debug/helix_gc_test*'
-# 4b. Real 32-bit i686 Linux build (-Werror + 0 symbols emitted by gc/helix/*.c + 32-bit Commix/Immix):
-docker run --rm --platform linux/386 -v "$PWD:/work" -w /work i386/alpine:latest sh -c '
-  set -e; apk add --no-cache gcc musl-dev binutils >/dev/null
-  mkdir -p /work/target/Debug/i386_audit; trap "rm -rf /work/target/Debug/i386_audit" EXIT
+# 4b. Real 32-bit i386/alpine Linux full C test suite (67/67 PASS) + ST No-MMU 0-mmap/0-pthread symbol audit:
+docker run --rm --platform linux/386 -v "$PWD:/work" -w /work helix-i386-dev:local sh -c '
+  set -e
+  TMPDIR=/work/target/Debug CC=clang ./scripts/test-helix-c.sh
+  rm -rf /work/target/Debug/helix_gc_test*
+  OUT=/work/target/Debug/i386_nommu_audit; mkdir -p "$OUT"; trap "rm -rf $OUT" EXIT
   for f in nativelib/src/main/resources/scala-native/gc/helix/*.c; do
-    obj="/work/target/Debug/i386_audit/$(basename "$f" .c).o"
-    gcc -std=gnu11 -Wall -Wextra -Werror -DSCALANATIVE_GC_HELIX -DSCALANATIVE_MULTITHREADING_ENABLED \
-      -Inativelib/src/main/resources/scala-native -Inativelib/src/main/resources/scala-native/gc -c "$f" -o "$obj"
-    [ "$(nm --defined-only "$obj" | wc -l)" -eq 0 ] || exit 1
-  done'
+    clang -std=gnu11 -O2 -Wall -Wextra -Wthread-safety -Werror -Wno-unused-parameter \
+      -DSCALANATIVE_GC_HELIX -DSCALANATIVE_GC_HELIX_NO_MMU=1 \
+      -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=GC_LOG_LEVEL_WARN -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05 \
+      -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.8 -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5 \
+      -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=60000ULL -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=10000ULL \
+      -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=0 -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1 \
+      -Inativelib/src/main/resources/scala-native/gc -isystem nativelib/src/main/resources/scala-native \
+      -c "$f" -o "$OUT/$(basename "$f" .c).o"
+  done
+  ! nm -u "$OUT"/*.o | grep -Eq "[[:space:]](mmap|munmap|madvise|mprotect|pthread_create|pthread_mutex_lock|pthread_cond_wait)$"
+'
 # 4c. Real Win32 & Win64 cross-compile (optional when touching _WIN32 code in HelixSyncPrimitives.h/HelixDecay.c/HelixHeap.c):
 #     i686-w64-mingw32-gcc (Win32 -Werror + 0 symbols) & x86_64-w64-mingw32-gcc (Win64 full compile).
 

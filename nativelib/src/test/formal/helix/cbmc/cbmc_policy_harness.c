@@ -55,11 +55,19 @@ int main(void) {
     size_t maxHeap = nondet_size();
     size_t cfgReg = nondet_size();
 #ifdef __CPROVER__
+#if UINTPTR_MAX == UINT64_MAX
     __CPROVER_assume(minHeap >= ((size_t)4U << 20) &&
                      minHeap <= ((size_t)128U << 30));
     __CPROVER_assume(maxHeap >= minHeap && maxHeap <= ((size_t)1024U << 30));
     __CPROVER_assume(cfgReg == 0U || (cfgReg >= ((size_t)128U << 10) &&
                                       cfgReg <= ((size_t)128U << 20)));
+#else
+    __CPROVER_assume(minHeap >= ((size_t)1U << 20) &&
+                     minHeap <= ((size_t)512U << 20));
+    __CPROVER_assume(maxHeap >= minHeap && maxHeap <= ((size_t)1536U << 20));
+    __CPROVER_assume(cfgReg == 0U || (cfgReg >= ((size_t)16U << 10) &&
+                                      cfgReg <= ((size_t)128U << 20)));
+#endif
 #else
     minHeap = (size_t)16U << 20;
     maxHeap = (size_t)64U << 20;
@@ -70,7 +78,7 @@ int main(void) {
     if (cfgReg == 0U && maxHeap > ((size_t)16U << 20)) {
         assert(((size_t)1U << shift) >= ((size_t)256U << 10));
     }
-    if (cfgReg == 0U && (maxHeap >> 30) >= 16U &&
+    if (cfgReg == 0U && ((uint64_t)maxHeap >> 30) >= 16ULL &&
         minHeap >= ((size_t)128U << 20)) {
         size_t regBytes = (size_t)1U << shift;
         assert(regBytes >= ((size_t)2U << 20));
@@ -104,8 +112,13 @@ int main(void) {
     uint32_t survivingOldR = nondet_uint32();
     uint32_t baseDyn = nondet_uint32();
 #ifdef __CPROVER__
+#if UINTPTR_MAX == UINT64_MAX
     __CPROVER_assume(postCommitted >= 16U && postCommitted <= 65536U);
     __CPROVER_assume(maxRegions >= postCommitted && maxRegions <= 65536U);
+#else
+    __CPROVER_assume(postCommitted >= 16U && postCommitted <= 2048U);
+    __CPROVER_assume(maxRegions >= postCommitted && maxRegions <= 2048U);
+#endif
     __CPROVER_assume(survivingOldR <= postCommitted);
     __CPROVER_assume(baseDyn >= 1U && baseDyn <= postCommitted);
 #else
