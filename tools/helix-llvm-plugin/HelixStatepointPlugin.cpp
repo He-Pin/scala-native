@@ -10,6 +10,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Attributes.h"
@@ -39,6 +41,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 using namespace llvm;
 
@@ -222,6 +225,8 @@ struct HelixStatepointStats {
   unsigned VarargThunksEmitted = 0;
   unsigned NonDomLiveFiltered = 0;
   unsigned NonDomBaseFallback = 0;
+  unsigned RawArgPins = 0;
+  unsigned RawArgPinsSkipped = 0;
   unsigned LateDecodes = 0;
   unsigned LateEncodes = 0;
   unsigned LateDecodesRepaired = 0;
@@ -1658,6 +1663,175 @@ static void runOnFunction(Function &F, Module &M,
     if (B && B != Candidates[i]) addCand(B);
   }
 
+  // Pin the objects whose raw addresses are passed to a safepoint call.
+  //
+  // A raw pointer into a managed object (the address of a field or of an
+  // array element) that is handed to a call has to stay valid inside the
+  // callee, which may collect, block in a system call or pass the pointer on.
+  // The callee sees a plain pointer of unknown origin, so no stack map of its
+  // own can keep the object in place, and in this frame the object may even
+  // be dead after the call. Record an address inside the object, one byte past
+  // its start, as a root of its own at this statepoint: the collector cannot
+  // relocate a root that does not point at the start of an object, so it
+  // keeps the object alive and where it is for as long as the call is on the
+  // stack. Nothing reads the relocated value.
+  DenseMap<CallBase *, SmallVector<Instruction *, 2>> RawArgPins;
+  {
+    Constant *NoObject =
+        ConstantPointerNull::get(PointerType::get(F.getContext(), 1));
+    // The managed object that a raw (addrspace 0) pointer points into, or
+    // null where it has no managed origin in this function (an argument, a
+    // load, a call). Follows the pointer back through GEPs and casts to the
+    // addrspacecast that left the managed address space, and mirrors selects
+    // and PHI nodes of raw pointers with ones of their objects.
+    DenseMap<Value *, Value *> ObjectOf;
+    SmallVector<Instruction *, 8> Mirrors;
+    unsigned Budget = 0;
+    std::function<Value *(Value *)> objectOf = [&](Value *V) -> Value * {
+      if (auto It = ObjectOf.find(V); It != ObjectOf.end()) return It->second;
+      if (Budget == 0) return nullptr;
+      --Budget;
+      Value *Obj = NoObject;
+      if (auto *ASC = dyn_cast<AddrSpaceCastInst>(V)) {
+        Value *Src = ASC->getPointerOperand();
+        if (isGCPtrType(ASC->getSrcTy()) && !isNonGCValue(Src)) {
+          DenseSet<Value *> Visiting;
+          Value *Base =
+              resolveBasePointer(Src, BaseCache, KnownNonPure, Visiting);
+          auto *BaseI = Base ? dyn_cast<Instruction>(Base) : nullptr;
+          bool Usable =
+              Base && !isa<Constant>(Base) &&
+              (!BaseI || (DT.isReachableFromEntry(BaseI->getParent()) &&
+                          DT.dominates(BaseI, ASC)));
+          Obj = Usable ? Base : Src;
+        }
+      } else if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) {
+        Obj = objectOf(GEP->getPointerOperand());
+      } else if (isa<BitCastInst>(V) || isa<FreezeInst>(V)) {
+        Obj = objectOf(cast<Instruction>(V)->getOperand(0));
+      } else if (auto *SI = dyn_cast<SelectInst>(V)) {
+        Value *T = objectOf(SI->getTrueValue());
+        Value *E = T ? objectOf(SI->getFalseValue()) : nullptr;
+        if (!T || !E) {
+          Obj = nullptr;
+        } else if (T == E) {
+          Obj = T;
+        } else {
+          auto *Mirror =
+              SelectInst::Create(SI->getCondition(), T, E, "helix.pin.obj");
+          Mirror->insertInto(SI->getParent(), SI->getIterator());
+          Mirrors.push_back(Mirror);
+          Obj = Mirror;
+        }
+      } else if (auto *PN = dyn_cast<PHINode>(V)) {
+        auto *Mirror = PHINode::Create(
+            NoObject->getType(), PN->getNumIncomingValues(), "helix.pin.obj");
+        Mirror->insertInto(PN->getParent(), PN->getIterator());
+        Mirrors.push_back(Mirror);
+        ObjectOf[V] = Mirror; // The PHI node may reach itself around a loop.
+        Obj = Mirror;
+        for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
+          Value *Inc = objectOf(PN->getIncomingValue(i));
+          if (!Inc) Obj = nullptr;
+          Mirror->addIncoming(Inc ? Inc : NoObject, PN->getIncomingBlock(i));
+        }
+      }
+      if (!Obj) {
+        ObjectOf.erase(V); // Out of budget: not an answer to remember.
+      } else {
+        ObjectOf[V] = Obj;
+      }
+      return Obj;
+    };
+
+    for (CallBase *CB : Safepoints) {
+      SmallPtrSet<Value *, 4> Pinned;
+      for (Value *A : CB->args()) {
+        if (!isa<Instruction>(A) || !A->getType()->isPointerTy() ||
+            A->getType()->getPointerAddressSpace() != 0) {
+          continue;
+        }
+        Budget = 64;
+        Value *Obj = objectOf(A);
+        if (!Obj) {
+          // Too large a web of PHI nodes to follow. Forget what was learned
+          // on the way, part of which is incomplete.
+          Stats.RawArgPinsSkipped++;
+          ObjectOf.clear();
+          continue;
+        }
+        if (isa<Constant>(Obj) || !Pinned.insert(Obj).second) continue;
+        IRBuilder<> PB(CB);
+        auto *Pin = cast<Instruction>(PB.CreateConstGEP1_64(
+            Type::getInt8Ty(F.getContext()), Obj, 1, "helix.pin"));
+        RawArgPins[CB].push_back(Pin);
+        Stats.RawArgPins++;
+      }
+    }
+
+    // Keep the mirrors that a pin reads, directly or through other mirrors,
+    // and drop the rest. Then fold those that mirror nothing but pointers
+    // without a managed origin, and the pins left with no object.
+    SmallPtrSet<Instruction *, 8> MirrorSet(Mirrors.begin(), Mirrors.end());
+    SmallPtrSet<Instruction *, 8> Needed;
+    SmallVector<Instruction *, 8> Worklist;
+    auto need = [&](Value *V) {
+      auto *I = dyn_cast<Instruction>(V);
+      if (I && MirrorSet.count(I) && Needed.insert(I).second) {
+        Worklist.push_back(I);
+      }
+    };
+    for (auto &Entry : RawArgPins) {
+      for (Instruction *Pin : Entry.second) need(Pin->getOperand(0));
+    }
+    while (!Worklist.empty()) {
+      for (Value *Op : Worklist.pop_back_val()->operands()) need(Op);
+    }
+    for (Instruction *M : Mirrors) {
+      if (!Needed.count(M)) M->replaceAllUsesWith(NoObject);
+    }
+    for (Instruction *M : Mirrors) {
+      if (!Needed.count(M)) M->eraseFromParent();
+    }
+    for (bool Changed = true; Changed;) {
+      Changed = false;
+      for (Instruction *M : Mirrors) {
+        if (!Needed.count(M)) continue;
+        bool Empty = false;
+        if (auto *PN = dyn_cast<PHINode>(M)) {
+          Empty = all_of(PN->incoming_values(), [&](Value *Inc) {
+            return Inc == NoObject || Inc == PN;
+          });
+        } else {
+          Empty = M->getOperand(1) == NoObject && M->getOperand(2) == NoObject;
+        }
+        if (!Empty) continue;
+        M->replaceAllUsesWith(NoObject);
+        M->eraseFromParent();
+        Needed.erase(M);
+        Changed = true;
+      }
+    }
+    for (auto &Entry : RawArgPins) {
+      erase_if(Entry.second, [&](Instruction *Pin) {
+        if (Pin->getOperand(0) != NoObject) return false;
+        Pin->eraseFromParent();
+        Stats.RawArgPins--;
+        return true;
+      });
+    }
+    // What is left are objects: bases of their own, and values that other
+    // safepoints on the way to the call have to relocate like any other.
+    for (Instruction *M : Mirrors) {
+      if (!Needed.count(M)) continue;
+      BaseCache[M] = M;
+      addCand(M);
+    }
+    for (auto &Entry : RawArgPins) {
+      for (Instruction *Pin : Entry.second) addCand(Pin->getOperand(0));
+    }
+  }
+
   const unsigned NumCands = Candidates.size();
 
   // 2. Compute backward CFG liveness (with proper PHI edge handling).
@@ -1721,7 +1895,8 @@ static void runOnFunction(Function &F, Module &M,
     CallBase *CB;
     SmallVector<Value *, 8> NormalLive;
     SmallVector<Value *, 8> UnwindLive;
-    SmallVector<Value *, 8> AllLive; // Deduplicated union + bases
+    SmallVector<Value *, 8> AllLive; // Deduplicated union + bases + pins
+    SmallVector<Instruction *, 2> Pins;
     DenseMap<Value *, unsigned> LiveIdx;
   };
   SmallVector<SPInfo, 16> SPInfos;
@@ -1814,6 +1989,13 @@ static void runOnFunction(Function &F, Module &M,
               unsigned NewIdx = Info.AllLive.size();
               Info.AllLive.push_back(B);
               Info.LiveIdx[B] = NewIdx;
+            }
+          }
+          if (auto PinIt = RawArgPins.find(CB); PinIt != RawArgPins.end()) {
+            for (Instruction *Pin : PinIt->second) {
+              Info.LiveIdx[Pin] = static_cast<unsigned>(Info.AllLive.size());
+              Info.AllLive.push_back(Pin);
+              Info.Pins.push_back(Pin);
             }
           }
           SPInfos.push_back(std::move(Info));
@@ -1977,6 +2159,19 @@ static void runOnFunction(Function &F, Module &M,
 
     emitRelocsAt(NormalRelocBB, NormalRelocPt, StatepointInst, Info.NormalLive,
                  false);
+    // A pin is a root of its own: it names itself as its base, which is what
+    // makes the stack map record it. The relocated value is never read, and
+    // these calls are kept out of the pruning of unused relocations below.
+    for (Instruction *Pin : Info.Pins) {
+      unsigned Idx = Info.LiveIdx[Pin];
+      IRBuilder<> RB(NormalRelocPt);
+      CallInst *Reloc = RB.CreateCall(
+          RelocDecl,
+          {StatepointInst, ConstantInt::get(I32, Idx),
+           ConstantInt::get(I32, Idx)},
+          "helix.pin.reloc");
+      Reloc->setCallingConv(CallingConv::Cold);
+    }
     // Emit gc.relocate on invoke unwind edges by converting unused
     // `landingpad { ptr, i32 }` to `landingpad token`, matching LLVM's
     // RewriteStatepointsForGC.cpp (makeStatepointExplicitImpl) and Scala Native's
@@ -2150,6 +2345,8 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " dead_relocs_pruned=" << Stats.DeadRelocsPruned
              << " non_dom_live=" << Stats.NonDomLiveFiltered
              << " non_dom_base=" << Stats.NonDomBaseFallback
+             << " raw_arg_pins=" << Stats.RawArgPins
+             << " raw_arg_pins_skipped=" << Stats.RawArgPinsSkipped
              << " late_decodes=" << Stats.LateDecodes
              << " late_encodes=" << Stats.LateEncodes
              << " late_decodes_repaired=" << Stats.LateDecodesRepaired
