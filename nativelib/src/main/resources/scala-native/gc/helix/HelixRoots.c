@@ -33,6 +33,11 @@ static _Atomic(uint64_t) g_spRelocCycles = 0;
 static _Atomic(uint64_t) g_spRelocOldPhase4 = 0;
 static _Atomic(uint64_t) g_spRelocSlots = 0;
 static _Atomic(uint64_t) g_spRelocForwarded = 0;
+// Where each thread stack walk started: at a runtime entry's record, at the
+// caller of a frame that switched to Unmanaged, or nowhere (conservative).
+static _Atomic(uint64_t) g_spAnchorExact = 0;
+static _Atomic(uint64_t) g_spAnchorUnmanaged = 0;
+static _Atomic(uint64_t) g_spAnchorNone = 0;
 
 static int parseStatepointLogEnv(const char *env) {
     if (env == NULL || env[0] == '\0' || (env[0] == '0' && env[1] == '\0')) {
@@ -61,6 +66,11 @@ static void helixStatepointSummaryDump(void) {
             (unsigned long long)atomic_load_explicit(&g_spRelocOldPhase4, memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&g_spRelocSlots, memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&g_spRelocForwarded, memory_order_relaxed));
+    fprintf(stderr,
+            "[HelixStatepoint] walk_start exact=%llu unmanaged=%llu none=%llu\n",
+            (unsigned long long)atomic_load_explicit(&g_spAnchorExact, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spAnchorUnmanaged, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spAnchorNone, memory_order_relaxed));
 }
 
 int HelixRoots_GetStatepointLogMode(void) { return g_smLogMode; }
@@ -77,6 +87,9 @@ void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
 }
 static bool g_smShadowMode = false;
 static bool g_smPinPrecise = false;
+// GC_HELIX_STATEPOINT_HEURISTIC_START=1 brings back the old walk start (the
+// first stack word that is a statepoint return address) for comparison.
+static bool g_smHeuristicStart = false;
 static HelixStackMap g_rootsStackMap;
 static uint8_t *g_rootsStackMapRaw = NULL;
 static uintptr_t g_rootsPieSlide = 0;
@@ -1232,6 +1245,69 @@ void HelixRoots_SwapStackFrameStateSTW(const HelixStackFrameState *next,
 }
 #endif
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT) &&                                   \
+    defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+static inline bool helixAnchorSlotInRange(uintptr_t slot, uintptr_t lo,
+                                          uintptr_t hi) {
+    return (slot & (sizeof(void *) - 1u)) == 0 && slot >= lo &&
+           slot + 2 * sizeof(void *) <= hi;
+}
+
+static inline const HelixStackMapEntry *helixAnchorRecordAt(uintptr_t slot) {
+    uintptr_t ret = HelixStackMap_StripReturnAddr(*(uintptr_t *)slot);
+    if (ret < g_rootsPieSlide + g_rootsStackMap.minReturnAddr ||
+        ret > g_rootsPieSlide + g_rootsStackMap.maxReturnAddr) {
+        return NULL;
+    }
+    return helixSmFindCached(ret - g_rootsPieSlide);
+}
+
+// The slot the precise walk of `thread` starts at, or 0 when its stack has to
+// be scanned conservatively. Never a guess: the slot comes from a runtime
+// entry that managed code called (see HELIX_MANAGED_ENTRY), and the address
+// in it has to be a statepoint.
+NO_SANITIZE static uintptr_t helixResolveManagedAnchor(MutatorThread *thread,
+                                                       uintptr_t lo,
+                                                       uintptr_t hi) {
+    uintptr_t soft = atomic_load_explicit(&thread->unmanagedEntrySlot,
+                                          memory_order_acquire);
+    if (soft != 0) {
+        // Managed code switched the thread to Unmanaged around a blocking
+        // call and the thread keeps running. The frame above `soft` can be
+        // between that switch and the call, reloading references into
+        // registers, or it has returned and the slot is dead stack. Either
+        // way its own slots are not trustworthy: leave that frame to the
+        // conservative scan, which pins what it finds, and start the precise
+        // walk at its caller.
+        if (!helixAnchorSlotInRange(soft, lo, hi)) {
+            return 0;
+        }
+        const HelixStackMapEntry *rec = helixAnchorRecordAt(soft);
+        if (rec == NULL || rec->stackSize == 0 ||
+            (rec->stackSize % sizeof(void *)) != 0 ||
+            rec->stackSize > hi - soft) {
+            return 0;
+        }
+        uintptr_t callerSlot = soft + sizeof(void *) + (uintptr_t)rec->stackSize;
+        if (!helixAnchorSlotInRange(callerSlot, lo, hi) ||
+            helixAnchorRecordAt(callerSlot) == NULL) {
+            return 0;
+        }
+        atomic_fetch_add_explicit(&g_spAnchorUnmanaged, 1,
+                                  memory_order_relaxed);
+        return callerSlot;
+    }
+    uintptr_t hard = thread->managedEntrySlot;
+    if (hard == 0 || !helixAnchorSlotInRange(hard, lo, hi) ||
+        *(uintptr_t *)hard != thread->managedEntryRet ||
+        helixAnchorRecordAt(hard) == NULL) {
+        return 0;
+    }
+    atomic_fetch_add_explicit(&g_spAnchorExact, 1, memory_order_relaxed);
+    return hard;
+}
+#endif
+
 NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                                         MutatorThread *thread) {
     if (ctx->bdYoung) g_rootsBD.threadsTotal++;
@@ -1324,6 +1400,16 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     size_t spPreciseSlots = 0;
     size_t spFallbackWords = 0;
     bool spReady = HelixRoots_InitStackMap();
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    uintptr_t spAnchorSlot = 0;
+    if (spReady && !g_smHeuristicStart) {
+        spAnchorSlot = helixResolveManagedAnchor(
+            thread, (uintptr_t)rangeStart, (uintptr_t)rangeEnd);
+        if (spAnchorSlot == 0) {
+            atomic_fetch_add_explicit(&g_spAnchorNone, 1, memory_order_relaxed);
+        }
+    }
+#endif
 #if defined(__x86_64__)
     HelixWmPlannedTrap wmPlannedTraps[HELIX_WM_MAX_TIERS];
     uint32_t wmPlannedCount = 0;
@@ -1356,7 +1442,23 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
                     g_rootsPieSlide + g_rootsStackMap.minReturnAddr;
                 const uintptr_t smMax =
                     g_rootsPieSlide + g_rootsStackMap.maxReturnAddr;
-                for (word_t **cur = from; cur < to; cur++) {
+                word_t **walkFrom = from;
+                word_t **walkTo = to;
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+                if (!g_smHeuristicStart) {
+                    // Start at the recorded managed frame boundary or not at
+                    // all. Searching the words below it for something that
+                    // looks like a return address finds stale ones.
+                    if (spAnchorSlot >= (uintptr_t)from &&
+                        spAnchorSlot < (uintptr_t)to) {
+                        walkFrom = (word_t **)spAnchorSlot;
+                        walkTo = walkFrom + 1;
+                    } else {
+                        walkTo = walkFrom;
+                    }
+                }
+#endif
+                for (word_t **cur = walkFrom; cur < walkTo; cur++) {
                     uintptr_t retCand = HelixStackMap_StripReturnAddr((uintptr_t)*cur);
                     if (retCand < smMin || retCand > smMax) {
                         continue;
@@ -2544,6 +2646,8 @@ bool HelixRoots_InitStackMap(void) {
         }
         g_smShadowMode = (getenv("GC_HELIX_STATEPOINT_SHADOW") != NULL);
         g_smPinPrecise = (getenv("GC_HELIX_STATEPOINT_PIN_PRECISE") != NULL);
+        g_smHeuristicStart =
+            (getenv("GC_HELIX_STATEPOINT_HEURISTIC_START") != NULL);
         bool logInit = (g_smLogMode >= 2);
         struct timespec t0, t1;
         if (logInit) {

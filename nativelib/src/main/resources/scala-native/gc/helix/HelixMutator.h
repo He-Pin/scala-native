@@ -107,6 +107,20 @@ typedef struct HelixMutatorThread {
     atomic_intptr_t gcEntryStackTop;
     RegistersBuffer gcEntryRegisters;
 
+    // Precise stack roots (statepoint builds): the stack slot that holds the
+    // return address into managed code for the runtime entry this thread is
+    // inside, and that return address. Only the owning thread writes them,
+    // before it can park; the collector reads them while the thread is
+    // parked. 0 = none. See HELIX_MANAGED_ENTRY in HelixRoots.h.
+    uintptr_t managedEntrySlot;
+    uintptr_t managedEntryRet;
+    // The same slot for a thread that managed code switched to Unmanaged
+    // around a blocking extern call. The frame that owns it may still be
+    // moving references between its slots and registers, so the collector
+    // scans that one frame conservatively and walks precisely from its
+    // caller on.
+    _Atomic(uintptr_t) unmanagedEntrySlot;
+
     // Copy PLAB for mutator LVB slow-path Old evacuation (per-age Young
     // Survivor PLABs and Old-Leaf PLAB live at the cold tail below).
     HelixAllocBuffer oldCopyPlab;
@@ -185,6 +199,84 @@ typedef HelixMutatorThread MutatorThread;
 
 SN_THREAD_LOCAL_DECLARE(MutatorThread *, currentMutatorThread);
 #define currentMutatorThread SN_THREAD_LOCAL(currentMutatorThread)
+
+// Managed frame anchor.
+//
+// A parked thread's stack holds runtime C frames below its managed frames, and
+// those C frames keep stale words: return addresses of calls that returned
+// long ago. A stack walk that starts at the first word that looks like a
+// statepoint return address can therefore start at a frame that no longer
+// exists. The frame size recorded for that stale address then covers real
+// frames, whose roots end up neither relocated nor pinned.
+//
+// HELIX_MANAGED_ENTRY(self) goes into a runtime function that managed code
+// calls and that can reach a safepoint. It records the slot that holds the
+// function's own return address, which is the exact boundary of the calling
+// managed frame, and drops the record when the enclosing scope ends. The
+// stack walk starts at that slot and nowhere else, after checking that the
+// address in it is a statepoint; a thread without a usable record is scanned
+// conservatively. A runtime function reached from another runtime entry
+// keeps the outer record, so the macro is harmless on shared paths.
+#if defined(SCALANATIVE_HELIX_STATEPOINT) && defined(__x86_64__) &&            \
+    (defined(__clang__) || defined(__GNUC__))
+#define HELIX_MANAGED_ANCHOR_SUPPORTED 1
+
+typedef struct HelixManagedEntryScope {
+    MutatorThread *self;
+} HelixManagedEntryScope;
+
+// On x86-64 the caller pushed the return address right below the canonical
+// frame address, and the caller's stack pointer at the call is that address.
+#define HELIX_MANAGED_RET_SLOT()                                               \
+    ((uintptr_t)__builtin_dwarf_cfa() - sizeof(void *))
+
+static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
+                                           MutatorThread *self,
+                                           uintptr_t retSlot) {
+    scope->self = NULL;
+    if (self == NULL)
+        return;
+    uintptr_t outer = self->managedEntrySlot;
+    // An outer record is alive when it lies above this frame and its slot
+    // still holds the address seen there. Anything else was left behind by an
+    // unwind that skipped the scope exit.
+    if (outer > retSlot && *(uintptr_t *)outer == self->managedEntryRet)
+        return;
+    self->managedEntryRet = *(uintptr_t *)retSlot;
+    self->managedEntrySlot = retSlot;
+    scope->self = self;
+}
+
+static inline void HelixManagedEntry_Leave(HelixManagedEntryScope *scope) {
+    if (scope->self != NULL)
+        scope->self->managedEntrySlot = 0;
+}
+
+// For paths that unwind past runtime entries without running scope exits.
+static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
+    if (self != NULL)
+        self->managedEntrySlot = 0;
+}
+
+#define HELIX_MANAGED_ENTRY(self)                                              \
+    HelixManagedEntryScope helixManagedEntryScope_                             \
+        __attribute__((cleanup(HelixManagedEntry_Leave)));                     \
+    HelixManagedEntry_Enter(&helixManagedEntryScope_, (self),                  \
+                            HELIX_MANAGED_RET_SLOT())
+#else
+#define HELIX_MANAGED_ENTRY(self) ((void)0)
+#define HelixManagedEntry_Abandon(self) ((void)(self))
+#endif
+
+// For the allocation entries with an inline fast path. An optimized build
+// tail-calls their slow path, which records the frame itself, so the fast
+// path needs no frame setup; an unoptimized build makes a real call there
+// and has to record in the entry.
+#if defined(__OPTIMIZE__)
+#define HELIX_MANAGED_ENTRY_UNOPT(self) ((void)0)
+#else
+#define HELIX_MANAGED_ENTRY_UNOPT(self) HELIX_MANAGED_ENTRY(self)
+#endif
 extern MutatorThread *helixMutatorThreads;
 extern atomic_uint_least64_t helixExitedAllocatedBytes;
 

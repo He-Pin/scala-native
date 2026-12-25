@@ -104,6 +104,7 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
             return (void *)obj;
         }
     }
+    HELIX_MANAGED_ENTRY_UNOPT(self);
     return HelixHeap_AllocSmallSlow(info, size);
 }
 
@@ -121,12 +122,14 @@ HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
             return (void *)obj;
         }
     }
+    HELIX_MANAGED_ENTRY_UNOPT(self);
     return HelixHeap_AllocSlow(info, size);
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
                                                             size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     return HelixHeap_AllocLarge(&helixHeap, info, size);
 }
 
@@ -139,6 +142,7 @@ scalanative_GC_helix_alloc_immortal(void *info, size_t size) {
     if (UNLIKELY(size < HELIX_ALLOC_ALIGNMENT)) {
         size = HELIX_ALLOC_ALIGNMENT;
     }
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     return HelixHeap_AllocImmortal(&helixHeap, (Rtti *)info, size);
 }
 
@@ -151,6 +155,7 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
     if (UNLIKELY(size < HELIX_ALLOC_ALIGNMENT)) {
         size = HELIX_ALLOC_ALIGNMENT;
     }
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     return HelixHeap_AllocRawPtrBox(&helixHeap, (Rtti *)info, size);
 }
 
@@ -182,6 +187,7 @@ scalanative_GC_alloc_array(Rtti *info, size_t length, size_t stride) {
             }
         }
     }
+    HELIX_MANAGED_ENTRY_UNOPT(currentMutatorThread);
     return HelixHeap_AllocArraySlow(info, length, stride);
 }
 
@@ -234,10 +240,12 @@ scalanative_GC_helix_copy_of_refs(Rtti *arrcls, void *srcObj, size_t srcPos,
             }
         }
     }
+    HELIX_MANAGED_ENTRY_UNOPT(currentMutatorThread);
     return HelixHeap_CopyOfRefsSlow(arrcls, srcObj, srcPos, copyLen, newLen);
 }
 
 void scalanative_GC_collect(void) {
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     SpillCalleeSavedRegisters();
     HelixCollector_CollectExplicit(&helixHeap);
 }
@@ -493,12 +501,28 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
 NOINLINE void
 scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     if (state == GC_MutatorThreadState_Managed) {
-        HelixMutatorThread_Admit(currentMutatorThread);
+        MutatorThread *cur = currentMutatorThread;
+        HelixMutatorThread_Admit(cur);
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+        // Managed again: the frame that asked for Unmanaged runs on, so its
+        // slot no longer marks a parked frame.
+        if (cur != NULL)
+            atomic_store_explicit(&cur->unmanagedEntrySlot, 0,
+                                  memory_order_relaxed);
+#endif
         return;
     }
     MutatorThread *self = HelixMutatorThread_Current();
     if (self == NULL)
         return;
+#if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+    // Managed code calls this right before a blocking extern call. The call
+    // that follows reuses this function's return-address slot, so the slot
+    // stays the boundary of the managed frame for as long as the thread is
+    // Unmanaged. It is published before the state change below.
+    atomic_store_explicit(&self->unmanagedEntrySlot, HELIX_MANAGED_RET_SLOT(),
+                          memory_order_relaxed);
+#endif
     RegistersCapture(self->registersBuffer);
     HelixMutatorThread_EnterUnmanaged(self);
 }
@@ -507,6 +531,7 @@ void scalanative_GC_yield(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_relaxed)) {
+        HELIX_MANAGED_ENTRY(currentMutatorThread);
         Synchronizer_yield();
     }
 #endif

@@ -1025,6 +1025,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
     if (!HelixHeap_BeginEmergencyAllocation(heap)) {
+        HelixManagedEntry_Abandon(currentMutatorThread);
         scalanative_throwOutOfMemoryErrorFallback();
     }
     uint32_t rId = currentMutatorThread->tlab.regionId;
@@ -1037,6 +1038,9 @@ __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
         HelixMutatorThread_FlushTlabMetrics(self);
         self->tlab.regionId = UINT32_MAX;
     }
+    // The throw unwinds past the runtime entries on this stack without
+    // running their scope exits, so drop their frame record here.
+    HelixManagedEntry_Abandon(self);
     scalanative_throw(error);
 }
 
@@ -2502,11 +2506,13 @@ NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
                                                          size_t alignedSize) {
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     if (alignedSize > helixHeap.regionSize / 2) {
         return HelixHeap_AllocLarge(&helixHeap, rtti, alignedSize);
     }
@@ -2515,6 +2521,7 @@ HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)rtti->size, &size) ||
@@ -2531,6 +2538,7 @@ HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_CopyOfRefsSlow(Rtti *arrcls, void *srcObj, size_t srcPos,
                          size_t copyLen, size_t newLen) {
+    HELIX_MANAGED_ENTRY(currentMutatorThread);
     // Keep srcObj on the C stack across HelixHeap_AllocArraySlow (which may
     // trigger a Young or Full GC) so conservative stack scanning pins srcObj's
     // region, and resolve any prior forwarding word afterward.
