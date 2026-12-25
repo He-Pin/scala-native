@@ -258,6 +258,9 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         "max_stw_ms": 0.0,
         "max_work_ms": 0.0,
         "max_ttsp_ms": 0.0,
+        "max_non_full_stw_ms": 0.0,
+        "max_non_full_work_ms": 0.0,
+        "max_non_full_ttsp_ms": 0.0,
         "p99_stw_ms": 0.0,
         "total_stw_ms": 0.0,
         "stw_events": 0,
@@ -309,6 +312,9 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         all_tot: List[float] = []
         all_wrk: List[float] = []
         all_ttsp: List[float] = []
+        nf_tot: List[float] = []
+        nf_wrk: List[float] = []
+        nf_ttsp: List[float] = []
         for p_name in sorted(phase_total.keys()):
             tvals = phase_total[p_name]
             wvals = phase_work[p_name]
@@ -325,6 +331,10 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
             all_tot.extend(tvals)
             all_wrk.extend(wvals)
             all_ttsp.extend(ttvals)
+            if p_name != "full_stw":
+                nf_tot.extend(tvals)
+                nf_wrk.extend(wvals)
+                nf_ttsp.extend(ttvals)
 
         top_events.sort(reverse=True)
         out["stw_events"] = len(all_tot)
@@ -333,6 +343,9 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         out["max_stw_ms"] = round(max(all_tot), 3) if all_tot else 0.0
         out["max_work_ms"] = round(max(all_wrk), 3) if all_wrk else 0.0
         out["max_ttsp_ms"] = round(max(all_ttsp), 3) if all_ttsp else 0.0
+        out["max_non_full_stw_ms"] = round(max(nf_tot), 3) if nf_tot else 0.0
+        out["max_non_full_work_ms"] = round(max(nf_wrk), 3) if nf_wrk else 0.0
+        out["max_non_full_ttsp_ms"] = round(max(nf_ttsp), 3) if nf_ttsp else 0.0
         y_vals = phase_total.get("young_stw", [])
         m_vals = phase_total.get("old_mark_stw", [])
         g_vals = phase_total.get("old_group_stw", [])

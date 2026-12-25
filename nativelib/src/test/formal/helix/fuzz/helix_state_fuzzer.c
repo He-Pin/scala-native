@@ -122,6 +122,7 @@ __attribute__((noreturn)) void scalanative_throwOutOfMemoryErrorFallback(void) {
 
 static _Atomic(uintptr_t) fuzzRoots[FUZZ_ROOT_SLOTS];
 static uint32_t fuzzRootTags[FUZZ_ROOT_SLOTS];
+static _Atomic(uintptr_t) fuzzWeakSlots[2];
 static bool fuzzInitialized = false;
 static uint32_t fuzzNextTag = 1U;
 
@@ -190,14 +191,29 @@ static void initFuzzRuntimeOnce(void) {
         atomic_init(&fuzzRoots[i], 0U);
         fuzzRootTags[i] = 0U;
     }
+    atomic_init(&fuzzWeakSlots[0], 0U);
+    atomic_init(&fuzzWeakSlots[1], 0U);
     HelixHeap_AddCustomRoots(
         &helixHeap, (void *)fuzzRoots,
         (void *)((uint8_t *)fuzzRoots + sizeof(fuzzRoots)));
+    bool weakOk =
+        scalanative_GC_weak_slots_register((void **)fuzzWeakSlots, 2U);
+    assert(weakOk);
     HelixMutatorThread_ReturnToHost(currentMutatorThread);
     fuzzInitialized = true;
 }
 
 static void verifyAllRoots(void) {
+    for (uint32_t w = 0U; w < 2U; w++) {
+        void *wp = (void *)atomic_load_explicit(&fuzzWeakSlots[w],
+                                                memory_order_acquire);
+        if (wp != NULL) {
+            wp = (void *)HelixObject_ResolveForwarded((Object *)wp);
+            assert(HelixObject_SafeRtti((const Object *)wp) == fuzzNodeRtti);
+            FuzzNode *fn = (FuzzNode *)wp;
+            assert((fn->magic & 0xFFFFFFFF00000000ULL) == FUZZ_NODE_MAGIC);
+        }
+    }
     for (uint32_t i = 0U; i < FUZZ_ROOT_SLOTS; i++) {
         void *n = loadRootLvb(i);
         if (n == NULL) {
@@ -261,8 +277,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (setjmp(oomBuf) == 0) {
         size_t pos = 0U;
         size_t ops = 0U;
-        while (pos + 2U <= size && ops < 40U) {
-            uint8_t op = data[pos++] % 11U;
+        while (pos + 2U <= size && ops < 80U) {
+            uint8_t op = data[pos++] % 16U;
             uint8_t a = data[pos++] % FUZZ_ROOT_SLOTS;
             uint8_t b = (pos < size) ? (data[pos++] % FUZZ_ROOT_SLOTS) : 0U;
             ops++;
@@ -364,16 +380,110 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 fuzzRootTags[a] = 0U;
                 break;
             }
+            case 11: { // Alloc 4x Medium Super-Region (`(0.5R, 2.0R]`, leaf or
+                       // pointer-bearing Object[] exercising >64 KiB LVB queue)
+                if ((b & 1U) == 0U) {
+                    size_t len = 144000U + ((size_t)(b & 7U) * 40960U);
+                    FuzzByteArray *ba =
+                        (FuzzByteArray *)scalanative_GC_alloc_array(
+                            fuzzByteArrRtti, len, 1U);
+                    ba->data[0] = 0x5AU;
+                    ba->data[len - 1U] = 0xA5U;
+                    storeRoot(a, ba);
+                    fuzzRootTags[a] = 0U;
+                } else {
+                    size_t elems = (144000U + ((size_t)(b & 3U) * 32768U)) /
+                                   sizeof(HelixRef_t);
+                    FuzzObjArray *oa =
+                        (FuzzObjArray *)scalanative_GC_alloc_array(
+                            fuzzObjArrRtti, elems, sizeof(HelixRef_t));
+                    void *curB = loadRootLvb(b);
+                    if (curB != NULL &&
+                        HelixObject_SafeRtti((const Object *)curB) ==
+                            fuzzNodeRtti) {
+                        scalanative_GC_helix_atomic_store_ref(
+                            &oa->data[0], curB, __ATOMIC_RELEASE);
+                        scalanative_GC_helix_atomic_store_ref(
+                            &oa->data[elems - 1U], curB, __ATOMIC_RELEASE);
+                    }
+                    storeRoot(a, oa);
+                    fuzzRootTags[a] = 0U;
+                }
+                break;
+            }
+            case 12: { // Populate or clear weak slot pointing to FuzzNode
+                uint32_t wIdx = b & 1U;
+                void *curA = loadRootLvb(a);
+                if (curA != NULL && HelixObject_SafeRtti(
+                                        (const Object *)curA) == fuzzNodeRtti) {
+                    atomic_store_explicit(&fuzzWeakSlots[wIdx], (uintptr_t)curA,
+                                          memory_order_release);
+                } else {
+                    atomic_store_explicit(&fuzzWeakSlots[wIdx], 0U,
+                                          memory_order_release);
+                }
+                break;
+            }
+            case 13: { // Advisory frame-boundary VSync-slack hint & assist
+                static const uint64_t budgets[6] = {
+                    0ULL,    (uint64_t)(int64_t)-1000LL,
+                    500ULL,  2000ULL,
+                    8000ULL, 1000000ULL};
+                fuzzOomJmp = NULL;
+                scalanative_GC_frame_hint(budgets[b % 6U]);
+                fuzzOomJmp = &oomBuf;
+                break;
+            }
+            case 14: { // Barrier-aware arraycopy_refs (cross-array & overlap)
+                void *curA = loadRootLvb(a);
+                void *curB = loadRootLvb(b);
+                if (curA != NULL && curB != NULL &&
+                    HelixObject_SafeRtti((const Object *)curA) ==
+                        fuzzObjArrRtti &&
+                    HelixObject_SafeRtti((const Object *)curB) ==
+                        fuzzObjArrRtti) {
+                    FuzzObjArray *dst = (FuzzObjArray *)curA;
+                    FuzzObjArray *src = (FuzzObjArray *)curB;
+                    int32_t n = dst->header.length < src->header.length
+                                    ? dst->header.length
+                                    : src->header.length;
+                    if (n > 8) {
+                        n = 8;
+                    }
+                    if (n >= 2) {
+                        size_t cnt = (size_t)(n - 1);
+                        if (dst == src) {
+                            scalanative_GC_helix_arraycopy_refs(
+                                &dst->data[1], &src->data[0], cnt);
+                        } else {
+                            scalanative_GC_helix_arraycopy_refs(
+                                &dst->data[0], &src->data[0], cnt);
+                        }
+                    }
+                }
+                break;
+            }
+            case 15: { // Coalesced explicit collect + tail shrink
+                fuzzOomJmp = NULL;
+                scalanative_GC_collect();
+                (void)HelixHeap_TryShrinkTail(&helixHeap);
+                fuzzOomJmp = &oomBuf;
+                break;
+            }
             }
         }
         verifyAllRoots();
     }
     fuzzOomJmp = NULL;
 
+    atomic_store_explicit(&fuzzWeakSlots[0], 0U, memory_order_release);
+    atomic_store_explicit(&fuzzWeakSlots[1], 0U, memory_order_release);
     for (uint32_t i = 0U; i < FUZZ_ROOT_SLOTS; i++) {
         storeRoot(i, NULL);
         fuzzRootTags[i] = 0U;
     }
+    atomic_store_explicit(&helixHeap.frameLoopActiveUntilNs, 0ULL,
+                          memory_order_relaxed);
     HelixMutatorThread_ReturnToHost(currentMutatorThread);
     return 0;
 }

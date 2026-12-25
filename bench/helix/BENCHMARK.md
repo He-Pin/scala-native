@@ -54,6 +54,7 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 ./bench/helix/suites/medium_buf.py --gc both --tiers 64M,256M,1G,4G
 ./bench/helix/suites/game_loop.py --profiles helix,helix_eco,commix
 ./bench/helix/suites/fuzz.py --seed 20261223 --trials 12 --max-stw-ms 1.0
+./bench/helix/suites/fuzz.py --seed 20261223 --trials 12 --checkmark --verify --quarantine 4
 ```
 
 ---
@@ -69,7 +70,7 @@ Always run benchmarks on a **quiet host** (stop background `sbt` servers first v
 | `actor_vt` | `suites/actor_vt.py` | Two strictly separate sub-benchmark processes: (1) Pekko-style MPSC `ActorPingPong` scaling `1M actors / GiB` (`64M -> 64k`, `256M_tight -> 1M`, `1G -> 1M` .. `12G -> 12M`), and (2) real `delimcc_oneshot` parked `VtPingPong` with periodic SATB unpark storms & stack-exclusive anchor checks (RAM/page-size capped) |
 | `medium_buf` | `suites/medium_buf.py` | Bimodal `(0.55R, 0.72R, 1.18R, 1.56R)` Pekko Streams / Kafka / Columnar `Array[Byte]` (`OLD_LEAF`) + `Array[AnyRef]` batch-index buffer pool across `64M, 256M, 1G, 4G` (Helix 4× Logical Medium Super-Regions vs Commix: throughput MB/s, peak RSS, STW/TTSP, zero corruptions) |
 | `game_loop` | `suites/game_loop.py` | Real-time 50/60/120 FPS game-engine frame loop across Playdate-class (`16M`, `GC_NPROCS=1`, 50 FPS `20 ms`), mobile (`32M`, 60 FPS), handheld (`64M`, 120 FPS), console (`256M`, 120 FPS), and desktop (`1G`, 120 FPS) comparing `Helix Performance`, `Helix Eco`, and `Commix` on Frame P50/P99/P99.9/Max, 1%/0.1% Low FPS, Dropped Frames, post-menu Wakeup Frame, and STW/TTSP |
-| `fuzz` | `suites/fuzz.py` | Randomly samples valid `GC_INITIAL_HEAP_SIZE`, `GC_MAXIMUM_HEAP_SIZE`, `GC_HELIX_REGION_SIZE`, `GC_NPROCS`, young ratios, old trigger, tenuring age, groups, periodic GC, and THP under strict RAM caps (`min(ram_fraction * effective_ram, max_heap_cap_gb)`) |
+| `fuzz` | `suites/fuzz.py` | Randomly samples valid Waves 0–2B.4 parameters (`GC_INITIAL_HEAP_SIZE`, `GC_MAXIMUM_HEAP_SIZE`, `GC_HELIX_REGION_SIZE`, `GC_NPROCS`, young ratios, old trigger, tenuring age, groups up to 32, periodic GC, THP, `POWER_MODE`, `SOFT_MAX_HEAP_SIZE`, `MAX_YOUNG_SIZE`, `INTENSITY`, `PRETOUCH`) across all 5 workloads (`grpc`, `scalafmt`, `medium_buf`, `game_loop`, `sjsonnet`) under strict RAM caps (`min(ram_fraction * effective_ram, max_heap_cap_gb)`), supporting `--checkmark`, `--verify`, `--quarantine`, `--race-jitter`, `--stress-evac`, and `--max-stw-ms` |
 
 Presets in `./bench/helix/run.py`:
 - `--preset quick`: `sjsonnet` (5 reps, 5 tiers), `http4s` (`16M,32M,64M,128M,4G,12G`), `scalafmt` (1 round, Helix only), `game_loop` (3 tiers, 240 frames).
