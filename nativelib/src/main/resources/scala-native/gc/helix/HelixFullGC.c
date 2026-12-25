@@ -417,8 +417,19 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
             if (atomic_load_explicit(&r->top, memory_order_acquire) <= base) {
                 continue;
             }
-            visitObjectPreciseSlots(heap, (Object *)base, true,
-                                    fullUpdateSlotVisitor, NULL);
+            Object *hObj = (Object *)base;
+            visitObjectPreciseSlots(heap, hObj, true, fullUpdateSlotVisitor,
+                                    NULL);
+            // Reference subclasses are small fixed-size objects and cannot be
+            // Humongous; lock this invariant in debug builds and preserve
+            // ReferentSlot updating (isStrong = false, matching non-Humongous
+            // path below) as defense-in-depth in release builds.
+            uint8_t refKind = HelixObject_SafeReferenceKind(hObj);
+            assert(refKind == 0U);
+            if (UNLIKELY(refKind != 0U)) {
+                fullUpdateSlotVisitor(heap, HelixObject_ReferentSlot(hObj),
+                                      false, hObj, NULL);
+            }
         } else if (st != HELIX_REGION_HUMONGOUS_CONT) {
             uintptr_t base =
                 HelixRegion_Base(heap->heapBase, heap->regionShift, i);

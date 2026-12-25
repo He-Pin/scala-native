@@ -1261,7 +1261,34 @@ typedef struct SatbDyingCSetBridgeCtx {
     size_t bridgeCap;
     uint32_t committed;
     bool isSTW;
+    uint32_t liveCacheRIdx;
+    size_t liveCacheBytes;
 } SatbDyingCSetBridgeCtx;
+
+static inline void satbBridgeFlushLiveBytes(HelixHeap *heap,
+                                            SatbDyingCSetBridgeCtx *bctx) {
+    if (bctx->liveCacheBytes > 0U && bctx->liveCacheRIdx != UINT32_MAX) {
+        atomic_fetch_add_explicit(&heap->regions[bctx->liveCacheRIdx].liveBytes,
+                                  bctx->liveCacheBytes, memory_order_relaxed);
+        bctx->liveCacheBytes = 0U;
+        bctx->liveCacheRIdx = UINT32_MAX;
+    }
+}
+
+static inline void satbBridgeAddLiveBytes(HelixHeap *heap,
+                                          SatbDyingCSetBridgeCtx *bctx,
+                                          uint32_t rIdx, size_t sz) {
+    if (UNLIKELY(sz == 0U)) {
+        return;
+    }
+    if (LIKELY(bctx->liveCacheRIdx == rIdx)) {
+        bctx->liveCacheBytes += sz;
+        return;
+    }
+    satbBridgeFlushLiveBytes(heap, bctx);
+    bctx->liveCacheRIdx = rIdx;
+    bctx->liveCacheBytes = sz;
+}
 
 static inline void
 satbBridgeInit(SatbDyingCSetBridgeCtx *bctx, HelixLocalStack *oldStack,
@@ -1279,9 +1306,13 @@ satbBridgeInit(SatbDyingCSetBridgeCtx *bctx, HelixLocalStack *oldStack,
     bctx->bridgeCap = 512U;
     bctx->committed = committed;
     bctx->isSTW = isSTW;
+    bctx->liveCacheRIdx = UINT32_MAX;
+    bctx->liveCacheBytes = 0U;
 }
 
-static inline void satbBridgeDestroy(SatbDyingCSetBridgeCtx *bctx) {
+static inline void satbBridgeDestroy(HelixHeap *heap,
+                                     SatbDyingCSetBridgeCtx *bctx) {
+    satbBridgeFlushLiveBytes(heap, bctx);
     if (bctx->bridgeItems != NULL && bctx->bridgeItems != bctx->inlineBuf) {
         free(bctx->bridgeItems);
     }
@@ -1391,11 +1422,12 @@ static void satbBridgeProcessTarget(HelixHeap *heap, Object *target,
             }
             size_t g = HelixHeap_GranuleIndex(heap, addr);
             if (HelixBitmap_SetAtomic(&heap->liveBitmap, g)) {
-                // Keep `liveBitmap => liveBytes` exact in case `r` becomes
-                // emergency-pinned before Finish-Young STW.
-                atomic_fetch_add_explicit(&r->liveBytes,
-                                          HelixObject_SizeFromHeader(target, h),
-                                          memory_order_relaxed);
+                // Accumulate per-region liveBytes and flush via
+                // `satbBridgeDestroy` (strictly before Finish-Young /
+                // Finish-Old-Mark STW inspect `liveBytes`) so `liveBitmap =>
+                // liveBytes` stays exact if `r` is emergency-pinned.
+                satbBridgeAddLiveBytes(heap, bctx, rIdx,
+                                       HelixObject_SizeFromHeader(target, h));
                 if (!HelixObject_IsPointerFree(rtti)) {
                     satbBridgePush(bctx, target);
                 }
@@ -1590,10 +1622,9 @@ static void rewriteOldQueueForYoungCSetSTW(
                         } else {
                             size_t g = HelixHeap_GranuleIndex(heap, addr);
                             if (HelixBitmap_SetAtomic(&heap->liveBitmap, g)) {
-                                atomic_fetch_add_explicit(
-                                    &heap->regions[rIdx].liveBytes,
-                                    HelixObject_SizeFromHeader(obj, h),
-                                    memory_order_relaxed);
+                                satbBridgeAddLiveBytes(
+                                    heap, &bctx, rIdx,
+                                    HelixObject_SizeFromHeader(obj, h));
                                 if (!HelixObject_IsPointerFree(
                                         HelixObject_RttiFromHeader(h))) {
                                     satbBridgePush(&bctx, obj);
@@ -1620,7 +1651,7 @@ static void rewriteOldQueueForYoungCSetSTW(
         if (bctx.bridgeCount > 0U) {
             drainSatbDyingCSetBridge(heap, &bctx);
         }
-        satbBridgeDestroy(&bctx);
+        satbBridgeDestroy(heap, &bctx);
         HelixLocalStack_Flush(&bridgeWeakStack);
         HelixSpanLocal_Flush(&bridgeSpans);
     }
@@ -1738,10 +1769,9 @@ static void preRewriteOldQueueOutsideSTW(
                                 size_t g = HelixHeap_GranuleIndex(heap, addr);
                                 if (HelixBitmap_SetAtomic(&heap->liveBitmap,
                                                           g)) {
-                                    atomic_fetch_add_explicit(
-                                        &heap->regions[rIdx].liveBytes,
-                                        HelixObject_SizeFromHeader(obj, h),
-                                        memory_order_relaxed);
+                                    satbBridgeAddLiveBytes(
+                                        heap, &bctx, rIdx,
+                                        HelixObject_SizeFromHeader(obj, h));
                                     if (!HelixObject_IsPointerFree(rtti)) {
                                         satbBridgePush(&bctx, obj);
                                     }
@@ -1773,7 +1803,7 @@ static void preRewriteOldQueueOutsideSTW(
         if (bctx.bridgeCount > 0U) {
             drainSatbDyingCSetBridge(heap, &bctx);
         }
-        satbBridgeDestroy(&bctx);
+        satbBridgeDestroy(heap, &bctx);
         HelixLocalStack_Flush(&bridgeYoungStack);
         HelixLocalStack_Flush(&bridgeWeakStack);
         HelixSpanLocal_Flush(&bridgeSpans);

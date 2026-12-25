@@ -345,9 +345,12 @@ typedef struct HelixHeap {
     _Atomic(uint64_t) *scannableRegionBitmap;
     _Atomic(uint64_t) *youngRegionBitmap;
     uint32_t freeBitmapWords;
-    _Atomic(uint32_t) freeRegionCount;
+    // Cache-line isolated hot region counters (prevent false sharing between
+    // read-mostly bitmap pointers, mutator Young refill/free bursts, and
+    // Old/Humongous/emergency updates).
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) freeRegionCount;
     _Atomic(uint32_t) youngRegionCount;
-    _Atomic(uint32_t) oldRegionCount;
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) oldRegionCount;
     _Atomic(uint32_t) humongousRegionCount;
     _Atomic(uint32_t) emergencyRegionId;
     atomic_bool emergencyClaimed;
@@ -470,15 +473,18 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t pacerCoalescedWakeups;
     // Telemetry for 4x Logical Medium Super-Regions (`(regionSize/2,
     // 2*regionSize]`): object allocations packed, 4x super-regions opened,
-    // and fragmented-heap fallbacks to standard Humongous.
-    atomic_uint_fast64_t mediumSuperRegionAllocs;
+    // and fragmented-heap fallbacks to standard Humongous, plus concurrent
+    // mutator stall counter (cache-line isolated from read-mostly phase/flag
+    // lines above and monotonic lifecycle booleans below).
+    _Alignas(HELIX_CACHE_LINE_SIZE)
+        atomic_uint_fast64_t mediumSuperRegionAllocs;
     atomic_uint_fast64_t mediumSuperRegionsOpened;
     atomic_uint_fast64_t mediumSuperFallbackHumongous;
     atomic_uint_fast64_t stalledMutators;
     // Monotonically flips false -> true on the first region free/recycle.
     // While false (e.g. Young GC #1), zero stale recycled-region pointers can
     // exist anywhere in the heap.
-    atomic_bool hasRecycledRegions;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_bool hasRecycledRegions;
     // Monotonically flips false -> true on the first Old/Humongous region free,
     // Full-STW dead-object sweep/recycle, `oldLiveBitmapValid = true` enable
     // (which lets Young GC skip dead pre-TAMS Old objects whose stale Young
@@ -518,22 +524,24 @@ typedef struct HelixHeap {
     HelixSpanRingPool *oldSpanRing;
 
     // -------------------------------------------------------------------------
-    // Cache-line isolated evacuation byte counters & free-space estimate
-    // metrics
+    // Cache-line isolated evacuation byte counters, mutator alloc counters,
+    // and read-mostly pacing/trigger thresholds (prevents GC worker PLAB
+    // flushes and mutator alloc-rate updates from invalidating read-mostly
+    // trigger/reserve cache lines on other cores).
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngPromotedBytes;
     atomic_uint_fast64_t youngEvacCopiedBytes;
-    atomic_uint_fast64_t directOldAllocBytes;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t directOldAllocBytes;
     atomic_uint_fast64_t lastDirectOldSampleNs;
-    atomic_uint_fast64_t promotionRateBps;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngAllocatedRegions;
+    uint64_t lastYoungAllocatedRegions;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t promotionRateBps;
     atomic_uint_fast64_t estimatedOldGcNs;
     uint64_t lastYoungGcTimeNs;
     _Atomic(uint32_t) oldTriggerMinRegions;
     // Adaptive Young GC pacing statistics (atomic, lock-free reads from
     // CheckTriggers): survival EWMA/peak in permille (0..1000), allocation
     // velocity (bytes/sec), and recent Young GC cycle duration (ns).
-    atomic_uint_fast64_t youngAllocatedRegions;
-    uint64_t lastYoungAllocatedRegions;
     atomic_uint_fast64_t youngSurvivalPermille;
     atomic_uint_fast64_t youngSurvivalPeakPermille;
     atomic_uint_fast64_t youngAllocRateBps;
@@ -800,6 +808,20 @@ typedef struct HelixHeap {
     uint32_t quarantineCount;
     uint32_t quarantineProtMask;
     uint32_t quarantineRing[HELIX_QUARANTINE_MAX_CAP];
+    // Exact RECLAIMING region accounting (protected by `regionLock`, or
+    // single-threaded shutdown / post-fork child recovery) so
+    // `HelixVerify_CheckSTW` catches orphaned RECLAIMING regions with zero
+    // false positives during concurrent bg decay/shrink/pretouch/zeroing:
+    // - `reclaimingDeferredCount`: regions transitioned to RECLAIMING by
+    //   `HelixHeap_DeferFreeRegionSTW` awaiting
+    //   `HelixVerify_ReleaseOrQuarantineBatch` (MUST be 0 at Full STW).
+    // - `reclaimingTransientCount`: regions temporarily held in RECLAIMING
+    //   across bounded lock-unlock-relock OS/zeroing/quarantine-evict windows.
+    uint32_t reclaimingDeferredCount;
+    uint32_t reclaimingTransientCount;
+    // Active callers in `HelixHeap_RefillEmergencyReserve` between
+    // `AllocRegion(RESERVED)` and `emergencyRegionId` install/return.
+    _Atomic(uint32_t) reservedRefillInFlight;
     atomic_uint_fast64_t verifyPasses;
     atomic_uint_fast64_t checkmarkPasses;
     atomic_uint_fast64_t histogramPrints;

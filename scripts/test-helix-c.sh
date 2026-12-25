@@ -6,52 +6,140 @@ COMPRESSED=0
 COMPRESSED_SHIFT=3
 STACKFRAME=0
 PRECISE_STACK=0
-for arg in "$@"; do
-  case "$arg" in
-    --asan)              MODE="asan" ;;
-    --tsan)              MODE="tsan" ;;
-    --ubsan)             MODE="ubsan" ;;
-    --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3 ;;
-    --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4 ;;
-    --stackframe)     STACKFRAME=1 ;;
-    --precise-stack)     PRECISE_STACK=1 ;;
+EXEC_MODE="auto"
+USE_CACHE=1
+HAS_SUITE=0
+HAS_FILTER=0
+HAS_PROFILE=0
+TEST_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --asan)              MODE="asan"; shift ;;
+    --lsan)              MODE="lsan"; shift ;;
+    --tsan)              MODE="tsan"; shift ;;
+    --ubsan)             MODE="ubsan"; shift ;;
+    --compressed)        COMPRESSED=1; COMPRESSED_SHIFT=3; shift ;;
+    --compressed-shift4) COMPRESSED=1; COMPRESSED_SHIFT=4; shift ;;
+    --stackframe)        STACKFRAME=1; shift ;;
+    --precise-stack)     PRECISE_STACK=1; shift ;;
+    --parallel)          EXEC_MODE="parallel"; shift ;;
+    --sequential)        EXEC_MODE="sequential"; shift ;;
+    --no-cache)          USE_CACHE=0; shift ;;
+    --profile)
+      HAS_PROFILE=1
+      TEST_ARGS+=(--profile)
+      shift
+      ;;
+    --suite)
+      [[ $# -ge 2 ]] || { echo "Missing value for --suite" >&2; exit 2; }
+      HAS_SUITE=1
+      TEST_ARGS+=(--suite "$2")
+      shift 2
+      ;;
+    --filter)
+      [[ $# -ge 2 ]] || { echo "Missing value for --filter" >&2; exit 2; }
+      HAS_FILTER=1
+      TEST_ARGS+=(--filter "$2")
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack]"
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]"
       exit 0
       ;;
     *)
-      echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--asan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack]" >&2
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--asan | --lsan | --tsan | --ubsan] [--compressed | --compressed-shift4] [--stackframe] [--precise-stack] [--parallel | --sequential] [--suite <name>] [--filter <substr>] [--profile] [--no-cache]" >&2
       exit 2
       ;;
   esac
 done
 
+REPEAT="${HELIX_TEST_REPEAT:-1}"
+case "$REPEAT" in
+  ''|*[!0-9]*) echo "ERROR: HELIX_TEST_REPEAT must be a positive integer, got '$REPEAT'" >&2; exit 2 ;;
+esac
+REPEAT=$((10#$REPEAT))
+if [[ "$REPEAT" -lt 1 ]]; then
+  echo "ERROR: HELIX_TEST_REPEAT must be >= 1, got '$REPEAT'" >&2
+  exit 2
+fi
+
+if [[ "$EXEC_MODE" == "parallel" && ( "$HAS_SUITE" -eq 1 || "$HAS_FILTER" -eq 1 ) ]]; then
+  echo "ERROR: --parallel cannot be combined with --suite or --filter." >&2
+  exit 2
+fi
+if [[ "$HAS_SUITE" -eq 1 || "$HAS_FILTER" -eq 1 || "$HAS_PROFILE" -eq 1 ]]; then
+  EXEC_MODE="sequential"
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$MODE" == "lsan" && -z "${CC:-}" && "$(uname -s)" == "Darwin" ]]; then
+  for brew_cc in /opt/homebrew/opt/llvm/bin/clang /usr/local/opt/llvm/bin/clang; do
+    if [[ -x "$brew_cc" ]]; then
+      CC="$brew_cc"
+      break
+    fi
+  done
+fi
 CC="${CC:-$(command -v clang-16 || command -v clang || command -v cc)}"
 BUILD_TMP_BASE="${HELIX_TEST_TMPDIR:-$ROOT/target/Debug}"
 mkdir -p "$BUILD_TMP_BASE"
 TMPWORK="$(mktemp -d "$BUILD_TMP_BASE/helix_gc_test.XXXXXX")"
 export TMPDIR="$TMPWORK"
 OUT="$TMPWORK/helix_gc_test"
-trap 'rm -rf "$TMPWORK"' EXIT
+OBJDIR=""
+PIDS=()
+SPIDS=()
+cleanup_test_helix() {
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    kill "${PIDS[@]}" 2>/dev/null || true
+  fi
+  if [[ "${#SPIDS[@]}" -gt 0 ]]; then
+    kill "${SPIDS[@]}" 2>/dev/null || true
+  fi
+  if [[ -n "$OBJDIR" && -d "$OBJDIR" ]]; then
+    rm -f "$OBJDIR"/*.tmp.$$.* "$OBJDIR/helix_gc_test.tmp.$$" "$OBJDIR/.link_manifest.tmp.$$"
+  fi
+  rm -rf "$TMPWORK"
+}
+trap cleanup_test_helix EXIT
+trap 'cleanup_test_helix; exit 130' INT
+trap 'cleanup_test_helix; exit 143' TERM
 
 SAN_FLAGS=()
+LINK_FLAGS=()
 RUN_PREFIX=()
 case "$MODE" in
   default) SAN_FLAGS=(-O2 -DGC_ASSERTIONS) ;;
   asan)
     SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
-    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=0}"
+    LINK_FLAGS=(-g -fsanitize=address)
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=1}"
+      export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
+    else
+      export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=0}"
+    fi
+    ;;
+  lsan)
+    SAN_FLAGS=(-O1 -g -fsanitize=address -fsanitize-address-use-after-return=never -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    LINK_FLAGS=(-g -fsanitize=address)
+    export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=0:detect_leaks=1}"
+    export HELIX_TEST_SHUTDOWN_AT_EXIT="${HELIX_TEST_SHUTDOWN_AT_EXIT:-1}"
     ;;
   tsan)
     SAN_FLAGS=(-O1 -g -fsanitize=thread -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    LINK_FLAGS=(-g -fsanitize=thread)
     if command -v setarch >/dev/null 2>&1 && [[ "$(uname -m)" == "x86_64" ]]; then
       RUN_PREFIX=(setarch x86_64 -R)
     fi
     export TSAN_OPTIONS="${TSAN_OPTIONS:-die_after_fork=0}"
     ;;
-  ubsan)   SAN_FLAGS=(-O1 -g -fsanitize=undefined,alignment -fno-sanitize-recover=all -fno-omit-frame-pointer -DGC_ASSERTIONS) ;;
+  ubsan)
+    SAN_FLAGS=(-O1 -g -fsanitize=undefined,alignment -fno-sanitize-recover=all -fno-omit-frame-pointer -DGC_ASSERTIONS)
+    LINK_FLAGS=(-g -fsanitize=undefined,alignment)
+    ;;
 esac
 
 CFG_FLAGS=(
@@ -68,6 +156,7 @@ CFG_FLAGS=(
   "-I$ROOT/nativelib/src/main/resources/scala-native"
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
   "-I$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
+  "-I$ROOT/nativelib/src/test/c/helix"
 )
 if "$CC" --version 2>/dev/null | grep -qi clang; then
   CFG_FLAGS+=(-Wthread-safety)
@@ -87,13 +176,62 @@ SRCS=()
 while IFS= read -r src; do
   SRCS+=("$src")
 done < <(
-  echo "$ROOT/nativelib/src/test/c/helix_gc_test.c"
+  find "$ROOT/nativelib/src/test/c/helix" -maxdepth 1 -name '*.c' | sort
   echo "$ROOT/nativelib/src/main/resources/scala-native/staticRoots.c"
   echo "$ROOT/nativelib/src/main/resources/scala-native/staticSections.c"
   find "$ROOT/nativelib/src/main/resources/scala-native/gc/helix" \
        "$ROOT/nativelib/src/main/resources/scala-native/gc/shared" \
        -name '*.c' | grep -v 'SafepointPollTrampoline' | sort
 )
+
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+JOBS="${HELIX_TEST_JOBS:-$NCPU}"
+case "$JOBS" in
+  ''|*[!0-9]*) echo "ERROR: HELIX_TEST_JOBS must be a positive integer, got '$JOBS'" >&2; exit 2 ;;
+esac
+JOBS=$((10#$JOBS))
+if [[ "$JOBS" -lt 1 ]]; then
+  echo "ERROR: HELIX_TEST_JOBS must be >= 1, got '$JOBS'" >&2
+  exit 2
+fi
+if [[ "$JOBS" -gt 8 ]]; then JOBS=8; fi
+
+# Persistent incremental object cache keyed by compiler + flags (with `-MMD`
+# header dependency checks so header edits always recompile affected TUs).
+if [[ "$ROOT" == *" "* ]]; then
+  USE_CACHE=0
+fi
+if [[ "$USE_CACHE" -eq 1 ]]; then
+  CC_VER="$("$CC" --version 2>/dev/null | head -n 1 || echo "$CC")"
+  KEY_RAW="${CC}|${CC_VER}|$(uname -s)-$(uname -m)|${SAN_FLAGS[*]}|${CFG_FLAGS[*]}"
+  if command -v shasum >/dev/null 2>&1; then
+    CFG_HASH="$(printf '%s' "$KEY_RAW" | shasum -a 256 | awk '{print substr($1,1,16)}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    CFG_HASH="$(printf '%s' "$KEY_RAW" | sha256sum | awk '{print substr($1,1,16)}')"
+  else
+    CFG_HASH="$(printf '%s' "$KEY_RAW" | cksum | awk '{print $1}')"
+  fi
+  OBJDIR="$BUILD_TMP_BASE/helix_c_cache/${MODE}_c${COMPRESSED}s${COMPRESSED_SHIFT}f${STACKFRAME}_${CFG_HASH}"
+else
+  OBJDIR="$TMPWORK/obj"
+fi
+mkdir -p "$OBJDIR"
+
+obj_is_fresh() {
+  local obj="$1"
+  local dep="$2"
+  local src="$3"
+  [[ -f "$obj" && -f "$dep" && "$obj" -nt "$src" ]] || return 1
+  local deps
+  deps="$(sed -e 's/\\$//' -e '1s/^[^:]*://' "$dep")"
+  local d
+  for d in $deps; do
+    if [[ ! -e "$d" || "$d" -nt "$obj" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
 
 LABEL="$MODE"
 if [[ "$COMPRESSED" -eq 1 ]]; then
@@ -102,17 +240,204 @@ fi
 if [[ "$STACKFRAME" -eq 1 ]]; then
   LABEL="${LABEL}+stackframe"
 fi
-echo "Building helix_gc_test ($LABEL) with $CC..."
-"$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" "${SRCS[@]}" -lpthread -lm -o "$OUT"
-if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "$OUT" >/dev/null 2>&1
-fi
-echo "Running helix_gc_test ($LABEL)..."
-if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
-  "${RUN_PREFIX[@]}" "$OUT"
+
+OBJS=()
+TO_COMPILE_SRCS=()
+TO_COMPILE_OBJS=()
+TO_COMPILE_DEPS=()
+if [[ "$USE_CACHE" -eq 1 ]] && command -v python3 >/dev/null 2>&1; then
+  STALE_LIST="$(python3 -I - "$ROOT" "$OBJDIR" "${SRCS[@]}" <<'PY'
+import os, sys
+root, objdir = sys.argv[1], sys.argv[2]
+srcs = sys.argv[3:]
+for src in srcs:
+    rel = src[len(root) + 1:] if src.startswith(root + "/") else src
+    key = rel.replace("/", "__")
+    if key.endswith(".c"):
+        key = key[:-2]
+    obj = os.path.join(objdir, key + ".o")
+    dep = os.path.join(objdir, key + ".d")
+    fresh = False
+    try:
+        obj_mt = os.path.getmtime(obj)
+        if obj_mt > os.path.getmtime(src) and os.path.isfile(dep):
+            with open(dep, "r") as f:
+                txt = f.read().replace("\\\n", " ")
+            parts = txt.split(":", 1)
+            if len(parts) == 2:
+                deps = parts[1].split()
+                fresh = all(os.path.exists(d) and os.path.getmtime(d) < obj_mt for d in deps)
+    except OSError:
+        fresh = False
+    print(("0" if fresh else "1") + "\t" + src + "\t" + obj + "\t" + dep)
+PY
+)"
+  while IFS=$'\t' read -r stale src obj dep; do
+    OBJS+=("$obj")
+    if [[ "$stale" == "1" ]]; then
+      TO_COMPILE_SRCS+=("$src")
+      TO_COMPILE_OBJS+=("$obj")
+      TO_COMPILE_DEPS+=("$dep")
+    fi
+  done <<< "$STALE_LIST"
 else
-  "$OUT"
+  for src in "${SRCS[@]}"; do
+    rel="${src#$ROOT/}"
+    safe_key="${rel//\//__}"
+    obj="$OBJDIR/${safe_key%.c}.o"
+    dep="$OBJDIR/${safe_key%.c}.d"
+    OBJS+=("$obj")
+    if [[ "$USE_CACHE" -eq 0 ]] || ! obj_is_fresh "$obj" "$dep" "$src"; then
+      TO_COMPILE_SRCS+=("$src")
+      TO_COMPILE_OBJS+=("$obj")
+      TO_COMPILE_DEPS+=("$dep")
+    fi
+  done
 fi
+
+REBUILD_COUNT="${#TO_COMPILE_SRCS[@]}"
+CACHED_BIN="$OBJDIR/helix_gc_test"
+MANIFEST_FILE="$OBJDIR/.link_manifest"
+CUR_MANIFEST="$(printf '%s\n' "${SRCS[@]}")"
+NEED_LINK=1
+if [[ "$USE_CACHE" -eq 1 && "$REBUILD_COUNT" -eq 0 && -x "$CACHED_BIN" && -f "$MANIFEST_FILE" ]]; then
+  if [[ "$(cat "$MANIFEST_FILE")" == "$CUR_MANIFEST" ]]; then
+    NEED_LINK=0
+    for obj in "${OBJS[@]}"; do
+      if [[ "$obj" -nt "$CACHED_BIN" ]]; then
+        NEED_LINK=1
+        break
+      fi
+    done
+  fi
+fi
+echo "Building helix_gc_test ($LABEL, ${REBUILD_COUNT}/${#SRCS[@]} TUs to compile, link=${NEED_LINK}, jobs=$JOBS) with $CC..."
+if [[ "$REBUILD_COUNT" -gt 0 ]]; then
+  PIDS=()
+  FAIL=0
+  for ((i = 0; i < REBUILD_COUNT; i++)); do
+    src="${TO_COMPILE_SRCS[$i]}"
+    obj="${TO_COMPILE_OBJS[$i]}"
+    dep="${TO_COMPILE_DEPS[$i]}"
+    tmp_obj="${obj}.tmp.$$.${i}"
+    tmp_dep="${dep}.tmp.$$.${i}"
+    (
+      "$CC" "${SAN_FLAGS[@]}" "${CFG_FLAGS[@]}" -MMD -MF "$tmp_dep" -MT "$obj" \
+        -c "$src" -o "$tmp_obj" && mv -f "$tmp_dep" "$dep" && mv -f "$tmp_obj" "$obj"
+    ) &
+    PIDS+=("$!")
+    if [[ "${#PIDS[@]}" -ge "$JOBS" ]]; then
+      for pid in "${PIDS[@]}"; do
+        if ! wait "$pid"; then FAIL=1; fi
+      done
+      PIDS=()
+    fi
+  done
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    for pid in "${PIDS[@]}"; do
+      if ! wait "$pid"; then FAIL=1; fi
+    done
+    PIDS=()
+  fi
+  if [[ "$FAIL" -ne 0 ]]; then
+    rm -f "$OBJDIR"/*.tmp.$$.*
+    echo "Compilation failed for helix_gc_test ($LABEL)" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$NEED_LINK" -eq 1 ]]; then
+  if [[ "$USE_CACHE" -eq 1 ]]; then
+    tmp_bin="${CACHED_BIN}.tmp.$$"
+    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" -lpthread -lm -o "$tmp_bin"
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+      codesign --force --sign - "$tmp_bin" >/dev/null 2>&1
+    fi
+    mv -f "$tmp_bin" "$CACHED_BIN"
+    printf '%s\n' "${SRCS[@]}" > "${MANIFEST_FILE}.tmp.$$"
+    mv -f "${MANIFEST_FILE}.tmp.$$" "$MANIFEST_FILE"
+    OUT="$CACHED_BIN"
+  else
+    "$CC" ${LINK_FLAGS[@]+"${LINK_FLAGS[@]}"} "${OBJS[@]}" -lpthread -lm -o "$OUT"
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+      codesign --force --sign - "$OUT" >/dev/null 2>&1
+    fi
+  fi
+else
+  OUT="$CACHED_BIN"
+fi
+
+if [[ "$EXEC_MODE" == "auto" ]]; then
+  if [[ "$REPEAT" -eq 1 && "$NCPU" -ge 8 ]]; then
+    EXEC_MODE="parallel"
+  else
+    EXEC_MODE="sequential"
+  fi
+fi
+
+run_single() {
+  if [[ ${#RUN_PREFIX[@]} -gt 0 ]]; then
+    "${RUN_PREFIX[@]}" "$OUT" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} "$@"
+  else
+    "$OUT" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} "$@"
+  fi
+}
+
+echo "Running helix_gc_test ($LABEL, mode=$EXEC_MODE, repeat=$REPEAT)..."
+for ((run_i = 1; run_i <= REPEAT; run_i++)); do
+  if [[ "$REPEAT" -gt 1 ]]; then
+    echo "--- Run ${run_i}/${REPEAT} ($LABEL) ---"
+  fi
+  if [[ "$EXEC_MODE" == "parallel" ]]; then
+    SUITES=()
+    while IFS= read -r suite_name; do
+      [[ -n "$suite_name" ]] && SUITES+=("$suite_name")
+    done < <(run_single --list-suites)
+    if [[ "${#SUITES[@]}" -eq 0 ]]; then
+      echo "ERROR: '$OUT --list-suites' returned 0 suites." >&2
+      exit 1
+    fi
+    # Each suite runs with GC_NPROCS=4; cap concurrent suites to NCPU/4 so
+    # parallel fanout assertions (Test 35/42/44) never starve for cores.
+    SUITE_PAR=$(( NCPU / 4 ))
+    if [[ "$SUITE_PAR" -lt 2 ]]; then SUITE_PAR=2; fi
+    if [[ "$SUITE_PAR" -gt "${#SUITES[@]}" ]]; then SUITE_PAR="${#SUITES[@]}"; fi
+    SPIDS=()
+    SLOGS=()
+    SNAMES=()
+    SFAIL=0
+    for s in "${SUITES[@]}"; do
+      slog="$TMPWORK/suite_${s}.log"
+      SLOGS+=("$slog")
+      SNAMES+=("$s")
+      while [[ "$(jobs -pr | wc -l | tr -d ' ')" -ge "$SUITE_PAR" ]]; do
+        sleep 0.05
+      done
+      ( run_single --suite "$s" ) >"$slog" 2>&1 &
+      SPIDS+=("$!")
+    done
+    for ((si = 0; si < ${#SPIDS[@]}; si++)); do
+      set +e
+      wait "${SPIDS[$si]}"
+      rc=$?
+      set -e
+      if [[ "$rc" -ne 0 ]]; then
+        echo "=== FAILED SUITE: ${SNAMES[$si]} (rc=$rc) ===" >&2
+        cat "${SLOGS[$si]}" >&2
+        SFAIL=1
+      else
+        cat "${SLOGS[$si]}"
+      fi
+    done
+    SPIDS=()
+    if [[ "$SFAIL" -ne 0 ]]; then
+      exit 1
+    fi
+    echo "=== ALL HELIX GC C TEST SUITES PASSED (${#SUITES[@]}/${#SUITES[@]} parallel) ==="
+  else
+    run_single
+  fi
+done
 
 if [[ "$STACKFRAME" -eq 1 ]]; then
   SF_OUT="$TMPWORK/helix_stack_frame_test"

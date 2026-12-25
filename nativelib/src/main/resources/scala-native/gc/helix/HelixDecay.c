@@ -860,6 +860,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         if (batchCount > 0U) {
             atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
                                       memory_order_relaxed);
+            heap->reclaimingTransientCount += batchCount;
         }
         mutex_unlock(&heap->regionLock);
 
@@ -871,6 +872,11 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
         // Return cooled regions to freeColdBitmap (or freeHotBitmap if madvise
         // failed and decayState stayed DIRTY).
         mutex_lock(&heap->regionLock);
+        assert(heap->reclaimingTransientCount >= batchCount);
+        heap->reclaimingTransientCount =
+            (heap->reclaimingTransientCount >= batchCount)
+                ? (heap->reclaimingTransientCount - batchCount)
+                : 0U;
         for (uint32_t i = 0; i < batchCount; i++) {
             uint32_t id = batch[i];
             HelixRegion *r = &heap->regions[id];
@@ -951,6 +957,7 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         atomic_store_explicit(&heap->regions[i].state, HELIX_REGION_RECLAIMING,
                               memory_order_release);
     }
+    heap->reclaimingTransientCount += shrinkCount;
     mutex_unlock(&heap->regionLock);
 
     // Phase 2: Release backing physical pages outside regionLock in a single
@@ -960,6 +967,11 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
     // Phase 3: Lower committedRegions if no concurrent TryGrow intervened;
     // otherwise return the cooled regions safely to freeColdBitmap.
     mutex_lock(&heap->regionLock);
+    assert(heap->reclaimingTransientCount >= shrinkCount);
+    heap->reclaimingTransientCount =
+        (heap->reclaimingTransientCount >= shrinkCount)
+            ? (heap->reclaimingTransientCount - shrinkCount)
+            : 0U;
     uint32_t curCommitted =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     if (curCommitted == oldCommitted) {

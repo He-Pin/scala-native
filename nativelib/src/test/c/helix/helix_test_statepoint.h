@@ -1,0 +1,23 @@
+// Entry points of the statepoint / precise-stack tests of the modular Helix GC
+// C test suite (see helix_test_statepoint.c).
+#ifndef HELIX_TEST_STATEPOINT_H
+#define HELIX_TEST_STATEPOINT_H
+
+void test_derived_pointer_pairing_and_zero_pin_relocation(void);
+void test_stackmap_register_loc_and_callee_saved_relocation(void);
+void test_stackmap_fp_indirect_relocation_and_fallback(void);
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+void test_parallel_root_scan_cursor_stealing(void);
+void test_stack_root_frame_relocation_and_unwind(void);
+void test_vt_stack_roots_swap_and_watermark_disarm(void);
+#endif
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+void test_stage14_gc_relocate_slice_end_to_end(void);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+void test_db08_vt_zero_pin_real_gc_cycle(void);
+void test_db08_orchestrator_vt_zero_pin(void);
+void test_db08_multishot_has_live_collector_guard(void);
+#endif
+#endif
+
+#endif // HELIX_TEST_STATEPOINT_H

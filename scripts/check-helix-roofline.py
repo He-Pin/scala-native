@@ -512,6 +512,8 @@ int main(void) {
 #define PROBE_FIELD(f) \
     printf("EXT_%s=%zu,%zu\n", #f, offsetof(HelixHeap, f), sizeof(((HelixHeap *)0)->f))
     PROBE_FIELD(heapCommittedBytes);
+    PROBE_FIELD(freeRegionCount);
+    PROBE_FIELD(oldRegionCount);
     PROBE_FIELD(activeYoungPool);
     PROBE_FIELD(activeOldCopyPool);
     PROBE_FIELD(activeOldLeafCopyPool);
@@ -522,6 +524,12 @@ int main(void) {
     PROBE_FIELD(activeMediumLeafPool);
     PROBE_FIELD(decayChurnSketch);
     PROBE_FIELD(gcCycleLock);
+    PROBE_FIELD(mediumSuperRegionAllocs);
+    PROBE_FIELD(hasRecycledRegions);
+    PROBE_FIELD(youngPromotedBytes);
+    PROBE_FIELD(directOldAllocBytes);
+    PROBE_FIELD(youngAllocatedRegions);
+    PROBE_FIELD(promotionRateBps);
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
     PROBE_FIELD(youngAssistInFlight);

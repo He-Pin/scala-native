@@ -1619,6 +1619,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     // freeing region bitmaps or unmapping heap storage.
     (void)HelixVerify_FlushQuarantine(heap);
     HelixMemoryControl_Shutdown(heap);
+    heap->reclaimingDeferredCount = 0U;
+    heap->reclaimingTransientCount = 0U;
+    atomic_store_explicit(&heap->reservedRefillInFlight, 0U,
+                          memory_order_relaxed);
     helix_cond_destroy(&heap->bgDoneCond);
     helix_cond_destroy(&heap->oldBgWakeCond);
     helix_cond_destroy(&heap->bgWakeCond);
@@ -2135,6 +2139,20 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             // or tail-shrink releases any resident pages faulted before fork().
             HelixVerify_EnsureRegionWritable(heap, i);
             HelixHeap_ClearRegionMetadata(heap, i, true);
+            uintptr_t rBase =
+                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+            atomic_store_explicit(&r->top, rBase, memory_order_relaxed);
+            atomic_store_explicit(&r->tams, rBase, memory_order_relaxed);
+            atomic_store_explicit(&r->liveBytes, 0U, memory_order_relaxed);
+            atomic_store_explicit(&r->permanentPinCount, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+            HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF |
+                                         HELIX_REGION_FLAG_LEAF_HIT |
+                                         HELIX_REGION_FLAG_HAS_FORWARDED |
+                                         HELIX_REGION_FLAG_SUPER_HEAD |
+                                         HELIX_REGION_FLAG_SUPER_CONT |
+                                         HELIX_REGION_FLAG_RAW_PTR);
             r->humongousSpan = 1U;
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
                                   memory_order_release);
@@ -2148,6 +2166,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
         helixUpdateRegionBitmaps(heap, i, postSt, postFlags);
     }
+    heap->reclaimingDeferredCount = 0U;
+    heap->reclaimingTransientCount = 0U;
+    atomic_store_explicit(&heap->reservedRefillInFlight, 0U,
+                          memory_order_relaxed);
     mutex_lock(&heap->regionLock);
     if (heap->decayWheel.nodes != NULL && heap->freeHotBitmap != NULL) {
         uint64_t wheelBaseNs = heap->decayWheel.currentNs;
@@ -3093,6 +3115,7 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                 atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
                                       memory_order_release);
             }
+            heap->reclaimingTransientCount += span;
             mutex_unlock(&heap->regionLock);
 
             // Direct mutator allocations (`preZeroAll == true`) pre-zero all 4
@@ -3140,6 +3163,11 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
             }
 
             mutex_lock(&heap->regionLock);
+            assert(heap->reclaimingTransientCount >= span);
+            heap->reclaimingTransientCount =
+                (heap->reclaimingTransientCount >= span)
+                    ? (heap->reclaimingTransientCount - span)
+                    : 0U;
             for (uint32_t k = 0U; k < span; k++) {
                 HelixRegion *r = &heap->regions[runStart + k];
                 uint32_t flags =
@@ -3554,6 +3582,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     helixUpdateRegionBitmaps(heap, regionId, HELIX_REGION_RECLAIMING,
                              HELIX_REGION_FLAG_NONE);
     HelixHeap_AccountRegionStateChange(heap, prevState, HELIX_REGION_FREE);
+    heap->reclaimingDeferredCount++;
     mutex_unlock(&heap->regionLock);
 }
 
@@ -3677,14 +3706,18 @@ static inline size_t helixSafeAlignedObjectSize(const Object *obj,
                                                 uintptr_t h) {
     size_t sz;
     if (HelixObject_IsForwardedWord(h)) {
-        const Object *fwd = HelixObject_ForwardedAddr(h);
+        const Object *fwd = (const Object *)HelixObject_ResolveForwarded(
+            HelixObject_ForwardedAddr(h));
         uintptr_t fh = HelixObject_LoadHeaderAcquire(fwd);
+        if (UNLIKELY(fh == 0U || HelixObject_IsForwardedWord(fh))) {
+            return 0U;
+        }
         sz = HelixObject_SizeFromHeader(fwd, fh);
     } else {
         sz = HelixObject_SizeFromHeader(obj, h);
     }
     if (sz < sizeof(ObjectHeader)) {
-        sz = sizeof(ObjectHeader);
+        return 0U;
     }
     return Helix_AlignUp(sz, HELIX_ALLOC_ALIGNMENT);
 }
@@ -3739,7 +3772,11 @@ static void materializeYoungRegionBitmapLocked(HelixHeap *heap,
                 curWordIdx = wIdx;
                 curWordMask = bit;
             }
-            p += helixSafeAlignedObjectSize(curObj, h);
+            size_t step = helixSafeAlignedObjectSize(curObj, h);
+            if (UNLIKELY(step == 0U)) {
+                break;
+            }
+            p += step;
         }
         if (curWordMask != 0ULL) {
             atomic_fetch_or_explicit(&heap->allocBitmap.words[curWordIdx],
@@ -3781,7 +3818,11 @@ bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
         if (UNLIKELY(HelixObject_IsForwardedWord(h))) {
             h = HelixObject_LoadHeaderAcquire(curObj);
         }
-        p += helixSafeAlignedObjectSize(curObj, h);
+        size_t step = helixSafeAlignedObjectSize(curObj, h);
+        if (UNLIKELY(step == 0U)) {
+            return false;
+        }
+        p += step;
     }
     return false;
 }
@@ -3846,7 +3887,11 @@ bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
             curWordIdx = wIdx;
             curWordMask = bit;
         }
-        p += helixSafeAlignedObjectSize(curObj, h);
+        size_t step = helixSafeAlignedObjectSize(curObj, h);
+        if (UNLIKELY(step == 0U)) {
+            break;
+        }
+        p += step;
         if (!matched && p > addr) {
             break;
         }
@@ -3968,6 +4013,9 @@ Object *HelixHeap_FindObjectContainingEx(HelixHeap *heap, uintptr_t addr,
                 return NULL;
             }
             size_t sz = helixSafeAlignedObjectSize(curObj, h);
+            if (UNLIKELY(sz == 0U)) {
+                return NULL;
+            }
             size_t g = HelixHeap_GranuleIndex(heap, p);
             size_t wIdx = g >> 6;
             // Cache one valid object-start anchor per 512B bitmap word crossed
@@ -4739,7 +4787,9 @@ size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap) {
     // Runs strictly inside STW while all mutators are parked at safepoints.
     size_t flushed = 0U;
     if (atomic_load_explicit(&heap->specialPendingHead, memory_order_acquire) !=
-        NULL) {
+            NULL ||
+        atomic_load_explicit(&heap->specialDrainStatus, memory_order_acquire) !=
+            HELIX_SPECIAL_DRAIN_IDLE) {
         HelixSpecialChunk *toFree = NULL;
         helix_mutex_lock(&heap->specialObjectsLock);
         bool ok = helixDrainPendingSpecialChunksLocked(heap, &toFree, &flushed);

@@ -33,7 +33,9 @@ jobs:
       - name: Test Helix GC C unit tests
         if: matrix.mode == 'debug'
         timeout-minutes: 5
-        run: ./scripts/test-helix-c.sh
+        run: |
+          ./scripts/test-helix-c.sh
+          ./scripts/test-helix-c.sh --lsan
       - name: Test GC
         timeout-minutes: 45
         env:

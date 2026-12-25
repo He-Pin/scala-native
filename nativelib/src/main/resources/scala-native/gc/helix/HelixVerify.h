@@ -41,12 +41,22 @@ void HelixVerify_SetQuarantine(HelixHeap *heap, uint32_t cap, bool protNone);
 void HelixVerify_SetStressEvac(HelixHeap *heap, bool enabled);
 void HelixVerify_SetRaceJitter(HelixHeap *heap, bool enabled);
 
-// Full-phase STW invariant verifier (free-bitmap conservation, copier stripe
-// quiescence, specialOldPrefix generational invariant, OLD_LEAF pointer-free
-// invariant, zero dangling CSet/inactive/forwarded refs, and Finish-Young
-// Old->Young dirty card coverage). No-op when `!heap->verifyEnabled`.
+// Full-phase STW invariant verifier (full Region state-count conservation,
+// FREE/RECLAIMING orphan & residue scan, bitmap/decay-wheel/active-pool
+// consistency, post-Full-STW reclamation assertions, copier stripe quiescence,
+// full specialObjects/RAW_PTR/weakSlotRegions integrity, OLD_LEAF purity, zero
+// dangling CSet/inactive/forwarded refs, and Finish-Young Old->Young dirty card
+// coverage). No-op when `!heap->verifyEnabled`.
 void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
                           uint8_t csetTag, uint8_t pinDomainMask);
+
+// Testable variant returning false + static string literal `*outReason` (valid
+// for process lifetime; set to NULL on pass when `outReason != NULL`) instead
+// of calling `abort()` when `abortOnFail == false` (used by Gate-A negative
+// injection checks). Runs regardless of `heap->verifyEnabled`.
+bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
+                            uint8_t csetTag, uint8_t pinDomainMask,
+                            bool abortOnFail, const char **outReason);
 
 // Independently snapshot t=0 roots (conservative stacks, registers, TLS,
 // customRoots, dynamic roots) inside Init-Old-Mark STW so Final-Mark Shadow

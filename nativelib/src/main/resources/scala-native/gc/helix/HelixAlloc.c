@@ -939,9 +939,13 @@ void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
         UINT32_MAX) {
         return;
     }
+    atomic_fetch_add_explicit(&heap->reservedRefillInFlight, 1U,
+                              memory_order_acq_rel);
     HelixRegion *r =
         HelixHeap_AllocRegion(heap, HELIX_REGION_RESERVED, 0, false);
     if (r == NULL) {
+        atomic_fetch_sub_explicit(&heap->reservedRefillInFlight, 1U,
+                                  memory_order_release);
         return;
     }
     uint32_t expected = UINT32_MAX;
@@ -953,9 +957,13 @@ void HelixHeap_RefillEmergencyReserve(HelixHeap *heap) {
         // regionLock so zero regions leak and no non-atomic metadata memsets
         // race with concurrent Old GC phases.
         returnUntouchedFreshRegion(heap, r, HELIX_REGION_RESERVED);
+        atomic_fetch_sub_explicit(&heap->reservedRefillInFlight, 1U,
+                                  memory_order_release);
         return;
     }
     atomic_store_explicit(&heap->emergencyClaimed, false, memory_order_release);
+    atomic_fetch_sub_explicit(&heap->reservedRefillInFlight, 1U,
+                              memory_order_release);
 }
 
 static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {

@@ -1,0 +1,310 @@
+// Helix GC C test suite runner.
+// Supports running all suites sequentially (default) or filtering by suite /
+// test name (`--suite <name>`, `--filter <substr>`, `--profile`).
+#include "helix_test_common.h"
+#include "helix_test_statepoint.h"
+
+typedef struct HelixTestEntry {
+    const char *suite;
+    const char *name;
+    void (*fn)(void);
+} HelixTestEntry;
+
+static const HelixTestEntry kHelixTests[] = {
+    // Core suite (Tests 1-16)
+    {"core", "test_bitmap", test_bitmap},
+    {"core", "test_crdt", test_crdt},
+    {"core", "test_grouping", test_grouping},
+    {"core", "test_plab_undo_retire_dirty_limit_and_active_young_verify",
+     test_plab_undo_retire_dirty_limit_and_active_young_verify},
+    {"core", "test_young_gc_and_pinning", test_young_gc_and_pinning},
+    {"core", "test_old_group_gc_and_crdt", test_old_group_gc_and_crdt},
+    {"core", "test_barriers_cas_and_arraycopy",
+     test_barriers_cas_and_arraycopy},
+    {"core", "test_humongous_and_weak_refs", test_humongous_and_weak_refs},
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {"core", "test_multithreaded_online_soak", test_multithreaded_online_soak},
+#endif
+    {"core", "test_virtual_thread_support", test_virtual_thread_support},
+    {"core", "test_compact_object_headers", test_compact_object_headers},
+    {"core", "test_compact_strings_support", test_compact_strings_support},
+    {"core", "test_pr5082_signals_and_async_weakref_callback",
+     test_pr5082_signals_and_async_weakref_callback},
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {"core", "test_pr5766_lockfree_mutator_admit",
+     test_pr5766_lockfree_mutator_admit},
+#endif
+    {"core", "test_pr5792_alignment_workstack_and_recoverable_oom",
+     test_pr5792_alignment_workstack_and_recoverable_oom},
+    {"core", "test_lazy_slice_zeroing_and_pinned_young_tenuring",
+     test_lazy_slice_zeroing_and_pinned_young_tenuring},
+    {"core", "test_intragroup_pinned_old_region_updates_peer_refs",
+     test_intragroup_pinned_old_region_updates_peer_refs},
+
+    // Concurrency suite (Tests 17-36)
+    {"concurrency", "test_concurrent_weak_reference_processing",
+     test_concurrent_weak_reference_processing},
+    {"concurrency", "test_header_identity_hash_and_active_copy_region_packing",
+     test_header_identity_hash_and_active_copy_region_packing},
+    {"concurrency", "test_adaptive_young_pacing_and_lvb_mid_path",
+     test_adaptive_young_pacing_and_lvb_mid_path},
+    {"concurrency", "test_v6_fast_alloc_layout_and_exact_metrics",
+     test_v6_fast_alloc_layout_and_exact_metrics},
+    {"concurrency", "test_double_card_table_swap_and_pinned_young_single_pass",
+     test_double_card_table_swap_and_pinned_young_single_pass},
+    {"concurrency", "test_green_tea_span_marking_and_simd",
+     test_green_tea_span_marking_and_simd},
+    {"concurrency", "test_inplace_tenured_young_anchors_only_old_mark",
+     test_inplace_tenured_young_anchors_only_old_mark},
+    {"concurrency", "test_old_group_linear_predrain_and_shared_tlab_snapshot",
+     test_old_group_linear_predrain_and_shared_tlab_snapshot},
+    {"concurrency", "test_parallel_deferred_reclaim_and_multitb_region_sizing",
+     test_parallel_deferred_reclaim_and_multitb_region_sizing},
+    {"concurrency", "test_root_filter_young_only_and_old_group",
+     test_root_filter_young_only_and_old_group},
+    {"concurrency", "test_old_lvb_copy_queue_and_young_mark_separation",
+     test_old_lvb_copy_queue_and_young_mark_separation},
+    {"concurrency", "test_lp64_atomics_and_satb_livebitmap_filter",
+     test_lp64_atomics_and_satb_livebitmap_filter},
+    {"concurrency", "test_stats_exit_deadlock_and_races",
+     test_stats_exit_deadlock_and_races},
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    {"concurrency", "test_corunning_young_during_old_phase1_mark",
+     test_corunning_young_during_old_phase1_mark},
+#endif
+    {"concurrency", "test_large_crosscard_old_array_and_crdt_race",
+     test_large_crosscard_old_array_and_crdt_race},
+#ifndef _WIN32
+    {"concurrency", "test_posix_fork_after_gc_and_active_flags",
+     test_posix_fork_after_gc_and_active_flags},
+#endif
+    {"concurrency", "test_clone_barrier_weak_reference",
+     test_clone_barrier_weak_reference},
+    {"concurrency", "test_old_weakref_to_pinned_young_keeps_card_dirty",
+     test_old_weakref_to_pinned_young_keeps_card_dirty},
+#ifndef _WIN32
+    {"concurrency", "test_fork_recovery_materializing_and_non_cset_0b11",
+     test_fork_recovery_materializing_and_non_cset_0b11},
+#endif
+    {"concurrency", "test_pointer_free_leaf_bypass",
+     test_pointer_free_leaf_bypass},
+    {"concurrency", "test_simd_swar_cards_and_active_prefix_sweep",
+     test_simd_swar_cards_and_active_prefix_sweep},
+    {"concurrency", "test_preemptive_old_phase4_fullcore_young_gc",
+     test_preemptive_old_phase4_fullcore_young_gc},
+    {"concurrency", "test_two_gear_cursor_and_humongous_work_span_balance",
+     test_two_gear_cursor_and_humongous_work_span_balance},
+    {"concurrency", "test_resumed_vt_prune_table_shrink_and_tail_decay",
+     test_resumed_vt_prune_table_shrink_and_tail_decay},
+
+    // Scaling suite (Tests 37-54)
+    {"scaling", "test_power_of_2_work_chunks_and_medium_tlab_bypass",
+     test_power_of_2_work_chunks_and_medium_tlab_bypass},
+    {"scaling", "test_striped_active_region_pool_and_anti_orphan_race",
+     test_striped_active_region_pool_and_anti_orphan_race},
+    {"scaling", "test_lowest_address_free_bitmaps_and_humongous_run",
+     test_lowest_address_free_bitmaps_and_humongous_run},
+    {"scaling", "test_dynamic_tenuring_and_adaptive_tlab",
+     test_dynamic_tenuring_and_adaptive_tlab},
+    {"scaling", "test_full_stw_pin_aware_sweep_and_recycled_gaps",
+     test_full_stw_pin_aware_sweep_and_recycled_gaps},
+    {"scaling", "test_worker_slot_skew_oracle_and_cache_line_audit",
+     test_worker_slot_skew_oracle_and_cache_line_audit},
+    {"scaling", "test_phase4_delta_to_rset_demotion",
+     test_phase4_delta_to_rset_demotion},
+    {"scaling", "test_stw_parallel_root_stealing_and_vt_young_clean_skip",
+     test_stw_parallel_root_stealing_and_vt_young_clean_skip},
+    {"scaling", "test_young_promo_from_young_only_card_marks_old_delta",
+     test_young_promo_from_young_only_card_marks_old_delta},
+    {"scaling", "test_chasing_mode_lifecycle_and_emergency_reserve_cas",
+     test_chasing_mode_lifecycle_and_emergency_reserve_cas},
+    {"scaling", "test_asymmetric_membarrier_safepoint_handshake",
+     test_asymmetric_membarrier_safepoint_handshake},
+    {"scaling", "test_verified_evac_live_old_filter_and_fixed_cap_decay",
+     test_verified_evac_live_old_filter_and_fixed_cap_decay},
+    {"scaling", "test_round2_satb_corun_bridge_full_oom_and_compact_pacing",
+     test_round2_satb_corun_bridge_full_oom_and_compact_pacing},
+    {"scaling",
+     "test_zeroed_blob_rescue_materialize_reserve_and_skip_escalation",
+     test_zeroed_blob_rescue_materialize_reserve_and_skip_escalation},
+    {"scaling", "test_satb_stale_slot_safety_and_humongous_reserve_protection",
+     test_satb_stale_slot_safety_and_humongous_reserve_protection},
+    {"scaling", "test_vt_unpark_old_satb_snapshot_and_signal_reentrant_admit",
+     test_vt_unpark_old_satb_snapshot_and_signal_reentrant_admit},
+    {"scaling", "test_compressed_references_end_to_end",
+     test_compressed_references_end_to_end},
+    {"scaling",
+     "test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices",
+     test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices},
+
+    // Verify & Policy suite (Tests 55-65)
+    {"verify_policy",
+     "test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking",
+     test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking},
+    {"verify_policy",
+     "test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy",
+     test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy},
+    {"verify_policy",
+     "test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon",
+     test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon},
+    {"verify_policy",
+     "test_wave2b2_span_ring_simd_filter_checkmark_and_histogram",
+     test_wave2b2_span_ring_simd_filter_checkmark_and_histogram},
+    {"verify_policy",
+     "test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags",
+     test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags},
+    {"verify_policy", "test_wave2b3_medium_super_regions_and_new_simd",
+     test_wave2b3_medium_super_regions_and_new_simd},
+    {"verify_policy",
+     "test_pr5430_runtime_class_pool_compressed_refs_and_roots",
+     test_pr5430_runtime_class_pool_compressed_refs_and_roots},
+    {"verify_policy", "test_wave2b4_game_loop_pcore_reservation_and_frame_hint",
+     test_wave2b4_game_loop_pcore_reservation_and_frame_hint},
+    {"verify_policy",
+     "test_wave31_pinned_young_tenure_tams_and_phase4_young_limit",
+     test_wave31_pinned_young_tenure_tams_and_phase4_young_limit},
+    {"verify_policy",
+     "test_wave31_step1_no_corpse_resurrection_and_array_slice_drain",
+     test_wave31_step1_no_corpse_resurrection_and_array_slice_drain},
+    {"verify_policy",
+     "test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation",
+     test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation},
+
+    // Embedded & Caffeine suite (Tests 66-74)
+    {"embedded_caffeine",
+     "test_wave32_nommu_backing_store_arena_and_playdate_realloc",
+     test_wave32_nommu_backing_store_arena_and_playdate_realloc},
+    {"embedded_caffeine",
+     "test_wave32_micro_regions_16k_32k_and_odd_rset_cards",
+     test_wave32_micro_regions_16k_32k_and_odd_rset_cards},
+    {"embedded_caffeine",
+     "test_boxed_interior_pointers_keep_young_medium_humongous_alive",
+     test_boxed_interior_pointers_keep_young_medium_humongous_alive},
+    {"embedded_caffeine", "test_workqueue_lockfree_mpsc_and_free_cache",
+     test_workqueue_lockfree_mpsc_and_free_cache},
+    {"embedded_caffeine", "test_wave_c3_striped_pinned_pool_and_probe_rehash",
+     test_wave_c3_striped_pinned_pool_and_probe_rehash},
+    {"embedded_caffeine", "test_wave_c5_simd_freq_sketch_decay_and_grouping",
+     test_wave_c5_simd_freq_sketch_decay_and_grouping},
+    {"embedded_caffeine", "test_wave_c4_window_climber_young_ratio_pacing",
+     test_wave_c4_window_climber_young_ratio_pacing},
+    {"embedded_caffeine", "test_wave_c6_decay_wheel_pacer_and_cyclic_simd",
+     test_wave_c6_decay_wheel_pacer_and_cyclic_simd},
+    {"embedded_caffeine",
+     "test_wave_c7_verify_conservation_orphans_full_and_specials",
+     test_wave_c7_verify_conservation_orphans_full_and_specials},
+
+    // Statepoint & precise-stack suite (helix-directbc)
+    {"statepoint", "test_derived_pointer_pairing_and_zero_pin_relocation",
+     test_derived_pointer_pairing_and_zero_pin_relocation},
+    {"statepoint", "test_stackmap_register_loc_and_callee_saved_relocation",
+     test_stackmap_register_loc_and_callee_saved_relocation},
+    {"statepoint", "test_stackmap_fp_indirect_relocation_and_fallback",
+     test_stackmap_fp_indirect_relocation_and_fallback},
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+    {"statepoint", "test_parallel_root_scan_cursor_stealing",
+     test_parallel_root_scan_cursor_stealing},
+    {"statepoint", "test_stack_root_frame_relocation_and_unwind",
+     test_stack_root_frame_relocation_and_unwind},
+    {"statepoint", "test_vt_stack_roots_swap_and_watermark_disarm",
+     test_vt_stack_roots_swap_and_watermark_disarm},
+#endif
+#if defined(SCALANATIVE_HELIX_STACKFRAME)
+    {"statepoint", "test_stage14_gc_relocate_slice_end_to_end",
+     test_stage14_gc_relocate_slice_end_to_end},
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    {"statepoint", "test_db08_vt_zero_pin_real_gc_cycle",
+     test_db08_vt_zero_pin_real_gc_cycle},
+    {"statepoint", "test_db08_orchestrator_vt_zero_pin",
+     test_db08_orchestrator_vt_zero_pin},
+    {"statepoint", "test_db08_multishot_has_live_collector_guard",
+     test_db08_multishot_has_live_collector_guard},
+#endif
+#endif
+};
+
+int main(int argc, char **argv) {
+    const size_t total = sizeof(kHelixTests) / sizeof(kHelixTests[0]);
+    const char *suiteFilter = NULL;
+    const char *nameFilter = NULL;
+    bool profile = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--suite") == 0 && i + 1 < argc) {
+            suiteFilter = argv[++i];
+        } else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            nameFilter = argv[++i];
+        } else if (strcmp(argv[i], "--profile") == 0) {
+            profile = true;
+        } else if (strcmp(argv[i], "--list-suites") == 0) {
+            for (size_t s = 0; s < total; s++) {
+                bool seen = false;
+                for (size_t p = 0; p < s; p++) {
+                    if (strcmp(kHelixTests[p].suite, kHelixTests[s].suite) ==
+                        0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    printf("%s\n", kHelixTests[s].suite);
+                }
+            }
+            return 0;
+        } else {
+            fprintf(stderr,
+                    "Usage: %s [--suite <name>] [--filter <substr>] "
+                    "[--profile] [--list-suites]\n",
+                    argv[0]);
+            return 2;
+        }
+    }
+
+    // Configure compact 8M..32M test heap with 256KB regions (32..128
+    // regions) so young GC, old grouping, CRDT, and chasing mode trigger
+    // aggressively.
+    setenv("GC_INITIAL_HEAP_SIZE", "8M", 1);
+    setenv("GC_MAXIMUM_HEAP_SIZE", "32M", 1);
+    setenv("GC_HELIX_REGION_SIZE", "256K", 1);
+    setenv("GC_NPROCS", "4", 1);
+
+    initTestRttis();
+    scalanative_GC_init();
+    verifyStartupLazyInvariantsImmediatelyAfterInit();
+    currentThreadInfo.isInitialized = true;
+
+    size_t ran = 0U;
+    for (size_t i = 0; i < total; i++) {
+        if (suiteFilter != NULL &&
+            strcmp(kHelixTests[i].suite, suiteFilter) != 0) {
+            continue;
+        }
+        if (nameFilter != NULL &&
+            strstr(kHelixTests[i].name, nameFilter) == NULL) {
+            continue;
+        }
+        long long t0 = profile ? Time_current_nanos() : 0LL;
+        kHelixTests[i].fn();
+        if (profile) {
+            long long dtUs = (Time_current_nanos() - t0) / 1000LL;
+            printf("[PROFILE] %6lld.%03lld ms  %-17s  %s\n", dtUs / 1000LL,
+                   dtUs % 1000LL, kHelixTests[i].suite, kHelixTests[i].name);
+        }
+        ran++;
+    }
+    if (ran == 0U) {
+        fprintf(stderr, "ERROR: 0 tests matched (suite=%s filter=%s)\n",
+                suiteFilter ? suiteFilter : "*", nameFilter ? nameFilter : "*");
+        return 2;
+    }
+
+    if (getenv("HELIX_TEST_SHUTDOWN_AT_EXIT") != NULL) {
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        HelixHeap_Shutdown(&helixHeap);
+    }
+
+    printf("=== ALL HELIX GC C TESTS PASSED (%zu tests%s%s%s%s) ===\n", ran,
+           suiteFilter ? ", suite=" : "", suiteFilter ? suiteFilter : "",
+           nameFilter ? ", filter=" : "", nameFilter ? nameFilter : "");
+    return 0;
+}

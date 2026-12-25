@@ -1897,6 +1897,7 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
         if (batchCount > 0U) {
             atomic_fetch_sub_explicit(&heap->freeRegionCount, batchCount,
                                       memory_order_relaxed);
+            heap->reclaimingTransientCount += batchCount;
         }
         atomic_store_explicit(
             &heap->memCtrl.pretouchPendingRange,
@@ -2010,6 +2011,11 @@ uint32_t HelixMemoryControl_PretouchStep(HelixHeap *heap,
     }
 
     mutex_lock(&heap->regionLock);
+    assert(heap->reclaimingTransientCount >= batchCount);
+    heap->reclaimingTransientCount =
+        (heap->reclaimingTransientCount >= batchCount)
+            ? (heap->reclaimingTransientCount - batchCount)
+            : 0U;
     uint32_t restoreCommitted =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     uint32_t restoredCount = 0U;
