@@ -32,11 +32,18 @@
 //      off-heap) under the compiled shift (3 or 4)
 //   6. Production `objectHeader.h` / `HelixObject.h` 29-bit compact `lockWord`
 //      identity-hash x `HELIX_FORWARDING_TAG` (0b11) orthogonality
-//   7. Non-vacuous Gate A (`-DHELIX_CBMC_BROKEN_MODEL=1`): placed at the VERY
-//      END of `main()` AFTER all 6 `__CPROVER_assume` chains and asserting
-//      against PRODUCTION `HelixSimd_InHeapMask16Compressed` output, so CBMC
-//      MUST prove BOTH reachability of the entire proof (zero UNSAT assumes)
-//      AND detect a broken unbiased comparison on the production filter.
+//   7. Production `HelixSimd_SketchHalve64B` bit-exact SWAR parity over full
+//      64B blocks + algebraic NEON/AVX2/SSE2 shift-mask & odd-nibble lane
+//      non-overflow equivalence across all 2^8 bytes & 2^16 adjacent byte pairs
+//   8. Production `HelixFreqSketch` (256B) & `HelixFreqSketch64` (64B) Init,
+//      4-bit saturation, Increment, Frequency <= 15, Halve monotonicity
+//      (`size <= oldSize >> 1`, `freq' == freq >> 1`), auto-aging, Reset, and
+//      NULL safety with zero OOB/UB
+//   9. Non-vacuous Gate A (`-DHELIX_CBMC_BROKEN_MODEL=1`): placed at the VERY
+//      END of `main()` AFTER all 7 `__CPROVER_assume` chains (Sections 1..8)
+//      and asserting against PRODUCTION `HelixSimd_InHeapMask16Compressed`, so
+//      CBMC MUST prove BOTH reachability of the entire proof (zero UNSAT
+//      assumes) AND detect a broken unbiased comparison on production filter.
 // =============================================================================
 
 #ifdef NDEBUG
@@ -52,6 +59,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifndef SCALANATIVE_GC_HELIX
 #define SCALANATIVE_GC_HELIX 1
@@ -60,6 +68,7 @@
 #define SCALANATIVE_COMPACT_OBJECT_HEADER 1
 #define SCALANATIVE_COMPACT_CLASS_REF_SHIFT 32
 
+#include "HelixFreqSketch.h"
 #include "HelixHeap.h"
 #include "HelixObject.h"
 #include "HelixSimd.h"
@@ -116,6 +125,16 @@ static uint32_t refPopcount64(uint64_t w) {
         c += (uint32_t)((w >> i) & 1ULL);
     }
     return c;
+}
+
+static uint8_t refHalveNibbleByte(uint8_t b) {
+    uint8_t lo = b & 0x0FU;
+    uint8_t hi = (uint8_t)(b >> 4);
+    return (uint8_t)((lo >> 1) | ((hi >> 1) << 4));
+}
+
+static uint32_t refOddNibbleByte(uint8_t b) {
+    return (uint32_t)(b & 1U) + (uint32_t)((b >> 4) & 1U);
 }
 
 int main(void) {
@@ -446,9 +465,311 @@ int main(void) {
         assert(fwd != hdr);
     }
 
+    // =========================================================================
+    // 7. `HelixSimd_SketchHalve64B` SWAR Parity & NEON/AVX2/SSE2 Equivalence
+    // =========================================================================
+    {
+        // 7a. Exhaustive algebraic equivalence across ALL 2^8 bytes & ALL 2^16
+        // adjacent byte pairs (NEON byte shift-mask, AVX2/SSE2 16-bit lane
+        // shift-mask, and 4-vector nibble-carry-free odd-counter accumulation).
+        uint8_t sb0 = nondet_uint8();
+        uint8_t sb1 = nondet_uint8();
+        uint8_t sb2 = nondet_uint8();
+        uint8_t sb3 = nondet_uint8();
+        uint8_t sb4 = nondet_uint8();
+        uint8_t sb5 = nondet_uint8();
+        uint8_t sb6 = nondet_uint8();
+        uint8_t sb7 = nondet_uint8();
+
+        assert(((uint8_t)(sb0 >> 1) & 0x77U) == refHalveNibbleByte(sb0));
+        assert(refPopcount8((uint8_t)(sb0 & 0x11U)) == refOddNibbleByte(sb0));
+
+        // AVX2/SSE2 16-bit `_mm_srli_epi16(v, 1) & 0x7777` equivalence:
+        uint16_t pair16 = (uint16_t)sb0 | (uint16_t)((uint16_t)sb1 << 8);
+        uint16_t halved16 = (uint16_t)((pair16 >> 1) & 0x7777U);
+        assert((uint8_t)(halved16 & 0xFFU) == refHalveNibbleByte(sb0));
+        assert((uint8_t)(halved16 >> 8) == refHalveNibbleByte(sb1));
+
+        // SSE2/AVX2 4-vector odd-nibble byte sum (zero nibble carry/overflow):
+        uint8_t oddSum4 = (uint8_t)((sb0 & 0x11U) + (sb1 & 0x11U) +
+                                    (sb2 & 0x11U) + (sb3 & 0x11U));
+        uint8_t oddSum4B = (uint8_t)((sb4 & 0x11U) + (sb5 & 0x11U) +
+                                     (sb6 & 0x11U) + (sb7 & 0x11U));
+        uint8_t loSum = oddSum4 & 0x0FU;
+        uint8_t hiSum = (uint8_t)(oddSum4 >> 4);
+        assert(loSum <= 4U && hiSum <= 4U);
+        assert((uint32_t)(loSum + hiSum) ==
+               refOddNibbleByte(sb0) + refOddNibbleByte(sb1) +
+                   refOddNibbleByte(sb2) + refOddNibbleByte(sb3));
+
+        // Verify 16-bit `_mm_srli_epi16(sum, 4) & 0x0F0F` high-nibble extract:
+        uint16_t sumPair =
+            (uint16_t)oddSum4 | (uint16_t)((uint16_t)oddSum4B << 8);
+        uint16_t hiPair = (uint16_t)((sumPair >> 4) & 0x0F0FU);
+        assert((uint8_t)(hiPair & 0xFFU) == hiSum);
+        assert((uint8_t)(hiPair >> 8) == (uint8_t)(oddSum4B >> 4));
+
+        // NEON 4-vector `vcntq_u8` byte-lane sum <= 8 <= 255:
+        uint32_t neonOddLane = refPopcount8((uint8_t)(sb0 & 0x11U)) +
+                               refPopcount8((uint8_t)(sb1 & 0x11U)) +
+                               refPopcount8((uint8_t)(sb2 & 0x11U)) +
+                               refPopcount8((uint8_t)(sb3 & 0x11U));
+        assert(neonOddLane <= 8U && neonOddLane <= 255U);
+
+        // 7b. Production `HelixSimd_SketchHalve64B` bit-exact SWAR parity over
+        // a full 64B block with symbolic fill + symbolic word/lane boundaries
+        // (universal `symIdx < 64` verifies write-back across ALL 64 bytes).
+        uint8_t fillB = nondet_uint8();
+        _Alignas(64) uint8_t blk[64];
+        memset(blk, (int)fillB, sizeof(blk));
+        blk[0] = sb0;
+        blk[7] = sb1;
+        blk[8] = sb2;
+        blk[15] = sb3;
+        blk[31] = sb4;
+        blk[32] = sb5;
+        blk[48] = sb6;
+        blk[63] = sb7;
+
+        size_t symIdx = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(symIdx < 64U);
+#else
+        symIdx = 17U;
+#endif
+        uint8_t origAtIdx = blk[symIdx];
+        uint32_t expectedOdd = 56U * refOddNibbleByte(fillB) +
+                               refOddNibbleByte(sb0) + refOddNibbleByte(sb1) +
+                               refOddNibbleByte(sb2) + refOddNibbleByte(sb3) +
+                               refOddNibbleByte(sb4) + refOddNibbleByte(sb5) +
+                               refOddNibbleByte(sb6) + refOddNibbleByte(sb7);
+
+        uint32_t gotOdd = HelixSimd_SketchHalve64B(blk);
+        assert(gotOdd == expectedOdd);
+        assert(gotOdd <= 128U);
+        assert(blk[0] == refHalveNibbleByte(sb0));
+        assert(blk[7] == refHalveNibbleByte(sb1));
+        assert(blk[8] == refHalveNibbleByte(sb2));
+        assert(blk[15] == refHalveNibbleByte(sb3));
+        assert(blk[31] == refHalveNibbleByte(sb4));
+        assert(blk[32] == refHalveNibbleByte(sb5));
+        assert(blk[48] == refHalveNibbleByte(sb6));
+        assert(blk[63] == refHalveNibbleByte(sb7));
+        assert(blk[symIdx] == refHalveNibbleByte(origAtIdx));
+        assert((blk[symIdx] & 0x88U) == 0U);
+    }
+
+    // =========================================================================
+    // 8. `HelixFreqSketch` (256B) & `HelixFreqSketch64` (64B) Invariants
+    // =========================================================================
+    {
+        // 8a. Exhaustive 4-bit counter saturation & sibling-nibble isolation.
+        uint8_t cell = nondet_uint8();
+        uint32_t nibIdx = nondet_uint32() & 1U;
+        uint32_t targetShift = nibIdx << 2;
+        uint32_t otherShift = (1U - nibIdx) << 2;
+        uint8_t origTarget = (uint8_t)((cell >> targetShift) & 0x0FU);
+        uint8_t origOther = (uint8_t)((cell >> otherShift) & 0x0FU);
+        bool incOk = helixFreqSketchIncCounter(&cell, nibIdx);
+        assert(((cell >> otherShift) & 0x0FU) == origOther);
+        if (origTarget == 15U) {
+            assert(!incOk);
+            assert(((cell >> targetShift) & 0x0FU) == 15U);
+        } else {
+            assert(incOk);
+            assert(((cell >> targetShift) & 0x0FU) ==
+                   (uint8_t)(origTarget + 1U));
+        }
+
+        // 8b. Hash-mixer shift/signed-overflow UB smoke check under CBMC's
+        // `--undefined-shift-check --signed-overflow-check` across all 2^32
+        // keys (kept single-instance so `--slice-formula` avoids bit-blasting
+        // duplicate 3-stage symbolic 32-bit multipliers).
+        uint32_t anyKey = nondet_uint32();
+        uint32_t anyR = helixFreqSketchRehash(helixFreqSketchSpread(anyKey));
+        (void)anyR;
+
+        // 8c. Primary `HelixFreqSketch` (4 x 64B = 512 counters).
+        // Select keys symbolically across edge classes (0, small, high-bit,
+        // UINT32_MAX) so CBMC proves exact counter/aging/halve invariants
+        // without blowing up SAT over 3 chained symbolic multipliers into a
+        // 256-byte MUX array.
+        HelixFreqSketch sk;
+        uint32_t symSample = nondet_uint32();
+        uint8_t sel1 = nondet_uint8() & 3U;
+        uint8_t sel2 = nondet_uint8() & 3U;
+        uint32_t k1 = (sel1 == 0U)   ? 0U
+                      : (sel1 == 1U) ? 42U
+                      : (sel1 == 2U) ? 0x80000001U
+                                     : UINT32_MAX;
+        uint32_t k2 = (sel2 == 0U)   ? 1U
+                      : (sel2 == 1U) ? 42U
+                      : (sel2 == 2U) ? 0x7FFFFFFEU
+                                     : 0xDEADBEEFU;
+
+        // Zero-initialized struct lazy sampleSize clamping on Increment/Reset.
+        memset(&sk, 0, sizeof(sk));
+        HelixFreqSketch_Increment(&sk, k1);
+        assert(HelixFreqSketch_SampleSize(&sk) ==
+               HELIX_FREQ_SKETCH_DEFAULT_SAMPLE_SIZE);
+        assert(HelixFreqSketch_Size(&sk) == 1U);
+        assert(HelixFreqSketch_Frequency(&sk, k1) >= 1U);
+        sk.sampleSize = 0U;
+        HelixFreqSketch_Reset(&sk);
+        assert(HelixFreqSketch_SampleSize(&sk) ==
+               HELIX_FREQ_SKETCH_DEFAULT_SAMPLE_SIZE);
+
+        HelixFreqSketch_Init(&sk, symSample);
+        assert(HelixFreqSketch_Size(&sk) == 0U);
+        assert(HelixFreqSketch_HalveCount(&sk) == 0ULL);
+        assert(HelixFreqSketch_SampleSize(&sk) >=
+                   HELIX_FREQ_SKETCH_MIN_SAMPLE_SIZE &&
+               HelixFreqSketch_SampleSize(&sk) <=
+                   HELIX_FREQ_SKETCH_MAX_SAMPLE_SIZE &&
+               HelixFreqSketch_SampleSize(&sk) <
+                   8U * HELIX_FREQ_SKETCH_ROW_COUNTERS);
+        assert(HelixFreqSketch_Frequency(&sk, k1) == 0U);
+
+        HelixFreqSketch_Increment(&sk, k1);
+        uint32_t f1 = HelixFreqSketch_Frequency(&sk, k1);
+        assert(f1 >= 1U && f1 <= HELIX_FREQ_SKETCH_MAX_FREQ);
+        assert(HelixFreqSketch_Size(&sk) == 1U);
+
+        HelixFreqSketch_Increment(&sk, k1);
+        uint32_t f2 = HelixFreqSketch_Frequency(&sk, k1);
+        assert(f2 >= 2U && f2 <= HELIX_FREQ_SKETCH_MAX_FREQ && f2 >= f1);
+
+        HelixFreqSketch_Increment(&sk, k2);
+        uint32_t fk2 = HelixFreqSketch_Frequency(&sk, k2);
+        assert(fk2 >= 1U && fk2 <= HELIX_FREQ_SKETCH_MAX_FREQ);
+        assert(HelixFreqSketch_Frequency(&sk, k1) <=
+               HELIX_FREQ_SKETCH_MAX_FREQ);
+
+        uint32_t oldSize = sk.size;
+        uint32_t fBefore = HelixFreqSketch_Frequency(&sk, k1);
+        uint32_t odd = HelixFreqSketch_Halve(&sk);
+        assert(odd <= HELIX_FREQ_SKETCH_TOTAL_COUNTERS);
+        uint32_t expSize =
+            (oldSize > (odd >> 2)) ? ((oldSize - (odd >> 2)) >> 1) : 0U;
+        assert(sk.size == expSize && sk.size <= oldSize &&
+               sk.size <= (oldSize >> 1));
+        assert(HelixFreqSketch_Frequency(&sk, k1) == (fBefore >> 1));
+        assert(HelixFreqSketch_HalveCount(&sk) == 1ULL);
+
+        // Automatic aging when Increment reaches `sampleSize` (post-halve
+        // counters are <= 2 < 15, so Increment adds & triggers Halve).
+        sk.size = sk.sampleSize - 1U;
+        HelixFreqSketch_Increment(&sk, k1);
+        assert(HelixFreqSketch_HalveCount(&sk) == 2ULL);
+        assert(sk.size < sk.sampleSize);
+
+        // End-to-end TinyLFU saturated-key anti-flooding contract through
+        // public `Increment` (matches Caffeine `FrequencySketch.java:179`):
+        // when all 4 counters for a key are already 15, `Increment` does NOT
+        // wrap to 0, does NOT advance `size`, and does NOT trigger spurious
+        // aging even at `size == sampleSize - 1U`. Full-table saturation is
+        // mathematically unreachable in live use because `MAX_SAMPLE_SIZE`
+        // (`768`) < `8 * rowWidth` (`1024`).
+        memset(sk.table, 0xFF, sizeof(sk.table));
+        sk.size = sk.sampleSize - 1U;
+        uint64_t satHalves = sk.halveCount;
+        assert(HelixFreqSketch_Frequency(&sk, k1) ==
+               HELIX_FREQ_SKETCH_MAX_FREQ);
+        HelixFreqSketch_Increment(&sk, k1);
+        assert(HelixFreqSketch_Frequency(&sk, k1) ==
+               HELIX_FREQ_SKETCH_MAX_FREQ);
+        assert(sk.size == sk.sampleSize - 1U && sk.halveCount == satHalves);
+
+        // Underflow-free depth-normalized Halve formula across ALL 2^32 `size`
+        // values on the all-0xFF table (`oddAny == 512`, `oddSamples == 128`),
+        // exercising the full non-zero underflow boundary `0 <= anySize <= 128`
+        // and verifying every counter drops cleanly from 15 to 7 (`0x77`).
+        uint32_t anySize = nondet_uint32();
+        sk.size = anySize;
+        uint32_t oddAny = HelixFreqSketch_Halve(&sk);
+        uint32_t expAny =
+            (anySize > (oddAny >> 2)) ? ((anySize - (oddAny >> 2)) >> 1) : 0U;
+        assert(oddAny == HELIX_FREQ_SKETCH_TOTAL_COUNTERS);
+        assert(sk.size == expAny && sk.size <= anySize &&
+               sk.size <= (anySize >> 1));
+        assert(HelixFreqSketch_Frequency(&sk, k1) == 7U);
+
+        uint32_t savedSample = sk.sampleSize;
+        HelixFreqSketch_Reset(&sk);
+        assert(sk.size == 0U && sk.halveCount == 0ULL);
+        assert(sk.sampleSize == savedSample);
+        assert(HelixFreqSketch_Frequency(&sk, k1) == 0U);
+
+        // NULL safety across all public accessors & mutators.
+        HelixFreqSketch_Init(NULL, 0U);
+        HelixFreqSketch_Reset(NULL);
+        HelixFreqSketch_Increment(NULL, k1);
+        assert(HelixFreqSketch_Frequency(NULL, k1) == 0U);
+        assert(HelixFreqSketch_Halve(NULL) == 0U);
+        assert(HelixFreqSketch_Size(NULL) == 0U);
+        assert(HelixFreqSketch_SampleSize(NULL) == 0U);
+        assert(HelixFreqSketch_HalveCount(NULL) == 0ULL);
+
+        // 8d. Single-cache-line `HelixFreqSketch64` (128 counters).
+        HelixFreqSketch64 sk64;
+        memset(&sk64, 0, sizeof(sk64));
+        HelixFreqSketch64_Increment(&sk64, k1);
+        assert(HelixFreqSketch64_SampleSize(&sk64) ==
+               HELIX_FREQ_SKETCH64_DEFAULT_SAMPLE_SIZE);
+        HelixFreqSketch64_Init(&sk64, symSample);
+        assert(sk64.size == 0U && sk64.halveCount == 0ULL);
+        assert(sk64.sampleSize >= HELIX_FREQ_SKETCH64_MIN_SAMPLE_SIZE &&
+               sk64.sampleSize <= HELIX_FREQ_SKETCH64_MAX_SAMPLE_SIZE &&
+               sk64.sampleSize < 8U * HELIX_FREQ_SKETCH64_ROW_COUNTERS);
+        HelixFreqSketch64_Increment(&sk64, k1);
+        HelixFreqSketch64_Increment(&sk64, k1);
+        uint32_t f64Before = HelixFreqSketch64_Frequency(&sk64, k1);
+        assert(f64Before >= 2U && f64Before <= HELIX_FREQ_SKETCH_MAX_FREQ);
+        uint32_t sz64Before = sk64.size;
+        uint32_t odd64 = HelixFreqSketch64_Halve(&sk64);
+        assert(odd64 <= HELIX_FREQ_SKETCH64_TOTAL_COUNTERS);
+        uint32_t expSz64 = (sz64Before > (odd64 >> 2))
+                               ? ((sz64Before - (odd64 >> 2)) >> 1)
+                               : 0U;
+        assert(sk64.size == expSz64 && sk64.size <= sz64Before &&
+               sk64.size <= (sz64Before >> 1));
+        assert(HelixFreqSketch64_Frequency(&sk64, k1) == (f64Before >> 1));
+        sk64.size = sk64.sampleSize - 1U;
+        HelixFreqSketch64_Increment(&sk64, k2);
+        assert(sk64.halveCount == 2ULL && sk64.size < sk64.sampleSize);
+        // Mirror TinyLFU saturated-key anti-flooding + non-zero underflow
+        // boundary (`odd64Any == 128`, `oddSamples == 32`) on `Sketch64`.
+        memset(sk64.table, 0xFF, sizeof(sk64.table));
+        sk64.size = sk64.sampleSize - 1U;
+        HelixFreqSketch64_Increment(&sk64, k1);
+        assert(HelixFreqSketch64_Frequency(&sk64, k1) ==
+               HELIX_FREQ_SKETCH_MAX_FREQ);
+        assert(sk64.size == sk64.sampleSize - 1U && sk64.halveCount == 2ULL);
+        sk64.size = anySize;
+        uint32_t odd64Any = HelixFreqSketch64_Halve(&sk64);
+        uint32_t exp64Any = (anySize > (odd64Any >> 2))
+                                ? ((anySize - (odd64Any >> 2)) >> 1)
+                                : 0U;
+        assert(odd64Any == HELIX_FREQ_SKETCH64_TOTAL_COUNTERS);
+        assert(sk64.size == exp64Any && sk64.size <= anySize &&
+               sk64.size <= (anySize >> 1));
+        assert(HelixFreqSketch64_Frequency(&sk64, k1) == 7U);
+        HelixFreqSketch64_Reset(&sk64);
+        assert(sk64.size == 0U && HelixFreqSketch64_Frequency(&sk64, k1) == 0U);
+        HelixFreqSketch64_Init(NULL, 0U);
+        HelixFreqSketch64_Reset(NULL);
+        HelixFreqSketch64_Increment(NULL, k1);
+        assert(HelixFreqSketch64_Frequency(NULL, k1) == 0U);
+        assert(HelixFreqSketch64_Halve(NULL) == 0U);
+        assert(HelixFreqSketch64_Size(NULL) == 0U);
+        assert(HelixFreqSketch64_SampleSize(NULL) == 0U);
+        assert(HelixFreqSketch64_HalveCount(NULL) == 0ULL);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
-    // Gate A (placed AFTER ALL 6 `__CPROVER_assume` chains): proves BOTH
-    // (a) the entire proof path through Sections 1..6 is reachable /
+    // Gate A (placed AFTER ALL 7 `__CPROVER_assume` chains across Sections
+    // 1..8): proves BOTH
+    // (a) the entire proof path through Sections 1..8 is reachable /
     // non-vacuous
     //     (any UNSAT assume would make this unreachable and fail Gate A!), AND
     // (b) a buggy unbiased signed comparison disagrees with production

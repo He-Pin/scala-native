@@ -370,6 +370,21 @@ typedef struct HelixDeferredCardRange {
     uint32_t regionId;
 } HelixDeferredCardRange;
 
+static inline void
+helixYoungYieldIfStopPending(HelixHeap *heap,
+                             HelixSpecialBatchBuf *specialBatch) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                      memory_order_relaxed))) {
+        HelixSpecialBatch_Flush(heap, specialBatch);
+        HelixSynchronizer_YieldForPendingStw();
+    }
+#else
+    (void)heap;
+    (void)specialBatch;
+#endif
+}
+
 void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     helix_resetWorkerPlabs(heap);
     const bool isParallel =
@@ -419,6 +434,13 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixSpanLocal coOldSpans;
     HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
     HelixYoungWorkerStats stats = {0, 0};
+    // Worker-local RAW_PTR survivor chunk handle (lock-free MPSC + Caffeine-
+    // style 3-state atomic Drain-by-Winner amortizes `specialObjectsLock`
+    // 254:1+). Safe because `HelixHeap_AllocCopyEx` /
+    // `HelixHeap_AllocMediumCopy` are park-free, every worker yield uses
+    // `helixYoungYieldIfStopPending`, and `HelixHeap_RunYoungEvacTask` joins
+    // all workers before Finish-Young STW.
+    HelixSpecialBatchBuf specialBatch = {0};
     HelixYoungPlabSet *youngPlabs = helixWorkerYoungPlabs();
     HelixAllocBuffer *oldPlab = &(*helixWorkerOldPlab());
     HelixAllocBuffer *oldLeafPlab = &(*helixWorkerOldLeafPlab());
@@ -465,7 +487,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
 
     for (;;) {
         if (isParallel) {
-            HelixSynchronizer_YieldIfStopPending();
+            helixYoungYieldIfStopPending(heap, &specialBatch);
         }
         size_t cur = 0U;
         size_t scanEnd = 0U;
@@ -748,6 +770,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 .youngPlabs = youngPlabs,
                                 .oldPlab = oldPlab,
                                 .oldLeafPlab = oldLeafPlab,
+                                .specialBatch = &specialBatch,
                             };
                             helix_scanYoungRangePreciseSlots(
                                 heap, rIdx, cardStart, rangeEnd, 0,
@@ -813,6 +836,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     .youngPlabs = youngPlabs,
                     .oldPlab = oldPlab,
                     .oldLeafPlab = oldLeafPlab,
+                    .specialBatch = &specialBatch,
                 };
                 scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                      HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
@@ -858,11 +882,11 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     uint32_t step2Objs = 0U;
     for (;;) {
         if (isParallel) {
-            HelixSynchronizer_YieldIfStopPending();
+            helixYoungYieldIfStopPending(heap, &specialBatch);
         }
         for (;;) {
             if (isParallel && UNLIKELY((step2Objs++ & 63U) == 63U)) {
-                HelixSynchronizer_YieldIfStopPending();
+                helixYoungYieldIfStopPending(heap, &specialBatch);
             }
             while (pfCount < 8U) {
                 void *nextRaw = HelixLocalStack_Pop(&local);
@@ -914,6 +938,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .youngPlabs = youngPlabs,
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
+                .specialBatch = &specialBatch,
             };
             uintptr_t oh = HelixObject_LoadHeaderAcquire(obj);
             if (UNLIKELY(oh == 0U || HelixObject_IsForwardedWord(oh))) {
@@ -1013,6 +1038,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .youngPlabs = youngPlabs,
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
+                .specialBatch = &specialBatch,
             };
             youngVisitArrayRange(heap, ah, (size_t)ySlice.startIdx,
                                  (size_t)ySlice.endIdx, &sctx, &local,
@@ -1084,6 +1110,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         .youngPlabs = youngPlabs,
                         .oldPlab = oldPlab,
                         .oldLeafPlab = oldLeafPlab,
+                        .specialBatch = &specialBatch,
                     };
                     scanCardPreciseSlots(heap, c, 0, includeSoftCards,
                                          HELIX_VISIT_YOUNG_CARD, youngVisitSlot,
@@ -1171,6 +1198,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack_Flush(&coOldYoungStack);
     HelixLocalStack_Flush(&coOldWeakStack);
     HelixSpanLocal_Flush(&coOldSpans);
+    HelixSpecialBatch_Flush(heap, &specialBatch);
     if (stats.copiedBytes > 0) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
                                   stats.copiedBytes, memory_order_relaxed);
@@ -1869,6 +1897,11 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
                 .youngPlabs = &localYoungPlabs,
                 .oldPlab = &localOldPlab,
                 .oldLeafPlab = &localOldLeafPlab,
+                // Leave `specialBatch == NULL`: Young assist runs on a Managed
+                // mutator thread, so `evacuateObjectCore` routes surviving
+                // RAW_PTR copies straight to lock-free `self->specialBuf`
+                // (drained by every STW & thread-exit path, zero extra stack).
+                .specialBatch = NULL,
             };
             uintptr_t oh = HelixObject_LoadHeaderAcquire(obj);
             if (UNLIKELY(oh == 0U || HelixObject_IsForwardedWord(oh)))
@@ -2091,8 +2124,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // selection.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     HelixHeap_ClearRecycledGaps(heap);
@@ -2744,6 +2776,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                                   memory_order_relaxed);
         }
     }
+    uint32_t instSurvPermille = 0U;
     if (csetCount > 0U) {
         double csetBytes = (double)csetCount * (double)heap->regionSize;
         double instSurv = (double)copiedBytes / csetBytes;
@@ -2752,6 +2785,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         uint64_t instPermille = (uint64_t)(instSurv * 1000.0 + 0.5);
         if (instPermille > 1000ULL)
             instPermille = 1000ULL;
+        instSurvPermille = (uint32_t)instPermille;
         uint64_t prevEwma = atomic_load_explicit(&heap->youngSurvivalPermille,
                                                  memory_order_relaxed);
         uint64_t prevPeak = atomic_load_explicit(
@@ -2838,6 +2872,39 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->maxRecentYoungGcNs, nextMaxNs,
                           memory_order_relaxed);
+    if (csetCount > 0U && !heap->youngTriggerExplicit &&
+        !heap->maxYoungRatioExplicit) {
+        uint64_t csetBytesU64 =
+            (uint64_t)csetCount * (uint64_t)heap->regionSize;
+        uint32_t promoPm = 0U;
+        if (csetBytesU64 > 0ULL) {
+            if (promotedBytes >= csetBytesU64) {
+                promoPm = 1000U;
+            } else if (promotedBytes <= (UINT64_MAX / 1000ULL)) {
+                promoPm = (uint32_t)((promotedBytes * 1000ULL) / csetBytesU64);
+            } else {
+                uint64_t denom = csetBytesU64 / 1000ULL;
+                promoPm =
+                    denom > 0ULL ? (uint32_t)(promotedBytes / denom) : 1000U;
+            }
+        }
+        uint32_t pauseOvPm = 0U;
+        if (prevYoungCount > 0ULL && youngIntervalNs > 0ULL &&
+            youngIntervalNs != UINT64_MAX) {
+            if (cycleNs >= youngIntervalNs) {
+                pauseOvPm = 1000U;
+            } else if (cycleNs <= (UINT64_MAX / 1000ULL)) {
+                pauseOvPm = (uint32_t)((cycleNs * 1000ULL) / youngIntervalNs);
+            } else {
+                uint64_t denom = youngIntervalNs / 1000ULL;
+                pauseOvPm = denom > 0ULL ? (uint32_t)(cycleNs / denom) : 1000U;
+            }
+        }
+        int32_t nextOff = HelixPolicy_ClimberObserve(
+            &heap->youngClimber, instSurvPermille, promoPm, pauseOvPm);
+        atomic_store_explicit(&heap->youngClimberOffsetPermille, nextOff,
+                              memory_order_release);
+    }
 
     atomic_fetch_add_explicit(&heap->youngGcCount, 1, memory_order_relaxed);
     atomic_store_explicit(&heap->lastAnyGcEndNs, nowNs, memory_order_release);
@@ -2995,6 +3062,8 @@ bool helix_shouldTriggerYoungGC(const HelixHeap *heap, uint32_t committed,
                 : 0U,
         .maxYoungCapRegions = maxYoungCapR,
         .softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(&heap->memCtrl),
+        .climberOffsetPermille = atomic_load_explicit(
+            &heap->youngClimberOffsetPermille, memory_order_relaxed),
     };
     return HelixPolicy_ShouldTriggerYoungGC(&in);
 }

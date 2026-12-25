@@ -14,6 +14,8 @@
 #include "HelixCRDT.h"
 #include "HelixRegion.h"
 #include "HelixGrouping.h"
+#include "HelixFreqSketch.h"
+#include "HelixDecayWheel.h"
 #include "HelixMemoryControl.h"
 #include "HelixBackingStore.h"
 #include "HelixPlatformPolicy.h"
@@ -166,6 +168,8 @@ typedef struct HelixEvacCopierStripe {
 
 #define HELIX_POOL_CLASS_MUTATOR_YOUNG 0U
 #define HELIX_POOL_CLASS_GC_COPY 1U
+#define HELIX_POOL_CLASS_RAW_PTR 2U
+#define HELIX_POOL_CLASS_PINNED 3U
 
 // Contention-adaptive striped active region pool (Netty MagazineGroup +
 // jemalloc shard-selection hybrid):
@@ -364,17 +368,20 @@ typedef struct HelixHeap {
     // Shared To-Space Survivor regions for ages 2..HELIX_MAX_PROMOTION_AGE-1
     // when dynamic tenuring raises tenuringThreshold above HELIX_PROMOTION_AGE.
     _Atomic(uint32_t) activeSurvivorByAge[HELIX_MAX_PROMOTION_AGE];
-    // Shared active Old region for intrinsically pinned objects (BlobArrays) so
-    // small pinned buffers pack densely into 1-2 regions instead of pinning
-    // dozens of ephemeral Young TLAB regions on tight 16-32 MB or 128 MB-region
-    // heaps.
-    _Atomic(uint32_t) activePinnedRegionId;
-    // Dedicated Young region (`HELIX_BM_FULL`) for non-array objects carrying
-    // conservative raw-pointer fields (`BoxedPtr`): isolates boxed `unsafe.Ptr`
-    // instances from regular Young TLAB regions so dead transient in-heap
-    // `Ptr`s never self-pin the Young regions containing target arrays and
-    // prune in a single Young GC cycle.
-    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) activeRawPtrRegionId;
+    // Shared active Old region pool for intrinsically pinned objects
+    // (BlobArrays / immortal module singletons): stays at 1 stripe on <= 32 MiB
+    // heaps so small pinned buffers pack densely without fragmenting tight
+    // heaps, and expands lazily 1 -> 2 -> 4 under concurrent CAS contention.
+    HelixActiveRegionPool activePinnedPool;
+    // Dedicated non-mixing Young region pool (`HELIX_BM_FULL`,
+    // `HELIX_REGION_FLAG_RAW_PTR`) for non-array objects carrying conservative
+    // raw-pointer fields (`BoxedPtr`): isolates boxed `unsafe.Ptr` instances
+    // from regular Young TLAB regions so dead transient in-heap `Ptr`s never
+    // self-pin target-array regions, while Caffeine StripedBuffer-style
+    // contention-adaptive striping (1 -> 2 -> 4 -> 8) eliminates multi-core
+    // CAS / allocBitmap / cache-line contention under heavy concurrent BoxedPtr
+    // allocation without wasting regions on small/single-threaded heaps.
+    HelixActiveRegionPool activeRawPtrPool;
     // Active 4x Logical Medium Super-Region pools for `(regionSize/2,
     // 2*regionSize]` medium objects: `activeMediumPool` (pointer-bearing
     // `Object[]`/structs) and `activeMediumLeafPool` (`OLD_LEAF` byte[]/int[]
@@ -395,6 +402,15 @@ typedef struct HelixHeap {
     _Atomic(uint32_t) recycledGapHint;
     _Atomic(size_t) recycledGapBytes;
     _Atomic(uint32_t) recycledGapMisses;
+    // Hardware-SIMD 4-bit TinyLFU region-reuse frequency sketch (protected
+    // strictly by `regionLock`): shields hot working-set free regions from
+    // premature non-aggressive `madvise` hard-page-fault thrashing while
+    // allowing one-shot cold bursts and truly idle regions to decay cleanly.
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixFreqSketch decayChurnSketch;
+    // Hierarchical O(1) hardware-bitmask decay timing wheel (protected strictly
+    // by `regionLock`; node storage allocated lazily on first decay when OS
+    // page release is supported, 0 bytes on Playdate / NO_MMU / 0-decay CLIs).
+    HelixDecayWheel decayWheel;
 
     // -------------------------------------------------------------------------
     // Cache-line isolated active GC phase & concurrency controls
@@ -446,6 +462,12 @@ typedef struct HelixHeap {
     // Count of madvise/VirtualAlloc syscalls elided by coalescing contiguous
     // FREE regions during decay and tail-shrinking (observability & testing).
     atomic_uint_fast64_t coalescedDecaySyscallsSaved;
+    // Count of non-aggressive decay ticks skipped because `decayChurnSketch`
+    // identified a hot working-set free region (observability & testing).
+    atomic_uint_fast64_t decaySketchProtectedSkips;
+    // Count of redundant background idle-decay wakeups coalesced by
+    // `idleDecayPacer` (observability & Eco battery telemetry).
+    atomic_uint_fast64_t pacerCoalescedWakeups;
     // Telemetry for 4x Logical Medium Super-Regions (`(regionSize/2,
     // 2*regionSize]`): object allocations packed, 4x super-regions opened,
     // and fragmented-heap fallbacks to standard Humongous.
@@ -517,6 +539,12 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t youngAllocRateBps;
     atomic_uint_fast64_t estimatedYoungGcNs;
     atomic_uint_fast64_t maxRecentYoungGcNs;
+    // Caffeine WindowClimber-inspired fixed-point Young-ratio hill climber:
+    // `youngClimber` is mutated exclusively inside Finish-Young STW (and reset
+    // in Init/Shutdown/AfterForkChild); its bounded [-150, +150] permille
+    // offset is published atomically for lock-free trigger reads.
+    HelixWindowClimber youngClimber;
+    _Atomic(int32_t) youngClimberOffsetPermille;
     // Optional idle periodic GC interval (`GC_HELIX_PERIODIC_GC_SEC`, 0 = off):
     // when non-zero, `oldBgThread` wakes after `periodicGcIntervalNs` since
     // `lastAnyGcEndNs` to run an idle collection and aggressively return excess
@@ -555,9 +583,16 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t assistWindowState;
     atomic_uint_fast64_t assistSliceCount;
 
-    // Conservative/unbarriered objects list (BlobArrays & ObjectTracer owners)
-    // tracked so minor cycles always scan old blob arrays / tracers.
-    _Alignas(HELIX_CACHE_LINE_SIZE) mutex_t specialObjectsLock;
+    // Conservative/unbarriered objects list (BlobArrays, ObjectTracer owners,
+    // and surviving RawPtr boxes) tracked so minor cycles always scan old blob
+    // arrays / tracers. Lock-free MPSC `specialPendingHead` + 3-state atomic
+    // `specialDrainStatus` (`IDLE -> PROCESSING <-> PROCESSING_MORE`)
+    // Drain-by-Winner flat-combining eliminates multi-core lock convoys during
+    // parallel Young GC evacuation and mutator `specialBuf` overflow.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(struct HelixSpecialChunk *)
+        specialPendingHead;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int specialDrainStatus;
+    _Alignas(HELIX_CACHE_LINE_SIZE) helix_mutex_t specialObjectsLock;
     HelixSpecialEntry *specialObjects;
     size_t specialObjectCount;
     size_t specialObjectCap;
@@ -570,6 +605,7 @@ typedef struct HelixHeap {
     size_t specialObjectHashSynced;
     size_t specialOldPrefix;
     atomic_size_t specialObjectCountHint;
+    atomic_uint_fast64_t specialMpscSubmissions;
     atomic_size_t stwResumedSpecials;
     // Zero-allocation post-fork chain of vanished parent MutatorThreads that
     // still held buffered `specialBuf` entries at fork(); drained outside
@@ -590,8 +626,11 @@ typedef struct HelixHeap {
     atomic_size_t lastStwSpecialCount;
     atomic_size_t lastStwMutatorCount;
 
-    // Grouping plan for current Old GC cycle.
+    // Grouping plan for current Old GC cycle & hardware-SIMD 4-bit TinyLFU
+    // Old-region dirty-card mutation sketch (owned strictly by Old GC Phase 2
+    // under `gcCycleLock`).
     HelixGroupPlan groupPlan;
+    _Alignas(HELIX_CACHE_LINE_SIZE) HelixFreqSketch oldCardHotSketch;
 
     // -------------------------------------------------------------------------
     // Lazy worker pool (normal concurrency + on-demand chasing mode core burst)
@@ -716,6 +755,10 @@ typedef struct HelixHeap {
     helix_cond_t bgWakeCond;
     helix_cond_t oldBgWakeCond;
     helix_cond_t bgDoneCond;
+    // Caffeine-inspired wake coalescer protecting `oldBgWakeCond` against idle
+    // decay wakeup storms (guarded strictly by `bgLock`; urgent Old GC,
+    // shutdown, and periodic-GC updates bypass & cancel the pacer).
+    HelixPacer idleDecayPacer;
     thread_t bgThread;
     thread_t oldBgThread;
 
@@ -909,6 +952,16 @@ static inline void HelixActivePool_InitCopy(HelixActiveRegionPool *pool) {
     pool->poolClass = HELIX_POOL_CLASS_GC_COPY;
 }
 
+static inline void HelixActivePool_InitRawPtr(HelixActiveRegionPool *pool) {
+    HelixActivePool_Init(pool);
+    pool->poolClass = HELIX_POOL_CLASS_RAW_PTR;
+}
+
+static inline void HelixActivePool_InitPinned(HelixActiveRegionPool *pool) {
+    HelixActivePool_Init(pool);
+    pool->poolClass = HELIX_POOL_CLASS_PINNED;
+}
+
 static inline void HelixActivePool_ResetSlots(HelixActiveRegionPool *pool) {
     for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
         atomic_store_explicit(&pool->slots[i], UINT32_MAX,
@@ -929,6 +982,45 @@ static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
         atomic_compare_exchange_strong_explicit(
             &pool->slots[i], &expected, UINT32_MAX, memory_order_acq_rel,
             memory_order_relaxed);
+    }
+}
+
+static inline void HelixActivePool_PruneUnpinnedSlotsSTW(
+    HelixActiveRegionPool *pool, const HelixHeap *heap, uint32_t committed) {
+    uint32_t occupied = 0U;
+    uint32_t lastSlot = 0U;
+    uint32_t lastId = UINT32_MAX;
+    for (uint32_t i = 0U; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
+        uint32_t pinId =
+            atomic_load_explicit(&pool->slots[i], memory_order_relaxed);
+        if (pinId != UINT32_MAX &&
+            (pinId >= committed ||
+             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
+                                  memory_order_relaxed) == 0U)) {
+            atomic_store_explicit(&pool->slots[i], UINT32_MAX,
+                                  memory_order_release);
+        } else if (pinId != UINT32_MAX) {
+            occupied++;
+            lastSlot = i;
+            lastId = pinId;
+        }
+    }
+    // Collapse pinned pool back to 1 stripe once at most 1 stripe remains
+    // pinned (migrating a lone non-zero survivor into stripe 0) so transient
+    // multi-threaded BlobArray spikes never permanently widen pinned stripes.
+    if (occupied <= 1U) {
+        if (occupied == 1U && lastSlot > 0U) {
+            atomic_store_explicit(&pool->slots[0], lastId,
+                                  memory_order_release);
+            atomic_store_explicit(&pool->slots[lastSlot], UINT32_MAX,
+                                  memory_order_release);
+        }
+        if (atomic_load_explicit(&pool->stripeCount, memory_order_relaxed) >
+            1U) {
+            atomic_store_explicit(&pool->stripeCount, 1U, memory_order_release);
+            atomic_store_explicit(&pool->contentionCounter, 0U,
+                                  memory_order_relaxed);
+        }
     }
 }
 
@@ -976,6 +1068,91 @@ static inline uint32_t HelixHeap_SelectStripe(int cpuId, uintptr_t fallbackSalt,
     return idx % stripeCount;
 }
 
+// SplitMix64 / Caffeine StripedBuffer.mix64 avalanche mixer.
+static inline uint64_t HelixHeap_Mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+// Marsaglia xorshift32 probe advancement (bijection on non-zero uint32_t).
+static inline uint32_t HelixHeap_Xorshift32(uint32_t p) {
+    if (UNLIKELY(p == 0U)) {
+        p = 0x9e3779b9U;
+    }
+    p ^= p << 13;
+    p ^= p >> 17;
+    p ^= p << 5;
+    return p;
+}
+
+static inline uint32_t HelixHeap_SeedPoolProbe(uintptr_t salt, uint32_t seq) {
+    uint64_t seed = (uint64_t)salt ^ ((uint64_t)seq * 0x9e3779b97f4a7c15ULL);
+    uint64_t z = HelixHeap_Mix64(seed);
+    uint32_t p = (uint32_t)z ^ (uint32_t)(z >> 32);
+    return (p != 0U) ? p : 0x9e3779b9U;
+}
+
+// Pure stripe selector combining hardware CPU locality (`cpuId >= 0` on Linux)
+// with Caffeine StripedBuffer/Striped64 collision-rehash probes:
+// - When `cpuId >= 0` and `probe == 0` (uncollided), returns `cpuId % stripes`
+//   preserving NUMA/core-local packing.
+// - Once a genuine CAS collision advances `probe != 0`, mixes `(cpuId ^ probe)`
+//   so colliding threads immediately separate onto disjoint stripes.
+// - When `cpuId < 0` (macOS/iOS/Windows), uses `probe` directly when seeded,
+//   or falls back to `HelixHeap_Mix64(fallbackSalt)`.
+static inline uint32_t HelixHeap_SelectStripeWithProbe(int cpuId,
+                                                       uint32_t probe,
+                                                       uintptr_t fallbackSalt,
+                                                       uint32_t stripeCount) {
+    if (LIKELY(stripeCount <= 1U)) {
+        return 0U;
+    }
+    uint32_t idx;
+    if (cpuId >= 0) {
+        idx = (uint32_t)cpuId ^ probe;
+    } else if (probe != 0U) {
+        idx = probe;
+    } else {
+        uint64_t z = HelixHeap_Mix64((uint64_t)fallbackSalt);
+        idx = (uint32_t)z ^ (uint32_t)(z >> 32);
+    }
+    if (LIKELY((stripeCount & (stripeCount - 1U)) == 0U)) {
+        return idx & (stripeCount - 1U);
+    }
+    return idx % stripeCount;
+}
+
+// Advance `*probe` on genuine CAS collision, guaranteeing that when
+// `stripeCount >= 2` the newly selected stripe differs from the colliding
+// stripe on the very next retry (avoiding 25-50% same-stripe repeats on 2/4
+// stripe pools).
+static inline void HelixHeap_RehashPoolProbe(uint32_t *probe, int cpuId,
+                                             uintptr_t salt, uint32_t seq,
+                                             uint32_t stripeCount) {
+    if (UNLIKELY(probe == NULL || stripeCount <= 1U)) {
+        return;
+    }
+    uint32_t cur = *probe;
+    uint32_t oldIdx =
+        HelixHeap_SelectStripeWithProbe(cpuId, cur, salt, stripeCount);
+    uint32_t next = (cur == 0U) ? HelixHeap_SeedPoolProbe(salt, seq)
+                                : HelixHeap_Xorshift32(cur);
+    uint32_t newIdx =
+        HelixHeap_SelectStripeWithProbe(cpuId, next, salt, stripeCount);
+    if (newIdx == oldIdx) {
+        next ^= 1U;
+        if (UNLIKELY(next == 0U)) {
+            next = 0x9e3779b8U;
+            if (HelixHeap_SelectStripeWithProbe(cpuId, next, salt,
+                                                stripeCount) == oldIdx) {
+                next = 0x9e3779b9U;
+            }
+        }
+    }
+    *probe = next;
+}
+
 // Fast zero-TLS/zero-vDSO stripe hash for per-object evacuation copier
 // counters (`evacCopierStripes[domain][64]`): folds bit 23 (8 MiB Linux
 // pthread stack stride) into the multiplicative mix so 16-64 threads at
@@ -1002,22 +1179,22 @@ HelixActivePool_PreferredStripe(const HelixActiveRegionPool *pool,
                                   stripes);
 }
 
-static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
-                                                  HelixActiveRegionPool *pool,
-                                                  uint32_t retries) {
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (retries < 2U)
-        return;
-    uint32_t stripes =
-        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
-    if (stripes >= HELIX_ACTIVE_REGION_STRIPES)
-        return;
-    uint32_t committed = HelixHeap_CommittedRegions(heap);
+static inline uint32_t
+HelixActivePool_MaxStripesFor(const HelixHeap *heap,
+                              const HelixActiveRegionPool *pool,
+                              uint32_t committed) {
     uint64_t commBytes = (uint64_t)committed << heap->regionShift;
     // Adaptive multi-tier busy-region stripe ceiling:
-    // Mutator Young pool scales up to 16 stripes for high-core-count carriers;
-    // GC Copy pools (Survivor / Old / Old-Leaf) stay compact on < 512 MiB heaps
-    // (1 stripe) to eliminate small-heap fragmentation across copy pools.
+    // - Mutator Young pool scales up to 16 stripes for high-core-count
+    // carriers;
+    // - GC Copy pools (Survivor / Old / Old-Leaf) stay compact on < 512 MiB
+    //   heaps (1 stripe) to eliminate small-heap fragmentation across copy
+    //   pools;
+    // - RawPtr pool stays at 1 stripe on <= 32 MiB and expands lazily
+    //   1->2->4->8;
+    // - Pinned pool stays at 1 stripe on <= 32 MiB and expands lazily 1->2
+    //   (> 32 MiB, >= 64 regions) -> 4 (>= 128 MiB, >= 128 regions) under
+    //   sustained BlobArray contention, collapsing back to 1 when unpinned.
     uint32_t maxAllowed = 1U;
     if (pool->poolClass == HELIX_POOL_CLASS_GC_COPY) {
         if (commBytes >= (16ULL << 30) && committed >= 1024U) {
@@ -1025,6 +1202,20 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
         } else if (commBytes >= (4ULL << 30) && committed >= 512U) {
             maxAllowed = 4U;
         } else if (commBytes >= (512ULL << 20) && committed >= 256U) {
+            maxAllowed = 2U;
+        }
+    } else if (pool->poolClass == HELIX_POOL_CLASS_RAW_PTR) {
+        if (commBytes >= (512ULL << 20) && committed >= 512U) {
+            maxAllowed = 8U;
+        } else if (commBytes >= (64ULL << 20) && committed >= 128U) {
+            maxAllowed = 4U;
+        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
+            maxAllowed = 2U;
+        }
+    } else if (pool->poolClass == HELIX_POOL_CLASS_PINNED) {
+        if (commBytes >= (128ULL << 20) && committed >= 128U) {
+            maxAllowed = 4U;
+        } else if (commBytes > (32ULL << 20) && committed >= 64U) {
             maxAllowed = 2U;
         }
     } else {
@@ -1041,12 +1232,33 @@ static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
     if (maxAllowed > HELIX_ACTIVE_REGION_STRIPES) {
         maxAllowed = HELIX_ACTIVE_REGION_STRIPES;
     }
+    return maxAllowed;
+}
+
+static inline void HelixActivePool_NoteContention(const HelixHeap *heap,
+                                                  HelixActiveRegionPool *pool,
+                                                  uint32_t retries) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    bool directBumpPool = (pool->poolClass == HELIX_POOL_CLASS_RAW_PTR ||
+                           pool->poolClass == HELIX_POOL_CLASS_PINNED);
+    if (retries == 0U || (!directBumpPool && retries < 2U))
+        return;
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (stripes >= HELIX_ACTIVE_REGION_STRIPES)
+        return;
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t maxAllowed = HelixActivePool_MaxStripesFor(heap, pool, committed);
+    uint32_t threshold =
+        (pool->poolClass == HELIX_POOL_CLASS_RAW_PTR)
+            ? 8U
+            : ((pool->poolClass == HELIX_POOL_CLASS_PINNED) ? 32U : 16U);
     if (stripes >= maxAllowed)
         return;
     uint32_t total = atomic_fetch_add_explicit(&pool->contentionCounter,
                                                retries, memory_order_relaxed) +
                      retries;
-    if (total >= 16U) {
+    if (total >= threshold) {
         uint32_t nextStripes = stripes << 1;
         if (nextStripes > maxAllowed)
             nextStripes = maxAllowed;
@@ -1426,6 +1638,7 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
 void HelixHeap_DecayFreeRegions(HelixHeap *heap);
 void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive);
 bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap);
+uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs);
 uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap);
 void HelixHeap_ShrinkSpecialObjectsLocked(HelixHeap *heap);
 void HelixHeap_NotifyGcProgress(HelixHeap *heap);
@@ -1511,13 +1724,83 @@ bool HelixHeap_VerifyObjectStartInSlice(HelixHeap *heap, uint32_t regionId,
 bool HelixHeap_VerifyAndMaterializeObjectStartInSlice(HelixHeap *heap,
                                                       uint32_t regionId,
                                                       const Object *obj);
+#define HELIX_SPECIAL_CHUNK_CAP 254U
+#define HELIX_SPECIAL_CHUNK_FLAG_DROP_RESUMED 1U
+_Static_assert(HELIX_SPECIAL_CHUNK_CAP <= UINT16_MAX,
+               "HELIX_SPECIAL_CHUNK_CAP must fit inside uint16_t count");
+
+typedef struct HelixSpecialChunk {
+    Object *items[HELIX_SPECIAL_CHUNK_CAP];
+    uint16_t count;
+    uint16_t flags;
+    struct HelixSpecialChunk *next;
+} HelixSpecialChunk;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(HelixSpecialChunk) == 2048U,
+               "HelixSpecialChunk must fit exact 2048-byte power-of-2 class");
+#else
+_Static_assert(sizeof(HelixSpecialChunk) == 1024U,
+               "HelixSpecialChunk must fit exact 1024-byte power-of-2 class");
+#endif
+
+#define HELIX_SPECIAL_BATCH_CAP HELIX_SPECIAL_CHUNK_CAP
+
+// Caffeine-inspired 3-state lock-free drain-owner coordination
+// (`BoundedLocalCache.java` flat-combining adapted for C11 RC11/ARMv8):
+//   IDLE (0) -> PROCESSING (1) <-> PROCESSING_MORE (2) -> IDLE (0)
+// Guarantees at most one async worker acquires `specialObjectsLock` while
+// non-winning producers return in ~2 ns after a lock-free MPSC push.
+#define HELIX_SPECIAL_DRAIN_IDLE 0
+#define HELIX_SPECIAL_DRAIN_PROCESSING 1
+#define HELIX_SPECIAL_DRAIN_PROCESSING_MORE 2
+
+// Worker-local staging handle for lock-free MPSC submission to
+// `heap->specialPendingHead`. Occupies 1 pointer on stack when idle; lazily
+// allocates a 254-slot `HelixSpecialChunk` on first RAW_PTR survivor.
+// Contract: owner MUST flush via `HelixSpecialBatch_Flush` before any STW
+// park/yield and before exiting the task.
+typedef struct HelixSpecialBatchBuf {
+    HelixSpecialChunk *chunk;
+} HelixSpecialBatchBuf;
+
 bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj);
 bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj);
 bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
                                           size_t count, bool dropResumed);
+void HelixHeap_DrainPendingSpecialChunks(HelixHeap *heap);
+void HelixHeap_PushSpecialBatchSlow(HelixHeap *heap,
+                                    HelixSpecialBatchBuf *batch, Object *obj);
+void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch);
+static inline void HelixSpecialBatch_Flush(HelixHeap *heap,
+                                           HelixSpecialBatchBuf *batch) {
+    if (UNLIKELY(batch != NULL && batch->chunk != NULL)) {
+        HelixHeap_FlushSpecialBatch(heap, batch);
+    }
+}
+static inline void HelixSpecialBatch_Push(HelixHeap *heap,
+                                          HelixSpecialBatchBuf *batch,
+                                          Object *obj) {
+    HelixSpecialChunk *c = batch->chunk;
+    if (LIKELY(c != NULL)) {
+        if (c->count > 0U && c->items[c->count - 1U] == obj) {
+            return;
+        }
+        if (LIKELY(c->count < HELIX_SPECIAL_CHUNK_CAP)) {
+            c->items[c->count++] = obj;
+            return;
+        }
+    }
+    HelixHeap_PushSpecialBatchSlow(heap, batch, obj);
+}
 void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
                                          struct HelixMutatorThread *self,
                                          Object *obj);
+void HelixHeap_RegisterRawPtrOwnerIfMovableEx(HelixHeap *heap, Object *obj,
+                                              bool alwaysRegisterOld,
+                                              bool useMutatorBuf,
+                                              bool allocBitAlreadySet,
+                                              HelixSpecialBatchBuf *batchBuf);
 void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
                                             bool alwaysRegisterOld,
                                             bool useMutatorBuf);

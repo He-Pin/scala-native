@@ -982,9 +982,11 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
     HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
 }
 
-void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
-                                            bool alwaysRegisterOld,
-                                            bool useMutatorBuf) {
+void HelixHeap_RegisterRawPtrOwnerIfMovableEx(HelixHeap *heap, Object *obj,
+                                              bool alwaysRegisterOld,
+                                              bool useMutatorBuf,
+                                              bool allocBitAlreadySet,
+                                              HelixSpecialBatchBuf *batchBuf) {
     if (UNLIKELY(obj == NULL || !HelixHeap_ContainsPtr(heap, obj))) {
         return;
     }
@@ -1069,15 +1071,26 @@ void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
     if (!needRegister) {
         return;
     }
-    size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
-    atomic_thread_fence(memory_order_release);
-    HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
-    if (useMutatorBuf) {
+    if (!allocBitAlreadySet) {
+        size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
+        atomic_thread_fence(memory_order_release);
+        HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+    }
+    if (batchBuf != NULL) {
+        HelixSpecialBatch_Push(heap, batchBuf, obj);
+    } else if (useMutatorBuf) {
         HelixHeap_RegisterSpecialObjectFast(heap, currentMutatorThread, obj);
     } else if (!HelixHeap_RegisterSpecialObject(heap, obj)) {
         GC_LOG_ERROR("Helix GC: fatal OOM registering raw-ptr special object");
         abort();
     }
+}
+
+void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
+                                            bool alwaysRegisterOld,
+                                            bool useMutatorBuf) {
+    HelixHeap_RegisterRawPtrOwnerIfMovableEx(heap, obj, alwaysRegisterOld,
+                                             useMutatorBuf, false, NULL);
 }
 
 HELIX_BARRIER_SLOW_PATH NOINLINE void

@@ -9,6 +9,8 @@
 
 // Simulation-based hand-over-hand grouping plan for group-wise old GC.
 
+struct HelixFreqSketch;
+
 typedef struct HelixGroup {
     uint32_t *regionIds;
     uint32_t count;
@@ -40,6 +42,11 @@ typedef struct HelixGroupingInput {
     // (0% pre-TAMS garbage) to keep dense instead of abandoning & re-copying.
     const uint32_t *activeCopyRegionIds;
     uint32_t activeCopyRegionCount;
+    // Optional 4-bit TinyLFU mutation-frequency sketch tracking chronically
+    // dirty Old regions; when non-NULL, applies a bounded (+0..18.75%) live
+    // sort-key tie-break penalty so cold regions evacuate ahead of hot-mutating
+    // caches without altering exact `liveBytes` accounting or 256 MiB caps.
+    const struct HelixFreqSketch *hotMutationSketch;
 } HelixGroupingInput;
 
 void HelixGroupPlan_Init(HelixGroupPlan *plan);

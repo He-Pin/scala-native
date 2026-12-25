@@ -47,6 +47,10 @@ typedef struct HelixYoungTriggerInput {
     uint8_t stressEvacEnabled;
     uint32_t maxYoungCapRegions;
     uint32_t softMaxCeiling;
+    // Bounded fixed-point climber offset in permille [-150, +150] applied to
+    // automatic Young target/ceiling sizing when `maxYoungRatioExplicit == 0`
+    // and `youngTriggerExplicit == 0` (0 = neutral).
+    int32_t climberOffsetPermille;
 } HelixYoungTriggerInput;
 
 typedef struct HelixYoungBudgetInput {
@@ -112,10 +116,74 @@ typedef struct HelixTenuringInput {
     uint32_t survAgeRegions[HELIX_MAX_PROMOTION_AGE + 1];
 } HelixTenuringInput;
 
+// =============================================================================
+// Caffeine WindowClimber-Inspired Fixed-Point Young-Ratio Climber
+// =============================================================================
+// Pure integer/permille (0..1000) adaptive hill-climber with probe, audit, and
+// anchor rollback (zero floating-point non-determinism for bit-precise
+// 32/64-bit CBMC verification).
+#define HELIX_CLIMBER_MAX_OFFSET_PERMILLE 150
+#define HELIX_CLIMBER_INIT_STEP_PERMILLE 30
+#define HELIX_CLIMBER_MIN_STEP_PERMILLE 10
+#define HELIX_CLIMBER_MAX_STEP_PERMILLE 50
+#define HELIX_CLIMBER_PROBE_STEP_PERMILLE 15
+#define HELIX_CLIMBER_DEADBAND_PERMILLE 15U
+#define HELIX_CLIMBER_IMPROVE_EPSILON_PERMILLE 5U
+#define HELIX_CLIMBER_SHIFT_THRESHOLD_PERMILLE 50U
+#define HELIX_CLIMBER_EXTERNAL_JUMP_PERMILLE 120U
+#define HELIX_CLIMBER_HIGH_SURV_PERMILLE 400U
+#define HELIX_CLIMBER_LOW_SURV_PERMILLE 200U
+#define HELIX_CLIMBER_GAIN_WIDE_PERMILLE 20U
+#define HELIX_CLIMBER_GAIN_MILD_PERMILLE 10U
+#define HELIX_CLIMBER_WIDEN_LARGE_PERMILLE 10
+#define HELIX_CLIMBER_WIDEN_SMALL_PERMILLE 5
+#define HELIX_CLIMBER_NEUTRAL_CONFIRM_SAMPLES 2U
+#define HELIX_CLIMBER_PROBE_INTERVAL 8U
+#define HELIX_CLIMBER_MAX_REGRESSIONS 2U
+
+#define HELIX_CLIMBER_STATE_CLIMB ((uint8_t)0U)
+#define HELIX_CLIMBER_STATE_PROBE ((uint8_t)1U)
+#define HELIX_CLIMBER_STATE_AUDIT ((uint8_t)2U)
+
+#define HELIX_CLIMBER_DIR_SHRINK ((uint8_t)0U)
+#define HELIX_CLIMBER_DIR_GROW ((uint8_t)1U)
+
+typedef struct HelixWindowClimber {
+    int32_t offsetPermille;
+    int32_t stepPermille;
+    int32_t anchorOffsetPermille;
+    uint32_t anchorScorePermille;
+    uint32_t prevScorePermille;
+    uint32_t sampleCount;
+    uint32_t stableCount;
+    uint8_t direction;
+    uint8_t state;
+    uint8_t regressedSteps;
+    uint8_t pad;
+} HelixWindowClimber;
+
+_Static_assert(sizeof(HelixWindowClimber) == 32U,
+               "HelixWindowClimber must remain compact 32B");
+_Static_assert(HELIX_CLIMBER_MIN_STEP_PERMILLE > 0 &&
+                   HELIX_CLIMBER_MIN_STEP_PERMILLE <=
+                       HELIX_CLIMBER_INIT_STEP_PERMILLE &&
+                   HELIX_CLIMBER_INIT_STEP_PERMILLE <=
+                       HELIX_CLIMBER_MAX_STEP_PERMILLE,
+               "Climber step bounds must be strictly ordered and positive");
+_Static_assert(HELIX_CLIMBER_MAX_OFFSET_PERMILLE > 0 &&
+                   HELIX_CLIMBER_MAX_OFFSET_PERMILLE <= 500 &&
+                   HELIX_CLIMBER_PROBE_STEP_PERMILLE > 0 &&
+                   HELIX_CLIMBER_PROBE_STEP_PERMILLE <=
+                       HELIX_CLIMBER_MAX_OFFSET_PERMILLE,
+               "Climber offset and probe bounds must be safe and symmetric");
+
 // ABI struct-size & constant probe for Python `ctypes` load-time validation:
 // writes [sizeof(HelixYoungTriggerInput), sizeof(HelixYoungBudgetInput),
 // sizeof(HelixYoungBudgetOutput), sizeof(HelixOldTriggerInput),
-// sizeof(HelixTenuringInput), HELIX_MAX_PROMOTION_AGE, HELIX_MAX_GROUPS].
+// sizeof(HelixTenuringInput), HELIX_MAX_PROMOTION_AGE, HELIX_MAX_GROUPS,
+// sizeof(HelixWindowClimber), HELIX_CLIMBER_MAX_OFFSET_PERMILLE,
+// HELIX_CLIMBER_DEADBAND_PERMILLE, HELIX_CLIMBER_PROBE_STEP_PERMILLE,
+// HELIX_CLIMBER_PROBE_INTERVAL].
 size_t HelixPolicy_AbiStructSizes(size_t *outSizes, size_t count);
 
 uint32_t HelixPolicy_MinFreeReserveForCommitted(uint32_t committed,
@@ -149,6 +217,31 @@ uint32_t HelixPolicy_ComputeOldHysteresisFloor(uint32_t postCommitted,
                                                uint32_t baseDyn);
 
 uint8_t HelixPolicy_ComputeNextTenuringThreshold(const HelixTenuringInput *in);
+
+// Initializes a HelixWindowClimber to neutral offset 0 and initial step size.
+// Safe no-op when `c == NULL`.
+void HelixPolicy_ClimberInit(HelixWindowClimber *c);
+
+// Observes one Young GC cycle's metrics in permille (any input > 1000 is
+// clamped to 1000) and returns the updated bounded offset in
+// `[-HELIX_CLIMBER_MAX_OFFSET_PERMILLE, +HELIX_CLIMBER_MAX_OFFSET_PERMILLE]`.
+// Returns 0 safely when `c == NULL`; zero-initialized or out-of-range struct
+// fields are defensively clamped prior to state transition.
+int32_t HelixPolicy_ClimberObserve(HelixWindowClimber *c,
+                                   uint32_t survivalPermille,
+                                   uint32_t promotionPermille,
+                                   uint32_t pauseOverheadPermille);
+
+// Applies bounded percentage adjustment (`offsetPermille` clamped to
+// `[-HELIX_CLIMBER_MAX_OFFSET_PERMILLE, +HELIX_CLIMBER_MAX_OFFSET_PERMILLE]`)
+// using overflow-safe uint64 arithmetic with half-up rounding, then clamps to
+// `[minYoungRegions, maxYoungRegions]`. If `minYoungRegions > maxYoungRegions`,
+// the hard upper ceiling `maxYoungRegions` takes precedence so the returned
+// target never exceeds `maxYoungRegions`.
+uint32_t HelixPolicy_ApplyClimberYoungTarget(uint32_t baseTargetRegions,
+                                             uint32_t minYoungRegions,
+                                             uint32_t maxYoungRegions,
+                                             int32_t offsetPermille);
 
 #ifndef HELIX_POLICY_NO_GROUPING
 // Flat C ABI wrappers directly invoking production `HelixGrouping.c` so Python

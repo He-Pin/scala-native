@@ -5,9 +5,9 @@ set -euo pipefail
 #
 # Always verifies (macOS & Linux, using system clang/gcc):
 #   1. HelixSimd hot kernels compile with genuine hardware SIMD instructions:
-#      - ARM64: NEON across all 6 SIMD kernels (+ 1 write-barrier kernel)
-#      - x86_64: baseline SSE2 across card/span kernels + AVX2 pass across all 6
-#        SIMD kernels (including `HelixSimd_InHeapMask4` & `InHeapMask8`)
+#      - ARM64: NEON across all 12 SIMD kernels (+ 1 write-barrier kernel)
+#      - x86_64: baseline SSE2 across card/span/filter/sketch kernels + AVX2
+#        pass across all 12 SIMD kernels (including `InHeapMask4`/`InHeapMask8`)
 #      - Other archs (RISC-V/PPC64/etc.): clean SWAR fallback within budgets
 #   2. Every `LLVM-MCA-BEGIN` region has EXACTLY ONE matching `LLVM-MCA-END`
 #      (rejecting compiler tail-duplication that breaks `llvm-mca` parsing).
@@ -164,6 +164,15 @@ int helix_mca_find_aligned_run4(const uint64_t words[4]) {
     return r;
 }
 
+__attribute__((noinline))
+uint32_t helix_mca_sketch_halve64b(uint8_t block[64]) {
+    HELIX_MCA_BEGIN(helix_sketch_halve64b);
+    uint32_t r = HelixSimd_SketchHalve64B(block);
+    helixMcaSink = (uint64_t)r;
+    HELIX_MCA_END(helix_sketch_halve64b);
+    return r;
+}
+
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
 // (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
 // `memory_order_relaxed`).
@@ -228,9 +237,9 @@ for raw in text.splitlines():
 assert cur is None, f"Unclosed MCA region `{cur}` at EOF!"
 
 # `need_simd` reflects HelixSimd.h's actual vectorization targets:
-#   - arm64: NEON on all 4 SIMD kernels
-#   - x86_64-avx2: AVX2 on all 4 SIMD kernels
-#   - x86_64-sse2: SSE2 on card/span kernels (`InHeapMask4` is scalar without AVX2)
+#   - arm64: NEON on all 12 SIMD kernels
+#   - x86_64-avx2: AVX2 on all 12 SIMD kernels
+#   - x86_64-sse2: SSE2 on card/span/compressed/sketch kernels
 #   - scalar: portable C11 fallback platforms (RISC-V/PPC64/etc.)
 expected = {
     "helix_card_write_barrier": (8, False),
@@ -241,6 +250,7 @@ expected = {
     "helix_delta_dirty_mask64": (72, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_crdt_nonzero_mask16": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_aligned_run4": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_sketch_halve64b": (180 if mode == "scalar" else 56, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
@@ -252,9 +262,9 @@ expected = {
 if mode == "arm64":
     simd_regex = r"\b(orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\b.*\bv[0-9]+\b|\b(orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
 elif mode == "x86_64-avx2":
-    simd_regex = r"\b(vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq)\b"
+    simd_regex = r"\b(vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw)\b"
 elif mode == "x86_64-sse2":
-    simd_regex = r"\b(por|pand|pandn|pcmpeqb|pcmpeqd|pmovmskb|pxor|pcmpgtd|movmskps|psrlq)\b"
+    simd_regex = r"\b(por|pand|pandn|pcmpeqb|pcmpeqd|pmovmskb|pxor|pcmpgtd|movmskps|psrlq|psrlw|psadbw)\b"
 else:
     simd_regex = None
 
@@ -343,6 +353,7 @@ max_rthroughput = {
     "helix_delta_dirty_mask64": 32.0,
     "helix_crdt_nonzero_mask16": 30.0,
     "helix_find_aligned_run4": 26.0,
+    "helix_sketch_halve64b": 18.0,
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
     "helix_find_next_dirty_card_pair": 75.0,
@@ -387,7 +398,9 @@ cat >"$ROT_C" <<'EOF'
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
+#include "HelixFreqSketch.h"
 #include "HelixSimd.h"
 
 static uint64_t nextRng(uint64_t *s) {
@@ -395,6 +408,73 @@ static uint64_t nextRng(uint64_t *s) {
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
+}
+
+static uint32_t refSketchHalve64B(uint8_t block[64]) {
+    uint32_t odd = 0U;
+    for (uint32_t i = 0U; i < 64U; i++) {
+        uint8_t lo = block[i] & 0x0FU;
+        uint8_t hi = (uint8_t)(block[i] >> 4);
+        odd += (uint32_t)(lo & 1U) + (uint32_t)(hi & 1U);
+        block[i] = (uint8_t)((lo >> 1) | ((hi >> 1) << 4));
+    }
+    return odd;
+}
+
+__attribute__((noinline))
+#if !defined(__clang__) && defined(__GNUC__)
+__attribute__((optimize("no-tree-vectorize")))
+#endif
+static uint32_t scalarSketchHalve64BNoSimd(uint8_t block[64]) {
+    uint32_t odd = 0U;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) unroll(disable)
+#endif
+    for (uint32_t i = 0U; i < 64U; i++) {
+        uint8_t b = block[i];
+        uint8_t lo = b & 0x0FU;
+        uint8_t hi = (uint8_t)(b >> 4);
+        odd += (uint32_t)(lo & 1U) + (uint32_t)(hi & 1U);
+        block[i] = (uint8_t)((lo >> 1) | ((hi >> 1) << 4));
+    }
+    return odd;
+}
+
+// Caffeine-equivalent portable 64-bit SWAR baseline (8 x uint64_t words).
+__attribute__((noinline))
+#if !defined(__clang__) && defined(__GNUC__)
+__attribute__((optimize("no-tree-vectorize")))
+#endif
+static uint32_t swarSketchHalve64BNoSimd(uint8_t block[64]) {
+    uint32_t odd = 0U;
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+    for (size_t i = 0U; i < 8U; i++) {
+        uint64_t w;
+        memcpy(&w, block + i * sizeof(uint64_t), sizeof(uint64_t));
+        odd += HelixSwar_Popcount64(w & 0x1111111111111111ULL);
+        w = (w >> 1) & 0x7777777777777777ULL;
+        memcpy(block + i * sizeof(uint64_t), &w, sizeof(uint64_t));
+    }
+    return odd;
+}
+
+__attribute__((noinline))
+static uint32_t simdSketchHalve64BNoInline(uint8_t block[64]) {
+    return HelixSimd_SketchHalve64B(block);
+}
+
+static void verifySketchHalveBlock(const uint8_t src[64]) {
+    uint8_t simdBuf[64];
+    uint8_t refBuf[64];
+    memcpy(simdBuf, src, 64U);
+    memcpy(refBuf, src, 64U);
+    uint32_t gotOdd = HelixSimd_SketchHalve64B(simdBuf);
+    uint32_t expOdd = refSketchHalve64B(refBuf);
+    assert(gotOdd == expOdd);
+    assert(gotOdd <= 128U);
+    assert(memcmp(simdBuf, refBuf, 64U) == 0);
 }
 
 int main(void) {
@@ -507,6 +587,120 @@ int main(void) {
                expectedRunOff[m]);
     }
 
+    // Exhaustive edge-pattern + randomized parity for `HelixSimd_SketchHalve64B`
+    // and end-to-end `HelixFreqSketch` / `HelixFreqSketch64` verification.
+    {
+        uint8_t edge[64];
+        // 1. All 256 possible byte values (every (hi, lo) nibble pair in 0..15).
+        for (uint32_t blk = 0U; blk < 4U; blk++) {
+            for (uint32_t i = 0U; i < 64U; i++) {
+                edge[i] = (uint8_t)(blk * 64U + i);
+            }
+            verifySketchHalveBlock(edge);
+        }
+        // 2. Constant saturation / parity edge patterns.
+        static const uint8_t kPatterns[] = {0x00U, 0x11U, 0xEEU, 0xFFU,
+                                            0x0FU, 0xF0U, 0x5AU, 0xA5U};
+        for (size_t p = 0U; p < sizeof(kPatterns) / sizeof(kPatterns[0]); p++) {
+            memset(edge, kPatterns[p], sizeof(edge));
+            verifySketchHalveBlock(edge);
+        }
+        // 3. Single odd nibble at every counter position 0..127 with saturated
+        //    even neighbors (catches any cross-nibble or cross-lane bleed).
+        for (uint32_t pos = 0U; pos < 128U; pos++) {
+            memset(edge, 0xEEU, sizeof(edge));
+            uint32_t byteIdx = pos >> 1;
+            uint32_t shift = (pos & 1U) << 2;
+            edge[byteIdx] = (uint8_t)(edge[byteIdx] | (uint8_t)(1U << shift));
+            verifySketchHalveBlock(edge);
+            memset(edge, 0x00U, sizeof(edge));
+            edge[byteIdx] = (uint8_t)(1U << shift);
+            verifySketchHalveBlock(edge);
+        }
+        // 4. Provably misaligned pointer offsets (+1, +3, +7 from 64B base).
+        _Alignas(64) uint8_t unaligned[80];
+        for (size_t i = 0U; i < sizeof(unaligned); i++) {
+            unaligned[i] = (uint8_t)nextRng(&rng);
+        }
+        static const size_t kOffsets[] = {1U, 3U, 7U};
+        for (size_t o = 0U; o < 3U; o++) {
+            uint8_t refBuf[64];
+            memcpy(refBuf, unaligned + kOffsets[o], 64U);
+            uint32_t gotOdd = HelixSimd_SketchHalve64B(unaligned + kOffsets[o]);
+            uint32_t expOdd = refSketchHalve64B(refBuf);
+            assert(gotOdd == expOdd);
+            assert(memcmp(unaligned + kOffsets[o], refBuf, 64U) == 0);
+        }
+        // 5. End-to-end `HelixFreqSketch` & `HelixFreqSketch64` checks
+        //    (including default `Init(..., 0U)` auto-aging reachability).
+        HelixFreqSketch sk;
+        HelixFreqSketch_Init(&sk, 0U);
+        assert(HelixFreqSketch_SampleSize(&sk) ==
+               HELIX_FREQ_SKETCH_DEFAULT_SAMPLE_SIZE);
+        assert(HelixFreqSketch_Size(&sk) == 0U);
+        assert(HelixFreqSketch_Frequency(&sk, 42U) == 0U);
+        for (uint32_t i = 0U; i < 20U; i++) {
+            HelixFreqSketch_Increment(&sk, 42U);
+        }
+        assert(HelixFreqSketch_Frequency(&sk, 42U) == 15U);
+        assert(HelixFreqSketch_Size(&sk) == 15U);
+        // Drive default `sampleSize` (320) past aging threshold via distinct keys.
+        for (uint32_t k = 100U; k < 100U + 400U; k++) {
+            HelixFreqSketch_Increment(&sk, k);
+        }
+        assert(HelixFreqSketch_HalveCount(&sk) >= 1ULL);
+        assert(HelixFreqSketch_Size(&sk) < HelixFreqSketch_SampleSize(&sk));
+        uint32_t fBefore = HelixFreqSketch_Frequency(&sk, 42U);
+        uint32_t szBefore = HelixFreqSketch_Size(&sk);
+        uint32_t oddSk = HelixFreqSketch_Halve(&sk);
+        assert(oddSk <= HELIX_FREQ_SKETCH_TOTAL_COUNTERS);
+        uint32_t expSz =
+            (szBefore > (oddSk >> 2)) ? ((szBefore - (oddSk >> 2)) >> 1) : 0U;
+        assert(HelixFreqSketch_Size(&sk) == expSz);
+        assert(HelixFreqSketch_Frequency(&sk, 42U) == (fBefore >> 1));
+        HelixFreqSketch_Reset(&sk);
+        assert(HelixFreqSketch_Size(&sk) == 0U);
+        assert(HelixFreqSketch_Frequency(&sk, 42U) == 0U);
+
+        HelixFreqSketch64 sk64;
+        HelixFreqSketch64_Init(&sk64, 0U);
+        assert(HelixFreqSketch64_SampleSize(&sk64) ==
+               HELIX_FREQ_SKETCH64_DEFAULT_SAMPLE_SIZE);
+        for (uint32_t i = 0U; i < 18U; i++) {
+            HelixFreqSketch64_Increment(&sk64, 7U);
+        }
+        assert(HelixFreqSketch64_Frequency(&sk64, 7U) == 15U);
+        for (uint32_t k = 100U; k < 100U + 120U; k++) {
+            HelixFreqSketch64_Increment(&sk64, k);
+        }
+        assert(HelixFreqSketch64_HalveCount(&sk64) >= 1ULL);
+        assert(HelixFreqSketch64_Size(&sk64) <
+               HelixFreqSketch64_SampleSize(&sk64));
+        uint32_t f64Before = HelixFreqSketch64_Frequency(&sk64, 7U);
+        uint32_t sz64Before = HelixFreqSketch64_Size(&sk64);
+        uint32_t odd64 = HelixFreqSketch64_Halve(&sk64);
+        assert(odd64 <= HELIX_FREQ_SKETCH64_TOTAL_COUNTERS);
+        uint32_t expSz64 =
+            (sz64Before > (odd64 >> 2))
+                ? ((sz64Before - (odd64 >> 2)) >> 1)
+                : 0U;
+        assert(HelixFreqSketch64_Size(&sk64) == expSz64);
+        assert(HelixFreqSketch64_Frequency(&sk64, 7U) == (f64Before >> 1));
+        HelixFreqSketch64_Reset(&sk64);
+        assert(HelixFreqSketch64_Frequency(&sk64, 7U) == 0U);
+    }
+
+    static _Alignas(64) uint8_t sketchSrc[256][64];
+    static _Alignas(64) uint8_t sketchSimd[256][64];
+    static _Alignas(64) uint8_t sketchSwar[256][64];
+    static _Alignas(64) uint8_t sketchScalar[256][64];
+    for (uint32_t m = 0U; m < 256U; m++) {
+        for (uint32_t k = 0U; k < 64U; k++) {
+            sketchSrc[m][k] = (uint8_t)nextRng(&rng);
+        }
+        verifySketchHalveBlock(sketchSrc[m]);
+    }
+
     // Anti-cheat rotation timing pass across all 256 masks (512K cache lines).
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -529,6 +723,84 @@ int main(void) {
     double nsPerIter = elapsedNs / (double)(iters * 256U);
     printf("  [PASS] 256-mask anti-cheat rotation: 256/256 exact match (%.2f ns/iter across Filter16+Popcnt16)\n",
            nsPerIter);
+
+    // `HelixSimd_SketchHalve64B` non-degenerate steady-state microbench:
+    // re-seeds from `sketchSrc` outside the timed window every 3 halving passes
+    // (0..15 -> 0..7 -> 0..3 -> 0..1) so 100% of timed calls process non-zero
+    // 4-bit counters and final `memcmp` verifies live non-zero state.
+    const uint32_t skRounds = 340U;
+    const uint32_t skPasses = 3U;
+    const double skTotalBlocks = (double)(skRounds * skPasses * 256U);
+    uint64_t simdOddAcc = 0ULL;
+    uint64_t swarOddAcc = 0ULL;
+    uint64_t scalarOddAcc = 0ULL;
+    double simdTotalNs = 0.0;
+    double swarTotalNs = 0.0;
+    double scalarTotalNs = 0.0;
+
+    for (uint32_t r = 0U; r < skRounds; r++) {
+        memcpy(sketchSimd, sketchSrc, sizeof(sketchSrc));
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (uint32_t p = 0U; p < skPasses; p++) {
+            for (uint32_t m = 0U; m < 256U; m++) {
+                uint32_t idx = (m + (r * skPasses + p) * 17U) & 255U;
+                simdOddAcc += simdSketchHalve64BNoInline(sketchSimd[idx]);
+            }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        simdTotalNs += (double)(t1.tv_sec - t0.tv_sec) * 1e9 +
+                       (double)(t1.tv_nsec - t0.tv_nsec);
+    }
+
+    for (uint32_t r = 0U; r < skRounds; r++) {
+        memcpy(sketchSwar, sketchSrc, sizeof(sketchSrc));
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (uint32_t p = 0U; p < skPasses; p++) {
+            for (uint32_t m = 0U; m < 256U; m++) {
+                uint32_t idx = (m + (r * skPasses + p) * 17U) & 255U;
+                swarOddAcc += swarSketchHalve64BNoSimd(sketchSwar[idx]);
+            }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        swarTotalNs += (double)(t1.tv_sec - t0.tv_sec) * 1e9 +
+                       (double)(t1.tv_nsec - t0.tv_nsec);
+    }
+
+    for (uint32_t r = 0U; r < skRounds; r++) {
+        memcpy(sketchScalar, sketchSrc, sizeof(sketchSrc));
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (uint32_t p = 0U; p < skPasses; p++) {
+            for (uint32_t m = 0U; m < 256U; m++) {
+                uint32_t idx = (m + (r * skPasses + p) * 17U) & 255U;
+                scalarOddAcc += scalarSketchHalve64BNoSimd(sketchScalar[idx]);
+            }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        scalarTotalNs += (double)(t1.tv_sec - t0.tv_sec) * 1e9 +
+                         (double)(t1.tv_nsec - t0.tv_nsec);
+    }
+
+    assert(simdOddAcc > 0ULL);
+    assert(simdOddAcc == swarOddAcc);
+    assert(simdOddAcc == scalarOddAcc);
+    assert(memcmp(sketchSimd, sketchSwar, sizeof(sketchSrc)) == 0);
+    assert(memcmp(sketchSimd, sketchScalar, sizeof(sketchSrc)) == 0);
+    // Confirm post-3-pass buffers remain non-zero (non-vacuous parity check).
+    uint32_t nonZeroBytes = 0U;
+    for (uint32_t m = 0U; m < 256U; m++) {
+        for (uint32_t k = 0U; k < 64U; k++) {
+            nonZeroBytes += (sketchSimd[m][k] != 0U) ? 1U : 0U;
+        }
+    }
+    assert(nonZeroBytes > 0U);
+    sink = simdOddAcc + swarOddAcc + scalarOddAcc + nonZeroBytes;
+    (void)sink;
+    double simdNs = simdTotalNs / skTotalBlocks;
+    double swarNs = swarTotalNs / skTotalBlocks;
+    double scalarNs = scalarTotalNs / skTotalBlocks;
+    printf("  [PASS] SketchHalve64B parity & microbench: 256/256 + edge exact (SIMD %.2f ns/64B vs SWAR %.2f ns/64B [%.2fx], Scalar %.2f ns/64B [%.2fx])\n",
+           simdNs, swarNs, (simdNs > 0.0) ? (swarNs / simdNs) : 1.0,
+           scalarNs, (simdNs > 0.0) ? (scalarNs / simdNs) : 1.0);
     return 0;
 }
 EOF

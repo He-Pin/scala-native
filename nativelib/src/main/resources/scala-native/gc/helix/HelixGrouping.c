@@ -2,18 +2,41 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixGrouping.h"
+#include "HelixFreqSketch.h"
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct TrackedRegionEntry {
     uint32_t id;
-    uint32_t span;
+    uint16_t span;
+    uint8_t hotFreq;
+    uint8_t pad;
     size_t liveBytes;
 } TrackedRegionEntry;
+
+_Static_assert(HELIX_MEDIUM_SUPER_SPAN <= UINT16_MAX,
+               "TrackedRegionEntry.span must fit HELIX_MEDIUM_SUPER_SPAN");
+
+static inline uint64_t trackedRegionSortScore(const TrackedRegionEntry *r) {
+    // Bounded +0% / +6.25% / +12.5% / +18.75% sort penalty for chronically
+    // hot-mutating Old regions (`hotFreq >= 4`, max 15 -> tier 0..3). Computed
+    // in 64-bit so 32-bit ILP32 512 MiB regions never overflow, preserving a
+    // strict weak ordering (with deterministic region-ID tie-break) while
+    // leaving exact `liveBytes` untouched.
+    uint64_t live = (uint64_t)r->liveBytes;
+    uint64_t tier = (uint64_t)(r->hotFreq >> 2);
+    return live + ((live >> 4) * tier);
+}
 
 static int compareTrackedRegionByLiveBytes(const void *a, const void *b) {
     const TrackedRegionEntry *ra = (const TrackedRegionEntry *)a;
     const TrackedRegionEntry *rb = (const TrackedRegionEntry *)b;
+    uint64_t aScore = trackedRegionSortScore(ra);
+    uint64_t bScore = trackedRegionSortScore(rb);
+    if (aScore < bScore)
+        return -1;
+    if (aScore > bScore)
+        return 1;
     if (ra->liveBytes < rb->liveBytes)
         return -1;
     if (ra->liveBytes > rb->liveBytes)
@@ -252,8 +275,25 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             if (span > 1U) {
                 hasAnySuper = true;
             }
+            uint8_t hotFreq = 0U;
+            if (input->hotMutationSketch != NULL) {
+                if (LIKELY(span == 1U)) {
+                    hotFreq = (uint8_t)HelixFreqSketch_Frequency(
+                        input->hotMutationSketch, r->id);
+                } else {
+                    for (uint32_t k = 0U; k < span; k++) {
+                        uint8_t f = (uint8_t)HelixFreqSketch_Frequency(
+                            input->hotMutationSketch, r->id + k);
+                        if (f > hotFreq) {
+                            hotFreq = f;
+                        }
+                    }
+                }
+            }
             tracked[trackedCount].id = r->id;
-            tracked[trackedCount].span = span;
+            tracked[trackedCount].span = (uint16_t)span;
+            tracked[trackedCount].hotFreq = hotFreq;
+            tracked[trackedCount].pad = 0U;
             tracked[trackedCount].liveBytes = liveBytes;
             trackedCount++;
             totalTrackedRegions += span;

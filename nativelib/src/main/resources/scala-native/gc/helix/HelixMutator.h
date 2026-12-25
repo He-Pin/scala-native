@@ -169,6 +169,15 @@ typedef struct HelixMutatorThread {
     // and compact out locally in L1 with zero global mutex contention.
     Object *specialBuf[HELIX_MUTATOR_SPECIAL_BUF_CAP];
     uint32_t specialBufCount;
+    // Caffeine StripedBuffer/Striped64 per-thread collision probe hash shared
+    // across all active region pools (`activeYoungPool`, `activePinnedPool`,
+    // `activeRawPtrPool`, copy pools): zero cost when `stripeCount == 1`;
+    // xorshift32 rehashed on genuine CAS collision so colliding threads
+    // immediately escape onto disjoint stripes.
+    uint32_t poolProbe;
+    // Reusable spare chunk for lock-free MPSC `specialBuf` overflow submission
+    // (eliminates per-flush malloc/free churn on steady-state winner drains).
+    struct HelixSpecialChunk *specialSpareChunk;
 } HelixMutatorThread;
 
 // Alias expected by shared/SafepointPollTrampoline.c

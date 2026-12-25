@@ -19,6 +19,68 @@ scalanative_throwOutOfMemoryErrorFallback(void);
 static void returnUntouchedFreshRegion(HelixHeap *heap, HelixRegion *r,
                                        HelixRegionState oldState);
 
+// Per-thread Caffeine StripedBuffer/Striped64 collision probe fallback for GC
+// worker threads (mutators use `self->poolProbe` directly in-register with zero
+// extra TLS access).
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, uint32_t, helixWorkerPoolProbe,
+                       0U);
+#define helixWorkerPoolProbe SN_THREAD_LOCAL(helixWorkerPoolProbe)
+
+static atomic_uint_fast32_t s_helixPoolProbeSeq = 1U;
+
+static inline uint32_t *helixCurrentPoolProbePtr(MutatorThread *self) {
+    return (self != NULL) ? &self->poolProbe : &helixWorkerPoolProbe;
+}
+
+static inline uint32_t helixPoolSelectStripeCount(uint32_t stripes,
+                                                  MutatorThread *self,
+                                                  uintptr_t fallbackSalt) {
+    if (LIKELY(stripes <= 1U)) {
+        return 0U;
+    }
+    if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES)) {
+        stripes = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    int cpuId = HelixHeap_CurrentCpuId();
+    uint32_t *probePtr = helixCurrentPoolProbePtr(self);
+    uint32_t p = *probePtr;
+    if (cpuId < 0 && UNLIKELY(p == 0U)) {
+        uint32_t seq = atomic_fetch_add_explicit(&s_helixPoolProbeSeq, 1U,
+                                                 memory_order_relaxed);
+        p = HelixHeap_SeedPoolProbe(fallbackSalt, seq);
+        *probePtr = p;
+    }
+    return HelixHeap_SelectStripeWithProbe(cpuId, p, fallbackSalt, stripes);
+}
+
+static inline uint32_t helixPoolSelectStripe(const HelixActiveRegionPool *pool,
+                                             MutatorThread *self,
+                                             uintptr_t fallbackSalt) {
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    return helixPoolSelectStripeCount(stripes, self, fallbackSalt);
+}
+
+static inline void helixPoolRehashOnCollision(const HelixActiveRegionPool *pool,
+                                              MutatorThread *self,
+                                              uintptr_t fallbackSalt) {
+    uint32_t stripes =
+        atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+    if (stripes <= 1U) {
+        return;
+    }
+    if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES)) {
+        stripes = HELIX_ACTIVE_REGION_STRIPES;
+    }
+    int cpuId = HelixHeap_CurrentCpuId();
+    uint32_t *probePtr = helixCurrentPoolProbePtr(self);
+    uint32_t seq = (*probePtr == 0U)
+                       ? atomic_fetch_add_explicit(&s_helixPoolProbeSeq, 1U,
+                                                   memory_order_relaxed)
+                       : 0U;
+    HelixHeap_RehashPoolProbe(probePtr, cpuId, fallbackSalt, seq, stripes);
+}
+
 // =============================================================================
 // Fast TLAB / Copy PLAB Allocation & Rollback
 // =============================================================================
@@ -46,6 +108,7 @@ static bool refillBufferFromRegion(HelixHeap *heap, HelixAllocBuffer *buf,
             return false;
         }
         size_t take = avail < alignedChunk ? avail : alignedChunk;
+        uintptr_t prevCur = cur;
         if (atomic_compare_exchange_weak_explicit(&r->top, &cur, cur + take,
                                                   memory_order_acq_rel,
                                                   memory_order_relaxed)) {
@@ -71,7 +134,11 @@ static bool refillBufferFromRegion(HelixHeap *heap, HelixAllocBuffer *buf,
             buf->regionId = r->id;
             return true;
         }
-        retries++;
+        // Count only genuine contention where another thread advanced `r->top`
+        // (ignoring spurious ARM64 LL/SC weak-CAS failures).
+        if (cur != prevCur) {
+            retries++;
+        }
     }
 }
 
@@ -87,7 +154,10 @@ static bool tryRefillFromActivePoolEx(
         stripes = 1U;
     if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
         stripes = HELIX_ACTIVE_REGION_STRIPES;
-    uint32_t start = HelixActivePool_PreferredStripe(pool, threadSalt);
+    MutatorThread *self = (stripes > 1U) ? currentMutatorThread : NULL;
+    uint32_t start = (stripes > 1U)
+                         ? helixPoolSelectStripeCount(stripes, self, threadSalt)
+                         : 0U;
     uint32_t mask = stripes - 1U;
     for (uint32_t s = 0; s < stripes; s++) {
         uint32_t idx = (start + s) & mask;
@@ -102,6 +172,7 @@ static bool tryRefillFromActivePoolEx(
                                          &retries);
         if (UNLIKELY(retries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
+            helixPoolRehashOnCollision(pool, currentMutatorThread, threadSalt);
         }
         if (ok) {
             return true;
@@ -139,7 +210,8 @@ static void *allocFromBufferOrNewRegionEx(
         uint32_t stripeIdx = 0U;
         for (int retry = 0; retry < 4; retry++) {
             stripeIdx = (pool != NULL)
-                            ? HelixActivePool_PreferredStripe(pool, threadSalt)
+                            ? helixPoolSelectStripe(pool, currentMutatorThread,
+                                                    threadSalt)
                             : 0U;
             HelixRegion *r = helix_allocRegionForPoolModeEx(
                 heap, pool, stripeIdx, targetState, targetAge, alignedSize,
@@ -152,6 +224,8 @@ static void *allocFromBufferOrNewRegionEx(
                                        zeroMemory, &casRetries)) {
                 if (UNLIKELY(pool != NULL && casRetries >= 2U)) {
                     HelixActivePool_NoteContention(heap, pool, casRetries);
+                    helixPoolRehashOnCollision(pool, currentMutatorThread,
+                                               threadSalt);
                 }
                 uintptr_t ptr = buf->cursor;
                 __atomic_store_n(&buf->cursor, ptr + alignedSize,
@@ -160,6 +234,8 @@ static void *allocFromBufferOrNewRegionEx(
             }
             if (UNLIKELY(pool != NULL && casRetries >= 2U)) {
                 HelixActivePool_NoteContention(heap, pool, casRetries);
+                helixPoolRehashOnCollision(pool, currentMutatorThread,
+                                           threadSalt);
             }
         }
         // All 4 shared-pool attempts returned non-NULL regions but lost the
@@ -525,8 +601,11 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
     if (HelixObject_IsIntrinsicPinned(rtti)) {
         uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
         // Ensure allocBitmap bit is set for specialObjects so Init-Young STW
-        // verifies liveness in O(1) instead of walking Young TLAB slices.
-        HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+        // verifies liveness in O(1) instead of walking Young TLAB slices
+        // (already published above whenever `!usedTlab || self == NULL`).
+        if (UNLIKELY(usedTlab && self != NULL)) {
+            HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+        }
         // Set PIN_BITMAP_DIRTY conservatively BEFORE publishing the pinBitmap
         // granule bit so `pinBitmap[g] == 1 => PIN_BITMAP_DIRTY == 1` holds
         // with zero window.
@@ -535,7 +614,10 @@ static void recordAllocationPublish(HelixHeap *heap, MutatorThread *self,
         if (HelixBitmap_SetAtomic(&heap->pinBitmap, granule)) {
             HelixRegion_AddPermanentPin(&heap->regions[rIdx]);
         }
-        HelixHeap_RegisterSpecialObject(heap, obj);
+        // Stage in lock-free L1 `self->specialBuf` + Caffeine MPSC drain
+        // instead of contending on global `specialObjectsLock` per BlobArray
+        // allocation; every STW root scan flushes all mutator specialBufs.
+        HelixHeap_RegisterSpecialObjectFast(heap, self, obj);
     } else if (UNLIKELY(HelixObject_HasRawPtrFields(rtti))) {
         atomic_thread_fence(memory_order_release);
         HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
@@ -969,6 +1051,7 @@ static void *tryDirectAllocFromYoungRegion(HelixHeap *heap, uint32_t regionId,
                 *outRetries = retries;
             return NULL;
         }
+        uintptr_t prevCur = cur;
         if (atomic_compare_exchange_weak_explicit(&r->top, &cur, cur + take,
                                                   memory_order_acq_rel,
                                                   memory_order_relaxed)) {
@@ -979,7 +1062,9 @@ static void *tryDirectAllocFromYoungRegion(HelixHeap *heap, uint32_t regionId,
             helixZeroClaimedRange(cur, cur + take, dirty);
             return (void *)cur;
         }
-        retries++;
+        if (cur != prevCur) {
+            retries++;
+        }
     }
 }
 
@@ -993,7 +1078,10 @@ static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
         stripes = 1U;
     if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
         stripes = HELIX_ACTIVE_REGION_STRIPES;
-    uint32_t start = HelixActivePool_PreferredStripe(pool, threadSalt);
+    MutatorThread *self = (stripes > 1U) ? currentMutatorThread : NULL;
+    uint32_t start = (stripes > 1U)
+                         ? helixPoolSelectStripeCount(stripes, self, threadSalt)
+                         : 0U;
     uint32_t mask = stripes - 1U;
     for (uint32_t s = 0; s < stripes; s++) {
         uint32_t idx = (start + s) & mask;
@@ -1004,6 +1092,7 @@ static void *tryDirectAllocFromActiveYoungPool(HelixHeap *heap,
                                                   &retries);
         if (UNLIKELY(retries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, retries);
+            helixPoolRehashOnCollision(pool, currentMutatorThread, threadSalt);
         }
         if (mem != NULL)
             return mem;
@@ -1019,7 +1108,8 @@ static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
         return NULL;
     HelixActiveRegionPool *pool = &heap->activeYoungPool;
     for (int retry = 0; retry < 3; retry++) {
-        uint32_t stripeIdx = HelixActivePool_PreferredStripe(pool, threadSalt);
+        uint32_t stripeIdx =
+            helixPoolSelectStripe(pool, currentMutatorThread, threadSalt);
         HelixRegion *r = helix_allocRegionForPoolMode(heap, pool, stripeIdx,
                                                       HELIX_REGION_YOUNG, 0U,
                                                       take, reserveMode, true);
@@ -1030,6 +1120,7 @@ static void *allocDirectFromNewYoungRegion(HelixHeap *heap, size_t alignedSize,
                                                   &casRetries);
         if (UNLIKELY(casRetries >= 2U)) {
             HelixActivePool_NoteContention(heap, pool, casRetries);
+            helixPoolRehashOnCollision(pool, currentMutatorThread, threadSalt);
         }
         if (mem != NULL)
             return mem;
@@ -1669,6 +1760,8 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
             if (UNLIKELY(casRetries >= 2U)) {
                 HelixActivePool_NoteContention(heap, &heap->activeYoungPool,
                                                casRetries);
+                helixPoolRehashOnCollision(&heap->activeYoungPool, self,
+                                           threadSalt);
             }
             helixTlabAdvanceSize(heap, tlab, tlabTarget);
             if (tlab->cursor + alignedSize <= tlab->limit) {
@@ -1841,7 +1934,7 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
 }
 
 static void *tryBumpInPinnedRegion(HelixHeap *heap, uint32_t rId,
-                                   size_t alignedSize) {
+                                   size_t alignedSize, uint32_t *outRetries) {
     if (rId == UINT32_MAX || rId >= HelixHeap_CommittedRegions(heap))
         return NULL;
     HelixRegion *r = &heap->regions[rId];
@@ -1854,76 +1947,141 @@ static void *tryBumpInPinnedRegion(HelixHeap *heap, uint32_t rId,
     }
     uintptr_t end = HelixRegion_End(heap->heapBase, heap->regionShift, rId);
     uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
-    while (cur + alignedSize <= end) {
+    uint32_t retries = 0U;
+    while (cur <= end && alignedSize <= (size_t)(end - cur)) {
+        uintptr_t prevCur = cur;
         if (atomic_compare_exchange_weak_explicit(
                 &r->top, &cur, cur + alignedSize, memory_order_acq_rel,
                 memory_order_relaxed)) {
+            if (outRetries != NULL) {
+                *outRetries = retries;
+            }
             uintptr_t dirty =
                 atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
             helixZeroClaimedRange(cur, cur + alignedSize, dirty);
             return (void *)cur;
         }
+        if (cur != prevCur) {
+            retries++;
+        }
+    }
+    if (outRetries != NULL) {
+        *outRetries = retries;
     }
     return NULL;
 }
 
-static HelixRegion *allocOrReusePinnedRegion(HelixHeap *heap,
-                                             size_t alignedSize,
-                                             HelixReserveMode reserveMode) {
-    // Check if another thread already installed an eligible pinned Old region
-    // with room before committing a brand-new region (anti-orphan install).
-    uint32_t curId =
-        atomic_load_explicit(&heap->activePinnedRegionId, memory_order_acquire);
-    if (curId != UINT32_MAX && curId < HelixHeap_CommittedRegions(heap)) {
-        HelixRegion *existing = &heap->regions[curId];
-        if (atomic_load_explicit(&existing->state, memory_order_acquire) ==
-                HELIX_REGION_OLD &&
-            atomic_load_explicit(&existing->groupId, memory_order_acquire) <
-                0 &&
-            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[curId],
-                                 memory_order_acquire) == HELIX_CSET_NONE) {
-            uintptr_t end =
-                HelixRegion_End(heap->heapBase, heap->regionShift, curId);
-            uintptr_t top =
-                atomic_load_explicit(&existing->top, memory_order_acquire);
-            if (top + alignedSize <= end) {
-                return existing;
+static void *tryAllocFromOrInstallPinnedRegion(
+    HelixHeap *heap, size_t alignedSize, HelixReserveMode reserveMode,
+    MutatorThread *self, uintptr_t threadSalt, bool forceStripe0) {
+    HelixActiveRegionPool *pool = &heap->activePinnedPool;
+    for (int casTry = 0; casTry < 3; casTry++) {
+        uint32_t stripes = forceStripe0
+                               ? 1U
+                               : atomic_load_explicit(&pool->stripeCount,
+                                                      memory_order_acquire);
+        if (UNLIKELY(stripes == 0U))
+            stripes = 1U;
+        if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
+            stripes = HELIX_ACTIVE_REGION_STRIPES;
+        uint32_t stripeIdx =
+            forceStripe0
+                ? 0U
+                : helixPoolSelectStripeCount(stripes, self, threadSalt);
+        uint32_t curId =
+            atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+        uint32_t retries = 0U;
+        void *ptr = tryBumpInPinnedRegion(heap, curId, alignedSize, &retries);
+        if (!forceStripe0 && UNLIKELY(retries > 0U)) {
+            HelixActivePool_NoteContention(heap, pool, retries);
+            if (retries >= 2U) {
+                helixPoolRehashOnCollision(pool, self, threadSalt);
             }
         }
-    }
-    HelixRegion *r =
-        helix_allocRegionMode(heap, HELIX_REGION_OLD, 0, reserveMode, true);
-    if (r == NULL) {
-        return NULL;
-    }
-    // CAS-install if slot still holds `curId` (avoids overwriting a sibling's
-    // fresh pinned region under concurrent slow-path arrivals). On CAS loss,
-    // return our completely empty fresh region `r` directly to the free pool
-    // (no objects or metadata were ever written to `r`) and reuse the winner
-    // region so concurrent BlobArray allocations never strand orphan pinned
-    // regions.
-    uint32_t expected = curId;
-    if (!atomic_compare_exchange_strong_explicit(
-            &heap->activePinnedRegionId, &expected, r->id, memory_order_acq_rel,
-            memory_order_acquire)) {
-        returnUntouchedFreshRegion(heap, r, HELIX_REGION_OLD);
-        if (expected != UINT32_MAX &&
-            expected < HelixHeap_CommittedRegions(heap)) {
-            return &heap->regions[expected];
+        if (ptr != NULL) {
+            return ptr;
         }
-        return NULL;
+        HelixRegion *r =
+            helix_allocRegionMode(heap, HELIX_REGION_OLD, 0, reserveMode, true);
+        if (r == NULL) {
+            // Probe sibling active pinned stripes before stalling/OOMing so
+            // free tail bytes in other stripes are never wasted on tight or
+            // Epsilon heaps.
+            if (!forceStripe0 && stripes > 1U) {
+                uint32_t mask = stripes - 1U;
+                for (uint32_t s = 1U; s < stripes; s++) {
+                    uint32_t altIdx = (stripeIdx + s) & mask;
+                    uint32_t altId = atomic_load_explicit(&pool->slots[altIdx],
+                                                          memory_order_acquire);
+                    void *altPtr =
+                        tryBumpInPinnedRegion(heap, altId, alignedSize, NULL);
+                    if (altPtr != NULL) {
+                        helixPoolRehashOnCollision(pool, self, threadSalt);
+                        return altPtr;
+                    }
+                }
+            }
+            return NULL;
+        }
+        // CAS-install if slot still holds `curId` (anti-orphan install). On
+        // CAS loss, return our completely empty fresh region `r` directly to
+        // the free pool and try bumping from the winner region.
+        uint32_t expected = curId;
+        if (!atomic_compare_exchange_strong_explicit(
+                &pool->slots[stripeIdx], &expected, r->id, memory_order_acq_rel,
+                memory_order_acquire)) {
+            returnUntouchedFreshRegion(heap, r, HELIX_REGION_OLD);
+            if (!forceStripe0) {
+                HelixActivePool_NoteContention(heap, pool, 2U);
+                helixPoolRehashOnCollision(pool, self, threadSalt);
+            }
+            uint32_t lossRetries = 0U;
+            ptr = tryBumpInPinnedRegion(heap, expected, alignedSize,
+                                        &lossRetries);
+            if (!forceStripe0 && UNLIKELY(lossRetries > 0U)) {
+                HelixActivePool_NoteContention(heap, pool, lossRetries);
+            }
+            if (ptr != NULL) {
+                return ptr;
+            }
+            continue;
+        }
+        // `r` is now published; if peers fill `r` before our bump completes,
+        // `r` holds live pinned objects (not empty) and we retry cleanly.
+        uint32_t winRetries = 0U;
+        ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize, &winRetries);
+        if (!forceStripe0 && UNLIKELY(winRetries > 0U)) {
+            HelixActivePool_NoteContention(heap, pool, winRetries);
+        }
+        if (ptr != NULL) {
+            return ptr;
+        }
     }
-    return r;
+    return NULL;
 }
 
-static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
+static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize,
+                               bool forceStripe0) {
     if (alignedSize > heap->regionSize / 2) {
         bool dummy = false;
         return allocRawMemory(heap, alignedSize, false, false, &dummy);
     }
+    HelixActiveRegionPool *pool = &heap->activePinnedPool;
+    MutatorThread *self = currentMutatorThread;
+    uintptr_t threadSalt =
+        (self != NULL) ? (uintptr_t)self : (uintptr_t)&helixWorkerPoolProbe;
+    uint32_t stripeIdx =
+        forceStripe0 ? 0U : helixPoolSelectStripe(pool, self, threadSalt);
     uint32_t activeId =
-        atomic_load_explicit(&heap->activePinnedRegionId, memory_order_acquire);
-    void *ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
+        atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+    uint32_t retries = 0U;
+    void *ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize, &retries);
+    if (!forceStripe0 && UNLIKELY(retries > 0U)) {
+        HelixActivePool_NoteContention(heap, pool, retries);
+        if (retries >= 2U) {
+            helixPoolRehashOnCollision(pool, self, threadSalt);
+        }
+    }
     if (LIKELY(ptr != NULL))
         return ptr;
 
@@ -1936,19 +2094,13 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
                                   memory_order_acq_rel);
     }
     if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
-        HelixRegion *epsPin =
-            allocOrReusePinnedRegion(heap, alignedSize, HELIX_RESERVE_GC);
-        if (epsPin != NULL) {
-            ptr = tryBumpInPinnedRegion(heap, epsPin->id, alignedSize);
+        for (int attempt = 0; attempt < 8; attempt++) {
+            ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
+                                                    HELIX_RESERVE_GC, self,
+                                                    threadSalt, forceStripe0);
             if (ptr != NULL) {
                 return ptr;
             }
-        }
-        activeId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                        memory_order_acquire);
-        ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
-        if (ptr != NULL) {
-            return ptr;
         }
         HelixHeap_ThrowOutOfMemory(heap);
     }
@@ -1958,19 +2110,12 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
     int pinStalls = 0;
     int pinFullsObserved = 0;
     for (int attempt = 0; attempt < 12; attempt++) {
-        activeId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                        memory_order_acquire);
-        ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
+        ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
+                                                HELIX_RESERVE_NONE, self,
+                                                threadSalt, forceStripe0);
         if (ptr != NULL)
             return ptr;
 
-        HelixRegion *r =
-            allocOrReusePinnedRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-        if (r != NULL) {
-            ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
         bool evacRunning =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
             atomic_load_explicit(&heap->oldGroupEvacActive,
@@ -1994,14 +2139,10 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
             }
         }
     }
-    ptr = NULL;
-    HelixRegion *r =
-        allocOrReusePinnedRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-    if (r != NULL) {
-        ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
-        if (ptr != NULL)
-            return ptr;
-    }
+    ptr = tryAllocFromOrInstallPinnedRegion(
+        heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt, forceStripe0);
+    if (ptr != NULL)
+        return ptr;
     int pinExtraFulls = 0;
     while (ptr == NULL && pinFullsObserved < 2 && pinExtraFulls < 2) {
         pinExtraFulls++;
@@ -2015,12 +2156,11 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
         } else {
             HelixMutator_SafeYieldBackoff(true);
         }
-        r = allocOrReusePinnedRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-        if (r != NULL) {
-            ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
+        ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
+                                                HELIX_RESERVE_NONE, self,
+                                                threadSalt, forceStripe0);
+        if (ptr != NULL)
+            return ptr;
     }
     for (int waitRound = 0;
          waitRound < 4 && ptr == NULL &&
@@ -2029,24 +2169,16 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
         uint64_t curFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
         handleAllocationStall(heap, 1U, curFull, false);
-        r = allocOrReusePinnedRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-        if (r != NULL) {
-            ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
+        ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
+                                                HELIX_RESERVE_NONE, self,
+                                                threadSalt, forceStripe0);
+        if (ptr != NULL)
+            return ptr;
     }
     if (canMutatorDipIntoEvacReserve(heap, pinFullsObserved)) {
-        r = allocOrReusePinnedRegion(heap, alignedSize,
-                                     HELIX_RESERVE_MUTATOR_DIP);
-        if (r != NULL) {
-            ptr = tryBumpInPinnedRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
-        activeId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                        memory_order_acquire);
-        ptr = tryBumpInPinnedRegion(heap, activeId, alignedSize);
+        ptr = tryAllocFromOrInstallPinnedRegion(heap, alignedSize,
+                                                HELIX_RESERVE_MUTATOR_DIP, self,
+                                                threadSalt, forceStripe0);
         if (ptr != NULL)
             return ptr;
     }
@@ -2054,7 +2186,7 @@ static void *allocPinnedMemory(HelixHeap *heap, size_t alignedSize) {
 }
 
 static void *tryBumpInRawPtrRegion(HelixHeap *heap, uint32_t rId,
-                                   size_t alignedSize) {
+                                   size_t alignedSize, uint32_t *outRetries) {
     if (rId == UINT32_MAX || rId >= HelixHeap_CommittedRegions(heap))
         return NULL;
     HelixRegion *r = &heap->regions[rId];
@@ -2069,65 +2201,119 @@ static void *tryBumpInRawPtrRegion(HelixHeap *heap, uint32_t rId,
     }
     uintptr_t end = HelixRegion_End(heap->heapBase, heap->regionShift, rId);
     uintptr_t cur = atomic_load_explicit(&r->top, memory_order_relaxed);
+    uint32_t retries = 0U;
     while (cur <= end && alignedSize <= (size_t)(end - cur)) {
+        uintptr_t prevCur = cur;
         if (atomic_compare_exchange_weak_explicit(
                 &r->top, &cur, cur + alignedSize, memory_order_acq_rel,
                 memory_order_relaxed)) {
+            if (outRetries != NULL) {
+                *outRetries = retries;
+            }
             uintptr_t dirty =
                 atomic_load_explicit(&r->dirtyLimit, memory_order_acquire);
             helixZeroClaimedRange(cur, cur + alignedSize, dirty);
             return (void *)cur;
         }
+        // Count only genuine contention where another thread advanced `r->top`
+        // (ignoring spurious ARM64 LL/SC weak-CAS failures).
+        if (cur != prevCur) {
+            retries++;
+        }
+    }
+    if (outRetries != NULL) {
+        *outRetries = retries;
     }
     return NULL;
 }
 
-static HelixRegion *allocOrReuseRawPtrRegion(HelixHeap *heap,
-                                             size_t alignedSize,
-                                             HelixReserveMode reserveMode) {
-    uint32_t curId =
-        atomic_load_explicit(&heap->activeRawPtrRegionId, memory_order_acquire);
-    if (curId != UINT32_MAX && curId < HelixHeap_CommittedRegions(heap)) {
-        HelixRegion *existing = &heap->regions[curId];
-        if (atomic_load_explicit(&existing->state, memory_order_acquire) ==
-                HELIX_REGION_YOUNG &&
-            atomic_load_explicit(&existing->bitmapState,
-                                 memory_order_acquire) == HELIX_BM_FULL &&
-            HelixRegion_HasFlag(existing, HELIX_REGION_FLAG_RAW_PTR) &&
-            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[curId],
-                                 memory_order_acquire) == HELIX_CSET_NONE) {
-            uintptr_t end =
-                HelixRegion_End(heap->heapBase, heap->regionShift, curId);
-            uintptr_t top =
-                atomic_load_explicit(&existing->top, memory_order_acquire);
-            if (top <= end && alignedSize <= (size_t)(end - top)) {
-                return existing;
+static void *tryAllocFromOrInstallRawPtrRegion(HelixHeap *heap,
+                                               size_t alignedSize,
+                                               HelixReserveMode reserveMode,
+                                               MutatorThread *self,
+                                               uintptr_t threadSalt) {
+    HelixActiveRegionPool *pool = &heap->activeRawPtrPool;
+    for (int casTry = 0; casTry < 3; casTry++) {
+        uint32_t stripes =
+            atomic_load_explicit(&pool->stripeCount, memory_order_acquire);
+        if (UNLIKELY(stripes == 0U))
+            stripes = 1U;
+        if (UNLIKELY(stripes > HELIX_ACTIVE_REGION_STRIPES))
+            stripes = HELIX_ACTIVE_REGION_STRIPES;
+        uint32_t stripeIdx =
+            helixPoolSelectStripeCount(stripes, self, threadSalt);
+        uint32_t curId =
+            atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+        uint32_t retries = 0U;
+        void *ptr = tryBumpInRawPtrRegion(heap, curId, alignedSize, &retries);
+        if (UNLIKELY(retries > 0U)) {
+            HelixActivePool_NoteContention(heap, pool, retries);
+            if (retries >= 2U) {
+                helixPoolRehashOnCollision(pool, self, threadSalt);
             }
         }
-    }
-    HelixRegion *r =
-        helix_allocRegionMode(heap, HELIX_REGION_YOUNG, 0, reserveMode, true);
-    if (r == NULL) {
-        return NULL;
-    }
-    // `r` is completely empty (`top == base`) and unpublished; tag as a
-    // dedicated `RAW_PTR` region with `HELIX_BM_FULL` before installing into
-    // `activeRawPtrRegionId` so every bumped `BoxedPtr` publishes its exact
-    // `allocBitmap` start bit and surviving copies are detected in O(1).
-    HelixRegion_SetFlag(r, HELIX_REGION_FLAG_RAW_PTR);
-    atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL, memory_order_release);
-    uint32_t expected = curId;
-    if (!atomic_compare_exchange_strong_explicit(
-            &heap->activeRawPtrRegionId, &expected, r->id, memory_order_acq_rel,
-            memory_order_acquire)) {
-        returnUntouchedFreshRegion(heap, r, HELIX_REGION_YOUNG);
-        if (expected != UINT32_MAX &&
-            expected < HelixHeap_CommittedRegions(heap)) {
-            return &heap->regions[expected];
+        if (ptr != NULL) {
+            return ptr;
         }
-        return NULL;
+        HelixRegion *r = helix_allocRegionMode(heap, HELIX_REGION_YOUNG, 0,
+                                               reserveMode, true);
+        if (r == NULL) {
+            // No free region available right now (Epsilon mode or tight heap):
+            // probe sibling active RAW_PTR stripes before stalling or falling
+            // back outside RAW_PTR segregation so free tail bytes in other
+            // stripes are never wasted.
+            if (stripes > 1U) {
+                uint32_t mask = stripes - 1U;
+                for (uint32_t s = 1U; s < stripes; s++) {
+                    uint32_t altIdx = (stripeIdx + s) & mask;
+                    uint32_t altId = atomic_load_explicit(&pool->slots[altIdx],
+                                                          memory_order_acquire);
+                    void *altPtr =
+                        tryBumpInRawPtrRegion(heap, altId, alignedSize, NULL);
+                    if (altPtr != NULL) {
+                        helixPoolRehashOnCollision(pool, self, threadSalt);
+                        return altPtr;
+                    }
+                }
+            }
+            return NULL;
+        }
+        // `r` is completely empty (`top == base`) and unpublished; tag as a
+        // dedicated `RAW_PTR` region with `HELIX_BM_FULL` before installing
+        // into `activeRawPtrPool.slots[stripeIdx]` so every bumped `BoxedPtr`
+        // publishes its exact `allocBitmap` start bit and surviving copies are
+        // detected in O(1).
+        HelixRegion_SetFlag(r, HELIX_REGION_FLAG_RAW_PTR);
+        atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
+                              memory_order_release);
+        uint32_t expected = curId;
+        if (!atomic_compare_exchange_strong_explicit(
+                &pool->slots[stripeIdx], &expected, r->id, memory_order_acq_rel,
+                memory_order_acquire)) {
+            returnUntouchedFreshRegion(heap, r, HELIX_REGION_YOUNG);
+            HelixActivePool_NoteContention(heap, pool, 2U);
+            helixPoolRehashOnCollision(pool, self, threadSalt);
+            uint32_t lossRetries = 0U;
+            ptr = tryBumpInRawPtrRegion(heap, expected, alignedSize,
+                                        &lossRetries);
+            if (UNLIKELY(lossRetries > 0U)) {
+                HelixActivePool_NoteContention(heap, pool, lossRetries);
+            }
+            if (ptr != NULL) {
+                return ptr;
+            }
+            continue;
+        }
+        uint32_t winRetries = 0U;
+        ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize, &winRetries);
+        if (UNLIKELY(winRetries > 0U)) {
+            HelixActivePool_NoteContention(heap, pool, winRetries);
+        }
+        if (ptr != NULL) {
+            return ptr;
+        }
     }
-    return r;
+    return NULL;
 }
 
 static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
@@ -2135,25 +2321,28 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
         bool dummy = false;
         return allocRawMemory(heap, alignedSize, false, false, &dummy);
     }
+    HelixActiveRegionPool *pool = &heap->activeRawPtrPool;
+    MutatorThread *self = currentMutatorThread;
+    uintptr_t threadSalt =
+        (self != NULL) ? (uintptr_t)self : (uintptr_t)&threadSalt;
+    uint32_t stripeIdx = helixPoolSelectStripe(pool, self, threadSalt);
     uint32_t activeId =
-        atomic_load_explicit(&heap->activeRawPtrRegionId, memory_order_acquire);
-    void *ptr = tryBumpInRawPtrRegion(heap, activeId, alignedSize);
+        atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+    uint32_t retries = 0U;
+    void *ptr = tryBumpInRawPtrRegion(heap, activeId, alignedSize, &retries);
+    if (UNLIKELY(retries > 0U)) {
+        HelixActivePool_NoteContention(heap, pool, retries);
+        if (retries >= 2U) {
+            helixPoolRehashOnCollision(pool, self, threadSalt);
+        }
+    }
     if (LIKELY(ptr != NULL))
         return ptr;
 
     if (UNLIKELY(HelixMemoryControl_IsEpsilon(&heap->memCtrl))) {
         for (int attempt = 0; attempt < 8; attempt++) {
-            HelixRegion *epsR =
-                allocOrReuseRawPtrRegion(heap, alignedSize, HELIX_RESERVE_GC);
-            if (epsR != NULL) {
-                ptr = tryBumpInRawPtrRegion(heap, epsR->id, alignedSize);
-                if (ptr != NULL) {
-                    return ptr;
-                }
-            }
-            activeId = atomic_load_explicit(&heap->activeRawPtrRegionId,
-                                            memory_order_acquire);
-            ptr = tryBumpInRawPtrRegion(heap, activeId, alignedSize);
+            ptr = tryAllocFromOrInstallRawPtrRegion(
+                heap, alignedSize, HELIX_RESERVE_GC, self, threadSalt);
             if (ptr != NULL) {
                 return ptr;
             }
@@ -2166,19 +2355,11 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
     int stalls = 0;
     int fullsObserved = 0;
     for (int attempt = 0; attempt < 12; attempt++) {
-        activeId = atomic_load_explicit(&heap->activeRawPtrRegionId,
-                                        memory_order_acquire);
-        ptr = tryBumpInRawPtrRegion(heap, activeId, alignedSize);
+        ptr = tryAllocFromOrInstallRawPtrRegion(
+            heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt);
         if (ptr != NULL)
             return ptr;
 
-        HelixRegion *r =
-            allocOrReuseRawPtrRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-        if (r != NULL) {
-            ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
         bool evacRunning =
             atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) ||
             atomic_load_explicit(&heap->oldGroupEvacActive,
@@ -2202,21 +2383,15 @@ static void *allocRawPtrBoxMemory(HelixHeap *heap, size_t alignedSize) {
             }
         }
     }
-    HelixRegion *r =
-        allocOrReuseRawPtrRegion(heap, alignedSize, HELIX_RESERVE_NONE);
-    if (r != NULL) {
-        ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize);
+    ptr = tryAllocFromOrInstallRawPtrRegion(
+        heap, alignedSize, HELIX_RESERVE_NONE, self, threadSalt);
+    if (ptr != NULL)
+        return ptr;
+    if (canMutatorDipIntoEvacReserve(heap, fullsObserved)) {
+        ptr = tryAllocFromOrInstallRawPtrRegion(
+            heap, alignedSize, HELIX_RESERVE_MUTATOR_DIP, self, threadSalt);
         if (ptr != NULL)
             return ptr;
-    }
-    if (canMutatorDipIntoEvacReserve(heap, fullsObserved)) {
-        r = allocOrReuseRawPtrRegion(heap, alignedSize,
-                                     HELIX_RESERVE_MUTATOR_DIP);
-        if (r != NULL) {
-            ptr = tryBumpInRawPtrRegion(heap, r->id, alignedSize);
-            if (ptr != NULL)
-                return ptr;
-        }
     }
     bool dummy = false;
     return allocRawMemory(heap, alignedSize, false, true, &dummy);
@@ -2234,7 +2409,7 @@ NOINLINE void *HelixHeap_AllocSmall(HelixHeap *heap, Rtti *rtti,
     }
     bool usedTlab = false;
     Object *obj = UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))
-                      ? (Object *)allocPinnedMemory(heap, alignedSize)
+                      ? (Object *)allocPinnedMemory(heap, alignedSize, false)
                       : (Object *)allocRawMemory(
                             heap, alignedSize, HelixObject_IsPointerFree(rtti),
                             true, &usedTlab);
@@ -2252,8 +2427,10 @@ NOINLINE void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti,
     Object *obj = (Object *)allocRawPtrBoxMemory(heap, alignedSize);
     Object_SetRtti(obj, rtti);
     size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
-    atomic_thread_fence(memory_order_release);
-    HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+    // `obj` is a freshly bumped unique granule whose `allocBitmap` bit is 0;
+    // `HelixBitmap_SetExclusiveRelease` performs an atomic release OR (`ldsetl`
+    // on ARM64) publishing `Object_SetRtti` without an extra fence or pre-load.
+    HelixBitmap_SetExclusiveRelease(&heap->allocBitmap, granule);
     // If tight-OOM or oversize fallback placed `obj` outside a dedicated
     // `HELIX_REGION_FLAG_RAW_PTR` region, register it eagerly so unescaped
     // stack-only `BoxedPtr`s still get conservatively scanned at STW without
@@ -2286,16 +2463,16 @@ NOINLINE void *HelixHeap_AllocRawPtrBox(HelixHeap *heap, Rtti *rtti,
 NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
                                        size_t alignedSize) {
     // Pack immortal Scala `object` singletons (rooted forever in __sn_globals)
-    // densely into `activePinnedRegionId` (Old) instead of scattering them
-    // across dozens of ephemeral Young TLAB regions that would stay
-    // permanently cycle-pinned at low live density for the process lifetime.
+    // densely into stripe 0 of `activePinnedPool` (Old) instead of scattering
+    // them across multiple permanently non-compactable pinned regions or
+    // ephemeral Young TLAB regions.
     if (UNLIKELY(atomic_load_explicit(&heap->weakRefsCollectedPending,
                                       memory_order_relaxed))) {
         HelixCollector_InvokePendingWeakRefCallback(heap, true);
     }
-    Object *obj = (Object *)allocPinnedMemory(heap, alignedSize);
+    Object *obj = (Object *)allocPinnedMemory(heap, alignedSize, true);
     // Pin-before-publish: mark pinBitmap & increment permanentPinCount BEFORE
-    // publishing RTTI/allocBitmap so activePinnedRegionId stays pinned across
+    // publishing RTTI/allocBitmap so activePinnedPool stays pinned across
     // Old GC Final-Mark and Phase 2 Grouping skips it in O(1); if two threads
     // race in __scalanative_startAndWaitForModuleInitialization and one
     // instance loses CAS, Final-Mark `helix_recomputeRegionPermanentPinsSTW`
@@ -2375,7 +2552,7 @@ NOINLINE void *HelixHeap_AllocLarge(HelixHeap *heap, Rtti *rtti,
     }
     bool usedTlab = false;
     Object *obj = UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))
-                      ? (Object *)allocPinnedMemory(heap, alignedSize)
+                      ? (Object *)allocPinnedMemory(heap, alignedSize, false)
                       : (Object *)allocRawMemory(
                             heap, alignedSize, HelixObject_IsPointerFree(rtti),
                             true, &usedTlab);
@@ -2393,7 +2570,7 @@ NOINLINE void *HelixHeap_AllocArray(HelixHeap *heap, Rtti *rtti, size_t length,
     bool usedTlab = false;
     ArrayHeader *arr =
         UNLIKELY(HelixObject_IsIntrinsicPinned(rtti))
-            ? (ArrayHeader *)allocPinnedMemory(heap, alignedSize)
+            ? (ArrayHeader *)allocPinnedMemory(heap, alignedSize, false)
             : (ArrayHeader *)allocRawMemory(heap, alignedSize,
                                             HelixObject_IsPointerFree(rtti),
                                             true, &usedTlab);

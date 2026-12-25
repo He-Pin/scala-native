@@ -1296,7 +1296,8 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
     uint64_t firstPassSkipped = 0ULL;
     while (progress) {
         progress = false;
-        mutex_lock(&heap->specialObjectsLock);
+        HelixHeap_DrainPendingSpecialChunks(heap);
+        helix_mutex_lock(&heap->specialObjectsLock);
         size_t count = heap->specialObjectCount;
         if (count > 0U) {
             HelixStwTraceVtState st;
@@ -1316,7 +1317,7 @@ void helix_traceLiveVirtualThreadStacksSTW(HelixHeap *heap, bool recordCRDT) {
                     atomic_load_explicit(&st.vtSkipped, memory_order_relaxed);
             }
         }
-        mutex_unlock(&heap->specialObjectsLock);
+        helix_mutex_unlock(&heap->specialObjectsLock);
         firstPass = false;
         if (!HelixWorkQueue_IsEmpty(&heap->oldMarkQueue) ||
             !HelixWorkQueue_IsEmpty(&heap->oldMarkYoungQueue) ||

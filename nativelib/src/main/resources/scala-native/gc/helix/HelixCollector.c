@@ -377,12 +377,19 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         if (csetTag == HELIX_CSET_YOUNG) {
             if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
                                              HELIX_REGION_FLAG_RAW_PTR))) {
-                // `obj` was allocated in a dedicated `RAW_PTR` Young region
-                // (where transient dead `OLD`-target `BoxedPtr`s skipped
-                // `specialObjects` while `!oldGcActive`); now that `copy`
-                // survived Young GC, register it if it targets any movable
-                // Young/Old region.
-                HelixHeap_RegisterRawPtrOwnerIfMovable(heap, copy, true, false);
+                // `obj` came from a dedicated `RAW_PTR` Young region where
+                // dead `OLD`-target `BoxedPtr`s skipped `specialObjects` while
+                // `!oldGcActive`. Now that `copy` survived Young GC, register
+                // it if it targets any movable Young/Old region: GC workers
+                // batch into `youngCtx->specialBatch` (flushed before any STW
+                // yield/exit), while mutator LVB / Young assist paths use
+                // lock-free `self->specialBuf` (drained at every STW / exit).
+                HelixSpecialBatchBuf *batchBuf =
+                    (youngCtx != NULL) ? youngCtx->specialBatch : NULL;
+                bool useMutatorBuf =
+                    (batchBuf == NULL && currentMutatorThread != NULL);
+                HelixHeap_RegisterRawPtrOwnerIfMovableEx(
+                    heap, copy, true, useMutatorBuf, true, batchBuf);
             }
             if (youngCtx != NULL && youngCtx->stats != NULL) {
                 youngCtx->stats->copiedBytes += size;
@@ -1099,6 +1106,18 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
             for (uint32_t i = 0U; i < cnt; i++) {
                 forkChildHealSlotVisitor(heap, (void *)&t->specialBuf[i], true,
                                          NULL, NULL);
+            }
+        }
+        for (HelixSpecialChunk *c = atomic_load_explicit(
+                 &heap->specialPendingHead, memory_order_relaxed);
+             c != NULL; c = c->next) {
+            uint32_t cnt = c->count;
+            if (cnt > HELIX_SPECIAL_CHUNK_CAP) {
+                cnt = HELIX_SPECIAL_CHUNK_CAP;
+            }
+            for (uint32_t i = 0U; i < cnt; i++) {
+                forkChildHealSlotVisitor(heap, (void *)&c->items[i], true, NULL,
+                                         NULL);
             }
         }
         for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {

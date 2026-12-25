@@ -873,30 +873,39 @@ void HelixVerify_CheckSTW(HelixHeap *heap, HelixVerifyPhase phase,
     }
 
     // 3. `specialOldPrefix` generational partition invariant.
-    mutex_lock(&heap->specialObjectsLock);
+    HelixHeap_DrainPendingSpecialChunks(heap);
+    const char *specErr = NULL;
+    uintptr_t specErrA = 0U;
+    uintptr_t specErrB = 0U;
+    helix_mutex_lock(&heap->specialObjectsLock);
     if (heap->specialOldPrefix > heap->specialObjectCount) {
-        size_t pfx = heap->specialOldPrefix;
-        size_t cnt = heap->specialObjectCount;
-        mutex_unlock(&heap->specialObjectsLock);
-        verifyFail(pName, "specialOldPrefix > specialObjectCount", pfx, cnt);
-    }
-    for (size_t i = 0U; i < heap->specialOldPrefix; i++) {
-        Object *sp = heap->specialObjects[i].obj;
-        if (sp == NULL || !HelixHeap_ContainsPtr(heap, sp)) {
-            mutex_unlock(&heap->specialObjectsLock);
-            verifyFail(pName, "invalid obj inside specialOldPrefix", i,
-                       (uintptr_t)sp);
+        specErr = "specialOldPrefix > specialObjectCount";
+        specErrA = (uintptr_t)heap->specialOldPrefix;
+        specErrB = (uintptr_t)heap->specialObjectCount;
+    } else {
+        for (size_t i = 0U; i < heap->specialOldPrefix; i++) {
+            Object *sp = heap->specialObjects[i].obj;
+            if (sp == NULL || !HelixHeap_ContainsPtr(heap, sp)) {
+                specErr = "invalid obj inside specialOldPrefix";
+                specErrA = (uintptr_t)i;
+                specErrB = (uintptr_t)sp;
+                break;
+            }
+            uint32_t spR = HelixHeap_RegionIndex(heap, (uintptr_t)sp);
+            HelixRegionState spSt = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[spR].state, memory_order_relaxed);
+            if (HelixRegion_IsInactiveState(spSt) || isYoungRegionState(spSt)) {
+                specErr = "Young/Inactive obj inside specialOldPrefix";
+                specErrA = (uintptr_t)i;
+                specErrB = (uintptr_t)spSt;
+                break;
+            }
         }
-        uint32_t spR = HelixHeap_RegionIndex(heap, (uintptr_t)sp);
-        HelixRegionState spSt = (HelixRegionState)atomic_load_explicit(
-            &heap->regions[spR].state, memory_order_relaxed);
-        if (HelixRegion_IsInactiveState(spSt) || isYoungRegionState(spSt)) {
-            mutex_unlock(&heap->specialObjectsLock);
-            verifyFail(pName, "Young/Inactive obj inside specialOldPrefix", i,
-                       (uintptr_t)spSt);
-        }
     }
-    mutex_unlock(&heap->specialObjectsLock);
+    helix_mutex_unlock(&heap->specialObjectsLock);
+    if (specErr != NULL) {
+        verifyFail(pName, specErr, specErrA, specErrB);
+    }
 
     // 4. Region-level 4x Medium Super-Region descriptor integrity.
     bool oldBmValid =

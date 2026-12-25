@@ -338,10 +338,7 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         // TLAB slices obey Initializing Store Elision, while existing surviving
         // pinned objects retain their exact allocBitmap start bits and
         // Full STW below dirties all active Old cards pointing into Young.
-        uint32_t expectedPin = i;
-        atomic_compare_exchange_strong_explicit(
-            &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
-            memory_order_acq_rel, memory_order_relaxed);
+        HelixActivePool_ClearRegion(&heap->activePinnedPool, i);
         HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF |
                                      HELIX_REGION_FLAG_LEAF_HIT);
         atomic_store_explicit(&r->age, 0U, memory_order_relaxed);
@@ -398,9 +395,9 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
     if (convertedNonYoungToYoung) {
         // Any specialObject residing in an OLD region converted back to YOUNG
         // must no longer be skipped by Finish-Young's `specialOldPrefix`.
-        mutex_lock(&heap->specialObjectsLock);
+        helix_mutex_lock(&heap->specialObjectsLock);
         heap->specialOldPrefix = 0U;
-        mutex_unlock(&heap->specialObjectsLock);
+        helix_mutex_unlock(&heap->specialObjectsLock);
     }
     return gapsPushed;
 }
@@ -531,8 +528,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         t->oldLvbBuf.count = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixHeap_ClearRecycledGaps(heap);
     (void)HelixVerify_FlushQuarantine(heap);
 
@@ -608,9 +604,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // pin-aware sweep may convert surviving pinned Old regions with recycled
     // gaps back to HELIX_REGION_YOUNG, so every suspended VT must re-verify on
     // the next Young GC.
-    mutex_lock(&heap->specialObjectsLock);
+    HelixHeap_DrainPendingSpecialChunks(heap);
+    helix_mutex_lock(&heap->specialObjectsLock);
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
-    mutex_unlock(&heap->specialObjectsLock);
+    helix_mutex_unlock(&heap->specialObjectsLock);
 
     // Parallel full mark using all available CPU cores (Chasing thread count).
     // Do NOT pre-scan specialObjects before marking: HELIX_TASK_FULL_MARK runs
@@ -718,8 +715,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // so compactPlab never copies into an existing sparse Old region (with
     // liveBytes > 0) that a later iteration of this loop would mark CSet!
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
@@ -727,17 +723,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixMediumPool_Reset(&heap->activeMediumLeafPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     propagateSuperRegionPinsSTW(heap, committed);
-    {
-        uint32_t pinId = atomic_load_explicit(&heap->activePinnedRegionId,
-                                              memory_order_relaxed);
-        if (pinId != UINT32_MAX &&
-            (pinId >= committed ||
-             atomic_load_explicit(&heap->regions[pinId].permanentPinCount,
-                                  memory_order_relaxed) == 0U)) {
-            atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
-                                  memory_order_release);
-        }
-    }
+    HelixActivePool_PruneUnpinnedSlotsSTW(&heap->activePinnedPool, heap,
+                                          committed);
     HelixAllocBuffer compactPlab = {0, 0, 0, UINT32_MAX, 0};
     HelixAllocBuffer compactLeafPlab = {0, 0, 0, UINT32_MAX, 0};
     uint32_t compacted = 0;

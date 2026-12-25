@@ -532,7 +532,7 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                                            bool pruneUnforwarded,
                                            uint8_t pinDomainMask) {
     size_t flushed = HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
-    mutex_lock(&heap->specialObjectsLock);
+    helix_mutex_lock(&heap->specialObjectsLock);
     size_t oldCount = heap->specialObjectCount;
     bool hashValid =
         (heap->specialObjectHash != NULL && heap->specialObjectHashCap > 0U &&
@@ -698,7 +698,7 @@ void helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
     HelixHeap_ShrinkSpecialObjectsLocked(heap);
     atomic_store_explicit(&heap->specialObjectCountHint,
                           heap->specialObjectCount, memory_order_relaxed);
-    mutex_unlock(&heap->specialObjectsLock);
+    helix_mutex_unlock(&heap->specialObjectsLock);
 }
 
 // =============================================================================
@@ -1005,9 +1005,7 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
             customBytes += (uintptr_t)it->high - (uintptr_t)it->low;
         }
     }
-    if (scanSpecials) {
-        mutex_lock(&heap->specialObjectsLock);
-    }
+    helix_mutex_lock(&heap->specialObjectsLock);
     size_t specialCount = scanSpecials ? heap->specialObjectCount : 0U;
 
     HelixStwRootScanState st;
@@ -1181,8 +1179,8 @@ static void runStwRootScanParallel(HelixHeap *heap, bool pinRegions,
             atomic_store_explicit(&heap->lastStwSpecialYoungSkipped, skippedNow,
                                   memory_order_release);
         }
-        mutex_unlock(&heap->specialObjectsLock);
     }
+    helix_mutex_unlock(&heap->specialObjectsLock);
     mutex_unlock(&heap->customRoots.lock);
 }
 

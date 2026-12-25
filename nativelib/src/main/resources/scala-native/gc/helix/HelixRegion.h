@@ -67,7 +67,7 @@ typedef enum HelixRegionBitmapState {
 //                    `r->humongousSpan == k` for O(1) head lookup) of a 4x
 //                    Logical Medium Super-Region; grouped, pinned, evacuated,
 //                    and reclaimed atomically with its `SUPER_HEAD`.
-// - RAW_PTR:         dedicated non-mixing Young region (`activeRawPtrRegionId`,
+// - RAW_PTR:         dedicated non-mixing Young region (`activeRawPtrPool`,
 //                    `HELIX_BM_FULL`) holding boxed conservative raw-pointer
 //                    owners (`BoxedPtr`) so dead transient `BoxedPtr`s never
 //                    self-pin their own region and surviving copies register

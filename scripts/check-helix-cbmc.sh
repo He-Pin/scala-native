@@ -5,11 +5,11 @@ set -euo pipefail
 # Helix GC Zero-Drift CBMC Gate (Bit-Precise Real-C Model Checking)
 # =============================================================================
 # Directly verifies real production C11 files (`HelixGrouping.c`,
-# `HelixAssist.c`, `HelixPolicy.c`, `HelixMemoryControl.c`, plus direct-header
-# proofs over `HelixSimd.h` [C11 scalar/SWAR parity under `-DHELIX_SIMD_TSAN=1`;
-# hardware NEON/AVX2 lane parity is verified by `check-helix-mca.sh` Gate 3/3],
-# `HelixBitmap.h`, `HelixCompressedRefs.h`, and `HelixObject.h`) without
-# hand-copied mirror models:
+# `HelixAssist.c`, `HelixPolicy.c`, `HelixMemoryControl.c`, `HelixBackingStore.c`,
+# `HelixPlatformPolicy.c`, `HelixFramePacing.c`, plus direct-header proofs over
+# `HelixSimd.h`, `HelixFreqSketch.h`, `HelixDecayWheel.h`, `HelixBitmap.h`,
+# `HelixCompressedRefs.h`, and `HelixObject.h`) without hand-copied mirror
+# models:
 #   - Gate A (Negative Self-Test): `-DHELIX_CBMC_BROKEN_MODEL=1` MUST fail with
 #     `VERIFICATION FAILED` (non-vacuity proof).
 #   - Gate B (Production Proofs): MUST pass with `VERIFICATION SUCCESSFUL`
@@ -35,7 +35,13 @@ if [[ -z "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
   exit 0
 fi
 
+SOLVER_FLAGS=()
+if "$CBMC_BIN" --sat-solver cadical --version >/dev/null 2>&1; then
+  SOLVER_FLAGS+=(--sat-solver cadical)
+fi
+
 COMMON_FLAGS=(
+  "${SOLVER_FLAGS[@]}"
   --slice-formula
   --bounds-check
   --pointer-check
@@ -61,7 +67,34 @@ COMMON_FLAGS=(
   "-I$HELIX_DIR"
 )
 
-run_case() {
+if [[ -n "${CBMC_JOBS:-}" ]]; then
+  case "$CBMC_JOBS" in
+    ''|*[!0-9]*) echo "ERROR: CBMC_JOBS must be a positive integer, got '$CBMC_JOBS'." >&2; exit 2 ;;
+  esac
+  MAX_JOBS="$CBMC_JOBS"
+  [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
+else
+  NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+  MAX_JOBS=$(( NCPU > 6 ? 6 : NCPU ))
+  [[ "$MAX_JOBS" -lt 1 ]] && MAX_JOBS=1
+fi
+
+mkdir -p "$ROOT/target/Debug/formal-runs"
+LOG_DIR="$(mktemp -d "$ROOT/target/Debug/formal-runs/cbmc_logs.XXXXXX")"
+CASE_PIDS=()
+cleanup_cbmc() {
+  if [[ ${#CASE_PIDS[@]} -gt 0 ]]; then
+    kill "${CASE_PIDS[@]}" 2>/dev/null || true
+  fi
+  rm -rf "$LOG_DIR"
+}
+trap cleanup_cbmc EXIT INT TERM
+
+CASE_LOGS=()
+CASE_NAMES=()
+CASE_IDX=0
+
+run_case_sync() {
   local name="$1"
   local harness="$2"
   local extra_unwind="$3"
@@ -84,8 +117,8 @@ run_case() {
         continue
       fi
       case "$d" in
-        --32|--64) ;;
-        --arch) skip_next=1 ;;
+        --32|--64|--no-array-field-sensitivity|--drop-unused-functions) ;;
+        --arch|--sat-solver) skip_next=1 ;;
         *) clang_defs+=("$d") ;;
       esac
     done
@@ -130,9 +163,25 @@ run_case() {
   echo "  [Gate B PASS] $name -> VERIFICATION SUCCESSFUL"
 }
 
-SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18"
+run_case() {
+  local idx="$CASE_IDX"
+  CASE_IDX=$((CASE_IDX + 1))
+  local log_file="$LOG_DIR/case_${idx}.log"
+  CASE_NAMES+=("$1")
+  CASE_LOGS+=("$log_file")
+  # Throttle active background jobs to MAX_JOBS (Bash 3.2 compatible on macOS).
+  while [[ "$(jobs -pr | wc -l | tr -d ' ')" -ge "$MAX_JOBS" ]]; do
+    sleep 0.2
+  done
+  ( run_case_sync "$@" ) >"$log_file" 2>&1 &
+  CASE_PIDS+=("$!")
+}
 
-echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) ==="
+SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18"
+DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
+DECAY_ADV_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:4,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
+
+echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (jobs=$MAX_JOBS) ==="
 run_case "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
 run_case "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --32 --arch i386
 run_case "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
@@ -146,4 +195,27 @@ run_case "HelixMemoryControl (Cgroup/SoftMax/Grow/OldHeadroom/MaxYoung)" "cbmc_m
 run_case "HelixPlatformPolicy & HelixFramePacing (6 platforms/budgets/VSync)" "cbmc_platform_frame_harness.c" ""
 run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=3, 8B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3
 run_case "HelixSimd/Bitmap/CompressedRefs/LockWord (Shift=4, 16B)" "cbmc_simd_bitmap_refs_harness.c" "$SIMD_UNWIND" -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=4
-echo "ALL HELIX GC CBMC REAL-C PROOFS PASSED."
+run_case "HelixDecayWheel Core + HelixPacer + CyclicSimd --64" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1
+run_case "HelixDecayWheel Core + HelixPacer + CyclicSimd --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_CORE_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=1 --32 --arch i386
+run_case "HelixDecayWheel Advance Rewind & Lossless Drain --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2
+run_case "HelixDecayWheel Advance Rewind & Lossless Drain --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2 --32 --arch i386
+run_case "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3
+run_case "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
+
+FAILED=0
+for ((i = 0; i < CASE_IDX; i++)); do
+  set +e
+  wait "${CASE_PIDS[$i]}"
+  rc=$?
+  set -e
+  cat "${CASE_LOGS[$i]}"
+  if [[ "$rc" -ne 0 ]]; then
+    echo "FAIL [CBMC]: Case '${CASE_NAMES[$i]}' exited with rc=$rc" >&2
+    FAILED=1
+  fi
+done
+
+if [[ "$FAILED" -ne 0 ]]; then
+  exit 1
+fi
+echo "ALL $CASE_IDX HELIX GC CBMC REAL-C PROOFS PASSED."

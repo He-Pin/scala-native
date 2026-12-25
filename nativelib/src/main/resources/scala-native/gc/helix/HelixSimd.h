@@ -25,7 +25,8 @@
 #endif
 #endif
 
-#if !defined(HELIX_SIMD_TSAN) && (defined(__aarch64__) || defined(_M_ARM64))
+#if !defined(HELIX_SIMD_TSAN) &&                                               \
+    ((defined(__aarch64__) && defined(__ARM_NEON)) || defined(_M_ARM64))
 #define HELIX_SIMD_NEON 1
 #include <arm_neon.h>
 #elif !defined(HELIX_SIMD_TSAN) && defined(__AVX2__)
@@ -652,6 +653,43 @@ static inline size_t HelixSimd_FindNextDirtyCard(const uint8_t *cards,
     return c;
 }
 
+// Count up to `cap` non-zero (dirty) cards in `[start, end)` of a card table
+// that may be concurrently written by mutators. Uses 64B NEON/AVX2/SSE2 vector
+// scans on production targets (block-granular early exit within `[start, end)`)
+// and C11 relaxed atomic byte loads under TSan (`HELIX_SIMD_TSAN`) so off-STW
+// mutation frequency sampling is 100% TSan race-free.
+static inline uint32_t HelixSimd_SampleDirtyCardsCapped(const uint8_t *cards,
+                                                        size_t start,
+                                                        size_t end,
+                                                        uint32_t cap) {
+    if (cap == 0U || start >= end) {
+        return 0U;
+    }
+    uint32_t hits = 0U;
+#if defined(HELIX_SIMD_TSAN)
+    for (size_t c = start; c < end; c++) {
+        if (atomic_load_explicit((const _Atomic(uint8_t) *)&cards[c],
+                                 memory_order_relaxed) != 0U) {
+            hits++;
+            if (hits >= cap) {
+                break;
+            }
+        }
+    }
+#else
+    size_t c = start;
+    while (c < end && hits < cap) {
+        c = HelixSimd_FindNextDirtyCard(cards, c, end);
+        if (c >= end) {
+            break;
+        }
+        hits++;
+        c++;
+    }
+#endif
+    return hits;
+}
+
 // Return the smallest index `i` in `[start, end)` where `(a[i] | b[i]) != 0`,
 // or `end` if both tables are clean throughout `[start, end)`.
 static inline size_t HelixSimd_FindNextDirtyCardPair(const uint8_t *a,
@@ -1178,6 +1216,179 @@ static inline int HelixSimd_FindAlignedRun4In4Words(const uint64_t words[4]) {
     }
     return -1;
 #endif
+}
+
+#if !defined(HELIX_SIMD_NEON) && !defined(HELIX_SIMD_AVX2) &&                  \
+    !defined(HELIX_SIMD_SSE2)
+static inline uint32_t helixSwarSketchHalveWord(uint8_t *wordPtr) {
+#if defined(__CPROVER__)
+    // Avoid per-word `&w` addressed objects (CBMC default `--object-bits 8`)
+    // and `__builtin_memcpy` while still verifying all 8 byte bounds and the
+    // exact 64-bit SWAR popcount/shift-mask formula.
+    uint64_t w = (uint64_t)wordPtr[0] | ((uint64_t)wordPtr[1] << 8) |
+                 ((uint64_t)wordPtr[2] << 16) | ((uint64_t)wordPtr[3] << 24) |
+                 ((uint64_t)wordPtr[4] << 32) | ((uint64_t)wordPtr[5] << 40) |
+                 ((uint64_t)wordPtr[6] << 48) | ((uint64_t)wordPtr[7] << 56);
+    uint32_t odd = HelixSwar_Popcount64(w & 0x1111111111111111ULL);
+    w = (w >> 1) & 0x7777777777777777ULL;
+    wordPtr[0] = (uint8_t)w;
+    wordPtr[1] = (uint8_t)(w >> 8);
+    wordPtr[2] = (uint8_t)(w >> 16);
+    wordPtr[3] = (uint8_t)(w >> 24);
+    wordPtr[4] = (uint8_t)(w >> 32);
+    wordPtr[5] = (uint8_t)(w >> 40);
+    wordPtr[6] = (uint8_t)(w >> 48);
+    wordPtr[7] = (uint8_t)(w >> 56);
+    return odd;
+#else
+    uint64_t w;
+    HELIX_SWAR_MEMCPY(&w, wordPtr, sizeof(uint64_t));
+    uint32_t odd = HelixSwar_Popcount64(w & 0x1111111111111111ULL);
+    w = (w >> 1) & 0x7777777777777777ULL;
+    HELIX_SWAR_MEMCPY(wordPtr, &w, sizeof(uint64_t));
+    return odd;
+#endif
+}
+#endif
+
+// Hardware-SIMD 64-byte (128 x 4-bit counters) FrequencySketch aging kernel:
+// halves every 4-bit nibble counter in `block[0..63]` in-place (`c >>= 1`,
+// i.e., `b = (b >> 1) & 0x77`) and returns the exact count of odd nibbles
+// across all 128 counters (`sum_i popcount(b_i & 0x11)`, range [0..128]) for
+// depth-normalized, underflow-safe sample-count adjustment across aging resets.
+//   - ARM64 NEON: 4 x 128-bit `vld1q_u8`/`vshrq_n_u8`/`vandq_u8`/`vst1q_u8` +
+//     `vcntq_u8(vandq_u8(v, 0x11))` horizontal `vaddlvq_u8` (32 counters/inst).
+//   - x86_64 AVX2: 2 x 256-bit `_mm256_srli_epi16` + `0x77` mask + 2-way
+//     nibble-carry-free odd sum + `_mm256_sad_epu8` (64 counters/inst).
+//   - x86_64 SSE2: 4 x 128-bit `_mm_srli_epi16` + `0x77` mask + 4-way
+//     nibble-carry-free odd sum + `_mm_sad_epu8` (pure SSE2, no SSSE3).
+//   - Portable SWAR / TSan / CBMC / 32-bit: 8 x unrolled strict-aliasing-safe
+//     64-bit word shifts & popcounts (endian-independent, zero loop unwind).
+static inline uint32_t HelixSimd_SketchHalve64B(uint8_t block[64]) {
+#if defined(HELIX_SIMD_NEON)
+    const uint8x16_t mask77 = vdupq_n_u8(0x77U);
+    const uint8x16_t mask11 = vdupq_n_u8(0x11U);
+    uint8x16_t v0 = vld1q_u8(block + 0U);
+    uint8x16_t v1 = vld1q_u8(block + 16U);
+    uint8x16_t v2 = vld1q_u8(block + 32U);
+    uint8x16_t v3 = vld1q_u8(block + 48U);
+    vst1q_u8(block + 0U, vandq_u8(vshrq_n_u8(v0, 1), mask77));
+    vst1q_u8(block + 16U, vandq_u8(vshrq_n_u8(v1, 1), mask77));
+    vst1q_u8(block + 32U, vandq_u8(vshrq_n_u8(v2, 1), mask77));
+    vst1q_u8(block + 48U, vandq_u8(vshrq_n_u8(v3, 1), mask77));
+    uint8x16_t c0 = vcntq_u8(vandq_u8(v0, mask11));
+    uint8x16_t c1 = vcntq_u8(vandq_u8(v1, mask11));
+    uint8x16_t c2 = vcntq_u8(vandq_u8(v2, mask11));
+    uint8x16_t c3 = vcntq_u8(vandq_u8(v3, mask11));
+    uint8x16_t sum = vaddq_u8(vaddq_u8(c0, c1), vaddq_u8(c2, c3));
+    return (uint32_t)vaddlvq_u8(sum);
+#elif defined(HELIX_SIMD_AVX2)
+    const __m256i mask77 = _mm256_set1_epi8(0x77);
+    const __m256i mask11 = _mm256_set1_epi8(0x11);
+    const __m256i mask0F = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(block + 0U));
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(block + 32U));
+    _mm256_storeu_si256((__m256i *)(block + 0U),
+                        _mm256_and_si256(_mm256_srli_epi16(v0, 1), mask77));
+    _mm256_storeu_si256((__m256i *)(block + 32U),
+                        _mm256_and_si256(_mm256_srli_epi16(v1, 1), mask77));
+    // Sum masked odd-nibble bits across the two 32B vectors: each nibble holds
+    // a value in [0..2] (<= 15), so low/high nibbles never carry or overflow.
+    __m256i sum = _mm256_add_epi8(_mm256_and_si256(v0, mask11),
+                                  _mm256_and_si256(v1, mask11));
+    __m256i cnt =
+        _mm256_add_epi8(_mm256_and_si256(sum, mask0F),
+                        _mm256_and_si256(_mm256_srli_epi16(sum, 4), mask0F));
+    __m256i sad = _mm256_sad_epu8(cnt, zero);
+    __m128i lo128 = _mm256_castsi256_si128(sad);
+    __m128i hi128 = _mm256_extracti128_si256(sad, 1);
+    __m128i sum128 = _mm_add_epi64(lo128, hi128);
+    __m128i total128 = _mm_add_epi64(sum128, _mm_srli_si128(sum128, 8));
+    return (uint32_t)_mm_cvtsi128_si32(total128);
+#elif defined(HELIX_SIMD_SSE2)
+    const __m128i mask77 = _mm_set1_epi8(0x77);
+    const __m128i mask11 = _mm_set1_epi8(0x11);
+    const __m128i mask0F = _mm_set1_epi8(0x0F);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i v0 = _mm_loadu_si128((const __m128i *)(block + 0U));
+    __m128i v1 = _mm_loadu_si128((const __m128i *)(block + 16U));
+    __m128i v2 = _mm_loadu_si128((const __m128i *)(block + 32U));
+    __m128i v3 = _mm_loadu_si128((const __m128i *)(block + 48U));
+    _mm_storeu_si128((__m128i *)(block + 0U),
+                     _mm_and_si128(_mm_srli_epi16(v0, 1), mask77));
+    _mm_storeu_si128((__m128i *)(block + 16U),
+                     _mm_and_si128(_mm_srli_epi16(v1, 1), mask77));
+    _mm_storeu_si128((__m128i *)(block + 32U),
+                     _mm_and_si128(_mm_srli_epi16(v2, 1), mask77));
+    _mm_storeu_si128((__m128i *)(block + 48U),
+                     _mm_and_si128(_mm_srli_epi16(v3, 1), mask77));
+    // Sum masked odd-nibble bits across the four 16B vectors: each nibble holds
+    // a value in [0..4] (<= 15), so low/high nibbles never carry or overflow.
+    __m128i s01 =
+        _mm_add_epi8(_mm_and_si128(v0, mask11), _mm_and_si128(v1, mask11));
+    __m128i s23 =
+        _mm_add_epi8(_mm_and_si128(v2, mask11), _mm_and_si128(v3, mask11));
+    __m128i sum = _mm_add_epi8(s01, s23);
+    __m128i cnt = _mm_add_epi8(_mm_and_si128(sum, mask0F),
+                               _mm_and_si128(_mm_srli_epi16(sum, 4), mask0F));
+    __m128i sad = _mm_sad_epu8(cnt, zero);
+    __m128i total = _mm_add_epi64(sad, _mm_srli_si128(sad, 8));
+    return (uint32_t)_mm_cvtsi128_si32(total);
+#else
+    return helixSwarSketchHalveWord(block + 0U) +
+           helixSwarSketchHalveWord(block + 8U) +
+           helixSwarSketchHalveWord(block + 16U) +
+           helixSwarSketchHalveWord(block + 24U) +
+           helixSwarSketchHalveWord(block + 32U) +
+           helixSwarSketchHalveWord(block + 40U) +
+           helixSwarSketchHalveWord(block + 48U) +
+           helixSwarSketchHalveWord(block + 56U);
+#endif
+}
+
+// =============================================================================
+// Multi-Platform 64-Bit Cyclic Hardware Bit-Scan Helpers
+// (ARM64 ror+rbit+clz, x86_64 ror+tzcnt/bsf, MSVC _rotr64+_BitScanForward64,
+//  and 32-bit ILP32 / Playdate Cortex-M7 / RISC-V / WASM portable fallback)
+// =============================================================================
+
+// Undefined-shift-safe 64-bit right rotation (`shift` reduced mod 64).
+static inline uint64_t HelixSimd_Rotr64(uint64_t x, uint32_t shift) {
+    uint32_t s = shift & 63U;
+    return (x >> s) | (x << ((64U - s) & 63U));
+}
+
+// Undefined-shift-safe 64-bit left rotation (`shift` reduced mod 64).
+static inline uint64_t HelixSimd_Rotl64(uint64_t x, uint32_t shift) {
+    uint32_t s = shift & 63U;
+    return (x << s) | (x >> ((64U - s) & 63U));
+}
+
+// O(1) cyclic next-set-bit search in a 64-bit occupancy bitmask starting at
+// `startBit & 63`: returns the smallest offset `d` in `[0..63]` such that
+// bit `(startBit + d) & 63` is 1, or -1 if `mask == 0ULL`. Replaces linear
+// 64-bucket wheel scans with 2 hardware instructions (`ror` + `ctz64`).
+static inline int HelixSimd_FindNextSetCyclic64(uint64_t mask,
+                                                uint32_t startBit) {
+    if (mask == 0ULL) {
+        return -1;
+    }
+    return (int)HelixSwar_Ctz64(HelixSimd_Rotr64(mask, startBit));
+}
+
+// Build an undefined-shift-safe 64-bit cyclic bitmask covering `steps`
+// consecutive buckets starting at `startBit & 63` (wrapping modulo 64).
+static inline uint64_t HelixSimd_CyclicRangeMask64(uint32_t startBit,
+                                                   uint32_t steps) {
+    if (steps == 0U) {
+        return 0ULL;
+    }
+    if (steps >= 64U) {
+        return ~0ULL;
+    }
+    uint64_t baseMask = (1ULL << steps) - 1ULL;
+    return HelixSimd_Rotl64(baseMask, startBit);
 }
 
 #endif // HELIX_SIMD_H

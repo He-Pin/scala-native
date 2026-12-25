@@ -2,6 +2,7 @@
 #define HELIX_HEAP_INTERNAL_H
 
 #include "HelixHeap.h"
+#include "shared/Time.h"
 #include <assert.h>
 #include <string.h>
 
@@ -9,15 +10,66 @@
 // Internal Shared Helpers Across HelixHeap.c, HelixAlloc.c, and HelixDecay.c
 // =============================================================================
 
+static inline uint64_t helixMonotonicNowNs(void) {
+    long long raw = Time_current_nanos();
+    return (raw > 0LL) ? (uint64_t)raw : 0ULL;
+}
+
+// Compute scale-invariant TinyLFU decay grace ticks (2 cold / 4 warm / 8 hot)
+// strictly under `heap->regionLock`.
+static inline uint8_t helixDecayGraceTicksLocked(const HelixHeap *heap,
+                                                 uint32_t committed,
+                                                 uint32_t id) {
+    uint32_t avgChurnFreq =
+        (committed > 0U)
+            ? (HelixFreqSketch_Size(&heap->decayChurnSketch) / committed)
+            : 0U;
+    if (avgChurnFreq > HELIX_FREQ_SKETCH_MAX_FREQ) {
+        avgChurnFreq = HELIX_FREQ_SKETCH_MAX_FREQ;
+    }
+    uint32_t warmThresh = (avgChurnFreq + 3U > 4U) ? (avgChurnFreq + 3U) : 4U;
+    uint32_t hotThresh = (avgChurnFreq + 6U > 8U) ? (avgChurnFreq + 6U) : 8U;
+    uint32_t churnFreq = HelixFreqSketch_Frequency(&heap->decayChurnSketch, id);
+    if (churnFreq >= hotThresh) {
+        return 8U;
+    }
+    if (churnFreq >= warmThresh) {
+        return 4U;
+    }
+    return 2U;
+}
+
 static inline void helixFreeBitmapAddLocked(HelixHeap *heap, uint32_t id) {
     uint32_t w = id >> 6;
     uint64_t bit = 1ULL << (id & 63U);
     if (heap->regions[id].decayState == HELIX_REGION_DECAY_DIRTY) {
         heap->freeHotBitmap[w] |= bit;
         heap->freeColdBitmap[w] &= ~bit;
+        if (heap->decayWheel.nodes != NULL) {
+            uint32_t committed = atomic_load_explicit(&heap->committedRegions,
+                                                      memory_order_relaxed);
+            uint8_t ticks = helixDecayGraceTicksLocked(heap, committed, id);
+            uint64_t nowNs = helixMonotonicNowNs();
+            uint64_t baseNs = (nowNs > heap->decayWheel.currentNs)
+                                  ? nowNs
+                                  : heap->decayWheel.currentNs;
+            if (heap->decayWheel.scheduledCount == 0U &&
+                baseNs > heap->decayWheel.currentNs) {
+                heap->decayWheel.currentNs = baseNs;
+            }
+            uint64_t delayNs = (uint64_t)ticks * HELIX_IDLE_DECAY_INTERVAL_NS;
+            uint64_t expireNs = (delayNs > UINT64_MAX - baseNs)
+                                    ? UINT64_MAX
+                                    : (baseNs + delayNs);
+            HelixDecayWheel_Schedule(&heap->decayWheel, id, expireNs,
+                                     ticks > 2U);
+        }
     } else {
         heap->freeColdBitmap[w] |= bit;
         heap->freeHotBitmap[w] &= ~bit;
+        if (heap->decayWheel.nodes != NULL) {
+            HelixDecayWheel_Deschedule(&heap->decayWheel, id);
+        }
     }
 }
 
@@ -27,6 +79,7 @@ static inline uint32_t helixFreeBitmapRemoveRangeLocked(HelixHeap *heap,
     uint32_t removed = 0U;
     uint32_t pos = startId;
     uint32_t rem = span;
+    bool hasWheel = (heap->decayWheel.nodes != NULL);
     while (rem > 0U) {
         uint32_t w = pos >> 6;
         uint32_t bit = pos & 63U;
@@ -41,6 +94,15 @@ static inline uint32_t helixFreeBitmapRemoveRangeLocked(HelixHeap *heap,
         removed += (uint32_t)__builtin_popcountll(hotBits | coldBits);
         heap->freeHotBitmap[w] &= ~mask;
         heap->freeColdBitmap[w] &= ~mask;
+        if (hasWheel && hotBits != 0ULL) {
+            uint64_t b = hotBits;
+            while (b != 0ULL) {
+                uint32_t bitIdx = (uint32_t)HelixSwar_Ctz64(b);
+                b = HelixSwar_ClearLowestBit64(b);
+                HelixDecayWheel_Deschedule(&heap->decayWheel,
+                                           (w << 6) + bitIdx);
+            }
+        }
         pos += take;
         rem -= take;
     }
