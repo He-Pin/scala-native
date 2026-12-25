@@ -1145,11 +1145,9 @@ private[scalanative] object Lower {
         case None => ()
       }
 
-      // No explicit memory order for load of final field,
-      // all final fields are loaded after a acquire fence
       val memoryOrder =
-        if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
-        else nir.MemoryOrder.Unordered
+        if (field.attrs.isVolatile) Some(nir.MemoryOrder.SeqCst)
+        else heapAccessOrder(ty)
 
       // Acquire memory fence before loading a final field
       if (field.attrs.isFinal && {
@@ -1161,7 +1159,8 @@ private[scalanative] object Lower {
       genLoadOp(
         buf,
         n,
-        nir.Op.Load(ty, elem, Some(memoryOrder)),
+        nir.Op.Load(ty, elem, memoryOrder),
+        heap = true,
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj),
         knownNonNull = knownNonNull
@@ -1186,18 +1185,17 @@ private[scalanative] object Lower {
           throw new LinkingException(s"Metadata for field '$name' not found")
       }
 
-      // No explicit memory order for store of final field,
-      // all final fields are published with release fence when existing the constructor
       val memoryOrder =
-        if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
-        else nir.MemoryOrder.Unordered
+        if (field.attrs.isVolatile) Some(nir.MemoryOrder.SeqCst)
+        else heapAccessOrder(ty)
       val hints = helixLowering.fieldStoreHints(obj, name)
       val objVal = genVal(buf, obj)
       val elem = genFieldElemOp(buf, objVal, name)
       genStoreOp(
         buf,
         n,
-        nir.Op.Store(ty, elem, value, Some(memoryOrder)),
+        nir.Op.Store(ty, elem, value, memoryOrder),
+        heap = true,
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
@@ -1205,6 +1203,20 @@ private[scalanative] object Lower {
       )
       helixLowering.onFieldStoreComplete(hints, name, field, ty, value)
     }
+
+    /** The memory order of a non-volatile field or array element access.
+     *
+     *  References stay `unordered`: a racy read must return a reference that was written, or the GC could see a pointer that never existed. Under Helix GC, raw
+     *  `Ptr` fields/elements are also scanned concurrently (refFieldOffsets section 2 / SATB) and stay `unordered` to prevent torn writes. Primitives are
+     *  plain, so LLVM can vectorize them. As in C, a racy read of a primitive has no guarantee about its value; the JMM promises one of the written values.
+     */
+    private def heapAccessOrder(ty: nir.Type): Option[nir.MemoryOrder] =
+      ty match {
+        case _: nir.Type.RefKind                         => Some(nir.MemoryOrder.Unordered)
+        case nir.Type.Ptr if platform.useHelixGCBarriers =>
+          Some(nir.MemoryOrder.Unordered)
+        case _ => None
+      }
 
     def genFieldOp(
         buf: nir.InstructionBuilder,
@@ -1216,10 +1228,14 @@ private[scalanative] object Lower {
       buf.let(n, nir.Op.Copy(elem), unwind)
     }
 
+    /** @param heap
+     *    a field or an array element: booleans in objects are loaded and stored as bytes
+     */
     def genLoadOp(
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Load,
+        heap: Boolean = false,
         isHeapOrGlobal: Boolean = true,
         isWideRefSlot: Boolean = false,
         recordSafeHeapLoad: Boolean = false,
@@ -1228,7 +1244,7 @@ private[scalanative] object Lower {
       op match {
         // Convert synchronized load(bool) into load(byte)
         // LLVM is not providing synchronization on booleans
-        case nir.Op.Load(nir.Type.Bool, ptr, memoryOrder @ Some(_)) =>
+        case nir.Op.Load(nir.Type.Bool, ptr, memoryOrder) if heap || memoryOrder.isDefined =>
           val valueAsByte = fresh()
           genLoadOp(
             buf,
@@ -1280,6 +1296,7 @@ private[scalanative] object Lower {
         buf: nir.InstructionBuilder,
         n: nir.Local,
         op: nir.Op.Store,
+        heap: Boolean = false,
         isHeapOrGlobal: Boolean = true,
         isWideRefSlot: Boolean = false,
         elideHelixSatb: Boolean = false,
@@ -1289,7 +1306,7 @@ private[scalanative] object Lower {
       op match {
         // Convert synchronized store(bool) into store(byte)
         // LLVM is not providing synchronization on booleans
-        case nir.Op.Store(nir.Type.Bool, ptr, value, memoryOrder @ Some(_)) =>
+        case nir.Op.Store(nir.Type.Bool, ptr, value, memoryOrder) if heap || memoryOrder.isDefined =>
           val valueAsByte = fresh()
           genConvOp(
             buf,
@@ -2806,7 +2823,8 @@ private[scalanative] object Lower {
       genLoadOp(
         buf,
         n,
-        nir.Op.Load(ty, elemPtr, Some(nir.MemoryOrder.Unordered)),
+        nir.Op.Load(ty, elemPtr, heapAccessOrder(ty)),
+        heap = true,
         recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(v)
       )
     }
@@ -2829,7 +2847,8 @@ private[scalanative] object Lower {
       genStoreOp(
         buf,
         n,
-        nir.Op.Store(ty, elemPtr, value, Some(nir.MemoryOrder.Unordered)),
+        nir.Op.Store(ty, elemPtr, value, heapAccessOrder(ty)),
+        heap = true,
         elideHelixSatb = hints.elideSatb,
         elideHelixCardMark = hints.elideCardMark,
         helixGuaranteedInHeap = hints.guaranteedInHeap
@@ -2850,7 +2869,8 @@ private[scalanative] object Lower {
       genGuardNotNull(buf, arr)
       val lenPtr =
         buf.elem(ArrayHeader.layout, arr, ArrayHeaderLengthPath, unwind)
-      genLoadOp(buf, n, nir.Op.Load(nir.Type.Int, lenPtr, Some(nir.MemoryOrder.Unordered)))
+      // Written only before the array is published: never raced
+      genLoadOp(buf, n, nir.Op.Load(nir.Type.Int, lenPtr))
     }
 
     def genStackallocOp(
