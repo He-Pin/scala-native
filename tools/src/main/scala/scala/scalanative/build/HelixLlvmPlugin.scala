@@ -58,6 +58,44 @@ private[build] object HelixLlvmPlugin {
     spPath +: optPath
   }
 
+  /** Identifies the sources of the plugins that `resolvePluginPaths` builds on
+   *  demand: the path, size and modification time of the build script and of
+   *  each plugin source. Empty when the build loads no such plugin, or when
+   *  its sources cannot be located, which `resolvePluginPaths` reports.
+   *
+   *  A plugin rewrites every module it compiles, so the objects compiled with
+   *  an older build of it must not be reused. Plugins passed explicitly are
+   *  covered by `HelixLLVMConfig.helixCompileCacheKey`.
+   */
+  def autoBuiltPluginSourcesKey(
+      config: Config,
+      env: String => Option[String] = sys.env.get
+  ): Seq[(String, Long, Long)] = {
+    def isExplicit(envName: String) = env(envName).exists(_.trim.nonEmpty)
+    val sources =
+      if (!HelixLLVMConfig.isLlvmStatepointStackMapEnabled(config, env)) Nil
+      else {
+        val statepoint =
+          if (isExplicit("GC_HELIX_SP_PLUGIN")) Nil
+          else Seq("HelixStatepointPlugin.cpp")
+        val optimizer =
+          if (config.gc == GC.helix && !isExplicit("GC_HELIX_OPT_PLUGIN") &&
+              isTruthy(env, "GC_HELIX_OPTIMIZER")) Seq("HelixOptimizer.cpp")
+          else Nil
+        statepoint ++ optimizer
+      }
+    if (sources.isEmpty) Nil
+    else
+      scala.util.Try(locateBuildScript(config, env)).toOption.toSeq.flatMap {
+        script =>
+          (script +: sources.map(script.getParent.resolve(_))).map { file =>
+            if (Files.isRegularFile(file))
+              (file.toString, Files.size(file), Files.getLastModifiedTime(file).toMillis)
+            else (file.toString, -1L, -1L)
+          }
+      }
+  }
+
   /** Returns `-fpass-plugin=...` flags for `GC_HELIX_POST_OPT_SP=1` or
    *  Commix/Immix `SCALANATIVE_PRECISE_STACK=1`.
    */

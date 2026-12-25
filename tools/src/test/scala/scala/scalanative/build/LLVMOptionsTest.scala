@@ -252,6 +252,61 @@ class LLVMOptionsTest {
     }
   }
 
+  @Test def autoBuiltPluginSourcesKeyTracksPluginSources(): Unit = {
+    val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
+    val script = pluginDir.resolve("build.sh")
+    val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
+    val optimizerSrc = pluginDir.resolve("HelixOptimizer.cpp")
+    val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
+    try {
+      Files.write(script, Array[Byte](1))
+      Files.write(statepointSrc, Array[Byte](1, 2, 3))
+      Files.write(optimizerSrc, Array[Byte](4, 5))
+      val c = helixLinux64()
+      val basePairs = Seq(
+        "GC_HELIX_POST_OPT_SP" -> "1",
+        "SCALANATIVE_HELIX_PLUGIN_DIR" -> pluginDir.toAbsolutePath.toString
+      )
+      def key(pairs: (String, String)*) =
+        HelixLlvmPlugin.autoBuiltPluginSourcesKey(c, envOf(pairs: _*))
+
+      val baseKey = key(basePairs: _*)
+      assertEquals(
+        Seq(script, statepointSrc).map(_.toAbsolutePath.normalize().toString),
+        baseKey.map(_._1)
+      )
+      assertEquals(baseKey, key(basePairs: _*))
+
+      // No plugin is loaded without statepoint stack maps.
+      assertEquals(
+        Nil,
+        key("SCALANATIVE_HELIX_PLUGIN_DIR" -> pluginDir.toAbsolutePath.toString)
+      )
+      // A plugin passed explicitly is not built from these sources.
+      assertEquals(
+        Nil,
+        key(basePairs :+ ("GC_HELIX_SP_PLUGIN" -> explicitPlugin.toAbsolutePath.toString): _*)
+      )
+      // The optimizer plugin is built only on request.
+      val withOptimizer = key(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*)
+      assertEquals(
+        Seq(script, statepointSrc, optimizerSrc)
+          .map(_.toAbsolutePath.normalize().toString),
+        withOptimizer.map(_._1)
+      )
+
+      // Changing a plugin source changes the key.
+      Files.write(statepointSrc, Array[Byte](1, 2, 3, 4, 5, 6))
+      assertNotEquals(baseKey, key(basePairs: _*))
+      val changedKey = key(basePairs: _*)
+      Files.write(script, Array[Byte](1, 2))
+      assertNotEquals(changedKey, key(basePairs: _*))
+    } finally {
+      Seq(script, statepointSrc, optimizerSrc, pluginDir, explicitPlugin)
+        .foreach(Files.deleteIfExists(_))
+    }
+  }
+
   @Test def postOptStatepointRejectsLtoWithoutLldOrLinux(): Unit = {
     val env = envOf("GC_HELIX_POST_OPT_SP" -> "1")
     val noLldCfg = config(

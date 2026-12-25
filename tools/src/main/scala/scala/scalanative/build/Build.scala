@@ -276,6 +276,7 @@ object Build {
     // Since the NIR code is shipped in jars, we should be able to detect the changes in NIRs.
     // One thing we miss is, we cannot detect changes in c libraries somewhere in `/usr/lib`.
     // - settings of the garbage collector and unwind info in the environment of the build
+    // - the sources of the LLVM plugins built for this build
     // - the toolchain version
     // - the internal switches of the object header layout; the target is in the config
     (
@@ -284,6 +285,7 @@ object Build {
       GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
       HelixLLVMConfig.helixCompileCacheKey(config),
       HelixLLVMConfig.preciseStackCompileCacheKey(config),
+      HelixLlvmPlugin.autoBuiltPluginSourcesKey(config),
       Discover.compactUnwindOptOut,
       scalanative.codegen.ClassReference.switches,
       scalanative.codegen.CompressedReferences.switches,
@@ -348,7 +350,9 @@ object Build {
   /* Includes the settings of the garbage collector and unwind info taken from
    * the environment of the build, which are built into the program like the
    * ones of the config, the toolchain version, whose code generation may
-   * differ for the same definitions, and the object header layout.
+   * differ for the same definitions, the sources of the LLVM plugins built
+   * for this build, which rewrite the code of every module, and the object
+   * header layout.
    */
   private def userConfigHash(config: Config): String = (
     nir.Versions.current,
@@ -356,6 +360,7 @@ object Build {
     GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
     HelixLLVMConfig.helixCompileCacheKey(config),
     HelixLLVMConfig.preciseStackCompileCacheKey(config),
+    HelixLlvmPlugin.autoBuiltPluginSourcesKey(config),
     Discover.compactUnwindOptOut,
     scalanative.codegen.ClassReference.switches,
     scalanative.codegen.CompressedReferences.switches
