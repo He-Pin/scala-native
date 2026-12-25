@@ -14828,7 +14828,7 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
                           (uintptr_t)&cleanHandle, memory_order_release);
 
     /* Save and replace specialObjects temporarily with our focused entries. */
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     HelixSpecialEntry *savedSpec = helixHeap.specialObjects;
     size_t savedSpecCount = helixHeap.specialObjectCount;
     size_t savedSpecCap = helixHeap.specialObjectCap;
@@ -14841,7 +14841,7 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     helixHeap.specialObjectCount = 1u;
     helixHeap.specialObjectCap = 2u;
     helixHeap.specialOldPrefix = 0U;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     /* Clean slice in Young CSet: ConsumeDirtyForHandle called (returns false),
      * chain relocate visitor NOT invoked. */
@@ -14895,11 +14895,11 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     g_stage14BlobTargetPayload = (void *)(msBlob + 1);
     g_stage14BlobTargetSlice = &msSfs;
 
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     testSpec[1].obj = (Object *)msBlob;
     testSpec[1].youngCleanHandle = NULL;
     helixHeap.specialObjectCount = 2u;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
                                           HELIX_CYCLE_PIN_YOUNG);
@@ -14907,12 +14907,12 @@ static NOINLINE void test_stage14_gc_relocate_slice_end_to_end(void) {
     assert(msPay[0] == (uintptr_t)evacYoung);
 
     /* Restore specialObjects table, callbacks, and state. */
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     helixHeap.specialObjects = savedSpec;
     helixHeap.specialObjectCount = savedSpecCount;
     helixHeap.specialObjectCap = savedSpecCap;
     helixHeap.specialOldPrefix = savedSpecOldPrefix;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
     g_stage14BlobTargetPayload = NULL;
     g_stage14BlobTargetSlice = NULL;
     HelixStackFrame_RegisterMultishotBlobResolver(NULL);
@@ -15076,7 +15076,7 @@ static void test_db08_vt_zero_pin_real_gc_cycle(void) {
     assert(fwdYoung == 1u);
     HelixPreciseRootList_Destroy(&preciseYoung);
 
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     HelixSpecialEntry *savedSpec = helixHeap.specialObjects;
     size_t savedSpecCount = helixHeap.specialObjectCount;
     size_t savedSpecCap = helixHeap.specialObjectCap;
@@ -15087,7 +15087,7 @@ static void test_db08_vt_zero_pin_real_gc_cycle(void) {
     helixHeap.specialObjectCount = 1u;
     helixHeap.specialObjectCap = 1u;
     helixHeap.specialOldPrefix = 0U;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     helix_updateAndPruneSpecialObjectsSTW(&helixHeap, HELIX_CSET_YOUNG, false,
                                           HELIX_CYCLE_PIN_YOUNG);
@@ -15219,12 +15219,12 @@ static void test_db08_vt_zero_pin_real_gc_cycle(void) {
                                   HELIX_CYCLE_PIN_YOUNG | HELIX_CYCLE_PIN_OLD_GROUP);
 
     /* Restore global state cleanly. */
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     helixHeap.specialObjects = savedSpec;
     helixHeap.specialObjectCount = savedSpecCount;
     helixHeap.specialObjectCap = savedSpecCap;
     helixHeap.specialOldPrefix = savedSpecOldPrefix;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
     atomic_store_explicit(&helixHeap.objectTracer, prevTracer, memory_order_release);
     HelixStackFrame_RegisterOneshotChainVisitor(NULL);
     HelixRoots_SwapStackFrameStateSTW(&prevSfState, prevSfEnabled, prevSfReady,
@@ -15317,7 +15317,7 @@ static void test_db08_orchestrator_vt_zero_pin(void) {
     g_stage14BlobTargetPayload = (void *)(msBlob + 1);
     g_stage14BlobTargetSlice = msSfsYoung;
 
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     HelixSpecialEntry *savedSpec = helixHeap.specialObjects;
     size_t savedSpecCount = helixHeap.specialObjectCount;
     size_t savedSpecCap = helixHeap.specialObjectCap;
@@ -15330,7 +15330,7 @@ static void test_db08_orchestrator_vt_zero_pin(void) {
     helixHeap.specialObjectCount = 1u;
     helixHeap.specialObjectCap = 1u;
     helixHeap.specialOldPrefix = 0U;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
 
     HelixPreciseRootList preciseYoung;
     HelixPreciseRootList_Init(&preciseYoung);
@@ -15428,12 +15428,12 @@ static void test_db08_orchestrator_vt_zero_pin(void) {
                           memory_order_release);
 
     /* Restore global state cleanly. */
-    mutex_lock(&helixHeap.specialObjectsLock);
+    helix_mutex_lock(&helixHeap.specialObjectsLock);
     helixHeap.specialObjects = savedSpec;
     helixHeap.specialObjectCount = savedSpecCount;
     helixHeap.specialObjectCap = savedSpecCap;
     helixHeap.specialOldPrefix = savedSpecOldPrefix;
-    mutex_unlock(&helixHeap.specialObjectsLock);
+    helix_mutex_unlock(&helixHeap.specialObjectsLock);
     g_stage14BlobTargetPayload = NULL;
     g_stage14BlobTargetSlice = NULL;
     HelixStackFrame_RegisterMultishotBlobResolver(NULL);
