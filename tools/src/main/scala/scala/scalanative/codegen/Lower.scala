@@ -298,6 +298,34 @@ private[scalanative] object Lower {
 
     override def onType(ty: nir.Type): nir.Type = ty
 
+    private def emitBoxedPtrEscapesForNext(
+        buf: nir.InstructionBuilder,
+        next: nir.Next
+    )(implicit pos: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+      if (!platform.useHelixGCBarriers) return
+      next match {
+        case nir.Next.Unwind(_, inner) =>
+          emitBoxedPtrEscapesForNext(buf, inner)
+        case nir.Next.Case(_, inner) =>
+          emitBoxedPtrEscapesForNext(buf, inner)
+        case nir.Next.Label(target, args) if args.nonEmpty =>
+          currentDefnGraph.get.blockOption(target).foreach { blk =>
+            args.zip(blk.params).foreach {
+              case (arg, param)
+                  if helixLowering.isBoxedPtrVal(arg) &&
+                    !helixLowering.isBoxedPtrType(param.ty) =>
+                helixLowering.emitBoxedPtrEscapeRegister(
+                  buf,
+                  arg,
+                  genVal(buf, arg)
+                )(fresh.get, pos, scopeId)
+              case _ => ()
+            }
+          }
+        case _ => ()
+      }
+    }
+
     def genNext(
         buf: nir.InstructionBuilder,
         next: nir.Next
@@ -469,6 +497,9 @@ private[scalanative] object Lower {
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
             lastScopeId = inst.scopeId
+            if (platform.useHelixGCBarriers && unwind != nir.Next.None) {
+              emitBoxedPtrEscapesForNext(buf, unwind)(inst.pos, lastScopeId)
+            }
             genLet(buf, n, op)(inst.pos, lastScopeId)
             if (platform.useHelixGCBarriers) {
               helixLowering.trackStateAfterOp(n, op, currentDefn.get.name)
@@ -479,6 +510,9 @@ private[scalanative] object Lower {
           ScopedVar.scoped(
             unwindHandler := getUnwindHandler(unwind)(inst.pos)
           ) {
+            if (platform.useHelixGCBarriers && unwind != nir.Next.None) {
+              emitBoxedPtrEscapesForNext(buf, unwind)(inst.pos, lastScopeId)
+            }
             genThrow(buf, v, unwind)(inst.pos, lastScopeId)
             if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
           }
@@ -504,12 +538,42 @@ private[scalanative] object Lower {
           val retVal =
             if (v.ty == nir.Type.Unit) optionallyBoxedUnit(v)
             else genVal(buf, v)
+          if (platform.useHelixGCBarriers &&
+              helixLowering.isBoxedPtrVal(v)) {
+            @scala.annotation.tailrec
+            def declaredRetType(sig: nir.Sig): nir.Type = sig.unmangled match {
+              case nir.Sig.Method(_, types, _) if types.nonEmpty => types.last
+              case nir.Sig.Duplicate(of, _)                      => declaredRetType(of)
+              case _                                             => currentDefnRetType
+            }
+            val sigRetType = declaredRetType(currentDefn.get.name.sig)
+            // Interflow can narrow `currentDefn.ty.ret` from `java.lang.Object`
+            // to `!Ptr` while virtual/interface/unspecialized callers still
+            // receive `Object`; check BOTH refined and declared return types,
+            // exempting methods whose closed-world callers/confined field
+            // bindings (e.g. `AtomicReferenceFieldUpdater`) immediately narrow
+            // or unbox back to `BoxedPtr` without letting it escape.
+            val retErasedAtBoundary =
+              !helixLowering.isBoxedPtrType(currentDefnRetType) ||
+                (!helixLowering.isBoxedPtrType(sigRetType) &&
+                !helixLowering.isNonEscapingBoxedPtrRetMethod(currentDefn.get.name))
+            if (retErasedAtBoundary) {
+              helixLowering.emitBoxedPtrEscapeRegister(buf, v, retVal)(
+                fresh.get,
+                pos,
+                lastScopeId
+              )
+            }
+          }
           leaveEntry()
           buf += nir.Inst.Ret(retVal)
           if (platform.useHelixGCBarriers) helixLowering.clearSafepointState()
 
         case inst @ nir.Inst.Jump(next) =>
           implicit val pos: nir.SourcePosition = inst.pos
+          if (platform.useHelixGCBarriers) {
+            emitBoxedPtrEscapesForNext(buf, next)(pos, lastScopeId)
+          }
           // Generate GC yield points before backward jumps, e.g. in loops
           next match {
             case nir.Next.Label(target, _) if labelPositions(target) <= currentBlockPosition =>
@@ -518,6 +582,22 @@ private[scalanative] object Lower {
             case _ => ()
           }
           buf += nir.Inst.Jump(genNext(buf, next))
+
+        case inst @ nir.Inst.If(cond, thenp, elsep) =>
+          implicit val pos: nir.SourcePosition = inst.pos
+          if (platform.useHelixGCBarriers) {
+            emitBoxedPtrEscapesForNext(buf, thenp)(pos, lastScopeId)
+            emitBoxedPtrEscapesForNext(buf, elsep)(pos, lastScopeId)
+          }
+          buf += inst
+
+        case inst @ nir.Inst.Switch(value, default, cases) =>
+          implicit val pos: nir.SourcePosition = inst.pos
+          if (platform.useHelixGCBarriers) {
+            emitBoxedPtrEscapesForNext(buf, default)(pos, lastScopeId)
+            cases.foreach(c => emitBoxedPtrEscapesForNext(buf, c)(pos, lastScopeId))
+          }
+          buf += inst
 
         case inst @ nir.Inst.Label(id, params) =>
           helixLowering.onBlockExit(currentBlock)
@@ -876,6 +956,21 @@ private[scalanative] object Lower {
         case op: nir.Op.Conv =>
           genConvOp(buf, n, op)
         case op: nir.Op.Call =>
+          if (platform.useHelixGCBarriers) {
+            val paramIt = op.ty.args.iterator
+            op.args.foreach { arg =>
+              val expectedTy =
+                if (paramIt.hasNext) paramIt.next() else nir.Type.Vararg
+              if (helixLowering.isBoxedPtrVal(arg) &&
+                  !helixLowering.isBoxedPtrType(expectedTy)) {
+                helixLowering.emitBoxedPtrEscapeRegister(
+                  buf,
+                  arg,
+                  genVal(buf, arg)
+                )(fresh.get, srcPosition, scopeId)
+              }
+            }
+          }
           op match {
             case IntrinsicCall(kind) => genIntrinsicCallOp(kind, buf, n, op)
             // The saved stack pointer is an absolute address, it cannot be restored in a frame relocated by a continuation
@@ -902,10 +997,20 @@ private[scalanative] object Lower {
             isHeapOrGlobal = false
           )
         case nir.Op.Varstore(nir.Val.Local(slot, nir.Type.Var(ty)), value) =>
+          val v = genVal(buf, value)
+          if (platform.useHelixGCBarriers &&
+              helixLowering.isBoxedPtrVal(value) &&
+              !helixLowering.isBoxedPtrType(ty)) {
+            helixLowering.emitBoxedPtrEscapeRegister(buf, value, v)(
+              fresh.get,
+              srcPosition,
+              scopeId
+            )
+          }
           genStoreOp(
             buf,
             n,
-            nir.Op.Store(ty, nir.Val.Local(slot, nir.Type.Ptr), genVal(buf, value)),
+            nir.Op.Store(ty, nir.Val.Local(slot, nir.Type.Ptr), v),
             isHeapOrGlobal = false
           )
         case op: nir.Op.Arrayalloc =>
@@ -921,6 +1026,16 @@ private[scalanative] object Lower {
         case op: nir.Op.Copy =>
           val v = genVal(buf, op.value)
           buf.let(n, copyOrNamedValue(n, op.value.ty, v), unwind)
+        case nir.Op.Insert(aggr, value, indexes) =>
+          val v = genVal(buf, value)
+          if (platform.useHelixGCBarriers && helixLowering.isBoxedPtrVal(value)) {
+            helixLowering.emitBoxedPtrEscapeRegister(buf, value, v)(
+              fresh.get,
+              srcPosition,
+              scopeId
+            )
+          }
+          buf.let(n, nir.Op.Insert(genVal(buf, aggr), v, indexes), unwind)
         case _ =>
           buf.let(n, op, unwind)
       }
@@ -1016,9 +1131,15 @@ private[scalanative] object Lower {
       // previously LVB-resolved value instead of reloading and re-running LVB.
       val objCanon =
         helixLowering.finalFieldCacheKey(n, ty, obj, field, allowHelixFinalCache)
+      val knownNonNull = helixLowering.isDefinitelyNonNullField(name)
       helixLowering.lookupCachedFinalField(objCanon, name, ty) match {
         case Some(cachedVal) =>
           buf.let(n, copyOrNamedValue(n, ty, cachedVal), unwind)
+          if (knownNonNull) {
+            val loadedVal = nir.Val.Local(n, ty)
+            getCurrentBlockInfo.nullGuardedVals += loadedVal
+            nullGuardedInMethod += loadedVal
+          }
           helixLowering.onCachedFinalFieldHit(n, cachedVal)
           return
         case None => ()
@@ -1042,8 +1163,14 @@ private[scalanative] object Lower {
         n,
         nir.Op.Load(ty, elem, Some(memoryOrder)),
         isWideRefSlot = meta.usesWideRefFields(ownerCls.name),
-        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj)
+        recordSafeHeapLoad = !helixLowering.isMayBeStackallocVal(obj),
+        knownNonNull = knownNonNull
       )
+      if (knownNonNull) {
+        val loadedVal = nir.Val.Local(n, ty)
+        getCurrentBlockInfo.nullGuardedVals += loadedVal
+        nullGuardedInMethod += loadedVal
+      }
       helixLowering.recordFinalFieldLoad(objCanon, name, n, ty)
     }
 
@@ -1065,7 +1192,8 @@ private[scalanative] object Lower {
         if (field.attrs.isVolatile) nir.MemoryOrder.SeqCst
         else nir.MemoryOrder.Unordered
       val hints = helixLowering.fieldStoreHints(obj, name)
-      val elem = genFieldElemOp(buf, genVal(buf, obj), name)
+      val objVal = genVal(buf, obj)
+      val elem = genFieldElemOp(buf, objVal, name)
       genStoreOp(
         buf,
         n,
@@ -1094,7 +1222,8 @@ private[scalanative] object Lower {
         op: nir.Op.Load,
         isHeapOrGlobal: Boolean = true,
         isWideRefSlot: Boolean = false,
-        recordSafeHeapLoad: Boolean = false
+        recordSafeHeapLoad: Boolean = false,
+        knownNonNull: Boolean = false
     )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       op match {
         // Convert synchronized load(bool) into load(byte)
@@ -1140,7 +1269,8 @@ private[scalanative] object Lower {
               recordSafeHeapLoad,
               currentDefn.get.name,
               copyOrNamedValue,
-              unwind
+              unwind,
+              knownNonNull = knownNonNull
             )(fresh.get, srcPosition, scopeId)
           }
       }
@@ -1185,6 +1315,14 @@ private[scalanative] object Lower {
         case nir.Op.Store(ty, ptr, value, memoryOrder) =>
           val slotPtr = genVal(buf, ptr)
           val storeVal = genVal(buf, value)
+          if (platform.useHelixGCBarriers && isHeapOrGlobal &&
+              helixLowering.isBoxedPtrVal(value)) {
+            helixLowering.emitBoxedPtrEscapeRegister(buf, value, storeVal)(
+              fresh.get,
+              srcPosition,
+              scopeId
+            )
+          }
           if (!platform.useHelixGCBarriers || !isHeapOrGlobal) {
             buf.let(
               n,
@@ -1930,6 +2068,15 @@ private[scalanative] object Lower {
 
         case nir.Op.As(ty: nir.Type.RefKind, obj) if obj.ty.isInstanceOf[nir.Type.RefKind] =>
           val v = genVal(buf, obj)
+          if (platform.useHelixGCBarriers &&
+              helixLowering.isBoxedPtrVal(obj) &&
+              !helixLowering.isBoxedPtrType(ty)) {
+            helixLowering.emitBoxedPtrEscapeRegister(buf, obj, v)(
+              fresh.get,
+              srcPosition,
+              scopeId
+            )
+          }
           val checkIfIsInstanceOfL, castL = fresh()
 
           val isNull = comp(nir.Comp.Ieq, v.ty, v, nir.Val.Null, unwind)
@@ -2007,6 +2154,10 @@ private[scalanative] object Lower {
             if (platform.useHelixGCBarriers &&
                 HelixLoweringAnalysis.isModuleLoadClassAlloc(cls, currentDefn.get.name))
               HelixBarriers.GCHelixAllocImmortal
+            else if (platform.useHelixGCBarriers &&
+                meta.layout(cls).hasConservativeFields &&
+                size < LARGE_OBJECT_MIN_SIZE)
+              HelixBarriers.GCHelixAllocRawPtrBox
             else if (size < LARGE_OBJECT_MIN_SIZE) alloc
             else largeAlloc
           buf.let(
@@ -2105,6 +2256,21 @@ private[scalanative] object Lower {
       import buf._
 
       op match {
+        case nir.Op.Conv(conv @ (nir.Conv.Bitcast | nir.Conv.Ptrtoint), toty, value)
+            if platform.useHelixGCBarriers &&
+              helixLowering.isBoxedPtrVal(value) &&
+              !helixLowering.isBoxedPtrType(toty) =>
+          val v = genVal(buf, value)
+          helixLowering.emitBoxedPtrEscapeRegister(buf, value, v)(
+            fresh.get,
+            srcPosition,
+            scopeId
+          )
+          if (conv == nir.Conv.Bitcast && isPtrInLLVM(toty) && isPtrInLLVM(value.ty))
+            buf.let(n, nir.Op.Copy(v), unwind)
+          else
+            buf.let(n, nir.Op.Conv(conv, toty, v), unwind)
+
         // Fptosi is undefined behaviour on LLVM if the resulting
         // value doesn't fit the MIN...MAX range for given integer type.
         // We insert range checks and return MIN_VALUE for floating values
@@ -2545,8 +2711,17 @@ private[scalanative] object Lower {
         val alloc = buf.stackalloc(arrval.ty, one, unwind)
         arrval.values.zipWithIndex.foreach {
           case (value, idx) =>
+            val v = genVal(buf, value)
+            if (platform.useHelixGCBarriers &&
+                helixLowering.isBoxedPtrVal(value)) {
+              helixLowering.emitBoxedPtrEscapeRegister(buf, value, v)(
+                fresh.get,
+                srcPosition,
+                scopeId
+              )
+            }
             val innerPtr = buf.elem(arrval.ty, alloc, Seq(zero, nir.Val.Int(idx)), unwind)
-            buf.store(arrval.elemty, innerPtr, genVal(buf, value), unwind)
+            buf.store(arrval.elemty, innerPtr, v, unwind)
         }
         alloc
       } else nir.Val.Const(arrval)

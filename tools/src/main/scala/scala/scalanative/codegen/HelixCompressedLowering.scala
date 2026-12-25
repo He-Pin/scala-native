@@ -22,6 +22,15 @@ private[scalanative] final class HelixCompressedLowering(
       args: Seq[nir.Val],
       genVal: (nir.InstructionBuilder, nir.Val) => nir.Val,
       copyOrNamedValue: (nir.Local, nir.Type, nir.Val) => nir.Op,
+      resolveOrder: nir.Val => Option[nir.MemoryOrder],
+      genLoadBarrierFn: (
+          nir.InstructionBuilder,
+          nir.Val,
+          nir.Val,
+          nir.Type
+      ) => nir.Val,
+      genSatbPreWriteFn: (nir.InstructionBuilder, nir.Val) => Unit,
+      genCardPostWriteFn: (nir.InstructionBuilder, nir.Val, nir.Val) => Unit,
       unwind: => nir.Next
   )(implicit
       fresh: nir.Fresh,
@@ -49,33 +58,102 @@ private[scalanative] final class HelixCompressedLowering(
       }
 
     if (HelixAtomicRefLoadNames.contains(extName)) {
+      val isExplicit = extName.contains("_explicit_")
+      val knownOrder =
+        if (!isExplicit) Some(nir.MemoryOrder.SeqCst)
+        else
+          resolveOrder(args(1)).map {
+            case nir.MemoryOrder.Release | nir.MemoryOrder.AcqRel =>
+              nir.MemoryOrder.Acquire
+            case other => other
+          }
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = toPtrArg(loweredArgs(0))
-      val order =
-        if (extName.contains("_explicit_")) loweredArgs(1) else nir.Val.Int(-1)
-      val resPtr = buf.call(
-        GCHelixAtomicLoadRefSig,
-        GCHelixAtomicLoadRef,
-        Seq(slotPtr, order),
-        unwind
-      )
-      fromPtrRet(resPtr, ty.ret)
+      knownOrder match {
+        case Some(loadOrder) if buf.size <= HelixInlineBarrierMaxInsts =>
+          val enc = buf.let(
+            nir.Op.Load(nir.Type.Int, slotPtr, Some(loadOrder)),
+            unwind
+          )
+          val isZero =
+            buf.comp(nir.Comp.Ieq, nir.Type.Int, enc, nir.Val.Int(0), unwind)
+          val nonNullL = fresh()
+          val doneL = fresh()
+          val merged = nir.Val.Local(fresh(), nir.Type.Ptr)
+          buf.branch(
+            isZero,
+            nir.Next.Label(doneL, Seq(nir.Val.Null)),
+            nir.Next(nonNullL)
+          )
+
+          buf.label(nonNullL)
+          val decoded = genDecodeCompressedRef(
+            buf,
+            enc,
+            nir.Type.Ptr,
+            unwind,
+            knownNonNull = true,
+            needsPin = true
+          )
+          val resolved = genLoadBarrierFn(buf, decoded, slotPtr, nir.Type.Ptr)
+          buf.jump(nir.Next.Label(doneL, Seq(resolved)))
+
+          buf.label(doneL, Seq(merged))
+          fromPtrRet(merged, ty.ret)
+        case _ =>
+          val order = if (isExplicit) loweredArgs(1) else nir.Val.Int(-1)
+          val resPtr = buf.call(
+            GCHelixAtomicLoadRefSig,
+            GCHelixAtomicLoadRef,
+            Seq(slotPtr, order),
+            unwind
+          )
+          fromPtrRet(resPtr, ty.ret)
+      }
       true
     } else if (HelixAtomicRefStoreNames.contains(extName)) {
+      val isExplicit = extName.contains("_explicit_")
+      val knownOrder =
+        if (!isExplicit) Some(nir.MemoryOrder.SeqCst)
+        else
+          resolveOrder(args(2)).map {
+            case nir.MemoryOrder.Acquire | nir.MemoryOrder.AcqRel =>
+              nir.MemoryOrder.Release
+            case other => other
+          }
       val loweredArgs = args.map(genVal(buf, _))
       val slotPtr = toPtrArg(loweredArgs(0))
       val valPtr = toPtrArg(loweredArgs(1))
-      val order =
-        if (extName.contains("_explicit_")) loweredArgs(2) else nir.Val.Int(-1)
-      buf.let(
-        n,
-        nir.Op.Call(
-          GCHelixAtomicStoreRefSig,
-          GCHelixAtomicStoreRef,
-          Seq(slotPtr, valPtr, order)
-        ),
-        unwind
-      )
+      knownOrder match {
+        case Some(storeOrder) if buf.size <= HelixInlineBarrierMaxInsts =>
+          genSatbPreWriteFn(buf, slotPtr)
+          val encoded = genEncodeCompressedRef(
+            buf,
+            args(1),
+            valPtr,
+            nir.Type.Ptr,
+            unwind,
+            needsPin = true,
+            knownNonNull = false
+          )
+          buf.let(
+            n,
+            nir.Op.Store(nir.Type.Int, slotPtr, encoded, Some(storeOrder)),
+            unwind
+          )
+          genCardPostWriteFn(buf, slotPtr, valPtr)
+        case _ =>
+          val order = if (isExplicit) loweredArgs(2) else nir.Val.Int(-1)
+          buf.let(
+            n,
+            nir.Op.Call(
+              GCHelixAtomicStoreRefSig,
+              GCHelixAtomicStoreRef,
+              Seq(slotPtr, valPtr, order)
+            ),
+            unwind
+          )
+      }
       true
     } else if (HelixAtomicRefExchangeNames.contains(extName)) {
       val loweredArgs = args.map(genVal(buf, _))
@@ -243,11 +321,23 @@ private[scalanative] final class HelixCompressedLowering(
       if (needsPin)
         call(
           GCHelixPinRefRegSig,
-          GCHelixPinRefReg,
+          if (knownNonNull) GCHelixPinRefRegNonNull else GCHelixPinRefReg,
           Seq(rawPtr),
           nir.Next.None
         )
-      else rawPtr
+      else {
+        if (knownNonNull) {
+          val isNonNull =
+            comp(nir.Comp.Ine, nir.Type.Ptr, rawPtr, nir.Val.Null, unwind)
+          call(
+            GCHelixLlvmAssumeSig,
+            GCHelixLlvmAssume,
+            Seq(isNonNull),
+            nir.Next.None
+          )
+        }
+        rawPtr
+      }
 
     if (resultTy == nir.Type.Ptr) pinnedPtr
     else conv(nir.Conv.Bitcast, resultTy, pinnedPtr, unwind)

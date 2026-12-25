@@ -377,6 +377,13 @@ private[codegen] abstract class AbstractCodeGen(
     if (isDecl && helix.isColdSlowPathSymbol(mn)) {
       add(ir.AttributeKind.Cold)
     }
+    if (isDecl && helix.isPureReadNoneSymbol(mn)) {
+      if (!meta.config.emitTextualIR) {
+        add(ir.AttributeKind.ReadNone)
+      }
+      add(ir.AttributeKind.NoUnwind)
+      add(ir.AttributeKind.WillReturn)
+    }
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
@@ -1592,12 +1599,18 @@ private[codegen] abstract class AbstractCodeGen(
           helix.emitYieldPointCompilerFence(functionBuilder)
         }
 
-      case HelixBarriers.GCHelixPinRefReg =>
+      case HelixBarriers.GCHelixPinRefReg |
+          HelixBarriers.GCHelixPinRefRegNonNull =>
         require(
           args.size == 1,
           s"scalanative_GC_helix_pin_ref_reg expects 1 argument, got ${args.size}"
         )
-        helix.emitPinRefReg(functionBuilder, value(args.head), result())
+        helix.emitPinRefReg(
+          functionBuilder,
+          value(args.head),
+          result(),
+          nonNull = pointee == HelixBarriers.GCHelixPinRefRegNonNull
+        )
 
       case nir.Val.Global(pointee: nir.Global.Member, _)
           if lookup(pointee) == ty =>

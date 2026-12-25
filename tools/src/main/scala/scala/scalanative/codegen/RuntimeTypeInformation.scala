@@ -181,6 +181,12 @@ private[scalanative] object RuntimeTypeInformation {
     // Classes only: the GC calls the object tracer for every marked
     // instance, see gc/shared/GCHooks.h
     final val HasObjectTracer = 1 << 7
+    // Non-array classes only, bit 8: single-handle ObjectTracer owner
+    // (SuspendedStacks) whose sole raw pointer field is fields[0]
+    final val SingleHandleTracer = 1 << 8
+    // Non-array classes only, bit 9: class carries conservative raw-pointer
+    // fields in refFieldOffsets section 2 (e.g. boxed unsafe.Ptr)
+    final val HasConservativeFields = 1 << 9
     // Traits only, bits 8-31: low 24 bits of the itable key, enough for
     // java.lang.Class to start lookups in itables up to 2^24 slots
     final val TraitKeyShift = 8
@@ -237,7 +243,14 @@ private[scalanative] object RuntimeTypeInformation {
         flag(nir.Rt.PrimitiveTypes.contains(cls.name), IsPrimitive) |
           arrayFlags |
           referenceKind |
-          flag(cls.name == SuspendedStacks, HasObjectTracer) |
+          flag(
+            cls.name == SuspendedStacks,
+            HasObjectTracer | SingleHandleTracer
+          ) |
+          flag(
+            !isArray && meta.layout(cls).hasConservativeFields,
+            HasConservativeFields
+          ) |
           StableHash.classKey(cls) << ClassKeyShift
     }
   }

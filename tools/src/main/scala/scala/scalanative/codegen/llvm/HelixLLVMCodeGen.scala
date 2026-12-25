@@ -83,19 +83,40 @@ private[llvm] final class HelixLLVMCodeGen(
       )
     }
 
+  private lazy val pinRefRegNonNullAttrs: ir.AttributeListId = {
+    val attrs = moduleBuilder.attributes
+    val fnAttrs =
+      if (meta.config.emitTextualIR) ir.AttributeSetId.Empty
+      else
+        attrs.set(
+          ir.Attribute.Enum(ir.AttributeKind.InaccessibleMemOnly),
+          ir.Attribute.Enum(ir.AttributeKind.NoUnwind)
+        )
+    attrs.list(
+      fn = fnAttrs,
+      ret = attrs.set(ir.Attribute.Enum(ir.AttributeKind.NonNull))
+    )
+  }
+
   private def isVoidSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_satb_barrier" ||
       mn == "scalanative_GC_helix_satb_fast" ||
       mn == "scalanative_GC_helix_satb_barrier_wide" ||
       mn == "scalanative_GC_helix_satb_wide_fast" ||
       mn == "scalanative_GC_helix_card_fast" ||
-      mn == "scalanative_GC_helix_pin"
+      mn == "scalanative_GC_helix_pin" ||
+      mn == "scalanative_GC_helix_register_raw_ptr_owner"
 
   private def isLvbSlowPathSymbol(mn: String): Boolean =
     mn == "scalanative_GC_helix_load_barrier" ||
       mn == "scalanative_GC_helix_load_barrier_fast" ||
       mn == "scalanative_GC_helix_load_barrier_wide" ||
-      mn == "scalanative_GC_helix_load_barrier_wide_fast"
+      mn == "scalanative_GC_helix_load_barrier_wide_fast" ||
+      mn == "scalanative_GC_helix_weak_ref_get" ||
+      mn == "scalanative_GC_helix_weak_ref_refers_to"
+
+  def isPureReadNoneSymbol(mn: String): Boolean =
+    HelixBarriers.AtomicMemoryOrderExterns.contains(mn)
 
   def isColdSlowPathSymbol(mn: String): Boolean =
     isVoidSlowPathSymbol(mn) || isLvbSlowPathSymbol(mn) ||
@@ -123,7 +144,8 @@ private[llvm] final class HelixLLVMCodeGen(
             ),
             _
           ) if g == Lower.GCHelixStateName =>
-        if (fieldIdx == 0 || fieldIdx == 1) flagPtrIds(n.id) = 1
+        if (fieldIdx == 0 || fieldIdx == 1 || fieldIdx == 2)
+          flagPtrIds(n.id) = 1
         // Fields 3..8 (regionShift, heapBase, heapSize, heapDecodeBase,
         // staticDecodeBase, csetTable) are startup-immutable. Fields 9..10
         // (cardTable, cardTableBias) are STW-swapped by the double card table
@@ -138,11 +160,52 @@ private[llvm] final class HelixLLVMCodeGen(
         flagLoadIds(n.id) = 1
       case nir.Inst.Let(
             n,
+            nir.Op.Bin(
+              nir.Bin.Or,
+              nir.Type.Byte,
+              nir.Val.Local(lhs, _),
+              nir.Val.Local(rhs, _)
+            ),
+            _
+          )
+          if flagLoadIds.get(lhs.id) != ir.LongIntMap.Absent &&
+            flagLoadIds.get(rhs.id) != ir.LongIntMap.Absent =>
+        flagLoadIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Load(nir.Type.Int, nir.Val.Global(g, _), _),
+            _
+          ) if g == Lower.GCHelixStateName =>
+        flagLoadIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Bin(
+              nir.Bin.And,
+              nir.Type.Int,
+              nir.Val.Local(lhs, _),
+              _
+            ),
+            _
+          ) if flagLoadIds.get(lhs.id) != ir.LongIntMap.Absent =>
+        flagLoadIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
             nir.Op.Comp(
               nir.Comp.Ine,
               nir.Type.Byte,
               nir.Val.Local(src, _),
               nir.Val.Byte(0)
+            ),
+            _
+          ) if flagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
+        unlikelyCondIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Comp(
+              nir.Comp.Ine,
+              nir.Type.Int,
+              nir.Val.Local(src, _),
+              nir.Val.Int(0)
             ),
             _
           ) if flagLoadIds.get(src.id) != ir.LongIntMap.Absent =>
@@ -201,14 +264,15 @@ private[llvm] final class HelixLLVMCodeGen(
   def emitPinRefReg(
       fb: ir.FunctionBuilder,
       ptr: ir.Value,
-      res: ir.LocalId
+      res: ir.LocalId,
+      nonNull: Boolean = false
   ): Unit = {
     fb.call(
       pinRefRegType,
       pinRefRegAsm,
       ir.Values(ptr),
       res,
-      attrs = pinRefRegAttrs
+      attrs = if (nonNull) pinRefRegNonNullAttrs else pinRefRegAttrs
     )
   }
 }

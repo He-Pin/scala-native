@@ -36,8 +36,16 @@ private[scalanative] final class HelixLoweringAnalysis(
     val safepointFreeMethods: Set[nir.Global],
     val readOnlySafepointFreeMethods: Set[nir.Global],
     val freshSatbFreeReturnMethods: Set[nir.Global],
-    val freshYoungReturnMethods: Set[nir.Global]
+    val freshYoungReturnMethods: Set[nir.Global],
+    val definitelyNonNullFields: Set[nir.Global.Member],
+    val nonEscapingBoxedPtrRetMethods: Set[nir.Global]
 ) {
+  def isDefinitelyNonNullField(field: nir.Global.Member): Boolean =
+    definitelyNonNullFields.contains(field)
+
+  def isNonEscapingBoxedPtrRetMethod(method: nir.Global): Boolean =
+    nonEscapingBoxedPtrRetMethods.contains(method)
+
   def isSafepointFreeCallee(callee: nir.Global): Boolean =
     HelixLoweringAnalysis.isSafepointFreeIntrinsic(callee) ||
       safepointFreeMethods.contains(callee)
@@ -147,7 +155,9 @@ private[scalanative] object HelixLoweringAnalysis {
     safepointFreeMethods = Set.empty,
     readOnlySafepointFreeMethods = Set.empty,
     freshSatbFreeReturnMethods = Set.empty,
-    freshYoungReturnMethods = Set.empty
+    freshYoungReturnMethods = Set.empty,
+    definitelyNonNullFields = Set.empty,
+    nonEscapingBoxedPtrRetMethods = Set.empty
   )
 
   def allocCallFreshness(
@@ -158,7 +168,7 @@ private[scalanative] object HelixLoweringAnalysis {
     externName(callee) match {
       case Some("scalanative_GC_alloc_small") | Some("scalanative_GC_alloc") | Some("scalanative_GC_alloc_array") | Some("scalanative_GC_alloc_large") | Some(
             "scalanative_GC_helix_copy_of_refs"
-          ) =>
+          ) | Some("scalanative_GC_helix_alloc_raw_ptr_box") =>
         // All non-TLAB/Humongous reference allocations pre-dirty cards inside
         // `recordAllocationPublish` before returning, so initializing stores
         // prior to the next safepoint elide both SATB and Card barriers.
@@ -188,7 +198,8 @@ private[scalanative] object HelixLoweringAnalysis {
           name.startsWith("llvm.rint.") || name.startsWith("llvm.round.") ||
           name.startsWith("llvm.minnum.") || name.startsWith("llvm.maxnum.") ||
           name.startsWith("llvm.copysign.") ||
-          name.startsWith("llvm.expect.")
+          name.startsWith("llvm.expect.") ||
+          HelixBarriers.AtomicMemoryOrderExterns.contains(name)
         }
     }
 
@@ -197,6 +208,7 @@ private[scalanative] object HelixLoweringAnalysis {
       externName(callee).exists { name =>
         name == "scalanative_GC_helix_arraycopy_refs" ||
         name == "scalanative_GC_helix_clone_barrier" ||
+        name == "scalanative_GC_helix_register_raw_ptr_owner" ||
         name == "memcpy" || name == "memmove" || name == "memset" ||
         name.startsWith("llvm.")
       }
@@ -842,6 +854,1282 @@ private[scalanative] object HelixLoweringAnalysis {
       round += 1
     }
 
+    // 5. Closed-world JMM-safe `definitelyNonNullFields` analysis:
+    //    Proves immutable (`final`) reference fields that are NEVER observed
+    //    as null anywhere in the program:
+    //      - disabled if `hasCustomOffHeapObj` (`scalanative_object_set_rtti`)
+    //      - `field.attrs.isFinal` (immutable after initialization)
+    //      - never address-taken via `Op.Field(_, f)`
+    //      - every `Op.Fieldstore` to `f` in any reachable method is a
+    //        pre-escape initializing store on either a fresh `Op.Classalloc(S)`
+    //        (handling Interflow-inlined constructors) or `this` in an `<init>`
+    //        of `S <: C`
+    //      - every creation site of `C` and every allocated subclass `S <: C`
+    //        (every `Op.Classalloc(S)` and module `<init>`) initializes `f`
+    //        before any `obj`/`this`-escape, branch, unwind, or read of `f`
+    //      - every reachable `Op.Fieldstore` to `f` stores a value proven
+    //        non-null by monotonic whole-program fixed-point over allocations,
+    //        literals, non-null types, non-null returns, non-escaped
+    //        constructor parameters, and non-null fields.
+    val nonNullFields = mutable.Set.empty[nir.Global.Member]
+    if (!hasCustomOffHeapObj) {
+      val fieldAddrTaken = mutable.Set.empty[nir.Global.Member]
+      val specialInstantiatedClasses = mutable.Set.empty[nir.Global.Top]
+      meta.constantLambdas.foreach {
+        case (_, _, cls) => specialInstantiatedClasses += cls.name
+      }
+      val ctorsByClass =
+        mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[nir.Defn.Define]]
+      val ctorDefns = mutable.Map.empty[nir.Global, nir.Defn.Define]
+      val allNonExternDefns = mutable.ArrayBuffer.empty[nir.Defn.Define]
+      val escapedCtors = mutable.Set.empty[nir.Global]
+      val directCtorCalls =
+        mutable.Map.empty[nir.Global, mutable.ArrayBuffer[(nir.Global, Seq[nir.Val])]]
+      val allFieldStores =
+        mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Global, Int, nir.Val)]]
+      val classAllocsByClass =
+        mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[(nir.Defn.Define, Int, Long)]]
+
+      def isCtorGlobal(g: nir.Global): Boolean = g match {
+        case nir.Global.Member(_, sig) => sig.isCtor
+        case _                         => false
+      }
+      def markEscapedCtorVal(v: nir.Val): Unit = v match {
+        case nir.Val.Global(g, _) if isCtorGlobal(g) => escapedCtors += g
+        case nir.Val.ArrayValue(_, vals)             => vals.foreach(markEscapedCtorVal)
+        case nir.Val.StructValue(vals)               => vals.foreach(markEscapedCtorVal)
+        case nir.Val.Const(inner)                    => markEscapedCtorVal(inner)
+        case _                                       => ()
+      }
+      def isSameOrSuperclass(cls: Class, target: nir.Global.Top): Boolean = {
+        var cur: Option[Class] = Some(cls)
+        while (cur.isDefined) {
+          val c = cur.get
+          if (c.name == target) return true
+          cur = c.parent
+        }
+        false
+      }
+
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define if !d.attrs.isExtern && d.insts.nonEmpty =>
+          allNonExternDefns += d
+          val isCtor = isCtorGlobal(d.name)
+          if (isCtor) {
+            ctorsByClass.getOrElseUpdate(d.name.owner, mutable.ArrayBuffer.empty) += d
+            ctorDefns(d.name) = d
+          }
+          var instIdx = 0
+          while (instIdx < d.insts.length) {
+            d.insts(instIdx) match {
+              case nir.Inst.Let(id, op, _) =>
+                op match {
+                  case nir.Op.Classalloc(clsName, _) =>
+                    classAllocsByClass
+                      .getOrElseUpdate(clsName, mutable.ArrayBuffer.empty) +=
+                      ((d, instIdx, id.id))
+                  case nir.Op.Lambda(desc, impl, captures) =>
+                    specialInstantiatedClasses +=
+                      meta.lambdaClass(desc, impl.name).name
+                    markEscapedCtorVal(impl)
+                    captures.foreach(markEscapedCtorVal)
+                  case nir.Op.Box(ty, v) =>
+                    ty match {
+                      case nir.Type.Ref(clsName, _, _) =>
+                        specialInstantiatedClasses += clsName
+                      case _ => ()
+                    }
+                    markEscapedCtorVal(v)
+                  case nir.Op.Field(_, name) =>
+                    fieldAddrTaken += name
+                  case nir.Op.Fieldstore(_, _, name, value) =>
+                    markEscapedCtorVal(value)
+                    allFieldStores
+                      .getOrElseUpdate(name, mutable.ArrayBuffer.empty) +=
+                      ((d.name, instIdx, value))
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                    args.foreach(markEscapedCtorVal)
+                    if (isCtorGlobal(callee)) {
+                      directCtorCalls
+                        .getOrElseUpdate(callee, mutable.ArrayBuffer.empty) +=
+                        ((d.name, args))
+                    }
+                  case nir.Op.Call(_, ptr, args) =>
+                    markEscapedCtorVal(ptr)
+                    args.foreach(markEscapedCtorVal)
+                  case other =>
+                    val tr = new nir.Traverse {
+                      override def onVal(v: nir.Val): Unit = {
+                        markEscapedCtorVal(v)
+                        super.onVal(v)
+                      }
+                    }
+                    tr.onOp(other)
+                }
+              case other =>
+                val tr = new nir.Traverse {
+                  override def onVal(v: nir.Val): Unit = {
+                    markEscapedCtorVal(v)
+                    super.onVal(v)
+                  }
+                }
+                tr.onInst(other)
+            }
+            instIdx += 1
+          }
+        case d: nir.Defn.Const =>
+          markEscapedCtorVal(d.rhs)
+        case d: nir.Defn.Var =>
+          markEscapedCtorVal(d.rhs)
+        case _ => ()
+      }
+
+      def isDeadUnescapedCtor(defnName: nir.Global): Boolean =
+        isCtorGlobal(defnName) &&
+          !escapedCtors.contains(defnName) &&
+          directCtorCalls.get(defnName).forall(_.isEmpty) &&
+          (meta.analysis.infos.get(defnName.top) match {
+            case Some(cls: Class) => !cls.isModule
+            case _                => false
+          })
+
+      // Straight-line pre-escape initialization trace starting at `startIdx`
+      // for object local `initObjId` of concrete/declared class `cls`.
+      // Works identically for `<init>` entry blocks (`startIdx = 1`) and
+      // Interflow-inlined `Op.Classalloc` sites (`startIdx = allocIdx + 1`).
+      final case class ObjInitTrace(
+          storedFields: Set[nir.Global.Member],
+          readBeforeStore: Set[nir.Global.Member],
+          delegatedCtor: Option[nir.Global],
+          validStoreIndices: Set[Int]
+      )
+
+      def traceFreshObjInit(
+          d: nir.Defn.Define,
+          startIdx: Int,
+          initObjId: Long,
+          cls: Class,
+          isModuleCtor: Boolean,
+          conservativeReads: Boolean
+      ): ObjInitTrace = {
+        val objIds = mutable.Set[Long](initObjId)
+        def isObjVal(v: nir.Val): Boolean = v match {
+          case nir.Val.Local(id, _) => objIds.contains(id.id)
+          case _                    => false
+        }
+        def valMentionsObj(v: nir.Val): Boolean = v match {
+          case nir.Val.Local(id, _)        => objIds.contains(id.id)
+          case nir.Val.ArrayValue(_, vals) => vals.exists(valMentionsObj)
+          case nir.Val.StructValue(vals)   => vals.exists(valMentionsObj)
+          case nir.Val.Const(inner)        => valMentionsObj(inner)
+          case _                           => false
+        }
+
+        val moduleSlotGlobalOpt: Option[nir.Global] =
+          if (isModuleLoadClassAlloc(cls, d.name))
+            Some(cls.name.member(nir.Sig.Generated("slot")))
+          else None
+        def isOwnModuleSlot(v: nir.Val): Boolean = moduleSlotGlobalOpt.exists { slotGlobal =>
+          v match {
+            case nir.Val.Global(g, _) => g == slotGlobal
+            case nir.Val.Local(id, _) =>
+              // `Generate.loadSinglethreadImpl` binds `slot = Copy(Val.Global(slotName))`.
+              var found = false
+              var k = 0
+              while (k < startIdx && !found) {
+                d.insts(k) match {
+                  case nir.Inst.Let(lid, nir.Op.Copy(nir.Val.Global(g, _)), _) if lid.id == id.id && g == slotGlobal =>
+                    found = true
+                  case _ => ()
+                }
+                k += 1
+              }
+              found
+            case _ => false
+          }
+        }
+
+        def isPureNoThrowLlvmIntrinsic(callee: nir.Global): Boolean =
+          externName(callee).exists { name =>
+            name.startsWith("llvm.ctlz.") || name.startsWith("llvm.cttz.") ||
+            name.startsWith("llvm.ctpop.") || name.startsWith("llvm.bswap.") ||
+            name.startsWith("llvm.bitreverse.") ||
+            name.startsWith("llvm.fshl.") || name.startsWith("llvm.fshr.") ||
+            name.startsWith("llvm.abs.") || name.startsWith("llvm.smin.") ||
+            name.startsWith("llvm.smax.") || name.startsWith("llvm.umin.") ||
+            name.startsWith("llvm.umax.") || name.startsWith("llvm.fabs.") ||
+            name.startsWith("llvm.sqrt.") || name.startsWith("llvm.floor.") ||
+            name.startsWith("llvm.ceil.") || name.startsWith("llvm.trunc.") ||
+            name.startsWith("llvm.rint.") || name.startsWith("llvm.round.") ||
+            name.startsWith("llvm.minnum.") || name.startsWith("llvm.maxnum.") ||
+            name.startsWith("llvm.copysign.") ||
+            name.startsWith("llvm.expect.") ||
+            HelixBarriers.AtomicMemoryOrderExterns.contains(name)
+          }
+
+        val stored = mutable.Set.empty[nir.Global.Member]
+        val readBefore = mutable.Set.empty[nir.Global.Member]
+        val validIdx = mutable.Set.empty[Int]
+        var delegated: Option[nir.Global] = None
+        var stop = false
+        var i = startIdx
+        while (i < d.insts.length && !stop) {
+          d.insts(i) match {
+            case nir.Inst.Let(id, op, unw) =>
+              if (unw != nir.Next.None) {
+                // Any throwing/catching instruction could jump to a handler
+                // that swallows the exception and skips remaining stores.
+                stop = true
+              } else
+                op match {
+                  case nir.Op.Copy(v) =>
+                    if (isObjVal(v)) objIds += id.id
+                    else if (valMentionsObj(v)) stop = true
+                  case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+                    if (isObjVal(v)) objIds += id.id
+                    else if (valMentionsObj(v)) stop = true
+                  case nir.Op.As(_, v) =>
+                    // In single-threaded module `<init>`, `Module$slot` is
+                    // already populated; any throwing `Op.As` would leave
+                    // subsequent fields null if the caller catches CCE.
+                    if (isModuleCtor) stop = true
+                    else if (isObjVal(v)) objIds += id.id
+                    else if (valMentionsObj(v)) stop = true
+                  case nir.Op.Fieldstore(_, obj, name, value) =>
+                    if (valMentionsObj(value)) {
+                      stop = true
+                    } else if (isObjVal(obj)) {
+                      if (isSameOrSuperclass(cls, name.owner) && !readBefore.contains(name)) {
+                        stored += name
+                        validIdx += i
+                      }
+                    } else if (isModuleCtor) {
+                      // Non-`this` field store may throw NPE.
+                      stop = true
+                    }
+                  case nir.Op.Fieldload(_, obj, name) =>
+                    if (isObjVal(obj)) {
+                      if (!stored.contains(name)) readBefore += name
+                    } else if (isModuleCtor) {
+                      // Non-`this` field load may throw NPE.
+                      stop = true
+                    } else if (conservativeReads && !stored.contains(name)) {
+                      readBefore += name
+                    }
+                  case nir.Op.Arraystore(_, arr, _, value) =>
+                    if (isModuleCtor || valMentionsObj(arr) || valMentionsObj(value)) {
+                      stop = true
+                    }
+                  case nir.Op.Arrayload(_, arr, _) =>
+                    if (isModuleCtor || valMentionsObj(arr)) {
+                      stop = true
+                    }
+                  case nir.Op.Arraylength(arr) =>
+                    if (isModuleCtor || valMentionsObj(arr)) {
+                      stop = true
+                    }
+                  case nir.Op.Store(_, ptr, value, _) =>
+                    if (valMentionsObj(ptr)) {
+                      stop = true
+                    } else if (valMentionsObj(value)) {
+                      if (!isOwnModuleSlot(ptr)) stop = true
+                    } else if (isModuleCtor) {
+                      stop = true
+                    }
+                  case nir.Op.Varstore(_, value) =>
+                    if (valMentionsObj(value)) stop = true
+                  case nir.Op.Field(obj, _) =>
+                    if (isModuleCtor || valMentionsObj(obj)) stop = true
+                  case nir.Op.Elem(_, ptr, _) =>
+                    if (isModuleCtor || valMentionsObj(ptr)) stop = true
+                  case nir.Op.Load(_, ptr, _) =>
+                    if (isModuleCtor || valMentionsObj(ptr)) stop = true
+                  case nir.Op.Method(obj, _) =>
+                    if (isModuleCtor || valMentionsObj(obj)) stop = true
+                  case nir.Op.Dynmethod(obj, _) =>
+                    if (isModuleCtor || valMentionsObj(obj)) stop = true
+                  case nir.Op.Insert(aggr, value, _) =>
+                    if (valMentionsObj(aggr) || valMentionsObj(value)) stop = true
+                  case nir.Op.Box(_, v) =>
+                    if (isModuleCtor || valMentionsObj(v)) stop = true
+                  case nir.Op.Unbox(_, v) =>
+                    if (isModuleCtor || valMentionsObj(v)) stop = true
+                  case nir.Op.Lambda(_, _, captures) =>
+                    if (isModuleCtor || captures.exists(valMentionsObj)) stop = true
+                  case nir.Op.Classalloc(_, _) =>
+                    if (isModuleCtor) stop = true
+                  case nir.Op.Arrayalloc(_, init, _) =>
+                    if (isModuleCtor || valMentionsObj(init)) stop = true
+                  case nir.Op.Conv(_, _, v) =>
+                    if (valMentionsObj(v)) stop = true
+                  case nir.Op.Bin(
+                        nir.Bin.Sdiv | nir.Bin.Udiv | nir.Bin.Srem | nir.Bin.Urem,
+                        _: nir.Type.I,
+                        _,
+                        _
+                      ) if isModuleCtor =>
+                    // Integer division/remainder may throw ArithmeticException.
+                    stop = true
+                  case _: nir.Op.Module if isModuleCtor =>
+                    // Re-entrant module init could read `this` via module slot
+                    // or throw during the other module's `<init>`.
+                    stop = true
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                    val calleeIsObjCtor =
+                      callee == nir.Global.Member(
+                        nir.Rt.Object.name,
+                        nir.Sig.Ctor(Seq.empty)
+                      )
+                    val calleeIsSameOrSuperCtor = callee match {
+                      case nir.Global.Member(owner, sig) =>
+                        sig.isCtor && owner != nir.Rt.Object.name &&
+                          isSameOrSuperclass(cls, owner)
+                      case _ => false
+                    }
+                    if (calleeIsObjCtor && args.size == 1 && isObjVal(args.head)) {
+                      ()
+                    } else if (calleeIsSameOrSuperCtor &&
+                        args.nonEmpty && isObjVal(args.head) &&
+                        !args.tail.exists(valMentionsObj)) {
+                      // Stop after delegating or calling `super.<init>`:
+                      // superclass `<init>` may invoke overridden virtual
+                      // methods on `this`, so fields stored AFTER it are NOT
+                      // pre-escape initialized.
+                      if (delegated.isEmpty) delegated = Some(callee)
+                      stop = true
+                    } else if (isModuleCtor) {
+                      if (!isPureNoThrowLlvmIntrinsic(callee) ||
+                          args.exists(valMentionsObj)) {
+                        stop = true
+                      }
+                    } else if (args.exists(valMentionsObj)) {
+                      if (!isReadOnlySafepointFreeIntrinsic(callee)) {
+                        stop = true
+                      }
+                    }
+                  case nir.Op.Call(_, ptr, args) =>
+                    if (isModuleCtor || valMentionsObj(ptr) || args.exists(valMentionsObj)) {
+                      stop = true
+                    }
+                  case _: nir.Op.Comp =>
+                    ()
+                  case nir.Op.Is(ty, _) =>
+                    if (isModuleCtor && mayCallArrayIsAssignableFrom(ty, isCast = false)) {
+                      stop = true
+                    }
+                  case other =>
+                    var escaped = false
+                    val tr = new nir.Traverse {
+                      override def onVal(v: nir.Val): Unit = {
+                        if (valMentionsObj(v)) escaped = true
+                        super.onVal(v)
+                      }
+                    }
+                    tr.onOp(other)
+                    if (escaped) stop = true
+                }
+            case _ =>
+              stop = true
+          }
+          i += 1
+        }
+        ObjInitTrace(stored.toSet, readBefore.toSet, delegated, validIdx.toSet)
+      }
+
+      val ctorEntryCache = mutable.Map.empty[nir.Global, ObjInitTrace]
+      def getCtorEntry(d: nir.Defn.Define, cls: Class): ObjInitTrace =
+        ctorEntryCache.getOrElseUpdate(
+          d.name,
+          d.insts.headOption match {
+            case Some(nir.Inst.Label(_, params)) if params.nonEmpty =>
+              traceFreshObjInit(
+                d = d,
+                startIdx = 1,
+                initObjId = params.head.id.id,
+                cls = cls,
+                isModuleCtor = cls.isModule,
+                conservativeReads = cls.isModule || escapedCtors.contains(d.name)
+              )
+            case _ =>
+              ObjInitTrace(Set.empty, Set.empty, None, Set.empty)
+          }
+        )
+
+      // Pre-compute traces for all constructors and `Op.Classalloc` sites to
+      // collect every verified pre-escape initializing `Fieldstore` index.
+      val validInitStores = mutable.Set.empty[(nir.Global, Int)]
+      ctorDefns.values.foreach { ctor =>
+        meta.analysis.infos.get(ctor.name.owner) match {
+          case Some(ownerCls: Class) =>
+            val tr = getCtorEntry(ctor, ownerCls)
+            tr.validStoreIndices.foreach(idx => validInitStores += ((ctor.name, idx)))
+          case _ => ()
+        }
+      }
+      val classAllocTraces =
+        mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[ObjInitTrace]]
+      classAllocsByClass.foreach {
+        case (clsName, sites) =>
+          meta.analysis.infos.get(clsName) match {
+            case Some(cls: Class) =>
+              val traces =
+                classAllocTraces.getOrElseUpdate(clsName, mutable.ArrayBuffer.empty)
+              sites.foreach {
+                case (d, allocIdx, objId) =>
+                  val tr = traceFreshObjInit(
+                    d = d,
+                    startIdx = allocIdx + 1,
+                    initObjId = objId,
+                    cls = cls,
+                    isModuleCtor = cls.isModule,
+                    conservativeReads = cls.isModule
+                  )
+                  traces += tr
+                  tr.validStoreIndices.foreach(idx => validInitStores += ((d.name, idx)))
+              }
+            case _ => ()
+          }
+      }
+
+      def ctorInitsFieldBeforeEscape(
+          ctor: nir.Defn.Define,
+          fieldName: nir.Global.Member,
+          visited: Set[nir.Global] = Set.empty
+      ): Boolean = {
+        if (visited.contains(ctor.name)) return false
+        val ownerCls = meta.analysis.infos.get(ctor.name.owner) match {
+          case Some(c: Class) => c
+          case _              => return false
+        }
+        val tr = getCtorEntry(ctor, ownerCls)
+        if (tr.readBeforeStore.contains(fieldName)) false
+        else if (tr.storedFields.contains(fieldName)) true
+        else
+          tr.delegatedCtor match {
+            case Some(del) =>
+              ctorDefns
+                .get(del)
+                .exists(ctorInitsFieldBeforeEscape(_, fieldName, visited + ctor.name))
+            case None => false
+          }
+      }
+
+      def allocTraceInitsField(
+          tr: ObjInitTrace,
+          fieldName: nir.Global.Member
+      ): Boolean =
+        if (tr.readBeforeStore.contains(fieldName)) false
+        else if (tr.storedFields.contains(fieldName)) true
+        else
+          tr.delegatedCtor match {
+            case Some(del) =>
+              ctorDefns.get(del).exists(ctorInitsFieldBeforeEscape(_, fieldName))
+            case None => false
+          }
+
+      def isEligibleAllocatedClass(s: Class): Boolean =
+        !s.isSyntheticArray &&
+          !s.isConstantModule &&
+          !s.hasRuntimeSubclasses &&
+          s.name != nir.Rt.Object.name &&
+          s.name != nir.Rt.ClassName &&
+          s.name != nir.Rt.String.name &&
+          !specialInstantiatedClasses.contains(s.name)
+
+      // Collect structurally eligible `final` reference fields (supporting both
+      // concrete classes and abstract base classes with allocated subclasses).
+      val structuralCandidates = mutable.ArrayBuffer.empty[nir.Global.Member]
+      meta.analysis.infos.values.foreach {
+        case cls: Class
+            if !cls.isSyntheticArray && !cls.isConstantModule &&
+              !cls.hasRuntimeSubclasses && cls.name != nir.Rt.Object.name &&
+              cls.name != nir.Rt.ClassName && cls.name != nir.Rt.String.name &&
+              !specialInstantiatedClasses.contains(cls.name) =>
+          val allocatedHierarchy =
+            (if (cls.allocated) Seq(cls) else Seq.empty) ++
+              cls.subclasses.filter(_.allocated)
+          if (allocatedHierarchy.nonEmpty && allocatedHierarchy.forall(isEligibleAllocatedClass)) {
+            cls.members.foreach {
+              case fld: Field
+                  if fld.attrs.isFinal &&
+                    isHelixReferenceType(fld.ty) &&
+                    !fieldAddrTaken.contains(fld.name) =>
+                // JMM safe-publication soundness under multithreading:
+                // eliding the `enc != 0` null mask on compressed refs would
+                // decode an observed zero slot to `heapDecodeBase` (an invalid
+                // non-null address) instead of `null`. Therefore in MT builds,
+                // only treat a `final` field as definitely non-null when safe
+                // publication is guaranteed:
+                // - module singletons (synchronized by module-init mutex), OR
+                // - `Strict` / `Relaxed + @safePublish` fields initialized
+                //   inside `<init>` before `Lower`'s constructor release fence
+                //   (never via an Interflow-inlined ctor bypassing `<init>`).
+                val mtSafePublishField =
+                  !meta.platform.isMultithreadingEnabled ||
+                    meta.config.semanticsConfig.finalFields.isStrict ||
+                    (meta.config.semanticsConfig.finalFields.isRelaxed &&
+                    fld.attrs.isSafePublish)
+                val reachableStores = allFieldStores
+                  .get(fld.name)
+                  .map(_.filterNot { case (dName, _, _) => isDeadUnescapedCtor(dName) })
+                  .getOrElse(mutable.ArrayBuffer.empty)
+                val allStoresValidInit = reachableStores.nonEmpty &&
+                  reachableStores.forall {
+                    case (dName, idx, _) => validInitStores.contains((dName, idx))
+                  }
+                val allCreationsInit = allStoresValidInit && allocatedHierarchy.forall { sub =>
+                  val allocTraces =
+                    classAllocTraces.getOrElse(sub.name, mutable.ArrayBuffer.empty)
+                  val subCtors =
+                    ctorsByClass.getOrElse(sub.name, mutable.ArrayBuffer.empty)
+                  val escapedSubCtorsOk =
+                    if (meta.platform.isMultithreadingEnabled && !sub.isModule) {
+                      // Under MT, an escaped constructor's unknown caller could
+                      // publish `this` before `<init>` finishes; reject outright.
+                      subCtors.forall(c => !escapedCtors.contains(c.name))
+                    } else {
+                      subCtors
+                        .filter(c => escapedCtors.contains(c.name))
+                        .forall(ctorInitsFieldBeforeEscape(_, fld.name))
+                    }
+                  val allocsOk = allocTraces.forall { tr =>
+                    allocTraceInitsField(tr, fld.name) &&
+                    (!meta.platform.isMultithreadingEnabled ||
+                    sub.isModule ||
+                    (!tr.storedFields.contains(fld.name) &&
+                    tr.delegatedCtor.isDefined))
+                  }
+                  if (sub.isModule) {
+                    val modCtor = ctorDefns.get(sub.name.member(nir.Sig.Ctor(Seq.empty)))
+                    allocsOk && escapedSubCtorsOk &&
+                      modCtor.exists(ctorInitsFieldBeforeEscape(_, fld.name))
+                  } else if (!mtSafePublishField) {
+                    false
+                  } else if (allocTraces.nonEmpty) {
+                    allocsOk && escapedSubCtorsOk
+                  } else {
+                    subCtors.nonEmpty && subCtors.forall(ctorInitsFieldBeforeEscape(_, fld.name))
+                  }
+                }
+                if (allCreationsInit) {
+                  structuralCandidates += fld.name
+                }
+              case _ => ()
+            }
+          }
+        case _ => ()
+      }
+
+      if (structuralCandidates.nonEmpty) {
+        val nonNullReturns = mutable.Set.empty[nir.Global]
+        val nonNullCtorParams = mutable.Set.empty[(nir.Global, Int)]
+        val defnNonNullLocals =
+          mutable.Map.empty[nir.Global, Set[Long]]
+
+        def isNonNullType(ty: nir.Type): Boolean = ty match {
+          case nir.Type.Ref(_, _, nullable) => !nullable
+          case nir.Type.Array(_, nullable)  => !nullable
+          case _                            => false
+        }
+
+        def isNonNullVal(
+            v: nir.Val,
+            nnLocals: scala.collection.Set[Long]
+        ): Boolean = v match {
+          case nir.Val.Null | _: nir.Val.Zero => false
+          case _: nir.Val.String              => true
+          case _: nir.Val.Global              => true
+          case _: nir.Val.ClassOf             => true
+          case nir.Val.Local(id, ty)          =>
+            isNonNullType(ty) || nnLocals.contains(id.id)
+          case _ => false
+        }
+
+        def computeDefnNonNull(d: nir.Defn.Define): (Set[Long], Boolean) = {
+          val nn = mutable.Set.empty[Long]
+          val isCtor = isCtorGlobal(d.name)
+          // Pre-collect incoming label arguments per block for PHI merges.
+          val incoming =
+            mutable.Map.empty[nir.Local, mutable.ArrayBuffer[Seq[nir.Val]]]
+          def recordNext(nxt: nir.Next): Unit = nxt match {
+            case nir.Next.Label(lbl, args) =>
+              incoming.getOrElseUpdate(lbl, mutable.ArrayBuffer.empty) += args
+            case nir.Next.Case(_, inner)   => recordNext(inner)
+            case nir.Next.Unwind(_, inner) => recordNext(inner)
+            case _                         => ()
+          }
+          d.insts.foreach {
+            case nir.Inst.Jump(n)                            => recordNext(n)
+            case nir.Inst.If(_, t, f)                        => recordNext(t); recordNext(f)
+            case nir.Inst.Switch(_, df, cs)                  => recordNext(df); cs.foreach(recordNext)
+            case nir.Inst.Let(_, _, u) if u != nir.Next.None => recordNext(u)
+            case nir.Inst.Throw(_, u) if u != nir.Next.None  => recordNext(u)
+            case _                                           => ()
+          }
+
+          var pass = 0
+          var passChanged = true
+          var sawRet = false
+          var allRetNonNull = true
+          while (passChanged && pass < 4) {
+            passChanged = false
+            sawRet = false
+            allRetNonNull = true
+            var firstLabel = true
+            d.insts.foreach {
+              case nir.Inst.Label(lbl, params) =>
+                if (firstLabel) {
+                  firstLabel = false
+                  params.zipWithIndex.foreach {
+                    case (p, idx) =>
+                      if ((idx == 0 && isCtor) ||
+                          isNonNullType(p.ty) ||
+                          (isCtor && nonNullCtorParams.contains((d.name, idx)))) {
+                        if (nn.add(p.id.id)) passChanged = true
+                      }
+                  }
+                } else if (params.nonEmpty) {
+                  incoming.get(lbl).foreach { edges =>
+                    if (edges.nonEmpty) {
+                      params.zipWithIndex.foreach {
+                        case (p, idx) =>
+                          if (isNonNullType(p.ty) ||
+                              edges.forall(a => idx < a.length && isNonNullVal(a(idx), nn))) {
+                            if (nn.add(p.id.id)) passChanged = true
+                          }
+                      }
+                    }
+                  }
+                }
+              case nir.Inst.Let(id, op, _) =>
+                // Match value-forwarding ops FIRST so `Copy(Val.Zero(Ref(_, false)))`,
+                // `Conv(Bitcast, Ref(_, false), Val.Null)`, `As(Ref(_, false), maybeNull)`,
+                // and pointer `Op.Box` NEVER short-circuit via `isNonNullType(op.resty)`.
+                val prodNonNull = op match {
+                  case _: nir.Op.Classalloc | _: nir.Op.Arrayalloc | _: nir.Op.Module | _: nir.Op.Lambda =>
+                    true
+                  case nir.Op.Box(ty, v) =>
+                    // Pointer boxes (`Boxes.boxToPtr` / `boxToCArray` /
+                    // `boxToCVarArgList` / `boxToCFuncPtr*`) return `null`
+                    // when the raw pointer operand is `null`.
+                    nir.Type.unbox(ty) != nir.Type.Ptr || isNonNullVal(v, nn)
+                  case nir.Op.Copy(v) =>
+                    isNonNullVal(v, nn)
+                  case nir.Op.Conv(nir.Conv.Bitcast, _, v) =>
+                    isNonNullVal(v, nn)
+                  case nir.Op.As(_, v) =>
+                    isNonNullVal(v, nn)
+                  case nir.Op.Fieldload(_, _, fname) =>
+                    isNonNullType(op.resty) || nonNullFields.contains(fname)
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) =>
+                    isNonNullType(op.resty) || nonNullReturns.contains(callee) ||
+                      allocCallFreshness(callee, args)._1
+                  case _ =>
+                    isNonNullType(op.resty)
+                }
+                if (prodNonNull && nn.add(id.id)) passChanged = true
+              case nir.Inst.Ret(v) =>
+                sawRet = true
+                if (!isNonNullVal(v, nn)) allRetNonNull = false
+              case _ => ()
+            }
+            pass += 1
+          }
+          (nn.toSet, sawRet && allRetNonNull)
+        }
+
+        // Track constructors, ref-returning methods, callers of tracked ctors,
+        // and any method performing an inlined initializing store to a candidate.
+        val refRetDefns: Set[nir.Global] = allNonExternDefns.iterator
+          .filter(d => isHelixReferenceType(d.ty.ret))
+          .map(_.name)
+          .toSet
+        val activeCtors = ctorDefns.values.filter { c =>
+          !escapedCtors.contains(c.name) &&
+          directCtorCalls.get(c.name).exists(_.nonEmpty)
+        }.toSeq
+        val activeCallers = mutable.Set.empty[nir.Global]
+        activeCtors.foreach { c =>
+          directCtorCalls(c.name).foreach { case (caller, _) => activeCallers += caller }
+        }
+        structuralCandidates.foreach { fname =>
+          allFieldStores.get(fname).foreach { stores =>
+            stores.foreach {
+              case (dName, _, _) if !isDeadUnescapedCtor(dName) =>
+                activeCallers += dName
+              case _ => ()
+            }
+          }
+        }
+        val defnsToTrack = allNonExternDefns.filter { d =>
+          isCtorGlobal(d.name) ||
+          refRetDefns.contains(d.name) ||
+          activeCallers.contains(d.name)
+        }
+
+        var nnRound = 0
+        var nnChanged = true
+        while (nnChanged && nnRound < 8) {
+          nnChanged = false
+          defnsToTrack.foreach { d =>
+            val (nnSet, isRetNN) = computeDefnNonNull(d)
+            val prev = defnNonNullLocals.getOrElse(d.name, Set.empty)
+            val merged = prev ++ nnSet
+            if (merged.size > prev.size) {
+              defnNonNullLocals(d.name) = merged
+              nnChanged = true
+            }
+            if (isRetNN && isHelixReferenceType(d.ty.ret) &&
+                nonNullReturns.add(d.name)) {
+              nnChanged = true
+            }
+          }
+          activeCtors.foreach { c =>
+            val calls = directCtorCalls(c.name)
+            val paramCount = c.insts.headOption match {
+              case Some(nir.Inst.Label(_, ps)) => ps.size
+              case _                           => 0
+            }
+            var idx = 1
+            while (idx < paramCount) {
+              val key = (c.name, idx)
+              if (!nonNullCtorParams.contains(key)) {
+                val allPassNN = calls.forall {
+                  case (callerName, callArgs) =>
+                    idx < callArgs.length && {
+                      val callerNN =
+                        defnNonNullLocals.getOrElse(callerName, Set.empty)
+                      isNonNullVal(callArgs(idx), callerNN)
+                    }
+                }
+                if (allPassNN && nonNullCtorParams.add(key)) {
+                  nnChanged = true
+                }
+              }
+              idx += 1
+            }
+          }
+          structuralCandidates.foreach { fname =>
+            if (!nonNullFields.contains(fname)) {
+              val stores = allFieldStores(fname).filterNot {
+                case (dName, _, _) => isDeadUnescapedCtor(dName)
+              }
+              val allStoresNN = stores.nonEmpty && stores.forall {
+                case (defnName, _, storedVal) =>
+                  val defnNN = defnNonNullLocals.getOrElse(defnName, Set.empty)
+                  isNonNullVal(storedVal, defnNN)
+              }
+              if (allStoresNN && nonNullFields.add(fname)) {
+                nnChanged = true
+              }
+            }
+          }
+          nnRound += 1
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pass 5: Closed-world confinement analysis for methods whose Interflow-
+    // refined return type is `BoxedPtr` while their declared signature returns
+    // a supertype (e.g. `Function1.apply(Object): Object` for
+    // `AtomicReferenceFieldUpdater` field-binding lambdas).
+    //
+    // Proves when NO caller in the closed-world program can observe the
+    // returned `BoxedPtr` at a non-`Ptr` type and let it escape (every call
+    // site either already carries a `BoxedPtr` return type or immediately
+    // narrows/unboxes via `Op.As(BoxedPtr)` / `Op.Unbox(BoxedPtr)`). This
+    // keeps `TrieMap` / `AtomicReferenceFieldUpdater` zero-overhead while
+    // ensuring any escaping `AnyRef => AnyRef` / virtual `Ptr` return still
+    // registers at `Inst.Ret`.
+    // -------------------------------------------------------------------------
+    val nonEscapingBoxedPtrRet = mutable.Set.empty[nir.Global]
+    if (meta.platform.useHelixGCBarriers) {
+      def isBoxedPtrTy(ty: nir.Type): Boolean = ty match {
+        case nir.Type.Ref(name, _, _) => name == nir.Rt.BoxedPtr.name
+        case _                        => false
+      }
+      @scala.annotation.tailrec
+      def declaredRetTy(sig: nir.Sig, fallback: nir.Type): nir.Type =
+        sig.unmangled match {
+          case nir.Sig.Method(_, types, _) if types.nonEmpty => types.last
+          case nir.Sig.Duplicate(of, _)                      => declaredRetTy(of, fallback)
+          case _                                             => fallback
+        }
+
+      val candidates = mutable.ArrayBuffer.empty[nir.Defn.Define]
+      val candidateNames = mutable.Set.empty[nir.Global]
+      val candidateOwners = mutable.Set.empty[nir.Global.Top]
+      val defnsByGlobal = mutable.Map.empty[nir.Global, nir.Defn.Define]
+      meta.analysis.defns.foreach {
+        case d: nir.Defn.Define if !d.attrs.isExtern && d.insts.nonEmpty =>
+          defnsByGlobal(d.name) = d
+          if (isBoxedPtrTy(d.ty.ret) &&
+              !isBoxedPtrTy(declaredRetTy(d.name.sig, d.ty.ret))) {
+            candidates += d
+            candidateNames += d.name
+            candidateOwners += d.name.owner
+          }
+        case _ => ()
+      }
+
+      if (candidates.nonEmpty) {
+        val methodSigsInvoked = mutable.Set.empty[nir.Sig]
+        val dynProxySigs = mutable.Set.empty[nir.Sig]
+        val directCallsToCand =
+          mutable.Map.empty[nir.Global, mutable.ArrayBuffer[(nir.Defn.Define, Long, nir.Type)]]
+        val escapedCandGlobals = mutable.Set.empty[nir.Global]
+        val ownerCreations =
+          mutable.Map.empty[nir.Global.Top, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
+        val ownerEscapedGlobal = mutable.Set.empty[nir.Global.Top]
+        val fieldAddrTakenP5 = mutable.Set.empty[nir.Global.Member]
+        val escapedCtorGlobals = mutable.Set.empty[nir.Global]
+
+        def scanGlobalRef(g: nir.Global, allowCand: Boolean, allowOwnerCtor: Boolean): Unit = {
+          if (!allowCand && candidateNames.contains(g)) {
+            escapedCandGlobals += g
+          }
+          g match {
+            case m: nir.Global.Member =>
+              if (!allowOwnerCtor && m.sig.isCtor) {
+                escapedCtorGlobals += m
+              }
+              if (candidateOwners.contains(m.owner) &&
+                  m.sig != nir.Sig.Generated("type") &&
+                  !(allowOwnerCtor && m.sig.isCtor) &&
+                  !(allowCand && candidateNames.contains(m))) {
+                ownerEscapedGlobal += m.owner
+              }
+            case _ => ()
+          }
+        }
+        def scanValGlobals(v: nir.Val): Unit = v match {
+          case nir.Val.Global(g, _)        => scanGlobalRef(g, allowCand = false, allowOwnerCtor = false)
+          case nir.Val.ArrayValue(_, vals) => vals.foreach(scanValGlobals)
+          case nir.Val.StructValue(vals)   => vals.foreach(scanValGlobals)
+          case nir.Val.Const(inner)        => scanValGlobals(inner)
+          case _                           => ()
+        }
+
+        meta.analysis.defns.foreach {
+          case d: nir.Defn.Define if !d.attrs.isExtern && d.insts.nonEmpty =>
+            d.insts.foreach {
+              case nir.Inst.Let(id, op, unw) =>
+                op match {
+                  case nir.Op.Method(recv, sig) =>
+                    methodSigsInvoked += sig
+                    scanValGlobals(recv)
+                  case nir.Op.Dynmethod(recv, dynsig) =>
+                    dynProxySigs += dynsig
+                    scanValGlobals(recv)
+                  case nir.Op.Field(obj, fname) =>
+                    fieldAddrTakenP5 += fname
+                    scanValGlobals(obj)
+                  case nir.Op.Classalloc(clsName, _) =>
+                    if (candidateOwners.contains(clsName)) {
+                      ownerCreations.getOrElseUpdate(clsName, mutable.ArrayBuffer.empty) +=
+                        ((d, id.id))
+                    }
+                  case nir.Op.Lambda(desc, impl, captures) =>
+                    val lCls = meta.lambdaClass(desc, impl.name).name
+                    if (candidateOwners.contains(lCls)) {
+                      ownerCreations.getOrElseUpdate(lCls, mutable.ArrayBuffer.empty) +=
+                        ((d, id.id))
+                    }
+                    scanValGlobals(impl)
+                    captures.foreach(scanValGlobals)
+                  case nir.Op.Call(callTy, nir.Val.Global(callee, _), args) =>
+                    if (candidateNames.contains(callee)) {
+                      directCallsToCand
+                        .getOrElseUpdate(callee, mutable.ArrayBuffer.empty) +=
+                        ((d, id.id, callTy.ret))
+                    }
+                    scanGlobalRef(callee, allowCand = true, allowOwnerCtor = true)
+                    args.foreach(scanValGlobals)
+                  case other =>
+                    val tr = new nir.Traverse {
+                      override def onVal(v: nir.Val): Unit = {
+                        scanValGlobals(v)
+                        super.onVal(v)
+                      }
+                    }
+                    tr.onOp(other)
+                }
+                if (unw != nir.Next.None) {
+                  val tr = new nir.Traverse {
+                    override def onVal(v: nir.Val): Unit = {
+                      scanValGlobals(v)
+                      super.onVal(v)
+                    }
+                  }
+                  tr.onNext(unw)
+                }
+              case other =>
+                val tr = new nir.Traverse {
+                  override def onVal(v: nir.Val): Unit = {
+                    scanValGlobals(v)
+                    super.onVal(v)
+                  }
+                }
+                tr.onInst(other)
+            }
+          case d: nir.Defn.Const => scanValGlobals(d.rhs)
+          case d: nir.Defn.Var   => scanValGlobals(d.rhs)
+          case _                 => ()
+        }
+
+        def valMentionsAny(v: nir.Val, ids: scala.collection.Set[Long]): Boolean = v match {
+          case nir.Val.Local(id, _)        => ids.contains(id.id)
+          case nir.Val.ArrayValue(_, vals) => vals.exists(valMentionsAny(_, ids))
+          case nir.Val.StructValue(vals)   => vals.exists(valMentionsAny(_, ids))
+          case nir.Val.Const(inner)        => valMentionsAny(inner, ids)
+          case _                           => false
+        }
+        def nextMentionsAny(n: nir.Next, ids: scala.collection.Set[Long]): Boolean = {
+          var found = false
+          val tr = new nir.Traverse {
+            override def onVal(v: nir.Val): Unit = {
+              if (valMentionsAny(v, ids)) found = true
+              super.onVal(v)
+            }
+          }
+          tr.onNext(n)
+          found
+        }
+        def opMentionsAny(op: nir.Op, ids: scala.collection.Set[Long]): Boolean = {
+          var found = false
+          val tr = new nir.Traverse {
+            override def onVal(v: nir.Val): Unit = {
+              if (valMentionsAny(v, ids)) found = true
+              super.onVal(v)
+            }
+          }
+          tr.onOp(op)
+          found
+        }
+        def instMentionsAny(inst: nir.Inst, ids: scala.collection.Set[Long]): Boolean = {
+          var found = false
+          val tr = new nir.Traverse {
+            override def onVal(v: nir.Val): Unit = {
+              if (valMentionsAny(v, ids)) found = true
+              super.onVal(v)
+            }
+          }
+          tr.onInst(inst)
+          found
+        }
+
+        def callResultStaysBoxedPtrOrSafe(caller: nir.Defn.Define, resId: Long): Boolean = {
+          val aliases = mutable.Set[Long](resId)
+          var grown = true
+          while (grown) {
+            grown = false
+            caller.insts.foreach {
+              case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(src, _)), _) if aliases.contains(src.id) =>
+                if (aliases.add(id.id)) grown = true
+              case _ => ()
+            }
+          }
+          caller.insts.forall {
+            case _: nir.Inst.Label        => true
+            case nir.Inst.Let(_, op, unw) =>
+              if (unw != nir.Next.None && nextMentionsAny(unw, aliases)) false
+              else
+                op match {
+                  case nir.Op.Copy(nir.Val.Local(src, _)) if aliases.contains(src.id) =>
+                    true
+                  case nir.Op.As(ty, nir.Val.Local(src, _)) if aliases.contains(src.id) =>
+                    isBoxedPtrTy(ty)
+                  case nir.Op.Unbox(ty, nir.Val.Local(src, _)) if aliases.contains(src.id) =>
+                    isBoxedPtrTy(ty)
+                  case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, _, _) =>
+                    true
+                  case _: nir.Op.Is =>
+                    true
+                  case _ =>
+                    !opMentionsAny(op, aliases)
+                }
+            case other =>
+              !instMentionsAny(other, aliases)
+          }
+        }
+
+        def isSuperclassOf(sub: Class, sup: nir.Global.Top): Boolean = {
+          var cur: Option[Class] = Some(sub)
+          while (cur.isDefined) {
+            val c = cur.get
+            if (c.name == sup) return true
+            cur = c.parent
+          }
+          false
+        }
+
+        def ownerCtorDoesNotEscapeThis(
+            ctor: nir.Defn.Define,
+            ownerCls: Class,
+            visited: Set[nir.Global] = Set.empty
+        ): Boolean = {
+          if (visited.contains(ctor.name)) return false
+          val thisId = ctor.insts.headOption match {
+            case Some(nir.Inst.Label(_, params)) if params.nonEmpty => params.head.id.id
+            case _                                                  => return false
+          }
+          val aliases = mutable.Set[Long](thisId)
+          var grown = true
+          while (grown) {
+            grown = false
+            ctor.insts.foreach {
+              case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(s, _)), _) if aliases.contains(s.id) =>
+                if (aliases.add(id.id)) grown = true
+              case nir.Inst.Let(id, nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(s, _)), _) if aliases.contains(s.id) =>
+                if (aliases.add(id.id)) grown = true
+              case nir.Inst.Let(id, nir.Op.As(_, nir.Val.Local(s, _)), _) if aliases.contains(s.id) =>
+                if (aliases.add(id.id)) grown = true
+              case _ => ()
+            }
+          }
+          ctor.insts.forall {
+            case _: nir.Inst.Label        => true
+            case nir.Inst.Let(_, op, unw) =>
+              if (unw != nir.Next.None && nextMentionsAny(unw, aliases)) false
+              else
+                op match {
+                  case nir.Op.Copy(nir.Val.Local(s, _)) if aliases.contains(s.id)                      => true
+                  case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(s, _)) if aliases.contains(s.id) => true
+                  case nir.Op.As(_, nir.Val.Local(s, _)) if aliases.contains(s.id)                     => true
+                  case nir.Op.Fieldstore(_, _, _, value)                                               =>
+                    !valMentionsAny(value, aliases)
+                  case nir.Op.Fieldload(_, _, _) =>
+                    true
+                  case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, _, _) | _: nir.Op.Is =>
+                    true
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args)
+                      if args.nonEmpty && args.head.isInstanceOf[nir.Val.Local] &&
+                        aliases.contains(args.head.asInstanceOf[nir.Val.Local].id.id) &&
+                        !args.tail.exists(valMentionsAny(_, aliases)) =>
+                    callee match {
+                      case nir.Global.Member(cOwner, cSig) if cSig.isCtor && isSuperclassOf(ownerCls, cOwner) =>
+                        cOwner == nir.Rt.Object.name ||
+                          defnsByGlobal
+                            .get(callee)
+                            .exists(ownerCtorDoesNotEscapeThis(_, ownerCls, visited + ctor.name))
+                      case _ => false
+                    }
+                  case _ =>
+                    !opMentionsAny(op, aliases)
+                }
+            case nir.Inst.Ret(nir.Val.Unit) => true
+            case other                      => !instMentionsAny(other, aliases)
+          }
+        }
+
+        // Verify all uses of `aliases` where every virtual dispatch must match
+        // `targetSig` and produce a non-escaping `BoxedPtr` result.
+        def checkAliasDispatchAndUses(
+            defn: nir.Defn.Define,
+            startId: Long,
+            targetSig: nir.Sig,
+            allowFieldStoreAndCtors: Option[(Class, mutable.Set[nir.Global.Member], Set[(nir.Global, Int)])]
+        ): Boolean = {
+          val aliases = mutable.Set[Long](startId)
+          var grown = true
+          while (grown) {
+            grown = false
+            defn.insts.foreach {
+              case nir.Inst.Let(id, nir.Op.Copy(nir.Val.Local(s, _)), _) if aliases.contains(s.id) =>
+                if (aliases.add(id.id)) grown = true
+              case nir.Inst.Let(id, nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(s, _)), _) if aliases.contains(s.id) =>
+                if (aliases.add(id.id)) grown = true
+              case nir.Inst.Let(id, nir.Op.As(_, nir.Val.Local(s, _)), _) if aliases.contains(s.id) =>
+                if (aliases.add(id.id)) grown = true
+              case _ => ()
+            }
+          }
+          // Pre-collect `Op.Method(alias, targetSig)` locals so we can verify
+          // both the method pointer uses and the `Op.Call(_, mId, alias +: _)`
+          // receiver argument cleanly.
+          val verifiedMethodPtrs = mutable.Set.empty[Long]
+          defn.insts.foreach {
+            case nir.Inst.Let(id, nir.Op.Method(nir.Val.Local(recv, _), mSig), _) if aliases.contains(recv.id) && mSig == targetSig =>
+              verifiedMethodPtrs += id.id
+            case _ => ()
+          }
+          val methodPtrsValid = verifiedMethodPtrs.forall { mId =>
+            val mSet = Set(mId)
+            defn.insts.forall {
+              case _: nir.Inst.Label                                                                                         => true
+              case nir.Inst.Let(callResId, nir.Op.Call(callTy, nir.Val.Local(calleeId, _), args), unw) if calleeId.id == mId =>
+                !nextMentionsAny(unw, mSet) &&
+                  !args.exists(valMentionsAny(_, mSet)) &&
+                  (isBoxedPtrTy(callTy.ret) || callResultStaysBoxedPtrOrSafe(defn, callResId.id))
+              case nir.Inst.Let(_, op, unw) =>
+                !nextMentionsAny(unw, mSet) && !opMentionsAny(op, mSet)
+              case other =>
+                !instMentionsAny(other, mSet)
+            }
+          }
+          if (!methodPtrsValid) return false
+
+          val localConfinedFields = mutable.Set.empty[nir.Global.Member]
+          val allUsesOk = defn.insts.forall {
+            case _: nir.Inst.Label        => true
+            case nir.Inst.Let(_, op, unw) =>
+              if (unw != nir.Next.None && nextMentionsAny(unw, aliases)) false
+              else
+                op match {
+                  case nir.Op.Copy(nir.Val.Local(s, _)) if aliases.contains(s.id)                      => true
+                  case nir.Op.Conv(nir.Conv.Bitcast, _, nir.Val.Local(s, _)) if aliases.contains(s.id) => true
+                  case nir.Op.As(_, nir.Val.Local(s, _)) if aliases.contains(s.id)                     => true
+                  case nir.Op.Comp(nir.Comp.Ieq | nir.Comp.Ine, _, _, _) | _: nir.Op.Is                =>
+                    true
+                  case nir.Op.Method(nir.Val.Local(recv, _), mSig) if aliases.contains(recv.id) =>
+                    mSig == targetSig
+                  case nir.Op.Call(_, nir.Val.Local(mId, _), args)
+                      if verifiedMethodPtrs.contains(mId.id) &&
+                        args.nonEmpty && args.head.isInstanceOf[nir.Val.Local] &&
+                        aliases.contains(args.head.asInstanceOf[nir.Val.Local].id.id) &&
+                        !args.tail.exists(valMentionsAny(_, aliases)) =>
+                    true
+                  case nir.Op.Fieldstore(_, obj, fName, nir.Val.Local(vs, _))
+                      if allowFieldStoreAndCtors.isDefined &&
+                        aliases.contains(vs.id) && !valMentionsAny(obj, aliases) =>
+                    val isFinalNonAddrTaken =
+                      !fieldAddrTakenP5.contains(fName) && (meta.analysis.infos.get(fName) match {
+                        case Some(fld: Field) => fld.attrs.isFinal
+                        case _                => false
+                      })
+                    if (isFinalNonAddrTaken) {
+                      localConfinedFields += fName
+                      true
+                    } else false
+                  case nir.Op.Call(_, nir.Val.Global(callee, _), args) if allowFieldStoreAndCtors.isDefined && args.exists(valMentionsAny(_, aliases)) =>
+                    val (ownerCls, _, visitedCtors) = allowFieldStoreAndCtors.get
+                    callee match {
+                      case nir.Global.Member(cOwner, cSig)
+                          if cSig.isCtor && cOwner == ownerCls.name &&
+                            args.head.isInstanceOf[nir.Val.Local] &&
+                            aliases.contains(args.head.asInstanceOf[nir.Val.Local].id.id) &&
+                            !args.tail.exists(valMentionsAny(_, aliases)) =>
+                        defnsByGlobal
+                          .get(callee)
+                          .exists(ownerCtorDoesNotEscapeThis(_, ownerCls))
+                      case nir.Global.Member(_, cSig)
+                          if cSig.isCtor && !escapedCtorGlobals.contains(callee) &&
+                            !valMentionsAny(args.head, aliases) =>
+                        defnsByGlobal.get(callee).exists { calleeDefn =>
+                          calleeDefn.insts.headOption match {
+                            case Some(nir.Inst.Label(_, params)) =>
+                              args.zipWithIndex.tail.forall {
+                                case (nir.Val.Local(s, _), idx) if aliases.contains(s.id) =>
+                                  idx < params.length &&
+                                    !visitedCtors.contains((callee, idx)) &&
+                                    checkAliasDispatchAndUses(
+                                      calleeDefn,
+                                      params(idx).id.id,
+                                      targetSig,
+                                      Some((ownerCls, localConfinedFields, visitedCtors + ((callee, idx))))
+                                    )
+                                case (arg, _) => !valMentionsAny(arg, aliases)
+                              }
+                            case _ => false
+                          }
+                        }
+                      case _ => false
+                    }
+                  case _ =>
+                    !opMentionsAny(op, aliases)
+                }
+            case other =>
+              !instMentionsAny(other, aliases)
+          }
+          if (allUsesOk) {
+            allowFieldStoreAndCtors.foreach { case (_, confinedFields, _) => confinedFields ++= localConfinedFields }
+          }
+          allUsesOk
+        }
+
+        // First collect confined fields for dynamically dispatched candidates.
+        val candConfinedFields =
+          mutable.Map.empty[nir.Global, (nir.Sig, mutable.Set[nir.Global.Member])]
+        val allFieldsToAudit = mutable.Set.empty[nir.Global.Member]
+
+        candidates.foreach { d =>
+          val directCallsOk = !escapedCandGlobals.contains(d.name) &&
+            directCallsToCand
+              .getOrElse(d.name, mutable.ArrayBuffer.empty)
+              .forall {
+                case (caller, resId, callRetTy) =>
+                  isBoxedPtrTy(callRetTy) || callResultStaysBoxedPtrOrSafe(caller, resId)
+              }
+          if (directCallsOk) {
+            val sig = d.name.sig
+            val hasDyn = sig.isMethod && dynProxySigs.contains(sig.toProxy)
+            val hasVirtual = sig.isMethod && methodSigsInvoked.contains(sig)
+            if (!hasDyn && !hasVirtual) {
+              nonEscapingBoxedPtrRet += d.name
+            } else if (!hasDyn) {
+              meta.analysis.infos.get(d.name.owner) match {
+                case Some(ownerCls: Class)
+                    if ownerCls.subclasses.isEmpty &&
+                      !ownerCls.hasRuntimeSubclasses &&
+                      !ownerCls.isModule &&
+                      ownerCls.name != nir.Rt.Object.name &&
+                      !cloneable.contains(ownerCls.name) &&
+                      !ownerEscapedGlobal.contains(ownerCls.name) =>
+                  val creations = ownerCreations.getOrElse(ownerCls.name, mutable.ArrayBuffer.empty)
+                  val cFields = mutable.Set.empty[nir.Global.Member]
+                  if (creations.nonEmpty && creations.forall {
+                        case (creatorDefn, instId) =>
+                          checkAliasDispatchAndUses(
+                            creatorDefn,
+                            instId,
+                            sig,
+                            Some((ownerCls, cFields, Set.empty))
+                          )
+                      }) {
+                    candConfinedFields(d.name) = (sig, cFields)
+                    allFieldsToAudit ++= cFields
+                  }
+                case _ => ()
+              }
+            }
+          }
+        }
+
+        if (allFieldsToAudit.nonEmpty) {
+          val fieldLoads =
+            mutable.Map.empty[nir.Global.Member, mutable.ArrayBuffer[(nir.Defn.Define, Long)]]
+          meta.analysis.defns.foreach {
+            case d: nir.Defn.Define if !d.attrs.isExtern && d.insts.nonEmpty =>
+              d.insts.foreach {
+                case nir.Inst.Let(id, nir.Op.Fieldload(_, _, fname), _) if allFieldsToAudit.contains(fname) =>
+                  fieldLoads.getOrElseUpdate(fname, mutable.ArrayBuffer.empty) += ((d, id.id))
+                case _ => ()
+              }
+            case _ => ()
+          }
+          val fieldSigOkCache = mutable.Map.empty[(nir.Global.Member, nir.Sig), Boolean]
+          candConfinedFields.foreach {
+            case (dName, (sig, cFields)) =>
+              val allFieldsSafe = cFields.forall { fName =>
+                fieldSigOkCache.getOrElseUpdate(
+                  (fName, sig),
+                  fieldLoads
+                    .getOrElse(fName, mutable.ArrayBuffer.empty)
+                    .forall {
+                      case (loadDefn, loadId) =>
+                        checkAliasDispatchAndUses(loadDefn, loadId, sig, allowFieldStoreAndCtors = None)
+                    }
+                )
+              }
+              if (allFieldsSafe) {
+                nonEscapingBoxedPtrRet += dName
+              }
+          }
+        }
+      }
+    }
+
     new HelixLoweringAnalysis(
       nonHeapClasses = nonHeap.toSet,
       mayBeNonHeapTypes = mayBeNonHeap.toSet,
@@ -855,7 +2143,9 @@ private[scalanative] object HelixLoweringAnalysis {
       safepointFreeMethods = safepointFree.toSet,
       readOnlySafepointFreeMethods = readOnlySafepointFree.toSet,
       freshSatbFreeReturnMethods = freshSatbRet.toSet,
-      freshYoungReturnMethods = freshYoungRet.toSet
+      freshYoungReturnMethods = freshYoungRet.toSet,
+      definitelyNonNullFields = nonNullFields.toSet,
+      nonEscapingBoxedPtrRetMethods = nonEscapingBoxedPtrRet.toSet
     )
   }
 }
