@@ -1420,7 +1420,8 @@ static NOINLINE void test_virtual_thread_support(void) {
     suspendedStacksRtti = &rSusp;
 #endif
     memset(suspendedStacksRtti, 0, sizeof(Rtti));
-    suspendedStacksRtti->rt.flags = RTTI_FLAG_HAS_OBJECT_TRACER;
+    suspendedStacksRtti->rt.flags =
+        RTTI_FLAG_HAS_OBJECT_TRACER | RTTI_FLAG_SINGLE_HANDLE_TRACER;
     suspendedStacksRtti->size = (int32_t)sizeof(MockSuspendedStacks);
     suspendedStacksRtti->refFieldOffsets = suspendedStacksRefOffsets;
 
@@ -2286,12 +2287,7 @@ static NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     HelixLocalStack_Flush(&ls);
     assert(ls.cur == NULL && ls.emptyCache == NULL);
     assert(HelixWorkQueue_IsEmpty(&q));
-    // Clean up freeList chunks allocated in `q`
-    while (q.freeList != NULL) {
-        HelixWorkChunk *c = q.freeList;
-        q.freeList = c->next;
-        free(c);
-    }
+    HelixWorkQueue_Destroy(&q);
 
     // 1b. Single-item pushes must share the open chunk instead of allocating
     //     one 256-entry chunk per item:
@@ -2322,11 +2318,7 @@ static NOINLINE void test_pr5792_alignment_workstack_and_recoverable_oom(void) {
     assert(!HelixWorkQueue_IsEmpty(&q1));
     HelixWorkQueue_Clear(&q1);
     assert(HelixWorkQueue_IsEmpty(&q1));
-    while (q1.freeList != NULL) {
-        HelixWorkChunk *c = q1.freeList;
-        q1.freeList = c->next;
-        free(c);
-    }
+    HelixWorkQueue_Destroy(&q1);
 
     // 2. Verify recoverable OutOfMemoryError on oversized allocation, emergency
     //    reserve refill on next collection, array size_t overflow, and fallback
@@ -7220,6 +7212,7 @@ static void test_power_of_2_work_chunks_and_medium_tlab_bypass(void) {
     }
     HelixLocalStack_Flush(&ls);
     HelixWorkQueue_Clear(&wq);
+    HelixWorkQueue_Destroy(&wq);
     uintptr_t expectedXor = 0;
     for (uintptr_t i = 1; i <= HELIX_WORK_CHUNK_SIZE; i++) {
         expectedXor ^= (i * 8U);
@@ -14370,11 +14363,7 @@ test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices(void) {
         assert(HelixWorkQueue_IsEmpty(&shared));
         HelixChunkDequePool_ResetAll(clPool, &shared);
         HelixWorkQueue_Clear(&shared);
-        while (shared.freeList != NULL) {
-            HelixWorkChunk *c = shared.freeList;
-            shared.freeList = c->next;
-            free(c);
-        }
+        HelixWorkQueue_Destroy(&shared);
         HelixChunkDequePool_Destroy(clPool);
         free(seen);
     }
@@ -16068,34 +16057,40 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
 
         // 8a. 200 short-lived VT suspend/resume cycles must compact locally in
         //     `currentMutatorThread->specialBuf` without inflating
-        //     `helixHeap.specialObjectCount`; real Scala Native
-        //     `SuspendedStacks` (`refFieldOffsets = {-1, -1}`, size >=
-        //     header + ptr) MUST be accepted, while zero-field and
-        //     multi-conservative-raw-field tracer RTTIs MUST be rejected.
+        //     `helixHeap.specialObjectCount`; only non-array/non-interface
+        //     classes explicitly flagged `RTTI_FLAG_HAS_OBJECT_TRACER |
+        //     RTTI_FLAG_SINGLE_HANDLE_TRACER` with size >= header + ptr MUST be
+        //     accepted, rejecting generic `RTTI_FLAG_HAS_OBJECT_TRACER` (even
+        //     with empty section 2), undersized, array, and interface RTTIs.
         {
             static int32_t emptyTracerOffsets[] = {LAST_FIELD_OFFSET,
                                                    LAST_FIELD_OFFSET};
-            Rtti emptyTracerRtti;
-            memset(&emptyTracerRtti, 0, sizeof(emptyTracerRtti));
-            emptyTracerRtti.rt.flags = RTTI_FLAG_HAS_OBJECT_TRACER;
-            emptyTracerRtti.size = (int32_t)sizeof(ObjectHeader);
-            emptyTracerRtti.refFieldOffsets = emptyTracerOffsets;
-            assert(!HelixObject_IsCacheableTracerOwner(&emptyTracerRtti));
-
-            Rtti realSuspendedRtti = emptyTracerRtti;
-            realSuspendedRtti.size =
+            Rtti genericTracerRtti;
+            memset(&genericTracerRtti, 0, sizeof(genericTracerRtti));
+            genericTracerRtti.rt.flags = RTTI_FLAG_HAS_OBJECT_TRACER;
+            genericTracerRtti.size =
                 (int32_t)(offsetof(Object, fields) + sizeof(void *));
+            genericTracerRtti.refFieldOffsets = emptyTracerOffsets;
+            assert(!HelixObject_IsCacheableTracerOwner(&genericTracerRtti));
+
+            Rtti tinySingleHandleRtti = genericTracerRtti;
+            tinySingleHandleRtti.rt.flags =
+                RTTI_FLAG_HAS_OBJECT_TRACER | RTTI_FLAG_SINGLE_HANDLE_TRACER;
+            tinySingleHandleRtti.size = (int32_t)sizeof(ObjectHeader);
+            assert(!HelixObject_IsCacheableTracerOwner(&tinySingleHandleRtti));
+
+            Rtti realSuspendedRtti = genericTracerRtti;
+            realSuspendedRtti.rt.flags =
+                RTTI_FLAG_HAS_OBJECT_TRACER | RTTI_FLAG_SINGLE_HANDLE_TRACER;
             assert(HelixObject_IsCacheableTracerOwner(&realSuspendedRtti));
 
-            static int32_t multiRawTracerOffsets[] = {
-                LAST_FIELD_OFFSET, (int32_t)offsetof(Object, fields),
-                (int32_t)(offsetof(Object, fields) + sizeof(void *)),
-                LAST_FIELD_OFFSET};
-            Rtti multiRawRtti = realSuspendedRtti;
-            multiRawRtti.size =
-                (int32_t)(offsetof(Object, fields) + 2U * sizeof(void *));
-            multiRawRtti.refFieldOffsets = multiRawTracerOffsets;
-            assert(!HelixObject_IsCacheableTracerOwner(&multiRawRtti));
+            Rtti arrayBitCollisionRtti = realSuspendedRtti;
+            arrayBitCollisionRtti.rt.flags |= RTTI_FLAG_IS_ARRAY;
+            assert(!HelixObject_IsCacheableTracerOwner(&arrayBitCollisionRtti));
+
+            Rtti ifaceBitCollisionRtti = realSuspendedRtti;
+            ifaceBitCollisionRtti.rt.flags |= RTTI_FLAG_IS_INTERFACE;
+            assert(!HelixObject_IsCacheableTracerOwner(&ifaceBitCollisionRtti));
 
             assert(HelixObject_IsCacheableTracerOwner(suspendedStacksRtti));
         }
@@ -17563,6 +17558,45 @@ static void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void) {
         // MUST pass without false positive.
         badMasked = 0U;
         assert(w2b2RunCheckmarkWithStaleStackWordSTW(maskedStack, &badMasked));
+
+        // A5 + B3: Explicit Zone arena tagging (`scalanative_GC_add_zone_roots`
+        // vs `scalanative_GC_add_roots`, replacing the legacy 4096B heuristic):
+        //   - A5: A >= 4 KiB exact custom root (`scalanative_GC_add_roots`)
+        //         MUST still be scanned at Final-Mark t=1 and catch
+        //         `maskedStack` with cleared `liveBitmap`.
+        //   - B3: A small (< 4 KiB) explicit Zone arena
+        //         (`scalanative_GC_add_zone_roots`) holding `maskedStack` only
+        //         at Final-Mark t=1 (absent from t=0 snapshot) MUST be skipped
+        //         by `HelixRoots_ScanExactRootsSTW` with zero false positive.
+        {
+            static uintptr_t
+                largeExactRoot[2048]; // 8 KiB (32-bit) / 16 KiB (64-bit)
+            memset(largeExactRoot, 0, sizeof(largeExactRoot));
+            largeExactRoot[512] = maskedStack ^ W2B2_PTR_MASK;
+            scalanative_GC_add_roots(
+                largeExactRoot, largeExactRoot + (sizeof(largeExactRoot) /
+                                                  sizeof(largeExactRoot[0])));
+            badMasked = 0U;
+            assert(!w2b2RunCheckmarkSTW(&badMasked));
+            assert(badMasked == maskedStack);
+            largeExactRoot[512] = 0U;
+            scalanative_GC_remove_roots(
+                largeExactRoot, largeExactRoot + (sizeof(largeExactRoot) /
+                                                  sizeof(largeExactRoot[0])));
+
+            static uintptr_t smallZoneRoot[16]; // 128 B (< 4 KiB)
+            memset(smallZoneRoot, 0, sizeof(smallZoneRoot));
+            smallZoneRoot[0] = maskedStack ^ W2B2_PTR_MASK;
+            scalanative_GC_add_zone_roots(
+                smallZoneRoot, smallZoneRoot + (sizeof(smallZoneRoot) /
+                                                sizeof(smallZoneRoot[0])));
+            badMasked = 0U;
+            assert(w2b2RunCheckmarkSTW(&badMasked));
+            smallZoneRoot[0] = 0U;
+            scalanative_GC_remove_roots(
+                smallZoneRoot, smallZoneRoot + (sizeof(smallZoneRoot) /
+                                                sizeof(smallZoneRoot[0])));
+        }
 
         w2b2RestoreTamsAndLiveBit(maskedStack, savedTams, hadBit);
         quiesceBgGcEnd();
@@ -20168,6 +20202,630 @@ test_wave32_micro_regions_16k_32k_and_odd_rset_cards(void) {
            "32KiB regions + Verify/Checkmark OK)\n");
 }
 
+// =============================================================================
+// Test 68: Boxed Interior Pointers (section-2 raw Ptr fields) keep Young,
+//          Medium 4x Super-Region, and Multi-Region Humongous arrays alive
+//          across Young GC, Concurrent Old Mark + Old Group Evac, and Full STW,
+//          without permanently pinning BoxedPtr's own region and pruning
+//          cleanly once unreachable.
+// =============================================================================
+typedef struct TestBoxedPtr {
+    ObjectHeader header;
+    void *rawPtr;
+} TestBoxedPtr;
+
+static int32_t testBoxedPtrOffsets[] = {
+    LAST_FIELD_OFFSET,
+    (int32_t)offsetof(TestBoxedPtr, rawPtr),
+    LAST_FIELD_OFFSET,
+};
+
+typedef struct Test68RootHolder {
+    ObjectHeader header;
+    HelixRef_t ptrArray;
+} Test68RootHolder;
+
+static int32_t test68HolderOffsets[] = {
+    (int32_t)offsetof(Test68RootHolder, ptrArray),
+    LAST_FIELD_OFFSET,
+    LAST_FIELD_OFFSET,
+};
+
+static const size_t test68Sizes[8] = {
+    256U,         2048U,        16384U,        65536U,
+    160U * 1024U, 600U * 1024U, 1024U * 1024U, 2048U,
+};
+
+static size_t test68OffsetFor(size_t idx, size_t sz) {
+    switch (idx) {
+    case 0U:
+        return 0U; // start byte (256B Young)
+    case 1U:
+        return sz / 2U; // middle byte (2 KiB Young)
+    case 2U:
+        return sz - 1U; // last byte (16 KiB Young)
+    case 3U:
+        return (sz * 5U) / 8U; // 64 KiB (InteriorPointerTest failure case!)
+    case 4U:
+        return sz - 1U; // last byte of 160 KiB Medium 4x Super-Region
+    case 5U:
+        return sz / 2U; // middle of 600 KiB multi-region Humongous
+    case 6U:
+        return sz - 1U; // last byte of 1 MiB multi-region Humongous
+    default:
+        return sz - 17U; // near tail of 2 KiB Young
+    }
+}
+
+static NOINLINE void test68PopulateBoxedPtrs(Test68RootHolder *holder,
+                                             Rtti *boxedPtrRtti) {
+    ArrayHeader *ptrs = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 8U, sizeof(HelixRef_t));
+    assert(ptrs != NULL);
+    HelixSlot_Store(&holder->ptrArray, false, (uintptr_t)ptrs,
+                    memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&holder->ptrArray,
+                                sizeof(HelixRef_t));
+
+    HelixRef_t *slots = (HelixRef_t *)(ptrs + 1);
+    for (size_t i = 0U; i < 8U; i++) {
+        size_t sz = test68Sizes[i];
+        ArrayHeader *bytes =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, sz, 1U);
+        assert(bytes != NULL);
+        uint8_t *data = (uint8_t *)(bytes + 1);
+        uint8_t fill = (uint8_t)(0x40U + i);
+        memset(data, fill, sz);
+
+        TestBoxedPtr *bp = (TestBoxedPtr *)scalanative_GC_alloc(
+            boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(bp != NULL);
+        // BoxedPtr must NOT permanently pin its own region.
+        uint32_t bpRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)bp);
+        assert(
+            atomic_load_explicit(&helixHeap.regions[bpRIdx].permanentPinCount,
+                                 memory_order_relaxed) == 0U);
+        size_t off = test68OffsetFor(i, sz);
+        bp->rawPtr = (void *)(data + off);
+        HelixSlot_Store(&slots[i], false, (uintptr_t)bp, memory_order_release);
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[i],
+                                    sizeof(HelixRef_t));
+    }
+    // Scrub local stack frame before returning so ZERO stack roots point into
+    // any ByteArray!
+    volatile uintptr_t scrub[8] = {0};
+    (void)scrub[0];
+}
+
+static NOINLINE void test68VerifyPtrs(void **rootSlot) {
+    Test68RootHolder *holder = (Test68RootHolder *)(*rootSlot);
+    assert(holder != NULL);
+    ArrayHeader *ptrs = (ArrayHeader *)HelixSlot_Load(&holder->ptrArray, false,
+                                                      memory_order_acquire);
+    assert(ptrs != NULL && ptrs->length == 8);
+    HelixRef_t *slots = (HelixRef_t *)(ptrs + 1);
+    for (size_t i = 0U; i < 8U; i++) {
+        TestBoxedPtr *bp = (TestBoxedPtr *)HelixSlot_Load(&slots[i], false,
+                                                          memory_order_acquire);
+        assert(bp != NULL);
+        const uint8_t *p = (const uint8_t *)bp->rawPtr;
+        assert(p != NULL);
+        size_t sz = test68Sizes[i];
+        size_t off = test68OffsetFor(i, sz);
+        const uint8_t *base = p - off;
+        uint8_t expected = (uint8_t)(0x40U + i);
+        // Verify full array [0..sz) through interior pointer `p - off`.
+        assert(base[0] == expected);
+        assert(base[sz / 2U] == expected);
+        assert(base[off] == expected);
+        assert(base[sz - 1U] == expected);
+        size_t step = sz > 4096U ? (sz / 64U) : 1U;
+        for (size_t j = 0U; j < sz; j += step) {
+            assert(base[j] == expected);
+        }
+    }
+}
+
+static NOINLINE void test68OverwriteNoise(void) {
+    for (int n = 0; n < 32; n++) {
+        size_t sz = (n % 4 == 0) ? 65536U : 4096U;
+        ArrayHeader *junk =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, sz, 1U);
+        assert(junk != NULL);
+        memset(junk + 1, 0xAA, sz);
+    }
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static void *test68NoiseThreadFn(void *arg) {
+    (void)arg;
+    test68OverwriteNoise();
+    return NULL;
+}
+
+typedef struct Test68MtArg {
+    Rtti *boxedPtrRtti;
+    void **holderSlot;
+    int tid;
+} Test68MtArg;
+
+static void *test68MtAllocThreadFn(void *arg) {
+    Test68MtArg *a = (Test68MtArg *)arg;
+    for (int k = 0; k < 4; k++) {
+        size_t sz = (k == 0)   ? 512U
+                    : (k == 1) ? 4096U
+                    : (k == 2) ? 65536U
+                               : 16384U;
+        ArrayHeader *bytes =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, sz, 1U);
+        assert(bytes != NULL);
+        uint8_t fill = (uint8_t)(0x70U + a->tid * 4 + k);
+        memset(bytes + 1, fill, sz);
+        TestBoxedPtr *bp = (TestBoxedPtr *)scalanative_GC_alloc(
+            a->boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(bp != NULL);
+        bp->rawPtr = (void *)((uint8_t *)(bytes + 1) + (sz - 1U));
+        // Reload holder & ptrArray AFTER every allocation safepoint and run
+        // LVB + SATB + card mark so concurrent Young/Old evacuation cannot
+        // leave a stale From-Space array pointer in `slots`.
+        Test68RootHolder *h = (Test68RootHolder *)(*a->holderSlot);
+        assert(h != NULL);
+        ArrayHeader *arr = (ArrayHeader *)HelixSlot_Load(&h->ptrArray, false,
+                                                         memory_order_acquire);
+        arr =
+            (ArrayHeader *)scalanative_GC_helix_load_barrier(arr, &h->ptrArray);
+        assert(arr != NULL);
+        HelixRef_t *slots = (HelixRef_t *)(arr + 1);
+        int slotIdx = a->tid * 4 + k;
+        assert(slotIdx >= 0 && slotIdx < arr->length);
+        scalanative_GC_helix_satb_barrier(&slots[slotIdx]);
+        HelixSlot_Store(&slots[slotIdx], false, (uintptr_t)bp,
+                        memory_order_release);
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[slotIdx],
+                                    sizeof(HelixRef_t));
+    }
+    return NULL;
+}
+
+static NOINLINE void test68RunOverwriteInNewThread(void) {
+    pthread_t th;
+    int createRc =
+        scalanative_GC_pthread_create(&th, NULL, test68NoiseThreadFn, NULL);
+    assert(createRc == 0);
+    (void)createRc;
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    int joinRc = pthread_join(th, NULL);
+    assert(joinRc == 0);
+    (void)joinRc;
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+}
+#else
+static NOINLINE void test68RunOverwriteInNewThread(void) {
+    test68OverwriteNoise();
+}
+#endif
+
+static NOINLINE void test68AttachYoungToOldBoxedPtr(void **oldBpRootSlot) {
+    // `oldBp` is already promoted into Old Gen (`specialOldPrefix`): point it
+    // at a freshly allocated Young array's last byte (zero stack roots left).
+    ArrayHeader *freshYoung =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 8192U, 1U);
+    assert(freshYoung != NULL);
+    uint32_t yRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)freshYoung);
+    HelixRegionState ySt = (HelixRegionState)atomic_load_explicit(
+        &helixHeap.regions[yRIdx].state, memory_order_acquire);
+    assert(ySt == HELIX_REGION_YOUNG || ySt == HELIX_REGION_YOUNG_SURVIVOR);
+    memset(freshYoung + 1, 0x5CU, 8192U);
+    TestBoxedPtr *oldBp = (TestBoxedPtr *)(*oldBpRootSlot);
+    assert(oldBp != NULL);
+    atomic_store_explicit((_Atomic(uintptr_t) *)&oldBp->rawPtr,
+                          (uintptr_t)((uint8_t *)(freshYoung + 1) + 8191U),
+                          memory_order_release);
+    HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&oldBp->rawPtr,
+                                sizeof(uintptr_t));
+    volatile uintptr_t scrub[8] = {0};
+    (void)scrub[0];
+}
+
+static NOINLINE void test68RunAllScenarios(Rtti *boxedPtrRtti, Rtti *holderRtti,
+                                           void **rootSlot, void **oldBpSlot,
+                                           void **mtHolderSlot) {
+    Test68RootHolder *holder = (Test68RootHolder *)scalanative_GC_alloc(
+        holderRtti, sizeof(Test68RootHolder));
+    assert(holder != NULL);
+    *rootSlot = (void *)holder;
+    test68PopulateBoxedPtrs(holder, boxedPtrRtti);
+    holder = NULL;
+
+    // 1. After 1 Young GC + new-thread overwrite noise:
+    HelixCollector_CollectYoung(&helixHeap, true);
+    test68RunOverwriteInNewThread();
+    test68VerifyPtrs(rootSlot);
+
+    // 2. After 5 total Young GCs + new-thread overwrite noise each round:
+    for (int r = 0; r < 4; r++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test68RunOverwriteInNewThread();
+    }
+    test68VerifyPtrs(rootSlot);
+
+    // 3. Concurrent Old Mark + Old Group Evac + Full STW:
+    HelixCollector_CollectOld(&helixHeap, true);
+    test68RunOverwriteInNewThread();
+    test68VerifyPtrs(rootSlot);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    test68VerifyPtrs(rootSlot);
+
+    // 4. Old-Gen BoxedPtr (`specialOldPrefix`) pointing into a brand-new Young
+    //    array's last byte:
+    TestBoxedPtr *oldBp = (TestBoxedPtr *)scalanative_GC_alloc(
+        boxedPtrRtti, sizeof(TestBoxedPtr));
+    assert(oldBp != NULL);
+    oldBp->rawPtr = NULL;
+    *oldBpSlot = (void *)oldBp;
+    oldBp = NULL;
+    for (int p = 0; p < 6; p++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    {
+        uint32_t rOld =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)(*oldBpSlot));
+        assert((HelixRegionState)atomic_load_explicit(
+                   &helixHeap.regions[rOld].state, memory_order_acquire) ==
+               HELIX_REGION_OLD);
+    }
+    test68AttachYoungToOldBoxedPtr(oldBpSlot);
+    for (int r = 0; r < 3; r++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test68RunOverwriteInNewThread();
+    }
+    {
+        TestBoxedPtr *bp = (TestBoxedPtr *)(*oldBpSlot);
+        const uint8_t *lastByte = (const uint8_t *)bp->rawPtr;
+        assert(lastByte != NULL);
+        const uint8_t *base = lastByte - 8191U;
+        assert(base[0] == 0x5CU && base[4096] == 0x5CU && base[8191] == 0x5CU);
+    }
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 5. Multi-threaded concurrent BoxedPtr + array allocation (short-lived
+    //    threads exiting via pthread_join, verifying HelixMutatorThread_Delete
+    //    flushes L1 specialBuf):
+    {
+        Test68RootHolder *mtHolder = (Test68RootHolder *)scalanative_GC_alloc(
+            holderRtti, sizeof(Test68RootHolder));
+        assert(mtHolder != NULL);
+        ArrayHeader *mtArr = (ArrayHeader *)scalanative_GC_alloc_array(
+            objArrayRtti, 16U, sizeof(HelixRef_t));
+        assert(mtArr != NULL);
+        HelixSlot_Store(&mtHolder->ptrArray, false, (uintptr_t)mtArr,
+                        memory_order_release);
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&mtHolder->ptrArray,
+                                    sizeof(HelixRef_t));
+        *mtHolderSlot = (void *)mtHolder;
+
+        pthread_t threads[4];
+        Test68MtArg args[4];
+        for (int t = 0; t < 4; t++) {
+            args[t].boxedPtrRtti = boxedPtrRtti;
+            args[t].holderSlot = mtHolderSlot;
+            args[t].tid = t;
+            int createRc = scalanative_GC_pthread_create(
+                &threads[t], NULL, test68MtAllocThreadFn, &args[t]);
+            assert(createRc == 0);
+            (void)createRc;
+        }
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        for (int t = 0; t < 4; t++) {
+            int joinRc = pthread_join(threads[t], NULL);
+            assert(joinRc == 0);
+            (void)joinRc;
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+        for (int r = 0; r < 3; r++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+            test68RunOverwriteInNewThread();
+        }
+        HelixCollector_CollectOld(&helixHeap, true);
+        Test68RootHolder *hCheck = (Test68RootHolder *)(*mtHolderSlot);
+        ArrayHeader *aCheck = (ArrayHeader *)HelixSlot_Load(
+            &hCheck->ptrArray, false, memory_order_acquire);
+        HelixRef_t *sCheck = (HelixRef_t *)(aCheck + 1);
+        for (int t = 0; t < 4; t++) {
+            for (int k = 0; k < 4; k++) {
+                size_t sz = (k == 0)   ? 512U
+                            : (k == 1) ? 4096U
+                            : (k == 2) ? 65536U
+                                       : 16384U;
+                TestBoxedPtr *bp = (TestBoxedPtr *)HelixSlot_Load(
+                    &sCheck[t * 4 + k], false, memory_order_acquire);
+                assert(bp != NULL && bp->rawPtr != NULL);
+                const uint8_t *base = (const uint8_t *)bp->rawPtr - (sz - 1U);
+                uint8_t fill = (uint8_t)(0x70U + t * 4 + k);
+                assert(base[0] == fill && base[sz / 2U] == fill &&
+                       base[sz - 1U] == fill);
+            }
+        }
+    }
+#else
+    (void)mtHolderSlot;
+#endif
+}
+
+static NOINLINE void test68AllocOffHeapPtrs(Rtti *boxedPtrRtti) {
+    static uint8_t offHeapBuf[64];
+    for (int i = 0; i < 200; i++) {
+        TestBoxedPtr *offBp =
+            (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+                boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(offBp != NULL);
+        offBp->rawPtr = &offHeapBuf[i & 63];
+    }
+}
+
+static NOINLINE void test68AllocTransientOldTargetPtrs(Rtti *boxedPtrRtti,
+                                                       uint8_t *oldBytes) {
+    for (int i = 0; i < 200; i++) {
+        TestBoxedPtr *oldBp =
+            (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+                boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(oldBp != NULL);
+        oldBp->rawPtr = oldBytes + ((i == 199) ? 4095U : (size_t)(i & 255));
+        scalanative_GC_helix_register_raw_ptr_owner(oldBp);
+    }
+}
+
+static NOINLINE void test68SetupLiveOldTargetPtr(Rtti *boxedPtrRtti,
+                                                 void **rootSlot,
+                                                 uint8_t *oldBytes,
+                                                 size_t offset) {
+    TestBoxedPtr *bp = (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+        boxedPtrRtti, sizeof(TestBoxedPtr));
+    assert(bp != NULL);
+    bp->rawPtr = oldBytes + offset;
+    scalanative_GC_helix_register_raw_ptr_owner(bp);
+    *rootSlot = bp;
+}
+
+static NOINLINE void test68SetupUnescapedYoungPtr(Rtti *boxedPtrRtti,
+                                                  void **rootSlot) {
+    ArrayHeader *yArr =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+    assert(yArr != NULL);
+    memset(yArr + 1, 0xC3, 4096U);
+    TestBoxedPtr *uBp = (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+        boxedPtrRtti, sizeof(TestBoxedPtr));
+    assert(uBp != NULL);
+    uBp->rawPtr = (uint8_t *)(yArr + 1) + 4095U;
+    // Deliberately do NOT call register_raw_ptr_owner!
+    *rootSlot = uBp;
+}
+
+static NOINLINE uint32_t test68AllocTransientInHeapPtrs(Rtti *boxedPtrRtti) {
+    ArrayHeader *transientArr =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+    assert(transientArr != NULL);
+    uint32_t arrRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)transientArr);
+    for (int i = 0; i < 200; i++) {
+        TestBoxedPtr *inBp =
+            (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+                boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(inBp != NULL);
+        uint32_t bpRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)inBp);
+        assert(bpRIdx != arrRIdx);
+        inBp->rawPtr = (void *)((uint8_t *)(transientArr + 1) + i);
+        scalanative_GC_helix_register_raw_ptr_owner(inBp);
+    }
+    return arrRIdx;
+}
+
+static void
+test_boxed_interior_pointers_keep_young_medium_humongous_alive(void) {
+    printf(
+        "[Test 68] Boxed Interior Pointers (section-2 raw Ptr fields) across "
+        "Young, Old Group Evac & Full STW...\n");
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *boxedPtrRtti = (Rtti *)(__scalanative_class_base + 0x1E00);
+    Rtti *holderRtti = (Rtti *)(__scalanative_class_base + 0x1F00);
+#else
+    static Rtti boxedPtrRttiStorage;
+    static Rtti holderRttiStorage;
+    Rtti *boxedPtrRtti = &boxedPtrRttiStorage;
+    Rtti *holderRtti = &holderRttiStorage;
+#endif
+    memset(boxedPtrRtti, 0, sizeof(Rtti));
+    boxedPtrRtti->rt.flags = RTTI_FLAG_HAS_CONSERVATIVE_FIELDS;
+    boxedPtrRtti->size = (int32_t)sizeof(TestBoxedPtr);
+    boxedPtrRtti->refFieldOffsets = testBoxedPtrOffsets;
+
+    memset(holderRtti, 0, sizeof(Rtti));
+    holderRtti->rt.flags = 0;
+    holderRtti->size = (int32_t)sizeof(Test68RootHolder);
+    holderRtti->refFieldOffsets = test68HolderOffsets;
+
+    assert(HelixObject_HasRawPtrFields(boxedPtrRtti));
+    assert(HelixObject_HasConservativeFields(boxedPtrRtti));
+    assert(HelixObject_IsSpecialTracked(boxedPtrRtti));
+    assert(!HelixObject_IsPointerFree(boxedPtrRtti));
+    assert(!HelixObject_IsIntrinsicPinned(boxedPtrRtti));
+    assert(!HelixObject_IsCacheableTracerOwner(boxedPtrRtti));
+
+    // Verify section-2 fallback detection even without bit 9 set:
+    Rtti noFlagRawRtti;
+    memset(&noFlagRawRtti, 0, sizeof(Rtti));
+    noFlagRawRtti.size = (int32_t)sizeof(TestBoxedPtr);
+    noFlagRawRtti.refFieldOffsets = testBoxedPtrOffsets;
+    assert(HelixObject_HasRawPtrFields(&noFlagRawRtti));
+    assert(HelixObject_IsSpecialTracked(&noFlagRawRtti));
+    assert(!HelixObject_IsPointerFree(&noFlagRawRtti));
+
+    static void *test68RootSlot = NULL;
+    static void *test68OldBpSlot = NULL;
+    static void *test68MtHolderSlot = NULL;
+    test68RootSlot = NULL;
+    test68OldBpSlot = NULL;
+    test68MtHolderSlot = NULL;
+    HelixHeap_AddCustomRoots(&helixHeap, &test68RootSlot, &test68RootSlot + 1);
+    HelixHeap_AddCustomRoots(&helixHeap, &test68OldBpSlot,
+                             &test68OldBpSlot + 1);
+    HelixHeap_AddCustomRoots(&helixHeap, &test68MtHolderSlot,
+                             &test68MtHolderSlot + 1);
+
+    size_t specialsBefore = helixHeap.specialObjectCount;
+    test68RunAllScenarios(boxedPtrRtti, holderRtti, &test68RootSlot,
+                          &test68OldBpSlot, &test68MtHolderSlot);
+
+    // 6. Drop all roots, scrub caller stack below frame, and run Full STW GC:
+    //    every dead BoxedPtr must be pruned cleanly from specialObjects with
+    //    zero leaks.
+    test68RootSlot = NULL;
+    test68OldBpSlot = NULL;
+    test68MtHolderSlot = NULL;
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test68RootSlot,
+                                &test68RootSlot + 1);
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test68OldBpSlot,
+                                &test68OldBpSlot + 1);
+    HelixHeap_RemoveCustomRoots(&helixHeap, &test68MtHolderSlot,
+                                &test68MtHolderSlot + 1);
+    test61ScrubStack();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(helixHeap.specialObjectCount <= specialsBefore);
+
+    // 7. Dedicated non-mixing Young `activeRawPtrRegionId` + off-heap filter:
+    //    (a) 200 off-heap `BoxedPtr`s allocated via
+    //        `scalanative_GC_helix_alloc_raw_ptr_box` add ZERO specialObjects;
+    //    (b) 200 dead transient in-heap `BoxedPtr`s sit in
+    //        `activeRawPtrRegionId` (disjoint from the `ByteArray` Young
+    //        region), so 1 Young GC prunes ALL 200 dead BoxedPtrs without
+    //        self-pinning `activeRawPtrRegionId`, and Young GC #2 reclaims the
+    //        unpinned `ByteArray` region!
+    {
+        size_t specStart = helixHeap.specialObjectCount;
+        test68AllocOffHeapPtrs(boxedPtrRtti);
+        HelixHeap_FlushAllMutatorSpecialBufsSTW(&helixHeap);
+        assert(helixHeap.specialObjectCount == specStart);
+
+        uint32_t arrRIdx = test68AllocTransientInHeapPtrs(boxedPtrRtti);
+        test61ScrubStack();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        // Active raw-ptr region was NOT self-pinned, so ALL 200 dead transient
+        // BoxedPtrs pruned in 1 Young GC!
+        assert(helixHeap.specialObjectCount <= specStart);
+        // Second Young GC sees 0 dead BoxedPtrs and reclaims `arrRIdx` cleanly.
+        HelixCollector_CollectYoung(&helixHeap, true);
+        assert(atomic_load_explicit(&helixHeap.regions[arrRIdx].state,
+                                    memory_order_acquire) !=
+               HELIX_REGION_YOUNG);
+
+        // (c) 200 transient `BoxedPtr`s targeting an `OLD` `ByteArray` while
+        //     `!oldGcActive` add ZERO `specialObjects` (eliminating `UTF_8` /
+        //     `FdPollingSocket.scratchBuffer` STW flooding), while a surviving
+        //     `BoxedPtr` targeting that `OLD` `ByteArray` registers on Young
+        //     evacuation / OldMark and keeps the `OLD` array pinned & intact
+        //     across Old Group Evacuation!
+        static void *test68OldArrSlot = NULL;
+        static void *test68LiveOldPtrSlot = NULL;
+        test68OldArrSlot = NULL;
+        test68LiveOldPtrSlot = NULL;
+        HelixHeap_AddCustomRoots(&helixHeap, &test68OldArrSlot,
+                                 &test68OldArrSlot + 1);
+        HelixHeap_AddCustomRoots(&helixHeap, &test68LiveOldPtrSlot,
+                                 &test68LiveOldPtrSlot + 1);
+        ArrayHeader *oldArr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+        assert(oldArr != NULL);
+        memset(oldArr + 1, 0x5A, 4096U);
+        test68OldArrSlot = oldArr;
+        for (int g = 0; g < 4; g++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+        }
+        oldArr = (ArrayHeader *)test68OldArrSlot;
+        uint32_t oldArrRIdx =
+            HelixHeap_RegionIndex(&helixHeap, (uintptr_t)oldArr);
+        assert(atomic_load_explicit(&helixHeap.regions[oldArrRIdx].state,
+                                    memory_order_acquire) == HELIX_REGION_OLD);
+        size_t specBeforeOldPtrs = helixHeap.specialObjectCount;
+        test68AllocTransientOldTargetPtrs(boxedPtrRtti,
+                                          (uint8_t *)(oldArr + 1));
+        HelixHeap_FlushAllMutatorSpecialBufsSTW(&helixHeap);
+        assert(helixHeap.specialObjectCount == specBeforeOldPtrs);
+
+        // Live BoxedPtr targeting the Old array: drop the strong `oldArr` root
+        // so ONLY the BoxedPtr keeps `oldArr` alive & pinned across Young +
+        // Old Group Evacuation! (Note: `customRoots` conservatively pins the
+        // `RAW_PTR` region on Young GC, so `liveBp` may stay in place until
+        // `CollectOld` visits it during Old Mark & registers it, OR be copied
+        // by Young GC when held via an Old heap holder — both paths keep
+        // `oldArr` pinned and intact!)
+        uint8_t *oldPayload = (uint8_t *)(oldArr + 1);
+        test68SetupLiveOldTargetPtr(boxedPtrRtti, &test68LiveOldPtrSlot,
+                                    oldPayload, 2048U);
+        test68OldArrSlot = NULL;
+        oldArr = NULL;
+        oldPayload = NULL;
+        test61ScrubStack();
+        HelixCollector_CollectYoung(&helixHeap, true);
+        HelixCollector_CollectOld(&helixHeap, true);
+        // After Young + Old GC, liveBp is registered (either on Young
+        // evacuation/promotion or during OldMark).
+        assert(helixHeap.specialObjectCount >= specBeforeOldPtrs + 1U);
+        TestBoxedPtr *liveBp = (TestBoxedPtr *)test68LiveOldPtrSlot;
+        assert(liveBp != NULL && liveBp->rawPtr != NULL);
+        const uint8_t *baseCheck = (const uint8_t *)liveBp->rawPtr - 2048U;
+        assert(baseCheck[0] == 0x5A && baseCheck[2048] == 0x5A &&
+               baseCheck[4095] == 0x5A);
+        test68LiveOldPtrSlot = NULL;
+        HelixHeap_RemoveCustomRoots(&helixHeap, &test68OldArrSlot,
+                                    &test68OldArrSlot + 1);
+        HelixHeap_RemoveCustomRoots(&helixHeap, &test68LiveOldPtrSlot,
+                                    &test68LiveOldPtrSlot + 1);
+        test61ScrubStack();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        assert(helixHeap.specialObjectCount <= specStart);
+
+        // (d) Unescaped root-only `BoxedPtr` in `RAW_PTR` Young region
+        //     (NEVER calling `scalanative_GC_helix_register_raw_ptr_owner`, 0
+        //     `specialObjects` entries!): allocated in a separate NOINLINE
+        //     frame + stack scrubbed so `yArr` cannot survive via stale main
+        //     stack slots; `HelixRoots.c`'s `HELIX_REGION_FLAG_RAW_PTR` root
+        //     follow pins its target Young `ByteArray` across 5 Young GCs +
+        //     child-thread heap overwrite noise!
+        static void *test68UnescapedRootSlot = NULL;
+        test68UnescapedRootSlot = NULL;
+        HelixHeap_AddCustomRoots(&helixHeap, &test68UnescapedRootSlot,
+                                 &test68UnescapedRootSlot + 1);
+        size_t specBeforeUnescaped = helixHeap.specialObjectCount;
+        test68SetupUnescapedYoungPtr(boxedPtrRtti, &test68UnescapedRootSlot);
+        test61ScrubStack();
+        HelixHeap_FlushAllMutatorSpecialBufsSTW(&helixHeap);
+        assert(helixHeap.specialObjectCount == specBeforeUnescaped);
+        for (int r = 0; r < 5; r++) {
+            HelixCollector_CollectYoung(&helixHeap, true);
+            test68RunOverwriteInNewThread();
+        }
+        TestBoxedPtr *uCheck = (TestBoxedPtr *)test68UnescapedRootSlot;
+        assert(uCheck != NULL && uCheck->rawPtr != NULL);
+        const uint8_t *uBase = (const uint8_t *)uCheck->rawPtr - 4095U;
+        assert(uBase[0] == 0xC3 && uBase[2048] == 0xC3 && uBase[4095] == 0xC3);
+        test68UnescapedRootSlot = NULL;
+        HelixHeap_RemoveCustomRoots(&helixHeap, &test68UnescapedRootSlot,
+                                    &test68UnescapedRootSlot + 1);
+        test61ScrubStack();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        assert(helixHeap.specialObjectCount <= specStart);
+    }
+
+    printf("[Test 68] PASS (BoxedPtr 256B..1MB start/mid/last, 1x/5x GC + "
+           "new-thread overwrite, Old->Young, MT concurrent, off-heap filter, "
+           "non-self-pinning activeRawPtrRegionId & prune OK)\n");
+}
+
 int main(void) {
     // Configure compact 8M..32M test heap with 256KB regions (32..128
     // regions) so young GC, old grouping, CRDT, and chasing mode trigger
@@ -20291,6 +20949,7 @@ int main(void) {
     test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation();
     test_wave32_nommu_backing_store_arena_and_playdate_realloc();
     test_wave32_micro_regions_16k_32k_and_odd_rset_cards();
+    test_boxed_interior_pointers_keep_young_medium_humongous_alive();
 
     printf("=== ALL HELIX GC C TESTS PASSED ===\n");
     return 0;

@@ -1272,6 +1272,10 @@ class HelixLoweringTest extends CodeGenSpec {
         case _ => false
       }
 
+    def hasHelixPinIn(insts: Seq[nir.Inst]): Boolean =
+      hasHelixCallIn(insts, "scalanative_GC_helix_pin_ref_reg") ||
+        hasHelixCallIn(insts, "scalanative_GC_helix_pin_ref_reg_nonnull")
+
     def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
       val ptrIds = insts.collect {
         case nir.Inst.Let(
@@ -1449,15 +1453,15 @@ class HelixLoweringTest extends CodeGenSpec {
         mainMethod(defns, "writeNext", Seq(nodeTy, nodeTy, nir.Type.Unit))
       assertTrue(
         "Compressed readNext must emit pin_ref_reg at decode boundary",
-        hasHelixCallIn(readNextInsts, "scalanative_GC_helix_pin_ref_reg")
+        hasHelixPinIn(readNextInsts)
       )
       assertTrue(
         "Compressed writeNext must emit pin_ref_reg at encode boundary",
-        hasHelixCallIn(writeNextInsts, "scalanative_GC_helix_pin_ref_reg")
+        hasHelixPinIn(writeNextInsts)
       )
       assertFalse(
         "Compressed clearNext (null literal store) must not emit pin_ref_reg",
-        hasHelixCallIn(clearNextInsts, "scalanative_GC_helix_pin_ref_reg")
+        hasHelixPinIn(clearNextInsts)
       )
 
       // 2a. Verify Wave 1.4 compressed-ref fast paths:
@@ -1595,14 +1599,14 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         assertFalse(
           "Intra-block safepoint-free compressed dereferences must elide pin_ref_reg",
-          hasHelixCallIn(twoFieldsInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(twoFieldsInsts)
         )
 
         val storeFreshInsts =
           mainMethod(optDefns, "storeFreshChild", Seq(leafTy, nir.Type.Unit))
         assertFalse(
           "Encoding a freshly allocated object before any safepoint must elide pin_ref_reg",
-          hasHelixCallIn(storeFreshInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(storeFreshInsts)
         )
         assertFalse(
           "Encoding a provably non-null fresh allocation must elide the `addr != 0` null mask",
@@ -1624,7 +1628,7 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         assertFalse(
           "Copying a compressed field in one safepoint-free block must elide both decode & encode pin_ref_reg",
-          hasHelixCallIn(copyChildInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(copyChildInsts)
         )
 
         val keepPinInsts = mainMethod(
@@ -1640,7 +1644,10 @@ class HelixLoweringTest extends CodeGenSpec {
               ) =>
             n.sig.unmangled == nir.Sig.Extern(
               "scalanative_GC_helix_pin_ref_reg"
-            )
+            ) ||
+              n.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_pin_ref_reg_nonnull"
+              )
           case _ => false
         }
         assertTrue(
@@ -1655,7 +1662,7 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         assertTrue(
           "Compressed ref whose derived Op.Field raw pointer crosses a safepoint MUST keep decode pin_ref_reg",
-          hasHelixCallIn(rawFieldPtrInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(rawFieldPtrInsts)
         )
 
         val finalHolderTy = nir.Type.Ref(nir.Global.Top("FinalHolder"))
@@ -1666,7 +1673,7 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         assertTrue(
           "Second final-field read crossing a safepoint MUST NOT reuse an unpinned earlier intra-block load",
-          hasHelixCallIn(cachedFinalInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(cachedFinalInsts)
         )
 
         val stackReloadInsts = mainMethod(
@@ -1676,7 +1683,7 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         assertTrue(
           "Encoding a ref reloaded from stackalloc after a safepoint MUST keep encode pin_ref_reg",
-          hasHelixCallIn(stackReloadInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(stackReloadInsts)
         )
 
         val launderedInsts = mainMethod(
@@ -1686,7 +1693,7 @@ class HelixLoweringTest extends CodeGenSpec {
         )
         assertTrue(
           "Storing a decoded ref into an Inttoptr-laundered receiver MUST keep decode pin_ref_reg",
-          hasHelixCallIn(launderedInsts, "scalanative_GC_helix_pin_ref_reg")
+          hasHelixPinIn(launderedInsts)
         )
       }
 
@@ -1736,13 +1743,52 @@ class HelixLoweringTest extends CodeGenSpec {
         "atomicSwap",
         Seq(atomicRefTy, nir.Rt.Object, nir.Rt.Object, nir.Rt.Object)
       )
-      assertTrue(
-        "AtomicReference.getAcquire under compressed Helix must call scalanative_GC_helix_atomic_load_ref",
+      assertFalse(
+        "AtomicReference.getAcquire with known Acquire order must inline native atomic load instead of calling atomic_load_ref",
         hasHelixCallIn(atomicSwapInsts, "scalanative_GC_helix_atomic_load_ref")
       )
       assertTrue(
-        "AtomicReference.lazySet under compressed Helix must call scalanative_GC_helix_atomic_store_ref",
+        "Inlined AtomicReference.getAcquire under compressed Helix must emit atomic 32-bit Acquire load",
+        atomicSwapInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
+      assertTrue(
+        "Inlined AtomicReference.getAcquire must guard non-null pin_ref_reg_nonnull with an enc == 0 null branch",
+        atomicSwapInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, _, nir.Val.Int(0)),
+                _
+              ) =>
+            true
+          case _ => false
+        } && hasHelixCallIn(
+          atomicSwapInsts,
+          "scalanative_GC_helix_pin_ref_reg_nonnull"
+        )
+      )
+      assertFalse(
+        "AtomicReference.lazySet with known Release order must inline native atomic store instead of calling atomic_store_ref",
         hasHelixCallIn(atomicSwapInsts, "scalanative_GC_helix_atomic_store_ref")
+      )
+      assertTrue(
+        "Inlined AtomicReference.lazySet under compressed Helix must emit atomic 32-bit Release store",
+        atomicSwapInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Store(nir.Type.Int, _, _, Some(nir.MemoryOrder.Release)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
       )
       assertTrue(
         "AtomicReference.getAndSet under compressed Helix must call scalanative_GC_helix_atomic_exchange_ref",
@@ -2349,7 +2395,11 @@ class HelixLoweringTest extends CodeGenSpec {
       )
       assertFalse(
         "Same-block compressed-ref load live across leaf isInstanceOf[Array[String]] must elide GCHelixPinRefReg",
-        hasHelixCallIn(pinLeafInsts, "scalanative_GC_helix_pin_ref_reg")
+        hasHelixCallIn(pinLeafInsts, "scalanative_GC_helix_pin_ref_reg") ||
+          hasHelixCallIn(
+            pinLeafInsts,
+            "scalanative_GC_helix_pin_ref_reg_nonnull"
+          )
       )
 
       val pinIsInsts = mainMethod(
@@ -2363,7 +2413,8 @@ class HelixLoweringTest extends CodeGenSpec {
       )
       assertTrue(
         "Same-block compressed-ref load live across isInstanceOf[Array[T]] must retain GCHelixPinRefReg",
-        hasHelixCallIn(pinIsInsts, "scalanative_GC_helix_pin_ref_reg")
+        hasHelixCallIn(pinIsInsts, "scalanative_GC_helix_pin_ref_reg") ||
+          hasHelixCallIn(pinIsInsts, "scalanative_GC_helix_pin_ref_reg_nonnull")
       )
 
       val pinAsInsts = mainMethod(
@@ -2377,7 +2428,8 @@ class HelixLoweringTest extends CodeGenSpec {
       )
       assertTrue(
         "Same-block compressed-ref load fed into asInstanceOf[Array[T]] must retain GCHelixPinRefReg",
-        hasHelixCallIn(pinAsInsts, "scalanative_GC_helix_pin_ref_reg")
+        hasHelixCallIn(pinAsInsts, "scalanative_GC_helix_pin_ref_reg") ||
+          hasHelixCallIn(pinAsInsts, "scalanative_GC_helix_pin_ref_reg_nonnull")
       )
     }
   }
@@ -2421,6 +2473,10 @@ class HelixLoweringTest extends CodeGenSpec {
           n.sig.unmangled == nir.Sig.Extern(sym)
         case _ => false
       }
+
+    def hasHelixPinIn(insts: Seq[nir.Inst]): Boolean =
+      hasHelixCallIn(insts, "scalanative_GC_helix_pin_ref_reg") ||
+        hasHelixCallIn(insts, "scalanative_GC_helix_pin_ref_reg_nonnull")
 
     def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
       val ptrIds = insts.collect {
@@ -2561,7 +2617,12 @@ class HelixLoweringTest extends CodeGenSpec {
   }
 
   @Test def helixLateCompressedRefsReplacePinsWithHelperCalls(): Unit = {
-    import HelixBarriers.{GCHelixPinRefRegName, LateRefHelper}
+    import HelixBarriers.{
+      GCHelixPinRefRegName, GCHelixPinRefRegNonNullName, LateRefHelper
+    }
+    // Either register pin: the plain one or the one for a non-null reference
+    val pinNames: Set[nir.Global] =
+      Set(GCHelixPinRefRegName, GCHelixPinRefRegNonNullName)
 
     val sources = Map(
       "Main.scala" ->
@@ -2653,7 +2714,7 @@ class HelixLoweringTest extends CodeGenSpec {
           assertEquals(
             "Pinned decode must keep exactly one GCHelixPinRefReg without the late gate",
             1,
-            callees(pinnedDecInsts).count(_ == GCHelixPinRefRegName)
+            callees(pinnedDecInsts).count(pinNames)
           )
           assertTrue(lateCallees(pinnedDecInsts).isEmpty)
           assertTrue(convs(pinnedDecInsts).contains(nir.Conv.Inttoptr))
@@ -2664,7 +2725,7 @@ class HelixLoweringTest extends CodeGenSpec {
           assertEquals(
             "Pinned encode must keep exactly one GCHelixPinRefReg without the late gate",
             1,
-            callees(pinnedEncInsts).count(_ == GCHelixPinRefRegName)
+            callees(pinnedEncInsts).count(pinNames)
           )
           assertTrue(lateCallees(pinnedEncInsts).isEmpty)
           assertTrue(convs(pinnedEncInsts).contains(nir.Conv.Ptrtoint))
@@ -2676,7 +2737,7 @@ class HelixLoweringTest extends CodeGenSpec {
           assertEquals(nir.Rt.Object, lateDec.ty)
           assertFalse(
             "Late decode must not emit GCHelixPinRefReg",
-            callees(lateDecInsts).contains(GCHelixPinRefRegName)
+            callees(lateDecInsts).exists(pinNames)
           )
           val Seq(decHelper) = lateCallees(lateDecInsts): @unchecked
           assertTrue(decHelper.isDecode)
@@ -2692,7 +2753,7 @@ class HelixLoweringTest extends CodeGenSpec {
           assertEquals(nir.Type.Int, lateEnc.ty)
           assertFalse(
             "Late encode must not emit GCHelixPinRefReg",
-            callees(lateEncInsts).contains(GCHelixPinRefRegName)
+            callees(lateEncInsts).exists(pinNames)
           )
           val Seq(encHelper) = lateCallees(lateEncInsts): @unchecked
           assertFalse(encHelper.isDecode)
@@ -2707,11 +2768,11 @@ class HelixLoweringTest extends CodeGenSpec {
           // A boundary that never needed a pin is lowered in place either way.
           for (late <- Seq(false, true)) {
             val (_, decInsts) = decode(late, needsPin = false, knownNonNull)
-            assertFalse(callees(decInsts).contains(GCHelixPinRefRegName))
+            assertFalse(callees(decInsts).exists(pinNames))
             assertTrue(lateCallees(decInsts).isEmpty)
             assertTrue(convs(decInsts).contains(nir.Conv.Inttoptr))
             val (_, encInsts) = encode(late, needsPin = false, knownNonNull)
-            assertFalse(callees(encInsts).contains(GCHelixPinRefRegName))
+            assertFalse(callees(encInsts).exists(pinNames))
             assertTrue(lateCallees(encInsts).isEmpty)
             assertTrue(convs(encInsts).contains(nir.Conv.Ptrtoint))
           }
@@ -2734,7 +2795,7 @@ class HelixLoweringTest extends CodeGenSpec {
           assertTrue(what, rets.forall(_ == helper.sig.ret))
           assertFalse(
             s"$what must not pin",
-            callees(defn.insts).contains(GCHelixPinRefRegName)
+            callees(defn.insts).exists(pinNames)
           )
           assertTrue(
             s"$what must not call another late helper",
@@ -2745,6 +2806,850 @@ class HelixLoweringTest extends CodeGenSpec {
           if (helper.shape != LateRefHelper.Any)
             assertTrue(what, convs(defn.insts).contains(expectedConv))
         }
+    }
+  }
+
+  @Test def helixMutatorHotPathFastPaths(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import java.lang.ref.WeakReference
+           |import scala.scalanative.runtime.fromRawPtr
+           |import scala.scalanative.runtime.Intrinsics
+           |import scala.scalanative.libc.stdatomic.{AtomicRef, memory_order}
+           |final class Box(var v: AnyRef)
+           |object Main {
+           |  @noinline def readWeak(wr: WeakReference[AnyRef]): AnyRef =
+           |    wr.get()
+           |  @noinline def checkWeakRefersTo(
+           |      wr: WeakReference[AnyRef],
+           |      target: AnyRef
+           |  ): Boolean =
+           |    wr.refersTo(target)
+           |  @noinline def dynAtomicLoad(
+           |      b: Box,
+           |      ord: memory_order
+           |  ): AnyRef =
+           |    new AtomicRef(fromRawPtr[AnyRef](Intrinsics.classFieldRawPtr(b, "v"))).load(ord)
+           |  @noinline def dynAtomicStore(
+           |      b: Box,
+           |      v: AnyRef,
+           |      ord: memory_order
+           |  ): Unit =
+           |    new AtomicRef(fromRawPtr[AnyRef](Intrinsics.classFieldRawPtr(b, "v"))).store(v, ord)
+           |  def main(args: Array[String]): Unit = {
+           |    val b = new Box(args)
+           |    val wr = new WeakReference[AnyRef](b)
+           |    println(readWeak(wr))
+           |    println(checkWeakRefersTo(wr, b))
+           |    val ord =
+           |      if (args.length > 0) memory_order.memory_order_acquire
+           |      else memory_order.memory_order_seq_cst
+           |    println(dynAtomicLoad(b, ord))
+           |    val sord =
+           |      if (args.length > 0) memory_order.memory_order_release
+           |      else memory_order.memory_order_seq_cst
+           |    dynAtomicStore(b, b, sord)
+           |  }
+           |}""".stripMargin
+    )
+
+    def hasHelixCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def countStateFieldLoads(insts: Seq[nir.Inst], fieldIdx: Int): Int = {
+      val ptrIds = insts.collect {
+        case nir.Inst.Let(
+              n,
+              nir.Op.Elem(
+                _,
+                nir.Val.Global(g: nir.Global.Member, _),
+                Seq(_, nir.Val.Int(idx))
+              ),
+              _
+            )
+            if g.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_state"
+            ) && idx == fieldIdx =>
+          n
+      }.toSet
+      insts.count {
+        case nir.Inst.Let(_, nir.Op.Load(_, nir.Val.Local(id, _), _), _) =>
+          ptrIds.contains(id)
+        case _ => false
+      }
+    }
+
+    val EvacIdx = HelixBarriers.GCHelixStateEvacIdx.value
+    val MarkingIdx = HelixBarriers.GCHelixStateMarkingIdx.value
+    val WeakFlagsIdx = HelixBarriers.GCHelixStateWeakProcFlagsIdx.value
+    def hasPackedWeakStateCheck(insts: Seq[nir.Inst], mask: Int): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Bin(nir.Bin.And, nir.Type.Int, _, nir.Val.Int(m)),
+              _
+            ) if m == mask =>
+          true
+        case _ => false
+      }
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val weakRefTy =
+        nir.Type.Ref(nir.Global.Top("java.lang.ref.WeakReference"))
+      val readWeakInsts =
+        mainMethod(defns, "readWeak", Seq(weakRefTy, nir.Rt.Object))
+      assertTrue(
+        "Inlined WeakReference.get() must check evacActive, markingActive, and weakProcFlags",
+        hasPackedWeakStateCheck(readWeakInsts, 0x00ffffff) || (
+          countStateFieldLoads(readWeakInsts, EvacIdx) >= 1 &&
+          countStateFieldLoads(readWeakInsts, MarkingIdx) >= 1 &&
+          countStateFieldLoads(readWeakInsts, WeakFlagsIdx) >= 1
+        )
+      )
+      assertTrue(
+        "Inlined WeakReference.get() fast path must emit 32-bit Acquire load under compressed Helix",
+        readWeakInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
+      assertTrue(
+        "Inlined WeakReference.get() fast path must guard non-null pin_ref_reg_nonnull with an enc == 0 null branch",
+        readWeakInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, _, nir.Val.Int(0)),
+                _
+              ) =>
+            true
+          case _ => false
+        } && hasHelixCallIn(
+          readWeakInsts,
+          "scalanative_GC_helix_pin_ref_reg_nonnull"
+        )
+      )
+      assertTrue(
+        "Inlined WeakReference.get() must preserve slow-path call to scalanative_GC_helix_weak_ref_get",
+        hasHelixCallIn(readWeakInsts, "scalanative_GC_helix_weak_ref_get")
+      )
+
+      val refersToInsts = mainMethod(
+        defns,
+        "checkWeakRefersTo",
+        Seq(weakRefTy, nir.Rt.Object, nir.Type.Bool)
+      )
+      assertTrue(
+        "Inlined WeakReference.refersTo() must check evacActive and weakProcFlags without markingActive",
+        hasPackedWeakStateCheck(refersToInsts, 0x00ff00ff) || (
+          countStateFieldLoads(refersToInsts, EvacIdx) >= 1 &&
+          countStateFieldLoads(refersToInsts, WeakFlagsIdx) >= 1 &&
+          countStateFieldLoads(refersToInsts, MarkingIdx) == 0
+        )
+      )
+      assertTrue(
+        "Inlined WeakReference.refersTo() fast path must emit 32-bit Acquire load under compressed Helix",
+        refersToInsts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Load(nir.Type.Int, _, Some(nir.MemoryOrder.Acquire)),
+                _
+              ) =>
+            true
+          case _ => false
+        }
+      )
+      assertTrue(
+        "Inlined WeakReference.refersTo() must preserve slow-path call to scalanative_GC_helix_weak_ref_refers_to",
+        hasHelixCallIn(
+          refersToInsts,
+          "scalanative_GC_helix_weak_ref_refers_to"
+        )
+      )
+
+      val boxTy = nir.Type.Ref(nir.Global.Top("Box"))
+      val dynLoadInsts = mainMethod(
+        defns,
+        "dynAtomicLoad",
+        Seq(boxTy, nir.Type.Int, nir.Rt.Object)
+      )
+      assertTrue(
+        "Dynamic memory-order atomic load must fall back to scalanative_GC_helix_atomic_load_ref",
+        hasHelixCallIn(dynLoadInsts, "scalanative_GC_helix_atomic_load_ref")
+      )
+
+      val dynStoreInsts = mainMethod(
+        defns,
+        "dynAtomicStore",
+        Seq(boxTy, nir.Rt.Object, nir.Type.Int, nir.Type.Unit)
+      )
+      assertTrue(
+        "Dynamic memory-order atomic store must fall back to scalanative_GC_helix_atomic_store_ref",
+        hasHelixCallIn(dynStoreInsts, "scalanative_GC_helix_atomic_store_ref")
+      )
+    }
+  }
+
+  @Test def helixDefinitelyNonNullFinalFieldsAndSameBlockDeref(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import scala.scalanative.annotation.safePublish
+           |import scala.scalanative.runtime.fromRawPtr
+           |import scala.scalanative.unsafe.Ptr
+           |final class Payload(val n: Int)
+           |final class AstNode(
+           |    val left: Payload,
+           |    val maybeRight: Payload,
+           |    var mutPayload: Payload
+           |)
+           |final class SafeNode @noinline() (
+           |    @safePublish val safeLeft: Payload
+           |)
+           |final class PtrBoxHolder(val p: Ptr[Byte])
+           |abstract class BaseHolder(val item: Payload)
+           |final class SubHolder(item: Payload, val extra: Int)
+           |    extends BaseHolder(item)
+           |object SafeMod {
+           |  val s: String = "ok"
+           |}
+           |object ThrowingMod {
+           |  val a: Int = 1 / Main.zero
+           |  val s: String = "ok"
+           |}
+           |object Main {
+           |  var zero: Int = 0
+           |  @noinline def readFinalNonNull(a: AstNode): Payload = a.left
+           |  @noinline def derefFinalNonNull(a: AstNode): Int = a.left.n
+           |  @noinline def readSafePubNonNull(s: SafeNode): Payload = s.safeLeft
+           |  @noinline def readBaseNonNull(h: BaseHolder): Payload = h.item
+           |  @noinline def readNullableFinal(a: AstNode): Payload = a.maybeRight
+           |  @noinline def derefNullableSameBlock(a: AstNode): Int = a.maybeRight.n
+           |  @noinline def readMutableNonNullInit(a: AstNode): Payload = a.mutPayload
+           |  @noinline def readPtrBoxHolder(h: PtrBoxHolder): Ptr[Byte] = h.p
+           |  @noinline def readSafeMod(): String = SafeMod.s
+           |  @noinline def readThrowingMod(): String = ThrowingMod.s
+           |  def main(args: Array[String]): Unit = {
+           |    zero = args.length
+           |    val p1 = new Payload(args.length)
+           |    val p2 = if (args.length > 1) new Payload(2) else null
+           |    val node = new AstNode(p1, p2, p1)
+           |    val safeNode = new SafeNode(p1)
+           |    val sub: BaseHolder = new SubHolder(p1, 3)
+           |    val ptrH = new PtrBoxHolder(fromRawPtr[Byte](null))
+           |    println(readFinalNonNull(node))
+           |    println(derefFinalNonNull(node))
+           |    println(readSafePubNonNull(safeNode))
+           |    println(readBaseNonNull(sub))
+           |    println(readNullableFinal(node))
+           |    if (p2 != null) println(derefNullableSameBlock(node))
+           |    println(readMutableNonNullInit(node))
+           |    println(readPtrBoxHolder(ptrH))
+           |    println(readSafeMod())
+           |    if (args.length > 0) println(readThrowingMod())
+           |  }
+           |}""".stripMargin
+    )
+
+    def hasHelixCallIn(insts: Seq[nir.Inst], sym: String): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(sym)
+        case _ => false
+      }
+
+    def hasNullEncMask(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(nir.Comp.Ine, nir.Type.Int, _, nir.Val.Int(0)),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+
+    def hasNullEncBranch(insts: Seq[nir.Inst]): Boolean =
+      insts.exists {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, _, nir.Val.Int(0)),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+
+    val astTy = nir.Type.Ref(nir.Global.Top("AstNode"))
+    val safeNodeTy = nir.Type.Ref(nir.Global.Top("SafeNode"))
+    val payloadTy = nir.Type.Ref(nir.Global.Top("Payload"))
+    val baseTy = nir.Type.Ref(nir.Global.Top("BaseHolder"))
+    val ptrHolderTy = nir.Type.Ref(nir.Global.Top("PtrBoxHolder"))
+
+    // 1. Single-threaded mode: all pre-escape non-null final fields (including
+    //    Interflow-inlined constructors) elide `enc != 0`, EXCEPT:
+    //    - pointer-boxed `fromRawPtr(null)` (`Op.Box` returns null on null ptr)
+    //    - single-threaded module `<init>` with a throwing op (`1 / zero`)
+    //      preceding field initialization (partial singleton visible if caught)
+    //    - nullable or mutable fields.
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(false)
+        .withOptimize(true)
+    ) { defns =>
+      val readNN = mainMethod(defns, "readFinalNonNull", Seq(astTy, payloadTy))
+      assertFalse(
+        "ST definitely non-null final field must elide branchless enc != 0 mask",
+        hasNullEncMask(readNN)
+      )
+      assertFalse(
+        "ST definitely non-null final field must not emit null-check branch",
+        hasNullEncBranch(readNN)
+      )
+      assertTrue(
+        "Escaping definitely non-null final field must emit pin_ref_reg_nonnull",
+        hasHelixCallIn(readNN, "scalanative_GC_helix_pin_ref_reg_nonnull")
+      )
+
+      val derefNN =
+        mainMethod(defns, "derefFinalNonNull", Seq(astTy, nir.Type.Int))
+      assertFalse(
+        "Dereferenced definitely non-null final field must elide enc != 0 mask",
+        hasNullEncMask(derefNN)
+      )
+      assertFalse(
+        "Dereferenced definitely non-null final field must elide enc == 0 null branch",
+        hasNullEncBranch(derefNN)
+      )
+      val derefNullPtrChecks = derefNN.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Comp(nir.Comp.Ine, nir.Type.Ptr, _, nir.Val.Null),
+              _
+            ) =>
+          true
+        case _ => false
+      }
+      assertEquals(
+        "derefFinalNonNull(a: AstNode) should check only nullable parameter `a`, eliding null guard on `a.left`",
+        1,
+        derefNullPtrChecks
+      )
+
+      val baseNN = mainMethod(defns, "readBaseNonNull", Seq(baseTy, payloadTy))
+      assertFalse(
+        "ST definitely non-null base final field with safe subclass ctor must elide enc != 0 mask",
+        hasNullEncMask(baseNN)
+      )
+
+      val nullableFinal =
+        mainMethod(defns, "readNullableFinal", Seq(astTy, payloadTy))
+      assertTrue(
+        "Nullable final field MUST retain enc != 0 mask",
+        hasNullEncMask(nullableFinal)
+      )
+
+      val derefNullable =
+        mainMethod(defns, "derefNullableSameBlock", Seq(astTy, nir.Type.Int))
+      assertTrue(
+        "Same-block dereferenced nullable compressed field must use pre-decode enc == 0 check",
+        hasNullEncBranch(derefNullable)
+      )
+      assertTrue(
+        "Same-block dereferenced nullable compressed field without pin must emit llvm.assume",
+        hasHelixCallIn(derefNullable, "llvm.assume")
+      )
+      assertFalse(
+        "Same-block dereferenced nullable compressed field must elide redundant branchless enc != 0 mask",
+        hasNullEncMask(derefNullable)
+      )
+
+      val mutField =
+        mainMethod(defns, "readMutableNonNullInit", Seq(astTy, payloadTy))
+      assertTrue(
+        "Mutable `var` field (non-final) MUST retain enc != 0 mask",
+        hasNullEncMask(mutField)
+      )
+
+      val ptrBoxField =
+        mainMethod(defns, "readPtrBoxHolder", Seq(ptrHolderTy, nir.Rt.BoxedPtr))
+      assertTrue(
+        "Final Ptr field initialized with Box(Ptr, null) MUST retain enc != 0 null mask",
+        hasNullEncMask(ptrBoxField)
+      )
+
+      val safeMod = mainMethod(defns, "readSafeMod", Seq(nir.Rt.String))
+      assertFalse(
+        "Safe module final String field initialized without throwing ops must elide enc != 0 mask",
+        hasNullEncMask(safeMod)
+      )
+
+      val throwingMod = mainMethod(defns, "readThrowingMod", Seq(nir.Rt.String))
+      assertTrue(
+        "Module final field initialized AFTER a throwing integer division MUST retain enc != 0 mask",
+        hasNullEncMask(throwingMod)
+      )
+    }
+
+    // 2. Multithreaded default `Relaxed` mode: unannotated non-module `final`
+    //    fields have NO constructor release fence and MUST retain `enc != 0`
+    //    for JMM memory safety under data-racy publication, while `@safePublish`
+    //    fields initialized inside non-inlined `<init>`, synchronized module
+    //    singletons, and same-block dereferences keep their fast paths.
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val readUnannotated =
+        mainMethod(defns, "readFinalNonNull", Seq(astTy, payloadTy))
+      assertTrue(
+        "MT Relaxed unannotated final field MUST retain enc != 0 mask to avoid bogus heapDecodeBase under data races",
+        hasNullEncMask(readUnannotated)
+      )
+
+      val readSafePub =
+        mainMethod(defns, "readSafePubNonNull", Seq(safeNodeTy, payloadTy))
+      assertFalse(
+        "MT Relaxed @safePublish final field initialized inside @noinline <init> must elide enc != 0 mask",
+        hasNullEncMask(readSafePub)
+      )
+      val safeNodeCtor = defns.collectFirst {
+        case d: nir.Defn.Define
+            if d.name.owner == nir.Global.Top(
+              "SafeNode"
+            ) && d.name.sig.isCtor =>
+          d
+      }
+      assertTrue(
+        "SafeNode.<init> must stay out-of-line and emit a Release fence to justify MT @safePublish mask elision",
+        safeNodeCtor.exists(_.insts.exists {
+          case nir.Inst.Let(_, nir.Op.Fence(nir.MemoryOrder.Release), _) => true
+          case _ => false
+        })
+      )
+
+      val safeMod = mainMethod(defns, "readSafeMod", Seq(nir.Rt.String))
+      assertFalse(
+        "MT synchronized module final field must elide enc != 0 mask",
+        hasNullEncMask(safeMod)
+      )
+
+      val derefNullable =
+        mainMethod(defns, "derefNullableSameBlock", Seq(astTy, nir.Type.Int))
+      assertTrue(
+        "MT same-block dereference must still use enc == 0 null branch + llvm.assume",
+        hasNullEncBranch(derefNullable) &&
+          hasHelixCallIn(derefNullable, "llvm.assume")
+      )
+
+      val mtMutField =
+        mainMethod(defns, "readMutableNonNullInit", Seq(astTy, payloadTy))
+      assertTrue(
+        "MT mutable `var` field MUST retain enc != 0 mask",
+        hasNullEncMask(mtMutField)
+      )
+
+      val mtPtrBoxField =
+        mainMethod(defns, "readPtrBoxHolder", Seq(ptrHolderTy, nir.Rt.BoxedPtr))
+      assertTrue(
+        "MT final Ptr field initialized with Box(Ptr, null) MUST retain enc != 0 mask",
+        hasNullEncMask(mtPtrBoxField)
+      )
+
+      val mtThrowingMod =
+        mainMethod(defns, "readThrowingMod", Seq(nir.Rt.String))
+      assertTrue(
+        "MT throwing module final field MUST retain enc != 0 mask",
+        hasNullEncMask(mtThrowingMod)
+      )
+    }
+  }
+
+  @Test def helixBoxedPtrRoutesToAllocAndSetsConservativeFlag(): Unit = {
+    val sources = Map(
+      "Main.scala" ->
+        """|import java.util.concurrent.atomic.AtomicReferenceFieldUpdater
+           |import scala.scalanative.runtime.Intrinsics
+           |import scala.scalanative.unsafe._
+           |final class PtrHolder(var p: Ptr[Byte])
+           |final class CasNode(@volatile var next: AnyRef, @volatile var prev: AnyRef)
+           |object Main {
+           |  val nextUpdater: AtomicReferenceFieldUpdater[CasNode, AnyRef] =
+           |    AtomicReferenceFieldUpdater.newUpdater(
+           |      classOf[CasNode],
+           |      classOf[AnyRef],
+           |      "next"
+           |    )
+           |  val prevUpdater: AtomicReferenceFieldUpdater[CasNode, AnyRef] =
+           |    AtomicReferenceFieldUpdater.newUpdater(
+           |      classOf[CasNode],
+           |      classOf[AnyRef],
+           |      "prev"
+           |    )
+           |  var anySink: AnyRef = null
+           |  var longSink: Long = 0L
+           |  @noinline def readPtr(p: Ptr[Byte]): Byte = !p
+           |  @noinline def stackOnlyPtr(b: Array[Byte], off: Int): Byte =
+           |    readPtr(b.at(off))
+           |  @noinline def storePtrField(h: PtrHolder, b: Array[Byte], off: Int): Unit =
+           |    h.p = b.at(off)
+           |  @noinline def boxPtrArray(b: Array[Byte], off: Int): Array[Ptr[Byte]] = {
+           |    val arr = new Array[Ptr[Byte]](1)
+           |    arr(0) = b.at(off)
+           |    arr
+           |  }
+           |  @noinline def upcastPtrToAnyRef(b: Array[Byte], off: Int): AnyRef = {
+           |    val o: AnyRef = b.at(off)
+           |    anySink = o
+           |    o
+           |  }
+           |  @noinline def capturePtrInClosure(b: Array[Byte], off: Int): () => Byte = {
+           |    val p = b.at(off)
+           |    () => !p
+           |  }
+           |  @noinline def ptrArraySnapshot(b: Array[Byte]): Array[Ptr[Byte]] =
+           |    Array(b.at(0), b.at(1))
+           |  @noinline def ptrToRawLong(b: Array[Byte], off: Int): Long = {
+           |    val r = Intrinsics.castRawPtrToLong(Intrinsics.castObjectToRawPtr(b.at(off)))
+           |    longSink = r
+           |    r
+           |  }
+           |  @noinline def mayThrow(flag: Boolean): Unit =
+           |    if (flag) throw new RuntimeException("boom")
+           |  @noinline def ptrEscapeViaTryCatch(b: Array[Byte], off: Int, flag: Boolean): AnyRef = {
+           |    val p = b.at(off)
+           |    val res: AnyRef =
+           |      try {
+           |        mayThrow(flag)
+           |        p
+           |      } catch {
+           |        case _: Throwable => "fallback"
+           |      }
+           |    res
+           |  }
+           |  @noinline def escapingFnReturningPtr(b: Array[Byte]): AnyRef => AnyRef =
+           |    (x: AnyRef) => if (x != null) b.at(0) else b.at(1)
+           |  @noinline def casNext(n: CasNode, exp: AnyRef, upd: AnyRef): Boolean =
+           |    nextUpdater.compareAndSet(n, exp, upd) && prevUpdater.compareAndSet(n, exp, upd)
+           |  def main(args: Array[String]): Unit = {
+           |    val b = new Array[Byte](64)
+           |    val h = new PtrHolder(null)
+           |    val n = new CasNode(null, null)
+           |    println(stackOnlyPtr(b, args.length))
+           |    storePtrField(h, b, args.length)
+           |    println(h.p)
+           |    println(boxPtrArray(b, args.length)(0))
+           |    println(upcastPtrToAnyRef(b, args.length))
+           |    println(capturePtrInClosure(b, args.length)())
+           |    println(ptrArraySnapshot(b)(1))
+           |    println(ptrToRawLong(b, args.length))
+           |    println(ptrEscapeViaTryCatch(b, args.length, args.length > 0))
+           |    val fn = escapingFnReturningPtr(b)
+           |    anySink = fn(b)
+           |    println(casNext(n, null, b))
+           |  }
+           |}""".stripMargin
+    )
+
+    optimize(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) {
+      case (config, optimized) =>
+        implicit val platform: PlatformInfo = PlatformInfo(config)
+        val proxies =
+          GenerateReflectiveProxies(optimized.dynimpls, optimized.defns)
+        implicit val meta: Metadata = new Metadata(optimized, config, proxies)
+        val ptrCls = optimized
+          .infos(nir.Rt.BoxedPtr.name)
+          .asInstanceOf[linker.Class]
+        assertTrue(
+          "BoxedPtr layout must report hasConservativeFields == true",
+          meta.layout(ptrCls).hasConservativeFields
+        )
+        val flags = RuntimeTypeInformation.Flags(ptrCls)
+        assertTrue(
+          "BoxedPtr RTTI flags must carry HasConservativeFields (1 << 9)",
+          (flags & RuntimeTypeInformation.Flags.HasConservativeFields) != 0
+        )
+    }
+
+    lowered(
+      entry = "Main",
+      sources = sources,
+      setupConfig = _.withGC(build.GC.helix)
+        .withMode(build.Mode.releaseFast)
+        .withMultithreading(true)
+        .withOptimize(true)
+    ) { defns =>
+      val ptrTypeGlobal =
+        nir.Rt.BoxedPtr.name.member(nir.Sig.Generated("type"))
+      def allocCallsForBoxedPtr(sym: String): Int =
+        defns.collect {
+          case d: nir.Defn.Define =>
+            d.insts.count {
+              case nir.Inst.Let(
+                    _,
+                    nir.Op.Call(
+                      _,
+                      nir.Val.Global(n: nir.Global.Member, _),
+                      nir.Val.Global(rttiG, _) +: _
+                    ),
+                    _
+                  ) =>
+                n.sig.unmangled == nir.Sig.Extern(sym) &&
+                  rttiG == ptrTypeGlobal
+              case _ => false
+            }
+        }.sum
+      assertTrue(
+        "Allocating boxed unsafe.Ptr under Helix must route through scalanative_GC_helix_alloc_raw_ptr_box into a dedicated non-mixing Young region",
+        allocCallsForBoxedPtr("scalanative_GC_helix_alloc_raw_ptr_box") > 0
+      )
+      assertEquals(
+        "Allocating boxed unsafe.Ptr under Helix must NEVER bypass isolation via scalanative_GC_alloc_small",
+        0,
+        allocCallsForBoxedPtr("scalanative_GC_alloc_small")
+      )
+
+      def hasRegisterCall(insts: Seq[nir.Inst]): Boolean =
+        insts.exists {
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              ) =>
+            n.sig.unmangled == nir.Sig.Extern(
+              "scalanative_GC_helix_register_raw_ptr_owner"
+            )
+          case _ => false
+        }
+
+      // Non-vacuous CFG guard verification: confirm that a load of
+      // `HelixBarrierState.heapSize` feeds `Comp.Ult(_, _, _, heapSize)` whose
+      // `Inst.If` true-edge jumps directly into a basic block calling
+      // `scalanative_GC_helix_register_raw_ptr_owner`.
+      val HeapSizeIdx = HelixBarriers.GCHelixStateHeapSizeIdx.value
+      def hasGuardedRegister(insts: Seq[nir.Inst]): Boolean = {
+        val heapSizePtrIds = insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Elem(
+                  _,
+                  nir.Val.Global(g: nir.Global.Member, _),
+                  Seq(_, nir.Val.Int(idx))
+                ),
+                _
+              )
+              if g.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_state"
+              ) && idx == HeapSizeIdx =>
+            id
+        }.toSet
+        val heapSizeValIds = insts.collect {
+          case nir.Inst.Let(id, nir.Op.Load(_, nir.Val.Local(p, _), _), _)
+              if heapSizePtrIds.contains(p) =>
+            id
+        }.toSet
+        val ultCondIds = insts.collect {
+          case nir.Inst.Let(
+                id,
+                nir.Op.Comp(nir.Comp.Ult, _, _, nir.Val.Local(sz, _)),
+                _
+              ) if heapSizeValIds.contains(sz) =>
+            id
+        }.toSet
+        val regTargetLabels = insts.collect {
+          case nir.Inst.If(
+                nir.Val.Local(cond, _),
+                nir.Next.Label(thenLbl, _),
+                _
+              ) if ultCondIds.contains(cond) =>
+            thenLbl
+        }.toSet
+        var inTargetBlock = false
+        var matched = false
+        insts.foreach {
+          case nir.Inst.Label(lbl, _) =>
+            inTargetBlock = regTargetLabels.contains(lbl)
+          case nir.Inst.Let(
+                _,
+                nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+                _
+              )
+              if inTargetBlock && n.sig.unmangled == nir.Sig.Extern(
+                "scalanative_GC_helix_register_raw_ptr_owner"
+              ) =>
+            matched = true
+          case _: nir.Inst.Cf =>
+            inTargetBlock = false
+          case _ => ()
+        }
+        matched
+      }
+
+      val byteArrTy = nir.Type.Array(nir.Type.Byte)
+      val stackOnlyInsts = mainMethod(
+        defns,
+        "stackOnlyPtr",
+        Seq(byteArrTy, nir.Type.Int, nir.Type.Byte)
+      )
+      assertFalse(
+        "Stack-only non-escaping BoxedPtr must NOT emit scalanative_GC_helix_register_raw_ptr_owner",
+        hasRegisterCall(stackOnlyInsts)
+      )
+      val boxToPtrDefns = defns.collect {
+        case d: nir.Defn.Define
+            if d.name.show
+              .contains("Boxes$") && d.name.show.contains("boxToPtr") =>
+          d
+      }
+      assertTrue(
+        "Boxes.boxToPtr itself must NOT eagerly register unescaped BoxedPtrs",
+        boxToPtrDefns.forall(d => !hasRegisterCall(d.insts))
+      )
+
+      val holderTy = nir.Type.Ref(nir.Global.Top("PtrHolder"))
+      val fieldStoreInsts = mainMethod(
+        defns,
+        "storePtrField",
+        Seq(holderTy, byteArrTy, nir.Type.Int, nir.Type.Unit)
+      )
+      assertTrue(
+        "Storing BoxedPtr into a heap field must guard scalanative_GC_helix_register_raw_ptr_owner with a CFG-linked heapSize Ult check",
+        hasGuardedRegister(fieldStoreInsts)
+      )
+
+      val ptrArrTy = nir.Type.Array(nir.Rt.BoxedPtr)
+      val arrayStoreInsts = mainMethod(
+        defns,
+        "boxPtrArray",
+        Seq(byteArrTy, nir.Type.Int, ptrArrTy)
+      )
+      assertTrue(
+        "Storing BoxedPtr into an Object[] / Array[Ptr] must guard scalanative_GC_helix_register_raw_ptr_owner with a CFG-linked heapSize Ult check",
+        hasGuardedRegister(arrayStoreInsts)
+      )
+
+      val upcastInsts = mainMethod(
+        defns,
+        "upcastPtrToAnyRef",
+        Seq(byteArrTy, nir.Type.Int, nir.Rt.Object)
+      )
+      assertTrue(
+        "Upcasting BoxedPtr to AnyRef must emit CFG-guarded register_raw_ptr_owner",
+        hasGuardedRegister(upcastInsts)
+      )
+
+      val closureInsts = mainMethod(
+        defns,
+        "capturePtrInClosure",
+        Seq(
+          byteArrTy,
+          nir.Type.Int,
+          nir.Type.Ref(nir.Global.Top("scala.Function0"))
+        )
+      )
+      assertTrue(
+        "Capturing BoxedPtr in a heap closure must emit CFG-guarded register_raw_ptr_owner",
+        hasGuardedRegister(closureInsts)
+      )
+
+      val snapInsts = mainMethod(
+        defns,
+        "ptrArraySnapshot",
+        Seq(byteArrTy, ptrArrTy)
+      )
+      assertTrue(
+        "Array(b.at(0), b.at(1)) snapshot must emit CFG-guarded register_raw_ptr_owner",
+        hasGuardedRegister(snapInsts)
+      )
+
+      val ptrToLongInsts = mainMethod(
+        defns,
+        "ptrToRawLong",
+        Seq(byteArrTy, nir.Type.Int, nir.Type.Long)
+      )
+      assertTrue(
+        "Casting BoxedPtr via castObjectToRawPtr/Ptrtoint must emit CFG-guarded register_raw_ptr_owner",
+        hasGuardedRegister(ptrToLongInsts)
+      )
+
+      val tryCatchInsts = mainMethod(
+        defns,
+        "ptrEscapeViaTryCatch",
+        Seq(byteArrTy, nir.Type.Int, nir.Type.Bool, nir.Rt.Object)
+      )
+      assertTrue(
+        "Escaping BoxedPtr through try/catch AnyRef merge must emit CFG-guarded register_raw_ptr_owner",
+        hasGuardedRegister(tryCatchInsts)
+      )
+
+      // Confined AtomicReferenceFieldUpdater field-binding lambda (`Function1`
+      // whose sole consumer immediately narrows/unboxes back to `Ptr`) MUST
+      // NOT emit `register_raw_ptr_owner` (prevents 300k/cycle TrieMap STW
+      // flooding), whereas an unconfined user `AnyRef => AnyRef` lambda
+      // returning a `Ptr` MUST emit CFG-guarded `register_raw_ptr_owner`.
+      val fn1ApplyDefns = defns.collect {
+        case d: nir.Defn.Define
+            if d.name.owner.id.startsWith("Main$") &&
+              d.name.sig.unmangled == nir.Sig.Method(
+                "apply",
+                Seq(nir.Rt.Object, nir.Rt.Object)
+              ) =>
+          d
+      }
+      val escapingFnDefns =
+        fn1ApplyDefns.filter(d => hasGuardedRegister(d.insts))
+      val confinedUpdaterDefns = fn1ApplyDefns.filter { d =>
+        val callsBoxToPtr = d.insts.exists {
+          case nir.Inst.Let(_, nir.Op.Call(_, nir.Val.Global(g, _), _), _) =>
+            g.show.contains("boxToPtr")
+          case _ => false
+        }
+        callsBoxToPtr && !hasRegisterCall(d.insts)
+      }
+      assertTrue(
+        "Unconfined AnyRef => AnyRef lambda returning BoxedPtr MUST emit CFG-guarded register_raw_ptr_owner",
+        escapingFnDefns.nonEmpty
+      )
+      assertTrue(
+        "Both confined AtomicReferenceFieldUpdater boxToPtr binding lambdas MUST NOT emit register_raw_ptr_owner",
+        confinedUpdaterDefns.size >= 2
+      )
     }
   }
 }

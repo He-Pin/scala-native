@@ -63,9 +63,12 @@ private[codegen] class FieldLayout(cls: Class)(implicit meta: Metadata) {
    * example to an array element, and be the only thing keeping it alive.
    * References leave out their referent, the collectors handle it.
    */
+  val hasConservativeFields: Boolean =
+    cls.name == nir.Rt.BoxedPtr.name && layout.rawPointerFieldsOffsets.nonEmpty
+
   val referenceOffsetsValue = {
     val conservative =
-      if (cls.name == nir.Rt.BoxedPtr.name) layout.rawPointerFieldsOffsets
+      if (hasConservativeFields) layout.rawPointerFieldsOffsets
       else Nil
     val referent = referentOffset
     val rawStrong = layout.referenceFieldsOffsets.filterNot(referent.contains)

@@ -6,6 +6,8 @@
 #include "HelixCollector.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
+#include "shared/Log.h"
+#include <stdlib.h>
 #include <string.h>
 
 // Single cache-line barrier state read by LLVM-generated fast paths.
@@ -369,7 +371,8 @@ NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref) {
 // Prevents resurrection of unmarked/unforwarded dying referents while Young or
 // Old weak reference queues are being drained concurrently outside STW.
 // =============================================================================
-NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     if (referentSlot == NULL)
         return NULL;
     HelixHeap *heap = &helixHeap;
@@ -456,8 +459,8 @@ NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     return (void *)val;
 }
 
-NOINLINE bool scalanative_GC_helix_weak_ref_refers_to(void *referentSlot,
-                                                      void *expectedObj) {
+HELIX_LVB_SLOW_PATH NOINLINE bool
+scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
     if (referentSlot == NULL)
         return expectedObj == NULL;
     HelixHeap *heap = &helixHeap;
@@ -968,9 +971,119 @@ NOINLINE void scalanative_GC_helix_clone_barrier(void *dst, void *src,
             HelixSlot_Store(HelixObject_ReferentSlot(obj), false,
                             (uintptr_t)resolved, memory_order_release);
         }
+        // Cloned objects land in a regular Young region rather than a
+        // `HELIX_REGION_FLAG_RAW_PTR` region; register any cloned raw-ptr
+        // owner targeting a movable heap region immediately.
+        if (UNLIKELY(HelixObject_HasRawPtrFields(rtti))) {
+            HelixHeap_RegisterRawPtrOwnerIfMovable(heap, obj, true, true);
+        }
     }
 
     HelixBarrier_MarkCardsRange(heap, (uintptr_t)dst, size);
+}
+
+void HelixHeap_RegisterRawPtrOwnerIfMovable(HelixHeap *heap, Object *obj,
+                                            bool alwaysRegisterOld,
+                                            bool useMutatorBuf) {
+    if (UNLIKELY(obj == NULL || !HelixHeap_ContainsPtr(heap, obj))) {
+        return;
+    }
+    uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (UNLIKELY(h == 0U || HelixObject_IsForwardedWord(h))) {
+        return;
+    }
+    Rtti *rtti = HelixObject_RttiFromHeader(h);
+    if (UNLIKELY(!HelixObject_HasRawPtrFields(rtti))) {
+        return;
+    }
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
+    uint32_t objRIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+    // If `obj` fell back out of a dedicated `HELIX_REGION_FLAG_RAW_PTR` region
+    // (extreme OOM fallback), treat `alwaysRegisterOld = true` so we do not
+    // rely on `HELIX_REGION_FLAG_RAW_PTR` survivor detection on `srcRegion`.
+    bool forceOld = alwaysRegisterOld || objRIdx >= committed ||
+                    !HelixRegion_HasFlag(&heap->regions[objRIdx],
+                                         HELIX_REGION_FLAG_RAW_PTR);
+
+    bool needRegister = false;
+    const int32_t *offsets = rtti->refFieldOffsets;
+    if (offsets != NULL) {
+        int i = 0;
+        while (offsets[i] != LAST_FIELD_OFFSET) {
+            i++;
+        }
+        for (i++; offsets[i] != LAST_FIELD_OFFSET; i++) {
+            uintptr_t w = atomic_load_explicit(
+                (_Atomic(uintptr_t) *)((uint8_t *)obj + offsets[i]),
+                memory_order_relaxed);
+            if (!HelixHeap_ContainsAddr(heap, w)) {
+                continue;
+            }
+            uint32_t trIdx = HelixHeap_RegionIndex(heap, w);
+            if (trIdx >= committed) {
+                continue;
+            }
+            HelixRegion *tr = &heap->regions[trIdx];
+            if (atomic_load_explicit(&tr->permanentPinCount,
+                                     memory_order_acquire) > 0U) {
+                // Permanently pinned (Immortal / BlobArray) regions never move.
+                continue;
+            }
+            HelixRegionState tst = (HelixRegionState)atomic_load_explicit(
+                &tr->state, memory_order_acquire);
+            if (tst == HELIX_REGION_YOUNG ||
+                tst == HELIX_REGION_YOUNG_SURVIVOR) {
+                needRegister = true;
+                break;
+            }
+            if (tst == HELIX_REGION_OLD) {
+                if (forceOld) {
+                    needRegister = true;
+                    break;
+                }
+                if (atomic_load_explicit(&heap->oldGcActive,
+                                         memory_order_acquire)) {
+                    HelixGCPhase ph = (HelixGCPhase)atomic_load_explicit(
+                        &heap->phase, memory_order_acquire);
+                    if (ph == HELIX_PHASE_OLD_BUILD_RSET ||
+                        ph == HELIX_PHASE_OLD_EVAC_GROUP) {
+                        if (atomic_load_explicit(&tr->groupId,
+                                                 memory_order_acquire) >= 0) {
+                            needRegister = true;
+                            break;
+                        }
+                    } else {
+                        // Phase 1 Old Mark (or Final-Mark before group plan
+                        // publication): `obj` is post-TAMS so Old Mark will not
+                        // trace it; register so Phase 4 pins `tr` if grouped.
+                        needRegister = true;
+                        break;
+                    }
+                }
+            }
+            // HUMONGOUS_START / HUMONGOUS_CONT / inactive states never move in
+            // Young GC or Old Group Evac (Full STW scans all live conservative
+            // objects directly without relying on `specialObjects`).
+        }
+    }
+    if (!needRegister) {
+        return;
+    }
+    size_t granule = HelixHeap_GranuleIndex(heap, (uintptr_t)obj);
+    atomic_thread_fence(memory_order_release);
+    HelixBitmap_SetAtomic(&heap->allocBitmap, granule);
+    if (useMutatorBuf) {
+        HelixHeap_RegisterSpecialObjectFast(heap, currentMutatorThread, obj);
+    } else if (!HelixHeap_RegisterSpecialObject(heap, obj)) {
+        GC_LOG_ERROR("Helix GC: fatal OOM registering raw-ptr special object");
+        abort();
+    }
+}
+
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_register_raw_ptr_owner(void *obj) {
+    HelixHeap_RegisterRawPtrOwnerIfMovable(&helixHeap, (Object *)obj, false,
+                                           true);
 }
 
 // =============================================================================

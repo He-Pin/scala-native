@@ -135,7 +135,13 @@ static void *helixOsReserve(void *ctx, size_t size, size_t alignment,
         return NULL;
     }
     uintptr_t rawAddr = (uintptr_t)raw;
-    uintptr_t aligned = (rawAddr + effAlign - 1U) & ~(effAlign - 1U);
+    uintptr_t aligned =
+        (rawAddr + (effAlign - 1U)) & ~(uintptr_t)(effAlign - 1U);
+    if (aligned < rawAddr ||
+        (size_t)(aligned - rawAddr) > allocSize - rounded) {
+        (void)memoryUnmap(raw, allocSize);
+        return NULL;
+    }
 #ifndef _WIN32
     size_t prefix = (size_t)(aligned - rawAddr);
     size_t suffix = allocSize - prefix - rounded;

@@ -50,11 +50,15 @@ scalanative_GC_helix_satb_wide_fast(void *slot);
 HELIX_BARRIER_SLOW_PATH NOINLINE void
 scalanative_GC_helix_card_fast(void *slot);
 NOINLINE void scalanative_GC_helix_satb_keep_alive(void *ref);
-NOINLINE void *scalanative_GC_helix_weak_ref_get(void *referentSlot);
-NOINLINE bool scalanative_GC_helix_weak_ref_refers_to(void *referentSlot,
-                                                      void *expected);
+HELIX_LVB_SLOW_PATH NOINLINE void *
+scalanative_GC_helix_weak_ref_get(void *referentSlot);
+HELIX_LVB_SLOW_PATH NOINLINE bool
+scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expected);
 NOINLINE int32_t scalanative_GC_helix_identity_hash_code(void *obj);
 HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj);
+void *scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size);
+HELIX_BARRIER_SLOW_PATH NOINLINE void
+scalanative_GC_helix_register_raw_ptr_owner(void *obj);
 // Fast path touches only process-global barrier/heap state (no TLS) and calls
 // NOINLINE slow helpers, so LTO may safely inline small non-evacuating
 // reference array copies (e.g. Arrays.copyOf / Array.copy).

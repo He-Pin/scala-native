@@ -174,6 +174,10 @@ void scalanative_GC_add_roots(void *addr_low, void *addr_high) {
         abort();
 }
 
+void scalanative_GC_add_zone_roots(void *addr_low, void *addr_high) {
+    scalanative_GC_add_roots(addr_low, addr_high);
+}
+
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high) {
     AddressRange range = {addr_low, addr_high};
     GC_Roots_RemoveByRange(customRoots, range);

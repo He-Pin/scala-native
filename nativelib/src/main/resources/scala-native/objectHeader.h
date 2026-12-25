@@ -35,6 +35,14 @@
 /* Classes only, bit 7: the GC calls the object tracer for every marked
  * instance, see shared/GCHooks.h */
 #define RTTI_FLAG_HAS_OBJECT_TRACER (1 << 7)
+/* Non-array classes only, bit 8: single-handle ObjectTracer owner (such as
+ * SuspendedStacks) whose sole raw pointer field is fields[0] and is cleared
+ * atomically to NULL upon one-shot resume. */
+#define RTTI_FLAG_SINGLE_HANDLE_TRACER (1 << 8)
+/* Non-array classes only, bit 9: class carries conservative raw-pointer fields
+ * in refFieldOffsets section 2 (such as boxed scala.scalanative.unsafe.Ptr)
+ * that may hold interior pointers into GC-managed objects/arrays. */
+#define RTTI_FLAG_HAS_CONSERVATIVE_FIELDS (1 << 9)
 /* Arrays only, bits 8-15: number of dimensions */
 #define RTTI_ARRAY_DIMENSIONS_SHIFT 8
 /* Classes, bits 16-31: hash of the class name, see codegen.StableHash */

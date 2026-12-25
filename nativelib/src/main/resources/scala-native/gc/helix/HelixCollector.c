@@ -375,6 +375,15 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
 
         if (csetTag == HELIX_CSET_YOUNG) {
+            if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
+                                             HELIX_REGION_FLAG_RAW_PTR))) {
+                // `obj` was allocated in a dedicated `RAW_PTR` Young region
+                // (where transient dead `OLD`-target `BoxedPtr`s skipped
+                // `specialObjects` while `!oldGcActive`); now that `copy`
+                // survived Young GC, register it if it targets any movable
+                // Young/Old region.
+                HelixHeap_RegisterRawPtrOwnerIfMovable(heap, copy, true, false);
+            }
             if (youngCtx != NULL && youngCtx->stats != NULL) {
                 youngCtx->stats->copiedBytes += size;
             } else {
@@ -1585,7 +1594,7 @@ void HelixCollector_CollectExplicit(HelixHeap *heap) {
         return;
     }
 
-    // ZGC/Shenandoah-style concurrent coalesced explicit GC:
+    // Concurrent coalesced explicit GC:
     // Waits for a full Old GC cycle (including Final-Mark, WeakRef clearing,
     // empty/Humongous reclamation, and Phase 4 group evacuation) or Full STW
     // to complete, coalescing racing callers (e.g. `delimcc_oneshot.c`) onto a

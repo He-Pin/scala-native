@@ -67,6 +67,11 @@ typedef enum HelixRegionBitmapState {
 //                    `r->humongousSpan == k` for O(1) head lookup) of a 4x
 //                    Logical Medium Super-Region; grouped, pinned, evacuated,
 //                    and reclaimed atomically with its `SUPER_HEAD`.
+// - RAW_PTR:         dedicated non-mixing Young region (`activeRawPtrRegionId`,
+//                    `HELIX_BM_FULL`) holding boxed conservative raw-pointer
+//                    owners (`BoxedPtr`) so dead transient `BoxedPtr`s never
+//                    self-pin their own region and surviving copies register
+//                    with O(1) region-flag detection during Young evacuation.
 #define HELIX_REGION_FLAG_NONE ((uint32_t)0U)
 #define HELIX_REGION_FLAG_LEAF ((uint32_t)(1U << 0))
 #define HELIX_REGION_FLAG_PIN_BITMAP_DIRTY ((uint32_t)(1U << 1))
@@ -77,6 +82,7 @@ typedef enum HelixRegionBitmapState {
 #define HELIX_REGION_FLAG_PRETOUCHED ((uint32_t)(1U << 6))
 #define HELIX_REGION_FLAG_SUPER_HEAD ((uint32_t)(1U << 7))
 #define HELIX_REGION_FLAG_SUPER_CONT ((uint32_t)(1U << 8))
+#define HELIX_REGION_FLAG_RAW_PTR ((uint32_t)(1U << 9))
 
 #define HELIX_MEDIUM_SUPER_SPAN 4U
 

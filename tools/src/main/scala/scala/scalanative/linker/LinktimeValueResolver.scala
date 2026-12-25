@@ -147,13 +147,13 @@ private[linker] trait LinktimeValueResolver { self: Reach =>
       case nir.Inst.Let(_, op, nir.Next.None) =>
         op match {
           case nir.Op.Call(_, nir.Val.Global(name, _), args) =>
-            track(name)(inst.pos)
             name != nir.Linktime.PropertyResolveFunctionName &&
-              !(args.isEmpty && lookup(name).exists {
-                case d: nir.Defn.Define =>
-                  d.attrs.isLinktimeResolved && d.ty.args.isEmpty
-                case _ => false
-              })
+              !(args.isEmpty && lookup(name, ignoreIfUnavailable = true)
+                .exists {
+                  case d: nir.Defn.Define =>
+                    d.attrs.isLinktimeResolved && d.ty.args.isEmpty
+                  case _ => false
+                })
           case _: nir.Op.Comp => false
           case _              => true
         }

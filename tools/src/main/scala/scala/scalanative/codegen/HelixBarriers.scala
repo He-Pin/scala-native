@@ -90,6 +90,7 @@ private[scalanative] object HelixBarriers {
   )
   val GCHelixStateEvacIdx = nir.Val.Int(0)
   val GCHelixStateMarkingIdx = nir.Val.Int(1)
+  val GCHelixStateWeakProcFlagsIdx = nir.Val.Int(2)
   val GCHelixStateRegionShiftIdx = nir.Val.Int(3)
   val GCHelixStateHeapBaseIdx = nir.Val.Int(4)
   val GCHelixStateHeapSizeIdx = nir.Val.Int(5)
@@ -151,6 +152,29 @@ private[scalanative] object HelixBarriers {
     nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Ptr)
   val GCHelixPinRefReg =
     nir.Val.Global(GCHelixPinRefRegName, nir.Type.Ptr)
+  val GCHelixPinRefRegNonNullName = Extern(
+    "scalanative_GC_helix_pin_ref_reg_nonnull"
+  )
+  val GCHelixPinRefRegNonNull =
+    nir.Val.Global(GCHelixPinRefRegNonNullName, nir.Type.Ptr)
+
+  val GCHelixLlvmAssumeName = Extern("llvm.assume")
+  val GCHelixLlvmAssumeSig =
+    nir.Type.Function(Seq(nir.Type.Bool), nir.Type.Unit)
+  val GCHelixLlvmAssume =
+    nir.Val.Global(GCHelixLlvmAssumeName, nir.Type.Ptr)
+
+  val GCHelixWeakRefGetName = "scalanative_GC_helix_weak_ref_get"
+  val GCHelixWeakRefRefersToName = "scalanative_GC_helix_weak_ref_refers_to"
+
+  val AtomicMemoryOrderExterns: Map[String, nir.MemoryOrder] = Map(
+    "scalanative_atomic_memory_order_relaxed" -> nir.MemoryOrder.Monotonic,
+    "scalanative_atomic_memory_order_consume" -> nir.MemoryOrder.Acquire,
+    "scalanative_atomic_memory_order_acquire" -> nir.MemoryOrder.Acquire,
+    "scalanative_atomic_memory_order_release" -> nir.MemoryOrder.Release,
+    "scalanative_atomic_memory_order_acq_rel" -> nir.MemoryOrder.AcqRel,
+    "scalanative_atomic_memory_order_seq_cst" -> nir.MemoryOrder.SeqCst
+  )
 
   /** A late compressed-reference helper (`HelixStatepointGate.useLateCompressedRefs`): a decode (`i32 -> ref`) or an encode (`ref -> i32`) of one shape,
    *  defined in every module that calls it and inlined by `HelixStatepointPlugin`.
@@ -211,6 +235,20 @@ private[scalanative] object HelixBarriers {
   val GCHelixPinName = Extern("scalanative_GC_helix_pin")
   val GCHelixPinSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
   val GCHelixPin = nir.Val.Global(GCHelixPinName, nir.Type.Ptr)
+
+  val GCHelixAllocRawPtrBoxName = Extern("scalanative_GC_helix_alloc_raw_ptr_box")
+  val GCHelixAllocRawPtrBoxSig =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Size), nir.Type.Ptr)
+  val GCHelixAllocRawPtrBox =
+    nir.Val.Global(GCHelixAllocRawPtrBoxName, nir.Type.Ptr)
+
+  val GCHelixRegisterRawPtrOwnerName = Extern(
+    "scalanative_GC_helix_register_raw_ptr_owner"
+  )
+  val GCHelixRegisterRawPtrOwnerSig =
+    nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+  val GCHelixRegisterRawPtrOwner =
+    nir.Val.Global(GCHelixRegisterRawPtrOwnerName, nir.Type.Ptr)
 
   val GCHelixAllocImmortalName = Extern("scalanative_GC_helix_alloc_immortal")
   val GCHelixAllocImmortalSig =
@@ -325,6 +363,11 @@ private[scalanative] object HelixBarriers {
         GCHelixDecompressOffheapSig
       ),
       noInlineExternDecl(GCHelixPinName, GCHelixPinSig),
+      noInlineExternDecl(GCHelixAllocRawPtrBoxName, GCHelixAllocRawPtrBoxSig),
+      noInlineExternDecl(
+        GCHelixRegisterRawPtrOwnerName,
+        GCHelixRegisterRawPtrOwnerSig
+      ),
       noInlineExternDecl(GCHelixAllocImmortalName, GCHelixAllocImmortalSig),
       noInlineExternDecl(
         GCHelixAtomicCasIntptrName,
@@ -336,7 +379,12 @@ private[scalanative] object HelixBarriers {
         GCHelixAtomicExchangeRefName,
         GCHelixAtomicExchangeRefSig
       ),
-      noInlineExternDecl(GCHelixAtomicCasRefName, GCHelixAtomicCasRefSig)
+      noInlineExternDecl(GCHelixAtomicCasRefName, GCHelixAtomicCasRefSig),
+      nir.Defn.Declare(
+        nir.Attrs.None.withIsExtern(true),
+        GCHelixLlvmAssumeName,
+        GCHelixLlvmAssumeSig
+      )
     )
   }
 }

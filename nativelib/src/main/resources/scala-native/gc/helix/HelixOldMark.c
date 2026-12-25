@@ -639,7 +639,7 @@ static INLINE size_t scanOldMarkObject(
     oldMarkVisitObjectPrecise(heap, obj, rtti, !deferRef, stack, youngStack,
                               weakStack, localSpans, crdtCache, recordCRDT,
                               rIdx, isParallel);
-    helix_scanObjectConservativeFields(
+    helix_scanObjectConservativeFieldsForOldMark(
         heap, obj, pinConservative, allowObjectTracer, isConcurrent,
         HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback, rootCtx);
     return sz;
@@ -950,7 +950,7 @@ void helix_workerOldMark(HelixHeap *heap, int workerId, bool recordCRDT,
                                           &youngStack, &weakStack, &localSpans,
                                           &crdtCache, recordCRDT, srcRIdx,
                                           isParallel);
-                helix_scanObjectConservativeFields(
+                helix_scanObjectConservativeFieldsForOldMark(
                     heap, obj, pinConservative, allowObjectTracer, isConcurrent,
                     HELIX_ROOT_FILTER_ALL, -1, helix_oldMarkRootCallback,
                     &rootCtx);

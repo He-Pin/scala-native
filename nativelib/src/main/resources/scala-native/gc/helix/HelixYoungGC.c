@@ -2091,6 +2091,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // selection.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
+    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
+                          memory_order_release);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     HelixHeap_ClearRecycledGaps(heap);

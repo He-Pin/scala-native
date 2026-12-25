@@ -110,7 +110,7 @@ GC_ALLOC_INLINE void *scalanative_GC_alloc_small(Rtti *info, size_t size) {
 HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc(Rtti *info, size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     MutatorThread *self = currentMutatorThread;
-    if (LIKELY(self != NULL && !HelixObject_IsIntrinsicPinned(info))) {
+    if (LIKELY(self != NULL && !HelixObject_IsSpecialTracked(info))) {
         uintptr_t cur = self->tlab.cursor;
         uintptr_t limit = self->tlab.limit;
         if (LIKELY(size >= HELIX_ALLOC_ALIGNMENT && size <= limit - cur)) {
@@ -140,6 +140,18 @@ scalanative_GC_helix_alloc_immortal(void *info, size_t size) {
         size = HELIX_ALLOC_ALIGNMENT;
     }
     return HelixHeap_AllocImmortal(&helixHeap, (Rtti *)info, size);
+}
+
+HELIX_ALLOC_MAYBE_NOINLINE void *
+scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
+    if (UNLIKELY(size > SIZE_MAX - (HELIX_ALLOC_ALIGNMENT - 1U))) {
+        HelixHeap_ThrowOutOfMemory(&helixHeap);
+    }
+    size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
+    if (UNLIKELY(size < HELIX_ALLOC_ALIGNMENT)) {
+        size = HELIX_ALLOC_ALIGNMENT;
+    }
+    return HelixHeap_AllocRawPtrBox(&helixHeap, (Rtti *)info, size);
 }
 
 HELIX_ALLOC_MAYBE_NOINLINE void *
@@ -325,6 +337,12 @@ uint64_t scalanative_GC_get_total_allocated_bytes(void) {
 
 void scalanative_GC_add_roots(void *addr_low, void *addr_high) {
     if (!HelixHeap_AddCustomRoots(&helixHeap, addr_low, addr_high))
+        abort();
+}
+
+void scalanative_GC_add_zone_roots(void *addr_low, void *addr_high) {
+    if (!HelixHeap_AddCustomRootsWithFlags(&helixHeap, addr_low, addr_high,
+                                           HELIX_ROOT_FLAG_ZONE_ARENA))
         abort();
 }
 

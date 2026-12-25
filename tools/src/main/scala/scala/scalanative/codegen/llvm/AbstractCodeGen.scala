@@ -1598,6 +1598,13 @@ private[codegen] abstract class AbstractCodeGen(
     val isColdThrow = helixDeadAfterThrowCallees.contains(mn)
     val isColdFn = (isDecl && helix.isColdSlowPathSymbol(mn)) || isColdThrow
     if (isColdFn) add(ir.AttributeKind.Cold)
+    if (isDecl && helix.isPureReadNoneSymbol(mn)) {
+      if (!meta.config.emitTextualIR) {
+        add(ir.AttributeKind.ReadNone)
+      }
+      add(ir.AttributeKind.NoUnwind)
+      add(ir.AttributeKind.WillReturn)
+    }
     attrs.opt match {
       case nir.Attr.NoOpt =>
         add(ir.AttributeKind.OptimizeNone)
@@ -3015,7 +3022,8 @@ private[codegen] abstract class AbstractCodeGen(
           )
         }
 
-      case HelixBarriers.GCHelixPinRefReg =>
+      case HelixBarriers.GCHelixPinRefReg |
+          HelixBarriers.GCHelixPinRefRegNonNull =>
         require(
           args.size == 1,
           s"scalanative_GC_helix_pin_ref_reg expects 1 argument, got ${args.size}"
@@ -3024,7 +3032,8 @@ private[codegen] abstract class AbstractCodeGen(
           functionBuilder,
           value(args.head),
           result(),
-          gcLeaf = helixLegacyStatepointEnabled
+          gcLeaf = helixLegacyStatepointEnabled,
+          nonNull = pointee == HelixBarriers.GCHelixPinRefRegNonNull
         )
 
       case nir.Val.Global(pointee: nir.Global.Member, _)

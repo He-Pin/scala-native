@@ -357,7 +357,7 @@ class MissingSymbolsTest extends LinkerSpec {
               |object $mainClass{
               |  import scala.scalanative.meta.LinktimeInfo._
               |  def doUnsupported() = {
-              |    if(isWindows && isLinux && isMac) // mutal exclusion, would always yield false
+              |    if (isWindows || !isWindows) // tautology, always reaches unsupported feature
               |      scala.scalanative.runtime.UnsupportedFeature.threads
               |    println("unreachable")
               |  }
@@ -382,6 +382,29 @@ class MissingSymbolsTest extends LinkerSpec {
               assertTrue("no-backtrace", backtrace.nonEmpty)
           }
           .getOrElse(fail("Not found required unreachable symbol"))
+    }
+    // Dead linktime-guarded unsupported feature must be pruned and link cleanly
+    link(
+      entry = mainClass,
+      Map(
+        sourceFile ->
+          s"""|
+              |object $mainClass{
+              |  import scala.scalanative.meta.LinktimeInfo._
+              |  def doUnsupported() = {
+              |    if (isWindows && isLinux && isMac) // mutual exclusion, pruned at linktime
+              |      scala.scalanative.runtime.UnsupportedFeature.threads
+              |    println("reachable")
+              |  }
+              |  def main(args: Array[String]): Unit = {
+              |    doUnsupported()
+              |  }
+              |}
+              |""".stripMargin
+      )
+    ) {
+      case (_, result) =>
+        assertTrue(result.isSuccessful)
     }
   }
 
