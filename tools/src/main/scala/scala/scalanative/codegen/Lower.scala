@@ -462,7 +462,11 @@ private[scalanative] object Lower {
         insts.foreach {
           case inst @ nir.Inst.Let(n, lam: nir.Op.Lambda, _) =>
             val cls = stackAllocated.getOrNull(n)
-            if (cls != null) {
+            // Without a slot here genLambdaOp allocates the lambda on the heap
+            val onStack = cls != null &&
+              (helixStackLambdasMayCaptureRefs ||
+                !lam.desc.captureTypes.exists(_.isInstanceOf[nir.Type.RefKind]))
+            if (onStack) {
               val pos = inst.pos
               val topScope = nir.ScopeId.TopLevel
               val struct = meta.layout(cls).struct
@@ -2245,6 +2249,8 @@ private[scalanative] object Lower {
     }
 
     private var lambdaStackSlots = nir.LocalMap.unallocated[nir.Val.Local]
+    private val helixStackLambdasMayCaptureRefs =
+      HelixStatepointGate.stackLambdasMayCaptureRefs(meta)
     private val helixLambdaRootFrames = mutable.ArrayBuffer.empty[nir.Val.Local]
     private val helixLambdaRootFrameInfo =
       mutable.Map.empty[nir.Local, (nir.Val.Local, nir.Val.Local, Int)]

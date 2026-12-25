@@ -141,6 +141,19 @@ class HelixCompilerOptsTest {
     assertFalse(HelixStatepointGate.isDirectStatepointEnv(envOf("GC_HELIX_POST_OPT_SP" -> "false")))
   }
 
+  @Test def refCapturingLambdasLeaveTheStackInPreciseStatepointMode(): Unit = {
+    import HelixStatepointGate.stackLambdasMayCaptureRefs
+    val sp = "GC_HELIX_POST_OPT_SP" -> "1"
+    // Other collectors and conservative Helix keep them on the stack
+    assertTrue(stackLambdasMayCaptureRefs(false, envOf()))
+    assertTrue(stackLambdasMayCaptureRefs(false, envOf(sp)))
+    assertTrue(stackLambdasMayCaptureRefs(true, envOf()))
+    assertTrue(stackLambdasMayCaptureRefs(true, envOf("GC_HELIX_POST_OPT_SP" -> "0")))
+    // Precise stack roots come from stack maps, which do not describe them
+    assertFalse(stackLambdasMayCaptureRefs(true, envOf(sp)))
+    assertFalse(stackLambdasMayCaptureRefs(true, envOf("GC_HELIX_POST_OPT_SP" -> " TRUE ")))
+  }
+
   @Test def lateCompressedRefsGateIsOptInAndNeedsPreciseStatepoints(): Unit = {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
     val late = "GC_HELIX_LATE_COMPRESSED_REFS" -> "1"

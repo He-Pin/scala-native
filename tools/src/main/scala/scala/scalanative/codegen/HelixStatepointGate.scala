@@ -141,4 +141,26 @@ private[scalanative] object HelixStatepointGate {
   def useLateCompressedRefs(meta: Metadata): Boolean =
     meta.usesCompressedRefs &&
       useLateCompressedRefs(meta.platform.useHelixGCBarriers, sys.env.get)
+
+  /** Returns `true` iff a lambda that captures references may be allocated in
+   *  the frame of the method creating it.
+   *
+   *  The collector learns of the references in such a lambda from a root frame
+   *  that the method links into a list of its thread and unlinks before it
+   *  returns or throws. An exception thrown by a callee leaves the method
+   *  without unlinking, and so does a continuation that moves to another stack.
+   *  The frame then stays in the list while its memory is reused, and in
+   *  precise-statepoint mode, where the collector walks that list, the next
+   *  collection reads whatever is there. Until the stack map of a statepoint
+   *  describes these slots, such lambdas go to the heap in that mode. Lambdas
+   *  that capture no reference need no root frame and stay on the stack.
+   */
+  def stackLambdasMayCaptureRefs(
+      useHelixGCBarriers: Boolean,
+      env: String => Option[String] = sys.env.get
+  ): Boolean =
+    !isPreciseStatepointMode(useHelixGCBarriers, env)
+
+  def stackLambdasMayCaptureRefs(meta: Metadata): Boolean =
+    stackLambdasMayCaptureRefs(meta.platform.useHelixGCBarriers, sys.env.get)
 }
