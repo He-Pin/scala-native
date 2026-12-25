@@ -217,6 +217,27 @@ class LLVMOptionsTest {
     }
   }
 
+  @Test def helixCompileCacheKeyTracksTuningSwitches(): Unit = {
+    val c = helixLinux64()
+    val base = Seq("GC_HELIX_POST_OPT_SP" -> "1")
+    val baseKey = HelixLLVMConfig.helixCompileCacheKey(c, envOf(base: _*))
+    Seq(
+      "GC_HELIX_INVARIANT_ARRAY_LENGTH" -> "0",
+      "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
+      "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0"
+    ).foreach { pair =>
+      assertNotEquals(
+        s"${pair._1} must invalidate cached objects",
+        baseKey,
+        HelixLLVMConfig.helixCompileCacheKey(c, envOf(base :+ pair: _*))
+      )
+    }
+    assertEquals(
+      baseKey,
+      HelixLLVMConfig.helixCompileCacheKey(c, envOf(base: _*))
+    )
+  }
+
   @Test def helixCompileCacheKeyTracksOptimizerAndPlugins(): Unit = {
     val spPlugin = Files.createTempFile("sn-helix-sp-", ".so")
     val optPlugin = Files.createTempFile("sn-helix-opt-", ".so")

@@ -183,7 +183,8 @@ private[build] object HelixLLVMConfig {
       Option[String],
       Boolean,
       Option[(String, Long, Long)],
-      Option[(String, Long, Long)]
+      Option[(String, Long, Long)],
+      Seq[Option[String]]
   ) = {
     val postOpt = isHelixPostOptStatepointEnabled(config, env)
     val sp = isHelixStatepointEnabled(config, env)
@@ -205,8 +206,20 @@ private[build] object HelixLLVMConfig {
           env("GC_HELIX_OPT_PLUGIN").map(_.trim).filter(_.nonEmpty)
         )
       else None
-    (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin)
+    // Switches that change generated code without changing any input file:
+    // the first is read by the code generator, the rest by the statepoint
+    // plugin while it compiles each module.
+    val tuning =
+      if (config.gc == GC.helix) helixTuningEnvNames.map(env(_).map(_.trim))
+      else Nil
+    (postOpt, sp, sf, sfsDir, optimizer, spPlugin, optPlugin, tuning)
   }
+
+  private val helixTuningEnvNames = Seq(
+    "GC_HELIX_INVARIANT_ARRAY_LENGTH",
+    "GC_HELIX_LOOP_POLL_STRIDE",
+    "GC_HELIX_LOOP_RAW_ADDRESSES"
+  )
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */
   def isPreciseStackEnabled(
