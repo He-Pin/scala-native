@@ -14,6 +14,8 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -22,6 +24,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
@@ -34,11 +37,20 @@
 #include "llvm/Passes/PassPlugin.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/CorrelatedValuePropagation.h"
+#include "llvm/Transforms/Scalar/GVN.h"
+#include "llvm/Transforms/Scalar/IndVarSimplify.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/LoopPassManager.h"
+#include "llvm/Transforms/Scalar/LoopRotation.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/SSAUpdater.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -2321,6 +2333,427 @@ static void runOnFunction(Function &F, Module &M,
   }
 }
 
+// =============================================================================
+// Loop poll strip-mining
+// =============================================================================
+//
+// The Scala backend emits a GC poll (`call void @scalanative_GC_yield()`) on
+// every backward jump so that a thread reaches a safepoint in bounded time.
+// In a small loop the call costs more than the body, and because the poll is a
+// safepoint nothing can be hoisted over it: array lengths are reloaded, bounds
+// checks stay, and the loop vectorizer gives up.
+//
+// For an innermost loop whose only calls are polls this pass keeps the bound
+// on the time to a safepoint but pays for the poll once per chunk:
+//
+//     preheader -> chunk -> header ... latch -+-> exit
+//                    ^         ^______________|
+//                    |                        v (chunk full, loop not done)
+//                    +------- poll <----------+
+//
+// The inner loop has no safepoint, so it is optimized like a loop in a program
+// that never polls; the poll and every relocation it implies sit on the outer
+// back edge. A chunk is at most `GC_HELIX_LOOP_POLL_STRIDE` iterations (default
+// 1024, `0` or `1` turns the pass off) and is cut down for large bodies so
+// that one chunk stays within a fixed instruction budget. A loop whose trip
+// count is known to fit in one chunk just loses its polls: the polls of the
+// enclosing loop and of the function entry already bound it.
+//
+// The pass runs late in the function simplification pipeline. It rotates the
+// candidate loops that are still top-tested, so that the chunk test can be
+// folded into the loop's own exit test, and reruns the few loop cleanups that
+// the poll had blocked on the functions it changed. In loops that cannot reach
+// a safepoint it also computes element addresses from a raw base (see below).
+// It only touches functions compiled for the statepoint GC strategy, so
+// runtime C code that polls in a wait loop is left alone.
+
+static constexpr const char *kGCYieldName = "scalanative_GC_yield";
+static constexpr unsigned kLoopPollDefaultStride = 1024;
+static constexpr unsigned kLoopPollMinStride = 16;
+static constexpr unsigned kLoopPollChunkBudget = 8192;
+static constexpr uint64_t kLoopPollMaxInlineMemOp = 256;
+
+static std::atomic<unsigned> gLoopPollsStripMined{0};
+static std::atomic<unsigned> gLoopPollsDropped{0};
+static std::atomic<unsigned> gLoopRawAddresses{0};
+
+static unsigned loopPollMaxStride() {
+  static int Cached = -1;
+  if (Cached < 0) {
+    long V = kLoopPollDefaultStride;
+    if (const char *Env = std::getenv("GC_HELIX_LOOP_POLL_STRIDE")) {
+      char *End = nullptr;
+      long Parsed = std::strtol(Env, &End, 10);
+      if (End != Env && *End == '\0' && Parsed >= 0) V = Parsed;
+    }
+    Cached = static_cast<int>(std::min<long>(V, 1 << 20));
+  }
+  return static_cast<unsigned>(Cached);
+}
+
+static bool isLoopPoll(const Instruction &I) {
+  const auto *CI = dyn_cast<CallInst>(&I);
+  if (!CI || CI->isInlineAsm()) return false;
+  const Function *Callee = CI->getCalledFunction();
+  return Callee && Callee->getName() == kGCYieldName;
+}
+
+// Calls that neither reach a safepoint nor run for an unbounded time.
+static bool isBoundedNonSafepointCall(const CallBase &CB) {
+  if (CB.isInlineAsm()) {
+    // The backend only emits empty inline asm: value barriers and fences.
+    return cast<InlineAsm>(CB.getCalledOperand())->getAsmString().empty();
+  }
+  if (const auto *MI = dyn_cast<MemIntrinsic>(&CB)) {
+    const auto *Len = dyn_cast<ConstantInt>(MI->getLength());
+    return Len && Len->getZExtValue() <= kLoopPollMaxInlineMemOp;
+  }
+  if (isa<IntrinsicInst>(&CB)) return true;
+  return isLateHelper(CB.getCalledFunction());
+}
+
+struct PollLoop {
+  BasicBlock *Preheader = nullptr;
+  BasicBlock *Header = nullptr;
+  BasicBlock *Latch = nullptr;
+  SmallVector<CallInst *, 2> Polls;
+  // Iterations per chunk; 0 when the polls are simply removed.
+  unsigned Stride = 0;
+  // The latch ends in an exit test: one way back to the header, one way out.
+  bool LatchExits = false;
+};
+
+static bool collectPollLoop(Loop &L, ScalarEvolution &SE, unsigned MaxStride,
+                            PollLoop &Out) {
+  if (!L.isInnermost() || !L.isLoopSimplifyForm()) return false;
+  BasicBlock *H = L.getHeader();
+  BasicBlock *P = L.getLoopPreheader();
+  BasicBlock *T = L.getLoopLatch();
+  if (!P || !T || H->isEHPad() || pred_size(H) != 2) return false;
+  auto *LatchBr = dyn_cast<BranchInst>(T->getTerminator());
+  if (!LatchBr || !isa<BranchInst>(P->getTerminator())) return false;
+
+  uint64_t Size = 0;
+  for (BasicBlock *BB : L.blocks()) {
+    for (Instruction &I : *BB) {
+      if (I.isDebugOrPseudoInst()) continue;
+      ++Size;
+      const auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB) continue;
+      if (isLoopPoll(I)) {
+        Out.Polls.push_back(cast<CallInst>(&I));
+        continue;
+      }
+      if (!isBoundedNonSafepointCall(*CB)) return false;
+      if (isa<MemIntrinsic>(CB)) Size += kLoopPollMaxInlineMemOp / 8;
+    }
+  }
+  if (Out.Polls.empty()) return false;
+
+  unsigned Stride = MaxStride;
+  while (Stride > kLoopPollMinStride && Stride * Size > kLoopPollChunkBudget) {
+    Stride >>= 1;
+  }
+  if (Stride < 2) return false;
+
+  Out.Preheader = P;
+  Out.Header = H;
+  Out.Latch = T;
+  unsigned MaxTrips = SE.getSmallConstantMaxTripCount(&L);
+  Out.Stride = (MaxTrips != 0 && MaxTrips <= Stride) ? 0 : Stride;
+  if (LatchBr->isConditional()) {
+    BasicBlock *S0 = LatchBr->getSuccessor(0), *S1 = LatchBr->getSuccessor(1);
+    Out.LatchExits = S0 != S1 && !L.contains(S0 == H ? S1 : S0);
+  }
+  return true;
+}
+
+static void stripMinePollLoop(Function &F, PollLoop &PL) {
+  CallInst *Poll = PL.Polls.front();
+  for (unsigned I = 1, E = PL.Polls.size(); I != E; ++I) {
+    PL.Polls[I]->eraseFromParent();
+  }
+  if (PL.Stride == 0) {
+    Poll->eraseFromParent();
+    ++gLoopPollsDropped;
+    return;
+  }
+  ++gLoopPollsStripMined;
+
+  LLVMContext &Ctx = F.getContext();
+  BasicBlock *P = PL.Preheader, *H = PL.Header, *T = PL.Latch;
+  DebugLoc DL = Poll->getDebugLoc();
+  auto *LatchBr = cast<BranchInst>(T->getTerminator());
+
+  BasicBlock *Chunk = BasicBlock::Create(Ctx, "helix.poll.chunk", &F, H);
+  BasicBlock *PollBB =
+      BasicBlock::Create(Ctx, "helix.poll.latch", &F, T->getNextNode());
+
+  // preheader -> chunk -> header, and poll -> chunk as the outer back edge.
+  P->getTerminator()->replaceSuccessorWith(H, Chunk);
+  IRBuilder<> ChunkB(Chunk);
+  ChunkB.SetCurrentDebugLocation(DL);
+  BranchInst *ChunkBr = ChunkB.CreateBr(H);
+  Poll->removeFromParent();
+  IRBuilder<> PollB(PollBB);
+  PollB.Insert(Poll);
+  PollB.SetCurrentDebugLocation(DL);
+  PollB.CreateBr(Chunk);
+
+  // Every value the loop carries is carried by the chunk loop as well.
+  ChunkB.SetInsertPoint(ChunkBr);
+  for (PHINode &PN : H->phis()) {
+    int FromP = PN.getBasicBlockIndex(P);
+    int FromT = PN.getBasicBlockIndex(T);
+    PHINode *Outer = ChunkB.CreatePHI(PN.getType(), 2, PN.getName() + ".chunk");
+    Outer->addIncoming(PN.getIncomingValue(FromP), P);
+    Outer->addIncoming(PN.getIncomingValue(FromT), PollBB);
+    PN.setIncomingValue(FromP, Outer);
+    PN.setIncomingBlock(FromP, Chunk);
+  }
+
+  Type *CountTy = Type::getInt32Ty(Ctx);
+  Constant *Stride = ConstantInt::get(CountTy, PL.Stride);
+  IRBuilder<> HeaderB(H, H->begin());
+  HeaderB.SetCurrentDebugLocation(DL);
+  PHINode *Count = HeaderB.CreatePHI(CountTy, 2, "helix.poll.count");
+  Count->addIncoming(ConstantInt::get(CountTy, 0), Chunk);
+
+  if (PL.LatchExits) {
+    // Fold the chunk test into the exit test so the inner loop gains no exit,
+    // then tell the two reasons apart outside of it. With two exits a value
+    // such as a running sum leaves the loop in two forms, which the loop
+    // vectorizer does not accept as a reduction.
+    bool HeaderOnTrue = LatchBr->getSuccessor(0) == H;
+    BasicBlock *Exit = LatchBr->getSuccessor(HeaderOnTrue ? 1 : 0);
+    Value *Cond = LatchBr->getCondition();
+    BasicBlock *Split = BasicBlock::Create(Ctx, "helix.poll.split", &F, PollBB);
+    IRBuilder<> LatchB(LatchBr);
+    Value *Next = LatchB.CreateAdd(Count, ConstantInt::get(CountTy, 1),
+                                   "helix.poll.count.next", /*HasNUW=*/true,
+                                   /*HasNSW=*/true);
+    Value *Both =
+        HeaderOnTrue
+            ? LatchB.CreateAnd(Cond, LatchB.CreateICmpULT(Next, Stride))
+            : LatchB.CreateOr(Cond, LatchB.CreateICmpUGE(Next, Stride));
+    LatchBr->setCondition(Both);
+    LatchBr->setSuccessor(HeaderOnTrue ? 1 : 0, Split);
+    IRBuilder<> SplitB(Split);
+    SplitB.SetCurrentDebugLocation(LatchBr->getDebugLoc());
+    if (HeaderOnTrue) SplitB.CreateCondBr(Cond, PollBB, Exit);
+    else SplitB.CreateCondBr(Cond, Exit, PollBB);
+    Exit->replacePhiUsesWith(T, Split);
+    Count->addIncoming(Next, T);
+    return;
+  }
+
+  // A loop that could not be rotated: count on the back edge and leave the
+  // exits as they are.
+  BasicBlock *BackEdge =
+      BasicBlock::Create(Ctx, "helix.poll.backedge", &F, PollBB);
+  LatchBr->replaceSuccessorWith(H, BackEdge);
+  H->replacePhiUsesWith(T, BackEdge);
+  IRBuilder<> BackB(BackEdge);
+  BackB.SetCurrentDebugLocation(DL);
+  Value *Next = BackB.CreateAdd(Count, ConstantInt::get(CountTy, 1),
+                                "helix.poll.count.next", /*HasNUW=*/true,
+                                /*HasNSW=*/true);
+  BranchInst *BackBr =
+      BackB.CreateCondBr(BackB.CreateICmpUGE(Next, Stride), PollBB, H);
+  if (MDNode *LoopID = LatchBr->getMetadata(LLVMContext::MD_loop)) {
+    BackBr->setMetadata(LLVMContext::MD_loop, LoopID);
+    LatchBr->setMetadata(LLVMContext::MD_loop, nullptr);
+  }
+  Count->addIncoming(Next, BackEdge);
+}
+
+// Addresses in loops that cannot reach a safepoint
+// -----------------------------------------------------------------------------
+//
+// The backend addresses an array element as
+//
+//     %p = getelementptr T, ptr addrspace(1) %array, i32 0, i32 1, i32 %i
+//     %a = addrspacecast ptr addrspace(1) %p to ptr
+//
+// so that the arithmetic stays on the managed pointer and only the final
+// address is raw. Scalar evolution does not look through an address space
+// cast, so the loop vectorizer sees every access as a load from an unrelated
+// address: without a hardware gather it gives up, with one it gathers what is
+// a plain run of consecutive elements.
+//
+// Inside an innermost loop with no safepoint, and for a base that does not
+// change in the loop, the two steps are swapped: the base is cast once in the
+// preheader and the element address is computed from the raw base, which is
+// the form the vectorizer recognizes as consecutive. Later passes may move the
+// raw base across a safepoint outside of the loop; `rematDerivedRawPtrs`
+// recomputes it from the managed pointer in front of each use, as it already
+// does for the raw field addresses that loop invariant code motion hoists.
+
+static bool loopRawAddressesEnabled() {
+  static int Cached = -1;
+  if (Cached < 0) {
+    const char *Env = std::getenv("GC_HELIX_LOOP_RAW_ADDRESSES");
+    StringRef V(Env ? Env : "");
+    Cached = (V == "0" || V.equals_insensitive("false")) ? 0 : 1;
+  }
+  return Cached == 1;
+}
+
+static bool isSafepointFreeLoop(const Loop &L) {
+  for (const BasicBlock *BB : L.blocks()) {
+    for (const Instruction &I : *BB) {
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (!isBoundedNonSafepointCall(*CB)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+static unsigned useRawBaseForLoopAddresses(Loop &L) {
+  BasicBlock *P = L.getLoopPreheader();
+  if (!P || !L.isInnermost() || !isSafepointFreeLoop(L)) return 0;
+
+  SmallVector<AddrSpaceCastInst *, 8> Work;
+  for (BasicBlock *BB : L.blocks()) {
+    for (Instruction &I : *BB) {
+      auto *ASC = dyn_cast<AddrSpaceCastInst>(&I);
+      if (!ASC || !isGCPtrType(ASC->getSrcTy()) ||
+          !ASC->getDestTy()->isPointerTy() ||
+          ASC->getDestTy()->getPointerAddressSpace() != 0) {
+        continue;
+      }
+      auto *GEP = dyn_cast<GetElementPtrInst>(ASC->getPointerOperand());
+      if (!GEP || !L.contains(GEP)) continue;
+      auto *BaseI = dyn_cast<Instruction>(GEP->getPointerOperand());
+      if (BaseI && L.contains(BaseI)) continue;
+      // Only addresses that are read or written right here, in the loop.
+      bool OnlyMemoryUses = !ASC->use_empty();
+      for (const Use &U : ASC->uses()) {
+        const auto *UI = cast<Instruction>(U.getUser());
+        unsigned Op = U.getOperandNo();
+        bool IsAddress =
+            (isa<LoadInst>(UI) && Op == LoadInst::getPointerOperandIndex()) ||
+            (isa<StoreInst>(UI) && Op == StoreInst::getPointerOperandIndex());
+        if (!IsAddress || !L.contains(UI)) {
+          OnlyMemoryUses = false;
+          break;
+        }
+      }
+      if (OnlyMemoryUses) Work.push_back(ASC);
+    }
+  }
+
+  DenseMap<Value *, Value *> RawBases;
+  IRBuilder<> PreB(P->getTerminator());
+  for (AddrSpaceCastInst *ASC : Work) {
+    auto *GEP = cast<GetElementPtrInst>(ASC->getPointerOperand());
+    Value *Base = GEP->getPointerOperand();
+    Value *&Raw = RawBases[Base];
+    if (!Raw) {
+      Raw = PreB.CreateAddrSpaceCast(Base, ASC->getDestTy(),
+                                     Base->getName() + ".raw");
+    }
+    IRBuilder<> B(ASC);
+    SmallVector<Value *, 4> Indices(GEP->indices());
+    Value *Addr =
+        GEP->isInBounds()
+            ? B.CreateInBoundsGEP(GEP->getSourceElementType(), Raw, Indices)
+            : B.CreateGEP(GEP->getSourceElementType(), Raw, Indices);
+    Addr->takeName(ASC);
+    ASC->replaceAllUsesWith(Addr);
+    ASC->eraseFromParent();
+    if (GEP->use_empty()) GEP->eraseFromParent();
+  }
+  return Work.size();
+}
+
+struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
+  // Returns whether the function changed; the analyses are invalidated then.
+  static bool stripMinePolls(Function &F, FunctionAnalysisManager &FAM,
+                             unsigned MaxStride) {
+    SmallVector<PollLoop, 4> Work;
+    auto Collect = [&]() {
+      Work.clear();
+      LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+      if (LI.empty()) return;
+      ScalarEvolution &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
+      for (Loop *L : LI.getLoopsInPreorder()) {
+        PollLoop PL;
+        if (collectPollLoop(*L, SE, MaxStride, PL)) {
+          Work.push_back(std::move(PL));
+        }
+      }
+    };
+    Collect();
+    if (Work.empty()) return false;
+
+    // The pipeline has rotated loops before this point, but it stops at a
+    // header it would have to hoist a check out of first, which the poll
+    // forbids. Bottom-tested loops are the ones the chunk test folds into.
+    if (any_of(Work, [](const PollLoop &PL) {
+          return PL.Stride != 0 && !PL.LatchExits;
+        })) {
+      FunctionPassManager Rotate;
+      Rotate.addPass(createFunctionToLoopPassAdaptor(LoopRotatePass()));
+      PreservedAnalyses PA = Rotate.run(F, FAM);
+      FAM.invalidate(F, PA);
+      Collect();
+      if (Work.empty()) return true;
+    }
+
+    // Innermost loops are disjoint and each rewrite is local to its loop, so
+    // none of them needs the analyses, which are stale from here on.
+    for (PollLoop &PL : Work) stripMinePollLoop(F, PL);
+    FAM.invalidate(F, PreservedAnalyses::none());
+    return true;
+  }
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM) {
+    if (F.isDeclaration() || !F.hasGC() || F.getGC() != "statepoint-example") {
+      return PreservedAnalyses::all();
+    }
+
+    bool StripMined = false;
+    unsigned MaxStride = loopPollMaxStride();
+    const Function *Yield = F.getParent()->getFunction(kGCYieldName);
+    if (MaxStride >= 2 && Yield && !Yield->use_empty()) {
+      StripMined = stripMinePolls(F, FAM, MaxStride);
+    }
+
+    unsigned RawAddresses = 0;
+    if (loopRawAddressesEnabled()) {
+      LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
+      for (Loop *L : LI.getLoopsInPreorder()) {
+        RawAddresses += useRawBaseForLoopAddresses(*L);
+      }
+      gLoopRawAddresses += RawAddresses;
+    }
+
+    if (!StripMined) {
+      if (RawAddresses == 0) return PreservedAnalyses::all();
+      PreservedAnalyses PA;
+      PA.preserveSet<CFGAnalyses>();
+      return PA;
+    }
+    if (RawAddresses != 0) FAM.invalidate(F, PreservedAnalyses::none());
+
+    // What the poll kept in the loop: invariant loads and the checks on them.
+    FunctionPassManager Cleanup;
+    LoopPassManager LPM;
+    LPM.addPass(LICMPass(LICMOptions()));
+    LPM.addPass(IndVarSimplifyPass());
+    Cleanup.addPass(
+        createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/true));
+    Cleanup.addPass(GVNPass());
+    Cleanup.addPass(CorrelatedValuePropagationPass());
+    Cleanup.addPass(InstCombinePass());
+    Cleanup.addPass(SimplifyCFGPass());
+    Cleanup.run(F, FAM);
+    return PreservedAnalyses::none();
+  }
+};
+
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     HelixStatepointStats Stats;
@@ -2352,7 +2785,10 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " late_decodes_repaired=" << Stats.LateDecodesRepaired
              << " late_encodes_repaired=" << Stats.LateEncodesRepaired
              << " late_round_trips_folded=" << Stats.LateRoundTripsFolded
-             << " late_helpers_inlined=" << Stats.LateHelpersInlined << "\n";
+             << " late_helpers_inlined=" << Stats.LateHelpersInlined
+             << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
+             << " loop_polls_dropped=" << gLoopPollsDropped.load()
+             << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
     }
     return (Stats.StatepointsEmitted > 0 || Stats.LateHelpersInlined > 0 ||
             Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0)
@@ -2367,6 +2803,18 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo
 llvmGetPassPluginInfo() {
   return {LLVM_PLUGIN_API_VERSION, "HelixStatepointPlugin", LLVM_VERSION_STRING,
           [](PassBuilder &PB) {
+            PB.registerScalarOptimizerLateEPCallback(
+                [](FunctionPassManager &FPM, OptimizationLevel) {
+                  FPM.addPass(HelixLoopPollPass());
+                });
+            // `opt -passes=helix-loop-poll`, for the regression tests.
+            PB.registerPipelineParsingCallback(
+                [](StringRef Name, FunctionPassManager &FPM,
+                   ArrayRef<PassBuilder::PipelineElement>) {
+                  if (Name != "helix-loop-poll") return false;
+                  FPM.addPass(HelixLoopPollPass());
+                  return true;
+                });
             PB.registerOptimizerLastEPCallback(
 #if LLVM_VERSION_MAJOR >= 20
                 [](ModulePassManager &MPM, OptimizationLevel,
