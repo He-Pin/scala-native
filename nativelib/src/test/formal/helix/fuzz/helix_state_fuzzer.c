@@ -37,7 +37,7 @@
 #include "gc/helix/HelixCollector.h"
 #include "gc/helix/HelixCollectorInternal.h"
 
-// Minimal standalone runtime stubs (matching helix_gc_test.c)
+// Minimal standalone runtime stubs (matching helix/helix_test_common.c)
 SN_ThreadLocal ThreadInfo currentThreadInfo = {0};
 #ifdef USES_COMPACT_CLASS_REF
 char __scalanative_class_base[8192] __attribute__((aligned(64)));

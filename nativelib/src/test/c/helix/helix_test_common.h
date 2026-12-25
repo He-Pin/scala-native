@@ -1,0 +1,401 @@
+// Shared declarations, runtime stubs, RTTIs, and barrier helpers for the
+// modular Helix GC C test suite.
+#ifndef HELIX_TEST_COMMON_H
+#define HELIX_TEST_COMMON_H
+
+#ifdef NDEBUG
+#error "Helix GC C tests rely on assert(); build without -DNDEBUG."
+#endif
+
+#ifdef _WIN32
+#define setenv(name, value, overwrite) _putenv_s((name), (value))
+#endif
+
+// Comprehensive unit, algorithmic, concurrency, and long-running soak test
+// suite for Helix GC (Group-wise Concurrent Copying Generational GC).
+//
+// Build & run into target/Debug/ or target/Release/.
+
+#define _GNU_SOURCE
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/membarrier.h>)
+#include <linux/membarrier.h>
+#endif
+#endif
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
+#ifndef MEMBARRIER_CMD_QUERY
+#define MEMBARRIER_CMD_QUERY 0
+#endif
+#ifndef MEMBARRIER_CMD_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_PRIVATE_EXPEDITED (1 << 3)
+#endif
+#ifndef MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+#define MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED (1 << 4)
+#endif
+#endif
+
+#include "objectHeader.h"
+#include "nativeThreadTLS.h"
+#include "stackOverflowGuards.h"
+#include "staticRoots.h"
+#include "gc/shared/GCConfig.h"
+#include "gc/shared/ScalaNativeGC.h"
+#include "gc/shared/GCHooks.h"
+#include "gc/shared/Parsing.h"
+#include "gc/shared/Time.h"
+#include "gc/helix/HelixConstants.h"
+#include "gc/helix/HelixObject.h"
+#include "gc/helix/HelixBitmap.h"
+#include "gc/helix/HelixPolicy.h"
+#include "gc/helix/HelixVerify.h"
+#include "gc/helix/HelixCRDT.h"
+#include "gc/helix/HelixRegion.h"
+#include "gc/helix/HelixGrouping.h"
+#include "gc/helix/HelixHeap.h"
+#include "gc/helix/HelixBarrier.h"
+#include "gc/helix/HelixMutator.h"
+#include "gc/helix/HelixSimd.h"
+#include "gc/helix/HelixSynchronizer.h"
+#ifdef __APPLE__
+// All Mach headers that reference `thread_t`/`semaphore_t` must stay inside
+// this rename window so they never collide with Scala Native's GC typedefs.
+#define thread_t sn_mach_thread_t
+#define semaphore_t sn_mach_semaphore_t
+#include <mach/mach_init.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_statistics.h>
+#undef thread_t
+#undef semaphore_t
+#endif
+#include "gc/helix/HelixCollector.h"
+#include "gc/helix/HelixAssist.h"
+#include "gc/helix/HelixCollectorInternal.h"
+
+// =============================================================================
+// Shared runtime stubs & test harness globals
+// =============================================================================
+extern SN_ThreadLocal jmp_buf *oomCatchBuf;
+extern SN_ThreadLocal void *oomCaughtError;
+extern SN_ThreadLocal bool oomCaughtWasFallback;
+extern uint64_t mockFallbackOomSentinel;
+
+extern SN_ThreadLocal void *mockCurrentThread;
+extern SN_ThreadLocal void *mockCurrentNativeThread;
+extern SN_ThreadLocal void *mockCurrentLockStack;
+
+// =============================================================================
+// Synthetic test object types & RTTIs
+// =============================================================================
+typedef struct TestNode {
+    ObjectHeader header;
+    HelixRef_t next;
+    HelixRef_t aux;
+    uint64_t magic;
+    uint64_t id;
+    uint64_t payload[4];
+} TestNode;
+
+typedef struct TestWeakRef {
+    ObjectHeader header;
+    HelixRef_t referent;
+    uint64_t tag;
+} TestWeakRef;
+
+typedef struct TestRawPtrHolder {
+    ObjectHeader header;
+    void *rawPtr;
+    uint64_t tag;
+} TestRawPtrHolder;
+
+typedef struct MockSuspendedStacks {
+    ObjectHeader header;
+    void *capturedStackBuf;
+    uint64_t markedInCycle;
+} MockSuspendedStacks;
+
+typedef struct MockCapturedStack {
+    uintptr_t words[16];
+    _Atomic(uint_fast64_t) markedIn;
+    uint_fast64_t capturedIn;
+    uintptr_t *extraWords;
+    size_t extraWordCount;
+    bool skipScan;
+    bool emptyRange;
+} MockCapturedStack;
+
+extern Rtti *nodeRtti;
+extern Rtti *objArrayRtti;
+extern Rtti *byteArrayRtti;
+extern Rtti *blobArrayRtti;
+extern Rtti *weakRefRtti;
+extern Rtti *rawPtrHolderRtti;
+extern Rtti *suspendedStacksRtti;
+extern Rtti *emptyObjRtti;
+extern Rtti *charArrayRtti;
+
+extern atomic_int weakCallbackCount;
+extern atomic_uint_fast64_t mockVThreadTracerCalls;
+extern bool startupLazyInvariantsVerified;
+
+void initTestRttis(void);
+TestNode *allocNode(uint64_t id);
+void verifyNode(const TestNode *n, uint64_t expectedId);
+void testWeakCallback(void);
+void scrubStackFrame(void);
+void test61ScrubStack(void);
+void mockVThreadStackTracer(void **fields, GC_ScanRangeFn *scan, void *ctx);
+void quiesceBgGcBegin(void);
+void quiesceBgGcEnd(void);
+void dirtyAndDiscardLifecycles(void);
+void verifyStartupLazyInvariantsImmediatelyAfterInit(void);
+
+// Raw (barrier-free) compressed/wide field slot helpers for STW/setup checks.
+static inline void *helixRawLoadField(const void *slot) {
+    return (void *)HelixSlot_Load((void *)slot, false, memory_order_acquire);
+}
+static inline void helixRawStoreField(void *slot, const void *val) {
+    HelixSlot_Store(slot, false, (uintptr_t)val, memory_order_release);
+}
+
+// Simulated LLVM-lowered wide reference load (stack/custom root / wide field)
+static inline void *helixLoadWideRef(_Atomic(uintptr_t) *slot) {
+    void *val = (void *)atomic_load_explicit(slot, memory_order_acquire);
+    uintptr_t off = (uintptr_t)val - scalanative_GC_helix_heap_base;
+    if (off < scalanative_GC_helix_heap_size) {
+        size_t rIdx = off >> scalanative_GC_helix_region_shift;
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_cset_table[rIdx],
+                memory_order_relaxed) != 0) {
+            val = scalanative_GC_helix_load_barrier_wide(val, (void *)slot);
+        }
+    }
+    return val;
+}
+
+static inline void *helixLoadWideRefNonAtomic(uintptr_t *slot) {
+    return helixLoadWideRef((_Atomic(uintptr_t) *)slot);
+}
+
+// Simulated LLVM-lowered wide reference store (SATB + store + Card)
+static inline void helixStoreWideRef(_Atomic(uintptr_t) *slot, void *val) {
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+            memory_order_acquire) != 0) {
+        scalanative_GC_helix_satb_barrier_wide((void *)slot);
+    }
+    atomic_store_explicit(slot, (uintptr_t)val, memory_order_release);
+    if (val != NULL) {
+        uintptr_t off = (uintptr_t)slot - scalanative_GC_helix_heap_base;
+        if (off < scalanative_GC_helix_heap_size) {
+            size_t cardIdx = off >> HELIX_CARD_SHIFT;
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_card_table[cardIdx],
+                1, memory_order_relaxed);
+        }
+    }
+}
+
+static inline void helixStoreWideRefNonAtomic(uintptr_t *slot, void *val) {
+    helixStoreWideRef((_Atomic(uintptr_t) *)slot, val);
+}
+
+#ifdef SCALANATIVE_HELIX_COMPRESSED_REFS
+static inline void *helixLoadFieldRef(_Atomic(uint32_t) *slot) {
+    uint32_t enc = atomic_load_explicit(slot, memory_order_acquire);
+    void *val = (void *)HelixCompressed_Decode(enc);
+    uintptr_t off = (uintptr_t)val - scalanative_GC_helix_heap_base;
+    if (off < scalanative_GC_helix_heap_size) {
+        size_t rIdx = off >> scalanative_GC_helix_region_shift;
+        if (atomic_load_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_cset_table[rIdx],
+                memory_order_relaxed) != 0) {
+            val = scalanative_GC_helix_load_barrier(val, (void *)slot);
+        }
+    }
+    return val;
+}
+
+static inline void *helixLoadFieldRefNonAtomic(uint32_t *slot) {
+    return helixLoadFieldRef((_Atomic(uint32_t) *)slot);
+}
+
+static inline void helixStoreFieldRef(_Atomic(uint32_t) *slot, void *val) {
+    if (atomic_load_explicit(
+            (_Atomic(uint8_t) *)&scalanative_GC_helix_marking_active,
+            memory_order_acquire) != 0) {
+        scalanative_GC_helix_satb_barrier((void *)slot);
+    }
+    uint32_t enc = HelixCompressed_Encode((uintptr_t)val);
+    atomic_store_explicit(slot, enc, memory_order_release);
+    if (val != NULL) {
+        uintptr_t off = (uintptr_t)slot - scalanative_GC_helix_heap_base;
+        if (off < scalanative_GC_helix_heap_size) {
+            size_t cardIdx = off >> HELIX_CARD_SHIFT;
+            atomic_store_explicit(
+                (_Atomic(uint8_t) *)&scalanative_GC_helix_card_table[cardIdx],
+                1, memory_order_relaxed);
+        }
+    }
+}
+
+static inline void helixStoreFieldRefNonAtomic(uint32_t *slot, void *val) {
+    helixStoreFieldRef((_Atomic(uint32_t) *)slot, val);
+}
+
+#define helixLoadRef(slot)                                                     \
+    _Generic((slot),                                                           \
+        _Atomic(uint32_t) *: helixLoadFieldRef,                                \
+        uint32_t *: helixLoadFieldRefNonAtomic,                                \
+        _Atomic(uintptr_t) *: helixLoadWideRef,                                \
+        uintptr_t *: helixLoadWideRefNonAtomic)(slot)
+
+#define helixStoreRef(slot, val)                                               \
+    _Generic((slot),                                                           \
+        _Atomic(uint32_t) *: helixStoreFieldRef,                               \
+        uint32_t *: helixStoreFieldRefNonAtomic,                               \
+        _Atomic(uintptr_t) *: helixStoreWideRef,                               \
+        uintptr_t *: helixStoreWideRefNonAtomic)((slot), (val))
+#else
+#define helixLoadRef(slot)                                                     \
+    _Generic((slot),                                                           \
+        _Atomic(uintptr_t) *: helixLoadWideRef,                                \
+        uintptr_t *: helixLoadWideRefNonAtomic)(slot)
+
+#define helixStoreRef(slot, val)                                               \
+    _Generic((slot),                                                           \
+        _Atomic(uintptr_t) *: helixStoreWideRef,                               \
+        uintptr_t *: helixStoreWideRefNonAtomic)((slot), (val))
+#endif
+
+static inline void raiseTestDirtyLimit(HelixRegion *r, uintptr_t minDirty) {
+    uintptr_t cur = atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+    while (cur < minDirty) {
+        if (atomic_compare_exchange_weak_explicit(
+                &r->dirtyLimit, &cur, minDirty, memory_order_release,
+                memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+// =============================================================================
+// Modular test suite entrypoints (executed in order by helix_test_main.c)
+// =============================================================================
+void test_bitmap(void);
+void test_crdt(void);
+void test_grouping(void);
+void test_plab_undo_retire_dirty_limit_and_active_young_verify(void);
+void test_young_gc_and_pinning(void);
+void test_old_group_gc_and_crdt(void);
+void test_barriers_cas_and_arraycopy(void);
+void test_humongous_and_weak_refs(void);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+void test_multithreaded_online_soak(void);
+#endif
+void test_virtual_thread_support(void);
+void test_compact_object_headers(void);
+void test_compact_strings_support(void);
+void test_pr5082_signals_and_async_weakref_callback(void);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+void test_pr5766_lockfree_mutator_admit(void);
+#endif
+void test_pr5792_alignment_workstack_and_recoverable_oom(void);
+void test_lazy_slice_zeroing_and_pinned_young_tenuring(void);
+void test_intragroup_pinned_old_region_updates_peer_refs(void);
+void test_concurrent_weak_reference_processing(void);
+void test_header_identity_hash_and_active_copy_region_packing(void);
+void test_adaptive_young_pacing_and_lvb_mid_path(void);
+void test_v6_fast_alloc_layout_and_exact_metrics(void);
+void test_double_card_table_swap_and_pinned_young_single_pass(void);
+void test_green_tea_span_marking_and_simd(void);
+void test_inplace_tenured_young_anchors_only_old_mark(void);
+void test_old_group_linear_predrain_and_shared_tlab_snapshot(void);
+void test_parallel_deferred_reclaim_and_multitb_region_sizing(void);
+void test_root_filter_young_only_and_old_group(void);
+void test_old_lvb_copy_queue_and_young_mark_separation(void);
+void test_lp64_atomics_and_satb_livebitmap_filter(void);
+void test_stats_exit_deadlock_and_races(void);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+void test_corunning_young_during_old_phase1_mark(void);
+#endif
+void test_large_crosscard_old_array_and_crdt_race(void);
+#ifndef _WIN32
+void test_posix_fork_after_gc_and_active_flags(void);
+#endif
+void test_clone_barrier_weak_reference(void);
+void test_old_weakref_to_pinned_young_keeps_card_dirty(void);
+#ifndef _WIN32
+void test_fork_recovery_materializing_and_non_cset_0b11(void);
+#endif
+void test_pointer_free_leaf_bypass(void);
+void test_simd_swar_cards_and_active_prefix_sweep(void);
+void test_preemptive_old_phase4_fullcore_young_gc(void);
+void test_two_gear_cursor_and_humongous_work_span_balance(void);
+void test_resumed_vt_prune_table_shrink_and_tail_decay(void);
+void test_power_of_2_work_chunks_and_medium_tlab_bypass(void);
+void test_striped_active_region_pool_and_anti_orphan_race(void);
+void test_lowest_address_free_bitmaps_and_humongous_run(void);
+void test_dynamic_tenuring_and_adaptive_tlab(void);
+void test_full_stw_pin_aware_sweep_and_recycled_gaps(void);
+void test_worker_slot_skew_oracle_and_cache_line_audit(void);
+void test_phase4_delta_to_rset_demotion(void);
+void test_stw_parallel_root_stealing_and_vt_young_clean_skip(void);
+void test_young_promo_from_young_only_card_marks_old_delta(void);
+void test_chasing_mode_lifecycle_and_emergency_reserve_cas(void);
+void test_asymmetric_membarrier_safepoint_handshake(void);
+void test_verified_evac_live_old_filter_and_fixed_cap_decay(void);
+void test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void);
+void test_zeroed_blob_rescue_materialize_reserve_and_skip_escalation(void);
+void test_satb_stale_slot_safety_and_humongous_reserve_protection(void);
+void test_vt_unpark_old_satb_snapshot_and_signal_reentrant_admit(void);
+void test_compressed_references_end_to_end(void);
+void test_wave1_old_leaf_pin_dirty_forkjoin_chase_lev_and_array_slices(void);
+void test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void);
+void test_wave2b0_verify_quarantine_stress_evac_race_jitter_and_policy(void);
+void test_wave2b1_memory_control_cgroup_softmax_pretouch_and_epsilon(void);
+void test_wave2b2_span_ring_simd_filter_checkmark_and_histogram(void);
+void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void);
+void test_wave2b3_medium_super_regions_and_new_simd(void);
+void test_pr5430_runtime_class_pool_compressed_refs_and_roots(void);
+void test_wave2b4_game_loop_pcore_reservation_and_frame_hint(void);
+void test_wave31_pinned_young_tenure_tams_and_phase4_young_limit(void);
+void test_wave31_step1_no_corpse_resurrection_and_array_slice_drain(void);
+void test_wave31_near_cap_young_reserve_decay_guard_and_medium_copy_isolation(
+    void);
+void test_wave32_nommu_backing_store_arena_and_playdate_realloc(void);
+void test_wave32_micro_regions_16k_32k_and_odd_rset_cards(void);
+void test_boxed_interior_pointers_keep_young_medium_humongous_alive(void);
+void test_workqueue_lockfree_mpsc_and_free_cache(void);
+void test_wave_c3_striped_pinned_pool_and_probe_rehash(void);
+void test_wave_c5_simd_freq_sketch_decay_and_grouping(void);
+void test_wave_c4_window_climber_young_ratio_pacing(void);
+void test_wave_c6_decay_wheel_pacer_and_cyclic_simd(void);
+void test_wave_c7_verify_conservation_orphans_full_and_specials(void);
+
+#endif // HELIX_TEST_COMMON_H

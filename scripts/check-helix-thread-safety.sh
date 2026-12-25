@@ -106,11 +106,52 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   BASE_FLAGS+=(-Wunguarded-availability-new -mmacosx-version-min=10.13)
 fi
 
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+JOBS="${HELIX_TSA_JOBS:-$NCPU}"
+case "$JOBS" in
+  ''|*[!0-9]*) echo "ERROR: HELIX_TSA_JOBS must be a positive integer, got '$JOBS'" >&2; exit 2 ;;
+esac
+JOBS=$((10#$JOBS))
+if [[ "$JOBS" -lt 1 ]]; then
+  echo "ERROR: HELIX_TSA_JOBS must be >= 1, got '$JOBS'" >&2
+  exit 2
+fi
+if [[ "$JOBS" -gt 8 ]]; then JOBS=8; fi
+
 COUNT=0
+PIDS=()
+cleanup_tsa() {
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    kill "${PIDS[@]}" 2>/dev/null || true
+  fi
+}
+trap cleanup_tsa EXIT
+trap 'cleanup_tsa; exit 130' INT
+trap 'cleanup_tsa; exit 143' TERM
+FAIL=0
 for f in "$ROOT"/nativelib/src/main/resources/scala-native/gc/helix/*.c; do
-  "$CC" "${BASE_FLAGS[@]}" "$f"
-  "$CC" "${BASE_FLAGS[@]}" -DSCALANATIVE_HELIX_COMPRESSED_REFS=1 -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3 "$f"
+  (
+    "$CC" "${BASE_FLAGS[@]}" "$f" && \
+    "$CC" "${BASE_FLAGS[@]}" -DSCALANATIVE_HELIX_COMPRESSED_REFS=1 -DSCALANATIVE_HELIX_COMPRESSED_SHIFT=3 "$f"
+  ) &
+  PIDS+=("$!")
   COUNT=$((COUNT + 1))
+  if [[ "${#PIDS[@]}" -ge "$JOBS" ]]; then
+    for pid in "${PIDS[@]}"; do
+      if ! wait "$pid"; then FAIL=1; fi
+    done
+    PIDS=()
+  fi
 done
-echo "  [Gate B PASS] Verified $COUNT Helix C translation units (wide + compressed) with -Wthread-safety -Werror."
+if [[ "${#PIDS[@]}" -gt 0 ]]; then
+  for pid in "${PIDS[@]}"; do
+    if ! wait "$pid"; then FAIL=1; fi
+  done
+  PIDS=()
+fi
+if [[ "$FAIL" -ne 0 ]]; then
+  echo "FAIL [Thread-Safety Gate B]: one or more Helix C TUs failed -Wthread-safety audit." >&2
+  exit 1
+fi
+echo "  [Gate B PASS] Verified $COUNT Helix C translation units (wide + compressed, jobs=$JOBS) with -Wthread-safety -Werror."
 echo "ALL HELIX GC THREAD-SAFETY & AVAILABILITY GATES PASSED."

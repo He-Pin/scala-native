@@ -4787,7 +4787,9 @@ size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap) {
     // Runs strictly inside STW while all mutators are parked at safepoints.
     size_t flushed = 0U;
     if (atomic_load_explicit(&heap->specialPendingHead, memory_order_acquire) !=
-        NULL) {
+            NULL ||
+        atomic_load_explicit(&heap->specialDrainStatus, memory_order_acquire) !=
+            HELIX_SPECIAL_DRAIN_IDLE) {
         HelixSpecialChunk *toFree = NULL;
         helix_mutex_lock(&heap->specialObjectsLock);
         bool ok = helixDrainPendingSpecialChunksLocked(heap, &toFree, &flushed);
