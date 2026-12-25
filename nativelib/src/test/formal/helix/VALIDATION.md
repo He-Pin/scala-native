@@ -44,7 +44,7 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
 
 ### Layer 6 — GenMC RC11 & ARMv8 DPOR Lock-Free Weak-Memory Verification
 - **Runner**: `scripts/check-helix-genmc.sh` (`REQUIRE_GENMC=1` or `REQUIRE_ALL_FORMAL=1` fails closed in CI; auto-detects native `genmc` or Docker `genmc/genmc:latest`; mounts production Helix headers `-I.../gc/helix` for zero-drift direct `#include` kernels; wired as `[4c/5]` of `check-helix-formal.sh`).
-- **20 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail, plus dedicated secondary negative self-tests wired in `scripts/check-helix-genmc.sh` including `-DHELIX_GENMC_BROKEN_RELAXED_MODEL=1` on #20 `termination_rendezvous_dpor.c` and `-DHELIX_GENMC_BROKEN_ACQREL_MODEL=1` on #13 `assist_gate_dpor.c`) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
+- **21 Microkernels (`nativelib/src/test/formal/helix/genmc/*.c`)**, each passing **Gate A** (negative self-test `-DHELIX_GENMC_BROKEN_MODEL=1` MUST fail, plus dedicated secondary negative self-tests wired in `scripts/check-helix-genmc.sh` including `-DHELIX_GENMC_BROKEN_RELAXED_MODEL=1` on #20 `termination_rendezvous_dpor.c` and `-DHELIX_GENMC_BROKEN_ACQREL_MODEL=1` on #13 `assist_gate_dpor.c`) and **Gate B** (zero errors, zero unexpected unordered-write warnings, `> 0` complete executions without `--unroll` truncation under BOTH `--rc11` and `--arm8`):
   1. `span_queue_dpor.c` (Green Tea `spanQueueState` + `liveBitmap` + Dekker re-check)
   2. `two_gear_cursor_dpor.c` (Two-Gear monotonic CAS card cursor)
   3. `bitmap_materialize_dpor.c` (`bitmapState` exclusive materialization)
@@ -65,6 +65,7 @@ Any change touching Helix GC concurrency protocols, barriers, card/region parall
   18. `worker_spin_park_dpor.c` (OWST spin-park-to-condvar `workerSignalEpoch`/`ttspActive` transition + `runningWorkersHint` join & shutdown zero-lost-wakeup / zero use-after-finish)
   19. `span_ring_spmc_dpor.c` (zero-drift direct `#include "HelixSpanRing.h"`: delayed batch spill, owner `HelixSpanLocal_Pop` vs thief `helixSpanSpmcPopBatch` `CAS(head)` race, wraparound reuse, overflow fallback, and Dekker `spanWorkMask` clear-vs-spill completeness)
   20. `termination_rendezvous_dpor.c` (zero-drift direct `#include "HelixSpanRing.h"`: multi-queue `oldMarkWorkingWorkers` / `youngEvacWorkingWorkers` active-worker termination rendezvous across `objQueue` + per-worker `HelixSpanRing` SPMC slots + independent Gate A2 `-DHELIX_GENMC_BROKEN_RELAXED_MODEL=1` visibility self-test)
+  21. `caffeine_mpsc_drain_dpor.c` (Caffeine-style lock-free MPSC Treiber push on `specialPendingHead` + 3-state `specialDrainStatus` (`IDLE -> PROCESSING <-> PROCESSING_MORE`) Drain-by-Winner flat-combining across 3 concurrent producers proving 100% lossless zero-stranded-chunk drain and race-free payload handoff under RC11 & ARMv8)
 
 ### Layer 7 — Zero-Drift Direct-C, Mixed-Size, Runtime Verifier & Whitebox Coverage-Fuzz Gates
 Directly check real production C11 source files and compiled Helix binaries (zero hand-copied mirror models; wired into `[4d/5]` of `scripts/check-helix-formal.sh`, executed in BOTH `--quick` and full modes; `REQUIRE_ALL_FORMAL=1` fails closed across ALL Layer-6/7 tools):
@@ -88,7 +89,7 @@ REQUIRE_ALL_FORMAL=1 ./scripts/check-helix-formal.sh --quick
 ./scripts/check-helix-pacing.py                              # Layer 5 full 150-trace DES + Hypothesis
 ./scripts/check-helix-roofline.py                            # Layer 4 Roofline + host offsetof isolation
 ./scripts/check-helix-mca.sh                                 # Layer 4 SIMD / instruction budget + llvm-mca
-REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh               # Layer 6 all 20 RC11 + ARMv8 DPOR kernels
+REQUIRE_GENMC=1 ./scripts/check-helix-genmc.sh               # Layer 6 all 21 RC11 + ARMv8 DPOR kernels
 ./scripts/check-helix-thread-safety.sh                       # Layer 7 Clang -Wthread-safety + OS availability gate
 REQUIRE_CBMC=1 ./scripts/check-helix-cbmc.sh                 # Layer 7 CBMC 7 real-C bit-precise harnesses (13 runs: --64 & --32 --arch i386)
 REQUIRE_HERD7=1 ./scripts/check-helix-herd7.sh               # Layer 7 herd7 10 mixed-size ARMv8/NEON proofs

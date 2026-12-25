@@ -398,9 +398,9 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
     if (convertedNonYoungToYoung) {
         // Any specialObject residing in an OLD region converted back to YOUNG
         // must no longer be skipped by Finish-Young's `specialOldPrefix`.
-        mutex_lock(&heap->specialObjectsLock);
+        helix_mutex_lock(&heap->specialObjectsLock);
         heap->specialOldPrefix = 0U;
-        mutex_unlock(&heap->specialObjectsLock);
+        helix_mutex_unlock(&heap->specialObjectsLock);
     }
     return gapsPushed;
 }
@@ -522,8 +522,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
         t->oldLvbBuf.count = 0U;
     }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixHeap_ClearRecycledGaps(heap);
     (void)HelixVerify_FlushQuarantine(heap);
 
@@ -599,9 +598,10 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // pin-aware sweep may convert surviving pinned Old regions with recycled
     // gaps back to HELIX_REGION_YOUNG, so every suspended VT must re-verify on
     // the next Young GC.
-    mutex_lock(&heap->specialObjectsLock);
+    HelixHeap_DrainPendingSpecialChunks(heap);
+    helix_mutex_lock(&heap->specialObjectsLock);
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
-    mutex_unlock(&heap->specialObjectsLock);
+    helix_mutex_unlock(&heap->specialObjectsLock);
 
     // Parallel full mark using all available CPU cores (Chasing thread count).
     // Do NOT pre-scan specialObjects before marking: HELIX_TASK_FULL_MARK runs
@@ -709,8 +709,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // so compactPlab never copies into an existing sparse Old region (with
     // liveBytes > 0) that a later iteration of this loop would mark CSet!
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);

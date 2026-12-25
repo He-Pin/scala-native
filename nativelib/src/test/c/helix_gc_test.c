@@ -14056,7 +14056,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
 
         // Verify uObj was pruned from specialObjects while pObj remained.
         bool sawU = false, sawP = false;
-        mutex_lock(&helixHeap.specialObjectsLock);
+        helix_mutex_lock(&helixHeap.specialObjectsLock);
         for (size_t si = 0U; si < helixHeap.specialObjectCount; si++) {
             if (helixHeap.specialObjects[si].obj == uObj)
                 sawU = true;
@@ -14071,7 +14071,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
             }
         }
         helixHeap.specialObjectCount = wIdx;
-        mutex_unlock(&helixHeap.specialObjectsLock);
+        helix_mutex_unlock(&helixHeap.specialObjectsLock);
         assert(!sawU && sawP);
 
         HelixHeap_UnregisterWeakSlots(&helixHeap, weakArr);
@@ -18959,7 +18959,13 @@ static NOINLINE size_t test68RunBatchSurvivorScenario(Rtti *boxedPtrRtti,
     test61ScrubStack();
     HelixCollector_CollectYoung(&helixHeap, true);
     // Exact equality checks both completeness (zero dropped entries across
-    // overflow + tail flushes) and zero spurious duplicate registrations.
+    // MPSC overflow + Caffeine Drain-by-Winner + tail flushes) and zero
+    // spurious duplicate registrations.
+    assert(atomic_load_explicit(&helixHeap.specialPendingHead,
+                                memory_order_acquire) == NULL);
+    assert(atomic_load_explicit(&helixHeap.specialDrainStatus,
+                                memory_order_acquire) ==
+           HELIX_SPECIAL_DRAIN_IDLE);
     assert(helixHeap.specialObjectCount ==
            specBeforeBatch + TEST68_BATCH_SURVIVOR_COUNT);
 
@@ -18990,6 +18996,171 @@ static NOINLINE size_t test68RunBatchSurvivorScenario(Rtti *boxedPtrRtti,
                base[4095] == test68BatchPatternByte(4095U));
     }
     return specBeforeBatch;
+}
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct Test68CaffeineMtArg {
+    Rtti *boxedPtrRtti;
+    void **holderArrSlot;
+    uint32_t tid;
+    uint32_t perThread;
+} Test68CaffeineMtArg;
+
+static void *test68CaffeineOverflowThreadFn(void *arg) {
+    Test68CaffeineMtArg *a = (Test68CaffeineMtArg *)arg;
+    ArrayHeader *yArr =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+    assert(yArr != NULL);
+    uint8_t fill = (uint8_t)(0x41U + a->tid);
+    memset(yArr + 1, fill, 4096U);
+    ArrayHeader *holder = (ArrayHeader *)(*a->holderArrSlot);
+    HelixRef_t *slots = (HelixRef_t *)(holder + 1);
+    for (uint32_t i = 0U; i < a->perThread; i++) {
+        TestBoxedPtr *bp =
+            (TestBoxedPtr *)scalanative_GC_helix_alloc_raw_ptr_box(
+                a->boxedPtrRtti, sizeof(TestBoxedPtr));
+        assert(bp != NULL);
+        size_t off = (i + 1U == a->perThread) ? 4095U : (size_t)(i & 1023U);
+        bp->rawPtr = (uint8_t *)(yArr + 1) + off;
+        // Target is Young -> hits RegisterSpecialObjectFast; >128 per thread
+        // overflows self->specialBuf into lock-free MPSC `specialPendingHead`
+        // + 3-state atomic Drain-by-Winner concurrently across all 4 threads!
+        scalanative_GC_helix_register_raw_ptr_owner(bp);
+        uint32_t slotIdx = a->tid * a->perThread + i;
+        HelixSlot_Store(&slots[slotIdx], false, (uintptr_t)bp,
+                        memory_order_release);
+        HelixBarrier_MarkCardsRange(&helixHeap, (uintptr_t)&slots[slotIdx],
+                                    sizeof(HelixRef_t));
+    }
+    return NULL;
+}
+#endif
+
+static NOINLINE
+    size_t test68RunCaffeineDrainAndStripingScenario(Rtti *boxedPtrRtti,
+                                                     void **holderArrSlot) {
+    // 1. Verify Caffeine `activeRawPtrPool` contention-adaptive stripe limits:
+    //    - <= 32 MiB stays strictly at 1 stripe (zero embedded fragmentation).
+    //    - > 32 MiB (48 MiB) scales 1 -> 2, 128 MiB -> 4, 1 GiB -> 8.
+    //    - Tail-shrink clamp (`HelixActivePool_MaxStripesFor`) returns to 1.
+    HelixHeap *mockHeap = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+    assert(mockHeap != NULL);
+    mockHeap->regionShift = 18U; // 256 KiB regions
+    HelixActiveRegionPool mockPool;
+    memset(&mockPool, 0, sizeof(mockPool));
+    HelixActivePool_InitRawPtr(&mockPool);
+    assert(atomic_load_explicit(&mockPool.stripeCount, memory_order_acquire) ==
+           1U);
+    atomic_store_explicit(&mockHeap->committedRegions, 128U,
+                          memory_order_relaxed); // 32 MiB
+    for (int k = 0; k < 20; k++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPool, 2U);
+    }
+    assert(atomic_load_explicit(&mockPool.stripeCount, memory_order_acquire) ==
+           1U);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&mockHeap->committedRegions, 192U,
+                          memory_order_relaxed); // 48 MiB
+    for (int k = 0; k < 20; k++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPool, 2U);
+    }
+    assert(atomic_load_explicit(&mockPool.stripeCount, memory_order_acquire) ==
+           2U);
+    atomic_store_explicit(&mockHeap->committedRegions, 512U,
+                          memory_order_relaxed); // 128 MiB
+    for (int k = 0; k < 20; k++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPool, 2U);
+    }
+    assert(atomic_load_explicit(&mockPool.stripeCount, memory_order_acquire) ==
+           4U);
+    atomic_store_explicit(&mockHeap->committedRegions, 4096U,
+                          memory_order_relaxed); // 1 GiB
+    for (int k = 0; k < 20; k++) {
+        HelixActivePool_NoteContention(mockHeap, &mockPool, 2U);
+    }
+    assert(atomic_load_explicit(&mockPool.stripeCount, memory_order_acquire) ==
+           8U);
+#endif
+    assert(HelixActivePool_MaxStripesFor(mockHeap, &mockPool, 128U) == 1U);
+    free(mockHeap);
+
+    uint32_t liveMaxRawPtrStripes =
+        HelixActivePool_MaxStripesFor(&helixHeap, &helixHeap.activeRawPtrPool,
+                                      HelixHeap_CommittedRegions(&helixHeap));
+    assert(atomic_load_explicit(&helixHeap.activeRawPtrPool.stripeCount,
+                                memory_order_acquire) <= liveMaxRawPtrStripes);
+
+    size_t specBefore = helixHeap.specialObjectCount;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 2. Concurrent 4-thread mutator `specialBuf` overflow into lock-free MPSC
+    //    `specialPendingHead` + 3-state atomic Drain-by-Winner.
+    const uint32_t perThread = 200U;
+    const uint32_t totalPtrs = 4U * perThread;
+    ArrayHeader *mtHolder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, totalPtrs, sizeof(HelixRef_t));
+    assert(mtHolder != NULL);
+    *holderArrSlot = mtHolder;
+    for (int g = 0; g < 4; g++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    // Capture baselines AFTER warm-up GCs so exact equality checks both
+    // lossless delivery and zero duplicate registrations.
+    specBefore = helixHeap.specialObjectCount;
+    uint64_t mpscBefore = atomic_load_explicit(
+        &helixHeap.specialMpscSubmissions, memory_order_acquire);
+    pthread_t th[4];
+    Test68CaffeineMtArg args[4];
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    for (uint32_t t = 0U; t < 4U; t++) {
+        args[t].boxedPtrRtti = boxedPtrRtti;
+        args[t].holderArrSlot = holderArrSlot;
+        args[t].tid = t;
+        args[t].perThread = perThread;
+        int rc = scalanative_GC_pthread_create(
+            &th[t], NULL, test68CaffeineOverflowThreadFn, &args[t]);
+        assert(rc == 0);
+        (void)rc;
+    }
+    for (uint32_t t = 0U; t < 4U; t++) {
+        int jrc = pthread_join(th[t], NULL);
+        assert(jrc == 0);
+        (void)jrc;
+    }
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+
+    test61ScrubStack();
+    for (int r = 0; r < 2; r++) {
+        HelixCollector_CollectYoung(&helixHeap, true);
+        test68RunOverwriteInNewThread();
+    }
+    assert(atomic_load_explicit(&helixHeap.specialMpscSubmissions,
+                                memory_order_acquire) >= mpscBefore + 4ULL);
+    assert(atomic_load_explicit(&helixHeap.specialPendingHead,
+                                memory_order_acquire) == NULL);
+    assert(atomic_load_explicit(&helixHeap.specialDrainStatus,
+                                memory_order_acquire) ==
+           HELIX_SPECIAL_DRAIN_IDLE);
+    assert(helixHeap.specialObjectCount == specBefore + totalPtrs);
+
+    ArrayHeader *hChk = (ArrayHeader *)(*holderArrSlot);
+    assert(hChk != NULL);
+    HelixRef_t *sChk = (HelixRef_t *)(hChk + 1);
+    for (uint32_t t = 0U; t < 4U; t++) {
+        uint8_t fill = (uint8_t)(0x41U + t);
+        for (uint32_t i = 0U; i < perThread; i++) {
+            TestBoxedPtr *bp = (TestBoxedPtr *)HelixSlot_Load(
+                &sChk[t * perThread + i], false, memory_order_acquire);
+            assert(bp != NULL && bp->rawPtr != NULL);
+            size_t off = (i + 1U == perThread) ? 4095U : (size_t)(i & 1023U);
+            const uint8_t *base = (const uint8_t *)bp->rawPtr - off;
+            assert(base[0] == fill && base[2048] == fill && base[4095] == fill);
+        }
+    }
+#else
+    (void)boxedPtrRtti;
+    (void)holderArrSlot;
+#endif
+    return specBefore;
 }
 
 static void
@@ -19219,11 +19390,29 @@ test_boxed_interior_pointers_keep_young_medium_humongous_alive(void) {
         test61ScrubStack();
         HelixCollector_CollectFullSTW(&helixHeap, true, false);
         assert(helixHeap.specialObjectCount <= specBeforeBatch);
+
+        // (f) Caffeine-style `activeRawPtrPool` contention-adaptive striping
+        //     (1 -> 2 -> 4 -> 8 on large heaps, 1 on <= 32 MiB) & 4-thread
+        //     concurrent `specialBuf` overflow -> lock-free MPSC
+        //     `specialPendingHead` + 3-state atomic Drain-by-Winner.
+        static void *test68CaffeineHolderSlot = NULL;
+        test68CaffeineHolderSlot = NULL;
+        HelixHeap_AddCustomRoots(&helixHeap, &test68CaffeineHolderSlot,
+                                 &test68CaffeineHolderSlot + 1);
+        size_t specBeforeCaffeine = test68RunCaffeineDrainAndStripingScenario(
+            boxedPtrRtti, &test68CaffeineHolderSlot);
+        test68CaffeineHolderSlot = NULL;
+        HelixHeap_RemoveCustomRoots(&helixHeap, &test68CaffeineHolderSlot,
+                                    &test68CaffeineHolderSlot + 1);
+        test61ScrubStack();
+        HelixCollector_CollectFullSTW(&helixHeap, true, false);
+        assert(helixHeap.specialObjectCount == specBeforeCaffeine);
     }
 
     printf("[Test 68] PASS (BoxedPtr 256B..1MB start/mid/last, 1x/5x GC + "
            "new-thread overwrite, Old->Young, MT concurrent, off-heap filter, "
-           "non-self-pinning activeRawPtrRegionId & prune OK)\n");
+           "non-self-pinning activeRawPtrPool, Caffeine MPSC drain & prune "
+           "OK)\n");
 }
 
 int main(void) {

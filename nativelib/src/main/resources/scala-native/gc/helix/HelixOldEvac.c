@@ -111,7 +111,7 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
     // one-shot virtual-thread SuspendedStacks whose `stacks` field is NULL,
     // preserving the non-Young `[0..specialOldPrefix)` partition invariant.
     HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
-    mutex_lock(&heap->specialObjectsLock);
+    helix_mutex_lock(&heap->specialObjectsLock);
     size_t oldCount = heap->specialObjectCount;
     size_t writeIdx = 0U;
     size_t newOldPrefix = 0U;
@@ -163,7 +163,7 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
         // registration or at next Finish-Young STW.
         heap->specialObjectHashSynced = SIZE_MAX;
     }
-    mutex_unlock(&heap->specialObjectsLock);
+    helix_mutex_unlock(&heap->specialObjectsLock);
 }
 
 // Phase 4a: Cursor-resumable preemptive evacuation of live objects in Group g.
@@ -1484,8 +1484,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // Old candidates.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeOldCopyPool);
     HelixActivePool_ResetSlots(&heap->activeOldLeafCopyPool);
     HelixMediumPool_Reset(&heap->activeMediumPool);

@@ -434,12 +434,13 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixSpanLocal coOldSpans;
     HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
     HelixYoungWorkerStats stats = {0, 0};
-    // Stack-local RAW_PTR survivor batch (amortizes `specialObjectsLock` 64:1).
-    // Safe because `HelixHeap_AllocCopyEx` / `HelixHeap_AllocMediumCopy` are
-    // park-free, every worker yield uses `helixYoungYieldIfStopPending`, and
-    // `HelixHeap_RunYoungEvacTask` joins all workers before Finish-Young STW.
-    HelixSpecialBatchBuf specialBatch;
-    specialBatch.count = 0U;
+    // Worker-local RAW_PTR survivor chunk handle (lock-free MPSC + Caffeine-
+    // style 3-state atomic Drain-by-Winner amortizes `specialObjectsLock`
+    // 254:1+). Safe because `HelixHeap_AllocCopyEx` /
+    // `HelixHeap_AllocMediumCopy` are park-free, every worker yield uses
+    // `helixYoungYieldIfStopPending`, and `HelixHeap_RunYoungEvacTask` joins
+    // all workers before Finish-Young STW.
+    HelixSpecialBatchBuf specialBatch = {0};
     HelixYoungPlabSet *youngPlabs = helixWorkerYoungPlabs();
     HelixAllocBuffer *oldPlab = &(*helixWorkerOldPlab());
     HelixAllocBuffer *oldLeafPlab = &(*helixWorkerOldLeafPlab());
@@ -2123,8 +2124,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     // selection.
     HelixMutatorThreads_ForEach(t) { HelixMutatorThread_RetireBuffers(t); }
     HelixActivePool_ResetSlots(&heap->activeYoungPool);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_release);
+    HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixActivePool_ResetSlots(&heap->activeSurvivorCopyPool);
     HelixHeap_ResetSurvivorAgeSlots(heap);
     HelixHeap_ClearRecycledGaps(heap);

@@ -1320,7 +1320,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
             atomic_init(&heap->evacCopierStripes[d][i].count, 0);
         }
     }
-    mutex_init(&heap->specialObjectsLock);
+    atomic_init(&heap->specialPendingHead, NULL);
+    atomic_init(&heap->specialDrainStatus, HELIX_SPECIAL_DRAIN_IDLE);
+    helix_mutex_init(&heap->specialObjectsLock);
     heap->specialObjects = NULL;
     heap->specialObjectCount = 0;
     heap->specialObjectCap = 0;
@@ -1330,6 +1332,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->specialObjectHashSynced = 0;
     heap->specialOldPrefix = 0;
     atomic_init(&heap->specialObjectCountHint, 0U);
+    atomic_init(&heap->specialMpscSubmissions, 0ULL);
     atomic_init(&heap->stwResumedSpecials, 0U);
     heap->forkPendingSpecialThreads = NULL;
     atomic_init(&heap->stwRootScanState, NULL);
@@ -1380,7 +1383,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
         atomic_init(&heap->activeSurvivorByAge[a], UINT32_MAX);
     }
     atomic_init(&heap->activePinnedRegionId, UINT32_MAX);
-    atomic_init(&heap->activeRawPtrRegionId, UINT32_MAX);
+    HelixActivePool_InitRawPtr(&heap->activeRawPtrPool);
     HelixMediumPool_Init(&heap->activeMediumPool);
     HelixMediumPool_Init(&heap->activeMediumLeafPool);
     heap->recycledGaps = NULL;
@@ -1651,6 +1654,28 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->specialObjectHashTombstones = 0U;
     heap->specialObjectHashSynced = 0U;
     heap->specialOldPrefix = 0U;
+    {
+        HelixSpecialChunk *pending = atomic_exchange_explicit(
+            &heap->specialPendingHead, NULL, memory_order_relaxed);
+        while (pending != NULL) {
+            HelixSpecialChunk *next = pending->next;
+            free(pending);
+            pending = next;
+        }
+        atomic_store_explicit(&heap->specialDrainStatus,
+                              HELIX_SPECIAL_DRAIN_IDLE, memory_order_relaxed);
+    }
+    if (heap == &helixHeap) {
+        HelixMutatorThreads_LockRead();
+        HelixMutatorThreads_ForEach(t) {
+            if (t->specialSpareChunk != NULL) {
+                free(t->specialSpareChunk);
+                t->specialSpareChunk = NULL;
+            }
+        }
+        HelixMutatorThreads_UnlockRead();
+    }
+    helix_mutex_destroy(&heap->specialObjectsLock);
     free(heap->recycledGaps);
     heap->recycledGaps = NULL;
     heap->recycledGapCount = 0U;
@@ -1738,7 +1763,12 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                                   memory_order_relaxed);
         }
     }
-    mutex_init(&heap->specialObjectsLock);
+    helix_mutex_init(&heap->specialObjectsLock);
+    // Preserve any parent chunks still queued on `specialPendingHead` without
+    // calling free() in the async-signal-safe fork child; reset drain-owner
+    // state to IDLE because no parent worker thread survives fork().
+    atomic_store_explicit(&heap->specialDrainStatus, HELIX_SPECIAL_DRAIN_IDLE,
+                          memory_order_relaxed);
     HelixHeap_ResetSpecialYoungCleanHandlesLocked(heap);
     heap->specialOldPrefix = 0;
     atomic_store_explicit(&heap->specialObjectCountHint,
@@ -2021,8 +2051,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     HelixHeap_ResetSurvivorAgeSlots(heap);
     atomic_store_explicit(&heap->activePinnedRegionId, UINT32_MAX,
                           memory_order_relaxed);
-    atomic_store_explicit(&heap->activeRawPtrRegionId, UINT32_MAX,
-                          memory_order_relaxed);
+    HelixActivePool_ResetAll(&heap->activeRawPtrPool);
     atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
@@ -3411,10 +3440,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     atomic_compare_exchange_strong_explicit(
         &heap->activePinnedRegionId, &expectedPin, UINT32_MAX,
         memory_order_acq_rel, memory_order_relaxed);
-    uint32_t expectedRawPtr = regionId;
-    atomic_compare_exchange_strong_explicit(
-        &heap->activeRawPtrRegionId, &expectedRawPtr, UINT32_MAX,
-        memory_order_acq_rel, memory_order_relaxed);
+    HelixActivePool_ClearRegion(&heap->activeRawPtrPool, regionId);
 
     // Transition descriptor to HELIX_REGION_RECLAIMING in O(1) without any
     // synchronous bitmap/card memset inside STW; parallel workers clear the
@@ -3918,15 +3944,19 @@ static inline size_t helixSpecialPtrHash(const Object *obj, size_t mask) {
     return (size_t)x & mask;
 }
 
-void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap) {
+static void helixRebuildSpecialHashForMinCapLocked(HelixHeap *heap,
+                                                   size_t minEntries) {
     size_t count = heap->specialObjectCount;
+    size_t baseEntries = count > minEntries ? count : minEntries;
     size_t targetCap = 64U;
-    while (targetCap < count * 4U) {
+    size_t wantCap =
+        (baseEntries <= SIZE_MAX / 4U) ? (baseEntries * 4U) : (SIZE_MAX / 2U);
+    while (targetCap < wantCap && targetCap <= SIZE_MAX / 2U) {
         targetCap <<= 1;
     }
     if (heap->specialObjectHash == NULL ||
         heap->specialObjectHashCap < targetCap ||
-        (heap->specialObjectHashCap > 1024U &&
+        (minEntries == 0U && heap->specialObjectHashCap > 1024U &&
          targetCap * 4U <= heap->specialObjectHashCap)) {
         uint32_t *newTbl = (uint32_t *)calloc(targetCap, sizeof(uint32_t));
         if (newTbl == NULL) {
@@ -3988,6 +4018,10 @@ void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap) {
     atomic_store_explicit(&heap->specialObjectCountHint, outIdx,
                           memory_order_relaxed);
     heap->specialObjectHashSynced = outIdx;
+}
+
+void HelixHeap_RebuildSpecialHashLocked(HelixHeap *heap) {
+    helixRebuildSpecialHashForMinCapLocked(heap, 0U);
 }
 
 void HelixHeap_SpecialHashDeleteLocked(HelixHeap *heap, Object *obj) {
@@ -4166,30 +4200,83 @@ static bool helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap,
     return true;
 }
 
-bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
-    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
-        return false;
-    mutex_lock(&heap->specialObjectsLock);
-    bool ok = helixRegisterSpecialObjectUniqueLocked(heap, obj);
-    mutex_unlock(&heap->specialObjectsLock);
-    return ok;
-}
-
-bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
-    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
-        return false;
-    mutex_lock(&heap->specialObjectsLock);
-    bool ok = helixRegisterSpecialObjectUniqueLocked(heap, obj);
-    mutex_unlock(&heap->specialObjectsLock);
-    return ok;
-}
-
-bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
-                                          size_t count, bool dropResumed) {
-    if (objs == NULL || count == 0U)
+static bool helixEnsureSpecialBatchCapLocked(HelixHeap *heap,
+                                             size_t additionalItems)
+    HELIX_REQUIRES(&heap->specialObjectsLock) {
+    if (additionalItems == 0U) {
         return true;
-    mutex_lock(&heap->specialObjectsLock);
-    bool ok = true;
+    }
+    if (additionalItems > SIZE_MAX - heap->specialObjectCount) {
+        return false;
+    }
+    size_t maxCount = heap->specialObjectCount + additionalItems;
+    if (maxCount > heap->specialObjectCap) {
+        size_t newCap =
+            heap->specialObjectCap == 0U ? 64U : heap->specialObjectCap;
+        while (newCap < maxCount) {
+            if (newCap > SIZE_MAX / 2U) {
+                return false;
+            }
+            newCap <<= 1;
+        }
+        if (newCap > SIZE_MAX / sizeof(HelixSpecialEntry)) {
+            return false;
+        }
+        HelixSpecialEntry *items = (HelixSpecialEntry *)realloc(
+            heap->specialObjects, newCap * sizeof(HelixSpecialEntry));
+        if (items == NULL) {
+            GC_LOG_ERROR("Helix GC: OOM growing specialObjects to %zu entries",
+                         newCap);
+            return false;
+        }
+        heap->specialObjects = items;
+        heap->specialObjectCap = newCap;
+    }
+    size_t halfCap = heap->specialObjectHashCap >> 1;
+    if (heap->specialObjectHash == NULL ||
+        heap->specialObjectHashSynced != heap->specialObjectCount ||
+        maxCount > halfCap ||
+        heap->specialObjectHashTombstones > halfCap - maxCount) {
+        helixRebuildSpecialHashForMinCapLocked(heap, maxCount);
+    }
+    return true;
+}
+
+static bool helixInsertSpecialArrayFastLocked(HelixHeap *heap, Object **objs,
+                                              size_t count, bool dropResumed,
+                                              bool hashPreChecked)
+    HELIX_REQUIRES(&heap->specialObjectsLock) {
+    if (hashPreChecked && heap->specialObjectHash != NULL &&
+        heap->specialObjectHashCap > 0U &&
+        heap->specialObjectHashSynced == heap->specialObjectCount) {
+        bool anyMutated = false;
+        for (size_t i = 0U; i < count; i++) {
+            Object *obj = objs[i];
+            if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+                continue;
+            obj = HelixObject_ResolveForwarded(obj);
+            if (dropResumed && HelixObject_IsResumedTracerOwner(obj))
+                continue;
+            size_t newIdx = heap->specialObjectCount;
+            if (HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(heap, obj,
+                                                                  newIdx)) {
+                heap->specialObjects[newIdx].obj = obj;
+                heap->specialObjects[newIdx].youngCleanHandle = NULL;
+                heap->specialObjects[newIdx].oldMarkScannedHandle = NULL;
+                heap->specialObjectCount = newIdx + 1U;
+                heap->specialObjectHashSynced = heap->specialObjectCount;
+                anyMutated = true;
+            }
+        }
+        if (anyMutated) {
+            atomic_store_explicit(&heap->specialObjectCountHint,
+                                  heap->specialObjectCount,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
+                                  memory_order_relaxed);
+        }
+        return true;
+    }
     for (size_t i = 0U; i < count; i++) {
         Object *obj = objs[i];
         if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
@@ -4198,24 +4285,314 @@ bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
         if (dropResumed && HelixObject_IsResumedTracerOwner(obj))
             continue;
         if (!helixRegisterSpecialObjectUniqueLocked(heap, obj)) {
-            ok = false;
-            break;
+            return false;
         }
     }
-    mutex_unlock(&heap->specialObjectsLock);
+    return true;
+}
+
+static bool helixConsumeSpecialChunksLocked(HelixHeap *heap,
+                                            HelixSpecialChunk *list,
+                                            HelixSpecialChunk **outToFree,
+                                            size_t *outConsumedCount)
+    HELIX_REQUIRES(&heap->specialObjectsLock) {
+    size_t totalItems = 0U;
+    bool countOverflow = false;
+    for (HelixSpecialChunk *c = list; c != NULL; c = c->next) {
+        size_t n = c->count;
+        if (n > HELIX_SPECIAL_CHUNK_CAP) {
+            n = HELIX_SPECIAL_CHUNK_CAP;
+        }
+        if (n > SIZE_MAX - totalItems) {
+            countOverflow = true;
+            break;
+        }
+        totalItems += n;
+    }
+    if (outConsumedCount != NULL && !countOverflow) {
+        *outConsumedCount += totalItems;
+    }
+    bool ok =
+        !countOverflow && helixEnsureSpecialBatchCapLocked(heap, totalItems);
+    size_t halfCap = heap->specialObjectHashCap >> 1;
+    size_t maxAfter = ok ? (heap->specialObjectCount + totalItems) : 0U;
+    bool canFastHash =
+        ok && heap->specialObjectHash != NULL &&
+        heap->specialObjectHashCap > 0U &&
+        heap->specialObjectHashSynced == heap->specialObjectCount &&
+        maxAfter <= heap->specialObjectCap && maxAfter <= halfCap &&
+        heap->specialObjectHashTombstones <= halfCap - maxAfter;
+    HelixSpecialChunk *cur = list;
+    while (cur != NULL) {
+        HelixSpecialChunk *next = cur->next;
+        if (ok) {
+            size_t n = cur->count;
+            if (n > HELIX_SPECIAL_CHUNK_CAP) {
+                n = HELIX_SPECIAL_CHUNK_CAP;
+            }
+            bool dropResumed =
+                (cur->flags & HELIX_SPECIAL_CHUNK_FLAG_DROP_RESUMED) != 0U;
+            if (!helixInsertSpecialArrayFastLocked(heap, cur->items, n,
+                                                   dropResumed, canFastHash)) {
+                ok = false;
+            }
+        }
+        cur->next = *outToFree;
+        *outToFree = cur;
+        cur = next;
+    }
     return ok;
 }
 
-void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch) {
-    if (batch == NULL || batch->count == 0U) {
+static void helixReleaseSpecialChunks(HelixSpecialChunk *list,
+                                      HelixSpecialChunk **outReuse) {
+    while (list != NULL) {
+        HelixSpecialChunk *next = list->next;
+        if (outReuse != NULL && *outReuse == NULL) {
+            list->count = 0U;
+            list->flags = 0U;
+            list->next = NULL;
+            *outReuse = list;
+        } else {
+            free(list);
+        }
+        list = next;
+    }
+}
+
+// Blocking drain helper for STW / synchronous callers that already hold
+// `specialObjectsLock` without owning the async `specialDrainStatus` token.
+static bool helixDrainPendingSpecialChunksLocked(HelixHeap *heap,
+                                                 HelixSpecialChunk **outToFree,
+                                                 size_t *outConsumedCount)
+    HELIX_REQUIRES(&heap->specialObjectsLock) {
+    bool ok = true;
+    for (;;) {
+        HelixSpecialChunk *stolen = atomic_exchange_explicit(
+            &heap->specialPendingHead, NULL, memory_order_seq_cst);
+        if (stolen == NULL) {
+            break;
+        }
+        if (!helixConsumeSpecialChunksLocked(heap, stolen, outToFree,
+                                             outConsumedCount)) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// Caffeine-inspired flat-combining Drain-by-Winner (`BoundedLocalCache.java`
+// adapted to C11 RC11/ARMv8):
+//   1. Lock-free ABA-free MPSC Treiber push onto `specialPendingHead` (seq_cst)
+//   2. Atomic 3-state `specialDrainStatus` election (`IDLE -> PROCESSING <->
+//      PROCESSING_MORE`): at most ONE async thread wins `IDLE -> PROCESSING`
+//      and acquires `specialObjectsLock`; all concurrent peers signal
+//      `PROCESSING_MORE` (or observe it) and return immediately with zero lock
+//      contention!
+//   3. Proven 100% lossless / zero-stranded-chunks under RC11 & ARMv8 by
+//      GenMC microkernel #21 (`caffeine_mpsc_drain_dpor.c`).
+static void helixSubmitSpecialChunkAsync(HelixHeap *heap,
+                                         HelixSpecialChunk *chunk,
+                                         HelixSpecialChunk **outReuse) {
+    if (chunk == NULL || chunk->count == 0U) {
+        if (chunk != NULL) {
+            helixReleaseSpecialChunks(chunk, outReuse);
+        }
         return;
     }
-    if (!HelixHeap_RegisterSpecialObjectBatch(heap, batch->items, batch->count,
-                                              false)) {
-        GC_LOG_ERROR("Helix GC: fatal OOM flushing worker specialBatch");
+    atomic_fetch_add_explicit(&heap->specialMpscSubmissions, 1ULL,
+                              memory_order_relaxed);
+    HelixSpecialChunk *oldHead =
+        atomic_load_explicit(&heap->specialPendingHead, memory_order_relaxed);
+    do {
+        chunk->next = oldHead;
+    } while (!atomic_compare_exchange_weak_explicit(
+        &heap->specialPendingHead, &oldHead, chunk, memory_order_seq_cst,
+        memory_order_relaxed));
+
+    bool becameWinner = false;
+    int st =
+        atomic_load_explicit(&heap->specialDrainStatus, memory_order_seq_cst);
+    for (;;) {
+        if (st == HELIX_SPECIAL_DRAIN_IDLE) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->specialDrainStatus, &st,
+                    HELIX_SPECIAL_DRAIN_PROCESSING, memory_order_seq_cst,
+                    memory_order_seq_cst)) {
+                becameWinner = true;
+                break;
+            }
+        } else if (st == HELIX_SPECIAL_DRAIN_PROCESSING) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &heap->specialDrainStatus, &st,
+                    HELIX_SPECIAL_DRAIN_PROCESSING_MORE, memory_order_seq_cst,
+                    memory_order_seq_cst)) {
+                break;
+            }
+        } else {
+            // Already PROCESSING_MORE: active winner's seq_cst reset to
+            // PROCESSING + subsequent seq_cst exchange(NULL) is ordered after
+            // our push.
+            break;
+        }
+    }
+    if (!becameWinner) {
+        return;
+    }
+
+    HelixSpecialChunk *toFree = NULL;
+    bool ok = true;
+    helix_mutex_lock(&heap->specialObjectsLock);
+    for (;;) {
+        HelixSpecialChunk *stolen = atomic_exchange_explicit(
+            &heap->specialPendingHead, NULL, memory_order_seq_cst);
+        if (stolen != NULL) {
+            if (!helixConsumeSpecialChunksLocked(heap, stolen, &toFree, NULL)) {
+                ok = false;
+            }
+        }
+        int expected = HELIX_SPECIAL_DRAIN_PROCESSING;
+        if (atomic_compare_exchange_strong_explicit(
+                &heap->specialDrainStatus, &expected, HELIX_SPECIAL_DRAIN_IDLE,
+                memory_order_seq_cst, memory_order_seq_cst)) {
+            break;
+        }
+        // Peer transitioned PROCESSING -> PROCESSING_MORE: reset to PROCESSING
+        // before re-stealing `specialPendingHead`.
+        atomic_store_explicit(&heap->specialDrainStatus,
+                              HELIX_SPECIAL_DRAIN_PROCESSING,
+                              memory_order_seq_cst);
+    }
+    helix_mutex_unlock(&heap->specialObjectsLock);
+    helixReleaseSpecialChunks(toFree, outReuse);
+    if (UNLIKELY(!ok)) {
+        GC_LOG_ERROR("Helix GC: fatal OOM draining pending specialChunks");
         abort();
     }
-    batch->count = 0U;
+}
+
+void HelixHeap_DrainPendingSpecialChunks(HelixHeap *heap) {
+    if (atomic_load_explicit(&heap->specialPendingHead, memory_order_acquire) ==
+            NULL &&
+        atomic_load_explicit(&heap->specialDrainStatus, memory_order_acquire) ==
+            HELIX_SPECIAL_DRAIN_IDLE) {
+        return;
+    }
+    HelixSpecialChunk *toFree = NULL;
+    helix_mutex_lock(&heap->specialObjectsLock);
+    bool ok = helixDrainPendingSpecialChunksLocked(heap, &toFree, NULL);
+    helix_mutex_unlock(&heap->specialObjectsLock);
+    helixReleaseSpecialChunks(toFree, NULL);
+    if (UNLIKELY(!ok)) {
+        GC_LOG_ERROR("Helix GC: fatal OOM draining pending specialChunks");
+        abort();
+    }
+}
+
+bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
+        return false;
+    HelixSpecialChunk *toFree = NULL;
+    helix_mutex_lock(&heap->specialObjectsLock);
+    bool ok = true;
+    // Opportunistically absorb at most one pending chain without spinning
+    // unboundedly under continuous async producers (the elected async winner
+    // guarantees any later pushes are drained).
+    if (UNLIKELY(atomic_load_explicit(&heap->specialPendingHead,
+                                      memory_order_relaxed) != NULL)) {
+        HelixSpecialChunk *stolen = atomic_exchange_explicit(
+            &heap->specialPendingHead, NULL, memory_order_seq_cst);
+        if (stolen != NULL) {
+            ok = helixConsumeSpecialChunksLocked(heap, stolen, &toFree, NULL);
+        }
+    }
+    if (ok) {
+        ok = helixRegisterSpecialObjectUniqueLocked(heap, obj);
+    }
+    helix_mutex_unlock(&heap->specialObjectsLock);
+    helixReleaseSpecialChunks(toFree, NULL);
+    return ok;
+}
+
+bool HelixHeap_RegisterSpecialObjectUnique(HelixHeap *heap, Object *obj) {
+    return HelixHeap_RegisterSpecialObject(heap, obj);
+}
+
+bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
+                                          size_t count, bool dropResumed) {
+    if (objs == NULL || count == 0U)
+        return true;
+    HelixSpecialChunk *toFree = NULL;
+    helix_mutex_lock(&heap->specialObjectsLock);
+    bool ok = true;
+    if (UNLIKELY(atomic_load_explicit(&heap->specialPendingHead,
+                                      memory_order_relaxed) != NULL)) {
+        HelixSpecialChunk *stolen = atomic_exchange_explicit(
+            &heap->specialPendingHead, NULL, memory_order_seq_cst);
+        if (stolen != NULL) {
+            ok = helixConsumeSpecialChunksLocked(heap, stolen, &toFree, NULL);
+        }
+    }
+    if (ok) {
+        ok = helixEnsureSpecialBatchCapLocked(heap, count);
+        size_t halfCap = heap->specialObjectHashCap >> 1;
+        size_t maxAfter = ok ? (heap->specialObjectCount + count) : 0U;
+        bool canFastHash =
+            ok && heap->specialObjectHash != NULL &&
+            heap->specialObjectHashCap > 0U &&
+            heap->specialObjectHashSynced == heap->specialObjectCount &&
+            maxAfter <= heap->specialObjectCap && maxAfter <= halfCap &&
+            heap->specialObjectHashTombstones <= halfCap - maxAfter;
+        if (ok) {
+            ok = helixInsertSpecialArrayFastLocked(heap, objs, count,
+                                                   dropResumed, canFastHash);
+        }
+    }
+    helix_mutex_unlock(&heap->specialObjectsLock);
+    helixReleaseSpecialChunks(toFree, NULL);
+    return ok;
+}
+
+void HelixHeap_PushSpecialBatchSlow(HelixHeap *heap,
+                                    HelixSpecialBatchBuf *batch, Object *obj) {
+    HelixSpecialChunk *c = batch->chunk;
+    if (c != NULL && c->count >= HELIX_SPECIAL_CHUNK_CAP) {
+        if (c->items[c->count - 1U] == obj) {
+            return;
+        }
+        batch->chunk = NULL;
+        helixSubmitSpecialChunkAsync(heap, c, &batch->chunk);
+    }
+    if (batch->chunk == NULL) {
+        HelixSpecialChunk *fresh =
+            (HelixSpecialChunk *)malloc(sizeof(HelixSpecialChunk));
+        if (UNLIKELY(fresh == NULL)) {
+            if (!HelixHeap_RegisterSpecialObject(heap, obj)) {
+                GC_LOG_ERROR(
+                    "Helix GC: fatal OOM registering worker special object");
+                abort();
+            }
+            return;
+        }
+        fresh->count = 0U;
+        fresh->flags = 0U;
+        fresh->next = NULL;
+        batch->chunk = fresh;
+    }
+    batch->chunk->items[batch->chunk->count++] = obj;
+}
+
+void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch) {
+    if (batch == NULL || batch->chunk == NULL) {
+        return;
+    }
+    HelixSpecialChunk *c = batch->chunk;
+    batch->chunk = NULL;
+    if (c->count == 0U) {
+        free(c);
+        return;
+    }
+    helixSubmitSpecialChunkAsync(heap, c, NULL);
 }
 
 void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
@@ -4259,13 +4636,34 @@ void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
         }
         self->specialBufCount = w;
         if (self->specialBufCount >= (HELIX_MUTATOR_SPECIAL_BUF_CAP / 2U)) {
-            if (!HelixHeap_RegisterSpecialObjectBatch(
-                    heap, self->specialBuf, self->specialBufCount, false)) {
-                GC_LOG_ERROR("Helix GC: fatal OOM flushing mutator specialBuf");
-                abort();
+            uint32_t cnt = self->specialBufCount;
+            HelixSpecialChunk *chunk = self->specialSpareChunk;
+            if (chunk != NULL) {
+                self->specialSpareChunk = NULL;
+            } else {
+                chunk = (HelixSpecialChunk *)malloc(sizeof(HelixSpecialChunk));
             }
-            self->specialBufCount = 0U;
-            alreadyPresent = false;
+            if (LIKELY(chunk != NULL)) {
+                _Static_assert(HELIX_MUTATOR_SPECIAL_BUF_CAP <=
+                                   HELIX_SPECIAL_CHUNK_CAP,
+                               "mutator specialBuf must fit inside one "
+                               "HelixSpecialChunk");
+                memcpy(chunk->items, self->specialBuf, cnt * sizeof(Object *));
+                chunk->count = (uint16_t)cnt;
+                chunk->flags = 0U;
+                chunk->next = NULL;
+                self->specialBufCount = 0U;
+                helixSubmitSpecialChunkAsync(heap, chunk,
+                                             &self->specialSpareChunk);
+            } else {
+                if (!HelixHeap_RegisterSpecialObjectBatch(
+                        heap, self->specialBuf, cnt, false)) {
+                    GC_LOG_ERROR(
+                        "Helix GC: fatal OOM flushing mutator specialBuf");
+                    abort();
+                }
+                self->specialBufCount = 0U;
+            }
         }
         if (alreadyPresent) {
             return;
@@ -4277,6 +4675,19 @@ void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
 size_t HelixHeap_FlushAllMutatorSpecialBufsSTW(HelixHeap *heap) {
     // Runs strictly inside STW while all mutators are parked at safepoints.
     size_t flushed = 0U;
+    if (atomic_load_explicit(&heap->specialPendingHead, memory_order_acquire) !=
+        NULL) {
+        HelixSpecialChunk *toFree = NULL;
+        helix_mutex_lock(&heap->specialObjectsLock);
+        bool ok = helixDrainPendingSpecialChunksLocked(heap, &toFree, &flushed);
+        helix_mutex_unlock(&heap->specialObjectsLock);
+        helixReleaseSpecialChunks(toFree, NULL);
+        if (UNLIKELY(!ok)) {
+            GC_LOG_ERROR("Helix GC: fatal OOM draining pending specialChunks "
+                         "during STW");
+            abort();
+        }
+    }
     if (UNLIKELY(heap->forkPendingSpecialThreads != NULL)) {
         MutatorThread *t = heap->forkPendingSpecialThreads;
         heap->forkPendingSpecialThreads = NULL;

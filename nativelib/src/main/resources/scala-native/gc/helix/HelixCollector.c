@@ -1108,6 +1108,18 @@ void HelixCollector_RecoverAfterForkChild(HelixHeap *heap, bool hadActiveGc,
                                          NULL, NULL);
             }
         }
+        for (HelixSpecialChunk *c = atomic_load_explicit(
+                 &heap->specialPendingHead, memory_order_relaxed);
+             c != NULL; c = c->next) {
+            uint32_t cnt = c->count;
+            if (cnt > HELIX_SPECIAL_CHUNK_CAP) {
+                cnt = HELIX_SPECIAL_CHUNK_CAP;
+            }
+            for (uint32_t i = 0U; i < cnt; i++) {
+                forkChildHealSlotVisitor(heap, (void *)&c->items[i], true, NULL,
+                                         NULL);
+            }
+        }
         for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
             void **slots = heap->weakSlotRegions[r].slots;
             size_t count = heap->weakSlotRegions[r].count;

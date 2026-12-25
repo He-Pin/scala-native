@@ -100,6 +100,7 @@ void HelixMutatorThreads_AfterForkChild(void) {
         self->next = NULL;
         self->satb.count = 0;
         self->oldLvbBuf.count = 0;
+        self->specialSpareChunk = NULL;
         uint32_t savedSpecCount = self->specialBufCount;
         if (savedSpecCount > HELIX_MUTATOR_SPECIAL_BUF_CAP) {
             savedSpecCount = HELIX_MUTATOR_SPECIAL_BUF_CAP;
@@ -335,6 +336,10 @@ static void HelixMutatorThread_RemoveFromList(MutatorThread *self) {
             abort();
         }
         self->specialBufCount = 0U;
+    }
+    if (self->specialSpareChunk != NULL) {
+        free(self->specialSpareChunk);
+        self->specialSpareChunk = NULL;
     }
     MutatorThread **link = &helixMutatorThreads;
     while (*link != NULL) {
@@ -654,6 +659,10 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
             abort();
         }
         self->specialBufCount = 0U;
+    }
+    if (self->specialSpareChunk != NULL) {
+        free(self->specialSpareChunk);
+        self->specialSpareChunk = NULL;
     }
     atomic_store_explicit(&self->inHost, true, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,

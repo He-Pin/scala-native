@@ -764,30 +764,24 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
                 HelixMemoryControl_PackPretouchRange(ptStart, ptEnd),
                 memory_order_release);
         }
-        // Clamp active pool stripe counts to the new committed tier ceiling
-        // using an atomic CAS-min loop (synchronizing cleanly with lock-free
-        // contention expansion in HelixActivePool_NoteContention).
-        uint64_t nextCommBytes = (uint64_t)newCommitted << heap->regionShift;
-        uint32_t maxTierStripes = 1U;
-        if (nextCommBytes >= (4ULL << 30) && newCommitted >= 512U) {
-            maxTierStripes = 16U;
-        } else if (nextCommBytes >= (1ULL << 30) && newCommitted >= 256U) {
-            maxTierStripes = 8U;
-        } else if (nextCommBytes >= (128ULL << 20) && newCommitted >= 128U) {
-            maxTierStripes = 4U;
-        } else if (nextCommBytes > (32ULL << 20) && newCommitted >= 64U) {
-            maxTierStripes = 2U;
-        }
-        HelixActiveRegionPool *pools[4] = {
+        // Clamp active pool stripe counts to each pool class's new committed
+        // tier ceiling using an atomic CAS-min loop (synchronizing cleanly with
+        // lock-free contention expansion in HelixActivePool_NoteContention).
+        HelixActiveRegionPool *pools[5] = {
             &heap->activeYoungPool, &heap->activeOldCopyPool,
-            &heap->activeOldLeafCopyPool, &heap->activeSurvivorCopyPool};
-        for (int p = 0; p < 4; p++) {
+            &heap->activeOldLeafCopyPool, &heap->activeSurvivorCopyPool,
+            &heap->activeRawPtrPool};
+        for (int p = 0; p < 5; p++) {
+            uint32_t maxTierStripes =
+                HelixActivePool_MaxStripesFor(heap, pools[p], newCommitted);
             uint32_t curS = atomic_load_explicit(&pools[p]->stripeCount,
                                                  memory_order_acquire);
             while (curS > maxTierStripes) {
                 if (atomic_compare_exchange_weak_explicit(
                         &pools[p]->stripeCount, &curS, maxTierStripes,
                         memory_order_acq_rel, memory_order_acquire)) {
+                    atomic_store_explicit(&pools[p]->contentionCounter, 0U,
+                                          memory_order_relaxed);
                     break;
                 }
             }

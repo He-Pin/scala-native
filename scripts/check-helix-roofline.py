@@ -515,12 +515,15 @@ int main(void) {
     PROBE_FIELD(activeYoungPool);
     PROBE_FIELD(activeOldCopyPool);
     PROBE_FIELD(activeSurvivorCopyPool);
+    PROBE_FIELD(activeRawPtrPool);
     PROBE_FIELD(activeMediumPool);
     PROBE_FIELD(activeMediumLeafPool);
     PROBE_FIELD(gcCycleLock);
     PROBE_FIELD(evacCopierStripes);
     PROBE_FIELD(evacAbortState);
     PROBE_FIELD(youngAssistInFlight);
+    PROBE_FIELD(specialPendingHead);
+    PROBE_FIELD(specialDrainStatus);
     PROBE_FIELD(specialObjectsLock);
     PROBE_FIELD(oldMarkWorkingWorkers);
     PROBE_FIELD(youngEvacWorkingWorkers);
