@@ -344,6 +344,719 @@ merge2:
   %sum = add i64 %a, %b
   ret i64 %sum
 }
+; 12. Positive: Compressed-ref select-form duplicate LB across GCHelixPinRefReg
+define i64 @lb_cref_select_dup_pos(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base1 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base1
+  %n1 = icmp eq i32 %r1, 0
+  %p1_raw = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1_raw
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %m1) nounwind memory(inaccessiblemem: readwrite) "gc-leaf-function"
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %base1, %s2
+  %n2 = icmp eq i32 0, %r2
+  %p2_raw = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2_raw
+  %pin2 = call ptr asm sideeffect "", "=r,0"(ptr %d2) nounwind memory(inaccessiblemem: readwrite) "gc-leaf-function"
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %pin2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %pin2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %pin, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 13. Positive: Compressed-ref and+sext form duplicate LB (reversed operand orders)
+define i64 @lb_cref_and_sext_dup_pos(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base1 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %base1, %s1
+  %ne1 = icmp ne i32 0, %r1
+  %mk1 = sext i1 %ne1 to i64
+  %and1 = and i64 %mk1, %a1
+  %d1 = inttoptr i64 %and1 to ptr
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %base2 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a2 = add i64 %s2, %base2
+  %ne2 = icmp ne i32 %r2, 0
+  %mk2 = sext i1 %ne2 to i64
+  %and2 = and i64 %a2, %mk2
+  %d2 = inttoptr i64 %and2 to ptr
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 14. Positive: Compressed-ref null-check-only LB
+define i1 @lb_cref_nullcheck_pos(ptr %slot) gc "statepoint-example" {
+entry:
+  %r = load i32, ptr %slot, align 4
+  %z = zext i32 %r to i64
+  %s = shl nuw nsw i64 %z, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a = add i64 %s, %base
+  %n = icmp eq i32 %r, 0
+  %p = inttoptr i64 %a to ptr
+  %d = select i1 %n, ptr null, ptr %p
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold, label %merge
+cold:
+  %fwd = call ptr @scalanative_GC_helix_load_barrier(ptr %d, ptr nonnull %slot)
+  br label %merge
+merge:
+  %res = phi ptr [ %d, %entry ], [ %fwd, %cold ]
+  %is_null = icmp eq ptr %res, null
+  ret i1 %is_null
+}
+
+; 15. Negative: Compressed-ref dup LB across safepoint MUST preserve both
+define i64 @lb_cref_dup_safepoint_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  call void @may_gc()
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 16. Negative: Compressed-ref dup LB across aliasing store MUST preserve both
+define i64 @lb_cref_dup_store_neg(ptr %slot, ptr %other) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  store i32 0, ptr %other, align 4
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 17. Negative: Compressed-ref dup LB with different slot MUST preserve both
+define i64 @lb_cref_diff_slot_neg(ptr %slot1, ptr %slot2) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot1, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot1)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot2, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot2)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 18. Negative: Compressed-ref dup LB with different base MUST preserve both
+define i64 @lb_cref_diff_base_neg(ptr %slot, i64 %base1, i64 %base2) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %a1 = add i64 %s1, %base1
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base2
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 19. P0 Negative: store to slot between %r1 load and first LB MUST preserve both
+define i64 @lb_cref_store_before_first_lb_neg(ptr %slot, i32 %encB) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  store i32 %encB, ptr %slot, align 4
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 20. P1 Negative: wrong/inverted select predicate for field 6/7 dynamic base
+define i64 @lb_cref_dyn_base_wrong_pred_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %h1 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %st1 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 7), align 8, !invariant.load !0
+  %c1 = icmp ult i32 %r1, -134217728
+  %b1 = select i1 %c1, i64 %st1, i64 %h1
+  %a1 = add i64 %s1, %b1
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %c2 = icmp ult i32 %r2, -134217728
+  %b2 = select i1 %c2, i64 %st1, i64 %h1
+  %a2 = add i64 %s2, %b2
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 21. P1 Negative: wrong threshold for field 6/7 dynamic base
+define i64 @lb_cref_dyn_base_wrong_thresh_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %h1 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %st1 = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 7), align 8, !invariant.load !0
+  %c1 = icmp ugt i32 %r1, 100
+  %b1 = select i1 %c1, i64 %st1, i64 %h1
+  %a1 = add i64 %s1, %b1
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %c2 = icmp ugt i32 %r2, 100
+  %b2 = select i1 %c2, i64 %st1, i64 %h1
+  %a2 = add i64 %s2, %b2
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 22. P1 Negative: i16 vs i32 load width MUST preserve both
+define i64 @lb_cref_i16_vs_i32_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i16, ptr %slot, align 2
+  %z1 = zext i16 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i16 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 23. P2 Negative: sext instead of zext MUST preserve both
+define i64 @lb_cref_sext_ref_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = sext i32 %r1 to i64
+  %s1 = shl i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = sext i32 %r2 to i64
+  %s2 = shl i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 24. P2 Negative: volatile slot load MUST preserve both
+define i64 @lb_cref_volatile_load_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load volatile i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load volatile i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 25. P2 Negative: atomic slot load MUST preserve both
+define i64 @lb_cref_atomic_load_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load atomic i32, ptr %slot monotonic, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load atomic i32, ptr %slot monotonic, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 26. P2 Negative: non-gc-leaf-function pinRefReg asm MUST clear cache
+define i64 @lb_cref_nonleaf_pin_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %m1) nounwind memory(inaccessiblemem: readwrite)
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %pin, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 27. P2 Negative: non-empty asm string / wrong constraint MUST clear cache
+define i64 @lb_cref_wrong_asm_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %pin = call ptr asm sideeffect "nop", "=r,0"(ptr %m1) nounwind memory(inaccessiblemem: readwrite) "gc-leaf-function"
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %pin, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 28. P2 Negative: select with non-null arm MUST preserve both
+define i64 @lb_cref_select_nonnull_neg(ptr %slot, ptr %fallback) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr %fallback, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 3
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr %fallback, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 29. P2 Negative: shift != 3 MUST preserve both
+define i64 @lb_cref_shift_4_neg(ptr %slot) gc "statepoint-example" {
+entry:
+  %r1 = load i32, ptr %slot, align 4
+  %z1 = zext i32 %r1 to i64
+  %s1 = shl nuw nsw i64 %z1, 4
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a1 = add i64 %s1, %base
+  %n1 = icmp eq i32 %r1, 0
+  %p1 = inttoptr i64 %a1 to ptr
+  %d1 = select i1 %n1, ptr null, ptr %p1
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold1, label %merge1
+cold1:
+  %fwd1 = call ptr @scalanative_GC_helix_load_barrier(ptr %d1, ptr nonnull %slot)
+  br label %merge1
+merge1:
+  %m1 = phi ptr [ %d1, %entry ], [ %fwd1, %cold1 ]
+  %r2 = load i32, ptr %slot, align 4
+  %z2 = zext i32 %r2 to i64
+  %s2 = shl nuw nsw i64 %z2, 4
+  %a2 = add i64 %s2, %base
+  %n2 = icmp eq i32 %r2, 0
+  %p2 = inttoptr i64 %a2 to ptr
+  %d2 = select i1 %n2, ptr null, ptr %p2
+  br i1 %cond, label %cold2, label %merge2
+cold2:
+  %fwd2 = call ptr @scalanative_GC_helix_load_barrier(ptr %d2, ptr nonnull %slot)
+  br label %merge2
+merge2:
+  %m2 = phi ptr [ %d2, %merge1 ], [ %fwd2, %cold2 ]
+  %val1 = load i64, ptr %m1, align 8
+  %val2 = load i64, ptr %m2, align 8
+  %sum = add i64 %val1, %val2
+  ret i64 %sum
+}
+
+; 30. Positive coverage: null-check-only LB with GCHelixPinRefReg between %res and icmp
+define i1 @lb_cref_nullcheck_pin_pos(ptr %slot) gc "statepoint-example" {
+entry:
+  %r = load i32, ptr %slot, align 4
+  %z = zext i32 %r to i64
+  %s = shl nuw nsw i64 %z, 3
+  %base = load i64, ptr getelementptr inbounds (%HelixState, ptr @scalanative_GC_helix_state, i64 0, i32 6), align 8, !invariant.load !0
+  %a = add i64 %s, %base
+  %n = icmp eq i32 %r, 0
+  %p = inttoptr i64 %a to ptr
+  %d = select i1 %n, ptr null, ptr %p
+  %evac = load i8, ptr @scalanative_GC_helix_state, align 1
+  %cond = icmp ne i8 %evac, 0
+  br i1 %cond, label %cold, label %merge
+cold:
+  %fwd = call ptr @scalanative_GC_helix_load_barrier(ptr %d, ptr nonnull %slot)
+  br label %merge
+merge:
+  %res = phi ptr [ %d, %entry ], [ %fwd, %cold ]
+  %pin = call ptr asm sideeffect "", "=r,0"(ptr %res) nounwind memory(inaccessiblemem: readwrite) "gc-leaf-function"
+  %is_null = icmp eq ptr %pin, null
+  ret i1 %is_null
+}
+
+!0 = !{}
 IR
 
 HELIX_OPTIMIZER_STATS=1 HELIX_OPTIMIZER_VERIFY=1 "$OPT" \
@@ -380,9 +1093,28 @@ check_eq lb_dup_across_heap_store_neg  "$(count_calls lb_dup_across_heap_store_n
 check_eq lb_dup_across_state_store_neg "$(count_calls lb_dup_across_state_store_neg)" 2
 check_eq lb_escaping_cmp_neg           "$(count_calls lb_escaping_cmp_neg)"           1
 check_eq lb_3pred_real_use_neg         "$(count_calls lb_3pred_real_use_neg)"         2
+check_eq lb_cref_select_dup_pos        "$(count_calls lb_cref_select_dup_pos)"        1
+check_eq lb_cref_and_sext_dup_pos      "$(count_calls lb_cref_and_sext_dup_pos)"      1
+check_eq lb_cref_nullcheck_pos         "$(count_calls lb_cref_nullcheck_pos)"         0
+check_eq lb_cref_dup_safepoint_neg     "$(count_calls lb_cref_dup_safepoint_neg)"     2
+check_eq lb_cref_dup_store_neg         "$(count_calls lb_cref_dup_store_neg)"         2
+check_eq lb_cref_diff_slot_neg         "$(count_calls lb_cref_diff_slot_neg)"         2
+check_eq lb_cref_diff_base_neg             "$(count_calls lb_cref_diff_base_neg)"             2
+check_eq lb_cref_store_before_first_lb_neg "$(count_calls lb_cref_store_before_first_lb_neg)" 2
+check_eq lb_cref_dyn_base_wrong_pred_neg   "$(count_calls lb_cref_dyn_base_wrong_pred_neg)"   2
+check_eq lb_cref_dyn_base_wrong_thresh_neg "$(count_calls lb_cref_dyn_base_wrong_thresh_neg)" 2
+check_eq lb_cref_i16_vs_i32_neg            "$(count_calls lb_cref_i16_vs_i32_neg)"            2
+check_eq lb_cref_sext_ref_neg              "$(count_calls lb_cref_sext_ref_neg)"              2
+check_eq lb_cref_volatile_load_neg         "$(count_calls lb_cref_volatile_load_neg)"         2
+check_eq lb_cref_atomic_load_neg           "$(count_calls lb_cref_atomic_load_neg)"           2
+check_eq lb_cref_nonleaf_pin_neg           "$(count_calls lb_cref_nonleaf_pin_neg)"           2
+check_eq lb_cref_wrong_asm_neg             "$(count_calls lb_cref_wrong_asm_neg)"             2
+check_eq lb_cref_select_nonnull_neg        "$(count_calls lb_cref_select_nonnull_neg)"        2
+check_eq lb_cref_shift_4_neg               "$(count_calls lb_cref_shift_4_neg)"               2
+check_eq lb_cref_nullcheck_pin_pos         "$(count_calls lb_cref_nullcheck_pin_pos)"         0
 
 grep -q 'VERIFY FAIL' "$TMP_DIR/stats.txt" && { echo "FAIL: verifier error" >&2; exit 1; }
-grep -q 'lb_elided_nullcheck=2' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_nullcheck=2" >&2; exit 1; }
-grep -q 'lb_elided_dup=4' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_dup=4" >&2; exit 1; }
+grep -q 'lb_elided_nullcheck=4' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_nullcheck=4" >&2; exit 1; }
+grep -q 'lb_elided_dup=6' "$TMP_DIR/stats.txt" || { echo "FAIL: expected lb_elided_dup=6" >&2; exit 1; }
 
 echo "ALL PASS"

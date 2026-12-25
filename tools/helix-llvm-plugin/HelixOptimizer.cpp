@@ -55,6 +55,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
@@ -1686,6 +1687,275 @@ static unsigned elideWriteBarriers(Function &F, OptStats &Stats) {
   return Changed;
 }
 
+// Return true if CB is Helix's zero-instruction register-pinning inline asm
+// (`asm sideeffect "", "=r,0"(%x)` with `gc-leaf-function` and
+// `memory(inaccessiblemem: readwrite)`). Within a safepoint-free dominating
+// region it is an identity pass-through that cannot touch heap memory,
+// reference slots, or GC state.
+static bool isNoopPinRefRegAsm(const CallBase *CB) {
+  if (!CB) return false;
+  const auto *IA = dyn_cast<InlineAsm>(CB->getCalledOperand());
+  if (!IA) return false;
+  if (!IA->getAsmString().empty() || IA->getConstraintString() != "=r,0") {
+    return false;
+  }
+  if (CB->hasOperandBundles() || !CB->getType()->isPointerTy() ||
+      CB->arg_size() != 1 || CB->getType() != CB->getArgOperand(0)->getType()) {
+    return false;
+  }
+  return CB->hasFnAttr("gc-leaf-function") &&
+         CB->onlyAccessesInaccessibleMemory();
+}
+
+// Strip pointer casts, all-zero-index GEPs, and zero-instruction
+// `GCHelixPinRefReg` inline asm wrappers to normalize load-barrier operands
+// within a safepoint-free region.
+static Value *stripCastsZeroGEPsAndPin(Value *V) {
+  SmallPtrSet<Value *, 8> Visited;
+  while (V && Visited.insert(V).second) {
+    if (auto *ASC = dyn_cast<AddrSpaceCastOperator>(V)) {
+      V = ASC->getPointerOperand();
+      continue;
+    }
+    if (auto *BC = dyn_cast<BitCastOperator>(V)) {
+      V = BC->getOperand(0);
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+      if (GEP->hasAllZeroIndices()) {
+        V = GEP->getPointerOperand();
+        continue;
+      }
+    }
+    if (auto *CB = dyn_cast<CallBase>(V)) {
+      if (isNoopPinRefRegAsm(CB)) {
+        V = CB->getArgOperand(0);
+        continue;
+      }
+    }
+    break;
+  }
+  return V;
+}
+
+static bool matchZeroCompare(const Value *Cond, const Value *&OutVal,
+                             bool &OutIsEq) {
+  const auto *IC = dyn_cast_or_null<ICmpInst>(Cond);
+  if (!IC || !IC->isEquality()) return false;
+  const auto *C0 = dyn_cast<ConstantInt>(IC->getOperand(0));
+  const auto *C1 = dyn_cast<ConstantInt>(IC->getOperand(1));
+  if (C1 && C1->isZero() && !C0) {
+    OutVal = IC->getOperand(0);
+    OutIsEq = (IC->getPredicate() == CmpInst::ICMP_EQ);
+    return true;
+  }
+  if (C0 && C0->isZero() && !C1) {
+    OutVal = IC->getOperand(1);
+    OutIsEq = (IC->getPredicate() == CmpInst::ICMP_EQ);
+    return true;
+  }
+  return false;
+}
+
+struct CrefDecodeInfo {
+  LoadInst *SlotLoad = nullptr;
+  Value *Slot = nullptr;
+  Value *CanonBase = nullptr; // nullptr for immutable state field 6 (or 6/7)
+  uint64_t Shift = 0;
+  bool IsDynamicStaticOrHeap = false;
+};
+
+struct CrefLBKey {
+  Value *Slot = nullptr;
+  Value *CanonBase = nullptr;
+  uint64_t Shift = 0;
+  bool IsDynamic = false;
+
+  bool operator==(const CrefLBKey &O) const {
+    return Slot == O.Slot && CanonBase == O.CanonBase &&
+           Shift == O.Shift && IsDynamic == O.IsDynamic;
+  }
+};
+
+struct CrefLBKeyInfo {
+  static CrefLBKey getEmptyKey() {
+    return {DenseMapInfo<Value *>::getEmptyKey(), nullptr, 0, false};
+  }
+  static CrefLBKey getTombstoneKey() {
+    return {DenseMapInfo<Value *>::getTombstoneKey(), nullptr, 0, false};
+  }
+  static unsigned getHashValue(const CrefLBKey &K) {
+    return hash_combine(DenseMapInfo<Value *>::getHashValue(K.Slot),
+                        DenseMapInfo<Value *>::getHashValue(K.CanonBase),
+                        K.Shift, K.IsDynamic);
+  }
+  static bool isEqual(const CrefLBKey &A, const CrefLBKey &B) {
+    return A == B;
+  }
+};
+
+static bool matchCrefBase(Value *BaseVal, const Value *RefVal,
+                          const DataLayout &DL, Value *&OutCanonBase,
+                          bool &OutIsDynamic) {
+  if (auto *LI = dyn_cast<LoadInst>(BaseVal)) {
+    if (!LI->isVolatile() && !LI->isAtomic() &&
+        getHelixStateField(LI->getPointerOperand(), DL) == 6) {
+      OutCanonBase = nullptr;
+      OutIsDynamic = false;
+      return true;
+    }
+  }
+  if (auto *SI = dyn_cast<SelectInst>(BaseVal)) {
+    auto *LT = dyn_cast<LoadInst>(SI->getTrueValue());
+    auto *LF = dyn_cast<LoadInst>(SI->getFalseValue());
+    if (LT && LF && !LT->isVolatile() && !LT->isAtomic() &&
+        !LF->isVolatile() && !LF->isAtomic()) {
+      int FT = getHelixStateField(LT->getPointerOperand(), DL);
+      int FF = getHelixStateField(LF->getPointerOperand(), DL);
+      if ((FT == 7 && FF == 6) || (FT == 6 && FF == 7)) {
+        const auto *IC = dyn_cast<ICmpInst>(SI->getCondition());
+        if (!IC) return false;
+        CmpInst::Predicate Pred = IC->getPredicate();
+        const ConstantInt *ThreshCI = nullptr;
+        const Value *CmpLHS = nullptr;
+        if (IC->getOperand(0) == RefVal) {
+          CmpLHS = IC->getOperand(0);
+          ThreshCI = dyn_cast<ConstantInt>(IC->getOperand(1));
+        } else if (IC->getOperand(1) == RefVal) {
+          CmpLHS = IC->getOperand(1);
+          ThreshCI = dyn_cast<ConstantInt>(IC->getOperand(0));
+          Pred = IC->getSwappedPredicate();
+        }
+        if (!CmpLHS || !ThreshCI || ThreshCI->getBitWidth() != 32) {
+          return false;
+        }
+        constexpr uint64_t kStaticTag = 0xf8000000ULL;
+        constexpr uint64_t kStaticTagMinus1 = 0xf7ffffffULL;
+        uint64_t Thresh = ThreshCI->getZExtValue();
+        bool TrueIsStatic =
+            (Pred == CmpInst::ICMP_UGE && Thresh == kStaticTag) ||
+            (Pred == CmpInst::ICMP_UGT && Thresh == kStaticTagMinus1);
+        bool TrueIsHeap =
+            (Pred == CmpInst::ICMP_ULT && Thresh == kStaticTag) ||
+            (Pred == CmpInst::ICMP_ULE && Thresh == kStaticTagMinus1);
+        if ((TrueIsStatic && FT == 7 && FF == 6) ||
+            (TrueIsHeap && FT == 6 && FF == 7)) {
+          OutCanonBase = nullptr;
+          OutIsDynamic = true;
+          return true;
+        }
+        return false;
+      }
+    }
+  }
+  OutCanonBase = BaseVal;
+  OutIsDynamic = false;
+  return true;
+}
+
+// Match Helix compressed-reference decode chains produced by LLVM -O2:
+//   Form A (select):
+//     select (icmp eq %r, 0), null, inttoptr (add (shl (zext %r), S), %base)
+//     select (icmp ne %r, 0), inttoptr (add (shl (zext %r), S), %base), null
+//   Form B (and + sext):
+//     inttoptr (and (add (shl (zext %r), S), %base), (sext (icmp ne %r, 0)))
+// Both operand orders for `add`, `and`, and `icmp eq/ne 0, %r` are accepted.
+// Requires `%r` to be a non-atomic, non-volatile integer load.
+static bool matchCompressedRefDecode(Value *V, const DataLayout &DL,
+                                     CrefDecodeInfo &Out) {
+  V = stripCastsZeroGEPsAndPin(V);
+  if (!V) return false;
+
+  const Value *CondVal = nullptr;
+  Value *SumVal = nullptr;
+
+  if (auto *Sel = dyn_cast<SelectInst>(V)) {
+    bool IsEq = false;
+    if (!matchZeroCompare(Sel->getCondition(), CondVal, IsEq)) return false;
+    Value *DecodedPtr = nullptr;
+    if (IsEq && isa<ConstantPointerNull>(Sel->getTrueValue())) {
+      DecodedPtr = Sel->getFalseValue();
+    } else if (!IsEq && isa<ConstantPointerNull>(Sel->getFalseValue())) {
+      DecodedPtr = Sel->getTrueValue();
+    } else {
+      return false;
+    }
+    DecodedPtr = stripCastsZeroGEPsAndPin(DecodedPtr);
+    auto *ITP = dyn_cast<IntToPtrInst>(DecodedPtr);
+    if (!ITP) return false;
+    SumVal = ITP->getOperand(0);
+  } else if (auto *ITP = dyn_cast<IntToPtrInst>(V)) {
+    auto *And = dyn_cast<BinaryOperator>(ITP->getOperand(0));
+    if (!And || And->getOpcode() != Instruction::And) return false;
+    Value *Op0 = And->getOperand(0);
+    Value *Op1 = And->getOperand(1);
+    auto matchMask = [&](Value *M) -> bool {
+      auto *SExt = dyn_cast<SExtInst>(M);
+      if (!SExt || !SExt->getSrcTy()->isIntegerTy(1)) return false;
+      bool IsEq = false;
+      if (!matchZeroCompare(SExt->getOperand(0), CondVal, IsEq)) return false;
+      return !IsEq;
+    };
+    if (matchMask(Op0)) {
+      SumVal = Op1;
+    } else if (matchMask(Op1)) {
+      SumVal = Op0;
+    } else {
+      return false;
+    }
+  } else {
+    return false;
+  }
+
+  auto *Add = dyn_cast_or_null<BinaryOperator>(SumVal);
+  if (!Add || Add->getOpcode() != Instruction::Add) return false;
+
+  auto matchShiftedRef = [&](Value *Cand, LoadInst *&OutLoad,
+                             uint64_t &OutShift) -> bool {
+    auto *Shl = dyn_cast<BinaryOperator>(Cand);
+    if (!Shl || Shl->getOpcode() != Instruction::Shl) return false;
+    auto *ShiftCI = dyn_cast<ConstantInt>(Shl->getOperand(1));
+    if (!ShiftCI || ShiftCI->getBitWidth() > 64 || ShiftCI->getZExtValue() != 3) {
+      return false;
+    }
+    auto *ZExt = dyn_cast<ZExtInst>(Shl->getOperand(0));
+    if (!ZExt) return false;
+    auto *LI = dyn_cast<LoadInst>(ZExt->getOperand(0));
+    if (!LI || LI->isVolatile() || LI->isAtomic() ||
+        !LI->getType()->isIntegerTy(32)) {
+      return false;
+    }
+    if (LI != CondVal) return false;
+    OutLoad = LI;
+    OutShift = ShiftCI->getZExtValue();
+    return true;
+  };
+
+  LoadInst *SlotLoad = nullptr;
+  uint64_t Shift = 0;
+  Value *BaseVal = nullptr;
+  if (matchShiftedRef(Add->getOperand(0), SlotLoad, Shift)) {
+    BaseVal = Add->getOperand(1);
+  } else if (matchShiftedRef(Add->getOperand(1), SlotLoad, Shift)) {
+    BaseVal = Add->getOperand(0);
+  } else {
+    return false;
+  }
+
+  Value *CanonBase = nullptr;
+  bool IsDynamic = false;
+  if (!matchCrefBase(BaseVal, SlotLoad, DL, CanonBase, IsDynamic)) {
+    return false;
+  }
+
+  Out.SlotLoad = SlotLoad;
+  Out.Slot = stripPureCastsAndZeroGEPs(SlotLoad->getPointerOperand());
+  Out.CanonBase = CanonBase;
+  Out.Shift = Shift;
+  Out.IsDynamicStaticOrHeap = IsDynamic;
+  return Out.Slot != nullptr;
+}
+
 static bool isOnlyNullChecks(const Value *V) {
   SmallVector<const Value *, 8> Worklist;
   SmallPtrSet<const Value *, 16> Visited;
@@ -1711,6 +1981,14 @@ static bool isOnlyNullChecks(const Value *V) {
           Worklist.push_back(Usr);
         }
         continue;
+      }
+      if (const auto *CB = dyn_cast<CallBase>(Usr)) {
+        if (isNoopPinRefRegAsm(CB)) {
+          if (Visited.insert(Usr).second) {
+            Worklist.push_back(Usr);
+          }
+          continue;
+        }
       }
       return false;
     }
@@ -1768,8 +2046,14 @@ static bool matchLoadBarrierDiamond(CallInst *CI, MatchedLoadBarrier &M) {
   if (!PredBB) return false;
   auto It = ColdBB->begin();
   while (It != ColdBB->end() && &*It != CI) {
-    if (!isa<AddrSpaceCastInst>(&*It) && !isa<BitCastInst>(&*It) &&
-        !isa<GetElementPtrInst>(&*It)) {
+    if (auto *CB = dyn_cast<CallBase>(&*It)) {
+      if (!isNoopPinRefRegAsm(CB)) return false;
+      for (const User *U : CB->users()) {
+        const auto *UI = dyn_cast<Instruction>(U);
+        if (!UI || UI->getParent() != ColdBB) return false;
+      }
+    } else if (!isa<AddrSpaceCastInst>(&*It) && !isa<BitCastInst>(&*It) &&
+               !isa<GetElementPtrInst>(&*It)) {
       return false;
     }
     ++It;
@@ -1871,6 +2155,66 @@ static bool isDisjointFromStore(const Value *Slot,
   return false;
 }
 
+// Verify that no safepoint, non-leaf call, atomic sync boundary,
+// volatile/atomic store, or possibly-aliasing store occurs between `Start`
+// (inclusive) and `Stop` (exclusive) in the same basic block.
+static bool isInstRangeCleanForSlot(const Instruction *Start,
+                                    const Instruction *Stop,
+                                    const Value *CanonSlot,
+                                    const DataLayout &DL) {
+  for (const Instruction *Cur = Start; Cur != nullptr;
+       Cur = Cur->getNextNode()) {
+    if (Cur == Stop) return true;
+    if (const auto *CB = dyn_cast<CallBase>(Cur)) {
+      if (isNoopPinRefRegAsm(CB)) continue;
+    }
+    if (isSafepointOrBarrier(*Cur) || isa<AtomicCmpXchgInst>(Cur) ||
+        isa<AtomicRMWInst>(Cur) ||
+        (isa<CallBase>(Cur) && Cur->mayWriteToMemory())) {
+      return false;
+    }
+    if (const auto *SI = dyn_cast<StoreInst>(Cur)) {
+      if (isSyncBoundaryStore(SI) || SI->isVolatile() || SI->isAtomic()) {
+        return false;
+      }
+      if (isCardOrCsetTableStore(SI, DL)) continue;
+      const Value *StoreBase = stripToBaseObject(SI->getPointerOperand());
+      if (!isa<AllocaInst>(StoreBase) && !isa<GlobalVariable>(StoreBase)) {
+        return false;
+      }
+      if (!isDisjointFromStore(CanonSlot, StoreBase)) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+// Verify that no safepoint, non-leaf call, atomic sync boundary,
+// volatile/atomic store, or possibly-aliasing store occurs between `SlotLoad`
+// and `BarrierInst`. Accepts same-BB paths and 1-hop single-predecessor
+// cold-block edges (e.g., after JumpThreading merges two barrier cold blocks).
+static bool isSlotLoadCleanToBarrier(const LoadInst *SlotLoad,
+                                     const Value *CanonSlot,
+                                     const Instruction *BarrierInst,
+                                     const DataLayout &DL) {
+  if (!SlotLoad || !CanonSlot || !BarrierInst) return false;
+  const BasicBlock *LoadBB = SlotLoad->getParent();
+  const BasicBlock *BarrierBB = BarrierInst->getParent();
+  if (LoadBB == BarrierBB) {
+    return isInstRangeCleanForSlot(SlotLoad->getNextNode(), BarrierInst,
+                                   CanonSlot, DL);
+  }
+  if (BarrierBB->getSinglePredecessor() == LoadBB) {
+    if (!isa<BranchInst>(LoadBB->getTerminator())) return false;
+    return isInstRangeCleanForSlot(SlotLoad->getNextNode(),
+                                   LoadBB->getTerminator(), CanonSlot, DL) &&
+           isInstRangeCleanForSlot(&BarrierBB->front(), BarrierInst,
+                                   CanonSlot, DL);
+  }
+  return false;
+}
+
 static unsigned elideLoadBarriers(Function &F,
                                   DominatorTree &DT,
                                   OptStats &Stats) {
@@ -1945,16 +2289,22 @@ static unsigned elideLoadBarriers(Function &F,
   using LBKeyTy = std::pair<Value *, Value *>;
   using LBCacheTy = SmallDenseMap<LBKeyTy, PHINode *, 8>;
   using LBCallCacheTy = SmallDenseMap<LBKeyTy, CallInst *, 8>;
+  using LBCrefPhiCacheTy = SmallDenseMap<CrefLBKey, PHINode *, 8, CrefLBKeyInfo>;
+  using LBCrefCallCacheTy = SmallDenseMap<CrefLBKey, CallInst *, 8, CrefLBKeyInfo>;
   using LBForwardedMapTy = SmallDenseMap<Value *, CallInst *, 8>;
 
   struct BBCache {
     LBCacheTy Phis;
     LBCallCacheTy Calls;
+    LBCrefPhiCacheTy CrefPhis;
+    LBCrefCallCacheTy CrefCalls;
     LBForwardedMapTy ForwardedVals;
 
     void clear() {
       Phis.clear();
       Calls.clear();
+      CrefPhis.clear();
+      CrefCalls.clear();
       ForwardedVals.clear();
     }
   };
@@ -1993,13 +2343,30 @@ static unsigned elideLoadBarriers(Function &F,
     if (BIt != BarrierByMergeBB.end()) {
       MatchedLoadBarrier M = BIt->second;
       if (!Erased.count(M.CI) && M.MergeBB->hasNPredecessors(2)) {
-        LBKeyTy Key(stripPureCastsAndZeroGEPs(M.Slot),
-                    stripPureCastsAndZeroGEPs(M.OrigVal));
+        Value *RawSlot = stripPureCastsAndZeroGEPs(M.Slot);
+        Value *RawVal = stripCastsZeroGEPsAndPin(M.OrigVal);
+        LBKeyTy Key(RawSlot, RawVal);
+        CrefDecodeInfo Cref;
+        bool IsCref = matchCompressedRefDecode(M.OrigVal, DL, Cref) &&
+                      Cref.Slot == RawSlot &&
+                      isSlotLoadCleanToBarrier(Cref.SlotLoad, RawSlot, M.PredBr, DL);
         auto CIt = Cache.Phis.find(Key);
         if (CIt != Cache.Phis.end() && CIt->second != M.MergePhi &&
             CIt->second->getType() == M.MergePhi->getType()) {
           DupToRemove.emplace_back(M, CIt->second);
           Erased.insert(M.CI);
+        } else if (IsCref) {
+          CrefLBKey CKey{Cref.Slot, Cref.CanonBase, Cref.Shift,
+                         Cref.IsDynamicStaticOrHeap};
+          auto CCIt = Cache.CrefPhis.find(CKey);
+          if (CCIt != Cache.CrefPhis.end() && CCIt->second != M.MergePhi &&
+              CCIt->second->getType() == M.MergePhi->getType()) {
+            DupToRemove.emplace_back(M, CCIt->second);
+            Erased.insert(M.CI);
+          } else {
+            Cache.Phis[Key] = M.MergePhi;
+            Cache.CrefPhis[CKey] = M.MergePhi;
+          }
         } else {
           Cache.Phis[Key] = M.MergePhi;
         }
@@ -2013,9 +2380,14 @@ static unsigned elideLoadBarriers(Function &F,
         if (const Function *Callee = CI->getCalledFunction()) {
           if (isLoadBarrierName(Callee->getName()) && !Erased.count(CI) &&
               CI->arg_size() >= 2) {
-            Value *RawVal = stripPureCastsAndZeroGEPs(CI->getArgOperand(0));
+            Value *RawVal = stripCastsZeroGEPsAndPin(CI->getArgOperand(0));
             Value *RawSlot = stripPureCastsAndZeroGEPs(CI->getArgOperand(1));
             LBKeyTy Key(RawSlot, RawVal);
+            CrefDecodeInfo Cref;
+            bool IsCref =
+                matchCompressedRefDecode(CI->getArgOperand(0), DL, Cref) &&
+                Cref.Slot == RawSlot &&
+                isSlotLoadCleanToBarrier(Cref.SlotLoad, RawSlot, CI, DL);
 
             // Chained barrier on an already-forwarded value in this
             // safepoint-free dominating region.
@@ -2036,6 +2408,20 @@ static unsigned elideLoadBarriers(Function &F,
               continue;
             }
 
+            // Duplicate compressed-ref barrier reloading the same canonical slot.
+            if (IsCref) {
+              CrefLBKey CKey{Cref.Slot, Cref.CanonBase, Cref.Shift,
+                             Cref.IsDynamicStaticOrHeap};
+              auto CCIt = Cache.CrefCalls.find(CKey);
+              if (CCIt != Cache.CrefCalls.end() && CCIt->second != CI &&
+                  CCIt->second->getType() == CI->getType()) {
+                DupCallsToReplace.emplace_back(CI, CCIt->second);
+                Erased.insert(CI);
+                continue;
+              }
+              Cache.CrefCalls[CKey] = CI;
+            }
+
             Cache.Calls[Key] = CI;
             Cache.ForwardedVals[stripPureCastsAndZeroGEPs(CI)] = CI;
             continue;
@@ -2043,6 +2429,11 @@ static unsigned elideLoadBarriers(Function &F,
         }
       }
 
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isNoopPinRefRegAsm(CB)) {
+          continue;
+        }
+      }
       if (isSafepointOrBarrier(I) || isa<AtomicCmpXchgInst>(&I) ||
           isa<AtomicRMWInst>(&I) ||
           (isa<CallBase>(&I) && I.mayWriteToMemory())) {
@@ -2083,6 +2474,24 @@ static unsigned elideLoadBarriers(Function &F,
           }
           for (const LBKeyTy &K : CallToDrop) {
             Cache.Calls.erase(K);
+          }
+          SmallVector<CrefLBKey, 4> CrefPhiToDrop;
+          for (auto &Entry : Cache.CrefPhis) {
+            if (!isDisjointFromStore(Entry.first.Slot, StoreBase)) {
+              CrefPhiToDrop.push_back(Entry.first);
+            }
+          }
+          for (const CrefLBKey &K : CrefPhiToDrop) {
+            Cache.CrefPhis.erase(K);
+          }
+          SmallVector<CrefLBKey, 4> CrefCallToDrop;
+          for (auto &Entry : Cache.CrefCalls) {
+            if (!isDisjointFromStore(Entry.first.Slot, StoreBase)) {
+              CrefCallToDrop.push_back(Entry.first);
+            }
+          }
+          for (const CrefLBKey &K : CrefCallToDrop) {
+            Cache.CrefCalls.erase(K);
           }
         }
         continue;
