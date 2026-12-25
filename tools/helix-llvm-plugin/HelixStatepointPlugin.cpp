@@ -8,11 +8,9 @@
 
 #include "HelixLlvmCompat.h"
 
-#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1841,63 +1839,16 @@ static void runOnFunction(Function &F, Module &M,
 
   const unsigned NumCands = Candidates.size();
 
-  // 2. Compute backward CFG liveness (with proper PHI edge handling).
-  DenseMap<BasicBlock *, BitVector> LiveIn, LiveOut, UseSet, DefSet;
-  for (BasicBlock &BB : F) {
-    BitVector U(NumCands), D(NumCands);
-    if (DT.isReachableFromEntry(&BB)) {
-      for (Instruction &I : BB) {
-        if (!isa<PHINode>(&I)) {
-          for (Use &Op : I.operands()) {
-            auto It = CandIndex.find(Op.get());
-            if (It != CandIndex.end() && !D.test(It->second)) {
-              U.set(It->second);
-            }
-          }
-        }
-        auto ItDef = CandIndex.find(&I);
-        if (ItDef != CandIndex.end()) {
-          D.set(ItDef->second);
-        }
-      }
-    }
-    UseSet[&BB] = std::move(U);
-    DefSet[&BB] = std::move(D);
-    LiveIn[&BB] = BitVector(NumCands);
-    LiveOut[&BB] = BitVector(NumCands);
-  }
-
-  ReversePostOrderTraversal<Function *> RPOT(&F);
-  SmallVector<BasicBlock *, 32> POBlocks(RPOT.begin(), RPOT.end());
-  std::reverse(POBlocks.begin(), POBlocks.end());
-
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-    for (BasicBlock *BB : POBlocks) {
-      BitVector NewOut(NumCands);
-      for (BasicBlock *Succ : successors(BB)) {
-        if (!DT.isReachableFromEntry(Succ)) continue;
-        NewOut |= LiveIn[Succ];
-        for (PHINode &PN : Succ->phis()) {
-          Value *Inc = PN.getIncomingValueForBlock(BB);
-          auto It = CandIndex.find(Inc);
-          if (It != CandIndex.end()) NewOut.set(It->second);
-        }
-      }
-      BitVector NewIn = NewOut;
-      NewIn.reset(DefSet[BB]);
-      NewIn |= UseSet[BB];
-      if (NewOut != LiveOut[BB] || NewIn != LiveIn[BB]) {
-        LiveOut[BB] = std::move(NewOut);
-        LiveIn[BB] = std::move(NewIn);
-        Changed = true;
-      }
-    }
-  }
-
-  // 3. Collect exact live sets at each safepoint (distinguishing normal/unwind
-  //    for InvokeInst).
+  // 2. Collect the candidates that are live across each safepoint
+  //    (distinguishing normal/unwind for InvokeInst).
+  //
+  // Liveness is computed one value at a time, from its uses back to its
+  // definition, which SSA form makes exact: a value is live into a block iff
+  // the block lies on a path from the definition to a use that does not pass
+  // the definition again. The work and the memory are then proportional to
+  // the live sets that are produced. A block-by-value bit matrix is not: the
+  // functions that a release build inlines into tens of thousands of blocks
+  // and values would need gigabytes for it.
   struct SPInfo {
     CallBase *CB;
     SmallVector<Value *, 8> NormalLive;
@@ -1917,104 +1868,176 @@ static void runOnFunction(Function &F, Module &M,
     return true;
   };
 
-  auto fillLiveVec = [&](const BitVector &BV, Instruction *SP,
-                         SmallVector<Value *, 8> &Out) {
-    for (int Idx = BV.find_first(); Idx != -1; Idx = BV.find_next(Idx)) {
-      Value *V = Candidates[Idx];
-      if (!dominatesSP(V, SP)) {
-        Stats.NonDomLiveFiltered++;
-        if (debugNonDomEnabled() && Stats.NonDomLiveFiltered <= 20) {
-          errs() << "[HelixSP NonDom] fn=" << F.getName()
-                 << " val=" << *V << " sp=" << *SP << "\n";
-        }
-        continue;
-      }
-      Out.push_back(V);
-    }
-  };
-
+  // Reachable blocks by number, and the safepoints of each one as a range of
+  // SPInfos, last safepoint of the block first.
+  DenseMap<const BasicBlock *, unsigned> BlockNo;
+  SmallVector<BasicBlock *, 32> Blocks;
+  SmallVector<std::pair<unsigned, unsigned>, 32> BlockSPs;
   for (BasicBlock &BB : F) {
     if (!DT.isReachableFromEntry(&BB)) continue;
-    BitVector Cur = LiveOut[&BB];
-    for (auto It = BB.rbegin(), E = BB.rend(); It != E; ++It) {
-      Instruction &I = *It;
+    BlockNo[&BB] = Blocks.size();
+    Blocks.push_back(&BB);
+    unsigned First = SPInfos.size();
+    for (Instruction &I : reverse(BB)) {
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         if (SPSet.count(CB)) {
-          SPInfo Info;
-          Info.CB = CB;
-          auto DefIt = CandIndex.find(CB);
-          if (auto *II = dyn_cast<InvokeInst>(CB)) {
-            BasicBlock *Norm = II->getNormalDest();
-            BasicBlock *Unw = II->getUnwindDest();
-            BitVector NormBV = LiveIn[Norm];
-            for (PHINode &PN : Norm->phis()) {
-              auto PIt = CandIndex.find(PN.getIncomingValueForBlock(&BB));
-              if (PIt != CandIndex.end()) NormBV.set(PIt->second);
-            }
-            BitVector UnwBV = LiveIn[Unw];
-            for (PHINode &PN : Unw->phis()) {
-              auto PIt = CandIndex.find(PN.getIncomingValueForBlock(&BB));
-              if (PIt != CandIndex.end()) UnwBV.set(PIt->second);
-            }
-            if (DefIt != CandIndex.end()) {
-              NormBV.reset(DefIt->second);
-              UnwBV.reset(DefIt->second);
-            }
-            fillLiveVec(NormBV, CB, Info.NormalLive);
-            fillLiveVec(UnwBV, CB, Info.UnwindLive);
-            BitVector UnionBV = NormBV;
-            UnionBV |= UnwBV;
-            fillLiveVec(UnionBV, CB, Info.AllLive);
-          } else {
-            BitVector CallBV = Cur;
-            if (DefIt != CandIndex.end()) CallBV.reset(DefIt->second);
-            fillLiveVec(CallBV, CB, Info.NormalLive);
-            Info.AllLive = Info.NormalLive;
-          }
-          // Populate LiveIdx for deduplicated AllLive entries.
-          for (size_t i = 0; i < Info.AllLive.size(); ++i) {
-            Info.LiveIdx.try_emplace(Info.AllLive[i], static_cast<unsigned>(i));
-          }
-          // Append any resolved base pointers missing from AllLive.
-          for (size_t i = 0; i < Info.AllLive.size(); ++i) {
-            Value *V = Info.AllLive[i];
-            DenseSet<Value *> Visiting;
-            Value *B = resolveBasePointer(V, BaseCache, KnownNonPure, Visiting);
-            if (!B || isa<Constant>(B) || !dominatesSP(B, CB)) {
-              if (B && !isa<Constant>(B) && !dominatesSP(B, CB)) {
-                Stats.NonDomBaseFallback++;
-                if (debugNonDomEnabled() && Stats.NonDomBaseFallback <= 25) {
-                  errs() << "[HelixSP NonDomBase] fn=" << F.getName()
-                         << "\n  val=" << *V
-                         << "\n  base=" << *B
-                         << "\n  sp=" << *CB << "\n";
-                }
-              }
-              B = V;
-            }
-            if (!Info.LiveIdx.count(B)) {
-              unsigned NewIdx = Info.AllLive.size();
-              Info.AllLive.push_back(B);
-              Info.LiveIdx[B] = NewIdx;
-            }
-          }
-          if (auto PinIt = RawArgPins.find(CB); PinIt != RawArgPins.end()) {
-            for (Instruction *Pin : PinIt->second) {
-              Info.LiveIdx[Pin] = static_cast<unsigned>(Info.AllLive.size());
-              Info.AllLive.push_back(Pin);
-              Info.Pins.push_back(Pin);
-            }
-          }
-          SPInfos.push_back(std::move(Info));
+          SPInfos.emplace_back();
+          SPInfos.back().CB = CB;
         }
       }
-      if (!isa<PHINode>(&I)) {
-        auto DefIt = CandIndex.find(&I);
-        if (DefIt != CandIndex.end()) Cur.reset(DefIt->second);
-        for (Use &Op : I.operands()) {
-          auto OpIt = CandIndex.find(Op.get());
-          if (OpIt != CandIndex.end()) Cur.set(OpIt->second);
+    }
+    BlockSPs.push_back({First, static_cast<unsigned>(SPInfos.size())});
+  }
+
+  {
+    // Per block facts about the value at hand. A fact holds when its entry
+    // names that value, so nothing has to be cleared between values.
+    const unsigned NumBlocks = Blocks.size();
+    const unsigned None = ~0u;
+    SmallVector<unsigned, 0> LiveInOf(NumBlocks, None);
+    SmallVector<unsigned, 0> LiveOutOf(NumBlocks, None);
+    SmallVector<unsigned, 0> NormalEdgeOf(NumBlocks, None);
+    SmallVector<unsigned, 0> UnwindEdgeOf(NumBlocks, None);
+    SmallVector<unsigned, 0> LastUseOf(NumBlocks, None);
+    SmallVector<unsigned, 0> TouchedBy(NumBlocks, None);
+    SmallVector<Instruction *, 0> LastUse(NumBlocks, nullptr);
+    SmallVector<unsigned, 32> Touched, Work;
+
+    for (unsigned Idx = 0; Idx < NumCands; ++Idx) {
+      Value *V = Candidates[Idx];
+      auto *Def = dyn_cast<Instruction>(V);
+      // A value that is not an instruction is defined before the entry block.
+      unsigned DefNo = None;
+      if (Def) {
+        auto DefIt = BlockNo.find(Def->getParent());
+        if (DefIt == BlockNo.end()) continue;
+        DefNo = DefIt->second;
+      }
+
+      auto touch = [&](unsigned No) {
+        if (TouchedBy[No] == Idx) return;
+        TouchedBy[No] = Idx;
+        Touched.push_back(No);
+      };
+      auto liveIn = [&](unsigned No) {
+        if (No == DefNo || LiveInOf[No] == Idx) return;
+        LiveInOf[No] = Idx;
+        touch(No);
+        Work.push_back(No);
+      };
+      // The value is live on the edge from `Pred` to `Succ`.
+      auto liveOnEdge = [&](BasicBlock *Pred, BasicBlock *Succ) {
+        auto PredIt = BlockNo.find(Pred);
+        if (PredIt == BlockNo.end()) return;
+        unsigned No = PredIt->second;
+        LiveOutOf[No] = Idx;
+        if (auto *II = dyn_cast<InvokeInst>(Pred->getTerminator())) {
+          if (II->getNormalDest() == Succ) NormalEdgeOf[No] = Idx;
+          if (II->getUnwindDest() == Succ) UnwindEdgeOf[No] = Idx;
         }
+        touch(No);
+        liveIn(No);
+      };
+
+      for (Use &U : V->uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
+        if (!UI) continue;
+        auto UseIt = BlockNo.find(UI->getParent());
+        if (UseIt == BlockNo.end() || UI->getFunction() != &F) continue;
+        if (auto *PN = dyn_cast<PHINode>(UI)) {
+          // A PHI reads its operand at the end of the incoming block.
+          liveOnEdge(PN->getIncomingBlock(U), PN->getParent());
+          continue;
+        }
+        unsigned No = UseIt->second;
+        if (LastUseOf[No] != Idx || LastUse[No]->comesBefore(UI)) {
+          LastUseOf[No] = Idx;
+          LastUse[No] = UI;
+        }
+        touch(No);
+        liveIn(No);
+      }
+      while (!Work.empty()) {
+        BasicBlock *BB = Blocks[Work.pop_back_val()];
+        for (BasicBlock *Pred : predecessors(BB)) liveOnEdge(Pred, BB);
+      }
+
+      for (unsigned No : Touched) {
+        auto [First, Last] = BlockSPs[No];
+        if (First == Last) continue;
+        const bool LiveIn = LiveInOf[No] == Idx;
+        const bool LiveOut = LiveOutOf[No] == Idx;
+        Instruction *Tail = LastUseOf[No] == Idx ? LastUse[No] : nullptr;
+        for (unsigned SP = First; SP != Last; ++SP) {
+          SPInfo &Info = SPInfos[SP];
+          CallBase *CB = Info.CB;
+          if (CB == V) continue;
+          // Defined before the safepoint?
+          if (!LiveIn && !(No == DefNo && Def &&
+                           (isa<PHINode>(Def) || Def->comesBefore(CB)))) {
+            continue;
+          }
+          bool Normal, Unwind = false;
+          if (isa<InvokeInst>(CB)) {
+            Normal = NormalEdgeOf[No] == Idx;
+            Unwind = UnwindEdgeOf[No] == Idx;
+          } else {
+            Normal = LiveOut || (Tail && CB->comesBefore(Tail));
+          }
+          if (!Normal && !Unwind) continue;
+          if (!dominatesSP(V, CB)) {
+            Stats.NonDomLiveFiltered++;
+            if (debugNonDomEnabled() && Stats.NonDomLiveFiltered <= 20) {
+              errs() << "[HelixSP NonDom] fn=" << F.getName()
+                     << " val=" << *V << " sp=" << *CB << "\n";
+            }
+            continue;
+          }
+          if (Normal) Info.NormalLive.push_back(V);
+          if (Unwind) Info.UnwindLive.push_back(V);
+          if (isa<InvokeInst>(CB)) Info.AllLive.push_back(V);
+        }
+      }
+      Touched.clear();
+    }
+  }
+
+  // 3. Complete each live set with the bases and the pins.
+  for (SPInfo &Info : SPInfos) {
+    CallBase *CB = Info.CB;
+    if (!isa<InvokeInst>(CB)) Info.AllLive = Info.NormalLive;
+    // Populate LiveIdx for deduplicated AllLive entries.
+    for (size_t i = 0; i < Info.AllLive.size(); ++i) {
+      Info.LiveIdx.try_emplace(Info.AllLive[i], static_cast<unsigned>(i));
+    }
+    // Append any resolved base pointers missing from AllLive.
+    for (size_t i = 0; i < Info.AllLive.size(); ++i) {
+      Value *V = Info.AllLive[i];
+      DenseSet<Value *> Visiting;
+      Value *B = resolveBasePointer(V, BaseCache, KnownNonPure, Visiting);
+      if (!B || isa<Constant>(B) || !dominatesSP(B, CB)) {
+        if (B && !isa<Constant>(B) && !dominatesSP(B, CB)) {
+          Stats.NonDomBaseFallback++;
+          if (debugNonDomEnabled() && Stats.NonDomBaseFallback <= 25) {
+            errs() << "[HelixSP NonDomBase] fn=" << F.getName()
+                   << "\n  val=" << *V
+                   << "\n  base=" << *B
+                   << "\n  sp=" << *CB << "\n";
+          }
+        }
+        B = V;
+      }
+      if (!Info.LiveIdx.count(B)) {
+        unsigned NewIdx = Info.AllLive.size();
+        Info.AllLive.push_back(B);
+        Info.LiveIdx[B] = NewIdx;
+      }
+    }
+    if (auto PinIt = RawArgPins.find(CB); PinIt != RawArgPins.end()) {
+      for (Instruction *Pin : PinIt->second) {
+        Info.LiveIdx[Pin] = static_cast<unsigned>(Info.AllLive.size());
+        Info.AllLive.push_back(Pin);
+        Info.Pins.push_back(Pin);
       }
     }
   }

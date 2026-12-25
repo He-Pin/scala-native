@@ -1,5 +1,6 @@
 #!/usr/bin/env sh
-# What the statepoint rewrite produces: the order of what it adds.
+# What the statepoint rewrite produces: the values each statepoint records
+# and the order of what it adds.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -54,6 +55,204 @@ expect_live() {
     fail "$1: statepoint of @$2 records [$got], expected [$3]"
   fi
 }
+
+# ---------------------------------------------------------------------------
+# A value is recorded only where it is needed after the call.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/straight_line.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @first(ptr addrspace(1))
+declare void @second(ptr addrspace(1))
+declare ptr addrspace(1) @make()
+declare void @third()
+
+define ptr addrspace(1) @straight_line(ptr addrspace(1) %only_arg, ptr addrspace(1) %kept) gc "statepoint-example" {
+entry:
+  ; %only_arg is an argument of this call and dead after it.
+  call void @first(ptr addrspace(1) %only_arg)
+  ; %kept is read for the last time by this call.
+  call void @second(ptr addrspace(1) %kept)
+  ; %late is defined after both calls above.
+  %late = call ptr addrspace(1) @make()
+  call void @third()
+  ret ptr addrspace(1) %late
+}
+EOF
+
+run_case straight_line
+expect_live straight_line first 'ptr addrspace(1) %kept'
+expect_live straight_line second ''
+expect_live straight_line make ''
+# The result of @make is live across @third, under its gc.result name.
+live_of straight_line third | grep -Eq '^ptr addrspace\(1\) %late[0-9]*$' ||
+  fail "straight_line: statepoint of @third does not record the result of @make"
+echo "PASS: straight_line"
+
+# ---------------------------------------------------------------------------
+# Liveness follows branches: a value read on one arm only is recorded by the
+# calls on the way to that read, and not on the other arm.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/branches.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @before()
+declare void @on_left()
+declare void @on_right()
+declare void @after()
+declare void @use(ptr addrspace(1))
+
+define void @branches(i1 %c, ptr addrspace(1) %left_only, ptr addrspace(1) %both) gc "statepoint-example" {
+entry:
+  call void @before()
+  br i1 %c, label %left, label %right
+left:
+  call void @on_left()
+  call void @use(ptr addrspace(1) %left_only)
+  br label %join
+right:
+  call void @on_right()
+  br label %join
+join:
+  call void @after()
+  call void @use(ptr addrspace(1) %both)
+  ret void
+}
+EOF
+
+run_case branches
+expect_live branches before 'ptr addrspace(1) %left_only, ptr addrspace(1) %both'
+live_of branches on_left | grep -q 'left_only' ||
+  fail "branches: the left arm does not record %left_only"
+live_of branches on_left | grep -q 'both' ||
+  fail "branches: the left arm does not record %both"
+if live_of branches on_right | grep -q 'left_only'; then
+  fail "branches: the right arm records %left_only, which it never reads"
+fi
+live_of branches on_right | grep -q 'both' ||
+  fail "branches: the right arm does not record %both"
+if live_of branches after | grep -q 'left_only'; then
+  fail "branches: %left_only is recorded after its last read"
+fi
+echo "PASS: branches"
+
+# ---------------------------------------------------------------------------
+# A value that a loop PHI reads on the back edge is live across the calls of
+# the loop body, and so is a value read after the loop.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/loop.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare ptr addrspace(1) @next(ptr addrspace(1))
+declare void @in_body()
+declare void @use(ptr addrspace(1))
+
+define void @loop(ptr addrspace(1) %start, ptr addrspace(1) %after_loop, i64 %n) gc "statepoint-example" {
+entry:
+  br label %head
+head:
+  %cur = phi ptr addrspace(1) [ %start, %entry ], [ %nxt, %body ]
+  %i = phi i64 [ 0, %entry ], [ %i.next, %body ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %exit
+body:
+  %nxt = call ptr addrspace(1) @next(ptr addrspace(1) %cur)
+  call void @in_body()
+  %i.next = add i64 %i, 1
+  br label %head
+exit:
+  call void @use(ptr addrspace(1) %after_loop)
+  ret void
+}
+EOF
+
+run_case loop
+# %cur is dead after @next, %after_loop is live around the whole loop.
+live_of loop next | grep -Eq '^ptr addrspace\(1\) %after_loop[0-9]*$' ||
+  fail "loop: statepoint of @next records [$(live_of loop next)]"
+live_of loop in_body | grep -q 'after_loop' ||
+  fail "loop: the body does not record the value read after the loop"
+live_of loop in_body | grep -Eq '%nxt[0-9]*' ||
+  fail "loop: the body does not record the value the loop PHI reads"
+if live_of loop in_body | grep -q '%cur'; then
+  fail "loop: the body records the PHI it is about to replace"
+fi
+echo "PASS: loop"
+
+# ---------------------------------------------------------------------------
+# An invoke records the values of both edges, and relocates on each edge only
+# the values that edge reads.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/invoke_edges.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @may_throw()
+declare void @use(ptr addrspace(1))
+declare i32 @personality(...)
+
+define void @invoke_edges(ptr addrspace(1) %normal_only, ptr addrspace(1) %unwind_only, ptr addrspace(1) %unused) gc "statepoint-example" personality ptr @personality {
+entry:
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  call void @use(ptr addrspace(1) %normal_only)
+  ret void
+lp:
+  %e = landingpad { ptr, i32 } cleanup
+  call void @use(ptr addrspace(1) %unwind_only)
+  ret void
+}
+EOF
+
+run_case invoke_edges
+expect_live invoke_edges may_throw \
+  'ptr addrspace(1) %normal_only, ptr addrspace(1) %unwind_only'
+grep -q '%normal_only.reloc = ' "$WORK_DIR/invoke_edges.out.ll" ||
+  fail "invoke_edges: %normal_only is not relocated on the normal edge"
+grep -q '%unwind_only.ureloc = ' "$WORK_DIR/invoke_edges.out.ll" ||
+  fail "invoke_edges: %unwind_only is not relocated on the unwind edge"
+if grep -q '%normal_only.ureloc = \|%unwind_only.reloc = ' \
+  "$WORK_DIR/invoke_edges.out.ll"; then
+  fail "invoke_edges: a value is relocated on the edge that does not read it"
+fi
+if grep -q 'unused.reloc\|unused.ureloc' "$WORK_DIR/invoke_edges.out.ll"; then
+  fail "invoke_edges: a value nobody reads is relocated"
+fi
+echo "PASS: invoke_edges"
+
+# ---------------------------------------------------------------------------
+# A PHI of the normal destination reads its operand on the edge, so the value
+# is live across the invoke on that edge alone.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/invoke_phi_edge.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @may_throw()
+declare void @use(ptr addrspace(1))
+declare i32 @personality(...)
+
+define void @invoke_phi_edge(i1 %c, ptr addrspace(1) %via_phi, ptr addrspace(1) %other) gc "statepoint-example" personality ptr @personality {
+entry:
+  br i1 %c, label %try, label %join
+try:
+  invoke void @may_throw() to label %join unwind label %lp
+join:
+  %p = phi ptr addrspace(1) [ %via_phi, %try ], [ %other, %entry ]
+  call void @use(ptr addrspace(1) %p)
+  ret void
+lp:
+  %e = landingpad { ptr, i32 } cleanup
+  ret void
+}
+EOF
+
+run_case invoke_phi_edge
+expect_live invoke_phi_edge may_throw 'ptr addrspace(1) %via_phi'
+grep -q '%via_phi.reloc = ' "$WORK_DIR/invoke_phi_edge.out.ll" ||
+  fail "invoke_phi_edge: the PHI operand is not relocated on the normal edge"
+if grep -q 'ureloc' "$WORK_DIR/invoke_phi_edge.out.ll"; then
+  fail "invoke_phi_edge: a value is relocated on the unwind edge"
+fi
+echo "PASS: invoke_phi_edge"
 
 # ---------------------------------------------------------------------------
 # The rewrite gives the same output on every run: the order of the PHIs it
