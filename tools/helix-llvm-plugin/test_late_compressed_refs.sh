@@ -44,6 +44,8 @@ target triple = "x86_64-pc-linux-gnu"
 declare void @safepoint()
 declare void @may_throw()
 declare i32 @__gxx_personality_v0(...)
+declare i32 @__CxxFrameHandler3(...)
+declare void @sink(i32)
 
 define linkonce_odr hidden ptr addrspace(1) @helix_late_decode(i32 %e) #1 {
 entry:
@@ -158,6 +160,23 @@ m:
 }
 EOF_T
 
+# 5b. The same where the invoke is the only way into the PHI node's block, and
+# with one more safepoint between the PHI node and its use.
+mk encode_phi_invoke_single << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  invoke void @may_throw() to label %m unwind label %lp
+lp:
+  %l = landingpad { ptr, i32 } cleanup
+  ret i32 0
+m:
+  %r = phi i32 [ %e, %entry ]
+  call void @safepoint()
+  ret i32 %r
+}
+EOF_T
+
 # 6. Loop: decode hoisted out of a loop with a safepoint inside, encode kept.
 mk loop << 'EOF_T'
 define void @t(ptr addrspace(1) %o, i64 %n) gc "statepoint-example" {
@@ -224,6 +243,100 @@ lp:
 }
 EOF_T
 
+# 10. Encode used by a PHI of a landing pad block across the invoke safepoint.
+# The unwind edge cannot be split, so the encode has to move below the pad,
+# which relies on case 9.
+mk encode_phi_landingpad << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  ret i32 7
+lp:
+  %r = phi i32 [ %e, %entry ]
+  %l = landingpad token cleanup
+  ret i32 %r
+}
+EOF_T
+
+# 11. The same with a landing pad shared by two invokes, one edge carrying a
+# value that is not a reference.
+mk encode_phi_landingpad_shared << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v, i1 %c) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  br i1 %c, label %a, label %b
+a:
+  invoke void @may_throw() to label %ok unwind label %lp
+b:
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  ret i32 7
+lp:
+  %r = phi i32 [ %e, %a ], [ 9, %b ]
+  %l = landingpad token cleanup
+  ret i32 %r
+}
+EOF_T
+
+# 12. The same with two encodes, of different references, reaching the shared
+# landing pad over different unwind edges.
+mk encode_phi_landingpad_two << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v, ptr addrspace(1) %w, i1 %c) gc "statepoint-example" personality ptr @__gxx_personality_v0 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  %f = call i32 @helix_late_encode(ptr addrspace(1) %w)
+  br i1 %c, label %a, label %b
+a:
+  invoke void @may_throw() to label %ok unwind label %lp
+b:
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  ret i32 7
+lp:
+  %r = phi i32 [ %e, %a ], [ %f, %b ]
+  %l = landingpad token cleanup
+  ret i32 %r
+}
+EOF_T
+
+# 13. A switch with two cases to one block: the PHI node has one entry per
+# edge, and both must read the same re-computed encode.
+mk encode_phi_switch << 'EOF_T'
+define i32 @t(ptr addrspace(1) %v, i32 %k) gc "statepoint-example" {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  call void @safepoint()
+  switch i32 %k, label %d [
+    i32 1, label %m
+    i32 2, label %m
+  ]
+d:
+  br label %m
+m:
+  %r = phi i32 [ %e, %entry ], [ %e, %entry ], [ 7, %d ]
+  ret i32 %r
+}
+EOF_T
+
+# 14. Must be rejected: the PHI node sits in a funclet pad, where the encode
+# cannot be moved by this pass.
+mk reject_funclet_pad << 'EOF_T'
+define void @t(ptr addrspace(1) %v) gc "statepoint-example" personality ptr @__CxxFrameHandler3 {
+entry:
+  %e = call i32 @helix_late_encode(ptr addrspace(1) %v)
+  invoke void @may_throw() to label %ok unwind label %pad
+ok:
+  ret void
+pad:
+  %r = phi i32 [ %e, %entry ]
+  %cp = cleanuppad within none []
+  call void @sink(i32 %r) [ "funclet"(token %cp) ]
+  cleanupret from %cp unwind to caller
+}
+EOF_T
+
 cat > "$WORK_DIR/check.py" << 'EOF_PY'
 import re, sys
 name, path = sys.argv[1], sys.argv[2]
@@ -276,11 +389,32 @@ elif name == 'decode_phi':
 elif name == 'encode_phi_invoke':
     after = body.split('invoke')[1]
     if 'ptrtoint' not in after: fail("encode not recomputed after the invoke")
+elif name == 'encode_phi_invoke_single':
+    if len(sp) != 2: fail("expected two statepoints")
+    if body.count('ptrtoint') != 1: fail("expected one encode")
+    if not (first(r'ptrtoint') > sp[1]): fail("encode not after the last statepoint")
+    reloc = [i for i, l in enumerate(lines) if 'gc.relocate' in l]
+    if not (reloc and first(r'ptrtoint') > reloc[-1]):
+        fail("encode does not use the last relocated pointer")
+elif name.startswith('encode_phi_landingpad'):
+    if 'ptrtoint' in body.split('gc.statepoint')[0]:
+        fail("encode left before the invoke safepoint")
+    pad = body.split(' landingpad ', 1)[1]
+    if 'ptrtoint' not in pad: fail("encode not recomputed below the landing pad")
+    if not (0 <= pad.find('gc.relocate') < pad.index('ptrtoint')):
+        fail("encode below the landing pad does not use a relocated pointer")
+    want = 2 if name == 'encode_phi_landingpad_two' else 1
+    if body.count('ptrtoint') != want: fail(f"expected {want} encode(s)")
 elif name == 'ptr_phi_landingpad':
     # Past the invoke, nothing may read the pointer from before it.
     for l in lines[sp[0] + 1:]:
         if re.search(r'%v(?![\w.])', l.split(';')[0]):
             fail("the landing pad reads a pointer that was not relocated")
+elif name == 'encode_phi_switch':
+    if 'ptrtoint' in body.split('gc.statepoint')[0]:
+        fail("encode left before the safepoint")
+    if body.count('ptrtoint') != 1: fail("expected one encode for both switch edges")
+    if first(r'ptrtoint') < first(r'gc.relocate'): fail("encode does not use relocated pointer")
 elif name == 'loop':
     hdr = body.split('\nh:')[0]
     if 'inttoptr' not in hdr: fail("decode not materialized before the loop")
@@ -302,22 +436,31 @@ run_case() {
 
 for level in O0 O2; do
   for name in decode_sunk encode_hoisted round_trip decode_phi encode_phi_invoke \
-      ptr_phi_landingpad loop no_gc; do
+      encode_phi_invoke_single ptr_phi_landingpad encode_phi_landingpad \
+      encode_phi_landingpad_shared encode_phi_landingpad_two encode_phi_switch \
+      loop no_gc; do
     run_case "$name" "$level"
   done
 done
 
-# The unrepairable case must be a hard error, not silently accepted.
-if "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
-    "$WORK_DIR/reject_merged.ll" -o "$WORK_DIR/reject_merged.out.ll" \
-    2> "$WORK_DIR/reject_merged.err"; then
-  echo "error: reject_merged was accepted" >&2
-  exit 1
-fi
-if ! grep -q "live across a safepoint" "$WORK_DIR/reject_merged.err"; then
-  echo "error: reject_merged failed for another reason:" >&2
-  cat "$WORK_DIR/reject_merged.err" >&2
-  exit 1
-fi
+# The unrepairable cases must be a hard error with the pass's own message,
+# neither silently accepted nor a crash somewhere else.
+expect_reject() {
+  name="$1"; message="$2"
+  if "$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O0>' -S \
+      "$WORK_DIR/$name.ll" -o "$WORK_DIR/$name.out.ll" \
+      2> "$WORK_DIR/$name.err"; then
+    echo "error: $name was accepted" >&2
+    exit 1
+  fi
+  if ! grep -q "$message" "$WORK_DIR/$name.err"; then
+    echo "error: $name failed for another reason:" >&2
+    cat "$WORK_DIR/$name.err" >&2
+    exit 1
+  fi
+}
+
+expect_reject reject_merged "live across a safepoint"
+expect_reject reject_funclet_pad "exception pad that is not a landing pad"
 
 echo "test_late_compressed_refs: OK (LLVM $LLVM_MAJOR)"

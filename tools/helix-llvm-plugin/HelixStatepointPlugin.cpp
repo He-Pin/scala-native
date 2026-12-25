@@ -1049,7 +1049,9 @@ static void stripNonValidDataFromBody(Function &F) {
 //     safepoint is re-materialized immediately after E's definition (through
 //     PHI and select nodes), so the 64-bit pointer is what crosses;
 //   * encode(P) whose result reaches a use across a safepoint is re-computed
-//     immediately before that use from the (relocated) pointer;
+//     immediately before that use from the (relocated) pointer; for a PHI node
+//     of a landing pad block, whose unwind edges cannot hold code, it is
+//     re-computed below the pad instead;
 //   * decode(encode(P)) across a safepoint folds to P.
 // Anything that cannot be repaired is a hard error rather than a miscompile.
 // ---------------------------------------------------------------------------
@@ -1199,12 +1201,23 @@ struct LateRefContext {
       BasicBlock *ND = II->getNormalDest();
       if (!ND->getSinglePredecessor()) {
         ND = SplitEdge(II->getParent(), ND);
+        if (!ND) {
+          lateRefFatal(F, "the normal edge of an invoke that defines a "
+                          "compressed reference cannot be split");
+        }
         BlockHasSafepoint.clear();
       }
       return &*ND->getFirstInsertionPt();
     }
     if (auto *PN = dyn_cast<PHINode>(Def)) {
-      return &*PN->getParent()->getFirstInsertionPt();
+      BasicBlock *BB = PN->getParent();
+      BasicBlock::iterator It = BB->getFirstInsertionPt();
+      if (It == BB->end()) {
+        // A catchswitch block holds PHI nodes and nothing else.
+        lateRefFatal(F, "a merged compressed reference is defined in a block "
+                        "that cannot hold code");
+      }
+      return &*It;
     }
     if (auto *I = dyn_cast<Instruction>(Def)) return I->getNextNode();
     return &*F.getEntryBlock().getFirstInsertionPt();
@@ -1289,6 +1302,58 @@ static void verifyEncodedForward(LateRefContext &Ctx, Instruction *V,
   }
 }
 
+// `PN`, in a landing pad block, reads encode `C` over the unwind edge from
+// `Pred`, and a safepoint (as a rule the invoke that ends `Pred`) lies between
+// the two. An unwind edge cannot be split and cannot hold code, so the encode
+// moves below the pad: a pointer PHI carries the reference over that edge, a
+// flag PHI records whether the edge was the one taken, and the encode runs
+// only then. `PN` keeps a placeholder for the edge, and its users read the
+// merge of the fresh encode and `PN`. Returns the new encode.
+static CallInst *encodeBelowLandingPad(LateRefContext &Ctx, PHINode *PN,
+                                       BasicBlock *Pred, CallInst *C) {
+  Function &F = Ctx.F;
+  BasicBlock *Pad = PN->getParent();
+  if (!Pad->isLandingPad()) {
+    // Funclet pads (catchswitch, catchpad, cleanuppad) have their own rules
+    // for what may follow them; the backend does not emit them.
+    lateRefFatal(F, "a compressed reference is live across a safepoint into "
+                    "an exception pad that is not a landing pad");
+  }
+  Value *P = C->getArgOperand(0);
+  Type *PtrTy = P->getType();
+  LLVMContext &Cx = F.getContext();
+  unsigned N = PN->getNumIncomingValues();
+  IRBuilder<> PhiB(PN);
+  PHINode *PtrPN = PhiB.CreatePHI(PtrTy, N);
+  PHINode *FlagPN = PhiB.CreatePHI(Type::getInt1Ty(Cx), N);
+  for (unsigned i = 0; i != N; ++i) {
+    BasicBlock *In = PN->getIncomingBlock(i);
+    bool FromEncode = In == Pred && PN->getIncomingValue(i) == C;
+    PtrPN->addIncoming(FromEncode ? P : Constant::getNullValue(PtrTy), In);
+    FlagPN->addIncoming(ConstantInt::getBool(Cx, FromEncode), In);
+    if (FromEncode) {
+      PN->setIncomingValue(i, Constant::getNullValue(PN->getType()));
+    }
+  }
+  SmallVector<Use *, 8> PhiUses;
+  for (Use &U : PN->uses()) PhiUses.push_back(&U);
+
+  Instruction *SplitPt = &*Pad->getFirstInsertionPt();
+  Instruction *ThenTerm =
+      SplitBlockAndInsertIfThen(FlagPN, SplitPt, /*Unreachable=*/false);
+  Ctx.BlockHasSafepoint.clear();
+  auto *NewCall = cast<CallInst>(C->clone());
+  NewCall->setArgOperand(0, PtrPN);
+  IRBuilder<>(ThenTerm).Insert(NewCall);
+  BasicBlock *Tail = SplitPt->getParent();
+  PHINode *Merged =
+      IRBuilder<>(Tail, Tail->begin()).CreatePHI(PN->getType(), 2);
+  Merged->addIncoming(NewCall, ThenTerm->getParent());
+  Merged->addIncoming(PN, Pad);
+  for (Use *U : PhiUses) U->set(Merged);
+  return NewCall;
+}
+
 static void repairLateCompressedRefs(Function &F, HelixStatepointStats &Stats) {
   SmallVector<CallInst *, 32> Decodes;
   SmallVector<CallInst *, 32> Encodes;
@@ -1322,34 +1387,91 @@ static void repairLateCompressedRefs(Function &F, HelixStatepointStats &Stats) {
     if (RoundTrip) Stats.LateRoundTripsFolded++;
   }
 
-  for (CallInst *C : Encodes) {
+  // By index: a repair can add an encode whose own uses need the same care.
+  for (size_t EI = 0; EI != Encodes.size(); ++EI) {
+    CallInst *C = Encodes[EI];
     SmallVector<Use *, 8> Uses;
     for (Use &U : C->uses()) Uses.push_back(&U);
     SmallVector<Instruction *, 4> Clones;
+    SmallVector<PHINode *, 2> DeadPhis;
     for (Use *U : Uses) {
+      // Already redirected, together with another entry of the same PHI node.
+      if (U->get() != C) continue;
       auto *UI = dyn_cast<Instruction>(U->getUser());
       if (!UI) continue;
-      Instruction *UsePt = UI;
-      bool IsPhiUse = false;
-      if (auto *PN = dyn_cast<PHINode>(UI)) {
-        IsPhiUse = true;
-        UsePt = PN->getIncomingBlock(*U)->getTerminator();
+      auto *PN = dyn_cast<PHINode>(UI);
+      if (!PN) {
+        if (!Ctx.crossesSafepoint(C, UI)) continue;
+        IRBuilder<> B(UI);
+        auto *NewCall = cast<CallInst>(C->clone());
+        B.Insert(NewCall);
+        U->set(NewCall);
+        Clones.push_back(NewCall);
+        Stats.LateEncodesRepaired++;
+        continue;
       }
-      if (!Ctx.crossesSafepoint(C, UsePt, IsPhiUse)) continue;
-      Instruction *InsertPt = UsePt;
-      if (IsPhiUse && !isa<BranchInst>(UsePt) && !isa<SwitchInst>(UsePt)) {
-        // The value has to be computed after the terminator (an invoke).
-        BasicBlock *Mid = SplitEdge(UsePt->getParent(), UI->getParent());
-        Ctx.BlockHasSafepoint.clear();
-        InsertPt = Mid->getTerminator();
+
+      BasicBlock *Pred = PN->getIncomingBlock(*U);
+      Instruction *Term = Pred->getTerminator();
+      if (!Ctx.crossesSafepoint(C, Term, /*ThroughTerminator=*/true)) continue;
+      CallInst *NewCall;
+      if (PN->getParent()->isEHPad()) {
+        // An unwind edge cannot be split and cannot hold code.
+        NewCall = encodeBelowLandingPad(Ctx, PN, Pred, C);
+      } else {
+        Instruction *InsertPt = Term;
+        if (isa<InvokeInst>(Term)) {
+          // The invoke may be the safepoint: compute the value on its normal
+          // edge, after it.
+          BasicBlock *Succ = PN->getParent();
+          if (Succ->getSinglePredecessor()) {
+            // The edge is the only way in, so `PN` is `C` itself, and the top
+            // of the block is the edge. (SplitEdge would move `PN` into the
+            // block it returns, ahead of anything inserted there.)
+            IRBuilder<> B(&*Succ->getFirstInsertionPt());
+            NewCall = cast<CallInst>(C->clone());
+            B.Insert(NewCall);
+            PN->replaceAllUsesWith(NewCall);
+            // `Uses` may still point into `PN`: unhook it now, erase it later.
+            for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
+              PN->setIncomingValue(i, Constant::getNullValue(PN->getType()));
+            }
+            DeadPhis.push_back(PN);
+            // The users of `PN` now read an encode, which can be repaired
+            // across later safepoints like any other.
+            Encodes.push_back(NewCall);
+            Stats.LateEncodesRepaired++;
+            continue;
+          }
+          BasicBlock *Mid = SplitEdge(Pred, Succ);
+          if (!Mid || PN->getParent() != Succ ||
+              PN->getBasicBlockIndex(Mid) < 0) {
+            lateRefFatal(F, "the normal edge of an invoke that carries a "
+                            "compressed reference cannot be split");
+          }
+          Ctx.BlockHasSafepoint.clear();
+          InsertPt = Mid->getTerminator();
+          Pred = Mid;
+        } else if (isa<CallBrInst>(Term)) {
+          lateRefFatal(F, "a compressed reference is live across a safepoint "
+                          "into a PHI node over a callbr edge");
+        }
+        IRBuilder<> B(InsertPt);
+        NewCall = cast<CallInst>(C->clone());
+        B.Insert(NewCall);
+        // A switch or a conditional branch can reach the block over several
+        // edges. The PHI node then has one entry per edge, and all of them
+        // must read the same value.
+        for (unsigned i = 0, n = PN->getNumIncomingValues(); i != n; ++i) {
+          if (PN->getIncomingBlock(i) == Pred && PN->getIncomingValue(i) == C) {
+            PN->setIncomingValue(i, NewCall);
+          }
+        }
       }
-      IRBuilder<> B(InsertPt);
-      auto *NewCall = cast<CallInst>(C->clone());
-      B.Insert(NewCall);
-      U->set(NewCall);
       Clones.push_back(NewCall);
       Stats.LateEncodesRepaired++;
     }
+    for (PHINode *PN : DeadPhis) PN->eraseFromParent();
     SmallPtrSet<Instruction *, 8> Visited;
     auto VerifyUsers = [&](Instruction *Enc) {
       for (User *Usr : Enc->users()) {
