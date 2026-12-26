@@ -225,6 +225,7 @@ class LLVMOptionsTest {
       "GC_HELIX_INVARIANT_ARRAY_LENGTH" -> "0",
       "GC_HELIX_LATE_COMPRESSED_REFS" -> "0",
       "GC_HELIX_INLINE_POLLS" -> "0",
+      "GC_HELIX_INLINE_ALLOC" -> "0",
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
       "HELIX_SP_LATE_CSE" -> "0",
@@ -280,6 +281,7 @@ class LLVMOptionsTest {
   @Test def autoBuiltPluginSourcesKeyTracksPluginSources(): Unit = {
     val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
     val script = pluginDir.resolve("build.sh")
+    val allocHeader = pluginDir.resolve("HelixAllocInline.h")
     val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val pinsHeader = pluginDir.resolve("HelixPins.h")
@@ -288,6 +290,7 @@ class LLVMOptionsTest {
     val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
     try {
       Files.write(script, Array[Byte](1))
+      Files.write(allocHeader, Array[Byte](9))
       Files.write(foldHeader, Array[Byte](6))
       Files.write(sharedHeader, Array[Byte](7))
       Files.write(pinsHeader, Array[Byte](8))
@@ -303,8 +306,14 @@ class LLVMOptionsTest {
 
       val baseKey = key(basePairs: _*)
       assertEquals(
-        Seq(script, foldHeader, sharedHeader, pinsHeader, statepointSrc)
-          .map(_.toAbsolutePath.normalize().toString),
+        Seq(
+          script,
+          allocHeader,
+          foldHeader,
+          sharedHeader,
+          pinsHeader,
+          statepointSrc
+        ).map(_.toAbsolutePath.normalize().toString),
         baseKey.map(_._1)
       )
       assertEquals(baseKey, key(basePairs: _*))
@@ -324,6 +333,7 @@ class LLVMOptionsTest {
       assertEquals(
         Seq(
           script,
+          allocHeader,
           foldHeader,
           sharedHeader,
           pinsHeader,
@@ -350,9 +360,13 @@ class LLVMOptionsTest {
       val foldKey = key(basePairs: _*)
       Files.write(pinsHeader, Array[Byte](8, 9))
       assertNotEquals(foldKey, key(basePairs: _*))
+      val pinsKey = key(basePairs: _*)
+      Files.write(allocHeader, Array[Byte](9, 10))
+      assertNotEquals(pinsKey, key(basePairs: _*))
     } finally {
       Seq(
         script,
+        allocHeader,
         foldHeader,
         sharedHeader,
         pinsHeader,

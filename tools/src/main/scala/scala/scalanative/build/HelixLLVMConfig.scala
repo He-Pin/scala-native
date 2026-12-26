@@ -217,7 +217,7 @@ private[build] object HelixLLVMConfig {
         )
       else None
     // Switches that change generated code without changing any input file:
-    // the first three are read by the code generator, the rest by the
+    // the first four are read by the code generator, the rest by the
     // statepoint plugin while it compiles each module.
     val tuning =
       if (config.gc == GC.helix) helixTuningEnvNames.map(env(_).map(_.trim))
@@ -229,6 +229,7 @@ private[build] object HelixLLVMConfig {
     "GC_HELIX_INVARIANT_ARRAY_LENGTH",
     "GC_HELIX_LATE_COMPRESSED_REFS",
     "GC_HELIX_INLINE_POLLS",
+    "GC_HELIX_INLINE_ALLOC",
     "GC_HELIX_LOOP_POLL_STRIDE",
     "GC_HELIX_LOOP_RAW_ADDRESSES",
     "HELIX_SP_LATE_CSE",

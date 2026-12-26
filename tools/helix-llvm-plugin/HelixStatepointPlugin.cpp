@@ -6,6 +6,7 @@
 // (`GC_HELIX_POST_OPT_SP=1`). Kept strictly separate from `HelixOptimizer.cpp`
 // so correctness invariants remain isolated from optional optimizations.
 
+#include "HelixAllocInline.h"
 #include "HelixDecodeFold.h"
 #include "HelixLlvmCompat.h"
 #include "HelixPins.h"
@@ -252,6 +253,7 @@ struct HelixStatepointStats {
   unsigned LateHelpersInlined = 0;
   unsigned LateCseFunctions = 0;
   unsigned PollsInlined = 0;
+  unsigned AllocsInlined = 0;
 };
 
 // Base pointer derivation with conflict propagation across PHI/Select cycles
@@ -3340,6 +3342,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
     helix::DecodeFoldStats Folded;
     lowerLateCompressedRefs(M, Stats, LateInlined);
     Stats.PollsInlined = inlinePolls(M);
+    Stats.AllocsInlined = helix::AllocInliner(M).run();
     for (Function &F : M) {
       runOnFunction(F, M, Stats, VarArgThunkCounter);
     }
@@ -3385,6 +3388,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " decodes_sunk=" << Folded.Sunk
              << " bases_hoisted=" << Folded.Bases
              << " polls_inlined=" << Stats.PollsInlined
+             << " allocs_inlined=" << Stats.AllocsInlined
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
              << " loop_raw_addresses=" << gLoopRawAddresses.load() << "\n";
@@ -3392,6 +3396,7 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
             Stats.FunctionsClearedUnpromotableAlloca > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
+            Stats.AllocsInlined > 0 ||
             Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0 ||
             Folded.any())
                ? PreservedAnalyses::none()

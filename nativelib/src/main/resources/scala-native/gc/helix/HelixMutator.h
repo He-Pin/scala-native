@@ -206,6 +206,15 @@ typedef struct HelixMutatorThread {
     _Atomic(uint8_t) satbHasPending;
 } HelixMutatorThread;
 
+// HelixAllocInline.h of the statepoint plugin takes small objects out of the
+// buffer of the current thread in compiled code, as
+// scalanative_GC_alloc_small does. Change them together.
+_Static_assert(offsetof(HelixMutatorThread, tlab) == 0 &&
+                   offsetof(HelixAllocBuffer, cursor) == 0 &&
+                   offsetof(HelixAllocBuffer, limit) == sizeof(uintptr_t),
+               "Compiled code reads the cursor and the limit of the "
+               "allocation buffer at the start of the thread");
+
 // Alias expected by shared/SafepointPollTrampoline.c
 typedef HelixMutatorThread MutatorThread;
 

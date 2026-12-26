@@ -530,6 +530,9 @@ private[codegen] abstract class AbstractCodeGen(
   private lazy val helixInlinePolls: Boolean =
     helixPostOptStatepointEnabled && HelixStatepointGate.useInlinePolls(meta)
 
+  private lazy val helixInlineAllocs: Boolean =
+    helixPostOptStatepointEnabled && HelixStatepointGate.useInlineAllocs(meta)
+
   // Opt-in Helix GC statepoint mode (strictly gated on GC.helix + env flag).
   private lazy val helixStatepointEnabled: Boolean =
     meta.config.gc == scala.scalanative.build.GC.helix &&
@@ -1651,6 +1654,23 @@ private[codegen] abstract class AbstractCodeGen(
       fn += ir.Attribute.Str(
         HelixStatepointGate.PollFlagBitsAttr,
         HelixStatepointGate.PollFlagBits
+      )
+    }
+    // The plugin takes small objects out of the buffer of the thread inline
+    if (isDecl && mn == "scalanative_GC_alloc_small" && helixInlineAllocs) {
+      fn += ir.Attribute.Str(
+        HelixStatepointGate.AllocThreadAttr,
+        HelixStatepointGate.AllocThreadSymbol
+      )
+      fn += ir.Attribute.Str(
+        HelixStatepointGate.AllocThreadKindAttr,
+        HelixStatepointGate.allocThreadKind(
+          meta.platform.isMultithreadingEnabled
+        )
+      )
+      fn += ir.Attribute.Str(
+        HelixStatepointGate.AllocClassBaseAttr,
+        mangled(ClassReference.BaseName)
       )
     }
     lateRefHelper.foreach { helper =>

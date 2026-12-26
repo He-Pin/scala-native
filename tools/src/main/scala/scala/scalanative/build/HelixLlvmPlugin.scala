@@ -24,7 +24,12 @@ private[build] object HelixLlvmPlugin {
 
   /** Headers of the plugins; a change to one rebuilds them all. */
   private val SharedHeaderNames =
-    Seq("HelixDecodeFold.h", "HelixLlvmCompat.h", "HelixPins.h")
+    Seq(
+      "HelixAllocInline.h",
+      "HelixDecodeFold.h",
+      "HelixLlvmCompat.h",
+      "HelixPins.h"
+    )
   private val BuildScriptName = "build.sh"
 
   private val resolvedCache = new ConcurrentHashMap[String, Path]()

@@ -179,6 +179,39 @@ class HelixCompilerOptsTest {
     }
   }
 
+  @Test def inlineAllocsFollowPreciseStatepointsLayoutAndMode(): Unit = {
+    val sp = "GC_HELIX_POST_OPT_SP" -> "1"
+    def inlined(
+        helix: Boolean = true,
+        layout: Boolean = true,
+        optimized: Boolean = true
+    )(env: (String, String)*) =
+      HelixStatepointGate.useInlineAllocs(
+        helix,
+        layout,
+        optimized,
+        envOf(env: _*)
+      )
+    assertTrue(inlined()(sp))
+    assertFalse("Nothing expands the allocation", inlined()())
+    assertFalse("Another GC has other buffers", inlined(helix = false)(sp))
+    assertFalse("Debug builds keep the call", inlined(optimized = false)(sp))
+    Seq("1", "true", " TRUE ").foreach { on =>
+      val forced = "GC_HELIX_INLINE_ALLOC" -> on
+      assertTrue(on, inlined(optimized = false)(sp, forced))
+      assertFalse(
+        "The plugin only knows one object layout",
+        inlined(layout = false)(sp, forced)
+      )
+      assertFalse("Needs the statepoint plugin", inlined()(forced))
+    }
+    Seq("0", "false", " FALSE ").foreach { off =>
+      assertFalse(off, inlined()(sp, "GC_HELIX_INLINE_ALLOC" -> off))
+    }
+    assertEquals("tls", HelixStatepointGate.allocThreadKind(true))
+    assertEquals("global", HelixStatepointGate.allocThreadKind(false))
+  }
+
   @Test def inlinePollsStayCallsInUnoptimizedBuildsUnlessForced(): Unit = {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
     def pollsInlined(env: (String, String)*) =

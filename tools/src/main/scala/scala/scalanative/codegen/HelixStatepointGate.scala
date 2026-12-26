@@ -225,4 +225,68 @@ private[scalanative] object HelixStatepointGate {
       optimizedBuild = meta.config.mode != build.Mode.debug,
       sys.env.get
     )
+
+  /** The variable of the Helix runtime that holds the current thread: one for
+   *  each thread with multithreading, a plain variable without.
+   */
+  final val AllocThreadSymbol = "currentMutatorThread_storage"
+
+  /** String attribute that names `AllocThreadSymbol` on the declaration of
+   *  `scalanative_GC_alloc_small`, for `HelixStatepointPlugin`.
+   */
+  final val AllocThreadAttr = "helix-alloc-thread"
+
+  /** String attribute that tells which kind of variable `AllocThreadSymbol` is,
+   *  see `allocThreadKind`.
+   */
+  final val AllocThreadKindAttr = "helix-alloc-thread-kind"
+
+  /** String attribute that names the symbol class references are relative to. */
+  final val AllocClassBaseAttr = "helix-alloc-class-base"
+
+  def allocThreadKind(isMultithreadingEnabled: Boolean): String =
+    if (isMultithreadingEnabled) "tls" else "global"
+
+  /** Returns `true` iff the declaration of `scalanative_GC_alloc_small` tells
+   *  `HelixStatepointPlugin` how to take a small object out of the buffer of
+   *  the current thread. Allocations of a known size then only make the call,
+   *  which is a safepoint, when the buffer has no room; otherwise nothing is
+   *  spilled around them.
+   *
+   *  The plugin does it for the targets whose thread register it knows and
+   *  leaves the call elsewhere. It writes a compact header, so other layouts
+   *  keep the call as well. The address of a thread-local is a constant offset
+   *  only in an executable, and a library may end up in a shared object, so
+   *  only applications qualify. Builds with link-time optimization reach the
+   *  thread-locals of the runtime through functions and keep the call.
+   *
+   *  On by default in precise-statepoint mode for builds that are optimized
+   *  for speed: the code is about 3% larger, and in a build that LLVM does not
+   *  optimize so are the frames, see `useInlinePolls`.
+   *  `GC_HELIX_INLINE_ALLOC=0` (or `false`) keeps every allocation a call;
+   *  `GC_HELIX_INLINE_ALLOC=1` (or `true`) expands them in debug builds too.
+   */
+  def useInlineAllocs(
+      useHelixGCBarriers: Boolean,
+      layoutSupported: Boolean,
+      optimizedForSpeed: Boolean,
+      env: String => Option[String]
+  ): Boolean =
+    layoutSupported && isPreciseStatepointMode(useHelixGCBarriers, env) &&
+      (env("GC_HELIX_INLINE_ALLOC").map(_.trim.toLowerCase) match {
+        case Some("0") | Some("false") => false
+        case Some("1") | Some("true")  => true
+        case _                         => optimizedForSpeed
+      })
+
+  def useInlineAllocs(meta: Metadata): Boolean =
+    useInlineAllocs(
+      meta.platform.useHelixGCBarriers,
+      layoutSupported = meta.usesCompactHeaders &&
+        meta.config.buildTarget == build.BuildTarget.application &&
+        meta.config.lto == build.LTO.none,
+      optimizedForSpeed = meta.config.mode != build.Mode.debug &&
+        meta.config.mode != build.Mode.releaseSize,
+      sys.env.get
+    )
 }
