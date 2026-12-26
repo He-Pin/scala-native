@@ -377,7 +377,12 @@ private[scalanative] final class HelixCompressedLowering(
     }
   }
 
-  /** Branchless 32-bit compressed reference encode (`Ptr/Ref -> uint32_t`). */
+  /** Branchless 32-bit compressed reference encode (`Ptr/Ref -> uint32_t`).
+   *
+   *  @param knownInHeap
+   *    the reference was returned by a GC allocation, so it is in the heap and
+   *    not null whatever its static type
+   */
   def genEncodeCompressedRef(
       buf: nir.InstructionBuilder,
       origVal: nir.Val,
@@ -385,7 +390,8 @@ private[scalanative] final class HelixCompressedLowering(
       slotTy: nir.Type,
       unwind: => nir.Next,
       needsPin: Boolean = true,
-      knownNonNull: Boolean = false
+      knownNonNull: Boolean = false,
+      knownInHeap: Boolean = false
   )(implicit
       fresh: nir.Fresh,
       srcPosition: nir.SourcePosition,
@@ -394,20 +400,23 @@ private[scalanative] final class HelixCompressedLowering(
     origVal match {
       case nir.Val.Null | _: nir.Val.Zero =>
         return nir.Val.Int(0)
+      case _: nir.Val.String | _: nir.Val.ClassOf =>
+        return genEncodeStatic(buf, storeVal, unwind)
       case _ => ()
     }
     val analysis = programAnalysis()
     val shape =
-      if (analysis.isGuaranteedHeapOnlyType(slotTy) ||
+      if (knownInHeap || analysis.isGuaranteedHeapOnlyType(slotTy) ||
           analysis.isGuaranteedHeapOnlyType(origVal.ty)) LateRefHelper.HeapOnly
       else if (!analysis.hasOffHeapDynamicObjects) LateRefHelper.HeapOrStatic
       else LateRefHelper.Any
+    val nonNull = knownNonNull || knownInHeap
     val pinned = needsPin && !isHelixConstantNonHeap(origVal)
 
     if (pinned && lateCompressedRefs) {
       // The late helper takes the reference itself, so nothing 32-bit exists
       // before the statepoint plugin has put the encode after the safepoint.
-      val helper = LateRefHelper.encode(shape, knownNonNull)
+      val helper = LateRefHelper.encode(shape, nonNull)
       val ref =
         if (storeVal.ty == nir.Rt.Object) storeVal
         else buf.conv(nir.Conv.Bitcast, nir.Rt.Object, storeVal, unwind)
@@ -429,8 +438,44 @@ private[scalanative] final class HelixCompressedLowering(
             Seq(rawPtr0),
             nir.Next.None
           )
-      genEncodeBody(buf, rawPtr, shape, knownNonNull, unwind)
+      genEncodeBody(buf, rawPtr, shape, nonNull, unwind)
     }
+  }
+
+  /** The encode of a string literal or a class literal. Both are written into
+   *  the static object sections, and the runtime refuses to start with
+   *  compressed references when it cannot encode the whole span of those
+   *  sections. So the reference needs no null, heap or off-heap check.
+   */
+  private def genEncodeStatic(
+      buf: nir.InstructionBuilder,
+      storeVal: nir.Val,
+      unwind: => nir.Next
+  )(implicit
+      srcPosition: nir.SourcePosition,
+      scopeId: nir.ScopeId
+  ): nir.Val = {
+    import buf._
+    val sizeTy = nir.Type.Size
+    val rawPtr =
+      if (storeVal.ty == nir.Type.Ptr) storeVal
+      else conv(nir.Conv.Bitcast, nir.Type.Ptr, storeVal, unwind)
+    val addr = conv(nir.Conv.Ptrtoint, sizeTy, rawPtr, unwind)
+    val staticDecBase = load(
+      sizeTy,
+      genHelixStateFieldPtr(buf, GCHelixStateStaticDecodeBaseIdx, unwind),
+      unwind
+    )
+    val diff = bin(nir.Bin.Isub, sizeTy, addr, staticDecBase, unwind)
+    val shifted =
+      bin(
+        nir.Bin.Lshr,
+        sizeTy,
+        diff,
+        nir.Val.Size(meta.compressedRefShift),
+        unwind
+      )
+    conv(nir.Conv.Trunc, nir.Type.Int, shifted, unwind)
   }
 
   /** The encode itself, `Ptr -> uint32_t`, of a reference of the given [[HelixBarriers.LateRefHelper]] shape. */

@@ -1816,10 +1816,16 @@ class HelixLoweringTest extends CodeGenSpec {
            |object Main {
            |  @noinline def loadVal(h: Holder): AnyRef = h.value
            |  @noinline def storeVal(h: Holder, v: AnyRef): Unit = h.value = v
+           |  @noinline def storeLiteral(h: Holder): Unit = h.value = "literal"
+           |  @noinline def storeClass(h: Holder): Unit = h.value = classOf[Holder]
+           |  @noinline def storeFresh(h: Holder): Unit = h.value = new Holder(h)
            |  def main(args: Array[String]): Unit = {
            |    val buf = stackalloc[Byte](64)
            |    if (args.length < 0) CustomHeader.setRtti(buf, buf)
            |    val h = new Holder(null)
+           |    storeLiteral(h)
+           |    storeClass(h)
+           |    storeFresh(h)
            |    storeVal(h, args)
            |    println(loadVal(h))
            |  }
@@ -1849,6 +1855,46 @@ class HelixLoweringTest extends CodeGenSpec {
       assertTrue(
         "Off-heap dynamic objects must enable cold compress_offheap fallback",
         hasHelixCallIn(storeValInsts, "scalanative_GC_helix_compress_offheap")
+      )
+
+      def singleStore(name: String): Seq[nir.Inst] =
+        mainMethod(defns, name, Seq(holderTy, nir.Type.Unit))
+      // Where a literal lies is known when the program is linked.
+      for (name <- Seq("storeLiteral", "storeClass")) {
+        val insts = singleStore(name)
+        assertFalse(
+          s"$name must not check for an off-heap reference",
+          hasHelixCallIn(insts, "scalanative_GC_helix_compress_offheap")
+        )
+        assertFalse(s"$name must not pin", hasHelixPinIn(insts))
+        assertEquals(
+          s"$name must encode against the static base",
+          1,
+          countStateFieldLoads(insts, StaticDecodeBaseIdx)
+        )
+        assertEquals(
+          s"$name must not use the heap base",
+          0,
+          countStateFieldLoads(insts, HeapDecodeBaseIdx)
+        )
+      }
+      // The stored object was just allocated: it is in the heap and not null.
+      // `h`, read back into the new object, still needs the general encode.
+      val storeFreshInsts = singleStore("storeFresh")
+      val offHeapCalls = storeFreshInsts.count {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(n: nir.Global.Member, _), _),
+              _
+            ) =>
+          n.sig.unmangled == nir.Sig.Extern(
+            "scalanative_GC_helix_compress_offheap"
+          )
+        case _ => false
+      }
+      assertTrue(
+        s"a fresh object must not be checked for being off-heap, found $offHeapCalls checks",
+        offHeapCalls <= 1
       )
     }
 

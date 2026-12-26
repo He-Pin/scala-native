@@ -1177,7 +1177,8 @@ private[scalanative] final class HelixLowering(
         ty,
         unwind,
         knownNonNull = knownNonNullEncode,
-        needsPin = needsEncodePin
+        needsPin = needsEncodePin,
+        knownInHeap = isFreshNonNull
       )
       buf.let(
         n,
