@@ -1720,7 +1720,14 @@ private[scalanative] object Lower {
               if (shouldSwitchThreadState(global)) {
                 switchThreadState(managed = false)
                 body
-                genGCYieldpoint(buf, genUnwind = false)
+                // HelixMutatorThread_Admit in switchThreadState(managed = true)
+                // already blocks on active STW cycles; polling while still
+                // Unmanaged would fault on the armed trap page or enter
+                // scalanative_GC_yield across stackTop concurrently with STW
+                // stack scanning.
+                if (!platform.useHelixGCBarriers) {
+                  genGCYieldpoint(buf, genUnwind = false)
+                }
                 switchThreadState(managed = true)
               } else body
             }
