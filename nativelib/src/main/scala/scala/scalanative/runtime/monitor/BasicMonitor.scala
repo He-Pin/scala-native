@@ -121,7 +121,9 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
    *  lock stack, or by the monitor accepting the operation.
    */
   @alwaysinline private def stateHint: Int =
-    loadInt(lockWordRef) & StateMask
+    (if (LinktimeInfo.gc.isHelix)
+       atomic_load_int(lockWordRef, memory_order_relaxed)
+     else loadInt(lockWordRef)) & StateMask
 
   @alwaysinline private def storeState(state: Int): Unit =
     if (LinktimeInfo.gc.isHelix)

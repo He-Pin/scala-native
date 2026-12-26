@@ -117,6 +117,8 @@ object ffi {
     private[runtime] type memory_order = Int
     @extern
     private[runtime] object memory_order {
+      @name("scalanative_atomic_memory_order_relaxed")
+      final def memory_order_relaxed: memory_order = extern
       @name("scalanative_atomic_memory_order_acquire")
       final def memory_order_acquire: memory_order = extern
       @name("scalanative_atomic_memory_order_release")

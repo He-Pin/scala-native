@@ -16,18 +16,19 @@ import scala.scalanative.runtime.ffi.stdatomic.memory_order._
  */
 private[runtime] object HelixRuntime {
 
-  /** Reads the 29-bit header identity hash using a plain load
+  /** Reads the 29-bit header identity hash using a relaxed atomic load
    *  (`Object.hashCode` fast path), falling back to `GC.Helix.identityHashCode`
    *  on first hash or when the word carries a forwarding/inflated-sentinel tag
    *  (`(lw & 0x3) == 0x3`).
    */
   @alwaysinline def identityHashCode(ptr: RawPtr): Int =
     if (isCompactObjectHeadersEnabled || isMultithreadingEnabled) {
-      val lw = loadInt(
+      val lw = atomic_load_int(
         elemRawPtr(
           ptr,
           castIntToRawSize(MemoryLayout.Object.IdentityHashWordOffset)
-        )
+        ),
+        memory_order_relaxed
       )
       val h = lw >>> 3
       if (h != 0 && (lw & 0x3) != 0x3) h
@@ -63,7 +64,7 @@ private[runtime] object HelixRuntime {
       stateMask: Int,
       state: Int
   ): Unit = {
-    var cur = loadInt(lockWordRef)
+    var cur = atomic_load_int(lockWordRef, memory_order_relaxed)
     val expectedPtr = stackalloc[Int]()
     var done = false
     while (!done) {
@@ -86,7 +87,7 @@ private[runtime] object HelixRuntime {
       state: Int
   ): Boolean = {
     val expectedPtr = stackalloc[Int]()
-    var cur = loadInt(lockWordRef)
+    var cur = atomic_load_int(lockWordRef, memory_order_relaxed)
     var done = false
     var succeeded = false
     while (!done) {
