@@ -2976,7 +2976,11 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
         for surv_pm, opt_off in phase_specs:
             tail: List[int] = []
             anchor_tail: List[int] = []
-            for step in range(48):
+            # The anchor settles after at most 52 samples of a phase over the
+            # whole input space (91 * 91 * 91 * 9 phase triples checked), so
+            # the steady tail starts behind that: 48 samples cut off a late
+            # but converged climber, for example (46, -131, 120) with noise 1.
+            for step in range(72):
                 dist = abs(c.offsetPermille - opt_off)
                 jitter = noise_amp if (step % 2 == 0) else 0
                 pause_ov = min(1000, 40 + dist * 3 + jitter)
@@ -2993,7 +2997,7 @@ def run_gate_c2_climber_properties(quick: bool) -> None:
                 )
                 if c.state == HELIX_CLIMBER_STATE_PROBE:
                     climber_cov["probes"] += 1
-                if step >= 30:
+                if step >= 54:
                     tail.append(off)
                     anchor_tail.append(int(c.anchorOffsetPermille))
             # Converged near phase optimum and non-oscillating in steady tail
