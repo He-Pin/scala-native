@@ -81,6 +81,30 @@ object GC {
   @name("scalanative_GC_stats_collection_duration_total")
   def getStatsCollectionDurationTotal(): CSize = extern
 
+  /** Total STW pauses recorded in the collector's zero-allocation pause ring (0
+   *  if the active collector does not expose structured pause snapshots).
+   */
+  @name("scalanative_GC_get_pause_info_count")
+  def getPauseInfoCount(): CSize = extern
+
+  /** Copies a consistent snapshot of the `recentIndex`-th most recent STW pause
+   *  relative to the pause count observed during this call (`0` = latest,
+   *  within the collector's bounded ring capacity) into `outFields` (`uint64_t`
+   *  / 64-bit `Long` slots) without heap allocation: `[0]=seq, [1]=startNs,
+   *  [2]=ttspNs, [3]=workNs, [4]=totalNs, [5]=phase,
+   *  [6]=flags(bit0=young,bit1=old), [7]=freeBytes, [8]=committedBytes,
+   *  [9]=pinnedRegions`. Copies the first `fieldCount` slots when `fieldCount <
+   *  10` and zero-fills slots `[10 .. fieldCount)` when `fieldCount > 10`.
+   *  Returns `false` if unsupported, out of range, overwritten, or
+   *  retry-exhausted.
+   */
+  @name("scalanative_GC_get_pause_info")
+  def getPauseInfo(
+      recentIndex: CSize,
+      outFields: Ptr[Long],
+      fieldCount: CSize
+  ): CBool = extern
+
   /** Handle of the calling thread for [[getThreadAllocatedBytes]]. */
   @name("scalanative_GC_get_current_thread_handle")
   def getCurrentThreadHandle(): RawPtr = extern

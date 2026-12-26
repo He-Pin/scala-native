@@ -328,8 +328,8 @@ static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
         }
         if (bufCount >= 48U) {
             for (size_t j = 0U; j < bufCount; j++) {
-                if (j + 4U < bufCount) {
-                    HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 4U]);
+                if (j + 6U < bufCount) {
+                    HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 6U]);
                 }
                 youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
                                       ptrBuf[j], sctx);
@@ -342,6 +342,9 @@ static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
     }
     if (bufCount > 0U) {
         for (size_t j = 0U; j < bufCount; j++) {
+            if (j + 6U < bufCount) {
+                HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 6U]);
+            }
             youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
                                   ptrBuf[j], sctx);
         }
@@ -354,12 +357,59 @@ static INLINE void youngVisitArrayRange(HelixHeap *heap, ArrayHeader *ah,
         }
     }
 #else
-    HelixAtomicRef_t *elems = (HelixAtomicRef_t *)(ah + 1);
-    for (size_t ei = startIdx; ei < endIdx; ei++) {
-        youngVisitSlot(heap, (void *)&elems[ei], false, (Object *)ah, sctx);
-        if (isParallel && UNLIKELY((ei & 255U) == 255U)) {
+    _Atomic(uintptr_t) *elems = (_Atomic(uintptr_t) *)(ah + 1);
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSize = heap->heapMaxBytes;
+    uintptr_t ptrBuf[64];
+    size_t idxBuf[64];
+    size_t bufCount = 0U;
+    size_t ei = startIdx;
+    // Wave K4: SIMD 4-wide InHeap filter -> 64-entry edge-FIFO + 6-slot
+    // read-intent child-header prefetch for wide `Object[]` evacuation (keeps
+    // non-CSet Old/Survivor targets Shared in L1 without cross-core RFO storms;
+    // `youngVisitSlotWithVal` is a pure no-op on non-heap values).
+    for (; ei + 4U <= endIdx; ei += 4U) {
+        uintptr_t vals[4];
+        vals[0] = atomic_load_explicit(&elems[ei], memory_order_relaxed);
+        vals[1] = atomic_load_explicit(&elems[ei + 1], memory_order_relaxed);
+        vals[2] = atomic_load_explicit(&elems[ei + 2], memory_order_relaxed);
+        vals[3] = atomic_load_explicit(&elems[ei + 3], memory_order_relaxed);
+        uint32_t mask = HelixSimd_InHeapMask4(vals, heapBase, heapSize);
+        if (mask != 0U) {
+            atomic_thread_fence(memory_order_acquire);
+            while (mask != 0U) {
+                unsigned k = HelixSwar_Ctz32(mask);
+                mask = HelixSwar_ClearLowestBit32(mask);
+                ptrBuf[bufCount] = vals[k];
+                idxBuf[bufCount] = ei + (size_t)k;
+                bufCount++;
+            }
+            if (bufCount >= 48U) {
+                for (size_t j = 0U; j < bufCount; j++) {
+                    if (j + 6U < bufCount) {
+                        HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 6U]);
+                    }
+                    youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]],
+                                          false, ptrBuf[j], sctx);
+                }
+                bufCount = 0U;
+            }
+        }
+        if (isParallel && UNLIKELY((ei & 252U) == 252U)) {
             HelixLocalStack_ShareHalf(local);
         }
+    }
+    if (bufCount > 0U) {
+        for (size_t j = 0U; j < bufCount; j++) {
+            if (j + 6U < bufCount) {
+                HelixSwar_PrefetchReadL1((const void *)ptrBuf[j + 6U]);
+            }
+            youngVisitSlotWithVal(heap, (void *)&elems[idxBuf[j]], false,
+                                  ptrBuf[j], sctx);
+        }
+    }
+    for (; ei < endIdx; ei++) {
+        youngVisitSlot(heap, (void *)&elems[ei], false, (Object *)ah, sctx);
     }
 #endif
 }

@@ -43,6 +43,14 @@ void scalanative_GC_set_weak_references_collected_callback(
 // back to LockSupport.park().
 uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch);
 void scalanative_GC_notify_weak_refs_collected(void);
+// Zero-allocation structured GC pause telemetry ring (up to 10 uint64_t fields:
+// [0]=seq(1-based), [1]=startNs, [2]=ttspNs, [3]=workNs, [4]=totalNs,
+// [5]=phase, [6]=flags(bit0=young,bit1=old), [7]=freeBytes,
+// [8]=committedBytes, [9]=pinnedRegions). Collectors without pause ring
+// support return 0 / false.
+size_t scalanative_GC_get_pause_info_count(void);
+bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
+                                   size_t fieldCount);
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
     defined(SCALANATIVE_GC_HELIX)
 // `count` pointers at `slots`, outside the heap: the collector does not keep

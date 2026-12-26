@@ -318,6 +318,15 @@ void scalanative_GC_notify_weak_refs_collected(void) {
     HelixCollector_SignalWeakRefsCollected(&helixHeap);
 }
 
+size_t scalanative_GC_get_pause_info_count(void) {
+    return HelixSynchronizer_GetPauseInfoCount();
+}
+
+bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
+                                   size_t fieldCount) {
+    return HelixSynchronizer_GetPauseInfo(recentIndex, outFields, fieldCount);
+}
+
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {
     return HelixHeap_RegisterWeakSlots(&helixHeap, slots, count);
 }
@@ -568,26 +577,42 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     HelixMutatorThread_EnterUnmanaged(self);
 }
 
-void scalanative_GC_yield(void) {
+static NOINLINE void helixYieldSlow(uintptr_t callerSite) {
+    // Revalidate authoritative state inside the cold slow path rather than
+    // acting on the stale fast-path snapshot from `scalanative_GC_yield`.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                             memory_order_relaxed)) {
+                             memory_order_acquire)) {
         Synchronizer_yield();
     }
 #endif
-    HelixBarrier_PollSatbHandshake(&helixHeap, currentMutatorThread);
-    if (UNLIKELY(
-            atomic_load_explicit(&helixHeap.stressMode, memory_order_relaxed) ==
-            (uint8_t)HELIX_STRESS_UNIQUE_STACK)) {
-#if defined(_MSC_VER)
-        uintptr_t callerSite = (uintptr_t)_ReturnAddress();
-#elif defined(__GNUC__) || defined(__clang__)
-        uintptr_t callerSite = (uintptr_t)__builtin_return_address(0);
-#else
-        uintptr_t callerSite = (uintptr_t)&scalanative_GC_yield;
-#endif
+    uint32_t actionsNow = atomic_load_explicit(
+        &HelixSynchronizer_safepointAction, memory_order_acquire);
+    if ((actionsNow & HELIX_SP_ACTION_SATB) != 0U) {
+        HelixBarrier_PollSatbHandshake(&helixHeap, currentMutatorThread);
+    }
+    if (UNLIKELY((actionsNow & HELIX_SP_ACTION_STRESS) != 0U)) {
         HELIX_STRESS_SAFEPOINT(&helixHeap, callerSite);
     }
+}
+
+void scalanative_GC_yield(void) {
+    // Wave K4: Single-load unified safepoint action word (1 relaxed 32-bit load
+    // on steady-state loop back-edges across No-MMU, 32-bit, Playdate, and
+    // non-trap builds; cold slow path revalidates and multiplexes STW stop,
+    // FUGC SATB soft handshake, and `unique_stack` stress mode).
+    if (LIKELY(atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                    memory_order_relaxed) == 0U)) {
+        return;
+    }
+#if defined(_MSC_VER)
+    uintptr_t callerSite = (uintptr_t)_ReturnAddress();
+#elif defined(__GNUC__) || defined(__clang__)
+    uintptr_t callerSite = (uintptr_t)__builtin_return_address(0);
+#else
+    uintptr_t callerSite = (uintptr_t)&scalanative_GC_yield;
+#endif
+    helixYieldSlow(callerSite);
 }
 
 #endif // SCALANATIVE_GC_HELIX

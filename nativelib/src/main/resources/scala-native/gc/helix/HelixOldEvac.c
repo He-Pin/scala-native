@@ -1318,6 +1318,7 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 #else
     bool sw = helix_enterUnmanagedForGcWork(callerIsMutator);
     bool fullyDrained = false;
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_SATB);
 
     for (int pass = 0; pass < 2; pass++) {
         uint32_t targetEpoch =
@@ -1392,6 +1393,7 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
         }
     }
 
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_SATB);
     helix_leaveUnmanagedForGcWork(sw);
     if (fullyDrained) {
         atomic_fetch_add_explicit(&heap->satbRaggedPreDrainsSaved, 1ULL,

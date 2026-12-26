@@ -24,6 +24,7 @@
 #include "HelixMutator.h"
 #include "HelixHeap.h"
 #include "HelixTrace.h"
+#include "HelixVerify.h"
 #include "shared/ScalaNativeGC.h"
 #include "shared/Parsing.h"
 #include "shared/Settings.h"
@@ -128,6 +129,8 @@ _Alignas(HELIX_CACHE_LINE_SIZE)
     atomic_bool HelixSynchronizer_stopThreads = false;
 _Alignas(HELIX_CACHE_LINE_SIZE)
     atomic_bool HelixSynchronizer_ttspActive = false;
+_Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t)
+    HelixSynchronizer_safepointAction = 0U;
 _Alignas(HELIX_CACHE_LINE_SIZE) static helix_mutex_t synchronizerLock;
 #if defined(__linux__) && defined(SCALANATIVE_MULTITHREADING_ENABLED)
 // Read-mostly flag padded to a full cache line so STW writes to neighboring
@@ -201,6 +204,148 @@ typedef struct HelixStwRecord {
     uint8_t oldActive;
 } HelixStwRecord;
 
+// Wave K4: Zero-allocation always-on seqlock STW pause ring (64 entries x 10
+// atomic uint64_t fields — strictly C11/TSan data-race-free for lock-free
+// concurrent readers).
+_Static_assert(HELIX_PAUSE_INFO_RING_CAP > 0U &&
+                   (HELIX_PAUSE_INFO_RING_CAP &
+                    (HELIX_PAUSE_INFO_RING_CAP - 1U)) == 0U,
+               "HELIX_PAUSE_INFO_RING_CAP must be a non-zero power of two");
+
+typedef struct HelixPauseInfoSlot {
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) seq;
+    _Atomic(uint64_t) fields[HELIX_PAUSE_INFO_FIELD_COUNT];
+} HelixPauseInfoSlot;
+
+static HelixPauseInfoSlot helixPauseRing[HELIX_PAUSE_INFO_RING_CAP];
+_Alignas(HELIX_CACHE_LINE_SIZE) static atomic_uint_fast64_t
+    helixPauseRingCount = 0ULL;
+
+static void helixResetSafepointActionBits(void) {
+    // Clear transient STOP/SATB bits while keeping STRESS synchronized with
+    // `helixHeap.stressMode` (`HelixHeap_Init` initializes it before
+    // `HelixSynchronizer_Init`; `HelixHeap_AfterForkChild` resets it to
+    // `HELIX_STRESS_NONE` before `afterForkChild` calls this helper).
+    uint32_t initialAction =
+        (atomic_load_explicit(&helixHeap.stressMode, memory_order_relaxed) ==
+         (uint8_t)HELIX_STRESS_UNIQUE_STACK)
+            ? HELIX_SP_ACTION_STRESS
+            : 0U;
+    atomic_store_explicit(&HelixSynchronizer_safepointAction, initialAction,
+                          memory_order_release);
+}
+
+static void helixRecordPauseInfoLocked(const HelixStwRecord *rec)
+    HELIX_REQUIRES(synchronizerLock) {
+    uint64_t nextSeq =
+        atomic_load_explicit(&helixPauseRingCount, memory_order_relaxed) + 1ULL;
+    size_t idx = (size_t)((nextSeq - 1ULL) & (HELIX_PAUSE_INFO_RING_CAP - 1U));
+    HelixPauseInfoSlot *slot = &helixPauseRing[idx];
+    uint32_t s = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+    atomic_store_explicit(&slot->seq, s + 1U, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+
+    // Load `freeRegionCount` before `heapCommittedBytes` with acquire ordering
+    // and clamp `freeBytes <= committedBytes` so concurrent heap expansion or
+    // decay never produces an inverted snapshot.
+    uint64_t freeBytes = (uint64_t)atomic_load_explicit(
+                             &helixHeap.freeRegionCount, memory_order_acquire) *
+                         (uint64_t)helixHeap.regionSize;
+    uint64_t committedBytes = (uint64_t)atomic_load_explicit(
+        &helixHeap.heapCommittedBytes, memory_order_acquire);
+    if (freeBytes > committedBytes) {
+        freeBytes = committedBytes;
+    }
+    uint64_t pinnedRegions = (uint64_t)atomic_load_explicit(
+        &helixHeap.lastYoungPinnedRegions, memory_order_relaxed);
+    uint64_t flags =
+        (rec->youngActive ? 1ULL : 0ULL) | (rec->oldActive ? 2ULL : 0ULL);
+
+    atomic_store_explicit(&slot->fields[0], nextSeq, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[1], rec->startNs, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[2], rec->ttspNs, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[3], rec->workNs, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[4], rec->totalNs, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[5], (uint64_t)(uint32_t)rec->phase,
+                          memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[6], flags, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[7], freeBytes, memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[8], committedBytes,
+                          memory_order_relaxed);
+    atomic_store_explicit(&slot->fields[9], pinnedRegions,
+                          memory_order_relaxed);
+
+    atomic_store_explicit(&slot->seq, s + 2U, memory_order_release);
+    atomic_store_explicit(&helixPauseRingCount, nextSeq, memory_order_release);
+}
+
+size_t HelixSynchronizer_GetPauseInfoCount(void) {
+    uint64_t total =
+        atomic_load_explicit(&helixPauseRingCount, memory_order_acquire);
+    return (total > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)total;
+}
+
+bool HelixSynchronizer_GetPauseInfo(size_t recentIndex, uint64_t *outFields,
+                                    size_t fieldCount) {
+    if (outFields == NULL || fieldCount == 0U ||
+        recentIndex >= HELIX_PAUSE_INFO_RING_CAP) {
+        return false;
+    }
+    uint64_t total =
+        atomic_load_explicit(&helixPauseRingCount, memory_order_acquire);
+    if (total == 0ULL || (uint64_t)recentIndex >= total) {
+        return false;
+    }
+    uint64_t targetSeq = total - (uint64_t)recentIndex;
+    size_t idx =
+        (size_t)((targetSeq - 1ULL) & (HELIX_PAUSE_INFO_RING_CAP - 1U));
+    const HelixPauseInfoSlot *slot = &helixPauseRing[idx];
+    uint64_t tmp[HELIX_PAUSE_INFO_FIELD_COUNT];
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint32_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        if ((s1 & 1U) != 0U) {
+            Helix_CpuPause();
+            continue;
+        }
+        // C11/RC11 seqlock soundness: each payload load uses `acquire` so
+        // reading any field written after the writer's `fence(release)`
+        // establishes fence-atomic synchronization and guarantees `s2` observes
+        // the odd sequence bump (zero extra cost on x86_64).
+        for (size_t f = 0U; f < HELIX_PAUSE_INFO_FIELD_COUNT; f++) {
+            tmp[f] =
+                atomic_load_explicit(&slot->fields[f], memory_order_acquire);
+        }
+        uint32_t s2 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        if (s1 == s2) {
+            if (tmp[0] != targetSeq) {
+                return false;
+            }
+            size_t n = fieldCount < HELIX_PAUSE_INFO_FIELD_COUNT
+                           ? fieldCount
+                           : HELIX_PAUSE_INFO_FIELD_COUNT;
+            for (size_t f = 0U; f < n; f++) {
+                outFields[f] = tmp[f];
+            }
+            for (size_t f = n; f < fieldCount; f++) {
+                outFields[f] = 0ULL;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void HelixSynchronizer_ResetPauseInfo(void) {
+    atomic_store_explicit(&helixPauseRingCount, 0ULL, memory_order_relaxed);
+    for (size_t i = 0U; i < HELIX_PAUSE_INFO_RING_CAP; i++) {
+        atomic_store_explicit(&helixPauseRing[i].seq, 0U, memory_order_relaxed);
+        for (size_t f = 0U; f < HELIX_PAUSE_INFO_FIELD_COUNT; f++) {
+            atomic_store_explicit(&helixPauseRing[i].fields[f], 0ULL,
+                                  memory_order_relaxed);
+        }
+    }
+}
+
 #define HELIX_STW_STATS_BATCH 32
 #define HELIX_STW_STATS_EXIT_WAIT_MS 200ULL
 static atomic_bool helixStwStatsEnabled = false;
@@ -211,7 +356,6 @@ static FILE *helixStwStatsFile HELIX_GUARDED_BY(helixStwStatsIoLock) = NULL;
 static HelixStwRecord
     helixStwBuf[HELIX_STW_STATS_BATCH] HELIX_GUARDED_BY(synchronizerLock);
 static size_t helixStwBufCount HELIX_GUARDED_BY(synchronizerLock) = 0;
-static bool helixCurStwRecording HELIX_GUARDED_BY(synchronizerLock) = false;
 static uint64_t helixCurStwStartNs HELIX_GUARDED_BY(synchronizerLock) = 0;
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 static uint64_t helixCurStwStoppedNs HELIX_GUARDED_BY(synchronizerLock) = 0;
@@ -398,7 +542,6 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
             memcpy(prevTail, helixStwBuf, prevCount * sizeof(HelixStwRecord));
             helixStwBufCount = 0;
         }
-        helixCurStwRecording = false;
         helix_mutex_unlock(&synchronizerLock);
         helixStwStatsWriteBatch(prevTail, prevCount);
     }
@@ -421,7 +564,6 @@ bool HelixSynchronizer_OpenStatsFile(const char *path) {
 
     lockSynchronizerSafely();
     helixStwBufCount = 0;
-    helixCurStwRecording = false;
     atomic_store_explicit(&helixStwStatsEnabled, true, memory_order_release);
     helix_mutex_unlock(&synchronizerLock);
     return true;
@@ -441,7 +583,6 @@ static void helixStwStatsAfterForkChild(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     atomic_store_explicit(&helixStwStatsEnabled, false, memory_order_release);
     helixStwStatsFile = NULL;
     helixStwBufCount = 0;
-    helixCurStwRecording = false;
 }
 #endif
 
@@ -843,6 +984,11 @@ static void resumeOneThread(MutatorThread *thread) {
 static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs) {
     atomic_store_explicit(&HelixSynchronizer_ttspActive, true,
                           memory_order_seq_cst);
+    // Publish `HELIX_SP_ACTION_STOP` BEFORE `stopThreads = true` (and clear
+    // it AFTER `stopThreads = false` on resume) so `STOP` is a strict
+    // temporal superset of `stopThreads`: any mutator that observes
+    // `stopThreads == true` is guaranteed to see non-zero `safepointAction`.
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
     uint64_t t0 = outMachResetNs != NULL ? Time_current_nanos() : 0ULL;
@@ -865,6 +1011,7 @@ static void resumeThreads(uint64_t *outDisarmNs, uint64_t *outWakeNs,
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
     atomic_thread_fence(memory_order_seq_cst);
     uint64_t t1 = outDisarmNs != NULL ? Time_current_nanos() : 0ULL;
     uint32_t woke = 0U;
@@ -917,10 +1064,12 @@ static void suspendThreads(uint64_t *outMachResetNs, uint64_t *outArmNs) {
                           memory_order_seq_cst);
 #ifdef _WIN32
     ResetEvent(threadSuspensionEvent);
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
     pthread_mutex_unlock(&threadSuspension.lock);
@@ -937,11 +1086,13 @@ static void resumeThreads(uint64_t *outDisarmNs, uint64_t *outWakeNs,
 #ifdef _WIN32
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
     SetEvent(threadSuspensionEvent);
 #else
     pthread_mutex_lock(&threadSuspension.lock);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
     pthread_cond_broadcast(&threadSuspension.resume);
     pthread_mutex_unlock(&threadSuspension.lock);
 #endif
@@ -971,10 +1122,15 @@ static void afterForkChild(void) {
                           memory_order_relaxed);
     atomic_store_explicit(&HelixSynchronizer_ttspActive, false,
                           memory_order_relaxed);
+    HelixSynchronizer_ResetPauseInfo();
     atomic_store_explicit(&HelixSynchronizer_lifecycleWaiters, 0,
                           memory_order_relaxed);
     HelixMutatorThreads_AfterForkChild();
     HelixHeap_AfterForkChild(&helixHeap);
+    // Synchronize safepoint action bits AFTER `HelixHeap_AfterForkChild` resets
+    // `stressMode = HELIX_STRESS_NONE` so `HELIX_SP_ACTION_STRESS` cannot be
+    // stranded in the forked child.
+    helixResetSafepointActionBits();
 #ifdef SCALANATIVE_GC_USE_YIELDPOINT_TRAPS
 #if defined(__linux__) || defined(HELIX_APPLE_HAS_OS_SYNC_WAIT)
     atomic_store_explicit(&g_helixResumeWaiters, 0U, memory_order_relaxed);
@@ -1019,6 +1175,8 @@ static bool reapTerminated(MutatorThread *self) {
 
 void HelixSynchronizer_Init(void) {
     helix_mutex_init(&synchronizerLock);
+    helixResetSafepointActionBits();
+    HelixSynchronizer_ResetPauseInfo();
     helixStwStatsInit();
     HelixTrace_Init();
     long diagUs = Parse_Env_Or_Default_Long("GC_HELIX_DIAG_STW_US", 0L);
@@ -1272,14 +1430,7 @@ static void acquireCommonLocked(bool callerIsMutator)
                                                  memory_order_relaxed);
     HelixTrace_StwBegin(tracePhase, helixCurTraceSid);
     bool diag = UNLIKELY(helixDiagSlowStwNs > 0ULL);
-    if (UNLIKELY(
-            atomic_load_explicit(&helixStwStatsEnabled, memory_order_acquire) ||
-            diag)) {
-        helixCurStwRecording = true;
-        helixCurStwStartNs = Time_current_nanos();
-    } else {
-        helixCurStwRecording = false;
-    }
+    helixCurStwStartNs = Time_current_nanos();
     uint64_t dT0 = diag ? helixCurStwStartNs : 0ULL;
     HelixMutatorThreads_LockRead();
     uint64_t dT1 = diag ? Time_current_nanos() : 0ULL;
@@ -1465,23 +1616,18 @@ static void acquireCommonLocked(bool callerIsMutator)
     atomic_store_explicit(&HelixSynchronizer_ttspActive, false,
                           memory_order_release);
     HelixTrace_StwStopped(tracePhase, helixCurTraceSid);
-    if (UNLIKELY(helixCurStwRecording)) {
-        helixCurStwStoppedNs = Time_current_nanos();
-        if (diag) {
-            helixCurDiag.active = true;
-            helixCurDiag.lockNs = dT1 >= dT0 ? (dT1 - dT0) : 0ULL;
-            helixCurDiag.suspendNs = dT2 >= dT1 ? (dT2 - dT1) : 0ULL;
-            helixCurDiag.machResetNs = dMachNs;
-            helixCurDiag.armNs = dArmNs;
-            helixCurDiag.heavyNs = dT3 >= dT2 ? (dT3 - dT2) : 0ULL;
-            helixCurDiag.pollNs = helixCurStwStoppedNs >= dT3
-                                      ? (helixCurStwStoppedNs - dT3)
-                                      : 0ULL;
-            helixCurDiag.firstActive = firstActive;
-            helixCurDiag.pollYields = pollYields;
-        } else {
-            helixCurDiag.active = false;
-        }
+    helixCurStwStoppedNs = Time_current_nanos();
+    if (diag) {
+        helixCurDiag.active = true;
+        helixCurDiag.lockNs = dT1 >= dT0 ? (dT1 - dT0) : 0ULL;
+        helixCurDiag.suspendNs = dT2 >= dT1 ? (dT2 - dT1) : 0ULL;
+        helixCurDiag.machResetNs = dMachNs;
+        helixCurDiag.armNs = dArmNs;
+        helixCurDiag.heavyNs = dT3 >= dT2 ? (dT3 - dT2) : 0ULL;
+        helixCurDiag.pollNs =
+            helixCurStwStoppedNs >= dT3 ? (helixCurStwStoppedNs - dT3) : 0ULL;
+        helixCurDiag.firstActive = firstActive;
+        helixCurDiag.pollYields = pollYields;
     } else {
         helixCurDiag.active = false;
     }
@@ -1530,6 +1676,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
     atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U, memory_order_seq_cst);
     uint32_t deferredFutexWaiters =
         atomic_load_explicit(&g_helixResumeWaiters, memory_order_seq_cst);
@@ -1546,6 +1693,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
         YieldPointTrap_disarm(scalanative_GC_yieldpoint_trap);
         atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                               memory_order_release);
+        HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
         atomic_fetch_add_explicit(&g_helixResumeEpoch, 1U,
                                   memory_order_seq_cst);
         deferredAppleWaiters =
@@ -1568,8 +1716,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     // `MutatorThreads` / emitting trace markers so OS preemption after all
     // mutators have already resumed execution is never falsely charged to
     // STW `work_ns`.
-    uint64_t stwEndNs =
-        UNLIKELY(helixCurStwRecording) ? Time_current_nanos() : 0ULL;
+    uint64_t stwEndNs = Time_current_nanos();
     if (self != NULL) {
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Managed);
     }
@@ -1580,8 +1727,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     HelixStwDiagBreakdown diagCopy = {0};
     bool statsActive =
         atomic_load_explicit(&helixStwStatsEnabled, memory_order_acquire);
-    if (UNLIKELY(helixCurStwRecording &&
-                 (statsActive || helixCurDiag.active))) {
+    {
         uint64_t endNs = stwEndNs;
         uint64_t postNowNs = diag ? Time_current_nanos() : endNs;
         uint64_t sNs = helixCurStwStartNs;
@@ -1601,6 +1747,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed)
                 ? 1U
                 : 0U;
+        helixRecordPauseInfoLocked(&rec);
         if (UNLIKELY(helixCurDiag.active && helixDiagSlowStwNs > 0ULL &&
                      rec.totalNs >= helixDiagSlowStwNs)) {
             diagCopy = helixCurDiag;
@@ -1615,7 +1762,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             diagCopy.youngActive = rec.youngActive;
             diagCopy.oldActive = rec.oldActive;
         }
-        if (statsActive) {
+        if (UNLIKELY(statsActive)) {
             helixStwBuf[helixStwBufCount++] = rec;
             if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
                 memcpy(flushBatch, helixStwBuf,
@@ -1625,7 +1772,6 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             }
         }
     }
-    helixCurStwRecording = false;
     helixCurDiag.active = false;
     helix_mutex_unlock(&synchronizerLock);
 #if defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) && defined(__linux__)
@@ -1685,6 +1831,8 @@ void HelixSynchronizer_Release(bool callerIsMutator)
 
 void HelixSynchronizer_Init(void) {
     helix_mutex_init(&synchronizerLock);
+    helixResetSafepointActionBits();
+    HelixSynchronizer_ResetPauseInfo();
     helixStwStatsInit();
     HelixTrace_Init();
     long diagUs = Parse_Env_Or_Default_Long("GC_HELIX_DIAG_STW_US", 0L);
@@ -1706,13 +1854,7 @@ void HelixSynchronizer_YieldForPendingStw(void) {}
 
 bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_lock(&synchronizerLock);
-    if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
-                                      memory_order_acquire))) {
-        helixCurStwRecording = true;
-        helixCurStwStartNs = Time_current_nanos();
-    } else {
-        helixCurStwRecording = false;
-    }
+    helixCurStwStartNs = Time_current_nanos();
     if (currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
                                        GC_MutatorThreadState_Unmanaged);
@@ -1723,13 +1865,7 @@ bool HelixSynchronizer_Acquire(void) HELIX_NO_THREAD_SAFETY_ANALYSIS {
 void HelixSynchronizer_AcquireBlocking(bool callerIsMutator)
     HELIX_NO_THREAD_SAFETY_ANALYSIS {
     helix_mutex_lock(&synchronizerLock);
-    if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
-                                      memory_order_acquire))) {
-        helixCurStwRecording = true;
-        helixCurStwStartNs = Time_current_nanos();
-    } else {
-        helixCurStwRecording = false;
-    }
+    helixCurStwStartNs = Time_current_nanos();
     if (callerIsMutator && currentMutatorThread != NULL) {
         HelixMutatorThread_SwitchState(currentMutatorThread,
                                        GC_MutatorThreadState_Unmanaged);
@@ -1744,9 +1880,7 @@ void HelixSynchronizer_Release(bool callerIsMutator)
     }
     HelixStwRecord flushBatch[HELIX_STW_STATS_BATCH];
     size_t flushCount = 0;
-    if (UNLIKELY(helixCurStwRecording &&
-                 atomic_load_explicit(&helixStwStatsEnabled,
-                                      memory_order_acquire))) {
+    {
         uint64_t endNs = Time_current_nanos();
         uint64_t sNs = helixCurStwStartNs;
         HelixStwRecord rec;
@@ -1764,15 +1898,18 @@ void HelixSynchronizer_Release(bool callerIsMutator)
             atomic_load_explicit(&helixHeap.oldGcActive, memory_order_relaxed)
                 ? 1U
                 : 0U;
-        helixStwBuf[helixStwBufCount++] = rec;
-        if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
-            memcpy(flushBatch, helixStwBuf,
-                   helixStwBufCount * sizeof(HelixStwRecord));
-            flushCount = helixStwBufCount;
-            helixStwBufCount = 0;
+        helixRecordPauseInfoLocked(&rec);
+        if (UNLIKELY(atomic_load_explicit(&helixStwStatsEnabled,
+                                          memory_order_acquire))) {
+            helixStwBuf[helixStwBufCount++] = rec;
+            if (helixStwBufCount >= HELIX_STW_STATS_BATCH) {
+                memcpy(flushBatch, helixStwBuf,
+                       helixStwBufCount * sizeof(HelixStwRecord));
+                flushCount = helixStwBufCount;
+                helixStwBufCount = 0;
+            }
         }
     }
-    helixCurStwRecording = false;
     helix_mutex_unlock(&synchronizerLock);
     if (UNLIKELY(flushCount > 0)) {
         helixStwStatsWriteBatch(flushBatch, flushCount);

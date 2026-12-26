@@ -407,5 +407,6 @@ void test_req79_ttsp_budget_trim_and_crdt_stats(void);
 void test_wave_k1b_idle_weak_ref_async_wakeup(void);
 void test_wave_k2_streaming_reclaim_and_ondemand_steal(void);
 void test_wave_k3_ragged_satb_soft_handshake(void);
+void test_wave_k4_prefetch_pause_info_and_unified_yield(void);
 
 #endif // HELIX_TEST_COMMON_H

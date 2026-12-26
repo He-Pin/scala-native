@@ -7,6 +7,7 @@
 #include "HelixHeapInternal.h"
 #include "HelixRoots.h"
 #include "HelixSwar.h"
+#include "HelixSynchronizer.h"
 #include "nativeThreadTLS.h"
 #include "shared/Log.h"
 #include <stdio.h>
@@ -57,6 +58,18 @@ static HelixStressMode verifyParseStressEnv(void) {
         return HELIX_STRESS_UNIQUE_STACK;
     }
     return HELIX_STRESS_NONE;
+}
+
+static inline void verifySyncStressActionBit(const HelixHeap *heap,
+                                             HelixStressMode mode) {
+    if (heap != &helixHeap) {
+        return;
+    }
+    if (mode == HELIX_STRESS_UNIQUE_STACK) {
+        HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STRESS);
+    } else {
+        HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STRESS);
+    }
 }
 
 void HelixVerify_InitFromEnv(HelixHeap *heap) {
@@ -115,6 +128,7 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     }
     atomic_init(&heap->stressUniqueTable, (uintptr_t)uniqueTbl);
     atomic_init(&heap->stressMode, (uint8_t)stressMode);
+    verifySyncStressActionBit(heap, stressMode);
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
@@ -130,6 +144,7 @@ void HelixVerify_Shutdown(HelixHeap *heap) {
     mutex_lock(&heap->regionLock);
     atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
                           memory_order_release);
+    verifySyncStressActionBit(heap, HELIX_STRESS_NONE);
     _Atomic(uint64_t) *tbl = (_Atomic(uint64_t) *)atomic_exchange_explicit(
         &heap->stressUniqueTable, 0U, memory_order_acq_rel);
     atomic_store_explicit(&heap->stressUniqueOccupied, 0U,
@@ -161,6 +176,7 @@ void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
         // not double-trigger or drift `stressUniqueOccupied`.
         atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
                               memory_order_release);
+        verifySyncStressActionBit(heap, HELIX_STRESS_NONE);
         mutex_lock(&heap->regionLock);
         _Atomic(uint64_t) *tbl = (_Atomic(uint64_t) *)atomic_load_explicit(
             &heap->stressUniqueTable, memory_order_acquire);
@@ -182,10 +198,11 @@ void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
         if (!ok) {
             GC_LOG_WARN("Helix GC: OOM allocating unique_stack stress table");
         }
-        atomic_store_explicit(
-            &heap->stressMode,
-            (uint8_t)(ok ? HELIX_STRESS_UNIQUE_STACK : HELIX_STRESS_NONE),
-            memory_order_release);
+        HelixStressMode finalMode =
+            ok ? HELIX_STRESS_UNIQUE_STACK : HELIX_STRESS_NONE;
+        atomic_store_explicit(&heap->stressMode, (uint8_t)finalMode,
+                              memory_order_release);
+        verifySyncStressActionBit(heap, finalMode);
         return;
     }
     if (mode == HELIX_STRESS_AGGRESSIVE) {
@@ -209,10 +226,12 @@ void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
         atomic_store_explicit(&heap->stressMode,
                               (uint8_t)HELIX_STRESS_AGGRESSIVE,
                               memory_order_release);
+        verifySyncStressActionBit(heap, HELIX_STRESS_AGGRESSIVE);
         return;
     }
     atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
                           memory_order_release);
+    verifySyncStressActionBit(heap, HELIX_STRESS_NONE);
 }
 
 void HelixVerify_SetEnabled(HelixHeap *heap, bool enabled) {

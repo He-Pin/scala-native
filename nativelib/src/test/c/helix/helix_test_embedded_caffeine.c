@@ -4443,3 +4443,213 @@ NOINLINE void test_wave_k3_ragged_satb_soft_handshake(void) {
                                     memory_order_acquire) -
                                 flushesBeforeUnit));
 }
+
+// =============================================================================
+// Test 80: Wave K4 — Edge-FIFO Array Prefetch, Zero-Alloc Seqlock GCInfo Ring
+// & Unified Single-Load Safepoint Action Word
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct {
+    atomic_bool started;
+    atomic_bool stop;
+    atomic_uint_fast64_t readsOk;
+} K4PauseReaderCtx;
+
+static void *k4PauseReaderEntry(void *arg) {
+    K4PauseReaderCtx *ctx = (K4PauseReaderCtx *)arg;
+    atomic_store_explicit(&ctx->started, true, memory_order_release);
+    uint64_t ok = 0ULL;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        size_t cnt = scalanative_GC_get_pause_info_count();
+        if (cnt > 0U) {
+            uint64_t fields[HELIX_PAUSE_INFO_FIELD_COUNT];
+            if (scalanative_GC_get_pause_info(0U, fields,
+                                              HELIX_PAUSE_INFO_FIELD_COUNT)) {
+                assert(fields[0] >= 1ULL);
+                assert(fields[4] >= fields[3]);
+                assert(fields[8] >= fields[7]);
+                ok++;
+            }
+        }
+        Helix_CpuPause();
+    }
+    atomic_store_explicit(&ctx->readsOk, ok, memory_order_release);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_wave_k4_prefetch_pause_info_and_unified_yield(void) {
+    printf("[Test 80] Wave K4 Edge-FIFO Array Prefetch, Seqlock PauseInfo "
+           "Ring & Unified Yield Action...\n");
+
+    HelixVerify_SetEnabled(&helixHeap, true);
+    HelixVerify_SetCheckmark(&helixHeap, true);
+
+    // 1. Pillar 4A: Exercise wide & compressed Object[] edge-FIFO read-intent
+    //    prefetch in BOTH Young GC (`youngVisitArrayRange`) and Old GC
+    //    (`oldMarkVisitArrayRange`) with >128 live refs (triggering both >=48
+    //    batch drains and tail drains) and assert 100% element preservation.
+    static _Atomic(uintptr_t) k4ArrRoot = 0;
+    scalanative_GC_add_roots(&k4ArrRoot, &k4ArrRoot + 1);
+    const size_t k4Len = 192U;
+    ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, (int32_t)k4Len, sizeof(HelixRef_t));
+    assert(arr != NULL);
+    atomic_store(&k4ArrRoot, (uintptr_t)arr);
+    for (size_t i = 0U; i < k4Len; i++) {
+        TestNode *node =
+            ((i & 3U) != 1U) ? allocNode(800000ULL + (uint64_t)i) : NULL;
+        ArrayHeader *curArr = (ArrayHeader *)atomic_load(&k4ArrRoot);
+        HelixRef_t *elems = (HelixRef_t *)(curArr + 1);
+        helixStoreRef(&elems[i], node);
+        scalanative_GC_helix_card_fast(&elems[i]);
+    }
+    // Promote array + children to Old via Young GCs, then run Old GC + Full
+    // STW.
+    for (int i = 0; i < 3; i++) {
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(801000ULL + (uint64_t)i);
+        HelixMutatorThread_RetireBuffers(currentMutatorThread);
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    HelixCollector_CollectOld(&helixHeap, true);
+    arr = (ArrayHeader *)atomic_load(&k4ArrRoot);
+    HelixRef_t *elems = (HelixRef_t *)(arr + 1);
+    for (size_t i = 0U; i < k4Len; i++) {
+        TestNode *node = (TestNode *)helixLoadRef(&elems[i]);
+        if ((i & 3U) != 1U) {
+            assert(node != NULL);
+            verifyNode(node, 800000ULL + (uint64_t)i);
+        } else {
+            assert(node == NULL);
+        }
+    }
+
+    // 2. Pillar 4B: Zero-alloc seqlock PauseInfo ring snapshot + wraparound
+    //    (>64 pauses) + concurrent TSan reader stress. Quiesce background GC
+    //    first so consecutive snapshot checks (`info`/`bigInfo`/`shortInfo`)
+    //    cannot race with a background STW pause.
+    quiesceBgGcBegin();
+    size_t countBefore = scalanative_GC_get_pause_info_count();
+    assert(countBefore >= 1U);
+    uint64_t info[HELIX_PAUSE_INFO_FIELD_COUNT];
+    memset(info, 0, sizeof(info));
+    assert(
+        scalanative_GC_get_pause_info(0U, info, HELIX_PAUSE_INFO_FIELD_COUNT));
+    assert(info[0] >= (uint64_t)countBefore);
+    assert(info[1] > 0ULL);     // startNs
+    assert(info[4] >= info[3]); // totalNs >= workNs
+    assert(info[8] >= info[7]); // committedBytes >= freeBytes
+    assert(!scalanative_GC_get_pause_info(HELIX_PAUSE_INFO_RING_CAP, info,
+                                          HELIX_PAUSE_INFO_FIELD_COUNT));
+    assert(
+        !scalanative_GC_get_pause_info(0U, NULL, HELIX_PAUSE_INFO_FIELD_COUNT));
+    assert(!scalanative_GC_get_pause_info(0U, info, 0U));
+    // Verify tail zero-fill when caller supplies > HELIX_PAUSE_INFO_FIELD_COUNT
+    // slots, and partial copy when caller supplies <
+    // HELIX_PAUSE_INFO_FIELD_COUNT.
+    uint64_t bigInfo[HELIX_PAUSE_INFO_FIELD_COUNT + 2U];
+    for (size_t k = 0U; k < HELIX_PAUSE_INFO_FIELD_COUNT + 2U; k++) {
+        bigInfo[k] = 0xDEADBEEFULL;
+    }
+    assert(scalanative_GC_get_pause_info(0U, bigInfo,
+                                         HELIX_PAUSE_INFO_FIELD_COUNT + 2U));
+    assert(bigInfo[0] == (uint64_t)countBefore);
+    assert(bigInfo[HELIX_PAUSE_INFO_FIELD_COUNT] == 0ULL);
+    assert(bigInfo[HELIX_PAUSE_INFO_FIELD_COUNT + 1U] == 0ULL);
+    uint64_t shortInfo[3] = {0ULL, 0ULL, 0ULL};
+    assert(scalanative_GC_get_pause_info(0U, shortInfo, 3U));
+    assert(shortInfo[0] == bigInfo[0]);
+
+    // Exercise wraparound (>64 STW pauses) alongside a concurrent lock-free
+    // seqlock reader thread (non-vacuous TSan race-free verification).
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    K4PauseReaderCtx rCtx;
+    atomic_init(&rCtx.started, false);
+    atomic_init(&rCtx.stop, false);
+    atomic_init(&rCtx.readsOk, 0ULL);
+    pthread_t rTh;
+    assert(pthread_create(&rTh, NULL, k4PauseReaderEntry, &rCtx) == 0);
+    while (!atomic_load_explicit(&rCtx.started, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+#endif
+    for (int p = 0; p < 70; p++) {
+        HelixSynchronizer_AcquireBlocking(true);
+        HelixSynchronizer_Release(true);
+    }
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    atomic_store_explicit(&rCtx.stop, true, memory_order_release);
+    assert(pthread_join(rTh, NULL) == 0);
+    assert(atomic_load_explicit(&rCtx.readsOk, memory_order_acquire) > 0ULL);
+#endif
+    size_t countAfterWrap = scalanative_GC_get_pause_info_count();
+    assert(countAfterWrap >= countBefore + 70U);
+    uint64_t prevSeq = 0ULL;
+    for (size_t idx = 0U; idx < HELIX_PAUSE_INFO_RING_CAP; idx++) {
+        assert(scalanative_GC_get_pause_info(idx, info,
+                                             HELIX_PAUSE_INFO_FIELD_COUNT));
+        assert(info[0] == (uint64_t)countAfterWrap - (uint64_t)idx);
+        if (idx > 0U) {
+            assert(info[0] + 1ULL == prevSeq);
+        }
+        prevSeq = info[0];
+    }
+    assert(!scalanative_GC_get_pause_info(HELIX_PAUSE_INFO_RING_CAP, info,
+                                          HELIX_PAUSE_INFO_FIELD_COUNT));
+
+    // 3. Pillar 4C: Unified single-load `HelixSynchronizer_safepointAction`.
+    assert(atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                memory_order_acquire) == 0U);
+    scalanative_GC_yield(); // 1-load fast path
+
+    // Arm HELIX_SP_ACTION_STRESS via SetStressMode and verify bit sync.
+    HelixVerify_SetStressMode(&helixHeap, HELIX_STRESS_UNIQUE_STACK);
+    assert((atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                 memory_order_acquire) &
+            HELIX_SP_ACTION_STRESS) != 0U);
+    HelixVerify_SetStressMode(&helixHeap, HELIX_STRESS_NONE);
+    assert((atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                 memory_order_acquire) &
+            HELIX_SP_ACTION_STRESS) == 0U);
+
+    // Arm HELIX_SP_ACTION_SATB + bump satbHandshakeEpoch and verify
+    // `scalanative_GC_yield()` self-flushes buffered SATB items cleanly.
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    MutatorThread *self = currentMutatorThread;
+    TestNode *sampleNode = (TestNode *)helixLoadRef(&elems[0]);
+    assert(sampleNode != NULL);
+    self->satb.items[0] = (void *)sampleNode;
+    self->satb.count = 1U;
+    atomic_store_explicit(&self->satbHasPending, 1U, memory_order_seq_cst);
+    uint32_t nextEp = atomic_fetch_add_explicit(&helixHeap.satbHandshakeEpoch,
+                                                1U, memory_order_seq_cst) +
+                      1U;
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_SATB);
+    scalanative_GC_yield();
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_SATB);
+    assert(self->satb.count == 0U);
+    assert(atomic_load_explicit(&self->satbHasPending, memory_order_acquire) ==
+           0U);
+    assert(HelixBarrier_EpochReached(
+        atomic_load_explicit(&self->satbAckEpoch, memory_order_acquire),
+        nextEp));
+    assert(!HelixWorkQueue_IsEmpty(&helixHeap.satbQueue));
+    HelixWorkQueue_Clear(&helixHeap.satbQueue);
+    assert(atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                memory_order_acquire) == 0U);
+    quiesceBgGcEnd();
+
+    // Clean up and verify full conservation via Full STW.
+    atomic_store(&k4ArrRoot, 0);
+    scalanative_GC_remove_roots(&k4ArrRoot, &k4ArrRoot + 1);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixVerify_SetCheckmark(&helixHeap, false);
+    HelixVerify_SetEnabled(&helixHeap, false);
+
+    printf("  [Test 80] PASS (array-prefetch wide/comp OK, pauseRing "
+           "count=%zu wrap-64+MT-seqlock OK, unified yield action=0 OK)\n",
+           countAfterWrap);
+}
