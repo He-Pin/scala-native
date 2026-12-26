@@ -417,6 +417,11 @@ uint64_t HelixMutatorThread_AllocatedBytesExact(const MutatorThread *thread);
 uint64_t HelixMutatorThread_AllocatedBytesRacy(const MutatorThread *thread);
 uint64_t HelixMutatorThreads_TotalAllocatedBytes(void);
 
+// HelixMutator_PollWithoutRefs is scalanative_GC_yield for runtime code that
+// holds no reference in its C frames. It records no entry of its own, so the
+// floor of the entry that managed code called stays in force.
+void HelixMutator_PollWithoutRefs(void);
+
 // Never gate the Managed -> Unmanaged safepoint transition on
 // `currentThreadInfo.isInitialized`: any thread with `currentMutatorThread !=
 // NULL` is already registered in `helixMutatorThreads`, so STW handshakes wait

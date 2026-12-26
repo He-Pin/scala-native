@@ -2133,8 +2133,88 @@ NOINLINE void test_alloc_entry_records_caller(void) {
     }
     printf("PASS\n");
 }
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED)
+typedef struct {
+    MutatorThread *mutator;
+    bool wantFloor;
+    atomic_bool locked;
+    uintptr_t floor;
+    uintptr_t slot;
+} EntryFloorProbe;
+
+// Holds the region lock, so that an allocation of a whole region waits inside
+// its entry, and reads what the collector would see of that thread.
+static void *entryFloorProbeMain(void *arg) {
+    EntryFloorProbe *probe = (EntryFloorProbe *)arg;
+    mutex_lock(&helixHeap.regionLock);
+    atomic_store(&probe->locked, true);
+    uint64_t end = Time_current_nanos() + 10000000000ULL;
+    while ((probe->slot = __atomic_load_n(&probe->mutator->managedEntrySlot,
+                                          __ATOMIC_ACQUIRE)) == 0 &&
+           Time_current_nanos() < end) {
+        thread_yield();
+    }
+    if (!probe->wantFloor)
+        end = Time_current_nanos() + 20000000ULL;
+    while ((probe->floor = __atomic_load_n(&probe->mutator->managedEntryFloor,
+                                           __ATOMIC_ACQUIRE)) == 0 &&
+           Time_current_nanos() < end) {
+        thread_yield();
+    }
+    mutex_unlock(&helixHeap.regionLock);
+    return NULL;
+}
+
+// The allocation entries take no reference, so the scan skips their C frames.
+// The copying entry keeps its source array in one and must not skip them.
+NOINLINE void test_alloc_entry_floor(void) {
+    printf("[Regression] Slow allocations hide their own C frames... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL && self->managedEntrySlot == 0);
+    // Too big for a shared region, so it has to take the lock.
+    size_t big = helixHeap.regionSize * 3;
+    void *src = scalanative_GC_alloc_array(objArrayRtti, 4, sizeof(HelixRef_t));
+    for (int entry = 0; entry < 5; entry++) {
+        EntryFloorProbe probe = {.mutator = self, .wantFloor = entry != 4};
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, entryFloorProbeMain, &probe) == 0);
+        while (!atomic_load(&probe.locked))
+            thread_yield();
+        void *obj = NULL;
+        switch (entry) {
+        case 0:
+            obj = scalanative_GC_alloc_small(emptyObjRtti, big);
+            break;
+        case 1:
+            obj = scalanative_GC_alloc(emptyObjRtti, big);
+            break;
+        case 2:
+            obj = scalanative_GC_alloc_large(emptyObjRtti, big);
+            break;
+        case 3:
+            obj = scalanative_GC_alloc_array(byteArrayRtti, big, 1);
+            break;
+        default:
+            obj = scalanative_GC_helix_copy_of_refs(
+                objArrayRtti, src, 0, 4, big / sizeof(HelixRef_t));
+            break;
+        }
+        pthread_join(thread, NULL);
+        assert(obj != NULL && probe.slot != 0);
+        assert((probe.floor != 0) == probe.wantFloor);
+        assert(probe.floor < probe.slot);
+        assert(self->managedEntryFloor == 0 && self->managedEntrySlot == 0);
+    }
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    printf("PASS\n");
+}
+#else
+void test_alloc_entry_floor(void) {}
+#endif
 #else
 void test_no_refs_entry_floor(void) {}
 void test_alloc_entry_records_caller(void) {}
+void test_alloc_entry_floor(void) {}
 #endif
 #endif

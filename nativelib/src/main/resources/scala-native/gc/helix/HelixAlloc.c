@@ -1039,6 +1039,9 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 }
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    // Managed code runs below this frame from here on.
+    if (currentMutatorThread != NULL)
+        HelixManagedEntry_KeepFrames(currentMutatorThread);
     HelixHeapDump_MaybeDumpOnOom(heap);
     if (!HelixHeap_BeginEmergencyAllocation(heap)) {
         HelixManagedEntry_Abandon(currentMutatorThread);
@@ -1457,15 +1460,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
                     HelixHeap_RequestAsyncGC(heap, false, true);
                 }
             }
-            void *medFast = helix_allocMediumObjectMode(
-                heap, alignedSize, isLeaf, HELIX_RESERVE_NONE);
-            if (LIKELY(medFast != NULL)) {
-                HelixCollector_CheckTriggers(heap);
-                return medFast;
-            }
         }
         uint64_t humEntryFull =
             atomic_load_explicit(&heap->fullGcCount, memory_order_acquire);
+        // Before any memory is claimed: a collection that starts in here has
+        // no way to see a block that only this C frame knows about.
         HelixCollector_CheckTriggers(heap);
         int activeGcStalls = 0;
         int idleStalls = 0;
@@ -2528,12 +2527,14 @@ NOINLINE void *HelixHeap_AllocImmortal(HelixHeap *heap, Rtti *rtti,
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocSmallSlow(Rtti *rtti, size_t alignedSize) {
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     return HelixHeap_AllocSmall(&helixHeap, rtti, alignedSize);
 }
 
 HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
                                                          size_t alignedSize) {
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     if (alignedSize > helixHeap.regionSize / 2) {
         return HelixHeap_AllocLarge(&helixHeap, rtti, alignedSize);
     }
@@ -2543,6 +2544,7 @@ HELIX_ALLOC_SLOW_PATH NOINLINE void *HelixHeap_AllocSlow(Rtti *rtti,
 HELIX_ALLOC_SLOW_PATH NOINLINE void *
 HelixHeap_AllocArraySlow(Rtti *rtti, size_t length, size_t stride) {
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     size_t size;
     if (UNLIKELY(__builtin_mul_overflow(length, stride, &size) ||
                  __builtin_add_overflow(size, (size_t)rtti->size, &size) ||

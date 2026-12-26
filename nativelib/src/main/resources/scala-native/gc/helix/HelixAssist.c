@@ -475,7 +475,7 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
     // Never inflate TTSP: yield immediately if an STW pause is pending.
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_acquire))) {
-        scalanative_GC_yield();
+        HelixMutator_PollWithoutRefs();
         return false;
     }
     // Fast-reject before touching clock or leaky-bucket CAS if all 3 assist
@@ -516,7 +516,7 @@ bool HelixAssist_TryHelpActiveGC(HelixHeap *heap) {
     }
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_acquire))) {
-        scalanative_GC_yield();
+        HelixMutator_PollWithoutRefs();
     }
     return didWork;
 }

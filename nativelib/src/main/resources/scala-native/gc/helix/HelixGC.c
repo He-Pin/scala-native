@@ -134,6 +134,7 @@ HELIX_ALLOC_MAYBE_NOINLINE void *scalanative_GC_alloc_large(Rtti *info,
                                                             size_t size) {
     size = Helix_AlignUp(size, HELIX_ALLOC_ALIGNMENT);
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     return HelixHeap_AllocLarge(&helixHeap, info, size);
 }
 
@@ -147,6 +148,7 @@ scalanative_GC_helix_alloc_immortal(void *info, size_t size) {
         size = HELIX_ALLOC_ALIGNMENT;
     }
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     return HelixHeap_AllocImmortal(&helixHeap, (Rtti *)info, size);
 }
 
@@ -160,6 +162,7 @@ scalanative_GC_helix_alloc_raw_ptr_box(void *info, size_t size) {
         size = HELIX_ALLOC_ALIGNMENT;
     }
     HELIX_MANAGED_ENTRY(currentMutatorThread);
+    HELIX_MANAGED_ENTRY_SET_FLOOR(HELIX_MANAGED_ENTRY_OWNER());
     return HelixHeap_AllocRawPtrBox(&helixHeap, (Rtti *)info, size);
 }
 
@@ -631,6 +634,18 @@ static NOINLINE void helixYieldSlow(MutatorThread *self,
     if (UNLIKELY((actionsNow & HELIX_SP_ACTION_STRESS) != 0U)) {
         HELIX_STRESS_SAFEPOINT(&helixHeap, callerSite);
     }
+}
+
+void HelixMutator_PollWithoutRefs(void) {
+    MutatorThread *self = currentMutatorThread;
+    if (atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                             memory_order_relaxed) == 0U ||
+        self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return;
+    }
+    helixYieldSlow(self, NULL, (uintptr_t)&HelixMutator_PollWithoutRefs);
 }
 
 void scalanative_GC_yield(void) {
