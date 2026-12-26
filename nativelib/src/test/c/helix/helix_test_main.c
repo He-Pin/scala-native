@@ -213,12 +213,14 @@ static const HelixTestEntry kHelixTests[] = {
      test_stream_ttsp_admit_and_zero_cset_guards},
 
     // Statepoint & precise-stack suite (helix-directbc)
+#if UINTPTR_MAX == UINT64_MAX // stack map slots are 8 bytes
     {"statepoint", "test_derived_pointer_pairing_and_zero_pin_relocation",
      test_derived_pointer_pairing_and_zero_pin_relocation},
     {"statepoint", "test_stackmap_register_loc_and_callee_saved_relocation",
      test_stackmap_register_loc_and_callee_saved_relocation},
     {"statepoint", "test_stackmap_fp_indirect_relocation_and_fallback",
      test_stackmap_fp_indirect_relocation_and_fallback},
+#endif
 #if defined(SCALANATIVE_MULTITHREADING_ENABLED)
     {"statepoint", "test_parallel_root_scan_cursor_stealing",
      test_parallel_root_scan_cursor_stealing},

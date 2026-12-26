@@ -261,6 +261,7 @@ NOINLINE void test_stackmap_fp_indirect_relocation_and_fallback(void) {
 #elif defined(__aarch64__) || defined(_M_ARM64)
     const uint16_t fpReg = 29u; // x29
 #else
+    const uint16_t fpReg = 0u;
     printf("  SKIP (unsupported arch)\n");
     return;
 #endif
@@ -487,7 +488,7 @@ NOINLINE void test_vt_stack_roots_swap_and_watermark_disarm(void) {
                           memory_order_release);
     scalanative_helix_on_stack_switch();
     assert(atomic_load_explicit(&self->wmExactFp, memory_order_acquire) == 0);
-#else
+#elif UINTPTR_MAX == UINT64_MAX
     scalanative_helix_on_stack_switch();
 #endif
 

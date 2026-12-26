@@ -5960,6 +5960,7 @@ NOINLINE void test_compressed_references_end_to_end(void) {
     assert(sizeof(HelixRef_t) == 4U);
 #endif
 
+#if UINTPTR_MAX == UINT64_MAX
     // runtimeClassPool must sit inside the compressed static span so runtime-
     // allocated array classes encode/decode as static refs (not heap, not
     // off-heap radix table).
@@ -5986,6 +5987,7 @@ NOINLINE void test_compressed_references_end_to_end(void) {
                                     memory_order_acquire) ==
                offheapCountBefore);
     }
+#endif
 
     // Concurrent off-heap interning + deduplication + lock-free decode.
     const size_t nOffheap = 64;
