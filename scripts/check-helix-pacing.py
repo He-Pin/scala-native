@@ -48,16 +48,31 @@ Three verification gates:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import io
+import multiprocessing
 import os
 import platform
+import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if not __debug__:
+    print(
+        "ERROR: check-helix-pacing.py requires Python assertions enabled "
+        "(__debug__ == True; do not pass -O or PYTHONOPTIMIZE).",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 # Unconditionally pin Hypothesis storage strictly inside target/Debug/ (never pollute repo root).
 os.environ["HYPOTHESIS_STORAGE_DIRECTORY"] = os.path.join(
     REPO_ROOT, "target", "Debug", "formal-runs", "hypothesis"
@@ -261,29 +276,41 @@ def _load_helix_policy_lib() -> Tuple[ctypes.CDLL, str]:
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
         if not cc:
             raise RuntimeError("C compiler (clang/cc) not found to build libhelix_policy")
-        tmp_path = os.path.join(out_dir, f"libhelix_policy.{os.getpid()}.{ext}")
-        cmd = [
-            cc,
-            "-O2",
-            "-std=gnu11",
-            "-shared",
-            "-fPIC",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wno-unused-parameter",
-            "-DSCALANATIVE_GC_HELIX",
-            "-DSCALANATIVE_MULTITHREADING_ENABLED",
-            f"-I{helix_dir}",
-            f"-I{nativelib_res}",
-            f"-I{os.path.join(nativelib_res, 'gc')}",
-            os.path.join(helix_dir, "HelixPolicy.c"),
-            os.path.join(helix_dir, "HelixGrouping.c"),
-            "-o",
-            tmp_path,
-        ]
-        subprocess.run(cmd, check=True)
-        os.replace(tmp_path, lib_path)
+        tmp_path = ""
+        try:
+            tmp_fd, tmp_path = tempfile.mkstemp(
+                prefix="libhelix_policy.", suffix=f".{ext}", dir=out_dir
+            )
+            os.close(tmp_fd)
+            cmd = [
+                cc,
+                "-O2",
+                "-std=gnu11",
+                "-shared",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-parameter",
+                "-DSCALANATIVE_GC_HELIX",
+                "-DSCALANATIVE_MULTITHREADING_ENABLED",
+                f"-I{helix_dir}",
+                f"-I{nativelib_res}",
+                f"-I{os.path.join(nativelib_res, 'gc')}",
+                os.path.join(helix_dir, "HelixPolicy.c"),
+                os.path.join(helix_dir, "HelixGrouping.c"),
+                "-o",
+                tmp_path,
+            ]
+            subprocess.run(cmd, check=True, env={**os.environ, "TMPDIR": out_dir})
+            os.replace(tmp_path, lib_path)
+        except BaseException:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     lib = ctypes.CDLL(lib_path)
     lib.HelixPolicy_MinFreeReserveForCommitted.argtypes = [
@@ -2686,7 +2713,7 @@ class HelixPacingStateMachine(RuleBasedStateMachine):
         )
 
 
-def run_gate_c_hypothesis(quick: bool) -> None:
+def run_gate_c_only(quick: bool) -> None:
     for k in GATE_C_COVERAGE:
         GATE_C_COVERAGE[k] = 0
     max_examples = 80 if quick else 150
@@ -2706,6 +2733,9 @@ def run_gate_c_hypothesis(quick: bool) -> None:
             suppress_health_check=[HealthCheck.too_slow],
             verbosity=Verbosity.quiet,
         ),
+    )
+    assert GATE_C_COVERAGE["traces"] >= max_examples, (
+        f"Gate C vacuous: executed traces={GATE_C_COVERAGE['traces']} < {max_examples}"
     )
     # Non-vacuity coverage assertions: ensure Gate C actually exercised every
     # major subsystem instead of silently skipping them!
@@ -2728,7 +2758,7 @@ def run_gate_c_hypothesis(quick: bool) -> None:
         f"Gate C vacuous: tenuring_climb_traces={GATE_C_COVERAGE['tenuring_climb_traces']} < 5"
     )
     print(
-        f"  [Gate C PASS] Zero counterexamples across {max_examples} traces "
+        f"  [Gate C PASS] Zero counterexamples across {GATE_C_COVERAGE['traces']} traces "
         f"(oldGCTraces={GATE_C_COVERAGE['old_gc_traces']}, "
         f"hysteresisChecks={GATE_C_COVERAGE['hysteresis_floor_checks']}, "
         f"fixedCapTraces={GATE_C_COVERAGE['fixed_cap_traces']}, "
@@ -2737,6 +2767,8 @@ def run_gate_c_hypothesis(quick: bool) -> None:
         f"tenuringClimbTraces={GATE_C_COVERAGE['tenuring_climb_traces']})."
     )
 
+
+def run_gate_c2_climber_properties(quick: bool) -> None:
     # Gate C2: Hypothesis Property Tests for compiled C `HelixWindowClimber`
     # (bounds, determinism, anchor-rollback invariant, target-clamp monotonicity,
     # and phase-transition non-oscillation across 5% -> 75% -> 10% survival).
@@ -2903,9 +2935,13 @@ def run_gate_c_hypothesis(quick: bool) -> None:
             _POLICY_LIB.HelixPolicy_ApplyClimberYoungTarget(base1, min_y, max_y, 0)
         )
         assert r1 <= max_y
+        assert r2 <= max_y
+        assert rb <= max_y
         assert r0 <= max_y
         if min_y <= max_y:
             assert min_y <= r1 <= max_y
+            assert min_y <= r2 <= max_y
+            assert min_y <= rb <= max_y
             assert min_y <= r0 <= max_y
             if base1 < min_y:
                 assert r0 == min_y
@@ -2915,6 +2951,8 @@ def run_gate_c_hypothesis(quick: bool) -> None:
                 assert r0 == base1
         else:
             assert r1 == max_y
+            assert r2 == max_y
+            assert rb == max_y
             assert r0 == max_y
         if off1 <= off2:
             assert r1 <= r2
@@ -3002,11 +3040,17 @@ def run_gate_c_hypothesis(quick: bool) -> None:
     ) -> None:
         c = _HelixWindowClimberC()
         _POLICY_LIB.HelixPolicy_ClimberInit(ctypes.byref(c))
+        settled_anchors: List[int] = []
         for step in range(100):
             m = base_metric if (step % 2 == 0) else (base_metric + jitter_pm)
             _POLICY_LIB.HelixPolicy_ClimberObserve(ctypes.byref(c), m, m, m)
+            if step >= 6:
+                settled_anchors.append(int(c.anchorOffsetPermille))
         assert abs(c.anchorOffsetPermille) <= HELIX_CLIMBER_INIT_STEP_PERMILLE, (
             f"Flat sub-deadband noise drifted anchor over 100 steps: {c.anchorOffsetPermille}"
+        )
+        assert len(set(settled_anchors)) == 1, (
+            f"Flat sub-deadband noise ratcheted anchor after warmup: {settled_anchors[:12]}..{settled_anchors[-6:]}"
         )
 
     prop_climber_bounds_determinism_and_rollback()
@@ -3029,24 +3073,279 @@ def run_gate_c_hypothesis(quick: bool) -> None:
     )
 
 
+def run_gate_c_hypothesis(quick: bool) -> None:
+    run_gate_c_only(quick)
+    run_gate_c2_climber_properties(quick)
+
+
+def _run_worker_to_files(kind: str, quick: bool, out_path: str, err_path: str) -> None:
+    if hasattr(os, "setsid"):
+        try:
+            os.setsid()
+        except OSError:
+            pass
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            if kind == "A":
+                run_gate_a_self_test()
+            elif kind == "B":
+                run_gate_b_scenarios()
+            elif kind == "C":
+                run_gate_c_only(quick)
+            elif kind == "C2":
+                run_gate_c2_climber_properties(quick)
+            else:
+                raise RuntimeError(f"Unknown gate kind: {kind}")
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(buf.getvalue())
+    except BaseException:
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(buf.getvalue())
+        with open(err_path, "w", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
+        os._exit(1)
+
+
+def _terminate_worker_group(proc: multiprocessing.Process) -> None:
+    pid = proc.pid
+    if pid is None or not proc.is_alive():
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    proc.join(timeout=1.5)
+    if proc.is_alive():
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(pid, sigkill)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        proc.join(timeout=1.5)
+
+
+def _parse_positive_jobs(raw: str, source: str) -> int:
+    if not re.fullmatch(r"0*[1-9][0-9]{0,2}", raw) or len(raw) > 9:
+        raise ValueError(
+            f"{source} must be an integer in 1..256 (strict digits), got {raw!r}"
+        )
+    val = int(raw, 10)
+    if val < 1 or val > 256:
+        raise ValueError(f"{source} must be in 1..256, got {raw!r}")
+    return val
+
+
+def _detect_effective_cpus() -> int:
+    cpus = os.cpu_count() or 4
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            aff = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+            if aff >= 1:
+                cpus = min(cpus, aff)
+        except OSError:
+            pass
+    if os.path.exists("/sys/fs/cgroup/cpu.max"):
+        try:
+            with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as f:
+                parts = f.read().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota = int(parts[0], 10)
+                period = int(parts[1], 10)
+                if quota > 0 and period > 0:
+                    cpus = min(cpus, max(1, (quota + period - 1) // period))
+        except (OSError, ValueError):
+            pass
+    elif os.path.exists("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") and os.path.exists(
+        "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+    ):
+        try:
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as fq:
+                quota = int(fq.read().strip(), 10)
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8") as fp:
+                period = int(fp.read().strip(), 10)
+            if quota > 0 and period > 0:
+                cpus = min(cpus, max(1, (quota + period - 1) // period))
+        except (OSError, ValueError):
+            pass
+    return max(1, cpus)
+
+
 def main() -> int:
+    def _handle_sigterm(signum, _frame) -> None:
+        raise SystemExit(128 + int(signum))
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     quick = False
-    for arg in sys.argv[1:]:
+    jobs: Optional[int] = None
+    cli_jobs_seen = False
+
+    argv = sys.argv[1:]
+    if "-h" in argv or "--help" in argv:
+        print(
+            "Usage: scripts/check-helix-pacing.py [--quick] [--jobs N]\n"
+            "Environment: PACING_JOBS=1..256 (default: min(effective_cpus, 4); capped to 4 parallel gates)"
+        )
+        return 0
+
+    env_jobs = os.environ.get("PACING_JOBS")
+    if env_jobs is not None:
+        try:
+            jobs = _parse_positive_jobs(env_jobs, "PACING_JOBS")
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
         if arg == "--quick":
             quick = True
-        elif arg in ("-h", "--help"):
-            print("Usage: scripts/check-helix-pacing.py [--quick]")
-            return 0
+        elif arg == "--jobs":
+            if cli_jobs_seen:
+                print("ERROR: duplicate --jobs argument", file=sys.stderr)
+                return 2
+            if idx + 1 >= len(argv):
+                print("ERROR: --jobs requires a positive integer argument", file=sys.stderr)
+                return 2
+            idx += 1
+            cli_jobs_seen = True
+            try:
+                jobs = _parse_positive_jobs(argv[idx], "--jobs")
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+        elif arg.startswith("--jobs="):
+            if cli_jobs_seen:
+                print("ERROR: duplicate --jobs argument", file=sys.stderr)
+                return 2
+            cli_jobs_seen = True
+            try:
+                jobs = _parse_positive_jobs(arg.split("=", 1)[1], "--jobs")
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
         else:
             print(f"ERROR: unknown argument: {arg}", file=sys.stderr)
             return 2
+        idx += 1
+
+    if jobs is None:
+        jobs = max(1, min(_detect_effective_cpus(), 4))
+
     print(
         f"=== [Zero-Drift C Backend] Loaded compiled HelixPolicy.c + HelixGrouping.c "
-        f"({os.path.relpath(_POLICY_LIB_PATH, REPO_ROOT)}) ==="
+        f"({os.path.relpath(_POLICY_LIB_PATH, REPO_ROOT)}, jobs={jobs}) ==="
     )
-    run_gate_a_self_test()
-    run_gate_b_scenarios()
-    run_gate_c_hypothesis(quick=quick)
+    sys.stdout.flush()
+    if jobs <= 1:
+        run_gate_a_self_test()
+        run_gate_b_scenarios()
+        run_gate_c_hypothesis(quick=quick)
+    else:
+        # Execute the 4 independent deterministic gates concurrently without
+        # splitting Gate C's derandomized RuleBasedStateMachine trajectory
+        # (HelixPolicy.c + HelixGrouping.c have zero mutable globals, and both
+        # Hypothesis suites run with derandomize=True, database=None), so
+        # --jobs=1 and --jobs=N verify the exact bit-identical trace corpus.
+        max_w = min(jobs, 4)
+        run_base = os.path.join(REPO_ROOT, "target", "Debug", "formal-runs", "policy")
+        os.makedirs(run_base, exist_ok=True)
+        run_tmp = tempfile.mkdtemp(prefix="pacing_run.", dir=run_base)
+        # Launch LPT-ordered (C, C2, B, A), replay in canonical order (A, B, C, C2).
+        launch_order = ["C", "C2", "B", "A"]
+        canonical_order = ["A", "B", "C", "C2"]
+        out_files = {k: os.path.join(run_tmp, f"{k}.out") for k in canonical_order}
+        err_files = {k: os.path.join(run_tmp, f"{k}.err") for k in canonical_order}
+        procs: Dict[str, multiprocessing.Process] = {}
+        active: List[str] = []
+        pending = list(launch_order)
+        failed_kind: Optional[str] = None
+        try:
+            while pending or active:
+                while pending and len(active) < max_w:
+                    k = pending.pop(0)
+                    p = multiprocessing.Process(
+                        target=_run_worker_to_files,
+                        args=(k, quick, out_files[k], err_files[k]),
+                    )
+                    p.start()
+                    procs[k] = p
+                    active.append(k)
+                still_active: List[str] = []
+                progressed = False
+                for k in active:
+                    p = procs[k]
+                    ec = p.exitcode
+                    if ec is None:
+                        still_active.append(k)
+                    else:
+                        p.join()
+                        progressed = True
+                        if ec != 0 and failed_kind is None:
+                            failed_kind = k
+                active = still_active
+                if failed_kind is not None:
+                    break
+                if not progressed and (pending or active):
+                    time.sleep(0.025)
+
+            if failed_kind is not None:
+                for k in active:
+                    _terminate_worker_group(procs[k])
+                for k in canonical_order:
+                    if os.path.exists(out_files[k]):
+                        with open(out_files[k], "r", encoding="utf-8") as f:
+                            txt = f.read()
+                        if txt:
+                            sys.stderr.write(txt)
+                    if os.path.exists(err_files[k]):
+                        with open(err_files[k], "r", encoding="utf-8") as f:
+                            err_txt = f.read()
+                        if err_txt:
+                            sys.stderr.write(err_txt)
+                sys.stderr.flush()
+                return 1
+
+            try:
+                for k in canonical_order:
+                    with open(out_files[k], "r", encoding="utf-8") as f:
+                        sys.stdout.write(f.read())
+                sys.stdout.flush()
+            except BrokenPipeError:
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, sys.stdout.fileno())
+                os.close(devnull)
+                return 141
+        except BaseException:
+            for p in procs.values():
+                _terminate_worker_group(p)
+            raise
+        finally:
+            for p in procs.values():
+                if p.is_alive():
+                    _terminate_worker_group(p)
+            shutil.rmtree(run_tmp, ignore_errors=True)
+
     print("\nALL HELIX GC LAYER-5 PACING & GROUPING DES/HYPOTHESIS GATES PASSED.")
     return 0
 

@@ -1,47 +1,119 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset RUN_DIR
+
 MODE="full"
-APALACHE_LENGTH="${APALACHE_LENGTH:-16}"
-WORKSPAN_LENGTH="${WORKSPAN_LENGTH:-16}"
+CLI_MODE_SET=""
+APALACHE_LENGTH_ENV_SET=0
+WORKSPAN_LENGTH_ENV_SET=0
+if [[ "${APALACHE_LENGTH+x}" == "x" ]]; then
+  APALACHE_LENGTH_ENV_SET=1
+else
+  APALACHE_LENGTH="16"
+fi
+if [[ "${WORKSPAN_LENGTH+x}" == "x" ]]; then
+  WORKSPAN_LENGTH_ENV_SET=1
+else
+  WORKSPAN_LENGTH="16"
+fi
+CLI_JOBS=""
+CLI_JOBS_SET=0
+CLI_SERIAL_SET=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --quick)
+      if [[ -n "$CLI_MODE_SET" && "$CLI_MODE_SET" != "quick" ]]; then
+        echo "ERROR: --quick cannot be combined with --${CLI_MODE_SET}." >&2
+        exit 2
+      fi
+      CLI_MODE_SET="quick"
       MODE="quick"
-      APALACHE_LENGTH="${APALACHE_LENGTH_QUICK:-10}"
-      WORKSPAN_LENGTH="${WORKSPAN_LENGTH_QUICK:-10}"
+      if [[ "$APALACHE_LENGTH_ENV_SET" -eq 0 ]]; then
+        APALACHE_LENGTH="${APALACHE_LENGTH_QUICK:-10}"
+      fi
+      if [[ "$WORKSPAN_LENGTH_ENV_SET" -eq 0 ]]; then
+        WORKSPAN_LENGTH="${WORKSPAN_LENGTH_QUICK:-10}"
+      fi
       shift
       ;;
     --lean-only)
+      if [[ -n "$CLI_MODE_SET" && "$CLI_MODE_SET" != "lean-only" ]]; then
+        echo "ERROR: --lean-only cannot be combined with --${CLI_MODE_SET}." >&2
+        exit 2
+      fi
+      CLI_MODE_SET="lean-only"
       MODE="lean-only"
+      shift
+      ;;
+    --serial)
+      if [[ "$CLI_JOBS_SET" -eq 1 ]]; then
+        echo "ERROR: --serial cannot be combined with --jobs." >&2
+        exit 2
+      fi
+      CLI_SERIAL_SET=1
+      shift
+      ;;
+    --jobs)
+      if [[ "$CLI_SERIAL_SET" -eq 1 ]]; then
+        echo "ERROR: --jobs cannot be combined with --serial." >&2
+        exit 2
+      fi
+      if [[ "$CLI_JOBS_SET" -eq 1 ]]; then
+        echo "ERROR: duplicate --jobs argument." >&2
+        exit 2
+      fi
+      if [[ $# -lt 2 || "$2" == -* ]]; then
+        echo "ERROR: --jobs requires a positive integer argument." >&2
+        exit 2
+      fi
+      CLI_JOBS_SET=1
+      CLI_JOBS="$2"
+      shift 2
+      ;;
+    --jobs=*)
+      if [[ "$CLI_SERIAL_SET" -eq 1 ]]; then
+        echo "ERROR: --jobs cannot be combined with --serial." >&2
+        exit 2
+      fi
+      if [[ "$CLI_JOBS_SET" -eq 1 ]]; then
+        echo "ERROR: duplicate --jobs argument." >&2
+        exit 2
+      fi
+      CLI_JOBS_SET=1
+      CLI_JOBS="${1#--jobs=}"
       shift
       ;;
     -h|--help)
       cat <<'USAGE'
-Usage: scripts/check-helix-formal.sh [--quick | --lean-only]
+Usage: scripts/check-helix-formal.sh [--quick | --lean-only] [--jobs N | --serial]
 
-Verifies Helix GC's 6-layer formal safety & quantitative verification gates:
+Verifies Helix GC's 7-layer formal safety, quantitative & zero-drift verification gates:
   1. Lean 4.19.0 unbounded inductive safety proofs (HelixConcurrentGC.lean, HelixPinRescue.lean, HelixDeltaDemotion.lean, zero sorry)
   2. Lean 4.19.0 unbounded Brent Work-Span & Two-Gear proof (HelixWorkSpan.lean, zero sorry)
-  3. Z3 SMT adversarial topology counterexample search & 5-topology simulator (check-helix-workspan.py)
+  3. Z3 SMT adversarial topology counterexample search & 6-topology simulator (check-helix-workspan.py)
   4. Layer 5 multi-cycle Pacing & Grouping DES + Hypothesis phase-transition fuzzer (check-helix-pacing.py)
   4b. Layer 4 Microarchitectural Roofline / Cache-Line ABI & Hot-Path SIMD/MCA gates (check-helix-roofline.py, check-helix-mca.sh)
-  4c. Layer 6 GenMC RC11/ARMv8 DPOR weak-memory verification on lock-free C11 microkernels (check-helix-genmc.sh)
-  4d. Zero-Drift Direct-C & Mixed-Size Gates (check-helix-thread-safety.sh, check-helix-cbmc.sh, check-helix-herd7.sh, check-helix-libfuzzer.sh)
-  5. Apalache 0.63.0 Snowcat typecheck + symbolic model check:
+  4c. Layer 6 GenMC RC11/ARMv8 DPOR weak-memory verification on 24 lock-free C11 microkernels (check-helix-genmc.sh)
+  4d. Layer 7 Zero-Drift Direct-C & Mixed-Size Gates (check-helix-thread-safety.sh, check-helix-cbmc.sh, check-helix-herd7.sh, check-helix-libfuzzer.sh)
+  5. Apalache 0.63.0 Snowcat typecheck + symbolic model check + randomized deep simulation:
      - HelixConcurrentGC.tla (qualitative concurrency safety)
      - HelixWorkSpan.tla (quantitative Min-Time-Advance virtual-clock makespan skew)
      - HelixPinRescue.tla (pin-aware Full STW sweep, recycled gaps & anti-thrashing)
      - HelixDeltaDemotion.tla (Phase 4 double-buffered delta-to-RSet demotion & 3-state cards)
 
 Environment overrides:
-  LEAN_BIN           Path to Lean 4 binary
-  APALACHE_BIN       Path to apalache-mc binary
-  APALACHE_LENGTH    Bounded model-check trace length for safety spec (default: 16, --quick: 10)
-  WORKSPAN_LENGTH    Bounded model-check trace length for Work-Span spec (default: 16, --quick: 10)
-  REQUIRE_ALL_FORMAL Set to 1 to fail-closed if ANY optional Layer-6/7 verifier
-                     (GenMC, Clang TSA, CBMC, herd7, libFuzzer) is missing
+  LEAN_BIN                Path to Lean 4 binary
+  APALACHE_BIN            Path to apalache-mc binary
+  APALACHE_LENGTH         Bounded model-check trace length for safety spec (default: 16, --quick: 10)
+  WORKSPAN_LENGTH         Bounded model-check trace length for Work-Span spec (default: 16, --quick: 10)
+  FORMAL_JOBS             Max parallel CPU weight budget across formal DAG (1..256; default: P/E-core & RAM-bounded budget)
+  FORMAL_SERIAL           Set to 1 to force sequential stage execution (same as --serial / FORMAL_JOBS=1)
+  APALACHE_JOBS           Max concurrent Apalache JVM processes when FORMAL_JOBS > 1 (1..256, clamped to RAM & FORMAL_JOBS)
+  HELIX_APALACHE_JVM_ARGS JVM flags for Apalache (default: '-Xmx2048m -XX:ActiveProcessorCount=2')
+  REQUIRE_ALL_FORMAL      Set to 1 to fail-closed if ANY optional Layer-6/7 verifier
+                          (GenMC, Clang TSA, CBMC, herd7, libFuzzer) is missing
 USAGE
       exit 0
       ;;
@@ -51,6 +123,95 @@ USAGE
       ;;
   esac
 done
+
+validate_jobs_int() {
+  local label="$1"
+  local raw="$2"
+  case "$raw" in
+    ''|*[!0-9]*|??????????*)
+      echo "ERROR: ${label} must be an integer in 1..256, got '${raw}'." >&2
+      exit 2
+      ;;
+  esac
+  local parsed=$((10#$raw))
+  if [[ "$parsed" -lt 1 || "$parsed" -gt 256 ]]; then
+    echo "ERROR: ${label} must be in 1..256, got '${raw}'." >&2
+    exit 2
+  fi
+  echo "$parsed"
+}
+
+detect_effective_cpus() {
+  local host_cpu
+  host_cpu="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+  case "$host_cpu" in ''|*[!0-9]*|??????????*) host_cpu=4 ;; esac
+  host_cpu=$((10#$host_cpu))
+  [[ "$host_cpu" -lt 1 ]] && host_cpu=1
+  local cg_cpu=0
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    local q="" p=""
+    read -r q p < /sys/fs/cgroup/cpu.max 2>/dev/null || true
+    if [[ "${q:-max}" != "max" ]]; then
+      case "$q" in
+        ''|*[!0-9]*|??????????*) ;;
+        *)
+          case "$p" in
+            ''|*[!0-9]*|??????????*) ;;
+            *)
+              if [[ "$((10#$q))" -gt 0 && "$((10#$p))" -gt 0 ]]; then
+                cg_cpu=$(( (10#$q + 10#$p - 1) / 10#$p ))
+              fi
+              ;;
+          esac
+          ;;
+      esac
+    fi
+  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
+    local q1="" p1=""
+    q1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)"
+    p1="$(tr -d '[:space:]' < /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)"
+    case "$q1" in
+      ''|-*|*[!0-9]*|??????????*) ;;
+      *)
+        case "$p1" in
+          ''|*[!0-9]*|??????????*) ;;
+          *)
+            if [[ "$((10#$q1))" -gt 0 && "$((10#$p1))" -gt 0 ]]; then
+              cg_cpu=$(( (10#$q1 + 10#$p1 - 1) / 10#$p1 ))
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
+  if [[ "$cg_cpu" -ge 1 && "$cg_cpu" -lt "$host_cpu" ]]; then
+    host_cpu="$cg_cpu"
+  fi
+  echo "$host_cpu"
+}
+
+detect_effective_mem_gib() {
+  local mem_b
+  mem_b="$(sysctl -n hw.memsize 2>/dev/null || awk '/MemTotal:/ {print $2 * 1024}' /proc/meminfo 2>/dev/null || echo 17179869184)"
+  case "$mem_b" in ''|*[!0-9]*) mem_b=17179869184 ;; esac
+  local cg_f cg_v
+  for cg_f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    if [[ -r "$cg_f" ]]; then
+      cg_v="$(tr -d '[:space:]' < "$cg_f" 2>/dev/null || true)"
+      case "$cg_v" in
+        ''|max|*[!0-9]*|???????????????????*) ;;
+        *)
+          if [[ "$cg_v" -gt 0 && "$cg_v" -lt "$mem_b" ]]; then
+            mem_b="$cg_v"
+          fi
+          ;;
+      esac
+    fi
+  done
+  local gib=$(( mem_b / (1024 * 1024 * 1024) ))
+  [[ "$gib" -lt 1 ]] && gib=1
+  echo "$gib"
+}
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FORMAL_DIR="$ROOT/nativelib/src/test/formal/helix"
@@ -76,6 +237,62 @@ CBMC_SH_GATE="$ROOT/scripts/check-helix-cbmc.sh"
 HERD7_SH_GATE="$ROOT/scripts/check-helix-herd7.sh"
 LIBFUZZER_SH_GATE="$ROOT/scripts/check-helix-libfuzzer.sh"
 
+NCPU="$(detect_effective_cpus)"
+PCORES="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo "$NCPU")"
+case "$PCORES" in ''|*[!0-9]*) PCORES="$NCPU" ;; esac
+[[ "$PCORES" -gt "$NCPU" ]] && PCORES="$NCPU"
+[[ "$PCORES" -lt 1 ]] && PCORES=1
+MEM_GIB="$(detect_effective_mem_gib)"
+
+FORMAL_SERIAL="${FORMAL_SERIAL:-0}"
+case "$FORMAL_SERIAL" in
+  0|1) ;;
+  *) echo "ERROR: FORMAL_SERIAL must be 0 or 1, got '$FORMAL_SERIAL'." >&2; exit 2 ;;
+esac
+if [[ "$CLI_JOBS_SET" -eq 1 && "$FORMAL_SERIAL" == "1" ]]; then
+  echo "ERROR: FORMAL_SERIAL=1 cannot be combined with --jobs." >&2
+  exit 2
+fi
+
+if [[ "$CLI_JOBS_SET" -eq 1 ]]; then
+  MAX_FORMAL_JOBS="$(validate_jobs_int "--jobs" "$CLI_JOBS")"
+elif [[ "$CLI_SERIAL_SET" -eq 1 || "$FORMAL_SERIAL" == "1" ]]; then
+  MAX_FORMAL_JOBS=1
+elif [[ "${FORMAL_JOBS+x}" == "x" ]]; then
+  MAX_FORMAL_JOBS="$(validate_jobs_int "FORMAL_JOBS" "$FORMAL_JOBS")"
+else
+  # Default budget balances heterogeneous P/E cores and physical/cgroup RAM so
+  # concurrent JVM/SMT/SAT verifiers do not trigger OS memory compression.
+  if [[ "$MEM_GIB" -le 3 || "$NCPU" -le 1 ]]; then
+    DEFAULT_BUDGET=1
+  else
+    DEFAULT_BUDGET=$(( (NCPU + PCORES + 2) / 2 ))
+    [[ "$NCPU" -ge 8 && "$MEM_GIB" -ge 16 && "$DEFAULT_BUDGET" -lt 8 ]] && DEFAULT_BUDGET=8
+    MEM_BUDGET=$(( MEM_GIB / 2 ))
+    [[ "$MEM_BUDGET" -lt 1 ]] && MEM_BUDGET=1
+    [[ "$DEFAULT_BUDGET" -gt "$MEM_BUDGET" ]] && DEFAULT_BUDGET="$MEM_BUDGET"
+    [[ "$DEFAULT_BUDGET" -gt "$NCPU" ]] && DEFAULT_BUDGET="$NCPU"
+    [[ "$DEFAULT_BUDGET" -lt 1 ]] && DEFAULT_BUDGET=1
+  fi
+  MAX_FORMAL_JOBS="$DEFAULT_BUDGET"
+fi
+
+for _len_name in APALACHE_LENGTH WORKSPAN_LENGTH; do
+  _len_val="${!_len_name}"
+  case "$_len_val" in
+    ''|*[!0-9]*|??????????*)
+      echo "ERROR: ${_len_name} must be an integer in 4..4096, got '$_len_val'." >&2
+      exit 2
+      ;;
+  esac
+  _len_parsed=$((10#$_len_val))
+  if [[ "$_len_parsed" -lt 4 || "$_len_parsed" -gt 4096 ]]; then
+    echo "ERROR: ${_len_name} must be in 4..4096 (non-vacuous depth floor >= 4), got '$_len_val'." >&2
+    exit 2
+  fi
+  printf -v "$_len_name" '%d' "$_len_parsed"
+done
+
 # Fail-closed formal mode: setting REQUIRE_ALL_FORMAL=1 prevents silent skips
 # across ALL Layer-6/7 external verifiers (GenMC, Clang TSA, CBMC, herd7,
 # libFuzzer) and auto-adds opam's bin directory for herd7 when installed.
@@ -84,129 +301,409 @@ case "$REQUIRE_ALL_FORMAL" in
   0|1) ;;
   *) echo "ERROR: REQUIRE_ALL_FORMAL must be 0 or 1, got '$REQUIRE_ALL_FORMAL'." >&2; exit 2 ;;
 esac
+REQUIRE_TSA="${REQUIRE_TSA:-0}"
+case "$REQUIRE_TSA" in
+  0|1) ;;
+  *) echo "ERROR: REQUIRE_TSA must be 0 or 1, got '$REQUIRE_TSA'." >&2; exit 2 ;;
+esac
 if [[ -d "$HOME/.opam/default/bin" ]]; then
   export PATH="$PATH:$HOME/.opam/default/bin"
 fi
 if [[ "$REQUIRE_ALL_FORMAL" == "1" ]]; then
   export REQUIRE_GENMC=1
+  export REQUIRE_TSA=1
   export REQUIRE_CBMC=1
   export REQUIRE_HERD7=1
   export REQUIRE_LIBFUZZER=1
 fi
 
+# Validate any explicit sub-runner job overrides upfront before launching work.
+if [[ "${APALACHE_JOBS+x}" == "x" ]]; then
+  PARSED_AP_JOBS="$(validate_jobs_int "APALACHE_JOBS" "$APALACHE_JOBS")"
+fi
+if [[ "${CBMC_JOBS+x}" == "x" ]]; then
+  PARSED_CBMC_JOBS="$(validate_jobs_int "CBMC_JOBS" "$CBMC_JOBS")"
+fi
+if [[ "${CBMC_HEAVY_JOBS+x}" == "x" ]]; then
+  PARSED_CBMC_HEAVY="$(validate_jobs_int "CBMC_HEAVY_JOBS" "$CBMC_HEAVY_JOBS")"
+fi
+if [[ "${GENMC_JOBS+x}" == "x" ]]; then
+  PARSED_GENMC_JOBS="$(validate_jobs_int "GENMC_JOBS" "$GENMC_JOBS")"
+fi
+if [[ "${PACING_JOBS+x}" == "x" ]]; then
+  PARSED_PACING_JOBS="$(validate_jobs_int "PACING_JOBS" "$PACING_JOBS")"
+fi
+if [[ "${HERD7_JOBS+x}" == "x" ]]; then
+  PARSED_HERD7_JOBS="$(validate_jobs_int "HERD7_JOBS" "$HERD7_JOBS")"
+fi
+if [[ "${HELIX_TSA_JOBS+x}" == "x" ]]; then
+  PARSED_TSA_JOBS="$(validate_jobs_int "HELIX_TSA_JOBS" "$HELIX_TSA_JOBS")"
+fi
+
 # --- Locate Lean 4.19.0 ---
-if [[ -z "${LEAN_BIN:-}" ]]; then
+if [[ "${LEAN_BIN+x}" == "x" ]]; then
+  if [[ -z "$LEAN_BIN" || ! -f "$LEAN_BIN" || ! -x "$LEAN_BIN" ]]; then
+    echo "ERROR: LEAN_BIN is not an executable file: '${LEAN_BIN}'." >&2
+    exit 2
+  fi
+else
   for candidate in \
     "$ROOT"/target/Debug/formal-tools/lean-extract/lean-4.19.0-*/bin/lean \
     "$(command -v lean 2>/dev/null || true)"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
+    if [[ -n "$candidate" && -f "$candidate" && -x "$candidate" ]]; then
       LEAN_BIN="$candidate"
       break
     fi
   done
 fi
 
-if [[ -z "${LEAN_BIN:-}" || ! -x "$LEAN_BIN" ]]; then
+if [[ -z "${LEAN_BIN:-}" || ! -f "$LEAN_BIN" || ! -x "$LEAN_BIN" ]]; then
   echo "ERROR: Lean 4 binary not found. Set LEAN_BIN or install Lean 4.19.0 under target/Debug/formal-tools/." >&2
   exit 1
 fi
-
-echo "=== [1/5] Lean 4 Unbounded Safety Proof (HelixConcurrentGC.lean) ==="
-"$LEAN_BIN" --version
-"$LEAN_BIN" "$LEAN_SPEC"
-
-# Kernel axiom audit: reject sorryAx or any custom/unsound axiom
-AXIOM_OUT="$(
-  cat "$LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
-#print axioms HelixConcurrentGC.evacActive_bitmask_abi
-#print axioms HelixConcurrentGC.evacActive_clear_young_preserves_old
-#print axioms HelixConcurrentGC.evacActive_clear_old_preserves_young
-#print axioms HelixConcurrentGC.cyclePin_clear_young_preserves_old
-#print axioms HelixConcurrentGC.cyclePin_clear_old_preserves_young
-#print axioms HelixConcurrentGC.reachable_safe
-#print axioms HelixConcurrentGC.preemptive_ygc_mid_phase4_reachable
-EOF
-)"
-echo "$AXIOM_OUT"
-if echo "$AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
-  echo "ERROR: Unexpected or unsound axiom detected in HelixConcurrentGC.lean!" >&2
+LEAN_VER_OUT="$("$LEAN_BIN" --version 2>&1 || true)"
+if ! grep -qE 'Lean \(version 4\.' <<<"$LEAN_VER_OUT"; then
+  echo "ERROR: Expected Lean 4 binary at '$LEAN_BIN', got: $LEAN_VER_OUT" >&2
   exit 1
 fi
-echo "Lean 4 safety proof PASSED (zero sorry, constructive Core/Std axioms only)."
 
-echo "=== [2/5] Lean 4 Unbounded Work-Span Brent Proof (HelixWorkSpan.lean) ==="
-"$LEAN_BIN" "$WS_LEAN_SPEC"
+FORMAL_RUN_DIR=""
+ACTIVE_PIDS=()
+TREE_PIDS=()
+CLEANUP_TREE_PIDS=()
+CLEANUP_DONE=0
 
-WS_AXIOM_OUT="$(
-  cat "$WS_LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
-#print axioms HelixWorkSpan.brent_makespan_bound
-#print axioms HelixWorkSpan.over_decomposition_efficiency
-#print axioms HelixWorkSpan.twoGear_span_bounded
-#print axioms HelixWorkSpan.twoGear_zero_empty_dram_reads
-#print axioms HelixWorkSpan.twoGear_fast_skip_reaches_region_end
-#print axioms HelixWorkSpan.twoGear_strict_progress
-#print axioms HelixWorkSpan.helix_twoGear_brent_guarantee
-#print axioms HelixWorkSpan.old_single_gear_12gb_skew_counterexample
-#print axioms HelixWorkSpan.helix_twoGear_12gb_over_decomposed
-EOF
-)"
-echo "$WS_AXIOM_OUT"
-if echo "$WS_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
-  echo "ERROR: Unexpected or unsound axiom detected in HelixWorkSpan.lean!" >&2
-  exit 1
-fi
-echo "Lean 4 Work-Span Brent proof PASSED (zero sorry, constructive Core/Std axioms only)."
+read_pid_state() {
+  local p="$1"
+  if [[ -r "/proc/$p/stat" ]]; then
+    sed -E 's/^.*\) ([A-Za-z]).*/\1/' "/proc/$p/stat" 2>/dev/null || true
+  else
+    ps -o state= -p "$p" 2>/dev/null | tr -d '[:space:]' || true
+  fi
+}
 
-echo "=== [2b/5] Lean 4 Unbounded Pin-Rescue & Recycled-Gap Proof (HelixPinRescue.lean) ==="
-"$LEAN_BIN" "$PIN_LEAN_SPEC"
+is_pid_dead_or_zombie() {
+  local p="$1"
+  if ! kill -0 "$p" 2>/dev/null; then
+    return 0
+  fi
+  local st
+  st="$(read_pid_state "$p")"
+  if ! kill -0 "$p" 2>/dev/null; then
+    return 0
+  fi
+  case "$st" in
+    Z*|X*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
-PIN_AXIOM_OUT="$(
-  cat "$PIN_LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
-#print axioms HelixPinRescue.lockWord_storeState_preserves_hash
-#print axioms HelixPinRescue.lockWord_storeState_sets_state
-#print axioms HelixPinRescue.lockWord_installHash_preserves_state
-#print axioms HelixPinRescue.lockWord_installHash_sets_hash
-#print axioms HelixPinRescue.aligned_gap_strictly_disjoint
-#print axioms HelixPinRescue.tail_gap_strictly_disjoint
-#print axioms HelixPinRescue.tams_guard_protects_compact_targets
-#print axioms HelixPinRescue.moved_holder_discovered_via_allocBitmap
-#print axioms HelixPinRescue.intraCard_granuleStep_finds_survivor
-#print axioms HelixPinRescue.pin_rescue_reachable_safe
-#print axioms HelixPinRescue.gap_progress_conservation
-#print axioms HelixPinRescue.amortized_gaps_consumed_before_proactive_gc
-#print axioms HelixPinRescue.pin_rescue_full_cycle_witness
-EOF
-)"
-echo "$PIN_AXIOM_OUT"
-if echo "$PIN_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
-  echo "ERROR: Unexpected or unsound axiom detected in HelixPinRescue.lean!" >&2
-  exit 1
-fi
-echo "Lean 4 Pin-Rescue proof PASSED (zero sorry, constructive Core/Std axioms only)."
+wait_pid_stopped_bounded() {
+  local p="$1"
+  local _i st
+  for _i in 1 2 3 4 5; do
+    if ! kill -0 "$p" 2>/dev/null; then
+      return 0
+    fi
+    st="$(read_pid_state "$p")"
+    case "$st" in
+      T*|t*|Z*|X*) return 0 ;;
+    esac
+    sleep 0.01 2>/dev/null || break
+  done
+}
 
-echo "=== [2c/5] Lean 4 Unbounded Phase-4 Delta-to-RSet Demotion Proof (HelixDeltaDemotion.lean) ==="
-"$LEAN_BIN" "$DELTA_LEAN_SPEC"
+collect_stopped_tree_postorder() {
+  local p="$1"
+  if kill -STOP "$p" 2>/dev/null; then
+    wait_pid_stopped_bounded "$p"
+  fi
+  local children child
+  children="$(pgrep -P "$p" 2>/dev/null || true)"
+  for child in $children; do
+    collect_stopped_tree_postorder "$child"
+  done
+  TREE_PIDS+=("$p")
+}
 
-DELTA_AXIOM_OUT="$(
-  cat "$DELTA_LEAN_SPEC" - <<'EOF' | "$LEAN_BIN" --stdin
-#print axioms HelixDeltaDemotion.casDemote_preserves_dirty_order1
-#print axioms HelixDeltaDemotion.casDemote_preserves_dirty_order2
-#print axioms HelixDeltaDemotion.casDemote_quiet_youngOnly
-#print axioms HelixDeltaDemotion.delta_demotion_reachable_safe
-#print axioms HelixDeltaDemotion.delta_demotion_full_witness
-#print axioms HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness
-#print axioms HelixDeltaDemotion.delta_demotion_young_promo_witness
-#print axioms HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1
-EOF
-)"
-echo "$DELTA_AXIOM_OUT"
-if echo "$DELTA_AXIOM_OUT" | grep -Eq 'sorryAx|Classical\.choice|Lean\.ofReduceBool|Lean\.trustCompiler'; then
-  echo "ERROR: Unexpected or unsound axiom detected in HelixDeltaDemotion.lean!" >&2
-  exit 1
-fi
-echo "Lean 4 Delta-to-RSet Demotion proof PASSED (zero sorry, constructive Core/Std axioms only)."
+signal_tree() {
+  local sig="$1"
+  local root="$2"
+  TREE_PIDS=()
+  collect_stopped_tree_postorder "$root"
+  local tp
+  for tp in ${TREE_PIDS[@]+"${TREE_PIDS[@]}"}; do
+    CLEANUP_TREE_PIDS+=("$tp")
+    kill "-$sig" "$tp" 2>/dev/null || true
+    if [[ "$sig" != "KILL" && "$sig" != "STOP" ]]; then
+      kill -CONT "$tp" 2>/dev/null || true
+    fi
+  done
+}
+
+terminate_active_pids() {
+  if [[ "${#ACTIVE_PIDS[@]}" -gt 0 ]]; then
+    CLEANUP_TREE_PIDS=()
+    local p
+    for p in "${ACTIVE_PIDS[@]}"; do
+      signal_tree TERM "$p"
+    done
+    local attempt alive
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      alive=0
+      for p in ${CLEANUP_TREE_PIDS[@]+"${CLEANUP_TREE_PIDS[@]}"}; do
+        if ! is_pid_dead_or_zombie "$p"; then
+          alive=1
+          break
+        fi
+      done
+      [[ "$alive" -eq 0 ]] && break
+      sleep 0.15 2>/dev/null || sleep 1
+    done
+    for p in ${CLEANUP_TREE_PIDS[@]+"${CLEANUP_TREE_PIDS[@]}"}; do
+      if ! is_pid_dead_or_zombie "$p"; then
+        signal_tree KILL "$p"
+      fi
+    done
+    wait "${ACTIVE_PIDS[@]}" 2>/dev/null || true
+    ACTIVE_PIDS=()
+    CLEANUP_TREE_PIDS=()
+  fi
+}
+
+cleanup_formal() {
+  [[ "$CLEANUP_DONE" -eq 1 ]] && return 0
+  CLEANUP_DONE=1
+  trap '' INT TERM
+  trap - EXIT
+  terminate_active_pids
+  if [[ -n "$FORMAL_RUN_DIR" ]]; then
+    rm -rf "$FORMAL_RUN_DIR"
+    FORMAL_RUN_DIR=""
+  fi
+}
+trap cleanup_formal EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+OUT_BASE="$ROOT/target/Debug/formal-runs"
+mkdir -p "$OUT_BASE"
+FORMAL_RUN_DIR="$(mktemp -d "$OUT_BASE/formal_dag.XXXXXX")"
+export TMPDIR="$FORMAL_RUN_DIR/tmp_main"
+mkdir -p "$TMPDIR"
+
+# Single-pass Lean 4 kernel proof + non-vacuous #print axioms audit:
+# Compiles the entire spec and prints all theorem axioms in a single Lean pass,
+# asserting exit status 0, asserting EVERY listed theorem produced an exact
+# fixed-string axiom report line (preventing silent stdin truncation), and
+# rejecting sorryAx or non-constructive/unsound axioms.
+verify_lean_spec() {
+  local header="$1"
+  local print_ver="$2"
+  local spec_path="$3"
+  local pass_msg="$4"
+  shift 4
+  local thms=("$@")
+
+  echo "$header"
+  if [[ "$print_ver" == "1" ]]; then
+    "$LEAN_BIN" --version
+  fi
+
+  local print_cmds=""
+  local thm
+  for thm in "${thms[@]}"; do
+    print_cmds+="#print axioms ${thm}"$'\n'
+  done
+
+  set +e
+  local axiom_out
+  axiom_out="$(
+    { cat "$spec_path"; printf '\n%s' "$print_cmds"; } | "$LEAN_BIN" --stdin 2>&1
+  )"
+  local rc=$?
+  set -e
+
+  echo "$axiom_out"
+  if [[ "$rc" -ne 0 ]]; then
+    echo "ERROR: Lean 4 verification failed for $(basename "$spec_path") (rc=$rc)!" >&2
+    return 1
+  fi
+  if grep -qE "declaration uses 'sorry'|sorryAx" <<<"$axiom_out"; then
+    echo "ERROR: 'sorry' or sorryAx detected in $(basename "$spec_path")!" >&2
+    return 1
+  fi
+  for thm in "${thms[@]}"; do
+    if ! awk -v t="'${thm}'" '
+      BEGIN { found = 0; bad = 0 }
+      $0 == t " does not depend on any axioms" { found = 1; next }
+      index($0, t " depends on axioms: ") == 1 {
+        rest = substr($0, length(t " depends on axioms: ") + 1)
+        if (rest !~ /^\[[^]]+\]$/) { bad = 1; next }
+        inner = substr(rest, 2, length(rest) - 2)
+        n = split(inner, arr, /,[[:space:]]*/)
+        if (n < 1) { bad = 1; next }
+        for (i = 1; i <= n; i++) {
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", arr[i])
+          if (arr[i] != "propext" && arr[i] != "Quot.sound") {
+            bad = 1
+          }
+        }
+        found = 1
+      }
+      END { exit (found && !bad) ? 0 : 1 }
+    ' <<<"$axiom_out"; then
+      echo "ERROR: Missing or disallowed '#print axioms ${thm}' report in $(basename "$spec_path") (allowlist: propext, Quot.sound)!" >&2
+      return 1
+    fi
+  done
+  echo "$pass_msg"
+}
+
+run_lean_1_safety() {
+  verify_lean_spec \
+    "=== [1/5] Lean 4 Unbounded Safety Proof (HelixConcurrentGC.lean) ===" \
+    "1" \
+    "$LEAN_SPEC" \
+    "Lean 4 safety proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixConcurrentGC.evacActive_bitmask_abi" \
+    "HelixConcurrentGC.evacActive_clear_young_preserves_old" \
+    "HelixConcurrentGC.evacActive_clear_old_preserves_young" \
+    "HelixConcurrentGC.cyclePin_clear_young_preserves_old" \
+    "HelixConcurrentGC.cyclePin_clear_old_preserves_young" \
+    "HelixConcurrentGC.reachable_safe" \
+    "HelixConcurrentGC.preemptive_ygc_mid_phase4_reachable"
+}
+
+run_lean_2_workspan() {
+  verify_lean_spec \
+    "=== [2/5] Lean 4 Unbounded Work-Span Brent Proof (HelixWorkSpan.lean) ===" \
+    "0" \
+    "$WS_LEAN_SPEC" \
+    "Lean 4 Work-Span Brent proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixWorkSpan.brent_makespan_bound" \
+    "HelixWorkSpan.over_decomposition_efficiency" \
+    "HelixWorkSpan.twoGear_span_bounded" \
+    "HelixWorkSpan.twoGear_zero_empty_dram_reads" \
+    "HelixWorkSpan.twoGear_fast_skip_reaches_region_end" \
+    "HelixWorkSpan.twoGear_strict_progress" \
+    "HelixWorkSpan.helix_twoGear_brent_guarantee" \
+    "HelixWorkSpan.old_single_gear_12gb_skew_counterexample" \
+    "HelixWorkSpan.helix_twoGear_12gb_over_decomposed"
+}
+
+run_lean_2b_pin() {
+  verify_lean_spec \
+    "=== [2b/5] Lean 4 Unbounded Pin-Rescue & Recycled-Gap Proof (HelixPinRescue.lean) ===" \
+    "0" \
+    "$PIN_LEAN_SPEC" \
+    "Lean 4 Pin-Rescue proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixPinRescue.lockWord_storeState_preserves_hash" \
+    "HelixPinRescue.lockWord_storeState_sets_state" \
+    "HelixPinRescue.lockWord_installHash_preserves_state" \
+    "HelixPinRescue.lockWord_installHash_sets_hash" \
+    "HelixPinRescue.aligned_gap_strictly_disjoint" \
+    "HelixPinRescue.tail_gap_strictly_disjoint" \
+    "HelixPinRescue.tams_guard_protects_compact_targets" \
+    "HelixPinRescue.moved_holder_discovered_via_allocBitmap" \
+    "HelixPinRescue.intraCard_granuleStep_finds_survivor" \
+    "HelixPinRescue.pin_rescue_reachable_safe" \
+    "HelixPinRescue.gap_progress_conservation" \
+    "HelixPinRescue.amortized_gaps_consumed_before_proactive_gc" \
+    "HelixPinRescue.pin_rescue_full_cycle_witness"
+}
+
+run_lean_2c_delta() {
+  verify_lean_spec \
+    "=== [2c/5] Lean 4 Unbounded Phase-4 Delta-to-RSet Demotion Proof (HelixDeltaDemotion.lean) ===" \
+    "0" \
+    "$DELTA_LEAN_SPEC" \
+    "Lean 4 Delta-to-RSet Demotion proof PASSED (zero sorry, constructive Core/Std axioms only)." \
+    "HelixDeltaDemotion.casDemote_preserves_dirty_order1" \
+    "HelixDeltaDemotion.casDemote_preserves_dirty_order2" \
+    "HelixDeltaDemotion.casDemote_quiet_youngOnly" \
+    "HelixDeltaDemotion.delta_demotion_reachable_safe" \
+    "HelixDeltaDemotion.delta_demotion_full_witness" \
+    "HelixDeltaDemotion.delta_demotion_nonpinned_preempt_ygc_witness" \
+    "HelixDeltaDemotion.delta_demotion_young_promo_witness" \
+    "HelixDeltaDemotion.broken_young_promo_without_oldDelta_violates_inv1"
+}
 
 if [[ "$MODE" == "lean-only" ]]; then
+  if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
+    run_lean_1_safety
+    run_lean_2_workspan
+    run_lean_2b_pin
+    run_lean_2c_delta
+  else
+    LEAN_FUNCS=(run_lean_1_safety run_lean_2_workspan run_lean_2b_pin run_lean_2c_delta)
+    ACTIVE_SLOTS=()
+    NEXT_LI=0
+    FINISHED_LI=0
+    lean_fail=0
+    while [[ "$FINISHED_LI" -lt "${#LEAN_FUNCS[@]}" ]]; do
+      while [[ "$NEXT_LI" -lt "${#LEAN_FUNCS[@]}" && "${#ACTIVE_PIDS[@]}" -lt "$MAX_FORMAL_JOBS" ]]; do
+        li="$NEXT_LI"
+        NEXT_LI=$((NEXT_LI + 1))
+        ltmp="$FORMAL_RUN_DIR/tmp_lean_${li}"
+        mkdir -p "$ltmp"
+        llog="$FORMAL_RUN_DIR/lean_${li}.log"
+        lrc="$FORMAL_RUN_DIR/lean_rc_${li}"
+        rm -f "$lrc" "${lrc}.tmp"
+        (
+          set +e
+          jrc=1
+          publish_lean_rc() {
+            printf '%s\n' "$jrc" > "${lrc}.tmp" 2>/dev/null && \
+              mv -f "${lrc}.tmp" "$lrc" 2>/dev/null || true
+          }
+          trap publish_lean_rc EXIT
+          trap 'jrc=143; exit 143' TERM
+          ( set -e; TMPDIR="$ltmp" "${LEAN_FUNCS[$li]}" )
+          jrc=$?
+          exit "$jrc"
+        ) >"$llog" 2>&1 &
+        ACTIVE_PIDS+=("$!")
+        ACTIVE_SLOTS+=("$li")
+      done
+      rem_p=()
+      rem_s=()
+      reaped=0
+      for ((ai = 0; ai < ${#ACTIVE_PIDS[@]}; ai++)); do
+        pid="${ACTIVE_PIDS[$ai]}"
+        li="${ACTIVE_SLOTS[$ai]}"
+        lrc="$FORMAL_RUN_DIR/lean_rc_${li}"
+        if [[ -f "$lrc" ]] || is_pid_dead_or_zombie "$pid"; then
+          set +e
+          wait "$pid" 2>/dev/null
+          wrc=$?
+          set -e
+          if [[ -f "$lrc" ]]; then
+            jrc="$(cat "$lrc" 2>/dev/null || echo 1)"
+          else
+            jrc=$(( wrc != 0 ? wrc : 1 ))
+          fi
+          [[ "$jrc" != "0" ]] && lean_fail=1
+          FINISHED_LI=$((FINISHED_LI + 1))
+          reaped=1
+        else
+          rem_p+=("$pid")
+          rem_s+=("$li")
+        fi
+      done
+      ACTIVE_PIDS=(${rem_p[@]+"${rem_p[@]}"})
+      ACTIVE_SLOTS=(${rem_s[@]+"${rem_s[@]}"})
+      if [[ "$reaped" -eq 0 && "$FINISHED_LI" -lt "${#LEAN_FUNCS[@]}" ]]; then
+        sleep 0.05 2>/dev/null || sleep 1
+      fi
+    done
+    for ((li = 0; li < ${#LEAN_FUNCS[@]}; li++)); do
+      [[ -f "$FORMAL_RUN_DIR/lean_${li}.log" ]] && cat "$FORMAL_RUN_DIR/lean_${li}.log"
+    done
+    if [[ "$lean_fail" -ne 0 ]]; then
+      exit 1
+    fi
+  fi
   exit 0
 fi
 
@@ -215,154 +712,668 @@ if [[ ! -x "$FORMAL_PY" ]]; then
   FORMAL_PY="python3"
 fi
 
-echo "=== [3/5] Z3 SMT Adversarial Topology & 5-Topology Simulator ==="
-"$FORMAL_PY" "$WS_PY_GATE"
-
-echo "=== [4/5] Layer 5 Pacing & Grouping DES + Hypothesis Fuzzer ==="
-if [[ "$MODE" == "quick" ]]; then
-  "$FORMAL_PY" "$PACING_PY_GATE" --quick
-else
-  "$FORMAL_PY" "$PACING_PY_GATE"
-fi
-
-echo "=== [4b/5] Microarchitecture Roofline, Cache-Line ABI & Hot-Path SIMD/MCA Gates ==="
-"$FORMAL_PY" "$ROOFLINE_PY_GATE"
-PYTHON="$FORMAL_PY" "$MCA_SH_GATE"
-
-echo "=== [4c/5] Layer 6 GenMC RC11/ARMv8 DPOR Weak-Memory Gate ==="
-GENMC_RAN=0
-if [[ -n "${GENMC_BIN:-}" && -x "${GENMC_BIN:-}" ]] || command -v genmc >/dev/null 2>&1 || \
-   (command -v docker >/dev/null 2>&1 && docker image inspect "${GENMC_DOCKER_IMAGE:-genmc/genmc:latest}" >/dev/null 2>&1); then
-  GENMC_RAN=1
-fi
-if [[ "$MODE" == "quick" ]]; then
-  GENMC_MODELS="${GENMC_MODELS:-rc11}" "$GENMC_SH_GATE"
-else
-  GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}" "$GENMC_SH_GATE"
-fi
-
-echo "=== [4d/5] Zero-Drift Compile-Time TSA, CBMC, Mixed-Size herd7 & libFuzzer Gates ==="
-if command -v clang >/dev/null 2>&1; then
-  "$TSA_SH_GATE"
-elif [[ "$REQUIRE_ALL_FORMAL" == "1" ]]; then
-  echo "ERROR: clang not found for -Wthread-safety gate (REQUIRE_ALL_FORMAL=1)." >&2
-  exit 1
-fi
-"$CBMC_SH_GATE"
-"$HERD7_SH_GATE"
-if [[ "$MODE" == "quick" ]]; then
-  FUZZ_RUNS="${FUZZ_RUNS:-200}" "$LIBFUZZER_SH_GATE"
-else
-  FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE"
-  FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE" --compressed
-fi
-
 # --- Check Java >= 21 for Apalache 0.63.0 ---
 if ! command -v java >/dev/null 2>&1; then
   echo "ERROR: Java 21+ is required to run Apalache 0.63.0." >&2
   exit 1
 fi
-JAVA_VER_RAW="$(java -version 2>&1 | head -n 1)"
-JAVA_MAJOR="$(echo "$JAVA_VER_RAW" | sed -E 's/.*"([0-9]+)(\.[0-9]+)?.*/\1/')"
-if [[ -z "$JAVA_MAJOR" || "$JAVA_MAJOR" -lt 21 ]]; then
-  echo "ERROR: Apalache 0.63.0 requires Java >= 21, found: $JAVA_VER_RAW" >&2
+JAVA_VER_ALL="$(java -version 2>&1 || true)"
+JAVA_VER_LINE="$(grep -E 'version "[0-9]+' <<<"$JAVA_VER_ALL" | head -n 1 || true)"
+JAVA_MAJOR="$(sed -E 's/.*"([0-9]+)(\.[0-9]+)?.*/\1/' <<<"$JAVA_VER_LINE")"
+case "$JAVA_MAJOR" in
+  ''|*[!0-9]*|?????*)
+    echo "ERROR: Unable to parse Java major version from 'java -version' output:" >&2
+    echo "$JAVA_VER_ALL" >&2
+    exit 1
+    ;;
+esac
+JAVA_MAJOR=$((10#$JAVA_MAJOR))
+if [[ "$JAVA_MAJOR" -lt 21 ]]; then
+  echo "ERROR: Apalache 0.63.0 requires Java >= 21, found: $JAVA_VER_LINE" >&2
   exit 1
 fi
 
 # --- Locate Apalache 0.63.0 ---
-if [[ -z "${APALACHE_BIN:-}" ]]; then
+if [[ "${APALACHE_BIN+x}" == "x" ]]; then
+  if [[ -z "$APALACHE_BIN" || ! -f "$APALACHE_BIN" || ! -x "$APALACHE_BIN" ]]; then
+    echo "ERROR: APALACHE_BIN is not an executable file: '${APALACHE_BIN}'." >&2
+    exit 2
+  fi
+else
   for candidate in \
     "$ROOT/target/Debug/formal-tools/apalache-extract/apalache-0.63.0/bin/apalache-mc" \
     "$(command -v apalache-mc 2>/dev/null || true)"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
+    if [[ -n "$candidate" && -f "$candidate" && -x "$candidate" ]]; then
       APALACHE_BIN="$candidate"
       break
     fi
   done
 fi
 
-if [[ -z "${APALACHE_BIN:-}" || ! -x "$APALACHE_BIN" ]]; then
+if [[ -z "${APALACHE_BIN:-}" || ! -f "$APALACHE_BIN" || ! -x "$APALACHE_BIN" ]]; then
   echo "ERROR: apalache-mc binary not found. Set APALACHE_BIN or install Apalache 0.63.0 under target/Debug/formal-tools/." >&2
   exit 1
 fi
 
-OUT_BASE="$ROOT/target/Debug/formal-runs"
-mkdir -p "$OUT_BASE"
-RUN_DIR="$(mktemp -d "$OUT_BASE/apalache.XXXXXX")"
-trap 'rm -rf "$RUN_DIR"' EXIT
+# Bound per-JVM heap and GC/JIT thread fan-out when running multiple Apalache JVMs.
+# Use a script-scoped envvar so global sbt JVM_ARGS never silently inflates per-JVM RAM.
+APALACHE_JVM_ARGS="${HELIX_APALACHE_JVM_ARGS:--Xmx2048m -XX:ActiveProcessorCount=2}"
+APALACHE_VER_OUT="$(JVM_ARGS="$APALACHE_JVM_ARGS" "$APALACHE_BIN" version 2>&1 || true)"
+if ! grep -qE '^0\.63\.' <<<"$APALACHE_VER_OUT"; then
+  echo "ERROR: Expected Apalache 0.63.x at '$APALACHE_BIN', got: $APALACHE_VER_OUT" >&2
+  exit 1
+fi
 
-echo "=== [5a/5] Apalache Symbolic Safety Check (Java $JAVA_MAJOR, length=$APALACHE_LENGTH) ==="
-"$APALACHE_BIN" version
-"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/typecheck" "$TLA_SPEC"
-"$APALACHE_BIN" check \
-  --out-dir="$RUN_DIR/check" \
-  --config="$TLA_CFG" \
-  --smt-encoding=arrays \
-  --length="$APALACHE_LENGTH" \
-  "$TLA_SPEC"
+AP_XMX_MIB=2048
+_found_xmx=0
+for _jvm_tok in $APALACHE_JVM_ARGS; do
+  case "$_jvm_tok" in
+    -Xmx*)
+      _xmx_raw="${_jvm_tok#-Xmx}"
+      if [[ "$_xmx_raw" =~ ^([0-9]+)([gGmMkK]?)$ ]]; then
+        _xmx_n="${BASH_REMATCH[1]}"
+        _xmx_u="${BASH_REMATCH[2]}"
+        case "$_xmx_n" in
+          ''|*[!0-9]*|????????????*)
+            echo "ERROR: Invalid -Xmx token '$_jvm_tok' in HELIX_APALACHE_JVM_ARGS." >&2
+            exit 2
+            ;;
+        esac
+        case "$_xmx_u" in
+          g|G) AP_XMX_MIB=$(( 10#$_xmx_n * 1024 )) ;;
+          m|M) AP_XMX_MIB=$(( 10#$_xmx_n )) ;;
+          k|K) AP_XMX_MIB=$(( (10#$_xmx_n + 1023) / 1024 )) ;;
+          '')  AP_XMX_MIB=$(( (10#$_xmx_n + 1048575) / 1048576 )) ;;
+        esac
+        _found_xmx=1
+      else
+        echo "ERROR: Unparseable -Xmx flag '$_jvm_tok' in HELIX_APALACHE_JVM_ARGS." >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+if [[ "${HELIX_APALACHE_JVM_ARGS+x}" == "x" && "$_found_xmx" -eq 0 ]]; then
+  echo "ERROR: Explicit HELIX_APALACHE_JVM_ARGS must include an explicit -Xmx<size> cap." >&2
+  exit 2
+fi
+[[ "$AP_XMX_MIB" -lt 256 ]] && AP_XMX_MIB=256
+AP_PER_JVM_GIB=$(( (AP_XMX_MIB + 1024 + 1023) / 1024 ))
+[[ "$AP_PER_JVM_GIB" -lt 2 ]] && AP_PER_JVM_GIB=2
 
-if [[ "$MODE" == "quick" ]]; then
-  echo "=== [5b/5] Apalache Deep Randomized Simulation (length=24, max-run=40) ==="
-  "$APALACHE_BIN" simulate \
-    --out-dir="$RUN_DIR/simulate" \
+HAS_CLANG=0
+if command -v clang >/dev/null 2>&1; then
+  HAS_CLANG=1
+elif [[ "$REQUIRE_ALL_FORMAL" == "1" || "$REQUIRE_TSA" == "1" ]]; then
+  echo "ERROR: clang not found for -Wthread-safety gate (REQUIRE_ALL_FORMAL=${REQUIRE_ALL_FORMAL}, REQUIRE_TSA=${REQUIRE_TSA})." >&2
+  exit 1
+fi
+
+if [[ "${GENMC_BIN+x}" == "x" ]]; then
+  if [[ -z "$GENMC_BIN" || ! -f "$GENMC_BIN" || ! -x "$GENMC_BIN" ]]; then
+    echo "ERROR: GENMC_BIN is not an executable file: '${GENMC_BIN}'." >&2
+    exit 2
+  fi
+fi
+GENMC_RAN=0
+GENMC_USES_DOCKER=0
+if [[ -n "${GENMC_BIN:-}" && -f "${GENMC_BIN:-}" && -x "${GENMC_BIN:-}" ]] || command -v genmc >/dev/null 2>&1; then
+  GENMC_RAN=1
+elif command -v docker >/dev/null 2>&1 && docker image inspect "${GENMC_DOCKER_IMAGE:-genmc/genmc:latest}" >/dev/null 2>&1; then
+  GENMC_RAN=1
+  GENMC_USES_DOCKER=1
+fi
+
+AP_MEM_CAP=$(( MEM_GIB > 6 ? (MEM_GIB - 6) / AP_PER_JVM_GIB : 1 ))
+[[ "$AP_MEM_CAP" -lt 1 ]] && AP_MEM_CAP=1
+if [[ "${PARSED_AP_JOBS:-}" != "" ]]; then
+  MAX_APALACHE_JOBS="$PARSED_AP_JOBS"
+else
+  MAX_APALACHE_JOBS=$(( MAX_FORMAL_JOBS > 6 ? 4 : (MAX_FORMAL_JOBS > 2 ? MAX_FORMAL_JOBS / 2 : 1) ))
+fi
+[[ "$MAX_APALACHE_JOBS" -gt "$AP_MEM_CAP" ]] && MAX_APALACHE_JOBS="$AP_MEM_CAP"
+[[ "$MAX_APALACHE_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && MAX_APALACHE_JOBS="$MAX_FORMAL_JOBS"
+[[ "$MAX_APALACHE_JOBS" -lt 1 ]] && MAX_APALACHE_JOBS=1
+
+# Sub-runner concurrency caps bounded by MAX_FORMAL_JOBS and host RAM/P-cores.
+DEFAULT_CBMC_SUB=$(( MEM_GIB >= 32 ? 6 : (MEM_GIB >= 16 ? 4 : (MEM_GIB >= 8 ? 3 : 1)) ))
+[[ "$DEFAULT_CBMC_SUB" -gt "$MAX_FORMAL_JOBS" ]] && DEFAULT_CBMC_SUB="$MAX_FORMAL_JOBS"
+[[ "$DEFAULT_CBMC_SUB" -lt 1 ]] && DEFAULT_CBMC_SUB=1
+DEFAULT_CBMC_HEAVY=$(( MEM_GIB >= 32 ? 4 : (MEM_GIB >= 16 ? 3 : 1) ))
+[[ "$DEFAULT_CBMC_HEAVY" -gt "$PCORES" ]] && DEFAULT_CBMC_HEAVY="$PCORES"
+[[ "$DEFAULT_CBMC_HEAVY" -gt "$DEFAULT_CBMC_SUB" ]] && DEFAULT_CBMC_HEAVY="$DEFAULT_CBMC_SUB"
+[[ "$DEFAULT_CBMC_HEAVY" -lt 1 ]] && DEFAULT_CBMC_HEAVY=1
+
+CBMC_SUB_JOBS="${PARSED_CBMC_JOBS:-$DEFAULT_CBMC_SUB}"
+[[ "$CBMC_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && CBMC_SUB_JOBS="$MAX_FORMAL_JOBS"
+[[ "$CBMC_SUB_JOBS" -lt 1 ]] && CBMC_SUB_JOBS=1
+CBMC_SUB_HEAVY="${PARSED_CBMC_HEAVY:-$DEFAULT_CBMC_HEAVY}"
+[[ "$CBMC_SUB_HEAVY" -gt "$PCORES" ]] && CBMC_SUB_HEAVY="$PCORES"
+[[ "$CBMC_SUB_HEAVY" -gt "$CBMC_SUB_JOBS" ]] && CBMC_SUB_HEAVY="$CBMC_SUB_JOBS"
+[[ "$CBMC_SUB_HEAVY" -lt 1 ]] && CBMC_SUB_HEAVY=1
+
+DEFAULT_GENMC_SUB=$(( MAX_FORMAL_JOBS > 4 ? 4 : MAX_FORMAL_JOBS ))
+if [[ "$GENMC_USES_DOCKER" -eq 1 ]]; then
+  DOCKER_HOST_NCPU="$(docker info --format '{{.NCPU}}' 2>/dev/null | tr -d '[:space:]' || true)"
+  case "$DOCKER_HOST_NCPU" in
+    ''|*[!0-9]*|??????????*) DOCKER_HOST_NCPU=2 ;;
+    *) DOCKER_HOST_NCPU=$((10#$DOCKER_HOST_NCPU)) ;;
+  esac
+  [[ "$DOCKER_HOST_NCPU" -lt 1 ]] && DOCKER_HOST_NCPU=1
+  [[ "$DEFAULT_GENMC_SUB" -gt "$DOCKER_HOST_NCPU" ]] && DEFAULT_GENMC_SUB="$DOCKER_HOST_NCPU"
+fi
+[[ "$DEFAULT_GENMC_SUB" -lt 1 ]] && DEFAULT_GENMC_SUB=1
+GENMC_SUB_JOBS="${PARSED_GENMC_JOBS:-$DEFAULT_GENMC_SUB}"
+[[ "$GENMC_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && GENMC_SUB_JOBS="$MAX_FORMAL_JOBS"
+[[ "$GENMC_SUB_JOBS" -lt 1 ]] && GENMC_SUB_JOBS=1
+
+PACING_SUB_JOBS="${PARSED_PACING_JOBS:-$(( MAX_FORMAL_JOBS > 2 ? 2 : MAX_FORMAL_JOBS ))}"
+[[ "$PACING_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && PACING_SUB_JOBS="$MAX_FORMAL_JOBS"
+HERD7_SUB_JOBS="${PARSED_HERD7_JOBS:-$(( MAX_FORMAL_JOBS > 2 ? 2 : MAX_FORMAL_JOBS ))}"
+[[ "$HERD7_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && HERD7_SUB_JOBS="$MAX_FORMAL_JOBS"
+TSA_SUB_JOBS="${PARSED_TSA_JOBS:-$(( MAX_FORMAL_JOBS > 2 ? 2 : MAX_FORMAL_JOBS ))}"
+[[ "$TSA_SUB_JOBS" -gt "$MAX_FORMAL_JOBS" ]] && TSA_SUB_JOBS="$MAX_FORMAL_JOBS"
+
+# Pre-compile libhelix_policy at check-helix-pacing.py module-import time once before parallel DAG workers start.
+"$FORMAL_PY" "$PACING_PY_GATE" --help >/dev/null
+
+run_apalache_typecheck() {
+  set +e
+  local out
+  out="$(JVM_ARGS="$APALACHE_JVM_ARGS" "$APALACHE_BIN" typecheck "$@" 2>&1)"
+  local rc=$?
+  set -e
+  echo "$out"
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  if ! grep -q "^Type checker \[OK\]" <<<"$out" || \
+     ! grep -q "^EXITCODE: OK" <<<"$out"; then
+    echo "ERROR: Apalache typecheck exited 0 without 'Type checker [OK]' and 'EXITCODE: OK'!" >&2
+    return 1
+  fi
+}
+
+run_apalache_model_check() {
+  local mode_kind="$1"
+  local expected_runs="$2"
+  local expected_len="$3"
+  shift 3
+  set +e
+  local out
+  out="$(JVM_ARGS="$APALACHE_JVM_ARGS" "$APALACHE_BIN" "$mode_kind" "$@" 2>&1)"
+  local rc=$?
+  set -e
+  echo "$out"
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  if ! grep -q "^The outcome is: NoError" <<<"$out" || \
+     ! grep -qE "^Checker reports no error up to computation length ${expected_len}([[:space:]]|$)" <<<"$out" || \
+     ! grep -q "^EXITCODE: OK" <<<"$out"; then
+    echo "ERROR: Apalache ${mode_kind} exited 0 without 'NoError' / exact length=${expected_len} confirmation!" >&2
+    return 1
+  fi
+  if [[ "$mode_kind" == "simulate" && "$expected_runs" -ge 2 ]]; then
+    local expected_first_left=$((expected_runs - 1))
+    if ! grep -qE "^Symbolic runs left: ${expected_first_left}([[:space:]]|$)" <<<"$out" || \
+       ! grep -qE "^Symbolic runs left: 1([[:space:]]|$)" <<<"$out"; then
+      echo "ERROR: Apalache simulate did not complete all ${expected_runs} runs (vacuous/truncated simulation)!" >&2
+      return 1
+    fi
+  fi
+}
+
+run_stage_3_workspan() {
+  echo "=== [3/5] Z3 SMT Adversarial Topology & 6-Topology Simulator ==="
+  "$FORMAL_PY" "$WS_PY_GATE"
+}
+
+run_stage_4_pacing() {
+  echo "=== [4/5] Layer 5 Pacing & Grouping DES + Hypothesis Fuzzer ==="
+  if [[ "$MODE" == "quick" ]]; then
+    PACING_JOBS="$PACING_SUB_JOBS" "$FORMAL_PY" "$PACING_PY_GATE" --quick
+  else
+    PACING_JOBS="$PACING_SUB_JOBS" "$FORMAL_PY" "$PACING_PY_GATE"
+  fi
+}
+
+run_stage_4b_roofline() {
+  echo "=== [4b/5] Microarchitecture Roofline, Cache-Line ABI & Hot-Path SIMD/MCA Gates ==="
+  "$FORMAL_PY" "$ROOFLINE_PY_GATE"
+}
+
+run_stage_4b_mca() {
+  PYTHON="$FORMAL_PY" "$MCA_SH_GATE"
+}
+
+run_stage_4c_genmc() {
+  echo "=== [4c/5] Layer 6 GenMC RC11/ARMv8 DPOR Weak-Memory Gate ==="
+  if [[ "$MODE" == "quick" ]]; then
+    GENMC_JOBS="$GENMC_SUB_JOBS" GENMC_MODELS="${GENMC_MODELS:-rc11}" "$GENMC_SH_GATE"
+  else
+    GENMC_JOBS="$GENMC_SUB_JOBS" GENMC_MODELS="${GENMC_MODELS:-rc11 arm8}" "$GENMC_SH_GATE"
+  fi
+}
+
+run_stage_4d_tsa() {
+  echo "=== [4d/5] Zero-Drift Compile-Time TSA, CBMC, Mixed-Size herd7 & libFuzzer Gates ==="
+  if [[ "$HAS_CLANG" -eq 1 ]]; then
+    HELIX_TSA_JOBS="$TSA_SUB_JOBS" "$TSA_SH_GATE"
+  else
+    echo "  [Thread-Safety Gate] SKIPPED (clang not found; set REQUIRE_ALL_FORMAL=1 to fail-closed)."
+  fi
+}
+
+run_stage_4d_cbmc() {
+  CBMC_JOBS="$CBMC_SUB_JOBS" CBMC_HEAVY_JOBS="$CBMC_SUB_HEAVY" "$CBMC_SH_GATE"
+}
+
+run_stage_4d_herd7() {
+  HERD7_JOBS="$HERD7_SUB_JOBS" "$HERD7_SH_GATE"
+}
+
+run_stage_4d_fuzz_wide() {
+  if [[ "$MODE" == "quick" ]]; then
+    FUZZ_RUNS="${FUZZ_RUNS:-200}" "$LIBFUZZER_SH_GATE"
+  else
+    FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE"
+  fi
+}
+
+run_stage_4d_fuzz_compressed() {
+  FUZZ_RUNS="${FUZZ_RUNS:-400}" "$LIBFUZZER_SH_GATE" --compressed
+}
+
+run_stage_5a_safety_check() {
+  echo "=== [5a/5] Apalache Symbolic Safety Check (Java $JAVA_MAJOR, length=$APALACHE_LENGTH) ==="
+  JVM_ARGS="$APALACHE_JVM_ARGS" "$APALACHE_BIN" version
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/typecheck" "$TLA_SPEC"
+  run_apalache_model_check check 1 "$APALACHE_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/check" \
+    --config="$TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$APALACHE_LENGTH" \
+    "$TLA_SPEC"
+}
+
+# Apalache 0.63.0 `simulate` initializes fresh per-JVM OS entropy (no fixed seed
+# 0), so running N parallel shards of (40 / N) runs explores 40 independent
+# randomized symbolic executions of length 24, verified non-vacuously via
+# `Symbolic runs left: N-1` .. `Symbolic runs left: 1` + `The outcome is: NoError`.
+run_stage_5b_safety_sim_shard() {
+  local shard_idx="$1"
+  local shard_total="$2"
+  local shard_runs="$3"
+  if [[ "$shard_idx" -eq 1 ]]; then
+    echo "=== [5b/5] Apalache Deep Randomized Simulation (length=24, max-run=40, shards=${shard_total}) ==="
+  fi
+  run_apalache_model_check simulate "$shard_runs" 24 \
+    --out-dir="$FORMAL_RUN_DIR/simulate-s${shard_idx}" \
     --config="$TLA_CFG" \
     --smt-encoding=arrays \
     --length=24 \
-    --max-run=40 \
+    --max-run="$shard_runs" \
     "$TLA_SPEC"
-fi
+}
 
-echo "=== [5c/5] Apalache Quantitative Min-Time-Advance Work-Span Check (length=$WORKSPAN_LENGTH) ==="
-"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/ws-typecheck" "$WS_TLA_SPEC"
-"$APALACHE_BIN" check \
-  --out-dir="$RUN_DIR/ws-check" \
-  --config="$WS_TLA_CFG" \
-  --smt-encoding=arrays \
-  --length="$WORKSPAN_LENGTH" \
-  "$WS_TLA_SPEC"
+run_stage_5c_ws_check() {
+  echo "=== [5c/5] Apalache Quantitative Min-Time-Advance Work-Span Check (length=$WORKSPAN_LENGTH) ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/ws-typecheck" "$WS_TLA_SPEC"
+  run_apalache_model_check check 1 "$WORKSPAN_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/ws-check" \
+    --config="$WS_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$WORKSPAN_LENGTH" \
+    "$WS_TLA_SPEC"
+}
 
-echo "=== [5d/5] Apalache Symbolic Pin-Rescue & Recycled-Gap Check (length=$APALACHE_LENGTH) ==="
-"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/pin-typecheck" "$PIN_TLA_SPEC"
-"$APALACHE_BIN" check \
-  --out-dir="$RUN_DIR/pin-check" \
-  --config="$PIN_TLA_CFG" \
-  --smt-encoding=arrays \
-  --length="$APALACHE_LENGTH" \
-  "$PIN_TLA_SPEC"
+run_stage_5d_pin_check() {
+  echo "=== [5d/5] Apalache Symbolic Pin-Rescue & Recycled-Gap Check (length=$APALACHE_LENGTH) ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/pin-typecheck" "$PIN_TLA_SPEC"
+  run_apalache_model_check check 1 "$APALACHE_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/pin-check" \
+    --config="$PIN_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$APALACHE_LENGTH" \
+    "$PIN_TLA_SPEC"
+}
 
-if [[ "$MODE" == "quick" ]]; then
+run_stage_5e_pin_sim() {
   echo "=== [5e/5] Apalache Randomized Pin-Rescue Simulation (length=20, max-run=30) ==="
-  "$APALACHE_BIN" simulate \
-    --out-dir="$RUN_DIR/pin-simulate" \
+  run_apalache_model_check simulate 30 20 \
+    --out-dir="$FORMAL_RUN_DIR/pin-simulate" \
     --config="$PIN_TLA_CFG" \
     --smt-encoding=arrays \
     --length=20 \
     --max-run=30 \
     "$PIN_TLA_SPEC"
-fi
+}
 
-echo "=== [5f/5] Apalache Symbolic Phase-4 Delta-to-RSet Demotion Check (length=$APALACHE_LENGTH) ==="
-"$APALACHE_BIN" typecheck --out-dir="$RUN_DIR/delta-typecheck" "$DELTA_TLA_SPEC"
-"$APALACHE_BIN" check \
-  --out-dir="$RUN_DIR/delta-check" \
-  --config="$DELTA_TLA_CFG" \
-  --smt-encoding=arrays \
-  --length="$APALACHE_LENGTH" \
-  "$DELTA_TLA_SPEC"
+run_stage_5f_delta_check() {
+  echo "=== [5f/5] Apalache Symbolic Phase-4 Delta-to-RSet Demotion Check (length=$APALACHE_LENGTH) ==="
+  run_apalache_typecheck --out-dir="$FORMAL_RUN_DIR/delta-typecheck" "$DELTA_TLA_SPEC"
+  run_apalache_model_check check 1 "$APALACHE_LENGTH" \
+    --out-dir="$FORMAL_RUN_DIR/delta-check" \
+    --config="$DELTA_TLA_CFG" \
+    --smt-encoding=arrays \
+    --length="$APALACHE_LENGTH" \
+    "$DELTA_TLA_SPEC"
+}
 
-if [[ "$MODE" == "quick" ]]; then
-  echo "=== [5g/5] Apalache Randomized Phase-4 Delta-to-RSet Simulation (length=20, max-run=30) ==="
-  "$APALACHE_BIN" simulate \
-    --out-dir="$RUN_DIR/delta-simulate" \
+run_stage_5g_delta_sim_shard() {
+  local shard_idx="$1"
+  local shard_total="$2"
+  local shard_runs="$3"
+  if [[ "$shard_idx" -eq 1 ]]; then
+    echo "=== [5g/5] Apalache Randomized Phase-4 Delta-to-RSet Simulation (length=20, max-run=30, shards=${shard_total}) ==="
+  fi
+  run_apalache_model_check simulate "$shard_runs" 20 \
+    --out-dir="$FORMAL_RUN_DIR/delta-simulate-s${shard_idx}" \
     --config="$DELTA_TLA_CFG" \
     --smt-encoding=arrays \
     --length=20 \
-    --max-run=30 \
+    --max-run="$shard_runs" \
     "$DELTA_TLA_SPEC"
+}
+
+# Sequential execution fallback (`--serial` / `FORMAL_SERIAL=1` / `FORMAL_JOBS=1`)
+if [[ "$MAX_FORMAL_JOBS" -le 1 ]]; then
+  run_lean_1_safety
+  run_lean_2_workspan
+  run_lean_2b_pin
+  run_lean_2c_delta
+  run_stage_3_workspan
+  run_stage_4_pacing
+  run_stage_4b_roofline
+  run_stage_4b_mca
+  run_stage_4c_genmc
+  run_stage_4d_tsa
+  run_stage_4d_cbmc
+  run_stage_4d_herd7
+  run_stage_4d_fuzz_wide
+  if [[ "$MODE" != "quick" ]]; then
+    run_stage_4d_fuzz_compressed
+  fi
+  run_stage_5a_safety_check
+  run_stage_5b_safety_sim_shard 1 1 40
+  run_stage_5c_ws_check
+  run_stage_5d_pin_check
+  run_stage_5e_pin_sim
+  run_stage_5f_delta_check
+  run_stage_5g_delta_sim_shard 1 1 30
+else
+  # Register DAG tasks in canonical display order [1/5 .. 5g/5], then execute
+  # in priority order under a weighted CPU budget + bounded concurrent JVM cap.
+  DAG_NAME=()
+  DAG_PRIO=()
+  DAG_WEIGHT=()
+  DAG_IS_APALACHE=()
+  DAG_CMD_STR=()
+  DAG_DONE=()
+  DAG_COUNT=0
+
+  register_dag_task() {
+    local name="$1"
+    local prio="$2"
+    local weight="$3"
+    local is_ap="$4"
+    shift 4
+    if [[ "$weight" -gt "$MAX_FORMAL_JOBS" ]]; then
+      weight="$MAX_FORMAL_JOBS"
+    fi
+    [[ "$weight" -lt 1 ]] && weight=1
+    DAG_NAME+=("$name")
+    DAG_PRIO+=("$prio")
+    DAG_WEIGHT+=("$weight")
+    DAG_IS_APALACHE+=("$is_ap")
+    DAG_CMD_STR+=("$(printf '%s\x1f' "$@")")
+    DAG_DONE+=(0)
+    DAG_COUNT=$((DAG_COUNT + 1))
+  }
+
+  # Match task weights 1-to-1 with sub-runner worker caps so concurrent fan-out
+  # is bounded by MAX_FORMAL_JOBS without hidden oversubscription.
+  GENMC_WEIGHT="$GENMC_SUB_JOBS"
+  CBMC_WEIGHT="$CBMC_SUB_JOBS"
+  PACING_WEIGHT="$PACING_SUB_JOBS"
+  TSA_WEIGHT="$TSA_SUB_JOBS"
+  HERD7_WEIGHT="$HERD7_SUB_JOBS"
+
+  register_dag_task "1_lean_safety"      30 1 0 run_lean_1_safety
+  register_dag_task "2_lean_workspan"    31 1 0 run_lean_2_workspan
+  register_dag_task "2b_lean_pin"        32 1 0 run_lean_2b_pin
+  register_dag_task "2c_lean_delta"      33 1 0 run_lean_2c_delta
+  register_dag_task "3_workspan_z3"      26 1 0 run_stage_3_workspan
+  register_dag_task "4_pacing_des"       28 "$PACING_WEIGHT" 0 run_stage_4_pacing
+  register_dag_task "4b_roofline"        27 1 0 run_stage_4b_roofline
+  register_dag_task "4b_mca"             34 1 0 run_stage_4b_mca
+  register_dag_task "4c_genmc_dpor"      10 "$GENMC_WEIGHT" 0 run_stage_4c_genmc
+  register_dag_task "4d_clang_tsa"       37 "$TSA_WEIGHT" 0 run_stage_4d_tsa
+  register_dag_task "4d_cbmc_real_c"     12 "$CBMC_WEIGHT" 0 run_stage_4d_cbmc
+  register_dag_task "4d_herd7_armv8"     25 "$HERD7_WEIGHT" 0 run_stage_4d_herd7
+  register_dag_task "4d_libfuzzer_wide"  35 1 0 run_stage_4d_fuzz_wide
+  if [[ "$MODE" != "quick" ]]; then
+    register_dag_task "4d_libfuzzer_comp" 36 1 0 run_stage_4d_fuzz_compressed
+  fi
+  register_dag_task "5a_tla_safety_chk"  22 1 1 run_stage_5a_safety_check
+  SIM_SHARDS=$(( MAX_APALACHE_JOBS >= 3 ? 2 : 1 ))
+  SIM_PER_SHARD=$(( 40 / SIM_SHARDS ))
+  SIM_5B_INDICES=()
+  for ((si = 1; si <= SIM_SHARDS; si++)); do
+    sruns="$SIM_PER_SHARD"
+    if [[ "$si" -eq "$SIM_SHARDS" ]]; then
+      sruns=$(( 40 - SIM_PER_SHARD * (SIM_SHARDS - 1) ))
+    fi
+    SIM_5B_INDICES+=("$DAG_COUNT")
+    register_dag_task "5b_tla_safety_sim_${si}of${SIM_SHARDS}" "$((18 + si))" 1 1 \
+      run_stage_5b_safety_sim_shard "$si" "$SIM_SHARDS" "$sruns"
+  done
+  register_dag_task "5c_tla_workspan_chk" 15 1 1 run_stage_5c_ws_check
+  register_dag_task "5d_tla_pin_chk"      45 1 1 run_stage_5d_pin_check
+  register_dag_task "5e_tla_pin_sim"      44 1 1 run_stage_5e_pin_sim
+  register_dag_task "5f_tla_delta_chk"    24 1 1 run_stage_5f_delta_check
+  DSIM_SHARDS=$(( MAX_APALACHE_JOBS >= 4 ? 2 : 1 ))
+  DSIM_PER_SHARD=$(( 30 / DSIM_SHARDS ))
+  SIM_5G_INDICES=()
+  for ((di = 1; di <= DSIM_SHARDS; di++)); do
+    druns="$DSIM_PER_SHARD"
+    if [[ "$di" -eq "$DSIM_SHARDS" ]]; then
+      druns=$(( 30 - DSIM_PER_SHARD * (DSIM_SHARDS - 1) ))
+    fi
+    SIM_5G_INDICES+=("$DAG_COUNT")
+    register_dag_task "5g_tla_delta_sim_${di}of${DSIM_SHARDS}" "$((39 + di))" 1 1 \
+      run_stage_5g_delta_sim_shard "$di" "$DSIM_SHARDS" "$druns"
+  done
+
+  if [[ "$DAG_COUNT" -le 0 ]]; then
+    echo "ERROR: zero formal DAG tasks registered!" >&2
+    exit 1
+  fi
+
+  SCHED_ORDER=()
+  DAG_KEYS=()
+  for ((i = 0; i < DAG_COUNT; i++)); do
+    DAG_KEYS+=("$(printf '%04d_%04d' "${DAG_PRIO[$i]}" "$i")")
+  done
+  while IFS= read -r key; do
+    [[ -z "$key" ]] && continue
+    idx_oct="${key#*_}"
+    SCHED_ORDER+=("$((10#$idx_oct))")
+  done < <(printf '%s\n' ${DAG_KEYS[@]+"${DAG_KEYS[@]}"} | LC_ALL=C sort)
+
+  if [[ "${#SCHED_ORDER[@]}" -ne "$DAG_COUNT" ]]; then
+    echo "ERROR: DAG schedule sort mismatch (${#SCHED_ORDER[@]} != ${DAG_COUNT})!" >&2
+    exit 1
+  fi
+
+  DAG_START_S=$SECONDS
+  echo "[FORMAL DAG] Parallel execution enabled (mode=${MODE}, budget=${MAX_FORMAL_JOBS}, apalache_jobs=${MAX_APALACHE_JOBS}, tasks=${DAG_COUNT})" >&2
+
+  LAUNCHED=()
+  for ((i = 0; i < DAG_COUNT; i++)); do
+    LAUNCHED+=(0)
+  done
+
+  ACTIVE_PIDS=()
+  ACTIVE_SLOTS=()
+  ACTIVE_START=()
+  USED_WEIGHT=0
+  USED_APALACHE=0
+  FINISHED_COUNT=0
+  DAG_FAILED=0
+  FAILED_TASK_IDX=-1
+
+  while [[ "$FINISHED_COUNT" -lt "$DAG_COUNT" && "$DAG_FAILED" -eq 0 ]]; do
+    launched_any=0
+    for tidx in ${SCHED_ORDER[@]+"${SCHED_ORDER[@]}"}; do
+      [[ "${LAUNCHED[$tidx]}" -eq 1 ]] && continue
+      w="${DAG_WEIGHT[$tidx]}"
+      is_ap="${DAG_IS_APALACHE[$tidx]}"
+      if [[ "$is_ap" -eq 1 && "$USED_APALACHE" -ge "$MAX_APALACHE_JOBS" ]]; then
+        continue
+      fi
+      if [[ "${#ACTIVE_PIDS[@]}" -gt 0 && $((USED_WEIGHT + w)) -gt "$MAX_FORMAL_JOBS" ]]; then
+        continue
+      fi
+      LAUNCHED[$tidx]=1
+      USED_WEIGHT=$((USED_WEIGHT + w))
+      if [[ "$is_ap" -eq 1 ]]; then
+        USED_APALACHE=$((USED_APALACHE + 1))
+      fi
+      raw_cmd="${DAG_CMD_STR[$tidx]}"
+      cmd_arr=()
+      while IFS= read -r -d $'\x1f' tok; do
+        cmd_arr+=("$tok")
+      done < <(printf '%s' "$raw_cmd")
+      task_tmp="$FORMAL_RUN_DIR/tmp_task_${tidx}"
+      mkdir -p "$task_tmp"
+      log_file="$FORMAL_RUN_DIR/dag_${tidx}.log"
+      rc_file="$FORMAL_RUN_DIR/rc_${tidx}"
+      rm -f "$rc_file" "${rc_file}.tmp"
+      echo "[FORMAL START] ${DAG_NAME[$tidx]} (weight=${w}, used=${USED_WEIGHT}/${MAX_FORMAL_JOBS})" >&2
+      (
+        set +e
+        trc=1
+        publish_dag_rc() {
+          printf '%s\n' "$trc" > "${rc_file}.tmp" 2>/dev/null && \
+            mv -f "${rc_file}.tmp" "$rc_file" 2>/dev/null || true
+        }
+        trap publish_dag_rc EXIT
+        trap 'trc=143; exit 143' TERM
+        ( set -e; TMPDIR="$task_tmp" "${cmd_arr[@]}" )
+        trc=$?
+        exit "$trc"
+      ) >"$log_file" 2>&1 &
+      ACTIVE_PIDS+=("$!")
+      ACTIVE_SLOTS+=("$tidx")
+      ACTIVE_START+=("$SECONDS")
+      launched_any=1
+    done
+
+    next_pids=()
+    next_slots=()
+    next_starts=()
+    reaped_any=0
+    for ((ai = 0; ai < ${#ACTIVE_PIDS[@]}; ai++)); do
+      pid="${ACTIVE_PIDS[$ai]}"
+      tidx="${ACTIVE_SLOTS[$ai]}"
+      tstart="${ACTIVE_START[$ai]}"
+      rc_file="$FORMAL_RUN_DIR/rc_${tidx}"
+      if [[ -f "$rc_file" ]] || is_pid_dead_or_zombie "$pid"; then
+        set +e
+        wait "$pid" 2>/dev/null
+        wrc=$?
+        set -e
+        if [[ -f "$rc_file" ]]; then
+          rc="$(cat "$rc_file" 2>/dev/null || echo 1)"
+        else
+          rc=$(( wrc != 0 ? wrc : 1 ))
+        fi
+        el=$((SECONDS - tstart))
+        DAG_DONE[$tidx]=1
+        FINISHED_COUNT=$((FINISHED_COUNT + 1))
+        USED_WEIGHT=$((USED_WEIGHT - DAG_WEIGHT[$tidx]))
+        if [[ "${DAG_IS_APALACHE[$tidx]}" -eq 1 ]]; then
+          USED_APALACHE=$((USED_APALACHE - 1))
+        fi
+        reaped_any=1
+        if [[ "$rc" != "0" ]]; then
+          echo "[FORMAL FAIL in ${el}s] ${DAG_NAME[$tidx]} (rc=${rc})" >&2
+          DAG_FAILED=1
+          if [[ "$FAILED_TASK_IDX" -lt 0 ]]; then
+            FAILED_TASK_IDX="$tidx"
+          fi
+        else
+          echo "[FORMAL PASS in ${el}s] ${DAG_NAME[$tidx]} (${FINISHED_COUNT}/${DAG_COUNT})" >&2
+        fi
+      else
+        next_pids+=("$pid")
+        next_slots+=("$tidx")
+        next_starts+=("$tstart")
+      fi
+    done
+    ACTIVE_PIDS=(${next_pids[@]+"${next_pids[@]}"})
+    ACTIVE_SLOTS=(${next_slots[@]+"${next_slots[@]}"})
+    ACTIVE_START=(${next_starts[@]+"${next_starts[@]}"})
+
+    if [[ "$DAG_FAILED" -ne 0 ]]; then
+      terminate_active_pids
+      break
+    fi
+
+    if [[ "$reaped_any" -eq 0 && "$launched_any" -eq 0 && "$FINISHED_COUNT" -lt "$DAG_COUNT" ]]; then
+      sleep 0.15 2>/dev/null || sleep 1
+    fi
+  done
+
+  # Replay captured logs in canonical stage order [1/5 .. 5g/5]; on failure,
+  # also replay any partial in-flight sibling logs for forensic visibility.
+  for ((i = 0; i < DAG_COUNT; i++)); do
+    if [[ ( "${DAG_DONE[$i]}" -eq 1 || "$DAG_FAILED" -ne 0 ) && -f "$FORMAL_RUN_DIR/dag_${i}.log" ]]; then
+      cat "$FORMAL_RUN_DIR/dag_${i}.log"
+    fi
+  done
+
+  if [[ "$DAG_FAILED" -ne 0 || "$FINISHED_COUNT" -ne "$DAG_COUNT" ]]; then
+    if [[ "$FAILED_TASK_IDX" -ge 0 ]]; then
+      echo "=== [FORMAL DAG FAILURE] Stage '${DAG_NAME[$FAILED_TASK_IDX]}' failed ===" >&2
+      if [[ -f "$FORMAL_RUN_DIR/dag_${FAILED_TASK_IDX}.log" ]]; then
+        tail -n 60 "$FORMAL_RUN_DIR/dag_${FAILED_TASK_IDX}.log" >&2
+      fi
+    fi
+    exit 1
+  fi
+
+  verify_sim_shards_distinct() {
+    local label="$1"
+    local idx1="$2"
+    local idx2="$3"
+    local seq1 seq2
+    seq1="$(grep -E '^Step [0-9]+: randomly picked transition #[0-9]+' "$FORMAL_RUN_DIR/dag_${idx1}.log" || true)"
+    seq2="$(grep -E '^Step [0-9]+: randomly picked transition #[0-9]+' "$FORMAL_RUN_DIR/dag_${idx2}.log" || true)"
+    if [[ -z "$seq1" || -z "$seq2" ]]; then
+      echo "ERROR: ${label} simulation shards did not log non-empty random transition sequences!" >&2
+      exit 1
+    fi
+    if [[ "$seq1" == "$seq2" ]]; then
+      echo "ERROR: ${label} simulation shards explored identical transition sequences (vacuous shard entropy)!" >&2
+      exit 1
+    fi
+  }
+  if [[ "${#SIM_5B_INDICES[@]}" -ge 2 ]]; then
+    verify_sim_shards_distinct "[5b/5]" "${SIM_5B_INDICES[0]}" "${SIM_5B_INDICES[1]}"
+  fi
+  if [[ "${#SIM_5G_INDICES[@]}" -ge 2 ]]; then
+    verify_sim_shards_distinct "[5g/5]" "${SIM_5G_INDICES[0]}" "${SIM_5G_INDICES[1]}"
+  fi
+
+  DAG_TOTAL_S=$((SECONDS - DAG_START_S))
+  echo "[FORMAL DAG] Completed all ${DAG_COUNT} verification tasks in ${DAG_TOTAL_S}s." >&2
 fi
 
 if [[ "$GENMC_RAN" -eq 1 ]]; then
-  echo "ALL HELIX GC 6-LAYER FORMAL SAFETY, QUANTITATIVE & WEAK-MEMORY CHECKS PASSED."
+  echo "ALL HELIX GC 7-LAYER FORMAL SAFETY, QUANTITATIVE & WEAK-MEMORY CHECKS PASSED."
 else
   echo "HELIX GC LAYERS 1-5 PASSED (Layer 6 GenMC skipped — install genmc or 'docker pull genmc/genmc', or pass REQUIRE_GENMC=1 to fail-closed)."
 fi
