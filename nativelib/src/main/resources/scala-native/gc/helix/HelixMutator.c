@@ -495,10 +495,18 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
                 }
                 GC_MutatorThreadState managedState =
                     GC_MutatorThreadState_Managed;
-                (void)atomic_compare_exchange_strong_explicit(
-                    &self->state, &managedState,
-                    GC_MutatorThreadState_Unmanaged, memory_order_release,
-                    memory_order_acquire);
+                if (atomic_compare_exchange_strong_explicit(
+                        &self->state, &managedState,
+                        GC_MutatorThreadState_Unmanaged, memory_order_release,
+                        memory_order_acquire)) {
+                    atomic_thread_fence(memory_order_seq_cst);
+                    if (HelixMutatorThread_IsAtSafepoint(self) &&
+                        UNLIKELY(
+                            atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                                 memory_order_relaxed))) {
+                        HelixSynchronizer_NotifyMutatorSafepoint(self);
+                    }
+                }
             } else {
                 intptr_t rollbackExpected = tagged;
                 if (!atomic_compare_exchange_strong_explicit(
@@ -513,6 +521,17 @@ void HelixMutatorThread_Admit(MutatorThread *self) {
                                              memory_order_acquire) ==
                             GC_MutatorThreadState_Managed) {
                         return;
+                    }
+                } else {
+                    // Full Fsc Dekker pair with `acquireCommonLocked`'s
+                    // `store(g_helixTtspTarget) + fence(seq_cst) ->
+                    // IsAtSafepoint` check (verified under RC11 & ARMv8 by
+                    // `ttsp_target_wake_dpor.c`).
+                    atomic_thread_fence(memory_order_seq_cst);
+                    if (UNLIKELY(
+                            atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                                 memory_order_relaxed))) {
+                        HelixSynchronizer_NotifyMutatorSafepoint(self);
                     }
                 }
             }
@@ -618,9 +637,15 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
         atomic_store_explicit(&self->stackTop, top, memory_order_release);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                               memory_order_release);
+        // Full Fsc Dekker fence ordering BOTH `stackTop` and `state` stores
+        // ahead of `HelixSynchronizer_ttspActive` load (paired with
+        // coordinator's `store(ttspActive/g_helixTtspTarget) + fence(seq_cst)
+        // -> IsAtSafepoint`, verified under RC11 & ARMv8 by
+        // `ttsp_target_wake_dpor.c`).
+        atomic_thread_fence(memory_order_seq_cst);
         if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                           memory_order_relaxed))) {
-            HelixSynchronizer_NotifyMutatorSafepoint();
+            HelixSynchronizer_NotifyMutatorSafepoint(self);
         }
     } else {
         atomic_store_explicit(&self->stackTop, 0, memory_order_relaxed);
@@ -640,9 +665,10 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                       memory_order_relaxed))) {
-        HelixSynchronizer_NotifyMutatorSafepoint();
+        HelixSynchronizer_NotifyMutatorSafepoint(self);
     }
 }
 
@@ -667,9 +693,10 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
     atomic_store_explicit(&self->inHost, true, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                       memory_order_relaxed))) {
-        HelixSynchronizer_NotifyMutatorSafepoint();
+        HelixSynchronizer_NotifyMutatorSafepoint(self);
     }
 }
 

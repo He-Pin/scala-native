@@ -334,14 +334,15 @@ helixReleaseContiguousRangeBoundary(MutatorThread *selfT, HelixHeap *heap,
     stackTopMark = (word_t)&stackTopMark;
     atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
                           memory_order_release);
-    // Use seq_cst Dekker pairing with `HelixSynchronizer_ttspActive` so a
-    // concurrent STW initiator cannot miss this Unmanaged transition while we
-    // miss `ttspActive == true` and skip `NotifyMutatorSafepoint()`.
+    // Full Fsc Dekker fence ordering BOTH `stackTop` and `state` stores ahead
+    // of `HelixSynchronizer_ttspActive` load (paired with coordinator's
+    // `fence(seq_cst) -> IsAtSafepoint`, verified under RC11 & ARMv8).
     atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
-                          memory_order_seq_cst);
+                          memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
-                                      memory_order_seq_cst))) {
-        HelixSynchronizer_NotifyMutatorSafepoint();
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_NotifyMutatorSafepoint(selfT);
     }
     helixReleaseContiguousRangeBody(heap, startId, runLen, aggressive);
     HelixMutatorThread_Admit(selfT);

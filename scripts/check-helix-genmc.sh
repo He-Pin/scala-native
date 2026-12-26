@@ -58,6 +58,7 @@ KERNELS=(
   "termination_rendezvous_dpor.c"
   "caffeine_mpsc_drain_dpor.c"
   "workqueue_mpsc_dpor.c"
+  "ttsp_target_wake_dpor.c"
 )
 
 # Resolve GenMC runner backend (native binary or Docker image).

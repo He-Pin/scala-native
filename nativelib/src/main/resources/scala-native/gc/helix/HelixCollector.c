@@ -191,7 +191,24 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         return handleEvacAbortReturn(heap, evacDomain, srcRegion, obj);
     }
     HelixObject_AssertLockWords(obj, origHeader);
-    if (HelixBitmap_Test(&heap->pinBitmap, srcGranule)) {
+    // Fast-path skip `pinBitmap` when `HELIX_REGION_FLAG_PIN_BITMAP_DIRTY` is
+    // clear, avoiding demand-zero RSS faults and L2/L3 misses across unpinned
+    // regions. Soundness:
+    //   1. To-Space invariant: every Managed mutator reference to a CSet region
+    //      either pre-existed Init-STW (so its region was cycle-pinned and
+    //      excluded from `csetTable`) or was relocated to To-Space by the load
+    //      barrier before any `scalanative_GC_helix_pin` call; newly allocated
+    //      regions are never in `csetTable`.
+    //   2. Pre-existing permanent pins were stamped with `PIN_BITMAP_DIRTY`
+    //      before Init-STW (happens-before evacuation) and the flag is cleared
+    //      only in `HelixHeap_ClearRegionMetadata` (`HelixHeap.c:3501`) after
+    //      region reclaim.
+    //   3. Defense-in-depth for any raw/synthetic concurrent CSet pin: both
+    //      `HelixBarrier.c:646-656` and the post-CAS check below propagate the
+    //      pin onto `copy` if forwarding raced with pinning.
+    if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
+                                     HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
+                 HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
         return obj;
     }
 
@@ -365,6 +382,12 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
 
     if (installed) {
 #ifdef USES_SEPARATE_LOCKWORD
+        // Separate-lockWord boundary (32-bit / non-compact-header builds only;
+        // default 64-bit compact single-word headers carry lockWord inside the
+        // forwarding-CAS header word above): synchronize any lockWord mutation
+        // that raced before forwarding became visible using a CAS against
+        // `copiedLw` so a newer post-forwarding update on `copy` is never
+        // clobbered by a stale value read from `obj`.
         uint32_t latestLw =
             __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
         if (UNLIKELY(latestLw != copiedLw)) {
@@ -377,6 +400,20 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
+        // Defense-in-depth post-CAS pin propagation: if a concurrent pin
+        // stamped `srcRegion` between our pre-copy check and forwarding CAS,
+        // propagate the permanent pin bit to `copy` (zero cost on unpinned
+        // regions; `srcRegion` is already hot in L1).
+        if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
+                                         HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
+                     HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
+            uint32_t dstIdx = HelixHeap_RegionIndex(heap, (uintptr_t)copy);
+            HelixRegion *dstRegion = &heap->regions[dstIdx];
+            HelixRegion_SetFlag(dstRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+            if (HelixBitmap_SetAtomic(&heap->pinBitmap, copyGranule)) {
+                HelixRegion_AddPermanentPin(dstRegion);
+            }
+        }
 
         if (csetTag == HELIX_CSET_YOUNG) {
             if (UNLIKELY(HelixRegion_HasFlag(srcRegion,

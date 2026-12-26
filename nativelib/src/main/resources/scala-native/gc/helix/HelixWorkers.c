@@ -325,6 +325,13 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     int rawProcs = getProcessorCount();
     int nprocs = HelixMemoryControl_ResolveEffectiveProcsLocked(heap, rawProcs);
+    // Explicit `GC_HELIX_THREADS` overrides `GC_NPROCS`; only apply
+    // `envNprocsCap` when no explicit `GC_HELIX_THREADS` was configured.
+    if (heap->envGcThreads == 0 && heap->envNprocsCap > 0 &&
+        heap->envNprocsCap < nprocs) {
+        nprocs = heap->envNprocsCap;
+    }
+    heap->resolvedNprocs = nprocs;
     int perfProcs = getPerformanceCoreCount(rawProcs);
     if (perfProcs < 1) {
         perfProcs = 1;
@@ -342,6 +349,7 @@ static void resolveThreadCountsLocked(HelixHeap *heap) {
         heap->platform, nprocs, perfProcs, isEco, heap->envGcThreads,
         compileThreads, &heap->normalGcThreads, &heap->chasingGcThreads);
 #else
+    heap->resolvedNprocs = 1;
     heap->perfCoreCount = 1;
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;

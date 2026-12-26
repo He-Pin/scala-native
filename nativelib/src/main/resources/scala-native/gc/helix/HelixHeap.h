@@ -652,6 +652,8 @@ typedef struct HelixHeap {
     // Lazy worker pool (normal concurrency + on-demand chasing mode core burst)
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) int envGcThreads;
+    int envNprocsCap;
+    int resolvedNprocs;
     int normalGcThreads;
     int chasingGcThreads;
     int perfCoreCount;
@@ -1654,6 +1656,9 @@ uint32_t HelixHeap_CountDisjointFreeRunsEx(HelixHeap *heap, uint32_t span,
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
 void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
+void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
+                                      const uint32_t *regionIds,
+                                      uint32_t count);
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);
 void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,

@@ -255,6 +255,10 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         "gc": gc,
         "exists": path.exists(),
         "phases": {},
+        "concurrent_phases": {},
+        "crdt_cnt": 0,
+        "crdt_total_ms": 0.0,
+        "crdt_max_ms": 0.0,
         "max_stw_ms": 0.0,
         "max_work_ms": 0.0,
         "max_ttsp_ms": 0.0,
@@ -282,10 +286,15 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         phase_total: Dict[str, List[float]] = defaultdict(list)
         phase_work: Dict[str, List[float]] = defaultdict(list)
         phase_ttsp: Dict[str, List[float]] = defaultdict(list)
+        conc_total: Dict[str, List[float]] = defaultdict(list)
+        conc_work: Dict[str, List[float]] = defaultdict(list)
         top_events: List[Tuple[float, float, float, str]] = []
         with path.open("r", errors="replace") as f:
             for row in csv.reader(f):
-                if not row or row[0].strip() != "stw_pause":
+                if not row:
+                    continue
+                ev_type = row[0].strip()
+                if ev_type not in ("stw_pause", "concurrent_phase"):
                     continue
                 if len(row) < 6:
                     out["malformed_rows"] += 1
@@ -300,6 +309,10 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
                     continue
                 if tot_ns < 0 or work_ns < 0 or ttsp_ns < 0:
                     out["malformed_rows"] += 1
+                    continue
+                if ev_type == "concurrent_phase":
+                    conc_work[phase].append(work_ns / 1e6)
+                    conc_total[phase].append(tot_ns / 1e6)
                     continue
                 ttsp_ms = ttsp_ns / 1e6
                 work_ms = work_ns / 1e6
@@ -358,6 +371,21 @@ def parse_gc_stats_csv(path: Path, gc: str) -> Dict[str, Any]:
         out["grp_max_ms"] = round(max(g_vals), 3) if g_vals else 0.0
         out["full_stw_count"] = len(f_vals)
         out["full_max_ms"] = round(max(f_vals), 3) if f_vals else 0.0
+        out["concurrent_phases"] = {}
+        for cp_name in sorted(conc_total.keys()):
+            ctvals = conc_total[cp_name]
+            cwvals = conc_work[cp_name]
+            out["concurrent_phases"][cp_name] = {
+                "count": len(ctvals),
+                "total_ms": round(sum(ctvals), 3),
+                "p99_ms": round(pct(ctvals, 0.99), 3),
+                "max_ms": round(max(ctvals), 3),
+                "work_max_ms": round(max(cwvals), 3),
+            }
+        crdt_vals = conc_total.get("old_crdt", [])
+        out["crdt_cnt"] = len(crdt_vals)
+        out["crdt_total_ms"] = round(sum(crdt_vals), 3) if crdt_vals else 0.0
+        out["crdt_max_ms"] = round(max(crdt_vals), 3) if crdt_vals else 0.0
         out["top_pauses"] = [
             {
                 "total_ms": round(t, 3),

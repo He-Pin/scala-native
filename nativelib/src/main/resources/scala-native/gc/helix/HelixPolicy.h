@@ -201,6 +201,8 @@ bool HelixPolicy_HasUsableRecycledGapHeadroom(size_t recycledGapBytes,
                                               size_t tlabMinRefillSize,
                                               uint32_t recycledGapMisses);
 
+#define HELIX_YOUNG_STORM_MIN_REGIONS 4U
+
 bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in);
 
 void HelixPolicy_ComputeYoungCSetBudget(const HelixYoungBudgetInput *in,

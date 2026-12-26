@@ -2575,12 +2575,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         atomic_load_explicit(&heap->freeRegionCount, memory_order_relaxed);
     uint32_t inlineTarget = 0U;
     if (freeBeforeReclaim <= reserveREnd + 8U) {
-        if (heap->regionSize <= ((size_t)512U << 10)) {
-            inlineTarget = 16U;
-        } else if (heap->regionSize <= ((size_t)2U << 20)) {
-            inlineTarget = 4U;
-        } else {
+        if (heap->regionSize <= ((size_t)2U << 20)) {
             inlineTarget = 2U;
+        } else {
+            inlineTarget = 1U;
         }
     }
     atomic_store_explicit(&heap->activeYoungToSpaceReserve, 0U,
@@ -2615,7 +2613,6 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                     if (!canDeferReclaim || reclaimed < inlineTarget) {
                         HelixHeap_FreeRegion(heap, i);
                     } else {
-                        HelixHeap_DeferFreeRegionSTW(heap, i);
                         heap->youngReclaimIds[deferredYoungReclaim++] = i;
                     }
                     reclaimed++;
@@ -2675,6 +2672,10 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 }
             }
         }
+    }
+    if (deferredYoungReclaim > 0U) {
+        HelixHeap_DeferFreeYoungBatchSTW(heap, heap->youngReclaimIds,
+                                         deferredYoungReclaim);
     }
     if (scrubCount > 0U) {
         helix_scrubPinnedCSetRegionsSTW(heap, scrubIds, scrubCount);
@@ -2948,6 +2949,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     if (deferredYoungReclaim > 0U) {
         HelixHeap_FinishDeferredReclaim(heap, heap->youngReclaimIds,
                                         deferredYoungReclaim, oldActiveNow);
+    }
+    if (reclaimed >= 64U) {
+        HelixWorkQueue_TrimFreeLists(&heap->youngWorkQueue);
     }
     HelixHeap_RefillEmergencyReserve(heap);
     HelixMemoryControl_OnGcCycleEnd(heap, false, cycleStartNs, nowNs,

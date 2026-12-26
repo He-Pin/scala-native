@@ -186,7 +186,8 @@ void helix_workerOldEvacGroup(HelixHeap *heap, int workerId) {
 
     for (;;) {
         HelixSynchronizer_YieldIfStopPending();
-        if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
+        if (localChunks > 0ULL &&
+            UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                           memory_order_acquire))) {
             atomic_store_explicit(&heap->taskSlicePreempted, true,
                                   memory_order_release);
@@ -455,9 +456,11 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
     //     (YOUNG/SURVIVOR) in 1 CAS with zero card-table DRAM reads.
     //   - Fine Gear: claims bounded 64-card (32 KiB) slices aligned to 64-bit
     //     `rset->words[]` entries, bounding preemption latency & work skew.
+    uint64_t localProgressUnits = 0ULL;
     for (;;) {
         HelixSynchronizer_YieldIfStopPending();
-        if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
+        if (localProgressUnits > 0ULL &&
+            UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                           memory_order_acquire))) {
             atomic_store_explicit(&heap->taskSlicePreempted, true,
                                   memory_order_release);
@@ -467,6 +470,7 @@ void helix_workerOldUpdateRefs(HelixHeap *heap, int workerId) {
             atomic_load_explicit(&heap->oldPhase4Cursor, memory_order_relaxed);
         if (cur >= totalCards)
             break;
+        localProgressUnits++;
 
         uint32_t rIdx = (uint32_t)(cur >> cardsPerRegionShift);
         size_t regionBaseCard = (size_t)rIdx << cardsPerRegionShift;
@@ -753,11 +757,13 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
     oldGroupLateCtxInit(&lateCtx);
     OldGroupUpdateCtx lvbCtx = {&lateCtx, gIdx, hasFutureGroups, 0ULL};
     HelixWorkChunk *chunk;
+    uint64_t localDrainedChunks = 0ULL;
     for (;;) {
         if (isConcurrent) {
             HelixSynchronizer_YieldIfStopPending();
         }
-        if (UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
+        if (localDrainedChunks > 0ULL &&
+            UNLIKELY(atomic_load_explicit(&heap->oldPhase4PreemptRequested,
                                           memory_order_acquire))) {
             atomic_store_explicit(&heap->taskSlicePreempted, true,
                                   memory_order_release);
@@ -766,6 +772,7 @@ void helix_workerOldDrainLvbCopies(HelixHeap *heap, bool isConcurrent) {
         chunk = HelixWorkQueue_PopChunk(&heap->oldLvbCopyQueue);
         if (chunk == NULL)
             break;
+        localDrainedChunks++;
         for (size_t i = 0; i < chunk->count; i++) {
             Object *copy = (Object *)chunk->items[i];
             if (copy == NULL || !HelixHeap_ContainsPtr(heap, copy))
@@ -1107,21 +1114,31 @@ void helix_updateOldTriggerAfterMajorGC(HelixHeap *heap,
 // returning (OldReclosePreemptGate — deadlock-free even if csetCount == 0).
 static void helix_servicePreemptedYoungInOldPhase4(HelixHeap *heap,
                                                    bool callerIsMutator) {
+    // Always clear both preemption request flags BEFORE evaluating the
+    // anti-storm throttle and BEFORE touching `youngGcBlocked`, so suppressed
+    // 1..3-region requests can never re-trigger `bgThread` or loop without
+    // forward progress.
     atomic_store_explicit(&heap->oldPhase4PreemptRequested, false,
                           memory_order_release);
-    atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_seq_cst);
-    HelixHeap_NotifyGcProgress(heap);
+    atomic_store_explicit(&heap->bgRequestYoung, false, memory_order_release);
 
     uint32_t yNow =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_acquire);
     uint32_t yPin = atomic_load_explicit(&heap->lastYoungPinnedRegions,
                                          memory_order_acquire);
-    if (yNow > yPin) {
-        atomic_store_explicit(&heap->bgRequestYoung, false,
-                              memory_order_release);
-        HelixCollector_CollectYoung(heap, callerIsMutator);
+    uint32_t evacY = yNow > yPin ? (yNow - yPin) : 0U;
+    uint32_t freeNow =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
+    bool shouldRunYoung = (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+                          (evacY > 0U && freeNow <= reserveR);
+    if (!shouldRunYoung) {
+        return;
     }
 
+    atomic_store_explicit(&heap->youngGcBlocked, false, memory_order_seq_cst);
+    HelixHeap_NotifyGcProgress(heap);
+    HelixCollector_CollectYoung(heap, callerIsMutator);
     atomic_store_explicit(&heap->youngGcBlocked, true, memory_order_seq_cst);
     helix_waitYoungGcIdle(heap, callerIsMutator);
 }
@@ -2102,6 +2119,7 @@ final_mark_in_stw:;
     if (heap->groupPlan.groupCount > 0) {
         atomic_store_explicit(&heap->phase, HELIX_PHASE_OLD_BUILD_RSET,
                               memory_order_release);
+        uint64_t crdtStartNs = Time_current_nanos();
         size_t rsetCards = HelixHeap_CommittedCards(heap);
         bool swRSet = helix_enterUnmanagedForGcWork(callerIsMutator);
         for (uint32_t g = 0; g < heap->groupPlan.groupCount; g++) {
@@ -2113,6 +2131,11 @@ final_mark_in_stw:;
         }
         HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_BUILD_RSET, rsetCards,
                                   false);
+        uint64_t crdtEndNs = Time_current_nanos();
+        uint64_t crdtDurNs =
+            crdtEndNs >= crdtStartNs ? (crdtEndNs - crdtStartNs) : 0ULL;
+        HelixSynchronizer_RecordConcurrentPhase("old_crdt", crdtStartNs,
+                                                crdtDurNs, crdtDurNs);
         helix_leaveUnmanagedForGcWork(swRSet);
         helix_servicePendingYoungDuringOld(heap, callerIsMutator);
 
@@ -2783,6 +2806,11 @@ final_mark_in_stw:;
     jmx_stats_record_collection(cycleStartNs, endNs);
 
     mutex_unlock(&heap->gcCycleLock);
+    HelixWorkQueue_TrimFreeLists(&heap->oldMarkQueue);
+    HelixWorkQueue_TrimFreeLists(&heap->oldMarkYoungQueue);
+    HelixWorkQueue_TrimFreeLists(&heap->satbQueue);
+    HelixWorkQueue_TrimFreeLists(&heap->oldWeakRefQueue);
+    HelixWorkQueue_TrimFreeLists(&heap->oldLvbCopyQueue);
     HelixMemoryControl_OnGcCycleEnd(heap, true, cycleStartNs, endNs,
                                     emptyReclaimed + groupReclaimedTotal);
     HelixHeap_DecayFreeRegionsMode(heap, true);

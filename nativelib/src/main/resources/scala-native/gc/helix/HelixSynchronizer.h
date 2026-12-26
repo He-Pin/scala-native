@@ -80,13 +80,21 @@ bool HelixSynchronizer_OpenStatsFile(const char *path);
 void HelixSynchronizer_FlushStatsOnExit(void);
 uint64_t HelixSynchronizer_DiagSlowStwNs(void);
 
+// Record a concurrent GC phase duration (e.g. `old_crdt`) into `GC_STATS_FILE`
+// as a `concurrent_phase` CSV row (strictly outside STW; zero overhead when
+// stats are disabled, never mixed into `stw_pause` rows).
+void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
+                                             uint64_t startNs, uint64_t workNs,
+                                             uint64_t totalNs);
+
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
 
-// Wake any STW coordinator parked in event-driven TTSP wait as soon as a
-// mutator publishes its Unmanaged safepoint state (eliminates OS nanosleep
-// timer-coalescing wake slop on macOS XNU / oversubscribed hosts).
-void HelixSynchronizer_NotifyMutatorSafepoint(void);
+// Wake any STW coordinator parked in event-driven TTSP wait as soon as
+// `mutatorThread` publishes its Unmanaged safepoint state (eliminates OS
+// nanosleep timer-coalescing wake slop on macOS XNU / oversubscribed hosts).
+// Pass the explicit transitioning `MutatorThread *` (NULL falls back to TLS).
+void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread);
 
 // Called from concurrent GC worker loops (never inside STW tasks) when an STW
 // safepoint handshake is armed so chasing background workers immediately step
