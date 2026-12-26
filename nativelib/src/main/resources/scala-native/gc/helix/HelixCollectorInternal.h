@@ -584,6 +584,8 @@ typedef struct HelixRootScanCtx {
     size_t spPreciseDeferred;
     size_t spPrecisePinned;
 #endif
+    // Young regions this scan was the first to pin.
+    size_t youngPins;
 } HelixRootScanCtx;
 
 // =============================================================================

@@ -39,6 +39,15 @@ static _Atomic(uint64_t) g_spRelocForwarded = 0;
 static _Atomic(uint64_t) g_spAnchorExact = 0;
 static _Atomic(uint64_t) g_spAnchorUnmanaged = 0;
 static _Atomic(uint64_t) g_spAnchorNone = 0;
+// Young regions pinned by a word that is not known to be a reference: in a
+// stack range scanned conservatively, in saved registers, or in a thread's
+// own root slots. Then all pinned young regions, whatever pinned them, and all
+// young regions, summed over the young cycles.
+static _Atomic(uint64_t) g_spPinsStack = 0;
+static _Atomic(uint64_t) g_spPinsRegisters = 0;
+static _Atomic(uint64_t) g_spPinsThread = 0;
+static _Atomic(uint64_t) g_spPinnedYoung = 0;
+static _Atomic(uint64_t) g_spYoungRegions = 0;
 
 static int parseStatepointLogEnv(const char *env) {
     if (env == NULL || env[0] == '\0' || (env[0] == '0' && env[1] == '\0')) {
@@ -72,9 +81,25 @@ static void helixStatepointSummaryDump(void) {
             (unsigned long long)atomic_load_explicit(&g_spAnchorExact, memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&g_spAnchorUnmanaged, memory_order_relaxed),
             (unsigned long long)atomic_load_explicit(&g_spAnchorNone, memory_order_relaxed));
+    fprintf(stderr,
+            "[HelixStatepoint] young_pins stack=%llu registers=%llu "
+            "thread=%llu all=%llu young_regions=%llu\n",
+            (unsigned long long)atomic_load_explicit(&g_spPinsStack, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spPinsRegisters, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spPinsThread, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spPinnedYoung, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&g_spYoungRegions, memory_order_relaxed));
 }
 
 int HelixRoots_GetStatepointLogMode(void) { return g_smLogMode; }
+
+void HelixRoots_RecordYoungPins(size_t pinned, size_t youngRegions) {
+    if (g_smLogMode == 0) return;
+    atomic_fetch_add_explicit(&g_spPinnedYoung, (uint64_t)pinned,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_spYoungRegions, (uint64_t)youngRegions,
+                              memory_order_relaxed);
+}
 
 void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
                                     int oldPhase4) {
@@ -333,6 +358,7 @@ static void scanConservativeWord(HelixRootScanCtx *ctx, uintptr_t word) {
             if (word < rTop) {
                 if (!HelixRegion_IsPinned(r)) {
                     HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+                    ctx->youngPins++;
                 }
                 if (UNLIKELY(isRawPtrRegion)) {
                     helixPinRawPtrRootTarget(ctx, r, word);
@@ -449,6 +475,7 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
                         if (!HelixRegion_IsPinned(r)) {
                             HelixRegion_SetCyclePinMask(r,
                                                         HELIX_CYCLE_PIN_YOUNG);
+                            ctx->youngPins++;
                         }
                         if (UNLIKELY(isRawPtrRegion)) {
                             helixPinRawPtrRootTarget(ctx, r, val);
@@ -491,6 +518,7 @@ NO_SANITIZE void HelixRoots_ScanConservativeRange(HelixRootScanCtx *ctx,
             if (val < rTop) {
                 if (!HelixRegion_IsPinned(r)) {
                     HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+                    ctx->youngPins++;
                 }
                 if (UNLIKELY(isRawPtrRegion)) {
                     helixPinRawPtrRootTarget(ctx, r, val);
@@ -1426,6 +1454,7 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
 #endif
 #endif
     bool skipRegisters = false;
+    const size_t pinsAtStart = ctx->youngPins;
     for (int i = 0; i < nRanges; i++) {
         word_t **from = (word_t **)ranges[i].from;
         word_t **to = (word_t **)ranges[i].to;
@@ -2019,10 +2048,12 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
         }
     }
 #endif
+    const size_t pinsAfterStack = ctx->youngPins;
     if (!skipRegisters) {
         HelixRoots_ScanConservativeRange(ctx, (word_t **)regsToScan,
                                          regBytes / sizeof(word_t), regStride);
     }
+    const size_t pinsAfterRegisters = ctx->youngPins;
 
     // Scan managed TLS slots (currentThread, currentNativeThread,
     // currentLockStack). This handles mounted virtual threads accurately
@@ -2047,6 +2078,22 @@ NO_SANITIZE void HelixRoots_ScanThreadStack(HelixRootScanCtx *ctx,
     // Always scan active stack-allocated closure root frames, even when
     // HelixStackWatermark skips their owning cold frames.
     scanStackRootFrames(ctx, thread, stackTop);
+    if (g_smLogMode >= 1) {
+        atomic_fetch_add_explicit(&g_spPinsStack,
+                                  (uint64_t)(pinsAfterStack - pinsAtStart),
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(
+            &g_spPinsRegisters,
+            (uint64_t)(pinsAfterRegisters - pinsAfterStack),
+            memory_order_relaxed);
+        atomic_fetch_add_explicit(
+            &g_spPinsThread, (uint64_t)(ctx->youngPins - pinsAfterRegisters),
+            memory_order_relaxed);
+    }
+#else
+    (void)pinsAtStart;
+    (void)pinsAfterStack;
+    (void)pinsAfterRegisters;
 #endif
     if (tReg0) g_rootsBD.regsTlsNs += (Time_current_nanos() - tReg0);
 }

@@ -2442,6 +2442,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         &heap->lastYoungEmptyRegions,
         (csetCount == 0U && !partialYoungCSet) ? emptyYoungCount : 0U,
         memory_order_release);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_RecordYoungPins(pinnedYoungCount, csetCount + pinnedYoungCount);
+#endif
 
     if (csetCount == 0) {
 #if defined(SCALANATIVE_HELIX_STATEPOINT)

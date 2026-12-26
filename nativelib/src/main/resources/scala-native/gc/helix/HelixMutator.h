@@ -336,14 +336,22 @@ static inline void HelixManagedEntry_KeepFrames(MutatorThread *self) {
 #define HelixManagedEntry_Abandon(self) ((void)(self))
 #endif
 
-// For the allocation entries with an inline fast path. An optimized build
-// tail-calls their slow path, which records the frame itself, so the fast
-// path needs no frame setup; an unoptimized build makes a real call there
-// and has to record in the entry.
-#if defined(__OPTIMIZE__)
-#define HELIX_MANAGED_ENTRY_UNOPT(self) ((void)0)
+// For the allocation entries with an inline fast path. They tail-call their
+// slow path, which records the frame itself, so the fast path needs no frame
+// setup. HELIX_TAIL_CALL goes in front of that return and makes the compiler
+// refuse anything but a tail call: behind a real call the slow path would
+// record a return address in C code, and every collection that an allocation
+// starts would scan the thread conservatively. A compiler without the
+// attribute records in the entry.
+#if !defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
+#define HELIX_MANAGED_ENTRY_TAIL(self) ((void)0)
+#define HELIX_TAIL_CALL
+#elif defined(__clang__) && __has_attribute(musttail)
+#define HELIX_MANAGED_ENTRY_TAIL(self) ((void)0)
+#define HELIX_TAIL_CALL __attribute__((musttail))
 #else
-#define HELIX_MANAGED_ENTRY_UNOPT(self) HELIX_MANAGED_ENTRY(self)
+#define HELIX_MANAGED_ENTRY_TAIL(self) HELIX_MANAGED_ENTRY(self)
+#define HELIX_TAIL_CALL
 #endif
 extern MutatorThread *helixMutatorThreads;
 extern atomic_uint_least64_t helixExitedAllocatedBytes;

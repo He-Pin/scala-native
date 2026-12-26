@@ -60,8 +60,9 @@
 // - HELIX_BARRIER_SLOW_PATH: void slow paths (unaffected by LLVM D141020 %rax
 //   bug); preserve_most + cold on POSIX aarch64/x86_64 across all Clang
 //   versions.
-// - HELIX_ALLOC_SLOW_PATH: C-internal non-void alloc slow paths; preserve_most
-//   on POSIX aarch64 or x86_64 Clang >= 17, cold otherwise.
+// - HELIX_ALLOC_SLOW_PATH: C-internal non-void alloc slow paths; cold with the
+//   C calling convention, so that the fast paths can tail-call them. A
+//   preserve_most callee is never a tail call of a C function.
 // - HELIX_LVB_SLOW_PATH: cross-.bc/.c non-void read barriers; preserve_most
 //   ONLY on POSIX aarch64 so .bc and .c agree on standard C ABI on x86_64
 //   across Clang 15-22.
@@ -73,13 +74,7 @@
 #define HELIX_BARRIER_SLOW_PATH __attribute__((cold))
 #endif
 
-#if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
-    (__clang_major__ >= 17) && (UINTPTR_MAX == UINT64_MAX) &&                  \
-    (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
-#define HELIX_ALLOC_SLOW_PATH __attribute__((preserve_most, cold))
-#else
 #define HELIX_ALLOC_SLOW_PATH __attribute__((cold))
-#endif
 
 #if defined(SCALANATIVE_HELIX_PRESERVE_MOST) && defined(__clang__) &&          \
     (__clang_major__ >= 17) && (UINTPTR_MAX == UINT64_MAX) &&                  \

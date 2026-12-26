@@ -231,6 +231,8 @@ static const HelixTestEntry kHelixTests[] = {
 #endif
 #if defined(SCALANATIVE_HELIX_STATEPOINT)
     {"statepoint", "test_no_refs_entry_floor", test_no_refs_entry_floor},
+    {"statepoint", "test_alloc_entry_records_caller",
+     test_alloc_entry_records_caller},
     {"statepoint", "test_stack_map_loaded_outside_pause",
      test_stack_map_loaded_outside_pause},
     {"statepoint", "test_precise_stack_boxed_ptr_pins_target",

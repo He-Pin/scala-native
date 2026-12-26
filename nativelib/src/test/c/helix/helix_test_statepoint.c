@@ -2095,7 +2095,46 @@ NOINLINE void test_no_refs_entry_floor(void) {
     assert(self->managedEntryFloor == 0 && self->managedEntrySlot == 0);
     printf("PASS\n");
 }
+
+// Each returns with the runtime's record of the entry's return address.
+#define HELIX_TEST_ENTRY_RET(name, call)                                       \
+    NOINLINE static uintptr_t name(MutatorThread *self) {                      \
+        self->tlab.limit = self->tlab.cursor;                                  \
+        self->managedEntryRet = 0;                                             \
+        void *obj = (call);                                                    \
+        assert(obj != NULL);                                                   \
+        return self->managedEntryRet;                                          \
+    }
+
+HELIX_TEST_ENTRY_RET(helixTestRetSmall,
+                     scalanative_GC_alloc_small(emptyObjRtti, 16))
+HELIX_TEST_ENTRY_RET(helixTestRetAny, scalanative_GC_alloc(emptyObjRtti, 16))
+HELIX_TEST_ENTRY_RET(helixTestRetArray,
+                     scalanative_GC_alloc_array(byteArrayRtti, 32, 1))
+HELIX_TEST_ENTRY_RET(helixTestRetCopy,
+                     scalanative_GC_helix_copy_of_refs(objArrayRtti, NULL, 0,
+                                                       0, 4))
+
+// An allocation that leaves the inline path records the address it returns to
+// in its caller. A record of an address inside the runtime is no statepoint,
+// and the thread would be scanned conservatively.
+NOINLINE void test_alloc_entry_records_caller(void) {
+    printf("[Regression] Slow allocations record their managed caller... ");
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL && self->managedEntrySlot == 0);
+    uintptr_t (*const entries[])(MutatorThread *) = {
+        helixTestRetSmall, helixTestRetAny, helixTestRetArray,
+        helixTestRetCopy};
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        uintptr_t ret = entries[i](self);
+        uintptr_t start = (uintptr_t)entries[i];
+        assert(ret > start && ret - start < 1024);
+        assert(self->managedEntrySlot == 0);
+    }
+    printf("PASS\n");
+}
 #else
 void test_no_refs_entry_floor(void) {}
+void test_alloc_entry_records_caller(void) {}
 #endif
 #endif

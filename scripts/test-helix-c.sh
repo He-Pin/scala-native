@@ -159,7 +159,12 @@ CFG_FLAGS=(
   "-I$ROOT/nativelib/src/test/c/helix"
 )
 if "$CC" --version 2>/dev/null | grep -qi clang; then
+  # The build passes this to every non-sanitized clang build of the runtime.
+  # Leave it out and the slow paths are compiled another way than in a program.
   CFG_FLAGS+=(-Wthread-safety)
+  if [[ "$MODE" == "default" ]]; then
+    CFG_FLAGS+=(-DSCALANATIVE_HELIX_PRESERVE_MOST=1)
+  fi
 fi
 if [[ "$COMPRESSED" -eq 1 ]]; then
   CFG_FLAGS+=(-DSCALANATIVE_HELIX_COMPRESSED_REFS=1 "-DSCALANATIVE_HELIX_COMPRESSED_SHIFT=${COMPRESSED_SHIFT}")

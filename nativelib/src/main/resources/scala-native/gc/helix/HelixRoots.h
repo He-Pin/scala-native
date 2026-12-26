@@ -124,6 +124,7 @@ void HelixRoots_PrepareStackMap(bool callerIsMutator);
 // True if the stack map was loaded while the mutators were stopped.
 bool HelixRoots_StackMapLoadedInPause(void);
 int HelixRoots_GetStatepointLogMode(void);
+void HelixRoots_RecordYoungPins(size_t pinned, size_t youngRegions);
 void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
                                     int oldPhase4);
 
