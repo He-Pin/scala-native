@@ -21,6 +21,7 @@ static bool g_sfReady = false;
 #endif
 static atomic_int g_smInitState = 0; // 0=uninit, 1=initing, 2=done
 static bool g_smAvailable = false;
+static bool g_smLoadedInPause = false;
 static int g_smLogMode = 0; // 0=off, 1=exit summary, 2=verbose per-cycle
 static _Atomic(uint64_t) g_spScans = 0;
 static _Atomic(uint64_t) g_spReadyCount = 0;
@@ -2656,6 +2657,8 @@ bool HelixRoots_InitStackMap(void) {
     if (atomic_compare_exchange_strong_explicit(
             &g_smInitState, &expected, 1, memory_order_acq_rel,
             memory_order_acquire)) {
+        g_smLoadedInPause = atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                                 memory_order_relaxed);
         g_smLogMode = parseStatepointLogEnv(getenv("GC_HELIX_STATEPOINT_LOG"));
         if (g_smLogMode >= 1) {
             atexit(helixStatepointSummaryDump);
@@ -2701,6 +2704,18 @@ bool HelixRoots_InitStackMap(void) {
     }
     return g_smAvailable;
 }
+
+void HelixRoots_PrepareStackMap(bool callerIsMutator) {
+    if (LIKELY(atomic_load_explicit(&g_smInitState, memory_order_acquire) ==
+               2)) {
+        return;
+    }
+    bool switched = helix_enterUnmanagedForGcWork(callerIsMutator);
+    (void)HelixRoots_InitStackMap();
+    helix_leaveUnmanagedForGcWork(switched);
+}
+
+bool HelixRoots_StackMapLoadedInPause(void) { return g_smLoadedInPause; }
 
 static void preciseSlotAdapter(void **slot, bool isDerived, void **baseSlot,
                                void *rawCtx) {

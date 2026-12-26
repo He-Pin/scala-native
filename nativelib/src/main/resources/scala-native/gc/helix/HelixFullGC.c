@@ -517,6 +517,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     // acquiring STW so first-time mmap/pthread_create never inflate STW pauses.
     HelixHeap_EnsureOldMetadata(heap);
     HelixHeap_EnsureWorkersForTask(heap, /*useChasingThreads=*/true);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_PrepareStackMap(callerIsMutator);
+#endif
 
     // Block new Young GCs and wait for any in-flight concurrent Young GC to
     // complete.

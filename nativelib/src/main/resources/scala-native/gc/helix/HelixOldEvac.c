@@ -1461,6 +1461,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     bool needVtStwBurst = atomic_load_explicit(&heap->specialObjectCountHint,
                                                memory_order_relaxed) >= 1024U;
     HelixHeap_EnsureWorkersForTask(heap, needVtStwBurst);
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_PrepareStackMap(callerIsMutator);
+#endif
 
     uint64_t cycleStartNs = Time_current_nanos();
 

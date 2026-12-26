@@ -1858,6 +1858,16 @@ static NOINLINE void scrubConservativeStackShadow(void) {
     (void)scrub[0];
 }
 
+// Loading the stack map takes milliseconds in a large program: every kind of
+// collection has to do it before it stops the mutators.
+void test_stack_map_loaded_outside_pause(void) {
+    printf("[Statepoint] Stack map is loaded before the first pause... ");
+    HelixCollector_CollectYoung(&helixHeap, true);
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(!HelixRoots_StackMapLoadedInPause());
+    printf("PASS\n");
+}
+
 NOINLINE void test_precise_stack_boxed_ptr_pins_target(void) {
     printf("[Regression] Precise-slot-only BoxedPtr pins target across Young GC... ");
     HelixCollector_CollectFullSTW(&helixHeap, true, false);

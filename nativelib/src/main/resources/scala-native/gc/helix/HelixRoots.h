@@ -118,6 +118,11 @@ typedef void (*HelixRootSlotCallback)(HelixHeap *heap, void **slot,
 // Lazy-load `.llvm_stackmaps` from the running executable. Returns true if
 // precise statepoint records are available.
 bool HelixRoots_InitStackMap(void);
+// Load the stack map ahead of a pause that scans thread stacks. The load takes
+// time in proportion to the size of the program, so no mutator may wait for it.
+void HelixRoots_PrepareStackMap(bool callerIsMutator);
+// True if the stack map was loaded while the mutators were stopped.
+bool HelixRoots_StackMapLoadedInPause(void);
 int HelixRoots_GetStatepointLogMode(void);
 void HelixRoots_RecordRelocateStats(size_t slots, size_t forwarded,
                                     int oldPhase4);

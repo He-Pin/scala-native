@@ -2003,6 +2003,10 @@ static bool hprofWriteBody(HelixHeap *heap, const char *path, uint32_t flags,
         }
     }
 
+#if defined(SCALANATIVE_HELIX_STATEPOINT)
+    HelixRoots_PrepareStackMap(callerManaged);
+#endif
+
     // Serialize exclusively against all Old/Young/Full GC cycles and pause all
     // mutators at a clean safepoint (mirroring HelixFullGC.c lock ordering).
     helix_acquireGcCycleLock(heap, callerManaged);
