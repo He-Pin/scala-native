@@ -161,7 +161,7 @@ private[scalanative] object LLVM {
         Seq("-fno-omit-frame-pointer")
       else Seq("-fomit-frame-pointer")
 
-    buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
+    buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizerCompileOpts ++
       target ++ platformFlags ++ debugFlags ++
       configFlags ++ Seq("-fvisibility=hidden", opt) ++
       framePointerFlags ++
@@ -546,6 +546,18 @@ private[scalanative] object LLVM {
       case Some(sanitizer) =>
         Seq(s"-fsanitize=${sanitizer.name}")
       case _ => Seq.empty
+    }
+
+  private def sanitizerCompileOpts(implicit config: Config): Seq[String] =
+    config.compilerConfig.sanitizer match {
+      case Some(Sanitizer.AddressSanitizer) =>
+        // Keep stack-allocated Scala objects (stackAllocatedLambdas, stackalloc,
+        // escaped Vars) on the OS thread stack rather than ASan's heap FakeStack
+        // so conservative GC stack scanners never miss live roots.
+        Seq("-fsanitize=address", "-fsanitize-address-use-after-return=never")
+      case Some(sanitizer) =>
+        Seq(s"-fsanitize=${sanitizer.name}")
+      case None => Seq.empty
     }
 
   private def target(implicit config: Config): Seq[String] =
