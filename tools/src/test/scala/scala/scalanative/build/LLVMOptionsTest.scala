@@ -227,7 +227,8 @@ class LLVMOptionsTest {
       "GC_HELIX_INLINE_POLLS" -> "0",
       "GC_HELIX_LOOP_POLL_STRIDE" -> "64",
       "GC_HELIX_LOOP_RAW_ADDRESSES" -> "0",
-      "HELIX_SP_LATE_CSE" -> "0"
+      "HELIX_SP_LATE_CSE" -> "0",
+      "HELIX_SP_DECODE_FOLD" -> "0"
     ).foreach { pair =>
       assertNotEquals(
         s"${pair._1} must invalidate cached objects",
@@ -279,12 +280,14 @@ class LLVMOptionsTest {
   @Test def autoBuiltPluginSourcesKeyTracksPluginSources(): Unit = {
     val pluginDir = Files.createTempDirectory("sn-helix-plugin-src-")
     val script = pluginDir.resolve("build.sh")
+    val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
     val optimizerSrc = pluginDir.resolve("HelixOptimizer.cpp")
     val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
     try {
       Files.write(script, Array[Byte](1))
+      Files.write(foldHeader, Array[Byte](6))
       Files.write(sharedHeader, Array[Byte](7))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
       Files.write(optimizerSrc, Array[Byte](4, 5))
@@ -298,7 +301,7 @@ class LLVMOptionsTest {
 
       val baseKey = key(basePairs: _*)
       assertEquals(
-        Seq(script, sharedHeader, statepointSrc)
+        Seq(script, foldHeader, sharedHeader, statepointSrc)
           .map(_.toAbsolutePath.normalize().toString),
         baseKey.map(_._1)
       )
@@ -317,7 +320,7 @@ class LLVMOptionsTest {
       // The optimizer plugin is built only on request.
       val withOptimizer = key(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*)
       assertEquals(
-        Seq(script, sharedHeader, statepointSrc, optimizerSrc)
+        Seq(script, foldHeader, sharedHeader, statepointSrc, optimizerSrc)
           .map(_.toAbsolutePath.normalize().toString),
         withOptimizer.map(_._1)
       )
@@ -328,13 +331,17 @@ class LLVMOptionsTest {
       val changedKey = key(basePairs: _*)
       Files.write(script, Array[Byte](1, 2))
       assertNotEquals(changedKey, key(basePairs: _*))
-      // The header is part of every plugin, so it changes the key as well.
+      // The headers are part of every plugin, so they change the key as well.
       val scriptKey = key(basePairs: _*)
       Files.write(sharedHeader, Array[Byte](7, 8))
       assertNotEquals(scriptKey, key(basePairs: _*))
+      val headerKey = key(basePairs: _*)
+      Files.write(foldHeader, Array[Byte](6, 7))
+      assertNotEquals(headerKey, key(basePairs: _*))
     } finally {
       Seq(
         script,
+        foldHeader,
         sharedHeader,
         statepointSrc,
         optimizerSrc,

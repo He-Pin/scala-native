@@ -6,6 +6,7 @@
 // (`GC_HELIX_POST_OPT_SP=1`). Kept strictly separate from `HelixOptimizer.cpp`
 // so correctness invariants remain isolated from optional optimizations.
 
+#include "HelixDecodeFold.h"
 #include "HelixLlvmCompat.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -3268,6 +3269,12 @@ static unsigned inlinePolls(Module &M) {
   return Polls.size();
 }
 
+static bool lateStepEnabled(const char *Name) {
+  const char *Env = std::getenv(Name);
+  return !(Env && (std::strcmp(Env, "0") == 0 ||
+                   std::strcmp(Env, "false") == 0));
+}
+
 // The helper bodies are inlined after the optimizer has run, so every decode
 // and encode still reads the heap bounds from the runtime state record and
 // repeats what its neighbours computed. Merging them is only sound once the
@@ -3277,12 +3284,6 @@ static unsigned inlinePolls(Module &M) {
 // different values, and a statepoint clobbers memory like any call. Functions
 // that are left without statepoints are therefore skipped.
 // `HELIX_SP_LATE_CSE=0` skips the step.
-static bool lateCseEnabled() {
-  const char *Env = std::getenv("HELIX_SP_LATE_CSE");
-  return !(Env && (std::strcmp(Env, "0") == 0 ||
-                   std::strcmp(Env, "false") == 0));
-}
-
 static unsigned cseAfterLateInlining(ArrayRef<Function *> Fns,
                                      FunctionAnalysisManager &FAM) {
   unsigned N = 0;
@@ -3325,6 +3326,28 @@ static unsigned cseAfterLateInlining(ArrayRef<Function *> Fns,
   return N;
 }
 
+// Shortens the paths from a compressed reference to its null test and to the
+// next store of it, see HelixDecodeFold.h. This covers the decodes that were
+// inlined from the start too, as in functions without a safepoint.
+// `HELIX_SP_DECODE_FOLD=0` skips the step.
+static void foldDecodes(Module &M, FunctionAnalysisManager &FAM,
+                        helix::DecodeFoldStats &Folded) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || !F.hasGC() ||
+        F.getGC() != "statepoint-example") {
+      continue;
+    }
+    helix::DecodeFoldStats S = helix::DecodeFold(F).run();
+    if (!S.any()) continue;
+    Folded += S;
+    FAM.invalidate(F, PreservedAnalyses::none());
+    if (std::getenv("HELIX_SP_VERIFY") && verifyFunction(F, &errs())) {
+      errs() << "[HelixSP VERIFY FAIL] after decode folding, fn="
+             << F.getName() << "\n";
+    }
+  }
+}
+
 struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM) {
     HelixStatepointStats Stats;
@@ -3333,16 +3356,18 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
       promoteGCAllocas(F, Stats);
     }
     SmallVector<Function *, 32> LateInlined;
+    helix::DecodeFoldStats Folded;
     lowerLateCompressedRefs(M, Stats, LateInlined);
     Stats.PollsInlined = inlinePolls(M);
     for (Function &F : M) {
       runOnFunction(F, M, Stats, VarArgThunkCounter);
     }
-    if (!LateInlined.empty() && lateCseEnabled()) {
-      auto &FAM =
-          MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    auto &FAM =
+        MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
+    if (!LateInlined.empty() && lateStepEnabled("HELIX_SP_LATE_CSE")) {
       Stats.LateCseFunctions = cseAfterLateInlining(LateInlined, FAM);
     }
+    if (lateStepEnabled("HELIX_SP_DECODE_FOLD")) foldDecodes(M, FAM, Folded);
     if (statsEnabled()) {
       errs() << "[HelixStatepointPlugin] module=" << M.getModuleIdentifier()
              << " processed=" << Stats.FunctionsProcessed
@@ -3373,6 +3398,11 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
              << " late_round_trips_folded=" << Stats.LateRoundTripsFolded
              << " late_helpers_inlined=" << Stats.LateHelpersInlined
              << " late_cse_fns=" << Stats.LateCseFunctions
+             << " encodes_forwarded=" << Folded.Encodes
+             << " null_tests_folded=" << Folded.Tests
+             << " ref_phis_split=" << Folded.Phis
+             << " decodes_sunk=" << Folded.Sunk
+             << " bases_hoisted=" << Folded.Bases
              << " polls_inlined=" << Stats.PollsInlined
              << " loop_polls_strip_mined=" << gLoopPollsStripMined.load()
              << " loop_polls_dropped=" << gLoopPollsDropped.load()
@@ -3381,7 +3411,8 @@ struct HelixStatepointPass : public PassInfoMixin<HelixStatepointPass> {
     return (Stats.StatepointsEmitted > 0 || Stats.AllocasPromoted > 0 ||
             Stats.FunctionsClearedUnpromotableAlloca > 0 ||
             Stats.LateHelpersInlined > 0 || Stats.PollsInlined > 0 ||
-            Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0)
+            Stats.LateDecodesRepaired > 0 || Stats.LateEncodesRepaired > 0 ||
+            Folded.any())
                ? PreservedAnalyses::none()
                : PreservedAnalyses::all();
   }

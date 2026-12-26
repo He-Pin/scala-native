@@ -211,11 +211,13 @@ LLVM_CXXFLAGS=$("$LLVM_CFG" --cxxflags)
 BASE_CXXFLAGS="-O2 -fPIC"
 OVERRIDE_CXXFLAGS="-std=c++17 -fno-exceptions"
 SCRIPT_HASH=$(sha256_file "$SCRIPT_DIR/build.sh")
-COMPAT_HEADER="$SCRIPT_DIR/HelixLlvmCompat.h"
-if [ ! -f "$COMPAT_HEADER" ]; then
-  echo "helix-llvm-plugin: source file not found: $COMPAT_HEADER" >&2
-  exit 1
-fi
+SHARED_HEADERS="HelixDecodeFold.h HelixLlvmCompat.h"
+for header in $SHARED_HEADERS; do
+  if [ ! -f "$SCRIPT_DIR/$header" ]; then
+    echo "helix-llvm-plugin: source file not found: $SCRIPT_DIR/$header" >&2
+    exit 1
+  fi
+done
 
 is_cache_valid() {
   _out="$1"
@@ -250,8 +252,9 @@ build_one() {
     exit 1
   fi
 
-  # The shared header is part of every plugin.
-  src_hash=$(cat "$src_file" "$COMPAT_HEADER" | sha256_stdin)
+  # The shared headers count as part of every plugin.
+  # shellcheck disable=SC2086
+  src_hash=$(cd "$SCRIPT_DIR" && cat "$src_file" $SHARED_HEADERS | sha256_stdin)
   expected_stamp="${LLVM_VERSION}:${src_hash}"
   key=$(printf '%s\n' "$LLVM_VERSION" "$UNAME_S" "$UNAME_M" "$CXX_BIN" "$BASE_CXXFLAGS" "$LLVM_CXXFLAGS" "$OVERRIDE_CXXFLAGS" "$LINK_FLAGS" "$SCRIPT_HASH" "$src_hash" | sha256_stdin | cut -c1-12)
   cache_dir="${CACHE_ROOT}/llvm-${LLVM_MAJOR}-${key}"

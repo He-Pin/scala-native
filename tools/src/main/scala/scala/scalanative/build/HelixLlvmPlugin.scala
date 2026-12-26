@@ -22,8 +22,8 @@ import scala.sys.process.{Process, ProcessLogger}
 private[build] object HelixLlvmPlugin {
   private val PluginRelDir = Paths.get("tools", "helix-llvm-plugin")
 
-  /** Header with the LLVM version differences, included by every plugin. */
-  private val SharedHeaderName = "HelixLlvmCompat.h"
+  /** Headers of the plugins; a change to one rebuilds them all. */
+  private val SharedHeaderNames = Seq("HelixDecodeFold.h", "HelixLlvmCompat.h")
   private val BuildScriptName = "build.sh"
 
   private val resolvedCache = new ConcurrentHashMap[String, Path]()
@@ -92,7 +92,7 @@ private[build] object HelixLlvmPlugin {
     else
       scala.util.Try(locateBuildScript(config, env)).toOption.toSeq.flatMap {
         script =>
-          val files = SharedHeaderName +: sources
+          val files = SharedHeaderNames ++ sources
           (script +: files.map(script.getParent.resolve(_))).map { file =>
             if (Files.isRegularFile(file))
               (file.toString, Files.size(file), Files.getLastModifiedTime(file).toMillis)
@@ -148,14 +148,17 @@ private[build] object HelixLlvmPlugin {
         val srcMtime =
           if (Files.isRegularFile(srcFile)) Files.getLastModifiedTime(srcFile).toMillis
           else 0L
-        val headerFile = script.getParent.resolve(SharedHeaderName)
-        val headerMtime =
-          if (Files.isRegularFile(headerFile))
-            Files.getLastModifiedTime(headerFile).toMillis
-          else 0L
+        val headerMtimes = SharedHeaderNames
+          .map(script.getParent.resolve(_))
+          .map { headerFile =>
+            if (Files.isRegularFile(headerFile))
+              Files.getLastModifiedTime(headerFile).toMillis
+            else 0L
+          }
+          .mkString(",")
         val envLlvmConfig = env("LLVM_CONFIG").getOrElse("")
         val cacheKey =
-          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$headerMtime|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
+          s"$target|$llvmMajor|${script.toAbsolutePath}|$scriptMtime|$srcMtime|$headerMtimes|$envLlvmConfig|${siblingLlvmConfig.getOrElse("")}"
 
         val existing = resolvedCache.get(cacheKey)
         if (existing != null && Files.isRegularFile(existing)) existing
