@@ -23,10 +23,15 @@
 // another thread. The slow path is the original call: it looks at the buffer
 // again, so the two never have to agree on more than the layout below.
 //
-// The code generator asks for it with attributes on the declaration of
-// `scalanative_GC_alloc_small`. It happens on 64-bit x86 and ARM Linux, where
-// the thread is at a constant offset from the thread register. Everywhere else
-// the call stays, and so it does in functions that are optimized for size.
+// An array works the same way. Its room depends on the length, which `head`
+// also compares with the longest array that goes to the buffer, and its header
+// holds the length and the element size as well.
+//
+// The code generator asks for it with attributes on the declarations of
+// `scalanative_GC_alloc_small` and `scalanative_GC_alloc_array`. It happens on
+// 64-bit x86 and ARM Linux, where the thread is at a constant offset from the
+// thread register. Everywhere else the call stays, and so it does in functions
+// that are optimized for size.
 
 #ifndef SCALANATIVE_HELIX_ALLOC_INLINE_H
 #define SCALANATIVE_HELIX_ALLOC_INLINE_H
@@ -51,32 +56,22 @@ namespace helix {
 
 class AllocInliner {
 public:
-  static constexpr const char *kAllocName = "scalanative_GC_alloc_small";
+  static constexpr const char *kObjectName = "scalanative_GC_alloc_small";
+  static constexpr const char *kArrayName = "scalanative_GC_alloc_array";
   // The variable that holds the current thread of the runtime.
   static constexpr const char *kThreadAttr = "helix-alloc-thread";
   // `tls` if every thread has its own, `global` in a single-threaded build.
   static constexpr const char *kThreadKindAttr = "helix-alloc-thread-kind";
   // The symbol that the class word of an object header is relative to.
   static constexpr const char *kClassBaseAttr = "helix-alloc-class-base";
+  // The class of byte arrays that never go to the buffer of the thread.
+  static constexpr const char *kPinnedClassAttr = "helix-alloc-pinned-class";
 
   explicit AllocInliner(llvm::Module &M) : M(M), Ctx(M.getContext()) {}
 
   unsigned run() {
-    llvm::Function *Alloc = M.getFunction(kAllocName);
-    if (!Alloc || !Alloc->isDeclaration() || !findRuntime(*Alloc)) return 0;
-
-    llvm::SmallVector<llvm::CallBase *, 64> Calls;
-    for (llvm::User *U : Alloc->users()) {
-      auto *CB = llvm::dyn_cast<llvm::CallBase>(U);
-      // The call returns a reference and the declaration a raw pointer, so
-      // LLVM does not call this a direct call of the function.
-      if (CB && CB->getCalledOperand() == Alloc && shouldInline(*CB)) {
-        Calls.push_back(CB);
-      }
-    }
-    for (llvm::CallBase *CB : Calls)
-      inlineCall(CB);
-    return Calls.size();
+    return inlineCallsOf(kObjectName, /*Array=*/false) +
+           inlineCallsOf(kArrayName, /*Array=*/true);
   }
 
 private:
@@ -86,8 +81,13 @@ private:
   // The layout of a compact object header.
   static constexpr uint64_t kClassOffset = 4;
   static constexpr uint64_t kObjectAlignment = 8;
+  static constexpr uint64_t kLengthOffset = 8;
+  static constexpr uint64_t kStrideOffset = 12;
+  static constexpr uint64_t kArrayHeaderSize = 16;
   // Above this an object may not go to the buffer of the thread.
   static constexpr uint64_t kMaxSize = 8192;
+  // The same for the length of an array.
+  static constexpr uint64_t kMaxLength = 8192;
   // As far ahead of the cursor as the runtime prefetches.
   static constexpr uint64_t kPrefetchDistance = 288;
 
@@ -95,12 +95,34 @@ private:
   llvm::LLVMContext &Ctx;
   llvm::GlobalValue *Thread = nullptr;
   llvm::GlobalValue *ClassBase = nullptr;
+  // Null in a module that does not know the class.
+  llvm::GlobalValue *PinnedClass = nullptr;
   bool IsTls = false;
   // Loads the thread-local at a constant offset from the thread register.
   const char *ReadThread = nullptr;
   const char *ReadThreadConstraints = nullptr;
 
-  bool findRuntime(const llvm::Function &Alloc) {
+  unsigned inlineCallsOf(const char *Name, bool Array) {
+    llvm::Function *Alloc = M.getFunction(Name);
+    if (!Alloc || !Alloc->isDeclaration() || !findRuntime(*Alloc, Array)) {
+      return 0;
+    }
+    llvm::SmallVector<llvm::CallBase *, 64> Calls;
+    for (llvm::User *U : Alloc->users()) {
+      auto *CB = llvm::dyn_cast<llvm::CallBase>(U);
+      // The call returns a reference and the declaration a raw pointer, so
+      // LLVM does not call this a direct call of the function.
+      if (CB && CB->getCalledOperand() == Alloc && inlinesInto(*CB) &&
+          (Array ? isSmallArray(*CB) : isSmallObject(*CB))) {
+        Calls.push_back(CB);
+      }
+    }
+    for (llvm::CallBase *CB : Calls)
+      inlineCall(CB, Array);
+    return Calls.size();
+  }
+
+  bool findRuntime(const llvm::Function &Alloc, bool Array) {
     llvm::Attribute ThreadName = Alloc.getFnAttribute(kThreadAttr);
     llvm::Attribute Kind = Alloc.getFnAttribute(kThreadKindAttr);
     llvm::Attribute Base = Alloc.getFnAttribute(kClassBaseAttr);
@@ -123,6 +145,11 @@ private:
     if (!T.isOSLinux() || T.isAndroid() ||
         M.getDataLayout().getPointerSizeInBits(0) != 64) {
       return false;
+    }
+    if (Array) {
+      llvm::Attribute Pinned = Alloc.getFnAttribute(kPinnedClassAttr);
+      if (!Pinned.isStringAttribute()) return false;
+      PinnedClass = M.getNamedValue(Pinned.getValueAsString());
     }
     IsTls = Kind.getValueAsString() == "tls";
     if (!IsTls && Kind.getValueAsString() != "global") return false;
@@ -148,7 +175,7 @@ private:
     return Thread->isThreadLocal() == IsTls;
   }
 
-  static bool shouldInline(const llvm::CallBase &CB) {
+  static bool inlinesInto(const llvm::CallBase &CB) {
     const llvm::Function *F = CB.getFunction();
     if (!F->hasGC() || F->getGC() != "statepoint-example" ||
         F->hasFnAttribute(llvm::Attribute::Cold) || F->hasOptSize() ||
@@ -164,9 +191,45 @@ private:
     } else if (!llvm::isa<llvm::InvokeInst>(&CB)) {
       return false;
     }
-    if (CB.arg_size() != 2 || !CB.getType()->isPointerTy()) return false;
+    return CB.getType()->isPointerTy();
+  }
+
+  static bool isSmallObject(const llvm::CallBase &CB) {
+    if (CB.arg_size() != 2) return false;
     const auto *Size = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
     return Size && !Size->isZero() && Size->getValue().ule(kMaxSize);
+  }
+
+  // The length may be a variable, the element size is part of the code.
+  bool isSmallArray(const llvm::CallBase &CB) const {
+    if (CB.arg_size() != 3) return false;
+    const auto *Length = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(1));
+    if (Length && Length->getValue().ugt(kMaxLength)) return false;
+    const auto *Stride = llvm::dyn_cast<llvm::ConstantInt>(CB.getArgOperand(2));
+    if (!Stride || Stride->getValue().ugt(8) ||
+        !Stride->getValue().isPowerOf2()) {
+      return false;
+    }
+    return !Stride->isOne() || !mayBePinned(CB.getArgOperand(0));
+  }
+
+  // Whether this may be the class of the arrays that the collector must not
+  // move. A module that has no name for that class cannot allocate them by a
+  // class that is a constant.
+  bool mayBePinned(const llvm::Value *Class) const {
+    if (!llvm::isa<llvm::Constant>(Class)) return true;
+    if (!PinnedClass) return false;
+    const llvm::DataLayout &DL = M.getDataLayout();
+    auto Resolve = [&](const llvm::Value *V, llvm::APInt &Offset) {
+      Offset = llvm::APInt(DL.getIndexTypeSizeInBits(V->getType()), 0);
+      return V->stripAndAccumulateConstantOffsets(DL, Offset,
+                                                  /*AllowNonInbounds=*/true);
+    };
+    llvm::APInt ClassOffset, PinnedOffset;
+    const llvm::Value *Of = Resolve(Class, ClassOffset);
+    // An alias stands for the place it names.
+    const llvm::Value *PinnedOf = Resolve(PinnedClass, PinnedOffset);
+    return Of == PinnedOf && ClassOffset == PinnedOffset;
   }
 
   // The thread is read in one step that nothing can take apart, repeat, or
@@ -214,14 +277,25 @@ private:
       AI->moveBefore(before(At));
   }
 
-  void inlineCall(llvm::CallBase *CB) {
+  // The bytes the object takes, a constant unless the length is a variable.
+  static llvm::Value *roomFor(llvm::IRBuilder<> &B, const llvm::CallBase &CB,
+                              bool Array) {
+    llvm::Value *Bytes = CB.getArgOperand(1);
+    if (Array) {
+      llvm::Value *Stride = CB.getArgOperand(2);
+      Bytes =
+          B.CreateAdd(B.CreateMul(Bytes, Stride), B.getInt64(kArrayHeaderSize));
+    }
+    return B.CreateAnd(B.CreateAdd(Bytes, B.getInt64(kObjectAlignment - 1)),
+                       B.getInt64(~(kObjectAlignment - 1)));
+  }
+
+  void inlineCall(llvm::CallBase *CB, bool Array) {
     using namespace llvm;
     keepSlotsInEntry(CB);
     Type *I8 = Type::getInt8Ty(Ctx);
     Type *I32 = Type::getInt32Ty(Ctx);
     Type *I64 = Type::getInt64Ty(Ctx);
-    uint64_t Size = cast<ConstantInt>(CB->getArgOperand(1))->getZExtValue();
-    Size = (Size + kObjectAlignment - 1) & ~(kObjectAlignment - 1);
 
     BasicBlock *Head = CB->getParent();
     BasicBlock *Cont;
@@ -260,15 +334,20 @@ private:
     Value *LimitAddr = B.CreateConstInBoundsGEP1_64(I8, Self, kLimitOffset);
     Value *Cursor = B.CreateAlignedLoad(I64, CursorAddr, Align(8), "cursor");
     Value *Limit = B.CreateAlignedLoad(I64, LimitAddr, Align(8), "limit");
-    Value *Fits = B.CreateICmpUGE(B.CreateSub(Limit, Cursor),
-                                  ConstantInt::get(I64, Size));
+    Value *Size = roomFor(B, *CB, Array);
+    Value *Fits = B.CreateICmpUGE(B.CreateSub(Limit, Cursor), Size);
+    if (Array) {
+      // Also keeps the size of a longer array from wrapping around.
+      Fits = B.CreateAnd(
+          Fits, B.CreateICmpULE(CB->getArgOperand(1), B.getInt64(kMaxLength)));
+    }
     B.CreateCondBr(Fits, Fast, Slow, Likely);
 
     B.SetInsertPoint(Fast);
     B.SetCurrentDebugLocation(CB->getDebugLoc());
     // The collector reads the cursor of a running thread for its statistics.
-    StoreInst *Bump = B.CreateAlignedStore(
-        B.CreateAdd(Cursor, ConstantInt::get(I64, Size)), CursorAddr, Align(8));
+    StoreInst *Bump =
+        B.CreateAlignedStore(B.CreateAdd(Cursor, Size), CursorAddr, Align(8));
     Bump->setAtomic(AtomicOrdering::Monotonic);
     Value *Object = B.CreateIntToPtr(Cursor, CB->getType(), "object");
     Value *Ahead = B.CreateIntToPtr(
@@ -282,6 +361,15 @@ private:
     B.CreateAlignedStore(Class,
                          B.CreateConstInBoundsGEP1_64(I8, Object, kClassOffset),
                          Align(4));
+    if (Array) {
+      auto Field = [&](uint64_t Offset, uint64_t Alignment, Value *V) {
+        B.CreateAlignedStore(B.CreateTrunc(V, I32),
+                             B.CreateConstInBoundsGEP1_64(I8, Object, Offset),
+                             Align(Alignment));
+      };
+      Field(kLengthOffset, 8, CB->getArgOperand(1));
+      Field(kStrideOffset, 4, CB->getArgOperand(2));
+    }
     B.CreateBr(Cont);
 
     if (!CB->use_empty()) {

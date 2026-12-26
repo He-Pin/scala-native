@@ -47,6 +47,39 @@ class OptimizerRulesTest {
     )
   }
 
+  @noinline def bytes(length: Int): Array[Byte] = new Array[Byte](length)
+  @noinline def longs(length: Int): Array[Long] = new Array[Long](length)
+  @noinline def strings(length: Int): Array[String] = new Array[String](length)
+
+  @Test def arrayOfAVariableSize(): Unit = {
+    // Around the longest array that compiled code may allocate by itself.
+    Seq(0, 1, 7, 8191, 8192, 8193, 70000).foreach { length =>
+      val b = bytes(length)
+      val l = longs(length)
+      val s = strings(length)
+      assertEquals(length, b.length)
+      assertEquals(length, l.length)
+      assertEquals(length, s.length)
+      assertTrue(b.forall(_ == 0) && l.forall(_ == 0L) && s.forall(_ == null))
+      if (length > 0) {
+        b(length - 1) = 1
+        l(length - 1) = -1L
+        s(length - 1) = "last"
+      }
+      assertEquals(classOf[Array[Byte]], b.getClass)
+      assertEquals(classOf[Array[Long]], l.getClass)
+      assertEquals(classOf[Array[String]], s.getClass)
+      assertEquals(math.min(length, 1), b.count(_ != 0))
+      assertEquals(math.min(length, 1), l.count(_ != 0L))
+      assertEquals(math.min(length, 1), s.count(_ != null))
+    }
+    Seq(-1, Int.MinValue).foreach { length =>
+      assertThrows(classOf[NegativeArraySizeException], bytes(length))
+      assertThrows(classOf[NegativeArraySizeException], longs(length))
+      assertThrows(classOf[NegativeArraySizeException], strings(length))
+    }
+  }
+
   @noinline def longShiftsOut(x: Long): Long = (x >>> 40) >>> 30
   @noinline def intShiftsOut(x: Int): Int = (x >>> 20) >>> 20
 

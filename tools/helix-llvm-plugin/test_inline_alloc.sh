@@ -2,7 +2,8 @@
 # Inline allocations of the statepoint plugin: when the declaration of the
 # allocator names the current thread of the runtime, a small allocation takes
 # the object out of the buffer of that thread in the caller, and the call with
-# its statepoint moves to a cold block. Checks the rewritten module, then runs
+# its statepoint moves to a cold block. An array does the same when its element
+# size is known, whatever its length. Checks the rewritten module, then runs
 # it natively with room in the buffer, without, and without a thread.
 set -eu
 
@@ -61,6 +62,8 @@ thread_reads() {
 
 ATTRS='"helix-alloc-thread"="thread_now" "helix-alloc-thread-kind"="tls" "helix-alloc-class-base"="class_base"'
 
+PINNED='"helix-alloc-pinned-class"="blob"'
+
 cat > "$WORK_DIR/allocs.ll" << EOF2
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -70,7 +73,12 @@ target triple = "x86_64-unknown-linux-gnu"
 @pair = alias i64, getelementptr (i8, ptr @class_base, i64 24)
 @other = external global i64
 
+@ints = alias i64, getelementptr (i8, ptr @class_base, i64 32)
+; Arrays of bytes that never move.
+@blob = alias i64, getelementptr (i8, ptr @class_base, i64 40)
+
 declare ptr @scalanative_GC_alloc_small(ptr, i64) $ATTRS
+declare ptr @scalanative_GC_alloc_array(ptr, i64, i64) $ATTRS $PINNED
 declare void @fail_with(ptr addrspace(1))
 declare i32 @__gxx_personality_v0(...)
 
@@ -119,6 +127,53 @@ lp:
   ret ptr addrspace(1) %a
 }
 
+; Arrays: of a known length, of any length, of bytes.
+define ptr addrspace(1) @ints5() gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @ints, i64 5, i64 4)
+  ret ptr addrspace(1) %x
+}
+define ptr addrspace(1) @longs(i64 %n, ptr addrspace(1) %live) gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @ints, i64 %n, i64 8)
+  %f = getelementptr i8, ptr addrspace(1) %live, i64 8
+  store ptr addrspace(1) %x, ptr addrspace(1) %f
+  ret ptr addrspace(1) %x
+}
+define ptr addrspace(1) @bytes(i64 %n) gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @pair, i64 %n, i64 1)
+  ret ptr addrspace(1) %x
+}
+
+; Calls: an array that never moves, by its name and by its place, one of bytes
+; that may be such an array, one that is too long, an unknown element size.
+define ptr addrspace(1) @blobs(i64 %n) gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @blob, i64 %n, i64 1)
+  ret ptr addrspace(1) %x
+}
+define ptr addrspace(1) @blob_place(i64 %n) gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr getelementptr (i8, ptr @class_base, i64 40), i64 %n, i64 1)
+  ret ptr addrspace(1) %x
+}
+define ptr addrspace(1) @some_bytes(ptr %class, i64 %n) gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr %class, i64 %n, i64 1)
+  ret ptr addrspace(1) %x
+}
+define ptr addrspace(1) @too_long() gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @ints, i64 8193, i64 4)
+  ret ptr addrspace(1) %x
+}
+define ptr addrspace(1) @strided(i64 %n, i64 %stride) gc "statepoint-example" {
+entry:
+  %x = call ptr addrspace(1) @scalanative_GC_alloc_array(ptr @ints, i64 %n, i64 %stride)
+  ret ptr addrspace(1) %x
+}
+
 ; These stay calls: an exception, a size that is not known or too large, a
 ; function that has to stay small, one without the GC strategy.
 define ptr addrspace(1) @small() optsize gc "statepoint-example" {
@@ -155,12 +210,12 @@ EOF2
 # ---------------------------------------------------------------------------
 for pipeline in 'default<O0>' 'default<O2>'; do
   rewrite allocs "$pipeline"
-  [ "$(bumps allocs)" = 4 ] ||
-    fail "allocs $pipeline: expected 4 inline allocations, got $(bumps allocs)"
-  for f in cells two invoked; do
+  [ "$(bumps allocs)" = 7 ] ||
+    fail "allocs $pipeline: expected 7 inline allocations, got $(bumps allocs)"
+  for f in cells two invoked ints5 longs bytes; do
     BAD=$(body allocs $f | awk '
       /^[A-Za-z0-9._]+:/ { label = $1; next }
-      /gc\.statepoint.*@scalanative_GC_alloc_small/ {
+      /gc\.statepoint.*@scalanative_GC_alloc_(small|array)/ {
         if (label !~ /^alloc\.slow/) bad++
       }
       END { print bad + 0 }
@@ -168,7 +223,8 @@ for pipeline in 'default<O0>' 'default<O2>'; do
     [ "$BAD" = 0 ] ||
       fail "allocs $pipeline: $BAD statepoints of @$f are outside alloc.slow"
   done
-  for f in throws sized large small plain; do
+  for f in throws sized large small plain blobs blob_place some_bytes \
+    too_long strided; do
     if body allocs $f | grep -q 'thread_now'; then
       fail "allocs $pipeline: @$f reads the thread"
     fi
@@ -178,8 +234,14 @@ for pipeline in 'default<O0>' 'default<O2>'; do
     fail "allocs $pipeline: nothing merges the two paths of @cells"
   # One read of the thread for each allocation, never shared or moved.
   READS=$(thread_reads allocs 'movq %fs:')
-  [ "$READS" = 4 ] ||
-    fail "allocs $pipeline: expected 4 reads of the thread, got $READS"
+  [ "$READS" = 7 ] ||
+    fail "allocs $pipeline: expected 7 reads of the thread, got $READS"
+  # Only an array of an unknown length compares it with the longest one.
+  body allocs longs | grep -q '8192\|8193' ||
+    fail "allocs $pipeline: @longs takes an array of any length"
+  if body allocs ints5 | grep -q ' mul \|8192\|8193'; then
+    fail "allocs $pipeline: @ints5 computes a size that is known"
+  fi
   # The class in the block of the base is a constant, the other one is not.
   grep -q 'store i32 24, ptr addrspace(1)' "$WORK_DIR/allocs.out.ll" ||
     fail "allocs $pipeline: the class of @pair is not a constant"
@@ -198,7 +260,7 @@ sed 's/"helix-alloc-thread-kind"="tls"/"helix-alloc-thread-kind"="global"/' \
   "$WORK_DIR/allocs.ll" > "$WORK_DIR/single.ll"
 for level in O0 O2; do
   rewrite single "default<$level>"
-  [ "$(bumps single)" = 4 ] || fail "single $level: allocations stayed calls"
+  [ "$(bumps single)" = 7 ] || fail "single $level: allocations stayed calls"
   if grep -q 'asm sideeffect\|thread_local' "$WORK_DIR/single.out.ll"; then
     fail "single $level: reads a thread-local"
   fi
@@ -213,8 +275,8 @@ sed 's/x86_64-unknown-linux-gnu/aarch64-unknown-linux-gnu/' \
   "$WORK_DIR/allocs.ll" > "$WORK_DIR/arm.ll"
 for level in O0 O2; do
   rewrite arm "default<$level>"
-  [ "$(bumps arm)" = 4 ] || fail "arm $level: allocations stayed calls"
-  [ "$(thread_reads arm 'mrs $0, tpidr_el0')" = 4 ] ||
+  [ "$(bumps arm)" = 7 ] || fail "arm $level: allocations stayed calls"
+  [ "$(thread_reads arm 'mrs $0, tpidr_el0')" = 7 ] ||
     fail "arm $level: does not read the thread register"
   cp "$WORK_DIR/arm.out.ll" "$WORK_DIR/arm.$level.ll"
   if "$LLC" --version | grep -q ' aarch64 '; then
@@ -234,6 +296,10 @@ stays_calls() {
 }
 sed 's/ "helix-alloc-[a-z-]*"="[a-z_]*"//g' "$WORK_DIR/allocs.ll" > "$WORK_DIR/unnamed.ll"
 stays_calls unnamed
+# Arrays need the name of the class that never moves, objects do not.
+sed 's/ "helix-alloc-pinned-class"="blob"//' "$WORK_DIR/allocs.ll" > "$WORK_DIR/no_pinned.ll"
+rewrite no_pinned 'default<O2>'
+[ "$(bumps no_pinned)" = 4 ] || fail "no_pinned: arrays were inlined"
 sed 's/ "helix-alloc-class-base"="[a-z_]*"//' "$WORK_DIR/allocs.ll" > "$WORK_DIR/no_base.ll"
 stays_calls no_base
 sed 's/x86_64-unknown-linux-gnu/x86_64-apple-macosx13.0.0/' "$WORK_DIR/allocs.ll" > "$WORK_DIR/other_os.ll"
@@ -291,7 +357,27 @@ void *scalanative_GC_alloc_small(void *cls, size_t size) {
     return c;
 }
 
+typedef struct Array {
+    uint32_t lock;
+    int32_t cls, length, stride;
+} Array;
+
+void *scalanative_GC_alloc_array(void *cls, size_t length, size_t stride) {
+    calls++;
+    // A length no array can have: the caller must have left it to the call.
+    if (length > 1 << 20) return NULL;
+    Array *a = calloc(1, (sizeof *a + length * stride + 7) & ~(size_t)7);
+    a->cls = (int32_t)((char *)cls - class_base);
+    a->length = (int32_t)length;
+    a->stride = (int32_t)stride;
+    return a;
+}
+
 Cell *cells(long n);
+Array *ints5(void);
+Array *longs(long n, Cell *live);
+Array *bytes(long n);
+Array *blobs(long n);
 Cell *two(void);
 Cell *invoked(Cell *a);
 
@@ -330,8 +416,72 @@ static int run(long room, int hasThread, long wantCalls) {
     return bad;
 }
 
+static int is(const char *what, Array *a, int cls, int length, int stride) {
+    int bad = 0;
+    bad |= check(what, a->lock, 0);
+    bad |= check(what, a->cls, cls);
+    bad |= check(what, a->length, length);
+    return bad | check(what, a->stride, stride);
+}
+
+static int arrays(long room, int hasThread, long wantCalls, long wantBytes) {
+    Thread t;
+    Cell live;
+    int bad = 0;
+    memset(heap, 0, sizeof heap);
+    t.cursor = (uintptr_t)heap;
+    t.limit = t.cursor + room;
+    thread_now = hasThread ? &t : NULL;
+    calls = 0;
+    bad |= is("ints", ints5(), 32, 5, 4);
+    bad |= is("no longs", longs(0, &live), 32, 0, 8);
+    Array *a = longs(3, &live);
+    bad |= is("longs", a, 32, 3, 8);
+    bad |= check("live object", (long)live.next, (long)a);
+    bad |= is("bytes", bytes(9), 24, 9, 1);
+    bad |= check("calls for arrays", calls, wantCalls);
+    bad |= check("bytes of arrays", (long)(t.cursor - (uintptr_t)heap),
+                 wantBytes);
+    // One that never moves always takes the call.
+    bad |= is("blob", blobs(8), 40, 8, 1);
+    bad |= check("calls for blobs", calls, wantCalls + 1);
+    return bad | check("bytes of blobs", (long)(t.cursor - (uintptr_t)heap),
+                       wantBytes);
+}
+
+// The longest array that fits, one more, and lengths whose size wraps around.
+static int lengths(void) {
+    static char room[8192 * 8 + 64] __attribute__((aligned(8)));
+    const long over[] = {8193, 1L << 61, (1L << 61) - 2, -1, -2};
+    Thread t = {(uintptr_t)room, (uintptr_t)room + sizeof room};
+    Cell live;
+    int bad = 0;
+    thread_now = &t;
+    calls = 0;
+    bad |= is("longest", longs(8192, &live), 32, 8192, 8);
+    bad |= check("calls for the longest", calls, 0);
+    bad |= check("bytes of the longest", (long)(t.cursor - (uintptr_t)room),
+                 8192 * 8 + 16);
+    for (int i = 0; i < 5; i++) {
+        t.cursor = (uintptr_t)room;
+        calls = 0;
+        longs(over[i], &live);
+        bad |= check("calls for a longer one", calls, 1);
+        bad |= check("bytes of a longer one",
+                     (long)(t.cursor - (uintptr_t)room), 0);
+    }
+    return bad;
+}
+
 int main(void) {
     int bad = 0;
+    // 40 bytes, 16, 40 and 32.
+    bad |= arrays(sizeof heap, 1, 0, 128);
+    bad |= arrays(128, 1, 0, 128);
+    bad |= arrays(120, 1, 1, 96);
+    bad |= arrays(8, 1, 4, 0);
+    bad |= arrays(0, 0, 4, 0);
+    bad |= lengths();
     bad |= run(sizeof heap, 1, 0);
     // Exactly enough, and one word short of it.
     bad |= run(100 * 24 + 48, 1, 0);

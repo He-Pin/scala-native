@@ -1657,7 +1657,9 @@ private[codegen] abstract class AbstractCodeGen(
       )
     }
     // The plugin takes small objects out of the buffer of the thread inline
-    if (isDecl && mn == "scalanative_GC_alloc_small" && helixInlineAllocs) {
+    val isArrayAlloc = mn == "scalanative_GC_alloc_array"
+    if (isDecl && helixInlineAllocs &&
+        (isArrayAlloc || mn == "scalanative_GC_alloc_small")) {
       fn += ir.Attribute.Str(
         HelixStatepointGate.AllocThreadAttr,
         HelixStatepointGate.AllocThreadSymbol
@@ -1672,6 +1674,11 @@ private[codegen] abstract class AbstractCodeGen(
         HelixStatepointGate.AllocClassBaseAttr,
         mangled(ClassReference.BaseName)
       )
+      if (isArrayAlloc)
+        fn += ir.Attribute.Str(
+          HelixStatepointGate.AllocPinnedClassAttr,
+          mangled(nir.Rt.BlobArray.name.member(nir.Sig.Generated("type")))
+        )
     }
     lateRefHelper.foreach { helper =>
       // Never unwinds and always returns, so that an unused call goes away;

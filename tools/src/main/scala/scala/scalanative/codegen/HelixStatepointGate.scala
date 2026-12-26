@@ -232,7 +232,8 @@ private[scalanative] object HelixStatepointGate {
   final val AllocThreadSymbol = "currentMutatorThread_storage"
 
   /** String attribute that names `AllocThreadSymbol` on the declaration of
-   *  `scalanative_GC_alloc_small`, for `HelixStatepointPlugin`.
+   *  `scalanative_GC_alloc_small` and `scalanative_GC_alloc_array`, for
+   *  `HelixStatepointPlugin`.
    */
   final val AllocThreadAttr = "helix-alloc-thread"
 
@@ -244,14 +245,21 @@ private[scalanative] object HelixStatepointGate {
   /** String attribute that names the symbol class references are relative to. */
   final val AllocClassBaseAttr = "helix-alloc-class-base"
 
+  /** String attribute that names the class of `BlobArray`, whose instances never
+   *  go to the buffer of the thread, on the declaration of
+   *  `scalanative_GC_alloc_array`.
+   */
+  final val AllocPinnedClassAttr = "helix-alloc-pinned-class"
+
   def allocThreadKind(isMultithreadingEnabled: Boolean): String =
     if (isMultithreadingEnabled) "tls" else "global"
 
-  /** Returns `true` iff the declaration of `scalanative_GC_alloc_small` tells
-   *  `HelixStatepointPlugin` how to take a small object out of the buffer of
-   *  the current thread. Allocations of a known size then only make the call,
-   *  which is a safepoint, when the buffer has no room; otherwise nothing is
-   *  spilled around them.
+  /** Returns `true` iff the declarations of `scalanative_GC_alloc_small` and
+   *  `scalanative_GC_alloc_array` tell `HelixStatepointPlugin` how to take a
+   *  small object out of the buffer of the current thread. Allocations then
+   *  only make the call, which is a safepoint, when the buffer has no room;
+   *  otherwise nothing is spilled around them. `Lower` allocates arrays with
+   *  that call, instead of through the companion of the array class.
    *
    *  The plugin does it for the targets whose thread register it knows and
    *  leaves the call elsewhere. It writes a compact header, so other layouts
@@ -261,7 +269,7 @@ private[scalanative] object HelixStatepointGate {
    *  thread-locals of the runtime through functions and keep the call.
    *
    *  On by default in precise-statepoint mode for builds that are optimized
-   *  for speed: the code is about 3% larger, and in a build that LLVM does not
+   *  for speed: the code is about 6% larger, and in a build that LLVM does not
    *  optimize so are the frames, see `useInlinePolls`.
    *  `GC_HELIX_INLINE_ALLOC=0` (or `false`) keeps every allocation a call;
    *  `GC_HELIX_INLINE_ALLOC=1` (or `true`) expands them in debug builds too.

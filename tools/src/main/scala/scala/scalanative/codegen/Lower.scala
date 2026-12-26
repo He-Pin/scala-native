@@ -2793,6 +2793,71 @@ private[scalanative] object Lower {
       val nir.Op.Arrayalloc(ty, v1, v2) = op
       val init = genVal(buf, v1)
       val zone = v2.map(genVal(buf, _))
+      if (helixInlineAllocs && zone.isEmpty && init.ty == nir.Type.Int)
+        genDirectArrayalloc(buf, n, ty, init)
+      else genArrayallocByRuntime(buf, n, ty, init, zone)
+    }
+
+    private val helixInlineAllocs = HelixStatepointGate.useInlineAllocs(meta)
+
+    /** Allocates with one call of the GC, which `HelixStatepointPlugin` expands
+     *  in place, see `HelixStatepointGate.useInlineAllocs`. A negative length
+     *  goes to the runtime, which throws.
+     */
+    private def genDirectArrayalloc(
+        buf: nir.InstructionBuilder,
+        n: nir.Local,
+        ty: nir.Type,
+        length: nir.Val
+    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
+      import buf._
+      // Synthetic classes of reference arrays share the layout of ObjectArray
+      val layoutClass = nir.Type.toArrayClass(ty)
+      val arrayClass =
+        if (nir.Type.hasSyntheticArrayClass(ty)) nir.Type.arrayClassName(ty)
+        else layoutClass
+      val stride = MemoryLayout
+        .sizeOf(nir.Type.arrayToType(layoutClass), meta.usesCompressedRefs)
+        .toInt
+      def runtimeAlloc(id: nir.Local) =
+        genArrayallocByRuntime(buf, id, ty, length, zone = None)
+      def allocate(size: nir.Val) = let(
+        n,
+        nir.Op.Call(
+          allocArraySig(nir.Type.Ref(layoutClass)),
+          allocArray,
+          Seq(
+            rtti(analysis.infos(arrayClass)).const,
+            size,
+            nir.Val.Size(stride)
+          )
+        ),
+        unwind
+      )
+
+      length match {
+        case nir.Val.Int(known) if known < 0 => runtimeAlloc(n)
+        case nir.Val.Int(known)              => allocate(nir.Val.Size(known))
+        case _ =>
+          val allocL, negativeL = fresh()
+          val isValid =
+            comp(nir.Comp.Sge, nir.Type.Int, length, zero, unwind)
+          branch(isValid, nir.Next(allocL), nir.Next(negativeL))
+          label(negativeL)
+          runtimeAlloc(fresh())
+          unreachable(nir.Next.None)
+          label(allocL)
+          allocate(conv(nir.Conv.ZSizeCast, nir.Type.Size, length, unwind))
+      }
+    }
+
+    private def genArrayallocByRuntime(
+        buf: nir.InstructionBuilder,
+        n: nir.Local,
+        ty: nir.Type,
+        init: nir.Val,
+        zone: Option[nir.Val]
+    )(implicit srcPosition: nir.SourcePosition, scopeId: nir.ScopeId): Unit = {
       if (!nir.Type.hasSyntheticArrayClass(ty)) genUntypedArrayalloc(buf, n, ty, init, zone)
       else {
         val arrayClass = rtti(analysis.infos(nir.Type.arrayClassName(ty))).const
@@ -3218,6 +3283,12 @@ private[scalanative] object Lower {
   val allocSmallName = Extern("scalanative_GC_alloc_small")
   val alloc = nir.Val.Global(allocSmallName, allocSig)
 
+  val allocArrayName = Extern("scalanative_GC_alloc_array")
+  def allocArraySig(ret: nir.Type): nir.Type.Function =
+    nir.Type.Function(Seq(nir.Type.Ptr, nir.Type.Size, nir.Type.Size), ret)
+  val allocArray =
+    nir.Val.Global(allocArrayName, allocArraySig(nir.Type.Ptr))
+
   val ContinuationInBoundaryName = Extern("scalanative_continuation_in_boundary")
   val ContinuationInBoundarySig = nir.Type.Function(Nil, nir.Type.Int)
   val ContinuationInBoundary = nir.Val.Global(ContinuationInBoundaryName, nir.Type.Ptr)
@@ -3632,6 +3703,7 @@ private[scalanative] object Lower {
     val buf = mutable.UnrolledBuffer.empty[nir.Defn]
     def externDecl(name: nir.Global.Member, signature: nir.Type.Function) = nir.Defn.Declare(nir.Attrs.None.withIsExtern(true), name, signature)
     buf += externDecl(allocSmallName, allocSig)
+    buf += externDecl(allocArrayName, allocArraySig(nir.Type.Ptr))
     buf += externDecl(largeAllocName, allocSig)
     if (meta.usesMultiShotContinuations)
       buf += externDecl(ContinuationInBoundaryName, ContinuationInBoundarySig)
