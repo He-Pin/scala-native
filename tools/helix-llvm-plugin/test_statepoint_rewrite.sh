@@ -357,6 +357,81 @@ grep -q 'addrspacecast ptr addrspace(1) %fn to ptr' \
 echo "PASS: gc_space_callee"
 
 # ---------------------------------------------------------------------------
+# The base of a derived value is relocated along with it, also when nothing
+# reads the base itself. The next statepoint names the base again, and would
+# otherwise name the address the object had before the previous collection.
+# ---------------------------------------------------------------------------
+cat > "$WORK_DIR/derived_base.ll" << 'EOF'
+target triple = "x86_64-pc-linux-gnu"
+
+declare void @first()
+declare void @second()
+declare void @third()
+declare i32 @personality(...)
+
+define ptr addrspace(1) @base_calls(ptr addrspace(1) %obj) gc "statepoint-example" {
+entry:
+  %field = getelementptr i8, ptr addrspace(1) %obj, i64 16
+  call void @first()
+  call void @second()
+  call void @third()
+  ret ptr addrspace(1) %field
+}
+
+define ptr addrspace(1) @base_same_address(ptr addrspace(1) %obj) gc "statepoint-example" {
+entry:
+  %same = bitcast ptr addrspace(1) %obj to ptr addrspace(1)
+  call void @first()
+  call void @second()
+  ret ptr addrspace(1) %same
+}
+
+define ptr addrspace(1) @base_loop(ptr addrspace(1) %obj, i32 %n) gc "statepoint-example" {
+entry:
+  %field = getelementptr i8, ptr addrspace(1) %obj, i64 16
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
+  call void @first()
+  %i1 = add i32 %i, 1
+  %more = icmp slt i32 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret ptr addrspace(1) %field
+}
+
+define ptr addrspace(1) @base_invoke(ptr addrspace(1) %obj) gc "statepoint-example" personality ptr @personality {
+entry:
+  %field = getelementptr i8, ptr addrspace(1) %obj, i64 16
+  invoke void @first()
+          to label %ok unwind label %lp
+ok:
+  call void @second()
+  ret ptr addrspace(1) %field
+lp:
+  %e = landingpad { ptr, i32 } cleanup
+  call void @third()
+  ret ptr addrspace(1) %field
+}
+EOF
+run_case derived_base
+base_body() {
+  sed -n "/^define .*@$1(/,/^}/p" "$WORK_DIR/derived_base.out.ll"
+}
+for fn in base_calls base_same_address base_invoke; do
+  # %obj is a root of the statepoint that is reached first and of no other.
+  COUNT=$(base_body "$fn" | grep -c '"gc-live"(.*%obj[,)]' || true)
+  [ "$COUNT" = 1 ] ||
+    fail "derived_base: $fn names the unrelocated base at $COUNT statepoints"
+done
+base_body base_loop | grep -q ' = phi ptr addrspace(1) .*%obj' ||
+  fail "derived_base: base_loop does not carry the relocated base around"
+if base_body base_loop | grep -q '"gc-live"(.*%obj[,)]'; then
+  fail "derived_base: base_loop names the unrelocated base in the loop"
+fi
+echo "PASS: derived_base"
+
+# ---------------------------------------------------------------------------
 # Unoptimized code keeps mutable references in stack slots. The plugin turns
 # the slots into values, so that a reference held in one is a root. A function
 # with a slot whose address escapes is left without statepoints instead.

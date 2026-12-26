@@ -2352,6 +2352,7 @@ static void runOnFunction(Function &F, Module &M,
       Info.LiveIdx.try_emplace(Info.AllLive[i], static_cast<unsigned>(i));
     }
     // Append any resolved base pointers missing from AllLive.
+    SmallDenseMap<Value *, Value *, 16> BaseOf;
     for (size_t i = 0; i < Info.AllLive.size(); ++i) {
       Value *V = Info.AllLive[i];
       DenseSet<Value *> Visiting;
@@ -2373,7 +2374,23 @@ static void runOnFunction(Function &F, Module &M,
         Info.AllLive.push_back(B);
         Info.LiveIdx[B] = NewIdx;
       }
+      if (B != V) BaseOf[V] = B;
     }
+    // A base has to be relocated wherever a value derived from it is, even when
+    // nothing else reads it: the next statepoint that keeps the derived value
+    // names the base again, and the collector moves the derived value by the
+    // distance between the base it finds there and the new address.
+    auto addBases = [&](SmallVectorImpl<Value *> &Live) {
+      SmallPtrSet<Value *, 16> Seen(Live.begin(), Live.end());
+      for (size_t i = 0; i < Live.size(); ++i) {
+        auto It = BaseOf.find(Live[i]);
+        if (It != BaseOf.end() && Seen.insert(It->second).second) {
+          Live.push_back(It->second);
+        }
+      }
+    };
+    addBases(Info.NormalLive);
+    addBases(Info.UnwindLive);
     if (auto PinIt = RawArgPins.find(CB); PinIt != RawArgPins.end()) {
       for (Instruction *Pin : PinIt->second) {
         Info.LiveIdx[Pin] = static_cast<unsigned>(Info.AllLive.size());
