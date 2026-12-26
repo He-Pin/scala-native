@@ -1529,8 +1529,10 @@ static void *admitStressWorker(void *arg) {
 
         scalanative_GC_set_mutator_thread_state(
             GC_MutatorThreadState_Unmanaged);
-        // Simulate short non-managed @blocking I/O work.
+        // Simulate short non-managed @blocking I/O work and verify any stray
+        // scalanative_GC_yield() while Unmanaged is a race-free no-op.
         atomic_signal_fence(memory_order_seq_cst);
+        scalanative_GC_yield();
         scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
 
         verifyNode((TestNode *)liveOnStack,
@@ -1593,6 +1595,30 @@ NOINLINE void test_pr5766_lockfree_mutator_admit(void) {
     assert(atomic_load(&currentMutatorThread->state) ==
            GC_MutatorThreadState_Managed);
     assert(atomic_load(&currentMutatorThread->stackTop) == 0);
+
+    // (e) `scalanative_GC_yield()` called while `Unmanaged` with `stopThreads`
+    //     raised must be a strict no-op (preserving `state == Unmanaged` and
+    //     `stackTop` without entering `Synchronizer_yield`).
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    intptr_t savedUnmanagedTop = atomic_load_explicit(
+        &currentMutatorThread->stackTop, memory_order_acquire);
+    assert(savedUnmanagedTop != 0);
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
+                          memory_order_release);
+    scalanative_GC_yield();
+    atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
+                          memory_order_release);
+    assert(atomic_load_explicit(&currentMutatorThread->state,
+                                memory_order_acquire) ==
+           GC_MutatorThreadState_Unmanaged);
+    assert(atomic_load_explicit(&currentMutatorThread->stackTop,
+                                memory_order_acquire) == savedUnmanagedTop);
+    HelixMutatorThread_Admit(currentMutatorThread);
+    assert(atomic_load_explicit(&currentMutatorThread->state,
+                                memory_order_acquire) ==
+           GC_MutatorThreadState_Managed);
+    assert(atomic_load_explicit(&currentMutatorThread->stackTop,
+                                memory_order_acquire) == 0);
     quiesceBgGcEnd();
 
     pthread_t workers[ADMIT_STRESS_THREADS];

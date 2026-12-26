@@ -507,6 +507,12 @@ void scalanative_GC_yield(void) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
                              memory_order_relaxed)) {
+        MutatorThread *self = currentMutatorThread;
+        if (self == NULL ||
+            atomic_load_explicit(&self->state, memory_order_relaxed) !=
+                GC_MutatorThreadState_Managed) {
+            return;
+        }
         Synchronizer_yield();
     }
 #endif

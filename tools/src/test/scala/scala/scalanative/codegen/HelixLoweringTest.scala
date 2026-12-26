@@ -3524,4 +3524,55 @@ class HelixLoweringTest extends CodeGenSpec {
       )
     }
   }
+
+  @Test def blockingExternOmitsUnmanagedSafepointPoll(): Unit = {
+    lowered(
+      entry = "Main",
+      sources = Map(
+        "Main.scala" ->
+          """|import scala.scalanative.unsafe._
+             |
+             |@extern object BlockingNative {
+             |  @blocking def c_pause(ms: CInt): CInt = extern
+             |}
+             |
+             |object Main {
+             |  @noinline def doPause(ms: Int): Int = BlockingNative.c_pause(ms)
+             |  def main(args: Array[String]): Unit = println(doPause(args.length))
+             |}""".stripMargin
+      ),
+      setupConfig = _.withGC(build.GC.helix)
+        .withMultithreading(true)
+        .withTargetTriple("x86_64-unknown-linux-gnu")
+    ) { defns =>
+      val nativeMod = nir.Global.Top("BlockingNative$")
+      val externSym = nativeMod.member(nir.Sig.Extern("c_pause"))
+      val insts = mainMethod(defns, "doPause", Seq(nir.Type.Int, nir.Type.Int))
+      val events = insts.collect {
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, nir.Val.Global(`externSym`, _), _),
+              _
+            ) =>
+          "extern"
+        case nir.Inst.Let(_, nir.Op.Call(_, Lower.GCYield, _), _) =>
+          "yield"
+        case nir.Inst.Let(
+              _,
+              nir.Op.Call(_, Lower.GCSetMutatorThreadState, args),
+              _
+            ) =>
+          args match {
+            case Seq(nir.Val.Int(0)) => "managed"
+            case Seq(nir.Val.Int(1)) => "unmanaged"
+            case _                   => "other"
+          }
+      }
+      assertEquals(
+        "Helix @blocking lowering must not emit GCYield while thread state is Unmanaged",
+        Seq("unmanaged", "extern", "managed"),
+        events.dropWhile(_ == "yield")
+      )
+    }
+  }
 }

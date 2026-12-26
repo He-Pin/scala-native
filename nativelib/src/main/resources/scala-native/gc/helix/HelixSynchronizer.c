@@ -1138,12 +1138,14 @@ void HelixSynchronizer_YieldForPendingStw(void) {
 }
 
 NOINLINE void Synchronizer_yield(void) {
-    SpillCalleeSavedRegisters();
     MutatorThread *self = currentMutatorThread;
     if (self == NULL)
         return;
-    if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
-        GC_MutatorThreadState_Unmanaged) {
+    bool wasManaged =
+        (atomic_load_explicit(&self->state, memory_order_relaxed) !=
+         GC_MutatorThreadState_Unmanaged);
+    if (wasManaged) {
+        SpillCalleeSavedRegisters();
         HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
     } else if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                              memory_order_relaxed))) {
@@ -1176,7 +1178,9 @@ NOINLINE void Synchronizer_yield(void) {
     atomic_store_explicit(&self->isWaiting, false, memory_order_release);
 
 resumed:
-    HelixMutatorThread_Admit(self);
+    if (wasManaged) {
+        HelixMutatorThread_Admit(self);
+    }
     atomic_fetch_sub_explicit(&HelixSynchronizer_lifecycleWaiters, 1,
                               memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
