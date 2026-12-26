@@ -51,6 +51,15 @@ void scalanative_GC_notify_weak_refs_collected(void);
 size_t scalanative_GC_get_pause_info_count(void);
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount);
+
+// Streaming HPROF 1.0.2 binary heap snapshot flags & entry point (supported by
+// Helix GC on MMU platforms; returns false on collectors without HPROF dump
+// support or NO_MMU embedded builds).
+#define GC_HPROF_FLAG_OMIT_PRIMITIVES ((uint32_t)(1U << 0))
+#define GC_HPROF_FLAG_REDACT_PRIMITIVES ((uint32_t)(1U << 1))
+#define GC_HPROF_FLAG_LIVE_ONLY ((uint32_t)(1U << 2))
+#define GC_HPROF_FLAG_PIN_ROOTS ((uint32_t)(1U << 3))
+bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags);
 #if defined(SCALANATIVE_GC_IMMIX) || defined(SCALANATIVE_GC_COMMIX) ||         \
     defined(SCALANATIVE_GC_HELIX)
 // `count` pointers at `slots`, outside the heap: the collector does not keep

@@ -620,8 +620,16 @@ void HelixHeap_EnsureOldMetadata(HelixHeap *heap) {
 }
 
 bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
+    _Static_assert(HELIX_MAX_GROUPS <= 32U,
+                   "groupRSetReadyMask requires HELIX_MAX_GROUPS <= 32");
     assert(groupIdx < HELIX_MAX_GROUPS);
-    if (LIKELY(heap->groupRSets[groupIdx].words != NULL)) {
+    if (UNLIKELY(groupIdx >= HELIX_MAX_GROUPS)) {
+        return false;
+    }
+    uint32_t bit = (uint32_t)1U << groupIdx;
+    if (LIKELY((atomic_load_explicit(&heap->groupRSetReadyMask,
+                                     memory_order_acquire) &
+                bit) != 0U)) {
         return false;
     }
     mutex_lock(&heap->metadataLock);
@@ -638,6 +646,8 @@ bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx) {
 #endif
         newlyMapped = true;
     }
+    atomic_fetch_or_explicit(&heap->groupRSetReadyMask, bit,
+                             memory_order_release);
     mutex_unlock(&heap->metadataLock);
     return newlyMapped;
 }
@@ -692,7 +702,8 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, i);
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_relaxed);
-    if (heap->oldPhase4YoungLimitOff != NULL) {
+    if (HelixHeap_HasOldMetadata(heap) &&
+        heap->oldPhase4YoungLimitOff != NULL) {
         atomic_store_explicit(&heap->oldPhase4YoungLimitOff[i], 0U,
                               memory_order_relaxed);
     }
@@ -1324,6 +1335,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     heap->metadataCommittedRegions = initRegions;
     atomic_init(&heap->youngMetadataReady, false);
     atomic_init(&heap->oldMetadataReady, false);
+    atomic_init(&heap->groupRSetReadyMask, 0U);
 
     // Initialize locks and region free list for initially committed regions.
     mutex_init(&heap->regionLock);
@@ -1463,6 +1475,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helix_cond_init(&heap->weakRefWakeCond);
     atomic_init(&heap->weakRefWakeShutdown, false);
     atomic_init(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT);
+    atomic_init(&heap->oomHprofDumpTaken, false);
 
     HelixWorkQueue_Init(&heap->youngWorkQueue);
     HelixWorkQueue_Init(&heap->oldMarkQueue);
@@ -1809,6 +1822,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->oomHprofDumpTaken, false,
+                          memory_order_relaxed);
     free(heap->specialObjects);
     heap->specialObjects = NULL;
     heap->specialObjectCount = 0U;
@@ -1828,6 +1843,13 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     atomic_store_explicit(&heap->youngClimberOffsetPermille, 0,
                           memory_order_relaxed);
     HelixCompressedRefs_Shutdown(heap);
+
+    // Clear lazy-metadata readiness flags with release ordering BEFORE
+    // unmapping and nulling the backing pointers (defense-in-depth ordering).
+    atomic_store_explicit(&heap->youngMetadataReady, false,
+                          memory_order_release);
+    atomic_store_explicit(&heap->oldMetadataReady, false, memory_order_release);
+    atomic_store_explicit(&heap->groupRSetReadyMask, 0U, memory_order_release);
 
     // Unmap all reserved heap & metadata slices cleanly in reverse order via
     // the active backing store (essential for 32-bit VA hygiene across test
@@ -2159,6 +2181,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->weakRefWakeEpoch, 1ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT,
                           memory_order_release);
+    atomic_store_explicit(&heap->oomHprofDumpTaken, false,
+                          memory_order_relaxed);
 
     helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);
@@ -2819,7 +2843,8 @@ activate_region_locked:;
     // Allocate-black during concurrent old marking: TAMS = base so every object
     // allocated into this fresh region is >= TAMS and treated as live.
     atomic_store_explicit(&r->tams, base, memory_order_release);
-    if (heap->oldPhase4YoungLimitOff != NULL) {
+    if (HelixHeap_HasOldMetadata(heap) &&
+        heap->oldPhase4YoungLimitOff != NULL) {
         atomic_store_explicit(&heap->oldPhase4YoungLimitOff[id], 0U,
                               memory_order_release);
     }
@@ -3783,10 +3808,10 @@ void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
     // reclaimed region: O(1) table swaps rotate these buffers into the active
     // cardTable, so clearing only the currently active buffer would let stale
     // dirty cards from a previous life resurface after a region is recycled.
-    if (heap->cardSnapshot != NULL) {
+    if (HelixHeap_HasYoungMetadata(heap) && heap->cardSnapshot != NULL) {
         memset(&heap->cardSnapshot[startCard], 0, cardsPerRegion);
     }
-    if (UNLIKELY(clearOldTables)) {
+    if (UNLIKELY(clearOldTables) && HelixHeap_HasOldMetadata(heap)) {
         if (heap->oldGroupDrainCards != NULL) {
             memset(&heap->oldGroupDrainCards[startCard], 0, cardsPerRegion);
         }
@@ -3854,7 +3879,8 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
         (curDirty > base) ? HELIX_REGION_DECAY_DIRTY : HELIX_REGION_DECAY_CLEAN;
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
-    if (heap->oldPhase4YoungLimitOff != NULL) {
+    if (HelixHeap_HasOldMetadata(heap) &&
+        heap->oldPhase4YoungLimitOff != NULL) {
         atomic_store_explicit(&heap->oldPhase4YoungLimitOff[regionId], 0U,
                               memory_order_release);
     }
@@ -3925,7 +3951,8 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
                                           : HELIX_REGION_DECAY_CLEAN;
         atomic_store_explicit(&r->top, base, memory_order_relaxed);
         atomic_store_explicit(&r->tams, base, memory_order_release);
-        if (heap->oldPhase4YoungLimitOff != NULL) {
+        if (HelixHeap_HasOldMetadata(heap) &&
+            heap->oldPhase4YoungLimitOff != NULL) {
             atomic_store_explicit(&heap->oldPhase4YoungLimitOff[regionId], 0U,
                                   memory_order_release);
         }
@@ -4006,10 +4033,10 @@ static size_t helixReclaimMetaBytesPerRegion(const HelixHeap *heap,
         (heap->regionSize >> (HELIX_BITMAP_GRANULARITY_SHIFT + 3U));
     size_t cardBytesPerR = heap->regionSize >> HELIX_CARD_SHIFT;
     size_t auxCards = 1U; // cardTable
-    if (heap->cardSnapshot != NULL)
+    if (HelixHeap_HasYoungMetadata(heap) && heap->cardSnapshot != NULL)
         auxCards++;
     size_t metaBytesPerR = bmBytesPerR + auxCards * cardBytesPerR;
-    if (clearOldTables) {
+    if (clearOldTables && HelixHeap_HasOldMetadata(heap)) {
         size_t oldAuxCards = 0U;
         if (heap->oldGroupDrainCards != NULL)
             oldAuxCards++;

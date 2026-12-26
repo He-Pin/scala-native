@@ -263,5 +263,23 @@ if [[ "$CSA_FAIL" -ne 0 || "$CSA_IDX" -eq 0 ]]; then
   exit 1
 fi
 echo "  [PASS] Clang Static Analyzer verified $CSA_IDX Helix C TUs with 0 warnings."
+
+echo ""
+echo "=== [Static Gate 6b] Exact In-Flight Exception Root Whitebox Check (eh.c) ==="
+EH_BIN="$TMPWORK/eh_inflight_root_test"
+EH_LINK_FLAGS=()
+if [[ "$(uname -s)" == "Linux" ]]; then
+  EH_LINK_FLAGS=(-ffunction-sections -Wl,--gc-sections)
+fi
+"$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+  "${EH_LINK_FLAGS[@]+"${EH_LINK_FLAGS[@]}"}" \
+  -I"$ROOT/nativelib/src/main/resources/scala-native" \
+  -I"$ROOT/nativelib/src/main/resources/scala-native/gc" \
+  -I"$ROOT/nativelib/src/main/resources/scala-native/platform/posix/libunwind" \
+  "$ROOT/nativelib/src/test/c/eh_inflight_root_test.c" \
+  "$ROOT/nativelib/src/main/resources/scala-native/gc/shared/GCHooks.c" \
+  -lpthread -o "$EH_BIN"
+"$EH_BIN"
+
 echo ""
 echo "=== ALL HELIX GC STATIC, EMBEDDED & ANALYZER GATES PASSED ==="

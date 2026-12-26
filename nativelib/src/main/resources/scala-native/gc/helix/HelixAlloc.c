@@ -5,6 +5,7 @@
 #include "HelixAssist.h"
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
+#include "HelixHeapDump.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
 #include "shared/GCConfig.h"
@@ -525,9 +526,10 @@ void HelixHeap_RetirePlab(HelixHeap *heap, HelixAllocBuffer *plab) {
                 HELIX_REGION_FREE) {
                 uintptr_t minRetireTop =
                     atomic_load_explicit(&r->tams, memory_order_acquire);
-                if (heap->oldPhase4YoungLimitOff != NULL &&
-                    atomic_load_explicit(&heap->oldGroupEvacActive,
-                                         memory_order_acquire)) {
+                if (atomic_load_explicit(&heap->oldGroupEvacActive,
+                                         memory_order_acquire) &&
+                    HelixHeap_HasOldMetadata(heap) &&
+                    heap->oldPhase4YoungLimitOff != NULL) {
                     uintptr_t p4Lim =
                         HelixRegion_Base(heap->heapBase, heap->regionShift,
                                          plab->regionId) +
@@ -990,7 +992,8 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     uintptr_t end = base + reserveSlice;
     atomic_store_explicit(&r->top, end, memory_order_relaxed);
     atomic_store_explicit(&r->tams, base, memory_order_release);
-    if (heap->oldPhase4YoungLimitOff != NULL) {
+    if (HelixHeap_HasOldMetadata(heap) &&
+        heap->oldPhase4YoungLimitOff != NULL) {
         atomic_store_explicit(&heap->oldPhase4YoungLimitOff[rId], 0U,
                               memory_order_release);
     }
@@ -1025,6 +1028,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
 }
 
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap) {
+    HelixHeapDump_MaybeDumpOnOom(heap);
     if (!HelixHeap_BeginEmergencyAllocation(heap)) {
         HelixManagedEntry_Abandon(currentMutatorThread);
         scalanative_throwOutOfMemoryErrorFallback();

@@ -205,6 +205,10 @@ static const HelixTestEntry kHelixTests[] = {
      test_wave_k3_ragged_satb_soft_handshake},
     {"embedded_caffeine", "test_wave_k4_prefetch_pause_info_and_unified_yield",
      test_wave_k4_prefetch_pause_info_and_unified_yield},
+    {"embedded_caffeine", "test_wave_d2_hprof_dump_and_pin_forensics",
+     test_wave_d2_hprof_dump_and_pin_forensics},
+    {"embedded_caffeine", "test_wave_d3_lazy_metadata_publish_race",
+     test_wave_d3_lazy_metadata_publish_race},
 
     // Statepoint & precise-stack suite (helix-directbc)
     {"statepoint", "test_derived_pointer_pairing_and_zero_pin_relocation",

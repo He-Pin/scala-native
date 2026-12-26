@@ -1,5 +1,7 @@
 package scala.scalanative.runtime.gc
 
+import java.lang.ref.WeakReference
+
 import org.junit.Assert._
 import org.junit.Test
 
@@ -37,6 +39,23 @@ class ExceptionThroughCallbackTest {
       }
       assertEquals("inner outer", steps.toString())
     }
+
+  @Test def caughtExceptionsAreCollected(): Unit = {
+    val count = 200
+    val caught = Array.tabulate(count) { i =>
+      catchWeakly(throughCallback = i % 2 == 1)
+    }
+    thrown = null
+    // A stale stack slot or register may retain a few of them
+    var retained = count
+    var attempts = 0
+    while (retained > count / 10 && attempts < 10) {
+      System.gc()
+      retained = caught.count(_.get() != null)
+      attempts += 1
+    }
+    assertTrue(s"$retained of $count are retained", retained <= count / 10)
+  }
 
   @Test def survivesConcurrentCollections(): Unit = {
     AssumesHelper.assumeMultithreadingIsEnabled()
@@ -84,6 +103,14 @@ object ExceptionThroughCallbackTest {
   @noinline private def call(blocking: Boolean): Unit =
     if (blocking) Native.callBlocking(throwing)
     else Native.call(throwing)
+
+  @noinline private def catchWeakly(
+      throughCallback: Boolean
+  ): WeakReference[Boom] =
+    try {
+      if (throughCallback) call(blocking = false)
+      throw new Boom(0)
+    } catch { case e: Boom => new WeakReference(e) }
 
   @noinline private def checkCaught(blocking: Boolean): Unit = {
     val locals = Array.tabulate(8)(i => "local " + i)

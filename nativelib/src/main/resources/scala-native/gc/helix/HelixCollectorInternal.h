@@ -460,8 +460,8 @@ scanCardPreciseSlots(HelixHeap *heap, size_t cardIdx, uintptr_t scanLimit,
     bool oldLiveValidForFilter =
         (st == HELIX_REGION_OLD || st == HELIX_REGION_YOUNG ||
          st == HELIX_REGION_YOUNG_SURVIVOR) &&
-        heap->liveBitmap.words != NULL &&
-        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
+        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
     bool filterLiveOld =
         ((st == HELIX_REGION_OLD) &&
          (mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE || isOldCSetForYoung)) ||

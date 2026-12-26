@@ -90,6 +90,12 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
     return false;
 }
 
+bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
+    (void)path;
+    (void)flags;
+    return false;
+}
+
 /* Get the minimum heap size */
 /* If the user has set a minimum heap size using the GC_INITIAL_HEAP_SIZE
  * environment variable, */

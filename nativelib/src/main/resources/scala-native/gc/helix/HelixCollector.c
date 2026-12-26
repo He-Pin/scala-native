@@ -1223,7 +1223,8 @@ void helix_scrubForwardedShellsInPinnedRegionSTW(HelixHeap *heap,
     uintptr_t top = atomic_load_explicit(&r->top, memory_order_relaxed);
     size_t gCur = HelixHeap_GranuleIndex(heap, base);
     size_t gEnd = HelixHeap_GranuleIndex(heap, top);
-    bool hasLiveBitmap = (heap->liveBitmap.words != NULL);
+    bool hasLiveBitmap =
+        HelixHeap_HasOldMetadata(heap) && (heap->liveBitmap.words != NULL);
     size_t found = 0;
     while (HelixBitmap_FindNextSet(&heap->allocBitmap, gCur, gEnd, &found)) {
         Object *obj = (Object *)HelixHeap_AddrForGranule(heap, found);
@@ -1825,8 +1826,8 @@ void helix_scanYoungRangePreciseSlots(HelixHeap *heap, uint32_t rIdx,
     bool filterLivePreTams =
         (mode == HELIX_VISIT_YOUNG_CARD ||
          mode == HELIX_VISIT_ALL_REFS_FOR_UPDATE) &&
-        heap->liveBitmap.words != NULL &&
-        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire);
+        atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
+        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
     uintptr_t preTams =
         filterLivePreTams ? atomic_load_explicit(&r->tams, memory_order_acquire)
                           : 0U;

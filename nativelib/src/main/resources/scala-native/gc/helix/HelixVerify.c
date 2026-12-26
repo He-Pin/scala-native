@@ -620,7 +620,8 @@ static void verifyPrintSlotDiag(HelixHeap *heap, const VerifyGraphCtx *gctx,
                              &heap->allocBitmap,
                              HelixHeap_GranuleIndex(heap, (uintptr_t)owner))
                        : -1;
-    int srcLive = (heap->liveBitmap.words != NULL && ownerInHeap)
+    bool hasOldMeta = HelixHeap_HasOldMetadata(heap);
+    int srcLive = (hasOldMeta && heap->liveBitmap.words != NULL && ownerInHeap)
                       ? (int)HelixBitmap_Test(
                             &heap->liveBitmap,
                             HelixHeap_GranuleIndex(heap, (uintptr_t)owner))
@@ -630,12 +631,12 @@ static void verifyPrintSlotDiag(HelixHeap *heap, const VerifyGraphCtx *gctx,
         valInHeap ? (int)HelixBitmap_Test(&heap->allocBitmap,
                                           HelixHeap_GranuleIndex(heap, val))
                   : -1;
-    int dstLive = (heap->liveBitmap.words != NULL && valInHeap)
+    int dstLive = (hasOldMeta && heap->liveBitmap.words != NULL && valInHeap)
                       ? (int)HelixBitmap_Test(&heap->liveBitmap,
                                               HelixHeap_GranuleIndex(heap, val))
                       : -1;
     uint32_t p4Lim =
-        (sr != NULL && heap->oldPhase4YoungLimitOff != NULL)
+        (sr != NULL && hasOldMeta && heap->oldPhase4YoungLimitOff != NULL)
             ? atomic_load_explicit(&heap->oldPhase4YoungLimitOff[srcR],
                                    memory_order_relaxed)
             : 0U;
@@ -672,10 +673,10 @@ static void verifyPrintSlotDiag(HelixHeap *heap, const VerifyGraphCtx *gctx,
         (unsigned)p4Lim, srcAlloc, srcLive,
         ownerRtti != NULL ? (int)Rtti_ReferenceKind(ownerRtti) : -1,
         (int)isWideSlot, slotInHeap ? (unsigned)heap->cardTable[sCard] : 99U,
-        (slotInHeap && heap->oldDeltaCards != NULL)
+        (slotInHeap && hasOldMeta && heap->oldDeltaCards != NULL)
             ? (unsigned)heap->oldDeltaCards[sCard]
             : 99U,
-        (slotInHeap && heap->oldGroupCardSnapshot != NULL)
+        (slotInHeap && hasOldMeta && heap->oldGroupCardSnapshot != NULL)
             ? (unsigned)heap->oldGroupCardSnapshot[sCard]
             : 99U,
         ownerInHeap && slotInHeap
@@ -957,14 +958,18 @@ static void verifySlotVisitor(HelixHeap *heap, void *slot, bool isWideSlot,
         !gctx->srcIsLeaf && isYoungRegionState(dstSt)) {
         size_t srcCard = HelixHeap_CardIndex(heap, (uintptr_t)slot);
         bool dirty = (heap->cardTable[srcCard] != HELIX_CARD_CLEAN);
-        if (!dirty && heap->oldGroupCardSnapshot != NULL &&
+        if (!dirty &&
             atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_relaxed)) {
+                                 memory_order_acquire) &&
+            HelixHeap_HasOldMetadata(heap) &&
+            heap->oldGroupCardSnapshot != NULL) {
             dirty = (heap->oldGroupCardSnapshot[srcCard] != HELIX_CARD_CLEAN);
         }
-        if (!dirty && heap->oldGroupDrainCards != NULL &&
+        if (!dirty &&
             atomic_load_explicit(&heap->oldGroupEvacActive,
-                                 memory_order_relaxed)) {
+                                 memory_order_acquire) &&
+            HelixHeap_HasOldMetadata(heap) &&
+            heap->oldGroupDrainCards != NULL) {
             dirty = (heap->oldGroupDrainCards[srcCard] != HELIX_CARD_CLEAN);
         }
         if (!dirty) {
@@ -2517,8 +2522,8 @@ bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,
     if (outBadObj != NULL) {
         *outBadObj = 0U;
     }
-    if (heap == NULL || heap->scannedBitmap.words == NULL ||
-        heap->liveBitmap.words == NULL) {
+    if (heap == NULL || !HelixHeap_HasOldMetadata(heap) ||
+        heap->scannedBitmap.words == NULL || heap->liveBitmap.words == NULL) {
         return true;
     }
 

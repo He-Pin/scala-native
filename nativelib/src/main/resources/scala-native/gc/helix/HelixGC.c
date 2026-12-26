@@ -7,6 +7,7 @@
 #include "HelixBarrier.h"
 #include "HelixCollector.h"
 #include "HelixHeap.h"
+#include "HelixHeapDump.h"
 #include "HelixMutator.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
@@ -333,6 +334,11 @@ size_t scalanative_GC_get_pause_info_count(void) {
 bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
                                    size_t fieldCount) {
     return HelixSynchronizer_GetPauseInfo(recentIndex, outFields, fieldCount);
+}
+
+bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
+    SpillCalleeSavedRegisters();
+    return HelixHeapDump_WriteHprof(&helixHeap, path, flags);
 }
 
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {

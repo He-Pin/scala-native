@@ -298,6 +298,7 @@ typedef struct HelixHeap {
     uint32_t metadataCommittedRegions;
     atomic_bool youngMetadataReady;
     atomic_bool oldMetadataReady;
+    _Atomic(uint32_t) groupRSetReadyMask;
     // Snapshot of dirty cards taken at Young GC start for concurrent scanning.
     uint8_t *cardSnapshot;
     // Accumulated incremental dirty cards during multi-round old evacuation
@@ -860,6 +861,7 @@ typedef struct HelixHeap {
     atomic_bool stressEvacEnabled;
     atomic_bool raceJitterEnabled;
     atomic_bool quarantineProtNone;
+    atomic_bool oomHprofDumpTaken;
     _Atomic(uint8_t) stressMode;
     _Atomic(uint32_t) quarantineCap;
     _Atomic(uint32_t) histogramTopN;
@@ -1685,6 +1687,22 @@ void HelixHeap_AfterForkChild(HelixHeap *heap);
 void HelixHeap_EnsureYoungMetadata(HelixHeap *heap);
 void HelixHeap_EnsureOldMetadata(HelixHeap *heap);
 bool HelixHeap_EnsureGroupRSet(HelixHeap *heap, uint32_t groupIdx);
+
+// Write-once lazy metadata publication guards: `HelixHeap_EnsureYoungMetadata`
+// and `HelixHeap_EnsureOldMetadata` reserve full `maxRegions`-sized metadata
+// slices once under `metadataLock`, commit any initial Windows pages, and
+// publish `*MetadataReady = true` with `memory_order_release` (pointers are
+// never reallocated/rewritten during heap growth; only cleared on quiesced
+// `HelixHeap_Shutdown`). Concurrent readers outside `metadataLock` must acquire
+// these predicates before reading any lazily mapped table pointer.
+static inline bool HelixHeap_HasYoungMetadata(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->youngMetadataReady,
+                                memory_order_acquire);
+}
+
+static inline bool HelixHeap_HasOldMetadata(const HelixHeap *heap) {
+    return atomic_load_explicit(&heap->oldMetadataReady, memory_order_acquire);
+}
 void HelixHeap_RefillEmergencyReserve(HelixHeap *heap);
 __attribute__((noreturn)) void HelixHeap_ThrowOutOfMemory(HelixHeap *heap);
 HelixRegion *HelixHeap_AllocRegion(HelixHeap *heap, HelixRegionState newState,

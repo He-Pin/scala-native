@@ -328,6 +328,12 @@ bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
     return false;
 }
 
+bool scalanative_GC_dump_heap_hprof(const char *path, uint32_t flags) {
+    (void)path;
+    (void)flags;
+    return false;
+}
+
 // Weak and phantom referents are hidden pointers, cleared once collected
 void scalanative_GC_weak_ref_init(void **field) {
     void *referent = *field;

@@ -449,7 +449,9 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     bool oldGroupActive =
         atomic_load_explicit(&heap->oldGroupEvacActive, memory_order_acquire);
     const uint8_t *oldGroupSnap =
-        oldGroupActive ? heap->oldGroupCardSnapshot : NULL;
+        (oldGroupActive && HelixHeap_HasOldMetadata(heap))
+            ? heap->oldGroupCardSnapshot
+            : NULL;
     bool oldMarking =
         atomic_load_explicit(&heap->oldMarkingActive, memory_order_acquire);
     const bool oldReclaimed =
@@ -470,7 +472,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
 
     HelixLocalStack local;
     HelixLocalStack_Init(&local, &heap->youngWorkQueue);
-    if (isParallel && heap->youngWorkDeque != NULL) {
+    if (isParallel && HelixHeap_HasYoungMetadata(heap) &&
+        heap->youngWorkDeque != NULL) {
         HelixLocalStack_AttachDeque(&local, heap->youngWorkDeque, workerId);
     }
     HelixLocalStack youngWeakStack;
@@ -482,7 +485,10 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack coOldWeakStack;
     HelixLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
     HelixSpanLocal coOldSpans;
-    HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
+    HelixSpanLocal_Init(&coOldSpans,
+                        (oldMarking && HelixHeap_HasOldMetadata(heap))
+                            ? heap->oldSpanRing
+                            : NULL);
     HelixYoungWorkerStats stats = {0, 0};
     // Worker-local RAW_PTR survivor chunk handle (lock-free MPSC + Caffeine-
     // style 3-state atomic Drain-by-Winner amortizes `specialObjectsLock`
@@ -1914,7 +1920,10 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
     HelixLocalStack coOldWeakStack;
     HelixLocalStack_Init(&coOldWeakStack, &heap->oldWeakRefQueue);
     HelixSpanLocal coOldSpans;
-    HelixSpanLocal_Init(&coOldSpans, heap->oldSpanRing);
+    HelixSpanLocal_Init(&coOldSpans,
+                        (oldMarking && HelixHeap_HasOldMetadata(heap))
+                            ? heap->oldSpanRing
+                            : NULL);
     HelixYoungWorkerStats stats = {0, 0};
     HelixYoungPlabSet localYoungPlabs;
     for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {

@@ -3809,7 +3809,9 @@ NOINLINE void test_req79_ttsp_budget_trim_and_crdt_stats(void) {
     // 76E. Open a temporary GC_STATS_FILE under TMPDIR, populate sparse Old
     //      regions so Old GC builds a group plan and executes Phase 3 CRDT,
     //      then verify `concurrent_phase,old_crdt,` and `stw_pause,` rows.
-    const char *tmpDir = getenv("TMPDIR");
+    const char *keepDir = getenv("HELIX_KEEP_HPROF_DIR");
+    const char *tmpDir =
+        (keepDir != NULL && keepDir[0] != '\0') ? keepDir : getenv("TMPDIR");
     if (tmpDir == NULL || tmpDir[0] == '\0') {
         tmpDir = "target/Debug";
     }
@@ -4741,3 +4743,740 @@ NOINLINE void test_wave_k4_prefetch_pause_info_and_unified_yield(void) {
            "count=%zu wrap-64+MT-seqlock OK, unified yield action=0 OK)\n",
            countAfterWrap);
 }
+
+// =============================================================================
+// [Test 81] Wave D2: Streaming HPROF 1.0.2 Binary Snapshot, Delta-Field
+// Inheritance, BoxedPtr Interior-to-Base Resolution, Pin Forensics & OOM Hook
+// =============================================================================
+typedef struct D2BaseObj {
+    ObjectHeader header;
+    HelixRef_t baseRef;
+    uint64_t baseTag;
+} D2BaseObj;
+
+typedef struct D2SubObj {
+    D2BaseObj base;
+    HelixRef_t subRef;
+    uint64_t subTag;
+} D2SubObj;
+
+static uint32_t d2ReadBe32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint16_t d2ReadBe16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uintptr_t d2ReadBeId(const uint8_t *p, uint32_t idSize) {
+    if (idSize == 8U) {
+        uint64_t hi = (uint64_t)d2ReadBe32(p);
+        uint64_t lo = (uint64_t)d2ReadBe32(p + 4);
+        return (uintptr_t)((hi << 32) | lo);
+    }
+    return (uintptr_t)d2ReadBe32(p);
+}
+
+typedef struct D2HprofParsed {
+    uint32_t idSize;
+    bool hasSegments;
+    bool hasHeapDumpEnd;
+    size_t classDumpCount;
+    size_t instanceDumpCount;
+    size_t objArrayCount;
+    size_t primArrayCount;
+    bool foundBaseClass;
+    bool foundSubClass;
+    uint16_t baseOwnFields;
+    uint16_t subOwnFields;
+    uintptr_t subSuperId;
+    bool foundSubInstance;
+    uint32_t subInstanceBytes;
+    uintptr_t subField0;
+    uintptr_t subField1;
+    bool foundBoxedPtr;
+    uintptr_t boxedPtrTarget;
+    bool foundWeakRef;
+    uintptr_t weakRefTarget;
+    bool foundLargeByteArr;
+    uint32_t largeByteArrLen;
+    uint8_t largeByteArrElemType;
+    bool largeByteArrAllZero;
+    uint8_t largeByteArrFirstByte;
+    bool foundLargeObjArr;
+    uint32_t largeObjArrLen;
+    uintptr_t largeObjArrFirstElem;
+    bool foundPermPinRoot;
+    uint32_t permPinRegionId;
+    bool foundCyclePinRoot;
+    uint32_t cyclePinRegionId;
+} D2HprofParsed;
+
+static void d2RecordUniqueId(uintptr_t **ids, size_t *count, size_t *cap,
+                             uintptr_t id) {
+    for (size_t s = 0U; s < *count; s++) {
+        assert((*ids)[s] != id);
+    }
+    if (*count == *cap) {
+        *cap *= 2U;
+        *ids = (uintptr_t *)realloc(*ids, (*cap) * sizeof(uintptr_t));
+        assert(*ids != NULL);
+    }
+    (*ids)[(*count)++] = id;
+}
+
+static void d2ParseAndCheckHprof(const char *path, uintptr_t baseClsId,
+                                 uintptr_t subClsId, uintptr_t subObjId,
+                                 uintptr_t bpObjId, uintptr_t weakObjId,
+                                 uintptr_t largeArrId, uintptr_t largeObjArrId,
+                                 uintptr_t permPinObjId,
+                                 uintptr_t cyclePinObjId, D2HprofParsed *out) {
+    memset(out, 0, sizeof(*out));
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long fsz = ftell(fp);
+    assert(fsz > 31L);
+    assert(fseek(fp, 0, SEEK_SET) == 0);
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    assert(buf != NULL);
+    assert(fread(buf, 1U, (size_t)fsz, fp) == (size_t)fsz);
+    fclose(fp);
+
+    static const char kMagic[19] = "JAVA PROFILE 1.0.2";
+    assert(memcmp(buf, kMagic, sizeof(kMagic)) == 0);
+    uint32_t idSz = d2ReadBe32(buf + 19);
+    assert(idSz == (uint32_t)sizeof(uintptr_t));
+    out->idSize = idSz;
+
+    size_t seenCap = 1024U;
+    size_t seenCount = 0U;
+    uintptr_t *seenIds = (uintptr_t *)malloc(seenCap * sizeof(uintptr_t));
+    assert(seenIds != NULL);
+
+    size_t off = 31U;
+    size_t end = (size_t)fsz;
+    while (off < end) {
+        assert(off + 9U <= end);
+        uint8_t tag = buf[off];
+        uint32_t bodyLen = d2ReadBe32(buf + off + 5);
+        off += 9U;
+        assert(off + (size_t)bodyLen <= end);
+        const uint8_t *body = buf + off;
+        off += (size_t)bodyLen;
+
+        if (tag == 0x2CU) {
+            assert(bodyLen == 0U);
+            out->hasHeapDumpEnd = true;
+            continue;
+        }
+        if (tag != 0x1CU) {
+            continue;
+        }
+        out->hasSegments = true;
+        size_t pos = 0U;
+        while (pos < (size_t)bodyLen) {
+            uint8_t sub = body[pos++];
+            if (sub == 0x01U) {
+                pos += 2U * idSz;
+            } else if (sub == 0x02U) {
+                uintptr_t oid = d2ReadBeId(body + pos, idSz);
+                pos += idSz;
+                uint32_t tser = d2ReadBe32(body + pos);
+                uint32_t frame = d2ReadBe32(body + pos + 4);
+                pos += 8U;
+                if (tser == HELIX_HPROF_THREAD_SERIAL_PERM_PIN &&
+                    oid == permPinObjId) {
+                    out->foundPermPinRoot = true;
+                    out->permPinRegionId = frame;
+                }
+                if (tser == HELIX_HPROF_THREAD_SERIAL_CYCLE_PIN &&
+                    (oid == cyclePinObjId ||
+                     HelixHeap_RegionIndex(&helixHeap, oid) ==
+                         HelixHeap_RegionIndex(&helixHeap, cyclePinObjId))) {
+                    out->foundCyclePinRoot = true;
+                    out->cyclePinRegionId = frame;
+                }
+            } else if (sub == 0x03U || sub == 0x08U) {
+                pos += idSz + 8U;
+            } else if (sub == 0x04U || sub == 0x06U) {
+                pos += idSz + 4U;
+            } else if (sub == 0x05U || sub == 0x07U || sub == 0xFFU) {
+                pos += idSz;
+            } else if (sub == 0x20U) {
+                out->classDumpCount++;
+                uintptr_t cid = d2ReadBeId(body + pos, idSz);
+                d2RecordUniqueId(&seenIds, &seenCount, &seenCap, cid);
+                pos += idSz + 4U;
+                uintptr_t supId = d2ReadBeId(body + pos, idSz);
+                pos += 6U * idSz + 4U;
+                uint16_t cpCnt = d2ReadBe16(body + pos);
+                pos += 2U;
+                assert(cpCnt == 0U);
+                uint16_t stCnt = d2ReadBe16(body + pos);
+                pos += 2U;
+                assert(stCnt == 0U);
+                uint16_t ifCnt = d2ReadBe16(body + pos);
+                pos += 2U;
+                pos += (size_t)ifCnt * (idSz + 1U);
+                if (cid == baseClsId) {
+                    out->foundBaseClass = true;
+                    out->baseOwnFields = ifCnt;
+                } else if (cid == subClsId) {
+                    out->foundSubClass = true;
+                    out->subOwnFields = ifCnt;
+                    out->subSuperId = supId;
+                }
+            } else if (sub == 0x21U) {
+                out->instanceDumpCount++;
+                uintptr_t oid = d2ReadBeId(body + pos, idSz);
+                d2RecordUniqueId(&seenIds, &seenCount, &seenCap, oid);
+                pos += idSz + 4U + idSz;
+                uint32_t nbytes = d2ReadBe32(body + pos);
+                pos += 4U;
+                assert(pos + (size_t)nbytes <= (size_t)bodyLen);
+                if (oid == subObjId) {
+                    out->foundSubInstance = true;
+                    out->subInstanceBytes = nbytes;
+                    if (nbytes >= 2U * idSz) {
+                        out->subField0 = d2ReadBeId(body + pos, idSz);
+                        out->subField1 = d2ReadBeId(body + pos + idSz, idSz);
+                    }
+                } else if (oid == bpObjId) {
+                    out->foundBoxedPtr = true;
+                    if (nbytes >= idSz) {
+                        out->boxedPtrTarget = d2ReadBeId(body + pos, idSz);
+                    }
+                } else if (oid == weakObjId) {
+                    out->foundWeakRef = true;
+                    if (nbytes >= idSz) {
+                        out->weakRefTarget = d2ReadBeId(body + pos, idSz);
+                    }
+                }
+                pos += (size_t)nbytes;
+            } else if (sub == 0x22U) {
+                out->objArrayCount++;
+                uintptr_t oid = d2ReadBeId(body + pos, idSz);
+                d2RecordUniqueId(&seenIds, &seenCount, &seenCap, oid);
+                pos += idSz + 4U;
+                uint32_t len = d2ReadBe32(body + pos);
+                pos += 4U + idSz;
+                size_t pbytes = (size_t)len * idSz;
+                assert(pos + pbytes <= (size_t)bodyLen);
+                if (oid == largeObjArrId) {
+                    out->foundLargeObjArr = true;
+                    out->largeObjArrLen = len;
+                    out->largeObjArrFirstElem =
+                        (len > 0U) ? d2ReadBeId(body + pos, idSz) : 0U;
+                }
+                pos += pbytes;
+            } else if (sub == 0x23U) {
+                out->primArrayCount++;
+                uintptr_t oid = d2ReadBeId(body + pos, idSz);
+                d2RecordUniqueId(&seenIds, &seenCount, &seenCap, oid);
+                pos += idSz + 4U;
+                uint32_t len = d2ReadBe32(body + pos);
+                pos += 4U;
+                uint8_t etype = body[pos++];
+                size_t esz =
+                    (etype == 4U || etype == 8U)
+                        ? 1U
+                        : ((etype == 5U || etype == 9U)
+                               ? 2U
+                               : ((etype == 6U || etype == 10U) ? 4U : 8U));
+                size_t pbytes = (size_t)len * esz;
+                assert(pos + pbytes <= (size_t)bodyLen);
+                if (oid == largeArrId) {
+                    out->foundLargeByteArr = true;
+                    out->largeByteArrLen = len;
+                    out->largeByteArrElemType = etype;
+                    bool allZero = true;
+                    for (size_t k = 0U; k < pbytes; k++) {
+                        if (body[pos + k] != 0U) {
+                            allZero = false;
+                            break;
+                        }
+                    }
+                    out->largeByteArrAllZero = allZero;
+                    out->largeByteArrFirstByte = (pbytes > 0U) ? body[pos] : 0U;
+                }
+                pos += pbytes;
+            } else {
+                assert(!"unexpected HPROF sub-record tag");
+            }
+            assert(pos <= (size_t)bodyLen);
+        }
+        assert(pos == (size_t)bodyLen);
+    }
+    assert(off == end);
+    free(seenIds);
+    free(buf);
+}
+
+void test_wave_d2_hprof_dump_and_pin_forensics(void) {
+    printf(
+        "[Test 81] Wave D2: streaming HPROF 1.0.2 snapshot, delta-field "
+        "inheritance, BoxedPtr interior edge, pin forensics & OOM hook...\n");
+    quiesceBgGcBegin();
+
+    // 1. Negative argument / invalid path checks.
+    assert(!scalanative_GC_dump_heap_hprof(NULL, 0U));
+    assert(!scalanative_GC_dump_heap_hprof("", 0U));
+    assert(!scalanative_GC_dump_heap_hprof(
+        "/nonexistent_helix_dir_xyz/should_fail.hprof", 0U));
+
+    // 2. Build a 2-level class hierarchy (D2SubObj extends D2BaseObj) with
+    //    flattened refFieldOffsets matching Scala Native codegen so we verify
+    //    exact HPROF delta-field decomposition.
+    static int32_t baseRefOffs[] = {(int32_t)offsetof(D2BaseObj, baseRef),
+                                    LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
+    static int32_t subRefOffs[] = {(int32_t)offsetof(D2BaseObj, baseRef),
+                                   (int32_t)offsetof(D2SubObj, subRef),
+                                   LAST_FIELD_OFFSET, LAST_FIELD_OFFSET};
+#ifdef USES_COMPACT_CLASS_REF
+    Rtti *d2BaseRtti = (Rtti *)(__scalanative_class_base + 5632);
+    Rtti *d2SubRtti = (Rtti *)(__scalanative_class_base + 6144);
+#else
+    static Rtti d2BaseStorage;
+    static Rtti d2SubStorage;
+    Rtti *d2BaseRtti = &d2BaseStorage;
+    Rtti *d2SubRtti = &d2SubStorage;
+#endif
+    memset(d2BaseRtti, 0, sizeof(Rtti));
+    memset(d2SubRtti, 0, sizeof(Rtti));
+    d2BaseRtti->size = (int32_t)sizeof(D2BaseObj);
+    d2BaseRtti->superclassCount = 0;
+    d2BaseRtti->refFieldOffsets = baseRefOffs;
+    d2BaseRtti->lineage[0] = d2BaseRtti;
+
+    d2SubRtti->size = (int32_t)sizeof(D2SubObj);
+    d2SubRtti->superclassCount = 1;
+    d2SubRtti->refFieldOffsets = subRefOffs;
+    d2SubRtti->lineage[0] = d2BaseRtti;
+    d2SubRtti->lineage[1] = d2SubRtti;
+
+    // 3. Allocate a rich object graph:
+    //    - baseTarget & subTarget referenced by D2SubObj
+    //    - 24 KiB (> 16 KiB segment buffer!) byte[] streamed in chunks,
+    //      referenced via an interior BoxedPtr pointing to the last byte
+    //    - WeakReference pointing to baseTarget
+    //    - Permanently pinned TestNode (GC.pin) + cycle-pinned region marker
+    static _Atomic(uintptr_t) d2Roots[9];
+    for (int i = 0; i < 9; i++) {
+        atomic_store(&d2Roots[i], 0U);
+    }
+    scalanative_GC_add_roots(&d2Roots[0], &d2Roots[9]);
+
+    TestNode *baseTarget = allocNode(8101ULL);
+    TestNode *subTarget = allocNode(8102ULL);
+    D2SubObj *subObj =
+        (D2SubObj *)scalanative_GC_alloc_small(d2SubRtti, sizeof(D2SubObj));
+    assert(subObj != NULL);
+    helixStoreRef(&subObj->base.baseRef, baseTarget);
+    helixStoreRef(&subObj->subRef, subTarget);
+
+    // 24 KiB byte array forces standalone chunked HPROF streaming (> 16 KiB).
+    const size_t kLargeBytes = 24576U;
+    ByteArray *largeArr =
+        (ByteArray *)scalanative_GC_alloc_array(byteArrayRtti, kLargeBytes, 1U);
+    assert(largeArr != NULL);
+    memset(largeArr->values, 0x5AU, kLargeBytes);
+    largeArr->values[0] = 0xA5U;
+
+    // 4608-element Object[] forces standalone chunked OBJECT_ARRAY_DUMP
+    // streaming (> 16 KiB on BOTH 32-bit [18 KiB] and 64-bit [36 KiB]).
+    const size_t kLargeObjElems = 4608U;
+    ArrayHeader *largeObjArr = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, kLargeObjElems, sizeof(HelixRef_t));
+    assert(largeObjArr != NULL);
+    HelixRef_t *objArrSlots = (HelixRef_t *)(largeObjArr + 1);
+    helixStoreRef(&objArrSlots[0], baseTarget);
+    helixStoreRef(&objArrSlots[kLargeObjElems - 1U], subTarget);
+
+    TestRawPtrHolder *bp = (TestRawPtrHolder *)HelixHeap_AllocRawPtrBox(
+        &helixHeap, rawPtrHolderRtti,
+        Helix_AlignUp(sizeof(TestRawPtrHolder), HELIX_ALLOC_ALIGNMENT));
+    assert(bp != NULL);
+    bp->rawPtr = (void *)&largeArr->values[kLargeBytes - 1U];
+    scalanative_GC_helix_register_raw_ptr_owner(bp);
+
+    TestWeakRef *wref = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    assert(wref != NULL);
+    helixStoreRef(&wref->referent, baseTarget);
+
+    TestNode *permPinned = allocNode(8103ULL);
+    scalanative_GC_helix_pin(permPinned);
+
+    atomic_store(&d2Roots[0], (uintptr_t)subObj);
+    atomic_store(&d2Roots[1], (uintptr_t)bp);
+    atomic_store(&d2Roots[2], (uintptr_t)wref);
+    atomic_store(&d2Roots[3], (uintptr_t)permPinned);
+    atomic_store(&d2Roots[4], (uintptr_t)largeArr);
+    atomic_store(&d2Roots[6], (uintptr_t)largeObjArr);
+
+    // Run Full STW first so surviving objects settle cleanly into Old regions
+    // (preserving permanentPinCount on permPinned's region), then allocate a
+    // chain of fresh Young objects in an ANCHORS_ONLY slice (with a forward
+    // sibling reference!) and mark its region cyclePinned to verify both pin
+    // forensics and zero duplicate emission on straddling-slice TAMS walks.
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    subObj = (D2SubObj *)atomic_load(&d2Roots[0]);
+    bp = (TestRawPtrHolder *)atomic_load(&d2Roots[1]);
+    wref = (TestWeakRef *)atomic_load(&d2Roots[2]);
+    permPinned = (TestNode *)atomic_load(&d2Roots[3]);
+    largeArr = (ByteArray *)atomic_load(&d2Roots[4]);
+    largeObjArr = (ArrayHeader *)atomic_load(&d2Roots[6]);
+    baseTarget = (TestNode *)helixLoadRef(&subObj->base.baseRef);
+    subTarget = (TestNode *)helixLoadRef(&subObj->subRef);
+
+    TestNode *cycleObj = allocNode(8104ULL);
+    TestNode *fwdA = allocNode(8105ULL);
+    TestNode *fwdB = allocNode(8106ULL);
+    helixStoreRef(&fwdA->next, fwdB);
+    atomic_store(&d2Roots[5], (uintptr_t)cycleObj);
+    atomic_store(&d2Roots[7], (uintptr_t)fwdA);
+    atomic_store(&d2Roots[8], (uintptr_t)fwdB);
+    uint32_t permRIdx =
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)permPinned);
+    uint32_t cycleRIdx = HelixHeap_RegionIndex(&helixHeap, (uintptr_t)cycleObj);
+    HelixRegion *cycReg = &helixHeap.regions[cycleRIdx];
+    uintptr_t savedCycTams =
+        atomic_load_explicit(&cycReg->tams, memory_order_relaxed);
+    if ((uintptr_t)fwdA > (uintptr_t)cycleObj &&
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)fwdA) == cycleRIdx &&
+        HelixHeap_RegionIndex(&helixHeap, (uintptr_t)fwdB) == cycleRIdx) {
+        HelixBitmap_SetAtomic(
+            &helixHeap.liveBitmap,
+            HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)cycleObj));
+        atomic_store_explicit(&cycReg->tams, (uintptr_t)fwdA,
+                              memory_order_release);
+    }
+    HelixRegion_SetCyclePinMask(cycReg, HELIX_CYCLE_PIN_YOUNG);
+
+    const char *keepDir = getenv("HELIX_KEEP_HPROF_DIR");
+    const char *tmpDir =
+        (keepDir != NULL && keepDir[0] != '\0') ? keepDir : getenv("TMPDIR");
+    if (tmpDir == NULL || tmpDir[0] == '\0') {
+        tmpDir = "target/Debug";
+    }
+    char pathFull[512];
+    char pathRedact[512];
+    char pathOmit[512];
+    char pathOom[512];
+    unsigned long pid = (unsigned long)getpid();
+    snprintf(pathFull, sizeof(pathFull), "%s/helix_d2_full_%lu.hprof", tmpDir,
+             pid);
+    snprintf(pathRedact, sizeof(pathRedact), "%s/helix_d2_redact_%lu.hprof",
+             tmpDir, pid);
+    snprintf(pathOmit, sizeof(pathOmit), "%s/helix_d2_omit_%lu.hprof", tmpDir,
+             pid);
+    snprintf(pathOom, sizeof(pathOom), "%s/helix_d2_oom_%lu.hprof", tmpDir,
+             pid);
+
+    // 4. Full dump with Pin Forensics (`GC_HPROF_FLAG_PIN_ROOTS`).
+    assert(scalanative_GC_dump_heap_hprof(pathFull, GC_HPROF_FLAG_PIN_ROOTS));
+    atomic_store_explicit(&cycReg->tams, savedCycTams, memory_order_release);
+    D2HprofParsed fullP;
+    d2ParseAndCheckHprof(pathFull, (uintptr_t)d2BaseRtti, (uintptr_t)d2SubRtti,
+                         (uintptr_t)subObj, (uintptr_t)bp, (uintptr_t)wref,
+                         (uintptr_t)largeArr, (uintptr_t)largeObjArr,
+                         (uintptr_t)permPinned, (uintptr_t)cycleObj, &fullP);
+    assert(fullP.hasSegments && fullP.hasHeapDumpEnd);
+    assert(fullP.foundBaseClass && fullP.baseOwnFields == 1U);
+    assert(fullP.foundSubClass && fullP.subOwnFields == 1U);
+    assert(fullP.subSuperId == (uintptr_t)d2BaseRtti);
+    assert(fullP.foundSubInstance &&
+           fullP.subInstanceBytes == 2U * sizeof(uintptr_t));
+    // Subclass own field (subRef) comes before superclass field (baseRef).
+    assert(fullP.subField0 == (uintptr_t)subTarget);
+    assert(fullP.subField1 == (uintptr_t)baseTarget);
+    // BoxedPtr interior pointer to last byte resolves to largeArr base ID!
+    assert(fullP.foundBoxedPtr && fullP.boxedPtrTarget == (uintptr_t)largeArr);
+    // WeakReference `$referent` edge resolves to baseTarget!
+    assert(fullP.foundWeakRef && fullP.weakRefTarget == (uintptr_t)baseTarget);
+    // Full primitive array preserves exact length & non-zero payload bytes!
+    assert(fullP.foundLargeByteArr && fullP.largeByteArrLen == kLargeBytes &&
+           fullP.largeByteArrElemType == 8U && !fullP.largeByteArrAllZero &&
+           fullP.largeByteArrFirstByte == 0xA5U);
+    // Oversized chunked Object[] preserves exact length & decoded element 0!
+    assert(fullP.foundLargeObjArr && fullP.largeObjArrLen == kLargeObjElems &&
+           fullP.largeObjArrFirstElem == (uintptr_t)baseTarget);
+    // Pin forensics roots decode exact permanent & cycle pinned region IDs!
+    assert(fullP.foundPermPinRoot && fullP.permPinRegionId == permRIdx);
+    assert(fullP.foundCyclePinRoot && fullP.cyclePinRegionId == cycleRIdx);
+
+    // 5. REDACT_PRIMITIVES: exact length preserved, payload bytes all zero!
+    assert(scalanative_GC_dump_heap_hprof(
+        pathRedact, GC_HPROF_FLAG_REDACT_PRIMITIVES | GC_HPROF_FLAG_PIN_ROOTS));
+    D2HprofParsed redP;
+    d2ParseAndCheckHprof(pathRedact, (uintptr_t)d2BaseRtti,
+                         (uintptr_t)d2SubRtti, (uintptr_t)subObj, (uintptr_t)bp,
+                         (uintptr_t)wref, (uintptr_t)largeArr,
+                         (uintptr_t)largeObjArr, (uintptr_t)permPinned,
+                         (uintptr_t)cycleObj, &redP);
+    assert(redP.hasSegments && redP.hasHeapDumpEnd);
+    assert(redP.foundLargeByteArr && redP.largeByteArrLen == kLargeBytes &&
+           redP.largeByteArrAllZero);
+
+    // 6. OMIT_PRIMITIVES + LIVE_ONLY: numElements == 0 and valid dump.
+    HelixRegion_SetCyclePinned(&helixHeap.regions[cycleRIdx], false);
+    assert(scalanative_GC_dump_heap_hprof(
+        pathOmit, GC_HPROF_FLAG_OMIT_PRIMITIVES | GC_HPROF_FLAG_LIVE_ONLY |
+                      GC_HPROF_FLAG_PIN_ROOTS));
+    subObj = (D2SubObj *)atomic_load(&d2Roots[0]);
+    bp = (TestRawPtrHolder *)atomic_load(&d2Roots[1]);
+    wref = (TestWeakRef *)atomic_load(&d2Roots[2]);
+    permPinned = (TestNode *)atomic_load(&d2Roots[3]);
+    largeArr = (ByteArray *)atomic_load(&d2Roots[4]);
+    cycleObj = (TestNode *)atomic_load(&d2Roots[5]);
+    largeObjArr = (ArrayHeader *)atomic_load(&d2Roots[6]);
+    D2HprofParsed omitP;
+    d2ParseAndCheckHprof(pathOmit, (uintptr_t)d2BaseRtti, (uintptr_t)d2SubRtti,
+                         (uintptr_t)subObj, (uintptr_t)bp, (uintptr_t)wref,
+                         (uintptr_t)largeArr, (uintptr_t)largeObjArr,
+                         (uintptr_t)permPinned, (uintptr_t)cycleObj, &omitP);
+    assert(omitP.hasSegments && omitP.hasHeapDumpEnd);
+    assert(omitP.foundLargeByteArr && omitP.largeByteArrLen == 0U);
+    assert(omitP.foundBoxedPtr && omitP.boxedPtrTarget == (uintptr_t)largeArr);
+
+    // 7. Verify one-shot OOM hook (`HelixHeapDump_MaybeDumpOnOom`).
+    atomic_store_explicit(&helixHeap.oomHprofDumpTaken, false,
+                          memory_order_release);
+    setenv("GC_HELIX_DUMP_ON_OOM", pathOom, 1);
+    setenv("GC_HELIX_DUMP_FLAGS", "redact,pin", 1);
+    HelixHeapDump_MaybeDumpOnOom(&helixHeap);
+    assert(atomic_load_explicit(&helixHeap.oomHprofDumpTaken,
+                                memory_order_acquire));
+    FILE *oomFp = fopen(pathOom, "rb");
+    assert(oomFp != NULL);
+    fclose(oomFp);
+    // Second call must be a one-shot no-op (even after deleting the file).
+    remove(pathOom);
+    HelixHeapDump_MaybeDumpOnOom(&helixHeap);
+    assert(fopen(pathOom, "rb") == NULL);
+    unsetenv("GC_HELIX_DUMP_ON_OOM");
+    unsetenv("GC_HELIX_DUMP_FLAGS");
+    atomic_store_explicit(&helixHeap.oomHprofDumpTaken, false,
+                          memory_order_release);
+
+    if (keepDir == NULL || keepDir[0] == '\0') {
+        remove(pathFull);
+        remove(pathRedact);
+        remove(pathOmit);
+    } else {
+        printf("  [Test 81] Kept HPROF snapshots: %s , %s , %s\n", pathFull,
+               pathRedact, pathOmit);
+    }
+
+    quiesceBgGcEnd();
+    for (int i = 0; i < 9; i++) {
+        atomic_store(&d2Roots[i], 0U);
+    }
+    scalanative_GC_remove_roots(&d2Roots[0], &d2Roots[9]);
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+
+    printf("  [Test 81] PASS (HPROF 1.0.2 idSize=%uB classes=%zu objs=%zu "
+           "delta-fields OK, BoxedPtr->base OK, WeakRef OK, permPin=r%u "
+           "cyclePin=r%u, redact/omit/OOM-oneshot OK)\n",
+           fullP.idSize, fullP.classDumpCount,
+           fullP.instanceDumpCount + fullP.objArrayCount + fullP.primArrayCount,
+           fullP.permPinRegionId, fullP.cyclePinRegionId);
+}
+
+// =============================================================================
+// Test 82: Wave D3 Regression — Concurrent Lazy Metadata Publication
+//          (`HelixHeap_EnsureYoungMetadata` / `HelixHeap_EnsureOldMetadata` /
+//          `HelixHeap_EnsureGroupRSet` vs concurrent region allocation,
+//          PLAB retire, metadata clear, and Young GC `oldSpanRing` reads).
+// =============================================================================
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+typedef struct Test82RaceCtx {
+    atomic_int ready;
+    atomic_bool go;
+    atomic_bool exerciseGroupEvacPlab;
+    atomic_uint_fast32_t regionsTouched;
+    atomic_uint_fast32_t groupNewlyMapped0;
+    atomic_uint_fast32_t groupNewlyMapped1;
+} Test82RaceCtx;
+
+static void *test82EnsureThread(void *arg) {
+    Test82RaceCtx *ctx = (Test82RaceCtx *)arg;
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire)) {
+        sched_yield();
+    }
+    HelixHeap_EnsureYoungMetadata(&helixHeap);
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    if (HelixHeap_EnsureGroupRSet(&helixHeap, 0U)) {
+        atomic_fetch_add_explicit(&ctx->groupNewlyMapped0, 1U,
+                                  memory_order_relaxed);
+    }
+    if (HelixHeap_EnsureGroupRSet(&helixHeap, 1U)) {
+        atomic_fetch_add_explicit(&ctx->groupNewlyMapped1, 1U,
+                                  memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void *test82AllocThread(void *arg) {
+    Test82RaceCtx *ctx = (Test82RaceCtx *)arg;
+    bool withGroupEvac =
+        atomic_load_explicit(&ctx->exerciseGroupEvacPlab, memory_order_acquire);
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire)) {
+        sched_yield();
+    }
+    for (int k = 0; k < 16; k++) {
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0U, false);
+        if (r != NULL) {
+            uint32_t rId = r->id;
+            uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                              helixHeap.regionShift, rId);
+            // `HelixHeap_RetirePlab` accesses strictly `regionId`, `cursor`,
+            // `limit`, and resets `spanStart`/`nextPlabSize` (no thread owner
+            // pointer or filler formatting); `r->top == limit` matches a valid
+            // checked-out tail slice.
+            HelixAllocBuffer fakePlab;
+            memset(&fakePlab, 0, sizeof(fakePlab));
+            fakePlab.regionId = rId;
+            fakePlab.spanStart = base;
+            fakePlab.cursor = base + 64U;
+            fakePlab.limit = base + 1024U;
+            atomic_store_explicit(&r->top, base + 1024U, memory_order_release);
+            if (withGroupEvac && k == 0) {
+                // Force `RetirePlab` past its `oldGroupEvacActive` guard to
+                // exercise `HelixHeap_HasOldMetadata` ->
+                // `oldPhase4YoungLimitOff` concurrently with
+                // `HelixHeap_EnsureOldMetadata`.
+                atomic_store_explicit(&helixHeap.oldGroupEvacActive, true,
+                                      memory_order_release);
+                HelixHeap_RetirePlab(&helixHeap, &fakePlab);
+                atomic_store_explicit(&helixHeap.oldGroupEvacActive, false,
+                                      memory_order_release);
+            } else {
+                HelixHeap_RetirePlab(&helixHeap, &fakePlab);
+            }
+            assert(fakePlab.regionId == UINT32_MAX &&
+                   fakePlab.spanStart == 0U && fakePlab.nextPlabSize == 0U);
+            HelixHeap_ClearRegionMetadata(&helixHeap, rId, true);
+            HelixHeap_FreeRegion(&helixHeap, rId);
+            atomic_fetch_add_explicit(&ctx->regionsTouched, 1U,
+                                      memory_order_relaxed);
+        }
+        if (HelixHeap_EnsureGroupRSet(&helixHeap, 0U)) {
+            atomic_fetch_add_explicit(&ctx->groupNewlyMapped0, 1U,
+                                      memory_order_relaxed);
+        }
+    }
+    return NULL;
+}
+
+static void *test82EnsureOldOnlyThread(void *arg) {
+    Test82RaceCtx *ctx = (Test82RaceCtx *)arg;
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire)) {
+        sched_yield();
+    }
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    return NULL;
+}
+
+void test_wave_d3_lazy_metadata_publish_race(void) {
+    printf("[Test 82] Wave D3: concurrent lazy metadata publication vs region "
+           "alloc/clear/retire & Young GC...\n");
+    uint32_t totalRegions = 0U;
+    for (int iter = 0; iter < 8; iter++) {
+        shutdownAndReinitHeapForWave32(NULL, 4U << 20, 16U << 20);
+        assert(helixHeap.maxGroups >= 2U);
+        assert(!HelixHeap_HasYoungMetadata(&helixHeap));
+        assert(!HelixHeap_HasOldMetadata(&helixHeap));
+        assert(atomic_load_explicit(&helixHeap.groupRSetReadyMask,
+                                    memory_order_acquire) == 0U);
+
+        Test82RaceCtx ctx;
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.go, false);
+        atomic_init(&ctx.exerciseGroupEvacPlab, (iter & 1) == 0);
+        atomic_init(&ctx.regionsTouched, 0U);
+        atomic_init(&ctx.groupNewlyMapped0, 0U);
+        atomic_init(&ctx.groupNewlyMapped1, 0U);
+
+        pthread_t tEnsure, tAlloc;
+        int rc1 = pthread_create(&tEnsure, NULL, test82EnsureThread, &ctx);
+        int rc2 = pthread_create(&tAlloc, NULL, test82AllocThread, &ctx);
+        assert(rc1 == 0 && rc2 == 0);
+        while (atomic_load_explicit(&ctx.ready, memory_order_acquire) < 2) {
+            sched_yield();
+        }
+        atomic_store_explicit(&ctx.go, true, memory_order_release);
+        int j1 = pthread_join(tEnsure, NULL);
+        int j2 = pthread_join(tAlloc, NULL);
+        assert(j1 == 0 && j2 == 0);
+
+        assert(HelixHeap_HasYoungMetadata(&helixHeap));
+        assert(HelixHeap_HasOldMetadata(&helixHeap));
+        assert((atomic_load_explicit(&helixHeap.groupRSetReadyMask,
+                                     memory_order_acquire) &
+                3U) == 3U);
+        assert(atomic_load_explicit(&ctx.groupNewlyMapped0,
+                                    memory_order_relaxed) == 1U);
+        assert(atomic_load_explicit(&ctx.groupNewlyMapped1,
+                                    memory_order_relaxed) == 1U);
+        assert(helixHeap.cardSnapshot != NULL);
+        assert(helixHeap.oldPhase4YoungLimitOff != NULL);
+        assert(helixHeap.liveBitmap.words != NULL);
+        assert(helixHeap.groupRSets[0].words != NULL);
+        assert(helixHeap.groupRSets[1].words != NULL);
+        totalRegions +=
+            atomic_load_explicit(&ctx.regionsTouched, memory_order_relaxed);
+    }
+    assert(totalRegions >= 1U);
+
+    // Also race `HelixHeap_EnsureOldMetadata` directly against a real Young GC
+    // (exercises `HelixYoungGC.c` `oldSpanRing` / `oldGroupCardSnapshot` /
+    // `DeferFreeYoungBatchSTW` / `ClearRegionMetadata` concurrently with Old
+    // metadata publication).
+    for (int iter = 0; iter < 4; iter++) {
+        shutdownAndReinitHeapForWave32(NULL, 4U << 20, 16U << 20);
+        assert(!HelixHeap_HasOldMetadata(&helixHeap));
+        for (int n = 0; n < 64; n++) {
+            (void)allocNode((uint64_t)(n + 1));
+        }
+        Test82RaceCtx ctx;
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.go, false);
+        atomic_init(&ctx.exerciseGroupEvacPlab, false);
+        atomic_init(&ctx.regionsTouched, 0U);
+        atomic_init(&ctx.groupNewlyMapped0, 0U);
+        atomic_init(&ctx.groupNewlyMapped1, 0U);
+
+        pthread_t tOld;
+        int rc = pthread_create(&tOld, NULL, test82EnsureOldOnlyThread, &ctx);
+        assert(rc == 0);
+        while (atomic_load_explicit(&ctx.ready, memory_order_acquire) < 1) {
+            sched_yield();
+        }
+        atomic_store_explicit(&ctx.go, true, memory_order_release);
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        int j = pthread_join(tOld, NULL);
+        assert(j == 0);
+        assert(HelixHeap_HasOldMetadata(&helixHeap));
+        assert(helixHeap.oldSpanRing != NULL);
+    }
+
+    // Restore standard default OS VM heap cleanly.
+    shutdownAndReinitHeapForWave32(NULL, 8U << 20, 32U << 20);
+    printf("  [Test 82] PASS (8 Ensure*Metadata vs Alloc/Clear/Retire + 4 "
+           "EnsureOldMetadata vs Young GC rounds, %u regions exercised)\n",
+           totalRegions);
+}
+#else
+void test_wave_d3_lazy_metadata_publish_race(void) {
+    printf("[Test 82] SKIP (requires multithreading + OS VM)\n");
+}
+#endif

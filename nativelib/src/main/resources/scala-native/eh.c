@@ -20,6 +20,7 @@ extern void HelixRoots_DisarmWatermarkForCurrentThread(void);
 #include <stddef.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <sched.h>
 
 // Link the whole _Unwind_* API from a static library: a host linked with
 // libgcc_s would otherwise mix both unwinders and terminate (#3893).
@@ -103,6 +104,41 @@ static FallbackExceptionSlot
 static atomic_int fallbackRootsState = 0;
 static _Thread_local ExceptionWrapper *threadFallbackWrapper = NULL;
 
+// Exact GC root slots for in-flight Scala exceptions across C unwinding
+// (`_Unwind_RaiseException` / `throwToFirstHandler` / `_Unwind_Resume`) and
+// across `scalanative_GC_set_mutator_thread_state(Managed)` in
+// `enterLandingPad`. Under precise stack scanning (LLVM Statepoint StackMap),
+// C `libunwind` frames carry no stack map, so neither the `Throwable` nor its
+// embedded `BlobArray` `ExceptionWrapper` would otherwise be rooted during
+// unwinding or landing-pad admission. Scanned by the same single static
+// GCHooks root provider (zero extra provider slots, zero locks/allocs on the
+// fast path, zero leaked slots on abandoned `finally` cleanups or thread exit).
+#define INFLIGHT_STATIC_SLOTS 64
+typedef struct InFlightExceptionSlot {
+    _Alignas(64) _Atomic(void *) roots[2]; // [0]=Throwable, [1]=wrapper
+    struct InFlightExceptionSlot *prev;    // thread-local intrusive stack link
+    uintptr_t cleanupSp; // non-zero only while unwinding may bypass this slot
+    atomic_bool inUse;
+} InFlightExceptionSlot;
+_Static_assert(sizeof(((InFlightExceptionSlot *)0)->roots) ==
+                   2U * sizeof(void *),
+               "InFlightExceptionSlot.roots must be two contiguous pointers");
+_Static_assert(sizeof(InFlightExceptionSlot) == 64U,
+               "InFlightExceptionSlot must occupy exactly one 64B cache line");
+
+typedef struct InFlightExceptionBlock {
+    InFlightExceptionSlot slots[INFLIGHT_STATIC_SLOTS];
+    struct InFlightExceptionBlock *_Atomic next;
+} InFlightExceptionBlock;
+
+static InFlightExceptionSlot staticInFlightPool[INFLIGHT_STATIC_SLOTS];
+static InFlightExceptionBlock *_Atomic firstInFlightBlock = NULL;
+static pthread_mutex_t inFlightBlocksLock = PTHREAD_MUTEX_INITIALIZER;
+static InFlightExceptionBlock *lastInFlightBlock = NULL;
+static atomic_uint nextInFlightHint = 0;
+static _Thread_local unsigned threadInFlightHint = INFLIGHT_STATIC_SLOTS;
+static _Thread_local InFlightExceptionSlot *threadInFlightHead = NULL;
+
 static inline bool isFallbackWrapper(const ExceptionWrapper *wrapper) {
     uintptr_t addr = (uintptr_t)wrapper;
     uintptr_t lo = (uintptr_t)&fallbackExceptionPool[0];
@@ -130,6 +166,8 @@ static inline bool tryClaimWrapper(ExceptionWrapper *wrapper) {
                                      memory_order_acquire);
 }
 
+// Invoked strictly during STW by `GCHooks_scanDynamicRoots` while all Managed
+// mutators are quiesced at a safepoint.
 static void scanFallbackExceptionRoots(void *data, GC_ScanRangeFn *scan,
                                        void *ctx) {
     (void)data;
@@ -140,6 +178,182 @@ static void scanFallbackExceptionRoots(void *data, GC_ScanRangeFn *scan,
                  (void *)(&fallbackExceptionPool[i].wrapper.obj + 1));
         }
     }
+    for (size_t i = 0; i < INFLIGHT_STATIC_SLOTS; i++) {
+        if (atomic_load_explicit(&staticInFlightPool[i].roots[0],
+                                 memory_order_acquire) != NULL ||
+            atomic_load_explicit(&staticInFlightPool[i].roots[1],
+                                 memory_order_acquire) != NULL) {
+            scan(ctx, (void *)&staticInFlightPool[i].roots[0],
+                 (void *)(&staticInFlightPool[i].roots[2]));
+        }
+    }
+    for (InFlightExceptionBlock *block =
+             atomic_load_explicit(&firstInFlightBlock, memory_order_acquire);
+         block != NULL;
+         block = atomic_load_explicit(&block->next, memory_order_acquire)) {
+        for (size_t i = 0; i < INFLIGHT_STATIC_SLOTS; i++) {
+            if (atomic_load_explicit(&block->slots[i].roots[0],
+                                     memory_order_acquire) != NULL ||
+                atomic_load_explicit(&block->slots[i].roots[1],
+                                     memory_order_acquire) != NULL) {
+                scan(ctx, (void *)&block->slots[i].roots[0],
+                     (void *)(&block->slots[i].roots[2]));
+            }
+        }
+    }
+}
+
+static inline bool tryClaimInFlightSlot(InFlightExceptionSlot *slot) {
+    return !atomic_load_explicit(&slot->inUse, memory_order_relaxed) &&
+           !atomic_exchange_explicit(&slot->inUse, true, memory_order_acquire);
+}
+
+static InFlightExceptionSlot *
+claimInFlightInBlocks(InFlightExceptionBlock *block) {
+    for (; block != NULL;
+         block = atomic_load_explicit(&block->next, memory_order_acquire)) {
+        for (size_t i = 0; i < INFLIGHT_STATIC_SLOTS; i++) {
+            if (tryClaimInFlightSlot(&block->slots[i])) {
+                return &block->slots[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+static InFlightExceptionSlot *tryAcquireInFlightSlotOnce(void) {
+    unsigned hint = threadInFlightHint;
+    if (hint >= INFLIGHT_STATIC_SLOTS) {
+        hint = atomic_fetch_add_explicit(&nextInFlightHint, 1U,
+                                         memory_order_relaxed) %
+               INFLIGHT_STATIC_SLOTS;
+        threadInFlightHint = hint;
+    }
+    if (tryClaimInFlightSlot(&staticInFlightPool[hint])) {
+        return &staticInFlightPool[hint];
+    }
+    for (size_t i = 0; i < INFLIGHT_STATIC_SLOTS; i++) {
+        if (tryClaimInFlightSlot(&staticInFlightPool[i])) {
+            threadInFlightHint = (unsigned)i;
+            return &staticInFlightPool[i];
+        }
+    }
+    return claimInFlightInBlocks(
+        atomic_load_explicit(&firstInFlightBlock, memory_order_acquire));
+}
+
+static InFlightExceptionSlot *addInFlightBlockLocked(void) {
+    // Recheck both the static pool and existing overflow blocks under the lock
+    // before allocating a new permanent overflow block.
+    InFlightExceptionSlot *taken = tryAcquireInFlightSlotOnce();
+    if (taken != NULL) {
+        return taken;
+    }
+    InFlightExceptionBlock *block = NULL;
+    if (posix_memalign((void **)&block, _Alignof(InFlightExceptionBlock),
+                       sizeof(InFlightExceptionBlock)) != 0 ||
+        block == NULL) {
+        return NULL;
+    }
+    memset(block, 0, sizeof(InFlightExceptionBlock));
+    taken = &block->slots[0];
+    atomic_store_explicit(&taken->inUse, true, memory_order_relaxed);
+    if (lastInFlightBlock == NULL) {
+        atomic_store_explicit(&firstInFlightBlock, block, memory_order_release);
+    } else {
+        atomic_store_explicit(&lastInFlightBlock->next, block,
+                              memory_order_release);
+    }
+    lastInFlightBlock = block;
+    return taken;
+}
+
+static void ensureFallbackRootsRegistered(void);
+
+static InFlightExceptionSlot *
+pushInFlightExceptionRoot(Exception obj, void *wrapper, uintptr_t cleanupSp) {
+    ensureFallbackRootsRegistered();
+    InFlightExceptionSlot *slot = tryAcquireInFlightSlotOnce();
+    // Never enter a GC safepoint (`scalanative_GC_yield`) before `roots[0]`
+    // holds `obj`; under extreme >64-thread simultaneous unwind + OS ENOMEM,
+    // use a bounded `sched_yield` retry and abort on unrecoverable OOM
+    // (matching `addWrapperBlock`, avoiding both unrooted safepoints and
+    // unbounded STW deadlocks).
+    for (unsigned retry = 0U; slot == NULL && retry < 1024U; retry++) {
+        pthread_mutex_lock(&inFlightBlocksLock);
+        slot = addInFlightBlockLocked();
+        pthread_mutex_unlock(&inFlightBlocksLock);
+        if (slot != NULL) {
+            break;
+        }
+        fallbackSpinPause();
+        sched_yield();
+        slot = tryAcquireInFlightSlotOnce();
+    }
+    if (slot == NULL) {
+        fprintf(stderr, "%s Failed to allocate in-flight exception root slot\n",
+                SN_FATAL_ERROR_PREFIX);
+        abort();
+    }
+    slot->prev = threadInFlightHead;
+    slot->cleanupSp = cleanupSp;
+    atomic_store_explicit(&slot->roots[0], obj, memory_order_release);
+    atomic_store_explicit(&slot->roots[1], wrapper, memory_order_release);
+    threadInFlightHead = slot;
+    return slot;
+}
+
+static inline void setInFlightWrapperRoot(InFlightExceptionSlot *slot,
+                                          void *wrapper) {
+    if (slot != NULL) {
+        atomic_store_explicit(&slot->roots[1], wrapper, memory_order_release);
+    }
+}
+
+static inline void popSpecificInFlightSlot(InFlightExceptionSlot *slot) {
+    if (slot == NULL) {
+        return;
+    }
+    InFlightExceptionSlot **link = &threadInFlightHead;
+    while (*link != NULL && *link != slot) {
+        link = &(*link)->prev;
+    }
+    if (*link == slot) {
+        *link = slot->prev;
+    }
+    slot->prev = NULL;
+    slot->cleanupSp = 0U;
+    atomic_store_explicit(&slot->roots[0], NULL, memory_order_release);
+    atomic_store_explicit(&slot->roots[1], NULL, memory_order_release);
+    atomic_store_explicit(&slot->inUse, false, memory_order_release);
+}
+
+// Reclaim any bypassed `cleanupSp != 0` slots whose C frame was strictly deeper
+// on this downward-growing stack than `curSp` (e.g., an escaping exception or
+// `longjmp` unwound past an outer `Exception_cleanup` or
+// `acquireExceptionWrapper`). Bound the distance by 64 MiB so frames on an
+// unrelated continuation stack are never falsely reclaimed.
+static void reclaimBypassedInFlightSlots(uintptr_t curSp) {
+    const uintptr_t maxSameStackDelta = (uintptr_t)64U << 20;
+    while (threadInFlightHead != NULL) {
+        InFlightExceptionSlot *top = threadInFlightHead;
+        if (top->cleanupSp != 0U && top->cleanupSp <= curSp &&
+            (curSp - top->cleanupSp) < maxSameStackDelta) {
+            popSpecificInFlightSlot(top);
+        } else {
+            break;
+        }
+    }
+}
+
+static inline InFlightExceptionSlot *
+findMatchingTopInFlightSlot(const void *wrapper) {
+    InFlightExceptionSlot *top = threadInFlightHead;
+    if (top != NULL &&
+        atomic_load_explicit(&top->roots[1], memory_order_relaxed) == wrapper) {
+        return top;
+    }
+    return NULL;
 }
 
 static void ensureFallbackRootsRegistered(void) {
@@ -161,7 +375,9 @@ static void ensureFallbackRootsRegistered(void) {
     }
     while (atomic_load_explicit(&fallbackRootsState, memory_order_acquire) !=
            2) {
-        scalanative_GC_yield();
+        // The CAS winner only runs `scalanative_GC_add_root_provider` (a
+        // brief spinlock write with no safepoints or allocations), so busy-
+        // pausing avoids entering a GC safepoint before `roots[0]` is stored.
         fallbackSpinPause();
     }
 }
@@ -331,6 +547,21 @@ void *scalanative_current_exception(void) {
 
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
 static void releaseExceptionWrapper(ExceptionWrapper *wrapper);
+
+/* The landing pad holds the exception from here on, with no safepoint in
+ * between. It does not run enterLandingPad, so its root slot ends here too,
+ * and those of throws that ended early below the frame of the handler. */
+__attribute__((always_inline)) static inline void
+endInFlight(ExceptionWrapper *wrapper) {
+    if (wrapper != NULL) {
+        InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(wrapper);
+        if (slot != NULL)
+            popSpecificInFlightSlot(slot);
+        releaseExceptionWrapper(wrapper);
+    }
+    reclaimBypassedInFlightSlots((uintptr_t)__builtin_frame_address(0));
+}
+
 #if defined(SCALANATIVE_GC_HELIX)
 // Store the in-flight exception in HelixMutatorThread so it is scanned with
 // living mutator threads and never leaks a dangling TLS custom root on exit.
@@ -345,9 +576,7 @@ void scalanative_helix_set_current_exception(Exception obj,
 Exception scalanative_take_current_exception(void) {
     void *rawWrapper = NULL;
     Exception obj = (Exception)HelixMutator_TakeCurrentException(&rawWrapper);
-    if (rawWrapper != NULL) {
-        releaseExceptionWrapper((ExceptionWrapper *)rawWrapper);
-    }
+    endInFlight((ExceptionWrapper *)rawWrapper);
     return obj;
 }
 #else
@@ -371,9 +600,7 @@ Exception scalanative_take_current_exception(void) {
     ExceptionWrapper *wrapper = tlsCurrentExceptionWrapper;
     tlsCurrentExceptionObj = NULL;
     tlsCurrentExceptionWrapper = NULL;
-    if (wrapper != NULL) {
-        releaseExceptionWrapper(wrapper);
-    }
+    endInFlight(wrapper);
     return obj;
 }
 #endif
@@ -438,13 +665,25 @@ static void releaseExceptionWrapper(ExceptionWrapper *wrapper) {
 // Cleanup function for the exception
 void generic_exception_cleanup(_Unwind_Reason_Code code,
                                _Unwind_Exception *exception) {
+    (void)code;
     ExceptionWrapper *exceptionWrapper = GetExceptionWrapper(exception);
     bool nativeAllocated = exceptionWrapper->nativeAllocated;
+    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
     Exception obj =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_relaxed);
+        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
+    // Clear `roots[1]` BEFORE releasing/freeing `exceptionWrapper` so GC never
+    // observes a freed or recycled wrapper address.
+    if (slot != NULL) {
+        setInFlightWrapperRoot(slot, NULL);
+        slot->cleanupSp = (uintptr_t)__builtin_frame_address(0);
+    }
     releaseExceptionWrapper(exceptionWrapper);
     if (!nativeAllocated)
         Exception_cleanup(obj);
+    if (slot != NULL) {
+        popSpecificInFlightSlot(slot);
+    }
+    reclaimBypassedInFlightSlots((uintptr_t)__builtin_frame_address(0));
 }
 
 /* Runs right before control passes to a landing pad of Scala code. A token
@@ -613,11 +852,23 @@ static inline Exception enterLandingPad(_Unwind_Exception *unwindException,
      * normal managed-state restoration. Admit before invoking Scala hooks. */
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
     ExceptionWrapper *exceptionWrapper = GetExceptionWrapper(unwindException);
+    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
     Exception exception =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_relaxed);
+        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
+    // Clear `roots[1]` BEFORE releasing/freeing `exceptionWrapper`, and anchor
+    // `cleanupSp` across `Exception_cleanup` so an escaping throw from
+    // `onCatchHandler` is reclaimed cleanly at the outer landing pad.
+    if (slot != NULL) {
+        setInFlightWrapperRoot(slot, NULL);
+        slot->cleanupSp = (uintptr_t)__builtin_frame_address(0);
+    }
     if (release)
         releaseExceptionWrapper(exceptionWrapper);
     Exception_cleanup(exception);
+    if (slot != NULL) {
+        popSpecificInFlightSlot(slot);
+    }
+    reclaimBypassedInFlightSlots((uintptr_t)__builtin_frame_address(0));
     return exception;
 }
 
@@ -694,7 +945,8 @@ scalanative_leave_managed_and_throw(scalanative_thread_scope_t scope,
  * there is no escape target, true if it released the wrapper. */
 static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
     Exception obj =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_relaxed);
+        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
+    InFlightExceptionSlot *slot = findMatchingTopInFlightSlot(exceptionWrapper);
     /* Inside a resumed continuation: hand the exception to the resumer. */
     ContinuationExceptionHandler ceh =
         scalanative_continuation_exception_handler();
@@ -702,21 +954,33 @@ static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
         jmp_buf *env = ceh.env;
         *ceh.exception_slot = obj;
         scalanative_continuation_exception_handler_clear();
+        // Pop slot BEFORE releasing/freeing wrapper and before longjmp.
+        if (slot != NULL) {
+            popSpecificInFlightSlot(slot);
+        }
         releaseExceptionWrapper(exceptionWrapper);
         // Do not run exception cleanup; we're transferring to the resumer.
         SN_CONTINUATION_LONGJMP(*env, 1);
         __builtin_unreachable();
     }
-    // The escape does not return. A host exception keeps its wrapper;
-    // embedded, fallback-pool, overflow native, and pooled wrappers are all
-    // released so neither slots nor fallback-overflow roots leak.
+    // The escape does not return when a boundary handler exists (it jumps via
+    // `_lh_longjmp` onto a potentially disjoint continuation stack). Pop `slot`
+    // BEFORE calling `scalanative_continuation_exception_escape(obj)` (no
+    // safepoint occurs before entering Scala
+    // `scalanative_continuation_exception_to_failure`, whose stack map roots
+    // `obj`), and re-push `obj` ONLY if it returns 0 into `unhandledException`.
     bool release = !exceptionWrapper->hostException;
+    if (slot != NULL) {
+        popSpecificInFlightSlot(slot);
+    }
     if (release) {
         releaseExceptionWrapper(exceptionWrapper);
     }
     if (scalanative_continuation_exception_escape(obj)) {
         __builtin_unreachable();
     }
+    (void)pushInFlightExceptionRoot(obj, NULL,
+                                    (uintptr_t)__builtin_frame_address(0));
     return release;
 }
 #endif
@@ -725,7 +989,7 @@ static bool escapeToContinuation(ExceptionWrapper *exceptionWrapper) {
 __attribute__((noreturn)) static void
 unhandledException(ExceptionWrapper *exceptionWrapper) {
     Exception obj =
-        atomic_load_explicit(&exceptionWrapper->obj, memory_order_relaxed);
+        atomic_load_explicit(&exceptionWrapper->obj, memory_order_acquire);
     bool nativeAllocated = exceptionWrapper->nativeAllocated;
     bool released = false;
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
@@ -737,13 +1001,16 @@ unhandledException(ExceptionWrapper *exceptionWrapper) {
     released = escapeToContinuation(exceptionWrapper);
 #endif
     // A released wrapper may already belong to another throw or be freed.
-    if (!released)
+    if (!released) {
         generic_exception_cleanup(_URC_END_OF_STACK,
                                   &exceptionWrapper->unwindException);
-    else if (!nativeAllocated)
+    } else if (!nativeAllocated) {
         Exception_cleanup(obj);
-    // Thrown from Scala code, still in managed state
+    }
+    // Thrown from Scala code, still in managed state (`obj` remains rooted
+    // through `reportUnhandledException` until process abort).
     reportUnhandledException(obj, false, _URC_END_OF_STACK);
+    reclaimBypassedInFlightSlots((uintptr_t)__builtin_frame_address(0));
     abort();
 }
 
@@ -828,13 +1095,22 @@ __attribute__((noreturn)) void scalanative_throw(Exception obj) {
     // Getting the wrapper runs Scala code, which allocates and can collect.
     scalanative_helix_set_current_exception(obj, NULL);
 #endif
+    // Root and pin `obj` BEFORE `acquireExceptionWrapper(obj)` because the
+    // first throw allocates `Throwable.exceptionWrapper: BlobArray` on the GC
+    // heap, which can trigger a moving GC while C `eh.c` frames have no
+    // Statepoint StackMap. Anchor `cleanupSp` during acquisition so any
+    // escaping throw from `BlobArray.alloc` reclaims this slot cleanly.
+    InFlightExceptionSlot *slot = pushInFlightExceptionRoot(
+        obj, NULL, (uintptr_t)__builtin_frame_address(0));
     ExceptionWrapper *exceptionWrapper = acquireExceptionWrapper(obj);
+    slot->cleanupSp = 0U;
     exceptionWrapper->unwindException.exception_cleanup =
         generic_exception_cleanup;
     atomic_store_explicit(&exceptionWrapper->obj, obj, memory_order_release);
 #if defined(SCALANATIVE_HELIX_TOKEN_LP)
     scalanative_helix_set_current_exception(obj, exceptionWrapper);
 #endif
+    setInFlightWrapperRoot(slot, exceptionWrapper);
     _Unwind_Exception *unwindException = &exceptionWrapper->unwindException;
 #ifdef SCALANATIVE_THROW_TO_FIRST_HANDLER
     throwToFirstHandler(unwindException);
@@ -875,15 +1151,27 @@ scalanative_rethrow(Exception obj, _Unwind_Exception *unwindException,
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT) && defined(SCALANATIVE_GC_HELIX)
     HelixRoots_DisarmWatermarkForCurrentThread();
 #endif
+    // Keep the exception visible to the GC across `embeddedExceptionWrapper`
+    // and `_Unwind_Resume` (both conservative stack slot and exact GCHooks
+    // in-flight root slot for precise stacks).
+    volatile Exception keepAlive = obj;
+    (void)keepAlive;
+    InFlightExceptionSlot *slot = pushInFlightExceptionRoot(
+        obj, NULL, (uintptr_t)__builtin_frame_address(0));
     ExceptionWrapper *embedded = embeddedExceptionWrapper(obj);
     if (embedded == NULL || unwindException != &embedded->unwindException ||
         !atomic_compare_exchange_strong_explicit(
             &embedded->cleanupFrame, &frame, NULL, memory_order_relaxed,
-            memory_order_relaxed))
+            memory_order_relaxed)) {
+        popSpecificInFlightSlot(slot);
         scalanative_throw(obj);
-    // Keep the exception visible to the GC while unwinding
-    volatile Exception keepAlive = obj;
-    (void)keepAlive;
+    }
+    // Refresh `embedded->obj` with the post-`finally` `obj` reference in case
+    // a moving GC relocated `obj` while `finally` ran (when `obj` was no longer
+    // pinned by `InFlightExceptionSlot`).
+    slot->cleanupSp = 0U;
+    atomic_store_explicit(&embedded->obj, obj, memory_order_release);
+    setInFlightWrapperRoot(slot, embedded);
     _Unwind_Resume(unwindException);
     __builtin_unreachable();
 }

@@ -134,12 +134,26 @@ if [[ -x "$SYM_PATH" ]]; then
   SYM_ENV=(ASAN_SYMBOLIZER_PATH="$SYM_PATH")
 fi
 DETECT_LEAKS="${HELIX_FUZZ_DETECT_LEAKS:-1}"
+FUZZ_LEAK_FLAGS=()
+# On macOS, libdyld stores per-thread Mach-O TLV slabs in private kernel TSD
+# invisible to mid-process LSan while Helix's persistent worker/coordinator
+# daemon threads remain alive across fuzz inputs. Disable only libFuzzer's
+# mid-process leak check on Darwin while keeping `ASAN_OPTIONS=detect_leaks=1`
+# enabled so at-exit LSan verifies 0 leaks after `fuzzShutdownAtExit` joins all
+# threads.
+if [[ "$(uname -s)" == "Darwin" || "$DETECT_LEAKS" == "0" ]]; then
+  FUZZ_LEAK_FLAGS+=(-detect_leaks=0)
+  if [[ "$(uname -s)" == "Darwin" && "$DETECT_LEAKS" != "0" ]]; then
+    echo "=== [libFuzzer Gate ($LABEL)] Darwin: skipping mid-process LSan (-detect_leaks=0); enforcing at-exit LSan (ASAN_OPTIONS=detect_leaks=${DETECT_LEAKS}) ==="
+  fi
+fi
 env ${SYM_ENV[@]+"${SYM_ENV[@]}"} \
   GC_HELIX_VERIFY="${GC_HELIX_VERIFY:-1}" \
   GC_HELIX_CHECKMARK="${GC_HELIX_CHECKMARK:-1}" \
   ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=${DETECT_LEAKS}" \
   "$BIN" "$CORPUS_DIR" \
   -artifact_prefix="$RUN_DIR/" \
+  ${FUZZ_LEAK_FLAGS[@]+"${FUZZ_LEAK_FLAGS[@]}"} \
   -len_control=0 \
   -rss_limit_mb=0 \
   -runs="$FUZZ_RUNS" -max_len=128 -max_total_time="$FUZZ_MAX_TIME" -seed="$FUZZ_SEED"
