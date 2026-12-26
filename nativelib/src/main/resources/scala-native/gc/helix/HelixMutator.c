@@ -558,93 +558,112 @@ static void helixMutatorThreadAdmitImpl(MutatorThread *self) {
         //   already committed `state == Managed && stackTop == 0`, return
         //   immediately without locking; if `!IsAtSafepoint(self)` while still
         //   Unmanaged, publish an untagged safepoint snapshot BEFORE locking.
-        intptr_t seen =
-            atomic_load_explicit(&self->stackTop, memory_order_relaxed);
-        intptr_t top = seen & ~HELIX_MUTATOR_ADMITTING_TAG;
-        intptr_t tagged = top | HELIX_MUTATOR_ADMITTING_TAG;
-        if (top != 0 && atomic_compare_exchange_strong_explicit(
-                            &self->stackTop, &seen, tagged,
-                            memory_order_relaxed, memory_order_relaxed)) {
-            HelixSynchronizer_AsymmetricFastBarrier();
-            if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                                      memory_order_acquire)) {
-                atomic_store_explicit(&self->state,
-                                      GC_MutatorThreadState_Managed,
-                                      memory_order_release);
-                intptr_t expected = tagged;
-                // expected == 0: a signal handler passed a safepoint and
-                // re-admitted cleanly to Managed.
-                if (atomic_compare_exchange_strong_explicit(
-                        &self->stackTop, &expected, 0, memory_order_relaxed,
-                        memory_order_relaxed) ||
-                    expected == 0) {
-                    return;
-                }
-                // A signal handler replaced `tagged` with its own untagged
-                // Unmanaged snapshot (`expected != 0`): only restore
-                // `state = Unmanaged` if a subsequent signal has not already
-                // committed `stackTop == 0` (Managed).
-                if (atomic_load_explicit(&self->stackTop,
-                                         memory_order_acquire) == 0 &&
-                    atomic_load_explicit(&self->state, memory_order_acquire) ==
-                        GC_MutatorThreadState_Managed) {
-                    return;
-                }
-                GC_MutatorThreadState managedState =
-                    GC_MutatorThreadState_Managed;
-                if (atomic_compare_exchange_strong_explicit(
-                        &self->state, &managedState,
-                        GC_MutatorThreadState_Unmanaged, memory_order_release,
-                        memory_order_acquire)) {
-                    atomic_thread_fence(memory_order_seq_cst);
-                    if (HelixMutatorThread_IsAtSafepoint(self) &&
-                        UNLIKELY(
-                            atomic_load_explicit(&HelixSynchronizer_ttspActive,
-                                                 memory_order_relaxed))) {
-                        HelixSynchronizer_NotifyMutatorSafepoint(self);
+        // Bounded lock-free STW-wait retry cap before falling back to
+        // `HelixMutatorThreads_LockWrite()` under extreme rapid STW churn.
+        enum { HELIX_ADMIT_FAST_MAX_RETRIES = 8U };
+        for (uint32_t admitAttempt = 0U;
+             admitAttempt < HELIX_ADMIT_FAST_MAX_RETRIES; admitAttempt++) {
+            bool rolledBackForStw = false;
+            intptr_t seen =
+                atomic_load_explicit(&self->stackTop, memory_order_relaxed);
+            intptr_t top = seen & ~HELIX_MUTATOR_ADMITTING_TAG;
+            intptr_t tagged = top | HELIX_MUTATOR_ADMITTING_TAG;
+            if (top != 0 && atomic_compare_exchange_strong_explicit(
+                                &self->stackTop, &seen, tagged,
+                                memory_order_relaxed, memory_order_relaxed)) {
+                HelixSynchronizer_AsymmetricFastBarrier();
+                if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                          memory_order_acquire)) {
+                    atomic_store_explicit(&self->state,
+                                          GC_MutatorThreadState_Managed,
+                                          memory_order_release);
+                    intptr_t expected = tagged;
+                    // expected == 0: a signal handler passed a safepoint and
+                    // re-admitted cleanly to Managed.
+                    if (atomic_compare_exchange_strong_explicit(
+                            &self->stackTop, &expected, 0, memory_order_relaxed,
+                            memory_order_relaxed) ||
+                        expected == 0) {
+                        return;
                     }
-                }
-            } else {
-                intptr_t rollbackExpected = tagged;
-                if (!atomic_compare_exchange_strong_explicit(
-                        &self->stackTop, &rollbackExpected, top,
-                        memory_order_release, memory_order_acquire)) {
-                    // Rollback CAS failed: if a signal handler already
-                    // committed `stackTop == 0 && state == Managed`, return
-                    // immediately (must NEVER enter LockWrite() while
-                    // !IsAtSafepoint!).
-                    if (rollbackExpected == 0 &&
+                    // A signal handler replaced `tagged` with its own untagged
+                    // Unmanaged snapshot (`expected != 0`): only restore
+                    // `state = Unmanaged` if a subsequent signal has not
+                    // already committed `stackTop == 0` (Managed).
+                    if (atomic_load_explicit(&self->stackTop,
+                                             memory_order_acquire) == 0 &&
                         atomic_load_explicit(&self->state,
                                              memory_order_acquire) ==
                             GC_MutatorThreadState_Managed) {
                         return;
                     }
+                    GC_MutatorThreadState managedState =
+                        GC_MutatorThreadState_Managed;
+                    if (atomic_compare_exchange_strong_explicit(
+                            &self->state, &managedState,
+                            GC_MutatorThreadState_Unmanaged,
+                            memory_order_release, memory_order_acquire)) {
+                        atomic_thread_fence(memory_order_seq_cst);
+                        if (HelixMutatorThread_IsAtSafepoint(self) &&
+                            UNLIKELY(atomic_load_explicit(
+                                &HelixSynchronizer_ttspActive,
+                                memory_order_relaxed))) {
+                            HelixSynchronizer_NotifyMutatorSafepoint(self);
+                        }
+                    }
                 } else {
-                    // Full Fsc Dekker pair with `acquireCommonLocked`'s
-                    // `store(g_helixTtspTarget) + fence(seq_cst) ->
-                    // IsAtSafepoint` check (verified under RC11 & ARMv8 by
-                    // `ttsp_target_wake_dpor.c`).
-                    atomic_thread_fence(memory_order_seq_cst);
-                    if (UNLIKELY(
-                            atomic_load_explicit(&HelixSynchronizer_ttspActive,
-                                                 memory_order_relaxed))) {
-                        HelixSynchronizer_NotifyMutatorSafepoint(self);
+                    intptr_t rollbackExpected = tagged;
+                    if (!atomic_compare_exchange_strong_explicit(
+                            &self->stackTop, &rollbackExpected, top,
+                            memory_order_release, memory_order_acquire)) {
+                        // Rollback CAS failed: if a signal handler already
+                        // committed `stackTop == 0 && state == Managed`, return
+                        // immediately (must NEVER enter LockWrite() while
+                        // !IsAtSafepoint!).
+                        if (rollbackExpected == 0 &&
+                            atomic_load_explicit(&self->state,
+                                                 memory_order_acquire) ==
+                                GC_MutatorThreadState_Managed) {
+                            return;
+                        }
+                    } else {
+                        rolledBackForStw = true;
+                        // Full Fsc Dekker pair with `acquireCommonLocked`'s
+                        // `store(g_helixTtspTarget) + fence(seq_cst) ->
+                        // IsAtSafepoint` check (verified under RC11 & ARMv8 by
+                        // `ttsp_target_wake_dpor.c`).
+                        atomic_thread_fence(memory_order_seq_cst);
+                        if (HelixMutatorThread_IsAtSafepoint(self) &&
+                            UNLIKELY(atomic_load_explicit(
+                                &HelixSynchronizer_ttspActive,
+                                memory_order_relaxed))) {
+                            HelixSynchronizer_NotifyMutatorSafepoint(self);
+                        }
                     }
                 }
             }
-        }
-        // Final pre-lock deadlock guard: if a nested signal handler admitted
-        // this thread (`state == Managed && stackTop == 0`), return without
-        // taking LockWrite(); otherwise ensure a valid untagged safepoint
-        // snapshot is published before blocking on mutatorThreadsLock.
-        if (atomic_load_explicit(&self->stackTop, memory_order_acquire) == 0 &&
-            atomic_load_explicit(&self->state, memory_order_acquire) ==
-                GC_MutatorThreadState_Managed) {
-            return;
-        }
-        if (!HelixMutatorThread_IsAtSafepoint(self)) {
-            HelixMutatorThread_SwitchState(self,
-                                           GC_MutatorThreadState_Unmanaged);
+            // Final pre-lock deadlock guard: if a nested signal handler
+            // admitted this thread (`state == Managed && stackTop == 0`),
+            // return without taking LockWrite(); otherwise ensure a valid
+            // untagged safepoint snapshot is published before waiting.
+            if (atomic_load_explicit(&self->stackTop, memory_order_acquire) ==
+                    0 &&
+                atomic_load_explicit(&self->state, memory_order_acquire) ==
+                    GC_MutatorThreadState_Managed) {
+                return;
+            }
+            if (!HelixMutatorThread_IsAtSafepoint(self)) {
+                HelixMutatorThread_SwitchState(self,
+                                               GC_MutatorThreadState_Unmanaged);
+            }
+            if (!rolledBackForStw ||
+                admitAttempt + 1U >= HELIX_ADMIT_FAST_MAX_RETRIES) {
+                break;
+            }
+            // Wait for STW completion on the lock-free futex/os_sync/condvar
+            // resumption path instead of queueing exclusive writers on
+            // `mutatorThreadsLock`, then retry the lock-free Admit fast path.
+            HelixSynchronizer_WaitWhileStopped(self);
         }
     }
 
@@ -780,22 +799,21 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
     // FUGC Unmanaged pre-flush invariant: flush any buffered SATB items BEFORE
-    // entering `@blocking` Unmanaged I/O (strictly gated on `Managed` state so
-    // a nested Unmanaged call never races STW `FlushAllMutatorSatb`, and
-    // skipped if an actual STW is already stopping threads so TTSP stays zero).
-    if (UNLIKELY(helixHeap.initialized &&
+    // entering `@blocking` Unmanaged I/O. Fast-gate on thread-local
+    // `self->satb.count > 0U` (strictly equivalent to `satbHasPending != 0`,
+    // since `helix_runRaggedSatbPreDrain` skips any mutator with
+    // `satbHasPending == 0` without inspecting `satbAckEpoch`) so >99% of
+    // `@blocking` syscalls touch zero shared cache lines while strictly
+    // preserving GenMC #24 Unmanaged pre-flush visibility whenever buffered
+    // SATB items exist.
+    if (UNLIKELY(self->satb.count > 0U && helixHeap.initialized &&
                  atomic_load_explicit(&self->state, memory_order_relaxed) ==
                      GC_MutatorThreadState_Managed &&
                  !atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                        memory_order_relaxed))) {
         uint32_t req = atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
                                             memory_order_acquire);
-        uint32_t ack =
-            atomic_load_explicit(&self->satbAckEpoch, memory_order_relaxed);
-        if (UNLIKELY(self->satb.count > 0U ||
-                     !HelixBarrier_EpochReached(ack, req))) {
-            HelixBarrier_FlushSatbHandshakeSlow(&helixHeap, self, req);
-        }
+        HelixBarrier_FlushSatbHandshakeSlow(&helixHeap, self, req);
     }
     intptr_t top = helixApproximateStackTop();
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)

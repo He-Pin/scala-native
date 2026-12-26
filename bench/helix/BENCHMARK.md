@@ -123,3 +123,21 @@ Each invocation of `./bench/helix/run.py --tag <TAG>` writes to `target/Release/
 - **High `WrkMax` + Low `TTSPmx`**: Work inside STW (root scan, SATB final-mark drain, inline reclaim, or `evacAbort` rescue). Check `top_pauses` in `http4s.json` / `stress.json` to identify the exact phase (`young_stw`, `old_mark_stw`, `old_group_stw`, `full_stw`).
 - **Low `WrkMax` + High `TTSPmx`**: A mutator took too long to reach a safepoint (e.g., CPU starvation by chasing concurrent GC workers, long un-polled loop/assist, or OS VM lock contention).
 - **Commix CSV**: Parsed accurately per STW cycle (`gc_thread == -1`: `stop_mutators + wait_sweep + mark + nullify`), excluding concurrent background `concmark`/`concsweep` batches.
+
+### Forensic STW/TTSP Classifier & Low-Core Regression Gate (`scripts/check-helix-ttsp-gate.py`)
+
+When investigating STW/TTSP outliers or gating low-core (`2 vCPU`, `128M`) streaming/unary workloads, enable `GC_HELIX_DIAG_STW_US=<threshold_us>` (zero overhead when unset) and use `scripts/check-helix-ttsp-gate.py`:
+
+```bash
+# 1. Fast deterministic unit self-test (wired into check-helix-static-gates.sh)
+./scripts/check-helix-ttsp-gate.py --self-test
+
+# 2. Offline root-cause attribution over any *.gc.csv + *.stderr.log directory
+./scripts/check-helix-ttsp-gate.py --analyze-dir target/Release/helix_stress_suite/results/run_xxx
+
+# 3. Live 2-CPU 128M 3-round regression gate (protects echo_c32 QPS + enforces STW/TTSP/zero-storm red lines)
+./scripts/check-helix-ttsp-gate.py --run-gate --heap 128M --nprocs 2 --rounds 3 \
+  --scenes echo,nested,server_stream --concurrencies 8,32 \
+  --max-stw-p99-ms 1.5 --max-ttsp-ms 1.5 --max-work-ms 1.5
+```
+

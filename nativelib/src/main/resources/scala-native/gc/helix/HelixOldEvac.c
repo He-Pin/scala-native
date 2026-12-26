@@ -1139,14 +1139,47 @@ static void helix_servicePreemptedYoungInOldPhase4(HelixHeap *heap,
 
     uint32_t yNow =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_acquire);
-    uint32_t yPin = atomic_load_explicit(&heap->lastYoungPinnedRegions,
-                                         memory_order_acquire);
-    uint32_t evacY = yNow > yPin ? (yNow - yPin) : 0U;
+    uint32_t yNonEvac = HelixHeap_LastNonEvacuableYoungRegions(heap);
+    uint32_t evacY = yNow > yNonEvac ? (yNow - yNonEvac) : 0U;
     uint32_t freeNow =
         atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t oldGroupRes = atomic_load_explicit(
+        &heap->activeOldGroupToSpaceReserve, memory_order_acquire);
+    uint32_t availFreeNow =
+        freeNow > oldGroupRes ? (freeNow - oldGroupRes) : 0U;
+    uint32_t commNow = HelixHeap_CommittedRegions(heap);
+    uint32_t growableNow =
+        heap->maxRegions > commNow ? (heap->maxRegions - commNow) : 0U;
+    if (availFreeNow == 0U && growableNow == 0U) {
+        // Zero unreserved free or growable regions remain outside Group g's
+        // protected To-Space reserve: preempting Old Phase 4 here would take a
+        // guaranteed `csetCount == 0` STW instead of finishing Group g.
+        return;
+    }
     uint32_t reserveR = HelixHeap_MinFreeReserveRegions(heap);
-    bool shouldRunYoung = (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
-                          (evacY > 0U && freeNow <= reserveR);
+    uint32_t skipsNow = atomic_load_explicit(&heap->consecutiveYoungSkips,
+                                             memory_order_acquire);
+    bool shouldRunYoung;
+    if (growableNow == 0U) {
+        // Fixed-cap ceiling: `oldGroupRes` already protects Group g's To-Space
+        // and leaves only a small mutator slice (`availFreeNow < reserveR`), so
+        // avoid machine-gunning 1-region preemptive Young GCs every ~20 us
+        // while mutators still have TLABs; batch >=2..4 Young regions unless a
+        // mutator is already stalled at `freeNow <= reserveR` with `evacY >=
+        // 1`.
+        bool mutatorStalledAtFloor =
+            (atomic_load_explicit(&heap->stalledMutators,
+                                  memory_order_relaxed) > 0 &&
+             freeNow <= reserveR);
+        shouldRunYoung =
+            (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+            (skipsNow == 0U && ((evacY >= 2U && availFreeNow <= 2U) ||
+                                (mutatorStalledAtFloor && evacY >= 1U)));
+    } else {
+        shouldRunYoung =
+            (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS) ||
+            (skipsNow == 0U && evacY > 0U && availFreeNow <= reserveR);
+    }
     if (!shouldRunYoung) {
         return;
     }
@@ -1301,6 +1334,7 @@ static bool helix_oldMarkQueuesNonEmpty(HelixHeap *heap) {
 }
 
 #define HELIX_SATB_RAGGED_WAIT_BUDGET_NS 250000ULL
+#define HELIX_SATB_RAGGED_WAIT_BUDGET_LOW_CORE_NS 40000ULL
 #define HELIX_SATB_RAGGED_POLL_TIME_MASK 3U
 
 // Wave K3: FUGC-inspired best-effort ragged-safepoint SATB soft handshake.
@@ -1333,9 +1367,21 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 #else
     bool sw = helix_enterUnmanagedForGcWork(callerIsMutator);
     bool fullyDrained = false;
+    bool lowCoreSatb = atomic_load_explicit(&heap->threadCountsResolved,
+                                            memory_order_acquire) &&
+                       heap->resolvedNprocs <= 2;
+    uint64_t waitBudgetNs = lowCoreSatb
+                                ? HELIX_SATB_RAGGED_WAIT_BUDGET_LOW_CORE_NS
+                                : HELIX_SATB_RAGGED_WAIT_BUDGET_NS;
+    uint64_t diagThreshSatb = HelixSynchronizer_DiagSlowStwNs();
+    uint64_t diagStartNs = diagThreshSatb > 0ULL ? Time_current_nanos() : 0ULL;
+    uint32_t lastUnacked = 0U;
+    uint32_t unmanagedPending = 0U;
+    int passesRun = 0;
     HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_SATB);
 
     for (int pass = 0; pass < 2; pass++) {
+        passesRun = pass + 1;
         uint32_t targetEpoch =
             atomic_fetch_add_explicit(&heap->satbHandshakeEpoch, 1U,
                                       memory_order_seq_cst) +
@@ -1354,6 +1400,7 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
         for (uint32_t poll = 0U;; poll++) {
             unackedPending = 0U;
             rebufferedPending = 0U;
+            unmanagedPending = 0U;
             HelixMutatorThreads_LockRead();
             HelixMutatorThreads_ForEach(t) {
                 if (t == self) {
@@ -1367,21 +1414,45 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
                 uint32_t ack = atomic_load_explicit(&t->satbAckEpoch,
                                                     memory_order_acquire);
                 if (!HelixBarrier_EpochReached(ack, targetEpoch)) {
-                    unackedPending++;
+                    if (HelixMutatorThread_IsAtSafepoint(t)) {
+                        // Re-check `satbHasPending` and `satbAckEpoch` after
+                        // observing `IsAtSafepoint(t)` so a mutator that just
+                        // pre-flushed in `EnterUnmanaged` before publishing
+                        // `Unmanaged` never triggers a false fallback STW.
+                        uint8_t stillPending = atomic_load_explicit(
+                            &t->satbHasPending, memory_order_seq_cst);
+                        uint32_t ackNow = atomic_load_explicit(
+                            &t->satbAckEpoch, memory_order_acquire);
+                        if (stillPending == 0U) {
+                            continue;
+                        }
+                        if (HelixBarrier_EpochReached(ackNow, targetEpoch)) {
+                            rebufferedPending++;
+                            continue;
+                        }
+                        // Already-Unmanaged parked/blocking mutator holds
+                        // buffered SATB entries and cannot self-flush without
+                        // STW (nor may we touch `t->satb` while `stopThreads ==
+                        // false`): bail out immediately in 0 us instead of
+                        // burning CPU in a futile 250 us `sched_yield()` spin.
+                        unackedPending++;
+                        unmanagedPending++;
+                    } else {
+                        unackedPending++;
+                    }
                 } else {
                     rebufferedPending++;
                 }
             }
             HelixMutatorThreads_UnlockRead();
 
-            if (unackedPending == 0U) {
+            if (unackedPending == 0U || unmanagedPending > 0U) {
                 break;
             }
             bool budgetExpired =
                 ((didDrain || (poll & HELIX_SATB_RAGGED_POLL_TIME_MASK) ==
                                   HELIX_SATB_RAGGED_POLL_TIME_MASK) &&
-                 (Time_current_nanos() - waitStartNs) >=
-                     HELIX_SATB_RAGGED_WAIT_BUDGET_NS);
+                 (Time_current_nanos() - waitStartNs) >= waitBudgetNs);
             if (budgetExpired) {
                 break;
             }
@@ -1395,10 +1466,11 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
             didDrain = true;
             HelixHeap_RunParallelTask(heap, HELIX_TASK_OLD_MARK, 1, false);
         }
+        lastUnacked = unackedPending;
         if (unackedPending > 0U) {
-            // At least one mutator stayed in a tight compute loop past this
-            // pass's soft-wait budget: bail out immediately to the single
-            // fallback pre-drain STW instead of burning a second wait pass.
+            // At least one mutator is parked Unmanaged with pending SATB or
+            // stayed in a tight compute loop past this pass's soft-wait budget:
+            // bail out immediately to the single fallback pre-drain STW.
             break;
         }
         if (!helix_oldMarkQueuesNonEmpty(heap) &&
@@ -1413,6 +1485,15 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
     if (fullyDrained) {
         atomic_fetch_add_explicit(&heap->satbRaggedPreDrainsSaved, 1ULL,
                                   memory_order_relaxed);
+    } else if (UNLIKELY(diagThreshSatb > 0ULL)) {
+        uint64_t diagEndNs = Time_current_nanos();
+        fprintf(stderr,
+                "[HELIX_DIAG_SATB] fallback=1 wait=%.3fms unacked=%u "
+                "unmgdPending=%u passes=%d\n",
+                diagEndNs >= diagStartNs
+                    ? (double)(diagEndNs - diagStartNs) / 1e6
+                    : 0.0,
+                lastUnacked, unmanagedPending, passesRun);
     }
     return fullyDrained;
 #endif
@@ -1620,7 +1701,9 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     // =========================================================================
     // Phase 1: Concurrent SATB Marking + CRDT Piggyback
     // =========================================================================
-    bool dbgOld = (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG);
+    uint64_t diagThreshOld = HelixSynchronizer_DiagSlowStwNs();
+    bool dbgOld =
+        (GC_Log_GetLevel() <= GC_LOG_LEVEL_DEBUG) || (diagThreshOld > 0ULL);
     HelixSynchronizer_AcquireBlocking(callerIsMutator);
     // Atomic STW recheck with all mutators paused: closes any TOCTOU window
     // where a mutator gap hit flipped `recycledGapMisses` 4 -> 0 before STW.
@@ -1723,12 +1806,24 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                           memory_order_release);
     uint64_t imT3 = dbgOld ? Time_current_nanos() : 0ULL;
     HelixSynchronizer_Release(callerIsMutator);
-    if (UNLIKELY(dbgOld && (imT3 - imT0) >= 500000ULL)) {
-        GC_LOG_DEBUG("Helix Init-Old-Mark STW slow (%.3fms): retire=%.3fms "
-                     "regions=%.3fms roots=%.3fms committed=%u",
-                     (double)(imT3 - imT0) / 1e6, (double)(imT1 - imT0) / 1e6,
-                     (double)(imT2 - imT1) / 1e6, (double)(imT3 - imT2) / 1e6,
-                     committed);
+    if (UNLIKELY(dbgOld &&
+                 (imT3 - imT0) >=
+                     (diagThreshOld > 0ULL ? diagThreshOld : 500000ULL))) {
+        if (diagThreshOld > 0ULL) {
+            fprintf(stderr,
+                    "[HELIX_DIAG_IM] total=%.3fms retire=%.3fms regions=%.3fms "
+                    "roots=%.3fms committed=%u\n",
+                    (double)(imT3 - imT0) / 1e6, (double)(imT1 - imT0) / 1e6,
+                    (double)(imT2 - imT1) / 1e6, (double)(imT3 - imT2) / 1e6,
+                    committed);
+        } else {
+            GC_LOG_DEBUG("Helix Init-Old-Mark STW slow (%.3fms): retire=%.3fms "
+                         "regions=%.3fms roots=%.3fms committed=%u",
+                         (double)(imT3 - imT0) / 1e6,
+                         (double)(imT1 - imT0) / 1e6,
+                         (double)(imT2 - imT1) / 1e6,
+                         (double)(imT3 - imT2) / 1e6, committed);
+        }
     }
 
     // Resolve deferred unmaterialized Young root words in parallel outside STW
@@ -2135,6 +2230,9 @@ final_mark_in_stw:;
         size_t cardsPerReg = (size_t)1U << cardsPerRegShift;
         size_t committedCards = (size_t)committed << cardsPerRegShift;
         for (uint32_t i = 0U; i < committed; i++) {
+            if ((i & 31U) == 0U) {
+                HelixSynchronizer_YieldIfStopPending();
+            }
             HelixRegion *r = &heap->regions[i];
             if (atomic_load_explicit(&r->state, memory_order_acquire) !=
                     HELIX_REGION_OLD ||
@@ -2288,10 +2386,9 @@ final_mark_in_stw:;
             // headroom.
             uint32_t preYoungR = atomic_load_explicit(&heap->youngRegionCount,
                                                       memory_order_relaxed);
-            uint32_t prePinY = atomic_load_explicit(
-                &heap->lastYoungPinnedRegions, memory_order_relaxed);
+            uint32_t preNonEvacY = HelixHeap_LastNonEvacuableYoungRegions(heap);
             uint32_t preEvacYoungR =
-                preYoungR > prePinY ? (preYoungR - prePinY) : 0U;
+                preYoungR > preNonEvacY ? (preYoungR - preNonEvacY) : 0U;
             uint32_t preFreeR = atomic_load_explicit(&heap->freeRegionCount,
                                                      memory_order_relaxed);
             if (preEvacYoungR >= 8U && preEvacYoungR * 2U >= preFreeR) {

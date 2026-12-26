@@ -5480,3 +5480,295 @@ void test_wave_d3_lazy_metadata_publish_race(void) {
     printf("[Test 82] SKIP (requires multithreading + OS VM)\n");
 }
 #endif
+
+// =============================================================================
+// Test 83: Streaming TTSP Lock-Free Admit Wait, Unmanaged Pending SATB 0-us
+// Bailout & Fixed-Cap Old-Reserve Zero-CSet Pre-STW Guard
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct {
+    atomic_int ready;
+    atomic_bool enterAdmit;
+    atomic_int admitted;
+} Test83AdmitWaitCtx;
+
+static void *test83AdmitWaitThread(void *arg) {
+    Test83AdmitWaitCtx *ctx = (Test83AdmitWaitCtx *)arg;
+    word_t *stackMarker = NULL;
+    assert(HelixMutatorThread_Init(&stackMarker));
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_release);
+    while (!atomic_load_explicit(&ctx->enterAdmit, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+    // Returning from `@blocking` I/O while an STW pause holds
+    // `HelixMutatorThreads_LockRead()` must park lock-free via
+    // `HelixSynchronizer_WaitWhileStopped` without contending on LockWrite().
+    scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    assert(atomic_load_explicit(&currentMutatorThread->state,
+                                memory_order_acquire) ==
+           GC_MutatorThreadState_Managed);
+    atomic_fetch_add_explicit(&ctx->admitted, 1, memory_order_release);
+    HelixMutatorThread_Delete(currentMutatorThread);
+    return NULL;
+}
+
+typedef struct {
+    uintptr_t maskedTarget;
+    MutatorThread *peerThread;
+    atomic_bool parked;
+    atomic_bool release;
+} Test83UnmgdSatbCtx;
+
+// NOINLINE frame isolation so `rawPtr` never spills into the caller's live
+// stack frame or callee-saved `registersBuffer` snapshot before `Unmanaged`.
+static NOINLINE void test83InstallMaskedSatb(MutatorThread *self,
+                                             uintptr_t maskedTarget) {
+    void *rawPtr = (void *)(maskedTarget ^ UINTPTR_MAX);
+    self->satb.items[0] = rawPtr;
+    self->satb.count = 1U;
+    // Publish `satb.items[0]` / `satb.count` before `satbHasPending = 1`
+    // (`seq_cst` Dekker pair with `helix_runRaggedSatbPreDrain` + STW flush).
+    atomic_store_explicit(&self->satbHasPending, 1U, memory_order_seq_cst);
+}
+
+static void *test83UnmanagedSatbThread(void *arg) {
+    Test83UnmgdSatbCtx *ctx = (Test83UnmgdSatbCtx *)arg;
+    word_t *stackMarker = NULL;
+    assert(HelixMutatorThread_Init(&stackMarker));
+    MutatorThread *self = currentMutatorThread;
+    ctx->peerThread = self;
+    test83InstallMaskedSatb(self, ctx->maskedTarget);
+    scrubStackFrame();
+    SpillCalleeSavedRegisters();
+    // Park via SwitchState(Unmanaged) (matching internal GC sleep paths that
+    // leave `satbHasPending == 1` while Unmanaged, with zero unmasked stack or
+    // register pointers to the target object).
+    HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    atomic_store_explicit(&ctx->parked, true, memory_order_release);
+    while (!atomic_load_explicit(&ctx->release, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+    HelixMutatorThread_Admit(self);
+    assert(self->satb.count == 0U);
+    assert(atomic_load_explicit(&self->satbHasPending, memory_order_acquire) ==
+           0U);
+    HelixMutatorThread_Delete(self);
+    return NULL;
+}
+
+// Allocate `oldTarget` + `TestWeakRef` while `gcCycleLock` is held by
+// `quiesceBgGcBegin` (preventing any concurrent background Old/Full GC),
+// promote both to `HELIX_REGION_OLD` via 3 synchronous Young GCs, clear the
+// sole strong root `roots[0] = 0`, and return ONLY `addr ^ UINTPTR_MAX`
+// (unaligned + outside `[heapBase, heapEnd)`, invisible to conservative stack
+// and register root scanning).
+static NOINLINE uintptr_t
+test83PrepareMaskedOldWeakTarget(_Atomic(uintptr_t) *roots, uint64_t val) {
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    TestNode *oldTarget = allocNode(val);
+    TestWeakRef *wr = (TestWeakRef *)scalanative_GC_alloc_small(
+        weakRefRtti, sizeof(TestWeakRef));
+    helixRawStoreField(&wr->referent, oldTarget);
+    atomic_store(&roots[0], (uintptr_t)oldTarget);
+    atomic_store(&roots[1], (uintptr_t)wr);
+
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_seq_cst);
+    for (int i = 0; i < 3; i++) {
+        HelixMutatorThread_RetireBuffers(self);
+        HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
+        (void)allocNode(val + 100ULL + (uint64_t)i);
+        HelixMutatorThread_RetireBuffers(self);
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_seq_cst)) {
+        Helix_MicroYield();
+    }
+    uintptr_t promotedAddr = atomic_load(&roots[0]);
+    assert(promotedAddr != 0U);
+    assert(
+        atomic_load_explicit(
+            &helixHeap.regions[HelixHeap_RegionIndex(&helixHeap, promotedAddr)]
+                 .state,
+            memory_order_acquire) == HELIX_REGION_OLD);
+    atomic_store(&roots[0], 0U);
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.bgRequestOld, false, memory_order_release);
+    return promotedAddr ^ UINTPTR_MAX;
+}
+#endif
+
+NOINLINE void test_stream_ttsp_admit_and_zero_cset_guards(void) {
+    printf("[Test 83] Streaming TTSP Lock-Free Admit Wait, Unmanaged SATB "
+           "0-us Bailout & Zero-CSet Guard...\n");
+    quiesceBgGcBegin();
+
+    // 1. Fixed-cap active Old-reserve zero-CSet pre-STW guard: must skip
+    //    before STW (both when `youngGcBlocked` is set and when unblocked)
+    //    without retiring/shattering active mutator TLABs.
+    MutatorThread *self = currentMutatorThread;
+    assert(self != NULL);
+    (void)allocNode(830001ULL);
+    uintptr_t tlabLimitBefore = self->tlab.limit;
+    assert(tlabLimitBefore > 0U);
+    uint32_t savedMaxRegions = helixHeap.maxRegions;
+    uint32_t curComm = HelixHeap_CommittedRegions(&helixHeap);
+    uint32_t curFree =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+    uint32_t skipsBefore = atomic_load_explicit(
+        &helixHeap.consecutiveYoungSkips, memory_order_acquire);
+    helixHeap.maxRegions = curComm;
+    atomic_store_explicit(&helixHeap.oldGcActive, true, memory_order_release);
+    atomic_store_explicit(&helixHeap.activeOldGroupToSpaceReserve, curFree + 1U,
+                          memory_order_release);
+    assert(!HelixHeap_HasUnreservedYoungRoom(&helixHeap));
+    // 1a. Blocked path (`quiesceBgGcBegin` holds `youngGcBlocked == true`).
+    assert(!HelixCollector_CollectYoung(&helixHeap, true));
+    assert(self->tlab.limit == tlabLimitBefore);
+    // 1b. Unblocked path (`youngGcBlocked == false` with `asyncYoungRequested`
+    //     cleared under `gcCycleLock`): exercises pre-STW bailout after winning
+    //     `youngGcActive` CAS and increments `consecutiveYoungSkips`.
+    atomic_store_explicit(&helixHeap.bgRequestYoung, false,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.youngGcBlocked, false,
+                          memory_order_release);
+    assert(!HelixCollector_CollectYoung(&helixHeap, true));
+    atomic_store_explicit(&helixHeap.youngGcBlocked, true,
+                          memory_order_seq_cst);
+    while (
+        atomic_load_explicit(&helixHeap.youngGcActive, memory_order_seq_cst)) {
+        Helix_MicroYield();
+    }
+    assert(self->tlab.limit == tlabLimitBefore);
+    assert(atomic_load_explicit(&helixHeap.consecutiveYoungSkips,
+                                memory_order_acquire) >= skipsBefore + 1U);
+    atomic_store_explicit(&helixHeap.activeOldGroupToSpaceReserve, 0U,
+                          memory_order_release);
+    atomic_store_explicit(&helixHeap.oldGcActive, false, memory_order_release);
+    helixHeap.maxRegions = savedMaxRegions;
+    atomic_store_explicit(&helixHeap.consecutiveYoungSkips, skipsBefore,
+                          memory_order_release);
+    assert(HelixHeap_HasUnreservedYoungRoom(&helixHeap));
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // 2. Concurrent `!inHost` Admit during active STW must register on
+    //    `lifecycleWaiters` (`WaitWhileStopped`) while `LockRead()` is held,
+    //    never entering Managed prematurely, and resume cleanly on Release.
+    Test83AdmitWaitCtx aCtx;
+    atomic_init(&aCtx.ready, 0);
+    atomic_init(&aCtx.enterAdmit, false);
+    atomic_init(&aCtx.admitted, 0);
+    pthread_t aThreads[2];
+    for (int i = 0; i < 2; i++) {
+        assert(pthread_create(&aThreads[i], NULL, test83AdmitWaitThread,
+                              &aCtx) == 0);
+    }
+    while (atomic_load_explicit(&aCtx.ready, memory_order_acquire) < 2) {
+        Helix_MicroYield();
+    }
+    HelixSynchronizer_AcquireBlocking(true);
+    atomic_store_explicit(&aCtx.enterAdmit, true, memory_order_release);
+    uint64_t waitDeadlineNs = Time_current_nanos() + 5000000000ULL;
+    while (atomic_load_explicit(&HelixSynchronizer_lifecycleWaiters,
+                                memory_order_acquire) < 2 &&
+           Time_current_nanos() < waitDeadlineNs) {
+        Helix_MicroYield();
+    }
+    int observedWaiters = atomic_load_explicit(
+        &HelixSynchronizer_lifecycleWaiters, memory_order_acquire);
+    int prematureAdmitted =
+        atomic_load_explicit(&aCtx.admitted, memory_order_acquire);
+    HelixSynchronizer_Release(true);
+    for (int i = 0; i < 2; i++) {
+        assert(pthread_join(aThreads[i], NULL) == 0);
+    }
+    assert(observedWaiters >= 2);
+    assert(prematureAdmitted == 0);
+    assert(atomic_load_explicit(&aCtx.admitted, memory_order_acquire) == 2);
+
+    // 3. Non-vacuous Yuasa SATB liveness & 0-us 1-pass ragged-handshake bailout
+    //    for an already-Unmanaged parked mutator holding buffered SATB:
+    //    - 3a (Negative Control): identical XOR-masked setup WITHOUT a parked
+    //      SATB entry MUST clear `wrDead->referent == NULL`, proving zero
+    //      conservative stack/register root leakage.
+    //    - 3b (Positive Proof): identical XOR-masked setup WITH `uThread`
+    //      holding `satb.items[0]` while Unmanaged MUST bail out in 1 pass
+    //      (`satbRaggedHandshakes + 1`, `satbRaggedPreDrainsSaved + 0`) and
+    //      keep `wrAlive->referent` alive across Phase 1 Mark & Phase 4 Evac.
+    static _Atomic(uintptr_t) t83Roots[2];
+    atomic_store(&t83Roots[0], 0U);
+    atomic_store(&t83Roots[1], 0U);
+    scalanative_GC_add_roots(&t83Roots[0], &t83Roots[2]);
+
+    uintptr_t deadMasked =
+        test83PrepareMaskedOldWeakTarget(t83Roots, 830010ULL);
+    (void)deadMasked;
+    scrubStackFrame();
+    quiesceBgGcEnd();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    quiesceBgGcBegin();
+    {
+        TestWeakRef *wrDead = (TestWeakRef *)atomic_load(&t83Roots[1]);
+        assert(wrDead != NULL);
+        assert(helixRawLoadField(&wrDead->referent) == NULL);
+        atomic_store(&t83Roots[1], 0U);
+    }
+
+    uintptr_t liveMasked =
+        test83PrepareMaskedOldWeakTarget(t83Roots, 830002ULL);
+    scrubStackFrame();
+
+    Test83UnmgdSatbCtx uCtx;
+    uCtx.maskedTarget = liveMasked;
+    uCtx.peerThread = NULL;
+    atomic_init(&uCtx.parked, false);
+    atomic_init(&uCtx.release, false);
+    pthread_t uThread;
+    assert(pthread_create(&uThread, NULL, test83UnmanagedSatbThread, &uCtx) ==
+           0);
+    while (!atomic_load_explicit(&uCtx.parked, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+    uint64_t hsBefore = atomic_load_explicit(&helixHeap.satbRaggedHandshakes,
+                                             memory_order_acquire);
+    uint64_t savedBefore = atomic_load_explicit(
+        &helixHeap.satbRaggedPreDrainsSaved, memory_order_acquire);
+    quiesceBgGcEnd();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+    quiesceBgGcBegin();
+    uint64_t hsAfter = atomic_load_explicit(&helixHeap.satbRaggedHandshakes,
+                                            memory_order_acquire);
+    uint64_t savedAfter = atomic_load_explicit(
+        &helixHeap.satbRaggedPreDrainsSaved, memory_order_acquire);
+    assert(hsAfter == hsBefore + 1ULL);
+    assert(savedAfter == savedBefore);
+    assert(uCtx.peerThread != NULL);
+    assert(atomic_load_explicit(&uCtx.peerThread->satbHasPending,
+                                memory_order_acquire) == 0U);
+    {
+        TestWeakRef *wrAfter = (TestWeakRef *)atomic_load(&t83Roots[1]);
+        assert(wrAfter != NULL);
+        TestNode *survived = (TestNode *)helixRawLoadField(&wrAfter->referent);
+        assert(survived != NULL);
+        verifyNode(survived, 830002ULL);
+    }
+    quiesceBgGcEnd();
+    atomic_store_explicit(&uCtx.release, true, memory_order_release);
+    assert(pthread_join(uThread, NULL) == 0);
+    atomic_store(&t83Roots[1], 0U);
+    scalanative_GC_remove_roots(&t83Roots[0], &t83Roots[2]);
+#else
+    quiesceBgGcEnd();
+#endif
+
+    printf("  [Test 83] PASS (zero-CSet TLAB guard + lock-free STW Admit wait "
+           "+ Unmanaged SATB 0-us bailout OK)\n");
+}

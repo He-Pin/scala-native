@@ -256,8 +256,7 @@ void HelixFramePacing_OnFrameHint(HelixHeap *heap, uint64_t rawBudgetUs) {
 
     uint32_t youngR =
         atomic_load_explicit(&heap->youngRegionCount, memory_order_relaxed);
-    uint32_t pinnedYoung = atomic_load_explicit(&heap->lastYoungPinnedRegions,
-                                                memory_order_relaxed);
+    uint32_t pinnedYoung = HelixHeap_LastNonEvacuableYoungRegions(heap);
     uint32_t oldR =
         atomic_load_explicit(&heap->oldRegionCount, memory_order_relaxed) +
         atomic_load_explicit(&heap->humongousRegionCount, memory_order_relaxed);

@@ -784,20 +784,32 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
             // in bounded microsecond slices or wait for Old GC to complete.
             uint32_t yNow = atomic_load_explicit(&heap->youngRegionCount,
                                                  memory_order_acquire);
-            uint32_t yPin = atomic_load_explicit(&heap->lastYoungPinnedRegions,
-                                                 memory_order_acquire);
-            uint32_t evacY = yNow > yPin ? (yNow - yPin) : 0U;
+            uint32_t yNonEvac = HelixHeap_LastNonEvacuableYoungRegions(heap);
+            uint32_t evacY = yNow > yNonEvac ? (yNow - yNonEvac) : 0U;
             // For normal 1-region TLAB stalls, reclaiming even 1 Young region
             // under tight reserve headroom satisfies mutators immediately;
             // multi-region Medium/Humongous stalls wait for enough evacuable
             // Young regions (or 0 free) so Old GC can reclaim contiguous runs.
+            bool fixedCapOldGroup =
+                atomic_load_explicit(&heap->oldGroupEvacActive,
+                                     memory_order_acquire) &&
+                (HelixHeap_CommittedRegions(heap) >= heap->maxRegions);
+            uint32_t skipsNow = atomic_load_explicit(
+                &heap->consecutiveYoungSkips, memory_order_acquire);
             bool canPreemptYoung =
-                (minRegionsNeeded <= 1U)
-                    ? (evacY >= 2U || curFreeR <= baseReserveR)
-                    : (evacY >= 4U ||
-                       (evacY >= 2U && minRegionsNeeded <= evacY) ||
-                       curFreeR == 0U);
-            if (evacY > 0U && canPreemptYoung && yNow != lastNoProgressYoungR) {
+                fixedCapOldGroup
+                    ? (evacY >= HELIX_YOUNG_STORM_MIN_REGIONS ||
+                       (skipsNow == 0U &&
+                        ((evacY >= 2U && minRegionsNeeded <= evacY) ||
+                         (minRegionsNeeded <= 1U && evacY >= 1U &&
+                          curFreeR <= baseReserveR))))
+                    : ((minRegionsNeeded <= 1U)
+                           ? (evacY >= 2U || curFreeR <= baseReserveR)
+                           : (evacY >= 4U ||
+                              (evacY >= 2U && minRegionsNeeded <= evacY) ||
+                              curFreeR == 0U));
+            if (evacY > 0U && canPreemptYoung && yNow != lastNoProgressYoungR &&
+                HelixHeap_HasUnreservedYoungRoom(heap)) {
                 if (!atomic_load_explicit(&heap->youngGcBlocked,
                                           memory_order_acquire)) {
                     if (HelixCollector_CollectYoungIfNoFull(heap, true,
@@ -850,10 +862,9 @@ static void handleAllocationStall(HelixHeap *heap, uint32_t minRegionsNeeded,
         // tiny 1-region Young GCs that return 1 region and defer Old GC.
         uint32_t idleYoungR =
             atomic_load_explicit(&heap->youngRegionCount, memory_order_acquire);
-        uint32_t idlePinnedR = atomic_load_explicit(
-            &heap->lastYoungPinnedRegions, memory_order_acquire);
+        uint32_t idleNonEvacR = HelixHeap_LastNonEvacuableYoungRegions(heap);
         uint32_t idleEvacY =
-            idleYoungR > idlePinnedR ? (idleYoungR - idlePinnedR) : 0U;
+            idleYoungR > idleNonEvacR ? (idleYoungR - idleNonEvacR) : 0U;
         uint32_t idleOldR =
             atomic_load_explicit(&heap->oldRegionCount, memory_order_acquire) +
             atomic_load_explicit(&heap->humongousRegionCount,
