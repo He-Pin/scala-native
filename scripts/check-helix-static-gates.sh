@@ -282,4 +282,8 @@ fi
 "$EH_BIN"
 
 echo ""
+echo "=== [Static Gate 6c] STW/TTSP Forensic Classifier & Regression Gate Self-Test ==="
+"$PYTHON" "$ROOT/scripts/check-helix-ttsp-gate.py" --self-test
+
+echo ""
 echo "=== ALL HELIX GC STATIC, EMBEDDED & ANALYZER GATES PASSED ==="

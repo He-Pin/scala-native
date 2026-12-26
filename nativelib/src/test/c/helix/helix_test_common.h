@@ -411,5 +411,6 @@ void test_wave_k3_ragged_satb_soft_handshake(void);
 void test_wave_k4_prefetch_pause_info_and_unified_yield(void);
 void test_wave_d2_hprof_dump_and_pin_forensics(void);
 void test_wave_d3_lazy_metadata_publish_race(void);
+void test_stream_ttsp_admit_and_zero_cset_guards(void);
 
 #endif // HELIX_TEST_COMMON_H

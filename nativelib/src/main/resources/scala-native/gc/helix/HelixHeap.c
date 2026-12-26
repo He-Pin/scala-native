@@ -1369,6 +1369,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->lastStwSpecialYoungSkipped, 0ULL);
     atomic_init(&heap->lastOldFinalMarkVtSkipped, 0ULL);
     atomic_init(&heap->lastStwRootWorkers, 0U);
+    atomic_init(&heap->lastStwJoinWaitNs, 0ULL);
     atomic_init(&heap->lastStwRootScanBytes, 0U);
     atomic_init(&heap->lastStwSpecialCount, 0U);
     atomic_init(&heap->lastStwMutatorCount, 0U);
@@ -1510,6 +1511,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     HelixPolicy_ClimberInit(&heap->youngClimber);
     atomic_init(&heap->youngClimberOffsetPermille, 0);
     atomic_init(&heap->lastYoungPinnedRegions, 0U);
+    atomic_init(&heap->lastYoungEmptyRegions, 0U);
     atomic_init(&heap->activeYoungToSpaceReserve, 0U);
     atomic_init(&heap->activeOldGroupToSpaceReserve, 0U);
     atomic_init(&heap->youngFallbackPromoted, false);
@@ -1932,6 +1934,7 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->lastOldFinalMarkVtSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootWorkers, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->lastStwJoinWaitNs, 0ULL, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwRootScanBytes, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
@@ -1951,6 +1954,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->stressUniqueSkipped, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
                           memory_order_relaxed);
@@ -2467,6 +2472,8 @@ static bool tryGrowLocked(HelixHeap *heap, uint32_t additionalRegions,
     if (!atomic_load_explicit(&heap->youngGcActive, memory_order_acquire)) {
         atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                               memory_order_release);
+        atomic_store_explicit(&heap->lastYoungEmptyRegions, 0U,
+                              memory_order_release);
         atomic_store_explicit(&heap->consecutiveYoungSkips, 0U,
                               memory_order_relaxed);
         atomic_store_explicit(&heap->lastOldGcCountOnYoungSkip, UINT64_MAX,
@@ -2649,9 +2656,15 @@ retry_alloc_region:
              GC_MutatorThreadState_Managed &&
          (reserveMode == HELIX_RESERVE_NONE ||
           reserveMode == HELIX_RESERVE_MUTATOR_DIP));
+    bool canStealQueuedReclaim =
+        callerIsManagedMutator &&
+        !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                              memory_order_relaxed) &&
+        !atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                              memory_order_relaxed);
     uint32_t totalReclaimQueued =
         heap->reclaimYoungQueuedCount + heap->reclaimOldQueuedCount;
-    if (callerIsManagedMutator && freeCount <= minFree &&
+    if (canStealQueuedReclaim && freeCount <= minFree &&
         totalReclaimQueued > 0U &&
         (uint64_t)freeCount + (uint64_t)totalReclaimQueued >
             (uint64_t)minFree &&
@@ -4113,6 +4126,7 @@ void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables) {
             helix_emitTaskSkewWarnSafe(&skewWarn);
         } else {
             for (uint32_t k = 0U; k < got; k++) {
+                HelixSynchronizer_YieldIfStopPending();
                 HelixHeap_ClearRegionMetadata(heap, batchIds[k],
                                               clearOldTables);
             }
@@ -4132,6 +4146,7 @@ void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables) {
                                          memory_order_acquire) != 0U ||
                     atomic_load_explicit(&heap->reclaimDrainsInFlight,
                                          memory_order_acquire) != 0U)) {
+        HelixSynchronizer_YieldIfStopPending();
         HelixMutator_SafeYieldBackoff(currentMutatorThread != NULL);
     }
 }

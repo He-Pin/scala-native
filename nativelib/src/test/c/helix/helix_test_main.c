@@ -208,6 +208,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_wave_d2_hprof_dump_and_pin_forensics},
     {"embedded_caffeine", "test_wave_d3_lazy_metadata_publish_race",
      test_wave_d3_lazy_metadata_publish_race},
+    {"embedded_caffeine", "test_stream_ttsp_admit_and_zero_cset_guards",
+     test_stream_ttsp_admit_and_zero_cset_guards},
 };
 
 int main(int argc, char **argv) {

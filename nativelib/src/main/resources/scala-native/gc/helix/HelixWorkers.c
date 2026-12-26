@@ -601,7 +601,8 @@ static ThreadRoutineReturnType WINAPI helixBackgroundCoordinator(void *rawArg) {
             }
             if (reqYoung && youngBlocked) {
                 if (atomic_load_explicit(&heap->oldPhase4Preemptible,
-                                         memory_order_acquire)) {
+                                         memory_order_acquire) &&
+                    HelixHeap_HasUnreservedYoungRoom(heap)) {
                     atomic_store_explicit(&heap->oldPhase4PreemptRequested,
                                           true, memory_order_release);
                 }
@@ -1015,7 +1016,8 @@ void HelixHeap_RequestAsyncGC(HelixHeap *heap, bool needYoung, bool needOld) {
         }
         if (atomic_load_explicit(&heap->oldPhase4Preemptible,
                                  memory_order_acquire) &&
-            atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire)) {
+            atomic_load_explicit(&heap->youngGcBlocked, memory_order_acquire) &&
+            HelixHeap_HasUnreservedYoungRoom(heap)) {
             atomic_store_explicit(&heap->oldPhase4PreemptRequested, true,
                                   memory_order_release);
         }
@@ -1913,9 +1915,17 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
         int desired = availHelpers + 1;
         if (atomic_load_explicit(&heap->threadCountsResolved,
                                  memory_order_acquire)) {
+            // On <=2-vCPU hosts without an explicit `GC_HELIX_THREADS > 1`
+            // override, keep STW sub-tasks on the already-running coordinator
+            // (`normalGcThreads == 1`) so STW never blocks in `cond_wait` on a
+            // cold helper preempted by Linux CFS on the 2nd vCPU.
+            bool lowCoreStw =
+                (heap->resolvedNprocs <= 2 && heap->normalGcThreads <= 1 &&
+                 heap->envGcThreads <= 1);
             desired =
-                (useChasingThreads ||
-                 atomic_load_explicit(&heap->chasingMode, memory_order_acquire))
+                (!lowCoreStw && (useChasingThreads ||
+                                 atomic_load_explicit(&heap->chasingMode,
+                                                      memory_order_acquire)))
                     ? heap->chasingGcThreads
                     : heap->normalGcThreads;
         }
@@ -1964,11 +1974,16 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
 
     HelixCollector_ExecuteWorkerTask(heap, HELIX_WORKER_ID_COORDINATOR, task);
 
+    bool diagJoin = UNLIKELY(HelixSynchronizer_DiagSlowStwNs() > 0ULL);
+    uint64_t diagJoinStartNs = 0ULL;
     // Bounded spin-join outside workerLock so sub-30us STW helper completions
     // join immediately without kernel condvar wakeup latency.
     if (atomic_load_explicit(&heap->runningWorkersHint, memory_order_acquire) >
         0) {
         uint64_t joinStartNs = Time_current_nanos();
+        if (diagJoin) {
+            diagJoinStartNs = joinStartNs;
+        }
         bool ecoMode = (heap->powerMode == HELIX_POWER_MODE_ECO);
         bool ecoBoost =
             ecoMode && HelixHeap_IsEcoInteractiveBoostActive(heap, joinStartNs);
@@ -1998,15 +2013,27 @@ void HelixHeap_RunStwParallelTask(HelixHeap *heap, HelixWorkerTask task,
     }
 
     helix_mutex_lock(&heap->workerLock);
+    if (UNLIKELY(diagJoin && diagJoinStartNs == 0ULL &&
+                 heap->runningWorkersForTask > 0)) {
+        diagJoinStartNs = Time_current_nanos();
+    }
     while (heap->runningWorkersForTask > 0) {
         helix_cond_wait(&heap->workerDoneCond, &heap->workerLock);
     }
+    uint64_t diagJoinEndNs = UNLIKELY(diagJoin && diagJoinStartNs > 0ULL)
+                                 ? Time_current_nanos()
+                                 : 0ULL;
     int actualWorkers = heap->completedWorkersForTask + 1;
     heap->activeTask = HELIX_TASK_NONE;
     heap->targetWorkersForTask = 0;
     heap->maxTargetWorkersForTask = 0;
     heap->completedWorkersForTask = 0;
     helix_mutex_unlock(&heap->workerLock);
+    if (UNLIKELY(diagJoinEndNs > diagJoinStartNs)) {
+        atomic_fetch_add_explicit(&heap->lastStwJoinWaitNs,
+                                  diagJoinEndNs - diagJoinStartNs,
+                                  memory_order_relaxed);
+    }
 
     helix_aggregateTaskSkewReport(heap, task, actualWorkers, bgWorkers,
                                   HELIX_WORKER_ID_COORDINATOR, false,

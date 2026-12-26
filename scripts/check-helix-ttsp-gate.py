@@ -1,0 +1,1421 @@
+#!/usr/bin/env python3
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Helix GC Forensic STW/TTSP Diagnostic Analyzer & CI Regression Gate.
+
+Modes:
+  1. `--self-test`:
+     Runs deterministic synthetic CSV + `[HELIX_DIAG_*]` classification and
+     fail-closed regression-gate unit tests (zero external binaries needed;
+     wired into `scripts/check-helix-static-gates.sh`).
+  2. `--analyze-dir <dir>`:
+     Parses all `*.gc.csv` and `*.stderr.log` artifacts in `<dir>`, correlates
+     slow STW pauses with phase-matched `[HELIX_DIAG_STW/IY/FY/RY/IM/FM/FG/SATB]`
+     forensic breakdowns, detects zero-CSet STW storms
+     (`ANOMALY_ZERO_CSET_STORM`), and emits a ranked root-cause attribution
+     table + optional JSON report.
+  3. `--run-gate`:
+     Executes repeatable multi-round gRPC stress scenes (`echo`, `nested`
+     [`order`], `server_stream` [`stream`]) with `GC_HELIX_DIAG_STW_US`
+     forensics enabled, enforces fail-closed STW p99 / `ttsp_max` / `work_max`
+     / zero-`full_stw` / zero-storm / zero-crash / CRDT-telemetry red lines,
+     and optionally compares against `--baseline-json` to block throughput or
+     latency regressions on protected scenes (e.g. `echo_c32`).
+"""
+
+from collections import Counter, defaultdict
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BENCH_ROOT = REPO_ROOT / "bench" / "helix"
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.append(str(BENCH_ROOT))
+if str(BENCH_ROOT / "suites") not in sys.path:
+    sys.path.append(str(BENCH_ROOT / "suites"))
+
+from lib.common import parse_gc_stats_csv  # noqa: E402
+
+
+_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s\)\],;]+)")
+_DIAG_TAG_RE = re.compile(r"\[(HELIX_DIAG_[A-Z0-9_]+)\]")
+_RESERVED_KEYS: Set[str] = {"tag", "raw", "sub"}
+_NUMERIC_DIAG_KEYS: Set[str] = {
+    "total",
+    "ttsp",
+    "work",
+    "preRel",
+    "disarm",
+    "wake",
+    "post",
+    "lock",
+    "mach",
+    "arm",
+    "heavy",
+    "poll",
+    "maxStrag",
+    "join",
+    "evac",
+    "rescue",
+    "weak",
+    "coOld",
+    "reclaim",
+    "roots",
+    "prep",
+    "cset",
+    "retire",
+    "regions",
+    "wait",
+    "emPin",
+    "abort",
+    "drains",
+    "steals",
+}
+_COMPATIBLE_SUB_TAGS: Dict[str, Set[str]] = {
+    "young_stw": {"HELIX_DIAG_IY", "HELIX_DIAG_FY", "HELIX_DIAG_RY"},
+    "old_mark_stw": {"HELIX_DIAG_IM", "HELIX_DIAG_FM"},
+    "old_group_stw": {"HELIX_DIAG_FG"},
+}
+_FATAL_ANOMALY_PREFIXES: Tuple[str, ...] = (
+    "NOT_READY",
+    "CRASH",
+    "LOADGEN_",
+    "MISMATCHES",
+    "SKEW_WARNS",
+    "MISSING_GC_STATS",
+)
+
+
+def _parse_num(raw: str) -> Any:
+    s = raw.strip().rstrip(",")
+    scale = 1.0
+    if s.endswith("ms"):
+        s = s[:-2]
+    elif s.endswith("us"):
+        s = s[:-2]
+        scale = 1e-3
+    elif s.endswith("ns"):
+        s = s[:-2]
+        scale = 1e-6
+    if "/" in s:
+        parts = s.split("/", 1)
+        try:
+            return [int(parts[0]), int(parts[1])]
+        except ValueError:
+            return s
+    try:
+        if "." in s or scale != 1.0:
+            v = float(s) * scale
+            return v if math.isfinite(v) else raw
+        return int(s)
+    except ValueError:
+        return s
+
+
+def _as_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        return f if math.isfinite(f) else default
+    if isinstance(val, str):
+        parsed = _parse_num(val)
+        if isinstance(parsed, (int, float)) and not isinstance(parsed, bool):
+            f = float(parsed)
+            return f if math.isfinite(f) else default
+    return default
+
+
+def _as_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    if isinstance(val, list) and val and isinstance(val[0], int):
+        return val[0]
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _is_compatible_sub_diag(stw_ev: Dict[str, Any], sub_tag: str) -> bool:
+    phase = str(stw_ev.get("phase", ""))
+    allowed = _COMPATIBLE_SUB_TAGS.get(phase)
+    if allowed is None:
+        return False
+    return sub_tag in allowed
+
+
+MAX_STORED_DIAG_EVENTS = 64
+
+
+def parse_diag_stderr(
+    stderr_path: Path, max_stored: int = MAX_STORED_DIAG_EVENTS
+) -> Dict[str, Any]:
+    """Parse `[HELIX_DIAG_*]` forensic lines in streaming O(1) bounded memory."""
+    exemplars: List[Dict[str, Any]] = []
+    causes: Counter = Counter()
+    stw_total = 0
+    sub_total = 0
+    satb_fallbacks = 0
+    diag_parse_errors = 0
+    if not stderr_path.exists():
+        return {
+            "stw_diags": exemplars,
+            "stw_diag_count": 0,
+            "sub_diag_count": 0,
+            "satb_fallback_count": 0,
+            "diag_parse_errors": 0,
+            "causes": causes,
+        }
+
+    pending_by_phase: Dict[str, Dict[str, Any]] = {}
+    known_phases = {"young_stw", "old_mark_stw", "old_group_stw", "full_stw", "stw"}
+
+    def _finalize_stw(ev: Dict[str, Any]) -> None:
+        cause = classify_diag_event(ev)
+        causes[cause] += 1
+        if len(exemplars) < max_stored:
+            ev["cause"] = cause
+            exemplars.append(ev)
+
+    with stderr_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        for raw_ln in fh:
+            m_tag = _DIAG_TAG_RE.search(raw_ln)
+            if not m_tag:
+                continue
+            tag = m_tag.group(1)
+            kv: Dict[str, Any] = {"tag": tag, "raw": raw_ln.strip()}
+            for k, v in _KV_RE.findall(raw_ln):
+                if k in _RESERVED_KEYS:
+                    continue
+                parsed = _parse_num(v)
+                if k in _NUMERIC_DIAG_KEYS and isinstance(parsed, str):
+                    diag_parse_errors += 1
+                kv[k] = parsed
+            if tag == "HELIX_DIAG_STW":
+                stw_total += 1
+                raw_ph = str(kv.get("phase", "stw"))
+                phase = raw_ph if raw_ph in known_phases else "stw"
+                if phase in pending_by_phase:
+                    _finalize_stw(pending_by_phase.pop(phase))
+                pending_by_phase[phase] = kv
+            elif tag == "HELIX_DIAG_SATB":
+                satb_fallbacks += 1
+            else:
+                sub_total += 1
+                for ph, cand in reversed(list(pending_by_phase.items())):
+                    if "sub" not in cand and _is_compatible_sub_diag(cand, tag):
+                        cand["sub"] = kv
+                        del pending_by_phase[ph]
+                        _finalize_stw(cand)
+                        break
+
+    for cand in pending_by_phase.values():
+        _finalize_stw(cand)
+
+    return {
+        "stw_diags": exemplars,
+        "stw_diag_count": stw_total,
+        "sub_diag_count": sub_total,
+        "satb_fallback_count": satb_fallbacks,
+        "diag_parse_errors": diag_parse_errors,
+        "causes": causes,
+    }
+
+
+def classify_diag_event(ev: Dict[str, Any]) -> str:
+    """Classify a single `[HELIX_DIAG_STW]` (+ attached sub-phase) into a root cause."""
+    phase = str(ev.get("phase", "stw"))
+    ttsp = _as_float(ev.get("ttsp", 0.0))
+    work = _as_float(ev.get("work", 0.0))
+    lock_ms = _as_float(ev.get("lock", 0.0))
+    arm_ms = _as_float(ev.get("arm", 0.0))
+    heavy_ms = _as_float(ev.get("heavy", 0.0))
+    mach_ms = _as_float(ev.get("mach", 0.0))
+    poll_ms = _as_float(ev.get("poll", 0.0))
+    join_ms = _as_float(ev.get("join", 0.0))
+    drains = _as_int(ev.get("drains", 0))
+    steals = _as_int(ev.get("steals", 0))
+    sub = ev.get("sub") if isinstance(ev.get("sub"), dict) else {}
+    sub_tag = str(sub.get("tag", ""))
+
+    if phase == "full_stw":
+        return "WORK_FULL_STW_ESCALATION"
+
+    if ttsp >= work and ttsp > 0.0:
+        if lock_ms >= 0.05 and lock_ms >= 0.35 * ttsp:
+            return "TTSP_MUTATOR_LOCK_CONTENTION"
+        if (arm_ms + heavy_ms + mach_ms) >= 0.05 and (
+            arm_ms + heavy_ms + mach_ms
+        ) >= 0.45 * ttsp:
+            return "TTSP_VM_ARM_OR_MEMBARRIER"
+        if (drains > 0 or steals > 0) and poll_ms >= 0.35 * ttsp:
+            return "TTSP_RECLAIM_CONTENTION_STRAGGLER"
+        return "TTSP_POLL_STRAGGLER"
+
+    if join_ms >= 0.40 and join_ms >= 0.40 * max(work, 0.001):
+        return "WORK_STW_HELPER_JOIN"
+
+    if sub_tag in ("HELIX_DIAG_FY", "HELIX_DIAG_RY"):
+        em_pin = _as_int(sub.get("emPin", 0))
+        rescue_ms = _as_float(sub.get("rescue", 0.0))
+        evac_ms = _as_float(sub.get("evac", 0.0))
+        if em_pin > 0 or rescue_ms >= 0.40:
+            return "WORK_YOUNG_EVAC_ABORT_RESCUE"
+        if evac_ms >= 0.40:
+            return "WORK_YOUNG_FINISH_EVAC"
+        return "WORK_YOUNG_FINISH_OTHER"
+
+    if sub_tag == "HELIX_DIAG_IY":
+        roots_ms = _as_float(sub.get("roots", 0.0))
+        if roots_ms >= 0.40:
+            return "WORK_INIT_YOUNG_ROOTS"
+        return "WORK_INIT_YOUNG_PREP"
+
+    if sub_tag == "HELIX_DIAG_FG":
+        abort_st = _as_int(sub.get("abort", 0))
+        rescue_ms = _as_float(sub.get("rescue", 0.0))
+        if abort_st > 0 or rescue_ms >= 0.40:
+            return "WORK_OLD_GROUP_ABORT_RESCUE"
+        return "WORK_OLD_GROUP_FINISH"
+
+    if sub_tag in ("HELIX_DIAG_IM", "HELIX_DIAG_FM") or phase == "old_mark_stw":
+        return "WORK_OLD_MARK_STW"
+
+    return "WORK_OTHER_STW"
+
+
+def detect_zero_cset_storms(
+    csv_path: Path,
+    window_ns: int = 2_000_000,
+    micro_pause_max_ns: int = 25_000,
+    min_burst: int = 25,
+) -> Dict[str, Any]:
+    """Detect bursts of >= min_burst tiny (<25us) `young_stw` pauses within 2ms.
+
+    Contract: a 2-pause productive Young GC cycle requires mutator TLAB refill
+    + concurrent evacuation between STW pairs (~200-300us interval, <=15-20
+    STWs per 2ms), whereas a no-op `csetCount == 0` spin fires single-STW
+    Init-Young pauses back-to-back every ~15-35us (>=25..87 STWs per 2ms,
+    >12,500 STWs/sec). Validates CSV header column indices when present.
+    """
+    micro_ts: List[int] = []
+    if not csv_path.exists():
+        return {
+            "schema_valid": False,
+            "parse_errors": 1,
+            "storm_windows": 0,
+            "max_burst_in_2ms": 0,
+            "micro_young_pauses": 0,
+        }
+
+    saw_valid_header = False
+    idx_type = -1
+    idx_phase = -1
+    idx_start = -1
+    idx_total = -1
+    parse_errors = 0
+    stw_rows_seen = 0
+    with csv_path.open("r", encoding="utf-8-sig", errors="replace") as f:
+        for row in csv.reader(f):
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            if not saw_valid_header:
+                col_map = {name.strip(): i for i, name in enumerate(row)}
+                if {"event_type", "phase", "start_ns", "time_ns"} <= set(col_map):
+                    saw_valid_header = True
+                    idx_type = col_map["event_type"]
+                    idx_phase = col_map["phase"]
+                    idx_start = col_map["start_ns"]
+                    idx_total = col_map["time_ns"]
+                else:
+                    return {
+                        "schema_valid": False,
+                        "parse_errors": 1,
+                        "storm_windows": 0,
+                        "max_burst_in_2ms": 0,
+                        "micro_young_pauses": 0,
+                    }
+                continue
+            need_len = max(idx_type, idx_phase, idx_start, idx_total) + 1
+            if len(row) < need_len:
+                parse_errors += 1
+                continue
+            ev_type = row[idx_type].strip()
+            if ev_type != "stw_pause":
+                continue
+            stw_rows_seen += 1
+            if row[idx_phase].strip() != "young_stw":
+                continue
+            try:
+                start_ns = int(row[idx_start].strip())
+                tot_ns = int(row[idx_total].strip())
+            except ValueError:
+                parse_errors += 1
+                continue
+            if 0 <= tot_ns <= micro_pause_max_ns:
+                micro_ts.append(start_ns)
+
+    if not saw_valid_header or parse_errors > 0:
+        return {
+            "schema_valid": False,
+            "parse_errors": max(1, parse_errors),
+            "stw_rows_seen": stw_rows_seen,
+            "storm_windows": 0,
+            "max_burst_in_2ms": 0,
+            "micro_young_pauses": len(micro_ts),
+        }
+
+    micro_ts.sort()
+    left = 0
+    max_burst = 0
+    storm_windows = 0
+    last_counted_end = -1
+    for right, ts in enumerate(micro_ts):
+        while ts - micro_ts[left] > window_ns:
+            left += 1
+        cnt = right - left + 1
+        if cnt > max_burst:
+            max_burst = cnt
+        if cnt >= min_burst and (
+            last_counted_end < 0 or ts - last_counted_end > window_ns
+        ):
+            storm_windows += 1
+            last_counted_end = ts
+
+    return {
+        "schema_valid": True,
+        "parse_errors": 0,
+        "stw_rows_seen": stw_rows_seen,
+        "storm_windows": storm_windows,
+        "max_burst_in_2ms": max_burst,
+        "micro_young_pauses": len(micro_ts),
+    }
+
+
+def analyze_artifact_pair(csv_path: Path, stderr_path: Path) -> Dict[str, Any]:
+    gc_stats = parse_gc_stats_csv(csv_path, "helix")
+    diag = parse_diag_stderr(stderr_path)
+    storms = detect_zero_cset_storms(csv_path)
+    causes: Counter = Counter(diag["causes"])
+    classified_events: List[Dict[str, Any]] = []
+
+    for ev in diag["stw_diags"]:
+        classified_events.append(
+            {
+                "cause": ev.get("cause", classify_diag_event(ev)),
+                "phase": ev.get("phase"),
+                "total_ms": ev.get("total"),
+                "ttsp_ms": ev.get("ttsp"),
+                "work_ms": ev.get("work"),
+                "raw": ev.get("raw"),
+                "sub_raw": (ev.get("sub") or {}).get("raw")
+                if isinstance(ev.get("sub"), dict)
+                else None,
+            }
+        )
+    if not storms.get("schema_valid", False):
+        causes["ANOMALY_STORM_SCHEMA_INVALID"] += 1
+    if diag.get("diag_parse_errors", 0) > 0:
+        causes["ANOMALY_DIAG_PARSE_ERROR"] += diag["diag_parse_errors"]
+    if storms["storm_windows"] > 0:
+        causes["ANOMALY_ZERO_CSET_STORM"] += storms["storm_windows"]
+
+    return {
+        "tag": csv_path.name[: -len(".gc.csv")]
+        if csv_path.name.endswith(".gc.csv")
+        else csv_path.stem,
+        "stderr_present": stderr_path.exists(),
+        "gc_stats": gc_stats,
+        "storms": storms,
+        "stw_diag_count": diag["stw_diag_count"],
+        "diag_parse_errors": diag["diag_parse_errors"],
+        "satb_fallbacks": diag["satb_fallback_count"],
+        "causes": dict(causes),
+        "events": classified_events,
+    }
+
+
+def aggregate_run_items(label: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    global_causes: Counter = Counter()
+    for item in items:
+        for k, v in item["causes"].items():
+            global_causes[k] += v
+    return {
+        "dir": label,
+        "run_count": len(items),
+        "cause_ranking": dict(global_causes.most_common()),
+        "runs": items,
+    }
+
+
+def analyze_directory(target_dir: Path) -> Dict[str, Any]:
+    csv_files = sorted(target_dir.glob("*.gc.csv"))
+    per_run: List[Dict[str, Any]] = []
+    for csv_p in csv_files:
+        base = csv_p.name[: -len(".gc.csv")]
+        err_p = target_dir / f"{base}.stderr.log"
+        per_run.append(analyze_artifact_pair(csv_p, err_p))
+    return aggregate_run_items(str(target_dir), per_run)
+
+
+def print_analysis_summary(report: Dict[str, Any]) -> None:
+    print(f"=== HELIX STW/TTSP FORENSIC REPORT ({report['dir']}) ===")
+    print(f"Runs analyzed: {report['run_count']}")
+    ranking = report.get("cause_ranking", {})
+    if ranking:
+        print("\nRanked Root-Cause Attribution:")
+        for cause, cnt in ranking.items():
+            print(f"  - {cause:34s}: {cnt}")
+    else:
+        print("\nRanked Root-Cause Attribution: (0 slow-STW / storm events detected)")
+
+    print("\nPer-Run Metrics & Top Forensic Hits:")
+    for item in report["runs"]:
+        gs = item["gc_stats"]
+        st = item["storms"]
+        c_str = ", ".join(f"{k}:{v}" for k, v in item["causes"].items()) or "clean"
+        print(
+            f"  {item['tag']:38s} | events={gs['stw_events']:5d} "
+            f"p99={gs['p99_stw_ms']:6.3f}ms max={gs['max_stw_ms']:7.3f}ms "
+            f"ttsp_max={gs['max_ttsp_ms']:6.3f}ms work_max={gs['max_work_ms']:7.3f}ms "
+            f"crdt={gs['crdt_cnt']:3d} full={gs['full_stw_count']} "
+            f"2ms_micro_burst={st['max_burst_in_2ms']:3d} | {c_str}"
+        )
+        for ev in item["events"][:2]:
+            print(f"      -> [{ev['cause']}] {ev['raw']}")
+            if ev.get("sub_raw"):
+                print(f"         {ev['sub_raw']}")
+
+
+def _check_finite_metric(
+    failures: List[str],
+    key: str,
+    field_name: str,
+    summ: Dict[str, Any],
+    allow_negative: bool = False,
+) -> Optional[float]:
+    if field_name not in summ:
+        failures.append(f"{key}: missing required summary field '{field_name}'")
+        return None
+    raw = summ[field_name]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        failures.append(f"{key}: non-numeric '{field_name}'={raw!r}")
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or (not allow_negative and val < 0.0):
+        failures.append(f"{key}: invalid/non-finite '{field_name}'={raw!r}")
+        return None
+    return val
+
+
+def evaluate_gate(
+    scene_summaries: Dict[str, Dict[str, Any]],
+    run_analyses: Dict[str, List[Dict[str, Any]]],
+    args: argparse.Namespace,
+    baseline_data: Optional[Dict[str, Any]] = None,
+    current_meta: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    failures: List[str] = []
+    if not scene_summaries:
+        return ["vacuous gate run: scene_summaries is empty (0 scenes executed)"]
+
+    old_crdt_stw_total = 0
+    for key, summ in scene_summaries.items():
+        qps_med = _check_finite_metric(
+            failures, key, "qps_med", summ, allow_negative=True
+        )
+        p99_med = _check_finite_metric(failures, key, "stw_p99_ms_med", summ)
+        stw_worst = _check_finite_metric(failures, key, "stw_max_ms_worst", summ)
+        ttsp_med = _check_finite_metric(failures, key, "ttsp_max_ms_med", summ)
+        ttsp_worst = _check_finite_metric(failures, key, "ttsp_max_ms_worst", summ)
+        work_med = _check_finite_metric(failures, key, "work_max_ms_med", summ)
+        work_worst = _check_finite_metric(failures, key, "work_max_ms_worst", summ)
+        err_tot = _check_finite_metric(failures, key, "errors_total", summ)
+        full_tot = _check_finite_metric(failures, key, "full_stw_total", summ)
+        mismatch_tot = _check_finite_metric(failures, key, "mismatches_total", summ)
+        skew_tot = _check_finite_metric(failures, key, "skew_warns_total", summ)
+
+        if qps_med is not None and qps_med <= 0.0:
+            failures.append(f"{key}: qps_med={qps_med:.1f} <= 0 (server/loadgen failure)")
+        if err_tot is not None and err_tot > 0:
+            failures.append(f"{key}: loadgen errors_total={int(err_tot)} > 0")
+        if mismatch_tot is not None and mismatch_tot > 0:
+            failures.append(
+                f"{key}: payload mismatches_total={int(mismatch_tot)} > 0"
+            )
+        if skew_tot is not None and skew_tot > 0:
+            failures.append(
+                f"{key}: parallel GC skew_warns_total={int(skew_tot)} > 0"
+            )
+        if summ.get("fatal_anomalies"):
+            failures.append(
+                f"{key}: fatal round anomalies={summ['fatal_anomalies']}"
+            )
+        if (
+            p99_med is not None
+            and args.max_stw_p99_ms > 0
+            and p99_med > args.max_stw_p99_ms
+        ):
+            failures.append(
+                f"{key}: median STW p99 {p99_med:.3f}ms > {args.max_stw_p99_ms:.3f}ms"
+            )
+        if (
+            ttsp_med is not None
+            and args.max_ttsp_ms > 0
+            and ttsp_med > args.max_ttsp_ms
+        ):
+            failures.append(
+                f"{key}: median ttsp_max {ttsp_med:.3f}ms > {args.max_ttsp_ms:.3f}ms"
+            )
+        if (
+            ttsp_worst is not None
+            and args.max_ttsp_worst_ms > 0
+            and ttsp_worst > args.max_ttsp_worst_ms
+        ):
+            failures.append(
+                f"{key}: worst ttsp_max {ttsp_worst:.3f}ms > {args.max_ttsp_worst_ms:.3f}ms"
+            )
+        if (
+            work_med is not None
+            and args.max_work_ms > 0
+            and work_med > args.max_work_ms
+        ):
+            failures.append(
+                f"{key}: median work_max {work_med:.3f}ms > {args.max_work_ms:.3f}ms"
+            )
+        if (
+            work_worst is not None
+            and args.max_work_worst_ms > 0
+            and work_worst > args.max_work_worst_ms
+        ):
+            failures.append(
+                f"{key}: worst work_max {work_worst:.3f}ms > {args.max_work_worst_ms:.3f}ms"
+            )
+        if (
+            stw_worst is not None
+            and args.max_stw_worst_ms > 0.0
+            and stw_worst > args.max_stw_worst_ms
+        ):
+            failures.append(
+                f"{key}: worst STW max {stw_worst:.3f}ms > {args.max_stw_worst_ms:.3f}ms"
+            )
+        if args.forbid_full_stw and full_tot is not None and full_tot > 0:
+            failures.append(f"{key}: full_stw_total={int(full_tot)} > 0")
+
+        ra_list = run_analyses.get(key)
+        if not ra_list:
+            failures.append(
+                f"{key}: missing per-round GC CSV analysis (fail-closed)"
+            )
+            continue
+        for ra in ra_list:
+            rtag = ra.get("tag", "?")
+            gs = ra.get("gc_stats")
+            st_info = ra.get("storms")
+            if not isinstance(gs, dict) or not gs.get("exists", False) or gs.get("stw_events", 0) <= 0:
+                failures.append(
+                    f"{key} ({rtag}): missing or empty GC stats CSV"
+                )
+            if not isinstance(st_info, dict) or not st_info.get("schema_valid", False):
+                failures.append(
+                    f"{key} ({rtag}): malformed GC CSV schema/rows"
+                )
+            if ra.get("diag_parse_errors", 0) > 0:
+                failures.append(
+                    f"{key} ({rtag}): malformed HELIX_DIAG numeric tokens ({ra.get('diag_parse_errors')})"
+                )
+            if (
+                isinstance(st_info, dict)
+                and args.forbid_zero_cset_storm
+                and st_info.get("storm_windows", 0) > 0
+            ):
+                failures.append(
+                    f"{key} ({rtag}): zero-CSet STW storm detected "
+                    f"(max_burst_in_2ms={st_info.get('max_burst_in_2ms', '?')})"
+                )
+            phases_obj = gs.get("phases", {}) if isinstance(gs, dict) else {}
+            crdt_stw_obj = (
+                phases_obj.get("old_crdt_stw", {})
+                if isinstance(phases_obj, dict)
+                else {}
+            )
+            raw_crdt_cnt = (
+                crdt_stw_obj.get("count", 0)
+                if isinstance(crdt_stw_obj, dict)
+                else -1
+            )
+            if (
+                isinstance(raw_crdt_cnt, bool)
+                or not isinstance(raw_crdt_cnt, (int, float))
+                or not math.isfinite(float(raw_crdt_cnt))
+                or float(raw_crdt_cnt) < 0
+            ):
+                failures.append(
+                    f"{key} ({rtag}): invalid old_crdt_stw count={raw_crdt_cnt!r}"
+                )
+            else:
+                old_crdt_stw_total += int(raw_crdt_cnt)
+
+    if old_crdt_stw_total > 0:
+        failures.append(
+            f"old_crdt_stw count={old_crdt_stw_total} > 0 "
+            "(must be concurrent_phase,old_crdt)"
+        )
+
+    if baseline_data is not None:
+        base_scenes = baseline_data.get("scenes")
+        if not isinstance(base_scenes, dict) or not base_scenes:
+            failures.append(
+                "baseline_json missing non-empty 'scenes' dictionary"
+            )
+        else:
+            base_meta = baseline_data.get("meta")
+            if not getattr(args, "allow_meta_mismatch", False):
+                if not isinstance(base_meta, dict) or not isinstance(
+                    current_meta, dict
+                ):
+                    failures.append(
+                        "baseline_json or current run missing required 'meta' dictionary"
+                    )
+                else:
+                    for mk in ("heap", "nprocs"):
+                        if mk not in base_meta or mk not in current_meta:
+                            failures.append(
+                                f"missing required meta.{mk} in baseline or current run"
+                            )
+                        elif (
+                            str(base_meta[mk]).upper()
+                            != str(current_meta[mk]).upper()
+                        ):
+                            failures.append(
+                                f"baseline meta.{mk}={base_meta[mk]!r} mismatches "
+                                f"current meta.{mk}={current_meta[mk]!r}"
+                            )
+            protected = [
+                s.strip() for s in args.protect_scenes.split(",") if s.strip()
+            ]
+            for pkey in protected:
+                if pkey not in scene_summaries:
+                    failures.append(
+                        f"protected scene '{pkey}' was not executed in current run"
+                    )
+                    continue
+                if pkey not in base_scenes:
+                    failures.append(
+                        f"protected scene '{pkey}' missing from baseline_json"
+                    )
+                    continue
+                cur_qps = _as_float(scene_summaries[pkey].get("qps_med"), -1.0)
+                base_qps = _as_float(
+                    base_scenes[pkey].get("summary", {}).get("qps_med"), -1.0
+                )
+                if base_qps <= 0.0:
+                    failures.append(
+                        f"{pkey}: invalid baseline qps_med={base_qps}"
+                    )
+                elif cur_qps < base_qps * args.min_qps_ratio:
+                    failures.append(
+                        f"{pkey}: QPS {cur_qps:.1f} regressed below "
+                        f"{args.min_qps_ratio:.2f}x of baseline {base_qps:.1f}"
+                    )
+    return failures
+
+
+def _detect_macho_archs(bin_path: Path) -> List[str]:
+    if sys.platform != "darwin" or not bin_path.exists():
+        return []
+    lipo = subprocess.run(
+        ["/usr/bin/lipo", "-archs", str(bin_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    archs = [a.strip() for a in lipo.stdout.split() if a.strip()]
+    if not archs:
+        raise RuntimeError(f"lipo -archs returned no architectures for {bin_path}")
+    cs = subprocess.run(
+        ["/usr/bin/codesign", "-dv", str(bin_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    cs_info = (cs.stdout or "") + "\n" + (cs.stderr or "")
+    if cs.returncode != 0 and "not signed at all" not in cs_info:
+        raise RuntimeError(
+            f"codesign -dv failed on {bin_path} (rc={cs.returncode}): {cs_info.strip()}"
+        )
+    if "flags=" in cs_info and (
+        "(runtime)" in cs_info
+        or "library-validation" in cs_info
+        or "restrict" in cs_info
+    ):
+        raise RuntimeError(
+            f"Target binary {bin_path} has hardened/restricted code signature; "
+            "dyld would strip DYLD_INSERT_LIBRARIES"
+        )
+    otool = subprocess.run(
+        ["/usr/bin/otool", "-l", str(bin_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if "__RESTRICT" in otool.stdout or "__restrict" in otool.stdout:
+        raise RuntimeError(
+            f"Target binary {bin_path} contains __RESTRICT segment/section; "
+            "dyld would strip DYLD_INSERT_LIBRARIES"
+        )
+    return archs
+
+
+def ensure_macos_nprocs_shim(
+    work_dir: Path, target_bin: Path, expected_nprocs: int, prev_dyld: str = ""
+) -> Path:
+    shim_code = (
+        "#include <stdlib.h>\n"
+        "#include <unistd.h>\n"
+        "__attribute__((used))\n"
+        "long helix_gate_sysconf(int name) {\n"
+        "    if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) {\n"
+        "        const char *env = getenv(\"GC_NPROCS\");\n"
+        "        if (env != NULL) {\n"
+        "            long v = strtol(env, NULL, 10);\n"
+        "            if (v >= 1 && v <= 1024) return v;\n"
+        "        }\n"
+        "    }\n"
+        "    return sysconf(name);\n"
+        "}\n"
+        "__attribute__((used, section(\"__DATA,__interpose\")))\n"
+        "static struct { const void *repl; const void *orig; } interpose_sc[] = {\n"
+        "    { (const void *)helix_gate_sysconf, (const void *)sysconf }\n"
+        "};\n"
+    )
+    probe_code = (
+        "#include <stdio.h>\n"
+        "#include <unistd.h>\n"
+        "int main(void) {\n"
+        "    printf(\"%ld %ld\\n\", sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_PAGESIZE));\n"
+        "    return 0;\n"
+        "}\n"
+    )
+    archs = _detect_macho_archs(target_bin)
+    arch_tag = "_".join(archs)
+    arch_flags: List[str] = []
+    for a in archs:
+        arch_flags.extend(["-arch", a])
+    digest = hashlib.sha256(
+        (shim_code + ":" + probe_code + ":" + arch_tag).encode("utf-8")
+    ).hexdigest()[:12]
+    shim_dir = work_dir / "nprocs_shim"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    dylib = shim_dir / f"libnprocs_shim_{arch_tag}_{digest}.dylib"
+    src = shim_dir / f"nprocs_shim_{digest}.{os.getpid()}.c"
+    src.write_text(shim_code)
+    tmp_dylib = shim_dir / f"libnprocs_shim_{arch_tag}_{digest}.{os.getpid()}.tmp.dylib"
+    build_env = {**os.environ, "TMPDIR": str(shim_dir)}
+    try:
+        subprocess.run(
+            ["clang", "-dynamiclib", "-O2", *arch_flags, str(src), "-o", str(tmp_dylib)],
+            check=True,
+            env=build_env,
+        )
+        tmp_dylib.replace(dylib)
+    finally:
+        src.unlink(missing_ok=True)
+
+    # Verify fail-closed across the host-executed slice and exact DYLD chain
+    # using both `expected_nprocs`, a distinct sentinel `!= host_cores`, and a
+    # non-nprocs `_SC_PAGESIZE` call proving non-recursive fallback to libSystem.
+    probe_src = shim_dir / f"nprocs_probe_{digest}.{os.getpid()}.c"
+    probe_bin = shim_dir / f"nprocs_probe_{arch_tag}_{digest}"
+    tmp_probe = shim_dir / f"nprocs_probe_{arch_tag}_{digest}.{os.getpid()}.tmp"
+    probe_src.write_text(probe_code)
+    try:
+        subprocess.run(
+            ["clang", "-O2", *arch_flags, str(probe_src), "-o", str(tmp_probe)],
+            check=True,
+            env=build_env,
+        )
+        tmp_probe.replace(probe_bin)
+    finally:
+        probe_src.unlink(missing_ok=True)
+
+    full_dyld = f"{prev_dyld}:{dylib}" if prev_dyld else str(dylib)
+    host_cores = os.cpu_count() or 0
+    sentinel = 777 if host_cores != 777 else 778
+    for check_val in (expected_nprocs, sentinel):
+        probe_env = {
+            **os.environ,
+            "GC_NPROCS": str(check_val),
+            "DYLD_INSERT_LIBRARIES": full_dyld,
+        }
+        probe_res = subprocess.run(
+            [str(probe_bin)],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=probe_env,
+        )
+        toks = probe_res.stdout.strip().split()
+        observed = int(toks[0]) if len(toks) == 2 else -1
+        page_sz = int(toks[1]) if len(toks) == 2 else -1
+        if observed != check_val or page_sz <= 0:
+            raise RuntimeError(
+                f"sysconf interposition verification failed: expected {check_val}, "
+                f"observed={observed}, pagesize={page_sz} (archs={arch_tag})"
+            )
+    return dylib
+
+
+_HEAP_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(K|KB|M|MB|G|GB)$", re.IGNORECASE)
+
+
+def _parse_heap_mb(heap_str: str) -> int:
+    m = _HEAP_RE.match(heap_str.strip())
+    if not m:
+        raise ValueError(
+            f"Invalid --heap value {heap_str!r} (expected <num>[K|M|G], e.g. '128M')"
+        )
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    if val <= 0:
+        raise ValueError(f"--heap must be > 0 (got {heap_str!r})")
+    if unit in ("G", "GB"):
+        return max(1, int(val * 1024))
+    if unit in ("M", "MB"):
+        return max(1, int(val))
+    return max(1, int(val // 1024))
+
+
+def run_live_gate(args: argparse.Namespace) -> int:
+    import stress  # noqa: E402
+
+    if args.rounds < 1:
+        print("ERROR: --rounds must be >= 1", file=sys.stderr)
+        return 2
+    if args.nprocs < 0 or args.nprocs > 1024:
+        print("ERROR: --nprocs must be in [0, 1024]", file=sys.stderr)
+        return 2
+    scenes = [s.strip() for s in args.scenes.split(",") if s.strip()]
+    try:
+        concs = [int(c.strip()) for c in args.concurrencies.split(",") if c.strip()]
+        heap_mb = _parse_heap_mb(args.heap)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if not scenes or not concs or any(c < 1 for c in concs):
+        print(
+            "ERROR: --scenes and --concurrencies must be non-empty positive lists",
+            file=sys.stderr,
+        )
+        return 2
+
+    baseline_data = None
+    if args.baseline_json:
+        try:
+            baseline_data = json.loads(Path(args.baseline_json).read_text())
+        except Exception as exc:
+            print(f"ERROR: invalid --baseline-json: {exc}", file=sys.stderr)
+            return 2
+
+    out_dir = Path(args.work_dir).resolve()
+    target_root = (REPO_ROOT / "target").resolve()
+    if not str(out_dir).startswith(str(target_root) + os.sep) and out_dir != target_root:
+        print(
+            f"ERROR: --work-dir must reside under {target_root} (got {out_dir})",
+            file=sys.stderr,
+        )
+        return 2
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    helix_bin = (
+        Path(args.binary).resolve()
+        if args.binary
+        else stress.find_native_bin("grpcHelix")
+    )
+    extra_env: Dict[str, str] = {
+        "GC_HELIX_DIAG_STW_US": str(args.diag_us),
+    }
+    interposed = False
+    if args.nprocs > 0:
+        extra_env["GC_NPROCS"] = str(args.nprocs)
+        if args.interpose_sysconf and sys.platform == "darwin":
+            prev_dyld = os.environ.get("DYLD_INSERT_LIBRARIES", "").strip()
+            shim = ensure_macos_nprocs_shim(
+                REPO_ROOT / "target" / "Debug", helix_bin, args.nprocs, prev_dyld
+            )
+            extra_env["DYLD_INSERT_LIBRARIES"] = (
+                f"{prev_dyld}:{shim}" if prev_dyld else str(shim)
+            )
+            interposed = True
+
+    sess, blob = (16384, 2048) if heap_mb > 64 else (4096, 1024)
+
+    scene_summaries: Dict[str, Dict[str, Any]] = {}
+    all_rounds: Dict[str, Any] = {}
+    run_analyses: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    flat_analyses: List[Dict[str, Any]] = []
+
+    for mode in scenes:
+        for c in concs:
+            key = f"{mode}_c{c}"
+            rounds = []
+            fatal_anoms: List[str] = []
+            for r_idx in range(1, args.rounds + 1):
+                res = stress.run_grpc_round(
+                    gc="helix",
+                    bin_path=helix_bin,
+                    mode=mode,
+                    concurrency=c,
+                    conns=4,
+                    heap_size=args.heap,
+                    sessions=sess,
+                    blob_size=blob,
+                    warmup_s=args.warmup,
+                    duration_s=args.duration,
+                    round_idx=r_idx,
+                    run_dir=out_dir,
+                    extra_env=extra_env,
+                    max_stw_threshold_ms=20.0,
+                )
+                rounds.append(res)
+                for anom in res.get("anomalies", []):
+                    if anom.startswith(_FATAL_ANOMALY_PREFIXES):
+                        fatal_anoms.append(f"r{r_idx}:{anom}")
+                tag = f"helix_{mode}_c{c}_{args.heap}_r{r_idx}"
+                ra = analyze_artifact_pair(
+                    out_dir / f"{tag}.gc.csv", out_dir / f"{tag}.stderr.log"
+                )
+                run_analyses[key].append(ra)
+                flat_analyses.append(ra)
+                gs = res["gc_stats"]
+                ld = res["load"]
+                print(
+                    f"[GATE] {key:18s} r{r_idx} | QPS={ld.get('qps', 0.0):8.1f} "
+                    f"STW_p99={gs['p99_stw_ms']:6.3f}ms STW_max={gs['max_stw_ms']:6.3f}ms "
+                    f"ttsp_max={gs['max_ttsp_ms']:6.3f}ms work_max={gs['max_work_ms']:6.3f}ms "
+                    f"crdt={gs['crdt_cnt']:3d} burst2ms={ra['storms']['max_burst_in_2ms']:3d} "
+                    f"err={ld.get('errors', 0)}",
+                    flush=True,
+                )
+            summ = {
+                "qps_med": round(
+                    statistics.median([r["load"].get("qps", 0.0) for r in rounds]), 1
+                ),
+                "stw_p99_ms_med": round(
+                    statistics.median([r["gc_stats"]["p99_stw_ms"] for r in rounds]), 3
+                ),
+                "stw_max_ms_med": round(
+                    statistics.median([r["gc_stats"]["max_stw_ms"] for r in rounds]), 3
+                ),
+                "stw_max_ms_worst": round(
+                    max([r["gc_stats"]["max_stw_ms"] for r in rounds]), 3
+                ),
+                "ttsp_max_ms_med": round(
+                    statistics.median([r["gc_stats"]["max_ttsp_ms"] for r in rounds]), 3
+                ),
+                "ttsp_max_ms_worst": round(
+                    max([r["gc_stats"]["max_ttsp_ms"] for r in rounds]), 3
+                ),
+                "work_max_ms_med": round(
+                    statistics.median([r["gc_stats"]["max_work_ms"] for r in rounds]), 3
+                ),
+                "work_max_ms_worst": round(
+                    max([r["gc_stats"]["max_work_ms"] for r in rounds]), 3
+                ),
+                "crdt_cnt_med": round(
+                    statistics.median([r["gc_stats"]["crdt_cnt"] for r in rounds]), 1
+                ),
+                "full_stw_total": sum(
+                    r["gc_stats"]["full_stw_count"] for r in rounds
+                ),
+                "errors_total": sum(r["load"].get("errors", 0) for r in rounds),
+                "mismatches_total": sum(
+                    r["load"].get("mismatches", 0) for r in rounds
+                ),
+                "skew_warns_total": sum(
+                    r.get("skew_warns", 0) for r in rounds
+                ),
+                "fatal_anomalies": fatal_anoms,
+            }
+            scene_summaries[key] = summ
+            all_rounds[key] = {"summary": summ, "rounds": rounds}
+            print(f"==> [GATE MEDIAN] {key:18s} | {json.dumps(summ)}", flush=True)
+
+    dir_analysis = aggregate_run_items(str(out_dir), flat_analyses)
+    print_analysis_summary(dir_analysis)
+
+    current_meta = {
+        "heap": args.heap,
+        "nprocs": args.nprocs,
+        "sysconf_interposed": interposed,
+        "rounds": args.rounds,
+        "warmup_s": args.warmup,
+        "duration_s": args.duration,
+        "diag_us": args.diag_us,
+    }
+
+    failures = evaluate_gate(
+        scene_summaries, run_analyses, args, baseline_data, current_meta
+    )
+    payload = {
+        "meta": current_meta,
+        "scenes": all_rounds,
+        "forensics": dir_analysis,
+        "gate_passed": len(failures) == 0,
+        "gate_failures": failures,
+    }
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2))
+        print(f"Gate report written to {out_p}")
+
+    if failures:
+        print("\n[HELIX_TTSP_GATE] FAIL:")
+        for fl in failures:
+            print(f"  - {fl}")
+        return 1
+    print("\n[HELIX_TTSP_GATE] PASS (0 violations)")
+    return 0
+
+
+def run_self_test() -> int:
+    tmp_base = REPO_ROOT / "target" / "Debug"
+    tmp_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=str(tmp_base), prefix="ttsp_gate_selftest_"
+    ) as td:
+        tdir = Path(td)
+        csv_p = tdir / "helix_server_stream_c8_128M_r1.gc.csv"
+        err_p = tdir / "helix_server_stream_c8_128M_r1.stderr.log"
+
+        rows = ["event_type,phase,start_ns,ttsp_ns,work_ns,time_ns"]
+        # 40 micro-pauses in 1ms (25us apart) -> must trigger ANOMALY_ZERO_CSET_STORM
+        for i in range(40):
+            ts = 1_000_000_000 + i * 25_000
+            rows.append(f"stw_pause,young_stw,{ts},1000,5000,6000")
+        rows.append("stw_pause,young_stw,2000000000,3099000,49000,3148000")
+        rows.append("stw_pause,young_stw,3000000000,180000,40000,220000")
+        rows.append("stw_pause,young_stw,4000000000,4000,6756000,6760000")
+        rows.append("stw_pause,old_mark_stw,5000000000,15000,1900000,1915000")
+        rows.append("concurrent_phase,old_crdt,6000000000,0,420000,420000")
+        csv_p.write_text("\n".join(rows) + "\n")
+
+        # Include an out-of-order `[HELIX_DIAG_IM]` after a `young_stw` line to
+        # verify phase-compatible sub-event matching prevents cross-phase theft.
+        err_p.write_text(
+            "[HELIX_DIAG_STW] phase=young_stw total=3.148ms ttsp=3.099ms work=0.049ms "
+            "(preRel=0.048 disarm=0.001 wake=0.000 post=0.000 woke=1 | lock=0.002 mach=0.001 "
+            "arm=0.003 heavy=0.001 poll=3.077 firstAct=3/5 yields=4 maxStrag=1.540 | stwW=1 join=0.000 concW=0 drains=0 steals=0)\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=0.220ms ttsp=0.180ms work=0.040ms "
+            "(preRel=0.038 disarm=0.002 wake=0.000 post=0.000 woke=2 | lock=0.120 mach=0.001 "
+            "arm=0.003 heavy=0.001 poll=0.055 firstAct=1/5 yields=1)\n"
+            "[HELIX_DIAG_STW] phase=young_stw total=6.760ms ttsp=0.004ms work=6.756ms "
+            "(preRel=6.753 disarm=0.003 wake=0.000 post=0.001 woke=0 | lock=0.000 mach=0.001 "
+            "arm=0.002 heavy=0.000 poll=0.001 firstAct=0/5 yields=0 | stwW=1 join=0.000)\n"
+            "[HELIX_DIAG_STW] phase=old_mark_stw total=1.915ms ttsp=0.015ms work=1.900ms "
+            "(preRel=1.895 disarm=0.005 wake=0.000 post=0.001 woke=0 | lock=0.001 mach=0.000 "
+            "arm=0.003 heavy=0.001 poll=0.010 firstAct=1/5 yields=1 | stwW=2 join=1.780)\n"
+            "[HELIX_DIAG_IM] total=1.895ms retire=0.010ms regions=0.020ms roots=1.865ms committed=512\n"
+            "[HELIX_DIAG_FY] total=6.753ms evac=0.000ms rescue=5.650ms weak=0.001ms "
+            "coOld=0.000ms reclaim=1.102ms coRun=0 emPin=54 reclaimed=0 cset=54 free0=0 freeEnd=0\n"
+            "[HELIX_DIAG_SATB] fallback=1 wait=0.253ms unacked=1 unmgdPending=1 passes=1\n"
+        )
+
+        rep = analyze_directory(tdir)
+        causes = rep["cause_ranking"]
+        assert causes.get("TTSP_POLL_STRAGGLER") == 1, f"bad poll straggler: {causes}"
+        assert (
+            causes.get("TTSP_MUTATOR_LOCK_CONTENTION") == 1
+        ), f"bad sub-0.25ms lock contention: {causes}"
+        assert (
+            causes.get("WORK_YOUNG_EVAC_ABORT_RESCUE") == 1
+        ), f"bad phase-matched evac abort: {causes}"
+        assert causes.get("WORK_STW_HELPER_JOIN") == 1, f"bad helper join: {causes}"
+        assert causes.get("ANOMALY_ZERO_CSET_STORM") == 1, f"bad storm: {causes}"
+        assert rep["runs"][0]["satb_fallbacks"] == 1
+        assert rep["runs"][0]["gc_stats"]["crdt_cnt"] == 1
+
+        # Verify fail-closed gate evaluator across clean + EVERY failure mode
+        ns = argparse.Namespace(
+            max_stw_p99_ms=1.5,
+            max_stw_worst_ms=5.0,
+            max_ttsp_ms=2.0,
+            max_ttsp_worst_ms=3.5,
+            max_work_ms=2.0,
+            max_work_worst_ms=3.5,
+            forbid_full_stw=True,
+            forbid_zero_cset_storm=True,
+            protect_scenes="echo_c32",
+            min_qps_ratio=0.95,
+            allow_meta_mismatch=False,
+        )
+        cur_meta = {"heap": "128M", "nprocs": 2}
+        base = {
+            "meta": {"heap": "128M", "nprocs": 2},
+            "scenes": {"echo_c32": {"summary": {"qps_med": 1000.0}}},
+        }
+        clean_ra = {
+            "echo_c32": [
+                {
+                    "tag": "helix_echo_c32_128M_r1",
+                    "gc_stats": {"exists": True, "stw_events": 42, "phases": {}},
+                    "storms": {
+                        "schema_valid": True,
+                        "storm_windows": 0,
+                        "max_burst_in_2ms": 4,
+                    },
+                }
+            ]
+        }
+        clean_summ = {
+            "echo_c32": {
+                "qps_med": 1050.0,
+                "stw_p99_ms_med": 0.12,
+                "stw_max_ms_med": 0.40,
+                "stw_max_ms_worst": 0.55,
+                "ttsp_max_ms_med": 0.09,
+                "ttsp_max_ms_worst": 0.15,
+                "work_max_ms_med": 0.35,
+                "work_max_ms_worst": 0.52,
+                "full_stw_total": 0,
+                "errors_total": 0,
+                "mismatches_total": 0,
+                "skew_warns_total": 0,
+                "fatal_anomalies": [],
+            }
+        }
+        assert evaluate_gate(clean_summ, clean_ra, ns, base, cur_meta) == []
+
+        # 1. Vacuous empty summary MUST fail closed
+        assert evaluate_gate({}, {}, ns) != []
+        # 2. Missing run_analyses MUST fail closed
+        assert evaluate_gate(clean_summ, {}, ns, base, cur_meta) != []
+        # 3. Server crash / zero QPS / fatal anomaly MUST fail closed
+        crashed = {
+            "echo_c32": dict(
+                clean_summ["echo_c32"],
+                qps_med=0.0,
+                fatal_anomalies=["r1:CRASH(rc=-11)"],
+            )
+        }
+        err_crash = evaluate_gate(crashed, clean_ra, ns)
+        assert any("qps_med" in e for e in err_crash) and any(
+            "fatal round anomalies" in e for e in err_crash
+        ), err_crash
+        # 4. NaN metric MUST fail closed (never silently pass `nan > max`)
+        nan_summ = {
+            "echo_c32": dict(clean_summ["echo_c32"], stw_p99_ms_med=float("nan"))
+        }
+        assert any(
+            "non-finite" in e
+            for e in evaluate_gate(nan_summ, clean_ra, ns, base, cur_meta)
+        )
+        # 5. Each threshold breach MUST fail closed
+        for fld, bad_val, sub_msg in [
+            ("stw_p99_ms_med", 1.9, "median STW p99"),
+            ("stw_max_ms_worst", 6.2, "worst STW max"),
+            ("ttsp_max_ms_med", 2.5, "median ttsp_max"),
+            ("ttsp_max_ms_worst", 4.0, "worst ttsp_max"),
+            ("work_max_ms_med", 2.5, "median work_max"),
+            ("work_max_ms_worst", 4.0, "worst work_max"),
+            ("full_stw_total", 1, "full_stw_total"),
+            ("errors_total", 2, "errors_total"),
+            ("mismatches_total", 1, "mismatches_total"),
+            ("skew_warns_total", 1, "skew_warns_total"),
+        ]:
+            bad_s = {"echo_c32": dict(clean_summ["echo_c32"], **{fld: bad_val})}
+            errs = evaluate_gate(bad_s, clean_ra, ns, base, cur_meta)
+            assert any(sub_msg in e for e in errs), (fld, errs)
+        # 6. Storm & old_crdt_stw in run_analyses MUST fail closed
+        storm_ra = {
+            "echo_c32": [
+                {
+                    "tag": "helix_echo_c32_128M_r1",
+                    "gc_stats": {
+                        "exists": True,
+                        "stw_events": 42,
+                        "phases": {"old_crdt_stw": {"count": 1}},
+                    },
+                    "storms": {
+                        "schema_valid": True,
+                        "storm_windows": 2,
+                        "max_burst_in_2ms": 58,
+                    },
+                }
+            ]
+        }
+        errs_st = evaluate_gate(clean_summ, storm_ra, ns, base, cur_meta)
+        assert any("zero-CSet STW storm" in e for e in errs_st) and any(
+            "old_crdt_stw" in e for e in errs_st
+        ), errs_st
+        # 7. QPS regression, missing protected scene, & meta mismatch MUST fail closed
+        regressed_summ = {
+            "echo_c32": dict(clean_summ["echo_c32"], qps_med=900.0)
+        }
+        errs_qps = evaluate_gate(regressed_summ, clean_ra, ns, base, cur_meta)
+        assert len(errs_qps) == 1 and "regressed" in errs_qps[0], errs_qps
+        bad_meta = {"heap": "64M", "nprocs": 2}
+        assert any(
+            "mismatches" in e
+            for e in evaluate_gate(clean_summ, clean_ra, ns, base, bad_meta)
+        )
+        missing_prot_base = {
+            "meta": {"heap": "128M", "nprocs": 2},
+            "scenes": {"echo_c8": {"summary": {"qps_med": 1000.0}}},
+        }
+        assert any(
+            "missing from baseline_json" in e
+            for e in evaluate_gate(
+                clean_summ, clean_ra, ns, missing_prot_base, cur_meta
+            )
+        )
+
+        # 8. Malformed CSV header & bounded streaming event retention MUST hold
+        bad_csv = tdir / "bad_header.gc.csv"
+        bad_csv.write_text("col_a,col_b\n1,2\n")
+        bad_st = detect_zero_cset_storms(bad_csv)
+        assert not bad_st["schema_valid"], bad_st
+        bad_ra = {
+            "echo_c32": [
+                {
+                    "tag": "bad_header",
+                    "gc_stats": {"exists": True, "stw_events": 1, "phases": {}},
+                    "storms": bad_st,
+                }
+            ]
+        }
+        assert any(
+            "malformed GC CSV schema" in e
+            for e in evaluate_gate(clean_summ, bad_ra, ns, base, cur_meta)
+        )
+        big_err = tdir / "big_diag.stderr.log"
+        big_err.write_text(
+            "[HELIX_DIAG_STW] phase=young_stw total=2.000ms ttsp=1.900ms work=0.100ms "
+            "(poll=1.890 firstAct=1/2)\n"
+            * 100
+        )
+        big_diag = parse_diag_stderr(big_err)
+        assert big_diag["stw_diag_count"] == 100
+        assert big_diag["causes"]["TTSP_POLL_STRAGGLER"] == 100
+        assert len(big_diag["stw_diags"]) == MAX_STORED_DIAG_EVENTS
+
+    print("[check-helix-ttsp-gate] SELF-TEST PASS")
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Helix GC Forensic STW/TTSP Diagnostic Analyzer & CI Regression Gate"
+    )
+    ap.add_argument(
+        "--self-test", action="store_true", help="Run deterministic unit self-test"
+    )
+    ap.add_argument(
+        "--analyze-dir",
+        default="",
+        help="Analyze existing *.gc.csv + *.stderr.log dir",
+    )
+    ap.add_argument("--run-gate", action="store_true", help="Run live gRPC stress gate")
+    ap.add_argument(
+        "--work-dir",
+        default=str(REPO_ROOT / "target" / "Debug" / "helix_ttsp_gate_run"),
+        help="Output directory under target/ for live gate runs",
+    )
+    ap.add_argument("--binary", default="", help="Explicit path to grpchelix binary")
+    ap.add_argument("--scenes", default="echo,nested,server_stream")
+    ap.add_argument("--concurrencies", default="8,32")
+    ap.add_argument("--heap", default="128M")
+    ap.add_argument("--nprocs", type=int, default=2)
+    ap.add_argument(
+        "--interpose-sysconf",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="On macOS, interpose sysconf(_SC_NPROCESSORS_ONLN) to match --nprocs",
+    )
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--duration", type=int, default=15)
+    ap.add_argument("--diag-us", type=int, default=1000)
+    ap.add_argument("--max-stw-p99-ms", type=float, default=1.5)
+    ap.add_argument("--max-stw-worst-ms", type=float, default=5.0)
+    ap.add_argument("--max-ttsp-ms", type=float, default=1.5)
+    ap.add_argument("--max-ttsp-worst-ms", type=float, default=3.0)
+    ap.add_argument("--max-work-ms", type=float, default=1.5)
+    ap.add_argument("--max-work-worst-ms", type=float, default=3.0)
+    ap.add_argument(
+        "--forbid-full-stw",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    ap.add_argument(
+        "--forbid-zero-cset-storm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    ap.add_argument(
+        "--baseline-json",
+        default="",
+        help="Baseline JSON report for non-regression check",
+    )
+    ap.add_argument(
+        "--allow-meta-mismatch",
+        action="store_true",
+        default=False,
+        help="Allow comparing against a baseline JSON with different heap/nprocs meta",
+    )
+    ap.add_argument("--protect-scenes", default="echo_c32")
+    ap.add_argument("--min-qps-ratio", type=float, default=0.95)
+    ap.add_argument("--out", default="", help="Optional JSON output report path")
+    return ap
+
+
+def main() -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args()
+    if args.self_test:
+        return run_self_test()
+    if args.analyze_dir:
+        rep = analyze_directory(Path(args.analyze_dir).resolve())
+        print_analysis_summary(rep)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(rep, indent=2))
+        return 0
+    if args.run_gate:
+        return run_live_gate(args)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

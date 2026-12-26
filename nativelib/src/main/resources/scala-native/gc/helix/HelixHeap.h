@@ -586,6 +586,11 @@ typedef struct HelixHeap {
     // growth outside Young GC so mid-cycle unpins re-probe promptly), plus
     // whether Survivor AllocCopy fell back to Old during the active Young GC.
     _Atomic(uint32_t) lastYoungPinnedRegions;
+    // Count of 0-byte Young/Survivor regions observed on a `csetCount == 0`
+    // Init-Young pass (kept separate from `lastYoungPinnedRegions` so PauseInfo
+    // and card-scan worker sizing never confuse empty regions with true pinned
+    // regions while `evacY` trigger/preemption heuristics exclude both).
+    _Atomic(uint32_t) lastYoungEmptyRegions;
     // Dynamic To-Space region reserves published inside Init-Young / Init-Group
     // STWs (on fixed-cap / at-max heaps) and cleared at Finish-Young /
     // Finish-Group / Full STW so concurrent mutators cannot steal committed
@@ -649,6 +654,7 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t lastStwSpecialYoungSkipped;
     atomic_uint_fast64_t lastOldFinalMarkVtSkipped;
     atomic_uint_fast32_t lastStwRootWorkers;
+    atomic_uint_fast64_t lastStwJoinWaitNs;
     // Self-calibrating STW root-scan feedback (updated strictly inside STW
     // whenever scanSpecials == true; reset on Full STW and AfterForkChild).
     atomic_size_t lastStwRootScanBytes;
@@ -1420,6 +1426,28 @@ HelixHeap_EffectiveMutatorMinFree(const HelixHeap *heap) {
                                            memory_order_acquire);
     uint32_t activeRes = youngRes + oldRes;
     return activeRes > base ? activeRes : base;
+}
+
+static inline uint32_t
+HelixHeap_LastNonEvacuableYoungRegions(const HelixHeap *heap) {
+    uint32_t yPin = atomic_load_explicit(&heap->lastYoungPinnedRegions,
+                                         memory_order_acquire);
+    uint32_t yEmpty = atomic_load_explicit(&heap->lastYoungEmptyRegions,
+                                           memory_order_acquire);
+    uint64_t sum = (uint64_t)yPin + (uint64_t)yEmpty;
+    return sum > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
+}
+
+// Returns true when at least one unreserved free or growable region exists
+// outside Old Phase 4's protected To-Space reserve so preempting Old Phase 4
+// for a Young GC can evacuate `csetCount > 0` instead of spinning a no-op STW.
+static inline bool HelixHeap_HasUnreservedYoungRoom(const HelixHeap *heap) {
+    uint32_t freeNow =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t oldRes = atomic_load_explicit(&heap->activeOldGroupToSpaceReserve,
+                                           memory_order_acquire);
+    return (freeNow > oldRes) ||
+           (HelixHeap_CommittedRegions(heap) < heap->maxRegions);
 }
 
 static inline size_t HelixHeap_CommittedCards(const HelixHeap *heap) {

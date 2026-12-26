@@ -120,6 +120,11 @@ void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
 
+// Park an already-Unmanaged mutator at a safepoint until `stopThreads` clears
+// without acquiring exclusive `HelixMutatorThreads_LockWrite()` (eliminating
+// rwlock writer-starvation convoys on high-frequency `@blocking` I/O returns).
+void HelixSynchronizer_WaitWhileStopped(void *mutatorThread);
+
 // Wake any STW coordinator parked in event-driven TTSP wait as soon as
 // `mutatorThread` publishes its Unmanaged safepoint state (eliminates OS
 // nanosleep timer-coalescing wake slop on macOS XNU / oversubscribed hosts).
