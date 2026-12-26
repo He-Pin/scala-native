@@ -5,8 +5,8 @@ Repeatable Benchmark Pillar #6: Bimodal Medium-Buffer Pool (`(0.5R, 2.0R]`).
 Models Pekko Streams / Kafka / Columnar frame buffer pools allocating bimodal
 `Array[Byte]` frames (`OLD_LEAF` zero-card-scan) and pointer-bearing
 `Array[AnyRef]` batch index tables sized to `(0.55R, 0.72R, 1.18R, 1.56R)`:
-  - Directly exercises Helix's 4x Logical Medium Super-Regions (jemalloc 4-slot
-    best-fit tail packing + hot-first 4-aligned run search + Go OLD_LEAF + ZGC
+  - Directly exercises Helix's 4x Logical Medium Super-Regions (4-slot
+    best-fit tail packing + hot-first 4-aligned run search + OLD_LEAF +
     non-blocking RECLAIMING zeroing) vs Commix head-to-head.
   - Verifies high packing density (~85-95% vs ~52-63% naive Humongous), peak
     RSS, MB/s throughput, `< 1.0 ms` STW/TTSP, `0` Full-STW, and `0` corruptions.

@@ -202,7 +202,7 @@ typedef struct YoungSlotCtx {
     HelixSpecialBatchBuf *specialBatch;
 } YoungSlotCtx;
 
-// O(1) Double Card Table swap strictly inside STW (inspired by JEP 522):
+// O(1) Double Card Table swap strictly inside STW:
 // exchanges the active mutator `cardTable` with the idle, zero-invariant
 // `cardSnapshot` and refreshes the shared barrier state cache line in O(1)
 // instead of performing an O(committedCards) copy+zero inside STW.

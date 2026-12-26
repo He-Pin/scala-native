@@ -254,7 +254,7 @@ NOINLINE void test_grouping(void) {
         assert(!helix_shouldTriggerYoungGC(mock, 32U, 12U, 4U));
         atomic_store(&mock->oldGcActive, false);
 
-        // G1-style configurable minYoungRatio / maxYoungRatio bounds:
+        // Configurable minYoungRatio / maxYoungRatio bounds:
         // Probe exact min-1/min and max-1/max boundaries with low 1% survival
         // (so the adaptive survival curve does not trigger early) on fixed-cap
         // 2048-region heap (availR=1000).

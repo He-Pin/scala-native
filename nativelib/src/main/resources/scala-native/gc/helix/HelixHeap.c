@@ -3037,8 +3037,8 @@ retry_alloc_region:
         helixReserveModeAllowedLocked(heap, reserveMode);
     uint32_t minFree =
         effectiveAllowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
-    // Wave K2: On-demand single-region reclaim steal (K/N PageStore::GetPage
-    // essence). Strictly gated to `Managed` mutator allocations
+    // Wave K2: On-demand single-region reclaim steal (lazy page-reclaim
+    // design). Strictly gated to `Managed` mutator allocations
     // (`HELIX_RESERVE_NONE` / `HELIX_RESERVE_MUTATOR_DIP`) so `Unmanaged` or GC
     // worker callers never run `ClearRegionMetadata` / region activation
     // concurrently with STW. When `freeCount <= minFree` and deferred
