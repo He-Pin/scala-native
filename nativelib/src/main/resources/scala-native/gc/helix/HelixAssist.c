@@ -252,6 +252,8 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
         HelixLocalStack_Init(&weakStack, &heap->oldWeakRefQueue);
         HelixSpanLocal spans;
         HelixSpanLocal_Init(&spans, heap->oldSpanRing);
+        HelixLiveBytesCache liveCache;
+        HelixLiveBytesCache_Init(&liveCache);
         bool requeuedTail = false;
         for (size_t i = 0; i < chunk->count; i++) {
             if ((i & 15U) == 15U &&
@@ -268,11 +270,13 @@ static bool assistOldMarkSlice(HelixHeap *heap) {
                 break;
             }
             helix_markObjectLive(heap, (Object *)chunk->items[i], &stack,
-                                 &youngStack, &weakStack, &spans, false);
+                                 &youngStack, &weakStack, &spans, &liveCache,
+                                 false);
         }
         if (!requeuedTail) {
             HelixWorkQueue_RecycleChunk(&heap->satbQueue, chunk);
         }
+        HelixLiveBytesCache_Flush(heap, &liveCache);
         HelixLocalStack_Flush(&stack);
         HelixLocalStack_Flush(&youngStack);
         HelixLocalStack_Flush(&weakStack);

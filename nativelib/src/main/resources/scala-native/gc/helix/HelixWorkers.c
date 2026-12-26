@@ -1426,6 +1426,7 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_FINAL_MARK:
     case HELIX_TASK_STW_RESCUE_PINNED:
     case HELIX_TASK_STW_SCRUB_PINNED:
+    case HELIX_TASK_STW_PRUNE_SPECIALS:
         return clampUsefulThreads(workUnits);
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Sequential SIMD (`HelixSimd_IsZeroWords8`) liveBitmap + header-size
@@ -1500,6 +1501,8 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "StwScrubPinned";
     case HELIX_TASK_OLD_PRECLEAR_METADATA:
         return "OldPreclearMetadata";
+    case HELIX_TASK_STW_PRUNE_SPECIALS:
+        return "StwPruneSpecials";
     default:
         return "Other";
     }
@@ -1702,7 +1705,8 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
            task != HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES) ||
           totalBytes >= minBytes) &&
          ((task != HELIX_TASK_STW_SCAN_ROOTS &&
-           task != HELIX_TASK_STW_TRACE_VT_STACKS) ||
+           task != HELIX_TASK_STW_TRACE_VT_STACKS &&
+           task != HELIX_TASK_STW_PRUNE_SPECIALS) ||
           totalBytes >= ((uint64_t)workers * 64ULL * 1024ULL)));
     // Suppress asymmetric P-vs-E work-ratio warnings strictly during
     // heterogeneous multi-cluster chasing bursts (`workers > perfCoreCount`),

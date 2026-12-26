@@ -1477,6 +1477,9 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
     case HELIX_TASK_OLD_PRECLEAR_METADATA:
         helix_workerOldPreclearMetadata(heap, workerId);
         break;
+    case HELIX_TASK_STW_PRUNE_SPECIALS:
+        helix_workerStwPruneSpecials(heap, workerId);
+        break;
     default:
         break;
     }

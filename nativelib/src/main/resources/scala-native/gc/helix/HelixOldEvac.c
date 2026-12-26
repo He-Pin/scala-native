@@ -9,11 +9,40 @@ void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
                                            uint8_t pinDomainMask) {
     // Update WeakSlots pointing to objects evacuated in the finished Old group,
     // and clear any unforwarded slot whose CSet region is not pinned in
-    // `pinDomainMask` (and is therefore about to be freed).
+    // `pinDomainMask` (and is therefore about to be freed). 8-wide SIMD
+    // (`HelixSimd_InHeapMask8`) skips whole 64B cache lines of NULL / non-heap
+    // weak slots in a single vector compare.
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSpan = heap->heapMaxBytes;
+    helix_lockWeakSlots(heap);
     for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
         void **slots = heap->weakSlotRegions[r].slots;
         size_t count = heap->weakSlotRegions[r].count;
-        for (size_t i = 0; i < count; i++) {
+        size_t i = 0U;
+        for (; i + 8U <= count; i += 8U) {
+            if (i + 32U < count) {
+                HelixSwar_PrefetchReadNT(&slots[i + 32U]);
+            }
+            uintptr_t vals[8];
+            HELIX_SWAR_MEMCPY(vals, &slots[i], sizeof(vals));
+            uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
+            while (mask != 0U) {
+                unsigned lane = HelixSwar_Ctz32(mask);
+                mask = HelixSwar_ClearLowestBit32(mask);
+                uintptr_t val = vals[lane];
+                uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
+                if (heap->csetTable[rIdx] != HELIX_CSET_OLD)
+                    continue;
+                uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
+                if (HelixObject_IsForwardedWord(h)) {
+                    slots[i + lane] = (void *)HelixObject_ForwardedAddr(h);
+                } else if (!HelixRegion_IsPinnedForDomain(&heap->regions[rIdx],
+                                                          pinDomainMask)) {
+                    slots[i + lane] = NULL;
+                }
+            }
+        }
+        for (; i < count; i++) {
             uintptr_t val = (uintptr_t)slots[i];
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
@@ -29,6 +58,7 @@ void helix_updateWeakRefsAfterGroupEvacSTW(HelixHeap *heap,
             }
         }
     }
+    helix_unlockWeakSlots(heap);
 }
 
 // Recompute a region's permanentPinCount from live objects after full marking:
@@ -105,11 +135,35 @@ void helix_workerOldWeakProc(HelixHeap *heap) {
 }
 
 void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
-    // Update or clear unbarriered external WeakSlots strictly inside STW.
+    // Update or clear unbarriered external WeakSlots strictly inside STW via
+    // 8-wide SIMD (`HelixSimd_InHeapMask8`).
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSpan = heap->heapMaxBytes;
+    helix_lockWeakSlots(heap);
     for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
         void **slots = heap->weakSlotRegions[r].slots;
         size_t count = heap->weakSlotRegions[r].count;
-        for (size_t i = 0; i < count; i++) {
+        size_t i = 0U;
+        for (; i + 8U <= count; i += 8U) {
+            if (i + 32U < count) {
+                HelixSwar_PrefetchReadNT(&slots[i + 32U]);
+            }
+            uintptr_t vals[8];
+            HELIX_SWAR_MEMCPY(vals, &slots[i], sizeof(vals));
+            uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
+            while (mask != 0U) {
+                unsigned lane = HelixSwar_Ctz32(mask);
+                mask = HelixSwar_ClearLowestBit32(mask);
+                uintptr_t val = vals[lane];
+                Object *target = HelixObject_ResolveForwarded((Object *)val);
+                if (!HelixCollector_IsObjectLiveAfterOldMark(heap, target)) {
+                    slots[i + lane] = NULL;
+                } else if (target != (Object *)val) {
+                    slots[i + lane] = (void *)target;
+                }
+            }
+        }
+        for (; i < count; i++) {
             uintptr_t val = (uintptr_t)slots[i];
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
@@ -121,6 +175,7 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
             }
         }
     }
+    helix_unlockWeakSlots(heap);
 
     // Prune dead specialObjects (BlobArrays / ObjectTracer owners) and resumed
     // one-shot virtual-thread SuspendedStacks whose `stacks` field is NULL,
@@ -128,33 +183,60 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
     HelixHeap_FlushAllMutatorSpecialBufsSTW(heap);
     helix_mutex_lock(&heap->specialObjectsLock);
     size_t oldCount = heap->specialObjectCount;
+    HelixSpecialEntry *snapEntries = heap->specialObjects;
+    if (oldCount == 0U || snapEntries == NULL) {
+        heap->specialOldPrefix = 0U;
+        heap->specialObjectCount = 0U;
+        atomic_store_explicit(&heap->specialObjectCountHint, 0U,
+                              memory_order_relaxed);
+        helix_mutex_unlock(&heap->specialObjectsLock);
+        return;
+    }
     size_t writeIdx = 0U;
     size_t newOldPrefix = 0U;
     bool mutated = false;
-    for (size_t i = 0; i < oldCount; i++) {
-        HelixSpecialEntry entry = heap->specialObjects[i];
-        Object *obj = entry.obj;
-        if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
-            HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
-            !helixIsResumedObjectTracerOwner(obj)) {
-            // Scope `oldMarkScannedHandle` strictly to a single Old Mark
-            // cycle so no stale handle ever carries into the next Old GC.
-            entry.oldMarkScannedHandle = NULL;
-            uint32_t dstR = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
-            HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
-                &heap->regions[dstR].state, memory_order_relaxed);
-            bool isNonYoung = !isYoungRegionState(dstSt);
+    if (oldCount >= HELIX_STW_PRUNE_SPECIALS_MIN &&
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire) >
+            0) {
+        HelixStwPruneSpecialsState pst;
+        pst.entries = snapEntries;
+        pst.endIdx = oldCount;
+        atomic_init(&pst.cursor, 0U);
+        pst.csetTag = 0U;
+        pst.pinDomainMask = 0U;
+        pst.pruneUnforwarded = true;
+        pst.isOldMarkPrune = true;
+        size_t workUnits =
+            (oldCount + (HELIX_STW_PRUNE_SPECIALS_BATCH * 4U) - 1U) /
+            (HELIX_STW_PRUNE_SPECIALS_BATCH * 4U);
+        helix_mutex_unlock(&heap->specialObjectsLock);
+        atomic_store_explicit(&heap->stwRootScanState, (void *)&pst,
+                              memory_order_release);
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_PRUNE_SPECIALS,
+                                     workUnits, oldCount >= 2048U);
+        atomic_store_explicit(&heap->stwRootScanState, NULL,
+                              memory_order_release);
+        helix_mutex_lock(&heap->specialObjectsLock);
+
+        for (size_t i = 0; i < oldCount; i++) {
+            HelixSpecialEntry entry = snapEntries[i];
+            uintptr_t raw = (uintptr_t)entry.obj;
+            if (raw == 0U) {
+                mutated = true;
+                continue;
+            }
+            bool isNonYoung = (raw & HELIX_SPECIAL_PRUNE_NON_YOUNG_TAG) != 0U;
+            entry.obj = (Object *)(raw & ~HELIX_SPECIAL_PRUNE_NON_YOUNG_TAG);
             if (isNonYoung) {
                 if (writeIdx > newOldPrefix) {
-                    heap->specialObjects[writeIdx] =
-                        heap->specialObjects[newOldPrefix];
-                    heap->specialObjects[newOldPrefix] = entry;
+                    snapEntries[writeIdx] = snapEntries[newOldPrefix];
+                    snapEntries[newOldPrefix] = entry;
                     mutated = true;
                 } else {
                     if (writeIdx != i) {
                         mutated = true;
                     }
-                    heap->specialObjects[writeIdx] = entry;
+                    snapEntries[writeIdx] = entry;
                 }
                 newOldPrefix++;
                 writeIdx++;
@@ -162,10 +244,45 @@ void helix_processOldWeakSlotsAndSpecialsSTW(HelixHeap *heap) {
                 if (writeIdx != i) {
                     mutated = true;
                 }
-                heap->specialObjects[writeIdx++] = entry;
+                snapEntries[writeIdx++] = entry;
             }
-        } else {
-            mutated = true;
+        }
+    } else {
+        for (size_t i = 0; i < oldCount; i++) {
+            HelixSpecialEntry entry = snapEntries[i];
+            Object *obj = entry.obj;
+            if (obj != NULL && HelixHeap_ContainsPtr(heap, obj) &&
+                HelixCollector_IsObjectLiveAfterOldMark(heap, obj) &&
+                !helixIsResumedObjectTracerOwner(obj)) {
+                // Scope `oldMarkScannedHandle` strictly to a single Old Mark
+                // cycle so no stale handle ever carries into the next Old GC.
+                entry.oldMarkScannedHandle = NULL;
+                uint32_t dstR = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+                HelixRegionState dstSt = (HelixRegionState)atomic_load_explicit(
+                    &heap->regions[dstR].state, memory_order_relaxed);
+                bool isNonYoung = !isYoungRegionState(dstSt);
+                if (isNonYoung) {
+                    if (writeIdx > newOldPrefix) {
+                        snapEntries[writeIdx] = snapEntries[newOldPrefix];
+                        snapEntries[newOldPrefix] = entry;
+                        mutated = true;
+                    } else {
+                        if (writeIdx != i) {
+                            mutated = true;
+                        }
+                        snapEntries[writeIdx] = entry;
+                    }
+                    newOldPrefix++;
+                    writeIdx++;
+                } else {
+                    if (writeIdx != i) {
+                        mutated = true;
+                    }
+                    snapEntries[writeIdx++] = entry;
+                }
+            } else {
+                mutated = true;
+            }
         }
     }
     heap->specialOldPrefix = newOldPrefix;

@@ -145,39 +145,6 @@ if [[ -z "$CBMC_BIN" || ! -f "$CBMC_BIN" || ! -x "$CBMC_BIN" ]]; then
   exit 0
 fi
 
-SOLVER_FLAGS=()
-if "$CBMC_BIN" --sat-solver cadical --version >/dev/null 2>&1; then
-  SOLVER_FLAGS+=(--sat-solver cadical)
-fi
-
-COMMON_FLAGS=(
-  ${SOLVER_FLAGS[@]+"${SOLVER_FLAGS[@]}"}
-  --slice-formula
-  --memory-leak-check
-  --bounds-check
-  --pointer-check
-  --signed-overflow-check
-  --undefined-shift-check
-  --unwind 7
-  --unwindset HelixGroupPlan_Reset.0:33,HelixGroupPlan_Destroy.0:33,HelixPolicy_ChooseRegionShiftEx.0:15,HelixPolicy_ChooseRegionShiftEx.1:15,HelixPolicy_ChooseRegionShift.0:15,HelixPolicy_ChooseRegionShift.1:15,HelixPolicy_ComputeNextTenuringThreshold.0:10,HelixPolicy_ComputeNextTenuringThreshold.1:10,main.0:10
-  --unwinding-assertions
-  -DHELIX_SIMD_TSAN=1
-  -DSCALANATIVE_GC_HELIX
-  -DSCALANATIVE_MULTITHREADING_ENABLED
-  -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0
-  -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05
-  -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.7
-  -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5
-  -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=5000
-  -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000
-  -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=1
-  -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
-  "-I$CBMC_DIR"
-  "-I$ROOT/nativelib/src/main/resources/scala-native"
-  "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
-  "-I$HELIX_DIR"
-)
-
 LOG_DIR=""
 ACTIVE_PIDS=()
 CBMC_TREE_PIDS=()
@@ -304,6 +271,54 @@ LOG_DIR="$(mktemp -d "$ROOT/target/Debug/formal-runs/cbmc_logs.XXXXXX")"
 mkdir -p "$LOG_DIR/tmp_main"
 export TMPDIR="$LOG_DIR/tmp_main"
 
+SOLVER_FLAGS=()
+probe_c="$LOG_DIR/solver_probe.c"
+printf 'int main(void) { return 0; }\n' > "$probe_c"
+probe_out="$("$CBMC_BIN" --sat-solver cadical "$probe_c" 2>&1 || true)"
+if grep -Fq "VERIFICATION SUCCESSFUL" <<<"$probe_out" && \
+   ! grep -Fiq "not available" <<<"$probe_out"; then
+  SOLVER_FLAGS+=(--sat-solver cadical)
+elif command -v cadical >/dev/null 2>&1; then
+  SOLVER_FLAGS+=(--external-sat-solver cadical)
+  # External SAT solver keeps both parent cbmc (~1.2 GiB) and child cadical
+  # (~2.3 GiB) resident concurrently; tighten auto heavy semaphore to prevent
+  # swap thrashing unless the caller explicitly set CBMC_HEAVY_JOBS.
+  if [[ "${CBMC_HEAVY_JOBS+x}" != "x" ]]; then
+    EXT_HEAVY_BY_MEM=$(( MEM_GIB / 6 ))
+    [[ "$EXT_HEAVY_BY_MEM" -lt 1 ]] && EXT_HEAVY_BY_MEM=1
+    [[ "$MAX_HEAVY_JOBS" -gt "$EXT_HEAVY_BY_MEM" ]] && MAX_HEAVY_JOBS="$EXT_HEAVY_BY_MEM"
+  fi
+fi
+rm -f "$probe_c"
+
+COMMON_FLAGS=(
+  ${SOLVER_FLAGS[@]+"${SOLVER_FLAGS[@]}"}
+  --slice-formula
+  --memory-leak-check
+  --bounds-check
+  --pointer-check
+  --signed-overflow-check
+  --undefined-shift-check
+  --unwind 7
+  --unwindset HelixGroupPlan_Reset.0:33,HelixGroupPlan_Destroy.0:33,HelixPolicy_ChooseRegionShiftEx.0:15,HelixPolicy_ChooseRegionShiftEx.1:15,HelixPolicy_ChooseRegionShift.0:15,HelixPolicy_ChooseRegionShift.1:15,HelixPolicy_ComputeNextTenuringThreshold.0:10,HelixPolicy_ComputeNextTenuringThreshold.1:10,main.0:10
+  --unwinding-assertions
+  -DHELIX_SIMD_TSAN=1
+  -DSCALANATIVE_GC_HELIX
+  -DSCALANATIVE_MULTITHREADING_ENABLED
+  -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0
+  -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05
+  -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.7
+  -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5
+  -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=5000
+  -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000
+  -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=1
+  -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
+  "-I$CBMC_DIR"
+  "-I$ROOT/nativelib/src/main/resources/scala-native"
+  "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
+  "-I$HELIX_DIR"
+)
+
 CASE_NAMES=()
 CASE_HARNESS=()
 CASE_UNWIND=()
@@ -360,8 +375,8 @@ run_case_gate() {
         continue
       fi
       case "$d" in
-        --32|--64|--no-array-field-sensitivity|--drop-unused-functions) ;;
-        --arch|--sat-solver) skip_next=1 ;;
+        --32|--64|--no-array-field-sensitivity|--drop-unused-functions|--z3) ;;
+        --arch|--sat-solver|--external-sat-solver) skip_next=1 ;;
         *) clang_defs+=("$d") ;;
       esac
     done
@@ -429,16 +444,18 @@ run_case_gate() {
   fi
 }
 
-SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18"
+SIMD_UNWIND="HelixSimd_SpanPopcount16.0:18,HelixSimd_InHeapMask16Compressed.0:18,HelixSimd_FilterHeapRefs16Compressed.0:18,HelixSwar_InHeapMask8.0:10,HelixSimd_XorDiffOr64.0:13,refPopcount8.0:10,refPopcount64.0:66,main.0:18,main.1:18,main.2:18,main.3:18,main.4:13,main.5:13"
 DECAY_CORE_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:5,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4,refFindNextCyclic.0:65,refCyclicRangeMask.0:65"
 DECAY_ADV_UNWIND="HelixDecayWheel_Init.0:4,HelixDecayWheel_Init.1:130,HelixDecayWheel_Init.2:4,HelixDecayWheel_Advance.0:4,HelixDecayWheel_Advance.1:4,HelixDecayWheel_Advance.2:4,HelixDecayWheel_NextExpirationDelayNs.0:4,HelixDecayWheel_NextExpirationDelayNs.1:4"
 
-echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS) ==="
+echo "=== [Zero-Drift CBMC Gate] $("$CBMC_BIN" --version) (jobs=$MAX_JOBS, heavy_jobs=$MAX_HEAVY_JOBS, solver=${SOLVER_FLAGS[*]:-default}) ==="
 register_case 40 0 "HelixGrouping (256MiB strict cap & stale groupId)" "cbmc_grouping_harness.c" ""
 register_case 40 0 "HelixGrouping --32 (32-bit 256MiB cap & totalHeap uint64)" "cbmc_grouping_harness.c" "" --32 --arch i386
 register_case 40 0 "HelixGrouping (4x Medium Super-Region atomicity & pin closure)" "cbmc_grouping_harness.c" "" -DHELIX_CBMC_SUPER_MODEL=1
-register_case 50 0 "HelixAssist (Young CSet/Reserve/OldTrigger bit-precise math)" "cbmc_assist_budget_harness.c" ""
-register_case 50 0 "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger)" "cbmc_assist_budget_harness.c" "" --32 --arch i386
+register_case 15 1 "HelixGrouping (trackedRegionSortKey 64-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1
+register_case 35 0 "HelixGrouping --32 (trackedRegionSortKey 32-bit total-order isomorphism)" "cbmc_grouping_harness.c" "" --drop-unused-functions -DHELIX_CBMC_SORT_KEY_MODEL=1 --32 --arch i386
+register_case 50 0 "HelixAssist (Young CSet/Reserve/OldTrigger + LiveBytesCache)" "cbmc_assist_budget_harness.c" ""
+register_case 50 0 "HelixAssist --32 (32-bit Young CSet/Reserve/OldTrigger + LiveBytesCache)" "cbmc_assist_budget_harness.c" "" --32 --arch i386
 register_case 45 0 "HelixPolicy (RegionShift/Gaps/Hysteresis/YoungTrigger/Tenuring)" "cbmc_policy_harness.c" ""
 register_case 45 0 "HelixPolicy --32 (32-bit micro-region/Gaps/Hysteresis/Tenuring)" "cbmc_policy_harness.c" "" --32 --arch i386
 register_case 55 0 "HelixBackingStore & Micro-Regions --64 (No-MMU SRAM arena & budget)" "cbmc_backing_store_32bit_harness.c" ""

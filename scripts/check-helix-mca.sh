@@ -173,6 +173,15 @@ uint32_t helix_mca_sketch_halve64b(uint8_t block[64]) {
     return r;
 }
 
+__attribute__((noinline))
+uint64_t helix_mca_xor_diff_or64(const uint64_t *vals, size_t n) {
+    HELIX_MCA_BEGIN(helix_xor_diff_or64);
+    uint64_t r = HelixSimd_XorDiffOr64(vals, n);
+    helixMcaSink = r;
+    HELIX_MCA_END(helix_xor_diff_or64);
+    return r;
+}
+
 // Models the LLVM-inlined 2-instruction card-table post-write barrier
 // (`store atomic i8 1, ptr &cardTableBias[slot >> 9] monotonic`, i.e., C11
 // `memory_order_relaxed`).
@@ -237,9 +246,9 @@ for raw in text.splitlines():
 assert cur is None, f"Unclosed MCA region `{cur}` at EOF!"
 
 # `need_simd` reflects HelixSimd.h's actual vectorization targets:
-#   - arm64: NEON on all 12 SIMD kernels
-#   - x86_64-avx2: AVX2 on all 12 SIMD kernels
-#   - x86_64-sse2: SSE2 on card/span/compressed/sketch kernels
+#   - arm64: NEON on all 13 SIMD kernels
+#   - x86_64-avx2: AVX2 on all 13 SIMD kernels
+#   - x86_64-sse2: SSE2 on card/span/compressed/sketch/xor-diff kernels
 #   - scalar: portable C11 fallback platforms (RISC-V/PPC64/etc.)
 expected = {
     "helix_card_write_barrier": (8, False),
@@ -251,6 +260,7 @@ expected = {
     "helix_crdt_nonzero_mask16": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_aligned_run4": (64, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_sketch_halve64b": (180 if mode == "scalar" else 56, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
+    "helix_xor_diff_or64": (125, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_span_diff_and_mark": (115, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card": (135, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
     "helix_find_next_dirty_card_pair": (165, mode in ("arm64", "x86_64-sse2", "x86_64-avx2")),
@@ -260,9 +270,9 @@ expected = {
 # Require genuine vector compute/compare/bitmask instructions (not pure loads
 # or moves like movdqu/movaps/vmovdqu/ldr/ldp that scalar code can emit).
 if mode == "arm64":
-    simd_regex = r"\b(orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\b.*\bv[0-9]+\b|\b(orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
+    simd_regex = r"\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\b.*\bv[0-9]+\b|\b(eor|orr|bic|and|umaxv|cmhi|cmeq|cmtst|cnt|addv|uaddlv|addp|ushr)\.[0-9]+[bhsd]\b.*\bv[0-9]+\b"
 elif mode == "x86_64-avx2":
-    simd_regex = r"\b(vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw)\b"
+    simd_regex = r"\b(vpxor|vpor|vpand|vpandn|vpcmpeqb|vpcmpeqd|vpmovmskb|vptest|vpcmpgtq|vpcmpgtd|vmovmskpd|vmovmskps|vpshufb|vpsadbw|vpsrlq|vpsrlw)\b"
 elif mode == "x86_64-sse2":
     simd_regex = r"\b(por|pand|pandn|pcmpeqb|pcmpeqd|pmovmskb|pxor|pcmpgtd|movmskps|psrlq|psrlw|psadbw)\b"
 else:
@@ -354,6 +364,7 @@ max_rthroughput = {
     "helix_crdt_nonzero_mask16": 30.0,
     "helix_find_aligned_run4": 26.0,
     "helix_sketch_halve64b": 18.0,
+    "helix_xor_diff_or64": 45.0,
     "helix_span_diff_and_mark": 45.0,
     "helix_find_next_dirty_card": 60.0,
     "helix_find_next_dirty_card_pair": 75.0,
@@ -491,10 +502,14 @@ int main(void) {
     static uint32_t expectedCrdtMask[256];
     static uint64_t runWords[256][4];
     static int expectedRunOff[256];
+    static uint64_t xorBlocks[256][19];
+    static size_t xorLengths[256];
+    static uint64_t expectedXorDiff[256];
     uint64_t rng = 0x20261224ULL;
     const uint32_t minEnc = HELIX_COMPRESSED_HEAP_MIN_ENC;
     const uint32_t limit = HELIX_COMPRESSED_STATIC_TAG - minEnc;
 
+    static const size_t kXorLens[8] = {0U, 1U, 2U, 8U, 9U, 10U, 17U, 19U};
     for (uint32_t m = 0U; m < 256U; m++) {
         uint32_t densityPct = (m % 8U) * 14U; // 0%, 14%, 28%, ..., 98%
         uint32_t mask = 0U;
@@ -565,6 +580,22 @@ int main(void) {
             }
         }
         expectedRunOff[m] = expRun;
+
+        size_t xLen = kXorLens[m & 7U];
+        xorLengths[m] = xLen;
+        uint64_t refV = nextRng(&rng);
+        xorBlocks[m][0] = refV;
+        uint64_t xDiff = 0ULL;
+        for (size_t k = 1U; k < 19U; k++) {
+            uint64_t lane = ((m >> 3) % 4U == 0U) ? refV
+                            : ((m >> 3) % 4U == 1U) ? (refV ^ ((k == (m % 19U)) ? (1ULL << (m & 63U)) : 0ULL))
+                            : nextRng(&rng);
+            xorBlocks[m][k] = lane;
+            if (k < xLen) {
+                xDiff |= (lane ^ refV);
+            }
+        }
+        expectedXorDiff[m] = (xLen <= 1U) ? 0ULL : xDiff;
     }
 
     const uintptr_t decodeBase = 0x100000000ULL;
@@ -585,6 +616,8 @@ int main(void) {
                expectedCrdtMask[m]);
         assert(HelixSimd_FindAlignedRun4In4Words(runWords[m]) ==
                expectedRunOff[m]);
+        assert(HelixSimd_XorDiffOr64(xorBlocks[m], xorLengths[m]) ==
+               expectedXorDiff[m]);
     }
 
     // Exhaustive edge-pattern + randomized parity for `HelixSimd_SketchHalve64B`

@@ -1202,15 +1202,13 @@ static void *test68CaffeineOverflowThreadFn(void *arg) {
 }
 #endif
 
-static NOINLINE
-    size_t test68RunCaffeineDrainAndStripingScenario(Rtti *boxedPtrRtti,
-                                                     void **holderArrSlot) {
+static NOINLINE size_t test68RunCaffeineDrainAndStripingScenario(
+    Rtti *boxedPtrRtti, void **holderArrSlot) {
     // 1. Verify Caffeine `activeRawPtrPool` contention-adaptive stripe limits:
     //    - <= 32 MiB stays strictly at 1 stripe (zero embedded fragmentation).
     //    - > 32 MiB (48 MiB) scales 1 -> 2, 128 MiB -> 4, 1 GiB -> 8.
     //    - Tail-shrink clamp (`HelixActivePool_MaxStripesFor`) returns to 1.
-    HelixHeap *mockHeap = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
-    assert(mockHeap != NULL);
+    HelixHeap *mockHeap = helixTestAllocZeroedHeap();
     mockHeap->regionShift = 18U; // 256 KiB regions
     HelixActiveRegionPool mockPool;
     memset(&mockPool, 0, sizeof(mockPool));
@@ -1798,9 +1796,8 @@ NOINLINE void test_workqueue_lockfree_mpsc_and_free_cache(void) {
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     // 2. Concurrent 4-producer x 2-consumer MPSC + PushItem + freeCache soak.
-    Test69WorkQueueCtx *ctx =
-        (Test69WorkQueueCtx *)calloc(1U, sizeof(Test69WorkQueueCtx));
-    assert(ctx != NULL);
+    Test69WorkQueueCtx *ctx = (Test69WorkQueueCtx *)helixTestAlignedCalloc(
+        _Alignof(Test69WorkQueueCtx), sizeof(Test69WorkQueueCtx));
     HelixWorkQueue_Init(&ctx->q);
     const uint32_t nProd = 4U;
     const uint32_t nCons = 2U;
@@ -2023,8 +2020,7 @@ NOINLINE void test_wave_c3_striped_pinned_pool_and_probe_rehash(void) {
     // 2. Verify `HELIX_POOL_CLASS_PINNED` contention-adaptive tier ceilings,
     //    off-by-one boundaries, ILP32-safe 64-bit shift (4 GiB @ 256 KiB / 1M),
     //    and tail-shrink ceiling clamp.
-    HelixHeap *mockHeap = (HelixHeap *)calloc(1, sizeof(HelixHeap));
-    assert(mockHeap != NULL);
+    HelixHeap *mockHeap = helixTestAllocZeroedHeap();
     mockHeap->regionShift = 18; // 256 KiB regions
     atomic_init(&mockHeap->committedRegions, 128U);
     HelixActiveRegionPool mockPinned;
@@ -5683,4 +5679,443 @@ NOINLINE void test_stream_ttsp_admit_and_zero_cset_guards(void) {
 
     printf("  [Test 83] PASS (zero-CSet TLAB guard + lock-free STW Admit wait "
            "+ Unmanaged SATB 0-us bailout OK)\n");
+}
+
+typedef struct Test84RefRegion {
+    uint32_t id;
+    uint8_t hotFreq;
+    size_t liveBytes;
+} Test84RefRegion;
+
+static int test84CompareRefRegions(const void *a, const void *b) {
+    const Test84RefRegion *ra = (const Test84RefRegion *)a;
+    const Test84RefRegion *rb = (const Test84RefRegion *)b;
+    uint64_t aLive = (uint64_t)ra->liveBytes;
+    uint64_t bLive = (uint64_t)rb->liveBytes;
+    uint64_t aScore = aLive + ((aLive >> 4) * (uint64_t)(ra->hotFreq >> 2));
+    uint64_t bScore = bLive + ((bLive >> 4) * (uint64_t)(rb->hotFreq >> 2));
+    if (aScore < bScore)
+        return -1;
+    if (aScore > bScore)
+        return 1;
+    if (ra->liveBytes < rb->liveBytes)
+        return -1;
+    if (ra->liveBytes > rb->liveBytes)
+        return 1;
+    if (ra->id < rb->id)
+        return -1;
+    if (ra->id > rb->id)
+        return 1;
+    return 0;
+}
+
+static inline HelixRef_t *test84RootElems(ArrayHeader *rootArr) {
+    return (HelixRef_t *)((uintptr_t)rootArr + sizeof(ArrayHeader));
+}
+
+NOINLINE static void test84AllocTargetsAndPromote(ArrayHeader *rootArr) {
+    HelixRef_t *roots = test84RootElems(rootArr);
+    TestNode *tHead = NULL;
+    for (uint32_t i = 0U; i < 160U; i++) {
+        TestNode *target = allocNode(841000ULL + (uint64_t)(i * 4U));
+        assert(target != NULL);
+        helixStoreRef(&target->next, tHead);
+        tHead = target;
+    }
+    helixStoreRef(&roots[7], tHead);
+}
+
+NOINLINE static void
+test84AllocateBatch2SpecialsAndWeakSlots(ArrayHeader *rootArr, void **weakSlots,
+                                         bool rootDeadWeakForOld) {
+    // 160 live TestRawPtrHolders referencing promoted Old target nodes + 480
+    // unrooted ephemeral TestRawPtrHolders (>= 512 threshold for parallel
+    // HELIX_TASK_STW_PRUNE_SPECIALS) + 29 weakSlotRegions entries (3 x 8-wide
+    // SIMD chunks + 5-slot scalar tail) in an unpinned Young region.
+    HelixRef_t *roots = test84RootElems(rootArr);
+    TestNode *targets[160];
+    TestNode *tCur = (TestNode *)helixLoadRef(&roots[7]);
+    for (uint32_t k = 160U; k > 0U; k--) {
+        assert(tCur != NULL);
+        targets[k - 1U] = tCur;
+        tCur = (TestNode *)helixLoadRef(&tCur->next);
+    }
+    assert(tCur == NULL);
+
+    TestNode *head = NULL;
+    const size_t rawBoxSize =
+        Helix_AlignUp(sizeof(TestRawPtrHolder), HELIX_ALLOC_ALIGNMENT);
+    for (uint32_t i = 0U; i < 640U; i++) {
+        TestRawPtrHolder *h = (TestRawPtrHolder *)HelixHeap_AllocRawPtrBox(
+            &helixHeap, rawPtrHolderRtti, rawBoxSize);
+        assert(h != NULL);
+        h->tag = 840000ULL + i;
+        if ((i & 3U) == 0U) {
+            TestNode *target = targets[i >> 2];
+            h->rawPtr = (void *)((uintptr_t)target + sizeof(ObjectHeader));
+            scalanative_GC_helix_register_raw_ptr_owner(h);
+            TestNode *link = allocNode(842000ULL + i);
+            assert(link != NULL);
+            helixStoreRef(&link->next, head);
+            helixStoreRef(&link->aux, h);
+            head = link;
+        } else {
+            h->rawPtr = NULL;
+            scalanative_GC_helix_register_raw_ptr_owner(h);
+        }
+    }
+    helixStoreRef(&roots[0], head);
+
+    TestNode *deadChain = NULL;
+    for (size_t s = 0U; s < 29U; s++) {
+        if ((s % 5U) == 0U) {
+            weakSlots[s] = NULL;
+        } else if ((s % 5U) == 1U) {
+            // Non-heap sentinel address: must be left untouched by SIMD filter.
+            weakSlots[s] = (void *)(uintptr_t)(0x12340ULL + s * 16ULL);
+        } else if ((s % 5U) == 2U) {
+            TestNode *liveW = allocNode(843000ULL + (uint64_t)s);
+            assert(liveW != NULL);
+            helixStoreRef(&roots[1U + (s / 5U)], liveW);
+            weakSlots[s] = (void *)liveW;
+        } else {
+            TestNode *deadW = allocNode(844000ULL + (uint64_t)s);
+            assert(deadW != NULL);
+            weakSlots[s] = (void *)deadW;
+            if (rootDeadWeakForOld) {
+                helixStoreRef(&deadW->next, deadChain);
+                deadChain = deadW;
+            }
+        }
+    }
+    helixStoreRef(&roots[8], deadChain);
+}
+
+NOINLINE static void test84AllocEphemeralSpecials(uint32_t count) {
+    const size_t rawBoxSize =
+        Helix_AlignUp(sizeof(TestRawPtrHolder), HELIX_ALLOC_ALIGNMENT);
+    for (uint32_t i = 0U; i < count; i++) {
+        TestRawPtrHolder *ephem = (TestRawPtrHolder *)HelixHeap_AllocRawPtrBox(
+            &helixHeap, rawPtrHolderRtti, rawBoxSize);
+        assert(ephem != NULL);
+        ephem->rawPtr = NULL;
+        ephem->tag = 849000ULL + i;
+        scalanative_GC_helix_register_raw_ptr_owner(ephem);
+    }
+}
+
+NOINLINE static void test84VerifyWeakSlots(void **weakSlots) {
+    for (size_t s = 0U; s < 29U; s++) {
+        if ((s % 5U) == 0U) {
+            assert(weakSlots[s] == NULL);
+        } else if ((s % 5U) == 1U) {
+            assert(weakSlots[s] == (void *)(uintptr_t)(0x12340ULL + s * 16ULL));
+        } else if ((s % 5U) == 2U) {
+            TestNode *w = (TestNode *)weakSlots[s];
+            assert(w != NULL);
+            verifyNode(w, 843000ULL + (uint64_t)s);
+        } else {
+            assert(weakSlots[s] == NULL);
+        }
+    }
+}
+
+NOINLINE static void test84VerifyLiveHolders(ArrayHeader *rootArr) {
+    HelixRef_t *roots = test84RootElems(rootArr);
+    uint32_t count = 0U;
+    TestNode *cur = (TestNode *)helixLoadRef(&roots[0]);
+    while (cur != NULL) {
+        TestRawPtrHolder *h = (TestRawPtrHolder *)helixLoadRef(&cur->aux);
+        assert(h != NULL);
+        assert(h->rawPtr != NULL);
+        TestNode *target =
+            (TestNode *)((uintptr_t)h->rawPtr - sizeof(ObjectHeader));
+        uint64_t idx = h->tag - 840000ULL;
+        verifyNode(target, 841000ULL + idx);
+        verifyNode(cur, 842000ULL + idx);
+        cur = (TestNode *)helixLoadRef(&cur->next);
+        count++;
+    }
+    assert(count == 160U);
+}
+
+NOINLINE void
+test_live_bytes_cache_lsd_grouping_and_parallel_special_prune(void) {
+    printf("[Test 84] HelixLiveBytesCache Collision/Lazy-Init, 256-Radix LSD "
+           "Grouping Isomorphism & Parallel STW Special Prune + SIMD "
+           "WeakSlots...\n");
+
+    // 1. Direct HelixLiveBytesCache verification across 160 regions (guaranteed
+    //    multi-way direct-mapped hash collisions on both 64-slot LP64 and
+    //    8-slot ILP32/NO_MMU builds) with poisoned uninitialized slot memory.
+    {
+        enum { kMockRegs = 160 };
+        size_t regBytes =
+            ((size_t)kMockRegs * sizeof(HelixRegion) + 63U) & ~(size_t)63U;
+        HelixRegion *mockRegs = (HelixRegion *)aligned_alloc(64U, regBytes);
+        assert(mockRegs != NULL);
+        memset(mockRegs, 0, regBytes);
+        for (uint32_t i = 0U; i < kMockRegs; i++) {
+            mockRegs[i].id = i;
+            atomic_init(&mockRegs[i].liveBytes, (size_t)0U);
+        }
+        HelixHeap *mockHeap = helixTestAllocZeroedHeap();
+        mockHeap->regions = mockRegs;
+
+        size_t expected[kMockRegs];
+        memset(expected, 0, sizeof(expected));
+
+        HelixLiveBytesCache cache;
+        memset(&cache, 0xA5, sizeof(cache));
+        HelixLiveBytesCache_Init(&cache);
+        assert(cache.dirtyMask == 0ULL);
+
+        for (uint32_t step = 0U; step < 512U; step++) {
+            uint32_t rIdx = (step * 37U + (step >> 3)) % kMockRegs;
+            size_t sz = ((size_t)((step % 23U) + 1U)) * 16U;
+            HelixLiveBytesCache_Add(mockHeap, &cache, rIdx, sz);
+            expected[rIdx] += sz;
+        }
+        // Zero-byte no-op & NULL-cache direct atomic fallback.
+        HelixLiveBytesCache_Add(mockHeap, &cache, 7U, 0U);
+        HelixLiveBytesCache_Add(mockHeap, NULL, 13U, 128U);
+        expected[13U] += 128U;
+#if UINTPTR_MAX == UINT64_MAX
+        // Exercise 32-bit slot accumulator overflow flush (`cur + sz < cur`)
+        // and `> UINT32_MAX` oversized direct flush on 64-bit targets.
+        HelixLiveBytesCache_Add(mockHeap, &cache, 19U, 0x90000000ULL);
+        HelixLiveBytesCache_Add(mockHeap, &cache, 19U, 0x90000000ULL);
+        expected[19U] += 0x120000000ULL;
+        HelixLiveBytesCache_Add(mockHeap, &cache, 29U, 0x100000010ULL);
+        expected[29U] += 0x100000010ULL;
+#endif
+        HelixLiveBytesCache_Flush(mockHeap, &cache);
+        assert(cache.dirtyMask == 0ULL);
+        for (uint32_t i = 0U; i < kMockRegs; i++) {
+            assert(atomic_load_explicit(&mockRegs[i].liveBytes,
+                                        memory_order_relaxed) == expected[i]);
+        }
+        free(mockHeap);
+        free(mockRegs);
+    }
+
+    // 2. 256-radix LSD + SIMD byte-skipping `HelixGrouping_ConstructGroups`
+    //    (`N = 136 > 64`) 100% element-by-element total-order equivalence with
+    //    `qsort(..., test84CompareRefRegions)` across score-collision pairs
+    //    `(live=17, tier=0)` vs `(live=16, tier=1)` and `live < 16` zero-shift
+    //    tiers.
+    {
+        enum { kTotalRegs = 136, kEligibleOld = 130 };
+        const size_t regSize = (size_t)256U << 10;
+        size_t regBytes =
+            ((size_t)kTotalRegs * sizeof(HelixRegion) + 63U) & ~(size_t)63U;
+        HelixRegion *regs = (HelixRegion *)aligned_alloc(64U, regBytes);
+        assert(regs != NULL);
+        memset(regs, 0, regBytes);
+
+        HelixFreqSketch sketch;
+        HelixFreqSketch_Init(&sketch, 4096U);
+
+        Test84RefRegion refList[kEligibleOld];
+        for (uint32_t i = 0U; i < kTotalRegs; i++) {
+            regs[i].id = i;
+            regs[i].humongousSpan = 1U;
+            atomic_init(&regs[i].groupId, (int8_t)-1);
+            atomic_init(&regs[i].regionFlags, HELIX_REGION_FLAG_NONE);
+            atomic_init(&regs[i].permanentPinCount, 0U);
+            atomic_init(&regs[i].cyclePinned, HELIX_CYCLE_PIN_NONE);
+            uintptr_t base = (uintptr_t)0x10000000ULL + (uintptr_t)i * regSize;
+            atomic_init(&regs[i].tams, base);
+            atomic_init(&regs[i].top, base);
+
+            if (i >= kEligibleOld) {
+                atomic_init(&regs[i].state, (int)HELIX_REGION_FREE);
+                atomic_init(&regs[i].liveBytes, 0U);
+                continue;
+            }
+
+            atomic_init(&regs[i].state, (int)HELIX_REGION_OLD);
+            // Keep total sketch increments strictly below `MAX_SAMPLE_SIZE`
+            // (768) by assigning hot tiers to every 3rd region + explicit
+            // boundary IDs, then snapshot frozen `Frequency` after all
+            // increments complete.
+            uint32_t targetTier = ((i % 3U) == 0U) ? (((i / 3U) & 3U)) : 0U;
+            size_t live = 16U + (size_t)(((i * 97U + 31U) % 180U) * 1024U);
+
+            // Inject exact score-collision & sub-16B boundary cases:
+            if (i == 5U) {
+                live = 17U;
+                targetTier = 0U; // score = 17, live = 17
+            } else if (i == 10U) {
+                live = 16U;
+                targetTier = 1U; // score = 17, live = 16 (< id 5 despite id>5!)
+            } else if (i == 15U) {
+                live = 16U;
+                targetTier = 1U; // score = 17, live = 16
+            } else if (i == 20U) {
+                live = 17U;
+                targetTier = 0U; // score = 17, live = 17
+            } else if (i >= 25U && i <= 32U) {
+                // `live < 16` => `live >> 4 == 0`: score == live regardless of
+                // tier, so ties MUST break purely by ascending `id`, never by
+                // inverted tier!
+                live = (i <= 28U) ? 15U : 7U;
+                targetTier = 3U - ((i - 25U) & 3U);
+            }
+
+            uint32_t targetIncrements = targetTier * 4U;
+            for (uint32_t inc = 0U; inc < targetIncrements; inc++) {
+                HelixFreqSketch_Increment(&sketch, i);
+            }
+            atomic_init(&regs[i].liveBytes, live);
+            refList[i].id = i;
+            refList[i].hotFreq = 0U;
+            refList[i].liveBytes = live;
+        }
+        assert(HelixFreqSketch_HalveCount(&sketch) == 0ULL);
+        for (uint32_t i = 0U; i < kEligibleOld; i++) {
+            refList[i].hotFreq = (uint8_t)HelixFreqSketch_Frequency(&sketch, i);
+        }
+        assert((refList[5].hotFreq >> 2) == 0U);
+        assert((refList[10].hotFreq >> 2) == 1U);
+
+        qsort(refList, kEligibleOld, sizeof(refList[0]),
+              test84CompareRefRegions);
+
+        HelixGroupingInput gIn = {
+            .regions = regs,
+            .regionCount = kTotalRegs,
+            .regionSize = regSize,
+            .freeRegionCount = 128U, // Enough budget to select all 130 regions
+            .promotionRateBytesPerSec = 0.0,
+            .estimatedGcTimeSec = 0.0,
+            .liveThreshold = 0.95,
+            .youngRatio = 0.0,
+            .maxGroups = HELIX_MAX_GROUPS,
+            .activeCopyRegionIds = NULL,
+            .activeCopyRegionCount = 0U,
+            .hotMutationSketch = &sketch,
+        };
+        HelixGroupPlan plan;
+        HelixGroupPlan_Init(&plan);
+        HelixGrouping_ConstructGroups(&gIn, &plan);
+        assert(plan.totalSelectedRegions == kEligibleOld);
+
+        uint32_t flatIdx = 0U;
+        uint32_t posId5 = UINT32_MAX;
+        uint32_t posId10 = UINT32_MAX;
+        for (uint32_t g = 0U; g < plan.groupCount; g++) {
+            const HelixGroup *grp = &plan.groups[g];
+            for (uint32_t k = 0U; k < grp->count; k++) {
+                uint32_t gotId = grp->regionIds[k];
+                assert(flatIdx < kEligibleOld);
+                assert(gotId == refList[flatIdx].id);
+                if (gotId == 5U)
+                    posId5 = flatIdx;
+                if (gotId == 10U)
+                    posId10 = flatIdx;
+                flatIdx++;
+            }
+        }
+        assert(flatIdx == kEligibleOld);
+        assert(posId10 < posId5);
+
+        HelixGroupPlan_Destroy(&plan);
+        free(regs);
+    }
+
+    // 3. End-to-end parallel lock-free STW `HELIX_TASK_STW_PRUNE_SPECIALS`
+    //    (640 entries >= 512) + 8-wide SIMD `weakSlotRegions` (29 slots) across
+    //    Young GC and Old Mark/Evac under HelixVerify.
+    HelixHeap_EnsureWorkersForTask(&helixHeap, false);
+    const size_t rootArrSize = Helix_AlignUp(
+        sizeof(ArrayHeader) + 9U * sizeof(HelixRef_t), HELIX_ALLOC_ALIGNMENT);
+    ArrayHeader *t84RootArr = (ArrayHeader *)HelixHeap_AllocImmortal(
+        &helixHeap, objArrayRtti, rootArrSize);
+    assert(t84RootArr != NULL);
+    t84RootArr->length = 9;
+    t84RootArr->stride = (int32_t)sizeof(HelixRef_t);
+
+    static _Atomic(uintptr_t) t84RootContainerSlot;
+    atomic_store_explicit(&t84RootContainerSlot, (uintptr_t)t84RootArr,
+                          memory_order_release);
+    scalanative_GC_add_roots(&t84RootContainerSlot, &t84RootContainerSlot + 1);
+
+    void **t84WeakSlots = (void **)calloc(29U, sizeof(void *));
+    assert(t84WeakSlots != NULL);
+    assert(scalanative_GC_weak_slots_register(t84WeakSlots, 29U));
+
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_relaxed);
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+
+    // Promote the 160 interior-pointer target nodes into Old first so raw-ptr
+    // scanning never cycle-pins the fresh Young region holding dead WeakSlots.
+    // Note: if a residual coordinator register happens to cycle-pin the age-1
+    // Survivor region on the 2nd Young GC, Helix promotes it in-place to OLD
+    // and returns false (`csetCount == 0`, `youngRegionCount == 0`), which
+    // satisfies the exact same promotion postcondition.
+    test84AllocTargetsAndPromote(t84RootArr);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.youngRegionCount,
+                                memory_order_acquire) == 0U);
+    test84AllocateBatch2SpecialsAndWeakSlots(t84RootArr, t84WeakSlots, false);
+    helixStoreRef(&test84RootElems(t84RootArr)[7], NULL);
+    scrubStackFrame();
+
+    // Young GC #1: evacuates 160 live holders + 6 live weak-slot targets,
+    // prunes 480 dead holders in parallel via HELIX_TASK_STW_PRUNE_SPECIALS,
+    // and clears all 11 dead Young weak-slot targets via 8-wide SIMD.
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    test84VerifyWeakSlots(t84WeakSlots);
+
+    // Promote a fresh set of 29 weak-slot targets + 160 holders to Old, drop
+    // roots to the 11 dead Old weak-slot targets, add 420 ephemeral specials
+    // (>= 580 total >= 512), and run a full Old Mark + Group Evac cycle to
+    // exercise Final-Mark STW parallel `HELIX_TASK_STW_PRUNE_SPECIALS` and
+    // Old 8-wide SIMD `helix_processOldWeakSlotsAndSpecialsSTW`.
+    test84AllocTargetsAndPromote(t84RootArr);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.youngRegionCount,
+                                memory_order_acquire) == 0U);
+    test84AllocateBatch2SpecialsAndWeakSlots(t84RootArr, t84WeakSlots, true);
+    helixStoreRef(&test84RootElems(t84RootArr)[7], NULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.youngRegionCount,
+                                memory_order_acquire) == 0U);
+    helixStoreRef(&test84RootElems(t84RootArr)[8], NULL);
+    test84AllocEphemeralSpecials(420U);
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+
+    test84VerifyWeakSlots(t84WeakSlots);
+    test84VerifyLiveHolders(t84RootArr);
+
+    for (size_t i = 0U; i < 9U; i++) {
+        helixStoreRef(&test84RootElems(t84RootArr)[i], NULL);
+    }
+    memset(t84WeakSlots, 0, 29U * sizeof(void *));
+    scalanative_GC_weak_slots_unregister(t84WeakSlots);
+    free(t84WeakSlots);
+    atomic_store_explicit(&t84RootContainerSlot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t84RootContainerSlot,
+                                &t84RootContainerSlot + 1);
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixCollector_CollectOld(&helixHeap, true);
+    atomic_store_explicit(&helixHeap.verifyEnabled, prevVerify,
+                          memory_order_release);
+
+    printf("  [Test 84] PASS (HelixLiveBytesCache 160-region collisions, "
+           "130-region 256-radix LSD == qsort, parallel STW 640-special prune "
+           "& 29-slot Young+Old SIMD WeakSlots OK)\n");
 }

@@ -181,6 +181,19 @@ void quiesceBgGcEnd(void);
 void dirtyAndDiscardLifecycles(void);
 void verifyStartupLazyInvariantsImmediatelyAfterInit(void);
 
+static inline void *helixTestAlignedCalloc(size_t align, size_t bytes) {
+    const size_t rounded = ((bytes + align - 1U) / align) * align;
+    void *p = aligned_alloc(align, rounded);
+    assert(p != NULL);
+    memset(p, 0, bytes);
+    return p;
+}
+
+static inline HelixHeap *helixTestAllocZeroedHeap(void) {
+    return (HelixHeap *)helixTestAlignedCalloc(_Alignof(HelixHeap),
+                                               sizeof(HelixHeap));
+}
+
 // Raw (barrier-free) compressed/wide field slot helpers for STW/setup checks.
 static inline void *helixRawLoadField(const void *slot) {
     return (void *)HelixSlot_Load((void *)slot, false, memory_order_acquire);
@@ -412,5 +425,6 @@ void test_wave_k4_prefetch_pause_info_and_unified_yield(void);
 void test_wave_d2_hprof_dump_and_pin_forensics(void);
 void test_wave_d3_lazy_metadata_publish_race(void);
 void test_stream_ttsp_admit_and_zero_cset_guards(void);
+void test_live_bytes_cache_lsd_grouping_and_parallel_special_prune(void);
 
 #endif // HELIX_TEST_COMMON_H
