@@ -578,6 +578,16 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
 }
 
 static NOINLINE void helixYieldSlow(uintptr_t callerSite) {
+    // Never enter `Synchronizer_yield`, SATB self-flush, or stress hooks from
+    // an unattached or `Unmanaged` thread: a thread already at a safepoint
+    // must preserve its `Unmanaged` state and `stackTop` without racing STW
+    // stack scanning `[self->stackTop, stackBottom)`.
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return;
+    }
     // Revalidate authoritative state inside the cold slow path rather than
     // acting on the stale fast-path snapshot from `scalanative_GC_yield`.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
@@ -589,7 +599,7 @@ static NOINLINE void helixYieldSlow(uintptr_t callerSite) {
     uint32_t actionsNow = atomic_load_explicit(
         &HelixSynchronizer_safepointAction, memory_order_acquire);
     if ((actionsNow & HELIX_SP_ACTION_SATB) != 0U) {
-        HelixBarrier_PollSatbHandshake(&helixHeap, currentMutatorThread);
+        HelixBarrier_PollSatbHandshake(&helixHeap, self);
     }
     if (UNLIKELY((actionsNow & HELIX_SP_ACTION_STRESS) != 0U)) {
         HELIX_STRESS_SAFEPOINT(&helixHeap, callerSite);
