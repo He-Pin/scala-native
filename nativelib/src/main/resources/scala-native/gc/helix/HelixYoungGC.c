@@ -2469,7 +2469,31 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
                 continue;
             }
             atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
-                                  HELIX_CSET_YOUNG, memory_order_release);
+                                  HELIX_CSET_YOUNG, memory_order_seq_cst);
+            if (UNLIKELY(atomic_load_explicit(&r->transientPinCount,
+                                              memory_order_seq_cst) > 0U)) {
+                atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[i],
+                                      HELIX_CSET_NONE, memory_order_release);
+                uintptr_t base =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                size_t startCard = HelixHeap_CardIndex(heap, base);
+                size_t usedCards =
+                    (usedBytes + HELIX_CARD_SIZE - 1U) >> HELIX_CARD_SHIFT;
+                if (usedCards > 0U) {
+                    memset(&heap->cardTable[startCard],
+                           oldActive ? HELIX_CARD_YOUNG_ONLY : HELIX_CARD_DIRTY,
+                           usedCards);
+                }
+                pinnedYoungCount++;
+                if (st == HELIX_REGION_YOUNG) {
+                    atomic_store_explicit(&r->state,
+                                          HELIX_REGION_YOUNG_SURVIVOR,
+                                          memory_order_release);
+                }
+                HelixRegion_SetCyclePinMask(r, HELIX_CYCLE_PIN_YOUNG);
+                remainingPinnedYoung++;
+                continue;
+            }
             if (st == HELIX_REGION_YOUNG_SURVIVOR &&
                 atomic_load_explicit(&r->age, memory_order_relaxed) >= 1U) {
                 csetSurvInputBytes += usedBytes;
@@ -2569,6 +2593,9 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     HelixRoots_RelocatePreciseRootSlotsSTW(heap, &preciseYoungRoots, false);
     HelixPreciseRootList_Destroy(&preciseYoungRoots);
 #endif
+    // Movable `StableRef[T]` roots: evacuate any Young CSet target directly to
+    // To-Space and seed `youngWorkQueue` with zero region pinning.
+    HelixStableRef_EvacuateCSetRootsSTW(heap, HELIX_CSET_YOUNG);
     atomic_fetch_or_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
         HELIX_EVAC_ACTIVE_YOUNG, memory_order_release);
@@ -2674,7 +2701,8 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     helix_processYoungWeakSlotsSTW(heap);
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_YOUNG, true,
                                           HELIX_CYCLE_PIN_YOUNG);
-
+    HelixStableRef_UpdateForwardedSTW(heap, HELIX_CSET_YOUNG,
+                                      HELIX_CYCLE_PIN_YOUNG);
     uint64_t fyT3 = dbgTiming ? Time_current_nanos() : 0ULL;
 
     if (coRunningOldMark) {

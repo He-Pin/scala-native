@@ -684,6 +684,7 @@ static void initRegionDescriptor(HelixHeap *heap, uint32_t i) {
     atomic_init(&r->tams, base);
     atomic_init(&r->liveBytes, 0);
     atomic_init(&r->permanentPinCount, 0);
+    atomic_init(&r->transientPinCount, 0U);
     atomic_init(&r->cyclePinned, 0);
     atomic_init(&r->age, 0);
     atomic_init(&r->groupId, -1);
@@ -709,6 +710,7 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
     }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     atomic_store_explicit(&r->age, 0, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
@@ -1581,6 +1583,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->assistSliceCount, 0ULL);
 
     // Reserve 1 emergency region for recoverable OutOfMemoryError throwing.
+    HelixStableRef_Init(&heap->stableRefs);
     HelixVerify_InitFromEnv(heap);
     HelixMemoryControl_InitFromEnv(heap);
     HelixHeap_RefillEmergencyReserve(heap);
@@ -1808,6 +1811,7 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
         rootNode = next;
     }
     heap->customRoots.head = NULL;
+    HelixStableRef_Shutdown(&heap->stableRefs);
     free(heap->freeHotBitmap);
     free(heap->freeColdBitmap);
     free(heap->scannableRegionBitmap);
@@ -2355,6 +2359,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             atomic_store_explicit(&r->tams, rBase, memory_order_relaxed);
             atomic_store_explicit(&r->liveBytes, 0U, memory_order_relaxed);
             atomic_store_explicit(&r->permanentPinCount, 0U,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&r->transientPinCount, 0U,
                                   memory_order_relaxed);
             atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
             HelixRegion_ClearFlag(r, HELIX_REGION_FLAG_LEAF |
@@ -2952,6 +2958,7 @@ helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
     }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     atomic_store_explicit(&r->age, age, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
@@ -3272,6 +3279,7 @@ activate_region_locked:;
     }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     atomic_store_explicit(&r->age, age, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
@@ -3661,6 +3669,8 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
                 atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
                 atomic_store_explicit(&r->permanentPinCount, 0,
                                       memory_order_relaxed);
+                atomic_store_explicit(&r->transientPinCount, 0U,
+                                      memory_order_relaxed);
                 atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
                 atomic_store_explicit(&r->age, 0, memory_order_relaxed);
                 atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
@@ -3853,6 +3863,8 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
                 atomic_store_explicit(&r->tams, base, memory_order_relaxed);
                 atomic_store_explicit(&r->liveBytes, 0U, memory_order_relaxed);
                 atomic_store_explicit(&r->permanentPinCount, 0U,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&r->transientPinCount, 0U,
                                       memory_order_relaxed);
                 atomic_store_explicit(&r->cyclePinned, 0U,
                                       memory_order_relaxed);
@@ -4316,6 +4328,7 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     atomic_store_explicit(&r->age, 0, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
@@ -4388,6 +4401,7 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
         }
         atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
         atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
         atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
         atomic_store_explicit(&r->age, 0, memory_order_relaxed);
         atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
@@ -4474,6 +4488,7 @@ void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
         }
         atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
         atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
         atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
         atomic_store_explicit(&r->age, 0, memory_order_relaxed);
         atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);

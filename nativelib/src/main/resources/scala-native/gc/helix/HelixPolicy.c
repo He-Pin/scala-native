@@ -1195,6 +1195,7 @@ uint32_t HelixPolicy_ConstructGroupsFlat(
         atomic_init(&r->tams, 0U);
         atomic_init(&r->top, 0U);
         atomic_init(&r->permanentPinCount, oldPinned[k] != 0U ? 1U : 0U);
+        atomic_init(&r->transientPinCount, 0U);
         atomic_init(&r->cyclePinned, 0U);
     }
 

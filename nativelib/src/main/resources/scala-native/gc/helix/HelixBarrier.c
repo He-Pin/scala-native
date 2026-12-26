@@ -758,6 +758,109 @@ HELIX_BARRIER_SLOW_PATH NOINLINE void scalanative_GC_helix_pin(void *obj) {
     }
 }
 
+// Standard C ABI (called directly via @extern from Scala `GC.pinScoped` /
+// `GC.unpinScoped`): must NOT use `HELIX_BARRIER_SLOW_PATH` (`preserve_most`).
+NOINLINE void *scalanative_GC_pin_scoped(void *obj) {
+    HelixHeap *heap = &helixHeap;
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
+        return obj;
+    }
+
+    void *cur = obj;
+    for (;;) {
+        Object *base = HelixHeap_FindObjectContaining(heap, (uintptr_t)cur);
+        if (base == NULL) {
+            return cur;
+        }
+        size_t interiorOff = (size_t)((uintptr_t)cur - (uintptr_t)base);
+        uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)base);
+        if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
+            return cur;
+        }
+
+        // 1. If `base` resides in an active CSet, evacuate it cleanly into
+        //    To-Space FIRST so we never lock a From-Space CSet region when
+        //    evacuation can succeed.
+        uint8_t csetBefore = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_acquire);
+        if (UNLIKELY(csetBefore != HELIX_CSET_NONE)) {
+            Object *evac = (Object *)scalanative_GC_helix_load_barrier_wide(
+                (void *)base, NULL);
+            if (evac != base) {
+                cur = (void *)((uint8_t *)evac + interiorOff);
+                continue;
+            }
+        }
+
+        // 2. Dekker seq_cst publish: increment `transientPinCount` BEFORE
+        //    re-checking `csetTable[rIdx]` (`seq_cst`), pairing with Init-Young
+        //    and Init-Group-g STW arming `csetTable[i] = CSET (seq_cst)` ->
+        //    loading `transientPinCount (seq_cst)`.
+        HelixRegion *r = &heap->regions[rIdx];
+        HelixRegion_AddTransientPin(r);
+        uint8_t csetAfter = atomic_load_explicit(
+            (_Atomic(uint8_t) *)&heap->csetTable[rIdx], memory_order_seq_cst);
+        if (LIKELY(csetAfter == HELIX_CSET_NONE)) {
+            return (void *)((uint8_t *)base + interiorOff);
+        }
+
+        // 3. `rIdx` is armed in an active CSet: check whether `base` was
+        //    forwarded concurrently.
+        uintptr_t hdr = HelixObject_LoadHeaderAcquire(base);
+        if (HelixObject_IsForwardedWord(hdr)) {
+            HelixRegion_ReleaseTransientPin(r);
+            Object *fwd =
+                HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(hdr));
+            cur = (void *)((uint8_t *)fwd + interiorOff);
+            continue;
+        }
+
+        // 4. If `csetBefore` was NONE, we raced with STW arming CSet: release
+        //    our transient pin and retry Step 1 to evacuate cleanly to
+        //    To-Space.
+        if (csetBefore == HELIX_CSET_NONE) {
+            HelixRegion_ReleaseTransientPin(r);
+            continue;
+        }
+
+        // 5. `csetBefore != NONE`, Step 1 LVB already returned `base` unchanged
+        //    (meaning evacAbort quiesced, or `base` is intrinsic/permanently
+        //    pinned), and `base` is not forwarded: keeping `transientPinCount`
+        //    on `r` guarantees `base` cannot move or be reclaimed until
+        //    `scalanative_GC_unpin_scoped`.
+        return (void *)((uint8_t *)base + interiorOff);
+    }
+}
+
+NOINLINE void scalanative_GC_unpin_scoped(void *pinnedObj) {
+    HelixHeap *heap = &helixHeap;
+    if (pinnedObj == NULL || !HelixHeap_ContainsPtr(heap, pinnedObj)) {
+        return;
+    }
+    uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)pinnedObj);
+    if (UNLIKELY(rIdx >= HelixHeap_CommittedRegions(heap))) {
+        return;
+    }
+    HelixRegion *r = &heap->regions[rIdx];
+    HelixRegionState st =
+        (HelixRegionState)atomic_load_explicit(&r->state, memory_order_acquire);
+    if (UNLIKELY(st == HELIX_REGION_HUMONGOUS_CONT ||
+                 HelixRegion_IsSuperCont(r))) {
+        Object *base =
+            HelixHeap_FindObjectContaining(heap, (uintptr_t)pinnedObj);
+        if (base != NULL && HelixHeap_ContainsPtr(heap, base)) {
+            rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)base);
+            if (rIdx >= HelixHeap_CommittedRegions(heap)) {
+                return;
+            }
+            r = &heap->regions[rIdx];
+        }
+    }
+    bool released = HelixRegion_ReleaseTransientPin(r);
+    assert(released);
+    (void)released;
+}
+
 // =============================================================================
 // Barrier-aware Reference Array Copy & Object Clone
 // =============================================================================

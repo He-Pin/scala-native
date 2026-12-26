@@ -428,5 +428,6 @@ void test_stream_ttsp_admit_and_zero_cset_guards(void);
 void test_live_bytes_cache_lsd_grouping_and_parallel_special_prune(void);
 void test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim(void);
 void test_async_signal_safe_crash_stack_walker(void);
+void test_scoped_pin_and_movable_stable_ref(void);
 
 #endif // HELIX_TEST_COMMON_H

@@ -3140,6 +3140,7 @@ NO_SANITIZE void HelixRoots_ScanExactRootsSTW(HelixHeap *heap,
     }
     mutex_unlock(&roots->lock);
     GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &ctx);
+    HelixStableRef_VisitRootsSTW(heap, onRoot, userCtx);
 }
 
 void HelixRoots_PrimeStackGuardCache(void) {

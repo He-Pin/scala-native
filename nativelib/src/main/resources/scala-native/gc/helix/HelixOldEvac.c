@@ -1658,7 +1658,8 @@ void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
                     base) {
                     continue;
                 }
-                if (!HelixCollector_IsObjectLiveAfterOldMark(heap,
+                if (!HelixRegion_HasTransientPin(r) &&
+                    !HelixCollector_IsObjectLiveAfterOldMark(heap,
                                                              (Object *)base)) {
                     uint32_t span = r->humongousSpan ? r->humongousSpan : 1U;
                     uint32_t pos = atomic_fetch_add_explicit(
@@ -2057,6 +2058,7 @@ bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
     HelixRoots_ScanOldMarkRootsSTW(
         heap, /*pinRegions=*/false,
         /*scanSpecials=*/true, HELIX_ROOT_FILTER_OLD_MARK_DEFER_YOUNG, false);
+    HelixStableRef_MarkRootsSTW(heap);
 
     atomic_store_explicit(&heap->oldGcActive, true, memory_order_release);
     atomic_store_explicit(&heap->oldMarkingActive, true, memory_order_release);
@@ -2834,10 +2836,27 @@ final_mark_in_stw:;
                         continue;
                     }
                 }
+                bool hitTransientPin = false;
                 for (uint32_t k = 0U; k < span; k++) {
                     atomic_store_explicit(
                         (_Atomic(uint8_t) *)&heap->csetTable[rIdx + k],
-                        HELIX_CSET_OLD, memory_order_release);
+                        HELIX_CSET_OLD, memory_order_seq_cst);
+                }
+                for (uint32_t k = 0U; k < span; k++) {
+                    if (UNLIKELY(atomic_load_explicit(
+                                     &heap->regions[rIdx + k].transientPinCount,
+                                     memory_order_seq_cst) > 0U)) {
+                        hitTransientPin = true;
+                        break;
+                    }
+                }
+                if (UNLIKELY(hitTransientPin)) {
+                    for (uint32_t k = 0U; k < span; k++) {
+                        atomic_store_explicit(
+                            (_Atomic(uint8_t) *)&heap->csetTable[rIdx + k],
+                            HELIX_CSET_NONE, memory_order_release);
+                    }
+                    continue;
                 }
                 if (span > 1U) {
                     if (isLeafUnit) {
@@ -2921,6 +2940,11 @@ final_mark_in_stw:;
                                                    true);
             HelixPreciseRootList_Destroy(&preciseOldRoots);
 #endif
+            // Movable `StableRef[T]` roots: evacuate any Old Group-g CSet
+            // target directly into To-Space (marking `oldGroupCardSnapshot` so
+            // Phase 4.3 updates outgoing Group-g slots) with zero region
+            // pinning.
+            HelixStableRef_EvacuateCSetRootsSTW(heap, HELIX_CSET_OLD);
             atomic_fetch_or_explicit(
                 (_Atomic(uint8_t) *)&scalanative_GC_helix_evac_active,
                 HELIX_EVAC_ACTIVE_OLD, memory_order_release);
@@ -3057,6 +3081,8 @@ final_mark_in_stw:;
                                                   HELIX_CYCLE_PIN_OLD_GROUP);
             helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, true,
                                                   HELIX_CYCLE_PIN_OLD_GROUP);
+            HelixStableRef_UpdateForwardedSTW(heap, HELIX_CSET_OLD,
+                                              HELIX_CYCLE_PIN_OLD_GROUP);
             HelixVerify_CheckSTW(heap, HELIX_VERIFY_FINISH_GROUP,
                                  HELIX_CSET_OLD, HELIX_CYCLE_PIN_OLD_GROUP);
             uint64_t fgT2 = dbgFg ? Time_current_nanos() : 0ULL;

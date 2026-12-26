@@ -1309,8 +1309,7 @@ static void hprofEmitPinForensicsRoots(HelixHeap *heap, HprofWriter *w,
             st == HELIX_REGION_HUMONGOUS_CONT) {
             continue;
         }
-        if (atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) >
-            0U) {
+        if (HelixRegion_IsExplicitlyPinned(r)) {
             anyPerm = true;
         }
         if (atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) != 0U) {
@@ -1341,8 +1340,7 @@ static void hprofEmitPinForensicsRoots(HelixHeap *heap, HprofWriter *w,
             st == HELIX_REGION_HUMONGOUS_CONT) {
             continue;
         }
-        bool perm = atomic_load_explicit(&r->permanentPinCount,
-                                         memory_order_relaxed) > 0U;
+        bool perm = HelixRegion_IsExplicitlyPinned(r);
         bool cyc =
             atomic_load_explicit(&r->cyclePinned, memory_order_relaxed) != 0U;
         if (!perm && !cyc) {
@@ -1947,6 +1945,9 @@ static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink,
         mutex_unlock(&roots->lock);
         if (!w.failed) {
             GCHooks_scanDynamicRoots(HelixRoots_DynamicRootScanAdapter, &sctx);
+        }
+        if (!w.failed) {
+            HelixStableRef_VisitRootsSTW(heap, hprofOnRootObject, &gctx);
         }
     }
 

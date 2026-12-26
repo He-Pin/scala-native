@@ -472,6 +472,8 @@ register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_whe
 register_case 10 1 "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
 register_case 20 1 "HelixRegion Conservation & Zero-Orphan --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions
 register_case 20 1 "HelixRegion Conservation & Zero-Orphan --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions --32 --arch i386
+register_case 50 0 "HelixStableRef 64-Slot Bitmap & Decode --64" "cbmc_stable_ref_harness.c" "" --drop-unused-functions
+register_case 50 0 "HelixStableRef 64-Slot Bitmap & Decode --32 (i386)" "cbmc_stable_ref_harness.c" "" --drop-unused-functions --32 --arch i386
 
 if [[ "$CASE_IDX" -le 0 ]]; then
   echo "ERROR: zero CBMC cases registered (vacuous configuration)!" >&2

@@ -110,6 +110,8 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
                                         memory_order_relaxed) == 0U);
             assert(atomic_load_explicit(&m->regions[i].permanentPinCount,
                                         memory_order_relaxed) == 0U);
+            assert(atomic_load_explicit(&m->regions[i].transientPinCount,
+                                        memory_order_relaxed) == 0U);
             assert(atomic_load_explicit(&m->regions[i].cyclePinned,
                                         memory_order_relaxed) == 0U);
             assert(atomic_load_explicit(&m->regions[i].groupId,
@@ -212,6 +214,8 @@ static void resetToFreeLocked(CbmcRegionMachine *m, uint32_t rid) {
     atomic_store_explicit(&m->regions[rid].liveBytes, 0U, memory_order_relaxed);
     atomic_store_explicit(&m->regions[rid].permanentPinCount, 0U,
                           memory_order_relaxed);
+    atomic_store_explicit(&m->regions[rid].transientPinCount, 0U,
+                          memory_order_relaxed);
     atomic_store_explicit(&m->regions[rid].cyclePinned, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&m->regions[rid].groupId, (int8_t)-1,
@@ -288,6 +292,7 @@ int main(void) {
         atomic_init(&m.regions[i].top, base);
         atomic_init(&m.regions[i].liveBytes, 0U);
         atomic_init(&m.regions[i].permanentPinCount, 0U);
+        atomic_init(&m.regions[i].transientPinCount, 0U);
         atomic_init(&m.regions[i].cyclePinned, 0U);
         m.recOwner[i] = CBMC_REC_NONE;
         m.inHotMag[i] = 0U;

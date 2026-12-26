@@ -283,10 +283,8 @@ static uint32_t sweepAndRecyclePinnedRegionsSTW(HelixHeap *heap,
         }
 
         // If every object in this region died or was evacuated and no permanent
-        // pins remain, reclaim the entire region immediately.
-        if (survivingBytes == 0U &&
-            atomic_load_explicit(&r->permanentPinCount, memory_order_relaxed) ==
-                0U) {
+        // or transient pins remain, reclaim the entire region immediately.
+        if (survivingBytes == 0U && !HelixRegion_IsExplicitlyPinned(r)) {
             HelixRegion_SetCyclePinned(r, false);
             HelixHeap_FreeRegion(heap, i);
             if (outFreed != NULL) {
@@ -472,6 +470,7 @@ static void fullUpdateAllSurvivingRefsSTW(HelixHeap *heap,
     helix_updateWeakRefsAfterGroupEvacSTW(heap, fullPinMask);
     helix_updateAndPruneSpecialObjectsSTW(heap, HELIX_CSET_OLD, true,
                                           fullPinMask);
+    HelixStableRef_UpdateForwardedSTW(heap, HELIX_CSET_OLD, fullPinMask);
 }
 
 static void propagateSuperRegionPinsSTW(HelixHeap *heap, uint32_t committed) {
@@ -635,6 +634,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                                    /*scanSpecials=*/false,
                                    HELIX_ROOT_FILTER_ALL,
                                    /*useChasingThreads=*/true);
+    HelixStableRef_MarkRootsSTW(heap);
 
     HelixHeap_RunParallelTask(heap, HELIX_TASK_FULL_MARK, 1,
                               /*useChasingThreads=*/true);
@@ -680,7 +680,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
             if (atomic_load_explicit(&r->top, memory_order_acquire) <= base) {
                 continue;
             }
-            if (!HelixBitmap_Test(&heap->liveBitmap,
+            if (!HelixRegion_HasTransientPin(r) &&
+                !HelixBitmap_Test(&heap->liveBitmap,
                                   HelixHeap_GranuleIndex(heap, base))) {
                 HelixHeap_FreeHumongous(heap, i);
                 reclaimed++;
@@ -1028,7 +1029,8 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 &r->state, memory_order_relaxed);
             if ((st == HELIX_REGION_YOUNG ||
                  st == HELIX_REGION_YOUNG_SURVIVOR || st == HELIX_REGION_OLD) &&
-                !HelixRegion_IsSuperRegion(r) && HelixRegion_IsPinned(r) &&
+                !HelixRegion_IsSuperRegion(r) &&
+                !HelixRegion_HasTransientPin(r) && HelixRegion_IsPinned(r) &&
                 atomic_load_explicit(&r->liveBytes, memory_order_relaxed) >
                     0U) {
                 hasPinnedSparse = true;
@@ -1050,7 +1052,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 if ((st != HELIX_REGION_YOUNG &&
                      st != HELIX_REGION_YOUNG_SURVIVOR &&
                      st != HELIX_REGION_OLD) ||
-                    HelixRegion_IsSuperRegion(r) || !HelixRegion_IsPinned(r)) {
+                    HelixRegion_IsSuperRegion(r) ||
+                    HelixRegion_HasTransientPin(r) ||
+                    !HelixRegion_IsPinned(r)) {
                     continue;
                 }
                 size_t live =
@@ -1221,8 +1225,7 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
                 if (atomic_load_explicit(&r->cyclePinned,
                                          memory_order_relaxed) != 0)
                     dbgPinCyc++;
-                if (atomic_load_explicit(&r->permanentPinCount,
-                                         memory_order_relaxed) > 0)
+                if (HelixRegion_IsExplicitlyPinned(r))
                     dbgPinPerm++;
                 dbgLiveBytes +=
                     atomic_load_explicit(&r->liveBytes, memory_order_relaxed);

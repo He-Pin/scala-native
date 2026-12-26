@@ -1301,6 +1301,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                                             memory_order_relaxed) != 0U ||
                        atomic_load_explicit(&r->permanentPinCount,
                                             memory_order_relaxed) != 0U ||
+                       atomic_load_explicit(&r->transientPinCount,
+                                            memory_order_relaxed) != 0U ||
                        atomic_load_explicit(&r->cyclePinned,
                                             memory_order_relaxed) != 0U ||
                        atomic_load_explicit(&r->groupId,
@@ -2102,6 +2104,104 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                                 weakErrA, weakErrB);
     }
 
+    // 3b. Bitmap-segmented movable `StableRef[T]` registry integrity.
+    const char *srErr = NULL;
+    uintptr_t srErrA = 0U;
+    uintptr_t srErrB = 0U;
+    for (HelixStableRefBlock *blk =
+             atomic_load_explicit(&heap->stableRefs.head, memory_order_acquire);
+         blk != NULL && srErr == NULL;
+         blk = atomic_load_explicit(&blk->next, memory_order_relaxed)) {
+        if (blk->magic != HELIX_STABLE_REF_MAGIC) {
+            srErr = "StableRefBlock corrupted magic";
+            srErrA = (uintptr_t)blk;
+            srErrB = (uintptr_t)blk->magic;
+            break;
+        }
+        uint64_t claimed =
+            atomic_load_explicit(&blk->claimedMask, memory_order_acquire);
+        uint64_t active =
+            atomic_load_explicit(&blk->activeMask, memory_order_acquire);
+        if ((active & ~claimed) != 0ULL) {
+            srErr = "StableRefBlock activeMask not subset of claimedMask";
+            srErrA = (uintptr_t)active;
+            srErrB = (uintptr_t)claimed;
+            break;
+        }
+        while (active != 0ULL) {
+            uint32_t sIdx = (uint32_t)HelixSwar_Ctz64(active);
+            active = HelixSwar_ClearLowestBit64(active);
+            uintptr_t sv =
+                atomic_load_explicit(&blk->slots[sIdx], memory_order_acquire);
+            if (sv == 0U) {
+                srErr = "Active StableRef slot contains NULL";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = (uintptr_t)sIdx;
+                break;
+            }
+            if (!HelixHeap_ContainsAddr(heap, sv)) {
+                continue; // Static/immortal non-heap object
+            }
+            if ((sv & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+                srErr = "Unaligned heap pointer in StableRef slot";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sv;
+                break;
+            }
+            uint32_t sR = HelixHeap_RegionIndex(heap, sv);
+            if (sR >= committed) {
+                srErr = "StableRef points >= committedRegions";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sR;
+                break;
+            }
+            HelixRegion *sReg = &heap->regions[sR];
+            HelixRegionState sSt = (HelixRegionState)atomic_load_explicit(
+                &sReg->state, memory_order_relaxed);
+            uintptr_t sTop =
+                atomic_load_explicit(&sReg->top, memory_order_acquire);
+            if (HelixRegion_IsInactiveState(sSt) || sv >= sTop) {
+                srErr = "StableRef dangling into inactive region or past top";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sv;
+                break;
+            }
+            if (csetTag != HELIX_CSET_NONE && heap->csetTable[sR] == csetTag &&
+                !HelixRegion_IsPinnedForDomain(sReg, pinDomainMask)) {
+                srErr = "StableRef dangling in unpinned CSet region";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sv;
+                break;
+            }
+            uintptr_t sh = HelixObject_LoadHeaderAcquire((Object *)sv);
+            if (HelixObject_IsForwardedWord(sh) && otherDomainEvacActive &&
+                (csetTag == HELIX_CSET_NONE ||
+                 heap->csetTable[sR] != csetTag)) {
+                Object *sRes =
+                    HelixObject_ResolveForwarded(HelixObject_ForwardedAddr(sh));
+                uintptr_t srAddr = (uintptr_t)sRes;
+                if (sRes == NULL || !HelixHeap_ContainsPtr(heap, sRes) ||
+                    (srAddr & (HELIX_ALLOC_ALIGNMENT - 1U)) != 0U) {
+                    srErr = "StableRef cross-domain forwarded copy invalid";
+                    srErrA = (uintptr_t)&blk->slots[sIdx];
+                    srErrB = srAddr;
+                    break;
+                }
+                sh = HelixObject_LoadHeaderAcquire(sRes);
+            }
+            if (sh == 0U || HelixObject_IsForwardedWord(sh)) {
+                srErr = "StableRef target has zero or forwarded header";
+                srErrA = (uintptr_t)&blk->slots[sIdx];
+                srErrB = sh;
+                break;
+            }
+        }
+    }
+    if (srErr != NULL) {
+        return verifyReportFail(abortOnFail, outReason, pName, srErr, srErrA,
+                                srErrB);
+    }
+
     // 4. Region-level 4x Medium Super-Region descriptor integrity.
     bool oldBmValid =
         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_relaxed);
@@ -2599,6 +2699,7 @@ void HelixVerify_CheckmarkRecordInitRootsSTW(HelixHeap *heap) {
     heap->checkmarkInitRootCount = 0U;
     HelixRoots_ScanAll(heap, /*pinRegions=*/false, HELIX_ROOT_FILTER_ALL, -1,
                        checkmarkRecordInitRootCb, NULL);
+    HelixStableRef_VisitRootsSTW(heap, checkmarkRecordInitRootCb, NULL);
 }
 
 bool HelixVerify_CheckmarkFinalMarkSTWEx(HelixHeap *heap, bool abortOnFail,

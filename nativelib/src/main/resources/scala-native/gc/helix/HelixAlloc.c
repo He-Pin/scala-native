@@ -1010,6 +1010,7 @@ static bool HelixHeap_BeginEmergencyAllocation(HelixHeap *heap) {
     }
     atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
     atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->transientPinCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
     atomic_store_explicit(&r->age, 0, memory_order_relaxed);
     atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
