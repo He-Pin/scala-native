@@ -808,7 +808,7 @@ bool HelixMutatorThread_IsAlive(MutatorThread *thread) {
     return !HelixMutatorThread_HasTerminated(thread);
 }
 
-void HelixMutatorThread_Reap(MutatorThread *thread) {
+HELIX_CALLS_CHECKED void HelixMutatorThread_Reap(MutatorThread *thread) {
     if (thread == NULL)
         return;
     HelixMutatorThread_FlushTlabMetrics(thread);

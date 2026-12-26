@@ -1227,6 +1227,9 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->periodicGcIntervalNs, periodicNs);
     atomic_init(&heap->lastAnyGcEndNs, Time_current_nanos());
     atomic_init(&heap->periodicGcRunning, false);
+    atomic_init(&heap->periodicCleanAllocFingerprint, 0ULL);
+    atomic_init(&heap->periodicIdleClean, false);
+    atomic_init(&heap->periodicGcIdleSkipped, 0ULL);
     heap->maxGroups = (uint32_t)Parse_Env_Or_Default_Long("GC_HELIX_MAX_GROUPS",
                                                           HELIX_MAX_GROUPS);
     if (heap->maxGroups == 0 || heap->maxGroups > HELIX_MAX_GROUPS) {
@@ -1656,6 +1659,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->satbRaggedHandshakes, 0ULL);
     atomic_init(&heap->satbRaggedPreDrainsSaved, 0ULL);
     atomic_init(&heap->satbRaggedMutatorFlushes, 0ULL);
+    atomic_init(&heap->satbRaggedMonotonicConverged, 0ULL);
     heap->activeReclaimIds = NULL;
     heap->activeReclaimCount = 0;
     heap->activeReclaimClearOld = false;
@@ -1887,6 +1891,14 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
                           memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedMonotonicConverged, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicIdleClean, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicCleanAllocFingerprint, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicGcIdleSkipped, 0ULL,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->oomHprofDumpTaken, false,
                           memory_order_relaxed);
     free(heap->specialObjects);
@@ -2038,6 +2050,12 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->frameHintAssistSlices, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->periodicGcRunning, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicIdleClean, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicCleanAllocFingerprint, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->periodicGcIdleSkipped, 0ULL,
                           memory_order_relaxed);
     mutex_init(&heap->customRoots.lock);
     atomic_flag_clear(&heap->weakSlotsLock);
@@ -2416,6 +2434,8 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     atomic_store_explicit(&heap->satbRaggedPreDrainsSaved, 0ULL,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedMonotonicConverged, 0ULL,
                           memory_order_relaxed);
     if (heap->reclaimNext != NULL) {
         for (uint32_t i = 0U; i < heap->maxRegions; i++) {
@@ -5219,8 +5239,8 @@ bool HelixHeap_SpecialHashInsertIfAbsentNoRehashLocked(HelixHeap *heap,
     return true;
 }
 
-static bool helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap,
-                                                   Object *obj) {
+static NOINLINE HELIX_CALLS_CHECKED bool
+helixRegisterSpecialObjectUniqueLocked(HelixHeap *heap, Object *obj) {
     if (heap->specialObjectHash == NULL ||
         heap->specialObjectHashSynced != heap->specialObjectCount ||
         (heap->specialObjectCount + heap->specialObjectHashTombstones + 1U) *
@@ -5615,7 +5635,8 @@ void HelixHeap_DrainPendingSpecialChunks(HelixHeap *heap) {
     }
 }
 
-bool HelixHeap_RegisterSpecialObject(HelixHeap *heap, Object *obj) {
+HELIX_CALLS_CHECKED bool HelixHeap_RegisterSpecialObject(HelixHeap *heap,
+                                                         Object *obj) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return false;
     HelixSpecialChunk *toFree = NULL;
@@ -5679,8 +5700,9 @@ bool HelixHeap_RegisterSpecialObjectBatch(HelixHeap *heap, Object **objs,
     return ok;
 }
 
-void HelixHeap_PushSpecialBatchSlow(HelixHeap *heap,
-                                    HelixSpecialBatchBuf *batch, Object *obj) {
+HELIX_CALLS_CHECKED void
+HelixHeap_PushSpecialBatchSlow(HelixHeap *heap, HelixSpecialBatchBuf *batch,
+                               Object *obj) {
     HelixSpecialChunk *c = batch->chunk;
     if (c != NULL && c->count >= HELIX_SPECIAL_CHUNK_CAP) {
         if (c->items[c->count - 1U] == obj) {
@@ -5721,9 +5743,8 @@ void HelixHeap_FlushSpecialBatch(HelixHeap *heap, HelixSpecialBatchBuf *batch) {
     helixSubmitSpecialChunkAsync(heap, c, NULL);
 }
 
-void HelixHeap_RegisterSpecialObjectFast(HelixHeap *heap,
-                                         struct HelixMutatorThread *self,
-                                         Object *obj) {
+HELIX_CALLS_CHECKED void HelixHeap_RegisterSpecialObjectFast(
+    HelixHeap *heap, struct HelixMutatorThread *self, Object *obj) {
     if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj))
         return;
     if (UNLIKELY(self == NULL)) {

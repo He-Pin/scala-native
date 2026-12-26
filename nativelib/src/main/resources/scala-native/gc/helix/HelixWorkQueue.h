@@ -18,6 +18,16 @@
 #ifndef HELIX_REQUIRES
 #define HELIX_REQUIRES(...)
 #endif
+#ifndef HELIX_CALLS_CHECKED
+#define HELIX_CALLS_CHECKED
+#endif
+#ifndef NOINLINE
+#if defined(__GNUC__) || defined(__clang__)
+#define NOINLINE __attribute__((noinline))
+#else
+#define NOINLINE
+#endif
+#endif
 typedef pthread_mutex_t helix_mutex_t;
 static inline void helix_mutex_init(helix_mutex_t *m) {
     pthread_mutex_init(m, NULL);
@@ -109,9 +119,11 @@ _Static_assert((HELIX_WORK_CHUNK_SIZE % 2) == 0,
 
 typedef struct HelixWorkStripe {
     // Producer-hot cache line: lock-free MPSC Treiber stack + exact stripe
-    // chunk count + lock-free ABA-free chunk recycling slots.
+    // chunk count + monotonic published-batch epoch + lock-free ABA-free chunk
+    // recycling slots (56B on 64-bit, 32B on 32-bit — fits in 1 cache line).
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(HelixWorkChunk *) mpscHead;
     atomic_size_t count;
+    atomic_uint_fast64_t pushEpochs;
     _Atomic(HelixWorkChunk *) freeCache[HELIX_WORK_FREE_CACHE_SLOTS];
     // Consumer / overflow cache line: completely isolated from producer pushes.
     _Alignas(HELIX_CACHE_LINE_SIZE) helix_mutex_t lock;
@@ -120,6 +132,12 @@ typedef struct HelixWorkStripe {
     HelixWorkChunk *freeList;
     atomic_size_t freeChunkCount;
 } HelixWorkStripe;
+
+#ifndef HELIX_WORK_QUEUE_TEST_OVERRIDES
+_Static_assert(
+    offsetof(HelixWorkStripe, lock) == HELIX_CACHE_LINE_SIZE,
+    "HelixWorkStripe producer-hot fields must fit in a single 64B cache line");
+#endif
 
 typedef struct HelixWorkQueue {
     HelixWorkStripe lanes[HELIX_WORK_STRIPES];
@@ -130,6 +148,7 @@ typedef struct HelixWorkQueue {
     _Alignas(HELIX_CACHE_LINE_SIZE) helix_mutex_t pushLock;
     HelixWorkChunk *pushChunk;
     atomic_size_t pushChunkCount;
+    atomic_uint_fast64_t pushItemEpochs;
 } HelixWorkQueue;
 
 static inline uint32_t helixWorkStripeFromPtr(uintptr_t ptr,
@@ -147,6 +166,7 @@ static inline void HelixWorkQueue_Init(HelixWorkQueue *q) {
         HelixWorkStripe *lane = &q->lanes[s];
         atomic_init(&lane->mpscHead, NULL);
         atomic_init(&lane->count, 0U);
+        atomic_init(&lane->pushEpochs, 0ULL);
         for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
             atomic_init(&lane->freeCache[i], NULL);
         }
@@ -159,6 +179,7 @@ static inline void HelixWorkQueue_Init(HelixWorkQueue *q) {
     helix_mutex_init(&q->pushLock);
     q->pushChunk = NULL;
     atomic_init(&q->pushChunkCount, 0U);
+    atomic_init(&q->pushItemEpochs, 0ULL);
 }
 
 // Async-signal-safe post-fork reset: reinitializes locks and discards parent-
@@ -168,6 +189,7 @@ static inline void HelixWorkQueue_ResetAfterFork(HelixWorkQueue *q) {
         HelixWorkStripe *lane = &q->lanes[s];
         atomic_store_explicit(&lane->mpscHead, NULL, memory_order_relaxed);
         atomic_store_explicit(&lane->count, 0U, memory_order_relaxed);
+        atomic_store_explicit(&lane->pushEpochs, 0ULL, memory_order_relaxed);
         for (uint32_t i = 0U; i < HELIX_WORK_FREE_CACHE_SLOTS; i++) {
             atomic_store_explicit(&lane->freeCache[i], NULL,
                                   memory_order_relaxed);
@@ -181,6 +203,7 @@ static inline void HelixWorkQueue_ResetAfterFork(HelixWorkQueue *q) {
     helix_mutex_init(&q->pushLock);
     q->pushChunk = NULL;
     atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->pushItemEpochs, 0ULL, memory_order_relaxed);
 }
 
 static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
@@ -215,6 +238,7 @@ static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
         lane->head = NULL;
         lane->freeList = NULL;
         atomic_store_explicit(&lane->count, 0U, memory_order_relaxed);
+        atomic_store_explicit(&lane->pushEpochs, 0ULL, memory_order_relaxed);
         atomic_store_explicit(&lane->freeChunkCount, 0U, memory_order_relaxed);
         helix_mutex_destroy(&lane->lock);
         helix_mutex_destroy(&lane->freeLock);
@@ -224,7 +248,24 @@ static inline void HelixWorkQueue_Destroy(HelixWorkQueue *q) {
         q->pushChunk = NULL;
     }
     atomic_store_explicit(&q->pushChunkCount, 0U, memory_order_relaxed);
+    atomic_store_explicit(&q->pushItemEpochs, 0ULL, memory_order_relaxed);
     helix_mutex_destroy(&q->pushLock);
+}
+
+static NOINLINE HELIX_CALLS_CHECKED HelixWorkChunk *
+helixWorkQueueAllocChunkCold(void) {
+    HelixWorkChunk *chunk = (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
+    if (chunk == NULL) {
+        abort();
+    }
+    chunk->count = 0;
+    chunk->next = NULL;
+    return chunk;
+}
+
+static NOINLINE HELIX_CALLS_CHECKED void
+helixWorkQueueFreeChunkCold(HelixWorkChunk *chunk) {
+    free(chunk);
 }
 
 static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
@@ -269,13 +310,7 @@ static inline HelixWorkChunk *HelixWorkQueue_AllocChunk(HelixWorkQueue *q) {
             return chunk;
         }
     }
-    chunk = (HelixWorkChunk *)malloc(sizeof(HelixWorkChunk));
-    if (chunk == NULL) {
-        abort();
-    }
-    chunk->count = 0;
-    chunk->next = NULL;
-    return chunk;
+    return helixWorkQueueAllocChunkCold();
 }
 
 static inline void HelixWorkQueue_RecycleChunk(HelixWorkQueue *q,
@@ -299,7 +334,7 @@ static inline void HelixWorkQueue_RecycleChunk(HelixWorkQueue *q,
     }
     if (atomic_load_explicit(&lane->freeChunkCount, memory_order_relaxed) >=
         HELIX_WORK_FREE_LIST_CAP_PER_STRIPE) {
-        free(chunk);
+        helixWorkQueueFreeChunkCold(chunk);
         return;
     }
     helix_mutex_lock(&lane->freeLock);
@@ -312,7 +347,7 @@ static inline void HelixWorkQueue_RecycleChunk(HelixWorkQueue *q,
         helix_mutex_unlock(&lane->freeLock);
     } else {
         helix_mutex_unlock(&lane->freeLock);
-        free(chunk);
+        helixWorkQueueFreeChunkCold(chunk);
     }
 }
 
@@ -354,6 +389,7 @@ static inline void HelixWorkQueue_PushChunk(HelixWorkQueue *q,
     //      `lane->count` (`release` CAS synchronizes-with `acquire` exchange).
     //   2. `seq_cst` pairs with multi-core Dekker termination rendezvous.
     atomic_fetch_add_explicit(&lane->count, 1U, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&lane->pushEpochs, 1ULL, memory_order_release);
     HelixWorkChunk *oldHead =
         atomic_load_explicit(&lane->mpscHead, memory_order_relaxed);
     do {
@@ -474,6 +510,7 @@ static inline void HelixWorkQueue_PushItem(HelixWorkQueue *q, void *item) {
         }
     }
     pc->items[pc->count++] = item;
+    atomic_fetch_add_explicit(&q->pushItemEpochs, 1ULL, memory_order_release);
     if (pc->count == HELIX_WORK_CHUNK_SIZE) {
         // Publish full chunk to a lock-free stripe BEFORE clearing
         // `pushChunkCount` so `HelixWorkQueue_ChunkCount` never dips to 0.
@@ -518,6 +555,22 @@ static inline size_t HelixWorkQueue_ChunkCount(const HelixWorkQueue *q) {
         atomic_load_explicit(&q->pushChunkCount, memory_order_seq_cst);
     for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
         total += atomic_load_explicit(&q->lanes[s].count, memory_order_seq_cst);
+    }
+    return total;
+}
+
+// Monotonic published-batch counter summed across all lock-free producer
+// stripes + `pushItemEpochs` (zero ABA, zero global RMW contention). Used by
+// ragged SATB handshake convergence checks to verify zero new shared batches
+// were published across a handshake epoch even if another consumer drained
+// them concurrently.
+static inline uint64_t
+HelixWorkQueue_PublishedBatches(const HelixWorkQueue *q) {
+    uint64_t total =
+        atomic_load_explicit(&q->pushItemEpochs, memory_order_acquire);
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
+        total +=
+            atomic_load_explicit(&q->lanes[s].pushEpochs, memory_order_acquire);
     }
     return total;
 }

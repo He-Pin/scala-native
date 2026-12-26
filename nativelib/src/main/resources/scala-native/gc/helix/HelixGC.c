@@ -11,6 +11,7 @@
 #include "HelixMutator.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
+#include "HelixTrace.h"
 #include "HelixVerify.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
@@ -24,6 +25,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
+
+static atomic_bool helixShutdownInProgress = false;
 
 static size_t helixSettingsMinHeapSize(void) {
     return Parse_Env_Or_Default(
@@ -55,6 +58,8 @@ static size_t helixSettingsMaxHeapSize(void) {
 }
 
 NOINLINE void scalanative_GC_init(void) {
+    atomic_store_explicit(&helixShutdownInProgress, false,
+                          memory_order_release);
     GC_Log_Init();
     SharedSettings_Init();
     HelixHeap_Init(&helixHeap, helixSettingsMinHeapSize(),
@@ -84,6 +89,27 @@ NOINLINE void scalanative_GC_init(void) {
     // Signal Dispatcher (PR #5809) or Runtime.exit may invoke stdlib.exit()
     // while daemon mutator threads and background GC cycles are active; joining
     // GC threads in atexit from a Managed thread would deadlock safepoints.
+}
+
+NOINLINE void scalanative_GC_shutdown(void) {
+    if (atomic_exchange_explicit(&helixShutdownInProgress, true,
+                                 memory_order_acq_rel)) {
+        return;
+    }
+    if (!helixHeap.initialized) {
+        HelixTrace_Shutdown();
+        return;
+    }
+    // Transition caller to Unmanaged so any in-flight background GC cycle
+    // finishes its final STW before worker/coordinator threads are joined.
+    MutatorThread *self = currentMutatorThread;
+    if (self != NULL &&
+        atomic_load_explicit(&self->state, memory_order_acquire) !=
+            GC_MutatorThreadState_Unmanaged) {
+        HelixMutatorThread_SwitchState(self, GC_MutatorThreadState_Unmanaged);
+    }
+    HelixHeap_Shutdown(&helixHeap);
+    HelixTrace_Shutdown();
 }
 
 #ifdef SN_THREAD_LOCALS_OUT_OF_LINE

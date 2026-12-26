@@ -28,7 +28,14 @@ static ExternalThread *allocateRecord(void) {
 
 static void freeRecord(ExternalThread *record) { free(record); }
 
-enum { RuntimeUninitialized, RuntimeInitializing, RuntimeReady, RuntimeFailed };
+enum {
+    RuntimeUninitialized,
+    RuntimeInitializing,
+    RuntimeReady,
+    RuntimeFailed,
+    RuntimeShuttingDown,
+    RuntimeShutdown
+};
 static atomic_int runtimeState;
 
 static void onThreadExit(void *raw);
@@ -442,6 +449,11 @@ static void onThreadExit(void *raw) {
     ExternalThread *record = raw;
     if (record == NULL)
         return;
+    int state = atomic_load_explicit(&runtimeState, memory_order_acquire);
+    if (state == RuntimeShuttingDown || state == RuntimeShutdown) {
+        freeRecord(record);
+        return;
+    }
     if (record->depth != 0)
         fatal("abandoned managed scopes");
     if (record->internal || !record->rooted) {
@@ -588,4 +600,66 @@ void scalanative_threads_init_failed(void) {
     clearRecord();
     releaseOwnership(record);
     freeRecord(record);
+}
+
+int scalanative_deinit(void) {
+    if (managedScopeDepth != 0)
+        return SCALANATIVE_THREAD_INVALID_OPERATION;
+
+    for (;;) {
+        int state = atomic_load_explicit(&runtimeState, memory_order_acquire);
+        if (state == RuntimeUninitialized || state == RuntimeShutdown ||
+            state == RuntimeFailed) {
+            scalanative_GC_shutdown();
+            return SCALANATIVE_THREAD_SUCCESS;
+        }
+        if (state == RuntimeInitializing || state == RuntimeShuttingDown) {
+            return SCALANATIVE_THREAD_INVALID_OPERATION;
+        }
+        if (atomic_compare_exchange_strong_explicit(
+                &runtimeState, &state, RuntimeShuttingDown,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+
+    if (scalanative_externalGC_isRegistered()) {
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        scalanative_externalGC_unregister();
+    }
+
+    ExternalThread *record = initializeStorage() ? currentRecord() : NULL;
+    if (record != NULL) {
+        if (record->rooted) {
+            scalanative_GC_remove_roots(record->identities,
+                                        record->identities + 2);
+            record->rooted = false;
+        }
+        scalanative_assignCurrentThread(NULL, NULL);
+        currentThreadInfo.isInitialized = false;
+        clearRecord();
+#ifndef SCALANATIVE_MULTITHREADING_ENABLED
+        lockOwnership();
+        if (owner == record) {
+            owner = NULL;
+            notifyOwnership();
+        }
+        unlockOwnership();
+#endif
+        freeRecord(record);
+    }
+
+    scalanative_GC_shutdown();
+
+    ExternalThread *pending =
+        atomic_exchange_explicit(&retired, NULL, memory_order_acquire);
+    while (pending != NULL) {
+        ExternalThread *next = pending->next;
+        freeRecord(pending);
+        pending = next;
+    }
+
+    atomic_store_explicit(&runtimeState, RuntimeShutdown, memory_order_release);
+    return SCALANATIVE_THREAD_SUCCESS;
 }

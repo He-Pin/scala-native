@@ -89,6 +89,15 @@
 #define HELIX_LVB_SLOW_PATH __attribute__((cold))
 #endif
 
+// Explicit cold-path audit annotation consumed by Static Gate 7
+// (`scripts/check-helix-calls.py`) to mark verified non-fast-path slow/timeout
+// helpers reachable from barrier/state-switch/STW-coordinator roots.
+#if defined(__clang__)
+#define HELIX_CALLS_CHECKED __attribute__((annotate("helix_calls_checked")))
+#else
+#define HELIX_CALLS_CHECKED
+#endif
+
 #if defined(SCALANATIVE_HELIX_COMPRESSED_REFS) && (UINTPTR_MAX != UINT64_MAX)
 #error                                                                         \
     "SCALANATIVE_HELIX_COMPRESSED_REFS is only supported on 64-bit targets (32-bit targets already use native 4-byte references)"

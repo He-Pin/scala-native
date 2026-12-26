@@ -131,6 +131,8 @@ static SNStableRefBlock *snStableRefAllocBlockAndClaim0(void) {
     return blk;
 }
 
+void scalanative_GC_shutdown(void) {}
+
 void *scalanative_GC_pin_scoped(void *obj) { return obj; }
 
 void scalanative_GC_unpin_scoped(void *pinnedObj) { (void)pinnedObj; }

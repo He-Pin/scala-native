@@ -20,6 +20,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, // handle to DLL module
                 return FALSE;
             }
         }
+        break;
 
     case DLL_THREAD_ATTACH:
         break;
@@ -28,6 +29,10 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, // handle to DLL module
         break;
 
     case DLL_PROCESS_DETACH:
+        // Do NOT join background GC threads inside DllMain (Windows Loader
+        // Lock deadlock). Dynamic-library hosts that require deterministic
+        // teardown should invoke exported `scalanative_deinit()` before
+        // `FreeLibrary` / `dlclose`.
         break;
     }
     return TRUE; // Successful DLL_PROCESS_ATTACH.
