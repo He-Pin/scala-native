@@ -3969,3 +3969,271 @@ NOINLINE void test_wave_k1b_idle_weak_ref_async_wakeup(void) {
            "epoch + explicit notify OK)\n");
 #endif
 }
+
+// =============================================================================
+// Test 78: Wave K2 — Streaming Deferred Reclaim & Mutator On-Demand Steal
+// =============================================================================
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+typedef struct {
+    atomic_bool start;
+    atomic_bool stop;
+    atomic_uint_fast32_t stolenCount;
+    uint32_t stolenIds[64];
+} K2StealWorkerCtx;
+
+static void *k2StealWorkerEntry(void *arg) {
+    K2StealWorkerCtx *ctx = (K2StealWorkerCtx *)arg;
+    word_t *stackMarker = NULL;
+    assert(HelixMutatorThread_Init(&stackMarker));
+    while (!atomic_load_explicit(&ctx->start, memory_order_acquire)) {
+        Helix_MicroYield();
+    }
+    uint32_t count = 0U;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire) &&
+           count < 64U) {
+        HelixRegion *r = helix_allocRegionModeEx(&helixHeap, HELIX_REGION_YOUNG,
+                                                 0U, HELIX_RESERVE_NONE,
+                                                 /*allowGrow=*/false, false);
+        if (r != NULL) {
+            ctx->stolenIds[count++] = r->id;
+        } else {
+            Helix_MicroYield();
+        }
+    }
+    atomic_store_explicit(&ctx->stolenCount, count, memory_order_release);
+    HelixMutatorThread_Delete(currentMutatorThread);
+    return NULL;
+}
+#endif
+
+NOINLINE void test_wave_k2_streaming_reclaim_and_ondemand_steal(void) {
+    printf("[Test 78] Wave K2 Streaming Reclaim & Mutator On-Demand "
+           "Single-Region Steal...\n");
+
+    HelixVerify_SetEnabled(&helixHeap, true);
+    quiesceBgGcBegin();
+    HelixMutatorThread_RetireBuffers(currentMutatorThread);
+    // Drain any existing deferred queue before the deterministic sub-tests.
+    HelixHeap_DrainQueuedReclaim(&helixHeap, false);
+    HelixHeap_DrainQueuedReclaim(&helixHeap, true);
+
+    // Part A: Allocate Young regions until freeCount <= minFree, defer-free
+    // them into the stealable Young reclaim queue, and verify:
+    //   1. Reserve-floor refusal (`freeCount + totalQueued <= minFree`).
+    //   2. Non-`Managed` (Unmanaged) caller refusal.
+    //   3. Quarantine (`quarantineCap > 0`) refusal.
+    //   4. Managed mutator steals 1 RECLAIMING region on demand (direct &
+    //      `pool != NULL` anti-orphan reuse) without growing committedRegions.
+    //   5. Streaming `HelixHeap_DrainQueuedReclaim` drains in <=16-region
+    //      chunks (`reclaimStreamBatches` >= 2 for >16 queued regions) and
+    //      quiesces `reclaimStealsInFlight == 0`.
+    uint32_t heldIds[64];
+    uint32_t heldCount = 0U;
+    uint32_t minFree = HelixHeap_EffectiveMutatorMinFree(&helixHeap);
+    while (heldCount < 64U) {
+        HelixRegion *r = helix_allocRegionModeEx(&helixHeap, HELIX_REGION_YOUNG,
+                                                 0U, HELIX_RESERVE_NONE,
+                                                 /*allowGrow=*/false, false);
+        if (r == NULL) {
+            break;
+        }
+        heldIds[heldCount++] = r->id;
+    }
+    assert(heldCount >= 3U);
+    uint32_t freeAtFloor =
+        atomic_load_explicit(&helixHeap.freeRegionCount, memory_order_acquire);
+    assert(freeAtFloor <= minFree);
+
+    // 1. Reserve-floor refusal: dip 1 region into reserve via HELIX_RESERVE_GC
+    //    (so `freeCount == minFree - 1`), queue only that 1 region so
+    //    `freeCount + totalQueued == minFree <= minFree`, and assert normal
+    //    mutator allocation refuses to steal!
+    if (minFree >= 1U && freeAtFloor == minFree) {
+        HelixRegion *resReg = helix_allocRegionModeEx(
+            &helixHeap, HELIX_REGION_YOUNG, 0U, HELIX_RESERVE_GC,
+            /*allowGrow=*/false, false);
+        assert(resReg != NULL);
+        uint32_t resId = resReg->id;
+        HelixHeap_DeferFreeYoungBatchSTW(&helixHeap, &resId, 1U, false);
+        assert(helixHeap.reclaimYoungQueuedCount == 1U);
+        uint64_t stealsBeforeFloor = atomic_load_explicit(
+            &helixHeap.reclaimOnDemandSteals, memory_order_acquire);
+        HelixRegion *blockedByFloor = helix_allocRegionModeEx(
+            &helixHeap, HELIX_REGION_YOUNG, 0U, HELIX_RESERVE_NONE,
+            /*allowGrow=*/false, false);
+        assert(blockedByFloor == NULL);
+        assert(atomic_load_explicit(&helixHeap.reclaimOnDemandSteals,
+                                    memory_order_acquire) == stealsBeforeFloor);
+        HelixHeap_DrainQueuedReclaim(&helixHeap, false);
+        assert(helixHeap.reclaimYoungQueuedCount == 0U);
+        assert(atomic_load_explicit(&helixHeap.freeRegionCount,
+                                    memory_order_acquire) == minFree);
+    }
+
+    // Defer-free all held Young regions into `reclaimYoungHead` (keeping them
+    // queued without draining yet).
+    HelixHeap_DeferFreeYoungBatchSTW(&helixHeap, heldIds, heldCount, false);
+    assert(helixHeap.reclaimYoungQueuedCount == heldCount);
+    assert(helixHeap.reclaimOldQueuedCount == 0U);
+    assert(helixHeap.reclaimingDeferredCount >= heldCount);
+
+    // 2. Non-Managed (`Unmanaged`) caller must never steal from reclaim queue.
+    {
+        uint64_t stealsBeforeU = atomic_load_explicit(
+            &helixHeap.reclaimOnDemandSteals, memory_order_acquire);
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        HelixRegion *blockedByUnmanaged = helix_allocRegionModeEx(
+            &helixHeap, HELIX_REGION_YOUNG, 0U, HELIX_RESERVE_NONE,
+            /*allowGrow=*/false, false);
+        HelixMutatorThread_Admit(currentMutatorThread);
+        assert(blockedByUnmanaged == NULL);
+        assert(atomic_load_explicit(&helixHeap.reclaimOnDemandSteals,
+                                    memory_order_acquire) == stealsBeforeU);
+    }
+
+    // 3. Quarantine active must bypass on-demand steal.
+    HelixVerify_SetQuarantine(&helixHeap, 2U, false);
+    uint64_t stealsBeforeQ = atomic_load_explicit(
+        &helixHeap.reclaimOnDemandSteals, memory_order_acquire);
+    HelixRegion *blockedByQ = helix_allocRegionModeEx(
+        &helixHeap, HELIX_REGION_YOUNG, 0U, HELIX_RESERVE_NONE,
+        /*allowGrow=*/false, false);
+    assert(blockedByQ == NULL);
+    assert(atomic_load_explicit(&helixHeap.reclaimOnDemandSteals,
+                                memory_order_acquire) == stealsBeforeQ);
+    HelixVerify_SetQuarantine(&helixHeap, 0U, false);
+
+    // 4a. With quarantine disabled and `freeCount + totalReclaimQueued >
+    //     minFree`, Managed mutator steals 1 region directly RECLAIMING->YOUNG!
+    uint64_t stealsBefore = atomic_load_explicit(
+        &helixHeap.reclaimOnDemandSteals, memory_order_acquire);
+    uint32_t committedBefore = HelixHeap_CommittedRegions(&helixHeap);
+    HelixRegion *stolen = helix_allocRegionModeEx(
+        &helixHeap, HELIX_REGION_YOUNG, 0U, HELIX_RESERVE_NONE,
+        /*allowGrow=*/false, false);
+    assert(stolen != NULL);
+    assert(atomic_load_explicit(&stolen->state, memory_order_acquire) ==
+           HELIX_REGION_YOUNG);
+    assert(atomic_load_explicit(&helixHeap.reclaimOnDemandSteals,
+                                memory_order_acquire) == stealsBefore + 1ULL);
+    assert(HelixHeap_CommittedRegions(&helixHeap) == committedBefore);
+    assert(helixHeap.reclaimYoungQueuedCount == heldCount - 1U);
+    assert(helixHeap.reclaimingTransientCount == 0U);
+    assert(atomic_load_explicit(&helixHeap.reclaimStealsInFlight,
+                                memory_order_acquire) == 0U);
+
+    // 4b. Anti-orphan `pool != NULL` path: first call steals & installs into
+    //     stripe 0; second call reuses stripe 0 without stealing another!
+    HelixActiveRegionPool k2Pool;
+    HelixActivePool_Init(&k2Pool);
+    HelixRegion *stolenPoolReg = helix_allocRegionForPoolModeEx(
+        &helixHeap, &k2Pool, 0U, HELIX_REGION_YOUNG, 0U, 256U,
+        HELIX_RESERVE_NONE, /*allowGrow=*/false, false);
+    assert(stolenPoolReg != NULL);
+    assert(atomic_load_explicit(&k2Pool.slots[0], memory_order_acquire) ==
+           stolenPoolReg->id);
+    assert(atomic_load_explicit(&helixHeap.reclaimOnDemandSteals,
+                                memory_order_acquire) == stealsBefore + 2ULL);
+    HelixRegion *reusedPoolReg = helix_allocRegionForPoolModeEx(
+        &helixHeap, &k2Pool, 0U, HELIX_REGION_YOUNG, 0U, 256U,
+        HELIX_RESERVE_NONE, /*allowGrow=*/false, false);
+    assert(reusedPoolReg == stolenPoolReg);
+    assert(atomic_load_explicit(&helixHeap.reclaimOnDemandSteals,
+                                memory_order_acquire) == stealsBefore + 2ULL);
+
+    // 5. Drain remaining queued regions via streaming batches and verify
+    //    `reclaimStreamBatches` incremented and all counts returned to zero.
+    uint64_t batchesBefore = atomic_load_explicit(
+        &helixHeap.reclaimStreamBatches, memory_order_acquire);
+    HelixHeap_DrainQueuedReclaim(&helixHeap, false);
+    uint64_t batchesAfter = atomic_load_explicit(
+        &helixHeap.reclaimStreamBatches, memory_order_acquire);
+    assert(batchesAfter > batchesBefore);
+    if (heldCount - 2U > HELIX_RECLAIM_STREAM_BATCH) {
+        assert(batchesAfter >= batchesBefore + 2ULL);
+    }
+    assert(helixHeap.reclaimYoungQueuedCount == 0U);
+    assert(helixHeap.reclaimOldQueuedCount == 0U);
+    assert(helixHeap.reclaimingDeferredCount == 0U);
+    assert(helixHeap.reclaimingTransientCount == 0U);
+    assert(atomic_load_explicit(&helixHeap.reclaimStealsInFlight,
+                                memory_order_acquire) == 0U);
+
+    // Free both stolen regions cleanly before concurrent stress.
+    HelixHeap_FreeRegion(&helixHeap, stolen->id);
+    HelixHeap_FreeRegion(&helixHeap, stolenPoolReg->id);
+
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    // Part B: Multi-threaded concurrent steal-vs-drain TSan stress!
+    // One Managed mutator steals on demand while the main thread concurrently
+    // drains `reclaimYoungHead` via `HelixHeap_DrainQueuedReclaim`, verifying
+    // `reclaimStealsInFlight` quiescing and zero data races under TSan.
+    for (int round = 0; round < 4; round++) {
+        uint32_t concIds[32];
+        uint32_t concCount = 0U;
+        while (concCount < 32U) {
+            HelixRegion *r = helix_allocRegionModeEx(
+                &helixHeap, HELIX_REGION_YOUNG, 0U, HELIX_RESERVE_NONE,
+                /*allowGrow=*/false, false);
+            if (r == NULL) {
+                break;
+            }
+            concIds[concCount++] = r->id;
+        }
+        if (concCount < 2U) {
+            for (uint32_t k = 0U; k < concCount; k++) {
+                HelixHeap_FreeRegion(&helixHeap, concIds[k]);
+            }
+            break;
+        }
+        HelixHeap_DeferFreeYoungBatchSTW(&helixHeap, concIds, concCount, false);
+        K2StealWorkerCtx wCtx;
+        memset(&wCtx, 0, sizeof(wCtx));
+        atomic_init(&wCtx.start, false);
+        atomic_init(&wCtx.stop, false);
+        atomic_init(&wCtx.stolenCount, 0U);
+        pthread_t th;
+        assert(pthread_create(&th, NULL, k2StealWorkerEntry, &wCtx) == 0);
+        atomic_store_explicit(&wCtx.start, true, memory_order_release);
+        HelixHeap_DrainQueuedReclaim(&helixHeap, false);
+        atomic_store_explicit(&wCtx.stop, true, memory_order_release);
+        assert(pthread_join(th, NULL) == 0);
+        assert(atomic_load_explicit(&helixHeap.reclaimStealsInFlight,
+                                    memory_order_acquire) == 0U);
+        uint32_t sc =
+            atomic_load_explicit(&wCtx.stolenCount, memory_order_acquire);
+        for (uint32_t k = 0U; k < sc; k++) {
+            HelixHeap_FreeRegion(&helixHeap, wCtx.stolenIds[k]);
+        }
+    }
+#endif
+    quiesceBgGcEnd();
+
+    // Part C: End-to-end churn with HelixVerify enabled exercises Young GC
+    // streaming drain + concurrent allocation conservation.
+    for (int cycle = 0; cycle < 4; cycle++) {
+        for (int i = 0; i < 4000; i++) {
+            (void)allocNode((uint64_t)(780000 + cycle * 10000 + i));
+        }
+        HelixCollector_CollectYoung(&helixHeap, true);
+    }
+    scrubStackFrame();
+    HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    assert(helixHeap.reclaimYoungQueuedCount == 0U);
+    assert(helixHeap.reclaimOldQueuedCount == 0U);
+    assert(helixHeap.reclaimingDeferredCount == 0U);
+    assert(helixHeap.reclaimingTransientCount == 0U);
+    assert(atomic_load_explicit(&helixHeap.reclaimStealsInFlight,
+                                memory_order_acquire) == 0U);
+    HelixVerify_SetEnabled(&helixHeap, false);
+
+    printf("  [Test 78] PASS (streaming reclaim batches=%llu, on-demand "
+           "steals=%llu, floor/unmanaged/quarantine/pool/MT-drain + Full STW "
+           "verify OK)\n",
+           (unsigned long long)(batchesAfter - batchesBefore),
+           (unsigned long long)(atomic_load_explicit(
+                                    &helixHeap.reclaimOnDemandSteals,
+                                    memory_order_acquire) -
+                                stealsBefore));
+}

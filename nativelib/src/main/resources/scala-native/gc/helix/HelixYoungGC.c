@@ -2675,7 +2675,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
     }
     if (deferredYoungReclaim > 0U) {
         HelixHeap_DeferFreeYoungBatchSTW(heap, heap->youngReclaimIds,
-                                         deferredYoungReclaim);
+                                         deferredYoungReclaim, oldActiveNow);
     }
     if (scrubCount > 0U) {
         helix_scrubPinnedCSetRegionsSTW(heap, scrubIds, scrubCount);
@@ -2947,8 +2947,7 @@ bool helix_collectYoungImpl(HelixHeap *heap, bool callerIsMutator,
         }
     }
     if (deferredYoungReclaim > 0U) {
-        HelixHeap_FinishDeferredReclaim(heap, heap->youngReclaimIds,
-                                        deferredYoungReclaim, oldActiveNow);
+        HelixHeap_DrainQueuedReclaim(heap, oldActiveNow);
     }
     if (reclaimed >= 64U) {
         HelixWorkQueue_TrimFreeLists(&heap->youngWorkQueue);

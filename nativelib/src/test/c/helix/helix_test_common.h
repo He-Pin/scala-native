@@ -405,5 +405,6 @@ void test_wave_c7_verify_conservation_orphans_full_and_specials(void);
 void test_wave_c8_stress_modes_and_rss_plateau_soak(void);
 void test_req79_ttsp_budget_trim_and_crdt_stats(void);
 void test_wave_k1b_idle_weak_ref_async_wakeup(void);
+void test_wave_k2_streaming_reclaim_and_ondemand_steal(void);
 
 #endif // HELIX_TEST_COMMON_H

@@ -338,10 +338,10 @@ int main(void) {
         uint8_t op = nondet_uint8();
         uint32_t r = nondet_uint32();
 #ifdef __CPROVER__
-        __CPROVER_assume(op < 9U);
+        __CPROVER_assume(op < 10U);
         __CPROVER_assume(r < CBMC_MAX_REGIONS);
 #else
-        op = (uint8_t)(step % 9U);
+        op = (uint8_t)(step % 10U);
         r = 1U;
 #endif
         if (op == 0U && r < m.committed) {
@@ -533,6 +533,36 @@ int main(void) {
                     (m.quarantineHead + 1U) % CBMC_QUARANTINE_CAP;
                 m.quarantineCount--;
                 resetToFreeLocked(&m, evictId);
+            }
+        } else if (op == 9U && r < m.committed) {
+            // WAVE K2: ON_DEMAND_RECLAIM_STEAL:
+            // RECLAIMING(DEFERRED) -> RECLAIMING(TRANSIENT) -> YOUNG (or FREE
+            // on anti-orphan peer-filled pool stripe), preserving conservation.
+            if (atomic_load_explicit(&m.regions[r].state,
+                                     memory_order_relaxed) ==
+                    HELIX_REGION_RECLAIMING &&
+                m.recOwner[r] == CBMC_REC_DEFERRED) {
+                m.deferredCount--;
+                m.recOwner[r] = CBMC_REC_TRANSIENT;
+                m.transientCount++;
+                checkConservationAndOrphans(&m);
+
+                m.transientCount--;
+                if (nondet_bool()) {
+                    // Anti-orphan peer-filled stripe: publish to FREE.
+                    resetToFreeLocked(&m, r);
+                } else {
+                    // Direct activation RECLAIMING -> YOUNG.
+                    uintptr_t base =
+                        HelixRegion_Base(CBMC_HEAP_BASE, CBMC_REGION_SHIFT, r);
+                    m.recOwner[r] = CBMC_REC_NONE;
+                    atomic_store_explicit(&m.regions[r].state,
+                                          HELIX_REGION_YOUNG,
+                                          memory_order_relaxed);
+                    atomic_store_explicit(&m.regions[r].top, base + 64U,
+                                          memory_order_relaxed);
+                    m.youngCount++;
+                }
             }
         }
 

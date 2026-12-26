@@ -66,6 +66,18 @@ typedef struct HelixWeakSlotRegion {
     size_t count;
 } HelixWeakSlotRegion;
 
+// Side-table intrusive reclaim queue sentinels & batch sizing (kept outside
+// `HelixRegion` so `sizeof(HelixRegion) == 64` is strictly preserved).
+#define HELIX_RECLAIM_NOT_QUEUED UINT32_MAX
+#define HELIX_RECLAIM_LIST_END (UINT32_MAX - 1U)
+#define HELIX_RECLAIM_POP_NONE UINT32_MAX
+#define HELIX_RECLAIM_STREAM_BATCH 16U
+#define HELIX_RECLAIM_PARALLEL_BATCH 64U
+// Strict TTSP latency cap (~1-2 us metadata memset) for Managed mutator
+// on-demand single-region reclaim steals.
+#define HELIX_RECLAIM_STEAL_MAX_YOUNG_REGION_SIZE (1024U * 1024U)
+#define HELIX_RECLAIM_STEAL_MAX_OLD_REGION_SIZE (256U * 1024U)
+
 // GC phase state machine.
 typedef enum HelixGCPhase {
     HELIX_PHASE_IDLE = 0,
@@ -749,13 +761,23 @@ typedef struct HelixHeap {
     // rendezvous) and summarized per `HelixWorkerTask`.
     HelixWorkerMetrics workerMetrics[HELIX_MAX_GC_THREADS + 1];
     HelixTaskSkewReport taskSkewReports[HELIX_TASK_COUNT];
-    // Scratch lists & parallel dispatch state for O(1)-STW deferred concurrent
-    // region reclamation outside STW (eliminates O(HeapSize) memset in STW).
+    // Scratch lists, side-table intrusive reclaim queues (preserving
+    // `sizeof(HelixRegion) == 64`), and parallel dispatch state for O(1)-STW
+    // streaming + on-demand single-region reclamation outside STW.
     uint32_t *youngReclaimIds;
     uint32_t *oldReclaimIds;
+    uint32_t *reclaimNext;
+    uint32_t reclaimYoungHead;
+    uint32_t reclaimOldHead;
+    uint32_t reclaimYoungQueuedCount;
+    uint32_t reclaimOldQueuedCount;
+    atomic_uint_fast32_t reclaimStealsInFlight;
+    atomic_uint_fast32_t reclaimDrainsInFlight;
     const uint32_t *activeReclaimIds;
     uint32_t activeReclaimCount;
     bool activeReclaimClearOld;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t reclaimOnDemandSteals;
+    atomic_uint_fast64_t reclaimStreamBatches;
 
     // -------------------------------------------------------------------------
     // Lazy background coordinator threads for asynchronous concurrent GC cycles
@@ -1671,10 +1693,11 @@ void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
 void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
-                                      const uint32_t *regionIds,
-                                      uint32_t count);
+                                      const uint32_t *regionIds, uint32_t count,
+                                      bool clearOldTables);
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);
+void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables);
 void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
                                      uint32_t count, bool clearOldTables);
 void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId);

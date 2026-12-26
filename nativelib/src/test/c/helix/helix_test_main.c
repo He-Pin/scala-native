@@ -198,6 +198,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_req79_ttsp_budget_trim_and_crdt_stats},
     {"embedded_caffeine", "test_wave_k1b_idle_weak_ref_async_wakeup",
      test_wave_k1b_idle_weak_ref_async_wakeup},
+    {"embedded_caffeine", "test_wave_k2_streaming_reclaim_and_ondemand_steal",
+     test_wave_k2_streaming_reclaim_and_ondemand_steal},
 };
 
 int main(int argc, char **argv) {

@@ -1349,6 +1349,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         uint32_t emPresent = (emId != UINT32_MAX) ? 1U : 0U;
         uint32_t resInFlight = atomic_load_explicit(
             &heap->reservedRefillInFlight, memory_order_acquire);
+        uint32_t stealsInFlight = atomic_load_explicit(
+            &heap->reclaimStealsInFlight, memory_order_acquire);
         uint32_t expectedReclaiming = heap->quarantineCount +
                                       heap->reclaimingDeferredCount +
                                       heap->reclaimingTransientCount;
@@ -1398,8 +1400,21 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErr = "decayWheel scheduledCount mismatch";
             regErrA = wheelScheduledSeen;
             regErrB = heap->decayWheel.scheduledCount;
+        } else if (stealsInFlight != 0U) {
+            regErr = "reclaimStealsInFlight != 0 at STW safepoint";
+            regErrA = stealsInFlight;
+            regErrB = 0U;
+        } else if ((uint64_t)heap->reclaimYoungQueuedCount +
+                       (uint64_t)heap->reclaimOldQueuedCount >
+                   (uint64_t)heap->reclaimingDeferredCount) {
+            regErr = "reclaimQueuedTotal > reclaimingDeferredCount";
+            regErrA = (uint64_t)heap->reclaimYoungQueuedCount +
+                      (uint64_t)heap->reclaimOldQueuedCount;
+            regErrB = heap->reclaimingDeferredCount;
         } else if (phase == HELIX_VERIFY_FULL_STW &&
                    (heap->reclaimingDeferredCount != 0U ||
+                    heap->reclaimYoungQueuedCount != 0U ||
+                    heap->reclaimOldQueuedCount != 0U ||
                     heap->quarantineCount >
                         atomic_load_explicit(&heap->quarantineCap,
                                              memory_order_acquire))) {
@@ -1407,6 +1422,74 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErrA = heap->quarantineCount;
             regErrB = heap->reclaimingDeferredCount;
         }
+    }
+
+    // 1d2. Queued reclaim list integrity (bounds, RECLAIMING state, acyclic,
+    // cross-list uniqueness, and exact per-queue count match).
+    if (regErr == NULL && heap->reclaimNext != NULL) {
+        size_t seenWords = ((size_t)committed + 63U) >> 6;
+        uint64_t seenStack[64];
+        uint64_t *seenBits = NULL;
+        if (seenWords <= 64U) {
+            memset(seenStack, 0, seenWords * sizeof(uint64_t));
+            seenBits = seenStack;
+        } else {
+            seenBits = (uint64_t *)calloc(seenWords, sizeof(uint64_t));
+            if (seenBits == NULL) {
+                regErr = "reclaim verify bitmap OOM";
+                regErrA = committed;
+                regErrB = seenWords;
+            }
+        }
+        uint32_t heads[2] = {heap->reclaimYoungHead, heap->reclaimOldHead};
+        uint32_t expectedCnt[2] = {heap->reclaimYoungQueuedCount,
+                                   heap->reclaimOldQueuedCount};
+        for (uint32_t q = 0U; q < 2U && regErr == NULL; q++) {
+            uint32_t walkedQ = 0U;
+            uint32_t cur = heads[q];
+            while (cur != HELIX_RECLAIM_LIST_END) {
+                if (cur >= committed || walkedQ >= committed) {
+                    regErr = "reclaim queue out-of-bounds or cycle";
+                    regErrA = cur;
+                    regErrB = walkedQ;
+                    break;
+                }
+                uint64_t mask = 1ULL << (cur & 63U);
+                if ((seenBits[cur >> 6] & mask) != 0ULL) {
+                    regErr = "duplicate region across reclaim queues";
+                    regErrA = cur;
+                    regErrB = q;
+                    break;
+                }
+                seenBits[cur >> 6] |= mask;
+                HelixRegionState qst = (HelixRegionState)atomic_load_explicit(
+                    &heap->regions[cur].state, memory_order_relaxed);
+                if (qst != HELIX_REGION_RECLAIMING) {
+                    regErr = "queued reclaim region not in RECLAIMING state";
+                    regErrA = cur;
+                    regErrB = (uintptr_t)qst;
+                    break;
+                }
+                cur = heap->reclaimNext[cur];
+                walkedQ++;
+            }
+            if (regErr == NULL && walkedQ != expectedCnt[q]) {
+                regErr = "reclaim queue walk count != expected queue count";
+                regErrA = walkedQ;
+                regErrB = expectedCnt[q];
+            }
+        }
+        if (seenBits != NULL && seenBits != seenStack) {
+            free(seenBits);
+        }
+    } else if (regErr == NULL &&
+               (heap->reclaimYoungHead != HELIX_RECLAIM_LIST_END ||
+                heap->reclaimOldHead != HELIX_RECLAIM_LIST_END ||
+                heap->reclaimYoungQueuedCount != 0U ||
+                heap->reclaimOldQueuedCount != 0U)) {
+        regErr = "reclaimNext NULL with non-empty reclaim queue";
+        regErrA = heap->reclaimYoungQueuedCount;
+        regErrB = heap->reclaimOldQueuedCount;
     }
 
     // 1e. Quarantine ring integrity (bounds, RECLAIMING state, uniqueness).
