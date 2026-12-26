@@ -40,6 +40,10 @@ typedef struct HelixCustomRoots {
     HelixRootNode *head;
 } HelixCustomRoots;
 
+// Starts to load what the object tracer is going to read for these handles, the
+// first fields of owners whose scan is due.
+typedef void HelixPrefetchHandlesFn(void *const *handles, size_t count);
+
 // Entry in `heap->specialObjects` (BlobArrays & ObjectTracer owners such as
 // one-shot virtual-thread SuspendedStacks). Pairing `obj` with its cached
 // `youngCleanHandle` and `oldMarkScannedHandle` keeps single-realloc
@@ -872,6 +876,7 @@ typedef struct HelixHeap {
     size_t weakSlotRegionCount;
     size_t weakSlotRegionCap;
     _Atomic(GC_ObjectTracerFn *) objectTracer;
+    _Atomic(HelixPrefetchHandlesFn *) handlePrefetcher; // NULL for none
 
     // Cold off-heap compressed-reference 2-level radix intern table (1024
     // chunks x 1024 entries = 1M slots; lazily allocated on first off-heap ref

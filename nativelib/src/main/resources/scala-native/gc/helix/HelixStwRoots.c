@@ -378,6 +378,63 @@ void helix_scanObjectConservativeFieldsForOldMark(
     );
 }
 
+// The first field of the owner in `entry` if a young pause has to scan the
+// stacks behind it, else NULL. The checks are those of the scan below.
+static void *helixHandleToScan(HelixHeap *heap, const HelixSpecialEntry *entry,
+                               uint32_t committed) {
+    const Object *obj = entry->obj;
+    if (obj == NULL || !HelixHeap_ContainsPtr(heap, obj)) {
+        return NULL;
+    }
+    const uint32_t rIdx = HelixHeap_RegionIndex(heap, (uintptr_t)obj);
+    if (rIdx >= committed ||
+        HelixRegion_IsInactiveState((HelixRegionState)atomic_load_explicit(
+            &heap->regions[rIdx].state, memory_order_relaxed)) ||
+        !HelixBitmap_Test(&heap->allocBitmap,
+                          HelixHeap_GranuleIndex(heap, (uintptr_t)obj))) {
+        return NULL;
+    }
+    const uintptr_t h = HelixObject_LoadHeaderAcquire(obj);
+    if (h == 0 || HelixObject_IsForwardedWord(h) ||
+        !helixIsCacheableObjectTracerOwner(HelixObject_RttiFromHeader(h))) {
+        return NULL;
+    }
+    void *const handle = (void *)atomic_load_explicit(
+        (_Atomic(uintptr_t) *)&obj->fields[0], memory_order_acquire);
+    return handle == entry->youngCleanHandle ? NULL : handle;
+}
+
+// A young pause visits thousands of sleeping stacks and reads little of each,
+// so it would spend most of its time waiting for memory: for the owner, for the
+// record of the stack behind it and for the stack itself. Loading each of these
+// for a whole batch at a time lets the waits overlap.
+static void helixPrefetchSpecialEntries(HelixHeap *heap,
+                                        const HelixSpecialEntry *entries,
+                                        size_t count, uint32_t committed) {
+    HelixPrefetchHandlesFn *const prefetch =
+        atomic_load_explicit(&heap->handlePrefetcher, memory_order_acquire);
+    if (prefetch == NULL) {
+        return;
+    }
+    void *handles[HELIX_STW_SPECIAL_BATCH];
+    size_t found = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].obj != NULL) {
+            HelixSwar_PrefetchReadL1(entries[i].obj);
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        void *const handle = helixHandleToScan(heap, &entries[i], committed);
+        if (handle != NULL) {
+            HelixSwar_PrefetchReadL1(handle);
+            handles[found++] = handle;
+        }
+    }
+    if (found > 0) {
+        prefetch(handles, found);
+    }
+}
+
 void helix_scanSpecialEntrySTW(
     HelixHeap *heap, HelixSpecialEntry *entry, uint32_t committed,
     bool pinRegions, bool isOldMarkMode, HelixRootFilter filter,
@@ -1030,6 +1087,10 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
                 end = st->specialCount;
             }
             uint64_t bytesBefore = ctx.scannedBytes;
+            if (st->filter == HELIX_ROOT_FILTER_YOUNG_ONLY) {
+                helixPrefetchSpecialEntries(heap, &specialEntries[start],
+                                            end - start, st->committed);
+            }
             for (size_t i = start; i < end; i++) {
                 if (i + 4U < end && specialEntries[i + 4U].obj != NULL) {
                     HelixSwar_PrefetchReadNT(specialEntries[i + 4U].obj);

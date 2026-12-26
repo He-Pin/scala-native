@@ -5984,6 +5984,11 @@ void **scalanative_GC_trace_owned(void *owner, GC_ObjectTracerFn *ownerTracer,
     return NULL;
 }
 
+void scalanative_helix_set_handle_prefetcher(HelixPrefetchHandlesFn *prefetch) {
+    atomic_store_explicit(&helixHeap.handlePrefetcher, prefetch,
+                          memory_order_release);
+}
+
 int MemoryPools_count(void) { return 2; }
 
 const char *MemoryPools_name(int pool) {
