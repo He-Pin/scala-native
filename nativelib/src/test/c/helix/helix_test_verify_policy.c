@@ -28,7 +28,8 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         assert(helixHeap.activeSurvivorCopyPool.poolClass ==
                HELIX_POOL_CLASS_GC_COPY);
 
-        HelixHeap *sized = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+        HelixHeap *sized =
+            (HelixHeap *)testCallocCacheAligned(1U, sizeof(HelixHeap));
         assert(sized != NULL);
         sized->regionShift = 18U;                    // 256 KB
         atomic_init(&sized->committedRegions, 512U); // 128 MiB -> 1 stripe
@@ -64,7 +65,8 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
     // 2. Phase-transition-safe Young CSet sizing & To-Space reserve +
     //    predictive Old trigger + EffectiveMutatorMinFree Old-Group reserve:
     {
-        HelixHeap *sim = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+        HelixHeap *sim =
+            (HelixHeap *)testCallocCacheAligned(1U, sizeof(HelixHeap));
         assert(sim != NULL);
         sim->regionShift = 18U; // 256 KB
         sim->regionSize = 1U << 18;
@@ -138,7 +140,8 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
                        "Wave 2A requires HELIX_MAX_GROUPS == 32");
         const uint32_t nRegs = 256U;
         const size_t regSz = (size_t)16U << 20; // 16 MiB x 256 = 4 GiB
-        HelixRegion *regs = (HelixRegion *)calloc(nRegs, sizeof(HelixRegion));
+        HelixRegion *regs =
+            (HelixRegion *)testCallocCacheAligned(nRegs, sizeof(HelixRegion));
         assert(regs != NULL);
         for (uint32_t i = 0; i < nRegs; i++) {
             regs[i].id = i;
@@ -183,7 +186,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         const uint32_t bmCount = 9000U;
         const size_t bmRegSz = (size_t)2U << 20;
         HelixRegion *bmRegs =
-            (HelixRegion *)calloc(bmCount, sizeof(HelixRegion));
+            (HelixRegion *)testCallocCacheAligned(bmCount, sizeof(HelixRegion));
         assert(bmRegs != NULL);
         for (uint32_t i = 0U; i < bmCount; i++) {
             bmRegs[i].id = i;

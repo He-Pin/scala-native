@@ -258,6 +258,12 @@ typedef struct HelixManagedEntryScope {
 #define HELIX_MANAGED_RET_SLOT()                                               \
     ((uintptr_t)__builtin_dwarf_cfa() - sizeof(void *))
 
+// Only the owner writes the record. The collector reads it once the thread has
+// parked, tests also while it is blocked in an entry, hence the relaxed atomic.
+static inline void helixSetManagedEntryWord(uintptr_t *word, uintptr_t value) {
+    __atomic_store_n(word, value, __ATOMIC_RELAXED);
+}
+
 static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
                                            MutatorThread *self,
                                            uintptr_t retSlot) {
@@ -265,7 +271,7 @@ static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
     if (self == NULL)
         return;
     // Also for a nested entry: managed frames may now lie below the outer one.
-    self->managedEntryFloor = 0;
+    helixSetManagedEntryWord(&self->managedEntryFloor, 0);
     uintptr_t outer = self->managedEntrySlot;
     // An outer record is alive when it lies above this frame and its slot
     // still holds the address seen there. Anything else was left behind by an
@@ -273,21 +279,21 @@ static inline void HelixManagedEntry_Enter(HelixManagedEntryScope *scope,
     if (outer > retSlot && *(uintptr_t *)outer == self->managedEntryRet)
         return;
     self->managedEntryRet = *(uintptr_t *)retSlot;
-    self->managedEntrySlot = retSlot;
+    helixSetManagedEntryWord(&self->managedEntrySlot, retSlot);
     scope->self = self;
 }
 
 static inline void HelixManagedEntry_Leave(HelixManagedEntryScope *scope) {
     if (scope->self != NULL) {
-        scope->self->managedEntryFloor = 0;
-        scope->self->managedEntrySlot = 0;
+        helixSetManagedEntryWord(&scope->self->managedEntryFloor, 0);
+        helixSetManagedEntryWord(&scope->self->managedEntrySlot, 0);
     }
 }
 
 // For paths that unwind past runtime entries without running scope exits.
 static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
     if (self != NULL)
-        self->managedEntrySlot = 0;
+        helixSetManagedEntryWord(&self->managedEntrySlot, 0);
 }
 
 #define HELIX_MANAGED_ENTRY(self)                                              \
@@ -309,8 +315,9 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
     do {                                                                       \
         SpillCalleeSavedRegisters();                                           \
         if ((owner) != NULL)                                                   \
-            (owner)->managedEntryFloor =                                       \
-                (uintptr_t)__builtin_frame_address(0) - 5 * sizeof(void *);    \
+            helixSetManagedEntryWord(&(owner)->managedEntryFloor,              \
+                                     (uintptr_t)__builtin_frame_address(0) -   \
+                                         5 * sizeof(void *));                  \
     } while (0)
 #else
 #define HELIX_MANAGED_ENTRY_SET_FLOOR(owner)                                   \
@@ -322,7 +329,7 @@ static inline void HelixManagedEntry_Abandon(MutatorThread *self) {
 #define HELIX_MANAGED_ENTRY_OWNER() (helixManagedEntryScope_.self)
 
 static inline void HelixManagedEntry_KeepFrames(MutatorThread *self) {
-    self->managedEntryFloor = 0;
+    helixSetManagedEntryWord(&self->managedEntryFloor, 0);
 }
 #else
 #define HELIX_MANAGED_ENTRY(self) ((void)0)

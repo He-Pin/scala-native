@@ -1208,7 +1208,8 @@ static NOINLINE size_t test68RunCaffeineDrainAndStripingScenario(
     //    - <= 32 MiB stays strictly at 1 stripe (zero embedded fragmentation).
     //    - > 32 MiB (48 MiB) scales 1 -> 2, 128 MiB -> 4, 1 GiB -> 8.
     //    - Tail-shrink clamp (`HelixActivePool_MaxStripesFor`) returns to 1.
-    HelixHeap *mockHeap = (HelixHeap *)calloc(1U, sizeof(HelixHeap));
+    HelixHeap *mockHeap =
+        (HelixHeap *)testCallocCacheAligned(1U, sizeof(HelixHeap));
     assert(mockHeap != NULL);
     mockHeap->regionShift = 18U; // 256 KiB regions
     HelixActiveRegionPool mockPool;
@@ -1886,8 +1887,8 @@ NOINLINE void test_workqueue_lockfree_mpsc_and_free_cache(void) {
 
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     // 2. Concurrent 4-producer x 2-consumer MPSC + PushItem + freeCache soak.
-    Test69WorkQueueCtx *ctx =
-        (Test69WorkQueueCtx *)calloc(1U, sizeof(Test69WorkQueueCtx));
+    Test69WorkQueueCtx *ctx = (Test69WorkQueueCtx *)testCallocCacheAligned(
+        1U, sizeof(Test69WorkQueueCtx));
     assert(ctx != NULL);
     HelixWorkQueue_Init(&ctx->q);
     const uint32_t nProd = 4U;
@@ -2111,7 +2112,8 @@ NOINLINE void test_wave_c3_striped_pinned_pool_and_probe_rehash(void) {
     // 2. Verify `HELIX_POOL_CLASS_PINNED` contention-adaptive tier ceilings,
     //    off-by-one boundaries, ILP32-safe 64-bit shift (4 GiB @ 256 KiB / 1M),
     //    and tail-shrink ceiling clamp.
-    HelixHeap *mockHeap = (HelixHeap *)calloc(1, sizeof(HelixHeap));
+    HelixHeap *mockHeap =
+        (HelixHeap *)testCallocCacheAligned(1U, sizeof(HelixHeap));
     assert(mockHeap != NULL);
     mockHeap->regionShift = 18; // 256 KiB regions
     atomic_init(&mockHeap->committedRegions, 128U);

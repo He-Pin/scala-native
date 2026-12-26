@@ -181,6 +181,18 @@ void quiesceBgGcEnd(void);
 void dirtyAndDiscardLifecycles(void);
 void verifyStartupLazyInvariantsImmediatelyAfterInit(void);
 
+// `calloc` only guarantees 16-byte alignment with glibc, while `HelixHeap` and
+// `HelixRegion` are cache-line aligned types. Release the result with `free`.
+static inline void *testCallocCacheAligned(size_t count, size_t size) {
+    size_t bytes = (count * size + HELIX_CACHE_LINE_SIZE - 1U) &
+                   ~(size_t)(HELIX_CACHE_LINE_SIZE - 1U);
+    void *mem = aligned_alloc(HELIX_CACHE_LINE_SIZE, bytes);
+    if (mem != NULL) {
+        memset(mem, 0, bytes);
+    }
+    return mem;
+}
+
 // Raw (barrier-free) compressed/wide field slot helpers for STW/setup checks.
 static inline void *helixRawLoadField(const void *slot) {
     return (void *)HelixSlot_Load((void *)slot, false, memory_order_acquire);
