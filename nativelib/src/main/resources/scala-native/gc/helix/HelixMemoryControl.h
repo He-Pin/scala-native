@@ -56,7 +56,7 @@ typedef struct HelixMemoryController {
     _Atomic(uint32_t) softMaxCeilingRegions;
     _Atomic(uint32_t) targetIntensityPermille;
     _Atomic(size_t) explicitMaxYoungBytes;
-    size_t containerMemLimitBytes;
+    uint64_t containerMemLimitBytes; // can exceed the address space
 
     // Closed-loop adaptive state (lock-free atomic reads from hot triggers).
     _Atomic(uint32_t) softMaxRegions;

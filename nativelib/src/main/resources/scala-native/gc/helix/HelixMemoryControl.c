@@ -976,7 +976,7 @@ static bool mcEnsureCgroupMemCurrentReady(HelixMemoryController *mc) {
     uint64_t lim = 0ULL;
     if (mcProbeLinuxCgroupMemLimitWithDir(&lim, limitDir, sizeof(limitDir),
                                           &isV2)) {
-        mc->containerMemLimitBytes = (size_t)lim;
+        mc->containerMemLimitBytes = lim;
     }
     if (mc->containerMemLimitBytes > 0U && limitDir[0] != '\0') {
         char path[768];
@@ -1400,7 +1400,7 @@ static uint32_t mcReadHostFreeMemPermille(HelixHeap *heap) {
                             (cur > inactiveFile) ? (cur - inactiveFile) : 0ULL;
                     }
                 }
-                uint64_t lim = (uint64_t)mc->containerMemLimitBytes;
+                uint64_t lim = mc->containerMemLimitBytes;
                 if (cur >= lim) {
                     return 0U;
                 }
