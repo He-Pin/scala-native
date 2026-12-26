@@ -127,20 +127,33 @@ private[scalanative] object HelixStatepointGate {
   /** Returns `true` iff compressed-ref decode/encode boundaries that would be
    *  pinned are emitted as calls to late helpers instead (see above).
    *
-   *  Opt-in and fail-closed: requires Helix barriers, precise-statepoint mode
-   *  (the helpers only exist for `HelixStatepointPlugin` to lower) and a truthy
-   *  `GC_HELIX_LATE_COMPRESSED_REFS`.
+   *  Requires Helix barriers and precise-statepoint mode, since the helpers
+   *  only exist for `HelixStatepointPlugin` to lower. There it is on by default
+   *  in builds without link-time optimization. ThinLTO drops the bodies of
+   *  helpers it imported before the plugin runs, which leaves calls behind, so
+   *  such builds keep the pins by default.
+   *  `GC_HELIX_LATE_COMPRESSED_REFS=0` (or `false`) keeps every pin;
+   *  `GC_HELIX_LATE_COMPRESSED_REFS=1` (or `true`) emits helpers in any build.
    */
   def useLateCompressedRefs(
       useHelixGCBarriers: Boolean,
-      env: String => Option[String] = sys.env.get
+      linkTimeOptimized: Boolean,
+      env: String => Option[String]
   ): Boolean =
     isPreciseStatepointMode(useHelixGCBarriers, env) &&
-      isTruthy(env("GC_HELIX_LATE_COMPRESSED_REFS"))
+      (env("GC_HELIX_LATE_COMPRESSED_REFS").map(_.trim.toLowerCase) match {
+        case Some("0") | Some("false") => false
+        case Some("1") | Some("true")  => true
+        case _                         => !linkTimeOptimized
+      })
 
   def useLateCompressedRefs(meta: Metadata): Boolean =
     meta.usesCompressedRefs &&
-      useLateCompressedRefs(meta.platform.useHelixGCBarriers, sys.env.get)
+      useLateCompressedRefs(
+        meta.platform.useHelixGCBarriers,
+        linkTimeOptimized = meta.config.lto != build.LTO.None,
+        sys.env.get
+      )
 
   /** Returns `true` iff a lambda that captures references may be allocated in
    *  the frame of the method creating it.

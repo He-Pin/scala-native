@@ -3,7 +3,7 @@
 #
 # Copyright 2026 Scala Native Contributors
 #
-# Late compressed-reference lowering (GC_HELIX_LATE_COMPRESSED_REFS=1):
+# Late compressed-reference lowering (GC_HELIX_LATE_COMPRESSED_REFS):
 # no i32 compressed reference may be live across a statepoint, whatever the
 # optimizer did with the opaque decode/encode helper calls.
 set -eu

@@ -230,7 +230,8 @@ private[build] object HelixLLVMConfig {
     "GC_HELIX_LATE_COMPRESSED_REFS",
     "GC_HELIX_INLINE_POLLS",
     "GC_HELIX_LOOP_POLL_STRIDE",
-    "GC_HELIX_LOOP_RAW_ADDRESSES"
+    "GC_HELIX_LOOP_RAW_ADDRESSES",
+    "HELIX_SP_LATE_CSE"
   )
 
   /** Opt-in precise stack scanning toggle for Commix and Immix. */

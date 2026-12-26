@@ -197,35 +197,50 @@ class HelixCompilerOptsTest {
     )
   }
 
-  @Test def lateCompressedRefsGateIsOptInAndNeedsPreciseStatepoints(): Unit = {
+  @Test def lateCompressedRefsGateNeedsPreciseStatepoints(): Unit = {
     val sp = "GC_HELIX_POST_OPT_SP" -> "1"
-    val late = "GC_HELIX_LATE_COMPRESSED_REFS" -> "1"
-    assertFalse(
-      "Late compressed-ref helpers must be off by default",
-      HelixStatepointGate.useLateCompressedRefs(true, envOf())
+    val late = "GC_HELIX_LATE_COMPRESSED_REFS"
+    def lateRefs(helix: Boolean, lto: Boolean, env: (String, String)*): Boolean =
+      HelixStatepointGate.useLateCompressedRefs(
+        helix,
+        linkTimeOptimized = lto,
+        envOf(env: _*)
+      )
+    assertTrue(
+      "Late helpers must be on by default in precise-statepoint mode",
+      lateRefs(helix = true, lto = false, sp)
     )
     assertFalse(
-      "Precise-statepoint mode alone must not enable late helpers",
-      HelixStatepointGate.useLateCompressedRefs(true, envOf(sp))
+      "Builds with link-time optimization must keep the pins by default",
+      lateRefs(helix = true, lto = true, sp)
+    )
+    Seq("0", "false").foreach { off =>
+      assertFalse(
+        "A falsy flag must keep every pin",
+        lateRefs(helix = true, lto = false, sp, late -> off)
+      )
+    }
+    Seq("1", "true").foreach { on =>
+      assertTrue(
+        "A truthy flag must enable late helpers in any build",
+        lateRefs(helix = true, lto = true, sp, late -> on)
+      )
+    }
+    assertFalse(
+      "Without the statepoint plugin nothing lowers the helpers",
+      lateRefs(helix = true, lto = false)
     )
     assertFalse(
       "Without the statepoint plugin nothing lowers the helpers, so the flag alone MUST NOT enable them",
-      HelixStatepointGate.useLateCompressedRefs(true, envOf(late))
+      lateRefs(helix = true, lto = false, late -> "1")
     )
     assertFalse(
       "Non-Helix GCs must never emit late helpers",
-      HelixStatepointGate.useLateCompressedRefs(false, envOf(sp, late))
-    )
-    assertFalse(
-      "A falsy flag must not enable late helpers",
-      HelixStatepointGate.useLateCompressedRefs(true, envOf(sp, "GC_HELIX_LATE_COMPRESSED_REFS" -> "0"))
-    )
-    assertTrue(
-      HelixStatepointGate.useLateCompressedRefs(true, envOf(sp, late))
+      lateRefs(helix = false, lto = false, sp, late -> "1")
     )
     assertFalse(
       "Late helpers are independent from pin elision, which stays blocked by narrowSlotsSupported = false",
-      HelixStatepointGate.shouldElidePinRefReg(true, envOf(sp, late, "GC_HELIX_ELIDE_PIN_REF_REG" -> "1"))
+      HelixStatepointGate.shouldElidePinRefReg(true, envOf(sp, late -> "1", "GC_HELIX_ELIDE_PIN_REF_REG" -> "1"))
     )
   }
 

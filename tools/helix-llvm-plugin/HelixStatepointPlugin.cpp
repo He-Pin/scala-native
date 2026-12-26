@@ -146,7 +146,7 @@ static bool isKnownSafepointFreeName(StringRef Name) {
   return false;
 }
 
-// Late compressed-reference helpers (`GC_HELIX_LATE_COMPRESSED_REFS=1`).
+// Late compressed-reference helpers (off with `GC_HELIX_LATE_COMPRESSED_REFS=0`).
 //
 // The Scala backend emits compressed decode (`i32 -> ptr addrspace(1)`) and
 // encode (`ptr addrspace(1) -> i32`) at safepoint-crossing sites as calls to
