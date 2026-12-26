@@ -161,9 +161,11 @@ void GC_Log_Write(GC_LogLevel level, const char *prefix, const char *format,
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    struct tm *tm_info = localtime(&tv.tv_sec);
+    // localtime() returns one static struct shared by all logging threads.
+    struct tm tm_info = {0};
+    localtime_r(&tv.tv_sec, &tm_info);
     written = snprintf(buffer + offset, remaining, "[%02d:%02d:%02d.%03d] ",
-                       tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec,
+                       tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec,
                        (int)(tv.tv_usec / 1000));
 #endif
     if (written > 0 && written < remaining) {
