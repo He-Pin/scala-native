@@ -110,7 +110,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_STW_RESCUE_PINNED = 17,
     HELIX_TASK_STW_SCRUB_PINNED = 18,
     HELIX_TASK_OLD_PRECLEAR_METADATA = 19,
-    HELIX_TASK_COUNT = 20
+    HELIX_TASK_STW_PRUNE_SPECIALS = 20,
+    HELIX_TASK_COUNT = 21
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.

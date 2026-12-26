@@ -174,6 +174,72 @@ int main(void) {
 #endif
     HelixGroupPlan_Destroy(&superPlan);
     return 0;
+#elif defined(HELIX_CBMC_SORT_KEY_MODEL)
+    // -------------------------------------------------------------------------
+    // Proof 3: Universal Bit-Precise Total-Order Isomorphism of
+    // `trackedRegionSortKey` vs `compareTrackedRegionByLiveBytes`
+    // Proves across ALL symbolic 32/64-bit `(liveBytes, hotFreq, id)` pairs
+    // with `idA < idB` (covering `live < 16` zero-penalty tiers, score
+    // collisions such as `(live=16, tier=1)` vs `(live=17, tier=0)`, and full
+    // dynamic ranges up to `HELIX_TRACKED_SORT_MAX_SCORE_GUARD`) that stable
+    // 256-radix LSD sorting on `trackedRegionSortKey` over ascending-`id` input
+    // orders `eA` before `eB` iff `compareTrackedRegionByLiveBytes(&eA,&eB)<0`.
+    // Gate A (`HELIX_CBMC_BROKEN_MODEL`): omits the `(live >> 4) == 0`
+    // `effTier` clamp and verifies CBMC synthesizes a concrete `live < 16`
+    // tie-break inversion counterexample!
+    // -------------------------------------------------------------------------
+    uint32_t symIdA = nondet_uint32();
+    uint32_t symIdB = nondet_uint32();
+    uint32_t symFreqA = nondet_uint32();
+    uint32_t symFreqB = nondet_uint32();
+#ifdef __CPROVER__
+    extern size_t nondet_size(void);
+    size_t symLiveA = nondet_size();
+    size_t symLiveB = nondet_size();
+    __CPROVER_assume(symIdA < symIdB);
+    __CPROVER_assume(symFreqA <= 15U && symFreqB <= 15U);
+#else
+    size_t symLiveA = 16U;
+    size_t symLiveB = 17U;
+    symIdA = 5U;
+    symIdB = 10U;
+    symFreqA = 4U;
+    symFreqB = 0U;
+#endif
+    TrackedRegionEntry eA = {
+        .id = symIdA,
+        .span = 1U,
+        .hotFreq = (uint8_t)symFreqA,
+        .pad = 0U,
+        .liveBytes = symLiveA,
+    };
+    TrackedRegionEntry eB = {
+        .id = symIdB,
+        .span = 1U,
+        .hotFreq = (uint8_t)symFreqB,
+        .pad = 0U,
+        .liveBytes = symLiveB,
+    };
+    uint64_t scoreA = trackedRegionSortScore(&eA);
+    uint64_t scoreB = trackedRegionSortScore(&eB);
+#ifdef __CPROVER__
+    __CPROVER_assume((uint64_t)symLiveA <= HELIX_TRACKED_SORT_MAX_LIVE_GUARD &&
+                     (uint64_t)symLiveB <= HELIX_TRACKED_SORT_MAX_LIVE_GUARD);
+#endif
+    assert(scoreA < (1ULL << 62) && scoreB < (1ULL << 62));
+    uint64_t keyA = trackedRegionSortKey(&eA);
+    uint64_t keyB = trackedRegionSortKey(&eB);
+    int cmpAB = compareTrackedRegionByLiveBytes(&eA, &eB);
+    int cmpBA = compareTrackedRegionByLiveBytes(&eB, &eA);
+    assert(cmpAB != 0 && cmpBA == -cmpAB);
+    assert((keyA <= keyB) == (cmpAB < 0));
+    assert((keyB < keyA) == (cmpBA < 0));
+#ifdef HELIX_CBMC_BROKEN_MODEL
+    uint64_t brokenKeyA = (scoreA << 2) | (3ULL - (uint64_t)(eA.hotFreq >> 2));
+    uint64_t brokenKeyB = (scoreB << 2) | (3ULL - (uint64_t)(eB.hotFreq >> 2));
+    assert((brokenKeyA <= brokenKeyB) == (cmpAB < 0));
+#endif
+    return 0;
 #else
     HelixRegion regions[CBMC_REGIONS];
     const size_t regionSize = (size_t)512U << 20; // 512 MiB -> 3 GiB total heap

@@ -3,6 +3,7 @@
 
 #include "HelixGrouping.h"
 #include "HelixFreqSketch.h"
+#include "HelixSimd.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,18 +20,21 @@ _Static_assert(HELIX_MEDIUM_SUPER_SPAN <= UINT16_MAX,
 
 static inline uint64_t trackedRegionSortScore(const TrackedRegionEntry *r) {
     // Bounded +0% / +6.25% / +12.5% / +18.75% sort penalty for chronically
-    // hot-mutating Old regions (`hotFreq >= 4`, max 15 -> tier 0..3). Computed
-    // in 64-bit so 32-bit ILP32 512 MiB regions never overflow, preserving a
-    // strict weak ordering (with deterministic region-ID tie-break) while
-    // leaving exact `liveBytes` untouched.
+    // hot-mutating Old regions (`hotFreq` in 0..15 -> `tier` in 0..3). Computed
+    // in 64-bit shift-add so 32-bit ILP32 / Playdate targets avoid 64-bit
+    // multiply helpers and never overflow, preserving a strict weak ordering
+    // (with deterministic region-ID tie-break) while leaving exact `liveBytes`
+    // untouched.
     uint64_t live = (uint64_t)r->liveBytes;
-    uint64_t tier = (uint64_t)(r->hotFreq >> 2);
-    return live + ((live >> 4) * tier);
+    uint64_t units = live >> 4;
+    uint64_t tier = (uint64_t)((r->hotFreq & 0x0FU) >> 2);
+    uint64_t penalty =
+        ((tier & 1ULL) ? units : 0ULL) + ((tier & 2ULL) ? (units << 1) : 0ULL);
+    return live + penalty;
 }
 
-static int compareTrackedRegionByLiveBytes(const void *a, const void *b) {
-    const TrackedRegionEntry *ra = (const TrackedRegionEntry *)a;
-    const TrackedRegionEntry *rb = (const TrackedRegionEntry *)b;
+static inline int compareTrackedEntriesInline(const TrackedRegionEntry *ra,
+                                              const TrackedRegionEntry *rb) {
     uint64_t aScore = trackedRegionSortScore(ra);
     uint64_t bScore = trackedRegionSortScore(rb);
     if (aScore < bScore)
@@ -46,6 +50,168 @@ static int compareTrackedRegionByLiveBytes(const void *a, const void *b) {
     if (ra->id > rb->id)
         return 1;
     return 0;
+}
+
+static int compareTrackedRegionByLiveBytes(const void *a, const void *b) {
+    return compareTrackedEntriesInline((const TrackedRegionEntry *)a,
+                                       (const TrackedRegionEntry *)b);
+}
+
+static inline void insertionSortTrackedRange(TrackedRegionEntry *arr,
+                                             uint32_t lo, uint32_t hi) {
+    for (uint32_t i = lo + 1U; i < hi; i++) {
+        TrackedRegionEntry key = arr[i];
+        uint32_t j = i;
+        while (j > lo && compareTrackedEntriesInline(&arr[j - 1U], &key) > 0) {
+            arr[j] = arr[j - 1U];
+            j--;
+        }
+        arr[j] = key;
+    }
+}
+
+// Raw `liveBytes` upper bound (`2^61 - 1` > 2.3 EiB/region) guaranteeing BOTH
+// zero 64-bit wraparound in `score = live + (live >> 4) * tier` (max `19/16 *
+// live < 2^62`) AND zero overflow in `score << 2` for `trackedRegionSortKey`.
+#define HELIX_TRACKED_SORT_MAX_LIVE_GUARD ((1ULL << 61) - 1ULL)
+
+// Pack `(score, liveBytes)` lexicographic order into a single 64-bit unsigned
+// key (`id` tie-break is preserved automatically by stable radix sorting over
+// ascending-`id` input):
+//   - Within any fixed `tier = (hotFreq & 0xF) >> 2` in `0..3`, `live +
+//     (live >> 4) * tier` is strictly increasing in `live` for all
+//     `live <= HELIX_TRACKED_SORT_MAX_LIVE_GUARD`.
+//   - When `(live >> 4) == 0` (`live < 16`), `tier` contributes 0 (`score ==
+//     live`), so `effTier = 0` gives identical keys across tiers and falls
+//     through to ascending `id`.
+//   - When `(live >> 4) >= 1` and `score_A == score_B`, `live_A < live_B` holds
+//     iff `tier_A > tier_B` (`(3 - effTier_A) < (3 - effTier_B)`).
+static inline uint64_t trackedRegionSortKey(const TrackedRegionEntry *r) {
+    uint64_t live = (uint64_t)r->liveBytes;
+    uint64_t units = live >> 4;
+    uint64_t tier = (uint64_t)((r->hotFreq & 0x0FU) >> 2);
+    uint64_t effTier = (units != 0ULL) ? tier : 0ULL;
+    uint64_t penalty = ((effTier & 1ULL) ? units : 0ULL) +
+                       ((effTier & 2ULL) ? (units << 1) : 0ULL);
+    uint64_t score = live + penalty;
+    return (score << 2) | (3ULL - effTier);
+}
+
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(TARGET_PLAYDATE)
+#define HELIX_GROUPING_INLINE_SORT_CAP 64U
+#else
+#define HELIX_GROUPING_INLINE_SORT_CAP 32U
+#endif
+
+// Exact O(N) byte-skipping 256-bucket LSD radix sort over ascending-`id`
+// `TrackedRegionEntry[0..n-1]`:
+//   - Skips all constant byte slices via 64B SIMD `HelixSimd_XorDiffOr64` and
+//     single-bucket `counts[b] == n` checks (typically 2-3 passes).
+//   - Allocates only a single 1 KiB `uint32_t counts[256]` histogram per pass
+//     (and zero heap/stack histogram on NO_MMU / Playdate `n <= 64`).
+//   - Mathematically 100% element-for-element identical to `qsort` with
+//     `compareTrackedRegionByLiveBytes`.
+static void sortTrackedRegionsRadix(TrackedRegionEntry *tracked, uint32_t n) {
+    const size_t perElemScratch =
+        sizeof(TrackedRegionEntry) + 2U * sizeof(uint64_t);
+    if (n <= HELIX_GROUPING_INLINE_SORT_CAP) {
+        insertionSortTrackedRange(tracked, 0U, n);
+        return;
+    }
+    if ((size_t)n > (SIZE_MAX / perElemScratch)) {
+        qsort(tracked, n, sizeof(TrackedRegionEntry),
+              compareTrackedRegionByLiveBytes);
+        return;
+    }
+
+    uint64_t maxLiveGuard = 0ULL;
+    for (uint32_t g = 0U; g < n; g++) {
+        maxLiveGuard |= (uint64_t)tracked[g].liveBytes;
+    }
+    if (UNLIKELY(maxLiveGuard > HELIX_TRACKED_SORT_MAX_LIVE_GUARD)) {
+        qsort(tracked, n, sizeof(TrackedRegionEntry),
+              compareTrackedRegionByLiveBytes);
+        return;
+    }
+
+    const size_t entryBytes = (size_t)n * sizeof(TrackedRegionEntry);
+    const size_t keyBytes = (size_t)n * 2U * sizeof(uint64_t);
+    void *scratch = malloc(entryBytes + keyBytes);
+    if (UNLIKELY(scratch == NULL)) {
+        qsort(tracked, n, sizeof(TrackedRegionEntry),
+              compareTrackedRegionByLiveBytes);
+        return;
+    }
+    TrackedRegionEntry *aux = (TrackedRegionEntry *)scratch;
+    uint64_t *keysA = (uint64_t *)((uint8_t *)scratch + entryBytes);
+    uint64_t *keysB = keysA + n;
+
+    uint32_t i = 0U;
+    for (; i + 4U <= n; i += 4U) {
+        keysA[i + 0U] = trackedRegionSortKey(&tracked[i + 0U]);
+        keysA[i + 1U] = trackedRegionSortKey(&tracked[i + 1U]);
+        keysA[i + 2U] = trackedRegionSortKey(&tracked[i + 2U]);
+        keysA[i + 3U] = trackedRegionSortKey(&tracked[i + 3U]);
+    }
+    for (; i < n; i++) {
+        keysA[i] = trackedRegionSortKey(&tracked[i]);
+    }
+
+    uint64_t diffBits = HelixSimd_XorDiffOr64(keysA, n);
+    TrackedRegionEntry *srcE = tracked;
+    TrackedRegionEntry *dstE = aux;
+    uint64_t *srcK = keysA;
+    uint64_t *dstK = keysB;
+
+    if (diffBits != 0ULL) {
+        for (uint32_t shift = 0U; shift < 64U; shift += 8U) {
+            if (((diffBits >> shift) & 0xFFULL) == 0ULL) {
+                continue;
+            }
+            uint32_t counts[256];
+            memset(counts, 0, sizeof(counts));
+            uint32_t k = 0U;
+            for (; k + 4U <= n; k += 4U) {
+                counts[(srcK[k + 0U] >> shift) & 0xFFULL]++;
+                counts[(srcK[k + 1U] >> shift) & 0xFFULL]++;
+                counts[(srcK[k + 2U] >> shift) & 0xFFULL]++;
+                counts[(srcK[k + 3U] >> shift) & 0xFFULL]++;
+            }
+            for (; k < n; k++) {
+                counts[(srcK[k] >> shift) & 0xFFULL]++;
+            }
+            uint32_t firstBucket = (uint32_t)((srcK[0] >> shift) & 0xFFULL);
+            if (counts[firstBucket] == n) {
+                continue;
+            }
+            uint32_t sum = 0U;
+            for (uint32_t b = 0U; b < 256U; b++) {
+                uint32_t c = counts[b];
+                counts[b] = sum;
+                sum += c;
+            }
+            for (uint32_t idx = 0U; idx < n; idx++) {
+                if (idx + 16U < n) {
+                    HelixSwar_PrefetchReadL1(&srcE[idx + 16U]);
+                }
+                uint64_t kv = srcK[idx];
+                uint32_t pos = counts[(kv >> shift) & 0xFFULL]++;
+                dstE[pos] = srcE[idx];
+                dstK[pos] = kv;
+            }
+            TrackedRegionEntry *tmpE = srcE;
+            srcE = dstE;
+            dstE = tmpE;
+            uint64_t *tmpK = srcK;
+            srcK = dstK;
+            dstK = tmpK;
+        }
+        if (srcE != tracked) {
+            memcpy(tracked, srcE, entryBytes);
+        }
+    }
+
+    free(scratch);
 }
 
 void HelixGroupPlan_Init(HelixGroupPlan *plan) {
@@ -173,6 +339,7 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
     uint32_t trackedCount = 0;
     uint32_t totalTrackedRegions = 0;
     bool hasAnySuper = false;
+    bool alreadySorted = true;
 
     // Lines 1-6: Collect eligible old regions whose live ratio < threshold and
     // that are not pinned. 4x Logical Medium Super-Regions (`SUPER_HEAD` +
@@ -295,6 +462,11 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
             tracked[trackedCount].hotFreq = hotFreq;
             tracked[trackedCount].pad = 0U;
             tracked[trackedCount].liveBytes = liveBytes;
+            if (alreadySorted && trackedCount > 0U &&
+                compareTrackedEntriesInline(&tracked[trackedCount - 1U],
+                                            &tracked[trackedCount]) > 0) {
+                alreadySorted = false;
+            }
             trackedCount++;
             totalTrackedRegions += span;
         }
@@ -305,9 +477,17 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         return;
     }
 
-    // Line 8: Sort tracked list ascending by live bytes.
-    qsort(tracked, trackedCount, sizeof(TrackedRegionEntry),
-          compareTrackedRegionByLiveBytes);
+    // Line 8: Sort tracked list ascending by penalized survival score, exact
+    // liveBytes, and regionId in O(N) via SIMD byte-skipping 256-radix sort
+    // (or zero-malloc inline insertion sort when <= inline cap).
+    if (!alreadySorted) {
+        if (regionCount <= HELIX_GROUPING_INLINE_SORT_CAP ||
+            trackedCount <= HELIX_GROUPING_INLINE_SORT_CAP) {
+            insertionSortTrackedRange(tracked, 0U, trackedCount);
+        } else {
+            sortTrackedRegionsRadix(tracked, trackedCount);
+        }
+    }
 
     // Line 9: Estimate free bytes available for the first group's evacuation.
     size_t estimatedFreeBytes = HelixGrouping_EstimateFreeSpace(input);

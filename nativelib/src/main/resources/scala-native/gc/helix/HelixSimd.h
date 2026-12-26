@@ -1391,4 +1391,70 @@ static inline uint64_t HelixSimd_CyclicRangeMask64(uint32_t startBit,
     return HelixSimd_Rotl64(baseMask, startBit);
 }
 
+// 8-wide 64-byte SIMD bitwise-difference OR reduction: computes
+// `OR_{i=0..n-1} (vals[i] ^ vals[0])` at 64B/iter (NEON / AVX2 / SSE2) so
+// byte-skipping 256-radix region sorting skips constant byte slices in O(1).
+static inline uint64_t HelixSimd_XorDiffOr64(const uint64_t *vals, size_t n) {
+    if (n <= 1U) {
+        return 0ULL;
+    }
+    const uint64_t ref = vals[0];
+    size_t i = 1U;
+    uint64_t acc = 0ULL;
+#if defined(HELIX_SIMD_NEON)
+    uint64x2_t refV = vdupq_n_u64(ref);
+    uint64x2_t or01 = vdupq_n_u64(0ULL);
+    uint64x2_t or23 = vdupq_n_u64(0ULL);
+    for (; i + 8U <= n; i += 8U) {
+        uint64x2_t d0 = veorq_u64(vld1q_u64(vals + i + 0U), refV);
+        uint64x2_t d1 = veorq_u64(vld1q_u64(vals + i + 2U), refV);
+        uint64x2_t d2 = veorq_u64(vld1q_u64(vals + i + 4U), refV);
+        uint64x2_t d3 = veorq_u64(vld1q_u64(vals + i + 6U), refV);
+        or01 = vorrq_u64(or01, vorrq_u64(d0, d1));
+        or23 = vorrq_u64(or23, vorrq_u64(d2, d3));
+    }
+    uint64x2_t merged = vorrq_u64(or01, or23);
+    acc = vgetq_lane_u64(merged, 0) | vgetq_lane_u64(merged, 1);
+#elif defined(HELIX_SIMD_AVX2)
+    __m256i refV = _mm256_set1_epi64x((long long)ref);
+    __m256i or0 = _mm256_setzero_si256();
+    __m256i or1 = _mm256_setzero_si256();
+    for (; i + 8U <= n; i += 8U) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(vals + i + 0U));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(vals + i + 4U));
+        or0 = _mm256_or_si256(or0, _mm256_xor_si256(v0, refV));
+        or1 = _mm256_or_si256(or1, _mm256_xor_si256(v1, refV));
+    }
+    __m256i merged = _mm256_or_si256(or0, or1);
+    __m128i lo = _mm256_castsi256_si128(merged);
+    __m128i hi = _mm256_extracti128_si256(merged, 1);
+    __m128i m128 = _mm_or_si128(lo, hi);
+    acc = (uint64_t)_mm_cvtsi128_si64(m128) |
+          (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(m128, 8));
+#elif defined(HELIX_SIMD_SSE2) && (UINTPTR_MAX == UINT64_MAX)
+    __m128i refV = _mm_set1_epi64x((long long)ref);
+    __m128i or0 = _mm_setzero_si128();
+    __m128i or1 = _mm_setzero_si128();
+    for (; i + 8U <= n; i += 8U) {
+        __m128i d0 = _mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(vals + i + 0U)), refV);
+        __m128i d1 = _mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(vals + i + 2U)), refV);
+        __m128i d2 = _mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(vals + i + 4U)), refV);
+        __m128i d3 = _mm_xor_si128(
+            _mm_loadu_si128((const __m128i *)(vals + i + 6U)), refV);
+        or0 = _mm_or_si128(or0, _mm_or_si128(d0, d1));
+        or1 = _mm_or_si128(or1, _mm_or_si128(d2, d3));
+    }
+    __m128i m128 = _mm_or_si128(or0, or1);
+    acc = (uint64_t)_mm_cvtsi128_si64(m128) |
+          (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(m128, 8));
+#endif
+    for (; i < n; i++) {
+        acc |= (vals[i] ^ ref);
+    }
+    return acc;
+}
+
 #endif // HELIX_SIMD_H

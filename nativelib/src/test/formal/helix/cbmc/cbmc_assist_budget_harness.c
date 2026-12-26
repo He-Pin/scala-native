@@ -53,6 +53,7 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
 void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                           HelixLocalStack *youngStack,
                           HelixLocalStack *weakStack, HelixSpanLocal *spans,
+                          HelixLiveBytesCache *liveCache,
                           bool pinConservative) {
     (void)heap;
     (void)obj;
@@ -60,6 +61,7 @@ void helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
     (void)youngStack;
     (void)weakStack;
     (void)spans;
+    (void)liveCache;
     (void)pinConservative;
 }
 HELIX_INTERNAL Object *helix_evacuateObjectImpl(
@@ -91,6 +93,7 @@ static bool nondet_bool(void) { return true; }
 #endif
 
 static HelixHeap g_heap;
+static HelixRegion g_cacheRegions[4];
 
 int main(void) {
     uint32_t committed = nondet_uint32();
@@ -186,6 +189,76 @@ int main(void) {
         HelixAssist_ComputeOldTriggerRegions(&g_heap, committed, completedOld);
     assert(oldTrig >= 1U);
     assert(oldTrig <= committed);
+
+    // Bit-precise proof of production `HelixLiveBytesCache` (64-slot on LP64,
+    // 8-slot on ILP32 / NO_MMU) across symbolic region IDs, forced slot
+    // collisions, u32 overflow flush, and NULL-cache direct fallback.
+    {
+        for (uint32_t i = 0U; i < 4U; i++) {
+            atomic_init(&g_cacheRegions[i].liveBytes, (size_t)0U);
+        }
+        g_heap.regions = g_cacheRegions;
+        uint32_t rA = nondet_uint32();
+        uint32_t rB = nondet_uint32();
+        uint32_t s1 = nondet_uint32();
+        uint32_t s2 = nondet_uint32();
+        uint32_t s3 = nondet_uint32();
+#ifdef __CPROVER__
+        __CPROVER_assume(rA < 4U && rB < 4U);
+        __CPROVER_assume(s1 <= 65536U && s2 <= 65536U);
+#else
+        rA = 0U;
+        rB = 1U;
+        s1 = 128U;
+        s2 = 256U;
+        s3 = 0xFFFFFF00U;
+#endif
+        size_t expBytes[4] = {0U, 0U, 0U, 0U};
+        HelixLiveBytesCache lbc;
+        // Leave `lbc.slots` uninitialized on stack to prove `dirtyMask`
+        // sparse-set lazy init never reads uninitialized slot memory!
+        HelixLiveBytesCache_Init(&lbc);
+        assert(lbc.dirtyMask == 0ULL);
+
+        HelixLiveBytesCache_Add(&g_heap, &lbc, rA, (size_t)s1);
+        expBytes[rA] += (size_t)s1;
+        // Force a guaranteed direct-mapped slot collision by pre-seeding the
+        // exact hash slot of `rA` with a distinct region `(rA + 1) & 3` when
+        // testing eviction, plus an arbitrary `rB` sequence and u32-wraparound
+        // accumulation (`s1 + s3` allowed to exceed `UINT32_MAX`).
+        uint32_t rColl = (rA + 1U) & 3U;
+        uint32_t slotA = (uint32_t)((rA * 2654435761U) >>
+                                    (32U - HELIX_LIVE_BYTES_CACHE_SHIFT));
+        assert(slotA < HELIX_LIVE_BYTES_CACHE_SLOTS);
+        HelixLiveBytesCache_Add(&g_heap, &lbc, rB, (size_t)s2);
+        expBytes[rB] += (size_t)s2;
+        if ((lbc.dirtyMask & (1ULL << slotA)) != 0ULL &&
+            lbc.slots[slotA].regionId == rA) {
+            // Directly exercise colliding-region eviction on `slotA` even
+            // within the compact 4-region mock array: replace with `rColl`
+            // after flushing `lbc.slots[slotA].bytes`, then re-hit `rA` with
+            // `s3` (covering u32 wraparound guard `cur + sz < cur`).
+            HelixLiveBytesCache_Flush(&g_heap, &lbc);
+            assert(lbc.dirtyMask == 0ULL);
+            lbc.dirtyMask = (1ULL << slotA);
+            lbc.slots[slotA].regionId = rColl;
+            lbc.slots[slotA].bytes = 64U;
+            expBytes[rColl] += 64U;
+        }
+        HelixLiveBytesCache_Add(&g_heap, &lbc, rA, (size_t)s3);
+        expBytes[rA] += (size_t)s3;
+        HelixLiveBytesCache_Add(&g_heap, &lbc, rA, (size_t)s1);
+        expBytes[rA] += (size_t)s1;
+        HelixLiveBytesCache_Add(&g_heap, NULL, rB, 32U);
+        expBytes[rB] += 32U;
+
+        HelixLiveBytesCache_Flush(&g_heap, &lbc);
+        assert(lbc.dirtyMask == 0ULL);
+        for (uint32_t i = 0U; i < 4U; i++) {
+            assert(atomic_load_explicit(&g_cacheRegions[i].liveBytes,
+                                        memory_order_relaxed) == expBytes[i]);
+        }
+    }
 
 #ifdef HELIX_CBMC_BROKEN_MODEL
     // Negative self-test: claim `toSpaceRes` is always 0 on fixed-cap heaps;

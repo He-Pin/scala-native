@@ -94,6 +94,9 @@ void GC_Log_Init(void) {
 
     // Default output to stderr
     GC_logOutput = stderr;
+#if GC_LOG_SHOW_TIME && !defined(_WIN32)
+    tzset();
+#endif
 
     // Check for log file redirection. An empty GC_LOG_FILE selects stderr
     // also when a log file was set in the build.
@@ -161,12 +164,15 @@ void GC_Log_Write(GC_LogLevel level, const char *prefix, const char *format,
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    // localtime() returns one static struct shared by all logging threads.
-    struct tm tm_info = {0};
-    localtime_r(&tv.tv_sec, &tm_info);
-    written = snprintf(buffer + offset, remaining, "[%02d:%02d:%02d.%03d] ",
-                       tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec,
-                       (int)(tv.tv_usec / 1000));
+    struct tm tm_buf;
+    struct tm *tm_info = localtime_r(&tv.tv_sec, &tm_buf);
+    if (tm_info != NULL) {
+        written = snprintf(buffer + offset, remaining, "[%02d:%02d:%02d.%03d] ",
+                           tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec,
+                           (int)(tv.tv_usec / 1000));
+    } else {
+        written = 0;
+    }
 #endif
     if (written > 0 && written < remaining) {
         offset += written;

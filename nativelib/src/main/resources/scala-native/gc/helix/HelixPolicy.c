@@ -1173,15 +1173,19 @@ uint32_t HelixPolicy_ConstructGroupsFlat(
         return 0U;
     }
 
-    // `calloc` may return less than the cache-line alignment of `HelixRegion`.
-    void *regionsMem =
-        calloc((size_t)totalCommittedRegions + 1U, sizeof(HelixRegion));
-    if (regionsMem == NULL) {
+    const size_t regAlign = _Alignof(HelixRegion);
+    if ((size_t)totalCommittedRegions >
+        (SIZE_MAX - regAlign) / sizeof(HelixRegion)) {
+        return 0U;
+    }
+    const size_t regBytes = (size_t)totalCommittedRegions * sizeof(HelixRegion);
+    void *regionsRaw = calloc(1U, regBytes + regAlign);
+    if (regionsRaw == NULL) {
         return 0U;
     }
     HelixRegion *regions =
-        (HelixRegion *)(((uintptr_t)regionsMem + _Alignof(HelixRegion) - 1U) &
-                        ~(uintptr_t)(_Alignof(HelixRegion) - 1U));
+        (HelixRegion *)(((uintptr_t)regionsRaw + (uintptr_t)(regAlign - 1U)) &
+                        ~(uintptr_t)(regAlign - 1U));
     for (uint32_t k = 0U; k < oldCount; k++) {
         HelixRegion *r = &regions[k];
         r->id = k;
@@ -1238,7 +1242,7 @@ uint32_t HelixPolicy_ConstructGroupsFlat(
         }
     }
     HelixGroupPlan_Destroy(&plan);
-    free(regionsMem);
+    free(regionsRaw);
     return groupCount;
 }
 #endif // !HELIX_POLICY_NO_GROUPING

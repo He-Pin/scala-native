@@ -766,10 +766,39 @@ int main(void) {
         assert(HelixFreqSketch64_HalveCount(NULL) == 0ULL);
     }
 
+    // =========================================================================
+    // 9. Production `HelixSimd_XorDiffOr64` Bit-Exact Multi-Lane + Tail Proof
+    // =========================================================================
+    {
+        uint64_t v11[11];
+        size_t symN = nondet_size();
+#ifdef __CPROVER__
+        __CPROVER_assume(symN <= 11U);
+#else
+        symN = 11U;
+#endif
+        for (size_t i = 0U; i < 11U; i++) {
+            v11[i] = nondet_uint64();
+        }
+        uint64_t expDiff = 0ULL;
+        if (symN > 1U) {
+            uint64_t ref0 = v11[0];
+            for (size_t i = 1U; i < symN; i++) {
+                expDiff |= (v11[i] ^ ref0);
+            }
+        }
+        assert(HelixSimd_XorDiffOr64(v11, symN) == expDiff);
+
+        uint64_t cVal = v11[0];
+        uint64_t same11[11] = {cVal, cVal, cVal, cVal, cVal, cVal,
+                               cVal, cVal, cVal, cVal, cVal};
+        assert(HelixSimd_XorDiffOr64(same11, symN) == 0ULL);
+    }
+
 #ifdef HELIX_CBMC_BROKEN_MODEL
-    // Gate A (placed AFTER ALL 7 `__CPROVER_assume` chains across Sections
-    // 1..8): proves BOTH
-    // (a) the entire proof path through Sections 1..8 is reachable /
+    // Gate A (placed AFTER ALL `__CPROVER_assume` chains across Sections
+    // 1..9): proves BOTH
+    // (a) the entire proof path through Sections 1..9 is reachable /
     // non-vacuous
     //     (any UNSAT assume would make this unreachable and fail Gate A!), AND
     // (b) a buggy unbiased signed comparison disagrees with production

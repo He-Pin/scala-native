@@ -211,6 +211,9 @@ static const HelixTestEntry kHelixTests[] = {
      test_wave_d3_lazy_metadata_publish_race},
     {"embedded_caffeine", "test_stream_ttsp_admit_and_zero_cset_guards",
      test_stream_ttsp_admit_and_zero_cset_guards},
+    {"embedded_caffeine",
+     "test_live_bytes_cache_lsd_grouping_and_parallel_special_prune",
+     test_live_bytes_cache_lsd_grouping_and_parallel_special_prune},
 
     // Statepoint & precise-stack suite (helix-directbc)
 #if UINTPTR_MAX == UINT64_MAX // stack map slots are 8 bytes

@@ -235,14 +235,8 @@ NOINLINE void test_striped_active_region_pool_and_anti_orphan_race(void) {
     //   1 GiB (4096 x 256 KB)   -> 8 stripes
     //   4 GiB (16384 x 256 KB)  -> 16 stripes (HELIX_ACTIVE_REGION_STRIPES)
     HelixActivePool_Init(&probePool);
-    size_t sizedHeapAlign = _Alignof(HelixHeap);
-    size_t sizedHeapBytes =
-        ((sizeof(HelixHeap) + sizedHeapAlign - 1U) / sizedHeapAlign) *
-        sizedHeapAlign;
-    HelixHeap *sizedHeap =
-        (HelixHeap *)aligned_alloc(sizedHeapAlign, sizedHeapBytes);
+    HelixHeap *sizedHeap = helixTestAllocZeroedHeap();
     assert(sizedHeap != NULL);
-    memset(sizedHeap, 0, sizeof(HelixHeap));
     sizedHeap->regionShift = 18U;                    // 256 KB
     atomic_init(&sizedHeap->committedRegions, 256U); // 64 MiB
     for (int i = 0; i < 8; i++) {
@@ -2258,9 +2252,8 @@ static NOINLINE void test44_allocRaceOwner(_Atomic(uintptr_t) *raceOwnerRoot,
 
 #define TEST44_ADDR_MASK ((uintptr_t)0x5A5A5A5A5A5A5A5AULL)
 
-static NOINLINE
-    uintptr_t test44_setupCaptureRaceYoungTarget(MockCapturedStack *raceStack,
-                                                 uint32_t *outReg) {
+static NOINLINE uintptr_t test44_setupCaptureRaceYoungTarget(
+    MockCapturedStack *raceStack, uint32_t *outReg) {
     HelixMutatorThread_RetireBuffers(currentMutatorThread);
     HelixActivePool_ResetSlots(&helixHeap.activeYoungPool);
     TestNode *yRace = allocNode(445100ULL);
@@ -4622,20 +4615,23 @@ NOINLINE void test_round2_satb_corun_bridge_full_oom_and_compact_pacing(void) {
     HelixSpanRingPool_Clear(helixHeap.oldSpanRing);
     HelixLocalStack mfOldSt, mfYoungSt, mfWeakSt;
     HelixSpanLocal mfSpans;
+    HelixLiveBytesCache mfLiveCache;
     HelixLocalStack_Init(&mfOldSt, &helixHeap.oldMarkQueue);
     HelixLocalStack_Init(&mfYoungSt, &helixHeap.oldMarkYoungQueue);
     HelixLocalStack_Init(&mfWeakSt, &helixHeap.oldWeakRefQueue);
     HelixSpanLocal_Init(&mfSpans, helixHeap.oldSpanRing);
+    HelixLiveBytesCache_Init(&mfLiveCache);
     // Call 1 must enqueue post-TAMS `midFwdDst` onto `oldMarkYoungQueue`; Call
     // 2 must be deduplicated cleanly via `liveBitmap(midFwdSrc)`.
     helix_markObjectLive(&helixHeap, (Object *)midFwdSrc, &mfOldSt, &mfYoungSt,
-                         &mfWeakSt, &mfSpans, true);
+                         &mfWeakSt, &mfSpans, &mfLiveCache, true);
     helix_markObjectLive(&helixHeap, (Object *)midFwdSrc, &mfOldSt, &mfYoungSt,
-                         &mfWeakSt, &mfSpans, true);
+                         &mfWeakSt, &mfSpans, &mfLiveCache, true);
     HelixLocalStack_Flush(&mfOldSt);
     HelixLocalStack_Flush(&mfYoungSt);
     HelixLocalStack_Flush(&mfWeakSt);
     HelixSpanLocal_Flush(&mfSpans);
+    HelixLiveBytesCache_Flush(&helixHeap, &mfLiveCache);
     assert(HelixBitmap_Test(
         &helixHeap.liveBitmap,
         HelixHeap_GranuleIndex(&helixHeap, (uintptr_t)midFwdSrc)));

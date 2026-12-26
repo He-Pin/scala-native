@@ -38,4 +38,14 @@
         *(p) = _old & (v);                                                     \
         _old;                                                                  \
     })
+#undef atomic_flag_test_and_set_explicit
+#define atomic_flag_test_and_set_explicit(p, mo)                               \
+    ({                                                                         \
+        _Bool *_fp = (_Bool *)(void *)(p);                                     \
+        _Bool _old = *_fp;                                                     \
+        *_fp = 1;                                                              \
+        _old;                                                                  \
+    })
+#undef atomic_flag_clear_explicit
+#define atomic_flag_clear_explicit(p, mo) ((void)(*(_Bool *)(void *)(p) = 0))
 #endif

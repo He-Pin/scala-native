@@ -96,6 +96,88 @@ typedef struct HelixYoungWorkerStats {
     uint64_t promotedBytes;
 } HelixYoungWorkerStats;
 
+// Thread-local direct-mapped liveBytes batching cache with a 64-bit sparse
+// dirtyMask (`Init` = 1 store, `Flush` = O(popcount) via `ctz64`).
+// Sized to 8 slots (72B stack frame) on Playdate / NO_MMU / 32-bit ILP32 MCUs
+// and 64 slots (520B stack frame) on 64-bit multi-core hosts.
+#if defined(SCALANATIVE_GC_HELIX_NO_MMU) || defined(TARGET_PLAYDATE) ||        \
+    (UINTPTR_MAX == UINT32_MAX)
+#define HELIX_LIVE_BYTES_CACHE_SHIFT 3U
+#define HELIX_LIVE_BYTES_CACHE_SLOTS 8U
+#else
+#define HELIX_LIVE_BYTES_CACHE_SHIFT 6U
+#define HELIX_LIVE_BYTES_CACHE_SLOTS 64U
+#endif
+
+typedef struct HelixLiveBytesSlot {
+    uint32_t regionId;
+    uint32_t bytes;
+} HelixLiveBytesSlot;
+
+typedef struct HelixLiveBytesCache {
+    uint64_t dirtyMask;
+    HelixLiveBytesSlot slots[HELIX_LIVE_BYTES_CACHE_SLOTS];
+} HelixLiveBytesCache;
+
+static inline void HelixLiveBytesCache_Init(HelixLiveBytesCache *cache) {
+    cache->dirtyMask = 0ULL;
+}
+
+static inline void HelixLiveBytesCache_Flush(HelixHeap *heap,
+                                             HelixLiveBytesCache *cache) {
+    if (cache == NULL) {
+        return;
+    }
+    uint64_t mask = cache->dirtyMask;
+    if (mask == 0ULL) {
+        return;
+    }
+    while (mask != 0ULL) {
+        unsigned idx = HelixSwar_Ctz64(mask);
+        mask = HelixSwar_ClearLowestBit64(mask);
+        HelixLiveBytesSlot s = cache->slots[idx];
+        if (s.bytes > 0U) {
+            atomic_fetch_add_explicit(&heap->regions[s.regionId].liveBytes,
+                                      (size_t)s.bytes, memory_order_relaxed);
+        }
+    }
+    cache->dirtyMask = 0ULL;
+}
+
+static inline void HelixLiveBytesCache_Add(HelixHeap *heap,
+                                           HelixLiveBytesCache *cache,
+                                           uint32_t rIdx, size_t sz) {
+    if (UNLIKELY(sz == 0U)) {
+        return;
+    }
+    if (UNLIKELY(cache == NULL || sz > (size_t)UINT32_MAX)) {
+        atomic_fetch_add_explicit(&heap->regions[rIdx].liveBytes, sz,
+                                  memory_order_relaxed);
+        return;
+    }
+    uint32_t idx = (uint32_t)((rIdx * 2654435761U) >>
+                              (32U - HELIX_LIVE_BYTES_CACHE_SHIFT));
+    uint64_t bit = 1ULL << idx;
+    if ((cache->dirtyMask & bit) == 0ULL) {
+        cache->dirtyMask |= bit;
+        cache->slots[idx].regionId = rIdx;
+        cache->slots[idx].bytes = (uint32_t)sz;
+        return;
+    }
+    HelixLiveBytesSlot *slot = &cache->slots[idx];
+    if (LIKELY(slot->regionId == rIdx &&
+               sz <= (size_t)(UINT32_MAX - slot->bytes))) {
+        slot->bytes += (uint32_t)sz;
+        return;
+    }
+    if (slot->bytes > 0U) {
+        atomic_fetch_add_explicit(&heap->regions[slot->regionId].liveBytes,
+                                  (size_t)slot->bytes, memory_order_relaxed);
+    }
+    slot->regionId = rIdx;
+    slot->bytes = (uint32_t)sz;
+}
+
 typedef struct YoungSlotCtx {
     bool keepCardDirty;
     bool keepOldDeltaDirty;
@@ -113,6 +195,7 @@ typedef struct YoungSlotCtx {
     HelixLocalStack *oldMarkYoungStack;
     HelixLocalStack *oldWeakStack;
     HelixSpanLocal *oldSpanQueue;
+    HelixLiveBytesCache *oldLiveCache;
     HelixYoungPlabSet *youngPlabs;
     HelixAllocBuffer *oldPlab;
     HelixAllocBuffer *oldLeafPlab;
@@ -642,6 +725,7 @@ typedef struct HelixStwRootScanState {
     int32_t filterGroupId;
     bool useYoungBits;
     const uint64_t *youngBits;
+    HelixSpecialEntry *specialEntries;
     atomic_uintptr_t mutatorCursor;
     atomic_uintptr_t customRootCursor;
     atomic_size_t specialCursor;
@@ -659,8 +743,9 @@ typedef struct HelixStwRootScanState {
 } HelixStwRootScanState;
 
 // Ephemeral stack-allocated work-stealing descriptors for parallel STW
-// emergency rescue (`HELIX_TASK_STW_RESCUE_PINNED`) and forwarded-shell scrub
-// (`HELIX_TASK_STW_SCRUB_PINNED`).
+// emergency rescue (`HELIX_TASK_STW_RESCUE_PINNED`), forwarded-shell scrub
+// (`HELIX_TASK_STW_SCRUB_PINNED`), and lock-free `specialObjects` pre-filter
+// (`HELIX_TASK_STW_PRUNE_SPECIALS`).
 typedef struct HelixStwRescueState {
     uint8_t csetTag;
     const uint32_t *regionIds;
@@ -675,15 +760,41 @@ typedef struct HelixStwScrubState {
     atomic_size_t cursor;
 } HelixStwScrubState;
 
+#define HELIX_SPECIAL_PRUNE_NON_YOUNG_TAG ((uintptr_t)1U)
+#define HELIX_STW_PRUNE_SPECIALS_MIN 512U
+#define HELIX_STW_PRUNE_SPECIALS_BATCH 64U
+
+typedef struct HelixStwPruneSpecialsState {
+    HelixSpecialEntry *entries;
+    size_t endIdx;
+    atomic_size_t cursor;
+    uint8_t csetTag;
+    uint8_t pinDomainMask;
+    bool pruneUnforwarded;
+    bool isOldMarkPrune;
+} HelixStwPruneSpecialsState;
+
 // Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
 // parallel suspended virtual-thread stack tracing
 // (`HELIX_TASK_STW_TRACE_VT_STACKS`).
 typedef struct HelixStwTraceVtState {
     GC_ObjectTracerFn *trace;
+    HelixSpecialEntry *specialEntries;
     size_t specialCount;
     atomic_size_t specialCursor;
     atomic_uint_fast64_t vtSkipped;
 } HelixStwTraceVtState;
+
+static inline void helix_lockWeakSlots(HelixHeap *heap) {
+    while (atomic_flag_test_and_set_explicit(&heap->weakSlotsLock,
+                                             memory_order_acquire)) {
+        Helix_CpuPause();
+    }
+}
+
+static inline void helix_unlockWeakSlots(HelixHeap *heap) {
+    atomic_flag_clear_explicit(&heap->weakSlotsLock, memory_order_release);
+}
 
 static inline bool helixRootFilterSkipRegion(HelixRegion *r,
                                              HelixRootFilter filter,
@@ -797,6 +908,7 @@ HELIX_INTERNAL void helix_scanSpecialEntrySTW(
 #endif
 );
 HELIX_INTERNAL void helix_workerStwScanRoots(HelixHeap *heap, int workerId);
+HELIX_INTERNAL void helix_workerStwPruneSpecials(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void
 helix_updateAndPruneSpecialObjectsSTW(HelixHeap *heap, uint8_t csetTag,
                                       bool pruneUnforwarded,
@@ -862,12 +974,14 @@ HELIX_INTERNAL void helix_resumeOldMarkWorkers(HelixHeap *heap);
 HELIX_INTERNAL void
 helix_markObjectLive(HelixHeap *heap, Object *obj, HelixLocalStack *stack,
                      HelixLocalStack *youngStack, HelixLocalStack *oldWeakStack,
-                     HelixSpanLocal *localSpans, bool verifiedObjectStart);
+                     HelixSpanLocal *localSpans, HelixLiveBytesCache *liveCache,
+                     bool verifiedObjectStart);
 HELIX_INTERNAL void helix_workerOldResolveYoungRoots(HelixHeap *heap);
 typedef struct OldMarkRootCtx {
     HelixLocalStack *stack;
     HelixLocalStack *youngStack;
     HelixSpanLocal *spans;
+    HelixLiveBytesCache *liveCache;
 } OldMarkRootCtx;
 HELIX_INTERNAL void helix_oldMarkRootCallback(HelixHeap *heap, Object *obj,
                                               void *ctx);

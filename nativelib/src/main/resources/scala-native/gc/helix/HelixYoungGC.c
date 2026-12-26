@@ -91,12 +91,47 @@ void helix_workerYoungWeakProc(HelixHeap *heap) {
 
 void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
     // Update or clear unbarriered external WeakSlots pointing into Young CSet
-    // strictly inside STW so mutators cannot observe dying WeakSlot entries,
-    // and opportunistically heal already-forwarded HELIX_CSET_OLD entries.
+    // strictly inside STW via 8-wide SIMD (`HelixSimd_InHeapMask8`) so mutators
+    // cannot observe dying WeakSlot entries, and opportunistically heal
+    // already-forwarded HELIX_CSET_OLD entries.
+    const uintptr_t heapBase = heap->heapBase;
+    const size_t heapSpan = heap->heapMaxBytes;
+    helix_lockWeakSlots(heap);
     for (size_t r = 0; r < heap->weakSlotRegionCount; r++) {
         void **slots = heap->weakSlotRegions[r].slots;
         size_t count = heap->weakSlotRegions[r].count;
-        for (size_t i = 0; i < count; i++) {
+        size_t i = 0U;
+        for (; i + 8U <= count; i += 8U) {
+            if (i + 32U < count) {
+                HelixSwar_PrefetchReadNT(&slots[i + 32U]);
+            }
+            uintptr_t vals[8];
+            HELIX_SWAR_MEMCPY(vals, &slots[i], sizeof(vals));
+            uint32_t mask = HelixSimd_InHeapMask8(vals, heapBase, heapSpan);
+            while (mask != 0U) {
+                unsigned lane = HelixSwar_Ctz32(mask);
+                mask = HelixSwar_ClearLowestBit32(mask);
+                uintptr_t val = vals[lane];
+                uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
+                uint8_t cset = heap->csetTable[rIdx];
+                if (cset == HELIX_CSET_YOUNG) {
+                    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
+                    if (HelixObject_IsForwardedWord(h)) {
+                        slots[i + lane] = (void *)HelixObject_ForwardedAddr(h);
+                    } else if (!HelixRegion_IsPinnedForDomain(
+                                   &heap->regions[rIdx],
+                                   HELIX_CYCLE_PIN_YOUNG)) {
+                        slots[i + lane] = NULL;
+                    }
+                } else if (UNLIKELY(cset == HELIX_CSET_OLD)) {
+                    uintptr_t h = HelixObject_LoadHeaderAcquire((Object *)val);
+                    if (HelixObject_IsForwardedWord(h)) {
+                        slots[i + lane] = (void *)HelixObject_ForwardedAddr(h);
+                    }
+                }
+            }
+        }
+        for (; i < count; i++) {
             uintptr_t val = (uintptr_t)slots[i];
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
@@ -118,6 +153,7 @@ void helix_processYoungWeakSlotsSTW(HelixHeap *heap) {
             }
         }
     }
+    helix_unlockWeakSlots(heap);
 }
 
 // =============================================================================
@@ -157,6 +193,7 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
                     helix_markObjectLive(heap, (Object *)val, ctx->oldMarkStack,
                                          ctx->oldMarkYoungStack,
                                          ctx->oldWeakStack, ctx->oldSpanQueue,
+                                         ctx->oldLiveCache,
                                          ctx->verifiedObjectStart);
                 } else {
                     HelixLocalStack tmpStack;
@@ -166,7 +203,7 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
                                          &heap->oldMarkYoungQueue);
                     helix_markObjectLive(heap, (Object *)val, &tmpStack,
                                          &tmpYoungStack, ctx->oldWeakStack,
-                                         ctx->oldSpanQueue,
+                                         ctx->oldSpanQueue, ctx->oldLiveCache,
                                          ctx->verifiedObjectStart);
                     HelixLocalStack_Flush(&tmpStack);
                     HelixLocalStack_Flush(&tmpYoungStack);
@@ -215,6 +252,7 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
                     helix_markObjectLive(heap, resolved, ctx->oldMarkStack,
                                          ctx->oldMarkYoungStack,
                                          ctx->oldWeakStack, ctx->oldSpanQueue,
+                                         ctx->oldLiveCache,
                                          ctx->verifiedObjectStart);
                 } else {
                     HelixLocalStack tmpStack;
@@ -224,7 +262,7 @@ static INLINE void youngVisitSlotWithVal(HelixHeap *heap, void *slot,
                                          &heap->oldMarkYoungQueue);
                     helix_markObjectLive(heap, resolved, &tmpStack,
                                          &tmpYoungStack, ctx->oldWeakStack,
-                                         ctx->oldSpanQueue,
+                                         ctx->oldSpanQueue, ctx->oldLiveCache,
                                          ctx->verifiedObjectStart);
                     HelixLocalStack_Flush(&tmpStack);
                     HelixLocalStack_Flush(&tmpYoungStack);
@@ -422,16 +460,19 @@ typedef struct HelixDeferredCardRange {
 
 static inline void
 helixYoungYieldIfStopPending(HelixHeap *heap,
-                             HelixSpecialBatchBuf *specialBatch) {
+                             HelixSpecialBatchBuf *specialBatch,
+                             HelixLiveBytesCache *oldLiveCache) {
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                       memory_order_relaxed))) {
         HelixSpecialBatch_Flush(heap, specialBatch);
+        HelixLiveBytesCache_Flush(heap, oldLiveCache);
         HelixSynchronizer_YieldForPendingStw();
     }
 #else
     (void)heap;
     (void)specialBatch;
+    (void)oldLiveCache;
 #endif
 }
 
@@ -489,6 +530,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                         (oldMarking && HelixHeap_HasOldMetadata(heap))
                             ? heap->oldSpanRing
                             : NULL);
+    HelixLiveBytesCache coOldLiveCache;
+    HelixLiveBytesCache_Init(&coOldLiveCache);
     HelixYoungWorkerStats stats = {0, 0};
     // Worker-local RAW_PTR survivor chunk handle (lock-free MPSC + Caffeine-
     // style 3-state atomic Drain-by-Winner amortizes `specialObjectsLock`
@@ -543,7 +586,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
 
     for (;;) {
         if (isParallel) {
-            helixYoungYieldIfStopPending(heap, &specialBatch);
+            helixYoungYieldIfStopPending(heap, &specialBatch, &coOldLiveCache);
         }
         size_t cur = 0U;
         size_t scanEnd = 0U;
@@ -823,6 +866,8 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                                 .oldWeakStack =
                                     oldMarking ? &coOldWeakStack : NULL,
                                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                                .oldLiveCache =
+                                    oldMarking ? &coOldLiveCache : NULL,
                                 .youngPlabs = youngPlabs,
                                 .oldPlab = oldPlab,
                                 .oldLeafPlab = oldLeafPlab,
@@ -889,6 +934,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                     .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                     .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                     .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                    .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
                     .youngPlabs = youngPlabs,
                     .oldPlab = oldPlab,
                     .oldLeafPlab = oldLeafPlab,
@@ -938,11 +984,12 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     uint32_t step2Objs = 0U;
     for (;;) {
         if (isParallel) {
-            helixYoungYieldIfStopPending(heap, &specialBatch);
+            helixYoungYieldIfStopPending(heap, &specialBatch, &coOldLiveCache);
         }
         for (;;) {
             if (isParallel && UNLIKELY((step2Objs++ & 63U) == 63U)) {
-                helixYoungYieldIfStopPending(heap, &specialBatch);
+                helixYoungYieldIfStopPending(heap, &specialBatch,
+                                             &coOldLiveCache);
             }
             while (pfCount < 8U) {
                 void *nextRaw = HelixLocalStack_Pop(&local);
@@ -991,6 +1038,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                 .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
                 .youngPlabs = youngPlabs,
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
@@ -1091,6 +1139,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                 .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                 .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
                 .youngPlabs = youngPlabs,
                 .oldPlab = oldPlab,
                 .oldLeafPlab = oldLeafPlab,
@@ -1163,6 +1212,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
                             oldMarking ? &coOldYoungStack : NULL,
                         .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                         .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                        .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
                         .youngPlabs = youngPlabs,
                         .oldPlab = oldPlab,
                         .oldLeafPlab = oldLeafPlab,
@@ -1254,6 +1304,7 @@ void helix_workerYoungEvac(HelixHeap *heap, int workerId) {
     HelixLocalStack_Flush(&coOldYoungStack);
     HelixLocalStack_Flush(&coOldWeakStack);
     HelixSpanLocal_Flush(&coOldSpans);
+    HelixLiveBytesCache_Flush(heap, &coOldLiveCache);
     HelixSpecialBatch_Flush(heap, &specialBatch);
     if (stats.copiedBytes > 0) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
@@ -1317,33 +1368,18 @@ typedef struct SatbDyingCSetBridgeCtx {
     size_t bridgeCap;
     uint32_t committed;
     bool isSTW;
-    uint32_t liveCacheRIdx;
-    size_t liveCacheBytes;
+    HelixLiveBytesCache liveCache;
 } SatbDyingCSetBridgeCtx;
 
 static inline void satbBridgeFlushLiveBytes(HelixHeap *heap,
                                             SatbDyingCSetBridgeCtx *bctx) {
-    if (bctx->liveCacheBytes > 0U && bctx->liveCacheRIdx != UINT32_MAX) {
-        atomic_fetch_add_explicit(&heap->regions[bctx->liveCacheRIdx].liveBytes,
-                                  bctx->liveCacheBytes, memory_order_relaxed);
-        bctx->liveCacheBytes = 0U;
-        bctx->liveCacheRIdx = UINT32_MAX;
-    }
+    HelixLiveBytesCache_Flush(heap, &bctx->liveCache);
 }
 
 static inline void satbBridgeAddLiveBytes(HelixHeap *heap,
                                           SatbDyingCSetBridgeCtx *bctx,
                                           uint32_t rIdx, size_t sz) {
-    if (UNLIKELY(sz == 0U)) {
-        return;
-    }
-    if (LIKELY(bctx->liveCacheRIdx == rIdx)) {
-        bctx->liveCacheBytes += sz;
-        return;
-    }
-    satbBridgeFlushLiveBytes(heap, bctx);
-    bctx->liveCacheRIdx = rIdx;
-    bctx->liveCacheBytes = sz;
+    HelixLiveBytesCache_Add(heap, &bctx->liveCache, rIdx, sz);
 }
 
 static inline void
@@ -1362,8 +1398,7 @@ satbBridgeInit(SatbDyingCSetBridgeCtx *bctx, HelixLocalStack *oldStack,
     bctx->bridgeCap = 512U;
     bctx->committed = committed;
     bctx->isSTW = isSTW;
-    bctx->liveCacheRIdx = UINT32_MAX;
-    bctx->liveCacheBytes = 0U;
+    HelixLiveBytesCache_Init(&bctx->liveCache);
 }
 
 static inline void satbBridgeDestroy(HelixHeap *heap,
@@ -1460,7 +1495,8 @@ static void satbBridgeProcessTarget(HelixHeap *heap, Object *target,
         }
         if (HelixRegion_IsPinned(r)) {
             helix_markObjectLive(heap, target, bctx->oldStack, bctx->youngStack,
-                                 bctx->weakStack, bctx->spans, true);
+                                 bctx->weakStack, bctx->spans, &bctx->liveCache,
+                                 true);
         } else {
             // Another dying pre-TAMS Young CSet object being freed in this
             // cycle: keep walking transitively so any reachable live Old /
@@ -1493,7 +1529,8 @@ static void satbBridgeProcessTarget(HelixHeap *heap, Object *target,
     }
     if (addr < atomic_load_explicit(&r->tams, memory_order_acquire)) {
         helix_markObjectLive(heap, target, bctx->oldStack, bctx->youngStack,
-                             bctx->weakStack, bctx->spans, verifiedStart);
+                             bctx->weakStack, bctx->spans, &bctx->liveCache,
+                             verifiedStart);
     }
 }
 
@@ -1924,6 +1961,8 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
                         (oldMarking && HelixHeap_HasOldMetadata(heap))
                             ? heap->oldSpanRing
                             : NULL);
+    HelixLiveBytesCache coOldLiveCache;
+    HelixLiveBytesCache_Init(&coOldLiveCache);
     HelixYoungWorkerStats stats = {0, 0};
     HelixYoungPlabSet localYoungPlabs;
     for (uint32_t a = 0U; a < HELIX_MAX_PROMOTION_AGE; a++) {
@@ -1983,6 +2022,7 @@ bool helix_assistYoungWorkChunk(HelixHeap *heap) {
                 .oldMarkYoungStack = oldMarking ? &coOldYoungStack : NULL,
                 .oldWeakStack = oldMarking ? &coOldWeakStack : NULL,
                 .oldSpanQueue = oldMarking ? &coOldSpans : NULL,
+                .oldLiveCache = oldMarking ? &coOldLiveCache : NULL,
                 .youngPlabs = &localYoungPlabs,
                 .oldPlab = &localOldPlab,
                 .oldLeafPlab = &localOldLeafPlab,
@@ -2043,6 +2083,7 @@ finish_assist_batch:
     HelixLocalStack_Flush(&coOldYoungStack);
     HelixLocalStack_Flush(&coOldWeakStack);
     HelixSpanLocal_Flush(&coOldSpans);
+    HelixLiveBytesCache_Flush(heap, &coOldLiveCache);
     if (stats.copiedBytes > 0ULL) {
         atomic_fetch_add_explicit(&heap->youngEvacCopiedBytes,
                                   stats.copiedBytes, memory_order_relaxed);

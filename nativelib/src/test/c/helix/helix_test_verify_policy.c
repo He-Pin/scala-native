@@ -28,9 +28,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         assert(helixHeap.activeSurvivorCopyPool.poolClass ==
                HELIX_POOL_CLASS_GC_COPY);
 
-        HelixHeap *sized =
-            (HelixHeap *)testCallocCacheAligned(1U, sizeof(HelixHeap));
-        assert(sized != NULL);
+        HelixHeap *sized = helixTestAllocZeroedHeap();
         sized->regionShift = 18U;                    // 256 KB
         atomic_init(&sized->committedRegions, 512U); // 128 MiB -> 1 stripe
         for (int i = 0; i < 8; i++) {
@@ -65,9 +63,7 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
     // 2. Phase-transition-safe Young CSet sizing & To-Space reserve +
     //    predictive Old trigger + EffectiveMutatorMinFree Old-Group reserve:
     {
-        HelixHeap *sim =
-            (HelixHeap *)testCallocCacheAligned(1U, sizeof(HelixHeap));
-        assert(sim != NULL);
+        HelixHeap *sim = helixTestAllocZeroedHeap();
         sim->regionShift = 18U; // 256 KB
         sim->regionSize = 1U << 18;
         sim->maxRegions = 256U; // 64 MiB fixed-cap
@@ -140,9 +136,8 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
                        "Wave 2A requires HELIX_MAX_GROUPS == 32");
         const uint32_t nRegs = 256U;
         const size_t regSz = (size_t)16U << 20; // 16 MiB x 256 = 4 GiB
-        HelixRegion *regs =
-            (HelixRegion *)testCallocCacheAligned(nRegs, sizeof(HelixRegion));
-        assert(regs != NULL);
+        HelixRegion *regs = (HelixRegion *)helixTestAlignedCalloc(
+            _Alignof(HelixRegion), (size_t)nRegs * sizeof(HelixRegion));
         for (uint32_t i = 0; i < nRegs; i++) {
             regs[i].id = i;
             atomic_init(&regs[i].state, HELIX_REGION_OLD);
@@ -185,9 +180,8 @@ test_wave2a_sub1ms_stw_assist_copy_pool_and_deep_stack_chunking(void) {
         // across all 32 groups (no fixed-groupSize under-selection).
         const uint32_t bmCount = 9000U;
         const size_t bmRegSz = (size_t)2U << 20;
-        HelixRegion *bmRegs =
-            (HelixRegion *)testCallocCacheAligned(bmCount, sizeof(HelixRegion));
-        assert(bmRegs != NULL);
+        HelixRegion *bmRegs = (HelixRegion *)helixTestAlignedCalloc(
+            _Alignof(HelixRegion), (size_t)bmCount * sizeof(HelixRegion));
         for (uint32_t i = 0U; i < bmCount; i++) {
             bmRegs[i].id = i;
             atomic_init(&bmRegs[i].state, HELIX_REGION_OLD);
