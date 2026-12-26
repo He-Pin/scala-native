@@ -41,11 +41,19 @@ void helix_workerOldWeakProc(HelixHeap *heap) {
     while ((chunk = HelixWorkQueue_PopChunk(&heap->oldWeakRefQueue)) != NULL) {
         for (size_t i = 0; i < chunk->count; i++) {
             Object *refObj = (Object *)chunk->items[i];
-            if (refObj == NULL)
+            if (refObj == NULL || !HelixHeap_ContainsPtr(heap, refObj))
                 continue;
-            refObj = HelixObject_ResolveForwarded(refObj);
-            if (!HelixHeap_ContainsPtr(heap, refObj))
+            uint32_t committed = HelixHeap_CommittedRegions(heap);
+            uint32_t refR = HelixHeap_RegionIndex(heap, (uintptr_t)refObj);
+            if (refR >= committed)
                 continue;
+            if (UNLIKELY(atomic_load_explicit(
+                             (_Atomic(uint8_t) *)&heap->csetTable[refR],
+                             memory_order_acquire) != HELIX_CSET_NONE)) {
+                refObj = HelixObject_ResolveForwarded(refObj);
+                if (!HelixHeap_ContainsPtr(heap, refObj))
+                    continue;
+            }
             if (!HelixCollector_IsObjectLiveAfterOldMark(heap, refObj))
                 continue;
             void *refSlot = HelixObject_ReferentSlot(refObj);
@@ -53,7 +61,14 @@ void helix_workerOldWeakProc(HelixHeap *heap) {
                 HelixSlot_Load(refSlot, false, memory_order_acquire);
             if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
                 continue;
-            Object *target = HelixObject_ResolveForwarded((Object *)val);
+            uint32_t dstR = HelixHeap_RegionIndex(heap, val);
+            Object *target = (Object *)val;
+            if (dstR < committed &&
+                UNLIKELY(atomic_load_explicit(
+                             (_Atomic(uint8_t) *)&heap->csetTable[dstR],
+                             memory_order_acquire) != HELIX_CSET_NONE)) {
+                target = HelixObject_ResolveForwarded(target);
+            }
             if (!HelixCollector_IsObjectLiveAfterOldMark(heap, target)) {
                 if (HelixSlot_CasStrong(refSlot, false, val, 0,
                                         memory_order_release,

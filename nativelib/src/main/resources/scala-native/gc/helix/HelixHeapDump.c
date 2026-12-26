@@ -1783,7 +1783,7 @@ static bool hprofStreamUnderSTW(HelixHeap *heap, HprofSink sink,
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     bool useLivePreTams =
         atomic_load_explicit(&heap->oldLiveBitmapValid, memory_order_acquire) &&
-        heap->liveBitmap.words != NULL;
+        HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL;
 
     memset(s_hprofStaticClasses, 0, sizeof(s_hprofStaticClasses));
     memset(s_hprofFieldUtf8, 0, sizeof(s_hprofFieldUtf8));

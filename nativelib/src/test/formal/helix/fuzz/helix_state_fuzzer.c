@@ -213,6 +213,32 @@ static void initFuzzRuntimeOnce(void) {
     fuzzInitialized = true;
 }
 
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    (void)argc;
+    (void)argv;
+    initFuzzRuntimeOnce();
+    // Pre-warm lazily spawned background coordinators, worker threads, and
+    // Old metadata BEFORE libFuzzer begins per-input leak tracking so one-time
+    // macOS dyld TLV slabs on persistent daemon threads are not misattributed
+    // to a single fuzz input; `fuzzShutdownAtExit` still joins all threads at
+    // process exit so real leaks fail both per-input and at-exit LSan checks.
+    HelixMutatorThread_Admit(currentMutatorThread);
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    HelixHeap_EnsureWorkersForTask(&helixHeap, true);
+    FuzzNode *seed =
+        (FuzzNode *)scalanative_GC_alloc_small(fuzzNodeRtti, sizeof(FuzzNode));
+    assert(seed != NULL);
+    seed->magic = FUZZ_NODE_MAGIC;
+    storeRoot(0U, seed);
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    scalanative_GC_collect();
+    storeRoot(0U, NULL);
+    (void)HelixCollector_CollectFullSTW(&helixHeap, true, false);
+    HelixMutatorThread_ReturnToHost(currentMutatorThread);
+    return 0;
+}
+
 static void verifyAllRoots(void) {
     for (uint32_t w = 0U; w < 2U; w++) {
         void *wp = (void *)atomic_load_explicit(&fuzzWeakSlots[w],

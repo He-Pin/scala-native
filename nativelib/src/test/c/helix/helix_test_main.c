@@ -206,6 +206,8 @@ static const HelixTestEntry kHelixTests[] = {
      test_wave_k4_prefetch_pause_info_and_unified_yield},
     {"embedded_caffeine", "test_wave_d2_hprof_dump_and_pin_forensics",
      test_wave_d2_hprof_dump_and_pin_forensics},
+    {"embedded_caffeine", "test_wave_d3_lazy_metadata_publish_race",
+     test_wave_d3_lazy_metadata_publish_race},
 };
 
 int main(int argc, char **argv) {

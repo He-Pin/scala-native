@@ -5197,3 +5197,198 @@ void test_wave_d2_hprof_dump_and_pin_forensics(void) {
            fullP.instanceDumpCount + fullP.objArrayCount + fullP.primArrayCount,
            fullP.permPinRegionId, fullP.cyclePinRegionId);
 }
+
+// =============================================================================
+// Test 82: Wave D3 Regression — Concurrent Lazy Metadata Publication
+//          (`HelixHeap_EnsureYoungMetadata` / `HelixHeap_EnsureOldMetadata` /
+//          `HelixHeap_EnsureGroupRSet` vs concurrent region allocation,
+//          PLAB retire, metadata clear, and Young GC `oldSpanRing` reads).
+// =============================================================================
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) &&                             \
+    !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+typedef struct Test82RaceCtx {
+    atomic_int ready;
+    atomic_bool go;
+    atomic_bool exerciseGroupEvacPlab;
+    atomic_uint_fast32_t regionsTouched;
+    atomic_uint_fast32_t groupNewlyMapped0;
+    atomic_uint_fast32_t groupNewlyMapped1;
+} Test82RaceCtx;
+
+static void *test82EnsureThread(void *arg) {
+    Test82RaceCtx *ctx = (Test82RaceCtx *)arg;
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire)) {
+        sched_yield();
+    }
+    HelixHeap_EnsureYoungMetadata(&helixHeap);
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    if (HelixHeap_EnsureGroupRSet(&helixHeap, 0U)) {
+        atomic_fetch_add_explicit(&ctx->groupNewlyMapped0, 1U,
+                                  memory_order_relaxed);
+    }
+    if (HelixHeap_EnsureGroupRSet(&helixHeap, 1U)) {
+        atomic_fetch_add_explicit(&ctx->groupNewlyMapped1, 1U,
+                                  memory_order_relaxed);
+    }
+    return NULL;
+}
+
+static void *test82AllocThread(void *arg) {
+    Test82RaceCtx *ctx = (Test82RaceCtx *)arg;
+    bool withGroupEvac =
+        atomic_load_explicit(&ctx->exerciseGroupEvacPlab, memory_order_acquire);
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire)) {
+        sched_yield();
+    }
+    for (int k = 0; k < 16; k++) {
+        HelixRegion *r =
+            HelixHeap_AllocRegion(&helixHeap, HELIX_REGION_YOUNG, 0U, false);
+        if (r != NULL) {
+            uint32_t rId = r->id;
+            uintptr_t base = HelixRegion_Base(helixHeap.heapBase,
+                                              helixHeap.regionShift, rId);
+            // `HelixHeap_RetirePlab` accesses strictly `regionId`, `cursor`,
+            // `limit`, and resets `spanStart`/`nextPlabSize` (no thread owner
+            // pointer or filler formatting); `r->top == limit` matches a valid
+            // checked-out tail slice.
+            HelixAllocBuffer fakePlab;
+            memset(&fakePlab, 0, sizeof(fakePlab));
+            fakePlab.regionId = rId;
+            fakePlab.spanStart = base;
+            fakePlab.cursor = base + 64U;
+            fakePlab.limit = base + 1024U;
+            atomic_store_explicit(&r->top, base + 1024U, memory_order_release);
+            if (withGroupEvac && k == 0) {
+                // Force `RetirePlab` past its `oldGroupEvacActive` guard to
+                // exercise `HelixHeap_HasOldMetadata` ->
+                // `oldPhase4YoungLimitOff` concurrently with
+                // `HelixHeap_EnsureOldMetadata`.
+                atomic_store_explicit(&helixHeap.oldGroupEvacActive, true,
+                                      memory_order_release);
+                HelixHeap_RetirePlab(&helixHeap, &fakePlab);
+                atomic_store_explicit(&helixHeap.oldGroupEvacActive, false,
+                                      memory_order_release);
+            } else {
+                HelixHeap_RetirePlab(&helixHeap, &fakePlab);
+            }
+            assert(fakePlab.regionId == UINT32_MAX &&
+                   fakePlab.spanStart == 0U && fakePlab.nextPlabSize == 0U);
+            HelixHeap_ClearRegionMetadata(&helixHeap, rId, true);
+            HelixHeap_FreeRegion(&helixHeap, rId);
+            atomic_fetch_add_explicit(&ctx->regionsTouched, 1U,
+                                      memory_order_relaxed);
+        }
+        if (HelixHeap_EnsureGroupRSet(&helixHeap, 0U)) {
+            atomic_fetch_add_explicit(&ctx->groupNewlyMapped0, 1U,
+                                      memory_order_relaxed);
+        }
+    }
+    return NULL;
+}
+
+static void *test82EnsureOldOnlyThread(void *arg) {
+    Test82RaceCtx *ctx = (Test82RaceCtx *)arg;
+    atomic_fetch_add_explicit(&ctx->ready, 1, memory_order_acq_rel);
+    while (!atomic_load_explicit(&ctx->go, memory_order_acquire)) {
+        sched_yield();
+    }
+    HelixHeap_EnsureOldMetadata(&helixHeap);
+    return NULL;
+}
+
+void test_wave_d3_lazy_metadata_publish_race(void) {
+    printf("[Test 82] Wave D3: concurrent lazy metadata publication vs region "
+           "alloc/clear/retire & Young GC...\n");
+    uint32_t totalRegions = 0U;
+    for (int iter = 0; iter < 8; iter++) {
+        shutdownAndReinitHeapForWave32(NULL, 4U << 20, 16U << 20);
+        assert(helixHeap.maxGroups >= 2U);
+        assert(!HelixHeap_HasYoungMetadata(&helixHeap));
+        assert(!HelixHeap_HasOldMetadata(&helixHeap));
+        assert(atomic_load_explicit(&helixHeap.groupRSetReadyMask,
+                                    memory_order_acquire) == 0U);
+
+        Test82RaceCtx ctx;
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.go, false);
+        atomic_init(&ctx.exerciseGroupEvacPlab, (iter & 1) == 0);
+        atomic_init(&ctx.regionsTouched, 0U);
+        atomic_init(&ctx.groupNewlyMapped0, 0U);
+        atomic_init(&ctx.groupNewlyMapped1, 0U);
+
+        pthread_t tEnsure, tAlloc;
+        int rc1 = pthread_create(&tEnsure, NULL, test82EnsureThread, &ctx);
+        int rc2 = pthread_create(&tAlloc, NULL, test82AllocThread, &ctx);
+        assert(rc1 == 0 && rc2 == 0);
+        while (atomic_load_explicit(&ctx.ready, memory_order_acquire) < 2) {
+            sched_yield();
+        }
+        atomic_store_explicit(&ctx.go, true, memory_order_release);
+        int j1 = pthread_join(tEnsure, NULL);
+        int j2 = pthread_join(tAlloc, NULL);
+        assert(j1 == 0 && j2 == 0);
+
+        assert(HelixHeap_HasYoungMetadata(&helixHeap));
+        assert(HelixHeap_HasOldMetadata(&helixHeap));
+        assert((atomic_load_explicit(&helixHeap.groupRSetReadyMask,
+                                     memory_order_acquire) &
+                3U) == 3U);
+        assert(atomic_load_explicit(&ctx.groupNewlyMapped0,
+                                    memory_order_relaxed) == 1U);
+        assert(atomic_load_explicit(&ctx.groupNewlyMapped1,
+                                    memory_order_relaxed) == 1U);
+        assert(helixHeap.cardSnapshot != NULL);
+        assert(helixHeap.oldPhase4YoungLimitOff != NULL);
+        assert(helixHeap.liveBitmap.words != NULL);
+        assert(helixHeap.groupRSets[0].words != NULL);
+        assert(helixHeap.groupRSets[1].words != NULL);
+        totalRegions +=
+            atomic_load_explicit(&ctx.regionsTouched, memory_order_relaxed);
+    }
+    assert(totalRegions >= 1U);
+
+    // Also race `HelixHeap_EnsureOldMetadata` directly against a real Young GC
+    // (exercises `HelixYoungGC.c` `oldSpanRing` / `oldGroupCardSnapshot` /
+    // `DeferFreeYoungBatchSTW` / `ClearRegionMetadata` concurrently with Old
+    // metadata publication).
+    for (int iter = 0; iter < 4; iter++) {
+        shutdownAndReinitHeapForWave32(NULL, 4U << 20, 16U << 20);
+        assert(!HelixHeap_HasOldMetadata(&helixHeap));
+        for (int n = 0; n < 64; n++) {
+            (void)allocNode((uint64_t)(n + 1));
+        }
+        Test82RaceCtx ctx;
+        atomic_init(&ctx.ready, 0);
+        atomic_init(&ctx.go, false);
+        atomic_init(&ctx.exerciseGroupEvacPlab, false);
+        atomic_init(&ctx.regionsTouched, 0U);
+        atomic_init(&ctx.groupNewlyMapped0, 0U);
+        atomic_init(&ctx.groupNewlyMapped1, 0U);
+
+        pthread_t tOld;
+        int rc = pthread_create(&tOld, NULL, test82EnsureOldOnlyThread, &ctx);
+        assert(rc == 0);
+        while (atomic_load_explicit(&ctx.ready, memory_order_acquire) < 1) {
+            sched_yield();
+        }
+        atomic_store_explicit(&ctx.go, true, memory_order_release);
+        (void)HelixCollector_CollectYoung(&helixHeap, true);
+        int j = pthread_join(tOld, NULL);
+        assert(j == 0);
+        assert(HelixHeap_HasOldMetadata(&helixHeap));
+        assert(helixHeap.oldSpanRing != NULL);
+    }
+
+    // Restore standard default OS VM heap cleanly.
+    shutdownAndReinitHeapForWave32(NULL, 8U << 20, 32U << 20);
+    printf("  [Test 82] PASS (8 Ensure*Metadata vs Alloc/Clear/Retire + 4 "
+           "EnsureOldMetadata vs Young GC rounds, %u regions exercised)\n",
+           totalRegions);
+}
+#else
+void test_wave_d3_lazy_metadata_publish_race(void) {
+    printf("[Test 82] SKIP (requires multithreading + OS VM)\n");
+}
+#endif

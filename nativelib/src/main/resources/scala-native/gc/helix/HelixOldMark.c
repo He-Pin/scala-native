@@ -1448,12 +1448,21 @@ static void buildRSetOverflowSlotVisitor(HelixHeap *heap, void *slot,
     uintptr_t val = HelixSlot_Load(slot, isWide, memory_order_acquire);
     if (val == 0 || !HelixHeap_ContainsAddr(heap, val))
         return;
-    Object *target = HelixObject_ResolveForwarded((Object *)val);
-    if (!HelixHeap_ContainsPtr(heap, target))
+    // Phase 3 runs strictly before Phase 4 (`HELIX_CSET_OLD` is empty), and
+    // Phase 2 excludes/clears every `groupId >= 0` region from all active
+    // copy/promotion pools. Therefore no `groupId >= 0` target can be
+    // forwarded here and no co-running Young CSet forwarding can land in a
+    // `groupId >= 0` region; indexing `regions[dstRegion].groupId` directly
+    // avoids both an unnecessary DRAM header read and racing with concurrent
+    // mutator `Object_SetRtti` on freshly allocated Young objects.
+    uint32_t dstRegion = HelixHeap_RegionIndex(heap, val);
+    if (dstRegion == ctx->srcRegion ||
+        dstRegion >= HelixHeap_CommittedRegions(heap))
         return;
-    uint32_t dstRegion = HelixHeap_RegionIndex(heap, (uintptr_t)target);
-    if (dstRegion == ctx->srcRegion)
-        return;
+#ifdef GC_ASSERTIONS
+    assert(atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[dstRegion],
+                                memory_order_acquire) != HELIX_CSET_OLD);
+#endif
     int8_t dstGroup = atomic_load_explicit(&heap->regions[dstRegion].groupId,
                                            memory_order_acquire);
     if (dstGroup >= 0) {

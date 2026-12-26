@@ -109,7 +109,7 @@ static inline bool helixSatbOldAlreadyMarked(HelixHeap *heap, uintptr_t addr,
                                 memory_order_relaxed) == HELIX_REGION_OLD &&
            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
                                 memory_order_relaxed) == HELIX_CSET_NONE &&
-           heap->liveBitmap.words != NULL &&
+           HelixHeap_HasOldMetadata(heap) && heap->liveBitmap.words != NULL &&
            HelixBitmap_TestRelaxed(&heap->liveBitmap,
                                    HelixHeap_GranuleIndex(heap, addr));
 }
@@ -434,7 +434,11 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     uint8_t wflags = atomic_load_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
         memory_order_acquire);
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
+    if (UNLIKELY(rIdx >= committed)) {
+        return (void *)val;
+    }
 
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_YOUNG) != 0)) {
         if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
@@ -451,7 +455,10 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                 val = (uintptr_t)fwd;
                 if (!HelixHeap_ContainsAddr(heap, val))
                     return (void *)val;
+                committed = HelixHeap_CommittedRegions(heap);
                 rIdx = HelixHeap_RegionIndex(heap, val);
+                if (UNLIKELY(rIdx >= committed))
+                    return (void *)val;
             } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 // Dying Young referent: clear atomically and refuse
                 // resurrection.
@@ -468,7 +475,12 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
     }
 
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_OLD) != 0)) {
-        Object *resolved = HelixObject_ResolveForwarded((Object *)val);
+        Object *resolved = (Object *)val;
+        if (UNLIKELY(atomic_load_explicit(
+                         (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                         memory_order_acquire) != HELIX_CSET_NONE)) {
+            resolved = HelixObject_ResolveForwarded(resolved);
+        }
         if (!HelixCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
             // Dying Old referent: clear atomically and refuse resurrection.
             if (HelixSlot_CasStrong(referentSlot, false, val, 0,
@@ -490,7 +502,10 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
             val = (uintptr_t)resolved;
             if (!HelixHeap_ContainsAddr(heap, val))
                 return (void *)val;
+            committed = HelixHeap_CommittedRegions(heap);
             rIdx = HelixHeap_RegionIndex(heap, val);
+            if (UNLIKELY(rIdx >= committed))
+                return (void *)val;
         }
     }
 
@@ -525,7 +540,11 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
     uint8_t wflags = atomic_load_explicit(
         (_Atomic(uint8_t) *)&scalanative_GC_helix_weak_proc_flags,
         memory_order_acquire);
+    uint32_t committed = HelixHeap_CommittedRegions(heap);
     uint32_t rIdx = HelixHeap_RegionIndex(heap, val);
+    if (UNLIKELY(rIdx >= committed)) {
+        return (void *)val == expectedObj;
+    }
 
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_YOUNG) != 0)) {
         if (atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
@@ -534,6 +553,10 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
             if (HelixObject_IsForwardedWord(h)) {
                 val = (uintptr_t)HelixObject_ForwardedAddr(h);
                 if (!HelixHeap_ContainsAddr(heap, val))
+                    return (void *)val == expectedObj;
+                committed = HelixHeap_CommittedRegions(heap);
+                rIdx = HelixHeap_RegionIndex(heap, val);
+                if (UNLIKELY(rIdx >= committed))
                     return (void *)val == expectedObj;
             } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
@@ -549,7 +572,12 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
     }
 
     if (UNLIKELY((wflags & HELIX_WEAK_PROC_OLD) != 0)) {
-        Object *resolved = HelixObject_ResolveForwarded((Object *)val);
+        Object *resolved = (Object *)val;
+        if (UNLIKELY(atomic_load_explicit(
+                         (_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                         memory_order_acquire) != HELIX_CSET_NONE)) {
+            resolved = HelixObject_ResolveForwarded(resolved);
+        }
         if (!HelixCollector_IsObjectLiveAfterOldMark(heap, resolved)) {
             if (HelixSlot_CasStrong(referentSlot, false, val, 0,
                                     memory_order_release,
@@ -561,15 +589,34 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
             return expectedObj == NULL;
         }
         val = (uintptr_t)resolved;
+        if (!HelixHeap_ContainsAddr(heap, val))
+            return (void *)val == expectedObj;
+        committed = HelixHeap_CommittedRegions(heap);
+        rIdx = HelixHeap_RegionIndex(heap, val);
+        if (UNLIKELY(rIdx >= committed))
+            return (void *)val == expectedObj;
     }
 
     // Resolve any forwarding pointer WITHOUT evacuating or keeping referent
-    // strongly alive (JDK 16+ Reference.refersTo semantics).
-    Object *cur = HelixObject_ResolveForwarded((Object *)val);
-    Object *exp =
-        expectedObj != NULL && HelixHeap_ContainsPtr(heap, expectedObj)
-            ? HelixObject_ResolveForwarded((Object *)expectedObj)
-            : (Object *)expectedObj;
+    // strongly alive (JDK 16+ Reference.refersTo semantics). Only inspect the
+    // object header when its region is in an active CSet so we never race with
+    // non-atomic `Object_SetRtti` on freshly allocated non-CSet Young objects.
+    Object *cur = (Object *)val;
+    if (UNLIKELY(
+            atomic_load_explicit((_Atomic(uint8_t) *)&heap->csetTable[rIdx],
+                                 memory_order_acquire) != HELIX_CSET_NONE)) {
+        cur = HelixObject_ResolveForwarded(cur);
+    }
+    Object *exp = (Object *)expectedObj;
+    if (exp != NULL && HelixHeap_ContainsPtr(heap, exp)) {
+        uint32_t expR = HelixHeap_RegionIndex(heap, (uintptr_t)exp);
+        if (expR < committed &&
+            UNLIKELY(atomic_load_explicit(
+                         (_Atomic(uint8_t) *)&heap->csetTable[expR],
+                         memory_order_acquire) != HELIX_CSET_NONE)) {
+            exp = HelixObject_ResolveForwarded(exp);
+        }
+    }
     return cur == exp;
 }
 
