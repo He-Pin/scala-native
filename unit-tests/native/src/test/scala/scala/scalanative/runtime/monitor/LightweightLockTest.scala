@@ -9,9 +9,10 @@ import org.junit.{BeforeClass, Test}
 
 import scala.scalanative.meta.LinktimeInfo
 
-// The lock word holds a 2-bit tag and the contended bit, nothing else: the
-// owner of a lightweight lock is recorded in its LockStack, a monitor is
-// found through the MonitorTable.
+// The locks use a 2-bit tag and the contended bit of the lock word, nothing
+// else: the owner of a lightweight lock is recorded in its LockStack, a monitor
+// is found through the MonitorTable. Helix, which moves objects, stores the
+// identity hash in the other bits.
 class LightweightLockTest {
   import LightweightLockTest._
 
@@ -29,6 +30,30 @@ class LightweightLockTest {
     }
     assertEquals(LockWord.Tag.Unlocked, state(lock))
     assertFalse(Thread.holdsLock(lock))
+  }
+
+  @Test def identityHashSurvivesLocking(): Unit = {
+    val lock = new Object
+    val hash = System.identityHashCode(lock)
+    def check(): Unit = assertEquals(hash, System.identityHashCode(lock))
+
+    lock.synchronized {
+      assertEquals(LockWord.Tag.Lightweight, state(lock))
+      check()
+    }
+    assertEquals(LockWord.Tag.Unlocked, state(lock))
+    check()
+
+    lock.synchronized {
+      lock.wait(0, 1)
+      assertEquals(LockWord.Tag.Inflated, state(lock))
+      check()
+    }
+    check()
+    exitUntilDeflated(lock)
+    check()
+    lock.synchronized(check())
+    check()
   }
 
   @Test def exceptionReleasesNestedLocks(): Unit = {
@@ -470,15 +495,18 @@ object LightweightLockTest {
     locks.foreach(exitUntilDeflated(_))
   }
 
-  private[monitor] def assertOnlyState(obj: AnyRef): Unit = {
-    val word = LockWord.of(obj)
-    assertTrue(
-      s"lock word 0x${word.value.toHexString} has bits outside of the lock state",
-      word.hasOnlyStateBits
-    )
-  }
+  // The other bits have to stay zero, or hold the identity hash with Helix. The
+  // MonitorTable takes that hash, so an object can have one without asking.
+  private[monitor] def assertOnlyState(obj: AnyRef): Unit =
+    if (!LinktimeInfo.gc.isHelix) {
+      val word = LockWord.of(obj)
+      assertTrue(
+        s"lock word 0x${word.value.toHexString} has bits outside of the lock state",
+        word.hasOnlyStateBits
+      )
+    }
 
-  // Tag of the lock word, also checks that no other bit is used
+  // Tag of the lock word, also checks that the locks use no other bit
   private def state(obj: AnyRef): Int = {
     assertOnlyState(obj)
     LockWord.of(obj).value & LockWord.Tag.Mask
