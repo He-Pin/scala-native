@@ -343,7 +343,10 @@ void HelixPlatform_ComputeThreadBudget(const HelixPlatformStrategy *strategy,
     } else if (nprocs >= 8) {
         chasingCap = (nprocs * serverPct) / 100;
     }
-    if (envGcThreads > 0 && envGcThreads > chasingCap) {
+    // Explicit `GC_HELIX_THREADS` (envGcThreads > 0) governs both normal and
+    // chasing thread ceilings (allowing downward caps on shared hosts as well
+    // as upward overrides, clamped to [1, nprocs]).
+    if (envGcThreads > 0) {
         chasingCap = envGcThreads;
     }
     if (chasingCap > nprocs) {

@@ -3179,10 +3179,11 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
 // When the backend names that flag on the declaration of the poll, as
 //
 //     declare void @scalanative_GC_yield() "helix-poll-flag"="<global>"
+//                                          "helix-poll-flag-bits"="32"
 //
 // each poll that is left at the end of the pipeline becomes
 //
-//       %stop = load volatile i8, ptr @<global>
+//       %stop = load volatile i32, ptr @<global>
 //       br (%stop != 0), poll.slow, poll.cont     ; almost never taken
 //     poll.slow:
 //       call void @scalanative_GC_yield()
@@ -3193,10 +3194,12 @@ struct HelixLoopPollPass : public PassInfoMixin<HelixLoopPollPass> {
 // loop passes ran before this point and still saw polls as plain calls. Stack
 // slots that follow a poll in the entry block move in front of it.
 //
-// The flag is one byte that the runtime sets while it wants threads to stop.
-// The load is volatile so that it is done once at every poll and never hoisted.
+// The flag is a word that is not zero while the runtime wants something from
+// the threads: to stop, or to hand over what they buffered for the collector.
+// Its width defaults to one byte. The load is volatile so that it is done once at every poll and never hoisted.
 
 static constexpr const char *kPollFlagAttr = "helix-poll-flag";
+static constexpr const char *kPollFlagBitsAttr = "helix-poll-flag-bits";
 
 static unsigned inlinePolls(Module &M) {
   Function *Yield = M.getFunction(kGCYieldName);
@@ -3206,14 +3209,23 @@ static unsigned inlinePolls(Module &M) {
   StringRef FlagName = FlagAttr.getValueAsString();
   if (FlagName.empty()) return 0;
 
-  LLVMContext &Ctx = M.getContext();
-  Type *I8 = Type::getInt8Ty(Ctx);
-  GlobalValue *Known = M.getNamedValue(FlagName);
-  // Some other symbol of that name: leave the polls as they are.
-  if (Known && (!isa<GlobalVariable>(Known) || Known->getValueType() != I8)) {
+  unsigned Bits = 8;
+  Attribute BitsAttr = Yield->getFnAttribute(kPollFlagBitsAttr);
+  if (BitsAttr.isStringAttribute() &&
+      (BitsAttr.getValueAsString().getAsInteger(10, Bits) ||
+       (Bits != 8 && Bits != 32))) {
     return 0;
   }
-  Constant *Flag = M.getOrInsertGlobal(FlagName, I8);
+
+  LLVMContext &Ctx = M.getContext();
+  Type *FlagTy = Type::getIntNTy(Ctx, Bits);
+  GlobalValue *Known = M.getNamedValue(FlagName);
+  // Some other symbol of that name: leave the polls as they are.
+  if (Known &&
+      (!isa<GlobalVariable>(Known) || Known->getValueType() != FlagTy)) {
+    return 0;
+  }
+  Constant *Flag = M.getOrInsertGlobal(FlagName, FlagTy);
 
   SmallVector<CallInst *, 64> Polls;
   for (User *U : Yield->users()) {
@@ -3247,9 +3259,9 @@ static unsigned inlinePolls(Module &M) {
     BasicBlock *Slow = Head->splitBasicBlock(CI->getIterator(), "poll.slow");
     Instruction *Jump = Head->getTerminator();
     IRBuilder<> B(Jump);
-    LoadInst *Stop = B.CreateAlignedLoad(I8, Flag, Align(1), /*isVolatile=*/true,
-                                         "poll.stop");
-    Value *Pending = B.CreateICmpNE(Stop, ConstantInt::get(I8, 0));
+    LoadInst *Stop = B.CreateAlignedLoad(FlagTy, Flag, Align(Bits / 8),
+                                         /*isVolatile=*/true, "poll.stop");
+    Value *Pending = B.CreateICmpNE(Stop, ConstantInt::get(FlagTy, 0));
     B.CreateCondBr(Pending, Slow, Cont, Unlikely);
     Jump->eraseFromParent();
   }

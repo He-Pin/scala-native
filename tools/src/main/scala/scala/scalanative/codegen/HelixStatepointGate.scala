@@ -177,15 +177,21 @@ private[scalanative] object HelixStatepointGate {
   def stackLambdasMayCaptureRefs(meta: Metadata): Boolean =
     stackLambdasMayCaptureRefs(meta.platform.useHelixGCBarriers, sys.env.get)
 
-  /** The one-byte flag of the Helix runtime that `scalanative_GC_yield` reads:
-   *  non-zero while the collector wants mutator threads to stop.
+  /** The word of the Helix runtime that `scalanative_GC_yield` reads: non-zero
+   *  while the collector wants mutator threads to stop or to hand over what
+   *  they recorded for it. It has to be the word the function itself tests, or
+   *  threads in loops without calls never answer.
    */
-  final val PollFlagSymbol = "HelixSynchronizer_stopThreads"
+  final val PollFlagSymbol = "HelixSynchronizer_safepointAction"
 
   /** String attribute that names `PollFlagSymbol` on the declaration of the
    *  poll, for `HelixStatepointPlugin`.
    */
   final val PollFlagAttr = "helix-poll-flag"
+
+  /** String attribute with the width of `PollFlagSymbol` in bits. */
+  final val PollFlagBitsAttr = "helix-poll-flag-bits"
+  final val PollFlagBits = "32"
 
   /** Returns `true` iff the declaration of `scalanative_GC_yield` names the
    *  flag the poll reads. `HelixStatepointPlugin` then turns each poll that is

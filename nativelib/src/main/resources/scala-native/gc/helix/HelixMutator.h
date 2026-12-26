@@ -192,6 +192,13 @@ typedef struct HelixMutatorThread {
     // Reusable spare chunk for lock-free MPSC `specialBuf` overflow submission
     // (eliminates per-flush malloc/free churn on steady-state winner drains).
     struct HelixSpecialChunk *specialSpareChunk;
+    // FUGC-inspired deterministic ragged-safepoint SATB soft-handshake state
+    // (cold tail): `satbHasPending` mirrors `satb.count > 0` (owned exclusively
+    // by this mutator outside STW); `satbAckEpoch` records the latest
+    // `heap->satbHandshakeEpoch` acknowledged after flushing `satb` into global
+    // lock-free MPSC `heap->satbQueue`.
+    _Atomic(uint32_t) satbAckEpoch;
+    _Atomic(uint8_t) satbHasPending;
 } HelixMutatorThread;
 
 // Alias expected by shared/SafepointPollTrampoline.c

@@ -5,7 +5,7 @@ import java.nio.file.{Path, Paths}
 
 import scala.collection.mutable
 
-import scala.scalanative.build.BuildTarget
+import scala.scalanative.build.{BuildTarget, Sanitizer}
 import scala.scalanative.codegen.llvm.compat.os.OsCompat
 import scala.scalanative.codegen.{
   ClassReference, GlobalSections, Lower, Metadata => CodeGenMetadata
@@ -1625,18 +1625,32 @@ private[codegen] abstract class AbstractCodeGen(
           case _                     => ()
         }
     }
-    // See Metadata.keepFramePointers
-    if (meta.keepFramePointers && !isDecl)
-      fn += ir.Attribute.Str("frame-pointer", "non-leaf")
+    // See Metadata.keepFramePointers and LLVM.scala framePointerFlags
+    if (!isDecl) {
+      if (meta.keepFramePointers || config.sanitizer.nonEmpty)
+        fn += ir.Attribute.Str("frame-pointer", "non-leaf")
+      config.sanitizer match {
+        case Some(Sanitizer.AddressSanitizer) =>
+          add(ir.AttributeKind.SanitizeAddress)
+        case Some(Sanitizer.ThreadSanitizer) =>
+          add(ir.AttributeKind.SanitizeThread)
+        case None | Some(Sanitizer.UndefinedBehaviourSanitizer) => ()
+      }
+    }
     if (helixLegacyStatepointEnabled && isDecl &&
         helixGcLeafCallees.contains(mn))
       fn += ir.Attribute.Str("gc-leaf-function", "")
     // The plugin reads the flag of the poll inline, see HelixStatepointGate
-    if (isDecl && mn == "scalanative_GC_yield" && helixInlinePolls)
+    if (isDecl && mn == "scalanative_GC_yield" && helixInlinePolls) {
       fn += ir.Attribute.Str(
         HelixStatepointGate.PollFlagAttr,
         HelixStatepointGate.PollFlagSymbol
       )
+      fn += ir.Attribute.Str(
+        HelixStatepointGate.PollFlagBitsAttr,
+        HelixStatepointGate.PollFlagBits
+      )
+    }
     lateRefHelper.foreach { helper =>
       // Never unwinds and always returns, so that an unused call goes away;
       // the plugin knows the helper by the string attribute
@@ -2313,10 +2327,18 @@ private[codegen] abstract class AbstractCodeGen(
         functionType(sig),
         helix.callingConvForSymbol(mn),
         functionAttrs(mn, attrs, retty, isDecl, lateRefHelper),
-        // Only with landing pads, or the unwinder calls it in every frame
+        // Only with landing pads, or the unwinder calls it in every frame;
+        // under ThreadSanitizer on Unix, LLVM's TSan pass rewrites calls in
+        // `sanitize_thread` definitions into cleanup invokes and would
+        // otherwise synthesize `@__gcc_personality_v0` (breaking compiler-rt /
+        // static libunwind).
         defn match {
-          case defn: nir.Defn.Define if defn.hasUnwind => os.personality
-          case _                                       => ir.Value.None
+          case defn: nir.Defn.Define
+              if defn.hasUnwind ||
+                (config.sanitizer.contains(Sanitizer.ThreadSanitizer) &&
+                !targetsWindows) =>
+            os.personality
+          case _ => ir.Value.None
         },
         ir.MetadataRef.None,
         ir.GlobalAttrs(

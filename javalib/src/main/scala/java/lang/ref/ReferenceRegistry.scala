@@ -142,22 +142,31 @@ private[java] object ReferenceRegistry {
     .daemon()
     .group(ThreadGroup.System)
     .name("GC-ReferenceHandler")
-    .startInternal(() =>
-      while (true) {
+    .startInternal { () =>
+      var wakeEpoch = 0L
+      var running = true
+      while (running) {
         // A failed scan, e.g. out of memory, is retried on the next request
         try handleCollectedReferences()
         catch { case _: Throwable => () }
-        LockSupport.park()
+        val nextEpoch = Proxy.GC_waitWeakRefsCollected(wakeEpoch)
+        if (nextEpoch != 0L) wakeEpoch = nextEpoch
+        else if (wakeEpoch != 0L) running = false
+        else LockSupport.park()
       }
-    )
+    }
+
+  private def wakeHandler(): Unit = {
+    Proxy.GC_notifyWeakRefsCollected()
+    LockSupport.unpark(referenceHandlerThread)
+  }
 
   // Scans the references outside of a collection
   private def requestScan(): Unit =
     if (LinktimeInfo.isMultithreadingEnabled) {
       handlerState.compareAndSet(Idle, Requested)
       startRequestedHandler()
-      if (handlerState.get() == Started)
-        LockSupport.unpark(referenceHandlerThread)
+      if (handlerState.get() == Started) wakeHandler()
     } else handleCollectedReferences()
 
   private def startRequestedHandler(): Unit =
@@ -165,14 +174,13 @@ private[java] object ReferenceRegistry {
       referenceHandlerThread
       handlerState.set(Started)
       // Callbacks while Starting handled references inline, rescan
-      LockSupport.unpark(referenceHandlerThread)
+      wakeHandler()
     }
 
   if (LinktimeInfo.isWeakReferenceSupported) {
     Proxy.GC_setWeakReferencesCollectedCallback { () =>
       if (LinktimeInfo.isMultithreadingEnabled) {
-        if (handlerState.get() == Started)
-          LockSupport.unpark(referenceHandlerThread)
+        if (handlerState.get() == Started) wakeHandler()
         else {
           handlerState.compareAndSet(Idle, Requested)
           handleCollectedReferences()
@@ -196,8 +204,17 @@ private[java] object ReferenceRegistry {
       val count = listed.incrementAndGet()
       val cleared = retired.get()
       if (cleared >= MinRetiredToScan && cleared >= count / 2) requestScan()
-      // After publishing, so a collection while starting the handler sees ref
-      else if (LinktimeInfo.isMultithreadingEnabled) startRequestedHandler()
+      // After publishing, so a collection while starting the handler sees ref.
+      // Under Helix GC, background collections wake the daemon handler in pure
+      // C without waiting for a mutator allocation slow path, so lazily arm
+      // the handler on the first queued reference registration (CLI apps with
+      // no ReferenceQueue/Cleaner still spawn zero extra threads).
+      else if (LinktimeInfo.isMultithreadingEnabled) {
+        if (LinktimeInfo.gc.isHelix) {
+          handlerState.compareAndSet(Idle, Requested)
+        }
+        startRequestedHandler()
+      }
     }
 
   // A listed reference was cleared or enqueued by the program

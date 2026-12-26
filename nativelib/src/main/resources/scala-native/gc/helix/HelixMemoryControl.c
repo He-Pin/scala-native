@@ -1632,7 +1632,7 @@ void HelixMemoryControl_OnGcCycleEnd(HelixHeap *heap, bool isOldGc,
     };
     uint32_t curSoftMax =
         atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
-    uint32_t nextSoftMax = curSoftMax;
+    uint32_t nextSoftMax;
     for (;;) {
         sIn.curSoftMax = curSoftMax;
         sIn.softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc);
@@ -1711,7 +1711,7 @@ void HelixMemoryControl_OnIdleTick(HelixHeap *heap) {
     };
     uint32_t curSoftMax =
         atomic_load_explicit(&mc->softMaxRegions, memory_order_acquire);
-    uint32_t nextSoftMax = curSoftMax;
+    uint32_t nextSoftMax;
     for (;;) {
         sIn.curSoftMax = curSoftMax;
         sIn.softMaxCeiling = HelixMemoryControl_SoftMaxCeiling(mc);

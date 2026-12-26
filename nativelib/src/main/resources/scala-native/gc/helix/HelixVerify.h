@@ -26,6 +26,15 @@
 //   - GC_HELIX_STRESS_EVAC=1      Aggressive Young/Old concurrent evacuation
 //   - GC_HELIX_RACE_JITTER=1      Opt-in micro-chaos yields at concurrent race
 //                                 windows (`HELIX_RACE_POINT`) for TSan/ASan
+//   - GC_HELIX_STRESS=aggressive  Chaos mode: auto-arms VERIFY + CHECKMARK +
+//                                 QUARANTINE(8, PROT_NONE) + STRESS_EVAC +
+//                                 RACE_JITTER, evacuates all unpinned Old
+//                                 regions (liveThreshold > 1.0), and oscillates
+//                                 tenuringThreshold 1 <-> 2
+//   - GC_HELIX_STRESS=unique_stack Deduplicating safepoint stress mode: hashes
+//                                 up to 16 call-stack frames (FNV-1a) into a
+//                                 fixed zero-malloc table and triggers GC once
+//                                 per unique call-stack site
 
 typedef enum HelixVerifyPhase {
     HELIX_VERIFY_FINISH_YOUNG = 0,
@@ -33,13 +42,37 @@ typedef enum HelixVerifyPhase {
     HELIX_VERIFY_FULL_STW = 2
 } HelixVerifyPhase;
 
+typedef enum HelixStressMode {
+    HELIX_STRESS_NONE = 0,
+    HELIX_STRESS_AGGRESSIVE = 1,
+    HELIX_STRESS_UNIQUE_STACK = 2
+} HelixStressMode;
+
 void HelixVerify_InitFromEnv(HelixHeap *heap);
+// Tear down runtime verifier tables (MUST only be called from
+// `HelixHeap_Shutdown` after workers and mutators are quiesced).
+void HelixVerify_Shutdown(HelixHeap *heap);
 void HelixVerify_SetEnabled(HelixHeap *heap, bool enabled);
 void HelixVerify_SetCheckmark(HelixHeap *heap, bool enabled);
 void HelixVerify_SetHistogramTopN(HelixHeap *heap, uint32_t topN);
 void HelixVerify_SetQuarantine(HelixHeap *heap, uint32_t cap, bool protNone);
 void HelixVerify_SetStressEvac(HelixHeap *heap, bool enabled);
 void HelixVerify_SetRaceJitter(HelixHeap *heap, bool enabled);
+void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode);
+
+// Capture up to `maxFrames` (clamped to 16) call-stack return addresses (mixed
+// with the immediate `callerSite` from `scalanative_GC_yield` so callsites stay
+// distinct even under `-fomit-frame-pointer` / MSVC) into a non-zero 64-bit
+// FNV-1a fingerprint.
+uint64_t HelixVerify_HashCurrentStack(uint32_t maxFrames, uintptr_t callerSite);
+
+// Lock-free open-addressed insertion into `heap->stressUniqueTable`. Returns
+// true iff `fingerprint` was newly observed (and false on repeat / disabled /
+// saturated table).
+bool HelixVerify_RecordStackFingerprint(HelixHeap *heap, uint64_t fingerprint);
+
+// Cold safepoint hook for `GC_HELIX_STRESS=unique_stack`.
+void HelixVerify_OnSafepointSlow(HelixHeap *heap, uintptr_t callerSite);
 
 // Full-phase STW invariant verifier (full Region state-count conservation,
 // FREE/RECLAIMING orphan & residue scan, bitmap/decay-wheel/active-pool
@@ -102,6 +135,15 @@ static inline void HELIX_RACE_POINT(HelixHeap *heap) {
     if (UNLIKELY(heap != NULL && atomic_load_explicit(&heap->raceJitterEnabled,
                                                       memory_order_relaxed))) {
         HelixVerify_RacePointSlow(heap);
+    }
+}
+
+static inline void HELIX_STRESS_SAFEPOINT(HelixHeap *heap,
+                                          uintptr_t callerSite) {
+    if (UNLIKELY(heap != NULL && atomic_load_explicit(&heap->stressMode,
+                                                      memory_order_relaxed) ==
+                                     (uint8_t)HELIX_STRESS_UNIQUE_STACK)) {
+        HelixVerify_OnSafepointSlow(heap, callerSite);
     }
 }
 

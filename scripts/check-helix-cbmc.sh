@@ -43,6 +43,7 @@ fi
 COMMON_FLAGS=(
   "${SOLVER_FLAGS[@]}"
   --slice-formula
+  --memory-leak-check
   --bounds-check
   --pointer-check
   --signed-overflow-check
@@ -201,6 +202,8 @@ run_case "HelixDecayWheel Advance Rewind & Lossless Drain --64" "cbmc_decay_whee
 run_case "HelixDecayWheel Advance Rewind & Lossless Drain --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=2 --32 --arch i386
 run_case "HelixDecayWheel L1/L2 Cascade & Expiry --64" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3
 run_case "HelixDecayWheel L1/L2 Cascade & Expiry --32 (i386)" "cbmc_decay_wheel_harness.c" "$DECAY_ADV_UNWIND" --no-array-field-sensitivity --drop-unused-functions -DHELIX_CBMC_DECAY_MODE=3 --32 --arch i386
+run_case "HelixRegion Conservation & Zero-Orphan --64" "cbmc_region_conservation_harness.c" "" --drop-unused-functions
+run_case "HelixRegion Conservation & Zero-Orphan --32 (i386)" "cbmc_region_conservation_harness.c" "" --drop-unused-functions --32 --arch i386
 
 FAILED=0
 for ((i = 0; i < CASE_IDX; i++)); do

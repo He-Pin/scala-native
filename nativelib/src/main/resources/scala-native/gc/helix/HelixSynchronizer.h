@@ -3,12 +3,41 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "shared/GCTypes.h"
 #include "HelixConstants.h"
 
 extern atomic_bool HelixSynchronizer_stopThreads;
 extern atomic_bool HelixSynchronizer_ttspActive;
+
+// Wave K4: Unified single-load safepoint action bitmask polled by
+// `scalanative_GC_yield` (eliminates 3 separate global/TLS loads on No-MMU,
+// 32-bit, Playdate, and non-trap polling builds while multiplexing STW stop,
+// FUGC ragged SATB handshake, and `unique_stack` stress mode).
+#define HELIX_SP_ACTION_STOP (1U << 0)
+#define HELIX_SP_ACTION_SATB (1U << 1)
+#define HELIX_SP_ACTION_STRESS (1U << 2)
+extern _Atomic(uint32_t) HelixSynchronizer_safepointAction;
+
+static inline void HelixSynchronizer_SetActionBit(uint32_t bit) {
+    atomic_fetch_or_explicit(&HelixSynchronizer_safepointAction, bit,
+                             memory_order_release);
+}
+
+static inline void HelixSynchronizer_ClearActionBit(uint32_t bit) {
+    atomic_fetch_and_explicit(&HelixSynchronizer_safepointAction, ~bit,
+                              memory_order_release);
+}
+
+// Wave K4: Zero-allocation always-on seqlock STW pause ring (64 entries x
+// 10 uint64_t fields, C11/TSan data-race-free atomic payload words).
+#define HELIX_PAUSE_INFO_RING_CAP 64U
+#define HELIX_PAUSE_INFO_FIELD_COUNT 10U
+size_t HelixSynchronizer_GetPauseInfoCount(void);
+bool HelixSynchronizer_GetPauseInfo(size_t recentIndex, uint64_t *outFields,
+                                    size_t fieldCount);
+void HelixSynchronizer_ResetPauseInfo(void);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
 extern atomic_int HelixSynchronizer_lifecycleWaiters;
 #if defined(__linux__)
@@ -90,14 +119,21 @@ enum {
 };
 extern atomic_bool HelixSynchronizer_stwPhaseStatsEnabled;
 void HelixSynchronizer_RecordStwPhase(int phase, uint64_t elapsedNs);
+// Record a concurrent GC phase duration (e.g. `old_crdt`) into `GC_STATS_FILE`
+// as a `concurrent_phase` CSV row (strictly outside STW; zero overhead when
+// stats are disabled, never mixed into `stw_pause` rows).
+void HelixSynchronizer_RecordConcurrentPhase(const char *phaseLabel,
+                                             uint64_t startNs, uint64_t workNs,
+                                             uint64_t totalNs);
 
 // Named Synchronizer_yield so shared/SafepointPollTrampoline.c binds directly.
 void Synchronizer_yield(void);
 
-// Wake any STW coordinator parked in event-driven TTSP wait as soon as a
-// mutator publishes its Unmanaged safepoint state (eliminates OS nanosleep
-// timer-coalescing wake slop on macOS XNU / oversubscribed hosts).
-void HelixSynchronizer_NotifyMutatorSafepoint(void);
+// Wake any STW coordinator parked in event-driven TTSP wait as soon as
+// `mutatorThread` publishes its Unmanaged safepoint state (eliminates OS
+// nanosleep timer-coalescing wake slop on macOS XNU / oversubscribed hosts).
+// Pass the explicit transitioning `MutatorThread *` (NULL falls back to TLS).
+void HelixSynchronizer_NotifyMutatorSafepoint(const void *mutatorThread);
 
 // Called from concurrent GC worker loops (never inside STW tasks) when an STW
 // safepoint handshake is armed so chasing background workers immediately step

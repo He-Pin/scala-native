@@ -31,7 +31,8 @@ private[scalanative] class Metadata(
       usesCompactClassRefs,
       usesCompactHeaders,
       compressedRefShiftOpt,
-      listsStringLiterals
+      listsStringLiterals,
+      config.sanitizer
     )
 
   /** String.intern is reachable: literals are listed in the StringList section

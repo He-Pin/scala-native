@@ -193,6 +193,18 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_wave_c7_verify_conservation_orphans_full_and_specials",
      test_wave_c7_verify_conservation_orphans_full_and_specials},
+    {"embedded_caffeine", "test_wave_c8_stress_modes_and_rss_plateau_soak",
+     test_wave_c8_stress_modes_and_rss_plateau_soak},
+    {"embedded_caffeine", "test_req79_ttsp_budget_trim_and_crdt_stats",
+     test_req79_ttsp_budget_trim_and_crdt_stats},
+    {"embedded_caffeine", "test_wave_k1b_idle_weak_ref_async_wakeup",
+     test_wave_k1b_idle_weak_ref_async_wakeup},
+    {"embedded_caffeine", "test_wave_k2_streaming_reclaim_and_ondemand_steal",
+     test_wave_k2_streaming_reclaim_and_ondemand_steal},
+    {"embedded_caffeine", "test_wave_k3_ragged_satb_soft_handshake",
+     test_wave_k3_ragged_satb_soft_handshake},
+    {"embedded_caffeine", "test_wave_k4_prefetch_pause_info_and_unified_yield",
+     test_wave_k4_prefetch_pause_info_and_unified_yield},
 
     // Statepoint & precise-stack suite (helix-directbc)
     {"statepoint", "test_derived_pointer_pairing_and_zero_pin_relocation",

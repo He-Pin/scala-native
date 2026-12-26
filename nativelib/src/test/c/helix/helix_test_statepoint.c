@@ -1989,11 +1989,14 @@ NOINLINE void test_unmanaged_yield_preserves_anchor_and_state(void) {
     // or flipping state / managedEntrySlot.
     bool prevStop = (bool)atomic_load_explicit(&HelixSynchronizer_stopThreads,
                                                memory_order_acquire);
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, 1,
                           memory_order_release);
     scalanative_GC_yield();
     atomic_store_explicit(&HelixSynchronizer_stopThreads, prevStop ? 1 : 0,
                           memory_order_release);
+    if (!prevStop)
+        HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
 
     assert(atomic_load_explicit(&self->state, memory_order_acquire) ==
            GC_MutatorThreadState_Unmanaged);

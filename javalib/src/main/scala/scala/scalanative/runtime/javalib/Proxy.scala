@@ -24,6 +24,9 @@ object Proxy {
   def GC_setWeakReferencesCollectedCallback(
       callback: GCWeakReferencesCollectedCallback
   ): Unit = GC.setWeakReferencesCollectedCallback(callback)
+  def GC_waitWeakRefsCollected(lastEpoch: Long): Long =
+    GC.waitWeakRefsCollected(lastEpoch)
+  def GC_notifyWeakRefsCollected(): Unit = GC.notifyWeakRefsCollected()
 
   def reachabilityFence(ref: AnyRef): Unit = GC.reachabilityFence(ref)
   def GC_Boehm_weakRefInit(field: RawPtr): Unit = GC.Boehm.weakRefInit(field)

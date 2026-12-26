@@ -157,6 +157,15 @@ bool HelixPolicy_ShouldTriggerYoungGC(const HelixYoungTriggerInput *in) {
     uint64_t reserveLimit = (uint64_t)reserveR + 2ULL;
     if ((uint64_t)in->freeR <= reserveLimit) {
         if (evacuableYoungR > 0U) {
+            // Avoid machine-gunning 1-3 region Young GCs (each costing 2 STW
+            // handshakes and ticking survivor age every <1 ms -> premature
+            // promotion cascade) while free headroom is still above reserveR
+            // and Old GC is already reclaiming regions.
+            if (in->oldGcActive != 0U &&
+                (uint64_t)in->freeR > (uint64_t)reserveR &&
+                evacuableYoungR < HELIX_YOUNG_STORM_MIN_REGIONS) {
+                return false;
+            }
             return true;
         }
         return in->consecutiveYoungSkips == 0U && !hasGrowthHeadroom &&

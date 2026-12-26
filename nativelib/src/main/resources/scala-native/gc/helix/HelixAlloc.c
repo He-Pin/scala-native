@@ -368,7 +368,8 @@ static inline size_t helixPlabTargetSize(const HelixAllocBuffer *plab,
 static inline void helixPlabAdvanceSize(const HelixHeap *heap,
                                         HelixAllocBuffer *plab,
                                         size_t currentTarget) {
-    if (plab == NULL || plab->nextPlabSize == HELIX_ALLOC_BITMAP_WORD_BYTES)
+    if (heap == NULL || plab == NULL ||
+        plab->nextPlabSize == HELIX_ALLOC_BITMAP_WORD_BYTES)
         return;
     size_t base = currentTarget < HELIX_PLAB_MIN_SIZE ? HELIX_PLAB_MIN_SIZE
                                                       : currentTarget;
@@ -1600,6 +1601,11 @@ static void *allocRawMemory(HelixHeap *heap, size_t alignedSize, bool isLeaf,
         HelixMutatorThread_FlushTlabMetrics(self);
         tlab->regionId = UINT32_MAX;
     }
+
+    // Wave K3: Zero-fast-path-cost ragged SATB soft-handshake poll on TLAB
+    // refill slow path (~once per 32 KiB allocation). Active Managed mutators
+    // drain their local SATB buffer without global STW / mprotect traps.
+    HelixBarrier_PollSatbHandshake(heap, self);
 
     size_t baseRefill = heap->tlabRefillSize;
     bool tlabValid = (tlab != NULL && tlab->regionId != UINT32_MAX &&

@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =============================================================================
+# Helix GC Unified Fast Static, Embedded & Static-Analyzer Gate
+# =============================================================================
+# Runs in one fast command (suitable for local pre-commit & Linux/macOS CI):
+#   1. Clang -Wthread-safety + OS availability gate (`check-helix-thread-safety.sh`)
+#   2. Microarchitecture Roofline & host `offsetof` cache-line isolation (`check-helix-roofline.py`)
+#   3. Hot-path SIMD / SWAR instruction budget & 256-mask parity (`check-helix-mca.sh`)
+#   4. Host single-threaded `SCALANATIVE_GC_HELIX_NO_MMU=1` build + 0-mmap/0-pthread symbol purity
+#   5. Bare-metal Playdate Cortex-M7 freestanding check (plus Apple WatchOS 32-bit ILP32 on macOS)
+#   6. Clang Static Analyzer (`clang --analyze`) across all `gc/helix/*.c` TUs (0 warnings)
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CC="${CC:-$(command -v clang-16 || command -v clang || true)}"
+if [[ -z "$CC" ]] || ! "$CC" --version 2>/dev/null | grep -qi clang; then
+  echo "ERROR: Clang is required for check-helix-static-gates.sh." >&2
+  exit 1
+fi
+
+NCPU="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+JOBS="${HELIX_STATIC_JOBS:-$NCPU}"
+case "$JOBS" in
+  ''|*[!0-9]*) echo "ERROR: HELIX_STATIC_JOBS must be a positive integer, got '$JOBS'" >&2; exit 2 ;;
+esac
+JOBS=$((10#$JOBS))
+if [[ "$JOBS" -lt 1 ]]; then
+  echo "ERROR: HELIX_STATIC_JOBS must be >= 1, got '$JOBS'" >&2
+  exit 2
+fi
+if [[ "$JOBS" -gt 8 ]]; then JOBS=8; fi
+
+BUILD_TMP_BASE="${HELIX_TEST_TMPDIR:-$ROOT/target/Debug}"
+mkdir -p "$BUILD_TMP_BASE"
+TMPWORK="$(mktemp -d "$BUILD_TMP_BASE/helix_static_gates.XXXXXX")"
+export TMPDIR="$TMPWORK"
+PIDS=()
+CLEANED=0
+cleanup_static_gates() {
+  if [[ "$CLEANED" -ne 0 ]]; then
+    return
+  fi
+  CLEANED=1
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    kill "${PIDS[@]}" 2>/dev/null || true
+    PIDS=()
+  fi
+  rm -rf "$TMPWORK"
+}
+trap cleanup_static_gates EXIT
+trap 'cleanup_static_gates; exit 130' INT
+trap 'cleanup_static_gates; exit 143' TERM
+
+HELIX_DIR="$ROOT/nativelib/src/main/resources/scala-native/gc/helix"
+INC_FLAGS=(
+  "-I$ROOT/nativelib/src/main/resources/scala-native"
+  "-I$ROOT/nativelib/src/main/resources/scala-native/gc"
+  "-I$HELIX_DIR"
+)
+GC_COMMON_DEFS=(
+  -DSCALANATIVE_GC_HELIX
+  -DSCALANATIVE_GC_CONFIG_LOG_LEVEL=0
+  -DSCALANATIVE_GC_CONFIG_TIME_RATIO=0.05
+  -DSCALANATIVE_GC_CONFIG_MAX_FREE_RATIO=0.7
+  -DSCALANATIVE_GC_CONFIG_FREE_RATIO=0.5
+  -DSCALANATIVE_GC_CONFIG_SYNC_TIMEOUT_MS=5000
+  -DSCALANATIVE_GC_CONFIG_SYNC_WARNING_INTERVAL_MS=1000
+  -DSCALANATIVE_GC_CONFIG_STATS_ENABLED=0
+  -DSCALANATIVE_GC_CONFIG_METRICS_ENABLED=1
+)
+
+echo "=== [Static Gate 1/6] Clang -Wthread-safety & Availability ==="
+CC="$CC" "$ROOT/scripts/check-helix-thread-safety.sh"
+
+echo ""
+echo "=== [Static Gate 2/6] Roofline & Host Cache-Line Isolation ==="
+PYTHON="${PYTHON:-$(command -v python3 || true)}"
+if [[ -z "$PYTHON" ]]; then
+  echo "ERROR: python3 is required for check-helix-static-gates.sh." >&2
+  exit 1
+fi
+"$PYTHON" "$ROOT/scripts/check-helix-roofline.py"
+
+echo ""
+echo "=== [Static Gate 3/6] Hot-Path SIMD / SWAR Instruction Budgets ==="
+CC="$CC" PYTHON="$PYTHON" "$ROOT/scripts/check-helix-mca.sh"
+
+echo ""
+echo "=== [Static Gate 4/6] Single-Threaded NO_MMU 0-OS-VM/0-Pthread Symbol Purity ==="
+NOMMU_DIR="$TMPWORK/nommu_objs"
+mkdir -p "$NOMMU_DIR"
+PIDS=()
+FAIL=0
+COUNT=0
+for f in "$HELIX_DIR"/*.c; do
+  obj="$NOMMU_DIR/$(basename "$f" .c).o"
+  "$CC" -std=gnu11 -O2 -Wall -Wextra -Wthread-safety -Werror \
+    -Wno-unused-parameter -Wno-sign-compare \
+    "${GC_COMMON_DEFS[@]}" -DSCALANATIVE_GC_HELIX_NO_MMU=1 \
+    "${INC_FLAGS[@]}" -c "$f" -o "$obj" &
+  PIDS+=("$!")
+  COUNT=$((COUNT + 1))
+  if [[ "${#PIDS[@]}" -ge "$JOBS" ]]; then
+    for pid in "${PIDS[@]}"; do
+      if ! wait "$pid"; then FAIL=1; fi
+    done
+    PIDS=()
+  fi
+done
+if [[ "${#PIDS[@]}" -gt 0 ]]; then
+  for pid in "${PIDS[@]}"; do
+    if ! wait "$pid"; then FAIL=1; fi
+  done
+  PIDS=()
+fi
+if [[ "$FAIL" -ne 0 || "$COUNT" -eq 0 ]]; then
+  echo "FAIL [Static Gate 4/6]: ST NO_MMU compile failed (count=$COUNT)." >&2
+  exit 1
+fi
+if ! NM_OUT="$(nm -u "$NOMMU_DIR"/*.o)"; then
+  echo "FAIL [Static Gate 4/6]: nm -u failed on ST NO_MMU objects." >&2
+  exit 1
+fi
+FORBIDDEN_SYMS="$(printf '%s\n' "$NM_OUT" | grep -E '(^|[[:space:]])_?(mmap(64)?|munmap|madvise|posix_madvise|mprotect|(mach_)?vm_(allocate|deallocate|protect|map)|pthread_[A-Za-z0-9_]+|sem_[A-Za-z0-9_]+)(@|$)' || true)"
+if [[ -n "$FORBIDDEN_SYMS" ]]; then
+  echo "FAIL [Static Gate 4/6]: Forbidden OS-VM/pthread symbols in ST NO_MMU objects:" >&2
+  echo "$FORBIDDEN_SYMS" >&2
+  exit 1
+fi
+echo "  [PASS] Compiled $COUNT Helix TUs in ST NO_MMU mode with 0 OS-VM/pthread symbols."
+
+echo ""
+echo "=== [Static Gate 5/6] Embedded Playdate Cortex-M7 Freestanding & 32-bit Targets ==="
+M7_INC="$TMPWORK/m7_freestanding_inc"
+mkdir -p "$M7_INC"
+cat > "$M7_INC/string.h" <<'EOF'
+#ifndef M7_FREESTANDING_STRING_H
+#define M7_FREESTANDING_STRING_H
+#include <stddef.h>
+void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+#endif
+EOF
+M7_FLAGS=(
+  -target armv7em-none-eabi -mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard
+  -ffreestanding -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare
+  "${GC_COMMON_DEFS[@]}" -DSCALANATIVE_GC_HELIX_NO_MMU=1 -DHELIX_POLICY_NO_GROUPING=1
+  -isystem "$M7_INC"
+  "${INC_FLAGS[@]}"
+)
+"$CC" "${M7_FLAGS[@]}" "$HELIX_DIR/HelixPolicy.c"
+"$CC" "${M7_FLAGS[@]}" "$HELIX_DIR/HelixPlatformPolicy.c"
+M7_PROBE="$TMPWORK/m7_freestanding_probe.c"
+cat > "$M7_PROBE" <<'EOF'
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "HelixConstants.h"
+#include "HelixBitmap.h"
+#include "HelixFreqSketch.h"
+#include "HelixDecayWheel.h"
+#include "HelixSimd.h"
+
+uint32_t m7_probe_check(const uint8_t *cards, size_t start, size_t end) {
+    return (uint32_t)HelixSimd_FindNextDirtyCard(cards, start, end);
+}
+EOF
+"$CC" "${M7_FLAGS[@]}" "$M7_PROBE"
+echo "  [PASS] Bare-metal Playdate ARM Cortex-M7 freestanding check (HelixPolicy, HelixPlatformPolicy, Bitmap/FreqSketch/DecayWheel/Simd)."
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  PIDS=()
+  FAIL=0
+  for tgt in armv7k-apple-watchos8.0 arm64_32-apple-watchos8.0; do
+    for mode in -DSCALANATIVE_MULTITHREADING_ENABLED -DSCALANATIVE_GC_HELIX_NO_MMU=1; do
+      for f in "$HELIX_DIR"/*.c; do
+        "$CC" -fsyntax-only -Wno-incompatible-sysroot -target "$tgt" \
+          -Wall -Wextra -Wthread-safety -Werror -Wno-unused-parameter -Wno-sign-compare \
+          "${GC_COMMON_DEFS[@]}" "$mode" \
+          "-I$ROOT/nativelib/src/main/resources/scala-native/gc" \
+          -isystem "$ROOT/nativelib/src/main/resources/scala-native" \
+          "$f" &
+        PIDS+=("$!")
+        if [[ "${#PIDS[@]}" -ge "$JOBS" ]]; then
+          for pid in "${PIDS[@]}"; do
+            if ! wait "$pid"; then FAIL=1; fi
+          done
+          PIDS=()
+        fi
+      done
+    done
+  done
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    for pid in "${PIDS[@]}"; do
+      if ! wait "$pid"; then FAIL=1; fi
+    done
+    PIDS=()
+  fi
+  if [[ "$FAIL" -ne 0 ]]; then
+    echo "FAIL [Static Gate 5/6]: WatchOS 32-bit ILP32 audit failed." >&2
+    exit 1
+  fi
+  echo "  [PASS] Apple WatchOS 32-bit ILP32 (armv7k + arm64_32, MT + ST NO_MMU) syntax audit."
+fi
+
+echo ""
+echo "=== [Static Gate 6/6] Clang Static Analyzer (clang --analyze, 0 warnings) ==="
+CSA_DIR="$TMPWORK/csa"
+mkdir -p "$CSA_DIR"
+CSA_LOGS=()
+CSA_NAMES=()
+CSA_RCS=()
+PIDS=()
+BATCH_IDXS=()
+CSA_IDX=0
+for f in "$HELIX_DIR"/*.c; do
+  base="$(basename "$f")"
+  log="$CSA_DIR/${CSA_IDX}_${base}.log"
+  plist="$CSA_DIR/${CSA_IDX}_${base}.plist"
+  CSA_LOGS+=("$log")
+  CSA_NAMES+=("$base")
+  CSA_RCS+=(0)
+  cur_idx="$CSA_IDX"
+  CSA_IDX=$((CSA_IDX + 1))
+  "$CC" --analyze -Xanalyzer -analyzer-output=text -std=gnu11 \
+    "${GC_COMMON_DEFS[@]}" -DSCALANATIVE_MULTITHREADING_ENABLED \
+    "${INC_FLAGS[@]}" \
+    -o "$plist" "$f" >"$log" 2>&1 &
+  PIDS+=("$!")
+  BATCH_IDXS+=("$cur_idx")
+  if [[ "${#PIDS[@]}" -ge "$JOBS" ]]; then
+    for ((bi = 0; bi < ${#PIDS[@]}; bi++)); do
+      set +e
+      wait "${PIDS[$bi]}"
+      CSA_RCS[${BATCH_IDXS[$bi]}]=$?
+      set -e
+    done
+    PIDS=()
+    BATCH_IDXS=()
+  fi
+done
+if [[ "${#PIDS[@]}" -gt 0 ]]; then
+  for ((bi = 0; bi < ${#PIDS[@]}; bi++)); do
+    set +e
+    wait "${PIDS[$bi]}"
+    CSA_RCS[${BATCH_IDXS[$bi]}]=$?
+    set -e
+  done
+  PIDS=()
+  BATCH_IDXS=()
+fi
+CSA_FAIL=0
+for ((i = 0; i < CSA_IDX; i++)); do
+  if [[ "${CSA_RCS[$i]}" -ne 0 ]] || grep -qE "warning:|error:" "${CSA_LOGS[$i]}"; then
+    echo "FAIL [Static Gate 6/6]: Clang Static Analyzer failed in ${CSA_NAMES[$i]} (rc=${CSA_RCS[$i]}):" >&2
+    cat "${CSA_LOGS[$i]}" >&2
+    CSA_FAIL=1
+  fi
+done
+if [[ "$CSA_FAIL" -ne 0 || "$CSA_IDX" -eq 0 ]]; then
+  exit 1
+fi
+echo "  [PASS] Clang Static Analyzer verified $CSA_IDX Helix C TUs with 0 warnings."
+echo ""
+echo "=== ALL HELIX GC STATIC, EMBEDDED & ANALYZER GATES PASSED ==="

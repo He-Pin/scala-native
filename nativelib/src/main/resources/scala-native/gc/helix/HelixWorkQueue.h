@@ -73,7 +73,7 @@ static inline void helix_mutex_unlock(helix_mutex_t *m) {
 #define HELIX_WORK_CHUNK_SIZE 254
 #define HELIX_WORK_STRIPES 4U
 #define HELIX_WORK_FREE_CACHE_SLOTS 4U
-#define HELIX_WORK_FREE_LIST_CAP_PER_STRIPE 64U
+#define HELIX_WORK_FREE_LIST_CAP_PER_STRIPE 32U
 #endif
 
 #define HELIX_WORK_STRIPE_MASK (HELIX_WORK_STRIPES - 1U)
@@ -313,6 +313,29 @@ static inline void HelixWorkQueue_RecycleChunk(HelixWorkQueue *q,
     } else {
         helix_mutex_unlock(&lane->freeLock);
         free(chunk);
+    }
+}
+
+// Release overflow free-list chunks back to libc outside STW (preserving the
+// lock-free `freeCache` slots for hot steady-state reuse) so post-burst 2 KiB
+// chunks do not pin multi-megabyte libc per-thread magazines / arenas in RSS.
+static inline void HelixWorkQueue_TrimFreeLists(HelixWorkQueue *q) {
+    for (uint32_t s = 0U; s < HELIX_WORK_STRIPES; s++) {
+        HelixWorkStripe *lane = &q->lanes[s];
+        if (atomic_load_explicit(&lane->freeChunkCount, memory_order_relaxed) ==
+            0U) {
+            continue;
+        }
+        helix_mutex_lock(&lane->freeLock);
+        HelixWorkChunk *head = lane->freeList;
+        lane->freeList = NULL;
+        atomic_store_explicit(&lane->freeChunkCount, 0U, memory_order_relaxed);
+        helix_mutex_unlock(&lane->freeLock);
+        while (head != NULL) {
+            HelixWorkChunk *next = head->next;
+            free(head);
+            head = next;
+        }
     }
 }
 

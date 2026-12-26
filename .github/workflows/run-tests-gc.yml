@@ -43,6 +43,33 @@ jobs:
           SCALANATIVE_LTO: ${{ matrix.lto }}
         run: sbt "test-gc 3"
 
+  helix-gc-gates:
+    name: Helix GC C/Sanitizer/Static/Fuzz Gates (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/linux-setup-env
+        with:
+          scala-version: "3"
+      - name: Helix GC C Matrix (default, compressed, LSan, UBSan, TSan)
+        timeout-minutes: 15
+        run: |
+          ./scripts/test-helix-c.sh
+          ./scripts/test-helix-c.sh --compressed
+          ./scripts/test-helix-c.sh --compressed-shift4
+          ./scripts/test-helix-c.sh --lsan
+          ./scripts/test-helix-c.sh --lsan --compressed
+          ./scripts/test-helix-c.sh --ubsan
+          ./scripts/test-helix-c.sh --tsan
+      - name: Helix GC Static, Embedded NO_MMU & Clang Static Analyzer Gates
+        timeout-minutes: 10
+        run: ./scripts/check-helix-static-gates.sh
+      - name: Helix GC libFuzzer + ASan/LSan/UBSan Whitebox Gate (wide + compressed)
+        timeout-minutes: 10
+        run: |
+          REQUIRE_LIBFUZZER=1 FUZZ_RUNS=500 ./scripts/check-helix-libfuzzer.sh
+          REQUIRE_LIBFUZZER=1 FUZZ_RUNS=500 ./scripts/check-helix-libfuzzer.sh --compressed
+
   macos:
     name: Test GC macOS
     if: inputs.extended

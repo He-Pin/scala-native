@@ -191,7 +191,24 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         return handleEvacAbortReturn(heap, evacDomain, srcRegion, obj);
     }
     HelixObject_AssertLockWords(obj, origHeader);
-    if (HelixBitmap_Test(&heap->pinBitmap, srcGranule)) {
+    // Fast-path skip `pinBitmap` when `HELIX_REGION_FLAG_PIN_BITMAP_DIRTY` is
+    // clear, avoiding demand-zero RSS faults and L2/L3 misses across unpinned
+    // regions. Soundness:
+    //   1. To-Space invariant: every Managed mutator reference to a CSet region
+    //      either pre-existed Init-STW (so its region was cycle-pinned and
+    //      excluded from `csetTable`) or was relocated to To-Space by the load
+    //      barrier before any `scalanative_GC_helix_pin` call; newly allocated
+    //      regions are never in `csetTable`.
+    //   2. Pre-existing permanent pins were stamped with `PIN_BITMAP_DIRTY`
+    //      before Init-STW (happens-before evacuation) and the flag is cleared
+    //      only in `HelixHeap_ClearRegionMetadata` (`HelixHeap.c:3501`) after
+    //      region reclaim.
+    //   3. Defense-in-depth for any raw/synthetic concurrent CSet pin: both
+    //      `HelixBarrier.c:646-656` and the post-CAS check below propagate the
+    //      pin onto `copy` if forwarding raced with pinning.
+    if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
+                                     HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
+                 HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
         return obj;
     }
 
@@ -253,7 +270,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // the unpublished header on CAS loss; never switches mutator state on
         // the Managed LVB path).
         targetState = HELIX_REGION_OLD;
-        targetAge = 0;
         // Medium 4x Super-Regions are budgeted per-pool (`activeMediumLeafPool`
         // vs `activeMediumPool`) in `HelixOldEvac.c` and `HelixFullGC.c`; route
         // directly by `pointerFree` and fall back to non-leaf medium only if
@@ -262,7 +278,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         chosenPlab = NULL;
         copyMem = HelixHeap_AllocMediumCopy(heap, size, useLeafTarget, true);
         if (UNLIKELY(copyMem == NULL && useLeafTarget)) {
-            useLeafTarget = false;
             copyMem = HelixHeap_AllocMediumCopy(heap, size, false, true);
         }
     } else {
@@ -274,7 +289,6 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
             atomic_store_explicit(&heap->youngFallbackPromoted, true,
                                   memory_order_relaxed);
             targetState = HELIX_REGION_OLD;
-            targetAge = 0;
             useLeafTarget = canRouteLeaf;
             chosenPlab = useLeafTarget ? oldLeafPlab : oldPlab;
             copyMem = HelixHeap_AllocCopyEx(heap, chosenPlab, targetState, 0,
@@ -368,6 +382,12 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
 
     if (installed) {
 #ifdef USES_SEPARATE_LOCKWORD
+        // Separate-lockWord boundary (32-bit / non-compact-header builds only;
+        // default 64-bit compact single-word headers carry lockWord inside the
+        // forwarding-CAS header word above): synchronize any lockWord mutation
+        // that raced before forwarding became visible using a CAS against
+        // `copiedLw` so a newer post-forwarding update on `copy` is never
+        // clobbered by a stale value read from `obj`.
         uint32_t latestLw =
             __atomic_load_n(&obj->header.lockWord, __ATOMIC_ACQUIRE);
         if (UNLIKELY(latestLw != copiedLw)) {
@@ -380,6 +400,20 @@ evacuateObjectCore(HelixHeap *heap, Object *obj, HelixYoungPlabSet *youngPlabs,
         // Won the evacuation race: publish copy in allocBitmap.
         size_t copyGranule = HelixHeap_GranuleIndex(heap, (uintptr_t)copy);
         HelixBitmap_SetAtomic(&heap->allocBitmap, copyGranule);
+        // Defense-in-depth post-CAS pin propagation: if a concurrent pin
+        // stamped `srcRegion` between our pre-copy check and forwarding CAS,
+        // propagate the permanent pin bit to `copy` (zero cost on unpinned
+        // regions; `srcRegion` is already hot in L1).
+        if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
+                                         HELIX_REGION_FLAG_PIN_BITMAP_DIRTY) &&
+                     HelixBitmap_Test(&heap->pinBitmap, srcGranule))) {
+            uint32_t dstIdx = HelixHeap_RegionIndex(heap, (uintptr_t)copy);
+            HelixRegion *dstRegion = &heap->regions[dstIdx];
+            HelixRegion_SetFlag(dstRegion, HELIX_REGION_FLAG_PIN_BITMAP_DIRTY);
+            if (HelixBitmap_SetAtomic(&heap->pinBitmap, copyGranule)) {
+                HelixRegion_AddPermanentPin(dstRegion);
+            }
+        }
 
         if (csetTag == HELIX_CSET_YOUNG) {
             if (UNLIKELY(HelixRegion_HasFlag(srcRegion,
@@ -1528,7 +1562,11 @@ void HelixCollector_CheckTriggers(HelixHeap *heap) {
             !needOld &&
             atomic_load_explicit(&heap->stressEvacEnabled,
                                  memory_order_relaxed) &&
-            oldR >= 4U &&
+            oldR >= (atomic_load_explicit(&heap->stressMode,
+                                          memory_order_relaxed) ==
+                             (uint8_t)HELIX_STRESS_AGGRESSIVE
+                         ? 1U
+                         : 4U) &&
             !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire))) {
         needOld = true;
     }
@@ -1700,22 +1738,54 @@ SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, helixInWeakRefCallback,
                        false);
 #define helixInWeakRefCallback SN_THREAD_LOCAL(helixInWeakRefCallback)
 
+static inline uint64_t helixBumpWeakRefWakeEpoch(HelixHeap *heap) {
+    uint64_t cur =
+        atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = (cur == UINT64_MAX) ? 1ULL : (cur + 1ULL);
+        if (atomic_compare_exchange_weak_explicit(&heap->weakRefWakeEpoch, &cur,
+                                                  next, memory_order_seq_cst,
+                                                  memory_order_relaxed)) {
+            return next;
+        }
+    }
+}
+
+NOINLINE void HelixCollector_SignalWeakRefsCollected(HelixHeap *heap) {
+    if (heap == NULL || !HelixHeap_AcquireWeakWakeUser(heap))
+        return;
+    (void)helixBumpWeakRefWakeEpoch(heap);
+    if (atomic_load_explicit(&heap->weakRefWaiters, memory_order_seq_cst) >
+        0U) {
+        helix_mutex_lock(&heap->weakRefWakeLock);
+        helix_cond_broadcast(&heap->weakRefWakeCond);
+        helix_mutex_unlock(&heap->weakRefWakeLock);
+    }
+    HelixHeap_ReleaseWeakWakeUser(heap);
+}
+
 NOINLINE void
 HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
                                             bool callerIsMutator) {
-    if (!callerIsMutator)
-        return;
-    MutatorThread *self = currentMutatorThread;
-    if (self == NULL || !currentThreadInfo.isInitialized)
-        return;
-    if (atomic_load_explicit(&self->state, memory_order_relaxed) !=
-        GC_MutatorThreadState_Managed)
-        return;
-    if (helixInWeakRefCallback)
-        return;
     if (!atomic_load_explicit(&heap->weakRefsCollectedPending,
                               memory_order_acquire))
         return;
+    if (!callerIsMutator) {
+        // Non-mutator GC threads cannot execute managed Scala callbacks inline;
+        // wake any parked `@blocking` ReferenceRegistry handler directly in C
+        // while keeping `weakRefsCollectedPending` armed for single-threaded or
+        // pre-handler mutator slow-path delivery.
+        HelixCollector_SignalWeakRefsCollected(heap);
+        return;
+    }
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL || !currentThreadInfo.isInitialized ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed ||
+        helixInWeakRefCallback) {
+        HelixCollector_SignalWeakRefsCollected(heap);
+        return;
+    }
     if (!atomic_exchange_explicit(&heap->weakRefsCollectedPending, false,
                                   memory_order_acq_rel))
         return;
@@ -1725,6 +1795,8 @@ HelixCollector_InvokePendingWeakRefCallback(HelixHeap *heap,
         helixInWeakRefCallback = true;
         cb();
         helixInWeakRefCallback = false;
+    } else {
+        HelixCollector_SignalWeakRefsCollected(heap);
     }
 }
 

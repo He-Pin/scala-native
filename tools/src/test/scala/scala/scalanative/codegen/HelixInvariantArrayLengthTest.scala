@@ -14,23 +14,32 @@ import scala.scalanative.codegen.llvm.HelixLLVMCodeGen
  */
 class HelixInvariantArrayLengthTest extends CodeGenSpec {
 
-  // `TwoInts` is laid out like an array header: a header word followed by two
-  // ints. Its first field sits at the index of an array's length.
+  // `TwoInts` and `MyArray` are laid out like an array header: a header word
+  // followed by two ints. Their first field sits at the index of an array's
+  // length; `MyArray` also checks that `*Array` user class names are never
+  // misclassified as runtime arrays.
   private val sources = Map(
     "Main.scala" ->
       """|class TwoInts(var first: Int, var second: Int)
+         |class MyArray(var first: Int, var second: Int)
          |object Main {
          |  @noinline def lengthOf(a: Array[Int]): Int = a.length
          |  @noinline def elementOf(a: Array[Long], i: Int): Long = a(i)
+         |  @noinline def intElementOf(a: Array[Int], i: Int): Int = a(i)
+         |  @noinline def intElementAtOne(a: Array[Int]): Int = a(1)
          |  @noinline def refLengthOf(a: Array[String]): Int = a.length
          |  @noinline def firstOf(p: TwoInts): Int = p.first
+         |  @noinline def firstOfMyArray(p: MyArray): Int = p.first
          |  def main(args: Array[String]): Unit = {
          |    val ints = new Array[Int](args.length + 3)
          |    val longs = new Array[Long](args.length + 3)
          |    val p = new TwoInts(args.length, 7)
+         |    val m = new MyArray(args.length, 9)
          |    p.first += 1
+         |    m.first += 1
          |    val lengths = lengthOf(ints) + refLengthOf(args)
-         |    println(lengths + elementOf(longs, 1) + firstOf(p))
+         |    val elems = elementOf(longs, 1) + intElementOf(ints, 1) + intElementAtOne(ints)
+         |    println(lengths + elems + firstOf(p) + firstOfMyArray(m))
          |  }
          |}""".stripMargin
   )
@@ -86,8 +95,27 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
     assertAllInvariant(build.GC.helix, "elementOf")
   }
 
-  @Test def mutableFieldShapedLikeTheHeaderIsNotInvariant(): Unit =
+  @Test def mutableFieldShapedLikeTheHeaderIsNotInvariant(): Unit = {
     assertNoneInvariant(build.GC.helix, "firstOf")
+    assertNoneInvariant(build.GC.helix, "firstOfMyArray")
+  }
+
+  @Test def mutableIntArrayElementsAreNotInvariant(): Unit = {
+    for (marker <- Seq("intElementOf", "intElementAtOne")) {
+      val loads = intLoadsOf(build.GC.helix, marker)
+      val invLoads = loads.filter(_.contains("!invariant.load"))
+      val nonInvLoads = loads.filterNot(_.contains("!invariant.load"))
+      assertEquals(
+        s"expected exactly 1 invariant length load in $marker, got: $loads",
+        1,
+        invLoads.size
+      )
+      assertTrue(
+        s"expected mutable element load without !invariant.load in $marker, got: $loads",
+        nonInvLoads.nonEmpty
+      )
+    }
+  }
 
   @Test def otherCollectorsAreUnaffected(): Unit =
     assertNoneInvariant(build.GC.immix, "lengthOf")
@@ -113,5 +141,8 @@ class HelixInvariantArrayLengthTest extends CodeGenSpec {
     )
     assertFalse(HelixLLVMCodeGen.isArrayTyped(nir.Rt.Object))
     assertFalse(HelixLLVMCodeGen.isArrayTyped(nir.Type.Ptr))
+    assertFalse(
+      HelixLLVMCodeGen.isArrayTyped(nir.Type.Ref(nir.Global.Top("MyArray")))
+    )
   }
 }

@@ -2091,11 +2091,14 @@ static void *w2b3ConcurrentMutatorThread(void *raw) {
             helixStoreRef(arg->rootSlot, n);
         }
         count++;
+        if (count == 1ULL) {
+            atomic_store_explicit(arg->allocs, 1ULL, memory_order_release);
+        }
         if ((count & 255ULL) == 0ULL) {
             HelixCollector_CheckTriggers(&helixHeap);
         }
     }
-    atomic_fetch_add_explicit(arg->allocs, count, memory_order_relaxed);
+    atomic_store_explicit(arg->allocs, count, memory_order_release);
     HelixMutatorThread_Delete(currentMutatorThread);
     return NULL;
 }
@@ -2258,6 +2261,15 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
         pthread_t mutTid;
         assert(pthread_create(&mutTid, NULL, w2b3ConcurrentMutatorThread,
                               &arg) == 0);
+        // Ensure the concurrent mutator thread has actually started allocating
+        // before driving the 4 rapid Old GC iterations (avoids OS thread-spawn
+        // lag under heavy host load finishing all 4 GCs before mutTid runs).
+        HelixMutatorThread_SwitchState(currentMutatorThread,
+                                       GC_MutatorThreadState_Unmanaged);
+        while (atomic_load_explicit(&mutAllocs, memory_order_acquire) == 0ULL) {
+            Helix_MicroYield();
+        }
+        HelixMutatorThread_Admit(currentMutatorThread);
         for (int iter = 0; iter < 4; iter++) {
             // Allocate enough Young garbage & kick Young + Old concurrently.
             for (int k = 0; k < 256; k++) {

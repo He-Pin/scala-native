@@ -232,7 +232,29 @@ rewrite empty_name 'default<O2>'
 if grep -q 'load volatile' "$WORK_DIR/empty_name.out.ll"; then
   fail "empty_name: read a flag without a name"
 fi
+
+sed 's/"helix-poll-flag"="[A-Za-z_]*"/& "helix-poll-flag-bits"="24"/' \
+  "$WORK_DIR/polls.ll" > "$WORK_DIR/odd_width.ll"
+rewrite odd_width 'default<O2>'
+if grep -q 'load volatile' "$WORK_DIR/odd_width.out.ll"; then
+  fail "odd_width: read a flag of a width that is not supported"
+fi
 echo "PASS: polls_stay_calls"
+
+# ---------------------------------------------------------------------------
+# The declaration may give the width of the flag: a word is read as a word.
+# ---------------------------------------------------------------------------
+sed 's/"helix-poll-flag"="[A-Za-z_]*"/& "helix-poll-flag-bits"="32"/' \
+  "$WORK_DIR/polls.ll" > "$WORK_DIR/word.ll"
+for level in O0 O2; do
+  rewrite word "default<$level>"
+  LOADS=$(grep -c 'load volatile i32, ptr @HelixSynchronizer_stopThreads, align 4' \
+    "$WORK_DIR/word.out.ll" || true)
+  [ "$LOADS" = 5 ] ||
+    fail "word $level: expected 5 loads of the flag, got $LOADS"
+  cp "$WORK_DIR/word.out.ll" "$WORK_DIR/word.$level.ll"
+done
+echo "PASS: polls_read_a_word"
 
 # ---------------------------------------------------------------------------
 # Run it: no call while the flag is clear, one call per poll while it is set,
@@ -242,7 +264,11 @@ cat > "$WORK_DIR/driver.c" << 'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 
-unsigned char HelixSynchronizer_stopThreads;
+#ifndef FLAG
+#define FLAG unsigned char
+#define FLAG_SET 0x80
+#endif
+FLAG HelixSynchronizer_stopThreads;
 static long yields;
 static long steps;
 
@@ -268,7 +294,7 @@ int main(void) {
     long a = 40, b = 2;
     int bad = 0;
     for (int set = 0; set <= 1; set++) {
-        HelixSynchronizer_stopThreads = (unsigned char)(set ? 0x80 : 0);
+        HelixSynchronizer_stopThreads = (FLAG)(set ? FLAG_SET : 0);
         yields = 0;
         steps = 0;
         bad |= check("sum_two", sum_two(&a, &b), 42);
@@ -290,6 +316,13 @@ for level in O0 O2; do
     "$WORK_DIR/polls.$level.ll" "$WORK_DIR/driver.c" 2> "$WORK_DIR/cc.$level.log" ||
     { cat "$WORK_DIR/cc.$level.log" >&2; fail "run $level: does not compile"; }
   "$WORK_DIR/run.$level" || fail "run $level: wrong result or poll count"
+  # A bit that is not in the first byte of the word, whatever the byte order
+  "$CLANG" -O1 -Wno-override-module -no-pie -DFLAG=unsigned -DFLAG_SET=0x100 \
+    -o "$WORK_DIR/run.word.$level" "$WORK_DIR/word.$level.ll" \
+    "$WORK_DIR/driver.c" 2> "$WORK_DIR/cc.$level.log" ||
+    { cat "$WORK_DIR/cc.$level.log" >&2; fail "run word $level: does not compile"; }
+  "$WORK_DIR/run.word.$level" ||
+    fail "run word $level: wrong result or poll count"
 done
 echo "PASS: polls_run"
 

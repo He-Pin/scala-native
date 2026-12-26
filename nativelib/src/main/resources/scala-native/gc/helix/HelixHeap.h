@@ -66,6 +66,18 @@ typedef struct HelixWeakSlotRegion {
     size_t count;
 } HelixWeakSlotRegion;
 
+// Side-table intrusive reclaim queue sentinels & batch sizing (kept outside
+// `HelixRegion` so `sizeof(HelixRegion) == 64` is strictly preserved).
+#define HELIX_RECLAIM_NOT_QUEUED UINT32_MAX
+#define HELIX_RECLAIM_LIST_END (UINT32_MAX - 1U)
+#define HELIX_RECLAIM_POP_NONE UINT32_MAX
+#define HELIX_RECLAIM_STREAM_BATCH 16U
+#define HELIX_RECLAIM_PARALLEL_BATCH 64U
+// Strict TTSP latency cap (~1-2 us metadata memset) for Managed mutator
+// on-demand single-region reclaim steals.
+#define HELIX_RECLAIM_STEAL_MAX_YOUNG_REGION_SIZE (1024U * 1024U)
+#define HELIX_RECLAIM_STEAL_MAX_OLD_REGION_SIZE (256U * 1024U)
+
 // GC phase state machine.
 typedef enum HelixGCPhase {
     HELIX_PHASE_IDLE = 0,
@@ -220,6 +232,14 @@ _Static_assert((sizeof(HelixMediumSuperPool) % HELIX_CACHE_LINE_SIZE) == 0U,
 #define HELIX_QUARANTINE_MAX_CAP 16U
 _Static_assert(HELIX_QUARANTINE_MAX_CAP <= 32U,
                "HelixHeap.quarantineProtMask is a 32-bit bitmask");
+
+// Fixed zero-malloc open-addressed FNV-1a table capacity for
+// `GC_HELIX_STRESS=unique_stack` (16,384 x 8B = 128 KiB, lazily allocated
+// only when unique-stack stress mode is armed).
+#define HELIX_STRESS_UNIQUE_CAP 16384U
+#define HELIX_STRESS_UNIQUE_MAX_PROBE 32U
+_Static_assert((HELIX_STRESS_UNIQUE_CAP & (HELIX_STRESS_UNIQUE_CAP - 1U)) == 0U,
+               "HELIX_STRESS_UNIQUE_CAP must be a power of two");
 
 typedef struct HelixHeap {
     // -------------------------------------------------------------------------
@@ -644,6 +664,8 @@ typedef struct HelixHeap {
     // Lazy worker pool (normal concurrency + on-demand chasing mode core burst)
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) int envGcThreads;
+    int envNprocsCap;
+    int resolvedNprocs;
     int normalGcThreads;
     int chasingGcThreads;
     int perfCoreCount;
@@ -739,13 +761,31 @@ typedef struct HelixHeap {
     // rendezvous) and summarized per `HelixWorkerTask`.
     HelixWorkerMetrics workerMetrics[HELIX_MAX_GC_THREADS + 1];
     HelixTaskSkewReport taskSkewReports[HELIX_TASK_COUNT];
-    // Scratch lists & parallel dispatch state for O(1)-STW deferred concurrent
-    // region reclamation outside STW (eliminates O(HeapSize) memset in STW).
+    // Scratch lists, side-table intrusive reclaim queues (preserving
+    // `sizeof(HelixRegion) == 64`), and parallel dispatch state for O(1)-STW
+    // streaming + on-demand single-region reclamation outside STW.
     uint32_t *youngReclaimIds;
     uint32_t *oldReclaimIds;
+    uint32_t *reclaimNext;
+    uint32_t reclaimYoungHead;
+    uint32_t reclaimOldHead;
+    uint32_t reclaimYoungQueuedCount;
+    uint32_t reclaimOldQueuedCount;
+    atomic_uint_fast32_t reclaimStealsInFlight;
+    atomic_uint_fast32_t reclaimDrainsInFlight;
     const uint32_t *activeReclaimIds;
     uint32_t activeReclaimCount;
     bool activeReclaimClearOld;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t reclaimOnDemandSteals;
+    atomic_uint_fast64_t reclaimStreamBatches;
+    // FUGC-inspired deterministic ragged-safepoint SATB soft handshake:
+    // keep read-mostly `satbHandshakeEpoch` on its own cache line isolated from
+    // mutator-incremented `satbRaggedMutatorFlushes` telemetry so slow-path
+    // epoch polling never experiences cross-core false-sharing invalidations.
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) satbHandshakeEpoch;
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t satbRaggedHandshakes;
+    atomic_uint_fast64_t satbRaggedPreDrainsSaved;
+    atomic_uint_fast64_t satbRaggedMutatorFlushes;
 
     // -------------------------------------------------------------------------
     // Lazy background coordinator threads for asynchronous concurrent GC cycles
@@ -788,20 +828,39 @@ typedef struct HelixHeap {
     uint32_t *offheapHashVals;
     uint32_t offheapHashCap;
 
-    // Weak reference collected callback.
+    // Weak reference collected callback and async idle-period wakeup state.
+    // Background GC threads cannot invoke managed Scala callbacks directly, so
+    // clearing weak referents bumps `weakRefWakeEpoch` and signals
+    // `weakRefWakeCond` to wake ReferenceRegistry's `@blocking` daemon thread
+    // immediately even when all application mutators are idle.
+    // `weakRefWakeUsers` packs READY in bit 31 and active lock-users in
+    // bits 0..30 so `HelixHeap_Shutdown` closes entry first and never destroys
+    // `weakRefWakeLock`/`weakRefWakeCond` while a waiter or signaler is inside.
+#define HELIX_WEAK_WAKE_READY_BIT ((uint32_t)0x80000000U)
+#define HELIX_WEAK_WAKE_USERS_MASK ((uint32_t)0x7FFFFFFFU)
     _Atomic(WeakReferencesCollectedCallback) weakRefCallback;
     atomic_bool weakRefsCollectedPending;
     atomic_bool clearSoftReferences;
+    _Atomic(uint32_t) weakRefWakeUsers;
+    atomic_uint_fast64_t weakRefWakeEpoch;
+    _Atomic(uint32_t) weakRefWaiters;
+    helix_mutex_t weakRefWakeLock;
+    helix_cond_t weakRefWakeCond;
+    atomic_bool weakRefWakeShutdown;
 
     // Opt-in runtime verification, FIFO region quarantine ring, stress-evac
     // pacing, micro-chaos race jitter, zero-extra-RAM Final-Mark shadow
-    // checkmark verifier, and per-class RTTI heap histogram (`HelixVerify.*`;
-    // zero hot-path overhead when disabled).
-    atomic_bool verifyEnabled;
+    // checkmark verifier, per-class RTTI heap histogram, and clean-room
+    // chaos/unique-stack stress mode (`HelixVerify.*`; zero hot-path overhead
+    // when disabled). Isolated on a fresh cache line so hot
+    // `scalanative_GC_yield` loads never false-share with mutable weak-ref
+    // wakeup state above or `racePointsHit` / `quarantinePoisonedCount` below.
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_bool verifyEnabled;
     atomic_bool checkmarkEnabled;
     atomic_bool stressEvacEnabled;
     atomic_bool raceJitterEnabled;
     atomic_bool quarantineProtNone;
+    _Atomic(uint8_t) stressMode;
     _Atomic(uint32_t) quarantineCap;
     _Atomic(uint32_t) histogramTopN;
     uint32_t quarantineHead;
@@ -827,6 +886,10 @@ typedef struct HelixHeap {
     atomic_uint_fast64_t histogramPrints;
     atomic_uint_fast64_t quarantinePoisonedCount;
     atomic_uint_fast64_t racePointsHit;
+    atomic_uint_fast64_t stressUniqueTriggers;
+    atomic_uint_fast64_t stressUniqueSkipped;
+    atomic_uint_fast32_t stressUniqueOccupied;
+    atomic_uintptr_t stressUniqueTable;
     // Independent Init-Old-Mark t=0 root snapshot buffer (allocated & populated
     // ONLY when `GC_HELIX_CHECKMARK=1` is enabled; zero overhead when off).
     uintptr_t *checkmarkInitRoots;
@@ -1637,8 +1700,12 @@ uint32_t HelixHeap_CountDisjointFreeRunsEx(HelixHeap *heap, uint32_t span,
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_FreeHumongous(HelixHeap *heap, uint32_t startRegionId);
 void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
+void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
+                                      const uint32_t *regionIds, uint32_t count,
+                                      bool clearOldTables);
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);
+void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables);
 void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
                                      uint32_t count, bool clearOldTables);
 void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId);

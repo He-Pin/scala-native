@@ -40,16 +40,40 @@ void HelixBarrier_Init(HelixHeap *heap) {
 }
 
 void HelixBarrier_FlushMutatorSatb(HelixHeap *heap, MutatorThread *mutator) {
-    if (mutator == NULL || mutator->satb.count == 0)
+    if (mutator == NULL)
         return;
+    if (mutator->satb.count == 0U) {
+        atomic_store_explicit(&mutator->satbHasPending, 0U,
+                              memory_order_release);
+        return;
+    }
     HelixWorkQueue_PushItems(&heap->satbQueue, mutator->satb.items,
                              mutator->satb.count);
-    mutator->satb.count = 0;
+    mutator->satb.count = 0U;
+    atomic_store_explicit(&mutator->satbHasPending, 0U, memory_order_release);
+}
+
+void HelixBarrier_FlushSatbHandshakeSlow(HelixHeap *heap, MutatorThread *self,
+                                         uint32_t reqEpoch) {
+    if (self == NULL || heap == NULL || !heap->initialized)
+        return;
+    if (self->satb.count > 0U) {
+        HelixBarrier_FlushMutatorSatb(heap, self);
+        atomic_fetch_add_explicit(&heap->satbRaggedMutatorFlushes, 1ULL,
+                                  memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&self->satbHasPending, 0U, memory_order_release);
+    }
+    atomic_store_explicit(&self->satbAckEpoch, reqEpoch, memory_order_release);
 }
 
 void HelixBarrier_FlushAllMutatorSatb(HelixHeap *heap) {
     HelixMutatorThreads_ForEach(thread) {
+        uint32_t curEpoch = atomic_load_explicit(&heap->satbHandshakeEpoch,
+                                                 memory_order_acquire);
         HelixBarrier_FlushMutatorSatb(heap, thread);
+        atomic_store_explicit(&thread->satbAckEpoch, curEpoch,
+                              memory_order_release);
     }
 }
 
@@ -116,9 +140,35 @@ static inline void HelixBarrier_EnqueueSatbValidated(HelixHeap *heap, void *ref,
     }
     MutatorThread *self = currentMutatorThread;
     if (self != NULL) {
+        bool wasEmpty = (self->satb.count == 0U);
         self->satb.items[self->satb.count++] = ref;
+        uint32_t reqEpoch;
+        if (wasEmpty) {
+            // Pure RC11 + ARMv8 Store-Buffer Dekker pair with coordinator's
+            // `fetch_add(satbHandshakeEpoch, 1, seq_cst)` ->
+            // `load_seq_cst(satbHasPending)` on 0->1 transitions: either
+            // coordinator observes `satbHasPending == 1` OR we observe the
+            // bumped epoch below and flush immediately (verified by GenMC #24).
+            atomic_store_explicit(&self->satbHasPending, 1U,
+                                  memory_order_seq_cst);
+            reqEpoch = atomic_load_explicit(&heap->satbHandshakeEpoch,
+                                            memory_order_seq_cst);
+        } else {
+            reqEpoch = atomic_load_explicit(&heap->satbHandshakeEpoch,
+                                            memory_order_relaxed);
+        }
+        uint32_t ackEpoch =
+            atomic_load_explicit(&self->satbAckEpoch, memory_order_relaxed);
         if (self->satb.count >= HELIX_SATB_BUFFER_CAPACITY) {
             HelixBarrier_FlushMutatorSatb(heap, self);
+            if (UNLIKELY(!HelixBarrier_EpochReached(ackEpoch, reqEpoch))) {
+                atomic_store_explicit(&self->satbAckEpoch, reqEpoch,
+                                      memory_order_release);
+                atomic_fetch_add_explicit(&heap->satbRaggedMutatorFlushes, 1ULL,
+                                          memory_order_relaxed);
+            }
+        } else if (UNLIKELY(!HelixBarrier_EpochReached(ackEpoch, reqEpoch))) {
+            HelixBarrier_FlushSatbHandshakeSlow(heap, self, reqEpoch);
         }
     } else {
         HelixWorkQueue_PushItems(&heap->satbQueue, &ref, 1);
@@ -410,6 +460,7 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                                         memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
                 }
                 return NULL;
             }
@@ -425,6 +476,7 @@ scalanative_GC_helix_weak_ref_get(void *referentSlot) {
                                     memory_order_relaxed)) {
                 atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                       memory_order_release);
+                HelixCollector_SignalWeakRefsCollected(heap);
             }
             return NULL;
         }
@@ -483,13 +535,13 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                 val = (uintptr_t)HelixObject_ForwardedAddr(h);
                 if (!HelixHeap_ContainsAddr(heap, val))
                     return (void *)val == expectedObj;
-                rIdx = HelixHeap_RegionIndex(heap, val);
             } else if (!HelixRegion_IsPinned(&heap->regions[rIdx])) {
                 if (HelixSlot_CasStrong(referentSlot, false, val, 0,
                                         memory_order_release,
                                         memory_order_relaxed)) {
                     atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                           memory_order_release);
+                    HelixCollector_SignalWeakRefsCollected(heap);
                 }
                 return expectedObj == NULL;
             }
@@ -504,6 +556,7 @@ scalanative_GC_helix_weak_ref_refers_to(void *referentSlot, void *expectedObj) {
                                     memory_order_relaxed)) {
                 atomic_store_explicit(&heap->weakRefsCollectedPending, true,
                                       memory_order_release);
+                HelixCollector_SignalWeakRefsCollected(heap);
             }
             return expectedObj == NULL;
         }

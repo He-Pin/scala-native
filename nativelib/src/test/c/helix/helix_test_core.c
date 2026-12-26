@@ -1596,18 +1596,21 @@ NOINLINE void test_pr5766_lockfree_mutator_admit(void) {
            GC_MutatorThreadState_Managed);
     assert(atomic_load(&currentMutatorThread->stackTop) == 0);
 
-    // (e) `scalanative_GC_yield()` called while `Unmanaged` with `stopThreads`
-    //     raised must be a strict no-op (preserving `state == Unmanaged` and
-    //     `stackTop` without entering `Synchronizer_yield`).
+    // (e) `scalanative_GC_yield()` called while `Unmanaged` with both
+    //     `HELIX_SP_ACTION_STOP` and `stopThreads` raised must enter
+    //     `helixYieldSlow` and be a strict no-op (preserving `state ==
+    //     Unmanaged` and `stackTop` without entering `Synchronizer_yield`).
     scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Unmanaged);
     intptr_t savedUnmanagedTop = atomic_load_explicit(
         &currentMutatorThread->stackTop, memory_order_acquire);
     assert(savedUnmanagedTop != 0);
+    HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STOP);
     atomic_store_explicit(&HelixSynchronizer_stopThreads, true,
                           memory_order_release);
     scalanative_GC_yield();
     atomic_store_explicit(&HelixSynchronizer_stopThreads, false,
                           memory_order_release);
+    HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STOP);
     assert(atomic_load_explicit(&currentMutatorThread->state,
                                 memory_order_acquire) ==
            GC_MutatorThreadState_Unmanaged);

@@ -10,6 +10,7 @@
 #include "HelixMutator.h"
 #include "HelixObject.h"
 #include "HelixSynchronizer.h"
+#include "HelixVerify.h"
 #include "shared/GCConfig.h"
 #include "shared/Log.h"
 #include "shared/MemoryInfo.h"
@@ -259,6 +260,79 @@ void scalanative_GC_set_weak_references_collected_callback(
     WeakReferencesCollectedCallback callback) {
     atomic_store_explicit(&helixHeap.weakRefCallback, callback,
                           memory_order_release);
+}
+
+uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
+#if !defined(SCALANATIVE_MULTITHREADING_ENABLED) ||                            \
+    defined(SCALANATIVE_GC_HELIX_NO_MMU)
+    (void)lastEpoch;
+    return 0ULL;
+#else
+    HelixHeap *heap = &helixHeap;
+    if (!HelixHeap_AcquireWeakWakeUser(heap)) {
+        return 0ULL;
+    }
+    uint64_t effectiveLast = (lastEpoch == 0ULL) ? 1ULL : lastEpoch;
+    uint64_t cur =
+        atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_acquire);
+    if (cur != effectiveLast) {
+        atomic_store_explicit(&heap->weakRefsCollectedPending, false,
+                              memory_order_release);
+        HelixHeap_ReleaseWeakWakeUser(heap);
+        return cur;
+    }
+    if (lastEpoch == 0ULL &&
+        atomic_exchange_explicit(&heap->weakRefsCollectedPending, false,
+                                 memory_order_acq_rel)) {
+        HelixHeap_ReleaseWeakWakeUser(heap);
+        return cur;
+    }
+
+    helix_mutex_lock(&heap->weakRefWakeLock);
+    if (atomic_load_explicit(&heap->weakRefWakeShutdown,
+                             memory_order_acquire)) {
+        helix_mutex_unlock(&heap->weakRefWakeLock);
+        HelixHeap_ReleaseWeakWakeUser(heap);
+        return 0ULL;
+    }
+    atomic_fetch_add_explicit(&heap->weakRefWaiters, 1U, memory_order_seq_cst);
+    uint64_t result = 0ULL;
+    for (;;) {
+        cur =
+            atomic_load_explicit(&heap->weakRefWakeEpoch, memory_order_seq_cst);
+        if (atomic_load_explicit(&heap->weakRefWakeShutdown,
+                                 memory_order_acquire)) {
+            result = 0ULL;
+            break;
+        }
+        if (cur != effectiveLast) {
+            result = cur;
+            break;
+        }
+        helix_cond_wait(&heap->weakRefWakeCond, &heap->weakRefWakeLock);
+    }
+    helix_mutex_unlock(&heap->weakRefWakeLock);
+    atomic_fetch_sub_explicit(&heap->weakRefWaiters, 1U, memory_order_release);
+    HelixHeap_ReleaseWeakWakeUser(heap);
+    if (result != 0ULL) {
+        atomic_store_explicit(&heap->weakRefsCollectedPending, false,
+                              memory_order_release);
+    }
+    return result;
+#endif
+}
+
+void scalanative_GC_notify_weak_refs_collected(void) {
+    HelixCollector_SignalWeakRefsCollected(&helixHeap);
+}
+
+size_t scalanative_GC_get_pause_info_count(void) {
+    return HelixSynchronizer_GetPauseInfoCount();
+}
+
+bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
+                                   size_t fieldCount) {
+    return HelixSynchronizer_GetPauseInfo(recentIndex, outFields, fieldCount);
 }
 
 bool scalanative_GC_weak_slots_register(void **slots, size_t count) {
@@ -527,20 +601,55 @@ scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
     HelixMutatorThread_EnterUnmanaged(self);
 }
 
-void scalanative_GC_yield(void) {
+static NOINLINE void helixYieldSlow(MutatorThread *self, uintptr_t callerSite) {
+    // Revalidate authoritative state inside the cold slow path rather than
+    // acting on the stale fast-path snapshot from `scalanative_GC_yield`.
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (atomic_load_explicit(&HelixSynchronizer_stopThreads,
-                             memory_order_relaxed)) {
-        MutatorThread *self = currentMutatorThread;
-        if (self == NULL ||
-            atomic_load_explicit(&self->state, memory_order_relaxed) !=
-                GC_MutatorThreadState_Managed) {
-            return;
-        }
-        HELIX_MANAGED_ENTRY(self);
+                             memory_order_acquire)) {
         Synchronizer_yield();
     }
 #endif
+    uint32_t actionsNow = atomic_load_explicit(
+        &HelixSynchronizer_safepointAction, memory_order_acquire);
+    if ((actionsNow & HELIX_SP_ACTION_SATB) != 0U) {
+        HelixBarrier_PollSatbHandshake(&helixHeap, self);
+    }
+    if (UNLIKELY((actionsNow & HELIX_SP_ACTION_STRESS) != 0U)) {
+        HELIX_STRESS_SAFEPOINT(&helixHeap, callerSite);
+    }
+}
+
+void scalanative_GC_yield(void) {
+    // Wave K4: Single-load unified safepoint action word (1 relaxed 32-bit load
+    // on steady-state loop back-edges across No-MMU, 32-bit, Playdate, and
+    // non-trap builds; cold slow path revalidates and multiplexes STW stop,
+    // FUGC SATB soft handshake, and `unique_stack` stress mode).
+    if (LIKELY(atomic_load_explicit(&HelixSynchronizer_safepointAction,
+                                    memory_order_relaxed) == 0U)) {
+        return;
+    }
+    // Never enter `Synchronizer_yield`, SATB self-flush, or stress hooks from
+    // an unattached or `Unmanaged` thread: a thread already at a safepoint
+    // must preserve its `Unmanaged` state and `stackTop` without racing STW
+    // stack scanning `[self->stackTop, stackBottom)`.
+    MutatorThread *self = currentMutatorThread;
+    if (self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return;
+    }
+    // Managed code called this function, not the slow path below, so the
+    // boundary of the managed frame has to be recorded here.
+    HELIX_MANAGED_ENTRY(self);
+#if defined(_MSC_VER)
+    uintptr_t callerSite = (uintptr_t)_ReturnAddress();
+#elif defined(__GNUC__) || defined(__clang__)
+    uintptr_t callerSite = (uintptr_t)__builtin_return_address(0);
+#else
+    uintptr_t callerSite = (uintptr_t)&scalanative_GC_yield;
+#endif
+    helixYieldSlow(self, callerSite);
 }
 
 #endif // SCALANATIVE_GC_HELIX

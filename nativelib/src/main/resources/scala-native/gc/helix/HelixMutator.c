@@ -165,6 +165,8 @@ void HelixMutatorThreads_AfterForkChild(void) {
         self->next = NULL;
         self->satb.count = 0;
         self->stackRootFrames = NULL;
+        atomic_store_explicit(&self->satbHasPending, 0U, memory_order_relaxed);
+        atomic_store_explicit(&self->satbAckEpoch, 0U, memory_order_relaxed);
         self->oldLvbBuf.count = 0;
         self->specialSpareChunk = NULL;
         uint32_t savedSpecCount = self->specialBufCount;
@@ -463,7 +465,7 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     if (self->wakeupEvent == NULL)
         goto failure;
 #endif
-#else
+#elif defined(SCALANATIVE_MULTITHREADING_ENABLED)
     self->thread = pthread_self();
 #ifdef __linux__
     self->kernelThreadId = (pid_t)syscall(SYS_gettid);
@@ -493,6 +495,14 @@ NOINLINE bool HelixMutatorThread_Register(word_t **stackBottom) {
     atomic_store_explicit(&self->isWaiting, false, memory_order_relaxed);
     atomic_store_explicit(&self->inHost, false, memory_order_relaxed);
     atomic_store_explicit(&self->allocatedBytes, 0, memory_order_relaxed);
+    uint32_t initSatbEpoch =
+        helixHeap.initialized
+            ? atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
+                                   memory_order_relaxed)
+            : 0U;
+    atomic_store_explicit(&self->satbAckEpoch, initSatbEpoch,
+                          memory_order_relaxed);
+    atomic_store_explicit(&self->satbHasPending, 0U, memory_order_relaxed);
 
     HelixMutatorThread_AddToList(self);
     return true;
@@ -582,10 +592,18 @@ static void helixMutatorThreadAdmitImpl(MutatorThread *self) {
                 }
                 GC_MutatorThreadState managedState =
                     GC_MutatorThreadState_Managed;
-                (void)atomic_compare_exchange_strong_explicit(
-                    &self->state, &managedState,
-                    GC_MutatorThreadState_Unmanaged, memory_order_release,
-                    memory_order_acquire);
+                if (atomic_compare_exchange_strong_explicit(
+                        &self->state, &managedState,
+                        GC_MutatorThreadState_Unmanaged, memory_order_release,
+                        memory_order_acquire)) {
+                    atomic_thread_fence(memory_order_seq_cst);
+                    if (HelixMutatorThread_IsAtSafepoint(self) &&
+                        UNLIKELY(
+                            atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                                 memory_order_relaxed))) {
+                        HelixSynchronizer_NotifyMutatorSafepoint(self);
+                    }
+                }
             } else {
                 intptr_t rollbackExpected = tagged;
                 if (!atomic_compare_exchange_strong_explicit(
@@ -600,6 +618,17 @@ static void helixMutatorThreadAdmitImpl(MutatorThread *self) {
                                              memory_order_acquire) ==
                             GC_MutatorThreadState_Managed) {
                         return;
+                    }
+                } else {
+                    // Full Fsc Dekker pair with `acquireCommonLocked`'s
+                    // `store(g_helixTtspTarget) + fence(seq_cst) ->
+                    // IsAtSafepoint` check (verified under RC11 & ARMv8 by
+                    // `ttsp_target_wake_dpor.c`).
+                    atomic_thread_fence(memory_order_seq_cst);
+                    if (UNLIKELY(
+                            atomic_load_explicit(&HelixSynchronizer_ttspActive,
+                                                 memory_order_relaxed))) {
+                        HelixSynchronizer_NotifyMutatorSafepoint(self);
                     }
                 }
             }
@@ -719,9 +748,15 @@ NOINLINE void HelixMutatorThread_SwitchState(MutatorThread *self,
         atomic_store_explicit(&self->stackTop, top, memory_order_release);
         atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                               memory_order_release);
+        // Full Fsc Dekker fence ordering BOTH `stackTop` and `state` stores
+        // ahead of `HelixSynchronizer_ttspActive` load (paired with
+        // coordinator's `store(ttspActive/g_helixTtspTarget) + fence(seq_cst)
+        // -> IsAtSafepoint`, verified under RC11 & ARMv8 by
+        // `ttsp_target_wake_dpor.c`).
+        atomic_thread_fence(memory_order_seq_cst);
         if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                           memory_order_relaxed))) {
-            HelixSynchronizer_NotifyMutatorSafepoint();
+            HelixSynchronizer_NotifyMutatorSafepoint(self);
         }
     } else {
 #if defined(HELIX_MANAGED_ANCHOR_SUPPORTED)
@@ -744,6 +779,24 @@ NOINLINE MutatorThread *HelixMutatorThread_Current(void) {
 NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     if (self == NULL)
         return;
+    // FUGC Unmanaged pre-flush invariant: flush any buffered SATB items BEFORE
+    // entering `@blocking` Unmanaged I/O (strictly gated on `Managed` state so
+    // a nested Unmanaged call never races STW `FlushAllMutatorSatb`, and
+    // skipped if an actual STW is already stopping threads so TTSP stays zero).
+    if (UNLIKELY(helixHeap.initialized &&
+                 atomic_load_explicit(&self->state, memory_order_relaxed) ==
+                     GC_MutatorThreadState_Managed &&
+                 !atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                       memory_order_relaxed))) {
+        uint32_t req = atomic_load_explicit(&helixHeap.satbHandshakeEpoch,
+                                            memory_order_acquire);
+        uint32_t ack =
+            atomic_load_explicit(&self->satbAckEpoch, memory_order_relaxed);
+        if (UNLIKELY(self->satb.count > 0U ||
+                     !HelixBarrier_EpochReached(ack, req))) {
+            HelixBarrier_FlushSatbHandshakeSlow(&helixHeap, self, req);
+        }
+    }
     intptr_t top = helixApproximateStackTop();
 #if defined(__x86_64__) && defined(SCALANATIVE_HELIX_STATEPOINT)
     uintptr_t *curFp = (uintptr_t *)__builtin_frame_address(0);
@@ -753,9 +806,10 @@ NOINLINE void HelixMutatorThread_EnterUnmanaged(MutatorThread *self) {
     atomic_store_explicit(&self->stackTop, top, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                       memory_order_relaxed))) {
-        HelixSynchronizer_NotifyMutatorSafepoint();
+        HelixSynchronizer_NotifyMutatorSafepoint(self);
     }
 }
 
@@ -780,9 +834,10 @@ void HelixMutatorThread_ReturnToHost(MutatorThread *self) {
     atomic_store_explicit(&self->inHost, true, memory_order_release);
     atomic_store_explicit(&self->state, GC_MutatorThreadState_Unmanaged,
                           memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
                                       memory_order_relaxed))) {
-        HelixSynchronizer_NotifyMutatorSafepoint();
+        HelixSynchronizer_NotifyMutatorSafepoint(self);
     }
 }
 
@@ -836,8 +891,11 @@ bool HelixMutatorThread_HasTerminated(MutatorThread *thread) {
         return code != STILL_ACTIVE;
     }
     return false;
-#else
+#elif defined(SCALANATIVE_MULTITHREADING_ENABLED)
     return pthread_kill(thread->thread, 0) == ESRCH;
+#else
+    (void)thread;
+    return false;
 #endif
 }
 

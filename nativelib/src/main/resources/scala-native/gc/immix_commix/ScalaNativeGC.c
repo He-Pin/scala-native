@@ -73,6 +73,23 @@ INLINE void scalanative_GC_set_weak_references_collected_callback(
     WeakReferences_SetGCFinishedCallback(callback);
 }
 
+uint64_t scalanative_GC_wait_weak_refs_collected(uint64_t lastEpoch) {
+    (void)lastEpoch;
+    return 0ULL;
+}
+
+void scalanative_GC_notify_weak_refs_collected(void) {}
+
+size_t scalanative_GC_get_pause_info_count(void) { return 0U; }
+
+bool scalanative_GC_get_pause_info(size_t recentIndex, uint64_t *outFields,
+                                   size_t fieldCount) {
+    (void)recentIndex;
+    (void)outFields;
+    (void)fieldCount;
+    return false;
+}
+
 /* Get the minimum heap size */
 /* If the user has set a minimum heap size using the GC_INITIAL_HEAP_SIZE
  * environment variable, */

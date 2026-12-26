@@ -1189,15 +1189,27 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
 #endif
     int64_t envThreads =
         (int64_t)Parse_Env_Or_Default_Long("GC_HELIX_THREADS", 0);
-    if (envThreads <= 0) {
-        envThreads = (int64_t)Parse_Env_Or_Default_Long("GC_NPROCS", 0);
-    }
+    int64_t envNprocs = (int64_t)Parse_Env_Or_Default_Long("GC_NPROCS", 0);
     if (envThreads < 0) {
         envThreads = 0;
     } else if (envThreads > (int64_t)HELIX_MAX_GC_THREADS) {
         envThreads = (int64_t)HELIX_MAX_GC_THREADS;
     }
+    if (envNprocs < 0) {
+        envNprocs = 0;
+    } else if (envNprocs > (int64_t)HELIX_MAX_GC_THREADS) {
+        envNprocs = (int64_t)HELIX_MAX_GC_THREADS;
+    }
+    // Treat `GC_NPROCS <= 2` (without explicit `GC_HELIX_THREADS`) as a
+    // low-core processor cap so 2-vCPU emulation uses the adaptive 1-worker
+    // budget instead of forcing 2 normal threads; preserve `GC_NPROCS > 2`
+    // as an explicit thread override for multi-worker tests.
+    if (envThreads == 0 && envNprocs > 2) {
+        envThreads = envNprocs;
+    }
     heap->envGcThreads = (int)envThreads;
+    heap->envNprocsCap = (int)envNprocs;
+    heap->resolvedNprocs = 1;
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     heap->perfCoreCount = 1;
@@ -1219,6 +1231,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->frameHintAssistSlices, 0ULL);
     if (isNoMmu) {
         heap->envGcThreads = 1;
+        heap->envNprocsCap = 1;
         atomic_init(&heap->threadCountsResolved, true);
         atomic_init(&heap->bgInitState, HELIX_BG_FAILED);
         atomic_init(&heap->oldBgInitState, HELIX_BG_FAILED);
@@ -1231,6 +1244,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // Single-threaded build (`SN_ThreadLocal` is non-TLS global storage): run
     // all GC work inline on the single thread with zero background pthreads.
     heap->envGcThreads = 1;
+    heap->envNprocsCap = 1;
     heap->normalGcThreads = 1;
     heap->chasingGcThreads = 1;
     heap->perfCoreCount = 1;
@@ -1443,6 +1457,12 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->youngEvacCopiedBytes, 0);
     atomic_init(&heap->weakRefsCollectedPending, false);
     atomic_init(&heap->clearSoftReferences, false);
+    atomic_init(&heap->weakRefWakeEpoch, 1ULL);
+    atomic_init(&heap->weakRefWaiters, 0U);
+    helix_mutex_init(&heap->weakRefWakeLock);
+    helix_cond_init(&heap->weakRefWakeCond);
+    atomic_init(&heap->weakRefWakeShutdown, false);
+    atomic_init(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT);
 
     HelixWorkQueue_Init(&heap->youngWorkQueue);
     HelixWorkQueue_Init(&heap->oldMarkQueue);
@@ -1541,10 +1561,28 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     }
     heap->youngReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
     heap->oldReclaimIds = (uint32_t *)calloc(maxRegions, sizeof(uint32_t));
-    if (heap->youngReclaimIds == NULL || heap->oldReclaimIds == NULL) {
+    heap->reclaimNext =
+        (uint32_t *)malloc((size_t)maxRegions * sizeof(uint32_t));
+    if (heap->youngReclaimIds == NULL || heap->oldReclaimIds == NULL ||
+        heap->reclaimNext == NULL) {
         GC_LOG_ERROR("Helix GC: failed to allocate reclaim queue buffers");
         _Exit(1);
     }
+    for (uint32_t i = 0U; i < maxRegions; i++) {
+        heap->reclaimNext[i] = HELIX_RECLAIM_NOT_QUEUED;
+    }
+    heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
+    heap->reclaimOldHead = HELIX_RECLAIM_LIST_END;
+    heap->reclaimYoungQueuedCount = 0U;
+    heap->reclaimOldQueuedCount = 0U;
+    atomic_init(&heap->reclaimStealsInFlight, 0U);
+    atomic_init(&heap->reclaimDrainsInFlight, 0U);
+    atomic_init(&heap->reclaimOnDemandSteals, 0ULL);
+    atomic_init(&heap->reclaimStreamBatches, 0ULL);
+    atomic_init(&heap->satbHandshakeEpoch, 0U);
+    atomic_init(&heap->satbRaggedHandshakes, 0ULL);
+    atomic_init(&heap->satbRaggedPreDrainsSaved, 0ULL);
+    atomic_init(&heap->satbRaggedMutatorFlushes, 0ULL);
     heap->activeReclaimIds = NULL;
     heap->activeReclaimCount = 0;
     heap->activeReclaimClearOld = false;
@@ -1567,6 +1605,13 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     helix_mutex_unlock(&heap->bgLock);
 
     heap->initialized = true;
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (UNLIKELY(
+            atomic_load_explicit(&heap->stressMode, memory_order_relaxed) ==
+            (uint8_t)HELIX_STRESS_UNIQUE_STACK)) {
+        (void)HelixHeap_EnsureBgCoordinator(heap);
+    }
+#endif
     GC_LOG_INFO("Helix GC initialized: init=%zuMB max=%zuMB region=%zuKB "
                 "regions=%u/%u (lazy workers)",
                 minHeapSize / (1024 * 1024), maxHeapSize / (1024 * 1024),
@@ -1615,6 +1660,29 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     for (int i = 0; i < toJoin; i++) {
         helix_thread_join(heap->workerThreads[i]);
     }
+    // Close new weak-ref waiter/signaler entry FIRST, wake any parked
+    // `@blocking` ReferenceRegistry waiter, and only destroy the condvar/mutex
+    // once all in-flight users have exited `weakRefWakeLock`.
+    atomic_fetch_and_explicit(&heap->weakRefWakeUsers,
+                              HELIX_WEAK_WAKE_USERS_MASK, memory_order_acq_rel);
+    helix_mutex_lock(&heap->weakRefWakeLock);
+    atomic_store_explicit(&heap->weakRefWakeShutdown, true,
+                          memory_order_release);
+    helix_cond_broadcast(&heap->weakRefWakeCond);
+    helix_mutex_unlock(&heap->weakRefWakeLock);
+    bool weakWakeQuiesced = false;
+    for (int spin = 0; spin < 2000; spin++) {
+        if ((atomic_load_explicit(&heap->weakRefWakeUsers,
+                                  memory_order_acquire) &
+             HELIX_WEAK_WAKE_USERS_MASK) == 0U &&
+            atomic_load_explicit(&heap->weakRefWaiters, memory_order_acquire) ==
+                0U) {
+            weakWakeQuiesced = true;
+            break;
+        }
+        Helix_MicroYield();
+    }
+
     // Release quarantined regions (restoring PROT_READ|PROT_WRITE) before
     // freeing region bitmaps or unmapping heap storage.
     (void)HelixVerify_FlushQuarantine(heap);
@@ -1632,6 +1700,10 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     helix_mutex_destroy(&heap->workerLock);
     helix_cond_destroy(&heap->oldMarkPauseCond);
     helix_mutex_destroy(&heap->oldMarkPauseLock);
+    if (weakWakeQuiesced) {
+        helix_cond_destroy(&heap->weakRefWakeCond);
+        helix_mutex_destroy(&heap->weakRefWakeLock);
+    }
     HelixGroupPlan_Destroy(&heap->groupPlan);
     HelixWorkQueue_Destroy(&heap->youngWorkQueue);
     HelixWorkQueue_Destroy(&heap->oldMarkQueue);
@@ -1697,6 +1769,8 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
                 free(t->specialSpareChunk);
                 t->specialSpareChunk = NULL;
             }
+            atomic_store_explicit(&t->satbHasPending, 0U, memory_order_relaxed);
+            atomic_store_explicit(&t->satbAckEpoch, 0U, memory_order_relaxed);
         }
         HelixMutatorThreads_UnlockRead();
     }
@@ -1709,10 +1783,32 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
+    HelixVerify_Shutdown(heap);
+    assert(atomic_load_explicit(&heap->reclaimStealsInFlight,
+                                memory_order_acquire) == 0U);
+    assert(atomic_load_explicit(&heap->reclaimDrainsInFlight,
+                                memory_order_acquire) == 0U);
     free(heap->youngReclaimIds);
     free(heap->oldReclaimIds);
+    free(heap->reclaimNext);
     heap->youngReclaimIds = NULL;
     heap->oldReclaimIds = NULL;
+    heap->reclaimNext = NULL;
+    heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
+    heap->reclaimOldHead = HELIX_RECLAIM_LIST_END;
+    heap->reclaimYoungQueuedCount = 0U;
+    heap->reclaimOldQueuedCount = 0U;
+    atomic_store_explicit(&heap->reclaimStealsInFlight, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->reclaimDrainsInFlight, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbHandshakeEpoch, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedHandshakes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedPreDrainsSaved, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
+                          memory_order_relaxed);
     free(heap->specialObjects);
     heap->specialObjects = NULL;
     heap->specialObjectCount = 0U;
@@ -1818,11 +1914,20 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwSpecialCount, 0U, memory_order_relaxed);
     atomic_store_explicit(&heap->lastStwMutatorCount, 0U, memory_order_relaxed);
-    // Discard parent's Init-Old-Mark checkmark snapshot without calling free()
-    // in the async-signal-safe fork child.
+    // Discard parent's Init-Old-Mark checkmark snapshot and unique-stack stress
+    // table without calling free() in the async-signal-safe fork child.
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
+    atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
+                          memory_order_release);
+    atomic_store_explicit(&heap->stressUniqueTable, 0U, memory_order_release);
+    atomic_store_explicit(&heap->stressUniqueOccupied, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->stressUniqueTriggers, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->stressUniqueSkipped, 0ULL,
+                          memory_order_relaxed);
     atomic_store_explicit(&heap->lastYoungPinnedRegions, 0U,
                           memory_order_relaxed);
     atomic_store_explicit(&heap->youngFallbackPromoted, false,
@@ -2046,6 +2151,15 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
         }
     }
 
+    helix_mutex_init(&heap->weakRefWakeLock);
+    helix_cond_init(&heap->weakRefWakeCond);
+    atomic_store_explicit(&heap->weakRefWakeShutdown, false,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->weakRefWaiters, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->weakRefWakeEpoch, 1ULL, memory_order_relaxed);
+    atomic_store_explicit(&heap->weakRefWakeUsers, HELIX_WEAK_WAKE_READY_BIT,
+                          memory_order_release);
+
     helix_mutex_init(&heap->bgLock);
     helix_cond_init(&heap->bgWakeCond);
     helix_cond_init(&heap->oldBgWakeCond);
@@ -2168,6 +2282,26 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     }
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
+    heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
+    heap->reclaimOldHead = HELIX_RECLAIM_LIST_END;
+    heap->reclaimYoungQueuedCount = 0U;
+    heap->reclaimOldQueuedCount = 0U;
+    atomic_store_explicit(&heap->reclaimStealsInFlight, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->reclaimDrainsInFlight, 0U,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbHandshakeEpoch, 0U, memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedHandshakes, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedPreDrainsSaved, 0ULL,
+                          memory_order_relaxed);
+    atomic_store_explicit(&heap->satbRaggedMutatorFlushes, 0ULL,
+                          memory_order_relaxed);
+    if (heap->reclaimNext != NULL) {
+        for (uint32_t i = 0U; i < heap->maxRegions; i++) {
+            heap->reclaimNext[i] = HELIX_RECLAIM_NOT_QUEUED;
+        }
+    }
     atomic_store_explicit(&heap->reservedRefillInFlight, 0U,
                           memory_order_relaxed);
     mutex_lock(&heap->regionLock);
@@ -2361,6 +2495,76 @@ void HelixHeap_AccountRegionStateChange(HelixHeap *heap,
                                   memory_order_relaxed);
 }
 
+static inline void helixReclaimQueuePushLocked(HelixHeap *heap, uint32_t rId,
+                                               bool clearOldTables) {
+    assert(heap->reclaimNext != NULL && rId < heap->maxRegions);
+    assert(heap->reclaimNext[rId] == HELIX_RECLAIM_NOT_QUEUED);
+    uint32_t *head =
+        clearOldTables ? &heap->reclaimOldHead : &heap->reclaimYoungHead;
+    uint32_t *qCount = clearOldTables ? &heap->reclaimOldQueuedCount
+                                      : &heap->reclaimYoungQueuedCount;
+    heap->reclaimNext[rId] = *head;
+    *head = rId;
+    (*qCount)++;
+}
+
+static inline uint32_t helixReclaimQueuePopBatchLocked(HelixHeap *heap,
+                                                       bool clearOldTables,
+                                                       uint32_t *outIds,
+                                                       uint32_t maxBatch) {
+    uint32_t *head =
+        clearOldTables ? &heap->reclaimOldHead : &heap->reclaimYoungHead;
+    uint32_t *qCount = clearOldTables ? &heap->reclaimOldQueuedCount
+                                      : &heap->reclaimYoungQueuedCount;
+    uint32_t got = 0U;
+    while (got < maxBatch && *head != HELIX_RECLAIM_LIST_END) {
+        uint32_t rId = *head;
+        if (UNLIKELY(rId >= heap->maxRegions || *qCount == 0U)) {
+            GC_LOG_ERROR("Helix GC: corrupt reclaim queue head=%u max=%u "
+                         "qCount=%u",
+                         rId, heap->maxRegions, *qCount);
+            abort();
+        }
+        *head = heap->reclaimNext[rId];
+        heap->reclaimNext[rId] = HELIX_RECLAIM_NOT_QUEUED;
+        (*qCount)--;
+        outIds[got++] = rId;
+    }
+    return got;
+}
+
+static inline uint32_t helixReclaimQueuePopAnyOneLocked(HelixHeap *heap,
+                                                        bool *outClearOld) {
+    // Prefer Young reclaim queue (`clearOld = false`, ~1-2 us memset) over Old
+    // reclaim queue (`clearOld = true`), enforcing strict regionSize caps so a
+    // Managed mutator's unlocked metadata clear stays <= ~2 us (bounded TTSP).
+    uint32_t *head = NULL;
+    uint32_t *qCount = NULL;
+    if (heap->reclaimYoungHead != HELIX_RECLAIM_LIST_END &&
+        heap->regionSize <= HELIX_RECLAIM_STEAL_MAX_YOUNG_REGION_SIZE) {
+        head = &heap->reclaimYoungHead;
+        qCount = &heap->reclaimYoungQueuedCount;
+        *outClearOld = false;
+    } else if (heap->reclaimOldHead != HELIX_RECLAIM_LIST_END &&
+               heap->regionSize <= HELIX_RECLAIM_STEAL_MAX_OLD_REGION_SIZE) {
+        head = &heap->reclaimOldHead;
+        qCount = &heap->reclaimOldQueuedCount;
+        *outClearOld = true;
+    } else {
+        return HELIX_RECLAIM_POP_NONE;
+    }
+    uint32_t rId = *head;
+    if (UNLIKELY(rId >= heap->maxRegions || *qCount == 0U)) {
+        GC_LOG_ERROR("Helix GC: corrupt reclaim queue head=%u max=%u qCount=%u",
+                     rId, heap->maxRegions, *qCount);
+        abort();
+    }
+    *head = heap->reclaimNext[rId];
+    heap->reclaimNext[rId] = HELIX_RECLAIM_NOT_QUEUED;
+    (*qCount)--;
+    return rId;
+}
+
 HelixRegion *helix_allocRegionForPoolModeEx(
     HelixHeap *heap, HelixActiveRegionPool *pool, uint32_t stripeIdx,
     HelixRegionState newState, uint8_t age, size_t minAvailBytes,
@@ -2370,9 +2574,12 @@ HelixRegion *helix_allocRegionForPoolModeEx(
     uint32_t grownAdded = 0U;
     size_t grownNextBytes = 0U;
     bool waitedForYoung = false;
+    bool fromReclaimSteal = false;
+    uint32_t id = UINT32_MAX;
 retry_alloc_region:
     grownAdded = 0U;
     grownNextBytes = 0U;
+    fromReclaimSteal = false;
     mutex_lock(&heap->regionLock);
     // Anti-Orphan Region Race guard: re-check the target active stripe under
     // regionLock before consuming a fresh free region. If a peer thread just
@@ -2400,6 +2607,94 @@ retry_alloc_region:
         helixReserveModeAllowedLocked(heap, reserveMode);
     uint32_t minFree =
         effectiveAllowReserve ? 0U : HelixHeap_EffectiveMutatorMinFree(heap);
+    // Wave K2: On-demand single-region reclaim steal (K/N PageStore::GetPage
+    // essence). Strictly gated to `Managed` mutator allocations
+    // (`HELIX_RESERVE_NONE` / `HELIX_RESERVE_MUTATOR_DIP`) so `Unmanaged` or GC
+    // worker callers never run `ClearRegionMetadata` / region activation
+    // concurrently with STW. When `freeCount <= minFree` and deferred
+    // RECLAIMING regions are queued, pop 1 hot region in O(1), clear its
+    // metadata outside regionLock (~1-2 us, safepoint-free), and activate
+    // directly into `newState` without growing committedRegions or waiting for
+    // serial deferred reclaim. Strictly preserves GC To-Space reserve
+    // (`freeCount + totalReclaimQueued > minFree`) and bypasses when quarantine
+    // poisoning is enabled (`quarantineCap > 0`).
+    MutatorThread *stealSelf = currentMutatorThread;
+    bool callerIsManagedMutator =
+        (stealSelf != NULL &&
+         atomic_load_explicit(&stealSelf->state, memory_order_relaxed) ==
+             GC_MutatorThreadState_Managed &&
+         (reserveMode == HELIX_RESERVE_NONE ||
+          reserveMode == HELIX_RESERVE_MUTATOR_DIP));
+    uint32_t totalReclaimQueued =
+        heap->reclaimYoungQueuedCount + heap->reclaimOldQueuedCount;
+    if (callerIsManagedMutator && freeCount <= minFree &&
+        totalReclaimQueued > 0U &&
+        (uint64_t)freeCount + (uint64_t)totalReclaimQueued >
+            (uint64_t)minFree &&
+        atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) ==
+            0U) {
+        bool stealClearOld = false;
+        uint32_t stealId =
+            helixReclaimQueuePopAnyOneLocked(heap, &stealClearOld);
+        if (stealId != HELIX_RECLAIM_POP_NONE) {
+            assert(heap->reclaimingDeferredCount >= 1U);
+            heap->reclaimingDeferredCount--;
+            heap->reclaimingTransientCount++;
+            atomic_fetch_add_explicit(&heap->reclaimStealsInFlight, 1U,
+                                      memory_order_acq_rel);
+            mutex_unlock(&heap->regionLock);
+
+            HelixHeap_ClearRegionMetadata(heap, stealId, stealClearOld);
+
+            mutex_lock(&heap->regionLock);
+            assert(heap->reclaimingTransientCount >= 1U);
+            heap->reclaimingTransientCount--;
+            if (UNLIKELY(atomic_load_explicit(&heap->quarantineCap,
+                                              memory_order_acquire) > 0U)) {
+                // Quarantine was enabled concurrently while clearing metadata:
+                // hand the region back to the quarantine ring instead of
+                // bypassing quarantine poisoning.
+                heap->reclaimingDeferredCount++;
+                mutex_unlock(&heap->regionLock);
+                HelixVerify_ReleaseOrQuarantineBatch(heap, &stealId, 1U);
+                atomic_fetch_sub_explicit(&heap->reclaimStealsInFlight, 1U,
+                                          memory_order_release);
+                goto retry_alloc_region;
+            }
+            if (pool != NULL) {
+                uint32_t curId = atomic_load_explicit(&pool->slots[stripeIdx],
+                                                      memory_order_acquire);
+                if (helixIsRegionEligibleForPoolEx(heap, curId, newState, age,
+                                                   useLeaf)) {
+                    HelixRegion *existing = &heap->regions[curId];
+                    uintptr_t curTop = atomic_load_explicit(
+                        &existing->top, memory_order_relaxed);
+                    uintptr_t curEnd = HelixRegion_End(
+                        heap->heapBase, heap->regionShift, curId);
+                    if (curEnd > curTop &&
+                        (size_t)(curEnd - curTop) >= minAvailBytes) {
+                        atomic_store_explicit(&heap->regions[stealId].state,
+                                              HELIX_REGION_FREE,
+                                              memory_order_release);
+                        helixFreeBitmapAddLocked(heap, stealId);
+                        atomic_fetch_add_explicit(&heap->freeRegionCount, 1,
+                                                  memory_order_release);
+                        atomic_fetch_sub_explicit(&heap->reclaimStealsInFlight,
+                                                  1U, memory_order_release);
+                        atomic_fetch_add_explicit(&heap->reclaimOnDemandSteals,
+                                                  1ULL, memory_order_relaxed);
+                        mutex_unlock(&heap->regionLock);
+                        return existing;
+                    }
+                }
+            }
+            id = stealId;
+            fromReclaimSteal = true;
+            atomic_fetch_add_explicit(&heap->reclaimOnDemandSteals, 1ULL,
+                                      memory_order_relaxed);
+            goto activate_region_locked;
+        }
+    }
     if (freeCount <= minFree) {
         if (UNLIKELY(heap->quarantineCount > 0U)) {
             mutex_unlock(&heap->regionLock);
@@ -2498,7 +2793,7 @@ retry_alloc_region:
 
     uint32_t curCommitted =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
-    uint32_t id = freeBitmapPopLowestLocked(heap, curCommitted);
+    id = freeBitmapPopLowestLocked(heap, curCommitted);
     if (UNLIKELY(id == UINT32_MAX)) {
         mutex_unlock(&heap->regionLock);
         if (grownAdded > 0U) {
@@ -2509,11 +2804,15 @@ retry_alloc_region:
         }
         return NULL;
     }
+activate_region_locked:;
     HelixRegion *r = &heap->regions[id];
     HelixFreqSketch_Increment(&heap->decayChurnSketch, id);
     uint8_t prevDecay = r->decayState;
     r->decayState = HELIX_REGION_DECAY_DIRTY;
-    atomic_fetch_sub_explicit(&heap->freeRegionCount, 1, memory_order_relaxed);
+    if (!fromReclaimSteal) {
+        atomic_fetch_sub_explicit(&heap->freeRegionCount, 1,
+                                  memory_order_relaxed);
+    }
 
     uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
     atomic_store_explicit(&r->top, base, memory_order_relaxed);
@@ -2552,6 +2851,10 @@ retry_alloc_region:
     if (pool != NULL) {
         atomic_store_explicit(&pool->slots[stripeIdx], id,
                               memory_order_release);
+    }
+    if (fromReclaimSteal) {
+        atomic_fetch_sub_explicit(&heap->reclaimStealsInFlight, 1U,
+                                  memory_order_release);
     }
 
     mutex_unlock(&heap->regionLock);
@@ -2818,10 +3121,11 @@ helixZeroHumongousSpanBoundary(MutatorThread *selfT, HelixHeap *heap,
     atomic_store_explicit(&selfT->stackTop, (intptr_t)stackTopMark,
                           memory_order_release);
     atomic_store_explicit(&selfT->state, GC_MutatorThreadState_Unmanaged,
-                          memory_order_seq_cst);
+                          memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (UNLIKELY(atomic_load_explicit(&HelixSynchronizer_ttspActive,
-                                      memory_order_seq_cst))) {
-        HelixSynchronizer_NotifyMutatorSafepoint();
+                                      memory_order_relaxed))) {
+        HelixSynchronizer_NotifyMutatorSafepoint(selfT);
     }
     helixZeroHumongousSpanBody(heap, runStart, span, anyMuzzy);
     HelixMutatorThread_Admit(selfT);
@@ -3586,6 +3890,82 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId) {
     mutex_unlock(&heap->regionLock);
 }
 
+void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
+                                      const uint32_t *regionIds, uint32_t count,
+                                      bool clearOldTables) {
+    if (count == 0U || regionIds == NULL) {
+        return;
+    }
+    // Batched Finish-Young STW transition (strictly single-region Young CSet
+    // members, `humongousSpan == 1`, zero Old/Medium/Pinned active-pool
+    // membership): acquires `regionLock` ONCE for the entire Young CSet instead
+    // of per-region lock/unlock cycles, mirrors `DeferFreeRegionSTW` +
+    // `AccountRegionStateChange` 1:1 (preserving `PIN_BITMAP_DIRTY` until
+    // `HelixHeap_ClearRegionMetadata` scrubs bitmaps/cards/CRDT outside STW).
+    uint32_t youngDec = 0U;
+    mutex_lock(&heap->regionLock);
+    for (uint32_t k = 0U; k < count; k++) {
+        uint32_t regionId = regionIds[k];
+        HelixRegion *r = &heap->regions[regionId];
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
+                              HELIX_CSET_NONE, memory_order_release);
+        HelixRegionState prevState = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        uintptr_t prevTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+        uintptr_t regEnd = base + heap->regionSize;
+        if (prevTop > regEnd) {
+            prevTop = regEnd;
+        }
+        helixRegionRaiseDirtyLimit(r, prevTop);
+        uintptr_t curDirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        r->decayState = (curDirty > base) ? HELIX_REGION_DECAY_DIRTY
+                                          : HELIX_REGION_DECAY_CLEAN;
+        atomic_store_explicit(&r->top, base, memory_order_relaxed);
+        atomic_store_explicit(&r->tams, base, memory_order_release);
+        if (heap->oldPhase4YoungLimitOff != NULL) {
+            atomic_store_explicit(&heap->oldPhase4YoungLimitOff[regionId], 0U,
+                                  memory_order_release);
+        }
+        atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->age, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+        r->idleCycles = 0;
+        r->humongousSpan = 1;
+        HelixRegion_ClearFlag(
+            r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
+                   HELIX_REGION_FLAG_HAS_FORWARDED |
+                   HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
+                   HELIX_REGION_FLAG_RAW_PTR);
+        atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
+                              memory_order_release);
+        helixUpdateRegionBitmaps(heap, regionId, HELIX_REGION_RECLAIMING,
+                                 HELIX_REGION_FLAG_NONE);
+        helixReclaimQueuePushLocked(heap, regionId, clearOldTables);
+        if (LIKELY(prevState == HELIX_REGION_YOUNG ||
+                   prevState == HELIX_REGION_YOUNG_SURVIVOR)) {
+            youngDec++;
+        } else {
+            HelixHeap_AccountRegionStateChange(heap, prevState,
+                                               HELIX_REGION_FREE);
+        }
+    }
+    if (youngDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->youngRegionCount, youngDec,
+                                  memory_order_relaxed);
+    }
+    atomic_store_explicit(&heap->hasRecycledRegions, true,
+                          memory_order_release);
+    heap->reclaimingDeferredCount += count;
+    mutex_unlock(&heap->regionLock);
+}
+
 void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId) {
     const uint32_t *ids = heap->activeReclaimIds;
     size_t total = heap->activeReclaimCount;
@@ -3620,15 +4000,8 @@ void HelixHeap_WorkerReclaimRegions(HelixHeap *heap, int workerId) {
                                   0ULL);
 }
 
-void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
-                                     uint32_t count, bool clearOldTables) {
-    if (count == 0U || regionIds == NULL)
-        return;
-
-    // Compute exact metadata bytes zeroed per region so Young-only reclaims
-    // without allocated Old tables (~19.5 KiB/MiB) do not wake parallel
-    // helpers for < 64 MiB of memset traffic (~200-500 us on 1 core), avoiding
-    // condvar wakeup overhead and coordinator-vs-helper tail skew.
+static size_t helixReclaimMetaBytesPerRegion(const HelixHeap *heap,
+                                             bool clearOldTables) {
     size_t bmBytesPerR =
         (heap->regionSize >> (HELIX_BITMAP_GRANULARITY_SHIFT + 3U));
     size_t cardBytesPerR = heap->regionSize >> HELIX_CARD_SHIFT;
@@ -3657,29 +4030,97 @@ void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
         if (heap->crdt.entries != NULL)
             metaBytesPerR += cardBytesPerR * sizeof(uint32_t);
     }
-    size_t totalMetaBytes = (size_t)count * metaBytesPerR;
-    if (totalMetaBytes >= ((size_t)64U * 1024U * 1024U) && count >= 4U &&
-        heap->spawnedWorkerCount > 0 &&
-        mutex_tryLock(&heap->taskDispatchLock)) {
-        HelixTaskSkewWarn skewWarn = {0};
-        heap->activeReclaimIds = regionIds;
-        heap->activeReclaimCount = count;
-        heap->activeReclaimClearOld = clearOldTables;
-        heap->taskLimit = count;
-        atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
-        helix_dispatchTaskLocked(heap, HELIX_TASK_RECLAIM_REGIONS, count, false,
-                                 &skewWarn);
-        heap->activeReclaimIds = NULL;
-        heap->activeReclaimCount = 0U;
-        mutex_unlock(&heap->taskDispatchLock);
-        helix_emitTaskSkewWarnSafe(&skewWarn);
-    } else {
-        for (uint32_t k = 0; k < count; k++) {
-            HelixHeap_ClearRegionMetadata(heap, regionIds[k], clearOldTables);
-        }
-    }
+    return metaBytesPerR;
+}
 
-    HelixVerify_ReleaseOrQuarantineBatch(heap, regionIds, count);
+void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables) {
+    size_t metaBytesPerR = helixReclaimMetaBytesPerRegion(heap, clearOldTables);
+    for (;;) {
+        uint32_t batchIds[HELIX_RECLAIM_PARALLEL_BATCH];
+        uint32_t got = 0U;
+        bool tryParallel = false;
+
+        mutex_lock(&heap->regionLock);
+        uint32_t *head =
+            clearOldTables ? &heap->reclaimOldHead : &heap->reclaimYoungHead;
+        if (*head == HELIX_RECLAIM_LIST_END) {
+            mutex_unlock(&heap->regionLock);
+            break;
+        }
+        uint32_t queued = clearOldTables ? heap->reclaimOldQueuedCount
+                                         : heap->reclaimYoungQueuedCount;
+        uint32_t want = HELIX_RECLAIM_STREAM_BATCH;
+        if (queued >= 4U &&
+            (uint64_t)queued * (uint64_t)metaBytesPerR >=
+                (64ULL * 1024ULL * 1024ULL) &&
+            heap->spawnedWorkerCount > 0) {
+            want = HELIX_RECLAIM_PARALLEL_BATCH;
+            tryParallel = true;
+        }
+        got = helixReclaimQueuePopBatchLocked(heap, clearOldTables, batchIds,
+                                              want);
+        if (got > 0U) {
+            atomic_fetch_add_explicit(&heap->reclaimDrainsInFlight, 1U,
+                                      memory_order_acq_rel);
+        }
+        mutex_unlock(&heap->regionLock);
+        if (got == 0U) {
+            break;
+        }
+
+        if (tryParallel && got >= 4U &&
+            mutex_tryLock(&heap->taskDispatchLock)) {
+            HelixTaskSkewWarn skewWarn = {0};
+            heap->activeReclaimIds = batchIds;
+            heap->activeReclaimCount = got;
+            heap->activeReclaimClearOld = clearOldTables;
+            heap->taskLimit = got;
+            atomic_store_explicit(&heap->taskCursor, 0, memory_order_release);
+            // `helix_dispatchTaskLocked` synchronously joins all helpers before
+            // returning, so stack-local `batchIds` remains live for the task.
+            helix_dispatchTaskLocked(heap, HELIX_TASK_RECLAIM_REGIONS, got,
+                                     false, &skewWarn);
+            heap->activeReclaimIds = NULL;
+            heap->activeReclaimCount = 0U;
+            mutex_unlock(&heap->taskDispatchLock);
+            helix_emitTaskSkewWarnSafe(&skewWarn);
+        } else {
+            for (uint32_t k = 0U; k < got; k++) {
+                HelixHeap_ClearRegionMetadata(heap, batchIds[k],
+                                              clearOldTables);
+            }
+        }
+
+        HelixVerify_ReleaseOrQuarantineBatch(heap, batchIds, got);
+        atomic_fetch_sub_explicit(&heap->reclaimDrainsInFlight, 1U,
+                                  memory_order_release);
+        atomic_fetch_add_explicit(&heap->reclaimStreamBatches, 1ULL,
+                                  memory_order_relaxed);
+    }
+    // Quiesce any concurrent `Managed` mutator on-demand steals AND any
+    // concurrent peer drainer batches so zero `HelixHeap_ClearRegionMetadata`
+    // writes remain in flight before the caller resumes Old Mark
+    // (`HelixYoungGC.c`) or begins `OLD_UPDATE_REFS`.
+    while (UNLIKELY(atomic_load_explicit(&heap->reclaimStealsInFlight,
+                                         memory_order_acquire) != 0U ||
+                    atomic_load_explicit(&heap->reclaimDrainsInFlight,
+                                         memory_order_acquire) != 0U)) {
+        HelixMutator_SafeYieldBackoff(currentMutatorThread != NULL);
+    }
+}
+
+void HelixHeap_FinishDeferredReclaim(HelixHeap *heap, const uint32_t *regionIds,
+                                     uint32_t count, bool clearOldTables) {
+    if (count == 0U || regionIds == NULL)
+        return;
+
+    mutex_lock(&heap->regionLock);
+    for (uint32_t k = 0U; k < count; k++) {
+        helixReclaimQueuePushLocked(heap, regionIds[k], clearOldTables);
+    }
+    mutex_unlock(&heap->regionLock);
+
+    HelixHeap_DrainQueuedReclaim(heap, clearOldTables);
 }
 
 void HelixHeap_FreeRegion(HelixHeap *heap, uint32_t regionId) {

@@ -2,13 +2,20 @@
 #if defined(SCALANATIVE_GC_HELIX)
 
 #include "HelixVerify.h"
+#include "HelixCollector.h"
 #include "HelixCollectorInternal.h"
 #include "HelixHeapInternal.h"
 #include "HelixRoots.h"
+#include "HelixSwar.h"
+#include "HelixSynchronizer.h"
+#include "nativeThreadTLS.h"
 #include "shared/Log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 #if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
 #include <sys/mman.h>
@@ -39,24 +46,64 @@ static uint32_t verifyParseU32Env(const char *name, uint32_t maxVal) {
     return (uint32_t)parsed;
 }
 
+static HelixStressMode verifyParseStressEnv(void) {
+    const char *v = getenv("GC_HELIX_STRESS");
+    if (v == NULL || v[0] == '\0') {
+        return HELIX_STRESS_NONE;
+    }
+    if (strcmp(v, "aggressive") == 0 || strcmp(v, "chaos") == 0) {
+        return HELIX_STRESS_AGGRESSIVE;
+    }
+    if (strcmp(v, "unique_stack") == 0 || strcmp(v, "unique-stack") == 0) {
+        return HELIX_STRESS_UNIQUE_STACK;
+    }
+    return HELIX_STRESS_NONE;
+}
+
+static inline void verifySyncStressActionBit(const HelixHeap *heap,
+                                             HelixStressMode mode) {
+    if (heap != &helixHeap) {
+        return;
+    }
+    if (mode == HELIX_STRESS_UNIQUE_STACK) {
+        HelixSynchronizer_SetActionBit(HELIX_SP_ACTION_STRESS);
+    } else {
+        HelixSynchronizer_ClearActionBit(HELIX_SP_ACTION_STRESS);
+    }
+}
+
 void HelixVerify_InitFromEnv(HelixHeap *heap) {
+    HelixStressMode stressMode = verifyParseStressEnv();
     uint32_t qCap =
         verifyParseU32Env("GC_HELIX_QUARANTINE", HELIX_QUARANTINE_MAX_CAP);
     uint32_t histTop = verifyParseU32Env("GC_HELIX_HISTOGRAM_TOP", 128U);
     if (histTop == 0U && verifyParseBoolEnv("GC_HELIX_HISTOGRAM")) {
         histTop = 20U;
     }
-    atomic_init(&heap->verifyEnabled, verifyParseBoolEnv("GC_HELIX_VERIFY"));
-    atomic_init(&heap->checkmarkEnabled,
-                verifyParseBoolEnv("GC_HELIX_CHECKMARK"));
-    atomic_init(&heap->stressEvacEnabled,
-                verifyParseBoolEnv("GC_HELIX_STRESS_EVAC"));
-    atomic_init(&heap->raceJitterEnabled,
-                verifyParseBoolEnv("GC_HELIX_RACE_JITTER"));
+    bool verifyEn = verifyParseBoolEnv("GC_HELIX_VERIFY");
+    bool checkmarkEn = verifyParseBoolEnv("GC_HELIX_CHECKMARK");
+    bool stressEvacEn = verifyParseBoolEnv("GC_HELIX_STRESS_EVAC");
+    bool raceJitterEn = verifyParseBoolEnv("GC_HELIX_RACE_JITTER");
+    bool qProt = qCap > 0U && verifyParseBoolEnv("GC_HELIX_QUARANTINE_PROT");
+    if (stressMode == HELIX_STRESS_AGGRESSIVE) {
+        verifyEn = true;
+        checkmarkEn = true;
+        stressEvacEn = true;
+        raceJitterEn = true;
+        if (qCap < 8U) {
+            qCap = 8U;
+        }
+#if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        qProt = true;
+#endif
+    }
+    atomic_init(&heap->verifyEnabled, verifyEn);
+    atomic_init(&heap->checkmarkEnabled, checkmarkEn);
+    atomic_init(&heap->stressEvacEnabled, stressEvacEn);
+    atomic_init(&heap->raceJitterEnabled, raceJitterEn);
     atomic_init(&heap->quarantineCap, qCap);
     atomic_init(&heap->histogramTopN, histTop);
-    atomic_init(&heap->quarantineProtNone,
-                qCap > 0U && verifyParseBoolEnv("GC_HELIX_QUARANTINE_PROT"));
+    atomic_init(&heap->quarantineProtNone, qProt);
     heap->quarantineHead = 0U;
     heap->quarantineCount = 0U;
     heap->quarantineProtMask = 0U;
@@ -66,9 +113,125 @@ void HelixVerify_InitFromEnv(HelixHeap *heap) {
     atomic_init(&heap->histogramPrints, 0ULL);
     atomic_init(&heap->quarantinePoisonedCount, 0ULL);
     atomic_init(&heap->racePointsHit, 0ULL);
+    atomic_init(&heap->stressUniqueTriggers, 0ULL);
+    atomic_init(&heap->stressUniqueSkipped, 0ULL);
+    atomic_init(&heap->stressUniqueOccupied, 0U);
+    _Atomic(uint64_t) *uniqueTbl = NULL;
+    if (stressMode == HELIX_STRESS_UNIQUE_STACK) {
+        uniqueTbl = (_Atomic(uint64_t) *)calloc(HELIX_STRESS_UNIQUE_CAP,
+                                                sizeof(_Atomic(uint64_t)));
+        if (uniqueTbl == NULL) {
+            GC_LOG_WARN("Helix GC: OOM allocating unique_stack stress table; "
+                        "disabling GC_HELIX_STRESS=unique_stack");
+            stressMode = HELIX_STRESS_NONE;
+        }
+    }
+    atomic_init(&heap->stressUniqueTable, (uintptr_t)uniqueTbl);
+    atomic_init(&heap->stressMode, (uint8_t)stressMode);
+    verifySyncStressActionBit(heap, stressMode);
     heap->checkmarkInitRoots = NULL;
     heap->checkmarkInitRootCount = 0U;
     heap->checkmarkInitRootCap = 0U;
+}
+
+void HelixVerify_Shutdown(HelixHeap *heap) {
+    if (heap == NULL) {
+        return;
+    }
+    // Precondition: invoked strictly from `HelixHeap_Shutdown` once workers
+    // and mutators are quiesced; lock `regionLock` for serialization against
+    // any test-driven `HelixVerify_SetStressMode`.
+    mutex_lock(&heap->regionLock);
+    atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
+                          memory_order_release);
+    verifySyncStressActionBit(heap, HELIX_STRESS_NONE);
+    _Atomic(uint64_t) *tbl = (_Atomic(uint64_t) *)atomic_exchange_explicit(
+        &heap->stressUniqueTable, 0U, memory_order_acq_rel);
+    atomic_store_explicit(&heap->stressUniqueOccupied, 0U,
+                          memory_order_relaxed);
+    mutex_unlock(&heap->regionLock);
+    free(tbl);
+}
+
+void HelixVerify_SetStressMode(HelixHeap *heap, HelixStressMode mode) {
+    if (heap == NULL) {
+        return;
+    }
+    if (mode == HELIX_STRESS_UNIQUE_STACK) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        // Eagerly start the background coordinator outside any yieldpoint so
+        // `HelixVerify_OnSafepointSlow` never spawns threads or acquires
+        // `bgLock` for lazy init from an arbitrary mutator safepoint.
+        if (heap->initialized) {
+            (void)HelixHeap_EnsureBgCoordinator(heap);
+        }
+#endif
+        _Atomic(uint64_t) *freshTbl = NULL;
+        if (atomic_load_explicit(&heap->stressUniqueTable,
+                                 memory_order_acquire) == 0U) {
+            freshTbl = (_Atomic(uint64_t) *)calloc(HELIX_STRESS_UNIQUE_CAP,
+                                                   sizeof(_Atomic(uint64_t)));
+        }
+        // Pause active probes while clearing/re-arming so concurrent readers do
+        // not double-trigger or drift `stressUniqueOccupied`.
+        atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
+                              memory_order_release);
+        verifySyncStressActionBit(heap, HELIX_STRESS_NONE);
+        mutex_lock(&heap->regionLock);
+        _Atomic(uint64_t) *tbl = (_Atomic(uint64_t) *)atomic_load_explicit(
+            &heap->stressUniqueTable, memory_order_acquire);
+        if (tbl == NULL) {
+            tbl = freshTbl;
+            freshTbl = NULL;
+            atomic_store_explicit(&heap->stressUniqueTable, (uintptr_t)tbl,
+                                  memory_order_release);
+        } else {
+            for (uint32_t i = 0U; i < HELIX_STRESS_UNIQUE_CAP; i++) {
+                atomic_store_explicit(&tbl[i], 0ULL, memory_order_relaxed);
+            }
+        }
+        atomic_store_explicit(&heap->stressUniqueOccupied, 0U,
+                              memory_order_relaxed);
+        bool ok = (tbl != NULL);
+        mutex_unlock(&heap->regionLock);
+        free(freshTbl);
+        if (!ok) {
+            GC_LOG_WARN("Helix GC: OOM allocating unique_stack stress table");
+        }
+        HelixStressMode finalMode =
+            ok ? HELIX_STRESS_UNIQUE_STACK : HELIX_STRESS_NONE;
+        atomic_store_explicit(&heap->stressMode, (uint8_t)finalMode,
+                              memory_order_release);
+        verifySyncStressActionBit(heap, finalMode);
+        return;
+    }
+    if (mode == HELIX_STRESS_AGGRESSIVE) {
+        HelixVerify_SetEnabled(heap, true);
+        HelixVerify_SetCheckmark(heap, true);
+        HelixVerify_SetStressEvac(heap, true);
+        HelixVerify_SetRaceJitter(heap, true);
+        uint32_t curQ =
+            atomic_load_explicit(&heap->quarantineCap, memory_order_acquire);
+#if !defined(_WIN32) && !defined(SCALANATIVE_GC_HELIX_NO_MMU)
+        bool curProt = atomic_load_explicit(&heap->quarantineProtNone,
+                                            memory_order_acquire);
+        if (curQ < 8U || !curProt) {
+            HelixVerify_SetQuarantine(heap, curQ > 8U ? curQ : 8U, true);
+        }
+#else
+        if (curQ < 8U) {
+            HelixVerify_SetQuarantine(heap, 8U, false);
+        }
+#endif
+        atomic_store_explicit(&heap->stressMode,
+                              (uint8_t)HELIX_STRESS_AGGRESSIVE,
+                              memory_order_release);
+        verifySyncStressActionBit(heap, HELIX_STRESS_AGGRESSIVE);
+        return;
+    }
+    atomic_store_explicit(&heap->stressMode, (uint8_t)HELIX_STRESS_NONE,
+                          memory_order_release);
+    verifySyncStressActionBit(heap, HELIX_STRESS_NONE);
 }
 
 void HelixVerify_SetEnabled(HelixHeap *heap, bool enabled) {
@@ -1205,6 +1368,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         uint32_t emPresent = (emId != UINT32_MAX) ? 1U : 0U;
         uint32_t resInFlight = atomic_load_explicit(
             &heap->reservedRefillInFlight, memory_order_acquire);
+        uint32_t stealsInFlight = atomic_load_explicit(
+            &heap->reclaimStealsInFlight, memory_order_acquire);
         uint32_t expectedReclaiming = heap->quarantineCount +
                                       heap->reclaimingDeferredCount +
                                       heap->reclaimingTransientCount;
@@ -1254,8 +1419,21 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErr = "decayWheel scheduledCount mismatch";
             regErrA = wheelScheduledSeen;
             regErrB = heap->decayWheel.scheduledCount;
+        } else if (stealsInFlight != 0U) {
+            regErr = "reclaimStealsInFlight != 0 at STW safepoint";
+            regErrA = stealsInFlight;
+            regErrB = 0U;
+        } else if ((uint64_t)heap->reclaimYoungQueuedCount +
+                       (uint64_t)heap->reclaimOldQueuedCount >
+                   (uint64_t)heap->reclaimingDeferredCount) {
+            regErr = "reclaimQueuedTotal > reclaimingDeferredCount";
+            regErrA = (uint64_t)heap->reclaimYoungQueuedCount +
+                      (uint64_t)heap->reclaimOldQueuedCount;
+            regErrB = heap->reclaimingDeferredCount;
         } else if (phase == HELIX_VERIFY_FULL_STW &&
                    (heap->reclaimingDeferredCount != 0U ||
+                    heap->reclaimYoungQueuedCount != 0U ||
+                    heap->reclaimOldQueuedCount != 0U ||
                     heap->quarantineCount >
                         atomic_load_explicit(&heap->quarantineCap,
                                              memory_order_acquire))) {
@@ -1263,6 +1441,74 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErrA = heap->quarantineCount;
             regErrB = heap->reclaimingDeferredCount;
         }
+    }
+
+    // 1d2. Queued reclaim list integrity (bounds, RECLAIMING state, acyclic,
+    // cross-list uniqueness, and exact per-queue count match).
+    if (regErr == NULL && heap->reclaimNext != NULL) {
+        size_t seenWords = ((size_t)committed + 63U) >> 6;
+        uint64_t seenStack[64];
+        uint64_t *seenBits = NULL;
+        if (seenWords <= 64U) {
+            memset(seenStack, 0, seenWords * sizeof(uint64_t));
+            seenBits = seenStack;
+        } else {
+            seenBits = (uint64_t *)calloc(seenWords, sizeof(uint64_t));
+            if (seenBits == NULL) {
+                regErr = "reclaim verify bitmap OOM";
+                regErrA = committed;
+                regErrB = seenWords;
+            }
+        }
+        uint32_t heads[2] = {heap->reclaimYoungHead, heap->reclaimOldHead};
+        uint32_t expectedCnt[2] = {heap->reclaimYoungQueuedCount,
+                                   heap->reclaimOldQueuedCount};
+        for (uint32_t q = 0U; q < 2U && regErr == NULL; q++) {
+            uint32_t walkedQ = 0U;
+            uint32_t cur = heads[q];
+            while (cur != HELIX_RECLAIM_LIST_END) {
+                if (cur >= committed || walkedQ >= committed) {
+                    regErr = "reclaim queue out-of-bounds or cycle";
+                    regErrA = cur;
+                    regErrB = walkedQ;
+                    break;
+                }
+                uint64_t mask = 1ULL << (cur & 63U);
+                if ((seenBits[cur >> 6] & mask) != 0ULL) {
+                    regErr = "duplicate region across reclaim queues";
+                    regErrA = cur;
+                    regErrB = q;
+                    break;
+                }
+                seenBits[cur >> 6] |= mask;
+                HelixRegionState qst = (HelixRegionState)atomic_load_explicit(
+                    &heap->regions[cur].state, memory_order_relaxed);
+                if (qst != HELIX_REGION_RECLAIMING) {
+                    regErr = "queued reclaim region not in RECLAIMING state";
+                    regErrA = cur;
+                    regErrB = (uintptr_t)qst;
+                    break;
+                }
+                cur = heap->reclaimNext[cur];
+                walkedQ++;
+            }
+            if (regErr == NULL && walkedQ != expectedCnt[q]) {
+                regErr = "reclaim queue walk count != expected queue count";
+                regErrA = walkedQ;
+                regErrB = expectedCnt[q];
+            }
+        }
+        if (seenBits != NULL && seenBits != seenStack) {
+            free(seenBits);
+        }
+    } else if (regErr == NULL &&
+               (heap->reclaimYoungHead != HELIX_RECLAIM_LIST_END ||
+                heap->reclaimOldHead != HELIX_RECLAIM_LIST_END ||
+                heap->reclaimYoungQueuedCount != 0U ||
+                heap->reclaimOldQueuedCount != 0U)) {
+        regErr = "reclaimNext NULL with non-empty reclaim queue";
+        regErrA = heap->reclaimYoungQueuedCount;
+        regErrB = heap->reclaimOldQueuedCount;
     }
 
     // 1e. Quarantine ring integrity (bounds, RECLAIMING state, uniqueness).
@@ -2661,6 +2907,173 @@ void HelixVerify_PrintRttiHistogramSTW(HelixHeap *heap, const char *phaseName) {
                                   memory_order_relaxed);
     }
     free(tbl.entries);
+}
+
+// =============================================================================
+// Unique-Stack Deduplicating Stress Mode (`GC_HELIX_STRESS=unique_stack`)
+// =============================================================================
+static inline uint64_t verifyFnvMix64(uint64_t h, uintptr_t v) {
+    h ^= (uint64_t)v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+NOINLINE NO_SANITIZE uint64_t
+HelixVerify_HashCurrentStack(uint32_t maxFrames, uintptr_t callerSite) {
+    if (maxFrames == 0U) {
+        maxFrames = 1U;
+    } else if (maxFrames > 16U) {
+        maxFrames = 16U;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    if (callerSite != 0U) {
+        h = verifyFnvMix64(h, callerSite);
+    }
+#if defined(_MSC_VER)
+    h = verifyFnvMix64(h, (uintptr_t)_ReturnAddress());
+#elif defined(__GNUC__) || defined(__clang__)
+    h = verifyFnvMix64(h, (uintptr_t)__builtin_return_address(0));
+#if defined(__aarch64__) || defined(__APPLE__) || !defined(__OPTIMIZE__)
+    // Walk the ABI-guaranteed `{nextFp, retAddr}` chain on ARM64 / Apple
+    // Darwin / unoptimized builds; on Linux x86_64 `-O2` where
+    // `-fomit-frame-pointer` may repurpose `rbp`, rely on the caller-supplied
+    // `callerSite` from `scalanative_GC_yield` instead of reading arbitrary
+    // stack words.
+    MutatorThread *self = HelixMutatorThread_Current();
+    uintptr_t highBound = (self != NULL && self->stackBottom != NULL)
+                              ? (uintptr_t)self->stackBottom
+                              : (uintptr_t)currentThreadInfo.stackBottom;
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    if (fp != 0U && highBound > fp && (highBound - fp) <= (8U << 20)) {
+        uintptr_t maxWalk = fp + (256U << 10);
+        if (highBound > maxWalk) {
+            highBound = maxWalk;
+        }
+        uintptr_t minFp = fp;
+        for (uint32_t f = 0U; f < maxFrames; f++) {
+            if (fp < minFp || fp > highBound ||
+                (highBound - fp) < (2U * sizeof(uintptr_t)) ||
+                (fp & (sizeof(uintptr_t) - 1U)) != 0U) {
+                break;
+            }
+            uintptr_t pair[2];
+            HELIX_SWAR_MEMCPY(pair, (const void *)fp, sizeof(pair));
+            uintptr_t nextFp = pair[0];
+            uintptr_t retAddr = pair[1];
+            if (retAddr < 4096U || (retAddr >= fp && retAddr <= highBound)) {
+                break;
+            }
+            h = verifyFnvMix64(h, retAddr);
+            if (nextFp <= fp || (nextFp - fp) > 65536U) {
+                break;
+            }
+            minFp = fp + 1U;
+            fp = nextFp;
+        }
+    }
+#endif
+#else
+    uintptr_t spHint = (uintptr_t)&maxFrames;
+    h = verifyFnvMix64(h, spHint >> 4);
+#endif
+    return h == 0ULL ? 1ULL : h;
+}
+
+bool HelixVerify_RecordStackFingerprint(HelixHeap *heap, uint64_t fingerprint) {
+    if (heap == NULL ||
+        atomic_load_explicit(&heap->stressMode, memory_order_acquire) !=
+            (uint8_t)HELIX_STRESS_UNIQUE_STACK) {
+        return false;
+    }
+    _Atomic(uint64_t) *table = (_Atomic(uint64_t) *)atomic_load_explicit(
+        &heap->stressUniqueTable, memory_order_acquire);
+    if (table == NULL) {
+        return false;
+    }
+    if (fingerprint == 0ULL) {
+        fingerprint = 1ULL;
+    }
+    uint32_t mask = HELIX_STRESS_UNIQUE_CAP - 1U;
+    uint32_t idx = (uint32_t)((fingerprint ^ (fingerprint >> 32)) & mask);
+    for (uint32_t p = 0U; p < HELIX_STRESS_UNIQUE_MAX_PROBE; p++) {
+        uint32_t slot = (idx + p) & mask;
+        uint64_t cur = atomic_load_explicit(&table[slot], memory_order_relaxed);
+        if (cur == fingerprint) {
+            atomic_fetch_add_explicit(&heap->stressUniqueSkipped, 1ULL,
+                                      memory_order_relaxed);
+            return false;
+        }
+        if (cur == 0ULL) {
+            uint64_t expected = 0ULL;
+            if (atomic_compare_exchange_strong_explicit(
+                    &table[slot], &expected, fingerprint, memory_order_acq_rel,
+                    memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&heap->stressUniqueOccupied, 1U,
+                                          memory_order_relaxed);
+                return true;
+            }
+            if (expected == fingerprint) {
+                atomic_fetch_add_explicit(&heap->stressUniqueSkipped, 1ULL,
+                                          memory_order_relaxed);
+                return false;
+            }
+        }
+    }
+    // Probe window saturated: treat as seen without blocking or malloc.
+    atomic_fetch_add_explicit(&heap->stressUniqueSkipped, 1ULL,
+                              memory_order_relaxed);
+    return false;
+}
+
+SN_THREAD_LOCAL_DEFINE(SN_ThreadLocal, static, bool, g_inStressSafepoint,
+                       false);
+#define g_inStressSafepoint SN_THREAD_LOCAL(g_inStressSafepoint)
+
+NOINLINE void HelixVerify_OnSafepointSlow(HelixHeap *heap,
+                                          uintptr_t callerSite) {
+    if (heap == NULL || UNLIKELY(!heap->initialized) || g_inStressSafepoint) {
+        return;
+    }
+    if (atomic_load_explicit(&heap->stressMode, memory_order_acquire) !=
+        (uint8_t)HELIX_STRESS_UNIQUE_STACK) {
+        return;
+    }
+    MutatorThread *self = HelixMutatorThread_Current();
+    if (self == NULL ||
+        atomic_load_explicit(&self->state, memory_order_relaxed) !=
+            GC_MutatorThreadState_Managed) {
+        return;
+    }
+    g_inStressSafepoint = true;
+    uint64_t fp = HelixVerify_HashCurrentStack(16U, callerSite);
+    if (HelixVerify_RecordStackFingerprint(heap, fp)) {
+        uint64_t trig = atomic_fetch_add_explicit(&heap->stressUniqueTriggers,
+                                                  1ULL, memory_order_relaxed) +
+                        1ULL;
+        bool wantOld = ((trig & 3ULL) == 0ULL);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+        // Never spawn threads or block on `bgLock` during lazy coordinator
+        // init from an arbitrary yieldpoint: if the background coordinator is
+        // already running (started eagerly by `SetStressMode` or first GC) and
+        // no STW is pending, request async GC (locks `bgLock` briefly);
+        // otherwise yield safely.
+        if (!atomic_load_explicit(&HelixSynchronizer_stopThreads,
+                                  memory_order_acquire) &&
+            atomic_load_explicit(&heap->bgInitState, memory_order_acquire) ==
+                HELIX_BG_RUNNING) {
+            HelixHeap_RequestAsyncGC(heap, true, wantOld);
+        }
+#else
+        if (!atomic_load_explicit(&heap->youngGcActive, memory_order_acquire) &&
+            !atomic_load_explicit(&heap->oldGcActive, memory_order_acquire)) {
+            (void)HelixCollector_CollectYoung(heap, true);
+            if (wantOld) {
+                (void)HelixCollector_CollectOld(heap, true);
+            }
+        }
+#endif
+    }
+    g_inStressSafepoint = false;
 }
 
 #endif // defined(SCALANATIVE_GC_HELIX)

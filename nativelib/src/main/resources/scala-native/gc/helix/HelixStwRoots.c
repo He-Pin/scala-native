@@ -739,11 +739,11 @@ void helix_workerStwScanRoots(HelixHeap *heap, int workerId) {
         return;
     }
 
-    HelixLocalStack markStack;
-    HelixLocalStack markYoungStack;
-    HelixSpanLocal markSpans;
+    HelixLocalStack markStack = {0};
+    HelixLocalStack markYoungStack = {0};
+    HelixSpanLocal markSpans = {0};
     OldMarkRootCtx markRootCtx = {&markStack, &markYoungStack, &markSpans};
-    HelixLocalStack rawYoungStack;
+    HelixLocalStack rawYoungStack = {0};
     HelixLocalStack *rawYoungPtr = NULL;
     HelixRootObjectCallback onRoot = NULL;
     void *userCtx = NULL;

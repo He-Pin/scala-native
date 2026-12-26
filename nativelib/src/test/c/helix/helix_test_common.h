@@ -83,13 +83,18 @@
 #include "gc/helix/HelixSimd.h"
 #include "gc/helix/HelixSynchronizer.h"
 #ifdef __APPLE__
-// All Mach headers that reference `thread_t`/`semaphore_t` must stay inside
-// this rename window so they never collide with Scala Native's GC typedefs.
+// Ordering invariant: `<mach/task.h>` must not be included earlier in any test
+// TU, and all Mach headers that reference `thread_t`/`semaphore_t`/
+// `thread_create` must stay inside this rename window so they never collide
+// with Scala Native's GC typedefs.
 #define thread_t sn_mach_thread_t
 #define semaphore_t sn_mach_semaphore_t
+#define thread_create sn_mach_thread_create
 #include <mach/mach_init.h>
 #include <mach/mach_vm.h>
+#include <mach/task.h>
 #include <mach/vm_statistics.h>
+#undef thread_create
 #undef thread_t
 #undef semaphore_t
 #endif
@@ -397,5 +402,11 @@ void test_wave_c5_simd_freq_sketch_decay_and_grouping(void);
 void test_wave_c4_window_climber_young_ratio_pacing(void);
 void test_wave_c6_decay_wheel_pacer_and_cyclic_simd(void);
 void test_wave_c7_verify_conservation_orphans_full_and_specials(void);
+void test_wave_c8_stress_modes_and_rss_plateau_soak(void);
+void test_req79_ttsp_budget_trim_and_crdt_stats(void);
+void test_wave_k1b_idle_weak_ref_async_wakeup(void);
+void test_wave_k2_streaming_reclaim_and_ondemand_steal(void);
+void test_wave_k3_ragged_satb_soft_handshake(void);
+void test_wave_k4_prefetch_pause_info_and_unified_yield(void);
 
 #endif // HELIX_TEST_COMMON_H
