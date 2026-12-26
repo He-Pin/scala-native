@@ -15,17 +15,6 @@
 //     clean-room implementations of standard generational GC invariants.
 //
 // Optimizations:
-//   - Cross-BB DominatorTree + LoopInfo hoisting/CSE of
-//     `@scalanative_GC_helix_state` loads:
-//       * Startup-immutable fields 3..8 (`regionShift`, `heapBase`, `heapSize`,
-//         `heapDecodeBase`, `staticDecodeBase`, `csetTable`) hoisted to the
-//         outermost loop preheader and CSE'd across dominating BBs without
-//         invalidating on safepoints, inline asm, or stores (unless the
-//         function itself stores to those fields).
-//       * Mutable fields 0, 1, 2, 9, 10 (`evacActive`, `markingActive`,
-//         `weakProcFlags`, `cardTable`, `cardTableBias`) CSE'd across
-//         safepoint-free dominating regions without invalidating on non-aliasing
-//         stores (`alloca`, `addrspace(1)`, distinct globals, card/cset tables).
 //   - Backward-reachability pruning of dead `gc.relocate` / `phi` / cast /
 //     `gc-live` chains and cycles.
 //   - Fresh-alloc SATB pre-write barrier elision (across cold diamond splits
@@ -49,7 +38,6 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -97,11 +85,6 @@ static bool verifyEnabled() {
 
 struct OptStats {
   unsigned FunctionsVisited = 0;
-  unsigned StateLoadsSeen = 0;
-  // Counts erased load instances replaced by a hoisted load (matching Phase 1).
-  unsigned StateLoadsHoisted = 0;
-  unsigned StateLoadsCSEd = 0;
-  unsigned StateLoadsCSEdMerge = 0;
   unsigned RelocsSeen = 0;
   unsigned DeadRelocsPruned = 0;
   unsigned DeadGCLiveNulled = 0;
@@ -360,11 +343,6 @@ static Value *stripPureCastsAndZeroGEPs(Value *Ptr) {
   return Ptr;
 }
 
-static bool sameBaseObject(const Value *A, const Value *B) {
-  if (!A || !B) return false;
-  return stripToBaseObject(A) == stripToBaseObject(B);
-}
-
 // Return true if CB is Helix's zero-instruction register-pinning inline asm
 // (`asm sideeffect "", "=r,0"(%x)` with `gc-leaf-function` and
 // `memory(inaccessiblemem: readwrite)`). Within a safepoint-free dominating
@@ -490,36 +468,6 @@ static bool isLoadBarrierName(StringRef Name) {
 static constexpr int kHelixStateCardTableIdx = 9;
 static constexpr int kHelixStateCardTableBiasIdx = 10;
 
-static bool isImmutableHelixStateField(int Field) {
-  return Field >= 3 && Field <= 8;
-}
-
-static uint64_t getHelixStateFieldByteOffset(int Field,
-                                             const GlobalVariable *GV,
-                                             const DataLayout &DL) {
-  if (GV) {
-    if (auto *ST = dyn_cast<StructType>(GV->getValueType())) {
-      if (Field >= 0 && static_cast<unsigned>(Field) < ST->getNumElements()) {
-        return DL.getStructLayout(ST)->getElementOffset(Field);
-      }
-    }
-  }
-  switch (Field) {
-    case 0: return 0;
-    case 1: return 1;
-    case 2: return 2;
-    case 3: return 3;
-    case 4: return 8;
-    case 5: return 16;
-    case 6: return 24;
-    case 7: return 32;
-    case 8: return 40;
-    case 9: return 48;
-    case 10: return 56;
-    default: return 0;
-  }
-}
-
 // Extract field index if Ptr addresses a field of `@scalanative_GC_helix_state`.
 // Handles LLVM 16-23 -O2 opaque-pointer constant byte-offset GEPs via
 // stripAndAccumulateConstantOffsets. Returns -1 if Ptr does not match.
@@ -581,65 +529,7 @@ static bool isCardOrCsetTableStore(const StoreInst *SI, const DataLayout &DL) {
   return false;
 }
 
-static bool storeMayAliasHelixState(const StoreInst *SI, const DataLayout &DL) {
-  const Value *Ptr = SI->getPointerOperand();
-  if (getHelixStateField(Ptr, DL) >= 0) {
-    return true;
-  }
-  // GC heap pointers (addrspace 1) cannot alias the global barrier state.
-  if (Ptr->getType()->isPointerTy() &&
-      Ptr->getType()->getPointerAddressSpace() == 1) {
-    return false;
-  }
-  const Value *Base = stripToBaseObject(Ptr);
-  // Stack allocas cannot alias `@scalanative_GC_helix_state`.
-  if (isa<AllocaInst>(Base)) {
-    return false;
-  }
-  // Distinct named globals cannot alias `@scalanative_GC_helix_state`.
-  if (const auto *GV = dyn_cast<GlobalVariable>(Base)) {
-    return GV->getName() == "scalanative_GC_helix_state";
-  }
-  // Card-table / cset-table stores write into tables pointed to by fields
-  // 8, 9, or 10 — not into `@scalanative_GC_helix_state` itself.
-  if (isCardOrCsetTableStore(SI, DL)) {
-    return false;
-  }
-  // Unresolved addrspace(0) pointer could conservatively alias the global.
-  return true;
-}
-
-static bool isSyncBoundaryLoad(const LoadInst *LI) {
-  if (LI->isVolatile()) return true;
-  AtomicOrdering Ord = LI->getOrdering();
-  return Ord == AtomicOrdering::Acquire ||
-         Ord == AtomicOrdering::AcquireRelease ||
-         Ord == AtomicOrdering::SequentiallyConsistent;
-}
-
-// Only `scalanative_GC_helix_card_fast` is both read-only on
-// `@scalanative_GC_helix_state` and genuinely sync-free (a single relaxed
-// store to `cardTable[cardIdx]`). `load_barrier*` and `satb_*` perform
-// real synchronization (locks / RMWs / CAS / acquire loads) and MUST
-// invalidate `MutCache`.
-static bool isStateReadOnlyBarrierCall(const CallBase *CB) {
-  if (CB->isInlineAsm()) return false;
-  if (const Function *Callee = CB->getCalledFunction()) {
-    return isCardBarrierName(Callee->getName());
-  }
-  return false;
-}
-
-static bool isEligibleStateLoad(const LoadInst *LI) {
-  return !isSyncBoundaryLoad(LI);
-}
-
-// Fields 3..8 (`regionShift`, `heapBase`, `heapSize`, `heapDecodeBase`,
-// `staticDecodeBase`, `csetTable`) are initialized once during startup
-// (`HelixBarrier_Init` / `scalanative_GC_*init*`) before mutator threads run
-// and remain immutable thereafter. Bail out if this function directly writes
-// any of those fields, performs a non-constant-offset store to StateGV, uses
-// cmpxchg/atomicrmw or mem intrinsics targeting StateGV, or calls GC init.
+// True if Ptr may point into `@scalanative_GC_helix_state`.
 static bool isStateGVPointer(const Value *Ptr, const DataLayout & /*DL*/) {
   if (!Ptr || !Ptr->getType()->isPointerTy()) return false;
   SmallVector<const Value *, 16> Worklist;
@@ -693,390 +583,6 @@ static bool isStateGVPointer(const Value *Ptr, const DataLayout & /*DL*/) {
     }
   }
   return false;
-}
-
-static bool funcMayWriteImmutableState(const Function &F,
-                                       const DataLayout &DL) {
-  const GlobalVariable *StateGV =
-      F.getParent()->getGlobalVariable("scalanative_GC_helix_state");
-  const uint64_t ImmStart = getHelixStateFieldByteOffset(3, StateGV, DL);
-  auto mayWriteImmPtr = [&](const Value *Ptr, Type *WrittenTy) -> bool {
-    int Field = getHelixStateField(Ptr, DL);
-    if (isImmutableHelixStateField(Field)) return true;
-    if (Field >= 0 && Field <= 2) {
-      TypeSize StoreSize = DL.getTypeStoreSize(WrittenTy);
-      if (StoreSize.isScalable()) return true;
-      uint64_t WriteStart = getHelixStateFieldByteOffset(Field, StateGV, DL);
-      uint64_t WriteBytes = StoreSize.getFixedValue();
-      if (WriteStart < ImmStart && WriteBytes > ImmStart - WriteStart) {
-        return true;
-      }
-      return false;
-    }
-    if (Field >= 9) return false;
-    // Unknown / non-constant offset or select/phi/alias into StateGV.
-    return isStateGVPointer(Ptr, DL);
-  };
-  for (const BasicBlock &BB : F) {
-    for (const Instruction &I : BB) {
-      if (const auto *SI = dyn_cast<StoreInst>(&I)) {
-        if (mayWriteImmPtr(SI->getPointerOperand(),
-                           SI->getValueOperand()->getType())) {
-          return true;
-        }
-      } else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
-        if (mayWriteImmPtr(CX->getPointerOperand(),
-                           CX->getNewValOperand()->getType())) {
-          return true;
-        }
-      } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
-        if (mayWriteImmPtr(RMW->getPointerOperand(),
-                           RMW->getValOperand()->getType())) {
-          return true;
-        }
-      } else if (const auto *MI = dyn_cast<MemIntrinsic>(&I)) {
-        if (isStateGVPointer(MI->getRawDest(), DL)) return true;
-      } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
-        if (const Function *Callee = CB->getCalledFunction()) {
-          StringRef Name = Callee->getName();
-          if (Name == "HelixBarrier_Init" ||
-              Name.starts_with("scalanative_GC_init") ||
-              Name.starts_with("scalanative_GC_helix_init")) {
-            return true;
-          }
-        }
-      }
-    }
-  }
-  return false;
-}
-
-static unsigned hoistAndCseHelixStateLoads(Function &F,
-                                          DominatorTree &DT,
-                                          LoopInfo &LI,
-                                          OptStats &Stats) {
-  const DataLayout &DL = F.getParent()->getDataLayout();
-  GlobalVariable *StateGV =
-      F.getParent()->getGlobalVariable("scalanative_GC_helix_state");
-  bool AllowImmutableOpt = !funcMayWriteImmutableState(F, DL);
-
-  unsigned Hoisted = 0;
-  unsigned CSEd = 0;
-
-  using KeyTy = std::tuple<int, Type *, unsigned, unsigned>;
-  SmallPtrSet<LoadInst *, 16> SynthesizedLoads;
-
-  // Phase 1: Hoist startup-immutable state loads (fields 3..8) out of loops
-  // to the outermost loop preheader.
-  if (AllowImmutableOpt && StateGV) {
-    DenseMap<std::pair<BasicBlock *, KeyTy>, LoadInst *> PreheaderCache;
-    SmallVector<std::tuple<LoadInst *, BasicBlock *, int>, 16> ToHoist;
-
-    for (BasicBlock &BB : F) {
-      Loop *L = LI.getLoopFor(&BB);
-      if (!L) continue;
-      BasicBlock *PH = L->getLoopPreheader();
-      if (!PH) continue;
-      Loop *Outer = L;
-      while (Loop *P = Outer->getParentLoop()) {
-        if (BasicBlock *OuterPH = P->getLoopPreheader()) {
-          Outer = P;
-          PH = OuterPH;
-        } else {
-          break;
-        }
-      }
-      for (Instruction &I : BB) {
-        auto *Ld = dyn_cast<LoadInst>(&I);
-        if (!Ld || !isEligibleStateLoad(Ld)) continue;
-        int Field = getHelixStateField(Ld->getPointerOperand(), DL);
-        if (!isImmutableHelixStateField(Field)) continue;
-        ToHoist.emplace_back(Ld, PH, Field);
-      }
-    }
-
-    for (auto &Entry : ToHoist) {
-      LoadInst *Ld = std::get<0>(Entry);
-      BasicBlock *PH = std::get<1>(Entry);
-      int Field = std::get<2>(Entry);
-      KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()),
-                static_cast<unsigned>(Ld->getSyncScopeID()));
-      auto PHKey = std::make_pair(PH, Key);
-
-      LoadInst *HoistedLd = nullptr;
-      auto It = PreheaderCache.find(PHKey);
-      if (It != PreheaderCache.end()) {
-        HoistedLd = It->second;
-      } else {
-        IRBuilder<> Builder(PH->getTerminator());
-        uint64_t ByteOff = getHelixStateFieldByteOffset(Field, StateGV, DL);
-        Value *Ptr = StateGV;
-        if (ByteOff != 0) {
-          Ptr = Builder.CreateInBoundsGEP(
-              Builder.getInt8Ty(), StateGV,
-              Builder.getInt64(ByteOff),
-              "helix.state.ptr");
-        }
-        HoistedLd = Builder.CreateLoad(Ld->getType(), Ptr, Ld->getName());
-        HoistedLd->setAlignment(Ld->getAlign());
-        if (Ld->isAtomic()) {
-          HoistedLd->setAtomic(Ld->getOrdering(), Ld->getSyncScopeID());
-        }
-        PreheaderCache[PHKey] = HoistedLd;
-        SynthesizedLoads.insert(HoistedLd);
-      }
-      Stats.StateLoadsSeen++;
-      Ld->replaceAllUsesWith(HoistedLd);
-      Ld->eraseFromParent();
-      Hoisted++;
-    }
-  }
-
-  // Phase 1.5: Hoist duplicate startup-immutable state loads (fields 3..8)
-  // that live in non-dominating sibling blocks (e.g. if/else or switch arms)
-  // to their nearest common dominator (NCD). If the NCD already contains an
-  // eligible load for that key, skip insertion and let Phase 2 CSE reuse it.
-  if (AllowImmutableOpt && StateGV) {
-    DenseMap<KeyTy, SmallVector<std::pair<LoadInst *, int>, 4>> ImmByKey;
-    for (BasicBlock &BB : F) {
-      if (!DT.isReachableFromEntry(&BB)) continue;
-      for (Instruction &I : BB) {
-        auto *Ld = dyn_cast<LoadInst>(&I);
-        if (!Ld || !isEligibleStateLoad(Ld) || SynthesizedLoads.count(Ld)) {
-          continue;
-        }
-        int Field = getHelixStateField(Ld->getPointerOperand(), DL);
-        if (!isImmutableHelixStateField(Field)) continue;
-        KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()),
-                static_cast<unsigned>(Ld->getSyncScopeID()));
-        ImmByKey[Key].emplace_back(Ld, Field);
-      }
-    }
-
-    for (auto &KV : ImmByKey) {
-      const KeyTy &Key = KV.first;
-      auto &Loads = KV.second;
-      if (Loads.size() < 2) continue;
-
-      SyncScope::ID FirstScope = Loads[0].first->getSyncScopeID();
-
-      BasicBlock *NCD = Loads[0].first->getParent();
-      for (size_t i = 1; i < Loads.size() && NCD; ++i) {
-        NCD = DT.findNearestCommonDominator(NCD, Loads[i].first->getParent());
-      }
-      if (!NCD || isa<CatchSwitchInst>(NCD->getTerminator())) continue;
-
-      // If NCD already contains one of these loads, Phase 2 RPO CSE handles it.
-      bool NCDHasLoad = false;
-      for (auto &Entry : Loads) {
-        if (Entry.first->getParent() == NCD) {
-          NCDHasLoad = true;
-          break;
-        }
-      }
-      if (NCDHasLoad) continue;
-
-      // Check if we can also hoist further to an enclosing loop preheader.
-      if (Loop *L = LI.getLoopFor(NCD)) {
-        Loop *Outer = L;
-        BasicBlock *BestPH = nullptr;
-        while (Outer) {
-          BasicBlock *PH = Outer->getLoopPreheader();
-          if (PH && !isa<CatchSwitchInst>(PH->getTerminator())) {
-            BestPH = PH;
-            Outer = Outer->getParentLoop();
-          } else {
-            break;
-          }
-        }
-        if (BestPH) {
-          NCD = BestPH;
-        }
-      }
-
-      Align MinAlign = Loads[0].first->getAlign();
-      for (size_t i = 1; i < Loads.size(); ++i) {
-        MinAlign = std::min(MinAlign, Loads[i].first->getAlign());
-      }
-
-      int Field = std::get<0>(Key);
-      IRBuilder<> Builder(NCD->getTerminator());
-      uint64_t ByteOff = getHelixStateFieldByteOffset(Field, StateGV, DL);
-      Value *Ptr = StateGV;
-      if (ByteOff != 0) {
-        Ptr = Builder.CreateInBoundsGEP(Builder.getInt8Ty(), StateGV,
-                                        Builder.getInt64(ByteOff),
-                                        "helix.state.ptr");
-      }
-      LoadInst *HoistedLd =
-          Builder.CreateLoad(std::get<1>(Key), Ptr, Loads[0].first->getName());
-      HoistedLd->setAlignment(MinAlign);
-      if (Loads[0].first->isAtomic()) {
-        HoistedLd->setAtomic(Loads[0].first->getOrdering(), FirstScope);
-      }
-      // Do not attach !invariant.load / !range / !tbaa to speculatively
-      // hoisted Phase 1.5 loads because execution is not guaranteed on all
-      // paths out of NCD.
-      SynthesizedLoads.insert(HoistedLd);
-
-      for (auto &Entry : Loads) {
-        LoadInst *Ld = Entry.first;
-        Stats.StateLoadsSeen++;
-        Ld->replaceAllUsesWith(HoistedLd);
-        Ld->eraseFromParent();
-        Hoisted++;
-      }
-    }
-  }
-
-  // Phase 2: Cross-BB Reverse Post-Order CSE.
-  //   - Immutable fields (3..8): inherited unconditionally from IDom.
-  //   - Mutable fields (0, 1, 2, 9, 10):
-  //       * Single-predecessor BB inherits ExitMutable[Pred].
-  //       * Acyclic multi-predecessor merge (<= 8 preds, all already visited)
-  //         inherits the exact intersection of ExitMutable[P] across every
-  //         predecessor where the mapped LoadInst* matches identically and
-  //         strictly dominates BB.
-  //       * Loop headers (unvisited backedge pred) conservatively start empty.
-  //   - Volatile loads/stores, Acquire+ loads, Release+ stores, fences,
-  //     invokes, statepoints, inline asm, atomics, state-aliasing stores,
-  //     and non-barrier memory-writing calls invalidate MutCache.
-  unsigned CSEdMerge = 0;
-  using CacheTy = SmallDenseMap<KeyTy, LoadInst *, 8>;
-
-  DenseMap<BasicBlock *, CacheTy> ExitImmutable;
-  DenseMap<BasicBlock *, CacheTy> ExitMutable;
-  SmallVector<LoadInst *, 16> ToErase;
-
-  ReversePostOrderTraversal<Function *> RPOT(&F);
-  for (BasicBlock *BB : RPOT) {
-    CacheTy ImmCache;
-    CacheTy MutCache;
-    bool FromMultiPredMerge = false;
-
-    if (DomTreeNode *Node = DT.getNode(BB)) {
-      if (DomTreeNode *IDomNode = Node->getIDom()) {
-        BasicBlock *IDom = IDomNode->getBlock();
-        if (AllowImmutableOpt) {
-          auto It = ExitImmutable.find(IDom);
-          if (It != ExitImmutable.end()) ImmCache = It->second;
-        }
-      }
-    }
-
-    if (BasicBlock *SinglePred = BB->getUniquePredecessor()) {
-      auto It = ExitMutable.find(SinglePred);
-      if (It != ExitMutable.end()) {
-        MutCache = It->second;
-      }
-    } else {
-      SmallVector<BasicBlock *, 8> Preds(predecessors(BB));
-      if (Preds.size() >= 2 && Preds.size() <= 8) {
-        bool AllVisited = true;
-        for (BasicBlock *P : Preds) {
-          if (ExitMutable.find(P) == ExitMutable.end()) {
-            AllVisited = false;
-            break;
-          }
-        }
-        if (AllVisited) {
-          const CacheTy &First = ExitMutable[Preds[0]];
-          for (const auto &Entry : First) {
-            bool SameInAll = true;
-            for (size_t i = 1; i < Preds.size(); ++i) {
-              const CacheTy &Other = ExitMutable[Preds[i]];
-              auto OIt = Other.find(Entry.first);
-              if (OIt == Other.end() || OIt->second != Entry.second) {
-                SameInAll = false;
-                break;
-              }
-            }
-            if (SameInAll && DT.dominates(Entry.second->getParent(), BB)) {
-              MutCache[Entry.first] = Entry.second;
-            }
-          }
-          FromMultiPredMerge = !MutCache.empty();
-        }
-      }
-    }
-
-    for (Instruction &I : *BB) {
-      if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (isNoopPinRefRegAsm(CB)) {
-          continue;
-        }
-        if (isSafepointOrBarrier(I) ||
-            (I.mayWriteToMemory() && !isStateReadOnlyBarrierCall(CB))) {
-          MutCache.clear();
-          FromMultiPredMerge = false;
-          continue;
-        }
-        continue;
-      }
-      if (isSafepointOrBarrier(I) || isa<AtomicCmpXchgInst>(&I) ||
-          isa<AtomicRMWInst>(&I)) {
-        MutCache.clear();
-        FromMultiPredMerge = false;
-        continue;
-      }
-      if (auto *SI = dyn_cast<StoreInst>(&I)) {
-        if (isSyncBoundaryStore(SI) || storeMayAliasHelixState(SI, DL)) {
-          MutCache.clear();
-          FromMultiPredMerge = false;
-        }
-        continue;
-      }
-      if (auto *Ld = dyn_cast<LoadInst>(&I)) {
-        if (isSyncBoundaryLoad(Ld)) {
-          MutCache.clear();
-          FromMultiPredMerge = false;
-        }
-        int Field = getHelixStateField(Ld->getPointerOperand(), DL);
-        if (Field < 0) continue;
-        if (!SynthesizedLoads.count(Ld)) {
-          Stats.StateLoadsSeen++;
-        }
-        if (!isEligibleStateLoad(Ld)) continue;
-
-        KeyTy Key(Field, Ld->getType(), static_cast<unsigned>(Ld->getOrdering()),
-                static_cast<unsigned>(Ld->getSyncScopeID()));
-        if (AllowImmutableOpt && isImmutableHelixStateField(Field)) {
-          auto It = ImmCache.find(Key);
-          if (It != ImmCache.end()) {
-            Ld->replaceAllUsesWith(It->second);
-            ToErase.push_back(Ld);
-            CSEd++;
-          } else {
-            ImmCache[Key] = Ld;
-          }
-        } else {
-          auto It = MutCache.find(Key);
-          if (It != MutCache.end()) {
-            Ld->replaceAllUsesWith(It->second);
-            ToErase.push_back(Ld);
-            CSEd++;
-            if (FromMultiPredMerge && It->second->getParent() != BB) {
-              CSEdMerge++;
-            }
-          } else {
-            MutCache[Key] = Ld;
-          }
-        }
-      }
-    }
-
-    ExitImmutable[BB] = std::move(ImmCache);
-    ExitMutable[BB] = std::move(MutCache);
-  }
-
-  for (LoadInst *Ld : ToErase) {
-    Ld->eraseFromParent();
-  }
-
-  Stats.StateLoadsHoisted += Hoisted;
-  Stats.StateLoadsCSEd += CSEd;
-  Stats.StateLoadsCSEdMerge += CSEdMerge;
-  return Hoisted + CSEd;
 }
 
 static bool isGCLiveBundleUse(const Use &U) {
@@ -3077,9 +2583,6 @@ struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
       Stats.FunctionsVisited++;
       unsigned FnChanged = 0;
 
-      DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
-      LoopInfo &LI = FAM.getResult<LoopAnalysis>(F);
-      FnChanged += hoistAndCseHelixStateLoads(F, DT, LI, Stats);
       FnChanged += pruneDeadRelocateChains(F, Stats);
       unsigned WBChanged = elideWriteBarriers(F, Stats);
       FnChanged += WBChanged;
@@ -3087,8 +2590,8 @@ struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
       if (WBChanged > 0) {
         FAM.invalidate(F, PreservedAnalyses::none());
       }
-      DominatorTree &DT2 = FAM.getResult<DominatorTreeAnalysis>(F);
-      FnChanged += elideLoadBarriers(F, DT2, Stats);
+      DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(F);
+      FnChanged += elideLoadBarriers(F, DT, Stats);
 
       if (FnChanged > 0) {
         ChangedFns.push_back(&F);
@@ -3123,10 +2626,6 @@ struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
     if (statsEnabled()) {
       errs() << "[HelixOptimizer] module=" << M.getModuleIdentifier()
              << " fns=" << Stats.FunctionsVisited
-             << " state_loads=" << Stats.StateLoadsSeen
-             << " state_hoisted=" << Stats.StateLoadsHoisted
-             << " state_cse=" << Stats.StateLoadsCSEd
-             << " state_cse_merge=" << Stats.StateLoadsCSEdMerge
              << " relocs=" << Stats.RelocsSeen
              << " dead_relocs_pruned=" << Stats.DeadRelocsPruned
              << " dead_gclive_nulled=" << Stats.DeadGCLiveNulled
