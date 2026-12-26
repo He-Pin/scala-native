@@ -38,6 +38,22 @@ private[llvm] final class HelixLLVMCodeGen(
   private val unlikelyCondIds: ir.LongIntMap =
     if (useBarriers) new ir.LongIntMap(32) else null
 
+  // An array's length (`ArrayHeader.LengthIdx`) is written once before the
+  // array is published, is never overlapped by the forwarding word (word 0
+  // only in `HelixObject_TryInstallForwarding`) or `lockWord`, and is copied
+  // verbatim on relocation. Live array SSA pointers are stack/register-pinned
+  // across safepoints under conservative roots (or rewritten in place under
+  // precise statepoints), and Scala Native never stack-allocates managed
+  // arrays. Loading the length is therefore `!invariant.load`, letting LLVM
+  // hoist one load across element stores, calls, and GC polls instead of
+  // reloading it on every bounds check. `GC_HELIX_INVARIANT_ARRAY_LENGTH=0`
+  // disables this optimization.
+  private val invariantArrayLength: Boolean =
+    useBarriers && HelixLLVMCodeGen.invariantArrayLengthEnabled(sys.env.get)
+  private val arrayHeaderLayout: nir.Type.StructValue =
+    meta.layouts.ArrayHeader.layout
+  private val arrayLengthIdx: Int = meta.layouts.ArrayHeader.LengthIdx
+
   private var invariantLoadNode = ir.MetadataRef.None
   private var unlikelyBranchWeightsNode = ir.MetadataRef.None
 
@@ -152,6 +168,24 @@ private[llvm] final class HelixLLVMCodeGen(
         // and MUST NOT be marked `!invariant.load` across safepoints.
         else if (fieldIdx >= 3 && fieldIdx <= 8)
           invariantPtrIds(n.id) = 1
+      case nir.Inst.Let(
+            n,
+            nir.Op.Elem(
+              elemTy,
+              arr,
+              Seq(nir.Val.Int(0), nir.Val.Int(fieldIdx))
+            ),
+            _
+          )
+          if invariantArrayLength &&
+            elemTy == arrayHeaderLayout &&
+            fieldIdx == arrayLengthIdx &&
+            HelixLLVMCodeGen.isArrayTyped(arr.ty) =>
+        // Match `Lower.genArraylengthOp` 1:1 (`ArrayHeader.layout` +
+        // `ArrayHeader.LengthIdx` + statically array-typed base) so a 2-index
+        // `Array.layout` GEP at `ValuesIdx == 1` under 64-bit compact headers
+        // or a structurally similar user class can never be misclassified.
+        invariantPtrIds(n.id) = 1
       case nir.Inst.Let(
             n,
             nir.Op.Load(nir.Type.Byte, nir.Val.Local(ptrId, _), _),
@@ -274,5 +308,22 @@ private[llvm] final class HelixLLVMCodeGen(
       res,
       attrs = if (nonNull) pinRefRegNonNullAttrs else pinRefRegAttrs
     )
+  }
+}
+
+private[scalanative] object HelixLLVMCodeGen {
+
+  /** `GC_HELIX_INVARIANT_ARRAY_LENGTH` is on unless set to `0` or `false`. */
+  def invariantArrayLengthEnabled(env: String => Option[String]): Boolean =
+    env("GC_HELIX_INVARIANT_ARRAY_LENGTH").map(_.trim) match {
+      case Some(v) => !(v == "0" || v.equalsIgnoreCase("false"))
+      case None    => true
+    }
+
+  /** Whether a value of this type is statically known to be an array. */
+  def isArrayTyped(ty: nir.Type): Boolean = ty match {
+    case _: nir.Type.Array => true
+    case ref: nir.Type.Ref => nir.Type.isArray(ref)
+    case _                 => false
   }
 }
