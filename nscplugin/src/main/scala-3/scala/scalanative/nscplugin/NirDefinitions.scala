@@ -185,7 +185,8 @@ final class NirDefinitions()(using ctx: Context) {
       .alternatives(name)
       .find { method =>
         method.info.paramInfoss.flatten match {
-          case List(input) => input.typeSymbol == FieldBindingClass
+          // Under -Yexplicit-nulls the Java facade's parameter is nullable
+          case List(input) => input.existsPart(_.typeSymbol == FieldBindingClass)
           case _           => false
         }
       }

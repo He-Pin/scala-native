@@ -18,6 +18,30 @@ class NIRCompilerTest3 {
     }
   }
 
+  // The Scala library is compiled with this option and creates field updaters
+  @Test def atomicFieldUpdatersWithExplicitNulls(): Unit = {
+    val source =
+      """|import java.util.concurrent.atomic._
+         |
+         |class Target {
+         |  @volatile var intValue: Int = 0
+         |  @volatile var longValue: Long = 0L
+         |  @volatile var refValue: String | Null = null
+         |
+         |  val ints = AtomicIntegerFieldUpdater.newUpdater(classOf[Target], "intValue")
+         |  val longs = AtomicLongFieldUpdater.newUpdater(classOf[Target], "longValue")
+         |  val refs = AtomicReferenceFieldUpdater.newUpdater(
+         |    classOf[Target], classOf[String], "refValue"
+         |  )
+         |}
+         |""".stripMargin
+    try NIRCompiler(_.compile(source, Array("-Yexplicit-nulls")))
+    catch {
+      case ex: CompilationFailedException =>
+        fail(s"Failed to compile source: $ex")
+    }
+  }
+
   @Test def topLevelExternMethods(): Unit = nativeCompilation(
     """|
        |import scala.scalanative.unsafe.extern
