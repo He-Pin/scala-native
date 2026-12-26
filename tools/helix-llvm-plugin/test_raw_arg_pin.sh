@@ -5,7 +5,8 @@
 #
 # A raw pointer into a managed object that is passed to a safepoint call must
 # keep the object alive and in place for the duration of the call. Checks the
-# pin entries of the statepoint plugin in the IR and in the emitted stack map.
+# pin entries of the statepoint plugin in the IR and in the emitted stack map,
+# also after the optimizer plugin, to which the pins look like dead code.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -29,6 +30,16 @@ if [ -z "$PLUGIN" ]; then
 fi
 if [ ! -f "$PLUGIN" ]; then
   echo "error: plugin not found at $PLUGIN" >&2
+  exit 1
+fi
+
+OPTIMIZER="${2:-}"
+if [ -z "$OPTIMIZER" ]; then
+  BUILD_OUT=$(sh "$SCRIPT_DIR/build.sh" --target optimizer --llvm-major "$LLVM_MAJOR")
+  OPTIMIZER=$(printf '%s\n' "$BUILD_OUT" | tail -n 1)
+fi
+if [ ! -f "$OPTIMIZER" ]; then
+  echo "error: plugin not found at $OPTIMIZER" >&2
   exit 1
 fi
 
@@ -210,11 +221,6 @@ entry:
 
 attributes #1 = { "gc-leaf-function" }
 EOF
-
-"$OPT" -load-pass-plugin="$PLUGIN" -passes='default<O2>' -S "$WORK_DIR/pin.ll" -o "$WORK_DIR/pin.out.ll"
-"$OPT" -passes=verify -disable-output "$WORK_DIR/pin.out.ll"
-"$LLC" -O2 -filetype=obj "$WORK_DIR/pin.out.ll" -o "$WORK_DIR/pin.o"
-"$READOBJ" --stackmap "$WORK_DIR/pin.o" > "$WORK_DIR/pin.stackmap"
 
 cat > "$WORK_DIR/check.py" << 'EOF'
 import re
@@ -461,5 +467,17 @@ expect_self_roots('no_pin_leaf', 0, 0)
 print('OK')
 EOF
 
-python3 "$WORK_DIR/check.py" "$WORK_DIR/pin.out.ll" "$WORK_DIR/pin.stackmap"
+# check <name> <opt options>
+check() {
+  out="$WORK_DIR/$1"
+  shift
+  "$OPT" "$@" -passes='default<O2>' -S "$WORK_DIR/pin.ll" -o "$out.ll"
+  "$OPT" -passes=verify -disable-output "$out.ll"
+  "$LLC" -O2 -filetype=obj "$out.ll" -o "$out.o"
+  "$READOBJ" --stackmap "$out.o" > "$out.stackmap"
+  python3 "$WORK_DIR/check.py" "$out.ll" "$out.stackmap"
+}
+
+check statepoints -load-pass-plugin="$PLUGIN"
+check optimized -load-pass-plugin="$PLUGIN" -load-pass-plugin="$OPTIMIZER"
 echo "PASS: raw argument pins (LLVM $LLVM_MAJOR)"

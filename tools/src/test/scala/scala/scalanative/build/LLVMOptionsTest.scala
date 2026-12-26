@@ -282,6 +282,7 @@ class LLVMOptionsTest {
     val script = pluginDir.resolve("build.sh")
     val foldHeader = pluginDir.resolve("HelixDecodeFold.h")
     val sharedHeader = pluginDir.resolve("HelixLlvmCompat.h")
+    val pinsHeader = pluginDir.resolve("HelixPins.h")
     val statepointSrc = pluginDir.resolve("HelixStatepointPlugin.cpp")
     val optimizerSrc = pluginDir.resolve("HelixOptimizer.cpp")
     val explicitPlugin = Files.createTempFile("sn-helix-sp-", ".so")
@@ -289,6 +290,7 @@ class LLVMOptionsTest {
       Files.write(script, Array[Byte](1))
       Files.write(foldHeader, Array[Byte](6))
       Files.write(sharedHeader, Array[Byte](7))
+      Files.write(pinsHeader, Array[Byte](8))
       Files.write(statepointSrc, Array[Byte](1, 2, 3))
       Files.write(optimizerSrc, Array[Byte](4, 5))
       val c = helixLinux64()
@@ -301,7 +303,7 @@ class LLVMOptionsTest {
 
       val baseKey = key(basePairs: _*)
       assertEquals(
-        Seq(script, foldHeader, sharedHeader, statepointSrc)
+        Seq(script, foldHeader, sharedHeader, pinsHeader, statepointSrc)
           .map(_.toAbsolutePath.normalize().toString),
         baseKey.map(_._1)
       )
@@ -320,7 +322,14 @@ class LLVMOptionsTest {
       // The optimizer plugin is built only on request.
       val withOptimizer = key(basePairs :+ ("GC_HELIX_OPTIMIZER" -> "1"): _*)
       assertEquals(
-        Seq(script, foldHeader, sharedHeader, statepointSrc, optimizerSrc)
+        Seq(
+          script,
+          foldHeader,
+          sharedHeader,
+          pinsHeader,
+          statepointSrc,
+          optimizerSrc
+        )
           .map(_.toAbsolutePath.normalize().toString),
         withOptimizer.map(_._1)
       )
@@ -338,11 +347,15 @@ class LLVMOptionsTest {
       val headerKey = key(basePairs: _*)
       Files.write(foldHeader, Array[Byte](6, 7))
       assertNotEquals(headerKey, key(basePairs: _*))
+      val foldKey = key(basePairs: _*)
+      Files.write(pinsHeader, Array[Byte](8, 9))
+      assertNotEquals(foldKey, key(basePairs: _*))
     } finally {
       Seq(
         script,
         foldHeader,
         sharedHeader,
+        pinsHeader,
         statepointSrc,
         optimizerSrc,
         pluginDir,

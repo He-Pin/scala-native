@@ -8,6 +8,7 @@
 
 #include "HelixDecodeFold.h"
 #include "HelixLlvmCompat.h"
+#include "HelixPins.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -2598,6 +2599,7 @@ static void runOnFunction(Function &F, Module &M,
            ConstantInt::get(I32, Idx)},
           "helix.pin.reloc");
       Reloc->setCallingConv(CallingConv::Cold);
+      helix::markPinRelocation(Reloc);
     }
     // Emit gc.relocate on invoke unwind edges by converting unused
     // `landingpad { ptr, i32 }` to `landingpad token`, matching LLVM's
@@ -3289,32 +3291,11 @@ static unsigned cseAfterLateInlining(ArrayRef<Function *> Fns,
   unsigned N = 0;
   for (Function *F : Fns) {
     if (!F->hasGC() || F->getGC() != "statepoint-example") continue;
-    // The relocation of a pin has no reader, yet it is what puts the pin into
-    // the stack map. Give every such call a reader while the pass deletes dead
-    // code.
-    SmallVector<CallInst *, 8> Unread;
-    for (Instruction &I : instructions(*F)) {
-      if (isa<GCRelocateInst>(&I) && I.use_empty()) {
-        Unread.push_back(cast<CallInst>(&I));
-      }
-    }
-    SmallVector<CallInst *, 8> Readers;
-    if (!Unread.empty()) {
-      FunctionCallee Reader = F->getParent()->getOrInsertFunction(
-          "__helix_late_cse_reader", Type::getVoidTy(F->getContext()),
-          Unread.front()->getType());
-      for (CallInst *Reloc : Unread) {
-        IRBuilder<> B(Reloc->getNextNode());
-        Readers.push_back(B.CreateCall(Reader, {Reloc}));
-      }
-    }
-    // Nothing above keeps the cached analyses of the function up to date.
-    FAM.invalidate(*F, PreservedAnalyses::none());
-    EarlyCSEPass(/*UseMemorySSA=*/false).run(*F, FAM);
-    if (!Readers.empty()) {
-      Function *Reader = Readers.front()->getCalledFunction();
-      for (CallInst *Read : Readers) Read->eraseFromParent();
-      Reader->eraseFromParent();
+    {
+      helix::PinReaders Readers(*F);
+      // Nothing above keeps the cached analyses of the function up to date.
+      FAM.invalidate(*F, PreservedAnalyses::none());
+      EarlyCSEPass(/*UseMemorySSA=*/false).run(*F, FAM);
     }
     FAM.invalidate(*F, PreservedAnalyses::none());
     if (std::getenv("HELIX_SP_VERIFY") && verifyFunction(*F, &errs())) {

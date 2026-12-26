@@ -42,6 +42,7 @@
 //   - Targeted cleanup (`SimplifyCFG`, `EarlyCSE`, `ADCE`) on modified functions.
 
 #include "HelixLlvmCompat.h"
+#include "HelixPins.h"
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
@@ -1150,8 +1151,10 @@ static unsigned pruneDeadRelocateChains(Function &F, OptStats &Stats) {
   // use outside `gc-live` operand bundles and outside `CandidateNodes`.
   DenseSet<Instruction *> LiveNodes;
   SmallVector<Instruction *, 32> Worklist;
+  // The relocation of a pin has no use at all, but it is what puts the pin into
+  // the stack map.
   for (Instruction *Node : CandidateNodes) {
-    bool HasRealUse = false;
+    bool HasRealUse = helix::isPinRelocation(Node);
     for (Use &U : Node->uses()) {
       if (isGCLiveBundleUse(U)) continue;
       auto *UsrI = dyn_cast<Instruction>(U.getUser());
@@ -3104,8 +3107,12 @@ struct HelixOptimizerPass : public PassInfoMixin<HelixOptimizerPass> {
       CleanupFPM.addPass(EarlyCSEPass());
       CleanupFPM.addPass(ADCEPass());
       for (Function *F : ChangedFns) {
+        {
+          helix::PinReaders Readers(*F);
+          FAM.invalidate(*F, PreservedAnalyses::none());
+          CleanupFPM.run(*F, FAM);
+        }
         FAM.invalidate(*F, PreservedAnalyses::none());
-        CleanupFPM.run(*F, FAM);
         if (verifyEnabled() && verifyFunction(*F, &errs())) {
           errs() << "[HelixOptimizer CLEANUP VERIFY FAIL] fn=" << F->getName()
                  << "\n";
