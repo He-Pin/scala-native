@@ -4,7 +4,7 @@ import java.lang.Thread
 import java.lang.ref.WeakReference
 import java.util.concurrent.locks.LockSupport
 
-import scala.annotation.{nowarn, tailrec}
+import scala.annotation.tailrec
 
 import scala.scalanative.annotation.alwaysinline
 import scala.scalanative.meta.LinktimeInfo
@@ -684,6 +684,7 @@ private[monitor] class ObjectMonitor(obj: Object)
     // A monitor kept inflated stays so while it is waited on
     if (contendedAt != 0L) keepInflated()
     val node = new WaiterNode(currentThread, WaiterNode.Waiting)
+    node.nativeThread = initialNativeThread
     atomic_thread_fence(memory_order_seq_cst)
 
     acquireWaitList()
@@ -875,7 +876,7 @@ private[monitor] class ObjectMonitor(obj: Object)
         node.state = WaiterNode.InEnterQueue
         atomic_thread_fence(memory_order_seq_cst)
         node.isNotified = true
-        markBlockedOnMonitorEnter(node.thread)
+        markBlockedOnMonitorEnter(node)
         // Push notifyee to head of entry list. Successor is always the tail
         // (oldest), so existing contenders
         // are woken before the notifyee. CAS because contenders also
@@ -1098,14 +1099,12 @@ private[monitor] class ObjectMonitor(obj: Object)
     if (threadToUnpark != null) LockSupport.unpark(threadToUnpark)
   }
 
-  @alwaysinline private def markBlockedOnMonitorEnter(thread: Thread): Unit =
-    thread match {
+  @alwaysinline private def markBlockedOnMonitorEnter(node: WaiterNode): Unit =
+    node.thread match {
       case vt: VirtualThread =>
         vt.markBlockedOnMonitorEnter()
       case _ =>
-        NativeThread.Registry.getById(thread.getId(): @nowarn).foreach {
-          _.state = NativeThread.State.WaitingOnMonitorEnter
-        }
+        node.nativeThread.state = NativeThread.State.WaitingOnMonitorEnter
     }
 
   @alwaysinline private def casOwnerThread(
@@ -1366,6 +1365,9 @@ private object ObjectMonitor {
         value
       )
     }
+
+    /** Of a thread in `Object.wait`, null in other nodes. */
+    var nativeThread: NativeThread = null
 
     /** Set atomically by VT blockForMonitorWait so notify/exit never reads a
      *  torn (resume, generation) pair.
