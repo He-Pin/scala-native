@@ -2381,8 +2381,8 @@ NOINLINE void test_wave2b3_preclear_coalesce_16g_granularity_and_vmtags(void) {
 }
 
 // =============================================================================
-// Test 60: 4x Logical Medium Super-Region (jemalloc 4-Slot Best-Fit + Hot-First
-// Aligned Run + Go OLD_LEAF + ZGC Non-Blocking Zeroing) & Wave 2B.3 SIMD
+// Test 60: 4x Logical Medium Super-Region (4-Slot Best-Fit + Hot-First
+// Aligned Run + OLD_LEAF + Non-Blocking Zeroing) & Wave 2B.3 SIMD
 // =============================================================================
 static _Atomic(uintptr_t) t60HolderRoot;
 

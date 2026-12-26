@@ -6208,3 +6208,445 @@ test_live_bytes_cache_lsd_grouping_and_parallel_special_prune(void) {
            "130-region 256-radix LSD == qsort, parallel STW 640-special prune "
            "& 29-slot Young+Old SIMD WeakSlots OK)\n");
 }
+
+// =============================================================================
+// [Test 85] 16-64 Core Scalability: Lock-Free Hot Free-Region Magazine,
+//           Live Verify / Contiguous & Decay Drains, Parallel Final-Mark STW
+//           Region Scan, and Batched Old Defer-Free
+// =============================================================================
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
+typedef struct Test85AllocWorkerCtx {
+    atomic_bool *startGate;
+    atomic_uint_fast32_t *readyCount;
+    uint32_t iters;
+} Test85AllocWorkerCtx;
+
+static void *test85AllocWorkerFn(void *arg) {
+    Test85AllocWorkerCtx *ctx = (Test85AllocWorkerCtx *)arg;
+    atomic_fetch_add_explicit(ctx->readyCount, 1U, memory_order_release);
+    while (!atomic_load_explicit(ctx->startGate, memory_order_acquire)) {
+        Helix_CpuPause();
+    }
+    for (uint32_t i = 0U; i < ctx->iters; i++) {
+        // 8 KiB byte arrays rapidly roll TLABs across multiple stripes to hit
+        // `helixTryAllocRegionFromHotMag` & `stripeRefillMask` concurrently.
+        ArrayHeader *arr =
+            (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 8192U, 1U);
+        assert(arr != NULL);
+        ((uint8_t *)(arr + 1))[0] = (uint8_t)(i & 0xFFU);
+        if ((i & 31U) == 0U) {
+            scalanative_GC_yield();
+        }
+    }
+    return NULL;
+}
+#endif
+
+static NOINLINE void test85DirtyRegionsForHotMag(uint32_t count) {
+    for (uint32_t i = 0U; i < count; i++) {
+        ArrayHeader *arr = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 65536U, 1U);
+        assert(arr != NULL);
+        ((uint8_t *)(arr + 1))[0] = (uint8_t)(i & 0xFFU);
+    }
+}
+
+static NOINLINE void test85BuildMixedOldWorkload(ArrayHeader *rootArr) {
+    HelixAtomicRef_t *roots = (HelixAtomicRef_t *)(rootArr + 1);
+    // Slot 0: live regular Old node
+    TestNode *liveNode = allocNode(85001ULL);
+    assert(liveNode != NULL);
+    helixStoreRef(&roots[0], liveNode);
+    // Slot 1: live pinned Old BlobArray
+    ArrayHeader *liveBlob =
+        (ArrayHeader *)scalanative_GC_alloc_array(blobArrayRtti, 2048U, 1U);
+    assert(liveBlob != NULL);
+    ((uint8_t *)(liveBlob + 1))[0] = 0x5AU;
+    helixStoreRef(&roots[1], liveBlob);
+    // Slot 2: live OLD_LEAF byte[]
+    ArrayHeader *liveLeaf =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, 4096U, 1U);
+    assert(liveLeaf != NULL);
+    ((uint8_t *)(liveLeaf + 1))[0] = 0xA5U;
+    helixStoreRef(&roots[2], liveLeaf);
+    // Slot 3: temporary Old batch (later promoted & dropped to create empty Old
+    // regions reclaimed by `HelixHeap_DeferFreeOldBatchSTW`)
+    ArrayHeader *deadOldHolder = (ArrayHeader *)scalanative_GC_alloc_array(
+        objArrayRtti, 128U, sizeof(HelixRef_t));
+    assert(deadOldHolder != NULL);
+    helixStoreRef(&roots[3], deadOldHolder);
+    HelixAtomicRef_t *deadSlots = (HelixAtomicRef_t *)(deadOldHolder + 1);
+    for (uint32_t i = 0U; i < 128U; i++) {
+        ArrayHeader *b = (ArrayHeader *)scalanative_GC_alloc_array(
+            byteArrayRtti, 12288U, 1U);
+        assert(b != NULL);
+        ((uint8_t *)(b + 1))[0] = (uint8_t)(i & 0xFFU);
+        helixStoreRef(&deadSlots[i], b);
+    }
+    // Dead 4x Medium Super-Region (`3 * regionSize / 4`, direct Old allocation)
+    // and dead 2-region Humongous span (dropped immediately before Old GC).
+    size_t medBytes = (helixHeap.regionSize * 3U) / 4U;
+    ArrayHeader *deadMed =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, medBytes, 1U);
+    assert(deadMed != NULL);
+    ((uint8_t *)(deadMed + 1))[0] = 0x33U;
+    size_t humBytes = helixHeap.regionSize * 2U - 4096U;
+    ArrayHeader *deadHum =
+        (ArrayHeader *)scalanative_GC_alloc_array(byteArrayRtti, humBytes, 1U);
+    assert(deadHum != NULL);
+    ((uint8_t *)(deadHum + 1))[0] = 0x77U;
+}
+
+void test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim(void) {
+    printf("[Test 85] 16-64 core lock-free hotFreeMag, parallel Final-Mark STW "
+           "regions & batched Old defer-free...\n");
+    quiesceBgGcBegin();
+    quiesceBgGcEnd();
+
+    bool prevVerify =
+        atomic_load_explicit(&helixHeap.verifyEnabled, memory_order_acquire);
+    atomic_store_explicit(&helixHeap.verifyEnabled, true, memory_order_release);
+    HelixHeap_EnsureWorkersForTask(&helixHeap, false);
+
+    // Start from a clean Full STW, then grow >= 80 committed regions and dirty
+    // a working set via Young GC (which does not tail-shrink clean pages back
+    // to 8 MiB) so `committed >= 64` and `freeHotBitmap` is rich with DIRTY
+    // regions before launching the concurrent `hotFreeMag` burst.
+    scrubStackFrame();
+    assert(HelixCollector_CollectFullSTW(&helixHeap, true, false));
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+    uint32_t comm = HelixHeap_CommittedRegions(&helixHeap);
+    if (comm < 80U && helixHeap.maxRegions >= 80U) {
+        assert(HelixHeap_TryGrow(&helixHeap, 80U - comm));
+    }
+    test85DirtyRegionsForHotMag(200U);
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixHeap_HasContiguousFreeRunEx(&helixHeap, 4U, true);
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+
+    // Part 1: Concurrent multi-thread allocation burst exercising
+    // `helixHotFreeMagRefillLocked`, lock-free `helixTryAllocRegionFromHotMag`,
+    // and per-stripe `stripeRefillMask` anti-orphan reuse.
+    uint64_t hitsBefore = atomic_load_explicit(&helixHeap.hotFreeMag.popHits,
+                                               memory_order_acquire);
+    uint64_t refillsBefore = atomic_load_explicit(
+        &helixHeap.hotFreeMag.refillBatches, memory_order_acquire);
+
+#if defined(SCALANATIVE_MULTITHREADING_ENABLED) && !defined(_WIN32)
+    {
+        enum { T85_THREADS = 4U };
+        pthread_t threads[T85_THREADS];
+        atomic_bool startGate = false;
+        atomic_uint_fast32_t readyCount = 0U;
+        Test85AllocWorkerCtx ctx = {&startGate, &readyCount, 400U};
+        for (uint32_t t = 0U; t < T85_THREADS; t++) {
+            int rc = scalanative_GC_pthread_create(&threads[t], NULL,
+                                                   test85AllocWorkerFn, &ctx);
+            assert(rc == 0);
+            (void)rc;
+        }
+        scalanative_GC_set_mutator_thread_state(
+            GC_MutatorThreadState_Unmanaged);
+        while (atomic_load_explicit(&readyCount, memory_order_acquire) <
+               T85_THREADS) {
+            Helix_MicroYield();
+        }
+        atomic_store_explicit(&startGate, true, memory_order_release);
+        for (uint32_t t = 0U; t < T85_THREADS; t++) {
+            int jrc = pthread_join(threads[t], NULL);
+            assert(jrc == 0);
+            (void)jrc;
+        }
+        scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState_Managed);
+    }
+#else
+    test85DirtyRegionsForHotMag(64U);
+#endif
+
+    uint64_t hitsAfter = atomic_load_explicit(&helixHeap.hotFreeMag.popHits,
+                                              memory_order_acquire);
+    uint64_t refillsAfter = atomic_load_explicit(
+        &helixHeap.hotFreeMag.refillBatches, memory_order_acquire);
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+    if (HelixHeap_CommittedRegions(&helixHeap) >= 64U &&
+        atomic_load_explicit(&helixHeap.quarantineCap, memory_order_acquire) ==
+            0U) {
+        assert(refillsAfter > refillsBefore);
+        assert(hitsAfter > hitsBefore);
+    }
+#else
+    (void)hitsBefore;
+    (void)hitsAfter;
+    (void)refillsBefore;
+    (void)refillsAfter;
+#endif
+
+    // Verify live STW invariant check accepts non-empty `hotFreeMag` cleanly,
+    // then confirm contiguous search and aggressive decay drain it to 0.
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    (void)HelixHeap_HasContiguousFreeRunEx(&helixHeap, 4U, true);
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+
+    // Re-populate `hotFreeMag` via single-region dirty allocation and verify
+    // `HelixHeap_DecayFreeRegionsMode(aggressive=true)` drains it cleanly.
+    test85DirtyRegionsForHotMag(32U);
+    scrubStackFrame();
+    HelixHeap_DecayFreeRegionsMode(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+
+    // Part 2: Real Old GC exercising `helix_workerStwFinalMarkRegions`,
+    // `HelixHeap_DeferFreeOldBatchSTW`, Fast-Gear Phase 2 hot-card sampling,
+    // and O(1) `activeCopyBloom` across regular Old, 4x Medium, Humongous,
+    // pinned BlobArray, and `OLD_LEAF` regions.
+    static _Atomic(uintptr_t) t85RootSlot = 0U;
+    scalanative_GC_add_roots(&t85RootSlot, &t85RootSlot + 1);
+    ArrayHeader *rootArr = (ArrayHeader *)HelixHeap_AllocImmortal(
+        &helixHeap, objArrayRtti,
+        Helix_AlignUp(sizeof(ArrayHeader) + 4U * sizeof(HelixRef_t),
+                      HELIX_ALLOC_ALIGNMENT));
+    assert(rootArr != NULL);
+    rootArr->length = 4;
+    rootArr->stride = (int32_t)sizeof(HelixRef_t);
+    atomic_store_explicit(&t85RootSlot, (uintptr_t)rootArr,
+                          memory_order_release);
+
+    test85BuildMixedOldWorkload(rootArr);
+    scrubStackFrame();
+    assert(HelixCollector_CollectYoung(&helixHeap, true));
+    scrubStackFrame();
+    (void)HelixCollector_CollectYoung(&helixHeap, true);
+    assert(atomic_load_explicit(&helixHeap.youngRegionCount,
+                                memory_order_acquire) == 0U);
+
+    // Drop the dead Old holder (while keeping live regular Old, pinned Blob,
+    // and OLD_LEAF byte[] anchored in `rootArr`).
+    HelixAtomicRef_t *roots = (HelixAtomicRef_t *)(rootArr + 1);
+    helixStoreRef(&roots[3], NULL);
+    scrubStackFrame();
+    assert(HelixCollector_CollectOld(&helixHeap, true));
+
+    // Verify all 3 live roots survived intact.
+    TestNode *checkNode = (TestNode *)helixLoadRef(&roots[0]);
+    verifyNode(checkNode, 85001ULL);
+    ArrayHeader *checkBlob = (ArrayHeader *)helixLoadRef(&roots[1]);
+    assert(checkBlob != NULL && ((uint8_t *)(checkBlob + 1))[0] == 0x5AU);
+    ArrayHeader *checkLeaf = (ArrayHeader *)helixLoadRef(&roots[2]);
+    assert(checkLeaf != NULL && ((uint8_t *)(checkLeaf + 1))[0] == 0xA5U);
+
+    // Part 3: Directly exercise multi-worker
+    // `HELIX_TASK_STW_FINAL_MARK_REGIONS` dispatch under STW and verify exact
+    // parity with a sequential scan.
+    HelixSynchronizer_AcquireBlocking(true);
+    uint32_t stwComm = HelixHeap_CommittedRegions(&helixHeap);
+    HelixStwFinalMarkRegionsState fmState;
+    fmState.committed = stwComm;
+    atomic_init(&fmState.cursor, 0U);
+    atomic_init(&fmState.reclaimCount, 0U);
+    atomic_init(&fmState.emptyReclaimed, 0U);
+    atomic_init(&fmState.leafHitRegions, 0U);
+    atomic_store_explicit(&helixHeap.stwRescueState, (void *)&fmState,
+                          memory_order_release);
+    HelixHeap_RunStwParallelTask(&helixHeap, HELIX_TASK_STW_FINAL_MARK_REGIONS,
+                                 stwComm < 256U ? 256U : stwComm, true);
+    atomic_store_explicit(&helixHeap.stwRescueState, NULL,
+                          memory_order_release);
+    uint64_t fmWork = atomic_load_explicit(
+        &helixHeap.taskSkewReports[HELIX_TASK_STW_FINAL_MARK_REGIONS]
+             .lastWorkTotal,
+        memory_order_acquire);
+    assert(fmWork >= (uint64_t)stwComm);
+    // Every returned reclaim ID must be `< stwComm` and strictly unique.
+    uint32_t recCnt =
+        atomic_load_explicit(&fmState.reclaimCount, memory_order_acquire);
+    for (uint32_t a = 0U; a < recCnt; a++) {
+        assert(helixHeap.oldReclaimIds[a] < stwComm);
+        for (uint32_t b = a + 1U; b < recCnt; b++) {
+            assert(helixHeap.oldReclaimIds[a] != helixHeap.oldReclaimIds[b]);
+        }
+    }
+    HelixSynchronizer_Release(true);
+
+    // Cleanup.
+    for (size_t i = 0U; i < 4U; i++) {
+        helixStoreRef(&roots[i], NULL);
+    }
+    atomic_store_explicit(&t85RootSlot, 0U, memory_order_release);
+    scalanative_GC_remove_roots(&t85RootSlot, &t85RootSlot + 1);
+    scrubStackFrame();
+    assert(HelixCollector_CollectFullSTW(&helixHeap, true, false));
+    assert(atomic_load_explicit(&helixHeap.hotFreeMag.count,
+                                memory_order_acquire) == 0U);
+    atomic_store_explicit(&helixHeap.verifyEnabled, prevVerify,
+                          memory_order_release);
+
+    printf("  [Test 85] PASS (hotFreeMag lock-free pops=%llu refills=%llu, "
+           "parallel STW Final-Mark regions work=%llu & batched Old "
+           "defer-free OK)\n",
+           (unsigned long long)(hitsAfter - hitsBefore),
+           (unsigned long long)(refillsAfter - refillsBefore),
+           (unsigned long long)fmWork);
+}
+
+// =============================================================================
+// Test 86: Async-Signal-Safe Bare-IP Crash Stack Walker & SIGSEGV Subprocess
+// =============================================================================
+#if !defined(_WIN32) && defined(SCALANATIVE_GC_USE_YIELDPOINT_TRAPS) &&        \
+    !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#define HELIX_T86_RUN_SIGSEGV_SUBPROCESS 1
+#endif
+#else
+#define HELIX_T86_RUN_SIGSEGV_SUBPROCESS 1
+#endif
+#endif
+
+#ifdef HELIX_T86_RUN_SIGSEGV_SUBPROCESS
+static NOINLINE void t86_crashLeaf(volatile int *badPtr) { *badPtr = 42; }
+static NOINLINE void t86_crashCaller(volatile int *badPtr) {
+    t86_crashLeaf(badPtr);
+    __asm__ volatile("" ::: "memory");
+}
+#endif
+
+void test_async_signal_safe_crash_stack_walker(void) {
+    printf("[Test 86] Async-signal-safe crash stack walker & fatal SIGSEGV "
+           "raw-IP output...\n");
+#ifndef _WIN32
+    // 1. Valid synthetic 3-frame FP chain within [stackLow, stackHigh).
+    uintptr_t fakeStack[16];
+    memset(fakeStack, 0, sizeof(fakeStack));
+    uintptr_t sLow = (uintptr_t)&fakeStack[0];
+    uintptr_t sHigh = (uintptr_t)&fakeStack[16];
+    // Frame 0 at fakeStack[2] -> nextFp = &fakeStack[6], ret = 0x1001
+    fakeStack[2] = (uintptr_t)&fakeStack[6];
+    fakeStack[3] = (uintptr_t)0x1001U;
+    // Frame 1 at fakeStack[6] -> nextFp = &fakeStack[10], ret = 0x2002
+    fakeStack[6] = (uintptr_t)&fakeStack[10];
+    fakeStack[7] = (uintptr_t)0x2002U;
+    // Frame 2 at fakeStack[10] -> nextFp = 0, ret = 0x3003
+    fakeStack[10] = 0U;
+    fakeStack[11] = (uintptr_t)0x3003U;
+
+    uintptr_t ips[HELIX_CRASH_MAX_FRAMES];
+    size_t n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0500U, (uintptr_t)&fakeStack[2], sLow, sHigh, ips,
+        HELIX_CRASH_MAX_FRAMES);
+    assert(n == 4U);
+    assert(ips[0] == (uintptr_t)0x0500U);
+    assert(ips[1] == (uintptr_t)0x1001U);
+    assert(ips[2] == (uintptr_t)0x2002U);
+    assert(ips[3] == (uintptr_t)0x3003U);
+
+    // 2. Misaligned FP must stop immediately without dereferencing.
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[2] | 1U, sLow,
+                                          sHigh, ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+
+    // 3. Out-of-bounds FP (< stackLow, > stackHigh - 2*word, or UINTPTR_MAX)
+    //    must stop safely without reading memory.
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[15], sLow,
+                                          sHigh, ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+    n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0500U, (uintptr_t)(sLow - sizeof(uintptr_t)), sLow, sHigh,
+        ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+    n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0500U, UINTPTR_MAX - sizeof(uintptr_t) + 1U,
+        UINTPTR_MAX - 16U, UINTPTR_MAX, ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 1U && ips[0] == (uintptr_t)0x0500U);
+
+    // 4. Non-monotonic / cyclic FP (nextFp <= fp) must terminate immediately.
+    fakeStack[6] = (uintptr_t)&fakeStack[2]; // cycle back to lower address
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[2], sLow, sHigh,
+                                          ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 3U);
+    assert(ips[1] == (uintptr_t)0x1001U && ips[2] == (uintptr_t)0x2002U);
+
+    // 5. Zero return address stops walk cleanly (matches coroutine entry).
+    fakeStack[6] = (uintptr_t)&fakeStack[10];
+    fakeStack[7] = 0U;
+    n = HelixSynchronizer_WalkCrashFrames((uintptr_t)0x0500U,
+                                          (uintptr_t)&fakeStack[2], sLow, sHigh,
+                                          ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == 2U && ips[1] == (uintptr_t)0x1001U);
+
+    // 6. Deep 80-frame chain truncates cleanly at HELIX_CRASH_MAX_FRAMES (64).
+    uintptr_t deepStack[160];
+    for (size_t k = 0U; k < 80U; k++) {
+        deepStack[k * 2U] =
+            (k + 1U < 80U) ? (uintptr_t)&deepStack[(k + 1U) * 2U] : 0U;
+        deepStack[k * 2U + 1U] = (uintptr_t)(0x10000U + k);
+    }
+    n = HelixSynchronizer_WalkCrashFrames(
+        (uintptr_t)0x0900U, (uintptr_t)&deepStack[0], (uintptr_t)&deepStack[0],
+        (uintptr_t)&deepStack[160], ips, HELIX_CRASH_MAX_FRAMES);
+    assert(n == HELIX_CRASH_MAX_FRAMES);
+    assert(ips[0] == (uintptr_t)0x0900U);
+    assert(ips[1] == (uintptr_t)0x10000U);
+    assert(ips[HELIX_CRASH_MAX_FRAMES - 1U] ==
+           (uintptr_t)(0x10000U + (HELIX_CRASH_MAX_FRAMES - 2U)));
+
+    // 7. Live fork()-isolated fatal SIGSEGV subprocess checks that
+    //    helixSignalFatal prints both header (`image_base=0x`) and raw-IP
+    //    `ScalaNative: crash stack (` lines to stderr without deadlocking.
+    bool subprocessChecked = false;
+#ifdef HELIX_T86_RUN_SIGSEGV_SUBPROCESS
+    quiesceBgGcBegin();
+    int pipeFds[2];
+    assert(pipe(pipeFds) == 0);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(pipeFds[0]);
+        (void)dup2(pipeFds[1], STDERR_FILENO);
+        close(pipeFds[1]);
+        void *faultPage =
+            mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (faultPage == MAP_FAILED) {
+            _exit(2);
+        }
+        t86_crashCaller((volatile int *)faultPage);
+        _exit(0);
+    }
+    close(pipeFds[1]);
+    char errBuf[4096];
+    size_t errLen = 0U;
+    while (errLen + 1U < sizeof(errBuf)) {
+        ssize_t r =
+            read(pipeFds[0], errBuf + errLen, sizeof(errBuf) - 1U - errLen);
+        if (r <= 0) {
+            break;
+        }
+        errLen += (size_t)r;
+    }
+    close(pipeFds[0]);
+    errBuf[errLen] = '\0';
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    assert(strstr(errBuf, "ScalaNative: fatal signal=11") != NULL);
+    assert(strstr(errBuf, "image_base=0x") != NULL);
+    assert(strstr(errBuf, "ScalaNative: crash stack (") != NULL);
+    assert(strstr(errBuf, "  #0 0x") != NULL);
+    subprocessChecked = true;
+#endif
+    printf("  [Test 86] PASS (WalkCrashFrames valid/misaligned/OOB/cycle/"
+           "zero-ret/cap64 OK, live SIGSEGV subprocess=%s)\n",
+           subprocessChecked ? "OK" : "skipped-sanitizer");
+#else
+    printf("  [Test 86] PASS (POSIX-only crash walker skipped on Win32)\n");
+#endif
+}

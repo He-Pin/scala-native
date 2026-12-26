@@ -413,6 +413,12 @@ bool HelixHeap_HasDecayableFreeRegions(HelixHeap *heap) {
 #endif
 
     mutex_lock(&heap->regionLock);
+    hotCount =
+        atomic_load_explicit(&heap->hotFreeMag.count, memory_order_relaxed);
+    if (hotCount > warmFloor) {
+        mutex_unlock(&heap->regionLock);
+        return true;
+    }
     uint32_t committed =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     uint32_t wordLimit = (committed + 63U) >> 6;
@@ -561,6 +567,8 @@ uint64_t HelixHeap_NextDecayDelayNs(HelixHeap *heap, uint64_t nowNs) {
     uint32_t hotTotalCount = 0U;
     (void)helixComputeWarmCutoffIdLocked(heap, committed, warmFloor,
                                          &hotTotalCount);
+    hotTotalCount +=
+        atomic_load_explicit(&heap->hotFreeMag.count, memory_order_relaxed);
     if (heap->decayWheel.nodes != NULL &&
         heap->decayWheel.scheduledCount > 0U && hotTotalCount > warmFloor &&
         avail > minSafeFree) {
@@ -621,6 +629,7 @@ void HelixHeap_DecayFreeRegionsMode(HelixHeap *heap, bool aggressive) {
             mutex_unlock(&heap->regionLock);
             break;
         }
+        HelixHeap_DrainHotFreeMagLocked(heap);
         uint32_t baseReserve = HelixHeap_MinFreeReserveRegions(heap);
         uint32_t effMinFree = HelixHeap_EffectiveMutatorMinFree(heap);
         uint32_t minSafeFree =
@@ -936,6 +945,10 @@ uint32_t HelixHeap_TryShrinkTail(HelixHeap *heap) {
         mutex_unlock(&heap->regionLock);
         return 0U;
     }
+    // Drain staged lock-free magazine slots back into `freeHotBitmap` and
+    // quiesce any in-flight poppers BEFORE scanning tail FREE regions or
+    // unlinking `[newCommitted, oldCommitted)` from the free bitmaps.
+    HelixHeap_DrainHotFreeMagLocked(heap);
     uint32_t newCommitted = oldCommitted;
     while (newCommitted > target) {
         HelixRegion *r = &heap->regions[newCommitted - 1U];

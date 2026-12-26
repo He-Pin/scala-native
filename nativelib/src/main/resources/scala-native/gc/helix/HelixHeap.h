@@ -111,7 +111,8 @@ typedef enum HelixWorkerTask {
     HELIX_TASK_STW_SCRUB_PINNED = 18,
     HELIX_TASK_OLD_PRECLEAR_METADATA = 19,
     HELIX_TASK_STW_PRUNE_SPECIALS = 20,
-    HELIX_TASK_COUNT = 21
+    HELIX_TASK_STW_FINAL_MARK_REGIONS = 21,
+    HELIX_TASK_COUNT = 22
 } HelixWorkerTask;
 
 // Concurrent WeakReference processing bitmask flags.
@@ -198,12 +199,44 @@ typedef struct HelixActiveRegionPool {
     _Atomic(uint32_t) stripeCount;
     _Atomic(uint32_t) contentionCounter;
     uint32_t poolClass;
+    // Per-stripe 1-bit try-lock mask serializing concurrent lock-free refills
+    // of the exact same `(pool, stripeIdx)` without contending on global
+    // `heap->regionLock` (disjoint stripes & pools install in full parallel).
+    _Atomic(uint32_t) stripeRefillMask;
 } HelixActiveRegionPool;
 
 _Static_assert(
     (sizeof(HelixActiveRegionPool) % HELIX_CACHE_LINE_SIZE) == 0U,
     "HelixActiveRegionPool must be cache-line padded to isolate mutator "
     "Eden refills from GC Survivor/Old PLAB refills");
+
+// Bounded lock-free hot DIRTY free-region magazine (`HELIX_HOT_FREE_MAG_CAP`
+// = 16): batch-refilled up to 8 regions per `regionLock` acquisition on large
+// multi-core heaps (`committed >= 64`, `quarantineCap == 0`, `!NO_MMU`) so
+// 16-64 core TLAB/PLAB refills avoid global `regionLock` serialization.
+// Regions in `slots[]` remain `HELIX_REGION_FREE` & `HELIX_REGION_DECAY_DIRTY`
+// with bits cleared from `freeHotBitmap` and `freeRegionCount` unchanged until
+// claimed. `activePoppers` / `draining` form a strict C11 `seq_cst` Dekker
+// quiescence barrier so `HelixHeap_DrainHotFreeMagLocked` observes zero
+// in-flight pops before contiguous search, decay, Full-STW, or shutdown.
+#define HELIX_HOT_FREE_MAG_CAP 16U
+#define HELIX_HOT_FREE_MAG_REFILL_BATCH 8U
+_Static_assert((HELIX_HOT_FREE_MAG_CAP & (HELIX_HOT_FREE_MAG_CAP - 1U)) == 0U,
+               "HELIX_HOT_FREE_MAG_CAP must be a power of two");
+
+typedef struct HelixHotFreeMag {
+    _Alignas(
+        HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) slots[HELIX_HOT_FREE_MAG_CAP];
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) count;
+    _Atomic(uint32_t) draining;
+    _Atomic(uint32_t) activePoppers;
+    atomic_uint_fast64_t popHits;
+    atomic_uint_fast64_t refillBatches;
+} HelixHotFreeMag;
+
+_Static_assert(
+    (sizeof(HelixHotFreeMag) % HELIX_CACHE_LINE_SIZE) == 0U,
+    "HelixHotFreeMag must be cache-line padded to prevent false sharing");
 
 // Multi-slot best-fit cache for 4x Logical Medium Super-Regions (`[h..h+3]`,
 // all `HELIX_REGION_OLD`, pre-zeroed under RECLAIMING shield before
@@ -345,20 +378,11 @@ typedef struct HelixHeap {
     // -------------------------------------------------------------------------
     // Cache-line isolated region pool, free list & emergency OOM reserve
     // -------------------------------------------------------------------------
+    // Read-mostly committed geometry & Fast-Gear summary bitmap pointers
+    // (kept strictly isolated from `regionLock` so lock acquisitions never
+    // invalidate Fast-Gear bitmap readers or `HelixHeap_CommittedRegions`).
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(size_t) heapCommittedBytes;
     _Atomic(uint32_t) committedRegions;
-    // Highest committedRegions ever reached (protected by regionLock) so
-    // re-growing tail-shrunk regions preserves their dirtyLimit & decayState.
-    uint32_t highWaterCommitted;
-    mutex_t regionLock;
-    // Lowest-address first-fit flat bitmaps over [0..maxRegions) (protected by
-    // regionLock; jemalloc fb.h + pac.c dirty->muzzy/clean priority):
-    // - freeHotBitmap:  FREE regions in HELIX_REGION_DECAY_DIRTY (allocated
-    //                   first by lowest region ID for TLB/cache warmth).
-    // - freeColdBitmap: FREE regions in MUZZY/CLEAN (allocated once hot is
-    //                   empty, keeping high-address tails clear for shrink).
-    uint64_t *freeHotBitmap;
-    uint64_t *freeColdBitmap;
     // Compact 1-bit-per-region Fast Gear bitmaps over [0..maxRegions)
     // (256 B @ 16 GiB, 2 KiB @ 128 GiB; zero mutator write-barrier tax):
     // - scannableRegionBitmap: 1 for YOUNG, SURVIVOR, non-leaf OLD, HUMONGOUS;
@@ -367,15 +391,34 @@ typedef struct HelixHeap {
     _Atomic(uint64_t) *scannableRegionBitmap;
     _Atomic(uint64_t) *youngRegionBitmap;
     uint32_t freeBitmapWords;
-    // Cache-line isolated hot region counters (prevent false sharing between
-    // read-mostly bitmap pointers, mutator Young refill/free bursts, and
-    // Old/Humongous/emergency updates).
+
+    // Region-pool lock & lock-owned free bitmaps (isolated on their own cache
+    // line from read-mostly pointers above and atomic counters below).
+    _Alignas(HELIX_CACHE_LINE_SIZE) mutex_t regionLock;
+    // Highest committedRegions ever reached (protected by regionLock) so
+    // re-growing tail-shrunk regions preserves their dirtyLimit & decayState.
+    uint32_t highWaterCommitted;
+    // Lowest-address first-fit flat bitmaps over [0..maxRegions) (protected by
+    // regionLock; jemalloc fb.h + pac.c dirty->muzzy/clean priority):
+    // - freeHotBitmap:  FREE regions in HELIX_REGION_DECAY_DIRTY (allocated
+    //                   first by lowest region ID for TLB/cache warmth).
+    // - freeColdBitmap: FREE regions in MUZZY/CLEAN (allocated once hot is
+    //                   empty, keeping high-address tails clear for shrink).
+    uint64_t *freeHotBitmap;
+    uint64_t *freeColdBitmap;
+
+    // Cache-line isolated hot region counters (prevent false sharing across
+    // 16-64 cores between lock-free hot magazine pops, mutator Young refills,
+    // Old evacuation copy refills, and trigger checks).
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) freeRegionCount;
-    _Atomic(uint32_t) youngRegionCount;
+    _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) youngRegionCount;
     _Alignas(HELIX_CACHE_LINE_SIZE) _Atomic(uint32_t) oldRegionCount;
     _Atomic(uint32_t) humongousRegionCount;
     _Atomic(uint32_t) emergencyRegionId;
     atomic_bool emergencyClaimed;
+    // Lock-free hot DIRTY free-region magazine eliminating global `regionLock`
+    // serialization on 16-64 core TLAB/PLAB region refills.
+    HelixHotFreeMag hotFreeMag;
     // Shared active Young region pool for mutator TLAB slice packing so N
     // threads pack densely via lock-free 512B-aligned CAS refills on 1 stripe
     // (small heaps) or auto-fission to 2..4 stripes under multi-core CAS
@@ -441,7 +484,9 @@ typedef struct HelixHeap {
     // Cache-line isolated active GC phase & concurrency controls
     // -------------------------------------------------------------------------
     _Alignas(HELIX_CACHE_LINE_SIZE) mutex_t gcCycleLock;
-    atomic_int phase;
+    // Read-mostly GC phase & preemption flags (isolated from `gcCycleLock` and
+    // cycle telemetry counters below).
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_int phase;
     atomic_bool youngGcActive;
     atomic_bool oldGcActive;
     atomic_bool oldMarkingActive;
@@ -468,7 +513,9 @@ typedef struct HelixHeap {
     atomic_bool taskSlicePreempted;
     atomic_bool chasingMode;
     atomic_int currentOldGroup;
-    atomic_uint_fast64_t youngGcCount;
+    // Cycle counters & delta/decay telemetry (isolated from hot phase/preempt
+    // flags above).
+    _Alignas(HELIX_CACHE_LINE_SIZE) atomic_uint_fast64_t youngGcCount;
     atomic_uint_fast64_t oldGcCount;
     atomic_uint_fast64_t fullGcCount;
     // Consecutive `csetCount == 0` Young GC skips (prevents spin storms when
@@ -1032,6 +1079,28 @@ static inline uint32_t HelixHeap_CommittedRegions(const HelixHeap *heap) {
     return atomic_load_explicit(&heap->committedRegions, memory_order_acquire);
 }
 
+static inline void HelixHotFreeMag_Init(HelixHotFreeMag *mag) {
+    for (uint32_t i = 0U; i < HELIX_HOT_FREE_MAG_CAP; i++) {
+        atomic_init(&mag->slots[i], UINT32_MAX);
+    }
+    atomic_init(&mag->count, 0U);
+    atomic_init(&mag->draining, 0U);
+    atomic_init(&mag->activePoppers, 0U);
+    atomic_init(&mag->popHits, 0ULL);
+    atomic_init(&mag->refillBatches, 0ULL);
+}
+
+static inline void HelixHotFreeMag_ResetAfterFork(HelixHotFreeMag *mag) {
+    for (uint32_t i = 0U; i < HELIX_HOT_FREE_MAG_CAP; i++) {
+        atomic_store_explicit(&mag->slots[i], UINT32_MAX, memory_order_relaxed);
+    }
+    atomic_store_explicit(&mag->count, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mag->draining, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mag->activePoppers, 0U, memory_order_relaxed);
+    atomic_store_explicit(&mag->popHits, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&mag->refillBatches, 0ULL, memory_order_relaxed);
+}
+
 static inline void HelixActivePool_Init(HelixActiveRegionPool *pool) {
     for (uint32_t i = 0; i < HELIX_ACTIVE_REGION_STRIPES; i++) {
         atomic_init(&pool->slots[i], UINT32_MAX);
@@ -1039,6 +1108,7 @@ static inline void HelixActivePool_Init(HelixActiveRegionPool *pool) {
     atomic_init(&pool->stripeCount, 1U);
     atomic_init(&pool->contentionCounter, 0U);
     pool->poolClass = HELIX_POOL_CLASS_MUTATOR_YOUNG;
+    atomic_init(&pool->stripeRefillMask, 0U);
 }
 
 static inline void HelixActivePool_InitCopy(HelixActiveRegionPool *pool) {
@@ -1067,6 +1137,7 @@ static inline void HelixActivePool_ResetAll(HelixActiveRegionPool *pool) {
     HelixActivePool_ResetSlots(pool);
     atomic_store_explicit(&pool->stripeCount, 1U, memory_order_release);
     atomic_store_explicit(&pool->contentionCounter, 0U, memory_order_relaxed);
+    atomic_store_explicit(&pool->stripeRefillMask, 0U, memory_order_release);
 }
 
 static inline void HelixActivePool_ClearRegion(HelixActiveRegionPool *pool,
@@ -1750,6 +1821,9 @@ void HelixHeap_DeferFreeRegionSTW(HelixHeap *heap, uint32_t regionId);
 void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
                                       const uint32_t *regionIds, uint32_t count,
                                       bool clearOldTables);
+void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
+                                    uint32_t count);
+void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap);
 void HelixHeap_ClearRegionMetadata(HelixHeap *heap, uint32_t regionId,
                                    bool clearOldTables);
 void HelixHeap_DrainQueuedReclaim(HelixHeap *heap, bool clearOldTables);

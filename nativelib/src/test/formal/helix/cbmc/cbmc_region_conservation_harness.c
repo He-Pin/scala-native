@@ -46,6 +46,7 @@ enum {
     CBMC_MAX_REGIONS = 5U,
     CBMC_MIN_COMMITTED = 3U,
     CBMC_QUARANTINE_CAP = 2U,
+    CBMC_HOT_MAG_CAP = 2U,
     CBMC_STEPS = 1U,
     CBMC_REGION_SHIFT = 18U,
     CBMC_REC_NONE = 0U,
@@ -59,6 +60,9 @@ enum {
 typedef struct CbmcRegionMachine {
     HelixRegion regions[CBMC_MAX_REGIONS];
     uint8_t recOwner[CBMC_MAX_REGIONS];
+    uint8_t inHotMag[CBMC_MAX_REGIONS];
+    uint32_t hotMagSlots[CBMC_HOT_MAG_CAP];
+    uint32_t hotMagCount;
     uint32_t *quarantineRing;
     uint32_t quarantineHead;
     uint32_t quarantineCount;
@@ -77,9 +81,10 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
            m->committed <= CBMC_MAX_REGIONS);
     assert(m->quarantineCount <= CBMC_QUARANTINE_CAP);
     assert(m->quarantineHead < CBMC_QUARANTINE_CAP);
+    assert(m->hotMagCount <= CBMC_HOT_MAG_CAP);
 
-    uint32_t nFree = 0U, nYoung = 0U, nOld = 0U, nHum = 0U, nRes = 0U,
-             nRec = 0U;
+    uint32_t nFree = 0U, nFreeMag = 0U, nYoung = 0U, nOld = 0U, nHum = 0U,
+             nRes = 0U, nRec = 0U;
     uint32_t nDef = 0U, nTrans = 0U, nQuar = 0U;
 
     for (uint32_t i = 0U; i < CBMC_MAX_REGIONS; i++) {
@@ -89,11 +94,15 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
         if (i >= m->committed) {
             assert(st == HELIX_REGION_FREE);
             assert(m->recOwner[i] == CBMC_REC_NONE);
+            assert(m->inHotMag[i] == 0U);
             continue;
         }
         switch (st) {
         case HELIX_REGION_FREE:
             nFree++;
+            if (m->inHotMag[i] != 0U) {
+                nFreeMag++;
+            }
             assert(m->recOwner[i] == CBMC_REC_NONE);
             assert(atomic_load_explicit(&m->regions[i].top,
                                         memory_order_relaxed) == base);
@@ -110,22 +119,27 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
         case HELIX_REGION_YOUNG_SURVIVOR:
             nYoung++;
             assert(m->recOwner[i] == CBMC_REC_NONE);
+            assert(m->inHotMag[i] == 0U);
             break;
         case HELIX_REGION_OLD:
             nOld++;
             assert(m->recOwner[i] == CBMC_REC_NONE);
+            assert(m->inHotMag[i] == 0U);
             break;
         case HELIX_REGION_HUMONGOUS_START:
         case HELIX_REGION_HUMONGOUS_CONT:
             nHum++;
             assert(m->recOwner[i] == CBMC_REC_NONE);
+            assert(m->inHotMag[i] == 0U);
             break;
         case HELIX_REGION_RESERVED:
             nRes++;
             assert(m->recOwner[i] == CBMC_REC_NONE);
+            assert(m->inHotMag[i] == 0U);
             break;
         case HELIX_REGION_RECLAIMING:
             nRec++;
+            assert(m->inHotMag[i] == 0U);
             assert(m->recOwner[i] == CBMC_REC_DEFERRED ||
                    m->recOwner[i] == CBMC_REC_TRANSIENT ||
                    m->recOwner[i] == CBMC_REC_QUARANTINE);
@@ -143,8 +157,9 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
         }
     }
 
-    // Exact state-count conservation + RECLAIMING sub-accounting.
+    // Exact state-count conservation + RECLAIMING & hotFreeMag sub-accounting.
     assert(nFree == m->freeCount);
+    assert(nFreeMag == m->hotMagCount);
     assert(nYoung == m->youngCount);
     assert(nOld == m->oldCount);
     assert(nHum == m->humCount);
@@ -154,6 +169,25 @@ static void checkConservationAndOrphans(const CbmcRegionMachine *m) {
     assert(nTrans == m->transientCount);
     assert(nQuar == m->quarantineCount);
     assert(nRec == m->deferredCount + m->transientCount + m->quarantineCount);
+
+    // Every occupied hotFreeMag slot must reference a distinct FREE region
+    // marked `inHotMag == 1` and strictly `< committed`.
+    uint32_t magSlotsSeen = 0U;
+    for (uint32_t s = 0U; s < CBMC_HOT_MAG_CAP; s++) {
+        uint32_t rid = m->hotMagSlots[s];
+        if (rid == UINT32_MAX) {
+            continue;
+        }
+        assert(rid < m->committed);
+        assert(atomic_load_explicit(&m->regions[rid].state,
+                                    memory_order_relaxed) == HELIX_REGION_FREE);
+        assert(m->inHotMag[rid] == 1U);
+        for (uint32_t s2 = s + 1U; s2 < CBMC_HOT_MAG_CAP; s2++) {
+            assert(m->hotMagSlots[s2] != rid);
+        }
+        magSlotsSeen++;
+    }
+    assert(magSlotsSeen == m->hotMagCount);
 
     // Every quarantine ring entry must reference a distinct RECLAIMING region
     // owned by QUARANTINE.
@@ -186,7 +220,19 @@ static void resetToFreeLocked(CbmcRegionMachine *m, uint32_t rid) {
     atomic_store_explicit(&m->regions[rid].state, HELIX_REGION_FREE,
                           memory_order_relaxed);
     m->recOwner[rid] = CBMC_REC_NONE;
+    m->inHotMag[rid] = 0U;
     m->freeCount++;
+}
+
+static void drainHotMagLocked(CbmcRegionMachine *m) {
+    for (uint32_t s = 0U; s < CBMC_HOT_MAG_CAP; s++) {
+        uint32_t rid = m->hotMagSlots[s];
+        if (rid != UINT32_MAX) {
+            m->hotMagSlots[s] = UINT32_MAX;
+            m->inHotMag[rid] = 0U;
+        }
+    }
+    m->hotMagCount = 0U;
 }
 
 int main(void) {
@@ -207,6 +253,10 @@ int main(void) {
     for (uint32_t q = 0U; q < CBMC_QUARANTINE_CAP; q++) {
         m.quarantineRing[q] = 0U;
     }
+    for (uint32_t s = 0U; s < CBMC_HOT_MAG_CAP; s++) {
+        m.hotMagSlots[s] = UINT32_MAX;
+    }
+    m.hotMagCount = 0U;
 
     uint32_t initComm = nondet_uint32();
 #ifdef __CPROVER__
@@ -225,9 +275,10 @@ int main(void) {
     m.transientCount = 0U;
 
     // Symbolic Base State: construct a valid heap configuration across ALL
-    // HelixRegionState values (FREE, YOUNG, SURVIVOR, OLD, HUMONGOUS 1x/2x,
-    // RESERVED, RECLAIMING deferred/transient/wrapped-FIFO-quarantine) with
-    // nondet non-zero pin/group metadata on active regions.
+    // HelixRegionState values (FREE in bitmap or hotFreeMag, YOUNG, SURVIVOR,
+    // OLD, HUMONGOUS 1x/2x, RESERVED, RECLAIMING
+    // deferred/transient/wrapped-FIFO-quarantine) with nondet non-zero
+    // pin/group metadata on active regions.
     bool nextIsHumCont = false;
     for (uint32_t i = 0U; i < CBMC_MAX_REGIONS; i++) {
         uintptr_t base = HelixRegion_Base(CBMC_HEAP_BASE, CBMC_REGION_SHIFT, i);
@@ -239,6 +290,7 @@ int main(void) {
         atomic_init(&m.regions[i].permanentPinCount, 0U);
         atomic_init(&m.regions[i].cyclePinned, 0U);
         m.recOwner[i] = CBMC_REC_NONE;
+        m.inHotMag[i] = 0U;
         if (i >= m.committed) {
             atomic_init(&m.regions[i].state, HELIX_REGION_FREE);
             continue;
@@ -265,6 +317,10 @@ int main(void) {
         if (kind == 0U) {
             atomic_init(&m.regions[i].state, HELIX_REGION_FREE);
             m.freeCount++;
+            if (m.hotMagCount < CBMC_HOT_MAG_CAP && nondet_bool()) {
+                m.hotMagSlots[m.hotMagCount++] = i;
+                m.inHotMag[i] = 1U;
+            }
         } else if (kind == 1U) {
             atomic_init(&m.regions[i].state, HELIX_REGION_YOUNG);
             atomic_store_explicit(&m.regions[i].top, base + 64U,
@@ -338,17 +394,18 @@ int main(void) {
         uint8_t op = nondet_uint8();
         uint32_t r = nondet_uint32();
 #ifdef __CPROVER__
-        __CPROVER_assume(op < 10U);
+        __CPROVER_assume(op < 13U);
         __CPROVER_assume(r < CBMC_MAX_REGIONS);
 #else
-        op = (uint8_t)(step % 10U);
+        op = (uint8_t)(step % 13U);
         r = 1U;
 #endif
         if (op == 0U && r < m.committed) {
-            // ALLOC_YOUNG
+            // ALLOC_YOUNG from freeHotBitmap/freeColdBitmap
             if (atomic_load_explicit(&m.regions[r].state,
                                      memory_order_relaxed) ==
-                HELIX_REGION_FREE) {
+                    HELIX_REGION_FREE &&
+                m.inHotMag[r] == 0U) {
                 uintptr_t base =
                     HelixRegion_Base(CBMC_HEAP_BASE, CBMC_REGION_SHIFT, r);
                 atomic_store_explicit(&m.regions[r].state, HELIX_REGION_YOUNG,
@@ -359,11 +416,16 @@ int main(void) {
                 m.youngCount++;
             }
         } else if (op == 1U && r < m.committed) {
-            // ALLOC_OLD or HUMONGOUS (1-region or 2-region START+CONT span)
+            // ALLOC_OLD or HUMONGOUS (1-region or 2-region START+CONT span;
+            // mirrors draining hotFreeMag before contiguous search).
+            bool isHum = nondet_bool();
+            if (isHum) {
+                drainHotMagLocked(&m);
+            }
             if (atomic_load_explicit(&m.regions[r].state,
                                      memory_order_relaxed) ==
-                HELIX_REGION_FREE) {
-                bool isHum = nondet_bool();
+                    HELIX_REGION_FREE &&
+                m.inHotMag[r] == 0U) {
                 uintptr_t base =
                     HelixRegion_Base(CBMC_HEAP_BASE, CBMC_REGION_SHIFT, r);
                 if (!isHum) {
@@ -380,7 +442,7 @@ int main(void) {
                                  (atomic_load_explicit(&m.regions[r + 1U].state,
                                                        memory_order_relaxed) ==
                                   HELIX_REGION_FREE) &&
-                                 nondet_bool();
+                                 m.inHotMag[r + 1U] == 0U && nondet_bool();
                     atomic_store_explicit(&m.regions[r].state,
                                           HELIX_REGION_HUMONGOUS_START,
                                           memory_order_relaxed);
@@ -492,10 +554,11 @@ int main(void) {
                 }
             }
         } else if (op == 5U && r < m.committed) {
-            // TRANSIENT decay/zeroing window: FREE <-> RECLAIMING(transient)
+            // TRANSIENT decay/zeroing window: FREE(bitmap) <->
+            // RECLAIMING(transient)
             int st =
                 atomic_load_explicit(&m.regions[r].state, memory_order_relaxed);
-            if (st == HELIX_REGION_FREE) {
+            if (st == HELIX_REGION_FREE && m.inHotMag[r] == 0U) {
                 atomic_store_explicit(&m.regions[r].state,
                                       HELIX_REGION_RECLAIMING,
                                       memory_order_relaxed);
@@ -514,12 +577,15 @@ int main(void) {
                 resetToFreeLocked(&m, nid);
             }
         } else if (op == 7U) {
-            // TRY_SHRINK_TAIL (-1 FREE tail region)
+            // TRY_SHRINK_TAIL: mirrors HelixHeap_TryShrinkTail draining
+            // hotFreeMag under regionLock before unlinking tail FREE regions.
             if (m.committed > CBMC_MIN_COMMITTED) {
+                drainHotMagLocked(&m);
                 uint32_t tid = m.committed - 1U;
                 if (atomic_load_explicit(&m.regions[tid].state,
                                          memory_order_relaxed) ==
                     HELIX_REGION_FREE) {
+                    assert(m.inHotMag[tid] == 0U);
                     m.recOwner[tid] = CBMC_REC_NONE;
                     m.freeCount--;
                     m.committed--;
@@ -535,7 +601,7 @@ int main(void) {
                 resetToFreeLocked(&m, evictId);
             }
         } else if (op == 9U && r < m.committed) {
-            // WAVE K2: ON_DEMAND_RECLAIM_STEAL:
+            // ON_DEMAND_RECLAIM_STEAL:
             // RECLAIMING(DEFERRED) -> RECLAIMING(TRANSIENT) -> YOUNG (or FREE
             // on anti-orphan peer-filled pool stripe), preserving conservation.
             if (atomic_load_explicit(&m.regions[r].state,
@@ -564,13 +630,105 @@ int main(void) {
                     m.youngCount++;
                 }
             }
+        } else if (op == 10U && r < m.committed) {
+            // HOT_MAG_STAGE: move FREE region from freeHotBitmap -> hotFreeMag
+            // (preserving `freeCount`, incrementing `hotMagCount`).
+            if (atomic_load_explicit(&m.regions[r].state,
+                                     memory_order_relaxed) ==
+                    HELIX_REGION_FREE &&
+                m.inHotMag[r] == 0U && m.hotMagCount < CBMC_HOT_MAG_CAP) {
+                uint32_t dst = (m.hotMagSlots[0] == UINT32_MAX) ? 0U : 1U;
+                if (m.hotMagSlots[dst] == UINT32_MAX) {
+                    m.hotMagSlots[dst] = r;
+                    m.inHotMag[r] = 1U;
+                    m.hotMagCount++;
+                }
+            }
+        } else if (op == 11U) {
+            // HOT_MAG_LOCKFREE_POP: claim staged region lock-free -> YOUNG/OLD
+            uint32_t slot = r & 1U;
+            uint32_t id = m.hotMagSlots[slot];
+            if (id != UINT32_MAX) {
+                m.hotMagSlots[slot] = UINT32_MAX;
+                m.inHotMag[id] = 0U;
+                m.hotMagCount--;
+                m.freeCount--;
+                uintptr_t base =
+                    HelixRegion_Base(CBMC_HEAP_BASE, CBMC_REGION_SHIFT, id);
+                if (nondet_bool()) {
+                    atomic_store_explicit(&m.regions[id].state,
+                                          HELIX_REGION_YOUNG,
+                                          memory_order_relaxed);
+                    atomic_store_explicit(&m.regions[id].top, base + 64U,
+                                          memory_order_relaxed);
+                    m.youngCount++;
+                } else {
+                    atomic_store_explicit(&m.regions[id].state,
+                                          HELIX_REGION_OLD,
+                                          memory_order_relaxed);
+                    atomic_store_explicit(&m.regions[id].top, base + 128U,
+                                          memory_order_relaxed);
+                    atomic_store_explicit(&m.regions[id].liveBytes, 128U,
+                                          memory_order_relaxed);
+                    m.oldCount++;
+                }
+            }
+        } else if (op == 12U) {
+            // HOT_MAG_DRAIN or DEFER_FREE_OLD_BATCH_STW (2-slot batched Old
+            // transition acquiring regionLock once).
+            if (nondet_bool()) {
+                drainHotMagLocked(&m);
+            } else {
+                uint32_t r2 = nondet_uint32();
+#ifdef __CPROVER__
+                __CPROVER_assume(r2 < CBMC_MAX_REGIONS);
+#else
+                r2 = 2U;
+#endif
+                uint32_t pair[2] = {r, r2};
+                uint32_t oldDec = 0U;
+                uint32_t batchAdded = 0U;
+                for (uint32_t p = 0U; p < 2U; p++) {
+                    uint32_t rid = pair[p];
+                    if (p == 1U && rid == pair[0]) {
+                        continue;
+                    }
+                    if (rid < m.committed &&
+                        atomic_load_explicit(&m.regions[rid].state,
+                                             memory_order_relaxed) ==
+                            HELIX_REGION_OLD) {
+                        uintptr_t base = HelixRegion_Base(
+                            CBMC_HEAP_BASE, CBMC_REGION_SHIFT, rid);
+                        atomic_store_explicit(&m.regions[rid].top, base,
+                                              memory_order_relaxed);
+                        atomic_store_explicit(&m.regions[rid].liveBytes, 0U,
+                                              memory_order_relaxed);
+                        atomic_store_explicit(&m.regions[rid].permanentPinCount,
+                                              0U, memory_order_relaxed);
+                        atomic_store_explicit(&m.regions[rid].cyclePinned, 0U,
+                                              memory_order_relaxed);
+                        atomic_store_explicit(&m.regions[rid].groupId,
+                                              (int8_t)-1, memory_order_relaxed);
+                        m.regions[rid].humongousSpan = 0U;
+                        atomic_store_explicit(&m.regions[rid].state,
+                                              HELIX_REGION_RECLAIMING,
+                                              memory_order_relaxed);
+                        m.recOwner[rid] = CBMC_REC_DEFERRED;
+                        oldDec++;
+                        batchAdded++;
+                    }
+                }
+                m.oldCount -= oldDec;
+                m.deferredCount += batchAdded;
+            }
         }
 
         checkConservationAndOrphans(&m);
     }
 
-    // Full STW flush: drain all deferred & quarantined RECLAIMING regions and
-    // verify zero deferred/quarantined orphans remain.
+    // Full STW flush: drain hotFreeMag + quarantine + deferred RECLAIMING
+    // regions and verify zero deferred/quarantined/staged orphans remain.
+    drainHotMagLocked(&m);
     while (m.quarantineCount > 0U) {
         uint32_t evictId = m.quarantineRing[m.quarantineHead];
         m.quarantineHead = (m.quarantineHead + 1U) % CBMC_QUARANTINE_CAP;
@@ -585,6 +743,7 @@ int main(void) {
             resetToFreeLocked(&m, i);
         }
     }
+    assert(m.hotMagCount == 0U);
     assert(m.deferredCount == 0U);
     assert(m.quarantineCount == 0U);
     checkConservationAndOrphans(&m);

@@ -80,6 +80,14 @@ bool HelixSynchronizer_IsMembarrierEnabled(void);
 #if !defined(_WIN32)
 // Exposed for signal-classification regression tests (PR #5082).
 bool HelixSynchronizer_IsAccessPermissionFault(int sig, int si_code);
+// Async-signal-safe bounded frame-pointer walker used by fatal signal
+// diagnostics (zero malloc, zero locks, overflow-safe [stackLow, stackHigh)
+// bounds, monotonic FP check, and AArch64 PAC stripping).
+#define HELIX_CRASH_MAX_FRAMES 64U
+size_t HelixSynchronizer_WalkCrashFrames(uintptr_t pc, uintptr_t fp,
+                                         uintptr_t stackLow,
+                                         uintptr_t stackHigh, uintptr_t *outIps,
+                                         size_t maxFrames);
 #endif
 
 void HelixSynchronizer_Init(void);

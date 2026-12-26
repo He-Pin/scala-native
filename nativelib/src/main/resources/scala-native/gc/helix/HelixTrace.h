@@ -14,7 +14,7 @@
 #endif
 #endif
 
-// Zero-I/O OS-level pause probes (Kotlin/Native-inspired os_signpost on macOS,
+// Zero-I/O OS-level pause probes (os_signpost on macOS,
 // compiled in isolated HelixTrace.c to keep <mach/mach.h> out of ThreadUtil.h
 // TUs; zero-overhead no-ops on Linux/Windows/32-bit).
 #if defined(__APPLE__) && defined(SCALANATIVE_GC_HELIX) &&                     \

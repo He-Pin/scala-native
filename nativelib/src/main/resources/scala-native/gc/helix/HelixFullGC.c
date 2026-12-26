@@ -545,6 +545,9 @@ static bool collectFullSTWLocked(HelixHeap *heap, bool callerIsMutator,
     HelixActivePool_ResetSlots(&heap->activeRawPtrPool);
     HelixHeap_ClearRecycledGaps(heap);
     (void)HelixVerify_FlushQuarantine(heap);
+    mutex_lock(&heap->regionLock);
+    HelixHeap_DrainHotFreeMagLocked(heap);
+    mutex_unlock(&heap->regionLock);
 
     uint32_t committed = HelixHeap_CommittedRegions(heap);
     size_t committedCards = HelixHeap_CommittedCards(heap);

@@ -256,6 +256,11 @@ static const HelixTestEntry kHelixTests[] = {
      test_db08_multishot_has_live_collector_guard},
 #endif
 #endif
+    {"embedded_caffeine",
+     "test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim",
+     test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim},
+    {"embedded_caffeine", "test_async_signal_safe_crash_stack_walker",
+     test_async_signal_safe_crash_stack_walker},
 };
 
 int main(int argc, char **argv) {

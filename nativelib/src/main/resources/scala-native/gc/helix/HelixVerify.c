@@ -271,6 +271,7 @@ void HelixVerify_SetQuarantine(HelixHeap *heap, uint32_t cap, bool protNone) {
         atomic_store_explicit(&heap->quarantineProtNone, protNone,
                               memory_order_release);
         atomic_store_explicit(&heap->quarantineCap, cap, memory_order_release);
+        HelixHeap_DrainHotFreeMagLocked(heap);
         mutex_unlock(&heap->regionLock);
     }
 }
@@ -1089,6 +1090,8 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
     uint32_t wordLimit = (committed + 63U) >> 6;
     uint32_t freeBits = 0U;
     uint32_t hotBits = 0U;
+    uint32_t hotMagIds[HELIX_HOT_FREE_MAG_CAP];
+    uint32_t hotMagOccupied = 0U;
 
     // 1a. Free-bitmap disjointness, committed-range bounds, and tail zeroing.
     for (uint32_t w = 0U; w < heap->freeBitmapWords && regErr == NULL; w++) {
@@ -1129,6 +1132,77 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
                 break;
             }
             freeBits++;
+        }
+    }
+
+    // 1a2. Lock-free hot free-region magazine (`hotFreeMag`) STW integrity:
+    //      zero in-flight poppers/drainers, every slot strictly `< committed`,
+    //      `HELIX_REGION_FREE`, `DIRTY`, disjoint from `freeHot/freeCold`,
+    //      duplicate-free, matching `hotFreeMag.count`, and empty at Full STW.
+    if (regErr == NULL) {
+        uint32_t magPoppers = atomic_load_explicit(
+            &heap->hotFreeMag.activePoppers, memory_order_acquire);
+        uint32_t magDraining = atomic_load_explicit(&heap->hotFreeMag.draining,
+                                                    memory_order_acquire);
+        uint32_t magReported =
+            atomic_load_explicit(&heap->hotFreeMag.count, memory_order_acquire);
+        if (magPoppers != 0U || magDraining != 0U) {
+            regErr = "hotFreeMag activePoppers or draining != 0 at STW";
+            regErrA = magPoppers;
+            regErrB = magDraining;
+        }
+        for (uint32_t s = 0U; s < HELIX_HOT_FREE_MAG_CAP && regErr == NULL;
+             s++) {
+            uint32_t id = atomic_load_explicit(&heap->hotFreeMag.slots[s],
+                                               memory_order_acquire);
+            if (id == UINT32_MAX) {
+                continue;
+            }
+            if (id >= committed) {
+                regErr = "hotFreeMag slot id >= committedRegions";
+                regErrA = id;
+                regErrB = committed;
+                break;
+            }
+            uint32_t w = id >> 6;
+            uint64_t bit = 1ULL << (id & 63U);
+            if (((heap->freeHotBitmap[w] | heap->freeColdBitmap[w]) & bit) !=
+                0ULL) {
+                regErr = "hotFreeMag slot also set in freeHot/freeCold bitmap";
+                regErrA = id;
+                regErrB = s;
+                break;
+            }
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &heap->regions[id].state, memory_order_relaxed);
+            if (st != HELIX_REGION_FREE ||
+                heap->regions[id].decayState != HELIX_REGION_DECAY_DIRTY) {
+                regErr = "hotFreeMag slot is not FREE+DIRTY";
+                regErrA = id;
+                regErrB = (uintptr_t)st;
+                break;
+            }
+            for (uint32_t p = 0U; p < hotMagOccupied; p++) {
+                if (hotMagIds[p] == id) {
+                    regErr = "duplicate region id in hotFreeMag";
+                    regErrA = id;
+                    regErrB = s;
+                    break;
+                }
+            }
+            if (regErr == NULL) {
+                hotMagIds[hotMagOccupied++] = id;
+            }
+        }
+        if (regErr == NULL && hotMagOccupied != magReported) {
+            regErr = "hotFreeMag.count != occupied slot count";
+            regErrA = magReported;
+            regErrB = hotMagOccupied;
+        } else if (regErr == NULL && phase == HELIX_VERIFY_FULL_STW &&
+                   hotMagOccupied != 0U) {
+            regErr = "Full STW left non-empty hotFreeMag";
+            regErrA = hotMagOccupied;
+            regErrB = 0U;
         }
     }
 
@@ -1185,7 +1259,14 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
         uint64_t bit = 1ULL << (rId & 63U);
         bool inHot = (heap->freeHotBitmap[w] & bit) != 0ULL;
         bool inCold = (heap->freeColdBitmap[w] & bit) != 0ULL;
-        bool inFreeBm = inHot || inCold;
+        bool inHotMag = false;
+        for (uint32_t m = 0U; m < hotMagOccupied; m++) {
+            if (hotMagIds[m] == rId) {
+                inHotMag = true;
+                break;
+            }
+        }
+        bool inFreeBm = inHot || inCold || inHotMag;
         bool inScanBm = (atomic_load_explicit(&heap->scannableRegionBitmap[w],
                                               memory_order_relaxed) &
                          bit) != 0ULL;
@@ -1383,10 +1464,13 @@ bool HelixVerify_CheckSTWEx(HelixHeap *heap, HelixVerifyPhase phase,
             regErr = "region state partition sum != committedRegions";
             regErrA = totalStates;
             regErrB = committed;
-        } else if (freeBits != freeCnt || cntFree != freeCnt) {
-            regErr = "freeRegionCount != popcount(freeHot|freeCold)/cntFree";
+        } else if ((freeBits + hotMagOccupied) != freeCnt ||
+                   cntFree != freeCnt) {
+            regErr = "freeRegionCount != "
+                     "(popcount(freeHot|freeCold)+hotMag)/cntFree";
             regErrA = freeCnt;
-            regErrB = (cntFree != freeCnt) ? cntFree : freeBits;
+            regErrB =
+                (cntFree != freeCnt) ? cntFree : (freeBits + hotMagOccupied);
         } else if (cntYoung != youngCnt) {
             regErr = "youngRegionCount != scanned YOUNG+SURVIVOR count";
             regErrA = youngCnt;
