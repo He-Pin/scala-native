@@ -213,6 +213,9 @@ static const HelixTestEntry kHelixTests[] = {
     {"embedded_caffeine",
      "test_live_bytes_cache_lsd_grouping_and_parallel_special_prune",
      test_live_bytes_cache_lsd_grouping_and_parallel_special_prune},
+    {"embedded_caffeine",
+     "test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim",
+     test_hot_free_magazine_parallel_final_mark_and_old_batch_reclaim},
 };
 
 int main(int argc, char **argv) {

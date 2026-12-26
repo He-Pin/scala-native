@@ -724,14 +724,13 @@ static void reinitShrunkRegionDescriptor(HelixHeap *heap, uint32_t i) {
 }
 
 // =============================================================================
-// Lowest-Address First-Fit Flat Free-Region Bitmaps (protected by regionLock)
+// Lowest-Address First-Fit Flat Free-Region Bitmaps & Lock-Free Hot Magazine
 // =============================================================================
 
-static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
-                                                 uint32_t committed) {
+static inline uint32_t freeHotBitmapPopLowestLocked(HelixHeap *heap,
+                                                    uint32_t committed) {
     uint32_t wordLimit = (committed + 63U) >> 6;
-    // 1. Prefer hot physical pages (DIRTY) at lowest address first.
-    for (uint32_t w = 0; w < wordLimit; w++) {
+    for (uint32_t w = 0U; w < wordLimit; w++) {
         uint64_t bits = heap->freeHotBitmap[w];
         if (bits != 0ULL) {
             uint32_t id = (w << 6) + (uint32_t)__builtin_ctzll(bits);
@@ -744,7 +743,62 @@ static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
             }
         }
     }
+    return UINT32_MAX;
+}
+
+// Quiesce all in-flight lock-free `hotFreeMag` poppers via the strict C11
+// `seq_cst` Dekker handshake (`draining++` -> wait `activePoppers == 0`),
+// return every staged `DIRTY` free region back to `freeHotBitmap` (re-arming
+// `decayWheel`), and restore `draining--`. Caller MUST hold `heap->regionLock`.
+void HelixHeap_DrainHotFreeMagLocked(HelixHeap *heap) {
+    HelixHotFreeMag *mag = &heap->hotFreeMag;
+    atomic_fetch_add_explicit(&mag->draining, 1U, memory_order_seq_cst);
+    uint32_t spins = 0U;
+    while (atomic_load_explicit(&mag->activePoppers, memory_order_seq_cst) !=
+           0U) {
+        if (spins < 64U) {
+            Helix_CpuPause();
+        } else {
+            Helix_MicroYield();
+        }
+        spins++;
+    }
+    if (atomic_load_explicit(&mag->count, memory_order_acquire) > 0U) {
+        for (uint32_t i = 0U; i < HELIX_HOT_FREE_MAG_CAP; i++) {
+            uint32_t id = atomic_exchange_explicit(&mag->slots[i], UINT32_MAX,
+                                                   memory_order_acq_rel);
+            if (id != UINT32_MAX) {
+                helixFreeBitmapAddLocked(heap, id);
+            }
+        }
+        atomic_store_explicit(&mag->count, 0U, memory_order_release);
+    }
+    atomic_fetch_sub_explicit(&mag->draining, 1U, memory_order_release);
+}
+
+static inline uint32_t freeBitmapPopLowestLocked(HelixHeap *heap,
+                                                 uint32_t committed) {
+    // 1. Prefer hot physical pages (DIRTY) at lowest address first.
+    uint32_t hotId = freeHotBitmapPopLowestLocked(heap, committed);
+    if (hotId != UINT32_MAX) {
+        return hotId;
+    }
+    // 1b. If freeHotBitmap is empty while hot DIRTY regions are staged in
+    //     `hotFreeMag` (or a popper is in-flight), drain the magazine so hot
+    //     DIRTY pages are still preferred over cold MUZZY/CLEAN tail pages and
+    //     freeBitmapPopLowest never misses returned magazine tickets.
+    if (atomic_load_explicit(&heap->hotFreeMag.count, memory_order_acquire) >
+            0U ||
+        atomic_load_explicit(&heap->hotFreeMag.activePoppers,
+                             memory_order_acquire) > 0U) {
+        HelixHeap_DrainHotFreeMagLocked(heap);
+        hotId = freeHotBitmapPopLowestLocked(heap, committed);
+        if (hotId != UINT32_MAX) {
+            return hotId;
+        }
+    }
     // 2. Fall back to cold (MUZZY / CLEAN) pages at lowest address first.
+    uint32_t wordLimit = (committed + 63U) >> 6;
     for (uint32_t w = 0; w < wordLimit; w++) {
         uint64_t bits = heap->freeColdBitmap[w];
         if (bits != 0ULL) {
@@ -1405,6 +1459,7 @@ void HelixHeap_Init(HelixHeap *heap, size_t minHeapSize, size_t maxHeapSize) {
     // installs a valid reserve region, maintaining the invariant
     // `(!emergencyClaimed) => (emergencyRegionId != UINT32_MAX)`.
     atomic_init(&heap->emergencyClaimed, true);
+    HelixHotFreeMag_Init(&heap->hotFreeMag);
     HelixActivePool_Init(&heap->activeYoungPool);
     HelixActivePool_InitCopy(&heap->activeOldCopyPool);
     HelixActivePool_InitCopy(&heap->activeOldLeafCopyPool);
@@ -1698,9 +1753,13 @@ void HelixHeap_Shutdown(HelixHeap *heap) {
         Helix_MicroYield();
     }
 
-    // Release quarantined regions (restoring PROT_READ|PROT_WRITE) before
-    // freeing region bitmaps or unmapping heap storage.
+    // Release quarantined regions (restoring PROT_READ|PROT_WRITE) and drain
+    // the lock-free hot free-region magazine before freeing region bitmaps or
+    // unmapping heap storage.
     (void)HelixVerify_FlushQuarantine(heap);
+    mutex_lock(&heap->regionLock);
+    HelixHeap_DrainHotFreeMagLocked(heap);
+    mutex_unlock(&heap->regionLock);
     HelixMemoryControl_Shutdown(heap);
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
@@ -2216,7 +2275,9 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
                           memory_order_relaxed);
 #endif
 
-    // Reset shared allocation region pools before resuming child mutators.
+    // Reset shared allocation region pools and lock-free hot magazine before
+    // resuming child mutators (parent threads vanished at fork()).
+    HelixHotFreeMag_ResetAfterFork(&heap->hotFreeMag);
     HelixActivePool_ResetAll(&heap->activeYoungPool);
     HelixActivePool_ResetAll(&heap->activeOldCopyPool);
     HelixActivePool_ResetAll(&heap->activeOldLeafCopyPool);
@@ -2264,6 +2325,10 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
     if (hadActiveGc || hadAnyCSet) {
         HelixCollector_RecoverAfterForkChild(heap, hadActiveGc, hadAnyCSet);
     }
+    uint32_t exactFree = 0U;
+    uint32_t exactYoung = 0U;
+    uint32_t exactOld = 0U;
+    uint32_t exactHum = 0U;
     for (uint32_t i = 0; i < committed; i++) {
         HelixRegion *r = &heap->regions[i];
         if (heap->csetTable != NULL &&
@@ -2299,16 +2364,36 @@ void HelixHeap_AfterForkChild(HelixHeap *heap) {
             r->humongousSpan = 1U;
             atomic_store_explicit(&r->state, HELIX_REGION_FREE,
                                   memory_order_release);
-            helixFreeBitmapAddLocked(heap, i);
-            atomic_fetch_add_explicit(&heap->freeRegionCount, 1,
-                                      memory_order_release);
         }
         HelixRegionState postSt = (HelixRegionState)atomic_load_explicit(
             &r->state, memory_order_relaxed);
         uint32_t postFlags =
             atomic_load_explicit(&r->regionFlags, memory_order_relaxed);
+        if (postSt == HELIX_REGION_FREE) {
+            // Re-add unconditionally so any FREE region previously staged in
+            // `hotFreeMag` or orphaned mid-pop by a vanished parent thread is
+            // restored cleanly to `freeHotBitmap`/`freeColdBitmap`.
+            helixFreeBitmapAddLocked(heap, i);
+            exactFree++;
+        } else if (postSt == HELIX_REGION_YOUNG ||
+                   postSt == HELIX_REGION_YOUNG_SURVIVOR) {
+            exactYoung++;
+        } else if (postSt == HELIX_REGION_OLD) {
+            exactOld++;
+        } else if (postSt == HELIX_REGION_HUMONGOUS_START ||
+                   postSt == HELIX_REGION_HUMONGOUS_CONT) {
+            exactHum++;
+        }
         helixUpdateRegionBitmaps(heap, i, postSt, postFlags);
     }
+    atomic_store_explicit(&heap->freeRegionCount, exactFree,
+                          memory_order_release);
+    atomic_store_explicit(&heap->youngRegionCount, exactYoung,
+                          memory_order_release);
+    atomic_store_explicit(&heap->oldRegionCount, exactOld,
+                          memory_order_release);
+    atomic_store_explicit(&heap->humongousRegionCount, exactHum,
+                          memory_order_release);
     heap->reclaimingDeferredCount = 0U;
     heap->reclaimingTransientCount = 0U;
     heap->reclaimYoungHead = HELIX_RECLAIM_LIST_END;
@@ -2596,15 +2681,329 @@ static inline uint32_t helixReclaimQueuePopAnyOneLocked(HelixHeap *heap,
     return rId;
 }
 
+#ifndef SCALANATIVE_GC_HELIX_NO_MMU
+static inline bool helixHotFreeMagEligible(const HelixHeap *heap,
+                                           uint32_t committed) {
+    return committed >= 64U &&
+           atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) ==
+               0U &&
+           atomic_load_explicit(&heap->phase, memory_order_acquire) !=
+               HELIX_PHASE_FULL_STW;
+}
+#endif
+
+static void helixHotFreeMagRefillLocked(HelixHeap *heap, uint32_t committed) {
+#ifdef SCALANATIVE_GC_HELIX_NO_MMU
+    (void)heap;
+    (void)committed;
+    return;
+#else
+    if (!helixHotFreeMagEligible(heap, committed)) {
+        return;
+    }
+    HelixHotFreeMag *mag = &heap->hotFreeMag;
+    if (atomic_load_explicit(&mag->draining, memory_order_acquire) != 0U) {
+        return;
+    }
+    uint32_t curMag = atomic_load_explicit(&mag->count, memory_order_acquire);
+    if (curMag >= (HELIX_HOT_FREE_MAG_CAP / 2U)) {
+        return;
+    }
+    uint32_t remFree =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    uint32_t effMin = HelixHeap_EffectiveMutatorMinFree(heap);
+    if (remFree <= effMin + HELIX_HOT_FREE_MAG_REFILL_BATCH) {
+        return;
+    }
+    uint32_t surplus = remFree - effMin - HELIX_HOT_FREE_MAG_REFILL_BATCH;
+    uint32_t room = HELIX_HOT_FREE_MAG_CAP - curMag;
+    uint32_t want = HELIX_HOT_FREE_MAG_REFILL_BATCH;
+    if (want > surplus) {
+        want = surplus;
+    }
+    if (want > room) {
+        want = room;
+    }
+    uint32_t staged = 0U;
+    uint32_t slotScan = 0U;
+    for (uint32_t n = 0U; n < want; n++) {
+        while (slotScan < HELIX_HOT_FREE_MAG_CAP &&
+               atomic_load_explicit(&mag->slots[slotScan],
+                                    memory_order_acquire) != UINT32_MAX) {
+            slotScan++;
+        }
+        if (slotScan >= HELIX_HOT_FREE_MAG_CAP) {
+            break;
+        }
+        uint32_t sid = freeHotBitmapPopLowestLocked(heap, committed);
+        if (sid == UINT32_MAX) {
+            break;
+        }
+        HelixFreqSketch_Increment(&heap->decayChurnSketch, sid);
+        // Publish `slots[slotScan] = sid` (release) strictly BEFORE
+        // incrementing `count` (release) so every `count` ticket acquired by a
+        // lock-free popper corresponds 1:1 to a visible occupied slot.
+        atomic_store_explicit(&mag->slots[slotScan], sid, memory_order_release);
+        atomic_fetch_add_explicit(&mag->count, 1U, memory_order_release);
+        slotScan++;
+        staged++;
+    }
+    if (staged > 0U) {
+        atomic_fetch_add_explicit(&mag->refillBatches, 1ULL,
+                                  memory_order_relaxed);
+    }
+#endif
+}
+
+static HelixRegion *
+helixTryAllocRegionFromHotMag(HelixHeap *heap, HelixActiveRegionPool *pool,
+                              uint32_t stripeIdx, HelixRegionState newState,
+                              uint8_t age, size_t minAvailBytes,
+                              HelixReserveMode reserveMode, bool useLeaf) {
+#ifdef SCALANATIVE_GC_HELIX_NO_MMU
+    (void)heap;
+    (void)pool;
+    (void)stripeIdx;
+    (void)newState;
+    (void)age;
+    (void)minAvailBytes;
+    (void)reserveMode;
+    (void)useLeaf;
+    return NULL;
+#else
+    if (newState != HELIX_REGION_YOUNG &&
+        newState != HELIX_REGION_YOUNG_SURVIVOR &&
+        newState != HELIX_REGION_OLD) {
+        return NULL;
+    }
+    if (reserveMode != HELIX_RESERVE_NONE && reserveMode != HELIX_RESERVE_GC) {
+        return NULL;
+    }
+    HelixHotFreeMag *mag = &heap->hotFreeMag;
+    if (atomic_load_explicit(&mag->count, memory_order_acquire) == 0U ||
+        atomic_load_explicit(&mag->draining, memory_order_acquire) != 0U ||
+        atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) !=
+            0U) {
+        return NULL;
+    }
+
+    uint32_t stripeBit = 0U;
+    bool holdsStripeBit = false;
+    uint32_t expectedSlot = UINT32_MAX;
+    if (pool != NULL) {
+        uint32_t curId =
+            atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+        if (helixIsRegionEligibleForPoolEx(heap, curId, newState, age,
+                                           useLeaf)) {
+            HelixRegion *existing = &heap->regions[curId];
+            uintptr_t curTop =
+                atomic_load_explicit(&existing->top, memory_order_relaxed);
+            uintptr_t curEnd =
+                HelixRegion_End(heap->heapBase, heap->regionShift, curId);
+            if (curEnd > curTop && (size_t)(curEnd - curTop) >= minAvailBytes) {
+                return existing;
+            }
+        }
+        stripeBit = (uint32_t)1U << (stripeIdx & 31U);
+        uint32_t prevMask = atomic_fetch_or_explicit(
+            &pool->stripeRefillMask, stripeBit, memory_order_acquire);
+        if ((prevMask & stripeBit) != 0U) {
+            // Peer thread is executing the ~40 ns lock-free install on this
+            // exact stripe; spin briefly and reuse without touching regionLock.
+            for (uint32_t spin = 0U; spin < 64U; spin++) {
+                if ((atomic_load_explicit(&pool->stripeRefillMask,
+                                          memory_order_acquire) &
+                     stripeBit) == 0U) {
+                    break;
+                }
+                Helix_CpuPause();
+            }
+            curId = atomic_load_explicit(&pool->slots[stripeIdx],
+                                         memory_order_acquire);
+            if (helixIsRegionEligibleForPoolEx(heap, curId, newState, age,
+                                               useLeaf)) {
+                HelixRegion *existing = &heap->regions[curId];
+                uintptr_t curTop =
+                    atomic_load_explicit(&existing->top, memory_order_relaxed);
+                uintptr_t curEnd =
+                    HelixRegion_End(heap->heapBase, heap->regionShift, curId);
+                if (curEnd > curTop &&
+                    (size_t)(curEnd - curTop) >= minAvailBytes) {
+                    return existing;
+                }
+            }
+            return NULL;
+        }
+        holdsStripeBit = true;
+        curId =
+            atomic_load_explicit(&pool->slots[stripeIdx], memory_order_acquire);
+        if (helixIsRegionEligibleForPoolEx(heap, curId, newState, age,
+                                           useLeaf)) {
+            HelixRegion *existing = &heap->regions[curId];
+            uintptr_t curTop =
+                atomic_load_explicit(&existing->top, memory_order_relaxed);
+            uintptr_t curEnd =
+                HelixRegion_End(heap->heapBase, heap->regionShift, curId);
+            if (curEnd > curTop && (size_t)(curEnd - curTop) >= minAvailBytes) {
+                atomic_fetch_and_explicit(&pool->stripeRefillMask, ~stripeBit,
+                                          memory_order_release);
+                return existing;
+            }
+        }
+        expectedSlot = curId;
+    }
+
+    // Strict C11 `seq_cst` Dekker entry: publish `activePoppers++` BEFORE
+    // checking `draining` so `HelixHeap_DrainHotFreeMagLocked` cannot overlap.
+    atomic_fetch_add_explicit(&mag->activePoppers, 1U, memory_order_seq_cst);
+    if (UNLIKELY(
+            atomic_load_explicit(&mag->draining, memory_order_seq_cst) != 0U ||
+            atomic_load_explicit(&heap->quarantineCap, memory_order_acquire) !=
+                0U)) {
+        atomic_fetch_sub_explicit(&mag->activePoppers, 1U,
+                                  memory_order_seq_cst);
+        if (holdsStripeBit) {
+            atomic_fetch_and_explicit(&pool->stripeRefillMask, ~stripeBit,
+                                      memory_order_release);
+        }
+        return NULL;
+    }
+
+    // Ticket-Before-Reserve: acquire 1 exclusive `mag->count` ticket BEFORE
+    // decrementing `freeRegionCount` so total concurrent decrements across
+    // bitmaps and magazine can never underflow `freeRegionCount`.
+    uint32_t curMag = atomic_load_explicit(&mag->count, memory_order_acquire);
+    bool gotTicket = false;
+    while (curMag > 0U) {
+        if (atomic_compare_exchange_weak_explicit(
+                &mag->count, &curMag, curMag - 1U, memory_order_acq_rel,
+                memory_order_acquire)) {
+            gotTicket = true;
+            break;
+        }
+    }
+    if (!gotTicket) {
+        atomic_fetch_sub_explicit(&mag->activePoppers, 1U,
+                                  memory_order_seq_cst);
+        if (holdsStripeBit) {
+            atomic_fetch_and_explicit(&pool->stripeRefillMask, ~stripeBit,
+                                      memory_order_release);
+        }
+        return NULL;
+    }
+
+    uint32_t minFree = (reserveMode == HELIX_RESERVE_GC)
+                           ? 0U
+                           : HelixHeap_EffectiveMutatorMinFree(heap);
+    uint32_t curFree =
+        atomic_load_explicit(&heap->freeRegionCount, memory_order_acquire);
+    bool reservedFree = false;
+    while (curFree > minFree) {
+        if (atomic_compare_exchange_weak_explicit(
+                &heap->freeRegionCount, &curFree, curFree - 1U,
+                memory_order_acq_rel, memory_order_acquire)) {
+            reservedFree = true;
+            break;
+        }
+    }
+    if (!reservedFree) {
+        atomic_fetch_add_explicit(&mag->count, 1U, memory_order_release);
+        atomic_fetch_sub_explicit(&mag->activePoppers, 1U,
+                                  memory_order_seq_cst);
+        if (holdsStripeBit) {
+            atomic_fetch_and_explicit(&pool->stripeRefillMask, ~stripeBit,
+                                      memory_order_release);
+        }
+        return NULL;
+    }
+
+    uint32_t startSlot = (uint32_t)(((uintptr_t)&startSlot >> 6) ^
+                                    ((uintptr_t)pool >> 7) ^ (stripeIdx * 7U)) &
+                         (HELIX_HOT_FREE_MAG_CAP - 1U);
+    uint32_t id = UINT32_MAX;
+    // Guaranteed bounded convergence: holding a `mag->count` ticket while
+    // `activePoppers >= 1` blocks `Drain`, and `Refill` publishes `slots[s]`
+    // before incrementing `count`, so >= 1 occupied slot always remains.
+    while (id == UINT32_MAX) {
+        for (uint32_t k = 0U; k < HELIX_HOT_FREE_MAG_CAP; k++) {
+            uint32_t idx = (startSlot + k) & (HELIX_HOT_FREE_MAG_CAP - 1U);
+            if (atomic_load_explicit(&mag->slots[idx], memory_order_acquire) !=
+                UINT32_MAX) {
+                uint32_t got = atomic_exchange_explicit(
+                    &mag->slots[idx], UINT32_MAX, memory_order_acq_rel);
+                if (got != UINT32_MAX) {
+                    id = got;
+                    break;
+                }
+            }
+        }
+    }
+
+    HelixRegion *r = &heap->regions[id];
+    uintptr_t base = HelixRegion_Base(heap->heapBase, heap->regionShift, id);
+    atomic_store_explicit(&r->top, base, memory_order_relaxed);
+    atomic_store_explicit(&r->tams, base, memory_order_release);
+    if (HelixHeap_HasOldMetadata(heap) &&
+        heap->oldPhase4YoungLimitOff != NULL) {
+        atomic_store_explicit(&heap->oldPhase4YoungLimitOff[id], 0U,
+                              memory_order_release);
+    }
+    atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+    atomic_store_explicit(&r->age, age, memory_order_relaxed);
+    atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+    r->idleCycles = 0;
+    r->humongousSpan = 1;
+    uint32_t initFlags =
+        useLeaf ? HELIX_REGION_FLAG_LEAF : HELIX_REGION_FLAG_NONE;
+    HelixRegion_ResetLifecycleFlags(r, initFlags, memory_order_release);
+    atomic_store_explicit(&r->bitmapState,
+                          (newState == HELIX_REGION_YOUNG)
+                              ? HELIX_BM_ANCHORS_ONLY
+                              : HELIX_BM_FULL,
+                          memory_order_relaxed);
+    // Conservative superset order (Inactive -> Active): set summary bitmap bits
+    // BEFORE publishing active `r->state`.
+    helixUpdateRegionBitmaps(heap, id, newState, initFlags);
+    atomic_store_explicit(&r->state, (int)newState, memory_order_release);
+    HelixHeap_AccountRegionStateChange(heap, HELIX_REGION_FREE, newState);
+    if (newState == HELIX_REGION_YOUNG) {
+        atomic_fetch_add_explicit(&heap->youngAllocatedRegions, 1,
+                                  memory_order_relaxed);
+    }
+
+    atomic_fetch_sub_explicit(&mag->activePoppers, 1U, memory_order_seq_cst);
+    if (holdsStripeBit) {
+        (void)atomic_compare_exchange_strong_explicit(
+            &pool->slots[stripeIdx], &expectedSlot, id, memory_order_acq_rel,
+            memory_order_relaxed);
+        atomic_fetch_and_explicit(&pool->stripeRefillMask, ~stripeBit,
+                                  memory_order_release);
+    }
+    atomic_fetch_add_explicit(&mag->popHits, 1ULL, memory_order_relaxed);
+    return r;
+#endif
+}
+
 HelixRegion *helix_allocRegionForPoolModeEx(
     HelixHeap *heap, HelixActiveRegionPool *pool, uint32_t stripeIdx,
     HelixRegionState newState, uint8_t age, size_t minAvailBytes,
     HelixReserveMode reserveMode, bool allowGrow, bool isLeaf) {
     bool useLeaf = (isLeaf && newState == HELIX_REGION_OLD);
+    // Lock-free hot DIRTY magazine fast path: bypasses global `regionLock`
+    // across 16-64 core TLAB/PLAB refills with per-stripe anti-orphan guard.
+    HelixRegion *fastRegion =
+        helixTryAllocRegionFromHotMag(heap, pool, stripeIdx, newState, age,
+                                      minAvailBytes, reserveMode, useLeaf);
+    if (LIKELY(fastRegion != NULL)) {
+        return fastRegion;
+    }
     bool kickOldAfterUnlock = false;
     uint32_t grownAdded = 0U;
     size_t grownNextBytes = 0U;
     bool waitedForYoung = false;
+    bool retriedHotMagRace = false;
     bool fromReclaimSteal = false;
     uint32_t id = UINT32_MAX;
 retry_alloc_region:
@@ -2832,6 +3231,14 @@ retry_alloc_region:
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     id = freeBitmapPopLowestLocked(heap, curCommitted);
     if (UNLIKELY(id == UINT32_MAX)) {
+        if (!retriedHotMagRace) {
+            retriedHotMagRace = true;
+            mutex_unlock(&heap->regionLock);
+            if (grownAdded > 0U) {
+                helixLogHeapGrewDebugSafe(grownAdded, grownNextBytes);
+            }
+            goto retry_alloc_region;
+        }
         mutex_unlock(&heap->regionLock);
         if (grownAdded > 0U) {
             helixLogHeapGrewDebugSafe(grownAdded, grownNextBytes);
@@ -2893,6 +3300,10 @@ activate_region_locked:;
     if (fromReclaimSteal) {
         atomic_fetch_sub_explicit(&heap->reclaimStealsInFlight, 1U,
                                   memory_order_release);
+    } else {
+        helixHotFreeMagRefillLocked(
+            heap, atomic_load_explicit(&heap->committedRegions,
+                                       memory_order_relaxed));
     }
 
     mutex_unlock(&heap->regionLock);
@@ -3000,6 +3411,7 @@ bool HelixHeap_HasContiguousFreeRunEx(HelixHeap *heap, uint32_t span,
         return false;
     }
     mutex_lock(&heap->regionLock);
+    HelixHeap_DrainHotFreeMagLocked(heap);
     uint32_t committed =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     uint32_t freeCount =
@@ -3039,6 +3451,7 @@ uint32_t HelixHeap_CountDisjointFreeRunsEx(HelixHeap *heap, uint32_t span,
         return 0U;
     }
     mutex_lock(&heap->regionLock);
+    HelixHeap_DrainHotFreeMagLocked(heap);
     uint32_t committed =
         atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
     uint32_t freeCount =
@@ -3199,6 +3612,7 @@ HelixRegion *helix_allocHumongousRegionsMode(HelixHeap *heap, uint32_t span,
     bool flushedQuarantine = false;
     for (int attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&heap->regionLock);
+        HelixHeap_DrainHotFreeMagLocked(heap);
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
         uint32_t freeCount =
@@ -3402,6 +3816,7 @@ helix_allocMediumSuperRegionMode(HelixHeap *heap, bool isLeaf,
     bool flushedQuarantine = false;
     for (int attempt = 0; attempt < 4; attempt++) {
         mutex_lock(&heap->regionLock);
+        HelixHeap_DrainHotFreeMagLocked(heap);
         uint32_t committed =
             atomic_load_explicit(&heap->committedRegions, memory_order_relaxed);
         uint32_t freeCount =
@@ -4002,6 +4417,108 @@ void HelixHeap_DeferFreeYoungBatchSTW(HelixHeap *heap,
     }
     atomic_store_explicit(&heap->hasRecycledRegions, true,
                           memory_order_release);
+    heap->reclaimingDeferredCount += count;
+    mutex_unlock(&heap->regionLock);
+}
+
+void HelixHeap_DeferFreeOldBatchSTW(HelixHeap *heap, const uint32_t *regionIds,
+                                    uint32_t count) {
+    if (count == 0U || regionIds == NULL) {
+        return;
+    }
+    // Clear active copy/medium/pinned/raw-ptr pool slots BEFORE acquiring
+    // `regionLock` (matching `HelixHeap_DeferFreeRegionSTW` lock ordering).
+    for (uint32_t k = 0U; k < count; k++) {
+        uint32_t regionId = regionIds[k];
+        atomic_store_explicit((_Atomic(uint8_t) *)&heap->csetTable[regionId],
+                              HELIX_CSET_NONE, memory_order_release);
+        HelixActivePool_ClearRegion(&heap->activeOldCopyPool, regionId);
+        HelixActivePool_ClearRegion(&heap->activeOldLeafCopyPool, regionId);
+        HelixActivePool_ClearRegion(&heap->activeSurvivorCopyPool, regionId);
+        HelixMediumPool_ClearRegion(&heap->activeMediumPool, regionId);
+        HelixMediumPool_ClearRegion(&heap->activeMediumLeafPool, regionId);
+        HelixHeap_ClearSurvivorAgeRegion(heap, regionId);
+        HelixActivePool_ClearRegion(&heap->activePinnedPool, regionId);
+        HelixActivePool_ClearRegion(&heap->activeRawPtrPool, regionId);
+    }
+
+    uint32_t oldDec = 0U;
+    uint32_t humDec = 0U;
+    uint32_t youngDec = 0U;
+    mutex_lock(&heap->regionLock);
+    for (uint32_t k = 0U; k < count; k++) {
+        uint32_t regionId = regionIds[k];
+        HelixRegion *r = &heap->regions[regionId];
+        uintptr_t base =
+            HelixRegion_Base(heap->heapBase, heap->regionShift, regionId);
+        HelixRegionState prevState = (HelixRegionState)atomic_load_explicit(
+            &r->state, memory_order_relaxed);
+        uintptr_t prevTop = atomic_load_explicit(&r->top, memory_order_relaxed);
+        uintptr_t regEnd = base + heap->regionSize;
+        if (prevTop > regEnd) {
+            prevTop = regEnd;
+        }
+        helixRegionRaiseDirtyLimit(r, prevTop);
+        uintptr_t curDirty =
+            atomic_load_explicit(&r->dirtyLimit, memory_order_relaxed);
+        r->decayState = (curDirty > base) ? HELIX_REGION_DECAY_DIRTY
+                                          : HELIX_REGION_DECAY_CLEAN;
+        atomic_store_explicit(&r->top, base, memory_order_relaxed);
+        atomic_store_explicit(&r->tams, base, memory_order_release);
+        if (HelixHeap_HasOldMetadata(heap) &&
+            heap->oldPhase4YoungLimitOff != NULL) {
+            atomic_store_explicit(&heap->oldPhase4YoungLimitOff[regionId], 0U,
+                                  memory_order_release);
+        }
+        atomic_store_explicit(&r->liveBytes, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->permanentPinCount, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->cyclePinned, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->age, 0, memory_order_relaxed);
+        atomic_store_explicit(&r->groupId, -1, memory_order_relaxed);
+        r->idleCycles = 0;
+        r->humongousSpan = 1;
+        HelixRegion_ClearFlag(
+            r, HELIX_REGION_FLAG_LEAF | HELIX_REGION_FLAG_LEAF_HIT |
+                   HELIX_REGION_FLAG_HAS_FORWARDED |
+                   HELIX_REGION_FLAG_SUPER_HEAD | HELIX_REGION_FLAG_SUPER_CONT |
+                   HELIX_REGION_FLAG_RAW_PTR);
+        atomic_store_explicit(&r->bitmapState, HELIX_BM_FULL,
+                              memory_order_relaxed);
+        atomic_store_explicit(&r->state, HELIX_REGION_RECLAIMING,
+                              memory_order_release);
+        helixUpdateRegionBitmaps(heap, regionId, HELIX_REGION_RECLAIMING,
+                                 HELIX_REGION_FLAG_NONE);
+        if (prevState == HELIX_REGION_OLD) {
+            oldDec++;
+        } else if (prevState == HELIX_REGION_HUMONGOUS_START ||
+                   prevState == HELIX_REGION_HUMONGOUS_CONT) {
+            humDec++;
+        } else if (prevState == HELIX_REGION_YOUNG ||
+                   prevState == HELIX_REGION_YOUNG_SURVIVOR) {
+            youngDec++;
+        } else {
+            HelixHeap_AccountRegionStateChange(heap, prevState,
+                                               HELIX_REGION_FREE);
+        }
+    }
+    if (oldDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->oldRegionCount, oldDec,
+                                  memory_order_relaxed);
+    }
+    if (humDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->humongousRegionCount, humDec,
+                                  memory_order_relaxed);
+    }
+    if (youngDec > 0U) {
+        atomic_fetch_sub_explicit(&heap->youngRegionCount, youngDec,
+                                  memory_order_relaxed);
+    }
+    atomic_store_explicit(&heap->hasRecycledRegions, true,
+                          memory_order_release);
+    if (oldDec > 0U || humDec > 0U) {
+        atomic_store_explicit(&heap->oldReclaimedEver, true,
+                              memory_order_release);
+    }
     heap->reclaimingDeferredCount += count;
     mutex_unlock(&heap->regionLock);
 }

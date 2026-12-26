@@ -116,6 +116,7 @@ KERNELS=(
   "workqueue_mpsc_dpor.c"
   "ttsp_target_wake_dpor.c"
   "satb_ragged_handshake_dpor.c"
+  "hot_free_magazine_dpor.c"
 )
 if [[ "${#KERNELS[@]}" -eq 0 ]]; then
   echo "ERROR: KERNELS list is empty (vacuous GenMC configuration)!" >&2

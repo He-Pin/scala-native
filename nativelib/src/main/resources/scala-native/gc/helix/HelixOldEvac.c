@@ -1616,6 +1616,150 @@ static bool helix_runRaggedSatbPreDrain(HelixHeap *heap, bool callerIsMutator) {
 #endif
 }
 
+void helix_workerStwFinalMarkRegions(HelixHeap *heap, int workerId) {
+    HelixStwFinalMarkRegionsState *stState =
+        (HelixStwFinalMarkRegionsState *)atomic_load_explicit(
+            &heap->stwRescueState, memory_order_acquire);
+    if (stState == NULL) {
+        return;
+    }
+    const uint32_t committed = stState->committed;
+    uint32_t localEmptyReclaimed = 0U;
+    uint32_t localLeafHitRegions = 0U;
+    uint64_t localRegions = 0ULL;
+
+    for (;;) {
+        size_t start = atomic_fetch_add_explicit(
+            &stState->cursor, HELIX_STW_FINAL_MARK_REGIONS_BATCH,
+            memory_order_relaxed);
+        if (start >= (size_t)committed) {
+            break;
+        }
+        size_t end = start + HELIX_STW_FINAL_MARK_REGIONS_BATCH;
+        if (end > (size_t)committed) {
+            end = (size_t)committed;
+        }
+        localRegions += (uint64_t)(end - start);
+        for (uint32_t i = (uint32_t)start; i < (uint32_t)end; i++) {
+            HelixRegion *r = &heap->regions[i];
+            HelixRegionState st = (HelixRegionState)atomic_load_explicit(
+                &r->state, memory_order_relaxed);
+            if (HelixRegion_IsInactiveState(st) ||
+                st == HELIX_REGION_HUMONGOUS_CONT) {
+                continue;
+            }
+            if (st == HELIX_REGION_HUMONGOUS_START) {
+                helix_recomputeRegionPermanentPinsSTW(heap, r);
+                uintptr_t base =
+                    HelixRegion_Base(heap->heapBase, heap->regionShift, i);
+                // Skip freshly allocated Humongous spans still undergoing
+                // chunked zeroing (`top == base`).
+                if (atomic_load_explicit(&r->top, memory_order_acquire) <=
+                    base) {
+                    continue;
+                }
+                if (!HelixCollector_IsObjectLiveAfterOldMark(heap,
+                                                             (Object *)base)) {
+                    uint32_t span = r->humongousSpan ? r->humongousSpan : 1U;
+                    uint32_t pos = atomic_fetch_add_explicit(
+                        &stState->reclaimCount, span, memory_order_relaxed);
+                    for (uint32_t k = 0U; k < span; k++) {
+                        heap->oldReclaimIds[pos + k] = i + k;
+                    }
+                    localEmptyReclaimed++;
+                }
+            } else if (st == HELIX_REGION_OLD) {
+                bool hasLeafHit =
+                    HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF_HIT);
+                if (hasLeafHit) {
+                    localLeafHitRegions++;
+                }
+                if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT)) {
+                    // Constituent pins & emptiness are owned exclusively by
+                    // the span's `SUPER_HEAD` to stay race-free across chunks.
+                    continue;
+                }
+                if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_HEAD)) {
+                    uint32_t span = r->humongousSpan;
+                    if (span < 2U || span > HELIX_MEDIUM_SUPER_SPAN ||
+                        i + span > committed) {
+                        helix_recomputeRegionPermanentPinsSTW(heap, r);
+                        continue;
+                    }
+                    for (uint32_t k = 0U; k < span; k++) {
+                        helix_recomputeRegionPermanentPinsSTW(
+                            heap, &heap->regions[i + k]);
+                    }
+                    bool allEmpty = true;
+                    for (uint32_t k = 0U; k < span; k++) {
+                        HelixRegion *rk = &heap->regions[i + k];
+                        if (atomic_load_explicit(&rk->state,
+                                                 memory_order_relaxed) !=
+                                HELIX_REGION_OLD ||
+                            (k > 0U && !HelixRegion_HasFlag(
+                                           rk, HELIX_REGION_FLAG_SUPER_CONT)) ||
+                            HelixRegion_IsPinned(rk) ||
+                            HelixRegion_HasFlag(rk,
+                                                HELIX_REGION_FLAG_LEAF_HIT)) {
+                            allEmpty = false;
+                            break;
+                        }
+                        uintptr_t kTams = atomic_load_explicit(
+                            &rk->tams, memory_order_relaxed);
+                        uintptr_t kTop = atomic_load_explicit(
+                            &rk->top, memory_order_relaxed);
+                        size_t kLive = atomic_load_explicit(
+                            &rk->liveBytes, memory_order_relaxed);
+                        if (kLive != 0U || kTop != kTams) {
+                            allEmpty = false;
+                            break;
+                        }
+                    }
+                    if (allEmpty) {
+                        uint32_t pos = atomic_fetch_add_explicit(
+                            &stState->reclaimCount, span, memory_order_relaxed);
+                        for (uint32_t k = 0U; k < span; k++) {
+                            heap->oldReclaimIds[pos + k] = i + k;
+                        }
+                        localEmptyReclaimed += span;
+                    }
+                } else {
+                    helix_recomputeRegionPermanentPinsSTW(heap, r);
+                    if (!hasLeafHit && !HelixRegion_IsPinned(r)) {
+                        uintptr_t tams = atomic_load_explicit(
+                            &r->tams, memory_order_relaxed);
+                        uintptr_t top =
+                            atomic_load_explicit(&r->top, memory_order_relaxed);
+                        size_t live = atomic_load_explicit(
+                            &r->liveBytes, memory_order_relaxed);
+                        if (live == 0U && top == tams) {
+                            uint32_t pos = atomic_fetch_add_explicit(
+                                &stState->reclaimCount, 1U,
+                                memory_order_relaxed);
+                            heap->oldReclaimIds[pos] = i;
+                            localEmptyReclaimed++;
+                        }
+                    }
+                }
+            } else {
+                helix_recomputeRegionPermanentPinsSTW(heap, r);
+            }
+        }
+    }
+
+    if (localEmptyReclaimed > 0U) {
+        atomic_fetch_add_explicit(&stState->emptyReclaimed, localEmptyReclaimed,
+                                  memory_order_relaxed);
+    }
+    if (localLeafHitRegions > 0U) {
+        atomic_fetch_add_explicit(&stState->leafHitRegions, localLeafHitRegions,
+                                  memory_order_relaxed);
+    }
+    HelixHeap_RecordWorkerMetrics(heap, workerId, localRegions,
+                                  localRegions * (uint64_t)sizeof(HelixRegion),
+                                  0ULL);
+}
+
 bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                           uint64_t expectedFullGcCount, bool deduplicateStall) {
     uint64_t entryOldGcCount =
@@ -2140,103 +2284,43 @@ final_mark_in_stw:;
             (uint8_t)~HELIX_WEAK_PROC_OLD, memory_order_release);
     }
 
-    uint32_t emptyReclaimed = 0;
-    uint32_t deferredFinalReclaim = 0;
-    uint32_t leafHitRegions = 0;
+    // Fused Final-Mark STW region pass: recomputes permanent pins and
+    // classifies dead Humongous, empty Old, and empty 4x Medium Super-Regions
+    // in parallel (`HELIX_TASK_STW_FINAL_MARK_REGIONS` when `committed >= 256`
+    // and workers exist), then defers the entire empty batch under a single
+    // `regionLock` acquisition via `HelixHeap_DeferFreeOldBatchSTW`.
+    _Static_assert(
+        ((1U << (HELIX_MIN_REGION_SHIFT - HELIX_BITMAP_GRANULARITY_SHIFT)) %
+         64U) == 0U,
+        "Disjoint regions must occupy disjoint 64-bit pinBitmap/liveBitmap "
+        "words for lock-free parallel Final-Mark pin recomputation");
     committed = HelixHeap_CommittedRegions(heap);
-    for (uint32_t i = 0; i < committed; i++) {
-        HelixRegion *r = &heap->regions[i];
-        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-            &r->state, memory_order_relaxed);
-        if (HelixRegion_IsInactiveState(st) ||
-            st == HELIX_REGION_HUMONGOUS_CONT)
-            continue;
-        helix_recomputeRegionPermanentPinsSTW(heap, r);
+    HelixStwFinalMarkRegionsState fmState;
+    fmState.committed = committed;
+    atomic_init(&fmState.cursor, 0U);
+    atomic_init(&fmState.reclaimCount, 0U);
+    atomic_init(&fmState.emptyReclaimed, 0U);
+    atomic_init(&fmState.leafHitRegions, 0U);
+    atomic_store_explicit(&heap->stwRescueState, (void *)&fmState,
+                          memory_order_release);
+    if (committed >= HELIX_STW_FINAL_MARK_REGIONS_MIN &&
+        atomic_load_explicit(&heap->totalWorkerCount, memory_order_acquire) >
+            0) {
+        HelixHeap_RunStwParallelTask(heap, HELIX_TASK_STW_FINAL_MARK_REGIONS,
+                                     committed, true);
+    } else {
+        helix_workerStwFinalMarkRegions(heap, HELIX_WORKER_ID_FALLBACK);
     }
-    for (uint32_t i = 0; i < committed; i++) {
-        HelixRegion *r = &heap->regions[i];
-        HelixRegionState st = (HelixRegionState)atomic_load_explicit(
-            &r->state, memory_order_relaxed);
-        if (HelixRegion_IsInactiveState(st) ||
-            st == HELIX_REGION_HUMONGOUS_CONT)
-            continue;
-        if (st == HELIX_REGION_HUMONGOUS_START) {
-            uintptr_t base =
-                HelixRegion_Base(heap->heapBase, heap->regionShift, i);
-            // Skip freshly allocated Humongous spans still undergoing chunked
-            // zeroing (`top == base`).
-            if (atomic_load_explicit(&r->top, memory_order_acquire) <= base) {
-                continue;
-            }
-            if (!HelixCollector_IsObjectLiveAfterOldMark(heap,
-                                                         (Object *)base)) {
-                uint32_t span = r->humongousSpan ? r->humongousSpan : 1U;
-                for (uint32_t k = 0; k < span; k++) {
-                    HelixHeap_DeferFreeRegionSTW(heap, i + k);
-                    heap->oldReclaimIds[deferredFinalReclaim++] = i + k;
-                }
-                emptyReclaimed++;
-            }
-        } else if (st == HELIX_REGION_OLD) {
-            bool hasLeafHit =
-                HelixRegion_HasFlag(r, HELIX_REGION_FLAG_LEAF_HIT);
-            if (hasLeafHit) {
-                leafHitRegions++;
-            }
-            if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_CONT)) {
-                continue;
-            }
-            if (HelixRegion_HasFlag(r, HELIX_REGION_FLAG_SUPER_HEAD)) {
-                uint32_t span = r->humongousSpan;
-                if (span < 2U || span > HELIX_MEDIUM_SUPER_SPAN ||
-                    i + span > committed) {
-                    continue;
-                }
-                bool allEmpty = true;
-                for (uint32_t k = 0U; k < span; k++) {
-                    HelixRegion *rk = &heap->regions[i + k];
-                    if (atomic_load_explicit(&rk->state,
-                                             memory_order_relaxed) !=
-                            HELIX_REGION_OLD ||
-                        (k > 0U && !HelixRegion_HasFlag(
-                                       rk, HELIX_REGION_FLAG_SUPER_CONT)) ||
-                        HelixRegion_IsPinned(rk) ||
-                        HelixRegion_HasFlag(rk, HELIX_REGION_FLAG_LEAF_HIT)) {
-                        allEmpty = false;
-                        break;
-                    }
-                    uintptr_t kTams =
-                        atomic_load_explicit(&rk->tams, memory_order_relaxed);
-                    uintptr_t kTop =
-                        atomic_load_explicit(&rk->top, memory_order_relaxed);
-                    size_t kLive = atomic_load_explicit(&rk->liveBytes,
-                                                        memory_order_relaxed);
-                    if (kLive != 0U || kTop != kTams) {
-                        allEmpty = false;
-                        break;
-                    }
-                }
-                if (allEmpty) {
-                    for (uint32_t k = 0U; k < span; k++) {
-                        HelixHeap_DeferFreeRegionSTW(heap, i + k);
-                        heap->oldReclaimIds[deferredFinalReclaim++] = i + k;
-                    }
-                    emptyReclaimed += span;
-                }
-            } else if (!hasLeafHit && !HelixRegion_IsPinned(r)) {
-                uintptr_t tams =
-                    atomic_load_explicit(&r->tams, memory_order_relaxed);
-                uintptr_t top =
-                    atomic_load_explicit(&r->top, memory_order_relaxed);
-                size_t live =
-                    atomic_load_explicit(&r->liveBytes, memory_order_relaxed);
-                if (live == 0 && top == tams) {
-                    HelixHeap_DeferFreeRegionSTW(heap, i);
-                    heap->oldReclaimIds[deferredFinalReclaim++] = i;
-                    emptyReclaimed++;
-                }
-            }
-        }
+    atomic_store_explicit(&heap->stwRescueState, NULL, memory_order_release);
+    uint32_t deferredFinalReclaim =
+        atomic_load_explicit(&fmState.reclaimCount, memory_order_acquire);
+    uint32_t emptyReclaimed =
+        atomic_load_explicit(&fmState.emptyReclaimed, memory_order_acquire);
+    uint32_t leafHitRegions =
+        atomic_load_explicit(&fmState.leafHitRegions, memory_order_acquire);
+    if (deferredFinalReclaim > 0U) {
+        HelixHeap_DeferFreeOldBatchSTW(heap, heap->oldReclaimIds,
+                                       deferredFinalReclaim);
     }
     // Reset activePinnedPool slots strictly inside Final-Mark STW if they no
     // longer hold permanent pins (preserving any pinned regions excluded from
@@ -2335,16 +2419,21 @@ final_mark_in_stw:;
     // race-free via `HelixSimd_SampleDirtyCardsCapped`) so chronically
     // hot-mutating Old regions carry a bounded tie-break penalty in grouping.
     // Pointer-free `OLD_LEAF` regions never contain reference fields so write
-    // barriers never dirty their cards. Bound serial DRAM traffic on large
-    // (16-128 GiB) heaps by clamping to active `r->top` and capping per-region
-    // scans to <= 8 x 64B (512) strided card probes (`<= 256 KiB` regions scan
-    // 100% of active cards).
+    // barriers never dirty their cards; leap directly across FREE/YOUNG/LEAF
+    // spans via Fast-Gear `scannableRegionBitmap & ~youngRegionBitmap`. Bound
+    // serial DRAM traffic on large (16-128 GiB) heaps by clamping to active
+    // `r->top` and capping per-region scans to <= 8 x 64B (512) strided card
+    // probes (`<= 256 KiB` regions scan 100% of active cards).
     if (heap->cardTable != NULL || heap->oldDeltaCards != NULL) {
         uint32_t cardsPerRegShift = heap->regionShift - HELIX_CARD_SHIFT;
         size_t cardsPerReg = (size_t)1U << cardsPerRegShift;
         size_t committedCards = (size_t)committed << cardsPerRegShift;
-        for (uint32_t i = 0U; i < committed; i++) {
-            if ((i & 31U) == 0U) {
+        uint32_t sampledVisited = 0U;
+        for (uint32_t i =
+                 helixFindNextScannableRegion(heap, 0U, committed, true);
+             i < committed;
+             i = helixFindNextScannableRegion(heap, i + 1U, committed, true)) {
+            if ((sampledVisited++ & 31U) == 0U) {
                 HelixSynchronizer_YieldIfStopPending();
             }
             HelixRegion *r = &heap->regions[i];
@@ -2960,7 +3049,6 @@ final_mark_in_stw:;
                     heap->csetTable[rIdx] = HELIX_CSET_NONE;
                     if (!HelixRegion_IsPinnedForDomain(
                             &heap->regions[rIdx], HELIX_CYCLE_PIN_OLD_GROUP)) {
-                        HelixHeap_DeferFreeRegionSTW(heap, rIdx);
                         heap->oldReclaimIds[deferredGroupReclaim++] = rIdx;
                         groupReclaimedTotal++;
                     } else {
@@ -3009,6 +3097,10 @@ final_mark_in_stw:;
                 // ONLY ever set HELIX_CYCLE_PIN_OLD_GROUP on group->regionIds.
                 HelixRegion_ClearCyclePinMask(&heap->regions[rIdx],
                                               HELIX_CYCLE_PIN_OLD_GROUP);
+            }
+            if (deferredGroupReclaim > 0U) {
+                HelixHeap_DeferFreeOldBatchSTW(heap, heap->oldReclaimIds,
+                                               deferredGroupReclaim);
             }
             if (scrubCount > 0U) {
                 helix_scrubPinnedCSetRegionsSTW(heap, scrubIds, scrubCount);

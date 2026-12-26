@@ -1480,6 +1480,9 @@ void HelixCollector_ExecuteWorkerTask(HelixHeap *heap, int workerId,
     case HELIX_TASK_STW_PRUNE_SPECIALS:
         helix_workerStwPruneSpecials(heap, workerId);
         break;
+    case HELIX_TASK_STW_FINAL_MARK_REGIONS:
+        helix_workerStwFinalMarkRegions(heap, workerId);
+        break;
     default:
         break;
     }

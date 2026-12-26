@@ -1428,6 +1428,12 @@ static int maxUsefulThreadsForTask(HelixHeap *heap, HelixWorkerTask task,
     case HELIX_TASK_STW_SCRUB_PINNED:
     case HELIX_TASK_STW_PRUNE_SPECIALS:
         return clampUsefulThreads(workUnits);
+    case HELIX_TASK_STW_FINAL_MARK_REGIONS: {
+        // 128 regions per STW worker balances parallel descriptor & pinBitmap
+        // scanning against OS wakeup latency on large multi-GiB heaps.
+        size_t units = workUnits > 0U ? ((workUnits + 127U) / 128U) : 1U;
+        return clampUsefulThreads(units);
+    }
     case HELIX_TASK_OLD_ACCOUNT_LEAF_BYTES: {
         // Sequential SIMD (`HelixSimd_IsZeroWords8`) liveBitmap + header-size
         // sweep over OLD_LEAF regions with LEAF_HIT: liveBitmap is only 1.56%
@@ -1503,6 +1509,8 @@ static const char *helix_taskName(HelixWorkerTask task) {
         return "OldPreclearMetadata";
     case HELIX_TASK_STW_PRUNE_SPECIALS:
         return "StwPruneSpecials";
+    case HELIX_TASK_STW_FINAL_MARK_REGIONS:
+        return "StwFinalMarkRegions";
     default:
         return "Other";
     }
@@ -1706,7 +1714,8 @@ static void helix_aggregateTaskSkewReport(HelixHeap *heap, HelixWorkerTask task,
           totalBytes >= minBytes) &&
          ((task != HELIX_TASK_STW_SCAN_ROOTS &&
            task != HELIX_TASK_STW_TRACE_VT_STACKS &&
-           task != HELIX_TASK_STW_PRUNE_SPECIALS) ||
+           task != HELIX_TASK_STW_PRUNE_SPECIALS &&
+           task != HELIX_TASK_STW_FINAL_MARK_REGIONS) ||
           totalBytes >= ((uint64_t)workers * 64ULL * 1024ULL)));
     // Suppress asymmetric P-vs-E work-ratio warnings strictly during
     // heterogeneous multi-cluster chasing bursts (`workers > perfCoreCount`),

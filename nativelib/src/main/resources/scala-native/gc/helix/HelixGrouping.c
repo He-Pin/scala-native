@@ -340,6 +340,13 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
     uint32_t totalTrackedRegions = 0;
     bool hasAnySuper = false;
     bool alreadySorted = true;
+    uint64_t activeCopyBloom = 0ULL;
+    if (input->activeCopyRegionIds != NULL &&
+        input->activeCopyRegionCount > 0U) {
+        for (uint32_t ac = 0U; ac < input->activeCopyRegionCount; ac++) {
+            activeCopyBloom |= 1ULL << (input->activeCopyRegionIds[ac] & 63U);
+        }
+    }
 
     // Lines 1-6: Collect eligible old regions whose live ratio < threshold and
     // that are not pinned. 4x Logical Medium Super-Regions (`SUPER_HEAD` +
@@ -415,8 +422,8 @@ void HelixGrouping_ConstructGroups(const HelixGroupingInput *input,
         // groups so promotions and Phase 4 copies pack densely into 100%-full
         // regions instead of fragmenting across dozens of 15%-full Old regions
         // on tight heaps.
-        if (preTamsLive == 0U && input->activeCopyRegionIds != NULL &&
-            input->activeCopyRegionCount > 0U) {
+        if (preTamsLive == 0U &&
+            (activeCopyBloom & (1ULL << (i & 63U))) != 0ULL) {
             bool isActiveCopy = false;
             for (uint32_t ac = 0U; ac < input->activeCopyRegionCount; ac++) {
                 if (input->activeCopyRegionIds[ac] == i) {

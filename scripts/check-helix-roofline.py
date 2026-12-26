@@ -394,6 +394,9 @@ def run_gate_b_cache_line_audit() -> ParsedHelixGeometry:
     assert re.search(
         r"sizeof\s*\(\s*HelixMediumSuperPool\s*\)\s*%\s*HELIX_CACHE_LINE_SIZE", heap_h
     ), "Missing HelixMediumSuperPool cache-line padding _Static_assert in HelixHeap.h!"
+    assert re.search(
+        r"sizeof\s*\(\s*HelixHotFreeMag\s*\)\s*%\s*HELIX_CACHE_LINE_SIZE", heap_h
+    ), "Missing HelixHotFreeMag cache-line padding _Static_assert in HelixHeap.h!"
 
     # Parse every thread-scaling case block strictly inside maxUsefulThreadsForTask
     max_useful_body = _extract_c_function_body(workers_c, "maxUsefulThreadsForTask")
@@ -508,12 +511,16 @@ int main(void) {
     printf("SIZE_WORKER_METRICS=%zu\n", sizeof(HelixWorkerMetrics));
     printf("SIZE_ACTIVE_POOL=%zu\n", sizeof(HelixActiveRegionPool));
     printf("SIZE_MEDIUM_POOL=%zu\n", sizeof(HelixMediumSuperPool));
+    printf("SIZE_HOT_FREE_MAG=%zu\n", sizeof(HelixHotFreeMag));
     printf("SIZE_COPIER_STRIPE=%zu\n", sizeof(HelixEvacCopierStripe));
 #define PROBE_FIELD(f) \
     printf("EXT_%s=%zu,%zu\n", #f, offsetof(HelixHeap, f), sizeof(((HelixHeap *)0)->f))
     PROBE_FIELD(heapCommittedBytes);
+    PROBE_FIELD(regionLock);
     PROBE_FIELD(freeRegionCount);
+    PROBE_FIELD(youngRegionCount);
     PROBE_FIELD(oldRegionCount);
+    PROBE_FIELD(hotFreeMag);
     PROBE_FIELD(activeYoungPool);
     PROBE_FIELD(activeOldCopyPool);
     PROBE_FIELD(activeOldLeafCopyPool);
@@ -524,6 +531,8 @@ int main(void) {
     PROBE_FIELD(activeMediumLeafPool);
     PROBE_FIELD(decayChurnSketch);
     PROBE_FIELD(gcCycleLock);
+    PROBE_FIELD(phase);
+    PROBE_FIELD(youngGcCount);
     PROBE_FIELD(mediumSuperRegionAllocs);
     PROBE_FIELD(hasRecycledRegions);
     PROBE_FIELD(youngPromotedBytes);
@@ -604,6 +613,7 @@ int main(void) {
     assert (vals["SIZE_WORKER_METRICS"] % cl) == 0
     assert (vals["SIZE_ACTIVE_POOL"] % cl) == 0
     assert (vals["SIZE_MEDIUM_POOL"] % cl) == 0
+    assert (vals["SIZE_HOT_FREE_MAG"] % cl) == 0
     assert (vals["SIZE_COPIER_STRIPE"] % cl) == 0
 
     _check_offset_isolation(hot_extents, cache_line=cl)

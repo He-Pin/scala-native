@@ -759,6 +759,20 @@ typedef struct HelixStwTraceVtState {
     atomic_uint_fast64_t vtSkipped;
 } HelixStwTraceVtState;
 
+// Ephemeral stack-allocated work-stealing descriptor for Final-Mark STW
+// parallel permanent-pin recomputation + empty Old/Humongous/4x-Medium
+// classification (`HELIX_TASK_STW_FINAL_MARK_REGIONS`).
+#define HELIX_STW_FINAL_MARK_REGIONS_MIN 256U
+#define HELIX_STW_FINAL_MARK_REGIONS_BATCH 32U
+
+typedef struct HelixStwFinalMarkRegionsState {
+    uint32_t committed;
+    atomic_size_t cursor;
+    atomic_uint_fast32_t reclaimCount;
+    atomic_uint_fast32_t emptyReclaimed;
+    atomic_uint_fast32_t leafHitRegions;
+} HelixStwFinalMarkRegionsState;
+
 static inline void helix_lockWeakSlots(HelixHeap *heap) {
     while (atomic_flag_test_and_set_explicit(&heap->weakSlotsLock,
                                              memory_order_acquire)) {
@@ -978,6 +992,8 @@ HELIX_INTERNAL void helix_workerOldDrainLvbCopies(HelixHeap *heap,
                                                   bool isConcurrent);
 HELIX_INTERNAL void helix_workerOldMergeCards(HelixHeap *heap, int workerId);
 HELIX_INTERNAL void helix_workerOldPreclearMetadata(HelixHeap *heap,
+                                                    int workerId);
+HELIX_INTERNAL void helix_workerStwFinalMarkRegions(HelixHeap *heap,
                                                     int workerId);
 HELIX_INTERNAL bool helix_collectOldImpl(HelixHeap *heap, bool callerIsMutator,
                                          uint64_t expectedFullGcCount,
